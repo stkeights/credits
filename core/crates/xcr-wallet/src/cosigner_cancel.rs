@@ -34,7 +34,7 @@
 
 //! **The co-pilot on chain**: a key the network itself lets cancel your cancellable sends.
 //!
-//! [`crate::co_pilot`] is the wallet-to-wallet half: the co-pilot is *told* about each
+//! [`crate::recipient_shield`] is the wallet-to-wallet half: the co-pilot is *told* about each
 //! shielded send and can *ask* the owner to undo it, or use an undo code the owner handed
 //! over for one send. That works only if the owner's wallet is reachable and the owner agrees.
 //!

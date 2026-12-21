@@ -136,6 +136,11 @@ impl NodeState {
                 .map(|&(s, _)| s)
                 .collect();
             let prev_q8 = self.canonical_prev_difficulty_q8();
+            let expected_prev_root = self.expected_zk_prev_state_root();
+            let zk_proofs = self.epoch_zk_batch_proofs(
+                self.consensus.active_epoch,
+                &self.consensus.active_epoch_seed,
+            );
             let outcome = judge_proposed_seal(
                 &self.config.rules,
                 self.consensus.active_epoch,
@@ -158,6 +163,10 @@ impl NodeState {
                 self.consensus.relay_book.bundles_by_root(),
                 &locked_payment_accounts,
                 &locked_payment_stealth,
+                &zk_proofs,
+                expected_prev_root,
+                None,
+                None,
             );
             let judged = outcome.verdict;
             let relay_commitments = body.verified.dag.edge_relay_commitments();
@@ -468,7 +477,7 @@ impl NodeState {
                 endurance: self.consensus.endurance_pool,
                 supply: supply_before_seal(&self.durability.ledger),
                 current_committee: self.consensus.committee.as_ref(),
-                proven_miners: proven_miners_of(&self.durability.ledger),
+                proven_miners: proven_miners_for_seal(&self.durability.ledger, &verified),
             };
             let (header, next_committee) = header_of(
                 &place,
@@ -606,6 +615,7 @@ impl NodeState {
         let (P2pMessage::SealVote { vote } | P2pMessage::SealVoteV2 { vote }) = msg else {
             unreachable!("dispatched by message type")
         };
+        let now = Instant::now();
         if self.consensus.standby_locked || self.peers.wan_sync.peer.is_some() {
             return Ok(Flow::Continue);
         }
@@ -619,17 +629,41 @@ impl NodeState {
         self.ensure_seal_round();
         // A vote this node already holds was checked once. Gossip sends it again; checking the
         // post-quantum signature again is what stops a large committee finishing the round.
-        let (actions, stored) = {
+        if self
+            .consensus
+            .seal
+            .round
+            .as_ref()
+            .is_some_and(|state| state.engine.holds_vote(&vote))
+        {
+            return Ok(Flow::Continue);
+        }
+        if !self.peers.p2p_request_budget.allow_request(src, now) {
+            return Ok(Flow::Continue);
+        }
+        let (actions, stored, invalid_sig) = {
             let Some(state) = self.consensus.seal.round.as_mut() else {
                 return Ok(Flow::Continue);
             };
-            if state.engine.holds_vote(&vote) {
-                return Ok(Flow::Continue);
-            }
+            let known_member = state
+                .engine
+                .committee()
+                .get_member(&vote.validator)
+                .is_some();
             let actions = state.engine.on_vote(vote.clone());
             let stored = state.engine.holds_vote(&vote);
-            (actions, stored)
+            let has_equivocation = actions
+                .iter()
+                .any(|a| matches!(a, SealAction::Equivocation(_)));
+            (
+                actions,
+                stored,
+                !stored && !has_equivocation && !known_member,
+            )
         };
+        if invalid_sig {
+            self.record_peer_misbehavior(src, 1);
+        }
         if stored {
             let vote_digest = xcr_epoch_kernel::relay_bundle::seal_vote_relay_digest(&vote);
             self.maybe_issue_relay_ack(
@@ -654,7 +688,11 @@ impl NodeState {
         let P2pMessage::SealCommit { certificate } = msg else {
             unreachable!("dispatched by message type")
         };
-        if self.consensus.standby_locked || self.peers.wan_sync.peer.is_some() {
+        let now = Instant::now();
+        if self.consensus.standby_locked
+            || self.peers.wan_sync.peer.is_some()
+            || !self.peers.p2p_request_budget.allow_request(src, now)
+        {
             return Ok(Flow::Continue);
         }
         if certificate.epoch > self.consensus.active_epoch {
@@ -680,10 +718,27 @@ impl NodeState {
                 7,
                 &certificate.seal_id,
             );
+            let diverged = self.consensus.seal.round.as_ref().and_then(|round| {
+                detect_seal_state_divergence(
+                    &certificate,
+                    round.engine.committee(),
+                    self.durability.seal_chain.last_commitment(),
+                )
+            });
+            if let Some(canonical) = diverged {
+                self.note_state_divergence(certificate.epoch, canonical, Some(src));
+                return Ok(Flow::Continue);
+            }
         } else if self.holds_provisional_genesis() {
             // A decision this node's committee did not make: the seal may follow another
             // Epoch 0 than this node's.
             self.on_rival_genesis_seal(src, &SealProof::Certified(certificate));
+            return Ok(Flow::Continue);
+        } else {
+            // [HI-25]: Short-circuit immediately on failed first verification instead of falling
+            // through to `state.engine.on_certificate(certificate)` and verifying 21 hybrid
+            // signatures a second time!
+            self.record_peer_misbehavior(src, 2);
             return Ok(Flow::Continue);
         }
         let Some(state) = self.consensus.seal.round.as_mut() else {

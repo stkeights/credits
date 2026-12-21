@@ -299,7 +299,7 @@ version_of() {
                     runuser -u xcr -- timeout 10 "$bin" --version 2>/dev/null |
                         sed -n 's/^xcr-[a-z-]* \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\.[0-9a-f]\{7,\}\)$/\1/p' || true
                 elif command -v su >/dev/null 2>&1; then
-                    su -s /bin/sh xcr -c 'timeout 10 "$1" --version' -- "$bin" 2>/dev/null |
+                    su -s /bin/sh xcr -c 'timeout 10 "$1" --version' -- _ "$bin" 2>/dev/null |
                         sed -n 's/^xcr-[a-z-]* \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\.[0-9a-f]\{7,\}\)$/\1/p' || true
                 else
                     echo "error: refusing to execute xcr-owned binary $bin as root without runuser or su" >&2

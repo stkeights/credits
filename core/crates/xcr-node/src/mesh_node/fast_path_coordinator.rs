@@ -328,37 +328,23 @@ impl NodeState {
             }
         }
 
-        // Forget peers that went away, proactively rekey sessions approaching limits (`10 F-04`),
-        // and clean up every peer table (`NODE-M2`).
-        if self.peers.last_peer_sweep.elapsed() > Duration::from_secs(30) {
-            let now_sweep = Instant::now();
-            self.peers.last_peer_sweep = now_sweep;
-            let idle_addrs: Vec<SocketAddr> = self
-                .peers
-                .sessions
-                .iter()
-                .filter(|(_, p)| {
-                    p.last_heard.elapsed() >= PEER_SESSION_IDLE_DROP || p.session.is_idle(now_sweep)
-                })
-                .map(|(&a, _)| a)
-                .collect();
-            for addr in idle_addrs {
-                if let Some(dropped) = self.peers.sessions.get(&addr) {
-                    let dropped_id = dropped.address;
-                    self.peers.dht.record_peer_failure_and_prune(&dropped_id);
-                    self.peers.hole_punch_relay.unregister_peer(&dropped_id);
-                }
-                self.remove_peer_session(addr);
-            }
-            // Proactively trigger Noise re-handshake (`Session::complete_rekey`, `10 F-04`) for
-            // long-lived sessions reaching their packet or lifetime rekey threshold.
+        // Proactively trigger background Noise re-handshakes (`S4-03`, `10 F-04`) every 5s when
+        // sessions reach their jittered `75%..=90%` soft rekey window (BEFORE hard `needs_rekey`
+        // blocks traffic), processing up to `128` sessions per sweep so a full 2,048-peer node
+        // rotates smoothly without any 1-hour rekey blackout or 2.13-hour queue cliff.
+        if self.peers.last_rekey_sweep.elapsed() >= Duration::from_secs(5) {
+            let now_rekey = Instant::now();
+            self.peers.last_rekey_sweep = now_rekey;
             let rekey_addrs: Vec<SocketAddr> = self
                 .peers
                 .sessions
                 .iter()
-                .filter(|(_, p)| p.session.needs_rekey(now_sweep).is_some())
+                .filter(|(_, p)| {
+                    p.session.soft_rekey_due_at(now_rekey)
+                        || p.session.needs_rekey(now_rekey).is_some()
+                })
                 .map(|(&a, _)| a)
-                .take(8)
+                .take(128)
                 .collect();
             for addr in rekey_addrs {
                 let canon = xcr_p2p::canonical_peer_addr(addr);
@@ -388,12 +374,38 @@ impl NodeState {
                     }
                 }
             }
+        }
+
+        // Forget peers that went away and clean up every peer table (`NODE-M2`).
+        if self.peers.last_peer_sweep.elapsed() > Duration::from_secs(30) {
+            let now_sweep = Instant::now();
+            self.peers.last_peer_sweep = now_sweep;
+            let idle_addrs: Vec<SocketAddr> = self
+                .peers
+                .sessions
+                .iter()
+                .filter(|(_, p)| {
+                    p.last_heard.elapsed() >= PEER_SESSION_IDLE_DROP || p.session.is_idle(now_sweep)
+                })
+                .map(|(&a, _)| a)
+                .collect();
+            for addr in idle_addrs {
+                if let Some(dropped) = self.peers.sessions.get(&addr) {
+                    let dropped_id = dropped.address;
+                    self.peers.dht.record_peer_failure_and_prune(&dropped_id);
+                    self.peers.hole_punch_relay.unregister_peer(&dropped_id);
+                }
+                self.remove_peer_session(addr);
+            }
             self.peers
                 .peer_admission
                 .prune_expired_bans(self.elapsed_boot_ms());
             self.peers
                 .hello_backoff
                 .retain(|_, t| t.elapsed() < HELLO_BACKOFF);
+            self.peers.peer_alt_sockets.retain(|_, (_, suppressed_at)| {
+                now_sweep.saturating_duration_since(*suppressed_at) < ALT_SOCKET_SUPPRESS_TTL
+            });
             self.refresh_anchors();
             let worth_saving = self.peers_worth_saving();
             if !worth_saving.is_empty() && worth_saving != self.peers.saved_peers {

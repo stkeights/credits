@@ -8,18 +8,18 @@ repository.workspace = true
 description = "The node's update daemon: the release swarm, the executable swap, and the rollback."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
 xcr-p2p = { path = "../xcr-p2p" }
-xcr-epoch-kernel = { git = "https://github.com/xcr-org/xcr-protocol.git" }
-xcr-ponc = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-epoch-kernel = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
+xcr-ponc = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
 xcr-release = { path = "../xcr-release" }
 xcr-secrets = { path = "../xcr-secrets" }
 xcr-wal-store = { path = "../xcr-wal-store" }
-xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git" }
-xcr-bulletproofs = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
+xcr-bulletproofs = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
 
 [dev-dependencies]
 xcr-sdk = { path = "../xcr-sdk" }

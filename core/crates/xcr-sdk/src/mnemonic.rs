@@ -40,8 +40,8 @@
 
 pub use xcr_contracts::mnemonic::{
     MNEMONIC_WORD_COUNT, MNEMONIC_WORDLIST_SIZE, MnemonicError, ROOTS_64, SUFFIXES_32,
-    decode_mnemonic_24, decode_seed_words, encode_mnemonic_24, encode_seed_words,
-    format_backup_card_24, is_valid_word, lookup_word, word_at,
+    decode_mnemonic_24, encode_mnemonic_24, format_backup_card_24, is_valid_word, lookup_word,
+    word_at,
 };
 
 #[cfg(test)]

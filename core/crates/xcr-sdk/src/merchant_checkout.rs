@@ -80,7 +80,7 @@ pub struct FeeCoverRequest {
 }
 
 impl FeeCoverRequest {
-    pub const PREFIX: &'static str = "xcrfeecover1_";
+    pub const PREFIX: &'static str = xcr_crypto::FEE_COVER_REQUEST_PREFIX;
 
     /// Signs a payment of `amount` to `recipient` that only settles if someone covers its fee
     /// (binding [`DEFAULT_FEE_COVER_CAP_BITS`] as `fee_cap`).
@@ -230,7 +230,7 @@ impl FeeCoverRequest {
         let fee_cap = Amount::from_bits(u128::from_le_bytes(take(&mut pos, 16)?.try_into().ok()?));
         let spend_salt: [u8; 16] = take(&mut pos, 16)?.try_into().ok()?;
         let slen = u16::from_le_bytes(take(&mut pos, 2)?.try_into().ok()?) as usize;
-        if slen > xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES {
+        if slen > xcr_crypto::MAX_AGILE_SIG_BYTES {
             return None;
         }
         let spend_sig = take(&mut pos, slen)?.to_vec();
@@ -659,5 +659,33 @@ mod tests {
         assert!(LocalCurrencyInvoice::parse("xcr:@a?price=1&currency=US").is_none());
         assert!(LocalCurrencyInvoice::parse("xcr:@a?price=1").is_none());
         assert!(LocalCurrencyInvoice::parse("xcr:@a?amount=1").is_none());
+    }
+
+    #[test]
+    fn fee_cover_request_accepts_slh_dsa_256s_sized_sig_and_rejects_oversized() {
+        let seed = [0x61; 32];
+        let shop = Address::from_bytes([0x77; 32]);
+        let now = 1_800_000_000;
+        let amount = Amount::from_chips(495).unwrap();
+        let mut req = FeeCoverRequest::build(
+            &crate::TEST_CHAIN,
+            &seed,
+            shop,
+            amount,
+            "POS-SLH",
+            now,
+            [4; 32],
+        )
+        .unwrap();
+
+        let mut slh_kp = crate::wallet_keys::slh_dsa_256s_account_keypair(&[0x44; 32]);
+        req.spend_sig = crate::wallet_keys::sign_self_contained(&mut slh_kp, b"fee-cover-slh");
+        assert_eq!(req.spend_sig.len(), xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES);
+        let parsed = FeeCoverRequest::from_bytes(&crate::TEST_CHAIN, &req.to_bytes())
+            .expect("SLH-DSA-256s-sized FeeCoverRequest spend_sig must decode cleanly");
+        assert_eq!(parsed, req);
+
+        req.spend_sig = vec![0xaa; xcr_crypto::MAX_AGILE_SIG_BYTES + 1];
+        assert!(FeeCoverRequest::from_bytes(&crate::TEST_CHAIN, &req.to_bytes()).is_none());
     }
 }

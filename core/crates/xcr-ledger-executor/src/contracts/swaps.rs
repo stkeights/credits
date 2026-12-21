@@ -236,6 +236,19 @@ pub fn sweep_expired_swap_offers(
     unsettled_fee_bits: &mut i128,
     now_unix: u64,
 ) -> io::Result<usize> {
+    // `CR-17`: Promote cold-evicted makers of expired swap offers BEFORE `sweep_expired_swap_offers`
+    // checks `ledger.accounts`.
+    if ledger.has_cold_evicted_accounts() {
+        let cold_makers: Vec<xcr_primitives::Address> = ledger
+            .swap_offers
+            .values()
+            .filter(|o| {
+                o.expiry_unix <= now_unix && !ledger.accounts.contains_key(&o.maker_address)
+            })
+            .map(|o| o.maker_address)
+            .collect();
+        ledger.promote_cold_accounts(&cold_makers)?;
+    }
     crate::conserving(ledger, unsettled_fee_bits, |ledger, _fees| {
         let records =
             xcr_state_transition::atomic_swap_offers::sweep_expired_swap_offers(ledger, now_unix);

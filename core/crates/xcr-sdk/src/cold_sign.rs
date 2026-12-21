@@ -153,6 +153,26 @@ impl UnsignedColdTransfer {
         QrCode::encode_str(&self.to_uri())
     }
 
+    /// Signs this transfer on the air-gapped device with an explicit canonical `account` and
+    /// active post-quantum keypair `kp` (supporting rotated `SLH-DSA-256s` `0x07`,
+    /// `HybridMlDsa87`, `SlhDsa`, and Genesis `Hybrid65` accounts; zero network I/O).
+    pub fn sign_offline_with_keypair(
+        &self,
+        chain: &ChainDomain,
+        account: Address,
+        kp: &mut xcr_crypto::Keypair,
+    ) -> Result<SignedColdTransfer, ColdSignError> {
+        if account != self.from {
+            return Err(ColdSignError::WrongWallet);
+        }
+        require_quantum_safe_account(&kp.public_key())?;
+        let tx_id = self.signing_digest(chain);
+        let signature = kp
+            .sign_publishing_key_bundle(tx_id.as_bytes())
+            .unwrap_or_else(|| kp.sign(tx_id.as_bytes()));
+        SignedColdTransfer::new(tx_id, signature)
+    }
+
     /// Signs this transfer on the air-gapped device with the wallet's hybrid account key (zero
     /// network I/O).
     pub fn sign_offline(
@@ -161,14 +181,8 @@ impl UnsignedColdTransfer {
         master_seed: &[u8; 32],
     ) -> Result<SignedColdTransfer, ColdSignError> {
         let mut kp = crate::wallet_keys::account_keypair(master_seed);
-        if kp.address() != self.from {
-            return Err(ColdSignError::WrongWallet);
-        }
-        let tx_id = self.signing_digest(chain);
-        let signature = kp
-            .sign_publishing_key_bundle(tx_id.as_bytes())
-            .ok_or(ColdSignError::SignatureNotHybrid)?;
-        SignedColdTransfer::new(tx_id, signature)
+        let addr = kp.address();
+        self.sign_offline_with_keypair(chain, addr, &mut kp)
     }
 
     /// Turns this transfer and the air-gapped device's reply into the transaction to broadcast.
@@ -180,6 +194,34 @@ impl UnsignedColdTransfer {
     ) -> Result<Transaction, ColdSignError> {
         self.to_wire()
             .attach_verified_signature(chain, &signed.0, account_key)
+    }
+
+    /// Turns this transfer and the air-gapped device's reply into the transaction to broadcast
+    /// for a rotated PQ account whose active signing key `account_key` (`SLH-DSA-256s` /
+    /// `HybridMlDsa87`) has `account_key.to_address() != self.from`.
+    pub fn attach_verified_signature_for_rotated(
+        &self,
+        chain: &ChainDomain,
+        signed: &SignedColdTransfer,
+        account_key: &PublicKey,
+    ) -> Result<Transaction, ColdSignError> {
+        require_quantum_safe_account(account_key)?;
+        let expected_id = self.signing_digest(chain);
+        if signed.tx_id() != expected_id {
+            return Err(ColdSignError::DifferentTransfer);
+        }
+        xcr_crypto::verify_account_spend(
+            account_key,
+            expected_id.as_bytes(),
+            signed.signature(),
+            None,
+        )
+        .map_err(|_| ColdSignError::InvalidSignature)?;
+        Ok(Transaction::new(
+            expected_id,
+            self.to_transaction_kind(),
+            signed.signature().to_bytes(),
+        ))
     }
 }
 
@@ -241,10 +283,22 @@ impl SignedColdTransfer {
     }
 }
 
+#[derive(Clone, Debug)]
+enum ColdReplyCollectorInner {
+    Unrotated(wire::ColdReplyCollector),
+    Rotated {
+        chain: ChainDomain,
+        unsigned: UnsignedColdTransfer,
+        account_key: PublicKey,
+        expected_head: String,
+        parts: crate::multipart_qr::PartCollector,
+    },
+}
+
 /// The watch-only device's side of the air gap: collects the QR parts of the reply to **one**
 /// prepared transfer and turns them into the signed transaction.
 #[derive(Clone, Debug)]
-pub struct ColdReplyCollector(wire::ColdReplyCollector);
+pub struct ColdReplyCollector(ColdReplyCollectorInner);
 
 impl ColdReplyCollector {
     /// Starts collecting the reply to `unsigned`, signed for the network `chain`, which spends
@@ -254,22 +308,102 @@ impl ColdReplyCollector {
         unsigned: UnsignedColdTransfer,
         account_key: PublicKey,
     ) -> Result<Self, ColdSignError> {
-        wire::ColdReplyCollector::new(chain, unsigned.to_wire(), account_key).map(Self)
+        wire::ColdReplyCollector::new(chain, unsigned.to_wire(), account_key)
+            .map(|c| Self(ColdReplyCollectorInner::Unrotated(c)))
+    }
+
+    /// Starts collecting the reply to `unsigned` for a rotated PQ account whose active signing key
+    /// `account_key` (`SLH-DSA-256s` / `HybridMlDsa87`) differs from `unsigned.from`.
+    pub fn new_for_rotated(
+        chain: ChainDomain,
+        unsigned: UnsignedColdTransfer,
+        account_key: PublicKey,
+    ) -> Result<Self, ColdSignError> {
+        require_quantum_safe_account(&account_key)?;
+        let mut expected_head = format!(
+            "{}{}",
+            SignedColdTransfer::PREFIX,
+            crate::multipart_qr::b64url_encode(unsigned.signing_digest(&chain).as_bytes())
+        );
+        expected_head.truncate(SignedColdTransfer::PREFIX.len() + 42);
+        Ok(Self(ColdReplyCollectorInner::Rotated {
+            chain,
+            unsigned,
+            account_key,
+            expected_head,
+            parts: crate::multipart_qr::PartCollector::new(),
+        }))
     }
 
     /// Parts collected so far and how many the reply has (`(0, 0)` before the first).
     pub fn progress(&self) -> (usize, usize) {
-        self.0.progress()
+        match &self.0 {
+            ColdReplyCollectorInner::Unrotated(c) => c.progress(),
+            ColdReplyCollectorInner::Rotated { parts, .. } => parts.progress(),
+        }
     }
 
     /// Forgets the parts collected so far.
     pub fn reset(&mut self) {
-        self.0.reset();
+        match &mut self.0 {
+            ColdReplyCollectorInner::Unrotated(c) => c.reset(),
+            ColdReplyCollectorInner::Rotated { parts, .. } => parts.reset(),
+        }
     }
 
     /// Adds one scanned QR code, or pasted text holding several parts or the whole reply.
     pub fn add(&mut self, scanned: &str) -> Result<ColdReplyProgress, ColdSignError> {
-        self.0.add(scanned)
+        match &mut self.0 {
+            ColdReplyCollectorInner::Unrotated(c) => c.add(scanned),
+            ColdReplyCollectorInner::Rotated {
+                chain,
+                unsigned,
+                account_key,
+                expected_head,
+                parts,
+            } => {
+                let res = (|| {
+                    for part in scanned
+                        .split_whitespace()
+                        .filter_map(crate::multipart_qr::parse_part)
+                    {
+                        if part.index == 1 {
+                            let n = part.text.len().min(expected_head.len());
+                            if part.text.as_bytes()[..n] != expected_head.as_bytes()[..n] {
+                                return Err(
+                                    if part.text.starts_with(SignedColdTransfer::RETIRED_PREFIX) {
+                                        ColdSignError::RetiredReplyFormat
+                                    } else if part.text.starts_with(SignedColdTransfer::PREFIX) {
+                                        ColdSignError::DifferentTransfer
+                                    } else {
+                                        ColdSignError::NotAReply
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    match parts.add(scanned) {
+                        crate::multipart_qr::PartProgress::Partial { have, count } => {
+                            Ok(ColdReplyProgress::Partial { have, count })
+                        }
+                        crate::multipart_qr::PartProgress::Whole(code)
+                        | crate::multipart_qr::PartProgress::Complete(code) => {
+                            let signed = SignedColdTransfer::from_uri(&code)?;
+                            let tx = unsigned.attach_verified_signature_for_rotated(
+                                chain,
+                                &signed,
+                                account_key,
+                            )?;
+                            Ok(ColdReplyProgress::Complete(Box::new(tx)))
+                        }
+                    }
+                })();
+                if res.is_err() {
+                    parts.reset();
+                }
+                res
+            }
+        }
     }
 }
 

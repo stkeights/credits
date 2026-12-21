@@ -39,11 +39,11 @@ use std::process;
 
 use xcr_cli::{
     CompletedWalletPairingKind, cli_approve_device_pairing, cli_approve_device_pairing_full_seed,
-    cli_combine_shamir_backup, cli_complete_device_pairing_into_wallet, cli_decrypt_wallet_file,
-    cli_encrypt_wallet_file, cli_export_watch_descriptor, cli_import_watch_descriptor,
-    cli_init_wallet, cli_recover_from_century_backup, cli_recover_from_words,
-    cli_send_compact_fast_payment_for_binding, cli_split_shamir_backup, cli_watch_audit_report,
-    cli_watch_export_tax_csv, prove_address_for_active_account,
+    cli_combine_shamir_backup, cli_complete_device_pairing_into_wallet_verified,
+    cli_decrypt_wallet_file, cli_encrypt_wallet_file, cli_export_watch_descriptor,
+    cli_import_watch_descriptor, cli_init_wallet, cli_recover_from_century_backup,
+    cli_recover_from_words, cli_send_compact_fast_payment_for_binding, cli_split_shamir_backup,
+    cli_watch_audit_report, cli_watch_export_tax_csv, prove_address_for_active_account,
 };
 use xcr_crypto::domain_hash;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
@@ -343,42 +343,250 @@ pub(crate) fn cmd_prove_address(opts: &CliOpts) {
     println!("It shows you control this address. It reveals no balance or history.");
 }
 
+/// Result of verifying an `xcrown1_` ownership proof (direct or rotated `SLH-DSA-256s`, `MD-18`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedAddressProof {
+    /// Address of the cryptographic key that signed the proof (`kp.address()`).
+    pub signing_key_address: xcr_primitives::Address,
+    /// Canonical account address proven by this proof (`rotated_bound_account` when rotated,
+    /// otherwise `signing_key_address`).
+    pub canonical_account: xcr_primitives::Address,
+    /// `Some(account)` when the proof binds a canonical rotated account via `[account:<64-hex>]`.
+    pub rotated_bound_account: Option<xcr_primitives::Address>,
+    /// Exact verified challenge string inside the proof.
+    pub verified_challenge: String,
+}
+
+/// Extracts a trailing `[account:<64-hex>]` canonical account binding produced by
+/// [`xcr_cli::canonical_rotated_ownership_challenge`] (`MD-18`).
+pub(crate) fn extract_rotated_account_tag(
+    signed_challenge: &str,
+) -> Option<xcr_primitives::Address> {
+    let trimmed = signed_challenge.trim();
+    let inner = trimmed.strip_suffix(']')?;
+    let (_, hex) = inner.rsplit_once("[account:")?;
+    let bytes = xcr_sdk::hex_decode_array::<32>(hex)?;
+    Some(xcr_primitives::Address::from_bytes(bytes))
+}
+
+fn address_matches_spec(addr: &xcr_primitives::Address, expected_spec: &str) -> bool {
+    let want = expected_spec.trim();
+    if want.is_empty() {
+        return true;
+    }
+    if let Some(parsed) = xcr_crypto::parse_payable_address(want) {
+        return parsed == *addr;
+    }
+    let lower = want.to_ascii_lowercase();
+    let full = xcr_sdk::hex_encode(addr.as_bytes());
+    lower == full || lower == addr.short_hex().to_ascii_lowercase()
+}
+
+/// Verifies an `xcrown1_` ownership proof against `challenge` and optional `expected_address`,
+/// supporting both direct unrotated accounts and rotated `SLH-DSA-256s` accounts whose signed
+/// challenge carries `[account:<64-hex>]` (`MD-18`).
+pub(crate) fn verify_address_proof_detailed(
+    chain: &xcr_primitives::ChainDomain,
+    proof: &str,
+    challenge: &str,
+    expected_address: &str,
+) -> Result<VerifiedAddressProof, String> {
+    let read =
+        xcr_sdk::read_ownership_proof(chain, proof).map_err(|e| format!("not valid: {e}"))?;
+    let expected_trimmed = expected_address.trim();
+    let expected_full = (!expected_trimmed.is_empty())
+        .then(|| {
+            xcr_crypto::parse_payable_address(expected_trimmed).or_else(|| {
+                xcr_sdk::hex_decode_array::<32>(expected_trimmed)
+                    .map(xcr_primitives::Address::from_bytes)
+            })
+        })
+        .flatten();
+
+    // 1. Direct challenge verification (`verify_ownership(chain, proof, challenge)`).
+    if let Ok(signing_addr) = xcr_sdk::verify_ownership(chain, proof, challenge) {
+        let bound = extract_rotated_account_tag(&read.challenge).filter(|a| *a != signing_addr);
+        let canonical = bound.unwrap_or(signing_addr);
+        if !address_matches_spec(&canonical, expected_trimmed) {
+            return Err(format!(
+                "the proof is valid, but for {} ({}), not {}",
+                canonical.short_hex(),
+                xcr_sdk::hex_encode(canonical.as_bytes()),
+                clean_term(expected_trimmed)
+            ));
+        }
+        return Ok(VerifiedAddressProof {
+            signing_key_address: signing_addr,
+            canonical_account: canonical,
+            rotated_bound_account: bound,
+            verified_challenge: read.challenge,
+        });
+    }
+
+    // 2. Rotated `SLH-DSA-256s` / agile-key ownership proof: verifier passed the raw base
+    //    `--challenge`, while `prove-address` signed `canonical_rotated_ownership_challenge(&acct, challenge)`.
+    let candidate_account = expected_full.or_else(|| extract_rotated_account_tag(&read.challenge));
+    if let Some(bound_acct) = candidate_account {
+        let expected_rotated =
+            xcr_cli::canonical_rotated_ownership_challenge(&bound_acct, challenge);
+        if let Ok(signing_addr) = xcr_sdk::verify_ownership(chain, proof, &expected_rotated) {
+            if !address_matches_spec(&bound_acct, expected_trimmed) {
+                return Err(format!(
+                    "the proof is valid for rotated account {} ({}), not {}",
+                    bound_acct.short_hex(),
+                    xcr_sdk::hex_encode(bound_acct.as_bytes()),
+                    clean_term(expected_trimmed)
+                ));
+            }
+            return Ok(VerifiedAddressProof {
+                signing_key_address: signing_addr,
+                canonical_account: bound_acct,
+                rotated_bound_account: Some(bound_acct),
+                verified_challenge: expected_rotated,
+            });
+        }
+    }
+
+    Err(format!(
+        "not valid: {}",
+        xcr_sdk::OwnershipError::WrongChallenge
+    ))
+}
+
+/// Checks an on-chain [`xcr_sdk::key_rotation::KeyRecord`] against a cryptographically verified
+/// ownership proof when `--node` is explicitly provided (`MD-18`).
+pub(crate) fn verify_onchain_key_binding(
+    verified: &VerifiedAddressProof,
+    record: Option<&xcr_sdk::key_rotation::KeyRecord>,
+) -> Result<String, String> {
+    match (verified.rotated_bound_account, record) {
+        (Some(acct), Some(rec)) => {
+            let active_addr = rec.active_pubkey.to_address();
+            if active_addr != verified.signing_key_address {
+                return Err(format!(
+                    "on-chain key binding MISMATCH for {}: proof was signed by {} but active on-chain key is {} ({}, gen {})",
+                    acct.short_hex(),
+                    verified.signing_key_address.short_hex(),
+                    active_addr.short_hex(),
+                    session::scheme_display_name(rec.active_pubkey.scheme),
+                    rec.generation
+                ));
+            }
+            Ok(format!(
+                "VERIFIED (gen {}, active scheme {}, signing key {})",
+                rec.generation,
+                session::scheme_display_name(rec.active_pubkey.scheme),
+                active_addr.short_hex()
+            ))
+        }
+        (Some(acct), None) => Err(format!(
+            "on-chain key binding FAILED: proof claims rotated account {} signed by {}, but {} has no rotation KeyRecord on-chain",
+            acct.short_hex(),
+            verified.signing_key_address.short_hex(),
+            acct.short_hex()
+        )),
+        (None, Some(rec)) => {
+            let active_addr = rec.active_pubkey.to_address();
+            if active_addr != verified.signing_key_address {
+                return Err(format!(
+                    "on-chain key binding MISMATCH for {}: account rotated to {} ({}, gen {}), so unrotated proof from {} is stale",
+                    verified.canonical_account.short_hex(),
+                    active_addr.short_hex(),
+                    session::scheme_display_name(rec.active_pubkey.scheme),
+                    rec.generation,
+                    verified.signing_key_address.short_hex()
+                ));
+            }
+            Ok(format!(
+                "VERIFIED (gen {}, active scheme {})",
+                rec.generation,
+                session::scheme_display_name(rec.active_pubkey.scheme)
+            ))
+        }
+        (None, None) => Ok(String::from(
+            "VERIFIED (unrotated account; genesis key active)",
+        )),
+    }
+}
+
+/// Finalizes `verify-address-proof` after cryptographic challenge verification (`MD-18`,
+/// `RB2-H6`):
+/// - When `--node`/`--nodes` was supplied (`has_node == true`), checks `verify_onchain_key_binding`
+///   against `onchain_record`.
+/// - When NO node was supplied (`has_node == false`) and `verified.rotated_bound_account.is_some()`,
+///   FAILS CLOSED — rotated-key account bindings MUST NOT be accepted offline without verifying
+///   the on-chain `KeyRecord`!
+pub(crate) fn finalize_address_proof_verification(
+    verified: &VerifiedAddressProof,
+    has_node: bool,
+    onchain_record: Option<&xcr_sdk::key_rotation::KeyRecord>,
+) -> Result<Option<String>, String> {
+    if has_node {
+        verify_onchain_key_binding(verified, onchain_record).map(Some)
+    } else if verified.rotated_bound_account.is_some() {
+        Err(String::from(
+            "Cannot verify rotated-key account binding offline; pass --node <IP:PORT> to verify against on-chain KeyRecord",
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
 /// `xcr-cli verify-address-proof`.
 pub(crate) fn cmd_verify_address_proof(opts: &CliOpts) {
-    let CliOpts {
-        challenge_arg,
-        address_arg,
-        proof_arg,
-        ..
-    } = opts.clone();
+    // `--proof` takes the proof itself or a file that holds it.
+    let proof = if !opts
+        .proof_arg
+        .trim()
+        .starts_with(xcr_sdk::OWNERSHIP_PROOF_PREFIX)
+        && std::path::Path::new(opts.proof_arg.trim()).is_file()
     {
-        // `--proof` takes the proof itself or a file that holds it.
-        let proof = if !proof_arg
-            .trim()
-            .starts_with(xcr_sdk::OWNERSHIP_PROOF_PREFIX)
-            && std::path::Path::new(proof_arg.trim()).is_file()
-        {
-            std::fs::read_to_string(proof_arg.trim()).unwrap_or_default()
-        } else {
-            proof_arg.clone()
-        };
-        match xcr_sdk::verify_ownership(&xcr_wallet::cli_chain(), &proof, &challenge_arg) {
-            Ok(address) => {
-                let full = xcr_sdk::hex_encode(address.as_bytes());
-                let want = address_arg.trim().to_ascii_lowercase();
-                if !want.is_empty() && want != full && want != address.short_hex() {
-                    fail(&format!(
-                        "the proof is valid, but for {} ({full}), not {}",
-                        address.short_hex(),
-                        address_arg.trim()
-                    ));
-                }
-                println!(
-                    "Valid: the holder of this proof controls {} ({full}).",
-                    address.short_hex()
-                );
-            }
-            Err(e) => fail(&format!("not valid: {e}")),
+        std::fs::read_to_string(opts.proof_arg.trim()).unwrap_or_default()
+    } else {
+        opts.proof_arg.clone()
+    };
+    let verified = match verify_address_proof_detailed(
+        &xcr_wallet::cli_chain(),
+        &proof,
+        &opts.challenge_arg,
+        &opts.address_arg,
+    ) {
+        Ok(v) => v,
+        Err(e) => fail(&e),
+    };
+
+    let acct_full = xcr_sdk::hex_encode(verified.canonical_account.as_bytes());
+    let key_full = xcr_sdk::hex_encode(verified.signing_key_address.as_bytes());
+
+    let has_node = opts.explicit_node().is_some() || !opts.explicit_nodes.is_empty();
+    let rec = if has_node {
+        opts.call_rpc(|peer| xcr_cli::key_change::cli_key_record(&verified.canonical_account, peer))
+            .unwrap_or_else(|e| fail(&format!("verify-address-proof RPC failed: {e}")))
+    } else {
+        None
+    };
+    let onchain_status = finalize_address_proof_verification(&verified, has_node, rec.as_ref())
+        .unwrap_or_else(|e| fail(&e));
+
+    if verified.rotated_bound_account.is_some() {
+        println!(
+            "Valid (rotated key proof): cryptographically bound to canonical account {} ({acct_full}).",
+            verified.canonical_account.short_hex()
+        );
+        println!(
+            "Active Signing Key : {} ({key_full})",
+            verified.signing_key_address.short_hex()
+        );
+        if let Some(ref st) = onchain_status {
+            println!("On-Chain Binding   : {st}");
+        }
+    } else {
+        println!(
+            "Valid: the holder of this proof controls {} ({acct_full}).",
+            verified.canonical_account.short_hex()
+        );
+        if let Some(ref st) = onchain_status {
+            println!("On-Chain Binding   : {st}");
         }
     }
 }
@@ -639,22 +847,17 @@ fn run_watch_cli(cmd: &str, tail: &[String]) -> Result<(), String> {
                 .map(PathBuf::from)
                 .or(out_path)
                 .ok_or_else(|| {
-                    String::from("usage: xcr-cli import-watch-key <watch_file> <xcrwatch1:...>")
+                    String::from(
+                        "usage: xcr-cli import-watch-key <watch_file> <- | @owner-only-file> (or omit to enter at hidden prompt)",
+                    )
                 })?;
-            let mut raw_uri = positionals
+            let raw_opt = positionals
                 .get(1)
                 .cloned()
                 .or(viewing_uri)
-                .map(ZeroizingString::new)
-                .ok_or_else(|| {
-                    String::from("usage: xcr-cli import-watch-key <watch_file> <xcrwatch1:...>")
-                })?;
-            if raw_uri.as_str() == "-" || raw_uri.as_str().starts_with('@') {
-                raw_uri = input
-                    .resolve_secret_arg("xcrwatch1", raw_uri.as_str())
-                    .map_err(|e| e.to_string())?;
-            }
-            let desc = cli_import_watch_descriptor(&watch_file, raw_uri.as_str())
+                .map(ZeroizingString::new);
+            let resolved_uri = resolve_watch_import_uri(raw_opt, &input)?;
+            let desc = cli_import_watch_descriptor(&watch_file, resolved_uri.as_str())
                 .map_err(|e| format!("import-watch-key failed: {e}"))?;
             print_imported_watch_descriptor(&watch_file, &desc);
             Ok(())
@@ -879,32 +1082,88 @@ pub(crate) fn open_untrusted_wallet_for_cli(
     )
 }
 
+/// Resolves the `xcrwatch1:...` viewing descriptor for `import-watch-key` fail-closed (`MD-19`):
+/// - Rejects any raw inline descriptor literal passed directly on `argv` (whether positional or
+///   via `--viewing-key` / `--code`) so viewing keys never leak into process listings.
+/// - Accepts `"-"` (stdin), `"@<owner-only-file>"`, or `None` (hidden TTY prompt / stdin).
+pub(crate) fn resolve_watch_import_uri(
+    raw_opt: Option<ZeroizingString>,
+    input: &PassphraseInput,
+) -> Result<ZeroizingString, String> {
+    match raw_opt {
+        None => {
+            let line = input
+                .next("Watch-only descriptor (xcrwatch1:...): ")
+                .map_err(|e| e.to_string())?;
+            let trimmed = ZeroizingString::new(line.as_str().trim().to_owned());
+            if trimmed.is_empty() {
+                return Err(String::from("watch-only descriptor input is empty"));
+            }
+            Ok(trimmed)
+        }
+        Some(raw) => {
+            let s = raw.as_str();
+            if s == "-" || s.starts_with('@') {
+                input
+                    .resolve_secret_arg("xcrwatch1", s)
+                    .map_err(|e| e.to_string())
+            } else {
+                Err(String::from(
+                    "refusing raw inline watch descriptor on argv: viewing keys expose full transaction history in process listings. Pass `-` (stdin), `@<owner-only-file>`, or omit the second argument to enter it at a hidden TTY prompt.",
+                ))
+            }
+        }
+    }
+}
+
+/// Resolves the operator `node.wallet` / `miner.wallet` path for `sweep-node-wallet` (`HI-30`):
+/// when the destination wallet was unlocked under a duress decoy PIN (`SlotRole::Decoy`), returns
+/// `Ok(None)` IMMEDIATELY without reading or probing `--data-dir` so coercers cannot discover or
+/// drain operator funds.
+pub(crate) fn resolve_sweep_source_for_role(
+    data_dir: &Path,
+    dest_role: xcr_sdk::SlotRole,
+) -> Result<Option<PathBuf>, String> {
+    if dest_role.is_decoy() {
+        return Ok(None);
+    }
+    if data_dir.is_file() {
+        Ok(Some(data_dir.to_path_buf()))
+    } else if data_dir.join("node.wallet").is_file() {
+        Ok(Some(data_dir.join("node.wallet")))
+    } else if data_dir.join("miner.wallet").is_file() {
+        Ok(Some(data_dir.join("miner.wallet")))
+    } else {
+        Err(format!(
+            "sweep-node-wallet: neither `node.wallet` nor `miner.wallet` found in {}",
+            data_dir.display()
+        ))
+    }
+}
+
 /// `xcr-cli sweep-node-wallet --data-dir <node-dir> --wallet <destination-wallet> [--memo TEXT]`
-/// (`IFR-02`): reads a node/miner wallet file (`node.wallet` or `miner.wallet`) from `--data-dir`
-/// with owner-only permissions via [`xcr_cli::WalletVault::open_untrusted_file`] and sweeps its
-/// entire spendable balance to `--wallet`'s stealth receiving address.
+/// (`IFR-02`, `HI-30`): reads a node/miner wallet file (`node.wallet` or `miner.wallet`) from
+/// `--data-dir` with owner-only permissions via [`xcr_cli::WalletVault::open_untrusted_file`] and
+/// sweeps its entire spendable balance to `--wallet`'s stealth receiving address. Under a duress
+/// decoy PIN (`SlotRole::Decoy`), refuses touching `--data-dir/{node,miner}.wallet` and prints an
+/// indistinguishable empty-balance message.
 pub(crate) fn cmd_sweep_node_wallet(opts: &CliOpts) {
     let Some(ref data_dir) = opts.node_data_dir else {
         fail("sweep-node-wallet requires `--data-dir <NODE_DATA_DIR>`");
     };
-    let node_wallet_path = if data_dir.is_file() {
-        data_dir.clone()
-    } else if data_dir.join("node.wallet").is_file() {
-        data_dir.join("node.wallet")
-    } else if data_dir.join("miner.wallet").is_file() {
-        data_dir.join("miner.wallet")
-    } else {
-        fail(&format!(
-            "sweep-node-wallet: neither `node.wallet` nor `miner.wallet` found in {}",
-            data_dir.display()
-        ));
-    };
-
+    // `HI-30`: Unlock destination wallet FIRST so `SlotRole::Decoy` NEVER touches or discloses
+    // `--data-dir/{node,miner}.wallet`!
     let dest_unlocked = opts.unlock_wallet().unwrap_or_else(|e| {
         fail(&format!(
             "sweep-node-wallet failed opening destination wallet: {e}"
         ))
     });
+    let Some(node_wallet_path) =
+        resolve_sweep_source_for_role(data_dir, dest_unlocked.role()).unwrap_or_else(|e| fail(&e))
+    else {
+        println!("No spendable node wallet balance found.");
+        return;
+    };
     let dest_account = dest_unlocked.account_address(opts.wallet_path.path());
     let dest_stealth_uri = xcr_sdk::stealth_keypair(dest_unlocked.network_seed())
         .meta_address()
@@ -1186,11 +1445,16 @@ pub(crate) fn cmd_pair_receive(opts: &CliOpts) {
         Some(xcr_primitives::Address::from_bytes(bytes))
     };
 
-    match cli_complete_device_pairing_into_wallet(
+    let verify_node = opts
+        .explicit_node()
+        .or_else(|| opts.explicit_nodes.first().copied());
+    match cli_complete_device_pairing_into_wallet_verified(
         receiver,
         &bundle_uri,
         &confirm_words,
         expected_sender.as_ref(),
+        None,
+        verify_node,
         &opts.wallet_path,
     ) {
         Ok(done) => {
@@ -1364,6 +1628,182 @@ mod tests {
         assert_eq!(
             decoy_node_sess.active_account().scheme(),
             xcr_crypto::SignatureScheme::HybridSchnorr25519MlDsa65
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hi30_sweep_node_wallet_decoy_refuses_touching_operator_node_wallet() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_hi30_sweep_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        xcr_secrets::create_owner_only_dir(&dir).unwrap();
+        let node_wallet = dir.join("node.wallet");
+        xcr_secrets::write_owner_only_file(&node_wallet, b"dummy").unwrap();
+
+        // Decoy MUST return `Ok(None)` without opening or acknowledging `node.wallet`!
+        assert_eq!(
+            resolve_sweep_source_for_role(&dir, xcr_sdk::SlotRole::Decoy).unwrap(),
+            None
+        );
+        // Primary (`Guarded` / `Alone`) resolves `node.wallet` normally.
+        assert_eq!(
+            resolve_sweep_source_for_role(&dir, xcr_sdk::SlotRole::Guarded).unwrap(),
+            Some(node_wallet)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn md18_verify_address_proof_supports_rotated_slh_dsa_256s_and_onchain_binding() {
+        let chain = NetworkProfile::Mainnet.chain_domain();
+        let seed = [0x61u8; 32];
+        let canonical_acct = xcr_sdk::account_keypair(&seed).address();
+        let mut slh_kp =
+            xcr_sdk::account_keypair_for_scheme(&seed, xcr_crypto::SignatureScheme::SlhDsa256s)
+                .unwrap();
+        let slh_pk = slh_kp.public_key();
+        let slh_addr = slh_kp.address();
+        assert_ne!(canonical_acct, slh_addr);
+
+        let challenge = "ExchangeX-KYC-2027-nonce-99";
+        let (proved_acct, _eff_chal, proof) =
+            prove_address_for_active_account(&chain, canonical_acct, &mut slh_kp, challenge)
+                .unwrap();
+        assert_eq!(proved_acct, canonical_acct);
+
+        // 1. Verifies with explicit `--address <canonical_account>` + raw base `--challenge`!
+        let acct_hex = xcr_sdk::hex_encode(canonical_acct.as_bytes());
+        let v_with_addr =
+            verify_address_proof_detailed(&chain, &proof, challenge, &acct_hex).unwrap();
+        assert_eq!(v_with_addr.canonical_account, canonical_acct);
+        assert_eq!(v_with_addr.signing_key_address, slh_addr);
+        assert_eq!(v_with_addr.rotated_bound_account, Some(canonical_acct));
+
+        // 2. Verifies even WITHOUT `--address`, extracting `[account:<64-hex>]` safely!
+        let v_no_addr = verify_address_proof_detailed(&chain, &proof, challenge, "").unwrap();
+        assert_eq!(v_no_addr.canonical_account, canonical_acct);
+        assert_eq!(v_no_addr.signing_key_address, slh_addr);
+        assert_eq!(v_no_addr.rotated_bound_account, Some(canonical_acct));
+
+        // 3. Adversarial: wrong challenge or wrong `--address` MUST fail closed!
+        assert!(verify_address_proof_detailed(&chain, &proof, "other-nonce", &acct_hex).is_err());
+        let other_hex =
+            xcr_sdk::hex_encode(xcr_primitives::Address::from_bytes([0x99; 32]).as_bytes());
+        assert!(verify_address_proof_detailed(&chain, &proof, challenge, &other_hex).is_err());
+
+        // 4. On-chain KeyRecord binding check accepts matching active SLH-DSA-256s key and
+        //    rejects missing or mismatched KeyRecords!
+        let matching_rec = xcr_sdk::key_rotation::KeyRecord {
+            active_pubkey: slh_pk,
+            generation: 2,
+            escape_root: None,
+            escape_signed_only: false,
+        };
+        assert!(verify_onchain_key_binding(&v_with_addr, Some(&matching_rec)).is_ok());
+        assert!(verify_onchain_key_binding(&v_with_addr, None).is_err());
+
+        let stale_rec = xcr_sdk::key_rotation::KeyRecord {
+            active_pubkey: xcr_sdk::account_keypair(&[0x77u8; 32]).public_key(),
+            ..matching_rec
+        };
+        assert!(verify_onchain_key_binding(&v_with_addr, Some(&stale_rec)).is_err());
+
+        // 5. RB2-H6: Offline `verify-address-proof` (`has_node == false`) MUST FAIL CLOSED for
+        //    rotated-key proofs (never returning Ok without on-chain KeyRecord verification!),
+        //    while succeeding when `has_node == true` and `KeyRecord` matches.
+        let offline_rot_err =
+            finalize_address_proof_verification(&v_with_addr, false, None).unwrap_err();
+        assert_eq!(
+            offline_rot_err,
+            "Cannot verify rotated-key account binding offline; pass --node <IP:PORT> to verify against on-chain KeyRecord"
+        );
+        assert!(
+            finalize_address_proof_verification(&v_with_addr, true, Some(&matching_rec)).is_ok()
+        );
+        assert!(finalize_address_proof_verification(&v_with_addr, true, None).is_err());
+        assert!(finalize_address_proof_verification(&v_with_addr, true, Some(&stale_rec)).is_err());
+
+        // 6. Unrotated proof still verifies directly offline and fails if on-chain key rotated away.
+        let mut unrot_kp = xcr_sdk::account_keypair(&seed);
+        let (_, _, unrot_proof) =
+            prove_address_for_active_account(&chain, canonical_acct, &mut unrot_kp, challenge)
+                .unwrap();
+        let v_unrot =
+            verify_address_proof_detailed(&chain, &unrot_proof, challenge, &acct_hex).unwrap();
+        assert_eq!(v_unrot.canonical_account, canonical_acct);
+        assert_eq!(v_unrot.rotated_bound_account, None);
+        assert_eq!(
+            finalize_address_proof_verification(&v_unrot, false, None),
+            Ok(None)
+        );
+        assert!(verify_onchain_key_binding(&v_unrot, None).is_ok());
+        assert!(verify_onchain_key_binding(&v_unrot, Some(&matching_rec)).is_err());
+    }
+
+    #[test]
+    fn md19_import_watch_key_rejects_raw_inline_argv_and_accepts_stdin_or_at_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_md19_watch_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        xcr_secrets::create_owner_only_dir(&dir).unwrap();
+        let watch_file = dir.join("audit.watch");
+
+        // Raw positional `xcrwatch1:...` MUST fail closed!
+        let err = run_watch_cli(
+            "import-watch-key",
+            &[
+                watch_file.to_string_lossy().into_owned(),
+                "xcrwatch1:deadbeef".to_owned(),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("refusing raw inline watch descriptor"),
+            "{err}"
+        );
+
+        // Raw `--viewing-key xcrwatch1:...` MUST also fail closed!
+        let err_flag = run_watch_cli(
+            "import-watch-key",
+            &[
+                watch_file.to_string_lossy().into_owned(),
+                "--viewing-key".to_owned(),
+                "xcrwatch1:deadbeef".to_owned(),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            err_flag.contains("refusing raw inline watch descriptor"),
+            "{err_flag}"
+        );
+
+        // `-` via stdin and `@<owner-only-file>` both succeed!
+        let stdin_input = PassphraseInput::from_lines_for_test(&["xcrwatch1:sample"]);
+        assert_eq!(
+            resolve_watch_import_uri(Some(ZeroizingString::from("-")), &stdin_input)
+                .unwrap()
+                .as_str(),
+            "xcrwatch1:sample"
+        );
+        let uri_file = dir.join("watch.uri");
+        xcr_secrets::write_owner_only_file(&uri_file, b"xcrwatch1:fromfile\n").unwrap();
+        let at_spec = format!("@{}", uri_file.display());
+        assert_eq!(
+            resolve_watch_import_uri(
+                Some(ZeroizingString::from(at_spec)),
+                &PassphraseInput::Terminal
+            )
+            .unwrap()
+            .as_str(),
+            "xcrwatch1:fromfile"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

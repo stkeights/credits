@@ -173,7 +173,7 @@ pub fn run(
         OfflineAction::RemoveRelayed { tx_id } => remove_relayed(&mut s, &tx_id),
         OfflineAction::PassOn { code } => pass_on(&mut s, &code),
         OfflineAction::Refresh => {
-            view.online = refresh_network(&mut s);
+            view.online = refresh_network(&mut s)?;
             Ok(String::new())
         }
     };

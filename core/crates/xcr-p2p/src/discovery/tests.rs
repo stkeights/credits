@@ -461,7 +461,7 @@ fn hole_punch_bounds_target_validation_relay_cap_and_krpc_tx_id_verification() {
     }
     assert_eq!(relay.peer_count(), HolePunchRelay::MAX_PEERS);
 
-    // 3. `query_mainline_dht_endpoints` verifies the 2-byte KRPC `t` transaction ID and sender.
+    // 3. `query_mainline_dht_endpoints` verifies the 8-byte KRPC `t` transaction ID and sender (`LO-08`).
     let router_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let attacker_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let router_addr = router_sock.local_addr().unwrap();
@@ -473,7 +473,7 @@ fn hole_punch_bounds_target_validation_relay_cap_and_krpc_tx_id_verification() {
         let mut buf = [0u8; 1_500];
         let (n, client_addr) = router_sock.recv_from(&mut buf).unwrap();
         let q = decode_krpc_peers_and_nodes(&buf[..n]).unwrap();
-        assert_eq!(q.tx_id.len(), 2);
+        assert_eq!(q.tx_id.len(), 8);
 
         // Attacker from an unqueried socket replays the exact `tx_id` with a poisoned peer:
         let spoof_src_reply =
@@ -482,8 +482,9 @@ fn hole_punch_bounds_target_validation_relay_cap_and_krpc_tx_id_verification() {
             .send_to(&spoof_src_reply, client_addr)
             .unwrap();
 
-        // Router sends a forged reply with wrong 2-byte `tx_id`:
-        let wrong_tx = [q.tx_id[0].wrapping_add(1), q.tx_id[1]];
+        // Router sends a forged reply with wrong 8-byte `tx_id`:
+        let mut wrong_tx = q.tx_id.clone();
+        wrong_tx[0] = wrong_tx[0].wrapping_add(1);
         let wrong_tx_reply =
             encode_get_peers_response(&wrong_tx, &[0xbb; 20], &[poisoned_peer], &[], b"");
         router_sock.send_to(&wrong_tx_reply, client_addr).unwrap();
@@ -1315,5 +1316,143 @@ fn discovery_mainline_dht_filters_private_peers_and_bounds_announces() {
         found,
         vec!["8.8.8.8:9501".parse::<SocketAddr>().unwrap()],
         "private/loopback peers must be filtered from DHT walk output"
+    );
+}
+
+#[test]
+fn discovery_dyadic_top_down_stops_early_and_falls_back_to_tier0_for_small_swarms_s4_01() {
+    use crate::mainline_dht::{
+        DHT_DYADIC_TIERS, DHT_SHARD_EPOCH_SECS, DYADIC_BOOTSTRAP_EARLY_STOP_PEERS,
+        dyadic_dht_infohash, dyadic_shard_for_node,
+    };
+    use xcr_consensus::NetworkProfile;
+    use xcr_primitives::Hash32;
+
+    let utc_day = 20_850u64;
+    let now_unix = utc_day * DHT_SHARD_EPOCH_SECS + 1_800;
+    let node_id = Hash32([0x49; 32]);
+    let tier15 = DHT_DYADIC_TIERS - 1;
+    let shard15 = dyadic_shard_for_node(&node_id, utc_day, tier15);
+    let ih15 = dyadic_dht_infohash(NetworkProfile::Mainnet, utc_day, tier15, shard15);
+    let ih0 = dyadic_dht_infohash(NetworkProfile::Mainnet, utc_day, 0, 0);
+
+    // 1. Populated high tier (Tier 15): stops immediately after Tier 15 with >= 8 peers.
+    let router = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let router_addr = router.local_addr().unwrap();
+    router
+        .set_read_timeout(Some(Duration::from_millis(600)))
+        .unwrap();
+    let srv = std::thread::spawn(move || {
+        let mut buf = [0u8; 2_048];
+        let deadline = Instant::now() + Duration::from_millis(700);
+        let tier15_peers: Vec<SocketAddrV4> = (1..=8u8)
+            .map(|i| SocketAddrV4::new(Ipv4Addr::new(45, 88, i, 7), 9501))
+            .collect();
+        while Instant::now() < deadline {
+            let Ok((n, src)) = router.recv_from(&mut buf) else {
+                break;
+            };
+            let Some(q) = decode_krpc_peers_and_nodes(&buf[..n]) else {
+                continue;
+            };
+            if q.query_method.as_deref() != Some("get_peers") {
+                continue;
+            }
+            const KEY: &[u8] = b"9:info_hash20:";
+            let Some(pos) = buf[..n].windows(KEY.len()).position(|w| w == KEY) else {
+                continue;
+            };
+            let ih = &buf[pos + KEY.len()..pos + KEY.len() + 20];
+            let peers_slice: &[SocketAddrV4] = if ih == ih15 { &tier15_peers } else { &[] };
+            let reply = encode_get_peers_response(&q.tx_id, &[0xbb; 20], peers_slice, &[], b"tok");
+            let _ = router.send_to(&reply, src);
+        }
+    });
+
+    let report = discover_via_dyadic_mainline_dht_with_report(
+        NetworkProfile::Mainnet,
+        &node_id,
+        &[router_addr],
+        now_unix,
+        None,
+        1_000_000_000,
+        Duration::from_millis(500),
+    )
+    .unwrap();
+    srv.join().unwrap();
+    assert!(report.stopped_early);
+    assert!(report.peers.len() >= DYADIC_BOOTSTRAP_EARLY_STOP_PEERS);
+    assert_eq!(report.queried_tiers, vec![tier15]);
+
+    // 2. Small Genesis swarm where ONLY Tier 0 holds peers: cold node descends cleanly to Tier 0!
+    let router2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let router2_addr = router2.local_addr().unwrap();
+    router2
+        .set_read_timeout(Some(Duration::from_millis(1_500)))
+        .unwrap();
+    let srv2 = std::thread::spawn(move || {
+        let mut buf = [0u8; 2_048];
+        let deadline = Instant::now() + Duration::from_millis(1_800);
+        let tier0_peers: Vec<SocketAddrV4> = vec!["8.8.4.4:9501".parse().unwrap()];
+        while Instant::now() < deadline {
+            let Ok((n, src)) = router2.recv_from(&mut buf) else {
+                break;
+            };
+            let Some(q) = decode_krpc_peers_and_nodes(&buf[..n]) else {
+                continue;
+            };
+            if q.query_method.as_deref() != Some("get_peers") {
+                continue;
+            }
+            const KEY: &[u8] = b"9:info_hash20:";
+            let Some(pos) = buf[..n].windows(KEY.len()).position(|w| w == KEY) else {
+                continue;
+            };
+            let ih = &buf[pos + KEY.len()..pos + KEY.len() + 20];
+            let peers_slice: &[SocketAddrV4] = if ih == ih0 { &tier0_peers } else { &[] };
+            let reply = encode_get_peers_response(&q.tx_id, &[0xcc; 20], peers_slice, &[], b"tok0");
+            let _ = router2.send_to(&reply, src);
+        }
+    });
+
+    let genesis_peers = discover_via_dyadic_mainline_dht(
+        NetworkProfile::Mainnet,
+        &node_id,
+        &[router2_addr],
+        now_unix,
+        None,
+        64,
+        Duration::from_millis(1_500),
+    )
+    .unwrap();
+    srv2.join().unwrap();
+    assert!(
+        genesis_peers.contains(&"8.8.4.4:9501".parse().unwrap()),
+        "small Genesis swarm must descend to Tier 0 and find Tier-0 peers: {genesis_peers:?}"
+    );
+
+    // 3. `HI-20` + `LO-08`: Even on a short 500 ms budget against a completely silent router
+    //    (0 replies), Tier 0 MUST still be queried AND `announced_tiers` MUST stay empty!
+    let silent_router = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let silent_addr = silent_router.local_addr().unwrap();
+    let silent_report = discover_via_dyadic_mainline_dht_with_report(
+        NetworkProfile::Mainnet,
+        &node_id,
+        &[silent_addr],
+        now_unix,
+        Some(9501),
+        64,
+        Duration::from_millis(500),
+    )
+    .unwrap();
+    assert!(
+        silent_report.queried_tiers.contains(&0),
+        "Tier 0 must not be starved on a 500 ms budget: {:?}",
+        silent_report.queried_tiers
+    );
+    assert!(
+        silent_report.announced_tiers.is_empty(),
+        "0 replies must NOT be counted in announced_tiers: {:?}",
+        silent_report.announced_tiers
     );
 }

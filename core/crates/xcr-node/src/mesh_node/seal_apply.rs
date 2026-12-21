@@ -43,11 +43,14 @@
 
 use super::*;
 
+#[cfg(test)]
 use xcr_epoch_kernel::consensus_driver::{
     EpochSealCommitPlan, SealApplyStepError, VerifiedSealApplyInput,
 };
+#[cfg(test)]
+use xcr_epoch_kernel::seal::RelaySealContext;
+use xcr_epoch_kernel::seal::SupplyBeforeSeal;
 pub(crate) use xcr_epoch_kernel::seal::VerifiedSeal;
-use xcr_epoch_kernel::seal::{RelaySealContext, SupplyBeforeSeal};
 use xcr_epoch_kernel::seal_apply_plan;
 use xcr_ledger_executor::hygiene::ConsensusExcludedAccounts;
 
@@ -57,10 +60,22 @@ pub(crate) fn supply_before_seal(ledger: &PersistentLedger) -> SupplyBeforeSeal 
     seal_apply_plan::supply_before_seal(ledger)
 }
 
-/// Miners with prior settled PoNC rewards in `ledger.miner_balances`, used for 3-cohort
-/// Sybil warm-up gating (`SR-03`).
-pub(crate) fn proven_miners_of(ledger: &PersistentLedger) -> BTreeSet<Address> {
-    seal_apply_plan::proven_miners_of(ledger)
+/// Miners in `verified` with prior settled PoNC rewards in `ledger.miner_balances`, used for
+/// 3-cohort Sybil warm-up gating (`SR-03`, `O(|verified|)`).
+pub(crate) fn proven_miners_for_seal(
+    ledger: &PersistentLedger,
+    verified: &VerifiedSeal,
+) -> BTreeSet<Address> {
+    seal_apply_plan::proven_miners_for_seal(ledger, verified)
+}
+
+/// Miners among `candidates` with prior settled PoNC rewards in `ledger.miner_balances` (`SR-03`).
+#[cfg(test)]
+pub(crate) fn proven_miners_for_candidates<'a>(
+    ledger: &PersistentLedger,
+    candidates: impl IntoIterator<Item = &'a Address>,
+) -> BTreeSet<Address> {
+    seal_apply_plan::proven_miners_for_candidates(ledger, candidates)
 }
 
 /// Checks every share of a seal for `sealing_epoch` (`xcr_epoch_kernel::seal::verify_seal_shares`).
@@ -277,29 +292,6 @@ pub(crate) fn tidy_ledger_after_seal_consensus(
     Ok(needs_compaction)
 }
 
-/// Legacy compatibility shim routing straight through [`tidy_ledger_after_seal_consensus`] with
-/// `ConsensusExcludedAccounts::from_consensus_inputs` (strictly fail-closed, `C-C02`).
-#[allow(dead_code)]
-pub(crate) fn tidy_ledger_after_seal_with_hygiene(
-    ledger: &mut PersistentLedger,
-    sealed_epoch: EpochId,
-    seal_time_unix: u64,
-    consensus_excluded_accounts: BTreeSet<Address>,
-    persist_wal_compaction: bool,
-) -> io::Result<bool> {
-    let excluded = ConsensusExcludedAccounts::from_consensus_inputs(
-        consensus_excluded_accounts,
-        std::iter::empty(),
-    );
-    tidy_ledger_after_seal_consensus(
-        ledger,
-        sealed_epoch,
-        seal_time_unix,
-        &excluded,
-        persist_wal_compaction,
-    )
-}
-
 /// Drops contracts that closed long enough before the seal of `sealed_epoch`, runs consensus-only
 /// post-seal hygiene, and rewrites the WAL as a streaming checkpoint when due.
 #[allow(dead_code)]
@@ -322,7 +314,10 @@ pub(crate) fn tidy_ledger_after_seal(
 /// and seed: pays the epoch's rewards and `settled_fees`, elects the next epoch's committee and
 /// moves to the next epoch. `seal_time_unix` is the time the seal itself carries, so every node
 /// that applies it does exactly the same thing whatever its own clock says.
-#[cfg_attr(not(test), allow(dead_code))]
+///
+/// `[MD-21]`: Strictly `#[cfg(test)]`; production seal application runs exclusively through
+/// `ConsensusCoordinator::apply_verified_seal`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_verified_seal(
     rules: &mut RuleSchedule,
@@ -374,7 +369,8 @@ pub(crate) fn apply_verified_seal(
 }
 
 /// [`apply_verified_seal`] with optional [`RelaySealContext`] for networks where
-/// `ProtocolRules::edge_relay_rewards` is active.
+/// `ProtocolRules::edge_relay_rewards` is active (`[MD-21]` test-only).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_verified_seal_with_relay(
     rules: &mut RuleSchedule,
@@ -427,7 +423,9 @@ pub(crate) fn apply_verified_seal_with_relay(
     )
 }
 
-/// [`apply_verified_seal_with_relay`] parameterized by active `shard_id` (`ShardSplitController`).
+/// [`apply_verified_seal_with_relay`] parameterized by active `shard_id` (`ShardSplitController`,
+/// `[MD-21]` test-only).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_verified_seal_with_relay_on_shard(
     _shard_id: u16,
@@ -492,11 +490,11 @@ pub(crate) struct AppliedSealRuntimeDelta {
 }
 
 /// Applies a verified epoch seal indivisibly through `xcr-protocol`'s sole §3.4 consensus driver
-/// [`xcr_epoch_kernel::consensus_driver::apply_verified_seal_step`] (`BI-C03`, `06 HIGH-06`).
+/// [`xcr_epoch_kernel::consensus_driver::EpochSealCommitPlan`] (`BI-C03`, `06 HIGH-06`).
 ///
-/// Guarantees that `*endurance_pool`, `*unsettled_fee_bits`, `*rules`, `*committee`,
-/// `*active_epoch`, and `stealth_announcements` are NEVER mutated unless `apply_verified_seal_step`
-/// validates and commits the complete WAL stage cleanly!
+/// `[MD-21]`: Strictly `#[cfg(test)]`; `ConsensusCoordinator::apply_verified_seal` is the sole
+/// production entrypoint.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_verified_seal_with_clock(
     rules: &mut RuleSchedule,
@@ -582,6 +580,8 @@ pub(crate) fn apply_verified_seal_with_clock(
         epoch_interval_ms,
         seal_pool_anchor,
         extra_wal_records: &extra_wal_records,
+        lane_counts: xcr_epoch_kernel::consensus_driver::ConsensusLaneCounts::zero(),
+        excluded_validators: None,
     };
 
     let plan = EpochSealCommitPlan::from_apply_input(&input);
@@ -620,11 +620,6 @@ pub(crate) fn apply_verified_seal_with_clock(
     for (addr, ann) in &legacy_out.new_announcements {
         stealth_announcements.insert(*addr, ann.clone());
     }
-
-    let _ = ledger.prune_closed_contracts(
-        seal_time_unix,
-        xcr_epoch_kernel::CLOSED_CONTRACT_PRUNE_GRACE_SECS,
-    );
 
     *last_seal_shares = sealed_shares.to_vec();
     if let Some(dir) = data_dir {

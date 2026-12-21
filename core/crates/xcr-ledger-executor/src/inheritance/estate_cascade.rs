@@ -145,6 +145,19 @@ pub fn pay_estate(
     stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
     data_dir: Option<&Path>,
 ) -> io::Result<Vec<(Address, StealthAnnouncement)>> {
+    // `CR-17`: Promote cold-evicted estate owner and heir accounts before estate payout.
+    if ledger.has_cold_evicted_accounts() {
+        let mut cold: Vec<Address> = Vec::new();
+        if !ledger.accounts.contains_key(&owner) {
+            cold.push(owner);
+        }
+        for alloc in &policy.allocations {
+            if !ledger.accounts.contains_key(&alloc.destination) {
+                cold.push(alloc.destination);
+            }
+        }
+        ledger.promote_cold_accounts(&cold)?;
+    }
     let output = xcr_state_transition::estate_cascade::pay_estate_records(
         tx_anchor, owner, policy, amount, ledger,
     );
@@ -161,6 +174,30 @@ pub fn close_due_estate_windows(
     data_dir: Option<&Path>,
     epoch: EpochId,
 ) -> io::Result<()> {
+    // `CR-17`: Promote cold-evicted due estate-escrow owners and their heirs BEFORE
+    // `close_due_estate_windows_records` inspects `ledger.accounts`.
+    if ledger.has_cold_evicted_accounts() {
+        let mut cold: Vec<Address> = Vec::new();
+        for (&owner, escrow) in &ledger.estate_escrows {
+            if !escrow.cascaded && escrow.window_closes_at() <= epoch.0 {
+                if !ledger.accounts.contains_key(&owner) {
+                    cold.push(owner);
+                }
+                if let Some(policy) = ledger
+                    .legacy_states
+                    .get(&owner)
+                    .and_then(|s| s.policy.as_ref())
+                {
+                    for alloc in &policy.allocations {
+                        if !ledger.accounts.contains_key(&alloc.destination) {
+                            cold.push(alloc.destination);
+                        }
+                    }
+                }
+            }
+        }
+        ledger.promote_cold_accounts(&cold)?;
+    }
     let output = xcr_state_transition::estate_cascade::close_due_estate_windows_records(
         chain, ledger, epoch,
     );

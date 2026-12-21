@@ -939,3 +939,67 @@ fn an_outbox_written_before_tries_were_kept_still_reads() {
     assert_eq!(log.entries()[0].kind, K_HEADER);
     assert_eq!(load_book(&dir, seed), book);
 }
+
+#[test]
+fn hi29_refresh_network_and_cancel_relayed_propagate_book_save_errors() {
+    let dir = temp("hi29_offline_save_err");
+    let seed = [0x3d; 32];
+    let code = signed_for_relay(&dir, seed, 2);
+    let book = load_book(&dir, seed);
+    let tx_id = code.id;
+    let kp = xcr_sdk::account_keypair(&seed);
+    let me = kp.address();
+
+    // Fake node confirms `tx_id` is already settled on-chain so BOTH `refresh_network` and
+    // `cancel_relayed` mutate `o.status = "settled"` and attempt `s.save()`.
+    let node = FakeNode::start(move |req| match req {
+        NodeRpcRequest::ListOfflineAllowances { .. } => {
+            Some(NodeRpcResponse::OfflineAllowanceStates { states: Vec::new() })
+        }
+        NodeRpcRequest::InspectQuery { .. } => Some(inspect(Some(tx_id))),
+        _ => None,
+    });
+    let mut offline_ctx = ctx(&dir, seed, 1_900_000_500);
+    offline_ctx.node = node.addr;
+
+    let unwritable_path = dir.join("dir_blocking_save");
+    fs::create_dir_all(&unwritable_path).unwrap();
+
+    // 1. `refresh_network` must return Err instead of silently dropping `s.save()` failure.
+    let mut s_refresh = Session {
+        ctx: &offline_ctx,
+        seed,
+        me,
+        my_pubkey: kp.public_key(),
+        path: unwritable_path.clone(),
+        book: book.clone(),
+        rules: network_rules("practice"),
+        unreadable: false,
+    };
+    let err_refresh = refresh_network(&mut s_refresh)
+        .expect_err("HI-29: refresh_network must propagate s.save() failure");
+    assert!(
+        err_refresh.contains("Couldn't save your record of offline payments"),
+        "unexpected refresh_network error: {err_refresh}"
+    );
+
+    // 2. `cancel_relayed` must return the save error instead of swallowing `s.save()` failure.
+    let mut s_cancel = Session {
+        ctx: &offline_ctx,
+        seed,
+        me,
+        my_pubkey: kp.public_key(),
+        path: unwritable_path,
+        book,
+        rules: network_rules("practice"),
+        unreadable: false,
+    };
+    let err_cancel = cancel_relayed(&mut s_cancel, &tx_id)
+        .expect_err("HI-29: cancel_relayed must propagate s.save() failure");
+    assert!(
+        err_cancel.contains("Couldn't save your record of offline payments"),
+        "unexpected cancel_relayed error: {err_cancel}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

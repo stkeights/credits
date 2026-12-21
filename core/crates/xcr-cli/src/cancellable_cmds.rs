@@ -34,6 +34,8 @@
 
 //! `xcr-cli send-cancellable`, `cancel-send` and `pending-sends`.
 
+use std::path::{Path, PathBuf};
+
 use xcr_cli::cancellable::{
     CancellableBook, cancel_send_with_seed, cancellable_recipient, list_pending, receipt_message,
     send_cancellable_with_seed, send_outcome, window_label,
@@ -43,12 +45,22 @@ use xcr_primitives::Amount;
 
 use super::{CliOpts, clean_term, fail};
 
+/// Role-isolated `<wallet>.cancellable` path (`HI-30`).
+pub(crate) fn scoped_cancellable_book_path(
+    wallet_path: &Path,
+    seed: &[u8; 32],
+    role: xcr_sdk::SlotRole,
+) -> PathBuf {
+    xcr_cli::cli_sidecar_path_for_role(wallet_path, seed, role, "cancellable")
+}
+
 /// `xcr-cli send-cancellable --to <address|@handle> --amount <XCR> [--window 10m|1h|24h]`.
 pub(crate) fn cmd_send_cancellable(opts: &CliOpts) {
     let unlocked = opts
         .unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("could not open the wallet: {e}")));
     let seed = unlocked.network_seed();
+    let role = unlocked.role();
     let amount = opts.amount_override.unwrap_or_else(|| {
         Amount::from_chips(opts.chips).unwrap_or_else(|| fail("amount overflow"))
     });
@@ -60,6 +72,7 @@ pub(crate) fn cmd_send_cancellable(opts: &CliOpts) {
     if crate::copilot_cmds::rerouted_by_shield_with_seed(
         opts,
         seed,
+        role,
         &opts.recipient,
         amount,
         opts.timelock_secs,
@@ -72,7 +85,7 @@ pub(crate) fn cmd_send_cancellable(opts: &CliOpts) {
     }) {
         Ok((_peer, (signed, resp))) => match receipt_message(Ok(resp)) {
             Ok(message) => {
-                let book = xcr_cli::cli_sidecar_path(&opts.wallet_path, "cancellable");
+                let book = scoped_cancellable_book_path(opts.wallet_path.path(), seed, role);
                 CancellableBook::remember_made(&book, seed, &signed);
                 CancellableBook::remember_paid(&book, seed, &opts.recipient);
                 println!("Sent           : {}", amount.format_display());
@@ -125,7 +138,7 @@ pub(crate) fn cmd_pending_sends(opts: &CliOpts) {
         println!("{}  {}", p.send_id, clean_term(&p.describe()));
     }
     let book = CancellableBook::load(
-        &xcr_cli::cli_sidecar_path(&opts.wallet_path, "cancellable"),
+        &scoped_cancellable_book_path(opts.wallet_path.path(), seed, unlocked.role()),
         seed,
     );
     for m in book
@@ -147,5 +160,29 @@ pub(crate) fn cmd_pending_sends(opts: &CliOpts) {
             m.amount.format_display(),
             m.recipient.short_hex()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hi30_cancellable_book_path_isolates_decoy_from_primary() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_hi30_canc_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let wallet = dir.join("owner.wallet");
+        let primary =
+            scoped_cancellable_book_path(&wallet, &[0x51u8; 32], xcr_sdk::SlotRole::Guarded);
+        let decoy = scoped_cancellable_book_path(&wallet, &[0x52u8; 32], xcr_sdk::SlotRole::Decoy);
+        assert_ne!(primary, decoy);
+        assert!(primary.starts_with(&dir));
+        assert!(!decoy.starts_with(&dir));
+        if let Some(p) = decoy.parent() {
+            let _ = std::fs::remove_dir_all(p);
+        }
     }
 }

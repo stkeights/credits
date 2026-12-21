@@ -41,9 +41,6 @@ use super::*;
 /// until `one_time_address` holds a non-zero balance on-chain.
 const MAX_PENDING_GOSSIP_STEALTH: usize = 128;
 const PENDING_GOSSIP_STEALTH_TTL: Duration = Duration::from_secs(30);
-/// Hard upper bound on V3 `(one_time_address, candidate_key)` metadata entries kept in RAM / disk
-/// (`NODE-H3`), preventing unbounded `stealth_v3_meta.bin` growth.
-const MAX_STEALTH_V3_META_ENTRIES: usize = MAX_HOT_STEALTH_CACHE * MAX_STEALTH_CANDIDATES_PER_UTXO;
 
 impl NodeState {
     /// Whether `one_time_address` holds a non-zero stealth UTXO balance on-chain or matches a
@@ -86,15 +83,23 @@ impl NodeState {
                         .durability
                         .stealth_memos
                         .contains_key(&one_time_address)
+                    && !self
+                        .durability
+                        .stealth_log
+                        .contains_memo_on_disk(&one_time_address)
                 {
-                    append_stealth_memo(
+                    // [HI-27] / [RB1-H4]: Always persist memo to disk log and record its first-wins
+                    // offset in `stealth_log`; bound ONLY the in-memory hot cache!
+                    if let Some(offset) = append_stealth_memo_indexed(
                         &self.config.cfg.data_dir,
                         &one_time_address,
                         encrypted_memo,
-                    );
-                    self.durability
-                        .stealth_memos
-                        .insert(one_time_address, encrypted_memo.to_vec());
+                    ) {
+                        self.durability
+                            .stealth_log
+                            .record_memo_offset(one_time_address, offset);
+                    }
+                    self.insert_hot_stealth_memo(one_time_address, encrypted_memo.to_vec());
                     self.durability.stealth_disk_dirty = true;
                 }
                 return false;
@@ -116,9 +121,11 @@ impl NodeState {
                 encrypted_memo.to_vec(),
             ));
         } else {
-            // [S2-CRIT-2]: NEVER drop announcements at 32,768! Evict the oldest entry from the
-            // bounded hot RAM cache while preserving ALL records durably in `stealth_outputs_v2.bin`
-            // + `stealth_headers.idx`.
+            // [S2-CRIT-2] / [S1-04] / [S4-10]: NEVER drop announcements at 32,768! Evict the
+            // oldest entry from the bounded hot RAM cache (including its cached `stealth_memos`
+            // entry and any spent `stealth_v3_meta` entries) while preserving ALL records durably
+            // in `stealth_outputs_v2.bin` + `stealth_headers.idx` and preserving active unspent
+            // `janus_tag`s.
             while self.durability.stealth_announcements.len() >= MAX_HOT_STEALTH_CACHE {
                 let victim = self
                     .durability
@@ -130,6 +137,27 @@ impl NodeState {
                 };
                 self.durability.stealth_announcements.remove(&evict_addr);
                 self.durability.stealth_extra_candidates.remove(&evict_addr);
+                self.durability.stealth_memos.remove(&evict_addr);
+                if !self
+                    .durability
+                    .ledger
+                    .stealth_utxos
+                    .get(&evict_addr)
+                    .is_some_and(|amt| !amt.is_zero())
+                {
+                    self.durability
+                        .stealth_v3_meta
+                        .retain(|(addr, _), _| *addr != evict_addr);
+                }
+            }
+            if self.durability.stealth_memos.len() >= MAX_HOT_STEALTH_CACHE {
+                self.durability.stealth_memos.retain(|addr, _| {
+                    self.durability
+                        .ledger
+                        .stealth_utxos
+                        .get(addr)
+                        .is_some_and(|amt| !amt.is_zero())
+                });
             }
             self.durability.stealth_announcements.insert(
                 one_time_address,
@@ -138,11 +166,22 @@ impl NodeState {
             self.durability
                 .stealth_hot_order
                 .push_back(one_time_address);
-            if !encrypted_memo.is_empty() {
-                append_stealth_memo(&self.config.cfg.data_dir, &one_time_address, encrypted_memo);
-                self.durability
-                    .stealth_memos
-                    .insert(one_time_address, encrypted_memo.to_vec());
+            if !encrypted_memo.is_empty()
+                && !self
+                    .durability
+                    .stealth_log
+                    .contains_memo_on_disk(&one_time_address)
+            {
+                if let Some(offset) = append_stealth_memo_indexed(
+                    &self.config.cfg.data_dir,
+                    &one_time_address,
+                    encrypted_memo,
+                ) {
+                    self.durability
+                        .stealth_log
+                        .record_memo_offset(one_time_address, offset);
+                }
+                self.insert_hot_stealth_memo(one_time_address, encrypted_memo.to_vec());
             }
         }
         let epoch_hint = self.consensus.active_epoch.0.min(u64::from(u32::MAX)) as u32;
@@ -209,35 +248,96 @@ impl NodeState {
         if candidate_present {
             let key = stealth_v3_meta_key(&ephemeral_pub, view_tag, kem_ciphertext);
             let entry_key = (one_time_address, key);
-            // NODE-H3: Write-once immutability — NEVER overwrite existing V3 metadata for a live
-            // `(one_time_address, candidate_key)`.
-            if !self.durability.stealth_v3_meta.contains_key(&entry_key) {
-                if self.durability.stealth_v3_meta.len() >= MAX_STEALTH_V3_META_ENTRIES {
-                    self.durability.stealth_v3_meta.retain(|(addr, _), _| {
-                        self.durability
-                            .ledger
-                            .stealth_utxos
-                            .get(addr)
-                            .is_some_and(|amt| !amt.is_zero())
-                    });
-                }
-                if self.durability.stealth_v3_meta.len() < MAX_STEALTH_V3_META_ENTRIES {
-                    append_stealth_v3_meta(
-                        &self.config.cfg.data_dir,
-                        &one_time_address,
-                        &key,
-                        &janus_tag,
-                        out_ciphertext,
-                    );
+            // NODE-H3 / RB1-H4: Write-once immutability enforced against BOTH hot RAM AND the
+            // disk offset index — NEVER overwrite a live or FIFO-evicted unspent V3 entry!
+            if !self.durability.stealth_v3_meta.contains_key(&entry_key)
+                && !self
+                    .durability
+                    .stealth_log
+                    .contains_v3_meta_on_disk(&entry_key)
+            {
+                // [HI-27] / [RB1-H4]: ALWAYS persist V3 Carrot metadata (`janus_tag`,
+                // `out_ciphertext`) to `stealth_v3_meta.bin` and index its byte offset in
+                // `stealth_log` so FIFO-evicted unspent V3 outputs still serve real metadata via
+                // disk fallback while hot RAM stays strictly bounded!
+                if let Some(offset) = append_stealth_v3_meta_indexed(
+                    &self.config.cfg.data_dir,
+                    &one_time_address,
+                    &key,
+                    &janus_tag,
+                    out_ciphertext,
+                ) {
                     self.durability
-                        .stealth_v3_meta
-                        .insert(entry_key, (janus_tag, out_ciphertext.to_vec()));
-                    self.durability.stealth_disk_dirty = true;
-                    v3_meta_added = true;
+                        .stealth_log
+                        .record_v3_meta_offset(entry_key, offset);
                 }
+                let max_hot = self.durability.stealth_v3_meta_max_hot.max(1);
+                if self.durability.stealth_v3_meta.len() >= max_hot {
+                    self.prune_spent_stealth_sidecars();
+                    while self.durability.stealth_v3_meta.len() >= max_hot {
+                        let evict_key = self
+                            .durability
+                            .stealth_v3_meta_order
+                            .pop_front()
+                            .or_else(|| self.durability.stealth_v3_meta.keys().next().copied());
+                        let Some(k) = evict_key else {
+                            break;
+                        };
+                        self.durability.stealth_v3_meta.remove(&k);
+                    }
+                }
+                self.durability
+                    .stealth_v3_meta
+                    .insert(entry_key, (janus_tag, out_ciphertext.to_vec()));
+                self.durability.stealth_v3_meta_order.push_back(entry_key);
+                self.durability.stealth_disk_dirty = true;
+                v3_meta_added = true;
             }
         }
         newly_stored || v3_meta_added
+    }
+
+    /// Inserts one stealth memo into the bounded FIFO hot RAM cache (`HI-27`, `RB1-H4`).
+    fn insert_hot_stealth_memo(&mut self, addr: Address, memo: Vec<u8>) {
+        if self.durability.stealth_memos.contains_key(&addr) {
+            return;
+        }
+        let max_hot = self.durability.stealth_memos_max_hot.max(1);
+        if self.durability.stealth_memos.len() >= max_hot {
+            let utxos = &self.durability.ledger.stealth_utxos;
+            self.durability
+                .stealth_memos
+                .retain(|a, _| utxos.get(a).is_some_and(|amt| !amt.is_zero()));
+            while self.durability.stealth_memos.len() >= max_hot {
+                let evict = self
+                    .durability
+                    .stealth_memos_order
+                    .pop_front()
+                    .or_else(|| self.durability.stealth_memos.keys().next().copied());
+                let Some(k) = evict else {
+                    break;
+                };
+                self.durability.stealth_memos.remove(&k);
+            }
+        }
+        self.durability.stealth_memos.insert(addr, memo);
+        self.durability.stealth_memos_order.push_back(addr);
+    }
+
+    /// Prunes already-spent stealth addresses from `stealth_memos`, `stealth_v3_meta`, and disk
+    /// sidecar offset indices without dropping any active unspent `janus_tag`s (`S1-04`, `S4-10`,
+    /// `RB1-H4`).
+    pub(super) fn prune_spent_stealth_sidecars(&mut self) {
+        let utxos = &self.durability.ledger.stealth_utxos;
+        self.durability
+            .stealth_memos
+            .retain(|addr, _| utxos.get(addr).is_some_and(|amt| !amt.is_zero()));
+        self.durability
+            .stealth_v3_meta
+            .retain(|(addr, _), _| utxos.get(addr).is_some_and(|amt| !amt.is_zero()));
+        self.durability
+            .stealth_log
+            .retain_live_sidecar_indices(|addr| utxos.get(addr).is_some_and(|amt| !amt.is_zero()));
     }
 
     /// Promotes any short-TTL pending P2P gossip announcements whose `one_time_address` has now
@@ -357,7 +457,11 @@ impl NodeState {
                     },
                 );
             }
-        } else {
+        } else if self
+            .peers
+            .p2p_request_budget
+            .allow_request(src, Instant::now())
+        {
             if self.durability.pending_stealth_gossip.len() >= MAX_PENDING_GOSSIP_STEALTH {
                 self.durability.pending_stealth_gossip.pop_front();
             }
@@ -418,7 +522,11 @@ impl NodeState {
                     },
                 );
             }
-        } else {
+        } else if self
+            .peers
+            .p2p_request_budget
+            .allow_request(src, Instant::now())
+        {
             if self.durability.pending_stealth_gossip.len() >= MAX_PENDING_GOSSIP_STEALTH {
                 self.durability.pending_stealth_gossip.pop_front();
             }
@@ -491,7 +599,11 @@ impl NodeState {
                     },
                 );
             }
-        } else {
+        } else if self
+            .peers
+            .p2p_request_budget
+            .allow_request(src, Instant::now())
+        {
             if self.durability.pending_stealth_gossip.len() >= MAX_PENDING_GOSSIP_STEALTH {
                 self.durability.pending_stealth_gossip.pop_front();
             }
@@ -941,12 +1053,13 @@ impl NodeState {
         view_tag_filter: Option<u8>,
         max_items: u16,
     ) -> NodeRpcResponse {
-        stealth_outputs_since_response(
+        stealth_outputs_since_response_with_disk(
             &self.config.cfg.data_dir,
             &self.durability.ledger,
             &self.durability.stealth_extra_candidates,
             &self.durability.stealth_memos,
             &self.durability.stealth_v3_meta,
+            Some(&self.durability.stealth_log),
             from_seq,
             view_tag_filter,
             max_items,
@@ -1047,6 +1160,7 @@ impl NodeState {
                     })
                 })
                 .or_else(|| self.durability.stealth_memos.get(&addr).cloned())
+                .or_else(|| self.durability.stealth_log.lookup_memo_on_disk(&addr))
                 .unwrap_or_default();
             let v3_key = stealth_v3_meta_key(&eph, vt, &kem_ct);
             let (janus_tag, out_ciphertext) = self
@@ -1054,6 +1168,11 @@ impl NodeState {
                 .stealth_v3_meta
                 .get(&(addr, v3_key))
                 .cloned()
+                .or_else(|| {
+                    self.durability
+                        .stealth_log
+                        .lookup_v3_meta_on_disk(&(addr, v3_key))
+                })
                 .unwrap_or(([0u8; 16], Vec::new()));
             records.push((
                 seq,
@@ -1097,6 +1216,7 @@ impl NodeState {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stealth_outputs_since_response(
     data_dir: &Path,
@@ -1104,6 +1224,31 @@ pub(super) fn stealth_outputs_since_response(
     stealth_extra_candidates: &StealthExtraCandidates,
     stealth_memos: &BTreeMap<Address, Vec<u8>>,
     stealth_v3_meta: &StealthV3Meta,
+    from_seq: u64,
+    view_tag_filter: Option<u8>,
+    max_items: u16,
+) -> NodeRpcResponse {
+    stealth_outputs_since_response_with_disk(
+        data_dir,
+        ledger,
+        stealth_extra_candidates,
+        stealth_memos,
+        stealth_v3_meta,
+        None,
+        from_seq,
+        view_tag_filter,
+        max_items,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stealth_outputs_since_response_with_disk(
+    data_dir: &Path,
+    ledger: &PersistentLedger,
+    stealth_extra_candidates: &StealthExtraCandidates,
+    stealth_memos: &BTreeMap<Address, Vec<u8>>,
+    stealth_v3_meta: &StealthV3Meta,
+    stealth_log: Option<&StealthIndexedLog>,
     from_seq: u64,
     view_tag_filter: Option<u8>,
     max_items: u16,
@@ -1148,12 +1293,19 @@ pub(super) fn stealth_outputs_since_response(
                 })
             })
             .or_else(|| stealth_memos.get(&entry.one_time_address).cloned())
+            .or_else(|| {
+                stealth_log.and_then(|log| log.lookup_memo_on_disk(&entry.one_time_address))
+            })
             .unwrap_or_default();
         let v3_key =
             stealth_v3_meta_key(&entry.ephemeral_pub, entry.view_tag, &entry.kem_ciphertext);
         let (janus_tag, out_ciphertext) = stealth_v3_meta
             .get(&(entry.one_time_address, v3_key))
             .cloned()
+            .or_else(|| {
+                stealth_log
+                    .and_then(|log| log.lookup_v3_meta_on_disk(&(entry.one_time_address, v3_key)))
+            })
             .unwrap_or(([0u8; 16], Vec::new()));
         outputs.push((
             entry.one_time_address,

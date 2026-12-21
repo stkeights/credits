@@ -82,6 +82,51 @@ where
     }
 }
 
+/// Returns the role-scoped `<wallet>.handlepins` anchor for read/query commands (`RB2-H5`,
+/// `HI-30`, `LO-10`): fails closed to the isolated `temp_dir()` scratch anchor whenever `role`
+/// is `None` or `Some(SlotRole::Decoy)`, so duress sessions NEVER read or mutate primary
+/// `.handlepins`/`.aliases` and NEVER create `.decoy.*` files beside `wallet_path`.
+pub(crate) fn scoped_handle_pins_anchor_for_role(
+    wallet_path: &Path,
+    role: Option<SlotRole>,
+) -> std::path::PathBuf {
+    xcr_cli::handle_pins_anchor_for_role(wallet_path, role.unwrap_or(SlotRole::Decoy))
+}
+
+/// Resolves an optional target account address (`address:…`, 64-hex, or `@handle.xcr`) for
+/// read/query commands (`copilot-status`, `deposit-filter-show`, `legacy-sweep-pool`, `RB2-H5`,
+/// `HI-30`), isolating Decoy sessions strictly into `temp_dir()` scratch storage and never
+/// touching primary `.handlepins` or `.aliases`.
+pub(crate) fn resolve_scoped_query_account_address(
+    opts: &crate::CliOpts,
+    spec: &str,
+    peer: SocketAddr,
+) -> io::Result<Address> {
+    let trimmed = spec.trim();
+    if let Some(addr) = xcr_crypto::parse_payable_address(trimmed) {
+        return Ok(addr);
+    }
+    let unlocked = opts
+        .wallet_path
+        .exists()
+        .then(|| opts.unlock_wallet().ok())
+        .flatten();
+    let pin_anchor = scoped_handle_pins_anchor_for_role(
+        opts.wallet_path.path(),
+        unlocked.as_ref().map(UnlockedWalletHandle::role),
+    );
+    if let Some(ref u) = unlocked {
+        xcr_cli::cli_resolve_account_address_for_seed(
+            u.network_seed(),
+            Some(pin_anchor.as_path()),
+            trimmed,
+            peer,
+        )
+    } else {
+        xcr_cli::cli_resolve_account_address_for_wallet(Some(pin_anchor.as_path()), trimmed, peer)
+    }
+}
+
 /// Canonical filesystem/sidecar network tag matching `xcr-wallet` (`[S5-M5]`):
 /// `"mainnet"`, `"testnet"`, or `"devnet"` (never `"practice"`).
 #[inline]
@@ -490,10 +535,9 @@ impl CliWalletSession {
         let opened = xcr_cli::open_wallet_file(&self.wallet)?;
         let master_seed = opened.seed;
         let role = opened.role;
-        let network_seed = xcr_sdk::wallet_keys::network_seed_zeroizing(
-            master_seed.as_bytes(),
-            xcr_cli::cli_network(),
-        );
+        let network = xcr_cli::cli_network();
+        let network_seed =
+            xcr_sdk::wallet_keys::network_seed_zeroizing(master_seed.as_bytes(), network);
         let is_current_seed = xcr_sdk::is_current_seed(master_seed.as_bytes());
         let file_leaks_seed = xcr_sdk::keystore_leaks_seed(raw.as_slice(), master_seed.as_bytes());
         drop(raw);
@@ -505,6 +549,11 @@ impl CliWalletSession {
                     self.wallet.path(),
                     network_seed.as_bytes(),
                 ),
+            );
+            xcr_cli::key_change::register_active_account_wallet_for_network(
+                network_seed.as_bytes(),
+                self.wallet.path().to_path_buf(),
+                network,
             );
         }
         xcr_cli::silent_sos::arm(
@@ -760,6 +809,82 @@ mod tests {
         enforce_mainnet_seed_check_for_network(NetworkProfile::Mainnet, &good_wf)
             .expect("Mainnet accepts current encrypted CSPRNG seed");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rb2_h5_scoped_query_handle_pins_isolate_decoy_and_leave_zero_decoy_files_in_wallet_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_rb2_h5_decoy_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        xcr_secrets::create_owner_only_dir(&dir).unwrap();
+        let wallet_path = dir.join("credit.wallet");
+
+        // Primary role resolves to wallet_path; Decoy AND None both fail closed into temp_dir().
+        let primary = scoped_handle_pins_anchor_for_role(&wallet_path, Some(SlotRole::Guarded));
+        let decoy = scoped_handle_pins_anchor_for_role(&wallet_path, Some(SlotRole::Decoy));
+        let unknown = scoped_handle_pins_anchor_for_role(&wallet_path, None);
+        assert_eq!(primary, wallet_path);
+        assert_eq!(decoy, unknown);
+        assert!(!decoy.starts_with(&dir));
+
+        // Resolving `@alice.xcr` via `cli_resolve_account_address_for_wallet` with the decoy
+        // anchor records the TOFU pin inside `temp_dir()` and MUST leave ZERO `.decoy.*` or
+        // primary `.handlepins` files inside `wallet_dir`!
+        let owner = Address::from_bytes([0x44; 32]);
+        let uri = xcr_sdk::stealth_keypair(&[0x45; 32])
+            .meta_address()
+            .to_uri();
+        let mut ep =
+            xcr_p2p::DatagramEndpoint::bind_loopback(0xa511, Duration::from_millis(100)).unwrap();
+        let peer = ep.local_addr();
+        let uri_bg = uri.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(xcr_p2p::NodeRpcRequest::ResolveHandle { .. }) =
+                    xcr_p2p::NodeRpcRequest::decode(&pkt.frame.payload)
+                else {
+                    continue;
+                };
+                let resp = xcr_p2p::NodeRpcResponse::HandleResolution {
+                    found: true,
+                    normalized_name: "alice".to_owned(),
+                    owner,
+                    stealth_uri: uri_bg.clone(),
+                    owner_since_epoch: 10,
+                };
+                let _ =
+                    ep.send_1rtt_raw(src, xcr_p2p::ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+        let resolved = xcr_cli::cli_resolve_account_address_for_wallet(
+            Some(decoy.as_path()),
+            "@alice.xcr",
+            peer,
+        )
+        .unwrap();
+        assert_eq!(resolved, owner);
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".decoy") && !name.contains("handlepins"),
+                "RB2-H5: unexpected file `{name}` written into wallet_dir during Decoy handle pin"
+            );
+        }
+
+        if let Some(p) = decoy.parent() {
+            let _ = fs::remove_dir_all(p);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

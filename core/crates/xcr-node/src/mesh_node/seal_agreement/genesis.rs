@@ -162,7 +162,7 @@ impl NodeState {
         message: P2pMessage,
     ) -> io::Result<()> {
         let (header, next_committee) = header_of(
-            &self.seal_place(),
+            &self.seal_place_for_verified(verified),
             time_unix,
             &[],
             &SealReserves::default(),
@@ -208,10 +208,12 @@ impl NodeState {
         let P2pMessage::GenesisSeal { time_unix, shares } = msg else {
             unreachable!("dispatched by message type")
         };
+        let now = Instant::now();
         if self.consensus.standby_locked
             || self.peers.wan_sync.peer.is_some()
             || self.consensus.active_epoch != EpochId(0)
             || self.consensus.committee.is_some()
+            || !self.peers.p2p_request_budget.allow_request(src, now)
             || time_unix > current_unix_secs().saturating_add(SEAL_TIME_MAX_AHEAD_SECS)
             || xcr_epoch_kernel::seal_chain::validate_genesis_open_window(
                 self.config.cfg.network,
@@ -236,6 +238,7 @@ impl NodeState {
             0,
             &zk_proofs,
         ) else {
+            self.record_peer_misbehavior(src, 2);
             return Ok(Flow::Continue);
         };
         if verified.voting_author_count() < needed {

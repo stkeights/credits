@@ -81,12 +81,6 @@ pub use xcr_secrets::zeroizing_seed::*;
 
 /// Maximum Argon2id memory accepted from a keystore header (`2 GiB = 2,097,152 KiB`, `[S5-H1]`).
 pub const MAX_M_COST_KIB: u32 = MAX_KDF_MEMORY_KIB;
-/// Alias for [`MAX_M_COST_KIB`] (`2 GiB`).
-pub const KEYSTORE_KDF_MAX_KIB: u32 = MAX_M_COST_KIB;
-/// Alias for [`MAX_KDF_ITERATIONS`] (`256` passes).
-pub const KEYSTORE_KDF_MAX_PASSES: u32 = MAX_KDF_ITERATIONS;
-/// Alias for [`MAX_KDF_LANES`] (`64` lanes).
-pub const KEYSTORE_KDF_MAX_LANES: u32 = MAX_KDF_LANES;
 
 #[inline]
 fn params_within_dos_cap(params: Argon2Params) -> bool {
@@ -381,15 +375,6 @@ pub fn open_wallet_bytes(
     passphrase: Option<&str>,
 ) -> Result<ZeroizingSeed, KeystoreError> {
     open_any_wallet(raw, passphrase).map(|o| o.seed)
-}
-
-/// Alias for [`open_wallet_bytes`].
-#[inline]
-pub fn unseal_keystore(
-    raw: &[u8],
-    passphrase: Option<&str>,
-) -> Result<ZeroizingSeed, KeystoreError> {
-    open_wallet_bytes(raw, passphrase)
 }
 
 /// Seals `seed` and its `role` byte under `passphrase` as one Argon2id slot of the file whose

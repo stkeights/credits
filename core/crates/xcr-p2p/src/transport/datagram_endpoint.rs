@@ -100,6 +100,7 @@ struct PeerReceiveAuth {
     priority: ReceivePriority,
     established: bool,
     frag_rx_key: Option<[u8; 32]>,
+    prev_frag_rx_key: Option<([u8; 32], Instant)>,
     expected_connection_id: Option<u64>,
     aead_rx_auth: Option<PeerAeadRxAuth>,
 }
@@ -107,6 +108,9 @@ struct PeerReceiveAuth {
 impl Drop for PeerReceiveAuth {
     fn drop(&mut self) {
         if let Some(ref mut key) = self.frag_rx_key {
+            xcr_crypto::zeroize_bytes(key);
+        }
+        if let Some((ref mut key, _)) = self.prev_frag_rx_key {
             xcr_crypto::zeroize_bytes(key);
         }
     }
@@ -183,13 +187,21 @@ fn classify_inbound_datagram(
         return ReceivePriority::Unauthenticated;
     }
 
-    // 1. Authenticated `XQF3` session fragments: require valid 16-byte MAC under `frag_rx_key`.
+    // 1. Authenticated `XQF3` session fragments: require valid 16-byte MAC under `frag_rx_key`
+    //    (or `prev_frag_rx_key` within the 5-second `SESSION_REKEY_GRACE_MS` overlap window, `MD-12`).
     if datagram.starts_with(&FRAG_AUTH_MAGIC) {
-        if auth.established
-            && let Some(rx_key) = auth.frag_rx_key
-            && verify_authenticated_fragment(datagram, &rx_key)
-        {
-            return auth.priority;
+        if auth.established {
+            if let Some(rx_key) = auth.frag_rx_key
+                && verify_authenticated_fragment(datagram, &rx_key)
+            {
+                return auth.priority;
+            }
+            if let Some((prev_key, grace_until)) = auth.prev_frag_rx_key
+                && Instant::now() < grace_until
+                && verify_authenticated_fragment(datagram, &prev_key)
+            {
+                return auth.priority;
+            }
         }
         return ReceivePriority::Unauthenticated;
     }
@@ -232,6 +244,14 @@ fn classify_inbound_datagram(
         if auth.established {
             if let Some(rx_key) = auth.frag_rx_key {
                 let expected_cid = compute_session_xq02_cid(&rx_key, pkt_num, frame_bytes);
+                if xcr_crypto::ct_eq_slice(&cid_bytes, &expected_cid.to_le_bytes()) {
+                    return auth.priority;
+                }
+            }
+            if let Some((prev_key, grace_until)) = auth.prev_frag_rx_key
+                && Instant::now() < grace_until
+            {
+                let expected_cid = compute_session_xq02_cid(&prev_key, pkt_num, frame_bytes);
                 if xcr_crypto::ct_eq_slice(&cid_bytes, &expected_cid.to_le_bytes()) {
                     return auth.priority;
                 }
@@ -849,12 +869,18 @@ pub(crate) struct ReceiveThread {
     pub(super) queue: Arc<PriorityReceiveQueue>,
     pub(super) stop: Arc<AtomicBool>,
     pub(super) read_timeout: Duration,
+    wake_socket: UdpSocket,
+    wake_addr: SocketAddr,
 }
 
 impl Drop for ReceiveThread {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         self.queue.close();
+        // Wake the blocking `recv_from` immediately without needing `SO_RCVTIMEO` (on Windows,
+        // `SO_RCVTIMEO` causes `afd.sys` to cancel an in-flight `AFD_RECV_DATAGRAM` IRP and
+        // silently drop datagrams arriving right on the timeout boundary).
+        let _ = self.wake_socket.send_to(&[0u8], self.wake_addr);
     }
 }
 
@@ -881,9 +907,25 @@ impl DatagramEndpoint {
             .read_timeout()?
             .unwrap_or(Duration::from_millis(4));
         let socket = self.socket.try_clone()?;
-        // The clone shares the socket: its timeout only bounds how long the thread takes to
-        // notice that it should stop.
-        socket.set_read_timeout(Some(Duration::from_millis(50)))?;
+        let wake_socket = self.socket.try_clone()?;
+        let wake_addr = match self.local_addr {
+            SocketAddr::V4(v4) if v4.ip().is_unspecified() => SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                v4.port(),
+            ),
+            SocketAddr::V6(v6) if v6.ip().is_unspecified() => SocketAddr::new(
+                std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                v6.port(),
+            ),
+            other => other,
+        };
+        // Clear `SO_RCVTIMEO` on both the parent and receive-thread socket handles so blocking
+        // `recv_from` never cancels an in-flight `AFD_RECV_DATAGRAM` IRP on Windows (`afd.sys`
+        // silently consumes packets that arrive on the timeout edge); `ReceiveThread::drop`
+        // unblocks `recv_from` immediately via a 1-byte loopback wakeup datagram after setting
+        // `stop = true`.
+        self.socket.set_read_timeout(None)?;
+        socket.set_read_timeout(None)?;
         let queue = Arc::new(PriorityReceiveQueue::new());
         let stop = Arc::new(AtomicBool::new(false));
         let (thread_queue, thread_stop, thread_auth, thread_cookies) = (
@@ -896,9 +938,12 @@ impl DatagramEndpoint {
             .name("xcr-udp-recv".to_owned())
             .spawn(move || {
                 let mut buf = vec![0u8; 65_535];
-                while !thread_stop.load(Ordering::Relaxed) {
+                while !thread_stop.load(Ordering::Acquire) {
                     match socket.recv_from(&mut buf) {
                         Ok((len, src)) => {
+                            if thread_stop.load(Ordering::Acquire) {
+                                break;
+                            }
                             // Drop oversized datagrams before copying onto any queue.
                             if len == 0 || len > MAX_DATAGRAM_BYTES {
                                 continue;
@@ -931,6 +976,8 @@ impl DatagramEndpoint {
             queue,
             stop,
             read_timeout,
+            wake_socket,
+            wake_addr,
         });
         Ok(())
     }
@@ -1081,12 +1128,15 @@ impl DatagramEndpoint {
     }
 
     /// Updates the underlying UDP socket read timeout (used by RPC clients enforcing exact caller
-    /// deadlines without spawning a receive thread, `10 F-06`).
+    /// deadlines without spawning a receive thread, `10 F-06`). When the receive thread is active,
+    /// updates ONLY the priority-queue wait duration without setting `SO_RCVTIMEO` on the shared
+    /// OS socket (preventing Windows `afd.sys` timeout-edge datagram drops).
     pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
-        if let Some(ref mut r) = self.receiver
-            && let Some(t) = timeout
-        {
-            r.read_timeout = t;
+        if let Some(ref mut r) = self.receiver {
+            if let Some(t) = timeout {
+                r.read_timeout = t;
+            }
+            return Ok(());
         }
         self.socket.set_read_timeout(timeout)
     }
@@ -1210,7 +1260,7 @@ impl DatagramEndpoint {
     }
 
     /// Asks `peer` for a return-routability cookie with one full-size datagram (`XQC1`), at
-    /// most once per [`COOKIE_REQUEST_INTERVAL`]. The answer is taken in by
+    /// most once per `COOKIE_REQUEST_INTERVAL` (`1s`). The answer is taken in by
     /// [`Self::recv_packet`] and is then readable with [`Self::peer_cookie`]. Returns whether
     /// a request went out.
     ///
@@ -1333,6 +1383,7 @@ impl DatagramEndpoint {
                 priority,
                 established: s.established,
                 frag_rx_key: s.frag_rx_key,
+                prev_frag_rx_key: s.prev_frag_rx_key,
                 expected_connection_id: s.expected_connection_id,
                 aead_rx_auth: s
                     .aead_rx_auth
@@ -1428,14 +1479,29 @@ impl DatagramEndpoint {
     /// Binds a secret 256-bit `SessionCipher` secret (`session_id`) to `peer` with directional
     /// `XQF3` fragment MAC keys (`i2r` / `r2i`) and a fresh sliding `message_id` replay window
     /// (`NODE-04`, `M-1`), defeating both off-path spoofing and on-path fragment reflection/replay.
+    ///
+    /// When updating keys for an already-established session (rekey), retains the prior
+    /// `prev_frag_rx_key` + `prev_frag_replay` for `SESSION_REKEY_GRACE_MS` (`5,000 ms`, `MD-12`)
+    /// so in-flight `XQF3` datagrams from the prior key epoch continue to authenticate & reassemble.
     pub fn set_peer_session_keys(
         &mut self,
         peer: SocketAddr,
         session_secret: [u8; 32],
         is_initiator: bool,
     ) {
+        self.set_peer_session_keys_at(peer, session_secret, is_initiator, Instant::now());
+    }
+
+    /// Deterministic-clock companion to [`Self::set_peer_session_keys`] (`MD-12`).
+    pub fn set_peer_session_keys_at(
+        &mut self,
+        peer: SocketAddr,
+        session_secret: [u8; 32],
+        is_initiator: bool,
+        now: Instant,
+    ) {
         let (tx_key, rx_key) = derive_xqf3_directional_keys(&session_secret, is_initiator);
-        self.install_peer_frag_keys(peer, tx_key, rx_key);
+        self.install_peer_frag_keys_at(peer, tx_key, rx_key, now);
     }
 
     /// Binds a secret 256-bit `SessionCipher` secret (`session_id`) to `peer` so all multi-datagram
@@ -1445,48 +1511,83 @@ impl DatagramEndpoint {
     /// Prefer [`Self::set_peer_session_keys`] when the initiator/responder direction is known.
     pub fn set_peer_session_key(&mut self, peer: SocketAddr, session_secret: [u8; 32]) {
         let frag_key = derive_xqf3_key(&session_secret);
-        self.install_peer_frag_keys(peer, frag_key, frag_key);
+        self.install_peer_frag_keys_at(peer, frag_key, frag_key, Instant::now());
     }
 
-    fn install_peer_frag_keys(&mut self, peer: SocketAddr, tx_key: [u8; 32], rx_key: [u8; 32]) {
+    fn apply_peer_frag_keys(
+        session: &mut PeerSession,
+        tx_key: [u8; 32],
+        rx_key: [u8; 32],
+        now: Instant,
+        migrated: Option<PreauthCookieEntry>,
+    ) -> bool {
+        let is_rekey = session.established
+            && session
+                .frag_rx_key
+                .is_some_and(|old_rx| !xcr_crypto::ct_eq_slice(&old_rx, &rx_key));
+        if is_rekey {
+            let old_rx = session.frag_rx_key.take();
+            let old_epoch = session.frag_key_epoch;
+            let old_replay = std::mem::take(&mut session.frag_replay);
+            session.clear_prev_frag_key();
+            if let Some(prev_rx) = old_rx {
+                let grace_until = now + Duration::from_millis(super::SESSION_REKEY_GRACE_MS);
+                session.prev_frag_rx_key = Some((prev_rx, grace_until));
+                session.prev_frag_key_epoch = Some(old_epoch);
+                session.prev_frag_replay = Some(old_replay);
+            }
+        } else {
+            session.clear_prev_frag_key();
+            if let Some(ref mut old_rx) = session.frag_rx_key {
+                xcr_crypto::zeroize_bytes(old_rx);
+            }
+            session.frag_replay = Default::default();
+        }
+        if let Some(ref mut old_tx) = session.frag_tx_key {
+            xcr_crypto::zeroize_bytes(old_tx);
+        }
+        session.established = true;
+        session.reset_guard(now);
+        session.frag_key_epoch = session.frag_key_epoch.wrapping_add(1).max(1);
+        session.frag_tx_key = Some(tx_key);
+        session.frag_rx_key = Some(rx_key);
+        if let Some(entry) = migrated {
+            if session.send_cookie.is_none() {
+                session.send_cookie = entry.send_cookie;
+            }
+            if session.cookie_requested.is_none() {
+                session.cookie_requested = entry.cookie_requested;
+            }
+        }
+        is_rekey
+    }
+
+    fn install_peer_frag_keys_at(
+        &mut self,
+        peer: SocketAddr,
+        tx_key: [u8; 32],
+        rx_key: [u8; 32],
+        now: Instant,
+    ) {
         let peer = canonical_peer_addr(peer);
-        let now = Instant::now();
         let migrated = self
             .outbound_preauth_cookies
             .remove(&peer)
             .or_else(|| self.inbound_preauth_cookies.remove(&peer));
-        if Self::is_unicast_peer(&peer) && self.ensure_peer_capacity(peer) {
+        let is_rekey = if Self::is_unicast_peer(&peer) && self.ensure_peer_capacity(peer) {
             let session = self
                 .peers
                 .entry(peer)
                 .or_insert_with(|| PeerSession::new(now));
-            session.established = true;
-            session.reset_guard(now);
-            session.frag_tx_key = Some(tx_key);
-            session.frag_rx_key = Some(rx_key);
-            session.frag_replay = Default::default();
-            if let Some(entry) = migrated {
-                if session.send_cookie.is_none() {
-                    session.send_cookie = entry.send_cookie;
-                }
-                if session.cookie_requested.is_none() {
-                    session.cookie_requested = entry.cookie_requested;
-                }
-            }
+            Self::apply_peer_frag_keys(session, tx_key, rx_key, now, migrated)
         } else if let Some(session) = self.peers.get_mut(&peer) {
-            session.established = true;
-            session.reset_guard(now);
-            session.frag_tx_key = Some(tx_key);
-            session.frag_rx_key = Some(rx_key);
-            session.frag_replay = Default::default();
-            if let Some(entry) = migrated {
-                if session.send_cookie.is_none() {
-                    session.send_cookie = entry.send_cookie;
-                }
-                if session.cookie_requested.is_none() {
-                    session.cookie_requested = entry.cookie_requested;
-                }
-            }
+            Self::apply_peer_frag_keys(session, tx_key, rx_key, now, migrated)
+        } else {
+            false
+        };
+        if !is_rekey {
+            // Fresh session establishment (not a live overlap rekey): drop any stale fragments.
+            self.reassembler.remove_peer(peer);
         }
         if self.is_known_peer(&peer) {
             self.preauth_bytes.remove(&peer.ip());
@@ -1507,6 +1608,7 @@ impl DatagramEndpoint {
             if let Some(ref mut key) = session.frag_rx_key {
                 xcr_crypto::zeroize_bytes(key);
             }
+            session.clear_prev_frag_key();
             if let Some((ref mut sid, ref mut rx_key)) = session.aead_rx_auth {
                 xcr_crypto::zeroize_bytes(sid);
                 xcr_crypto::zeroize_bytes(rx_key);
@@ -2049,6 +2151,22 @@ impl DatagramEndpoint {
         }
     }
 
+    /// Drains all timed-out authenticated `XQF3` reassembly entries from [`Reassembler`] and
+    /// records each into the corresponding peer's [`FragReplayWindow`] (`S4-14`, `MD-12`).
+    fn flush_expired_authenticated_fragments(&mut self, now: Instant) {
+        for (exp_src, exp_msg_id, exp_epoch) in self.reassembler.expire_stale_authenticated(now) {
+            if let Some(exp_session) = self.peers.get_mut(&exp_src) {
+                if exp_epoch == exp_session.frag_key_epoch {
+                    exp_session.frag_replay.mark_completed(exp_msg_id);
+                } else if exp_session.prev_frag_key_epoch == Some(exp_epoch)
+                    && let Some(prev_replay) = exp_session.prev_frag_replay.as_mut()
+                {
+                    prev_replay.mark_completed(exp_msg_id);
+                }
+            }
+        }
+    }
+
     /// One datagram from `src`: a whole packet, the packet its last fragment completes, or
     /// `None` (more fragments to come, a cookie exchange handled here, or something dropped).
     ///
@@ -2078,24 +2196,79 @@ impl DatagramEndpoint {
         }
         if datagram.starts_with(&FRAG_AUTH_MAGIC) {
             let msg_id = fragment_message_id(datagram)?;
-            let frag_key = {
-                let session = self.peers.get(&src)?;
-                if session.frag_replay.is_replayed(msg_id) {
-                    return None;
-                }
-                session.frag_rx_key?
-            };
-            if !verify_authenticated_fragment(datagram, &frag_key) {
-                return None;
+            // Expire timed-out authenticated entries first and mark them replayed (`S4-14`, `MD-12`)
+            // so expired entries cannot be revived while active in-progress entries remain
+            // protected even if `> 4,096` subsequent `message_id`s complete concurrently.
+            self.flush_expired_authenticated_fragments(now);
+            let purged_prev = self
+                .peers
+                .get_mut(&src)
+                .is_some_and(|session| session.purge_expired_prev_frag_key(now));
+            if purged_prev {
+                self.sync_peer_priority(src);
             }
             let tier = if self.is_committee_peer(&src) {
                 ReassemblyTier::Committee
             } else {
                 ReassemblyTier::Established
             };
-            let packet = self.reassembler.absorb_tiered(src, tier, datagram, now)?;
+            let (frag_key, cur_epoch, prev_candidate) = {
+                let session = self.peers.get(&src)?;
+                let prev = session
+                    .prev_frag_rx_key
+                    .filter(|&(_, grace_until)| now < grace_until)
+                    .and_then(|(k, _)| session.prev_frag_key_epoch.map(|ep| (k, ep)));
+                (session.frag_rx_key?, session.frag_key_epoch, prev)
+            };
+
+            let (use_prev, matched_epoch) = if verify_authenticated_fragment(datagram, &frag_key) {
+                let is_active = self
+                    .reassembler
+                    .has_active_authenticated_for_epoch(src, tier, msg_id, cur_epoch, now);
+                if !is_active
+                    && self
+                        .peers
+                        .get(&src)
+                        .is_none_or(|s| s.frag_replay.is_replayed(msg_id))
+                {
+                    return None;
+                }
+                (false, cur_epoch)
+            } else if let Some((prev_key, prev_epoch)) = prev_candidate
+                && verify_authenticated_fragment(datagram, &prev_key)
+            {
+                let is_active = self
+                    .reassembler
+                    .has_active_authenticated_for_epoch(src, tier, msg_id, prev_epoch, now);
+                if !is_active
+                    && self.peers.get(&src).is_none_or(|s| {
+                        s.prev_frag_replay
+                            .as_ref()
+                            .is_none_or(|r| r.is_replayed(msg_id))
+                    })
+                {
+                    return None;
+                }
+                (true, prev_epoch)
+            } else {
+                return None;
+            };
+
+            let packet = self.reassembler.absorb_tiered_with_epoch(
+                src,
+                tier,
+                datagram,
+                matched_epoch,
+                now,
+            )?;
             if let Some(session) = self.peers.get_mut(&src) {
-                session.frag_replay.mark_completed(msg_id);
+                if use_prev {
+                    if let Some(prev_replay) = session.prev_frag_replay.as_mut() {
+                        prev_replay.mark_completed(msg_id);
+                    }
+                } else {
+                    session.frag_replay.mark_completed(msg_id);
+                }
             }
             return Xq02Header::decode(&packet);
         }
@@ -2120,12 +2293,14 @@ impl DatagramEndpoint {
             if self.stored_send_cookie(&src) != Some(header.cookies.ret) {
                 self.store_send_cookie(src, header.cookies.ret, now);
             }
-            let packet = self.reassembler.absorb_tiered(
-                src,
-                ReassemblyTier::Unauthenticated,
-                datagram,
-                now,
-            )?;
+            let packet =
+                self.reassembler
+                    .absorb_tiered(src, ReassemblyTier::Unauthenticated, datagram, now);
+            // `MD-12`: Always flush any expired authenticated `XQF3` entries evicted during
+            // `absorb_tiered` into their peers' `FragReplayWindow` so `XQF2` traffic can NEVER
+            // bypass `S4-14` replay protection!
+            self.flush_expired_authenticated_fragments(now);
+            let packet = packet?;
             return Xq02Header::decode(&packet);
         }
         if datagram.len() > MAX_DATAGRAM_BYTES {
@@ -2683,5 +2858,244 @@ mod tests {
         // Eviction / drop cleans out the retry stash cleanly.
         ep.mark_peer_authenticated(peer);
         assert!(ep.retry_stash.is_empty());
+    }
+
+    #[test]
+    fn active_xqf3_reassembly_survives_4096_replay_window_advance_and_marks_expired_s4_14() {
+        let mut ep = DatagramEndpoint::bind_loopback(0x8506, Duration::from_millis(20)).unwrap();
+        let peer = SocketAddr::from(([198, 51, 100, 79], 9501));
+        let secret = [0x44u8; 32];
+        ep.set_peer_session_keys(peer, secret, false);
+        let rx_key = ep.peers.get(&peer).unwrap().frag_rx_key.unwrap();
+
+        let big_payload = vec![0x7au8; super::super::fragments::FRAG_CHUNK_BYTES + 200];
+        let raw_pkt = Xq02Header {
+            connection_id: 1,
+            packet_number: 1,
+            frame: WireFrame {
+                channel: ChannelTag::P2pEncryptedMesh,
+                payload: big_payload.clone(),
+            },
+        }
+        .encode();
+        let frags =
+            super::super::fragments::fragment_packet_authenticated(100, &rx_key, &raw_pkt).unwrap();
+        assert_eq!(frags.len(), 2);
+
+        let t0 = Instant::now();
+        // 1. Fragment 0 opens active in-progress reassembly `(peer, 100)`.
+        assert!(ep.on_datagram(peer, &frags[0], t0).is_none());
+        assert!(ep.reassembler.has_active_authenticated(
+            peer,
+            ReassemblyTier::Established,
+            100,
+            t0
+        ));
+
+        // 2. Advance `frag_replay` by 4,200 completed IDs (`> FRAG_REPLAY_WINDOW_IDS = 4,096`),
+        //    pushing `msg_id = 100` behind the 4,096-ID replay horizon.
+        {
+            let session = ep.peers.get_mut(&peer).unwrap();
+            for completed_id in 101..=4_300u64 {
+                session.frag_replay.mark_completed(completed_id);
+            }
+            assert!(session.frag_replay.is_replayed(100));
+        }
+
+        // 3. Fragment 1 of active entry `100` MUST still complete cleanly!
+        let completed = ep
+            .on_datagram(peer, &frags[1], t0 + Duration::from_millis(500))
+            .expect(
+                "active in-progress XQF3 reassembly must never be rejected by FragReplayWindow",
+            );
+        assert_eq!(completed.frame.payload, big_payload);
+
+        // 4. After completion, replaying `msg_id = 100` MUST be rejected!
+        assert!(
+            ep.on_datagram(peer, &frags[0], t0 + Duration::from_millis(600))
+                .is_none()
+        );
+        assert!(!ep.reassembler.has_active_authenticated(
+            peer,
+            ReassemblyTier::Established,
+            100,
+            t0 + Duration::from_millis(600)
+        ));
+
+        // 5. An incomplete entry that expires (`>= REASSEMBLY_TIMEOUT`) MUST be marked replayed so
+        //    late fragments cannot revive it after timeout!
+        let frags_exp =
+            super::super::fragments::fragment_packet_authenticated(5_000, &rx_key, &raw_pkt)
+                .unwrap();
+        assert!(ep.on_datagram(peer, &frags_exp[0], t0).is_none());
+        let after_timeout = t0 + REASSEMBLY_TIMEOUT + Duration::from_millis(1);
+        assert!(ep.on_datagram(peer, &frags_exp[1], after_timeout).is_none());
+        assert!(
+            ep.peers.get(&peer).unwrap().frag_replay.is_replayed(5_000),
+            "expired authenticated XQF3 reassembly must be marked replayed"
+        );
+    }
+
+    #[test]
+    fn xqf2_triggered_xqf3_expiry_still_records_replay_and_rekey_grace_accepts_inflight_md_12() {
+        let mut ep = DatagramEndpoint::bind_loopback(0x8512, Duration::from_millis(20)).unwrap();
+        let peer = SocketAddr::from(([198, 51, 100, 81], 9501));
+        let unauth_sender = SocketAddr::from(([198, 51, 100, 99], 9502));
+        let t0 = Instant::now();
+
+        let secret1 = [0x11u8; 32];
+        ep.set_peer_session_keys_at(peer, secret1, false, t0);
+        let rx_key1 = ep.peers.get(&peer).unwrap().frag_rx_key.unwrap();
+
+        let big_payload = vec![0x6bu8; super::super::fragments::FRAG_CHUNK_BYTES + 200];
+        let raw_pkt = Xq02Header {
+            connection_id: 1,
+            packet_number: 1,
+            frame: WireFrame {
+                channel: ChannelTag::P2pEncryptedMesh,
+                payload: big_payload.clone(),
+            },
+        }
+        .encode();
+
+        // 1. Open an incomplete authenticated XQF3 assembly (`msg_id = 777`) at `t0`.
+        let frags_exp =
+            super::super::fragments::fragment_packet_authenticated(777, &rx_key1, &raw_pkt)
+                .unwrap();
+        assert_eq!(frags_exp.len(), 2);
+        assert!(ep.on_datagram(peer, &frags_exp[0], t0).is_none());
+
+        // 2. After `REASSEMBLY_TIMEOUT`, an unauthenticated `XQF2` datagram arrives first!
+        //    Previously `absorb_tiered` expired `(peer, 777)` with `expired_auth = None`,
+        //    bypassing `FragReplayWindow` completely!
+        let after_timeout = t0 + REASSEMBLY_TIMEOUT + Duration::from_millis(50);
+        let valid_cookie = ep.cookie_guard.cookie_for_at(unauth_sender, after_timeout);
+        let xqf2_frags = super::super::fragments::fragment_packet(
+            999,
+            FragmentCookies {
+                echo: valid_cookie,
+                ret: [0x22; 8],
+            },
+            &raw_pkt,
+        )
+        .unwrap();
+        assert!(
+            ep.on_datagram(unauth_sender, &xqf2_frags[0], after_timeout)
+                .is_none()
+        );
+        assert!(
+            ep.peers.get(&peer).unwrap().frag_replay.is_replayed(777),
+            "XQF2-triggered expiry of authenticated XQF3 entry MUST still record replay in FragReplayWindow"
+        );
+        // Replaying the full expired XQF3 message `777` MUST fail!
+        assert!(
+            ep.on_datagram(
+                peer,
+                &frags_exp[0],
+                after_timeout + Duration::from_millis(10)
+            )
+            .is_none()
+        );
+        assert!(
+            ep.on_datagram(
+                peer,
+                &frags_exp[1],
+                after_timeout + Duration::from_millis(20)
+            )
+            .is_none()
+        );
+
+        // 3. 5-second `XQF3` rekey grace (`SESSION_REKEY_GRACE_MS`):
+        //    Start an in-flight `XQF3` message under `rx_key1` right before rekeying to `secret2`.
+        let t_rekey = after_timeout + Duration::from_secs(1);
+        let inflight_frags =
+            super::super::fragments::fragment_packet_authenticated(888, &rx_key1, &raw_pkt)
+                .unwrap();
+        let late_frags =
+            super::super::fragments::fragment_packet_authenticated(889, &rx_key1, &raw_pkt)
+                .unwrap();
+        assert!(ep.on_datagram(peer, &inflight_frags[0], t_rekey).is_none());
+
+        // Rekey peer session to `secret2`: retains `rx_key1` in `prev_frag_rx_key` for 5s!
+        let secret2 = [0x22u8; 32];
+        ep.set_peer_session_keys_at(peer, secret2, false, t_rekey);
+        let rx_key2 = ep.peers.get(&peer).unwrap().frag_rx_key.unwrap();
+        assert_ne!(rx_key1, rx_key2);
+        assert!(ep.peers.get(&peer).unwrap().prev_frag_rx_key.is_some());
+
+        // Within 5s grace (`+2,500 ms`): fragment 1 of in-flight `888` under `rx_key1` MUST
+        // authenticate and complete reassembly!
+        let t_in_grace = t_rekey + Duration::from_millis(2_500);
+        let completed = ep
+            .on_datagram(peer, &inflight_frags[1], t_in_grace)
+            .expect("in-flight XQF3 packet under prior key must complete within 5s rekey grace");
+        assert_eq!(completed.frame.payload, big_payload);
+
+        // Replaying `888` under `rx_key1` during grace MUST be rejected by `prev_frag_replay`!
+        assert!(
+            ep.on_datagram(peer, &inflight_frags[0], t_in_grace)
+                .is_none()
+        );
+        assert!(
+            ep.on_datagram(peer, &inflight_frags[1], t_in_grace)
+                .is_none()
+        );
+
+        // New key `rx_key2` works concurrently during grace!
+        let new_frags =
+            super::super::fragments::fragment_packet_authenticated(900, &rx_key2, &raw_pkt)
+                .unwrap();
+        assert!(ep.on_datagram(peer, &new_frags[0], t_in_grace).is_none());
+        let completed_new = ep
+            .on_datagram(peer, &new_frags[1], t_in_grace)
+            .expect("new XQF3 key must authenticate immediately after rekey");
+        assert_eq!(completed_new.frame.payload, big_payload);
+
+        // Past 5s grace (`+5,000 ms`): `prev_frag_rx_key` MUST be purged/zeroized and `late_frags`
+        // under `rx_key1` MUST be rejected!
+        let t_past_grace = t_rekey + Duration::from_millis(crate::SESSION_REKEY_GRACE_MS);
+        assert!(ep.on_datagram(peer, &late_frags[0], t_past_grace).is_none());
+        assert!(ep.on_datagram(peer, &late_frags[1], t_past_grace).is_none());
+        assert!(
+            ep.peers.get(&peer).unwrap().prev_frag_rx_key.is_none(),
+            "prev_frag_rx_key must be zeroized and purged past 5s grace"
+        );
+    }
+
+    #[test]
+    fn receive_thread_clears_so_rcvtimeo_and_delivers_every_packet_across_50ms_boundary() {
+        let mut rx = DatagramEndpoint::bind_loopback(1, Duration::from_millis(20)).unwrap();
+        rx.spawn_receive_thread().unwrap();
+        // Calling `set_read_timeout` while the receive thread is running must ONLY update the
+        // queue pop timeout and NEVER re-arm `SO_RCVTIMEO` on the OS UDP socket.
+        rx.set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        assert_eq!(rx.socket.read_timeout().unwrap(), None);
+
+        let mut tx = DatagramEndpoint::bind_loopback(2, Duration::from_millis(20)).unwrap();
+        let target = rx.local_addr();
+        for round in 0..20u8 {
+            // Pace sends across the historical 50ms `SO_RCVTIMEO` boundary where Windows `afd.sys`
+            // previously cancelled pending IRPs and silently dropped Packet #0.
+            thread::sleep(Duration::from_millis(48 + u64::from(round % 5)));
+            for seq in 0..3u8 {
+                tx.send_1rtt_raw(target, ChannelTag::P2pHandshake, &[round, seq])
+                    .unwrap();
+            }
+            let mut got = Vec::with_capacity(3);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while got.len() < 3 && Instant::now() < deadline {
+                if let Ok((_, pkt)) = rx.recv_packet() {
+                    got.push(pkt.frame.payload);
+                }
+            }
+            assert_eq!(
+                got,
+                vec![vec![round, 0], vec![round, 1], vec![round, 2]],
+                "round {round} must deliver all 3 packets with zero SO_RCVTIMEO drops"
+            );
+        }
+        // Dropping `rx` must wake and exit the receive thread cleanly without hanging.
+        drop(rx);
     }
 }

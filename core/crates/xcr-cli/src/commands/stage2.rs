@@ -35,7 +35,7 @@
 //! Stage-2 protocol, `RootOnly` archival revival, `GetFeeMarket4D`, and `LegacySweep` / retired-era
 //! revival CLI commands:
 //! - `revive-account` (`ReviveArchivedAccount`, tag 119)
-//! - `stableswap-pool` (`PoolLiquidityWithCurve`, tag 103)
+//! - `stableswap-pool` / `pool-liquidity-curve` (`PoolLiquidityWithCurve`, tag 103)
 //! - `stableswap` (`SwapStableSwap`, tag 104)
 //! - `batch-auction <commit|reveal|clear>` (tags 105–107)
 //! - `atomic-bundle` (`SubmitAtomicOpBundle`, tag 108)
@@ -43,6 +43,8 @@
 //! - `dtn-voucher <sign|claim>` (tag 111)
 //! - `htlc-claim-spv` (`ClaimHtlcBtcSpv`, tag 112)
 //! - `multisig-escape <register|rotate>` (tags 113–114)
+//! - `register-extension-rollup` (`RegisterExtensionRollup`, tag 116)
+//! - `submit-extension-batch-da` (`SubmitExtensionBatchWithDa`, tag 117)
 //! - `fee-market-4d` (`GetFeeMarket4D`, tag 118)
 //! - `legacy-revive` (`LegacySweep` & retired-era revival via [`xcr_cli::ShieldedPoolEngine`])
 //!
@@ -58,20 +60,28 @@ use xcr_cli::ShieldedPoolEngine;
 use xcr_cli::stage2::{
     SignedBatchAuctionOrder, cli_claim_dtn_offline_voucher, cli_claim_htlc_btc_spv,
     cli_clear_batch_auction, cli_execute_agent_quota_spend, cli_pool_liquidity_with_curve,
-    cli_register_multisig_escape_policy, cli_reveal_batch_auction_order,
-    cli_revive_archived_account, cli_revoke_agent_quota_policy, cli_rotate_multisig_with_escape,
-    cli_sign_batch_auction_order, cli_sign_dtn_offline_voucher, cli_submit_atomic_op_bundle,
-    cli_submit_batch_auction_commit, cli_swap_stableswap, cli_upsert_agent_quota_policy,
+    cli_register_extension_rollup, cli_register_multisig_escape_policy_with_pops,
+    cli_reveal_batch_auction_order, cli_revive_archived_account, cli_revoke_agent_quota_policy,
+    cli_rotate_multisig_with_escape, cli_sign_batch_auction_order, cli_sign_dtn_offline_voucher,
+    cli_submit_atomic_op_bundle, cli_submit_batch_auction_commit,
+    cli_submit_extension_batch_with_da, cli_swap_stableswap, cli_upsert_agent_quota_policy,
     decode_archive_inclusion_proof_wire, decode_batch_auction_order_wire,
-    decode_multisig_escape_shares_wire, decode_signed_batch_auction_order_wire,
-    encode_signed_batch_auction_order_wire, random_nonzero_agent_quota_salt,
+    decode_da_2d_cell_samples_wire, decode_multisig_escape_shares_wire,
+    decode_signed_batch_auction_order, encode_signed_batch_auction_order,
+    random_nonzero_agent_quota_salt,
 };
 use xcr_contracts::amm_pools::{MAX_STABLESWAP_AMP, MIN_STABLESWAP_AMP, PoolCurve};
 use xcr_contracts::bundles::{AtomicBundleOp, MAX_ATOMIC_BUNDLE_OPS, OP_ATOMIC_BUNDLE};
 use xcr_contracts::cheques::DtnOfflineVoucher;
 use xcr_contracts::consensus_tx::opcodes::OP_BUNDLES;
+use xcr_contracts::extension_rollup::{
+    ExtensionBatchSubmission, ExtensionDaCommitment, ExtensionRegistryEntry, MAX_DA_SHRED_COUNT,
+    MAX_WITHDRAWALS, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_RECURSIVE_STARK,
+};
 use xcr_contracts::htlc::BtcSpvClaimWitness;
-use xcr_contracts::key_rotation::{MultisigEscapePolicy, MultisigEscapeShare};
+use xcr_contracts::key_rotation::{
+    MultisigEscapePolicy, MultisigEscapeShare, decode_multisig_escape_pop_bundle,
+};
 use xcr_contracts::order_book::BatchAuctionOrder;
 use xcr_contracts::restricted_keys::AgentQuotaPolicy;
 use xcr_crypto::{PublicKey, SignatureScheme, domain_hash};
@@ -91,9 +101,10 @@ use crate::session::{
 };
 use crate::{clean_term, clean_term_multiline};
 
-const STAGE2_COMMANDS: [&str; 11] = [
+const STAGE2_COMMANDS: [&str; 14] = [
     "revive-account",
     "stableswap-pool",
+    "pool-liquidity-curve",
     "stableswap",
     "batch-auction",
     "atomic-bundle",
@@ -101,6 +112,8 @@ const STAGE2_COMMANDS: [&str; 11] = [
     "dtn-voucher",
     "htlc-claim-spv",
     "multisig-escape",
+    "register-extension-rollup",
+    "submit-extension-batch-da",
     "fee-market-4d",
     "legacy-revive",
 ];
@@ -182,7 +195,7 @@ pub(crate) enum Stage2Action {
         is_remove: bool,
         asset_id: Hash32,
         xcr_amount: Amount,
-        units: u64,
+        units: u128,
         curve: PoolCurve,
         fee: Amount,
     },
@@ -275,6 +288,7 @@ pub(crate) enum Stage2Action {
         policy_uri: String,
         signer_wallets: Vec<PathBuf>,
         escape_policy: BytesSource,
+        fors_pops: Option<BytesSource>,
         fee: Amount,
     },
     MultisigEscapeRotate {
@@ -302,6 +316,43 @@ pub(crate) enum Stage2Action {
         recipient_override: String,
         memo_override: String,
     },
+    RegisterExtensionRollup {
+        entry_input: ExtensionRollupEntryInput,
+        fee: Amount,
+    },
+    SubmitExtensionBatchWithDa {
+        extension_id: Hash32,
+        batch_nonce: u64,
+        prev_state_root: Hash32,
+        new_state_root: Hash32,
+        withdrawals: Vec<(Address, Hash32, Amount)>,
+        proof_suite_id: u8,
+        proof: BytesSource,
+        da_input: ExtensionDaCommitmentInput,
+        matrix_k: u16,
+        da_samples: BytesSource,
+    },
+}
+
+/// Input specification for `register-extension-rollup` (`tag 116`, `LO-13`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExtensionRollupEntryInput {
+    RawBytes(BytesSource),
+    Fields {
+        extension_id: Hash32,
+        verifier_suite_id: u8,
+        state_root: Hash32,
+        owner: Option<Address>,
+        bond: Amount,
+        paused: bool,
+    },
+}
+
+/// Input specification for the 2D DA commitment in `submit-extension-batch-da` (`tag 117`, `LO-13`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExtensionDaCommitmentInput {
+    RawBytes(BytesSource),
+    Inline(ExtensionDaCommitment),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -313,6 +364,59 @@ pub(crate) struct Stage2CliArgs {
 // ============================================================================================== //
 // Strict Fail-Closed Parsing Helpers                                                             //
 // ============================================================================================== //
+
+/// Parses a sensitive secret flag (`--salt`, `--preimage`, `--executor-key`) fail-closed (`MD-19`):
+/// accepts strictly `"-"` (stdin) or `"@<owner-only-file>"` and refuses raw inline literals on argv.
+fn parse_strict_secret_flag(flag: &str, raw: &str) -> Result<ZeroizingString, String> {
+    let trimmed = raw.trim();
+    if trimmed == "-" || (trimmed.starts_with('@') && trimmed.len() > 1) {
+        return Ok(ZeroizingString::from(trimmed));
+    }
+    Err(format!(
+        "refusing raw inline secret on {flag}: command-line arguments are visible in process listings. Pass `{flag} -` (stdin) or `{flag} @<owner-only-file>` instead."
+    ))
+}
+
+fn parse_extension_verifier_suite(flag: &str, raw: &str) -> Result<u8, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0x02" | "2" | "goldilocks" | "goldilocks-sha3-384" => {
+            Ok(PROOF_SUITE_GOLDILOCKS_SHA3_384_V1)
+        }
+        "0x04" | "4" | "recursive" | "recursive-stark" => Ok(PROOF_SUITE_RECURSIVE_STARK),
+        other => Err(format!(
+            "{flag} unsupported extension verifier suite `{}`; expected `0x02`/`goldilocks` or `0x04`/`recursive`",
+            clean_term(other)
+        )),
+    }
+}
+
+/// Parses one `--withdrawal <recipient>:<xcr|64-hex-asset>:<amount_xcr>` entry for
+/// `submit-extension-batch-da` (`tag 117`, `LO-13`), failing closed on malformed syntax or zero
+/// amounts.
+fn parse_extension_withdrawal(raw: &str) -> Result<(Address, Hash32, Amount), String> {
+    // Split from the right twice so `address:<hex>` recipients keep their internal colon.
+    let mut parts = raw.trim().rsplitn(3, ':');
+    let amt_s = parts.next().ok_or_else(|| {
+        String::from("--withdrawal requires `<recipient>:<xcr|64-hex-asset>:<amount_xcr>`")
+    })?;
+    let asset_s = parts.next().ok_or_else(|| {
+        String::from("--withdrawal requires `<recipient>:<xcr|64-hex-asset>:<amount_xcr>`")
+    })?;
+    let recip_s = parts.next().ok_or_else(|| {
+        String::from("--withdrawal requires `<recipient>:<xcr|64-hex-asset>:<amount_xcr>`")
+    })?;
+    let recipient = parse_strict_address("--withdrawal recipient", recip_s)?;
+    let asset_id = if asset_s.trim().eq_ignore_ascii_case("xcr") {
+        Hash32::ZERO
+    } else {
+        parse_strict_hash32("--withdrawal asset_id", asset_s)?
+    };
+    let amount = parse_strict_amount("--withdrawal amount", amt_s)?;
+    if amount.is_zero() {
+        return Err(String::from("--withdrawal amount must be > 0"));
+    }
+    Ok((recipient, asset_id, amount))
+}
 
 fn parse_strict_num<T: std::str::FromStr>(flag: &str, raw: &str) -> Result<T, String> {
     raw.trim().parse::<T>().map_err(|_| {
@@ -445,7 +549,7 @@ pub(crate) fn parse_signed_batch_auction_order_bytes(
             "batch-auction clear refuses raw unsigned 113-byte BatchAuctionOrder payloads; sign each order first with `xcr-cli batch-auction sign-order`",
         ));
     }
-    let signed = decode_signed_batch_auction_order_wire(bytes).ok_or_else(|| {
+    let signed = decode_signed_batch_auction_order(bytes).ok_or_else(|| {
         String::from(
             "invalid SignedBatchAuctionOrder payload (expected 113B order || 1B scheme || 32B root || 4B sig_len || sig_bytes)",
         )
@@ -547,7 +651,7 @@ impl Stage2CliArgs {
         let tail = &args[1..];
         let res = match cmd {
             "revive-account" => parse_revive_account(tail),
-            "stableswap-pool" => parse_stableswap_pool(tail),
+            "stableswap-pool" | "pool-liquidity-curve" => parse_stableswap_pool(tail),
             "stableswap" => parse_stableswap(tail),
             "batch-auction" => parse_batch_auction(tail),
             "atomic-bundle" => parse_atomic_bundle(tail),
@@ -555,6 +659,8 @@ impl Stage2CliArgs {
             "dtn-voucher" => parse_dtn_voucher(tail),
             "htlc-claim-spv" => parse_htlc_claim_spv(tail),
             "multisig-escape" => parse_multisig_escape(tail),
+            "register-extension-rollup" => parse_register_extension_rollup(tail),
+            "submit-extension-batch-da" => parse_submit_extension_batch_with_da(tail),
             "fee-market-4d" => parse_fee_market_4d(tail),
             "legacy-revive" => parse_legacy_revive(tail),
             _ => unreachable!(),
@@ -657,7 +763,7 @@ fn parse_stableswap_pool(tail: &[String]) -> Result<Stage2CliArgs, String> {
     let mut is_remove: Option<bool> = None;
     let mut asset_id: Option<Hash32> = None;
     let mut xcr_amount: Option<Amount> = None;
-    let mut units: Option<u64> = None;
+    let mut units: Option<u128> = None;
     let mut amp: Option<u64> = None;
     let mut constant_product = false;
     let mut fee_bits: Option<u128> = None;
@@ -724,7 +830,7 @@ fn parse_stableswap_pool(tail: &[String]) -> Result<Stage2CliArgs, String> {
                 i += 2;
             }
             "--units" => {
-                let parsed: u64 = parse_strict_num("--units", req_val(tail, i, "--units")?)?;
+                let parsed: u128 = parse_strict_num("--units", req_val(tail, i, "--units")?)?;
                 if parsed == 0 {
                     return Err(String::from("--units must be > 0"));
                 }
@@ -976,7 +1082,10 @@ fn parse_batch_auction(tail: &[String]) -> Result<Stage2CliArgs, String> {
                         i += 2;
                     }
                     "--salt" => {
-                        salt_arg = Some(ZeroizingString::from(req_val(rest, i, "--salt")?));
+                        salt_arg = Some(parse_strict_secret_flag(
+                            "--salt",
+                            req_val(rest, i, "--salt")?,
+                        )?);
                         i += 2;
                     }
                     "--fee-bits" => {
@@ -1097,7 +1206,10 @@ fn parse_batch_auction(tail: &[String]) -> Result<Stage2CliArgs, String> {
                         i += 2;
                     }
                     "--salt" => {
-                        salt_arg = Some(ZeroizingString::from(req_val(rest, i, "--salt")?));
+                        salt_arg = Some(parse_strict_secret_flag(
+                            "--salt",
+                            req_val(rest, i, "--salt")?,
+                        )?);
                         i += 2;
                     }
                     other => {
@@ -1901,7 +2013,10 @@ fn parse_htlc_claim_spv(tail: &[String]) -> Result<Stage2CliArgs, String> {
                 i += 2;
             }
             "--preimage" => {
-                preimage_arg = Some(ZeroizingString::from(req_val(tail, i, "--preimage")?));
+                preimage_arg = Some(parse_strict_secret_flag(
+                    "--preimage",
+                    req_val(tail, i, "--preimage")?,
+                )?);
                 i += 2;
             }
             "--witness-hex" => {
@@ -1994,6 +2109,7 @@ fn parse_multisig_escape(tail: &[String]) -> Result<Stage2CliArgs, String> {
             let mut policy_uri: Option<String> = None;
             let mut signer_wallets: Vec<PathBuf> = Vec::new();
             let mut escape_policy: Option<BytesSource> = None;
+            let mut fors_pops: Option<BytesSource> = None;
             let mut fee_bits: Option<u128> = None;
 
             let mut i = 0;
@@ -2035,6 +2151,21 @@ fn parse_multisig_escape(tail: &[String]) -> Result<Stage2CliArgs, String> {
                         )?)));
                         i += 2;
                     }
+                    "--fors-pops-hex" => {
+                        fors_pops = Some(BytesSource::Hex(parse_strict_hex_bytes(
+                            "--fors-pops-hex",
+                            req_val(rest, i, "--fors-pops-hex")?,
+                        )?));
+                        i += 2;
+                    }
+                    "--fors-pops-file" => {
+                        fors_pops = Some(BytesSource::File(PathBuf::from(req_val(
+                            rest,
+                            i,
+                            "--fors-pops-file",
+                        )?)));
+                        i += 2;
+                    }
                     "--fee-bits" => {
                         fee_bits = Some(parse_strict_num(
                             "--fee-bits",
@@ -2067,6 +2198,7 @@ fn parse_multisig_escape(tail: &[String]) -> Result<Stage2CliArgs, String> {
                             "multisig-escape register requires `--escape-policy-hex <HEX>` or `--escape-policy-file <PATH>`",
                         )
                     })?,
+                    fors_pops,
                     fee: Amount::from_bits(fee_bits.unwrap_or(MIN_BASE_FEE_BITS)),
                 },
             })
@@ -2273,7 +2405,10 @@ fn parse_legacy_revive(tail: &[String]) -> Result<Stage2CliArgs, String> {
                 i += 2;
             }
             "--executor-key" => {
-                executor_key_arg = Some(ZeroizingString::from(req_val(tail, i, "--executor-key")?));
+                executor_key_arg = Some(parse_strict_secret_flag(
+                    "--executor-key",
+                    req_val(tail, i, "--executor-key")?,
+                )?);
                 i += 2;
             }
             "--fee-bits" => {
@@ -2341,13 +2476,373 @@ fn parse_legacy_revive(tail: &[String]) -> Result<Stage2CliArgs, String> {
         action: Stage2Action::LegacyReviveSweep {
             owner: owner.ok_or_else(|| {
                 String::from(
-                    "legacy-revive requires `--owner <ADDR> --executor-key <KEY>` or `--request-file <PATH>`",
+                    "legacy-revive requires `--owner <ADDR> --executor-key <- | @owner-only-file>` or `--request-file <PATH>`",
                 )
             })?,
             executor_key_arg: executor_key_arg.ok_or_else(|| {
-                String::from("legacy-revive requires `--executor-key <xcrlegacy1_... | - | @file>`")
+                String::from("legacy-revive requires `--executor-key <- | @owner-only-file>`")
             })?,
             fee: Amount::from_bits(fee_bits.unwrap_or(MIN_BASE_FEE_BITS)),
+        },
+    })
+}
+
+fn parse_register_extension_rollup(tail: &[String]) -> Result<Stage2CliArgs, String> {
+    let mut common = CommonStage2Opts::default();
+    let mut entry_raw: Option<BytesSource> = None;
+    let mut extension_id: Option<Hash32> = None;
+    let mut verifier_suite_id: Option<u8> = None;
+    let mut state_root: Option<Hash32> = None;
+    let mut owner: Option<Address> = None;
+    let mut bond: Option<Amount> = None;
+    let mut paused = false;
+    let mut fee_bits: Option<u128> = None;
+
+    let mut i = 0;
+    while i < tail.len() {
+        if is_help_flag(&tail[i]) {
+            return Ok(Stage2CliArgs {
+                common,
+                action: Stage2Action::Help("register-extension-rollup"),
+            });
+        }
+        if let Some(adv) = consume_common_flag(tail, i, &mut common)? {
+            i += adv;
+            continue;
+        }
+        match tail[i].as_str() {
+            "--entry-hex" => {
+                entry_raw = Some(BytesSource::Hex(parse_strict_hex_bytes(
+                    "--entry-hex",
+                    req_val(tail, i, "--entry-hex")?,
+                )?));
+                i += 2;
+            }
+            "--entry-file" => {
+                entry_raw = Some(BytesSource::File(PathBuf::from(req_val(
+                    tail,
+                    i,
+                    "--entry-file",
+                )?)));
+                i += 2;
+            }
+            "--extension-id" => {
+                let id =
+                    parse_strict_hash32("--extension-id", req_val(tail, i, "--extension-id")?)?;
+                if id == Hash32::ZERO {
+                    return Err(String::from("--extension-id must be non-zero"));
+                }
+                extension_id = Some(id);
+                i += 2;
+            }
+            flag @ ("--verifier-suite" | "--proof-suite") => {
+                verifier_suite_id = Some(parse_extension_verifier_suite(
+                    flag,
+                    req_val(tail, i, flag)?,
+                )?);
+                i += 2;
+            }
+            "--state-root" => {
+                state_root = Some(parse_strict_hash32(
+                    "--state-root",
+                    req_val(tail, i, "--state-root")?,
+                )?);
+                i += 2;
+            }
+            "--owner" => {
+                owner = Some(parse_strict_address(
+                    "--owner",
+                    req_val(tail, i, "--owner")?,
+                )?);
+                i += 2;
+            }
+            "--bond" => {
+                bond = Some(parse_strict_amount("--bond", req_val(tail, i, "--bond")?)?);
+                i += 2;
+            }
+            "--bond-bits" => {
+                let bits: u128 = parse_strict_num("--bond-bits", req_val(tail, i, "--bond-bits")?)?;
+                bond = Some(Amount::from_bits(bits));
+                i += 2;
+            }
+            "--paused" => {
+                paused = true;
+                i += 1;
+            }
+            "--fee-bits" => {
+                fee_bits = Some(parse_strict_num(
+                    "--fee-bits",
+                    req_val(tail, i, "--fee-bits")?,
+                )?);
+                i += 2;
+            }
+            other => {
+                return Err(format!(
+                    "unknown register-extension-rollup option `{}`",
+                    clean_term(other)
+                ));
+            }
+        }
+    }
+
+    let has_fields = extension_id.is_some()
+        || verifier_suite_id.is_some()
+        || state_root.is_some()
+        || owner.is_some()
+        || bond.is_some()
+        || paused;
+    let entry_input = if let Some(raw) = entry_raw {
+        if has_fields {
+            return Err(String::from(
+                "register-extension-rollup takes either `--entry-hex`/`--entry-file` OR field flags (`--extension-id`, `--state-root`, ...), not both",
+            ));
+        }
+        ExtensionRollupEntryInput::RawBytes(raw)
+    } else {
+        ExtensionRollupEntryInput::Fields {
+            extension_id: extension_id.ok_or_else(|| {
+                String::from("register-extension-rollup requires `--extension-id <64-hex>`")
+            })?,
+            verifier_suite_id: verifier_suite_id.unwrap_or(PROOF_SUITE_GOLDILOCKS_SHA3_384_V1),
+            state_root: state_root.ok_or_else(|| {
+                String::from("register-extension-rollup requires `--state-root <64-hex>`")
+            })?,
+            owner,
+            bond: bond.unwrap_or(Amount::ZERO),
+            paused,
+        }
+    };
+
+    Ok(Stage2CliArgs {
+        common,
+        action: Stage2Action::RegisterExtensionRollup {
+            entry_input,
+            fee: Amount::from_bits(fee_bits.unwrap_or(MIN_BASE_FEE_BITS)),
+        },
+    })
+}
+
+fn parse_submit_extension_batch_with_da(tail: &[String]) -> Result<Stage2CliArgs, String> {
+    let mut common = CommonStage2Opts::default();
+    let mut extension_id: Option<Hash32> = None;
+    let mut batch_nonce: Option<u64> = None;
+    let mut prev_state_root: Option<Hash32> = None;
+    let mut new_state_root: Option<Hash32> = None;
+    let mut withdrawals: Vec<(Address, Hash32, Amount)> = Vec::new();
+    let mut proof_suite_id: Option<u8> = None;
+    let mut proof: Option<BytesSource> = None;
+    let mut da_raw: Option<BytesSource> = None;
+    let mut da_blob_root: Option<Hash32> = None;
+    let mut da_shred_count: Option<u16> = None;
+    let mut matrix_k: Option<u16> = None;
+    let mut da_samples: Option<BytesSource> = None;
+
+    let mut i = 0;
+    while i < tail.len() {
+        if is_help_flag(&tail[i]) {
+            return Ok(Stage2CliArgs {
+                common,
+                action: Stage2Action::Help("submit-extension-batch-da"),
+            });
+        }
+        if let Some(adv) = consume_common_flag(tail, i, &mut common)? {
+            i += adv;
+            continue;
+        }
+        match tail[i].as_str() {
+            "--extension-id" => {
+                let id =
+                    parse_strict_hash32("--extension-id", req_val(tail, i, "--extension-id")?)?;
+                if id == Hash32::ZERO {
+                    return Err(String::from("--extension-id must be non-zero"));
+                }
+                extension_id = Some(id);
+                i += 2;
+            }
+            "--batch-nonce" => {
+                batch_nonce = Some(parse_strict_num(
+                    "--batch-nonce",
+                    req_val(tail, i, "--batch-nonce")?,
+                )?);
+                i += 2;
+            }
+            "--prev-state-root" => {
+                prev_state_root = Some(parse_strict_hash32(
+                    "--prev-state-root",
+                    req_val(tail, i, "--prev-state-root")?,
+                )?);
+                i += 2;
+            }
+            "--new-state-root" => {
+                new_state_root = Some(parse_strict_hash32(
+                    "--new-state-root",
+                    req_val(tail, i, "--new-state-root")?,
+                )?);
+                i += 2;
+            }
+            "--withdrawal" => {
+                if withdrawals.len() >= MAX_WITHDRAWALS {
+                    return Err(format!(
+                        "too many --withdrawal flags (maximum is {MAX_WITHDRAWALS})"
+                    ));
+                }
+                withdrawals.push(parse_extension_withdrawal(req_val(
+                    tail,
+                    i,
+                    "--withdrawal",
+                )?)?);
+                i += 2;
+            }
+            flag @ ("--proof-suite" | "--verifier-suite") => {
+                proof_suite_id = Some(parse_extension_verifier_suite(
+                    flag,
+                    req_val(tail, i, flag)?,
+                )?);
+                i += 2;
+            }
+            "--proof-hex" => {
+                proof = Some(BytesSource::Hex(parse_strict_hex_bytes(
+                    "--proof-hex",
+                    req_val(tail, i, "--proof-hex")?,
+                )?));
+                i += 2;
+            }
+            "--proof-file" => {
+                proof = Some(BytesSource::File(PathBuf::from(req_val(
+                    tail,
+                    i,
+                    "--proof-file",
+                )?)));
+                i += 2;
+            }
+            "--da-commitment-hex" => {
+                da_raw = Some(BytesSource::Hex(parse_strict_hex_bytes(
+                    "--da-commitment-hex",
+                    req_val(tail, i, "--da-commitment-hex")?,
+                )?));
+                i += 2;
+            }
+            "--da-commitment-file" => {
+                da_raw = Some(BytesSource::File(PathBuf::from(req_val(
+                    tail,
+                    i,
+                    "--da-commitment-file",
+                )?)));
+                i += 2;
+            }
+            "--da-blob-root" => {
+                let root =
+                    parse_strict_hash32("--da-blob-root", req_val(tail, i, "--da-blob-root")?)?;
+                if root == Hash32::ZERO {
+                    return Err(String::from("--da-blob-root must be non-zero"));
+                }
+                da_blob_root = Some(root);
+                i += 2;
+            }
+            "--da-shred-count" => {
+                let cnt: u16 =
+                    parse_strict_num("--da-shred-count", req_val(tail, i, "--da-shred-count")?)?;
+                if cnt == 0 || cnt > MAX_DA_SHRED_COUNT {
+                    return Err(format!(
+                        "--da-shred-count must be in 1..={MAX_DA_SHRED_COUNT}, got {cnt}"
+                    ));
+                }
+                da_shred_count = Some(cnt);
+                i += 2;
+            }
+            "--matrix-k" => {
+                let k: u16 = parse_strict_num("--matrix-k", req_val(tail, i, "--matrix-k")?)?;
+                if k == 0 {
+                    return Err(String::from("--matrix-k must be > 0"));
+                }
+                matrix_k = Some(k);
+                i += 2;
+            }
+            "--da-samples-hex" => {
+                da_samples = Some(BytesSource::Hex(parse_strict_hex_bytes(
+                    "--da-samples-hex",
+                    req_val(tail, i, "--da-samples-hex")?,
+                )?));
+                i += 2;
+            }
+            "--da-samples-file" => {
+                da_samples = Some(BytesSource::File(PathBuf::from(req_val(
+                    tail,
+                    i,
+                    "--da-samples-file",
+                )?)));
+                i += 2;
+            }
+            other => {
+                return Err(format!(
+                    "unknown submit-extension-batch-da option `{}`",
+                    clean_term(other)
+                ));
+            }
+        }
+    }
+
+    let da_input = if let Some(raw) = da_raw {
+        if da_blob_root.is_some() || da_shred_count.is_some() {
+            return Err(String::from(
+                "submit-extension-batch-da takes either `--da-commitment-hex`/`--da-commitment-file` OR `--da-blob-root` + `--da-shred-count`, not both",
+            ));
+        }
+        ExtensionDaCommitmentInput::RawBytes(raw)
+    } else {
+        let blob_commitment = da_blob_root.ok_or_else(|| {
+            String::from(
+                "submit-extension-batch-da requires `--da-blob-root <64-hex>` + `--da-shred-count <N>` (or `--da-commitment-hex`/`--da-commitment-file`)",
+            )
+        })?;
+        let shred_count = da_shred_count.ok_or_else(|| {
+            String::from(
+                "submit-extension-batch-da requires `--da-shred-count <1..=4096>` alongside `--da-blob-root`",
+            )
+        })?;
+        let da = ExtensionDaCommitment {
+            blob_commitment,
+            shred_count,
+        };
+        if !da.is_valid() || da.is_empty() {
+            return Err(String::from(
+                "submit-extension-batch-da requires a valid non-empty ExtensionDaCommitment",
+            ));
+        }
+        ExtensionDaCommitmentInput::Inline(da)
+    };
+
+    Ok(Stage2CliArgs {
+        common,
+        action: Stage2Action::SubmitExtensionBatchWithDa {
+            extension_id: extension_id.ok_or_else(|| {
+                String::from("submit-extension-batch-da requires `--extension-id <64-hex>`")
+            })?,
+            batch_nonce: batch_nonce.ok_or_else(|| {
+                String::from("submit-extension-batch-da requires `--batch-nonce <N>`")
+            })?,
+            prev_state_root: prev_state_root.ok_or_else(|| {
+                String::from("submit-extension-batch-da requires `--prev-state-root <64-hex>`")
+            })?,
+            new_state_root: new_state_root.ok_or_else(|| {
+                String::from("submit-extension-batch-da requires `--new-state-root <64-hex>`")
+            })?,
+            withdrawals,
+            proof_suite_id: proof_suite_id.unwrap_or(PROOF_SUITE_GOLDILOCKS_SHA3_384_V1),
+            proof: proof.ok_or_else(|| {
+                String::from(
+                    "submit-extension-batch-da requires `--proof-hex <HEX>` or `--proof-file <PATH>`",
+                )
+            })?,
+            da_input,
+            matrix_k: matrix_k.ok_or_else(|| {
+                String::from("submit-extension-batch-da requires `--matrix-k <N>`")
+            })?,
+            da_samples: da_samples.ok_or_else(|| {
+                String::from(
+                    "submit-extension-batch-da requires `--da-samples-hex <HEX>` or `--da-samples-file <PATH>`",
+                )
+            })?,
         },
     })
 }
@@ -2384,7 +2879,7 @@ fn print_stage2_usage(topic: &str) {
         "revive-account" => eprintln!(
             "Usage: xcr-cli revive-account --archive-root <64-hex> (--leaf-hex <HEX> | --leaf-file <PATH>) (--proof-hex <HEX> | --proof-file <PATH>) [--fee-bits <N>] [--wallet <PATH>]"
         ),
-        "stableswap-pool" => eprintln!(
+        "stableswap-pool" | "pool-liquidity-curve" => eprintln!(
             "Usage: xcr-cli stableswap-pool <add|remove> --asset-id <64-hex> --units <N> [--amount <XCR>] (--amp <1..=10000> | --constant-product) [--fee-bits <N>] [--wallet <PATH>]"
         ),
         "stableswap" => eprintln!(
@@ -2403,16 +2898,22 @@ fn print_stage2_usage(topic: &str) {
             "Usage:\n  xcr-cli dtn-voucher sign --to <ADDR> --amount <XCR> --from-epoch <N> --until-epoch <N> --max-hops <N> [--nonce <64-hex>] [--out <PATH>]\n  xcr-cli dtn-voucher claim (--voucher-hex <HEX> | --voucher-file <PATH>) --hop-count <N>"
         ),
         "htlc-claim-spv" => eprintln!(
-            "Usage: xcr-cli htlc-claim-spv --escrow-id <64-hex> --preimage <64-hex|-|@file> (--witness-hex <HEX> | --witness-file <PATH>) (--raw-btc-tx-hex <HEX> | --raw-btc-tx-file <PATH>) [--expected-prev-block <64-hex>]"
+            "Usage: xcr-cli htlc-claim-spv --escrow-id <64-hex> --preimage <-|@owner-only-file> (--witness-hex <HEX> | --witness-file <PATH>) (--raw-btc-tx-hex <HEX> | --raw-btc-tx-file <PATH>) [--expected-prev-block <64-hex>]"
         ),
         "multisig-escape" => eprintln!(
             "Usage:\n  xcr-cli multisig-escape register --policy <xcrmsig1_...> --signer-wallets <p1,p2,...> (--escape-policy-hex <HEX> | --escape-policy-file <PATH>) [--fee-bits <N>]\n  xcr-cli multisig-escape rotate --account <ADDR> --previous-pubkey <66-hex> --generation <N> --effective-epoch <N> (--escape-policy-hex <HEX> | --escape-policy-file <PATH>) (--escape-shares-hex <HEX> | --escape-shares-file <PATH>) [--scheme <NAME>] [--wallet <PATH>]"
+        ),
+        "register-extension-rollup" => eprintln!(
+            "Usage:\n  xcr-cli register-extension-rollup --extension-id <64-hex> --state-root <64-hex> [--verifier-suite <0x02|goldilocks|0x04|recursive>] [--bond <XCR>|--bond-bits <N>] [--fee-bits <N>] [--wallet <PATH>]\n  xcr-cli register-extension-rollup (--entry-hex <HEX> | --entry-file <PATH>) [--fee-bits <N>] [--wallet <PATH>]"
+        ),
+        "submit-extension-batch-da" => eprintln!(
+            "Usage: xcr-cli submit-extension-batch-da --extension-id <64-hex> --batch-nonce <N> --prev-state-root <64-hex> --new-state-root <64-hex> (--proof-hex <HEX> | --proof-file <PATH>) ((--da-blob-root <64-hex> --da-shred-count <1..=4096>) | --da-commitment-hex <68-hex> | --da-commitment-file <PATH>) --matrix-k <N> (--da-samples-hex <HEX> | --da-samples-file <PATH>) [--proof-suite <0x02|0x04>] [--withdrawal <ADDR>:<xcr|64-hex>:<XCR>]... [--wallet <PATH>]"
         ),
         "fee-market-4d" => eprintln!(
             "Usage: xcr-cli fee-market-4d [--account <ADDR>] [--object-id <64-hex>] [--node <ADDR>]"
         ),
         "legacy-revive" => eprintln!(
-            "Usage:\n  xcr-cli legacy-revive --owner <ADDR> --executor-key <xcrlegacy1_...|-|@file> [--fee-bits <N>]\n  xcr-cli legacy-revive --request-file <PATH> [--position <N>] [--active-era <N>] [--to <shielded_uri>] [--memo <TEXT>] [--wallet <PATH>]"
+            "Usage:\n  xcr-cli legacy-revive --owner <ADDR> --executor-key <-|@owner-only-file> [--fee-bits <N>]\n  xcr-cli legacy-revive --request-file <PATH> [--position <N>] [--active-era <N>] [--to <shielded_uri>] [--memo <TEXT>] [--wallet <PATH>]"
         ),
         _ => eprintln!("Unknown Stage-2 command `{}`", clean_term(topic)),
     }
@@ -2426,20 +2927,22 @@ fn random_salt16(tag: &str) -> [u8; 16] {
     salt
 }
 
-fn resolve_secret_with_warning(
+/// Resolves a secret CLI argument strictly from stdin (`-`) or an owner-only file (`@<path>`),
+/// failing closed on any raw inline literal (`MD-19`).
+fn resolve_secret_strict(
     input: &PassphraseInput,
     flag: &str,
     raw: &ZeroizingString,
 ) -> Result<ZeroizingString, String> {
-    if raw.as_str() == "-" || raw.as_str().starts_with('@') {
+    let trimmed = raw.as_str().trim();
+    if trimmed == "-" || (trimmed.starts_with('@') && trimmed.len() > 1) {
         input
-            .resolve_secret_arg(flag, raw.as_str())
+            .resolve_secret_arg(flag, trimmed)
             .map_err(|e| e.to_string())
     } else {
-        eprintln!(
-            "warning: passing {flag} directly on the command line exposes secrets in process listings; prefer `{flag} -` (stdin) or `{flag} @<owner-only-file>`."
-        );
-        Ok(raw.trimmed_owned())
+        Err(format!(
+            "refusing raw inline secret on {flag}: command-line arguments are visible in process listings. Pass `{flag} -` (stdin) or `{flag} @<owner-only-file>` instead."
+        ))
     }
 }
 
@@ -2589,7 +3092,7 @@ fn execute_stage2_cli(parsed: Stage2CliArgs) -> Result<(), String> {
             let order_id = order_id.unwrap_or_else(|| Hash32(xcr_crypto::os_random_32()));
             let mut salt = match salt_arg {
                 Some(ref raw) => {
-                    let resolved = resolve_secret_with_warning(&input, "--salt", raw)?;
+                    let resolved = resolve_secret_strict(&input, "--salt", raw)?;
                     parse_strict_bytes32("--salt", resolved.as_str())?
                 }
                 None => xcr_crypto::os_random_32(),
@@ -2648,7 +3151,7 @@ fn execute_stage2_cli(parsed: Stage2CliArgs) -> Result<(), String> {
             salt_arg,
         } => {
             let order_bytes = order.load("--order")?;
-            let resolved_salt = resolve_secret_with_warning(&input, "--salt", &salt_arg)?;
+            let resolved_salt = resolve_secret_strict(&input, "--salt", &salt_arg)?;
             let salt = parse_strict_bytes32("--salt", resolved_salt.as_str())?;
             let resp = call_rpc(&mut |peer| {
                 cli_reveal_batch_auction_order(
@@ -2696,7 +3199,7 @@ fn execute_stage2_cli(parsed: Stage2CliArgs) -> Result<(), String> {
             };
             let signed = cli_sign_batch_auction_order(&wallet, asset_id, auction_id, &order)
                 .map_err(|e| format!("batch-auction sign-order failed: {e}"))?;
-            let wire = encode_signed_batch_auction_order_wire(&signed).ok_or_else(|| {
+            let wire = encode_signed_batch_auction_order(&signed).ok_or_else(|| {
                 String::from("failed encoding SignedBatchAuctionOrder wire payload")
             })?;
             let hex = hex_encode(&wire);
@@ -2851,7 +3354,7 @@ fn execute_stage2_cli(parsed: Stage2CliArgs) -> Result<(), String> {
             expected_prev_block_le,
             raw_btc_tx,
         } => {
-            let resolved_pre = resolve_secret_with_warning(&input, "--preimage", &preimage_arg)?;
+            let resolved_pre = resolve_secret_strict(&input, "--preimage", &preimage_arg)?;
             let mut preimage = parse_strict_bytes32("--preimage", resolved_pre.as_str())?;
             let witness_bytes = witness.load("--witness")?;
             let decoded_witness = BtcSpvClaimWitness::decode(&witness_bytes)
@@ -2874,6 +3377,7 @@ fn execute_stage2_cli(parsed: Stage2CliArgs) -> Result<(), String> {
             policy_uri,
             signer_wallets,
             escape_policy,
+            fors_pops,
             fee,
         } => {
             let msig_policy = policy_from_uri(&policy_uri)
@@ -2881,6 +3385,15 @@ fn execute_stage2_cli(parsed: Stage2CliArgs) -> Result<(), String> {
             let ep_bytes = escape_policy.load("--escape-policy")?;
             let decoded_ep = MultisigEscapePolicy::decode(&ep_bytes)
                 .ok_or_else(|| String::from("invalid MultisigEscapePolicy wire bytes"))?;
+            let decoded_pops = match fors_pops {
+                Some(src) => {
+                    let pop_bytes = src.load("--fors-pops")?;
+                    decode_multisig_escape_pop_bundle(&pop_bytes).ok_or_else(|| {
+                        String::from("invalid FORS member PoP bundle (`--fors-pops-*`)")
+                    })?
+                }
+                None => Vec::new(),
+            };
             let mut signers = Vec::with_capacity(signer_wallets.len());
             for (idx, path) in signer_wallets.iter().enumerate() {
                 let wf = if idx == 0 {
@@ -2898,10 +3411,11 @@ fn execute_stage2_cli(parsed: Stage2CliArgs) -> Result<(), String> {
                 signers.push(kp);
             }
             let resp = call_rpc(&mut |peer| {
-                cli_register_multisig_escape_policy(
+                cli_register_multisig_escape_policy_with_pops(
                     &msig_policy,
                     &mut signers,
                     &decoded_ep,
+                    &decoded_pops,
                     fee,
                     peer,
                 )
@@ -2982,7 +3496,7 @@ fn execute_stage2_cli(parsed: Stage2CliArgs) -> Result<(), String> {
             executor_key_arg,
             fee,
         } => {
-            let key_uri = resolve_secret_with_warning(&input, "--executor-key", &executor_key_arg)?;
+            let key_uri = resolve_secret_strict(&input, "--executor-key", &executor_key_arg)?;
             // `LegacySweep` authenticates purely via the `xcrlegacy1_...` sweep key & STARK proof.
             let engine = if parsed.common.wallet_path.exists() {
                 let wallet = open_wallet()?;
@@ -3052,6 +3566,103 @@ fn execute_stage2_cli(parsed: Stage2CliArgs) -> Result<(), String> {
             );
             let resp = call_rpc(&mut |peer| engine.revive_retired_era_note(&req, peer))?;
             print_contract_receipt("Legacy Era Revival", resp)
+        }
+        Stage2Action::RegisterExtensionRollup { entry_input, fee } => {
+            let wallet = open_wallet()?;
+            let entry = match entry_input {
+                ExtensionRollupEntryInput::RawBytes(src) => {
+                    let bytes = src.load("--entry")?;
+                    ExtensionRegistryEntry::decode(&bytes).ok_or_else(|| {
+                        String::from("invalid canonical ExtensionRegistryEntry bytes")
+                    })?
+                }
+                ExtensionRollupEntryInput::Fields {
+                    extension_id,
+                    verifier_suite_id,
+                    state_root,
+                    owner,
+                    bond,
+                    paused,
+                } => {
+                    let resolved_owner = match owner {
+                        Some(addr) => addr,
+                        None => {
+                            let session = CliWalletSession::new(wallet.clone());
+                            let unlocked = session.unlock().map_err(|e| e.to_string())?;
+                            unlocked.account_address(wallet.path())
+                        }
+                    };
+                    ExtensionRegistryEntry {
+                        extension_id,
+                        verifier_suite_id,
+                        state_root,
+                        batch_nonce: 0,
+                        owner: resolved_owner,
+                        bond,
+                        paused,
+                    }
+                }
+            };
+            let resp =
+                call_rpc(&mut |peer| cli_register_extension_rollup(&wallet, &entry, fee, peer))?;
+            print_contract_receipt("Register Extension", resp)
+        }
+        Stage2Action::SubmitExtensionBatchWithDa {
+            extension_id,
+            batch_nonce,
+            prev_state_root,
+            new_state_root,
+            withdrawals,
+            proof_suite_id,
+            proof,
+            da_input,
+            matrix_k,
+            da_samples,
+        } => {
+            let proof_bytes = proof.load("--proof")?;
+            if proof_bytes.is_empty() {
+                return Err(String::from("--proof payload must be non-empty"));
+            }
+            let da = match da_input {
+                ExtensionDaCommitmentInput::RawBytes(src) => {
+                    let bytes = src.load("--da-commitment")?;
+                    ExtensionDaCommitment::decode(&bytes).ok_or_else(|| {
+                        String::from("invalid canonical ExtensionDaCommitment bytes")
+                    })?
+                }
+                ExtensionDaCommitmentInput::Inline(da) => da,
+            };
+            if !da.is_valid() || da.is_empty() {
+                return Err(String::from(
+                    "submit-extension-batch-da requires a valid non-empty ExtensionDaCommitment",
+                ));
+            }
+            let samples_bytes = da_samples.load("--da-samples")?;
+            let decoded_samples =
+                decode_da_2d_cell_samples_wire(&samples_bytes).ok_or_else(|| {
+                    String::from("invalid canonical Da2DCellSample wire bytes in --da-samples")
+                })?;
+            let submission = ExtensionBatchSubmission {
+                extension_id,
+                batch_nonce,
+                prev_state_root,
+                new_state_root,
+                withdrawals,
+                proof_suite_id,
+                proof: proof_bytes,
+            };
+            let wallet = open_wallet()?;
+            let resp = call_rpc(&mut |peer| {
+                cli_submit_extension_batch_with_da(
+                    &wallet,
+                    &submission,
+                    &da,
+                    matrix_k,
+                    &decoded_samples,
+                    peer,
+                )
+            })?;
+            print_contract_receipt("Submit Extension DA", resp)
         }
     }
 }
@@ -3133,16 +3744,18 @@ mod tests {
             .is_err()
         );
 
-        // 2. stableswap-pool valid & invalid
+        // 2. stableswap-pool / pool-liquidity-curve valid & invalid (including > u64::MAX u128!)
+        let big_units = u128::from(u64::MAX) + 42;
+        let big_units_s = big_units.to_string();
         let pool = Stage2CliArgs::parse(&vec_args(&[
-            "stableswap-pool",
+            "pool-liquidity-curve",
             "add",
             "--asset-id",
             &h64,
             "--amount",
             "10.5",
             "--units",
-            "1000",
+            &big_units_s,
             "--amp",
             "100",
         ]))
@@ -3152,10 +3765,10 @@ mod tests {
             pool.action,
             Stage2Action::StableSwapPool {
                 is_remove: false,
-                units: 1000,
+                units,
                 curve: PoolCurve::StableSwap { amp: 100 },
                 ..
-            }
+            } if units == big_units
         ));
         // Out-of-range --amp and bad --units fail closed
         assert!(
@@ -3313,7 +3926,7 @@ mod tests {
             "--order-hex",
             "deadbeef",
             "--salt",
-            &h64,
+            "-",
         ]))
         .unwrap()
         .unwrap();
@@ -3321,6 +3934,27 @@ mod tests {
             reveal.action,
             Stage2Action::BatchAuctionReveal { reveal_wave: 8, .. }
         ));
+        // MD-19: raw inline `--salt <64-hex>` MUST fail closed!
+        assert!(
+            Stage2CliArgs::parse(&vec_args(&[
+                "batch-auction",
+                "reveal",
+                "--commit-id",
+                &h64,
+                "--asset-id",
+                &h64,
+                "--auction-id",
+                &h64,
+                "--wave",
+                "8",
+                "--order-hex",
+                "deadbeef",
+                "--salt",
+                &h64,
+            ]))
+            .unwrap()
+            .is_err()
+        );
 
         // `batch-auction sign-order` (inline fields + raw 113B order hex)
         let sign_inline = Stage2CliArgs::parse(&vec_args(&[
@@ -3380,7 +4014,7 @@ mod tests {
             &valid_order,
         )
         .unwrap();
-        let signed_hex = hex_encode(&encode_signed_batch_auction_order_wire(&signed).unwrap());
+        let signed_hex = hex_encode(&encode_signed_batch_auction_order(&signed).unwrap());
         let clear = Stage2CliArgs::parse(&vec_args(&[
             "batch-auction",
             "clear",
@@ -3591,13 +4225,13 @@ mod tests {
             Stage2Action::DtnVoucherClaim { hop_count: 2, .. }
         ));
 
-        // 8. htlc-claim-spv
+        // 8. htlc-claim-spv (MD-19: `-` / `@file` accepted, raw inline `--preimage` fails closed!)
         let spv = Stage2CliArgs::parse(&vec_args(&[
             "htlc-claim-spv",
             "--escrow-id",
             &h64,
             "--preimage",
-            &h64,
+            "-",
             "--witness-hex",
             "0102",
             "--raw-btc-tx-hex",
@@ -3614,6 +4248,21 @@ mod tests {
                 ..
             }
         ));
+        assert!(
+            Stage2CliArgs::parse(&vec_args(&[
+                "htlc-claim-spv",
+                "--escrow-id",
+                &h64,
+                "--preimage",
+                &h64,
+                "--witness-hex",
+                "0102",
+                "--raw-btc-tx-hex",
+                "0304",
+            ]))
+            .unwrap()
+            .is_err()
+        );
 
         // 9. multisig-escape register & rotate
         let reg = Stage2CliArgs::parse(&vec_args(&[
@@ -3632,8 +4281,30 @@ mod tests {
             reg.action,
             Stage2Action::MultisigEscapeRegister {
                 ref signer_wallets,
+                fors_pops: None,
                 ..
             } if signer_wallets.len() == 2
+        ));
+        let reg_with_pops = Stage2CliArgs::parse(&vec_args(&[
+            "multisig-escape",
+            "register",
+            "--policy",
+            "xcrmsig1_dummy",
+            "--signer-wallets",
+            "a.wallet,b.wallet",
+            "--escape-policy-hex",
+            "0102",
+            "--fors-pops-hex",
+            "00",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            reg_with_pops.action,
+            Stage2Action::MultisigEscapeRegister {
+                fors_pops: Some(_),
+                ..
+            }
         ));
         let rot = Stage2CliArgs::parse(&vec_args(&[
             "multisig-escape",
@@ -3709,13 +4380,13 @@ mod tests {
                 .is_err()
         );
 
-        // 11. legacy-revive (both sweep & retired-era note revival modes)
+        // 11. legacy-revive (both sweep & retired-era note revival modes; MD-19 enforces `-`/`@file`)
         let sweep = Stage2CliArgs::parse(&vec_args(&[
             "legacy-revive",
             "--owner",
             &addr64,
             "--executor-key",
-            "xcrlegacy1_test",
+            "-",
             "--fee-bits",
             "2000",
         ]))
@@ -3725,6 +4396,17 @@ mod tests {
             sweep.action,
             Stage2Action::LegacyReviveSweep { fee, .. } if fee == Amount::from_bits(2_000)
         ));
+        assert!(
+            Stage2CliArgs::parse(&vec_args(&[
+                "legacy-revive",
+                "--owner",
+                &addr64,
+                "--executor-key",
+                "xcrlegacy1_test",
+            ]))
+            .unwrap()
+            .is_err()
+        );
         let note = Stage2CliArgs::parse(&vec_args(&[
             "legacy-revive",
             "--request-file",
@@ -3785,12 +4467,22 @@ mod tests {
             } => {
                 assert_eq!(s.as_str(), "-");
                 let input = PassphraseInput::from_lines_for_test(&[&h64]);
-                let resolved = resolve_secret_with_warning(&input, "--salt", s).unwrap();
+                let resolved = resolve_secret_strict(&input, "--salt", s).unwrap();
                 let bytes = parse_strict_bytes32("--salt", resolved.as_str()).unwrap();
                 assert_eq!(bytes, [0xabu8; 32]);
             }
             other => panic!("expected BatchAuctionCommit with stdin salt, got {other:?}"),
         }
+
+        // MD-19: `resolve_secret_strict` MUST reject raw inline secret literals!
+        assert!(
+            resolve_secret_strict(
+                &PassphraseInput::Terminal,
+                "--salt",
+                &ZeroizingString::from(h64.as_str())
+            )
+            .is_err()
+        );
 
         let dir = std::env::temp_dir().join(format!(
             "xcr_cli_rb2_l05_salt_{}_{:?}",
@@ -3826,12 +4518,187 @@ mod tests {
                 ..
             } => {
                 let input = PassphraseInput::Terminal;
-                let resolved = resolve_secret_with_warning(&input, "--salt", s).unwrap();
+                let resolved = resolve_secret_strict(&input, "--salt", s).unwrap();
                 let bytes = parse_strict_bytes32("--salt", resolved.as_str()).unwrap();
                 assert_eq!(bytes, [0xcdu8; 32]);
             }
             other => panic!("expected BatchAuctionCommit with @file salt, got {other:?}"),
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lo13_register_extension_rollup_and_submit_batch_da_parse_and_fail_closed() {
+        let h64 = "11".repeat(32);
+        let h64_b = "22".repeat(32);
+        let h64_c = "33".repeat(32);
+        let zero64 = "00".repeat(32);
+        let addr64 = "44".repeat(32);
+
+        // 1. `register-extension-rollup` field mode & raw mode.
+        let reg = Stage2CliArgs::parse(&vec_args(&[
+            "register-extension-rollup",
+            "--extension-id",
+            &h64,
+            "--state-root",
+            &h64_b,
+            "--verifier-suite",
+            "recursive",
+            "--bond",
+            "5.0",
+            "--fee-bits",
+            "2500",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            reg.action,
+            Stage2Action::RegisterExtensionRollup {
+                entry_input: ExtensionRollupEntryInput::Fields {
+                    verifier_suite_id: PROOF_SUITE_RECURSIVE_STARK,
+                    paused: false,
+                    ..
+                },
+                fee,
+            } if fee == Amount::from_bits(2_500)
+        ));
+
+        // Zero extension_id, unknown suite, and mixed --entry-hex + --extension-id MUST fail closed!
+        assert!(
+            Stage2CliArgs::parse(&vec_args(&[
+                "register-extension-rollup",
+                "--extension-id",
+                &zero64,
+                "--state-root",
+                &h64_b,
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            Stage2CliArgs::parse(&vec_args(&[
+                "register-extension-rollup",
+                "--extension-id",
+                &h64,
+                "--state-root",
+                &h64_b,
+                "--verifier-suite",
+                "0xff",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            Stage2CliArgs::parse(&vec_args(&[
+                "register-extension-rollup",
+                "--entry-hex",
+                "deadbeef",
+                "--extension-id",
+                &h64,
+            ]))
+            .unwrap()
+            .is_err()
+        );
+
+        // 2. `submit-extension-batch-da` valid (with withdrawals) & adversarial failures.
+        let wd = format!("{addr64}:xcr:1.25");
+        let sub = Stage2CliArgs::parse(&vec_args(&[
+            "submit-extension-batch-da",
+            "--extension-id",
+            &h64,
+            "--batch-nonce",
+            "7",
+            "--prev-state-root",
+            &h64_b,
+            "--new-state-root",
+            &h64_c,
+            "--proof-suite",
+            "goldilocks",
+            "--proof-hex",
+            "aabbccdd",
+            "--da-blob-root",
+            &h64_c,
+            "--da-shred-count",
+            "16",
+            "--matrix-k",
+            "4",
+            "--da-samples-hex",
+            "0000",
+            "--withdrawal",
+            &wd,
+        ]))
+        .unwrap()
+        .unwrap();
+        match sub.action {
+            Stage2Action::SubmitExtensionBatchWithDa {
+                batch_nonce,
+                withdrawals,
+                proof_suite_id,
+                matrix_k,
+                ..
+            } => {
+                assert_eq!(batch_nonce, 7);
+                assert_eq!(proof_suite_id, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1);
+                assert_eq!(matrix_k, 4);
+                assert_eq!(withdrawals.len(), 1);
+                assert_eq!(withdrawals[0].1, Hash32::ZERO);
+                assert_eq!(withdrawals[0].2, parse_decimal_xcr("1.25").unwrap());
+            }
+            other => panic!("expected SubmitExtensionBatchWithDa, got {other:?}"),
+        }
+
+        // matrix_k == 0, da_shred_count == 0, over-cap shred count, and zero withdrawal MUST fail closed!
+        assert!(
+            Stage2CliArgs::parse(&vec_args(&[
+                "submit-extension-batch-da",
+                "--extension-id",
+                &h64,
+                "--batch-nonce",
+                "0",
+                "--prev-state-root",
+                &h64_b,
+                "--new-state-root",
+                &h64_c,
+                "--proof-hex",
+                "aabb",
+                "--da-blob-root",
+                &h64_c,
+                "--da-shred-count",
+                "16",
+                "--matrix-k",
+                "0",
+                "--da-samples-hex",
+                "0000",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            Stage2CliArgs::parse(&vec_args(&[
+                "submit-extension-batch-da",
+                "--extension-id",
+                &h64,
+                "--batch-nonce",
+                "0",
+                "--prev-state-root",
+                &h64_b,
+                "--new-state-root",
+                &h64_c,
+                "--proof-hex",
+                "aabb",
+                "--da-blob-root",
+                &h64_c,
+                "--da-shred-count",
+                "0",
+                "--matrix-k",
+                "4",
+                "--da-samples-hex",
+                "0000",
+            ]))
+            .unwrap()
+            .is_err()
+        );
+        assert!(parse_extension_withdrawal(&format!("{addr64}:xcr:0")).is_err());
+        assert!(parse_extension_withdrawal("bad-withdrawal").is_err());
     }
 }

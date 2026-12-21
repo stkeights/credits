@@ -41,13 +41,13 @@
 //!   ledger-backed reward resolution remain here.
 
 use super::*;
-use xcr_secrets::key_file::{NODE_IDENTITY, PLAIN_WALLET, SEALED_WALLET};
-pub(super) use xcr_state::disk_formats::NODE_WALLET_FILE;
-pub use xcr_state::disk_formats::{
+pub use xcr_contracts::reward_policy::{
     MAX_REWARD_POLICY_TARGETS, PAY_TO_FILE, PAY_TO_POLICY_FILE, REWARD_POLICY_DOMAIN, RewardTarget,
     RewardTargetSpec, SignedRewardPolicy, pay_to_bytes, pay_to_handle_bytes, pay_to_pubkey,
     pay_to_target, reward_policy_digest,
 };
+use xcr_secrets::key_file::{NODE_IDENTITY, PLAIN_WALLET, SEALED_WALLET};
+pub(super) use xcr_state::disk_formats::NODE_WALLET_FILE;
 use xcr_state::disk_formats::{
     NODE_IDENTITY_FILE, decode_node_key_file, decode_wallet_seed_file, encode_node_key_file,
     encode_wallet_seed_file,
@@ -291,21 +291,20 @@ pub fn save_reward_policy_to_dir(data_dir: &Path, policy: &SignedRewardPolicy) -
 /// or `record.active_pubkey` here would hash the rotated key into a brand-new orphan address and
 /// strand 100% of mining rewards!
 fn canonical_reward_pubkey_for_key(ledger: &PersistentLedger, pk: &PublicKey) -> PublicKey {
-    let addr = pk.to_address();
-    if ledger.accounts.contains_key(&addr) || ledger.key_records.contains_key(&addr) {
+    let direct = pk.to_address();
+    if ledger.accounts.contains_key(&direct) || ledger.key_records.contains_key(&direct) {
         return *pk;
     }
-    // If the operator accidentally supplied a rotated active spend key directly, recover the
-    // canonical genesis `PublicKey` when an on-chain handle records `(owner, owner_pubkey)` with
-    // `owner_pubkey.to_address() == owner`.
-    if let Some((&genesis_addr, _)) = ledger
-        .key_records
-        .iter()
-        .find(|(_, rec)| rec.active_pubkey == *pk)
-        && let Some(handle) = ledger
-            .handles
-            .values()
-            .find(|h| h.owner == genesis_addr && h.owner_pubkey.to_address() == genesis_addr)
+    // If the operator accidentally supplied a rotated active spend key directly, resolve its
+    // canonical genesis account address through `ledger.canonical_account_for_pubkey` (`CR-09`)
+    // and recover the canonical genesis `PublicKey` when an on-chain handle records
+    // `(owner, owner_pubkey)` with `owner_pubkey.to_address() == owner` (NEVER substituting
+    // `record.active_pubkey` / `account.public_key`, which would hash to an orphan address!).
+    let genesis_addr = ledger.canonical_account_for_pubkey(pk);
+    if let Some(handle) = ledger
+        .handles
+        .values()
+        .find(|h| h.owner == genesis_addr && h.owner_pubkey.to_address() == genesis_addr)
     {
         return handle.owner_pubkey;
     }
@@ -313,24 +312,13 @@ fn canonical_reward_pubkey_for_key(ledger: &PersistentLedger, pk: &PublicKey) ->
 }
 
 /// Resolves the ledger account address currently controlled by reward key `pk` (honoring canonical
-/// genesis keys first, then rotated `key_records` active spend keys).
+/// genesis keys first, then rotated `key_records` active spend keys, `CR-09`).
 #[allow(dead_code)]
 pub(super) fn reward_account_address_for_pubkey(
     ledger: &PersistentLedger,
     pk: &PublicKey,
 ) -> Address {
-    let direct = pk.to_address();
-    if ledger.accounts.contains_key(&direct) || ledger.key_records.contains_key(&direct) {
-        return direct;
-    }
-    if let Some((addr, _)) = ledger
-        .key_records
-        .iter()
-        .find(|(_, rec)| rec.active_pubkey == *pk)
-    {
-        return *addr;
-    }
-    direct
+    ledger.canonical_account_for_pubkey(pk)
 }
 
 fn resolve_target_in_ledger(
@@ -785,8 +773,9 @@ mod pay_to_tests {
         assert!(node.refresh_reward_pubkey());
         assert_eq!(node.identity.local_reward_pk, alice_pk);
 
-        // C-1: Background peer discovery stores discovered endpoints in `discovered_candidates`
-        // and `known_targets` without ever promoting untrusted DHT/LAN peers into `cfg.seed_peers`.
+        // C-1 / S4-12: Background peer discovery stores discovered endpoints directly in
+        // `eclipse_pool` and `known_targets` without ever promoting untrusted DHT/LAN peers into
+        // `cfg.seed_peers`.
         let new_seed: SocketAddr = "127.0.0.1:19502".parse().unwrap();
         let (tx, rx) = mpsc::channel();
         tx.send(vec![new_seed, node.peers.actual_bind]).unwrap();
@@ -794,7 +783,7 @@ mod pay_to_tests {
         node.peers.last_peer_discovery_refresh = Some(Instant::now());
         node.poll_peer_discovery_refresh();
         assert!(!node.config.cfg.seed_peers.contains(&new_seed));
-        assert!(node.peers.discovered_candidates.contains(&new_seed));
+        assert!(node.peers.eclipse_pool.contains(&new_seed));
         assert!(node.peers.known_targets.contains(&new_seed));
         assert!(!node.config.cfg.seed_peers.contains(&node.peers.actual_bind));
 

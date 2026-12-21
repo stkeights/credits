@@ -65,11 +65,15 @@ impl NodeState {
                     .committee
                     .as_ref()
                     .is_some_and(|c| c.get_member(&self.identity.local_address).is_some());
-                // Multi-hop FastPay relay (`[S3-02]`): when a `QuorumVoteRequest` arrives at a
-                // non-committee relay node OR a node lacking direct supermajority committee
-                // sessions, forward it toward committee/Kademlia-routed peers (bounded TTL = 4,
-                // deduplicated by `tx.id`) and route `QuorumVoteReply` back to `src`!
-                if !am_committee || !self.has_direct_committee_supermajority() {
+                // Multi-hop FastPay relay (`[S3-02]`) + Dandelion++ stem fluffing (`[HI-25]`):
+                // forward when non-committee, lacking direct supermajority committee sessions, OR
+                // receiving a fresh single-hop Dandelion++ stem (`request_id & RELAY_VOTE_REQUEST_BIT
+                // == 0`) so stem requests immediately fan out to the committee instead of stalling
+                // 350 ms waiting on the originator's fallback timer!
+                let is_dandelion_stem = (request_id & RELAY_VOTE_REQUEST_BIT) == 0
+                    && (request_id & POOL_REQUEST_BIT) == 0;
+                if !am_committee || !self.has_direct_committee_supermajority() || is_dandelion_stem
+                {
                     self.maybe_forward_quorum_vote_request(
                         src,
                         request_id,
@@ -199,14 +203,13 @@ impl NodeState {
                     };
                     let min_fee_bits = self.fast_pay_min_fee_bits();
                     if !missing_prior
-                        && validate_fast_transfer_state(
+                        && validate_fast_transfer_state_cheap(
                             &self.config.chain,
                             &tx,
                             &value_commitment,
                             &bulletproof_672,
                             &self.durability.ledger,
                             &mut self.settlement.non_equivocation_locks,
-                            false,
                             min_fee_bits,
                             self.consensus.active_epoch,
                             xcr_state_transition::day_index(
@@ -313,9 +316,9 @@ impl NodeState {
         {
             return;
         }
-        // Pre-validate canonical transaction structure, signature presence/length, existing
-        // sender account (`SenderKey::of`), and fee floor BEFORE consuming relay slots or
-        // amplifying (`Item 12`, `RB3-MED-01`).
+        // Pre-validate canonical transaction structure, state eligibility (non-locking), and
+        // cryptographic sender signature BEFORE consuming relay slots or amplifying (`Item 12`,
+        // `RB3-MED-01`, `HI-24`).
         let Some(sender) = SenderKey::of(tx, &self.durability.ledger) else {
             return;
         };
@@ -328,6 +331,34 @@ impl NodeState {
             || fast_path_slot(tx).is_none()
             || tx.fee().bits() < self.fast_pay_min_fee_bits()
         {
+            return;
+        }
+        let min_fee_bits = self.fast_pay_min_fee_bits();
+        if validate_fast_transfer_state_cheap(
+            &self.config.chain,
+            tx,
+            &value_commitment,
+            bulletproof_672,
+            &self.durability.ledger,
+            &mut self.settlement.non_equivocation_locks,
+            min_fee_bits,
+            self.consensus.active_epoch,
+            xcr_state_transition::day_index(self.consensus.seal.last_seal_time_unix),
+            self.settlement
+                .payment_guards
+                .frozen_in(self.consensus.active_epoch),
+            self.settlement
+                .payment_guards
+                .frozen_stealth_in(self.consensus.active_epoch),
+        )
+        .is_err()
+        {
+            return;
+        }
+        let cache_hit = self.settlement.verified_cache.get(&tx.id)
+            == Some(&verified_key(tx, &value_commitment, bulletproof_672));
+        if !cache_hit && check_fast_transfer_signature(&self.config.chain, tx, &sender).is_err() {
+            self.record_peer_misbehavior(src, 2);
             return;
         }
         let raw_ttl = if request_id & RELAY_VOTE_REQUEST_BIT != 0 {
@@ -492,7 +523,10 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         {
-            if self.consensus.standby_locked {
+            let now = Instant::now();
+            if self.consensus.standby_locked
+                || !self.peers.p2p_request_budget.allow_request(src, now)
+            {
                 return Ok(Flow::Continue);
             }
             let commit = CertifiedCommit {
@@ -510,15 +544,24 @@ impl NodeState {
                 return Ok(Flow::Continue);
             }
             // Only a quorum certificate makes a transaction final: never apply a
-            // commit on a peer's word alone.
-            if verify_certified_commit(
-                &commit,
-                &self.config.chain,
-                &self.consensus.committee,
-                &self.consensus.committee_history,
-                &mut self.settlement.vote_cache,
-                &self.config.rules,
-            ) {
+            // commit on a peer's word alone. Resolve via `committee_for_epoch` first and
+            // fall back to bounded `seal_chain` history (`<= MAX_SEAL_CHAIN_COMMITTEE_LOOKBACK`,
+            // `C1`) so delayed commits across short partitions still verify.
+            let verified = resolve_committee_from_state(
+                &self.consensus,
+                &self.durability.seal_chain,
+                commit.certificate.epoch,
+            )
+            .is_some_and(|c| {
+                verify_certified_commit_with_committee(
+                    &commit,
+                    &self.config.chain,
+                    c.as_ref(),
+                    &mut self.settlement.vote_cache,
+                    &self.config.rules,
+                )
+            });
+            if verified {
                 self.maybe_issue_relay_ack(
                     src,
                     xcr_ponc::RelayTrafficKind::FastPayment,
@@ -539,9 +582,22 @@ impl NodeState {
                         &commit.to_message(),
                     );
                 }
+            } else {
+                self.record_peer_misbehavior(src, 2);
             }
         }
         Ok(Flow::Continue)
+    }
+
+    /// Resolves the [`QuorumCommittee`] for `epoch`, checking the hot in-RAM `committee` +
+    /// `committee_history` ring first and falling back to bounded `seal_chain` reconstruction
+    /// (`<= MAX_SEAL_CHAIN_COMMITTEE_LOOKBACK` epochs behind `active_epoch`, `C1`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn resolve_committee_for_epoch(
+        &self,
+        epoch: EpochId,
+    ) -> Option<std::borrow::Cow<'_, QuorumCommittee>> {
+        resolve_committee_from_state(&self.consensus, &self.durability.seal_chain, epoch)
     }
 
     pub(super) fn on_commit_summary(

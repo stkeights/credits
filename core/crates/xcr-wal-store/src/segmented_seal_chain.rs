@@ -307,11 +307,12 @@ fn validate_segment_file(
         file.read_exact(&mut frame_buf[SEAL_SEGMENT_RECORD_HEADER_BYTES..])?;
 
         if let Err(err) = decode_seal_segment_record_frame(&frame_buf) {
-            let tail_zero_checksum = frame_end == seg_len
-                && frame_buf[frame_len - SEAL_SEGMENT_RECORD_CHECKSUM_BYTES..]
-                    .iter()
-                    .all(|&b| b == 0);
-            if is_active && off >= required_end && tail_zero_checksum {
+            // `HI-18`: On multi-sector NVMe power loss, later sectors (including trailing checksum
+            // bytes) can reach media out of order while earlier payload sectors remain torn.
+            // Truncate ANY checksum-failing unindexed frame strictly at EOF of the active segment
+            // (`is_active && off >= required_end && frame_end == seg_len`), while keeping all
+            // mid-file or indexed corruption strictly fail-closed.
+            if is_active && off >= required_end && frame_end == seg_len {
                 truncate_to = Some(off);
                 break;
             }
@@ -417,9 +418,12 @@ impl SegmentedSealChainLog {
                         }
                     },
                     None => {
-                        // Mid-file corruption or corrupt non-zero tag MUST fail closed rather
-                        // than silently truncating valid subsequent chain history.
-                        if entry_end == idx_len && raw_entry[28..32] == [0u8; 4] {
+                        // `HI-18`: Recover from out-of-order NVMe torn writes where non-zero
+                        // checksum bytes reached media before earlier payload bytes by truncating
+                        // a single checksum-failing trailing entry strictly at EOF
+                        // (`entry_end == idx_len`). Any mid-file corruption (`entry_end < idx_len`)
+                        // MUST fail closed rather than silently truncating valid chain history.
+                        if entry_end == idx_len {
                             truncate_zero_tail = true;
                             break;
                         }
@@ -1407,5 +1411,104 @@ mod tests {
                 .to_epoch,
             total_inserted
         );
+    }
+
+    /// Regression (`HI-18`): multi-sector out-of-order NVMe power cuts can land non-zero trailing
+    /// checksum bytes at EOF while earlier payload sectors remain torn. Both active segment files
+    /// (`off >= required_end && frame_end == seg_len`) and `seal_chain.idx` (`entry_end == idx_len`)
+    /// MUST recover by truncating ONLY that single torn trailing frame/entry while keeping all
+    /// mid-file and indexed corruption strictly fail-closed.
+    #[test]
+    fn hi18_out_of_order_nvme_torn_tail_with_nonzero_checksum_recovers_in_segment_and_index() {
+        let dir = TempDir::new("hi18_nvme_torn_tail");
+        let cfg = SegmentedSealChainConfig {
+            max_segment_bytes: 64 * 1024,
+            max_cached_entries: 16,
+            sync_on_write: false,
+        };
+        let active_id;
+        {
+            let mut log = SegmentedSealChainLog::open(&dir.0, cfg).unwrap();
+            for ep in 0..5u64 {
+                log.append_record(
+                    ep,
+                    SealChainRecordKind::CertifiedLink,
+                    0,
+                    format!("epoch-payload-{ep}").as_bytes(),
+                )
+                .unwrap();
+            }
+            active_id = log.stats().active_segment_id;
+        }
+
+        // 1. Out-of-order torn frame at EOF of the active segment (past `required_end`) with
+        //    NON-ZERO checksum bytes and corrupted payload bytes -> MUST recover cleanly!
+        let active_seg = segment_path(&dir.0, active_id);
+        let clean_seg = fs::read(&active_seg).unwrap();
+        let mut torn_frame = encode_seal_segment_record_frame(
+            99,
+            SealChainRecordKind::CertifiedLink,
+            0,
+            b"unindexed-torn-payload-bytes",
+        )
+        .unwrap();
+        // Flip payload bytes while leaving the trailing 4-byte checksum strictly non-zero!
+        torn_frame[SEAL_SEGMENT_RECORD_HEADER_BYTES] ^= 0xFF;
+        torn_frame[SEAL_SEGMENT_RECORD_HEADER_BYTES + 1] ^= 0x55;
+        let tail_start = torn_frame.len() - SEAL_SEGMENT_RECORD_CHECKSUM_BYTES;
+        if torn_frame[tail_start..].iter().all(|&b| b == 0) {
+            torn_frame[tail_start] = 0xA5;
+        }
+        let mut seg_with_torn = clean_seg.clone();
+        seg_with_torn.extend_from_slice(&torn_frame);
+        fs::write(&active_seg, &seg_with_torn).unwrap();
+        {
+            let mut reopened = SegmentedSealChainLog::open(&dir.0, cfg).unwrap();
+            assert_eq!(reopened.len(), 5);
+            assert_eq!(
+                reopened.get_record(4).unwrap().unwrap().payload,
+                b"epoch-payload-4"
+            );
+        }
+        assert_eq!(fs::read(&active_seg).unwrap().len(), clean_seg.len());
+
+        // 2. Out-of-order torn trailing entry at EOF of `seal_chain.idx` (`entry_end == idx_len`)
+        //    with NON-ZERO 4-byte checksum bytes -> MUST recover by truncating only that entry!
+        let idx_file = index_path(&dir.0);
+        let clean_idx = fs::read(&idx_file).unwrap();
+        let mut torn_idx_entry = encode_seal_index_entry(
+            SEAL_INDEX_OP_UPSERT,
+            5,
+            SealChainRecordKind::CertifiedLink as u8,
+            0,
+            active_id,
+            clean_seg.len() as u64,
+            12,
+        );
+        // Flip an early byte so checksum fails while keeping the trailing 4 checksum bytes non-zero.
+        torn_idx_entry[4] ^= 0x3C;
+        if torn_idx_entry[28..32] == [0u8; 4] {
+            torn_idx_entry[28] = 0x7E;
+        }
+        let mut idx_with_torn = clean_idx.clone();
+        idx_with_torn.extend_from_slice(&torn_idx_entry);
+        fs::write(&idx_file, &idx_with_torn).unwrap();
+        {
+            let mut reopened = SegmentedSealChainLog::open(&dir.0, cfg).unwrap();
+            assert_eq!(reopened.len(), 5);
+            assert_eq!(
+                reopened.get_record(4).unwrap().unwrap().payload,
+                b"epoch-payload-4"
+            );
+        }
+        assert_eq!(fs::read(&idx_file).unwrap().len(), clean_idx.len());
+
+        // 3. Mid-file corruption in `seal_chain.idx` (`entry_end < idx_len`) MUST STILL fail closed!
+        let mut idx_mid_corrupt = clean_idx.clone();
+        idx_mid_corrupt[SEAL_INDEX_MAGIC.len() + SEAL_INDEX_ENTRY_BYTES + 2] ^= 0xFF;
+        fs::write(&idx_file, &idx_mid_corrupt).unwrap();
+        let err = SegmentedSealChainLog::open(&dir.0, cfg).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&idx_file).unwrap().len(), idx_mid_corrupt.len());
     }
 }

@@ -392,7 +392,7 @@ fn is_inside_torn_outer_blob_file(
                 return Some(false);
             }
             let sig_len = u16::from_le_bytes([bytes[sig_hdr], bytes[sig_hdr + 1]]) as usize;
-            if sig_len > xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES {
+            if sig_len > xcr_crypto::MAX_AGILE_SIG_BYTES {
                 return Some(false);
             }
             let sig_end = sig_start.checked_add(sig_len)?;
@@ -711,4 +711,97 @@ pub fn cut_wal_at_damage(wal_path: &Path) -> io::Result<Option<WalDamageCut>> {
         damaged_copy,
         damage,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn swap_offer_torn_outer_blob_accepts_slh_dsa_256s_and_rejects_oversized_sig() {
+        let dir =
+            std::env::temp_dir().join(format!("xcr_wal_damage_swap_sig_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("swap_offer.wal");
+
+        let build_swap_offer_frame =
+            |sig_len: usize, embed_offset_in_sig: usize| -> (Vec<u8>, u64, u64) {
+                let mut payload = vec![0u8; 113];
+                // two length-prefixed text fields (asset/terms)
+                payload.push(3);
+                payload.extend_from_slice(b"BTC");
+                payload.push(4);
+                payload.extend_from_slice(b"0.05");
+                // 48 fixed trailing bytes before sig_len
+                payload.extend_from_slice(&[0x11; 48]);
+                payload.extend_from_slice(&(sig_len as u16).to_le_bytes());
+                let sig_start_in_payload = payload.len();
+                payload.resize(sig_start_in_payload + sig_len, 0xaa);
+
+                let mut frame = Vec::with_capacity(WAL_FRAME_HEADER_LEN + payload.len());
+                frame.extend_from_slice(&1u64.to_le_bytes());
+                frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                frame.push(TAG_UPSERT_SWAP_OFFER);
+                frame.extend_from_slice(&payload);
+
+                let cand_off =
+                    (WAL_FRAME_HEADER_LEN + sig_start_in_payload + embed_offset_in_sig) as u64;
+                let cand_end = cand_off + 32;
+                (frame, cand_off, cand_end)
+            };
+
+        // 1. SLH-DSA-256s signature (`29,857 B`) inside `TAG_UPSERT_SWAP_OFFER` is recognized!
+        let (slh_frame, cand_off, cand_end) =
+            build_swap_offer_frame(xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES, 128);
+        let payload_len = slh_frame.len() - WAL_FRAME_HEADER_LEN;
+        {
+            let mut f = File::create(&path).unwrap();
+            // Truncate trailing 16 bytes to simulate a torn write inside the signature blob.
+            f.write_all(&slh_frame[..slh_frame.len() - 16]).unwrap();
+        }
+        let mut reader = File::open(&path).unwrap();
+        let file_len = reader.metadata().unwrap().len();
+        assert!(
+            is_inside_torn_outer_blob_file(
+                &mut reader,
+                file_len,
+                0,
+                TAG_UPSERT_SWAP_OFFER,
+                payload_len,
+                cand_off,
+                cand_end,
+            )
+            .unwrap(),
+            "SLH-DSA-256s AtomicSwapOffer signature bytes must be recognized as opaque payload"
+        );
+
+        // 2. Signature exceeding `MAX_AGILE_SIG_BYTES` (`36,864 + 1`) MUST fail closed (`false`)!
+        let (too_big_frame, big_off, big_end) =
+            build_swap_offer_frame(xcr_crypto::MAX_AGILE_SIG_BYTES + 1, 128);
+        let big_payload_len = too_big_frame.len() - WAL_FRAME_HEADER_LEN;
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&too_big_frame[..too_big_frame.len() - 16])
+                .unwrap();
+        }
+        let mut reader = File::open(&path).unwrap();
+        let big_file_len = reader.metadata().unwrap().len();
+        assert!(
+            !is_inside_torn_outer_blob_file(
+                &mut reader,
+                big_file_len,
+                0,
+                TAG_UPSERT_SWAP_OFFER,
+                big_payload_len,
+                big_off,
+                big_end,
+            )
+            .unwrap(),
+            "sig_len > MAX_AGILE_SIG_BYTES must NOT be treated as a valid AtomicSwapOffer blob"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

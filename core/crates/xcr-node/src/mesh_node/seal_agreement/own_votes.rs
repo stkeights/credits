@@ -138,7 +138,7 @@ impl NodeState {
                 }
                 let relay_ctx = self.build_relay_seal_context(epoch, &verified, &reserves);
                 let (header, next_committee) = header_of(
-                    &self.seal_place(),
+                    &self.seal_place_for_verified(&verified),
                     time_unix,
                     &ops,
                     &reserves,
@@ -322,12 +322,15 @@ impl NodeState {
 
     /// Signs and sends a vote the engine decided on, after putting it on disk: a validator that
     /// restarts must never sign a second, different vote for the same round.
-    pub(super) fn cast_seal_vote(
+    pub(in crate::mesh_node) fn cast_seal_vote(
         &mut self,
         round: u32,
         kind: SealVoteKind,
         seal_id: Option<Hash32>,
     ) -> Vec<SealAction> {
+        if self.consensus.seal.state_diverged.is_some() {
+            return Vec::new();
+        }
         let epoch = self.consensus.active_epoch;
         let rules_now = *self.config.rules.rules_at(epoch);
         self.consensus.bft_dag.begin_seal(epoch);
@@ -463,6 +466,17 @@ impl NodeState {
         let Some(mut state) = self.consensus.seal.round.take() else {
             return Ok(());
         };
+        if let Some(canonical) = detect_seal_state_divergence(
+            &certificate,
+            state.engine.committee(),
+            self.durability.seal_chain.last_commitment(),
+        ) {
+            let epoch = certificate.epoch;
+            state.certificate = Some(certificate);
+            self.consensus.seal.round = Some(state);
+            self.note_state_divergence(epoch, canonical, from);
+            return Ok(());
+        }
         let Some(body) = state.bodies.remove(&certificate.seal_id) else {
             let request = P2pMessage::RequestSeal {
                 epoch: certificate.epoch,

@@ -68,7 +68,8 @@ use xcr_crypto::custody_codecs::{
     PQ_SCAN_CACHE_V2_MAGIC as SCAN_CACHE_V2_MAGIC, decode_pq_scan_cache_v2_prefix,
 };
 use xcr_crypto::omr::{
-    DetectionKey, OmrDigest, OmrError, OmrParams, OmrSecretKey, PvwClueKey, RecoveredMessage,
+    DetectionKey, MAX_K_MAX, OMR_COMPRESSED_DK_MAGIC, OmrDigest, OmrError, OmrParams, OmrSecretKey,
+    PvwClueKey, RecoveredMessage,
 };
 #[cfg(test)]
 use xcr_crypto::wallet_derivation::seal_pool_scan_cache;
@@ -82,23 +83,31 @@ use xcr_crypto::wallet_derivation::{
 use xcr_crypto::{domain_hash, os_random_32};
 use xcr_p2p::rpc::{
     MAX_COMPACT_HEADERS_PER_REPLY, MAX_EMERGENCY_EXIT_PROOF_BYTES, MAX_ERA_REVIVAL_PROOF_BYTES,
-    MAX_OMR_CLUE_KEY_BYTES, MAX_OMR_DIGEST_BYTES, MAX_POOL_WITNESS_DEPTH,
-    MAX_POOL_WITNESS_POSITIONS, MAX_PQ_NULLIFIER_QUERY, NodeRpcRequest, NodeRpcResponse,
+    MAX_OMR_CLUE_KEY_BYTES, MAX_OMR_COMPRESSED_DK_BYTES, MAX_OMR_DIGEST_BYTES,
+    MAX_OMR_DIGEST_CHUNKED_BYTES, MAX_OMR_DIGEST_CHUNKS, MAX_OMR_HINT_CHUNKS,
+    MAX_POOL_WITNESS_DEPTH, MAX_POOL_WITNESS_POSITIONS, MAX_PQ_NULLIFIER_QUERY, NodeRpcRequest,
+    NodeRpcResponse, OMR_PARAMS_PROFILE_PRODUCTION, OMR_PARAMS_PROFILE_PRODUCTION_LOW_FP,
+    OMR_WIRE_CHUNK_BYTES, omr_params_for_profile,
 };
-use xcr_primitives::{Address, Amount, ChainDomain, Hash32, MIN_BASE_FEE_BITS};
+use xcr_p2p::{ContractWaitPolicy, FnRpcObserver, RpcEvent, RpcTransport};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{EncryptedSegmentedLog, ZeroizingSeed};
+use xcr_stark::M31_BACKUP_PARAMS;
 use xcr_stark::field::Fp;
 use xcr_stark::rpo::{self, Digest};
 use xcr_stark_circuits::association_set_proof::{
-    CleanLeaf, CleanSet, PoolInnocence, prove_pool_innocence, verify_pool_innocence,
+    CleanLeaf, CleanSet, prove_pool_innocence, verify_pool_innocence,
 };
+pub use xcr_stark_circuits::association_set_proof::{INNOCENT_PAYMENT_MAGIC, InnocentPayment};
 use xcr_stark_circuits::pool::{
     CompactNoteHeader, EmergencyExitOpening, EmergencyExitProof, EmergencyExitStatement,
     EmergencyExitWitness, EncryptedNote, FullViewingKey, IncomingViewingKey, LegacySweepKey,
-    MAX_NOTE_VALUE, Note, NoteTree, ShieldedAddress, SpendingKey, TREE_DEPTH,
-    TurnstileSunsetCondition, create_note, derive_emergency_m31_keys, digest_bytes,
-    digest_from_bytes, m31_digest_to_bytes, m31_exit_nullifier, m31_owner_commitment,
-    nullifier_global, prove_emergency_exit, root_from_path_u64, split_global_position,
+    MAX_NOTE_VALUE, MAX_OUT_CIPHERTEXT_BYTES, Note, NoteTree, ShieldedAddress, SpendingKey,
+    TREE_DEPTH, TurnstileSunsetCondition, create_note, create_note_v3, derive_emergency_m31_keys,
+    derive_rpo_sunset_nk_m31, digest_bytes, digest_from_bytes, diversify_owner,
+    m31_digest_to_bytes, m31_exit_nullifier, m31_owner_commitment, note_commitment_with_asset,
+    nullifier_global, owner_of, prove_emergency_exit_with_params, prove_rpo_sunset_ask_auth,
+    root_from_path_u64, spend_auth_key, split_global_position,
 };
 use xcr_stark_circuits::pool_air::{
     EraMigrationRevivalProof, EraMigrationRevivalStatement, EraMigrationRevivalWitness,
@@ -3037,6 +3046,466 @@ pub fn recover_omr_digest(
     xcr_crypto::omr::recover(sk, &digest)
 }
 
+/// Summary returned by [`cli_submit_omr_hint_chunked`] after uploading a production
+/// `XOMRK2`-compressed [`DetectionKey`] across `<= 512 KiB` chunks (`SubmitOmrHintChunk`, tag
+/// `223`, `CR-12`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OmrChunkedHintSubmission {
+    pub hint_id: Hash32,
+    pub accepted: bool,
+    pub complete: bool,
+    pub received_chunks: u16,
+    pub total_chunks: u16,
+    pub total_bytes: u32,
+    pub message: String,
+}
+
+/// Reassembled production `b"XOMR"` OMR digest returned by [`cli_fetch_omr_digest_chunked`] across
+/// `<= 512 KiB` chunks (`FetchOmrDigestChunk`, tag `224`, `CR-12`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OmrChunkedDigestFetch {
+    pub found: bool,
+    pub epoch: EpochId,
+    pub hint_id: Hash32,
+    pub payload_bytes: u32,
+    pub total_chunks: u16,
+    pub digest_bytes: Vec<u8>,
+}
+
+/// Maps a production [`OmrParams`] profile (`PRODUCTION` / `PRODUCTION_LOW_FP`) to its canonical
+/// wire discriminant for `SubmitOmrHintChunk` (`CR-12`).
+#[must_use]
+pub fn omr_params_profile_id(params: &OmrParams) -> Option<u8> {
+    if *params == OmrParams::PRODUCTION {
+        Some(OMR_PARAMS_PROFILE_PRODUCTION)
+    } else if *params == OmrParams::PRODUCTION_LOW_FP {
+        Some(OMR_PARAMS_PROFILE_PRODUCTION_LOW_FP)
+    } else {
+        None
+    }
+}
+
+/// Splits a canonical `XOMRK2` PRG-compressed production [`DetectionKey`] into bounded
+/// `<= OMR_WIRE_CHUNK_BYTES` (`524,288` B) [`NodeRpcRequest::SubmitOmrHintChunk`] frames (`tag
+/// 223`, `CR-12`).
+pub fn split_omr_compressed_dk_chunks(
+    hint_id: Hash32,
+    compressed_dk: &[u8],
+    k_max: u16,
+    params_profile: u8,
+) -> io::Result<Vec<NodeRpcRequest>> {
+    if omr_params_for_profile(params_profile).is_none() {
+        return Err(bad(format!(
+            "unsupported OMR production params_profile {params_profile}"
+        )));
+    }
+    if k_max == 0 || usize::from(k_max) > MAX_K_MAX {
+        return Err(bad(format!(
+            "OMR k_max must be in 1..={MAX_K_MAX}, got {k_max}"
+        )));
+    }
+    if compressed_dk.is_empty() || compressed_dk.len() > MAX_OMR_COMPRESSED_DK_BYTES {
+        return Err(bad(format!(
+            "compressed XOMRK2 DetectionKey length {} out of range 1..={MAX_OMR_COMPRESSED_DK_BYTES}",
+            compressed_dk.len()
+        )));
+    }
+    if !compressed_dk.starts_with(&OMR_COMPRESSED_DK_MAGIC) {
+        return Err(bad(
+            "compressed DetectionKey must carry canonical XOMRK2 header",
+        ));
+    }
+    let total_bytes = u32::try_from(compressed_dk.len())
+        .map_err(|_| bad("compressed DetectionKey exceeds u32 byte length"))?;
+    let total_chunks_usize = compressed_dk.len().div_ceil(OMR_WIRE_CHUNK_BYTES);
+    let total_chunks = u16::try_from(total_chunks_usize).map_err(|_| bad("too many OMR chunks"))?;
+    if total_chunks == 0 || total_chunks > MAX_OMR_HINT_CHUNKS {
+        return Err(bad(format!(
+            "OMR chunk count {total_chunks} exceeds MAX_OMR_HINT_CHUNKS ({MAX_OMR_HINT_CHUNKS})"
+        )));
+    }
+    let mut frames = Vec::with_capacity(total_chunks_usize);
+    for (idx, chunk) in compressed_dk.chunks(OMR_WIRE_CHUNK_BYTES).enumerate() {
+        frames.push(NodeRpcRequest::SubmitOmrHintChunk {
+            hint_id,
+            total_bytes,
+            chunk_index: idx as u16,
+            total_chunks,
+            k_max,
+            params_profile,
+            chunk_data: chunk.to_vec(),
+        });
+    }
+    Ok(frames)
+}
+
+/// Strictly validates and reassembles `(chunk_index, chunk_data)` slices into a contiguous payload
+/// of exact length `total_bytes`, rejecting missing, duplicate, out-of-range, or oversized chunks
+/// (`CR-12`).
+pub fn reassemble_omr_chunks(
+    total_bytes: u32,
+    total_chunks: u16,
+    chunks: &[(u16, Vec<u8>)],
+    max_total_bytes: usize,
+    max_chunks: u16,
+) -> io::Result<Vec<u8>> {
+    let total_len = usize::try_from(total_bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "chunked OMR total_bytes overflow",
+        )
+    })?;
+    if total_chunks == 0 || total_chunks > max_chunks {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid OMR total_chunks {total_chunks} (max {max_chunks})"),
+        ));
+    }
+    if total_len == 0 || total_len > max_total_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid OMR total_bytes {total_len} (max {max_total_bytes})"),
+        ));
+    }
+    if chunks.len() != usize::from(total_chunks) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "expected {total_chunks} OMR chunks, received {}",
+                chunks.len()
+            ),
+        ));
+    }
+    let mut ordered: Vec<Option<&[u8]>> = vec![None; usize::from(total_chunks)];
+    for (idx, data) in chunks {
+        let i = usize::from(*idx);
+        if i >= ordered.len() || data.is_empty() || data.len() > OMR_WIRE_CHUNK_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "OMR chunk index or chunk_data length out of bounds",
+            ));
+        }
+        if ordered[i].is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("duplicate OMR chunk index {idx}"),
+            ));
+        }
+        ordered[i] = Some(data.as_slice());
+    }
+    let mut out = Vec::with_capacity(total_len);
+    for slot in ordered {
+        let slice = slot.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing OMR chunk during reassembly",
+            )
+        })?;
+        out.extend_from_slice(slice);
+    }
+    if out.len() != total_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "reassembled OMR byte length {} disagrees with declared total_bytes {total_len}",
+                out.len()
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+fn omr_transport_call(
+    transport: &mut RpcTransport,
+    req: &NodeRpcRequest,
+) -> io::Result<NodeRpcResponse> {
+    let mut responded = transport.endpoints().first().copied();
+    let mut obs = FnRpcObserver(|ev: RpcEvent<'_>| {
+        if let RpcEvent::Succeeded { endpoint, .. } = ev {
+            responded = Some(endpoint);
+        }
+    });
+    let policy = transport.policy();
+    let resp = transport.call_with_policy_and_observer(req, policy, &mut obs)?;
+    if let Some(ep) = responded {
+        crate::silent_sos::observe(ep, req, &resp);
+    }
+    Ok(resp)
+}
+
+/// Uploads a production `XOMRK2`-compressed [`DetectionKey`] (`OMR_PARAMS_PROFILE_PRODUCTION` or
+/// `OMR_PARAMS_PROFILE_PRODUCTION_LOW_FP`) in `<= 512 KiB` chunks via
+/// `NodeRpcRequest::SubmitOmrHintChunk` (`tag 223`, `CR-12`).
+pub fn cli_submit_omr_hint_chunked(
+    node_addr: SocketAddr,
+    detection_key: &DetectionKey,
+    k_max: u16,
+    params_profile: u8,
+) -> io::Result<OmrChunkedHintSubmission> {
+    let mut transport = RpcTransport::single(
+        node_addr,
+        ContractWaitPolicy::full_confirm(POOL_RPC_TIMEOUT),
+    );
+    cli_submit_omr_hint_chunked_with_transport(&mut transport, detection_key, k_max, params_profile)
+}
+
+/// Transport-injected variant of [`cli_submit_omr_hint_chunked`] (`CR-12`, `DM-B1`).
+pub fn cli_submit_omr_hint_chunked_with_transport(
+    transport: &mut RpcTransport,
+    detection_key: &DetectionKey,
+    k_max: u16,
+    params_profile: u8,
+) -> io::Result<OmrChunkedHintSubmission> {
+    let expected_params = omr_params_for_profile(params_profile).ok_or_else(|| {
+        bad(format!(
+            "unsupported OMR production params_profile {params_profile}"
+        ))
+    })?;
+    if detection_key.params != expected_params {
+        return Err(bad(
+            "DetectionKey params do not match requested OMR production params_profile",
+        ));
+    }
+    let compressed = detection_key
+        .to_compressed_bytes()
+        .map_err(|e| bad(format!("XOMRK2 DetectionKey compression failed: {e}")))?;
+    let total_bytes = u32::try_from(compressed.len())
+        .map_err(|_| bad("compressed DetectionKey exceeds u32 length"))?;
+    let hint_id = domain_hash(
+        "XCR.WALLET.OMR.CHUNKED_HINT_ID.V1",
+        &[&compressed, &[params_profile], &k_max.to_le_bytes()],
+    );
+    let frames = split_omr_compressed_dk_chunks(hint_id, &compressed, k_max, params_profile)?;
+    let expected_total_chunks = frames.len() as u16;
+    let mut last_ack: Option<OmrChunkedHintSubmission> = None;
+    for frame in &frames {
+        match omr_transport_call(transport, frame)? {
+            NodeRpcResponse::OmrHintChunkAck {
+                hint_id: resp_id,
+                accepted,
+                complete,
+                received_chunks,
+                total_chunks,
+                message,
+            } if resp_id == hint_id => {
+                if !accepted {
+                    return Err(bad(format!("SubmitOmrHintChunk refused: {message}")));
+                }
+                if total_chunks != expected_total_chunks {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "OmrHintChunkAck total_chunks {total_chunks} disagrees with {expected_total_chunks}"
+                        ),
+                    ));
+                }
+                last_ack = Some(OmrChunkedHintSubmission {
+                    hint_id: resp_id,
+                    accepted,
+                    complete,
+                    received_chunks,
+                    total_chunks,
+                    total_bytes,
+                    message,
+                });
+            }
+            NodeRpcResponse::Error(msg) => {
+                return Err(bad(format!("SubmitOmrHintChunk refused: {msg}")));
+            }
+            other => {
+                return Err(bad(format!(
+                    "unexpected SubmitOmrHintChunk reply: {other:?}"
+                )));
+            }
+        }
+    }
+    last_ack.ok_or_else(|| bad("no OMR hint chunks were submitted"))
+}
+
+/// Fetches and reassembles a production `b"XOMR"` OMR digest for `(epoch, hint_id)` across
+/// `<= 512 KiB` chunks via `NodeRpcRequest::FetchOmrDigestChunk` (`tag 224`, `CR-12`), validating
+/// the reassembled digest fail-closed via RNS-BFV `OmrDigest` decoding.
+pub fn cli_fetch_omr_digest_chunked(
+    node_addr: SocketAddr,
+    epoch: EpochId,
+    hint_id: Hash32,
+) -> io::Result<OmrChunkedDigestFetch> {
+    let mut transport = RpcTransport::single(
+        node_addr,
+        ContractWaitPolicy::full_confirm(POOL_RPC_TIMEOUT),
+    );
+    cli_fetch_omr_digest_chunked_with_transport(&mut transport, epoch, hint_id)
+}
+
+/// Transport-injected variant of [`cli_fetch_omr_digest_chunked`] (`CR-12`, `DM-B1`).
+pub fn cli_fetch_omr_digest_chunked_with_transport(
+    transport: &mut RpcTransport,
+    epoch: EpochId,
+    hint_id: Hash32,
+) -> io::Result<OmrChunkedDigestFetch> {
+    let first = match omr_transport_call(
+        transport,
+        &NodeRpcRequest::FetchOmrDigestChunk {
+            epoch,
+            hint_id,
+            chunk_index: 0,
+        },
+    )? {
+        NodeRpcResponse::OmrDigestChunk {
+            epoch: resp_epoch,
+            hint_id: resp_id,
+            total_bytes,
+            chunk_index,
+            total_chunks,
+            payload_bytes,
+            chunk_data,
+        } if resp_epoch == epoch && resp_id == hint_id && chunk_index == 0 => {
+            if total_chunks == 0 {
+                if total_bytes != 0 || payload_bytes != 0 || !chunk_data.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "OmrDigestChunk reported total_chunks=0 with non-empty metadata",
+                    ));
+                }
+                return Ok(OmrChunkedDigestFetch {
+                    found: false,
+                    epoch,
+                    hint_id,
+                    payload_bytes: 0,
+                    total_chunks: 0,
+                    digest_bytes: Vec::new(),
+                });
+            }
+            (total_bytes, total_chunks, payload_bytes, chunk_data)
+        }
+        NodeRpcResponse::Error(msg) => {
+            return Err(bad(format!("FetchOmrDigestChunk refused: {msg}")));
+        }
+        other => {
+            return Err(bad(format!(
+                "unexpected FetchOmrDigestChunk reply: {other:?}"
+            )));
+        }
+    };
+
+    let (total_bytes, total_chunks, payload_bytes, first_data) = first;
+    if total_chunks > MAX_OMR_DIGEST_CHUNKS
+        || usize::try_from(total_bytes).is_err_and(|_| true)
+        || (total_bytes as usize) > MAX_OMR_DIGEST_CHUNKED_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "OmrDigestChunk metadata exceeded protocol chunk/byte limits",
+        ));
+    }
+    let mut chunks = Vec::with_capacity(usize::from(total_chunks));
+    chunks.push((0u16, first_data));
+    for idx in 1..total_chunks {
+        match omr_transport_call(
+            transport,
+            &NodeRpcRequest::FetchOmrDigestChunk {
+                epoch,
+                hint_id,
+                chunk_index: idx,
+            },
+        )? {
+            NodeRpcResponse::OmrDigestChunk {
+                epoch: resp_epoch,
+                hint_id: resp_id,
+                total_bytes: resp_total_bytes,
+                chunk_index,
+                total_chunks: resp_total_chunks,
+                payload_bytes: resp_payload_bytes,
+                chunk_data,
+            } if resp_epoch == epoch
+                && resp_id == hint_id
+                && chunk_index == idx
+                && resp_total_bytes == total_bytes
+                && resp_total_chunks == total_chunks
+                && resp_payload_bytes == payload_bytes =>
+            {
+                chunks.push((idx, chunk_data));
+            }
+            NodeRpcResponse::Error(msg) => {
+                return Err(bad(format!("FetchOmrDigestChunk refused: {msg}")));
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("inconsistent or unexpected FetchOmrDigestChunk reply: {other:?}"),
+                ));
+            }
+        }
+    }
+
+    let digest_bytes = reassemble_omr_chunks(
+        total_bytes,
+        total_chunks,
+        &chunks,
+        MAX_OMR_DIGEST_CHUNKED_BYTES,
+        MAX_OMR_DIGEST_CHUNKS,
+    )?;
+    decode_omr_digest_any_profile(&digest_bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("reassembled chunked OMR digest is not a valid RNS-BFV OmrDigest: {e}"),
+        )
+    })?;
+    Ok(OmrChunkedDigestFetch {
+        found: true,
+        epoch,
+        hint_id,
+        payload_bytes,
+        total_chunks,
+        digest_bytes,
+    })
+}
+
+/// Builds a canonical `b"XOMI"` pool-note OMR item envelope via
+/// [`xcr_wire_protocol::rpc::encode_pool_note_omr_item`] for `clue_key` at `note_index` carrying
+/// `payload` (`CR-12`). Enforces production OMR security parameters (`OmrParams::PRODUCTION` /
+/// `PRODUCTION_LOW_FP`).
+pub fn build_pool_note_omr_item_with_payload(
+    clue_key: &PvwClueKey,
+    note_index: usize,
+    payload: Vec<u8>,
+) -> io::Result<Vec<u8>> {
+    clue_key
+        .params
+        .validate_production_security()
+        .map_err(|e| {
+            bad(format!(
+                "OMR clue key failed production security check: {e}"
+            ))
+        })?;
+    let item = xcr_crypto::omr::build_item(clue_key, note_index, payload)
+        .map_err(|e| bad(format!("OMR clue generation failed: {e}")))?;
+    xcr_wire_protocol::rpc::encode_pool_note_omr_item(&clue_key.params, &item)
+        .map_err(|e| bad(format!("b\"XOMI\" encoding failed: {e:?}")))
+}
+
+/// Convenience helper building a canonical `b"XOMI"` pool-note OMR item envelope carrying the
+/// 32-byte note commitment `note_commitment` (`CR-12`).
+pub fn build_pool_note_omr_item(
+    clue_key: &PvwClueKey,
+    note_index: usize,
+    note_commitment: &Digest,
+) -> io::Result<Vec<u8>> {
+    build_pool_note_omr_item_with_payload(
+        clue_key,
+        note_index,
+        digest_bytes(note_commitment).to_vec(),
+    )
+}
+
+/// Outgoing shielded-pool spend bundled with any canonical `b"XOMI"` OMR clue item payloads
+/// generated for recipients with a [`PvwClueKey`] (`CR-12`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolTxWithOmrClues {
+    pub tx: PoolTx,
+    pub omr_note_items: Vec<Vec<u8>>,
+}
+
 fn entropy(label: &str) -> [u8; 32] {
     domain_hash(label, &[&xcr_crypto::os_random_32()]).0
 }
@@ -3430,6 +3899,65 @@ fn select_notes_where(
     )))
 }
 
+/// Explicit-chain, explicit-spending-key spend builder attaching an optional recipient
+/// [`PvwClueKey`] `b"XOMI"` OMR item (`CR-12`).
+///
+/// Whenever `recipient_omr_clue` is `Some((clue_key, note_index))` and `pay` is `Some(...)`,
+/// constructs the canonical production `b"XOMI"` clue payload via
+/// [`xcr_wire_protocol::rpc::encode_pool_note_omr_item`] (embedding it in `out_ciphertext` when it
+/// fits [`MAX_OUT_CIPHERTEXT_BYTES`] and returning it in [`PoolTxWithOmrClues::omr_note_items`]).
+#[allow(clippy::too_many_arguments)]
+pub fn build_spend_tx_for_key_with_omr_clue(
+    chain: &ChainDomain,
+    key: &SpendingKey,
+    view: &PoolView,
+    pay: Option<(&str, Amount, &[u8])>,
+    withdraw: Option<(Address, Amount)>,
+    fee: Amount,
+    recipient_omr_clue: Option<(&PvwClueKey, usize)>,
+) -> io::Result<PoolTxWithOmrClues> {
+    let pay_value = pay.map_or(0, |(_, a, _)| a.bits());
+    let out_value = withdraw.map_or(0, |(_, a)| a.bits());
+    let need = pay_value
+        .checked_add(out_value)
+        .and_then(|v| v.checked_add(fee.bits()))
+        .ok_or_else(|| bad("spend amount + fee overflow"))?;
+    let picked = select_notes(view, need)?;
+    let (tx, _, omr_note_items) = spend_picked_with_omr(
+        chain,
+        key,
+        view,
+        &picked,
+        pay,
+        withdraw,
+        fee,
+        recipient_omr_clue,
+    )?;
+    Ok(PoolTxWithOmrClues { tx, omr_note_items })
+}
+
+/// Wallet-file variant of [`build_spend_tx_for_key_with_omr_clue`] (`CR-12`).
+pub fn build_spend_tx_with_omr_clue(
+    wallet_path: &WalletFile,
+    view: &PoolView,
+    pay: Option<(&str, Amount, &[u8])>,
+    withdraw: Option<(Address, Amount)>,
+    fee: Amount,
+    recipient_omr_clue: Option<(&PvwClueKey, usize)>,
+) -> io::Result<PoolTxWithOmrClues> {
+    let seed = load_wallet_seed_zeroizing(wallet_path)?;
+    let key = pool_spending_key(seed.as_bytes());
+    build_spend_tx_for_key_with_omr_clue(
+        &crate::cli_chain(),
+        &key,
+        view,
+        pay,
+        withdraw,
+        fee,
+        recipient_omr_clue,
+    )
+}
+
 /// Explicit-chain, explicit-spending-key spend builder used by [`build_spend_tx`] and
 /// [`ShieldedPoolEngine`].
 pub(crate) fn build_spend_tx_for_key(
@@ -3440,14 +3968,7 @@ pub(crate) fn build_spend_tx_for_key(
     withdraw: Option<(Address, Amount)>,
     fee: Amount,
 ) -> io::Result<PoolTx> {
-    let pay_value = pay.map_or(0, |(_, a, _)| a.bits());
-    let out_value = withdraw.map_or(0, |(_, a)| a.bits());
-    let need = pay_value
-        .checked_add(out_value)
-        .and_then(|v| v.checked_add(fee.bits()))
-        .ok_or_else(|| bad("spend amount + fee overflow"))?;
-    let picked = select_notes(view, need)?;
-    spend_picked(chain, key, view, &picked, pay, withdraw, fee).map(|(tx, _)| tx)
+    build_spend_tx_for_key_with_omr_clue(chain, key, view, pay, withdraw, fee, None).map(|r| r.tx)
 }
 
 /// Builds a spend: `pay` (to a shielded address) and/or `withdraw` (to an Account), with change
@@ -3488,6 +4009,22 @@ fn spend_picked(
     withdraw: Option<(Address, Amount)>,
     fee: Amount,
 ) -> io::Result<(PoolTx, Vec<SpendInput>)> {
+    let (tx, inputs, _) =
+        spend_picked_with_omr(chain, key, view, picked, pay, withdraw, fee, None)?;
+    Ok((tx, inputs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spend_picked_with_omr(
+    chain: &ChainDomain,
+    key: &SpendingKey,
+    view: &PoolView,
+    picked: &[(Note, u64)],
+    pay: Option<(&str, Amount, &[u8])>,
+    withdraw: Option<(Address, Amount)>,
+    fee: Amount,
+    recipient_omr_clue: Option<(&PvwClueKey, usize)>,
+) -> io::Result<(PoolTx, Vec<SpendInput>, Vec<Vec<u8>>)> {
     if picked.is_empty() || picked.len() > 2 {
         return Err(bad("a shielded spend requires 1 or 2 input notes"));
     }
@@ -3539,9 +4076,27 @@ fn spend_picked(
     let anchor = view.tree.root_for_era(era);
 
     let mut outputs = Vec::new();
+    let mut omr_note_items = Vec::new();
     if let Some((to, amount, memo)) = pay {
         let addr = address_from_uri(to).ok_or_else(|| bad("invalid address/shielded: address"))?;
-        outputs.push(new_note(&addr, to_note_value_bits(amount.bits())?, memo)?);
+        let val_bits = to_note_value_bits(amount.bits())?;
+        if let Some((clue_key, note_index)) = recipient_omr_clue {
+            let note_entropy = entropy("XCR.WALLET.POOL.NOTE.V1");
+            let (note, enc_plain) = create_note(&addr, val_bits, memo, &note_entropy)
+                .ok_or_else(|| bad("note value too large or memo too long"))?;
+            let xomi = build_pool_note_omr_item(clue_key, note_index, &note.commitment())?;
+            if xomi.len() <= MAX_OUT_CIPHERTEXT_BYTES {
+                let (note_v3, enc_v3) =
+                    create_note_v3(&addr, val_bits, memo, &note_entropy, [0u8; 4], xomi.clone())
+                        .ok_or_else(|| bad("note value too large or memo too long"))?;
+                outputs.push((note_v3, enc_v3));
+            } else {
+                outputs.push((note, enc_plain));
+            }
+            omr_note_items.push(xomi);
+        } else {
+            outputs.push(new_note(&addr, val_bits, memo)?);
+        }
     }
     let change_bits = total
         .checked_sub(need)
@@ -3587,38 +4142,7 @@ fn spend_picked(
         entropy("XCR.WALLET.POOL.PROVE.V1"),
     )
     .map_err(|e| bad(e.to_string()))?;
-    Ok((tx, era_inputs))
-}
-
-/// A pool payment with its zero-knowledge Proof of Innocence (`docs/ZK_COMPLIANCE.md` §4), as
-/// the payer hands it to the recipient. The payer does not submit it: the recipient checks the
-/// proof first and then has the network accept this very transaction
-/// ([`accept_innocent_payment`]), so funds that fail the check never arrive.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InnocentPayment {
-    pub tx: PoolTx,
-    pub poi: PoolInnocence,
-}
-
-const INNOCENT_PAYMENT_MAGIC: [u8; 4] = *b"XPP1";
-
-impl InnocentPayment {
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let tx = self.tx.to_bytes();
-        let mut out = INNOCENT_PAYMENT_MAGIC.to_vec();
-        out.extend_from_slice(&(tx.len() as u32).to_le_bytes());
-        out.extend_from_slice(&tx);
-        out.extend_from_slice(&self.poi.to_bytes());
-        out
-    }
-
-    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let rest = bytes.strip_prefix(&INNOCENT_PAYMENT_MAGIC)?;
-        let len = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
-        let tx = PoolTx::from_bytes(rest.get(4..4usize.checked_add(len)?)?)?;
-        let poi = PoolInnocence::from_bytes(rest.get(4 + len..)?)?;
-        Some(Self { tx, poi })
-    }
+    Ok((tx, era_inputs, omr_note_items))
 }
 
 /// Builds a private payment of `amount` to the `address/shielded:` address `to` that spends only notes
@@ -4236,7 +4760,7 @@ pub fn cli_pool_send(
         resp,
         NodeRpcResponse::ContractReceipt { accepted: true, .. }
     ) {
-        crate::recipient_shield::remember_paid(seed.as_bytes(), &shield_to);
+        crate::recipient_shield::remember_paid(seed.as_bytes(), &shield_to)?;
     }
     Ok(resp)
 }
@@ -4282,7 +4806,7 @@ pub fn cli_pool_unshield(
             NodeRpcResponse::ContractReceipt { accepted: true, .. }
         )
     {
-        crate::recipient_shield::remember_paid(seed.as_bytes(), &shield_to);
+        crate::recipient_shield::remember_paid(seed.as_bytes(), &shield_to)?;
     }
     Ok(resp)
 }
@@ -4311,7 +4835,7 @@ pub fn export_legacy_sweep_key_with_seed(seed: &[u8; 32]) -> (Address, String) {
 /// (`LegacySweepAir`) into `deceased_account`'s finalized on-chain `LegacySplitPolicy` percentage
 /// router.
 ///
-/// Reuses a single incremental [`ScanCache`] and `O(log N)` `GetPoolWitnesses` hydration across
+/// Reuses a single incremental `ScanCache` and `O(log N)` `GetPoolWitnesses` hydration across
 /// all sweep rounds without any 256-round silent truncation cliff.
 pub fn cli_pool_legacy_sweep(
     legacy_key_uri: &str,
@@ -4674,11 +5198,28 @@ pub struct EmergencyPoolExitRequest {
 }
 
 /// Builds and proves a Suite `0x03` (`M31/QM31` + `SHAKE256-384`) [`NodeRpcRequest::SubmitEmergencyPoolExit`]
-/// from `wallet_seed` (`[S5-E1]`), returning `(request, statement, proof)`.
+/// from `wallet_seed` (`[S5-E1]`, `CR-10`), returning `(request, statement, proof)`.
+///
+/// Branches on `req.opening`:
+/// - Mode A (`Suite03BackupRoot`): derives `(ask_m31, nk_m31)` via [`derive_emergency_m31_keys`].
+/// - Mode B (`TransparentRpoSunsetOpening`): deterministically derives `nk_m31` via
+///   [`derive_rpo_sunset_nk_m31`] bound to `(spend_nullifier_rpo, cm, global_position, frozen_rpo_era)`
+///   and generates the Suite-`0x02` `ask_auth_proof` from the wallet's RPO spending key `ask` so
+///   the resulting request passes `xcr_state_transition::pq_pool::submit_emergency_pool_exit`.
 pub fn build_emergency_pool_exit_request(
     chain: &ChainDomain,
     wallet_seed: &[u8; 32],
     req: &EmergencyPoolExitRequest,
+) -> io::Result<(NodeRpcRequest, EmergencyExitStatement, EmergencyExitProof)> {
+    build_emergency_pool_exit_request_with_params(chain, wallet_seed, req, &M31_BACKUP_PARAMS)
+}
+
+/// Like [`build_emergency_pool_exit_request`] with explicit Suite-`0x03` / Mode-B STARK parameters.
+pub fn build_emergency_pool_exit_request_with_params(
+    chain: &ChainDomain,
+    wallet_seed: &[u8; 32],
+    req: &EmergencyPoolExitRequest,
+    params: &xcr_stark::StarkParams,
 ) -> io::Result<(NodeRpcRequest, EmergencyExitStatement, EmergencyExitProof)> {
     let (era, _) = split_global_position(req.global_position)
         .ok_or_else(|| bad("emergency exit global_position exceeds maximum note era"))?;
@@ -4691,7 +5232,36 @@ pub fn build_emergency_pool_exit_request(
         .ok_or_else(|| bad("emergency exit note_value must strictly exceed fee"))?;
     let amount = Amount::from_bits(amount_bits);
 
-    let (ask_m31, nk_m31) = derive_emergency_m31_keys(wallet_seed);
+    let (ask_m31, default_nk_m31) = derive_emergency_m31_keys(wallet_seed);
+    let (nk_m31, rpo_ask_for_mode_b) = match &req.opening {
+        EmergencyExitOpening::Suite03BackupRoot { .. } => (default_nk_m31, None),
+        EmergencyExitOpening::TransparentRpoSunsetOpening {
+            ak_rpo,
+            nkc_rpo,
+            r_rpo,
+            diversifier,
+            spend_nullifier_rpo,
+            ..
+        } => {
+            let spending_key = pool_spending_key(wallet_seed);
+            if spend_auth_key(&spending_key.ask) != *ak_rpo {
+                return Err(bad(
+                    "Mode-B emergency exit ak_rpo does not match wallet RPO spending key",
+                ));
+            }
+            let base_owner = owner_of(ak_rpo, nkc_rpo);
+            let owner_rpo = diversify_owner(&base_owner, diversifier);
+            let cm = note_commitment_with_asset(&owner_rpo, req.note_value, r_rpo, &req.asset_id);
+            let derived_nk_m31 = derive_rpo_sunset_nk_m31(
+                spend_nullifier_rpo,
+                &cm,
+                req.global_position,
+                req.sunset.frozen_rpo_era,
+            );
+            (derived_nk_m31, Some(spending_key.ask))
+        }
+    };
+
     let owner_m31 = m31_owner_commitment(&ask_m31, &nk_m31);
     let exit_nullifier_m31 =
         m31_exit_nullifier(&nk_m31, req.global_position, req.note_value, &req.asset_id);
@@ -4719,7 +5289,7 @@ pub fn build_emergency_pool_exit_request(
         amount,
         req.fee,
     );
-    let statement = EmergencyExitStatement {
+    let mut statement = EmergencyExitStatement {
         sunset: req.sunset,
         global_position: req.global_position,
         value: req.note_value,
@@ -4730,10 +5300,27 @@ pub fn build_emergency_pool_exit_request(
         opening: req.opening.clone(),
         binding,
     };
+    if let Some(ask_rpo) = rpo_ask_for_mode_b {
+        let ask_auth_proof = prove_rpo_sunset_ask_auth(
+            &ask_rpo,
+            &statement,
+            params,
+            entropy("XCR.WALLET.POOL.EMERGENCY_EXIT.PROVE.V1"),
+        )
+        .map_err(|e| bad(format!("Mode-B RPO ask_auth_proof failed: {e}")))?;
+        if let EmergencyExitOpening::TransparentRpoSunsetOpening {
+            ask_auth_proof: ref mut slot,
+            ..
+        } = statement.opening
+        {
+            *slot = ask_auth_proof;
+        }
+    }
     let witness = EmergencyExitWitness { ask_m31, nk_m31 };
-    let proof = prove_emergency_exit(
+    let proof = prove_emergency_exit_with_params(
         &statement,
         &witness,
+        params,
         entropy("XCR.WALLET.POOL.EMERGENCY_EXIT.PROVE.V1"),
     )
     .map_err(|e| bad(format!("Suite 0x03 emergency exit proof failed: {e}")))?;
@@ -4891,7 +5478,7 @@ pub fn fetch_active_era_commitments(node_addr: SocketAddr) -> io::Result<(u32, V
 }
 
 /// Every note commitment in the active pool era, in order, checked against the node's root using
-/// an `O(log N)` [`IncrementalFrontier`] over a [`PersistentRpcChannel`].
+/// an `O(log N)` [`IncrementalFrontier`] over a `PersistentRpcChannel`.
 pub fn fetch_pool_commitments(node_addr: SocketAddr) -> io::Result<Vec<Digest>> {
     fetch_active_era_commitments(node_addr).map(|(_, cms)| cms)
 }
@@ -6234,6 +6821,331 @@ mod disclosure_tests {
             nf_batch_len.load(Ordering::Relaxed) >= 8,
             "CheckPqNullifiers batch must be padded with decoys (got {})",
             nf_batch_len.load(Ordering::Relaxed)
+        );
+    }
+
+    #[test]
+    fn cr10_mode_b_emergency_pool_exit_built_by_wallet_passes_state_transition_validation() {
+        use xcr_consensus::{NetworkProfile, RuleSchedule};
+        use xcr_primitives::AccountState;
+        use xcr_stark_circuits::pool::{SunsetTrigger, nullifier_key_commitment};
+        use xcr_state::{LedgerState, PoolSunsetState, WalRecord};
+        use xcr_state_transition::pq_pool::submit_emergency_pool_exit;
+        use xcr_state_transition::{Ctx, Outcome, Reply};
+
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let wallet_seed = [0x6Au8; 32];
+        let sk = pool_spending_key(&wallet_seed);
+        let addr = sk.tagged_address();
+        let note_value = 50_000u64;
+        let fee = Amount::from_bits(500);
+        let (note, _enc) = create_note(&addr, note_value, b"sunset", &[0x7Bu8; 32]).unwrap();
+        let cm = note.commitment();
+
+        let mut tree = NoteTree::new();
+        let pos = tree.append(cm).unwrap();
+        let path = tree.path(pos).unwrap();
+        let root = tree.root();
+        let spend_nullifier_rpo = nullifier_global(&cm, &sk.nk, pos).unwrap();
+
+        let recipient_kp = xcr_sdk::account_keypair(&[0x6Cu8; 32]);
+        let recipient = recipient_kp.address();
+
+        let sunset = TurnstileSunsetCondition {
+            trigger: SunsetTrigger::CryptographicSunset,
+            sunset_epoch: 100,
+            frozen_pool_balance: 1_000_000,
+            frozen_total_notes: 1,
+            frozen_rpo_era: 0,
+            frozen_rpo_root: root,
+            frozen_backup_root: [0u8; 48],
+        };
+        let opening = EmergencyExitOpening::TransparentRpoSunsetOpening {
+            ak_rpo: spend_auth_key(&sk.ask),
+            nkc_rpo: nullifier_key_commitment(&sk.nk),
+            nk_rpo: sk.nk,
+            r_rpo: note.r,
+            diversifier: note.diversifier,
+            note_merkle_path: path,
+            spend_nullifier_rpo,
+            ask_auth_proof: Vec::new(),
+        };
+        let req = EmergencyPoolExitRequest {
+            sunset,
+            global_position: pos,
+            note_value,
+            asset_id: Hash32::ZERO,
+            recipient,
+            fee,
+            opening,
+        };
+
+        let (rpc, stmt, _proof) = build_emergency_pool_exit_request(&chain, &wallet_seed, &req)
+            .expect("CR-10: Mode-B emergency pool exit request must build cleanly");
+        assert!(stmt.verify_opening());
+
+        // Set up on-chain LedgerState with active consensus sunset & registered recipient.
+        let mut state = LedgerState::default();
+        state.pq_pool_balance = Amount::from_bits(1_000_000);
+        state.pq_pool_total_notes = 1;
+        state.pq_pool_active_era = 0;
+        let root_anchor = xcr_state::pq_pool_era_anchor_key(0, &Hash32(digest_bytes(&root)));
+        state.pq_pool_roots.insert(root_anchor);
+        state.apply_in_memory(
+            WalRecord::SetPqPoolSunset {
+                sunset: PoolSunsetState {
+                    activated_epoch: EpochId(100),
+                    frozen_rpo_era: 0,
+                    frozen_pool_balance_bits: 1_000_000,
+                    reason_code: SunsetTrigger::CryptographicSunset as u8,
+                },
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: recipient,
+                public_key: recipient_kp.public_key(),
+                state: AccountState::new(Amount::ZERO, Amount::from_credits(1_000).unwrap()),
+            },
+            true,
+        );
+
+        let rules = *RuleSchedule::for_network(NetworkProfile::LocalDevnet).rules_at(EpochId(100));
+        let ctx = Ctx::new(&rules, 1_800_000_000);
+        let outcome = submit_emergency_pool_exit(&chain, &rpc, &state, &ctx)
+            .expect("submit_emergency_pool_exit must not fail with CorruptFrontier");
+        match outcome {
+            Outcome::Write(ch) => {
+                assert!(
+                    matches!(ch.reply, Reply::Receipt { .. }),
+                    "CR-10: Mode-B request built by wallet must be accepted: {:?}",
+                    ch.reply
+                );
+            }
+            Outcome::Answer(resp) => {
+                panic!("CR-10: Mode-B request rejected by state transition: {resp:?}");
+            }
+        }
+
+        // Wrong wallet seed MUST be refused before proving.
+        assert!(build_emergency_pool_exit_request(&chain, &[0x99u8; 32], &req).is_err());
+    }
+
+    #[test]
+    fn cr12_chunked_omr_split_reassembly_and_xomi_note_emission() {
+        // 1. Verify chunk split/reassembly of a synthetic multi-chunk `XOMRK2` compressed payload
+        //    (> 2 × OMR_WIRE_CHUNK_BYTES = 1.1 MiB -> 3 chunks) and wire roundtrip of tag 223/224.
+        let mut synthetic_xomrk2 = Vec::with_capacity(OMR_WIRE_CHUNK_BYTES * 2 + 12_345);
+        synthetic_xomrk2.extend_from_slice(&OMR_COMPRESSED_DK_MAGIC);
+        for i in 0..(OMR_WIRE_CHUNK_BYTES * 2 + 12_345 - OMR_COMPRESSED_DK_MAGIC.len()) {
+            synthetic_xomrk2.push((i.wrapping_mul(31) ^ (i >> 8)) as u8);
+        }
+        let hint_id = Hash32([0x42; 32]);
+        let frames = split_omr_compressed_dk_chunks(
+            hint_id,
+            &synthetic_xomrk2,
+            16,
+            OMR_PARAMS_PROFILE_PRODUCTION,
+        )
+        .expect("3-chunk XOMRK2 split must succeed");
+        assert_eq!(frames.len(), 3);
+
+        let mut received = Vec::new();
+        for (expected_idx, frame) in frames.iter().enumerate() {
+            let encoded = frame.try_encode().expect("tag 223 frame must encode");
+            let decoded = NodeRpcRequest::decode(&encoded).expect("tag 223 frame must decode");
+            assert_eq!(&decoded, frame);
+            let NodeRpcRequest::SubmitOmrHintChunk {
+                hint_id: got_id,
+                total_bytes,
+                chunk_index,
+                total_chunks,
+                k_max,
+                params_profile,
+                chunk_data,
+            } = decoded
+            else {
+                panic!("expected SubmitOmrHintChunk");
+            };
+            assert_eq!(got_id, hint_id);
+            assert_eq!(total_bytes as usize, synthetic_xomrk2.len());
+            assert_eq!(chunk_index, expected_idx as u16);
+            assert_eq!(total_chunks, 3);
+            assert_eq!(k_max, 16);
+            assert_eq!(params_profile, OMR_PARAMS_PROFILE_PRODUCTION);
+            assert!(chunk_data.len() <= OMR_WIRE_CHUNK_BYTES);
+            received.push((chunk_index, chunk_data));
+        }
+
+        // Reassemble out-of-order chunks bit-identically.
+        received.reverse();
+        let reassembled = reassemble_omr_chunks(
+            synthetic_xomrk2.len() as u32,
+            3,
+            &received,
+            MAX_OMR_COMPRESSED_DK_BYTES,
+            MAX_OMR_HINT_CHUNKS,
+        )
+        .expect("out-of-order chunk reassembly must succeed");
+        assert_eq!(reassembled, synthetic_xomrk2);
+
+        // Missing or duplicate chunks or unknown profile MUST fail closed.
+        assert!(
+            reassemble_omr_chunks(
+                synthetic_xomrk2.len() as u32,
+                3,
+                &received[..2],
+                MAX_OMR_COMPRESSED_DK_BYTES,
+                MAX_OMR_HINT_CHUNKS,
+            )
+            .is_err()
+        );
+        assert!(
+            split_omr_compressed_dk_chunks(hint_id, &synthetic_xomrk2, 16, 99).is_err(),
+            "unknown params_profile must fail closed"
+        );
+        assert!(
+            split_omr_compressed_dk_chunks(
+                hint_id,
+                b"NOTXOMRK2",
+                16,
+                OMR_PARAMS_PROFILE_PRODUCTION
+            )
+            .is_err(),
+            "non-XOMRK2 payload must fail closed"
+        );
+
+        // 2. Real `XOMRK2` compressed `DetectionKey` roundtrip + chunk split/reassemble (using
+        //    `WIRE_OMR_PARAMS` so keygen runs in milliseconds in unit tests).
+        let (_sk_wire, _ck_wire, dk_wire) =
+            derive_omr_keys(&[0x51; 32], WIRE_OMR_PARAMS).expect("wire OMR keygen");
+        let compressed_dk = dk_wire.to_compressed_bytes().expect("XOMRK2 compression");
+        assert!(compressed_dk.starts_with(&OMR_COMPRESSED_DK_MAGIC));
+        let dk_frames = split_omr_compressed_dk_chunks(
+            Hash32([0x52; 32]),
+            &compressed_dk,
+            8,
+            OMR_PARAMS_PROFILE_PRODUCTION,
+        )
+        .unwrap();
+        let dk_chunks: Vec<(u16, Vec<u8>)> = dk_frames
+            .into_iter()
+            .map(|f| match f {
+                NodeRpcRequest::SubmitOmrHintChunk {
+                    chunk_index,
+                    chunk_data,
+                    ..
+                } => (chunk_index, chunk_data),
+                _ => unreachable!(),
+            })
+            .collect();
+        let rebuilt_dk_bytes = reassemble_omr_chunks(
+            compressed_dk.len() as u32,
+            dk_chunks.len() as u16,
+            &dk_chunks,
+            MAX_OMR_COMPRESSED_DK_BYTES,
+            MAX_OMR_HINT_CHUNKS,
+        )
+        .unwrap();
+        let dk_back =
+            DetectionKey::from_compressed_bytes_for_params(&rebuilt_dk_bytes, &WIRE_OMR_PARAMS)
+                .expect("rebuilt XOMRK2 DetectionKey must decompress identically");
+        assert_eq!(dk_back.to_bytes(), dk_wire.to_bytes());
+
+        // 3. Verify production `b"XOMI"` note emission via `build_pool_note_omr_item` +
+        //    `build_spend_tx_for_key_with_omr_clue` embeds natively into `enc.out_ciphertext`
+        //    (`<= 2352 = MAX_OUT_CIPHERTEXT_BYTES`, `RB2-H4`), decodes cleanly with production
+        //    decoder, and round-trips bit-identically through `PoolTx::try_to_bytes()` ->
+        //    `PoolTx::from_bytes()`!
+        assert_eq!(MAX_OUT_CIPHERTEXT_BYTES, 2352);
+        let prod = OmrParams::PRODUCTION;
+        let prod_ck = xcr_crypto::omr::PvwClueKey {
+            params: prod,
+            seed: [0x11; 32],
+            b: vec![7u16; prod.pvw_m * prod.pvw_ell],
+            tag_pk: xcr_crypto::x25519_basepoint(&[0x21; 32]),
+            tag_kem_ek: xcr_crypto::ML_KEM_768
+                .keygen_internal(&[0x22; 32], &[0x23; 32])
+                .0,
+        };
+        let alice = pool_spending_key(&[0x61; 32]);
+        let bob = pool_spending_key(&[0x62; 32]);
+        let bob_uri = address_to_uri(&bob.tagged_address());
+        let mut note_tree = NoteTree::new();
+        let (alice_note, alice_enc) =
+            create_note(&alice.tagged_address(), 5_000, b"", &[0x63; 32]).unwrap();
+        let alice_pos = note_tree.append(alice_enc.cm).unwrap();
+        let view = PoolView {
+            tree: PoolTreeView::from_note_tree(&note_tree, &[alice_pos]),
+            pool_balance: Amount::from_bits(5_000),
+            notes: vec![(alice_note, alice_pos, Some(false))],
+        };
+        let built = build_spend_tx_for_key_with_omr_clue(
+            &xcr_consensus::NetworkProfile::LocalDevnet.chain_domain(),
+            &alice,
+            &view,
+            Some((&bob_uri, Amount::from_bits(1_000), b"omr-note")),
+            None,
+            Amount::from_bits(100),
+            Some((&prod_ck, 0)),
+        )
+        .expect("spend with production OMR clue key must build");
+        assert_eq!(built.omr_note_items.len(), 1);
+        assert_eq!(
+            &built.omr_note_items[0][..4],
+            &xcr_wire_protocol::rpc::POOL_NOTE_OMR_ITEM_MAGIC
+        );
+        // RB2-H4: Native embedding in `out_ciphertext` + full `PoolTx` wire round-trip!
+        let enc_out = &built.tx.outputs[0];
+        assert!(
+            enc_out.out_ciphertext.starts_with(b"XOMI"),
+            "RB2-H4: OmrParams::PRODUCTION b\"XOMI\" must embed natively in enc.out_ciphertext"
+        );
+        assert!(enc_out.out_ciphertext.len() <= MAX_OUT_CIPHERTEXT_BYTES);
+        assert_eq!(enc_out.out_ciphertext, built.omr_note_items[0]);
+        let tx_bytes = built
+            .tx
+            .try_to_bytes()
+            .expect("PoolTx with embedded production XOMI must encode cleanly");
+        let tx_decoded = PoolTx::from_bytes(&tx_bytes)
+            .expect("PoolTx with embedded production XOMI must decode cleanly");
+        assert_eq!(tx_decoded, built.tx);
+        assert!(tx_decoded.outputs[0].out_ciphertext.starts_with(b"XOMI"));
+        let decoded_xomi = xcr_wire_protocol::rpc::decode_pool_note_omr_item(
+            &tx_decoded.outputs[0].out_ciphertext,
+        )
+        .expect("emitted b\"XOMI\" payload must pass production decode_pool_note_omr_item");
+        assert_eq!(decoded_xomi.params, prod);
+        assert_eq!(decoded_xomi.item.payload.len(), 32);
+
+        // RB2-L1: Chunked hint_id domain is distinct from single-frame hint_id domain.
+        assert_ne!(
+            domain_hash(
+                "XCR.WALLET.OMR.CHUNKED_HINT_ID.V1",
+                &[
+                    &compressed_dk,
+                    &[OMR_PARAMS_PROFILE_PRODUCTION],
+                    &8u16.to_le_bytes()
+                ]
+            ),
+            domain_hash(
+                "XCR.WALLET.OMR.HINT_ID.V1",
+                &[
+                    &compressed_dk,
+                    &[OMR_PARAMS_PROFILE_PRODUCTION],
+                    &8u16.to_le_bytes()
+                ]
+            )
+        );
+
+        // Toy `WIRE_OMR_PARAMS` clue key MUST be rejected fail-closed by production `b"XOMI"` builder!
+        assert!(build_pool_note_omr_item(&_ck_wire, 0, &[Fp::ONE; 4]).is_err());
+
+        // 4. Verify `InnocentPayment` is canonically re-exported from `xcr_stark_circuits` (`CR-19`).
+        assert_eq!(
+            INNOCENT_PAYMENT_MAGIC,
+            xcr_stark_circuits::association_set_proof::INNOCENT_PAYMENT_MAGIC
         );
     }
 }

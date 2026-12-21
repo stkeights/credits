@@ -667,15 +667,32 @@ pub fn verified_staged_binary(
     Ok(bytes)
 }
 
-/// Strictly on `TestnetBeta` when `practice_network_run` increments, backs up `<data_dir>` while
-/// preserving `node_identity.bin`, `node.wallet`, an earlier `miner.wallet`, `peers.txt`, and
-/// `releases/`. Never runs on Mainnet.
-pub(super) fn maybe_backup_testnet_run(
+/// Returns the active operational network run identifier for `network`, sourcing `TestnetBeta`
+/// from `xcr-core`'s mutable [`xcr_release::MainnetOperationalPins::compiled`] instead of
+/// hardcoding read-only `xcr-protocol`'s `network.run()` (`HI-29`).
+#[inline]
+#[must_use]
+pub const fn operational_network_run(network: NetworkProfile) -> u32 {
+    match network {
+        NetworkProfile::TestnetBeta => {
+            xcr_release::MainnetOperationalPins::compiled().practice_network_run()
+        }
+        NetworkProfile::Mainnet | NetworkProfile::LocalDevnet => network.run(),
+    }
+}
+
+/// Strictly on `TestnetBeta` when `manifest.practice_network_run > current_practice_run`, backs up
+/// `<data_dir>` while preserving `node_identity.bin`, `node.wallet`, an earlier `miner.wallet`,
+/// `peers.txt`, and `releases/`. Never runs on Mainnet (`HI-29`).
+pub fn maybe_backup_testnet_run_with_run(
     network: NetworkProfile,
     data_dir: &Path,
     manifest: &NodeReleaseManifest,
+    current_practice_run: u32,
 ) -> io::Result<()> {
-    if network != NetworkProfile::TestnetBeta || manifest.practice_network_run <= network.run() {
+    if network != NetworkProfile::TestnetBeta
+        || manifest.practice_network_run <= current_practice_run
+    {
         return Ok(());
     }
     let ts = SystemTime::now()
@@ -687,11 +704,11 @@ pub(super) fn maybe_backup_testnet_run(
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("testnet-data"),
-        network.run()
+        current_practice_run
     ));
     eprintln!(
         "[self-update] Practice network run {} -> {}: backing up {} to {}",
-        network.run(),
+        current_practice_run,
         manifest.practice_network_run,
         data_dir.display(),
         backup_dir.display()
@@ -725,13 +742,31 @@ pub(super) fn maybe_backup_testnet_run(
     Ok(())
 }
 
+/// Strictly on `TestnetBeta` when `practice_network_run` increments past the compiled operational
+/// pin ([`operational_network_run`]), backs up `<data_dir>`. Never runs on Mainnet (`HI-29`).
+pub fn maybe_backup_testnet_run(
+    network: NetworkProfile,
+    data_dir: &Path,
+    manifest: &NodeReleaseManifest,
+) -> io::Result<()> {
+    maybe_backup_testnet_run_with_run(
+        network,
+        data_dir,
+        manifest,
+        operational_network_run(network),
+    )
+}
+
 /// Atomically swaps the running executable using a sealed [`MaySwapBinary`] capability token
-/// minted by [`authorize_binary_swap`] after all 5 `xcr-protocol` pre-swap gates pass.
-pub fn swap_authorized_binary(
+/// minted by [`authorize_binary_swap`] after all 5 `xcr-protocol` pre-swap gates pass, comparing
+/// `manifest.practice_network_run` against the caller-supplied operational `current_practice_run`
+/// (`HI-29`).
+pub fn swap_authorized_binary_with_run(
     authorized: &MaySwapBinary,
     network: NetworkProfile,
     data_dir: &Path,
     manifest: &NodeReleaseManifest,
+    current_practice_run: u32,
 ) -> io::Result<PathBuf> {
     if authorized.build_number() != manifest.build_number
         || authorized.reproducible_build_hash() != manifest.reproducible_build_hash()
@@ -753,8 +788,26 @@ pub fn swap_authorized_binary(
     }
     // Capture canonical `current_exe()` BEFORE any backup/rename/unlink step (AGENTS.md §5.6).
     let cur_exe = canonical_node_exe(&env::current_exe()?);
-    maybe_backup_testnet_run(network, data_dir, manifest)?;
+    maybe_backup_testnet_run_with_run(network, data_dir, manifest, current_practice_run)?;
     install_authorized_executable(authorized, &cur_exe, data_dir)
+}
+
+/// Atomically swaps the running executable using a sealed [`MaySwapBinary`] capability token
+/// minted by [`authorize_binary_swap`] after all 5 `xcr-protocol` pre-swap gates pass, delegating
+/// practice-network run comparison to [`operational_network_run`] (`HI-29`).
+pub fn swap_authorized_binary(
+    authorized: &MaySwapBinary,
+    network: NetworkProfile,
+    data_dir: &Path,
+    manifest: &NodeReleaseManifest,
+) -> io::Result<PathBuf> {
+    swap_authorized_binary_with_run(
+        authorized,
+        network,
+        data_dir,
+        manifest,
+        operational_network_run(network),
+    )
 }
 
 /// Atomically installs the verified bytes carried by a sealed [`MaySwapBinary`] capability token

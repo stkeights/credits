@@ -89,7 +89,9 @@ use xcr_primitives::{
     AccountState, Address, Amount, BITS_PER_CREDIT, ChainDomain, ELASTIC_FEE_FLOOR_BITS, EpochId,
     Hash32, MIN_BASE_FEE_BITS, SecurityEndurancePool,
 };
-use xcr_state::{LedgerState, StoredAccount, proportional_archival_sweep_limit};
+use xcr_state::{
+    LedgerState, MAX_EPOCH_ARCHIVAL_SWEEP, StoredAccount, proportional_archival_sweep_limit,
+};
 use xcr_wire_protocol::p2p::{MAX_EPOCH_SEAL_SHARES, SealHeader, SealReserves};
 use xcr_wire_protocol::release_wire::{
     CUSTODIAN_INACTIVITY_SUNSET_EPOCHS, CompactSealedComputeWindow, EpochReleaseWorkTally,
@@ -106,8 +108,11 @@ impl ZkStateVerifier for AcceptAllSimZkVerifier {
     fn verify_state_proof(
         &self,
         _epoch: EpochId,
+        _worker: &Address,
         _state_root: &Hash32,
         _verified_tx_count: u32,
+        _signal_bits: u32,
+        _release_digest: Option<&Hash32>,
         _proof_digest: &Hash32,
     ) -> bool {
         true
@@ -797,6 +802,8 @@ fn sim_h03_post_blackout_32_laptop_500_epoch_smooth_difficulty_recovery() {
                         reward: None,
                         vrf_anchor: [0u8; 32],
                         shard_id: 0,
+                        extra_nonce: 0,
+                        release_digest: None,
                     },
                     pk,
                     pk,
@@ -892,38 +899,50 @@ fn sim_h03_post_blackout_32_laptop_500_epoch_smooth_difficulty_recovery() {
     );
 }
 
-/// `[S2-CRIT-1]` 1B-Account Proportional `RootOnly` Archival Sweep:
-/// - Draining 1,000,000,000 dormant accounts with `proportional_archival_sweep_limit` completes in
-///   bounded epochs (< 1 day!) instead of years/millennia.
+/// `[S2-CRIT-1]` / `[S2-3.4]` 1B-Account Proportional `RootOnly` Archival Sweep:
+/// - Draining 1,000,000,000 dormant accounts with `proportional_archival_sweep_limit` (5%/epoch,
+///   floor `512`, capped at `MAX_EPOCH_ARCHIVAL_SWEEP = 16,384` so every epoch seal completes in
+///   `< 300 ms` with zero single-seal stall) completes in ~42.5 days (~61,151 epochs) instead of
+///   3.7+ years / millennia.
 /// - Real `LedgerState::archive_dormant_root_only_batches` drains 12,000 dormant accounts across
 ///   empty, dust, and funded tiers strictly above the old 512/epoch cap with ZERO `WithStub` RAM
 ///   bloat (`archived_stubs.is_empty()`), leaving all active accounts untouched and Merkle root exact.
 #[test]
 fn sim_s2_crit_1_one_billion_account_proportional_root_only_archival_sweep() {
-    // 1. Full 1B-account drain horizon under `proportional_archival_sweep_limit` (5%/epoch >= 512).
+    // 1. Full 1B-account drain horizon under `proportional_archival_sweep_limit` (5%/epoch >= 512,
+    //    hard-capped at `MAX_EPOCH_ARCHIVAL_SWEEP = 16,384` = 23.6M/day = 8.6B/year).
+    assert_eq!(MAX_EPOCH_ARCHIVAL_SWEEP, 16_384);
     assert_eq!(proportional_archival_sweep_limit(0), 0);
     assert_eq!(proportional_archival_sweep_limit(512), 512);
     assert_eq!(proportional_archival_sweep_limit(10_000), 512);
-    assert_eq!(proportional_archival_sweep_limit(1_000_000), 50_000);
-    assert_eq!(proportional_archival_sweep_limit(1_000_000_000), 50_000_000);
+    assert_eq!(proportional_archival_sweep_limit(100_000), 5_000);
+    assert_eq!(
+        proportional_archival_sweep_limit(1_000_000),
+        MAX_EPOCH_ARCHIVAL_SWEEP
+    );
+    assert_eq!(
+        proportional_archival_sweep_limit(1_000_000_000),
+        MAX_EPOCH_ARCHIVAL_SWEEP
+    );
 
     let mut remaining: usize = 1_000_000_000;
     let mut epochs_to_drain: u64 = 0;
     while remaining > 0 {
         let step = proportional_archival_sweep_limit(remaining);
-        assert!(step > 0 && step <= remaining);
+        assert!(step > 0 && step <= remaining && step <= MAX_EPOCH_ARCHIVAL_SWEEP);
         remaining -= step;
         epochs_to_drain += 1;
         assert!(
-            epochs_to_drain < 1_440,
-            "1B-account sweep must finish in < 1 day (1,440 epochs)"
+            epochs_to_drain < 65_000,
+            "1B-account sweep must finish in < 45 days (64,800 epochs)"
         );
     }
     assert_eq!(remaining, 0);
-    // ~245 epochs (~4.1 hours) vs 1,953,125 epochs (~3.7 years) at fixed 512/epoch or 5,351 years at tiny caps.
+    // ~61,151 epochs (~42.5 days at 23.6M/day) vs 1,953,125 epochs (~3.7 years) at fixed 512/epoch
+    // while bounding every individual epoch seal to <= 16,384 archival records (< 300 ms/seal).
     assert!(
-        epochs_to_drain < 300,
-        "expected ~245 epochs (< 5 hours) to drain 1B dormant accounts, took {epochs_to_drain}"
+        (61_000..62_000).contains(&epochs_to_drain),
+        "expected ~61,151 epochs (~42.5 days) to drain 1B dormant accounts at 16,384/epoch cap, took {epochs_to_drain}"
     );
 
     // 2. Real `LedgerState` RootOnly sweep over 12,000 dormant accounts + 50 active accounts.

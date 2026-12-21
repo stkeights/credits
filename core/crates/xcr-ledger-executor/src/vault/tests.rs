@@ -99,7 +99,7 @@ fn safety_vault_deposit_queue_and_wots_guardian_emergency_cancel_conserve_supply
         .unwrap();
 
     let mut fees = 0i128;
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS * 16);
 
     // 1. Deposit 800 XCR into Safety Vault (even though Account daily_limit is 25 XCR!).
     let dep_amt = Amount::from_credits(800).unwrap();

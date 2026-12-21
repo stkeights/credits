@@ -664,21 +664,28 @@ impl NodeState {
         {
             return;
         }
-        let Some(committee) = &self.consensus.committee else {
-            return;
+        let (is_member, votes_epoch) = {
+            let Some(committee) = &self.consensus.committee else {
+                return;
+            };
+            (
+                committee.get_member(&self.identity.local_address).is_some(),
+                committee.epoch,
+            )
         };
         self.settlement.payment_guards.adopted_at.insert(slot, now);
         let request_id = self.settlement.next_vote_req_id;
         self.settlement.next_vote_req_id += 1;
-        if committee.get_member(&self.identity.local_address).is_some() {
-            self.settlement.vote_queue.push(QueuedVote {
-                reply_to: None,
-                request_id,
-                tx_id: payment.tx.id,
-            });
-            self.settlement
-                .vote_queue_since
-                .get_or_insert_with(Instant::now);
+        if is_member {
+            // [LO-09]: Route through bounded `push_vote_queue` instead of raw `vote_queue.push`.
+            let _ = self.push_vote_queue(
+                QueuedVote {
+                    reply_to: None,
+                    request_id,
+                    tx_id: payment.tx.id,
+                },
+                now,
+            );
         }
         broadcast_encrypted(
             &mut self.peers.endpoint,
@@ -695,7 +702,7 @@ impl NodeState {
                 bulletproof_672: payment.bulletproof_672,
                 votes: Vec::new(),
                 signed_weight: 0,
-                votes_epoch: committee.epoch,
+                votes_epoch,
                 started_at: now,
                 last_retry: now,
             },

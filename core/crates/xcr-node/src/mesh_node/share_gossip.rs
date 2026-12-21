@@ -495,7 +495,9 @@ impl NodeState {
                     &local_ids,
                 );
                 for id in matched {
-                    if let Some(encoded) = self.settlement.contract_ops.body(&id) {
+                    if let Some((encoded, is_ctx)) =
+                        self.settlement.contract_ops.body_with_kind(&id)
+                    {
                         if !self.peers.p2p_request_budget.allow_response_bytes(
                             src,
                             encoded.len(),
@@ -504,9 +506,16 @@ impl NodeState {
                         ) {
                             break;
                         }
-                        #[allow(deprecated)]
-                        let reply = P2pMessage::ContractOp {
-                            encoded_rpc: encoded.to_vec(),
+                        // [MD-15]: Emit `P2pMessage::ConsensusTxOp` for Stage-2 envelopes (`is_ctx
+                        // == true`) instead of wrapping them in legacy `P2pMessage::ContractOp`!
+                        let reply = if is_ctx {
+                            P2pMessage::ConsensusTxOp {
+                                tx: encoded.to_vec(),
+                            }
+                        } else {
+                            P2pMessage::ContractOp {
+                                encoded_rpc: encoded.to_vec(),
+                            }
                         };
                         let _ = send_encrypted(
                             &mut self.peers.endpoint,

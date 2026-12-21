@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Paying on a parallel lane. Moving a lane forward is [`advance`].
+//! Paying on a parallel lane. Moving a lane forward is [`cli_lane_advance`].
 
 use crate::wallet_file::WalletFile;
 use std::io;
@@ -119,7 +119,7 @@ pub fn cli_parallel_lane_pay(
         resp,
         NodeRpcResponse::ContractReceipt { accepted: true, .. }
     ) {
-        crate::recipient_shield::remember_paid(seed_z.as_bytes(), &shield_to);
+        crate::recipient_shield::remember_paid(seed_z.as_bytes(), &shield_to)?;
     }
     Ok(resp)
 }

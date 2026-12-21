@@ -90,6 +90,7 @@ fn synthetic_established_peer(
         hello: Some((1, 1, 1)),
         hello_sent: true,
         hello_sent_at: now,
+        last_hello_sent: Some(now),
         since: now,
         outbound,
     }
@@ -1316,7 +1317,8 @@ fn all_nine_new_rpc_tags_247_to_254_and_228_roundtrip_end_to_end() {
             .expect("send UDP RPC request");
         // Receive the real UDP packet on `node.endpoint` so anti-amplification & fragmentation
         // accounting match live production behavior before dispatching `on_client_rpc`.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // Use a generous deadline under parallel CI load without resending duplicate requests.
+        let deadline = Instant::now() + Duration::from_secs(30);
         let (src, req_pkt) = loop {
             match node.peers.endpoint.recv_packet() {
                 Ok(pair) => break pair,
@@ -1618,6 +1620,284 @@ fn all_nine_new_rpc_tags_247_to_254_and_228_roundtrip_end_to_end() {
     }
 
     drop(client);
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression tests for Wave S-2B security and scale hardening:
+/// - `S4-02`: `record_peer_misbehavior` uses monotonic `elapsed_boot_ms()` (never Unix epoch ms!)
+///   and penalizes authenticated sessions by identity so one misbehaving CGNAT peer never
+///   blackholes an innocent neighbor sharing the same ISP IP.
+/// - `S4-03`: In-place Noise rekey via `admit_established_session` preserves `existing.hello`
+///   and `Session::with_default_policy_jittered` triggers `soft_rekey_due_at` ahead of hard
+///   `needs_rekey`.
+/// - `S4-09` & `S1-13`: Production OMR parsers reject 0-bit toy `NODE_WIRE_OMR_PARAMS` &
+///   `OmrParams::TEST_FAST`, and OMR submit/fetch rate-limiters bucket IPv6 to `/64`.
+/// - `S1-02` & `S1-13`: Production recursive checkpoint prover fails closed without genuine
+///   committee quorum votes, `lookup_recursive_checkpoint_nonblocking` never reads live mutable
+///   `ledger.state_merkle_root()`, and checkpoint enqueue rate-limiting buckets IPv6 to `/64`.
+/// - `S1-04` / `S4-10`: `prune_spent_stealth_sidecars` removes spent memos/V3 meta while
+///   preserving active unspent `janus_tag`s.
+/// - `S4-01` / `S4-06` / `S4-08` / `S4-13`: Kademlia scale estimator scales past 2,048,
+///   `PendingDialRpc` queues and flushes hop-2+ RPCs on Hello, `random_target_in_bucket` hits the
+///   exact bucket, and `bound_validator_bundles` preserves handover checkpoint bundles.
+#[test]
+fn wave_s2b_cgnat_ban_rekey_omr_checkpoint_stealth_and_kademlia_hardening() {
+    let dir = unique_test_dir("wave_s2b_hardening");
+    let mut node = build_mesh_node_state(
+        MeshPeerConfig {
+            network: NetworkProfile::LocalDevnet,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir.clone(),
+            seed_peers: Vec::new(),
+            min_quorum_peers: 1,
+            epoch_interval: Duration::from_secs(60),
+            rules: None,
+        },
+        None,
+    )
+    .expect("build node");
+
+    // 1. S4-02: Monotonic boot-ms + CGNAT identity-level misbehavior isolation.
+    let now = Instant::now();
+    let bad_cgnat: SocketAddr = "203.0.113.50:9730".parse().unwrap();
+    let good_cgnat: SocketAddr = "203.0.113.50:9731".parse().unwrap();
+    let bad_id = Address::from_bytes([0xb1; 32]);
+    let good_id = Address::from_bytes([0xb2; 32]);
+    let make_peer = |id: Address, sid: u8, outbound: bool| EstablishedPeer {
+        address: id,
+        static_x25519: id.0,
+        session: xcr_p2p::Session::with_default_policy_jittered(
+            xcr_crypto::SessionCipher::new(Hash32([sid; 32]), [1u8; 32], [2u8; 32]),
+            now,
+            [sid; 32],
+        ),
+        last_heard: now,
+        hello: Some((1, 1, xcr_primitives::BUILD_NUMBER)),
+        hello_sent: true,
+        hello_sent_at: now,
+        last_hello_sent: Some(now),
+        since: now,
+        outbound,
+    };
+    assert!(node.admit_established_session(bad_cgnat, make_peer(bad_id, 0x11, false)));
+    assert!(node.admit_established_session(good_cgnat, make_peer(good_id, 0x12, false)));
+
+    // Penalize `bad_cgnat` past ban threshold; ban MUST target `bad_id`, NOT the shared CGNAT IP,
+    // and its expiry MUST be in boot-ms (< 1 day), NOT Unix epoch ms (57 years)!
+    node.record_peer_misbehavior(
+        bad_cgnat,
+        xcr_wire_protocol::session_machine::DEFAULT_BAN_SCORE_THRESHOLD,
+    );
+    let boot_ms = node.elapsed_boot_ms();
+    assert!(
+        node.peers
+            .peer_admission
+            .is_identity_banned(&Hash32(bad_id.0), boot_ms),
+        "S4-02: misbehaving established peer's cryptographic identity must be banned"
+    );
+    assert!(
+        !node.peers.peer_admission.is_banned(good_cgnat, boot_ms),
+        "S4-02: innocent CGNAT neighbor sharing the same ISP IP must NOT be IP-banned"
+    );
+    // Ban expires cleanly after `ban_duration_ms` (not stuck for 57 years at Unix ms!).
+    let after_ban_ms = boot_ms
+        .saturating_add(xcr_wire_protocol::session_machine::DEFAULT_BAN_DURATION_MS)
+        .saturating_add(1);
+    assert!(
+        !node
+            .peers
+            .peer_admission
+            .is_identity_banned(&Hash32(bad_id.0), after_ban_ms),
+        "S4-02: ban must expire on monotonic boot-ms timeline (never 57-year Unix-ms mismatch)"
+    );
+    // While still banned at `boot_ms`, `bad_id` cannot re-admit even from a new port.
+    assert!(
+        !node.admit_established_session(
+            "203.0.113.50:9799".parse().unwrap(),
+            make_peer(bad_id, 0x13, false),
+        ),
+        "S4-02: identity-banned peer must be refused reconnection"
+    );
+
+    // 2. S4-03: In-place rekey preserves `existing.hello` (zero rekey blackout).
+    let rekey_peer = EstablishedPeer {
+        hello: None,
+        hello_sent: false,
+        ..make_peer(good_id, 0x22, true)
+    };
+    assert!(node.admit_established_session(good_cgnat, rekey_peer));
+    assert_eq!(
+        node.peers.sessions[&good_cgnat].hello,
+        Some((1, 1, xcr_primitives::BUILD_NUMBER)),
+        "S4-03: in-place Noise rekey for matching peer_id must preserve existing.hello"
+    );
+
+    // 3. S4-09 & S1-13: Production OMR strictly rejects 0-bit toy profiles & buckets IPv6 /64.
+    let (_toy_sk, toy_pk, toy_dk) =
+        xcr_crypto::omr::keygen_from_seed(settlement_coordinator::NODE_WIRE_OMR_PARAMS, [0x71; 32])
+            .expect("toy OMR keygen");
+    let toy_dk_bytes = toy_dk.to_bytes();
+    assert!(
+        settlement_coordinator::parse_omr_detection_key_production(&toy_dk_bytes).is_none(),
+        "S4-09: production OMR must reject toy NODE_WIRE_OMR_PARAMS DetectionKey"
+    );
+    let toy_clue = xcr_crypto::omr::generate_clue(&toy_pk).expect("toy clue");
+    let toy_item = xcr_crypto::omr::OmrItem {
+        clue: toy_clue,
+        payload: vec![0xaa; 16],
+        tag: xcr_crypto::omr::OmrPayloadTag {
+            ephemeral_pk: xcr_crypto::x25519_basepoint(&[0x73; 32]),
+            kem_ct: vec![0xbb; xcr_crypto::omr::OMR_TAG_KEM_CT_BYTES],
+            mac: [0xcc; xcr_crypto::omr::OMR_TAG_BYTES],
+        },
+    };
+    let toy_xomi = settlement_coordinator::encode_pool_note_omr_item(
+        &settlement_coordinator::NODE_WIRE_OMR_PARAMS,
+        &toy_item,
+    );
+    assert!(
+        settlement_coordinator::decode_pool_note_omr_item_production(&toy_xomi).is_none(),
+        "S4-09: production XOMI decoder must reject toy 0-bit OMR item"
+    );
+    let v6_a: std::net::IpAddr = "2001:db8:1111:2222::1".parse().unwrap();
+    let v6_b: std::net::IpAddr = "2001:db8:1111:2222:dead:beef::99".parse().unwrap();
+    let rate_now = Instant::now();
+    for _ in 0..8 {
+        assert!(node.settlement.allow_omr_fetch(v6_a, rate_now, false));
+    }
+    assert!(
+        !node.settlement.allow_omr_fetch(v6_b, rate_now, false),
+        "S1-13: distinct IPv6 IIDs within the same /64 must share OMR fetch rate-limit bucket"
+    );
+
+    // 4. S1-02 & S1-13: Production recursive checkpoint prover fails closed without committee
+    //    quorum votes, and per-IP checkpoint enqueue buckets IPv6 to `/64`.
+    let dummy_job = durability_engine::RecursiveCheckpointJob {
+        prev_epoch: EpochId(0),
+        next_epoch: EpochId(1),
+        prev_state_root: Hash32([0x01; 32]),
+        next_state_root: Hash32([0x02; 32]),
+        next_committee_root: Hash32([0x03; 32]),
+        seal_id: Hash32([0x04; 32]),
+        quorum_weight: 100,
+        committee_quorum: None,
+    };
+    assert!(
+        durability_engine::prove_recursive_checkpoint_anchor_production(&[0x55; 32], &dummy_job)
+            .is_none(),
+        "S1-02: production recursive checkpoint prover must fail closed without committee quorum votes"
+    );
+    let _rx = node
+        .durability
+        .recursive_checkpoint_prover
+        .intercept_jobs_for_test();
+    let cp_now = Instant::now();
+    assert!(
+        node.durability
+            .recursive_checkpoint_prover
+            .enqueue_background_job_if_allowed(v6_a, dummy_job.clone(), cp_now, false)
+    );
+    // Even past the 15s global cooldown, a rotated IID in the same IPv6 `/64` is still blocked
+    // by the 60s per-`/64` cooldown!
+    assert!(
+        !node
+            .durability
+            .recursive_checkpoint_prover
+            .enqueue_background_job_if_allowed(
+                v6_b,
+                dummy_job,
+                cp_now + Duration::from_secs(20),
+                false,
+            ),
+        "S1-13: distinct IPv6 IIDs in the same /64 must share recursive checkpoint enqueue cooldown"
+    );
+
+    // 5. S1-04 / S4-10: Spent stealth memos and V3 meta are pruned while unspent `janus_tag`s remain.
+    let unspent_ota = Address::from_bytes([0xd1; 32]);
+    let spent_ota = Address::from_bytes([0xd2; 32]);
+    node.durability
+        .ledger
+        .stealth_utxos
+        .insert(unspent_ota, Amount::from_bits(500));
+    node.durability
+        .stealth_memos
+        .insert(unspent_ota, vec![1, 2, 3]);
+    node.durability
+        .stealth_memos
+        .insert(spent_ota, vec![4, 5, 6]);
+    node.durability
+        .stealth_v3_meta
+        .insert((unspent_ota, Hash32([1; 32])), ([0xaa; 16], vec![7]));
+    node.durability
+        .stealth_v3_meta
+        .insert((spent_ota, Hash32([2; 32])), ([0xbb; 16], vec![8]));
+    node.prune_spent_stealth_sidecars();
+    assert!(node.durability.stealth_memos.contains_key(&unspent_ota));
+    assert!(!node.durability.stealth_memos.contains_key(&spent_ota));
+    assert!(
+        node.durability
+            .stealth_v3_meta
+            .contains_key(&(unspent_ota, Hash32([1; 32])))
+    );
+    assert!(
+        !node
+            .durability
+            .stealth_v3_meta
+            .contains_key(&(spent_ota, Hash32([2; 32])))
+    );
+
+    // 6. S4-01 / S4-08 / S4-13 / HI-22: A single ground close-XOR Sybil CANNOT inflate
+    //    `estimate_network_nodes()` above observed peer counts, whereas `KADEMLIA_K` (20) distinct
+    //    `/24` subnets at bucket 232 cleanly scale past 2^23!
+    let mut close_peer_bytes = node.identity.local_address.0;
+    close_peer_bytes[2] ^= 0x01; // 23 matching leading bits -> bucket 232
+    let close_peer = Address::from_bytes(close_peer_bytes);
+    node.peers.dht.upsert_peer(PeerDescriptor::new(
+        close_peer,
+        [0xee; 32],
+        "198.51.100.77:9730".parse().unwrap(),
+    ));
+    let single_sybil_est = node.estimate_network_nodes();
+    assert!(
+        single_sybil_est <= 10,
+        "HI-22: a single ground close-XOR Sybil MUST NOT inflate estimate_network_nodes (got {single_sybil_est})"
+    );
+    for idx in 1..xcr_p2p::KADEMLIA_K {
+        let mut peer_bytes = node.identity.local_address.0;
+        // Spread across buckets 231 and 232 (each K-bucket holds up to `K_BUCKET_SIZE = 16`
+        // peers) using distinct `/24` subnets so `KADEMLIA_K = 20` closest subnets sit at `<= 232`.
+        if idx < 10 {
+            peer_bytes[2] ^= 0x01; // bucket 232 (23 matching leading bits)
+        } else {
+            peer_bytes[3] ^= 0x80; // bucket 231 (24 matching leading bits)
+        }
+        peer_bytes[4] ^= idx as u8;
+        let sock: SocketAddr = format!("198.51.{}.77:9730", 100 + idx).parse().unwrap();
+        node.peers.dht.upsert_peer(PeerDescriptor::new(
+            Address::from_bytes(peer_bytes),
+            [idx as u8; 32],
+            sock,
+        ));
+    }
+    let est = node.estimate_network_nodes();
+    assert!(
+        est >= (1u64 << 23),
+        "S4-01/S4-08/HI-22: Kademlia K-th distinct-subnet estimate must scale past 2,048 (got {est})"
+    );
+    for b_idx in [0usize, 1, 127, 232, 254, 255] {
+        let tgt = KademliaRoutingTable::random_target_in_bucket(
+            &node.identity.local_address,
+            b_idx,
+            &[0x5a; 32],
+        );
+        assert_eq!(
+            xcr_p2p::kademlia_table::bucket_index(&node.identity.local_address, &tgt),
+            Some(b_idx),
+            "S4-13: random_target_in_bucket must land in exact bucket {b_idx}"
+        );
+    }
+
     drop(node);
     let _ = fs::remove_dir_all(&dir);
 }

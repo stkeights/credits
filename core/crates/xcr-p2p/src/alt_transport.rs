@@ -1770,4 +1770,56 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn dtn_bundle_spool_round_trips_32kib_slh_dsa_sized_payload() {
+        const {
+            assert!(
+                DTN_MTU >= 32 * 1024 + 256,
+                "DTN_MTU must accommodate ~32 KiB SLH-DSA-256s DTN vouchers/locators"
+            );
+        }
+        assert_eq!(MAX_DTN_BUNDLE_BYTES, DTN_MTU + 512);
+
+        let base = scratch_dir("dtn_spool_32kib");
+        let loc_earth = TransportLocator::DelayTolerantBundle {
+            endpoint_id: "dtn://earth.xcr/slh-gateway".to_owned(),
+            one_way_light_secs: 1,
+        };
+        let loc_mars = TransportLocator::DelayTolerantBundle {
+            endpoint_id: "dtn://mars.xcr/slh-gateway".to_owned(),
+            one_way_light_secs: 740,
+        };
+
+        let mut earth =
+            DtnBundleSpoolDriver::open(loc_earth.clone(), base.join("earth"), KEY).unwrap();
+        let mut mars =
+            DtnBundleSpoolDriver::open(loc_mars.clone(), base.join("mars"), KEY).unwrap();
+
+        let payload: Vec<u8> = (0usize..(32 * 1024))
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 5)) & 0xff) as u8)
+            .collect();
+        let env = AltLinkEnvelope::seal_payload(&loc_earth, &KEY, &payload)
+            .expect("32 KiB SLH-DSA-sized payload must fit in AltLinkEnvelope");
+        assert!(env.len() <= DTN_MTU);
+
+        let now = 1_800_000_000u64;
+        let bundle_id = earth
+            .send_to_with_timestamps(&loc_mars, &env, now, 3_600)
+            .expect("32 KiB DTN bundle must encode and spool cleanly");
+        let bundle_file = format!("{}.xdtn", hex_encode_32(bundle_id.as_bytes()));
+        fs::copy(
+            earth.outbox_dir().join(&bundle_file),
+            mars.inbox_dir().join(&bundle_file),
+        )
+        .unwrap();
+
+        let rx = mars.poll_recv_at(now + 740).unwrap();
+        assert_eq!(rx.len(), 1);
+        let opened = AltLinkEnvelope::open_for_kind(&rx[0].1, &KEY, &loc_mars)
+            .expect("received 32 KiB AltLinkEnvelope MAC must verify");
+        assert_eq!(opened.payload, payload);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

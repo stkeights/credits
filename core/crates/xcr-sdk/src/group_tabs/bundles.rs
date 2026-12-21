@@ -101,6 +101,38 @@ impl SettlementBundle {
         })
     }
 
+    /// Signs the Bundle with an explicit canonical `account` and active keypair `kp` (supporting
+    /// rotated `SLH-DSA-256s` `0x07`, `HybridMlDsa87`, `SlhDsa`, and Genesis `Hybrid65` accounts).
+    /// Refused if `account` is not `self.payer` or `self.transfers` is empty / exceeds
+    /// [`MAX_BUNDLE_STEPS`].
+    pub fn sign_with_keypair(
+        &self,
+        chain: &ChainDomain,
+        account: Address,
+        kp: &mut xcr_crypto::Keypair,
+        fee: Amount,
+        salt: [u8; 16],
+    ) -> Result<SignedBundle, TabError> {
+        if account != self.payer {
+            return Err(TabError::NotThePayer);
+        }
+        let ops = self.ops();
+        if ops.is_empty() || ops.len() > MAX_BUNDLE_STEPS {
+            return Err(TabError::BadTransfer);
+        }
+        let max_xcr_debit = self.max_xcr_debit(fee)?;
+        let ops_bytes = encode_bundle_ops(&ops);
+        let batch_id = bundle_digest(chain, &account, &ops_bytes, max_xcr_debit, fee, &salt);
+        let signature_bytes = sign_self_contained(kp, batch_id.as_bytes());
+        Ok((
+            account,
+            kp.public_key(),
+            ops_bytes,
+            batch_id,
+            signature_bytes,
+        ))
+    }
+
     /// Signs the Bundle with the payer's wallet. Refused if `seed` is another member's.
     pub fn sign(
         &self,
@@ -109,12 +141,9 @@ impl SettlementBundle {
         fee: Amount,
         salt: [u8; 16],
     ) -> Result<SignedBundle, TabError> {
-        if account_keypair(seed).address() != self.payer {
-            return Err(TabError::NotThePayer);
-        }
-        let max_xcr_debit = self.max_xcr_debit(fee)?;
-        sign_bundle(chain, seed, &self.ops(), max_xcr_debit, fee, salt)
-            .map_err(|_| TabError::BadTransfer)
+        let mut kp = account_keypair(seed);
+        let addr = kp.address();
+        self.sign_with_keypair(chain, addr, &mut kp, fee, salt)
     }
 }
 

@@ -52,6 +52,10 @@ use super::*;
 const MAX_PENALIZED_CHUNK_PEERS: usize = 512;
 /// Maximum peer `SwarmBitfieldWire` entries tracked per active download (`512 * 256 B = 128 KiB`).
 const MAX_TRACKED_PEER_BITFIELDS: usize = 512;
+/// Hard cap on tracked peers inside `PendingSeederBitfield::advertised_peers` and
+/// `ActiveSwarmDownload::bitfield_advertised_peers` (`MD-13`), preventing unbounded growth under
+/// continuous peer churn.
+pub const MAX_PENDING_SEEDER_ADVERTISED_PEERS: usize = 4_096;
 /// Maximum `SwarmBitfield` messages emitted per `poll_swarm_requests` pass to avoid bursty ticks.
 const MAX_BITFIELD_BROADCAST_PEERS_PER_POLL: usize = 16;
 /// Refresh our advertised `SwarmBitfield` after receiving this many new chunks (or every 2s).
@@ -64,8 +68,14 @@ const MAX_PEER_BACKOFF_SECS: u64 = 60;
 /// Strikes added immediately when a peer delivers a chunk failing Merkle verification.
 const CORRUPT_CHUNK_STRIKES: u32 = 3;
 
-/// Wave-0 canary origin-seeder slot ceiling out of `10_000` (`0.01%` of nodes, `[S3-08]`).
+/// Wave-0 canary origin-seeder slot ceiling out of `10_000` (`0.01%` of nodes when
+/// `estimated_network_nodes == 0`, `[S3-08]`).
 pub const HTTPS_WAVE_CANARY_SLOT_LIMIT: u32 = 1;
+/// Target total global Wave-0 HTTPS origin seeders across any network size (`S4-08`):
+/// `P_wave0 = min(0.01, TARGET_ORIGIN_SEEDERS / max(1, N_est))`, keeping Wave-0 origin hits
+/// around `~64` nodes total even at `1,000,000,000` nodes (eliminating `1.7–15.2 Tbps` origin
+/// thundering herds).
+pub const TARGET_ORIGIN_SEEDERS: u64 = 64;
 /// Minimum zero-progress stall window for Wave-0 (`0.01%`) canary origin seeders (`15s`, strictly
 /// `> 10s` so 0% of nodes ever fire HTTPS fallback at `t = 10s`).
 pub const HTTPS_CANARY_STALL_MIN_SECS: u64 = 15;
@@ -85,12 +95,15 @@ const HTTPS_RETRY_JITTER_SECS: u64 = 180;
 const HTTPS_RETRY_BACKOFF_MAX_SECS: u64 = 2_400;
 
 /// Deterministic staggered canary-wave & randomized P2P stall-window policy governing HTTPS
-/// fallback (`[S3-08]`).
+/// fallback (`[S3-08]`, `S4-08`).
 ///
-/// Defeats the 1B-node 32-Exabyte `t = 10s` `curl` thundering herd:
-/// - **Wave 0 (`0.01%` canary origin seeders):** earliest HTTPS fallback after `15s..=45s` stall
-///   when no P2P peer holds chunks, immediately seeding the P2P swarm with `SwarmBitfieldWire`.
-/// - **Waves 1..=6 (`99.99%` of nodes):** deterministic exponential wave delay (`2m..160m`)
+/// Defeats the 1B-node `1.7–15.2 Tbps` HTTPS origin thundering herd:
+/// - **Wave 0 (scale-capped origin seeders):** when `estimated_network_nodes > 0`, probability is
+///   `P_wave0 = min(0.01, TARGET_ORIGIN_SEEDERS / max(1, N_est))` (`~64` total nodes globally even
+///   at `N_est = 1,000,000,000`!); when `estimated_network_nodes == 0`, defaults conservatively to
+///   `0.01%` (`1 / 10_000`). Earliest HTTPS fallback runs after `15s..=45s` stall when no P2P
+///   peer holds chunks, immediately seeding the P2P swarm with `SwarmBitfieldWire`.
+/// - **Waves 1..=6 (`>= 99%` of nodes):** deterministic exponential wave delay (`2m..160m`)
 ///   derived from `H(node_id || build_number || release_digest)` PLUS a randomized zero-progress
 ///   P2P stall window (`120s..=900s`).
 /// - **Swarm-first suppression:** HTTPS fallback is strictly suppressed whenever ANY healthy P2P
@@ -99,7 +112,7 @@ const HTTPS_RETRY_BACKOFF_MAX_SECS: u64 = 2_400;
 pub struct HttpsFallbackSchedule {
     /// Deterministic wave slot in `0..10_000` derived from `H(node_id || build || release_digest)`.
     pub wave_slot: u32,
-    /// Staggered rollout tier (`0` = `0.01%` canary origin seeder, `1..=6` = exponential P2P waves).
+    /// Staggered rollout tier (`0` = scale-capped origin seeder, `1..=6` = exponential P2P waves).
     pub wave_tier: u8,
     /// Minimum elapsed time since download start before this node's HTTPS wave opens.
     pub wave_delay: Duration,
@@ -109,9 +122,24 @@ pub struct HttpsFallbackSchedule {
 
 impl HttpsFallbackSchedule {
     /// Computes this node's deterministic HTTPS fallback wave & stall window from
-    /// `H(node_id || build_number || release_digest)` (`[S3-08]`).
+    /// `H(node_id || build_number || release_digest)` using the default conservative Wave-0 rate
+    /// (`estimated_network_nodes = 0`, `[S3-08]`).
     #[must_use]
     pub fn for_node(node_id: &Address, build_number: u64, release_digest: &Hash32) -> Self {
+        Self::for_node_at_scale(node_id, build_number, release_digest, 0)
+    }
+
+    /// Computes this node's scale-aware deterministic HTTPS fallback wave & stall window
+    /// (`S4-08`): when `estimated_network_nodes > 0`, scales Wave-0 probability to
+    /// `min(0.01, TARGET_ORIGIN_SEEDERS / max(1, N_est))` so at most `~64` origin seeders hit
+    /// HTTPS globally even at `1,000,000,000` nodes!
+    #[must_use]
+    pub fn for_node_at_scale(
+        node_id: &Address,
+        build_number: u64,
+        release_digest: &Hash32,
+        estimated_network_nodes: u64,
+    ) -> Self {
         let digest = xcr_crypto::domain_hash(
             "XCR.SWARM.HTTPS_WAVE.V1",
             &[
@@ -121,11 +149,22 @@ impl HttpsFallbackSchedule {
             ],
         );
         let wave_slot = u32::from_le_bytes(digest.0[0..4].try_into().expect("4 bytes")) % 10_000;
+        let wave_u64 = u64::from_le_bytes(digest.0[0..8].try_into().expect("8 bytes"));
         let jitter_a = u64::from_le_bytes(digest.0[8..16].try_into().expect("8 bytes"));
         let jitter_b = u64::from_le_bytes(digest.0[16..24].try_into().expect("8 bytes"));
 
-        let (wave_tier, wave_delay_secs, stall_secs) = if wave_slot < HTTPS_WAVE_CANARY_SLOT_LIMIT {
-            // Wave 0 (`0.01%`): canary origin seeders fetch first (after 15s..=45s) and seed P2P.
+        let is_wave0 = if estimated_network_nodes == 0 {
+            wave_slot < HTTPS_WAVE_CANARY_SLOT_LIMIT
+        } else {
+            let n_est = u128::from(estimated_network_nodes.max(1));
+            let within_one_percent = u128::from(wave_u64).saturating_mul(100) < (1u128 << 64);
+            let within_target_seeders = u128::from(wave_u64).saturating_mul(n_est)
+                < u128::from(TARGET_ORIGIN_SEEDERS).saturating_mul(1u128 << 64);
+            within_one_percent && within_target_seeders
+        };
+
+        let (wave_tier, wave_delay_secs, stall_secs) = if is_wave0 {
+            // Wave 0 (scale-capped ~64 global origin seeders): fetch first (after 15s..=45s) and seed P2P.
             let canary_span = HTTPS_CANARY_STALL_MAX_SECS - HTTPS_CANARY_STALL_MIN_SECS + 1;
             (
                 0u8,
@@ -566,7 +605,7 @@ impl NodeSwarmUpdater {
     }
 
     /// Non-blocking poll for completion of a background pre-flight verification job started by
-    /// [`Self::finalize_assembled_binary`]. Also invoked automatically by
+    /// `finalize_assembled_binary`. Also invoked automatically by
     /// [`Self::poll_swarm_requests`] and [`Self::drive_safeguards`].
     ///
     /// Re-verifies the staged temp file's SHA-256 right before moving it to `final_path`
@@ -583,7 +622,11 @@ impl NodeSwarmUpdater {
                 let b = pending.build_number;
                 self.pending_preflight = None;
                 let why = "pre-flight verification worker thread stopped unexpectedly".to_owned();
-                self.refuse_build(b, &why);
+                if let Err(io_err) = self.refuse_build(b, &why) {
+                    return Some(Err(format!(
+                        "build {b} rejected by pre-flight --self-check: {why} (and failed persisting rejection: {io_err})"
+                    )));
+                }
                 return Some(Err(format!(
                     "build {b} rejected by pre-flight --self-check: {why}"
                 )));
@@ -608,7 +651,10 @@ impl NodeSwarmUpdater {
         None
     }
 
-    fn finish_preflight_job(&mut self, job: PreflightJobResult) -> Result<String, String> {
+    pub(super) fn finish_preflight_job(
+        &mut self,
+        job: PreflightJobResult,
+    ) -> Result<String, String> {
         let PreflightJobResult {
             build_number,
             target,
@@ -634,7 +680,11 @@ impl NodeSwarmUpdater {
                 {
                     let _ = fs::remove_file(&tmp_path);
                     let why = format!("staged binary changed during pre-flight: {e}");
-                    self.refuse_build(build_number, &why);
+                    if let Err(io_err) = self.refuse_build(build_number, &why) {
+                        return Err(format!(
+                            "build {build_number} rejected by pre-flight --self-check: {why} (and failed persisting rejection: {io_err})"
+                        ));
+                    }
                     return Err(format!(
                         "build {build_number} rejected by pre-flight --self-check: {why}"
                     ));
@@ -643,6 +693,12 @@ impl NodeSwarmUpdater {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(e.to_string());
                 }
+                if let Err(e) = self.record_first_new_rule_epoch(build_number, first_new_rule) {
+                    let _ = fs::remove_file(&final_path);
+                    return Err(format!(
+                        "failed persisting first_new_rule_epoch for build {build_number}: {e}"
+                    ));
+                }
                 if let Err(e) = self.record_preflight_evidence(
                     build_number,
                     self_check_stdout,
@@ -650,12 +706,12 @@ impl NodeSwarmUpdater {
                     own_constitution_report_lines,
                     constitution_report_lines,
                 ) {
+                    self.safeguards.first_new_rule.remove(&build_number);
                     let _ = fs::remove_file(&final_path);
                     return Err(format!(
                         "failed persisting pre-flight verification evidence for build {build_number}: {e}"
                     ));
                 }
-                self.record_first_new_rule_epoch(build_number, first_new_rule);
                 if !self
                     .verified_assemblers
                     .contains_key(&(build_number, target))
@@ -669,6 +725,7 @@ impl NodeSwarmUpdater {
                 {
                     self.verified_assemblers.insert((build_number, target), asm);
                 }
+                let total_chunks = tree.total_chunks();
                 self.staged_verified_exes.insert(build_number, final_path);
                 self.seeded_binaries.insert(
                     (build_number, target),
@@ -678,6 +735,7 @@ impl NodeSwarmUpdater {
                     },
                 );
                 self.enforce_cached_build_cap();
+                self.enqueue_completed_seeder_bitfield(build_number, target, total_chunks);
                 Ok(format!(
                     "verified & staged xcr-console build {build_number} ({}) for P2P swarm seeding",
                     target.as_str()
@@ -686,7 +744,11 @@ impl NodeSwarmUpdater {
             Err(why) => {
                 let _ = fs::remove_file(&tmp_path);
                 let _ = fs::remove_file(&final_path);
-                self.refuse_build(build_number, &why);
+                if let Err(io_err) = self.refuse_build(build_number, &why) {
+                    return Err(format!(
+                        "build {build_number} rejected by pre-flight --self-check: {why} (and failed persisting rejection: {io_err})"
+                    ));
+                }
                 Err(format!(
                     "build {build_number} rejected by pre-flight --self-check: {why}"
                 ))
@@ -845,6 +907,7 @@ impl NodeSwarmUpdater {
         {
             self.verified_assemblers.insert((build_number, target), asm);
         }
+        let total_chunks = tree.total_chunks();
         self.seeded_binaries.insert(
             (build_number, target),
             SeededArtifact {
@@ -853,6 +916,7 @@ impl NodeSwarmUpdater {
             },
         );
         self.enforce_cached_build_cap();
+        self.enqueue_completed_seeder_bitfield(build_number, target, total_chunks);
         if self
             .active_download
             .as_ref()
@@ -864,6 +928,115 @@ impl NodeSwarmUpdater {
             "verified & staged xcr-console build {build_number} ({}) for P2P swarm seeding",
             target.as_str()
         ))
+    }
+
+    /// Enqueues a 100%-complete [`SwarmBitfieldWire`] broadcast for `(build_number, target)` so
+    /// every connected peer learns we are now a complete seeder (`S4-08`).
+    fn enqueue_completed_seeder_bitfield(
+        &mut self,
+        build_number: u64,
+        target: PlatformTarget,
+        total_chunks: u32,
+    ) {
+        if self.refuses_releases {
+            return;
+        }
+        let Some(bitfield) =
+            build_swarm_bitfield(build_number, target, total_chunks, 0..total_chunks)
+        else {
+            return;
+        };
+        self.pending_seeder_bitfields
+            .retain(|p| !(p.build_number == build_number && p.target == target));
+        let max_queued = MAX_CACHED_BUILDS * PlatformTarget::ALL.len();
+        while self.pending_seeder_bitfields.len() >= max_queued {
+            self.pending_seeder_bitfields.remove(0);
+        }
+        self.pending_seeder_bitfields.push(PendingSeederBitfield {
+            build_number,
+            target,
+            bitfield,
+            advertised_peers: BTreeSet::new(),
+            cursor: 0,
+        });
+    }
+
+    /// Evicts per-peer swarm download and bitfield tracking state when `peer` disconnects
+    /// (`MD-13`), preventing unbounded `advertised_peers` growth under peer churn.
+    pub fn on_peer_disconnected(&mut self, peer: SocketAddr) {
+        for pending in &mut self.pending_seeder_bitfields {
+            pending.advertised_peers.remove(&peer);
+        }
+        if let Some(dl) = self.active_download.as_mut() {
+            dl.bitfield_advertised_peers.remove(&peer);
+            dl.peer_bitfields.remove(&peer);
+            dl.peer_missing_chunks.remove(&peer);
+            dl.in_flight.retain(|_, (p, _)| *p != peer);
+        }
+    }
+
+    /// Emits queued complete-seeder `SwarmBitfield` broadcasts across `connected_peers` using a
+    /// rotating round-robin cursor (up to `MAX_BITFIELD_BROADCAST_PEERS_PER_POLL` per call) until
+    /// ALL connected peers have received the complete bitfield (`S4-08`, `MD-13`).
+    ///
+    /// Prunes disconnected peers on every pass and caps `advertised_peers` strictly at
+    /// [`MAX_PENDING_SEEDER_ADVERTISED_PEERS`] so peer churn can never grow RAM unboundedly.
+    fn drain_pending_seeder_bitfields(
+        &mut self,
+        connected_peers: &[(SocketAddr, u64)],
+        out: &mut Vec<(SocketAddr, P2pMessage)>,
+    ) {
+        if self.pending_seeder_bitfields.is_empty() || connected_peers.is_empty() {
+            return;
+        }
+        let connected_set: BTreeSet<SocketAddr> = connected_peers.iter().map(|&(p, _)| p).collect();
+        let peer_count = connected_peers.len();
+        let mut idx = 0usize;
+        while idx < self.pending_seeder_bitfields.len() {
+            let pending = &mut self.pending_seeder_bitfields[idx];
+            pending
+                .advertised_peers
+                .retain(|p| connected_set.contains(p));
+            let start = pending.cursor % peer_count;
+            let mut sent = 0usize;
+            let mut advanced = 0usize;
+            for offset in 0..peer_count {
+                if sent >= MAX_BITFIELD_BROADCAST_PEERS_PER_POLL {
+                    break;
+                }
+                let (peer, _) = connected_peers[(start + offset) % peer_count];
+                advanced = offset + 1;
+                if pending.advertised_peers.contains(&peer) {
+                    continue;
+                }
+                if pending.advertised_peers.len() >= MAX_PENDING_SEEDER_ADVERTISED_PEERS
+                    && let Some(evict) = pending.advertised_peers.iter().next().copied()
+                {
+                    pending.advertised_peers.remove(&evict);
+                }
+                if pending.advertised_peers.insert(peer) {
+                    out.push((
+                        peer,
+                        P2pMessage::SwarmBitfield {
+                            bitfield: pending.bitfield.clone(),
+                        },
+                    ));
+                    sent += 1;
+                }
+            }
+            if sent > 0 {
+                pending.cursor = (start + advanced) % peer_count;
+            }
+            let all_notified = connected_peers
+                .iter()
+                .all(|(p, _)| pending.advertised_peers.contains(p))
+                || pending.advertised_peers.len() >= MAX_PENDING_SEEDER_ADVERTISED_PEERS;
+            if all_notified {
+                self.pending_seeder_bitfields.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
     }
 
     /// Builds a canonical [`SwarmBitfieldWire`] advertising every verified `32 KiB` chunk this
@@ -1127,7 +1300,7 @@ impl NodeSwarmUpdater {
         self.poll_swarm_requests_at(connected_peers, Instant::now())
     }
 
-    /// Deterministic-clock implementation of [`Self::poll_swarm_requests`] (`[S3-08]`).
+    /// Deterministic-clock implementation of [`Self::poll_swarm_requests`] (`[S3-08]`, `S4-08`).
     pub fn poll_swarm_requests_at(
         &mut self,
         connected_peers: &[(SocketAddr, u64)],
@@ -1135,8 +1308,11 @@ impl NodeSwarmUpdater {
     ) -> Vec<(SocketAddr, P2pMessage)> {
         let _ = self.poll_pending_preflight();
 
+        let mut out = Vec::new();
+        self.drain_pending_seeder_bitfields(connected_peers, &mut out);
+
         let Some(dl) = self.active_download.as_mut() else {
-            return Vec::new();
+            return out;
         };
 
         // Penalize peers whose chunk requests timed out so we rotate away from stalled peers.
@@ -1167,7 +1343,8 @@ impl NodeSwarmUpdater {
                 }
             }
             if succeeded {
-                return Vec::new();
+                self.drain_pending_seeder_bitfields(connected_peers, &mut out);
+                return out;
             }
             if let Some(dl) = self.active_download.as_mut() {
                 dl.https_failures = dl.https_failures.saturating_add(1);
@@ -1185,7 +1362,7 @@ impl NodeSwarmUpdater {
         }
 
         let Some(dl) = self.active_download.as_mut() else {
-            return Vec::new();
+            return out;
         };
         let is_healthy = |penalties: &BTreeMap<SocketAddr, (u32, Instant)>, addr: &SocketAddr| {
             penalties.get(addr).is_none_or(|(_, until)| now >= *until)
@@ -1247,17 +1424,18 @@ impl NodeSwarmUpdater {
         }
 
         let Some(dl) = self.active_download.as_mut() else {
-            return Vec::new();
+            return out;
         };
         if connected_peers.is_empty() {
-            return Vec::new();
+            return out;
         }
 
-        let mut out = Vec::new();
-
-        // Advertise our verified chunks via compact `SwarmBitfieldWire` to healthy connected peers
-        // so neighbors immediately learn what pieces we can seed (`[S3-08]`).
-        if !dl.relay_chunks.is_empty() && !healthy_peers.is_empty() {
+        // Advertise our verified chunks via compact `SwarmBitfieldWire` to connected peers
+        // (skipping only actively penalized corrupt-chunk peers, never starving honest leechers
+        // that timed out on uploads) using a rotating round-robin cursor
+        // (`bitfield_broadcast_cursor`, `S4-08`) so ALL 2,048 peers learn our chunks instead of
+        // resetting to index 0 and spamming peers #1..#16 forever.
+        if !dl.relay_chunks.is_empty() && !connected_peers.is_empty() {
             if dl.chunks_since_last_bitfield_broadcast >= BITFIELD_REBROADCAST_MIN_CHUNKS
                 || (dl.chunks_since_last_bitfield_broadcast > 0
                     && now.saturating_duration_since(dl.last_bitfield_broadcast_at)
@@ -1273,10 +1451,36 @@ impl NodeSwarmUpdater {
                 dl.assembler.total_chunks(),
                 dl.relay_chunks.keys().copied(),
             ) {
+                let connected_set: BTreeSet<SocketAddr> =
+                    connected_peers.iter().map(|&(p, _)| p).collect();
+                dl.bitfield_advertised_peers
+                    .retain(|p| connected_set.contains(p));
+                let peer_count = connected_peers.len();
+                let start = dl.bitfield_broadcast_cursor % peer_count;
                 let mut sent = 0usize;
-                for &(peer, _) in &healthy_peers {
+                let mut advanced = 0usize;
+                for offset in 0..peer_count {
                     if sent >= MAX_BITFIELD_BROADCAST_PEERS_PER_POLL {
                         break;
+                    }
+                    let (peer, _) = connected_peers[(start + offset) % peer_count];
+                    advanced = offset + 1;
+                    let is_corrupt_peer =
+                        dl.peer_penalties
+                            .get(&peer)
+                            .is_some_and(|&(strikes, until)| {
+                                strikes >= CORRUPT_CHUNK_STRIKES && now < until
+                            });
+                    if is_corrupt_peer {
+                        continue;
+                    }
+                    if dl.bitfield_advertised_peers.contains(&peer) {
+                        continue;
+                    }
+                    if dl.bitfield_advertised_peers.len() >= MAX_PENDING_SEEDER_ADVERTISED_PEERS
+                        && let Some(evict) = dl.bitfield_advertised_peers.iter().next().copied()
+                    {
+                        dl.bitfield_advertised_peers.remove(&evict);
                     }
                     if dl.bitfield_advertised_peers.insert(peer) {
                         out.push((
@@ -1287,6 +1491,9 @@ impl NodeSwarmUpdater {
                         ));
                         sent += 1;
                     }
+                }
+                if advanced > 0 {
+                    dl.bitfield_broadcast_cursor = (start + advanced) % peer_count;
                 }
             }
         }

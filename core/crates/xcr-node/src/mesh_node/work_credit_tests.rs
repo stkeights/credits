@@ -1,3 +1,37 @@
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
 //! Proves CLAIM-SAFE-06 and CLAIM-SAFE-24.
 //!
 //! End-to-end node wiring for the sealed work-per-credit EMA rate (`WorkPerCreditEma`):
@@ -16,7 +50,6 @@ use xcr_p2p::{ChannelTag, WireFrame};
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("xcr_work_credit_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
     dir
 }
 
@@ -227,8 +260,8 @@ fn work_per_credit_ema_updates_on_real_seals_persists_and_bounds_volatility() {
         rpc_round_trip(&mut node, &NodeRpcRequest::GetWorkCreditRate),
         NodeRpcResponse::WorkCreditRate {
             epoch: EpochId(1),
-            work_per_credit_micros_ema: ema_0,
-            last_verified_work: work_0,
+            work_per_credit_micros_ema: u64::try_from(ema_0).unwrap(),
+            last_verified_work: u64::try_from(work_0).unwrap(),
             last_distributed_bits: dist_0,
         }
     );
@@ -303,8 +336,9 @@ fn work_per_credit_ema_updates_on_real_seals_persists_and_bounds_volatility() {
             rpc_round_trip(&mut node, &NodeRpcRequest::GetWorkCreditRate),
             NodeRpcResponse::WorkCreditRate {
                 epoch: node.consensus.active_epoch,
-                work_per_credit_micros_ema: next_ema,
-                last_verified_work: node.durability.ledger.last_epoch_verified_work,
+                work_per_credit_micros_ema: u64::try_from(next_ema).unwrap(),
+                last_verified_work: u64::try_from(node.durability.ledger.last_epoch_verified_work)
+                    .unwrap(),
                 last_distributed_bits: node.durability.ledger.last_epoch_distributed_bits,
             }
         );

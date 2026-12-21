@@ -127,6 +127,7 @@ mod tests {
             "guardian-authorize",
             "revive-account",
             "stableswap-pool",
+            "pool-liquidity-curve",
             "stableswap",
             "batch-auction",
             "atomic-bundle",
@@ -136,6 +137,8 @@ mod tests {
             "multisig-escape",
             "fee-market-4d",
             "legacy-revive",
+            "register-extension-rollup",
+            "submit-extension-batch-da",
         ] {
             assert!(
                 main_command(&vec_args(&[routed, "--definitely-unknown-flag"])).is_some(),

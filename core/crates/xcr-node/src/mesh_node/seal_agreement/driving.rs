@@ -183,25 +183,29 @@ impl NodeState {
             }
         }
 
-        // A decided seal held back for the contract operations it lists, or for payments of
-        // the Accounts it reserves.
-        let decided_held = self.consensus.seal.round.as_ref().is_some_and(|round| {
-            round
-                .certificate
-                .as_ref()
-                .is_some_and(|certificate| round.bodies.contains_key(&certificate.seal_id))
-        });
-        if decided_held
-            && let Some(certificate) = self
-                .consensus
-                .seal
-                .round
-                .as_mut()
-                .and_then(|round| round.certificate.take())
-        {
-            self.on_seal_decided(certificate, None)?;
-            if self.consensus.seal.round.is_none() {
-                return Ok(());
+        if self.consensus.seal.state_diverged.is_some() {
+            self.drive_divergence_sync();
+        } else {
+            // A decided seal held back for the contract operations it lists, or for payments of
+            // the Accounts it reserves.
+            let decided_held = self.consensus.seal.round.as_ref().is_some_and(|round| {
+                round
+                    .certificate
+                    .as_ref()
+                    .is_some_and(|certificate| round.bodies.contains_key(&certificate.seal_id))
+            });
+            if decided_held
+                && let Some(certificate) = self
+                    .consensus
+                    .seal
+                    .round
+                    .as_mut()
+                    .and_then(|round| round.certificate.take())
+            {
+                self.on_seal_decided(certificate, None)?;
+                if self.consensus.seal.round.is_none() {
+                    return Ok(());
+                }
             }
         }
 
@@ -351,6 +355,207 @@ impl NodeState {
     }
 }
 
+/// RAII transactional guard (`DM-B2`, `EX-05`, `HI-23`, `HI-29`) wrapping `apply_seal`'s
+/// `flush_pending_group_commit() -> promote_cold_accounts_for_seal_sweeps() -> begin_group() ->
+/// run_seal_apply_order() -> seal_chain.append() -> commit_group() -> flush PendingSealSidecars`
+/// sequence.
+///
+/// Any early `?` return or unwind before [`Self::commit`] completes automatically rolls back the
+/// open WAL group, truncates any appended seal link, restores the `O(touched)` [`StealthSealUndoLog`]
+/// and [`ConsensusSealRollback`], and clears `pending_seal_sidecars` so sidecars NEVER leak and
+/// RAM stays 100% consistent with `credit.wal`.
+struct SealCommitTx<'a> {
+    node: &'a mut NodeState,
+    seal_epoch: EpochId,
+    rollback: Option<consensus_coordinator::ConsensusSealRollback>,
+    wal_group_open: bool,
+    seal_appended: bool,
+}
+
+impl<'a> SealCommitTx<'a> {
+    fn begin(
+        node: &'a mut NodeState,
+        seal_epoch: EpochId,
+        reserves: &SealReserves,
+        shares: &[(ComputeShare, PublicKey, PublicKey)],
+        relay_ctx: Option<&xcr_epoch_kernel::seal::RelaySealContext>,
+    ) -> io::Result<Self> {
+        // Flush any buffered fast-pay group-commit WAL records before opening the seal group so
+        // pre-seal fast-pay finality and seal settlement stay strictly ordered (`[S3-05]`).
+        let _ = node.durability.ledger.flush_pending_group_commit()?;
+        // [EX-05] / [RB2-E1]: Promote ALL cold-evicted accounts touched by seal sweeps, miner /
+        // relay rewards, and deterministic epoch dormancy archival BEFORE opening the atomic seal
+        // WAL commit group so `EpochSealCommitPlan::commit_into` matches full-RAM nodes bit-for-bit!
+        let reserved = xcr_epoch_kernel::seal_apply_plan::reserved_accounts_from_reserves(reserves);
+        let reward_and_relay_addrs = consensus_coordinator::collect_seal_reward_and_relay_addrs(
+            &node.durability.ledger,
+            shares,
+            relay_ctx,
+        );
+        let next_epoch = EpochId(seal_epoch.0.saturating_add(1));
+        let sealing_rules = *node.config.rules.rules_at(seal_epoch);
+        let mut archival_excluded = reserved.clone();
+        archival_excluded.extend(reward_and_relay_addrs.iter().copied());
+        if let Some(comm) = &node.consensus.committee {
+            for member in comm.members() {
+                archival_excluded.insert(member.address);
+            }
+        }
+        let _ = xcr_ledger_executor::hygiene::promote_cold_accounts_for_seal_execution(
+            &mut node.durability.ledger,
+            &reserved,
+            &reward_and_relay_addrs,
+            next_epoch,
+            &sealing_rules.state_hygiene,
+            &archival_excluded,
+        )?;
+        node.settlement.pending_seal_sidecars.clear();
+        let rollback = node.consensus.snapshot_seal_rollback(
+            &node.config.rules,
+            node.settlement.unsettled_fee_bits,
+            &node.settlement.commit_reveal_pool,
+        );
+        node.durability.ledger.begin_group();
+        Ok(Self {
+            node,
+            seal_epoch,
+            rollback: Some(rollback),
+            wal_group_open: true,
+            seal_appended: false,
+        })
+    }
+
+    #[inline]
+    fn node_mut(&mut self) -> &mut NodeState {
+        self.node
+    }
+
+    fn append_seal_link(&mut self, link: SealLink) -> io::Result<()> {
+        // [CRIT-3]: Persist the certified seal link BEFORE committing the ledger WAL group so a
+        // crash between the two NEVER leaves `credit.wal` ahead of `seal_chain` with `committee =
+        // None`. If `seal_chain.append` or `commit_group()` fails, `Drop` rolls back cleanly.
+        self.node
+            .durability
+            .seal_chain
+            .append(link, &self.node.consensus.validator_bundles)?;
+        self.seal_appended = true;
+        Ok(())
+    }
+
+    fn commit(
+        mut self,
+        time_unix: u64,
+        shares: &[(ComputeShare, PublicKey, PublicKey)],
+        applied_delta: Option<&seal_apply::AppliedSealRuntimeDelta>,
+    ) -> io::Result<()> {
+        self.node.durability.ledger.commit_group()?;
+        // Disarm rollback immediately once both `seal_chain.append` and `ledger.commit_group`
+        // are durable.
+        self.wal_group_open = false;
+        self.seal_appended = false;
+        self.rollback = None;
+
+        // [RB3-MED-03]: Flush deferred disk & RAM sidecar mutations ONLY AFTER `seal_chain.append`
+        // AND `ledger.commit_group()` have both succeeded!
+        save_last_seal_shares(
+            &self.node.config.cfg.data_dir,
+            self.seal_epoch,
+            time_unix,
+            shares,
+        );
+        let sidecars = std::mem::take(&mut self.node.settlement.pending_seal_sidecars);
+        for (rec_epoch, id, encoded, is_ctx, receipt) in sidecars.contract_receipts {
+            self.node.settlement.contract_ops.forget_with_kind(&id);
+            self.node.peers.private_relay.cancel(&id);
+            self.node
+                .settlement
+                .contract_ops
+                .record_with_kind(rec_epoch, id, encoded, is_ctx, receipt);
+        }
+        for (id, state, outcome_epoch) in sidecars.pool_outcomes {
+            self.node
+                .settlement
+                .pool_book
+                .note_status_now(id, state, outcome_epoch);
+        }
+        let mut appended_contract_stealth = false;
+        for (addr, (eph, vt, kem_ct)) in sidecars.stealth_announcements {
+            if let Err(err) = xcr_ledger_executor::append_stealth_announcement_nosync(
+                &self.node.config.cfg.data_dir,
+                &addr,
+                &eph,
+                vt,
+                &kem_ct,
+            ) {
+                eprintln!("[stealth] failed to append sealed stealth announcement: {err}");
+            } else {
+                self.node.durability.stealth_disk_dirty = true;
+                appended_contract_stealth = true;
+            }
+            broadcast_reliable(
+                &mut self.node.peers.endpoint,
+                &mut self.node.peers.sessions,
+                &mut self.node.peers.gossip_outbox,
+                None,
+                &P2pMessage::GossipStealthOutput {
+                    one_time_address: addr,
+                    ephemeral_pub: eph,
+                    view_tag: vt,
+                    kem_ciphertext: kem_ct,
+                },
+            );
+        }
+        if let Some(delta) = applied_delta
+            && !delta.added_stealth_announcements.is_empty()
+        {
+            xcr_ledger_executor::append_stealth_announcements_batch_nosync(
+                &self.node.config.cfg.data_dir,
+                &delta.added_stealth_announcements,
+            )?;
+            xcr_ledger_executor::sync_stealth_announcements_file(&self.node.config.cfg.data_dir)?;
+            appended_contract_stealth = true;
+        }
+        if appended_contract_stealth {
+            // [HI-29]: Propagate `sync_out_of_band_appends` errors cleanly instead of discarding!
+            self.node
+                .durability
+                .stealth_log
+                .sync_out_of_band_appends(self.seal_epoch)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SealCommitTx<'_> {
+    fn drop(&mut self) {
+        let Some(rollback) = self.rollback.take() else {
+            return;
+        };
+        if self.wal_group_open {
+            self.node.durability.ledger.rollback_group();
+        }
+        if self.seal_appended {
+            let _ = self
+                .node
+                .durability
+                .seal_chain
+                .truncate_from_epoch(self.seal_epoch);
+        }
+        let mut sidecars = std::mem::take(&mut self.node.settlement.pending_seal_sidecars);
+        self.node.consensus.restore_seal_rollback(
+            rollback,
+            &mut self.node.config.rules,
+            &mut self.node.settlement.unsettled_fee_bits,
+            &mut sidecars.stealth_undo,
+            &mut self.node.durability.stealth_announcements,
+            &mut self.node.durability.stealth_extra_candidates,
+            &mut self.node.durability.stealth_memos,
+            &mut self.node.durability.stealth_v3_meta,
+            &mut self.node.settlement.commit_reveal_pool,
+        );
+    }
+}
+
 impl NodeState {
     /// Applies a seal and moves this node to the next epoch: runs the contract operations it
     /// lists, in order and at its time, pays out what has fallen due by then, then pays the
@@ -388,9 +593,9 @@ impl NodeState {
             .map(|(sh, _, _)| u128::from(sh.verified_weight))
             .sum::<u128>()
             .max(1);
-        // Capture the sealing committee, proof, interval, and pre-seal witness inputs BEFORE
-        // `apply_verified_seal` replaces `self.consensus.committee` / `last_seal_shares` and
-        // `seal_chain.append` moves `link` (`CLAIM-SAFE-10b`, `RB3-CRIT-05`).
+        // Capture the proof, interval, and pre-seal witness inputs BEFORE `apply_verified_seal`
+        // replaces `self.consensus.committee` / `last_seal_shares` and `seal_chain.append` moves
+        // `link` (`CLAIM-SAFE-10b`, `RB3-CRIT-05`, `CR-13`, `RB1-E1`).
         let link_proof = link.proof.clone();
         let interval_ms = seal_agreement::epoch_interval_ms(self.config.cfg.epoch_interval);
         let relay_ctx = self.build_relay_seal_context(epoch, verified, reserves);
@@ -409,178 +614,57 @@ impl NodeState {
             SealProof::Certified(cert) => cert.round,
             _ => 0,
         };
-        // Flush any buffered fast-pay group-commit WAL records before opening the seal group so
-        // pre-seal fast-pay finality and seal settlement stay strictly ordered (`[S3-05]`).
-        let _ = self.durability.ledger.flush_pending_group_commit()?;
-        // Snapshot mutable runtime fields AND sidecar tables via `ConsensusCoordinator` so any
-        // failure during `run_seal_apply_order`, `seal_chain.append`, or `commit_group` rolls back
-        // both WAL and memory cleanly in one place (`BI-C03`, `RB3-MED-03`, Phase-3 Deep Module 3).
-        self.settlement.pending_seal_sidecars.clear();
-        let rollback = self.consensus.snapshot_seal_rollback(
-            &self.config.rules,
-            self.settlement.unsettled_fee_bits,
-            &self.durability.stealth_announcements,
-            &self.durability.stealth_extra_candidates,
-            &self.durability.stealth_memos,
-            &self.durability.stealth_v3_meta,
-            &self.settlement.commit_reveal_pool,
-        );
 
-        self.durability.ledger.begin_group();
-        // Consensus-critical order lives in xcr-epoch-kernel (`docs/UPGRADES.md` §10).
-        let seal_ctx = xcr_epoch_kernel::SealApplyContext {
-            sealing_epoch: epoch,
-            seal_time_unix: time_unix,
-        };
         let mut applied_delta: Option<seal_apply::AppliedSealRuntimeDelta> = None;
-        let apply_res = xcr_epoch_kernel::run_seal_apply_order(seal_ctx, |step, _ctx| match step {
-            xcr_epoch_kernel::SealApplyStep::ApplyPoolSpends => {
-                self.apply_sealed_pool_spends(epoch, reserves)
-            }
-            xcr_epoch_kernel::SealApplyStep::RunContractOps => {
-                self.run_sealed_contract_ops(epoch, time_unix, ops, reserves)
-            }
-            xcr_epoch_kernel::SealApplyStep::ApplyVerifiedSeal => {
-                let delta = self.consensus.apply_verified_seal(
-                    &mut self.config.rules,
-                    &mut self.durability.ledger,
-                    &mut self.durability.stealth_announcements,
-                    &mut self.settlement.unsettled_fee_bits,
-                    VerifiedSealExecution {
-                        sealing_epoch: epoch,
-                        settled_fees,
-                        seal_time_unix: time_unix,
-                        sealed_shares: shares,
-                        verified,
-                        reserves,
-                        relay_context: relay_ctx.as_ref(),
-                        proof: &link_proof,
-                        epoch_interval_ms: interval_ms,
-                        // [RB3-CRIT-01]: NEVER feed node-local `epoch_fast_pay_count`
-                        // (`finalized_txs.len() - epoch_start_tx_count`) into consensus
-                        // `WalRecord::SetLaneFeeMarket` (`state_merkle_root()`!). Keep `0` for
-                        // fast-pay lane count and `ops.len()` (consensus-committed in seal body).
-                        fast_pay_count: 0,
-                        sealed_ops_count: ops.len(),
-                        data_dir: Some(&self.config.cfg.data_dir),
-                    },
-                )?;
-                applied_delta = Some(delta);
-                Ok(())
-            }
-        });
-        if let Err(e) = apply_res {
-            self.settlement.pending_seal_sidecars.clear();
-            self.durability.ledger.rollback_group();
-            self.consensus.restore_seal_rollback(
-                rollback,
-                &mut self.config.rules,
-                &mut self.settlement.unsettled_fee_bits,
-                &mut self.durability.stealth_announcements,
-                &mut self.durability.stealth_extra_candidates,
-                &mut self.durability.stealth_memos,
-                &mut self.durability.stealth_v3_meta,
-                &mut self.settlement.commit_reveal_pool,
-            );
-            return Err(e);
-        }
-        // [CRIT-3]: Persist the certified seal link BEFORE committing the ledger WAL group so a
-        // crash between the two NEVER leaves `credit.wal` ahead of `seal_chain` with `committee =
-        // None`. If `seal_chain.append` or `commit_group()` fails, roll back cleanly.
-        if let Err(e) = self
-            .durability
-            .seal_chain
-            .append(link, &self.consensus.validator_bundles)
         {
-            self.settlement.pending_seal_sidecars.clear();
-            self.durability.ledger.rollback_group();
-            self.consensus.restore_seal_rollback(
-                rollback,
-                &mut self.config.rules,
-                &mut self.settlement.unsettled_fee_bits,
-                &mut self.durability.stealth_announcements,
-                &mut self.durability.stealth_extra_candidates,
-                &mut self.durability.stealth_memos,
-                &mut self.durability.stealth_v3_meta,
-                &mut self.settlement.commit_reveal_pool,
-            );
-            return Err(e);
-        }
-        if let Err(e) = self.durability.ledger.commit_group() {
-            self.settlement.pending_seal_sidecars.clear();
-            let _ = self.durability.seal_chain.truncate_from_epoch(epoch);
-            self.consensus.restore_seal_rollback(
-                rollback,
-                &mut self.config.rules,
-                &mut self.settlement.unsettled_fee_bits,
-                &mut self.durability.stealth_announcements,
-                &mut self.durability.stealth_extra_candidates,
-                &mut self.durability.stealth_memos,
-                &mut self.durability.stealth_v3_meta,
-                &mut self.settlement.commit_reveal_pool,
-            );
-            return Err(e);
-        }
-        // [RB3-MED-03]: Flush deferred disk & RAM sidecar mutations ONLY AFTER `seal_chain.append`
-        // AND `ledger.commit_group()` have both succeeded!
-        save_last_seal_shares(&self.config.cfg.data_dir, epoch, time_unix, shares);
-        let sidecars = std::mem::take(&mut self.settlement.pending_seal_sidecars);
-        for (rec_epoch, id, encoded, is_ctx, receipt) in sidecars.contract_receipts {
-            self.settlement.contract_ops.forget_with_kind(&id);
-            self.peers.private_relay.cancel(&id);
-            self.settlement
-                .contract_ops
-                .record_with_kind(rec_epoch, id, encoded, is_ctx, receipt);
-        }
-        for (id, state, outcome_epoch) in sidecars.pool_outcomes {
-            self.settlement
-                .pool_book
-                .note_status_now(id, state, outcome_epoch);
-        }
-        let mut appended_contract_stealth = false;
-        for (addr, (eph, vt, kem_ct)) in sidecars.stealth_announcements {
-            if let Err(err) = xcr_ledger_executor::append_stealth_announcement_nosync(
-                &self.config.cfg.data_dir,
-                &addr,
-                &eph,
-                vt,
-                &kem_ct,
-            ) {
-                eprintln!("[stealth] failed to append sealed stealth announcement: {err}");
-            } else {
-                self.durability.stealth_disk_dirty = true;
-                appended_contract_stealth = true;
-            }
-            broadcast_reliable(
-                &mut self.peers.endpoint,
-                &mut self.peers.sessions,
-                &mut self.peers.gossip_outbox,
-                None,
-                &P2pMessage::GossipStealthOutput {
-                    one_time_address: addr,
-                    ephemeral_pub: eph,
-                    view_tag: vt,
-                    kem_ciphertext: kem_ct,
-                },
-            );
-        }
-        if let Some(delta) = applied_delta.as_ref()
-            && !delta.added_stealth_announcements.is_empty()
-        {
-            if let Err(e) = xcr_ledger_executor::append_stealth_announcements_batch_nosync(
-                &self.config.cfg.data_dir,
-                &delta.added_stealth_announcements,
-            )
-            .and_then(|_| {
-                xcr_ledger_executor::sync_stealth_announcements_file(&self.config.cfg.data_dir)
-            }) {
-                eprintln!("[seal] could not persist post-seal legacy stealth announcements: {e}");
-            } else {
-                appended_contract_stealth = true;
-            }
-        }
-        if appended_contract_stealth {
-            let _ = self.durability.stealth_log.sync_out_of_band_appends(epoch);
+            let mut tx = SealCommitTx::begin(self, epoch, reserves, shares, relay_ctx.as_ref())?;
+            // Consensus-critical order lives in xcr-epoch-kernel (`docs/UPGRADES.md` §10).
+            let seal_ctx = xcr_epoch_kernel::SealApplyContext {
+                sealing_epoch: epoch,
+                seal_time_unix: time_unix,
+            };
+            xcr_epoch_kernel::run_seal_apply_order(seal_ctx, |step, _ctx| {
+                let node = tx.node_mut();
+                match step {
+                    xcr_epoch_kernel::SealApplyStep::ApplyPoolSpends => {
+                        node.apply_sealed_pool_spends(epoch, reserves)
+                    }
+                    xcr_epoch_kernel::SealApplyStep::RunContractOps => {
+                        node.run_sealed_contract_ops(epoch, time_unix, ops, reserves)
+                    }
+                    xcr_epoch_kernel::SealApplyStep::ApplyVerifiedSeal => {
+                        let delta = node.consensus.apply_verified_seal(
+                            &mut node.config.rules,
+                            &mut node.durability.ledger,
+                            &mut node.durability.stealth_announcements,
+                            Some(&mut node.settlement.pending_seal_sidecars.stealth_undo),
+                            &mut node.settlement.unsettled_fee_bits,
+                            VerifiedSealExecution {
+                                sealing_epoch: epoch,
+                                settled_fees,
+                                seal_time_unix: time_unix,
+                                sealed_shares: shares,
+                                verified,
+                                reserves,
+                                relay_context: relay_ctx.as_ref(),
+                                proof: &link_proof,
+                                epoch_interval_ms: interval_ms,
+                                // [RB3-CRIT-01]: NEVER feed node-local `epoch_fast_pay_count`
+                                // (`finalized_txs.len() - epoch_start_tx_count`) into consensus
+                                // `WalRecord::SetLaneFeeMarket` (`state_merkle_root()`!). Keep `0` for
+                                // fast-pay lane count and `ops.len()` (consensus-committed in seal body).
+                                fast_pay_count: 0,
+                                sealed_ops_count: ops.len(),
+                                data_dir: Some(&node.config.cfg.data_dir),
+                            },
+                        )?;
+                        applied_delta = Some(delta);
+                        Ok(())
+                    }
+                }
+            })?;
+            tx.append_seal_link(link)?;
+            tx.commit(time_unix, shares, applied_delta.as_ref())?;
         }
         // [RB3-CRIT-05]: Record the verified `EpochWorkWitness` for convergence-window certified
         // seals so `replace_chain_if_better_with_witnesses_at` scores true cumulative PoNC work.
@@ -715,10 +799,15 @@ impl NodeState {
         self.durability
             .seal_chain
             .note_commitment(&self.config.cfg.data_dir, commitment);
-        // [Item 9]: Record the verified sealed epoch transition into the live Suite-0x04
-        // recursive checkpoint producer so `GetRecursiveCheckpoint` serves real proofs (`XCRRCA01`).
-        let prove_bg =
-            cfg!(not(debug_assertions)) && self.config.cfg.network != NetworkProfile::LocalDevnet;
+        // [CR-13]: Persist the real `state_merkle_root()` distinctly from `SealSnapshot.root`
+        // (`attested_snapshot_commitment`) so restart fallback never confuses commitment domains!
+        self.durability
+            .seal_chain
+            .note_sealed_state_root(epoch, next_state_root);
+        // [Item 9] / [CR-13] / [RB1-E1]: Record sealed transition descriptor with
+        // `committee_quorum: None` (NEVER synthesizing fake single-node RPO-XMSS validator keys!).
+        // Background proving runs ONLY when genuine `>= 2/3` multi-validator committee RPO-XMSS
+        // votes matching a consensus-committed RPO-256 committee root are supplied.
         self.durability
             .recursive_checkpoint_prover
             .record_sealed_transition(
@@ -730,8 +819,9 @@ impl NodeState {
                     next_committee_root: elects,
                     seal_id,
                     quorum_weight,
+                    committee_quorum: None,
                 },
-                prove_bg,
+                false,
             );
         // [HIGH-2] / [Item 11]: Persist `epoch_state.bin` synchronously through the serialized
         // `EpochStateWriter::flush_sync` channel so async flushes never race with seal commits.
@@ -810,6 +900,8 @@ impl NodeState {
         self.prune_payment_guards();
         self.consensus.seal.behind_since = None;
         self.consensus.seal.proven_behind = None;
+        self.consensus.seal.state_diverged = None;
+        self.consensus.seal.last_divergence_sync_try = None;
         self.peers.awaiting_initial_sync = false;
         Ok(())
     }

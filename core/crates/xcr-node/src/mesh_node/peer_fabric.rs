@@ -36,7 +36,7 @@
 //! Kademlia DHT, gossip outbox, NAT/relay traversal, sync client state, rate limiters, and the
 //! typed [`RpcReplyTarget`] channel replacing boolean `handling_admin_socket` dispatch.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 use xcr_crypto::InitiatorHandshake;
 use xcr_p2p::{
     DatagramEndpoint, HolePunchPlan, InboundHandshakes, KademliaRoutingTable, LanRendezvousBeacon,
-    NatDetector, NodeRpcResponse,
+    NatDetector, NodeRpcResponse, P2pMessage,
 };
 use xcr_primitives::{Address, EpochId, Hash32};
 
@@ -55,9 +55,7 @@ use super::anchors::AnchorSet;
 use super::client_rpc::send_rpc_reply_limited;
 use super::dandelion_relay;
 use super::gossip_outbox::GossipOutbox;
-use super::peers::{
-    DiscoveredCandidatePool, EstablishedPeer, PeerAdmissionTable, PendingHandshakeV4,
-};
+use super::peers::{EstablishedPeer, PeerAdmissionTable, PendingHandshakeV4};
 use super::rate_limits::{P2pRequestBudget, RpcRateLimiter};
 use super::state_sync_client::InFlightWanSync;
 
@@ -104,6 +102,14 @@ pub(super) struct PeerFabric {
     /// transport identity uses an agile post-lattice key (`SLH-DSA-256s` / `HybridMlDsa87`,
     /// `RB3-MED-02`), preserving committee eviction protection and priority queueing.
     pub(super) v4_validator_addrs: BTreeMap<SocketAddr, Address>,
+    /// Suppressed alternate sockets (`alt_sock -> (peer_id, suppressed_at)`) for peers already
+    /// holding a healthy greeted session on another socket, stopping NAT/relay ping-pong
+    /// handshake storms while permitting immediate IP migration once disconnected (`C3`).
+    pub(super) peer_alt_sockets: BTreeMap<SocketAddr, (Address, Instant)>,
+    /// Cryptographically verified V4 dual-key validator bindings
+    /// (`(static_x25519, agile_addr) -> consensus_validator_addr`) learned from validator-signed
+    /// `PeerEndpointRecord`s (`C3`).
+    pub(super) verified_v4_bindings: BTreeMap<([u8; 32], Address), Address>,
     pub(super) handshake_counter: u64,
     pub(super) peer_admission: PeerAdmissionTable,
     pub(super) peers_seen: BTreeMap<Address, Instant>,
@@ -122,7 +128,9 @@ pub(super) struct PeerFabric {
     pub(super) dial_cursor: usize,
     pub(super) dial_failures: BTreeMap<SocketAddr, (u32, Instant)>,
     pub(super) cookie_requested_at: BTreeMap<SocketAddr, Instant>,
-    pub(super) discovered_candidates: DiscoveredCandidatePool,
+    /// Bounded queue (`<= 64` entries) of outbound hop-2+ Kademlia RPCs waiting for an on-demand
+    /// handshake/Hello with `target_addr` to finish (`S4-13`).
+    pub(super) pending_dial_rpcs: VecDeque<(SocketAddr, P2pMessage, Instant)>,
     pub(super) eclipse_pool: xcr_p2p::EclipseSafeCandidatePool,
     pub(super) hello_backoff: BTreeMap<SocketAddr, Instant>,
     pub(super) saved_peers: Vec<SocketAddr>,
@@ -140,6 +148,7 @@ pub(super) struct PeerFabric {
     pub(super) p2p_request_budget: P2pRequestBudget,
     pub(super) last_peer_gossip: Instant,
     pub(super) last_peer_sweep: Instant,
+    pub(super) last_rekey_sweep: Instant,
     pub(super) last_anti_entropy: Instant,
     pub(super) last_maintenance: Instant,
     pub(super) last_peer_discovery_refresh: Option<Instant>,
@@ -147,6 +156,7 @@ pub(super) struct PeerFabric {
     pub(super) peer_discovery_in_flight: Arc<AtomicBool>,
     pub(super) last_upgrade_warning: Option<Instant>,
     pub(super) release_announce_limits: BTreeMap<SocketAddr, (Instant, u32)>,
+    pub(super) da_sample_limits: BTreeMap<SocketAddr, (Instant, u32)>,
     pub(super) wan_sync: InFlightWanSync,
     pub(super) awaiting_initial_sync: bool,
     pub(super) failed_sync_peers: BTreeMap<SocketAddr, Instant>,

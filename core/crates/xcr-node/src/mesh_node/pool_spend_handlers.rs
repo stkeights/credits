@@ -693,28 +693,35 @@ impl NodeState {
         let P2pMessage::PoolSpendCommit { tx_id, certificate } = msg else {
             unreachable!("dispatched by message type")
         };
-        if self.consensus.standby_locked || self.settlement.pool_book.certs.contains_key(&tx_id) {
+        let now = Instant::now();
+        if self.consensus.standby_locked
+            || self.settlement.pool_book.certs.contains_key(&tx_id)
+            || !self.peers.p2p_request_budget.allow_request(src, now)
+        {
             return Ok(Flow::Continue);
         }
         let digest = pool_spend_vote_digest(&self.config.chain, &tx_id);
-        let verified = committee_for_epoch(
-            &self.consensus.committee,
-            &self.consensus.committee_history,
+        let verified = resolve_committee_from_state(
+            &self.consensus,
+            &self.durability.seal_chain,
             certificate.epoch,
         )
         .is_some_and(|c| {
             certificate.verify(
                 &self.config.chain,
-                c,
+                c.as_ref(),
                 &digest,
                 Some(&mut self.settlement.vote_cache),
             )
         });
-        if !verified
-            || !self
-                .settlement
-                .pool_book
-                .certify(tx_id, certificate.clone())
+        if !verified {
+            self.record_peer_misbehavior(src, 2);
+            return Ok(Flow::Continue);
+        }
+        if !self
+            .settlement
+            .pool_book
+            .certify(tx_id, certificate.clone())
         {
             return Ok(Flow::Continue);
         }

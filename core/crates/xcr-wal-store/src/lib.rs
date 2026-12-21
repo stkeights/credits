@@ -51,6 +51,7 @@ pub mod disk_state_store;
 pub mod ledger;
 mod ledger_ops;
 pub mod ledger_sync;
+pub mod pool_merkle_index;
 pub mod segmented_seal_chain;
 pub mod wal_damage;
 pub mod wal_follow;
@@ -72,8 +73,8 @@ pub use inheritance::{
 pub use wal_damage::{WalDamage, WalDamageCut, cut_wal_at_damage};
 pub use wal_follow::{FollowPoll, WalFollower};
 pub use wal_raid6_ecc::{
-    SCRUB_SECTOR_BYTES, SCRUB_STRIPE_SECTORS, parity_sidecar_path, verify_and_heal_wal_file,
-    write_wal_parity_sidecar,
+    SCRUB_MAGIC_V3, SCRUB_SECTOR_BYTES, SCRUB_STRIPE_SECTORS, parity_sidecar_path,
+    verify_and_heal_wal_file, write_wal_parity_sidecar, write_wal_parity_sidecar_v3,
 };
 pub use xcr_state::account_spending::{DailyLimitExceeded, FreeTransferOffSealDay, SealClock};
 pub use xcr_state::archival::{
@@ -116,12 +117,14 @@ pub use disk_snapshot::{
     StreamingSnapshotReader, StreamingSnapshotWriter, open_streaming_snapshot_reader,
 };
 pub use disk_state_store::{
-    DiskMerkleRangePage, DiskRangePage, DiskStateStore, DiskStateStoreConfig,
+    DEFAULT_PARTITION_CACHE_BYTES, DiskMerkleRangePage, DiskRangePage, DiskStateStore,
+    DiskStateStoreCacheConfig, DiskStateStoreCacheStats, DiskStateStoreConfig,
     DiskStateStoreLevelStats, DiskStateStoreStats, KV_SST_V2_MAGIC, LevelStats,
-    LeveledCompactionConfig, StagedSstInfo, TempStagingDiskStateStore,
-    compute_kv_range_merkle_root, state_lock_path,
+    LeveledCompactionConfig, MAX_LSM_LEVELS, MAX_OPEN_SST_FILES, MAX_SCALED_SST_FILE_BYTES,
+    StagedSstInfo, TempStagingDiskStateStore, compute_kv_range_merkle_root, state_lock_path,
 };
 pub use ledger::*;
+pub use pool_merkle_index::{EraPoolWitness, POOL_ERA_CAP, POOL_MERKLE_DEPTH};
 pub use release_probe::release_probe;
 pub use segmented_seal_chain::{
     DEFAULT_SEAL_LRU_ENTRIES, DEFAULT_SEAL_SEGMENT_BYTES, RECURSIVE_ANCHORS_FILE_NAME,

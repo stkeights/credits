@@ -8,19 +8,19 @@ repository.workspace = true
 description = "Wallet library for Credits (XCR): holds a wallet file and talks to a node over UDP. Shared by the apps, the gateway and xcr-cli."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git" }
-xcr-bulletproofs = { git = "https://github.com/xcr-org/xcr-protocol.git" }
-xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git" }
-xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git" }
-xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git" }
-xcr-state-transition = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
+xcr-bulletproofs = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
+xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
+xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
+xcr-state-transition = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
 xcr-p2p = { path = "../xcr-p2p" }
 xcr-secrets = { path = "../xcr-secrets" }
 xcr-sdk = { path = "../xcr-sdk" }
-xcr-stark = { git = "https://github.com/xcr-org/xcr-protocol.git" }
-xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-stark = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
+xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
 
 [lints]

@@ -37,6 +37,56 @@
 use super::*;
 use xcr_epoch_kernel::seal_chain::ChainTip;
 
+/// Checks whether a verified [`SealCertificate`] for `committee` attests a single non-zero
+/// post-opening-seal [`xcr_primitives::StateCommitment`] with strictly more than one third of
+/// `committee`'s weight that differs from `local_commitment` (`C1`).
+///
+/// Security: requires `best_weight * 3 > total_weight` on a single commitment after deduplicating
+/// precommit validators, so `<= 1/3` Byzantine precommits can never falsely trigger divergence DoS.
+pub(in crate::mesh_node) fn detect_seal_state_divergence(
+    certificate: &SealCertificate,
+    committee: &QuorumCommittee,
+    local_commitment: xcr_primitives::StateCommitment,
+) -> Option<xcr_primitives::StateCommitment> {
+    if certificate.epoch == EpochId(0) || committee.epoch != certificate.epoch {
+        return None;
+    }
+    if !local_commitment.is_zero()
+        && certificate.attests_state_commitment(committee, &local_commitment)
+    {
+        return None;
+    }
+    let total = u128::from(committee.total_weight());
+    if total == 0 {
+        return None;
+    }
+    let mut seen: BTreeSet<Address> = BTreeSet::new();
+    let mut tallies: BTreeMap<Vec<u8>, (u128, xcr_primitives::StateCommitment)> = BTreeMap::new();
+    for precommit in &certificate.precommits {
+        if !seen.insert(precommit.validator) {
+            continue;
+        }
+        let Some(member) = committee.get_member(&precommit.validator) else {
+            continue;
+        };
+        let comm = precommit
+            .wide_state_commitment
+            .unwrap_or_else(|| xcr_primitives::StateCommitment::v1(precommit.state_root));
+        if comm.is_zero() {
+            continue;
+        }
+        let key = comm.to_bytes();
+        let entry = tallies.entry(key).or_insert((0u128, comm));
+        entry.0 = entry.0.saturating_add(u128::from(member.weight));
+    }
+    let (best_weight, best_comm) = tallies.into_values().max_by_key(|(weight, _)| *weight)?;
+    if best_weight.saturating_mul(3) > total && best_comm != local_commitment {
+        Some(best_comm)
+    } else {
+        None
+    }
+}
+
 impl NodeState {
     /// A peer asks for a seal it missed: the decision and what was decided, if this node still
     /// keeps them.
@@ -307,6 +357,98 @@ impl NodeState {
             && self.consensus.seal.proven_behind == Some((EpochId(0), peer))
         {
             self.consensus.seal.proven_behind = None;
+        }
+    }
+
+    /// Records proven state divergence for `epoch` (`> 1/3` committee weight in a verified
+    /// `SealCertificate` attested `canonical_commitment != local_commitment`), halts local seal
+    /// voting, marks `prover` as proving us behind, and starts catch-up sync (`C1`).
+    pub(super) fn note_state_divergence(
+        &mut self,
+        epoch: EpochId,
+        canonical_commitment: xcr_primitives::StateCommitment,
+        prover: Option<SocketAddr>,
+    ) {
+        let now = Instant::now();
+        let is_new = self
+            .consensus
+            .seal
+            .state_diverged
+            .as_ref()
+            .is_none_or(|d| d.epoch != epoch || d.canonical_commitment != canonical_commitment);
+        if is_new {
+            eprintln!(
+                "[seal] state divergence detected at epoch {} ({}-bit canonical commitment differs from local state); halting seal votes and syncing canonical state",
+                epoch.0,
+                canonical_commitment.bit_width(),
+            );
+            self.consensus.seal.state_diverged = Some(StateDivergence {
+                epoch,
+                canonical_commitment,
+                detected_at: now,
+                prover,
+            });
+            self.consensus.seal.last_divergence_sync_try = None;
+        } else if let Some(existing) = self.consensus.seal.state_diverged.as_mut()
+            && prover.is_some()
+        {
+            existing.prover = prover;
+        }
+        if let Some(peer) = prover {
+            self.note_proven_behind(epoch, peer);
+        }
+        self.drive_divergence_sync();
+    }
+
+    /// Drives catch-up sync while `state_diverged` is active, obeying a bounded cooldown and
+    /// trying the proving peer first before falling back to other eligible ready peers (`C1`).
+    pub(super) fn drive_divergence_sync(&mut self) {
+        let Some(div) = self.consensus.seal.state_diverged.as_ref() else {
+            return;
+        };
+        if self.peers.wan_sync.peer.is_some() {
+            return;
+        }
+        let cooldown = self
+            .config
+            .cfg
+            .epoch_interval
+            .clamp(DIVERGENCE_SYNC_COOLDOWN, Duration::from_secs(3));
+        if self
+            .consensus
+            .seal
+            .last_divergence_sync_try
+            .is_some_and(|t| t.elapsed() < cooldown)
+        {
+            return;
+        }
+        let prover = div.prover;
+        let div_epoch = div.epoch;
+        let div_elapsed_secs = div.detected_at.elapsed().as_secs();
+        self.consensus.seal.last_divergence_sync_try = Some(Instant::now());
+        if let Some(peer) = prover
+            && self
+                .peers
+                .sessions
+                .get(&peer)
+                .is_some_and(|p| p.hello.is_some())
+            && self.start_catch_up_sync(peer)
+        {
+            return;
+        }
+        for peer in self.eligible_sync_peers() {
+            if Some(peer) == prover {
+                continue;
+            }
+            if self.start_catch_up_sync(peer) {
+                return;
+            }
+        }
+        if div_elapsed_secs >= 10 {
+            eprintln!(
+                "[seal] still waiting for an eligible peer to heal epoch {} state divergence ({div_elapsed_secs}s elapsed)",
+                div_epoch.0
+            );
         }
     }
 

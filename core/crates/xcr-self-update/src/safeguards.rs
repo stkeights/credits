@@ -312,33 +312,41 @@ impl NodeSwarmUpdater {
         self.load_health_watch();
     }
 
-    /// Refuses `build` for good on this node, for `why`.
-    pub(super) fn refuse_build(&mut self, build: u64, why: &str) {
+    /// Refuses `build` for good on this node, for `why`, propagating persistence errors (`HI-29`).
+    /// Keeps the in-memory refusal state fail-closed even if writing `rejected.txt` fails so a
+    /// rejected build can NEVER be staged or installed on disk failure.
+    pub(super) fn refuse_build(&mut self, build: u64, why: &str) -> io::Result<()> {
         eprintln!("[upgrade] RELEASE REJECTED: build {build}: {why}");
         self.rejected_builds.insert(build);
+        self.safeguards.refused.insert(build, why.to_owned());
         if let Some(path) = self.staged_verified_exes.remove(&build) {
             let _ = fs::remove_file(path);
         }
         let dir = self.build_dir(build);
-        let _ = fs::create_dir_all(&dir);
-        let _ = crate::binary_swap::write_regular_file_atomically(
+        fs::create_dir_all(&dir)?;
+        crate::binary_swap::write_regular_file_atomically(
             &dir.join(REJECTED_FILE),
             format!("{why}\n").as_bytes(),
-        );
-        self.safeguards.refused.insert(build, why.to_owned());
+        )
     }
 
-    /// Persists the `first_new_rule_epoch` found during pre-flight constitution verification.
-    pub(super) fn record_first_new_rule_epoch(&mut self, build: u64, first_new_rule: Option<u64>) {
-        self.safeguards.first_new_rule.insert(build, first_new_rule);
+    /// Persists the `first_new_rule_epoch` found during pre-flight constitution verification,
+    /// failing closed and leaving in-memory state untouched if disk persistence fails (`HI-29`).
+    pub(super) fn record_first_new_rule_epoch(
+        &mut self,
+        build: u64,
+        first_new_rule: Option<u64>,
+    ) -> io::Result<()> {
         if let Some(epoch) = first_new_rule {
             let dir = self.build_dir(build);
-            let _ = fs::create_dir_all(&dir);
-            let _ = crate::binary_swap::write_regular_file_atomically(
+            fs::create_dir_all(&dir)?;
+            crate::binary_swap::write_regular_file_atomically(
                 &dir.join(NEW_RULE_FILE),
                 epoch.to_string().as_bytes(),
-            );
+            )?;
         }
+        self.safeguards.first_new_rule.insert(build, first_new_rule);
+        Ok(())
     }
 
     /// Persists the verified `--self-check` banner, challenge nonce, and `--constitution-report`
@@ -407,7 +415,7 @@ impl NodeSwarmUpdater {
             // true seconds (`EPOCH_SECS = 60`).
             let cleared_at_secs = cleared_at_epoch.saturating_mul(EPOCH_SECS);
             let announced_secs = seen_secs.max(cleared_at_secs.saturating_sub(min_notice_secs));
-            let announced_epoch = announced_secs / EPOCH_SECS;
+            let announced_epoch = (announced_secs / EPOCH_SECS).min(active_epoch);
             return NoticePeriodAndRolloutGate::for_manifest_at_epoch(
                 announced_secs,
                 announced_epoch,
@@ -433,7 +441,7 @@ impl NodeSwarmUpdater {
             } else {
                 active_epoch.max(seen_epoch).saturating_mul(EPOCH_SECS)
             };
-            let announced_epoch = announced_secs / EPOCH_SECS;
+            let announced_epoch = (announced_secs / EPOCH_SECS).min(active_epoch);
             return NoticePeriodAndRolloutGate::for_manifest_at_epoch(
                 announced_secs,
                 announced_epoch,
@@ -445,7 +453,7 @@ impl NodeSwarmUpdater {
         let announced_secs = announced_epoch.saturating_mul(EPOCH_SECS);
         NoticePeriodAndRolloutGate::for_manifest_at_epoch(
             announced_secs,
-            announced_epoch,
+            announced_epoch.min(active_epoch),
             min_notice_secs.max(EPOCH_SECS),
             manifest,
         )
@@ -607,7 +615,11 @@ impl NodeSwarmUpdater {
                 ShadowVerdict::Rejected(why) => {
                     self.safeguards.shadow = None;
                     eprintln!("[upgrade] SHADOW RUN REJECTED build {build}");
-                    self.refuse_build(build, &format!("shadow run: {why}"));
+                    if let Err(io_err) = self.refuse_build(build, &format!("shadow run: {why}")) {
+                        eprintln!(
+                            "[upgrade] CRITICAL: failed persisting rejection marker for build {build}: {io_err}"
+                        );
+                    }
                 }
             }
         }
@@ -652,7 +664,15 @@ impl NodeSwarmUpdater {
                 );
                 self.safeguards.shadow = Some(run);
             }
-            Err(e) => self.refuse_build(build, &format!("its shadow run could not start: {e}")),
+            Err(e) => {
+                if let Err(io_err) =
+                    self.refuse_build(build, &format!("its shadow run could not start: {e}"))
+                {
+                    eprintln!(
+                        "[upgrade] CRITICAL: failed persisting rejection marker for build {build}: {io_err}"
+                    );
+                }
+            }
         }
     }
 

@@ -40,13 +40,14 @@
 //! duress: a wallet opened with the duress PIN raises the alarm by itself from every command
 //! that moves money, and these commands answer it exactly as they answer a wallet with no decoy.
 
-use xcr_cli::cli_sidecar_path;
+use std::path::{Path, PathBuf};
+
+use xcr_cli::cli_sidecar_path_for_role;
 use xcr_cli::group_tabs::read_code_argument;
 use xcr_cli::silent_sos::{
     SOS_COURIER_FLOAT, add_ward, courier_balance, decoy_seed_for_setup, describe_alert,
     enrol_guardian, fund_courier, guardian_book, kit, next_withdrawal_number, remove_guardian,
-    remove_ward, send_drill, set_transfer_threshold, sos_cost, sos_guard_book_path, sos_kit_path,
-    sweep_courier, watch,
+    remove_ward, send_drill, set_transfer_threshold, sos_cost, sos_kit_path, sweep_courier, watch,
 };
 use xcr_cli::vault::fetch_vault_state;
 use xcr_sdk::ZeroizingSeed;
@@ -72,6 +73,26 @@ fn decoy(opts: &CliOpts) -> ZeroizingSeed {
 fn wallet_seed(opts: &CliOpts) -> UnlockedWalletHandle {
     opts.unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("could not open the wallet: {e}")))
+}
+
+/// Role-isolated `<wallet>.sosguard` path (`HI-30`): routes `SlotRole::Decoy` into isolated
+/// scratch storage so duress unlocks never trigger wrong-key AEAD errors or corrupt the primary
+/// guardian book.
+pub(crate) fn scoped_sos_guard_book_path(
+    wallet_path: &Path,
+    seed: &[u8; 32],
+    role: xcr_sdk::SlotRole,
+) -> PathBuf {
+    cli_sidecar_path_for_role(wallet_path, seed, role, "sosguard")
+}
+
+/// Role-isolated `<wallet>.history` path (`HI-30`) for `sos-watch`.
+pub(crate) fn scoped_sos_history_path(
+    wallet_path: &Path,
+    seed: &[u8; 32],
+    role: xcr_sdk::SlotRole,
+) -> PathBuf {
+    cli_sidecar_path_for_role(wallet_path, seed, role, "history")
 }
 
 /// `xcr-cli sos-enrol --to <guardian's private address|@handle> --name <their name> --duress-pin <PIN> --out <file> [--as <your name>] [--tickets <1-32>] [--first-id <N>]`.
@@ -324,8 +345,10 @@ pub(crate) fn cmd_sos_guard_add(opts: &CliOpts) {
     let code = read_code_argument(&opts.code_arg)
         .unwrap_or_else(|e| fail(&format!("could not read --code: {e}")));
     let label = Some(opts.group_name.as_str()).filter(|n| !n.trim().is_empty());
+    let guard_book =
+        scoped_sos_guard_book_path(opts.wallet_path.path(), seed.network_seed(), seed.role());
     match add_ward(
-        &sos_guard_book_path(&opts.wallet_path),
+        &guard_book,
         seed.network_seed(),
         &code,
         label,
@@ -350,8 +373,9 @@ pub(crate) fn cmd_sos_guard_add(opts: &CliOpts) {
 /// `xcr-cli sos-guard-list`.
 pub(crate) fn cmd_sos_guard_list(opts: &CliOpts) {
     let seed = wallet_seed(opts);
-    let book = guardian_book(&sos_guard_book_path(&opts.wallet_path), seed.network_seed())
-        .unwrap_or_else(|e| fail(&e));
+    let guard_book =
+        scoped_sos_guard_book_path(opts.wallet_path.path(), seed.network_seed(), seed.role());
+    let book = guardian_book(&guard_book, seed.network_seed()).unwrap_or_else(|e| fail(&e));
     if book.wards.is_empty() {
         println!("You guard nobody's vault.");
     }
@@ -374,11 +398,9 @@ pub(crate) fn cmd_sos_guard_list(opts: &CliOpts) {
 /// `xcr-cli sos-guard-remove --name <their name>`.
 pub(crate) fn cmd_sos_guard_remove(opts: &CliOpts) {
     let seed = wallet_seed(opts);
-    match remove_ward(
-        &sos_guard_book_path(&opts.wallet_path),
-        seed.network_seed(),
-        &opts.group_name,
-    ) {
+    let guard_book =
+        scoped_sos_guard_book_path(opts.wallet_path.path(), seed.network_seed(), seed.role());
+    match remove_ward(&guard_book, seed.network_seed(), &opts.group_name) {
         Ok(w) => println!("No longer guarding: {}", clean_term(&w.label)),
         Err(e) => fail(&e),
     }
@@ -387,9 +409,12 @@ pub(crate) fn cmd_sos_guard_remove(opts: &CliOpts) {
 /// `xcr-cli sos-watch [--delay-secs <N>]`.
 pub(crate) fn cmd_sos_watch(opts: &CliOpts) {
     let seed = wallet_seed(opts);
-    let history = cli_sidecar_path(&opts.wallet_path, "history");
+    let guard_book =
+        scoped_sos_guard_book_path(opts.wallet_path.path(), seed.network_seed(), seed.role());
+    let history =
+        scoped_sos_history_path(opts.wallet_path.path(), seed.network_seed(), seed.role());
     match watch(
-        &sos_guard_book_path(&opts.wallet_path),
+        &guard_book,
         seed.network_seed(),
         Some(&history),
         opts.sos_delay_secs,
@@ -436,5 +461,40 @@ pub(crate) fn cmd_sos_watch(opts: &CliOpts) {
             }
         }
         Err(e) => fail(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hi30_sos_guard_and_history_paths_isolate_decoy_from_primary() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_hi30_sos_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let wallet = dir.join("owner.wallet");
+        let real_seed = [0x11u8; 32];
+        let decoy_seed = [0x22u8; 32];
+
+        let primary_guard =
+            scoped_sos_guard_book_path(&wallet, &real_seed, xcr_sdk::SlotRole::Guarded);
+        let decoy_guard =
+            scoped_sos_guard_book_path(&wallet, &decoy_seed, xcr_sdk::SlotRole::Decoy);
+        assert_ne!(primary_guard, decoy_guard);
+        assert!(primary_guard.starts_with(&dir));
+        assert!(!decoy_guard.starts_with(&dir));
+
+        let primary_hist = scoped_sos_history_path(&wallet, &real_seed, xcr_sdk::SlotRole::Guarded);
+        let decoy_hist = scoped_sos_history_path(&wallet, &decoy_seed, xcr_sdk::SlotRole::Decoy);
+        assert_ne!(primary_hist, decoy_hist);
+        assert!(primary_hist.starts_with(&dir));
+        assert!(!decoy_hist.starts_with(&dir));
+
+        if let Some(p) = decoy_guard.parent() {
+            let _ = std::fs::remove_dir_all(p);
+        }
     }
 }

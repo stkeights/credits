@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Metered cheques (`xcr_sdk::metered_checks`): writing one, signing its readings, cashing it
+//! Metered cheques (`xcr_sdk::metered_cheques`): writing one, signing its readings, cashing it
 //! and cancelling it.
 //!
 //! The wallet that writes a metered cheque makes a fresh **meter key** for it and keeps the

@@ -317,7 +317,6 @@ impl NodeState {
                 msg @ P2pMessage::RequestStealthFunding { .. } => {
                     return self.on_request_stealth_funding(src, msg);
                 }
-                #[allow(deprecated)]
                 msg @ P2pMessage::ContractOp { .. } => {
                     return self.on_contract_op(src, msg);
                 }
@@ -361,7 +360,12 @@ impl NodeState {
                             return Ok(Flow::Continue);
                         }
                     }
-                    if self.updater.swarm_updater.latest_manifest_text().is_some() {
+                    if self.updater.swarm_updater.latest_manifest_text().is_some()
+                        || self
+                            .updater
+                            .swarm_updater
+                            .has_pending_seeder_bitfield_broadcast()
+                    {
                         self.poll_swarm_update_requests();
                     }
                 }
@@ -450,10 +454,20 @@ impl NodeState {
                     self.poll_swarm_update_requests();
                 }
                 P2pMessage::AnnounceTransportLocators { record_bytes } => {
+                    // [HI-24]: Gate with `p2p_request_budget` AND enforce that
+                    // `rec.node_address == session.address` so peers cannot spoof or flood other
+                    // nodes' transport locators.
+                    let now = Instant::now();
+                    let expected_sender = self.peers.sessions.get(&src).map(|p| p.address);
+                    if !self.peers.p2p_request_budget.allow_request(src, now)
+                        || expected_sender.is_none()
+                    {
+                        return Ok(Flow::Continue);
+                    }
                     if self
                         .peers
                         .alt_transports
-                        .handle_announce_locators(&record_bytes)
+                        .handle_announce_locators_from(&record_bytes, expected_sender)
                     {
                         broadcast_reliable(
                             &mut self.peers.endpoint,
@@ -565,6 +579,10 @@ impl NodeState {
     }
 
     fn poll_swarm_update_requests(&mut self) {
+        let estimated_nodes = self.estimate_network_nodes();
+        self.updater
+            .swarm_updater
+            .set_estimated_network_nodes(estimated_nodes);
         let connected: Vec<(SocketAddr, u64)> = self
             .peers
             .sessions
@@ -609,10 +627,8 @@ impl NodeState {
         let Ok(encoded_rpc) = req.try_encode() else {
             return Ok(Flow::Continue);
         };
-        #[allow(deprecated)]
         let op_id = xcr_p2p::rpc::contract_op_id(&encoded_rpc);
         let already_held = self.settlement.contract_ops.contains_held(&op_id);
-        #[allow(deprecated)]
         let flow = self.on_contract_op(src, P2pMessage::ContractOp { encoded_rpc })?;
         if !already_held && self.settlement.contract_ops.contains_held(&op_id) {
             broadcast_reliable(
@@ -626,14 +642,48 @@ impl NodeState {
         Ok(flow)
     }
 
-    /// Handles [`P2pMessage::GossipZkFoldBatchProof`] (`tag 92`): verifies the proof's epoch,
-    /// seed, `C-01` bound `prev_state_root`, and Suite-`0x02` STARK before caching and relaying.
+    /// Per-peer rate limit for `GossipDa2DCellSample` (`HI-24`).
+    fn allow_da_cell_sample(&mut self, src: SocketAddr, now: Instant) -> bool {
+        const MAX_DA_SAMPLES_PER_PEER_PER_MIN: u32 = 16;
+        let canon = xcr_p2p::canonical_peer_addr(src);
+        self.peers.da_sample_limits.retain(|_, (since, _)| {
+            now.saturating_duration_since(*since) < Duration::from_secs(60)
+        });
+        if !self.peers.da_sample_limits.contains_key(&canon)
+            && self.peers.da_sample_limits.len() >= MAX_ESTABLISHED_SESSIONS
+            && let Some(oldest) = self
+                .peers
+                .da_sample_limits
+                .iter()
+                .min_by_key(|(_, (since, _))| *since)
+                .map(|(&k, _)| k)
+        {
+            self.peers.da_sample_limits.remove(&oldest);
+        }
+        let entry = self.peers.da_sample_limits.entry(canon).or_insert((now, 0));
+        if entry.1 >= MAX_DA_SAMPLES_PER_PEER_PER_MIN {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
+
+    /// Returns `true` iff `commitment` binds to an active unpaused registered extension rollup
+    /// in `self.durability.ledger.extensions` (`HI-24`).
+    fn is_active_extension_da_commitment(&self, commitment: &Hash32) -> bool {
+        self.durability.ledger.extensions.values().any(|ext| {
+            !ext.paused && (ext.extension_id == *commitment || ext.state_root == *commitment)
+        })
+    }
+
+    /// Handles [`P2pMessage::GossipZkFoldBatchProof`] (`tag 92`): validates cheap epoch/seed/
+    /// `prev_state_root` bounds on the main loop and offloads heavy Suite-`0x02` STARK
+    /// verification onto [`CryptoVerifyPool`] (`HI-25`) so bogus proof floods never stall consensus.
     pub(super) fn on_gossip_zk_fold_batch_proof(
         &mut self,
         src: SocketAddr,
         msg: P2pMessage,
     ) -> io::Result<Flow> {
-        const MAX_ZK_BATCH_PROOFS: usize = 64;
         let P2pMessage::GossipZkFoldBatchProof { proof } = msg else {
             unreachable!("dispatched by message type")
         };
@@ -642,10 +692,13 @@ impl NodeState {
             return Ok(Flow::Continue);
         }
         let digest = proof.transcript_digest();
-        if self.consensus.zk_batch_proofs.contains_key(&digest) {
+        if self.consensus.zk_batch_proofs.contains_key(&digest)
+            || self.consensus.in_flight_zk_fold_proofs.contains(&digest)
+        {
             return Ok(Flow::Continue);
         }
         if proof.epoch != self.consensus.active_epoch
+            || proof.worker == Address::ZERO
             || proof.epoch_seed != self.consensus.active_epoch_seed
             || proof.tx_batch_root == Hash32::ZERO
             || proof.prev_state_root == Hash32::ZERO
@@ -656,23 +709,13 @@ impl NodeState {
             self.record_peer_misbehavior(src, 1);
             return Ok(Flow::Continue);
         }
-        if !proof.verify() {
-            self.record_peer_misbehavior(src, 2);
-            return Ok(Flow::Continue);
-        }
-        if self.consensus.zk_batch_proofs.len() >= MAX_ZK_BATCH_PROOFS
-            && let Some(oldest) = self.consensus.zk_batch_proofs.keys().next().copied()
+        if self
+            .settlement
+            .bp_pool
+            .try_send_zk_fold_verify(payment_verify::ZkFoldVerifyJob { src, digest, proof })
         {
-            self.consensus.zk_batch_proofs.remove(&oldest);
+            self.consensus.in_flight_zk_fold_proofs.insert(digest);
         }
-        self.consensus.zk_batch_proofs.insert(digest, proof.clone());
-        broadcast_reliable(
-            &mut self.peers.endpoint,
-            &mut self.peers.sessions,
-            &mut self.peers.gossip_outbox,
-            Some(src),
-            &P2pMessage::GossipZkFoldBatchProof { proof },
-        );
         Ok(Flow::Continue)
     }
 
@@ -734,7 +777,10 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         let now = Instant::now();
-        if self.consensus.standby_locked || !self.peers.p2p_request_budget.allow_request(src, now) {
+        if self.consensus.standby_locked
+            || !self.peers.p2p_request_budget.allow_request(src, now)
+            || !self.allow_da_cell_sample(src, now)
+        {
             return Ok(Flow::Continue);
         }
         let k = usize::from(matrix_k);
@@ -745,6 +791,11 @@ impl NodeState {
             || sample_bytes.len() > xcr_p2p::p2p::MAX_DA_2D_CELL_SAMPLE_WIRE_BYTES
         {
             self.record_peer_misbehavior(src, 1);
+            return Ok(Flow::Continue);
+        }
+        // [HI-24]: Bind `GossipDa2DCellSample` strictly to active registered unpaused extension
+        // rollups so peers cannot amplify random unregistered commitments across the mesh.
+        if !self.is_active_extension_da_commitment(&commitment) {
             return Ok(Flow::Continue);
         }
         let Some(samples) = xcr_ledger_executor::decode_da_2d_cell_samples(&sample_bytes) else {
@@ -847,35 +898,16 @@ impl NodeState {
         }
         match ctx.outer_auth() {
             Ok(Some(_auth)) => {
-                let expected_payer = match &inner_opt {
-                    Some(req) => xcr_state_transition::epoch_ordering::explicit_operation_spenders(
+                // [HI-28]: Resolve the canonical outer-auth payer strictly via protocol
+                // `xcr_state_transition::consensus_dispatch::consensus_tx_outer_payer` (never
+                // `explicit_operation_spenders(...).into_iter().next()`!).
+                let Some(expected_payer) =
+                    xcr_state_transition::consensus_dispatch::consensus_tx_outer_payer(
                         &self.config.chain,
-                        req,
+                        &ctx,
                         &self.durability.ledger,
                     )
-                    .into_iter()
-                    .next(),
-                    None if ctx.opcode == xcr_contracts::bundles::OP_ATOMIC_BUNDLE => {
-                        xcr_state_transition::bundles::decode_atomic_bundle_payload(&ctx.payload)
-                            .map(|(bundle, _, _)| bundle.sender)
-                    }
-                    None if ctx.opcode
-                        == xcr_contracts::consensus_tx::opcodes::OP_VERIFY_EXTENSION_BATCH =>
-                    {
-                        xcr_state_transition::extension_rollup::decode_extension_batch_payload(
-                            &ctx.payload,
-                        )
-                        .and_then(|(sub, _)| {
-                            self.durability
-                                .ledger
-                                .extensions
-                                .get(&sub.extension_id)
-                                .map(|e| e.owner)
-                        })
-                    }
-                    None => None,
-                };
-                let Some(expected_payer) = expected_payer else {
+                else {
                     self.record_peer_misbehavior(src, 1);
                     return Ok(Flow::Continue);
                 };

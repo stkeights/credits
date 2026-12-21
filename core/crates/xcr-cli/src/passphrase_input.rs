@@ -263,7 +263,12 @@ impl PassphraseInput {
                     let part = if let Some(path) = item.strip_prefix('@') {
                         read_owner_only_secret_file(flag, Path::new(path))?
                     } else {
-                        ZeroizingString::new(item.to_owned())
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "refusing raw inline secret inside {flag}: every comma-separated entry must be `@<owner-only-file>` (or pass `{flag} -` on stdin)"
+                            ),
+                        ));
                     };
                     if !first {
                         combined.push_zeroizing(b',', MAX_SECRET_LINE_BYTES)?;

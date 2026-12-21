@@ -102,8 +102,14 @@ fn print_policy(label: &str, p: &ShieldPolicy) {
 }
 
 /// Prints what the shield did with a payment. Called by every command the shield can reroute.
-pub(crate) fn print_shielded(opts: &CliOpts, seed: &[u8; 32], s: &ShieldedOutcome) {
-    let book = xcr_cli::cli_sidecar_path(&opts.wallet_path, "cancellable");
+pub(crate) fn print_shielded(
+    opts: &CliOpts,
+    seed: &[u8; 32],
+    role: xcr_sdk::SlotRole,
+    s: &ShieldedOutcome,
+) {
+    let book =
+        xcr_cli::cli_sidecar_path_for_role(opts.wallet_path.path(), seed, role, "cancellable");
     CancellableBook::remember_made(&book, seed, &s.send);
     println!("Shield         : {}", clean_term(&s.describe()));
     println!("Sent           : {}", s.send.amount.format_display());
@@ -131,6 +137,7 @@ pub(crate) fn rerouted_by_shield(opts: &CliOpts, recipient: &str, amount: Amount
 pub(crate) fn rerouted_by_shield_with_seed(
     opts: &CliOpts,
     seed: &[u8; 32],
+    role: xcr_sdk::SlotRole,
     recipient: &str,
     amount: Amount,
     at_least_secs: u64,
@@ -146,7 +153,7 @@ pub(crate) fn rerouted_by_shield_with_seed(
         shield_route_with_window(seed, recipient, amount, at_least_secs, peer)
     }) {
         Ok((_peer, Some(shielded))) => {
-            print_shielded(opts, seed, &shielded);
+            print_shielded(opts, seed, role, &shielded);
             true
         }
         Ok((_peer, None)) => false,
@@ -168,6 +175,7 @@ pub(crate) fn rerouted_by_shield_with_window(
     rerouted_by_shield_with_seed(
         opts,
         unlocked.network_seed(),
+        unlocked.role(),
         recipient,
         amount,
         at_least_secs,
@@ -387,7 +395,8 @@ pub(crate) fn cmd_copilot_watch(opts: &CliOpts) {
 pub(crate) fn cmd_copilot_check(opts: &CliOpts) {
     let (unlocked, path) = open(opts);
     let seed = unlocked.network_seed();
-    let report = sync(&path, seed, Some(&opts.wallet_path), opts.node_addr)
+    let sidecar_wallet = (!unlocked.role().is_decoy()).then_some(opts.wallet_path.path());
+    let report = sync(&path, seed, sidecar_wallet, opts.node_addr)
         .unwrap_or_else(|e| fail(&format!("copilot-check: {e}")));
     let watched = watched_sends(&path, seed, opts.node_addr)
         .unwrap_or_else(|e| fail(&format!("copilot-check: {e}")));
@@ -528,12 +537,8 @@ pub(crate) fn cmd_copilot_status(opts: &CliOpts) {
         let (unlocked, _) = open(opts);
         unlocked.account_address(opts.wallet_path.path())
     } else {
-        xcr_cli::cli_resolve_account_address_for_wallet(
-            Some(opts.wallet_path.path()),
-            to,
-            opts.node_addr,
-        )
-        .unwrap_or_else(|e| fail(&format!("copilot-status: {e}")))
+        crate::session::resolve_scoped_query_account_address(opts, to, opts.node_addr)
+            .unwrap_or_else(|e| fail(&format!("copilot-status: {e}")))
     };
     match copilot_status(&owner, opts.node_addr) {
         Ok(status) => {
@@ -563,8 +568,11 @@ pub(crate) fn cmd_copilot_cancel(opts: &CliOpts) {
             )
         })
     } else {
-        xcr_cli::cli_resolve_account_address_for_wallet(
-            Some(opts.wallet_path.path()),
+        let pin_anchor =
+            xcr_cli::handle_pins_anchor_for_role(opts.wallet_path.path(), unlocked.role());
+        xcr_cli::cli_resolve_account_address_for_seed(
+            seed,
+            Some(pin_anchor.as_path()),
             to,
             opts.node_addr,
         )

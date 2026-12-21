@@ -584,7 +584,24 @@ impl NodeState {
         out
     }
 
+    /// Collects ONLY the receiver `HybridKeyBundle`s needed by missing members of `committee`
+    /// (`MD-16`), eliminating `~8 MiB` full `validator_bundles` clones on every BFT DAG tick and
+    /// inbound vertex!
+    pub(super) fn receiver_bundles_for_committee_missing(
+        &self,
+        committee: &QuorumCommittee,
+    ) -> BTreeMap<Address, HybridKeyBundle> {
+        let mut out = BTreeMap::new();
+        for addr in committee.members_missing_key_bundles() {
+            if let Some(bundle) = self.lookup_receiver_bundle(&addr) {
+                out.insert(addr, bundle);
+            }
+        }
+        out
+    }
+
     /// Builds a merged map of all known receiver `HybridKeyBundle`s.
+    #[allow(dead_code)]
     pub(super) fn known_receiver_bundles(&self) -> BTreeMap<Address, HybridKeyBundle> {
         let mut out = self.consensus.validator_bundles.clone();
         for (addr, bundle) in &self.durability.seal_chain.bundles {
@@ -601,7 +618,7 @@ impl NodeState {
     }
 
     /// Signs and sends a [`P2pMessage::RelayAckReceipt`] back to `src` after this node verified
-    /// an eligible sender-motivated packet forwarded by `src` (`CLAIM-MINE-02`).
+    /// an eligible sender-motivated packet forwarded by `src`.
     pub(super) fn maybe_issue_relay_ack(
         &mut self,
         src: SocketAddr,
@@ -626,7 +643,7 @@ impl NodeState {
             .sessions
             .get(&src)
             .filter(|p| p.hello.is_some())
-            .map(|p| p.address)
+            .map(|p| self.effective_peer_validator_addr(src, p))
         else {
             return;
         };
@@ -670,16 +687,18 @@ impl NodeState {
     /// traffic to.
     pub(super) fn on_relay_ack_receipt(
         &mut self,
-        _src: SocketAddr,
+        src: SocketAddr,
         msg: P2pMessage,
     ) -> io::Result<Flow> {
         let P2pMessage::RelayAckReceipt { receipt } = msg else {
             unreachable!("dispatched by message type")
         };
+        let now = Instant::now();
         if self.consensus.standby_locked
             || self.consensus.active_epoch == EpochId(0)
             || !self.edge_relay_rewards_active()
             || receipt.epoch != self.consensus.active_epoch
+            || !self.peers.p2p_request_budget.allow_request(src, now)
         {
             return Ok(Flow::Continue);
         }
@@ -701,6 +720,7 @@ impl NodeState {
             return Ok(Flow::Continue);
         };
         if !receipt.verify_with_bundle(&self.config.chain, self.consensus.active_epoch, &bundle) {
+            self.record_peer_misbehavior(src, 2);
             return Ok(Flow::Continue);
         }
         if self.consensus.relay_book.record_earned_receipt(receipt) {
@@ -725,9 +745,11 @@ impl NodeState {
         else {
             unreachable!("dispatched by message type")
         };
+        let now = Instant::now();
         if self.consensus.standby_locked
             || !self.config.rules.rules_at(epoch).edge_relay_rewards
             || epoch != self.consensus.active_epoch
+            || !self.peers.p2p_request_budget.allow_request(src, now)
         {
             return Ok(Flow::Continue);
         }
@@ -762,7 +784,9 @@ impl NodeState {
                     .relay_book
                     .buffer_pending_bundle(epoch, relay_node, receipts);
             }
-            Err(false) => {}
+            Err(false) => {
+                self.record_peer_misbehavior(src, 2);
+            }
         }
         Ok(Flow::Continue)
     }

@@ -3,6 +3,6 @@ include = [
 ]
 
 [env]
-# The rules live in xcr-immutable. Their version script reads this so a node
+# The rules live in xcr-protocol. Their version script reads this so a node
 # built from xcr-core still embeds xcr-core's build number and commit.
 XCR_CORE_ROOT = { value = ".", relative = true }

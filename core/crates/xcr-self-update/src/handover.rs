@@ -61,11 +61,11 @@ use xcr_release::{
 };
 use xcr_wire_protocol::p2p::SealHeader;
 use xcr_wire_protocol::release_wire::{
-    MAX_RELEASE_POLICY_CHAIN, MAX_RELEASE_POLICY_REPLAY_ROTATIONS, MAX_RELEASE_SIGNAL_BYTES,
-    MAX_SIGNAL_LOG_BYTES, MAX_SIGNERS_PER_RELEASE_DIGEST, MAX_TRACKED_RELEASE_BUILDS,
-    ReleaseInstallContext, ReleaseInstallRefused, ReleaseInstallVerdict,
-    check_frozen_mainnet_release, decode_signal_log, encode_signal_log_record,
-    verify_release_installable,
+    CHECKPOINT_SEAL_EXT_MAGIC, MAX_RELEASE_POLICY_CHAIN, MAX_RELEASE_POLICY_REPLAY_ROTATIONS,
+    MAX_RELEASE_SIGNAL_BYTES, MAX_SIGNAL_LOG_BYTES, MAX_SIGNERS_PER_RELEASE_DIGEST,
+    MAX_TRACKED_RELEASE_BUILDS, PRE_SUNSET_ROTATION_EXT_MAGIC, ReleaseInstallContext,
+    ReleaseInstallRefused, ReleaseInstallVerdict, check_frozen_mainnet_release, decode_signal_log,
+    encode_signal_log_record, verify_release_installable,
 };
 pub use xcr_wire_protocol::update_abi::is_release_side_document;
 use xcr_wire_protocol::update_abi::{ReleaseDocumentKind, classify_release_document};
@@ -98,17 +98,32 @@ impl SealedShareWork {
         }
     }
 
-    /// Constructs a [`SealedShareWork`] directly from a verified [`ComputeShare`].
+    /// Constructs a [`SealedShareWork`] directly from a verified [`ComputeShare`], automatically
+    /// extracting `share.release_digest` whenever `release_digest` is `None` (`S2-4.1`).
     #[must_use]
     pub const fn from_compute_share(share: &ComputeShare, release_digest: Option<Hash32>) -> Self {
+        let effective_digest = match release_digest {
+            Some(d) => Some(d),
+            None => share.release_digest,
+        };
         Self {
             author: share.author,
             weight: share.verified_weight,
             signal_bits: share.signal_bits,
-            release_digest,
+            release_digest: effective_digest,
         }
     }
+
+    /// Constructs a [`SealedShareWork`] directly from a verified [`ComputeShare`], ingesting its
+    /// embedded `share.release_digest` directly into `CompactSealedComputeWindow` (`S2-4.1`).
+    #[must_use]
+    pub const fn from_share(share: &ComputeShare) -> Self {
+        Self::from_compute_share(share, share.release_digest)
+    }
 }
+
+/// Hard cap on verified on-chain seal checkpoint commitments cached in RAM (`S4-07`).
+const MAX_TRUSTED_CHECKPOINT_DIGESTS: usize = 64;
 
 /// The replacement policies this node accepted, in order (checkpointed for 1,000+ years, `[S3-03]`).
 const AUTHORITY_CHAIN_FILE: &str = "authority_chain.txt";
@@ -219,9 +234,14 @@ impl NodeSwarmUpdater {
                 CompactSealedComputeWindow::from_legacy_window(&self.compute_window, &self.signals);
             if migrated.window_epochs() == expected_window {
                 let bytes = migrated.to_bytes();
-                if bytes.len() <= xcr_release::MAX_COMPACT_COMPUTE_WINDOW_BYTES {
-                    let _ = fs::create_dir_all(&dir);
-                    let _ = crate::binary_swap::write_regular_file_atomically(&bin_path, &bytes);
+                if bytes.len() <= xcr_release::MAX_COMPACT_COMPUTE_WINDOW_BYTES
+                    && let Err(err) = fs::create_dir_all(&dir).and_then(|()| {
+                        crate::binary_swap::write_regular_file_atomically(&bin_path, &bytes)
+                    })
+                {
+                    eprintln!(
+                        "[self-update] warning: failed persisting migrated compact compute window: {err}"
+                    );
                 }
                 return (migrated, false, false);
             }
@@ -234,17 +254,20 @@ impl NodeSwarmUpdater {
         )
     }
 
-    fn save_compact_compute_window(&self) {
+    fn save_compact_compute_window(&self) -> io::Result<()> {
         let bytes = self.compact_compute_window.to_bytes();
         if bytes.len() > xcr_release::MAX_COMPACT_COMPUTE_WINDOW_BYTES {
-            return;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "compact compute window exceeds MAX_COMPACT_COMPUTE_WINDOW_BYTES",
+            ));
         }
         let dir = self.releases_dir();
-        let _ = fs::create_dir_all(&dir);
-        let _ = crate::binary_swap::write_regular_file_atomically(
+        fs::create_dir_all(&dir)?;
+        crate::binary_swap::write_regular_file_atomically(
             &dir.join(COMPACT_COMPUTE_WINDOW_BIN_FILE),
             &bytes,
-        );
+        )
     }
 
     /// Last sealed epoch recorded in either the compact or legacy compute window.
@@ -391,34 +414,205 @@ impl NodeSwarmUpdater {
         self.chain.to_checkpointed_text()
     }
 
+    /// Previews the compacted [`ReleaseAuthorityCheckpoint`] (including its deterministic
+    /// `checkpoint_digest()` and `seal_extension_commitment()`) for all current rotations WITHOUT
+    /// mutating `self.chain` or wiping `proof_rotations` (`EX-07`).
+    #[must_use]
+    pub fn preview_compacted_authority_checkpoint(&self) -> ReleaseAuthorityCheckpoint {
+        let mut staged = self.chain.clone();
+        staged.compact_and_anchor(Hash32::ZERO)
+    }
+
     /// Compacts all active policy rotations into a finalized [`ReleaseAuthorityCheckpoint`]
-    /// anchored to `seal_header_hash` and persists the checkpointed chain durably (`[S3-03]`).
+    /// anchored to `seal_header_hash` and persists the checkpointed chain durably BEFORE mutating
+    /// `self.chain` (`[S3-03]`, `S3-DIFF-REDTEAM` P2 #1).
     pub fn compact_and_anchor_authority_chain(
         &mut self,
         seal_header_hash: Hash32,
-    ) -> ReleaseAuthorityCheckpoint {
-        let checkpoint = self.chain.compact_and_anchor(seal_header_hash);
+    ) -> io::Result<ReleaseAuthorityCheckpoint> {
+        let mut staged = self.chain.clone();
+        let checkpoint = staged.compact_and_anchor(seal_header_hash);
         let dir = self.releases_dir();
-        let _ = fs::create_dir_all(&dir);
-        let _ = durable_write(
+        fs::create_dir_all(&dir)?;
+        durable_write(
             &dir.join(AUTHORITY_CHAIN_FILE),
-            &self.chain.to_checkpointed_text(),
-        );
-        checkpoint
+            &staged.to_checkpointed_text(),
+        )?;
+        self.chain = staged;
+        Ok(checkpoint)
     }
 
-    /// The replacement policies from the pinned authority (or checkpoint) to the current one, as
-    /// text, to hand to a peer before a manifest the current authority signed.
+    /// Compacts all active policy rotations into a pruned seal-anchored
+    /// [`ReleaseAuthorityCheckpoint`] at `seal_anchor_epoch` (clearing `proof_rotations` so gossip
+    /// and disk state stay compact past Rotation `#65` and Rotation `#4,097`, `S4-07`) and persists
+    /// the checkpointed chain durably BEFORE mutating `self.chain` (`S3-DIFF-REDTEAM` P2 #1).
+    ///
+    /// **Fail-closed safety (`EX-07`):** Refuses to wipe `proof_rotations` UNLESS
+    /// `seal_header_hash != Hash32::ZERO` AND `self.trusted_checkpoint_digests` already contains
+    /// the verified on-chain `SealHeader::extensions` commitment `(seal_header_hash,
+    /// seal_anchor_epoch.0)` for this exact `checkpoint.checkpoint_digest()`. This prevents
+    /// callers from pruning `proof_rotations` against an ordinary unanchored seal and bricking
+    /// restarts!
+    pub fn compact_and_anchor_authority_chain_pruned(
+        &mut self,
+        seal_header_hash: Hash32,
+        seal_anchor_epoch: EpochId,
+    ) -> io::Result<ReleaseAuthorityCheckpoint> {
+        if seal_header_hash == Hash32::ZERO {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "SECURITY ALERT: refusing to prune release authority proof_rotations without a non-zero on-chain seal anchor",
+            ));
+        }
+        let mut staged = self.chain.clone();
+        let checkpoint = staged.compact_and_anchor_pruned(seal_header_hash, seal_anchor_epoch);
+        let ck_digest = checkpoint.checkpoint_digest();
+        let trusted_anchor = self.trusted_checkpoint_digests.get(&ck_digest).copied();
+        if trusted_anchor != Some((seal_header_hash, seal_anchor_epoch.0)) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "SECURITY ALERT: refusing to prune release authority proof_rotations without a verified on-chain SealHeader::extensions commitment for checkpoint {} at seal {} (epoch {})",
+                    ck_digest.to_hex(),
+                    seal_header_hash.to_hex(),
+                    seal_anchor_epoch.0
+                ),
+            ));
+        }
+        let dir = self.releases_dir();
+        fs::create_dir_all(&dir)?;
+        durable_write(
+            &dir.join(AUTHORITY_CHAIN_FILE),
+            &staged.to_checkpointed_text(),
+        )?;
+        self.chain = staged;
+        Ok(checkpoint)
+    }
+
+    /// Verifies that `seal_header` + `seal_cert` durably commit to the compacted checkpoint digest
+    /// inside `seal_header.extensions` (`XCRC || checkpoint_digest`), registers that verified
+    /// on-chain commitment, and then atomically compacts & prunes `proof_rotations` (`EX-07`).
+    pub fn compact_and_anchor_authority_chain_pruned_with_seal(
+        &mut self,
+        seal_header: &SealHeader,
+        seal_cert: &SealCertificate,
+        chain_domain: &ChainDomain,
+        committee: &QuorumCommittee,
+    ) -> io::Result<ReleaseAuthorityCheckpoint> {
+        let preview = self.preview_compacted_authority_checkpoint();
+        let expected_digest = preview.checkpoint_digest();
+        let registered = self
+            .register_verified_seal_checkpoint_commitment(
+                seal_header,
+                seal_cert,
+                chain_domain,
+                committee,
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+        if !registered.contains(&expected_digest) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "SECURITY ALERT: SealHeader::extensions at epoch {} does not commit to release authority checkpoint {}",
+                    seal_header.epoch.0,
+                    expected_digest.to_hex()
+                ),
+            ));
+        }
+        let seal_id = PreSunsetAnchor::seal_header_id(chain_domain, seal_header);
+        self.compact_and_anchor_authority_chain_pruned(seal_id, seal_header.epoch)
+    }
+
+    /// Registers any verified framed `XCRC || checkpoint_digest` commitments carried inside a
+    /// BFT-certified finalized on-chain [`SealHeader`] so subsequent P2P `AuthorityCheckpoint`
+    /// documents anchored to that seal can be ingested cleanly via [`Self::ingest_release_document`]
+    /// (`S4-07`, `S3-DIFF-REDTEAM` P2 #6).
+    pub fn register_verified_seal_checkpoint_commitment(
+        &mut self,
+        seal_header: &SealHeader,
+        seal_cert: &SealCertificate,
+        chain_domain: &ChainDomain,
+        committee: &QuorumCommittee,
+    ) -> Result<Vec<Hash32>, String> {
+        let seal_id = PreSunsetAnchor::seal_header_id(chain_domain, seal_header);
+        if seal_cert.epoch != seal_header.epoch
+            || seal_cert.seal_id != seal_id
+            || !seal_cert.verify(chain_domain, committee)
+        {
+            return Err("SECURITY ALERT: seal certificate verification failed".to_owned());
+        }
+        let found = extract_framed_seal_checkpoint_digests(&seal_header.extensions);
+        for &digest in &found {
+            self.note_trusted_seal_checkpoint_digest(digest, seal_id, seal_header.epoch.0);
+        }
+        Ok(found)
+    }
+
+    /// Records an already-verified on-chain finalized seal commitment `(checkpoint_digest,
+    /// seal_id, seal_epoch)` so pruned `AuthorityCheckpoint` documents gossiped over P2P verify
+    /// against this trusted on-chain anchor (`S4-07`).
+    pub fn note_trusted_seal_checkpoint_digest(
+        &mut self,
+        checkpoint_digest: Hash32,
+        seal_id: Hash32,
+        seal_epoch: u64,
+    ) {
+        if !self
+            .trusted_checkpoint_digests
+            .contains_key(&checkpoint_digest)
+            && self.trusted_checkpoint_digests.len() >= MAX_TRUSTED_CHECKPOINT_DIGESTS
+            && let Some(oldest) = self
+                .trusted_checkpoint_digests
+                .iter()
+                .min_by_key(|(_, (_, ep))| *ep)
+                .map(|(k, _)| *k)
+        {
+            self.trusted_checkpoint_digests.remove(&oldest);
+        }
+        self.trusted_checkpoint_digests
+            .insert(checkpoint_digest, (seal_id, seal_epoch));
+    }
+
+    /// The replacement policies from the pinned authority (or compacted checkpoint) to the current
+    /// one, as text, to hand to a peer before a manifest the current authority signed.
+    ///
+    /// Whenever `self.chain.compacted_rotations() > 0` (past Rotation `#65` or explicitly
+    /// compacted), emits the [`ReleaseAuthorityCheckpoint`] text FIRST (pruned when seal-anchored,
+    /// `S4-07`) followed by the active rolling window `rotations()` so new P2P nodes sync cleanly
+    /// past Rotation `#65` and past Rotation `#4,097`.
     pub fn authority_chain_texts(&self) -> Vec<String> {
-        self.chain
-            .rotations()
-            .iter()
-            .map(ReleasePolicyRotation::to_text)
-            .collect()
+        let mut out = Vec::with_capacity(
+            self.chain.rotations().len() + usize::from(self.chain.compacted_rotations() > 0),
+        );
+        if self.chain.compacted_rotations() > 0 {
+            let ck = self.chain.checkpoint();
+            let emitted_ck = if ck.proof_rotations.is_empty() {
+                ck
+            } else if let Some(seal_id) = ck.anchor_seal_hash
+                && seal_id != Hash32::ZERO
+                && self
+                    .trusted_checkpoint_digests
+                    .get(&ck.checkpoint_digest())
+                    .is_some_and(|&(trusted_sid, _)| trusted_sid == seal_id)
+            {
+                ck.pruned_for_seal_anchor(seal_id)
+            } else {
+                ck
+            };
+            out.push(emitted_ck.to_text());
+        }
+        out.extend(
+            self.chain
+                .rotations()
+                .iter()
+                .map(ReleasePolicyRotation::to_text),
+        );
+        out
     }
 
-    /// Takes a release document from a peer or the operator: a manifest, a replacement policy
-    /// or a build signal. `Ok(true)` the first time it is accepted, so the caller passes it on.
+    /// Takes a release document from a peer or the operator: a manifest, a replacement policy,
+    /// a verified authority checkpoint (`S4-07`), or a build signal. `Ok(true)` the first time it
+    /// is accepted, so the caller passes it on.
     pub fn ingest_release_document(
         &mut self,
         text: &str,
@@ -431,8 +625,415 @@ impl NodeSwarmUpdater {
             ReleaseDocumentKind::Manifest => self.ingest_manifest(text, active_epoch),
             ReleaseDocumentKind::Rotation => self.ingest_policy_rotation(text, active_epoch),
             ReleaseDocumentKind::Signal => self.ingest_build_signal(text),
+            ReleaseDocumentKind::AuthorityCheckpoint => {
+                self.ingest_authority_checkpoint(text, active_epoch)
+            }
             ReleaseDocumentKind::Unknown => Err("unknown release document".to_owned()),
         }
+    }
+
+    /// Verifies and ingests a P2P [`ReleaseAuthorityCheckpoint`] (`XCR_RELEASE_AUTHORITY_CHECKPOINT_V1`,
+    /// `S4-07`):
+    /// - If `checkpoint.checkpoint_digest()` matches a verified on-chain seal commitment registered
+    ///   via [`Self::register_verified_seal_checkpoint_commitment`] /
+    ///   [`Self::note_trusted_seal_checkpoint_digest`] (including pruned checkpoints past Rotation
+    ///   `#4,097`), verifies via [`ReleaseAuthorityChain::try_from_trusted_checkpoint_digest`].
+    /// - Otherwise, if `checkpoint.proof_rotations` is non-empty, verifies directly against the
+    ///   pinned `root` via [`ReleaseAuthorityChain::try_from_verified_checkpoint`].
+    /// - Unverified or unanchored pruned checkpoints fail closed.
+    pub fn ingest_authority_checkpoint(
+        &mut self,
+        text: &str,
+        active_epoch: u64,
+    ) -> Result<bool, String> {
+        self.ingest_authority_checkpoint_with_anchor(text, active_epoch, None)
+    }
+
+    /// Like [`Self::ingest_authority_checkpoint`], accepting an optional BFT-certified
+    /// [`PreSunsetAnchor`] when verifying an unpruned checkpoint containing a founder rotation at
+    /// or after Year 10 (`P-C05`, `S4-07`).
+    pub fn ingest_authority_checkpoint_with_anchor(
+        &mut self,
+        text: &str,
+        active_epoch: u64,
+        pre_sunset_anchor: Option<(&PreSunsetAnchor, &ChainDomain, &QuorumCommittee)>,
+    ) -> Result<bool, String> {
+        if self.refuses_releases {
+            return Err(REFUSING_RELEASES.to_owned());
+        }
+        let mut checkpoint = ReleaseAuthorityCheckpoint::from_text(text)
+            .ok_or_else(|| "malformed release authority checkpoint".to_owned())?;
+        let root = *self.chain.root();
+        let ck_digest = checkpoint.checkpoint_digest();
+
+        let new_chain = if let Some(&(trusted_seal_id, trusted_seal_epoch)) =
+            self.trusted_checkpoint_digests.get(&ck_digest)
+        {
+            if checkpoint.anchor_seal_hash != Some(trusted_seal_id)
+                || checkpoint
+                    .seal_anchor_epoch
+                    .is_some_and(|ep| ep != trusted_seal_epoch)
+            {
+                return Err(
+                    "SECURITY ALERT: refused release authority checkpoint with mismatched seal anchor"
+                        .to_owned(),
+                );
+            }
+            // RB1-H1: `checkpoint_digest()` does NOT cover peer-supplied `proof_rotations`.
+            // Strip `proof_rotations` UNLESS `verify_checkpoint_against_root` also succeeds over
+            // them so forged or partial `proof_rotations` can NEVER be persisted into
+            // `authority_chain.txt` (which would fail verification and reset to `root` on restart).
+            if !checkpoint.proof_rotations.is_empty()
+                && checkpoint
+                    .verify_checkpoint_against_root(
+                        &root,
+                        Some(EpochId(active_epoch)),
+                        pre_sunset_anchor,
+                    )
+                    .is_err()
+            {
+                checkpoint.proof_rotations.clear();
+            }
+            ReleaseAuthorityChain::try_from_trusted_checkpoint_digest(
+                checkpoint.clone(),
+                &root,
+                &ck_digest,
+            )
+            .map_err(|why| format!("SECURITY ALERT: refused release authority checkpoint: {why}"))?
+        } else if !checkpoint.proof_rotations.is_empty() {
+            ReleaseAuthorityChain::try_from_verified_checkpoint(
+                checkpoint.clone(),
+                &root,
+                Some(EpochId(active_epoch)),
+                pre_sunset_anchor,
+            )
+            .map_err(|why| format!("SECURITY ALERT: refused release authority checkpoint: {why}"))?
+        } else {
+            return Err(
+                "SECURITY ALERT: refused unanchored pruned release authority checkpoint".to_owned(),
+            );
+        };
+
+        self.install_verified_checkpoint_chain(
+            new_chain,
+            &checkpoint,
+            active_epoch,
+            pre_sunset_anchor,
+        )
+    }
+
+    /// Directly verifies a (possibly pruned) [`ReleaseAuthorityCheckpoint`] text against a
+    /// finalized on-chain [`SealHeader`] + [`SealCertificate`] and installs it if it advances or
+    /// anchors this node's authority chain (`S4-07`).
+    pub fn ingest_sealed_authority_checkpoint(
+        &mut self,
+        text: &str,
+        seal_header: &SealHeader,
+        seal_cert: &SealCertificate,
+        chain_domain: &ChainDomain,
+        committee: &QuorumCommittee,
+        active_epoch: u64,
+    ) -> Result<bool, String> {
+        if self.refuses_releases {
+            return Err(REFUSING_RELEASES.to_owned());
+        }
+        let mut checkpoint = ReleaseAuthorityCheckpoint::from_text(text)
+            .ok_or_else(|| "malformed release authority checkpoint".to_owned())?;
+        let root = *self.chain.root();
+        // RB1-H1: Strip peer-supplied `proof_rotations` UNLESS `verify_checkpoint_against_root`
+        // also succeeds over them so forged/partial `proof_rotations` are never persisted into
+        // `authority_chain.txt` or indexed past bounds.
+        if !checkpoint.proof_rotations.is_empty()
+            && checkpoint
+                .verify_checkpoint_against_root(&root, Some(EpochId(active_epoch)), None)
+                .is_err()
+        {
+            checkpoint.proof_rotations.clear();
+        }
+        let new_chain = ReleaseAuthorityChain::try_from_sealed_checkpoint(
+            checkpoint.clone(),
+            &root,
+            seal_header,
+            seal_cert,
+            chain_domain,
+            committee,
+        )
+        .map_err(|why| {
+            format!("SECURITY ALERT: refused sealed release authority checkpoint: {why}")
+        })?;
+        let seal_id = PreSunsetAnchor::seal_header_id(chain_domain, seal_header);
+        self.note_trusted_seal_checkpoint_digest(
+            checkpoint.checkpoint_digest(),
+            seal_id,
+            seal_header.epoch.0,
+        );
+        self.install_verified_checkpoint_chain(new_chain, &checkpoint, active_epoch, None)
+    }
+
+    /// Enforces strict prefix continuity (`EX-07`) BEFORE installing an incoming verified
+    /// [`ReleaseAuthorityCheckpoint`]: `self.chain` MUST be an exact prefix of `checkpoint` (or
+    /// `checkpoint` an exact prefix of `self.chain`), rejecting any competing branch signed by a
+    /// compromised retired founder `K0` or retired multisig `M_k` with `RotationRefused::Conflict`.
+    pub(crate) fn verify_checkpoint_prefix_continuity(
+        &self,
+        checkpoint: &ReleaseAuthorityCheckpoint,
+    ) -> Result<(), String> {
+        const CONFLICT_ERR: &str = "SECURITY ALERT: conflicting release authority checkpoint fork (RotationRefused::Conflict)";
+
+        if checkpoint.root != *self.chain.root() {
+            return Err(CONFLICT_ERR.to_owned());
+        }
+        let cur_total = self.chain.total_rotations();
+        if cur_total == 0 {
+            return Ok(());
+        }
+        let cur_compacted = self.chain.compacted_rotations();
+        let ck_total = checkpoint.compacted_rotations;
+        let cur_ck = self.chain.checkpoint();
+
+        let root_fp = authority_fingerprint_via_protocol(self.chain.root())
+            .ok_or_else(|| CONFLICT_ERR.to_owned())?;
+        let head_fp = authority_fingerprint_via_protocol(self.chain.head())
+            .ok_or_else(|| CONFLICT_ERR.to_owned())?;
+
+        // 1. Build rotation-indexed chronological FIFO authority fingerprints for `self.chain`
+        //    and `checkpoint` (`CR-07`), verifying exact equality at every overlapping index.
+        let mut self_fps: BTreeMap<u64, Hash32> = BTreeMap::new();
+        self_fps.insert(0, root_fp);
+        if let Some(tail) = cur_ck.seen_authority_hashes.get(1..)
+            && !tail.is_empty()
+        {
+            let tail_len = tail.len() as u64;
+            if tail_len > cur_compacted {
+                return Err(CONFLICT_ERR.to_owned());
+            }
+            let start_idx = cur_compacted - tail_len + 1;
+            for (offset, &fp) in tail.iter().enumerate() {
+                self_fps.insert(start_idx + offset as u64, fp);
+            }
+        }
+        for (offset, rot) in self.chain.rotations().iter().enumerate() {
+            let next = rot
+                .next_authority()
+                .ok_or_else(|| CONFLICT_ERR.to_owned())?;
+            let fp =
+                authority_fingerprint_via_protocol(&next).ok_or_else(|| CONFLICT_ERR.to_owned())?;
+            self_fps.insert(cur_compacted + 1 + offset as u64, fp);
+        }
+
+        if checkpoint.seen_authority_hashes.first() != Some(&root_fp) {
+            return Err(CONFLICT_ERR.to_owned());
+        }
+        let mut ck_fps: BTreeMap<u64, Hash32> = BTreeMap::new();
+        ck_fps.insert(0, root_fp);
+        if let Some(tail) = checkpoint.seen_authority_hashes.get(1..)
+            && !tail.is_empty()
+        {
+            let tail_len = tail.len() as u64;
+            if tail_len > ck_total {
+                return Err(CONFLICT_ERR.to_owned());
+            }
+            let start_idx = ck_total - tail_len + 1;
+            for (offset, &fp) in tail.iter().enumerate() {
+                ck_fps.insert(start_idx + offset as u64, fp);
+            }
+        }
+
+        for (&rot_idx, &self_fp) in &self_fps {
+            if let Some(&ck_fp) = ck_fps.get(&rot_idx)
+                && ck_fp != self_fp
+            {
+                return Err(CONFLICT_ERR.to_owned());
+            }
+        }
+
+        // Whenever `self.chain.head()` lies inside `checkpoint`'s retained FIFO window, `checkpoint`
+        // MUST contain `*self.chain.head()` at exact rotation index `cur_total`!
+        if ck_total >= cur_total
+            && ck_total.saturating_sub(cur_total) < MAX_RELEASE_POLICY_REPLAY_ROTATIONS as u64
+            && ck_fps.get(&cur_total) != Some(&head_fp)
+        {
+            return Err(CONFLICT_ERR.to_owned());
+        }
+
+        // Whenever `checkpoint` stops at or before `self.chain`'s head, its `checkpoint_authority`
+        // MUST match `self.chain`'s exact authority at step `ck_total`!
+        if ck_total <= cur_total && ck_total >= cur_compacted {
+            let delta =
+                usize::try_from(ck_total - cur_compacted).map_err(|_| CONFLICT_ERR.to_owned())?;
+            let expected_auth = if delta == 0 {
+                cur_ck.checkpoint_authority
+            } else {
+                self.chain
+                    .rotations()
+                    .get(delta - 1)
+                    .and_then(ReleasePolicyRotation::next_authority)
+                    .ok_or_else(|| CONFLICT_ERR.to_owned())?
+            };
+            if checkpoint.checkpoint_authority != expected_auth {
+                return Err(CONFLICT_ERR.to_owned());
+            }
+        }
+
+        // 2. For unpruned checkpoints carrying `proof_rotations`, require exact total length
+        //    (`proof_rotations.len() == ck_total`, rejecting partial arrays) and enforce exact
+        //    rotation-by-rotation prefix equality using strictly safe `.get(...)` indexing (`RB1-H1`).
+        if !checkpoint.proof_rotations.is_empty() {
+            let expected_len = usize::try_from(ck_total).unwrap_or(usize::MAX);
+            if checkpoint.proof_rotations.len() != expected_len {
+                return Err(CONFLICT_ERR.to_owned());
+            }
+            let overlap =
+                usize::try_from(cur_total.min(ck_total)).map_err(|_| CONFLICT_ERR.to_owned())?;
+            if !cur_ck.proof_rotations.is_empty() {
+                let comp_overlap = overlap.min(cur_ck.proof_rotations.len());
+                let ck_prefix = checkpoint
+                    .proof_rotations
+                    .get(..comp_overlap)
+                    .ok_or_else(|| CONFLICT_ERR.to_owned())?;
+                let cur_prefix = cur_ck
+                    .proof_rotations
+                    .get(..comp_overlap)
+                    .ok_or_else(|| CONFLICT_ERR.to_owned())?;
+                if ck_prefix != cur_prefix {
+                    return Err(CONFLICT_ERR.to_owned());
+                }
+            }
+            if (overlap as u64) > cur_compacted {
+                let c = usize::try_from(cur_compacted).map_err(|_| CONFLICT_ERR.to_owned())?;
+                let active_overlap = overlap
+                    .checked_sub(c)
+                    .ok_or_else(|| CONFLICT_ERR.to_owned())?;
+                let ck_active = checkpoint
+                    .proof_rotations
+                    .get(c..overlap)
+                    .ok_or_else(|| CONFLICT_ERR.to_owned())?;
+                let cur_active = self
+                    .chain
+                    .rotations()
+                    .get(..active_overlap)
+                    .ok_or_else(|| CONFLICT_ERR.to_owned())?;
+                if ck_active != cur_active {
+                    return Err(CONFLICT_ERR.to_owned());
+                }
+            }
+            if ck_total > cur_total {
+                let n = usize::try_from(cur_total).map_err(|_| CONFLICT_ERR.to_owned())?;
+                let prev_rot = n
+                    .checked_sub(1)
+                    .and_then(|idx| checkpoint.proof_rotations.get(idx))
+                    .ok_or_else(|| CONFLICT_ERR.to_owned())?;
+                let next_rot = checkpoint
+                    .proof_rotations
+                    .get(n)
+                    .ok_or_else(|| CONFLICT_ERR.to_owned())?;
+                if prev_rot.next_authority() != Some(*self.chain.head())
+                    || next_rot.previous != *self.chain.head()
+                {
+                    return Err(CONFLICT_ERR.to_owned());
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn install_verified_checkpoint_chain(
+        &mut self,
+        mut new_chain: ReleaseAuthorityChain,
+        checkpoint: &ReleaseAuthorityCheckpoint,
+        active_epoch: u64,
+        pre_sunset_anchor: Option<(&PreSunsetAnchor, &ChainDomain, &QuorumCommittee)>,
+    ) -> Result<bool, String> {
+        const CONFLICT_ERR: &str = "SECURITY ALERT: conflicting release authority checkpoint fork (RotationRefused::Conflict)";
+
+        // `EX-07`: Verify strict prefix continuity BEFORE replaying or installing `new_chain` so
+        // a compromised retired founder `K0` or retired multisig `M_k` can NEVER fork from an
+        // earlier rotation and overwrite `self.chain` with a competing longer branch!
+        self.verify_checkpoint_prefix_continuity(checkpoint)?;
+
+        let prev_total_rotations = self.chain.total_rotations();
+        let prev_compacted_rotations = self.chain.compacted_rotations();
+        if new_chain.compacted_rotations() < prev_compacted_rotations {
+            return Err(
+                "SECURITY ALERT: refused stale release authority checkpoint rollback".to_owned(),
+            );
+        }
+
+        // Replay any already-verified trailing active rotations from `self.chain` that lie after
+        // `checkpoint.compacted_rotations` so accepting a prefix compaction never discards newer
+        // verified steps; fail closed with `Conflict` if any trailing rotation diverges!
+        if checkpoint.compacted_rotations < prev_total_rotations {
+            let delta = usize::try_from(checkpoint.compacted_rotations - prev_compacted_rotations)
+                .map_err(|_| CONFLICT_ERR.to_owned())?;
+            let trailing = self
+                .chain
+                .rotations()
+                .get(delta..)
+                .ok_or_else(|| CONFLICT_ERR.to_owned())?;
+            for rot in trailing {
+                if new_chain
+                    .extend_with_anchor(rot.clone(), active_epoch, pre_sunset_anchor)
+                    .is_err()
+                {
+                    return Err(CONFLICT_ERR.to_owned());
+                }
+            }
+        }
+
+        if new_chain.total_rotations() < prev_total_rotations
+            || new_chain.compacted_rotations() < prev_compacted_rotations
+        {
+            return Err(
+                "SECURITY ALERT: refused stale release authority checkpoint rollback".to_owned(),
+            );
+        }
+
+        // At equal rotation height, `new_chain` MUST have the exact same head and cumulative
+        // SHAKE256 `policy_chain_hash()` as `self.chain`; any divergence is a fork conflict!
+        if new_chain.total_rotations() == prev_total_rotations
+            && (*new_chain.head() != *self.chain.head()
+                || new_chain.policy_chain_hash() != self.chain.policy_chain_hash())
+        {
+            return Err(CONFLICT_ERR.to_owned());
+        }
+
+        let current_ck = self.chain.checkpoint();
+        let unchanged = new_chain.total_rotations() == prev_total_rotations
+            && *new_chain.head() == *self.chain.head()
+            && new_chain.policy_chain_hash() == self.chain.policy_chain_hash()
+            && new_chain.compacted_rotations() == prev_compacted_rotations
+            && new_chain.checkpoint().anchor_seal_hash == current_ck.anchor_seal_hash
+            && new_chain.seal_anchor_epoch() == self.chain.seal_anchor_epoch();
+        if unchanged {
+            return Ok(false);
+        }
+
+        let dir = self.releases_dir();
+        fs::create_dir_all(&dir).map_err(|err| {
+            format!("failed to create releases dir for authority checkpoint: {err}")
+        })?;
+        let chain_path = dir.join(AUTHORITY_CHAIN_FILE);
+        let prev_chain_text = self.chain.to_checkpointed_text();
+        durable_write(&chain_path, &new_chain.to_checkpointed_text())
+            .map_err(|err| format!("failed to persist release authority checkpoint: {err}"))?;
+
+        // `EX-07` / `HI-29`: Only advance `last_custodian_activity_epoch` on verified monotonic
+        // rotation progress (`new_chain.total_rotations() > prev_total_rotations`) with an epoch
+        // bounded by `active_epoch`, never moving backwards and rolling back on disk write failure.
+        if new_chain.total_rotations() > prev_total_rotations
+            && let Some(ep) = checkpoint.last_compacted_epoch
+            && ep <= active_epoch
+            && let Err(err) = self.note_custodian_activity(ep)
+        {
+            let _ = durable_write(&chain_path, &prev_chain_text);
+            return Err(format!(
+                "failed to persist custodian activity epoch for authority checkpoint: {err}"
+            ));
+        }
+
+        self.chain = new_chain;
+        Ok(true)
     }
 
     /// Re-verifies and reloads `<data_dir>/releases/authority_chain.txt` at the current consensus
@@ -533,23 +1134,32 @@ impl NodeSwarmUpdater {
             .ok_or_else(|| "malformed release policy rotation".to_owned())?;
         let rot_digest = rotation.signing_digest();
         let accepted_epoch = rotation.rotation_epoch.unwrap_or(active_epoch);
-        let added = self
-            .chain
+        let mut staged = self.chain.clone();
+        let added = staged
             .extend_with_anchor(rotation, active_epoch, pre_sunset_anchor)
             .map_err(|why| format!("SECURITY ALERT: refused release policy rotation: {why}"))?;
         if added {
-            self.note_custodian_activity(active_epoch);
             let dir = self.releases_dir();
-            let _ = fs::create_dir_all(&dir);
-            let _ = persist_rotation_acceptance_epoch(
+            fs::create_dir_all(&dir).map_err(|err| {
+                format!("failed to create releases dir for policy rotation: {err}")
+            })?;
+            let chain_path = dir.join(AUTHORITY_CHAIN_FILE);
+            let prev_chain_text = self.chain.to_checkpointed_text();
+            persist_rotation_acceptance_epoch(
                 &dir.join(AUTHORITY_CHAIN_EPOCHS_FILE),
                 rot_digest,
                 accepted_epoch,
-            );
-            let _ = durable_write(
-                &dir.join(AUTHORITY_CHAIN_FILE),
-                &self.chain.to_checkpointed_text(),
-            );
+            )
+            .map_err(|err| format!("failed to persist rotation acceptance epoch: {err}"))?;
+            durable_write(&chain_path, &staged.to_checkpointed_text())
+                .map_err(|err| format!("failed to persist release authority chain: {err}"))?;
+            if let Err(err) = self.note_custodian_activity(active_epoch) {
+                let _ = durable_write(&chain_path, &prev_chain_text);
+                return Err(format!(
+                    "failed to persist custodian activity epoch for policy rotation: {err}"
+                ));
+            }
+            self.chain = staged;
             eprintln!(
                 "[self-update] release authority is now {}:{}",
                 self.chain.head().classical_pubkey_hex(),
@@ -574,30 +1184,42 @@ impl NodeSwarmUpdater {
         let signal = ReleaseBuildSignal::from_text(text)
             .ok_or_else(|| "malformed build signal".to_owned())?;
         let weights = self.active_miner_eligibility_weights();
+        let prev_signals = self.signals.clone();
+        let prev_signer_active = self.signer_active_signal.clone();
+        let prev_persisted_counts = self.persisted_signal_counts.clone();
+        let prev_compact = self.compact_compute_window.clone();
         let mut evicted = None;
         let added = self
             .signals
             .add(&signal, &weights, &mut evicted)
             .map_err(|why| format!("refused build signal: {why:?}"))?;
         let signals_dir = self.releases_dir().join(SIGNALS_DIR);
-        if let Some(gone) = evicted {
-            self.persisted_signal_counts.remove(&gone);
-            self.signer_active_signal
-                .retain(|_, (signed_digest, _)| *signed_digest != gone);
-            let _ = fs::remove_file(signals_dir.join(format!("{}.log", gone.to_hex())));
-            let _ = fs::remove_dir_all(signals_dir.join(gone.to_hex()));
-        }
         if added {
             let digest = signal.signed_digest();
+            let log_path = self.signal_log_path(&digest);
+            let current_count = self
+                .persisted_signal_counts
+                .get(&digest)
+                .copied()
+                .unwrap_or(0);
+            if current_count < MAX_SIGNERS_PER_RELEASE_DIGEST
+                && let Err(err) = fs::create_dir_all(&signals_dir)
+                    .and_then(|()| append_compact_signal(&log_path, &signal.to_text()))
+            {
+                self.signals = prev_signals;
+                return Err(format!("failed to persist build signal: {err}"));
+            }
+            if let Some(gone) = evicted {
+                self.persisted_signal_counts.remove(&gone);
+                self.signer_active_signal
+                    .retain(|_, (signed_digest, _)| *signed_digest != gone);
+                let _ = fs::remove_file(signals_dir.join(format!("{}.log", gone.to_hex())));
+                let _ = fs::remove_dir_all(signals_dir.join(gone.to_hex()));
+            }
             self.signer_active_signal
                 .insert(signal.signer_address(), (digest, signal.build_hash));
-            let log_path = self.signal_log_path(&digest);
-            let count = self.persisted_signal_counts.entry(digest).or_insert(0);
-            if *count < MAX_SIGNERS_PER_RELEASE_DIGEST {
-                let _ = fs::create_dir_all(&signals_dir);
-                if append_compact_signal(&log_path, &signal.to_text()).is_ok() {
-                    *count += 1;
-                }
+            if current_count < MAX_SIGNERS_PER_RELEASE_DIGEST {
+                *self.persisted_signal_counts.entry(digest).or_insert(0) += 1;
             }
             if !self.has_external_compact_tallies
                 && self.compute_window.last_epoch().is_some()
@@ -607,18 +1229,37 @@ impl NodeSwarmUpdater {
                     &self.compute_window,
                     &self.signals,
                 );
-                self.save_compact_compute_window();
+                if let Err(err) = self.save_compact_compute_window() {
+                    self.signals = prev_signals;
+                    self.signer_active_signal = prev_signer_active;
+                    self.persisted_signal_counts = prev_persisted_counts;
+                    self.compact_compute_window = prev_compact;
+                    return Err(format!(
+                        "failed to persist compact compute window after build signal: {err}"
+                    ));
+                }
             }
             self.refresh_backing(self.last_observed_compute_epoch().unwrap_or(0));
+        } else if let Some(gone) = evicted {
+            self.persisted_signal_counts.remove(&gone);
+            self.signer_active_signal
+                .retain(|_, (signed_digest, _)| *signed_digest != gone);
+            let _ = fs::remove_file(signals_dir.join(format!("{}.log", gone.to_hex())));
+            let _ = fs::remove_dir_all(signals_dir.join(gone.to_hex()));
         }
         Ok(added)
     }
 
-    pub(super) fn note_custodian_activity(&mut self, epoch: u64) {
+    pub(super) fn note_custodian_activity(&mut self, epoch: u64) -> io::Result<()> {
         if epoch > self.last_custodian_activity_epoch {
+            let prev = self.last_custodian_activity_epoch;
             self.last_custodian_activity_epoch = epoch;
-            self.save_handover_state();
+            if let Err(err) = self.save_handover_state() {
+                self.last_custodian_activity_epoch = prev;
+                return Err(err);
+            }
         }
+        Ok(())
     }
 
     /// Whether `manifest` is authorized for ingestion/staging at `epoch` AND conforms to the
@@ -783,7 +1424,9 @@ impl NodeSwarmUpdater {
         eprintln!(
             "[self-update] the ledger recorded the Phase 2 thresholds at epoch {epoch}: releases now require >= 85% sealed compute supermajority (keyholder-free Phase 2 enabled)"
         );
-        self.save_handover_state();
+        if let Err(err) = self.save_handover_state() {
+            eprintln!("[self-update] warning: failed persisting Phase 2 handover state: {err}");
+        }
         self.refresh_backing(self.last_observed_compute_epoch().unwrap_or(epoch));
     }
 
@@ -836,8 +1479,10 @@ impl NodeSwarmUpdater {
                     .iter()
                     .map(|&(author, w)| (author, u64::try_from(w).unwrap_or(u64::MAX))),
             );
-            if observed_legacy {
-                self.persist_legacy_compute_window_if_small(bucket_before);
+            if observed_legacy
+                && let Err(err) = self.persist_legacy_compute_window_if_small(bucket_before)
+            {
+                eprintln!("[self-update] warning: failed persisting legacy compute window: {err}");
             }
             if merge_offchain_signals && !self.signer_active_signal.is_empty() {
                 let mut merged_digests: BTreeMap<Hash32, u128> =
@@ -895,28 +1540,31 @@ impl NodeSwarmUpdater {
         if !self.compact_compute_window.observe_epoch(tally) {
             return false;
         }
-        self.save_compact_compute_window();
+        if let Err(err) = self.save_compact_compute_window() {
+            eprintln!("[self-update] warning: failed persisting compact compute window: {err}");
+        }
         self.refresh_backing(epoch);
         true
     }
 
-    fn persist_legacy_compute_window_if_small(&self, bucket_before: Option<u64>) {
+    fn persist_legacy_compute_window_if_small(&self, bucket_before: Option<u64>) -> io::Result<()> {
         // Preserve legacy text persistence only while miner cardinality is small so large fleets
         // never hit `MAX_COMPUTE_WINDOW_TEXT_BYTES` restart self-wipes (`[S3-04]`).
         if self.compute_window.weights().len() <= MAX_LEGACY_COMPUTE_WINDOW_PERSIST_MINERS {
             let dir = self.releases_dir();
-            let _ = fs::create_dir_all(&dir);
+            fs::create_dir_all(&dir)?;
             if self.compute_window.open_bucket() != bucket_before {
-                let _ = durable_write(
+                durable_write(
                     &dir.join(COMPUTE_WINDOW_FILE),
                     &self.compute_window.closed_buckets_text(),
-                );
+                )?;
             }
-            let _ = durable_write(
+            durable_write(
                 &dir.join(COMPUTE_WINDOW_OPEN_FILE),
                 &self.compute_window.open_bucket_text(),
-            );
+            )?;
         }
+        Ok(())
     }
 
     /// Adds a sealed epoch to the compute window, takes the handover if the ledger recorded it,
@@ -950,8 +1598,12 @@ impl NodeSwarmUpdater {
             self.compact_compute_window =
                 CompactSealedComputeWindow::from_legacy_window(&self.compute_window, &self.signals);
         }
-        self.save_compact_compute_window();
-        self.persist_legacy_compute_window_if_small(bucket_before);
+        if let Err(err) = self.save_compact_compute_window() {
+            eprintln!("[self-update] warning: failed persisting compact compute window: {err}");
+        }
+        if let Err(err) = self.persist_legacy_compute_window_if_small(bucket_before) {
+            eprintln!("[self-update] warning: failed persisting legacy compute window: {err}");
+        }
         self.refresh_backing(epoch);
     }
 
@@ -974,8 +1626,10 @@ impl NodeSwarmUpdater {
         for b in &backed {
             self.backed_since.entry(*b).or_insert(epoch);
         }
-        if self.backed_since != before {
-            self.save_handover_state();
+        if self.backed_since != before
+            && let Err(err) = self.save_handover_state()
+        {
+            eprintln!("[self-update] warning: failed persisting handover backing state: {err}");
         }
     }
 
@@ -1002,12 +1656,15 @@ impl NodeSwarmUpdater {
                 }
             }
         }
-        if persist_changes && self.backed_since != before {
-            self.save_handover_state();
+        if persist_changes
+            && self.backed_since != before
+            && let Err(err) = self.save_handover_state()
+        {
+            eprintln!("[self-update] warning: failed persisting pruned handover state: {err}");
         }
     }
 
-    fn save_handover_state(&self) {
+    fn save_handover_state(&self) -> io::Result<()> {
         let mut text = String::new();
         if let ReleaseAuthorityPhase::Network {
             keys_retired_at_epoch,
@@ -1029,13 +1686,17 @@ impl NodeSwarmUpdater {
             // WAL Audit M-2: Remove stale `handover.txt` when all entries clear so old `backed=`
             // lines cannot resurrect on restart.
             if crate::binary_swap::ensure_not_symlink(&path).is_ok() {
-                let _ = fs::remove_file(&path);
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
             }
-            return;
+            return Ok(());
         }
         let dir = self.releases_dir();
-        let _ = fs::create_dir_all(&dir);
-        let _ = durable_write(&path, &text);
+        fs::create_dir_all(&dir)?;
+        durable_write(&path, &text)
     }
 
     /// Reads the handover state, compute window, signals, and replacement-policy chain from
@@ -1116,10 +1777,17 @@ impl NodeSwarmUpdater {
         self.compact_compute_window = compact_window;
         self.prefer_work_tallies =
             loaded_from_compact && self.compute_window.last_epoch().is_none();
+        let signal_hashes = self.signals.build_hashes();
+        let has_in_share_compact_digests = self
+            .compact_compute_window
+            .tracked_digests()
+            .iter()
+            .any(|(d, w)| *w > 0 && !signal_hashes.contains(d));
         self.has_external_compact_tallies = loaded_from_compact
             && (self.compute_window.last_epoch().is_none()
                 || self.compact_compute_window.total_physical_ponc_work()
-                    > self.compute_window.total_weight());
+                    > self.compute_window.total_weight()
+                || has_in_share_compact_digests);
         self.compact_before_last_legacy = None;
         self.prune_stale_backed_since(!(legacy_mismatch || compact_mismatch));
 
@@ -1403,6 +2071,56 @@ fn read_compact_signal_log(path: &Path) -> io::Result<Vec<String>> {
     }
     let bytes = fs::read(path)?;
     Ok(decode_signal_log(&bytes).unwrap_or_default())
+}
+
+/// Parses `SealHeader::extensions` sequentially by canonical framed record boundaries,
+/// extracting verified `XCRC` (`CHECKPOINT_SEAL_EXT_MAGIC || 32-byte digest`) records while
+/// cleanly stepping past `XCRP` (`PRE_SUNSET_ROTATION_EXT_MAGIC || 32-byte digest`) records and
+/// failing closed (`break`) on any unknown/unrelated extension tag or truncated trailing bytes.
+///
+/// Unlike an unstructured `.windows(36)` byte scan, raw `b"XCRC" || <32 bytes>` sequences
+/// embedded inside an unrelated TLV extension payload or inside an `XCRP` digest are NEVER
+/// misidentified as trusted checkpoint commitments (`S3-DIFF-REDTEAM` P2 #6).
+fn extract_framed_seal_checkpoint_digests(extensions: &[u8]) -> Vec<Hash32> {
+    const FIXED_COMMITMENT_RECORD_LEN: usize = 4 + 32;
+    let mut found = Vec::new();
+    let mut pos = 0usize;
+    while pos < extensions.len() {
+        let Some(tag) = extensions.get(pos..pos + 4) else {
+            break;
+        };
+        if tag == CHECKPOINT_SEAL_EXT_MAGIC {
+            let Some(digest_slice) = extensions.get(pos + 4..pos + FIXED_COMMITMENT_RECORD_LEN)
+            else {
+                break;
+            };
+            let mut raw = [0u8; 32];
+            raw.copy_from_slice(digest_slice);
+            let digest = Hash32(raw);
+            if !found.contains(&digest) {
+                found.push(digest);
+            }
+            pos += FIXED_COMMITMENT_RECORD_LEN;
+        } else if tag == PRE_SUNSET_ROTATION_EXT_MAGIC {
+            if pos + FIXED_COMMITMENT_RECORD_LEN > extensions.len() {
+                break;
+            }
+            pos += FIXED_COMMITMENT_RECORD_LEN;
+        } else {
+            break;
+        }
+    }
+    found
+}
+
+/// Computes `xcr-protocol`'s canonical authority fingerprint by delegating directly to
+/// [`ReleaseAuthorityChain::new`] + [`ReleaseAuthorityChain::checkpoint`] (zero hash duplication).
+fn authority_fingerprint_via_protocol(auth: &ReleaseAuthority) -> Option<Hash32> {
+    ReleaseAuthorityChain::new(*auth)
+        .checkpoint()
+        .seen_authority_hashes
+        .into_iter()
+        .next()
 }
 
 /// Writes `text` to `path` through a synced unique temporary file, refusing symlinks, so a crash

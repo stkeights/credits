@@ -120,6 +120,7 @@ fn epidemic_gossip_bounds_fanout_and_per_peer_outbox_prevents_saturation() {
                 hello: Some((1, 1, 1)),
                 hello_sent: true,
                 hello_sent_at: now,
+                last_hello_sent: Some(now),
                 since: now,
                 outbound: i % 2 == 0,
             },

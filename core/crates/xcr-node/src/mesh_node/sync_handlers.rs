@@ -41,10 +41,141 @@ use xcr_epoch_kernel::seal_chain::{
 };
 use xcr_primitives::StateCommitment;
 
-/// Idle retention window for `O(1)`-RAM on-disk served sync snapshots (`[S2-EXIST-3]`).
-const DISK_SYNC_SNAPSHOT_IDLE: Duration = Duration::from_secs(3_600);
+/// Decodes one staging SSTable KV record back into `finished` / `staged_contract_records` /
+/// `staged_stealth_v3`, failing closed on malformed `StealthOutputV3`, `ContractRecord`,
+/// `KeyBundle`, or `MinerBalance` values (`CR-14`, `RB1-H3`).
+pub(super) fn rehydrate_staged_sync_record(
+    k: &[u8],
+    v: &[u8],
+    finished: &mut InFlightWanSync,
+    staged_contract_records: &mut Vec<WalRecord>,
+    staged_stealth_v3: &mut Vec<SyncedStealthOutputV3>,
+) -> io::Result<()> {
+    if let Some(addr_bytes) = k.strip_prefix(xcr_wal_store::COLD_ACCOUNT_PREFIX)
+        && addr_bytes.len() == 32
+        && let Some(WalRecord::UpsertAccount {
+            address,
+            public_key,
+            state,
+        }) = WalRecord::decode(xcr_wal_store::TAG_UPSERT_ACCOUNT, v)
+    {
+        finished
+            .accounts
+            .entry(address)
+            .or_insert(StoredAccount { public_key, state });
+    } else if let Some(addr_bytes) = k.strip_prefix(STAGING_UTXO_PREFIX)
+        && addr_bytes.len() == 32
+        && v.len() == 16
+        && let (Ok(addr_arr), Ok(bits_arr)) =
+            (<[u8; 32]>::try_from(addr_bytes), <[u8; 16]>::try_from(v))
+    {
+        let addr = Address::from_bytes(addr_arr);
+        let bits = u128::from_le_bytes(bits_arr);
+        finished
+            .stealth_utxos
+            .entry(addr)
+            .or_insert(Amount::from_bits(bits));
+    } else if let Some(nf_bytes) = k.strip_prefix(STAGING_NULLIFIER_PREFIX)
+        && nf_bytes.len() == 32
+        && let Ok(nf_arr) = <[u8; 32]>::try_from(nf_bytes)
+    {
+        finished.spent_nullifiers.insert(Hash32::from_bytes(nf_arr));
+    } else if let Some(tx_bytes) = k.strip_prefix(STAGING_TX_PREFIX)
+        && tx_bytes.len() == 32
+        && let Ok(tx_arr) = <[u8; 32]>::try_from(tx_bytes)
+    {
+        finished.finalized_txs.insert(Hash32::from_bytes(tx_arr));
+    } else if k.starts_with(STAGING_STEALTH_V3_PREFIX) {
+        let mut pos = 0usize;
+        let Some(SyncItem::StealthOutputV3 {
+            one_time_address,
+            kem_ciphertext,
+            ephemeral_x25519,
+            view_tag,
+            memo_encrypted,
+            janus_tag,
+            out_ciphertext,
+            epoch,
+        }) = SyncItem::decode_from(v, &mut pos)
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged StealthOutputV3 record could not be decoded",
+            ));
+        };
+        if pos != v.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged StealthOutputV3 record has trailing bytes",
+            ));
+        }
+        staged_stealth_v3.push(SyncedStealthOutputV3 {
+            one_time_address,
+            kem_ciphertext,
+            ephemeral_x25519,
+            view_tag,
+            memo_encrypted,
+            janus_tag,
+            out_ciphertext,
+            epoch,
+        });
+    } else if k.starts_with(STAGING_CONTRACT_PREFIX) {
+        let Some(rec) = WalRecord::from_tagged_bytes(v) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged contract record could not be decoded",
+            ));
+        };
+        staged_contract_records.push(rec);
+    } else if let Some(addr_bytes) = k.strip_prefix(STAGING_KEY_BUNDLE_PREFIX) {
+        let Ok(addr_arr) = <[u8; 32]>::try_from(addr_bytes) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged KeyBundle key has invalid address length",
+            ));
+        };
+        let expected_addr = Address::from_bytes(addr_arr);
+        let mut pos = 0usize;
+        let Some(SyncItem::KeyBundle { address, bundle }) = SyncItem::decode_from(v, &mut pos)
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged KeyBundle record could not be decoded",
+            ));
+        };
+        if pos != v.len() || address != expected_addr {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged KeyBundle record trailing bytes or address mismatch",
+            ));
+        }
+        finished.key_bundles.entry(address).or_insert(bundle);
+    } else if let Some(addr_bytes) = k.strip_prefix(STAGING_MINER_BALANCE_PREFIX) {
+        let (Ok(addr_arr), Ok(bits_arr)) =
+            (<[u8; 32]>::try_from(addr_bytes), <[u8; 16]>::try_from(v))
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "staged MinerBalance record is malformed",
+            ));
+        };
+        let addr = Address::from_bytes(addr_arr);
+        let bits = u128::from_le_bytes(bits_arr);
+        finished
+            .miner_balances
+            .entry(addr)
+            .or_insert(Amount::from_bits(bits));
+    }
+    Ok(())
+}
+
+/// Idle retention window for `O(1)`-RAM on-disk served sync snapshots (`[S2-EXIST-3]`, `S4-04`).
+const DISK_SYNC_SNAPSHOT_IDLE: Duration = Duration::from_secs(6 * 3_600);
 /// Maximum concurrent `O(1)`-RAM on-disk served sync snapshots pinned without RAM blowup.
-const MAX_PINNED_DISK_SYNC_SNAPSHOTS: usize = 16;
+const MAX_PINNED_DISK_SYNC_SNAPSHOTS: usize = 64;
+/// Maximum daily checkpoint snapshots pinned alongside the rolling recent seals (`S4-04`),
+/// eliminating the 16-minute rolling snapshot eviction livelock during multi-hour WAN syncs.
+pub(super) const MAX_PINNED_DAILY_SNAPSHOTS: usize = 7;
 
 impl NodeState {
     pub(super) fn on_sync_chunk_request(
@@ -85,63 +216,14 @@ impl NodeState {
         let data_dir = self.config.cfg.data_dir.clone();
         let seal_chain = &self.durability.seal_chain;
         let snapshot_ref = &self.durability.seal_snapshots[snapshot_idx];
+        let ledger_stealth_utxos = &self.durability.ledger.stealth_utxos;
+        let stealth_announcements = &self.durability.stealth_announcements;
+        let stealth_v3_meta = &self.durability.stealth_v3_meta;
+        let stealth_memos = &self.durability.stealth_memos;
+        let stealth_extra_candidates = &self.durability.stealth_extra_candidates;
+        let stealth_log = &self.durability.stealth_log;
         let circulating_supply = self.durability.ledger.circulating_supply;
         let total_burned = self.durability.ledger.total_burned;
-        // C-10: Collect live V3 stealth outputs (preserving `janus_tag`, `out_ciphertext`, and
-        // `memo_encrypted`) so joining nodes can scan multi-node V3 stealth payments immediately.
-        let mut live_stealth_v3_items: Vec<SyncItem> = Vec::new();
-        for (&addr, (eph, vt, kem_ct)) in &self.durability.stealth_announcements {
-            if self
-                .durability
-                .ledger
-                .stealth_utxos
-                .get(&addr)
-                .is_none_or(|a| a.is_zero())
-            {
-                continue;
-            }
-            let key = stealth_v3_meta_key(eph, *vt, kem_ct);
-            if let Some((janus_tag, out_ct)) = self.durability.stealth_v3_meta.get(&(addr, key)) {
-                let memo_encrypted = self
-                    .durability
-                    .stealth_memos
-                    .get(&addr)
-                    .cloned()
-                    .unwrap_or_default();
-                live_stealth_v3_items.push(SyncItem::StealthOutputV3 {
-                    one_time_address: addr,
-                    kem_ciphertext: kem_ct.clone(),
-                    ephemeral_x25519: *eph,
-                    view_tag: *vt,
-                    memo_encrypted,
-                    janus_tag: *janus_tag,
-                    out_ciphertext: out_ct.clone(),
-                    epoch: at,
-                });
-            }
-            if let Some(extras) = self.durability.stealth_extra_candidates.get(&addr) {
-                for ((ex_eph, ex_vt, ex_ct), ex_memo) in extras {
-                    let ex_key = stealth_v3_meta_key(ex_eph, *ex_vt, ex_ct);
-                    if let Some((janus_tag, out_ct)) =
-                        self.durability.stealth_v3_meta.get(&(addr, ex_key))
-                    {
-                        live_stealth_v3_items.push(SyncItem::StealthOutputV3 {
-                            one_time_address: addr,
-                            kem_ciphertext: ex_ct.clone(),
-                            ephemeral_x25519: *ex_eph,
-                            view_tag: *ex_vt,
-                            memo_encrypted: ex_memo.clone(),
-                            janus_tag: *janus_tag,
-                            out_ciphertext: out_ct.clone(),
-                            epoch: at,
-                        });
-                    }
-                }
-            }
-            if live_stealth_v3_items.len() >= MAX_SYNC_STEALTH_V3_ITEMS {
-                break;
-            }
-        }
         let served = self.durability.sync_snapshots.serve_with_limits(
             snapshot_id,
             now,
@@ -149,6 +231,61 @@ impl NodeState {
             MAX_PINNED_DISK_SYNC_SNAPSHOTS,
             || (at, commitment, chain_key),
             || {
+                // [HI-23] / [RB1-H4]: Build `live_stealth_v3_items` strictly inside the lazy
+                // cache-miss closure and fall back to `stealth_log` on disk whenever a live
+                // unspent V3 entry was FIFO-evicted from hot RAM!
+                let mut live_stealth_v3_items: Vec<SyncItem> = Vec::new();
+                for (&addr, (eph, vt, kem_ct)) in stealth_announcements {
+                    if ledger_stealth_utxos.get(&addr).is_none_or(|a| a.is_zero()) {
+                        continue;
+                    }
+                    let key = stealth_v3_meta_key(eph, *vt, kem_ct);
+                    if let Some((janus_tag, out_ct)) = stealth_v3_meta
+                        .get(&(addr, key))
+                        .cloned()
+                        .or_else(|| stealth_log.lookup_v3_meta_on_disk(&(addr, key)))
+                    {
+                        let memo_encrypted = stealth_memos
+                            .get(&addr)
+                            .cloned()
+                            .or_else(|| stealth_log.lookup_memo_on_disk(&addr))
+                            .unwrap_or_default();
+                        live_stealth_v3_items.push(SyncItem::StealthOutputV3 {
+                            one_time_address: addr,
+                            kem_ciphertext: kem_ct.clone(),
+                            ephemeral_x25519: *eph,
+                            view_tag: *vt,
+                            memo_encrypted,
+                            janus_tag,
+                            out_ciphertext: out_ct,
+                            epoch: at,
+                        });
+                    }
+                    if let Some(extras) = stealth_extra_candidates.get(&addr) {
+                        for ((ex_eph, ex_vt, ex_ct), ex_memo) in extras {
+                            let ex_key = stealth_v3_meta_key(ex_eph, *ex_vt, ex_ct);
+                            if let Some((janus_tag, out_ct)) = stealth_v3_meta
+                                .get(&(addr, ex_key))
+                                .cloned()
+                                .or_else(|| stealth_log.lookup_v3_meta_on_disk(&(addr, ex_key)))
+                            {
+                                live_stealth_v3_items.push(SyncItem::StealthOutputV3 {
+                                    one_time_address: addr,
+                                    kem_ciphertext: ex_ct.clone(),
+                                    ephemeral_x25519: *ex_eph,
+                                    view_tag: *ex_vt,
+                                    memo_encrypted: ex_memo.clone(),
+                                    janus_tag,
+                                    out_ciphertext: out_ct,
+                                    epoch: at,
+                                });
+                            }
+                        }
+                    }
+                    if live_stealth_v3_items.len() >= MAX_SYNC_STEALTH_V3_ITEMS {
+                        break;
+                    }
+                }
                 // Stream ValidatorKeyBundles + SealLinks + snapshot state + live V3 stealth outputs
                 // directly into an immutable `XCRSNP01` DiskSnapshotHandle in `O(48 KiB)` RAM
                 // (`[S2-EXIST-4]`, `[C-10]`).
@@ -365,7 +502,9 @@ impl NodeState {
             k.extend_from_slice(xcr_wal_store::COLD_ACCOUNT_PREFIX);
             k.extend_from_slice(address.as_bytes());
             let mut v = Vec::new();
-            item.encode_framed(&mut v);
+            if item.try_encode_framed(&mut v).is_err() {
+                continue;
+            }
             kv_entries.push((k, v));
             used_bytes = used_bytes.saturating_add(item_len);
             items.push(item);
@@ -394,8 +533,13 @@ impl NodeState {
         Ok(Flow::Continue)
     }
 
-    /// Index into `self.seal_snapshots` of the newest snapshot whose commitment the certificate
-    /// of the next seal attests, without forcing materialization of `Vec<SyncItem>`.
+    /// Index into `self.seal_snapshots` of the newest attested snapshot to serve (`C1`).
+    ///
+    /// Always serves the newest attested snapshot so nodes past the first checkpoint interval
+    /// (Epoch 8 on `LocalDevnet`, Epoch 1,440 on `Mainnet`) never reply with a stale daily
+    /// checkpoint that triggers `SyncRefused::NotNewer` livelock. Daily checkpoints remain pinned
+    /// alongside rolling recent seals (`S4-04`) and active `sync_snapshots` streams stay cached
+    /// up to [`MAX_PINNED_DISK_SYNC_SNAPSHOTS`].
     fn attested_seal_snapshot_index(&self) -> Option<(EpochId, StateCommitment, usize)> {
         self.durability
             .seal_snapshots
@@ -503,9 +647,34 @@ impl NodeState {
         };
         let wrote_disk_snp = pinned_snap.disk_handle.is_some();
         self.durability.seal_snapshots.push_back(pinned_snap);
-        while self.durability.seal_snapshots.len() > SEAL_SNAPSHOTS_KEPT {
-            self.durability.seal_snapshots.pop_front();
+        // S4-04: Retain the newest `SEAL_SNAPSHOTS_KEPT` rolling recent snapshots PLUS up to
+        // `MAX_PINNED_DAILY_SNAPSHOTS` (`7`) daily checkpoint snapshots so multi-hour WAN syncs
+        // never hit the 16-minute rolling snapshot eviction livelock.
+        let total = self.durability.seal_snapshots.len();
+        let rolling_start = total.saturating_sub(SEAL_SNAPSHOTS_KEPT);
+        let mut pinned_daily_indices: Vec<usize> = self
+            .durability
+            .seal_snapshots
+            .iter()
+            .enumerate()
+            .filter(|(idx, s)| {
+                *idx < rolling_start
+                    && s.epoch.0 > 0
+                    && xcr_epoch_kernel::seal_chain::is_checkpoint(self.config.cfg.network, s.epoch)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        if pinned_daily_indices.len() > MAX_PINNED_DAILY_SNAPSHOTS {
+            let drop_count = pinned_daily_indices.len() - MAX_PINNED_DAILY_SNAPSHOTS;
+            pinned_daily_indices.drain(..drop_count);
         }
+        let keep_daily_set: BTreeSet<usize> = pinned_daily_indices.into_iter().collect();
+        let mut idx = 0usize;
+        self.durability.seal_snapshots.retain(|_| {
+            let keep = idx >= rolling_start || keep_daily_set.contains(&idx);
+            idx += 1;
+            keep
+        });
         let keep_epochs: Vec<EpochId> = self
             .durability
             .seal_snapshots
@@ -547,8 +716,11 @@ impl NodeState {
             {
                 return Ok(Flow::Continue);
             }
-            // C-3: Handle mirror-peer probe response (page 0) separately without disturbing primary.
-            if self.peers.wan_sync.peer != Some(src) {
+            // C-3 / HI-26: Handle mirror-peer probe response (page 0) separately without
+            // disturbing primary, AND strictly verify `page_assignee.get(&page) == Some(&src)`
+            // before absorbing any mirror page!
+            let is_mirror_sender = self.peers.wan_sync.peer != Some(src);
+            if is_mirror_sender {
                 if self.peers.wan_sync.mirror_probes.remove(&src) {
                     if snapshot_id != 0
                         && page == 0
@@ -562,6 +734,9 @@ impl NodeState {
                 }
                 if self.peers.wan_sync.mirror_peers.get(&src) != Some(&snapshot_id) {
                     self.peers.wan_sync.mirror_peers.remove(&src);
+                    return Ok(Flow::Continue);
+                }
+                if self.peers.wan_sync.page_assignee.get(&page) != Some(&src) {
                     return Ok(Flow::Continue);
                 }
             }
@@ -580,7 +755,7 @@ impl NodeState {
                 self.back_off_sync_peer(src, retry);
                 return Ok(Flow::Continue);
             }
-            let effective_snapshot_id = if self.peers.wan_sync.peer == Some(src) {
+            let effective_snapshot_id = if !is_mirror_sender {
                 snapshot_id
             } else {
                 self.peers.wan_sync.snapshot_id
@@ -610,14 +785,45 @@ impl NodeState {
             match progress {
                 SyncProgress::Ignored => return Ok(Flow::Continue),
                 SyncProgress::OverLimit => {
+                    if is_mirror_sender {
+                        // [HI-26]: Quarantine ONLY the offending mirror peer and reassign `page`
+                        // back to the honest primary peer without aborting primary `wan_sync`!
+                        eprintln!(
+                            "[sync] quarantining corrupted mirror peer {src} on page {page} without aborting primary sync"
+                        );
+                        self.peers.wan_sync.mirror_peers.remove(&src);
+                        self.peers.wan_sync.page_assignee.retain(|_, p| *p != src);
+                        self.peers.wan_sync.requested.remove(&page);
+                        self.record_peer_misbehavior(src, 2);
+                        self.record_failed_sync_peer(src, now_page);
+                        if let Some(primary) = self.peers.wan_sync.peer {
+                            self.peers.wan_sync.requested.insert(page, now_page);
+                            self.peers.wan_sync.page_assignee.insert(page, primary);
+                            let _ = send_encrypted(
+                                &mut self.peers.endpoint,
+                                &mut self.peers.sessions,
+                                primary,
+                                &P2pMessage::SyncChunkRequest {
+                                    snapshot_id: self.peers.wan_sync.snapshot_id,
+                                    page,
+                                },
+                            );
+                        }
+                        return Ok(Flow::Continue);
+                    }
                     eprintln!(
                         "[sync] not adopting the state {src} sent: it is larger than this node will hold before a certificate proves it"
                     );
+                    self.peers.wan_sync.cleanup_staged_ssts();
                     self.record_failed_sync_peer(src, Instant::now());
                     self.peers.wan_sync = InFlightWanSync::default();
                     return Ok(Flow::Continue);
                 }
-                SyncProgress::Progress | SyncProgress::Complete => {}
+                SyncProgress::Progress | SyncProgress::Complete => {
+                    // [HI-26]: Record exact page contributor and deliverer attribution!
+                    self.peers.wan_sync.contributors.insert(src);
+                    self.peers.wan_sync.page_deliverer.insert(page, src);
+                }
             }
             // C-1: Verify absorbed `SealLink`s incrementally against the running `ChainTip` as
             // pages arrive, deducting verified link/bundle bytes from the `MAX_PRE_CERT_SYNC_BYTES`
@@ -712,7 +918,12 @@ impl NodeState {
                         }
                     }
                     Err(SyncRefused::NotNewer) => {
-                        self.back_off_sync_peer(src, Duration::from_secs(3));
+                        let backoff = if self.consensus.seal.state_diverged.is_some() {
+                            Duration::from_secs(1)
+                        } else {
+                            Duration::from_secs(3)
+                        };
+                        self.back_off_sync_peer(src, backoff);
                         self.peers.wan_sync = InFlightWanSync::default();
                         return Ok(Flow::Continue);
                     }
@@ -776,7 +987,12 @@ impl NodeState {
                     self.peers.awaiting_initial_sync = false;
                 }
                 Err(SyncRefused::NotNewer) => {
-                    self.back_off_sync_peer(src, Duration::from_secs(3));
+                    let backoff = if self.consensus.seal.state_diverged.is_some() {
+                        Duration::from_secs(1)
+                    } else {
+                        Duration::from_secs(3)
+                    };
+                    self.back_off_sync_peer(src, backoff);
                 }
                 Err(SyncRefused::Invalid(reason)) => {
                     eprintln!("[sync] not adopting the state {src} sent: {reason}");
@@ -867,6 +1083,21 @@ impl NodeState {
         self.peers.failed_sync_peers.insert(peer, since);
     }
 
+    /// Returns `true` when this node has detected proven same-epoch state divergence (`C1`) and
+    /// `sync` carries a certified snapshot for `self.consensus.active_epoch` (`> 0`) to replace
+    /// the diverged opening state without ever rolling back an epoch.
+    fn is_same_epoch_divergence_heal(&self, sync: &InFlightWanSync) -> bool {
+        self.consensus
+            .seal
+            .state_diverged
+            .as_ref()
+            .is_some_and(|div| {
+                div.epoch == self.consensus.active_epoch
+                    && sync.active_epoch == self.consensus.active_epoch
+                    && sync.active_epoch > EpochId(0)
+            })
+    }
+
     /// Resolves trusted starting tips for verifying an incoming sync seal chain, handling:
     /// - `[CRIT-5]` Year 1–1000 transitive standby unlock from a certified `epoch > 0` chain,
     /// - `[LB-1]` Genesis Convergence Window disjoint-island convergence via physical PoNC work
@@ -914,10 +1145,18 @@ impl NodeState {
             return Ok((vec![ChainTip::genesis(e0_seed)], false, Some(e0_seed)));
         }
 
-        let mut trusted = self
-            .durability
-            .seal_chain
-            .trusted_tips(&self.config.chain, self.consensus.epoch0_seed);
+        let divergence_heal = self.is_same_epoch_divergence_heal(sync);
+        let mut trusted = if divergence_heal {
+            self.durability.seal_chain.trusted_tips_before(
+                &self.config.chain,
+                self.consensus.epoch0_seed,
+                EpochId(sync.active_epoch.0 - 1),
+            )
+        } else {
+            self.durability
+                .seal_chain
+                .trusted_tips(&self.config.chain, self.consensus.epoch0_seed)
+        };
         let rival_epoch0 = sync.links.first().is_some_and(|first| {
             first.header.epoch == EpochId(0)
                 && Some(first.seal_id(&self.config.chain))
@@ -1029,6 +1268,7 @@ impl NodeState {
             .durability
             .seal_chain
             .tip(&self.config.chain, self.consensus.epoch0_seed);
+        let divergence_heal = self.is_same_epoch_divergence_heal(sync);
         let (trusted, convergence_reorg, transitive_e0) =
             self.sync_trusted_tips_at(sync, now_unix)?;
         let expected_pin = self
@@ -1036,6 +1276,7 @@ impl NodeState {
             .operational_pins
             .expected_genesis_seal_id(self.config.cfg.network);
         let chain_end = if !convergence_reorg
+            && !divergence_heal
             && transitive_e0.is_none()
             && self.consensus.btc_genesis_unlock_unix.is_none()
             && sync.verified_links == sync.links.len()
@@ -1066,10 +1307,13 @@ impl NodeState {
         }
         if sync.saw_state_item && sync.active_epoch > EpochId(0) {
             let newer = convergence_reorg
+                || divergence_heal
                 || sync.active_epoch > self.consensus.active_epoch
                 || (self.consensus.committee.is_none()
                     && sync.active_epoch >= self.consensus.active_epoch);
-            if !newer || (!convergence_reorg && sync.active_epoch <= from.next_epoch) {
+            if !newer
+                || (!convergence_reorg && !divergence_heal && sync.active_epoch <= from.next_epoch)
+            {
                 return Err(SyncRefused::NotNewer);
             }
             // A snapshot of `active_epoch` requires at least the certificate of `active_epoch`
@@ -1127,6 +1371,7 @@ impl NodeState {
             .durability
             .seal_chain
             .tip(&self.config.chain, self.consensus.epoch0_seed);
+        let divergence_heal = self.is_same_epoch_divergence_heal(&finished);
         let (trusted, convergence_reorg, transitive_e0_seed) =
             match self.sync_trusted_tips_at(&finished, now_unix) {
                 Ok(v) => v,
@@ -1136,10 +1381,13 @@ impl NodeState {
                 }
             };
         let newer = convergence_reorg
+            || divergence_heal
             || finished.active_epoch > self.consensus.active_epoch
             || (self.consensus.committee.is_none()
                 && finished.active_epoch >= self.consensus.active_epoch);
-        if !newer || (!convergence_reorg && finished.active_epoch <= from.next_epoch) {
+        if !newer
+            || (!convergence_reorg && !divergence_heal && finished.active_epoch <= from.next_epoch)
+        {
             cleanup_stage_sst(&mut finished, &stage_sst_dir);
             return Err(SyncRefused::NotNewer);
         }
@@ -1148,7 +1396,16 @@ impl NodeState {
         // `contract_records`, `seal_body_digest_v3`, non-zero `items_digest`, header `state_root`
         // commitment (when non-zero), AND strict `MAX_STAGED_SYNC_DISK_BYTES` /
         // `MAX_STAGED_SYNC_RECORDS` caps BEFORE rehydrating ANY `sync_stage_sst` record into RAM!
-        let Some(contract_records) = parse_synced_contracts(&finished.contract_records) else {
+        if finished.invalid_contract_record {
+            cleanup_stage_sst(&mut finished, &stage_sst_dir);
+            eprintln!(
+                "[upgrade] UPGRADE REQUIRED: a peer sent contract state this release can't read, so none of its catch-up state was imported. Update this node (docs/UPGRADES.md)."
+            );
+            return Err(SyncRefused::Invalid(
+                "contract state this release can't read",
+            ));
+        }
+        let Some(mut contract_records) = parse_synced_contracts(&finished.contract_records) else {
             cleanup_stage_sst(&mut finished, &stage_sst_dir);
             eprintln!(
                 "[upgrade] UPGRADE REQUIRED: a peer sent contract state this release can't read, so none of its catch-up state was imported. Update this node (docs/UPGRADES.md)."
@@ -1177,15 +1434,16 @@ impl NodeState {
             .rules_at(attesting_epoch)
             .state_commitment_width;
         let items_digest = finished.items_digest_for_width(expected_width);
-        let pre_fee_year_bits = contract_records
-            .iter()
-            .rev()
-            .find_map(|rec| match rec {
-                WalRecord::SetTrailingFeeEms {
-                    trailing_fee_ems_bits,
-                    ..
-                } => Some(*trailing_fee_ems_bits),
-                _ => None,
+        let pre_fee_year_bits = finished
+            .synced_trailing_fee_ems_bits
+            .or_else(|| {
+                contract_records.iter().rev().find_map(|rec| match rec {
+                    WalRecord::SetTrailingFeeEms {
+                        trailing_fee_ems_bits,
+                        ..
+                    } => Some(*trailing_fee_ems_bits),
+                    _ => None,
+                })
             })
             .unwrap_or(0);
         let expected_pin = self
@@ -1334,6 +1592,8 @@ impl NodeState {
             }
             let mut rehydrated_records = 0u64;
             let mut rehydrated_bytes = 0u64;
+            let mut staged_contract_records: Vec<WalRecord> = Vec::new();
+            let mut staged_stealth_v3: Vec<SyncedStealthOutputV3> = Vec::new();
             let rehydrate_res = store.for_each_range(None, None, |k, v| {
                 rehydrated_records = rehydrated_records.saturating_add(1);
                 rehydrated_bytes = rehydrated_bytes.saturating_add((k.len() + v.len()) as u64);
@@ -1345,41 +1605,13 @@ impl NodeState {
                         "rehydrated staged sync records exceed cap",
                     ));
                 }
-                if let Some(addr_bytes) = k.strip_prefix(xcr_wal_store::COLD_ACCOUNT_PREFIX)
-                    && addr_bytes.len() == 32
-                    && let Some(WalRecord::UpsertAccount {
-                        address,
-                        public_key,
-                        state,
-                    }) = WalRecord::decode(xcr_wal_store::TAG_UPSERT_ACCOUNT, v)
-                {
-                    finished
-                        .accounts
-                        .entry(address)
-                        .or_insert(StoredAccount { public_key, state });
-                } else if let Some(addr_bytes) = k.strip_prefix(STAGING_UTXO_PREFIX)
-                    && addr_bytes.len() == 32
-                    && v.len() == 16
-                    && let (Ok(addr_arr), Ok(bits_arr)) =
-                        (<[u8; 32]>::try_from(addr_bytes), <[u8; 16]>::try_from(v))
-                {
-                    let addr = Address::from_bytes(addr_arr);
-                    let bits = u128::from_le_bytes(bits_arr);
-                    finished
-                        .stealth_utxos
-                        .entry(addr)
-                        .or_insert(Amount::from_bits(bits));
-                } else if let Some(nf_bytes) = k.strip_prefix(STAGING_NULLIFIER_PREFIX)
-                    && nf_bytes.len() == 32
-                    && let Ok(nf_arr) = <[u8; 32]>::try_from(nf_bytes)
-                {
-                    finished.spent_nullifiers.insert(Hash32::from_bytes(nf_arr));
-                } else if let Some(tx_bytes) = k.strip_prefix(STAGING_TX_PREFIX)
-                    && tx_bytes.len() == 32
-                    && let Ok(tx_arr) = <[u8; 32]>::try_from(tx_bytes)
-                {
-                    finished.finalized_txs.insert(Hash32::from_bytes(tx_arr));
-                }
+                rehydrate_staged_sync_record(
+                    k,
+                    v,
+                    &mut finished,
+                    &mut staged_contract_records,
+                    &mut staged_stealth_v3,
+                )?;
                 Ok(true)
             });
             drop(staging_store);
@@ -1388,6 +1620,14 @@ impl NodeState {
                 return Err(SyncRefused::Invalid(
                     "could not stream verified staging state SSTables",
                 ));
+            }
+            if !staged_contract_records.is_empty() {
+                staged_contract_records.extend(contract_records);
+                contract_records = staged_contract_records;
+            }
+            if !staged_stealth_v3.is_empty() {
+                staged_stealth_v3.extend(finished.stealth_outputs_v3);
+                finished.stealth_outputs_v3 = staged_stealth_v3;
             }
         } else {
             drop(staging_store);
@@ -1493,6 +1733,10 @@ impl NodeState {
                     return Err(SyncRefused::Invalid("state that does not import"));
                 }
             };
+        if divergence_heal && staged_commitment == self.durability.seal_chain.last_commitment() {
+            let _ = fs::remove_file(&stage_wal);
+            return Err(SyncRefused::NotNewer);
+        }
         let checked = check_certified_snapshot_commitment(
             &self.config.chain,
             &self.config.rules,
@@ -1596,6 +1840,11 @@ impl NodeState {
             eprintln!("[sync] could not record the chain of seals ({e})");
             return Err(SyncRefused::NotNewer);
         }
+        // [CR-13]: Record the adopted true `state_merkle_root()` for `body_epoch` so
+        // `GetRecursiveCheckpoint` restart fallback binds the real state root domain.
+        self.durability
+            .seal_chain
+            .note_sealed_state_root(body_epoch, staged_state_root);
         for (ep, witness) in adopted_work_witnesses {
             if ep < at.next_epoch {
                 self.durability
@@ -1652,16 +1901,17 @@ impl NodeState {
         self.durability.seal_snapshot_writer.clear();
         seal_snapshot_store::clear_disk_snapshots(&self.config.cfg.data_dir);
         self.prune_payment_guards();
-        // Payments certified in the epoch the snapshot's seal closed are dated by the seal
-        // before it.
-        if let Some(before) = body_epoch
-            .0
-            .checked_sub(1)
-            .and_then(|e| self.durability.seal_chain.get(EpochId(e)))
-        {
-            self.settlement
-                .commit_tracker
-                .note_epoch_opened(body_epoch, before.header.time_unix);
+        // Seed epoch opening times for the newest `EPOCH_TIMES_KEPT` retained seals so delayed
+        // certified payments across recent epochs date identically without waiting on extra seals
+        // (`C1`).
+        let retained_epochs = self.durability.seal_chain.retained_epochs();
+        let seed_start = retained_epochs.len().saturating_sub(EPOCH_TIMES_KEPT);
+        for &ep in &retained_epochs[seed_start..] {
+            if let Some(link) = self.durability.seal_chain.get(EpochId(ep)) {
+                self.settlement
+                    .commit_tracker
+                    .note_epoch_opened(EpochId(ep.saturating_add(1)), link.header.time_unix);
+            }
         }
         self.settlement
             .commit_tracker
@@ -1739,6 +1989,10 @@ impl NodeState {
                 .get(addr)
                 .is_some_and(|a| !a.is_zero())
         });
+        let live_utxos = &self.durability.ledger.stealth_utxos;
+        self.durability
+            .stealth_log
+            .retain_live_sidecar_indices(|addr| live_utxos.get(addr).is_some_and(|a| !a.is_zero()));
         // C-10: Absorb synced V3 stealth outputs (`janus_tag` + `out_ciphertext` + `memo_encrypted`)
         // for funded `stealth_utxos` so joining nodes immediately serve full V3 scan metadata!
         let mut imported_v3 = false;

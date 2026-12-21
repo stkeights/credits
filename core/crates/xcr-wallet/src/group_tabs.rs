@@ -60,19 +60,21 @@
 //! so a crash or a lost reply can't make this wallet pay the same debt twice: until the
 //! recipient confirms a payment that reached the chain, [`settle_tab`] sends nothing more.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use crate::node_rpc::rpc_call;
+use xcr_crypto::PublicKey;
 use xcr_p2p::NodeRpcRequest;
 use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::group_tabs::{
-    Balance, Countersignature, Expense, ExpenseKind, GROUP_EXPENSE_PREFIX, GROUP_INVITE_PREFIX,
-    GROUP_SIGNATURE_PREFIX, Group, GroupTab, GroupTabBook, Recorded, SettlementBundle,
-    SettlementPlan, SettlementTransfer, SignedExpense, Split, TabError, join_code_parts,
-    settlement_bundles,
+    Balance, Countersignature, Expense, ExpenseKind, ExpenseSignature, GROUP_EXPENSE_PREFIX,
+    GROUP_INVITE_PREFIX, GROUP_SIGNATURE_PREFIX, Group, GroupTab, GroupTabBook, Recorded,
+    SettlementBundle, SettlementPlan, SettlementTransfer, SignedExpense, Split, TabError,
+    join_code_parts, settlement_bundles,
 };
 use xcr_sdk::{parse_decimal_xcr, random_salt16};
 
@@ -228,7 +230,7 @@ pub fn add_expense(
     let tab = book
         .tab_mut(&id)
         .ok_or_else(|| refused(TabError::NoSuchGroup))?;
-    let (me, _) = crate::helpers::active_account_for_seed(seed);
+    let (me, mut kp) = crate::helpers::active_account_for_seed(seed);
     if !tab.group.is_member(&me) {
         return Err(refused(TabError::NotAMember(me)));
     }
@@ -236,8 +238,13 @@ pub fn add_expense(
     let seq = tab.next_seq(&me).map_err(refused)?;
     let expense = Expense::new(id, me, seq, amount, split, memo, now_unix).map_err(refused)?;
     let mut entry = SignedExpense::new(expense);
-    entry.sign(seed).map_err(refused)?;
-    tab.record(&entry).map_err(refused)?;
+    entry.sign_with_keypair(me, &mut kp).map_err(refused)?;
+    let my_pk = kp.public_key();
+    let mut self_keys = BTreeMap::new();
+    if me != my_pk.to_address() {
+        self_keys.insert(me, my_pk);
+    }
+    tab.record_with_keys(&entry, &self_keys).map_err(refused)?;
     book.save(book_path, seed)?;
     Ok(entry)
 }
@@ -272,6 +279,46 @@ pub enum Imported {
     },
 }
 
+/// Authenticates any rotated-account signature (`s.account.is_some()` or
+/// `s.pubkey.to_address() != s.signer()`) against on-chain `GetKeyRecord(signer)` (`RB2-C1`),
+/// pinning only keys whose active on-chain `KeyRecord::active_pubkey == s.pubkey` (plus this
+/// wallet's own authenticated `.accountbinding` key for `me`). Fails closed with
+/// [`TabError::RotatedKeyUnverified`] if offline, if RPC fails, or if the on-chain key disagrees.
+fn resolve_verified_active_keys(
+    sigs: &[&ExpenseSignature],
+    me: Address,
+    my_pk: PublicKey,
+    node_addr: Option<SocketAddr>,
+) -> Result<BTreeMap<Address, PublicKey>, TabError> {
+    let mut active_keys = BTreeMap::new();
+    if me != my_pk.to_address() {
+        active_keys.insert(me, my_pk);
+    }
+    for sig in sigs {
+        let signer = sig.signer();
+        if sig.account.is_none() && sig.pubkey.to_address() == signer {
+            continue;
+        }
+        if signer == me {
+            // Only our own authenticated `.accountbinding` pubkey (inserted above if rotated) is
+            // ever trusted for `me`; any forged `(account: Some(me), evil_pk)` fails closed.
+            continue;
+        }
+        if active_keys.contains_key(&signer) {
+            continue;
+        }
+        let node = node_addr.ok_or(TabError::RotatedKeyUnverified(signer))?;
+        let record = crate::key_change::cli_key_record(&signer, node)
+            .map_err(|_| TabError::RotatedKeyUnverified(signer))?
+            .ok_or(TabError::RotatedKeyUnverified(signer))?;
+        if record.active_pubkey != sig.pubkey {
+            return Err(TabError::RotatedKeyUnverified(signer));
+        }
+        active_keys.insert(signer, record.active_pubkey);
+    }
+    Ok(active_keys)
+}
+
 fn import_one(
     book: &mut GroupTabBook,
     seed: &[u8; 32],
@@ -291,7 +338,8 @@ fn import_one(
     if code.starts_with(GROUP_EXPENSE_PREFIX) {
         let entry = SignedExpense::from_code(code)?;
         let group = entry.expense.group_id;
-        let (me, _) = crate::helpers::active_account_for_seed(seed);
+        let (me, mut kp) = crate::helpers::active_account_for_seed(seed);
+        let my_pk = kp.public_key();
         // A payment to this wallet: its Bundle, as the payer signed it, must pay this wallet
         // exactly what the entry says, or the entry is refused. It is confirmed only once that
         // Bundle is on chain (a Bundle is all-or-nothing, so then the payment was made).
@@ -306,8 +354,13 @@ fn import_one(
         } else {
             None
         };
+        if book.tab(&group).is_none() {
+            return Err(TabError::NoSuchGroup);
+        }
+        let sig_refs: Vec<&ExpenseSignature> = entry.signatures().iter().collect();
+        let active_keys = resolve_verified_active_keys(&sig_refs, me, my_pk, node_addr)?;
         let tab = book.tab_mut(&group).ok_or(TabError::NoSuchGroup)?;
-        let mut recorded = tab.record(&entry)?;
+        let mut recorded = tab.record_with_keys(&entry, &active_keys)?;
         let id = entry.id();
         let mut countersignature = None;
         let wants_me = tab
@@ -320,8 +373,8 @@ fn import_one(
         };
         let awaiting_payment = sign && wants_me && !payment_seen;
         if sign && wants_me && payment_seen {
-            let c = Countersignature::sign(seed, &entry.expense)?;
-            tab.countersign(&c)?;
+            let c = Countersignature::sign_with_keypair(me, &mut kp, &entry.expense)?;
+            tab.countersign_with_keys(&c, &active_keys)?;
             if recorded == Recorded::Unchanged {
                 recorded = Recorded::MoreSignatures(1);
             }
@@ -338,8 +391,14 @@ fn import_one(
     }
     if code.starts_with(GROUP_SIGNATURE_PREFIX) {
         let c = Countersignature::from_code(code)?;
+        if book.tab(&c.group_id).is_none() {
+            return Err(TabError::NoSuchGroup);
+        }
+        let (me, kp) = crate::helpers::active_account_for_seed(seed);
+        let active_keys =
+            resolve_verified_active_keys(&[&c.signature], me, kp.public_key(), node_addr)?;
         let tab = book.tab_mut(&c.group_id).ok_or(TabError::NoSuchGroup)?;
-        let recorded = tab.countersign(&c)?;
+        let recorded = tab.countersign_with_keys(&c, &active_keys)?;
         return Ok(Imported::Signature {
             group: c.group_id,
             entry: c.entry_id,
@@ -588,9 +647,7 @@ pub fn settle_tab(
 ) -> io::Result<SettleOutcome> {
     let mut book = GroupTabBook::load(book_path, seed)?;
     let group_id = book.resolve(group).map_err(refused)?;
-    let (me, _) = crate::helpers::active_account_for_seed(seed);
-
-    // First settle what earlier calls left behind: payments this wallet recorded that the
+    let (me, mut kp) = crate::helpers::active_account_for_seed(seed);
     // recipient hasn't confirmed.
     let mine: Vec<SignedExpense> = tab_of(&book, group)?
         .pending()
@@ -631,7 +688,8 @@ pub fn settle_tab(
         return Ok(SettleOutcome::NothingOwed);
     }
 
-    let fee = settlement_fee();
+    let base_fee = settlement_fee();
+    let chain = crate::cli_chain();
     let mut paid = Vec::with_capacity(bundles.len());
     for bundle in bundles {
         // Settling pays the tab's other members: the new-recipient shield judges each one.
@@ -643,16 +701,47 @@ pub fn settle_tab(
             )?;
         }
         let salt = bundle.salt(&group_id, &state_id);
-        let max_xcr_debit = bundle.max_xcr_debit(fee).map_err(refused)?;
+        let (exec_req, fee) = crate::helpers::build_weight_fee_request(
+            xcr_primitives::MIN_BASE_FEE_BITS,
+            base_fee,
+            |eff_fee| {
+                let max_xcr_debit = bundle.max_xcr_debit(eff_fee).map_err(refused)?;
+                let (sender, sender_pubkey, ops_bytes, batch_id, signature_bytes) = bundle
+                    .sign_with_keypair(&chain, me, &mut kp, eff_fee, salt)
+                    .map_err(refused)?;
+                Ok::<_, io::Error>(NodeRpcRequest::ExecuteBundle {
+                    batch_id,
+                    sender,
+                    sender_pubkey,
+                    ops_bytes,
+                    max_xcr_debit,
+                    fee: eff_fee,
+                    salt,
+                    signature_bytes,
+                })
+            },
+        )?;
+        let NodeRpcRequest::ExecuteBundle {
+            batch_id,
+            max_xcr_debit,
+            ..
+        } = &exec_req
+        else {
+            unreachable!("built ExecuteBundle above");
+        };
+        let batch_id = *batch_id;
+        let max_xcr_debit = *max_xcr_debit;
         let terms = bundle.terms(fee, salt).map_err(refused)?;
-        let (sender, sender_pubkey, ops_bytes, batch_id, signature_bytes) = bundle
-            .sign(&crate::cli_chain(), seed, fee, salt)
-            .map_err(refused)?;
 
         // Write the payments down before sending them.
         let tab = book
             .tab_mut(&group_id)
             .ok_or_else(|| refused(TabError::NoSuchGroup))?;
+        let my_pk = kp.public_key();
+        let mut self_keys = BTreeMap::new();
+        if me != my_pk.to_address() {
+            self_keys.insert(me, my_pk);
+        }
         let mut records = Vec::with_capacity(bundle.transfers.len());
         for transfer in &bundle.transfers {
             let seq = tab.next_seq(&me).map_err(refused)?;
@@ -660,8 +749,8 @@ pub fn settle_tab(
                 Expense::settlement(group_id, transfer, seq, batch_id, terms.clone(), now_unix)
                     .map_err(refused)?;
             let mut record = SignedExpense::new(expense);
-            record.sign(seed).map_err(refused)?;
-            tab.record(&record).map_err(refused)?;
+            record.sign_with_keypair(me, &mut kp).map_err(refused)?;
+            tab.record_with_keys(&record, &self_keys).map_err(refused)?;
             records.push(record);
         }
         book.save(book_path, seed)?;
@@ -671,20 +760,7 @@ pub fn settle_tab(
         let debited = if is_on_chain(&batch_id, node_addr)? {
             max_xcr_debit
         } else {
-            let reply = rpc_call(
-                node_addr,
-                &NodeRpcRequest::ExecuteBundle {
-                    batch_id,
-                    sender,
-                    sender_pubkey,
-                    ops_bytes,
-                    max_xcr_debit,
-                    fee,
-                    salt,
-                    signature_bytes,
-                },
-                DEFAULT_RPC_TIMEOUT,
-            );
+            let reply = rpc_call(node_addr, &exec_req, DEFAULT_RPC_TIMEOUT);
             match reply {
                 // No answer: the payment may or may not have been made. The records stay, and
                 // the next call looks the Bundle up before doing anything else.
@@ -1003,6 +1079,305 @@ mod tests {
                 ..
             })
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cr20_group_tab_create_sign_countersign_and_settle_with_rotated_slh_dsa_256s_account() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use xcr_crypto::SignatureScheme;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint, NodeRpcResponse};
+        use xcr_sdk::RotatedAccountBinding;
+
+        let dir = temp_dir("cr20_slh_rotated");
+        let alice_wallet = crate::WalletFile::new(dir.join("alice.wallet"));
+        let alice_master = xcr_sdk::new_master_seed();
+        crate::save_wallet_seed(&alice_wallet, &alice_master).unwrap();
+        let alice_seed = crate::wallet_file::cli_keys_seed(&alice_master);
+        let alice_genesis = xcr_sdk::account_keypair(&alice_seed).address();
+
+        // Rotate Alice's account to SLH-DSA-256s (0x07) while preserving canonical `alice_genesis`.
+        // Persist across all 3 network profiles so parallel unit tests mutating process-global
+        // `CLI_NETWORK` cannot hide Alice's rotated binding mid-test.
+        let alice_binding = RotatedAccountBinding {
+            account_address: alice_genesis,
+            active_scheme: SignatureScheme::SlhDsa256s,
+            generation: 1,
+        };
+        for net in [
+            xcr_consensus::NetworkProfile::Mainnet,
+            xcr_consensus::NetworkProfile::TestnetBeta,
+            xcr_consensus::NetworkProfile::LocalDevnet,
+        ] {
+            let bp = crate::key_change::account_binding_path_for_network(alice_wallet.path(), net);
+            crate::vault_session::save_account_binding_at(&bp, &alice_binding).unwrap();
+            crate::key_change::register_active_account_wallet_for_network(
+                &alice_seed,
+                alice_wallet.path().to_path_buf(),
+                net,
+            );
+        }
+        let alice_slh_pk =
+            xcr_sdk::account_keypair_for_scheme(&alice_seed, SignatureScheme::SlhDsa256s)
+                .unwrap()
+                .public_key();
+        let alice_book = dir.join("alice.grouptabs");
+
+        let bob = Device::new(&dir, 0x92);
+
+        // Start loopback node serving `GetKeyRecord`, `InspectQuery`, and `ExecuteBundle` so Bob
+        // authenticates Alice's rotated SLH-DSA-256s active key on chain (`RB2-C1`).
+        let mut ep = DatagramEndpoint::bind_loopback(0xc890, Duration::from_millis(100)).unwrap();
+        let node_addr = ep.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            let mut settled_bundle: Option<Hash32> = None;
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::GetKeyRecord { account } => NodeRpcResponse::KeyRecordInfo {
+                        account,
+                        record: (account == alice_genesis).then_some(
+                            xcr_sdk::key_rotation::KeyRecord {
+                                generation: 1,
+                                active_pubkey: alice_slh_pk,
+                                escape_root: None,
+                                escape_signed_only: false,
+                            },
+                        ),
+                    },
+                    NodeRpcRequest::InspectQuery { ref query } => {
+                        let found =
+                            settled_bundle.filter(|b| b.to_hex().eq_ignore_ascii_case(query));
+                        NodeRpcResponse::InspectResult {
+                            kind: if found.is_some() { 2 } else { 0 },
+                            target_hex: found.map(|h| h.to_hex()).unwrap_or_default(),
+                            address: Address::default(),
+                            balance: Amount::ZERO,
+                            nonce: 0,
+                            daily_limit: Amount::ZERO,
+                            daily_spent: Amount::ZERO,
+                            current_day: 0,
+                            key_record_commitment: Hash32::ZERO,
+                            public_key: xcr_crypto::PublicKey {
+                                scheme: SignatureScheme::Ed25519,
+                                merkle_root: Hash32::ZERO,
+                            },
+                            last_touched_epoch: xcr_primitives::EpochId(0),
+                            epoch: xcr_primitives::EpochId(0),
+                            authenticated_root: Hash32::ZERO,
+                            inclusion_proof_bytes: Vec::new(),
+                        }
+                    }
+                    NodeRpcRequest::ExecuteBundle {
+                        batch_id,
+                        sender,
+                        sender_pubkey,
+                        fee,
+                        max_xcr_debit,
+                        ref signature_bytes,
+                        ..
+                    } => {
+                        assert_eq!(sender, alice_genesis);
+                        assert_eq!(sender_pubkey.scheme, SignatureScheme::SlhDsa256s);
+                        assert_eq!(
+                            signature_bytes.len(),
+                            xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES
+                        );
+                        let req_min = crate::helpers::weight_scaled_fee(
+                            xcr_primitives::MIN_BASE_FEE_BITS,
+                            &req,
+                        );
+                        assert!(
+                            fee >= req_min && fee > settlement_fee(),
+                            "CR-20: SLH-DSA-256s settlement fee ({fee:?}) must exceed hybrid baseline and cover weight floor ({req_min:?})"
+                        );
+                        assert!(
+                            xcr_crypto::verify_agile_signature_bytes(
+                                &sender_pubkey,
+                                batch_id.as_bytes(),
+                                signature_bytes,
+                                None,
+                                None,
+                            )
+                            .is_ok()
+                        );
+                        settled_bundle = Some(batch_id);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: batch_id,
+                            amount: max_xcr_debit,
+                            new_state_root: Hash32::ZERO,
+                            message: "bundle settled".into(),
+                        }
+                    }
+                    other => panic!("unexpected RPC in CR-20 test: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        // 1. Rotated SLH-DSA-256s Alice creates group, Bob joins, Alice imports Bob.
+        let g = create_group(&alice_book, &alice_seed, "SLH-Trip", "Alice", 1_000).unwrap();
+        assert_eq!(g.creator, alice_genesis);
+        let (bob_g, _) = join_group(&bob.book, &bob.seed, &g.to_invite(), "Bob").unwrap();
+        import_codes(&alice_book, &alice_seed, &bob_g.to_invite(), false, None).unwrap();
+
+        // 2. Bob records an expense of 10 XCR split equally -> Alice owes Bob 5 XCR.
+        let bob_exp = add_expense(
+            &bob.book,
+            &bob.seed,
+            "SLH-Trip",
+            xcr("10"),
+            "all",
+            "hotel",
+            1_100,
+        )
+        .unwrap();
+        // Rotated SLH-DSA-256s Alice imports & countersigns Bob's expense!
+        let alice_import =
+            import_codes(&alice_book, &alice_seed, &bob_exp.to_code(), true, None).unwrap();
+        let cs = match &alice_import[0] {
+            Ok(Imported::Entry {
+                countersignature: Some(c),
+                complete: true,
+                ..
+            }) => c.clone(),
+            other => {
+                panic!("expected completed countersignature from rotated Alice, got {other:?}")
+            }
+        };
+        assert_eq!(cs.signature.signer(), alice_genesis);
+        assert_eq!(cs.signature.pubkey.scheme, SignatureScheme::SlhDsa256s);
+        assert_eq!(
+            cs.signature.sig.len(),
+            xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES
+        );
+        // RB2-C1: Bob MUST refuse Alice's rotated countersignature offline (`node_addr == None`),
+        // and accept it once verified on chain against `GetKeyRecord(alice_genesis)`!
+        assert_eq!(
+            bob.import(&cs.to_code(), false)[0],
+            Err(TabError::RotatedKeyUnverified(alice_genesis))
+        );
+        let bob_cs_import =
+            import_codes(&bob.book, &bob.seed, &cs.to_code(), false, Some(node_addr)).unwrap();
+        assert!(matches!(
+            bob_cs_import[0],
+            Ok(Imported::Signature { complete: true, .. })
+        ));
+
+        // 3. Rotated SLH-DSA-256s Alice also creates & signs an expense of 2 XCR (Bob owes 1 XCR, net Alice owes 4 XCR).
+        let alice_exp = add_expense(
+            &alice_book,
+            &alice_seed,
+            "SLH-Trip",
+            xcr("2"),
+            "all",
+            "coffee",
+            1_200,
+        )
+        .unwrap();
+        assert_eq!(
+            alice_exp.signatures()[0].pubkey.scheme,
+            SignatureScheme::SlhDsa256s
+        );
+        // RB2-C1: Offline import of rotated Alice's expense fails closed; online import succeeds!
+        assert_eq!(
+            bob.import(&alice_exp.to_code(), true)[0],
+            Err(TabError::RotatedKeyUnverified(alice_genesis))
+        );
+        let bob_exp_import = import_codes(
+            &bob.book,
+            &bob.seed,
+            &alice_exp.to_code(),
+            true,
+            Some(node_addr),
+        )
+        .unwrap();
+        let bob_cs = match &bob_exp_import[0] {
+            Ok(Imported::Entry {
+                countersignature: Some(c),
+                complete: true,
+                ..
+            }) => c.clone(),
+            other => panic!("expected Bob to countersign rotated Alice's expense, got {other:?}"),
+        };
+        import_codes(&alice_book, &alice_seed, &bob_cs.to_code(), false, None).unwrap();
+
+        // 4. Alice settles the 4 XCR net debt via loopback node, verifying SLH-DSA-256s signature +
+        //    weight-scaled fee (> HYBRID_CONTRACT_OP_FEE_BITS) on `ExecuteBundle`!
+        let outcome = settle_tab(&alice_book, &alice_seed, "SLH-Trip", node_addr, 1_300).unwrap();
+        let SettleOutcome::Paid(bundles) = outcome else {
+            panic!("expected Paid, got {outcome:?}");
+        };
+        assert_eq!(bundles.len(), 1);
+        assert_eq!(bundles[0].records.len(), 1);
+        // Bob confirms the settlement record against the node and balances return to 0!
+        let rec_code = bundles[0].records[0].to_code();
+        let bob_confirm =
+            import_codes(&bob.book, &bob.seed, &rec_code, true, Some(node_addr)).unwrap();
+        assert!(matches!(
+            bob_confirm[0],
+            Ok(Imported::Entry {
+                countersignature: Some(_),
+                complete: true,
+                awaiting_payment: false,
+                ..
+            })
+        ));
+        assert_eq!(bob.view().my_balance(), 0);
+
+        // 5. RB2-C1 adversarial forgery: random attacker keypair signing as `alice_genesis` is
+        //    REJECTED both offline AND online (on-chain KeyRecord returns `alice_slh_pk`, not evil)!
+        let mut evil_kp =
+            xcr_sdk::account_keypair_for_scheme(&[0xEE; 32], SignatureScheme::SlhDsa256s).unwrap();
+        let forged_exp = Expense::new(
+            g.id,
+            bob.address(),
+            99,
+            xcr("500"),
+            Split::Exact(vec![(alice_genesis, xcr("500"))]),
+            "forged",
+            1_400,
+        )
+        .unwrap();
+        let mut forged_signed = SignedExpense::new(forged_exp.clone());
+        forged_signed.sign(&bob.seed).unwrap();
+        forged_signed
+            .sign_with_keypair(alice_genesis, &mut evil_kp)
+            .unwrap();
+        let forged_code = forged_signed.to_code();
+        assert_eq!(
+            import_codes(&bob.book, &bob.seed, &forged_code, false, None).unwrap()[0],
+            Err(TabError::RotatedKeyUnverified(alice_genesis))
+        );
+        assert_eq!(
+            import_codes(&bob.book, &bob.seed, &forged_code, false, Some(node_addr)).unwrap()[0],
+            Err(TabError::RotatedKeyUnverified(alice_genesis))
+        );
+        // Even if sent to Alice herself, Alice pins her OWN `.accountbinding` pubkey and rejects evil!
+        assert_eq!(
+            import_codes(
+                &alice_book,
+                &alice_seed,
+                &forged_code,
+                false,
+                Some(node_addr)
+            )
+            .unwrap()[0],
+            Err(TabError::RotatedKeyUnverified(alice_genesis))
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

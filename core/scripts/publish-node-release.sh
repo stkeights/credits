@@ -215,6 +215,14 @@ case "$CHANNEL" in
     testnet | mainnet) ;;
     *) echo "error: --channel must be testnet or mainnet, not '$CHANNEL'" >&2; exit 2 ;;
 esac
+if [ "$CHANNEL" = "testnet" ] && ! is_testnet_tag "$TAG"; then
+    echo "error: refusing --channel testnet when publishing Mainnet tag '$TAG'" >&2
+    exit 2
+fi
+if [ "$CHANNEL" = "mainnet" ] && is_testnet_tag "$TAG"; then
+    echo "error: refusing --channel mainnet when publishing testnet tag '$TAG'" >&2
+    exit 2
+fi
 
 say() { printf '==> %s\n' "$*"; }
 

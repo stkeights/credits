@@ -71,7 +71,8 @@ impl Deref for KeyFileFamily {
 /// Plain wallet file: `XCRSEED1` + the 32-byte master seed.
 pub const PLAIN_WALLET: KeyFileFamily = KeyFileFamily(xcr_crypto::keystore_codec::PLAIN_WALLET);
 
-/// Passphrase-sealed wallet file: `XCRENC01`..`XCRENC06` (`xcr_sdk::keystore`, `xcr_sdk::duress`).
+/// Passphrase-sealed wallet file: `XCRENC01`..`XCRENC06` (`xcr_sdk::keystore_v6`,
+/// `xcr_sdk::keystore_legacy`, `xcr_sdk::duress_policy`).
 pub const SEALED_WALLET: KeyFileFamily = KeyFileFamily(xcr_crypto::keystore_codec::SEALED_WALLET);
 
 /// The node's peer and validator identity, `node_identity.bin`: `XCRNKEY1` + 32-byte seed.

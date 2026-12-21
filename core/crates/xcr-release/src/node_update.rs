@@ -45,12 +45,13 @@
 
 pub use xcr_wire_protocol::release_wire::{
     BinaryChunkTree, CUSTODIAN_INACTIVITY_SUNSET_EPOCHS, CanaryWave, ComputeAttestedRelease,
-    EMERGENCY_PATCH_GRACE_EPOCHS, FOUNDER_RELEASE_KEY_SUNSET_EPOCHS, MAX_NODE_RELEASE_BINARY_BYTES,
-    MAX_NODE_RELEASE_MANIFEST_BYTES, NODE_RELEASE_CHUNK_BYTES, NODE_RELEASE_MANIFEST_FORMAT,
-    NodeBinaryArtifact, NodeReleaseManifest, PlatformTarget, REPRODUCIBLE_BUILD_SUPERMAJORITY_BPS,
-    ReleaseInstallContext, ReleaseInstallRefused, ReleaseInstallVerdict,
-    ReproducibleBuildAttestation, check_frozen_mainnet_release, check_frozen_mainnet_rule_entries,
-    chunk_leaf_hash, effective_release_phase, required_release_grace_epochs, verify_binary_chunk,
+    EMERGENCY_PATCH_GRACE_EPOCHS, FOUNDER_RELEASE_KEY_SUNSET_EPOCHS, MAX_CANARY_COHORT_NODES,
+    MAX_NODE_RELEASE_BINARY_BYTES, MAX_NODE_RELEASE_MANIFEST_BYTES, NODE_RELEASE_CHUNK_BYTES,
+    NODE_RELEASE_MANIFEST_FORMAT, NodeBinaryArtifact, NodeReleaseManifest, PlatformTarget,
+    REPRODUCIBLE_BUILD_SUPERMAJORITY_BPS, ReleaseInstallContext, ReleaseInstallRefused,
+    ReleaseInstallVerdict, ReproducibleBuildAttestation, check_frozen_mainnet_release,
+    check_frozen_mainnet_rule_entries, chunk_leaf_hash, effective_release_phase,
+    required_release_grace_epochs, rollout_schedule_for_node_at_scale, verify_binary_chunk,
     verify_release_authority_at_epoch, verify_release_authority_at_epoch_with_sunset,
     verify_release_installable,
 };

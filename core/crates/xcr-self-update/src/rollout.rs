@@ -234,6 +234,23 @@ impl NodeSwarmUpdater {
         active_epoch: u64,
         rules: &RuleSchedule,
     ) -> io::Result<PathBuf> {
+        self.apply_authorized_update_with_run(
+            build,
+            active_epoch,
+            rules,
+            crate::binary_swap::operational_network_run(self.safeguards.network),
+        )
+    }
+
+    /// Like [`Self::apply_authorized_update`], passing an explicit `current_practice_run` pin
+    /// (`HI-29`).
+    pub fn apply_authorized_update_with_run(
+        &self,
+        build: u64,
+        active_epoch: u64,
+        rules: &RuleSchedule,
+        current_practice_run: u32,
+    ) -> io::Result<PathBuf> {
         let manifest = self.manifests.get(&build).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -243,11 +260,12 @@ impl NodeSwarmUpdater {
         let token = self
             .authorize_swap(build, active_epoch, rules)
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
-        crate::binary_swap::swap_authorized_binary(
+        crate::binary_swap::swap_authorized_binary_with_run(
             &token,
             self.safeguards.network,
             &self.data_dir,
             manifest,
+            current_practice_run,
         )
     }
 

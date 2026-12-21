@@ -365,10 +365,16 @@ impl AltTransportManager {
         rec.to_bytes().unwrap_or_default()
     }
 
-    /// Validates and records a peer's serialized [`MultiTransportPeerRecord`] in the 512-peer book.
+    /// Validates and records a peer's serialized [`MultiTransportPeerRecord`] in the 512-peer book,
+    /// optionally enforcing that `rec.node_address` matches `expected_sender` (`HI-24`: prevents
+    /// any authenticated peer from poisoning or spoofing another peer's transport locators).
     ///
     /// Returns `true` iff the record is valid and inserted or updated a remote peer entry.
-    pub fn handle_announce_locators(&mut self, record_bytes: &[u8]) -> bool {
+    pub fn handle_announce_locators_from(
+        &mut self,
+        record_bytes: &[u8],
+        expected_sender: Option<Address>,
+    ) -> bool {
         if record_bytes.is_empty() || record_bytes.len() > MAX_TRANSPORT_LOCATOR_RECORD_BYTES {
             return false;
         }
@@ -376,6 +382,11 @@ impl AltTransportManager {
             return false;
         };
         if rec.node_address == self.node_address {
+            return false;
+        }
+        if let Some(expected) = expected_sender
+            && rec.node_address != expected
+        {
             return false;
         }
         if self
@@ -398,6 +409,13 @@ impl AltTransportManager {
         self.locator_book
             .insert(rec.node_address, record_bytes.to_vec());
         true
+    }
+
+    /// Validates and records a peer's serialized [`MultiTransportPeerRecord`] in the 512-peer book.
+    ///
+    /// Returns `true` iff the record is valid and inserted or updated a remote peer entry.
+    pub fn handle_announce_locators(&mut self, record_bytes: &[u8]) -> bool {
+        self.handle_announce_locators_from(record_bytes, None)
     }
 
     /// Returns serialized [`MultiTransportPeerRecord`]s matching `filter_node` (or this node plus

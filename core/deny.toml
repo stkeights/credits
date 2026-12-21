@@ -78,7 +78,7 @@ wildcards = "deny"
 allow-wildcard-paths = true
 
 [sources]
-# No registry at all, and Git only from xcr-org (xcr-immutable's release tags).
+# No registry at all, and Git only from xcr-org (xcr-protocol's release tags).
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = []

@@ -356,6 +356,14 @@ mod imp {
     }
 
     #[cfg(target_os = "windows")]
+    unsafe extern "C" {
+        fn fflush(stream: *mut c_void) -> i32;
+        fn _open_osfhandle(osfhandle: isize, flags: i32) -> i32;
+        fn _dup2(fd1: i32, fd2: i32) -> i32;
+        fn _close(fd: i32) -> i32;
+    }
+
+    #[cfg(target_os = "windows")]
     pub(crate) unsafe fn load_system32_dll(wide_nul_name: &[u16]) -> *mut c_void {
         if wide_nul_name.last() != Some(&0) {
             return ptr::null_mut();
@@ -591,12 +599,20 @@ mod imp {
         }
     }
 
-    /// Isolates the Windows worker protocol stream (`14 M-05`): duplicates `STD_OUTPUT_HANDLE`
-    /// into a private, non-inheritable `File` handle and redirects `STD_OUTPUT_HANDLE` to `NUL`
-    /// so vendor OpenCL driver stdout diagnostics can never corrupt binary protocol frames.
+    /// Isolates the Windows worker protocol stream (`14 M-05`, `LO-07`): duplicates
+    /// `STD_OUTPUT_HANDLE` into a private, non-inheritable `File` handle, redirects Win32
+    /// `STD_OUTPUT_HANDLE` to `NUL`, AND redirects UCRT C runtime `fd 1` (`stdout`) to `NUL` via
+    /// `_open_osfhandle` + `_dup2` so native OpenCL ICD `printf`/`puts` diagnostics can never
+    /// write into the original stdout pipe and corrupt binary IPC frames.
     #[cfg(target_os = "windows")]
     pub(crate) fn prepare_worker_process() -> std::io::Result<Box<dyn std::io::Write>> {
         use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        const CRT_O_WRONLY: i32 = 0x0001;
+
+        // Flush any buffered C runtime stdout bytes BEFORE redirecting `fd 1` and duplicating
+        // the binary IPC pipe handle.
+        // SAFETY: `fflush(NULL)` flushes all open C output streams cleanly.
+        let _ = unsafe { fflush(ptr::null_mut()) };
 
         // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle; `GetStdHandle` reads the
         // process standard output handle.
@@ -628,22 +644,58 @@ mod imp {
         // SAFETY: `DuplicateHandle` succeeded and returned a unique handle owned solely here.
         let protocol = std::fs::File::from(unsafe { OwnedHandle::from_raw_handle(protocol_raw) });
 
-        // Redirect `STD_OUTPUT_HANDLE` to `NUL` so vendor driver prints cannot corrupt `protocol`.
+        // Open a dedicated `NUL` write handle for UCRT `fd 1` (`_open_osfhandle` takes ownership
+        // of this handle) AND a separate `NUL` write handle for Win32 `SetStdHandle`.
         // SAFETY: `NUL_WIDE` is a NUL-terminated static UTF-16 string.
-        let nul_handle = unsafe {
-            CreateFileW(
-                NUL_WIDE.as_ptr(),
-                GENERIC_WRITE,
-                FILE_SHARE_READ_WRITE,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                ptr::null_mut(),
-            )
+        let open_nul = || -> std::io::Result<*mut c_void> {
+            let h = unsafe {
+                CreateFileW(
+                    NUL_WIDE.as_ptr(),
+                    GENERIC_WRITE,
+                    FILE_SHARE_READ_WRITE,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    ptr::null_mut(),
+                )
+            };
+            if h.is_null() || h as isize == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(h)
         };
-        if nul_handle.is_null() || nul_handle as isize == -1 {
-            return Err(std::io::Error::last_os_error());
+
+        let nul_crt_handle = open_nul()?;
+        // SAFETY: `nul_crt_handle` is a unique valid write handle to `NUL`. `_open_osfhandle`
+        // adopts ownership of `nul_crt_handle` on success (on `-1` failure we close it ourselves).
+        let nul_fd = unsafe { _open_osfhandle(nul_crt_handle as isize, CRT_O_WRONLY) };
+        if nul_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                let _ = CloseHandle(nul_crt_handle);
+            }
+            return Err(err);
         }
+        // SAFETY: `nul_fd` is a valid UCRT file descriptor pointing to `NUL`. `_dup2(nul_fd, 1)`
+        // atomically closes UCRT's old `fd 1` (preventing native ICD `printf` from reaching the
+        // inherited IPC pipe) and points C `fd 1` at `NUL`.
+        let dup2_rc = unsafe { _dup2(nul_fd, 1) };
+        let dup2_err = if dup2_rc != 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+        // SAFETY: Close the temporary `nul_fd` whether `_dup2` succeeded or failed.
+        unsafe {
+            let _ = _close(nul_fd);
+        }
+        if let Some(err) = dup2_err {
+            return Err(err);
+        }
+
+        // Redirect Win32 `STD_OUTPUT_HANDLE` to `NUL` as well so direct Win32 `WriteFile`
+        // callers inside vendor drivers cannot corrupt `protocol`.
+        let nul_handle = open_nul()?;
         // SAFETY: `nul_handle` is a valid open write handle to `NUL`. On failure we close it;
         // on success Windows owns it as `STD_OUTPUT_HANDLE` for the lifetime of this worker.
         if unsafe { SetStdHandle(STD_OUTPUT_HANDLE, nul_handle) } == 0 {
@@ -1237,10 +1289,22 @@ mod tests {
         const SENTINEL: &[u8] = b"\x00XCR_PROTO_START\x00";
         const NOISE: &str = "DRIVER NOISE THAT MUST NOT CORRUPT FRAMES";
         if std::env::var_os(SUBPROC_ENV).is_some() {
+            unsafe extern "C" {
+                fn puts(s: *const std::ffi::c_char) -> i32;
+                fn _write(fd: i32, buf: *const std::ffi::c_void, count: u32) -> i32;
+                fn fflush(stream: *mut std::ffi::c_void) -> i32;
+            }
+            const CRT_NOISE: &[u8] = b"UCRT_FD1_OPENCL_ICD_PRINTF_NOISE\n\0";
             let mut protocol = imp::prepare_worker_process().expect("prepare_worker_process");
-            // Simulated noisy OpenCL driver writing directly to standard output must go to NUL.
+            // Simulated noisy OpenCL driver writing via Rust stdout (Win32 STD_OUTPUT_HANDLE),
+            // UCRT stdio `puts`, and UCRT POSIX `fd 1` `_write` MUST all go to NUL (`LO-07`).
             println!("{NOISE}");
             let _ = std::io::stdout().flush();
+            unsafe {
+                let _ = puts(CRT_NOISE.as_ptr().cast());
+                let _ = _write(1, CRT_NOISE.as_ptr().cast(), (CRT_NOISE.len() - 1) as u32);
+                let _ = fflush(std::ptr::null_mut());
+            }
             // Protocol writes on the duplicated private handle must arrive intact.
             protocol.write_all(SENTINEL).expect("write sentinel");
             worker::write_message(
@@ -1273,6 +1337,14 @@ mod tests {
                 .windows(NOISE.len())
                 .any(|w| w == NOISE.as_bytes()),
             "stdout noise must be redirected to NUL, got {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            !output
+                .stdout
+                .windows(b"UCRT_FD1_OPENCL_ICD_PRINTF_NOISE".len())
+                .any(|w| w == b"UCRT_FD1_OPENCL_ICD_PRINTF_NOISE"),
+            "LO-07: UCRT fd 1 / puts noise must be redirected to NUL, got {:?}",
             String::from_utf8_lossy(&output.stdout)
         );
         // Skip libtest's pre-test header (`running 1 test\n`) printed before our test ran.

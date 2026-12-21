@@ -32,32 +32,38 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Post-seal state hygiene orchestrator (`[C-02]`, `[C-06]`, `[E-05]`, `[S2-CRIT-1]`, `[S2-HIGH-1]`,
-//! `C-C02`):
-//! - Consensus-only proportional `ArchiveMode::RootOnly` dormant account archival persisting EVERY
-//!   batch atomically via [`xcr_wal_store::WalRecord::ArchiveRootOnly`] (`archive_root_only_plan`
-//!   -> `PersistentLedger::append_batch` inside `execute_atomic_operation_synced`, NEVER mutating
-//!   RAM purely without WAL and NEVER excluding node-local addresses!).
-//! - Retired shielded-pool era nullifier compaction via
-//!   [`xcr_state::LedgerState::compact_retired_era_nullifiers_auto`], strictly reading populated
-//!   non-zero `retired_era_note_roots[era]` (never substituting `Hash32::ZERO`).
-//! - Leak-free epoch state-diff root consumption (`take_epoch_state_diff_root`, guaranteed to drain
-//!   `epoch_mutated_keys` on BOTH error and completion), zero-balance miner eviction, old
-//!   non-nullifier finalized-tx pruning, and closed-contract pruning via
-//!   [`xcr_state::LedgerState::run_post_seal_hygiene`].
-//! - Zero-reload streaming WAL checkpoint compaction when accounts or nullifiers were evicted and
-//!   `persist_wal_compaction` is enabled.
+//! Post-seal state hygiene orchestrator (`[C-02]`, `[C-06]`, `[E-05]`, `EX-05`, `CR-17`):
+//! - Consensus-mutating epoch archival (`ArchiveRootOnly`), settled-legacy compaction
+//!   (`CompactSettledLegacy`), free-transfer slot pruning (`PruneFreeTransfersBeforeDay`), and
+//!   retired shielded-pool era nullifier compaction (`CompactRetiredEra`) execute **exclusively**
+//!   inside `xcr-protocol`'s `EpochSealCommitPlan::commit_into` in the single atomic seal WAL
+//!   stage (`EX-05`).
+//! - `run_post_seal_hygiene_inner` / [`tidy_ledger_after_seal_consensus_only`] /
+//!   [`run_post_seal_hygiene_consensus`] are strictly **root-preserving** local maintenance
+//!   passes: draining `epoch_mutated_keys` (`take_epoch_state_diff_root`), evicting zero-balance
+//!   miners and expired non-nullifier `finalized_txs`, pruning non-consensus closed contract
+//!   metadata (`prune_closed_contracts`), optionally evicting unreferenced cold accounts when
+//!   `ledger.cold_eviction_enabled()` (`evict_cold_accounts`), and streaming WAL checkpoint
+//!   compaction (`compact_checkpoint_streaming`).
+//! - Explicit manual/test helper [`archive_dormant_root_only_batches`] persists `ArchiveRootOnly`
+//!   atomically via `execute_atomic_operation_synced` + `archive_root_only_plan` + `append_batch`
+//!   when invoked directly, and is NEVER called by `run_post_seal_hygiene_inner`.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::io;
 
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
+use xcr_state::LedgerState;
 use xcr_state::archival::{
     ArchivedBatchRoot, DEFAULT_DORMANT_THRESHOLD_EPOCHS, DUST_ACCOUNT_ARCHIVAL_EPOCHS,
-    DUST_ACCOUNT_THRESHOLD_BITS, MAX_ARCHIVE_BATCH, proportional_archival_sweep_limit,
+    DUST_ACCOUNT_THRESHOLD_BITS, MAX_ARCHIVE_BATCH, MAX_EPOCH_ARCHIVAL_SWEEP,
+    proportional_archival_sweep_limit,
 };
-use xcr_state::{LedgerState, RetiredEraRecord};
 use xcr_wal_store::PersistentLedger;
+
+/// Default maximum number of hot accounts retained in RAM by `run_post_seal_hygiene_inner` when
+/// `ledger.cold_eviction_enabled()` is active (`CR-17`).
+pub const DEFAULT_HYGIENE_MAX_HOT_ACCOUNTS: usize = 250_000;
 
 /// Consensus-derived account set protected from `RootOnly` dormant archival at an epoch seal
 /// (`C-C02`).
@@ -121,31 +127,35 @@ impl ConsensusExcludedAccounts {
 #[derive(Clone, Debug)]
 pub struct PostSealHygieneConfig {
     /// Dormancy threshold (in epochs) for funded accounts (`0` disables funded archival).
+    /// Used ONLY by explicit [`archive_dormant_root_only_batches`] calls (`EX-05`).
     pub dormancy_epochs: u64,
     /// Dormancy threshold (in epochs) for zero-balance accounts (`0` disables empty archival).
+    /// Used ONLY by explicit [`archive_dormant_root_only_batches`] calls (`EX-05`).
     pub empty_account_epochs: u64,
     /// Balance threshold (in bits) below which a non-zero account is classified as dust.
+    /// Used ONLY by explicit [`archive_dormant_root_only_batches`] calls (`EX-05`).
     pub dust_threshold_bits: u128,
     /// Dormancy threshold (in epochs) for dust-tier accounts (`0` disables dust archival).
+    /// Used ONLY by explicit [`archive_dormant_root_only_batches`] calls (`EX-05`).
     pub dust_archival_epochs: u64,
-    /// Minimum resurrection fee threshold used by `ArchiveMode::RootOnly` to sweep uneconomical dust.
+    /// Minimum resurrection fee threshold used by explicit [`archive_dormant_root_only_batches`].
     pub min_resurrection_fee: Amount,
-    /// Evict cached hybrid key bundles for archived accounts.
+    /// Evict cached hybrid key bundles for archived accounts in explicit archival helper.
     pub evict_key_bundles: bool,
-    /// Consensus-derived accounts protected from archival in this pass (active committee members
+    /// Consensus-derived accounts protected from eviction in this pass (active committee members
     /// and seal-pinned accounts — **NEVER** node-local keys; prefer
     /// [`tidy_ledger_after_seal_consensus_only`] / [`run_post_seal_hygiene_consensus`], which
     /// enforce [`ConsensusExcludedAccounts`] by type and ignore this field).
     pub excluded_accounts: BTreeSet<Address>,
-    /// Grace epochs after a shielded-pool era retires before its nullifiers are compacted into a
-    /// depth-48 `RetiredEraNullifierSet` non-membership root (`[E-05]`).
+    /// Grace epochs after a shielded-pool era retires before its nullifiers are eligible for
+    /// compaction inside `xcr-protocol`'s `EpochSealCommitPlan::commit_into` (`[E-05]`).
     pub retired_era_nullifier_grace_epochs: u64,
     /// Optional retention window (in epochs) for non-nullifier `finalized_txs` pruning (`[C-06]`).
     pub finalized_tx_retention_epochs: Option<u64>,
     /// Grace window (in seconds) before closed HTLC preimages are pruned from hot RAM.
     pub htlc_preimage_grace_secs: u64,
-    /// When `true` (default), persists evicted dormant accounts and evicted retired-era nullifiers
-    /// durably to disk via zero-reload [`PersistentLedger::compact_checkpoint_streaming`].
+    /// When `true` (default), persists non-consensus pruning via zero-reload
+    /// [`PersistentLedger::compact_checkpoint_streaming`].
     pub persist_wal_compaction: bool,
 }
 
@@ -174,13 +184,16 @@ pub type CompactedRetiredEra = (u32, u64, [u8; 32]);
 /// [`run_post_seal_hygiene_consensus`], and [`run_post_seal_hygiene`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PostSealHygieneReport {
-    /// `ArchiveMode::RootOnly` batch roots committed during this pass.
+    /// Always empty in root-preserving post-seal hygiene (`EX-05`: consensus `ArchiveRootOnly`
+    /// runs exclusively inside `xcr-protocol`'s `EpochSealCommitPlan::commit_into`).
     pub archived_batch_roots: Vec<ArchivedBatchRoot>,
-    /// Incremental dust swept into `dust_swept_bits` during this pass.
+    /// Always `0` in root-preserving post-seal hygiene (`EX-05`).
     pub dust_swept_delta_bits: u128,
-    /// Total dormant accounts evicted from hot `accounts` RAM.
+    /// Always `0` in root-preserving post-seal hygiene (`EX-05`).
     pub dormant_accounts_evicted: usize,
-    /// Retired shielded-pool eras compacted: `(era, evicted_nullifier_count, retired_nullifier_root)`.
+    /// Always empty in root-preserving post-seal hygiene (`EX-05`: retired-era nullifier
+    /// compaction runs exclusively via WAL-atomic `CompactRetiredEra` inside
+    /// `EpochSealCommitPlan::commit_into`).
     pub compacted_retired_eras: Vec<CompactedRetiredEra>,
     /// Epoch state-diff Merkle root computed while draining `epoch_mutated_keys` (`[S2-HIGH-1]`).
     pub epoch_state_diff_root: Hash32,
@@ -188,19 +201,19 @@ pub struct PostSealHygieneReport {
     pub zero_miners_evicted: usize,
     /// Expired non-nullifier `finalized_txs` entries pruned.
     pub finalized_txs_pruned: usize,
-    /// Closed contracts pruned from hot RAM.
+    /// Closed non-consensus contract metadata entries pruned from hot RAM.
     pub closed_contracts_pruned: usize,
-    /// If streaming WAL checkpoint compaction ran to persist evictions, the new WAL record count.
+    /// If streaming WAL checkpoint compaction ran, the new WAL record count.
     pub compacted_wal_records: Option<u64>,
 }
 
 /// Executes proportional `ArchiveMode::RootOnly` dormant account archival in `MAX_ARCHIVE_BATCH`
 /// chunks, persisting EVERY batch atomically via [`xcr_wal_store::WalRecord::ArchiveRootOnly`]
-/// through [`PersistentLedger::execute_atomic_operation_synced`] + [`PersistentLedger::append_batch`]
-/// (or into the caller's open seal WAL commit group).
+/// through [`PersistentLedger::execute_atomic_operation_synced`] + [`PersistentLedger::append_batch`].
 ///
-/// Never mutates in-memory ledger state without a matching durable `WalRecord::ArchiveRootOnly`
-/// frame, and rolls back bit-for-bit via `LedgerUndoLog` on any WAL or planning error (`C-C02`).
+/// Standalone manual/test helper ONLY (`EX-05`): production epoch seals execute consensus
+/// `ArchiveRootOnly` atomically inside `xcr-protocol`'s `EpochSealCommitPlan::commit_into`, NOT
+/// via `run_post_seal_hygiene_inner`.
 pub fn archive_dormant_root_only_batches(
     ledger: &mut PersistentLedger,
     epoch: EpochId,
@@ -276,12 +289,8 @@ pub fn archive_dormant_root_only_batches(
     })
 }
 
-/// Consensus-only `RootOnly` dormant account archival entrypoint (`C-C02`).
-///
-/// Strictly uses `consensus_excluded` (plus on-chain protected accounts from
-/// `LedgerState::collect_protected_accounts`), completely ignoring `cfg.excluded_accounts` so
-/// node-local addresses (`local_address`, `local_reward_pk`) can never influence archival or fork
-/// `state_merkle_root()`. Persists every eviction atomically as `WalRecord::ArchiveRootOnly`.
+/// Consensus-only `RootOnly` dormant account archival helper (`C-C02`), ignoring
+/// `cfg.excluded_accounts` in favor of `consensus_excluded`.
 pub fn archive_dormant_root_only_consensus(
     ledger: &mut PersistentLedger,
     epoch: EpochId,
@@ -291,13 +300,246 @@ pub fn archive_dormant_root_only_consensus(
     archive_dormant_root_only_batches(ledger, epoch, cfg, consensus_excluded.as_set())
 }
 
-/// Canonical consensus-only post-seal hygiene pass for `xcr-node::apply_seal` (`C-C02`,
-/// `[S2-CRIT-1]`, `[S2-HIGH-1]`).
+/// Spills coldest unreferenced accounts to `DiskStateStore` when `ledger.cold_eviction_enabled()`,
+/// strictly excluding `excluded`, active handle owners, open book-order makers, and accounts with
+/// active contract references (`CR-17`). Preserves `state_merkle_root()` bit-for-bit.
+pub fn evict_cold_accounts(
+    ledger: &mut PersistentLedger,
+    max_hot_accounts: usize,
+    excluded: &BTreeSet<Address>,
+) -> io::Result<usize> {
+    if !ledger.cold_eviction_enabled() {
+        return Ok(0);
+    }
+    let mut pinned = excluded.clone();
+    for h in ledger.handles.values() {
+        pinned.insert(h.owner);
+    }
+    for o in ledger.book_orders.values() {
+        if !o.closed && o.remaining_units > 0 {
+            pinned.insert(o.maker);
+        }
+    }
+    ledger.evict_cold_accounts_keeping_hot(max_hot_accounts, &pinned)
+}
+
+/// Promotes all cold-evicted accounts referenced by seal-time legacy advancement, estate window
+/// closure, handle expiry, cancellable-send settlement, vault withdrawal release, milestone-pledge
+/// settlement, held-payment expiry refund, and atomic-swap-offer expiry sweep (`CR-17`).
 ///
-/// Uses default protocol archival horizons and ONLY `consensus_excluded` (never node-local keys),
-/// persists every dormant archival atomically via `WalRecord::ArchiveRootOnly`, validates real
-/// non-zero `retired_era_note_roots[era]` before compacting retired eras, and guarantees
-/// `epoch_mutated_keys` is drained on both error and completion.
+/// Callers invoking `xcr_state_transition` sweep planners directly (such as `xcr-node::seal_apply`)
+/// can call this helper once prior to building seal hygiene records so cold-evicted nodes produce
+/// bit-identical results to full-RAM nodes.
+pub fn promote_cold_accounts_for_seal_sweeps(
+    ledger: &mut PersistentLedger,
+    reserved: &BTreeSet<Address>,
+) -> io::Result<usize> {
+    if !ledger.has_cold_evicted_accounts() {
+        return Ok(0);
+    }
+    let mut to_promote: Vec<Address> = Vec::new();
+    let mut push_if_cold = |addr: Address| {
+        if !ledger.accounts.contains_key(&addr) {
+            to_promote.push(addr);
+        }
+    };
+    for &addr in reserved {
+        push_if_cold(addr);
+    }
+    for h in ledger.handles.values() {
+        push_if_cold(h.owner);
+    }
+    for s in ledger.cancellable_sends.values() {
+        if s.is_pending() {
+            push_if_cold(s.sender);
+            push_if_cold(s.recipient);
+        }
+    }
+    for (&owner, v) in &ledger.vaults {
+        if !v.pending.is_empty() {
+            push_if_cold(owner);
+        }
+    }
+    for p in ledger.milestone_pledges.values() {
+        if p.is_live() {
+            push_if_cold(p.creator);
+            push_if_cold(p.beneficiary);
+            for &(backer, _) in &p.pledges {
+                push_if_cold(backer);
+            }
+            for &(backer, _) in &p.owed {
+                push_if_cold(backer);
+            }
+        }
+    }
+    for hp in ledger.held_payments.values() {
+        if !hp.closed {
+            push_if_cold(hp.sender);
+            push_if_cold(hp.recipient);
+        }
+    }
+    for offer in ledger.swap_offers.values() {
+        push_if_cold(offer.maker_address);
+    }
+    for (&owner, st) in &ledger.legacy_states {
+        push_if_cold(owner);
+        if let Some(policy) = &st.policy {
+            for alloc in &policy.allocations {
+                push_if_cold(alloc.destination);
+            }
+        }
+    }
+    for (&owner, escrow) in &ledger.estate_escrows {
+        if !escrow.cascaded {
+            push_if_cold(owner);
+        }
+    }
+    ledger.promote_cold_accounts(&to_promote)
+}
+
+/// Promotes ALL cold-evicted accounts required before executing an epoch seal through
+/// `xcr_epoch_kernel::consensus_driver::EpochSealCommitPlan::commit_into` (`RB2-E1`):
+/// 1. Calls [`promote_cold_accounts_for_seal_sweeps`] for reserved accounts and every live
+///    contract/legacy/handle/vault/pledge/held-payment/swap-offer participant.
+/// 2. Promotes every address in `reward_and_relay_addrs` AND any rotated genesis account resolved
+///    through `ledger.active_pubkey_to_account` / `ledger.key_records` /
+///    `ledger.canonical_account_for_pubkey` so cold-evicted miners and relayers NEVER have their
+///    prior balance overwritten to `0 + reward`.
+/// 3. Promotes cold-evicted dormant accounts eligible under `archival_rules` at `next_epoch`
+///    (bounded by [`MAX_EPOCH_ARCHIVAL_SWEEP`], matching `build_epoch_archival_plan`) via
+///    [`PersistentLedger::promote_cold_accounts_for_dormancy_sweep_excluding`] so cold-evicted
+///    nodes archive the bit-identical victim set as full-RAM nodes.
+pub fn promote_cold_accounts_for_seal_execution(
+    ledger: &mut PersistentLedger,
+    reserved: &BTreeSet<Address>,
+    reward_and_relay_addrs: &[Address],
+    next_epoch: EpochId,
+    archival_rules: &xcr_consensus::StateHygieneRules,
+    archival_excluded: &BTreeSet<Address>,
+) -> io::Result<usize> {
+    if !ledger.has_cold_evicted_accounts() {
+        return Ok(0);
+    }
+
+    // 1. Promote all seal-reserved and live contract/sweep accounts.
+    let mut total_promoted = promote_cold_accounts_for_seal_sweeps(ledger, reserved)?;
+
+    // 2. Promote all miner/relay reward recipients AND any rotated genesis targets.
+    let mut reward_to_promote: Vec<Address> = Vec::new();
+    let mut resolved_reward_set: BTreeSet<Address> = BTreeSet::new();
+    {
+        let mut collect_addr_and_rotated = |addr: Address| {
+            resolved_reward_set.insert(addr);
+            if !ledger.accounts.contains_key(&addr) {
+                reward_to_promote.push(addr);
+            }
+            if let Some(owners) = ledger.active_pubkey_to_account.get(&addr) {
+                for &genesis in owners {
+                    resolved_reward_set.insert(genesis);
+                    if !ledger.accounts.contains_key(&genesis) {
+                        reward_to_promote.push(genesis);
+                    }
+                }
+            } else if !ledger.key_records.is_empty() && ledger.active_pubkey_to_account.is_empty() {
+                for (&genesis, rec) in &ledger.key_records {
+                    if rec.active_pubkey.to_address() == addr {
+                        resolved_reward_set.insert(genesis);
+                        if !ledger.accounts.contains_key(&genesis) {
+                            reward_to_promote.push(genesis);
+                        }
+                    }
+                }
+            }
+            if let Some(rec) = ledger.key_records.get(&addr) {
+                let canon = ledger.canonical_account_for_pubkey(&rec.active_pubkey);
+                resolved_reward_set.insert(canon);
+                if !ledger.accounts.contains_key(&canon) {
+                    reward_to_promote.push(canon);
+                }
+                let active_addr = rec.active_pubkey.to_address();
+                resolved_reward_set.insert(active_addr);
+                if !ledger.accounts.contains_key(&active_addr) {
+                    reward_to_promote.push(active_addr);
+                }
+            }
+            if let Some(stored) = ledger.accounts.get(&addr) {
+                let canon = ledger.canonical_account_for_pubkey(&stored.public_key);
+                resolved_reward_set.insert(canon);
+                if !ledger.accounts.contains_key(&canon) {
+                    reward_to_promote.push(canon);
+                }
+            }
+        };
+        for &addr in reward_and_relay_addrs {
+            collect_addr_and_rotated(addr);
+        }
+        for &addr in reserved {
+            collect_addr_and_rotated(addr);
+        }
+    }
+    if !reward_to_promote.is_empty() {
+        total_promoted =
+            total_promoted.saturating_add(ledger.promote_cold_accounts(&reward_to_promote)?);
+    }
+
+    // 3. Promote cold-evicted dormant accounts matching `build_epoch_archival_plan` BEFORE
+    //    `EpochSealCommitPlan::commit_into` selects archival victims.
+    let archive_dormancy = archival_rules.account_archive_dormancy_epochs;
+    let empty_archival = archival_rules.empty_account_archival_epochs;
+    if archive_dormancy > 0 || empty_archival > 0 {
+        let (dust_threshold_bits, dust_archival_epochs) = if archive_dormancy > 0 {
+            (DUST_ACCOUNT_THRESHOLD_BITS, DUST_ACCOUNT_ARCHIVAL_EPOCHS)
+        } else {
+            (0, 0)
+        };
+        let count_cap = MAX_EPOCH_ARCHIVAL_SWEEP.saturating_mul(20);
+        let dormant_count = ledger.dormant_archivable_count_capped(
+            next_epoch.0,
+            archive_dormancy,
+            empty_archival,
+            dust_threshold_bits,
+            dust_archival_epochs,
+            count_cap,
+        );
+        let budget = proportional_archival_sweep_limit(dormant_count).min(MAX_EPOCH_ARCHIVAL_SWEEP);
+        if budget > 0 {
+            // Union `archival_excluded` with `reserved`, resolved reward/relay targets, and any
+            // legacy allocation destinations (all already hot from steps 1-2) so accounts that
+            // `EpochSealCommitPlan::hygiene_excluded_accounts` will skip never short-change the
+            // dormancy promotion scan!
+            let mut effective_excluded = archival_excluded.clone();
+            effective_excluded.extend(reserved.iter().copied());
+            effective_excluded.extend(resolved_reward_set);
+            for st in ledger.legacy_states.values() {
+                if let Some(policy) = &st.policy {
+                    for alloc in &policy.allocations {
+                        effective_excluded.insert(alloc.destination);
+                    }
+                }
+            }
+            total_promoted = total_promoted.saturating_add(
+                ledger.promote_cold_accounts_for_dormancy_sweep_excluding(
+                    next_epoch.0,
+                    archive_dormancy,
+                    empty_archival,
+                    dust_threshold_bits,
+                    dust_archival_epochs,
+                    budget,
+                    &effective_excluded,
+                )?,
+            );
+        }
+    }
+
+    Ok(total_promoted)
+}
+
+/// Canonical root-preserving post-seal hygiene pass for `xcr-node::apply_seal` (`EX-05`,
+/// `C-C02`, `[S2-HIGH-1]`, `CR-17`).
+///
+/// Never mutates consensus `state_merkle_root()` — all consensus archival, retired-era nullifier
+/// compaction, settled-legacy compaction, and free-transfer pruning execute atomically inside
+/// `xcr-protocol`'s `EpochSealCommitPlan::commit_into`.
 pub fn tidy_ledger_after_seal_consensus_only(
     ledger: &mut PersistentLedger,
     epoch: EpochId,
@@ -312,9 +554,8 @@ pub fn tidy_ledger_after_seal_consensus_only(
     run_post_seal_hygiene_consensus(ledger, epoch, now_unix, &cfg, consensus_excluded)
 }
 
-/// Executes one complete consensus-only post-seal hygiene pass against `ledger` at
-/// `(epoch, now_unix)`, strictly using `consensus_excluded` (completely ignoring
-/// `cfg.excluded_accounts`) so node-local keys can never fork archival (`C-C02`).
+/// Executes one strictly root-preserving post-seal hygiene pass against `ledger` at
+/// `(epoch, now_unix)`, strictly using `consensus_excluded` (ignoring `cfg.excluded_accounts`).
 pub fn run_post_seal_hygiene_consensus(
     ledger: &mut PersistentLedger,
     epoch: EpochId,
@@ -325,20 +566,20 @@ pub fn run_post_seal_hygiene_consensus(
     run_post_seal_hygiene_inner(ledger, epoch, now_unix, cfg, consensus_excluded.as_set())
 }
 
-/// Executes one complete post-seal hygiene pass against `ledger` at `(epoch, now_unix)`:
-/// 1. Proportional WAL-atomic `ArchiveMode::RootOnly` dormant account archival
-///    (`archive_dormant_root_only_batches` emitting `WalRecord::ArchiveRootOnly`)
-/// 2. Retired shielded-pool era nullifier compaction (`compact_retired_era_nullifiers_auto`)
-///    strictly verifying non-zero `retired_era_note_roots[era]` (never substituting `Hash32::ZERO`)
-/// 3. Epoch diff-root drain + zero miner eviction + finalized-tx cutoff pruning
-///    (`LedgerState::run_post_seal_hygiene`), with guaranteed `epoch_mutated_keys` cleanup on error
-/// 4. Closed-contract pruning (`PersistentLedger::prune_closed_contracts`)
-/// 5. Zero-reload streaming WAL compaction (`compact_checkpoint_streaming`) when accounts or
-///    nullifiers were evicted and `cfg.persist_wal_compaction` is enabled.
+/// Executes one strictly root-preserving post-seal local hygiene pass against `ledger` at
+/// `(epoch, now_unix)` (`EX-05`):
+/// 1. Drains `epoch_mutated_keys` (`take_epoch_state_diff_root`), evicts zero `miner_balances`,
+///    and prunes aged non-nullifier `finalized_txs` (`LedgerState::run_post_seal_hygiene`)
+/// 2. Prunes non-consensus closed contract metadata (`PersistentLedger::prune_closed_contracts`,
+///    strictly preserving `free_transfers_used_today` and `state_tree`)
+/// 3. Evicts unreferenced cold accounts when `ledger.cold_eviction_enabled()`
+///    ([`evict_cold_accounts`], excluding active handle owners, open book-order makers, and active
+///    contract participants)
+/// 4. Optionally compacts the WAL via zero-reload streaming compaction
+///    (`compact_checkpoint_streaming`) when `cfg.persist_wal_compaction` is enabled and no WAL
+///    group or stage is open.
 ///
-/// **Consensus invariant (`C-C02`):** `cfg.excluded_accounts` MUST contain ONLY consensus-derived
-/// addresses (active committee members and seal-pinned accounts), never node-local addresses.
-/// Prefer [`tidy_ledger_after_seal_consensus_only`] or [`run_post_seal_hygiene_consensus`].
+/// Asserts that `ledger.state_merkle_root()` is 100% UNCHANGED before vs after execution.
 pub fn run_post_seal_hygiene(
     ledger: &mut PersistentLedger,
     epoch: EpochId,
@@ -346,152 +587,6 @@ pub fn run_post_seal_hygiene(
     cfg: &PostSealHygieneConfig,
 ) -> io::Result<PostSealHygieneReport> {
     run_post_seal_hygiene_inner(ledger, epoch, now_unix, cfg, &cfg.excluded_accounts)
-}
-
-/// Pre-compaction rollback snapshot covering every field mutated by
-/// [`xcr_state::LedgerState::compact_retired_era_nullifiers_auto`] so any mid-loop era error OR
-/// failed [`PersistentLedger::compact_checkpoint_streaming`] rolls RAM back bit-for-bit to the
-/// exact pre-compaction `state_merkle_root()` (`RB1-CRIT-05`).
-struct RetiredEraCompactionRollback {
-    era_raw_nullifiers: Vec<(u32, Option<BTreeSet<[u8; 32]>>)>,
-    era_nullifiers: Vec<(u32, Option<BTreeSet<Hash32>>)>,
-    present_raw_nullifiers: Vec<[u8; 32]>,
-    present_spent_nullifiers: Vec<Hash32>,
-    frozen_era_roots: BTreeSet<Hash32>,
-    recent_roots: VecDeque<Hash32>,
-    pool_roots: BTreeSet<Hash32>,
-    retired_era_archives: Vec<(u32, Option<RetiredEraRecord>)>,
-    retired_era_note_roots: Vec<(u32, Option<[u8; 32]>)>,
-    retired_era_nullifier_roots: Vec<(u32, Option<[u8; 32]>)>,
-    era_retired_at: Vec<(u32, Option<u64>)>,
-}
-
-impl RetiredEraCompactionRollback {
-    fn capture(ledger: &PersistentLedger, eligible_eras: &[(u32, Hash32)]) -> Self {
-        let mut era_raw_nullifiers = Vec::with_capacity(eligible_eras.len());
-        let mut era_nullifiers = Vec::with_capacity(eligible_eras.len());
-        let mut present_raw_nullifiers = Vec::new();
-        let mut present_spent_nullifiers = Vec::new();
-        let mut retired_era_archives = Vec::with_capacity(eligible_eras.len());
-        let mut retired_era_note_roots = Vec::with_capacity(eligible_eras.len());
-        let mut retired_era_nullifier_roots = Vec::with_capacity(eligible_eras.len());
-        let mut era_retired_at = Vec::with_capacity(eligible_eras.len());
-
-        for &(era, _) in eligible_eras {
-            let raw_set = ledger.pq_pool_era_raw_nullifiers.get(&era).cloned();
-            if let Some(ref set) = raw_set {
-                for &raw_nf in set {
-                    if ledger.pq_pool_raw_nullifiers.contains(&raw_nf) {
-                        present_raw_nullifiers.push(raw_nf);
-                    }
-                }
-            }
-            era_raw_nullifiers.push((era, raw_set));
-
-            let keyed_set = ledger.pq_pool_era_nullifiers.get(&era).cloned();
-            if let Some(ref set) = keyed_set {
-                for &nf in set {
-                    if ledger.spent_nullifiers.contains(&nf) {
-                        present_spent_nullifiers.push(nf);
-                    }
-                }
-            }
-            era_nullifiers.push((era, keyed_set));
-
-            retired_era_archives.push((era, ledger.retired_era_archives.get(&era).cloned()));
-            retired_era_note_roots.push((era, ledger.retired_era_note_roots.get(&era).copied()));
-            retired_era_nullifier_roots
-                .push((era, ledger.retired_era_nullifier_roots.get(&era).copied()));
-            era_retired_at.push((era, ledger.pq_pool_era_retired_at.get(&era).copied()));
-        }
-
-        Self {
-            era_raw_nullifiers,
-            era_nullifiers,
-            present_raw_nullifiers,
-            present_spent_nullifiers,
-            frozen_era_roots: ledger.pq_pool_frozen_era_roots.clone(),
-            recent_roots: ledger.pq_pool_recent_roots.clone(),
-            pool_roots: ledger.pq_pool_roots.clone(),
-            retired_era_archives,
-            retired_era_note_roots,
-            retired_era_nullifier_roots,
-            era_retired_at,
-        }
-    }
-
-    fn rollback(self, ledger: &mut PersistentLedger) {
-        for (era, opt) in self.era_raw_nullifiers {
-            match opt {
-                Some(v) => {
-                    ledger.pq_pool_era_raw_nullifiers.insert(era, v);
-                }
-                None => {
-                    ledger.pq_pool_era_raw_nullifiers.remove(&era);
-                }
-            }
-        }
-        for (era, opt) in self.era_nullifiers {
-            match opt {
-                Some(v) => {
-                    ledger.pq_pool_era_nullifiers.insert(era, v);
-                }
-                None => {
-                    ledger.pq_pool_era_nullifiers.remove(&era);
-                }
-            }
-        }
-        for raw_nf in self.present_raw_nullifiers {
-            ledger.pq_pool_raw_nullifiers.insert(raw_nf);
-        }
-        for nf in self.present_spent_nullifiers {
-            ledger.spent_nullifiers.insert(nf);
-        }
-        ledger.pq_pool_frozen_era_roots = self.frozen_era_roots;
-        ledger.pq_pool_recent_roots = self.recent_roots;
-        ledger.pq_pool_roots = self.pool_roots;
-        for (era, opt) in self.retired_era_archives {
-            match opt {
-                Some(v) => {
-                    ledger.retired_era_archives.insert(era, v);
-                }
-                None => {
-                    ledger.retired_era_archives.remove(&era);
-                }
-            }
-        }
-        for (era, opt) in self.retired_era_note_roots {
-            match opt {
-                Some(v) => {
-                    ledger.retired_era_note_roots.insert(era, v);
-                }
-                None => {
-                    ledger.retired_era_note_roots.remove(&era);
-                }
-            }
-        }
-        for (era, opt) in self.retired_era_nullifier_roots {
-            match opt {
-                Some(v) => {
-                    ledger.retired_era_nullifier_roots.insert(era, v);
-                }
-                None => {
-                    ledger.retired_era_nullifier_roots.remove(&era);
-                }
-            }
-        }
-        for (era, opt) in self.era_retired_at {
-            match opt {
-                Some(v) => {
-                    ledger.pq_pool_era_retired_at.insert(era, v);
-                }
-                None => {
-                    ledger.pq_pool_era_retired_at.remove(&era);
-                }
-            }
-        }
-        ledger.recompute_state_tree();
-    }
 }
 
 #[inline]
@@ -502,17 +597,14 @@ fn is_retired_pool_era_eligible(
     sealed_epoch: EpochId,
     grace_epochs: u64,
 ) -> bool {
-    era < state.pq_pool_active_era && retired_at.saturating_add(grace_epochs) <= sealed_epoch.0
+    era < state.pq_pool_active_era
+        && !state.is_era_compacted(era)
+        && retired_at.saturating_add(grace_epochs) <= sealed_epoch.0
 }
 
-/// Returns `true` iff `state` has at least one retired shielded-pool era eligible for nullifier
-/// compaction at `sealed_epoch` under the default protocol grace window
+/// Returns `true` iff `state` has at least one uncompacted retired shielded-pool era eligible for
+/// nullifier compaction at `sealed_epoch` under the default protocol grace window
 /// (`PostSealHygieneConfig::default().retired_era_nullifier_grace_epochs`).
-///
-/// Uses the exact same eligibility predicate as retired-era compaction during post-seal hygiene so
-/// node callers can enable immediate WAL checkpoint compaction specifically on era-retirement
-/// boundary epochs while deferring routine compaction until after durable root/state flush
-/// (`RB4-MED-01`).
 #[must_use]
 pub fn has_eligible_retired_pool_eras(state: &LedgerState, sealed_epoch: EpochId) -> bool {
     let grace_epochs = PostSealHygieneConfig::default().retired_era_nullifier_grace_epochs;
@@ -524,87 +616,6 @@ pub fn has_eligible_retired_pool_eras(state: &LedgerState, sealed_epoch: EpochId
         })
 }
 
-fn compact_eligible_retired_eras(
-    ledger: &mut PersistentLedger,
-    epoch: EpochId,
-    grace_epochs: u64,
-    persist_wal_compaction: bool,
-) -> io::Result<(
-    Vec<CompactedRetiredEra>,
-    u64,
-    Option<RetiredEraCompactionRollback>,
-)> {
-    // `RB1-CRIT-05`: Retired-era compaction has no standalone WAL record — it is ONLY persisted
-    // when `compact_checkpoint_streaming` writes a new checkpoint WAL. NEVER mutate consensus
-    // state in RAM when `persist_wal_compaction == false` or while a WAL group/stage is open!
-    if !persist_wal_compaction
-        || ledger.engine().has_open_group()
-        || ledger.engine().has_open_stage()
-    {
-        return Ok((Vec::new(), 0, None));
-    }
-
-    let eligible_era_ids: Vec<u32> = ledger
-        .pq_pool_era_retired_at
-        .iter()
-        .filter(|&(&era, &retired_at)| {
-            is_retired_pool_era_eligible(ledger, era, retired_at, epoch, grace_epochs)
-        })
-        .map(|(&era, _)| era)
-        .collect();
-
-    if eligible_era_ids.is_empty() {
-        return Ok((Vec::new(), 0, None));
-    }
-
-    // Validate all eligible retired eras carry a real, rollover-populated non-zero note root
-    // BEFORE mutating any era (`hygiene.rs:162`, fail-closed — NEVER substitute `Hash32::ZERO`!).
-    let mut eligible_eras = Vec::with_capacity(eligible_era_ids.len());
-    for era in eligible_era_ids {
-        let raw_root = ledger.retired_era_note_roots.get(&era).copied().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "retired shielded-pool era {era} is missing its rollover-populated retired_era_note_roots entry"
-                ),
-            )
-        })?;
-        if raw_root == [0u8; 32] {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("retired shielded-pool era {era} has zero retired_era_note_roots entry"),
-            ));
-        }
-        eligible_eras.push((era, Hash32(raw_root)));
-    }
-
-    let rollback = RetiredEraCompactionRollback::capture(ledger, &eligible_eras);
-    let mut compacted_retired_eras = Vec::with_capacity(eligible_eras.len());
-    let mut total_evicted_nullifiers = 0u64;
-    for (era, frozen_note_root) in eligible_eras {
-        match ledger.compact_retired_era_nullifiers_auto(
-            era,
-            epoch.0,
-            grace_epochs,
-            frozen_note_root,
-        ) {
-            Ok((evicted, nf_root)) => {
-                total_evicted_nullifiers = total_evicted_nullifiers.saturating_add(evicted);
-                compacted_retired_eras.push((era, evicted, nf_root));
-            }
-            Err(why) => {
-                rollback.rollback(ledger);
-                return Err(io::Error::new(io::ErrorKind::InvalidData, why));
-            }
-        }
-    }
-    Ok((
-        compacted_retired_eras,
-        total_evicted_nullifiers,
-        Some(rollback),
-    ))
-}
-
 fn run_post_seal_hygiene_inner(
     ledger: &mut PersistentLedger,
     epoch: EpochId,
@@ -612,71 +623,36 @@ fn run_post_seal_hygiene_inner(
     cfg: &PostSealHygieneConfig,
     excluded: &BTreeSet<Address>,
 ) -> io::Result<PostSealHygieneReport> {
-    // Steps 1 & 2: WAL-atomic RootOnly archival + WAL-backed fail-closed retired-era compaction.
-    let pre_res = (|| -> io::Result<_> {
-        let (archived_batch_roots, dust_swept_delta_bits, dormant_accounts_evicted) =
-            archive_dormant_root_only_batches(ledger, epoch, cfg, excluded)?;
-        let (compacted_retired_eras, total_evicted_nullifiers, retired_era_rollback) =
-            compact_eligible_retired_eras(
-                ledger,
-                epoch,
-                cfg.retired_era_nullifier_grace_epochs,
-                cfg.persist_wal_compaction,
-            )?;
-        Ok((
-            archived_batch_roots,
-            dust_swept_delta_bits,
-            dormant_accounts_evicted,
-            compacted_retired_eras,
-            total_evicted_nullifiers,
-            retired_era_rollback,
-        ))
-    })();
+    let root_before = ledger.state_merkle_root();
 
-    let (
-        archived_batch_roots,
-        dust_swept_delta_bits,
-        dormant_accounts_evicted,
-        compacted_retired_eras,
-        total_evicted_nullifiers,
-        retired_era_rollback,
-    ) = match pre_res {
-        Ok(vals) => vals,
-        Err(err) => {
-            // Drain `epoch_mutated_keys` even on error so a failed archival or retired-era
-            // compaction pass can NEVER leak mutated leaf keys into RAM across epochs!
-            let _ = ledger.take_epoch_state_diff_root();
-            return Err(err);
-        }
-    };
-
-    // 3. Drain `epoch_mutated_keys`, evict zero `miner_balances`, prune aged `finalized_txs`.
+    // 1. Drain `epoch_mutated_keys`, evict zero `miner_balances`, prune aged non-nullifier
+    //    `finalized_txs` (strictly root-preserving).
     let cutoff = cfg
         .finalized_tx_retention_epochs
         .map(|ret| EpochId(epoch.0.saturating_sub(ret)));
     let (epoch_state_diff_root, zero_miners_evicted, finalized_txs_pruned) =
         ledger.run_post_seal_hygiene(cutoff);
 
-    // 4. Prune closed contracts.
+    // 2. Prune non-consensus closed contract metadata (strictly preserving
+    //    `free_transfers_used_today` and `state_tree`, `EX-05`).
     let closed_contracts_pruned =
         ledger.prune_closed_contracts(now_unix, cfg.htlc_preimage_grace_secs);
 
-    // 5. Durably persist account/nullifier evictions to disk via zero-reload streaming compaction.
-    //    `RB1-CRIT-05`: If checkpoint compaction fails AFTER retired-era nullifier compaction
-    //    mutated RAM, roll back the retired-era RAM mutations bit-for-bit so RAM and WAL NEVER
-    //    diverge across reboot!
+    // 3. Evict cold unreferenced accounts to `DiskStateStore` when opted in (`CR-17`), excluding
+    //    active handle owners, open book-order makers, and accounts with active contract refs.
+    if ledger.cold_eviction_enabled() {
+        let _ = evict_cold_accounts(ledger, DEFAULT_HYGIENE_MAX_HOT_ACCOUNTS, excluded)?;
+    }
+
+    // 4. Optional zero-reload streaming WAL compaction when requested and no WAL group/stage is open.
     let mut compacted_wal_records = None;
     if cfg.persist_wal_compaction
-        && (dormant_accounts_evicted > 0
-            || !compacted_retired_eras.is_empty()
-            || total_evicted_nullifiers > 0)
+        && !ledger.engine().has_open_group()
+        && !ledger.engine().has_open_stage()
     {
         match ledger.compact_checkpoint_streaming() {
             Ok(records) => compacted_wal_records = Some(records),
             Err(err) => {
-                if let Some(rollback) = retired_era_rollback {
-                    rollback.rollback(ledger);
-                }
                 ledger.epoch_mutated_keys.clear();
                 return Err(err);
             }
@@ -686,11 +662,24 @@ fn run_post_seal_hygiene_inner(
     // Guarantee zero residual `epoch_mutated_keys` on completion.
     ledger.epoch_mutated_keys.clear();
 
+    // `EX-05` invariant: post-seal local hygiene MUST NEVER mutate consensus `state_merkle_root()`.
+    let root_after = ledger.state_merkle_root();
+    debug_assert_eq!(
+        root_after, root_before,
+        "EX-05: run_post_seal_hygiene_inner must never mutate consensus state_merkle_root()"
+    );
+    if root_after != root_before {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "EX-05 invariant violation: post-seal hygiene unexpectedly mutated state_merkle_root()",
+        ));
+    }
+
     Ok(PostSealHygieneReport {
-        archived_batch_roots,
-        dust_swept_delta_bits,
-        dormant_accounts_evicted,
-        compacted_retired_eras,
+        archived_batch_roots: Vec::new(),
+        dust_swept_delta_bits: 0,
+        dormant_accounts_evicted: 0,
+        compacted_retired_eras: Vec::new(),
         epoch_state_diff_root,
         zero_miners_evicted,
         finalized_txs_pruned,

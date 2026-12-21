@@ -364,7 +364,7 @@ impl FamilyAsk {
         pos += 16;
         let sig_len = u16::from_le_bytes(raw.get(pos..pos + 2)?.try_into().ok()?) as usize;
         pos += 2;
-        if sig_len > xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES {
+        if sig_len > xcr_crypto::MAX_AGILE_SIG_BYTES {
             return None;
         }
         let sig = raw.get(pos..pos + sig_len)?.to_vec();
@@ -521,5 +521,38 @@ mod tests {
             child_address: Address::from_bytes([2; 32]),
         };
         assert!(FamilyJoinCode::parse(&join.to_code()).is_none());
+    }
+
+    #[test]
+    fn family_ask_accepts_slh_dsa_256s_and_rejects_oversized_sig() {
+        let mut slh_kp = crate::wallet_keys::slh_dsa_256s_account_keypair(&[0x43; 32]);
+        let slh_pk = slh_kp.public_key();
+        let session_id = Hash32([0x55; 32]);
+        let recipient = "@bikeshop";
+        let amount = xcr(15);
+        let note = "Helmet";
+        let salt = [0x09; 16];
+        let digest = FamilyAsk::digest(&session_id, recipient, amount, note, &salt);
+        let sig = sign_self_contained(&mut slh_kp, digest.as_bytes());
+        assert_eq!(sig.len(), xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES);
+
+        let ask = FamilyAsk {
+            session_id,
+            recipient: recipient.to_owned(),
+            amount,
+            note: note.to_owned(),
+            salt,
+            sig,
+        };
+        let parsed =
+            FamilyAsk::parse(&ask.to_code()).expect("SLH-DSA-256s FamilyAsk must parse cleanly");
+        assert_eq!(parsed, ask);
+        assert!(parsed.verify(&slh_pk));
+
+        let oversized = FamilyAsk {
+            sig: vec![0xaa; xcr_crypto::MAX_AGILE_SIG_BYTES + 1],
+            ..ask
+        };
+        assert_eq!(FamilyAsk::parse(&oversized.to_code()), None);
     }
 }

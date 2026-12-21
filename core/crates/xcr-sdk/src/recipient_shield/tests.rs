@@ -634,3 +634,30 @@ fn an_undo_code_is_the_owners_cancel_and_nothing_else() {
     assert_eq!(UndoCode::parse("xcrundo1_00"), None);
     assert_eq!(UndoCode::parse(&text[..text.len() - 2]), None);
 }
+
+#[test]
+fn undo_code_accepts_slh_dsa_256s_and_rejects_oversized_sig() {
+    let mut slh_kp = crate::wallet_keys::slh_dsa_256s_account_keypair(&[0x42; 32]);
+    let sender = slh_kp.address();
+    let send_id = Hash32::from_bytes([0x66; 32]);
+    let cancel_id = cancellable_send_cancel_id(&crate::TEST_CHAIN, &send_id, &sender);
+    let sig = crate::wallet_keys::sign_self_contained(&mut slh_kp, cancel_id.as_bytes());
+    assert_eq!(sig.len(), xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES);
+
+    let code = UndoCode {
+        send_id,
+        sender,
+        sender_pubkey: slh_kp.public_key(),
+        sig,
+    };
+    let parsed =
+        UndoCode::parse(&code.to_code()).expect("SLH-DSA-256s UndoCode must parse cleanly");
+    assert_eq!(parsed, code);
+    assert!(parsed.verify(&crate::TEST_CHAIN));
+
+    let oversized = UndoCode {
+        sig: vec![0xaa; xcr_crypto::MAX_AGILE_SIG_BYTES + 1],
+        ..code
+    };
+    assert_eq!(UndoCode::parse(&oversized.to_code()), None);
+}

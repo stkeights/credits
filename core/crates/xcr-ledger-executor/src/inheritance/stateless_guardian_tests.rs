@@ -143,7 +143,7 @@ fn run(f: &mut Fixture, req: &NodeRpcRequest, rules: &ProtocolRules) -> (bool, b
 
 /// Deposits 800 XCR and queues two withdrawals of 100 XCR each (ids 1 and 2).
 fn vault_with_two_withdrawals(f: &mut Fixture, rules: &ProtocolRules) {
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS * 16);
     let owner = f.owner.address();
     let amount = Amount::from_credits(800).unwrap();
     let salt = [1u8; 16];

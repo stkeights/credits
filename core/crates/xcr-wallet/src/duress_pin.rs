@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Duress PIN, file side, shared by Credits Desktop and Credits Mobile (`xcr_sdk::duress`).
+//! Duress PIN, file side, shared by Credits Desktop and Credits Mobile (`xcr_sdk::duress_policy`).
 //!
 //! [`unlock_and_pair`] opens a wallet file and turns an older one-slot file into the two-slot
 //! form; [`set_duress_pin`] and [`remove_duress_pin`] change the decoy; [`DecoyScratch`] is the

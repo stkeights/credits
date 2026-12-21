@@ -98,11 +98,7 @@ pub(crate) fn cmd_deposit_filter_show(opts: &CliOpts) {
         unlocked.account_address(opts.wallet_path.path())
     } else {
         opts.call_with_failover(|peer| {
-            xcr_cli::cli_resolve_account_address_for_wallet(
-                Some(opts.wallet_path.path()),
-                &opts.recipient,
-                peer,
-            )
+            crate::session::resolve_scoped_query_account_address(opts, &opts.recipient, peer)
         })
         .map(|(_, addr)| addr)
         .unwrap_or_else(|e| fail(&format!("deposit-filter-show failed: {e}")))

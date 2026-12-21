@@ -4511,6 +4511,8 @@ rule mainnet 0 certified_bft_dag_ordering=true
 rule mainnet 0 records_work_rate=true
 rule mainnet 0 median_seal_clock=true
 rule mainnet 0 state_commitment_width=Bits256
+rule mainnet 0 retired_era_nullifier_grace_epochs=525600
+rule mainnet 0 pq_pool_sunset_active=false
 rules testnet entries=2
 rule testnet 0 activation.kind=genesis
 rule testnet 0 version=1
@@ -4569,6 +4571,8 @@ rule testnet 0 certified_bft_dag_ordering=false
 rule testnet 0 records_work_rate=false
 rule testnet 0 median_seal_clock=false
 rule testnet 0 state_commitment_width=Bits256
+rule testnet 0 retired_era_nullifier_grace_epochs=525600
+rule testnet 0 pq_pool_sunset_active=false
 rule testnet 1 activation.kind=fixed
 rule testnet 1 activation.epoch=1000000
 rule testnet 1 activation.reason=practice network: fees burn at the seal under the supply line, handles can be released and freed, stateless guardian keys work, the pool rolls to new note-tree eras, seal times move by at most three epochs, unclaimed estate shares go to the heirs who claimed, and pool spends are confirmed by committee vote, as on Mainnet
@@ -4628,6 +4632,8 @@ rule testnet 1 certified_bft_dag_ordering=true
 rule testnet 1 records_work_rate=true
 rule testnet 1 median_seal_clock=true
 rule testnet 1 state_commitment_width=Bits256
+rule testnet 1 retired_era_nullifier_grace_epochs=525600
+rule testnet 1 pq_pool_sunset_active=false
 rules devnet entries=1
 rule devnet 0 activation.kind=genesis
 rule devnet 0 version=1
@@ -4686,6 +4692,8 @@ rule devnet 0 certified_bft_dag_ordering=true
 rule devnet 0 records_work_rate=true
 rule devnet 0 median_seal_clock=true
 rule devnet 0 state_commitment_width=Bits256
+rule devnet 0 retired_era_nullifier_grace_epochs=64
+rule devnet 0 pq_pool_sunset_active=false
 guard pool creates_one_bit refused
 guard pool keeps_within_the_pool accepted
 end

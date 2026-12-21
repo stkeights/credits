@@ -124,6 +124,9 @@ pub struct Config {
     /// Local-devnet only: activates `ProtocolRules::edge_relay_rewards` via `XCR_DEVNET_EDGE_RELAY=1`
     /// (`CLAIM-MINE-02`). Defaults to `false` (preserving genesis defaults).
     pub edge_relay_rewards: bool,
+    /// Optional Handshake V4 scheme (`XCR_NODE_HANDSHAKE_SCHEME`, e.g. `"slh-dsa-256s"`,
+    /// `"hybrid-mldsa87"`, `"slh-dsa"`, `"hybrid65"`) passed to every spawned node process.
+    pub handshake_scheme: Option<String>,
 }
 
 impl Config {
@@ -138,12 +141,19 @@ impl Config {
             split_at_start: Vec::new(),
             rehearse_genesis_standby: false,
             edge_relay_rewards: false,
+            handshake_scheme: None,
         }
     }
 
     /// Opts into `ProtocolRules::edge_relay_rewards` on local-devnet nodes.
     pub fn with_edge_relay_rewards(mut self, enabled: bool) -> Self {
         self.edge_relay_rewards = enabled;
+        self
+    }
+
+    /// Configures `XCR_NODE_HANDSHAKE_SCHEME` on every spawned node process (e.g. `"slh-dsa-256s"`).
+    pub fn with_handshake_scheme(mut self, scheme: impl Into<String>) -> Self {
+        self.handshake_scheme = Some(scheme.into());
         self
     }
 }
@@ -789,11 +799,16 @@ fn start_node(
         .env_remove("XCR_MINER_THREADS")
         .env_remove("XCR_AUTO_UPDATE")
         .env_remove("XCR_DEVNET_EDGE_RELAY")
+        .env_remove("XCR_NODE_HANDSHAKE_SCHEME")
+        .env_remove("XCR_PREFER_HANDSHAKE_V4")
         .stdin(Stdio::null())
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err));
     if config.edge_relay_rewards {
         cmd.env("XCR_DEVNET_EDGE_RELAY", "1");
+    }
+    if let Some(ref scheme) = config.handshake_scheme {
+        cmd.env("XCR_NODE_HANDSHAKE_SCHEME", scheme);
     }
     cmd.spawn().expect("start xcr-testnet-node")
 }

@@ -873,27 +873,23 @@ fn regression_guard_dht_and_lan_peers_never_mutate_seed_peers() {
     }
     assert!(
         violations.is_empty(),
-        "forbidden mutation of `cfg.seed_peers` in peers.rs (DHT/LAN peers must stay in `DiscoveredCandidatePool`):\n{}",
+        "forbidden mutation of `cfg.seed_peers` in peers.rs (DHT/LAN peers must stay in `EclipseSafeCandidatePool`):\n{}",
         violations.join("\n")
     );
     assert!(
-        prod.iter()
+        !prod
+            .iter()
             .any(|(_, code)| code.contains("struct DiscoveredCandidatePool")),
-        "peers.rs must define `DiscoveredCandidatePool`"
+        "S4-12: legacy `DiscoveredCandidatePool` must not gate `EclipseSafeCandidatePool` in peers.rs"
     );
     let absorb = extract_fn_body(&text, "fn absorb_resolved_seeds(");
     let absorb_compact = compact_ws(&absorb);
-    assert!(
-        absorb_compact.contains("self.peers.discovered_candidates.insert(")
-            || absorb_compact.contains("self.discovered_candidates.insert("),
-        "`absorb_resolved_seeds` must route discovered peers into `discovered_candidates`"
-    );
     assert!(
         (absorb_compact.contains("self.peers.eclipse_pool.insert_discovered(")
             || absorb_compact.contains("self.eclipse_pool.insert_discovered("))
             && (absorb_compact.contains("self.peers.eclipse_pool.sample_dial_targets(")
                 || absorb_compact.contains("self.eclipse_pool.sample_dial_targets(")),
-        "`absorb_resolved_seeds` must route discovered peers through `EclipseSafeCandidatePool`"
+        "`absorb_resolved_seeds` must route discovered peers directly through `EclipseSafeCandidatePool`"
     );
     let mesh_node = read_text(root().join("crates/xcr-node/src/mesh_node.rs"));
     let peer_fabric_path = root().join("crates/xcr-node/src/mesh_node/peer_fabric.rs");
@@ -1292,9 +1288,9 @@ fn regression_guard_mainnet_zk_fold_enabled_and_verified() {
     let zk_prove_body = compact_ws(&extract_fn_body(&zk_fold_text, "pub fn prove("));
     let zk_verify_body = compact_ws(&extract_fn_body(&zk_fold_text, "pub fn verify("));
     assert!(
-        zk_prove_body.contains("prove_zk_fold_batch_stark(")
-            && zk_verify_body.contains("verify_zk_fold_batch_stark("),
-        "xcr-ponc `ZkFoldBatchProof::prove` / `verify` must delegate to Suite-0x02 STARK `prove_zk_fold_batch_stark` / `verify_zk_fold_batch_stark`"
+        zk_prove_body.contains("prove_zk_fold_batch_bound(")
+            && zk_verify_body.contains("verify_zk_fold_batch_bound("),
+        "xcr-ponc `ZkFoldBatchProof::prove` / `verify` must delegate to share-bound Suite-0x02 STARK `prove_zk_fold_batch_bound` / `verify_zk_fold_batch_bound`"
     );
     assert!(
         !zk_verify_body.contains("spot_check") && !zk_verify_body.contains("16"),
@@ -1308,14 +1304,14 @@ fn regression_guard_mainnet_zk_fold_enabled_and_verified() {
             .any(|(_, code)| code.contains("pub struct ZkFoldBatchAir"))
             && zk_air_prod
                 .iter()
-                .any(|(_, code)| code.contains("pub fn prove_zk_fold_batch_stark("))
+                .any(|(_, code)| code.contains("pub fn prove_zk_fold_batch_bound("))
             && zk_air_prod
                 .iter()
-                .any(|(_, code)| code.contains("pub fn verify_zk_fold_batch_stark("))
+                .any(|(_, code)| code.contains("pub fn verify_zk_fold_batch_bound("))
             && zk_air_prod
                 .iter()
                 .any(|(_, code)| code.contains("PROOF_SUITE_GOLDILOCKS_SHA3_384_V1")),
-        "xcr-stark-circuits `zk_fold_air.rs` must define Suite-0x02 `ZkFoldBatchAir` + `prove_zk_fold_batch_stark` / `verify_zk_fold_batch_stark`"
+        "xcr-stark-circuits `zk_fold_air.rs` must define Suite-0x02 `ZkFoldBatchAir` + `prove_zk_fold_batch_bound` / `verify_zk_fold_batch_bound`"
     );
 
     // 2. `MAX_AGILE_SIG_BYTES >= 36_864` in `xcr-primitives` and `xcr-crypto`.
@@ -1519,9 +1515,9 @@ fn regression_guard_disk_state_store_and_segmented_seal_chain_are_wired_in_node(
 }
 
 /// Permanent 1,000-year / 1B-node regression guard #9: `driving.rs::apply_seal` MUST append the
-/// certified seal link to `seal_chain` BEFORE `ledger.commit_group()`, roll back on WAL commit
-/// error, persist `seal_chain_root.bin` and `epoch_state.bin` BEFORE WAL compaction, and NEVER
-/// zero `last_commitment` on append.
+/// certified seal link to `seal_chain` BEFORE `ledger.commit_group()` (via the RAII `SealCommitTx`
+/// transactional guard or directly), roll back on WAL commit error, persist `seal_chain_root.bin`
+/// and `epoch_state.bin` BEFORE WAL compaction, and NEVER zero `last_commitment` on append.
 #[test]
 fn regression_guard_seal_chain_appends_before_wal_commit_group() {
     let driving_path = root().join("crates/xcr-node/src/mesh_node/seal_agreement/driving.rs");
@@ -1529,21 +1525,67 @@ fn regression_guard_seal_chain_appends_before_wal_commit_group() {
     let apply_body = extract_fn_body(&driving_text, "fn apply_seal(");
     let apply_compact = compact_ws(&apply_body);
 
-    let append_pos = apply_compact
-        .find("self.durability.seal_chain.append(")
-        .or_else(|| apply_compact.find("self.seal_chain.append("))
-        .expect("`apply_seal` must call `seal_chain.append(`");
-    let commit_pos = apply_compact
-        .find("self.durability.ledger.commit_group()")
-        .or_else(|| apply_compact.find("self.ledger.commit_group()"))
-        .expect("`apply_seal` must call `ledger.commit_group()`");
-    let truncate_pos = apply_compact
-        .find("self.durability.seal_chain.truncate_from_epoch(")
-        .or_else(|| apply_compact.find("self.seal_chain.truncate_from_epoch("))
-        .expect("`apply_seal` must roll back `seal_chain` via `truncate_from_epoch` if `commit_group()` fails");
     let pin_pos = apply_compact
         .find("self.pin_seal_snapshot(")
         .expect("`apply_seal` must call `self.pin_seal_snapshot(`");
+
+    if apply_compact.contains("tx.append_seal_link(") {
+        // RAII `SealCommitTx` path (`DM-B2`, `CRIT-3`): verify `SealCommitTx` delegates
+        // `append_seal_link` -> `seal_chain.append`, `commit` -> `ledger.commit_group`, and
+        // `Drop` -> `rollback_group` + `seal_chain.truncate_from_epoch`, and that `apply_seal`
+        // invokes `tx.append_seal_link` strictly before `tx.commit` and `pin_seal_snapshot`.
+        let append_fn = compact_ws(&extract_fn_body(&driving_text, "fn append_seal_link("));
+        let commit_fn = compact_ws(&extract_fn_body(&driving_text, "fn commit("));
+        let drop_impl = compact_ws(&extract_fn_body(
+            &driving_text,
+            "impl Drop for SealCommitTx",
+        ));
+        assert!(
+            append_fn.contains("seal_chain.append("),
+            "`SealCommitTx::append_seal_link` must call `seal_chain.append(`"
+        );
+        assert!(
+            commit_fn.contains("ledger.commit_group()"),
+            "`SealCommitTx::commit` must call `ledger.commit_group()`"
+        );
+        assert!(
+            drop_impl.contains("ledger.rollback_group()")
+                && drop_impl.contains("seal_chain.truncate_from_epoch("),
+            "`Drop for SealCommitTx` must roll back both WAL (`rollback_group`) and `seal_chain` (`truncate_from_epoch`)"
+        );
+        let append_pos = apply_compact
+            .find("tx.append_seal_link(")
+            .expect("`apply_seal` must call `tx.append_seal_link(`");
+        let commit_pos = apply_compact
+            .find("tx.commit(")
+            .expect("`apply_seal` must call `tx.commit(`");
+        assert!(
+            append_pos < commit_pos && commit_pos < pin_pos,
+            "`driving.rs::apply_seal` MUST call `tx.append_seal_link(...)` BEFORE `tx.commit(...)` and BEFORE `pin_seal_snapshot(...)`"
+        );
+    } else {
+        let append_pos = apply_compact
+            .find("self.durability.seal_chain.append(")
+            .or_else(|| apply_compact.find("self.seal_chain.append("))
+            .expect("`apply_seal` must call `seal_chain.append(`");
+        let commit_pos = apply_compact
+            .find("self.durability.ledger.commit_group()")
+            .or_else(|| apply_compact.find("self.ledger.commit_group()"))
+            .expect("`apply_seal` must call `ledger.commit_group()`");
+        let truncate_pos = apply_compact
+            .find("self.durability.seal_chain.truncate_from_epoch(")
+            .or_else(|| apply_compact.find("self.seal_chain.truncate_from_epoch("))
+            .expect("`apply_seal` must roll back `seal_chain` via `truncate_from_epoch` if `commit_group()` fails");
+        assert!(
+            append_pos < commit_pos,
+            "`driving.rs::apply_seal` MUST call `seal_chain.append(...)` BEFORE `ledger.commit_group()`"
+        );
+        assert!(
+            commit_pos < truncate_pos && truncate_pos < pin_pos,
+            "`driving.rs::apply_seal` must roll back `seal_chain` immediately on `commit_group()` failure before snapshot pinning"
+        );
+    }
+
     let note_pos = apply_compact
         .find("self.durability.seal_chain.note_commitment(")
         .or_else(|| apply_compact.find("self.seal_chain.note_commitment("))
@@ -1562,14 +1604,6 @@ fn regression_guard_seal_chain_appends_before_wal_commit_group() {
         .expect("`apply_seal` must run deferred `compact_checkpoint_streaming()` after durable persistence");
 
     assert!(
-        append_pos < commit_pos,
-        "`driving.rs::apply_seal` MUST call `seal_chain.append(...)` BEFORE `ledger.commit_group()`"
-    );
-    assert!(
-        commit_pos < truncate_pos && truncate_pos < pin_pos,
-        "`driving.rs::apply_seal` must roll back `seal_chain` immediately on `commit_group()` failure before snapshot pinning"
-    );
-    assert!(
         pin_pos < note_pos && note_pos < compact_pos,
         "`driving.rs::apply_seal` must pin the snapshot and persist `seal_chain_root.bin` (`note_commitment`) BEFORE `compact_checkpoint_streaming()`"
     );
@@ -1579,14 +1613,13 @@ fn regression_guard_seal_chain_appends_before_wal_commit_group() {
     );
     let hygiene_call_start = apply_compact
         .find("tidy_ledger_after_seal_consensus(")
-        .or_else(|| apply_compact.find("tidy_ledger_after_seal_with_hygiene("))
-        .expect("`apply_seal` must invoke `tidy_ledger_after_seal_consensus(` or `tidy_ledger_after_seal_with_hygiene(`");
+        .expect("`apply_seal` must invoke `tidy_ledger_after_seal_consensus(`");
     let hygiene_call_tail = &apply_compact[hygiene_call_start..];
     let hygiene_call_end = [hygiene_call_tail.find(")?;"), hygiene_call_tail.find(");")]
         .into_iter()
         .flatten()
         .min()
-        .expect("unterminated `tidy_ledger_after_seal_with_hygiene` call");
+        .expect("unterminated `tidy_ledger_after_seal_consensus` call");
     let hygiene_call = &hygiene_call_tail[..hygiene_call_end];
     assert!(
         hygiene_call.ends_with(",false") || hygiene_call.ends_with(",false,"),
@@ -1810,8 +1843,8 @@ fn regression_guard_1b_rpc_tags_and_dht_anti_meltdown_wired() {
             .any(|(_, code)| code.contains("DhtDiscoveryConfig::new("))
             && node_peers_prod
                 .iter()
-                .any(|(_, code)| code.contains("find_and_announce_mainline_dht_peers_with_config(")),
-        "xcr-node/src/mesh_node/peers.rs must wire `DhtDiscoveryConfig` into Mainline DHT discovery"
+                .any(|(_, code)| code.contains("find_and_announce_dyadic_dht_peers(")),
+        "S4-01: xcr-node/src/mesh_node/peers.rs must wire `DhtDiscoveryConfig` into `find_and_announce_dyadic_dht_peers`"
     );
 
     // 3. `CompactSealedComputeWindow` + `SwarmBitfieldWire` wired in `xcr-self-update`.
@@ -1953,17 +1986,137 @@ fn regression_guard_cli_large_stack_and_readonly_balance() {
     );
 }
 
-/// Permanent Cross-Repo Iron Boundary Guard (`BI-H01..H06`, `SC-CRIT-01`):
+/// Permanent Cross-Repo Iron Boundary Guard (`BI-H01..H06`, `SC-CRIT-01`, `CR-19`):
 /// verifies that `xcr-core` production code NEVER duplicates consensus fee formulas,
-/// protocol wire/discovery/custody magic/domain literals, or unsealed binary swap bypasses.
+/// protocol wire/discovery/custody/WAL/sync/release magic/domain literals, or unsealed binary
+/// swap bypasses, while explicitly allowlisting documented local non-interop disk caches.
 #[test]
 fn regression_guard_iron_protocol_boundary_in_xcr_core() {
+    // Documented local non-interop disk-cache magics allowed strictly in their owning files:
+    // - `XCRPNCM1` / `XCRPMMR1`: local rebuildable pool note & MMR caches (`pool_merkle_index.rs`)
+    // - `XCRSSR01`: local rebuildable sealed-state-root index (`seal_chain_store.rs`)
+    // - `XDR1`: local non-interop BitTorrent Mainline DHT router contact cache (`mainline_dht.rs`,
+    //   operational mutable discovery config prohibited inside read-only `xcr-protocol`)
+    // - `XCRSST01` / `XCRSST02`: local LSM SSTable format (`disk_state_store.rs`, imported from
+    //   `xcr_state::disk_formats`)
+    const ALLOWED_LOCAL_CACHE_MAGICS: &[(&str, &str)] = &[
+        ("XCRPNCM1", "crates/xcr-wal-store/src/pool_merkle_index.rs"),
+        ("XCRPMMR1", "crates/xcr-wal-store/src/pool_merkle_index.rs"),
+        (
+            "XCRSSR01",
+            "crates/xcr-node/src/mesh_node/seal_chain_store.rs",
+        ),
+        ("XDR1", "crates/xcr-p2p/src/mainline_dht.rs"),
+        ("XCRSST01", "crates/xcr-wal-store/src/disk_state_store.rs"),
+        ("XCRSST02", "crates/xcr-wal-store/src/disk_state_store.rs"),
+    ];
+
+    // Canonical frozen interop/wire/custody/WAL/sync/release magics owned 100% by `xcr-protocol`
+    // (`CR-19`): NEVER redefined or written as raw byte-string literals (`b"..."`) in `xcr-core`!
+    const FROZEN_PROTOCOL_BYTE_MAGICS: &[&str] = &[
+        "XCRRAA01",
+        "XCRCWW01",
+        "XPP1",
+        "XCSD1",
+        "XCRPOL01",
+        "XCRENC01",
+        "XCRENC02",
+        "XCRENC03",
+        "XCRENC04",
+        "XCRENC05",
+        "XCRENC06",
+        "XCRSEED1",
+        "XCRWAL02",
+        "XCRSIG01",
+        "XCRCW02",
+        "XCRPOP01",
+        "XCRNOTE1",
+        "XCRHTLC1",
+        "XCRVCH01",
+        "XCRMPAS1",
+        "XCRWCH01",
+        "XCREXTA1",
+        "XCRRPIN1",
+        "XCRHIST1",
+        "XCRHIST2",
+        "XCRSUBS1",
+        "XCRSUBS2",
+        "XCRCOPL1",
+        "XCRCOPL2",
+        "XCRGTAB1",
+        "XCRSCUR1",
+        "XCRSC02\\0",
+        "XCRHBS01",
+        "XCRABND1",
+        "XCRSPND1",
+        "XCRSEG01",
+        "XCRSIX01",
+        "XCRSOUT1",
+        "XCRXHST1",
+        "XCRXSTA1",
+        "XCRPSC01",
+        "XCRNKEY1",
+        "XCRSCH01",
+        "XCRSCR02",
+        "XCRSSN01",
+        "XCRSSN02",
+        "XCRSSN03",
+        "XCREPST1",
+        "XCREPST2",
+        "XCRLSS02",
+        "XCRLSS03",
+        "XCRPGRD1",
+        "XCRPGRD2",
+        "XCRPSV01",
+        "XCRCMT01",
+        "XCRRCP01",
+        "XCRSCI01",
+        "XCRRCA01",
+        "XCRPROP1",
+        "XCRSCB01",
+        "XCRSCRB1",
+        "XCRSCRB2",
+        "XCRSCRB3",
+        "XCRPND02",
+        "XCRKWL01",
+        "XCRMNF01",
+        "XCRSNP01",
+        "XCROMR01",
+        "XCL1",
+        "XCL2",
+        "XCHP",
+        "XCPP",
+        "XQF2",
+        "XQF3",
+        "XQC1",
+        "XQR1",
+        "XAL1",
+        "XRF1",
+        "XDTN",
+        "XLB1",
+        "XCZK",
+        "XCOA",
+        "XLSW",
+        "XSP2",
+        "XRC2",
+        "XRP3",
+        "XPSBT",
+        "XOMI",
+        "XOMRK2",
+        "XBN1",
+        "XBN2",
+        "XCRP",
+        "XCRC",
+        "XSCL",
+    ];
+
     let mut files = Vec::new();
     collect_rs_src_files(&root().join("crates"), &mut files);
     assert!(!files.is_empty(), "xcr-core/crates has no production files");
 
     let mut violations = Vec::new();
     for path in files {
+        let norm_path = path.to_string_lossy().replace('\\', "/");
         let text = read_text(&path);
         let prod = production_code_lines(&text);
         for (line_no, code) in &prod {
@@ -2083,6 +2236,54 @@ fn regression_guard_iron_protocol_boundary_in_xcr_core() {
                         "{}:{line_no}: forbidden duplicated operator_keys KDF literal `{op_lit}` -> {code}",
                         path.display()
                     ));
+                }
+            }
+            // 13. Generalized CR-19 frozen magic guard: zero raw `b"<MAGIC>"` or exact
+            //     `"<MAGIC>"` redefinitions of frozen `xcr-protocol` interop/wire/custody/WAL
+            //     magics anywhere in `xcr-core` production code.
+            for &magic in FROZEN_PROTOCOL_BYTE_MAGICS {
+                let byte_pat = format!("b\"{magic}\"");
+                let exact_str_assign = format!("=\"{magic}\"");
+                if code.contains(&byte_pat) || compact.contains(&exact_str_assign) {
+                    violations.push(format!(
+                        "{}:{line_no}: CR-19 forbidden frozen protocol magic `{magic}` outside `xcr-protocol` -> {code}",
+                        path.display()
+                    ));
+                }
+            }
+            // 14. Generic `const ... = *b"X..."` / `b"X..."` magic-constant scanner (`CR-19`):
+            //     forbid redefining ANY `X*` protocol magic constant outside `xcr-protocol`
+            //     except explicitly documented local non-interop disk caches in their owning file.
+            if code.contains("const ")
+                && let Some(eq_pos) = code.find('=')
+            {
+                let rhs = &code[eq_pos + 1..];
+                let mut rest = rhs;
+                while let Some(b_pos) = rest.find("b\"X") {
+                    let after_open = &rest[b_pos + 2..];
+                    let Some(close_pos) = after_open.find('"') else {
+                        break;
+                    };
+                    let lit = &after_open[..close_pos];
+                    rest = &after_open[close_pos + 1..];
+                    let looks_like_magic = (4..=12).contains(&lit.len())
+                        && !lit.contains('.')
+                        && !lit.contains('-')
+                        && !lit.contains(' ')
+                        && lit
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+                    if looks_like_magic {
+                        let is_allowed_local_cache = ALLOWED_LOCAL_CACHE_MAGICS
+                            .iter()
+                            .any(|(m, owner)| *m == lit && norm_path.ends_with(owner));
+                        if !is_allowed_local_cache {
+                            violations.push(format!(
+                                "{}:{line_no}: CR-19 forbidden local magic constant `b\"{lit}\"` outside `xcr-protocol` (move to `xcr-protocol` or document local cache) -> {code}",
+                                path.display()
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -2317,13 +2518,89 @@ fn regression_guard_c_c01_c_c03_c_c06_consensus_invariants() {
     let is_req_body = compact_ws(&extract_fn_body(&routing, "fn is_contract_request("));
     let is_query_body = compact_ws(&extract_fn_body(&routing, "fn is_contract_query("));
     assert!(
-        is_req_body.contains("NodeRpcRequest::SubmitEraMigrationRevival")
-            && is_req_body.contains("NodeRpcRequest::SubmitEmergencyPoolExit"),
-        "C-C06: `contract_routing.rs::is_contract_request` must classify both `SubmitEraMigrationRevival` and `SubmitEmergencyPoolExit` as consensus contract requests"
+        is_req_body.contains("xcr_state_transition::epoch_ordering::is_contract_request(req)"),
+        "C-C06 / S7: `contract_routing.rs::is_contract_request` must delegate directly to `xcr_state_transition::epoch_ordering::is_contract_request(req)`"
     );
     assert!(
-        !is_query_body.contains("SubmitEraMigrationRevival")
+        is_query_body.contains("xcr_state_transition::epoch_ordering::is_contract_query(req)")
+            && !is_query_body.contains("SubmitEraMigrationRevival")
             && !is_query_body.contains("SubmitEmergencyPoolExit"),
-        "C-C06: `contract_routing.rs::is_contract_query` must NOT classify `SubmitEraMigrationRevival` or `SubmitEmergencyPoolExit` as read-only queries"
+        "C-C06 / S7: `contract_routing.rs::is_contract_query` must delegate directly to `xcr_state_transition::epoch_ordering::is_contract_query(req)` and never classify `SubmitEraMigrationRevival` or `SubmitEmergencyPoolExit` as read-only queries"
+    );
+    let epoch_ordering_path =
+        root().join("../xcr-protocol/crates/contracts/xcr-state-transition/src/epoch_ordering.rs");
+    if epoch_ordering_path.exists() {
+        let epoch_ordering = read_text(&epoch_ordering_path);
+        let proto_req = compact_ws(&extract_fn_body(
+            &epoch_ordering,
+            "pub fn is_contract_request(",
+        ));
+        let proto_query = compact_ws(&extract_fn_body(
+            &epoch_ordering,
+            "pub fn is_contract_query(",
+        ));
+        assert!(
+            proto_req.contains("NodeRpcRequest::SubmitEraMigrationRevival")
+                && proto_req.contains("NodeRpcRequest::SubmitEmergencyPoolExit"),
+            "C-C06: `xcr_state_transition::epoch_ordering::is_contract_request` must classify both `SubmitEraMigrationRevival` and `SubmitEmergencyPoolExit` as consensus contract requests"
+        );
+        assert!(
+            !proto_query.contains("SubmitEraMigrationRevival")
+                && !proto_query.contains("SubmitEmergencyPoolExit"),
+            "C-C06: `xcr_state_transition::epoch_ordering::is_contract_query` must NOT classify `SubmitEraMigrationRevival` or `SubmitEmergencyPoolExit` as read-only queries"
+        );
+    }
+}
+
+/// Permanent §3.4 Driver #5 Production-Wiring Guard (`CR-18`):
+/// verifies that `xcr_state_transition::tx_driver::apply_certified_fast_pay_into_wal` is wired
+/// and invoked in non-test production code in `xcr-node`, and that its buffered entrypoint
+/// (`apply_finalized_tx_to_wal_buffered`) has live non-test production caller(s) in `xcr-node`.
+#[test]
+fn regression_guard_driver5_apply_certified_fast_pay_into_wal_wired_in_node() {
+    let node_src = root().join("crates/xcr-node/src");
+    let fast_pay_path = node_src.join("mesh_node/fast_pay.rs");
+    let fast_pay_text = read_text(&fast_pay_path);
+    let fast_pay_prod = production_code_lines(&fast_pay_text);
+
+    assert!(
+        fast_pay_prod
+            .iter()
+            .any(|(_, code)| code.contains("apply_certified_fast_pay_into_wal(")),
+        "CR-18: `crates/xcr-node/src/mesh_node/fast_pay.rs` must invoke `apply_certified_fast_pay_into_wal(` in non-test production code"
+    );
+
+    let buffered_body = compact_ws(&extract_fn_body(
+        &fast_pay_text,
+        "fn apply_finalized_tx_to_wal_buffered(",
+    ));
+    assert!(
+        buffered_body.contains("apply_certified_fast_pay_into_wal("),
+        "CR-18: `apply_finalized_tx_to_wal_buffered` must delegate directly to §3.4 Driver #5 `apply_certified_fast_pay_into_wal`"
+    );
+
+    let mut node_files = Vec::new();
+    collect_rs_src_files(&node_src, &mut node_files);
+    assert!(
+        !node_files.is_empty(),
+        "xcr-node/src has no production files"
+    );
+    let mut production_callers = 0usize;
+    for path in &node_files {
+        if path == &fast_pay_path {
+            continue;
+        }
+        let text = read_text(path);
+        for (_, code) in production_code_lines(&text) {
+            if code.contains("apply_finalized_tx_to_wal_buffered(")
+                || code.contains("apply_certified_fast_pay_into_wal(")
+            {
+                production_callers += 1;
+            }
+        }
+    }
+    assert!(
+        production_callers >= 1,
+        "CR-18: `xcr-node/src/` must have >= 1 non-test production caller routing certified fast-pay commits through `apply_certified_fast_pay_into_wal` / `apply_finalized_tx_to_wal_buffered`"
     );
 }

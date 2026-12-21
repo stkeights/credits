@@ -105,13 +105,11 @@ impl SubscriptionBook {
         })
     }
 
-    /// Best-effort loader retained for legacy call sites; prefer [`Self::load_checked`] so
-    /// corruption or duress unlocks never silently reset the book to empty.
-    pub fn load(path: &Path, master_seed: &[u8; 32]) -> Self {
-        Self::load_checked(path, master_seed).unwrap_or(Self {
-            next_id: 1,
-            mandates: Vec::new(),
-        })
+    /// Fail-closed loader delegating directly to [`Self::load_checked`]: returns an empty book
+    /// **only** when the file does not exist and propagates I/O, authentication, or corruption
+    /// errors so corruption or duress unlocks never silently reset the book to empty.
+    pub fn load(path: &Path, master_seed: &[u8; 32]) -> io::Result<Self> {
+        Self::load_checked(path, master_seed)
     }
 
     /// Seals and writes the subscription book as an owner-only `XCRSUBS2` ChaCha20-Poly1305 AEAD
@@ -392,6 +390,17 @@ mod tests {
         );
         assert_eq!(
             SubscriptionBook::load_checked(&path, &[0xFF; 32])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        // `load` also fails closed instead of silently returning an empty book on corruption/wrong key.
+        assert_eq!(
+            SubscriptionBook::load(&path, &seed).unwrap().mandates(),
+            book.mandates()
+        );
+        assert_eq!(
+            SubscriptionBook::load(&path, &[0xFF; 32])
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidData

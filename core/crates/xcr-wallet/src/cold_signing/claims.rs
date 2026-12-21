@@ -128,7 +128,9 @@ impl ColdClaimBundle {
             .next()
             .and_then(|l| hex_decode_array::<32>(l.trim()))
             .ok_or_else(|| corrupt("invalid spend key"))?;
-        if account_key.to_address() != request.claimant() {
+        if account_key.to_address() != request.claimant()
+            && !account_key.scheme.is_quantum_safe_account()
+        {
             return Err(corrupt("the pubkey is not the claiming Pocket's"));
         }
         Ok(Self {
@@ -227,12 +229,13 @@ fn scan_with_view_key(
     })
 }
 
-/// Online watch-only claim step 1, in memory: finds the cold wallet's unclaimed private
-/// payments with its view key (`xcrview1_...`, from `export-view-key`) and prepares the claim
-/// of up to [`MAX_COLD_CLAIMS`] of them into the Account of `account_key_hex66` (from
-/// `export-pubkey`). Needs no private key.
-pub fn cold_claim_prepare(
+/// Online watch-only claim step 1, in memory, with optional explicit canonical rotated
+/// `account_address` (`HI-31`): finds the cold wallet's unclaimed private payments with its view
+/// key (`xcrview1_...`) and prepares the claim of up to [`MAX_COLD_CLAIMS`] of them into
+/// `account_address.unwrap_or_else(|| account_key.to_address())`.
+pub fn cold_claim_prepare_for_account(
     view_key_uri: &str,
+    account_address: Option<Address>,
     account_key_hex66: &str,
     node_addr: SocketAddr,
 ) -> io::Result<ColdClaimPrepared> {
@@ -248,6 +251,7 @@ pub fn cold_claim_prepare(
             "invalid 66-hex watch-only pubkey (run `xcr-cli export-pubkey` on cold wallet)",
         )
     })?;
+    let claimant = account_address.unwrap_or_else(|| account_key.to_address());
     let outputs = fetch_stealth_outputs(node_addr)?;
     let mut hits = scan_with_view_key(&view, &outputs);
     let claims: Vec<ColdClaim> = hits
@@ -266,7 +270,7 @@ pub fn cold_claim_prepare(
         None
     } else {
         Some(ColdClaimBundle {
-            request: ColdClaimRequest::new(account_key.to_address(), claims)
+            request: ColdClaimRequest::new(claimant, claims)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?,
             account_key,
             spend_pub: view.meta_address().spend_schnorr_pk,
@@ -279,6 +283,39 @@ pub fn cold_claim_prepare(
     })
 }
 
+/// Online watch-only claim step 1, in memory: finds the cold wallet's unclaimed private
+/// payments with its view key (`xcrview1_...`, from `export-view-key`) and prepares the claim
+/// of up to [`MAX_COLD_CLAIMS`] of them into the Account of `account_key_hex66` (from
+/// `export-pubkey`). Needs no private key.
+pub fn cold_claim_prepare(
+    view_key_uri: &str,
+    account_key_hex66: &str,
+    node_addr: SocketAddr,
+) -> io::Result<ColdClaimPrepared> {
+    cold_claim_prepare_for_account(view_key_uri, None, account_key_hex66, node_addr)
+}
+
+/// Online watch-only claim step 1 for an optional rotated canonical `account_address` (`HI-31`),
+/// saving the claim bundle to `bundle_path` when there is something to claim.
+pub fn cli_cold_claim_prepare_for_account(
+    view_key_uri: &str,
+    account_address: Option<Address>,
+    account_key_hex66: &str,
+    bundle_path: &Path,
+    node_addr: SocketAddr,
+) -> io::Result<ColdClaimPrepared> {
+    let prepared = cold_claim_prepare_for_account(
+        view_key_uri,
+        account_address,
+        account_key_hex66,
+        node_addr,
+    )?;
+    if let Some(bundle) = &prepared.bundle {
+        bundle.save(bundle_path)?;
+    }
+    Ok(prepared)
+}
+
 /// Online watch-only claim step 1: [`cold_claim_prepare`], saving the claim bundle to
 /// `bundle_path` when there is something to claim.
 pub fn cli_cold_claim_prepare(
@@ -287,11 +324,13 @@ pub fn cli_cold_claim_prepare(
     bundle_path: &Path,
     node_addr: SocketAddr,
 ) -> io::Result<ColdClaimPrepared> {
-    let prepared = cold_claim_prepare(view_key_uri, account_key_hex66, node_addr)?;
-    if let Some(bundle) = &prepared.bundle {
-        bundle.save(bundle_path)?;
-    }
-    Ok(prepared)
+    cli_cold_claim_prepare_for_account(
+        view_key_uri,
+        None,
+        account_key_hex66,
+        bundle_path,
+        node_addr,
+    )
 }
 
 /// What a node said about one claim.

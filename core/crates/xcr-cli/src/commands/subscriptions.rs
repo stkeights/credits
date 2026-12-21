@@ -40,9 +40,10 @@ use std::path::PathBuf;
 
 use xcr_cli::{
     DEFAULT_MANDATE_UNDO_WINDOW_SECS, cli_add_subscription, cli_cancel_recurring_mandate_with_seed,
-    cli_cancel_subscription, cli_create_recurring_mandate_with_seed, cli_list_recurring_mandates,
-    cli_list_subscriptions, cli_pull_recurring_mandate_with_seed, cli_run_due_subscriptions,
-    cli_undo_recurring_mandate_pull_with_seed,
+    cli_cancel_subscription, cli_create_recurring_mandate_with_seed_and_pins,
+    cli_list_recurring_mandates, cli_list_subscriptions, cli_pull_recurring_mandate_with_seed,
+    cli_run_due_subscriptions, cli_undo_recurring_mandate_pull_with_seed,
+    handle_pins_anchor_for_role,
 };
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
@@ -570,10 +571,12 @@ fn run_mandate_cli(parsed: MandateCliCommand) -> Result<(), String> {
             undo_window_secs,
         } => {
             let unlocked = open_session_unlocked(true)?;
+            let pin_anchor = handle_pins_anchor_for_role(&parsed.wallet_path, unlocked.role());
             let salt = random_mandate_salt("XCR.CLI.MANDATE_CREATE.V1");
             let resp = call_rpc(&mut |peer| {
-                cli_create_recurring_mandate_with_seed(
+                cli_create_recurring_mandate_with_seed_and_pins(
                     unlocked.network_seed(),
+                    Some(pin_anchor.as_path()),
                     &payee,
                     max_amount_per_period,
                     period_secs,
@@ -864,5 +867,17 @@ mod tests {
         );
         // Non-64-hex mandate_id is rejected:
         assert!(MandateCliCommand::parse(&vec_args(&["mandate-undo", "1234"])).is_err());
+
+        // LO-10 / HI-30: `handle_pins_anchor_for_role` isolates Decoy mandate creation from
+        // primary and ambient `default.wallet.handlepins`.
+        let wp = PathBuf::from("./owner.wallet");
+        assert_eq!(
+            handle_pins_anchor_for_role(&wp, xcr_sdk::SlotRole::Guarded),
+            wp
+        );
+        assert_eq!(
+            handle_pins_anchor_for_role(&wp, xcr_sdk::SlotRole::Decoy),
+            xcr_cli::decoy_handle_pins_anchor(&wp)
+        );
     }
 }

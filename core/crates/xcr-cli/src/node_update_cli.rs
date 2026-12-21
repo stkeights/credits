@@ -460,13 +460,15 @@ pub fn cli_node_release_sign_verified_with_seed_and_scheme(
     } else {
         protocol_version
     };
+    let practice_network_run =
+        xcr_release::MainnetOperationalPins::compiled().practice_network_run();
     let (manifest, authority) = match scheme {
         xcr_crypto::SignatureScheme::HybridSchnorr25519MlDsa65 => NodeReleaseManifest::sign(
             seed,
             version,
             build_number,
             proto_ver,
-            xcr_consensus::PRACTICE_NETWORK_RUN,
+            practice_network_run,
             required_by_epoch,
             rollout_window_epochs,
             notes,
@@ -477,7 +479,7 @@ pub fn cli_node_release_sign_verified_with_seed_and_scheme(
             version,
             build_number,
             proto_ver,
-            xcr_consensus::PRACTICE_NETWORK_RUN,
+            practice_network_run,
             required_by_epoch,
             rollout_window_epochs,
             notes,
@@ -489,7 +491,7 @@ pub fn cli_node_release_sign_verified_with_seed_and_scheme(
             version,
             build_number,
             proto_ver,
-            xcr_consensus::PRACTICE_NETWORK_RUN,
+            practice_network_run,
             required_by_epoch,
             rollout_window_epochs,
             notes,
@@ -899,6 +901,12 @@ mod tests {
             .unwrap();
         assert_eq!(art.sha256, expected_sha);
         assert!(art.verify_complete_binary(&original));
+        // HI-29: Manifest MUST stamp the mutable `xcr-release` operational pin, not frozen
+        // `xcr_consensus::PRACTICE_NETWORK_RUN`.
+        assert_eq!(
+            summary.manifest.practice_network_run,
+            xcr_release::MainnetOperationalPins::compiled().practice_network_run()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

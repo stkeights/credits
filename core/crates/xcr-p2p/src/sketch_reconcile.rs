@@ -66,18 +66,34 @@ pub use xcr_wire_protocol::discovery_wire::{
 /// Cadence (`250 ms`) at which batched 64-bit short-ID sketches are reconciled across lazy peers.
 pub const GOSSIP_SKETCH_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Maximum lazy peers contacted per [`GOSSIP_SKETCH_INTERVAL`] (`250 ms`) reconciliation tick
+/// (`S4-11`), replacing simultaneous `2,045`-peer fanout bursts with a smooth rotating window.
+pub const MAX_LAZY_SKETCH_PEERS_PER_TICK: usize = 16;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PeerSentSnapshot {
     epoch: EpochId,
     share_count: usize,
     op_count: usize,
-    shares_fp: u64,
-    ops_fp: u64,
+    acked_shares_fp: Option<u64>,
+    acked_ops_fp: Option<u64>,
+    inflight_shares_fp: u64,
+    inflight_ops_fp: u64,
+    /// Monotonically rotating page cursor across `0..share_total_windows` (`HI-19`): never reset
+    /// to `0` on continuous arrivals within an epoch so tail pages (`index >= 256`) never starve.
+    next_share_page: usize,
+    /// Monotonically rotating page cursor across `0..op_total_windows` (`HI-19`).
+    next_op_page: usize,
+    /// Number of pages covered for the current unchanged `inflight_shares_fp`.
+    share_pages_covered: usize,
+    /// Number of pages covered for the current unchanged `inflight_ops_fp`.
+    op_pages_covered: usize,
 }
 
 /// Per-node tracker partitioning peers into eager full-push neighbors (`<= 3`) and lazy sketch
 /// neighbors, suppressing redundant steady-state sketches on idle links while batching up to `256`
-/// 64-bit short IDs every `250 ms` (`IFR-20`).
+/// 64-bit short IDs every `250 ms` across a rotating window of at most
+/// [`MAX_LAZY_SKETCH_PEERS_PER_TICK`] (`16`) lazy peers (`IFR-20`, `S4-11`).
 #[derive(Clone, Debug)]
 pub struct GossipSketchTracker {
     rotation_seed: u64,
@@ -86,9 +102,12 @@ pub struct GossipSketchTracker {
     shares_dirty: bool,
     ops_dirty: bool,
     /// Rotating window offsets across `share_ids` and `contract_op_ids` when either exceeds
-    /// [`MAX_GOSSIP_SKETCH_IDS`], ensuring tail items are reconciled instead of starved (`M-4`).
+    /// [`MAX_GOSSIP_SKETCH_IDS`], advancing ONLY while an unconverged peer still differs from the
+    /// full-set homomorphic fingerprint (`M-4`, `S4-11`).
     share_cursor: usize,
     op_cursor: usize,
+    /// Rotating round-robin cursor across `lazy_socks` enforcing [`MAX_LAZY_SKETCH_PEERS_PER_TICK`].
+    lazy_peer_cursor: usize,
     peer_sent: BTreeMap<SocketAddr, PeerSentSnapshot>,
 }
 
@@ -109,6 +128,7 @@ impl GossipSketchTracker {
             ops_dirty: false,
             share_cursor: 0,
             op_cursor: 0,
+            lazy_peer_cursor: 0,
             peer_sent: BTreeMap::new(),
         }
     }
@@ -130,6 +150,7 @@ impl GossipSketchTracker {
             ops_dirty: false,
             share_cursor: 0,
             op_cursor: 0,
+            lazy_peer_cursor: 0,
             peer_sent: BTreeMap::new(),
         }
     }
@@ -205,11 +226,17 @@ impl GossipSketchTracker {
         (eager, lazy)
     }
 
-    /// Emits due [`P2pMessage::GossipSketch`] frames for all lazy peers whose last-sent
-    /// `(epoch, share_count, op_count)` state differs from the current active sets.
+    /// Emits due [`P2pMessage::GossipSketch`] frames for a rotating window of at most
+    /// [`MAX_LAZY_SKETCH_PEERS_PER_TICK`] (`16`) lazy peers whose acknowledged full-set
+    /// homomorphic fingerprint differs from the current active sets (`S4-11`).
     ///
-    /// Returns an empty vector if `< 250 ms` has elapsed since `last_sketch_at`, if `<= 3` ready
-    /// peers are connected, or if nothing changed on steady-state idle links.
+    /// - Computes `shares_fp` and `ops_fp` over the **entire** local ID sets (not the rotating
+    ///   256-ID slice), eliminating the `> 256`-share `134–268 Mbps` idle sketch storm.
+    /// - Advances pagination windows ONLY while `set_fp != peer.acked_set_fp`, and marks a peer
+    ///   converged (`acked_*_fp = Some(full_fp)`) once every `256`-ID page of that set has been
+    ///   delivered to that peer.
+    /// - Returns an empty vector if `< 250 ms` has elapsed since `last_sketch_at`, if `<= 3` ready
+    ///   peers are connected, or if all lazy peers have converged on the current static sets.
     pub fn collect_due_sketches(
         &mut self,
         now: Instant,
@@ -241,91 +268,163 @@ impl GossipSketchTracker {
             return Vec::new();
         }
 
-        let share_window = Self::next_sketch_window(share_ids, &mut self.share_cursor);
-        let op_window = Self::next_sketch_window(contract_op_ids, &mut self.op_cursor);
-        let share_slice = share_window.as_slice();
-        let op_slice = op_window.as_slice();
-        let shares_fp = fingerprint_sketch_ids(epoch, share_slice);
-        let ops_fp = fingerprint_sketch_ids(epoch, op_slice);
+        // `S4-11`: Order-independent XOR-homomorphic fingerprints over the ENTIRE local ID sets
+        // so static sets with `> 256` items never flip fingerprint across 250 ms ticks.
+        let shares_fp = fingerprint_sketch_ids(epoch, share_ids);
+        let ops_fp = fingerprint_sketch_ids(epoch, contract_op_ids);
+        let share_total_windows = share_ids.len().div_ceil(MAX_GOSSIP_SKETCH_IDS);
+        let op_total_windows = contract_op_ids.len().div_ceil(MAX_GOSSIP_SKETCH_IDS);
 
+        let lazy_len = lazy_socks.len();
+        let start_idx = self.lazy_peer_cursor % lazy_len;
         let mut out = Vec::new();
-        for peer_sock in lazy_socks {
+        let mut peers_contacted = 0usize;
+        let mut last_scanned_offset = 0usize;
+        let mut any_contacted = false;
+
+        for offset in 0..lazy_len {
+            if peers_contacted >= MAX_LAZY_SKETCH_PEERS_PER_TICK {
+                break;
+            }
+            let peer_sock = lazy_socks[(start_idx + offset) % lazy_len];
             let Some(&remote_peer) = peer_map.get(&peer_sock) else {
                 continue;
             };
             let prev = self.peer_sent.get(&peer_sock).copied();
-            let shares_changed = !share_slice.is_empty()
+            let shares_need_sync = !share_ids.is_empty()
                 && prev.is_none_or(|p| {
                     p.epoch != epoch
-                        || p.share_count != share_slice.len()
-                        || p.shares_fp != shares_fp
+                        || p.share_count != share_ids.len()
+                        || p.acked_shares_fp != Some(shares_fp)
                 });
-            let ops_changed = !op_slice.is_empty()
+            let ops_need_sync = !contract_op_ids.is_empty()
                 && prev.is_none_or(|p| {
-                    p.epoch != epoch || p.op_count != op_slice.len() || p.ops_fp != ops_fp
+                    p.epoch != epoch
+                        || p.op_count != contract_op_ids.len()
+                        || p.acked_ops_fp != Some(ops_fp)
                 });
 
-            if shares_changed {
-                let salt_nonce = self.alloc_salt_nonce();
-                out.push((
-                    peer_sock,
-                    build_sketch(
-                        local_peer,
-                        &remote_peer,
-                        GOSSIP_SKETCH_KIND_SHARES,
-                        epoch,
-                        salt_nonce,
-                        share_slice,
-                    ),
-                ));
-            }
-            if ops_changed {
-                let salt_nonce = self.alloc_salt_nonce();
-                out.push((
-                    peer_sock,
-                    build_sketch(
-                        local_peer,
-                        &remote_peer,
-                        GOSSIP_SKETCH_KIND_CONTRACT_OPS,
-                        epoch,
-                        salt_nonce,
-                        op_slice,
-                    ),
-                ));
+            if !shares_need_sync && !ops_need_sync {
+                continue;
             }
 
-            self.peer_sent.insert(
-                peer_sock,
-                PeerSentSnapshot {
-                    epoch,
-                    share_count: share_slice.len(),
-                    op_count: op_slice.len(),
-                    shares_fp,
-                    ops_fp,
-                },
-            );
+            let mut snap = prev.unwrap_or(PeerSentSnapshot {
+                epoch,
+                share_count: 0,
+                op_count: 0,
+                acked_shares_fp: None,
+                acked_ops_fp: None,
+                inflight_shares_fp: 0,
+                inflight_ops_fp: 0,
+                next_share_page: 0,
+                next_op_page: 0,
+                share_pages_covered: 0,
+                op_pages_covered: 0,
+            });
+            if snap.epoch != epoch {
+                snap.epoch = epoch;
+                snap.acked_shares_fp = None;
+                snap.acked_ops_fp = None;
+                snap.next_share_page = 0;
+                snap.next_op_page = 0;
+                snap.share_pages_covered = 0;
+                snap.op_pages_covered = 0;
+            }
+
+            if shares_need_sync {
+                if snap.share_count != share_ids.len() || snap.inflight_shares_fp != shares_fp {
+                    snap.share_count = share_ids.len();
+                    snap.inflight_shares_fp = shares_fp;
+                    snap.share_pages_covered = 0;
+                    snap.acked_shares_fp = None;
+                }
+                let page_idx = snap.next_share_page % share_total_windows;
+                let share_slice = Self::sketch_page(share_ids, page_idx);
+                if !share_slice.is_empty() {
+                    let salt_nonce = self.alloc_salt_nonce();
+                    out.push((
+                        peer_sock,
+                        build_sketch(
+                            local_peer,
+                            &remote_peer,
+                            GOSSIP_SKETCH_KIND_SHARES,
+                            epoch,
+                            salt_nonce,
+                            share_slice,
+                        ),
+                    ));
+                }
+                snap.next_share_page = (page_idx + 1) % share_total_windows;
+                snap.share_pages_covered = snap.share_pages_covered.saturating_add(1);
+                if snap.share_pages_covered >= share_total_windows {
+                    snap.acked_shares_fp = Some(shares_fp);
+                }
+                self.share_cursor = if share_ids.len() <= MAX_GOSSIP_SKETCH_IDS {
+                    0
+                } else {
+                    (snap.next_share_page.saturating_mul(MAX_GOSSIP_SKETCH_IDS)) % share_ids.len()
+                };
+            }
+
+            if ops_need_sync {
+                if snap.op_count != contract_op_ids.len() || snap.inflight_ops_fp != ops_fp {
+                    snap.op_count = contract_op_ids.len();
+                    snap.inflight_ops_fp = ops_fp;
+                    snap.op_pages_covered = 0;
+                    snap.acked_ops_fp = None;
+                }
+                let page_idx = snap.next_op_page % op_total_windows;
+                let op_slice = Self::sketch_page(contract_op_ids, page_idx);
+                if !op_slice.is_empty() {
+                    let salt_nonce = self.alloc_salt_nonce();
+                    out.push((
+                        peer_sock,
+                        build_sketch(
+                            local_peer,
+                            &remote_peer,
+                            GOSSIP_SKETCH_KIND_CONTRACT_OPS,
+                            epoch,
+                            salt_nonce,
+                            op_slice,
+                        ),
+                    ));
+                }
+                snap.next_op_page = (page_idx + 1) % op_total_windows;
+                snap.op_pages_covered = snap.op_pages_covered.saturating_add(1);
+                if snap.op_pages_covered >= op_total_windows {
+                    snap.acked_ops_fp = Some(ops_fp);
+                }
+                self.op_cursor = if contract_op_ids.len() <= MAX_GOSSIP_SKETCH_IDS {
+                    0
+                } else {
+                    (snap.next_op_page.saturating_mul(MAX_GOSSIP_SKETCH_IDS))
+                        % contract_op_ids.len()
+                };
+            }
+
+            self.peer_sent.insert(peer_sock, snap);
+            peers_contacted += 1;
+            last_scanned_offset = offset + 1;
+            any_contacted = true;
+        }
+
+        if any_contacted {
+            self.lazy_peer_cursor = (start_idx + last_scanned_offset) % lazy_len;
         }
         out
     }
 
-    /// Returns a window of at most [`MAX_GOSSIP_SKETCH_IDS`] IDs, rotating `*cursor` across
-    /// `ids` whenever `ids.len() > MAX_GOSSIP_SKETCH_IDS` so no tail entries are permanently
-    /// excluded from sketch reconciliation (`M-4`).
-    fn next_sketch_window(ids: &[Hash32], cursor: &mut usize) -> Vec<Hash32> {
-        if ids.len() <= MAX_GOSSIP_SKETCH_IDS {
-            *cursor = 0;
-            return ids.to_vec();
+    /// Returns the `page_idx`-th slice of at most [`MAX_GOSSIP_SKETCH_IDS`] (`256`) IDs.
+    fn sketch_page(ids: &[Hash32], page_idx: usize) -> &[Hash32] {
+        if ids.is_empty() {
+            return &[];
         }
-        let start = *cursor % ids.len();
-        let mut out = Vec::with_capacity(MAX_GOSSIP_SKETCH_IDS);
-        let first_len = (ids.len() - start).min(MAX_GOSSIP_SKETCH_IDS);
-        out.extend_from_slice(&ids[start..start + first_len]);
-        let rem = MAX_GOSSIP_SKETCH_IDS - first_len;
-        if rem > 0 {
-            out.extend_from_slice(&ids[..rem]);
+        let start = page_idx.saturating_mul(MAX_GOSSIP_SKETCH_IDS);
+        if start >= ids.len() {
+            return &[];
         }
-        *cursor = (start + MAX_GOSSIP_SKETCH_IDS) % ids.len();
-        out
+        let end = start.saturating_add(MAX_GOSSIP_SKETCH_IDS).min(ids.len());
+        &ids[start..end]
     }
 }
 
@@ -465,7 +564,6 @@ mod tests {
                 let id = domain_hash("XCR.TEST.PQ_ENVELOPE", &[&payload]);
                 (
                     id,
-                    #[allow(deprecated)]
                     P2pMessage::ContractOp {
                         encoded_rpc: payload,
                     },
@@ -578,6 +676,218 @@ mod tests {
         assert!(
             reconciled_bytes * 100 <= flood_bytes * 25 && reduction_bps >= 7_500,
             "expected >= 75% byte reduction (<= 25% of flood), got reconciled={reconciled_bytes} B vs flood={flood_bytes} B (reduction={reduction_bps} bps)"
+        );
+    }
+
+    #[test]
+    fn static_512_shares_and_256_lazy_peers_converge_to_zero_idle_sketches_with_16_peer_fanout_s4_11()
+     {
+        let local = peer_addr(0xEE);
+        let t0 = Instant::now();
+        let mut tracker = GossipSketchTracker::for_node_at(&local, t0);
+
+        // 259 connected peers = 3 eager + 256 lazy peers!
+        let total_peers = EAGER_GOSSIP_FANOUT + 256;
+        let peers: Vec<(SocketAddr, Address)> = (0..total_peers as u16)
+            .map(|i| {
+                let ip3 = ((i / 200) + 1) as u8;
+                let ip4 = ((i % 200) + 1) as u8;
+                let sock = SocketAddr::from(([198, 51, ip3, ip4], 9700 + i));
+                let addr = Address(domain_hash("S4_11.PEER", &[&i.to_le_bytes()]).0);
+                (sock, addr)
+            })
+            .collect();
+        let all_socks: Vec<SocketAddr> = peers.iter().map(|&(s, _)| s).collect();
+        let (_eager, lazy_socks) = tracker.partition_peers(&all_socks, None);
+        assert_eq!(lazy_socks.len(), 256);
+
+        // 512 static shares (> 256-ID slice cap — previously triggered an infinite 250ms storm!).
+        let mut shares: Vec<Hash32> = (0..512u32)
+            .map(|i| domain_hash("S4_11.SHARE", &[&i.to_le_bytes()]))
+            .collect();
+
+        // 256 lazy peers * 2 pages (256 IDs each) / 16 peers per tick = 32 ticks to full convergence.
+        let mut per_peer_pages: BTreeMap<SocketAddr, usize> = BTreeMap::new();
+        let mut tick = 0u64;
+        for step in 1..=32u64 {
+            tick = step;
+            let now = t0 + GOSSIP_SKETCH_INTERVAL * (step as u32);
+            let batch =
+                tracker.collect_due_sketches(now, &local, EpochId(77), &peers, &shares, &[]);
+            assert!(
+                batch.len() <= MAX_LAZY_SKETCH_PEERS_PER_TICK,
+                "tick {step} exceeded MAX_LAZY_SKETCH_PEERS_PER_TICK ({}): got {}",
+                MAX_LAZY_SKETCH_PEERS_PER_TICK,
+                batch.len()
+            );
+            assert_eq!(batch.len(), MAX_LAZY_SKETCH_PEERS_PER_TICK);
+            for (sock, msg) in batch {
+                let P2pMessage::GossipSketch {
+                    kind, short_ids, ..
+                } = msg
+                else {
+                    panic!("expected GossipSketch");
+                };
+                assert_eq!(kind, GOSSIP_SKETCH_KIND_SHARES);
+                assert_eq!(short_ids.len(), MAX_GOSSIP_SKETCH_IDS);
+                *per_peer_pages.entry(sock).or_insert(0) += 1;
+            }
+        }
+        assert_eq!(per_peer_pages.len(), 256);
+        assert!(
+            per_peer_pages.values().all(|&pages| pages == 2),
+            "every lazy peer must receive both 256-ID pages (all 512 shares)"
+        );
+
+        // Once converged, 20 consecutive idle 250 ms ticks MUST emit ZERO sketches and freeze cursor!
+        let frozen_share_cursor = tracker.share_cursor;
+        for step in (tick + 1)..=(tick + 20) {
+            let now = t0 + GOSSIP_SKETCH_INTERVAL * (step as u32);
+            let idle = tracker.collect_due_sketches(now, &local, EpochId(77), &peers, &shares, &[]);
+            assert!(
+                idle.is_empty(),
+                "expected ZERO idle sketches on converged tick {step}, got {}",
+                idle.len()
+            );
+            assert_eq!(
+                tracker.share_cursor, frozen_share_cursor,
+                "share_cursor must not advance when all peers converged"
+            );
+        }
+
+        // Upgrading a single tail share (index 500 > 256) flips the full-set homomorphic
+        // fingerprint, triggering bounded <= 16-peer/tick reconciliation and re-converging to 0!
+        shares[500] = domain_hash("S4_11.SHARE", &[b"upgraded-tail-500"]);
+        let resync_start = tick + 21;
+        for step in resync_start..(resync_start + 32) {
+            let now = t0 + GOSSIP_SKETCH_INTERVAL * (step as u32);
+            let batch =
+                tracker.collect_due_sketches(now, &local, EpochId(77), &peers, &shares, &[]);
+            assert_eq!(batch.len(), MAX_LAZY_SKETCH_PEERS_PER_TICK);
+        }
+        let after_resync = t0 + GOSSIP_SKETCH_INTERVAL * ((resync_start + 32) as u32);
+        assert!(
+            tracker
+                .collect_due_sketches(after_resync, &local, EpochId(77), &peers, &shares, &[])
+                .is_empty(),
+            "idle sketches must drop back to ZERO after tail-share resync convergence"
+        );
+    }
+
+    #[test]
+    fn continuous_arrivals_across_512_shares_and_ops_still_emit_and_reconcile_tail_pages_hi_19() {
+        let local = peer_addr(0xAB);
+        let t0 = Instant::now();
+        let mut tracker = GossipSketchTracker::for_node_at(&local, t0);
+
+        // 4 peers -> 3 eager + 1 lazy peer so every tick contacts the same lazy peer.
+        let peers: Vec<(SocketAddr, Address)> = (0..4u16)
+            .map(|i| (peer_sock(i + 1), peer_addr((i + 1) as u8)))
+            .collect();
+        let all_socks: Vec<SocketAddr> = peers.iter().map(|&(s, _)| s).collect();
+        let (_eager, lazy_socks) = tracker.partition_peers(&all_socks, None);
+        assert_eq!(lazy_socks.len(), 1);
+        let lazy_sock = lazy_socks[0];
+        let lazy_addr = peers
+            .iter()
+            .find_map(|&(s, a)| (s == lazy_sock).then_some(a))
+            .unwrap();
+
+        let mut shares: Vec<Hash32> = (0..512u32)
+            .map(|i| domain_hash("HI_19.SHARE", &[&i.to_le_bytes()]))
+            .collect();
+        let mut ops: Vec<Hash32> = (0..512u32)
+            .map(|i| domain_hash("HI_19.OP", &[&i.to_le_bytes()]))
+            .collect();
+
+        // Lazy peer already holds page 0 (`0..256`), but is missing ALL tail items (`index >= 256`).
+        let mut peer_known_shares: Vec<Hash32> = shares[..MAX_GOSSIP_SKETCH_IDS].to_vec();
+        let mut peer_known_ops: Vec<Hash32> = ops[..MAX_GOSSIP_SKETCH_IDS].to_vec();
+
+        let mut reconciled_tail_shares = 0usize;
+        let mut reconciled_tail_ops = 0usize;
+
+        // Simulate continuous arrivals on EVERY SINGLE TICK: previously this reset
+        // `share_windows_sent` / `op_windows_sent` to 0 every tick, permanently starving pages 1+!
+        for tick in 1..=6u32 {
+            // Arrive 1 brand-new share and 1 brand-new contract op before EVERY tick!
+            shares.push(domain_hash("HI_19.SHARE.ARRIVAL", &[&tick.to_le_bytes()]));
+            ops.push(domain_hash("HI_19.OP.ARRIVAL", &[&tick.to_le_bytes()]));
+
+            let now = t0 + GOSSIP_SKETCH_INTERVAL * tick;
+            let batch =
+                tracker.collect_due_sketches(now, &local, EpochId(99), &peers, &shares, &ops);
+            assert_eq!(
+                batch.len(),
+                2,
+                "tick {tick} must emit 1 share + 1 op sketch"
+            );
+
+            for (sock, msg) in batch {
+                assert_eq!(sock, lazy_sock);
+                let P2pMessage::GossipSketch {
+                    kind,
+                    epoch,
+                    salt_nonce,
+                    short_ids,
+                } = msg
+                else {
+                    panic!("expected GossipSketch");
+                };
+                if kind == GOSSIP_SKETCH_KIND_SHARES {
+                    let missing = diff_incoming_sketch(
+                        &lazy_addr,
+                        &local,
+                        kind,
+                        epoch,
+                        salt_nonce,
+                        &short_ids,
+                        &peer_known_shares,
+                    );
+                    let resolved = resolve_requested_short_ids(
+                        &local, &lazy_addr, epoch, salt_nonce, &missing, &shares,
+                    );
+                    for id in resolved {
+                        if shares[MAX_GOSSIP_SKETCH_IDS..].contains(&id)
+                            && !peer_known_shares.contains(&id)
+                        {
+                            reconciled_tail_shares += 1;
+                            peer_known_shares.push(id);
+                        }
+                    }
+                } else {
+                    assert_eq!(kind, GOSSIP_SKETCH_KIND_CONTRACT_OPS);
+                    let missing = diff_incoming_sketch(
+                        &lazy_addr,
+                        &local,
+                        kind,
+                        epoch,
+                        salt_nonce,
+                        &short_ids,
+                        &peer_known_ops,
+                    );
+                    let resolved = resolve_requested_short_ids(
+                        &local, &lazy_addr, epoch, salt_nonce, &missing, &ops,
+                    );
+                    for id in resolved {
+                        if ops[MAX_GOSSIP_SKETCH_IDS..].contains(&id)
+                            && !peer_known_ops.contains(&id)
+                        {
+                            reconciled_tail_ops += 1;
+                            peer_known_ops.push(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(
+            reconciled_tail_shares >= 256,
+            "page 1+ tail shares (index >= 256) must be emitted and reconciled despite continuous arrivals, got {reconciled_tail_shares}"
+        );
+        assert!(
+            reconciled_tail_ops >= 256,
+            "page 1+ tail contract ops (index >= 256) must be emitted and reconciled despite continuous arrivals, got {reconciled_tail_ops}"
         );
     }
 }

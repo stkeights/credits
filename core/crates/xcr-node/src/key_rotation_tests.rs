@@ -171,7 +171,21 @@ fn rotation(
 }
 
 fn escape_registration(chain: &ChainDomain, escape_signed_only: bool) -> NodeRpcRequest {
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    // Compute exact weight-scaled fee (`S1-11`) for the signed escape registration + FORS PoP wire
+    // envelope using a deterministic probe signing first, then signing with the exact canonical fee.
+    let mut probe_escape = escape_keypair(&OLD);
+    let probe = sign_escape_root_register_with_pop(
+        chain,
+        &OLD,
+        &mut probe_escape,
+        Amount::from_bits(MIN_BASE_FEE_BITS),
+        escape_signed_only,
+    )
+    .expect("probe escape registration");
+    let fee = xcr_state_transition::consensus_dispatch::weight_scaled_fee(
+        &NodeRpcRequest::RegisterEscapeKey(probe),
+        MIN_BASE_FEE_BITS,
+    );
     let mut escape = escape_keypair(&OLD);
     let wire =
         sign_escape_root_register_with_pop(chain, &OLD, &mut escape, fee, escape_signed_only)
@@ -333,11 +347,14 @@ fn an_activated_key_change_hands_the_account_to_the_new_key_in_one_seal() {
         stored_account.state.aux_commitment,
         key_record_commitment(&account, Some(&record))
     );
+    let expected_rot_fee =
+        xcr_state_transition::consensus_dispatch::weight_scaled_fee(&change, MIN_BASE_FEE_BITS);
+    let expected_total_fees = Amount::from_bits(MIN_BASE_FEE_BITS)
+        .checked_add(expected_rot_fee)
+        .unwrap();
     assert_eq!(
         stored_account.state.balance,
-        xcr(9)
-            .checked_sub(Amount::from_bits(MIN_BASE_FEE_BITS * 2))
-            .unwrap()
+        xcr(9).checked_sub(expected_total_fees).unwrap()
     );
     assert_eq!(node.ledger.handles["alice"].owner_pubkey, new);
     let plan = &node.ledger.legacy_states[&account];

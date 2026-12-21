@@ -48,7 +48,7 @@ use std::time::Instant;
 use xcr_consensus::{BitcoinGenesisChainProof, QuorumCommittee, RuleSchedule};
 use xcr_crypto::{HybridKeyBundle, PublicKey};
 use xcr_epoch_kernel::consensus_driver::{
-    EpochSealCommitPlan, SealApplyStepError, VerifiedSealApplyInput,
+    ConsensusLaneCounts, EpochSealCommitPlan, SealApplyStepError, VerifiedSealApplyInput,
 };
 use xcr_epoch_kernel::seal::{RelaySealContext, VerifiedSeal};
 use xcr_epoch_kernel::seal_apply_plan;
@@ -71,6 +71,33 @@ use super::seal_apply::AppliedSealRuntimeDelta;
 use super::stealth_store::{StealthExtraCandidates, StealthV3Meta};
 use crate::genesis_unlock::GenesisUnlock;
 
+/// Collects all miner, reward, and relay recipient addresses referenced by `shares` and
+/// `relay_ctx` via ledger-aware canonical account resolution so
+/// [`xcr_ledger_executor::hygiene::promote_cold_accounts_for_seal_execution`] promotes
+/// cold-evicted recipients before `EpochSealCommitPlan::commit_into` (`RB2-E1`).
+pub(super) fn collect_seal_reward_and_relay_addrs(
+    ledger: &PersistentLedger,
+    shares: &[(ComputeShare, PublicKey, PublicKey)],
+    relay_ctx: Option<&RelaySealContext>,
+) -> Vec<Address> {
+    let mut addrs = Vec::with_capacity(shares.len().saturating_mul(3));
+    for (sh, author_pk, reward_pk) in shares {
+        addrs.push(sh.author);
+        addrs.push(ledger.canonical_account_for_pubkey(author_pk));
+        addrs.push(ledger.canonical_account_for_pubkey(reward_pk));
+        if let Some(dest) = sh.reward {
+            addrs.push(dest);
+        }
+    }
+    if let Some(ctx) = relay_ctx {
+        for receipt in &ctx.relay_receipts {
+            addrs.push(receipt.relay_node);
+        }
+        addrs.extend(ctx.receiver_bundles.keys().copied());
+    }
+    addrs
+}
+
 /// Parameters for one verified epoch-seal commit through [`ConsensusCoordinator::apply_verified_seal`].
 pub(super) struct VerifiedSealExecution<'a> {
     pub(super) sealing_epoch: EpochId,
@@ -90,11 +117,114 @@ pub(super) struct VerifiedSealExecution<'a> {
     pub(super) data_dir: Option<&'a Path>,
 }
 
-/// Atomic in-memory rollback snapshot for `apply_seal`, covering consensus state AND all
-/// in-memory sidecar tables (`stealth_announcements`, `stealth_extra_candidates`, `stealth_memos`,
-/// `stealth_v3_meta`, `commit_reveal_pool`) so any failure during `run_seal_apply_order`,
-/// `seal_chain.append`, or `ledger.commit_group` leaves RAM 100% consistent with `credit.wal`
-/// (`BI-C03`, `RB3-MED-03`, Phase-3 Deep Module 3).
+type StealthExtraCandidateList = Vec<(StealthAnnouncement, Vec<u8>)>;
+type StealthV3MetaValue = ([u8; 16], Vec<u8>);
+
+/// Lightweight `O(touched)` undo log for in-memory stealth sidecar maps mutated during
+/// `apply_seal`, eliminating `~340 MiB` full-map cloning per seal (`HI-23`, `DM-B2`).
+#[derive(Default)]
+pub(super) struct StealthSealUndoLog {
+    announcements: BTreeMap<Address, Option<StealthAnnouncement>>,
+    extra_candidates: BTreeMap<Address, Option<StealthExtraCandidateList>>,
+    memos: BTreeMap<Address, Option<Vec<u8>>>,
+    v3_meta: BTreeMap<(Address, Hash32), Option<StealthV3MetaValue>>,
+}
+
+impl StealthSealUndoLog {
+    pub(super) fn clear(&mut self) {
+        self.announcements.clear();
+        self.extra_candidates.clear();
+        self.memos.clear();
+        self.v3_meta.clear();
+    }
+
+    pub(super) fn record_announcement_before(
+        &mut self,
+        addr: Address,
+        current: &BTreeMap<Address, StealthAnnouncement>,
+    ) {
+        self.announcements
+            .entry(addr)
+            .or_insert_with(|| current.get(&addr).cloned());
+    }
+
+    pub(super) fn record_removed_stealth_address(
+        &mut self,
+        addr: Address,
+        announcements: &BTreeMap<Address, StealthAnnouncement>,
+        extra_candidates: &StealthExtraCandidates,
+        memos: &BTreeMap<Address, Vec<u8>>,
+        v3_meta: &StealthV3Meta,
+    ) {
+        self.record_announcement_before(addr, announcements);
+        self.extra_candidates
+            .entry(addr)
+            .or_insert_with(|| extra_candidates.get(&addr).cloned());
+        self.memos
+            .entry(addr)
+            .or_insert_with(|| memos.get(&addr).cloned());
+        for (&(a, k), v) in v3_meta.iter() {
+            if a == addr {
+                self.v3_meta
+                    .entry((a, k))
+                    .or_insert_with(|| Some(v.clone()));
+            }
+        }
+    }
+
+    pub(super) fn apply_rollback(
+        &mut self,
+        announcements: &mut BTreeMap<Address, StealthAnnouncement>,
+        extra_candidates: &mut StealthExtraCandidates,
+        memos: &mut BTreeMap<Address, Vec<u8>>,
+        v3_meta: &mut StealthV3Meta,
+    ) {
+        for (addr, prev) in std::mem::take(&mut self.announcements) {
+            match prev {
+                Some(v) => {
+                    announcements.insert(addr, v);
+                }
+                None => {
+                    announcements.remove(&addr);
+                }
+            }
+        }
+        for (addr, prev) in std::mem::take(&mut self.extra_candidates) {
+            match prev {
+                Some(v) => {
+                    extra_candidates.insert(addr, v);
+                }
+                None => {
+                    extra_candidates.remove(&addr);
+                }
+            }
+        }
+        for (addr, prev) in std::mem::take(&mut self.memos) {
+            match prev {
+                Some(v) => {
+                    memos.insert(addr, v);
+                }
+                None => {
+                    memos.remove(&addr);
+                }
+            }
+        }
+        for (key, prev) in std::mem::take(&mut self.v3_meta) {
+            match prev {
+                Some(v) => {
+                    v3_meta.insert(key, v);
+                }
+                None => {
+                    v3_meta.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+/// Atomic in-memory rollback snapshot for `apply_seal`, covering consensus state AND
+/// `commit_reveal_pool` while touched stealth sidecar mutations are tracked in `O(touched)` via
+/// [`StealthSealUndoLog`] (`BI-C03`, `RB3-MED-03`, `HI-23`, `DM-B2`).
 pub(super) struct ConsensusSealRollback {
     rules: RuleSchedule,
     active_epoch: EpochId,
@@ -107,10 +237,6 @@ pub(super) struct ConsensusSealRollback {
     share_meta: BTreeMap<Address, (PublicKey, PublicKey)>,
     epoch_started_at: Instant,
     has_mined_current_epoch: bool,
-    stealth_announcements: BTreeMap<Address, StealthAnnouncement>,
-    stealth_extra_candidates: StealthExtraCandidates,
-    stealth_memos: BTreeMap<Address, Vec<u8>>,
-    stealth_v3_meta: StealthV3Meta,
     commit_reveal_pool: xcr_consensus::CommitRevealOrderPool,
 }
 
@@ -143,6 +269,7 @@ pub(super) struct ConsensusCoordinator {
     pub(super) in_flight_ponc_shares: BTreeSet<Hash32>,
     pub(super) verified_seal_cache: BTreeMap<(EpochId, Hash32, Hash32), VerifiedSeal>,
     pub(super) zk_batch_proofs: BTreeMap<Hash32, ZkFoldBatchProof>,
+    pub(super) in_flight_zk_fold_proofs: BTreeSet<Hash32>,
     pub(super) da_cell_samples: BTreeMap<Hash32, Vec<Vec<u8>>>,
     pub(super) relay_book: RelayBook,
     /// Shard split telemetry controller (read-only telemetry until persisted consensus shard
@@ -162,16 +289,12 @@ pub(super) struct ConsensusCoordinator {
 
 impl ConsensusCoordinator {
     /// Captures all mutable epoch-transition fields prior to opening a seal WAL group so any
-    /// failure rolls back memory bit-for-bit alongside `ledger.rollback_group()` (`RB3-MED-03`).
-    #[allow(clippy::too_many_arguments)]
+    /// failure rolls back memory bit-for-bit alongside `ledger.rollback_group()` (`RB3-MED-03`,
+    /// `HI-23`, `DM-B2`). Stealth maps are restored in `O(touched)` via [`StealthSealUndoLog`].
     pub(super) fn snapshot_seal_rollback(
         &self,
         rules: &RuleSchedule,
         unsettled_fee_bits: i128,
-        stealth_announcements: &BTreeMap<Address, StealthAnnouncement>,
-        stealth_extra_candidates: &StealthExtraCandidates,
-        stealth_memos: &BTreeMap<Address, Vec<u8>>,
-        stealth_v3_meta: &StealthV3Meta,
         commit_reveal_pool: &xcr_consensus::CommitRevealOrderPool,
     ) -> ConsensusSealRollback {
         ConsensusSealRollback {
@@ -186,22 +309,19 @@ impl ConsensusCoordinator {
             share_meta: self.share_meta.clone(),
             epoch_started_at: self.epoch_started_at,
             has_mined_current_epoch: self.has_mined_current_epoch,
-            stealth_announcements: stealth_announcements.clone(),
-            stealth_extra_candidates: stealth_extra_candidates.clone(),
-            stealth_memos: stealth_memos.clone(),
-            stealth_v3_meta: stealth_v3_meta.clone(),
             commit_reveal_pool: commit_reveal_pool.clone(),
         }
     }
 
     /// Restores the exact pre-seal in-memory state captured by [`Self::snapshot_seal_rollback`]
-    /// (`RB3-MED-03`).
+    /// together with the touched stealth entries recorded in `stealth_undo` (`RB3-MED-03`, `HI-23`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn restore_seal_rollback(
         &mut self,
         snap: ConsensusSealRollback,
         rules: &mut RuleSchedule,
         unsettled_fee_bits: &mut i128,
+        stealth_undo: &mut StealthSealUndoLog,
         stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
         stealth_extra_candidates: &mut StealthExtraCandidates,
         stealth_memos: &mut BTreeMap<Address, Vec<u8>>,
@@ -219,10 +339,12 @@ impl ConsensusCoordinator {
         self.share_meta = snap.share_meta;
         self.epoch_started_at = snap.epoch_started_at;
         self.has_mined_current_epoch = snap.has_mined_current_epoch;
-        *stealth_announcements = snap.stealth_announcements;
-        *stealth_extra_candidates = snap.stealth_extra_candidates;
-        *stealth_memos = snap.stealth_memos;
-        *stealth_v3_meta = snap.stealth_v3_meta;
+        stealth_undo.apply_rollback(
+            stealth_announcements,
+            stealth_extra_candidates,
+            stealth_memos,
+            stealth_v3_meta,
+        );
         *commit_reveal_pool = snap.commit_reveal_pool;
     }
 
@@ -232,6 +354,7 @@ impl ConsensusCoordinator {
         self.in_flight_ponc_shares.clear();
         self.verified_seal_cache.clear();
         self.zk_batch_proofs.clear();
+        self.in_flight_zk_fold_proofs.clear();
         self.da_cell_samples.clear();
     }
 
@@ -260,12 +383,35 @@ impl ConsensusCoordinator {
         rules: &mut RuleSchedule,
         ledger: &mut PersistentLedger,
         stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
+        mut stealth_undo: Option<&mut StealthSealUndoLog>,
         unsettled_fee_bits: &mut i128,
         exec: VerifiedSealExecution<'_>,
     ) -> io::Result<AppliedSealRuntimeDelta> {
         let next_epoch = EpochId(exec.sealing_epoch.0.saturating_add(1));
         let r_sealing = *rules.rules_at(exec.sealing_epoch);
         let reserved = seal_apply_plan::reserved_accounts_from_reserves(exec.reserves);
+        // [RB2-E1]: When called outside `SealCommitTx` (no open WAL group), also ensure all
+        // cold-evicted sweep, reward, relay, and dormancy-archival accounts are promoted before
+        // planning legacy/handle sweeps and executing `EpochSealCommitPlan::commit_into`.
+        if !ledger.engine().has_open_group() && ledger.has_cold_evicted_accounts() {
+            let reward_and_relay_addrs =
+                collect_seal_reward_and_relay_addrs(ledger, exec.sealed_shares, exec.relay_context);
+            let mut archival_excluded = reserved.clone();
+            archival_excluded.extend(reward_and_relay_addrs.iter().copied());
+            if let Some(comm) = &self.committee {
+                for member in comm.members() {
+                    archival_excluded.insert(member.address);
+                }
+            }
+            let _ = xcr_ledger_executor::hygiene::promote_cold_accounts_for_seal_execution(
+                ledger,
+                &reserved,
+                &reward_and_relay_addrs,
+                next_epoch,
+                &r_sealing.state_hygiene,
+                &archival_excluded,
+            )?;
+        }
 
         let legacy_out = xcr_state_transition::legacy_distribution::advance_legacy_policies_records(
             &rules.network().chain_domain(),
@@ -317,9 +463,10 @@ impl ConsensusCoordinator {
             epoch_interval_ms: exec.epoch_interval_ms,
             seal_pool_anchor,
             extra_wal_records: &extra_wal_records,
+            lane_counts: ConsensusLaneCounts::new(exec.fast_pay_count, exec.sealed_ops_count),
+            excluded_validators: None,
         };
-        let plan = EpochSealCommitPlan::from_apply_input(&input)
-            .with_lane_counts(exec.fast_pay_count, exec.sealed_ops_count);
+        let plan = EpochSealCommitPlan::from_apply_input(&input);
 
         let seal_res =
             ledger.with_engine_and_sink(|engine, sink| plan.commit_into(engine, sink, rules));
@@ -349,16 +496,20 @@ impl ConsensusCoordinator {
             xcr_ledger_executor::sync_stealth_announcements_file(dir)?;
         }
         for addr in &legacy_out.removed_announcements {
+            if let Some(undo) = stealth_undo.as_deref_mut() {
+                undo.record_announcement_before(*addr, stealth_announcements);
+            }
             stealth_announcements.remove(addr);
         }
         for (addr, ann) in &legacy_out.new_announcements {
+            if let Some(undo) = stealth_undo.as_deref_mut() {
+                undo.record_announcement_before(*addr, stealth_announcements);
+            }
             stealth_announcements.insert(*addr, ann.clone());
         }
 
-        let _ = ledger.prune_closed_contracts(
-            exec.seal_time_unix,
-            xcr_epoch_kernel::CLOSED_CONTRACT_PRUNE_GRACE_SECS,
-        );
+        // [EX-05]: Never call `ledger.prune_closed_contracts(...)` before `seal_chain.append` and
+        // `commit_group()`; root-preserving post-seal hygiene runs strictly AFTER commit!
 
         self.last_seal_shares = exec.sealed_shares.to_vec();
         // [RB3-MED-03]: Defer writing `last_seal_shares.bin` when a WAL commit group is open;

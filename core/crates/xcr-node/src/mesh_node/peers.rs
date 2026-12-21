@@ -75,6 +75,9 @@ pub(super) struct EstablishedPeer {
     /// When we last sent it: sent again every [`HELLO_RESEND`] until the peer's arrives, since
     /// one lost datagram must not cut two nodes off from each other.
     pub(super) hello_sent_at: Instant,
+    /// When we most recently emitted our `Hello` on this session, used to answer crashed-and-restarted
+    /// peers on the first RTT after re-handshake while rate-limiting rapid `Hello` replies (`S4-03`).
+    pub(super) last_hello_sent: Option<Instant>,
     /// When the session was set up: a peer that hasn't said `Hello` within [`HELLO_DEADLINE`]
     /// is dropped.
     pub(super) since: Instant,
@@ -90,6 +93,14 @@ pub(super) const HELLO_DEADLINE: Duration = Duration::from_secs(10);
 pub(super) const HELLO_BACKOFF: Duration = Duration::from_secs(600);
 /// How often a node sends its `Hello` again while the peer's hasn't arrived.
 pub(super) const HELLO_RESEND: Duration = Duration::from_secs(2);
+/// Healthy greeted session recency window within which a second socket presenting the same
+/// peer identity is suppressed as an alternate/NAT-reflexive socket rather than evicting the
+/// healthy session (`C3`).
+pub(super) const SAME_ID_HEALTHY_WINDOW: Duration = Duration::from_secs(15);
+/// Suppression TTL for alternate sockets of a peer already holding a healthy session (`C3`).
+pub(super) const ALT_SOCKET_SUPPRESS_TTL: Duration = Duration::from_secs(60);
+/// Bounded capacity of the suppressed alternate-socket cache (`C3`).
+pub(super) const MAX_ALT_SOCKET_ENTRIES: usize = 1_024;
 
 /// The peers a node saved last time it ran, in its data folder: it dials them first, so after the
 /// first run it needs neither its seed list nor any particular server.
@@ -127,74 +138,21 @@ pub(super) fn new_peer_admission_table(seed_peers: &[SocketAddr]) -> PeerAdmissi
     table
 }
 
-/// Classifies `addr` into its wire-protocol IPv4 `/24` or IPv6 `/32` eclipse-defence bucket
+/// Classifies `addr` into its wire-protocol IPv4 `/24` or IPv6 `/48` eclipse-defence bucket
 /// (`xcr_wire_protocol::session_machine::IpSubnetBucket`).
 #[cfg(test)]
 pub(super) fn wire_subnet_bucket(addr: SocketAddr) -> WireSubnetBucket {
     WireSubnetBucket::of_socket(addr)
 }
-/// Bounded untrusted candidate pool for Mainline DHT / LAN-discovered peers (`C-1`): strictly
-/// separated from immutable `cfg.seed_peers` with zero eviction-protection privileges and a max
-/// cap of [`MAX_DISCOVERED_PER_SUBNET`] per `/16` IPv4 or `/32` IPv6 bucket.
-pub(super) const MAX_DISCOVERED_CANDIDATES: usize = 256;
-pub(super) const MAX_DISCOVERED_PER_SUBNET: usize = 2;
+/// Minimum connected sessions above which non-public nodes skip redundant Mainline DHT queries
+/// (`S4-01`: only publicly reachable dyadic announcers re-announce at `MAINLINE_DHT_REANNOUNCE_INTERVAL`).
+const DHT_CONNECTED_SKIP_THRESHOLD: usize = 16;
 /// Maximum unanswered dial attempts before a non-seed/non-anchor target is evicted (`NODE-07`).
 pub(super) const MAX_TARGET_DIAL_FAILURES: u32 = 5;
 
-/// Bounded subnet-bucketed candidate pool for peers discovered via Mainline DHT or LAN (`C-1`).
-///
-/// Entries in this pool NEVER receive seed eviction protection or subnet-cap exemptions.
-#[derive(Default, Debug)]
-pub(super) struct DiscoveredCandidatePool {
-    set: BTreeSet<SocketAddr>,
-    order: VecDeque<SocketAddr>,
-}
-
-impl DiscoveredCandidatePool {
-    pub(super) fn insert(&mut self, addr: SocketAddr, self_bind: SocketAddr) -> bool {
-        let canonical = xcr_p2p::canonical_peer_addr(addr);
-        if canonical == self_bind || canonical.port() == 0 {
-            return false;
-        }
-        if self.set.contains(&canonical) {
-            return false;
-        }
-        let bucket = xcr_consensus::IpSubnetBucket::of_ip(canonical.ip());
-        if bucket != xcr_consensus::IpSubnetBucket::Loopback {
-            let same_bucket = self
-                .set
-                .iter()
-                .filter(|existing| xcr_consensus::IpSubnetBucket::of_ip(existing.ip()) == bucket)
-                .count();
-            if same_bucket >= MAX_DISCOVERED_PER_SUBNET {
-                return false;
-            }
-        }
-        while self.set.len() >= MAX_DISCOVERED_CANDIDATES {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.set.remove(&oldest);
-        }
-        self.set.insert(canonical);
-        self.order.push_back(canonical);
-        true
-    }
-
-    #[cfg(test)]
-    pub(super) fn contains(&self, addr: &SocketAddr) -> bool {
-        self.set.contains(&xcr_p2p::canonical_peer_addr(*addr))
-    }
-
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
-        self.set.len()
-    }
-}
-
 /// Returns `true` when `peer_addr` may be admitted into `occupied_addrs` under the
-/// [`MAX_PEER_SESSIONS_PER_SUBNET`] `/16` IPv4 (including `::ffff:` IPv4-mapped IPv6) and `/32`
-/// IPv6 eclipse-defence cap (`IFR-09`).
+/// [`MAX_PEER_SESSIONS_PER_SUBNET`] `/24` IPv4 (including `::ffff:` IPv4-mapped IPv6) and `/48`
+/// IPv6 eclipse-defence cap (`IFR-09`, `S4-02`).
 ///
 /// Loopback/unspecified addresses (`WireSubnetBucket::Loopback`), addresses already present in
 /// `occupied_addrs`, and explicitly configured `seed_peers` are exempt.
@@ -230,13 +188,27 @@ pub(super) fn peer_subnet_admission_allowed<'a>(
     true
 }
 
-/// Filters committee candidates by public `/16` IPv4 and `/32` IPv6 diversity (`IFR-09`) using
-/// known peer IPs from active sessions and the Kademlia directory (`None` when local or unknown).
+/// Filters committee candidates by public `/16` IPv4 and `/32` IPv6 diversity (`IFR-09`, `CR-15`)
+/// using known peer IPs from active sessions (including Handshake V4 verified validator bindings
+/// in `v4_validator_addrs`) and the Kademlia directory (`None` when local or unknown).
 #[allow(dead_code)]
 pub(super) fn filter_committee_candidates_for_known_peers(
     candidates: Vec<QuorumMember>,
     sessions: &BTreeMap<SocketAddr, EstablishedPeer>,
     dht: &KademliaRoutingTable,
+) -> Vec<QuorumMember> {
+    filter_committee_candidates_for_known_peers_with_v4(candidates, sessions, dht, None)
+}
+
+/// [`filter_committee_candidates_for_known_peers`] honoring verified Handshake V4 consensus
+/// validator bindings (`CR-15`) so post-lattice V4 peers count under their validator `Address`
+/// for `/16`/`/32` IP diversity caps.
+#[allow(dead_code)]
+pub(super) fn filter_committee_candidates_for_known_peers_with_v4(
+    candidates: Vec<QuorumMember>,
+    sessions: &BTreeMap<SocketAddr, EstablishedPeer>,
+    dht: &KademliaRoutingTable,
+    v4_validator_addrs: Option<&BTreeMap<SocketAddr, Address>>,
 ) -> Vec<QuorumMember> {
     let mut ip_by_id: BTreeMap<Address, std::net::IpAddr> = BTreeMap::new();
     for peer in dht.all_peers() {
@@ -245,7 +217,12 @@ pub(super) fn filter_committee_candidates_for_known_peers(
             .or_insert_with(|| xcr_p2p::canonical_peer_addr(peer.socket_addr).ip());
     }
     for (&sock, session) in sessions {
-        ip_by_id.insert(session.address, xcr_p2p::canonical_peer_addr(sock).ip());
+        let canon = xcr_p2p::canonical_peer_addr(sock);
+        let ip = canon.ip();
+        ip_by_id.insert(session.address, ip);
+        if let Some(&val_addr) = v4_validator_addrs.and_then(|m| m.get(&canon)) {
+            ip_by_id.insert(val_addr, ip);
+        }
     }
     let tagged = candidates
         .into_iter()
@@ -368,6 +345,7 @@ pub(super) const fn min_v4_auth_ciphertext_len(chosen_suite: u8) -> usize {
 pub(super) struct PendingHandshakeV4 {
     pub(super) state: Option<xcr_p2p::InitiatorHandshakeV4>,
     pub(super) chosen_suite: Option<u8>,
+    pub(super) ephemeral_pub: [u8; 32],
     pub(super) invalid_auth_attempts: u8,
     pub(super) started: Instant,
 }
@@ -435,11 +413,13 @@ pub(super) fn initiate_handshake_v4_with_retries(
     ) else {
         return Ok(());
     };
+    let ephemeral_pub = init_msg.ephemeral_pub;
     pending_v4.insert(
         target_addr,
         PendingHandshakeV4 {
             state: Some(state),
             chosen_suite: None,
+            ephemeral_pub,
             invalid_auth_attempts,
             started: Instant::now(),
         },
@@ -500,6 +480,7 @@ pub(super) fn operator_peer_specs_for_network(network: NetworkProfile) -> Vec<St
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_nonblocking_peer_discovery_refresh(
     network: NetworkProfile,
+    local_node_id: Hash32,
     announce_port: Option<u16>,
     publicly_reachable: bool,
     estimated_network_nodes: u64,
@@ -531,10 +512,10 @@ pub(super) fn spawn_nonblocking_peer_discovery_refresh(
             );
             xcr_p2p::wallet_peers::shuffle_addrs(&mut discovered);
 
-            // 2. Ownerless global discovery & self-announcement via public BitTorrent Mainline DHT
-            //    with adaptive 1B-node sharding, dual-day rollover, BEP-32 IPv6 dual-stack,
-            //    public-reachability gate, O(1/N) announce lottery, and `dht_routers.bin` cache
-            //    (`[S3-01]`, `[CRIT-2]`).
+            // 2. Ownerless global discovery & dyadic self-announcement via public BitTorrent
+            //    Mainline DHT (`S4-01`, `[S3-01]`, `[CRIT-2]`) with adaptive dyadic sharding,
+            //    dual-day rollover, BEP-32 IPv6 dual-stack, public-reachability gate, O(1/N)
+            //    announce lottery, and `dht_routers.bin` cache.
             let dht_budget = deadline.saturating_duration_since(Instant::now());
             if !dht_budget.is_zero() {
                 let mut dht_cfg = xcr_p2p::DhtDiscoveryConfig::new(network, dht_budget);
@@ -542,7 +523,7 @@ pub(super) fn spawn_nonblocking_peer_discovery_refresh(
                 dht_cfg.publicly_reachable = publicly_reachable;
                 dht_cfg.estimated_network_nodes = estimated_network_nodes;
                 dht_cfg.router_cache_path = router_cache_path;
-                for addr in xcr_p2p::find_and_announce_mainline_dht_peers_with_config(&dht_cfg) {
+                for addr in xcr_p2p::find_and_announce_dyadic_dht_peers(&dht_cfg, &local_node_id) {
                     if !discovered.contains(&addr) {
                         discovered.push(addr);
                     }
@@ -611,24 +592,74 @@ pub(super) fn spawn_nonblocking_peer_discovery_refresh(
 }
 
 impl NodeState {
-    /// Merges newly discovered peer `SocketAddr`s (from Mainline DHT or LAN) into the bounded
-    /// subnet-bucketed [`DiscoveredCandidatePool`] and `self.known_targets` WITHOUT ever mutating
-    /// `self.cfg.seed_peers` (`C-1`). Returns how many new canonical candidates were admitted.
+    /// Estimates total live network scale using a Sybil-resistant `KADEMLIA_K`-th closest
+    /// distinct-subnet (`/24` IPv4 / `/56` IPv6) Kademlia estimator (`HI-22`, `S4-01`, `S4-08`).
+    ///
+    /// Grinding 1–19 close peer addresses (or any number from fewer than `KADEMLIA_K = 20`
+    /// distinct subnets) CANNOT inflate the estimate above observed peer counts, defeating the
+    /// `.min()` single-Sybil address-grinding attack that previously suppressed DHT announcements
+    /// and inflated swarm wave delays!
+    pub(super) fn estimate_network_nodes(&self) -> u64 {
+        let local = self.identity.local_address;
+        let dht_peers = self.peers.dht.all_peers();
+        // Keep at most the single closest DHT peer per distinct `/24` IPv4 or `/56` IPv6 subnet.
+        let mut closest_bucket_by_subnet: BTreeMap<[u8; 8], usize> = BTreeMap::new();
+        for p in &dht_peers {
+            let Some(bucket) = xcr_p2p::kademlia_table::bucket_index(&local, &p.address) else {
+                continue;
+            };
+            let subnet_key = match xcr_p2p::canonical_peer_addr(p.socket_addr).ip() {
+                std::net::IpAddr::V4(v4) => {
+                    let o = v4.octets();
+                    [4, o[0], o[1], o[2], 0, 0, 0, 0]
+                }
+                std::net::IpAddr::V6(v6) => {
+                    let o = v6.octets();
+                    [6, o[0], o[1], o[2], o[3], o[4], o[5], o[6]]
+                }
+            };
+            closest_bucket_by_subnet
+                .entry(subnet_key)
+                .and_modify(|prev| {
+                    if bucket < *prev {
+                        *prev = bucket;
+                    }
+                })
+                .or_insert(bucket);
+        }
+        let k = xcr_p2p::KADEMLIA_K;
+        let kademlia_est = if closest_bucket_by_subnet.len() >= k {
+            let mut buckets: Vec<usize> = closest_bucket_by_subnet.into_values().collect();
+            buckets.sort_unstable();
+            // The k-th closest distinct-subnet peer lies at XOR distance ~2^(kth_bucket), so
+            // expected network size is `k * 2^(255 - kth_bucket)` (strictly capped at 2^40).
+            let kth_bucket = buckets[k - 1];
+            let depth_bits = (255usize.saturating_sub(kth_bucket)) as u32;
+            (k as u64).saturating_mul(1u64.checked_shl(depth_bits.min(36)).unwrap_or(u64::MAX))
+        } else {
+            0
+        };
+        kademlia_est
+            .max(dht_peers.len() as u64)
+            .max(self.peers.peers_seen.len() as u64)
+            .max(self.peers.sessions.len() as u64)
+    }
+
+    /// Merges newly discovered peer `SocketAddr`s (from Mainline DHT or LAN) directly into the
+    /// eclipse-hardened [`xcr_p2p::EclipseSafeCandidatePool`] and `self.known_targets` WITHOUT
+    /// gating behind the legacy `DiscoveredCandidatePool` or ever mutating `self.cfg.seed_peers`
+    /// (`C-1`, `S4-12`). Returns how many new canonical candidates were admitted.
     pub(super) fn absorb_resolved_seeds(&mut self, resolved: &[SocketAddr]) -> usize {
         let mut added = 0usize;
         for &addr in resolved {
             let canonical = xcr_p2p::canonical_peer_addr(addr);
             if !self
                 .peers
-                .discovered_candidates
-                .insert(canonical, self.peers.actual_bind)
+                .eclipse_pool
+                .insert_discovered(canonical, self.peers.actual_bind)
             {
                 continue;
             }
-            let _ = self
-                .peers
-                .eclipse_pool
-                .insert_discovered(canonical, self.peers.actual_bind);
             added += 1;
             if self.peers.known_targets.contains(&canonical)
                 || (self.peers.known_targets.len() < MAX_KNOWN_TARGETS
@@ -660,9 +691,10 @@ impl NodeState {
         added
     }
 
-    /// Polls any in-flight background LAN + Mainline DHT peer discovery and, when
-    /// `connected_peers == 0` on `TestnetBeta` or `Mainnet`, triggers a fresh non-blocking
-    /// discovery refresh at most once every 30s (or re-announces periodically while connected).
+    /// Polls any in-flight background LAN + Mainline DHT peer discovery and, when isolated on
+    /// `TestnetBeta` or `Mainnet`, triggers a fresh non-blocking discovery refresh at most once
+    /// every 30s. Once `sessions.len() >= 16`, skips re-querying DHT unless this node is publicly
+    /// reachable (only publicly reachable dyadic announcers periodically re-announce, `S4-01`).
     pub(super) fn poll_peer_discovery_refresh(&mut self) {
         if let Some(rx) = &self.peers.peer_discovery_rx {
             match rx.try_recv() {
@@ -680,6 +712,11 @@ impl NodeState {
             self.config.cfg.network,
             NetworkProfile::TestnetBeta | NetworkProfile::Mainnet
         ) {
+            return;
+        }
+        let publicly_reachable = self.peers.nat_detector.is_publicly_reachable();
+        let connected_sessions = self.peers.sessions.len();
+        if connected_sessions >= DHT_CONNECTED_SKIP_THRESHOLD && !publicly_reachable {
             return;
         }
         let interval = if peers_heard_within(&self.peers.sessions, PEER_ONLINE_WINDOW) > 0 {
@@ -702,12 +739,16 @@ impl NodeState {
             return;
         }
         let specs = operator_peer_specs_for_network(self.config.cfg.network);
-        let publicly_reachable = self.peers.nat_detector.is_publicly_reachable();
-        let estimated_nodes = self.peers.peers_seen.len().max(self.peers.sessions.len()) as u64;
+        let estimated_nodes = self.estimate_network_nodes();
+        self.updater
+            .swarm_updater
+            .set_estimated_network_nodes(estimated_nodes);
         let router_cache_path = Some(self.config.cfg.data_dir.join(xcr_p2p::DHT_ROUTERS_FILE));
+        let local_node_id = Hash32(self.identity.local_address.0);
         self.peers.last_peer_discovery_refresh = Some(Instant::now());
         self.peers.peer_discovery_rx = Some(spawn_nonblocking_peer_discovery_refresh(
             self.config.cfg.network,
+            local_node_id,
             Some(self.peers.actual_bind.port()),
             publicly_reachable,
             estimated_nodes,
@@ -780,28 +821,28 @@ mod tests {
             &seeds,
         ));
 
-        // 2. `/32` IPv6 bucket (`2001:db8::/32`):
-        let v6_same_slash32: [SocketAddr; 5] = [
+        // 2. `/48` IPv6 bucket (`2001:db8:abcd::/48`, `S4-02`):
+        let v6_same_slash48: [SocketAddr; 5] = [
             "[2001:db8:abcd:0001::1]:9730".parse().unwrap(),
             "[2001:db8:abcd:0002::2]:9730".parse().unwrap(),
             "[2001:db8:abcd:0003::3]:9730".parse().unwrap(),
             "[2001:db8:abcd:0004::4]:9730".parse().unwrap(),
-            "[2001:db8:abce:0001::1]:9730".parse().unwrap(),
+            "[2001:db8:abcd:0005::5]:9730".parse().unwrap(),
         ];
-        for &peer in &v6_same_slash32[..MAX_PEER_SESSIONS_PER_SUBNET] {
+        for &peer in &v6_same_slash48[..MAX_PEER_SESSIONS_PER_SUBNET] {
             assert!(peer_subnet_admission_allowed(peer, &active, &seeds));
             active.insert(peer);
         }
         assert!(!peer_subnet_admission_allowed(
-            v6_same_slash32[4],
+            v6_same_slash48[4],
             &active,
             &seeds
         ));
-        // Explicit IPv6 seed inside the saturated `/32` is exempt:
+        // Explicit IPv6 seed inside the saturated `/48` is exempt:
         assert!(peer_subnet_admission_allowed(seeds[1], &active, &seeds));
-        // Different `/32` (`2001:db9::/32`) is admitted:
+        // Different `/48` (`2001:db8:abce::/48`) is admitted:
         assert!(peer_subnet_admission_allowed(
-            "[2001:db9:abce:0001::1]:9730".parse().unwrap(),
+            "[2001:db8:abce:0001::1]:9730".parse().unwrap(),
             &active,
             &seeds,
         ));
@@ -824,13 +865,14 @@ mod tests {
         let sessions = BTreeMap::new();
 
         let mut candidates = Vec::new();
-        // 4 candidates in the same `/16` (`198.51.x.y`), plus 2 candidates in `192.0.x.y`:
+        // 4 candidates in the same `/24` (`198.51.100.x`, `S4-12`), plus 2 candidates in
+        // distinct `/24` subnets (`192.x.1.10`):
         for idx in 0..6u8 {
             let kp = Keypair::from_seed(SignatureScheme::Ed25519, [idx + 1; 32]);
             let addr = kp.address();
             let weight = 1_000 - u64::from(idx) * 10;
             let sock: SocketAddr = if idx < 4 {
-                format!("198.51.{}.10:9730", idx + 1).parse().unwrap()
+                format!("198.51.100.{}:9730", idx + 10).parse().unwrap()
             } else {
                 format!("192.{}.1.10:9730", idx + 1).parse().unwrap()
             };
@@ -843,66 +885,15 @@ mod tests {
             });
         }
         let filtered = filter_committee_candidates_for_known_peers(candidates, &sessions, &dht);
-        // Only the top 2 (`MAX_VALIDATORS_PER_SUBNET = 2`) from `198.51.0.0/16` plus the 2 from
-        // distinct `192.x.0.0/16` subnets survive (`4` total out of `6`):
+        // Only the top 2 (`MAX_VALIDATORS_PER_SUBNET = 2`) from `198.51.100.0/24` plus the 2 from
+        // distinct `192.x.1.0/24` subnets survive (`4` total out of `6`):
         assert_eq!(filtered.len(), 4);
     }
 
     #[test]
-    fn discovered_candidate_pool_enforces_subnet_and_total_caps_without_seed_privileges() {
-        let mut pool = DiscoveredCandidatePool::default();
-        let self_bind: SocketAddr = "127.0.0.1:9700".parse().unwrap();
-
-        // 1. IPv4 `/16` bucket (including IPv4-mapped `::ffff:`) caps at `MAX_DISCOVERED_PER_SUBNET = 2`.
-        let v4_a: SocketAddr = "203.0.1.10:9730".parse().unwrap();
-        let v4_b: SocketAddr = "[::ffff:203.0.42.11]:9730".parse().unwrap();
-        let v4_c: SocketAddr = "203.0.99.12:9730".parse().unwrap();
-        assert!(pool.insert(v4_a, self_bind));
-        assert!(pool.insert(v4_b, self_bind));
-        assert!(
-            !pool.insert(v4_c, self_bind),
-            "3rd discovered candidate in same /16 must be rejected"
-        );
-        assert!(pool.contains(&v4_a));
-        assert!(pool.contains(&"203.0.42.11:9730".parse().unwrap()));
-        assert!(!pool.contains(&v4_c));
-
-        // 2. IPv6 `/32` bucket (`IpSubnetBucket::V6Slash32`) caps at `MAX_DISCOVERED_PER_SUBNET = 2`.
-        let v6_a: SocketAddr = "[2001:db8:0001::1]:9730".parse().unwrap();
-        let v6_b: SocketAddr = "[2001:db8:0002::2]:9730".parse().unwrap();
-        let v6_c: SocketAddr = "[2001:db8:0003::3]:9730".parse().unwrap();
-        assert!(pool.insert(v6_a, self_bind));
-        assert!(pool.insert(v6_b, self_bind));
-        assert!(
-            !pool.insert(v6_c, self_bind),
-            "3rd discovered candidate in same IPv6 /32 must be rejected"
-        );
-        assert_eq!(pool.len(), 4);
-
-        // 3. Global FIFO cap strictly bounds the pool at `MAX_DISCOVERED_CANDIDATES`.
-        for i in 0..(MAX_DISCOVERED_CANDIDATES + 20) {
-            let hi = ((i / 250) as u8) + 10;
-            let lo = (i % 250) as u8;
-            let addr: SocketAddr = format!("{hi}.{lo}.1.1:9730").parse().unwrap();
-            let _ = pool.insert(addr, self_bind);
-        }
-        assert!(
-            pool.len() <= MAX_DISCOVERED_CANDIDATES,
-            "pool len {} exceeded cap {}",
-            pool.len(),
-            MAX_DISCOVERED_CANDIDATES
-        );
-        assert!(
-            !pool.contains(&v4_a),
-            "oldest discovered entry must evict FIFO once cap is reached"
-        );
-    }
-
-    #[test]
-    fn absorb_resolved_seeds_never_promotes_dht_peers_into_seed_peers() {
+    fn absorb_resolved_seeds_routes_directly_into_eclipse_pool_without_seed_privileges() {
         let dir = std::env::temp_dir().join(format!("xcr_c1_absorb_seeds_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
 
         let configured_seed: SocketAddr = "127.0.0.1:19801".parse().unwrap();
         let mut node = build_mesh_node_state(
@@ -919,49 +910,36 @@ mod tests {
         )
         .unwrap();
 
-        // Feed untrusted DHT/LAN-discovered endpoints across the same `/16` and `/32`, plus own bind.
+        // Feed untrusted DHT/LAN-discovered endpoints across the same `/24` and `/48`, plus own bind.
         let dht_peers: Vec<SocketAddr> = vec![
             node.peers.actual_bind,
-            "203.0.1.10:9730".parse().unwrap(),
-            "203.0.2.11:9730".parse().unwrap(),
-            "203.0.3.12:9730".parse().unwrap(),
-            "[2001:db8:aaaa::1]:9730".parse().unwrap(),
-            "[2001:db8:bbbb::2]:9730".parse().unwrap(),
-            "[2001:db8:cccc::3]:9730".parse().unwrap(),
+            "203.0.113.10:9730".parse().unwrap(),
+            "203.0.113.11:9730".parse().unwrap(),
+            "203.0.113.12:9730".parse().unwrap(),
+            "198.51.100.10:9730".parse().unwrap(),
+            "[2001:db8:aaaa:0001::1]:9730".parse().unwrap(),
+            "[2001:db8:aaaa:0002::2]:9730".parse().unwrap(),
+            "[2001:db8:bbbb:0001::1]:9730".parse().unwrap(),
         ];
-        node.absorb_resolved_seeds(&dht_peers);
+        let added = node.absorb_resolved_seeds(&dht_peers);
+        assert!(
+            added >= 2,
+            "diverse DHT peers must be admitted directly to EclipseSafeCandidatePool"
+        );
 
         // C-1 invariant: `cfg.seed_peers` stays strictly immutable.
         assert_eq!(node.config.cfg.seed_peers, vec![configured_seed]);
         // Own bind is never admitted.
-        assert!(
-            !node
-                .peers
-                .discovered_candidates
-                .contains(&node.peers.actual_bind)
-        );
-        // Only 2 peers per `/16` and 2 per `/32` enter `discovered_candidates` (IPv4-only socket
-        // skips IPv6 candidates via `can_dial`).
+        assert!(!node.peers.known_targets.contains(&node.peers.actual_bind));
         assert!(
             node.peers
-                .discovered_candidates
-                .contains(&"203.0.1.10:9730".parse().unwrap())
-        );
-        assert!(
-            node.peers
-                .discovered_candidates
-                .contains(&"203.0.2.11:9730".parse().unwrap())
-        );
-        assert!(
-            !node
-                .peers
-                .discovered_candidates
-                .contains(&"203.0.3.12:9730".parse().unwrap())
+                .known_targets
+                .contains(&"203.0.113.10:9730".parse().unwrap())
         );
         // Discovered candidates receive ZERO eviction-protection privileges.
         let dummy_id = Address::from_bytes([0xab; 32]);
         assert!(
-            !node.is_protected_session_peer(&"203.0.1.10:9730".parse().unwrap(), &dummy_id),
+            !node.is_protected_session_peer(&"203.0.113.10:9730".parse().unwrap(), &dummy_id),
             "discovered DHT peer must NEVER gain seed eviction protection"
         );
         assert!(

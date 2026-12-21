@@ -41,14 +41,15 @@ pub(super) const CLAIM_HELD: u8 = 0;
 /// A claim's status in [`xcr_p2p::OfflineClaimWire`]: settled when the allowance closed.
 pub(super) const CLAIM_SETTLED_AT_CLOSE: u8 = 2;
 
-/// Talks to the network for everything waiting. Returns whether it was reachable.
-pub(super) fn refresh_network(s: &mut Session<'_>) -> bool {
+/// Talks to the network for everything waiting. Returns whether it was reachable,
+/// propagating any persistence error when saving book updates.
+pub(super) fn refresh_network(s: &mut Session<'_>) -> Result<bool, String> {
     let before = s.book.clone();
     let online = refresh_inner(s);
     if s.book != before {
-        let _ = s.save();
+        s.save()?;
     }
-    online
+    Ok(online)
 }
 
 pub(super) fn refresh_inner(s: &mut Session<'_>) -> bool {

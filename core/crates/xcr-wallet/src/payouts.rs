@@ -324,7 +324,7 @@ pub fn cli_send_multi_payout(
                 crate::recipient_shield::remember_paid(
                     master.as_bytes(),
                     &crate::recipient_shield::ShieldTo::text(&dest),
-                );
+                )?;
                 // NEVER drop `AnnounceStealthOutputV3` failures silently: retry with explicit
                 // `AckStealthAnnounce` confirmation and leave journaled on disk if retries fail!
                 crate::transfers::announce_stealth_output_with_retry(

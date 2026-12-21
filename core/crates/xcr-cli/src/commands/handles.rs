@@ -34,13 +34,15 @@
 
 //! Local aliases and on-chain @name.xcr handles.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use xcr_cli::{
     cli_approve_handle_key_change, cli_issue_fee_sponsorship, cli_load_handle_pins,
-    cli_register_handle, cli_release_handle, cli_resolve_account_address_for_wallet,
-    cli_resolve_onchain_handle, cli_sponsored_register_account, cli_sponsored_register_handle,
-    cli_transfer_handle,
+    cli_register_handle, cli_release_handle, cli_resolve_account_address_for_seed,
+    cli_resolve_onchain_handle, cli_sidecar_path, cli_sidecar_path_for_role,
+    cli_sponsored_register_account, cli_sponsored_register_handle, cli_transfer_handle,
+    handle_pins_anchor_for_role,
 };
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
@@ -48,70 +50,88 @@ use xcr_sdk::{LocalHandleBook, resolve_remote_handle_for_network};
 
 use crate::{CliOpts, clean_term, fail};
 
+/// Role-scoped `<wallet>.aliases` path (`HI-30`): isolates `SlotRole::Decoy` local aliases in
+/// scratch storage so duress unlocks never disclose or corrupt primary `.aliases`.
+pub(crate) fn scoped_aliases_path(
+    wallet_path: &Path,
+    seed: &[u8; 32],
+    role: xcr_sdk::SlotRole,
+) -> PathBuf {
+    cli_sidecar_path_for_role(wallet_path, seed, role, "aliases")
+}
+
 /// `xcr-cli alias-set`.
 pub(crate) fn cmd_alias_set(opts: &CliOpts) {
-    let CliOpts {
-        wallet_path,
-        recipient,
-        handle_arg,
-        ..
-    } = opts.clone();
-    {
-        if handle_arg.trim().is_empty() || recipient == "merchant-default" {
-            fail("pass `--handle @name --to address/private:...`");
-        }
-        let book_path = xcr_cli::cli_sidecar_path(&wallet_path, "aliases");
-        let mut book = LocalHandleBook::load(&book_path);
-        if !book.upsert(&handle_arg, &recipient) {
-            fail("`--to` must be a valid `address/private:<hex>` Stealth URI");
-        }
-        if let Err(e) = book.save(&book_path) {
-            fail(&format!("failed saving alias book: {e}"));
-        }
-        println!(
-            "Saved local handle {} -> {}",
-            clean_term(&handle_arg),
-            book_path.display()
-        );
+    if opts.handle_arg.trim().is_empty() || opts.recipient == "merchant-default" {
+        fail("pass `--handle @name --to address/private:...`");
     }
+    let book_path = if opts.wallet_path.exists() {
+        let unlocked = opts
+            .unlock_wallet()
+            .unwrap_or_else(|e| fail(&format!("alias-set failed opening wallet: {e}")));
+        scoped_aliases_path(
+            opts.wallet_path.path(),
+            unlocked.network_seed(),
+            unlocked.role(),
+        )
+    } else {
+        cli_sidecar_path(opts.wallet_path.path(), "aliases")
+    };
+    let mut book = LocalHandleBook::load(&book_path);
+    if !book.upsert(&opts.handle_arg, &opts.recipient) {
+        fail("`--to` must be a valid `address/private:<hex>` Stealth URI");
+    }
+    if let Err(e) = book.save(&book_path) {
+        fail(&format!("failed saving alias book: {e}"));
+    }
+    println!(
+        "Saved local handle {} -> {}",
+        clean_term(&opts.handle_arg),
+        book_path.display()
+    );
 }
 
 /// `xcr-cli resolve`.
 pub(crate) fn cmd_resolve(opts: &CliOpts) {
-    let CliOpts {
-        wallet_path,
-        handle_arg,
-        ..
-    } = opts.clone();
-    {
-        if handle_arg.trim().is_empty() {
-            fail("pass `--handle user@domain[:port]` or `--handle @local_alias`");
-        }
-        let book = LocalHandleBook::load(&xcr_cli::cli_sidecar_path(&wallet_path, "aliases"));
-        if let Some(meta) = book.resolve(&handle_arg) {
-            println!(
-                "Resolved Local Alias `{}` -> {}",
-                clean_term(&handle_arg),
-                meta.to_uri()
-            );
-        } else {
-            match resolve_remote_handle_for_network(
-                &handle_arg,
-                Some(xcr_cli::cli_chain().chain_id),
-                Duration::from_secs(3),
-            ) {
-                Ok(meta) => {
-                    println!(
-                        "Resolved Remote Handle `{}` -> {}",
-                        clean_term(&handle_arg),
-                        meta.to_uri()
-                    )
-                }
-                Err(e) => fail(&format!(
-                    "resolve failed for `{}`: {e}",
-                    clean_term(&handle_arg)
-                )),
+    if opts.handle_arg.trim().is_empty() {
+        fail("pass `--handle user@domain[:port]` or `--handle @local_alias`");
+    }
+    let book_path = if opts.wallet_path.exists() {
+        let unlocked = opts
+            .unlock_wallet()
+            .unwrap_or_else(|e| fail(&format!("resolve failed opening wallet: {e}")));
+        scoped_aliases_path(
+            opts.wallet_path.path(),
+            unlocked.network_seed(),
+            unlocked.role(),
+        )
+    } else {
+        cli_sidecar_path(opts.wallet_path.path(), "aliases")
+    };
+    let book = LocalHandleBook::load(&book_path);
+    if let Some(meta) = book.resolve(&opts.handle_arg) {
+        println!(
+            "Resolved Local Alias `{}` -> {}",
+            clean_term(&opts.handle_arg),
+            meta.to_uri()
+        );
+    } else {
+        match resolve_remote_handle_for_network(
+            &opts.handle_arg,
+            Some(xcr_cli::cli_chain().chain_id),
+            Duration::from_secs(3),
+        ) {
+            Ok(meta) => {
+                println!(
+                    "Resolved Remote Handle `{}` -> {}",
+                    clean_term(&opts.handle_arg),
+                    meta.to_uri()
+                )
             }
+            Err(e) => fail(&format!(
+                "resolve failed for `{}`: {e}",
+                clean_term(&opts.handle_arg)
+            )),
         }
     }
 }
@@ -291,11 +311,22 @@ pub(crate) fn cmd_approve_handle_pin(opts: &CliOpts) {
 /// zero initial balance.
 pub(crate) fn cmd_sponsor_voucher(opts: &CliOpts) {
     let target = opts.require_recipient();
+    // `HI-30`: Unlock FIRST so `@handle.xcr` resolution pins against `handle_pins_anchor_for_role`
+    // and never reads or mutates primary `.handlepins` under a duress decoy PIN!
+    let unlocked = opts
+        .unlock_wallet()
+        .unwrap_or_else(|e| fail(&format!("sponsor-voucher failed opening wallet: {e}")));
+    let pin_anchor = handle_pins_anchor_for_role(opts.wallet_path.path(), unlocked.role());
     let beneficiary = if let Some(addr) = xcr_crypto::parse_payable_address(target.trim()) {
         addr
     } else {
         opts.call_rpc(|peer| {
-            cli_resolve_account_address_for_wallet(Some(opts.wallet_path.path()), target, peer)
+            cli_resolve_account_address_for_seed(
+                unlocked.network_seed(),
+                Some(pin_anchor.as_path()),
+                target,
+                peer,
+            )
         })
         .unwrap_or_else(|e| fail(&format!("sponsor-voucher invalid --to beneficiary: {e}")))
     };
@@ -393,5 +424,46 @@ pub(crate) fn cmd_sponsor_register_handle(opts: &CliOpts) {
         }
         Ok((_, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
         Err(e) => fail(&format!("sponsor-register-handle failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hi30_aliases_and_handle_pins_anchors_isolate_decoy_from_primary() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_hi30_handles_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let wallet = dir.join("owner.wallet");
+        let primary_aliases =
+            scoped_aliases_path(&wallet, &[0x21u8; 32], xcr_sdk::SlotRole::Guarded);
+        let decoy_aliases = scoped_aliases_path(&wallet, &[0x22u8; 32], xcr_sdk::SlotRole::Decoy);
+        assert_ne!(primary_aliases, decoy_aliases);
+        assert!(primary_aliases.starts_with(&dir));
+        assert!(!decoy_aliases.starts_with(&dir));
+
+        let primary_pins = handle_pins_anchor_for_role(&wallet, xcr_sdk::SlotRole::Guarded);
+        let decoy_pins = handle_pins_anchor_for_role(&wallet, xcr_sdk::SlotRole::Decoy);
+        assert_ne!(primary_pins, decoy_pins);
+        assert!(primary_pins.starts_with(&dir));
+        assert!(
+            !decoy_pins.starts_with(&dir),
+            "RB2-H5: decoy handlepins anchor must live in temp_dir(), never beside wallet"
+        );
+        assert!(
+            !decoy_pins.to_string_lossy().contains(".decoy"),
+            "RB2-H5: decoy handlepins anchor must not contain `.decoy` tell"
+        );
+
+        if let Some(p) = decoy_aliases.parent() {
+            let _ = std::fs::remove_dir_all(p);
+        }
+        if let Some(p) = decoy_pins.parent() {
+            let _ = std::fs::remove_dir_all(p);
+        }
     }
 }

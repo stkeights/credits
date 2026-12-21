@@ -181,9 +181,11 @@ pub use inheritance::{
 };
 pub use invoices::*;
 pub use key_change::{
-    active_account_for_wallet, cli_active_account_address, cli_replace_escape_key,
+    account_binding_path_for_network, active_account_for_wallet,
+    active_account_for_wallet_on_network, cli_active_account_address, cli_replace_escape_key,
     cli_replace_escape_key_shake256, cli_replace_escape_key_with_suite,
-    resolve_active_account_for_seed,
+    load_any_rotated_account_binding_for_network, register_active_account_wallet,
+    register_active_account_wallet_for_network, resolve_active_account_for_seed,
 };
 pub use lanes::*;
 pub use metered_cheques::*;
@@ -216,7 +218,10 @@ pub use tokens::{
 };
 pub use trading::*;
 pub use transfers::*;
-pub use vault_session::{ActiveAccount, SidecarKind, SidecarScope, WalletSession, WalletVault};
+pub use vault_session::{
+    ActiveAccount, GenesisOwnerKeypair, SidecarKind, SidecarScope, WalletContext, WalletSession,
+    WalletVault,
+};
 pub use vouchers::*;
 pub use wallet_file::*;
 pub use wallet_http::{
@@ -224,3 +229,4 @@ pub use wallet_http::{
     pay_http402_resource, pay_http402_resource_with_policy,
 };
 pub use watch_only::*;
+pub use xcr_p2p::{ContractWaitPolicy, RpcTransport};

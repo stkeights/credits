@@ -812,18 +812,18 @@ fn rb3_crit_05_convergence_window_honest_witnessed_chain_rejects_heavier_epoch0_
     let (r_link0, _) = seal_multi(&mut rival, &rival_ids[..4], &[11, 12, 13, 14], t0);
     let (r_link1, r_wit1) = seal_multi(&mut rival, &rival_ids[..3], &[11, 12, 13, 14], t0 + 60);
 
-    // Verify wire round-trip of `encode_work_witness_item` / `decode_work_witness_item` and
+    // Verify wire round-trip of first-class `SyncItem::EpochWorkWitness` (`tag 22`, `CR-19`) and
     // absorption into `InFlightWanSync`.
     let encoded_witness = encode_work_witness_item(EpochId(1), &r_wit1);
     let witness_framed_len = encoded_witness.framed_len();
-    let SyncItem::Unrecognized {
-        body: ref wit_body, ..
+    let SyncItem::EpochWorkWitness {
+        epoch: dec_ep,
+        witness: ref dec_wire,
     } = encoded_witness
     else {
-        panic!("expected Unrecognized extension SyncItem for work witness");
+        panic!("expected first-class SyncItem::EpochWorkWitness (tag 22) for work witness");
     };
-    let (dec_ep, dec_wit) =
-        decode_work_witness_item(wit_body).expect("decode convergence work witness");
+    let dec_wit = state_sync_client::wire_to_epoch_work_witness(dec_wire.clone());
     assert_eq!(dec_ep, EpochId(1));
     assert_eq!(dec_wit.shares.len(), r_wit1.shares.len());
 
@@ -1103,6 +1103,10 @@ fn rb3_high_02_live_apply_seal_triggers_retired_pool_era_compaction() {
         "RB3-HIGH-02: era 0 MUST become eligible at retired_at + grace"
     );
 
+    // [EX-05]: `tidy_ledger_after_seal_consensus` is strictly root-preserving; consensus-critical
+    // retired-era nullifier compaction executes atomically inside `EpochSealCommitPlan::commit_into`
+    // (invoked during `apply_seal`) BEFORE `state_merkle_root()` is certified!
+    let root_before_tidy = node.durability.ledger.state_merkle_root();
     let excluded = xcr_ledger_executor::hygiene::ConsensusExcludedAccounts::empty();
     let _ = tidy_ledger_after_seal_consensus(
         &mut node.durability.ledger,
@@ -1111,14 +1115,69 @@ fn rb3_high_02_live_apply_seal_triggers_retired_pool_era_compaction() {
         &excluded,
         true,
     )
-    .expect("compact eligible retired era");
+    .expect("root-preserving post-seal hygiene");
+    assert_eq!(
+        node.durability.ledger.state_merkle_root(),
+        root_before_tidy,
+        "EX-05: tidy_ledger_after_seal_consensus must be strictly root-preserving"
+    );
+
+    // Execute atomic retired-era nullifier compaction through the live production seal-apply
+    // entrypoint (`ConsensusCoordinator::apply_verified_seal` -> `EpochSealCommitPlan::commit_into`)
+    // at `compact_epoch` and verify bit-identical WAL reopen root (`EX-05`).
+    let seed = node.consensus.active_epoch_seed;
+    let r_compact = *node.config.rules.rules_at(compact_epoch);
+    let share = ComputeShare::mine_cpu_share(
+        compact_epoch,
+        &seed,
+        node.identity.local_address,
+        Some(node.identity.identity.validator_public_key().to_address()),
+        Vec::new(),
+        0,
+        r_compact.min_cpu_zero_bits,
+        &r_compact.ponc_vm,
+    );
+    let shares = vec![(
+        share,
+        node.identity.identity.validator_public_key(),
+        node.identity.identity.validator_public_key(),
+    )];
+    let verified = verify_seal_shares(&node.config.rules, compact_epoch, &seed, &[], &shares)
+        .expect("verify share at compact_epoch");
+    let proof = SealProof::Genesis(shares.clone());
+    let reserves = SealReserves::default();
+    node.consensus.active_epoch = compact_epoch;
+    let _ = node
+        .consensus
+        .apply_verified_seal(
+            &mut node.config.rules,
+            &mut node.durability.ledger,
+            &mut node.durability.stealth_announcements,
+            None,
+            &mut node.settlement.unsettled_fee_bits,
+            VerifiedSealExecution {
+                sealing_epoch: compact_epoch,
+                settled_fees: Amount::ZERO,
+                seal_time_unix: 1_900_000_000,
+                sealed_shares: &shares,
+                verified: &verified,
+                reserves: &reserves,
+                relay_context: None,
+                proof: &proof,
+                epoch_interval_ms: 60_000,
+                fast_pay_count: 0,
+                sealed_ops_count: 0,
+                data_dir: None,
+            },
+        )
+        .expect("atomic apply_verified_seal retired-era compaction");
 
     assert!(
         node.durability
             .ledger
             .retired_era_nullifier_roots
             .contains_key(&0),
-        "RB3-HIGH-02: era 0 must be compacted into retired_era_nullifier_roots"
+        "RB3-HIGH-02 / EX-05: era 0 must be compacted atomically into retired_era_nullifier_roots"
     );
     assert!(
         !node.durability.ledger.spent_nullifiers.contains(&keyed_nf),
@@ -1652,6 +1711,7 @@ fn rb3_med_01_quorum_vote_request_rejects_empty_sig_ghost_sender_and_budget_exha
             hello: Some((1, 1, 1)),
             hello_sent: true,
             hello_sent_at: now,
+            last_hello_sent: Some(now),
             since: now,
             outbound: true,
         },
@@ -1940,6 +2000,7 @@ fn rb3_med_02_handshake_v4_spoofed_flight4_does_not_abort_and_rekey_preserves_v4
             hello: Some((1, 1, 1)),
             hello_sent: true,
             hello_sent_at: hs_clock,
+            last_hello_sent: Some(hs_clock),
             since: hs_clock,
             outbound: true,
         },
@@ -2119,6 +2180,7 @@ fn rb3_med_04_da2d_cell_sample_stops_relaying_past_64_samples() {
             hello: Some((1, 1, 1)),
             hello_sent: true,
             hello_sent_at: now,
+            last_hello_sent: Some(now),
             since: now,
             outbound: true,
         },
@@ -2325,6 +2387,7 @@ fn rb5_med_02_v4_committee_dial_reconcile_and_nat_endpoint_binding() {
             hello: Some((1, 1, 1)),
             hello_sent: true,
             hello_sent_at: now,
+            last_hello_sent: Some(now),
             since: now,
             outbound: true,
         },
@@ -2355,6 +2418,7 @@ fn rb5_med_02_v4_committee_dial_reconcile_and_nat_endpoint_binding() {
             hello: Some((1, 1, 1)),
             hello_sent: true,
             hello_sent_at: now,
+            last_hello_sent: Some(now),
             since: now,
             outbound: false,
         },
@@ -2522,6 +2586,7 @@ fn opposite_direction_rehandshake_preserves_bidirectional_xqf3_fragment_keys() {
             hello: None,
             hello_sent: false,
             hello_sent_at: now,
+            last_hello_sent: None,
             outbound: true,
             since: now,
             last_heard: now,
@@ -2539,6 +2604,7 @@ fn opposite_direction_rehandshake_preserves_bidirectional_xqf3_fragment_keys() {
             hello: None,
             hello_sent: false,
             hello_sent_at: now,
+            last_hello_sent: None,
             outbound: false,
             since: now,
             last_heard: now,
@@ -2564,6 +2630,7 @@ fn opposite_direction_rehandshake_preserves_bidirectional_xqf3_fragment_keys() {
             hello: None,
             hello_sent: false,
             hello_sent_at: now2,
+            last_hello_sent: None,
             outbound: false,
             since: now2,
             last_heard: now2,
@@ -2584,6 +2651,7 @@ fn opposite_direction_rehandshake_preserves_bidirectional_xqf3_fragment_keys() {
             hello: None,
             hello_sent: false,
             hello_sent_at: now2,
+            last_hello_sent: None,
             outbound: true,
             since: now2,
             last_heard: now2,

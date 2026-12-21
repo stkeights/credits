@@ -326,8 +326,10 @@ fn import(opts: &CliOpts, sign: bool, what: &str) {
     let seed = unlocked.network_seed();
     let text = read_code_argument(&opts.code_arg)
         .unwrap_or_else(|e| fail(&format!("could not read --code: {e}")));
-    // Signing a payment to this wallet first looks its Bundle up on the node.
-    let node = sign.then_some(opts.node_addr);
+    // Signing a payment to this wallet looks its Bundle up on the node, and passing `--node`
+    // explicitly lets `group-tab-import` verify rotated-account signatures against `GetKeyRecord`
+    // (`RB2-C1`).
+    let node = (sign || opts.node_given).then_some(opts.node_addr);
     match import_codes(&book, seed, &text, sign, node) {
         Ok(results) => print_imported(opts, &book, seed, &results),
         Err(e) => fail(&format!("{what} failed: {e}")),

@@ -411,10 +411,10 @@ fn an_entry_needs_the_payer_and_every_debtor_and_nobody_else() {
     assert_eq!(sign_expense(&seed(9), &e), Err(TabError::NotAParty));
     // A signature from them made over the right digest is still refused.
     let mut outsider_kp = account_keypair(&seed(4));
-    let outsider = ExpenseSignature {
-        pubkey: outsider_kp.public_key(),
-        sig: sign_self_contained(&mut outsider_kp, e.digest().as_bytes()),
-    };
+    let outsider = ExpenseSignature::new(
+        outsider_kp.public_key(),
+        sign_self_contained(&mut outsider_kp, e.digest().as_bytes()),
+    );
     assert_eq!(
         s.add_signature(outsider.clone()),
         Err(TabError::WrongSigner(addr_of(4)))
@@ -1186,4 +1186,321 @@ fn the_book_is_sealed_to_its_wallet_and_finds_groups() {
     fs::write(&path, b"junk").unwrap();
     assert!(GroupTabBook::load(&path, &seed(1)).is_err());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn group_tab_signatures_accept_slh_dsa_256s_and_reject_oversized_sig() {
+    let mut slh_kp = crate::wallet_keys::slh_dsa_256s_account_keypair(&seed(41));
+    let slh_addr = slh_kp.address();
+    let other_addr = addr_of(2);
+
+    let mut g = Group::create("Agile trip", slh_addr, "alice", 1_800_000_000, [8; 16]).unwrap();
+    assert!(g.add_member(other_addr, "bob").unwrap());
+    let split = Split::Equal(vec![slh_addr, other_addr]);
+    let expense = Expense::new(
+        g.id,
+        slh_addr,
+        0,
+        bits(100),
+        split,
+        "tickets",
+        1_800_000_010,
+    )
+    .unwrap();
+
+    let slh_sig_bytes = sign_self_contained(&mut slh_kp, expense.digest().as_bytes());
+    assert_eq!(slh_sig_bytes.len(), xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES);
+    let exp_sig = ExpenseSignature::new(slh_kp.public_key(), slh_sig_bytes);
+
+    // Round-trip via Countersignature (`ExpenseSignature::decode_from`) and SignedExpense (`check_signature`).
+    let cs = Countersignature {
+        group_id: g.id,
+        entry_id: expense.id(),
+        signature: exp_sig.clone(),
+    };
+    let parsed_cs = Countersignature::from_code(&cs.to_code())
+        .expect("SLH-DSA-256s Countersignature must decode cleanly");
+    assert_eq!(parsed_cs, cs);
+
+    let mut signed_exp = SignedExpense::new(expense.clone());
+    assert!(
+        signed_exp.add_signature(parsed_cs.signature).unwrap(),
+        "SLH-DSA-256s ExpenseSignature must pass check_signature"
+    );
+    assert!(signed_exp.sign(&seed(2)).unwrap());
+    assert_eq!(signed_exp.verify(&g), Ok(()));
+    let decoded_exp = SignedExpense::from_code(&signed_exp.to_code())
+        .expect("SLH-DSA-256s SignedExpense must round-trip via code");
+    assert_eq!(decoded_exp.verify(&g), Ok(()));
+
+    // Signatures larger than MAX_AGILE_SIG_BYTES must fail both decode_from and check_signature.
+    let oversized_sig =
+        ExpenseSignature::new(slh_kp.public_key(), vec![0xaa; MAX_AGILE_SIG_BYTES + 1]);
+    let bad_cs = Countersignature {
+        group_id: g.id,
+        entry_id: expense.id(),
+        signature: oversized_sig.clone(),
+    };
+    assert_eq!(
+        Countersignature::from_code(&bad_cs.to_code()),
+        Err(TabError::BadCode)
+    );
+    let mut fresh = SignedExpense::new(expense);
+    assert_eq!(
+        fresh.add_signature(oversized_sig),
+        Err(TabError::BadSignature(slh_addr))
+    );
+}
+
+#[test]
+fn cr20_rotated_slh_dsa_256s_account_signs_countersigns_settles_and_blocks_relabeling() {
+    // Alice has canonical genesis address `alice_genesis`, rotated to SLH-DSA-256s `alice_slh`.
+    let alice_seed = seed(0x51);
+    let alice_genesis = account_keypair(&alice_seed).address();
+    let mut alice_slh = crate::wallet_keys::slh_dsa_256s_account_keypair(&alice_seed);
+    assert_ne!(alice_slh.address(), alice_genesis);
+
+    let bob_seed = seed(0x52);
+    let bob_addr = addr_of(0x52);
+    let carol_seed = seed(0x53);
+    let carol_addr = addr_of(0x53);
+
+    let mut g = Group::create(
+        "RotatedTrip",
+        alice_genesis,
+        "Alice",
+        1_800_000_000,
+        [0x99; 16],
+    )
+    .unwrap();
+    g.add_member(bob_addr, "Bob").unwrap();
+    g.add_member(carol_addr, "Carol").unwrap();
+
+    // 1. Bob pays 300 bits split equally; rotated SLH-DSA-256s Alice & unrotated Carol countersign.
+    let split = Split::Equal(vec![alice_genesis, bob_addr, carol_addr]);
+    let exp = Expense::new(g.id, bob_addr, 0, bits(300), split, "dinner", 1_800_000_005).unwrap();
+    let mut signed = SignedExpense::new(exp.clone());
+    signed.sign(&bob_seed).unwrap();
+    let alice_cs =
+        Countersignature::sign_with_keypair(alice_genesis, &mut alice_slh, &exp).unwrap();
+    assert_eq!(alice_cs.signature.signer(), alice_genesis);
+    assert_eq!(alice_cs.signature.account, Some(alice_genesis));
+    assert_eq!(
+        alice_cs.signature.sig.len(),
+        xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES
+    );
+
+    // Countersignature code round-trips cleanly.
+    let parsed_cs = Countersignature::from_code(&alice_cs.to_code()).unwrap();
+    assert_eq!(parsed_cs, alice_cs);
+
+    // Authenticated on-chain active key map pinning Alice's rotated SLH-DSA-256s pubkey.
+    let mut active_keys = BTreeMap::new();
+    active_keys.insert(alice_genesis, alice_slh.public_key());
+
+    // Offline unauthenticated add_signature MUST fail closed on rotated signatures (`RB2-C1`)!
+    assert_eq!(
+        signed.add_signature(parsed_cs.signature.clone()),
+        Err(TabError::RotatedKeyUnverified(alice_genesis))
+    );
+
+    // Adversarial relabeling: attacker tries to re-tag Alice's rotated signature as Carol's!
+    // Rejected both without Carol in `active_keys` (`RotatedKeyUnverified`) AND even if an
+    // attacker's key were pinned (`BadSignature` due to domain-bound `rotated_expense_digest`).
+    let mut relabeled = parsed_cs.signature.clone();
+    relabeled.account = Some(carol_addr);
+    assert_eq!(
+        signed.add_signature_with_keys(relabeled.clone(), &active_keys),
+        Err(TabError::RotatedKeyUnverified(carol_addr))
+    );
+    let mut wrong_carol_keys = active_keys.clone();
+    wrong_carol_keys.insert(carol_addr, alice_slh.public_key());
+    assert_eq!(
+        signed.add_signature_with_keys(relabeled, &wrong_carol_keys),
+        Err(TabError::BadSignature(carol_addr))
+    );
+
+    // Legitimate Alice countersignature (verified via `active_keys`) + Carol complete the entry.
+    assert!(
+        signed
+            .add_signature_with_keys(parsed_cs.signature, &active_keys)
+            .unwrap()
+    );
+    signed.sign(&carol_seed).unwrap();
+    // Offline `verify` MUST fail closed; authenticated `verify_with_keys` MUST succeed!
+    assert_eq!(
+        signed.verify(&g),
+        Err(TabError::RotatedKeyUnverified(alice_genesis))
+    );
+    assert_eq!(signed.verify_with_keys(&g, &active_keys), Ok(()));
+
+    // SignedExpense code round-trips with rotated SLH-DSA-256s signature intact.
+    let roundtrip = SignedExpense::from_code(&signed.to_code()).unwrap();
+    assert_eq!(
+        roundtrip.verify(&g),
+        Err(TabError::RotatedKeyUnverified(alice_genesis))
+    );
+    assert_eq!(roundtrip.verify_with_keys(&g, &active_keys), Ok(()));
+
+    // 2. SettlementBundle signed by rotated SLH-DSA-256s Alice pays Bob cleanly.
+    let mut tab = GroupTab::new(g.clone());
+    assert_eq!(
+        tab.record(&roundtrip),
+        Err(TabError::RotatedKeyUnverified(alice_genesis))
+    );
+    tab.record_with_keys(&roundtrip, &active_keys).unwrap();
+    let ledger = tab.ledger_with_keys(&active_keys).unwrap();
+    assert_eq!(tab.ledger().unwrap().balances(), ledger.balances());
+    let plan = ledger.settlement().unwrap();
+    let bundles = settlement_bundles(&plan.transfers).unwrap();
+    let alice_bundle = bundles
+        .into_iter()
+        .find(|b| b.payer == alice_genesis)
+        .expect("Alice owes Bob");
+    let salt = alice_bundle.salt(&g.id, &ledger.state_id());
+    let fee = bits(700);
+    let (sender, sender_pk, ops_bytes, batch_id, sig_bytes) = alice_bundle
+        .sign_with_keypair(&crate::TEST_CHAIN, alice_genesis, &mut alice_slh, fee, salt)
+        .unwrap();
+    assert_eq!(sender, alice_genesis);
+    assert_eq!(sender_pk, alice_slh.public_key());
+    assert_eq!(sig_bytes.len(), xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES);
+    assert_eq!(
+        batch_id,
+        bundle_digest(
+            &crate::TEST_CHAIN,
+            &alice_genesis,
+            &ops_bytes,
+            alice_bundle.max_xcr_debit(fee).unwrap(),
+            fee,
+            &salt,
+        )
+    );
+    assert!(
+        xcr_crypto::verify_agile_signature_bytes(
+            &sender_pk,
+            batch_id.as_bytes(),
+            &sig_bytes,
+            None,
+            None
+        )
+        .is_ok()
+    );
+    // Signing another member's bundle is refused.
+    assert_eq!(
+        alice_bundle.sign_with_keypair(&crate::TEST_CHAIN, bob_addr, &mut alice_slh, fee, salt),
+        Err(TabError::NotThePayer)
+    );
+}
+
+#[test]
+fn rb2_c1_forged_rotated_expense_and_countersignature_rejected_offline_and_with_wrong_keys() {
+    let victim_seed = seed(0x61);
+    let victim_addr = account_keypair(&victim_seed).address();
+    let mut victim_real_rotated = crate::wallet_keys::slh_dsa_256s_account_keypair(&victim_seed);
+    let attacker_seed = seed(0x62);
+    let attacker_addr = account_keypair(&attacker_seed).address();
+
+    let mut g = Group::create(
+        "ForgeryGuard",
+        attacker_addr,
+        "Mallory",
+        1_800_000_000,
+        [0x77; 16],
+    )
+    .unwrap();
+    g.add_member(victim_addr, "Victim").unwrap();
+
+    let exp = Expense::new(
+        g.id,
+        attacker_addr,
+        0,
+        bits(1_000_000),
+        Split::Exact(vec![(victim_addr, bits(1_000_000))]),
+        "forged debt",
+        1_800_000_010,
+    )
+    .unwrap();
+
+    // Attacker generates random Hybrid65 and SLH-DSA-256s keypairs and signs
+    // `rotated_expense_digest(&victim_addr, ...)` claiming `account: Some(victim_addr)`!
+    let evil_hybrid = account_keypair(&seed(0xE1));
+    let evil_slh = crate::wallet_keys::slh_dsa_256s_account_keypair(&seed(0xE2));
+
+    for mut evil_kp in [evil_hybrid, evil_slh] {
+        let evil_cs = Countersignature::sign_with_keypair(victim_addr, &mut evil_kp, &exp).unwrap();
+        assert_eq!(evil_cs.signature.account, Some(victim_addr));
+
+        let mut forged = SignedExpense::new(exp.clone());
+        forged.sign(&attacker_seed).unwrap();
+        // Raw offline `add_signature` fails closed!
+        assert_eq!(
+            forged.add_signature(evil_cs.signature.clone()),
+            Err(TabError::RotatedKeyUnverified(victim_addr))
+        );
+        // Even if constructed directly via `sign_with_keypair` / wire code, `verify` and
+        // `verify_with_keys` with empty OR victim's true rotated key MUST REJECT!
+        let mut wire_forged = forged.clone();
+        wire_forged
+            .sign_with_keypair(victim_addr, &mut evil_kp)
+            .unwrap();
+        let decoded = SignedExpense::from_code(&wire_forged.to_code()).unwrap();
+        assert_eq!(
+            decoded.verify(&g),
+            Err(TabError::RotatedKeyUnverified(victim_addr))
+        );
+        assert_eq!(
+            decoded.verify_with_keys(&g, &BTreeMap::new()),
+            Err(TabError::RotatedKeyUnverified(victim_addr))
+        );
+        let mut true_keys = BTreeMap::new();
+        true_keys.insert(victim_addr, victim_real_rotated.public_key());
+        assert_eq!(
+            decoded.verify_with_keys(&g, &true_keys),
+            Err(TabError::RotatedKeyUnverified(victim_addr))
+        );
+        let mut tab = GroupTab::new(g.clone());
+        assert_eq!(
+            tab.record(&decoded),
+            Err(TabError::RotatedKeyUnverified(victim_addr))
+        );
+        assert_eq!(
+            tab.record_with_keys(&decoded, &true_keys),
+            Err(TabError::RotatedKeyUnverified(victim_addr))
+        );
+        tab.record(&forged).unwrap();
+        assert_eq!(
+            tab.countersign(&evil_cs),
+            Err(TabError::RotatedKeyUnverified(victim_addr))
+        );
+        assert_eq!(
+            tab.countersign_with_keys(&evil_cs, &true_keys),
+            Err(TabError::RotatedKeyUnverified(victim_addr))
+        );
+    }
+
+    // Genuine victim rotated signature verified against `true_keys[victim] == victim_real_rotated`
+    // SUCCEEDS!
+    let mut true_keys = BTreeMap::new();
+    true_keys.insert(victim_addr, victim_real_rotated.public_key());
+    let mut genuine = SignedExpense::new(exp.clone());
+    genuine.sign(&attacker_seed).unwrap();
+    let victim_cs =
+        Countersignature::sign_with_keypair(victim_addr, &mut victim_real_rotated, &exp).unwrap();
+    let mut tab = GroupTab::new(g.clone());
+    tab.record(&genuine).unwrap();
+    assert_eq!(
+        tab.countersign_with_keys(&victim_cs, &true_keys),
+        Ok(Recorded::MoreSignatures(1))
+    );
+    assert!(
+        genuine
+            .add_signature_with_keys(victim_cs.signature, &true_keys)
+            .unwrap()
+    );
+    assert_eq!(genuine.verify_with_keys(&g, &true_keys), Ok(()));
+    assert_eq!(
+        genuine.verify(&g),
+        Err(TabError::RotatedKeyUnverified(victim_addr))
+    );
 }

@@ -171,6 +171,9 @@ pub(super) struct ActiveSwarmDownload {
     pub(super) peer_missing_chunks: BTreeMap<SocketAddr, BTreeSet<u32>>,
     /// Connected peers that have already received our latest `SwarmBitfield` advertisement.
     pub(super) bitfield_advertised_peers: BTreeSet<SocketAddr>,
+    /// Rotating round-robin cursor across `healthy_peers` so ALL connected peers learn our
+    /// chunks instead of resetting to index `0` and spamming peers `#1..#16` forever (`S4-08`).
+    pub(super) bitfield_broadcast_cursor: usize,
     /// Last timestamp we refreshed our `SwarmBitfield` advertisement across peers.
     pub(super) last_bitfield_broadcast_at: Instant,
     /// Number of newly verified chunks received since the last `SwarmBitfield` refresh.
@@ -203,14 +206,16 @@ impl ActiveSwarmDownload {
         target: PlatformTarget,
         assembler: SwarmChunkAssembler,
         local_address: &Address,
+        estimated_network_nodes: u64,
         now: Instant,
     ) -> Option<Self> {
         let artifact = manifest.artifacts.get(&target)?.clone();
         let release_digest = manifest.reproducible_build_hash();
-        let https_schedule = super::swarm_chunks::HttpsFallbackSchedule::for_node(
+        let https_schedule = super::swarm_chunks::HttpsFallbackSchedule::for_node_at_scale(
             local_address,
             manifest.build_number,
             &release_digest,
+            estimated_network_nodes,
         );
         let entropy = xcr_crypto::os_random_32();
         let selection_seed = xcr_crypto::domain_hash(
@@ -240,6 +245,7 @@ impl ActiveSwarmDownload {
             peer_bitfields: BTreeMap::new(),
             peer_missing_chunks: BTreeMap::new(),
             bitfield_advertised_peers: BTreeSet::new(),
+            bitfield_broadcast_cursor: 0,
             last_bitfield_broadcast_at: now,
             chunks_since_last_bitfield_broadcast: 0,
             selection_seed,
@@ -275,8 +281,18 @@ impl ActiveSwarmDownload {
     ) -> Option<Self> {
         let assembler =
             SwarmChunkAssembler::from_node_manifest(manifest, authority, target).ok()?;
-        Self::from_assembler(manifest, target, assembler, &Address([0u8; 32]), now)
+        Self::from_assembler(manifest, target, assembler, &Address([0u8; 32]), 0, now)
     }
+}
+
+/// Queued complete-seeder `SwarmBitfield` broadcast enqueued upon `finish_preflight_job` /
+/// binary staging so ALL connected peers learn that this node is now a 100% seeder (`S4-08`).
+pub(super) struct PendingSeederBitfield {
+    pub(super) build_number: u64,
+    pub(super) target: PlatformTarget,
+    pub(super) bitfield: SwarmBitfieldWire,
+    pub(super) advertised_peers: BTreeSet<SocketAddr>,
+    pub(super) cursor: usize,
 }
 
 /// File storing the epoch when a build's manifest was first observed on this node (`SC-MED-01`).
@@ -348,6 +364,15 @@ pub struct NodeSwarmUpdater {
     pub(super) active_download: Option<ActiveSwarmDownload>,
     /// In-flight background pre-flight (`--self-check` + `--constitution-report`) worker job.
     pub(super) pending_preflight: Option<PendingPreflight>,
+    /// Queued complete-seeder `SwarmBitfield` broadcasts waiting to reach ALL connected peers
+    /// via a rotating round-robin cursor after `finish_preflight_job` / staging (`S4-08`).
+    pub(super) pending_seeder_bitfields: Vec<PendingSeederBitfield>,
+    /// Estimated total live network nodes used to scale HTTPS Wave-0 seeder probability
+    /// (`P_wave0 = min(0.01, 64 / max(1, N_est))`, `S4-08`). `0` uses the conservative default.
+    pub(super) estimated_network_nodes: u64,
+    /// Verified on-chain finalized seal commitments (`checkpoint_digest -> (seal_id, seal_epoch)`)
+    /// authorizing pruned P2P `ReleaseAuthorityCheckpoint` ingestion (`S4-07`).
+    pub(super) trusted_checkpoint_digests: BTreeMap<Hash32, (Hash32, u64)>,
     /// Per-peer and global rate limiter for `serve_chunk` (`WAL Audit C-10`).
     pub(super) chunk_serve_limiter: Mutex<ChunkServeRateLimiter>,
     /// The program run for the HTTPS fallback: `curl` (a test puts a stand-in here).
@@ -456,6 +481,9 @@ impl NodeSwarmUpdater {
             rejected_builds: BTreeSet::new(),
             active_download: None,
             pending_preflight: None,
+            pending_seeder_bitfields: Vec::new(),
+            estimated_network_nodes: 0,
+            trusted_checkpoint_digests: BTreeMap::new(),
             chunk_serve_limiter: Mutex::new(ChunkServeRateLimiter::new()),
             curl_program: crate::https_fallback::default_curl_program(),
             https_pinned_ip_override: None,
@@ -485,6 +513,34 @@ impl NodeSwarmUpdater {
 
     pub const fn mode(&self) -> AutoUpdateMode {
         self.mode
+    }
+
+    /// Updates the estimated total live network node count used to scale HTTPS Wave-0 origin
+    /// seeder probability (`P_wave0 = min(0.01, TARGET_ORIGIN_SEEDERS / max(1, N_est))`, `S4-08`).
+    /// Immediately updates any active download's [`HttpsFallbackSchedule`].
+    pub fn set_estimated_network_nodes(&mut self, estimated_nodes: u64) {
+        self.estimated_network_nodes = estimated_nodes;
+        if let Some(dl) = self.active_download.as_mut() {
+            dl.https_schedule = super::swarm_chunks::HttpsFallbackSchedule::for_node_at_scale(
+                &self.local_address,
+                dl.build_number,
+                &dl.release_digest,
+                estimated_nodes,
+            );
+        }
+    }
+
+    /// Returns the currently configured estimated live network node count (`0` = default).
+    #[inline]
+    pub const fn estimated_network_nodes(&self) -> u64 {
+        self.estimated_network_nodes
+    }
+
+    /// Returns `true` when one or more completed seeder `SwarmBitfield` broadcasts are still
+    /// queued to reach connected peers (`S4-08`).
+    #[inline]
+    pub fn has_pending_seeder_bitfield_broadcast(&self) -> bool {
+        !self.pending_seeder_bitfields.is_empty()
     }
 
     /// The compute this node has seen, which decides whether an 85% signal is required.
@@ -853,17 +909,6 @@ impl NodeSwarmUpdater {
         if self.refuses_releases {
             return Err(REFUSING_RELEASES.to_owned());
         }
-        if manifest.has_keyholder_signatures()
-            && xcr_release::verify_release_authority_at_epoch(
-                active_epoch,
-                &manifest,
-                self.chain.head(),
-                ReleaseAuthorityPhase::Keyholders,
-                None,
-            )
-        {
-            self.note_custodian_activity(active_epoch);
-        }
         let build = manifest.build_number;
         let rolled_back = self.rolled_back_builds().contains(&build);
         if rolled_back {
@@ -872,15 +917,36 @@ impl NodeSwarmUpdater {
         let is_new = !self.manifests.contains_key(&build);
         if is_new {
             let dir = self.build_dir(build);
-            let _ = fs::create_dir_all(&dir);
-            let _ = crate::binary_swap::write_regular_file_atomically(
+            fs::create_dir_all(&dir)
+                .map_err(|err| format!("failed creating release dir for build {build}: {err}"))?;
+            crate::binary_swap::write_regular_file_atomically(
                 &dir.join("manifest.txt"),
                 manifest.to_manifest_text().as_bytes(),
-            );
-            let _ = crate::binary_swap::write_regular_file_atomically(
+            )
+            .map_err(|err| format!("failed persisting manifest for build {build}: {err}"))?;
+            crate::binary_swap::write_regular_file_atomically(
                 &dir.join(FIRST_SEEN_EPOCH_FILE),
                 active_epoch.to_string().as_bytes(),
-            );
+            )
+            .map_err(|err| {
+                format!("failed persisting first_seen_epoch for build {build}: {err}")
+            })?;
+        }
+        if manifest.has_keyholder_signatures()
+            && xcr_release::verify_release_authority_at_epoch(
+                active_epoch,
+                &manifest,
+                self.chain.head(),
+                ReleaseAuthorityPhase::Keyholders,
+                None,
+            )
+            && let Err(err) = self.note_custodian_activity(active_epoch)
+        {
+            return Err(format!(
+                "failed persisting custodian activity epoch for build {build}: {err}"
+            ));
+        }
+        if is_new {
             self.first_seen_epoch.insert(build, active_epoch);
             self.epochs_sealed_since_seen.insert(build, 0);
         }
@@ -911,6 +977,7 @@ impl NodeSwarmUpdater {
                 my_target,
                 assembler,
                 &self.local_address,
+                self.estimated_network_nodes,
                 Instant::now(),
             )
         {

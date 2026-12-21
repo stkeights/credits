@@ -39,7 +39,7 @@
 //!   are live peer wire protocols; pure flight-1 init ID and source-bucket logic live in
 //!   `xcr_wire_protocol::transport_frame`.
 //!
-//! The handshake (`xcr_crypto::aead`, version 2) has four flights. Between answering a
+//! The handshake (`xcr_crypto::hybrid_handshake`, version 3 / agile V4) has four flights. Between answering a
 //! stranger's flight 1 and receiving its flight 3 a responder has to remember a little: its own
 //! fresh keys and the secret both sides now share. [`InboundHandshakes`] is where that lives,
 //! and it is kept small on purpose, because anyone can send a flight 1, from any source
@@ -82,13 +82,29 @@ pub const MAX_INBOUND_HANDSHAKES: usize = 1_024;
 pub const MAX_INBOUND_HANDSHAKES_PER_IP: usize = 8;
 /// Most pending V4 inbound handshakes per non-loopback `/24` IPv4 or `/56` IPv6 subnet (`[S3-07]`).
 pub const MAX_INBOUND_HANDSHAKES_PER_SUBNET: usize = 16;
-/// How long an inbound handshake waits for its flight 3. An initiator gives up and starts
-/// again well before this.
+/// How long a fast Hybrid65/87 inbound handshake waits for its flight 3. An initiator gives up
+/// and starts again well before this.
 pub const INBOUND_HANDSHAKE_TTL: Duration = Duration::from_secs(3);
+/// Extended TTL (`15s`) for V4 inbound handshakes negotiating `SLH-DSA-256s` (`~30 KiB`
+/// signatures / multi-datagram WAN Flight 3, `S7`) so slow CPUs and WAN jitter never time out.
+pub const INBOUND_HANDSHAKE_TTL_SLH_DSA: Duration = Duration::from_secs(15);
 /// Maximum invalid full-size V4 Flight 3 (`NotForThisHandshake`) attempts tolerated per pending
 /// handshake entry before excess forged attempts are dropped immediately in `O(1)` without
 /// re-running X25519 + ML-KEM encapsulation (`RB2-H04`).
 pub const MAX_V4_INVALID_AUTH_ATTEMPTS: u8 = 4;
+
+/// Returns the suite-aware inbound handshake TTL (`15s` for `SLH-DSA-256s` V4 suites, `3s` for
+/// fast Hybrid ML-DSA-65/87 suites, `S7`).
+#[inline]
+#[must_use]
+pub const fn inbound_handshake_ttl_for_v4_suite(chosen_suite: u8) -> Duration {
+    match chosen_suite {
+        SUITE_V4_MLKEM768_SLHDSA256S | SUITE_V4_MLKEM1024_SLHDSA256S => {
+            INBOUND_HANDSHAKE_TTL_SLH_DSA
+        }
+        _ => INBOUND_HANDSHAKE_TTL,
+    }
+}
 
 /// Minimum valid `HandshakeAuthV4::ciphertext` byte length for each negotiated V4 suite.
 ///
@@ -206,6 +222,13 @@ struct PendingV4 {
     invalid_auth_attempts: u8,
 }
 
+impl PendingV4 {
+    #[inline]
+    const fn ttl(&self) -> Duration {
+        inbound_handshake_ttl_for_v4_suite(self.resp.chosen_suite)
+    }
+}
+
 /// The responder's half-finished handshakes (both V3 and agile V4), by the address that started
 /// them.
 pub struct InboundHandshakes {
@@ -262,12 +285,14 @@ impl InboundHandshakes {
             .is_some_and(|p| now.saturating_duration_since(p.started) < INBOUND_HANDSHAKE_TTL)
     }
 
-    /// `true` while `src` has a V4 agile handshake waiting for its flight 3 (`[E-04]`).
+    /// `true` while `src` has a V4 agile handshake waiting for its flight 3 (`[E-04]`, `S7`),
+    /// honoring [`INBOUND_HANDSHAKE_TTL_SLH_DSA`] (`15s`) for `SLH-DSA-256s` suites and
+    /// [`INBOUND_HANDSHAKE_TTL`] (`3s`) for fast Hybrid suites.
     pub fn contains_v4(&self, src: &SocketAddr, now: Instant) -> bool {
         let src = crate::transport::canonical_peer_addr(*src);
         self.pending_v4
             .get(&src)
-            .is_some_and(|p| now.saturating_duration_since(p.started) < INBOUND_HANDSHAKE_TTL)
+            .is_some_and(|p| now.saturating_duration_since(p.started) < p.ttl())
     }
 
     /// Drops the handshake `src` started (V3 and/or V4), if any.
@@ -283,12 +308,14 @@ impl InboundHandshakes {
         self.pending_v4.remove(&src);
     }
 
-    /// Drops every V3 and V4 handshake older than [`INBOUND_HANDSHAKE_TTL`].
+    /// Drops every V3 handshake older than [`INBOUND_HANDSHAKE_TTL`] and every V4 handshake older
+    /// than its suite-aware TTL ([`INBOUND_HANDSHAKE_TTL_SLH_DSA`] for `SLH-DSA-256s`, else
+    /// [`INBOUND_HANDSHAKE_TTL`], `S7`).
     pub fn expire(&mut self, now: Instant) {
         self.pending
             .retain(|_, p| now.saturating_duration_since(p.started) < INBOUND_HANDSHAKE_TTL);
         self.pending_v4
-            .retain(|_, p| now.saturating_duration_since(p.started) < INBOUND_HANDSHAKE_TTL);
+            .retain(|_, p| now.saturating_duration_since(p.started) < p.ttl());
     }
 
     /// Flight 1 from `src`: returns the flight 2 to send back, or `None` to stay silent
@@ -359,7 +386,9 @@ impl InboundHandshakes {
     }
 
     /// Makes room for one more entry from `src`: the oldest from its IPv4 `/32` or IPv6 `/64`
-    /// prefix if that prefix is at its limit (`NODE-15`), otherwise the oldest of all if full.
+    /// prefix if that prefix is at its limit (`NODE-15`), then the oldest from its non-loopback
+    /// `/24` IPv4 or `/56` IPv6 subnet if that subnet is at its limit (`LO-08`, matching V4),
+    /// otherwise the oldest of all if full.
     fn make_room(&mut self, src: SocketAddr) {
         let bucket_key = handshake_source_bucket(src);
         let from_bucket = self
@@ -367,6 +396,15 @@ impl InboundHandshakes {
             .keys()
             .filter(|a| handshake_source_bucket(**a) == bucket_key)
             .count();
+        let sb = subnet_bucket(&src.ip());
+        let from_subnet = if sb == SubnetBucket::Loopback {
+            0
+        } else {
+            self.pending
+                .keys()
+                .filter(|a| subnet_bucket(&a.ip()) == sb)
+                .count()
+        };
         let oldest = |keep: &dyn Fn(&SocketAddr) -> bool| {
             self.pending
                 .iter()
@@ -376,6 +414,8 @@ impl InboundHandshakes {
         };
         let evict = if from_bucket >= MAX_INBOUND_HANDSHAKES_PER_IP {
             oldest(&|a| handshake_source_bucket(*a) == bucket_key)
+        } else if sb != SubnetBucket::Loopback && from_subnet >= MAX_INBOUND_HANDSHAKES_PER_SUBNET {
+            oldest(&|a| subnet_bucket(&a.ip()) == sb)
         } else if self.pending.len() >= MAX_INBOUND_HANDSHAKES {
             oldest(&|_| true)
         } else {
@@ -676,17 +716,20 @@ mod tests {
         assert!(!inbound.contains(&addr(7, 100), now));
         assert!(inbound.contains(&addr(7, 119), now));
 
-        // At most `MAX_INBOUND_HANDSHAKES` in all, however many addresses ask.
+        // At most `MAX_INBOUND_HANDSHAKES` in all across distinct `/24` subnets (`LO-08`).
         let mut inbound = InboundHandshakes::new(net());
         for i in 0..(MAX_INBOUND_HANDSHAKES as u32 + 200) {
             let at = t0 + Duration::from_micros(u64::from(i));
-            inbound.on_init(&bob, addr(1_000 + i, 9), &init, &[i as u8; 32], at);
+            inbound.on_init(&bob, addr((1 + i) << 8 | 1, 9), &init, &[i as u8; 32], at);
             assert!(inbound.len() <= MAX_INBOUND_HANDSHAKES);
         }
         assert_eq!(inbound.len(), MAX_INBOUND_HANDSHAKES);
         let now = t0 + Duration::from_millis(2);
-        assert!(!inbound.contains(&addr(1_000, 9), now));
-        assert!(inbound.contains(&addr(1_000 + MAX_INBOUND_HANDSHAKES as u32 + 199, 9), now));
+        assert!(!inbound.contains(&addr((1 << 8) | 1, 9), now));
+        assert!(inbound.contains(
+            &addr(((1 + MAX_INBOUND_HANDSHAKES as u32 + 199) << 8) | 1, 9),
+            now
+        ));
 
         // Entries expire: a flight 3 that comes too late finds nothing, and the next flight 1
         // clears out everything that is too old.
@@ -1351,6 +1394,156 @@ mod tests {
             "full-size forged flood must cap ML-KEM re-encapsulations at < MAX_V4_INVALID_AUTH_ATTEMPTS ({}), got {}",
             MAX_V4_INVALID_AUTH_ATTEMPTS,
             inbound.v4_reencap_count()
+        );
+    }
+
+    #[test]
+    fn suite_aware_v4_handshake_ttl_allows_6s_slh_dsa_256s_while_expiring_hybrid65_s7() {
+        use xcr_crypto::{AgilePeerIdentity, InitiatorHandshakeV4, KemSuiteId, SignatureScheme};
+
+        let net_id = net();
+        let t0 = Instant::now();
+        let t_6s = t0 + Duration::from_secs(6);
+        let t_15s = t0 + INBOUND_HANDSHAKE_TTL_SLH_DSA;
+
+        // 1. SLH-DSA-256s initiator + responder (ML-KEM-1024 + SLH-DSA-256s).
+        let alice_slh = AgilePeerIdentity::from_slh_dsa_256s_seed([0xe1; 32]);
+        let bob_slh = AgilePeerIdentity::from_slh_dsa_256s_seed([0xe2; 32]);
+        let slh_addr = addr(30, 9501);
+
+        // 2. Hybrid65 initiator + responder (ML-KEM-768 + Hybrid65).
+        let alice_hyb = AgilePeerIdentity::from_seed_with_scheme(
+            [0xe3; 32],
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+        )
+        .unwrap();
+        let bob_hyb = AgilePeerIdentity::from_seed_with_scheme(
+            [0xe4; 32],
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+        )
+        .unwrap();
+        let hyb_addr = addr(31, 9501);
+
+        let mut inbound_slh = InboundHandshakes::new(net_id);
+        let mut inbound_hyb = InboundHandshakes::new(net_id);
+
+        let (mut slh_state, slh_init) = InitiatorHandshakeV4::start_with_entropy(
+            &alice_slh,
+            &net_id,
+            KemSuiteId::X25519MlKem1024Shake256,
+            DEFAULT_V4_SUPPORTED_SUITES,
+            &[0x71; 32],
+        )
+        .unwrap();
+        let slh_resp = inbound_slh
+            .on_init_v4(&bob_slh, slh_addr, &slh_init, &[0x72; 32], t0)
+            .unwrap();
+        assert_eq!(slh_resp.chosen_suite, SUITE_V4_MLKEM1024_SLHDSA256S);
+        let slh_flight3 = slh_state.answer(&alice_slh, &slh_resp).unwrap();
+
+        let (mut hyb_state, hyb_init) = InitiatorHandshakeV4::start_with_entropy(
+            &alice_hyb,
+            &net_id,
+            KemSuiteId::X25519MlKem768,
+            DEFAULT_V4_SUPPORTED_SUITES,
+            &[0x73; 32],
+        )
+        .unwrap();
+        let hyb_resp = inbound_hyb
+            .on_init_v4(&bob_hyb, hyb_addr, &hyb_init, &[0x74; 32], t0)
+            .unwrap();
+        assert_eq!(hyb_resp.chosen_suite, SUITE_V4_MLKEM768_HYBRID65);
+        let hyb_flight3 = hyb_state.answer(&alice_hyb, &hyb_resp).unwrap();
+
+        // At t0 + 6s: Hybrid65 (3s TTL) MUST have expired, while SLH-DSA-256s (15s TTL) MUST survive!
+        inbound_hyb.expire(t_6s);
+        assert!(
+            !inbound_hyb.contains_v4(&hyb_addr, t_6s),
+            "Hybrid65 V4 handshake must expire after 3s TTL"
+        );
+        assert!(
+            inbound_hyb
+                .on_auth_v4(&bob_hyb, hyb_addr, &hyb_flight3, t_6s)
+                .is_none(),
+            "expired 6s Hybrid65 Flight 3 must be rejected"
+        );
+
+        inbound_slh.expire(t_6s);
+        assert!(
+            inbound_slh.contains_v4(&slh_addr, t_6s),
+            "SLH-DSA-256s V4 handshake must stay alive at 6s (< 15s TTL)"
+        );
+        let (mut bob_cipher, slh_flight4, seen_alice) = inbound_slh
+            .on_auth_v4(&bob_slh, slh_addr, &slh_flight3, t_6s)
+            .expect("6-second SLH-DSA-256s Flight 3 must succeed under 15s TTL");
+        assert_eq!(seen_alice.address(), alice_slh.address());
+        let (mut alice_cipher, seen_bob) = slh_state.finish(&alice_slh, &slh_flight4).unwrap();
+        assert_eq!(seen_bob.address(), bob_slh.address());
+        assert_eq!(
+            bob_cipher.open(&alice_cipher.seal(b"slh-6s-ok")).unwrap(),
+            b"slh-6s-ok"
+        );
+
+        // SLH-DSA-256s entry MUST still expire cleanly once 15s elapse.
+        let (_, slh_init2) = InitiatorHandshakeV4::start_with_entropy(
+            &alice_slh,
+            &net_id,
+            KemSuiteId::X25519MlKem768,
+            DEFAULT_V4_SUPPORTED_SUITES,
+            &[0x75; 32],
+        )
+        .unwrap();
+        let slh_resp2 = inbound_slh
+            .on_init_v4(&bob_slh, slh_addr, &slh_init2, &[0x76; 32], t0)
+            .unwrap();
+        assert_eq!(slh_resp2.chosen_suite, SUITE_V4_MLKEM768_SLHDSA256S);
+        assert!(inbound_slh.contains_v4(&slh_addr, t0 + Duration::from_secs(14)));
+        assert!(!inbound_slh.contains_v4(&slh_addr, t_15s));
+        inbound_slh.expire(t_15s);
+        assert_eq!(inbound_slh.len_v4(), 0);
+    }
+
+    #[test]
+    fn v3_inbound_handshakes_enforce_per_subnet_cap_without_evicting_other_subnets_lo_08() {
+        let bob = PeerIdentity::from_seed([0xb1; 32]);
+        let honest = PeerIdentity::from_seed([0xa2; 32]);
+        let mut inbound = InboundHandshakes::new(net());
+        let t0 = Instant::now();
+
+        // Admit an honest peer from `198.51.200.1/24`.
+        let honest_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 200, 1)), 9501);
+        let (_, honest_init) = InitiatorHandshake::start(&honest, &net(), &[0x11; 32]);
+        assert!(
+            inbound
+                .on_init(&bob, honest_addr, &honest_init, &[0x12; 32], t0)
+                .is_some()
+        );
+
+        // Flood from distinct IPs inside a single attacking `/24` (`198.51.100.1..=40`).
+        for i in 1..=(MAX_INBOUND_HANDSHAKES_PER_SUBNET as u8 + 12) {
+            let attacker = PeerIdentity::from_seed([i; 32]);
+            let attacker_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, i)), 9501);
+            let (_, init) = InitiatorHandshake::start(&attacker, &net(), &[i; 32]);
+            let ts = t0 + Duration::from_millis(u64::from(i));
+            assert!(
+                inbound
+                    .on_init(&bob, attacker_addr, &init, &[i.wrapping_add(1); 32], ts)
+                    .is_some()
+            );
+        }
+
+        let in_attacker_subnet = inbound
+            .pending
+            .keys()
+            .filter(|a| subnet_bucket(&a.ip()) == SubnetBucket::V4Slash24([198, 51, 100]))
+            .count();
+        assert_eq!(
+            in_attacker_subnet, MAX_INBOUND_HANDSHAKES_PER_SUBNET,
+            "V3 InboundHandshakes::make_room must cap single-/24 entries at MAX_INBOUND_HANDSHAKES_PER_SUBNET"
+        );
+        assert!(
+            inbound.contains(&honest_addr, t0 + Duration::from_millis(100)),
+            "honest peer in distinct subnet must survive single-subnet V3 handshake flood"
         );
     }
 }

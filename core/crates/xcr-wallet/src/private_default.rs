@@ -379,7 +379,7 @@ fn pay_public_account_direct(
             ..
         } = &free_resp
         {
-            crate::recipient_shield::remember_paid(seed, shield_to);
+            crate::recipient_shield::remember_paid(seed, shield_to)?;
             if record_history {
                 EncryptedActivityLog::append_and_persist(
                     &cli_sidecar_path(wallet_path, "history"),
@@ -464,7 +464,7 @@ fn pay_public_account_direct(
         ..
     } = &lane_resp
     {
-        crate::recipient_shield::remember_paid(seed, shield_to);
+        crate::recipient_shield::remember_paid(seed, shield_to)?;
         if record_history {
             EncryptedActivityLog::append_and_persist(
                 &cli_sidecar_path(wallet_path, "history"),
@@ -597,7 +597,7 @@ pub fn cli_pay(
         ..
     } = &answer
     {
-        crate::recipient_shield::remember_paid(seed.as_bytes(), &shield_to);
+        crate::recipient_shield::remember_paid(seed.as_bytes(), &shield_to)?;
         if !role.is_decoy() {
             EncryptedActivityLog::append_and_persist(
                 &cli_sidecar_path(wallet_path, "history"),

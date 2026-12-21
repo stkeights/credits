@@ -396,6 +396,11 @@ impl HttpsFetch {
             Err(TryRecvError::Disconnected) => Some(Err("the download thread stopped".to_owned())),
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn from_receiver_for_test(result: Receiver<Result<Vec<u8>, String>>) -> Self {
+        Self { result }
+    }
 }
 
 /// Hardened curl flags: `-q` MUST be first so `~/.curlrc` cannot override security flags;

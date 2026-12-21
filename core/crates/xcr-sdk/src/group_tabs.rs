@@ -117,24 +117,22 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use xcr_crypto::{HYBRID_SIGNATURE_WITH_KEY_BYTES, PublicKey, SignatureScheme, domain_hash};
+use xcr_crypto::{MAX_AGILE_SIG_BYTES, PublicKey, SignatureScheme, domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 use crate::bundle_plans::MAX_BUNDLE_STEPS;
-use crate::bundles::{
-    BundleOp, SignedBundle, bundle_digest, decode_bundle_ops, encode_bundle_ops, sign_bundle,
-};
+use crate::bundles::{BundleOp, SignedBundle, bundle_digest, decode_bundle_ops, encode_bundle_ops};
 use crate::multipart_qr::{
     PART_PREFIX, PartCollector, PartProgress, b64url_decode, b64url_encode, split_into_parts,
 };
 use crate::wallet_keys::{account_keypair, sign_self_contained, verify_address_sig};
 
 /// Prefix of a group invitation code.
-pub const GROUP_INVITE_PREFIX: &str = "xcrgroup1_";
+pub const GROUP_INVITE_PREFIX: &str = xcr_crypto::GROUP_INVITE_PREFIX;
 /// Prefix of an expense entry with its signatures so far.
-pub const GROUP_EXPENSE_PREFIX: &str = "xcrgroupiou1_";
+pub const GROUP_EXPENSE_PREFIX: &str = xcr_crypto::GROUP_EXPENSE_PREFIX;
 /// Prefix of one member's countersignature on an entry.
-pub const GROUP_SIGNATURE_PREFIX: &str = "xcrgroupsig1_";
+pub const GROUP_SIGNATURE_PREFIX: &str = xcr_crypto::GROUP_SIGNATURE_PREFIX;
 
 /// Most members one group holds.
 pub const MAX_GROUP_MEMBERS: usize = 32;
@@ -204,6 +202,9 @@ pub enum TabError {
     WrongSigner(Address),
     /// A signature that doesn't verify for its signer.
     BadSignature(Address),
+    /// A rotated-account signature whose active public key was not verified against an
+    /// authenticated key record (offline self-asserted `(account, pubkey)` pairs fail closed).
+    RotatedKeyUnverified(Address),
     /// Two signatures from the same signer.
     DuplicateSignature(Address),
     /// The payer or a debtor hasn't signed yet.
@@ -267,6 +268,10 @@ impl fmt::Display for TabError {
             ),
             Self::WrongSigner(a) => write!(f, "{a} signed but isn't part of this entry"),
             Self::BadSignature(a) => write!(f, "The signature from {a} doesn't match the entry"),
+            Self::RotatedKeyUnverified(a) => write!(
+                f,
+                "The rotated-key signature from {a} cannot be verified offline; verify its active key on chain"
+            ),
             Self::DuplicateSignature(a) => write!(f, "{a} signed twice"),
             Self::MissingSignature(a) => write!(f, "{a} hasn't signed yet"),
             Self::NotAParty => write!(f, "This wallet neither paid nor owes for this entry"),

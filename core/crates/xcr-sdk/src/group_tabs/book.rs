@@ -78,13 +78,22 @@ impl GroupTab {
         self.entries.iter().filter(|e| !e.is_complete()).collect()
     }
 
-    /// Records an entry, or the signatures a known entry has gained. The entry is checked
-    /// against the roster and its signatures verified first; it need not be complete.
-    pub fn record(&mut self, entry: &SignedExpense) -> Result<Recorded, TabError> {
-        entry.verify_partial(&self.group)?;
+    fn record_inner(
+        &mut self,
+        entry: &SignedExpense,
+        active_keys: Option<&BTreeMap<Address, PublicKey>>,
+    ) -> Result<Recorded, TabError> {
+        match active_keys {
+            Some(keys) => entry.verify_partial_with_keys(&self.group, keys)?,
+            None => entry.verify_partial(&self.group)?,
+        }
         let id = entry.id();
         if let Some(known) = self.entries.iter_mut().find(|e| e.id() == id) {
-            return Ok(match known.merge(entry)? {
+            let added = match active_keys {
+                Some(keys) => known.merge_with_keys(entry, keys)?,
+                None => known.merge(entry)?,
+            };
+            return Ok(match added {
                 0 => Recorded::Unchanged,
                 n => Recorded::MoreSignatures(n),
             });
@@ -111,8 +120,27 @@ impl GroupTab {
         Ok(Recorded::New)
     }
 
-    /// Adds a member's countersignature to the entry it names.
-    pub fn countersign(&mut self, c: &Countersignature) -> Result<Recorded, TabError> {
+    /// Records an unrotated entry, or the signatures a known entry has gained. Fails closed on
+    /// rotated-account signatures; use [`Self::record_with_keys`] with authenticated active keys.
+    pub fn record(&mut self, entry: &SignedExpense) -> Result<Recorded, TabError> {
+        self.record_inner(entry, None)
+    }
+
+    /// Records an entry (or merges new signatures), verifying any rotated-account signatures
+    /// against `active_keys`.
+    pub fn record_with_keys(
+        &mut self,
+        entry: &SignedExpense,
+        active_keys: &BTreeMap<Address, PublicKey>,
+    ) -> Result<Recorded, TabError> {
+        self.record_inner(entry, Some(active_keys))
+    }
+
+    fn countersign_inner(
+        &mut self,
+        c: &Countersignature,
+        active_keys: Option<&BTreeMap<Address, PublicKey>>,
+    ) -> Result<Recorded, TabError> {
         if c.group_id != self.group.id {
             return Err(TabError::WrongGroup);
         }
@@ -121,11 +149,31 @@ impl GroupTab {
             .iter_mut()
             .find(|e| e.id() == c.entry_id)
             .ok_or(TabError::UnknownEntry)?;
-        Ok(if known.add_signature(c.signature.clone())? {
+        let added = match active_keys {
+            Some(keys) => known.add_signature_with_keys(c.signature.clone(), keys)?,
+            None => known.add_signature(c.signature.clone())?,
+        };
+        Ok(if added {
             Recorded::MoreSignatures(1)
         } else {
             Recorded::Unchanged
         })
+    }
+
+    /// Adds an unrotated member's countersignature to the entry it names. Fails closed on
+    /// rotated-account signatures; use [`Self::countersign_with_keys`].
+    pub fn countersign(&mut self, c: &Countersignature) -> Result<Recorded, TabError> {
+        self.countersign_inner(c, None)
+    }
+
+    /// Adds a member's countersignature to the entry it names, verifying any rotated-account
+    /// signature against `active_keys`.
+    pub fn countersign_with_keys(
+        &mut self,
+        c: &Countersignature,
+        active_keys: &BTreeMap<Address, PublicKey>,
+    ) -> Result<Recorded, TabError> {
+        self.countersign_inner(c, Some(active_keys))
     }
 
     /// Forgets an entry that never gathered all its signatures. A fully signed entry is an
@@ -152,10 +200,35 @@ impl GroupTab {
     }
 
     /// The ledger of this group's fully signed entries.
+    ///
+    /// Every entry stored inside `self.entries` has already passed admission verification
+    /// (`record_with_keys` / `countersign_with_keys`) or been authenticated by this wallet's
+    /// AEAD-sealed [`GroupTabBook`]. Use [`Self::ledger_with_keys`] to re-verify rotated
+    /// signatures against a fresh on-chain `active_keys` map.
     pub fn ledger(&self) -> Result<TabLedger, TabError> {
-        TabLedger::fold(
+        let mut ledger = TabLedger::new(self.group.clone());
+        for e in self.entries.iter().filter(|e| e.is_complete()) {
+            let admitted_keys: BTreeMap<Address, PublicKey> = e
+                .signatures
+                .iter()
+                .filter(|s| s.account.is_some())
+                .map(|s| (s.signer(), s.pubkey))
+                .collect();
+            ledger.apply_with_keys(e, &admitted_keys)?;
+        }
+        Ok(ledger)
+    }
+
+    /// The ledger of this group's fully signed entries, re-verifying every rotated-account
+    /// signature strictly against `active_keys`.
+    pub fn ledger_with_keys(
+        &self,
+        active_keys: &BTreeMap<Address, PublicKey>,
+    ) -> Result<TabLedger, TabError> {
+        TabLedger::fold_with_keys(
             self.group.clone(),
             self.entries.iter().filter(|e| e.is_complete()),
+            active_keys,
         )
     }
 }

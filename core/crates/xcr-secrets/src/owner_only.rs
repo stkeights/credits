@@ -1361,7 +1361,7 @@ mod tests {
     }
 
     /// `unsafe` is denied in this crate and allowed only on the Windows module: nothing else may
-    /// use it, and only its declaration says so. (The volatile wipe is `xcr-os-rng`'s.)
+    /// use it, and only its declaration says so. (The volatile wipe is `xcr-csprng`'s.)
     #[test]
     fn unsafe_code_stays_in_the_windows_module() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

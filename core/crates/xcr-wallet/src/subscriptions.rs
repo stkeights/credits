@@ -38,6 +38,7 @@
 use crate::wallet_file::WalletFile;
 use std::io;
 use std::net::SocketAddr;
+use std::path::Path;
 
 use crate::helpers::{active_account_for_seed, build_weight_fee_request, decode_hex32_cli};
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
@@ -50,7 +51,10 @@ use xcr_sdk::recurring_mandates::{
 };
 use xcr_sdk::{SubscriptionBook, SubscriptionMandate};
 
-use crate::transfers::{cli_resolve_account_address, cli_send_compact_fast_payment_with_memo};
+use crate::transfers::{
+    cli_resolve_account_address, cli_resolve_account_address_for_seed,
+    cli_send_compact_fast_payment_with_memo,
+};
 use crate::wallet_file::{
     cli_sidecar_path_for_role, load_wallet_seed_with_role_zeroizing, load_wallet_seed_zeroizing,
 };
@@ -74,6 +78,8 @@ fn parse_mandate_id_hex(mandate_id_hex: &str) -> io::Result<Hash32> {
 }
 
 fn resolve_mandate_account_address(
+    seed: Option<&[u8; 32]>,
+    handle_pins_anchor: Option<&Path>,
     address_or_handle: &str,
     node_addr: SocketAddr,
 ) -> io::Result<Address> {
@@ -90,7 +96,12 @@ fn resolve_mandate_account_address(
             "recurring mandates require a public Account address (address:...) or @handle.xcr, not a private stealth address",
         ));
     }
-    cli_resolve_account_address(trimmed, node_addr)
+    match seed {
+        Some(seed_bytes) => {
+            cli_resolve_account_address_for_seed(seed_bytes, handle_pins_anchor, trimmed, node_addr)
+        }
+        None => cli_resolve_account_address(trimmed, node_addr),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -250,6 +261,10 @@ fn build_undo_or_cancel_recurring_mandate_request(
 /// Opens a bounded on-chain `RecurringMandate` (`IFR-18`), locking the refundable `0.10 XCR`
 /// storage bond and authorizing `payee_str` (`address:...`, raw 64-hex, or `@handle.xcr`) to pull
 /// up to `max_amount_per_period` once every `period_secs` until `expires_unix`.
+///
+/// Routes `@handle.xcr` TOFU pinning through [`crate::handles::handle_pins_anchor_for_role`] so
+/// `SlotRole::Decoy` unlocks never touch the primary wallet's or ambient `default.wallet`'s
+/// `.handlepins` sidecar (`LO-10`).
 #[allow(clippy::too_many_arguments)]
 pub fn cli_create_recurring_mandate(
     wallet_path: &WalletFile,
@@ -261,9 +276,11 @@ pub fn cli_create_recurring_mandate(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed_zeroizing(wallet_path)?;
-    cli_create_recurring_mandate_with_seed(
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let pin_anchor = crate::handles::handle_pins_anchor_for_role(wallet_path.path(), role);
+    cli_create_recurring_mandate_with_seed_and_pins(
         seed.as_bytes(),
+        Some(pin_anchor.as_path()),
         payee_str,
         max_amount_per_period,
         period_secs,
@@ -274,7 +291,8 @@ pub fn cli_create_recurring_mandate(
     )
 }
 
-/// Seed-direct variant of [`cli_create_recurring_mandate`].
+/// Seed-direct variant of [`cli_create_recurring_mandate`] using in-memory seed-bound handle TOFU
+/// pinning (never touching ambient `default.wallet.handlepins`).
 #[allow(clippy::too_many_arguments)]
 pub fn cli_create_recurring_mandate_with_seed(
     seed: &[u8; 32],
@@ -286,7 +304,36 @@ pub fn cli_create_recurring_mandate_with_seed(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let payee = resolve_mandate_account_address(payee_str, node_addr)?;
+    cli_create_recurring_mandate_with_seed_and_pins(
+        seed,
+        None,
+        payee_str,
+        max_amount_per_period,
+        period_secs,
+        expires_unix,
+        undo_window_secs,
+        salt,
+        node_addr,
+    )
+}
+
+/// Seed-direct variant of [`cli_create_recurring_mandate`] with an explicit `handle_pins_anchor`
+/// (`Some(anchor)` persists handle TOFU pins at `<anchor>.handlepins`; `None` pins strictly in
+/// memory for `seed`, `LO-10`).
+#[allow(clippy::too_many_arguments)]
+pub fn cli_create_recurring_mandate_with_seed_and_pins(
+    seed: &[u8; 32],
+    handle_pins_anchor: Option<&Path>,
+    payee_str: &str,
+    max_amount_per_period: Amount,
+    period_secs: u64,
+    expires_unix: u64,
+    undo_window_secs: u64,
+    salt: [u8; 16],
+    node_addr: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let payee =
+        resolve_mandate_account_address(Some(seed), handle_pins_anchor, payee_str, node_addr)?;
     if let Some(min_window) =
         crate::recipient_shield::shield_requirement(seed, &payee, max_amount_per_period)?
         && undo_window_secs < min_window
@@ -410,7 +457,7 @@ pub fn cli_list_recurring_mandates(
     address_or_handle: &str,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let address = resolve_mandate_account_address(address_or_handle, node_addr)?;
+    let address = resolve_mandate_account_address(None, None, address_or_handle, node_addr)?;
     rpc_call(
         node_addr,
         &NodeRpcRequest::GetRecurringMandates { address },
@@ -743,8 +790,13 @@ mod tests {
         );
 
         let private_uri = stealth_keypair(&[0x53; 32]).meta_address().to_uri();
-        let err = resolve_mandate_account_address(&private_uri, "127.0.0.1:9".parse().unwrap())
-            .unwrap_err();
+        let err = resolve_mandate_account_address(
+            None,
+            None,
+            &private_uri,
+            "127.0.0.1:9".parse().unwrap(),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
@@ -916,6 +968,122 @@ mod tests {
         assert_eq!(cancel_flags, vec![false, true]);
         assert_eq!(listed_addr, payer_addr);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lo10_decoy_recurring_mandate_isolates_handle_pins_from_primary_wallet() {
+        use std::thread;
+        use std::time::Duration;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_lo10_decoy_mandate_{}_{}",
+            std::process::id(),
+            xcr_sdk::hex_encode(&xcr_crypto::os_random_16()[..6])
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wallet_path = dir.join("duress.wallet");
+        let real_seed = [0x41; 32];
+        let real_wf = WalletFile::with_passphrase(
+            &wallet_path,
+            xcr_secrets::ZeroizingPassphrase::new("real-pass-1234".to_owned()),
+        );
+        crate::save_wallet_seed(&real_wf, &real_seed).unwrap();
+        let _decoy_seed = crate::duress_pin::set_duress_pin(
+            &wallet_path,
+            "real-pass-1234",
+            "decoy-pass-1234",
+            None,
+        )
+        .unwrap();
+        let decoy_wf = WalletFile::with_passphrase(
+            &wallet_path,
+            xcr_secrets::ZeroizingPassphrase::new("decoy-pass-1234".to_owned()),
+        );
+
+        let payee_seed = [0x43; 32];
+        let payee_net =
+            xcr_sdk::wallet_keys::network_seed_zeroizing(&payee_seed, crate::cli_network());
+        let payee_addr = xcr_sdk::account_keypair(payee_net.as_bytes()).address();
+        let payee_stealth = xcr_sdk::stealth_keypair(payee_net.as_bytes())
+            .meta_address()
+            .to_uri();
+
+        let mut node = DatagramEndpoint::bind_loopback(0xb712, Duration::from_secs(10)).unwrap();
+        let node_addr = node.local_addr();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (src, pkt) = node.recv_packet().unwrap();
+                let req = NodeRpcRequest::decode(&pkt.frame.payload).unwrap();
+                let resp = match req {
+                    NodeRpcRequest::ResolveHandle { name } => NodeRpcResponse::HandleResolution {
+                        found: true,
+                        normalized_name: xcr_sdk::normalize_xcr_handle(&name).unwrap_or_default(),
+                        owner: payee_addr,
+                        stealth_uri: payee_stealth.clone(),
+                        owner_since_epoch: 10,
+                    },
+                    NodeRpcRequest::CreateRecurringMandate { mandate_id, .. } => {
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: mandate_id,
+                            amount: Amount::ZERO,
+                            new_state_root: Hash32::ZERO,
+                            message: "ok".into(),
+                        }
+                    }
+                    other => panic!("unexpected rpc {other:?}"),
+                };
+                node.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode())
+                    .unwrap();
+            }
+        });
+
+        let resp = cli_create_recurring_mandate(
+            &decoy_wf,
+            "@lo10shop.xcr",
+            Amount::from_credits(5).unwrap(),
+            86_400,
+            1_950_000_000,
+            DEFAULT_MANDATE_UNDO_WINDOW_SECS,
+            [0x55; 16],
+            node_addr,
+        )
+        .unwrap();
+        assert!(matches!(
+            resp,
+            NodeRpcResponse::ContractReceipt { accepted: true, .. }
+        ));
+        server.join().unwrap();
+
+        let primary_pins = crate::handles::handle_pins_path(&wallet_path);
+        let decoy_anchor = crate::handles::decoy_handle_pins_anchor(&wallet_path);
+        let decoy_pins = crate::handles::handle_pins_path(&decoy_anchor);
+        assert!(
+            !primary_pins.exists(),
+            "LO-10: decoy recurring mandate MUST NOT create primary wallet .handlepins"
+        );
+        assert!(
+            !decoy_anchor.starts_with(&dir),
+            "RB2-H5: decoy handlepins anchor MUST reside in temp_dir(), never inside wallet_dir"
+        );
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !fname.contains(".decoy"),
+                "RB2-H5: forensic `.decoy.*` file `{fname}` must NEVER appear in wallet_dir"
+            );
+        }
+        assert!(
+            decoy_pins.exists()
+                || Path::new(&format!("{}.seg.000000", decoy_pins.display())).exists(),
+            "LO-10: decoy recurring mandate must write handle pins under decoy anchor"
+        );
+
+        if let Some(decoy_dir) = decoy_anchor.parent() {
+            let _ = std::fs::remove_dir_all(decoy_dir);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

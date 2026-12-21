@@ -40,10 +40,10 @@
 //!   `xcr_state_transition::tx_driver` semantics (via `crate::contracts::execute_from_state_transition`)
 //!   + `xcr_state::wal_engine::WalEngine` (`PersistentLedger::append_batch`).
 //!
-//! The operations themselves are sealed rules in `xcr-request-handlers` (`orders`, `token_payments`,
-//! `handles`, `lanes`, `bundles`, `deeds`, `endorsements`). Advisory polls and deposit filters
-//! are [`crate::polls`]. Freeing the handles of abandoned wallets at a seal stays here
-//! ([`release_abandoned_handles_at_epoch`]).
+//! The operations themselves are sealed rules in `xcr-state-transition` (`orders`,
+//! `token_payments`, `handles`, `lanes`, `bundles`, `deeds`, `endorsements`). Advisory polls and
+//! deposit filters are [`crate::polls`]. Freeing the handles of abandoned wallets at a seal stays
+//! here ([`release_abandoned_handles_at_epoch`]).
 
 use std::io;
 use xcr_primitives::ChainDomain;
@@ -69,7 +69,7 @@ pub use xcr_state_transition::orders::{
 
 pub use xcr_state_transition::handle_sweep::HANDLE_SWEEP_EVERY_EPOCHS;
 
-/// Frees the handles of abandoned wallets ([`PersistentLedger::abandoned_handles`]) at the seal
+/// Frees the handles of abandoned wallets (`LedgerState::abandoned_handles`) at the seal
 /// that moves the network to `next_epoch`, at the seal's own time. Called by every node applying
 /// the seal, so all free the same handles; it does nothing before the rule table turns handle
 /// expiry on. Returns the names freed.
@@ -79,6 +79,20 @@ pub fn release_abandoned_handles_at_epoch(
     next_epoch: u64,
     seal_time_unix: u64,
 ) -> io::Result<Vec<String>> {
+    // `CR-17`: Promote cold-evicted handle owners BEFORE scanning `abandoned_handles_with_dust`
+    // so a cold-evicted active account is NEVER mistaken for absent/abandoned and stripped!
+    if ledger.has_cold_evicted_accounts()
+        && rules.handle_expiry.is_on()
+        && next_epoch.is_multiple_of(HANDLE_SWEEP_EVERY_EPOCHS)
+    {
+        let cold_owners: Vec<xcr_primitives::Address> = ledger
+            .handles
+            .values()
+            .map(|h| h.owner)
+            .filter(|owner| !ledger.accounts.contains_key(owner))
+            .collect();
+        ledger.promote_cold_accounts(&cold_owners)?;
+    }
     let sweep = xcr_state_transition::handle_sweep::build_abandoned_handle_release_records(
         rules,
         ledger,
@@ -100,36 +114,22 @@ use xcr_primitives::{Address, MIN_BASE_FEE_BITS};
 
 /// [`execute_exchange_rpc_at`] under the local devnet's genesis rules, for tests.
 #[cfg(test)]
-#[allow(deprecated)]
 pub fn execute_exchange_rpc(
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
     unsettled_fee_bits: &mut i128,
 ) -> io::Result<(NodeRpcResponse, bool)> {
-    execute_exchange_rpc_with_rules(
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    execute_exchange_rpc_at(
         &crate::test_chain(),
         req,
         ledger,
         unsettled_fee_bits,
         &crate::test_genesis_rules(),
+        now_unix,
     )
-}
-
-#[deprecated(
-    since = "0.5.8",
-    note = "reads wall-clock SystemTime::now(); pass deterministic seal time via execute_exchange_rpc_at(..., now_unix) instead (BI-M05)"
-)]
-pub fn execute_exchange_rpc_with_rules(
-    chain: &ChainDomain,
-    req: &NodeRpcRequest,
-    ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i128,
-    rules: &ProtocolRules,
-) -> io::Result<(NodeRpcResponse, bool)> {
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    execute_exchange_rpc_at(chain, req, ledger, unsettled_fee_bits, rules, now_unix)
 }
 
 /// Runs an exchange or identity request at `now_unix`. Polls go to [`crate::polls`], pools and

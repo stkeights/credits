@@ -432,26 +432,38 @@ pub fn handle_pins_path(wallet_path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Returns the isolated `<wallet>.decoy.handlepins` sidecar path beside `wallet_path` so duress
-/// decoy sessions NEVER share, disclose, or pollute the real wallet's `<wallet>.handlepins` TOFU
-/// pins (`IFR-05`).
-pub fn decoy_handle_pins_path(wallet_path: &Path) -> PathBuf {
-    let mut name = wallet_path.as_os_str().to_owned();
-    name.push(".decoy.handlepins");
-    PathBuf::from(name)
+/// Returns an isolated owner-only scratch anchor inside `std::env::temp_dir()` for duress
+/// decoy sessions keyed by `wallet_path` (`RB2-H5`, `IFR-05`, `HI-30`), matching
+/// `SidecarScope::for_role`'s `temp_dir()` invariant so ZERO `.decoy.*` forensic tells EVER
+/// appear beside `wallet_path` in the wallet directory!
+pub fn decoy_handle_pins_anchor(wallet_path: &Path) -> PathBuf {
+    let tag = xcr_crypto::domain_hash(
+        "XCR.WALLET.DECOY_HANDLE_PINS_ANCHOR.V1",
+        &[wallet_path.to_string_lossy().as_bytes()],
+    );
+    let short_hash = xcr_sdk::hex_encode(&tag.0[..12]);
+    let dir = std::env::temp_dir().join(format!("xcr-session-{short_hash}"));
+    if !dir.exists() {
+        let _ = xcr_sdk::owner_only::create_owner_only_dir(&dir);
+    }
+    let stem = wallet_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("wallet");
+    dir.join(stem)
 }
 
-/// Returns the anchor path `<wallet>.decoy` whose [`handle_pins_path`] resolves to
-/// `<wallet>.decoy.handlepins` (`IFR-05`).
-pub fn decoy_handle_pins_anchor(wallet_path: &Path) -> PathBuf {
-    let mut name = wallet_path.as_os_str().to_owned();
-    name.push(".decoy");
-    PathBuf::from(name)
+/// Returns the isolated decoy `.handlepins` sidecar path inside `std::env::temp_dir()` so
+/// duress decoy sessions NEVER share, disclose, or pollute the real wallet's
+/// `<wallet>.handlepins` TOFU pins AND NEVER leave a `.decoy.*` forensic file beside
+/// `wallet_path` (`RB2-H5`, `IFR-05`).
+pub fn decoy_handle_pins_path(wallet_path: &Path) -> PathBuf {
+    handle_pins_path(&decoy_handle_pins_anchor(wallet_path))
 }
 
 /// Returns the handle-pin wallet anchor for `(wallet_path, role)`:
 /// - Real sessions (`Alone` / `Guarded`) -> `wallet_path` (`<wallet>.handlepins`)
-/// - Duress decoy sessions (`Decoy`) -> `<wallet>.decoy` (`<wallet>.decoy.handlepins`)
+/// - Duress decoy sessions (`Decoy`) -> isolated scratch anchor in `std::env::temp_dir()`
 pub fn handle_pins_anchor_for_role(wallet_path: &Path, role: xcr_sdk::SlotRole) -> PathBuf {
     if role.is_decoy() {
         decoy_handle_pins_anchor(wallet_path)
@@ -994,8 +1006,9 @@ fn approve_handle_key_change_with_ambient_anchor(
     };
 
     if role.is_decoy() {
-        // Duress decoy wallets update ONLY `<wallet>.decoy.handlepins` and decoy seed cache,
-        // NEVER touching `<wallet>.handlepins` or `default.wallet.handlepins` (`IFR-05`).
+        // Duress decoy wallets update ONLY the `temp_dir()` scratch handlepins anchor and decoy
+        // seed cache, NEVER touching `<wallet>.handlepins`, `default.wallet.handlepins`, or
+        // creating any `.decoy.*` forensic tell in the wallet directory (`IFR-05`, `RB2-H5`).
         let decoy_anchor = decoy_handle_pins_anchor(wallet_path.path());
         append_handle_pin_locked(&decoy_anchor, &rec)?;
         approve_seed_handle_key_change(seed.as_bytes(), &canon, &owner, &stealth_uri)?;
@@ -1696,8 +1709,9 @@ mod tests {
             }
         });
 
-        // 1. Approving under decoy wallet writes ONLY `<wallet>.decoy.handlepins` and MUST NOT
-        //    overwrite real `<wallet>.handlepins` or `default.wallet.handlepins`!
+        // 1. Approving under decoy wallet writes ONLY to the isolated `temp_dir()` scratch anchor
+        //    (`RB2-H5`), leaves ZERO `.decoy.*` files in `dir`, and MUST NOT overwrite real
+        //    `<wallet>.handlepins` or `default.wallet.handlepins`!
         let decoy_approved = approve_handle_key_change_with_ambient_anchor(
             &decoy_wallet,
             "@bob.xcr",
@@ -1706,6 +1720,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decoy_approved, uri_v2);
+        let decoy_anchor = decoy_handle_pins_anchor(&wallet_disk_path);
+        assert!(
+            !decoy_anchor.starts_with(&dir),
+            "RB2-H5: decoy handlepins anchor must live outside wallet_dir in temp_dir()"
+        );
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !fname.contains(".decoy"),
+                "RB2-H5: forensic `.decoy.*` file `{fname}` must NEVER appear in wallet_dir"
+            );
+        }
         assert_eq!(
             cli_load_handle_pins(&decoy_wallet).unwrap()[0].owner_hex,
             owner_v2.to_hex()
@@ -1745,6 +1771,9 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         srv.join().unwrap();
         assert!(calls.load(Ordering::Relaxed) >= 2);
+        if let Some(decoy_dir) = decoy_anchor.parent() {
+            let _ = std::fs::remove_dir_all(decoy_dir);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

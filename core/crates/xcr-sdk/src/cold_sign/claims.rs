@@ -99,17 +99,33 @@ impl ColdClaimRequest {
         self.0.to_qr_parts()
     }
 
-    /// The offline device's check: the payments go into this wallet's own Account
-    /// ([`ColdSignError::ClaimToAnotherAccount`]), and each one-time address is this wallet's,
-    /// made from its own spend key and the witness given ([`ColdSignError::NotYourPayment`]).
-    pub fn check(&self, master_seed: &[u8; 32]) -> Result<(), ColdSignError> {
-        if crate::wallet_keys::account_keypair(master_seed).address() != self.claimant() {
+    /// The offline device's check for an explicit canonical `expected_account` (supporting rotated
+    /// `SLH-DSA-256s` accounts whose canonical on-chain Account address is bound in
+    /// `.accountbinding`): verifies the payments go into `expected_account`
+    /// ([`ColdSignError::ClaimToAnotherAccount`]) and each one-time address belongs to
+    /// `master_seed`'s stealth spend key ([`ColdSignError::NotYourPayment`]).
+    pub fn check_for_account(
+        &self,
+        expected_account: Address,
+        master_seed: &[u8; 32],
+    ) -> Result<(), ColdSignError> {
+        if expected_account != self.claimant() {
             return Err(ColdSignError::ClaimToAnotherAccount);
         }
         let spend_schnorr_pk = crate::wallet_keys::stealth_view_key(master_seed)
             .meta_address()
             .spend_schnorr_pk;
         self.check_spend_schnorr_pk(&spend_schnorr_pk)
+    }
+
+    /// The offline device's check: the payments go into this wallet's own Account
+    /// ([`ColdSignError::ClaimToAnotherAccount`]), and each one-time address is this wallet's,
+    /// made from its own spend key and the witness given ([`ColdSignError::NotYourPayment`]).
+    pub fn check(&self, master_seed: &[u8; 32]) -> Result<(), ColdSignError> {
+        self.check_for_account(
+            crate::wallet_keys::account_keypair(master_seed).address(),
+            master_seed,
+        )
     }
 
     fn check_spend_schnorr_pk(&self, spend_schnorr_pk: &[u8; 32]) -> Result<(), ColdSignError> {
@@ -123,14 +139,16 @@ impl ColdClaimRequest {
         }
     }
 
-    /// Checks the request ([`Self::check`]) and signs each claim, for the network `chain`, with
-    /// the wallet's stealth spend key (zero network I/O).
-    pub fn sign_offline(
+    /// Checks the request against canonical `expected_account` ([`Self::check_for_account`]) and
+    /// signs each claim, for the network `chain`, with the wallet's stealth spend key (zero
+    /// network I/O).
+    pub fn sign_offline_for_account(
         &self,
         chain: &ChainDomain,
+        expected_account: Address,
         master_seed: &[u8; 32],
     ) -> Result<SignedColdClaims, ColdSignError> {
-        self.check(master_seed)?;
+        self.check_for_account(expected_account, master_seed)?;
         let stealth = crate::wallet_keys::stealth_keypair(master_seed);
         let claimant = self.claimant();
         let signatures = self
@@ -143,6 +161,20 @@ impl ColdClaimRequest {
             })
             .collect();
         SignedColdClaims::new(self.id(), signatures)
+    }
+
+    /// Checks the request ([`Self::check`]) and signs each claim, for the network `chain`, with
+    /// the wallet's stealth spend key (zero network I/O).
+    pub fn sign_offline(
+        &self,
+        chain: &ChainDomain,
+        master_seed: &[u8; 32],
+    ) -> Result<SignedColdClaims, ColdSignError> {
+        self.sign_offline_for_account(
+            chain,
+            crate::wallet_keys::account_keypair(master_seed).address(),
+            master_seed,
+        )
     }
 }
 

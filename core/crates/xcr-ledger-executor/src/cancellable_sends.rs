@@ -110,6 +110,26 @@ pub fn settle_due_cancellable_sends(
     rules: &ProtocolRules,
     now_unix: u64,
 ) -> io::Result<usize> {
+    // `CR-17`: Promote cold-evicted senders/recipients of pending cancellable sends BEFORE
+    // `settle_due` checks `ledger.accounts` so cold recipients are credited bit-identically!
+    if ledger.has_cold_evicted_accounts() {
+        let mut cold: Vec<xcr_primitives::Address> = Vec::new();
+        for s in ledger.cancellable_sends.values() {
+            if s.is_pending()
+                && s.cancel_until_unix
+                    .saturating_add(rules.cancel_window.settle_grace_secs)
+                    <= now_unix
+            {
+                if !ledger.accounts.contains_key(&s.sender) {
+                    cold.push(s.sender);
+                }
+                if !ledger.accounts.contains_key(&s.recipient) {
+                    cold.push(s.recipient);
+                }
+            }
+        }
+        ledger.promote_cold_accounts(&cold)?;
+    }
     let records = xcr_state_transition::cancellable_sends::settle_due(
         ledger,
         rules.cancel_window.settle_grace_secs,

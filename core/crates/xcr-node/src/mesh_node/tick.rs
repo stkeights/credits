@@ -419,6 +419,7 @@ impl NodeState {
                         waiters.push((peer_addr, request_id));
                     }
                     if verdict.is_err() {
+                        self.record_peer_misbehavior(peer_addr, 2);
                         continue;
                     }
                     if self.settlement.verified_cache.len() >= 2048 {
@@ -482,6 +483,40 @@ impl NodeState {
 
         while let Ok(ponc_res) = self.settlement.bp_pool.ponc_done_rx.try_recv() {
             self.on_verified_ponc_share(ponc_res);
+        }
+        // [HI-25]: Drain off-loop `GossipZkFoldBatchProof` Suite-0x02 STARK verifications.
+        const MAX_ZK_BATCH_PROOFS: usize = 64;
+        while let Ok(zk_res) = self.settlement.bp_pool.zk_fold_done_rx.try_recv() {
+            self.consensus
+                .in_flight_zk_fold_proofs
+                .remove(&zk_res.digest);
+            if !zk_res.valid {
+                self.record_peer_misbehavior(zk_res.src, 2);
+                continue;
+            }
+            if zk_res.proof.epoch != self.consensus.active_epoch
+                || zk_res.proof.epoch_seed != self.consensus.active_epoch_seed
+                || self.consensus.zk_batch_proofs.contains_key(&zk_res.digest)
+            {
+                continue;
+            }
+            if self.consensus.zk_batch_proofs.len() >= MAX_ZK_BATCH_PROOFS
+                && let Some(oldest) = self.consensus.zk_batch_proofs.keys().next().copied()
+            {
+                self.consensus.zk_batch_proofs.remove(&oldest);
+            }
+            self.consensus
+                .zk_batch_proofs
+                .insert(zk_res.digest, zk_res.proof.clone());
+            broadcast_reliable(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                &mut self.peers.gossip_outbox,
+                Some(zk_res.src),
+                &P2pMessage::GossipZkFoldBatchProof {
+                    proof: zk_res.proof,
+                },
+            );
         }
         for (client_addr, omr_resp) in self.settlement.drain_ready_omr_digests() {
             let _ = self.send_rpc_reply_budgeted(client_addr, &omr_resp);
@@ -569,6 +604,10 @@ impl NodeState {
     /// [`crate::self_update::MaySwapBinary`] atomic binary swap when ready (`C-27`, `BI-H01`,
     /// `NODE-H4`).
     pub(super) fn drive_self_update(&mut self) -> io::Result<Option<PathBuf>> {
+        let estimated_nodes = self.estimate_network_nodes();
+        self.updater
+            .swarm_updater
+            .set_estimated_network_nodes(estimated_nodes);
         let connected: Vec<(SocketAddr, u64)> = if self.peers.sessions.is_empty() {
             Vec::new()
         } else {
@@ -721,15 +760,16 @@ impl NodeState {
             sealed_epoch,
             &self.consensus.last_seal_shares,
         );
-        // [C-C04]: Feed real verified sealed compute shares into `on_epoch_sealed_from_shares` so
-        // `NodeSwarmUpdater` records active compute authors and release digest work (eliminates
-        // the Phase-2 `NotAComputeNode` self-update deadlock!).
+        // [C-C04] / [S2-4.1]: Feed real verified sealed compute shares (including
+        // `share.release_digest`) into `on_epoch_sealed_from_shares` so `NodeSwarmUpdater` records
+        // active compute authors and release digest work (eliminates the Phase-2 `NotAComputeNode`
+        // self-update deadlock!).
         let sealed_share_works: Vec<crate::self_update::SealedShareWork> = self
             .consensus
             .last_seal_shares
             .iter()
             .map(|(share, _, _)| {
-                crate::self_update::SealedShareWork::from_compute_share(share, None)
+                crate::self_update::SealedShareWork::from_compute_share(share, share.release_digest)
             })
             .collect();
         let _ = self.updater.swarm_updater.on_epoch_sealed_from_shares(
@@ -738,6 +778,46 @@ impl NodeState {
             &[],
             self.durability.ledger.release_keys_retired_at_epoch(),
         );
+        // [EX-07]: Compact authority policy rotations into a full-proof seal-anchored checkpoint
+        // once the active rotation tail reaches the compaction threshold (`>= 32`). Never call
+        // `compact_and_anchor_authority_chain_pruned` until consensus embeds verified `XCRC`
+        // commitments on-chain so Rotation #32 never wipes `proof_rotations` or bricks restarts!
+        const AUTHORITY_CHAIN_COMPACTION_THRESHOLD: u64 = 32;
+        let uncompacted_rotations = self
+            .updater
+            .swarm_updater
+            .authority_chain_total_rotations()
+            .saturating_sub(
+                self.updater
+                    .swarm_updater
+                    .authority_chain_checkpoint()
+                    .compacted_rotations,
+            );
+        if uncompacted_rotations >= AUTHORITY_CHAIN_COMPACTION_THRESHOLD
+            && let Some(last_link) = self.durability.seal_chain.last()
+        {
+            let seal_hash = self.durability.seal_chain.last_seal_id_raw(last_link);
+            if let Err(err) = self
+                .updater
+                .swarm_updater
+                .compact_and_anchor_authority_chain(seal_hash)
+            {
+                eprintln!(
+                    "[self-update] failed to compact release authority chain at epoch {}: {err}",
+                    sealed_epoch.0
+                );
+            }
+        }
+        // [S4-06]: Persist ready Suite-0x04 recursive checkpoint anchors and compact historical
+        // seal links strictly behind verified anchors.
+        self.durability.drain_ready_recursive_checkpoints();
+        // [S4-08]: Refresh estimated live network scale for swarm HTTPS wave staggering.
+        let estimated_nodes = self.estimate_network_nodes();
+        self.updater
+            .swarm_updater
+            .set_estimated_network_nodes(estimated_nodes);
+        // [S1-04] / [S4-10]: Prune spent stealth memos & V3 metadata from RAM.
+        self.prune_spent_stealth_sidecars();
     }
 
     /// Pays out what has fallen due by `time_unix` in canonical [`xcr_epoch_kernel::DUE_CONTRACT_SWEEP_ORDER`]:
@@ -837,8 +917,17 @@ impl NodeState {
                 false
             }
         });
+        let default_v4_ttl = if self.identity.agile_identity.scheme() == SignatureScheme::SlhDsa256s
+        {
+            xcr_p2p::INBOUND_HANDSHAKE_TTL_SLH_DSA
+        } else {
+            Duration::from_millis(3_000)
+        };
         self.peers.pending_handshakes_v4.retain(|addr, pending| {
-            if pending.started.elapsed() < Duration::from_millis(3_000) {
+            let ttl = pending
+                .chosen_suite
+                .map_or(default_v4_ttl, xcr_p2p::inbound_handshake_ttl_for_v4_suite);
+            if pending.started.elapsed() < ttl {
                 true
             } else {
                 record_dial_failure(&mut self.peers.dial_failures, *addr);
@@ -884,6 +973,9 @@ impl NodeState {
                 }
                 examined = offset + 1;
                 let target_addr = targets[(start + offset) % total];
+                if self.is_suppressed_alt_socket(&target_addr, now_dial) {
+                    continue;
+                }
                 if self.peers.sessions.contains_key(&target_addr) {
                     self.peers.dial_failures.remove(&target_addr);
                     self.peers.cookie_requested_at.remove(&target_addr);

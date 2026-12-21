@@ -40,8 +40,8 @@ use std::io;
 use xcr_contracts::keys::MULTISIG_SHARE_PREFIX;
 use xcr_sdk::{
     ColdReview, LocalHandleBook, MultisigShare, multisig_combine_cold_transfer,
-    multisig_sign_cold_request, multisig_sign_cold_request_allow_unchecked, policy_from_uri,
-    policy_to_uri,
+    multisig_sign_cold_request_with_keypair,
+    multisig_sign_cold_request_with_keypair_allow_unchecked, policy_from_uri, policy_to_uri,
 };
 
 use crate::cold_signing::{account_key_hex, parse_watch_pubkey_hex, read_cold_request};
@@ -90,9 +90,17 @@ pub fn cli_multisig_sign_with_seed(
     let policy =
         policy_from_uri(policy_uri).ok_or_else(|| invalid_input("invalid xcrmsig1_ policy"))?;
     let request = read_cold_request(request_text)?;
-    multisig_sign_cold_request(&crate::cli_chain(), &policy, seed, &request, contacts)
-        .map(|(review, share)| (review, share.to_uri()))
-        .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))
+    let (_, mut active_kp, _) = crate::key_change::resolve_active_account_for_seed(seed);
+    multisig_sign_cold_request_with_keypair(
+        &crate::cli_chain(),
+        &policy,
+        seed,
+        &mut active_kp,
+        &request,
+        contacts,
+    )
+    .map(|(review, share)| (review, share.to_uri()))
+    .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))
 }
 
 /// Explicit opt-in variant of [`cli_multisig_sign_with_seed`] permitting legacy unchecked
@@ -106,10 +114,12 @@ pub fn cli_multisig_sign_with_seed_allow_unchecked(
     let policy =
         policy_from_uri(policy_uri).ok_or_else(|| invalid_input("invalid xcrmsig1_ policy"))?;
     let request = read_cold_request(request_text)?;
-    multisig_sign_cold_request_allow_unchecked(
+    let (_, mut active_kp, _) = crate::key_change::resolve_active_account_for_seed(seed);
+    multisig_sign_cold_request_with_keypair_allow_unchecked(
         &crate::cli_chain(),
         &policy,
         seed,
+        &mut active_kp,
         &request,
         contacts,
     )
@@ -117,8 +127,8 @@ pub fn cli_multisig_sign_with_seed_allow_unchecked(
     .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))
 }
 
-/// [`cli_multisig_sign_with_seed`] for the wallet at `wallet_path`, with its saved contacts
-/// (isolated from real contacts during decoy sessions).
+/// [`cli_multisig_sign_with_seed`] for the wallet at `wallet_path`, with its saved contacts and
+/// role-scoped `.accountbinding` (`HI-31`, isolated from real contacts during decoy sessions).
 pub fn cli_multisig_review_and_sign(
     wallet_path: &WalletFile,
     policy_uri: &str,
@@ -127,7 +137,23 @@ pub fn cli_multisig_review_and_sign(
     let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let contacts = (!role.is_decoy())
         .then(|| LocalHandleBook::load(&cli_sidecar_path(wallet_path, "aliases")));
-    cli_multisig_sign_with_seed(seed.as_bytes(), policy_uri, request_text, contacts.as_ref())
+    let policy =
+        policy_from_uri(policy_uri).ok_or_else(|| invalid_input("invalid xcrmsig1_ policy"))?;
+    let request = read_cold_request(request_text)?;
+    let (_, mut active_kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
+    multisig_sign_cold_request_with_keypair(
+        &crate::cli_chain(),
+        &policy,
+        seed.as_bytes(),
+        &mut active_kp,
+        &request,
+        contacts.as_ref(),
+    )
+    .map(|(review, share)| (review, share.to_uri()))
+    .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))
 }
 
 /// Explicit opt-in variant of [`cli_multisig_review_and_sign`] permitting legacy unchecked
@@ -140,12 +166,23 @@ pub fn cli_multisig_review_and_sign_allow_unchecked(
     let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let contacts = (!role.is_decoy())
         .then(|| LocalHandleBook::load(&cli_sidecar_path(wallet_path, "aliases")));
-    cli_multisig_sign_with_seed_allow_unchecked(
+    let policy =
+        policy_from_uri(policy_uri).ok_or_else(|| invalid_input("invalid xcrmsig1_ policy"))?;
+    let request = read_cold_request(request_text)?;
+    let (_, mut active_kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
         seed.as_bytes(),
-        policy_uri,
-        request_text,
+    );
+    multisig_sign_cold_request_with_keypair_allow_unchecked(
+        &crate::cli_chain(),
+        &policy,
+        seed.as_bytes(),
+        &mut active_kp,
+        &request,
         contacts.as_ref(),
     )
+    .map(|(review, share)| (review, share.to_uri()))
+    .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))
 }
 
 /// Signs a cold request from a multisig account as one member (this wallet) and returns the
@@ -193,4 +230,70 @@ pub fn cli_multisig_combine(
     multisig_combine_cold_transfer(&crate::cli_chain(), &policy, unsigned, &shares)
         .map(|signed| signed.to_uri())
         .map_err(invalid_input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xcr_crypto::SignatureScheme;
+    use xcr_primitives::Amount;
+    use xcr_sdk::{ColdTransferRequest, RotatedAccountBinding};
+
+    #[test]
+    fn hi31_wallet_multisig_cold_sign_resolves_rotated_slh_dsa_256s_member_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_hi31_msig_slh_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        xcr_secrets::owner_only::create_owner_only_dir(&dir).unwrap();
+
+        let member1 = WalletFile::new(dir.join("m1.wallet"));
+        let member2 = WalletFile::new(dir.join("m2.wallet"));
+        crate::save_wallet_seed(&member1, &[0xD1; 32]).unwrap();
+        crate::save_wallet_seed(&member2, &[0xD2; 32]).unwrap();
+        let m1_seed = crate::wallet_file::cli_keys_seed(&[0xD1; 32]);
+        let m1_genesis = xcr_sdk::account_keypair(&m1_seed).address();
+
+        // Member 1 rotates to SLH-DSA-256s (`0x07`).
+        crate::key_change::save_rotated_account_binding(
+            member1.path(),
+            &RotatedAccountBinding {
+                account_address: m1_genesis,
+                active_scheme: SignatureScheme::SlhDsa256s,
+                generation: 1,
+            },
+        )
+        .unwrap();
+
+        let (_, m1_pk_hex) = crate::cold_signing::cli_export_watch_pubkey_hex(&member1).unwrap();
+        let (_, m2_pk_hex) = crate::cold_signing::cli_export_watch_pubkey_hex(&member2).unwrap();
+        let (policy_uri, _acct_hex, msig_addr) =
+            cli_multisig_create(2, &format!("{m1_pk_hex},{m2_pk_hex}")).unwrap();
+
+        let recipient = xcr_sdk::stealth_keypair(&[0xD9; 32]).meta_address();
+        let (req, _) = ColdTransferRequest::prepare(
+            msig_addr,
+            0,
+            recipient,
+            Amount::from_credits(10).unwrap(),
+            Amount::from_bits(1_000),
+            "msig-slh",
+            [0x55; 32],
+        )
+        .unwrap();
+        let req_uri = req.to_uri();
+
+        let (review1, share1) = cli_multisig_review_and_sign(&member1, &policy_uri, &req_uri)
+            .expect("rotated SLH-DSA-256s member wallet must sign multisig cold request");
+        assert!(review1.recipient_checked());
+        let (_review2, share2) =
+            cli_multisig_review_and_sign(&member2, &policy_uri, &req_uri).unwrap();
+        let combined =
+            cli_multisig_combine(&policy_uri, &format!("{share1},{share2}"), &req_uri).unwrap();
+        assert!(combined.starts_with(xcr_sdk::SignedColdTransfer::PREFIX));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

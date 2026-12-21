@@ -185,6 +185,7 @@ pub(crate) fn cmd_pay(opts: &CliOpts) {
             if crate::copilot_cmds::rerouted_by_shield_with_seed(
                 opts,
                 handle.network_seed(),
+                handle.role(),
                 &recipient,
                 amount,
                 0,

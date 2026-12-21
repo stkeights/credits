@@ -1283,15 +1283,35 @@ fn thousand_year_handover_survives_year10_100_1000_and_over_64_rotations() {
 
     // Explicit `compact_and_anchor_authority_chain` + finalized on-chain seal checkpoint reload
     // via `open_with_sealed_checkpoint` (`try_from_sealed_checkpoint`)!
-    let preview_ck = reloaded.compact_and_anchor_authority_chain(Hash32::ZERO);
+    let preview_ck = reloaded
+        .compact_and_anchor_authority_chain(Hash32::ZERO)
+        .unwrap();
     let ck_ext = preview_ck.seal_extension_commitment().to_vec();
     let (seal_committee, seal_header, seal_cert) =
         test_certified_seal_header(&chain_domain, year_1000 + 100_000, ck_ext);
     let anchor_seal_id = PreSunsetAnchor::seal_header_id(&chain_domain, &seal_header);
-    let ck = reloaded.compact_and_anchor_authority_chain(anchor_seal_id);
+    reloaded
+        .register_verified_seal_checkpoint_commitment(
+            &seal_header,
+            &seal_cert,
+            &chain_domain,
+            &seal_committee,
+        )
+        .expect("verified seal checkpoint commitment must register");
+    let ck = reloaded
+        .compact_and_anchor_authority_chain(anchor_seal_id)
+        .unwrap();
     assert_eq!(ck.compacted_rotations, 70);
     assert_eq!(ck.anchor_seal_hash, Some(anchor_seal_id));
-    assert!(reloaded.authority_chain_texts().is_empty());
+    // `S4-07`: When compacted_rotations > 0, `authority_chain_texts()` emits the pruned
+    // seal-anchored checkpoint text FIRST (with zero active trailing rotations here).
+    let chain_texts = reloaded.authority_chain_texts();
+    assert_eq!(chain_texts.len(), 1);
+    let emitted_ck = ReleaseAuthorityCheckpoint::from_text(&chain_texts[0])
+        .expect("compacted chain must emit ReleaseAuthorityCheckpoint text first");
+    assert_eq!(emitted_ck.compacted_rotations, 70);
+    assert_eq!(emitted_ck.anchor_seal_hash, Some(anchor_seal_id));
+    assert!(emitted_ck.proof_rotations.is_empty());
     drop(reloaded);
 
     let anchored_reloaded = NodeSwarmUpdater::open_with_sealed_checkpoint(
@@ -1666,7 +1686,7 @@ fn swarm_chunks_rarest_first_bitfield_and_canary_wave_defeat_1b_https_thundering
     let t0 = Instant::now();
     let asm = SwarmChunkAssembler::from_node_manifest(&manifest, &authority, target).unwrap();
     leecher.active_download =
-        ActiveSwarmDownload::from_assembler(&manifest, target, asm, &Address([0x44; 32]), t0);
+        ActiveSwarmDownload::from_assembler(&manifest, target, asm, &Address([0x44; 32]), 0, t0);
     leecher.curl_program = dir.join("no-such-curl").into_os_string();
 
     let p1: SocketAddr = "127.0.0.1:22001".parse().unwrap();
@@ -2824,25 +2844,45 @@ fn a3_high_04_notice_period_and_rollout_staggering_use_true_seconds_never_60x_sh
     );
     assert_eq!(gate_post.rollout_window_secs(), 3_600);
     let build_hash = manifest.reproducible_build_hash();
-    let mut saw_early_900s = false;
+    let canary_end_secs = 3_600 / 16; // 225s
+    let early_end_secs = 3_600 / 4; // 900s
+    let mut saw_early = false;
+    let mut max_canary_delay_secs = 0u64;
+    let mut min_early_delay_secs = u64::MAX;
+    let mut max_early_delay_secs = 0u64;
+    let mut min_main_delay_secs = u64::MAX;
     let mut max_main_delay_secs = 0u64;
     for i in 0..500u32 {
         let addr = Address(xcr_crypto::domain_hash("A3_H04.ADDR", &[&i.to_le_bytes()]).0);
         let sched = gate_post.schedule_for_node(&addr, &build_hash).unwrap();
         let delay = sched.unlock_unix - sched.notice_ready_unix;
         match sched.wave {
-            CanaryWave::CanaryOnePercent => assert_eq!(delay, 0),
+            CanaryWave::CanaryOnePercent => {
+                assert!(
+                    delay < canary_end_secs,
+                    "canary wave must smooth-jitter inside [0, 225s), got {delay}s"
+                );
+                max_canary_delay_secs = max_canary_delay_secs.max(delay);
+            }
             CanaryWave::EarlyNinePercent => {
-                assert_eq!(delay, 900, "early wave must open at 1/4 of 3,600s = 900s");
-                saw_early_900s = true;
+                assert!(
+                    (canary_end_secs..early_end_secs).contains(&delay),
+                    "early wave must smooth-jitter inside [225s, 900s), got {delay}s"
+                );
+                min_early_delay_secs = min_early_delay_secs.min(delay);
+                max_early_delay_secs = max_early_delay_secs.max(delay);
+                saw_early = true;
             }
             CanaryWave::MainRollingWave => {
-                assert!((900..=3_600).contains(&delay));
+                assert!((early_end_secs..3_600).contains(&delay));
+                min_main_delay_secs = min_main_delay_secs.min(delay);
                 max_main_delay_secs = max_main_delay_secs.max(delay);
             }
         }
     }
-    assert!(saw_early_900s);
+    assert!(saw_early);
+    assert!(max_canary_delay_secs < min_early_delay_secs);
+    assert!(max_early_delay_secs < min_main_delay_secs);
     assert!(
         max_main_delay_secs > 3_000,
         "main wave must spread across the true 3,600s window, not collapse into 60s (max={max_main_delay_secs}s)"
@@ -3274,4 +3314,1420 @@ fn rb2_l04_single_miner_cannot_count_weight_toward_two_digests_same_epoch() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression test (`S2-4.1`): `SealedShareWork::from_compute_share(&share, None)` and
+/// `SealedShareWork::from_share(&share)` automatically extract `ComputeShare::release_digest`,
+/// feeding Phase-2 work across `20,000` distinct miners (`> 16,384` legacy cap) directly into
+/// `CompactSealedComputeWindow`, surviving disk restart with zero 256-author collapse and
+/// authorizing an unsigned Phase-2 `NodeReleaseManifest`.
+#[test]
+fn s2_4_1_compute_share_release_digest_ingests_20k_miners_and_survives_restart() {
+    let dir = scratch("s2_4_1_compute_share_release_digest");
+    let founder = ReleaseAuthority::single_signer(&[0xC1; 32]);
+    let mainnet_rules = RuleSchedule::for_network(NetworkProfile::Mainnet);
+    let build = xcr_primitives::BUILD_NUMBER + 910;
+    let payload = vec![0x6Au8; NODE_RELEASE_CHUNK_BYTES * 2];
+    let art = NodeBinaryArtifact::from_binary(other_target(), &payload, None).unwrap();
+    let unsigned_manifest = NodeReleaseManifest::unsigned(
+        format!("2.0.{build}.0"),
+        build,
+        mainnet_rules.max_known_version(),
+        1,
+        None,
+        0,
+        "S2-4.1 ComputeShare release_digest Phase-2 build",
+        vec![art],
+    )
+    .unwrap();
+    let target_digest = unsigned_manifest.reproducible_build_hash();
+
+    let test_rules = ReleaseHandoverRules {
+        window_epochs: 4,
+        grace_epochs: 2,
+    };
+    let mut node = NodeSwarmUpdater::open(
+        dir.clone(),
+        Address([0x81; 32]),
+        AutoUpdateMode::Canary,
+        founder,
+    )
+    .with_network(NetworkProfile::Mainnet)
+    .with_handover_rules(test_rules);
+    node.adopt_ledger_handover(Some(10));
+
+    // Feed 4 sealed epochs of 5,000 distinct miners each = 20,000 distinct miners (> 16,384 cap!)
+    // carrying `ComputeShare::release_digest = Some(target_digest)` directly on the share struct.
+    // First 2 epochs use `from_compute_share(&share, None)` (existing caller shape), next 2 use
+    // `from_share(&share)`!
+    for ep in 11..=14u64 {
+        let mut works = Vec::with_capacity(5_000);
+        for m in 0..5_000u32 {
+            let global_idx = ((ep - 11) as u32) * 5_000 + m;
+            let author =
+                Address(xcr_crypto::domain_hash("S2_4_1.MINER", &[&global_idx.to_le_bytes()]).0);
+            // 90% of miners embed `Some(target_digest)`; 10% leave `None`.
+            let embedded = (m % 10 != 0).then_some(target_digest);
+            let share = xcr_ponc::ComputeShare {
+                id: Hash32([0u8; 32]),
+                epoch: EpochId(ep),
+                author,
+                parents: Vec::new(),
+                work: xcr_ponc::WorkProof::CpuVm {
+                    nonce: u64::from(global_idx),
+                    digest: Hash32([1u8; 32]),
+                },
+                verified_weight: 10,
+                signal_bits: 0,
+                reward: None,
+                vrf_anchor: [0u8; 32],
+                shard_id: 0,
+                extra_nonce: 0,
+                release_digest: embedded,
+            };
+            let w = if ep <= 12 {
+                SealedShareWork::from_compute_share(&share, None)
+            } else {
+                SealedShareWork::from_share(&share)
+            };
+            assert_eq!(w.release_digest, embedded);
+            works.push(w);
+        }
+        assert!(node.on_epoch_sealed_from_shares(ep, works, &[], Some(10)));
+    }
+    assert_eq!(node.build_backing_bps(&target_digest), 9_000);
+    assert!(node.is_build_backed(&target_digest));
+    drop(node);
+
+    // Reload from disk and verify ZERO collapse on restart + Phase-2 unsigned manifest accepted!
+    let mut reloaded = NodeSwarmUpdater::open(
+        dir.clone(),
+        Address([0x81; 32]),
+        AutoUpdateMode::Canary,
+        founder,
+    )
+    .with_network(NetworkProfile::Mainnet)
+    .with_handover_rules(test_rules);
+    assert_eq!(reloaded.build_backing_bps(&target_digest), 9_000);
+    assert!(reloaded.is_build_backed(&target_digest));
+    assert!(
+        reloaded
+            .ingest_manifest(&unsigned_manifest.to_manifest_text(), 16)
+            .is_ok(),
+        "Phase-2 unsigned manifest backed by 20,000 ComputeShare::release_digest miners must be accepted after restart"
+    );
+    assert!(
+        reloaded
+            .check_release_installable(&unsigned_manifest, 16, &mainnet_rules)
+            .is_ok(),
+        "unsigned Phase-2 release must pass full installability gate after grace period"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression test (`S4-07`):
+/// 1. Past Rotation `#65` (`> MAX_RELEASE_POLICY_CHAIN = 64`), `authority_chain_texts()` emits
+///    the `ReleaseAuthorityCheckpoint` text FIRST followed by the active `rotations()`, and a
+///    fresh peer ingesting them via `ingest_release_document` converges cleanly to the head!
+/// 2. For pruned seal-anchored checkpoints (`compact_and_anchor_authority_chain_pruned`, scaling
+///    past Rotation `#4,097` and Year 10), an unanchored forged/pruned checkpoint fails closed,
+///    while registering the BFT-certified `SealHeader` + `SealCertificate` enables clean P2P
+///    ingestion via `ingest_release_document`!
+#[test]
+fn s4_07_authority_checkpoint_gossip_syncs_past_rotation_65_and_pruned_seal_anchor() {
+    let dir = scratch("s4_07_authority_checkpoint_gossip");
+    let founder_seed = [0xD1; 32];
+    let founder = ReleaseAuthority::single_signer(&founder_seed);
+    let chain_domain = NetworkProfile::Mainnet.chain_domain();
+
+    let mut seeder = NodeSwarmUpdater::open(
+        dir.join("seeder"),
+        Address([0x91; 32]),
+        AutoUpdateMode::Eager,
+        founder,
+    );
+
+    // Rotation #1: founder -> 2-of-3 multisig M1 at epoch 100.
+    let m1_policy = policy(2, &[1, 2, 3]);
+    let mut rot1 = ReleasePolicyRotation::draft_at_epoch(
+        founder,
+        classical(101),
+        m1_policy.clone(),
+        "rot-1",
+        100,
+    )
+    .unwrap();
+    assert!(rot1.sign_as_single_signer(&founder_seed));
+    assert_eq!(
+        seeder.ingest_release_document(&rot1.to_text(), 100),
+        Ok(true)
+    );
+
+    // Rotations #2..=#66 (crossing MAX_RELEASE_POLICY_CHAIN = 64 into rolling compaction!).
+    let mut cur_authority = rot1.next_authority().unwrap();
+    for step in 2..=66u64 {
+        let next_classical = classical(100u8.wrapping_add(step as u8));
+        let epoch = step * 100;
+        let mut rot = ReleasePolicyRotation::draft_at_epoch(
+            cur_authority,
+            next_classical,
+            m1_policy.clone(),
+            &format!("rot-{step}"),
+            epoch,
+        )
+        .unwrap();
+        let digest = rot.signing_digest();
+        let shares: Vec<_> = [1u8, 2, 3]
+            .iter()
+            .map(|s| {
+                m1_policy
+                    .sign_share(&mut member(*s), digest.as_bytes())
+                    .unwrap()
+            })
+            .collect();
+        let sig = m1_policy.combine_at(&shares, digest.as_bytes(), 3).unwrap();
+        assert!(rot.attach_authority_signature(&sig));
+        assert_eq!(
+            seeder.ingest_release_document(&rot.to_text(), epoch),
+            Ok(true)
+        );
+        cur_authority = rot.next_authority().unwrap();
+    }
+    assert_eq!(seeder.authority_chain_total_rotations(), 66);
+    assert_eq!(seeder.authority_chain_checkpoint().compacted_rotations, 2);
+
+    // 1. `authority_chain_texts()` MUST emit checkpoint FIRST + 64 active rotations (`len == 65`),
+    //    and a fresh P2P peer ingesting them via `ingest_release_document` converges to `cur_authority`!
+    let gossip_docs = seeder.authority_chain_texts();
+    assert_eq!(gossip_docs.len(), 65);
+    assert!(
+        ReleaseAuthorityCheckpoint::from_text(&gossip_docs[0]).is_some(),
+        "first gossiped authority_chain_texts entry past Rotation #65 must be AuthorityCheckpoint"
+    );
+
+    let mut fresh_peer = NodeSwarmUpdater::open(
+        dir.join("fresh_peer"),
+        Address([0x92; 32]),
+        AutoUpdateMode::Eager,
+        founder,
+    );
+    for doc in &gossip_docs {
+        assert_eq!(fresh_peer.ingest_release_document(doc, 7_000), Ok(true));
+    }
+    assert_eq!(*fresh_peer.current_release_authority(), cur_authority);
+    assert_eq!(fresh_peer.authority_chain_total_rotations(), 66);
+
+    // 2. Seal-anchored PRUNED checkpoint (`compact_and_anchor_authority_chain_pruned`):
+    //    `EX-07`: Calling `compact_and_anchor_authority_chain_pruned` WITHOUT a verified on-chain
+    //    `SealHeader::extensions` commitment MUST fail closed without wiping `proof_rotations`!
+    let anchor_epoch = EpochId(10_000);
+    assert!(
+        seeder
+            .compact_and_anchor_authority_chain_pruned(Hash32::ZERO, anchor_epoch)
+            .is_err(),
+        "pruning without an on-chain seal commitment must fail closed"
+    );
+    let preview_ck = seeder.preview_compacted_authority_checkpoint();
+    let ck_ext = preview_ck.seal_extension_commitment().to_vec();
+    let (seal_committee, seal_header, seal_cert) =
+        test_certified_seal_header(&chain_domain, anchor_epoch.0, ck_ext);
+    let anchor_seal_id = PreSunsetAnchor::seal_header_id(&chain_domain, &seal_header);
+    let pruned_ck = seeder
+        .compact_and_anchor_authority_chain_pruned_with_seal(
+            &seal_header,
+            &seal_cert,
+            &chain_domain,
+            &seal_committee,
+        )
+        .expect("verified on-chain seal commitment must authorize pruned compaction");
+    assert_eq!(pruned_ck.anchor_seal_hash, Some(anchor_seal_id));
+    assert!(pruned_ck.proof_rotations.is_empty());
+    assert_eq!(pruned_ck.seal_anchor_epoch, Some(anchor_epoch.0));
+    assert_eq!(pruned_ck.compacted_rotations, 66);
+
+    // Add Rotation #67 on top of the pruned seal-anchored checkpoint!
+    let mut rot67 = ReleasePolicyRotation::draft_at_epoch(
+        cur_authority,
+        classical(240),
+        m1_policy.clone(),
+        "rot-67-post-anchor",
+        10_100,
+    )
+    .unwrap();
+    let digest67 = rot67.signing_digest();
+    let shares67: Vec<_> = [1u8, 2, 3]
+        .iter()
+        .map(|s| {
+            m1_policy
+                .sign_share(&mut member(*s), digest67.as_bytes())
+                .unwrap()
+        })
+        .collect();
+    let sig67 = m1_policy
+        .combine_at(&shares67, digest67.as_bytes(), 3)
+        .unwrap();
+    assert!(rot67.attach_authority_signature(&sig67));
+    let head_67 = rot67.next_authority().unwrap();
+    assert_eq!(
+        seeder.ingest_release_document(&rot67.to_text(), 10_100),
+        Ok(true)
+    );
+
+    let pruned_gossip_docs = seeder.authority_chain_texts();
+    assert_eq!(
+        pruned_gossip_docs.len(),
+        2,
+        "pruned checkpoint + 1 active rotation"
+    );
+    let parsed_pruned = ReleaseAuthorityCheckpoint::from_text(&pruned_gossip_docs[0]).unwrap();
+    assert!(parsed_pruned.proof_rotations.is_empty());
+
+    // A peer WITHOUT the BFT seal anchor MUST fail closed on the pruned checkpoint!
+    let mut unanchored_peer = NodeSwarmUpdater::open(
+        dir.join("unanchored_peer"),
+        Address([0x93; 32]),
+        AutoUpdateMode::Eager,
+        founder,
+    );
+    assert!(
+        unanchored_peer
+            .ingest_release_document(&pruned_gossip_docs[0], 10_200)
+            .is_err(),
+        "unanchored pruned AuthorityCheckpoint must fail closed"
+    );
+
+    // Once the peer registers the BFT-certified SealHeader + SealCertificate commitment,
+    // `ingest_release_document` verifies and ingests BOTH the pruned checkpoint AND Rotation #67!
+    let registered = unanchored_peer
+        .register_verified_seal_checkpoint_commitment(
+            &seal_header,
+            &seal_cert,
+            &chain_domain,
+            &seal_committee,
+        )
+        .expect("valid BFT seal commitment must register");
+    assert!(registered.contains(&pruned_ck.checkpoint_digest()));
+    for doc in &pruned_gossip_docs {
+        assert_eq!(
+            unanchored_peer.ingest_release_document(doc, 10_200),
+            Ok(true)
+        );
+    }
+    assert_eq!(*unanchored_peer.current_release_authority(), head_67);
+    assert_eq!(unanchored_peer.authority_chain_total_rotations(), 67);
+    // Duplicate re-delivery returns Ok(false).
+    assert_eq!(
+        unanchored_peer.ingest_release_document(&pruned_gossip_docs[0], 10_200),
+        Ok(false)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression test (`S4-08`):
+/// 1. `HttpsFallbackSchedule::for_node_at_scale` caps Wave-0 origin seeders at
+///    `min(0.01, 64 / max(1, N_est))`, eliminating the `1.7–15.2 Tbps` 1B-node origin herd.
+/// 2. Rotating `bitfield_broadcast_cursor` ensures ALL `2,048` connected peers learn our chunks
+///    even when 4 new chunks arrive every poll (previously reset to index `0` forever!).
+/// 3. Completing `finish_preflight_job` / staging enqueues a 100%-complete `SwarmBitfield`
+///    broadcast delivered to ALL connected peers even after `active_download` clears!
+#[test]
+fn s4_08_https_wave0_scaling_rotating_bitfield_cursor_and_completed_seeder_broadcast() {
+    let dir = scratch("s4_08_https_and_bitfield");
+    let release_digest = Hash32([0x9E; 32]);
+    let build = xcr_primitives::BUILD_NUMBER + 920;
+
+    // 1. Scale-capped Wave 0: at `N_est = 1_000_000_000`, P_wave0 = 64 / 1e9 -> across 20,000
+    //    sampled nodes, expected Wave-0 count is 0.00128 (<= 2), NOT ~200 or 100,000!
+    //    At `N_est = 6_400`, P_wave0 = min(0.01, 64/6400) = 0.01 (~200 / 20,000).
+    let samples = 20_000u32;
+    let mut wave0_1b = 0usize;
+    let mut wave0_6400 = 0usize;
+    for i in 0..samples {
+        let nid = Address(xcr_crypto::domain_hash("S4_08.NODE", &[&i.to_le_bytes()]).0);
+        let s_1b =
+            HttpsFallbackSchedule::for_node_at_scale(&nid, build, &release_digest, 1_000_000_000);
+        if s_1b.wave_tier == 0 {
+            wave0_1b += 1;
+        }
+        let s_small = HttpsFallbackSchedule::for_node_at_scale(&nid, build, &release_digest, 6_400);
+        if s_small.wave_tier == 0 {
+            wave0_6400 += 1;
+        }
+    }
+    assert!(
+        wave0_1b <= 2,
+        "at 1B scale Wave-0 must cap at ~64 seeders globally (expected ~0 in 20k sample, got {wave0_1b})"
+    );
+    assert!(
+        (140..=260).contains(&wave0_6400),
+        "at N_est = 6,400 Wave-0 should be ~1% (~200/20,000), got {wave0_6400}"
+    );
+
+    // 2. Rotating `bitfield_broadcast_cursor` reaches ALL 2,048 peers even under continuous
+    //    4-chunk/poll arrivals that clear `bitfield_advertised_peers` every poll!
+    let seed = [0x7E; 32];
+    let authority = ReleaseAuthority::single_signer(&seed);
+    let target = other_target();
+    let payload = vec![0x5Cu8; NODE_RELEASE_CHUNK_BYTES * 8];
+    let art = NodeBinaryArtifact::from_binary(target, &payload, None).unwrap();
+    let tree = BinaryChunkTree::build(&payload).unwrap();
+    let (manifest, _) = NodeReleaseManifest::sign(
+        &seed,
+        format!("1.0.{build}.0"),
+        build,
+        1,
+        1,
+        None,
+        0,
+        "S4-08 bitfield rotation test",
+        vec![art.clone()],
+    )
+    .unwrap();
+
+    let mut node = NodeSwarmUpdater::open(
+        dir.clone(),
+        Address([0xA1; 32]),
+        AutoUpdateMode::Canary,
+        authority,
+    );
+    node.set_estimated_network_nodes(1_000_000_000);
+    assert_eq!(node.estimated_network_nodes(), 1_000_000_000);
+    assert_eq!(
+        node.ingest_manifest(&manifest.to_manifest_text(), 1),
+        Ok(true)
+    );
+    let t0 = Instant::now();
+    node.active_download = swarm::ActiveSwarmDownload::from_assembler(
+        &manifest,
+        target,
+        SwarmChunkAssembler::from_node_manifest(&manifest, &authority, target).unwrap(),
+        &Address([0xA1; 32]),
+        1_000_000_000,
+        t0,
+    );
+
+    // Ingest chunk 0 so `relay_chunks` is non-empty.
+    let proof0 = tree.prove(0).unwrap();
+    assert_eq!(
+        node.ingest_p2p_chunk(
+            build,
+            target.as_str(),
+            0,
+            tree.total_chunks(),
+            payload[..NODE_RELEASE_CHUNK_BYTES].to_vec(),
+            proof0,
+        ),
+        Ok(false)
+    );
+
+    // 2,048 distinct connected peers.
+    let peers_2048: Vec<(SocketAddr, u64)> = (0..2_048u16)
+        .map(|i| {
+            let sock = SocketAddr::from((
+                [198, 51, ((i / 200) + 1) as u8, ((i % 200) + 1) as u8],
+                10_000 + i,
+            ));
+            (sock, build)
+        })
+        .collect();
+
+    let mut notified_peers = BTreeSet::new();
+    for poll_idx in 0..128u32 {
+        // Simulate 4 new chunks arriving before EVERY SINGLE POLL (which clears
+        // `bitfield_advertised_peers`, previously resetting iteration to peer #0 forever!).
+        if let Some(dl) = node.active_download.as_mut() {
+            dl.chunks_since_last_bitfield_broadcast = 4;
+        }
+        let msgs = node.poll_swarm_requests_at(
+            &peers_2048,
+            t0 + Duration::from_millis(u64::from(poll_idx) * 100),
+        );
+        let bf_peers: Vec<SocketAddr> = msgs
+            .iter()
+            .filter_map(|(p, m)| matches!(m, P2pMessage::SwarmBitfield { .. }).then_some(*p))
+            .collect();
+        assert_eq!(
+            bf_peers.len(),
+            16,
+            "poll {poll_idx} must advertise to 16 peers"
+        );
+        for p in bf_peers {
+            notified_peers.insert(p);
+        }
+    }
+    assert_eq!(
+        notified_peers.len(),
+        2_048,
+        "rotating bitfield_broadcast_cursor MUST reach ALL 2,048 connected peers (got {})",
+        notified_peers.len()
+    );
+
+    // 3. Complete download / `finish_preflight_job` path: when staging finishes and
+    //    `active_download` becomes `None`, a 100%-complete `SwarmBitfield` MUST be enqueued and
+    //    delivered across ALL connected peers!
+    let small_peers: Vec<(SocketAddr, u64)> = peers_2048[..40].to_vec();
+    let final_res = node.finalize_assembled_binary(build, target, &art, payload.clone());
+    assert!(final_res.is_ok());
+    assert!(node.active_download.is_none());
+    assert!(
+        node.has_pending_seeder_bitfield_broadcast(),
+        "completing binary staging must enqueue a 100%-complete SwarmBitfield broadcast"
+    );
+
+    let mut complete_notified = BTreeSet::new();
+    for step in 0..4u32 {
+        let msgs = node
+            .poll_swarm_requests_at(&small_peers, t0 + Duration::from_secs(20 + u64::from(step)));
+        for (peer, msg) in msgs {
+            if let P2pMessage::SwarmBitfield { bitfield } = msg {
+                assert_eq!(bitfield.build_number, build);
+                assert_eq!(bitfield.total_chunks, tree.total_chunks());
+                assert!(
+                    (0..tree.total_chunks()).all(|idx| bitfield.has_chunk(idx)),
+                    "completed seeder SwarmBitfield must advertise 100% of chunks"
+                );
+                complete_notified.insert(peer);
+            }
+        }
+    }
+    assert_eq!(
+        complete_notified.len(),
+        small_peers.len(),
+        "ALL connected peers must receive our 100%-complete SwarmBitfield after staging"
+    );
+    assert!(
+        !node.has_pending_seeder_bitfield_broadcast(),
+        "queue must drain cleanly once all connected peers are notified"
+    );
+
+    // 4. Directly exercise `finish_preflight_job` to confirm it ALSO enqueues the complete
+    //    100% `SwarmBitfield` broadcast on `Ok(PreflightSuccess)`!
+    let build2 = build + 1;
+    let local_target = PlatformTarget::current().unwrap_or(target);
+    let art2 = NodeBinaryArtifact::from_binary(local_target, &payload, None).unwrap();
+    let (manifest2, _) = NodeReleaseManifest::sign(
+        &seed,
+        format!("1.0.{build2}.0"),
+        build2,
+        1,
+        1,
+        None,
+        0,
+        "S4-08 finish_preflight_job bitfield test",
+        vec![art2.clone()],
+    )
+    .unwrap();
+    assert_eq!(
+        node.ingest_manifest(&manifest2.to_manifest_text(), 2),
+        Ok(true)
+    );
+    let bdir = node.build_dir(build2);
+    fs::create_dir_all(&bdir).unwrap();
+    let bin_name = NodeSwarmUpdater::binary_file_name(local_target);
+    let final_path = bdir.join(&bin_name);
+    let tmp_path =
+        crate::binary_swap::create_unique_staging_exe(&bdir, &bin_name, &payload).unwrap();
+    let challenge = super::constitution::fresh_challenge();
+    let own_lines = super::constitution::node_money_report(&challenge);
+    let job = swarm::PreflightJobResult {
+        build_number: build2,
+        target: local_target,
+        final_path,
+        tmp_path,
+        expected_sha256: art2.sha256,
+        assembled: payload.clone(),
+        tree: BinaryChunkTree::build(&payload).unwrap(),
+        outcome: Ok(swarm::PreflightSuccess {
+            first_new_rule: None,
+            self_check_stdout: format!("XCR_SELF_CHECK_OK version=1.0.{build2}.0 build={build2}"),
+            constitution_challenge: challenge,
+            own_constitution_report_lines: own_lines.clone(),
+            constitution_report_lines: own_lines,
+        }),
+    };
+    node.active_download = None;
+    let finish_res = node.finish_preflight_job(job);
+    assert!(
+        finish_res.is_ok(),
+        "finish_preflight_job failed: {finish_res:?}"
+    );
+    assert!(
+        node.has_pending_seeder_bitfield_broadcast(),
+        "finish_preflight_job MUST enqueue a complete SwarmBitfield broadcast"
+    );
+    let mut preflight_notified = BTreeSet::new();
+    for step in 0..4u32 {
+        let msgs = node
+            .poll_swarm_requests_at(&small_peers, t0 + Duration::from_secs(40 + u64::from(step)));
+        for (peer, msg) in msgs {
+            if let P2pMessage::SwarmBitfield { bitfield } = msg
+                && bitfield.build_number == build2
+            {
+                assert!((0..bitfield.total_chunks).all(|idx| bitfield.has_chunk(idx)));
+                preflight_notified.insert(peer);
+            }
+        }
+    }
+    assert_eq!(preflight_notified.len(), small_peers.len());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression (`S3-DIFF-REDTEAM` P2 #1 & #6):
+/// 1. Failed disk persistence of `authority_chain.txt` propagates `Err(...)` and NEVER mutates
+///    `self.chain` across `compact_and_anchor_authority_chain`,
+///    `compact_and_anchor_authority_chain_pruned`, and `ingest_authority_checkpoint`.
+/// 2. `register_verified_seal_checkpoint_commitment` parses `SealHeader::extensions` by framed
+///    record boundaries, rejecting raw `b"XCRC" + 32 bytes` embedded inside unrelated TLV payloads
+///    or inside `XCRP` digests while accepting genuine framed `XCRC` commitments.
+#[test]
+fn authority_chain_persistence_fails_closed_and_seal_ext_rejects_embedded_xcrc() {
+    let dir = scratch("p2_handover_persist_and_framed_xcrc");
+    let chain_domain = NetworkProfile::Mainnet.chain_domain();
+
+    let founder_seed = [0x17u8; 32];
+    let founder = ReleaseAuthority::single_signer(&founder_seed);
+    let m1_policy = policy(2, &[1, 2, 3]);
+
+    let mut rot1 =
+        ReleasePolicyRotation::draft_at_epoch(founder, classical(18), m1_policy, "rot-1", 50)
+            .unwrap();
+    assert!(rot1.sign_as_single_signer(&founder_seed));
+    let expected_head = rot1.next_authority().unwrap();
+
+    // Build a valid verified checkpoint on a healthy seeder first.
+    let mut seeder = NodeSwarmUpdater::open(
+        dir.join("seeder"),
+        Address([0x21; 32]),
+        AutoUpdateMode::Eager,
+        founder,
+    );
+    assert_eq!(
+        seeder.ingest_release_document(&rot1.to_text(), 50),
+        Ok(true)
+    );
+    let ck_before_anchor = seeder
+        .compact_and_anchor_authority_chain(Hash32::ZERO)
+        .expect("healthy persistence must succeed");
+    assert_eq!(ck_before_anchor.compacted_rotations, 1);
+    let ck_text = ck_before_anchor.to_text();
+
+    // 1. Corrupt target `releases/authority_chain.txt` into a directory so `durable_write` fails
+    //    deterministically on every OS (Windows/Linux/macOS): ALL persistence paths MUST return
+    //    `Err(...)` and leave `self.chain` completely untouched!
+    let mut victim = NodeSwarmUpdater::open(
+        dir.join("victim"),
+        Address([0x22; 32]),
+        AutoUpdateMode::Eager,
+        founder,
+    );
+    assert_eq!(
+        victim.ingest_release_document(&rot1.to_text(), 50),
+        Ok(true)
+    );
+    let before_head = *victim.current_release_authority();
+    let before_ck = victim.authority_chain_checkpoint();
+    assert_eq!(before_head, expected_head);
+    assert_eq!(before_ck.compacted_rotations, 0);
+
+    let chain_file = dir
+        .join("victim")
+        .join("releases")
+        .join("authority_chain.txt");
+    fs::remove_file(&chain_file).unwrap();
+    fs::create_dir_all(&chain_file).unwrap();
+
+    assert!(
+        victim
+            .compact_and_anchor_authority_chain(Hash32([0xaa; 32]))
+            .is_err(),
+        "compact_and_anchor_authority_chain must propagate persistence error"
+    );
+    assert_eq!(
+        victim.authority_chain_checkpoint(),
+        before_ck,
+        "failed compact_and_anchor_authority_chain must not mutate self.chain"
+    );
+
+    // Register a verified seal commitment on `victim` so we exercise the disk persistence error path
+    // of `compact_and_anchor_authority_chain_pruned` (unanchored calls fail closed even earlier).
+    let victim_preview_digest = victim
+        .preview_compacted_authority_checkpoint()
+        .checkpoint_digest();
+    victim.note_trusted_seal_checkpoint_digest(victim_preview_digest, Hash32([0xbb; 32]), 100);
+    assert!(
+        victim
+            .compact_and_anchor_authority_chain_pruned(Hash32([0xbb; 32]), EpochId(100))
+            .is_err(),
+        "compact_and_anchor_authority_chain_pruned must propagate persistence error"
+    );
+    assert_eq!(
+        victim.authority_chain_checkpoint(),
+        before_ck,
+        "failed compact_and_anchor_authority_chain_pruned must not mutate self.chain"
+    );
+
+    assert!(
+        victim.ingest_authority_checkpoint(&ck_text, 60).is_err(),
+        "ingest_authority_checkpoint must propagate persistence error"
+    );
+    assert_eq!(
+        victim.authority_chain_checkpoint(),
+        before_ck,
+        "failed ingest_authority_checkpoint must not mutate self.chain"
+    );
+
+    // 2. Framed `SealHeader::extensions` parsing (`S3-DIFF-REDTEAM` P2 #6):
+    let mut verifier = NodeSwarmUpdater::open(
+        dir.join("verifier"),
+        Address([0x23; 32]),
+        AutoUpdateMode::Eager,
+        founder,
+    );
+    let spoofed_digest = Hash32([0xde; 32]);
+    let real_digest = ck_before_anchor.checkpoint_digest();
+
+    // 2a. Unrelated TLV `[b"XFOO", len=36u32 LE, b"XCRC", spoofed_digest]` MUST NOT register!
+    let mut unrelated_tlv = Vec::new();
+    unrelated_tlv.extend_from_slice(b"XFOO");
+    unrelated_tlv.extend_from_slice(&36u32.to_le_bytes());
+    unrelated_tlv.extend_from_slice(&xcr_wire_protocol::release_wire::CHECKPOINT_SEAL_EXT_MAGIC);
+    unrelated_tlv.extend_from_slice(spoofed_digest.as_bytes());
+    let (comm_a, hdr_a, cert_a) = test_certified_seal_header(&chain_domain, 200, unrelated_tlv);
+    let got_a = verifier
+        .register_verified_seal_checkpoint_commitment(&hdr_a, &cert_a, &chain_domain, &comm_a)
+        .expect("certified seal header verifies");
+    assert!(
+        got_a.is_empty(),
+        "raw XCRC embedded inside unrelated TLV must NOT be accepted, got {got_a:?}"
+    );
+
+    // 2b. Unaligned raw prefix + `b"XCRC" || spoofed_digest` MUST NOT register!
+    let mut unaligned = vec![0x00u8];
+    unaligned.extend_from_slice(&xcr_wire_protocol::release_wire::CHECKPOINT_SEAL_EXT_MAGIC);
+    unaligned.extend_from_slice(spoofed_digest.as_bytes());
+    let (comm_b, hdr_b, cert_b) = test_certified_seal_header(&chain_domain, 201, unaligned);
+    let got_b = verifier
+        .register_verified_seal_checkpoint_commitment(&hdr_b, &cert_b, &chain_domain, &comm_b)
+        .expect("certified seal header verifies");
+    assert!(
+        got_b.is_empty(),
+        "unaligned XCRC bytes must NOT be accepted, got {got_b:?}"
+    );
+
+    // 2c. Framed `XCRP` whose 32-byte digest contains `b"XCRC"` inside its payload, followed by
+    //     a genuine framed `XCRC || real_digest`, followed by a trailing unrelated TLV embedding
+    //     `b"XCRC" || spoofed_digest`: ONLY `real_digest` is accepted!
+    let mut trick_xcrp_digest = [0x11u8; 32];
+    trick_xcrp_digest[2..6]
+        .copy_from_slice(&xcr_wire_protocol::release_wire::CHECKPOINT_SEAL_EXT_MAGIC);
+    let mut framed_combo = Vec::new();
+    framed_combo.extend_from_slice(&PreSunsetAnchor::extension_commitment(&Hash32(
+        trick_xcrp_digest,
+    )));
+    framed_combo.extend_from_slice(&ck_before_anchor.seal_extension_commitment());
+    framed_combo.extend_from_slice(b"XFOO");
+    framed_combo.extend_from_slice(&36u32.to_le_bytes());
+    framed_combo.extend_from_slice(&xcr_wire_protocol::release_wire::CHECKPOINT_SEAL_EXT_MAGIC);
+    framed_combo.extend_from_slice(spoofed_digest.as_bytes());
+    let (comm_c, hdr_c, cert_c) = test_certified_seal_header(&chain_domain, 202, framed_combo);
+    let got_c = verifier
+        .register_verified_seal_checkpoint_commitment(&hdr_c, &cert_c, &chain_domain, &comm_c)
+        .expect("certified seal header verifies");
+    assert_eq!(
+        got_c,
+        vec![real_digest],
+        "ONLY the genuine framed XCRC commitment may be accepted"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Adversarial regression (`EX-07` + `HI-29`):
+/// 1. A compromised retired founder `K0` (or retired multisig `M1`) signing a LONGER competing
+///    checkpoint branch (`K0 -> M_evil_1 -> M_evil_2 -> M_evil_3`) MUST be REJECTED with
+///    `RotationRefused::Conflict` over `ingest_release_document` / `ingest_authority_checkpoint`,
+///    leaving `self.chain` and `last_custodian_activity_epoch` completely intact!
+/// 2. `compact_and_anchor_authority_chain_pruned` WITHOUT a verified on-chain `SealHeader`
+///    commitment MUST fail closed WITHOUT overwriting `authority_chain.txt` or wiping
+///    `proof_rotations`, while unpruned `compact_and_anchor_authority_chain` continues working!
+/// 3. Valid linear checkpoint extension (`K0 -> M1 -> M2 -> M3`) succeeds, advances authority and
+///    bounded `last_custodian_activity_epoch`, and survives restart!
+#[test]
+fn ex_07_retired_key_competing_checkpoint_rejected_pruned_self_wipe_blocked_and_linear_extension_survives_restart()
+ {
+    let dir = scratch("ex_07_authority_hijack_and_pruned_wipe");
+    let chain_domain = NetworkProfile::Mainnet.chain_domain();
+
+    let founder_seed = [0xE7u8; 32];
+    let founder = ReleaseAuthority::single_signer(&founder_seed);
+    let m1_policy = policy(2, &[11, 12, 13]);
+    let evil_policy = policy(2, &[21, 22, 23]);
+
+    // Honest Rotation #1: K0 -> M1 at epoch 100.
+    let mut rot1 = ReleasePolicyRotation::draft_at_epoch(
+        founder,
+        classical(31),
+        m1_policy.clone(),
+        "honest-rot-1",
+        100,
+    )
+    .unwrap();
+    assert!(rot1.sign_as_single_signer(&founder_seed));
+    let m1 = rot1.next_authority().unwrap();
+
+    // Honest node ingests K0 -> M1.
+    let mut victim = NodeSwarmUpdater::open(
+        dir.join("victim"),
+        Address([0x51; 32]),
+        AutoUpdateMode::Eager,
+        founder,
+    );
+    assert_eq!(
+        victim.ingest_release_document(&rot1.to_text(), 100),
+        Ok(true)
+    );
+    assert_eq!(*victim.current_release_authority(), m1);
+    assert_eq!(victim.last_custodian_activity_epoch(), 100);
+
+    // 1a. Attacker with compromised retired founder key `K0` builds a LONGER competing chain
+    //     `K0 -> Evil1 -> Evil2 -> Evil3` (3 rotations > victim's 1 rotation!) and wraps it in a
+    //     cryptographically valid `ReleaseAuthorityCheckpoint`!
+    let mut evil_chain = ReleaseAuthorityChain::new(founder);
+    let mut evil_rot1 = ReleasePolicyRotation::draft_at_epoch(
+        founder,
+        classical(41),
+        evil_policy.clone(),
+        "evil-fork-1",
+        110,
+    )
+    .unwrap();
+    assert!(evil_rot1.sign_as_single_signer(&founder_seed));
+    assert_eq!(evil_chain.extend(evil_rot1, 110), Ok(true));
+
+    for (step, c_seed, ep) in [(2u64, 42u8, 120u64), (3u64, 43u8, 130u64)] {
+        let mut r = ReleasePolicyRotation::draft_at_epoch(
+            *evil_chain.head(),
+            classical(c_seed),
+            evil_policy.clone(),
+            &format!("evil-fork-{step}"),
+            ep,
+        )
+        .unwrap();
+        let d = r.signing_digest();
+        let shares: Vec<_> = [21u8, 22, 23]
+            .iter()
+            .map(|s| {
+                evil_policy
+                    .sign_share(&mut member(*s), d.as_bytes())
+                    .unwrap()
+            })
+            .collect();
+        let sig = evil_policy.combine_at(&shares, d.as_bytes(), 3).unwrap();
+        assert!(r.attach_authority_signature(&sig));
+        assert_eq!(evil_chain.extend(r, ep), Ok(true));
+    }
+    let evil_ck = evil_chain.compact_and_anchor(Hash32::ZERO);
+    assert_eq!(evil_ck.compacted_rotations, 3);
+    let evil_ck_text = evil_ck.to_text();
+
+    // Attack via BOTH `ingest_release_document` and `ingest_authority_checkpoint` MUST FAIL CLOSED
+    // with `RotationRefused::Conflict`!
+    let err1 = victim
+        .ingest_release_document(&evil_ck_text, 200)
+        .expect_err("compromised retired K0 competing checkpoint MUST be rejected");
+    assert!(
+        err1.contains("RotationRefused::Conflict"),
+        "expected Conflict error, got: {err1}"
+    );
+    let err2 = victim
+        .ingest_authority_checkpoint(&evil_ck_text, 200)
+        .expect_err("compromised retired K0 competing checkpoint MUST be rejected");
+    assert!(
+        err2.contains("RotationRefused::Conflict"),
+        "expected Conflict error, got: {err2}"
+    );
+    // Victim's authority and custodian activity epoch MUST remain completely untouched!
+    assert_eq!(*victim.current_release_authority(), m1);
+    assert_eq!(victim.authority_chain_total_rotations(), 1);
+    assert_eq!(victim.last_custodian_activity_epoch(), 100);
+
+    // 1b. Also prove a compromised retired multisig `M1` cannot fork after victim advances to `M2`!
+    let mut honest_rot2 = ReleasePolicyRotation::draft_at_epoch(
+        m1,
+        classical(32),
+        m1_policy.clone(),
+        "honest-rot-2",
+        150,
+    )
+    .unwrap();
+    {
+        let d = honest_rot2.signing_digest();
+        let shares: Vec<_> = [11u8, 12, 13]
+            .iter()
+            .map(|s| m1_policy.sign_share(&mut member(*s), d.as_bytes()).unwrap())
+            .collect();
+        let sig = m1_policy.combine_at(&shares, d.as_bytes(), 3).unwrap();
+        assert!(honest_rot2.attach_authority_signature(&sig));
+    }
+    let m2 = honest_rot2.next_authority().unwrap();
+    assert_eq!(
+        victim.ingest_release_document(&honest_rot2.to_text(), 150),
+        Ok(true)
+    );
+    assert_eq!(*victim.current_release_authority(), m2);
+
+    let mut retired_m1_fork = ReleaseAuthorityChain::new(founder);
+    assert_eq!(retired_m1_fork.extend(rot1.clone(), 100), Ok(true));
+    for (step, c_seed, ep) in [(2u64, 52u8, 160u64), (3u64, 53u8, 170u64)] {
+        let mut r = ReleasePolicyRotation::draft_at_epoch(
+            *retired_m1_fork.head(),
+            classical(c_seed),
+            m1_policy.clone(),
+            &format!("retired-m1-fork-{step}"),
+            ep,
+        )
+        .unwrap();
+        let d = r.signing_digest();
+        let shares: Vec<_> = [11u8, 12, 13]
+            .iter()
+            .map(|s| m1_policy.sign_share(&mut member(*s), d.as_bytes()).unwrap())
+            .collect();
+        let sig = m1_policy.combine_at(&shares, d.as_bytes(), 3).unwrap();
+        assert!(r.attach_authority_signature(&sig));
+        assert_eq!(retired_m1_fork.extend(r, ep), Ok(true));
+    }
+    let retired_m1_ck = retired_m1_fork.compact_and_anchor(Hash32::ZERO);
+    let err_m1 = victim
+        .ingest_release_document(&retired_m1_ck.to_text(), 200)
+        .expect_err("retired M1 competing checkpoint MUST be rejected");
+    assert!(
+        err_m1.contains("RotationRefused::Conflict"),
+        "got: {err_m1}"
+    );
+    assert_eq!(*victim.current_release_authority(), m2);
+
+    // 2. Pruned compaction WITHOUT a verified on-chain `SealHeader::extensions` commitment MUST
+    //    fail closed WITHOUT overwriting `authority_chain.txt` or wiping `proof_rotations`!
+    let chain_file = dir
+        .join("victim")
+        .join("releases")
+        .join("authority_chain.txt");
+    let before_disk_text = fs::read_to_string(&chain_file).unwrap();
+    let ordinary_seal = Hash32([0x44; 32]);
+    let prune_err = victim
+        .compact_and_anchor_authority_chain_pruned(ordinary_seal, EpochId(200))
+        .expect_err("unanchored pruned compaction must fail closed");
+    assert_eq!(prune_err.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        fs::read_to_string(&chain_file).unwrap(),
+        before_disk_text,
+        "failed pruned compaction must NEVER overwrite authority_chain.txt"
+    );
+
+    // Unpruned `compact_and_anchor_authority_chain` MUST still work cleanly and survive restart!
+    let unpruned_ck = victim
+        .compact_and_anchor_authority_chain(ordinary_seal)
+        .expect("unpruned compaction must succeed cleanly");
+    assert_eq!(unpruned_ck.proof_rotations.len(), 2);
+    let restarted_unpruned = NodeSwarmUpdater::open(
+        dir.join("victim"),
+        Address([0x51; 32]),
+        AutoUpdateMode::Eager,
+        founder,
+    );
+    assert_eq!(*restarted_unpruned.current_release_authority(), m2);
+    assert_eq!(restarted_unpruned.authority_chain_total_rotations(), 2);
+
+    // 3. Valid linear checkpoint extension (`K0 -> M1 -> M2 -> M3`) succeeds and survives restart!
+    let mut linear_chain = ReleaseAuthorityChain::new(founder);
+    assert_eq!(linear_chain.extend(rot1, 100), Ok(true));
+    assert_eq!(linear_chain.extend(honest_rot2, 150), Ok(true));
+    let mut honest_rot3 = ReleasePolicyRotation::draft_at_epoch(
+        m2,
+        classical(33),
+        m1_policy.clone(),
+        "honest-rot-3",
+        210,
+    )
+    .unwrap();
+    {
+        let d = honest_rot3.signing_digest();
+        let shares: Vec<_> = [11u8, 12, 13]
+            .iter()
+            .map(|s| m1_policy.sign_share(&mut member(*s), d.as_bytes()).unwrap())
+            .collect();
+        let sig = m1_policy.combine_at(&shares, d.as_bytes(), 3).unwrap();
+        assert!(honest_rot3.attach_authority_signature(&sig));
+    }
+    let m3 = honest_rot3.next_authority().unwrap();
+    assert_eq!(linear_chain.extend(honest_rot3, 210), Ok(true));
+    let linear_ck = linear_chain.compact_and_anchor(Hash32::ZERO);
+
+    assert_eq!(
+        victim.ingest_release_document(&linear_ck.to_text(), 220),
+        Ok(true)
+    );
+    assert_eq!(*victim.current_release_authority(), m3);
+    assert_eq!(victim.authority_chain_total_rotations(), 3);
+    assert_eq!(victim.last_custodian_activity_epoch(), 210);
+
+    let restarted = NodeSwarmUpdater::open(
+        dir.join("victim"),
+        Address([0x51; 32]),
+        AutoUpdateMode::Eager,
+        founder,
+    );
+    assert_eq!(*restarted.current_release_authority(), m3);
+    assert_eq!(restarted.authority_chain_total_rotations(), 3);
+    assert_eq!(restarted.last_custodian_activity_epoch(), 210);
+
+    // Also verify `compact_and_anchor_authority_chain_pruned_with_seal` rejects a seal whose
+    // extensions do NOT commit to the checkpoint digest, and accepts one that DOES!
+    let (bad_comm, bad_hdr, bad_cert) = test_certified_seal_header(&chain_domain, 250, Vec::new());
+    assert!(
+        victim
+            .compact_and_anchor_authority_chain_pruned_with_seal(
+                &bad_hdr,
+                &bad_cert,
+                &chain_domain,
+                &bad_comm,
+            )
+            .is_err(),
+        "seal without XCRC commitment must be rejected"
+    );
+    let preview3 = victim.preview_compacted_authority_checkpoint();
+    let (ok_comm, ok_hdr, ok_cert) = test_certified_seal_header(
+        &chain_domain,
+        251,
+        preview3.seal_extension_commitment().to_vec(),
+    );
+    let pruned3 = victim
+        .compact_and_anchor_authority_chain_pruned_with_seal(
+            &ok_hdr,
+            &ok_cert,
+            &chain_domain,
+            &ok_comm,
+        )
+        .expect("seal committing to XCRC digest must authorize pruned compaction");
+    assert!(pruned3.proof_rotations.is_empty());
+    let restarted_sealed = NodeSwarmUpdater::open_with_sealed_checkpoint(
+        dir.join("victim"),
+        Address([0x51; 32]),
+        AutoUpdateMode::Eager,
+        founder,
+        &ok_hdr,
+        &ok_cert,
+        &chain_domain,
+        &ok_comm,
+    )
+    .expect("sealed pruned checkpoint must reload cleanly");
+    assert_eq!(*restarted_sealed.current_release_authority(), m3);
+    assert_eq!(restarted_sealed.authority_chain_total_rotations(), 3);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression (`HI-29` + `MD-13`):
+/// 1. `record_first_new_rule_epoch` and `refuse_build` propagate disk persistence errors fail-closed
+///    (never silently dropping I/O errors with `let _ =`).
+/// 2. `maybe_backup_testnet_run_with_run` honors operational `current_practice_run` overrides
+///    instead of hardcoding frozen `network.run()`.
+/// 3. `PendingSeederBitfield::advertised_peers` stays strictly bounded under peer churn /
+///    `on_peer_disconnected`, AND `poll_swarm_requests_at` returns drained `out` (NOT `Vec::new()`)
+///    even when `active_download` finishes or disappears mid-poll!
+#[test]
+fn hi_29_safeguard_durability_operational_run_backup_and_md_13_bitfield_cap_and_return_out() {
+    let dir = scratch("hi_29_and_md_13");
+    let seed = [0x93; 32];
+    let authority = ReleaseAuthority::single_signer(&seed);
+    let target = other_target();
+    let payload = vec![0x33u8; NODE_RELEASE_CHUNK_BYTES * 2];
+    let art = NodeBinaryArtifact::from_binary(target, &payload, None).unwrap();
+    let build = xcr_primitives::BUILD_NUMBER + 950;
+    let (manifest, _) = NodeReleaseManifest::sign(
+        &seed,
+        format!("1.0.{build}.0"),
+        build,
+        1,
+        1,
+        None,
+        0,
+        "HI-29 & MD-13 test",
+        vec![art.clone()],
+    )
+    .unwrap();
+
+    // 1. Fail-closed durability for `record_first_new_rule_epoch` & `refuse_build`:
+    let mut node = NodeSwarmUpdater::open(
+        dir.join("node"),
+        Address([0x61; 32]),
+        AutoUpdateMode::Eager,
+        authority,
+    );
+    let bdir = node.build_dir(build);
+    fs::create_dir_all(&bdir).unwrap();
+    // Corrupt `first_new_rule_epoch.txt` and `rejected.txt` into directories to force deterministic
+    // I/O errors on all OSes.
+    fs::create_dir_all(bdir.join("first_new_rule_epoch.txt")).unwrap();
+    fs::create_dir_all(bdir.join("rejected.txt")).unwrap();
+    assert!(
+        node.record_first_new_rule_epoch(build, Some(500)).is_err(),
+        "record_first_new_rule_epoch must propagate disk write error"
+    );
+    assert!(
+        node.first_new_rule_epoch(build).is_none(),
+        "failed record_first_new_rule_epoch must not mutate in-memory state"
+    );
+    assert!(
+        node.refuse_build(build, "corrupt binary").is_err(),
+        "refuse_build must propagate disk write error"
+    );
+    assert!(
+        node.rejected_builds.contains(&build),
+        "failed refuse_build persistence must still keep in-memory refusal fail-closed"
+    );
+
+    // 2. Operational practice-network run pin in `maybe_backup_testnet_run_with_run`:
+    let td = dir.join("testnet-run-data");
+    fs::create_dir_all(&td).unwrap();
+    fs::write(td.join("credit.wal"), b"wal-bytes").unwrap();
+    let mut run_manifest = manifest.clone();
+    run_manifest.practice_network_run = 7;
+    // When `current_practice_run == 7` (operational override > frozen `PRACTICE_NETWORK_RUN = 5`),
+    // NO backup should occur!
+    crate::binary_swap::maybe_backup_testnet_run_with_run(
+        NetworkProfile::TestnetBeta,
+        &td,
+        &run_manifest,
+        7,
+    )
+    .unwrap();
+    assert!(
+        td.join("credit.wal").exists(),
+        "must not back up when manifest.practice_network_run <= operational current_practice_run"
+    );
+    // When `manifest.practice_network_run == 8 > current_practice_run == 7`, backup MUST trigger!
+    run_manifest.practice_network_run = 8;
+    crate::binary_swap::maybe_backup_testnet_run_with_run(
+        NetworkProfile::TestnetBeta,
+        &td,
+        &run_manifest,
+        7,
+    )
+    .unwrap();
+    assert!(
+        !td.join("credit.wal").exists(),
+        "incrementing past operational run 7 -> 8 must back up old WAL"
+    );
+    let backed_up = fs::read_dir(&dir).unwrap().flatten().any(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .starts_with("testnet-run-data-run7-backup-")
+    });
+    assert!(backed_up, "backup directory must embed operational run 7");
+
+    // 3. `MD-13`: `PendingSeederBitfield::advertised_peers` cap, `on_peer_disconnected`, AND
+    //    `poll_swarm_requests_at` MUST return drained `out` (not `Vec::new()`) when `active_download`
+    //    clears mid-poll!
+    let mut swarm_node = NodeSwarmUpdater::open(
+        dir.join("swarm"),
+        Address([0x62; 32]),
+        AutoUpdateMode::Eager,
+        authority,
+    );
+    let build2 = build + 1;
+    let (manifest2, _) = NodeReleaseManifest::sign(
+        &seed,
+        format!("1.0.{build2}.0"),
+        build2,
+        1,
+        1,
+        None,
+        0,
+        "MD-13 seeder bitfield test",
+        vec![art.clone()],
+    )
+    .unwrap();
+    assert_eq!(
+        swarm_node.ingest_manifest(&manifest2.to_manifest_text(), 10),
+        Ok(true)
+    );
+    // Finalize build2 so a completed seeder bitfield is queued in `pending_seeder_bitfields`.
+    assert!(
+        swarm_node
+            .finalize_assembled_binary(build2, target, &art, payload.clone())
+            .is_ok()
+    );
+    assert!(swarm_node.has_pending_seeder_bitfield_broadcast());
+
+    // Simulate peer churn: 20 peers connect on poll 1, disconnect via `on_peer_disconnected`, and
+    // verify `advertised_peers` shrinks cleanly and never grows unboundedly!
+    let t0 = Instant::now();
+    let batch1: Vec<(SocketAddr, u64)> = (1..=20u16)
+        .map(|i| {
+            (
+                SocketAddr::from(([198, 51, 100, i as u8], 9600 + i)),
+                build2,
+            )
+        })
+        .collect();
+    let out1 = swarm_node.poll_swarm_requests_at(&batch1, t0);
+    assert_eq!(out1.len(), 16, "first poll must emit 16 seeder bitfields");
+    assert_eq!(
+        swarm_node.pending_seeder_bitfields[0]
+            .advertised_peers
+            .len(),
+        16
+    );
+    for &(peer, _) in &batch1[..10] {
+        swarm_node.on_peer_disconnected(peer);
+    }
+    assert!(
+        swarm_node.pending_seeder_bitfields[0]
+            .advertised_peers
+            .len()
+            <= 16,
+        "on_peer_disconnected must evict disconnected peers"
+    );
+
+    // Now test the exact `swarm_chunks.rs:1315` fix (`return out` instead of `return Vec::new()`):
+    // Enqueue a fresh pending seeder bitfield AND attach an active download whose completed
+    // `https_fetch` finishes with valid bytes (or clears `active_download` to `None`), verifying
+    // `poll_swarm_requests_at` returns the drained seeder bitfields in `out`!
+    let build3 = build2 + 1;
+    let (manifest3, _) = NodeReleaseManifest::sign(
+        &seed,
+        format!("1.0.{build3}.0"),
+        build3,
+        1,
+        1,
+        None,
+        0,
+        "MD-13 return out test",
+        vec![art.clone()],
+    )
+    .unwrap();
+    assert_eq!(
+        swarm_node.ingest_manifest(&manifest3.to_manifest_text(), 11),
+        Ok(true)
+    );
+    swarm_node.pending_seeder_bitfields.clear();
+    let bf = SwarmBitfieldWire::new(build2, target.as_str().to_owned(), 2).unwrap();
+    swarm_node
+        .pending_seeder_bitfields
+        .push(swarm::PendingSeederBitfield {
+            build_number: build2,
+            target,
+            bitfield: bf,
+            advertised_peers: BTreeSet::new(),
+            cursor: 0,
+        });
+    swarm_node.active_download = swarm::ActiveSwarmDownload::from_assembler(
+        &manifest3,
+        target,
+        SwarmChunkAssembler::from_node_manifest(&manifest3, &authority, target).unwrap(),
+        &Address([0x62; 32]),
+        0,
+        t0,
+    );
+    // Attach a pre-completed `HttpsFetch` returning valid `payload`, which causes
+    // `finalize_assembled_binary` to clear `active_download = None` mid-poll!
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    tx.send(Ok(payload)).unwrap();
+    swarm_node.active_download.as_mut().unwrap().https_fetch =
+        Some(https_fallback::HttpsFetch::from_receiver_for_test(rx));
+    let peers_small: Vec<(SocketAddr, u64)> = batch1[..4].to_vec();
+    let drained_msgs = swarm_node.poll_swarm_requests_at(&peers_small, t0 + Duration::from_secs(1));
+    assert!(
+        drained_msgs.iter().any(|(_, m)| matches!(
+            m,
+            P2pMessage::SwarmBitfield { bitfield } if bitfield.build_number == build2
+        )),
+        "poll_swarm_requests_at MUST return drained seeder bitfields in `out` even when active_download clears"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `[RB1-H1]` (`EX-07`): Adversarial regression tests for `handover.rs`:
+/// 1. A peer sending a seal-anchored `ReleaseAuthorityCheckpoint` with partial `proof_rotations`
+///    (`proof_rotations.len() == n < compacted_rotations`) MUST NOT panic in
+///    `verify_checkpoint_prefix_continuity` (previously panicked at `checkpoint.proof_rotations[n]`):
+///    direct `verify_checkpoint_prefix_continuity` returns `Err(Conflict)`, and
+///    `ingest_sealed_authority_checkpoint` strips the partial `proof_rotations` before persisting.
+/// 2. Forged `proof_rotations` attached to a trusted-digest checkpoint are stripped before
+///    persisting `authority_chain.txt` so reloading from the sealed checkpoint NEVER resets
+///    `self.chain` back to `root`.
+#[test]
+fn rb1_h1_partial_and_forged_proof_rotations_never_panic_or_reset_chain_on_restart() {
+    let dir_a = scratch("rb1_h1_partial_oob");
+    let dir_b = scratch("rb1_h1_forged_trusted");
+    let founder_seed = [0x91; 32];
+    let founder = ReleaseAuthority::single_signer(&founder_seed);
+    let chain_domain = NetworkProfile::Mainnet.chain_domain();
+
+    // Build a legitimate 2-rotation authority chain: founder -> M1 -> M2.
+    let m1_policy = policy(2, &[1, 2, 3]);
+    let mut rot1 = ReleasePolicyRotation::draft_at_epoch(
+        founder,
+        classical(10),
+        m1_policy.clone(),
+        "rot1 founder -> M1",
+        10,
+    )
+    .unwrap();
+    assert!(rot1.sign_as_single_signer(&founder_seed));
+    let m1_auth = rot1.next_authority().unwrap();
+
+    let m2_policy = policy(2, &[1, 2, 4]);
+    let mut rot2 = ReleasePolicyRotation::draft_at_epoch(
+        m1_auth,
+        classical(20),
+        m2_policy.clone(),
+        "rot2 M1 -> M2",
+        20,
+    )
+    .unwrap();
+    {
+        let d = rot2.signing_digest();
+        let shares: Vec<_> = [1u8, 2, 3]
+            .iter()
+            .map(|s| m1_policy.sign_share(&mut member(*s), d.as_bytes()).unwrap())
+            .collect();
+        let sig = m1_policy.combine_at(&shares, d.as_bytes(), 3).unwrap();
+        assert!(rot2.attach_authority_signature(&sig));
+    }
+    let m2_auth = rot2.next_authority().unwrap();
+
+    let mut full_chain = ReleaseAuthorityChain::new(founder);
+    full_chain.extend(rot1.clone(), 10).unwrap();
+    full_chain.extend(rot2.clone(), 20).unwrap();
+    let base_ck = full_chain.compact_and_anchor(Hash32::ZERO);
+
+    // Create a genuine BFT-certified SealHeader committing to `base_ck.checkpoint_digest()` (`XCRC`).
+    let ext = base_ck.seal_extension_commitment().to_vec();
+    let (committee, seal_header, seal_cert) = test_certified_seal_header(&chain_domain, 25, ext);
+    let seal_id = PreSunsetAnchor::seal_header_id(&chain_domain, &seal_header);
+    let mut anchored_ck = base_ck.pruned_for_seal_anchor_at_epoch(seal_id, EpochId(25));
+    assert_eq!(anchored_ck.compacted_rotations, 2);
+    assert!(anchored_ck.proof_rotations.is_empty());
+
+    // === Part (a): Peer attaches ONLY `n = 1` proof_rotation when `cur_total = 1` and `ck_total = 2`! ===
+    // Previously `verify_checkpoint_prefix_continuity` checked `proof_rotations.len() < overlap`
+    // (`1 < 1` == false) and then panicked indexing `checkpoint.proof_rotations[1]`!
+    let mut partial_ck = anchored_ck.clone();
+    partial_ck.proof_rotations = vec![rot1.clone()];
+
+    let mut victim_a = NodeSwarmUpdater::open(
+        dir_a.clone(),
+        Address([0x31; 32]),
+        AutoUpdateMode::Eager,
+        founder,
+    );
+    assert_eq!(
+        victim_a.ingest_policy_rotation(&rot1.to_text(), 10),
+        Ok(true)
+    );
+    assert_eq!(victim_a.chain.total_rotations(), 1);
+
+    // 1. Direct prefix continuity check MUST reject partial `proof_rotations` with `Err` (ZERO panic!).
+    assert!(
+        victim_a
+            .verify_checkpoint_prefix_continuity(&partial_ck)
+            .is_err(),
+        "RB1-H1: partial proof_rotations (len 1 < ck_total 2) must fail closed without OOB panic"
+    );
+
+    // 2. `ingest_sealed_authority_checkpoint` with partial `proof_rotations` strips them cleanly
+    //    (since `verify_checkpoint_against_root` fails) and advances to `m2_auth` without panicking!
+    let partial_text = partial_ck.to_text();
+    assert_eq!(
+        victim_a.ingest_sealed_authority_checkpoint(
+            &partial_text,
+            &seal_header,
+            &seal_cert,
+            &chain_domain,
+            &committee,
+            25,
+        ),
+        Ok(true)
+    );
+    assert_eq!(*victim_a.current_release_authority(), m2_auth);
+    assert!(
+        victim_a
+            .authority_chain_checkpoint()
+            .proof_rotations
+            .is_empty(),
+        "RB1-H1: partial proof_rotations must be stripped before persisting authority_chain.txt"
+    );
+
+    // === Part (b): Forged `proof_rotations` attached to a trusted-digest checkpoint ===
+    let mut forged_rot = rot2.clone();
+    if let Some(first_byte) = forged_rot.authority_sig.first_mut() {
+        *first_byte ^= 0xFF;
+    }
+    anchored_ck.proof_rotations = vec![rot1.clone(), forged_rot];
+    let forged_text = anchored_ck.to_text();
+
+    let mut victim_b = NodeSwarmUpdater::open(
+        dir_b.clone(),
+        Address([0x32; 32]),
+        AutoUpdateMode::Eager,
+        founder,
+    );
+    assert_eq!(
+        victim_b.ingest_policy_rotation(&rot1.to_text(), 10),
+        Ok(true)
+    );
+    victim_b.note_trusted_seal_checkpoint_digest(anchored_ck.checkpoint_digest(), seal_id, 25);
+
+    // Ingesting via trusted-digest path MUST strip the forged `proof_rotations` so they are NEVER
+    // persisted to `authority_chain.txt`!
+    assert_eq!(
+        victim_b.ingest_authority_checkpoint(&forged_text, 25),
+        Ok(true)
+    );
+    assert_eq!(*victim_b.current_release_authority(), m2_auth);
+    assert!(
+        victim_b
+            .authority_chain_checkpoint()
+            .proof_rotations
+            .is_empty(),
+        "RB1-H1: forged proof_rotations MUST be stripped on trusted-digest ingest"
+    );
+    let persisted_text = fs::read_to_string(dir_b.join("releases").join("authority_chain.txt"))
+        .expect("authority_chain.txt written");
+    let persisted_ck = ReleaseAuthorityCheckpoint::from_text(&persisted_text)
+        .expect("persisted checkpoint parses");
+    assert!(
+        persisted_ck.proof_rotations.is_empty(),
+        "RB1-H1: forged proof_rotations must never reach authority_chain.txt"
+    );
+    drop(victim_b);
+
+    // Restarting from the sealed checkpoint MUST restore `m2_auth` cleanly (NEVER reset to `founder`)!
+    let mut restarted_b = NodeSwarmUpdater::open(
+        dir_b.clone(),
+        Address([0x32; 32]),
+        AutoUpdateMode::Eager,
+        founder,
+    );
+    let reloaded_head = restarted_b
+        .reload_authority_chain_from_sealed_checkpoint(
+            &seal_header,
+            &seal_cert,
+            &chain_domain,
+            &committee,
+        )
+        .expect("restarting from cleaned sealed checkpoint must succeed");
+    assert_eq!(
+        *reloaded_head, m2_auth,
+        "RB1-H1: restart must preserve M2 head and NEVER reset self.chain to founder root"
+    );
+
+    let _ = fs::remove_dir_all(&dir_a);
+    let _ = fs::remove_dir_all(&dir_b);
 }

@@ -75,10 +75,15 @@ const RECENT_COMMITS: usize = 512;
 /// passed it; this bounds memory and disk if seals stop for a long time.
 pub(super) const MAX_KEPT_COMMITS: usize = 16_384;
 
+/// Sealed states a payment must survive after being passed before eviction from
+/// [`CommitTracker`]: covers every seal kept in [`seal_agreement::DECIDED_SEALS_KEPT`] plus a
+/// safety margin so delayed fast-pay gossip across short partitions stays verifiable (`C1`).
+pub(super) const COMMIT_RETENTION_SEALS: usize = super::seal_agreement::DECIDED_SEALS_KEPT + 4;
+
 /// The certified payments this node keeps to re-serve to peers that missed them. A payment
 /// is kept, in memory and in [`COMMITS_FILE`], until the sender's number has passed it in
-/// [`SEAL_SNAPSHOTS_KEPT`] sealed states in a row: by then a peer catching up from any seal this
-/// node serves gets it in the state, and needs no copy of the payment.
+/// [`COMMIT_RETENTION_SEALS`] sealed states in a row: by then a peer catching up from any seal
+/// this node serves gets it in the state, and needs no copy of the payment.
 #[derive(Default)]
 pub(super) struct CommitTracker {
     pub(super) by_id: BTreeMap<Hash32, CertifiedCommit>,
@@ -218,7 +223,7 @@ impl CommitTracker {
 
     /// Called with each sealed state this node serves: `sealed_nonce` gives a sender's
     /// number in it. A payment whose number the state has passed is dropped once
-    /// [`SEAL_SNAPSHOTS_KEPT`] sealed states have passed it, so a peer catching up from any
+    /// [`COMMIT_RETENTION_SEALS`] sealed states have passed it, so a peer catching up from any
     /// seal this node still serves has it either in the state or from this node.
     pub(super) fn note_sealed_state(&mut self, sealed_nonce: impl Fn(&Address) -> Option<u64>) {
         let newly: Vec<(Address, u64)> = self
@@ -231,7 +236,7 @@ impl CommitTracker {
         self.marked.extend(newly.iter().copied());
         self.passed.push_back(newly);
         let mut dropped = Vec::new();
-        while self.passed.len() > SEAL_SNAPSHOTS_KEPT {
+        while self.passed.len() > COMMIT_RETENTION_SEALS {
             for key in self.passed.pop_front().unwrap_or_default() {
                 if let Some(id) = self.by_sender_nonce.get(&key).copied() {
                     self.forget(&id);
@@ -427,7 +432,7 @@ impl CommitTracker {
                 let legacy_supply_floor_bps = rules
                     .rules_at(queued.certificate.epoch)
                     .effective_legacy_floor_bps();
-                if !apply_finalized_tx_to_wal(
+                if !apply_finalized_tx_to_wal_buffered(
                     &queued.tx,
                     queued.certificate.epoch,
                     day,
@@ -490,7 +495,7 @@ impl CommitTracker {
             let legacy_supply_floor_bps = rules
                 .rules_at(queued.certificate.epoch)
                 .effective_legacy_floor_bps();
-            if !apply_finalized_tx_to_wal(
+            if !apply_finalized_tx_to_wal_buffered(
                 &queued.tx,
                 queued.certificate.epoch,
                 day,

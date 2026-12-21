@@ -39,7 +39,7 @@
 //!   `stealth_memos.bin`, and `stealth_directory.bin` binary codecs delegate to
 //!   `xcr_state::disk_formats`; this module retains file I/O, compaction triggers, and RPC paging.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 
 use super::*;
 pub(super) use xcr_state::disk_formats::{
@@ -48,9 +48,8 @@ pub(super) use xcr_state::disk_formats::{
 };
 use xcr_state::disk_formats::{
     STEALTH_MEMO_HEADER_BYTES, STEALTH_MEMOS_FILE, STEALTH_V3_META_HEADER_BYTES,
-    decode_stealth_directory, decode_stealth_memos_bytes, decode_stealth_v3_meta_bytes,
-    encode_stealth_directory, encode_stealth_memo_record_into, encode_stealth_memos_map,
-    encode_stealth_v3_meta_map, encode_stealth_v3_meta_record_into,
+    decode_stealth_directory, encode_stealth_directory, encode_stealth_memo_record_into,
+    encode_stealth_memos_map, encode_stealth_v3_meta_map, encode_stealth_v3_meta_record_into,
 };
 
 /// Fixed-stride 16-byte compact stealth scan header index (`stealth_headers.idx`, `[S2-CRIT-2]`,
@@ -62,6 +61,10 @@ const STEALTH_HEADER_INDEX_BYTES: usize = xcr_p2p::rpc::CompactStealthHeaderWire
 /// Bounded hot in-RAM stealth announcement cache size (`65,536` entries; disk log is unbounded,
 /// `[S2-CRIT-2]`).
 pub(super) const MAX_HOT_STEALTH_CACHE: usize = 65_536;
+/// Hard upper bound on V3 `(one_time_address, candidate_key)` metadata entries kept hot in RAM
+/// (`NODE-H3`, `RB1-H4`); evicted live unspent entries remain addressable via `O(1)` disk seek.
+pub(super) const MAX_STEALTH_V3_META_ENTRIES: usize =
+    MAX_HOT_STEALTH_CACHE * MAX_STEALTH_CANDIDATES_PER_UTXO;
 /// Maximum `(one_time_address -> seq)` direct lookup index entries retained in RAM (`512,000`
 /// entries ≈ ~20 MiB worst-case), giving `O(1)` disk-seek lookups and zero-I/O `O(1)` negative
 /// rejection for unannounced stealth UTXOs (`RB3-HIGH-03`).
@@ -229,6 +232,13 @@ pub(super) struct StealthIndexedLog {
     addr_index_order: VecDeque<Address>,
     /// Number of sequential `stealth_outputs_v2.bin` records already absorbed into `addr_index`.
     indexed_up_to_seq: u64,
+    /// First-wins disk byte offset index into `stealth_memos.bin` for live unspent stealth UTXOs,
+    /// enabling `O(1)` disk fallback past `MAX_HOT_STEALTH_CACHE` (`RB1-H4`).
+    memos_index: BTreeMap<Address, u64>,
+    /// First-wins disk byte offset index into `stealth_v3_meta.bin` for live unspent V3 stealth
+    /// candidates, enforcing `NODE-H3` write-once across FIFO evictions and enabling `O(1)` disk
+    /// fallback (`RB1-H4`, `HI-27`).
+    v3_meta_index: BTreeMap<(Address, Hash32), u64>,
     #[cfg(test)]
     pub(super) disk_lookup_count: Arc<AtomicUsize>,
 }
@@ -243,11 +253,74 @@ impl StealthIndexedLog {
             addr_index: HashMap::new(),
             addr_index_order: VecDeque::new(),
             indexed_up_to_seq: 0,
+            memos_index: BTreeMap::new(),
+            v3_meta_index: BTreeMap::new(),
             #[cfg(test)]
             disk_lookup_count: Arc::new(AtomicUsize::new(0)),
         };
         log.index_output_records_from(total_seq.saturating_sub(MAX_STEALTH_ADDR_INDEX as u64))?;
         Ok(log)
+    }
+
+    pub(super) fn set_sidecar_disk_indices(
+        &mut self,
+        memos_index: BTreeMap<Address, u64>,
+        v3_meta_index: BTreeMap<(Address, Hash32), u64>,
+    ) {
+        self.memos_index = memos_index;
+        self.v3_meta_index = v3_meta_index;
+    }
+
+    pub(super) fn record_memo_offset(&mut self, addr: Address, offset: u64) {
+        // First-wins immutability (`RB1-H4`).
+        self.memos_index.entry(addr).or_insert(offset);
+    }
+
+    pub(super) fn record_v3_meta_offset(&mut self, key: (Address, Hash32), offset: u64) {
+        // NODE-H3 first-wins immutability (`RB1-H4`).
+        self.v3_meta_index.entry(key).or_insert(offset);
+    }
+
+    pub(super) fn contains_memo_on_disk(&self, addr: &Address) -> bool {
+        self.memos_index.contains_key(addr)
+    }
+
+    pub(super) fn contains_v3_meta_on_disk(&self, key: &(Address, Hash32)) -> bool {
+        self.v3_meta_index.contains_key(key)
+    }
+
+    pub(super) fn remove_spent_sidecar_indices(&mut self, addr: &Address) {
+        self.memos_index.remove(addr);
+        self.v3_meta_index.retain(|(a, _), _| a != addr);
+    }
+
+    pub(super) fn retain_live_sidecar_indices(
+        &mut self,
+        mut is_live: impl FnMut(&Address) -> bool,
+    ) {
+        self.memos_index.retain(|addr, _| is_live(addr));
+        self.v3_meta_index.retain(|(addr, _), _| is_live(addr));
+    }
+
+    #[cfg(test)]
+    pub(super) fn v3_meta_disk_index_len(&self) -> usize {
+        self.v3_meta_index.len()
+    }
+
+    /// `O(1)` indexed disk fallback lookup for a live unspent stealth memo evicted from RAM (`RB1-H4`).
+    pub(super) fn lookup_memo_on_disk(&self, addr: &Address) -> Option<Vec<u8>> {
+        let &offset = self.memos_index.get(addr)?;
+        read_stealth_memo_at_offset(&self.data_dir, offset, addr)
+    }
+
+    /// `O(1)` indexed disk fallback lookup for a live unspent V3 `(janus_tag, out_ciphertext)`
+    /// entry evicted from hot RAM (`RB1-H4`, `HI-27`). Performs ZERO disk I/O on index miss.
+    pub(super) fn lookup_v3_meta_on_disk(
+        &self,
+        key: &(Address, Hash32),
+    ) -> Option<([u8; 16], Vec<u8>)> {
+        let &offset = self.v3_meta_index.get(key)?;
+        read_stealth_v3_meta_at_offset(&self.data_dir, offset, key)
     }
 
     fn insert_addr_index(&mut self, addr: Address, seq: u64) {
@@ -526,11 +599,28 @@ pub(super) fn stealth_output_page_v3_with_candidates_and_disk(
         if !out.is_empty() && out.len() + needed > xcr_p2p::STEALTH_OUTPUTS_PER_PAGE {
             break;
         }
-        let primary_memo = memos.get(&addr).cloned().unwrap_or_default();
-        let (janus_tag, out_ct) = v3_meta
-            .get(&(addr, stealth_v3_meta_key(&eph, vt, kem_ct)))
-            .cloned()
-            .unwrap_or(([0u8; 16], Vec::new()));
+        let primary_memo = if let Some(m) = memos.get(&addr) {
+            m.clone()
+        } else if disk_lookups < MAX_STEALTH_DISK_LOOKUPS_PER_RPC
+            && let Some(m) = stealth_log.and_then(|log| log.lookup_memo_on_disk(&addr))
+        {
+            disk_lookups += 1;
+            m
+        } else {
+            Vec::new()
+        };
+        let primary_v3_key = (addr, stealth_v3_meta_key(&eph, vt, kem_ct));
+        let (janus_tag, out_ct) = if let Some(hit) = v3_meta.get(&primary_v3_key) {
+            hit.clone()
+        } else if disk_lookups < MAX_STEALTH_DISK_LOOKUPS_PER_RPC
+            && let Some(hit) =
+                stealth_log.and_then(|log| log.lookup_v3_meta_on_disk(&primary_v3_key))
+        {
+            disk_lookups += 1;
+            hit
+        } else {
+            ([0u8; 16], Vec::new())
+        };
         out.push((
             addr,
             amt,
@@ -544,10 +634,18 @@ pub(super) fn stealth_output_page_v3_with_candidates_and_disk(
         for ((ex_eph, ex_vt, ex_ct), ex_memo) in
             extras.iter().take(MAX_STEALTH_CANDIDATES_PER_UTXO - 1)
         {
-            let (ex_janus, ex_out_ct) = v3_meta
-                .get(&(addr, stealth_v3_meta_key(ex_eph, *ex_vt, ex_ct)))
-                .cloned()
-                .unwrap_or(([0u8; 16], Vec::new()));
+            let ex_v3_key = (addr, stealth_v3_meta_key(ex_eph, *ex_vt, ex_ct));
+            let (ex_janus, ex_out_ct) = if let Some(hit) = v3_meta.get(&ex_v3_key) {
+                hit.clone()
+            } else if disk_lookups < MAX_STEALTH_DISK_LOOKUPS_PER_RPC
+                && let Some(hit) =
+                    stealth_log.and_then(|log| log.lookup_v3_meta_on_disk(&ex_v3_key))
+            {
+                disk_lookups += 1;
+                hit
+            } else {
+                ([0u8; 16], Vec::new())
+            };
             out.push((
                 addr,
                 amt,
@@ -635,7 +733,16 @@ pub(super) fn stealth_output_page_with_candidates_and_disk(
         if !out.is_empty() && out.len() + needed > xcr_p2p::STEALTH_OUTPUTS_PER_PAGE {
             break;
         }
-        let primary_memo = memos.get(&addr).cloned().unwrap_or_default();
+        let primary_memo = if let Some(m) = memos.get(&addr) {
+            m.clone()
+        } else if disk_lookups < MAX_STEALTH_DISK_LOOKUPS_PER_RPC
+            && let Some(m) = stealth_log.and_then(|log| log.lookup_memo_on_disk(&addr))
+        {
+            disk_lookups += 1;
+            m
+        } else {
+            Vec::new()
+        };
         out.push((addr, amt, eph, vt, primary_memo, kem_ct.to_vec()));
         for ((ex_eph, ex_vt, ex_ct), ex_memo) in
             extras.iter().take(MAX_STEALTH_CANDIDATES_PER_UTXO - 1)
@@ -852,55 +959,168 @@ pub(super) fn sync_stealth_files(data_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Computes the exact clean byte prefix of `stealth_memos.bin` before any torn frame (`[HIGH-3]`).
-fn stealth_memos_clean_len(raw: &[u8]) -> usize {
-    let mut pos = 0usize;
-    while pos + STEALTH_MEMO_HEADER_BYTES <= raw.len() {
-        let len = raw[pos + 32] as usize;
-        let next = pos + STEALTH_MEMO_HEADER_BYTES + len;
-        if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES || next > raw.len() {
-            break;
-        }
-        pos = next;
+/// Reads one stealth memo record from `stealth_memos.bin` at exact byte `offset` (`RB1-H4`).
+pub(super) fn read_stealth_memo_at_offset(
+    data_dir: &Path,
+    offset: u64,
+    expected_addr: &Address,
+) -> Option<Vec<u8>> {
+    let mut f = fs::File::open(data_dir.join(STEALTH_MEMOS_FILE)).ok()?;
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut hdr = [0u8; STEALTH_MEMO_HEADER_BYTES];
+    f.read_exact(&mut hdr).ok()?;
+    let mut addr_bytes = [0u8; 32];
+    addr_bytes.copy_from_slice(&hdr[..32]);
+    if Address::from_bytes(addr_bytes) != *expected_addr {
+        return None;
     }
-    pos
+    let len = hdr[32] as usize;
+    if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES {
+        return None;
+    }
+    let mut memo = vec![0u8; len];
+    f.read_exact(&mut memo).ok()?;
+    Some(memo)
 }
 
-/// Computes the exact clean byte prefix of `stealth_v3_meta.bin` before any torn frame (`[HIGH-3]`).
-fn stealth_v3_meta_clean_len(raw: &[u8]) -> usize {
-    let mut pos = 0usize;
-    while pos + STEALTH_V3_META_HEADER_BYTES <= raw.len() {
-        let out_len = u16::from_le_bytes([raw[pos + 80], raw[pos + 81]]) as usize;
-        let next = pos + STEALTH_V3_META_HEADER_BYTES + out_len;
-        if out_len > xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES || next > raw.len() {
-            break;
-        }
-        pos = next;
+/// Reads one V3 stealth metadata record (`janus_tag`, `out_ciphertext`) from `stealth_v3_meta.bin`
+/// at exact byte `offset` (`RB1-H4`, `HI-27`).
+pub(super) fn read_stealth_v3_meta_at_offset(
+    data_dir: &Path,
+    offset: u64,
+    expected_key: &(Address, Hash32),
+) -> Option<([u8; 16], Vec<u8>)> {
+    let mut f = fs::File::open(data_dir.join(STEALTH_V3_META_FILE)).ok()?;
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut hdr = [0u8; STEALTH_V3_META_HEADER_BYTES];
+    f.read_exact(&mut hdr).ok()?;
+    let mut addr_bytes = [0u8; 32];
+    addr_bytes.copy_from_slice(&hdr[..32]);
+    let mut key_bytes = [0u8; 32];
+    key_bytes.copy_from_slice(&hdr[32..64]);
+    if Address::from_bytes(addr_bytes) != expected_key.0
+        || Hash32::from_bytes(key_bytes) != expected_key.1
+    {
+        return None;
     }
-    pos
+    let mut janus_tag = [0u8; 16];
+    janus_tag.copy_from_slice(&hdr[64..80]);
+    let out_len = u16::from_le_bytes([hdr[80], hdr[81]]) as usize;
+    if out_len > xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES {
+        return None;
+    }
+    let mut out_ct = vec![0u8; out_len];
+    f.read_exact(&mut out_ct).ok()?;
+    Some((janus_tag, out_ct))
 }
 
-pub(super) fn load_stealth_memos(data_dir: &Path) -> BTreeMap<Address, Vec<u8>> {
+/// Bounded streaming load result for `stealth_memos.bin`: `(hot_map, fifo_order, disk_offset_index)`.
+pub(super) type BoundedStealthMemosLoad = (
+    BTreeMap<Address, Vec<u8>>,
+    VecDeque<Address>,
+    BTreeMap<Address, u64>,
+);
+
+/// Bounded streaming load result for `stealth_v3_meta.bin`: `(hot_map, fifo_order, disk_offset_index)`.
+pub(super) type BoundedStealthV3MetaLoad = (
+    StealthV3Meta,
+    VecDeque<(Address, Hash32)>,
+    BTreeMap<(Address, Hash32), u64>,
+);
+
+/// Streams `stealth_memos.bin` in bounded RAM (`O(max_hot)` hot entries + compact byte-offset
+/// disk index), truncates any torn trailing record (`[HIGH-3]`), and enforces **first-wins**
+/// immutability (`RB1-H4`, `HI-27`) so appended duplicates never overwrite existing memos.
+pub(super) fn load_stealth_memos_bounded(
+    data_dir: &Path,
+    max_hot: usize,
+    mut keep_addr: impl FnMut(&Address) -> bool,
+) -> BoundedStealthMemosLoad {
     let path = data_dir.join(STEALTH_MEMOS_FILE);
-    let Ok(raw) = fs::read(&path) else {
-        return BTreeMap::new();
+    let Ok(file) = fs::File::open(&path) else {
+        return (BTreeMap::new(), VecDeque::new(), BTreeMap::new());
     };
-    let clean_len = stealth_memos_clean_len(&raw);
-    if clean_len < raw.len()
+    let file_len = file.metadata().map_or(0, |m| m.len());
+    let mut reader = BufReader::new(file);
+    let mut hot_map: BTreeMap<Address, Vec<u8>> = BTreeMap::new();
+    let mut hot_order: VecDeque<Address> = VecDeque::new();
+    let mut disk_index: BTreeMap<Address, u64> = BTreeMap::new();
+    let mut seen_all: BTreeSet<Address> = BTreeSet::new();
+    let mut offset = 0u64;
+    let mut clean_len = 0u64;
+    let cap = max_hot.max(1);
+
+    let mut hdr = [0u8; STEALTH_MEMO_HEADER_BYTES];
+    loop {
+        if offset.saturating_add(STEALTH_MEMO_HEADER_BYTES as u64) > file_len {
+            break;
+        }
+        if reader.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let len = hdr[32] as usize;
+        let rec_len = (STEALTH_MEMO_HEADER_BYTES + len) as u64;
+        if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
+            || offset.saturating_add(rec_len) > file_len
+        {
+            break;
+        }
+        let mut memo = vec![0u8; len];
+        if reader.read_exact(&mut memo).is_err() {
+            break;
+        }
+        let rec_offset = offset;
+        offset = offset.saturating_add(rec_len);
+        clean_len = offset;
+
+        let mut addr_bytes = [0u8; 32];
+        addr_bytes.copy_from_slice(&hdr[..32]);
+        let addr = Address::from_bytes(addr_bytes);
+        // First-wins replay (`RB1-H4`): ignore later appended duplicate records for `addr`.
+        if !seen_all.insert(addr) || !keep_addr(&addr) {
+            continue;
+        }
+        disk_index.insert(addr, rec_offset);
+        if hot_map.len() >= cap
+            && let Some(evict) = hot_order.pop_front()
+        {
+            hot_map.remove(&evict);
+        }
+        hot_map.insert(addr, memo);
+        hot_order.push_back(addr);
+    }
+
+    if clean_len < file_len
         && let Ok(f) = fs::OpenOptions::new().write(true).open(&path)
     {
-        let _ = f.set_len(clean_len as u64);
+        let _ = f.set_len(clean_len);
         let _ = f.sync_data();
     }
-    let map = decode_stealth_memos_bytes(&raw[..clean_len]);
-    let live_bytes: usize = map
-        .values()
-        .map(|v| STEALTH_MEMO_HEADER_BYTES + v.len())
-        .sum();
-    if clean_len > live_bytes.saturating_mul(2) && !map.is_empty() {
-        compact_stealth_memos(data_dir, &map);
+    // Compact ONLY when every live record fits inside `hot_map` (never discard disk-only live
+    // records evicted past `max_hot`)!
+    if disk_index.len() == hot_map.len() && !hot_map.is_empty() {
+        let live_bytes: u64 = hot_map
+            .values()
+            .map(|v| (STEALTH_MEMO_HEADER_BYTES + v.len()) as u64)
+            .sum();
+        if clean_len > live_bytes.saturating_mul(2) {
+            compact_stealth_memos(data_dir, &hot_map);
+            // Refresh byte offsets after atomic rewrite.
+            let mut new_offset = 0u64;
+            disk_index.clear();
+            for (&addr, memo) in &hot_map {
+                disk_index.insert(addr, new_offset);
+                new_offset =
+                    new_offset.saturating_add((STEALTH_MEMO_HEADER_BYTES + memo.len()) as u64);
+            }
+        }
     }
-    map
+    (hot_map, hot_order, disk_index)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn load_stealth_memos(data_dir: &Path) -> BTreeMap<Address, Vec<u8>> {
+    load_stealth_memos_bounded(data_dir, MAX_HOT_STEALTH_CACHE, |_| true).0
 }
 
 fn compact_stealth_memos(data_dir: &Path, memos: &BTreeMap<Address, Vec<u8>>) {
@@ -909,15 +1129,16 @@ fn compact_stealth_memos(data_dir: &Path, memos: &BTreeMap<Address, Vec<u8>>) {
 }
 
 /// Appends a single framed stealth memo record (`32 B addr || 1 B len || memo`) without rewriting
-/// the entire file synchronously (`H-6`); synced periodically via [`sync_stealth_files`].
-pub(super) fn append_stealth_memo(
+/// the entire file synchronously (`H-6`), returning its byte offset for `StealthIndexedLog`'s
+/// disk fallback index (`RB1-H4`).
+pub(super) fn append_stealth_memo_indexed(
     data_dir: &Path,
     one_time_address: &Address,
     encrypted_memo: &[u8],
-) {
+) -> Option<u64> {
     let mut rec = Vec::with_capacity(STEALTH_MEMO_HEADER_BYTES + encrypted_memo.len());
     if encode_stealth_memo_record_into(one_time_address, encrypted_memo, &mut rec).is_err() {
-        return;
+        return None;
     }
     let path = data_dir.join(STEALTH_MEMOS_FILE);
     let mut opts = fs::OpenOptions::new();
@@ -927,32 +1148,120 @@ pub(super) fn append_stealth_memo(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    if let Ok(mut f) = opts.open(&path) {
-        let _ = f.write_all(&rec);
-    }
+    let mut f = opts.open(&path).ok()?;
+    let offset = f.metadata().ok()?.len();
+    f.write_all(&rec).ok()?;
+    Some(offset)
 }
 
-pub(super) fn load_stealth_v3_meta(data_dir: &Path) -> StealthV3Meta {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn append_stealth_memo(
+    data_dir: &Path,
+    one_time_address: &Address,
+    encrypted_memo: &[u8],
+) {
+    let _ = append_stealth_memo_indexed(data_dir, one_time_address, encrypted_memo);
+}
+
+/// Streams `stealth_v3_meta.bin` in bounded RAM (`O(max_hot)` hot entries + compact byte-offset
+/// disk index), truncates any torn trailing record (`[HIGH-3]`), and enforces **first-wins**
+/// (`NODE-H3`, `RB1-H4`, `HI-27`) so an attacker can NEVER overwrite an evicted live unspent V3
+/// entry by appending a forged duplicate!
+pub(super) fn load_stealth_v3_meta_bounded(
+    data_dir: &Path,
+    max_hot: usize,
+    mut keep_addr: impl FnMut(&Address) -> bool,
+) -> BoundedStealthV3MetaLoad {
     let path = data_dir.join(STEALTH_V3_META_FILE);
-    let Ok(raw) = fs::read(&path) else {
-        return StealthV3Meta::new();
+    let Ok(file) = fs::File::open(&path) else {
+        return (StealthV3Meta::new(), VecDeque::new(), BTreeMap::new());
     };
-    let clean_len = stealth_v3_meta_clean_len(&raw);
-    if clean_len < raw.len()
+    let file_len = file.metadata().map_or(0, |m| m.len());
+    let mut reader = BufReader::new(file);
+    let mut hot_map: StealthV3Meta = StealthV3Meta::new();
+    let mut hot_order: VecDeque<(Address, Hash32)> = VecDeque::new();
+    let mut disk_index: BTreeMap<(Address, Hash32), u64> = BTreeMap::new();
+    let mut seen_all: BTreeSet<(Address, Hash32)> = BTreeSet::new();
+    let mut offset = 0u64;
+    let mut clean_len = 0u64;
+    let cap = max_hot.max(1);
+
+    let mut hdr = [0u8; STEALTH_V3_META_HEADER_BYTES];
+    loop {
+        if offset.saturating_add(STEALTH_V3_META_HEADER_BYTES as u64) > file_len {
+            break;
+        }
+        if reader.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let out_len = u16::from_le_bytes([hdr[80], hdr[81]]) as usize;
+        let rec_len = (STEALTH_V3_META_HEADER_BYTES + out_len) as u64;
+        if out_len > xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES
+            || offset.saturating_add(rec_len) > file_len
+        {
+            break;
+        }
+        let mut out_ct = vec![0u8; out_len];
+        if reader.read_exact(&mut out_ct).is_err() {
+            break;
+        }
+        let rec_offset = offset;
+        offset = offset.saturating_add(rec_len);
+        clean_len = offset;
+
+        let mut addr_bytes = [0u8; 32];
+        addr_bytes.copy_from_slice(&hdr[..32]);
+        let mut key_bytes = [0u8; 32];
+        key_bytes.copy_from_slice(&hdr[32..64]);
+        let mut janus_tag = [0u8; 16];
+        janus_tag.copy_from_slice(&hdr[64..80]);
+
+        let addr = Address::from_bytes(addr_bytes);
+        let entry_key = (addr, Hash32::from_bytes(key_bytes));
+        // NODE-H3 first-wins replay (`RB1-H4`): ignore later appended duplicate records!
+        if !seen_all.insert(entry_key) || !keep_addr(&addr) {
+            continue;
+        }
+        disk_index.insert(entry_key, rec_offset);
+        if hot_map.len() >= cap
+            && let Some(evict) = hot_order.pop_front()
+        {
+            hot_map.remove(&evict);
+        }
+        hot_map.insert(entry_key, (janus_tag, out_ct));
+        hot_order.push_back(entry_key);
+    }
+
+    if clean_len < file_len
         && let Ok(f) = fs::OpenOptions::new().write(true).open(&path)
     {
-        let _ = f.set_len(clean_len as u64);
+        let _ = f.set_len(clean_len);
         let _ = f.sync_data();
     }
-    let map = decode_stealth_v3_meta_bytes(&raw[..clean_len]);
-    let live_bytes: usize = map
-        .values()
-        .map(|(_, ct)| STEALTH_V3_META_HEADER_BYTES + ct.len())
-        .sum();
-    if clean_len > live_bytes.saturating_mul(2) && !map.is_empty() {
-        compact_stealth_v3_meta(data_dir, &map);
+    // Compact ONLY when every live record fits inside `hot_map` (never discard disk-only live
+    // records evicted past `max_hot`)!
+    if disk_index.len() == hot_map.len() && !hot_map.is_empty() {
+        let live_bytes: u64 = hot_map
+            .values()
+            .map(|(_, ct)| (STEALTH_V3_META_HEADER_BYTES + ct.len()) as u64)
+            .sum();
+        if clean_len > live_bytes.saturating_mul(2) {
+            compact_stealth_v3_meta(data_dir, &hot_map);
+            let mut new_offset = 0u64;
+            disk_index.clear();
+            for (&entry_key, (_, ct)) in &hot_map {
+                disk_index.insert(entry_key, new_offset);
+                new_offset =
+                    new_offset.saturating_add((STEALTH_V3_META_HEADER_BYTES + ct.len()) as u64);
+            }
+        }
     }
-    map
+    (hot_map, hot_order, disk_index)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn load_stealth_v3_meta(data_dir: &Path) -> StealthV3Meta {
+    load_stealth_v3_meta_bounded(data_dir, MAX_STEALTH_V3_META_ENTRIES, |_| true).0
 }
 
 fn compact_stealth_v3_meta(data_dir: &Path, meta: &StealthV3Meta) {
@@ -960,13 +1269,15 @@ fn compact_stealth_v3_meta(data_dir: &Path, meta: &StealthV3Meta) {
     let _ = xcr_durable_fs::replace_file_durably(&data_dir.join(STEALTH_V3_META_FILE), &out);
 }
 
-pub(super) fn append_stealth_v3_meta(
+/// Appends one framed V3 metadata record to `stealth_v3_meta.bin` and returns its byte offset
+/// for `StealthIndexedLog`'s first-wins disk index (`RB1-H4`, `HI-27`).
+pub(super) fn append_stealth_v3_meta_indexed(
     data_dir: &Path,
     one_time_address: &Address,
     key: &Hash32,
     janus_tag: &[u8; 16],
     out_ciphertext: &[u8],
-) {
+) -> Option<u64> {
     let mut rec = Vec::with_capacity(STEALTH_V3_META_HEADER_BYTES + out_ciphertext.len());
     if encode_stealth_v3_meta_record_into(
         one_time_address,
@@ -977,7 +1288,7 @@ pub(super) fn append_stealth_v3_meta(
     )
     .is_err()
     {
-        return;
+        return None;
     }
     let path = data_dir.join(STEALTH_V3_META_FILE);
     let mut opts = fs::OpenOptions::new();
@@ -987,7 +1298,20 @@ pub(super) fn append_stealth_v3_meta(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    if let Ok(mut f) = opts.open(&path) {
-        let _ = f.write_all(&rec);
-    }
+    let mut f = opts.open(&path).ok()?;
+    let offset = f.metadata().ok()?.len();
+    f.write_all(&rec).ok()?;
+    Some(offset)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn append_stealth_v3_meta(
+    data_dir: &Path,
+    one_time_address: &Address,
+    key: &Hash32,
+    janus_tag: &[u8; 16],
+    out_ciphertext: &[u8],
+) {
+    let _ =
+        append_stealth_v3_meta_indexed(data_dir, one_time_address, key, janus_tag, out_ciphertext);
 }

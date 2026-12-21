@@ -96,7 +96,7 @@ mod tests {
     use super::*;
     use crate::keystore_v6::{
         is_encrypted_wallet_bytes, is_paired_wallet_bytes, keystore_needs_upgrade,
-        seal_paired_wallet, unseal_keystore,
+        open_wallet_bytes, seal_paired_wallet,
     };
 
     #[test]
@@ -109,20 +109,20 @@ mod tests {
         assert!(is_encrypted_wallet_bytes(&sealed));
         assert!(keystore_needs_upgrade(&sealed));
         assert_eq!(
-            unseal_keystore(&sealed, None).err(),
+            open_wallet_bytes(&sealed, None).err(),
             Some(KeystoreError::PasswordRequired)
         );
         assert_eq!(
-            unseal_keystore(&sealed, Some("wrong-pass")).err(),
+            open_wallet_bytes(&sealed, Some("wrong-pass")).err(),
             Some(KeystoreError::InvalidPassword)
         );
         let mut tampered = sealed;
         tampered[40] ^= 0x80;
         assert_eq!(
-            unseal_keystore(&tampered, Some("correct-horse-battery")).err(),
+            open_wallet_bytes(&tampered, Some("correct-horse-battery")).err(),
             Some(KeystoreError::InvalidPassword)
         );
-        let unlocked = unseal_keystore(&sealed, Some("correct-horse-battery")).unwrap();
+        let unlocked = open_wallet_bytes(&sealed, Some("correct-horse-battery")).unwrap();
         assert_eq!(unlocked.as_bytes(), &orig);
     }
 
@@ -137,11 +137,11 @@ mod tests {
         assert!(is_encrypted_wallet_bytes(&v1));
         assert!(keystore_needs_upgrade(&v1));
         assert_eq!(
-            unseal_keystore(&v1, Some("wrong")).err(),
+            open_wallet_bytes(&v1, Some("wrong")).err(),
             Some(KeystoreError::InvalidPassword)
         );
         assert_eq!(
-            unseal_keystore(&v1, Some("legacy-passphrase"))
+            open_wallet_bytes(&v1, Some("legacy-passphrase"))
                 .unwrap()
                 .as_bytes(),
             &orig
@@ -152,7 +152,7 @@ mod tests {
         assert!(is_encrypted_wallet_bytes(&v6));
         assert!(!keystore_needs_upgrade(&v6));
         assert_eq!(
-            unseal_keystore(&v6, Some("paired-passphrase"))
+            open_wallet_bytes(&v6, Some("paired-passphrase"))
                 .unwrap()
                 .as_bytes(),
             &orig
@@ -163,6 +163,6 @@ mod tests {
         plain[8..].copy_from_slice(&orig);
         assert!(!is_encrypted_wallet_bytes(&plain));
         assert!(!keystore_needs_upgrade(&plain));
-        assert_eq!(unseal_keystore(&plain, None).unwrap().as_bytes(), &orig);
+        assert_eq!(open_wallet_bytes(&plain, None).unwrap().as_bytes(), &orig);
     }
 }

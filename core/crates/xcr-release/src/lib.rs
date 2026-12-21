@@ -53,6 +53,7 @@ pub mod archive_manifest;
 pub mod build_hash;
 pub mod desktop_update;
 pub mod node_update;
+pub mod operational_pins;
 pub mod release_authority;
 pub mod release_handover;
 pub mod release_succession;
@@ -72,15 +73,17 @@ pub use desktop_update::{
 };
 pub use node_update::{
     BinaryChunkTree, CUSTODIAN_INACTIVITY_SUNSET_EPOCHS, CanaryWave, ComputeAttestedRelease,
-    EMERGENCY_PATCH_GRACE_EPOCHS, FOUNDER_RELEASE_KEY_SUNSET_EPOCHS, MAX_NODE_RELEASE_BINARY_BYTES,
-    MAX_NODE_RELEASE_MANIFEST_BYTES, NODE_RELEASE_CHUNK_BYTES, NODE_RELEASE_MANIFEST_FORMAT,
-    NodeBinaryArtifact, NodeReleaseManifest, PlatformTarget, REPRODUCIBLE_BUILD_SUPERMAJORITY_BPS,
-    ReleaseInstallContext, ReleaseInstallRefused, ReleaseInstallVerdict,
-    ReproducibleBuildAttestation, check_frozen_mainnet_release, check_frozen_mainnet_rule_entries,
-    chunk_leaf_hash, effective_release_phase, required_release_grace_epochs, verify_binary_chunk,
+    EMERGENCY_PATCH_GRACE_EPOCHS, FOUNDER_RELEASE_KEY_SUNSET_EPOCHS, MAX_CANARY_COHORT_NODES,
+    MAX_NODE_RELEASE_BINARY_BYTES, MAX_NODE_RELEASE_MANIFEST_BYTES, NODE_RELEASE_CHUNK_BYTES,
+    NODE_RELEASE_MANIFEST_FORMAT, NodeBinaryArtifact, NodeReleaseManifest, PlatformTarget,
+    REPRODUCIBLE_BUILD_SUPERMAJORITY_BPS, ReleaseInstallContext, ReleaseInstallRefused,
+    ReleaseInstallVerdict, ReproducibleBuildAttestation, check_frozen_mainnet_release,
+    check_frozen_mainnet_rule_entries, chunk_leaf_hash, effective_release_phase,
+    required_release_grace_epochs, rollout_schedule_for_node_at_scale, verify_binary_chunk,
     verify_release_authority_at_epoch, verify_release_authority_at_epoch_with_sunset,
     verify_release_installable,
 };
+pub use operational_pins::{MainnetOperationalPins, OPERATIONAL_PRACTICE_NETWORK_RUN};
 pub use release_authority::{
     MAX_RELEASE_MULTISIG_SIG_BYTES, MAX_RELEASE_POLICY_SIGNERS, MAX_RELEASE_POLICY_THRESHOLD,
     MAX_RELEASE_SINGLE_SIG_BYTES, OFFICIAL_RELEASE_AUTHORITY_KEY_HEX,

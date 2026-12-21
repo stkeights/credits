@@ -1,3 +1,37 @@
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
 //! One deterministic run of every planned Credits feature beside the supply-floor economy.
 //!
 //! Money moves only in [`Economy::step`]. Forwarding pay is live at Mainnet genesis
@@ -100,7 +134,7 @@ const TEST_SUPPLY_FLOOR_BPS: u16 = 5_000;
 
 /// Runs burn-outruns-issuance for `years` on the local test supply floor and records one row per year.
 ///
-/// The floor is the one [`Economy`] settles via [`TEST_SUPPLY_FLOOR_BPS`], so a burn that
+/// The floor is the one [`Economy`] settles via `TEST_SUPPLY_FLOOR_BPS`, so a burn that
 /// outruns issuance cannot shrink supply by more than one epoch of the 15% burn.
 pub fn run_all_features(years: u64) -> Result<Vec<AllFeaturesYearRow>, Violation> {
     let rules = RuleSchedule::for_network(NetworkProfile::Mainnet);
@@ -601,10 +635,10 @@ impl FeatureSim {
             0,
             1,
         ));
-        if !matches!(IpSubnetBucket::of_ip(ip), IpSubnetBucket::V6Slash32(_)) {
+        if !matches!(IpSubnetBucket::of_ip(ip), IpSubnetBucket::V6Slash48(_)) {
             return Err(violation(
                 self.economy.epoch,
-                "an IPv6 address was not a /32 bucket",
+                "an IPv6 address was not a /48 bucket",
             ));
         }
         // Seat caps are not coins. Overlay locators are outside the three crates; they add none.

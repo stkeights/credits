@@ -178,6 +178,25 @@ impl PeerEndpointStore {
         self.put_from(record, None, now)
     }
 
+    /// Validates that `record` carries at least one routable direct address (non-zero port,
+    /// routable DHT IP, canonicalized in place) OR at least one non-self relay peer, and zero
+    /// malformed/unroutable direct addresses (`LO-08`).
+    pub(crate) fn has_valid_routable_endpoints(record: &mut PeerEndpointRecord) -> bool {
+        if record.direct_addrs.is_empty() && record.relay_peers.is_empty() {
+            return false;
+        }
+        if record.relay_peers.contains(&record.address) {
+            return false;
+        }
+        for addr in &mut record.direct_addrs {
+            *addr = crate::canonical_peer_addr(*addr);
+            if addr.port() == 0 || !is_routable_dht_ip(&addr.ip()) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Like [`Self::put`], additionally accounting for the transport `sender_addr` subnet when
     /// enforcing per-subnet caps on relay-only submissions.
     pub fn put_from(
@@ -186,23 +205,16 @@ impl PeerEndpointStore {
         sender_addr: Option<SocketAddr>,
         now: Instant,
     ) -> bool {
-        if record.direct_addrs.is_empty() && record.relay_peers.is_empty() {
-            return false;
-        }
         if let Some(cur) = self.current_epoch
             && !Self::epoch_is_fresh(record.epoch, cur)
         {
             return false;
         }
-        if record.relay_peers.contains(&record.address) {
+        if !Self::has_valid_routable_endpoints(&mut record) {
             return false;
         }
         let mut record_subnets: BTreeSet<SubnetBucket> = BTreeSet::new();
-        for addr in &mut record.direct_addrs {
-            *addr = crate::canonical_peer_addr(*addr);
-            if addr.port() == 0 || !is_routable_dht_ip(&addr.ip()) {
-                return false;
-            }
+        for addr in &record.direct_addrs {
             let sb = subnet_bucket(&addr.ip());
             if sb != SubnetBucket::Loopback {
                 record_subnets.insert(sb);
@@ -746,9 +758,10 @@ impl KademliaQueryDriver {
         }
         cand.state = CandidateState::Responded;
         let current_epoch = self.current_epoch;
-        if let Some(rec) = record
+        if let Some(mut rec) = record
             && rec.address == query.target
             && current_epoch.is_none_or(|cur| PeerEndpointStore::epoch_is_fresh(rec.epoch, cur))
+            && PeerEndpointStore::has_valid_routable_endpoints(&mut rec)
             && rec.verify()
         {
             let done = self
@@ -1333,6 +1346,101 @@ mod tests {
         assert!(next3.is_empty());
         let res = done3.expect("fresh Epoch-20 record must complete LookupPeerEndpoint");
         assert_eq!(res.endpoint_record, Some(fresh_epoch20));
+        assert_eq!(driver.active_query_count(), 0);
+    }
+
+    #[test]
+    fn on_endpoint_record_reply_ignores_empty_or_unroutable_endpoints_and_continues_lo_08() {
+        let t0 = Instant::now();
+        let target_seed = [0x99; 32];
+        let mut kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, target_seed);
+
+        // 1. Validly signed record with EMPTY direct_addrs AND EMPTY relay_peers.
+        let mut empty_rec = PeerEndpointRecord {
+            address: kp.address(),
+            epoch: EpochId(10),
+            seq: 1,
+            nat_kind: 1,
+            direct_addrs: Vec::new(),
+            relay_peers: Vec::new(),
+            public_key: kp.public_key(),
+            signature: Vec::new(),
+        };
+        assert!(empty_rec.sign(&mut kp));
+        assert!(empty_rec.verify());
+
+        // 2. Validly signed record with UNROUTABLE / port-0 direct address.
+        let mut unroutable_rec = PeerEndpointRecord {
+            address: kp.address(),
+            epoch: EpochId(10),
+            seq: 2,
+            nat_kind: 1,
+            direct_addrs: vec!["0.0.0.0:0".parse().unwrap()],
+            relay_peers: Vec::new(),
+            public_key: kp.public_key(),
+            signature: Vec::new(),
+        };
+        assert!(unroutable_rec.sign(&mut kp));
+        assert!(unroutable_rec.verify());
+
+        // 3. Validly signed record with routable direct address.
+        let valid_rec = make_signed_record(
+            target_seed,
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+            10,
+            3,
+            "203.0.113.77:9501".parse().unwrap(),
+        );
+
+        let mut driver = KademliaQueryDriver::new(None);
+        driver.set_current_epoch(EpochId(10));
+        let bad_peer_1 = make_peer(0x60, 1, 50, 1);
+        let bad_peer_2 = make_peer(0x60, 2, 51, 1);
+        let good_peer = make_peer(0x60, 3, 52, 1);
+
+        let (qid, rpcs) = driver.start_lookup_endpoint(
+            valid_rec.address,
+            vec![bad_peer_1.clone(), bad_peer_2.clone()],
+            t0,
+        );
+        assert_eq!(rpcs.len(), 2);
+
+        let (next1, done1) = driver.on_endpoint_record_reply(
+            qid,
+            bad_peer_1.address,
+            Some(empty_rec),
+            vec![good_peer.clone()],
+            t0 + Duration::from_millis(10),
+        );
+        assert!(
+            done1.is_none(),
+            "empty-endpoint record must NOT terminate LookupPeerEndpoint early"
+        );
+        assert_eq!(next1.len(), 1);
+        assert_eq!(next1[0].to_peer.address, good_peer.address);
+
+        let (_, done2) = driver.on_endpoint_record_reply(
+            qid,
+            bad_peer_2.address,
+            Some(unroutable_rec),
+            Vec::new(),
+            t0 + Duration::from_millis(20),
+        );
+        assert!(
+            done2.is_none(),
+            "unroutable-endpoint record must NOT terminate LookupPeerEndpoint early"
+        );
+        assert_eq!(driver.active_query_count(), 1);
+
+        let (_, done3) = driver.on_endpoint_record_reply(
+            qid,
+            good_peer.address,
+            Some(valid_rec.clone()),
+            Vec::new(),
+            t0 + Duration::from_millis(30),
+        );
+        let res = done3.expect("valid routable record must complete LookupPeerEndpoint");
+        assert_eq!(res.endpoint_record, Some(valid_rec));
         assert_eq!(driver.active_query_count(), 0);
     }
 }

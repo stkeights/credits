@@ -93,7 +93,9 @@ const SEAL_VOTES_FILE: &str = "seal_votes.bin";
 /// Durable write-before-broadcast record of this node's active round proposal (`[MED-2]`).
 use xcr_state::disk_formats::{PROPOSED_SEAL_FILE, decode_proposed_seal, encode_proposed_seal};
 /// Decided seals kept for peers that missed them.
-const DECIDED_SEALS_KEPT: usize = 8;
+pub(super) const DECIDED_SEALS_KEPT: usize = 8;
+/// Shortest gap between repeated catch-up sync attempts triggered by detected state divergence (`C1`).
+const DIVERGENCE_SYNC_COOLDOWN: Duration = Duration::from_millis(500);
 /// Proposed seals a node keeps the contents of in one epoch.
 const MAX_SEAL_BODIES: usize = 32;
 /// Proposals a validator holds at once while it waits to see the fees they settle.
@@ -177,6 +179,7 @@ pub(super) fn release_known_work_grace() -> (u64, u64) {
     )
 }
 
+pub(in crate::mesh_node) use catch_up::detect_seal_state_divergence;
 pub(in crate::mesh_node) use judging::{SealPlace, epoch_interval_ms, header_of};
 use judging::{Verdict, *};
 use known_work::*;
@@ -227,6 +230,16 @@ struct DecidedSeal {
     commit: Option<P2pMessage>,
 }
 
+/// Detected state divergence against a verified committee `SealCertificate` for the active epoch:
+/// more than one third of the committee attested a different post-opening-seal commitment than
+/// this node holds, so this node halts local seal votes and syncs the canonical state (`C1`).
+pub(super) struct StateDivergence {
+    pub(super) epoch: EpochId,
+    pub(super) canonical_commitment: xcr_primitives::StateCommitment,
+    pub(super) detected_at: Instant,
+    pub(super) prover: Option<SocketAddr>,
+}
+
 /// Everything the node keeps about sealing: the vote on the active epoch's seal, the work it
 /// expects that seal to credit, and the last few seals for peers that missed them.
 pub(crate) struct SealAgreement {
@@ -245,6 +258,11 @@ pub(crate) struct SealAgreement {
     /// epoch this node has not: the epoch and the peer that proved it. A node syncs the whole
     /// state only with such proof (a share from a later epoch proves nothing).
     proven_behind: Option<(EpochId, SocketAddr)>,
+    /// Active state divergence proven by `> 1/3` committee weight in a verified `SealCertificate`,
+    /// halting local seal voting until certified state sync heals it (`C1`).
+    pub(super) state_diverged: Option<StateDivergence>,
+    /// Cooldown timestamp for periodic catch-up sync retries while `state_diverged` is active.
+    last_divergence_sync_try: Option<Instant>,
     last_reply: BTreeMap<SocketAddr, Instant>,
 }
 
@@ -259,6 +277,8 @@ impl SealAgreement {
             behind_since: None,
             catch_up_asked: BTreeMap::new(),
             proven_behind: None,
+            state_diverged: None,
+            last_divergence_sync_try: None,
             last_reply: BTreeMap::new(),
         }
     }
@@ -271,6 +291,8 @@ impl SealAgreement {
         self.behind_since = None;
         self.catch_up_asked.clear();
         self.proven_behind = None;
+        self.state_diverged = None;
+        self.last_divergence_sync_try = None;
     }
 
     fn remember(&mut self, seal: DecidedSeal) {
@@ -292,8 +314,33 @@ impl NodeState {
             .then_some(self.config.cfg.epoch_interval)
     }
 
-    /// Where a seal for the active epoch sits: its epoch and seed, the seal before it (the last
-    /// one this node applied) and the Security Endurance Pool before it.
+    /// Where a seal for the active epoch sits, computing `proven_miners` strictly over the
+    /// verified seal directory (`O(|verified|)`, zero full `miner_balances` scan).
+    pub(in crate::mesh_node) fn seal_place_for_verified(
+        &self,
+        verified: &VerifiedSeal,
+    ) -> SealPlace<'_> {
+        SealPlace {
+            chain: self.config.chain,
+            shard_id: self.consensus.active_shard_id,
+            rules: &self.config.rules,
+            epoch: self.consensus.active_epoch,
+            epoch_seed: self.consensus.active_epoch_seed,
+            prev_seal_id: self.durability.seal_chain.last_seal_id(&self.config.chain),
+            prev_cumulative_ponc_work: self
+                .durability
+                .seal_chain
+                .last()
+                .map_or(0, |link| link.header.cumulative_ponc_work),
+            endurance: self.consensus.endurance_pool,
+            supply: supply_before_seal(&self.durability.ledger),
+            current_committee: self.consensus.committee.as_ref(),
+            proven_miners: proven_miners_for_seal(&self.durability.ledger, verified),
+        }
+    }
+
+    /// Test-only helper constructing a [`SealPlace`] without an explicit [`VerifiedSeal`].
+    #[cfg(test)]
     pub(in crate::mesh_node) fn seal_place(&self) -> SealPlace<'_> {
         SealPlace {
             chain: self.config.chain,
@@ -310,7 +357,10 @@ impl NodeState {
             endurance: self.consensus.endurance_pool,
             supply: supply_before_seal(&self.durability.ledger),
             current_committee: self.consensus.committee.as_ref(),
-            proven_miners: proven_miners_of(&self.durability.ledger),
+            proven_miners: proven_miners_for_candidates(
+                &self.durability.ledger,
+                self.durability.ledger.miner_balances.keys(),
+            ),
         }
     }
 }

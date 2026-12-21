@@ -768,7 +768,7 @@ impl SegmentedOwnerOnlyStore {
         }
 
         if self.config.sync_on_append {
-            active_file.sync_data()?;
+            xcr_durable_fs::sync_file_strict(&active_file)?;
         }
         drop(active_file);
         let _ = &active_path;

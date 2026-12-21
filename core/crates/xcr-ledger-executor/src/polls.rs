@@ -53,36 +53,22 @@ pub use xcr_state_transition::polls::POLLS_NOT_ON_THIS_NETWORK;
 
 /// [`execute_polls_rpc_at`] under the local devnet's genesis rules, for tests.
 #[cfg(test)]
-#[allow(deprecated)]
 pub fn execute_polls_rpc(
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
     unsettled_fee_bits: &mut i128,
 ) -> io::Result<(NodeRpcResponse, bool)> {
-    execute_polls_rpc_with_rules(
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    execute_polls_rpc_at(
         &crate::test_chain(),
         req,
         ledger,
         unsettled_fee_bits,
         &crate::test_genesis_rules(),
+        now_unix,
     )
-}
-
-#[deprecated(
-    since = "0.5.8",
-    note = "reads wall-clock SystemTime::now(); pass deterministic seal time via execute_polls_rpc_at(..., now_unix) instead (BI-M05)"
-)]
-pub fn execute_polls_rpc_with_rules(
-    chain: &ChainDomain,
-    req: &NodeRpcRequest,
-    ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i128,
-    rules: &ProtocolRules,
-) -> io::Result<(NodeRpcResponse, bool)> {
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    execute_polls_rpc_at(chain, req, ledger, unsettled_fee_bits, rules, now_unix)
 }
 
 /// Runs a poll or deposit-filter request at `now_unix`, or hands it to the pools.

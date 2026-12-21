@@ -200,6 +200,9 @@ pub(crate) struct Reassembly {
     /// `true` iff this reassembly was initiated by an authenticated `XQF3` fragment; strictly
     /// isolates `XQF2` vs `XQF3` so unauthenticated fragments can never contaminate `XQF3` buffers.
     pub(super) is_authenticated: bool,
+    /// Key epoch that authenticated this `XQF3` entry (`0` for unauthenticated `XQF2`), isolating
+    /// in-flight `prev_frag_rx_key` reassemblies from post-rekey `frag_rx_key` reassemblies (`MD-12`).
+    pub(super) auth_key_epoch: u64,
     pub(super) payload_bytes: usize,
     /// Total memory budget charged for this assembly (entry overhead + per-chunk overhead + payload).
     pub(super) stored_bytes: usize,
@@ -248,6 +251,10 @@ pub(crate) struct Reassembler {
     committee_meta: PoolMeta,
     known_meta: PoolMeta,
     unknown_meta: PoolMeta,
+    /// Authenticated `(peer, message_id, auth_key_epoch)` entries expired during ANY `absorb_tiered`
+    /// call (including unauthenticated `XQF2` arrivals!) so `S4-14` `FragReplayWindow` recording
+    /// can NEVER be bypassed (`MD-12`).
+    pending_expired_auth: Vec<(SocketAddr, u64, u64)>,
 }
 
 impl Reassembler {
@@ -278,6 +285,21 @@ impl Reassembler {
         datagram: &[u8],
         now: Instant,
     ) -> Option<Vec<u8>> {
+        self.absorb_tiered_with_epoch(src, tier, datagram, 0, now)
+    }
+
+    /// Absorbs one fragment datagram bound to `auth_key_epoch` (`0` for unauthenticated `XQF2`)
+    /// into its strictly isolated [`ReassemblyTier`] pool, ALWAYS recording any expired
+    /// authenticated `XQF3` entries into `self.pending_expired_auth` even when the triggering
+    /// datagram is an unauthenticated `XQF2` frame (`MD-12`).
+    pub(super) fn absorb_tiered_with_epoch(
+        &mut self,
+        src: SocketAddr,
+        tier: ReassemblyTier,
+        datagram: &[u8],
+        auth_key_epoch: u64,
+        now: Instant,
+    ) -> Option<Vec<u8>> {
         let parsed = parse_fragment(datagram)?;
         if parsed.is_authenticated && tier == ReassemblyTier::Unauthenticated {
             return None;
@@ -289,9 +311,20 @@ impl Reassembler {
         let chunk = parsed.chunk;
         let is_authenticated = parsed.is_authenticated;
 
-        // O(1) amortized head-expiry of timed-out entries on all 3 isolated pools.
-        Self::expire_stale(&mut self.committee_pending, &mut self.committee_meta, now);
-        Self::expire_stale(&mut self.known_pending, &mut self.known_meta, now);
+        // O(1) amortized head-expiry of timed-out entries on all 3 isolated pools: ALWAYS record
+        // expired authenticated `XQF3` entries into `self.pending_expired_auth` (`MD-12`)!
+        Self::expire_stale_collecting(
+            &mut self.committee_pending,
+            &mut self.committee_meta,
+            now,
+            Some(&mut self.pending_expired_auth),
+        );
+        Self::expire_stale_collecting(
+            &mut self.known_pending,
+            &mut self.known_meta,
+            now,
+            Some(&mut self.pending_expired_auth),
+        );
         Self::expire_stale(&mut self.unknown_pending, &mut self.unknown_meta, now);
 
         let key = (src, message_id);
@@ -349,6 +382,7 @@ impl Reassembler {
                     parts: BTreeMap::new(),
                     expected_count: count,
                     is_authenticated,
+                    auth_key_epoch,
                     payload_bytes: 0,
                     stored_bytes: REASSEMBLY_ENTRY_OVERHEAD_BYTES,
                     started: now,
@@ -368,7 +402,10 @@ impl Reassembler {
 
         let need_insert = {
             let entry = pool.get(&key)?;
-            if entry.expected_count != count || entry.is_authenticated != is_authenticated {
+            if entry.expected_count != count
+                || entry.is_authenticated != is_authenticated
+                || entry.auth_key_epoch != auth_key_epoch
+            {
                 return None;
             }
             !entry.parts.contains_key(&index)
@@ -411,9 +448,79 @@ impl Reassembler {
         Some(packet)
     }
 
+    /// Returns `true` iff `(src, message_id)` is currently an active, unexpired in-progress
+    /// authenticated `XQF3` reassembly entry in `tier` (`S4-14`).
+    #[cfg(test)]
+    pub(super) fn has_active_authenticated(
+        &self,
+        src: SocketAddr,
+        tier: ReassemblyTier,
+        message_id: u64,
+        now: Instant,
+    ) -> bool {
+        let key = (canonical_peer_addr(src), message_id);
+        let pool = match tier {
+            ReassemblyTier::Committee => &self.committee_pending,
+            ReassemblyTier::Established => &self.known_pending,
+            ReassemblyTier::Unauthenticated => return false,
+        };
+        pool.get(&key).is_some_and(|entry| {
+            entry.is_authenticated
+                && now.saturating_duration_since(entry.started) < REASSEMBLY_TIMEOUT
+        })
+    }
+
+    /// Returns `true` iff `(src, message_id)` is currently an active, unexpired in-progress
+    /// authenticated `XQF3` reassembly entry for `auth_key_epoch` in `tier` (`S4-14`, `MD-12`).
+    pub(super) fn has_active_authenticated_for_epoch(
+        &self,
+        src: SocketAddr,
+        tier: ReassemblyTier,
+        message_id: u64,
+        auth_key_epoch: u64,
+        now: Instant,
+    ) -> bool {
+        let key = (canonical_peer_addr(src), message_id);
+        let pool = match tier {
+            ReassemblyTier::Committee => &self.committee_pending,
+            ReassemblyTier::Established => &self.known_pending,
+            ReassemblyTier::Unauthenticated => return false,
+        };
+        pool.get(&key).is_some_and(|entry| {
+            entry.is_authenticated
+                && entry.auth_key_epoch == auth_key_epoch
+                && now.saturating_duration_since(entry.started) < REASSEMBLY_TIMEOUT
+        })
+    }
+
+    /// Expires timed-out entries across the authenticated (`Committee` and `Established`) pools
+    /// AND drains any previously buffered expired entries recorded during `XQF2` arrivals,
+    /// returning every expired `(peer, message_id, auth_key_epoch)` so callers can mark them
+    /// replayed in [`FragReplayWindow`] (`S4-14`, `MD-12`).
+    pub(super) fn expire_stale_authenticated(
+        &mut self,
+        now: Instant,
+    ) -> Vec<(SocketAddr, u64, u64)> {
+        let mut expired = std::mem::take(&mut self.pending_expired_auth);
+        Self::expire_stale_collecting(
+            &mut self.committee_pending,
+            &mut self.committee_meta,
+            now,
+            Some(&mut expired),
+        );
+        Self::expire_stale_collecting(
+            &mut self.known_pending,
+            &mut self.known_meta,
+            now,
+            Some(&mut expired),
+        );
+        expired
+    }
+
     /// Removes all in-flight committee, established-peer, and unauthenticated assemblies for `peer`.
     pub(super) fn remove_peer(&mut self, peer: SocketAddr) {
         let peer = canonical_peer_addr(peer);
+        self.pending_expired_auth.retain(|&(p, _, _)| p != peer);
         Self::remove_peer_from_pool(&mut self.committee_pending, &mut self.committee_meta, peer);
         Self::remove_peer_from_pool(&mut self.known_pending, &mut self.known_meta, peer);
         Self::remove_peer_from_pool(&mut self.unknown_pending, &mut self.unknown_meta, peer);
@@ -490,6 +597,15 @@ impl Reassembler {
         meta: &mut PoolMeta,
         now: Instant,
     ) {
+        Self::expire_stale_collecting(pool, meta, now, None);
+    }
+
+    fn expire_stale_collecting(
+        pool: &mut HashMap<(SocketAddr, u64), Reassembly>,
+        meta: &mut PoolMeta,
+        now: Instant,
+        mut expired_auth: Option<&mut Vec<(SocketAddr, u64, u64)>>,
+    ) {
         while let Some(&(started, src, msg_id)) = meta.expiry_queue.front() {
             if now.saturating_duration_since(started) < REASSEMBLY_TIMEOUT {
                 break;
@@ -498,8 +614,11 @@ impl Reassembler {
             if pool
                 .get(&(src, msg_id))
                 .is_some_and(|r| r.started == started)
+                && let Some(removed) = Self::remove_entry(pool, meta, (src, msg_id))
+                && removed.is_authenticated
+                && let Some(out) = expired_auth.as_deref_mut()
             {
-                Self::remove_entry(pool, meta, (src, msg_id));
+                out.push((src, msg_id, removed.auth_key_epoch));
             }
         }
         let needs_compact = meta.expiry_queue.len()

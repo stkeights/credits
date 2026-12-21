@@ -41,32 +41,65 @@
 //! - `offline-relay-sign`: sign a complete relayed payment (`xcrrelay1_...`) offline
 //! - `offline-relay-submit`: pass on someone else's `xcrrelay1_...` or `xcroffline1_...` code
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use xcr_cli::offline::{self, OfflineAction, OfflineCtx, OfflineView};
 
 use crate::session::canonical_network_tag;
 use crate::{CliOpts, clean_term, clean_term_multiline, fail};
 
-fn offline_dir(opts: &CliOpts) -> &Path {
-    opts.node_data_dir.as_deref().unwrap_or_else(|| {
-        opts.wallet_path
+/// Role-scoped offline storage directory (`HI-30`): routes `SlotRole::Decoy` into an isolated
+/// owner-only scratch directory via [`xcr_cli::SidecarScope::for_role`] so duress sessions NEVER
+/// place `offline-<decoy>-<net>.dat` beside primary `offline-<real>-<net>.dat`.
+pub(crate) fn offline_dir_for_role(
+    opts_data_dir: Option<&Path>,
+    wallet_path: &Path,
+    net_seed: &[u8; 32],
+    role: xcr_sdk::SlotRole,
+    network: xcr_consensus::NetworkProfile,
+) -> PathBuf {
+    if role.is_decoy() {
+        let scoped = xcr_cli::SidecarScope::for_role(wallet_path, net_seed, role).resolve_path(
+            wallet_path,
+            network,
+            xcr_cli::SidecarKind::OfflineBook,
+        );
+        let dir = scoped
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
-    })
+            .to_path_buf();
+        let _ = xcr_secrets::create_owner_only_dir(&dir);
+        dir
+    } else {
+        opts_data_dir
+            .unwrap_or_else(|| {
+                wallet_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+            })
+            .to_path_buf()
+    }
 }
 
 fn run_offline_action(opts: &CliOpts, action: OfflineAction) -> (String, OfflineView) {
     let unlocked = opts
         .unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("{} failed opening wallet: {e}", opts.cmd)));
-    let dir = offline_dir(opts);
-    let net_tag = canonical_network_tag(xcr_cli::cli_network());
+    let network = xcr_cli::cli_network();
+    let dir = offline_dir_for_role(
+        opts.node_data_dir.as_deref(),
+        opts.wallet_path.path(),
+        unlocked.network_seed(),
+        unlocked.role(),
+        network,
+    );
+    let net_tag = canonical_network_tag(network);
     let mut ctx = OfflineCtx {
         seed: Some(*unlocked.network_seed()),
         node: opts.node_addr,
-        dir,
+        dir: &dir,
         network: net_tag,
         now_unix: opts.now_unix,
     };
@@ -116,12 +149,19 @@ pub(crate) fn cmd_offline_accept(opts: &CliOpts) {
     let unlocked = opts
         .unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("offline-accept failed opening wallet: {e}")));
-    let dir = offline_dir(opts);
-    let net_tag = canonical_network_tag(xcr_cli::cli_network());
+    let network = xcr_cli::cli_network();
+    let dir = offline_dir_for_role(
+        opts.node_data_dir.as_deref(),
+        opts.wallet_path.path(),
+        unlocked.network_seed(),
+        unlocked.role(),
+        network,
+    );
+    let net_tag = canonical_network_tag(network);
     let mut ctx = OfflineCtx {
         seed: Some(*unlocked.network_seed()),
         node: opts.node_addr,
-        dir,
+        dir: &dir,
         network: net_tag,
         now_unix: opts.now_unix,
     };
@@ -233,5 +273,45 @@ pub(crate) fn cmd_offline_relay_submit(opts: &CliOpts) {
             println!("Node Reply      : {}", clean_term(&format!("{resp:?}")));
         }
         Err(e) => fail(&format!("offline-relay-submit failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hi30_offline_dir_for_role_isolates_decoy_from_primary_wallet_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_hi30_offline_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        xcr_secrets::create_owner_only_dir(&dir).unwrap();
+        let wallet = dir.join("owner.wallet");
+
+        let primary = offline_dir_for_role(
+            None,
+            &wallet,
+            &[0x11u8; 32],
+            xcr_sdk::SlotRole::Guarded,
+            xcr_consensus::NetworkProfile::Mainnet,
+        );
+        let decoy = offline_dir_for_role(
+            Some(&dir),
+            &wallet,
+            &[0x22u8; 32],
+            xcr_sdk::SlotRole::Decoy,
+            xcr_consensus::NetworkProfile::Mainnet,
+        );
+        assert_eq!(primary, dir);
+        assert_ne!(decoy, primary);
+        assert!(
+            !decoy.starts_with(&dir),
+            "HI-30: decoy offline dir MUST NOT sit inside primary wallet dir"
+        );
+        let _ = std::fs::remove_dir_all(&decoy);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

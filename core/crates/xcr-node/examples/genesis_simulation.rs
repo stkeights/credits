@@ -198,8 +198,11 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
         fn verify_state_proof(
             &self,
             _epoch: EpochId,
+            _worker: &Address,
             _state_root: &Hash32,
             _verified_tx_count: u32,
+            _signal_bits: u32,
+            _release_digest: Option<&Hash32>,
             _proof_digest: &Hash32,
         ) -> bool {
             true
@@ -569,7 +572,7 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
     let state_tree = AuthenticatedStateTree::build(state_leaves.clone());
     let epoch1_committee_root = MobileLightClient::committee_root(&fast_engine.committee);
     let mut mobile_client =
-        MobileLightClient::from_genesis_with_committee_root(&chain, epoch1_committee_root)
+        MobileLightClient::from_pinned_genesis_for_chain(&chain, epoch1_committee_root)
             .expect("pin genesis committee root");
     let epoch1_hdr = EpochStateHeader {
         epoch: EpochId(1),

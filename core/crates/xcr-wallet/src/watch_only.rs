@@ -49,7 +49,7 @@ use crate::node_rpc::{
     DEFAULT_RPC_TIMEOUT, check_monotonic_root_pin, cli_get_status, enforce_monotonic_root_pin,
     node_ip_class, rpc_call, sync_light_client_via_recursive_checkpoint,
 };
-use crate::stealth::{StealthScanOptions, stream_stealth_outputs_since};
+use crate::stealth::StealthScanOptions;
 use crate::wallet_file::{WalletFile, cli_network, load_wallet_seed_with_role_zeroizing};
 
 /// Aggregated read-only treasury audit report across an `Account` and its unspent private stealth
@@ -258,19 +258,25 @@ fn scan_watched_stealth_outputs_streaming(
 ) -> io::Result<Vec<WatchedStealthReceipt>> {
     let mut owned = Vec::new();
     let mut seen_addrs = std::collections::HashSet::new();
-    stream_stealth_outputs_since(node_addr, 0, options, DEFAULT_RPC_TIMEOUT, |batch| {
-        let recs: Vec<xcr_sdk::AnnouncedStealthRecord> = batch
-            .iter()
-            .filter(|(_, rec)| !require_janus_tag || rec.6 != [0u8; 16])
-            .map(|(_, rec)| rec.clone())
-            .collect();
-        for item in desc.scan_watched_outputs(&recs) {
-            if seen_addrs.insert(item.one_time_address) {
-                owned.push(item);
+    crate::stealth::stream_stealth_outputs_since_all_windows(
+        node_addr,
+        0,
+        options,
+        DEFAULT_RPC_TIMEOUT,
+        |batch| {
+            let recs: Vec<xcr_sdk::AnnouncedStealthRecord> = batch
+                .iter()
+                .filter(|(_, rec)| !require_janus_tag || rec.6 != [0u8; 16])
+                .map(|(_, rec)| rec.clone())
+                .collect();
+            for item in desc.scan_watched_outputs(&recs) {
+                if seen_addrs.insert(item.one_time_address) {
+                    owned.push(item);
+                }
             }
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     Ok(owned)
 }
 

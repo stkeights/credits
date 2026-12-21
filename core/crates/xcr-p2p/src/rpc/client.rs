@@ -43,7 +43,6 @@ use crate::{ChannelTag, DatagramEndpoint};
 
 use xcr_primitives::Hash32;
 use xcr_secrets::ZeroizingBytes;
-#[allow(deprecated)]
 use xcr_wire_protocol::rpc::contract_op_id;
 use xcr_wire_protocol::rpc::{
     MAX_COMPACT_HEADERS_PER_REPLY, MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE, NodeRpcRequest,
@@ -276,6 +275,8 @@ pub fn request_accepts_contract_pending(req: &NodeRpcRequest) -> bool {
         | NodeRpcRequest::GetFinalizedLegacyByOwner { .. }
         | NodeRpcRequest::SubmitOmrHint { .. }
         | NodeRpcRequest::FetchOmrDigest { .. }
+        | NodeRpcRequest::SubmitOmrHintChunk { .. }
+        | NodeRpcRequest::FetchOmrDigestChunk { .. }
         | NodeRpcRequest::GetRecursiveCheckpoint { .. }
         | NodeRpcRequest::GetHolderTally { .. }
         | NodeRpcRequest::GetFeeMarket4D { .. }
@@ -289,7 +290,6 @@ pub(crate) fn expected_contract_op_id(req: &NodeRpcRequest) -> Hash32 {
         return *op_id;
     }
     let mut encoded = unwrap_cookie_request(req).encode();
-    #[allow(deprecated)]
     let id = contract_op_id(&encoded);
     xcr_secrets::zeroize_vec(&mut encoded);
     id
@@ -1232,7 +1232,6 @@ mod tests {
                 let (src, pkt) = server.recv_packet().unwrap();
                 let req = NodeRpcRequest::decode(&pkt.frame.payload).unwrap();
                 assert!(matches!(req, NodeRpcRequest::GetStatus));
-                #[allow(deprecated)]
                 let forged_op_id = contract_op_id(&req.encode());
                 let attack = NodeRpcResponse::ContractPending {
                     op_id: forged_op_id,

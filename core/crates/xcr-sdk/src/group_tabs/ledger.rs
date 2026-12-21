@@ -66,7 +66,8 @@ impl TabLedger {
         }
     }
 
-    /// Folds `entries` into a new ledger, stopping at the first one that is refused.
+    /// Folds `entries` into a new ledger offline, stopping at the first one that is refused.
+    /// Fails closed on rotated-account signatures; use [`Self::fold_with_keys`].
     pub fn fold<'a>(
         group: Group,
         entries: impl IntoIterator<Item = &'a SignedExpense>,
@@ -74,6 +75,19 @@ impl TabLedger {
         let mut ledger = Self::new(group);
         for e in entries {
             ledger.apply(e)?;
+        }
+        Ok(ledger)
+    }
+
+    /// Folds `entries` into a new ledger verifying rotated-account signatures against `active_keys`.
+    pub fn fold_with_keys<'a>(
+        group: Group,
+        entries: impl IntoIterator<Item = &'a SignedExpense>,
+        active_keys: &BTreeMap<Address, PublicKey>,
+    ) -> Result<Self, TabError> {
+        let mut ledger = Self::new(group);
+        for e in entries {
+            ledger.apply_with_keys(e, active_keys)?;
         }
         Ok(ledger)
     }
@@ -95,11 +109,24 @@ impl TabLedger {
         self.entry_ids.contains(entry_id)
     }
 
-    /// Verifies `entry` in full and adds it. Refused, leaving the ledger unchanged, if it isn't
-    /// for this group, names a non-member, lacks or has a bad signature, is already in the
-    /// ledger, reuses its payer's sequence number, or would overflow a balance.
+    /// Verifies `entry` in full offline and adds it. Fails closed on rotated-account signatures;
+    /// use [`Self::apply_with_keys`] when rotated members have verified on-chain `active_keys`.
     pub fn apply(&mut self, entry: &SignedExpense) -> Result<(), TabError> {
         entry.verify(&self.group)?;
+        self.apply_verified(entry)
+    }
+
+    /// Verifies `entry` in full against authenticated `active_keys` and adds it.
+    pub fn apply_with_keys(
+        &mut self,
+        entry: &SignedExpense,
+        active_keys: &BTreeMap<Address, PublicKey>,
+    ) -> Result<(), TabError> {
+        entry.verify_with_keys(&self.group, active_keys)?;
+        self.apply_verified(entry)
+    }
+
+    fn apply_verified(&mut self, entry: &SignedExpense) -> Result<(), TabError> {
         let e = &entry.expense;
         let id = e.id();
         if self.entry_ids.contains(&id) {

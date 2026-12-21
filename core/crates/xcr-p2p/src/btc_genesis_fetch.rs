@@ -43,6 +43,7 @@ use xcr_consensus::{
     MAINNET_GENESIS_UNIX, VerifiableGenesisBeacon,
 };
 use xcr_crypto::sha256;
+use xcr_primitives::Hash32;
 
 pub(super) const BTC_MAINNET_MAGIC: [u8; 4] = [0xf9, 0xbe, 0xb4, 0xd9];
 
@@ -223,6 +224,15 @@ pub(super) fn read_btc_msg(stream: &mut TcpStream) -> io::Result<([u8; 12], Vec<
 /// on top of its block, and a peer that does not know the checkpoint answers from somewhere
 /// else on the chain; both fail verification and the next peer is asked.
 pub fn try_fetch_mainnet_bitcoin_genesis_chain() -> Option<BitcoinGenesisChainProof> {
+    try_fetch_mainnet_bitcoin_genesis_chain_with_expected_crossing(None)
+}
+
+/// Like [`try_fetch_mainnet_bitcoin_genesis_chain`], additionally enforcing an optional
+/// `xcr-core`-owned operational `expected_crossing` block hash pin via
+/// [`VerifiableGenesisBeacon::from_mainnet_bitcoin_chain_with_crossing`] (`HI-29`).
+pub fn try_fetch_mainnet_bitcoin_genesis_chain_with_expected_crossing(
+    expected_crossing: Option<&Hash32>,
+) -> Option<BitcoinGenesisChainProof> {
     let checkpoint = MAINNET_BTC_GENESIS_CHECKPOINT?;
     let total_deadline = Instant::now() + MAX_TOTAL_FETCH_DURATION;
     let extra_specs: Vec<String> = std::env::var("XCR_BTC_PEERS")
@@ -247,19 +257,53 @@ pub fn try_fetch_mainnet_bitcoin_genesis_chain() -> Option<BitcoinGenesisChainPr
             break;
         }
         let peer_budget = remaining.min(MAX_PEER_FETCH_DURATION);
-        if let Some(proof) =
-            fetch_from_single_btc_peer_with_deadline(peer_addr, &checkpoint, peer_budget)
-        {
+        if let Some(proof) = fetch_from_single_btc_peer_with_expected_crossing(
+            peer_addr,
+            &checkpoint,
+            peer_budget,
+            expected_crossing,
+        ) {
             return Some(proof);
         }
     }
     None
 }
 
+/// Verifies a candidate [`BitcoinGenesisChainProof`] against the Mainnet checkpoint AND an
+/// optional operational `expected_crossing` pin, returning the canonical shortest proof if valid
+/// (`HI-29`). If `candidate` is `None`, attempts a live fetch via
+/// [`try_fetch_mainnet_bitcoin_genesis_chain_with_expected_crossing`].
+pub fn verify_or_fetch_with_expected_crossing(
+    candidate: Option<&BitcoinGenesisChainProof>,
+    now_unix: u64,
+    expected_crossing: Option<&Hash32>,
+) -> Option<BitcoinGenesisChainProof> {
+    if let Some(proof) = candidate {
+        let (_, crossing) = VerifiableGenesisBeacon::from_mainnet_bitcoin_chain_with_crossing(
+            now_unix,
+            proof,
+            expected_crossing,
+        )
+        .ok()?;
+        return Some(proof.canonical(&crossing));
+    }
+    try_fetch_mainnet_bitcoin_genesis_chain_with_expected_crossing(expected_crossing)
+}
+
+#[cfg(test)]
 pub(super) fn fetch_from_single_btc_peer_with_deadline(
     peer_addr: SocketAddr,
     checkpoint: &BitcoinCheckpoint,
     max_duration: Duration,
+) -> Option<BitcoinGenesisChainProof> {
+    fetch_from_single_btc_peer_with_expected_crossing(peer_addr, checkpoint, max_duration, None)
+}
+
+pub(super) fn fetch_from_single_btc_peer_with_expected_crossing(
+    peer_addr: SocketAddr,
+    checkpoint: &BitcoinCheckpoint,
+    max_duration: Duration,
+    expected_crossing: Option<&Hash32>,
 ) -> Option<BitcoinGenesisChainProof> {
     if max_duration.is_zero() {
         return None;
@@ -340,8 +384,12 @@ pub(super) fn fetch_from_single_btc_peer_with_deadline(
     let now_unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let (_, crossing) =
-        VerifiableGenesisBeacon::from_mainnet_bitcoin_chain(now_unix, &candidate).ok()?;
+    let (_, crossing) = VerifiableGenesisBeacon::from_mainnet_bitcoin_chain_with_crossing(
+        now_unix,
+        &candidate,
+        expected_crossing,
+    )
+    .ok()?;
     Some(candidate.canonical(&crossing))
 }
 
@@ -519,5 +567,20 @@ mod tests {
             "client must stay in headers loop past 16 chatter messages and answer both pings"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn verify_or_fetch_with_expected_crossing_rejects_mismatched_pin_hi_29() {
+        let dummy_chain = BitcoinGenesisChainProof::new(vec![[0u8; 80]; 7]).unwrap();
+        let wrong_pin = Hash32([0xfe; 32]);
+        assert!(
+            verify_or_fetch_with_expected_crossing(
+                Some(&dummy_chain),
+                MAINNET_GENESIS_UNIX + 7_200,
+                Some(&wrong_pin),
+            )
+            .is_none(),
+            "mismatched expected_crossing pin must fail closed"
+        );
     }
 }

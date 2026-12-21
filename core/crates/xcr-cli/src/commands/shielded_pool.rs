@@ -39,13 +39,16 @@ use std::fs;
 
 use xcr_cli::pq_wallet::{
     EmergencyPoolExitRequest, EraMigrationRevivalRequest, PoolScanOptions, WIRE_OMR_PARAMS,
-    cli_pool_audit, cli_pool_keys, cli_pool_received, cli_pool_scan_with_options, cli_pool_send,
-    cli_pool_shield, cli_pool_unshield, consolidate_notes_batched, derive_omr_keys,
+    cli_fetch_omr_digest_chunked, cli_pool_audit, cli_pool_keys, cli_pool_received,
+    cli_pool_scan_with_options, cli_pool_send, cli_pool_shield, cli_pool_unshield,
+    cli_submit_omr_hint_chunked, consolidate_notes_batched, derive_omr_keys,
     emergency_exit_pool_note, fetch_omr_digest, load_wallet_birthday_epoch, recover_omr_digest,
     revive_retired_era_note, set_wallet_birthday_epoch, submit_omr_detection_key,
 };
-use xcr_p2p::NodeRpcResponse;
-use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+use xcr_p2p::rpc::{
+    NodeRpcResponse, OMR_PARAMS_PROFILE_PRODUCTION, OMR_PARAMS_PROFILE_PRODUCTION_LOW_FP,
+};
+use xcr_primitives::{Address, Amount, EpochId, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{hex_decode, hex_decode_array, parse_payable_address};
 use xcr_stark_circuits::pool::{
     EmergencyExitOpening, Note, SunsetTrigger, TurnstileSunsetCondition, digest_from_bytes,
@@ -161,14 +164,25 @@ pub(crate) fn cmd_pool_shield(opts: &CliOpts) {
                 peer,
             )
         }),
-        _ => opts.call_rpc(|peer| {
-            xcr_cli::cli_resolve_account_address_for_wallet(
-                Some(opts.wallet_path.path()),
-                &opts.recipient,
-                peer,
-            )
-            .and_then(|to| cli_pool_unshield(&opts.wallet_path, to, amount, fee, peer))
-        }),
+        _ => {
+            // `HI-30`: Unlock BEFORE resolving handles so `SlotRole::Decoy` pins against
+            // `<wallet>.decoy.handlepins` via `handle_pins_anchor_for_role` and never reads or
+            // pollutes primary `<wallet>.handlepins`.
+            let unlocked = opts
+                .unlock_wallet()
+                .unwrap_or_else(|e| fail(&format!("{cmd} failed opening wallet: {e}")));
+            let pin_anchor =
+                xcr_cli::handle_pins_anchor_for_role(opts.wallet_path.path(), unlocked.role());
+            opts.call_rpc(|peer| {
+                xcr_cli::cli_resolve_account_address_for_seed(
+                    unlocked.network_seed(),
+                    Some(pin_anchor.as_path()),
+                    &opts.recipient,
+                    peer,
+                )
+                .and_then(|to| cli_pool_unshield(&opts.wallet_path, to, amount, fee, peer))
+            })
+        }
     };
     match result {
         Ok(NodeRpcResponse::ContractReceipt {
@@ -224,17 +238,17 @@ pub(crate) fn cmd_pool_status(opts: &CliOpts) {
 }
 
 /// `xcr-cli pool-target [--amount <XCR>]`: the private balance auto-shield tops up to
-/// (`docs/ZK_COMPLIANCE.md` §2). Without `--amount` it shows the target; 0 turns auto-shield
-/// off.
+/// (`docs/ZK_COMPLIANCE.md` §2, `HI-30`). Without `--amount` it shows the target; 0 turns
+/// auto-shield off. Routes through decoy-safe `cli_load_pool_target` / `cli_save_pool_target`.
 pub(crate) fn cmd_pool_target(opts: &CliOpts) {
-    use xcr_cli::private_default::{load_pool_target, save_pool_target};
+    use xcr_cli::private_default::{cli_load_pool_target, cli_save_pool_target};
     let wallet_path = &opts.wallet_path;
     if let Some(target) = opts.amount_override
-        && let Err(e) = save_pool_target(wallet_path, target)
+        && let Err(e) = cli_save_pool_target(wallet_path, target)
     {
         fail(&format!("pool-target failed: {e}"));
     }
-    match load_pool_target(wallet_path) {
+    match cli_load_pool_target(wallet_path) {
         Ok(Some(t)) if t.is_zero() => println!("Auto-shield: off (target 0)"),
         Ok(Some(t)) => println!("Private balance target: {}", t.format_symbolic()),
         Ok(None) => println!("Private balance target: your Pocket's daily limit (the default)"),
@@ -844,6 +858,114 @@ pub(crate) fn cmd_pool_omr_digest(opts: &CliOpts) {
     }
 }
 
+/// Parses a production OMR parameter profile name (`production` / `production-low-fp`, `CR-12`),
+/// failing closed on unknown profiles.
+pub(crate) fn parse_omr_production_profile(
+    raw: &str,
+) -> Result<(u8, &'static str, xcr_crypto::omr::OmrParams), String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "production" | "prod" | "1" => Ok((
+            OMR_PARAMS_PROFILE_PRODUCTION,
+            "production",
+            xcr_crypto::omr::OmrParams::PRODUCTION,
+        )),
+        "production-low-fp" | "low-fp" | "2" => Ok((
+            OMR_PARAMS_PROFILE_PRODUCTION_LOW_FP,
+            "production-low-fp",
+            xcr_crypto::omr::OmrParams::PRODUCTION_LOW_FP,
+        )),
+        other => Err(format!(
+            "unknown OMR production profile `{}`; expected `production` or `production-low-fp`",
+            clean_term(other)
+        )),
+    }
+}
+
+/// `xcr-cli omr-register-chunked [--profile production|production-low-fp] [--max-matches N]`:
+/// derives this wallet's production RNS-BFV OMR [`xcr_crypto::omr::DetectionKey`] and uploads its
+/// `XOMRK2` PRG-compressed representation in `<= 512 KiB` chunks via
+/// [`cli_submit_omr_hint_chunked`] (`SubmitOmrHintChunk`, tag `223`, `CR-12`).
+pub(crate) fn cmd_omr_register_chunked(opts: &CliOpts) {
+    let profile_raw = opts
+        .omr_profile
+        .as_deref()
+        .or(opts.scheme_arg.as_deref())
+        .unwrap_or("production");
+    let (profile_id, profile_label, params) = parse_omr_production_profile(profile_raw)
+        .unwrap_or_else(|e| fail(&format!("omr-register-chunked failed: {e}")));
+    let unlocked = opts
+        .unlock_wallet()
+        .unwrap_or_else(|e| fail(&format!("omr-register-chunked failed: {e}")));
+    let (_sk, _clue_key, detection_key) = derive_omr_keys(unlocked.network_seed(), params)
+        .unwrap_or_else(|e| fail(&format!("omr-register-chunked keygen failed: {e}")));
+    match opts.call_rpc(|peer| {
+        cli_submit_omr_hint_chunked(peer, &detection_key, opts.omr_max_matches, profile_id)
+    }) {
+        Ok(sub) => {
+            println!(
+                "OMR Chunked Hint  : accepted={} complete={}",
+                sub.accepted, sub.complete
+            );
+            println!("Hint ID           : {}", sub.hint_id);
+            println!("Profile           : {profile_label} (id={profile_id})");
+            println!(
+                "Chunks Uploaded   : {}/{} ({} bytes XOMRK2)",
+                sub.received_chunks, sub.total_chunks, sub.total_bytes
+            );
+            println!("Message           : {}", clean_term(&sub.message));
+        }
+        Err(e) => fail(&format!("omr-register-chunked failed: {e}")),
+    }
+}
+
+/// `xcr-cli omr-fetch-chunked --contract-id <64-hex-hint-id> [--epoch N] [--profile production|production-low-fp]`:
+/// fetches and reassembles a chunked production `b"XOMR"` OMR digest via
+/// [`cli_fetch_omr_digest_chunked`] (`FetchOmrDigestChunk`, tag `224`, `CR-12`), and decrypts
+/// matching note indices locally when `--wallet` is present.
+pub(crate) fn cmd_omr_fetch_chunked(opts: &CliOpts) {
+    let hint_hex = opts.contract_id_hex.trim();
+    let Some(bytes) = hex_decode_array::<32>(hint_hex) else {
+        fail("pass `--contract-id <64-hex>` (the Hint ID printed by `omr-register-chunked`)");
+    };
+    let hint_id = Hash32::from_bytes(bytes);
+    let epoch = EpochId(opts.birthday_epoch.or(opts.from_epoch).unwrap_or(0));
+    let profile_raw = opts
+        .omr_profile
+        .as_deref()
+        .or(opts.scheme_arg.as_deref())
+        .unwrap_or("production");
+    let (_profile_id, _profile_label, params) = parse_omr_production_profile(profile_raw)
+        .unwrap_or_else(|e| fail(&format!("omr-fetch-chunked failed: {e}")));
+    let fetched = opts
+        .call_rpc(|peer| cli_fetch_omr_digest_chunked(peer, epoch, hint_id))
+        .unwrap_or_else(|e| fail(&format!("omr-fetch-chunked failed: {e}")));
+    println!("OMR Digest Found  : {}", fetched.found);
+    println!("Epoch             : {}", fetched.epoch.0);
+    println!("Hint ID           : {}", fetched.hint_id);
+    println!(
+        "Total Chunks      : {} ({} payload bytes, {} digest bytes)",
+        fetched.total_chunks,
+        fetched.payload_bytes,
+        fetched.digest_bytes.len()
+    );
+    if fetched.found && !fetched.digest_bytes.is_empty() && opts.wallet_path.exists() {
+        let unlocked = opts
+            .unlock_wallet()
+            .unwrap_or_else(|e| fail(&format!("omr-fetch-chunked failed unlocking wallet: {e}")));
+        let (sk, _, _) = derive_omr_keys(unlocked.network_seed(), params)
+            .unwrap_or_else(|e| fail(&format!("omr-fetch-chunked keygen failed: {e}")));
+        match recover_omr_digest(&sk, &fetched.digest_bytes) {
+            Ok(msgs) => {
+                println!("Recovered Matches : {}", msgs.len());
+                for m in msgs {
+                    println!("  index #{}: {} payload byte(s)", m.index, m.payload.len());
+                }
+            }
+            Err(e) => fail(&format!("omr-fetch-chunked local recovery failed: {e}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -964,5 +1086,65 @@ mod tests {
 
         // Forged non-XOMR bytes fail closed.
         assert!(recover_omr_digest(&sk, b"NOT_XOMR_BYTES").is_err());
+    }
+
+    #[test]
+    fn omr_production_profile_parser_accepts_canonical_and_rejects_unknown() {
+        let (id1, lbl1, p1) = parse_omr_production_profile("production").unwrap();
+        assert_eq!(id1, OMR_PARAMS_PROFILE_PRODUCTION);
+        assert_eq!(lbl1, "production");
+        assert_eq!(p1, xcr_crypto::omr::OmrParams::PRODUCTION);
+
+        let (id2, lbl2, p2) = parse_omr_production_profile("production-low-fp").unwrap();
+        assert_eq!(id2, OMR_PARAMS_PROFILE_PRODUCTION_LOW_FP);
+        assert_eq!(lbl2, "production-low-fp");
+        assert_eq!(p2, xcr_crypto::omr::OmrParams::PRODUCTION_LOW_FP);
+
+        assert!(parse_omr_production_profile("wire").is_err());
+        assert!(parse_omr_production_profile("bogus").is_err());
+    }
+
+    #[test]
+    fn hi30_pool_target_decoy_never_reads_or_overwrites_primary_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_hi30_pooltarget_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        xcr_secrets::create_owner_only_dir(&dir).unwrap();
+        let wallet_path = dir.join("owner.wallet");
+        let real_seed = xcr_sdk::new_master_seed();
+        let real_wf = xcr_cli::WalletFile::with_passphrase(
+            &wallet_path,
+            xcr_secrets::ZeroizingPassphrase::from("real-pass-pool"),
+        );
+        xcr_wallet::save_wallet_seed(&real_wf, &real_seed).unwrap();
+        let _ =
+            xcr_cli::duress_pin::set_duress_pin(&wallet_path, "real-pass-pool", "87654321", None)
+                .unwrap();
+
+        let target = Amount::from_credits(75).unwrap();
+        xcr_cli::private_default::cli_save_pool_target(&real_wf, target).unwrap();
+        assert_eq!(
+            xcr_cli::private_default::cli_load_pool_target(&real_wf).unwrap(),
+            Some(target)
+        );
+
+        let decoy_wf = xcr_cli::WalletFile::with_passphrase(
+            &wallet_path,
+            xcr_secrets::ZeroizingPassphrase::from("87654321"),
+        );
+        assert_eq!(
+            xcr_cli::private_default::cli_load_pool_target(&decoy_wf).unwrap(),
+            None
+        );
+        xcr_cli::private_default::cli_save_pool_target(&decoy_wf, Amount::ZERO).unwrap();
+        assert_eq!(
+            xcr_cli::private_default::cli_load_pool_target(&real_wf).unwrap(),
+            Some(target)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

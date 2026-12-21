@@ -742,12 +742,10 @@ mod tests {
         assert_eq!(built.pool_value_at_snapshot, 5_000);
 
         // Verify the encoded sealed op passes the real on-chain `submit_holder_signal` transition!
-        let mut state = xcr_state::LedgerState {
-            pq_pool_balance: Amount::from_bits(5_000),
-            pq_pool_total_notes: 1,
-            pq_pool_notes: vec![raw0],
-            ..Default::default()
-        };
+        let mut state = xcr_state::LedgerState::new();
+        state.pq_pool_balance = Amount::from_bits(5_000);
+        state.pq_pool_total_notes = 1;
+        state.pq_pool_notes = vec![raw0];
         state.signal_tally.rows.push((2, 10, 10, None, None));
         let (_snap, snap_rec) =
             xcr_state_transition::holder_consent::capture_holder_proposal_snapshot(
@@ -768,11 +766,20 @@ mod tests {
             xcr_state_transition::Outcome::Write(change) => {
                 assert_eq!(change.records.len(), 1);
                 match &change.records[0] {
-                    xcr_state::WalRecord::SetHolderTally { rows, nullifiers } => {
-                        assert_eq!(rows, &vec![(2, 0, 5_000, 5_000)]);
-                        assert_eq!(nullifiers, &vec![(2, built.signal_nullifier)]);
+                    xcr_state::WalRecord::RecordHolderSignal {
+                        version,
+                        choice_yes,
+                        weight_bits,
+                        nullifier,
+                        snapshot_pool_bits,
+                    } => {
+                        assert_eq!(*version, 2);
+                        assert!(!*choice_yes);
+                        assert_eq!(*weight_bits, 5_000);
+                        assert_eq!(*nullifier, built.signal_nullifier);
+                        assert_eq!(*snapshot_pool_bits, 5_000);
                     }
-                    other => panic!("expected SetHolderTally, got {other:?}"),
+                    other => panic!("expected RecordHolderSignal, got {other:?}"),
                 }
             }
             other => panic!("expected Outcome::Write, got {other:?}"),

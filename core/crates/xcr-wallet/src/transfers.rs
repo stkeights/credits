@@ -201,7 +201,7 @@ pub(crate) fn reconcile_uri_amount(
 /// and an on-chain `@handle` lookup against `node_addr`.
 ///
 /// Unrecognised text is an error (`InvalidInput`); it is never hashed into an address. Public
-/// `address:…` / raw-hex accounts are paid with `pay-free` ([`cli_free_transfer_with_seed`]).
+/// `address:…` / raw-hex accounts are paid with `pay-free` ([`crate::free_transfers::cli_free_transfer_with_seed`]).
 pub fn resolve_recipient_destination(
     wallet_path: Option<&Path>,
     recipient_str: &str,
@@ -423,7 +423,7 @@ fn fast_payment_ephemeral_seed(master: &[u8; 32], nonce: u64, recipient_tag: &[u
 
 /// `guard` is true for every payment the owner chose: it then passes the new-recipient shield's
 /// gate ([`crate::recipient_shield::gate`]) before anything is signed, and a wallet opened with a duress
-/// PIN raises its silent SOS about it ([`crate::silent_sos::observe`]). Only protocol traffic
+/// PIN raises its silent SOS about it (`crate::silent_sos::observe`). Only protocol traffic
 /// goes out with it false: the co-pilot's own notes, which carry a few bits, and the silent
 /// SOS's carrier and courier payments.
 /// Sends a Bulletproof64 `FastTransfer` signed under an explicit [`RotatedAccountBinding`]
@@ -637,7 +637,7 @@ pub(crate) fn send_bulletproof_payment_for_binding_inner(
             ..
         } => {
             if guard {
-                crate::recipient_shield::remember_paid(master, &shield_to);
+                crate::recipient_shield::remember_paid(master, &shield_to)?;
             }
             if let Some(wp) = wallet_path_opt {
                 EncryptedActivityLog::append_and_persist(
@@ -1041,7 +1041,7 @@ pub(crate) fn send_compact_fast_payment_for_binding_inner(
             ..
         } => {
             if guard {
-                crate::recipient_shield::remember_paid(master, &shield_to);
+                crate::recipient_shield::remember_paid(master, &shield_to)?;
             }
             if let Some(wp) = wallet_path_opt {
                 EncryptedActivityLog::append_and_persist(

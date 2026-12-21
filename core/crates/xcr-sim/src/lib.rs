@@ -41,7 +41,7 @@
 //! The simulator steps the network's money one epoch at a time with the same functions the node
 //! settles epochs with: the issuance curve ([`EpochShareDag::phase1_epoch_emission`]), the fee
 //! split ([`FeeSplit::compute`]) and the Security Endurance Pool drip
-//! ([`SecurityEndurancePool::drip_for_epoch`]). Fee demand comes from a [`Scenario`]: silence,
+//! ([`SecurityEndurancePool::release_for_epoch`]). Fee demand comes from a [`Scenario`]: silence,
 //! steady use, growth, boom and bust, and demand heavy enough that the burn outruns issuance.
 //! With a supply floor ([`Economy::with_supply_floor`]) each epoch's fees are split with the
 //! legacy supply floor ([`FeeSplit::compute_with_legacy_supply_floor`]): while

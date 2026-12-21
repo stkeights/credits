@@ -267,7 +267,7 @@ pub(crate) fn send_single_free_transfer_to_address(
             utc_day,
             slot_index.saturating_add(1),
         );
-        crate::recipient_shield::remember_paid(seed, &shield_to);
+        crate::recipient_shield::remember_paid(seed, &shield_to)?;
     }
     Ok(resp)
 }

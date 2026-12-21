@@ -683,7 +683,7 @@ fn stableswap_covenants_slh_dsa_256s_and_compaction_roundtrip() {
     let wal = dir.join("credit.wal");
     let (chain, rules) = dev_chain_and_rules();
     let now_unix = 1_900_000_000u64;
-    let fee = Amount::from_bits(rules.min_base_fee_bits.max(10_000) * 16);
+    let fee = Amount::from_bits(rules.min_base_fee_bits.max(10_000) * 64);
 
     let s_lp = [0x91; 32];
     let s_trader = [0x92; 32];
@@ -1134,7 +1134,7 @@ fn finalized_legacy_by_owner_and_multisig_escape_fors_nullifiers() {
         .position(|k| matches!(k, EscapeKeyKind::SlhDsa256sKey(_)))
         .unwrap() as u8;
 
-    let fee = Amount::from_bits(rules.min_base_fee_bits.max(10_000) * 16);
+    let fee = Amount::from_bits(rules.min_base_fee_bits.max(10_000) * 64);
     let reg_digest = escape_root_register_digest_for(
         &chain,
         &msig_addr,
@@ -1153,13 +1153,45 @@ fn finalized_legacy_by_owner_and_multisig_escape_fors_nullifiers() {
         .combine(&[sh0, sh1], reg_digest.as_bytes())
         .unwrap()
         .to_bytes();
+    struct MemForsSink(u32);
+    impl xcr_crypto::DurableForsSink for MemForsSink {
+        type Error = &'static str;
+        fn persist_used_signatures_bytes(
+            &mut self,
+            _root: Hash32,
+            next_count: u32,
+            _max_count: u32,
+            _encoded_state: &[u8],
+        ) -> Result<(), Self::Error> {
+            self.0 = next_count;
+            Ok(())
+        }
+    }
+    let mut fors_sink = MemForsSink(0);
+    let mut fors_guard = xcr_crypto::ForsLeafGuard::new_for_key(escape_fors.public_key().root, 0);
+    let fors_pop_bytes = xcr_contracts::key_rotation::sign_escape_root_pop_durable(
+        &chain,
+        &msig_addr,
+        &mut escape_fors,
+        &mut fors_guard,
+        &mut fors_sink,
+    )
+    .unwrap();
+    let reg_sig_with_pops = xcr_contracts::key_rotation::encode_multisig_escape_reg_sig_with_pops(
+        &reg_sig,
+        &[xcr_contracts::key_rotation::MultisigEscapeMemberPop {
+            member_index: fors_idx,
+            pop_sig_bytes: fors_pop_bytes,
+        }],
+    )
+    .unwrap();
     let (r_reg, m_reg) = crate::inheritance::execute_register_multisig_escape_policy(
         &chain,
         &msig_addr,
         &msig_pk,
         &escape_policy,
         fee,
-        &reg_sig,
+        &reg_sig_with_pops,
         &mut ledger,
         &mut unsettled,
         epoch,
@@ -1265,7 +1297,7 @@ fn atomic_bundle_batch_auction_dtn_cross_shard_agent_da_fee_market_and_i128_head
     let dir = temp_dir("all_new_handlers");
     let (chain, rules) = dev_chain_and_rules();
     let now_unix = 1_900_000_000u64;
-    let fee = Amount::from_bits(rules.min_base_fee_bits.max(10_000) * 16);
+    let fee = Amount::from_bits(rules.min_base_fee_bits.max(10_000) * 64);
 
     let s_alice = [0xA1; 32];
     let s_bob = [0xA2; 32];
@@ -1848,8 +1880,10 @@ fn run_post_seal_hygiene_archives_root_only_compacts_retired_eras_and_survives_r
     let nf_bytes = digest_bytes(&era0_nf);
     let keyed_nf = pq_nullifier_key(&nf_bytes);
     ledger
-        .append(WalRecord::RecordSpentNullifiers {
-            nullifiers: vec![keyed_nf],
+        .append(WalRecord::RecordPqPoolEraNullifiers {
+            era: 0,
+            keyed_nullifiers: vec![keyed_nf],
+            raw_nullifiers: vec![Hash32(nf_bytes)],
         })
         .unwrap();
     ledger
@@ -1863,17 +1897,19 @@ fn run_post_seal_hygiene_archives_root_only_compacts_retired_eras_and_survives_r
             revival_nullifiers: Vec::new(),
         })
         .unwrap();
-    ledger
-        .pq_pool_era_nullifiers
-        .entry(0)
-        .or_default()
-        .insert(keyed_nf);
-    ledger
-        .pq_pool_era_raw_nullifiers
-        .entry(0)
-        .or_default()
-        .insert(nf_bytes);
     ledger.mark_era_retired(0, 10);
+
+    // Record a `free_transfers_used_today` slot to verify `EX-05` post-seal hygiene NEVER mutates
+    // consensus-committed `free_transfers_used_today` outside `EpochSealCommitPlan::commit_into`.
+    ledger
+        .append(WalRecord::UpsertPriceOrFreeTransfer {
+            tx_id: Hash32([0x44; 32]),
+            oracle_report: None,
+            free_slot: Some((active_kp.address(), 1, 2)),
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        })
+        .unwrap();
 
     // Ensure non-empty `epoch_mutated_keys` & aged `finalized_txs` entry.
     let old_tx = Hash32([0x33; 32]);
@@ -1896,27 +1932,52 @@ fn run_post_seal_hygiene_archives_root_only_compacts_retired_eras_and_survives_r
         persist_wal_compaction: true,
     };
 
+    let root_before_hygiene = ledger.state_merkle_root();
+    let true_root_before_hygiene = ledger.state_commitment_true_384();
+    let accounts_before_hygiene = ledger.accounts.len();
+
     let report =
         crate::hygiene::run_post_seal_hygiene(&mut ledger, EpochId(500), 1_900_000_000, &cfg)
             .unwrap();
 
-    // Verify proportional RootOnly archival, retired-era compaction, diff-root drain, and WAL persistence!
+    // `EX-05`: Post-seal hygiene is STRICTLY root-preserving (zero duplicate archival, zero
+    // unlogged retired-era compaction, zero `free_transfers_used_today` mutation).
     assert_eq!(ArchiveMode::RootOnly, ArchiveMode::RootOnly);
-    assert!(report.dormant_accounts_evicted > 0);
-    assert!(!report.archived_batch_roots.is_empty());
-    assert!(report.dust_swept_delta_bits > 0);
-    assert_eq!(report.compacted_retired_eras.len(), 1);
-    assert_eq!(report.compacted_retired_eras[0].0, 0);
-    assert_eq!(report.compacted_retired_eras[0].1, 1);
-    assert_ne!(report.compacted_retired_eras[0].2, [0u8; 32]);
+    assert_eq!(ledger.state_merkle_root(), root_before_hygiene);
+    assert_eq!(ledger.state_commitment_true_384(), true_root_before_hygiene);
+    assert_eq!(ledger.accounts.len(), accounts_before_hygiene);
+    assert_eq!(report.dormant_accounts_evicted, 0);
+    assert!(report.archived_batch_roots.is_empty());
+    assert_eq!(report.dust_swept_delta_bits, 0);
+    assert!(report.compacted_retired_eras.is_empty());
+    assert!(!ledger.is_era_compacted(0));
+    assert_eq!(
+        ledger
+            .free_transfers_used_today
+            .get(&(active_kp.address(), 1)),
+        Some(&2)
+    );
     assert!(ledger.epoch_mutated_keys.is_empty());
     assert_ne!(report.epoch_state_diff_root, Hash32::ZERO);
     assert_eq!(report.finalized_txs_pruned, 1);
     assert!(report.compacted_wal_records.is_some());
     assert!(ledger.accounts.contains_key(&active_kp.address()));
-    assert!(ledger.is_era_compacted(0));
 
-    // Reopen fresh WAL from disk: evicted accounts & compacted retired era survive bit-for-bit!
+    // Explicit `archive_dormant_root_only_batches` still archives dormant accounts via WAL
+    // `ArchiveRootOnly` records and survives WAL reopen bit-for-bit!
+    let (batch_roots, dust_delta, evicted) = crate::hygiene::archive_dormant_root_only_batches(
+        &mut ledger,
+        EpochId(500),
+        &cfg,
+        &cfg.excluded_accounts,
+    )
+    .unwrap();
+    assert!(evicted > 0);
+    assert!(!batch_roots.is_empty());
+    assert!(dust_delta > 0);
+    assert!(ledger.accounts.contains_key(&active_kp.address()));
+
+    // Reopen fresh WAL from disk: archived accounts & root survive bit-for-bit!
     let expected_root = ledger.state_merkle_root();
     assert_eq!(expected_root, ledger.compute_state_merkle_root());
     let remaining_accounts = ledger.accounts.len();
@@ -1925,12 +1986,565 @@ fn run_post_seal_hygiene_archives_root_only_compacts_retired_eras_and_survives_r
     let reopened = PersistentLedger::open(&wal).unwrap();
     assert_eq!(reopened.state_merkle_root(), expected_root);
     assert_eq!(reopened.accounts.len(), remaining_accounts);
-    assert!(reopened.is_era_compacted(0));
-    assert_eq!(
-        reopened.retired_era_nullifier_roots.get(&0),
-        Some(&report.compacted_retired_eras[0].2)
-    );
     assert!(!reopened.archived_batch_roots.is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression (`RB1-M1`): calling `xcr_state_transition::tx_driver::apply_certified_fast_pay_into_wal`
+/// (which hardcodes `sync_now = true`) inside `PersistentLedger::with_engine_and_buffered_sink`
+/// MUST accumulate frames inside `pending_batch_bytes` (`pending_group_commit_len().0 > 0`, zero
+/// WAL file growth before flush) and persist them durably in a single `flush_pending_group_commit()`
+/// (`pending_group_commit_len() == (0, 0)`, surviving WAL reopen bit-for-bit!).
+#[test]
+fn rb1_m1_buffered_sink_batches_apply_certified_fast_pay_into_wal_until_flush() {
+    use xcr_consensus::{plaintext_fast_transfer_commitment, tx_signing_digest};
+    use xcr_primitives::{Address, MIN_BASE_FEE_BITS, Transaction, TransactionKind};
+    use xcr_state_transition::tx_driver::apply_certified_fast_pay_into_wal;
+
+    let dir = temp_dir("rb1_m1_fast_pay_group_commit");
+    let wal = dir.join("credit.wal");
+    let chain = crate::test_chain();
+
+    let mut ledger = PersistentLedger::open(&wal).unwrap();
+    let mut alice = account_keypair(&[0xB1; 32]);
+    let start_bal = Amount::from_credits(100).unwrap();
+    ledger
+        .append_batch(vec![
+            WalRecord::RecordEpochSettlement {
+                epoch: EpochId(1),
+                minted_emission: start_bal,
+                worker_fees: Amount::ZERO,
+                burned_fees: Amount::ZERO,
+                payouts: Vec::new(),
+            },
+            WalRecord::UpsertAccount {
+                address: alice.address(),
+                public_key: alice.public_key(),
+                state: AccountState::new(start_bal, Amount::from_credits(100).unwrap()),
+            },
+        ])
+        .unwrap();
+
+    let mut make_fast_tx = |nonce: u64, to_byte: u8| -> Transaction {
+        let amt = Amount::from_credits(5).unwrap();
+        let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+        let (_, commitment) = plaintext_fast_transfer_commitment(&alice.address(), nonce, amt);
+        let kind = TransactionKind::FastTransfer {
+            from: alice.address(),
+            to_stealth: Address::from_bytes([to_byte; 32]),
+            stealth_view_tag: to_byte,
+            amount: amt,
+            fee,
+            nonce,
+            commitment,
+            innocence_nullifier: None,
+        };
+        let id = tx_signing_digest(&chain, &kind);
+        let sig = alice
+            .sign_publishing_key_bundle(id.as_bytes())
+            .expect("sign fast transfer");
+        Transaction::new(id, kind, sig.to_bytes())
+    };
+
+    let tx0 = make_fast_tx(0, 0xD1);
+    let tx1 = make_fast_tx(1, 0xD2);
+    let wal_len_before = fs::metadata(&wal).unwrap().len();
+    let mut locks: BTreeMap<(Address, u64), Hash32> = BTreeMap::new();
+
+    // Commit TWO certified FastPay transactions via `with_engine_and_buffered_sink`!
+    for tx in [&tx0, &tx1] {
+        let applied = ledger
+            .with_engine_and_buffered_sink(|engine, sink| {
+                apply_certified_fast_pay_into_wal(engine, sink, tx, EpochId(2), 10, 0, &mut locks)
+            })
+            .expect("buffered apply_certified_fast_pay_into_wal succeeds");
+        assert_eq!(applied.tx_id, tx.id);
+    }
+
+    // BEFORE flush: frames MUST be queued in `pending_batch_bytes` with ZERO disk writes yet!
+    let (pending_records, pending_bytes) = ledger.pending_group_commit_len();
+    assert!(
+        pending_records >= 2,
+        "RB1-M1: expected >= 2 buffered FastPay records before flush, got {pending_records}"
+    );
+    assert!(pending_bytes > 0);
+    assert_eq!(
+        fs::metadata(&wal).unwrap().len(),
+        wal_len_before,
+        "RB1-M1: buffered FastPay commits must not write/fsync credit.wal before flush"
+    );
+
+    // AFTER flush: pending queue drains to (0, 0) and survives reopen bit-for-bit!
+    let flushed = ledger.flush_pending_group_commit().unwrap();
+    assert_eq!(flushed, pending_records);
+    assert_eq!(ledger.pending_group_commit_len(), (0, 0));
+    assert!(fs::metadata(&wal).unwrap().len() > wal_len_before);
+
+    let root = ledger.state_merkle_root();
+    let expected_bal = ledger.accounts[&alice.address()].state.balance;
+    drop(ledger);
+
+    let reopened = PersistentLedger::open(&wal).unwrap();
+    assert_eq!(reopened.state_merkle_root(), root);
+    assert!(reopened.finalized_txs.contains(&tx0.id));
+    assert!(reopened.finalized_txs.contains(&tx1.id));
+    assert_eq!(reopened.accounts[&alice.address()].state.nonce, 2);
+    assert_eq!(
+        reopened.accounts[&alice.address()].state.balance,
+        expected_bal
+    );
+    assert_eq!(
+        reopened.stealth_utxos.get(&Address::from_bytes([0xD1; 32])),
+        Some(&Amount::from_credits(5).unwrap())
+    );
+    assert_eq!(
+        reopened.stealth_utxos.get(&Address::from_bytes([0xD2; 32])),
+        Some(&Amount::from_credits(5).unwrap())
+    );
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression (`RB2-E1`): end-to-end proof that:
+/// (a) `promote_cold_accounts_for_seal_execution` promotes cold-evicted standard miners,
+///     cold-evicted rotated-key miners (resolved via `active_pubkey_to_account` /
+///     `canonical_account_for_pubkey`), AND cold-evicted dormant accounts BEFORE
+///     `EpochSealCommitPlan::commit_into`, preserving prior miner balances (`prior + reward`,
+///     never `0 + reward`) and matching a full-RAM node's `state_merkle_root()` and 384-bit
+///     commitment bit-for-bit, AND
+/// (b) `ArchiveRootOnly` records committed inside `with_engine_and_sink` (both grouped via
+///     `begin_group() -> commit_group()` and direct ungrouped) persist `DiskStateStore` delete
+///     tombstones so the next `compact_checkpoint_streaming()` (`HI-16`) succeeds cleanly with
+///     zero `InvalidData` and zero account resurrection on reopen!
+#[test]
+fn rb2_e1_cold_evicted_seal_execution_matches_full_ram_and_compacts_cleanly() {
+    use xcr_consensus::ConsensusClock;
+    use xcr_contracts::key_rotation::KeyRecord;
+    use xcr_crypto::PublicKey;
+    use xcr_epoch_kernel::consensus_driver::{
+        ConsensusLaneCounts, EpochSealCommitPlan, VerifiedSealApplyInput,
+    };
+    use xcr_epoch_kernel::seal::verify_seal_shares_with_zk_proofs;
+    use xcr_epoch_kernel::seal_chain::SealProof;
+    use xcr_p2p::SealReserves;
+    use xcr_primitives::{Address, SecurityEndurancePool};
+    use xcr_wal_store::DiskStateStoreConfig;
+    use xcr_wire_protocol::p2p::P2pMessage;
+
+    // Real deterministic LocalDevnet `P2pMessage::GossipShare` wire vectors (`devnet_profile()`,
+    // `min_cpu_zero_bits = 3`), decoded and verified by the live PoNC VM inside
+    // `verify_seal_shares_with_zk_proofs`:
+    // - Epoch 100 (`seed = [0x55; 32]`): `miner_a` (`[0x41; 32]`) & `miner_b_active` (`[0x43; 32]`)
+    // - Epoch 101 (`seed = [0x66; 32]`): `miner_a` (`[0x41; 32]`)
+    const SHARE_EP100_MINER_A: &[u8] = &[
+        0x05, 0x23, 0x61, 0x9f, 0x13, 0x5c, 0xe4, 0x0c, 0x79, 0xc0, 0x65, 0x53, 0xf2, 0xeb, 0x52,
+        0x61, 0xc2, 0x4d, 0x6d, 0x4a, 0x77, 0x01, 0x52, 0xa0, 0xa2, 0x1a, 0x2b, 0xb1, 0x6d, 0xc1,
+        0x64, 0xbd, 0xa8, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6d, 0x5a,
+        0x8e, 0x65, 0x0b, 0x69, 0x49, 0x10, 0xb8, 0xe3, 0xb9, 0xcc, 0xfa, 0x3b, 0x06, 0xdb, 0xdb,
+        0x00, 0x2d, 0xc6, 0x96, 0xd8, 0xa7, 0x49, 0x2b, 0x16, 0x00, 0x96, 0x46, 0x8e, 0x5e, 0x43,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf2, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x19, 0xbc, 0xa0,
+        0x05, 0xae, 0x58, 0x44, 0x2e, 0x75, 0xb2, 0xfd, 0x66, 0xf5, 0x25, 0xa1, 0xeb, 0xce, 0x25,
+        0xe6, 0x5d, 0x0d, 0x8b, 0xfb, 0xbd, 0x37, 0x69, 0xb9, 0xfd, 0x81, 0x5e, 0x99, 0xa4, 0x04,
+        0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
+        0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
+        0x41, 0x41, 0x04, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
+        0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
+        0x41, 0x41, 0x41, 0x41, 0x41,
+    ];
+    const SHARE_EP100_MINER_B_ROTATED: &[u8] = &[
+        0x05, 0x26, 0xee, 0x02, 0xe4, 0x58, 0x47, 0xb8, 0x6a, 0x77, 0x64, 0x07, 0x4f, 0x79, 0x55,
+        0x7d, 0x70, 0x1e, 0x87, 0x16, 0x2f, 0x02, 0xb3, 0x03, 0x64, 0x8e, 0xa3, 0xb3, 0x76, 0x73,
+        0x3e, 0x0d, 0xb6, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xea, 0x23,
+        0x67, 0x12, 0x77, 0x27, 0x4f, 0x57, 0xa8, 0xda, 0x6a, 0x1d, 0xe1, 0x2b, 0x8d, 0x31, 0x8a,
+        0xaa, 0x87, 0xd2, 0xcc, 0x82, 0xe9, 0xff, 0xe8, 0xa9, 0xe8, 0x9c, 0x9d, 0xd3, 0xe3, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2e, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0xbe, 0x71,
+        0xee, 0xf2, 0xa2, 0x89, 0xb0, 0x5b, 0x91, 0x82, 0xc0, 0x8d, 0xf3, 0xf0, 0xdb, 0x52, 0x50,
+        0x3e, 0xcf, 0x67, 0xee, 0x73, 0x2c, 0x05, 0x18, 0x43, 0x6d, 0x62, 0x1b, 0xdc, 0x7b, 0x04,
+        0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43,
+        0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43,
+        0x43, 0x43, 0x04, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43,
+        0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43, 0x43,
+        0x43, 0x43, 0x43, 0x43, 0x43,
+    ];
+    const SHARE_EP101_MINER_A: &[u8] = &[
+        0x05, 0x8c, 0xb3, 0xe2, 0x31, 0x3e, 0x1d, 0xad, 0x18, 0xd1, 0xf0, 0x27, 0x29, 0x9a, 0x64,
+        0x8d, 0xa9, 0x6b, 0x98, 0x5c, 0x4e, 0xed, 0xb4, 0x57, 0x4f, 0xf8, 0x57, 0xfa, 0x83, 0x54,
+        0x3d, 0xb7, 0x6f, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6d, 0x5a,
+        0x8e, 0x65, 0x0b, 0x69, 0x49, 0x10, 0xb8, 0xe3, 0xb9, 0xcc, 0xfa, 0x3b, 0x06, 0xdb, 0xdb,
+        0x00, 0x2d, 0xc6, 0x96, 0xd8, 0xa7, 0x49, 0x2b, 0x16, 0x00, 0x96, 0x46, 0x8e, 0x5e, 0x43,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc4, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x01, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x72, 0x09,
+        0x66, 0x0e, 0x70, 0x43, 0xfd, 0xab, 0x14, 0xdb, 0x01, 0x45, 0x86, 0x35, 0xc3, 0xe3, 0x51,
+        0x94, 0xa1, 0x68, 0x97, 0x1c, 0x60, 0xd9, 0x54, 0x19, 0x79, 0x8e, 0x4b, 0x3a, 0x5e, 0x04,
+        0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
+        0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
+        0x41, 0x41, 0x04, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
+        0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
+        0x41, 0x41, 0x41, 0x41, 0x41,
+    ];
+
+    let decode_share_tuple =
+        |wire: &[u8]| match P2pMessage::decode(wire).expect("valid GossipShare wire vector") {
+            P2pMessage::GossipShare {
+                share,
+                author_pubkey,
+                reward_pubkey,
+            } => (share, author_pubkey, reward_pubkey),
+            other => panic!("expected GossipShare, got {other:?}"),
+        };
+
+    let dir = temp_dir("rb2_e1_cold_seal_parity");
+    let ram_wal = dir.join("ram.wal");
+    let cold_wal = dir.join("cold.wal");
+    let disk_dir = dir.join("disk_state");
+
+    let miner_a_pk = PublicKey {
+        scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+        merkle_root: Hash32([0x41; 32]),
+    };
+    let miner_b_genesis_pk = PublicKey {
+        scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+        merkle_root: Hash32([0x42; 32]),
+    };
+    let miner_b_active_pk = PublicKey {
+        scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+        merkle_root: Hash32([0x43; 32]),
+    };
+    let miner_a_addr = miner_a_pk.to_address();
+    let miner_b_genesis_addr = miner_b_genesis_pk.to_address();
+    let miner_b_active_addr = miner_b_active_pk.to_address();
+
+    let miner_a_prior = Amount::from_credits(50).unwrap();
+    let miner_b_prior = Amount::from_credits(75).unwrap();
+    let dormant_addrs: Vec<(PublicKey, Address, Amount, u64)> = (0u8..5u8)
+        .map(|i| {
+            let pk = PublicKey {
+                scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+                merkle_root: Hash32([0x70 + i; 32]),
+            };
+            let bal = if i == 0 {
+                Amount::ZERO
+            } else {
+                Amount::from_credits(10 + u128::from(i)).unwrap()
+            };
+            // First 4 are dormant by epoch 101 (`last_touched_epoch = 1`, `101 - 1 >= 50`);
+            // 5th becomes dormant at epoch 102 (`last_touched_epoch = 52`, `102 - 52 >= 50`).
+            let touched = if i < 4 { 1 } else { 52 };
+            (pk, pk.to_address(), bal, touched)
+        })
+        .collect();
+
+    let seed_ledger = |ledger: &mut PersistentLedger| {
+        let mut init_records = vec![WalRecord::RecordEpochSettlement {
+            epoch: EpochId(1),
+            minted_emission: Amount::from_credits(500).unwrap(),
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        }];
+        let mut ma_st = AccountState::new(miner_a_prior, Amount::from_credits(500).unwrap());
+        ma_st.last_touched_epoch = EpochId(90);
+        init_records.push(WalRecord::UpsertAccount {
+            address: miner_a_addr,
+            public_key: miner_a_pk,
+            state: ma_st,
+        });
+        let mut mb_st = AccountState::new(miner_b_prior, Amount::from_credits(500).unwrap());
+        mb_st.last_touched_epoch = EpochId(90);
+        init_records.push(WalRecord::UpsertAccount {
+            address: miner_b_genesis_addr,
+            public_key: miner_b_genesis_pk,
+            state: mb_st,
+        });
+        // Rotate `miner_b_genesis_addr` to `miner_b_active_pk`!
+        init_records.push(WalRecord::SetKeyRecord {
+            tx_id: None,
+            address: miner_b_genesis_addr,
+            record: KeyRecord {
+                generation: 1,
+                active_pubkey: miner_b_active_pk,
+                escape_root: None,
+                escape_signed_only: false,
+            },
+            fee_burned: Amount::ZERO,
+            account_updates: Vec::new(),
+        });
+        for &(pk, addr, bal, touched) in &dormant_addrs {
+            let mut st = AccountState::new(bal, Amount::from_credits(500).unwrap());
+            st.last_touched_epoch = EpochId(touched);
+            init_records.push(WalRecord::UpsertAccount {
+                address: addr,
+                public_key: pk,
+                state: st,
+            });
+        }
+        ledger.append_batch(init_records).unwrap();
+    };
+
+    let mut ram_ledger = PersistentLedger::open(&ram_wal).unwrap();
+    let mut cold_ledger = PersistentLedger::open_with_disk_state(
+        &cold_wal,
+        &disk_dir,
+        DiskStateStoreConfig {
+            memtable_flush_bytes: 8 * 1024,
+            max_sstables: 4,
+            sync_on_write: false,
+        },
+    )
+    .unwrap();
+    cold_ledger.set_cold_eviction_enabled(true);
+
+    seed_ledger(&mut ram_ledger);
+    seed_ledger(&mut cold_ledger);
+    assert_eq!(
+        cold_ledger.state_merkle_root(),
+        ram_ledger.state_merkle_root()
+    );
+
+    // Evict EVERY account in `cold_ledger` to `DiskStateStore` (`0` hot accounts in RAM!).
+    assert_eq!(
+        cold_ledger
+            .evict_cold_accounts_keeping_hot(0, &BTreeSet::new())
+            .unwrap(),
+        7
+    );
+    assert!(cold_ledger.accounts.is_empty());
+    assert!(cold_ledger.has_cold_evicted_accounts());
+    assert_eq!(
+        cold_ledger.state_merkle_root(),
+        ram_ledger.state_merkle_root()
+    );
+
+    let make_rules = || {
+        RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(1), |r| {
+                r.state_hygiene.account_archive_dormancy_epochs = 50;
+                r.state_hygiene.empty_account_archival_epochs = 50;
+            })
+            .expect("local test archival activation")
+    };
+    let mut ram_rules = make_rules();
+    let mut cold_rules = make_rules();
+
+    // --- Seal 1 (Epoch 100 -> 101, grouped `begin_group() -> with_engine_and_sink -> commit_group()`) ---
+    let ep100 = EpochId(100);
+    let seed100 = Hash32([0x55; 32]);
+    let shares100 = vec![
+        decode_share_tuple(SHARE_EP100_MINER_A),
+        decode_share_tuple(SHARE_EP100_MINER_B_ROTATED),
+    ];
+    let verified100 = verify_seal_shares_with_zk_proofs(
+        &ram_rules,
+        ep100,
+        &seed100,
+        None,
+        &[],
+        &shares100,
+        0,
+        &[],
+    )
+    .expect("epoch 100 shares verify");
+
+    let reserves = SealReserves::default();
+    let reserved = BTreeSet::new();
+    let archival_rules = ram_rules.rules_at(ep100).state_hygiene;
+    let archival_excluded = BTreeSet::new();
+
+    // Pass raw `reward_pk.to_address()` values (including `miner_b_active_addr`, NOT
+    // `miner_b_genesis_addr`!) to prove rotated targets AND dormant accounts are promoted cleanly.
+    let promoted = crate::promote_cold_accounts_for_seal_execution(
+        &mut cold_ledger,
+        &reserved,
+        &[miner_a_addr, miner_b_active_addr],
+        EpochId(101),
+        &archival_rules,
+        &archival_excluded,
+    )
+    .unwrap();
+    assert_eq!(
+        promoted, 6,
+        "must promote miner_a, rotated miner_b_genesis, and all 4 dormant epoch-101 accounts"
+    );
+    assert!(cold_ledger.accounts.contains_key(&miner_a_addr));
+    assert!(cold_ledger.accounts.contains_key(&miner_b_genesis_addr));
+
+    let input100 = VerifiedSealApplyInput {
+        sealing_epoch: ep100,
+        epoch_seed: &seed100,
+        seal_time_unix: 1_800_006_000,
+        settled_fees: Amount::ZERO,
+        sealed_shares: &shares100,
+        verified: &verified100,
+        reserves: &reserves,
+        endurance_before: SecurityEndurancePool::default(),
+        current_committee: None,
+        relay_context: None,
+        proof: &SealProof::Genesis(Vec::new()),
+        clock_before: ConsensusClock::new(1_800_005_940),
+        epoch_interval_ms: 60_000,
+        seal_pool_anchor: None,
+        extra_wal_records: &[],
+        lane_counts: ConsensusLaneCounts::default(),
+        excluded_validators: None,
+    };
+    let plan100 = EpochSealCommitPlan::from_apply_input(&input100);
+
+    // Execute Epoch 100 seal identically on full-RAM and cold-evicted nodes!
+    ram_ledger.begin_group();
+    let ram_out100 = ram_ledger
+        .with_engine_and_sink(|e, s| plan100.commit_into(e, s, &mut ram_rules))
+        .expect("full-RAM Epoch 100 seal commits");
+    ram_ledger.commit_group().unwrap();
+
+    cold_ledger.begin_group();
+    let cold_out100 = cold_ledger
+        .with_engine_and_sink(|e, s| plan100.commit_into(e, s, &mut cold_rules))
+        .expect("cold-evicted Epoch 100 seal commits");
+    cold_ledger.commit_group().unwrap();
+
+    assert_eq!(cold_out100.new_state_root, ram_out100.new_state_root);
+    assert_eq!(
+        cold_ledger.state_merkle_root(),
+        ram_ledger.state_merkle_root(),
+        "RB2-E1: cold-evicted node must match full-RAM node state_merkle_root() bit-for-bit"
+    );
+    assert_eq!(
+        cold_ledger
+            .state_commitment_true_384_hot_and_cold()
+            .unwrap(),
+        ram_ledger.state_commitment_true_384(),
+        "RB2-E1: cold-evicted node must match full-RAM node 384-bit commitment bit-for-bit"
+    );
+    // Neither cold-evicted miner had its prior balance wiped to `0 + reward`!
+    assert!(cold_ledger.accounts[&miner_a_addr].state.balance > miner_a_prior);
+    assert_eq!(
+        cold_ledger.accounts[&miner_a_addr].state.balance,
+        ram_ledger.accounts[&miner_a_addr].state.balance
+    );
+    assert!(cold_ledger.accounts[&miner_b_genesis_addr].state.balance > miner_b_prior);
+    assert_eq!(
+        cold_ledger.accounts[&miner_b_genesis_addr].state.balance,
+        ram_ledger.accounts[&miner_b_genesis_addr].state.balance
+    );
+    // All 4 dormant accounts were archived AND tombstoned in `DiskStateStore`!
+    assert!(!cold_ledger.archived_batch_roots.is_empty());
+    for &(_, addr, _, _) in &dormant_addrs[..4] {
+        assert!(!cold_ledger.accounts.contains_key(&addr));
+        assert!(
+            cold_ledger
+                .load_account_cold_or_hot(&addr)
+                .unwrap()
+                .is_none(),
+            "RB2-E1: archived dormant account must be tombstoned in DiskStateStore"
+        );
+    }
+
+    // `HI-16` streaming compaction MUST succeed cleanly without `InvalidData` or resurrection!
+    cold_ledger.compact_checkpoint_streaming().unwrap();
+    assert_eq!(
+        cold_ledger.state_merkle_root(),
+        ram_ledger.state_merkle_root()
+    );
+
+    // --- Seal 2 (Epoch 101 -> 102, direct ungrouped `with_engine_and_sink`) ---
+    // Evict everything again; dormant #4 (`last_touched_epoch = 52`) becomes archivable at ep 102!
+    let _ = cold_ledger
+        .evict_cold_accounts_keeping_hot(0, &BTreeSet::new())
+        .unwrap();
+    assert!(cold_ledger.accounts.is_empty());
+
+    let ep101 = EpochId(101);
+    let seed101 = Hash32([0x66; 32]);
+    let shares101 = vec![decode_share_tuple(SHARE_EP101_MINER_A)];
+    let verified101 = verify_seal_shares_with_zk_proofs(
+        &ram_rules,
+        ep101,
+        &seed101,
+        None,
+        &shares100,
+        &shares101,
+        0,
+        &[],
+    )
+    .expect("epoch 101 share verifies");
+
+    let promoted2 = crate::promote_cold_accounts_for_seal_execution(
+        &mut cold_ledger,
+        &reserved,
+        &[miner_a_addr],
+        EpochId(102),
+        &ram_rules.rules_at(ep101).state_hygiene,
+        &archival_excluded,
+    )
+    .unwrap();
+    assert!(promoted2 >= 2);
+
+    let input101 = VerifiedSealApplyInput {
+        sealing_epoch: ep101,
+        epoch_seed: &seed101,
+        seal_time_unix: 1_800_006_060,
+        settled_fees: Amount::ZERO,
+        sealed_shares: &shares101,
+        verified: &verified101,
+        reserves: &reserves,
+        endurance_before: ram_out100.outcome.endurance_after,
+        current_committee: None,
+        relay_context: None,
+        proof: &SealProof::Genesis(Vec::new()),
+        clock_before: ram_out100.new_clock,
+        epoch_interval_ms: 60_000,
+        seal_pool_anchor: None,
+        extra_wal_records: &[],
+        lane_counts: ConsensusLaneCounts::default(),
+        excluded_validators: None,
+    };
+    let plan101 = EpochSealCommitPlan::from_apply_input(&input101);
+
+    let ram_out101 = ram_ledger
+        .with_engine_and_sink(|e, s| plan101.commit_into(e, s, &mut ram_rules))
+        .expect("full-RAM Epoch 101 direct seal commits");
+    let cold_out101 = cold_ledger
+        .with_engine_and_sink(|e, s| plan101.commit_into(e, s, &mut cold_rules))
+        .expect("cold-evicted Epoch 101 direct seal commits");
+
+    assert_eq!(cold_out101.new_state_root, ram_out101.new_state_root);
+    assert_eq!(
+        cold_ledger.state_merkle_root(),
+        ram_ledger.state_merkle_root()
+    );
+    assert!(
+        cold_ledger
+            .load_account_cold_or_hot(&dormant_addrs[4].1)
+            .unwrap()
+            .is_none(),
+        "RB2-E1: direct ungrouped with_engine_and_sink ArchiveRootOnly must tombstone DiskStateStore"
+    );
+
+    // Compact & reopen: zero `InvalidData`, zero resurrection, exact root match!
+    cold_ledger.compact_checkpoint_streaming().unwrap();
+    let final_expected_root = ram_ledger.state_merkle_root();
+    drop(cold_ledger);
+    drop(ram_ledger);
+
+    let reopened = PersistentLedger::open(&cold_wal).unwrap();
+    assert_eq!(reopened.state_merkle_root(), final_expected_root);
+    for &(_, addr, _, _) in &dormant_addrs {
+        assert!(
+            !reopened.accounts.contains_key(&addr),
+            "archived dormant account must never resurrect across compaction + reopen"
+        );
+    }
+    assert!(reopened.accounts.contains_key(&miner_a_addr));
+    assert!(reopened.accounts.contains_key(&miner_b_genesis_addr));
+    drop(reopened);
     let _ = fs::remove_dir_all(&dir);
 }
 

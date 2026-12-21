@@ -237,7 +237,7 @@ impl SealSnapshot {
 pub(super) const SEAL_SNAPSHOTS_KEPT: usize = 2;
 
 /// Digests a sealed catch-up snapshot at `width` without allocating SyncItems for every nullifier / tx.
-/// Item order matches [`build_seal_snapshot`] / historical [`build_sync_items`].
+/// Item order matches [`build_seal_snapshot`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn digest_seal_snapshot_for_width(
     width: DigestWidth,
@@ -700,8 +700,8 @@ pub(super) fn stream_seal_snapshot_to_disk(
     writer.finish()
 }
 
-/// Compatibility: materialize the full item list (tests / callers that still want a Vec).
-#[cfg_attr(not(test), allow(dead_code))]
+/// Test helper: materialize the full item list as a `Vec<SyncItem>`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_sync_items(
     active_epoch: EpochId,

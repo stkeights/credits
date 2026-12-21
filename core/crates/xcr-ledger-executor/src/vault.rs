@@ -129,6 +129,20 @@ pub fn settle_matured_vault_withdrawals(
     ledger: &mut PersistentLedger,
     now_ms: u64,
 ) -> io::Result<usize> {
+    // `CR-17`: Promote cold-evicted vault owners with matured queued withdrawals BEFORE
+    // `settle_matured` checks `ledger.accounts`.
+    if ledger.has_cold_evicted_accounts() {
+        let cold_owners: Vec<Address> = ledger
+            .vaults
+            .iter()
+            .filter(|(owner, v)| {
+                !ledger.accounts.contains_key(owner)
+                    && v.pending.iter().any(|w| w.unlock_at_ms <= now_ms)
+            })
+            .map(|(&owner, _)| owner)
+            .collect();
+        ledger.promote_cold_accounts(&cold_owners)?;
+    }
     let (records, released) = xcr_state_transition::vault::settle_matured(ledger, now_ms);
     ledger.append_batch(records)?;
     Ok(released)

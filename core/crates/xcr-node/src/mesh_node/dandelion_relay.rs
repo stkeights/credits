@@ -219,7 +219,6 @@ impl NodeState {
     /// Routes a locally originated contract or shielded-pool gossip message through a single
     /// outbound peer when `>= 2` outbound peers are connected, arming a `350 ms` fallback full
     /// broadcast (`SR-21`).
-    #[allow(deprecated)]
     pub(super) fn relay_local_gossip(&mut self, id: Hash32, msg: P2pMessage) {
         let now = Instant::now();
         let outbound = outbound_relay_peers(&self.peers.sessions);
@@ -232,16 +231,22 @@ impl NodeState {
                 if let Some(evicted_pair) = evicted
                     && !self.is_relay_item_confirmed(&evicted_pair.0)
                 {
-                    if matches!(evicted_pair.1, P2pMessage::ContractOp { .. }) {
-                        self.broadcast_contract_op_gossip(None, &evicted_pair.1);
-                    } else {
-                        broadcast_reliable(
-                            &mut self.peers.endpoint,
-                            &mut self.peers.sessions,
-                            &mut self.peers.gossip_outbox,
-                            None,
-                            &evicted_pair.1,
-                        );
+                    match &evicted_pair.1 {
+                        P2pMessage::ContractOp { .. } | P2pMessage::ConsensusTxOp { .. } => {
+                            self.broadcast_contract_op_gossip(None, &evicted_pair.1);
+                        }
+                        P2pMessage::QuorumVoteRequest { .. } => {
+                            self.broadcast_to_committee(None, &evicted_pair.1);
+                        }
+                        _ => {
+                            broadcast_reliable(
+                                &mut self.peers.endpoint,
+                                &mut self.peers.sessions,
+                                &mut self.peers.gossip_outbox,
+                                None,
+                                &evicted_pair.1,
+                            );
+                        }
                     }
                 }
                 let payload = Arc::new(msg.encode());
@@ -260,10 +265,14 @@ impl NodeState {
                     &wrapped,
                 );
             }
-            RelayRoute::ImmediateBroadcast => {
-                if matches!(msg, P2pMessage::ContractOp { .. }) {
+            RelayRoute::ImmediateBroadcast => match &msg {
+                P2pMessage::ContractOp { .. } | P2pMessage::ConsensusTxOp { .. } => {
                     self.broadcast_contract_op_gossip(None, &msg);
-                } else {
+                }
+                P2pMessage::QuorumVoteRequest { .. } => {
+                    self.broadcast_to_committee(None, &msg);
+                }
+                _ => {
                     broadcast_reliable(
                         &mut self.peers.endpoint,
                         &mut self.peers.sessions,
@@ -272,7 +281,7 @@ impl NodeState {
                         &msg,
                     );
                 }
-            }
+            },
         }
     }
 
@@ -284,24 +293,29 @@ impl NodeState {
     }
 
     /// Broadcasts any locally originated messages whose `350 ms` single-peer relay window elapsed
-    /// without confirmation (`SR-21`).
-    #[allow(deprecated)]
+    /// without confirmation (`SR-21`, `MD-16`).
     pub(super) fn flush_private_relay(&mut self, now: Instant) {
         if self.peers.private_relay.is_empty() {
             return;
         }
         for (id, msg) in self.peers.private_relay.drain_due_broadcasts(now) {
             if !self.is_relay_item_confirmed(&id) {
-                if matches!(msg, P2pMessage::ContractOp { .. }) {
-                    self.broadcast_contract_op_gossip(None, &msg);
-                } else {
-                    broadcast_reliable(
-                        &mut self.peers.endpoint,
-                        &mut self.peers.sessions,
-                        &mut self.peers.gossip_outbox,
-                        None,
-                        &msg,
-                    );
+                match &msg {
+                    P2pMessage::ContractOp { .. } | P2pMessage::ConsensusTxOp { .. } => {
+                        self.broadcast_contract_op_gossip(None, &msg);
+                    }
+                    P2pMessage::QuorumVoteRequest { .. } => {
+                        self.broadcast_to_committee(None, &msg);
+                    }
+                    _ => {
+                        broadcast_reliable(
+                            &mut self.peers.endpoint,
+                            &mut self.peers.sessions,
+                            &mut self.peers.gossip_outbox,
+                            None,
+                            &msg,
+                        );
+                    }
                 }
             }
         }
@@ -309,7 +323,6 @@ impl NodeState {
 }
 
 #[cfg(test)]
-#[allow(deprecated)]
 mod tests {
     use super::*;
 

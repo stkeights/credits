@@ -65,7 +65,7 @@ use crate::merchant_checkout::link_param;
 use crate::payment_uri::url_encode;
 
 /// Text form of a sealed receipt.
-pub const RECEIPT_PREFIX: &str = "xcrreceipt1_";
+pub const RECEIPT_PREFIX: &str = xcr_crypto::PAYMENT_RECEIPT_PREFIX;
 /// Longest invoice reference a receipt carries.
 pub const MAX_RECEIPT_INVOICE_BYTES: usize = 64;
 /// Longest single travel-rule field (IVMS101 caps names at 100 characters).
@@ -783,7 +783,7 @@ impl PaymentReceipt {
     /// Seals the receipt so only the holder of `to`'s scanning key can read it.
     pub fn seal(&self, to: &StealthMetaAddress, entropy: [u8; 32]) -> Result<String, ReceiptError> {
         self.check()?;
-        let mut eph = domain_hash("XCR.RECEIPT.EPHEMERAL.V1", &[&entropy]).0;
+        let mut eph = domain_hash(xcr_crypto::RECEIPT_EPHEMERAL_DOMAIN, &[&entropy]).0;
         let (envelope, mut stealth_tweak) = derive_stealth_output(to, &eph).ok_or_else(|| {
             xcr_secrets::wipe_bytes(&mut eph);
             ReceiptError::Invalid("The shop's private address has an invalid key.".into())
@@ -852,9 +852,9 @@ impl PaymentReceipt {
 }
 
 fn envelope_key(stealth_tweak: &[u8; 32]) -> ([u8; 32], [u8; 12]) {
-    let key = domain_hash("XCR.RECEIPT.KEY.V1", &[stealth_tweak]).0;
+    let key = domain_hash(xcr_crypto::RECEIPT_KEY_DOMAIN, &[stealth_tweak]).0;
     let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&domain_hash("XCR.RECEIPT.NONCE.V1", &[stealth_tweak]).0[..12]);
+    nonce.copy_from_slice(&domain_hash(xcr_crypto::RECEIPT_NONCE_DOMAIN, &[stealth_tweak]).0[..12]);
     (key, nonce)
 }
 

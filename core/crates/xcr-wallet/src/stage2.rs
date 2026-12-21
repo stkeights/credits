@@ -32,13 +32,13 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Stage-2 & `RootOnly` archival revival wallet builders (`tags 103..=114`, `tag 119`, plus
-//! bounded `CredScript` Stage-2 covenants).
+//! Stage-2, extension-rollup, & `RootOnly` archival revival wallet builders (`tags 103..=114`,
+//! `tags 116..=117`, `tag 119`, plus bounded `CredScript` Stage-2 covenants).
 //!
 //! Every signing builder in this module:
 //! - Accepts an explicit [`ChainDomain`] and active post-quantum [`ActiveAccount`] (honoring
 //!   rotated `SLH-DSA-256s` `0x07`, `HybridMlDsa87`, `SlhDsa`, and Genesis `Hybrid65` accounts).
-//! - Sizes fees with protocol-canonical [`crate::helpers::build_weight_fee_request`] (`weight_scaled_fee`)
+//! - Sizes fees with protocol-canonical `build_weight_fee_request` (`weight_scaled_fee`)
 //!   so large ~30 KB `SLH-DSA-256s` signatures never underpay consensus weight fees.
 //! - Isolates `SlotRole::Decoy` sessions so duress unlocks never read primary `.accountbinding`.
 
@@ -47,19 +47,38 @@ use std::io;
 use std::net::SocketAddr;
 
 use xcr_consensus::{MIN_COMMIT_REVEAL_BOND_BITS, compute_commit_ciphertext_hash};
-use xcr_contracts::amm_pools::{PoolCurve, pool_liquidity_digest};
+use xcr_contracts::amm_pools::{PoolCurve, pool_liquidity_with_curve_digest_u128};
 use xcr_contracts::bundles::{AtomicBundleOp, AtomicOpBundle};
 use xcr_contracts::cheques::DtnOfflineVoucher;
 use xcr_contracts::credscript::{CredOp, CredScript, ScriptCost, analyze_script};
+use xcr_contracts::extension_rollup::{
+    ExtensionBatchSubmission, ExtensionDaCommitment, ExtensionRegistryEntry,
+    PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_RECURSIVE_STARK,
+    extension_batch_digest_with_da,
+};
 use xcr_contracts::htlc::BtcSpvClaimWitness;
+pub use xcr_contracts::key_rotation::MultisigEscapeMemberPop;
 use xcr_contracts::key_rotation::{
-    MultisigEscapePolicy, MultisigEscapeShare, escape_root_register_digest_for,
+    MultisigEscapePolicy, MultisigEscapeShare, encode_multisig_escape_reg_sig_with_pops,
+    escape_root_register_digest_for,
 };
 use xcr_contracts::order_book::BatchAuctionOrder;
+pub use xcr_contracts::order_book::{
+    MAX_SIGNED_BATCH_ORDER_SIG_BYTES, SignedBatchAuctionOrder, batch_auction_commit_id,
+    batch_auction_reveal_nullifier, decode_batch_auction_order_wire,
+    decode_signed_batch_auction_order,
+    decode_signed_batch_auction_order as decode_signed_batch_auction_order_wire,
+    encode_batch_auction_order_wire, encode_signed_batch_auction_order,
+    encode_signed_batch_auction_order as encode_signed_batch_auction_order_wire,
+};
 use xcr_contracts::restricted_keys::AgentQuotaPolicy;
+pub use xcr_contracts::restricted_keys::{
+    agent_quota_policy_epoch_salt, decode_salted_agent_quota_policy,
+    encode_salted_agent_quota_policy,
+};
 use xcr_crypto::{
     ForsFewTimePublicKey, ForsFewTimeSignature, KeyRotationCert, Keypair, MAX_MULTISIG_MEMBERS,
-    MultisigPolicy, PublicKey, Signature, SignatureScheme, chain_domain_hash,
+    MultisigPolicy, PublicKey, Signature,
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, MIN_BASE_FEE_BITS};
@@ -68,18 +87,24 @@ use xcr_state::archival::{
     archival_revival_signing_digest,
 };
 use xcr_state_transition::amm_pools::stableswap_swap_digest;
-use xcr_state_transition::orders::encode_batch_auction_order;
-pub use xcr_state_transition::orders::{SignedBatchAuctionOrder, batch_auction_order_digest};
+use xcr_state_transition::extension_rollup::{
+    EXTENSION_AUTH_PROOF_MAGIC, decode_authenticated_extension_proof,
+    encode_authenticated_extension_proof, encode_extension_batch_payload,
+    register_extension_digest, verify_extension_da_samples,
+};
+pub use xcr_state_transition::orders::batch_auction_order_digest;
 use xcr_state_transition::restricted_keys::{
     agent_quota_policy_register_digest, agent_quota_policy_revoke_digest, agent_quota_spend_digest,
 };
 use xcr_wire_protocol::rpc::{
-    BATCH_AUCTION_ORDER_WIRE_BYTES, MAX_AGENT_QUOTA_POLICY_WIRE_BYTES,
-    MAX_ARCHIVE_INCLUSION_PROOF_WIRE_BYTES, MAX_ATOMIC_BUNDLE_WIRE_BYTES,
-    MAX_BATCH_AUCTION_ORDERS_PER_RPC, MAX_BTC_SPV_RAW_TX_BYTES, MAX_BTC_SPV_WITNESS_WIRE_BYTES,
-    MAX_DTN_OFFLINE_VOUCHER_WIRE_BYTES, MAX_MULTISIG_ESCAPE_POLICY_WIRE_BYTES,
+    MAX_AGENT_QUOTA_POLICY_WIRE_BYTES, MAX_ARCHIVE_INCLUSION_PROOF_WIRE_BYTES,
+    MAX_ATOMIC_BUNDLE_WIRE_BYTES, MAX_BATCH_AUCTION_ORDERS_PER_RPC, MAX_BTC_SPV_RAW_TX_BYTES,
+    MAX_BTC_SPV_WITNESS_WIRE_BYTES, MAX_DTN_OFFLINE_VOUCHER_WIRE_BYTES,
+    MAX_EXTENSION_BATCH_SUBMISSION_WIRE_BYTES, MAX_EXTENSION_DA_SAMPLES_WIRE_BYTES,
+    MAX_EXTENSION_REGISTRY_ENTRY_WIRE_BYTES, MAX_MULTISIG_ESCAPE_POLICY_WIRE_BYTES,
     MAX_MULTISIG_ESCAPE_SHARES_WIRE_BYTES,
 };
+use xcr_wire_protocol::shred::{Da2DCellSample, MAX_DA_2D_K, MAX_SHRED_PAYLOAD_BYTES};
 
 use crate::helpers::build_weight_fee_request;
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
@@ -220,7 +245,9 @@ pub fn cli_revive_archived_account(
 // ============================================================================================== //
 
 /// Builds and signs a [`NodeRpcRequest::PoolLiquidityWithCurve`] (`tag 103`) supporting both
-/// `PoolCurve::ConstantProduct` and `PoolCurve::StableSwap { amp }` with weight-scaled fees.
+/// `PoolCurve::ConstantProduct` and `PoolCurve::StableSwap { amp }` with full `u128` LP share /
+/// asset-unit precision, canonical [`pool_liquidity_with_curve_digest_u128`] curve-binding
+/// signature (`RA2-CRIT-04`), and weight-scaled fees.
 #[allow(clippy::too_many_arguments)]
 pub fn build_pool_liquidity_with_curve_request(
     chain: &ChainDomain,
@@ -228,7 +255,7 @@ pub fn build_pool_liquidity_with_curve_request(
     is_remove: bool,
     asset_id: Hash32,
     xcr_amount: Amount,
-    asset_units_or_lp_shares: u64,
+    asset_units_or_lp_shares: u128,
     curve: PoolCurve,
     base_fee_bits: u128,
     min_fee: Amount,
@@ -257,13 +284,15 @@ pub fn build_pool_liquidity_with_curve_request(
     let provider_pubkey = account.public_key();
     let (req, _) =
         build_weight_fee_request(base_fee_bits.max(MIN_BASE_FEE_BITS), min_fee, |fee| {
-            let tx_id = pool_liquidity_digest(
+            let tx_id = pool_liquidity_with_curve_digest_u128(
                 chain,
                 is_remove,
                 &provider,
                 &asset_id,
                 xcr_amount,
                 asset_units_or_lp_shares,
+                curve_kind,
+                stableswap_amp,
                 fee,
                 &salt,
             );
@@ -286,14 +315,15 @@ pub fn build_pool_liquidity_with_curve_request(
     Ok(req)
 }
 
-/// Submits a curve-aware AMM liquidity add/remove (`PoolLiquidityWithCurve`, tag `103`).
+/// Submits a curve-aware AMM liquidity add/remove (`PoolLiquidityWithCurve`, tag `103`) with full
+/// `u128` LP share / asset-unit precision (`RA2-CRIT-04`).
 #[allow(clippy::too_many_arguments)]
 pub fn cli_pool_liquidity_with_curve(
     wallet_path: &WalletFile,
     is_remove: bool,
     asset_id: Hash32,
     xcr_amount: Amount,
-    asset_units_or_lp_shares: u64,
+    asset_units_or_lp_shares: u128,
     curve: PoolCurve,
     fee: Amount,
     salt: [u8; 16],
@@ -405,122 +435,6 @@ pub struct BuiltBatchAuctionCommit {
     pub request: NodeRpcRequest,
 }
 
-/// Maximum agile signature byte length inside an encoded [`SignedBatchAuctionOrder`] (`64 KiB`,
-/// accommodating post-quantum schemes including `SLH-DSA-256s`).
-pub const MAX_SIGNED_BATCH_ORDER_SIG_BYTES: usize = 64 * 1024;
-
-/// Computes the canonical chain-bound commit identifier for
-/// [`NodeRpcRequest::SubmitBatchAuctionCommit`] (`tag 105`), domain-separated under
-/// `"XCR.DEX.EPOCH_ORDER.V1"` with subtag `b"AUCTION_COMMIT_V1"` over
-/// `(chain, owner, asset_id, commit_wave, ciphertext_hash, bond_fee)`.
-#[must_use]
-pub fn batch_auction_commit_id(
-    chain: &ChainDomain,
-    owner: &Address,
-    asset_id: &Hash32,
-    commit_wave: u64,
-    ciphertext_hash: &Hash32,
-    bond_fee: Amount,
-) -> Hash32 {
-    chain_domain_hash(
-        "XCR.DEX.EPOCH_ORDER.V1",
-        chain,
-        &[
-            b"AUCTION_COMMIT_V1",
-            owner.as_bytes(),
-            asset_id.as_bytes(),
-            &commit_wave.to_le_bytes(),
-            ciphertext_hash.as_bytes(),
-            &bond_fee.bits().to_le_bytes(),
-        ],
-    )
-}
-
-/// Decodes a canonical 113-byte [`BatchAuctionOrder`] produced by
-/// [`xcr_state_transition::orders::encode_batch_auction_order`].
-#[must_use]
-pub fn decode_batch_auction_order_wire(bytes: &[u8]) -> Option<BatchAuctionOrder> {
-    if bytes.len() != BATCH_AUCTION_ORDER_WIRE_BYTES {
-        return None;
-    }
-    let order_id = Hash32::from_bytes(bytes.get(0..32)?.try_into().ok()?);
-    let owner = Address::from_bytes(bytes.get(32..64)?.try_into().ok()?);
-    let is_bid = match *bytes.get(64)? {
-        0 => false,
-        1 => true,
-        _ => return None,
-    };
-    let limit_price_bits = u128::from_le_bytes(bytes.get(65..81)?.try_into().ok()?);
-    let units = u128::from_le_bytes(bytes.get(81..97)?.try_into().ok()?);
-    let fee_bits = u128::from_le_bytes(bytes.get(97..113)?.try_into().ok()?);
-    Some(BatchAuctionOrder {
-        order_id,
-        owner,
-        is_bid,
-        limit_price_bits,
-        units,
-        fee_bits,
-    })
-}
-
-/// Encodes a cryptographically signed [`SignedBatchAuctionOrder`] for
-/// [`NodeRpcRequest::ClearBatchAuction`] (`tag 107`):
-/// `order_bytes (113 B) || owner_pubkey.scheme (u8) || owner_pubkey.merkle_root (32 B) ||
-/// sig_len (u32 LE, 1..=65536) || signature_bytes`.
-#[must_use]
-pub fn encode_signed_batch_auction_order_wire(signed: &SignedBatchAuctionOrder) -> Option<Vec<u8>> {
-    if signed.signature_bytes.is_empty()
-        || signed.signature_bytes.len() > MAX_SIGNED_BATCH_ORDER_SIG_BYTES
-    {
-        return None;
-    }
-    let sig_len = u32::try_from(signed.signature_bytes.len()).ok()?;
-    let order_bytes = encode_batch_auction_order(&signed.order);
-    let mut out = Vec::with_capacity(
-        BATCH_AUCTION_ORDER_WIRE_BYTES + 1 + 32 + 4 + signed.signature_bytes.len(),
-    );
-    out.extend_from_slice(&order_bytes);
-    out.push(signed.owner_pubkey.scheme as u8);
-    out.extend_from_slice(signed.owner_pubkey.merkle_root.as_bytes());
-    out.extend_from_slice(&sig_len.to_le_bytes());
-    out.extend_from_slice(&signed.signature_bytes);
-    Some(out)
-}
-
-/// Decodes a canonical [`SignedBatchAuctionOrder`] produced by
-/// [`encode_signed_batch_auction_order_wire`], strictly rejecting raw unsigned 113-byte orders,
-/// empty signatures, unknown signature schemes, oversized signatures, and trailing bytes.
-#[must_use]
-pub fn decode_signed_batch_auction_order_wire(bytes: &[u8]) -> Option<SignedBatchAuctionOrder> {
-    let min_len = BATCH_AUCTION_ORDER_WIRE_BYTES + 1 + 32 + 4 + 1;
-    if bytes.len() < min_len {
-        return None;
-    }
-    let order = decode_batch_auction_order_wire(bytes.get(..BATCH_AUCTION_ORDER_WIRE_BYTES)?)?;
-    let scheme = SignatureScheme::from_u8(*bytes.get(BATCH_AUCTION_ORDER_WIRE_BYTES)?)?;
-    let root_start = BATCH_AUCTION_ORDER_WIRE_BYTES + 1;
-    let root_end = root_start + 32;
-    let merkle_root = Hash32::from_bytes(bytes.get(root_start..root_end)?.try_into().ok()?);
-    let sig_len = u32::from_le_bytes(bytes.get(root_end..root_end + 4)?.try_into().ok()?) as usize;
-    if sig_len == 0 || sig_len > MAX_SIGNED_BATCH_ORDER_SIG_BYTES {
-        return None;
-    }
-    let sig_start = root_end + 4;
-    let sig_end = sig_start.checked_add(sig_len)?;
-    if sig_end != bytes.len() {
-        return None;
-    }
-    let signature_bytes = bytes.get(sig_start..sig_end)?.to_vec();
-    Some(SignedBatchAuctionOrder {
-        order,
-        owner_pubkey: PublicKey {
-            scheme,
-            merkle_root,
-        },
-        signature_bytes,
-    })
-}
-
 /// Builds and signs a [`NodeRpcRequest::SubmitBatchAuctionCommit`] (`tag 105`), flooring the
 /// refundable bond at `MIN_COMMIT_REVEAL_BOND_BITS` and weight-scaled fee and binding the
 /// canonical chain-separated [`batch_auction_commit_id`] to the final settled `bond_fee`.
@@ -541,7 +455,7 @@ pub fn build_batch_auction_commit_request(
         ));
     }
     order.validate().map_err(invalid_input)?;
-    let order_bytes = encode_batch_auction_order(order).to_vec();
+    let order_bytes = encode_batch_auction_order_wire(order).to_vec();
     let ciphertext_hash = compute_commit_ciphertext_hash(&salt, &order_bytes);
     let owner = account.address;
     let owner_pubkey = account.public_key();
@@ -833,20 +747,14 @@ pub fn random_nonzero_agent_quota_salt() -> [u8; 16] {
 
 /// Encodes an [`AgentQuotaPolicy`] with an explicit non-zero 16-byte `salt`
 /// (`policy.encode() || salt[16]`) for [`NodeRpcRequest::UpsertAgentQuotaPolicy`] (`tag 109`),
-/// matching `xcr_ledger_executor::encode_salted_agent_quota_policy` byte-for-byte.
+/// delegating strictly to [`xcr_contracts::restricted_keys::encode_salted_agent_quota_policy`] (`S7`).
 pub fn encode_salted_agent_quota_policy_wire(
     policy: &AgentQuotaPolicy,
     salt: &[u8; 16],
 ) -> io::Result<Vec<u8>> {
-    if *salt == [0u8; 16] {
-        return Err(invalid_input(
-            "AgentQuotaPolicy upsert/revoke salt must be non-zero",
-        ));
-    }
-    let mut out = policy
-        .encode()
-        .map_err(|e| invalid_input(format!("AgentQuotaPolicy encode failed: {e}")))?;
-    out.extend_from_slice(salt);
+    let out = encode_salted_agent_quota_policy(policy, salt).ok_or_else(|| {
+        invalid_input("AgentQuotaPolicy invalid or upsert/revoke salt is all-zero")
+    })?;
     if out.len() > MAX_AGENT_QUOTA_POLICY_WIRE_BYTES {
         return Err(invalid_input(
             "salted AgentQuotaPolicy exceeds wire byte limit",
@@ -856,25 +764,13 @@ pub fn encode_salted_agent_quota_policy_wire(
 }
 
 /// Decodes either a plain [`AgentQuotaPolicy`] payload or a salted
-/// (`policy.encode() || non_zero_salt[16]`) payload, matching
-/// `xcr_ledger_executor::decode_salted_agent_quota_policy` byte-for-byte.
+/// (`policy.encode() || non_zero_salt[16]`) payload, delegating strictly to
+/// [`xcr_contracts::restricted_keys::decode_salted_agent_quota_policy`] (`S7`).
 #[must_use]
 pub fn decode_salted_agent_quota_policy_wire(
     bytes: &[u8],
 ) -> Option<(AgentQuotaPolicy, Option<[u8; 16]>)> {
-    if let Some(policy) = AgentQuotaPolicy::decode(bytes) {
-        return Some((policy, None));
-    }
-    if bytes.len() > 16 {
-        let split = bytes.len() - 16;
-        let salt: [u8; 16] = bytes.get(split..)?.try_into().ok()?;
-        if salt == [0u8; 16] {
-            return None;
-        }
-        let policy = AgentQuotaPolicy::decode(bytes.get(..split)?)?;
-        return Some((policy, Some(salt)));
-    }
-    None
+    decode_salted_agent_quota_policy(bytes)
 }
 
 /// Builds and signs an owner [`NodeRpcRequest::UpsertAgentQuotaPolicy`] (`tag 109`) registering,
@@ -1287,13 +1183,22 @@ pub fn decode_multisig_escape_shares_wire(bytes: &[u8]) -> Option<Vec<MultisigEs
 }
 
 /// Builds and signs a [`NodeRpcRequest::RegisterMultisigEscapePolicy`] (`tag 113`) authorized by
-/// `signers` satisfying `multisig_policy` with weight-scaled fees.
+/// `signers` satisfying `multisig_policy` with weight-scaled fees and mandatory per-member FORS
+/// Proof-of-Possession signatures (`XCRPOP01`, [`encode_multisig_escape_reg_sig_with_pops`],
+/// `S1-01`).
+///
+/// - When `escape_policy` contains any FORS escape root (`ForsRoot` / `ForsShake256Root`),
+///   `member_pops` MUST supply a valid [`MultisigEscapeMemberPop`] for every FORS member in
+///   ascending index order, and the combined multisig signature is wrapped in the canonical
+///   `XCRPOP01` PoP envelope with weight-scaled fees covering the full envelope.
+/// - When `escape_policy` contains ONLY `SLH-DSA-256s` escape keys, `member_pops` must be empty.
 #[allow(clippy::too_many_arguments)]
-pub fn build_register_multisig_escape_policy_request(
+pub fn build_register_multisig_escape_policy_with_pops_request(
     chain: &ChainDomain,
     multisig_policy: &MultisigPolicy,
     signers: &mut [Keypair],
     escape_policy: &MultisigEscapePolicy,
+    member_pops: &[MultisigEscapeMemberPop],
     base_fee_bits: u128,
     min_fee: Amount,
 ) -> io::Result<NodeRpcRequest> {
@@ -1304,6 +1209,16 @@ pub fn build_register_multisig_escape_policy_request(
             "MultisigEscapePolicy account does not match MultisigPolicy address",
         ));
     }
+    let fors_indices = escape_policy.fors_member_indices();
+    if !escape_policy.verify_fors_member_pops(chain, member_pops) {
+        return Err(invalid_input(
+            if !fors_indices.is_empty() && member_pops.is_empty() {
+                "MultisigEscapePolicy with FORS escape keys requires per-member FORS Proof-of-Possession signatures (S1-01)"
+            } else {
+                "invalid or mismatched FORS member Proof-of-Possession signatures for MultisigEscapePolicy"
+            },
+        ));
+    }
     let policy_bytes = escape_policy.encode();
     if policy_bytes.len() > MAX_MULTISIG_ESCAPE_POLICY_WIRE_BYTES {
         return Err(invalid_input(
@@ -1311,8 +1226,10 @@ pub fn build_register_multisig_escape_policy_request(
         ));
     }
     let commitment = escape_policy.commitment();
-    let (req, _) =
-        build_weight_fee_request(base_fee_bits.max(MIN_BASE_FEE_BITS), min_fee, |fee| {
+    let (req, _) = build_weight_fee_request(
+        base_fee_bits.max(MIN_BASE_FEE_BITS),
+        min_fee,
+        |fee| {
             let digest = escape_root_register_digest_for(
                 chain,
                 &account,
@@ -1331,18 +1248,79 @@ pub fn build_register_multisig_escape_policy_request(
             let combined = multisig_policy
                 .combine(&shares, digest.as_bytes())
                 .ok_or_else(|| invalid_input("multisig combine failed"))?;
+            let raw_sig = combined.to_bytes();
+            let multisig_sig_bytes = if !fors_indices.is_empty() {
+                encode_multisig_escape_reg_sig_with_pops(&raw_sig, member_pops).ok_or_else(
+                    || {
+                        invalid_input(
+                            "XCRPOP01 multisig escape PoP envelope exceeds wire limit or is invalid",
+                        )
+                    },
+                )?
+            } else {
+                raw_sig
+            };
             Ok::<_, io::Error>(NodeRpcRequest::RegisterMultisigEscapePolicy {
                 account,
                 presented_pubkey,
                 policy_bytes: policy_bytes.clone(),
                 fee,
-                multisig_sig_bytes: combined.to_bytes(),
+                multisig_sig_bytes,
             })
-        })?;
+        },
+    )?;
     Ok(req)
 }
 
-/// Submits a [`NodeRpcRequest::RegisterMultisigEscapePolicy`] (`tag 113`).
+/// Builds and signs a [`NodeRpcRequest::RegisterMultisigEscapePolicy`] (`tag 113`) for a pure
+/// `SLH-DSA-256s` [`MultisigEscapePolicy`] (no FORS members). Policies containing FORS escape
+/// roots fail closed; use [`build_register_multisig_escape_policy_with_pops_request`] to attach
+/// mandatory per-member FORS PoP signatures (`S1-01`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_register_multisig_escape_policy_request(
+    chain: &ChainDomain,
+    multisig_policy: &MultisigPolicy,
+    signers: &mut [Keypair],
+    escape_policy: &MultisigEscapePolicy,
+    base_fee_bits: u128,
+    min_fee: Amount,
+) -> io::Result<NodeRpcRequest> {
+    build_register_multisig_escape_policy_with_pops_request(
+        chain,
+        multisig_policy,
+        signers,
+        escape_policy,
+        &[],
+        base_fee_bits,
+        min_fee,
+    )
+}
+
+/// Submits a [`NodeRpcRequest::RegisterMultisigEscapePolicy`] (`tag 113`) with optional
+/// per-member FORS PoP signatures (`S1-01`).
+pub fn cli_register_multisig_escape_policy_with_pops(
+    multisig_policy: &MultisigPolicy,
+    signers: &mut [Keypair],
+    escape_policy: &MultisigEscapePolicy,
+    member_pops: &[MultisigEscapeMemberPop],
+    fee: Amount,
+    node_addr: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let req = build_register_multisig_escape_policy_with_pops_request(
+        &crate::cli_chain(),
+        multisig_policy,
+        signers,
+        escape_policy,
+        member_pops,
+        MIN_BASE_FEE_BITS,
+        fee,
+    )?;
+    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
+}
+
+/// Submits a [`NodeRpcRequest::RegisterMultisigEscapePolicy`] (`tag 113`) for a pure
+/// `SLH-DSA-256s` [`MultisigEscapePolicy`] (for policies with FORS members, use
+/// [`cli_register_multisig_escape_policy_with_pops`]).
 pub fn cli_register_multisig_escape_policy(
     multisig_policy: &MultisigPolicy,
     signers: &mut [Keypair],
@@ -1350,15 +1328,14 @@ pub fn cli_register_multisig_escape_policy(
     fee: Amount,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let req = build_register_multisig_escape_policy_request(
-        &crate::cli_chain(),
+    cli_register_multisig_escape_policy_with_pops(
         multisig_policy,
         signers,
         escape_policy,
-        MIN_BASE_FEE_BITS,
+        &[],
         fee,
-    )?;
-    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
+        node_addr,
+    )
 }
 
 /// Builds a [`NodeRpcRequest::RotateMultisigWithEscape`] (`tag 114`), enforcing threshold share
@@ -1528,6 +1505,292 @@ pub fn build_stage2_covenant_script(
         .map_err(|e| invalid_input(format!("invalid Stage-2 CredScript covenant: {e}")))?;
     let hash = script.script_hash();
     Ok((script, hash, cost))
+}
+
+// ============================================================================================== //
+// 9. Hard-Turnstile Extension Rollups (`tags 116 & 117`, `LO-13`)                                //
+// ============================================================================================== //
+
+/// Maximum 2D Cauchy RS [`Da2DCellSample`]s carried in a single
+/// [`NodeRpcRequest::SubmitExtensionBatchWithDa`] (`tag 117`), matching `xcr-ledger-executor`.
+pub const MAX_EXTENSION_DA_SAMPLES_PER_RPC: usize = 128;
+
+/// Maximum Merkle inclusion proof depth per [`Da2DCellSample`] axis (`2^16 = 65,536`).
+pub const MAX_EXTENSION_DA_SAMPLE_PROOF_DEPTH: usize = 16;
+
+/// Encodes a slice of 2D Cauchy RS [`Da2DCellSample`]s into the canonical wire layout expected by
+/// `NodeRpcRequest::SubmitExtensionBatchWithDa` (`tag 117`).
+pub fn encode_da_2d_cell_samples_wire(samples: &[Da2DCellSample]) -> io::Result<Vec<u8>> {
+    if samples.len() > MAX_EXTENSION_DA_SAMPLES_PER_RPC {
+        return Err(invalid_input(format!(
+            "DA sample count {} exceeds MAX_EXTENSION_DA_SAMPLES_PER_RPC ({MAX_EXTENSION_DA_SAMPLES_PER_RPC})",
+            samples.len()
+        )));
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&(samples.len() as u16).to_le_bytes());
+    let push_proof = |proof: &[[u8; 32]], out: &mut Vec<u8>| -> io::Result<()> {
+        if proof.len() > MAX_EXTENSION_DA_SAMPLE_PROOF_DEPTH {
+            return Err(invalid_input(format!(
+                "DA sample proof depth {} exceeds MAX_EXTENSION_DA_SAMPLE_PROOF_DEPTH ({MAX_EXTENSION_DA_SAMPLE_PROOF_DEPTH})",
+                proof.len()
+            )));
+        }
+        out.push(proof.len() as u8);
+        for node in proof {
+            out.extend_from_slice(node);
+        }
+        Ok(())
+    };
+    for s in samples {
+        if s.cell.is_empty() || s.cell.len() > MAX_SHRED_PAYLOAD_BYTES {
+            return Err(invalid_input(
+                "DA cell payload must be non-empty and <= MAX_SHRED_PAYLOAD_BYTES",
+            ));
+        }
+        let cell_len = u32::try_from(s.cell.len())
+            .map_err(|_| invalid_input("DA cell payload exceeds u32"))?;
+        out.extend_from_slice(&s.row.to_le_bytes());
+        out.extend_from_slice(&s.col.to_le_bytes());
+        out.extend_from_slice(&cell_len.to_le_bytes());
+        out.extend_from_slice(&s.cell);
+        push_proof(&s.row_proof, &mut out)?;
+        push_proof(&s.col_proof, &mut out)?;
+        out.extend_from_slice(&s.row_root);
+        out.extend_from_slice(&s.col_root);
+        push_proof(&s.row_roots_proof, &mut out)?;
+        push_proof(&s.col_roots_proof, &mut out)?;
+    }
+    if out.len() > MAX_EXTENSION_DA_SAMPLES_WIRE_BYTES {
+        return Err(invalid_input(format!(
+            "encoded DA samples ({} B) exceed MAX_EXTENSION_DA_SAMPLES_WIRE_BYTES ({MAX_EXTENSION_DA_SAMPLES_WIRE_BYTES})",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+/// Decodes a canonical [`Da2DCellSample`] list produced by [`encode_da_2d_cell_samples_wire`],
+/// rejecting truncated, over-cap, or trailing-byte inputs.
+#[must_use]
+pub fn decode_da_2d_cell_samples_wire(bytes: &[u8]) -> Option<Vec<Da2DCellSample>> {
+    if bytes.len() > MAX_EXTENSION_DA_SAMPLES_WIRE_BYTES {
+        return None;
+    }
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+        let end = pos.checked_add(n)?;
+        let slice = bytes.get(*pos..end)?;
+        *pos = end;
+        Some(slice)
+    };
+    let take_proof = |pos: &mut usize| -> Option<Vec<[u8; 32]>> {
+        let depth = usize::from(*take(pos, 1)?.first()?);
+        if depth > MAX_EXTENSION_DA_SAMPLE_PROOF_DEPTH {
+            return None;
+        }
+        let mut nodes = Vec::with_capacity(depth);
+        for _ in 0..depth {
+            let h: [u8; 32] = take(pos, 32)?.try_into().ok()?;
+            nodes.push(h);
+        }
+        Some(nodes)
+    };
+    let count = usize::from(u16::from_le_bytes(take(&mut pos, 2)?.try_into().ok()?));
+    if count > MAX_EXTENSION_DA_SAMPLES_PER_RPC {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let row = u16::from_le_bytes(take(&mut pos, 2)?.try_into().ok()?);
+        let col = u16::from_le_bytes(take(&mut pos, 2)?.try_into().ok()?);
+        let cell_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
+        if cell_len == 0 || cell_len > MAX_SHRED_PAYLOAD_BYTES {
+            return None;
+        }
+        let cell = take(&mut pos, cell_len)?.to_vec();
+        let row_proof = take_proof(&mut pos)?;
+        let col_proof = take_proof(&mut pos)?;
+        let row_root: [u8; 32] = take(&mut pos, 32)?.try_into().ok()?;
+        let col_root: [u8; 32] = take(&mut pos, 32)?.try_into().ok()?;
+        let row_roots_proof = take_proof(&mut pos)?;
+        let col_roots_proof = take_proof(&mut pos)?;
+        out.push(Da2DCellSample {
+            row,
+            col,
+            cell,
+            row_proof,
+            col_proof,
+            row_root,
+            col_root,
+            row_roots_proof,
+            col_roots_proof,
+        });
+    }
+    (pos == bytes.len()).then_some(out)
+}
+
+/// Builds and signs a [`NodeRpcRequest::RegisterExtensionRollup`] (`tag 116`, `LO-13`) with
+/// weight-scaled fees for `account` (supporting rotated `SLH-DSA-256s` / `HybridMlDsa87` /
+/// `Hybrid65` keys).
+pub fn build_register_extension_rollup_request(
+    chain: &ChainDomain,
+    account: &mut ActiveAccount,
+    entry: &ExtensionRegistryEntry,
+    base_fee_bits: u128,
+    min_fee: Amount,
+) -> io::Result<NodeRpcRequest> {
+    if entry.extension_id == Hash32::ZERO {
+        return Err(invalid_input("extension_id must be non-zero"));
+    }
+    if entry.batch_nonce != 0 {
+        return Err(invalid_input("initial extension batch_nonce must be 0"));
+    }
+    if entry.owner != account.address {
+        return Err(invalid_input(
+            "ExtensionRegistryEntry owner must match active wallet account",
+        ));
+    }
+    if entry.verifier_suite_id != PROOF_SUITE_GOLDILOCKS_SHA3_384_V1
+        && entry.verifier_suite_id != PROOF_SUITE_RECURSIVE_STARK
+    {
+        return Err(invalid_input(format!(
+            "unsupported extension verifier_suite_id 0x{:02x}",
+            entry.verifier_suite_id
+        )));
+    }
+    let entry_bytes = entry.encode();
+    if entry_bytes.len() > MAX_EXTENSION_REGISTRY_ENTRY_WIRE_BYTES {
+        return Err(invalid_input(
+            "ExtensionRegistryEntry exceeds MAX_EXTENSION_REGISTRY_ENTRY_WIRE_BYTES",
+        ));
+    }
+    let owner_pubkey = account.public_key();
+    let (req, _) =
+        build_weight_fee_request(base_fee_bits.max(MIN_BASE_FEE_BITS), min_fee, |fee| {
+            let digest = register_extension_digest(chain, entry, fee);
+            let signature_bytes = account.sign_digest(&digest);
+            Ok::<_, io::Error>(NodeRpcRequest::RegisterExtensionRollup {
+                entry_bytes: entry_bytes.clone(),
+                owner_pubkey,
+                fee,
+                signature_bytes,
+            })
+        })?;
+    Ok(req)
+}
+
+/// Registers a hard-turnstile extension rollup (`NodeRpcRequest::RegisterExtensionRollup`,
+/// tag `116`, `LO-13`) using `wallet_path`'s active account.
+pub fn cli_register_extension_rollup(
+    wallet_path: &WalletFile,
+    entry: &ExtensionRegistryEntry,
+    fee: Amount,
+    node_addr: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let mut account = active_account_from_wallet(wallet_path)?;
+    let req = build_register_extension_rollup_request(
+        &crate::cli_chain(),
+        &mut account,
+        entry,
+        MIN_BASE_FEE_BITS,
+        fee,
+    )?;
+    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
+}
+
+/// Builds and operator-authenticates a [`NodeRpcRequest::SubmitExtensionBatchWithDa`] (`tag 117`,
+/// `LO-13`).
+///
+/// Automatically wraps `submission.proof` inside the canonical `XCREXTA1` operator-authenticated
+/// envelope (`encode_authenticated_extension_proof`) signed over
+/// `extension_batch_digest_with_da(chain, submission, da)` using `operator`, unless
+/// `submission.proof` is already a valid `XCREXTA1` envelope. Verifies `da` and `da_samples`
+/// locally against `matrix_k` before encoding so invalid 2D Cauchy RS samples fail closed on the
+/// client.
+pub fn build_submit_extension_batch_with_da_request(
+    chain: &ChainDomain,
+    operator: &mut ActiveAccount,
+    submission: &ExtensionBatchSubmission,
+    da: &ExtensionDaCommitment,
+    matrix_k: u16,
+    da_samples: &[Da2DCellSample],
+) -> io::Result<NodeRpcRequest> {
+    if submission.extension_id == Hash32::ZERO {
+        return Err(invalid_input("extension_id must be non-zero"));
+    }
+    if submission.proof.is_empty() {
+        return Err(invalid_input(
+            "ExtensionBatchSubmission proof must be non-empty",
+        ));
+    }
+    if !da.is_valid() || da.is_empty() {
+        return Err(invalid_input(
+            "SubmitExtensionBatchWithDa requires a valid non-empty ExtensionDaCommitment",
+        ));
+    }
+    let k = usize::from(matrix_k);
+    if k == 0 || k > MAX_DA_2D_K {
+        return Err(invalid_input(format!(
+            "2D DA matrix_k ({matrix_k}) must be in 1..={MAX_DA_2D_K}"
+        )));
+    }
+    if !verify_extension_da_samples(da, k, da_samples) {
+        return Err(invalid_input(
+            "2D Cauchy RS DA cell samples failed local verification against ExtensionDaCommitment",
+        ));
+    }
+    let mut authed = submission.clone();
+    if authed.proof.starts_with(&EXTENSION_AUTH_PROOF_MAGIC) {
+        if decode_authenticated_extension_proof(&authed.proof).is_none() {
+            return Err(invalid_input(
+                "malformed pre-wrapped XCREXTA1 authenticated extension proof",
+            ));
+        }
+    } else {
+        let batch_digest = extension_batch_digest_with_da(chain, &authed, da);
+        let op_sig = operator.sign_digest(&batch_digest);
+        authed.proof =
+            encode_authenticated_extension_proof(&operator.public_key(), &op_sig, &authed.proof)
+                .map_err(invalid_input)?;
+    }
+    let submission_bytes =
+        encode_extension_batch_payload(&authed, Some(da)).map_err(invalid_input)?;
+    if submission_bytes.len() > MAX_EXTENSION_BATCH_SUBMISSION_WIRE_BYTES {
+        return Err(invalid_input(format!(
+            "encoded extension batch ({} B) exceeds MAX_EXTENSION_BATCH_SUBMISSION_WIRE_BYTES ({MAX_EXTENSION_BATCH_SUBMISSION_WIRE_BYTES})",
+            submission_bytes.len()
+        )));
+    }
+    let da_samples_bytes = encode_da_2d_cell_samples_wire(da_samples)?;
+    Ok(NodeRpcRequest::SubmitExtensionBatchWithDa {
+        submission_bytes,
+        da_commitment_bytes: da.encode(),
+        matrix_k: Some(matrix_k),
+        da_samples_bytes,
+    })
+}
+
+/// Submits an operator-authenticated extension-rollup batch with 2D Cauchy RS DA commitment and
+/// cell samples (`NodeRpcRequest::SubmitExtensionBatchWithDa`, tag `117`, `LO-13`).
+pub fn cli_submit_extension_batch_with_da(
+    wallet_path: &WalletFile,
+    submission: &ExtensionBatchSubmission,
+    da: &ExtensionDaCommitment,
+    matrix_k: u16,
+    da_samples: &[Da2DCellSample],
+    node_addr: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let mut operator = active_account_from_wallet(wallet_path)?;
+    let req = build_submit_extension_batch_with_da_request(
+        &crate::cli_chain(),
+        &mut operator,
+        submission,
+        da,
+        matrix_k,
+        da_samples,
+    )?;
+    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
 }
 
 #[cfg(test)]
@@ -1712,7 +1975,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             commit.order_bytes,
-            encode_batch_auction_order(&order).to_vec()
+            encode_batch_auction_order_wire(&order).to_vec()
         );
         if let NodeRpcRequest::SubmitBatchAuctionCommit {
             commit_id,
@@ -1775,9 +2038,12 @@ mod tests {
         .unwrap();
         if let NodeRpcRequest::ClearBatchAuction { orders, .. } = clear_req {
             assert_eq!(orders.len(), 1);
-            assert_ne!(orders[0].len(), BATCH_AUCTION_ORDER_WIRE_BYTES);
+            assert_ne!(
+                orders[0].len(),
+                xcr_wire_protocol::rpc::BATCH_AUCTION_ORDER_WIRE_BYTES
+            );
             assert_eq!(
-                decode_signed_batch_auction_order_wire(&orders[0]).as_ref(),
+                decode_signed_batch_auction_order(&orders[0]).as_ref(),
                 Some(&signed_order)
             );
         } else {
@@ -1904,7 +2170,7 @@ mod tests {
         }
         assert!(voucher.verify_in(&OneRotated(alice.address, alice.public_key()), &chain));
 
-        // 7. MultisigEscapePolicy (`tags 113 & 114`)
+        // 7. MultisigEscapePolicy (`tags 113 & 114`) with mandatory `S1-01` FORS `XCRPOP01` PoP!
         let m0 = xcr_sdk::account_keypair(&[0x61; 32]);
         let m1 = xcr_sdk::account_keypair(&[0x62; 32]);
         let msig = MultisigPolicy::new(2, vec![m0.public_key(), m1.public_key()]).unwrap();
@@ -1922,29 +2188,20 @@ mod tests {
             false,
         )
         .unwrap();
-        let reg_msig_req = build_register_multisig_escape_policy_request(
-            &chain,
-            &msig,
-            &mut [m0, m1],
-            &esc_pol,
-            MIN_BASE_FEE_BITS,
-            Amount::from_bits(MIN_BASE_FEE_BITS),
-        )
-        .unwrap();
-        assert!(matches!(
-            reg_msig_req,
-            NodeRpcRequest::RegisterMultisigEscapePolicy { account, .. } if account == msig_addr
-        ));
-
-        let mut repl = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x65; 32]);
-        let rot_digest = KeyRotationCert::signing_digest(
-            &chain,
-            &msig_addr,
-            1,
-            &msig_pk,
-            &repl.public_key(),
-            EpochId(50),
+        // Missing FORS PoP MUST fail closed locally (`S1-01`).
+        let mut signers = [m0, m1];
+        assert!(
+            build_register_multisig_escape_policy_request(
+                &chain,
+                &msig,
+                &mut signers,
+                &esc_pol,
+                MIN_BASE_FEE_BITS,
+                Amount::from_bits(MIN_BASE_FEE_BITS),
+            )
+            .is_err()
         );
+        // Sign valid per-member FORS PoP and register with canonical `XCRPOP01` envelope!
         let fors_idx = esc_pol
             .escape_keys
             .iter()
@@ -1955,6 +2212,64 @@ mod tests {
             .iter()
             .position(|k| matches!(k, EscapeKeyKind::SlhDsa256sKey(_)))
             .unwrap() as u8;
+        let pop_digest = xcr_contracts::key_rotation::escape_root_pop_digest(
+            &chain,
+            &msig_addr,
+            &esc_fors.public_key().root,
+        );
+        let fors_pop_sig = esc_fors
+            .sign(pop_digest.as_bytes())
+            .unwrap()
+            .to_versioned_bytes(xcr_crypto::ForsHashSuite::Shake256V2);
+        let member_pops = vec![MultisigEscapeMemberPop {
+            member_index: fors_idx,
+            pop_sig_bytes: fors_pop_sig,
+        }];
+        let reg_msig_req = build_register_multisig_escape_policy_with_pops_request(
+            &chain,
+            &msig,
+            &mut signers,
+            &esc_pol,
+            &member_pops,
+            MIN_BASE_FEE_BITS,
+            Amount::from_bits(MIN_BASE_FEE_BITS),
+        )
+        .unwrap();
+        if let NodeRpcRequest::RegisterMultisigEscapePolicy {
+            account,
+            presented_pubkey,
+            fee,
+            ref multisig_sig_bytes,
+            ..
+        } = reg_msig_req
+        {
+            assert_eq!(account, msig_addr);
+            assert!(
+                xcr_contracts::key_rotation::check_multisig_escape_registration_with_pop_envelope(
+                    &chain,
+                    &account,
+                    None,
+                    &presented_pubkey,
+                    &esc_pol,
+                    fee,
+                    multisig_sig_bytes,
+                )
+                .is_ok(),
+                "S1-01 XCRPOP01 multisig escape registration must verify end-to-end"
+            );
+        } else {
+            panic!("expected RegisterMultisigEscapePolicy");
+        }
+
+        let mut repl = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x65; 32]);
+        let rot_digest = KeyRotationCert::signing_digest(
+            &chain,
+            &msig_addr,
+            1,
+            &msig_pk,
+            &repl.public_key(),
+            EpochId(50),
+        );
         let shares = vec![
             MultisigEscapeShare::SlhDsa {
                 index: slh_idx,
@@ -2101,11 +2416,10 @@ mod tests {
             } => (*commit_id, *bond_fee, *ciphertext_hash, signature_bytes),
             other => panic!("unexpected commit request: {other:?}"),
         };
-        let canonical_id = chain_domain_hash(
-            "XCR.DEX.EPOCH_ORDER.V1",
+        let canonical_id = xcr_crypto::chain_domain_hash(
+            "XCR.DEX.AUCTION_COMMIT.V1",
             &chain,
             &[
-                b"AUCTION_COMMIT_V1",
                 alice.address.as_bytes(),
                 asset_id.as_bytes(),
                 &40u64.to_le_bytes(),
@@ -2115,6 +2429,10 @@ mod tests {
         );
         assert_eq!(built.commit_id, canonical_id);
         assert_eq!(req_commit_id, canonical_id);
+        assert_eq!(
+            batch_auction_reveal_nullifier(&chain, &canonical_id),
+            xcr_contracts::order_book::batch_auction_reveal_nullifier(&chain, &canonical_id)
+        );
         // Changing `bond_fee` or `chain` MUST change `commit_id` (prevents MITM bond inflation).
         assert_ne!(
             batch_auction_commit_id(
@@ -2201,22 +2519,24 @@ mod tests {
         let decoded_orders: Vec<SignedBatchAuctionOrder> = raw_orders
             .iter()
             .map(|raw| {
-                // Verify exact byte header layout matches executor's `decode_signed_batch_auction_order`.
-                assert!(raw.len() > BATCH_AUCTION_ORDER_WIRE_BYTES + 1 + 32 + 4);
-                decode_signed_batch_auction_order_wire(raw).unwrap()
+                // Verify exact byte header layout matches protocol's `decode_signed_batch_auction_order`.
+                assert!(
+                    raw.len() > xcr_wire_protocol::rpc::BATCH_AUCTION_ORDER_WIRE_BYTES + 1 + 32 + 4
+                );
+                decode_signed_batch_auction_order(raw).unwrap()
             })
             .collect();
         assert_eq!(decoded_orders, vec![signed_bid.clone(), signed_ask.clone()]);
 
         // Raw 113-byte unsigned order, empty sig, bad scheme, trailing byte MUST fail closed!
-        let unsigned_113 = encode_batch_auction_order(&bid);
-        assert!(decode_signed_batch_auction_order_wire(&unsigned_113).is_none());
+        let unsigned_113 = encode_batch_auction_order_wire(&bid);
+        assert!(decode_signed_batch_auction_order(&unsigned_113).is_none());
         let mut with_trailing = raw_orders[0].clone();
         with_trailing.push(0x00);
-        assert!(decode_signed_batch_auction_order_wire(&with_trailing).is_none());
+        assert!(decode_signed_batch_auction_order(&with_trailing).is_none());
         let mut zero_sig = signed_bid.clone();
         zero_sig.signature_bytes.clear();
-        assert!(encode_signed_batch_auction_order_wire(&zero_sig).is_none());
+        assert!(encode_signed_batch_auction_order(&zero_sig).is_none());
         assert!(build_clear_batch_auction_request(asset_id, auction_id, &[zero_sig]).is_err());
 
         // Execute decoded signed orders directly via `execute_signed_batch_auction_clear`!
@@ -2453,5 +2773,276 @@ mod tests {
             );
         }
         assert_eq!(seen_tx_ids.len(), 4);
+    }
+
+    #[test]
+    fn ra2_crit04_pool_liquidity_with_curve_uses_u128_and_authenticates_curve_params() {
+        let chain = NetworkProfile::Mainnet.chain_domain();
+        let mut alice = rotated_slh_account([0x61; 32]);
+        let asset_id = Hash32([0x62; 32]);
+        let wide_shares: u128 = (u64::MAX as u128) + 987_654_321;
+
+        let req_a = build_pool_liquidity_with_curve_request(
+            &chain,
+            &mut alice,
+            true,
+            asset_id,
+            Amount::from_bits(5_000_000),
+            wide_shares,
+            PoolCurve::StableSwap { amp: 100 },
+            MIN_BASE_FEE_BITS,
+            Amount::from_bits(MIN_BASE_FEE_BITS),
+            [0x44; 16],
+        )
+        .unwrap();
+        let req_b = build_pool_liquidity_with_curve_request(
+            &chain,
+            &mut alice,
+            true,
+            asset_id,
+            Amount::from_bits(5_000_000),
+            wide_shares,
+            PoolCurve::StableSwap { amp: 200 },
+            MIN_BASE_FEE_BITS,
+            Amount::from_bits(MIN_BASE_FEE_BITS),
+            [0x44; 16],
+        )
+        .unwrap();
+
+        let (
+            NodeRpcRequest::PoolLiquidityWithCurve {
+                tx_id: tx_a,
+                asset_units_or_lp_shares: shares_a,
+                curve_kind: ck_a,
+                stableswap_amp: amp_a,
+                fee: fee_a,
+                signature_bytes: sig_a,
+                ..
+            },
+            NodeRpcRequest::PoolLiquidityWithCurve {
+                tx_id: tx_b,
+                stableswap_amp: amp_b,
+                ..
+            },
+        ) = (&req_a, &req_b)
+        else {
+            panic!("expected PoolLiquidityWithCurve");
+        };
+        assert_eq!(*shares_a, wide_shares);
+        assert_eq!(*ck_a, 1);
+        assert_eq!(*amp_a, 100);
+        assert_eq!(*amp_b, 200);
+        assert_ne!(
+            tx_a, tx_b,
+            "RA2-CRIT-04: changing StableSwap amp MUST change signed tx_id"
+        );
+        let expected_a = pool_liquidity_with_curve_digest_u128(
+            &chain,
+            true,
+            &alice.address,
+            &asset_id,
+            Amount::from_bits(5_000_000),
+            wide_shares,
+            1,
+            100,
+            *fee_a,
+            &[0x44; 16],
+        );
+        assert_eq!(*tx_a, expected_a);
+        assert!(
+            verify_agile_signature_bytes(&alice.public_key(), tx_a.as_bytes(), sig_a, None, None)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn lo13_register_extension_and_submit_batch_with_da_pass_state_transition_end_to_end() {
+        use xcr_consensus::RuleSchedule;
+        use xcr_contracts::key_rotation::KeyRecord;
+        use xcr_primitives::AccountState;
+        use xcr_state::{LedgerState, WalRecord};
+        use xcr_state_transition::extension_rollup::{
+            decode_extension_batch_payload, register_extension,
+            submit_extension_batch_with_da_and_verifier,
+        };
+        use xcr_state_transition::{Ctx, Outcome, Reply};
+        use xcr_wire_protocol::shred::Da2DMatrix;
+
+        let chain = NetworkProfile::Mainnet.chain_domain();
+        let mut op = rotated_slh_account([0x71; 32]);
+        let recipient_kp = xcr_sdk::account_keypair(&[0x72; 32]);
+        let recipient = recipient_kp.address();
+        let mut state = LedgerState::default();
+        let rich = Amount::from_credits(500).unwrap();
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: op.address,
+                public_key: op.public_key(),
+                state: AccountState::new(rich, rich),
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: recipient,
+                public_key: recipient_kp.public_key(),
+                state: AccountState::new(Amount::ZERO, rich),
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::SetKeyRecord {
+                tx_id: None,
+                address: op.address,
+                record: KeyRecord {
+                    generation: 2,
+                    active_pubkey: op.public_key(),
+                    escape_root: None,
+                    escape_signed_only: false,
+                },
+                fee_burned: Amount::ZERO,
+                account_updates: Vec::new(),
+            },
+            true,
+        );
+        let rules = *RuleSchedule::for_network(NetworkProfile::Mainnet).rules_at(EpochId(10));
+        let ctx = Ctx::new(&rules, 1_850_000_000);
+
+        // 1. Register extension rollup (tag 116) with rotated SLH-DSA-256s operator key!
+        let ext_id = Hash32([0xE1; 32]);
+        let genesis_root = Hash32([0x10; 32]);
+        let entry = ExtensionRegistryEntry::new(
+            ext_id,
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            genesis_root,
+            op.address,
+            Amount::from_credits(25).unwrap(),
+        );
+        let reg_req = build_register_extension_rollup_request(
+            &chain,
+            &mut op,
+            &entry,
+            MIN_BASE_FEE_BITS,
+            Amount::from_bits(MIN_BASE_FEE_BITS),
+        )
+        .unwrap();
+        let NodeRpcRequest::RegisterExtensionRollup {
+            entry_bytes,
+            owner_pubkey,
+            fee,
+            signature_bytes,
+        } = reg_req
+        else {
+            panic!("expected RegisterExtensionRollup");
+        };
+        let dec_entry = ExtensionRegistryEntry::decode(&entry_bytes).unwrap();
+        assert_eq!(dec_entry, entry);
+        let Outcome::Write(reg_ch) = register_extension(
+            &chain,
+            dec_entry,
+            &owner_pubkey,
+            &signature_bytes,
+            fee,
+            &state,
+            &ctx,
+        ) else {
+            panic!("register_extension with rotated SLH-DSA-256s key must succeed");
+        };
+        assert!(matches!(reg_ch.reply, Reply::Receipt { .. }));
+        for rec in reg_ch.records {
+            state.apply_in_memory(rec, true);
+        }
+
+        // Lock native XCR into the extension turnstile so withdrawal passes conservation.
+        state.apply_in_memory(
+            WalRecord::SetExtensionLocked {
+                extension_id: ext_id,
+                asset_id: Hash32::ZERO,
+                amount: Amount::from_credits(10).unwrap(),
+            },
+            true,
+        );
+
+        // 2. Build real 2D Cauchy RS DA matrix + samples and submit batch (tag 117)!
+        let k = 2usize;
+        let matrix = Da2DMatrix::encode(b"credits-extension-rollup-batch-1-data", k, 16).unwrap();
+        let da = ExtensionDaCommitment {
+            blob_commitment: Hash32::from_bytes(matrix.commitment),
+            shred_count: (4 * k * k) as u16,
+        };
+        let samples = vec![
+            matrix.sample(0, 0).unwrap(),
+            matrix.sample(1, 2).unwrap(),
+            matrix.sample(3, 3).unwrap(),
+        ];
+        let raw_stark_bytes = vec![0xABu8; 64];
+        let submission = ExtensionBatchSubmission {
+            extension_id: ext_id,
+            batch_nonce: 1,
+            prev_state_root: genesis_root,
+            new_state_root: Hash32([0x20; 32]),
+            withdrawals: vec![(recipient, Hash32::ZERO, Amount::from_credits(3).unwrap())],
+            proof_suite_id: PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            proof: raw_stark_bytes.clone(),
+        };
+
+        // Tampered DA sample MUST be rejected locally by the wallet builder!
+        let mut tampered_samples = samples.clone();
+        tampered_samples[0].cell[0] ^= 0xff;
+        assert!(
+            build_submit_extension_batch_with_da_request(
+                &chain,
+                &mut op,
+                &submission,
+                &da,
+                k as u16,
+                &tampered_samples,
+            )
+            .is_err()
+        );
+
+        let batch_req = build_submit_extension_batch_with_da_request(
+            &chain,
+            &mut op,
+            &submission,
+            &da,
+            k as u16,
+            &samples,
+        )
+        .unwrap();
+        let NodeRpcRequest::SubmitExtensionBatchWithDa {
+            submission_bytes,
+            da_commitment_bytes,
+            matrix_k,
+            da_samples_bytes,
+        } = batch_req
+        else {
+            panic!("expected SubmitExtensionBatchWithDa");
+        };
+        assert_eq!(matrix_k, Some(k as u16));
+        let (dec_sub, dec_emb_da) = decode_extension_batch_payload(&submission_bytes).unwrap();
+        let dec_da = ExtensionDaCommitment::decode(&da_commitment_bytes).unwrap();
+        assert_eq!(dec_emb_da, Some(da));
+        assert_eq!(dec_da, da);
+        let dec_samples = decode_da_2d_cell_samples_wire(&da_samples_bytes).unwrap();
+        assert_eq!(dec_samples, samples);
+
+        let Outcome::Write(batch_ch) = submit_extension_batch_with_da_and_verifier(
+            &chain,
+            &dec_sub,
+            &dec_da,
+            matrix_k.map(usize::from),
+            &dec_samples,
+            &state,
+            &ctx,
+            |suite, _digest, inner_proof| {
+                suite == PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 && inner_proof == raw_stark_bytes
+            },
+        ) else {
+            panic!(
+                "submit_extension_batch_with_da_and_verifier must accept wallet-built XCREXTA1 batch"
+            );
+        };
+        assert!(matches!(batch_ch.reply, Reply::Receipt { .. }));
     }
 }

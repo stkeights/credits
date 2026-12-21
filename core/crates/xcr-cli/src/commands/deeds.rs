@@ -216,17 +216,27 @@ pub(crate) fn cmd_endorse_revoke(opts: &CliOpts) {
     }
 }
 
-/// Adds a deed event to the wallet's encrypted deed journal (`<wallet>.deeds`).
+/// Role-isolated `<wallet>.deeds` journal path (`HI-30`).
+pub(crate) fn scoped_deeds_journal_path(
+    wallet_path: &std::path::Path,
+    seed: &[u8; 32],
+    role: xcr_sdk::SlotRole,
+) -> std::path::PathBuf {
+    xcr_cli::cli_sidecar_path_for_role(wallet_path, seed, role, "deeds")
+}
+
+/// Adds a deed event to the wallet's encrypted deed journal (`<wallet>.deeds`, isolated per
+/// [`xcr_sdk::SlotRole`] so duress unlocks never touch the primary wallet's deed journal, `HI-30`).
 pub(crate) fn note_deed_in_journal(
     wallet_path: &xcr_cli::WalletFile,
     kind: &str,
     id: &xcr_primitives::Hash32,
     who: &str,
 ) {
-    if let Ok(seed) = xcr_cli::load_wallet_seed_zeroizing(wallet_path) {
+    if let Ok((seed, role)) = xcr_cli::load_wallet_seed_with_role_zeroizing(wallet_path) {
         let note = format!("to {}", who.trim());
         xcr_sdk::journal_record(
-            &xcr_cli::cli_sidecar_path(wallet_path, "deeds"),
+            &scoped_deeds_journal_path(wallet_path.path(), seed.as_bytes(), role),
             seed.as_bytes(),
             kind,
             id,
@@ -266,7 +276,11 @@ pub(crate) fn cmd_deed_show(opts: &CliOpts) {
                 }
             }
             if let Ok(unlocked) = opts.unlock_wallet() {
-                let journal = xcr_cli::cli_sidecar_path(&opts.wallet_path, "deeds");
+                let journal = scoped_deeds_journal_path(
+                    opts.wallet_path.path(),
+                    unlocked.network_seed(),
+                    unlocked.role(),
+                );
                 let entries =
                     xcr_sdk::journal_entries_for(&journal, unlocked.network_seed(), &d.id);
                 if !entries.is_empty() {
@@ -352,6 +366,29 @@ pub(crate) fn cmd_deed_list(opts: &CliOpts) {
                 }
             }
             Err(e) => fail(&format!("deed-list failed: {e}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hi30_deeds_journal_path_isolates_decoy_from_primary() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_hi30_deeds_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let wallet = dir.join("owner.wallet");
+        let primary = scoped_deeds_journal_path(&wallet, &[0x61u8; 32], xcr_sdk::SlotRole::Guarded);
+        let decoy = scoped_deeds_journal_path(&wallet, &[0x62u8; 32], xcr_sdk::SlotRole::Decoy);
+        assert_ne!(primary, decoy);
+        assert!(primary.starts_with(&dir));
+        assert!(!decoy.starts_with(&dir));
+        if let Some(p) = decoy.parent() {
+            let _ = std::fs::remove_dir_all(p);
         }
     }
 }

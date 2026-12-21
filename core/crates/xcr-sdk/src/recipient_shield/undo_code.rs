@@ -51,7 +51,7 @@ pub struct UndoCode {
 }
 
 impl UndoCode {
-    pub const PREFIX: &'static str = "xcrundo1_";
+    pub const PREFIX: &'static str = xcr_crypto::COPILOT_UNDO_PREFIX;
 
     /// The owner signs the cancel of `send_id`.
     pub fn sign(chain: &ChainDomain, owner_seed: &[u8; 32], send_id: &Hash32) -> Self {
@@ -94,7 +94,9 @@ impl UndoCode {
         let scheme = SignatureScheme::from_u8(*raw.get(64)?)?;
         let merkle_root = Hash32::from_bytes(raw.get(65..97)?.try_into().ok()?);
         let sig_len = u32::from_le_bytes(raw.get(97..101)?.try_into().ok()?) as usize;
-        if sig_len > xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES || 101 + sig_len != raw.len() {
+        if sig_len > xcr_crypto::MAX_AGILE_SIG_BYTES
+            || 101usize.checked_add(sig_len) != Some(raw.len())
+        {
             return None;
         }
         Some(Self {

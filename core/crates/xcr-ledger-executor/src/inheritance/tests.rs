@@ -160,7 +160,7 @@ fn multi_recipient_legacy_splits_hide_living_plans_veto_premature_claims_and_spl
         deeds_recipient_index: 0,
         pool_owner_commitment: Hash32([0xAB; 32]),
     };
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS * 32);
     let salt = [9u8; 16];
     let set_id = legacy_set_policy_digest(
         &crate::test_chain(),
@@ -561,7 +561,7 @@ fn mainnet_legacy_plans_allow_a_25_year_window_and_no_longer() {
             deeds_recipient_index: 0,
             pool_owner_commitment: Hash32([0xAB; 32]),
         };
-        let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+        let fee = Amount::from_bits(MIN_BASE_FEE_BITS * 16);
         let salt = [7u8; 16];
         let id = legacy_set_policy_digest(
             &chain,

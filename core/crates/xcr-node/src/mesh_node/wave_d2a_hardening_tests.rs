@@ -214,7 +214,6 @@ fn canonical_seal_op_selection_caps_over_256_candidates_without_deadlock() {
             signature: sig,
         };
         let encoded = req.try_encode().expect("encode RegisterAccount");
-        #[allow(deprecated)]
         let id = xcr_p2p::rpc::contract_op_id(&encoded);
         ordered_ids.push(id);
         by_id.insert(id, (encoded.len(), req));
@@ -678,7 +677,6 @@ fn dandelion_private_relay_defers_contract_op_until_fluff_or_echo_cancel() {
     let peer_a = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 9), 9730));
     let peer_b = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 10), 9730));
     let now = Instant::now();
-    #[allow(deprecated)]
     let msg = P2pMessage::ContractOp {
         encoded_rpc: vec![1, 2, 3, 4],
     };
@@ -731,12 +729,13 @@ fn encrypted_stealth_lookup_session_admission_and_new_rpcs_are_wired() {
     );
     assert!(bob.open(&sealed, now).is_err(), "replayed frame must fail");
 
-    // NODE-H9: PeerAdmissionTable enforces `/24` IPv4 and `/32` IPv6 buckets + misbehavior ban.
+    // NODE-H9 / S4-02: PeerAdmissionTable enforces `/24` IPv4 and `/48` IPv6 buckets + misbehavior ban.
     let mut table = PeerAdmissionTable::new(PeerAdmissionConfig {
         max_total_peers: 16,
         max_inbound_peers: 16,
         max_peers_per_ip: 1,
         max_peers_per_subnet: 1,
+        max_inbound_peers_per_subnet: 1,
         ban_threshold: 100,
         ban_duration_ms: 60_000,
         max_penalty_entries: 64,
@@ -744,8 +743,11 @@ fn encrypted_stealth_lookup_session_admission_and_new_rpcs_are_wired() {
     });
     let v4_a = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 1), 9730));
     let v4_b = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 2), 9730));
-    let v6_a = SocketAddr::from((Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 9730));
-    let v6_b = SocketAddr::from((Ipv6Addr::new(0x2001, 0x0db8, 0xffff, 0, 0, 0, 0, 2), 9730));
+    let v6_a = SocketAddr::from((Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0, 0, 0, 0, 1), 9730));
+    let v6_b = SocketAddr::from((
+        Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0xffff, 0, 0, 0, 2),
+        9730,
+    ));
     assert!(table.try_admit(v4_a, PeerDirection::Inbound, 1_000).is_ok());
     assert!(
         table
@@ -758,7 +760,7 @@ fn encrypted_stealth_lookup_session_admission_and_new_rpcs_are_wired() {
         table
             .try_admit(v6_b, PeerDirection::Inbound, 1_000)
             .is_err(),
-        "same /32 IPv6 subnet must be capped"
+        "same /48 IPv6 subnet must be capped"
     );
     let verdict = table.record_misbehavior(v4_a, 100, 1_000);
     assert!(
@@ -843,6 +845,7 @@ fn fc1_synthetic_peer(address: Address, seed: u8, now: Instant) -> EstablishedPe
         hello: Some((1, 1, 1)),
         hello_sent: true,
         hello_sent_at: now,
+        last_hello_sent: Some(now),
         since: now,
         outbound: true,
     }
@@ -1061,16 +1064,33 @@ fn fc1_c01_node_rejects_dummy_prev_state_root_zk_fold_proof() {
     assert_ne!(real_prev_root, dummy_prev_root);
 
     let epoch = node.consensus.active_epoch;
+    let worker = node.identity.local_address;
     let seed = node.consensus.active_epoch_seed;
     let tx_digests = vec![Hash32([0x51; 32]), Hash32([0x52; 32])];
-    let dummy_proof = xcr_ponc::ZkFoldBatchProof::prove(epoch, seed, dummy_prev_root, &tx_digests)
-        .expect("prove dummy-root ZK batch");
+    let dummy_proof = xcr_ponc::ZkFoldBatchProof::prove(
+        epoch,
+        worker,
+        seed,
+        dummy_prev_root,
+        &tx_digests,
+        0,
+        None,
+    )
+    .expect("prove dummy-root ZK batch");
     assert!(
         dummy_proof.verify(),
         "proof is cryptographically self-valid"
     );
-    let real_proof = xcr_ponc::ZkFoldBatchProof::prove(epoch, seed, real_prev_root, &tx_digests)
-        .expect("prove real-root ZK batch");
+    let real_proof = xcr_ponc::ZkFoldBatchProof::prove(
+        epoch,
+        worker,
+        seed,
+        real_prev_root,
+        &tx_digests,
+        0,
+        None,
+    )
+    .expect("prove real-root ZK batch");
     assert!(real_proof.verify());
 
     // 1. `on_gossip_zk_fold_batch_proof` MUST reject the dummy-root proof!
@@ -1104,13 +1124,19 @@ fn fc1_c01_node_rejects_dummy_prev_state_root_zk_fold_proof() {
         "verify_seal_shares_with_zk_proofs_bound must reject dummy prev_state_root"
     );
 
-    // 3. Genuine proof bound to `real_prev_root` IS accepted and cached by `on_gossip_zk_fold_batch_proof`!
+    // 3. Genuine proof bound to `real_prev_root` IS accepted and cached by `on_gossip_zk_fold_batch_proof`
+    //    once off-loop `CryptoVerifyPool` completes (`HI-25`).
     let real_digest = real_proof.transcript_digest();
     node.on_gossip_zk_fold_batch_proof(
         peer,
         P2pMessage::GossipZkFoldBatchProof { proof: real_proof },
     )
     .expect("handle real gossip");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !node.consensus.zk_batch_proofs.contains_key(&real_digest) && Instant::now() < deadline {
+        node.drain_verified_work().expect("drain zk fold worker");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(node.consensus.zk_batch_proofs.contains_key(&real_digest));
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1469,6 +1495,7 @@ fn fc1_hole_punch_request_and_relay_end_to_end() {
             hello: Some((1, 1, 1)),
             hello_sent: true,
             hello_sent_at: now,
+            last_hello_sent: Some(now),
             since: now,
             outbound: true,
         };
@@ -1480,6 +1507,7 @@ fn fc1_hole_punch_request_and_relay_end_to_end() {
             hello: Some((1, 1, 1)),
             hello_sent: true,
             hello_sent_at: now,
+            last_hello_sent: Some(now),
             since: now,
             outbound: false,
         };
@@ -1601,7 +1629,17 @@ fn fc1_hole_punch_request_and_relay_end_to_end() {
         }
         assert!(
             handled >= 2,
-            "{label} must receive relayed HolePunchRendezvous + HolePunchRelay messages (got {handled})"
+            "{label} must receive relayed HolePunchRendezvous + HolePunchRelay messages (got {handled}, rx_nonce={}, queue_stats={:?}, has_plan={})",
+            peer_node
+                .peers
+                .sessions
+                .get(&addr_r)
+                .map_or(0, |p| p.session.highest_rx_nonce()),
+            peer_node.peers.endpoint.receive_queue_stats(),
+            peer_node
+                .peers
+                .pending_hole_punch_plans
+                .contains_key(&expected_target),
         );
         assert!(
             peer_node
@@ -1682,7 +1720,6 @@ fn fc1_ifr06_zero_xcr_user_sponsored_account_and_handle_via_node_rpc() {
         sponsor_voucher_bytes: voucher_acct.try_encode().expect("encode account voucher"),
     };
     let acct_raw = acct_req.try_encode().expect("encode tag 221");
-    #[allow(deprecated)]
     let acct_op_id = xcr_p2p::contract_op_id(&acct_raw);
     node.on_client_rpc(
         client,
@@ -1740,7 +1777,6 @@ fn fc1_ifr06_zero_xcr_user_sponsored_account_and_handle_via_node_rpc() {
         sponsor_voucher_bytes: voucher_handle.try_encode().expect("encode handle voucher"),
     };
     let handle_raw = handle_req.try_encode().expect("encode tag 222");
-    #[allow(deprecated)]
     let handle_op_id = xcr_p2p::contract_op_id(&handle_raw);
     let sponsor_mid = node.durability.ledger.accounts[&sponsor.address()]
         .state

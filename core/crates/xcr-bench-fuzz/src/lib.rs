@@ -75,7 +75,8 @@ use xcr_stark_circuits::holder_signal::HolderSignalProof;
 use xcr_stark_circuits::pool_tx::PoolTx;
 use xcr_stark_circuits::pq_reserves::PqSolvencyProofV3;
 use xcr_state::disk_formats::{
-    decode_bridge_nullifiers_strict, decode_epoch_state_envelope,
+    BRIDGE_NULLIFIER_STORE_MAGIC_V1, BRIDGE_NULLIFIER_STORE_MAGIC_V2, PAYMENT_GUARDS_MAGIC_V1,
+    PAYMENT_GUARDS_MAGIC_V2, decode_bridge_nullifiers_strict, decode_epoch_state_envelope,
     decode_payment_guards_journal_strict, decode_seal_snapshot_envelope, decode_wal_record_frame,
     encode_wal_parity_sidecar, parse_wal_parity_header, verify_and_heal_wal_bytes,
 };
@@ -580,14 +581,20 @@ fn fuzz_wal_and_raid6_ecc_mutations(rng: &mut DeterministicRng) {
     }
 
     // Magic-prefixed hostile payloads for `XCRPGRD2` and `XBN2` so decoders exercise past magic check!
-    for magic in [b"XCRPGRD2".as_slice(), b"XCRPGRD1".as_slice()] {
+    for magic in [
+        PAYMENT_GUARDS_MAGIC_V2.as_slice(),
+        PAYMENT_GUARDS_MAGIC_V1.as_slice(),
+    ] {
         for _ in 0..64 {
             let mut buf = magic.to_vec();
             buf.extend_from_slice(&rng.random_vec(512));
             let _ = decode_payment_guards_journal_strict(&buf);
         }
     }
-    for magic in [b"XBN2".as_slice(), b"XBN1".as_slice()] {
+    for magic in [
+        BRIDGE_NULLIFIER_STORE_MAGIC_V2.as_slice(),
+        BRIDGE_NULLIFIER_STORE_MAGIC_V1.as_slice(),
+    ] {
         for _ in 0..64 {
             let mut buf = magic.to_vec();
             buf.extend_from_slice(&rng.random_vec(512));
@@ -799,6 +806,8 @@ pub fn run_byzantine_adversary_simulation() -> ByzantineAuditReport {
             reward: None,
             vrf_anchor: [0u8; 32],
             shard_id: 0,
+            extra_nonce: 0,
+            release_digest: None,
         };
         if share_dag.submit_share(forged).is_ok() {
             forged_accepted += 1;

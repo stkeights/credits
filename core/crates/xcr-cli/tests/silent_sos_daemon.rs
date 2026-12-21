@@ -410,6 +410,16 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
     assert!(pending_ids(&twin.decoy_address(), node).is_empty());
 
     // --- Setting up needs the real password and the duress PIN together. ---
+    let pins_dir = dir.join("pins");
+    xcr_secrets::create_owner_only_dir(&pins_dir).unwrap();
+    let write_pin_arg = |name: &str, pin: &str| -> String {
+        let p = pins_dir.join(format!("{name}.pin"));
+        xcr_secrets::write_owner_only_file(&p, pin.as_bytes()).unwrap();
+        format!("@{}", p.display())
+    };
+    let pin_arg = write_pin_arg("real", PIN);
+    let wrong_pin_arg = write_pin_arg("wrong", "0000");
+    let other_pin_arg = write_pin_arg("other", "1111");
     let ana_pack = ana.file("from_sam.txt");
     let enrol_ana = [
         "sos-enrol",
@@ -422,14 +432,14 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
         "--tickets",
         "4",
         "--duress-pin",
-        PIN,
+        &pin_arg,
         "--out",
         &ana_pack,
     ];
     // Opened with the duress PIN, the wallet refuses in the words a wallet with no decoy uses.
     let (ok, _, as_decoy) = sam.try_as(PIN, &enrol_ana);
     assert!(!ok && !Path::new(&ana_pack).exists(), "{as_decoy}");
-    let (ok, _, wrong_pin) = sam.try_as(PASSWORD, &["sos-status", "--duress-pin", "0000"]);
+    let (ok, _, wrong_pin) = sam.try_as(PASSWORD, &["sos-status", "--duress-pin", &wrong_pin_arg]);
     assert!(!ok);
     assert_eq!(as_decoy, wrong_pin);
     // Refused, and nothing enrolled: the file beside the wallet is the random one every wallet has.
@@ -499,12 +509,12 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
         "--first-id",
         "3",
         "--duress-pin",
-        PIN,
+        &pin_arg,
         "--out",
         &ben_pack,
     ]);
     assert!(out.contains("withdrawals #3 to #6"), "{out}");
-    let status = sam.real(&["sos-status", "--duress-pin", PIN]);
+    let status = sam.real(&["sos-status", "--duress-pin", &pin_arg]);
     assert!(status.contains("on, 2 guardian(s)"), "{status}");
     assert!(status.contains("enough for 14 alarm(s)"), "{status}");
     assert!(status.contains("Ana") && status.contains("Ben"), "{status}");
@@ -527,7 +537,7 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
     assert!(ana.cli(&["sos-watch"]).contains("No SOS."));
 
     // --- A drill from the real wallet is heard, and cancels nothing. ---
-    let out = sam.real(&["sos-drill", "--duress-pin", PIN]);
+    let out = sam.real(&["sos-drill", "--duress-pin", &pin_arg]);
     assert!(
         out.contains("Drill sent     : Ana") && out.contains("Drill sent     : Ben"),
         "{out}"
@@ -600,15 +610,16 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
     // Asked outright, both answer alike; and the duress PIN can't open the setup.
     assert_eq!(sam.duress(&["sos-status"]), twin.duress(&["sos-status"]));
     assert_eq!(sam.duress(&["sos-status"]), sam.real(&["sos-status"]));
-    let (ok, shown, refused) = sam.try_as(PIN, &["sos-status", "--duress-pin", PIN]);
+    let (ok, shown, refused) = sam.try_as(PIN, &["sos-status", "--duress-pin", &pin_arg]);
     assert!(!ok && shown.is_empty());
     assert_eq!(
         refused,
-        twin.try_as(PIN, &["sos-status", "--duress-pin", PIN]).2
+        twin.try_as(PIN, &["sos-status", "--duress-pin", &pin_arg])
+            .2
     );
     assert_eq!(
         refused,
-        twin.try_as(PASSWORD, &["sos-drill", "--duress-pin", "1111"])
+        twin.try_as(PASSWORD, &["sos-drill", "--duress-pin", &other_pin_arg])
             .2
     );
 
@@ -904,7 +915,7 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
     );
 
     // --- What is left in the courier goes back to the real wallet, on the owner's say alone. ---
-    let (ok, _, refused) = sam.try_as(PIN, &["sos-sweep", "--duress-pin", PIN]);
+    let (ok, _, refused) = sam.try_as(PIN, &["sos-sweep", "--duress-pin", &pin_arg]);
     assert!(
         !ok && refused.contains("don't open a wallet and its decoy"),
         "{refused}"
@@ -912,7 +923,7 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
     let held = courier_balance(&sam.decoy_seed, node).unwrap().1;
     assert!(held > sos_cost(2), "{held:?}");
     let real_before = balance(real_address, node);
-    let out = sam.real(&["sos-sweep", "--duress-pin", PIN]);
+    let out = sam.real(&["sos-sweep", "--duress-pin", &pin_arg]);
     assert!(out.contains("Returned"), "{out}");
     assert_eq!(
         courier_balance(&sam.decoy_seed, node).unwrap().1,
@@ -922,9 +933,9 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
         balance(real_address, node).bits() - real_before.bits(),
         held.bits() - 2 * fee.bits()
     );
-    let (ok, _, why) = sam.try_as(PASSWORD, &["sos-sweep", "--duress-pin", PIN]);
+    let (ok, _, why) = sam.try_as(PASSWORD, &["sos-sweep", "--duress-pin", &pin_arg]);
     assert!(!ok && why.contains("nothing worth moving"), "{why}");
-    let status = sam.real(&["sos-status", "--duress-pin", PIN]);
+    let status = sam.real(&["sos-status", "--duress-pin", &pin_arg]);
     assert!(
         status.contains("enough for 0 alarm(s)") && status.contains("sos-fund"),
         "{status}"

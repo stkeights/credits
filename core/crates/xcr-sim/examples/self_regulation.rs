@@ -1,3 +1,37 @@
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
 //! End-to-end deterministic simulations from Launch (Epoch 0) to Year 1,000 (Epoch 525,600,000),
 //! testing each proposed self-regulation, consensus, launch-stability, and state-hygiene rule
 //! individually and together across Wave 1 (`SR-01`..`SR-13`) and Wave 2 (`SR-14`..`SR-21`).
@@ -97,7 +131,7 @@ struct DiffSimSummary {
 
 #[derive(Clone, Copy)]
 enum DiffRule {
-    /// Current `xcr-net-operator/src/epoch.rs`: blends halfway from fixed 10-bit floor to 192nd
+    /// Current `xcr-epoch-kernel/src/epoch.rs`: blends halfway from fixed 10-bit floor to 192nd
     /// share, snaps to 10 bits whenever `sealed <= 192`, and `verify_seal_shares` rejects
     /// silence-decayed shares below `derive_epoch_difficulty_q8(last_seal_shares)`.
     CurrentStatelessHalfway,
@@ -735,7 +769,7 @@ fn run_contract_spam_sim() -> Vec<SpamSimRow> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BurnGuard {
-    /// Legacy `xcr-immutable`: binary 50% of cumulative issuance (`legacy_supply_floor_bps = 5_000`).
+    /// Legacy `xcr-protocol`: binary 50% of cumulative issuance (`legacy_supply_floor_bps = 5_000`).
     Floor50PctIssued,
     /// `SUPPLY_MANAGEMENT.md`: 1-year fee line `L = A` compared against total `S = minted - burned`.
     SupplyLineTotal,
@@ -1098,7 +1132,7 @@ fn run_millennium_exact(policy: MonetaryPolicy, scenario: MacroScenario) -> Mill
             );
 
             // Endurance Pool drip BEFORE depositing this seal's new endurance contribution
-            // (matches `seal_outcome` in `xcr-net-operator/src/seal.rs`):
+            // (matches `seal_outcome` in `xcr-epoch-kernel/src/seal.rs`):
             let drip_bits: u128 = if pool_bal == 0 {
                 0
             } else {

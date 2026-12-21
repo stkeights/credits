@@ -61,13 +61,6 @@ pub enum DuressError {
     PinIsPassword,
     /// The decoy's recovery words are this wallet's own.
     SameWallet,
-    /// Deprecated legacy variant; `set_decoy` and `clear_decoy` now return [`Self::WrongPassword`]
-    /// uniformly when invoked with a duress PIN so no caller can distinguish a duress PIN from a
-    /// wrong passphrase (`16 H-04`).
-    #[deprecated(
-        note = "no longer returned by set_decoy/clear_decoy; DuressError::WrongPassword is returned uniformly"
-    )]
-    NotTheWallet,
     Keystore(KeystoreError),
 }
 
@@ -85,8 +78,6 @@ impl fmt::Display for DuressError {
             Self::SameWallet => {
                 f.write_str("Those are this wallet's own recovery words. Use a different wallet.")
             }
-            #[allow(deprecated)]
-            Self::NotTheWallet => f.write_str("That isn't this wallet's password."),
             Self::Keystore(e) => fmt::Display::fmt(e, f),
         }
     }

@@ -223,7 +223,7 @@ pub fn cancel_send_with_seed(
         NodeRpcResponse::ContractReceipt { accepted: true, .. }
     ) {
         // An undone payment makes nobody a known recipient for the new-recipient shield.
-        crate::recipient_shield::note_cancelled(seed, send_id);
+        crate::recipient_shield::note_cancelled(seed, send_id)?;
     }
     Ok(resp)
 }

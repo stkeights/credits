@@ -730,20 +730,32 @@ fn consensus_time_moves_at_least_a_second_and_at_most_three_epochs_per_seal() {
     assert_eq!(judge(&at(last), NOW, last, fast), Verdict::Valid);
     assert_eq!(judge(&at(last - 1), NOW, last, fast), Verdict::Invalid);
 
-    // The cap: a quorum whose clocks were all moved a day ahead still can't move consensus
-    // time more than three epochs in one seal, even when the seal matches their clocks.
+    // The cap: under normal operation (honest validator's clock is NOT in a prolonged blackout),
+    // a Byzantine proposer cannot jump consensus time past `last + cap` (3 epochs).
     let last = NOW;
+    let normal_now = NOW + 60;
     let spoofed_now = NOW + 86_400;
     assert_eq!(
-        judge(&at(spoofed_now), spoofed_now, last, epoch),
+        judge(&at(spoofed_now), normal_now, last, epoch),
         Verdict::Invalid
+    );
+    assert_eq!(
+        judge(&at(last + cap + 1), normal_now, last, epoch),
+        Verdict::Invalid
+    );
+    // Prolonged blackout recovery (`CR-03`): once the honest validator's own wall clock has moved
+    // strictly past `last + cap`, both `last + cap` (normal catch-up) and `spoofed_now` (blackout
+    // recovery matching local wall clock within `MAX_BLACKOUT_RECOVERY_SKEW_SECS`) are admitted,
+    // while `last + cap - 1` (stale behind cap) and `last + cap + 1` (stale behind blackout clock)
+    // remain invalid!
+    assert_eq!(
+        judge(&at(spoofed_now), spoofed_now, last, epoch),
+        Verdict::Valid
     );
     assert_eq!(
         judge(&at(last + cap + 1), spoofed_now, last, epoch),
         Verdict::Invalid
     );
-    // After a halt (or against such clocks), a seal dated exactly at the cap is consensus time
-    // catching up: it may be far behind the clock. One short of the cap may not.
     assert_eq!(
         judge(&at(last + cap), spoofed_now, last, epoch),
         Verdict::Valid
@@ -752,11 +764,23 @@ fn consensus_time_moves_at_least_a_second_and_at_most_three_epochs_per_seal() {
         judge(&at(last + cap - 1), spoofed_now, last, epoch),
         Verdict::Invalid
     );
-    // The proposer dates its seals by the same rule, so its committee accepts them.
+    // The proposer dates its seals by `propose_seal_time_with_blackout_recovery` (`CR-03`), so
+    // its committee accepts them both under normal operation and during blackout recovery.
     for now in [last, last + 1, last + 60, last + cap, spoofed_now] {
-        let t = proposed_seal_time(now, last, Some(60_000));
-        assert!(t > last && t <= last + cap, "{now} -> {t}");
+        let t = xcr_epoch_kernel::seal::propose_seal_time_with_blackout_recovery(
+            now,
+            last,
+            Some(60_000),
+        );
+        assert!(t > last, "{now} -> {t}");
         assert_eq!(judge(&at(t), now, last, epoch), Verdict::Valid, "{now}");
+        let capped = proposed_seal_time(now, last, Some(60_000));
+        assert!(capped > last && capped <= last + cap, "{now} -> {capped}");
+        assert_eq!(
+            judge(&at(capped), now, last, epoch),
+            Verdict::Valid,
+            "{now}"
+        );
     }
 
     // Where the rules leave the cap off (the practice network before its second entry), the

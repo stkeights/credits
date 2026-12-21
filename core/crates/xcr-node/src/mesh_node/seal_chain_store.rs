@@ -71,20 +71,30 @@ use xcr_wire_protocol::release_wire::{
     CHECKPOINT_SEAL_EXT_MAGIC, FOUNDER_RELEASE_KEY_SUNSET_EPOCHS, PRE_SUNSET_ROTATION_EXT_MAGIC,
     PreSunsetAnchor, ReleaseAuthorityCheckpoint,
 };
+use xcr_wire_protocol::{
+    SyncEpochWorkWitness, decode_convergence_witnesses as wire_decode_convergence_witnesses,
+    decode_release_authority_anchors as wire_decode_release_authority_anchors,
+    encode_convergence_witnesses as wire_encode_convergence_witnesses,
+    encode_release_authority_anchors as wire_encode_release_authority_anchors,
+};
 
 /// Durable sidecar inside `seal_chain_seg/` preserving BFT-certified `(prev_link, anchor_link)`
 /// pairs whose headers commit to a pre-sunset founder rotation (`XCRP`) or compacted release
 /// authority checkpoint (`XCRC`), surviving Year-10+ interior seal pruning (`RB3-HIGH-05`).
 const RELEASE_AUTHORITY_ANCHORS_FILE: &str = "release_authority_anchors.bin";
-const RELEASE_AUTHORITY_ANCHORS_MAGIC: [u8; 8] = *b"XCRRAA01";
 const MAX_PRESERVED_RELEASE_ANCHORS: usize = 16;
 
 /// Durable bounded sidecar inside `seal_chain_seg/` persisting verified Genesis Convergence Window
 /// [`EpochWorkWitness`] entries across node restarts (`RB5-HIGH-01`). Automatically pruned and
 /// deleted once `active_epoch > genesis_convergence_epochs`.
 const CONVERGENCE_WITNESSES_FILE: &str = "convergence_witnesses.bin";
-const CONVERGENCE_WITNESSES_MAGIC: [u8; 8] = *b"XCRCWW01";
-const MAX_CONVERGENCE_WITNESSES_FILE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Durable bounded sidecar inside `seal_chain_seg/` persisting each sealed epoch's true
+/// `LedgerState::state_merkle_root()` distinctly from `SealSnapshot.root`
+/// (`attested_snapshot_commitment`, `CR-13`).
+const SEALED_STATE_ROOTS_FILE: &str = "sealed_state_roots.bin";
+const SEALED_STATE_ROOTS_MAGIC: [u8; 8] = *b"XCRSSR01";
+const MAX_SEALED_STATE_ROOTS: usize = 256;
 
 /// Subdirectory holding the append-only, segmented, indexed seal-chain store (`[S2-EXIST-5]`).
 pub(super) const SEAL_CHAIN_SEG_DIR: &str = "seal_chain_seg";
@@ -96,7 +106,7 @@ const FLAG_HAS_PENDING_HANDOVER: u8 = 0x01;
 
 /// Seals after the last fully handed-over checkpoint that are always kept whole: the seals the
 /// snapshots a node serves were taken after, and the one after each.
-const RECENT_SEALS_KEPT: u64 = 3;
+pub(super) const RECENT_SEALS_KEPT: u64 = 3;
 
 /// Maximum number of recent [`SealLink`]s kept hot in RAM (Epoch 0 is always held separately in
 /// `genesis_link`, and older checkpoints are read directly from [`SegmentedSealChainLog`] in `O(1)`).
@@ -145,6 +155,9 @@ pub(super) struct SealChainStore {
     /// (`ReleaseAuthorityCheckpoint`) extensions so Year-10+ restarts retain rotated release
     /// authority even after interior seals behind handovers are pruned (`RB3-HIGH-05`).
     preserved_release_anchors: Vec<(SealLink, SealLink)>,
+    /// True `LedgerState::state_merkle_root()` captured immediately after each sealed epoch
+    /// (`CR-13`), persisted separately from `attested_snapshot_commitment` (`seal_chain_root.bin`).
+    sealed_state_roots: BTreeMap<EpochId, Hash32>,
 }
 
 fn link_has_release_authority_ext(link: &SealLink) -> bool {
@@ -156,89 +169,118 @@ fn link_has_release_authority_ext(link: &SealLink) -> bool {
             .any(|w| w[..4] == PRE_SUNSET_ROTATION_EXT_MAGIC || w[..4] == CHECKPOINT_SEAL_EXT_MAGIC)
 }
 
-fn encode_preserved_release_anchors(pairs: &[(SealLink, SealLink)]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + pairs.len() * 512);
-    out.extend_from_slice(&RELEASE_AUTHORITY_ANCHORS_MAGIC);
-    out.extend_from_slice(&(pairs.len().min(MAX_PRESERVED_RELEASE_ANCHORS) as u32).to_le_bytes());
-    for (prev, anchor) in pairs.iter().take(MAX_PRESERVED_RELEASE_ANCHORS) {
-        link_item(prev).encode_into(&mut out);
-        link_item(anchor).encode_into(&mut out);
+fn epoch_witness_to_wire(w: &EpochWorkWitness) -> SyncEpochWorkWitness {
+    SyncEpochWorkWitness {
+        ops: w.ops.clone(),
+        reserves: w.reserves.clone(),
+        settled_fees: w.settled_fees,
+        shares: w.shares.clone(),
+        trailing_fee_ems_after_bits: w.trailing_fee_ems_after_bits,
+        prev_difficulty_q8: w.prev_difficulty_q8,
+        prev_seal_shares: w.prev_seal_shares.clone(),
+        silent_intervals: w.silent_intervals,
     }
-    out
+}
+
+fn wire_to_epoch_witness(w: SyncEpochWorkWitness) -> EpochWorkWitness {
+    EpochWorkWitness {
+        ops: w.ops,
+        reserves: w.reserves,
+        settled_fees: w.settled_fees,
+        shares: w.shares,
+        trailing_fee_ems_after_bits: w.trailing_fee_ems_after_bits,
+        prev_difficulty_q8: w.prev_difficulty_q8,
+        prev_seal_shares: w.prev_seal_shares,
+        silent_intervals: w.silent_intervals,
+    }
+}
+
+fn encode_preserved_release_anchors(pairs: &[(SealLink, SealLink)]) -> Option<Vec<u8>> {
+    let wire_pairs: Vec<(SyncItem, SyncItem)> = pairs
+        .iter()
+        .take(MAX_PRESERVED_RELEASE_ANCHORS)
+        .map(|(prev, anchor)| (link_item(prev), link_item(anchor)))
+        .collect();
+    wire_encode_release_authority_anchors(&wire_pairs).ok()
 }
 
 fn decode_preserved_release_anchors(bytes: &[u8]) -> Option<Vec<(SealLink, SealLink)>> {
-    if bytes.get(..RELEASE_AUTHORITY_ANCHORS_MAGIC.len())
-        != Some(&RELEASE_AUTHORITY_ANCHORS_MAGIC[..])
-    {
-        return None;
-    }
-    let mut at = RELEASE_AUTHORITY_ANCHORS_MAGIC.len();
-    let count = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize;
-    at += 4;
-    if count > MAX_PRESERVED_RELEASE_ANCHORS {
-        return None;
-    }
-    let mut pairs = Vec::with_capacity(count);
-    for _ in 0..count {
-        let prev = item_link(SyncItem::decode_from(bytes, &mut at)?)?;
-        let anchor = item_link(SyncItem::decode_from(bytes, &mut at)?)?;
+    let wire_pairs = wire_decode_release_authority_anchors(bytes).ok()?;
+    let mut pairs = Vec::with_capacity(wire_pairs.len());
+    for (prev_item, anchor_item) in wire_pairs {
+        let prev = item_link(prev_item)?;
+        let anchor = item_link(anchor_item)?;
         if prev.header.epoch.0.checked_add(1) == Some(anchor.header.epoch.0)
             && link_has_release_authority_ext(&anchor)
         {
             pairs.push((prev, anchor));
         }
     }
-    if at != bytes.len() {
-        return None;
-    }
     Some(pairs)
 }
 
-fn encode_convergence_witnesses(witnesses: &BTreeMap<EpochId, EpochWorkWitness>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + witnesses.len() * 512);
-    out.extend_from_slice(&CONVERGENCE_WITNESSES_MAGIC);
-    out.extend_from_slice(&(witnesses.len() as u32).to_le_bytes());
-    for (&ep, witness) in witnesses {
-        let SyncItem::Unrecognized { body, .. } =
-            super::state_sync_client::encode_work_witness_item(ep, witness)
-        else {
-            continue;
-        };
-        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        out.extend_from_slice(&body);
-    }
-    out
+fn encode_convergence_witnesses(
+    witnesses: &BTreeMap<EpochId, EpochWorkWitness>,
+    max_window_epochs: u64,
+) -> Option<Vec<u8>> {
+    let wire_map: BTreeMap<EpochId, SyncEpochWorkWitness> = witnesses
+        .iter()
+        .map(|(&ep, w)| (ep, epoch_witness_to_wire(w)))
+        .collect();
+    wire_encode_convergence_witnesses(&wire_map, max_window_epochs).ok()
 }
 
 fn decode_convergence_witnesses(
     bytes: &[u8],
     max_window_epochs: u64,
 ) -> Option<BTreeMap<EpochId, EpochWorkWitness>> {
-    if bytes.len() < 12
-        || bytes.len() > MAX_CONVERGENCE_WITNESSES_FILE_BYTES
-        || bytes[..8] != CONVERGENCE_WITNESSES_MAGIC
-    {
+    let wire_map = wire_decode_convergence_witnesses(bytes, max_window_epochs).ok()?;
+    Some(
+        wire_map
+            .into_iter()
+            .filter(|(ep, _)| *ep > EpochId(0) && ep.0 <= max_window_epochs)
+            .map(|(ep, w)| (ep, wire_to_epoch_witness(w)))
+            .collect(),
+    )
+}
+
+fn encode_sealed_state_roots(roots: &BTreeMap<EpochId, Hash32>) -> Vec<u8> {
+    let count = roots.len().min(MAX_SEALED_STATE_ROOTS);
+    let mut out = Vec::with_capacity(12 + count * 40 + 32);
+    out.extend_from_slice(&SEALED_STATE_ROOTS_MAGIC);
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    for (&ep, root) in roots.iter().rev().take(MAX_SEALED_STATE_ROOTS).rev() {
+        out.extend_from_slice(&ep.0.to_le_bytes());
+        out.extend_from_slice(root.as_bytes());
+    }
+    let checksum = xcr_crypto::sha3_256(&out);
+    out.extend_from_slice(&checksum);
+    out
+}
+
+fn decode_sealed_state_roots(bytes: &[u8]) -> Option<BTreeMap<EpochId, Hash32>> {
+    if bytes.len() < 12 + 32 || bytes[..8] != SEALED_STATE_ROOTS_MAGIC {
         return None;
     }
     let count = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
-    if count > (max_window_epochs as usize).saturating_add(1) {
+    let body_len = 12usize.checked_add(count.checked_mul(40)?)?;
+    if count > MAX_SEALED_STATE_ROOTS || bytes.len() != body_len.checked_add(32)? {
         return None;
     }
-    let mut at = 12usize;
+    let expected_checksum = xcr_crypto::sha3_256(&bytes[..body_len]);
+    if bytes[body_len..] != expected_checksum {
+        return None;
+    }
     let mut out = BTreeMap::new();
+    let mut at = 12usize;
     for _ in 0..count {
-        let len = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize;
-        at += 4;
-        let body = bytes.get(at..at.checked_add(len)?)?;
-        at += len;
-        let (ep, witness) = super::state_sync_client::decode_work_witness_item(body)?;
-        if ep > EpochId(0) && ep.0 <= max_window_epochs {
-            out.insert(ep, witness);
+        let ep = u64::from_le_bytes(bytes[at..at + 8].try_into().ok()?);
+        let root: [u8; 32] = bytes[at + 8..at + 40].try_into().ok()?;
+        at += 40;
+        let h = Hash32::from_bytes(root);
+        if h != Hash32::ZERO {
+            out.insert(EpochId(ep), h);
         }
-    }
-    if at != bytes.len() {
-        return None;
     }
     Some(out)
 }
@@ -298,16 +340,21 @@ fn record_kind_for_link(link: &SealLink) -> SealChainRecordKind {
 fn encode_seg_link_payload(
     link: &SealLink,
     pending_handover: Option<&HandoverCertificate>,
-) -> (u8, Vec<u8>) {
+) -> io::Result<(u8, Vec<u8>)> {
     let mut out = Vec::with_capacity(256);
-    link_item(link).encode_into(&mut out);
+    link_item(link).try_encode_into(&mut out).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("encode seal link: {e:?}"),
+        )
+    })?;
     let flags = if let Some(ho) = pending_handover {
         ho.encode_into(&mut out);
         FLAG_HAS_PENDING_HANDOVER
     } else {
         0
     };
-    (flags, out)
+    Ok((flags, out))
 }
 
 fn decode_seg_link_payload(
@@ -327,12 +374,22 @@ fn decode_seg_link_payload(
     Some((link, pending_handover))
 }
 
-fn encode_bundles_file(bundles: &BTreeMap<Address, HybridKeyBundle>) -> Vec<u8> {
+fn encode_bundles_file(bundles: &BTreeMap<Address, HybridKeyBundle>) -> io::Result<Vec<u8>> {
     let mut encoded_bundles = Vec::with_capacity(bundles.len() * 256);
     for bundle in bundles.values() {
-        SyncItem::ValidatorKeyBundle(bundle.clone()).encode_into(&mut encoded_bundles);
+        SyncItem::ValidatorKeyBundle(bundle.clone())
+            .try_encode_into(&mut encoded_bundles)
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("encode validator bundle: {e:?}"),
+                )
+            })?;
     }
-    encode_validator_bundles_envelope(bundles.len() as u32, &encoded_bundles)
+    Ok(encode_validator_bundles_envelope(
+        bundles.len() as u32,
+        &encoded_bundles,
+    ))
 }
 
 fn decode_bundles_file(bytes: &[u8]) -> Option<BTreeMap<Address, HybridKeyBundle>> {
@@ -359,7 +416,7 @@ fn decode_bundles_file(bytes: &[u8]) -> Option<BTreeMap<Address, HybridKeyBundle
 ///
 /// Reads from the segmented store (`seal_chain_seg/`) when present, falling back to legacy
 /// `seal_chain.bin`. Interior seals of a handed-over checkpoint interval are absent once
-/// [`SealChainStore::prune`] has dropped them.
+/// `SealChainStore::prune` has dropped them.
 pub fn retained_seal_epochs(data_dir: &Path) -> Vec<u64> {
     let seg_dir = data_dir.join(SEAL_CHAIN_SEG_DIR);
     if seg_dir.join(SEAL_INDEX_FILE_NAME).exists()
@@ -455,11 +512,11 @@ impl SealChainStore {
                         .get(ep)
                         .filter(|ho| ho.to_seal_id == link.seal_id(&chain))
                 };
-                let (flags, payload) = encode_seg_link_payload(link, pending);
+                let (flags, payload) = encode_seg_link_payload(link, pending)?;
                 seg_log.append_record(*ep, record_kind_for_link(link), flags, &payload)?;
             }
             if !bundles.is_empty() {
-                let encoded = encode_bundles_file(&bundles);
+                let encoded = encode_bundles_file(&bundles)?;
                 let _ = xcr_durable_fs::replace_file_durably(
                     &seg_dir.join(VALIDATOR_BUNDLES_FILE),
                     &encoded,
@@ -532,6 +589,26 @@ impl SealChainStore {
             convergence_witnesses = loaded;
         }
 
+        let mut ssr_dirty = false;
+        let mut sealed_state_roots = match fs::read(seg_dir.join(SEALED_STATE_ROOTS_FILE)) {
+            Ok(raw) => match decode_sealed_state_roots(&raw) {
+                Some(loaded) => loaded,
+                None => {
+                    eprintln!(
+                        "[seal_chain] discarding corrupted/checksum-mismatched sealed_state_roots.bin"
+                    );
+                    ssr_dirty = true;
+                    BTreeMap::new()
+                }
+            },
+            Err(_) => BTreeMap::new(),
+        };
+        let ssr_before = sealed_state_roots.len();
+        sealed_state_roots.retain(|&ep, _| ep < active_epoch);
+        if sealed_state_roots.len() != ssr_before {
+            ssr_dirty = true;
+        }
+
         let mut store = Self {
             seg_dir,
             chain,
@@ -544,9 +621,13 @@ impl SealChainStore {
             last_commitment: xcr_primitives::StateCommitment::v1(Hash32::ZERO),
             convergence_witnesses,
             preserved_release_anchors,
+            sealed_state_roots,
         };
         if conv_dirty {
             store.persist_convergence_witnesses();
+        }
+        if ssr_dirty {
+            store.persist_sealed_state_roots();
         }
         if let Some((epoch, commitment)) = load_last_commitment(data_dir)
             && store.last().is_some_and(|l| l.header.epoch == epoch)
@@ -562,10 +643,55 @@ impl SealChainStore {
             let _ = fs::remove_file(&path);
             return;
         }
-        let encoded = encode_convergence_witnesses(&self.convergence_witnesses);
-        if encoded.len() <= MAX_CONVERGENCE_WITNESSES_FILE_BYTES {
+        let max_window = self.network.genesis_convergence_epochs().max(1);
+        if let Some(encoded) = encode_convergence_witnesses(&self.convergence_witnesses, max_window)
+        {
             let _ = xcr_durable_fs::replace_file_durably(&path, &encoded);
         }
+    }
+
+    fn persist_sealed_state_roots(&self) {
+        let path = self.seg_dir.join(SEALED_STATE_ROOTS_FILE);
+        if self.sealed_state_roots.is_empty() {
+            let _ = fs::remove_file(&path);
+            return;
+        }
+        let encoded = encode_sealed_state_roots(&self.sealed_state_roots);
+        if let Err(err) = xcr_durable_fs::replace_file_durably(&path, &encoded) {
+            eprintln!("[seal_chain] failed to persist sealed_state_roots.bin: {err}");
+        }
+    }
+
+    /// Persists the real `LedgerState::state_merkle_root()` immediately after sealing `epoch`
+    /// (`CR-13`), kept strictly distinct from `SealSnapshot.root` (`attested_snapshot_commitment`).
+    pub(super) fn note_sealed_state_root(&mut self, epoch: EpochId, state_root: Hash32) {
+        if state_root == Hash32::ZERO {
+            return;
+        }
+        self.sealed_state_roots.insert(epoch, state_root);
+        while self.sealed_state_roots.len() > MAX_SEALED_STATE_ROOTS {
+            let Some(&oldest) = self.sealed_state_roots.keys().next() else {
+                break;
+            };
+            self.sealed_state_roots.remove(&oldest);
+        }
+        self.persist_sealed_state_roots();
+    }
+
+    /// Returns the persisted true `LedgerState::state_merkle_root()` for sealed `epoch` (`CR-13`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn sealed_state_root(&self, epoch: EpochId) -> Option<Hash32> {
+        self.sealed_state_roots.get(&epoch).copied()
+    }
+
+    /// Returns the chain domain bound to this store.
+    pub(super) fn chain_domain(&self) -> ChainDomain {
+        self.chain
+    }
+
+    /// Returns the network profile bound to this store (`RB1-E1`).
+    pub(super) fn network(&self) -> NetworkProfile {
+        self.network
     }
 
     /// Records a verified [`EpochWorkWitness`] for a certified epoch inside the Genesis
@@ -611,11 +737,12 @@ impl SealChainStore {
             self.preserved_release_anchors.remove(0);
         }
         self.preserved_release_anchors.push((prev, anchor));
-        let encoded = encode_preserved_release_anchors(&self.preserved_release_anchors);
-        let _ = xcr_durable_fs::replace_file_durably(
-            &self.seg_dir.join(RELEASE_AUTHORITY_ANCHORS_FILE),
-            &encoded,
-        );
+        if let Some(encoded) = encode_preserved_release_anchors(&self.preserved_release_anchors) {
+            let _ = xcr_durable_fs::replace_file_durably(
+                &self.seg_dir.join(RELEASE_AUTHORITY_ANCHORS_FILE),
+                &encoded,
+            );
+        }
     }
 
     fn committee_with_bundles(
@@ -765,7 +892,7 @@ impl SealChainStore {
     }
 
     pub(super) fn persist_bundles(&self) -> io::Result<()> {
-        let encoded = encode_bundles_file(&self.bundles);
+        let encoded = encode_bundles_file(&self.bundles)?;
         xcr_durable_fs::replace_file_durably(&self.seg_dir.join(VALIDATOR_BUNDLES_FILE), &encoded)
     }
 
@@ -878,6 +1005,40 @@ impl SealChainStore {
         });
         if let Some(cp_ep) = last_cp_epoch
             && self.last().map(|l| l.header.epoch) != Some(EpochId(cp_ep))
+            && let Some(checkpoint) = self.get(EpochId(cp_ep))
+        {
+            tips.push(ChainTip::after(chain, &checkpoint));
+        }
+        tips.push(ChainTip::genesis(epoch0_seed));
+        tips
+    }
+
+    /// Trusted points strictly before `before_epoch`, latest first: the retained seal for
+    /// `before_epoch - 1`, the latest retained checkpoint strictly below `before_epoch`, and
+    /// Epoch 0. Used by same-epoch divergence healing (`C1`) so `check_certified_snapshot_commitment`
+    /// verifies both the opening seal and the attesting certificate of the diverged epoch.
+    pub(super) fn trusted_tips_before(
+        &self,
+        chain: &ChainDomain,
+        epoch0_seed: Hash32,
+        before_epoch: EpochId,
+    ) -> Vec<ChainTip> {
+        let mut tips = Vec::with_capacity(3);
+        let mut pushed_epoch: Option<u64> = None;
+        if let Some(prev_ep) = before_epoch.0.checked_sub(1)
+            && let Some(prev) = self.get(EpochId(prev_ep))
+        {
+            tips.push(ChainTip::after(chain, &prev));
+            pushed_epoch = Some(prev_ep);
+        }
+        let last_cp_epoch = self.seg_log.lock().ok().and_then(|g| {
+            g.retained_epochs()
+                .into_iter()
+                .rev()
+                .find(|&ep| ep < before_epoch.0 && is_checkpoint(self.network, EpochId(ep)))
+        });
+        if let Some(cp_ep) = last_cp_epoch
+            && pushed_epoch != Some(cp_ep)
             && let Some(checkpoint) = self.get(EpochId(cp_ep))
         {
             tips.push(ChainTip::after(chain, &checkpoint));
@@ -1107,7 +1268,7 @@ impl SealChainStore {
         }
         let epoch = link.header.epoch.0;
         let kind = record_kind_for_link(&link);
-        let (flags, payload) = encode_seg_link_payload(&link, None);
+        let (flags, payload) = encode_seg_link_payload(&link, None)?;
         {
             let mut guard = self
                 .seg_log
@@ -1144,7 +1305,8 @@ impl SealChainStore {
         }
         if bundles_changed {
             self.bound_validator_bundles();
-            let _ = self.persist_bundles();
+            // [HI-29]: Propagate `persist_bundles()` errors instead of discarding them!
+            self.persist_bundles()?;
         }
 
         if matches!(link.proof, SealProof::Handover(_)) {
@@ -1189,6 +1351,11 @@ impl SealChainStore {
         if self.convergence_witnesses.len() != before_cw {
             self.persist_convergence_witnesses();
         }
+        let before_ssr = self.sealed_state_roots.len();
+        self.sealed_state_roots.retain(|&ep, _| ep < active_epoch);
+        if self.sealed_state_roots.len() != before_ssr {
+            self.persist_sealed_state_roots();
+        }
         if self.hot_links.is_empty()
             && let Some(last_ep) = self.seg_log.lock().ok().and_then(|g| g.last_epoch())
             && let Some((link, _)) = self.load_record_from_seg(last_ep)
@@ -1226,10 +1393,10 @@ impl SealChainStore {
         let mut updated_link = to_link;
         let (kind, flags, payload) = if to <= prunable_limit {
             updated_link.proof = SealProof::Handover(handover);
-            let (f, p) = encode_seg_link_payload(&updated_link, None);
+            let (f, p) = encode_seg_link_payload(&updated_link, None)?;
             (SealChainRecordKind::HandoverLink, f, p)
         } else {
-            let (f, p) = encode_seg_link_payload(&updated_link, Some(&handover));
+            let (f, p) = encode_seg_link_payload(&updated_link, Some(&handover))?;
             (record_kind_for_link(&updated_link), f, p)
         };
         {
@@ -1304,8 +1471,8 @@ impl SealChainStore {
             if needs_upgrade && let Some((mut link, Some(ho))) = self.load_record_from_seg(next_cp)
             {
                 link.proof = SealProof::Handover(ho);
-                let (flags, payload) = encode_seg_link_payload(&link, None);
-                if let Ok(mut guard) = self.seg_log.lock()
+                if let Ok((flags, payload)) = encode_seg_link_payload(&link, None)
+                    && let Ok(mut guard) = self.seg_log.lock()
                     && guard
                         .append_record(next_cp, SealChainRecordKind::HandoverLink, flags, &payload)
                         .is_ok()
@@ -1328,7 +1495,9 @@ impl SealChainStore {
         }
         if pruned_any {
             self.bound_validator_bundles();
-            let _ = self.persist_bundles();
+            if let Err(err) = self.persist_bundles() {
+                eprintln!("[seal_chain] failed to persist validator bundles after prune: {err}");
+            }
         }
     }
 
@@ -1345,6 +1514,27 @@ impl SealChainStore {
         for link in self.hot_links.values() {
             for (addr, _, _) in &link.next_committee {
                 keep.insert(*addr);
+            }
+        }
+        // [S4-06]: NEVER evict validator `HybridKeyBundle`s referenced by ANY retained
+        // `HandoverCertificate` or checkpoint link on disk (prevents the Day 64-195 sync brick!).
+        let interval = self.interval();
+        let mut checkpoint_epochs: BTreeSet<u64> = self.handover_epochs.clone();
+        for ep in self.retained_epochs() {
+            if ep == 0 || is_checkpoint(self.network, EpochId(ep)) {
+                checkpoint_epochs.insert(ep);
+            }
+        }
+        let extra_prevs: Vec<u64> = checkpoint_epochs
+            .iter()
+            .filter_map(|&cp| cp.checked_sub(interval))
+            .collect();
+        checkpoint_epochs.extend(extra_prevs);
+        for ep in checkpoint_epochs {
+            if let Some(link) = self.get(EpochId(ep)) {
+                for (addr, _, _) in &link.next_committee {
+                    keep.insert(*addr);
+                }
             }
         }
         // [RB5-HIGH-02]: Pin all certifying committee members for preserved Year-10+ release
@@ -1380,7 +1570,9 @@ impl SealChainStore {
         }
         self.bundles.insert(address, bundle.clone());
         self.bound_validator_bundles();
-        let _ = self.persist_bundles();
+        if let Err(err) = self.persist_bundles() {
+            eprintln!("[seal_chain] failed to persist learned validator bundle: {err}");
+        }
     }
 
     /// Durably stores a verified Suite-`0x04` recursive light-client checkpoint anchor
@@ -1465,7 +1657,7 @@ impl SealChainStore {
         for link in links {
             let epoch = link.header.epoch.0;
             let kind = record_kind_for_link(&link);
-            let (flags, payload) = encode_seg_link_payload(&link, None);
+            let (flags, payload) = encode_seg_link_payload(&link, None)?;
             {
                 let mut guard = self
                     .seg_log

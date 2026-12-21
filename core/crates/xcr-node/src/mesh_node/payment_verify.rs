@@ -119,6 +119,25 @@ pub(super) struct ConsensusVerifyResult {
     pub(super) valid: bool,
 }
 
+/// Low-priority off-loop `GossipZkFoldBatchProof` verification job (`HI-25`), preventing
+/// inbound Suite-`0x02` STARK verifications from stalling the single-threaded main loop.
+pub(super) struct ZkFoldVerifyJob {
+    pub(super) src: SocketAddr,
+    pub(super) digest: Hash32,
+    pub(super) proof: xcr_ponc::ZkFoldBatchProof,
+}
+
+/// Completed off-loop `GossipZkFoldBatchProof` verification result (`HI-25`).
+pub(super) struct VerifiedZkFoldResult {
+    pub(super) src: SocketAddr,
+    pub(super) digest: Hash32,
+    pub(super) proof: xcr_ponc::ZkFoldBatchProof,
+    pub(super) valid: bool,
+}
+
+/// Bounded off-loop ZK-fold batch proof verification queue capacity (`HI-25`).
+pub(super) const MAX_PENDING_ZK_FOLD_VERIFY_JOBS: usize = 64;
+
 /// Low-priority PoNC compute share verification job (`PoncShare` lane, `[S3-05]`, `[S3-02]`),
 /// offloading 2-MiB PoNC VM execution off the single-threaded event loop.
 pub(super) struct PoncShareVerifyJob {
@@ -148,9 +167,9 @@ pub(super) struct VerifiedPoncShareResult {
     pub(super) valid: bool,
 }
 
-/// Identifies a payment together with the exact signature and Bulletproof bytes that were
-/// checked (`MED-04`), so a cached result is never reused for mutated signature or range-proof
-/// payloads.
+/// Identifies a payment together with the exact signature, Bulletproof, and `tx.extensions`
+/// (including `PoolInnocence` payloads, `HI-25`) bytes that were checked (`MED-04`, `RB1-M2`), so
+/// a cached result is never reused for mutated signature, range-proof, or extension payloads.
 pub(super) fn verified_key(
     tx: &Transaction,
     value_commitment: &[u8; 32],
@@ -160,7 +179,7 @@ pub(super) fn verified_key(
         *value_commitment,
         domain_hash(
             "XCR.MESH.VERIFIED_SIG.V1",
-            &[&tx.signature_bytes, bulletproof_672],
+            &[&tx.signature_bytes, bulletproof_672, &tx.extensions],
         ),
     )
 }
@@ -176,6 +195,7 @@ struct PriorityVerifyQueues {
     consensus: VecDeque<ConsensusVerifyJob>,
     fast_pay: VecDeque<VerifyTask>,
     ponc_shares: VecDeque<PoncShareVerifyJob>,
+    zk_fold: VecDeque<ZkFoldVerifyJob>,
     shutdown: bool,
 }
 
@@ -183,6 +203,7 @@ enum DequeuedWork {
     Consensus(ConsensusVerifyJob),
     FastPayBatch(Vec<VerifyTask>),
     PoncShare(Box<PoncShareVerifyJob>),
+    ZkFold(Box<ZkFoldVerifyJob>),
     Shutdown,
 }
 
@@ -226,12 +247,10 @@ pub(super) struct CryptoVerifyPool {
     #[allow(dead_code)]
     pub(super) consensus_done_rx: mpsc::Receiver<ConsensusVerifyResult>,
     pub(super) ponc_done_rx: mpsc::Receiver<VerifiedPoncShareResult>,
+    pub(super) zk_fold_done_rx: mpsc::Receiver<VerifiedZkFoldResult>,
     #[allow(dead_code)]
     worker_count: usize,
 }
-
-/// Backwards-compatible alias for existing node call-sites & tests.
-pub(super) type BulletproofVerifierPool = CryptoVerifyPool;
 
 impl CryptoVerifyPool {
     /// Spawns a bounded prioritized worker pool (`num_cpus / 2`, clamped `2..=8` in release; `2`
@@ -250,6 +269,7 @@ impl CryptoVerifyPool {
                 consensus: VecDeque::with_capacity(MAX_PENDING_CONSENSUS_VERIFY_JOBS),
                 fast_pay: VecDeque::with_capacity(MAX_PENDING_BP_VERIFY_JOBS),
                 ponc_shares: VecDeque::with_capacity(MAX_PENDING_PONC_VERIFY_JOBS),
+                zk_fold: VecDeque::with_capacity(MAX_PENDING_ZK_FOLD_VERIFY_JOBS),
                 shutdown: false,
             }),
             Condvar::new(),
@@ -257,12 +277,14 @@ impl CryptoVerifyPool {
         let (done_tx, done_rx) = mpsc::channel::<(VerifyTask, Verdict)>();
         let (consensus_done_tx, consensus_done_rx) = mpsc::channel::<ConsensusVerifyResult>();
         let (ponc_done_tx, ponc_done_rx) = mpsc::channel::<VerifiedPoncShareResult>();
+        let (zk_fold_done_tx, zk_fold_done_rx) = mpsc::channel::<VerifiedZkFoldResult>();
 
         for worker_idx in 0..workers {
             let shared = Arc::clone(&state);
             let tx_fp = done_tx.clone();
             let tx_cons = consensus_done_tx.clone();
             let tx_ponc = ponc_done_tx.clone();
+            let tx_zk = zk_fold_done_tx.clone();
             let _ = thread::Builder::new()
                 .name(format!("xcr-crypto-verify-{worker_idx}"))
                 .spawn(move || {
@@ -287,6 +309,9 @@ impl CryptoVerifyPool {
                                 }
                                 if let Some(job) = guard.ponc_shares.pop_front() {
                                     break DequeuedWork::PoncShare(Box::new(job));
+                                }
+                                if let Some(job) = guard.zk_fold.pop_front() {
+                                    break DequeuedWork::ZkFold(Box::new(job));
                                 }
                                 if guard.shutdown {
                                     break DequeuedWork::Shutdown;
@@ -328,6 +353,20 @@ impl CryptoVerifyPool {
                                     break;
                                 }
                             }
+                            DequeuedWork::ZkFold(job) => {
+                                let valid = job.proof.verify();
+                                if tx_zk
+                                    .send(VerifiedZkFoldResult {
+                                        src: job.src,
+                                        digest: job.digest,
+                                        proof: job.proof,
+                                        valid,
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
                             DequeuedWork::FastPayBatch(mut batch) => {
                                 if !run_fast_pay_batch(
                                     &chain,
@@ -352,6 +391,7 @@ impl CryptoVerifyPool {
             done_rx,
             consensus_done_rx,
             ponc_done_rx,
+            zk_fold_done_rx,
             worker_count: workers,
         }
     }
@@ -381,6 +421,18 @@ impl CryptoVerifyPool {
             return false;
         }
         guard.ponc_shares.push_back(job);
+        self.state.1.notify_one();
+        true
+    }
+
+    /// Submits an inbound `GossipZkFoldBatchProof` for off-loop Suite-`0x02` STARK verification
+    /// (`HI-25`), preventing STARK verification bursts from blocking the main event loop.
+    pub(super) fn try_send_zk_fold_verify(&self, job: ZkFoldVerifyJob) -> bool {
+        let mut guard = lock_or_recover(&self.state.0);
+        if guard.shutdown || guard.zk_fold.len() >= MAX_PENDING_ZK_FOLD_VERIFY_JOBS {
+            return false;
+        }
+        guard.zk_fold.push_back(job);
         self.state.1.notify_one();
         true
     }
@@ -446,6 +498,37 @@ fn verify_work_proof_only(share: &ComputeShare, job: &PoncShareVerifyJob) -> boo
     }
 }
 
+/// Off-loop Proof-of-Innocence STARK check for `FastTransfer { innocence_nullifier: Some(nf) }`
+/// (`HI-25`), moving heavy `verify_clean_origin` STARK computation strictly off the main loop.
+fn verify_task_innocence_off_loop(tx: &Transaction) -> Verdict {
+    let TransactionKind::FastTransfer {
+        innocence_nullifier: Some(nf),
+        ..
+    } = &tx.kind
+    else {
+        return Ok(());
+    };
+    if *nf == Hash32::ZERO {
+        return Err(PaymentRejection::InvalidInnocenceProof);
+    }
+    let Some(poi) =
+        xcr_stark_circuits::association_set_proof::PoolInnocence::from_bytes(&tx.extensions)
+    else {
+        return Err(PaymentRejection::InvalidInnocenceProof);
+    };
+    if poi.proofs.len() != 1 {
+        return Err(PaymentRejection::InvalidInnocenceProof);
+    }
+    let (st, pf) = &poi.proofs[0];
+    if xcr_stark_circuits::pool::digest_bytes(&st.exclusion_nullifier) != *nf.as_bytes()
+        || st.tx_binding != *tx.id.as_bytes()
+        || xcr_stark_circuits::verify_clean_origin(st, pf).is_err()
+    {
+        return Err(PaymentRejection::InvalidInnocenceProof);
+    }
+    Ok(())
+}
+
 fn run_fast_pay_batch(
     chain: &ChainDomain,
     worker_idx: usize,
@@ -453,7 +536,7 @@ fn run_fast_pay_batch(
     batch: &mut Vec<VerifyTask>,
     tx_out: &mpsc::Sender<(VerifyTask, Verdict)>,
 ) -> bool {
-    // Signatures first: a payment with a bad signature skips the Bulletproof.
+    // Signatures first: a payment with a bad signature skips Bulletproof & Innocence STARK checks.
     let sig_verdicts: Vec<Verdict> = batch.iter().map(|t| task_signature(chain, t)).collect();
 
     if batch.len() == 1 {
@@ -472,7 +555,8 @@ fn run_fast_pay_batch(
                             .is_some_and(|(vc, bp)| bp.verify(&vc, 64)),
                     )
                 }
-            });
+            })
+            .and_then(|()| verify_task_innocence_off_loop(task_tx(&task)));
         return tx_out.send((task, verdict)).is_ok();
     }
 
@@ -521,14 +605,16 @@ fn run_fast_pay_batch(
         .zip(plain_verdicts)
         .zip(sig_verdicts)
     {
-        let verdict = sig.and_then(|()| match plain_opt {
-            Some(v) => v,
-            None => bulletproof_verdict(match dec_opt {
-                None => false,
-                Some(_) if all_decoded_valid => true,
-                Some((vc, bp)) => bp.verify(&vc, 64),
-            }),
-        });
+        let verdict = sig
+            .and_then(|()| match plain_opt {
+                Some(v) => v,
+                None => bulletproof_verdict(match dec_opt {
+                    None => false,
+                    Some(_) if all_decoded_valid => true,
+                    Some((vc, bp)) => bp.verify(&vc, 64),
+                }),
+            })
+            .and_then(|()| verify_task_innocence_off_loop(task_tx(&task)));
         if tx_out.send((task, verdict)).is_err() {
             return false;
         }

@@ -277,7 +277,7 @@ fn a_commit_certified_for_another_genesis_does_not_apply() {
 
 /// Certified payments are kept on disk by sender and number: a node opened again on the same
 /// directory still serves every one, far beyond the newest 512, and drops one only once
-/// `SEAL_SNAPSHOTS_KEPT` sealed states in a row have passed its number (E4).
+/// `COMMIT_RETENTION_SEALS` sealed states in a row have passed its number (E4, C1).
 #[test]
 fn certified_payments_survive_a_restart_until_sealed_states_pass_them() {
     let dir = std::env::temp_dir().join(format!("xcr_commits_{}", std::process::id()));
@@ -302,7 +302,7 @@ fn certified_payments_survive_a_restart_until_sealed_states_pass_them() {
     // may not hold them is still served.
     let at = |n: u64| move |a: &Address| (*a == sender).then_some(n);
     tracker.note_sealed_state(at(100));
-    for _ in 1..SEAL_SNAPSHOTS_KEPT {
+    for _ in 1..COMMIT_RETENTION_SEALS {
         tracker.note_sealed_state(at(100));
     }
     assert!(tracker.by_sender_nonce.contains_key(&(sender, 0)));

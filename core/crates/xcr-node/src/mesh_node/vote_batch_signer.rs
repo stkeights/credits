@@ -40,9 +40,18 @@ use super::*;
 /// When nothing else is waiting a vote is signed at once, so idle latency is unchanged.
 pub(super) const VOTE_BATCH_WINDOW: Duration = Duration::from_millis(20);
 /// Committees kept for checking certificates from recent epochs (commits re-sent to peers that
-/// lag behind an epoch rotation).
-pub(super) const COMMITTEE_HISTORY: usize =
-    xcr_epoch_kernel::node_consensus_rules::COMMITTEE_HISTORY_EPOCHS;
+/// lag behind an epoch rotation, covering [`seal_agreement::DECIDED_SEALS_KEPT`] + 4, `C1`).
+pub(super) const COMMITTEE_HISTORY: usize = {
+    let min_history = super::seal_agreement::DECIDED_SEALS_KEPT + 4;
+    if xcr_epoch_kernel::node_consensus_rules::COMMITTEE_HISTORY_EPOCHS > min_history {
+        xcr_epoch_kernel::node_consensus_rules::COMMITTEE_HISTORY_EPOCHS
+    } else {
+        min_history
+    }
+};
+/// Maximum lookback (in epochs behind `active_epoch`) for bounded `seal_chain` committee
+/// reconstruction when verifying delayed fast-pay or pool-spend certificates (`C1`).
+pub(super) const MAX_SEAL_CHAIN_COMMITTEE_LOOKBACK: u64 = 32;
 /// Validator key bundles kept for validators we don't yet know of; known ones are always kept.
 pub(super) const MAX_VALIDATOR_BUNDLES: usize =
     xcr_epoch_kernel::node_consensus_rules::MAX_VALIDATOR_BUNDLES_CACHE;
@@ -111,13 +120,50 @@ pub(super) fn committee_for_epoch<'a>(
     )
 }
 
-/// `true` if `commit` may be applied: its transaction content matches its id, its fee split is
-/// the canonical one, and its certificate proves a quorum of that epoch's committee.
-pub(super) fn verify_certified_commit(
+/// Resolves the [`QuorumCommittee`] for `epoch`, checking the hot in-RAM `committee` +
+/// `committee_history` ring first and falling back to bounded `seal_chain` reconstruction
+/// (`<= MAX_SEAL_CHAIN_COMMITTEE_LOOKBACK` epochs behind `active_epoch`, attaching key bundles
+/// from `validator_bundles` and `seal_chain.bundles`, `C1`).
+pub(super) fn resolve_committee_from_state<'a>(
+    consensus: &'a ConsensusCoordinator,
+    seal_chain: &seal_chain_store::SealChainStore,
+    epoch: EpochId,
+) -> Option<std::borrow::Cow<'a, QuorumCommittee>> {
+    if let Some(comm) =
+        committee_for_epoch(&consensus.committee, &consensus.committee_history, epoch)
+    {
+        return Some(std::borrow::Cow::Borrowed(comm));
+    }
+    if epoch == EpochId(0) || epoch > consensus.active_epoch {
+        return None;
+    }
+    if consensus.active_epoch.0.saturating_sub(epoch.0) > MAX_SEAL_CHAIN_COMMITTEE_LOOKBACK {
+        return None;
+    }
+    let prev = seal_chain.get(EpochId(epoch.0 - 1))?;
+    let mut comm = prev.elected_committee();
+    if comm.epoch != epoch {
+        return None;
+    }
+    for member in comm.members_missing_key_bundles() {
+        if let Some(bundle) = consensus
+            .validator_bundles
+            .get(&member)
+            .or_else(|| seal_chain.bundles.get(&member))
+        {
+            comm.attach_key_bundle(bundle);
+        }
+    }
+    Some(std::borrow::Cow::Owned(comm))
+}
+
+/// `true` if `commit` may be applied against an explicit resolved `committee`: its transaction
+/// content matches its id, its fee split is canonical, and its certificate verifies under
+/// `committee` (`C1`).
+pub(super) fn verify_certified_commit_with_committee(
     commit: &CertifiedCommit,
     chain: &ChainDomain,
-    current: &Option<QuorumCommittee>,
-    history: &VecDeque<QuorumCommittee>,
+    committee: &QuorumCommittee,
     cache: &mut VerifiedVoteCache,
     rules: &RuleSchedule,
 ) -> bool {
@@ -133,11 +179,24 @@ pub(super) fn verify_certified_commit(
     commit.tx.id == tx_signing_digest(chain, &commit.tx.kind)
         && commit.fee_worker == fs.worker_reward
         && commit.fee_burned == fs.burned
-        && committee_for_epoch(current, history, commit.certificate.epoch).is_some_and(|c| {
-            commit
-                .certificate
-                .verify(chain, c, &commit.tx.id, Some(cache))
-        })
+        && commit
+            .certificate
+            .verify(chain, committee, &commit.tx.id, Some(cache))
+}
+
+/// `true` if `commit` may be applied: its transaction content matches its id, its fee split is
+/// the canonical one, and its certificate proves a quorum of that epoch's committee.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn verify_certified_commit(
+    commit: &CertifiedCommit,
+    chain: &ChainDomain,
+    current: &Option<QuorumCommittee>,
+    history: &VecDeque<QuorumCommittee>,
+    cache: &mut VerifiedVoteCache,
+    rules: &RuleSchedule,
+) -> bool {
+    committee_for_epoch(current, history, commit.certificate.epoch)
+        .is_some_and(|c| verify_certified_commit_with_committee(commit, chain, c, cache, rules))
 }
 
 /// Counts one verified vote towards `pending_votes[request_id]` and, once the quorum is reached,
@@ -198,18 +257,20 @@ pub(super) fn record_vote(
         rules.rules_at(comm.epoch).effective_legacy_floor_bps(),
         completed.tx.fee(),
     );
-    // Keep heaviest votes first (`QuorumCertificate::minimal`) validated through `xcr-protocol`'s
-    // canonical `assemble_batch_vote_certificate` (`11 HIGH-08`).
+    // Keep heaviest votes first (`QuorumCertificate::minimal`) validated strictly through
+    // `xcr-protocol`'s canonical `assemble_batch_vote_certificate` (`11 HIGH-08`, `HI-29`: fail
+    // closed — NEVER fall back to an unverified `minimal` certificate!).
     let minimal = QuorumCertificate::minimal(comm.epoch, completed.votes, comm.quorum_threshold());
-    let certificate = xcr_epoch_kernel::node_consensus_rules::assemble_batch_vote_certificate(
+    let Some(certificate) = xcr_epoch_kernel::node_consensus_rules::assemble_batch_vote_certificate(
         comm.epoch,
         &completed.tx.id,
         chain,
         comm,
         &minimal.votes,
         Some(vote_cache),
-    )
-    .unwrap_or(minimal);
+    ) else {
+        return Ok(None);
+    };
     let commit = CertifiedCommit {
         tx: completed.tx,
         fee_worker: fee_split.worker_reward,

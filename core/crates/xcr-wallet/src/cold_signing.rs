@@ -176,14 +176,17 @@ impl ColdTransferBundle {
     }
 
     /// A collector for the offline device's reply to this transfer, for an app that scans its
-    /// QR parts one at a time. Hand the transaction it completes to [`cold_submit`].
+    /// QR parts one at a time. Automatically supports both unrotated and rotated PQ accounts
+    /// (`SLH-DSA-256s` / `HybridMlDsa87`, `HI-31`). Hand the transaction it completes to
+    /// [`cold_submit`].
     pub fn reply_collector(&self) -> io::Result<ColdReplyCollector> {
-        ColdReplyCollector::new(
-            crate::cli_chain(),
-            self.unsigned().clone(),
-            self.account_key,
-        )
-        .map_err(|e| {
+        let unsigned = self.unsigned().clone();
+        let res = if self.account_key.to_address() == unsigned.from {
+            ColdReplyCollector::new(crate::cli_chain(), unsigned, self.account_key)
+        } else {
+            ColdReplyCollector::new_for_rotated(crate::cli_chain(), unsigned, self.account_key)
+        };
+        res.map_err(|e| {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("air-gapped reply refused: {e}"),
@@ -271,12 +274,13 @@ impl ColdTransferBundle {
     }
 }
 
-/// Online watch-only step 1, in memory: prepares a transfer of `amount` (plus `fee`) from the
-/// account `account_key_hex66` (from `export-pubkey` or `multisig-create`) to `recipient_str`
-/// as an `xcrunsigned2_` request and its public bundle. Needs no private key. The account must
-/// be a hybrid or hybrid multisig account, on every network.
+/// Online watch-only step 1, in memory, with optional explicit canonical rotated
+/// `account_address` (`HI-31`): prepares a transfer of `amount` (plus `fee`) from
+/// `account_address.unwrap_or_else(|| account_key.to_address())` signed by `account_key_hex66`
+/// (from `export-pubkey` or `multisig-create`) to `recipient_str`.
 #[allow(clippy::too_many_arguments)]
-pub fn cold_prepare(
+pub fn cold_prepare_for_account(
+    account_address: Option<Address>,
     account_key_hex66: &str,
     recipient_str: &str,
     amount: Amount,
@@ -299,7 +303,7 @@ pub fn cold_prepare(
         zeroize_bytes(&mut entropy);
         return Err(io::Error::new(io::ErrorKind::InvalidInput, e.to_string()));
     }
-    let from = account_key.to_address();
+    let from = account_address.unwrap_or_else(|| account_key.to_address());
     let NodeRpcResponse::AccountInfo {
         found: true, nonce, ..
     } = (match rpc_call(
@@ -382,11 +386,37 @@ pub fn cold_prepare(
     })
 }
 
-/// Online watch-only step 1: [`cold_prepare`], saving the public bundle to `bundle_path`.
-/// Returns the request (`xcrunsigned2_...`) and its QR codes rendered for a terminal, one
-/// after another.
+/// Online watch-only step 1, in memory: prepares a transfer of `amount` (plus `fee`) from the
+/// account `account_key_hex66` (from `export-pubkey` or `multisig-create`) to `recipient_str`
+/// as an `xcrunsigned2_` request and its public bundle. Needs no private key. The account must
+/// be a hybrid or hybrid multisig account, on every network.
 #[allow(clippy::too_many_arguments)]
-pub fn cli_cold_prepare(
+pub fn cold_prepare(
+    account_key_hex66: &str,
+    recipient_str: &str,
+    amount: Amount,
+    fee: Amount,
+    memo: &str,
+    entropy: [u8; 32],
+    node_addr: SocketAddr,
+) -> io::Result<ColdTransferBundle> {
+    cold_prepare_for_account(
+        None,
+        account_key_hex66,
+        recipient_str,
+        amount,
+        fee,
+        memo,
+        entropy,
+        node_addr,
+    )
+}
+
+/// Online watch-only step 1 for an optional rotated canonical `account_address` (`HI-31`), saving
+/// the public bundle to `bundle_path`.
+#[allow(clippy::too_many_arguments)]
+pub fn cli_cold_prepare_for_account(
+    account_address: Option<Address>,
     sender_pubkey_hex66: &str,
     recipient_str: &str,
     amount: Amount,
@@ -396,7 +426,8 @@ pub fn cli_cold_prepare(
     bundle_path: &Path,
     node_addr: SocketAddr,
 ) -> io::Result<(String, String)> {
-    let bundle = cold_prepare(
+    let bundle = cold_prepare_for_account(
+        account_address,
         sender_pubkey_hex66,
         recipient_str,
         amount,
@@ -415,6 +446,33 @@ pub fn cli_cold_prepare(
         .collect::<Vec<_>>()
         .join("\n\n");
     Ok((bundle.request_uri(), qr))
+}
+
+/// Online watch-only step 1: [`cold_prepare`], saving the public bundle to `bundle_path`.
+/// Returns the request (`xcrunsigned2_...`) and its QR codes rendered for a terminal, one
+/// after another.
+#[allow(clippy::too_many_arguments)]
+pub fn cli_cold_prepare(
+    sender_pubkey_hex66: &str,
+    recipient_str: &str,
+    amount: Amount,
+    fee: Amount,
+    memo: &str,
+    entropy: [u8; 32],
+    bundle_path: &Path,
+    node_addr: SocketAddr,
+) -> io::Result<(String, String)> {
+    cli_cold_prepare_for_account(
+        None,
+        sender_pubkey_hex66,
+        recipient_str,
+        amount,
+        fee,
+        memo,
+        entropy,
+        bundle_path,
+        node_addr,
+    )
 }
 
 /// What the air-gapped device shows after signing a cold request.
@@ -471,16 +529,24 @@ pub fn cli_cold_review_with_seed(
     request_text: &str,
     contacts: Option<&LocalHandleBook>,
 ) -> io::Result<ColdReview> {
+    let (active_addr, _, _) = crate::key_change::resolve_active_account_for_seed(seed);
     read_cold_request(request_text)?
-        .review(seed, contacts)
+        .review_for_account(active_addr, seed, contacts)
         .map_err(refused)
 }
 
-/// [`cli_cold_review_with_seed`] for the wallet at `wallet_path`, with its saved contacts.
+/// [`cli_cold_review_with_seed`] for the wallet at `wallet_path`, with its saved contacts and
+/// role-scoped `.accountbinding` (`HI-31`).
 pub fn cli_cold_review(wallet_path: &WalletFile, request_text: &str) -> io::Result<ColdReview> {
     let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let contacts = (!role.is_decoy()).then(|| wallet_contacts(wallet_path));
-    cli_cold_review_with_seed(seed.as_bytes(), request_text, contacts.as_ref())
+    let (active_addr, _, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
+    read_cold_request(request_text)?
+        .review_for_account(active_addr, seed.as_bytes(), contacts.as_ref())
+        .map_err(refused)
 }
 
 /// Air-gapped step 2 with an unlocked seed (zero network sockets): checks and signs a request.
@@ -517,8 +583,31 @@ fn cli_cold_sign_offline_inner(
     contacts: Option<&LocalHandleBook>,
     allow_unchecked: bool,
 ) -> io::Result<ColdSignOutput> {
+    let (active_addr, active_kp, _) = crate::key_change::resolve_active_account_for_seed(seed);
+    cli_cold_sign_offline_with_account(
+        seed,
+        active_addr,
+        active_kp,
+        request_text,
+        contacts,
+        allow_unchecked,
+    )
+}
+
+fn cli_cold_sign_offline_with_account(
+    seed: &[u8; 32],
+    active_addr: Address,
+    mut active_kp: xcr_crypto::Keypair,
+    request_text: &str,
+    contacts: Option<&LocalHandleBook>,
+    allow_unchecked: bool,
+) -> io::Result<ColdSignOutput> {
     let request = read_cold_request(request_text)?;
-    let review = request.review(seed, contacts).map_err(refused)?;
+    // `HI-31`: Resolve canonical rotated account BEFORE reviewing so BOTH Transfer AND Claim work
+    // seamlessly for rotated `SLH-DSA-256s` accounts!
+    let review = request
+        .review_for_account(active_addr, seed, contacts)
+        .map_err(refused)?;
     let (short_code, private_address) = match &review.recipient {
         ColdReviewRecipient::Private {
             contact,
@@ -539,35 +628,32 @@ fn cli_cold_sign_offline_inner(
         crate::recipient_shield::gate(seed, &shield_to, review.amount)?;
     }
     let chain = crate::cli_chain();
-    let (active_addr, mut active_kp, binding_opt) =
-        crate::key_change::resolve_active_account_for_seed(seed);
-    let is_rotated = binding_opt.is_some_and(|b| {
-        b.generation > 0 || !matches!(b.active_scheme, SignatureScheme::HybridSchnorr25519MlDsa65)
-    });
-    let (review, signature) = if is_rotated && let Some(transfer) = request.transfer() {
-        if matches!(request, ColdSignRequest::UncheckedTransfer(_)) && !allow_unchecked {
-            return Err(refused(ColdSignError::RecipientMismatch));
+    let signature = match &request {
+        ColdSignRequest::Transfer(r) => {
+            let signed = r
+                .transfer
+                .sign_offline_with_keypair(&chain, active_addr, &mut active_kp)
+                .map_err(refused)?;
+            xcr_sdk::ColdSignature::Transfer(signed)
         }
-        if active_addr != transfer.from {
-            return Err(refused(ColdSignError::WrongWallet));
+        ColdSignRequest::UncheckedTransfer(u) => {
+            if !allow_unchecked {
+                return Err(refused(ColdSignError::RecipientMismatch));
+            }
+            let signed = u
+                .sign_offline_with_keypair(&chain, active_addr, &mut active_kp)
+                .map_err(refused)?;
+            xcr_sdk::ColdSignature::Transfer(signed)
         }
-        let tx_id = transfer.signing_digest(&chain);
-        let sig = active_kp
-            .sign_publishing_key_bundle(tx_id.as_bytes())
-            .unwrap_or_else(|| active_kp.sign(tx_id.as_bytes()));
-        let signed = xcr_sdk::SignedColdTransfer::new(tx_id, sig).map_err(refused)?;
-        (review, xcr_sdk::ColdSignature::Transfer(signed))
-    } else if allow_unchecked {
-        request
-            .sign_offline_allow_unchecked(&chain, seed, contacts)
-            .map_err(refused)?
-    } else {
-        request
-            .sign_offline(&chain, seed, contacts)
-            .map_err(refused)?
+        ColdSignRequest::Claim(c) => {
+            let signed = c
+                .sign_offline_for_account(&chain, active_addr, seed)
+                .map_err(refused)?;
+            xcr_sdk::ColdSignature::Claims(signed)
+        }
     };
     if review.recipient_checked() && request.transfer().is_some() {
-        crate::recipient_shield::remember_paid(seed, &shield_to);
+        crate::recipient_shield::remember_paid(seed, &shield_to)?;
     }
     Ok(ColdSignOutput {
         review,
@@ -578,14 +664,26 @@ fn cli_cold_sign_offline_inner(
 }
 
 /// Air-gapped step 2: [`cli_cold_sign_offline_with_seed`] for the wallet at `wallet_path`, with
-/// its saved contacts. Refuses legacy unchecked `xcrunsigned1_` requests by default (`16 H-03`).
+/// its saved contacts and role-scoped `.accountbinding` (`HI-31`). Refuses legacy unchecked
+/// `xcrunsigned1_` requests by default (`16 H-03`).
 pub fn cli_cold_sign_offline(
     wallet_path: &WalletFile,
     request_text: &str,
 ) -> io::Result<ColdSignOutput> {
     let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let contacts = (!role.is_decoy()).then(|| wallet_contacts(wallet_path));
-    cli_cold_sign_offline_with_seed(seed.as_bytes(), request_text, contacts.as_ref())
+    let (active_addr, active_kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        seed.as_bytes(),
+    );
+    cli_cold_sign_offline_with_account(
+        seed.as_bytes(),
+        active_addr,
+        active_kp,
+        request_text,
+        contacts.as_ref(),
+        false,
+    )
 }
 
 /// Explicit opt-in variant of [`cli_cold_sign_offline`] allowing legacy `xcrunsigned1_` requests
@@ -596,10 +694,17 @@ pub fn cli_cold_sign_offline_allow_unchecked(
 ) -> io::Result<ColdSignOutput> {
     let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
     let contacts = (!role.is_decoy()).then(|| wallet_contacts(wallet_path));
-    cli_cold_sign_offline_with_seed_allow_unchecked(
+    let (active_addr, active_kp, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
         seed.as_bytes(),
+    );
+    cli_cold_sign_offline_with_account(
+        seed.as_bytes(),
+        active_addr,
+        active_kp,
         request_text,
         contacts.as_ref(),
+        true,
     )
 }
 
@@ -725,5 +830,140 @@ mod tests {
         assert!(out.reply.starts_with(xcr_sdk::SignedColdTransfer::PREFIX));
         // Multisig share prefix uses canonical `xcrmsigshare1_` (`16 H-03`).
         assert_eq!(xcr_contracts::keys::MULTISIG_SHARE_PREFIX, "xcrmsigshare1_");
+    }
+
+    #[test]
+    fn hi31_rotated_slh_dsa_256s_cold_transfer_and_cold_claim_round_trip() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+        use xcr_sdk::{ColdClaim, ColdClaimRequest, RotatedAccountBinding};
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_hi31_cold_slh_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        xcr_secrets::owner_only::create_owner_only_dir(&dir).unwrap();
+
+        let cold_wf = WalletFile::new(dir.join("cold_slh.wallet"));
+        let master = [0xC4; 32];
+        crate::save_wallet_seed(&cold_wf, &master).unwrap();
+        let net_seed = crate::wallet_file::cli_keys_seed(&master);
+        let canonical_addr = Address::from_bytes([0xC5; 32]);
+        crate::key_change::save_rotated_account_binding(
+            cold_wf.path(),
+            &RotatedAccountBinding {
+                account_address: canonical_addr,
+                active_scheme: SignatureScheme::SlhDsa256s,
+                generation: 2,
+            },
+        )
+        .unwrap();
+        crate::key_change::register_active_account_wallet(&net_seed, cold_wf.path().to_path_buf());
+
+        let (exported_addr, exported_pk_hex) = cli_export_watch_pubkey_hex(&cold_wf).unwrap();
+        assert_eq!(exported_addr, canonical_addr);
+        let exported_pk = parse_watch_pubkey_hex(&exported_pk_hex).unwrap();
+        assert_eq!(exported_pk.scheme, SignatureScheme::SlhDsa256s);
+        assert_ne!(exported_pk.to_address(), canonical_addr);
+
+        let recipient_meta = xcr_sdk::stealth_keypair(&[0xC6; 32]).meta_address();
+        let mut ep = DatagramEndpoint::bind_loopback(0xc892, Duration::from_millis(100)).unwrap();
+        let node_addr = ep.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::GetAccount { address } => {
+                        assert_eq!(address, canonical_addr);
+                        NodeRpcResponse::AccountInfo {
+                            found: true,
+                            balance: Amount::from_credits(1_000).unwrap(),
+                            nonce: 7,
+                            daily_limit: Amount::from_credits(500).unwrap(),
+                        }
+                    }
+                    other => panic!("unexpected RPC: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        // 1. Cold transfer prepared for canonical rotated address + SLH-DSA-256s watch key.
+        let bundle = cold_prepare_for_account(
+            Some(canonical_addr),
+            &exported_pk_hex,
+            &recipient_meta.to_uri(),
+            Amount::from_credits(5).unwrap(),
+            Amount::from_bits(800),
+            "rotated-cold-tx",
+            [0x31; 32],
+            node_addr,
+        )
+        .unwrap();
+        assert_eq!(bundle.unsigned().from, canonical_addr);
+
+        // Air-gapped review + offline sign via WalletFile resolves `.accountbinding` first!
+        let review = cli_cold_review(&cold_wf, &bundle.request_uri()).unwrap();
+        assert_eq!(review.from, Some(canonical_addr));
+        let signed_out = cli_cold_sign_offline(&cold_wf, &bundle.request_uri()).unwrap();
+        let mut collector = bundle.reply_collector().unwrap();
+        let ColdReplyProgress::Complete(tx) = collector.add(&signed_out.reply).unwrap() else {
+            panic!("expected complete cold transfer reply");
+        };
+        assert_eq!(
+            tx.signature_bytes.len(),
+            xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES
+        );
+
+        // 2. Cold claim targeting canonical rotated address passes BOTH review & offline sign!
+        let cold_meta = xcr_sdk::stealth_keypair(&net_seed).meta_address();
+        let (stealth_out, tweak, _) =
+            xcr_crypto::derive_stealth_output_with_memo_key(&cold_meta, &[0x41; 32]).unwrap();
+        let claim_req = ColdClaimRequest::new(
+            canonical_addr,
+            vec![ColdClaim {
+                one_time_address: stealth_out.one_time_address,
+                stealth_tweak: tweak,
+                amount: Amount::from_credits(3).unwrap(),
+            }],
+        )
+        .unwrap();
+        let claim_bundle = ColdClaimBundle {
+            request: claim_req.clone(),
+            account_key: exported_pk,
+            spend_pub: cold_meta.spend_schnorr_pk,
+        };
+        let claim_roundtrip = ColdClaimBundle::from_text(&claim_bundle.to_text()).unwrap();
+        assert_eq!(claim_roundtrip, claim_bundle);
+
+        let claim_review = cli_cold_review(&cold_wf, &claim_req.to_uri()).unwrap();
+        assert_eq!(claim_review.claims, 1);
+        let claim_signed = cli_cold_sign_offline(&cold_wf, &claim_req.to_uri()).unwrap();
+        let mut claim_collector = claim_bundle.reply_collector().unwrap();
+        let xcr_sdk::ColdClaimReplyProgress::Complete(verified_claims) =
+            claim_collector.add(&claim_signed.reply).unwrap()
+        else {
+            panic!("expected complete cold claim reply");
+        };
+        assert_eq!(verified_claims.len(), 1);
+        assert_eq!(
+            verified_claims[0].claim.one_time_address,
+            stealth_out.one_time_address
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

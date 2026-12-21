@@ -71,12 +71,12 @@ use xcr_p2p::{CONTRACT_SEAL_PATIENCE, NodeRpcRequest, NodeRpcResponse, rpc_call}
 use xcr_primitives::{
     Address, Amount, BITS_PER_CREDIT, Hash32, MIN_BASE_FEE_BITS, Transaction, TransactionKind,
 };
+use xcr_state::wal_record::WAL_MAGIC;
 use xcr_wallet::WalletFile;
 use xcr_wallet::wallet_file::{cli_keys_seed, load_wallet_seed, save_wallet_seed};
 
 use crate::{Config, LinkConditions, NETWORK, Testnet, node_binary, recipient, wait_for};
 
-const WAL_MAGIC: &[u8; 8] = b"XCRWAL02";
 const WAL_FRAME_HEADER_BYTES: usize = 13;
 const WAL_FRAME_CHECKSUM_BYTES: usize = 16;
 
@@ -395,7 +395,7 @@ fn assert_wal_header_on_disk(wal_path: &Path) {
     let raw = fs::read(wal_path)
         .unwrap_or_else(|e| panic!("failed reading WAL {}: {e}", wal_path.display()));
     assert!(
-        raw.len() >= WAL_MAGIC.len() && &raw[..WAL_MAGIC.len()] == WAL_MAGIC,
+        raw.len() >= WAL_MAGIC.len() && raw[..WAL_MAGIC.len()] == WAL_MAGIC,
         "WAL {} does not carry XCRWAL02 magic (len={})",
         wal_path.display(),
         raw.len()
@@ -410,7 +410,7 @@ fn snapshot_node_wal_for_shadow(net: &Testnet, node: usize, timeout: Duration) -
         let raw = wait_for("read non-empty XCRWAL02 file", timeout, || {
             let bytes = fs::read(&wal_path).ok()?;
             (bytes.len() > WAL_MAGIC.len() + WAL_FRAME_HEADER_BYTES + WAL_FRAME_CHECKSUM_BYTES
-                && &bytes[..WAL_MAGIC.len()] == WAL_MAGIC)
+                && bytes[..WAL_MAGIC.len()] == WAL_MAGIC)
                 .then_some(bytes)
         });
         if wal_contains_multiple_frames(&raw) {
@@ -428,7 +428,7 @@ fn first_frame_end(raw: &[u8]) -> Option<usize> {
     if raw.len() < WAL_MAGIC.len() + WAL_FRAME_HEADER_BYTES + WAL_FRAME_CHECKSUM_BYTES {
         return None;
     }
-    if &raw[..WAL_MAGIC.len()] != WAL_MAGIC {
+    if raw[..WAL_MAGIC.len()] != WAL_MAGIC {
         return None;
     }
     let len_offset = WAL_MAGIC.len() + 8;
@@ -562,7 +562,7 @@ fn rehearse_canary_self_check_and_shadow_replay(
     // 3. Truncated / corrupted WAL copies must deterministically fail with non-zero exit status:
     let frame1_end = first_frame_end(&raw_wal).expect("healthy WAL has at least two frames");
     let mut truncated_seq_gap = Vec::with_capacity(raw_wal.len() - (frame1_end - WAL_MAGIC.len()));
-    truncated_seq_gap.extend_from_slice(WAL_MAGIC);
+    truncated_seq_gap.extend_from_slice(&WAL_MAGIC);
     truncated_seq_gap.extend_from_slice(&raw_wal[frame1_end..]);
     let seq_gap_path = scratch
         .path()

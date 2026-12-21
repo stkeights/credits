@@ -234,7 +234,7 @@ pub use group_tabs::{
     GroupMember, GroupTab, GroupTabBook, MAX_EXPENSE_MEMO_BYTES, MAX_GROUP_ENTRIES,
     MAX_GROUP_MEMBERS, Recorded, SettlementBundle, SettlementMethod, SettlementPlan,
     SettlementTransfer, SignedExpense, Split, TabError, TabLedger, settle_balances,
-    settlement_bundles, sign_expense,
+    settlement_bundles, sign_expense, sign_expense_with_keypair,
 };
 pub use guardian_keys::{
     GUARDIAN_STATELESS_HYBRID87_TAG, GUARDIAN_STATELESS_SLH_DSA_256S_TAG,
@@ -335,7 +335,9 @@ pub use mnemonic::{
 pub use multisig::{
     MULTISIG_SHARE_PREFIX, MultisigShare, multisig_combine_cold_transfer,
     multisig_sign_cold_request, multisig_sign_cold_request_allow_unchecked,
-    multisig_sign_cold_transfer, policy_from_uri, policy_to_uri,
+    multisig_sign_cold_request_with_keypair,
+    multisig_sign_cold_request_with_keypair_allow_unchecked, multisig_sign_cold_transfer,
+    multisig_sign_cold_transfer_with_keypair, policy_from_uri, policy_to_uri,
 };
 pub use node_update::{
     BinaryChunkTree, CanaryWave, ComputeAttestedRelease, FOUNDER_RELEASE_KEY_SUNSET_EPOCHS,

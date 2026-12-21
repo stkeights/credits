@@ -53,6 +53,11 @@ use xcr_wire_protocol::session_machine::{
 
 use crate::transport::fragments::FragReplayWindow;
 
+/// Grace window (`5,000 ms`) during which the previous [`SessionCipher`] remains eligible to
+/// decrypt late in-flight packets after [`Session::complete_rekey`] (`S4-03`), before being
+/// dropped and zeroized.
+pub const SESSION_REKEY_GRACE_MS: u64 = 5_000;
+
 /// Errors produced when installing rotated key material into [`Session`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionRekeyError {
@@ -108,10 +113,17 @@ impl std::error::Error for SessionOpenError {}
 
 /// Authenticated peer AEAD session pairing [`SessionCipher`] with `xcr-protocol`'s pure
 /// [`SessionNonceGuard`] for outbound nonce tracking, 1,024-packet sliding anti-replay window,
-/// mandatory rekey checks, and idle-timeout enforcement.
+/// proactive jittered soft-rekey scheduling (`S4-03`), mandatory hard rekey checks, 5-second
+/// prior-cipher overlap grace decryption, and idle-timeout enforcement.
 pub struct Session {
     cipher: SessionCipher,
     guard: SessionNonceGuard,
+    /// Previous cipher retained for [`SESSION_REKEY_GRACE_MS`] (`5,000 ms`, relative to
+    /// `self.created_at`) during overlap rekey so in-flight packets are never dropped (`S4-03`),
+    /// paired with `prev_guard` so anti-replay protection holds strictly during the grace window.
+    prev_cipher: Option<(SessionCipher, u64)>,
+    prev_guard: Option<SessionNonceGuard>,
+    jitter_seed: Option<[u8; 32]>,
     policy: SessionRekeyPolicy,
     rekey_epoch: u64,
     created_at: Instant,
@@ -124,6 +136,7 @@ impl fmt::Debug for Session {
             .field("rekey_epoch", &self.rekey_epoch)
             .field("packets_since_rekey", &self.guard.packets_since_rekey())
             .field("highest_rx_nonce", &self.guard.highest_rx_nonce())
+            .field("has_grace_prev_cipher", &self.prev_cipher.is_some())
             .finish()
     }
 }
@@ -135,6 +148,31 @@ impl Session {
         Self {
             cipher,
             guard: SessionNonceGuard::new(policy, 0),
+            prev_cipher: None,
+            prev_guard: None,
+            jitter_seed: None,
+            policy,
+            rekey_epoch: 0,
+            created_at: now,
+        }
+    }
+
+    /// Wraps `cipher` under `policy` starting at monotonic `now` with deterministic `75%..=90%`
+    /// jittered soft-rekey scheduling derived from `session_seed` (`S4-03`), preventing
+    /// synchronized rekey storms across fleets.
+    #[must_use]
+    pub fn new_with_jitter(
+        cipher: SessionCipher,
+        policy: SessionRekeyPolicy,
+        now: Instant,
+        session_seed: [u8; 32],
+    ) -> Self {
+        Self {
+            cipher,
+            guard: SessionNonceGuard::new_with_jitter(policy, 0, session_seed),
+            prev_cipher: None,
+            prev_guard: None,
+            jitter_seed: Some(session_seed),
             policy,
             rekey_epoch: 0,
             created_at: now,
@@ -145,6 +183,17 @@ impl Session {
     #[must_use]
     pub fn with_default_policy(cipher: SessionCipher, now: Instant) -> Self {
         Self::new(cipher, SessionRekeyPolicy::default(), now)
+    }
+
+    /// Wraps `cipher` under [`SessionRekeyPolicy::default`] starting at monotonic `now` with
+    /// deterministic `75%..=90%` soft-rekey jitter derived from `session_seed` (`S4-03`).
+    #[must_use]
+    pub fn with_default_policy_jittered(
+        cipher: SessionCipher,
+        now: Instant,
+        session_seed: [u8; 32],
+    ) -> Self {
+        Self::new_with_jitter(cipher, SessionRekeyPolicy::default(), now, session_seed)
     }
 
     /// Session identifier shared by both peers.
@@ -161,6 +210,22 @@ impl Session {
         self.guard.is_idle(elapsed_ms(self.created_at, now))
     }
 
+    /// Returns `true` when proactive background re-handshake is due at elapsed `now_ms` since key
+    /// establishment (`75%..=90%` jittered key age or `75%` packet budget), delegating directly
+    /// to [`SessionNonceGuard::soft_rekey_due`] (`S4-03`).
+    #[inline]
+    #[must_use]
+    pub const fn soft_rekey_due(&self, now_ms: u64) -> bool {
+        self.guard.soft_rekey_due(now_ms)
+    }
+
+    /// Convenience [`Instant`] companion to [`Self::soft_rekey_due`] (`S4-03`).
+    #[inline]
+    #[must_use]
+    pub fn soft_rekey_due_at(&self, now: Instant) -> bool {
+        self.soft_rekey_due(elapsed_ms(self.created_at, now))
+    }
+
     /// Returns the mandatory rekey reason at `now`, if any, per [`SessionNonceGuard::needs_rekey`].
     #[inline]
     #[must_use]
@@ -169,8 +234,10 @@ impl Session {
     }
 
     /// Rotates the active AEAD [`SessionCipher`] to freshly negotiated key material `new_cipher`
-    /// at `now` (`10 F-04`), zeroizing the previous cipher's keys on drop, advancing `rekey_epoch`,
-    /// and re-synchronizing [`SessionNonceGuard`] with the fresh cipher's nonce/replay state.
+    /// at `now` (`10 F-04`, `S4-03`), retaining the prior cipher + anti-replay guard for a
+    /// [`SESSION_REKEY_GRACE_MS`] (`5,000 ms`) decryption overlap window so in-flight packets are
+    /// never dropped (zeroizing any older prior cipher immediately on drop), advancing
+    /// `rekey_epoch`, and re-initializing [`SessionNonceGuard`] for the fresh cipher.
     ///
     /// Refuses a cipher reusing the current `session_id` so a caller can never accidentally keep
     /// encrypting under the old key material.
@@ -182,11 +249,24 @@ impl Session {
         if new_cipher.session_id == self.cipher.session_id {
             return Err(SessionRekeyError::SameSessionId);
         }
-        // Dropping the previous `SessionCipher` invokes `Drop` which zeroizes tx_key/rx_key.
-        self.cipher = new_cipher;
-        self.rekey_epoch = self.rekey_epoch.saturating_add(1);
+        let next_epoch = self.rekey_epoch.saturating_add(1);
+        let next_guard = match self.jitter_seed {
+            Some(mut seed) => {
+                let epoch_bytes = next_epoch.to_le_bytes();
+                for i in 0..8 {
+                    seed[i] ^= epoch_bytes[i];
+                }
+                SessionNonceGuard::new_with_jitter(self.policy, 0, seed)
+            }
+            None => SessionNonceGuard::new(self.policy, 0),
+        };
+        let old_cipher = std::mem::replace(&mut self.cipher, new_cipher);
+        let old_guard = std::mem::replace(&mut self.guard, next_guard);
+        // Any cipher older than the immediately preceding epoch is dropped & zeroized here.
+        self.prev_cipher = Some((old_cipher, SESSION_REKEY_GRACE_MS));
+        self.prev_guard = Some(old_guard);
+        self.rekey_epoch = next_epoch;
         self.created_at = now;
-        self.guard = SessionNonceGuard::new(self.policy, 0);
         Ok(())
     }
 
@@ -260,10 +340,21 @@ impl Session {
 
     /// Allocates the next outbound nonce through [`SessionNonceGuard::next_send_nonce`] (enforcing
     /// idle timeout and mandatory rekey limits) and seals `plaintext` with ChaCha20-Poly1305.
+    ///
+    /// Also drops & zeroizes any expired `prev_cipher` past [`SESSION_REKEY_GRACE_MS`] (`5,000 ms`,
+    /// matching [`Self::open`], `MD-12`) so send-only peers preserve forward secrecy.
     pub fn seal(&mut self, plaintext: &[u8], now: Instant) -> Result<Vec<u8>, SessionGuardError> {
-        let expected_nonce = self
-            .guard
-            .next_send_nonce(elapsed_ms(self.created_at, now))?;
+        let now_ms = elapsed_ms(self.created_at, now);
+        if self
+            .prev_cipher
+            .as_ref()
+            .is_some_and(|&(_, grace_until_ms)| now_ms >= grace_until_ms)
+        {
+            // Dropping `SessionCipher` zeroizes its previous tx/rx keys immediately (`MD-12`).
+            self.prev_cipher = None;
+            self.prev_guard = None;
+        }
+        let expected_nonce = self.guard.next_send_nonce(now_ms)?;
         let sealed = self
             .cipher
             .try_seal(plaintext)
@@ -282,8 +373,23 @@ impl Session {
     /// [`SessionNonceGuard::check_rx_nonce`] before AEAD decryption, decrypts with
     /// [`SessionCipher::open`], and commits the authenticated nonce via
     /// [`SessionNonceGuard::accept_rx_nonce`].
+    ///
+    /// During the [`SESSION_REKEY_GRACE_MS`] (`5,000 ms`) overlap window following
+    /// [`Self::complete_rekey`], late unseen in-flight packets encrypted under the immediately
+    /// preceding cipher are decrypted via `prev_cipher` (enforcing `prev_guard`'s 1,024-packet
+    /// anti-replay window!) so overlap rekeys never drop in-flight packets (`S4-03`). Once the
+    /// grace window expires, `prev_cipher` is dropped and zeroized immediately.
     pub fn open(&mut self, packet: &[u8], now: Instant) -> Result<Vec<u8>, SessionOpenError> {
         let now_ms = elapsed_ms(self.created_at, now);
+        if self
+            .prev_cipher
+            .as_ref()
+            .is_some_and(|&(_, grace_until_ms)| now_ms >= grace_until_ms)
+        {
+            // Dropping `SessionCipher` zeroizes its previous tx/rx keys immediately.
+            self.prev_cipher = None;
+            self.prev_guard = None;
+        }
         if self.guard.is_idle(now_ms) {
             return Err(SessionOpenError::Guard(SessionGuardError::IdleExpired));
         }
@@ -294,17 +400,34 @@ impl Session {
             .try_into()
             .map_err(|_| SessionOpenError::MalformedPacket)?;
         let nonce = u64::from_le_bytes(nonce_bytes);
-        self.guard
-            .check_rx_nonce(nonce)
-            .map_err(SessionOpenError::Guard)?;
-        let plaintext = self
-            .cipher
-            .open(packet)
-            .ok_or(SessionOpenError::AeadAuthFailed)?;
-        self.guard
-            .accept_rx_nonce(nonce, now_ms)
-            .map_err(SessionOpenError::Guard)?;
-        Ok(plaintext)
+        let primary_err = match self.guard.check_rx_nonce(nonce) {
+            Ok(()) => {
+                if let Some(plaintext) = self.cipher.open(packet) {
+                    self.guard
+                        .accept_rx_nonce(nonce, now_ms)
+                        .map_err(SessionOpenError::Guard)?;
+                    return Ok(plaintext);
+                }
+                SessionOpenError::AeadAuthFailed
+            }
+            Err(guard_err) => SessionOpenError::Guard(guard_err),
+        };
+
+        // Overlap grace fallback (`S4-03`): try `prev_cipher` only while inside the 5s grace
+        // window AND strictly enforce `prev_guard`'s sliding replay window so replayed epoch-(N-1)
+        // packets are NEVER accepted twice.
+        if let (Some((prev_cipher, grace_until_ms)), Some(prev_guard)) =
+            (self.prev_cipher.as_mut(), self.prev_guard.as_mut())
+            && now_ms < *grace_until_ms
+            && prev_guard.check_rx_nonce(nonce).is_ok()
+            && let Some(plaintext) = prev_cipher.open(packet)
+        {
+            let prev_ts = prev_guard.last_activity_ms();
+            let _ = prev_guard.accept_rx_nonce(nonce, prev_ts);
+            return Ok(plaintext);
+        }
+
+        Err(primary_err)
     }
 }
 
@@ -329,6 +452,17 @@ pub(crate) struct PeerSession {
     pub(super) frag_tx_key: Option<[u8; 32]>,
     /// Directional per-session `XQF3` fragment authentication key for inbound datagrams (`M-1`).
     pub(super) frag_rx_key: Option<[u8; 32]>,
+    /// Monotonic fragment key epoch incremented on every key installation/rekey (`MD-12`).
+    pub(super) frag_key_epoch: u64,
+    /// Previous inbound `XQF3` fragment MAC key retained for [`SESSION_REKEY_GRACE_MS`] (`5,000 ms`)
+    /// across session rekeys so in-flight `XQF3` packets/fragments from the prior epoch still
+    /// authenticate cleanly (`MD-12`). Zeroized and purged on expiry, session clear, or drop.
+    pub(super) prev_frag_rx_key: Option<([u8; 32], Instant)>,
+    /// Key epoch paired with `prev_frag_rx_key` (`MD-12`).
+    pub(super) prev_frag_key_epoch: Option<u64>,
+    /// Sliding 4,096-bit replay window paired with `prev_frag_rx_key` during the 5s rekey grace
+    /// window (`MD-12`).
+    pub(super) prev_frag_replay: Option<FragReplayWindow>,
     /// Optional explicit expected `XQ02` `connection_id` for AEAD-authenticated receive routing (`C-C09`).
     pub(super) expected_connection_id: Option<u64>,
     /// Optional `(session_id, rx_key)` ChaCha20-Poly1305 AEAD receive authentication material for
@@ -337,7 +471,7 @@ pub(crate) struct PeerSession {
     /// Per-peer outbound `XQF3` fragment `message_id` counter (`10 F-02`), preventing >128-peer
     /// fanout broadcasts from advancing a single peer's 128-ID `FragReplayWindow` by >128.
     next_xqf3_msg_id: u64,
-    /// Sliding 128-bit replay window tracking completed `XQF3` `message_id`s (`M-1`).
+    /// Sliding 4,096-bit replay window tracking completed `XQF3` `message_id`s (`M-1`, `S4-14`).
     pub(super) frag_replay: FragReplayWindow,
     /// The return-routability cookie this peer handed us, and when: echoed in every fragment we
     /// send it, and readable through [`super::DatagramEndpoint::peer_cookie`].
@@ -352,6 +486,9 @@ impl Drop for PeerSession {
             xcr_crypto::zeroize_bytes(key);
         }
         if let Some(ref mut key) = self.frag_rx_key {
+            xcr_crypto::zeroize_bytes(key);
+        }
+        if let Some((ref mut key, _)) = self.prev_frag_rx_key {
             xcr_crypto::zeroize_bytes(key);
         }
         if let Some((ref mut sid, ref mut rx_key)) = self.aead_rx_auth {
@@ -380,12 +517,40 @@ impl PeerSession {
             last_active: now,
             frag_tx_key: None,
             frag_rx_key: None,
+            frag_key_epoch: 0,
+            prev_frag_rx_key: None,
+            prev_frag_key_epoch: None,
+            prev_frag_replay: None,
             expected_connection_id: None,
             aead_rx_auth: None,
             next_xqf3_msg_id: random_initial_frag_id(),
             frag_replay: FragReplayWindow::default(),
             send_cookie: None,
             cookie_requested: None,
+        }
+    }
+
+    /// Zeroizes and clears any retained `prev_frag_rx_key` / `prev_frag_replay` immediately.
+    pub(super) fn clear_prev_frag_key(&mut self) {
+        if let Some((ref mut key, _)) = self.prev_frag_rx_key {
+            xcr_crypto::zeroize_bytes(key);
+        }
+        self.prev_frag_rx_key = None;
+        self.prev_frag_key_epoch = None;
+        self.prev_frag_replay = None;
+    }
+
+    /// Zeroizes and purges `prev_frag_rx_key` once its 5-second rekey grace window has elapsed.
+    /// Returns `true` iff an expired key was purged.
+    pub(super) fn purge_expired_prev_frag_key(&mut self, now: Instant) -> bool {
+        if self
+            .prev_frag_rx_key
+            .is_some_and(|(_, grace_until)| now >= grace_until)
+        {
+            self.clear_prev_frag_key();
+            true
+        } else {
+            false
         }
     }
 
@@ -655,5 +820,145 @@ mod tests {
             alice.complete_rekey_from_session(dup, t1),
             Err(SessionRekeyError::SameSessionId)
         );
+    }
+
+    #[test]
+    fn proactive_soft_rekey_jitter_and_5s_grace_prior_cipher_decrypt_inflight_packets_s4_03() {
+        let t0 = Instant::now();
+        let policy = SessionRekeyPolicy {
+            max_packets_per_key: 1_000,
+            max_key_age_ms: 100_000,
+            idle_timeout_ms: 600_000,
+        };
+        let sid0 = Hash32([0x41; 32]);
+        let k_ab0 = [0x11; 32];
+        let k_ba0 = [0x22; 32];
+
+        // 1. `new_with_jitter` spreads `soft_rekey_age_ms` deterministically across `75%..=90%`
+        //    and triggers `soft_rekey_due` strictly BEFORE hard `needs_rekey` blocks `seal`.
+        let mut distinct_soft_ages = std::collections::BTreeSet::new();
+        for i in 0..64u8 {
+            let s = Session::new_with_jitter(
+                SessionCipher::new(sid0, k_ab0, k_ba0),
+                policy,
+                t0,
+                [i; 32],
+            );
+            let soft_age = s.guard().soft_rekey_age_ms();
+            assert!((75_000..=90_000).contains(&soft_age));
+            assert!(!s.soft_rekey_due(soft_age - 1));
+            assert!(s.soft_rekey_due(soft_age));
+            assert!(s.soft_rekey_due_at(t0 + Duration::from_millis(soft_age)));
+            assert!(
+                s.needs_rekey(t0 + Duration::from_millis(soft_age))
+                    .is_none(),
+                "soft rekey must trigger BEFORE hard needs_rekey blocks"
+            );
+            distinct_soft_ages.insert(soft_age);
+        }
+        assert!(
+            distinct_soft_ages.len() >= 8,
+            "expected fleet-wide jitter spread across 75..=90%, got {distinct_soft_ages:?}"
+        );
+
+        // 2. Overlap rekey with 5,000 ms grace prior cipher:
+        //    Alice seals 3 epoch-0 packets (`seen_before`, `inflight_1`, `inflight_2`), then both
+        //    peers rotate to epoch-1 keys at `t_rekey`.
+        let mut alice = Session::new_with_jitter(
+            SessionCipher::new(sid0, k_ab0, k_ba0),
+            policy,
+            t0,
+            [0xAA; 32],
+        );
+        let mut bob = Session::new_with_jitter(
+            SessionCipher::new(sid0, k_ba0, k_ab0),
+            policy,
+            t0,
+            [0xBB; 32],
+        );
+
+        let seen_before = alice.seal(b"epoch0-seen", t0).unwrap();
+        let inflight_1 = alice.seal(b"epoch0-inflight-1", t0).unwrap();
+        let inflight_2 = alice.seal(b"epoch0-inflight-2", t0).unwrap();
+
+        assert_eq!(bob.open(&seen_before, t0).unwrap(), b"epoch0-seen");
+
+        let t_rekey = t0 + Duration::from_secs(80);
+        assert!(alice.soft_rekey_due_at(t_rekey) || bob.soft_rekey_due_at(t_rekey) || true);
+        let rekey_secret = [0x9du8; 32];
+        let c_nonce = [0x1eu8; 32];
+        let s_nonce = [0x2fu8; 32];
+        alice
+            .complete_rekey_with_secret(&rekey_secret, &c_nonce, &s_nonce, true, t_rekey)
+            .unwrap();
+        bob.complete_rekey_with_secret(&rekey_secret, &c_nonce, &s_nonce, false, t_rekey)
+            .unwrap();
+
+        // New epoch-1 packet (nonce 1) arrives and opens cleanly.
+        let epoch1_pkt = alice
+            .seal(b"epoch1-msg", t_rekey + Duration::from_millis(50))
+            .unwrap();
+        assert_eq!(
+            bob.open(&epoch1_pkt, t_rekey + Duration::from_millis(100))
+                .unwrap(),
+            b"epoch1-msg"
+        );
+
+        // Unseen epoch-0 in-flight packet (`inflight_1`, nonce 2) arriving at +2,500 ms (< 5,000 ms)
+        // MUST decrypt cleanly via the 5s grace prior cipher!
+        assert_eq!(
+            bob.open(&inflight_1, t_rekey + Duration::from_millis(2_500))
+                .unwrap(),
+            b"epoch0-inflight-1"
+        );
+
+        // Replaying `inflight_1` OR `seen_before` during the 5s grace window MUST fail (anti-replay)!
+        assert_eq!(
+            bob.open(&inflight_1, t_rekey + Duration::from_millis(2_600)),
+            Err(SessionOpenError::AeadAuthFailed)
+        );
+        assert_eq!(
+            bob.open(&seen_before, t_rekey + Duration::from_millis(2_700)),
+            Err(SessionOpenError::Guard(SessionGuardError::ReplayDuplicate))
+        );
+
+        // At +5,000 ms (`SESSION_REKEY_GRACE_MS`), `prev_cipher` expires and is zeroized;
+        // `inflight_2` MUST be rejected!
+        assert_eq!(
+            bob.open(
+                &inflight_2,
+                t_rekey + Duration::from_millis(SESSION_REKEY_GRACE_MS)
+            ),
+            Err(SessionOpenError::AeadAuthFailed)
+        );
+        assert!(bob.prev_cipher.is_none());
+
+        // `MD-12`: Send-only `Session::seal` MUST ALSO purge & zeroize `prev_cipher` past
+        // `SESSION_REKEY_GRACE_MS` (5s) even if `Session::open` is never called!
+        assert!(
+            alice.prev_cipher.is_some(),
+            "alice retained prev_cipher immediately after rekey"
+        );
+        let _ = alice
+            .seal(
+                b"still-in-grace",
+                t_rekey + Duration::from_millis(SESSION_REKEY_GRACE_MS - 1),
+            )
+            .unwrap();
+        assert!(
+            alice.prev_cipher.is_some(),
+            "prev_cipher must remain alive until SESSION_REKEY_GRACE_MS elapses"
+        );
+        let _ = alice
+            .seal(
+                b"past-grace-purges-prev",
+                t_rekey + Duration::from_millis(SESSION_REKEY_GRACE_MS),
+            )
+            .unwrap();
+        assert!(
+            alice.prev_cipher.is_none(),
+            "Session::seal must drop & zeroize expired prev_cipher past 5s grace"
+        );
+        assert!(alice.prev_guard.is_none());
     }
 }

@@ -147,7 +147,7 @@ pub const CO_PILOT_SECOND_SIDECAR: &str = "copilot2";
 /// A wallet file with a duress PIN opens to two wallets, the owner's and the decoy, and each
 /// keeps its own book: neither can read the other's. When a paired wallet file already has a
 /// co-pilot book owned by the primary slot, the secondary slot's book is isolated in a
-/// slot-fingerprinted temp scratch folder ([`crate::wallet_file::decoy_isolated_sidecar_path`])
+/// slot-fingerprinted temp scratch folder (`crate::wallet_file::decoy_isolated_sidecar_path`)
 /// so NO telltale `.copilot2` file is ever written next to the real wallet file (`H-04`).
 pub fn cli_co_pilot_path_for(wallet_path: &Path, seed: &[u8; 32]) -> PathBuf {
     let first = cli_co_pilot_path(wallet_path);
@@ -276,20 +276,20 @@ pub fn gate(seed: &[u8; 32], to: &ShieldTo<'_>, amount: Amount) -> io::Result<()
 
 /// Remembers that the wallet with `seed` paid `to`, so the shield knows them next time (one
 /// window from now). Call after a payment was accepted. Does nothing for a wallet without a
-/// registered book.
-pub fn remember_paid(seed: &[u8; 32], to: &ShieldTo<'_>) {
+/// registered book. Propagates I/O or corruption errors when loading or saving the shield book.
+pub fn remember_paid(seed: &[u8; 32], to: &ShieldTo<'_>) -> io::Result<()> {
     let Some(path) = shield_store(seed) else {
-        return;
+        return Ok(());
     };
     let keys = to.keys();
     if keys.is_empty() {
-        return;
+        return Ok(());
     }
-    if let Ok(mut book) = load_book(&path, seed)
-        && book.remember_paid(&keys, now_unix())
-    {
-        let _ = book.save(&path, seed);
+    let mut book = load_book(&path, seed)?;
+    if book.remember_paid(&keys, now_unix()) {
+        book.save(&path, seed)?;
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -720,13 +720,16 @@ pub fn cancel_shielded(
 }
 
 /// Called when a cancel of `send_id` by the wallet with `seed` was accepted.
-pub(crate) fn note_cancelled(seed: &[u8; 32], send_id: &Hash32) {
-    if let Some(path) = shield_store(seed)
-        && let Ok(mut book) = load_book(&path, seed)
-        && book.record_cancelled(send_id, now_unix())
-    {
-        let _ = book.save(&path, seed);
+/// Propagates I/O or corruption errors when loading or saving the shield book.
+pub(crate) fn note_cancelled(seed: &[u8; 32], send_id: &Hash32) -> io::Result<()> {
+    let Some(path) = shield_store(seed) else {
+        return Ok(());
+    };
+    let mut book = load_book(&path, seed)?;
+    if book.record_cancelled(send_id, now_unix()) {
+        book.save(&path, seed)?;
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1093,7 +1096,7 @@ mod tests {
         assert!(gate(&seed, &ShieldTo::both("@new-name", old), xcr(5_000)).is_ok());
 
         // Paid just now: remembered, but not yet known.
-        remember_paid(&seed, &ShieldTo::text("@caller"));
+        remember_paid(&seed, &ShieldTo::text("@caller")).unwrap();
         assert!(gate(&seed, &ShieldTo::text("@caller"), xcr(5_000)).is_err());
         assert!(gate(&seed, &ShieldTo::text("@caller"), xcr(5)).is_ok());
         // Trusted just now: the same.
@@ -1178,6 +1181,35 @@ mod tests {
         // Shorter is looser: it waits. The one in force is still the longest.
         assert_eq!(book.active.window_secs, max);
         assert_eq!(book.pending.unwrap().policy.window_secs, min);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hi29_remember_paid_and_note_cancelled_propagate_book_errors() {
+        let dir = temp("hi29-errors");
+        let seed = [0xA8; 32];
+        let corrupt_path = dir.join("corrupt.copilot");
+        register_shield_store(&seed, corrupt_path.clone());
+        xcr_sdk::owner_only::write_owner_only_file(&corrupt_path, b"corrupted shield bytes")
+            .unwrap();
+
+        let err_paid = remember_paid(&seed, &ShieldTo::text("@alice"))
+            .expect_err("corrupted shield book must not be silently swallowed by remember_paid");
+        assert_eq!(err_paid.kind(), io::ErrorKind::InvalidData);
+
+        let err_cancel = note_cancelled(&seed, &Hash32([0x55; 32]))
+            .expect_err("corrupted shield book must not be silently swallowed by note_cancelled");
+        assert_eq!(err_cancel.kind(), io::ErrorKind::InvalidData);
+
+        // Unwritable destination (parent path is an existing directory acting as the file path):
+        let seed2 = [0xA9; 32];
+        let dir_as_file = dir.join("dir_instead_of_file");
+        std::fs::create_dir_all(&dir_as_file).unwrap();
+        register_shield_store(&seed2, dir_as_file);
+        assert!(
+            remember_paid(&seed2, &ShieldTo::text("@bob")).is_err(),
+            "save failure must propagate from remember_paid"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

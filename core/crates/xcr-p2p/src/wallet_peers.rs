@@ -239,7 +239,7 @@ impl PeerBook {
         self.usable().count() < ENOUGH_PEERS
     }
 
-    /// Asks up to [`INTRODUCERS`] nodes for peers with `ask`, nodes already introduced or added
+    /// Asks up to `INTRODUCERS` (`3`) nodes for peers with `ask`, nodes already introduced or added
     /// first and the built-in ones last, and keeps a varied few from each answer. Returns how
     /// many new peers it learned.
     pub fn introduce(

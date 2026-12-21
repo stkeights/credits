@@ -39,7 +39,7 @@
 //! to the kit and returns the pack to hand them; [`send_drill`] checks they can hear.
 //!
 //! **Owner, under the duress PIN**: nothing is called. Every request this crate sends to a node
-//! goes through one function (`node_rpc::rpc_call`), which shows it to [`observe`]. A program
+//! goes through one function (`node_rpc::rpc_call`), which shows it to `observe`. A program
 //! tells this module which wallet it has opened ([`arm`]; `load_wallet_seed` does it for the
 //! command line). If that wallet's seed opens the kit beside it, which only the decoy's does,
 //! then any accepted request in [`SOS_COVERED_REQUESTS`] sends one small private payment to
@@ -739,6 +739,14 @@ pub const SOS_COVERED_REQUESTS: &[(&str, &str)] = &[
         "SponsoredRegisterOrTransferHandle",
         "registers or transfers a handle using a sponsor fee voucher",
     ),
+    (
+        "RegisterExtensionRollup",
+        "registers a hard-turnstile extension rollup and locks its bond",
+    ),
+    (
+        "SubmitExtensionBatchWithDa",
+        "submits an operator-authenticated extension-rollup batch releasing withdrawals and paying fees",
+    ),
 ];
 
 /// Requests this crate sends that raise no SOS, and why. Requests that only read (`Get…`,
@@ -835,8 +843,16 @@ pub const SOS_UNCOVERED_REQUESTS: &[(&str, &str)] = &[
         "registers an oblivious message retrieval scan hint; moves nothing",
     ),
     (
+        "SubmitOmrHintChunk",
+        "uploads a chunk of an oblivious message retrieval scan hint; moves nothing",
+    ),
+    (
         "FetchOmrDigest",
         "reads the wallet's own oblivious message retrieval digest; moves nothing",
+    ),
+    (
+        "FetchOmrDigestChunk",
+        "downloads a chunk of the wallet's own oblivious message retrieval digest; moves nothing",
     ),
     (
         "CancelLegacyClaim",

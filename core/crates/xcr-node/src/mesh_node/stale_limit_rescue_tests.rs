@@ -92,11 +92,33 @@ fn world(name: &str) -> (PersistentLedger, std::path::PathBuf) {
     (ledger, dir)
 }
 
-/// A deposit of `amount` into `vault_owner`'s Safety Vault, signed with `signer`'s key.
+/// A deposit of `amount` into `vault_owner`'s Safety Vault, signed with `signer`'s key, paying the
+/// exact protocol weight-scaled fee (`S1-11`).
 fn deposit(signer: &[u8; 32], vault_owner: Address, amount: Amount) -> NodeRpcRequest {
     let mut kp = keypair(signer);
-    let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
     let salt = [0x5A; 16];
+    let probe_id = vault_deposit_digest(
+        &crate::test_chain(),
+        &vault_owner,
+        amount,
+        DEFAULT_SAFETY_VAULT_TIMELOCK_MS,
+        Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS),
+        &salt,
+    );
+    let probe_sig = sign_vault_owner(&mut kp, &probe_id);
+    let fee = xcr_state_transition::consensus_dispatch::weight_scaled_fee(
+        &NodeRpcRequest::VaultDeposit(VaultDepositWire {
+            tx_id: probe_id,
+            owner: vault_owner,
+            owner_pubkey: kp.public_key(),
+            amount,
+            timelock_ms: DEFAULT_SAFETY_VAULT_TIMELOCK_MS,
+            fee: Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS),
+            salt,
+            sig: probe_sig,
+        }),
+        xcr_primitives::MIN_BASE_FEE_BITS,
+    );
     let tx_id = vault_deposit_digest(
         &crate::test_chain(),
         &vault_owner,
@@ -168,9 +190,13 @@ fn a_stale_daily_limit_sweeps_to_the_owners_own_vault_and_nowhere_else() {
     assert_eq!(ledger.accounts[&alice].state.balance, xcr(100));
 
     // Allowed: she sweeps 99 XCR into her own vault, whatever her limit says.
-    assert!(run_op(&mut ledger, &deposit(&ALICE, alice, xcr(99))).unwrap());
+    let rescue_req = deposit(&ALICE, alice, xcr(99));
+    let fee = xcr_state_transition::consensus_dispatch::weight_scaled_fee(
+        &rescue_req,
+        xcr_primitives::MIN_BASE_FEE_BITS,
+    );
+    assert!(run_op(&mut ledger, &rescue_req).unwrap());
     assert_eq!(ledger.vaults[&alice].balance, xcr(99));
-    let fee = Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS);
     assert_eq!(
         ledger.accounts[&alice].state.balance,
         xcr(1).checked_sub(fee).unwrap()

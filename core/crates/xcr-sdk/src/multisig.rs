@@ -54,7 +54,7 @@
 //! No member ever holds the others' secrets, and there is no dealer. Every member signature is a
 //! full agile PQ signature; a Schnorr-only key can't be a member, sign a share or be read from one.
 
-use xcr_crypto::{MultisigPolicy, Signature};
+use xcr_crypto::{Keypair, MultisigPolicy, Signature};
 use xcr_primitives::ChainDomain;
 
 pub use xcr_contracts::keys::{MULTISIG_SHARE_PREFIX, MultisigShare};
@@ -66,7 +66,7 @@ use crate::handles::LocalHandleBook;
 use crate::hex::{hex_decode, hex_encode};
 
 /// Prefix of a shared multisig policy.
-pub const POLICY_PREFIX: &str = "xcrmsig1_";
+pub const POLICY_PREFIX: &str = xcr_crypto::MULTISIG_POLICY_PREFIX;
 
 /// `xcrmsig1_<hex policy bytes>`.
 pub fn policy_to_uri(policy: &MultisigPolicy) -> String {
@@ -80,6 +80,29 @@ pub fn policy_from_uri(uri: &str) -> Option<MultisigPolicy> {
     (used == raw.len()).then_some(policy)
 }
 
+/// Signs `unsigned`, for the network `chain`, as one member of `policy`, using that member's
+/// active keypair `member_kp` (supporting rotated `SLH-DSA-256s` `0x07`, `HybridMlDsa87`,
+/// `SlhDsa`, and Genesis `Hybrid65` members).
+pub fn multisig_sign_cold_transfer_with_keypair(
+    chain: &ChainDomain,
+    policy: &MultisigPolicy,
+    member_kp: &mut Keypair,
+    unsigned: &UnsignedColdTransfer,
+) -> Result<MultisigShare, &'static str> {
+    if unsigned.from != policy.account_public_key().to_address() {
+        return Err("the transfer is not from this multisig account");
+    }
+    let tx_id = unsigned.signing_digest(chain);
+    let (member_index, signature) = policy
+        .sign_share(member_kp, tx_id.as_bytes())
+        .ok_or("this wallet is not a member of the multisig policy")?;
+    Ok(MultisigShare {
+        tx_id,
+        member_index,
+        signature,
+    })
+}
+
 /// Signs `unsigned`, for the network `chain`, as one member of `policy`, using that member's wallet master seed.
 pub fn multisig_sign_cold_transfer(
     chain: &ChainDomain,
@@ -87,19 +110,53 @@ pub fn multisig_sign_cold_transfer(
     member_master_seed: &[u8; 32],
     unsigned: &UnsignedColdTransfer,
 ) -> Result<MultisigShare, &'static str> {
-    if unsigned.from != policy.account_public_key().to_address() {
-        return Err("the transfer is not from this multisig account");
-    }
     let mut kp = crate::wallet_keys::account_keypair(member_master_seed);
-    let tx_id = unsigned.signing_digest(chain);
-    let (member_index, signature) = policy
-        .sign_share(&mut kp, tx_id.as_bytes())
-        .ok_or("this wallet is not a member of the multisig policy")?;
-    Ok(MultisigShare {
-        tx_id,
-        member_index,
-        signature,
-    })
+    multisig_sign_cold_transfer_with_keypair(chain, policy, &mut kp, unsigned)
+}
+
+/// Checks a cold request the way a single-key cold wallet does ([`ColdSignRequest::review`]:
+/// an `xcrunsigned2_` request must pay the recipient it names) and signs its transfer as one
+/// member of `policy` using that member's active keypair `member_kp` (supporting rotated
+/// `SLH-DSA-256s` members).
+pub fn multisig_sign_cold_request_with_keypair(
+    chain: &ChainDomain,
+    policy: &MultisigPolicy,
+    member_master_seed: &[u8; 32],
+    member_kp: &mut Keypair,
+    request: &ColdSignRequest,
+    contacts: Option<&LocalHandleBook>,
+) -> Result<(ColdReview, MultisigShare), &'static str> {
+    if matches!(request, ColdSignRequest::UncheckedTransfer(_)) {
+        return Err(ColdSignError::RecipientMismatch.message());
+    }
+    multisig_sign_cold_request_with_keypair_allow_unchecked(
+        chain,
+        policy,
+        member_master_seed,
+        member_kp,
+        request,
+        contacts,
+    )
+}
+
+/// Explicit opt-in variant of [`multisig_sign_cold_request_with_keypair`] that also allows signing
+/// legacy unchecked `xcrunsigned1_` transfer requests after explicit user confirmation (`16 H-03`).
+pub fn multisig_sign_cold_request_with_keypair_allow_unchecked(
+    chain: &ChainDomain,
+    policy: &MultisigPolicy,
+    member_master_seed: &[u8; 32],
+    member_kp: &mut Keypair,
+    request: &ColdSignRequest,
+    contacts: Option<&LocalHandleBook>,
+) -> Result<(ColdReview, MultisigShare), &'static str> {
+    let unsigned = request
+        .transfer()
+        .ok_or("a claim request is signed by the wallet that received the payments, not by a multisig member")?;
+    let review = request
+        .review(member_master_seed, contacts)
+        .map_err(ColdSignError::message)?;
+    let share = multisig_sign_cold_transfer_with_keypair(chain, policy, member_kp, unsigned)?;
+    Ok((review, share))
 }
 
 /// Checks a cold request the way a single-key cold wallet does ([`ColdSignRequest::review`]:
@@ -116,10 +173,15 @@ pub fn multisig_sign_cold_request(
     request: &ColdSignRequest,
     contacts: Option<&LocalHandleBook>,
 ) -> Result<(ColdReview, MultisigShare), &'static str> {
-    if matches!(request, ColdSignRequest::UncheckedTransfer(_)) {
-        return Err(ColdSignError::RecipientMismatch.message());
-    }
-    multisig_sign_cold_request_allow_unchecked(chain, policy, member_master_seed, request, contacts)
+    let mut kp = crate::wallet_keys::account_keypair(member_master_seed);
+    multisig_sign_cold_request_with_keypair(
+        chain,
+        policy,
+        member_master_seed,
+        &mut kp,
+        request,
+        contacts,
+    )
 }
 
 /// Explicit opt-in variant of [`multisig_sign_cold_request`] that also allows signing legacy
@@ -131,14 +193,15 @@ pub fn multisig_sign_cold_request_allow_unchecked(
     request: &ColdSignRequest,
     contacts: Option<&LocalHandleBook>,
 ) -> Result<(ColdReview, MultisigShare), &'static str> {
-    let unsigned = request
-        .transfer()
-        .ok_or("a claim request is signed by the wallet that received the payments, not by a multisig member")?;
-    let review = request
-        .review(member_master_seed, contacts)
-        .map_err(ColdSignError::message)?;
-    let share = multisig_sign_cold_transfer(chain, policy, member_master_seed, unsigned)?;
-    Ok((review, share))
+    let mut kp = crate::wallet_keys::account_keypair(member_master_seed);
+    multisig_sign_cold_request_with_keypair_allow_unchecked(
+        chain,
+        policy,
+        member_master_seed,
+        &mut kp,
+        request,
+        contacts,
+    )
 }
 
 /// Combines at least `threshold` members' shares into the `xcrsigned2_` reply for `unsigned`.
@@ -433,6 +496,67 @@ mod tests {
                 &[opt_in_share, share_b],
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn hi31_multisig_sign_with_rotated_slh_dsa_256s_member_keypair() {
+        let seed_a = [0xE1; 32];
+        let seed_b = [0xE2; 32];
+        let mut kp_a = crate::wallet_keys::slh_dsa_256s_account_keypair(&seed_a);
+        let kp_b = account_keypair(&seed_b);
+        let policy = MultisigPolicy::new(2, vec![kp_a.public_key(), kp_b.public_key()]).unwrap();
+        let account = policy.account_public_key();
+        let recipient = crate::wallet_keys::stealth_keypair(&[0xE9; 32]).meta_address();
+        let (req, _) = crate::cold_sign::ColdTransferRequest::prepare(
+            account.to_address(),
+            0,
+            recipient,
+            Amount::from_chips(500).unwrap(),
+            Amount::from_bits(800),
+            "multisig-slh",
+            [0x33; 32],
+        )
+        .unwrap();
+        let cold_req = ColdSignRequest::Transfer(Box::new(req.clone()));
+
+        // Seed-only helper fails because seed_a's default Hybrid65 key is not in `policy`.
+        assert!(
+            multisig_sign_cold_request(&crate::TEST_CHAIN, &policy, &seed_a, &cold_req, None)
+                .is_err()
+        );
+
+        // Active rotated SLH-DSA-256s keypair signs the share cleanly.
+        let (review, share_a) = multisig_sign_cold_request_with_keypair(
+            &crate::TEST_CHAIN,
+            &policy,
+            &seed_a,
+            &mut kp_a,
+            &cold_req,
+            None,
+        )
+        .expect("rotated SLH-DSA-256s member must sign multisig cold request");
+        assert!(review.recipient_checked());
+        let share_a_back = MultisigShare::from_uri(&share_a.to_uri()).unwrap();
+        let (_, share_b) =
+            multisig_sign_cold_request(&crate::TEST_CHAIN, &policy, &seed_b, &cold_req, None)
+                .unwrap();
+
+        let signed = multisig_combine_cold_transfer(
+            &crate::TEST_CHAIN,
+            &policy,
+            &req.transfer,
+            &[share_a_back, share_b],
+        )
+        .expect("combining rotated SLH-DSA-256s + Hybrid65 shares must succeed");
+        let tx = req
+            .transfer
+            .attach_verified_signature(&crate::TEST_CHAIN, &signed, &account)
+            .expect("combined multisig tx with SLH-DSA-256s member must verify");
+        let sig = Signature::from_bytes(&tx.signature_bytes).unwrap();
+        assert_eq!(
+            xcr_crypto::verify_account_spend(&account, tx.id.as_bytes(), &sig, None),
+            Ok(None)
         );
     }
 }

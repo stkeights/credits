@@ -62,7 +62,7 @@ pub struct PresignedTransfer {
 }
 
 impl PresignedTransfer {
-    pub const PREFIX: &'static str = "xcrpresigned1_";
+    pub const PREFIX: &'static str = xcr_crypto::PRESIGNED_TX_V1_PREFIX;
 
     pub fn signing_digest(&self, chain: &ChainDomain) -> Hash32 {
         parallel_lane_pay_digest(
@@ -103,6 +103,23 @@ impl PresignedTransfer {
         })
     }
 
+    /// Signs offline on an air-gapped device with an explicit canonical `account` and active
+    /// keypair `kp` (supporting rotated `SLH-DSA-256s` `0x07`, `HybridMlDsa87`, `SlhDsa`, and
+    /// Genesis `Hybrid65` accounts; zero network access).
+    pub fn sign_offline_with_keypair(
+        &self,
+        chain: &ChainDomain,
+        account: Address,
+        kp: &mut xcr_crypto::Keypair,
+    ) -> Result<(PublicKey, Vec<u8>), &'static str> {
+        if account != self.sender {
+            return Err("offline wallet account does not match PresignedTransfer sender");
+        }
+        let signature_bytes =
+            crate::wallet_keys::sign_self_contained(kp, self.signing_digest(chain).as_bytes());
+        Ok((kp.public_key(), signature_bytes))
+    }
+
     /// Signs offline on an air-gapped device with zero network access, returning `(pubkey_hex66, sig_hex130)`.
     pub fn sign_offline(
         &self,
@@ -110,12 +127,8 @@ impl PresignedTransfer {
         master_seed: &[u8; 32],
     ) -> Result<(PublicKey, Vec<u8>), &'static str> {
         let mut kp = crate::wallet_keys::account_keypair(master_seed);
-        if kp.address() != self.sender {
-            return Err("offline wallet seed does not match PresignedTransfer sender");
-        }
-        let signature_bytes =
-            crate::wallet_keys::sign_self_contained(&mut kp, self.signing_digest(chain).as_bytes());
-        Ok((kp.public_key(), signature_bytes))
+        let addr = kp.address();
+        self.sign_offline_with_keypair(chain, addr, &mut kp)
     }
 
     /// The signed transfer as one piece of text to carry back to an online device:
@@ -141,10 +154,14 @@ pub struct SignedPresignedTransfer {
 }
 
 impl SignedPresignedTransfer {
-    /// Reads `xcrpresigned1_<transfer>:<pubkey66>:<signature>` (whitespace instead of the first
-    /// colon is accepted too, for a transfer and the CLI's `<pubkey66>:<signature>` pasted
-    /// together). `None` if it's malformed or the signature doesn't match the sender.
-    pub fn parse(chain: &ChainDomain, code: &str) -> Option<Self> {
+    /// Reads `xcrpresigned1_<transfer>:<pubkey66>:<signature>` and verifies it against ledger
+    /// `keys` (supporting rotated `SLH-DSA-256s` / `HybridMlDsa87` accounts via
+    /// [`xcr_contracts::lanes::verify_lane_sig_in`]).
+    pub fn parse_in(
+        keys: &dyn xcr_contracts::key_rotation::AccountKeys,
+        chain: &ChainDomain,
+        code: &str,
+    ) -> Option<Self> {
         let t = code.trim();
         let (uri, rest) = t
             .split_once(':')
@@ -158,10 +175,11 @@ impl SignedPresignedTransfer {
             merkle_root: Hash32::from_bytes(pk[1..].try_into().ok()?),
         };
         let sig = crate::hex::hex_decode(sig_hex.trim())?;
-        if sig.is_empty() || sig.len() > xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES {
+        if sig.is_empty() || sig.len() > xcr_crypto::MAX_AGILE_SIG_BYTES {
             return None;
         }
-        let ok = crate::lanes::verify_lane_sig(
+        let ok = crate::lanes::verify_lane_sig_in(
+            keys,
             &pubkey,
             &transfer.sender,
             &transfer.signing_digest(chain),
@@ -172,6 +190,13 @@ impl SignedPresignedTransfer {
             pubkey,
             sig,
         })
+    }
+
+    /// Reads `xcrpresigned1_<transfer>:<pubkey66>:<signature>` (whitespace instead of the first
+    /// colon is accepted too, for a transfer and the CLI's `<pubkey66>:<signature>` pasted
+    /// together). `None` if it's malformed or the signature doesn't match the sender.
+    pub fn parse(chain: &ChainDomain, code: &str) -> Option<Self> {
+        Self::parse_in(&xcr_contracts::key_rotation::NotRotated, chain, code)
     }
 }
 
@@ -194,7 +219,7 @@ pub struct PresignedTransferV2 {
 }
 
 impl PresignedTransferV2 {
-    pub const PREFIX: &'static str = "xcrpresigned2_";
+    pub const PREFIX: &'static str = xcr_crypto::PRESIGNED_TX_V2_PREFIX;
     /// Bytes of the encoded transfer.
     pub const RAW_LEN: usize = 116;
 
@@ -245,6 +270,32 @@ impl PresignedTransferV2 {
         })
     }
 
+    /// Signs offline with an explicit canonical `account` and active keypair `kp` (supporting
+    /// rotated `SLH-DSA-256s` accounts), refusing lanes outside `1..=10000`, zero amounts, and
+    /// `u64::MAX` sequence numbers.
+    pub fn sign_offline_with_keypair(
+        &self,
+        chain: &ChainDomain,
+        account: Address,
+        kp: &mut xcr_crypto::Keypair,
+    ) -> Result<(PublicKey, Vec<u8>), &'static str> {
+        if account != self.sender {
+            return Err("offline wallet account does not match PresignedTransfer sender");
+        }
+        if self.lane_id == 0 || self.lane_id > crate::lanes::MAX_LANE_ID {
+            return Err("lane_id must be 1..=10000");
+        }
+        if self.amount.is_zero() {
+            return Err("amount must be > 0");
+        }
+        if self.lane_seq == u64::MAX {
+            return Err("lane sequence exhausted");
+        }
+        let sig =
+            crate::wallet_keys::sign_self_contained(kp, self.signing_digest(chain).as_bytes());
+        Ok((kp.public_key(), sig))
+    }
+
     /// Signs offline: `(pubkey, signature)`. Refuses a seed that is not the sender's, a lane
     /// outside `1..=10000`, a zero amount and the last sequence number.
     pub fn sign_offline(
@@ -289,9 +340,14 @@ pub struct SignedPresignedTransferV2 {
 }
 
 impl SignedPresignedTransferV2 {
-    /// Reads `xcrpresigned2_<transfer>:<pubkey66>:<signature>`. `None` if it's malformed, is a
-    /// `xcrpresigned1_` code, or the signature doesn't match the sender and every field.
-    pub fn parse(chain: &ChainDomain, code: &str) -> Option<Self> {
+    /// Reads `xcrpresigned2_<transfer>:<pubkey66>:<signature>` and verifies it against ledger
+    /// `keys` (supporting rotated `SLH-DSA-256s` accounts via
+    /// [`xcr_contracts::lanes::verify_lane_sig_in`]).
+    pub fn parse_in(
+        keys: &dyn xcr_contracts::key_rotation::AccountKeys,
+        chain: &ChainDomain,
+        code: &str,
+    ) -> Option<Self> {
         let (uri, rest) = code.trim().split_once(':')?;
         let transfer = PresignedTransferV2::from_uri(uri)?;
         let (pk_hex, sig_hex) = rest.trim().split_once(':')?;
@@ -301,10 +357,11 @@ impl SignedPresignedTransferV2 {
             merkle_root: Hash32::from_bytes(pk[1..].try_into().ok()?),
         };
         let sig = crate::hex::hex_decode(sig_hex.trim())?;
-        if sig.is_empty() || sig.len() > xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES {
+        if sig.is_empty() || sig.len() > xcr_crypto::MAX_AGILE_SIG_BYTES {
             return None;
         }
-        let ok = crate::lanes::verify_lane_sig(
+        let ok = crate::lanes::verify_lane_sig_in(
+            keys,
             &pubkey,
             &transfer.sender,
             &transfer.signing_digest(chain),
@@ -315,6 +372,12 @@ impl SignedPresignedTransferV2 {
             pubkey,
             sig,
         })
+    }
+
+    /// Reads `xcrpresigned2_<transfer>:<pubkey66>:<signature>`. `None` if it's malformed, is a
+    /// `xcrpresigned1_` code, or the signature doesn't match the sender and every field.
+    pub fn parse(chain: &ChainDomain, code: &str) -> Option<Self> {
+        Self::parse_in(&xcr_contracts::key_rotation::NotRotated, chain, code)
     }
 
     /// The text [`Self::parse`] reads.
@@ -482,5 +545,70 @@ mod tests {
         // The time is checked against the seal's time.
         assert!(t.check_not_before(1_899_999_999).is_err());
         assert!(t.check_not_before(1_900_000_000).is_ok());
+    }
+
+    #[test]
+    fn presigned_v1_and_v2_accept_slh_dsa_256s_and_reject_oversized_sig() {
+        let mut slh_kp = crate::wallet_keys::slh_dsa_256s_account_keypair(&[0x41; 32]);
+        let slh_pk = slh_kp.public_key();
+        let sender = slh_kp.address();
+
+        let v1 = PresignedTransfer {
+            sender,
+            recipient: Address::from_bytes([0x88; 32]),
+            lane_id: 777,
+            lane_seq: 0,
+            amount: Amount::from_credits(12).unwrap(),
+            fee: Amount::from_bits(500),
+        };
+        let sig1 = crate::wallet_keys::sign_self_contained(
+            &mut slh_kp,
+            v1.signing_digest(&crate::TEST_CHAIN).as_bytes(),
+        );
+        assert_eq!(sig1.len(), xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES);
+        let parsed1 =
+            SignedPresignedTransfer::parse(&crate::TEST_CHAIN, &v1.signed_code(&slh_pk, &sig1))
+                .expect("SLH-DSA-256s SignedPresignedTransfer must parse and verify");
+        assert_eq!(parsed1.transfer, v1);
+        assert_eq!(parsed1.pubkey, slh_pk);
+        assert_eq!(parsed1.sig, sig1);
+
+        let v2 = PresignedTransferV2 {
+            sender,
+            recipient: Address::from_bytes([0x88; 32]),
+            lane_id: 778,
+            lane_seq: 1,
+            amount: Amount::from_credits(15).unwrap(),
+            fee: Amount::from_bits(500),
+            not_before_unix: 1_900_000_000,
+        };
+        let sig2 = crate::wallet_keys::sign_self_contained(
+            &mut slh_kp,
+            v2.signing_digest(&crate::TEST_CHAIN).as_bytes(),
+        );
+        assert_eq!(sig2.len(), xcr_crypto::SLH_DSA_256S_WIRE_SIG_BYTES);
+        let parsed2 =
+            SignedPresignedTransferV2::parse(&crate::TEST_CHAIN, &v2.signed_code(&slh_pk, &sig2))
+                .expect("SLH-DSA-256s SignedPresignedTransferV2 must parse and verify");
+        assert_eq!(parsed2.transfer, v2);
+        assert_eq!(parsed2.pubkey, slh_pk);
+        assert_eq!(parsed2.sig, sig2);
+
+        // Signatures larger than MAX_AGILE_SIG_BYTES are rejected by both V1 and V2 parsers.
+        let oversized = vec![0xaa; xcr_crypto::MAX_AGILE_SIG_BYTES + 1];
+        assert!(
+            SignedPresignedTransfer::parse(
+                &crate::TEST_CHAIN,
+                &v1.signed_code(&slh_pk, &oversized)
+            )
+            .is_none()
+        );
+        assert!(
+            SignedPresignedTransferV2::parse(
+                &crate::TEST_CHAIN,
+                &v2.signed_code(&slh_pk, &oversized)
+            )
+            .is_none()
+        );
     }
 }

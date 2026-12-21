@@ -40,7 +40,7 @@
 //!   [`SecretInputBuf`]) with redacted `Debug` output and unbuffered secret line reading.
 //! - [`passphrase`]: a wallet passphrase wiped from memory on drop.
 //! - [`seed_version`]: making a master seed, and telling a current one from a guessable old one.
-//! - [`network_seed`]: the seed used on one network, derived from the master seed.
+//! - [`mod@network_seed`]: the seed used on one network, derived from the master seed.
 //! - [`admin_cookie`]: the token that lets the local operator control a running node.
 //! - [`key_file`]: the versioned headers of key files, and how older ones are migrated and newer
 //!   ones refused.

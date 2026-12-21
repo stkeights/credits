@@ -151,7 +151,7 @@ pub struct FamilySpend {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountView {
     pub session_id: Hash32,
-    /// The child's name (parent side) or "From <parent>" (child side).
+    /// The child's name (parent side) or `"From <parent>"` (child side).
     pub name: String,
     /// The child's own address (parent side) or the parent's (child side).
     pub other: Address,

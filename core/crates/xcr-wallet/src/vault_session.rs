@@ -53,7 +53,9 @@ use xcr_crypto::custody_codecs::sidecars::{
     encode_stealth_pending_seqs,
 };
 use xcr_crypto::{Keypair, PublicKey, SignatureScheme};
-use xcr_p2p::NodeRpcRequest;
+use xcr_p2p::{
+    ContractWaitPolicy, FnRpcObserver, NodeRpcRequest, NodeRpcResponse, RpcEvent, RpcTransport,
+};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32, MIN_BASE_FEE_BITS, TransactionKind};
 use xcr_sdk::{
     RotatedAccountBinding, SlotRole, open_untrusted_keystore_v6, open_untrusted_wallet_bytes,
@@ -62,7 +64,7 @@ use xcr_secrets::owner_only::{read_owner_only_file, write_owner_only_file};
 use xcr_secrets::{ZeroizingBytes, ZeroizingSeed};
 
 use crate::duress_pin::keystore_io_err;
-use crate::node_rpc::{FeeMarketSnapshot, cli_get_fee_market};
+use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, FeeMarketSnapshot, cli_get_fee_market};
 use crate::shielded_pool_engine::ShieldedPoolEngine;
 use crate::stealth_sync_engine::StealthSyncEngine;
 use crate::wallet_file::{
@@ -179,6 +181,12 @@ pub enum SidecarKind {
     FreeSlots,
     /// Scoped companion pairing grant (`<wallet>.paired_grant`).
     PairedGrant,
+    /// Cached local wallet balance snapshot (`<wallet>.balance`).
+    Balance,
+    /// Encrypted offline payments & allowances book (`offline-<tag>-<network>.dat` / `.seg.*`).
+    OfflineBook,
+    /// Local P2P 2-of-3 fiat escrow ledger (`p2p_fiat_escrows.txt`).
+    FiatEscrowBook,
     /// Segmented cash-links book (`<wallet>.cashlinks` / `.seg.*`).
     CashLinks,
     /// Merchant travel-rule profile (`travel-rule-<tag>.xcr`).
@@ -226,6 +234,9 @@ impl SidecarKind {
         Self::SosGuard,
         Self::FreeSlots,
         Self::PairedGrant,
+        Self::Balance,
+        Self::OfflineBook,
+        Self::FiatEscrowBook,
         Self::CashLinks,
         Self::TravelRule,
         Self::Receipts,
@@ -263,6 +274,9 @@ impl SidecarKind {
             Self::SosGuard => "sosguard",
             Self::FreeSlots => "freeslots",
             Self::PairedGrant => "paired_grant",
+            Self::Balance => "balance",
+            Self::OfflineBook => "offline",
+            Self::FiatEscrowBook => "p2p_fiat_escrows.txt",
             Self::CashLinks => "cashlinks",
             Self::TravelRule => "travel-rule",
             Self::Receipts => "receipts",
@@ -290,8 +304,25 @@ impl SidecarKind {
                 | Self::HandlePins
                 | Self::DeedsJournal
                 | Self::CancellableJournal
+                | Self::OfflineBook
                 | Self::CashLinks
                 | Self::Receipts
+        )
+    }
+
+    /// Returns `true` if this sidecar is a directory-shared (un-namespaced or tag-keyed) resource
+    /// in `wallet_dir` rather than strictly scoped to `<wallet>`'s filename stem (`RB2-H3`).
+    pub const fn is_directory_shared(self) -> bool {
+        matches!(
+            self,
+            Self::OfflineBook
+                | Self::FiatEscrowBook
+                | Self::TravelRule
+                | Self::Receipts
+                | Self::GuardianDir
+                | Self::VaultLedger
+                | Self::SwapSecrets
+                | Self::PeerBook
         )
     }
 
@@ -302,6 +333,9 @@ impl SidecarKind {
             .filter(|d| !d.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         match self {
+            // `HI-32`: Matches `private_default::pool_target_path` (`<wallet>.pooltarget`
+            // appended directly to `wallet_path`, e.g., `credit.wallet.pooltarget`).
+            Self::PoolTarget => crate::private_default::pool_target_path(wallet_path),
             // `RB2-M01`: Matches `node_rpc::root_pin_path` (`<wallet>.rootpin` across ALL networks).
             Self::RootPin => {
                 let mut name = wallet_path.as_os_str().to_owned();
@@ -310,6 +344,8 @@ impl SidecarKind {
             }
             // `RB2-M01`: Explicit `network` (never process-global `cli_network()`) and `.sos`.
             Self::SosKit => sidecar_path_for_network(wallet_path, network, "sos"),
+            Self::OfflineBook => dir.join(format!("offline-{}.dat", network_file_name(network))),
+            Self::FiatEscrowBook => dir.join("p2p_fiat_escrows.txt"),
             Self::TravelRule => dir.join("travel-rule.xcr"),
             Self::Receipts => dir.join(format!("receipts-{}.xcr", network_file_name(network))),
             Self::GuardianDir => dir.join("guardian"),
@@ -328,12 +364,37 @@ impl SidecarKind {
     /// Exhaustively removes this sidecar (including rolling `.seg.*`, `.seg.idx`, `.seg.lock`,
     /// `.lock`, tag-suffixed merchant/journal files, and `.v*.bak` migration companions) for
     /// `wallet_path` on `network`.
+    ///
+    /// When sibling `*.wallet` files exist in `wallet_dir` (`RB2-H3`), NEVER wildcard-deletes
+    /// directory-shared files (`offline-*-*.dat`, `travel-rule-*.xcr`, `receipts-*.xcr`,
+    /// `deeds-*.dat`, `cancellable-*.dat`, `swap-secrets.xcr`, `p2p_fiat_escrows.txt`,
+    /// `vault-ledger.xcr`, `peers-*.txt`, or `guardian/`). Use
+    /// [`Self::remove_at_with_owner_tag`] to also remove address-tagged files belonging strictly
+    /// to this wallet's `<short_hex>` in a shared directory.
     pub fn remove_at(self, wallet_path: &Path, network: NetworkProfile) -> io::Result<usize> {
+        self.remove_at_with_owner_tag(wallet_path, network, None)
+    }
+
+    /// Like [`Self::remove_at`], additionally removing address-tagged directory files
+    /// (`offline-<tag>-<net>.dat*`, `travel-rule-<tag>.xcr*`, `receipts-<net>-<tag>.xcr*`,
+    /// `deeds-<tag>-<net>.dat*`, `cancellable-<tag>-<net>.dat*`) matching `owner_short_hex` even
+    /// when sibling `*.wallet` files share `wallet_dir` (`RB2-H3`).
+    pub fn remove_at_with_owner_tag(
+        self,
+        wallet_path: &Path,
+        network: NetworkProfile,
+        owner_short_hex: Option<&str>,
+    ) -> io::Result<usize> {
         let mut removed = 0usize;
         let wallet_dir = wallet_path
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
+        let siblings = has_sibling_wallets(wallet_path);
+        let owner_tag = owner_short_hex
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_ascii_lowercase);
         let remove_matching_in_dir =
             |dir: &Path, pred: &dyn Fn(&str) -> bool| -> io::Result<usize> {
                 let mut count = 0usize;
@@ -352,6 +413,30 @@ impl SidecarKind {
                 }
                 Ok(count)
             };
+        let remove_file_and_lock_and_segs = |base: &Path| -> io::Result<usize> {
+            let mut count = 0usize;
+            match fs::remove_file(base) {
+                Ok(()) => count += 1,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            let mut lock_os = base.as_os_str().to_owned();
+            lock_os.push(".lock");
+            match fs::remove_file(PathBuf::from(lock_os)) {
+                Ok(()) => count += 1,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            let dir = base
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            if let Some(base_name) = base.file_name().and_then(|n| n.to_str()) {
+                let seg_prefix = format!("{base_name}.seg.");
+                count += remove_matching_in_dir(dir, &|s| s.starts_with(&seg_prefix))?;
+            }
+            Ok(count)
+        };
 
         if self == Self::MigrationBackups {
             let direct = self.path_for(wallet_path, network);
@@ -377,6 +462,16 @@ impl SidecarKind {
         }
 
         if self == Self::TravelRule {
+            if siblings {
+                if let Some(ref tag) = owner_tag {
+                    let exact = format!("travel-rule-{tag}.xcr");
+                    let exact_lock = format!("{exact}.lock");
+                    removed += remove_matching_in_dir(wallet_dir, &|s| {
+                        s.eq_ignore_ascii_case(&exact) || s.eq_ignore_ascii_case(&exact_lock)
+                    })?;
+                }
+                return Ok(removed);
+            }
             removed += remove_matching_in_dir(wallet_dir, &|s| {
                 (s.starts_with("travel-rule-") || s.starts_with("travel-rule.xcr"))
                     && (s.ends_with(".xcr") || s.ends_with(".xcr.lock"))
@@ -386,6 +481,24 @@ impl SidecarKind {
 
         if self == Self::Receipts {
             let net = network_file_name(network);
+            if siblings {
+                if let Some(ref tag) = owner_tag {
+                    let prefix = format!("receipts-{net}-{tag}.xcr");
+                    let practice_prefix = format!("receipts-practice-{tag}.xcr");
+                    removed += remove_matching_in_dir(wallet_dir, &|s| {
+                        let lower = s.to_ascii_lowercase();
+                        let matches_base = |base: &str| {
+                            lower == base
+                                || lower == format!("{base}.lock")
+                                || lower.starts_with(&format!("{base}.seg."))
+                        };
+                        matches_base(&prefix)
+                            || (network == NetworkProfile::LocalDevnet
+                                && matches_base(&practice_prefix))
+                    })?;
+                }
+                return Ok(removed);
+            }
             let primary_prefix = format!("receipts-{net}-");
             let anchor_prefix = format!("receipts-{net}.xcr");
             removed += remove_matching_in_dir(wallet_dir, &|s| {
@@ -397,6 +510,50 @@ impl SidecarKind {
                     && (s.ends_with(".xcr") || s.ends_with(".xcr.lock") || s.contains(".xcr.seg."))
             })?;
             return Ok(removed);
+        }
+
+        if self == Self::OfflineBook {
+            let net = network_file_name(network);
+            if siblings {
+                if let Some(ref tag) = owner_tag {
+                    let base = format!("offline-{tag}-{net}.dat");
+                    let practice_base = format!("offline-{tag}-practice.dat");
+                    removed += remove_matching_in_dir(wallet_dir, &|s| {
+                        let lower = s.to_ascii_lowercase();
+                        let matches_base = |b: &str| {
+                            lower == b
+                                || lower == format!("{b}.lock")
+                                || lower.starts_with(&format!("{b}.seg."))
+                        };
+                        matches_base(&base)
+                            || (network == NetworkProfile::LocalDevnet
+                                && matches_base(&practice_base))
+                    })?;
+                }
+                return Ok(removed);
+            }
+            let net_suffix = format!("-{net}.dat");
+            let practice_suffix = "-practice.dat";
+            removed += remove_matching_in_dir(wallet_dir, &|s| {
+                if !s.starts_with("offline-") {
+                    return false;
+                }
+                let matches_suffix = |suf: &str| {
+                    s.ends_with(suf)
+                        || s.ends_with(&format!("{suf}.lock"))
+                        || s.contains(&format!("{suf}.seg."))
+                };
+                matches_suffix(&net_suffix)
+                    || (network == NetworkProfile::LocalDevnet && matches_suffix(practice_suffix))
+            })?;
+            return Ok(removed);
+        }
+
+        // Un-namespaced directory-shared files (`p2p_fiat_escrows.txt`, `swap-secrets.xcr`,
+        // `vault-ledger.xcr`, `peers-*.txt`, `guardian/`) MUST NOT be deleted when sibling
+        // `*.wallet` files share `wallet_dir` (`RB2-H3`).
+        if siblings && self.is_directory_shared() {
+            return Ok(0);
         }
 
         let target = self.path_for(wallet_path, network);
@@ -425,6 +582,67 @@ impl SidecarKind {
             Err(e) => return Err(e),
         }
 
+        // `HI-32` / `RB2-H3`: Clean stem-appended companions alongside `with_extension` paths:
+        // - `PoolTarget`: legacy `with_extension("pooltarget")` alongside canonical `<wallet>.pooltarget`
+        // - `Balance`: appended `<wallet>.balance` alongside `.balance`
+        // - `HandlePins`: canonical `<wallet>.handlepins*` AND legacy `<wallet>.decoy.handlepins*`
+        // - `PendingHandle`: canonical `<wallet>.pending_handle`
+        if self == Self::PoolTarget {
+            let legacy = sidecar_path_for_network(wallet_path, network, "pooltarget");
+            if legacy != target {
+                match fs::remove_file(&legacy) {
+                    Ok(()) => removed += 1,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                let mut legacy_lock = legacy.as_os_str().to_owned();
+                legacy_lock.push(".lock");
+                match fs::remove_file(PathBuf::from(legacy_lock)) {
+                    Ok(()) => removed += 1,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        } else if self == Self::Balance {
+            let mut appended_os = wallet_path.as_os_str().to_owned();
+            appended_os.push(".balance");
+            let appended = PathBuf::from(appended_os);
+            if appended != target {
+                match fs::remove_file(&appended) {
+                    Ok(()) => removed += 1,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                let mut appended_lock = appended.as_os_str().to_owned();
+                appended_lock.push(".lock");
+                match fs::remove_file(PathBuf::from(appended_lock)) {
+                    Ok(()) => removed += 1,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        } else if self == Self::HandlePins {
+            let canonical_pins = crate::handles::handle_pins_path(wallet_path);
+            if canonical_pins != target {
+                removed += remove_file_and_lock_and_segs(&canonical_pins)?;
+            }
+            let mut legacy_decoy_pins = wallet_path.as_os_str().to_owned();
+            legacy_decoy_pins.push(".decoy.handlepins");
+            removed += remove_file_and_lock_and_segs(&PathBuf::from(legacy_decoy_pins))?;
+        } else if self == Self::PendingHandle {
+            let canonical_pending = crate::handle_onboarding::pending_handle_path(wallet_path);
+            if canonical_pending != target {
+                removed += remove_file_and_lock_and_segs(&canonical_pending)?;
+            }
+        } else if self == Self::AccountBinding {
+            let mut appended_os = wallet_path.as_os_str().to_owned();
+            appended_os.push(".accountbinding");
+            let appended = PathBuf::from(appended_os);
+            if appended != target {
+                removed += remove_file_and_lock_and_segs(&appended)?;
+            }
+        }
+
         // Remove rolling segmented store companions (`<target>.seg.*`, `.seg.idx`, `.seg.lock`).
         if self.is_segmented() {
             let dir = target
@@ -436,7 +654,8 @@ impl SidecarKind {
                 removed += remove_matching_in_dir(dir, &|s| s.starts_with(&seg_prefix))?;
             }
             // Also clean app-tagged segmented deeds/cancellable journals (`deeds-<tag>-<net>.dat*`,
-            // `cancellable-<tag>-<net>.dat*`).
+            // `cancellable-<tag>-<net>.dat*`), strictly scoped to `owner_tag` when sibling wallets
+            // exist (`RB2-H3`).
             if matches!(self, Self::DeedsJournal | Self::CancellableJournal) {
                 let net = network_file_name(network);
                 let stem_prefix = if self == Self::DeedsJournal {
@@ -444,24 +663,144 @@ impl SidecarKind {
                 } else {
                     "cancellable-"
                 };
-                let net_suffix = format!("-{net}.dat");
-                let practice_suffix = "-practice.dat";
-                removed += remove_matching_in_dir(wallet_dir, &|s| {
-                    if !s.starts_with(stem_prefix) {
-                        return false;
+                if siblings {
+                    if let Some(ref tag) = owner_tag {
+                        let base = format!("{stem_prefix}{tag}-{net}.dat");
+                        let practice_base = format!("{stem_prefix}{tag}-practice.dat");
+                        removed += remove_matching_in_dir(wallet_dir, &|s| {
+                            let lower = s.to_ascii_lowercase();
+                            let matches_base = |b: &str| {
+                                lower == b
+                                    || lower == format!("{b}.lock")
+                                    || lower.starts_with(&format!("{b}.seg."))
+                            };
+                            matches_base(&base)
+                                || (network == NetworkProfile::LocalDevnet
+                                    && matches_base(&practice_base))
+                        })?;
                     }
-                    let matches_suffix = |suf: &str| {
-                        s.ends_with(suf)
-                            || s.ends_with(&format!("{suf}.lock"))
-                            || s.contains(&format!("{suf}.seg."))
-                    };
-                    matches_suffix(&net_suffix)
-                        || (network == NetworkProfile::LocalDevnet
-                            && matches_suffix(practice_suffix))
-                })?;
+                } else {
+                    let net_suffix = format!("-{net}.dat");
+                    let practice_suffix = "-practice.dat";
+                    removed += remove_matching_in_dir(wallet_dir, &|s| {
+                        if !s.starts_with(stem_prefix) {
+                            return false;
+                        }
+                        let matches_suffix = |suf: &str| {
+                            s.ends_with(suf)
+                                || s.ends_with(&format!("{suf}.lock"))
+                                || s.contains(&format!("{suf}.seg."))
+                        };
+                        matches_suffix(&net_suffix)
+                            || (network == NetworkProfile::LocalDevnet
+                                && matches_suffix(practice_suffix))
+                    })?;
+                }
             }
         }
         Ok(removed)
+    }
+}
+
+/// Returns `true` if `wallet_path`'s parent directory contains any OTHER `*.wallet` file besides
+/// `wallet_path` itself (`RB2-H3`), preventing directory-shared un-namespaced sidecars from being
+/// wildcard-deleted across sibling wallets.
+pub(crate) fn has_sibling_wallets(wallet_path: &Path) -> bool {
+    let dir = wallet_path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let self_name = wallet_path.file_name().and_then(|n| n.to_str());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        let is_wallet = Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wallet"));
+        if !is_wallet {
+            continue;
+        }
+        let is_self = self_name.is_some_and(|me| {
+            #[cfg(windows)]
+            {
+                name.eq_ignore_ascii_case(me)
+            }
+            #[cfg(not(windows))]
+            {
+                name == me
+            }
+        });
+        if !is_self {
+            return true;
+        }
+    }
+    false
+}
+
+/// Distinct typed wrapper around a wallet's **Genesis ownership keypair**
+/// (`HybridSchnorr25519MlDsa65`, derived from `xcr_sdk::account_keypair(net_seed)`).
+///
+/// Separate from [`ActiveAccount`] by construction (`DM-B1`) so callers NEVER accidentally confuse
+/// genesis ownership identity (e.g. initial account address derivation, recovery checks, or
+/// pre-rotation proofs) with the wallet's currently active rotated signing keypair (such as
+/// `SLH-DSA-256s` `0x07` or `HybridMlDsa87` bound in `.accountbinding`).
+pub struct GenesisOwnerKeypair(pub Keypair);
+
+impl std::fmt::Debug for GenesisOwnerKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GenesisOwnerKeypair")
+            .field("address", &self.0.address())
+            .field("scheme", &self.0.public_key().scheme)
+            .finish()
+    }
+}
+
+impl GenesisOwnerKeypair {
+    /// Derives the unrotated Genesis `HybridSchnorr25519MlDsa65` ownership keypair from a
+    /// network-scoped 32-byte `net_seed`.
+    pub fn derive_from_network_seed(net_seed: &[u8; 32]) -> Self {
+        Self(xcr_sdk::account_keypair(net_seed))
+    }
+
+    /// Wraps an explicit genesis ownership [`Keypair`].
+    pub fn from_keypair(keypair: Keypair) -> Self {
+        Self(keypair)
+    }
+
+    #[inline]
+    pub fn address(&self) -> Address {
+        self.0.address()
+    }
+
+    #[inline]
+    pub fn public_key(&self) -> PublicKey {
+        self.0.public_key()
+    }
+
+    #[inline]
+    pub fn as_keypair(&self) -> &Keypair {
+        &self.0
+    }
+
+    #[inline]
+    pub fn as_keypair_mut(&mut self) -> &mut Keypair {
+        &mut self.0
+    }
+
+    #[inline]
+    pub fn into_keypair(self) -> Keypair {
+        self.0
+    }
+
+    /// Signs `message` with the genesis ownership keypair as a self-contained agile envelope.
+    pub fn sign_self_contained(&mut self, message: &[u8]) -> Vec<u8> {
+        xcr_sdk::sign_self_contained(&mut self.0, message)
     }
 }
 
@@ -588,6 +927,13 @@ impl WalletVault {
         let net_seed =
             xcr_sdk::wallet_keys::network_seed_zeroizing(opened.seed.as_bytes(), self.network);
         let scope = SidecarScope::for_role(self.wallet.path(), net_seed.as_bytes(), opened.role);
+        if !opened.role.is_decoy() {
+            crate::key_change::register_active_account_wallet_for_network(
+                net_seed.as_bytes(),
+                self.wallet.path().to_path_buf(),
+                self.network,
+            );
+        }
         let binding_path = scope.resolve_path(
             self.wallet.path(),
             self.network,
@@ -658,6 +1004,13 @@ impl WalletVault {
         let raw = ZeroizingBytes::new(crate::duress_pin::read_wallet_file(path)?);
         let mut session = Self::open_untrusted_bytes(raw.as_slice(), passphrase, network)?;
         let scope = SidecarScope::for_role(path, session.net_seed.as_bytes(), session.role);
+        if !session.role.is_decoy() {
+            crate::key_change::register_active_account_wallet_for_network(
+                session.net_seed.as_bytes(),
+                path.to_path_buf(),
+                network,
+            );
+        }
         let binding_path = scope.resolve_path(path, network, SidecarKind::AccountBinding);
         session.binding = load_account_binding_at(&binding_path);
         session.wallet_path = Some(path.to_path_buf());
@@ -667,12 +1020,51 @@ impl WalletVault {
 
     /// Exhaustively removes EVERY wallet sidecar listed in [`SidecarKind::ALL`] (plus all rolling
     /// `.seg.*` / `.seg.idx` / `.seg.lock` / `.lock` / `.v*.bak` companions) for `self.network`.
+    /// When sibling `*.wallet` files share the directory (`RB2-H3`), preserves directory-shared
+    /// files while wiping all per-wallet stem-scoped sidecars (plus address-tagged files matching
+    /// `owner_short_hex` when provided via [`Self::wipe_all_sidecars_for_owner`]).
     ///
     /// Returns the total number of removed sidecar files and directories.
     pub fn wipe_all_sidecars(&self) -> io::Result<usize> {
         let mut total = 0usize;
         for &kind in SidecarKind::ALL {
             total += kind.remove_at(self.wallet.path(), self.network)?;
+        }
+        Ok(total)
+    }
+
+    /// Like [`Self::wipe_all_sidecars`], also removing address-tagged files
+    /// (`offline-<owner_short_hex>-*.dat*`, `deeds-<owner_short_hex>-*.dat*`,
+    /// `cancellable-<owner_short_hex>-*.dat*`, `travel-rule-<owner_short_hex>.xcr*`,
+    /// `receipts-*-<owner_short_hex>.xcr*`) belonging strictly to `owner_short_hex` even in a
+    /// shared multi-wallet directory (`RB2-H3`).
+    pub fn wipe_all_sidecars_for_owner(&self, owner_short_hex: &str) -> io::Result<usize> {
+        let mut total = 0usize;
+        for &kind in SidecarKind::ALL {
+            total += kind.remove_at_with_owner_tag(
+                self.wallet.path(),
+                self.network,
+                Some(owner_short_hex),
+            )?;
+        }
+        Ok(total)
+    }
+
+    /// Exhaustively removes EVERY wallet sidecar listed in [`SidecarKind::ALL`] across ALL
+    /// [`NetworkProfile`]s (`Mainnet`, `TestnetBeta`, `LocalDevnet`) beside `wallet_path` (`HI-32`).
+    ///
+    /// Must be invoked BEFORE saving a recovered or newly paired master seed into `wallet_path` so
+    /// no stale `.accountbinding`, `.pooltarget`, `.stealthcursor`, `.paired_grant`, `.balance`,
+    /// `offline-*.dat`, or `p2p_fiat_escrows.txt` from a previous wallet can poison the restored
+    /// session.
+    pub fn wipe_all_sidecars_at(wallet_path: &Path) -> io::Result<usize> {
+        let mut total = 0usize;
+        for network in [
+            NetworkProfile::Mainnet,
+            NetworkProfile::TestnetBeta,
+            NetworkProfile::LocalDevnet,
+        ] {
+            total += Self::from_path(wallet_path, network).wipe_all_sidecars()?;
         }
         Ok(total)
     }
@@ -979,10 +1371,274 @@ impl WalletSession {
         ShieldedPoolEngine::from_session(self)
     }
 
+    /// Returns the distinct unrotated [`GenesisOwnerKeypair`] for this session's network seed
+    /// (`DM-B1`), separate from [`Self::active_account`] which honors rotated `.accountbinding`.
+    pub fn genesis_owner_keypair(&self) -> GenesisOwnerKeypair {
+        GenesisOwnerKeypair::derive_from_network_seed(self.net_seed.as_bytes())
+    }
+
+    /// Converts this session into a cohesive [`WalletContext`] paired with `transport` (`DM-B1`).
+    pub fn to_context(&self, transport: RpcTransport) -> WalletContext {
+        WalletContext::from_session(self, transport)
+    }
+
+    /// Consumes this session into a cohesive [`WalletContext`] paired with `transport` (`DM-B1`).
+    pub fn into_context(self, transport: RpcTransport) -> WalletContext {
+        WalletContext::from_session(&self, transport)
+    }
+
     /// Returns a [`StealthSyncEngine`] borrowing this session for per-session stealth scanning,
     /// claiming, and durable outbound announcement replay with zero global mutable state.
     pub fn stealth_engine(&mut self) -> StealthSyncEngine<'_> {
         StealthSyncEngine::new(self)
+    }
+}
+
+/// Cohesive Deep Module (`DM-B1`) bundling an explicit [`NetworkProfile`], authenticated rotated
+/// [`ActiveAccount`], [`SlotRole`], type-enforced [`SidecarScope`], and persistent
+/// [`RpcTransport`].
+///
+/// Enables `xcr-cli`, `xcr-console`, and internal `xcr-wallet` engines to execute network, custody,
+/// signing, and sidecar operations cleanly WITHOUT mutating process-global `CLI_NETWORK` or mixing
+/// primary and duress decoy sidecars.
+pub struct WalletContext {
+    /// Explicit target network (`Mainnet`, `TestnetBeta`, `LocalDevnet`) — never process-global.
+    pub network: NetworkProfile,
+    /// Active signing identity honoring any scoped `XCRABND1` `.accountbinding` rotation.
+    pub active_account: ActiveAccount,
+    /// Opened keystore slot role (`Alone`, `Guarded`, or `Decoy`).
+    pub role: SlotRole,
+    /// Type-enforced sidecar isolation scope (`Primary` vs isolated `Decoy` scratch dir).
+    pub sidecars: SidecarScope,
+    /// Persistent multi-endpoint UDP RPC transport with configurable wait policy & failover.
+    pub transport: RpcTransport,
+    wallet_path: Option<PathBuf>,
+    net_seed: ZeroizingSeed,
+}
+
+impl std::fmt::Debug for WalletContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WalletContext")
+            .field("network", &self.network)
+            .field("active_account", &self.active_account)
+            .field("role", &self.role)
+            .field("sidecars", &self.sidecars)
+            .field("wallet_path", &self.wallet_path)
+            .field("endpoints", &self.transport.endpoints())
+            .finish_non_exhaustive()
+    }
+}
+
+impl WalletContext {
+    /// Constructs a [`WalletContext`] from an already-unlocked [`WalletSession`] and `transport`.
+    pub fn from_session(session: &WalletSession, transport: RpcTransport) -> Self {
+        Self {
+            network: session.network(),
+            active_account: session.active_account(),
+            role: session.role(),
+            sidecars: session.scope().clone(),
+            transport,
+            wallet_path: session.wallet_path().map(Path::to_path_buf),
+            net_seed: ZeroizingSeed::new(*session.network_seed()),
+        }
+    }
+
+    /// Convenience constructor binding `session` to a single RPC `node_addr` with standard
+    /// [`ContractWaitPolicy::full_confirm`] patience.
+    pub fn from_session_endpoint(session: &WalletSession, node_addr: SocketAddr) -> Self {
+        Self::from_session(
+            session,
+            RpcTransport::single(
+                node_addr,
+                ContractWaitPolicy::full_confirm(DEFAULT_RPC_TIMEOUT),
+            ),
+        )
+    }
+
+    /// Unlocks `wallet` on explicit `network` (zero reliance on `CLI_NETWORK`), enforces
+    /// [`SidecarScope::for_role`], loads any scoped rotated `.accountbinding`, and attaches
+    /// `transport`.
+    pub fn unlock(
+        wallet: &WalletFile,
+        network: NetworkProfile,
+        transport: RpcTransport,
+    ) -> io::Result<Self> {
+        let session = WalletVault::new(wallet.clone(), network).unlock()?;
+        Ok(Self::from_session(&session, transport))
+    }
+
+    /// Convenience wrapper around [`Self::unlock`] for a single RPC `node_addr`.
+    pub fn unlock_endpoint(
+        wallet: &WalletFile,
+        network: NetworkProfile,
+        node_addr: SocketAddr,
+    ) -> io::Result<Self> {
+        Self::unlock(
+            wallet,
+            network,
+            RpcTransport::single(
+                node_addr,
+                ContractWaitPolicy::full_confirm(DEFAULT_RPC_TIMEOUT),
+            ),
+        )
+    }
+
+    /// Constructs an in-memory primary [`WalletContext`] from a 32-byte `master_seed` on explicit
+    /// `network` and `transport`.
+    pub fn from_master_seed(
+        master_seed: [u8; 32],
+        network: NetworkProfile,
+        transport: RpcTransport,
+    ) -> Self {
+        let session = WalletSession::from_master_seed(master_seed, network);
+        Self::from_session(&session, transport)
+    }
+
+    /// Constructs a [`WalletContext`] directly from a network-scoped seed, explicit `network`,
+    /// optional backing `wallet_path`, [`SlotRole`], and `transport`.
+    pub fn from_network_seed(
+        net_seed: [u8; 32],
+        network: NetworkProfile,
+        wallet_path: Option<PathBuf>,
+        role: SlotRole,
+        transport: RpcTransport,
+    ) -> Self {
+        let session = WalletSession::from_network_seed(net_seed, network, wallet_path, role);
+        Self::from_session(&session, transport)
+    }
+
+    #[inline]
+    pub fn chain_domain(&self) -> ChainDomain {
+        self.network.chain_domain()
+    }
+
+    #[inline]
+    pub fn is_decoy(&self) -> bool {
+        self.role.is_decoy()
+    }
+
+    #[inline]
+    pub fn wallet_path(&self) -> Option<&Path> {
+        self.wallet_path.as_deref()
+    }
+
+    /// Returns the backing wallet path ONLY for non-decoy sessions (`None` for decoy or diskless).
+    #[inline]
+    pub fn primary_wallet_path(&self) -> Option<&Path> {
+        (!self.is_decoy())
+            .then_some(self.wallet_path.as_deref())
+            .flatten()
+    }
+
+    #[inline]
+    pub fn network_seed(&self) -> &[u8; 32] {
+        self.net_seed.as_bytes()
+    }
+
+    /// Canonical on-chain account [`Address`] for this context (preserved across key rotations).
+    #[inline]
+    pub fn account_address(&self) -> Address {
+        self.active_account.address
+    }
+
+    /// Returns the distinct unrotated [`GenesisOwnerKeypair`] derived from `self.network_seed()`
+    /// (separate from `self.active_account` which holds any rotated signing keypair).
+    pub fn genesis_owner_keypair(&self) -> GenesisOwnerKeypair {
+        GenesisOwnerKeypair::derive_from_network_seed(self.net_seed.as_bytes())
+    }
+
+    /// Resolves the role-isolated sidecar path for `kind` on `self.network`.
+    pub fn sidecar_path(&self, kind: SidecarKind) -> Option<PathBuf> {
+        let wp = self.wallet_path.as_deref()?;
+        Some(self.sidecars.resolve_path(wp, self.network, kind))
+    }
+
+    /// Persists an authenticated `XCRABND1` rotated-account binding strictly inside `self.sidecars`
+    /// and updates `self.active_account` in place.
+    pub fn save_account_binding(&mut self, binding: &RotatedAccountBinding) -> io::Result<()> {
+        if let Some(path) = self.sidecar_path(SidecarKind::AccountBinding) {
+            save_account_binding_at(&path, binding)?;
+        }
+        if let Some(keypair) =
+            xcr_sdk::account_keypair_for_scheme(self.net_seed.as_bytes(), binding.active_scheme)
+        {
+            self.active_account = ActiveAccount {
+                address: binding.account_address,
+                keypair,
+                binding: *binding,
+            };
+        }
+        Ok(())
+    }
+
+    /// Sends `request` over `self.transport` using its configured [`ContractWaitPolicy`],
+    /// observing responses through `crate::silent_sos::observe` on the responding endpoint.
+    pub fn rpc_call(&mut self, request: &NodeRpcRequest) -> io::Result<NodeRpcResponse> {
+        let policy = self.transport.policy();
+        self.call_with_policy(request, policy)
+    }
+
+    /// Sends `request` over `self.transport` with an explicit [`ContractWaitPolicy`], observing
+    /// responses through `crate::silent_sos::observe` on the responding endpoint.
+    pub fn call_with_policy(
+        &mut self,
+        request: &NodeRpcRequest,
+        policy: ContractWaitPolicy,
+    ) -> io::Result<NodeRpcResponse> {
+        let mut responded_endpoint = self.transport.endpoints().first().copied();
+        let mut observer = FnRpcObserver(|ev: RpcEvent<'_>| {
+            if let RpcEvent::Succeeded { endpoint, .. } = ev {
+                responded_endpoint = Some(endpoint);
+            }
+        });
+        let resp = self
+            .transport
+            .call_with_policy_and_observer(request, policy, &mut observer)?;
+        if let Some(ep) = responded_endpoint {
+            crate::silent_sos::observe(ep, request, &resp);
+        }
+        Ok(resp)
+    }
+
+    /// Computes the exact protocol-canonical weight-scaled minimum fee in bits for `req` at
+    /// `base_fee_bits`.
+    pub fn required_min_fee_bits(&self, req: &NodeRpcRequest, base_fee_bits: u128) -> u128 {
+        crate::helpers::weight_scaled_fee(base_fee_bits.max(MIN_BASE_FEE_BITS), req).bits()
+    }
+
+    /// Builds and signs a contract [`NodeRpcRequest`] whose fee is automatically scaled to cover
+    /// its canonical wire weight at `base_fee_bits`.
+    pub fn build_weighted_request<E>(
+        &self,
+        base_fee_bits: u128,
+        build: impl FnMut(Amount) -> Result<NodeRpcRequest, E>,
+    ) -> Result<(NodeRpcRequest, Amount), E> {
+        let floor = base_fee_bits.max(MIN_BASE_FEE_BITS);
+        crate::helpers::build_weight_fee_request(floor, Amount::from_bits(floor), build)
+    }
+
+    /// Returns a [`ShieldedPoolEngine`] bound explicitly to this context's network, active
+    /// rotated binding, and role-scoped `.poolcache` sidecar.
+    pub fn pool_engine(&self) -> ShieldedPoolEngine {
+        ShieldedPoolEngine::from_network_seed(
+            self.net_seed.as_bytes(),
+            self.network,
+            self.sidecar_path(SidecarKind::PoolScanCache),
+            Some(self.active_account.binding),
+        )
+    }
+
+    /// Constructs a [`WalletSession`] sharing this context's explicit network, seed, role, and
+    /// active rotated binding (useful for running [`StealthSyncEngine`]).
+    pub fn to_session(&self) -> WalletSession {
+        let mut session = WalletSession::from_network_seed(
+            *self.net_seed.as_bytes(),
+            self.network,
+            self.wallet_path.clone(),
+            self.role,
+        );
+        session.binding = Some(self.active_account.binding);
+        session
     }
 }
 
@@ -1031,7 +1687,7 @@ mod tests {
             std::thread::current().id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        xcr_secrets::owner_only::create_owner_only_dir(&dir).unwrap();
         dir
     }
 
@@ -1144,7 +1800,7 @@ mod tests {
         session.save_stealth_pending_seqs(&[5, 11]).unwrap();
         // Create extra sidecars including directory & segmented files.
         let fors_dir = vault.sidecar_path(&SidecarScope::Primary, SidecarKind::ForsLeaves);
-        fs::create_dir_all(&fors_dir).unwrap();
+        xcr_secrets::owner_only::create_owner_only_dir(&fors_dir).unwrap();
         write_owner_only_file(
             &fors_dir.join("fors-test.leaf"),
             b"XCR_FORS_USED_SIGS_V1 1\n",
@@ -1266,6 +1922,239 @@ mod tests {
         )
         .unwrap();
         assert_eq!(opened.master_seed(), &seed_b);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dm_b1_wallet_context_genesis_owner_keypair_and_hi32_missing_sidecars() {
+        use std::time::Duration;
+
+        let dir = scratch("dm-b1-ctx");
+        let path = dir.join("credit.wallet");
+        let real_seed = [0x31; 32];
+        let real_wf = WalletFile::with_passphrase(
+            &path,
+            ZeroizingPassphrase::new("real-dm-b1-pass".to_owned()),
+        );
+        crate::save_wallet_seed(&real_wf, &real_seed).unwrap();
+        let _decoy_seed =
+            crate::duress_pin::set_duress_pin(&path, "real-dm-b1-pass", "decoy-dm-b1-pass", None)
+                .unwrap();
+
+        // 1. HI-32: `SidecarKind::PoolTarget` matches `private_default::pool_target_path`
+        //    (`credit.wallet.pooltarget`), and `wipe_all_sidecars` cleans canonical `.pooltarget`,
+        //    legacy `credit.pooltarget`, `.balance`, `offline-*.dat`, and `p2p_fiat_escrows.txt`!
+        assert_eq!(
+            SidecarKind::PoolTarget.path_for(&path, NetworkProfile::Mainnet),
+            crate::private_default::pool_target_path(&path)
+        );
+        let canonical_pt = crate::private_default::pool_target_path(&path);
+        let legacy_pt = path.with_extension("pooltarget");
+        let balance_p = SidecarKind::Balance.path_for(&path, NetworkProfile::TestnetBeta);
+        let offline_p = dir.join("offline-deadbeef-testnet.dat");
+        let escrow_p = dir.join("p2p_fiat_escrows.txt");
+        for f in [&canonical_pt, &legacy_pt, &balance_p, &offline_p, &escrow_p] {
+            write_owner_only_file(f, b"stale-hi32").unwrap();
+            assert!(f.exists());
+        }
+        WalletVault::wipe_all_sidecars_at(&path).unwrap();
+        for f in [&canonical_pt, &legacy_pt, &balance_p, &offline_p, &escrow_p] {
+            assert!(
+                !f.exists(),
+                "HI-32: wipe_all_sidecars_at left {}",
+                f.display()
+            );
+        }
+
+        // 2. DM-B1: `WalletContext` bundles explicit `NetworkProfile`, rotated `ActiveAccount`,
+        //    `GenesisOwnerKeypair`, `SlotRole`, `SidecarScope`, and `RpcTransport` WITHOUT
+        //    mutating process-global `CLI_NETWORK`!
+        let prev_global_net = crate::cli_network();
+        let vault_testnet = WalletVault::new(real_wf, NetworkProfile::TestnetBeta);
+        let session = vault_testnet.unlock().unwrap();
+        let mut ctx = session.into_context(RpcTransport::new(
+            ["127.0.0.1:9400".parse().unwrap()],
+            ContractWaitPolicy::fire_and_forget(Duration::from_millis(200)),
+        ));
+        assert_eq!(ctx.network, NetworkProfile::TestnetBeta);
+        assert_eq!(crate::cli_network(), prev_global_net);
+        assert!(!ctx.is_decoy());
+
+        // Rotate account to SLH-DSA-256s: `GenesisOwnerKeypair` remains distinct from active keypair!
+        let genesis_addr = ctx.genesis_owner_keypair().address();
+        let genesis_pk = ctx.genesis_owner_keypair().public_key();
+        ctx.save_account_binding(&RotatedAccountBinding {
+            account_address: genesis_addr,
+            active_scheme: SignatureScheme::SlhDsa256s,
+            generation: 2,
+        })
+        .unwrap();
+        assert_eq!(ctx.account_address(), genesis_addr);
+        assert_eq!(
+            ctx.active_account.public_key().scheme,
+            SignatureScheme::SlhDsa256s
+        );
+        assert_ne!(ctx.active_account.public_key(), genesis_pk);
+
+        // 3. Decoy unlock gets an isolated `SidecarScope::for_role` across EVERY `SidecarKind::ALL`!
+        let decoy_vault = WalletVault::new(
+            WalletFile::with_passphrase(
+                &path,
+                ZeroizingPassphrase::new("decoy-dm-b1-pass".to_owned()),
+            ),
+            NetworkProfile::TestnetBeta,
+        );
+        let decoy_ctx = decoy_vault
+            .unlock()
+            .unwrap()
+            .into_context(RpcTransport::new(
+                ["127.0.0.1:9400".parse().unwrap()],
+                ContractWaitPolicy::fire_and_forget(Duration::from_millis(200)),
+            ));
+        assert!(decoy_ctx.is_decoy());
+        for kind in SidecarKind::ALL {
+            assert_ne!(
+                decoy_ctx.sidecar_path(*kind),
+                ctx.sidecar_path(*kind),
+                "DM-B1: decoy sidecar {kind:?} must never collide with primary sidecar"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rb2_h3_shared_dir_restore_preserves_sibling_wallet_files_while_wiping_target_sidecars() {
+        let dir = scratch("rb2-h3-siblings");
+        let alice_path = dir.join("alice.wallet");
+        let bob_path = dir.join("bob.wallet");
+        let alice_seed = xcr_sdk::new_master_seed();
+        let bob_seed_old = xcr_sdk::new_master_seed();
+        let bob_seed_new = xcr_sdk::new_master_seed();
+        crate::save_wallet_seed(&WalletFile::new(&alice_path), &alice_seed).unwrap();
+        crate::save_wallet_seed(&WalletFile::new(&bob_path), &bob_seed_old).unwrap();
+        assert!(has_sibling_wallets(&bob_path));
+        assert!(has_sibling_wallets(&alice_path));
+
+        let alice_addr = xcr_sdk::account_keypair(
+            xcr_sdk::wallet_keys::network_seed_zeroizing(&alice_seed, NetworkProfile::Mainnet)
+                .as_bytes(),
+        )
+        .address();
+        let bob_addr_old = xcr_sdk::account_keypair(
+            xcr_sdk::wallet_keys::network_seed_zeroizing(&bob_seed_old, NetworkProfile::Mainnet)
+                .as_bytes(),
+        )
+        .address();
+
+        // Alice's own sidecars + shared directory files in the same folder.
+        let alice_binding =
+            SidecarKind::AccountBinding.path_for(&alice_path, NetworkProfile::Mainnet);
+        let alice_binding_appended =
+            PathBuf::from(format!("{}.accountbinding", alice_path.display()));
+        let alice_offline = dir.join(format!("offline-{}-mainnet.dat", alice_addr.short_hex()));
+        let bob_offline = dir.join(format!("offline-{}-mainnet.dat", bob_addr_old.short_hex()));
+        let swap_secrets = dir.join("swap-secrets.xcr");
+        let fiat_escrows = dir.join("p2p_fiat_escrows.txt");
+        let vault_ledger = dir.join(xcr_sdk::VAULT_LEDGER_FILE);
+        let guardian_dir = dir.join("guardian");
+        let guardian_key = guardian_dir.join("alice-guardian.key");
+        let alice_travel = dir.join(format!("travel-rule-{}.xcr", alice_addr.short_hex()));
+        let alice_receipts = dir.join(format!("receipts-mainnet-{}.xcr", alice_addr.short_hex()));
+        let alice_deeds = dir.join(format!("deeds-{}-mainnet.dat", alice_addr.short_hex()));
+        let alice_canc = dir.join(format!(
+            "cancellable-{}-mainnet.dat",
+            alice_addr.short_hex()
+        ));
+
+        xcr_secrets::owner_only::create_owner_only_dir(&guardian_dir).unwrap();
+        for p in [
+            &alice_binding,
+            &alice_binding_appended,
+            &alice_offline,
+            &bob_offline,
+            &swap_secrets,
+            &fiat_escrows,
+            &vault_ledger,
+            &guardian_key,
+            &alice_travel,
+            &alice_receipts,
+            &alice_deeds,
+            &alice_canc,
+        ] {
+            write_owner_only_file(p, b"alice-protected").unwrap();
+        }
+
+        // Bob's own per-wallet stem-scoped sidecars (including legacy `.decoy.handlepins`).
+        let bob_binding = SidecarKind::AccountBinding.path_for(&bob_path, NetworkProfile::Mainnet);
+        let bob_pooltarget = crate::private_default::pool_target_path(&bob_path);
+        let bob_rootpin = SidecarKind::RootPin.path_for(&bob_path, NetworkProfile::Mainnet);
+        let bob_handlepins = crate::handles::handle_pins_path(&bob_path);
+        let bob_legacy_decoy_pins =
+            PathBuf::from(format!("{}.decoy.handlepins", bob_path.display()));
+        let bob_balance = SidecarKind::Balance.path_for(&bob_path, NetworkProfile::Mainnet);
+        for p in [
+            &bob_binding,
+            &bob_pooltarget,
+            &bob_rootpin,
+            &bob_handlepins,
+            &bob_legacy_decoy_pins,
+            &bob_balance,
+        ] {
+            write_owner_only_file(p, b"bob-stale").unwrap();
+        }
+
+        // Restoring `bob.wallet` MUST wipe Bob's own sidecars while preserving 100% of Alice's
+        // sidecars AND all un-namespaced shared-directory files!
+        let bob_vault = WalletVault::new(WalletFile::new(&bob_path), NetworkProfile::Mainnet);
+        let restored = bob_vault.restore_wallet(&bob_seed_new, true).unwrap();
+        assert_eq!(restored.master_seed(), &bob_seed_new);
+
+        for p in [
+            &bob_binding,
+            &bob_pooltarget,
+            &bob_rootpin,
+            &bob_handlepins,
+            &bob_legacy_decoy_pins,
+            &bob_balance,
+        ] {
+            assert!(
+                !p.exists(),
+                "RB2-H3: Bob's own sidecar {} must be wiped on restore",
+                p.display()
+            );
+        }
+        for p in [
+            &alice_path,
+            &alice_binding,
+            &alice_binding_appended,
+            &alice_offline,
+            &swap_secrets,
+            &fiat_escrows,
+            &vault_ledger,
+            &guardian_key,
+            &alice_travel,
+            &alice_receipts,
+            &alice_deeds,
+            &alice_canc,
+        ] {
+            assert!(
+                p.exists(),
+                "RB2-H3: sibling wallet / shared file {} MUST remain intact!",
+                p.display()
+            );
+        }
+
+        // Explicit `wipe_all_sidecars_for_owner(&bob_addr_old.short_hex())` removes ONLY Bob's
+        // tagged offline file while still leaving Alice's offline file and shared files intact!
+        bob_vault
+            .wipe_all_sidecars_for_owner(&bob_addr_old.short_hex())
+            .unwrap();
+        assert!(!bob_offline.exists());
+        assert!(alice_offline.exists());
+        assert!(swap_secrets.exists());
+        assert!(fiat_escrows.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

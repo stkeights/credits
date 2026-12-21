@@ -190,6 +190,10 @@ pub(super) fn judge_proposed_seal(
     relay_bundles_by_root: &BTreeMap<(Address, Hash32), Vec<xcr_ponc::SignedRelayReceipt>>,
     locked_payment_accounts: &BTreeSet<Address>,
     locked_payment_stealth: &BTreeSet<Address>,
+    zk_batch_proofs: &[xcr_ponc::ZkFoldBatchProof],
+    expected_prev_state_root: Option<Hash32>,
+    expected_tx_batch_root: Option<Hash32>,
+    excluded_validators: Option<&BTreeSet<Address>>,
 ) -> SealJudgeOutcome {
     let settled = known.settled();
     let view = ValidatorView {
@@ -221,6 +225,10 @@ pub(super) fn judge_proposed_seal(
         relay_bundles_by_root,
         locked_payment_accounts,
         locked_payment_stealth,
+        zk_batch_proofs,
+        expected_prev_state_root,
+        expected_tx_batch_root,
+        excluded_validators,
     };
     judge_proposed_seal_step(&input)
 }

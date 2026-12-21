@@ -484,10 +484,24 @@ pub fn split_estate_kit(
     let mut plain = kit.encode()?;
     // The key also depends on the kit, so that entropy repeated by mistake for another kit
     // still gives another key.
-    let mut key = domain_hash("XCR.ESTATE.SEAL.KEY.V1", &[entropy, &plain]).0;
+    let mut key = domain_hash(
+        xcr_crypto::custody_codecs::ESTATE_SEAL_KEY_DOMAIN,
+        &[entropy, &plain],
+    )
+    .0;
     let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&domain_hash("XCR.ESTATE.SEAL.NONCE.V1", &[entropy, &plain]).0[..12]);
-    let mut share_entropy = domain_hash("XCR.ESTATE.SEAL.SHARES.V1", &[entropy, &plain]).0;
+    nonce.copy_from_slice(
+        &domain_hash(
+            xcr_crypto::custody_codecs::ESTATE_SEAL_NONCE_DOMAIN,
+            &[entropy, &plain],
+        )
+        .0[..12],
+    );
+    let mut share_entropy = domain_hash(
+        xcr_crypto::custody_codecs::ESTATE_SEAL_SHARES_DOMAIN,
+        &[entropy, &plain],
+    )
+    .0;
 
     let version = ESTATE_CARD_VERSION;
     let sealed_res =

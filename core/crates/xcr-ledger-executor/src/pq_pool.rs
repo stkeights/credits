@@ -51,8 +51,10 @@ use xcr_consensus::ProtocolRules;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, ChainDomain, Hash32};
 use xcr_stark::StarkParams;
+use xcr_stark::field::Fp;
+use xcr_stark::rpo;
 use xcr_stark_circuits::pool::{
-    NoteFrontier, NoteTree, TREE_DEPTH, digest_bytes, digest_from_bytes, global_position,
+    NoteFrontier, TREE_DEPTH, digest_bytes, digest_from_bytes, global_position,
 };
 use xcr_state_transition::pq_pool::CorruptFrontier;
 use xcr_wal_store::PersistentLedger;
@@ -87,10 +89,35 @@ pub fn is_pq_pool_request(req: &NodeRpcRequest) -> bool {
     )
 }
 
-/// Builds a [`NodeRpcResponse::PoolWitnesses`] reply (`[S5-E2]`) containing `O(log N)` Merkle
-/// authentication paths for up to [`MAX_POOL_WITNESS_POSITIONS`] requested note positions in
-/// `era` (defaulting to `ledger.pq_pool_active_era`), reading notes transparently from hot RAM
-/// and/or an attached [`xcr_wal_store::DiskStateStore`].
+fn rpo_merge_bytes(left: &[u8; 32], right: &[u8; 32]) -> io::Result<[u8; 32]> {
+    let l = digest_from_bytes(left).ok_or_else(|| corrupt(CorruptFrontier))?;
+    let r = digest_from_bytes(right).ok_or_else(|| corrupt(CorruptFrontier))?;
+    Ok(digest_bytes(&rpo::merge(&l, &r)))
+}
+
+fn pool_rpo_empty_roots() -> &'static [[u8; 32]; TREE_DEPTH + 1] {
+    static EMPTY: std::sync::OnceLock<[[u8; 32]; TREE_DEPTH + 1]> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| {
+        let mut e = [[Fp::ZERO; 4]; TREE_DEPTH + 1];
+        for d in 0..TREE_DEPTH {
+            e[d + 1] = rpo::merge(&e[d], &e[d]);
+        }
+        let mut out = [[0u8; 32]; TREE_DEPTH + 1];
+        for (dst, src) in out.iter_mut().zip(e.iter()) {
+            *dst = digest_bytes(src);
+        }
+        out
+    })
+}
+
+/// Builds a [`NodeRpcResponse::PoolWitnesses`] reply (`[S5-E2]`, `CR-16`) containing `O(log N)`
+/// 32-level RPO Merkle authentication paths for up to [`MAX_POOL_WITNESS_POSITIONS`] requested
+/// note positions in `era` (defaulting to `ledger.pq_pool_active_era`).
+///
+/// Uses `PersistentLedger`'s persistent append-only note-commitment + MMR index
+/// (`<wal_path>.pool_notes.e<era>` / `<wal_path>.pool_mmr.e<era>`) to compute exact 32-level
+/// sibling paths in `O(32)` disk lookups and `O(1)` RAM for ANY `era_note_count <= 2^32` (well
+/// beyond `MAX_HOT_POOL_NOTE_CIPHERTEXTS = 4,096`).
 pub fn build_pool_witnesses_response(
     ledger: &PersistentLedger,
     positions: &[u64],
@@ -101,6 +128,11 @@ pub fn build_pool_witnesses_response(
             "GetPoolWitnesses exceeds maximum {} positions per request",
             MAX_POOL_WITNESS_POSITIONS
         )));
+    }
+    if ledger.engine().has_open_stage() || ledger.engine().has_open_group() {
+        return Ok(NodeRpcResponse::Error(
+            "GetPoolWitnesses unavailable while a WAL stage or group is open".to_owned(),
+        ));
     }
     let target_era = era.unwrap_or(ledger.pq_pool_active_era);
     let total_notes = ledger.pq_pool_total_notes;
@@ -122,7 +154,18 @@ pub fn build_pool_witnesses_response(
             NoteFrontier::from_bytes(&ledger.pq_pool_frontier)
                 .ok_or_else(|| corrupt(CorruptFrontier))?
         };
-        (digest_bytes(&frontier.root()), frontier.len())
+        let frontier_len = frontier.len();
+        let count = if frontier_len > 0 {
+            frontier_len
+        } else {
+            era_cap.min(total_notes.saturating_sub(era_base))
+        };
+        let root = if frontier_len > 0 {
+            digest_bytes(&frontier.root())
+        } else {
+            [0u8; 32]
+        };
+        (root, count)
     } else {
         let root = ledger
             .retired_era_note_roots
@@ -141,13 +184,18 @@ pub fn build_pool_witnesses_response(
         });
     }
 
-    // `RB1-HIGH-01`: Check local availability of `era_base` FIRST and strictly cap in-memory
-    // note-tree reconstruction to `MAX_HOT_POOL_NOTE_CIPHERTEXTS` (NEVER allocate
-    // `Vec::with_capacity(era_note_count as usize)` with `era_note_count == 2^32`, which would
-    // trigger a 128 GiB OOM abort on a single RPC!).
-    if era_note_count > xcr_state::MAX_HOT_POOL_NOTE_CIPHERTEXTS as u64
-        || ledger.load_pq_pool_note_cold_or_hot(era_base)?.is_none()
-    {
+    let mut local_positions = Vec::with_capacity(positions.len());
+    for &pos in positions {
+        // Accept either global position (`(era << 32) | local`) or era-local position when in range.
+        if let Some(rel) = pos.checked_sub(era_base)
+            && rel < era_note_count
+        {
+            local_positions.push(rel);
+        } else if target_era == 0 && pos < era_note_count {
+            local_positions.push(pos);
+        }
+    }
+    if local_positions.is_empty() {
         return Ok(NodeRpcResponse::PoolWitnesses {
             era: target_era,
             root: era_root,
@@ -156,56 +204,95 @@ pub fn build_pool_witnesses_response(
         });
     }
 
-    // Reconstruct the target era's `NoteTree` from available hot + disk-backed note commitments.
-    let bounded_count = (era_note_count as usize).min(xcr_state::MAX_HOT_POOL_NOTE_CIPHERTEXTS);
-    let mut tree = NoteTree::new();
-    let mut leaf_cms: Vec<Hash32> = Vec::with_capacity(bounded_count);
-    for local_idx in 0..bounded_count as u64 {
-        let global_idx = era_base.saturating_add(local_idx);
-        let Some(raw_note) = ledger.load_pq_pool_note_cold_or_hot(global_idx)? else {
-            // Historical notes before the retained window are not locally available on disk;
-            // return verified root/total_notes with empty witnesses rather than fabricating paths.
-            return Ok(NodeRpcResponse::PoolWitnesses {
-                era: target_era,
-                root: era_root,
-                total_notes,
-                witnesses: Vec::new(),
-            });
+    // `CR-16` / `RB2-H1`: Query the persistent `O(32)`-lookup / `O(1)`-RAM 32-level MMR witness
+    // index (works for ANY `era_note_count <= 2^32`, never allocating `Vec::with_capacity(era_note_count)`!).
+    let Some((mut computed_root, mut raw_witnesses)) = ledger.build_pq_pool_merkle_witnesses(
+        target_era,
+        era_note_count,
+        &local_positions,
+        pool_rpo_empty_roots(),
+        rpo_merge_bytes,
+    )?
+    else {
+        // Historical commitments before the retained window are not locally available on disk
+        // (e.g., pruned snapshot-synced node): return verified root/total_notes fail-closed.
+        return Ok(NodeRpcResponse::PoolWitnesses {
+            era: target_era,
+            root: era_root,
+            total_notes,
+            witnesses: Vec::new(),
+        });
+    };
+
+    let witnesses_verify =
+        |root_to_check: [u8; 32], ws: &[xcr_wal_store::EraPoolWitness]| -> bool {
+            if era_root != [0u8; 32] && root_to_check != era_root {
+                return false;
+            }
+            let target_root = if era_root == [0u8; 32] {
+                root_to_check
+            } else {
+                era_root
+            };
+            for (local_pos, leaf_cm, sibs) in ws {
+                if sibs.len() != TREE_DEPTH {
+                    return false;
+                }
+                let Some(mut cur) = digest_from_bytes(leaf_cm) else {
+                    return false;
+                };
+                let mut idx = *local_pos;
+                for sib in sibs {
+                    let Some(sd) = digest_from_bytes(sib) else {
+                        return false;
+                    };
+                    cur = if (idx & 1) == 0 {
+                        rpo::merge(&cur, &sd)
+                    } else {
+                        rpo::merge(&sd, &cur)
+                    };
+                    idx >>= 1;
+                }
+                if digest_bytes(&cur) != target_root {
+                    return false;
+                }
+            }
+            true
         };
-        let Some(cm_slice) = raw_note.get(..32) else {
+
+    if !witnesses_verify(computed_root, &raw_witnesses) {
+        // `RB2-H1`: If the derived `.pool_mmr.e<era>` cache suffered header, peak, or non-peak
+        // body corruption, auto-rebuild it cleanly once from `.pool_notes.e<era>` before failing
+        // closed with `CorruptFrontier`.
+        ledger.reset_pool_merkle_mmr_for_era(target_era)?;
+        let Some((rebuilt_root, rebuilt_witnesses)) = ledger.build_pq_pool_merkle_witnesses(
+            target_era,
+            era_note_count,
+            &local_positions,
+            pool_rpo_empty_roots(),
+            rpo_merge_bytes,
+        )?
+        else {
             return Err(corrupt(CorruptFrontier));
         };
-        let cm = digest_from_bytes(cm_slice).ok_or_else(|| corrupt(CorruptFrontier))?;
-        tree.append(cm).map_err(|_| corrupt(CorruptFrontier))?;
-        leaf_cms.push(Hash32::from_bytes(digest_bytes(&cm)));
+        if !witnesses_verify(rebuilt_root, &rebuilt_witnesses) {
+            return Err(corrupt(CorruptFrontier));
+        }
+        computed_root = rebuilt_root;
+        raw_witnesses = rebuilt_witnesses;
     }
 
-    let computed_root = digest_bytes(&tree.root());
-    let mut witnesses: Vec<PoolWitnessWire> = Vec::with_capacity(positions.len());
-    for &pos in positions {
-        // Accept either global position (`(era << 32) | local`) or era-local position when in range.
-        let local_pos = if let Some(rel) = pos.checked_sub(era_base)
-            && rel < era_note_count
-        {
-            rel
-        } else if target_era == 0 && pos < era_note_count {
-            pos
-        } else {
-            continue;
-        };
-        if let Some(path) = tree.path(local_pos) {
-            let siblings: Vec<Hash32> = path
-                .iter()
-                .map(|d| Hash32::from_bytes(digest_bytes(d)))
-                .collect();
-            let leaf_cm = leaf_cms[local_pos as usize];
-            witnesses.push((
+    let witnesses: Vec<PoolWitnessWire> = raw_witnesses
+        .into_iter()
+        .map(|(local_pos, leaf_cm, sibs)| {
+            let siblings: Vec<Hash32> = sibs.into_iter().map(Hash32::from_bytes).collect();
+            (
                 global_position(target_era, local_pos as u32),
-                leaf_cm,
+                Hash32::from_bytes(leaf_cm),
                 siblings,
-            ));
-        }
-    }
+            )
+        })
+        .collect();
 
     let root = if era_root == [0u8; 32] {
         computed_root
@@ -373,6 +460,13 @@ pub fn execute_pq_pool_rpc_full(
     if let Some((ref mut resp, mutated, ref delta)) = out {
         crate::refresh_receipt_state_root(resp, mutated, ledger);
         if mutated && !ledger.engine().has_open_stage() {
+            if !ledger.engine().has_open_group() && ledger.pq_pool_total_notes > 0 {
+                let active_era = ledger.pq_pool_active_era;
+                let era_base = global_position(active_era, 0);
+                let active_count =
+                    (1u64 << TREE_DEPTH).min(ledger.pq_pool_total_notes.saturating_sub(era_base));
+                let _ = ledger.sync_pool_merkle_mmr(active_era, active_count, rpo_merge_bytes);
+            }
             delta.apply_to_map(stealth_announcements);
             if ledger.record_count() > records_before
                 && !ledger.engine().has_open_group()
@@ -456,6 +550,13 @@ pub fn apply_decoded_pool_tx(
     let (resp, mutated, delta) =
         commit_pool_outcome_staged(t.outcome, t.estate, ledger, unsettled_fee_bits)?;
     if mutated && !ledger.engine().has_open_stage() {
+        if !ledger.engine().has_open_group() && ledger.pq_pool_total_notes > 0 {
+            let active_era = ledger.pq_pool_active_era;
+            let era_base = global_position(active_era, 0);
+            let active_count =
+                (1u64 << TREE_DEPTH).min(ledger.pq_pool_total_notes.saturating_sub(era_base));
+            let _ = ledger.sync_pool_merkle_mmr(active_era, active_count, rpo_merge_bytes);
+        }
         delta.apply_to_map(stealth_announcements);
         if ledger.record_count() > records_before
             && !ledger.engine().has_open_group()
@@ -1193,6 +1294,19 @@ mod tests {
     fn a_note_cannot_be_spent_by_two_transactions() {
         let mut w = world("double_spend");
         let pos = accept_deposit(&mut w, 1_000, 0x30);
+        // S3-08: Seal the deposit's epoch so its note-tree root is promoted from the single-slot
+        // intra-epoch `pq_pool_live_root` into the 4,096-epoch `pq_pool_recent_roots` anchor ring.
+        // That way `second` references a valid known anchor root and must be stopped specifically
+        // by the double-spend nullifier guard after `first` settles.
+        w.ledger
+            .append(WalRecord::RecordEpochSettlement {
+                epoch: xcr_primitives::EpochId(2),
+                minted_emission: Amount::ZERO,
+                worker_fees: Amount::ZERO,
+                burned_fees: Amount::ZERO,
+                payouts: Vec::new(),
+            })
+            .unwrap();
         let tree = w.tree.clone();
         let first = spend_tx(&w, &tree, pos, 1_000 - FEE, 0x31);
         // A second, different transaction spending the same note (other output, other id).
@@ -1248,6 +1362,314 @@ mod tests {
                 witnesses: Vec::new(),
             }
         );
+    }
+
+    /// Regression (`CR-16`): appends `4,105` shielded-pool notes (`> MAX_HOT_POOL_NOTE_CIPHERTEXTS
+    /// = 4,096`, sliding `pq_pool_notes_window_start > 0`) and proves `build_pool_witnesses_response`
+    /// returns valid, mathematically verifying 32-level RPO Merkle witnesses for note `#0`, `#2,048`,
+    /// and `#4,104` both before and after WAL compaction + reopen!
+    #[test]
+    fn cr16_get_pool_witnesses_works_past_4096_notes_and_after_compaction() {
+        let mut w = world("cr16_past_4096");
+        let wal_path = w._dir.join("credit.wal");
+
+        let total_notes = 4_105u64;
+        let mut frontier = NoteFrontier::default();
+        let mut cm_0 = [0u8; 32];
+        let mut cm_2048 = [0u8; 32];
+        let mut cm_4104 = [0u8; 32];
+
+        let batch_size = 64u64;
+        let mut i = 0u64;
+        while i < total_notes {
+            let end = (i + batch_size).min(total_notes);
+            let mut batch_notes = Vec::with_capacity((end - i) as usize);
+            for pos in i..end {
+                let cm = [
+                    Fp::new(pos + 1),
+                    Fp::new(pos * 13 + 7),
+                    Fp::new(pos * 29 + 11),
+                    Fp::new(0x16_0000 + pos),
+                ];
+                let cm_bytes = digest_bytes(&cm);
+                if pos == 0 {
+                    cm_0 = cm_bytes;
+                } else if pos == 2_048 {
+                    cm_2048 = cm_bytes;
+                } else if pos == 4_104 {
+                    cm_4104 = cm_bytes;
+                }
+                frontier.append(cm);
+                let mut enc = Vec::with_capacity(48);
+                enc.extend_from_slice(&cm_bytes);
+                enc.extend_from_slice(&pos.to_le_bytes());
+                enc.extend_from_slice(&[0x5A; 8]);
+                batch_notes.push(enc);
+            }
+            let tx_id = Hash32::from_bytes({
+                let mut b = [0u8; 32];
+                b[0] = 0xC6;
+                b[8..16].copy_from_slice(&i.to_le_bytes());
+                b
+            });
+            w.ledger
+                .append(WalRecord::UpsertPqPool {
+                    tx_id,
+                    nullifiers: Vec::new(),
+                    notes: batch_notes,
+                    roots: vec![Hash32::from_bytes(digest_bytes(&frontier.root()))],
+                    frontier: frontier.to_bytes(),
+                    new_pool_balance: w.ledger.pq_pool_balance,
+                    account_updates: Vec::new(),
+                    fee_burned: Amount::ZERO,
+                })
+                .unwrap();
+            i = end;
+        }
+
+        let expected_root = digest_bytes(&frontier.root());
+        assert_eq!(w.ledger.pq_pool_total_notes, total_notes);
+        assert_eq!(
+            w.ledger.pq_pool_notes.len(),
+            xcr_state::MAX_HOT_POOL_NOTE_CIPHERTEXTS
+        );
+        assert_eq!(
+            w.ledger.pq_pool_notes_window_start,
+            total_notes - xcr_state::MAX_HOT_POOL_NOTE_CIPHERTEXTS as u64
+        );
+        assert!(w.ledger.pq_pool_notes_window_start > 0);
+
+        let verify_witnesses = |ledger: &PersistentLedger| {
+            let resp = build_pool_witnesses_response(ledger, &[0, 2_048, 4_104], Some(0)).unwrap();
+            let NodeRpcResponse::PoolWitnesses {
+                era,
+                root,
+                total_notes: resp_total,
+                witnesses,
+            } = resp
+            else {
+                panic!("expected PoolWitnesses response, got {resp:?}");
+            };
+            assert_eq!(era, 0);
+            assert_eq!(root, expected_root);
+            assert_eq!(resp_total, total_notes);
+            assert_eq!(witnesses.len(), 3);
+
+            let expected_items = [(0u64, cm_0), (2_048u64, cm_2048), (4_104u64, cm_4104)];
+            for ((pos, cm, siblings), (exp_pos, exp_cm)) in
+                witnesses.iter().zip(expected_items.iter())
+            {
+                assert_eq!(*pos, *exp_pos);
+                assert_eq!(cm.as_bytes(), exp_cm);
+                assert_eq!(siblings.len(), TREE_DEPTH);
+                let mut cur = digest_from_bytes(cm.as_bytes()).unwrap();
+                let mut idx = *pos;
+                for sib in siblings {
+                    let sib_d = digest_from_bytes(sib.as_bytes()).unwrap();
+                    cur = if (idx & 1) == 0 {
+                        rpo::merge(&cur, &sib_d)
+                    } else {
+                        rpo::merge(&sib_d, &cur)
+                    };
+                    idx >>= 1;
+                }
+                assert_eq!(
+                    digest_bytes(&cur),
+                    expected_root,
+                    "32-level RPO witness for note #{exp_pos} must verify against era root"
+                );
+            }
+        };
+
+        // 1. Verify witnesses live after sliding past 4,096 notes.
+        verify_witnesses(&w.ledger);
+
+        // 2. Compact WAL & reopen from disk: note #0 (evicted from hot window AND WAL snapshot)
+        //    must STILL serve a mathematically valid 32-level witness from `.pool_notes.e0`/`.pool_mmr.e0`!
+        w.ledger.compact_checkpoint_streaming().unwrap();
+        let dir_to_clean = w._dir.clone();
+        drop(w);
+        let reopened = PersistentLedger::open(&wal_path).unwrap();
+        assert_eq!(reopened.pq_pool_total_notes, total_notes);
+        assert!(reopened.pq_pool_notes_window_start > 0);
+        verify_witnesses(&reopened);
+
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir_to_clean);
+    }
+
+    /// Regression (`RB2-H1`): verifies all 3 shielded-pool Merkle witness index durability fixes
+    /// end-to-end through `build_pool_witnesses_response`:
+    /// (a) open-group `GetPoolWitnesses` refuses cleanly without flushing uncommitted notes to
+    ///     `.pool_notes`/`.pool_mmr`, so `rollback_group()` + real deposit at the same `local_pos`
+    ///     succeeds with zero `CorruptFrontier`,
+    /// (b) an extra unflushed note appended to `.pool_notes.e0`/`.pool_mmr.e0` (plus stray
+    ///     `.pool_notes.e1`/`.pool_mmr.e1`) before reopen is reconciled & truncated cleanly by
+    ///     `open_internal`, so a subsequent real deposit & witness succeed, and
+    /// (c) corrupt `.pool_mmr.e0` header (both runtime & before reopen) and body bit-flip
+    ///     auto-rebuild cleanly from `.pool_notes.e0`.
+    #[test]
+    fn rb2_h1_open_group_get_pool_witnesses_rollback_reconcile_and_corrupt_mmr_auto_rebuild() {
+        use std::io::Write as _;
+
+        let mut w = world("rb2_h1_pool_witnesses");
+        let wal_path = w._dir.join("credit.wal");
+        let notes_e0 = wal_path.with_file_name("credit.wal.pool_notes.e0");
+        let mmr_e0 = wal_path.with_file_name("credit.wal.pool_mmr.e0");
+        let notes_e1 = wal_path.with_file_name("credit.wal.pool_notes.e1");
+        let mmr_e1 = wal_path.with_file_name("credit.wal.pool_mmr.e1");
+
+        let make_cm_and_enc = |seed: u64| -> ([Fp; 4], [u8; 32], Vec<u8>) {
+            let cm = [
+                Fp::new(seed * 7 + 1),
+                Fp::new(seed * 19 + 3),
+                Fp::new(seed * 31 + 5),
+                Fp::new(0xB2_0000 + seed),
+            ];
+            let cm_bytes = digest_bytes(&cm);
+            let mut enc = Vec::with_capacity(48);
+            enc.extend_from_slice(&cm_bytes);
+            enc.extend_from_slice(&seed.to_le_bytes());
+            enc.extend_from_slice(&[0x42; 8]);
+            (cm, cm_bytes, enc)
+        };
+        let append_note = |ledger: &mut PersistentLedger,
+                           frontier: &mut NoteFrontier,
+                           seed: u64,
+                           tag: u8|
+         -> [u8; 32] {
+            let (cm, cm_bytes, enc) = make_cm_and_enc(seed);
+            frontier.append(cm);
+            let mut tx_id = [0u8; 32];
+            tx_id[0] = tag;
+            tx_id[8..16].copy_from_slice(&seed.to_le_bytes());
+            ledger
+                .append(WalRecord::UpsertPqPool {
+                    tx_id: Hash32(tx_id),
+                    nullifiers: Vec::new(),
+                    notes: vec![enc],
+                    roots: vec![Hash32(digest_bytes(&frontier.root()))],
+                    frontier: frontier.to_bytes(),
+                    new_pool_balance: ledger.pq_pool_balance,
+                    account_updates: Vec::new(),
+                    fee_burned: Amount::ZERO,
+                })
+                .unwrap();
+            cm_bytes
+        };
+        let assert_witnesses_valid =
+            |ledger: &PersistentLedger, expected_root: [u8; 32], expected_cms: &[[u8; 32]]| {
+                let positions: Vec<u64> = (0..expected_cms.len() as u64).collect();
+                let resp = build_pool_witnesses_response(ledger, &positions, Some(0)).unwrap();
+                let NodeRpcResponse::PoolWitnesses {
+                    era,
+                    root,
+                    total_notes,
+                    witnesses,
+                } = resp
+                else {
+                    panic!("expected PoolWitnesses response, got {resp:?}");
+                };
+                assert_eq!(era, 0);
+                assert_eq!(root, expected_root);
+                assert_eq!(total_notes, expected_cms.len() as u64);
+                assert_eq!(witnesses.len(), expected_cms.len());
+                for (i, (pos, cm, sibs)) in witnesses.iter().enumerate() {
+                    assert_eq!(*pos, i as u64);
+                    assert_eq!(cm.as_bytes(), &expected_cms[i]);
+                    assert_eq!(sibs.len(), TREE_DEPTH);
+                    let mut cur = digest_from_bytes(cm.as_bytes()).unwrap();
+                    let mut idx = *pos;
+                    for sib in sibs {
+                        let sd = digest_from_bytes(sib.as_bytes()).unwrap();
+                        cur = if (idx & 1) == 0 {
+                            rpo::merge(&cur, &sd)
+                        } else {
+                            rpo::merge(&sd, &cur)
+                        };
+                        idx >>= 1;
+                    }
+                    assert_eq!(digest_bytes(&cur), expected_root);
+                }
+            };
+
+        let mut frontier = NoteFrontier::default();
+        let cm0 = append_note(&mut w.ledger, &mut frontier, 100, 0xA0);
+        assert_witnesses_valid(&w.ledger, digest_bytes(&frontier.root()), &[cm0]);
+        let notes_len_1 = std::fs::metadata(&notes_e0).unwrap().len();
+        let mmr_len_1 = std::fs::metadata(&mmr_e0).unwrap().len();
+
+        // (a) Open WAL group with uncommitted fake note at local_pos = 1, invoke GetPoolWitnesses,
+        //     rollback_group(), then commit a DIFFERENT real deposit at local_pos = 1.
+        let mut fake_frontier = frontier.clone();
+        w.ledger.begin_group();
+        let _cm1_fake = append_note(&mut w.ledger, &mut fake_frontier, 999, 0xEE);
+        let open_group_resp = build_pool_witnesses_response(&w.ledger, &[0, 1], Some(0)).unwrap();
+        assert!(
+            matches!(open_group_resp, NodeRpcResponse::Error(_)),
+            "open-group GetPoolWitnesses must refuse rather than flushing uncommitted notes"
+        );
+        assert_eq!(std::fs::metadata(&notes_e0).unwrap().len(), notes_len_1);
+        assert_eq!(std::fs::metadata(&mmr_e0).unwrap().len(), mmr_len_1);
+        w.ledger.rollback_group();
+        assert_eq!(std::fs::metadata(&notes_e0).unwrap().len(), notes_len_1);
+        assert_eq!(std::fs::metadata(&mmr_e0).unwrap().len(), mmr_len_1);
+
+        let cm1_real = append_note(&mut w.ledger, &mut frontier, 200, 0xA1);
+        assert_witnesses_valid(&w.ledger, digest_bytes(&frontier.root()), &[cm0, cm1_real]);
+
+        // (b) Inject an extra unflushed note into `.pool_notes.e0` and `.pool_mmr.e0` plus stray
+        //     `.pool_notes.e1`/`.pool_mmr.e1` before reopen -> `open_internal` truncates cleanly!
+        let dir_to_clean = w._dir.clone();
+        drop(w);
+        {
+            let mut nf = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&notes_e0)
+                .unwrap();
+            nf.write_all(&[0xFA; 32]).unwrap();
+            let mut mf = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&mmr_e0)
+                .unwrap();
+            mf.write_all(&[0xFA; 32]).unwrap();
+            std::fs::write(&notes_e1, b"XCRPNCM1\x01\x00\x00\x00\x00\x00\x00\x00").unwrap();
+            std::fs::write(&mmr_e1, b"XCRPMMR1\x01\x00\x00\x00\x00\x00\x00\x00").unwrap();
+        }
+        let mut reopened = PersistentLedger::open(&wal_path).unwrap();
+        assert_eq!(reopened.pq_pool_total_notes, 2);
+        assert_eq!(std::fs::metadata(&notes_e0).unwrap().len(), 16 + 2 * 32);
+        assert_eq!(
+            std::fs::metadata(&mmr_e0).unwrap().len(),
+            16 + xcr_wal_store::pool_merkle_index::mmr_size(2) * 32
+        );
+        assert!(!notes_e1.exists());
+        assert!(!mmr_e1.exists());
+
+        // Subsequent real deposit at local_pos = 2 succeeds with zero CorruptFrontier!
+        let cm2_real = append_note(&mut reopened, &mut frontier, 300, 0xA2);
+        let root_3 = digest_bytes(&frontier.root());
+        assert_witnesses_valid(&reopened, root_3, &[cm0, cm1_real, cm2_real]);
+
+        // (c1) Corrupt `.pool_mmr.e0` header at runtime -> auto-rebuilds cleanly from `.pool_notes.e0`!
+        std::fs::write(&mmr_e0, b"CORRUPT!\xDE\xAD\xBE\xEF\x00\x00\x00\x00junk").unwrap();
+        assert_witnesses_valid(&reopened, root_3, &[cm0, cm1_real, cm2_real]);
+
+        // (c2) Bit-flip inside `.pool_mmr.e0` body -> `build_pool_witnesses_response` detects root
+        //      mismatch, resets `.pool_mmr.e0`, and auto-rebuilds cleanly from `.pool_notes.e0`!
+        let mut mmr_bytes = std::fs::read(&mmr_e0).unwrap();
+        mmr_bytes[16] ^= 0xFF;
+        std::fs::write(&mmr_e0, &mmr_bytes).unwrap();
+        assert_witnesses_valid(&reopened, root_3, &[cm0, cm1_real, cm2_real]);
+
+        // (c3) Corrupt `.pool_mmr.e0` header BEFORE `PersistentLedger::open` -> auto-rebuilds on reopen!
+        drop(reopened);
+        std::fs::write(&mmr_e0, b"BADHDR00\x77\x00\x00\x00\x00\x00\x00\x00").unwrap();
+        let reopened2 = PersistentLedger::open(&wal_path).unwrap();
+        assert_witnesses_valid(&reopened2, root_3, &[cm0, cm1_real, cm2_real]);
+
+        drop(reopened2);
+        let _ = std::fs::remove_dir_all(&dir_to_clean);
     }
 }
 

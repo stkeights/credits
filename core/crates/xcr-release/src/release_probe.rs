@@ -1,3 +1,37 @@
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
 //! Every pure decision of a release, on fixed inputs, before that release is signed.
 //!
 //! Keys in here are generated from fixed seeds. Nothing reads a release-key file, and nothing
@@ -298,8 +332,16 @@ fn rollout() -> Result<(NodeReleaseManifest, ReleaseAuthority), String> {
     let mut scheduled = manifest.clone();
     scheduled.rollout_window_epochs = 10_000;
     scheduled.required_by_epoch = None;
+    let canary_end = 10 + scheduled.rollout_window_epochs / 16;
+    let early_end = 10 + scheduled.rollout_window_epochs / 4;
+    let main_end = 10 + scheduled.rollout_window_epochs;
+    let mut saw_canary = false;
     let mut saw_early = false;
     let mut saw_main = false;
+    let mut max_canary_unlock = 0u64;
+    let mut min_early_unlock = u64::MAX;
+    let mut max_early_unlock = 0u64;
+    let mut min_main_unlock = u64::MAX;
     let mut later = None;
     for i in 0..512u16 {
         let mut raw = [0u8; 32];
@@ -308,17 +350,31 @@ fn rollout() -> Result<(NodeReleaseManifest, ReleaseAuthority), String> {
         let id = Address(raw);
         let (wave, unlock) = scheduled.rollout_schedule_for_node(&id, 10);
         match wave {
-            CanaryWave::CanaryOnePercent => decision(
-                "xcr-release.rollout a canary did not unlock at first_seen",
-                unlock == 10,
-            )?,
-            CanaryWave::EarlyNinePercent | CanaryWave::MainRollingWave => {
+            CanaryWave::CanaryOnePercent => {
                 decision(
-                    "xcr-release.rollout a later wave unlocked at first_seen with no deadline",
-                    unlock > 10,
+                    "xcr-release.rollout a canary unlock fell outside [first_seen, first_seen + window/16)",
+                    unlock >= 10 && unlock < canary_end,
                 )?;
-                saw_early |= wave == CanaryWave::EarlyNinePercent;
-                saw_main |= wave == CanaryWave::MainRollingWave;
+                saw_canary = true;
+                max_canary_unlock = max_canary_unlock.max(unlock);
+            }
+            CanaryWave::EarlyNinePercent => {
+                decision(
+                    "xcr-release.rollout an early wave unlock fell outside [first_seen + window/16, first_seen + window/4)",
+                    unlock >= canary_end && unlock < early_end,
+                )?;
+                saw_early = true;
+                min_early_unlock = min_early_unlock.min(unlock);
+                max_early_unlock = max_early_unlock.max(unlock);
+                later = Some(id);
+            }
+            CanaryWave::MainRollingWave => {
+                decision(
+                    "xcr-release.rollout a main wave unlock fell outside [first_seen + window/4, first_seen + window)",
+                    unlock >= early_end && unlock < main_end,
+                )?;
+                saw_main = true;
+                min_main_unlock = min_main_unlock.min(unlock);
                 later = Some(id);
             }
         }
@@ -326,6 +382,10 @@ fn rollout() -> Result<(NodeReleaseManifest, ReleaseAuthority), String> {
     decision(
         "xcr-release.rollout a window produced neither a 9% wave nor a main wave",
         saw_early && saw_main,
+    )?;
+    decision(
+        "xcr-release.rollout cohort ordering violated Canary < Early < Main",
+        (!saw_canary || max_canary_unlock < min_early_unlock) && max_early_unlock < min_main_unlock,
     )?;
     let later = later.ok_or("xcr-release.rollout no non-canary address was found")?;
     scheduled.required_by_epoch = Some(20);

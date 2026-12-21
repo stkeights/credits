@@ -97,16 +97,12 @@ impl ColdSignRequest {
         }
     }
 
-    /// Checks the request as far as this device can and describes it for the owner's review.
-    ///
-    /// A checked transfer is refused here if its output isn't the one its recipient, amount and
-    /// entropy make; a claim if it claims into another Account or a payment that isn't this
-    /// wallet's. `contacts` (this device's own saved contacts) put a name to a recipient the
-    /// owner saved earlier. Whether this wallet may sign the transfer at all (its `from`) is
-    /// checked when signing, since a multisig member signs for an account that isn't its own
-    /// Account.
-    pub fn review(
+    /// Checks the request as far as this device can against an explicit canonical
+    /// `expected_account` (supporting rotated `SLH-DSA-256s` accounts for `Claim` requests) and
+    /// describes it for the owner's review.
+    pub fn review_for_account(
         &self,
+        expected_account: Address,
         master_seed: &[u8; 32],
         contacts: Option<&LocalHandleBook>,
     ) -> Result<ColdReview, ColdSignError> {
@@ -127,7 +123,7 @@ impl ColdSignRequest {
                 None,
             ),
             Self::Claim(c) => {
-                c.check(master_seed)?;
+                c.check_for_account(expected_account, master_seed)?;
                 Ok(ColdReview {
                     from: None,
                     recipient: ColdReviewRecipient::OwnAccount {
@@ -142,6 +138,26 @@ impl ColdSignRequest {
                 })
             }
         }
+    }
+
+    /// Checks the request as far as this device can and describes it for the owner's review.
+    ///
+    /// A checked transfer is refused here if its output isn't the one its recipient, amount and
+    /// entropy make; a claim if it claims into another Account or a payment that isn't this
+    /// wallet's. `contacts` (this device's own saved contacts) put a name to a recipient the
+    /// owner saved earlier. Whether this wallet may sign the transfer at all (its `from`) is
+    /// checked when signing, since a multisig member signs for an account that isn't its own
+    /// Account.
+    pub fn review(
+        &self,
+        master_seed: &[u8; 32],
+        contacts: Option<&LocalHandleBook>,
+    ) -> Result<ColdReview, ColdSignError> {
+        self.review_for_account(
+            crate::wallet_keys::account_keypair(master_seed).address(),
+            master_seed,
+            contacts,
+        )
     }
 
     /// Reviews ([`Self::review`]) and signs the request with this wallet's keys: a checked

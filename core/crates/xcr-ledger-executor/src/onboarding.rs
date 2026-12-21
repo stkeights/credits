@@ -120,6 +120,22 @@ pub mod held_payments {
         ledger: &mut PersistentLedger,
         time_unix: u64,
     ) -> io::Result<usize> {
+        // `CR-17`: Promote cold-evicted senders/recipients of expired open held payments BEFORE
+        // `refund_expired` checks `ledger.accounts`.
+        if ledger.has_cold_evicted_accounts() {
+            let mut cold: Vec<xcr_primitives::Address> = Vec::new();
+            for hp in ledger.held_payments.values() {
+                if !hp.closed && hp.expiry_unix <= time_unix {
+                    if !ledger.accounts.contains_key(&hp.sender) {
+                        cold.push(hp.sender);
+                    }
+                    if !ledger.accounts.contains_key(&hp.recipient) {
+                        cold.push(hp.recipient);
+                    }
+                }
+            }
+            ledger.promote_cold_accounts(&cold)?;
+        }
         let records = xcr_state_transition::held_payments::refund_expired(chain, ledger, time_unix);
         let refunded = records.len();
         ledger.append_batch(records)?;

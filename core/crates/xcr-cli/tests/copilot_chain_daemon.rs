@@ -288,15 +288,26 @@ fn a_registered_co_pilot_cancels_and_a_sub_bit_voucher_closes_a_channel() {
             "4000000000000000000",
         ],
     );
+    let write_voucher_arg = |name: &str, v: &str| -> String {
+        let p = dir.join(format!("{name}.voucher"));
+        xcr_secrets::write_owner_only_file(&p, v.as_bytes()).unwrap();
+        format!("@{}", p.display())
+    };
     let forged = field(&out, voucher_line);
-    let out = cli(&frank_w, node, &["channel-close", "--voucher", &forged]);
+    let forged_arg = write_voucher_arg("forged", &forged);
+    let out = cli(&frank_w, node, &["channel-close", "--voucher", &forged_arg]);
     assert!(out.contains("PayChan Closed : false"), "{out}");
     assert!(out.contains("signature"), "{out}");
     assert_eq!(balance(frank, node), f0);
 
     // Frank closes with Erin's voucher: he is paid the whole bits minus the partial-close min_fee,
     // and not the fraction.
-    let out = cli(&frank_w, node, &["channel-close", "--voucher", &voucher]);
+    let voucher_arg = write_voucher_arg("v1", &voucher);
+    let out = cli(
+        &frank_w,
+        node,
+        &["channel-close", "--voucher", &voucher_arg],
+    );
     assert!(out.contains("PayChan Closed : true"), "{out}");
     assert_eq!(balance(frank, node), f0 + 12_345_678 - MIN_BASE_FEE_BITS);
     assert!(
@@ -305,7 +316,11 @@ fn a_registered_co_pilot_cancels_and_a_sub_bit_voucher_closes_a_channel() {
     );
     // Before the channel ends the rest stays in it, and the same voucher is stale.
     assert_eq!(balance(erin, node), e0 - xcr(5) - FEE);
-    let out = cli(&frank_w, node, &["channel-close", "--voucher", &voucher]);
+    let out = cli(
+        &frank_w,
+        node,
+        &["channel-close", "--voucher", &voucher_arg],
+    );
     assert!(out.contains("PayChan Closed : false"), "{out}");
     assert!(out.contains("stale"), "{out}");
     assert_eq!(balance(frank, node), f0 + 12_345_678 - MIN_BASE_FEE_BITS);
@@ -478,7 +493,8 @@ fn a_registered_co_pilot_cancels_and_a_sub_bit_voucher_closes_a_channel() {
         ],
     );
     let mid = field(&out, voucher_line);
-    let out = cli(&frank_w, node, &["channel-close", "--voucher", &mid]);
+    let mid_arg = write_voucher_arg("mid", &mid);
+    let out = cli(&frank_w, node, &["channel-close", "--voucher", &mid_arg]);
     assert!(out.contains("PayChan Closed : true"), "{out}");
     assert_eq!(
         balance(frank, node),
@@ -507,7 +523,8 @@ fn a_registered_co_pilot_cancels_and_a_sub_bit_voucher_closes_a_channel() {
         ],
     );
     let last = field(&out, voucher_line);
-    let out = cli(&frank_w, node, &["channel-close", "--voucher", &last]);
+    let last_arg = write_voucher_arg("last", &last);
+    let out = cli(&frank_w, node, &["channel-close", "--voucher", &last_arg]);
     assert!(out.contains("PayChan Closed : true"), "{out}");
     assert_eq!(
         balance(frank, node),
@@ -515,7 +532,7 @@ fn a_registered_co_pilot_cancels_and_a_sub_bit_voucher_closes_a_channel() {
     );
     assert_eq!(balance(erin, node), e4);
     let (ef, ff) = (balance(erin, node), balance(frank, node));
-    let out = cli(&frank_w, node, &["channel-close", "--voucher", &last]);
+    let out = cli(&frank_w, node, &["channel-close", "--voucher", &last_arg]);
     assert!(out.contains("PayChan Closed : false"), "{out}");
     assert!(
         out.contains("already closed") || out.contains("PayChan not found"),

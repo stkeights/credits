@@ -240,6 +240,10 @@ fn hygiene_c_c02_consensus_archival_emits_wal_ignores_local_keys_and_survives_re
     let consensus_excluded =
         ConsensusExcludedAccounts::from_consensus_inputs([committee_kp.address()], []);
 
+    // `EX-05`: `run_post_seal_hygiene_consensus` is STRICTLY root-preserving (zero duplicate
+    // archival outside `EpochSealCommitPlan::commit_into`).
+    let pre_root_a = ledger_a.state_merkle_root();
+    let pre_root_b = ledger_b.state_merkle_root();
     let rep_a = run_post_seal_hygiene_consensus(
         &mut ledger_a,
         EpochId(500),
@@ -257,15 +261,41 @@ fn hygiene_c_c02_consensus_archival_emits_wal_ignores_local_keys_and_survives_re
     )
     .unwrap();
 
-    // Bit-identical consensus output despite divergent node-local keys!
+    // Bit-identical root-preserving hygiene output despite divergent node-local keys!
     assert_eq!(rep_a, rep_b);
+    assert_eq!(ledger_a.state_merkle_root(), pre_root_a);
+    assert_eq!(ledger_b.state_merkle_root(), pre_root_b);
+    assert_eq!(rep_a.dormant_accounts_evicted, 0);
+    assert!(rep_a.archived_batch_roots.is_empty());
+    assert!(rep_a.compacted_retired_eras.is_empty());
+    assert_eq!(rep_a.compacted_wal_records, None);
+    assert!(ledger_a.epoch_mutated_keys.is_empty());
+
+    // Explicit `archive_dormant_root_only_consensus` ignores node-local `excluded_accounts`,
+    // emits atomic `WalRecord::ArchiveRootOnly`, and produces bit-identical roots across nodes!
+    let (roots_a, dust_a, evicted_a) = archive_dormant_root_only_consensus(
+        &mut ledger_a,
+        EpochId(500),
+        &local_cfg_a,
+        &consensus_excluded,
+    )
+    .unwrap();
+    let (roots_b, dust_b, evicted_b) = archive_dormant_root_only_consensus(
+        &mut ledger_b,
+        EpochId(500),
+        &local_cfg_b,
+        &consensus_excluded,
+    )
+    .unwrap();
+    assert_eq!(roots_a, roots_b);
+    assert_eq!(dust_a, dust_b);
+    assert_eq!(evicted_a, evicted_b);
     assert_eq!(ledger_a.state_merkle_root(), ledger_b.state_merkle_root());
     assert_eq!(
         ledger_a.state_merkle_root(),
         ledger_a.compute_state_merkle_root()
     );
-    assert!(rep_a.dormant_accounts_evicted >= 4);
-    assert_eq!(rep_a.compacted_wal_records, None);
+    assert!(evicted_a >= 4);
     assert!(
         ledger_a.record_count() > records_before,
         "RootOnly archival MUST emit atomic WalRecord::ArchiveRootOnly frames to WAL"
@@ -279,7 +309,6 @@ fn hygiene_c_c02_consensus_archival_emits_wal_ignores_local_keys_and_survives_re
     assert!(ledger_a.accounts.contains_key(&committee_kp.address()));
     assert!(ledger_a.accounts.contains_key(&protected_kp.address()));
     assert_eq!(crate::conserved_bits(&ledger_a, 0), Some(supply_before));
-    assert!(ledger_a.epoch_mutated_keys.is_empty());
 
     // Reopen fresh WAL from disk WITHOUT streaming compaction: WalRecord::ArchiveRootOnly replay
     // must recover the bit-identical `state_merkle_root()`!
@@ -297,8 +326,10 @@ fn hygiene_c_c02_consensus_archival_emits_wal_ignores_local_keys_and_survives_re
     assert_eq!(reopened_a.dust_swept_bits, expected_dust);
     assert_eq!(crate::conserved_bits(&reopened_a, 0), Some(supply_before));
 
-    // Also verify `tidy_ledger_after_seal_consensus_only` default entrypoint succeeds cleanly.
+    // Also verify `tidy_ledger_after_seal_consensus_only` default entrypoint is strictly
+    // root-preserving (`EX-05`) and drains `epoch_mutated_keys`.
     let mut ledger_c = setup_node(&dir_c);
+    let root_c_before = ledger_c.state_merkle_root();
     let tidy_rep = tidy_ledger_after_seal_consensus_only(
         &mut ledger_c,
         EpochId(50_000),
@@ -307,7 +338,8 @@ fn hygiene_c_c02_consensus_archival_emits_wal_ignores_local_keys_and_survives_re
         false,
     )
     .unwrap();
-    assert!(tidy_rep.dormant_accounts_evicted >= 1);
+    assert_eq!(tidy_rep.dormant_accounts_evicted, 0);
+    assert_eq!(ledger_c.state_merkle_root(), root_c_before);
     assert!(ledger_c.epoch_mutated_keys.is_empty());
 
     let _ = fs::remove_dir_all(&dir_a);
@@ -322,13 +354,15 @@ fn hygiene_retired_era_compaction_fails_closed_without_note_root_and_never_leaks
     let wal = dir.join("credit.wal");
     let mut ledger = PersistentLedger::open(&wal).unwrap();
 
-    // Seed an active era 1 with retired era 0 missing `retired_era_note_roots[0]`!
+    // Seed an active era 1 with retired era 0.
     let era0_nf = [Fp::new(101), Fp::new(202), Fp::new(303), Fp::new(404)];
     let nf_bytes = digest_bytes(&era0_nf);
     let keyed_nf = pq_nullifier_key(&nf_bytes);
     ledger
-        .append(WalRecord::RecordSpentNullifiers {
-            nullifiers: vec![keyed_nf],
+        .append(WalRecord::RecordPqPoolEraNullifiers {
+            era: 0,
+            keyed_nullifiers: vec![keyed_nf],
+            raw_nullifiers: vec![Hash32(nf_bytes)],
         })
         .unwrap();
     ledger
@@ -337,21 +371,11 @@ fn hygiene_retired_era_compaction_fails_closed_without_note_root_and_never_leaks
             active_era: 1,
             note_acc: Hash32::ZERO,
             backup_root_384: [0u8; 48],
-            retired_era_note_roots: Vec::new(), // intentionally missing!
+            retired_era_note_roots: Vec::new(),
             retired_era_nullifier_roots: Vec::new(),
             revival_nullifiers: Vec::new(),
         })
         .unwrap();
-    ledger
-        .pq_pool_era_nullifiers
-        .entry(0)
-        .or_default()
-        .insert(keyed_nf);
-    ledger
-        .pq_pool_era_raw_nullifiers
-        .entry(0)
-        .or_default()
-        .insert(nf_bytes);
     ledger.mark_era_retired(0, 10);
     assert!(!ledger.epoch_mutated_keys.is_empty());
 
@@ -362,29 +386,23 @@ fn hygiene_retired_era_compaction_fails_closed_without_note_root_and_never_leaks
     };
     let excluded = ConsensusExcludedAccounts::empty();
 
-    // 1. Missing `retired_era_note_roots[0]` MUST fail closed (never pass `Hash32::ZERO`!) AND
-    //    MUST drain `epoch_mutated_keys` so RAM never leaks on error!
-    let err =
+    // `EX-05`: `run_post_seal_hygiene_consensus` NEVER performs unlogged retired-era compaction
+    // outside `EpochSealCommitPlan::commit_into`, preserves `state_merkle_root()` bit-for-bit,
+    // and ALWAYS drains `epoch_mutated_keys`.
+    let root_before = ledger.state_merkle_root();
+    let rep_missing =
         run_post_seal_hygiene_consensus(&mut ledger, EpochId(50), 1_900_000_000, &cfg, &excluded)
-            .expect_err("missing retired_era_note_roots[0] must fail closed");
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            .unwrap();
+    assert!(rep_missing.compacted_retired_eras.is_empty());
+    assert_eq!(ledger.state_merkle_root(), root_before);
     assert!(
         ledger.epoch_mutated_keys.is_empty(),
-        "epoch_mutated_keys must be drained even on error"
+        "epoch_mutated_keys must always be drained"
     );
     assert!(!ledger.is_era_compacted(0));
 
-    // 2. Zero `[0u8; 32]` root MUST also fail closed and drain `epoch_mutated_keys`.
-    ledger.retired_era_note_roots.insert(0, [0u8; 32]);
-    ledger.epoch_mutated_keys.insert(Hash32([0xAA; 32]));
-    let err_zero =
-        run_post_seal_hygiene_consensus(&mut ledger, EpochId(50), 1_900_000_000, &cfg, &excluded)
-            .expect_err("zero retired_era_note_roots[0] must fail closed");
-    assert_eq!(err_zero.kind(), std::io::ErrorKind::InvalidData);
-    assert!(ledger.epoch_mutated_keys.is_empty());
-
-    // 3. Populate real non-zero `retired_era_note_roots[0]` -> compaction succeeds cleanly,
-    //    evicts the nullifier, drains `epoch_mutated_keys`, and survives WAL reopen!
+    // Even when `retired_era_note_roots[0]` IS populated, post-seal hygiene stays strictly
+    // root-preserving because retired-era compaction runs atomically in `EpochSealCommitPlan`!
     ledger
         .append(WalRecord::SetPqPoolMeta {
             total_notes: 1u64 << 32,
@@ -396,21 +414,19 @@ fn hygiene_retired_era_compaction_fails_closed_without_note_root_and_never_leaks
             revival_nullifiers: Vec::new(),
         })
         .unwrap();
+    let root_with_meta = ledger.state_merkle_root();
     let report =
         run_post_seal_hygiene_consensus(&mut ledger, EpochId(50), 1_900_000_000, &cfg, &excluded)
-            .expect("populated retired_era_note_roots[0] compacts cleanly");
-    assert_eq!(report.compacted_retired_eras.len(), 1);
-    assert_eq!(report.compacted_retired_eras[0].0, 0);
-    assert_eq!(report.compacted_retired_eras[0].1, 1);
-    assert_ne!(report.compacted_retired_eras[0].2, [0u8; 32]);
+            .unwrap();
+    assert!(report.compacted_retired_eras.is_empty());
+    assert_eq!(ledger.state_merkle_root(), root_with_meta);
     assert!(ledger.epoch_mutated_keys.is_empty());
-    assert!(ledger.is_era_compacted(0));
+    assert!(!ledger.is_era_compacted(0));
 
     let root = ledger.state_merkle_root();
     drop(ledger);
     let reopened = PersistentLedger::open(&wal).unwrap();
     assert_eq!(reopened.state_merkle_root(), root);
-    assert!(reopened.is_era_compacted(0));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -480,14 +496,24 @@ fn execute_rpc_at_stableswap_batch_auction_atomic_bundle_and_fee_market_4d() {
         Some(supply_initial)
     );
 
-    // 2. Tag 103: `PoolLiquidityWithCurve` (`curve_kind = 1` StableSwap { amp: 100 }).
+    // 2. Tag 103: `PoolLiquidityWithCurve` (`curve_kind = 1` StableSwap { amp: 100 }),
+    //    authenticated via `pool_liquidity_with_curve_digest_u128` + `u128` LP units!
     let liq_salt = [0x02; 16];
-    let liq_units = 10_000_000u64;
-    let liq_xcr = Amount::from_bits(u128::from(liq_units));
-    let (_, _, liq_tx, liq_sig) = sign_pool_liquidity(
-        &chain, &s_alice, false, &asset_id, liq_xcr, liq_units, fee, liq_salt,
-    )
-    .unwrap();
+    let liq_units = 10_000_000u128;
+    let liq_xcr = Amount::from_bits(liq_units);
+    let liq_tx = xcr_contracts::amm_pools::pool_liquidity_with_curve_digest_u128(
+        &chain,
+        false,
+        &alice.address(),
+        &asset_id,
+        liq_xcr,
+        liq_units,
+        1,
+        100,
+        fee,
+        &liq_salt,
+    );
+    let liq_sig = sign_self_contained(&mut alice, liq_tx.as_bytes());
     let liq_req = NodeRpcRequest::PoolLiquidityWithCurve {
         is_remove: false,
         tx_id: liq_tx,
@@ -503,6 +529,45 @@ fn execute_rpc_at_stableswap_batch_auction_atomic_bundle_and_fee_market_4d() {
         signature_bytes: liq_sig.clone(),
     };
     assert!(is_stage2_rpc_request(&liq_req));
+
+    // Legacy `sign_pool_liquidity` digest (without curve binding) MUST be rejected on Tag 103!
+    let (_, _, legacy_tx, legacy_sig) = sign_pool_liquidity(
+        &chain,
+        &s_alice,
+        false,
+        &asset_id,
+        liq_xcr,
+        liq_units as u64,
+        fee,
+        liq_salt,
+    )
+    .unwrap();
+    let legacy_signed_curve_req = NodeRpcRequest::PoolLiquidityWithCurve {
+        is_remove: false,
+        tx_id: legacy_tx,
+        provider: alice.address(),
+        provider_pubkey: alice.public_key(),
+        asset_id,
+        xcr_amount: liq_xcr,
+        asset_units_or_lp_shares: liq_units,
+        curve_kind: 1,
+        stableswap_amp: 100,
+        fee,
+        salt: liq_salt,
+        signature_bytes: legacy_sig,
+    };
+    let out_legacy_sig = executor
+        .execute_rpc_at_with_env(
+            &mut ledger,
+            &legacy_signed_curve_req,
+            epoch,
+            now_unix,
+            &rules,
+            &mut env,
+        )
+        .unwrap();
+    assert!(!out_legacy_sig.mutated && !is_accepted(&out_legacy_sig.response));
+
     let out_liq = executor
         .execute_rpc_at_with_env(&mut ledger, &liq_req, epoch, now_unix, &rules, &mut env)
         .unwrap();
@@ -613,6 +678,15 @@ fn execute_rpc_at_stableswap_batch_auction_atomic_bundle_and_fee_market_4d() {
         &ct_hash,
         bond_fee,
     );
+    let commit_sig = sign_self_contained(&mut bob, commit_id.as_bytes());
+    let expected_refundable_bond = bond_fee
+        .checked_sub(
+            xcr_state_transition::orders::batch_auction_commit_protocol_fee(
+                commit_sig.len(),
+                &xcr_state_transition::Ctx::new(&rules, now_unix),
+            ),
+        )
+        .unwrap();
     let commit_req = NodeRpcRequest::SubmitBatchAuctionCommit {
         commit_id,
         owner: bob.address(),
@@ -621,7 +695,7 @@ fn execute_rpc_at_stableswap_batch_auction_atomic_bundle_and_fee_market_4d() {
         commit_wave,
         ciphertext_hash: ct_hash,
         bond_fee,
-        signature_bytes: sign_self_contained(&mut bob, commit_id.as_bytes()),
+        signature_bytes: commit_sig,
     };
     let out_commit = executor
         .execute_rpc_at_with_env(&mut ledger, &commit_req, epoch, now_unix, &rules, &mut env)
@@ -631,7 +705,10 @@ fn execute_rpc_at_stableswap_batch_auction_atomic_bundle_and_fee_market_4d() {
         "{:?}",
         out_commit.response
     );
-    assert_eq!(ledger.locked_state_bond(&commit_id), bond_fee.bits());
+    assert_eq!(
+        ledger.locked_state_bond(&commit_id),
+        expected_refundable_bond.bits()
+    );
 
     // Tag 118: `GetFeeMarket4D` returns exact 4D prices and live `locked_bond_bits`!
     let fm_obj_req = NodeRpcRequest::GetFeeMarket4D {
@@ -651,7 +728,7 @@ fn execute_rpc_at_stableswap_batch_auction_atomic_bundle_and_fee_market_4d() {
             state_growth_price_bits: market_4d.state_bond_bits_per_entry,
             verify_price_bits: market_4d.compute_unit_price_bits,
             state_bond_per_byte_bits: market_4d.state_bond_bits_per_entry,
-            locked_bond_bits: bond_fee.bits(),
+            locked_bond_bits: expected_refundable_bond.bits(),
         }
     );
     let fm_acct_req = NodeRpcRequest::GetFeeMarket4D {
@@ -663,7 +740,8 @@ fn execute_rpc_at_stableswap_batch_auction_atomic_bundle_and_fee_market_4d() {
         .unwrap();
     assert!(matches!(
         out_fm_acct.response,
-        NodeRpcResponse::FeeMarket4DInfo { locked_bond_bits, .. } if locked_bond_bits == bond_fee.bits()
+        NodeRpcResponse::FeeMarket4DInfo { locked_bond_bits, .. }
+            if locked_bond_bits == expected_refundable_bond.bits()
     ));
 
     // Wrong salt on reveal (at next epoch `epoch + 1`) MUST fail closed and keep commit intact!
@@ -687,7 +765,10 @@ fn execute_rpc_at_stableswap_batch_auction_atomic_bundle_and_fee_market_4d() {
         )
         .unwrap();
     assert!(!out_bad_rev.mutated && !is_accepted(&out_bad_rev.response));
-    assert_eq!(ledger.locked_state_bond(&commit_id), bond_fee.bits());
+    assert_eq!(
+        ledger.locked_state_bond(&commit_id),
+        expected_refundable_bond.bits()
+    );
 
     // Honest reveal at `reveal_epoch` refunds bond atomically and consumes commit!
     let good_reveal = NodeRpcRequest::RevealBatchAuctionOrder {
@@ -1103,6 +1184,33 @@ fn execute_rpc_at_agent_quota_revive_multisig_escape_cross_shard_extension_and_o
     let revive_digest = archival_revival_signing_digest(&chain, &tree.root(), &proved_leaf);
     let revive_sig = sign_self_contained(&mut sleeper, revive_digest.as_bytes());
     let revival_nf = proved_leaf.revival_nullifier(&tree.root());
+    // `HI-14`: Non-zero `fee` on `ReviveArchivedAccount` MUST be rejected fail-closed!
+    let bad_fee_revive_req = NodeRpcRequest::ReviveArchivedAccount {
+        tx_id: revival_nf,
+        archive_root: tree.root(),
+        leaf_bytes: proved_leaf.to_bytes().to_vec(),
+        inclusion_proof_bytes: proof_bytes.clone(),
+        key_bundle_bytes: sleeper.hybrid_key_bundle().unwrap().to_bytes(),
+        auth_signature_bytes: revive_sig.clone(),
+        fee: Amount::from_bits(1_000),
+    };
+    let out_revive_bad_fee = executor
+        .execute_rpc_at_with_env(
+            &mut ledger,
+            &bad_fee_revive_req,
+            epoch,
+            now_unix,
+            &rules,
+            &mut env,
+        )
+        .unwrap();
+    assert!(
+        !out_revive_bad_fee.mutated && !is_accepted(&out_revive_bad_fee.response),
+        "HI-14: ReviveArchivedAccount with non-zero fee must be rejected: {:?}",
+        out_revive_bad_fee.response
+    );
+    assert!(!ledger.accounts.contains_key(&sleeper.address()));
+
     let revive_req = NodeRpcRequest::ReviveArchivedAccount {
         tx_id: revival_nf,
         archive_root: tree.root(),
@@ -1156,12 +1264,13 @@ fn execute_rpc_at_agent_quota_revive_multisig_escape_cross_shard_extension_and_o
         .position(|k| matches!(k, EscapeKeyKind::SlhDsa256sKey(_)))
         .unwrap() as u8;
 
+    let reg_esc_fee = Amount::from_bits(rules.min_base_fee_bits.max(10_000) * 64);
     let reg_esc_digest = escape_root_register_digest_for(
         &chain,
         &msig_addr,
         &msig_pk,
         &esc_policy.commitment(),
-        fee,
+        reg_esc_fee,
         false,
     );
     let s0 = msig_policy
@@ -1174,12 +1283,69 @@ fn execute_rpc_at_agent_quota_revive_multisig_escape_cross_shard_extension_and_o
         .combine(&[s0, s1], reg_esc_digest.as_bytes())
         .unwrap()
         .to_bytes();
+    // S1-01 regression: raw multisig signature without FORS member PoP envelope MUST be rejected!
+    let raw_no_pop_req = NodeRpcRequest::RegisterMultisigEscapePolicy {
+        account: msig_addr,
+        presented_pubkey: msig_pk,
+        policy_bytes: esc_policy.encode(),
+        fee: reg_esc_fee,
+        multisig_sig_bytes: reg_esc_sig.clone(),
+    };
+    let out_no_pop = executor
+        .execute_rpc_at_with_env(
+            &mut ledger,
+            &raw_no_pop_req,
+            epoch,
+            now_unix,
+            &rules,
+            &mut env,
+        )
+        .unwrap();
+    assert!(
+        !out_no_pop.mutated && !is_accepted(&out_no_pop.response),
+        "S1-01: FORS escape member registration without PoP envelope must be rejected: {:?}",
+        out_no_pop.response
+    );
+
+    struct MemForsSink(u32);
+    impl xcr_crypto::DurableForsSink for MemForsSink {
+        type Error = &'static str;
+        fn persist_used_signatures_bytes(
+            &mut self,
+            _root: Hash32,
+            next_count: u32,
+            _max_count: u32,
+            _encoded_state: &[u8],
+        ) -> Result<(), Self::Error> {
+            self.0 = next_count;
+            Ok(())
+        }
+    }
+    let mut fors_sink = MemForsSink(0);
+    let mut fors_guard = xcr_crypto::ForsLeafGuard::new_for_key(escape_fors.public_key().root, 0);
+    let fors_pop_bytes = xcr_contracts::key_rotation::sign_escape_root_pop_durable(
+        &chain,
+        &msig_addr,
+        &mut escape_fors,
+        &mut fors_guard,
+        &mut fors_sink,
+    )
+    .unwrap();
+    let reg_esc_sig_with_pops =
+        xcr_contracts::key_rotation::encode_multisig_escape_reg_sig_with_pops(
+            &reg_esc_sig,
+            &[xcr_contracts::key_rotation::MultisigEscapeMemberPop {
+                member_index: fors_idx,
+                pop_sig_bytes: fors_pop_bytes,
+            }],
+        )
+        .unwrap();
     let reg_esc_req = NodeRpcRequest::RegisterMultisigEscapePolicy {
         account: msig_addr,
         presented_pubkey: msig_pk,
         policy_bytes: esc_policy.encode(),
-        fee,
-        multisig_sig_bytes: reg_esc_sig,
+        fee: reg_esc_fee,
+        multisig_sig_bytes: reg_esc_sig_with_pops,
     };
     let out_reg_esc = executor
         .execute_rpc_at_with_env(&mut ledger, &reg_esc_req, epoch, now_unix, &rules, &mut env)
@@ -1988,6 +2154,14 @@ fn rb1_crit_03_commit_reveal_blocks_mitm_replay_missing_pool_and_forged_wave() {
     assert!(!out_bad_wave.mutated && !is_accepted(&out_bad_wave.response));
 
     // 5. Honest commit succeeds, then caller-forged `reveal_wave != now_epoch` MUST be rejected!
+    let expected_refundable_bond = bond_fee
+        .checked_sub(
+            xcr_state_transition::orders::batch_auction_commit_protocol_fee(
+                valid_sig.len(),
+                &xcr_state_transition::Ctx::new(&rules, now_unix),
+            ),
+        )
+        .unwrap();
     let good_commit = NodeRpcRequest::SubmitBatchAuctionCommit {
         commit_id,
         owner: alice.address(),
@@ -2023,7 +2197,10 @@ fn rb1_crit_03_commit_reveal_blocks_mitm_replay_missing_pool_and_forged_wave() {
         )
         .unwrap();
     assert!(!out_forged_rev.mutated && !is_accepted(&out_forged_rev.response));
-    assert_eq!(ledger.locked_state_bond(&commit_id), bond_fee.bits());
+    assert_eq!(
+        ledger.locked_state_bond(&commit_id),
+        expected_refundable_bond.bits()
+    );
 
     // Honest reveal at `epoch + 1` succeeds and refunds bond!
     let out_honest_rev = executor
@@ -2257,36 +2434,35 @@ fn rb1_crit_05_hygiene_skips_unbacked_retired_era_compaction_and_rolls_back_on_e
     assert!(!ledger.is_era_compacted(0));
     ledger.abort_group().unwrap();
 
-    // 3. Multi-era failure rollback: Era 0 is valid, Era 1 is missing its raw RPO nullifier ->
-    //    Era 1 fails inside the compaction loop, and Era 0 MUST roll back bit-for-bit!
+    // 3. `EX-05`: Even with `persist_wal_compaction = true` and a retired era missing its raw RPO
+    //    nullifier, `run_post_seal_hygiene_consensus` NEVER performs unlogged retired-era
+    //    compaction (delegated strictly to WAL-atomic `EpochSealCommitPlan::commit_into`) and
+    //    leaves `state_merkle_root()` bit-identical!
     ledger
         .pq_pool_era_nullifiers
         .entry(1)
         .or_default()
         .insert(keyed1);
-    // Intentionally omit `pq_pool_era_raw_nullifiers[1]` so Era 1 fails after Era 0 succeeded!
     ledger.mark_era_retired(1, 10);
     ledger.recompute_state_tree();
-    let root_before_multi_fail = ledger.state_merkle_root();
+    let root_before_hygiene = ledger.state_merkle_root();
 
-    let err_multi = run_post_seal_hygiene_consensus(
+    let rep_strict = run_post_seal_hygiene_consensus(
         &mut ledger,
         EpochId(50),
         1_900_000_000,
         &cfg_wal,
         &ConsensusExcludedAccounts::empty(),
     )
-    .expect_err("Era 1 missing raw RPO nullifier must fail closed");
-    assert_eq!(err_multi.kind(), std::io::ErrorKind::InvalidData);
-    assert!(
-        !ledger.is_era_compacted(0),
-        "Era 0 must roll back when Era 1 fails"
-    );
+    .unwrap();
+    assert!(rep_strict.compacted_retired_eras.is_empty());
+    assert!(!ledger.is_era_compacted(0));
+    assert!(!ledger.is_era_compacted(1));
     assert!(ledger.spent_nullifiers.contains(&keyed0));
     assert_eq!(
         ledger.state_merkle_root(),
-        root_before_multi_fail,
-        "state_merkle_root must roll back bit-for-bit on failed retired-era compaction"
+        root_before_hygiene,
+        "EX-05: run_post_seal_hygiene_consensus must keep state_merkle_root() bit-identical"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -2749,6 +2925,12 @@ fn rb4_high_01_batch_auction_commit_reveal_atomic_stage_restart_sync_and_window_
         &ct_hash,
         bond_fee,
     );
+    let commit_sig = sign_self_contained(&mut alice, commit_id.as_bytes());
+    let commit_proto_fee = xcr_state_transition::orders::batch_auction_commit_protocol_fee(
+        commit_sig.len(),
+        &xcr_state_transition::Ctx::new(&rules, now_unix),
+    );
+    let expected_refundable_bond = bond_fee.checked_sub(commit_proto_fee).unwrap();
     let commit_req = NodeRpcRequest::SubmitBatchAuctionCommit {
         commit_id,
         owner: alice.address(),
@@ -2757,7 +2939,7 @@ fn rb4_high_01_batch_auction_commit_reveal_atomic_stage_restart_sync_and_window_
         commit_wave: epoch.0,
         ciphertext_hash: ct_hash,
         bond_fee,
-        signature_bytes: sign_self_contained(&mut alice, commit_id.as_bytes()),
+        signature_bytes: commit_sig,
     };
 
     // 1. Node A executes commit inside `execute_atomic_operation` (`has_open_stage() == true`)!
@@ -2869,7 +3051,10 @@ fn rb4_high_01_batch_auction_commit_reveal_atomic_stage_restart_sync_and_window_
             )
             .unwrap();
         assert!(!out_same.mutated && !is_accepted(&out_same.response));
-        assert_eq!(ledger_b.locked_state_bond(&commit_id), bond_fee.bits());
+        assert_eq!(
+            ledger_b.locked_state_bond(&commit_id),
+            expected_refundable_bond.bits()
+        );
     }
 
     // 5. Expired late reveal (`E + 2`) MUST be deterministically rejected without refunding bond!
@@ -2896,7 +3081,10 @@ fn rb4_high_01_batch_auction_commit_reveal_atomic_stage_restart_sync_and_window_
             )
             .unwrap();
         assert!(!out_late.mutated && !is_accepted(&out_late.response));
-        assert_eq!(ledger_b.locked_state_bond(&commit_id), bond_fee.bits());
+        assert_eq!(
+            ledger_b.locked_state_bond(&commit_id),
+            expected_refundable_bond.bits()
+        );
     }
 
     // 6. Next-epoch reveal (`E + 1`) succeeds across ALL three nodes:
@@ -2975,7 +3163,7 @@ fn rb4_high_01_batch_auction_commit_reveal_atomic_stage_restart_sync_and_window_
         assert_eq!(led.locked_state_bond(&commit_id), 0);
         assert_eq!(
             led.accounts[&alice.address()].state.balance,
-            alice_bal_before
+            alice_bal_before.checked_sub(commit_proto_fee).unwrap()
         );
     }
 
@@ -3190,6 +3378,667 @@ fn rb4_low_01_promote_cold_accounts_coverage_and_recursion_depth_cap() {
         "RB4-LOW-01: recursion depth cap (4) MUST halt before layer 12 without stack overflow"
     );
     assert!(!ledger.accounts.contains_key(&kp_depth_deep.address()));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression (`CR-17` & `DM-B4`): proves with `cold_eviction_enabled = true` that:
+/// 1. `hygiene::evict_cold_accounts` protects active handle owners, open book-order makers, and
+///    active contract-referenced accounts while evicting idle accounts.
+/// 2. Even when referenced accounts ARE cold-evicted in `DiskStateStore` (e.g., cold-booted or
+///    snapshot-synced node), handle expiry (`release_abandoned_handles_at_epoch`), cancellable
+///    send settlement (`settle_due_cancellable_sends`), orderbook crossing (`PlaceOrder` and
+///    `BestPriceSwap`), `VetoGroupPledge`, and `OP_VERIFY_EXTENSION_BATCH` inside
+///    `SubmitConsensusTx` promote every required account and produce 100% bit-identical
+///    `state_merkle_root()` on cold-evicted vs full-RAM nodes!
+#[test]
+fn cr17_cold_evicted_sweeps_orderbook_veto_and_extension_match_full_ram_bit_for_bit() {
+    use crate::exchange::HANDLE_SWEEP_EVERY_EPOCHS;
+    use xcr_contracts::cancellable_sends::sign_cancellable_send;
+    use xcr_contracts::extension_rollup::ExtensionBatchSubmission;
+    use xcr_contracts::group_pledges::sign_group_pledge_join;
+    use xcr_contracts::milestone_pledges::{
+        Tranche, sign_group_pledge_veto, sign_milestone_pledge_create,
+    };
+    use xcr_contracts::order_book::LimitOrder;
+    use xcr_contracts::smart_order_router::sign_best_price_swap;
+    use xcr_contracts::tokens::sign_token_send;
+    use xcr_state::StoredOnchainHandle;
+
+    let dir = temp_dir("cr17_cold_parity");
+    let wal_ram = dir.join("ram.wal");
+    let wal_cold = dir.join("cold.wal");
+    let disk_dir = dir.join("disk_state");
+    let (chain, rules) = dev_chain_and_rules();
+    let executor = LedgerExecutor::for_network(NetworkProfile::LocalDevnet);
+    let now_unix = 1_900_000_000u64;
+    let epoch = EpochId(10);
+    let fee = Amount::from_bits(rules.min_base_fee_bits.max(10_000) * 64);
+
+    let s_alice = [0xA1u8; 32];
+    let s_bob = [0xB2u8; 32];
+    let s_carol = [0xC3u8; 32];
+    let s_maker1 = [0xD4u8; 32];
+    let s_maker2 = [0xE5u8; 32];
+    let s_taker = [0xF6u8; 32];
+    let s_creator = [0x17u8; 32];
+    let s_benef = [0x28u8; 32];
+    let s_backer1 = [0x39u8; 32];
+    let s_backer2 = [0x4Au8; 32];
+    let s_ext_owner = [0x5Bu8; 32];
+    let s_withdraw_recip = [0x6Cu8; 32];
+    let s_idle = [0x7Du8; 32];
+
+    let alice = account_keypair(&s_alice);
+    let bob = account_keypair(&s_bob);
+    let carol = account_keypair(&s_carol);
+    let maker1 = account_keypair(&s_maker1);
+    let maker2 = account_keypair(&s_maker2);
+    let taker = account_keypair(&s_taker);
+    let creator = account_keypair(&s_creator);
+    let benef = account_keypair(&s_benef);
+    let backer1 = account_keypair(&s_backer1);
+    let backer2 = account_keypair(&s_backer2);
+    let ext_owner = account_keypair(&s_ext_owner);
+    let withdraw_recip = account_keypair(&s_withdraw_recip);
+    let idle = account_keypair(&s_idle);
+
+    let initial_accounts = [
+        (&alice, Amount::from_credits(500).unwrap()),
+        (&bob, Amount::ZERO),
+        (&carol, Amount::from_credits(10).unwrap()),
+        (&maker1, Amount::from_credits(100).unwrap()),
+        (&maker2, Amount::from_credits(100).unwrap()),
+        (&taker, Amount::from_credits(500).unwrap()),
+        (&creator, Amount::from_credits(100).unwrap()),
+        (&benef, Amount::from_credits(10).unwrap()),
+        (&backer1, Amount::from_credits(200).unwrap()),
+        (&backer2, Amount::from_credits(200).unwrap()),
+        (&ext_owner, Amount::from_credits(200).unwrap()),
+        (&withdraw_recip, Amount::from_credits(5).unwrap()),
+        (&idle, Amount::from_credits(1).unwrap()),
+    ];
+    let total_minted = initial_accounts
+        .iter()
+        .fold(Amount::ZERO, |acc, (_, b)| acc.checked_add(*b).unwrap());
+
+    let mut seed = vec![WalRecord::RecordEpochSettlement {
+        epoch: EpochId(1),
+        minted_emission: total_minted,
+        worker_fees: Amount::ZERO,
+        burned_fees: Amount::ZERO,
+        payouts: Vec::new(),
+    }];
+    for (kp, bal) in &initial_accounts {
+        let mut st = AccountState::new(*bal, Amount::from_credits(1_000).unwrap());
+        st.last_touched_epoch = EpochId(1);
+        seed.push(WalRecord::UpsertAccount {
+            address: kp.address(),
+            public_key: kp.public_key(),
+            state: st,
+        });
+    }
+    // Seed handles: funded `alice` owns `@alice.xcr`, empty abandoned `bob` owns `@bob.xcr`.
+    seed.push(WalRecord::UpsertHandle {
+        tx_id: Hash32([0xA1; 32]),
+        handle: StoredOnchainHandle {
+            name: "alice.xcr".to_owned(),
+            owner: alice.address(),
+            owner_pubkey: alice.public_key(),
+            stealth_uri: String::new(),
+            owner_since_epoch: 1,
+        },
+        account_updates: Vec::new(),
+        fee_burned: Amount::ZERO,
+    });
+    seed.push(WalRecord::UpsertHandle {
+        tx_id: Hash32([0xB2; 32]),
+        handle: StoredOnchainHandle {
+            name: "bob.xcr".to_owned(),
+            owner: bob.address(),
+            owner_pubkey: bob.public_key(),
+            stealth_uri: String::new(),
+            owner_since_epoch: 1,
+        },
+        account_updates: Vec::new(),
+        fee_burned: Amount::ZERO,
+    });
+
+    let mut ram = PersistentLedger::open(&wal_ram).unwrap();
+    let mut cold = PersistentLedger::open_with_disk_state(
+        &wal_cold,
+        &disk_dir,
+        xcr_wal_store::DiskStateStoreConfig::default(),
+    )
+    .unwrap();
+    ram.append_batch(seed.clone()).unwrap();
+    cold.append_batch(seed).unwrap();
+    cold.set_cold_eviction_enabled(true);
+
+    // Helper: run an RPC on BOTH `ram` and `cold` and assert accepted + bit-identical root.
+    let mut fees_ram = 0i128;
+    let mut fees_cold = 0i128;
+    let exec_both = |ram: &mut PersistentLedger,
+                     cold: &mut PersistentLedger,
+                     fees_ram: &mut i128,
+                     fees_cold: &mut i128,
+                     req: &NodeRpcRequest,
+                     ep: EpochId,
+                     ts: u64| {
+        let mut env_r = RpcExecutionEnv::with_fees(fees_ram);
+        let mut env_c = RpcExecutionEnv::with_fees(fees_cold);
+        let out_r = executor
+            .execute_rpc_at_with_env(ram, req, ep, ts, &rules, &mut env_r)
+            .unwrap();
+        let out_c = executor
+            .execute_rpc_at_with_env(cold, req, ep, ts, &rules, &mut env_c)
+            .unwrap();
+        assert!(
+            out_r.mutated && is_accepted(&out_r.response),
+            "ram rejected: {:?}",
+            out_r.response
+        );
+        assert!(
+            out_c.mutated && is_accepted(&out_c.response),
+            "cold rejected: {:?}",
+            out_c.response
+        );
+        assert_eq!(cold.state_merkle_root(), ram.state_merkle_root());
+    };
+
+    // Evict idle accounts first so `cold.has_cold_evicted_accounts() == true`.
+    let evicted0 = crate::hygiene::evict_cold_accounts(&mut cold, 0, &BTreeSet::new()).unwrap();
+    assert!(evicted0 >= 1);
+    assert!(cold.has_cold_evicted_accounts());
+    // Active handle owners MUST stay protected from eviction!
+    assert!(cold.accounts.contains_key(&alice.address()));
+    assert!(cold.accounts.contains_key(&bob.address()));
+    assert!(!cold.accounts.contains_key(&idle.address()));
+
+    // Helper: flush all hot accounts durably into `DiskStateStore` and remove `addrs` from hot
+    // RAM so they are genuinely cold-evicted in `DiskStateStore` (simulating a cold-booted or
+    // snapshot-loaded node) while testing sweep & RPC cold-promotion parity!
+    let spill_and_evict = |cold: &mut PersistentLedger, addrs: &[xcr_primitives::Address]| {
+        cold.flush_cold_state_to_disk().unwrap();
+        for addr in addrs {
+            cold.accounts.remove(addr);
+        }
+    };
+
+    // ------------------------------------------------------------------
+    // 1. Handle expiry sweep (`release_abandoned_handles_at_epoch`):
+    //    Simulate a cold-booted node where both handle owners were cold-evicted in `DiskStateStore`.
+    // ------------------------------------------------------------------
+    spill_and_evict(&mut cold, &[alice.address(), bob.address()]);
+    let sweep_epoch = EpochId(
+        (1 + rules.handle_expiry.total_epochs() + 10).div_ceil(HANDLE_SWEEP_EVERY_EPOCHS)
+            * HANDLE_SWEEP_EVERY_EPOCHS,
+    );
+    let freed_ram = crate::exchange::release_abandoned_handles_at_epoch(
+        &rules,
+        &mut ram,
+        sweep_epoch.0,
+        now_unix,
+    )
+    .unwrap();
+    let freed_cold = crate::exchange::release_abandoned_handles_at_epoch(
+        &rules,
+        &mut cold,
+        sweep_epoch.0,
+        now_unix,
+    )
+    .unwrap();
+    assert_eq!(freed_ram.len(), 1);
+    assert_eq!(freed_cold.len(), 1);
+    assert!(ram.handles.contains_key("alice.xcr"));
+    assert!(cold.handles.contains_key("alice.xcr"));
+    assert!(!ram.handles.contains_key("bob.xcr"));
+    assert!(!cold.handles.contains_key("bob.xcr"));
+    assert_eq!(cold.state_merkle_root(), ram.state_merkle_root());
+
+    // ------------------------------------------------------------------
+    // 2. Cancellable send settlement (`settle_due_cancellable_sends`):
+    //    Cold-evict recipient `carol` before settlement sweep!
+    // ------------------------------------------------------------------
+    let csend = sign_cancellable_send(
+        &chain,
+        &s_alice,
+        &carol.address(),
+        Amount::from_credits(5).unwrap(),
+        now_unix + 60,
+        fee,
+        [0x21; 16],
+    )
+    .unwrap();
+    let csend_req = NodeRpcRequest::CreateCancellableSend {
+        send_id: csend.send_id,
+        sender: csend.sender,
+        sender_pubkey: csend.sender_pubkey,
+        recipient: csend.recipient,
+        amount: csend.amount,
+        cancel_until_unix: csend.cancel_until_unix,
+        fee: csend.fee,
+        salt: csend.salt,
+        sig: csend.sig,
+    };
+    exec_both(
+        &mut ram,
+        &mut cold,
+        &mut fees_ram,
+        &mut fees_cold,
+        &csend_req,
+        epoch,
+        now_unix,
+    );
+    spill_and_evict(&mut cold, &[carol.address()]);
+    let settle_at = now_unix + 60 + rules.cancel_window.settle_grace_secs + 10;
+    let settled_ram =
+        crate::cancellable_sends::settle_due_cancellable_sends(&mut ram, &rules, settle_at)
+            .unwrap();
+    let settled_cold =
+        crate::cancellable_sends::settle_due_cancellable_sends(&mut cold, &rules, settle_at)
+            .unwrap();
+    assert_eq!(settled_ram, 1);
+    assert_eq!(settled_cold, 1);
+    assert_eq!(
+        cold.accounts[&carol.address()].state.balance,
+        ram.accounts[&carol.address()].state.balance
+    );
+    assert_eq!(cold.state_merkle_root(), ram.state_merkle_root());
+
+    // ------------------------------------------------------------------
+    // 3. Orderbook crossing (`PlaceOrder` & `BestPriceSwap`):
+    //    Issue token, transfer to `maker1` and `maker2`, post resting Asks, cold-evict makers,
+    //    then cross both via `PlaceOrder` and `BestPriceSwap`!
+    // ------------------------------------------------------------------
+    let tok = TokenIssue::sign_new(&chain, &s_alice, "GOLD", 1_000, 0, fee, [0x31; 16]).unwrap();
+    let asset_id = tok.asset_id;
+    let issue_req = NodeRpcRequest::IssueToken {
+        asset_id,
+        issuer: tok.issuer,
+        issuer_pubkey: tok.issuer_pubkey,
+        ticker: tok.ticker,
+        decimals: tok.decimals,
+        total_supply: tok.total_supply as u64,
+        fee: tok.fee,
+        salt: tok.salt,
+        signature_bytes: tok.signature_bytes,
+    };
+    exec_both(
+        &mut ram,
+        &mut cold,
+        &mut fees_ram,
+        &mut fees_cold,
+        &issue_req,
+        epoch,
+        now_unix,
+    );
+    for (recip, salt) in [
+        (maker1.address(), [0x32; 16]),
+        (maker2.address(), [0x33; 16]),
+    ] {
+        let (snd, spk, xid, xsig) =
+            sign_token_send(&chain, &s_alice, &asset_id, &recip, 200, fee, salt);
+        let send_tok_req = NodeRpcRequest::SendToken {
+            xfer_id: xid,
+            asset_id,
+            sender: snd,
+            sender_pubkey: spk,
+            recipient: recip,
+            units: 200,
+            fee,
+            salt,
+            signature_bytes: xsig,
+        };
+        exec_both(
+            &mut ram,
+            &mut cold,
+            &mut fees_ram,
+            &mut fees_cold,
+            &send_tok_req,
+            epoch,
+            now_unix,
+        );
+    }
+
+    let ask1 = LimitOrder::sign_new(
+        &chain,
+        &s_maker1,
+        asset_id,
+        true,
+        50,
+        10_000_000_000,
+        false,
+        fee,
+        [0x34; 16],
+    )
+    .unwrap();
+    let ask1_req = NodeRpcRequest::PlaceOrder {
+        order_id: ask1.order_id,
+        maker: ask1.maker,
+        maker_pubkey: ask1.maker_pubkey,
+        asset_id: ask1.asset_id,
+        is_sell_asset: true,
+        asset_units: ask1.asset_units,
+        price_bits_per_unit: ask1.price_bits_per_unit,
+        immediate_or_cancel: false,
+        fee: ask1.fee,
+        salt: ask1.salt,
+        signature_bytes: ask1.signature_bytes,
+    };
+    exec_both(
+        &mut ram,
+        &mut cold,
+        &mut fees_ram,
+        &mut fees_cold,
+        &ask1_req,
+        epoch,
+        now_unix,
+    );
+
+    let ask2 = LimitOrder::sign_new(
+        &chain,
+        &s_maker2,
+        asset_id,
+        true,
+        50,
+        20_000_000_000,
+        false,
+        fee,
+        [0x35; 16],
+    )
+    .unwrap();
+    let ask2_req = NodeRpcRequest::PlaceOrder {
+        order_id: ask2.order_id,
+        maker: ask2.maker,
+        maker_pubkey: ask2.maker_pubkey,
+        asset_id: ask2.asset_id,
+        is_sell_asset: true,
+        asset_units: ask2.asset_units,
+        price_bits_per_unit: ask2.price_bits_per_unit,
+        immediate_or_cancel: false,
+        fee: ask2.fee,
+        salt: ask2.salt,
+        signature_bytes: ask2.signature_bytes,
+    };
+    exec_both(
+        &mut ram,
+        &mut cold,
+        &mut fees_ram,
+        &mut fees_cold,
+        &ask2_req,
+        epoch,
+        now_unix,
+    );
+
+    // Cold-evict BOTH resting makers from hot RAM before crossing!
+    spill_and_evict(&mut cold, &[maker1.address(), maker2.address()]);
+
+    // 3a. Crossing `PlaceOrder` hits cold-evicted `maker1`.
+    let cross_bid = LimitOrder::sign_new(
+        &chain,
+        &s_taker,
+        asset_id,
+        false,
+        50,
+        10_000_000_000,
+        true,
+        fee,
+        [0x36; 16],
+    )
+    .unwrap();
+    let cross_bid_req = NodeRpcRequest::PlaceOrder {
+        order_id: cross_bid.order_id,
+        maker: cross_bid.maker,
+        maker_pubkey: cross_bid.maker_pubkey,
+        asset_id: cross_bid.asset_id,
+        is_sell_asset: false,
+        asset_units: cross_bid.asset_units,
+        price_bits_per_unit: cross_bid.price_bits_per_unit,
+        immediate_or_cancel: true,
+        fee: cross_bid.fee,
+        salt: cross_bid.salt,
+        signature_bytes: cross_bid.signature_bytes,
+    };
+    exec_both(
+        &mut ram,
+        &mut cold,
+        &mut fees_ram,
+        &mut fees_cold,
+        &cross_bid_req,
+        epoch,
+        now_unix,
+    );
+    assert!(cold.accounts.contains_key(&maker1.address()));
+
+    // 3b. `BestPriceSwap` hits cold-evicted `maker2`.
+    let (sw_t, sw_pk, sw_tx, sw_sig) = sign_best_price_swap(
+        &chain,
+        &s_taker,
+        &asset_id,
+        true,
+        1_000_000_000_000,
+        50,
+        fee,
+        [0x37; 16],
+    )
+    .unwrap();
+    let swap_req = NodeRpcRequest::BestPriceSwap {
+        tx_id: sw_tx,
+        trader: sw_t,
+        trader_pubkey: sw_pk,
+        asset_id,
+        is_buy_asset: true,
+        amount_in_bits_or_units: 1_000_000_000_000,
+        min_out_units_or_bits: 50,
+        fee,
+        salt: [0x37; 16],
+        signature_bytes: sw_sig,
+    };
+    exec_both(
+        &mut ram,
+        &mut cold,
+        &mut fees_ram,
+        &mut fees_cold,
+        &swap_req,
+        epoch,
+        now_unix,
+    );
+    assert!(cold.accounts.contains_key(&maker2.address()));
+
+    // ------------------------------------------------------------------
+    // 4. `VetoGroupPledge`:
+    //    Fund milestone pledge with `backer1` + `backer2`, cold-evict `backer2` & `creator` &
+    //    `benef`, then trigger veto refund -> all backers refunded with bit-identical root!
+    // ------------------------------------------------------------------
+    let tranches = vec![
+        Tranche {
+            share_bps: 5_000,
+            unlock_unix: 0,
+        },
+        Tranche {
+            share_bps: 5_000,
+            unlock_unix: now_unix + 1_000,
+        },
+    ];
+    let (mp_creator, mp_pk, mp_id, mp_sig) = sign_milestone_pledge_create(
+        &chain,
+        &s_creator,
+        &benef.address(),
+        "Cold parity pledge",
+        Amount::from_credits(40).unwrap(),
+        now_unix + 200,
+        &tranches,
+        fee,
+        [0x41; 16],
+    )
+    .unwrap();
+    let create_mp_req = NodeRpcRequest::CreateMilestonePledge {
+        group_pledge_id: mp_id,
+        creator: mp_creator,
+        creator_pubkey: mp_pk,
+        beneficiary: benef.address(),
+        title: "Cold parity pledge".to_owned(),
+        goal_amount: Amount::from_credits(40).unwrap(),
+        deadline_unix: now_unix + 200,
+        tranches: tranches
+            .iter()
+            .map(|t| (t.share_bps, t.unlock_unix))
+            .collect(),
+        fee,
+        salt: [0x41; 16],
+        signature_bytes: mp_sig,
+    };
+    exec_both(
+        &mut ram,
+        &mut cold,
+        &mut fees_ram,
+        &mut fees_cold,
+        &create_mp_req,
+        epoch,
+        now_unix,
+    );
+    for (seed, amt, salt) in [
+        (&s_backer1, Amount::from_credits(25).unwrap(), [0x42; 16]),
+        (&s_backer2, Amount::from_credits(15).unwrap(), [0x43; 16]),
+    ] {
+        let (b_addr, b_pk, pid, psig) =
+            sign_group_pledge_join(&chain, seed, &mp_id, amt, fee, salt);
+        let join_req = NodeRpcRequest::JoinGroupPledge {
+            pledge_id: pid,
+            group_pledge_id: mp_id,
+            backer: b_addr,
+            backer_pubkey: b_pk,
+            amount: amt,
+            fee,
+            salt,
+            signature_bytes: psig,
+        };
+        exec_both(
+            &mut ram,
+            &mut cold,
+            &mut fees_ram,
+            &mut fees_cold,
+            &join_req,
+            epoch,
+            now_unix,
+        );
+    }
+
+    // Settle the first milestone tranche at funding (also verifying `settle_milestone_pledges`
+    // promotes cold-evicted `benef` bit-identically!), then cold-evict `backer2` (non-acting
+    // pledge backer!), `creator`, and `benef` before `backer1` casts the >50% veto that
+    // immediately refunds ALL backers!
+    spill_and_evict(&mut cold, &[benef.address()]);
+    let mp_settled_ram = crate::contracts::settle_milestone_pledges(&mut ram, now_unix).unwrap();
+    let mp_settled_cold = crate::contracts::settle_milestone_pledges(&mut cold, now_unix).unwrap();
+    assert_eq!(mp_settled_ram, mp_settled_cold);
+    assert!(mp_settled_ram > 0);
+    assert_eq!(cold.state_merkle_root(), ram.state_merkle_root());
+
+    spill_and_evict(
+        &mut cold,
+        &[backer2.address(), creator.address(), benef.address()],
+    );
+    let (v_addr, v_pk, vid, vsig) =
+        sign_group_pledge_veto(&chain, &s_backer1, &mp_id, false, fee, [0x44; 16]);
+    let veto_req = NodeRpcRequest::VetoGroupPledge {
+        veto_id: vid,
+        group_pledge_id: mp_id,
+        backer: v_addr,
+        backer_pubkey: v_pk,
+        withdraw: false,
+        fee,
+        salt: [0x44; 16],
+        signature_bytes: vsig,
+    };
+    exec_both(
+        &mut ram,
+        &mut cold,
+        &mut fees_ram,
+        &mut fees_cold,
+        &veto_req,
+        epoch,
+        now_unix,
+    );
+    assert!(cold.accounts.contains_key(&backer2.address()));
+    assert_eq!(
+        cold.accounts[&backer2.address()].state.balance,
+        ram.accounts[&backer2.address()].state.balance
+    );
+
+    // ------------------------------------------------------------------
+    // 5. `OP_VERIFY_EXTENSION_BATCH` inside `SubmitConsensusTx`:
+    //    Promote BOTH `ext.owner` and withdrawal recipients from `DiskStateStore`!
+    // ------------------------------------------------------------------
+    let ext_id = Hash32([0xE7; 32]);
+    let ext_entry = ExtensionRegistryEntry::new(
+        ext_id,
+        PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+        Hash32([0x22; 32]),
+        ext_owner.address(),
+        Amount::from_credits(10).unwrap(),
+    );
+    let mut ext_owner_kp = account_keypair(&s_ext_owner);
+    let reg_ext_digest =
+        crate::extension_rollup::register_extension_digest(&chain, &ext_entry, fee);
+    let reg_ext_sig = sign_self_contained(&mut ext_owner_kp, reg_ext_digest.as_bytes());
+    let reg_ext_req = NodeRpcRequest::RegisterExtensionRollup {
+        entry_bytes: ext_entry.encode(),
+        owner_pubkey: ext_owner.public_key(),
+        fee,
+        signature_bytes: reg_ext_sig,
+    };
+    exec_both(
+        &mut ram,
+        &mut cold,
+        &mut fees_ram,
+        &mut fees_cold,
+        &reg_ext_req,
+        epoch,
+        now_unix,
+    );
+
+    // Evict `withdraw_recip` naturally (no contract references it yet) & spill `ext_owner` cold.
+    let _ = crate::hygiene::evict_cold_accounts(&mut cold, 0, &BTreeSet::new()).unwrap();
+    spill_and_evict(&mut cold, &[ext_owner.address(), withdraw_recip.address()]);
+    assert!(!cold.accounts.contains_key(&ext_owner.address()));
+    assert!(!cold.accounts.contains_key(&withdraw_recip.address()));
+
+    let sub = ExtensionBatchSubmission {
+        extension_id: ext_id,
+        batch_nonce: 1,
+        prev_state_root: Hash32([0x22; 32]),
+        new_state_root: Hash32([0x33; 32]),
+        withdrawals: vec![(
+            withdraw_recip.address(),
+            Hash32::ZERO,
+            Amount::from_credits(1).unwrap(),
+        )],
+        proof_suite_id: PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+        proof: vec![0xAA; 16],
+    };
+    let ext_ctx = ConsensusTx {
+        version: CONSENSUS_TX_VERSION_V1,
+        opcode: opcodes::OP_VERIFY_EXTENSION_BATCH,
+        shard_id: 0,
+        chain_id_hash: consensus_chain_id_hash(&chain),
+        expiry_epoch: EpochId(epoch.0 + 100),
+        fee_cap: fee,
+        payload: crate::extension_rollup::encode_extension_batch_payload(&sub, None).unwrap(),
+        access_list: None,
+        builder_tip: None,
+        paymaster_voucher: None,
+        extensions: Vec::new(),
+    };
+    let ext_submit_req = NodeRpcRequest::SubmitConsensusTx {
+        tx_bytes: ext_ctx.encode().unwrap(),
+    };
+    let promoted = promote_cold_accounts_for_rpc(&chain, &mut cold, &ext_submit_req).unwrap();
+    assert!(promoted.contains(&ext_owner.address()));
+    assert!(promoted.contains(&withdraw_recip.address()));
+    assert!(cold.accounts.contains_key(&ext_owner.address()));
+    assert!(cold.accounts.contains_key(&withdraw_recip.address()));
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -141,7 +141,7 @@ pub fn cli_check_cancel(
     )
 }
 
-/// What happened to a plain or metered cheque on chain: [`xcr_sdk::checks::CHECK_STATUS_OPEN`],
+/// What happened to a plain or metered cheque on chain: [`xcr_sdk::cheques::CHECK_STATUS_OPEN`],
 /// `CHECK_STATUS_CASHED` or `CHECK_STATUS_CANCELLED`. `check_id_hex` is the cheque's 64-hex id.
 pub fn cli_check_status(check_id_hex: &str, node_addr: SocketAddr) -> io::Result<u8> {
     let check_id = Hash32::from_bytes(decode_hex32_cli(check_id_hex).ok_or_else(|| {

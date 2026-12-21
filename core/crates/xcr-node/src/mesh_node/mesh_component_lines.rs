@@ -1,3 +1,37 @@
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
 // White-box checks of the mesh modules, run from `mesh_node` so they can call each module's
 // own decisions. A module whose body is only the socket loop is named and not started.
 
@@ -88,7 +122,9 @@ fn commits_line(dir: &Path) -> Result<String, String> {
     tracker.note_epoch_opened(EpochId(4), 1_700_000_000);
     let day = tracker.payment_day(EpochId(4));
     if missing.is_some() || day != Some(1_700_000_000 / 86_400) {
-        return Err("mesh.commits dated a payment before its seal, or dated it on the wrong day".to_owned());
+        return Err(
+            "mesh.commits dated a payment before its seal, or dated it on the wrong day".to_owned(),
+        );
     }
     Ok(format!("mesh.commits missing=none day={}", day.unwrap()))
 }
@@ -309,13 +345,19 @@ fn peer_handlers_line() -> String {
 
 fn peers_line(dir: &Path) -> Result<String, String> {
     let missing = load_saved_peers(dir);
-    fs::write(dir.join(PEERS_FILE), "not-an-address\n127.0.0.1:9730\n").map_err(|e| e.to_string())?;
+    fs::write(dir.join(PEERS_FILE), "not-an-address\n127.0.0.1:9730\n")
+        .map_err(|e| e.to_string())?;
     let parsed = load_saved_peers(dir);
     if !missing.is_empty() || parsed.len() != 1 {
-        return Err("mesh.peers kept a line that is not an address, or dropped a real one".to_owned());
+        return Err(
+            "mesh.peers kept a line that is not an address, or dropped a real one".to_owned(),
+        );
     }
     let heard = peers_heard_within(&BTreeMap::new(), PEER_SEEN_WINDOW);
-    Ok(format!("mesh.peers missing=0 parsed={} heard_empty={heard}", parsed.len()))
+    Ok(format!(
+        "mesh.peers missing=0 parsed={} heard_empty={heard}",
+        parsed.len()
+    ))
 }
 
 fn ponc_miner_line() -> String {
@@ -354,9 +396,7 @@ fn rate_limits_line() -> String {
             allowed += 1;
         }
     }
-    format!(
-        "mesh.rate_limits allowed={allowed} cap={ACCOUNT_REGISTRATIONS_PER_MINUTE}"
-    )
+    format!("mesh.rate_limits allowed={allowed} cap={ACCOUNT_REGISTRATIONS_PER_MINUTE}")
 }
 
 fn seal_agreement_line() -> String {
@@ -380,7 +420,8 @@ fn seal_chain_line() -> String {
 
 fn seal_snapshot_line() -> String {
     let bad = seal_snapshot_store::decode_snapshot(&[]).is_none();
-    let magic = seal_snapshot_store::decode_snapshot(b"not a snapshot and not long enough!!").is_none();
+    let magic =
+        seal_snapshot_store::decode_snapshot(b"not a snapshot and not long enough!!").is_none();
     format!("mesh.seal_snapshot_store empty_refused={bad} garbage_refused={magic}")
 }
 
@@ -392,7 +433,8 @@ fn side_log_line(dir: &Path) -> Result<String, String> {
         return Err("mesh.side_log read records from a file with the wrong magic".to_owned());
     }
     let fresh = dir.join("probe-fresh.side");
-    let (mut log, bodies) = side_log::SideLog::open(fresh.clone(), *b"GOODMAG1", "XCR.RELEASE.SUITE").unwrap();
+    let (mut log, bodies) =
+        side_log::SideLog::open(fresh.clone(), *b"GOODMAG1", "XCR.RELEASE.SUITE").unwrap();
     if !bodies.is_empty() {
         return Err("mesh.side_log invented records".to_owned());
     }
@@ -438,7 +480,9 @@ fn stealth_store_line(dir: &Path) -> Result<String, String> {
     let second = accept_stealth_address(&mut directory, dir, &bytes);
     match (first, second) {
         (Some((_, true)), Some((_, false))) => {}
-        _ => return Err("mesh.stealth_store did not keep one copy of a stealth address".to_owned()),
+        _ => {
+            return Err("mesh.stealth_store did not keep one copy of a stealth address".to_owned());
+        }
     }
     Ok("mesh.stealth_store empty=refused first=stored second=already".to_owned())
 }

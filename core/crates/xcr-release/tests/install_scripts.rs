@@ -140,6 +140,10 @@ fn install_and_redeploy_scripts_enforce_https_tls_root_proc_ownership_and_clean_
     assert!(redeploy.contains("has_control_chars \"$run_args\""));
     assert!(redeploy.contains("require_xcr_owned_dir_if_root \"working directory\" \"$work_dir\""));
     assert!(redeploy.contains("run_as_xcr()"));
+    assert!(
+        redeploy.contains("su -s /bin/sh xcr -c 'timeout 10 \"$1\" --version' -- _ \"$bin\""),
+        "redeploy su invocation must include '_' $0 placeholder before \"$bin\" (LO-08)"
+    );
     assert!(redeploy.contains("NoNewPrivileges=true"));
     assert!(redeploy.contains("stat -L -c '%u' \"/proc/$PID/exe\""));
     assert!(redeploy.contains("User=xcr"));
@@ -155,7 +159,19 @@ fn install_and_redeploy_scripts_enforce_https_tls_root_proc_ownership_and_clean_
 
     let publish_sh = repo_file("scripts/publish-node-release.sh");
     assert!(publish_sh.contains("is_testnet_tag()"));
+    assert!(
+        publish_sh.contains("if [ \"$CHANNEL\" = \"testnet\" ] && ! is_testnet_tag \"$TAG\"; then"),
+        "publish-node-release.sh must reject --channel testnet for Mainnet tags (LO-08)"
+    );
     assert!(!publish_sh.contains("*testnet*"));
+
+    let watcher_py = repo_file("scripts/mainnet-genesis-watcher.py");
+    assert!(
+        watcher_py.contains("class _PinnedHTTPSConnection(http.client.HTTPSConnection):"),
+        "mainnet-genesis-watcher.py must pin resolved IPs to prevent DNS rebinding TOCTOU (LO-08)"
+    );
+    assert!(watcher_py.contains("server_hostname=self._sni_hostname"));
+    assert!(watcher_py.contains("socket.create_connection((self._pinned_ip, self.port)"));
 
     let install_ps1 = repo_file("scripts/install.ps1");
     assert!(install_ps1.contains(

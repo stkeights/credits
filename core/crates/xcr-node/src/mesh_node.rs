@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! **True Distributed Multi-Peer P2P Node Engine (`xcr-headless-node peer`)**.
+//! **True Distributed Multi-Peer P2P Node Engine (`xcr-console peer`)**.
 //!
 //! Each `MeshPeerConfig` instance holds **only its own persistent node identity** (`node_identity.bin`)
 //! and auto-generated spendable **`node.wallet`** (`XCRSEED1`), discovers peers via Kademlia XOR DHT
@@ -179,7 +179,6 @@ use durability_engine::{
 };
 use epoch_shares::*;
 use epoch_state::*;
-pub(in crate::mesh_node) use fast_pay::apply_finalized_tx_to_wal;
 use fast_pay::*;
 use gossip_outbox::*;
 pub use gpu_prover::*;
@@ -227,6 +226,10 @@ pub(super) struct VerifiedShareEntry {
     pub(super) weight_base_q8: u32,
 }
 
+/// Maximum total OMR hint metadata entries retained in `omr_hints` (production `XOMRK2` keys are
+/// stored compressed on disk under `<data_dir>/omr_hints/` bounded by `MAX_OMR_HINTS_DISK_BYTES`
+/// = 256 MiB and lazily expanded in a single-slot worker LRU, NEVER stored decompressed in
+/// `omr_hints`, `RB1-C1`).
 pub(super) const MAX_OMR_HINTS: usize = 1_024;
 
 /// Maximum verified PoNC shares cached per epoch (`[S3-02]`).
@@ -356,13 +359,27 @@ impl NodeState {
         };
     }
 
-    /// Records peer misbehavior points in `PeerAdmissionTable` using current epoch-ms time (`NODE-H9`).
+    /// Records peer misbehavior points in `PeerAdmissionTable` using monotonic boot-ms time
+    /// (`NODE-H9`, `S4-02`).
+    ///
+    /// For established authenticated sessions, penalizes the peer's cryptographic identity via
+    /// `record_identity_misbehavior` so one misbehaving CGNAT subscriber never blackholes an
+    /// entire shared ISP IP; pre-handshake unauthenticated packets still accrue per-IP penalties.
     pub(super) fn record_peer_misbehavior(&mut self, peer: SocketAddr, points: u32) {
-        let now_ms = current_unix_secs().saturating_mul(1_000);
-        let _ = self
-            .peers
-            .peer_admission
-            .record_misbehavior(peer, points, now_ms);
+        let canon = xcr_p2p::canonical_peer_addr(peer);
+        let now_ms = self.elapsed_boot_ms();
+        if let Some(established) = self.peers.sessions.get(&canon) {
+            let peer_id = Hash32(established.address.0);
+            let _ = self
+                .peers
+                .peer_admission
+                .record_identity_misbehavior(&peer_id, canon, points, now_ms);
+        } else {
+            let _ = self
+                .peers
+                .peer_admission
+                .record_misbehavior(canon, points, now_ms);
+        }
     }
 
     /// Returns the canonical previous-epoch PoNC admission difficulty (`[C-02]`), reading from
@@ -602,12 +619,12 @@ impl NodeState {
     /// Attempts to satisfy `verify_seal_shares_with_zk_proofs_bound` in `O(|shares|)` microseconds
     /// without re-executing 2-MiB PoNC VMs when every share is already verified in
     /// `self.consensus.share_dag` + `self.consensus.verified_shares_cache` (and none requires ZK
-    /// fold batch binding), or when this exact `(epoch, seal_id, shares_digest)` was already
-    /// verified (`[S3-02]`, `[C-01]`, `[C-02]`).
+    /// fold batch binding), or when this exact `(epoch, shares_digest)` was already verified across
+    /// any BFT round (`[S3-02]`, `[C-01]`, `[C-02]`, `[MD-16]`, `[DM-B3]`).
     pub(super) fn verify_seal_shares_cached(
         &mut self,
         sealing_epoch: EpochId,
-        seal_id: Hash32,
+        _seal_id: Hash32,
         shares: &[(ComputeShare, PublicKey, PublicKey)],
         max_silence: u64,
     ) -> io::Result<VerifiedSeal> {
@@ -629,7 +646,9 @@ impl NodeState {
             id_bytes.extend_from_slice(rew_pk.merkle_root.as_bytes());
         }
         let shares_digest = domain_hash("XCR.SEAL.SHARES_CACHE_KEY.V1", &[&id_bytes]);
-        let cache_key = (sealing_epoch, seal_id, shares_digest);
+        // [DM-B3] / [MD-16]: Key cache by `(sealing_epoch, Hash32::ZERO, shares_digest)` so
+        // identical share sets proposed across multiple BFT rounds/timestamps hit in `O(1)`!
+        let cache_key = (sealing_epoch, Hash32::ZERO, shares_digest);
         if let Some(hit) = self.consensus.verified_seal_cache.get(&cache_key) {
             return Ok(VerifiedSeal {
                 dag: hit.dag.clone(),
@@ -644,8 +663,8 @@ impl NodeState {
         if !has_zk_share
             && zk_proofs.is_empty()
             && sealing_epoch == self.consensus.active_epoch
-            && shares.len() == self.consensus.share_dag.shares().len()
             && !shares.is_empty()
+            && shares.len() <= self.consensus.share_dag.shares().len()
             && self.consensus.share_dag.epoch == sealing_epoch
             && self.consensus.share_dag.epoch_seed == self.consensus.active_epoch_seed
         {
@@ -673,7 +692,8 @@ impl NodeState {
                     .map(|s| (s.id, s))
                     .collect();
                 let mut seen_ids = BTreeSet::new();
-                let mut all_match = true;
+                let mut all_match_dag = true;
+                let mut all_cached_subset = true;
                 let mut keys_named: BTreeMap<Address, PublicKey> = BTreeMap::new();
                 let mut directory = Vec::with_capacity(shares.len());
                 let mut voting_authors = BTreeSet::new();
@@ -689,15 +709,29 @@ impl NodeState {
                             .insert(sh.author, *rew_pk)
                             .is_some_and(|prev| prev != *rew_pk)
                     {
-                        all_match = false;
+                        all_match_dag = false;
+                        all_cached_subset = false;
                         break;
                     }
-                    let Some(&dag_sh) = dag_by_id.get(&sh.id) else {
-                        all_match = false;
-                        break;
-                    };
-                    if dag_sh != sh {
-                        all_match = false;
+                    let in_dag = dag_by_id.get(&sh.id).is_some_and(|&dag_sh| dag_sh == sh);
+                    let in_cache = self
+                        .consensus
+                        .verified_shares_cache
+                        .get(&sh.id)
+                        .is_some_and(|entry| {
+                            entry.epoch == sealing_epoch
+                                && entry.epoch_seed == self.consensus.active_epoch_seed
+                                && entry.share == *sh
+                                && entry.author_pubkey == *val_pk
+                                && entry.reward_pubkey == *rew_pk
+                                && entry.difficulty_q8 == effective_q8
+                                && entry.weight_base_q8 == base_q8
+                        });
+                    if !in_dag {
+                        all_match_dag = false;
+                    }
+                    if !in_dag && !in_cache {
+                        all_cached_subset = false;
                         break;
                     }
                     if !matches!(sh.work, WorkProof::EdgeRelay { .. })
@@ -707,7 +741,7 @@ impl NodeState {
                     }
                     reward_pks.insert(sh.author, *rew_pk);
                 }
-                if all_match {
+                if all_match_dag && shares.len() == self.consensus.share_dag.shares().len() {
                     directory.sort_by_key(|(addr, _, _)| *addr);
                     let verified = VerifiedSeal {
                         dag: self.consensus.share_dag.clone(),
@@ -730,6 +764,12 @@ impl NodeState {
                     );
                     return Ok(verified);
                 }
+                // Strict subset (`shares.len() < share_dag.shares().len()`): every share verified
+                // against `share_dag` / `verified_shares_cache`; construct the exact subset
+                // `EpochShareDag` via `verify_seal_shares_with_zk_proofs_bound` so `payout_root`
+                // and `next_committee` strictly reflect ONLY the proposed subset, and cache the
+                // verified result under `(sealing_epoch, Hash32::ZERO, shares_digest)` across rounds.
+                let _ = all_cached_subset;
             }
         }
 
@@ -879,7 +919,8 @@ impl NodeState {
     }
 
     /// Local proposed `seal_time_unix` kept strictly monotonic above `consensus_clock.current_mtp_unix`
-    /// (`>= current_mtp_unix + 1`, `SR-21`) and within the active `seal_time_cap` window.
+    /// (`>= current_mtp_unix + 1`, `SR-21`) and blackout-recovery aware (`CR-03`) via
+    /// [`xcr_epoch_kernel::seal::propose_seal_time_with_blackout_recovery`].
     pub(super) fn next_proposed_seal_time(&self) -> u64 {
         let cap = self
             .seal_time_cap_epoch()
@@ -891,7 +932,7 @@ impl NodeState {
             .median_seal_clock
             && let Some(mtp) = self.consensus.seal.prev_cert_mtp_unix
         {
-            return xcr_epoch_kernel::seal::proposed_seal_time(
+            return xcr_epoch_kernel::seal::propose_seal_time_with_blackout_recovery(
                 mtp,
                 self.consensus.seal.last_seal_time_unix,
                 cap,
@@ -915,7 +956,7 @@ impl NodeState {
         } else {
             now
         };
-        xcr_epoch_kernel::seal::proposed_seal_time(
+        xcr_epoch_kernel::seal::propose_seal_time_with_blackout_recovery(
             effective_now,
             self.consensus.seal.last_seal_time_unix,
             cap,
@@ -943,6 +984,8 @@ enum Flow {
 
 include!("mesh_node/mesh_component_lines.rs");
 
+#[cfg(test)]
+mod chaos_remediation_tests;
 #[cfg(test)]
 mod edge_case_seal_order_tests;
 #[cfg(test)]
@@ -1001,6 +1044,8 @@ mod sync_snapshot_tests;
 mod tally_tests;
 #[cfg(test)]
 mod vote_tests;
+#[cfg(test)]
+mod w2d_remediation_tests;
 #[cfg(test)]
 mod wave_d2a_hardening_tests;
 #[cfg(test)]

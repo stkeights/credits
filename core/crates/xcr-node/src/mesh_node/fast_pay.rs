@@ -43,8 +43,9 @@
 use super::*;
 pub(super) use xcr_state_transition::fast_pay::check_fast_transfer_signature;
 use xcr_state_transition::tx_driver::{
-    FastPayAdmissionCtx, FastPayVoteError, PersistedFastPayVote,
+    FastPayAdmissionCtx, FastPayApplyError, FastPayVoteError, PersistedFastPayVote,
     admit_and_persist_fast_pay_vote as protocol_admit_and_persist_fast_pay_vote,
+    apply_certified_fast_pay_into_wal,
 };
 
 /// The quick checks of a payment against the ledger: not a duplicate, the commitment and fee
@@ -81,15 +82,12 @@ pub(super) fn validate_fast_transfer_state(
     )
 }
 
-/// Writes a certified payment to the log. `epoch` is the epoch it was certified in and `day`
-/// the day that epoch opened, so every node writes the same record whenever it applies it.
-/// The record burns the fee's burned share, as the rules of `epoch` split it
-/// ([`crate::charge_split`] with their `legacy_supply_floor_bps`); the caller counts the rest as
-/// unsettled ([`crate::add_unsettled_fee`]).
+/// Writes a certified payment to the log through mandatory §3.4 Driver #5
+/// [`xcr_state_transition::tx_driver::apply_certified_fast_pay_into_wal`] (`CR-18`).
 ///
-/// A `BatchFastTransfer` or `DirectStealthTransfer` puts the debit and every output in one
-/// [`PersistentLedger::append_batch`]. None of those records are applied unless that whole
-/// batch is what gets written, so a crash cannot leave the debit in the log and the outputs out.
+/// `epoch` is the epoch it was certified in and `day` the day that epoch opened, so every node
+/// writes the same record whenever it applies it.
+#[cfg(test)]
 pub(super) fn apply_finalized_tx_to_wal(
     tx: &Transaction,
     epoch: EpochId,
@@ -98,25 +96,29 @@ pub(super) fn apply_finalized_tx_to_wal(
     ledger: &mut PersistentLedger,
     locks: &mut BTreeMap<(Address, u64), Hash32>,
 ) -> io::Result<bool> {
-    let Some(applied) = xcr_state_transition::fast_pay::apply_fast_transfer_records(
-        tx,
-        epoch,
-        day,
-        legacy_supply_floor_bps,
-        ledger,
-    ) else {
-        return Ok(false);
-    };
-    ledger.append_batch(applied.records)?;
-    locks.insert(applied.lock_slot, tx.id);
-    Ok(true)
+    let res = ledger.with_engine_and_sink(|engine, sink| {
+        apply_certified_fast_pay_into_wal(
+            engine,
+            sink,
+            tx,
+            epoch,
+            day,
+            legacy_supply_floor_bps,
+            locks,
+        )
+    });
+    match res {
+        Ok(_) => Ok(true),
+        Err(FastPayApplyError::NotApplicable) => Ok(false),
+        Err(FastPayApplyError::Wal(err)) => Err(ledger.map_wal_engine_error_with_hint(err, None)),
+    }
 }
 
-/// Batched group-commit twin of [`apply_finalized_tx_to_wal`] (`[S3-05]`): appends fast-pay
-/// records into the WAL group-commit buffer so the main event loop amortizes 1 `fsync` per 25 ms
-/// / 256-record batch while `pending_durable_receipts` holds client finality replies until
-/// `flush_pending_group_commit()` confirms durability.
-#[allow(dead_code)]
+/// Batched group-commit twin of [`apply_finalized_tx_to_wal`] routed strictly through mandatory
+/// §3.4 Driver #5 [`xcr_state_transition::tx_driver::apply_certified_fast_pay_into_wal`] (`CR-18`,
+/// `HI-25`, `[S3-05]`): appends fast-pay records into the WAL group-commit buffer so the main
+/// event loop amortizes 1 `fsync` per 25 ms / 256-record batch while `pending_durable_receipts`
+/// holds client finality replies until `flush_pending_group_commit()` confirms durability.
 pub(super) fn apply_finalized_tx_to_wal_buffered(
     tx: &Transaction,
     epoch: EpochId,
@@ -125,18 +127,106 @@ pub(super) fn apply_finalized_tx_to_wal_buffered(
     ledger: &mut PersistentLedger,
     locks: &mut BTreeMap<(Address, u64), Hash32>,
 ) -> io::Result<bool> {
-    let Some(applied) = xcr_state_transition::fast_pay::apply_fast_transfer_records(
+    let res = ledger.with_engine_and_buffered_sink(|engine, sink| {
+        apply_certified_fast_pay_into_wal(
+            engine,
+            sink,
+            tx,
+            epoch,
+            day,
+            legacy_supply_floor_bps,
+            locks,
+        )
+    });
+    match res {
+        Ok(_) => Ok(true),
+        Err(FastPayApplyError::NotApplicable) => Ok(false),
+        Err(FastPayApplyError::Wal(err)) => Err(ledger.map_wal_engine_error_with_hint(err, None)),
+    }
+}
+
+/// Cheap `O(1)` main-loop state validation for fast transfers (`HI-25`): when a `FastTransfer`
+/// carries an `innocence_nullifier`, validates cheap structural/replay fields on the main loop
+/// WITHOUT running synchronous `verify_clean_origin` STARK verification (which is offloaded to
+/// `CryptoVerifyPool` alongside PQ signature and Bulletproof verification!).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn validate_fast_transfer_state_cheap(
+    chain: &ChainDomain,
+    tx: &Transaction,
+    value_commitment: &[u8; 32],
+    bulletproof_672: &[u8],
+    ledger: &PersistentLedger,
+    locks: &mut BTreeMap<(Address, u64), Hash32>,
+    min_fee_bits: u128,
+    active_epoch: EpochId,
+    day: u64,
+    frozen_accounts: Option<&BTreeSet<Address>>,
+    frozen_stealth: Option<&BTreeSet<Address>>,
+) -> Result<(), PaymentRejection> {
+    if let TransactionKind::FastTransfer {
+        innocence_nullifier: Some(nf),
+        ..
+    } = &tx.kind
+    {
+        if *nf == Hash32::ZERO {
+            return Err(PaymentRejection::InvalidInnocenceProof);
+        }
+        if ledger
+            .spent_nullifiers
+            .contains(&xcr_state::fast_nullifier_key(nf))
+        {
+            return Err(PaymentRejection::Duplicate);
+        }
+        let Some(poi) =
+            xcr_stark_circuits::association_set_proof::PoolInnocence::from_bytes(&tx.extensions)
+        else {
+            return Err(PaymentRejection::InvalidInnocenceProof);
+        };
+        if poi.proofs.len() != 1
+            || xcr_stark_circuits::pool::digest_bytes(&poi.proofs[0].0.exclusion_nullifier)
+                != *nf.as_bytes()
+            || poi.proofs[0].0.tx_binding != *tx.id.as_bytes()
+        {
+            return Err(PaymentRejection::InvalidInnocenceProof);
+        }
+        let mut stripped = tx.clone();
+        if let TransactionKind::FastTransfer {
+            ref mut innocence_nullifier,
+            ..
+        } = stripped.kind
+        {
+            *innocence_nullifier = None;
+        }
+        stripped.id = tx_signing_digest(chain, &stripped.kind);
+        return validate_fast_transfer_state(
+            chain,
+            &stripped,
+            value_commitment,
+            bulletproof_672,
+            ledger,
+            locks,
+            false,
+            min_fee_bits,
+            active_epoch,
+            day,
+            frozen_accounts,
+            frozen_stealth,
+        );
+    }
+    validate_fast_transfer_state(
+        chain,
         tx,
-        epoch,
-        day,
-        legacy_supply_floor_bps,
+        value_commitment,
+        bulletproof_672,
         ledger,
-    ) else {
-        return Ok(false);
-    };
-    ledger.append_group_buffered(applied.records)?;
-    locks.insert(applied.lock_slot, tx.id);
-    Ok(true)
+        locks,
+        false,
+        min_fee_bits,
+        active_epoch,
+        day,
+        frozen_accounts,
+        frozen_stealth,
+    )
 }
 
 impl NodeState {
@@ -276,14 +366,13 @@ impl NodeState {
                 return Ok(Flow::Continue);
             }
             let min_fee_bits = self.fast_pay_min_fee_bits();
-            if let Err(reason) = validate_fast_transfer_state(
+            if let Err(reason) = validate_fast_transfer_state_cheap(
                 &self.config.chain,
                 &tx,
                 &value_commitment,
                 &bulletproof_672,
                 &self.durability.ledger,
                 &mut self.settlement.non_equivocation_locks,
-                false,
                 min_fee_bits,
                 self.consensus.active_epoch,
                 xcr_state_transition::day_index(self.consensus.seal.last_seal_time_unix),
@@ -539,7 +628,7 @@ mod tests {
         let sender = SenderKey::of(&tx, &ledger).expect("sender key");
         assert_eq!(check_fast_transfer_signature(&chain, &tx, &sender), Ok(()));
 
-        let pool = BulletproofVerifierPool::new(chain);
+        let pool = CryptoVerifyPool::new(chain);
         let dummy_client: SocketAddr = "127.0.0.1:19001".parse().unwrap();
         pool.job_tx
             .send(VerifyTask::ClientFastPay {
@@ -770,7 +859,7 @@ mod tests {
             assert!(tx_funds_stealth_output(&batch_tx, &out.to_stealth));
         }
 
-        let pool = BulletproofVerifierPool::new(chain);
+        let pool = CryptoVerifyPool::new(chain);
         let dummy_client: SocketAddr = "127.0.0.1:19002".parse().unwrap();
         pool.job_tx
             .send(VerifyTask::ClientFastPay {
@@ -1097,7 +1186,7 @@ mod tests {
             Ok(())
         );
 
-        let pool = BulletproofVerifierPool::new(chain);
+        let pool = CryptoVerifyPool::new(chain);
         let dummy_client: SocketAddr = "127.0.0.1:19003".parse().unwrap();
         pool.job_tx
             .send(VerifyTask::ClientFastPay {
@@ -1317,7 +1406,7 @@ mod tests {
         assert_eq!(actual_mesh, pinned_mesh);
 
         // 2. Verify legacy 672-byte `BulletproofRange64` `FastTransfer` continues passing
-        //    alongside compact `FastTransfer` in `BulletproofVerifierPool`:
+        //    alongside compact `FastTransfer` in `CryptoVerifyPool`:
         let dir = temp_test_dir("mixed_bp_pool");
         let chain = crate::test_chain();
         let mut ledger = PersistentLedger::open(dir.join("credit.wal")).unwrap();
@@ -1360,7 +1449,7 @@ mod tests {
             Ok(())
         );
 
-        let pool = BulletproofVerifierPool::new(chain);
+        let pool = CryptoVerifyPool::new(chain);
         let dummy_client: SocketAddr = "127.0.0.1:19004".parse().unwrap();
         pool.job_tx
             .send(VerifyTask::ClientFastPay {

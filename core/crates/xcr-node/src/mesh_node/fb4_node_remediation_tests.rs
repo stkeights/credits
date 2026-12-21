@@ -371,10 +371,13 @@ fn c_c02_post_seal_root_only_archival_is_consensus_deterministic_and_commits_lan
         "C-C02: post-seal roots must match identically across distinct nodes"
     );
 
-    // Now trigger consensus-only `RootOnly` archival past the dormancy horizon using strictly
-    // `ConsensusExcludedAccounts` (committee = `[miner]`, zero node-local keys!) on BOTH nodes:
-    // both `local_a_addr` and `local_b_addr` archive identically and roots stay bit-equal!
+    // [EX-05]: `tidy_ledger_after_seal_consensus` is strictly root-preserving, and consensus-critical
+    // cold-account archival executes atomically inside `EpochSealCommitPlan::commit_into` using
+    // strictly `ConsensusExcludedAccounts` (committee = `[miner]`, zero node-local keys!) so both
+    // `local_a_addr` and `local_b_addr` archive identically and roots stay bit-equal across nodes.
     let far_epoch = EpochId(1_000_000);
+    let root_before_a = node_a.durability.ledger.state_merkle_root();
+    let root_before_b = node_b.durability.ledger.state_merkle_root();
     let consensus_excluded =
         xcr_ledger_executor::hygiene::ConsensusExcludedAccounts::from_consensus_inputs(
             [miner.address()],
@@ -398,8 +401,18 @@ fn c_c02_post_seal_root_only_archival_is_consensus_deterministic_and_commits_lan
     .expect("consensus hygiene on B");
     assert_eq!(
         node_a.durability.ledger.state_merkle_root(),
+        root_before_a,
+        "EX-05: tidy_ledger_after_seal_consensus must not mutate state_merkle_root on A"
+    );
+    assert_eq!(
         node_b.durability.ledger.state_merkle_root(),
-        "C-C02: RootOnly archival must produce identical state_merkle_root regardless of local_address"
+        root_before_b,
+        "EX-05: tidy_ledger_after_seal_consensus must not mutate state_merkle_root on B"
+    );
+    assert_eq!(
+        node_a.durability.ledger.state_merkle_root(),
+        node_b.durability.ledger.state_merkle_root(),
+        "C-C02: post-seal hygiene must produce identical state_merkle_root regardless of local_address"
     );
 
     drop(node_a);
@@ -867,6 +880,20 @@ fn suite04_get_recursive_checkpoint_produces_persists_and_verifies_live_proof() 
     let _ = seal_epoch0_on_node(&mut node, t0);
     assert_eq!(node.consensus.active_epoch, EpochId(1));
 
+    // RB1-E1: Register the locally-trusted Epoch-0 RPO-256 committee root so
+    // `drain_ready_recursive_checkpoints` verifies non-tautologically against it!
+    let job0 = node
+        .durability
+        .recursive_checkpoint_prover
+        .find_exact_job(0, Some(1))
+        .expect("epoch 0 -> 1 job recorded");
+    let trusted_rpo_root = node
+        .durability
+        .recursive_checkpoint_prover
+        .test_synthetic_committee_root(0, job0.quorum_weight);
+    node.durability
+        .register_trusted_rpo_committee_root(EpochId(0), trusted_rpo_root);
+
     // 1. On cache miss, live `GetRecursiveCheckpoint` returns `found: false` immediately without
     //    blocking the event loop and enqueues a background proving job on `RecursiveCheckpointProver`!
     //    Wait for the background worker to complete and drain the real Layer-0 RPO-XMSS +
@@ -1007,30 +1034,39 @@ fn handshake_v4_slh_dsa_256s_establishes_encrypted_session_end_to_end() {
     let mut hs_clock = Instant::now();
     let deadline = Instant::now() + Duration::from_secs(150);
     let mut last_attempt: Option<Instant> = None;
-    while Instant::now() < deadline {
-        // Pump incoming UDP frames on both A and B.
-        for node in [&mut node_a, &mut node_b] {
-            while let Ok((src, pkt)) = node.peers.endpoint.recv_packet() {
-                match pkt.frame.channel {
-                    ChannelTag::P2pHandshake => {
-                        match xcr_p2p::NegotiatedHandshakePacket::decode(&pkt.frame.payload) {
-                            Some(xcr_p2p::NegotiatedHandshakePacket::V4(v4)) => {
-                                let _ = node
-                                    .on_handshake_v4_at(src, v4, hs_clock)
-                                    .expect("handle V4 handshake");
-                            }
-                            _ => {
-                                let _ =
-                                    node.on_handshake(src, pkt.frame).expect("handle handshake");
-                            }
+    let pump_node = |node: &mut NodeState, clock: Instant| {
+        while let Ok((src, pkt)) = node.peers.endpoint.recv_packet() {
+            match pkt.frame.channel {
+                ChannelTag::P2pHandshake => {
+                    match xcr_p2p::NegotiatedHandshakePacket::decode(&pkt.frame.payload) {
+                        Some(xcr_p2p::NegotiatedHandshakePacket::V4(v4)) => {
+                            let _ = node
+                                .on_handshake_v4_at(src, v4, clock)
+                                .expect("handle V4 handshake");
+                        }
+                        _ => {
+                            let _ = node.on_handshake(src, pkt.frame).expect("handle handshake");
                         }
                     }
-                    ChannelTag::P2pEncryptedMesh => {
-                        let _ = node.on_mesh_frame(src, pkt.frame).expect("handle mesh");
-                    }
-                    _ => {}
                 }
+                ChannelTag::P2pEncryptedMesh => {
+                    let _ = node.on_mesh_frame(src, pkt.frame).expect("handle mesh");
+                }
+                _ => {}
             }
+        }
+    };
+    while Instant::now() < deadline {
+        // Pump incoming UDP frames on A -> B -> A so Flight 2 / Flight 3 emitted by B during
+        // slow debug-mode SLH-DSA-256s signing are immediately consumed by A BEFORE checking the
+        // retry timer (eliminating the 35s retry race, `S7`).
+        pump_node(&mut node_a, hs_clock);
+        pump_node(&mut node_b, hs_clock);
+        pump_node(&mut node_a, hs_clock);
+        if node_a.peers.sessions.contains_key(&addr_b)
+            && node_b.peers.sessions.contains_key(&addr_a)
+        {
+            break;
         }
         if node_a.peers.endpoint.peer_cookie(&addr_b).is_none() {
             let _ = node_a.peers.endpoint.request_cookie(addr_b);
@@ -1052,11 +1088,6 @@ fn handshake_v4_slh_dsa_256s_establishes_encrypted_session_end_to_end() {
                 .expect("send V4 Init");
                 last_attempt = Some(Instant::now());
             }
-        }
-        if node_a.peers.sessions.contains_key(&addr_b)
-            && node_b.peers.sessions.contains_key(&addr_a)
-        {
-            break;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -1124,6 +1155,7 @@ fn quorum_vote_request_clamps_ttl_dedups_by_tx_id_and_rejects_malformed() {
             hello: Some((1, 1, 1)),
             hello_sent: true,
             hello_sent_at: now,
+            last_hello_sent: Some(now),
             since: now,
             outbound: true,
         },
@@ -1141,13 +1173,24 @@ fn quorum_vote_request_clamps_ttl_dedups_by_tx_id_and_rejects_malformed() {
             hello: Some((1, 1, 1)),
             hello_sent: true,
             hello_sent_at: now,
+            last_hello_sent: Some(now),
             since: now,
             outbound: false,
         },
     );
+    node_a.peers.endpoint.mark_peer_authenticated(addr_b);
+    node_b.peers.endpoint.mark_peer_authenticated(addr_a);
+    node_a
+        .peers
+        .endpoint
+        .set_peer_session_keys(addr_b, sid.0, true);
+    node_b
+        .peers
+        .endpoint
+        .set_peer_session_keys(addr_a, sid.0, false);
 
     let dummy_src: SocketAddr = "127.0.0.1:49999".parse().unwrap();
-    let sender = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xc6; 32]);
+    let mut sender = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xc6; 32]);
     // Seed `sender` account in `node_a.durability.ledger` (`RB3-MED-01`: ghost accounts must not
     // be relayed!).
     let seed_bal = Amount::from_credits(10).unwrap();
@@ -1161,8 +1204,10 @@ fn quorum_vote_request_clamps_ttl_dedups_by_tx_id_and_rejects_malformed() {
         })
         .expect("seed sender account for relay test");
     let tx_amt = Amount::from_bits(1_000);
-    let (_blind, commit) =
+    let (blind, _plain_commit) =
         xcr_consensus::plaintext_fast_transfer_commitment(&sender.address(), 0, tx_amt);
+    let value_commitment = PedersenCommitment::commit(tx_amt, xcr_crypto::Scalar(blind)).to_bytes();
+    let commit = xcr_state_transition::fast_pay::fast_transfer_commit_tag(&value_commitment);
     let kind = TransactionKind::FastTransfer {
         from: sender.address(),
         to_stealth: Address::from_bytes([0xc7; 32]),
@@ -1174,16 +1219,29 @@ fn quorum_vote_request_clamps_ttl_dedups_by_tx_id_and_rejects_malformed() {
         innocence_nullifier: None,
     };
     let good_id = tx_signing_digest(&node_a.config.chain, &kind);
-    let good_tx = Transaction::new(good_id, kind.clone(), vec![0x11; 64]);
+    let good_sig = sender
+        .sign_publishing_key_bundle(good_id.as_bytes())
+        .expect("sign hybrid tx with key bundle")
+        .to_bytes();
+    let good_tx = Transaction::new(good_id, kind.clone(), good_sig);
+    let forged_sig_tx = Transaction::new(good_id, kind.clone(), vec![0x11; 64]);
     let bad_tx = Transaction::new(Hash32([0xff; 32]), kind, vec![0x11; 64]);
 
-    // 1. Malformed tx (bad digest or wrong bulletproof length) MUST NOT forward!
+    // 1. Malformed tx (bad digest, forged signature, or wrong bulletproof length) MUST NOT forward (`HI-24`)!
     let high_ttl_req_id = RELAY_VOTE_REQUEST_BIT | (7u64 << RELAY_TTL_SHIFT) | 1;
     node_a.maybe_forward_quorum_vote_request(
         dummy_src,
         high_ttl_req_id,
         &bad_tx,
-        [0u8; 32],
+        value_commitment,
+        &vec![0u8; 672],
+    );
+    assert!(node_a.peers.forwarded_vote_requests.is_empty());
+    node_a.maybe_forward_quorum_vote_request(
+        dummy_src,
+        high_ttl_req_id,
+        &forged_sig_tx,
+        value_commitment,
         &vec![0u8; 672],
     );
     assert!(node_a.peers.forwarded_vote_requests.is_empty());
@@ -1191,7 +1249,7 @@ fn quorum_vote_request_clamps_ttl_dedups_by_tx_id_and_rejects_malformed() {
         dummy_src,
         high_ttl_req_id,
         &good_tx,
-        [0u8; 32],
+        value_commitment,
         &[0u8; 10], // invalid bulletproof length
     );
     assert!(node_a.peers.forwarded_vote_requests.is_empty());
@@ -1202,7 +1260,7 @@ fn quorum_vote_request_clamps_ttl_dedups_by_tx_id_and_rejects_malformed() {
         dummy_src,
         high_ttl_req_id,
         &good_tx,
-        [0x55; 32],
+        value_commitment,
         &vec![0xaa; 672],
     );
     assert!(node_a.peers.forwarded_vote_requests.contains_key(&good_id));

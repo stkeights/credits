@@ -51,14 +51,16 @@ use xcr_wire_protocol::peer::{
 };
 
 pub use xcr_wire_protocol::discovery_wire::{
-    BOOTSTRAP_QUERY_SHARDS, DEFAULT_TARGET_SHARD_ANNOUNCERS, DHT_MIDNIGHT_LOOKAHEAD_SECS,
-    DHT_SHARD_COUNT_MAINNET, DHT_SHARD_COUNT_TESTNET, DHT_SHARD_DOMAIN, DHT_SHARD_EPOCH_SECS,
-    DhtBootstrapShardPlan, MANDATORY_BOOTSTRAP_SHARD, MAX_DHT_SHARDS, MAX_TARGET_SHARD_ANNOUNCERS,
+    BOOTSTRAP_QUERY_SHARDS, DEFAULT_TARGET_SHARD_ANNOUNCERS, DHT_DYADIC_TIERS,
+    DHT_MIDNIGHT_LOOKAHEAD_SECS, DHT_SHARD_COUNT_MAINNET, DHT_SHARD_COUNT_TESTNET,
+    DHT_SHARD_DOMAIN, DHT_SHARD_EPOCH_SECS, DHT_TARGET_ANNOUNCERS_PER_SHARD, DhtBootstrapShardPlan,
+    MANDATORY_BOOTSTRAP_SHARD, MAX_DHT_SHARDS, MAX_TARGET_SHARD_ANNOUNCERS,
     MIN_ADAPTIVE_DHT_SHARDS, MIN_TARGET_SHARD_ANNOUNCERS, active_dht_utc_days,
-    adaptive_dht_shard_count, dht_shard_count, encode_get_peers_bep32,
+    adaptive_dht_shard_count, dht_shard_count, dyadic_cold_bootstrap_query_plan,
+    dyadic_dht_infohash, dyadic_shard_for_node, dyadic_tier_shard_count, encode_get_peers_bep32,
     encode_get_peers_response_dual, network_dht_infohash, network_dht_shard_infohash,
     network_dht_shard_infohash_for_count, select_adaptive_bootstrap_shard_plan,
-    select_bootstrap_shard_plan, should_announce_to_dht,
+    select_bootstrap_shard_plan, should_announce_dyadic_tier, should_announce_to_dht,
 };
 
 use crate::kademlia_table::{SubnetBucket, is_public_ip, is_routable_dht_ip, subnet_bucket};
@@ -74,15 +76,14 @@ pub const DEFAULT_MAINLINE_DHT_ROUTERS: &[&str] = &[
     "router.utorrent.com:6881",
     "dht.aelitis.com:6881",
 ];
-/// Backwards-compatible alias for [`DEFAULT_MAINLINE_DHT_ROUTERS`].
-pub const MAINLINE_DHT_ROUTERS: &[&str] = DEFAULT_MAINLINE_DHT_ROUTERS;
 /// Environment variable overriding [`DEFAULT_MAINLINE_DHT_ROUTERS`] with a comma- or
 /// whitespace-separated list of `host:port` endpoints (`BI-H09`).
 pub const XCR_DHT_ROUTERS_ENV: &str = "XCR_DHT_ROUTERS";
 /// Maximum number of configured DHT router hostnames resolved per lookup.
 const MAX_CONFIGURED_DHT_ROUTERS: usize = 32;
-/// Alias for [`DHT_SHARD_COUNT_MAINNET`] (`64` shards at Genesis, scaling up to [`MAX_DHT_SHARDS`]).
-pub const DEFAULT_DHT_SHARDS: u16 = DHT_SHARD_COUNT_MAINNET;
+/// Minimum distinct live public peers required to stop top-down dyadic cold bootstrap early
+/// (`S4-01`), ensuring `1M..1B`-node swarms converge at high tiers without touching Tier `0`.
+pub const DYADIC_BOOTSTRAP_EARLY_STOP_PEERS: usize = 8;
 
 /// Maximum number of distinct DHT nodes queried in a single bounded lookup walk per address family.
 const MAX_DHT_QUERIES: usize = 24;
@@ -160,7 +161,7 @@ pub struct DhtDiscoveryConfig {
     /// never pollute the DHT with unreachable ports. Defaults to `false` (fail-closed).
     pub publicly_reachable: bool,
     /// Estimated total live network nodes used to scale adaptive shard count and throttle
-    /// `O(1/N)` announcements (`0` = use [`DEFAULT_DHT_SHARDS`]).
+    /// `O(1/N)` announcements (`0` = use [`DHT_SHARD_COUNT_MAINNET`]).
     pub estimated_network_nodes: u64,
     /// Target healthy public announcers per shard (`64..=256`, default `128`).
     pub target_shard_announcers: usize,
@@ -442,6 +443,365 @@ pub fn find_and_announce_mainline_dht_peers_with_config(
     discovered
 }
 
+/// Summary returned by [`find_and_announce_dyadic_dht_peers_at`] (`S4-01`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DyadicDhtOutcome {
+    /// Distinct globally routable public peers discovered (subnet-diversity capped).
+    pub peers: Vec<SocketAddr>,
+    /// Dyadic tiers queried during top-down cold bootstrap (in descending order queried).
+    pub queried_tiers: Vec<u8>,
+    /// Dyadic tiers announced to by this node (empty if `!cfg.publicly_reachable` or no port).
+    pub announced_tiers: Vec<u8>,
+    /// `true` iff top-down cold bootstrap stopped early upon reaching
+    /// [`DYADIC_BOOTSTRAP_EARLY_STOP_PEERS`] (`8`) live peers.
+    pub stopped_early: bool,
+}
+
+/// Computes the deterministic dyadic announce targets `(info_hash, tier, shard)` this node should
+/// publish to at `unix_timestamp_secs` and `estimated_network_nodes` (`S4-01`, `HI-20`).
+///
+/// Each tier `L in 0..DHT_DYADIC_TIERS` (`2^L` shards) gates announcement via
+/// [`should_announce_dyadic_tier`], keeping every shard — including Tier `0` Shard `0` — at
+/// `~128` announcers globally across `1M..1B` nodes while letting 100% of small Genesis swarms
+/// announce on Tier `0`.
+///
+/// Within [`DHT_MIDNIGHT_LOOKAHEAD_SECS`] (30 minutes) of UTC midnight, ALSO includes
+/// `utc_day + 1` targets (matching discovery lookup lookahead) so peers crossing UTC midnight
+/// experience zero split-brain discovery cliff (`HI-20`).
+#[must_use]
+pub fn select_dyadic_announce_targets(
+    network: NetworkProfile,
+    node_id: &xcr_primitives::Hash32,
+    unix_timestamp_secs: u64,
+    estimated_network_nodes: u64,
+) -> Vec<([u8; 20], u8, u32)> {
+    if matches!(network, NetworkProfile::LocalDevnet) {
+        return Vec::new();
+    }
+    let utc_day = unix_timestamp_secs / DHT_SHARD_EPOCH_SECS;
+    let mut days = Vec::with_capacity(2);
+    days.push(utc_day);
+    if unix_timestamp_secs % DHT_SHARD_EPOCH_SECS
+        >= DHT_SHARD_EPOCH_SECS - DHT_MIDNIGHT_LOOKAHEAD_SECS
+    {
+        let next_day = utc_day.saturating_add(1);
+        if next_day != utc_day {
+            days.push(next_day);
+        }
+    }
+    let mut targets = Vec::new();
+    for day in days {
+        for tier in 0..DHT_DYADIC_TIERS {
+            if should_announce_dyadic_tier(node_id, day, tier, estimated_network_nodes) {
+                let shard = dyadic_shard_for_node(node_id, day, tier);
+                let info_hash = dyadic_dht_infohash(network, day, tier, shard);
+                targets.push((info_hash, tier, shard));
+            }
+        }
+    }
+    targets
+}
+
+/// Resolves entry DHT routers from local cache, `extra_routers`, and bounded DNS (when `< 8`
+/// routers are cached), bounded strictly by `deadline`.
+fn resolve_entry_routers(cfg: &DhtDiscoveryConfig, deadline: Instant) -> Vec<SocketAddr> {
+    let mut routers: Vec<SocketAddr> = Vec::new();
+    if let Some(path) = cfg.router_cache_path.as_deref() {
+        for addr in load_dht_routers(path) {
+            if !routers.contains(&addr) {
+                routers.push(addr);
+            }
+        }
+    }
+    for &extra in &cfg.extra_routers {
+        let addr = crate::canonical_peer_addr(extra);
+        if addr.port() != 0 && is_routable_dht_ip(&addr.ip()) && !routers.contains(&addr) {
+            routers.push(addr);
+        }
+    }
+    if routers.len() < 8 {
+        let dns_budget = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(700));
+        if !dns_budget.is_zero() {
+            let configured_hosts;
+            let host_slice: &[String] = if cfg.router_hosts.is_empty() {
+                configured_hosts = configured_mainline_dht_routers();
+                &configured_hosts
+            } else {
+                &cfg.router_hosts
+            };
+            for addr in resolve_routers_bounded(host_slice, dns_budget) {
+                if !routers.contains(&addr) {
+                    routers.push(addr);
+                }
+            }
+        }
+    }
+    crate::wallet_peers::shuffle_addrs(&mut routers);
+    routers
+}
+
+/// Queries the public Mainline DHT using the logarithmic dyadic rendezvous hierarchy (`S4-01`):
+/// 1. **Top-down cold bootstrap (`tier 15 -> 0`):** Queries [`dyadic_cold_bootstrap_query_plan`]
+///    tier by tier and **stops immediately** once [`DYADIC_BOOTSTRAP_EARLY_STOP_PEERS`] (`8`) live
+///    public peers are discovered, so `1M..1B`-node swarms converge at high tiers without ever
+///    touching Tier `0`.
+/// 2. **Suppressed dyadic announcements:** Only publicly reachable nodes announce, and only on
+///    tiers passing [`should_announce_dyadic_tier`] (`<= ~128` announcers/shard globally!).
+pub fn find_and_announce_dyadic_dht_peers(
+    cfg: &DhtDiscoveryConfig,
+    node_id: &xcr_primitives::Hash32,
+) -> Vec<SocketAddr> {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    find_and_announce_dyadic_dht_peers_at(cfg, node_id, now_unix).peers
+}
+
+/// Deterministic-timestamp dyadic discovery + announce helper returning full [`DyadicDhtOutcome`]
+/// telemetry (`S4-01`).
+pub fn find_and_announce_dyadic_dht_peers_at(
+    cfg: &DhtDiscoveryConfig,
+    node_id: &xcr_primitives::Hash32,
+    now_unix: u64,
+) -> DyadicDhtOutcome {
+    if matches!(cfg.network, NetworkProfile::LocalDevnet) || cfg.timeout.is_zero() {
+        return DyadicDhtOutcome::default();
+    }
+    let deadline = Instant::now() + cfg.timeout;
+    let routers = resolve_entry_routers(cfg, deadline);
+    if routers.is_empty() {
+        return DyadicDhtOutcome::default();
+    }
+
+    let utc_day = now_unix / DHT_SHARD_EPOCH_SECS;
+    let mut plan = dyadic_cold_bootstrap_query_plan(cfg.network, node_id, utc_day);
+    if now_unix % DHT_SHARD_EPOCH_SECS >= DHT_SHARD_EPOCH_SECS - DHT_MIDNIGHT_LOOKAHEAD_SECS {
+        let next_day = utc_day.saturating_add(1);
+        if next_day != utc_day {
+            for tier in (0..DHT_DYADIC_TIERS).rev() {
+                let shard_next = dyadic_shard_for_node(node_id, next_day, tier);
+                plan.push((
+                    dyadic_dht_infohash(cfg.network, next_day, tier, shard_next),
+                    tier,
+                    shard_next,
+                ));
+            }
+        }
+    }
+    let valid_announce_port = if cfg.publicly_reachable {
+        cfg.announce_port.filter(|&p| p != 0)
+    } else {
+        None
+    };
+    let announce_targets = if valid_announce_port.is_some() {
+        select_dyadic_announce_targets(cfg.network, node_id, now_unix, cfg.estimated_network_nodes)
+    } else {
+        Vec::new()
+    };
+    let target_announcers = cfg
+        .target_shard_announcers
+        .clamp(MIN_TARGET_SHARD_ANNOUNCERS, MAX_TARGET_SHARD_ANNOUNCERS);
+
+    let mut discovered = Vec::new();
+    let mut seen: HashSet<SocketAddr> = HashSet::new();
+    let mut subnet_counts: HashMap<SubnetBucket, usize> = HashMap::new();
+    let mut responsive_routers: Vec<SocketAddr> = Vec::new();
+    let mut queried_tiers = Vec::new();
+    let mut announced_tiers = Vec::new();
+    let mut announced_hashes: HashSet<[u8; 20]> = HashSet::new();
+    let mut stopped_early = false;
+
+    // `HI-20`: Reserve >= 35% (40%) of the remaining timeout budget exclusively for Tier 0 (plus
+    // 15% for pending announces when announcing) so short budgets (`<= 1.2s`) NEVER starve Tier 0
+    // or `pending_announces`, while still probing top-down (`15 -> 1 -> 0`) so billion-node swarms
+    // converge at high tiers without touching Tier 0!
+    let post_dns_remaining = deadline.saturating_duration_since(Instant::now());
+    let tier0_reserved = post_dns_remaining.mul_f64(0.40);
+    let announce_reserved = if valid_announce_port.is_some() && !announce_targets.is_empty() {
+        post_dns_remaining.mul_f64(0.15)
+    } else {
+        Duration::ZERO
+    };
+    let tier0_deadline = deadline.checked_sub(announce_reserved).unwrap_or(deadline);
+    let high_tiers_deadline = tier0_deadline
+        .checked_sub(tier0_reserved)
+        .unwrap_or(tier0_deadline);
+
+    // Group plan entries by descending tier (`15` down to `0`) so `[utc_day, utc_day - 1]` (and
+    // `utc_day + 1` near UTC midnight) for a tier run in parallel and we stop descending as soon
+    // as `>= 8` live public peers are found.
+    for tier in (0..DHT_DYADIC_TIERS).rev() {
+        if discovered.len() >= DYADIC_BOOTSTRAP_EARLY_STOP_PEERS {
+            stopped_early = true;
+            break;
+        }
+        let tier_budget_cap = if tier > 0 {
+            let Some(high_remaining) = high_tiers_deadline.checked_duration_since(Instant::now())
+            else {
+                // High-tier budget exhausted: skip directly to reserved Tier 0!
+                continue;
+            };
+            if high_remaining.is_zero() {
+                continue;
+            }
+            let high_tiers_left = u32::from(tier);
+            (high_remaining / high_tiers_left)
+                .max(Duration::from_millis(5))
+                .min(high_remaining)
+        } else {
+            let Some(t0_remaining) = tier0_deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if t0_remaining.is_zero() {
+                break;
+            }
+            t0_remaining
+        };
+        let tier_hashes: Vec<[u8; 20]> = plan
+            .iter()
+            .filter_map(|&(ih, t, _)| (t == tier).then_some(ih))
+            .collect();
+        if tier_hashes.is_empty() {
+            continue;
+        }
+        queried_tiers.push(tier);
+        let step_budget = tier_budget_cap;
+        let tier_outputs: Vec<([u8; 20], DhtWalkOutput)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = tier_hashes
+                .iter()
+                .map(|&ih| {
+                    let routers_ref = &routers;
+                    let ann_port = if announce_targets.iter().any(|&(aih, _, _)| aih == ih) {
+                        valid_announce_port
+                    } else {
+                        None
+                    };
+                    scope.spawn(move || {
+                        (
+                            ih,
+                            query_dht_walk_detailed(
+                                ih,
+                                routers_ref,
+                                ann_port,
+                                0,
+                                target_announcers,
+                                step_budget,
+                            ),
+                        )
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+
+        for (ih, out) in tier_outputs {
+            if out.announced && announced_hashes.insert(ih) && !announced_tiers.contains(&tier) {
+                announced_tiers.push(tier);
+            }
+            for r in out.responsive_routers {
+                if responsive_routers.len() < MAX_PERSISTED_DHT_ROUTERS
+                    && !responsive_routers.contains(&r)
+                {
+                    responsive_routers.push(r);
+                }
+            }
+            for peer in out.peers {
+                if discovered.len() >= MAX_DISCOVERED_PEERS {
+                    break;
+                }
+                let peer = crate::canonical_peer_addr(peer);
+                if peer.port() == 0 || !is_public_ip(&peer.ip()) || !seen.insert(peer) {
+                    continue;
+                }
+                let bucket = subnet_bucket(&peer.ip());
+                let count = subnet_counts.entry(bucket).or_insert(0);
+                if *count >= MAX_DISCOVERED_PER_SUBNET {
+                    continue;
+                }
+                *count += 1;
+                discovered.push(peer);
+            }
+        }
+        if discovered.len() >= DYADIC_BOOTSTRAP_EARLY_STOP_PEERS {
+            stopped_early = true;
+            break;
+        }
+    }
+
+    // Complete any remaining gated dyadic announcements that were not already announced during
+    // top-down cold bootstrap (only on tiers approved by `should_announce_dyadic_tier`!).
+    if let Some(port) = valid_announce_port {
+        let pending_announces: Vec<([u8; 20], u8)> = announce_targets
+            .iter()
+            .filter(|&&(ih, _, _)| !announced_hashes.contains(&ih))
+            .map(|&(ih, tier, _)| (ih, tier))
+            .collect();
+        if !pending_announces.is_empty()
+            && let Some(remaining) = deadline.checked_duration_since(Instant::now())
+            && !remaining.is_zero()
+        {
+            let outputs: Vec<(u8, DhtWalkOutput)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = pending_announces
+                    .iter()
+                    .map(|&(ih, tier)| {
+                        let routers_ref = &routers;
+                        scope.spawn(move || {
+                            (
+                                tier,
+                                query_dht_walk_detailed(
+                                    ih,
+                                    routers_ref,
+                                    Some(port),
+                                    0,
+                                    target_announcers,
+                                    remaining,
+                                ),
+                            )
+                        })
+                    })
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+            for (tier, out) in outputs {
+                if out.announced && !announced_tiers.contains(&tier) {
+                    announced_tiers.push(tier);
+                }
+                for r in out.responsive_routers {
+                    if responsive_routers.len() < MAX_PERSISTED_DHT_ROUTERS
+                        && !responsive_routers.contains(&r)
+                    {
+                        responsive_routers.push(r);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(path) = cfg.router_cache_path.as_deref()
+        && !responsive_routers.is_empty()
+    {
+        for prev in routers {
+            if responsive_routers.len() >= MAX_PERSISTED_DHT_ROUTERS {
+                break;
+            }
+            if !responsive_routers.contains(&prev) {
+                responsive_routers.push(prev);
+            }
+        }
+        let _ = save_dht_routers(path, &responsive_routers);
+    }
+
+    crate::wallet_peers::shuffle_addrs(&mut discovered);
+    DyadicDhtOutcome {
+        peers: discovered,
+        queried_tiers,
+        announced_tiers,
+        stopped_early,
+    }
+}
+
 /// Queries the public BitTorrent Mainline DHT for live Credits peers on `network` across sharded
 /// epoch-salted rendezvous buckets, and—when `announce_port` is `Some(port)` (nonzero)—announces
 /// this node's listening port to 1 uniform-random shard subject to the `O(1/N)` self-regulating
@@ -668,8 +1028,9 @@ fn query_dht_walk_family(
     let Ok(socket) = UdpSocket::bind(bind_addr) else {
         return DhtWalkOutput::default();
     };
-    let _ = socket.set_read_timeout(Some(SOCKET_READ_POLL));
-    let _ = socket.set_write_timeout(Some(SOCKET_READ_POLL));
+    let initial_poll = timeout.min(SOCKET_READ_POLL).max(Duration::from_millis(1));
+    let _ = socket.set_read_timeout(Some(initial_poll));
+    let _ = socket.set_write_timeout(Some(initial_poll));
 
     let rnd = xcr_crypto::os_random_32();
     let mut self_id = [0u8; 20];
@@ -701,6 +1062,14 @@ fn query_dht_walk_family(
 
     let mut buf = [0u8; 4096];
     while Instant::now() < deadline && discovered.len() < MAX_DISCOVERED_PEERS {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
+        }
+        let poll_slice = rem.min(SOCKET_READ_POLL).max(Duration::from_millis(1));
+        let _ = socket.set_read_timeout(Some(poll_slice));
         match socket.recv_from(&mut buf) {
             Ok((len, raw_src)) => {
                 let src = crate::canonical_peer_addr(raw_src);
@@ -908,7 +1277,6 @@ mod tests {
     fn sharded_infohashes_include_mandatory_shard_zero_and_cover_dual_utc_days_c32() {
         assert!(network_dht_shard_infohash(NetworkProfile::LocalDevnet, 20_000, 0).is_none());
         assert_eq!(DHT_SHARD_COUNT_MAINNET, 64);
-        assert_eq!(DEFAULT_DHT_SHARDS, DHT_SHARD_COUNT_MAINNET);
         let day0_s0 = network_dht_shard_infohash(NetworkProfile::Mainnet, 20_000, 0).unwrap();
         let day0_s1 = network_dht_shard_infohash(NetworkProfile::Mainnet, 20_000, 1).unwrap();
         let day1_s0 = network_dht_shard_infohash(NetworkProfile::Mainnet, 20_001, 0).unwrap();
@@ -1036,7 +1404,7 @@ mod tests {
     #[test]
     fn configured_dht_routers_defaults_and_parses_operator_override_bi_h09() {
         assert_eq!(DEFAULT_MAINLINE_DHT_ROUTERS.len(), 4);
-        assert_eq!(MAINLINE_DHT_ROUTERS, DEFAULT_MAINLINE_DHT_ROUTERS);
+        assert!(DEFAULT_MAINLINE_DHT_ROUTERS.contains(&"router.bittorrent.com:6881"));
         let parsed = parse_dht_router_list(
             " dht1.example:6881 , dht2.example:6881\ndht1.example:6881 invalid_no_port ",
         );
@@ -1490,5 +1858,217 @@ mod tests {
             "subnet cap must limit 44.10.1.0/24 to 2 peers: {peers:?}"
         );
         assert_eq!(peers.len(), 3);
+    }
+
+    fn extract_krpc_info_hash(packet: &[u8]) -> Option<[u8; 20]> {
+        const KEY: &[u8] = b"9:info_hash20:";
+        let pos = packet.windows(KEY.len()).position(|w| w == KEY)?;
+        let start = pos + KEY.len();
+        packet.get(start..start + 20)?.try_into().ok()
+    }
+
+    #[test]
+    fn dyadic_dht_suppresses_tier0_announcers_at_1m_and_1b_scale_and_stops_early_top_down_s4_01() {
+        let utc_day = 20_820u64;
+        let now_unix = utc_day * DHT_SHARD_EPOCH_SECS + 3_600;
+
+        // 1. Small Genesis swarm (64 nodes): 100% of nodes announce to Tier 0 Shard 0 (0% miss).
+        let mut genesis_tier0 = 0usize;
+        for i in 0..64u32 {
+            let nid = xcr_crypto::domain_hash("S4_01.GENESIS", &[&i.to_le_bytes()]);
+            let targets =
+                select_dyadic_announce_targets(NetworkProfile::Mainnet, &nid, now_unix, 64);
+            if targets.iter().any(|&(_, t, s)| t == 0 && s == 0) {
+                genesis_tier0 += 1;
+            }
+        }
+        assert_eq!(
+            genesis_tier0, 64,
+            "100% of tiny Genesis swarm must announce on Tier 0"
+        );
+
+        // 2. 1M and 1B scale: Tier-0 Shard-0 announcer suppression keeps global Tier-0 load at
+        //    <= ~128 announcers/shard (never hammering Shard 0 with 1M or 1B announcers!).
+        let sample_nodes = 20_000u32;
+        let mut tier0_at_1m = 0usize;
+        let mut tier0_at_1b = 0usize;
+        for i in 0..sample_nodes {
+            let nid = xcr_crypto::domain_hash("S4_01.SCALE", &[&i.to_le_bytes()]);
+            if should_announce_dyadic_tier(&nid, utc_day, 0, 1_000_000) {
+                tier0_at_1m += 1;
+            }
+            if should_announce_dyadic_tier(&nid, utc_day, 0, 1_000_000_000) {
+                tier0_at_1b += 1;
+            }
+        }
+        // Expected at 1M: 20,000 * (128 / 1,000,000) = 2.56 announcers (must be << 25).
+        assert!(
+            tier0_at_1m <= 20,
+            "1M-node Tier-0 announcer suppression failed: {tier0_at_1m}/{sample_nodes}"
+        );
+        // Expected at 1B: 20,000 * (128 / 1,000,000,000) = 0.00256 announcers (must be <= 2).
+        assert!(
+            tier0_at_1b <= 2,
+            "1B-node Tier-0 announcer suppression failed: {tier0_at_1b}/{sample_nodes}"
+        );
+
+        // 3. Top-down early stop: mock DHT populates Tier 15 with 8 distinct public peers across
+        //    8 distinct /24 subnets. Cold node MUST stop at Tier 15 and NEVER query Tier 0!
+        let node_id = xcr_crypto::domain_hash("S4_01.COLD_NODE", &[b"top-down-early-stop"]);
+        let tier15 = DHT_DYADIC_TIERS - 1;
+        let shard15 = dyadic_shard_for_node(&node_id, utc_day, tier15);
+        let ih15 = dyadic_dht_infohash(NetworkProfile::Mainnet, utc_day, tier15, shard15);
+        let ih0 = dyadic_dht_infohash(NetworkProfile::Mainnet, utc_day, 0, 0);
+
+        let mock = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let mock_addr = mock.local_addr().unwrap();
+        mock.set_read_timeout(Some(Duration::from_millis(600)))
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<[u8; 20]>>();
+        let server = std::thread::spawn(move || {
+            let mut queried_hashes = Vec::new();
+            let mut buf = [0u8; 2048];
+            let deadline = Instant::now() + Duration::from_millis(700);
+            let tier15_peers: Vec<SocketAddrV4> = (1..=8u8)
+                .map(|i| SocketAddrV4::new(std::net::Ipv4Addr::new(45, 77, i, 10), 9500))
+                .collect();
+            while Instant::now() < deadline {
+                let Ok((len, from)) = mock.recv_from(&mut buf) else {
+                    break;
+                };
+                let Some(req) = decode_krpc_peers_and_nodes(&buf[..len]) else {
+                    continue;
+                };
+                if req.query_method.as_deref() != Some("get_peers") {
+                    continue;
+                }
+                let Some(ih) = extract_krpc_info_hash(&buf[..len]) else {
+                    continue;
+                };
+                queried_hashes.push(ih);
+                let peers_slice: &[SocketAddrV4] = if ih == ih15 { &tier15_peers } else { &[] };
+                let resp =
+                    encode_get_peers_response(&req.tx_id, &[0x71; 20], peers_slice, &[], b"tok15");
+                let _ = mock.send_to(&resp, from);
+            }
+            let _ = tx.send(queried_hashes);
+        });
+
+        let mut cfg = DhtDiscoveryConfig::new(NetworkProfile::Mainnet, Duration::from_millis(600));
+        cfg.extra_routers = vec![mock_addr];
+        cfg.router_hosts = vec!["127.0.0.1:0".to_owned()];
+        cfg.estimated_network_nodes = 1_000_000_000;
+        let outcome = find_and_announce_dyadic_dht_peers_at(&cfg, &node_id, now_unix);
+        server.join().unwrap();
+        let queried_hashes = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        assert!(
+            outcome.stopped_early,
+            "cold node must stop early once >= {DYADIC_BOOTSTRAP_EARLY_STOP_PEERS} peers found"
+        );
+        assert!(outcome.peers.len() >= DYADIC_BOOTSTRAP_EARLY_STOP_PEERS);
+        assert_eq!(outcome.queried_tiers, vec![tier15]);
+        assert!(queried_hashes.contains(&ih15));
+        assert!(
+            !queried_hashes.contains(&ih0),
+            "1B-scale cold node stopped at Tier 15 and must NEVER hammer Tier 0!"
+        );
+    }
+
+    #[test]
+    fn dyadic_dht_reserves_tier0_on_500ms_budget_and_announces_next_day_at_2355_utc_hi_20() {
+        let utc_day = 20_820u64;
+        let node_id = xcr_crypto::domain_hash("HI_20.NODE", &[b"tier0-500ms"]);
+
+        // 1. Pre-midnight announce lookahead (`23:55 UTC` = 300s before UTC midnight, well within
+        //    `DHT_MIDNIGHT_LOOKAHEAD_SECS = 1800s`): MUST include BOTH `utc_day` AND `utc_day + 1`!
+        let ts_2355_utc = (utc_day + 1) * DHT_SHARD_EPOCH_SECS - 300;
+        let ts_1200_utc = utc_day * DHT_SHARD_EPOCH_SECS + 12 * 3_600;
+        let ih0_today = dyadic_dht_infohash(NetworkProfile::Mainnet, utc_day, 0, 0);
+        let ih0_tomorrow = dyadic_dht_infohash(NetworkProfile::Mainnet, utc_day + 1, 0, 0);
+
+        let noon_targets =
+            select_dyadic_announce_targets(NetworkProfile::Mainnet, &node_id, ts_1200_utc, 64);
+        assert!(
+            noon_targets
+                .iter()
+                .any(|&(ih, t, s)| ih == ih0_today && t == 0 && s == 0)
+        );
+        assert!(
+            !noon_targets.iter().any(|&(ih, _, _)| ih == ih0_tomorrow),
+            "12:00 UTC must not pre-announce utc_day + 1"
+        );
+
+        let midnight_targets =
+            select_dyadic_announce_targets(NetworkProfile::Mainnet, &node_id, ts_2355_utc, 64);
+        assert!(
+            midnight_targets
+                .iter()
+                .any(|&(ih, t, s)| ih == ih0_today && t == 0 && s == 0),
+            "23:55 UTC must include utc_day Tier-0 target"
+        );
+        assert!(
+            midnight_targets
+                .iter()
+                .any(|&(ih, t, s)| ih == ih0_tomorrow && t == 0 && s == 0),
+            "23:55 UTC must include utc_day + 1 Tier-0 lookahead target"
+        );
+
+        // 2. Short 500 ms budget against a mock router where higher tiers (15..=1) are empty/silent
+        //    and ONLY Tier 0 holds peers: reserved >= 35% Tier-0 budget MUST guarantee Tier 0 is
+        //    queried and finds the Genesis peer within 500 ms!
+        let mock = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let mock_addr = mock.local_addr().unwrap();
+        mock.set_read_timeout(Some(Duration::from_millis(600)))
+            .unwrap();
+        let tier0_peer: SocketAddrV4 = "8.8.4.4:9501".parse().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let deadline = Instant::now() + Duration::from_millis(800);
+            while Instant::now() < deadline {
+                let Ok((len, from)) = mock.recv_from(&mut buf) else {
+                    break;
+                };
+                let Some(req) = decode_krpc_peers_and_nodes(&buf[..len]) else {
+                    continue;
+                };
+                if req.query_method.as_deref() != Some("get_peers") {
+                    continue;
+                }
+                let Some(ih) = extract_krpc_info_hash(&buf[..len]) else {
+                    continue;
+                };
+                if ih == ih0_today {
+                    let resp = encode_get_peers_response(
+                        &req.tx_id,
+                        &[0x88; 20],
+                        &[tier0_peer],
+                        &[],
+                        b"tok-t0",
+                    );
+                    let _ = mock.send_to(&resp, from);
+                }
+                // Deliberately stay silent on higher tiers 15..=1 to simulate packet loss / empty
+                // high-tier shards trying to burn the 500 ms budget!
+            }
+        });
+
+        let mut cfg = DhtDiscoveryConfig::new(NetworkProfile::Mainnet, Duration::from_millis(500));
+        cfg.extra_routers = vec![mock_addr];
+        cfg.router_hosts = vec!["127.0.0.1:0".to_owned()];
+        cfg.estimated_network_nodes = 64;
+        let outcome = find_and_announce_dyadic_dht_peers_at(&cfg, &node_id, ts_1200_utc);
+        server.join().unwrap();
+
+        assert!(
+            outcome.queried_tiers.contains(&0),
+            "Tier 0 MUST be queried even on a 500 ms budget, queried: {:?}",
+            outcome.queried_tiers
+        );
+        assert!(
+            outcome.peers.contains(&SocketAddr::V4(tier0_peer)),
+            "Tier-0 peer must be discovered within 500 ms budget, got {:?}",
+            outcome.peers
+        );
     }
 }

@@ -63,8 +63,8 @@ use xcr_wire_protocol::update_machine::MaySwapBinary;
 
 use crate::binary_swap::{
     canonical_node_exe, ensure_not_symlink, exec_or_spawn_updated_node,
-    install_authorized_executable, mark_boot_healthy, maybe_backup_testnet_run,
-    rollback_unhealthy_boot_path,
+    install_authorized_executable, mark_boot_healthy, maybe_backup_testnet_run_with_run,
+    operational_network_run, rollback_unhealthy_boot_path,
 };
 use crate::{
     BOOT_GUARD_FILE, NodeSwarmUpdater, exec_replaces_after_staged_release,
@@ -501,6 +501,25 @@ impl NodeLifecycleSupervisor {
         manifest: &NodeReleaseManifest,
         active_epoch: u64,
     ) -> io::Result<SwapOutcome> {
+        self.apply_authorized_swap_with_run(
+            updater,
+            authorized,
+            manifest,
+            active_epoch,
+            operational_network_run(self.network),
+        )
+    }
+
+    /// Like [`Self::apply_authorized_swap`], comparing `manifest.practice_network_run` against
+    /// the caller-supplied operational `current_practice_run` (`HI-29`).
+    pub fn apply_authorized_swap_with_run(
+        &mut self,
+        updater: &NodeSwarmUpdater,
+        authorized: &MaySwapBinary,
+        manifest: &NodeReleaseManifest,
+        active_epoch: u64,
+        current_practice_run: u32,
+    ) -> io::Result<SwapOutcome> {
         let build = manifest.build_number;
         if authorized.build_number() != build
             || authorized.reproducible_build_hash() != manifest.reproducible_build_hash()
@@ -528,7 +547,12 @@ impl NodeLifecycleSupervisor {
 
         let first_new_rule = updater.first_new_rule_epoch(build);
         updater.arm_health_watch(build, active_epoch, first_new_rule)?;
-        maybe_backup_testnet_run(self.network, &self.data_dir, manifest)?;
+        maybe_backup_testnet_run_with_run(
+            self.network,
+            &self.data_dir,
+            manifest,
+            current_practice_run,
+        )?;
         let installed =
             install_authorized_executable(authorized, &self.executable_path, &self.data_dir)?;
 

@@ -86,20 +86,20 @@ pub use executor::{
     encode_archive_inclusion_proof, encode_da_2d_cell_samples, encode_multisig_escape_shares,
     encode_salted_agent_quota_policy, encode_signed_batch_auction_order,
     execute_claim_htlc_btc_spv, execute_persisted_agent_quota_spend_rpc,
-    execute_revive_archived_account, execute_upsert_agent_quota_policy,
-    execute_upsert_agent_quota_policy_at_epoch, is_stage2_rpc_request,
+    execute_revive_archived_account, execute_revive_archived_account_request,
+    execute_upsert_agent_quota_policy, execute_upsert_agent_quota_policy_at_epoch,
+    is_stage2_rpc_request,
 };
 pub use held_payments::refund_expired_held_payments;
 pub use hygiene::{
-    ConsensusExcludedAccounts, PostSealHygieneConfig, PostSealHygieneReport,
-    archive_dormant_root_only_batches, archive_dormant_root_only_consensus,
-    has_eligible_retired_pool_eras, run_post_seal_hygiene, run_post_seal_hygiene_consensus,
+    ConsensusExcludedAccounts, DEFAULT_HYGIENE_MAX_HOT_ACCOUNTS, PostSealHygieneConfig,
+    PostSealHygieneReport, archive_dormant_root_only_batches, archive_dormant_root_only_consensus,
+    evict_cold_accounts, has_eligible_retired_pool_eras, promote_cold_accounts_for_seal_execution,
+    promote_cold_accounts_for_seal_sweeps, run_post_seal_hygiene, run_post_seal_hygiene_consensus,
     tidy_ledger_after_seal_consensus_only,
 };
 #[cfg(test)]
 pub use polls::execute_polls_rpc;
-#[allow(deprecated)]
-pub use polls::execute_polls_rpc_with_rules;
 pub use polls::{
     execute_holder_consent_rpc, execute_holder_signal_with_snapshot, execute_polls_rpc_at,
     holder_proposal_id_for_version, is_holder_consent_request,
@@ -121,36 +121,22 @@ use xcr_wal_store::PersistentLedger;
 
 /// [`execute_pools_rpc_at`] under the local devnet's genesis rules, for tests.
 #[cfg(test)]
-#[allow(deprecated)]
 pub fn execute_pools_rpc(
     req: &xcr_p2p::NodeRpcRequest,
     ledger: &mut PersistentLedger,
     unsettled_fee_bits: &mut i128,
 ) -> std::io::Result<(xcr_p2p::NodeRpcResponse, bool)> {
-    execute_pools_rpc_with_rules(
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    execute_pools_rpc_at(
         &crate::test_chain(),
         req,
         ledger,
         unsettled_fee_bits,
         &crate::test_genesis_rules(),
+        now_unix,
     )
-}
-
-#[deprecated(
-    since = "0.5.8",
-    note = "reads wall-clock SystemTime::now(); pass deterministic seal time via execute_pools_rpc_at(..., now_unix) instead (BI-M05)"
-)]
-pub fn execute_pools_rpc_with_rules(
-    chain: &xcr_primitives::ChainDomain,
-    req: &xcr_p2p::NodeRpcRequest,
-    ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i128,
-    rules: &xcr_consensus::ProtocolRules,
-) -> std::io::Result<(xcr_p2p::NodeRpcResponse, bool)> {
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    execute_pools_rpc_at(chain, req, ledger, unsettled_fee_bits, rules, now_unix)
 }
 
 /// Runs an AMM pool, swap or oracle price-feed request at `now_unix`, or hands it to onboarding.
@@ -191,36 +177,22 @@ pub(crate) fn is_pools_request(req: &xcr_p2p::NodeRpcRequest) -> bool {
 
 /// [`execute_onboarding_rpc_at`] under the local devnet's genesis rules, for tests.
 #[cfg(test)]
-#[allow(deprecated)]
 pub fn execute_onboarding_rpc(
     req: &xcr_p2p::NodeRpcRequest,
     ledger: &mut PersistentLedger,
     unsettled_fee_bits: &mut i128,
 ) -> std::io::Result<(xcr_p2p::NodeRpcResponse, bool)> {
-    execute_onboarding_rpc_with_rules(
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    execute_onboarding_rpc_at(
         &crate::test_chain(),
         req,
         ledger,
         unsettled_fee_bits,
         &crate::test_genesis_rules(),
+        now_unix,
     )
-}
-
-#[deprecated(
-    since = "0.5.8",
-    note = "reads wall-clock SystemTime::now(); pass deterministic seal time via execute_onboarding_rpc_at(..., now_unix) instead (BI-M05)"
-)]
-pub fn execute_onboarding_rpc_with_rules(
-    chain: &xcr_primitives::ChainDomain,
-    req: &xcr_p2p::NodeRpcRequest,
-    ledger: &mut PersistentLedger,
-    unsettled_fee_bits: &mut i128,
-    rules: &xcr_consensus::ProtocolRules,
-) -> std::io::Result<(xcr_p2p::NodeRpcResponse, bool)> {
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    execute_onboarding_rpc_at(chain, req, ledger, unsettled_fee_bits, rules, now_unix)
 }
 
 /// Runs an onboarding request (`free_transfers`, `held_payments`, `drops`, `burn_receipts`,
@@ -496,7 +468,8 @@ fn map_dry_run_wal_error(
             std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string())
         }
         xcr_state::WalEngineError::SpendGuardBlocked(_)
-        | xcr_state::WalEngineError::PreflightStop => std::io::Error::other(err.to_string()),
+        | xcr_state::WalEngineError::PreflightStop
+        | xcr_state::WalEngineError::SequenceOverflow => std::io::Error::other(err.to_string()),
         xcr_state::WalEngineError::Sink(never) => match never {},
     }
 }

@@ -70,14 +70,25 @@ pub(super) fn send_rpc_reply_limited(
 /// recursive checkpoint queries, OMR registration/digests, contract dry-runs).
 pub(super) fn extra_rpc_request_cost(req: &NodeRpcRequest) -> u64 {
     match req {
-        NodeRpcRequest::GetRecursiveCheckpoint { .. } | NodeRpcRequest::FetchOmrDigest { .. } => 16,
-        NodeRpcRequest::SubmitOmrHint { .. } => 8,
+        NodeRpcRequest::GetRecursiveCheckpoint { .. }
+        | NodeRpcRequest::FetchOmrDigest { .. }
+        | NodeRpcRequest::FetchOmrDigestChunk { .. }
+        | NodeRpcRequest::PqPoolTransact { .. }
+        | NodeRpcRequest::SubmitEraMigrationRevival { .. }
+        | NodeRpcRequest::SubmitEmergencyPoolExit { .. } => 16,
+        NodeRpcRequest::SubmitOmrHint { .. }
+        | NodeRpcRequest::SubmitOmrHintChunk { .. }
+        | NodeRpcRequest::SubmitBulletproofFastPay { .. } => 8,
         NodeRpcRequest::GetLightAccountProof { .. }
         | NodeRpcRequest::InspectQuery { .. }
         | NodeRpcRequest::GetStateCommitment
+        | NodeRpcRequest::AnnounceStealthOutput { .. }
+        | NodeRpcRequest::AnnounceStealthOutputV2 { .. }
+        | NodeRpcRequest::AnnounceStealthOutputV3 { .. }
         | NodeRpcRequest::GetStealthOutputs
         | NodeRpcRequest::GetStealthOutputsSince { .. }
         | NodeRpcRequest::GetStealthHeadersSince { .. }
+        | NodeRpcRequest::GetStealthAnnouncementsBySeq { .. }
         | NodeRpcRequest::GetStealthOutputsV2
         | NodeRpcRequest::GetStealthOutputsAfter { .. }
         | NodeRpcRequest::GetStealthOutputsV3
@@ -145,6 +156,9 @@ impl NodeState {
             self.durability
                 .stealth_v3_meta
                 .retain(|(addr, _), _| addr != one_time_address);
+            self.durability
+                .stealth_log
+                .remove_spent_sidecar_indices(one_time_address);
         }
         for (addr, (eph, vt, kem_ct)) in new_anns {
             broadcast_reliable(
@@ -444,6 +458,12 @@ impl NodeState {
                 req @ NodeRpcRequest::FetchOmrDigest { .. } => {
                     return self.rpc_fetch_omr_digest(src, req);
                 }
+                req @ NodeRpcRequest::SubmitOmrHintChunk { .. } => {
+                    return self.rpc_submit_omr_hint_chunk(src, req);
+                }
+                req @ NodeRpcRequest::FetchOmrDigestChunk { .. } => {
+                    return self.rpc_fetch_omr_digest_chunk(src, req);
+                }
                 NodeRpcRequest::GetRecursiveCheckpoint {
                     from_epoch,
                     to_epoch,
@@ -521,11 +541,14 @@ impl NodeState {
                 NodeRpcRequest::GetWorkCreditRate => {
                     let resp = NodeRpcResponse::WorkCreditRate {
                         epoch: self.consensus.active_epoch,
-                        work_per_credit_micros_ema: self
-                            .durability
-                            .ledger
-                            .work_per_credit_micros_ema,
-                        last_verified_work: self.durability.ledger.last_epoch_verified_work,
+                        work_per_credit_micros_ema: u64::try_from(
+                            self.durability.ledger.work_per_credit_micros_ema,
+                        )
+                        .unwrap_or(u64::MAX),
+                        last_verified_work: u64::try_from(
+                            self.durability.ledger.last_epoch_verified_work,
+                        )
+                        .unwrap_or(u64::MAX),
                         last_distributed_bits: self.durability.ledger.last_epoch_distributed_bits,
                     };
                     let _ = self.send_rpc_reply_budgeted(src, &resp);
@@ -672,23 +695,35 @@ impl NodeState {
     }
 
     /// Peers on this network and run (they said `Hello`), most recently heard first: the ones in
-    /// session now, then the rest of the routing table.
+    /// session now, then the rest of the routing table, deduplicated by peer identity and
+    /// omitting suppressed alternate sockets (`C3`).
     pub(super) fn peers_worth_saving(&self) -> Vec<SocketAddr> {
-        let mut live: Vec<(Instant, SocketAddr)> = self
+        let now = Instant::now();
+        let mut live: Vec<(Instant, Address, SocketAddr)> = self
             .peers
             .sessions
             .iter()
-            .filter(|(_, p)| p.hello.is_some())
-            .map(|(a, p)| (p.last_heard, *a))
+            .filter(|(a, p)| p.hello.is_some() && !self.is_suppressed_alt_socket(a, now))
+            .map(|(a, p)| (p.last_heard, p.address, *a))
             .collect();
-        live.sort_by_key(|(heard, _)| std::cmp::Reverse(*heard));
-        let mut out: Vec<SocketAddr> = live.into_iter().map(|(_, a)| a).collect();
-        for p in self.peers.dht.all_peers() {
-            if !out.contains(&p.socket_addr) {
-                out.push(p.socket_addr);
+        live.sort_by_key(|(heard, _, _)| std::cmp::Reverse(*heard));
+        let mut seen_ids: BTreeSet<Address> = BTreeSet::new();
+        let mut out: Vec<SocketAddr> = Vec::with_capacity(live.len());
+        for (_, peer_id, addr) in live {
+            if addr != self.peers.actual_bind && seen_ids.insert(peer_id) && !out.contains(&addr) {
+                out.push(addr);
             }
         }
-        out.retain(|a| *a != self.peers.actual_bind);
+        for p in self.peers.dht.all_peers() {
+            let canon = xcr_p2p::canonical_peer_addr(p.socket_addr);
+            if canon != self.peers.actual_bind
+                && !self.is_suppressed_alt_socket(&canon, now)
+                && seen_ids.insert(p.address)
+                && !out.contains(&canon)
+            {
+                out.push(canon);
+            }
+        }
         out.truncate(SAVED_PEERS_MAX);
         out
     }
@@ -901,6 +936,98 @@ impl NodeState {
         Ok(Flow::Continue)
     }
 
+    /// Reassembles a chunked production `XOMRK2` compressed RNS-BFV `DetectionKey` (`tag 223` ->
+    /// `OmrHintChunkAck` `tag 159`, `CR-12`).
+    pub(super) fn rpc_submit_omr_hint_chunk(
+        &mut self,
+        src: SocketAddr,
+        req: NodeRpcRequest,
+    ) -> io::Result<Flow> {
+        let NodeRpcRequest::SubmitOmrHintChunk {
+            hint_id,
+            total_bytes,
+            chunk_index,
+            total_chunks,
+            k_max,
+            params_profile,
+            chunk_data,
+        } = req
+        else {
+            unreachable!("dispatched by message type")
+        };
+        let strict_loopback = self.admin_received_on_loopback(src);
+        if let Some(immediate_resp) = self.settlement.register_omr_hint_chunk_from(
+            src,
+            Instant::now(),
+            strict_loopback,
+            hint_id,
+            total_bytes,
+            chunk_index,
+            total_chunks,
+            k_max,
+            params_profile,
+            chunk_data,
+            self.consensus.active_epoch,
+        ) {
+            let _ = self.send_rpc_reply_budgeted(src, &immediate_resp);
+        }
+        Ok(Flow::Continue)
+    }
+
+    /// Serves one `<= 524_288`-byte chunk of a production RNS-BFV `OmrDigest` (`tag 224` ->
+    /// `OmrDigestChunk` `tag 160`, `CR-12`), compiling off-loop via `BackgroundOmrWorker` on
+    /// cache miss and serving cached slices in `O(1)`.
+    pub(super) fn rpc_fetch_omr_digest_chunk(
+        &mut self,
+        src: SocketAddr,
+        req: NodeRpcRequest,
+    ) -> io::Result<Flow> {
+        let NodeRpcRequest::FetchOmrDigestChunk {
+            epoch,
+            hint_id,
+            chunk_index,
+        } = req
+        else {
+            unreachable!("dispatched by message type")
+        };
+        let now = Instant::now();
+        let strict_loopback = self.admin_received_on_loopback(src);
+        if !self
+            .settlement
+            .omr_chunked_digests
+            .contains_key(&(epoch, hint_id))
+            && !self
+                .settlement
+                .allow_omr_fetch(src.ip(), now, strict_loopback)
+        {
+            let _ = self.send_rpc_reply_budgeted(
+                src,
+                &NodeRpcResponse::OmrDigestChunk {
+                    epoch,
+                    hint_id,
+                    total_bytes: 0,
+                    chunk_index: 0,
+                    total_chunks: 0,
+                    payload_bytes: 0,
+                    chunk_data: Vec::new(),
+                },
+            );
+            return Ok(Flow::Continue);
+        }
+        if let Some(immediate_resp) = self.settlement.fetch_or_enqueue_omr_digest_chunk(
+            src,
+            &self.durability.ledger,
+            self.consensus.active_epoch,
+            epoch,
+            hint_id,
+            chunk_index,
+            now,
+        ) {
+            let _ = self.send_rpc_reply_budgeted(src, &immediate_resp);
+        }
+        Ok(Flow::Continue)
+    }
+
     #[cfg(test)]
     pub(super) fn handle_fetch_omr_digest(
         &mut self,
@@ -1079,7 +1206,6 @@ impl NodeState {
         let encoded_opt = req.try_encode().ok();
         let flow = self.submit_contract_op(src, &req)?;
         if let Some(encoded) = encoded_opt {
-            #[allow(deprecated)]
             let op_id = xcr_p2p::rpc::contract_op_id(&encoded);
             if self.settlement.contract_ops.contains_held(&op_id) {
                 broadcast_reliable(

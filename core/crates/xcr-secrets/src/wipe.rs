@@ -40,7 +40,7 @@
 //! the compiler must perform exactly as written, and then issues a `SeqCst` compiler fence so
 //! that nothing that follows (the free, or reuse of the memory) is moved ahead of the writes.
 //!
-//! The primitive itself lives in `xcr-os-rng`, the platform crate already allowed `unsafe`, so
+//! The primitive itself lives in `xcr-csprng`, the platform crate already allowed `unsafe`, so
 //! that `xcr-crypto`'s own key types wipe the same way and this crate needs no `unsafe` for it.
 
 pub use xcr_csprng::{

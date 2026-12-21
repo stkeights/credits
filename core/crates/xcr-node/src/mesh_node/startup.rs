@@ -323,6 +323,16 @@ pub(super) fn build_mesh_node_state_with_options(
             .with_local_test_activation(EpochId(0), |r| r.edge_relay_rewards = true)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     }
+    if cfg.network == NetworkProfile::LocalDevnet
+        && std::env::var_os("XCR_DEVNET_KEY_ROTATION").is_some_and(|v| v == "1")
+        && !floor_schedule.rules_at(EpochId(0)).key_rotation.enabled
+    {
+        floor_schedule = floor_schedule
+            .with_local_test_activation(EpochId(0), |r| {
+                r.key_rotation = xcr_consensus::KeyRotationRules::DEPLOYMENT;
+            })
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    }
     let mut ledger = PersistentLedger::open_with_disk_state(
         &wal_path,
         cfg.data_dir.join("disk_state"),
@@ -351,8 +361,14 @@ pub(super) fn build_mesh_node_state_with_options(
         load_stealth_announcements_hot_filtered(&cfg.data_dir, |addr| {
             ledger.stealth_utxos.get(addr).is_some_and(|a| !a.is_zero())
         });
-    let mut stealth_memos = load_stealth_memos(&cfg.data_dir);
-    let mut stealth_v3_meta = load_stealth_v3_meta(&cfg.data_dir);
+    let (mut stealth_memos, stealth_memos_order, stealth_memos_disk_index) =
+        load_stealth_memos_bounded(&cfg.data_dir, MAX_HOT_STEALTH_CACHE, |addr| {
+            ledger.stealth_utxos.get(addr).is_some_and(|a| !a.is_zero())
+        });
+    let (mut stealth_v3_meta, stealth_v3_meta_order, stealth_v3_meta_disk_index) =
+        load_stealth_v3_meta_bounded(&cfg.data_dir, MAX_STEALTH_V3_META_ENTRIES, |addr| {
+            ledger.stealth_utxos.get(addr).is_some_and(|a| !a.is_zero())
+        });
     prune_spent_stealth_entries(&ledger, &mut stealth_announcements, &mut stealth_memos);
     let stealth_hot_order: VecDeque<Address> = stealth_announcements.keys().copied().collect();
     stealth_extra_candidates
@@ -557,8 +573,9 @@ pub(super) fn build_mesh_node_state_with_options(
         thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 if current_unix_secs() >= MAINNET_GENESIS_UNIX
-                    && let Some(proof) =
-                        crate::btc_genesis_fetch::try_fetch_mainnet_bitcoin_genesis_chain()
+                    && let Some(proof) = crate::btc_genesis_fetch::try_fetch_mainnet_bitcoin_genesis_chain_with_expected_crossing(
+                        poll_pins.mainnet_btc_genesis_crossing.as_ref(),
+                    )
                 {
                     // [11 HIGH-09] / `C-C05`: Only deliver proofs that verify locally against the
                     // canonical Mainnet checkpoint + `xcr-core` operational crossing pin.
@@ -647,7 +664,7 @@ pub(super) fn build_mesh_node_state_with_options(
         );
         share_dag
             .submit_share(own_share)
-            .expect("valid local genesis share");
+            .map_err(|e| io::Error::other(format!("invalid local genesis share: {e:?}")))?;
         share_meta.insert(local_address, (local_val_pk, local_reward_pk));
         has_mined_current_epoch = true;
     }
@@ -820,7 +837,7 @@ pub(super) fn build_mesh_node_state_with_options(
         u64::from_le_bytes(xcr_crypto::os_random_32()[..8].try_into().unwrap_or([1; 8])),
     );
     let chain = cfg.network.chain_domain();
-    let bp_pool = BulletproofVerifierPool::new(chain);
+    let bp_pool = CryptoVerifyPool::new(chain);
     // Payments whose signature and Bulletproof have both been checked, keyed by id together
     // with the exact commitment and signature bytes.
     let verified_cache: BTreeMap<Hash32, ([u8; 32], Hash32)> = BTreeMap::new();
@@ -828,6 +845,13 @@ pub(super) fn build_mesh_node_state_with_options(
     let in_flight_client_txs: BTreeSet<Hash32> = BTreeSet::new();
     let pool_book = PoolSpendBook::open(&cfg.data_dir)?;
     let mut commit_tracker = CommitTracker::open(&cfg.data_dir)?;
+    let retained_epochs = seal_chain.retained_epochs();
+    let seed_start = retained_epochs.len().saturating_sub(EPOCH_TIMES_KEPT);
+    for &ep in &retained_epochs[seed_start..] {
+        if let Some(link) = seal_chain.get(EpochId(ep)) {
+            commit_tracker.note_epoch_opened(EpochId(ep.saturating_add(1)), link.header.time_unix);
+        }
+    }
     commit_tracker.note_epoch_opened(active_epoch, last_seal_time_unix);
     let contract_ops = contract_ops::ContractOps::open(&cfg.data_dir)?;
     let mut handshake_counter = 1u64;
@@ -928,7 +952,8 @@ pub(super) fn build_mesh_node_state_with_options(
     let mut relay_book = relay_rewards::RelayBook::new(active_epoch);
     relay_book.seed_peer_reward_addrs(&last_seal_shares);
     let bft_dag = bft_dag_ordering::BftDagCoordinator::load(&cfg.data_dir, active_epoch)?;
-    let stealth_log = stealth_store::StealthIndexedLog::open(&cfg.data_dir, active_epoch)?;
+    let mut stealth_log = stealth_store::StealthIndexedLog::open(&cfg.data_dir, active_epoch)?;
+    stealth_log.set_sidecar_disk_indices(stealth_memos_disk_index, stealth_v3_meta_disk_index);
     let recursive_checkpoint_prover = RecursiveCheckpointProver::spawn(checkpoint_rpo_seed)?;
     let peer_admission = new_peer_admission_table(&cfg.seed_peers);
     let shard_controller = xcr_consensus::sharding::ShardSplitController::new(
@@ -941,7 +966,18 @@ pub(super) fn build_mesh_node_state_with_options(
     let allow_loopback_relay = cfg.network == NetworkProfile::LocalDevnet;
     let executor = xcr_ledger_executor::LedgerExecutor::new(chain, cfg.network).with_shard(0);
     let commit_reveal_pool = xcr_consensus::CommitRevealOrderPool::default();
+    let omr_hints_dir = cfg
+        .data_dir
+        .join(settlement_coordinator::OMR_HINTS_DIR_NAME);
+    // Clean any unindexed compressed OMR hint files left from a prior process boot (`RB1-C1`).
+    let _ = fs::remove_dir_all(&omr_hints_dir);
     let omr_worker = settlement_coordinator::BackgroundOmrWorker::spawn()?;
+    // [LO-09]: Derive per-node, per-boot private OMR digest entropy from `local_address` + OS
+    // CSPRNG instead of public `genesis_hash`!
+    let mut omr_seed_in = [0u8; 64];
+    omr_seed_in[..32].copy_from_slice(local_address.as_bytes());
+    omr_seed_in[32..].copy_from_slice(&xcr_crypto::os_random_32());
+    let omr_node_seed = xcr_crypto::sha3_256(&omr_seed_in);
     let mut node = NodeState {
         config: NodeRuntimeConfig {
             cfg,
@@ -980,12 +1016,17 @@ pub(super) fn build_mesh_node_state_with_options(
             stealth_extra_candidates,
             stealth_id_requests,
             stealth_memos,
+            stealth_memos_order,
+            stealth_memos_max_hot: MAX_HOT_STEALTH_CACHE,
             stealth_v3_meta,
+            stealth_v3_meta_order,
+            stealth_v3_meta_max_hot: MAX_STEALTH_V3_META_ENTRIES,
             pending_stealth_gossip: VecDeque::new(),
             last_stealth_flush: Instant::now(),
             last_wal_flush,
             pending_durable_receipts: Vec::new(),
             recursive_checkpoint_prover,
+            trusted_rpo_committee_roots: BTreeMap::new(),
         },
         peers: PeerFabric {
             actual_bind,
@@ -1001,6 +1042,8 @@ pub(super) fn build_mesh_node_state_with_options(
             pending_handshakes,
             pending_handshakes_v4,
             v4_validator_addrs: BTreeMap::new(),
+            peer_alt_sockets: BTreeMap::new(),
+            verified_v4_bindings: BTreeMap::new(),
             handshake_counter,
             peer_admission,
             peers_seen,
@@ -1033,7 +1076,7 @@ pub(super) fn build_mesh_node_state_with_options(
             dial_cursor: 0,
             dial_failures: BTreeMap::new(),
             cookie_requested_at: BTreeMap::new(),
-            discovered_candidates: DiscoveredCandidatePool::default(),
+            pending_dial_rpcs: VecDeque::new(),
             eclipse_pool: xcr_p2p::EclipseSafeCandidatePool::new(),
             hello_backoff: BTreeMap::new(),
             saved_peers: Vec::new(),
@@ -1051,6 +1094,7 @@ pub(super) fn build_mesh_node_state_with_options(
             p2p_request_budget: P2pRequestBudget::default(),
             last_peer_gossip,
             last_peer_sweep,
+            last_rekey_sweep: last_peer_sweep,
             last_anti_entropy,
             last_maintenance,
             last_peer_discovery_refresh: initial_last_peer_discovery,
@@ -1058,6 +1102,7 @@ pub(super) fn build_mesh_node_state_with_options(
             peer_discovery_in_flight: Arc::new(AtomicBool::new(false)),
             last_upgrade_warning: None,
             release_announce_limits: BTreeMap::new(),
+            da_sample_limits: BTreeMap::new(),
             wan_sync,
             awaiting_initial_sync,
             failed_sync_peers,
@@ -1094,6 +1139,7 @@ pub(super) fn build_mesh_node_state_with_options(
             in_flight_ponc_shares: BTreeSet::new(),
             verified_seal_cache: BTreeMap::new(),
             zk_batch_proofs: BTreeMap::new(),
+            in_flight_zk_fold_proofs: BTreeSet::new(),
             da_cell_samples: BTreeMap::new(),
             relay_book,
             shard_controller,
@@ -1139,6 +1185,15 @@ pub(super) fn build_mesh_node_state_with_options(
             reconcile_sends_last_tick: 0,
             omr_hints: BTreeMap::new(),
             omr_hint_order: VecDeque::new(),
+            omr_hints_dir,
+            omr_hints_disk_bytes: 0,
+            omr_hints_disk_cap_bytes: settlement_coordinator::MAX_OMR_HINTS_DISK_BYTES,
+            omr_hints_inline_ram_bytes: 0,
+            omr_hints_ram_cap_bytes: settlement_coordinator::MAX_OMR_HINTS_RAM_BYTES,
+            omr_in_flight_validations: BTreeMap::new(),
+            omr_hint_uploads: BTreeMap::new(),
+            omr_chunked_digests: BTreeMap::new(),
+            omr_node_seed,
             omr_pool_items: Vec::new(),
             omr_synced_pool_note_idx: 0,
             omr_submit_rate: BTreeMap::new(),

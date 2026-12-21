@@ -48,6 +48,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+#[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 use xcr_primitives::ChainDomain;
 
@@ -69,48 +70,23 @@ pub use xcr_state_transition::script_vaults::covenant_oracle_price_bits;
 
 /// [`execute_contract_rpc_at`] under the local devnet's genesis rules, for tests.
 #[cfg(test)]
-#[allow(deprecated)]
 pub fn execute_contract_rpc(
     req: &NodeRpcRequest,
     ledger: &mut PersistentLedger,
     swap_offers: &mut BTreeMap<Hash32, (u64, Vec<u8>)>,
     unsettled_fee_bits: &mut i128,
 ) -> io::Result<(NodeRpcResponse, bool)> {
-    execute_contract_rpc_with_rules(
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    execute_contract_rpc_at(
         &crate::test_chain(),
         req,
         ledger,
         swap_offers,
         unsettled_fee_bits,
         &crate::test_genesis_rules(),
-    )
-}
-
-/// Applies a contract RPC under `rules` (the rules in force at the node's current epoch).
-/// Returns `(response, newly_mutated)`.
-#[deprecated(
-    since = "0.5.8",
-    note = "reads wall-clock SystemTime::now(); pass deterministic seal time via execute_contract_rpc_at(..., now_unix) instead (BI-M05)"
-)]
-pub fn execute_contract_rpc_with_rules(
-    chain: &ChainDomain,
-    req: &NodeRpcRequest,
-    ledger: &mut PersistentLedger,
-    swap_offers: &mut BTreeMap<Hash32, (u64, Vec<u8>)>,
-    unsettled_fee_bits: &mut i128,
-    rules: &ProtocolRules,
-) -> io::Result<(NodeRpcResponse, bool)> {
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    execute_contract_rpc_at(
-        chain,
-        req,
-        ledger,
-        swap_offers,
-        unsettled_fee_bits,
-        rules,
         now_unix,
     )
 }
@@ -340,6 +316,32 @@ pub fn settle_milestone_pledges(
     ledger: &mut PersistentLedger,
     time_unix: u64,
 ) -> io::Result<usize> {
+    // `CR-17`: Promote cold-evicted creators, beneficiaries, and backers referenced by live
+    // milestone pledges BEFORE `milestone_pledges::settle` inspects `ledger.accounts`.
+    if ledger.has_cold_evicted_accounts() {
+        let mut cold: Vec<xcr_primitives::Address> = Vec::new();
+        for p in ledger.milestone_pledges.values() {
+            if p.is_live() {
+                if !ledger.accounts.contains_key(&p.creator) {
+                    cold.push(p.creator);
+                }
+                if !ledger.accounts.contains_key(&p.beneficiary) {
+                    cold.push(p.beneficiary);
+                }
+                for &(backer, _) in &p.pledges {
+                    if !ledger.accounts.contains_key(&backer) {
+                        cold.push(backer);
+                    }
+                }
+                for &(backer, _) in &p.owed {
+                    if !ledger.accounts.contains_key(&backer) {
+                        cold.push(backer);
+                    }
+                }
+            }
+        }
+        ledger.promote_cold_accounts(&cold)?;
+    }
     let records = xcr_state_transition::milestone_pledges::settle(ledger, time_unix);
     let changed = records.len();
     ledger.append_batch(records)?;

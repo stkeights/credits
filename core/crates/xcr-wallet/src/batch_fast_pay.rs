@@ -433,7 +433,7 @@ fn send_batch_fast_transfer_inner(
                 private: Some(priv_uri.as_str()),
                 address: None,
             };
-            crate::recipient_shield::remember_paid(master, &shield_to);
+            crate::recipient_shield::remember_paid(master, &shield_to)?;
         }
         let ann_res = publish_stealth_announcements(node_addr, announcements);
         if let Some(wp) = wallet_path_opt {
@@ -966,7 +966,7 @@ fn send_direct_stealth_transfer_inner(
         ..
     } = &resp
     {
-        crate::recipient_shield::remember_paid(master, &shield_to);
+        crate::recipient_shield::remember_paid(master, &shield_to)?;
         let ann_res = publish_stealth_announcements(node_addr, announcements);
         if let Some(wp) = wallet_path_opt {
             EncryptedActivityLog::append_and_persist(

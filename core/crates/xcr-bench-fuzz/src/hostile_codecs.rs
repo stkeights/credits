@@ -1610,15 +1610,22 @@ pub fn fuzz_stark_valid_proof_mutations_reject_in_verify(rng: &mut Deterministic
         ops += 1;
     }
 
-    // 3. Real valid `ZkFoldBatchProof` -> verify passes, mutated proof/statement bytes return false!
+    // 3. Real valid `ZkFoldBatchProof` -> verify passes, mutated proof/statement/binding bytes return false!
+    let zk_worker = Address::from_bytes([0x30; 32]);
+    let zk_signal_bits = 0x0100_0005u32;
+    let zk_release_digest = Some(Hash32([0x35; 32]));
     let valid_zk = ZkFoldBatchProof::prove(
         EpochId(5),
+        zk_worker,
         Hash32([0x31; 32]),
         Hash32([0x32; 32]),
         &[Hash32([0x33; 32]), Hash32([0x34; 32])],
+        zk_signal_bits,
+        zk_release_digest,
     )
     .expect("prove valid ZkFoldBatchProof");
     assert!(valid_zk.verify());
+    assert!(valid_zk.verify_bound(&zk_worker, zk_signal_bits, zk_release_digest.as_ref()));
     for pos in sample_positions(valid_zk.proof_bytes.len()) {
         let mut bad = valid_zk.clone();
         bad.proof_bytes[pos] ^= 0x01;
@@ -1628,10 +1635,19 @@ pub fn fuzz_stark_valid_proof_mutations_reject_in_verify(rng: &mut Deterministic
         );
         ops += 1;
     }
+    let mut bad_worker = valid_zk.clone();
+    bad_worker.worker = Address::from_bytes([0x3F; 32]);
+    assert!(!bad_worker.verify());
+    let mut bad_signal = valid_zk.clone();
+    bad_signal.signal_bits ^= 0x01;
+    assert!(!bad_signal.verify());
+    let mut bad_release = valid_zk.clone();
+    bad_release.release_digest = None;
+    assert!(!bad_release.verify());
     let mut bad_root = valid_zk;
     bad_root.new_state_root.0[0] ^= 0x01;
     assert!(!bad_root.verify());
-    ops += 1;
+    ops += 4;
 
     // 4. Real valid `PoolTx` -> verify_proof passes, mutated wire bytes fail verify_proof!
     let mut pool_tree = NoteTree::new();

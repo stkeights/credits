@@ -359,7 +359,14 @@ impl SwapMakerCliArgs {
                                 )?;
                         }
                         "--lnd-rest" => lnd_rest = Some(val.clone()),
-                        "--macaroon-hex" => macaroon_hex = Some(ZeroizingString::new(val.clone())),
+                        "--macaroon-hex" => {
+                            if val != "-" && !val.starts_with('@') {
+                                return Err(String::from(
+                                    "refusing raw inline secret on --macaroon-hex: command-line arguments are visible in process listings. Pass `--macaroon-hex -` (stdin), `--macaroon-hex @<owner-only-file>`, or `--macaroon-file <owner-only-file>` instead.",
+                                ));
+                            }
+                            macaroon_hex = Some(ZeroizingString::new(val.clone()));
+                        }
                         "--macaroon-file" => macaroon_file = Some(PathBuf::from(val)),
                         "--max-requests" => {
                             max_requests = Some(
@@ -385,7 +392,7 @@ impl SwapMakerCliArgs {
         }
         if lnd_rest.is_some() && macaroon_hex.is_none() && macaroon_file.is_none() {
             return Err(String::from(
-                "--lnd-rest requires --macaroon-hex <HEX> (or `-` on stdin) or --macaroon-file <PATH>",
+                "--lnd-rest requires --macaroon-hex <- | @owner-only-file> or --macaroon-file <PATH>",
             ));
         }
 
@@ -539,11 +546,10 @@ pub(crate) fn run_swap_maker_cli_with_shutdown(
                 .trimmed_owned()
         } else {
             let raw_mac = parsed.macaroon_hex.unwrap_or_default();
-            if raw_mac.as_str() != "-" && !raw_mac.as_str().starts_with('@') && !raw_mac.is_empty()
-            {
-                eprintln!(
-                    "warning: passing --macaroon-hex directly on the command line exposes secrets in process listings; prefer `--macaroon-hex -` (stdin), `--macaroon-hex @<owner-only-file>`, or `--macaroon-file <owner-only-file>`."
-                );
+            if raw_mac.as_str() != "-" && !raw_mac.as_str().starts_with('@') {
+                return Err(String::from(
+                    "refusing raw inline secret on --macaroon-hex: command-line arguments are visible in process listings. Pass `--macaroon-hex -` (stdin), `--macaroon-hex @<owner-only-file>`, or `--macaroon-file <owner-only-file>` instead.",
+                ));
             }
             input
                 .resolve_secret_arg("--macaroon-hex", raw_mac.as_str())
@@ -630,7 +636,7 @@ mod tests {
             "--lnd-rest",
             "127.0.0.1:8080",
             "--macaroon-hex",
-            "0102abcdef",
+            "-",
             "--once",
         ]))
         .unwrap();
@@ -639,8 +645,38 @@ mod tests {
         assert_eq!(parsed.max_per_swap_xcr, Amount::from_credits(250).unwrap());
         assert_eq!(parsed.min_spread_bps, 50);
         assert_eq!(parsed.lnd_rest.as_deref(), Some("127.0.0.1:8080"));
-        assert_eq!(parsed.macaroon_hex.as_deref(), Some("0102abcdef"));
+        assert_eq!(parsed.macaroon_hex.as_deref(), Some("-"));
         assert_eq!(parsed.max_requests, Some(1));
+
+        // MD-19: Raw inline `--macaroon-hex <literal>` on argv MUST fail closed!
+        let mac_err = SwapMakerCliArgs::parse(&vec_args(&[
+            "--lnd-rest",
+            "127.0.0.1:8080",
+            "--macaroon-hex",
+            "0102abcdef",
+        ]))
+        .unwrap_err();
+        assert!(mac_err.contains("--macaroon-hex"), "{mac_err}");
+
+        // `@<owner-only-file>` and `--macaroon-file` parse cleanly:
+        assert!(
+            SwapMakerCliArgs::parse(&vec_args(&[
+                "--lnd-rest",
+                "127.0.0.1:8080",
+                "--macaroon-hex",
+                "@./lnd.macaroon.hex",
+            ]))
+            .is_ok()
+        );
+        assert!(
+            SwapMakerCliArgs::parse(&vec_args(&[
+                "--lnd-rest",
+                "127.0.0.1:8080",
+                "--macaroon-file",
+                "./lnd.macaroon.hex",
+            ]))
+            .is_ok()
+        );
 
         // Missing macaroon with --lnd-rest is rejected:
         assert!(SwapMakerCliArgs::parse(&vec_args(&["--lnd-rest", "127.0.0.1:8080"])).is_err());

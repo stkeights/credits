@@ -51,225 +51,95 @@ use xcr_epoch_kernel::snapshot_commitment::{
     compute_snapshot_page_hash, verify_snapshot_page_proof,
 };
 use xcr_wal_store::{DiskSnapshotHandle, DiskStateStore, TempStagingDiskStateStore};
+use xcr_wire_protocol::SyncEpochWorkWitness;
 use xcr_wire_protocol::sync_machine::{
     DEFAULT_MAX_SYNC_TOTAL_BYTES, DEFAULT_SYNC_RETRY_INTERVAL_MS, DEFAULT_SYNC_STALL_TIMEOUT_MS,
     MAX_SYNC_PAGE_BYTES as MTU_SYNC_PAGE_BYTES, SyncAbortReason, SyncAction as MachineSyncAction,
     SyncTarget as MachineSyncTarget, WanSyncConfig, WanSyncMachine, sync_item_covered_by_digest,
 };
 
-/// Non-critical `SyncItem::Unrecognized` extension tag carrying a per-page [`SnapshotPageProof`]
-/// (`[C-25]`) so peers verify each incoming page via [`InFlightWanSync::verify_page_with_proof`]
-/// immediately on arrival while remaining 100% wire-compatible with `P2pMessage::SyncChunkResponse`.
-const SYNC_PAGE_PROOF_EXT_TAG: u8 = 240;
-const SYNC_PAGE_PROOF_EXT_SUBMAGIC: [u8; 3] = *b"PMP";
-/// Non-critical `SyncItem::Unrecognized` extension tag carrying a convergence-window certified
-/// [`EpochWorkWitness`] (`RB3-CRIT-05`) so disjoint zero-seed islands compare genuine cumulative
-/// witnessed PoNC work across all certified epochs inside the Genesis Convergence Window.
-const SYNC_WORK_WITNESS_EXT_TAG: u8 = 241;
-const SYNC_WORK_WITNESS_EXT_SUBMAGIC: [u8; 3] = *b"CWW";
 const MAX_SYNC_WORK_WITNESSES: usize =
     xcr_consensus::MAINNET_GENESIS_CONVERGENCE_EPOCHS as usize + 4;
 
-/// Encodes `(epoch, witness)` into a wire-compatible non-critical `SyncItem::Unrecognized` item
-/// reusing canonical `SyncItem::SealBody` framing (`RB3-CRIT-05`).
-pub(super) fn encode_work_witness_item(epoch: EpochId, witness: &EpochWorkWitness) -> SyncItem {
-    let mut body = Vec::with_capacity(256);
-    body.push(SYNC_WORK_WITNESS_EXT_TAG);
-    body.extend_from_slice(&SYNC_WORK_WITNESS_EXT_SUBMAGIC);
-    match witness.trailing_fee_ems_after_bits {
-        Some(bits) => {
-            body.push(1);
-            body.extend_from_slice(&bits.to_le_bytes());
-        }
-        None => body.push(0),
-    }
-    match witness.prev_difficulty_q8 {
-        Some(q8) => {
-            body.push(1);
-            body.extend_from_slice(&q8.to_le_bytes());
-        }
-        None => body.push(0),
-    }
-    body.extend_from_slice(&witness.silent_intervals.to_le_bytes());
-    SyncItem::SealBody {
-        epoch,
+/// Converts protocol [`EpochWorkWitness`] into wire [`SyncEpochWorkWitness`] (`CR-19`).
+pub(super) fn epoch_work_witness_to_wire(witness: &EpochWorkWitness) -> SyncEpochWorkWitness {
+    SyncEpochWorkWitness {
         ops: witness.ops.clone(),
         reserves: witness.reserves.clone(),
         settled_fees: witness.settled_fees,
         shares: witness.shares.clone(),
-    }
-    .encode_into(&mut body);
-    SyncItem::SealBody {
-        epoch: EpochId(0),
-        ops: Vec::new(),
-        reserves: SealReserves::default(),
-        settled_fees: Amount::ZERO,
-        shares: witness.prev_seal_shares.clone(),
-    }
-    .encode_into(&mut body);
-    SyncItem::Unrecognized {
-        critical: false,
-        body,
+        trailing_fee_ems_after_bits: witness.trailing_fee_ems_after_bits,
+        prev_difficulty_q8: witness.prev_difficulty_q8,
+        prev_seal_shares: witness.prev_seal_shares.clone(),
+        silent_intervals: witness.silent_intervals,
     }
 }
 
-/// Decodes a non-critical convergence-window [`EpochWorkWitness`] extension item (`RB3-CRIT-05`).
-pub(super) fn decode_work_witness_item(body: &[u8]) -> Option<(EpochId, EpochWorkWitness)> {
-    if body.len() < 4
-        || body[0] != SYNC_WORK_WITNESS_EXT_TAG
-        || body[1..4] != SYNC_WORK_WITNESS_EXT_SUBMAGIC
-    {
-        return None;
+/// Converts wire [`SyncEpochWorkWitness`] into protocol [`EpochWorkWitness`] (`CR-19`).
+pub(super) fn wire_to_epoch_work_witness(witness: SyncEpochWorkWitness) -> EpochWorkWitness {
+    EpochWorkWitness {
+        ops: witness.ops,
+        reserves: witness.reserves,
+        settled_fees: witness.settled_fees,
+        shares: witness.shares,
+        trailing_fee_ems_after_bits: witness.trailing_fee_ems_after_bits,
+        prev_difficulty_q8: witness.prev_difficulty_q8,
+        prev_seal_shares: witness.prev_seal_shares,
+        silent_intervals: witness.silent_intervals,
     }
-    let mut at = 4usize;
-    let trailing_fee_ems_after_bits = match *body.get(at)? {
-        0 => {
-            at += 1;
-            None
-        }
-        1 => {
-            at += 1;
-            let raw: [u8; 16] = body.get(at..at + 16)?.try_into().ok()?;
-            at += 16;
-            Some(u128::from_le_bytes(raw))
-        }
-        _ => return None,
-    };
-    let prev_difficulty_q8 = match *body.get(at)? {
-        0 => {
-            at += 1;
-            None
-        }
-        1 => {
-            at += 1;
-            let raw: [u8; 4] = body.get(at..at + 4)?.try_into().ok()?;
-            at += 4;
-            Some(u32::from_le_bytes(raw))
-        }
-        _ => return None,
-    };
-    let silent_raw: [u8; 8] = body.get(at..at + 8)?.try_into().ok()?;
-    at += 8;
-    let silent_intervals = u64::from_le_bytes(silent_raw);
-    let SyncItem::SealBody {
-        epoch,
-        ops,
-        reserves,
-        settled_fees,
-        shares,
-    } = SyncItem::decode_from(body, &mut at)?
-    else {
-        return None;
-    };
-    let SyncItem::SealBody {
-        shares: prev_seal_shares,
-        ..
-    } = SyncItem::decode_from(body, &mut at)?
-    else {
-        return None;
-    };
-    if at != body.len() {
-        return None;
-    }
-    Some((
-        epoch,
-        EpochWorkWitness {
-            ops,
-            reserves,
-            settled_fees,
-            shares,
-            trailing_fee_ems_after_bits,
-            prev_difficulty_q8,
-            prev_seal_shares,
-            silent_intervals,
-        },
-    ))
 }
 
-/// Encodes `(manifest_root, proof)` as a non-critical `SyncItem::Unrecognized` trailing proof item
-/// (`[C-25]`).
+/// Encodes `(epoch, witness)` as a first-class [`SyncItem::EpochWorkWitness`] (`tag 22`, `CR-19`,
+/// `RB3-CRIT-05`).
+pub(super) fn encode_work_witness_item(epoch: EpochId, witness: &EpochWorkWitness) -> SyncItem {
+    SyncItem::EpochWorkWitness {
+        epoch,
+        witness: epoch_work_witness_to_wire(witness),
+    }
+}
+
+/// Encodes `(manifest_root, proof)` as a first-class [`SyncItem::SnapshotPageProof`] (`tag 21`,
+/// `CR-19`, `[C-25]`).
 pub(super) fn encode_page_proof_item(
     manifest_root: &Hash32,
     proof: &SnapshotPageProof,
 ) -> Option<SyncItem> {
-    if proof.siblings.len() > MAX_SNAPSHOT_PAGE_PROOF_DEPTH {
+    if proof.siblings.len() > MAX_SNAPSHOT_PAGE_PROOF_DEPTH || proof.page_index >= proof.page_count
+    {
         return None;
     }
-    let mut body = Vec::with_capacity(4 + 32 + 8 + 8 + 1 + proof.siblings.len() * 32);
-    body.push(SYNC_PAGE_PROOF_EXT_TAG);
-    body.extend_from_slice(&SYNC_PAGE_PROOF_EXT_SUBMAGIC);
-    body.extend_from_slice(manifest_root.as_bytes());
-    body.extend_from_slice(&proof.page_count.to_le_bytes());
-    body.extend_from_slice(&proof.page_index.to_le_bytes());
-    body.push(proof.siblings.len() as u8);
-    for sib in &proof.siblings {
-        body.extend_from_slice(sib.as_bytes());
-    }
-    Some(SyncItem::Unrecognized {
-        critical: false,
-        body,
+    Some(SyncItem::SnapshotPageProof {
+        snapshot_pages_root: *manifest_root,
+        total_pages: proof.page_count,
+        page_index: proof.page_index,
+        siblings: proof.siblings.clone(),
     })
 }
 
-/// Strips and decodes a trailing non-critical per-page [`SnapshotPageProof`] extension item from
-/// `items`, failing closed on malformed proof bodies (`[C-25]`).
+/// Strips and decodes a trailing first-class [`SyncItem::SnapshotPageProof`] (`tag 21`) from
+/// `items`, failing closed on malformed proof bounds (`CR-19`, `[C-25]`).
 pub(super) fn extract_page_proof_item(
     items: &mut Vec<SyncItem>,
 ) -> Result<Option<(Hash32, SnapshotPageProof)>, &'static str> {
-    let is_proof_item = matches!(
-        items.last(),
-        Some(SyncItem::Unrecognized {
-            critical: false,
-            body,
-        }) if body.len() >= 4
-            && body[0] == SYNC_PAGE_PROOF_EXT_TAG
-            && body[1..4] == SYNC_PAGE_PROOF_EXT_SUBMAGIC
-    );
-    if !is_proof_item {
+    if !matches!(items.last(), Some(SyncItem::SnapshotPageProof { .. })) {
         return Ok(None);
     }
-    let Some(SyncItem::Unrecognized { body, .. }) = items.pop() else {
+    let Some(SyncItem::SnapshotPageProof {
+        snapshot_pages_root,
+        total_pages,
+        page_index,
+        siblings,
+    }) = items.pop()
+    else {
         return Ok(None);
     };
-    const HEADER_LEN: usize = 4 + 32 + 8 + 8 + 1;
-    if body.len() < HEADER_LEN {
-        return Err("truncated snapshot page proof extension");
-    }
-    let root_bytes: [u8; 32] = body[4..36]
-        .try_into()
-        .map_err(|_| "malformed snapshot page proof root")?;
-    let page_count = u64::from_le_bytes(
-        body[36..44]
-            .try_into()
-            .map_err(|_| "malformed snapshot page proof count")?,
-    );
-    let page_index = u64::from_le_bytes(
-        body[44..52]
-            .try_into()
-            .map_err(|_| "malformed snapshot page proof index")?,
-    );
-    let sib_count = usize::from(body[52]);
-    if sib_count > MAX_SNAPSHOT_PAGE_PROOF_DEPTH {
-        return Err("snapshot page proof exceeds maximum depth");
-    }
-    let expected_len = HEADER_LEN
-        .checked_add(sib_count.saturating_mul(32))
-        .ok_or("snapshot page proof length overflow")?;
-    if body.len() != expected_len {
-        return Err("snapshot page proof length mismatch");
-    }
-    let mut siblings = Vec::with_capacity(sib_count);
-    for i in 0..sib_count {
-        let start = HEADER_LEN + i * 32;
-        let sib: [u8; 32] = body[start..start + 32]
-            .try_into()
-            .map_err(|_| "malformed snapshot page proof sibling")?;
-        siblings.push(Hash32::from_bytes(sib));
+    if siblings.len() > MAX_SNAPSHOT_PAGE_PROOF_DEPTH || page_index >= total_pages {
+        return Err("snapshot page proof exceeds bounds");
     }
     Ok(Some((
-        Hash32::from_bytes(root_bytes),
+        snapshot_pages_root,
         SnapshotPageProof {
-            page_count,
+            page_count: total_pages,
             page_index,
             siblings,
         },
@@ -282,6 +152,14 @@ pub(super) const STAGING_UTXO_PREFIX: &[u8] = b"sync_utxo:";
 pub(super) const STAGING_NULLIFIER_PREFIX: &[u8] = b"sync_null:";
 /// Staging SST key prefix for synced finalized tx IDs (`b"sync_tx:" || tx_id[32]`).
 pub(super) const STAGING_TX_PREFIX: &[u8] = b"sync_tx:";
+/// Staging SST key prefix for synced V3 stealth outputs (`b"sync_sv3:" || seq_be[8]`, `CR-14`).
+pub(super) const STAGING_STEALTH_V3_PREFIX: &[u8] = b"sync_sv3:";
+/// Staging SST key prefix for synced contract records (`b"sync_ctr:" || seq_be[8]`, `CR-14`).
+pub(super) const STAGING_CONTRACT_PREFIX: &[u8] = b"sync_ctr:";
+/// Staging SST key prefix for synced account hybrid key bundles (`b"sync_kb:" || addr[32]`, `CR-14`, `RB1-H3`).
+pub(super) const STAGING_KEY_BUNDLE_PREFIX: &[u8] = b"sync_kb:";
+/// Staging SST key prefix for synced miner balances (`b"sync_mb:" || addr[32]`, `CR-14`, `RB1-H3`).
+pub(super) const STAGING_MINER_BALANCE_PREFIX: &[u8] = b"sync_mb:";
 
 /// The contents of the seal a snapshot was taken right after: its epoch, contract operations,
 /// reserves, settled fees and shares.
@@ -414,7 +292,7 @@ pub(super) struct InFlightWanSync {
     /// Synced V3 stealth outputs (preserving `janus_tag` + `out_ciphertext` across catch-up, `C-10`).
     pub(super) stealth_outputs_v3: Vec<SyncedStealthOutputV3>,
     /// Bytes of sync items kept for this snapshot, whether applied or still waiting.
-    /// See [`MAX_UNCERTIFIED_SYNC_BYTES`].
+    /// See [`MAX_IN_FLIGHT_UNVERIFIED_RAM_BYTES`].
     pub(super) held_bytes: usize,
     /// Wire bytes of `SealLink`s (and the `ValidatorKeyBundle`s they elect) already
     /// cryptographically verified during streaming. Deducted from [`Self::held_bytes`] when
@@ -509,7 +387,19 @@ pub(super) struct InFlightWanSync {
     pub(super) max_staged_records: u64,
     /// Number of state records flushed into staging SSTs during this sync session.
     pub(super) staged_records_count: u64,
-    /// Current in-RAM byte estimate of absorbed accounts/utxos/nullifiers/txs eligible for flush.
+    /// Monotonic sequence counter for staged `StealthOutputV3` records (`CR-14`).
+    pub(super) staged_sv3_seq: u64,
+    /// Monotonic sequence counter for staged `ContractRecord` records (`CR-14`).
+    pub(super) staged_contract_seq: u64,
+    /// Total `StealthOutputV3` items absorbed (RAM + staged) enforcing `MAX_SYNC_STEALTH_V3_ITEMS`.
+    pub(super) total_stealth_v3_seen: usize,
+    /// Latest `WalRecord::SetTrailingFeeEms` observed during `absorb()` so pre-rehydration
+    /// `seal_body_digest_v3` verification works even after `contract_records` flush to disk (`CR-14`).
+    pub(super) synced_trailing_fee_ems_bits: Option<u128>,
+    /// Set if any absorbed `SyncItem::ContractRecord` failed `WalRecord::from_tagged_bytes` (`CR-14`).
+    pub(super) invalid_contract_record: bool,
+    /// Current in-RAM byte estimate of absorbed accounts/utxos/nullifiers/txs/stealth_v3/contracts
+    /// eligible for staging SST flush.
     pub(super) flushable_ram_bytes: usize,
 }
 
@@ -793,17 +683,25 @@ impl InFlightWanSync {
         self.max_staged_records = max_staged_records.max(1);
     }
 
-    /// Current un-flushed RAM bytes held for this in-flight sync (`[S2-EXIST-3]`).
+    /// Current un-flushed RAM bytes held for this in-flight sync (`[S2-EXIST-3]`, `CR-14`).
+    ///
+    /// Excludes BOTH bytes already flushed into disk staging SSTs (`staged_bytes_flushed`) AND
+    /// cryptographically verified `SealLink` / `ValidatorKeyBundle` / `EpochWorkWitness` bytes
+    /// (`verified_link_bytes`), so post-cert RAM accounting strictly bounds unflushed state items
+    /// and NEVER bricks past 16 MiB on long chains or large stealth sets!
     pub(super) fn in_flight_ram_bytes(&self) -> usize {
         let flushed = usize::try_from(self.staged_bytes_flushed).unwrap_or(usize::MAX);
-        self.held_bytes.saturating_sub(flushed)
+        self.held_bytes
+            .saturating_sub(flushed)
+            .saturating_sub(self.verified_link_bytes)
     }
 
     /// Streams verified absorbed state maps (`accounts`, `stealth_utxos`, `spent_nullifiers`,
-    /// `finalized_txs`) straight into an immutable staging `XCRSST02` SSTable on disk and clears
-    /// those RAM maps so `in_flight_ram_bytes()` stays strictly bounded (`[S2-EXIST-3]`), while
-    /// enforcing [`Self::effective_max_staged_disk_bytes`] and
-    /// [`Self::effective_max_staged_records`] (`[C-25]`).
+    /// `finalized_txs`, `stealth_outputs_v3`, `contract_records`, `key_bundles`, `miner_balances`)
+    /// straight into an immutable staging `XCRSST02` SSTable on disk and clears those RAM maps so
+    /// `in_flight_ram_bytes()` stays strictly bounded (`[S2-EXIST-3]`, `CR-14`, `RB1-H3`), while
+    /// enforcing [`Self::effective_max_staged_disk_bytes`] and [`Self::effective_max_staged_records`]
+    /// (`[C-25]`).
     pub(super) fn flush_verified_records_to_staging_sst(&mut self) -> io::Result<usize> {
         if !self.chain_verified {
             return Ok(0);
@@ -821,7 +719,11 @@ impl InFlightWanSync {
         let pending_records = (self.accounts.len()
             + self.stealth_utxos.len()
             + self.spent_nullifiers.len()
-            + self.finalized_txs.len()) as u64;
+            + self.finalized_txs.len()
+            + self.stealth_outputs_v3.len()
+            + self.contract_records.len()
+            + self.key_bundles.len()
+            + self.miner_balances.len()) as u64;
         if pending_records == 0 {
             return Ok(0);
         }
@@ -868,6 +770,64 @@ impl InFlightWanSync {
             key.extend_from_slice(tx_id.as_bytes());
             raw_kv_bytes = raw_kv_bytes.saturating_add(key.len() as u64);
             records.push((key, Vec::new()));
+        }
+        for v3 in std::mem::take(&mut self.stealth_outputs_v3) {
+            let seq = self.staged_sv3_seq;
+            self.staged_sv3_seq = self.staged_sv3_seq.saturating_add(1);
+            let mut key = Vec::with_capacity(STAGING_STEALTH_V3_PREFIX.len() + 8);
+            key.extend_from_slice(STAGING_STEALTH_V3_PREFIX);
+            key.extend_from_slice(&seq.to_be_bytes());
+            let item = SyncItem::StealthOutputV3 {
+                one_time_address: v3.one_time_address,
+                kem_ciphertext: v3.kem_ciphertext,
+                ephemeral_x25519: v3.ephemeral_x25519,
+                view_tag: v3.view_tag,
+                memo_encrypted: v3.memo_encrypted,
+                janus_tag: v3.janus_tag,
+                out_ciphertext: v3.out_ciphertext,
+                epoch: v3.epoch,
+            };
+            let mut val = Vec::with_capacity(item.framed_len());
+            if item.try_encode_into(&mut val).is_err() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "failed to encode staged StealthOutputV3",
+                ));
+            }
+            raw_kv_bytes = raw_kv_bytes.saturating_add((key.len() + val.len()) as u64);
+            records.push((key, val));
+        }
+        for raw_rec in std::mem::take(&mut self.contract_records) {
+            let seq = self.staged_contract_seq;
+            self.staged_contract_seq = self.staged_contract_seq.saturating_add(1);
+            let mut key = Vec::with_capacity(STAGING_CONTRACT_PREFIX.len() + 8);
+            key.extend_from_slice(STAGING_CONTRACT_PREFIX);
+            key.extend_from_slice(&seq.to_be_bytes());
+            raw_kv_bytes = raw_kv_bytes.saturating_add((key.len() + raw_rec.len()) as u64);
+            records.push((key, raw_rec));
+        }
+        for (address, bundle) in std::mem::take(&mut self.key_bundles) {
+            let mut key = Vec::with_capacity(STAGING_KEY_BUNDLE_PREFIX.len() + 32);
+            key.extend_from_slice(STAGING_KEY_BUNDLE_PREFIX);
+            key.extend_from_slice(address.as_bytes());
+            let item = SyncItem::KeyBundle { address, bundle };
+            let mut val = Vec::with_capacity(item.framed_len());
+            if item.try_encode_into(&mut val).is_err() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "failed to encode staged KeyBundle",
+                ));
+            }
+            raw_kv_bytes = raw_kv_bytes.saturating_add((key.len() + val.len()) as u64);
+            records.push((key, val));
+        }
+        for (address, amount) in std::mem::take(&mut self.miner_balances) {
+            let mut key = Vec::with_capacity(STAGING_MINER_BALANCE_PREFIX.len() + 32);
+            key.extend_from_slice(STAGING_MINER_BALANCE_PREFIX);
+            key.extend_from_slice(address.as_bytes());
+            let val = amount.bits().to_le_bytes().to_vec();
+            raw_kv_bytes = raw_kv_bytes.saturating_add((key.len() + val.len()) as u64);
+            records.push((key, val));
         }
         if self.staged_disk_bytes.saturating_add(raw_kv_bytes) > max_disk_bytes {
             return Err(io::Error::new(
@@ -917,13 +877,15 @@ impl InFlightWanSync {
     }
 
     /// Computes a deterministic hash of a page's framed items so mirror peers are enrolled only
-    /// when their page 0 matches the primary peer's page 0 bit-for-bit.
+    /// when their page 0 matches the primary peer's page 0 bit-for-bit (`CR-19`, `MD-10`).
     pub(super) fn page_items_digest(items: &[SyncItem]) -> Hash32 {
         let mut buf = Vec::new();
         for item in items {
-            item.encode_framed(&mut buf);
+            if item.try_encode_framed(&mut buf).is_err() {
+                return Hash32::ZERO;
+            }
         }
-        domain_hash("XCR.SYNC.PAGE0_MATCH.V1", &[&buf])
+        domain_hash(xcr_crypto::SYNC_PAGE0_MATCH_DOMAIN, &[&buf])
     }
 
     /// Takes one page from the source peer. Pages may arrive in any order; they are applied
@@ -932,7 +894,7 @@ impl InFlightWanSync {
     /// A page more than [`SYNC_PAGE_WINDOW`] ahead of the next one to apply is ignored, so a
     /// peer cannot fill memory with pages it was never going to be asked for yet. A snapshot
     /// that names more than [`MAX_SYNC_PAGES`] pages, or whose items pass
-    /// [`MAX_UNCERTIFIED_SYNC_BYTES`] before the last page, is [`SyncProgress::OverLimit`]:
+    /// [`MAX_IN_FLIGHT_UNVERIFIED_RAM_BYTES`] before the last page, is [`SyncProgress::OverLimit`]:
     /// the certificate check runs only when the snapshot is complete, and until then this is
     /// the peer's word. An empty page is ignored. Page 0 of a different snapshot replaces
     /// what was gathered, but it does not count as progress: the stall timer stays where the
@@ -953,7 +915,7 @@ impl InFlightWanSync {
             items,
             now,
             MAX_SYNC_PAGES,
-            MAX_UNCERTIFIED_SYNC_BYTES,
+            MAX_IN_FLIGHT_UNVERIFIED_RAM_BYTES,
         )
     }
 
@@ -995,10 +957,13 @@ impl InFlightWanSync {
     ) -> SyncProgress {
         // Strip and validate any trailing non-critical per-page `SnapshotPageProof` (`C-25`)
         // BEFORE hashing or absorbing items so tampered pages fail closed immediately.
+        // RB1-H2: NEVER call `self.cleanup_staged_ssts()` inside `accept_bounded_u64` — a
+        // malicious mirror peer triggering `OverLimit` MUST NOT wipe the honest primary's staged
+        // SSTables! Callers (`sync_handlers.rs::on_sync_chunk_response`) clean up staged SSTs
+        // strictly when aborting the primary sync (`!is_mirror_sender`).
         let attached_proof = match extract_page_proof_item(&mut items) {
             Ok(opt) => opt,
             Err(_) => {
-                self.cleanup_staged_ssts();
                 return SyncProgress::OverLimit;
             }
         };
@@ -1051,7 +1016,6 @@ impl InFlightWanSync {
                 .saturating_add(self.flushable_ram_bytes as u64)
                 .saturating_add(page_bytes as u64);
             if over_ram_budget || prospective_disk > self.effective_max_staged_disk_bytes() {
-                self.cleanup_staged_ssts();
                 return SyncProgress::OverLimit;
             }
         }
@@ -1060,29 +1024,24 @@ impl InFlightWanSync {
         // BEFORE buffering or absorbing ANY item into RAM or staging SSTs!
         if let Some((manifest_root, proof)) = attached_proof {
             if proof.page_count != self.total_pages || proof.page_index != page {
-                self.cleanup_staged_ssts();
                 return SyncProgress::OverLimit;
             }
             if let Some(pinned_root) = self.page_manifest_root {
                 if pinned_root != manifest_root {
-                    self.cleanup_staged_ssts();
                     return SyncProgress::OverLimit;
                 }
             } else if page == 0 {
                 self.page_manifest_root = Some(manifest_root);
             } else {
-                self.cleanup_staged_ssts();
                 return SyncProgress::OverLimit;
             }
             if !self.verify_page_with_proof(page, &items, &proof) {
-                self.cleanup_staged_ssts();
                 return SyncProgress::OverLimit;
             }
         }
         if let Some(manifest) = &self.page_manifest
             && !manifest.verify_page(page, &items)
         {
-            self.cleanup_staged_ssts();
             return SyncProgress::OverLimit;
         }
         let page_hash = compute_snapshot_page_hash(page, &items);
@@ -1123,7 +1082,6 @@ impl InFlightWanSync {
                                 // target commitment once all pages are in.
                             }
                             _ => {
-                                self.cleanup_staged_ssts();
                                 return SyncProgress::OverLimit;
                             }
                         }
@@ -1143,7 +1101,6 @@ impl InFlightWanSync {
             && self.flushable_ram_bytes >= self.staging_flush_threshold_bytes
             && self.flush_verified_records_to_staging_sst().is_err()
         {
-            self.cleanup_staged_ssts();
             return SyncProgress::OverLimit;
         }
         if !replacing {
@@ -1151,7 +1108,6 @@ impl InFlightWanSync {
         }
         if self.next_apply >= self.total_pages {
             if !self.verify_completed_page_manifest() {
-                self.cleanup_staged_ssts();
                 return SyncProgress::OverLimit;
             }
             if let Some(digest) = self.items_digest.take() {
@@ -1166,7 +1122,7 @@ impl InFlightWanSync {
         }
     }
 
-    /// Returns the finished items digest matching `width` (`CLAIM-SAFE-14`).
+    /// Returns the finished items digest matching `width`.
     pub(super) fn items_digest_for_width(
         &self,
         width: xcr_primitives::DigestWidth,
@@ -1279,10 +1235,9 @@ impl InFlightWanSync {
     }
 
     /// Bytes held in RAM for this snapshot that have not yet been cryptographically verified by a
-    /// streaming `SealLink` check (`C-1`) or streamed to staging SSTs (`[S2-EXIST-3]`).
+    /// streaming `SealLink` check (`C-1`) or streamed to staging SSTs (`[S2-EXIST-3]`, `CR-14`).
     pub(super) fn unverified_bytes(&self) -> usize {
         self.in_flight_ram_bytes()
-            .saturating_sub(self.verified_link_bytes)
     }
 
     /// Credits `link_idx`'s wire bytes and any `ValidatorKeyBundle`s for members it elects
@@ -1562,6 +1517,7 @@ impl InFlightWanSync {
                 }
                 SyncItem::KeyBundle { address, bundle } => {
                     self.key_bundles.insert(address, bundle);
+                    self.flushable_ram_bytes = self.flushable_ram_bytes.saturating_add(item_len);
                 }
                 SyncItem::ValidatorKeyBundle(bundle) => {
                     let addr = seal_chain_store::bundle_address(&bundle);
@@ -1594,7 +1550,7 @@ impl InFlightWanSync {
                     out_ciphertext,
                     epoch,
                 } => {
-                    if self.stealth_outputs_v3.len() < MAX_SYNC_STEALTH_V3_ITEMS
+                    if self.total_stealth_v3_seen < MAX_SYNC_STEALTH_V3_ITEMS
                         && xcr_ledger_executor::is_valid_stealth_announcement(
                             &ephemeral_x25519,
                             &kem_ciphertext,
@@ -1602,6 +1558,7 @@ impl InFlightWanSync {
                         && memo_encrypted.len() <= xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
                         && out_ciphertext.len() <= xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES
                     {
+                        self.total_stealth_v3_seen = self.total_stealth_v3_seen.saturating_add(1);
                         self.stealth_outputs_v3.push(SyncedStealthOutputV3 {
                             one_time_address,
                             kem_ciphertext,
@@ -1612,11 +1569,33 @@ impl InFlightWanSync {
                             out_ciphertext,
                             epoch,
                         });
+                        self.flushable_ram_bytes =
+                            self.flushable_ram_bytes.saturating_add(item_len);
+                    } else {
+                        // Rejected/capped optional V3 sidecar is not retained in RAM; deduct its
+                        // bytes from `held_bytes` so post-cert RAM accounting stays exact.
+                        self.held_bytes = self.held_bytes.saturating_sub(item_len);
                     }
                 }
-                SyncItem::ContractRecord(rec) => self.contract_records.push(rec),
+                SyncItem::ContractRecord(rec) => {
+                    match WalRecord::from_tagged_bytes(&rec) {
+                        Some(WalRecord::SetTrailingFeeEms {
+                            trailing_fee_ems_bits,
+                            ..
+                        }) => {
+                            self.synced_trailing_fee_ems_bits = Some(trailing_fee_ems_bits);
+                        }
+                        Some(_) => {}
+                        None => {
+                            self.invalid_contract_record = true;
+                        }
+                    }
+                    self.contract_records.push(rec);
+                    self.flushable_ram_bytes = self.flushable_ram_bytes.saturating_add(item_len);
+                }
                 SyncItem::MinerBalance { address, amount } => {
                     self.miner_balances.insert(address, amount);
+                    self.flushable_ram_bytes = self.flushable_ram_bytes.saturating_add(item_len);
                 }
                 SyncItem::SealBody {
                     epoch,
@@ -1635,6 +1614,30 @@ impl InFlightWanSync {
                         self.link_framed_lens.push(item_len);
                     }
                 }
+                // First-class per-page proof (`tag 21`) is normally stripped in `accept_bounded_u64`;
+                // ignore any non-trailing copy safely without consuming RAM (`CR-19`).
+                SyncItem::SnapshotPageProof { .. } => {
+                    self.held_bytes = self.held_bytes.saturating_sub(item_len);
+                }
+                // First-class convergence-window `EpochWorkWitness` (`tag 22`, `CR-19`, `RB3-CRIT-05`):
+                // credit wire bytes against `MAX_PRE_CERT_SYNC_BYTES` once the corresponding
+                // convergence `SealLink` verifies.
+                SyncItem::EpochWorkWitness { epoch, witness } => {
+                    if self.work_witnesses.len() < MAX_SYNC_WORK_WITNESSES {
+                        self.work_witnesses
+                            .insert(epoch, wire_to_epoch_work_witness(witness));
+                        if self.verified_link_epochs.contains(&epoch)
+                            && self.credited_work_witness_epochs.insert(epoch)
+                        {
+                            self.verified_link_bytes =
+                                self.verified_link_bytes.saturating_add(item_len);
+                        } else if !self.credited_work_witness_epochs.contains(&epoch) {
+                            self.unverified_work_witness_bytes
+                                .entry(epoch)
+                                .or_insert(item_len);
+                        }
+                    }
+                }
                 // State this release can't read: importing without it would leave this node
                 // with wrong state, so the sync is refused once complete (`on_sync_chunk_response`).
                 SyncItem::Unrecognized {
@@ -1644,30 +1647,10 @@ impl InFlightWanSync {
                     self.unrecognized_critical_tag
                         .get_or_insert(body.first().copied().unwrap_or(0));
                 }
-                // Optional data from a newer release (including convergence-window
-                // `EpochWorkWitness` extension records, `RB3-CRIT-05` / `RB5-HIGH-01`): safe to go
-                // without; credit wire bytes against `MAX_PRE_CERT_SYNC_BYTES` once the
-                // corresponding convergence `SealLink` verifies.
+                // Optional data from a newer release: safe to go without.
                 SyncItem::Unrecognized {
-                    critical: false,
-                    body,
-                } => {
-                    if self.work_witnesses.len() < MAX_SYNC_WORK_WITNESSES
-                        && let Some((ep, witness)) = decode_work_witness_item(&body)
-                    {
-                        self.work_witnesses.insert(ep, witness);
-                        if self.verified_link_epochs.contains(&ep)
-                            && self.credited_work_witness_epochs.insert(ep)
-                        {
-                            self.verified_link_bytes =
-                                self.verified_link_bytes.saturating_add(item_len);
-                        } else if !self.credited_work_witness_epochs.contains(&ep) {
-                            self.unverified_work_witness_bytes
-                                .entry(ep)
-                                .or_insert(item_len);
-                        }
-                    }
-                }
+                    critical: false, ..
+                } => {}
             }
         }
     }
@@ -1749,12 +1732,8 @@ pub(super) const MAX_STAGED_SYNC_DISK_BYTES: u64 = 256 * 1024 * 1024;
 pub(super) const MAX_STAGED_SYNC_RECORDS: u64 = 1_000_000;
 /// Default in-flight RAM flush threshold (`4 MiB`) triggering a verified staging SST write.
 pub(super) const DEFAULT_STAGING_FLUSH_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
-/// Legacy constant preserved for test call-sites; live sync enforces
-/// [`MAX_IN_FLIGHT_UNVERIFIED_RAM_BYTES`] on RAM while streaming unlimited verified state to disk.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) const MAX_UNCERTIFIED_SYNC_BYTES: usize = MAX_IN_FLIGHT_UNVERIFIED_RAM_BYTES;
-/// Tight pre-certificate byte bound (`4 MiB`) allowed before the peer's leading `SealLink`
-/// quorum certificates have been verified (`NODE-06`).
+/// Pre-certificate byte bound (`64 MiB`, `DEFAULT_MAX_SYNC_TOTAL_BYTES`, `S4-05`) allowed before
+/// the peer's leading `SealLink` quorum certificates have been verified (`NODE-06`).
 pub(super) const MAX_PRE_CERT_SYNC_BYTES: usize = DEFAULT_MAX_SYNC_TOTAL_BYTES;
 /// How long a joiner waits for a page before asking for it again.
 pub(super) const SYNC_PAGE_RETRY: Duration = Duration::from_millis(DEFAULT_SYNC_RETRY_INTERVAL_MS);

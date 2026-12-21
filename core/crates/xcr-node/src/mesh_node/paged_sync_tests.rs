@@ -461,18 +461,20 @@ fn streaming_over_100_hybrid_seal_links_verifies_without_hitting_pre_cert_over_l
         "all verified link and bundle bytes should be deducted from unverified_bytes"
     );
 
-    // Negative check 1: >4 MiB of unverified junk still trips OverLimit.
+    // Negative check 1: >MAX_PRE_CERT_SYNC_BYTES (`64 MiB`, `S4-05`) of unverified junk still
+    // trips OverLimit.
     let mut junk_sync = joiner();
     let junk_item = SyncItem::Unrecognized {
         critical: false,
         body: vec![0xEE; 60 * 1024],
     };
+    let total_junk_pages = (MAX_PRE_CERT_SYNC_BYTES / (60 * 1024)) as u64 + 8;
     let mut hit_over_limit = false;
-    for p in 0..100u64 {
+    for p in 0..total_junk_pages {
         let progress = junk_sync.accept_bounded(
             2,
             p,
-            100,
+            total_junk_pages,
             vec![junk_item.clone()],
             now,
             MAX_SYNC_PAGES,
@@ -485,7 +487,7 @@ fn streaming_over_100_hybrid_seal_links_verifies_without_hitting_pre_cert_over_l
     }
     assert!(
         hit_over_limit,
-        ">4 MiB of unverified junk must still trip SyncProgress::OverLimit"
+        ">MAX_PRE_CERT_SYNC_BYTES ({MAX_PRE_CERT_SYNC_BYTES} B) of unverified junk must still trip SyncProgress::OverLimit"
     );
 
     // Negative check 2: forged hybrid signature on an incoming SealLink is rejected immediately.

@@ -46,8 +46,8 @@ use std::io;
 use std::path::Path;
 
 use xcr_consensus::{
-    CommitRevealOrderPool, EncryptedOrderCommit, MIN_COMMIT_REVEAL_BOND_BITS,
-    MultidimensionalFeeMarket, NetworkProfile, ProtocolRules, compute_commit_ciphertext_hash,
+    CommitRevealOrderPool, EncryptedOrderCommit, MultidimensionalFeeMarket, NetworkProfile,
+    ProtocolRules,
 };
 use xcr_contracts::amm_pools::PoolCurve;
 use xcr_contracts::bundles::AtomicOpBundle;
@@ -56,19 +56,24 @@ use xcr_contracts::consensus_tx::ConsensusTx;
 use xcr_contracts::cross_shard::{CrossShardReceipt, CrossShardReceiptProof};
 use xcr_contracts::extension_rollup::{ExtensionDaCommitment, ExtensionRegistryEntry};
 use xcr_contracts::htlc::BtcSpvClaimWitness;
-use xcr_contracts::key_rotation::{MultisigEscapePolicy, MultisigEscapeShare, may_act};
-use xcr_contracts::order_book::BatchAuctionOrder;
-use xcr_contracts::restricted_keys::AgentQuotaPolicy;
+use xcr_contracts::key_rotation::{MultisigEscapePolicy, MultisigEscapeShare};
+pub use xcr_contracts::order_book::{
+    batch_auction_commit_id, batch_auction_reveal_nullifier,
+    decode_batch_auction_order_wire as decode_batch_auction_order,
+    decode_signed_batch_auction_order, encode_signed_batch_auction_order,
+};
+pub use xcr_contracts::restricted_keys::{
+    agent_quota_policy_epoch_salt, decode_salted_agent_quota_policy,
+    encode_salted_agent_quota_policy,
+};
 use xcr_crypto::{
-    ForsFewTimePublicKey, ForsFewTimeSignature, HybridKeyBundle, MAX_MULTISIG_MEMBERS, PublicKey,
-    Signature, SignatureScheme, verify_agile_signature_bytes,
+    ForsFewTimePublicKey, ForsFewTimeSignature, HybridKeyBundle, MAX_MULTISIG_MEMBERS, Signature,
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, ShardId};
 use xcr_state::archival::{ArchiveInclusionProof, ArchivedAccountLeaf, MAX_ARCHIVE_PROOF_DEPTH};
 use xcr_state_transition::htlc::BTC_SPV_MIN_POW_ZERO_BITS;
-use xcr_state_transition::orders::SignedBatchAuctionOrder;
-use xcr_wal_store::{PersistentLedger, WalRecord};
+use xcr_wal_store::PersistentLedger;
 use xcr_wire_protocol::rpc::{BATCH_AUCTION_ORDER_WIRE_BYTES, MAX_BATCH_AUCTION_ORDERS_PER_RPC};
 use xcr_wire_protocol::shred::{Da2DCellSample, MAX_SHRED_PAYLOAD_BYTES};
 
@@ -83,9 +88,6 @@ const MAX_COLD_PROMOTE_RECURSION_DEPTH: u8 = 4;
 const MAX_DA_SAMPLES_PER_RPC: usize = 128;
 /// Maximum Merkle proof depth for a 2D DA cell sample (`2^16` cells per axis).
 const MAX_DA_SAMPLE_PROOF_DEPTH: usize = 16;
-/// Maximum agile signature byte length inside an encoded [`SignedBatchAuctionOrder`] (`64 KiB`,
-/// accommodating PQ schemes including `SLH-DSA-256s`).
-const MAX_SIGNED_BATCH_ORDER_SIG_BYTES: usize = 64 * 1024;
 
 /// Result returned by [`LedgerExecutor::execute_rpc_at`] and
 /// [`LedgerExecutor::execute_rpc_at_with_env`].
@@ -420,20 +422,14 @@ impl LedgerExecutor {
                 .map(Some)
             }
 
-            // Tag 103: Curve-aware AMM liquidity (`ConstantProduct` or `StableSwap { amp }`).
+            // Tag 103: Curve-aware AMM liquidity (`ConstantProduct` or `StableSwap { amp }`),
+            // authenticated unconditionally via `pool_liquidity_with_curve_digest_u128` with full
+            // `u128` LP share counts (zero truncation to `u64` / `PoolLiquidity`).
             NodeRpcRequest::PoolLiquidityWithCurve {
-                is_remove,
                 tx_id,
-                provider,
-                provider_pubkey,
-                asset_id,
-                xcr_amount,
-                asset_units_or_lp_shares,
                 curve_kind,
                 stableswap_amp,
-                fee,
-                salt,
-                signature_bytes,
+                ..
             } => {
                 let curve = match *curve_kind {
                     0 => PoolCurve::ConstantProduct,
@@ -447,21 +443,9 @@ impl LedgerExecutor {
                         )));
                     }
                 };
-                let inner = NodeRpcRequest::PoolLiquidity {
-                    is_remove: *is_remove,
-                    tx_id: *tx_id,
-                    provider: *provider,
-                    provider_pubkey: *provider_pubkey,
-                    asset_id: *asset_id,
-                    xcr_amount: *xcr_amount,
-                    asset_units_or_lp_shares: *asset_units_or_lp_shares,
-                    fee: *fee,
-                    salt: *salt,
-                    signature_bytes: signature_bytes.clone(),
-                };
                 crate::amm_pools::execute_pool_liquidity_with_curve(
                     &self.chain,
-                    &inner,
+                    req,
                     curve,
                     ledger,
                     env.unsettled_fee_bits,
@@ -527,6 +511,7 @@ impl LedgerExecutor {
                 ledger,
                 env.unsettled_fee_bits,
                 rules,
+                now_unix,
             )
             .map(Some),
 
@@ -1078,60 +1063,42 @@ impl LedgerExecutor {
                 )))
             }
 
-            // Tag 119: Revive a `RootOnly` cold-archived account via Merkle inclusion proof.
-            NodeRpcRequest::ReviveArchivedAccount {
-                tx_id,
-                archive_root,
-                leaf_bytes,
-                inclusion_proof_bytes,
-                key_bundle_bytes,
-                auth_signature_bytes,
-                fee: _,
-            } => execute_revive_archived_account(
-                &self.chain,
-                *tx_id,
-                *archive_root,
-                leaf_bytes,
-                inclusion_proof_bytes,
-                key_bundle_bytes,
-                auth_signature_bytes,
-                ledger,
-                env.unsettled_fee_bits,
-            )
-            .map(Some),
+            // Tag 119: Revive a `RootOnly` cold-archived account via Merkle inclusion proof
+            // (`HI-14`: delegates directly to `execute_revive_archived_account_request`, rejecting
+            // any non-zero `fee`).
+            NodeRpcRequest::ReviveArchivedAccount { .. } => {
+                execute_revive_archived_account_request(
+                    &self.chain,
+                    req,
+                    ledger,
+                    env.unsettled_fee_bits,
+                )
+                .map(Some)
+            }
 
             _ => Ok(None),
         }
     }
 }
 
-/// Returns `true` iff `req` is one of the 18 Stage-2 additive protocol RPCs (`tags 102..=119`).
+/// Returns `true` iff `req` is one of the 18 Stage-2 additive protocol RPCs (`tags 102..=119`),
+/// delegating canonical contract-operation and contract-query classification to
+/// [`xcr_state_transition::epoch_ordering`].
 #[must_use]
 pub fn is_stage2_rpc_request(req: &NodeRpcRequest) -> bool {
     let Some(inner) = unwrap_rpc_envelope(req, MAX_ENVELOPE_DEPTH) else {
         return false;
     };
-    matches!(
-        inner,
-        NodeRpcRequest::SubmitConsensusTx { .. }
-            | NodeRpcRequest::PoolLiquidityWithCurve { .. }
-            | NodeRpcRequest::SwapStableSwap { .. }
-            | NodeRpcRequest::SubmitBatchAuctionCommit { .. }
-            | NodeRpcRequest::RevealBatchAuctionOrder { .. }
-            | NodeRpcRequest::ClearBatchAuction { .. }
-            | NodeRpcRequest::SubmitAtomicOpBundle { .. }
-            | NodeRpcRequest::UpsertAgentQuotaPolicy { .. }
-            | NodeRpcRequest::ExecuteAgentQuotaSpend { .. }
-            | NodeRpcRequest::ClaimDtnOfflineVoucher { .. }
-            | NodeRpcRequest::ClaimHtlcBtcSpv { .. }
-            | NodeRpcRequest::RegisterMultisigEscapePolicy { .. }
-            | NodeRpcRequest::RotateMultisigWithEscape { .. }
-            | NodeRpcRequest::ClaimCrossShardReceipt { .. }
-            | NodeRpcRequest::RegisterExtensionRollup { .. }
-            | NodeRpcRequest::SubmitExtensionBatchWithDa { .. }
-            | NodeRpcRequest::GetFeeMarket4D { .. }
-            | NodeRpcRequest::ReviveArchivedAccount { .. }
-    )
+    if !xcr_state_transition::epoch_ordering::is_contract_operation(inner)
+        && !xcr_state_transition::epoch_ordering::is_contract_query(inner)
+    {
+        return false;
+    }
+    inner
+        .try_encode()
+        .ok()
+        .and_then(|wire| wire.first().copied())
+        .is_some_and(|tag| (102..=119).contains(&tag))
 }
 
 fn unwrap_rpc_envelope(mut req: &NodeRpcRequest, max_depth: usize) -> Option<&NodeRpcRequest> {
@@ -1160,9 +1127,35 @@ fn rejected_receipt(ledger: &PersistentLedger, id: Hash32, msg: &str) -> NodeRpc
     })
 }
 
-/// Executes [`NodeRpcRequest::ReviveArchivedAccount`] (`tag 119`) via
-/// [`xcr_state_transition::consensus_dispatch::execute_revive_root_only`] under release-enforced
-/// bit-for-bit monetary conservation.
+/// Executes [`NodeRpcRequest::ReviveArchivedAccount`] (`tag 119`, `HI-14`) strictly via
+/// [`xcr_state_transition::consensus_dispatch::execute_revive_archived_account_request`]
+/// (rejecting any non-zero `fee` and verifying Merkle inclusion + owner authorization) under
+/// release-enforced bit-for-bit monetary conservation.
+pub fn execute_revive_archived_account_request(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    ledger: &mut PersistentLedger,
+    unsettled_fee_bits: &mut i128,
+) -> io::Result<(NodeRpcResponse, bool)> {
+    let (mut resp, mutated) =
+        crate::conserving(ledger, unsettled_fee_bits, |staged, unsettled_fee_bits| {
+            let outcome =
+                xcr_state_transition::consensus_dispatch::execute_revive_archived_account_request(
+                    chain, req, staged,
+                );
+            crate::contracts::commit_outcome_into_wal(staged, unsettled_fee_bits, outcome)
+        })?;
+    crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
+    Ok((resp, mutated))
+}
+
+/// Executes a zero-fee `RootOnly` archived-account revival via
+/// [`xcr_state_transition::consensus_dispatch::execute_revive_root_only_with_fee`] under
+/// release-enforced bit-for-bit monetary conservation.
+///
+/// Prefer [`execute_revive_archived_account_request`] when handling a full
+/// [`NodeRpcRequest::ReviveArchivedAccount`] (`tag 119`) so non-zero wire `fee` values are
+/// rejected fail-closed (`HI-14`).
 #[allow(clippy::too_many_arguments)]
 pub fn execute_revive_archived_account(
     chain: &ChainDomain,
@@ -1213,80 +1206,21 @@ pub fn execute_revive_archived_account(
     }
     let (mut resp, mutated) =
         crate::conserving(ledger, unsettled_fee_bits, |staged, unsettled_fee_bits| {
-            let outcome = xcr_state_transition::consensus_dispatch::execute_revive_root_only(
-                chain,
-                archive_root,
-                &leaf,
-                &proof,
-                auth_signature_bytes,
-                key_bundle,
-                staged,
-            );
+            let outcome =
+                xcr_state_transition::consensus_dispatch::execute_revive_root_only_with_fee(
+                    chain,
+                    archive_root,
+                    &leaf,
+                    &proof,
+                    auth_signature_bytes,
+                    key_bundle,
+                    Amount::ZERO,
+                    staged,
+                );
             crate::contracts::commit_outcome_into_wal(staged, unsettled_fee_bits, outcome)
         })?;
     crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
     Ok((resp, mutated))
-}
-
-/// Derives a deterministic non-zero 16-byte salt for [`NodeRpcRequest::UpsertAgentQuotaPolicy`]
-/// from `(now_epoch, owner, agent, revoked_by_owner)` (`RB1-MED-02`).
-#[must_use]
-pub fn agent_quota_policy_epoch_salt(
-    now_epoch: EpochId,
-    owner: &Address,
-    agent: &Address,
-    revoked_by_owner: bool,
-) -> [u8; 16] {
-    let mut h = xcr_crypto::Sha256::new();
-    h.update(b"XCR.AGENT_QUOTA.UPSERT_SALT.V1");
-    h.update(&now_epoch.0.to_le_bytes());
-    h.update(owner.as_bytes());
-    h.update(agent.as_bytes());
-    h.update(&[u8::from(revoked_by_owner)]);
-    let digest = h.finalize();
-    let mut salt = [0u8; 16];
-    salt.copy_from_slice(&digest[..16]);
-    if salt == [0u8; 16] {
-        salt[0] = 1;
-    }
-    salt
-}
-
-/// Encodes an [`AgentQuotaPolicy`] with an explicit non-zero 16-byte `salt` (`encoded || salt[16]`)
-/// for [`NodeRpcRequest::UpsertAgentQuotaPolicy`], allowing repeated register/revoke cycles at the
-/// same standard fee even within the same epoch without nullifier collisions (`RB1-MED-02`).
-#[must_use]
-pub fn encode_salted_agent_quota_policy(
-    policy: &AgentQuotaPolicy,
-    salt: &[u8; 16],
-) -> Option<Vec<u8>> {
-    if *salt == [0u8; 16] {
-        return None;
-    }
-    let mut out = policy.encode().ok()?;
-    out.extend_from_slice(salt);
-    Some(out)
-}
-
-/// Decodes either a plain [`AgentQuotaPolicy`] payload or a salted
-/// (`policy.encode() || non_zero_salt[16]`) payload (`RB1-MED-02`).
-#[must_use]
-pub fn decode_salted_agent_quota_policy(
-    bytes: &[u8],
-) -> Option<(AgentQuotaPolicy, Option<[u8; 16]>)> {
-    if let Some(policy) = AgentQuotaPolicy::decode(bytes) {
-        return Some((policy, None));
-    }
-    if bytes.len() > 16 {
-        let split = bytes.len() - 16;
-        let salt: [u8; 16] = bytes.get(split..)?.try_into().ok()?;
-        if salt == [0u8; 16] {
-            return None;
-        }
-        let policy = AgentQuotaPolicy::decode(bytes.get(..split)?)?;
-        return Some((policy, Some(salt)));
-    }
-    None
 }
 
 /// Executes [`NodeRpcRequest::UpsertAgentQuotaPolicy`] (`tag 109`) at `EpochId(ledger.latest_epoch)`.
@@ -1542,46 +1476,6 @@ pub fn execute_claim_htlc_btc_spv(
     Ok((resp, mutated))
 }
 
-/// Computes the canonical chain-bound commit identifier for
-/// [`NodeRpcRequest::SubmitBatchAuctionCommit`] (`tag 105`), domain-separated under
-/// `"XCR.DEX.EPOCH_ORDER.V1"` with subtag `b"AUCTION_COMMIT_V1"` over
-/// `(chain, owner, asset_id, commit_wave, ciphertext_hash, bond_fee)` (`RB1-CRIT-03`).
-#[must_use]
-pub fn batch_auction_commit_id(
-    chain: &ChainDomain,
-    owner: &Address,
-    asset_id: &Hash32,
-    commit_wave: u64,
-    ciphertext_hash: &Hash32,
-    bond_fee: Amount,
-) -> Hash32 {
-    xcr_crypto::chain_domain_hash(
-        "XCR.DEX.EPOCH_ORDER.V1",
-        chain,
-        &[
-            b"AUCTION_COMMIT_V1",
-            owner.as_bytes(),
-            asset_id.as_bytes(),
-            &commit_wave.to_le_bytes(),
-            ciphertext_hash.as_bytes(),
-            &bond_fee.bits().to_le_bytes(),
-        ],
-    )
-}
-
-/// Canonical domain-separated reveal nullifier recorded when
-/// [`NodeRpcRequest::RevealBatchAuctionOrder`] (`tag 106`) reveals `commit_id` and releases its
-/// locked state bond (`RB4-CRIT-01`). Never records attacker-chosen `order.order_id` into global
-/// `LedgerState::spent_nullifiers`.
-#[must_use]
-pub fn batch_auction_reveal_nullifier(chain: &ChainDomain, commit_id: &Hash32) -> Hash32 {
-    xcr_crypto::chain_domain_hash(
-        "XCR.DEX.EPOCH_ORDER.V1",
-        chain,
-        &[b"AUCTION_REVEAL_V1", commit_id.as_bytes()],
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn execute_batch_auction_commit(
     chain: &ChainDomain,
@@ -1598,141 +1492,34 @@ fn execute_batch_auction_commit(
     ledger: &mut PersistentLedger,
     unsettled_fee_bits: &mut i128,
     rules: &ProtocolRules,
+    now_unix: u64,
 ) -> io::Result<(NodeRpcResponse, bool)> {
-    if commit_id == Hash32::ZERO || ciphertext_hash == Hash32::ZERO {
-        return Ok((
-            rejected_receipt(
-                ledger,
-                commit_id,
-                "batch auction commit_id and ciphertext_hash must be non-zero",
-            ),
-            false,
-        ));
-    }
-    if commit_wave != now_epoch.0 {
-        return Ok((
-            rejected_receipt(
-                ledger,
-                commit_id,
-                "batch auction commit_wave does not match active seal epoch",
-            ),
-            false,
-        ));
-    }
-    let expected_commit_id = batch_auction_commit_id(
-        chain,
-        owner,
-        asset_id,
-        commit_wave,
-        &ciphertext_hash,
-        bond_fee,
-    );
-    if commit_id != expected_commit_id {
-        return Ok((
-            rejected_receipt(
-                ledger,
-                commit_id,
-                "batch auction commit_id does not match canonical domain-separated commit digest",
-            ),
-            false,
-        ));
-    }
-    // `RB4-HIGH-01` / `RB3-CRIT-03`: Consensus duplicate check is 100% WAL-state-driven via
-    // persisted `spent_nullifiers` and `state_bond_locks`/`state_bond_lock_owners` — zero RAM
-    // dependency on `commit_reveal_pool`.
-    if ledger.spent_nullifiers.contains(&expected_commit_id)
-        || ledger
-            .locked_state_bond_with_owner(&expected_commit_id)
-            .is_some()
-    {
-        return Ok((
-            rejected_receipt(
-                ledger,
-                expected_commit_id,
-                "duplicate or already recorded batch auction commit",
-            ),
-            false,
-        ));
-    }
-    if !ledger.tokens.contains_key(asset_id) {
-        return Ok((
-            rejected_receipt(
-                ledger,
-                expected_commit_id,
-                "unknown asset for batch auction commit",
-            ),
-            false,
-        ));
-    }
-    let min_bond = MIN_COMMIT_REVEAL_BOND_BITS.max(rules.min_base_fee_bits);
-    if bond_fee.bits() < min_bond {
-        return Ok((
-            rejected_receipt(
-                ledger,
-                expected_commit_id,
-                "batch auction commit bond below minimum",
-            ),
-            false,
-        ));
-    }
     if ledger.has_cold_evicted_accounts() {
         let _ = ledger.promote_cold_account_if_needed(owner)?;
     }
-    if !may_act(&**ledger, owner, owner_pubkey)
-        || verify_agile_signature_bytes(
+    let (mut resp, mutated) = crate::conserving(ledger, unsettled_fee_bits, |staged, fees| {
+        let ctx = xcr_state_transition::Ctx::new(rules, now_unix);
+        let outcome = xcr_state_transition::orders::execute_batch_auction_commit(
+            chain,
+            commit_id,
+            owner,
             owner_pubkey,
-            expected_commit_id.as_bytes(),
+            asset_id,
+            commit_wave,
+            now_epoch,
+            ciphertext_hash,
+            bond_fee,
             signature_bytes,
-            None,
-            None,
-        )
-        .is_err()
-    {
-        return Ok((
-            rejected_receipt(
-                ledger,
-                expected_commit_id,
-                "invalid owner signature for batch auction commit",
-            ),
-            false,
-        ));
-    }
-
-    let (mut resp, mutated) = crate::conserving(ledger, unsettled_fee_bits, |staged, _fees| {
-        let new_bal = match xcr_state_transition::debit_account_checked(staged, owner, bond_fee) {
-            Ok(acc) => acc.balance,
-            Err(why) => return Ok((rejected_receipt(staged, expected_commit_id, why), false)),
-        };
-        staged.append_batch(vec![
-            WalRecord::UpsertOrderBook {
-                tx_id: expected_commit_id,
-                order_updates: Vec::new(),
-                asset_updates: Vec::new(),
-                account_updates: vec![(*owner, new_bal)],
-                fee_burned: Amount::ZERO,
-            },
-            WalRecord::SetStateBondLockWithOwner {
-                object_id: expected_commit_id,
-                owner: *owner,
-                locked_bond_bits: bond_fee.bits(),
-            },
-        ])?;
-        Ok((
-            NodeRpcResponse::ContractReceipt {
-                accepted: true,
-                contract_id: expected_commit_id,
-                amount: bond_fee,
-                new_state_root: staged.state_merkle_root(),
-                message: format!("batch auction commit locked at wave {commit_wave}"),
-            },
-            true,
-        ))
+            staged,
+            &ctx,
+        );
+        crate::contracts::commit_outcome_into_wal(staged, fees, outcome)
     })?;
     crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
     // Optional non-consensus local telemetry only (never consulted for consensus validation).
     if mutated && let Some(pool) = commit_reveal_pool {
         let _ = pool.submit_commit(EncryptedOrderCommit {
-            commit_id: expected_commit_id,
+            commit_id,
             sender: *owner,
             ciphertext_hash,
             commit_wave,
@@ -1756,159 +1543,24 @@ fn execute_reveal_batch_auction_order(
     ledger: &mut PersistentLedger,
     unsettled_fee_bits: &mut i128,
 ) -> io::Result<(NodeRpcResponse, bool)> {
-    let Some(order) = decode_batch_auction_order(order_bytes) else {
-        return Ok((
-            rejected_receipt(ledger, commit_id, "malformed 113-byte BatchAuctionOrder"),
-            false,
-        ));
-    };
-    // `RB1-CRIT-03`: Bind `reveal_wave` strictly to `now_epoch` (never trust arbitrary caller
-    // `reveal_wave`!).
-    if reveal_wave != now_epoch.0 {
-        return Ok((
-            rejected_receipt(
-                ledger,
-                commit_id,
-                "batch auction reveal_wave does not match active seal epoch",
-            ),
-            false,
-        ));
-    }
-    // `RB4-HIGH-01` / `RB3-CRIT-03`: Require exact next-epoch reveal window (`commit_wave =
-    // now_epoch - 1`), rejecting both same-epoch front-run reveals and expired late reveals strictly
-    // from persisted WAL/snapshot `LedgerState` fields with zero RAM pool dependency.
-    let Some(expected_commit_wave) = now_epoch.0.checked_sub(1).map(EpochId) else {
-        return Ok((
-            rejected_receipt(
-                ledger,
-                commit_id,
-                "batch auction reveal requires seal epoch >= 1",
-            ),
-            false,
-        ));
-    };
-    if !ledger.tokens.contains_key(asset_id) {
-        return Ok((
-            rejected_receipt(ledger, commit_id, "unknown asset for batch auction reveal"),
-            false,
-        ));
-    }
-    if !ledger.spent_nullifiers.contains(&commit_id) {
-        return Ok((
-            rejected_receipt(
-                ledger,
-                commit_id,
-                "unknown or unrecorded batch auction commit_id",
-            ),
-            false,
-        ));
-    }
-    let Some((bond_owner, bond_bits)) = ledger
-        .locked_state_bond_with_owner(&commit_id)
-        .filter(|&(_, bits)| bits > 0)
-    else {
-        return Ok((
-            rejected_receipt(ledger, commit_id, "unknown or already revealed commit_id"),
-            false,
-        ));
-    };
-    if order.owner != bond_owner {
-        return Ok((
-            rejected_receipt(
-                ledger,
-                commit_id,
-                "revealed order owner does not match commit bond owner",
-            ),
-            false,
-        ));
-    }
-    let ciphertext_hash = compute_commit_ciphertext_hash(salt, order_bytes);
-    let expected_commit_id = batch_auction_commit_id(
-        chain,
-        &bond_owner,
-        asset_id,
-        expected_commit_wave.0,
-        &ciphertext_hash,
-        Amount::from_bits(bond_bits),
-    );
-    if commit_id != expected_commit_id {
-        return Ok((
-            rejected_receipt(
-                ledger,
-                commit_id,
-                "batch auction reveal does not match persisted commit digest or next-epoch wave window",
-            ),
-            false,
-        ));
-    }
-    // `RB4-CRIT-01`: Domain-separated reveal nullifier bound strictly to `commit_id` (NEVER raw
-    // attacker-chosen `order.order_id`!).
-    let reveal_nullifier = batch_auction_reveal_nullifier(chain, &commit_id);
-    if ledger.spent_nullifiers.contains(&reveal_nullifier) {
-        return Ok((
-            rejected_receipt(ledger, commit_id, "batch auction commit already revealed"),
-            false,
-        ));
-    }
-
-    if ledger.has_cold_evicted_accounts() {
+    if ledger.has_cold_evicted_accounts()
+        && let Some((bond_owner, _)) = ledger.locked_state_bond_with_owner(&commit_id)
+    {
         let _ = ledger.promote_cold_account_if_needed(&bond_owner)?;
     }
-    let (mut resp, mutated) = crate::conserving(ledger, unsettled_fee_bits, |staged, _fees| {
-        let Some((locked_owner, locked_bits)) = staged
-            .locked_state_bond_with_owner(&commit_id)
-            .filter(|&(_, bits)| bits > 0)
-        else {
-            return Ok((
-                rejected_receipt(staged, commit_id, "unknown or already revealed commit_id"),
-                false,
-            ));
-        };
-        if locked_owner != bond_owner || locked_bits != bond_bits {
-            return Ok((
-                rejected_receipt(staged, commit_id, "locked commit bond mismatch"),
-                false,
-            ));
-        }
-        let Some(acc) = staged.accounts.get(&bond_owner) else {
-            return Ok((
-                rejected_receipt(staged, commit_id, "commit bond owner account not found"),
-                false,
-            ));
-        };
-        let Some(new_bal) = acc.state.balance.checked_add(Amount::from_bits(bond_bits)) else {
-            return Ok((
-                rejected_receipt(staged, commit_id, "commit bond refund overflow"),
-                false,
-            ));
-        };
-        staged.append_batch(vec![
-            WalRecord::UpsertOrderBook {
-                tx_id: reveal_nullifier,
-                order_updates: Vec::new(),
-                asset_updates: Vec::new(),
-                account_updates: vec![(bond_owner, new_bal)],
-                fee_burned: Amount::ZERO,
-            },
-            WalRecord::SetStateBondLockWithOwner {
-                object_id: commit_id,
-                owner: bond_owner,
-                locked_bond_bits: 0,
-            },
-        ])?;
-        Ok((
-            NodeRpcResponse::ContractReceipt {
-                accepted: true,
-                contract_id: commit_id,
-                amount: Amount::from_bits(bond_bits),
-                new_state_root: staged.state_merkle_root(),
-                message: format!(
-                    "batch auction order revealed and bond refunded for auction {}",
-                    auction_id.to_hex()
-                ),
-            },
-            true,
-        ))
+    let (mut resp, mutated) = crate::conserving(ledger, unsettled_fee_bits, |staged, fees| {
+        let outcome = xcr_state_transition::orders::execute_reveal_batch_auction_order(
+            chain,
+            commit_id,
+            asset_id,
+            auction_id,
+            reveal_wave,
+            now_epoch,
+            order_bytes,
+            salt,
+            staged,
+        );
+        crate::contracts::commit_outcome_into_wal(staged, fees, outcome)
     })?;
     crate::refresh_receipt_state_root(&mut resp, mutated, ledger);
     // Optional non-consensus local telemetry only (never consulted for consensus validation).
@@ -1916,68 +1568,6 @@ fn execute_reveal_batch_auction_order(
         let _ = pool.reveal_and_verify(&commit_id, order_bytes, salt, now_epoch.0);
     }
     Ok((resp, mutated))
-}
-
-// ---------------------------------------------------------------------------------------------- //
-// Canonical zero-panic wire helpers for Stage-2 RPC byte payloads (`106`, `107`, `114`, `117`, `119`)
-// ---------------------------------------------------------------------------------------------- //
-
-/// Encodes a cryptographically signed [`SignedBatchAuctionOrder`] for
-/// [`NodeRpcRequest::ClearBatchAuction`] (`tag 107`, `RB1-CRIT-01`):
-/// `order_bytes (113 B) || owner_pubkey.scheme (u8) || owner_pubkey.merkle_root (32 B) ||
-/// sig_len (u32 LE, 1..=65536) || signature_bytes`.
-#[must_use]
-pub fn encode_signed_batch_auction_order(signed: &SignedBatchAuctionOrder) -> Option<Vec<u8>> {
-    if signed.signature_bytes.is_empty()
-        || signed.signature_bytes.len() > MAX_SIGNED_BATCH_ORDER_SIG_BYTES
-    {
-        return None;
-    }
-    let sig_len = u32::try_from(signed.signature_bytes.len()).ok()?;
-    let order_bytes = xcr_state_transition::orders::encode_batch_auction_order(&signed.order);
-    let mut out = Vec::with_capacity(
-        BATCH_AUCTION_ORDER_WIRE_BYTES + 1 + 32 + 4 + signed.signature_bytes.len(),
-    );
-    out.extend_from_slice(&order_bytes);
-    out.push(signed.owner_pubkey.scheme as u8);
-    out.extend_from_slice(signed.owner_pubkey.merkle_root.as_bytes());
-    out.extend_from_slice(&sig_len.to_le_bytes());
-    out.extend_from_slice(&signed.signature_bytes);
-    Some(out)
-}
-
-/// Decodes a canonical [`SignedBatchAuctionOrder`] produced by
-/// [`encode_signed_batch_auction_order`], strictly rejecting raw unsigned 113-byte orders, empty
-/// signatures, unknown signature schemes, oversized signatures, and trailing bytes (`RB1-CRIT-01`).
-#[must_use]
-pub fn decode_signed_batch_auction_order(bytes: &[u8]) -> Option<SignedBatchAuctionOrder> {
-    let min_len = BATCH_AUCTION_ORDER_WIRE_BYTES + 1 + 32 + 4 + 1;
-    if bytes.len() < min_len {
-        return None;
-    }
-    let order = decode_batch_auction_order(bytes.get(..BATCH_AUCTION_ORDER_WIRE_BYTES)?)?;
-    let scheme = SignatureScheme::from_u8(*bytes.get(BATCH_AUCTION_ORDER_WIRE_BYTES)?)?;
-    let root_start = BATCH_AUCTION_ORDER_WIRE_BYTES + 1;
-    let root_end = root_start + 32;
-    let merkle_root = Hash32::from_bytes(bytes.get(root_start..root_end)?.try_into().ok()?);
-    let sig_len = u32::from_le_bytes(bytes.get(root_end..root_end + 4)?.try_into().ok()?) as usize;
-    if sig_len == 0 || sig_len > MAX_SIGNED_BATCH_ORDER_SIG_BYTES {
-        return None;
-    }
-    let sig_start = root_end + 4;
-    let sig_end = sig_start.checked_add(sig_len)?;
-    if sig_end != bytes.len() {
-        return None;
-    }
-    let signature_bytes = bytes.get(sig_start..sig_end)?.to_vec();
-    Some(SignedBatchAuctionOrder {
-        order,
-        owner_pubkey: PublicKey {
-            scheme,
-            merkle_root,
-        },
-        signature_bytes,
-    })
 }
 
 /// Promotes any cold-evicted accounts referenced by `req` from [`xcr_wal_store::DiskStateStore`]
@@ -2001,6 +1591,97 @@ pub(crate) fn promote_cold_accounts_for_rpc(
         }
     }
     Ok(promoted)
+}
+
+/// Collects all resting open-orderbook makers for `asset_id` (and its base asset when `asset_id`
+/// names a derived fee-tier pool) using `open_order_index` in `O(log N + K)` (`CR-17`).
+fn collect_resting_order_makers(
+    state: &xcr_state::LedgerState,
+    asset_id: &Hash32,
+    addrs: &mut Vec<Address>,
+) {
+    let mut targets = [*asset_id, *asset_id];
+    let mut target_len = 1usize;
+    if let Some(pool) = state.liquidity_pools.get(asset_id) {
+        let base = pool.effective_base_asset_id();
+        if base != *asset_id {
+            targets[1] = base;
+            target_len = 2;
+        }
+    }
+    for &target in &targets[..target_len] {
+        if !state.open_order_index.is_empty() {
+            let lo = (target, false, 0u128, 0u64, Hash32::ZERO);
+            let hi = (
+                target,
+                true,
+                u128::MAX,
+                u64::MAX,
+                Hash32::from_bytes([0xFF; 32]),
+            );
+            for (&(_, _, _, _, order_id), ()) in state.open_order_index.range(lo..=hi) {
+                if let Some(ord) = state.book_orders.get(&order_id)
+                    && !ord.closed
+                    && ord.remaining_units > 0
+                {
+                    addrs.push(ord.maker);
+                }
+            }
+        } else {
+            for ord in state.book_orders.values() {
+                if ord.asset_id == target && !ord.closed && ord.remaining_units > 0 {
+                    addrs.push(ord.maker);
+                }
+            }
+        }
+    }
+}
+
+/// Collects oracle price-feed reporter accounts referenced by `feed_id` (or across all feeds when
+/// `feed_id` is `None`) so cold-evicted bonded reporters are promoted before bond checks (`CR-17`).
+fn collect_oracle_feed_reporters(
+    state: &xcr_state::LedgerState,
+    feed_id: Option<&str>,
+    addrs: &mut Vec<Address>,
+) {
+    match feed_id {
+        Some(fid) => {
+            if let Some(reps) = state.price_feeds.get(fid) {
+                addrs.extend(reps.keys().copied());
+            }
+        }
+        None => {
+            for reps in state.price_feeds.values() {
+                addrs.extend(reps.keys().copied());
+            }
+        }
+    }
+}
+
+/// Collects every account referenced by a `group_pledge_id` across both `group_pledges` and
+/// `milestone_pledges` (`creator`, `beneficiary`, all `pledges`, and all `owed` refunds, `CR-17`).
+fn collect_group_or_milestone_pledge_accounts(
+    state: &xcr_state::LedgerState,
+    group_pledge_id: &Hash32,
+    addrs: &mut Vec<Address>,
+) {
+    if let Some(gp) = state.group_pledges.get(group_pledge_id) {
+        addrs.push(gp.creator);
+        addrs.push(gp.beneficiary);
+        for (backer, _) in &gp.pledges {
+            addrs.push(*backer);
+        }
+    }
+    if let Some(mp) = state.milestone_pledges.get(group_pledge_id) {
+        addrs.push(mp.creator);
+        addrs.push(mp.beneficiary);
+        for (backer, _) in &mp.pledges {
+            addrs.push(*backer);
+        }
+        for (backer, _) in &mp.owed {
+            addrs.push(*backer);
+        }
+    }
 }
 
 fn collect_cold_accounts_for_rpc(
@@ -2047,9 +1728,6 @@ fn collect_cold_accounts_for_rpc(
         | NodeRpcRequest::SendToken {
             sender, recipient, ..
         }
-        | NodeRpcRequest::TokenFeeTransfer {
-            sender, recipient, ..
-        }
         | NodeRpcRequest::ParallelLanePay {
             sender, recipient, ..
         }
@@ -2067,6 +1745,16 @@ fn collect_cold_accounts_for_rpc(
         } => {
             addrs.push(*sender);
             addrs.push(*recipient);
+        }
+        NodeRpcRequest::TokenFeeTransfer {
+            asset_id,
+            sender,
+            recipient,
+            ..
+        } => {
+            addrs.push(*sender);
+            addrs.push(*recipient);
+            collect_resting_order_makers(state, asset_id, addrs);
         }
         NodeRpcRequest::ClaimHtlc { escrow_id, .. }
         | NodeRpcRequest::RefundHtlc { escrow_id }
@@ -2108,13 +1796,28 @@ fn collect_cold_accounts_for_rpc(
             }
         }
         NodeRpcRequest::ConvertingPayment {
-            payer, recipient, ..
-        }
-        | NodeRpcRequest::LocalCurrencyPayment {
-            payer, recipient, ..
+            payer,
+            recipient,
+            in_asset_id,
+            out_asset_id,
+            ..
         } => {
             addrs.push(*payer);
             addrs.push(*recipient);
+            collect_resting_order_makers(state, in_asset_id, addrs);
+            if let Some(out_id) = out_asset_id {
+                collect_resting_order_makers(state, out_id, addrs);
+            }
+        }
+        NodeRpcRequest::LocalCurrencyPayment {
+            payer,
+            recipient,
+            feed_id,
+            ..
+        } => {
+            addrs.push(*payer);
+            addrs.push(*recipient);
+            collect_oracle_feed_reporters(state, Some(feed_id), addrs);
         }
         NodeRpcRequest::LaneAdvance { sender, .. } => addrs.push(*sender),
         NodeRpcRequest::ExecuteBundle {
@@ -2128,8 +1831,10 @@ fn collect_cold_accounts_for_rpc(
                         | xcr_contracts::bundles::BundleOpV2::TransferAsset { to, .. } => {
                             addrs.push(to);
                         }
-                        xcr_contracts::bundles::BundleOpV2::BuyToken { .. }
-                        | xcr_contracts::bundles::BundleOpV2::SellToken { .. } => {}
+                        xcr_contracts::bundles::BundleOpV2::BuyToken { asset_id, .. }
+                        | xcr_contracts::bundles::BundleOpV2::SellToken { asset_id, .. } => {
+                            collect_resting_order_makers(state, &asset_id, addrs);
+                        }
                     }
                 }
             }
@@ -2165,6 +1870,7 @@ fn collect_cold_accounts_for_rpc(
             for (addr, _) in payouts {
                 addrs.push(*addr);
             }
+            collect_oracle_feed_reporters(state, None, addrs);
         }
         NodeRpcRequest::ExecuteLimitedKey {
             grant_bytes,
@@ -2218,19 +1924,10 @@ fn collect_cold_accounts_for_rpc(
             ..
         } => {
             addrs.push(*backer);
-            if let Some(gp) = state.group_pledges.get(group_pledge_id) {
-                addrs.push(gp.creator);
-                addrs.push(gp.beneficiary);
-            }
+            collect_group_or_milestone_pledge_accounts(state, group_pledge_id, addrs);
         }
         NodeRpcRequest::FinalizeGroupPledge { group_pledge_id } => {
-            if let Some(gp) = state.group_pledges.get(group_pledge_id) {
-                addrs.push(gp.creator);
-                addrs.push(gp.beneficiary);
-                for (backer, _) in &gp.pledges {
-                    addrs.push(*backer);
-                }
-            }
+            collect_group_or_milestone_pledge_accounts(state, group_pledge_id, addrs);
         }
         NodeRpcRequest::CreateDrop { creator, .. }
         | NodeRpcRequest::ReclaimDrop { creator, .. } => addrs.push(*creator),
@@ -2242,7 +1939,13 @@ fn collect_cold_accounts_for_rpc(
                 addrs.push(d.creator);
             }
         }
-        NodeRpcRequest::PlaceOrder { maker, .. } | NodeRpcRequest::CancelOrder { maker, .. } => {
+        NodeRpcRequest::PlaceOrder {
+            maker, asset_id, ..
+        } => {
+            addrs.push(*maker);
+            collect_resting_order_makers(state, asset_id, addrs);
+        }
+        NodeRpcRequest::CancelOrder { maker, .. } => {
             addrs.push(*maker);
         }
         NodeRpcRequest::RegisterOrTransferHandle {
@@ -2282,7 +1985,6 @@ fn collect_cold_accounts_for_rpc(
         NodeRpcRequest::PollAction { actor, .. } => addrs.push(*actor),
         NodeRpcRequest::SetDepositFilter { owner, .. }
         | NodeRpcRequest::ReleaseHandle { owner, .. }
-        | NodeRpcRequest::BindOrUseRestrictedKey { owner, .. }
         | NodeRpcRequest::BindTradeKey { owner, .. }
         | NodeRpcRequest::OpenOfflineAllowance { owner, .. }
         | NodeRpcRequest::RegisterCopilot { owner, .. }
@@ -2294,6 +1996,17 @@ fn collect_cold_accounts_for_rpc(
         | NodeRpcRequest::GetRestrictedKey { owner, .. }
         | NodeRpcRequest::SubmitBatchAuctionCommit { owner, .. }
         | NodeRpcRequest::UpsertAgentQuotaPolicy { owner, .. } => addrs.push(*owner),
+        NodeRpcRequest::BindOrUseRestrictedKey {
+            is_execute,
+            owner,
+            target_id,
+            ..
+        } => {
+            addrs.push(*owner);
+            if *is_execute {
+                collect_resting_order_makers(state, target_id, addrs);
+            }
+        }
         NodeRpcRequest::ExecuteAgentQuotaSpend {
             owner, recipient, ..
         } => {
@@ -2354,9 +2067,26 @@ fn collect_cold_accounts_for_rpc(
         }
         NodeRpcRequest::PoolLiquidity { provider, .. }
         | NodeRpcRequest::PoolLiquidityWithCurve { provider, .. } => addrs.push(*provider),
-        NodeRpcRequest::BestPriceSwap { trader, .. }
-        | NodeRpcRequest::SwapStableSwap { trader, .. } => addrs.push(*trader),
-        NodeRpcRequest::SubmitPriceReport { reporter, .. } => addrs.push(*reporter),
+        NodeRpcRequest::BestPriceSwap {
+            trader, asset_id, ..
+        } => {
+            addrs.push(*trader);
+            collect_resting_order_makers(state, asset_id, addrs);
+        }
+        NodeRpcRequest::SwapStableSwap { trader, .. } => addrs.push(*trader),
+        NodeRpcRequest::GetPoolsAndPrices => {
+            collect_oracle_feed_reporters(state, None, addrs);
+        }
+        NodeRpcRequest::SubmitPriceReport {
+            reporter, feed_id, ..
+        } => {
+            addrs.push(*reporter);
+            let scope = state
+                .price_feeds
+                .contains_key(feed_id)
+                .then_some(feed_id.as_str());
+            collect_oracle_feed_reporters(state, scope, addrs);
+        }
         NodeRpcRequest::BurnWithReceipt { burner, .. } => addrs.push(*burner),
         NodeRpcRequest::PostSwapOffer { offer_bytes } => {
             if let Some(offer) = xcr_contracts::atomic_swap_offers::AtomicSwapOffer::from_bytes_in(
@@ -2509,61 +2239,46 @@ fn collect_cold_accounts_for_rpc(
                 {
                     addrs.push(recipient);
                 }
-                if let Some(inner_req) = NodeRpcRequest::decode(&tx.payload) {
-                    collect_cold_accounts_for_rpc(chain, state, &inner_req, depth + 1, addrs);
-                } else if tx.opcode == xcr_contracts::bundles::OP_ATOMIC_BUNDLE
-                    && let Some((bundle, sender_pubkey, _)) =
-                        xcr_state_transition::bundles::decode_atomic_bundle_payload(&tx.payload)
-                {
-                    addrs.push(sender_pubkey.to_address());
-                    addrs.push(bundle.sender);
-                    for op in bundle
-                        .ops
-                        .iter()
-                        .take(xcr_contracts::bundles::MAX_ATOMIC_BUNDLE_OPS)
+                if tx.opcode == xcr_contracts::consensus_tx::opcodes::OP_VERIFY_EXTENSION_BATCH {
+                    if let Some((sub, _)) =
+                        crate::extension_rollup::decode_extension_batch_payload(&tx.payload)
                     {
-                        if let Some(inner_req) = NodeRpcRequest::decode(&op.payload) {
-                            collect_cold_accounts_for_rpc(
-                                chain,
-                                state,
-                                &inner_req,
-                                depth + 1,
-                                addrs,
-                            );
+                        if let Some(ext) = state.extensions.get(&sub.extension_id) {
+                            addrs.push(ext.owner);
+                        }
+                        for w in &sub.withdrawals {
+                            addrs.push(w.0);
                         }
                     }
+                } else if tx.opcode == xcr_contracts::bundles::OP_ATOMIC_BUNDLE {
+                    if let Some((bundle, sender_pubkey, _)) =
+                        xcr_state_transition::bundles::decode_atomic_bundle_payload(&tx.payload)
+                    {
+                        addrs.push(sender_pubkey.to_address());
+                        addrs.push(bundle.sender);
+                        for op in bundle
+                            .ops
+                            .iter()
+                            .take(xcr_contracts::bundles::MAX_ATOMIC_BUNDLE_OPS)
+                        {
+                            if let Some(inner_req) = NodeRpcRequest::decode(&op.payload) {
+                                collect_cold_accounts_for_rpc(
+                                    chain,
+                                    state,
+                                    &inner_req,
+                                    depth + 1,
+                                    addrs,
+                                );
+                            }
+                        }
+                    }
+                } else if let Some(inner_req) = NodeRpcRequest::decode(&tx.payload) {
+                    collect_cold_accounts_for_rpc(chain, state, &inner_req, depth + 1, addrs);
                 }
             }
         }
         _ => {}
     }
-}
-
-/// Decodes a canonical 113-byte [`BatchAuctionOrder`] produced by
-/// [`xcr_state_transition::orders::encode_batch_auction_order`].
-#[must_use]
-pub fn decode_batch_auction_order(bytes: &[u8]) -> Option<BatchAuctionOrder> {
-    if bytes.len() != BATCH_AUCTION_ORDER_WIRE_BYTES {
-        return None;
-    }
-    let order_id = Hash32::from_bytes(bytes.get(0..32)?.try_into().ok()?);
-    let owner = Address::from_bytes(bytes.get(32..64)?.try_into().ok()?);
-    let is_bid = match *bytes.get(64)? {
-        0 => false,
-        1 => true,
-        _ => return None,
-    };
-    let limit_price_bits = u128::from_le_bytes(bytes.get(65..81)?.try_into().ok()?);
-    let units = u128::from_le_bytes(bytes.get(81..97)?.try_into().ok()?);
-    let fee_bits = u128::from_le_bytes(bytes.get(97..113)?.try_into().ok()?);
-    Some(BatchAuctionOrder {
-        order_id,
-        owner,
-        is_bid,
-        limit_price_bits,
-        units,
-        fee_bits,
-    })
 }
 
 /// Encodes a [`ArchiveInclusionProof`] canonically for

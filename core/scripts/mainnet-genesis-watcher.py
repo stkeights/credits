@@ -67,6 +67,7 @@ Operational configuration (environment variables in `xcr-core`; never mutates fr
 from __future__ import annotations
 
 import hashlib
+import http.client
 import ipaddress
 import os
 import re
@@ -174,8 +175,8 @@ def validate_https_url(url: str) -> str:
     return url.rstrip("/")
 
 
-def validate_resolved_global_ips(url: str) -> None:
-    """Resolves `url`'s host and rejects any private/loopback/link-local/unspecified/multicast/reserved IP."""
+def validate_resolved_global_ips(url: str) -> list[str]:
+    """Resolves `url`'s host, rejects any non-global IP, and returns validated unique global IP literals."""
     parsed = urllib.parse.urlsplit(url)
     host = (parsed.hostname or "").strip().rstrip(".")
     port = parsed.port or 443
@@ -188,10 +189,17 @@ def validate_resolved_global_ips(url: str) -> None:
         ) from exc
     if not infos:
         raise ValueError(f"DNS returned no addresses for {sanitize_log_text(host, 128)}")
+    validated: list[str] = []
     for info in infos:
         sockaddr = info[4]
         if sockaddr:
-            _require_global_ip(str(sockaddr[0]), host)
+            ip_str = str(sockaddr[0])
+            _require_global_ip(ip_str, host)
+            if ip_str not in validated:
+                validated.append(ip_str)
+    if not validated:
+        raise ValueError(f"DNS returned no usable addresses for {sanitize_log_text(host, 128)}")
+    return validated
 
 
 def validate_node_addr(addr: str) -> str:
@@ -231,57 +239,94 @@ def configured_esplora_bases() -> list[tuple[str, str]]:
     return bases
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Disallows all HTTP redirects so a compromised endpoint cannot pivot SSRF (`RB1-MED-03`)."""
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection pinned to a pre-validated global IP with TLS SNI + cert verification for `hostname` (`LO-08`)."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(
-            req.full_url,
-            code,
-            f"refusing HTTP redirect ({code})",
-            headers,
-            fp,
-        )
+    def __init__(
+        self,
+        hostname: str,
+        pinned_ip: str,
+        port: int = 443,
+        *,
+        timeout: float = HTTP_TIMEOUT_SECS,
+        context: ssl.SSLContext,
+    ) -> None:
+        super().__init__(hostname, port=port, timeout=timeout, context=context)
+        self._pinned_ip = pinned_ip
+        self._sni_hostname = hostname
+
+    def connect(self) -> None:
+        # Connect strictly to the already-validated literal IP so no second DNS lookup can
+        # rebind to a loopback/RFC1918/metadata address (DNS rebinding TOCTOU defense).
+        sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(
+                sock, server_hostname=self._sni_hostname
+            )
+        except Exception:
+            sock.close()
+            raise
 
 
-def _build_https_opener() -> urllib.request.OpenerDirector:
+def _build_tls_context() -> ssl.SSLContext:
     ctx = ssl.create_default_context()
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    return urllib.request.build_opener(
-        urllib.request.HTTPSHandler(context=ctx),
-        _NoRedirectHandler(),
-    )
+    return ctx
 
 
-_HTTPS_OPENER = _build_https_opener()
+_TLS_CONTEXT = _build_tls_context()
 
 
 def fetch_text(url: str) -> str:
     validate_https_url(url)
-    validate_resolved_global_ips(url)
-    req = urllib.request.Request(
-        url, headers={"User-Agent": "Credits-Genesis-Watcher/1.0"}
-    )
-    try:
-        with _HTTPS_OPENER.open(req, timeout=HTTP_TIMEOUT_SECS) as resp:
-            status = getattr(resp, "status", None)
-            if status is not None and status != 200:
-                raise ValueError(f"unexpected HTTP status {status} from {url}")
-            final_url = resp.geturl()
-            if final_url:
-                validate_https_url(final_url)
+    pinned_ips = validate_resolved_global_ips(url)
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").strip().rstrip(".")
+    port = parsed.port or 443
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    host_header = f"[{host}]" if ":" in host else host
+    if port != 443:
+        host_header = f"{host_header}:{port}"
+    headers = {
+        "Host": host_header,
+        "User-Agent": "Credits-Genesis-Watcher/1.0",
+        "Connection": "close",
+    }
+
+    last_transport_err: Exception | None = None
+    for pinned_ip in pinned_ips:
+        conn = _PinnedHTTPSConnection(
+            host,
+            pinned_ip,
+            port=port,
+            timeout=HTTP_TIMEOUT_SECS,
+            context=_TLS_CONTEXT,
+        )
+        try:
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+            if 300 <= resp.status < 400:
+                raise ValueError(f"refusing HTTP redirect ({resp.status})")
+            if resp.status != 200:
+                reason = sanitize_log_text(str(resp.reason or ""), MAX_LOG_ERROR_CHARS)
+                raise ValueError(f"HTTP {resp.status} error: {reason}")
             data = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
             if len(data) > MAX_HTTP_RESPONSE_BYTES:
                 raise ValueError(
                     f"response from {url} exceeded {MAX_HTTP_RESPONSE_BYTES} bytes"
                 )
             return data.decode("utf-8").strip()
-    except urllib.error.HTTPError as exc:
-        snippet = sanitize_log_text(str(exc.reason or ""), MAX_LOG_ERROR_CHARS)
-        raise ValueError(f"HTTP {exc.code} error: {snippet}") from None
-    except urllib.error.URLError as exc:
-        snippet = sanitize_log_text(str(exc.reason or exc), MAX_LOG_ERROR_CHARS)
-        raise ValueError(f"HTTP transport error: {snippet}") from None
+        except ValueError:
+            raise
+        except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
+            last_transport_err = exc
+        finally:
+            conn.close()
+
+    snippet = sanitize_log_text(str(last_transport_err or "connect failed"), MAX_LOG_ERROR_CHARS)
+    raise ValueError(f"HTTP transport error: {snippet}") from None
 
 
 def dsha256(data: bytes) -> bytes:

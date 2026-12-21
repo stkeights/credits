@@ -1,4 +1,38 @@
 // ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
+// ============================================================================================== //
 // Edge-case locks for PersistentLedger atomic / dry-run staging (NODE-01).
 // ============================================================================================== //
 
@@ -179,10 +213,11 @@ fn c08_compact_checkpoint_preserves_pq_pool_recent_roots_fifo_order() {
     let mut compacted = PersistentLedger::open(&wal_compacted).unwrap();
 
     let cap = xcr_state::ledger_apply::MAX_RECENT_PQ_POOL_ROOTS;
-    // Insert `cap` rolling roots in strictly DESCENDING byte order (1 root per `UpsertPqPool`
-    // record) so FIFO oldest (`roots[0]`, largest bytes) != lexicographical min (`roots[cap-1]`).
+    // Insert `cap` rolling epoch-seal anchors in strictly DESCENDING byte order (1 `UpsertPqPool`
+    // + 1 `RecordEpochSettlement` per epoch under `S3-08`) so FIFO oldest (`roots[0]`, largest
+    // bytes) != lexicographical min (`roots[cap-1]`).
     let mut roots = Vec::with_capacity(cap);
-    let mut batch = Vec::with_capacity(cap);
+    let mut batch = Vec::with_capacity(cap * 2);
     for i in 0..cap {
         let rev = (cap - 1 - i) as u32;
         let mut bytes = [0u8; 32];
@@ -207,6 +242,13 @@ fn c08_compact_checkpoint_preserves_pq_pool_recent_roots_fifo_order() {
             account_updates: Vec::new(),
             fee_burned: Amount::ZERO,
         });
+        batch.push(WalRecord::RecordEpochSettlement {
+            epoch: xcr_primitives::EpochId((i + 1) as u64),
+            minted_emission: Amount::ZERO,
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        });
     }
     uncompacted.append_batch(batch.clone()).unwrap();
     compacted.append_batch(batch).unwrap();
@@ -229,21 +271,31 @@ fn c08_compact_checkpoint_preserves_pq_pool_recent_roots_fifo_order() {
         uncompacted.state_merkle_root()
     );
 
-    // Append the (cap + 1)-th rolling root to BOTH peers: must evict `roots[0]` (the oldest
-    // inserted root, which has the LARGEST byte representation, NOT the lexicographical minimum!).
+    // Append and settle the (cap + 1)-th epoch anchor on BOTH peers: must evict `roots[0]` (the
+    // oldest inserted root, which has the LARGEST byte representation, NOT the lexicographical
+    // minimum!).
     let next_root = Hash32::from_bytes([0xFE; 32]);
-    let push_one = WalRecord::UpsertPqPool {
-        tx_id: Hash32::from_bytes([0x22; 32]),
-        nullifiers: Vec::new(),
-        notes: Vec::new(),
-        roots: vec![next_root],
-        frontier: vec![0x66; 16],
-        new_pool_balance: Amount::ZERO,
-        account_updates: Vec::new(),
-        fee_burned: Amount::ZERO,
-    };
-    uncompacted.append(push_one.clone()).unwrap();
-    compacted.append(push_one).unwrap();
+    let push_and_settle = vec![
+        WalRecord::UpsertPqPool {
+            tx_id: Hash32::from_bytes([0x22; 32]),
+            nullifiers: Vec::new(),
+            notes: Vec::new(),
+            roots: vec![next_root],
+            frontier: vec![0x66; 16],
+            new_pool_balance: Amount::ZERO,
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        },
+        WalRecord::RecordEpochSettlement {
+            epoch: xcr_primitives::EpochId((cap + 1) as u64),
+            minted_emission: Amount::ZERO,
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        },
+    ];
+    uncompacted.append_batch(push_and_settle.clone()).unwrap();
+    compacted.append_batch(push_and_settle).unwrap();
 
     assert!(!compacted.pq_pool_roots.contains(&roots[0]));
     assert!(compacted.pq_pool_roots.contains(&roots[cap - 1]));

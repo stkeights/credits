@@ -774,7 +774,7 @@ impl NodeState {
             return;
         }
 
-        let bundles = self.known_receiver_bundles();
+        let bundles = self.receiver_bundles_for_committee_missing(&committee);
         let chain = self.config.chain;
         let epoch_seed = self.consensus.active_epoch_seed;
         self.consensus
@@ -1029,7 +1029,7 @@ impl NodeState {
         else {
             return Ok(Flow::Continue);
         };
-        let bundles = self.known_receiver_bundles();
+        let bundles = self.receiver_bundles_for_committee_missing(&committee);
         let (admitted, committed, certified) = self.consensus.bft_dag.ingest_vertex_and_linearize(
             self.config.chain,
             &committee,

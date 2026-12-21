@@ -121,14 +121,6 @@ impl MobileLightClient {
             .map(Self::from)
     }
 
-    /// Compatibility alias for [`Self::from_pinned_genesis_for_chain`].
-    pub fn from_genesis_with_committee_root(
-        chain: &ChainDomain,
-        genesis_committee_root: Hash32,
-    ) -> Result<Self, LightClientError> {
-        Self::from_pinned_genesis_for_chain(chain, genesis_committee_root)
-    }
-
     /// Network-enforced constructor:
     /// - On [`NetworkProfile::Mainnet`] and [`NetworkProfile::TestnetBeta`], strictly requires
     ///   `Some(non_zero_root)` and returns [`LightClientError::UnpinnedGenesisDisallowed`] when
@@ -663,7 +655,7 @@ mod tests {
             Err(LightClientError::BrokenCommitteeContinuity { .. })
         ));
         assert!(matches!(
-            MobileLightClient::from_genesis_with_committee_root(&crate::TEST_CHAIN, Hash32::ZERO),
+            MobileLightClient::from_pinned_genesis_for_chain(&crate::TEST_CHAIN, Hash32::ZERO),
             Err(LightClientError::BrokenCommitteeContinuity { .. })
         ));
         assert!(matches!(
@@ -791,15 +783,19 @@ mod tests {
             remainder_degree: 16,
         };
 
-        // 3 honest RPO-XMSS validators at Year 0 (Epoch 0).
+        // 3 honest RPO-XMSS validators at Year 0 (Epoch 0), total weight = 300.
+        // Strict BFT > 2/3 supermajority (`EX-01`) requires `bft_supermajority_quorum(300) = 201`,
+        // met by voters 0 + 1 (`101 + 100 = 201`).
         let mut honest_kps_0: Vec<RpoXmssKeypair> = (0..3u8)
             .map(|i| RpoXmssKeypair::from_seed([0x61 + i; 32]))
             .collect();
+        let weights = [101u128, 100, 99];
         let committee_0: Vec<CommitteeMember> = honest_kps_0
             .iter()
-            .map(|kp| CommitteeMember {
+            .zip(weights)
+            .map(|(kp, weight)| CommitteeMember {
                 public_key: kp.public_key(),
-                weight: 100,
+                weight,
             })
             .collect();
         let comm_root_0 = Hash32(compute_committee_root(&committee_0));
@@ -810,9 +806,10 @@ mod tests {
             .collect();
         let committee_100: Vec<CommitteeMember> = honest_kps_100
             .iter()
-            .map(|kp| CommitteeMember {
+            .zip(weights)
+            .map(|(kp, weight)| CommitteeMember {
                 public_key: kp.public_key(),
-                weight: 100,
+                weight,
             })
             .collect();
         let comm_root_100 = Hash32(compute_committee_root(&committee_100));
@@ -847,8 +844,9 @@ mod tests {
             comm_root_0,
             comm_root_100,
             seal_100,
-            200,
-            200,
+            300,
+            201,
+            201,
             2,
         );
         let votes_1: Vec<EpochCommitteeVote> = (0..2)
@@ -867,8 +865,9 @@ mod tests {
             comm_root_100,
             comm_root_1000,
             seal_1000,
-            200,
-            200,
+            300,
+            201,
+            201,
             2,
         );
         let votes_2: Vec<EpochCommitteeVote> = (0..2)
@@ -882,7 +881,7 @@ mod tests {
         let mut attacker_kp = RpoXmssKeypair::from_seed([0xE0; 32]);
         let attacker_comm = vec![CommitteeMember {
             public_key: attacker_kp.public_key(),
-            weight: 200,
+            weight: 201,
         }];
         let attacker_comm_root = Hash32(compute_committee_root(&attacker_comm));
         let forged_state = Hash32::from_bytes([0xEE; 32]);
@@ -894,8 +893,9 @@ mod tests {
             attacker_comm_root,
             comm_root_100,
             seal_100,
-            200,
-            200,
+            201,
+            201,
+            201,
             1,
         );
         let attacker_votes = vec![EpochCommitteeVote {
@@ -913,7 +913,7 @@ mod tests {
                     state_root_100,
                     comm_root_100,
                     seal_100,
-                    200,
+                    201,
                     &committee_0,
                     &votes_1,
                     &inner_params,
@@ -930,7 +930,7 @@ mod tests {
                     state_root_1000,
                     comm_root_1000,
                     seal_1000,
-                    200,
+                    201,
                     &committee_100,
                     &votes_2,
                     &inner_params,
@@ -947,7 +947,7 @@ mod tests {
                     forged_state,
                     comm_root_100,
                     seal_100,
-                    200,
+                    201,
                     &attacker_comm,
                     &attacker_votes,
                     &inner_params,

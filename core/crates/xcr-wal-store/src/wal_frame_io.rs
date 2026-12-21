@@ -125,18 +125,23 @@ fn map_wal_stream_error(path: &Path, err: WalStreamError<Infallible>) -> io::Err
 
 /// Streams and cryptographically verifies an `XCRWAL02` file from byte 0 to EOF in fixed
 /// `64 KiB` chunks through [`xcr_state::WalFrameStreamVerifier`] (`O(1)` memory, zero full-file
-/// RAM load).
+/// RAM load), returning both the verified [`WalStreamSummary`] and the exact SHA-256 digest of
+/// every verified byte on disk (`S3-03`).
 ///
 /// Refuses symbolic links / non-regular files, invalid headers, torn trailing frames, sequence
 /// gaps, retired or unknown tags, undecodable payloads, and mid-file MAC/length corruption.
-pub fn verify_wal_file_streaming(path: &Path) -> io::Result<WalStreamSummary> {
+pub fn verify_wal_file_streaming_with_digest(
+    path: &Path,
+) -> io::Result<(WalStreamSummary, [u8; 32])> {
     let mut file = open_wal_read_nofollow(path)?;
     let mut verifier = WalFrameStreamVerifier::new();
+    let mut hasher = xcr_crypto::Sha256::new();
     let mut chunk = vec![0u8; WAL_STREAM_VERIFY_CHUNK_BYTES];
     loop {
         match file.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
+                hasher.update(&chunk[..n]);
                 verifier
                     .feed::<Infallible>(&chunk[..n], |_offset, _seq, _tag, _rec| Ok(()))
                     .map_err(|err| map_wal_stream_error(path, err))?;
@@ -145,9 +150,20 @@ pub fn verify_wal_file_streaming(path: &Path) -> io::Result<WalStreamSummary> {
             Err(e) => return Err(e),
         }
     }
-    verifier
+    let summary = verifier
         .finish::<Infallible>()
-        .map_err(|err| map_wal_stream_error(path, err))
+        .map_err(|err| map_wal_stream_error(path, err))?;
+    Ok((summary, hasher.finalize()))
+}
+
+/// Streams and cryptographically verifies an `XCRWAL02` file from byte 0 to EOF in fixed
+/// `64 KiB` chunks through [`xcr_state::WalFrameStreamVerifier`] (`O(1)` memory, zero full-file
+/// RAM load).
+///
+/// Refuses symbolic links / non-regular files, invalid headers, torn trailing frames, sequence
+/// gaps, retired or unknown tags, undecodable payloads, and mid-file MAC/length corruption.
+pub fn verify_wal_file_streaming(path: &Path) -> io::Result<WalStreamSummary> {
+    verify_wal_file_streaming_with_digest(path).map(|(summary, _)| summary)
 }
 
 pub(crate) fn read_exact_or_torn(reader: &mut impl Read, mut dst: &mut [u8]) -> io::Result<bool> {

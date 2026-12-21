@@ -66,10 +66,10 @@ use xcr_cli::cash_links::{
 use xcr_cli::community::{
     CommunityBook, HeldPaymentView, HeldStatus, held_payment_status, parse_id,
 };
-use xcr_cli::{WalletFile, cli_sidecar_path};
-use xcr_sdk::ZeroizingSeed;
+use xcr_cli::{WalletFile, cli_sidecar_path_for_role};
 
 use crate::passphrase_input::{PassphraseInput, ZeroizingBytes, ZeroizingString};
+use crate::session::UnlockedWalletHandle;
 use crate::{clean_term, clean_term_multiline};
 use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
@@ -229,15 +229,29 @@ impl Opts {
                     .map_err(|e| e.to_string())?;
                 o.pin = Some(resolved);
             } else if !raw_pin.is_empty() {
-                eprintln!(
-                    "warning: passing --pin directly on the command line exposes secrets in process listings; prefer `--pin -` (stdin), `--pin @<owner-only-file>`, or `--pin-file <owner-only-file>`."
-                );
+                return Err(String::from(
+                    "refusing raw inline secret on --pin: command-line arguments are visible in process listings. Pass `--pin -` (stdin), `--pin @<owner-only-file>`, or `--pin-file <owner-only-file>` instead.",
+                ));
             }
         }
-        if o.link.as_str() == "-" || o.link.as_str().starts_with('@') {
-            o.link = input
-                .resolve_secret_arg("--link", o.link.as_str())
-                .map_err(|e| e.to_string())?;
+        if !o.link.is_empty() {
+            let raw_link = o.link.as_str().trim();
+            if raw_link == "-" || raw_link.starts_with('@') {
+                o.link = input
+                    .resolve_secret_arg("--link", raw_link)
+                    .map_err(|e| e.to_string())?;
+            } else if Path::new(raw_link).is_file() {
+                let raw = xcr_secrets::read_owner_only_file(Path::new(raw_link))
+                    .map_err(|e| format!("{raw_link}: {e}"))?;
+                let text = ZeroizingBytes::from_vec(raw)
+                    .into_zeroizing_string()
+                    .map_err(|e| format!("{raw_link}: {e}"))?;
+                o.link = text.trimmed_owned();
+            } else {
+                return Err(String::from(
+                    "refusing raw inline bearer secret on --link: command-line arguments are visible in process listings. Pass `--link -` (stdin), `--link @<owner-only-file>`, or `--link <existing-owner-only-file>` instead.",
+                ));
+            }
         }
         Ok(o)
     }
@@ -251,36 +265,30 @@ impl Opts {
         )
     }
 
-    fn seed(&self) -> Result<ZeroizingSeed, String> {
+    fn unlock(&self) -> Result<UnlockedWalletHandle, String> {
         let wallet = self
             .wallet_file
             .as_ref()
             .ok_or_else(|| "no wallet".to_owned())?;
-        let unlocked = crate::session::unlock_checked_wallet(wallet)?;
-        Ok(ZeroizingSeed::new(*unlocked.network_seed()))
+        crate::session::unlock_checked_wallet(wallet)
     }
 
-    fn book_path(&self) -> PathBuf {
-        cli_sidecar_path(&self.wallet, CASH_LINK_BOOK_EXT)
+    /// Role-isolated `<wallet>.cashlinks` path (`HI-30`): routes `SlotRole::Decoy` into scratch
+    /// storage so duress sessions never touch or corrupt primary cash links.
+    fn book_path_for_role(&self, seed: &[u8; 32], role: xcr_sdk::SlotRole) -> PathBuf {
+        cli_sidecar_path_for_role(&self.wallet, seed, role, CASH_LINK_BOOK_EXT)
     }
 
-    /// The link given with `--link`, inline or as the contents of the owner-only file it names.
+    /// The bearer cash link resolved from `-` (stdin), `@<owner-only-file>`, or an existing
+    /// owner-only file path (`RB2-M1`, `MD-19`).
     fn link(&self) -> Result<xcr_sdk::CashLink, String> {
         let v = self.link.trim();
         if v.is_empty() {
-            return Err("--link LINK (https://…/claim#k=… or xcrcash1_…) is required".into());
+            return Err(
+                "--link - | @<owner-only-file> | <existing-owner-only-file> is required".into(),
+            );
         }
-        let p = Path::new(v);
-        if p.is_file() {
-            let raw = xcr_secrets::read_owner_only_file(p)
-                .map_err(|e| format!("couldn't read {}: {e}", p.display()))?;
-            let text = ZeroizingBytes::from_vec(raw)
-                .into_zeroizing_string()
-                .map_err(|e| format!("couldn't read {}: {e}", p.display()))?;
-            read_cash_link(text.as_str()).map_err(|e| e.to_string())
-        } else {
-            read_cash_link(v).map_err(|e| e.to_string())
-        }
+        read_cash_link(v).map_err(|e| e.to_string())
     }
 }
 
@@ -319,13 +327,14 @@ fn create(o: &Opts) -> Result<(), String> {
     let gift = o
         .amount
         .ok_or("--amount X (what the person who claims the link receives) is required")?;
-    let seed = o.seed()?;
+    let unlocked = o.unlock()?;
+    let seed = unlocked.network_seed();
     let expiry_unix = now()
         .checked_add(o.expires_in)
         .ok_or("--expires-in is too long")?;
     let node = o.resolved_node();
     let made = cash_link_create_with_seed(
-        seed.as_bytes(),
+        seed,
         gift,
         CashLinkTerms {
             pin: o.pin.as_deref(),
@@ -336,7 +345,11 @@ fn create(o: &Opts) -> Result<(), String> {
         node,
     )
     .map_err(|e| e.to_string())?;
-    CommunityBook::remember_held(&o.book_path(), seed.as_bytes(), &made.record);
+    CommunityBook::remember_held(
+        &o.book_path_for_role(seed, unlocked.role()),
+        seed,
+        &made.record,
+    );
     println!("Link        : {}", made.url);
     println!("As text     : {}", made.text);
     println!("They receive: {}", made.gift.format_display());
@@ -413,10 +426,14 @@ fn show(o: &Opts) -> Result<(), String> {
 
 fn claim(o: &Opts) -> Result<(), String> {
     let link = o.link()?;
-    let seed = o.seed()?;
-    let got =
-        cash_link_claim_with_seed(seed.as_bytes(), &link, o.pin.as_deref(), o.resolved_node())
-            .map_err(|e| e.to_string())?;
+    let unlocked = o.unlock()?;
+    let got = cash_link_claim_with_seed(
+        unlocked.network_seed(),
+        &link,
+        o.pin.as_deref(),
+        o.resolved_node(),
+    )
+    .map_err(|e| e.to_string())?;
     println!("Received    : {}", got.amount.format_display());
     println!("Into        : {}", got.destination.short_hex());
     println!("Sweep ID    : {}", got.sweep_id);
@@ -424,10 +441,11 @@ fn claim(o: &Opts) -> Result<(), String> {
 }
 
 /// The cash links this wallet made, newest first, with where each stands.
-fn views(o: &Opts, seed: &[u8; 32]) -> Vec<HeldPaymentView> {
-    let (me, _, _) = xcr_cli::resolve_active_account_for_seed(seed);
+fn views(o: &Opts, unlocked: &UnlockedWalletHandle) -> Vec<HeldPaymentView> {
+    let seed = unlocked.network_seed();
+    let me = unlocked.account_address(&o.wallet);
     let node = o.resolved_node();
-    let mut views: Vec<_> = CommunityBook::load(&o.book_path(), seed)
+    let mut views: Vec<_> = CommunityBook::load(&o.book_path_for_role(seed, unlocked.role()), seed)
         .held
         .into_iter()
         .map(|record| HeldPaymentView {
@@ -440,8 +458,8 @@ fn views(o: &Opts, seed: &[u8; 32]) -> Vec<HeldPaymentView> {
 }
 
 fn list(o: &Opts) -> Result<(), String> {
-    let seed = o.seed()?;
-    let views = views(o, seed.as_bytes());
+    let unlocked = o.unlock()?;
+    let views = views(o, &unlocked);
     if views.is_empty() {
         println!("This wallet has made no cash links.");
     }
@@ -464,16 +482,17 @@ fn list(o: &Opts) -> Result<(), String> {
 }
 
 fn take_back(o: &Opts) -> Result<(), String> {
-    let seed = o.seed()?;
+    let unlocked = o.unlock()?;
+    let seed = unlocked.network_seed();
     let node = o.resolved_node();
     if !o.claim_id.trim().is_empty() {
         let id = parse_id(&o.claim_id, "--claim-id").map_err(|e| e.to_string())?;
-        let amount = cash_link_take_back_with_seed(seed.as_bytes(), &id, node)?;
+        let amount = cash_link_take_back_with_seed(seed, &id, node)?;
         println!("Taken back  : {}", amount.format_display());
         return Ok(());
     }
     // No id: every link of this wallet's that expired unclaimed.
-    let due: Vec<_> = views(o, seed.as_bytes())
+    let due: Vec<_> = views(o, &unlocked)
         .into_iter()
         .filter(|v| cash_link_needs_take_back(v, now()))
         .collect();
@@ -485,7 +504,7 @@ fn take_back(o: &Opts) -> Result<(), String> {
     }
     let mut failed = 0;
     for v in &due {
-        match cash_link_take_back_with_seed(seed.as_bytes(), &v.record.claim_id, node) {
+        match cash_link_take_back_with_seed(seed, &v.record.claim_id, node) {
             Ok(amount) => println!(
                 "Taken back  : {}  ({})",
                 amount.format_display(),
@@ -535,12 +554,68 @@ mod tests {
 
     #[test]
     fn options_and_defaults() {
-        let o = Opts::parse(&args(&["--amount", "2.5", "--pin", "4821"])).unwrap();
+        // MD-19: Raw inline `--pin <literal>` on argv MUST fail closed!
+        let err = Opts::parse(&args(&["--amount", "2.5", "--pin", "4821"])).unwrap_err();
+        assert!(err.contains("--pin"), "unexpected error: {err}");
+
+        // RB2-M1 / MD-19: Raw inline bearer-secret `--link <literal>` on argv MUST fail closed!
+        for raw_link in [
+            "xcrcash1_deadbeef",
+            "https://xcr-credits.com/claim#k=secret_token",
+            "@",
+        ] {
+            let err = Opts::parse(&args(&["--link", raw_link])).unwrap_err();
+            assert!(
+                err.contains("--link"),
+                "expected --link rejection for {raw_link}, got: {err}"
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_cashlink_pin_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        xcr_secrets::create_owner_only_dir(&dir).unwrap();
+        let pin_path = dir.join("cashlink.pin");
+        xcr_secrets::write_owner_only_file(&pin_path, b"4821\n").unwrap();
+        let at_pin = format!("@{}", pin_path.display());
+
+        // RB2-M1: `--link @<owner-only-file>` and `--link <existing-owner-only-file>` both succeed!
+        let link_path = dir.join("cashlink.txt");
+        xcr_secrets::write_owner_only_file(&link_path, b"xcrcash1_from_owner_only_file\n").unwrap();
+        let at_link = format!("@{}", link_path.display());
+        let o_at_link = Opts::parse(&args(&["--link", &at_link])).unwrap();
+        assert_eq!(o_at_link.link.as_str(), "xcrcash1_from_owner_only_file");
+        let o_file_link = Opts::parse(&args(&["--link", link_path.to_str().unwrap()])).unwrap();
+        assert_eq!(o_file_link.link.as_str(), "xcrcash1_from_owner_only_file");
+
+        let o = Opts::parse(&args(&["--amount", "2.5", "--pin", &at_pin])).unwrap();
         assert_eq!(o.amount, parse_decimal_xcr("2.5"));
         assert_eq!(o.pin.as_deref(), Some("4821"));
         assert_eq!(o.expires_in, 7 * 86_400);
         assert_eq!(o.host, "xcr-credits.com");
         assert_eq!(o.rounds, CASH_LINK_DEFAULT_KDF_ROUNDS);
+
+        let o_pf = Opts::parse(&args(&[
+            "--amount",
+            "2.5",
+            "--pin-file",
+            pin_path.to_str().unwrap(),
+        ]))
+        .unwrap();
+        assert_eq!(o_pf.pin.as_deref(), Some("4821"));
+
+        // HI-30: Decoy `.cashlinks` book path MUST be isolated from primary.
+        let primary_book = o.book_path_for_role(&[0x41u8; 32], xcr_sdk::SlotRole::Guarded);
+        let decoy_book = o.book_path_for_role(&[0x42u8; 32], xcr_sdk::SlotRole::Decoy);
+        assert_ne!(primary_book, decoy_book);
+        if let Some(p) = decoy_book.parent() {
+            let _ = std::fs::remove_dir_all(p);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
         let o = Opts::parse(&args(&[
             "--devnet",
             "--node",

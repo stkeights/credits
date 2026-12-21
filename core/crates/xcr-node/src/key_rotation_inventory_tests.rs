@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 /// The stateless forms that hash a key and compare it with an account (each has a ledger-aware
 /// `_in` twin in `xcr-contracts`). Wallets keep using these; a node must not.
 const STATELESS_CALLS: &[&str] = &[
-    "verify_pocket_sig(",
+    "verify_address_sig(",
     "verify_lane_sig(",
     "verify_bundle_sig(",
     "verify_gift_or_burn_sig(",
@@ -63,8 +63,8 @@ const STATELESS_CALLS: &[&str] = &[
     "verify_trade_key_bind(",
     "check_metered_cash(",
     "check_metered_cancel(",
-    "DigitalCheck::from_bytes(",
-    "MeteredCheck::from_bytes(",
+    "DigitalCheque::from_bytes(",
+    "MeteredCheque::from_bytes(",
     "LimitedKeyGrant::from_bytes(",
     "AtomicSwapOffer::from_bytes(",
     ".verify_grant(",
@@ -156,13 +156,43 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "xcr-node/src/mesh_node/identity.rs",
-        "let addr = pk.to_address();",
-        "looks up the canonical genesis account for a configured reward key so mining rewards credit the rotated account instead of an orphan",
-    ),
-    (
-        "xcr-node/src/mesh_node/identity.rs",
         ".find(|h| h.owner == genesis_addr && h.owner_pubkey.to_address() == genesis_addr)",
         "recovers a handle's canonical genesis reward pubkey whose to_address matches the genesis account address, never authorizing spends",
+    ),
+    (
+        "xcr-state/src/key_records.rs",
+        "let old_active_addr = old_rec.active_pubkey.to_address();",
+        "maintains the canonical active_pubkey_to_account reverse index inside xcr-state",
+    ),
+    (
+        "xcr-state/src/key_records.rs",
+        ".entry(new_rec.active_pubkey.to_address())",
+        "maintains the canonical active_pubkey_to_account reverse index inside xcr-state",
+    ),
+    (
+        "xcr-state/src/key_records.rs",
+        ".entry(rec.active_pubkey.to_address())",
+        "rebuilds the canonical active_pubkey_to_account reverse index inside xcr-state",
+    ),
+    (
+        "xcr-state/src/key_records.rs",
+        "let derived = pk.to_address();",
+        "keys the canonical active_pubkey_to_account reverse index inside xcr-state",
+    ),
+    (
+        "xcr-state/src/key_records.rs",
+        "if rec.active_pubkey.to_address() == derived {",
+        "fallback scan for canonical_account_for_pubkey inside xcr-state",
+    ),
+    (
+        "xcr-state/src/key_records.rs",
+        ".any(|(other, rec)| other != account && rec.active_pubkey.to_address() == derived)",
+        "collision check for is_active_pubkey_claimed_by_other inside xcr-state",
+    ),
+    (
+        "xcr-state/src/key_records.rs",
+        ".find(|(_, rec)| rec.active_pubkey.to_address() == *addr)",
+        "fallback lookup for canonical_genesis_pubkey_for_account inside xcr-state",
     ),
     (
         "xcr-node/src/mesh_node/identity.rs",
@@ -446,9 +476,9 @@ fn the_inventory_scan_catches_a_hashed_key_comparison() {
     let htlc = "xcr-state-transition/src/htlc.rs";
     let hashed = "    if sender_pubkey.to_address() != *sender {";
     assert_eq!(problems_on(htlc, hashed, true, &mut used).len(), 1);
-    let stateless = "    if !verify_pocket_sig(&d.public_key, &d.from, &id, &d.signature) {";
+    let stateless = "    if !verify_address_sig(&d.public_key, &d.from, &id, &d.signature) {";
     assert_eq!(problems_on(htlc, stateless, true, &mut used).len(), 1);
-    let twin = "    if !verify_pocket_sig_in(state, &d.public_key, &d.from, &id, &d.signature) {";
+    let twin = "    if !verify_address_sig_in(state, &d.public_key, &d.from, &id, &d.signature) {";
     assert!(problems_on(htlc, twin, true, &mut used).is_empty());
     let raw = "        .is_some_and(|s| sender_pubkey.verify(expected_id.as_bytes(), &s));";
     assert_eq!(problems_on(htlc, raw, false, &mut used).len(), 1);

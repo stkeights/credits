@@ -284,8 +284,10 @@ struct CliOpts {
     active_era: Option<u32>,
     /// `--request-file`: serialized revival/emergency-exit request bundle path (`[S5-E1]`).
     request_file: Option<PathBuf>,
-    /// `--max-matches`: maximum OMR digest matches for `pool-omr-hint` (`[S5-E2]`).
+    /// `--max-matches`: maximum OMR digest matches for `pool-omr-hint` / `omr-register-chunked` (`[S5-E2]`, `CR-12`).
     omr_max_matches: u16,
+    /// `--profile`: production OMR parameter profile (`production` | `production-low-fp`) for `omr-register-chunked` / `omr-fetch-chunked` (`CR-12`).
+    omr_profile: Option<String>,
     /// `--locktime`: explicit Year-2106-safe `u64` CLTV locktime for `btc-htlc-script` (`[S5-M2]`).
     locktime_unix: Option<u64>,
     /// `--allow-unchecked`: explicitly opt into signing unchecked `xcrunsigned1_` bundles (`17 H-07`).
@@ -792,6 +794,7 @@ fn run_cli_main() {
     let mut active_era: Option<u32> = None;
     let mut request_file: Option<PathBuf> = None;
     let mut omr_max_matches: u16 = 64;
+    let mut omr_profile: Option<String> = None;
     let mut locktime_unix: Option<u64> = None;
     let mut allow_unchecked = false;
     let mut cross_target_attested = false;
@@ -1493,6 +1496,10 @@ fn run_cli_main() {
                 omr_max_matches = parse_flag("--max-matches", &args[i + 1]);
                 i += 2;
             }
+            "--profile" if i + 1 < args.len() => {
+                omr_profile = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--locktime" if i + 1 < args.len() => {
                 locktime_unix = Some(parse_flag("--locktime", &args[i + 1]));
                 i += 2;
@@ -1646,15 +1653,24 @@ fn run_cli_main() {
             .unwrap_or_else(|e| fail(&format!("{e}")))
     };
 
-    // Resolve sensitive secrets via `-` (stdin) or `@<path>` (owner-only file), emitting a stderr
-    // warning whenever a raw secret is passed directly on `argv` (`H5`).
+    // `MD-19`: Resolve sensitive secrets strictly via `-` (stdin) or `@<owner-only-file>`,
+    // FAILING CLOSED whenever a raw inline secret literal is passed directly on `argv`!
     let resolve_secret = |flag: &str,
                           slot: &mut ZeroizingString,
-                          warn_raw_argv: bool,
+                          forbid_raw_argv: bool,
                           resolve_at_file: bool,
                           allow_estate_at_passthrough: bool| {
         if slot.is_empty() {
             return;
+        }
+        if forbid_raw_argv
+            && let Err(msg) = validate_secret_argv_spec(
+                flag,
+                slot.as_str(),
+                flag == "--shares-list" || allow_estate_at_passthrough,
+            )
+        {
+            fail(&msg);
         }
         let raw = slot.as_str();
         if raw == "-" {
@@ -1673,15 +1689,20 @@ fn run_cli_main() {
             *slot = passphrases
                 .resolve_secret_arg(flag, raw)
                 .unwrap_or_else(|e| fail(&format!("{e}")));
-        } else if warn_raw_argv {
-            eprintln!(
-                "warning: passing {flag} directly on the command line exposes secrets in process listings; prefer `{flag} -` (stdin) or `{flag} @<owner-only-file>`."
-            );
         }
     };
     let is_estate_cmd = cmd.starts_with("estate-seal-");
     resolve_secret("--viewing-key", &mut viewing_key, true, true, false);
-    resolve_secret("--voucher", &mut voucher_uri, true, true, false);
+    // `RB2-M1` / `MD-19`: Only `voucher-claim` carries a bearer cash secret on `--voucher`;
+    // `sponsor-register-account`, `sponsor-register-handle`, and `channel-close` / `paychan-close`
+    // pass public signed vouchers and continue accepting inline values as well as `-` / `@file`.
+    resolve_secret(
+        "--voucher",
+        &mut voucher_uri,
+        voucher_flag_forbids_raw_argv(cmd),
+        true,
+        false,
+    );
     resolve_secret("--shares-list", &mut shares_list, true, true, is_estate_cmd);
     resolve_secret(
         "--signatures",
@@ -1877,6 +1898,7 @@ fn run_cli_main() {
         active_era,
         request_file,
         omr_max_matches,
+        omr_profile,
         locktime_unix,
         allow_unchecked,
         cross_target_attested,
@@ -1930,6 +1952,8 @@ fn run_cli_main() {
                 | "light-sync"
                 | "reannounce-stealth"
                 | "pool-omr-digest"
+                | "omr-fetch-chunked"
+                | "pool-omr-digest-chunked"
                 | "escape-policy-plan"
                 | "bench"
                 | "attack-audit"
@@ -2013,6 +2037,8 @@ fn run_cli_main() {
         "emergency-exit-pool" | "pool-emergency-exit" => cmd_emergency_exit_pool(&opts),
         "pool-omr-hint" => cmd_pool_omr_hint(&opts),
         "pool-omr-digest" => cmd_pool_omr_digest(&opts),
+        "omr-register-chunked" | "pool-omr-hint-chunked" => cmd_omr_register_chunked(&opts),
+        "omr-fetch-chunked" | "pool-omr-digest-chunked" => cmd_omr_fetch_chunked(&opts),
         "balance" => cmd_balance(&opts),
         "pay" => cmd_pay(&opts),
         "http402-pay" => cmd_http402_pay(&opts),
@@ -2322,8 +2348,52 @@ fn run_cli_main() {
 
 fn print_usage() {
     eprintln!(
-        "Usage: xcr-cli <status|fee-market|fee-market-4d|work-credit-rate|state-commitment|transport-locators|submit-locality-bridge|locality-bridge-status|revive-account|stableswap-pool|stableswap|batch-auction|atomic-bundle|agent-quota|dtn-voucher|htlc-claim-spv|multisig-escape|legacy-revive|release-keygen|release-authority|release-sign|release-archives-sign|release-policy|release-cosign|release-combine|release-verify|node-release-verify|agent-key|node-update-status|node-release-sign|node-release-seed|node-release-signal|init-wallet|encrypt-wallet|decrypt-wallet|sweep-node-wallet|verify-backup|pair-approve|pair-receive|split-backup|combine-backup|export-pubkey|export-view-key|export-watch-key|import-watch-key|watch-balance|watch-tax-export|cold-prepare|cold-sign|cold-broadcast|cold-claim-prepare|cold-claim-broadcast|pay|http402-pay|batch-pay|pay-multi|direct-stealth|cancel-pending-nonce|split-bill|sub-add|sub-list|sub-cancel|sub-run|mandate-create|mandate-pull|mandate-undo|mandate-cancel|mandate-list|liquidity-add|liquidity-remove|liquidity-list|swap|swap-maker|accept-swap-offer|cancel-swap-offer|fiat-escrow-lock|fiat-escrow-inspect|fiat-escrow-buyer-sign|fiat-escrow-release|offline-set-aside|offline-pay|offline-accept|offline-list|offline-refresh|offline-relay-sign|offline-relay-submit|balance|history|tax-export|prove-address|check-seed|move-wallet|verify-address-proof|watch|inspect|stealth-address|reannounce-stealth|invoice|scan|claim-stealth|voucher-create|voucher-claim|backup|recover|alias-set|resolve|handle-pins|approve-handle-pin|sponsor-voucher|sponsor-register-account|sponsor-register-handle|light-verify|light-sync|set-birthday-epoch|consolidate-pool|revive-retired-note|emergency-exit-pool|pool-omr-hint|pool-omr-digest|guardian|vault-deposit|vault-withdraw|vault-cancel|vault-status|legacy-set|legacy-clear|legacy-ping|legacy-cancel-claim|legacy-status|heartbeat-schedule|heartbeat-submit|legacy-export-executor-card|legacy-sweep-pool|pool-pay-clean|pool-accept-clean|pool-carry-forward|legacy-scan|estate-seal-split|estate-seal-inspect|estate-seal-combine|estate-seal-claim|build-holder-signal|holder-signal|submit-holder-signal|holder-tally|unlock-genesis-headers|bench|attack-audit|shutdown|reserves-build|reserves-verify|pay-with-receipt|receipt-accept|receipts|refund|send-cancellable|cancel-send|pending-sends|cash-link-create|cash-link-show|cash-link-claim|cash-link-list|cash-link-take-back|group-tab-create|group-tab-join|group-tab-invite|group-tab-list|group-tab-add|group-tab-sign|group-tab-import|group-tab-export|group-tab-balances|group-tab-settle|shield-set|shield-off|shield-keep|shield-status|shield-trust|shield-untrust|copilot-set|copilot-clear|copilot-watch|copilot-check|copilot-ask-undo|copilot-undo-code|copilot-undo|copilot-key|copilot-register|copilot-unregister|copilot-status|copilot-cancel|sos-enrol|sos-fund|sos-sweep|sos-status|sos-threshold|sos-remove|sos-drill|sos-guard-add|sos-guard-list|sos-guard-remove|sos-watch|metered-check-issue|metered-check-reading|metered-check-cash|metered-check-cancel|milestone-pledge-create|milestone-pledge-show|milestone-pledge-list|milestone-pledge-veto|milestone-pledge-unveto|key-change|rotate-key|escape-rotate-key|escape-key-register|register-escape-key|replace-escape-key|escape-policy-plan|key-record> [options]"
+        "Usage: xcr-cli <status|fee-market|fee-market-4d|work-credit-rate|state-commitment|transport-locators|submit-locality-bridge|locality-bridge-status|revive-account|stableswap-pool|pool-liquidity-curve|stableswap|batch-auction|atomic-bundle|agent-quota|dtn-voucher|htlc-claim-spv|multisig-escape|legacy-revive|register-extension-rollup|submit-extension-batch-da|release-keygen|release-authority|release-sign|release-archives-sign|release-policy|release-cosign|release-combine|release-verify|node-release-verify|agent-key|node-update-status|node-release-sign|node-release-seed|node-release-signal|init-wallet|encrypt-wallet|decrypt-wallet|sweep-node-wallet|verify-backup|pair-approve|pair-receive|split-backup|combine-backup|export-pubkey|export-view-key|export-watch-key|import-watch-key|watch-balance|watch-tax-export|cold-prepare|cold-sign|cold-broadcast|cold-claim-prepare|cold-claim-broadcast|pay|http402-pay|batch-pay|pay-multi|direct-stealth|cancel-pending-nonce|split-bill|sub-add|sub-list|sub-cancel|sub-run|mandate-create|mandate-pull|mandate-undo|mandate-cancel|mandate-list|liquidity-add|liquidity-remove|liquidity-list|swap|swap-maker|accept-swap-offer|cancel-swap-offer|fiat-escrow-lock|fiat-escrow-inspect|fiat-escrow-buyer-sign|fiat-escrow-release|offline-set-aside|offline-pay|offline-accept|offline-list|offline-refresh|offline-relay-sign|offline-relay-submit|balance|history|tax-export|prove-address|check-seed|move-wallet|verify-address-proof|watch|inspect|stealth-address|reannounce-stealth|invoice|scan|claim-stealth|voucher-create|voucher-claim|backup|recover|alias-set|resolve|handle-pins|approve-handle-pin|sponsor-voucher|sponsor-register-account|sponsor-register-handle|light-verify|light-sync|set-birthday-epoch|consolidate-pool|revive-retired-note|emergency-exit-pool|pool-omr-hint|pool-omr-digest|omr-register-chunked|omr-fetch-chunked|guardian|vault-deposit|vault-withdraw|vault-cancel|vault-status|legacy-set|legacy-clear|legacy-ping|legacy-cancel-claim|legacy-status|heartbeat-schedule|heartbeat-submit|legacy-export-executor-card|legacy-sweep-pool|pool-pay-clean|pool-accept-clean|pool-carry-forward|legacy-scan|estate-seal-split|estate-seal-inspect|estate-seal-combine|estate-seal-claim|build-holder-signal|holder-signal|submit-holder-signal|holder-tally|unlock-genesis-headers|bench|attack-audit|shutdown|reserves-build|reserves-verify|pay-with-receipt|receipt-accept|receipts|refund|send-cancellable|cancel-send|pending-sends|cash-link-create|cash-link-show|cash-link-claim|cash-link-list|cash-link-take-back|group-tab-create|group-tab-join|group-tab-invite|group-tab-list|group-tab-add|group-tab-sign|group-tab-import|group-tab-export|group-tab-balances|group-tab-settle|shield-set|shield-off|shield-keep|shield-status|shield-trust|shield-untrust|copilot-set|copilot-clear|copilot-watch|copilot-check|copilot-ask-undo|copilot-undo-code|copilot-undo|copilot-key|copilot-register|copilot-unregister|copilot-status|copilot-cancel|sos-enrol|sos-fund|sos-sweep|sos-status|sos-threshold|sos-remove|sos-drill|sos-guard-add|sos-guard-list|sos-guard-remove|sos-watch|metered-check-issue|metered-check-reading|metered-check-cash|metered-check-cancel|milestone-pledge-create|milestone-pledge-show|milestone-pledge-list|milestone-pledge-veto|milestone-pledge-unveto|key-change|rotate-key|escape-rotate-key|escape-key-register|register-escape-key|replace-escape-key|escape-policy-plan|key-record> [options]"
     );
+}
+
+/// Returns `true` iff `--voucher` carries a bearer secret for `cmd` and must reject raw inline
+/// command-line literals (`RB2-M1`, `MD-19`). Public signed vouchers (`sponsor-register-account`,
+/// `sponsor-register-handle`, `channel-close` / `paychan-close`) remain usable inline while still
+/// supporting `-` (stdin) and `@<owner-only-file>`.
+pub(crate) fn voucher_flag_forbids_raw_argv(cmd: &str) -> bool {
+    cmd == "voucher-claim"
+}
+
+/// Validates that a sensitive CLI secret flag (`--viewing-key`, `--voucher`, `--shares-list`,
+/// `--cards`, `--preimage`, `--session-key`, `--duress-pin`, `--executor-key`) was passed via
+/// stdin (`-`) or `@<owner-only-file>` (or comma-separated `@<file1>,@<file2>` when
+/// `allow_comma_at_files` is set), failing closed on raw inline literals (`MD-19`).
+pub(crate) fn validate_secret_argv_spec(
+    flag: &str,
+    raw: &str,
+    allow_comma_at_files: bool,
+) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed == "-" {
+        return Ok(());
+    }
+    if allow_comma_at_files && trimmed.contains(',') {
+        let items: Vec<&str> = trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !items.is_empty()
+            && items
+                .iter()
+                .all(|item| item.starts_with('@') && item.len() > 1)
+        {
+            return Ok(());
+        }
+    } else if let Some(path) = trimmed.strip_prefix('@')
+        && !path.trim().is_empty()
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing raw inline secret on {flag}: command-line arguments are visible in process listings. Pass `{flag} -` (stdin) or `{flag} @<owner-only-file>` instead."
+    ))
 }
 
 fn fail(msg: &str) -> ! {
@@ -2418,10 +2488,57 @@ mod tests {
             "holder-tally",
             "accept-swap-offer",
             "direct-stealth",
+            "omr-register-chunked",
+            "omr-fetch-chunked",
         ] {
             assert!(
                 command_needs_network(cmd),
                 "{cmd} must enable peer discovery"
+            );
+        }
+    }
+
+    #[test]
+    fn md19_validate_secret_argv_spec_fails_closed_on_raw_inline_literals() {
+        for flag in [
+            "--viewing-key",
+            "--voucher",
+            "--shares-list",
+            "--preimage",
+            "--session-key",
+            "--duress-pin",
+            "--executor-key",
+        ] {
+            assert!(
+                validate_secret_argv_spec(flag, "raw-secret-literal", false).is_err(),
+                "{flag} must reject raw inline secret"
+            );
+            assert!(
+                validate_secret_argv_spec(flag, "@", false).is_err(),
+                "{flag} must reject bare `@` without path"
+            );
+            assert!(validate_secret_argv_spec(flag, "-", false).is_ok());
+            assert!(validate_secret_argv_spec(flag, "@./secret.txt", false).is_ok());
+        }
+        // Comma-separated `@file` lists pass for `--shares-list` / `--cards`, while mixed raw
+        // entries fail closed!
+        assert!(validate_secret_argv_spec("--shares-list", "@c1.txt,@c2.txt", true).is_ok());
+        assert!(validate_secret_argv_spec("--shares-list", "@c1.txt,xcrshare1_raw", true).is_err());
+
+        // RB2-M1: `--voucher` forbids raw inline argv strictly on `voucher-claim` (bearer secret),
+        // leaving public signed voucher commands working cleanly while still accepting `-`/`@file`.
+        assert!(voucher_flag_forbids_raw_argv("voucher-claim"));
+        for public_cmd in [
+            "sponsor-register-account",
+            "sponsor-register-handle",
+            "channel-close",
+            "paychan-close",
+            "drop-claim",
+            "drop-reclaim",
+        ] {
+            assert!(
+                !voucher_flag_forbids_raw_argv(public_cmd),
+                "{public_cmd} takes a public signed voucher and must not reject inline --voucher"
             );
         }
     }

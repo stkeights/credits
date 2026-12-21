@@ -34,17 +34,111 @@
 
 //! Legacy-split and estate-seal commands.
 
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::Amount;
 
 use crate::session::canonical_network_tag;
 use crate::{CliOpts, clean_term, fail};
 
+/// Role-scoped guardian directory for `legacy-cancel-claim --use-guardian` (`HI-30`):
+/// routes `SlotRole::Decoy` into an isolated scratch directory so duress sessions never read or
+/// mutate the primary wallet's `guardian/` directory.
+pub(crate) fn legacy_guardian_dir_for_role(
+    wallet_path: &Path,
+    seed: &[u8; 32],
+    role: xcr_sdk::SlotRole,
+    network: xcr_consensus::NetworkProfile,
+) -> PathBuf {
+    if role.is_decoy() {
+        let dir = xcr_cli::SidecarScope::for_role(wallet_path, seed, role).resolve_path(
+            wallet_path,
+            network,
+            xcr_cli::SidecarKind::GuardianDir,
+        );
+        let _ = xcr_secrets::create_owner_only_dir(&dir);
+        dir
+    } else {
+        wallet_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    }
+}
+
+/// Resolves local aliases and on-chain `@handle.xcr` entries inside `LegacyRecipientSpec` strictly
+/// within `(wallet_path, seed, role)` (`HI-30`):
+/// - Local aliases are read ONLY from `cli_sidecar_path_for_role(..., "aliases")`.
+/// - On-chain `@handle.xcr` TOFU pins are checked/recorded ONLY against
+///   `handle_pins_anchor_for_role(wallet_path, role)` (never primary `.handlepins` or ambient
+///   `default.wallet.handlepins` when `role.is_decoy()`).
+pub(crate) fn resolve_legacy_specs_for_role(
+    wallet_path: &Path,
+    seed: &[u8; 32],
+    role: xcr_sdk::SlotRole,
+    specs: &[xcr_cli::inheritance::LegacyRecipientSpec],
+    peer: SocketAddr,
+) -> std::io::Result<Vec<xcr_cli::inheritance::LegacyRecipientSpec>> {
+    let aliases_path = xcr_cli::cli_sidecar_path_for_role(wallet_path, seed, role, "aliases");
+    let alias_book = xcr_sdk::LocalHandleBook::load(&aliases_path);
+    let pin_anchor = xcr_cli::handle_pins_anchor_for_role(wallet_path, role);
+    let mut resolved = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let trimmed = spec.recipient.trim();
+        let mut next = spec.clone();
+        if xcr_crypto::StealthMetaAddress::from_uri(trimmed).is_some()
+            || xcr_crypto::parse_payable_address(trimmed).is_some()
+        {
+            resolved.push(next);
+            continue;
+        }
+        if let Some(meta) = alias_book.resolve(trimmed) {
+            next.recipient = meta.to_uri();
+            resolved.push(next);
+            continue;
+        }
+        if trimmed.starts_with('@') || trimmed.to_ascii_lowercase().ends_with(".xcr") {
+            // Enforce & persist TOFU pinning strictly at `pin_anchor` (decoy-isolated).
+            let _owner = xcr_cli::cli_resolve_account_address_for_seed(
+                seed,
+                Some(pin_anchor.as_path()),
+                trimmed,
+                peer,
+            )?;
+            if let NodeRpcResponse::HandleResolution {
+                found: true,
+                stealth_uri,
+                ..
+            } = xcr_cli::cli_resolve_onchain_handle(trimmed, peer)?
+                && let Some(meta) = xcr_crypto::StealthMetaAddress::from_uri(&stealth_uri)
+            {
+                next.recipient = meta.to_uri();
+            }
+        }
+        resolved.push(next);
+    }
+    Ok(resolved)
+}
+
+/// Returns the `wallet_path_opt` argument passed to legacy-scan/build helpers (`HI-30`):
+/// strictly `None` when `role.is_decoy()` so primary sidecars are never touched.
+#[inline]
+pub(crate) fn legacy_sidecar_wallet_for_role(
+    wallet_path: &Path,
+    role: xcr_sdk::SlotRole,
+) -> Option<&Path> {
+    (!role.is_decoy()).then_some(wallet_path)
+}
+
 pub(crate) fn cmd_legacy_set(opts: &CliOpts) {
     let unlocked = opts
         .unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("legacy-set failed loading wallet: {e}")));
     let seed = unlocked.network_seed();
+    let role = unlocked.role();
     let raw_specs = if !opts.legacy_recipients.is_empty() {
         opts.legacy_recipients.join(";")
     } else {
@@ -54,10 +148,12 @@ pub(crate) fn cmd_legacy_set(opts: &CliOpts) {
         .unwrap_or_else(|e| fail(&format!("legacy-set invalid recipients: {e}")));
     let (peer, policy) = opts
         .call_with_failover(|peer| {
+            let scoped_specs =
+                resolve_legacy_specs_for_role(opts.wallet_path.path(), seed, role, &specs, peer)?;
             xcr_cli::inheritance::build_legacy_policy_from_specs(
                 seed,
-                Some(&opts.wallet_path),
-                &specs,
+                legacy_sidecar_wallet_for_role(opts.wallet_path.path(), role),
+                &scoped_specs,
                 opts.inactivity_epochs,
                 opts.grace_epochs,
                 opts.deeds_recipient_index,
@@ -147,17 +243,15 @@ pub(crate) fn cmd_legacy_cancel_claim(opts: &CliOpts) {
         .unwrap_or_else(|e| fail(&format!("legacy-cancel-claim failed loading wallet: {e}")));
     let seed = unlocked.network_seed();
     let res = if opts.use_guardian {
-        let dir = opts
-            .wallet_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let net_tag = canonical_network_tag(xcr_cli::cli_network());
+        let network = xcr_cli::cli_network();
+        let dir =
+            legacy_guardian_dir_for_role(opts.wallet_path.path(), seed, unlocked.role(), network);
+        let net_tag = canonical_network_tag(network);
         opts.call_with_failover(|peer| {
             let mut ctx = xcr_cli::payments::PaymentsCtx {
                 seed: Some(*seed),
                 node: peer,
-                dir,
+                dir: &dir,
                 network: net_tag,
                 now_unix: opts.now_unix,
             };
@@ -250,12 +344,9 @@ pub(crate) fn cmd_legacy_export_executor_card(opts: &CliOpts) {
 }
 
 pub(crate) fn cmd_legacy_sweep_pool(opts: &CliOpts) {
-    let target = xcr_cli::cli_resolve_account_address_for_wallet(
-        Some(opts.wallet_path.path()),
-        &opts.owner_arg,
-        opts.node_addr,
-    )
-    .unwrap_or_else(|e| fail(&format!("pass `--owner <address>`: {e}")));
+    let target =
+        crate::session::resolve_scoped_query_account_address(opts, &opts.owner_arg, opts.node_addr)
+            .unwrap_or_else(|e| fail(&format!("pass `--owner <address>`: {e}")));
     let key_uri = if !opts.executor_key_uri.trim().is_empty() {
         opts.executor_key_uri.trimmed_owned()
     } else {
@@ -286,10 +377,11 @@ pub(crate) fn cmd_legacy_scan(opts: &CliOpts) {
     let unlocked = opts
         .unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("legacy-scan failed loading wallet: {e}")));
+    let sidecar_wallet = legacy_sidecar_wallet_for_role(opts.wallet_path.path(), unlocked.role());
     match opts.call_with_failover(|peer| {
         xcr_cli::inheritance::scan_and_optionally_claim_finalized_legacies_with_seed(
             unlocked.network_seed(),
-            Some(&opts.wallet_path),
+            sidecar_wallet,
             true,
             peer,
         )
@@ -614,5 +706,104 @@ pub(crate) fn cmd_heartbeat_submit(opts: &CliOpts) {
             clean_term(&format!("{other:?}"))
         ),
         Err(e) => fail(&format!("heartbeat-submit failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hi30_legacy_commands_isolate_decoy_aliases_guardian_dir_and_scan_sidecars() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_hi30_legacy_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        xcr_secrets::create_owner_only_dir(&dir).unwrap();
+        let wallet = dir.join("owner.wallet");
+        let real_seed = [0x81u8; 32];
+        let decoy_seed = [0x82u8; 32];
+
+        // 1. Guardian dir isolation (`legacy-cancel-claim --use-guardian`).
+        let primary_gdir = legacy_guardian_dir_for_role(
+            &wallet,
+            &real_seed,
+            xcr_sdk::SlotRole::Guarded,
+            xcr_consensus::NetworkProfile::Mainnet,
+        );
+        let decoy_gdir = legacy_guardian_dir_for_role(
+            &wallet,
+            &decoy_seed,
+            xcr_sdk::SlotRole::Decoy,
+            xcr_consensus::NetworkProfile::Mainnet,
+        );
+        assert_eq!(primary_gdir, dir);
+        assert_ne!(decoy_gdir, primary_gdir);
+        assert!(!decoy_gdir.starts_with(&dir));
+
+        // 2. `legacy-scan` MUST NEVER pass primary wallet_path when Decoy!
+        assert_eq!(
+            legacy_sidecar_wallet_for_role(&wallet, xcr_sdk::SlotRole::Guarded),
+            Some(wallet.as_path())
+        );
+        assert_eq!(
+            legacy_sidecar_wallet_for_role(&wallet, xcr_sdk::SlotRole::Decoy),
+            None
+        );
+
+        // 3. `legacy-set` alias lookup under Decoy MUST NOT see primary `.aliases`!
+        let real_heir_uri = xcr_sdk::stealth_keypair(&[0x91u8; 32])
+            .meta_address()
+            .to_uri();
+        let decoy_heir_uri = xcr_sdk::stealth_keypair(&[0x92u8; 32])
+            .meta_address()
+            .to_uri();
+        let primary_aliases = xcr_cli::cli_sidecar_path(&wallet, "aliases");
+        let mut primary_book = xcr_sdk::LocalHandleBook::default();
+        assert!(primary_book.upsert("@heir", &real_heir_uri));
+        primary_book.save(&primary_aliases).unwrap();
+
+        let decoy_aliases = xcr_cli::cli_sidecar_path_for_role(
+            &wallet,
+            &decoy_seed,
+            xcr_sdk::SlotRole::Decoy,
+            "aliases",
+        );
+        let mut decoy_book = xcr_sdk::LocalHandleBook::default();
+        assert!(decoy_book.upsert("@heir", &decoy_heir_uri));
+        decoy_book.save(&decoy_aliases).unwrap();
+
+        let specs = vec![xcr_cli::inheritance::LegacyRecipientSpec {
+            recipient: "@heir".to_owned(),
+            share_bps: 10_000,
+            personal_note: String::new(),
+        }];
+        let dummy_peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let resolved_real = resolve_legacy_specs_for_role(
+            &wallet,
+            &real_seed,
+            xcr_sdk::SlotRole::Guarded,
+            &specs,
+            dummy_peer,
+        )
+        .unwrap();
+        let resolved_decoy = resolve_legacy_specs_for_role(
+            &wallet,
+            &decoy_seed,
+            xcr_sdk::SlotRole::Decoy,
+            &specs,
+            dummy_peer,
+        )
+        .unwrap();
+        assert_eq!(resolved_real[0].recipient, real_heir_uri);
+        assert_eq!(resolved_decoy[0].recipient, decoy_heir_uri);
+
+        let _ = std::fs::remove_dir_all(&decoy_gdir);
+        if let Some(p) = decoy_aliases.parent() {
+            let _ = std::fs::remove_dir_all(p);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

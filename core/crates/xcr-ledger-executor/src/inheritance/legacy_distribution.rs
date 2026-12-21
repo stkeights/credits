@@ -57,6 +57,24 @@ pub fn distribute_amount_to_legacy_allocations(
     stealth_announcements: &mut BTreeMap<Address, StealthAnnouncement>,
     data_dir: Option<&Path>,
 ) -> io::Result<Vec<(Address, StealthAnnouncement)>> {
+    // `CR-17`: Promote cold-evicted owner and heir recipient accounts before distribution.
+    if ledger.has_cold_evicted_accounts() {
+        let mut cold: Vec<Address> = Vec::new();
+        if !ledger.accounts.contains_key(&deceased_owner) {
+            cold.push(deceased_owner);
+        }
+        for alloc in allocations {
+            if !ledger.accounts.contains_key(&alloc.destination) {
+                cold.push(alloc.destination);
+            }
+        }
+        for &(dest, _) in &splits {
+            if !ledger.accounts.contains_key(&dest) {
+                cold.push(dest);
+            }
+        }
+        ledger.promote_cold_accounts(&cold)?;
+    }
     let output =
         xcr_state_transition::legacy_distribution::distribute_to_legacy_allocations_records(
             tx_anchor,
@@ -102,6 +120,34 @@ pub fn advance_legacy_policies_at_epoch(
     next_epoch: EpochId,
     reserved: &BTreeSet<Address>,
 ) -> io::Result<()> {
+    // `CR-17`: Promote cold-evicted legacy owners, reserved accounts, estate-escrow owners, and
+    // direct heir destinations BEFORE `advance_legacy_policies_records` inspects `ledger.accounts`.
+    if ledger.has_cold_evicted_accounts() {
+        let mut cold: Vec<Address> = Vec::new();
+        for &addr in reserved {
+            if !ledger.accounts.contains_key(&addr) {
+                cold.push(addr);
+            }
+        }
+        for (&owner, st) in &ledger.legacy_states {
+            if !ledger.accounts.contains_key(&owner) {
+                cold.push(owner);
+            }
+            if let Some(policy) = &st.policy {
+                for alloc in &policy.allocations {
+                    if !ledger.accounts.contains_key(&alloc.destination) {
+                        cold.push(alloc.destination);
+                    }
+                }
+            }
+        }
+        for (&owner, escrow) in &ledger.estate_escrows {
+            if !escrow.cascaded && !ledger.accounts.contains_key(&owner) {
+                cold.push(owner);
+            }
+        }
+        ledger.promote_cold_accounts(&cold)?;
+    }
     let output = xcr_state_transition::legacy_distribution::advance_legacy_policies_records(
         chain, rules, ledger, next_epoch, reserved,
     );

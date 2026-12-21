@@ -35,67 +35,37 @@
 //! Which RPC requests are contract operations or queries, and running one against the ledger.
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
-//! - `[CONSENSUS-FROZEN]`: Pure contract-request classification delegates to
-//!   `xcr_state_transition::epoch_ordering` (extended here for Stage-2 protocol RPCs `102..=119`
-//!   and shielded-pool exits/revivals `228`/`254`), while live execution routes 100% through
+//! - `[CONSENSUS-FROZEN]`: Pure contract-request classification delegates 100% to
+//!   `xcr_state_transition::epoch_ordering`, while live execution routes 100% through
 //!   `xcr_ledger_executor::LedgerExecutor::execute_rpc_at_with_env`.
 
 use super::*;
 
-/// Returns `true` iff `req` is one of the 18 Stage-2 additive protocol RPCs (`tags 102..=119`)
-/// routed through [`xcr_ledger_executor::LedgerExecutor`] (`Item 13`).
-pub(super) const fn is_stage2_rpc(req: &NodeRpcRequest) -> bool {
-    matches!(
-        req,
-        NodeRpcRequest::SubmitConsensusTx { .. }
-            | NodeRpcRequest::PoolLiquidityWithCurve { .. }
-            | NodeRpcRequest::SwapStableSwap { .. }
-            | NodeRpcRequest::SubmitBatchAuctionCommit { .. }
-            | NodeRpcRequest::RevealBatchAuctionOrder { .. }
-            | NodeRpcRequest::ClearBatchAuction { .. }
-            | NodeRpcRequest::SubmitAtomicOpBundle { .. }
-            | NodeRpcRequest::UpsertAgentQuotaPolicy { .. }
-            | NodeRpcRequest::ExecuteAgentQuotaSpend { .. }
-            | NodeRpcRequest::ClaimDtnOfflineVoucher { .. }
-            | NodeRpcRequest::ClaimHtlcBtcSpv { .. }
-            | NodeRpcRequest::RegisterMultisigEscapePolicy { .. }
-            | NodeRpcRequest::RotateMultisigWithEscape { .. }
-            | NodeRpcRequest::ClaimCrossShardReceipt { .. }
-            | NodeRpcRequest::RegisterExtensionRollup { .. }
-            | NodeRpcRequest::SubmitExtensionBatchWithDa { .. }
-            | NodeRpcRequest::GetFeeMarket4D { .. }
-            | NodeRpcRequest::ReviveArchivedAccount { .. }
-    )
-}
-
-/// Returns `true` iff `req` is a read-only contract or Stage-2 query (never queued into a seal).
+/// Returns `true` iff `req` is a read-only contract or Stage-2 query (never queued into a seal),
+/// delegating 100% to [`xcr_state_transition::epoch_ordering::is_contract_query`].
 pub(super) fn is_contract_query(req: &NodeRpcRequest) -> bool {
-    matches!(req, NodeRpcRequest::GetFeeMarket4D { .. })
-        || xcr_state_transition::epoch_ordering::is_contract_query(req)
+    xcr_state_transition::epoch_ordering::is_contract_query(req)
 }
 
 /// Returns `true` iff `req` is a Layer-1 contract, shielded-pool exit/revival (`228`, `254`),
-/// holder-consent (`219`, `220`), or Stage-2 protocol (`102..=119`) request (`C-C06`, `Item 13`).
+/// holder-consent (`219`, `220`), or Stage-2 protocol (`102..=119`) request (`C-C06`, `S7`),
+/// delegating 100% to [`xcr_state_transition::epoch_ordering::is_contract_request`].
 pub(super) fn is_contract_request(req: &NodeRpcRequest) -> bool {
-    is_stage2_rpc(req)
-        || matches!(
-            req,
-            NodeRpcRequest::SubmitEraMigrationRevival { .. }
-                | NodeRpcRequest::SubmitEmergencyPoolExit { .. }
-        )
-        || xcr_state_transition::epoch_ordering::is_contract_request(req)
+    xcr_state_transition::epoch_ordering::is_contract_request(req)
 }
 
 /// Returns `true` iff `req` is a mutating contract or Stage-2 operation that MUST flow through
-/// sealed consensus ordering (`C-C06`, `Item 13`).
+/// sealed consensus ordering (`C-C06`, `S7`), delegating 100% to
+/// [`xcr_state_transition::epoch_ordering::is_contract_operation`].
 pub(super) fn is_contract_operation(req: &NodeRpcRequest) -> bool {
-    is_contract_request(req) && !is_contract_query(req)
+    xcr_state_transition::epoch_ordering::is_contract_operation(req)
 }
 
 /// Decodes `encoded` as a mutating contract or Stage-2 (`102..=117`, `119`) operation, returning
-/// `None` for read-only queries or non-contract RPCs (`Item 13`).
+/// `None` for read-only queries or non-contract RPCs (`S7`), delegating 100% to
+/// [`xcr_state_transition::epoch_ordering::decode_contract_op`].
 pub(super) fn decode_contract_op_with_stage2(encoded: &[u8]) -> Option<NodeRpcRequest> {
-    NodeRpcRequest::decode(encoded).filter(is_contract_operation)
+    xcr_state_transition::epoch_ordering::decode_contract_op(encoded)
 }
 
 /// Runs a contract, shielded-pool (`228`, `254`), holder-consent (`219`, `220`), or Stage-2

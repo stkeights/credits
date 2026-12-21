@@ -43,6 +43,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use xcr_consensus::NetworkProfile;
 use xcr_crypto::custody_codecs::sidecars::{
     AccountBindingRecord, decode_account_binding, encode_account_binding,
 };
@@ -66,33 +67,58 @@ use xcr_wire_protocol::rpc_key_rotation::EscapeKeyReplacementWire;
 use crate::helpers::build_weight_fee_request;
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 use crate::wallet_file::{
-    WalletFile, cli_chain, cli_keys_seed, cli_sidecar_path, cli_sidecar_path_for_role,
+    WalletFile, cli_chain, cli_keys_seed, cli_network, cli_sidecar_path, cli_sidecar_path_for_role,
     load_master_seed_with_role_zeroizing, load_wallet_seed_with_role_zeroizing,
-    load_wallet_seed_zeroizing,
+    load_wallet_seed_zeroizing, sidecar_path_for_network,
 };
 
-static SEED_ACTIVE_ACCOUNT_WALLETS: OnceLock<Mutex<HashMap<Address, PathBuf>>> = OnceLock::new();
+type ActiveAccountWalletMap = HashMap<[u8; 32], (PathBuf, NetworkProfile)>;
 
-fn seed_active_account_wallets() -> &'static Mutex<HashMap<Address, PathBuf>> {
+static SEED_ACTIVE_ACCOUNT_WALLETS: OnceLock<Mutex<ActiveAccountWalletMap>> = OnceLock::new();
+
+fn seed_active_account_wallets() -> &'static Mutex<ActiveAccountWalletMap> {
     SEED_ACTIVE_ACCOUNT_WALLETS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Associates a non-decoy wallet file's network `seed` with its on-disk `wallet_path` so
-/// seed-only helpers (`resolve_active_account_for_seed`) honor persisted `<wallet>.accountbinding`
-/// records across rotated accounts (`C-30`).
-pub(crate) fn register_active_account_wallet(net_seed: &[u8; 32], wallet_path: PathBuf) {
-    let genesis_addr = xcr_sdk::account_keypair(net_seed).address();
+#[inline]
+fn seed_wallet_registry_key(net_seed: &[u8; 32]) -> [u8; 32] {
+    xcr_crypto::sha256(net_seed)
+}
+
+/// Associates a non-decoy wallet file's network-scoped `net_seed` with its on-disk `wallet_path`
+/// and explicit [`NetworkProfile`] so seed-only helpers ([`resolve_active_account_for_seed`]) read
+/// the exact network-scoped `<wallet>.accountbinding` without relying on process-global
+/// [`cli_network()`] (`S6 #1`).
+pub fn register_active_account_wallet_for_network(
+    net_seed: &[u8; 32],
+    wallet_path: PathBuf,
+    network: NetworkProfile,
+) {
+    let key = seed_wallet_registry_key(net_seed);
     if let Ok(mut map) = seed_active_account_wallets().lock() {
-        map.insert(genesis_addr, wallet_path);
+        map.insert(key, (wallet_path, network));
     }
 }
 
-fn registered_active_account_wallet(net_seed: &[u8; 32]) -> Option<PathBuf> {
-    let genesis_addr = xcr_sdk::account_keypair(net_seed).address();
+/// Associates a non-decoy wallet file's network `seed` with its on-disk `wallet_path` on the
+/// active [`cli_network()`], delegating to [`register_active_account_wallet_for_network`] (`C-30`).
+pub fn register_active_account_wallet(net_seed: &[u8; 32], wallet_path: PathBuf) {
+    register_active_account_wallet_for_network(net_seed, wallet_path, cli_network());
+}
+
+fn registered_active_account_wallet(net_seed: &[u8; 32]) -> Option<(PathBuf, NetworkProfile)> {
+    let key = seed_wallet_registry_key(net_seed);
     seed_active_account_wallets()
         .lock()
         .ok()
-        .and_then(|map| map.get(&genesis_addr).cloned())
+        .and_then(|map| map.get(&key).cloned())
+}
+
+/// Network-scoped owner-only sidecar path (`<wallet>.accountbinding` on Mainnet,
+/// `<wallet>.testnet.accountbinding` on TestnetBeta, `<wallet>.devnet.accountbinding` on
+/// LocalDevnet) for an explicit [`NetworkProfile`], independent of process-global [`cli_network()`].
+pub fn account_binding_path_for_network(wallet_path: &Path, network: NetworkProfile) -> PathBuf {
+    sidecar_path_for_network(wallet_path, network, "accountbinding")
 }
 
 /// Network-scoped owner-only sidecar path (`<wallet>.accountbinding`) storing the persistent
@@ -159,6 +185,15 @@ pub(crate) fn load_any_rotated_account_binding_at(
     })
 }
 
+/// Loads any persisted [`RotatedAccountBinding`] stored beside `wallet_path` for an explicit
+/// [`NetworkProfile`], independent of process-global [`cli_network()`] (`S6 #1`).
+pub fn load_any_rotated_account_binding_for_network(
+    wallet_path: &Path,
+    network: NetworkProfile,
+) -> Option<RotatedAccountBinding> {
+    load_any_rotated_account_binding_at(&account_binding_path_for_network(wallet_path, network))
+}
+
 /// Loads any persisted [`RotatedAccountBinding`] stored beside `wallet_path`, if present and
 /// valid (`[S5-E5]`), via the canonical `xcr-protocol` `XCRABND1` decoder.
 pub fn load_any_rotated_account_binding(wallet_path: &Path) -> Option<RotatedAccountBinding> {
@@ -174,14 +209,16 @@ pub fn load_rotated_account_binding(
     load_any_rotated_account_binding(wallet_path).filter(|b| b.account_address == expected_account)
 }
 
-/// Resolves the active `(account_address, active_keypair, binding_opt)` for `net_seed` and
-/// optional `wallet_path` (`C-30b`), reading `<wallet>.accountbinding` whenever present so a
-/// rotated wallet NEVER gets locked out by hardcoding `account_keypair(seed).address()`.
-pub fn active_account_for_wallet(
+/// Resolves the active `(account_address, active_keypair, binding_opt)` for `net_seed`,
+/// optional `wallet_path`, and an explicit [`NetworkProfile`], reading that network's
+/// `<wallet>.accountbinding` without relying on global [`cli_network()`] (`S6 #1`).
+pub fn active_account_for_wallet_on_network(
     wallet_path: Option<&Path>,
     net_seed: &[u8; 32],
+    network: NetworkProfile,
 ) -> (Address, Keypair, Option<RotatedAccountBinding>) {
-    if let Some(binding) = wallet_path.and_then(load_any_rotated_account_binding)
+    if let Some(binding) =
+        wallet_path.and_then(|wp| load_any_rotated_account_binding_for_network(wp, network))
         && let Some(kp) = xcr_sdk::account_keypair_for_scheme(net_seed, binding.active_scheme)
     {
         return (binding.account_address, kp, Some(binding));
@@ -190,14 +227,28 @@ pub fn active_account_for_wallet(
     (kp.address(), kp, None)
 }
 
-/// Seed-only active-account resolver (`C-30`): looks up any non-decoy wallet file registered for
-/// `net_seed` (via `load_wallet_seed_with_role_zeroizing`) and loads its `<wallet>.accountbinding`
-/// sidecar if present, falling back cleanly to `account_keypair(net_seed)`.
+/// Resolves the active `(account_address, active_keypair, binding_opt)` for `net_seed` and
+/// optional `wallet_path` (`C-30b`), reading `<wallet>.accountbinding` whenever present so a
+/// rotated wallet NEVER gets locked out by hardcoding `account_keypair(seed).address()`.
+pub fn active_account_for_wallet(
+    wallet_path: Option<&Path>,
+    net_seed: &[u8; 32],
+) -> (Address, Keypair, Option<RotatedAccountBinding>) {
+    active_account_for_wallet_on_network(wallet_path, net_seed, cli_network())
+}
+
+/// Seed-only active-account resolver (`C-30`, `S6 #1`): looks up any non-decoy `(wallet_path,
+/// network)` registered for `net_seed` and loads its exact network-scoped
+/// `<wallet>.accountbinding` sidecar without relying on process-global [`cli_network()`],
+/// falling back cleanly to `account_keypair(net_seed)`.
 pub fn resolve_active_account_for_seed(
     net_seed: &[u8; 32],
 ) -> (Address, Keypair, Option<RotatedAccountBinding>) {
-    let wp = registered_active_account_wallet(net_seed);
-    active_account_for_wallet(wp.as_deref(), net_seed)
+    if let Some((wp, network)) = registered_active_account_wallet(net_seed) {
+        return active_account_for_wallet_on_network(Some(&wp), net_seed, network);
+    }
+    let kp = xcr_sdk::account_keypair(net_seed);
+    (kp.address(), kp, None)
 }
 
 /// Returns the active on-chain account [`Address`] for `wallet_path` (respecting any persisted
@@ -950,7 +1001,7 @@ mod tests {
             xcr_crypto::os_random_32()[0]
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        xcr_secrets::owner_only::create_owner_only_dir(&dir).unwrap();
 
         let old_wallet = WalletFile::new(dir.join("old.wallet"));
         let new_wallet = WalletFile::new(dir.join("new.wallet"));
@@ -1109,7 +1160,7 @@ mod tests {
             xcr_crypto::os_random_32()[0]
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        xcr_secrets::owner_only::create_owner_only_dir(&dir).unwrap();
         let wallet_path = dir.join("restored.wallet");
         let fors_dir = fors_leaf_store_dir(&wallet_path);
         let escape_root = Hash32::from_bytes([0x5e; 32]);
@@ -1154,7 +1205,7 @@ mod tests {
             xcr_crypto::os_random_32()[0]
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        xcr_secrets::owner_only::create_owner_only_dir(&dir).unwrap();
 
         let old_wallet = WalletFile::new(dir.join("old_esc.wallet"));
         let new_wallet = WalletFile::new(dir.join("new_esc.wallet"));
@@ -1251,5 +1302,161 @@ mod tests {
         assert_ne!(decoy_bind, account_binding_path(old_wallet.path()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s6_active_account_registry_isolates_networks_independently_of_global_cli_network() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_s6_net_binding_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        xcr_secrets::owner_only::create_owner_only_dir(&dir).unwrap();
+
+        let wallet_path = dir.join("multi_net.wallet");
+        let master = xcr_sdk::new_master_seed();
+        let wf = WalletFile::new(&wallet_path);
+        crate::save_wallet_seed(&wf, &master).unwrap();
+
+        let main_seed =
+            xcr_sdk::wallet_keys::network_seed_zeroizing(&master, NetworkProfile::Mainnet);
+        let test_seed =
+            xcr_sdk::wallet_keys::network_seed_zeroizing(&master, NetworkProfile::TestnetBeta);
+        let dev_seed =
+            xcr_sdk::wallet_keys::network_seed_zeroizing(&master, NetworkProfile::LocalDevnet);
+
+        let main_target_addr = Address::from_bytes([0xA1; 32]);
+        let test_target_addr = Address::from_bytes([0xB2; 32]);
+        let main_binding = RotatedAccountBinding {
+            account_address: main_target_addr,
+            active_scheme: SignatureScheme::SlhDsa256s,
+            generation: 4,
+        };
+        let test_binding = RotatedAccountBinding {
+            account_address: test_target_addr,
+            active_scheme: SignatureScheme::HybridMlDsa87,
+            generation: 2,
+        };
+        save_rotated_account_binding_at(
+            &account_binding_path_for_network(&wallet_path, NetworkProfile::Mainnet),
+            &main_binding,
+        )
+        .unwrap();
+        save_rotated_account_binding_at(
+            &account_binding_path_for_network(&wallet_path, NetworkProfile::TestnetBeta),
+            &test_binding,
+        )
+        .unwrap();
+
+        // Register via explicit `load_master_seed_with_role_zeroizing` (and verify explicit API too).
+        let (loaded_master, role) = load_master_seed_with_role_zeroizing(&wf).unwrap();
+        assert_eq!(loaded_master.as_bytes(), &master);
+        assert_eq!(role, SlotRole::Alone);
+
+        // Regardless of what process-global `cli_network()` is set to, each network seed MUST
+        // resolve strictly its own network's `.accountbinding` sidecar!
+        let (r_main_addr, r_main_kp, r_main_bind) =
+            resolve_active_account_for_seed(main_seed.as_bytes());
+        assert_eq!(r_main_addr, main_target_addr);
+        assert_eq!(r_main_kp.public_key().scheme, SignatureScheme::SlhDsa256s);
+        assert_eq!(r_main_bind, Some(main_binding));
+
+        let (r_test_addr, r_test_kp, r_test_bind) =
+            resolve_active_account_for_seed(test_seed.as_bytes());
+        assert_eq!(r_test_addr, test_target_addr);
+        assert_eq!(
+            r_test_kp.public_key().scheme,
+            SignatureScheme::HybridMlDsa87
+        );
+        assert_eq!(r_test_bind, Some(test_binding));
+
+        // Unrotated LocalDevnet seed stays unrotated (never contaminated by Mainnet/Testnet bindings).
+        let expected_dev_addr = xcr_sdk::account_keypair(dev_seed.as_bytes()).address();
+        let (r_dev_addr, r_dev_kp, r_dev_bind) =
+            resolve_active_account_for_seed(dev_seed.as_bytes());
+        assert_eq!(r_dev_addr, expected_dev_addr);
+        assert_eq!(r_dev_kp.public_key().scheme, xcr_sdk::ACCOUNT_SCHEME);
+        assert_eq!(r_dev_bind, None);
+
+        // Also test direct `register_active_account_wallet_for_network` on a fresh path.
+        let other_wallet = dir.join("other.wallet");
+        let explicit_seed = [0xD7u8; 32];
+        let explicit_addr = Address::from_bytes([0xC3; 32]);
+        let explicit_bind = RotatedAccountBinding {
+            account_address: explicit_addr,
+            active_scheme: SignatureScheme::SlhDsa,
+            generation: 7,
+        };
+        save_rotated_account_binding_at(
+            &account_binding_path_for_network(&other_wallet, NetworkProfile::TestnetBeta),
+            &explicit_bind,
+        )
+        .unwrap();
+        register_active_account_wallet_for_network(
+            &explicit_seed,
+            other_wallet.clone(),
+            NetworkProfile::TestnetBeta,
+        );
+        let (ex_addr, ex_kp, ex_b) = resolve_active_account_for_seed(&explicit_seed);
+        assert_eq!(ex_addr, explicit_addr);
+        assert_eq!(ex_kp.public_key().scheme, SignatureScheme::SlhDsa);
+        assert_eq!(ex_b, Some(explicit_bind));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn s6_active_account_registry_maps_distinct_network_profiles_without_global_cli_network() {
+        let master = [0xE4u8; 32];
+        let main_seed =
+            xcr_sdk::wallet_keys::network_seed_zeroizing(&master, NetworkProfile::Mainnet);
+        let test_seed =
+            xcr_sdk::wallet_keys::network_seed_zeroizing(&master, NetworkProfile::TestnetBeta);
+        let dev_seed =
+            xcr_sdk::wallet_keys::network_seed_zeroizing(&master, NetworkProfile::LocalDevnet);
+        let wallet_path = PathBuf::from("nonexistent_s6_iso.wallet");
+
+        register_active_account_wallet_for_network(
+            main_seed.as_bytes(),
+            wallet_path.clone(),
+            NetworkProfile::Mainnet,
+        );
+        register_active_account_wallet_for_network(
+            test_seed.as_bytes(),
+            wallet_path.clone(),
+            NetworkProfile::TestnetBeta,
+        );
+        register_active_account_wallet_for_network(
+            dev_seed.as_bytes(),
+            wallet_path.clone(),
+            NetworkProfile::LocalDevnet,
+        );
+
+        assert_eq!(
+            registered_active_account_wallet(main_seed.as_bytes()),
+            Some((wallet_path.clone(), NetworkProfile::Mainnet))
+        );
+        assert_eq!(
+            registered_active_account_wallet(test_seed.as_bytes()),
+            Some((wallet_path.clone(), NetworkProfile::TestnetBeta))
+        );
+        assert_eq!(
+            registered_active_account_wallet(dev_seed.as_bytes()),
+            Some((wallet_path.clone(), NetworkProfile::LocalDevnet))
+        );
+
+        let p_main = account_binding_path_for_network(&wallet_path, NetworkProfile::Mainnet);
+        let p_test = account_binding_path_for_network(&wallet_path, NetworkProfile::TestnetBeta);
+        let p_dev = account_binding_path_for_network(&wallet_path, NetworkProfile::LocalDevnet);
+        assert_ne!(p_main, p_test);
+        assert_ne!(p_main, p_dev);
+        assert_ne!(p_test, p_dev);
+        assert!(
+            p_test
+                .to_string_lossy()
+                .ends_with(".testnet.accountbinding")
+        );
+        assert!(p_dev.to_string_lossy().ends_with(".devnet.accountbinding"));
     }
 }

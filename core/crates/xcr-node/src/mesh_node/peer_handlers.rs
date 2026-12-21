@@ -42,6 +42,22 @@
 use super::*;
 
 impl NodeState {
+    /// Resolves the canonical consensus validator `Address` for an established peer (`CR-15`),
+    /// consulting `self.peers.v4_validator_addrs` for post-lattice Handshake V4 sessions whose
+    /// agile transport identity differs from their consensus validator identity.
+    pub(super) fn effective_peer_validator_addr(
+        &self,
+        sock: SocketAddr,
+        session: &EstablishedPeer,
+    ) -> Address {
+        let canon = xcr_p2p::canonical_peer_addr(sock);
+        self.peers
+            .v4_validator_addrs
+            .get(&canon)
+            .copied()
+            .unwrap_or(session.address)
+    }
+
     /// Returns whether the peer at `(sock, peer_id)` matches any member in `committee` (either
     /// directly via `peer_id` or via a verified Handshake V4 committee validator binding in
     /// `self.peers.v4_validator_addrs`, `RB3-MED-02`).
@@ -61,16 +77,91 @@ impl NodeState {
             .is_some_and(|val_addr| committee.get_member(val_addr).is_some())
     }
 
-    /// Resolves any previously authenticated validator `Address` that shares the exact same
-    /// Noise `static_x25519` public key (derived deterministically from the peer's master seed
-    /// across both V3 and V4 identities, `RB3-MED-02`).
-    fn resolve_validator_addr_by_static_x25519(&self, static_x25519: &[u8; 32]) -> Option<Address> {
+    /// Resolves a verified consensus validator `Address` for a Handshake V4 peer, checking
+    /// cryptographically verified `(static_x25519, agile_addr)` dual-key bindings first and
+    /// falling back to any distinct DHT descriptor sharing the same Noise `static_x25519` key
+    /// (`RB3-MED-02`, `C3`).
+    pub(super) fn resolve_validator_addr_for_v4(
+        &self,
+        static_x25519: &[u8; 32],
+        agile_addr: Address,
+    ) -> Option<Address> {
+        if let Some(&val_addr) = self
+            .peers
+            .verified_v4_bindings
+            .get(&(*static_x25519, agile_addr))
+        {
+            return Some(val_addr);
+        }
         self.peers
             .dht
             .all_peers()
             .into_iter()
-            .find(|desc| desc.static_x25519 == *static_x25519)
+            .find(|desc| desc.static_x25519 == *static_x25519 && desc.address != agile_addr)
             .map(|desc| desc.address)
+    }
+
+    /// Returns `true` when `sock` is actively suppressed as an alternate/NAT-reflexive socket
+    /// for a peer that currently holds a healthy greeted session on another socket (`C3`).
+    pub(super) fn is_suppressed_alt_socket(&self, sock: &SocketAddr, now: Instant) -> bool {
+        let canon = xcr_p2p::canonical_peer_addr(*sock);
+        let Some(&(peer_id, suppressed_at)) = self.peers.peer_alt_sockets.get(&canon) else {
+            return false;
+        };
+        if now.saturating_duration_since(suppressed_at) >= ALT_SOCKET_SUPPRESS_TTL {
+            return false;
+        }
+        self.peers.sessions.iter().any(|(&s, p)| {
+            s != canon
+                && p.address == peer_id
+                && p.hello.is_some()
+                && now.saturating_duration_since(p.last_heard) < SAME_ID_HEALTHY_WINDOW
+        })
+    }
+
+    /// Records `sock` as a suppressed alternate socket for `peer_id` under LRU-bounded capacity
+    /// [`MAX_ALT_SOCKET_ENTRIES`] (`C3`).
+    pub(super) fn record_peer_alt_socket(
+        &mut self,
+        sock: SocketAddr,
+        peer_id: Address,
+        now: Instant,
+    ) {
+        let canon = xcr_p2p::canonical_peer_addr(sock);
+        if !self.peers.peer_alt_sockets.contains_key(&canon)
+            && self.peers.peer_alt_sockets.len() >= MAX_ALT_SOCKET_ENTRIES
+        {
+            self.peers
+                .peer_alt_sockets
+                .retain(|_, (_, at)| now.saturating_duration_since(*at) < ALT_SOCKET_SUPPRESS_TTL);
+            if self.peers.peer_alt_sockets.len() >= MAX_ALT_SOCKET_ENTRIES
+                && let Some(oldest) = self
+                    .peers
+                    .peer_alt_sockets
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(&k, _)| k)
+            {
+                self.peers.peer_alt_sockets.remove(&oldest);
+            }
+        }
+        self.peers.peer_alt_sockets.insert(canon, (peer_id, now));
+    }
+
+    /// Removes `sock` from `known_targets` unless it is a pinned anchor or configured seed peer
+    /// (`C3`).
+    pub(super) fn remove_non_pinned_target(&mut self, sock: SocketAddr) {
+        let canon = xcr_p2p::canonical_peer_addr(sock);
+        let pinned = self.peers.anchors.contains(&canon)
+            || self
+                .config
+                .cfg
+                .seed_peers
+                .iter()
+                .any(|&s| xcr_p2p::canonical_peer_addr(s) == canon);
+        if !pinned {
+            self.peers.known_targets.remove(&canon);
+        }
     }
 
     /// Whether `peer_id` or `sock` belongs to an active/recent `QuorumCommittee` member, anchor,
@@ -102,12 +193,18 @@ impl NodeState {
             self.peers
                 .hole_punch_relay
                 .unregister_peer(&removed.address);
+            self.peers
+                .peer_alt_sockets
+                .retain(|_, (id, _)| *id != removed.address);
         }
         self.peers.v4_validator_addrs.remove(&canon);
         self.peers.peer_admission.remove_peer(sock);
         self.peers.gossip_outbox.remove_peer(sock);
         self.peers.endpoint.clear_peer_session(&sock);
         self.peers.bundle_sent_to.remove(&sock);
+        // [MD-13]: Evict disconnected peer from swarm release bitfield tracking so stale
+        // bitfields never pin chunk scheduling or leak RAM across peer churn.
+        self.updater.swarm_updater.on_peer_disconnected(sock);
     }
 
     /// Admits an authenticated `EstablishedPeer` into `self.sessions` under strict total
@@ -130,7 +227,12 @@ impl NodeState {
         } else {
             PeerDirection::Inbound
         };
-        if self.peers.peer_admission.is_banned(src, now_ms) {
+        if self.peers.peer_admission.is_banned(src, now_ms)
+            || self
+                .peers
+                .peer_admission
+                .is_identity_banned(&Hash32(peer.address.0), now_ms)
+        {
             return false;
         }
         let protected = self.is_protected_session_peer(&src, &peer.address);
@@ -165,12 +267,18 @@ impl NodeState {
                 .complete_rekey_from_session(peer.session, now)
                 .is_ok()
             {
+                // S4-03 / CR-11: Preserve `existing.hello` when `peer_id` matches so seamless
+                // proactive rekey never drops the peer out of ready/eligible traffic for a `Hello`
+                // RTT, while unconditionally clearing `hello_sent` / `last_hello_sent` /
+                // `bundle_sent_to` so a restarted peer on the same socket immediately receives our
+                // `Hello`, `ValidatorKeyBundle`, and `SwarmBitfield` without a 10-minute blacklist!
                 existing.last_heard = now;
                 existing.outbound = retain_outbound_pref;
-                existing.hello = None;
                 existing.hello_sent = false;
+                existing.last_hello_sent = None;
                 existing.hello_sent_at = now;
                 existing.since = now;
+                self.peers.bundle_sent_to.remove(&src);
                 self.peers.endpoint.set_peer_session_keys(
                     src,
                     session_secret,
@@ -185,6 +293,21 @@ impl NodeState {
                 self.peers.dial_failures.remove(&src);
                 return true;
             }
+            return false;
+        }
+
+        // [C3]: If `peer_address` already holds a healthy greeted session on another socket,
+        // suppress this alternate/NAT-reflexive socket instead of evicting the healthy session in
+        // a ping-pong handshake storm.
+        let has_healthy_other_socket = self.peers.sessions.iter().any(|(&s_addr, existing)| {
+            s_addr != src
+                && existing.address == peer_address
+                && existing.hello.is_some()
+                && now.saturating_duration_since(existing.last_heard) < SAME_ID_HEALTHY_WINDOW
+        });
+        if has_healthy_other_socket {
+            self.record_peer_alt_socket(src, peer_address, now);
+            self.remove_non_pinned_target(src);
             return false;
         }
 
@@ -326,6 +449,8 @@ impl NodeState {
             self.peers.peer_admission.remove_peer(*victim);
             self.peers.gossip_outbox.remove_peer(*victim);
             self.peers.endpoint.clear_peer_session(victim);
+            self.peers.bundle_sent_to.remove(victim);
+            self.updater.swarm_updater.on_peer_disconnected(*victim);
         }
 
         if !self.peers.sessions.contains_key(&src) {
@@ -354,7 +479,9 @@ impl NodeState {
         }
         self.peers.dial_failures.remove(&src);
 
-        // One identity, one socket: drop the previous ones now that this one is in the table.
+        // One identity, one socket: drop the previous stale/pre-hello sockets now that this one
+        // is in the table, un-suppress `src`, and suppress the superseded old sockets (`C3`).
+        self.peers.peer_alt_sockets.remove(&src);
         let stale_same_id: Vec<SocketAddr> = self
             .peers
             .sessions
@@ -370,6 +497,10 @@ impl NodeState {
             self.peers.peer_admission.remove_peer(old_sock);
             self.peers.gossip_outbox.remove_peer(old_sock);
             self.peers.endpoint.clear_peer_session(&old_sock);
+            self.peers.bundle_sent_to.remove(&old_sock);
+            self.updater.swarm_updater.on_peer_disconnected(old_sock);
+            self.record_peer_alt_socket(old_sock, peer_address, now);
+            self.remove_non_pinned_target(old_sock);
         }
         true
     }
@@ -519,7 +650,9 @@ impl NodeState {
                     cookie,
                     init: init_msg,
                 } => {
-                    if !self.peers.endpoint.verify_cookie(src, &cookie) {
+                    if !self.peers.endpoint.verify_cookie(src, &cookie)
+                        || self.is_suppressed_alt_socket(&src, Instant::now())
+                    {
                         return Ok(Flow::Continue);
                     }
                     // Both dialled at once: the side with the smaller fresh key stays the
@@ -580,17 +713,28 @@ impl NodeState {
                         if remote_addr != self.identity.local_address {
                             self.peers.pending_handshakes.remove(&src);
                             let now = Instant::now();
+                            let session_seed = *cipher.session_id.as_bytes();
                             let peer = EstablishedPeer {
                                 address: remote_addr,
                                 static_x25519: remote.static_pub,
-                                session: xcr_p2p::Session::with_default_policy(cipher, now),
+                                session: xcr_p2p::Session::with_default_policy_jittered(
+                                    cipher,
+                                    now,
+                                    session_seed,
+                                ),
                                 last_heard: now,
                                 hello: None,
                                 hello_sent: false,
                                 hello_sent_at: now,
+                                last_hello_sent: None,
                                 since: now,
                                 outbound: false,
                             };
+                            let was_rekey = self
+                                .peers
+                                .sessions
+                                .get(&xcr_p2p::canonical_peer_addr(src))
+                                .is_some_and(|e| e.address == remote_addr);
                             if self.admit_established_session(src, peer) {
                                 self.record_peer_seen(remote_addr, Instant::now());
                                 self.peers.bundle_sent_to.remove(&src);
@@ -601,6 +745,11 @@ impl NodeState {
                                     ChannelTag::P2pHandshake,
                                     &reply_payload,
                                 );
+                                // [CR-11]: Immediately emit `Hello` on in-place rekey so a
+                                // restarted initiator receives `Hello` right behind Flight 3.
+                                if was_rekey {
+                                    self.send_hello(src);
+                                }
                             }
                         }
                     }
@@ -630,14 +779,20 @@ impl NodeState {
                         let remote_addr = remote.address();
                         self.peers.inbound_handshakes.forget(&src);
                         let now = Instant::now();
+                        let session_seed = *cipher.session_id.as_bytes();
                         let peer = EstablishedPeer {
                             address: remote_addr,
                             static_x25519: remote.static_pub,
-                            session: xcr_p2p::Session::with_default_policy(cipher, now),
+                            session: xcr_p2p::Session::with_default_policy_jittered(
+                                cipher,
+                                now,
+                                session_seed,
+                            ),
                             last_heard: now,
                             hello: None,
                             hello_sent: false,
                             hello_sent_at: now,
+                            last_hello_sent: None,
                             since: now,
                             outbound: true,
                         };
@@ -690,8 +845,29 @@ impl NodeState {
         let local_agile_addr = self.identity.agile_identity.address();
         match pkt {
             xcr_p2p::HandshakePacketV4::Init { cookie, init } => {
-                if !self.peers.endpoint.verify_cookie(src, &cookie) {
+                if !self.peers.endpoint.verify_cookie(src, &cookie)
+                    || self.is_suppressed_alt_socket(&src, now)
+                {
                     return Ok(Flow::Continue);
+                }
+                // V3-parity simultaneous-open tie-breaker (`C3`, `MD-12`): the side with the
+                // smaller fresh ephemeral X25519 key stays the initiator, and so does a side that
+                // has already processed Flight 2 (`chosen_suite.is_some()` or answered V3).
+                let canon_src = xcr_p2p::canonical_peer_addr(src);
+                if let Some(ours) = self.peers.pending_handshakes_v4.get(&canon_src) {
+                    if ours.chosen_suite.is_some()
+                        || ours.state.is_none()
+                        || ours.ephemeral_pub <= init.ephemeral_pub
+                    {
+                        return Ok(Flow::Continue);
+                    }
+                    self.peers.pending_handshakes_v4.remove(&canon_src);
+                }
+                if let Some((ours_v3, _)) = self.peers.pending_handshakes.get(&canon_src) {
+                    if ours_v3.answered() || *ours_v3.ephemeral_pub() <= init.ephemeral_pub {
+                        return Ok(Flow::Continue);
+                    }
+                    self.peers.pending_handshakes.remove(&canon_src);
                 }
                 self.peers.handshake_counter = self.peers.handshake_counter.wrapping_add(1);
                 let ent = domain_hash(
@@ -748,22 +924,33 @@ impl NodeState {
                         self.peers.pending_handshakes.remove(&src);
                         self.peers.pending_handshakes_v4.remove(&canon_src);
                         if let Some(val_addr) =
-                            self.resolve_validator_addr_by_static_x25519(&remote.static_pub)
+                            self.resolve_validator_addr_for_v4(&remote.static_pub, remote_addr)
                         {
                             self.peers.v4_validator_addrs.insert(canon_src, val_addr);
                         }
                         let session_now = Instant::now();
+                        let session_seed = *cipher.session_id.as_bytes();
                         let peer = EstablishedPeer {
                             address: remote_addr,
                             static_x25519: remote.static_pub,
-                            session: xcr_p2p::Session::with_default_policy(cipher, session_now),
+                            session: xcr_p2p::Session::with_default_policy_jittered(
+                                cipher,
+                                session_now,
+                                session_seed,
+                            ),
                             last_heard: session_now,
                             hello: None,
                             hello_sent: false,
                             hello_sent_at: session_now,
+                            last_hello_sent: None,
                             since: session_now,
                             outbound: false,
                         };
+                        let was_rekey = self
+                            .peers
+                            .sessions
+                            .get(&canon_src)
+                            .is_some_and(|e| e.address == remote_addr);
                         if self.admit_established_session(src, peer) {
                             self.record_peer_seen(remote_addr, session_now);
                             self.peers.bundle_sent_to.remove(&src);
@@ -774,6 +961,9 @@ impl NodeState {
                                 ChannelTag::P2pHandshake,
                                 &reply_payload,
                             );
+                            if was_rekey {
+                                self.send_hello(src);
+                            }
                         } else {
                             self.peers.v4_validator_addrs.remove(&canon_src);
                         }
@@ -817,19 +1007,25 @@ impl NodeState {
                             let remote_addr = remote.address();
                             self.peers.inbound_handshakes.forget(&src);
                             if let Some(val_addr) =
-                                self.resolve_validator_addr_by_static_x25519(&remote.static_pub)
+                                self.resolve_validator_addr_for_v4(&remote.static_pub, remote_addr)
                             {
                                 self.peers.v4_validator_addrs.insert(canon_src, val_addr);
                             }
                             let session_now = Instant::now();
+                            let session_seed = *cipher.session_id.as_bytes();
                             let peer = EstablishedPeer {
                                 address: remote_addr,
                                 static_x25519: remote.static_pub,
-                                session: xcr_p2p::Session::with_default_policy(cipher, session_now),
+                                session: xcr_p2p::Session::with_default_policy_jittered(
+                                    cipher,
+                                    session_now,
+                                    session_seed,
+                                ),
                                 last_heard: session_now,
                                 hello: None,
                                 hello_sent: false,
                                 hello_sent_at: session_now,
+                                last_hello_sent: None,
                                 since: session_now,
                                 outbound: true,
                             };
@@ -895,7 +1091,9 @@ impl NodeState {
         if std::mem::replace(&mut peer.hello_sent, true) {
             return;
         }
-        peer.hello_sent_at = Instant::now();
+        let now = Instant::now();
+        peer.hello_sent_at = now;
+        peer.last_hello_sent = Some(now);
         let hello = P2pMessage::Hello {
             chain_id_hash: hello_chain_id_hash(
                 self.config.cfg.network.chain_id(),
@@ -977,9 +1175,19 @@ impl NodeState {
             return Ok(Flow::Continue);
         };
         let first = peer.hello.is_none();
+        let needs_intro = first || !self.peers.bundle_sent_to.contains(&src);
         peer.hello = Some((protocol_version, max_known_version, build_number));
-        if first {
-            // Ours may have been lost on the way: answer its first `Hello` with ours again.
+        const HELLO_RESEND: Duration = Duration::from_millis(500);
+        if needs_intro
+            || !peer.hello_sent
+            || peer.hello_sent_at.elapsed() >= HELLO_RESEND
+            || peer
+                .last_hello_sent
+                .is_none_or(|t| t.elapsed() >= HELLO_RESEND)
+        {
+            // [CR-11] / [S4-03]: Always reply with our `Hello` when `!peer.hello_sent`, after
+            // session rotation (`needs_intro`), or past the 500 ms resend guard so a restarted
+            // peer re-handshaking on the same socket NEVER hits a 10-minute blacklist!
             peer.hello_sent = false;
         }
         // Same network and run: now it may be found, dialled again and synced from.
@@ -1024,7 +1232,8 @@ impl NodeState {
         self.peers.hello_backoff.remove(&src);
         self.peers.dial_failures.remove(&src);
         self.send_hello(src);
-        if first {
+        self.flush_pending_dial_rpcs(src);
+        if needs_intro {
             // Advertise our verified 32 KiB release swarm bitfields (`[S3-10]`, CW4b) so peers
             // immediately know which chunks we can seed without round-trip probing.
             for bitfield in self.updater.swarm_updater.local_swarm_bitfields() {
@@ -1214,8 +1423,11 @@ impl NodeState {
             if let Some(target_desc) = self.peers.dht.get_peer(&target_peer)
                 && let Some(caller_session) = self.peers.sessions.get(&src)
             {
+                // [CR-15]: Use `effective_peer_validator_addr` so V4 peers with distinct agile/
+                // validator identities advertise their canonical validator address in rendezvous.
+                let caller_addr = self.effective_peer_validator_addr(src, caller_session);
                 let caller_desc =
-                    PeerDescriptor::new(caller_session.address, caller_session.static_x25519, src);
+                    PeerDescriptor::new(caller_addr, caller_session.static_x25519, src);
                 let target_sock = target_desc.socket_addr;
                 let to_caller = P2pMessage::HolePunchRendezvous { peer: target_desc };
                 let to_target = P2pMessage::HolePunchRendezvous { peer: caller_desc };
@@ -1323,7 +1535,7 @@ impl NodeState {
                 .peers
                 .sessions
                 .get(&canon_src)
-                .map(|s| s.address)
+                .map(|s| self.effective_peer_validator_addr(canon_src, s))
                 .unwrap_or(Address::ZERO);
             let (lo, hi) = if self.identity.local_address.0 <= peer.address.0 {
                 (self.identity.local_address.0, peer.address.0)
@@ -1429,13 +1641,19 @@ impl NodeState {
             return Ok(Flow::Continue);
         };
         let now = Instant::now();
-        for peer_desc in &closest_peers {
-            self.consider_kademlia_peer_candidate(src, peer_desc.socket_addr, false);
+        // [HI-21]: Filter `closest_peers` with `is_kademlia_peer_ssrf_safe` and `can_dial` BEFORE
+        // feeding them to `kademlia_driver`, preventing hop-2+ SSRF / amplification dialing!
+        let mut safe_closest = Vec::with_capacity(closest_peers.len());
+        for peer_desc in closest_peers {
+            if self.is_kademlia_peer_ssrf_safe(src, peer_desc.socket_addr) {
+                self.consider_kademlia_peer_candidate(src, peer_desc.socket_addr, false);
+                safe_closest.push(peer_desc);
+            }
         }
         let (next_rpcs, _done) =
             self.peers
                 .kademlia_driver
-                .on_find_node_reply(query_id, responder, closest_peers, now);
+                .on_find_node_reply(query_id, responder, safe_closest, now);
         self.dispatch_kademlia_rpcs(next_rpcs);
         Ok(Flow::Continue)
     }
@@ -1461,23 +1679,73 @@ impl NodeState {
             .endpoint_store
             .put_from(record.clone(), Some(src), now)
         {
-            // [RB3-MED-02]: If this cryptographically verified validator endpoint record directly
-            // names `src`, bind `target_addr` as `src`'s verified committee validator address so
-            // `SLH-DSA-256s` V4 sessions keep full committee protection & priority queueing.
+            // [RB3-MED-02] / [C3]: Bind `target_addr` as `src`'s verified committee validator
+            // address when proven either via dual-key binding (`relay_peers == [Address(static_x25519),
+            // session_addr]` signed by `target_addr`, working cleanly behind NAT/relays) OR via
+            // direct socket match (`direct_addrs` contains `canon_src`), while enforcing anti-Sybil
+            // 1 healthy V4 session per `target_addr`.
             let canon_src = xcr_p2p::canonical_peer_addr(src);
-            if record
-                .direct_addrs
-                .iter()
-                .any(|&a| xcr_p2p::canonical_peer_addr(a) == canon_src)
-                && self.peers.sessions.contains_key(&canon_src)
+            if let Some((session_addr, session_static_x25519)) = self
+                .peers
+                .sessions
+                .get(&canon_src)
+                .map(|p| (p.address, p.static_x25519))
             {
-                self.peers.v4_validator_addrs.insert(canon_src, target_addr);
-                if let Some(peer_addr) = self.peers.sessions.get(&canon_src).map(|p| p.address)
-                    && self.is_protected_session_peer(&canon_src, &peer_addr)
-                {
-                    self.peers.endpoint.set_peer_protected(canon_src, true);
+                let dual_key_proven = session_addr != target_addr
+                    && record.relay_peers.len() == 2
+                    && record.relay_peers[0] == Address::from_bytes(session_static_x25519)
+                    && record.relay_peers[1] == session_addr;
+                let direct_addr_proven = record
+                    .direct_addrs
+                    .iter()
+                    .any(|&a| xcr_p2p::canonical_peer_addr(a) == canon_src);
+                if dual_key_proven || direct_addr_proven {
+                    let another_healthy_bound =
+                        self.peers
+                            .v4_validator_addrs
+                            .iter()
+                            .any(|(&other_sock, &bound_val)| {
+                                other_sock != canon_src
+                                    && bound_val == target_addr
+                                    && self.peers.sessions.get(&other_sock).is_some_and(|p| {
+                                        p.hello.is_some()
+                                            && now.saturating_duration_since(p.last_heard)
+                                                < SAME_ID_HEALTHY_WINDOW
+                                    })
+                            });
+                    if !another_healthy_bound {
+                        let stale_sockets: Vec<SocketAddr> = self
+                            .peers
+                            .v4_validator_addrs
+                            .iter()
+                            .filter(|&(&other_sock, &bound_val)| {
+                                other_sock != canon_src && bound_val == target_addr
+                            })
+                            .map(|(&s, _)| s)
+                            .collect();
+                        for old_sock in stale_sockets {
+                            self.peers.v4_validator_addrs.remove(&old_sock);
+                        }
+                        self.peers.v4_validator_addrs.insert(canon_src, target_addr);
+                        if dual_key_proven {
+                            let binding_key = (session_static_x25519, session_addr);
+                            if !self.peers.verified_v4_bindings.contains_key(&binding_key)
+                                && self.peers.verified_v4_bindings.len() >= MAX_ESTABLISHED_SESSIONS
+                                && let Some(evict_key) =
+                                    self.peers.verified_v4_bindings.keys().next().copied()
+                            {
+                                self.peers.verified_v4_bindings.remove(&evict_key);
+                            }
+                            self.peers
+                                .verified_v4_bindings
+                                .insert(binding_key, target_addr);
+                        }
+                        if self.is_protected_session_peer(&canon_src, &session_addr) {
+                            self.peers.endpoint.set_peer_protected(canon_src, true);
+                        }
+                        self.sync_committee_transport_priority();
+                    }
                 }
-                self.sync_committee_transport_priority();
             }
             // If this record belongs to an active committee member, immediately prioritize dialing
             // its verified direct endpoint for committee full-mesh convergence (`[S3-02]`).
@@ -1550,14 +1818,20 @@ impl NodeState {
         };
         let now = Instant::now();
         self.peers.sync_kademlia_epoch(self.consensus.active_epoch);
-        for peer_desc in &closer_peers {
-            self.consider_kademlia_peer_candidate(src, peer_desc.socket_addr, false);
+        // [HI-21]: Filter `closer_peers` for SSRF safety and dialability BEFORE passing into
+        // `kademlia_driver.on_endpoint_record_reply`!
+        let mut safe_closer = Vec::with_capacity(closer_peers.len());
+        for peer_desc in closer_peers {
+            if self.is_kademlia_peer_ssrf_safe(src, peer_desc.socket_addr) {
+                self.consider_kademlia_peer_candidate(src, peer_desc.socket_addr, false);
+                safe_closer.push(peer_desc);
+            }
         }
         let (next_rpcs, done) = self.peers.kademlia_driver.on_endpoint_record_reply(
             query_id,
             responder,
             record,
-            closer_peers,
+            safe_closer,
             now,
         );
         self.dispatch_kademlia_rpcs(next_rpcs);
@@ -1770,6 +2044,27 @@ impl NodeState {
         sent_req && sent_relay
     }
 
+    /// Checks whether a Kademlia-suggested `candidate` from `src` is safe to admit and dial
+    /// without SSRF into loopback/private/link-local addresses (`HI-21`).
+    fn is_kademlia_peer_ssrf_safe(&self, src: SocketAddr, candidate: SocketAddr) -> bool {
+        let canon = xcr_p2p::canonical_peer_addr(candidate);
+        if canon == self.peers.actual_bind || !self.peers.endpoint.can_dial(&canon) {
+            return false;
+        }
+        // [HI-21]: A public remote peer MUST NEVER inject loopback, RFC1918, or link-local
+        // addresses on ANY network profile (including LocalDevnet).
+        if xcr_p2p::is_public_ip(&src.ip()) && !xcr_p2p::is_public_ip(&canon.ip()) {
+            return false;
+        }
+        if self.config.cfg.network == NetworkProfile::LocalDevnet {
+            return true;
+        }
+        (!canon.ip().is_loopback() || src.ip().is_loopback())
+            && (xcr_p2p::kademlia_table::is_routable_dht_ip(&canon.ip())
+                || (!xcr_p2p::is_public_ip(&self.peers.actual_bind.ip())
+                    && !xcr_p2p::is_public_ip(&src.ip())))
+    }
+
     fn consider_kademlia_peer_candidate(
         &mut self,
         src: SocketAddr,
@@ -1777,13 +2072,7 @@ impl NodeState {
         is_committee: bool,
     ) {
         let canon = xcr_p2p::canonical_peer_addr(candidate);
-        if canon == self.peers.actual_bind || !self.peers.endpoint.can_dial(&canon) {
-            return;
-        }
-        let ssrf_safe = self.config.cfg.network == NetworkProfile::LocalDevnet
-            || ((!canon.ip().is_loopback() || src.ip().is_loopback())
-                && (!xcr_p2p::is_public_ip(&src.ip()) || xcr_p2p::is_public_ip(&canon.ip())));
-        if !ssrf_safe {
+        if !self.is_kademlia_peer_ssrf_safe(src, canon) {
             return;
         }
         if (is_committee || self.peers.known_targets.len() < MAX_KNOWN_TARGETS)
@@ -1802,7 +2091,45 @@ impl NodeState {
         }
     }
 
+    /// Flushes any queued hop-2+ Kademlia RPCs (`PendingDialRpc`, `S4-13`) targeting `peer` as
+    /// soon as its encrypted session completes `Hello`.
+    pub(super) fn flush_pending_dial_rpcs(&mut self, peer: SocketAddr) {
+        const PENDING_DIAL_RPC_TTL: Duration = Duration::from_secs(15);
+        let canon = xcr_p2p::canonical_peer_addr(peer);
+        let now = Instant::now();
+        let mut to_send = Vec::new();
+        let mut keep = VecDeque::with_capacity(self.peers.pending_dial_rpcs.len());
+        while let Some((target, msg, queued_at)) = self.peers.pending_dial_rpcs.pop_front() {
+            if now.saturating_duration_since(queued_at) >= PENDING_DIAL_RPC_TTL {
+                continue;
+            }
+            if target == canon {
+                to_send.push(msg);
+            } else {
+                keep.push_back((target, msg, queued_at));
+            }
+        }
+        self.peers.pending_dial_rpcs = keep;
+        for msg in to_send {
+            let _ = send_encrypted(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                canon,
+                &msg,
+            );
+        }
+    }
+
     fn dispatch_kademlia_rpcs(&mut self, rpcs: Vec<xcr_p2p::OutboundKademliaRpc>) {
+        const MAX_PENDING_DIAL_RPCS: usize = 64;
+        const MAX_PENDING_KAD_DIALS: usize = 16;
+        const PENDING_DIAL_RPC_TTL: Duration = Duration::from_secs(15);
+        let now = Instant::now();
+        let now_ms = self.elapsed_boot_ms();
+        self.peers.pending_dial_rpcs.retain(|(_, _, queued_at)| {
+            now.saturating_duration_since(*queued_at) < PENDING_DIAL_RPC_TTL
+        });
+        let mut new_dials_this_pass = 0usize;
         for rpc in rpcs {
             let sock = xcr_p2p::canonical_peer_addr(rpc.to_peer.socket_addr);
             if self
@@ -1817,11 +2144,87 @@ impl NodeState {
                     sock,
                     &rpc.message,
                 );
-            } else if sock != self.peers.actual_bind
-                && self.peers.endpoint.can_dial(&sock)
-                && self.peers.known_targets.len() < MAX_KNOWN_TARGETS
-            {
-                self.peers.known_targets.insert(sock);
+            } else {
+                // [HI-21]: Enforce strict SSRF, subnet-admission, ban-table, dial-failure backoff,
+                // and bounded pending-dial caps on EVERY hop-2+ on-demand Kademlia dial!
+                let ssrf_safe = self.config.cfg.network == NetworkProfile::LocalDevnet
+                    || (!sock.ip().is_loopback()
+                        && (xcr_p2p::is_public_ip(&sock.ip())
+                            || !xcr_p2p::is_public_ip(&self.peers.actual_bind.ip())));
+                let dial_backed_off = self
+                    .peers
+                    .dial_failures
+                    .get(&sock)
+                    .is_some_and(|&(_count, next_allowed)| now < next_allowed);
+                let pending_dials = self.peers.cookie_requested_at.len()
+                    + self.peers.pending_handshakes.len()
+                    + self.peers.pending_handshakes_v4.len();
+                if sock == self.peers.actual_bind
+                    || !self.peers.endpoint.can_dial(&sock)
+                    || !ssrf_safe
+                    || self.is_suppressed_alt_socket(&sock, now)
+                    || self.peers.peer_admission.is_banned(sock, now_ms)
+                    || dial_backed_off
+                    || !peer_subnet_admission_allowed(
+                        sock,
+                        self.peers.sessions.keys(),
+                        &self.config.cfg.seed_peers,
+                    )
+                {
+                    continue;
+                }
+                if self.peers.known_targets.len() < MAX_KNOWN_TARGETS
+                    && peer_subnet_admission_allowed(
+                        sock,
+                        &self.peers.known_targets,
+                        &self.config.cfg.seed_peers,
+                    )
+                {
+                    self.peers.known_targets.insert(sock);
+                }
+                // S4-13: Queue the hop-2+ RPC in the bounded `pending_dial_rpcs` table (`<= 64`)
+                // and kick off a bounded on-demand dial so multi-hop Kademlia lookups converge
+                // without opening an amplification vector.
+                while self.peers.pending_dial_rpcs.len() >= MAX_PENDING_DIAL_RPCS {
+                    self.peers.pending_dial_rpcs.pop_front();
+                }
+                self.peers
+                    .pending_dial_rpcs
+                    .push_back((sock, rpc.message, now));
+                if pending_dials.saturating_add(new_dials_this_pass) >= MAX_PENDING_KAD_DIALS {
+                    continue;
+                }
+                if !self.peers.sessions.contains_key(&sock)
+                    && !self.peers.pending_handshakes.contains_key(&sock)
+                    && !self.peers.pending_handshakes_v4.contains_key(&sock)
+                    && !self.peers.cookie_requested_at.contains_key(&sock)
+                    && !self.peers.hello_backoff.contains_key(&sock)
+                {
+                    new_dials_this_pass += 1;
+                    if self.peers.endpoint.peer_cookie(&sock).is_none() {
+                        if self.peers.endpoint.request_cookie(sock).is_ok() {
+                            self.peers.cookie_requested_at.insert(sock, now);
+                        }
+                    } else if self.identity.prefer_handshake_v4 {
+                        let _ = initiate_handshake_v4(
+                            &mut self.peers.endpoint,
+                            &self.identity.agile_identity,
+                            self.peers.inbound_handshakes.network_id(),
+                            sock,
+                            &mut self.peers.pending_handshakes_v4,
+                            &mut self.peers.handshake_counter,
+                        );
+                    } else {
+                        let _ = initiate_handshake(
+                            &mut self.peers.endpoint,
+                            &self.identity.identity,
+                            self.peers.inbound_handshakes.network_id(),
+                            sock,
+                            &mut self.peers.pending_handshakes,
+                            &mut self.peers.handshake_counter,
+                        );
+                    }
+                }
             }
         }
     }
@@ -1848,17 +2251,22 @@ impl NodeState {
         let mut direct_addrs = Vec::with_capacity(2);
         if let Some(ext) = ext_opt {
             let canon_ext = xcr_p2p::canonical_peer_addr(ext);
-            if canon_ext.port() != 0 {
+            if canon_ext.port() != 0 && xcr_p2p::kademlia_table::is_routable_dht_ip(&canon_ext.ip())
+            {
                 direct_addrs.push(canon_ext);
             }
         }
         let canon_bind = xcr_p2p::canonical_peer_addr(self.peers.actual_bind);
-        if canon_bind.port() != 0 && !direct_addrs.contains(&canon_bind) {
+        if canon_bind.port() != 0
+            && xcr_p2p::kademlia_table::is_routable_dht_ip(&canon_bind.ip())
+            && !direct_addrs.contains(&canon_bind)
+        {
             direct_addrs.push(canon_bind);
         }
-        if direct_addrs.is_empty() {
-            return;
-        }
+        let relay_peers = vec![
+            Address::from_bytes(self.identity.agile_identity.static_pub()),
+            self.identity.agile_identity.address(),
+        ];
         self.peers.endpoint_publish_seq = self.peers.endpoint_publish_seq.saturating_add(1);
         let mut record = xcr_p2p::PeerEndpointRecord {
             address: self.identity.local_address,
@@ -1866,7 +2274,7 @@ impl NodeState {
             seq: self.peers.endpoint_publish_seq,
             nat_kind,
             direct_addrs,
-            relay_peers: Vec::new(),
+            relay_peers,
             public_key: self.identity.local_val_pk,
             signature: Vec::new(),
         };
@@ -1901,9 +2309,13 @@ impl NodeState {
         }) {
             return;
         }
+        let now_dial = Instant::now();
         for &raw_addr in &record.direct_addrs {
             let addr = xcr_p2p::canonical_peer_addr(raw_addr);
-            if addr == self.peers.actual_bind || !self.peers.endpoint.can_dial(&addr) {
+            if addr == self.peers.actual_bind
+                || !self.peers.endpoint.can_dial(&addr)
+                || self.is_suppressed_alt_socket(&addr, now_dial)
+            {
                 continue;
             }
             self.peers.endpoint.set_peer_committee(addr, true);
@@ -2081,6 +2493,19 @@ impl NodeState {
                     }
                 }
             }
+            if self.identity.agile_identity.address() != self.identity.local_address {
+                let ready_targets: Vec<SocketAddr> = self
+                    .peers
+                    .sessions
+                    .iter()
+                    .filter(|(_, p)| p.hello.is_some())
+                    .map(|(&s, _)| s)
+                    .collect();
+                if !ready_targets.is_empty() {
+                    self.publish_v4_validator_endpoint_to(&ready_targets);
+                    self.peers.last_endpoint_publish = Some(now);
+                }
+            }
         }
 
         // 3. Look up & dial missing committee members every 2s via Kademlia `LookupPeerEndpoint`
@@ -2137,7 +2562,9 @@ impl NodeState {
                 self.dispatch_kademlia_rpcs(rpcs);
             }
 
-            // Refresh at most 1 stale Kademlia routing bucket per maintenance cycle (`[S3-09]`).
+            // Refresh at most 1 stale Kademlia routing bucket per maintenance cycle (`[S3-09]`,
+            // `S4-13`), using canonical `KademliaRoutingTable::random_target_in_bucket` so bucket
+            // bit ordering (`bucket_idx = 255 - leading_same`) is never inverted.
             let stale_buckets = self.peers.dht.stale_buckets_to_refresh(
                 now,
                 &self.peers.kademlia_bucket_refreshed,
@@ -2145,19 +2572,49 @@ impl NodeState {
             );
             if let Some(&bucket_idx) = stale_buckets.first() {
                 self.peers.kademlia_bucket_refreshed[bucket_idx] = Some(now);
-                let mut target_bytes = self.identity.local_address.0;
-                let byte_pos = bucket_idx / 8;
-                let bit_pos = 7 - (bucket_idx % 8);
-                if byte_pos < 32 {
-                    target_bytes[byte_pos] ^= 1u8 << bit_pos;
-                }
-                let target = Address::from_bytes(target_bytes);
+                let entropy = xcr_crypto::os_random_32();
+                let target = KademliaRoutingTable::random_target_in_bucket(
+                    &self.identity.local_address,
+                    bucket_idx,
+                    &entropy,
+                );
                 let seeds = self.peers.dht.closest_peers(&target, xcr_p2p::KADEMLIA_K);
                 let (_qid, rpcs) = self
                     .peers
                     .kademlia_driver
                     .start_find_node(target, seeds, now);
                 self.dispatch_kademlia_rpcs(rpcs);
+            }
+
+            // S4-08: Keep `NodeSwarmUpdater` synced with Kademlia network-scale estimate and drain
+            // any completed-seeder `SwarmBitfield` broadcasts promptly.
+            let estimated_nodes = self.estimate_network_nodes();
+            self.updater
+                .swarm_updater
+                .set_estimated_network_nodes(estimated_nodes);
+            if self
+                .updater
+                .swarm_updater
+                .has_pending_seeder_bitfield_broadcast()
+            {
+                let connected: Vec<(SocketAddr, u64)> = self
+                    .peers
+                    .sessions
+                    .iter()
+                    .filter_map(|(&addr, p)| p.hello.map(|(_, _, b)| (addr, b)))
+                    .collect();
+                if !connected.is_empty() {
+                    for (peer_addr, req_msg) in
+                        self.updater.swarm_updater.poll_swarm_requests(&connected)
+                    {
+                        let _ = send_encrypted(
+                            &mut self.peers.endpoint,
+                            &mut self.peers.sessions,
+                            peer_addr,
+                            &req_msg,
+                        );
+                    }
+                }
             }
         }
     }
@@ -2181,14 +2638,15 @@ mod session_reservation_tests {
             hello: Some((1, 1, 1)),
             hello_sent: true,
             hello_sent_at: last_heard,
+            last_hello_sent: Some(last_heard),
             since: last_heard,
             outbound,
         }
     }
 
     fn distinct_subnet_addr(idx: u32) -> SocketAddr {
-        // Distinct `/32` buckets inside RFC 4193 private IPv6 ULA space (`fd00::/8`), giving
-        // 65,536 independent `IpSubnetBucket::V6Slash32` buckets with zero public IPv4 literals.
+        // Distinct `/48` buckets inside RFC 4193 private IPv6 ULA space (`fd00::/8`), giving
+        // 65,536 independent `IpSubnetBucket::V6Slash48` buckets with zero public IPv4 literals.
         SocketAddr::new(
             std::net::IpAddr::V6(std::net::Ipv6Addr::new(
                 0xfd00,
@@ -2212,7 +2670,6 @@ mod session_reservation_tests {
         let dir =
             std::env::temp_dir().join(format!("xcr_h4_outbound_reserve_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
 
         let mut node = build_mesh_node_state(
             MeshPeerConfig {

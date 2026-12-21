@@ -149,7 +149,10 @@ impl DurableWotsLeafSink for LockedFileLeafSink<'_> {
 }
 
 /// Durable per-key WOTS+ leaf counters stored as small files in one directory.
-#[derive(Clone, Debug)]
+///
+/// Intentionally omits `Clone` and `Copy` (matching [`crate::FileForsLeafStore`]) so one-time
+/// leaf store handles cannot be duplicated accidentally.
+#[derive(Debug)]
 pub struct FileLeafStore {
     dir: PathBuf,
 }

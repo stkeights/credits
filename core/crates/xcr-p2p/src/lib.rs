@@ -89,14 +89,15 @@ pub use delay_tolerant_bridge::LocalityBridgeCommit;
 pub use discovery::{
     DEFAULT_CIRCUIT_BYTES_PER_PEER_PER_SEC, DEFAULT_CIRCUIT_GLOBAL_BYTES_PER_SEC,
     DEFAULT_CIRCUIT_PACKETS_PER_PEER_PER_SEC, DEFAULT_COORDINATION_GLOBAL_PER_SEC,
-    DEFAULT_COORDINATION_REQUESTS_PER_PEER_PER_SEC, HOLE_PUNCH_NONCE_SLOT_SECS, HolePunchPlan,
-    HolePunchRelay, KrpcDecodedResponse, LAN_RENDEZVOUS_MAGIC, LAN_RENDEZVOUS_MULTICAST_IPV4,
-    LAN_RENDEZVOUS_PORT, LanRendezvousBeacon, LanRendezvousFrame, MAX_HOLE_PUNCH_RELAY_PEERS,
-    MAX_HOLE_PUNCH_RELAY_PEERS_PER_SUBNET, MainlineDhtNode, MainlineDhtNode6,
-    PUBLIC_MAINLINE_DHT_ROUTERS, RelayDenyReason, RelayForwardAction, SECONDS_PER_UTC_DAY,
-    SIGNED_LAN_BEACON_DOMAIN, SIGNED_LAN_BEACON_MAGIC, SignedLanRendezvousFrame,
-    active_rendezvous_info_hashes, active_slot_hole_punch_nonces,
+    DEFAULT_COORDINATION_REQUESTS_PER_PEER_PER_SEC, DyadicDhtWalkReport,
+    HOLE_PUNCH_NONCE_SLOT_SECS, HolePunchPlan, HolePunchRelay, KrpcDecodedResponse,
+    LAN_RENDEZVOUS_MAGIC, LAN_RENDEZVOUS_MULTICAST_IPV4, LAN_RENDEZVOUS_PORT, LanRendezvousBeacon,
+    LanRendezvousFrame, MAX_HOLE_PUNCH_RELAY_PEERS, MAX_HOLE_PUNCH_RELAY_PEERS_PER_SUBNET,
+    MainlineDhtNode, MainlineDhtNode6, PUBLIC_MAINLINE_DHT_ROUTERS, RelayDenyReason,
+    RelayForwardAction, SECONDS_PER_UTC_DAY, SIGNED_LAN_BEACON_DOMAIN, SIGNED_LAN_BEACON_MAGIC,
+    SignedLanRendezvousFrame, active_rendezvous_info_hashes, active_slot_hole_punch_nonces,
     decode_and_verify_signed_lan_beacon, decode_krpc_peers_and_nodes, derive_slot_hole_punch_nonce,
+    discover_via_dyadic_mainline_dht, discover_via_dyadic_mainline_dht_with_report,
     discover_via_public_mainline_dht, encode_announce_peer, encode_find_node, encode_get_peers,
     encode_get_peers_response, encode_get_peers_response_v6, is_lan_discovery_bind_eligible,
     is_lan_or_loopback_ip, query_mainline_dht_endpoints, rendezvous_info_hash,
@@ -109,10 +110,11 @@ pub use eclipse_guard::{
 pub use handshake::{
     DEFAULT_V4_SUPPORTED_SUITES, HANDSHAKE_V4_TAG_INIT, HANDSHAKE_V4_TAG_INITIATOR_AUTH,
     HANDSHAKE_V4_TAG_RESP, HANDSHAKE_V4_TAG_RESPONDER_AUTH, HANDSHAKE_VERSION_V4,
-    HandshakePacketV4, INBOUND_HANDSHAKE_TTL, InboundHandshakes, InitiatorHandshakeV4, KemSuiteId,
-    MAX_INBOUND_HANDSHAKES, MAX_INBOUND_HANDSHAKES_PER_IP, MAX_INBOUND_HANDSHAKES_PER_SUBNET,
-    NegotiatedHandshakePacket, SUITE_V4_MLKEM768_HYBRID65, SUITE_V4_MLKEM768_SLHDSA256S,
-    SUITE_V4_MLKEM1024_HYBRID87, SUITE_V4_MLKEM1024_SLHDSA256S, VersionedKemEnvelope,
+    HandshakePacketV4, INBOUND_HANDSHAKE_TTL, INBOUND_HANDSHAKE_TTL_SLH_DSA, InboundHandshakes,
+    InitiatorHandshakeV4, KemSuiteId, MAX_INBOUND_HANDSHAKES, MAX_INBOUND_HANDSHAKES_PER_IP,
+    MAX_INBOUND_HANDSHAKES_PER_SUBNET, NegotiatedHandshakePacket, SUITE_V4_MLKEM768_HYBRID65,
+    SUITE_V4_MLKEM768_SLHDSA256S, SUITE_V4_MLKEM1024_HYBRID87, SUITE_V4_MLKEM1024_SLHDSA256S,
+    VersionedKemEnvelope, inbound_handshake_ttl_for_v4_suite,
 };
 pub use kademlia_driver::{
     KADEMLIA_ALPHA, KADEMLIA_HOP_TIMEOUT, KADEMLIA_K, KADEMLIA_QUERY_TIMEOUT, KademliaQueryDriver,
@@ -129,19 +131,22 @@ pub use kademlia_table::{
 };
 pub use loopback_link::{LoopbackEndpoint, LoopbackMessage};
 pub use mainline_dht::{
-    BOOTSTRAP_QUERY_SHARDS, DEFAULT_DHT_SHARDS, DEFAULT_MAINLINE_DHT_ROUTERS,
-    DEFAULT_TARGET_SHARD_ANNOUNCERS, DHT_MIDNIGHT_LOOKAHEAD_SECS, DHT_ROUTERS_FILE,
-    DHT_SHARD_COUNT_MAINNET, DHT_SHARD_COUNT_TESTNET, DHT_SHARD_EPOCH_SECS, DhtBootstrapShardPlan,
-    DhtDiscoveryConfig, MAINLINE_DHT_ROUTERS, MANDATORY_BOOTSTRAP_SHARD, MAX_DHT_FRONTIER,
-    MAX_DHT_FRONTIER_PER_SUBNET, MAX_DHT_SHARDS, MAX_PERSISTED_DHT_ROUTERS,
-    MAX_TARGET_SHARD_ANNOUNCERS, MIN_ADAPTIVE_DHT_SHARDS, MIN_TARGET_SHARD_ANNOUNCERS,
-    XCR_DHT_ROUTERS_ENV, active_dht_utc_days, adaptive_dht_shard_count,
-    configured_mainline_dht_routers, dht_shard_count, encode_get_peers_bep32,
-    encode_get_peers_response_dual, find_and_announce_mainline_dht_peers,
-    find_and_announce_mainline_dht_peers_with_config, load_dht_routers, network_dht_infohash,
-    network_dht_shard_infohash, network_dht_shard_infohash_for_count, parse_dht_router_list,
-    save_dht_routers, select_adaptive_bootstrap_shard_plan, select_bootstrap_shard_plan,
-    should_announce_to_dht,
+    BOOTSTRAP_QUERY_SHARDS, DEFAULT_MAINLINE_DHT_ROUTERS, DEFAULT_TARGET_SHARD_ANNOUNCERS,
+    DHT_DYADIC_TIERS, DHT_MIDNIGHT_LOOKAHEAD_SECS, DHT_ROUTERS_FILE, DHT_SHARD_COUNT_MAINNET,
+    DHT_SHARD_COUNT_TESTNET, DHT_SHARD_EPOCH_SECS, DHT_TARGET_ANNOUNCERS_PER_SHARD,
+    DYADIC_BOOTSTRAP_EARLY_STOP_PEERS, DhtBootstrapShardPlan, DhtDiscoveryConfig, DyadicDhtOutcome,
+    MANDATORY_BOOTSTRAP_SHARD, MAX_DHT_FRONTIER, MAX_DHT_FRONTIER_PER_SUBNET, MAX_DHT_SHARDS,
+    MAX_PERSISTED_DHT_ROUTERS, MAX_TARGET_SHARD_ANNOUNCERS, MIN_ADAPTIVE_DHT_SHARDS,
+    MIN_TARGET_SHARD_ANNOUNCERS, XCR_DHT_ROUTERS_ENV, active_dht_utc_days,
+    adaptive_dht_shard_count, configured_mainline_dht_routers, dht_shard_count,
+    dyadic_cold_bootstrap_query_plan, dyadic_dht_infohash, dyadic_shard_for_node,
+    dyadic_tier_shard_count, encode_get_peers_bep32, encode_get_peers_response_dual,
+    find_and_announce_dyadic_dht_peers, find_and_announce_dyadic_dht_peers_at,
+    find_and_announce_mainline_dht_peers, find_and_announce_mainline_dht_peers_with_config,
+    load_dht_routers, network_dht_infohash, network_dht_shard_infohash,
+    network_dht_shard_infohash_for_count, parse_dht_router_list, save_dht_routers,
+    select_adaptive_bootstrap_shard_plan, select_bootstrap_shard_plan,
+    select_dyadic_announce_targets, should_announce_dyadic_tier, should_announce_to_dht,
 };
 pub use nat_detector::{
     MAX_NAT_OBSERVATIONS, NAT_OBSERVATION_WINDOW, NAT_QUORUM_MIN_PEERS, NatDetector, NatTopology,
@@ -157,7 +162,6 @@ pub use p2p::{
 pub use partition_mode::{PartitionModeController, SettlementConnectivityMode};
 pub use peer_locator::{MultiTransportPeerRecord, TransportLocator};
 pub use rpc::CONTRACT_SEAL_PATIENCE;
-#[allow(deprecated)]
 pub use rpc::contract_op_id;
 pub use rpc::{
     AssetWireRecord, CancellableSendWireRecord, ContractWaitPolicy, DEFAULT_DEAD_PEER_BASE_BACKOFF,
@@ -201,9 +205,9 @@ pub use rpc_vault::{
     VaultInfoWire, VaultQueueWire,
 };
 pub use sketch_reconcile::{
-    EAGER_GOSSIP_FANOUT, GOSSIP_SKETCH_INTERVAL, GossipSketchTracker, build_sketch,
-    compute_short_id, derive_link_sketch_keys, diff_incoming_sketch, resolve_requested_short_ids,
-    siphash24,
+    EAGER_GOSSIP_FANOUT, GOSSIP_SKETCH_INTERVAL, GossipSketchTracker,
+    MAX_LAZY_SKETCH_PEERS_PER_TICK, build_sketch, compute_short_id, derive_link_sketch_keys,
+    diff_incoming_sketch, resolve_requested_short_ids, siphash24,
 };
 pub use transport::{
     COMMITTEE_RECEIVE_QUEUE_DATAGRAMS, DatagramEndpoint, ESTABLISHED_RECEIVE_QUEUE_DATAGRAMS,
@@ -213,9 +217,9 @@ pub use transport::{
     MAX_PREAUTH_COOKIES, MAX_UNKNOWN_PEER_REASSEMBLIES, MAX_UNKNOWN_REASSEMBLIES_PER_IP,
     MAX_UNKNOWN_REASSEMBLIES_PER_SUBNET, MAX_UNKNOWN_REASSEMBLY_BYTES,
     PREAUTH_RPC_RESPONSE_AMPLIFICATION, ParsedFragment, QUIC_UDP_MAGIC, ReassemblyTier,
-    ReceivePriority, ReceiveQueueStats, Session, SessionOpenError, SessionRekeyError,
-    UNAUTH_RECEIVE_QUEUE_DATAGRAMS, Xq02Header, can_dial, can_dial_from, can_dial_mode,
-    canonical_peer_addr, encode_xqf2_fragment, encode_xqf3_fragment, parse_fragment,
+    ReceivePriority, ReceiveQueueStats, SESSION_REKEY_GRACE_MS, Session, SessionOpenError,
+    SessionRekeyError, UNAUTH_RECEIVE_QUEUE_DATAGRAMS, Xq02Header, can_dial, can_dial_from,
+    can_dial_mode, canonical_peer_addr, encode_xqf2_fragment, encode_xqf3_fragment, parse_fragment,
     wire_peer_addr,
 };
 pub use wallet_peers::{

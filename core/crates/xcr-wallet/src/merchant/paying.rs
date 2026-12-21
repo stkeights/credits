@@ -338,7 +338,7 @@ pub(super) fn pay_private(
     let sealed_memo = seal_stealth_memo(&memo_key, note);
     xcr_sdk::wipe_bytes(&mut memo_key);
     let evidence = submit_private(seed, &output, sealed_memo, amount, node)?;
-    crate::recipient_shield::remember_paid(seed, &shield_to);
+    crate::recipient_shield::remember_paid(seed, &shield_to).map_err(|e| e.to_string())?;
     Ok(evidence)
 }
 

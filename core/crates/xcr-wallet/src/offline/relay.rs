@@ -278,7 +278,6 @@ pub(super) fn relay_state_io(
                         NodeRpcRequest::ParallelLanePay { .. }
                             | NodeRpcRequest::ParallelLanePayV2 { .. }
                     ) {
-                        #[allow(deprecated)]
                         let op_id = xcr_p2p::contract_op_id(&r.request.encode());
                         if let Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) =
                             rpc_call(node, &NodeRpcRequest::GetContractReceipt { op_id }, timeout)
@@ -731,7 +730,7 @@ pub(super) fn cancel_relayed(s: &mut Session<'_>, tx_id: &Hash32) -> Result<Stri
         || is_settled(node, tx_id) == Some(true);
     if already_settled {
         o.status = "settled".into();
-        let _ = s.save();
+        s.save()?;
         return Err("Too late: it has already settled.".into());
     }
     // Use up its lane slot with the smallest payment to yourself.

@@ -55,7 +55,8 @@ use xcr_crypto::omr::{
 };
 use xcr_crypto::wallet_derivation::{format_pool_fvk_uri, format_pool_ivk_uri};
 use xcr_p2p::rpc::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
+use xcr_p2p::{ContractWaitPolicy, FnRpcObserver, RpcEvent, RpcTransport};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
 use xcr_sdk::{RotatedAccountBinding, ZeroizingSeed};
 use xcr_stark::rpo::Digest;
 use xcr_stark_circuits::association_set_proof::CleanSet;
@@ -66,18 +67,19 @@ use xcr_stark_circuits::pool::{
 use xcr_stark_circuits::pool_air::{EraMigrationRevivalProof, EraMigrationRevivalStatement};
 use xcr_stark_circuits::pool_tx::{PoolTx, address_to_uri};
 
-use crate::node_rpc::rpc_call;
 use crate::polls::{
     BuiltHolderSignal, cli_build_holder_signal_with_seed, cli_get_holder_tally,
     cli_get_holder_tally_for_version, cli_submit_holder_signal,
 };
 use crate::pq_wallet::{
     ConsolidationBatchReport, EmergencyPoolExitRequest, EraMigrationRevivalRequest,
-    InnocentPayment, OmrDigestFetch, OmrHintSubmission, PoolScanOptions, PoolView,
-    accept_innocent_payment, build_emergency_pool_exit_request,
-    build_era_migration_revival_request, build_innocent_payment, build_pool_tx_with_weight_fee,
-    build_shield_tx_for_chain, build_spend_tx_for_key, cli_pool_base_fee_bits,
-    cli_pool_min_fee_bits_for_len, consolidate_notes_batched_for_key,
+    InnocentPayment, OmrChunkedDigestFetch, OmrChunkedHintSubmission, OmrDigestFetch,
+    OmrHintSubmission, PoolScanOptions, PoolView, accept_innocent_payment,
+    build_emergency_pool_exit_request, build_era_migration_revival_request, build_innocent_payment,
+    build_pool_tx_with_weight_fee, build_shield_tx_for_chain, build_spend_tx_for_key,
+    cli_fetch_omr_digest_chunked, cli_fetch_omr_digest_chunked_with_transport,
+    cli_pool_base_fee_bits, cli_pool_min_fee_bits_for_len, cli_submit_omr_hint_chunked,
+    cli_submit_omr_hint_chunked_with_transport, consolidate_notes_batched_for_key,
     consolidate_until_covered_for_key, derive_omr_keys, ensure_view_witnesses_at_cache,
     fetch_omr_digest, legacy_sweep_for_chain, pool_spending_key, recover_omr_digest,
     scan_pool_with_options, submit, submit_omr_clue_key, submit_omr_detection_key,
@@ -85,6 +87,32 @@ use crate::pq_wallet::{
 use crate::vault_session::{ActiveAccount, SidecarKind, WalletSession};
 
 const ENGINE_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+fn transport_call_observed(
+    transport: &mut RpcTransport,
+    req: &NodeRpcRequest,
+) -> io::Result<NodeRpcResponse> {
+    let mut responded = transport.endpoints().first().copied();
+    let mut obs = FnRpcObserver(|ev: RpcEvent<'_>| {
+        if let RpcEvent::Succeeded { endpoint, .. } = ev {
+            responded = Some(endpoint);
+        }
+    });
+    let policy = transport.policy();
+    let resp = transport.call_with_policy_and_observer(req, policy, &mut obs)?;
+    if let Some(ep) = responded {
+        crate::silent_sos::observe(ep, req, &resp);
+    }
+    Ok(resp)
+}
+
+fn engine_rpc_call(node_addr: SocketAddr, req: &NodeRpcRequest) -> io::Result<NodeRpcResponse> {
+    let mut transport = RpcTransport::single(
+        node_addr,
+        ContractWaitPolicy::full_confirm(ENGINE_RPC_TIMEOUT),
+    );
+    transport_call_observed(&mut transport, req)
+}
 
 /// Cohesive shielded-pool engine bound to an explicit [`NetworkProfile`], network-scoped seed,
 /// authenticated [`RotatedAccountBinding`], and optional role-scoped `.poolcache` path.
@@ -308,7 +336,7 @@ impl ShieldedPoolEngine {
             resp,
             NodeRpcResponse::ContractReceipt { accepted: true, .. }
         ) {
-            crate::recipient_shield::remember_paid(self.network_seed.as_bytes(), &shield_to);
+            crate::recipient_shield::remember_paid(self.network_seed.as_bytes(), &shield_to)?;
         }
         Ok(resp)
     }
@@ -362,7 +390,7 @@ impl ShieldedPoolEngine {
                 NodeRpcResponse::ContractReceipt { accepted: true, .. }
             )
         {
-            crate::recipient_shield::remember_paid(self.network_seed.as_bytes(), &shield_to);
+            crate::recipient_shield::remember_paid(self.network_seed.as_bytes(), &shield_to)?;
         }
         Ok(resp)
     }
@@ -487,7 +515,17 @@ impl ShieldedPoolEngine {
         node_addr: SocketAddr,
     ) -> io::Result<NodeRpcResponse> {
         let (rpc, _, _) = self.build_era_migration_revival(req)?;
-        rpc_call(node_addr, &rpc, ENGINE_RPC_TIMEOUT)
+        engine_rpc_call(node_addr, &rpc)
+    }
+
+    /// Transport-injected variant of [`Self::revive_retired_era_note`] (`DM-B1`).
+    pub fn revive_retired_era_note_with_transport(
+        &self,
+        req: &EraMigrationRevivalRequest,
+        transport: &mut RpcTransport,
+    ) -> io::Result<NodeRpcResponse> {
+        let (rpc, _, _) = self.build_era_migration_revival(req)?;
+        transport_call_observed(transport, &rpc)
     }
 
     /// Builds and proves a Suite `0x03` emergency shielded-pool exit (`SubmitEmergencyPoolExit`).
@@ -505,7 +543,17 @@ impl ShieldedPoolEngine {
         node_addr: SocketAddr,
     ) -> io::Result<NodeRpcResponse> {
         let (rpc, _, _) = self.build_emergency_exit(req)?;
-        rpc_call(node_addr, &rpc, ENGINE_RPC_TIMEOUT)
+        engine_rpc_call(node_addr, &rpc)
+    }
+
+    /// Transport-injected variant of [`Self::emergency_exit_note`] (`DM-B1`).
+    pub fn emergency_exit_note_with_transport(
+        &self,
+        req: &EmergencyPoolExitRequest,
+        transport: &mut RpcTransport,
+    ) -> io::Result<NodeRpcResponse> {
+        let (rpc, _, _) = self.build_emergency_exit(req)?;
+        transport_call_observed(transport, &rpc)
     }
 
     /// Builds and PQ-128 STARK-proves a constitutional holder-consent signal
@@ -597,6 +645,50 @@ impl ShieldedPoolEngine {
         to_epoch: u64,
     ) -> io::Result<OmrDigestFetch> {
         fetch_omr_digest(node_addr, hint_id, from_epoch, to_epoch)
+    }
+
+    /// Uploads a production `XOMRK2`-compressed [`DetectionKey`] in `<= 512 KiB` chunks via
+    /// `NodeRpcRequest::SubmitOmrHintChunk` (tag `223`, `CR-12`).
+    pub fn submit_omr_detection_key_chunked(
+        &self,
+        node_addr: SocketAddr,
+        dk: &DetectionKey,
+        k_max: u16,
+        params_profile: u8,
+    ) -> io::Result<OmrChunkedHintSubmission> {
+        cli_submit_omr_hint_chunked(node_addr, dk, k_max, params_profile)
+    }
+
+    /// Transport-injected variant of [`Self::submit_omr_detection_key_chunked`].
+    pub fn submit_omr_detection_key_chunked_with_transport(
+        &self,
+        transport: &mut RpcTransport,
+        dk: &DetectionKey,
+        k_max: u16,
+        params_profile: u8,
+    ) -> io::Result<OmrChunkedHintSubmission> {
+        cli_submit_omr_hint_chunked_with_transport(transport, dk, k_max, params_profile)
+    }
+
+    /// Downloads and reassembles a production `b"XOMR"` OMR digest across `<= 512 KiB` chunks via
+    /// `NodeRpcRequest::FetchOmrDigestChunk` (tag `224`, `CR-12`).
+    pub fn fetch_omr_digest_chunked(
+        &self,
+        node_addr: SocketAddr,
+        epoch: EpochId,
+        hint_id: Hash32,
+    ) -> io::Result<OmrChunkedDigestFetch> {
+        cli_fetch_omr_digest_chunked(node_addr, epoch, hint_id)
+    }
+
+    /// Transport-injected variant of [`Self::fetch_omr_digest_chunked`].
+    pub fn fetch_omr_digest_chunked_with_transport(
+        &self,
+        transport: &mut RpcTransport,
+        epoch: EpochId,
+        hint_id: Hash32,
+    ) -> io::Result<OmrChunkedDigestFetch> {
+        cli_fetch_omr_digest_chunked_with_transport(transport, epoch, hint_id)
     }
 
     /// Decrypts and authenticates a verified RNS-BFV `b"XOMR"` [`xcr_crypto::omr::OmrDigest`].

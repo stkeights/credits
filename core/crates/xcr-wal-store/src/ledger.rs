@@ -52,7 +52,7 @@ use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
@@ -67,11 +67,12 @@ use xcr_state::disk_formats::{
 use xcr_state::store::BatchOp;
 use xcr_state::wal_engine::{WalByteSink, WalEngine, WalEngineError};
 use xcr_state::wal_header::record_checksum_16;
-use xcr_state::wal_record::TAG_UPSERT_ACCOUNT;
+use xcr_state::wal_record::{TAG_ARCHIVE_ROOT_ONLY, TAG_UPSERT_ACCOUNT, TAG_UPSERT_PQ_POOL};
 
 pub use xcr_state::wal_engine::{WalSpendGuard, refuse_unknown_accounts_in};
 
 use crate::disk_state_store::{DiskRangePage, DiskStateStore, DiskStateStoreConfig, StagedSstInfo};
+use crate::pool_merkle_index::{self, EraPoolWitness, POOL_MERKLE_DEPTH};
 use crate::records::StoredAccount;
 use crate::wal_frame_io::undecodable_wal_frame;
 use crate::wal_record::{WAL_MAGIC, WalRecord};
@@ -351,6 +352,98 @@ impl WalByteSink for NoopWalSink {
     }
 }
 
+/// Side-effect metadata captured directly from encoded `XCRWAL02` frames written to a WAL sink
+/// (`RB2-E1`):
+/// - Archived account addresses from `WalRecord::ArchiveRootOnly` / `WalRecord::Archive` so
+///   [`DiskStateStore`] tombstones every archived account committed through `with_engine_and_sink`,
+///   `with_engine_and_buffered_sink`, `commit_stage`, or `commit_group`.
+/// - Shielded-pool note commitments from `WalRecord::UpsertPqPool` so even `> 4,096` notes
+///   committed inside a single driver closure or group are persisted to `.pool_notes.e<era>`.
+#[derive(Default)]
+struct SinkSideEffectCapture {
+    capture_archived: bool,
+    capture_pool_notes: bool,
+    archived_addrs: Vec<Address>,
+    pool_notes: Vec<(xcr_primitives::Hash32, Vec<[u8; 32]>)>,
+}
+
+impl SinkSideEffectCapture {
+    fn new(capture_archived: bool, capture_pool_notes: bool) -> Self {
+        Self {
+            capture_archived,
+            capture_pool_notes,
+            archived_addrs: Vec::new(),
+            pool_notes: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        self.capture_archived || self.capture_pool_notes
+    }
+}
+
+/// Scans packed `XCRWAL02` frames in `bytes` in `O(frames)` time, decoding ONLY archival
+/// (`TAG_ARCHIVE` / `TAG_ARCHIVE_ROOT_ONLY`) or shielded-pool (`TAG_UPSERT_PQ_POOL`) frames when
+/// requested (`RB2-E1`). Zero allocations and zero decoding on all other record tags.
+fn scan_encoded_wal_frames_for_side_effects(
+    bytes: &[u8],
+    capture: &mut SinkSideEffectCapture,
+) -> io::Result<()> {
+    if !capture.is_active() || bytes.is_empty() {
+        return Ok(());
+    }
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let hdr_end = pos.checked_add(WAL_FRAME_HEADER_LEN).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "WAL frame header overflow")
+        })?;
+        let hdr = bytes.get(pos..hdr_end).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "truncated WAL frame header")
+        })?;
+        let payload_len = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+        let tag = hdr[12];
+        let payload_end = hdr_end
+            .checked_add(payload_len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WAL payload overflow"))?;
+        let frame_end = payload_end
+            .checked_add(WAL_FRAME_CHECKSUM_LEN)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WAL checksum overflow"))?;
+        if frame_end > bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated WAL frame body",
+            ));
+        }
+        if capture.capture_archived
+            && (tag == xcr_state::archival::TAG_ARCHIVE || tag == TAG_ARCHIVE_ROOT_ONLY)
+        {
+            if let Some(rec) = WalRecord::decode(tag, &bytes[hdr_end..payload_end]) {
+                collect_archived_account_addresses(&rec, &mut capture.archived_addrs);
+            }
+        } else if capture.capture_pool_notes
+            && tag == TAG_UPSERT_PQ_POOL
+            && let Some(WalRecord::UpsertPqPool { tx_id, notes, .. }) =
+                WalRecord::decode(tag, &bytes[hdr_end..payload_end])
+            && !notes.is_empty()
+        {
+            let mut cms = Vec::with_capacity(notes.len());
+            for note in notes {
+                if let Some(cm_slice) = note.get(..32) {
+                    let mut cm = [0u8; 32];
+                    cm.copy_from_slice(cm_slice);
+                    cms.push(cm);
+                }
+            }
+            if !cms.is_empty() {
+                capture.pool_notes.push((tx_id, cms));
+            }
+        }
+        pos = frame_end;
+    }
+    Ok(())
+}
+
 /// Thin OS `File` + `sync_data` durability adapter implementing [`WalByteSink`].
 /// Automatically rebases frame sequence numbers after streaming replay/compaction and drains any
 /// buffered group-commit frames ahead of the new frames so on-disk sequence numbers remain
@@ -362,6 +455,7 @@ pub struct PersistentWalSink<'a> {
     pending_batch_since: &'a mut Option<Instant>,
     unflushed_since: &'a mut Option<Instant>,
     seq_offset: i128,
+    capture: Option<SinkSideEffectCapture>,
 }
 
 type FileWalSink<'a> = PersistentWalSink<'a>;
@@ -390,6 +484,9 @@ impl WalByteSink for PersistentWalSink<'_> {
             let _ = file.set_len(len_before);
             let _ = file.seek(SeekFrom::End(0));
             return Err(e);
+        }
+        if let Some(cap) = self.capture.as_mut() {
+            scan_encoded_wal_frames_for_side_effects(&rebased, cap)?;
         }
         if !self.pending_batch_bytes.is_empty() {
             self.pending_batch_bytes.clear();
@@ -431,9 +528,17 @@ impl WalByteSink for PersistentWalSink<'_> {
     }
 }
 
-/// Group-commit aware [`WalByteSink`] for Sans-I/O drivers (`with_engine_and_buffered_sink`):
-/// buffers `sync_now == false` frames in RAM (zero syscalls) while IMMEDIATELY draining and
-/// `sync_data()`ing whenever `sync_now == true` so write-before-sign durability is never weakened.
+/// Group-commit aware [`WalByteSink`] for batched Sans-I/O drivers
+/// (`with_engine_and_buffered_sink`, `RB1-M1`): ALWAYS appends encoded frames into
+/// `pending_batch_bytes` (zero syscalls / zero per-tx `fsync`, even when a protocol driver like
+/// `apply_certified_fast_pay_into_wal` passes `sync_now = true`), deferring the single batched
+/// `write_all` + `sync_data()` to [`Self::sync_durably`] /
+/// [`PersistentLedger::flush_pending_group_commit`].
+///
+/// Only callers whose client finality replies wait for `flush_pending_group_commit()` (such as
+/// FastPay finality with `pending_durable_receipts`) should use this sink; synchronous
+/// write-before-sign paths MUST use [`PersistentWalSink`] via
+/// [`PersistentLedger::with_engine_and_sink`].
 pub struct BufferedGroupCommitSink<'a> {
     wal_file: &'a mut Option<File>,
     pending_batch_bytes: &'a mut Vec<u8>,
@@ -441,25 +546,18 @@ pub struct BufferedGroupCommitSink<'a> {
     pending_batch_since: &'a mut Option<Instant>,
     unflushed_since: &'a mut Option<Instant>,
     seq_offset: i128,
+    capture: Option<SinkSideEffectCapture>,
 }
 
 impl WalByteSink for BufferedGroupCommitSink<'_> {
     type Error = io::Error;
 
-    fn append_bytes(&mut self, bytes: &[u8], sync_now: bool) -> io::Result<()> {
-        if sync_now {
-            let mut direct = PersistentWalSink {
-                wal_file: self.wal_file,
-                pending_batch_bytes: self.pending_batch_bytes,
-                pending_batch_records: self.pending_batch_records,
-                pending_batch_since: self.pending_batch_since,
-                unflushed_since: self.unflushed_since,
-                seq_offset: self.seq_offset,
-            };
-            return direct.append_bytes(bytes, true);
-        }
+    fn append_bytes(&mut self, bytes: &[u8], _sync_now: bool) -> io::Result<()> {
         let rebased = rebase_wal_frames(bytes, self.seq_offset)?;
         let frame_count = count_encoded_wal_frames(&rebased)?;
+        if let Some(cap) = self.capture.as_mut() {
+            scan_encoded_wal_frames_for_side_effects(&rebased, cap)?;
+        }
         self.pending_batch_bytes.extend_from_slice(&rebased);
         *self.pending_batch_records = self.pending_batch_records.saturating_add(frame_count);
         let now = Instant::now();
@@ -480,6 +578,7 @@ impl WalByteSink for BufferedGroupCommitSink<'_> {
             pending_batch_since: self.pending_batch_since,
             unflushed_since: self.unflushed_since,
             seq_offset: self.seq_offset,
+            capture: None,
         };
         direct.sync_durably()
     }
@@ -526,6 +625,7 @@ struct BufferedGroupWalSink<'a> {
     unflushed_since: &'a mut Option<Instant>,
     seq_offset: i128,
     record_count_in_call: usize,
+    capture: Option<SinkSideEffectCapture>,
 }
 
 impl WalByteSink for BufferedGroupWalSink<'_> {
@@ -533,6 +633,9 @@ impl WalByteSink for BufferedGroupWalSink<'_> {
 
     fn append_bytes(&mut self, bytes: &[u8], _sync_now: bool) -> io::Result<()> {
         let rebased = rebase_wal_frames(bytes, self.seq_offset)?;
+        if let Some(cap) = self.capture.as_mut() {
+            scan_encoded_wal_frames_for_side_effects(&rebased, cap)?;
+        }
         self.pending_batch_bytes.extend_from_slice(&rebased);
         *self.pending_batch_records = self
             .pending_batch_records
@@ -604,6 +707,77 @@ fn collect_archived_account_addresses(record: &WalRecord, out: &mut Vec<Address>
         | WalRecord::ArchiveRootOnly { addresses, .. } => out.extend_from_slice(addresses),
         _ => {}
     }
+}
+
+/// Captures `(era, local_pos, commitment_32)` for every shielded-pool note introduced by
+/// `records` BEFORE `validate_and_append_batch` slides the `4,096`-note hot RAM window (`CR-16`).
+fn collect_pool_note_commitments_from_records(
+    state: &LedgerState,
+    records: &[WalRecord],
+) -> Vec<(u32, u64, [u8; 32])> {
+    let mut out = Vec::new();
+    let mut next_global = state.pq_pool_total_notes;
+    let mut seen_tx_ids: BTreeSet<xcr_primitives::Hash32> = BTreeSet::new();
+    for rec in records {
+        if let WalRecord::UpsertPqPool { tx_id, notes, .. } = rec {
+            if state.spent_nullifiers.contains(tx_id) || !seen_tx_ids.insert(*tx_id) {
+                continue;
+            }
+            for note in notes {
+                if let Some(cm_slice) = note.get(..32) {
+                    let mut cm = [0u8; 32];
+                    cm.copy_from_slice(cm_slice);
+                    let era = (next_global >> POOL_MERKLE_DEPTH) as u32;
+                    let local_pos = next_global & 0xFFFF_FFFF;
+                    out.push((era, local_pos, cm));
+                }
+                next_global = next_global.saturating_add(1);
+            }
+        }
+    }
+    out
+}
+
+/// Persists contiguous hot-window shielded-pool note commitments in
+/// `[already_indexed_total.max(window_start) .. pq_pool_total_notes)` into
+/// `<wal_path>.pool_notes.e<era>` (`CR-16`).
+pub(crate) fn persist_pool_notes_from_state(
+    wal_path: &Path,
+    state: &LedgerState,
+    already_indexed_total: u64,
+) -> io::Result<()> {
+    let total = state.pq_pool_total_notes;
+    let window_start = state.pq_pool_notes_window_start;
+    let window_end = window_start.saturating_add(state.pq_pool_notes.len() as u64);
+    let end = total.min(window_end);
+    let mut cursor = already_indexed_total.max(window_start);
+    if cursor >= end {
+        return Ok(());
+    }
+    while cursor < end {
+        let era = (cursor >> POOL_MERKLE_DEPTH) as u32;
+        let start_local = cursor & 0xFFFF_FFFF;
+        let mut run: Vec<[u8; 32]> = Vec::new();
+        while cursor < end && ((cursor >> POOL_MERKLE_DEPTH) as u32) == era {
+            let rel = (cursor - window_start) as usize;
+            let Some(note) = state.pq_pool_notes.get(rel) else {
+                break;
+            };
+            let Some(cm_slice) = note.get(..32) else {
+                break;
+            };
+            let mut cm = [0u8; 32];
+            cm.copy_from_slice(cm_slice);
+            run.push(cm);
+            cursor = cursor.saturating_add(1);
+        }
+        if !run.is_empty() {
+            pool_merkle_index::append_note_commitments(wal_path, era, start_local, &run)?;
+        } else {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Companion exclusive OS lock file `<wal_path>.lock` (`13 H-02`).
@@ -746,6 +920,7 @@ struct GroupPendingWalSink<'a> {
     wal_path: &'a Path,
     wal_file: &'a mut Option<File>,
     seq_offset: i128,
+    capture: Option<SinkSideEffectCapture>,
 }
 
 impl WalByteSink for GroupPendingWalSink<'_> {
@@ -809,6 +984,9 @@ impl WalByteSink for GroupPendingWalSink<'_> {
                 )));
             }
             return Err(e);
+        }
+        if let Some(cap) = self.capture.as_mut() {
+            scan_encoded_wal_frames_for_side_effects(&rebased, cap)?;
         }
         let _ = fs::remove_file(&pending);
         let _ = xcr_durable_fs::sync_parent_dir(self.wal_path);
@@ -958,6 +1136,7 @@ fn map_engine_error(
             io::ErrorKind::InvalidInput,
             "refusing to write WAL record: frame encoding failed; nothing was written",
         ),
+        WalEngineError::SequenceOverflow => io::Error::other(err.to_string()),
         WalEngineError::GroupAlreadyOpen
         | WalEngineError::NoGroupOpen
         | WalEngineError::StageAlreadyOpen
@@ -1013,6 +1192,9 @@ pub struct PersistentLedger {
     pub(crate) pending_staged_cold_tombstones: Vec<Address>,
     /// Archived addresses pending cold-store deletion once the active group commits (`C-C01`).
     pub(crate) pending_group_cold_tombstones: Vec<Address>,
+    /// Archived addresses whose post-sink cold-store tombstone write failed inside a generic-error
+    /// `with_engine_and_sink` closure and MUST be retried before compaction (`RB2-E1`).
+    pub(crate) pending_retry_cold_tombstones: Vec<Address>,
     /// Accumulated encoded `XCRWAL02` frames awaiting batched group-commit flush (`[S2-EXIST-4]`).
     pub(crate) pending_batch_bytes: Vec<u8>,
     /// Number of WAL records buffered inside `pending_batch_bytes`.
@@ -1022,6 +1204,22 @@ pub struct PersistentLedger {
     /// Timestamp when the oldest unflushed frame (`append_nosync` or buffered group-commit)
     /// became pending for `sync_data()`.
     pub(crate) unflushed_since: Option<Instant>,
+    /// Serializes lazy/eager updates and reads on the persistent shielded-pool Merkle index files
+    /// (`<wal_path>.pool_notes.e<era>` and `<wal_path>.pool_mmr.e<era>`, `CR-16`).
+    pub(crate) pool_merkle_lock: Arc<Mutex<()>>,
+    /// Highest `pq_pool_total_notes` count already synced to `<wal_path>.pool_notes.e<era>`.
+    pub(crate) pool_merkle_indexed_total: u64,
+    /// `true` for live ledgers (`open()`), `false` for transient staging verification handles
+    /// (`open_internal(..., acquire_lock = false)`) so temp files never leave sidecar files.
+    pub(crate) pool_merkle_enabled: bool,
+    /// Pre-captured `(era, local_pos, cm)` entries for oversized single batches adding more than
+    /// `MAX_HOT_POOL_NOTE_CIPHERTEXTS` notes inside a stage/group/batch before eviction.
+    pub(crate) pending_staged_pool_notes: Vec<(u32, u64, [u8; 32])>,
+    pub(crate) pending_group_pool_notes: Vec<(u32, u64, [u8; 32])>,
+    /// `pq_pool_total_notes` snapshot when the open stage began (for post-stage frame capture).
+    pub(crate) stage_pool_total_before: u64,
+    /// `pq_pool_total_notes` snapshot when the open group began (for post-group frame capture).
+    pub(crate) group_pool_total_before: u64,
 }
 
 impl std::ops::Deref for PersistentLedger {
@@ -1232,6 +1430,9 @@ impl PersistentLedger {
                 legacy_supply_floor_bps,
                 legacy_supply_floor_from_epoch,
             );
+            if acquire_lock {
+                pool_merkle_index::reconcile_for_wal(&wal_path, engine.state())?;
+            }
             return Ok(Self {
                 engine,
                 wal_path,
@@ -1246,10 +1447,18 @@ impl PersistentLedger {
                 has_cold_evicted_accounts: false,
                 pending_staged_cold_tombstones: Vec::new(),
                 pending_group_cold_tombstones: Vec::new(),
+                pending_retry_cold_tombstones: Vec::new(),
                 pending_batch_bytes: Vec::new(),
                 pending_batch_records: 0,
                 pending_batch_since: None,
                 unflushed_since: None,
+                pool_merkle_lock: Arc::new(Mutex::new(())),
+                pool_merkle_indexed_total: 0,
+                pool_merkle_enabled: acquire_lock,
+                pending_staged_pool_notes: Vec::new(),
+                pending_group_pool_notes: Vec::new(),
+                stage_pool_total_before: 0,
+                group_pool_total_before: 0,
             });
         }
 
@@ -1279,7 +1488,20 @@ impl PersistentLedger {
             legacy_supply_floor_bps,
             legacy_supply_floor_from_epoch,
         );
+        if acquire_lock {
+            pool_merkle_index::remove_corrupt_note_headers_for_wal(&wal_path)?;
+        }
         let mut replayed_records = 0u64;
+        let mut replay_pool_indexed_total = 0u64;
+        let mut awaiting_snapshot_pool_meta = false;
+        let sync_replayed_pool_notes = |state: &LedgerState, indexed: &mut u64| -> io::Result<()> {
+            if !acquire_lock || state.pq_pool_total_notes <= *indexed {
+                return Ok(());
+            }
+            persist_pool_notes_from_state(&wal_path, state, *indexed)?;
+            *indexed = state.pq_pool_total_notes;
+            Ok(())
+        };
         let walk_res = wal_damage::walk_wal(&file, file_len, |frame| {
             let Some(record) = WalRecord::decode(frame.tag, frame.payload) else {
                 return Err(undecodable_wal_frame(
@@ -1290,8 +1512,10 @@ impl PersistentLedger {
                 ));
             };
             if matches!(record, WalRecord::SnapshotPqPool { .. }) {
+                awaiting_snapshot_pool_meta = true;
                 engine.state_mut().apply_snapshot_record(record, false);
             } else {
+                let is_pool_meta = matches!(record, WalRecord::SetPqPoolMeta { .. });
                 engine.state().check_pq_pool_record(&record).map_err(|e| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -1319,6 +1543,12 @@ impl PersistentLedger {
                         )
                     })?;
                 engine.state_mut().apply_in_memory(record, false);
+                if is_pool_meta {
+                    awaiting_snapshot_pool_meta = false;
+                }
+                if !awaiting_snapshot_pool_meta {
+                    sync_replayed_pool_notes(engine.state(), &mut replay_pool_indexed_total)?;
+                }
             }
             replayed_records = replayed_records.saturating_add(1);
             Ok(())
@@ -1349,6 +1579,19 @@ impl PersistentLedger {
         }
 
         engine.state_mut().recompute_state_tree();
+        if acquire_lock {
+            // `RB2-H1`: Reconcile `.pool_notes.e*` and `.pool_mmr.e*` immediately after WAL replay
+            // (and any torn-tail or `cut_wal_at_damage` truncation): truncate active era to exact
+            // `pq_pool_total_notes`, delete stray higher-era files, and reset corrupt `.pool_mmr`
+            // headers so they auto-rebuild cleanly from `.pool_notes`.
+            pool_merkle_index::reconcile_for_wal(&wal_path, engine.state())?;
+            if engine.state().pq_pool_total_notes > 0 {
+                persist_pool_notes_from_state(&wal_path, engine.state(), 0)?;
+                replay_pool_indexed_total = engine.state().pq_pool_total_notes;
+            } else {
+                replay_pool_indexed_total = 0;
+            }
+        }
         file.seek(SeekFrom::End(0))?;
         file.sync_data()?;
 
@@ -1377,20 +1620,33 @@ impl PersistentLedger {
             has_cold_evicted_accounts: false,
             pending_staged_cold_tombstones: Vec::new(),
             pending_group_cold_tombstones: Vec::new(),
+            pending_retry_cold_tombstones: Vec::new(),
             pending_batch_bytes: Vec::new(),
             pending_batch_records: 0,
             pending_batch_since: None,
             unflushed_since: None,
+            pool_merkle_lock: Arc::new(Mutex::new(())),
+            pool_merkle_indexed_total: replay_pool_indexed_total,
+            pool_merkle_enabled: acquire_lock,
+            pending_staged_pool_notes: Vec::new(),
+            pending_group_pool_notes: Vec::new(),
+            stage_pool_total_before: 0,
+            group_pool_total_before: 0,
         })
     }
 
     /// Runs a pure `#![no_std]` `xcr-protocol` Sans-I/O driver closure directly against this
-    /// ledger's underlying [`WalEngine`] and OS durability [`PersistentWalSink`] (`BI-H07`),
-    /// preserving sequence rebasing and group-commit draining.
+    /// ledger's underlying [`WalEngine`] and OS durability [`PersistentWalSink`] (`BI-H07`,
+    /// `RB2-E1`), preserving sequence rebasing, group-commit draining, cold-store archival
+    /// tombstoning (`ArchiveRootOnly` / `Archive`), and shielded-pool note commitment indexing
+    /// (even when `> 4,096` pool notes commit inside one closure).
     pub fn with_engine_and_sink<T, E>(
         &mut self,
         f: impl FnOnce(&mut WalEngine, &mut PersistentWalSink<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
+        let pool_total_before = self.engine.state().pq_pool_total_notes;
+        let capture =
+            SinkSideEffectCapture::new(self.disk_state.is_some(), self.pool_merkle_enabled);
         let mut sink = PersistentWalSink {
             wal_file: &mut self.wal_file,
             pending_batch_bytes: &mut self.pending_batch_bytes,
@@ -1398,18 +1654,28 @@ impl PersistentLedger {
             pending_batch_since: &mut self.pending_batch_since,
             unflushed_since: &mut self.unflushed_since,
             seq_offset: self.seq_offset,
+            capture: Some(capture),
         };
-        f(&mut self.engine, &mut sink)
+        let res = f(&mut self.engine, &mut sink);
+        if let Some(cap) = sink.capture.take()
+            && let Err(err) = self.apply_captured_sink_side_effects(cap, pool_total_before)
+        {
+            eprintln!("[xcr-wal-store] post-sink side-effect sync deferred/failed: {err}");
+        }
+        res
     }
 
-    /// Like [`Self::with_engine_and_sink`], routing `sync_now == false` frames through
-    /// [`BufferedGroupCommitSink`] (zero syscalls until [`Self::flush_pending_group_commit`])
-    /// while immediately draining and `sync_data()`ing any `sync_now == true` write so
-    /// write-before-sign durability is strictly preserved.
+    /// Like [`Self::with_engine_and_sink`], routing frames through [`BufferedGroupCommitSink`]
+    /// (zero syscalls / zero per-tx `fsync` until [`Self::flush_pending_group_commit`] or
+    /// `sync_durably()`, `RB1-M1`), while preserving cold-store archival tombstoning and
+    /// shielded-pool note commitment indexing (`RB2-E1`).
     pub fn with_engine_and_buffered_sink<T, E>(
         &mut self,
         f: impl FnOnce(&mut WalEngine, &mut BufferedGroupCommitSink<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
+        let pool_total_before = self.engine.state().pq_pool_total_notes;
+        let capture =
+            SinkSideEffectCapture::new(self.disk_state.is_some(), self.pool_merkle_enabled);
         let mut sink = BufferedGroupCommitSink {
             wal_file: &mut self.wal_file,
             pending_batch_bytes: &mut self.pending_batch_bytes,
@@ -1417,8 +1683,65 @@ impl PersistentLedger {
             pending_batch_since: &mut self.pending_batch_since,
             unflushed_since: &mut self.unflushed_since,
             seq_offset: self.seq_offset,
+            capture: Some(capture),
         };
-        f(&mut self.engine, &mut sink)
+        let res = f(&mut self.engine, &mut sink);
+        if let Some(cap) = sink.capture.take()
+            && let Err(err) = self.apply_captured_sink_side_effects(cap, pool_total_before)
+        {
+            eprintln!("[xcr-wal-store] post-buffered-sink side-effect sync deferred/failed: {err}");
+        }
+        res
+    }
+
+    /// Applies archival cold-store tombstones and shielded-pool note commitment updates captured
+    /// from committed WAL frames written to a sink (`RB2-E1`).
+    fn apply_captured_sink_side_effects(
+        &mut self,
+        cap: SinkSideEffectCapture,
+        pool_total_before: u64,
+    ) -> io::Result<()> {
+        if !cap.archived_addrs.is_empty() {
+            let evicted: Vec<Address> = cap
+                .archived_addrs
+                .into_iter()
+                .filter(|addr| !self.engine.state().accounts.contains_key(addr))
+                .collect();
+            if !evicted.is_empty()
+                && let Err(err) = self.record_committed_or_pending_cold_tombstones(evicted.clone())
+            {
+                self.pending_retry_cold_tombstones.extend(evicted);
+                return Err(err);
+            }
+        }
+        if !self.engine.has_open_stage() && !self.engine.has_open_group() {
+            if !cap.pool_notes.is_empty() {
+                let expected_delta = self
+                    .engine
+                    .state()
+                    .pq_pool_total_notes
+                    .saturating_sub(pool_total_before);
+                let mut seen_tx_ids: BTreeSet<xcr_primitives::Hash32> = BTreeSet::new();
+                let mut indexed_notes: Vec<(u32, u64, [u8; 32])> = Vec::new();
+                let mut next_global = pool_total_before;
+                for (tx_id, cms) in cap.pool_notes {
+                    if !seen_tx_ids.insert(tx_id) {
+                        continue;
+                    }
+                    for cm in cms {
+                        let era = (next_global >> POOL_MERKLE_DEPTH) as u32;
+                        let local_pos = next_global & 0xFFFF_FFFF;
+                        indexed_notes.push((era, local_pos, cm));
+                        next_global = next_global.saturating_add(1);
+                    }
+                }
+                if (indexed_notes.len() as u64) == expected_delta && !indexed_notes.is_empty() {
+                    self.persist_captured_pool_notes(&indexed_notes)?;
+                }
+            }
+            self.sync_pool_note_commitments()?;
+        }
+        Ok(())
     }
 
     /// Maps a [`WalEngineError<io::Error>`] returned by a direct Sans-I/O driver invocation (via
@@ -1504,6 +1827,7 @@ impl PersistentLedger {
     /// Begins a staged operation backed by an `O(k)` [`xcr_state::LedgerUndoLog`], delegated to
     /// [`WalEngine::begin_stage`].
     pub fn begin_stage(&mut self) -> io::Result<()> {
+        let total_before = self.engine.state().pq_pool_total_notes;
         self.engine.begin_stage().map_err(|e| {
             map_engine_error(
                 e.widen(),
@@ -1511,13 +1835,17 @@ impl PersistentLedger {
                 None,
                 &mut self.preflight_stopped,
             )
-        })
+        })?;
+        self.stage_pool_total_before = total_before;
+        Ok(())
     }
 
     /// Aborts the open staged operation, restoring materialized state bit-for-bit via
     /// [`WalEngine::abort_stage`].
     pub fn abort_stage(&mut self) -> io::Result<()> {
         self.pending_staged_cold_tombstones.clear();
+        self.pending_staged_pool_notes.clear();
+        self.stage_pool_total_before = 0;
         self.engine.abort_stage().map_err(|e| {
             map_engine_error(
                 e.widen(),
@@ -1531,6 +1859,9 @@ impl PersistentLedger {
     /// Commits all buffered records from the open staged operation into the open group (if any) or
     /// directly to the WAL file with `sync_now`, delegated to [`WalEngine::commit_stage_into`].
     pub fn commit_stage(&mut self, sync_now: bool) -> io::Result<()> {
+        let pool_total_before = self.stage_pool_total_before;
+        let capture =
+            SinkSideEffectCapture::new(self.disk_state.is_some(), self.pool_merkle_enabled);
         let mut sink = FileWalSink {
             wal_file: &mut self.wal_file,
             pending_batch_bytes: &mut self.pending_batch_bytes,
@@ -1538,13 +1869,20 @@ impl PersistentLedger {
             pending_batch_since: &mut self.pending_batch_since,
             unflushed_since: &mut self.unflushed_since,
             seq_offset: self.seq_offset,
+            capture: Some(capture),
         };
         self.engine
             .commit_stage_into(&mut sink, sync_now)
             .map_err(|e| {
                 map_engine_error(e, self.engine.state(), None, &mut self.preflight_stopped)
             })?;
+        let captured = sink.capture.take();
+        self.stage_pool_total_before = 0;
         self.flush_or_promote_staged_cold_tombstones()?;
+        self.flush_or_promote_staged_pool_notes()?;
+        if let Some(cap) = captured {
+            self.apply_captured_sink_side_effects(cap, pool_total_before)?;
+        }
         Ok(())
     }
 
@@ -1554,6 +1892,9 @@ impl PersistentLedger {
     /// accumulated batches in a single `write_all` + `sync_data()`.
     pub fn commit_stage_buffered(&mut self) -> io::Result<usize> {
         let staged_count = self.engine.staged_record_count();
+        let pool_total_before = self.stage_pool_total_before;
+        let capture =
+            SinkSideEffectCapture::new(self.disk_state.is_some(), self.pool_merkle_enabled);
         let mut sink = BufferedGroupWalSink {
             pending_batch_bytes: &mut self.pending_batch_bytes,
             pending_batch_records: &mut self.pending_batch_records,
@@ -1561,13 +1902,20 @@ impl PersistentLedger {
             unflushed_since: &mut self.unflushed_since,
             seq_offset: self.seq_offset,
             record_count_in_call: staged_count,
+            capture: Some(capture),
         };
         self.engine
             .commit_stage_into(&mut sink, false)
             .map_err(|e| {
                 map_engine_error(e, self.engine.state(), None, &mut self.preflight_stopped)
             })?;
+        let captured = sink.capture.take();
+        self.stage_pool_total_before = 0;
         self.flush_or_promote_staged_cold_tombstones()?;
+        self.flush_or_promote_staged_pool_notes()?;
+        if let Some(cap) = captured {
+            self.apply_captured_sink_side_effects(cap, pool_total_before)?;
+        }
         Ok(staged_count)
     }
 
@@ -1585,6 +1933,7 @@ impl PersistentLedger {
         let count = self.engine.staged_record_count();
         self.nested_stage_tainted = false;
         self.pending_staged_cold_tombstones.clear();
+        self.pending_staged_pool_notes.clear();
         self.engine
             .abort_stage()
             .expect("dry_run_operation stage initialized");
@@ -1720,13 +2069,18 @@ impl PersistentLedger {
     /// (`WAL Audit H-5`).
     pub fn begin_group(&mut self) {
         debug_assert!(!self.engine.has_open_group(), "a group is already open");
-        let _ = self.engine.begin_group();
+        let total_before = self.engine.state().pq_pool_total_notes;
+        if self.engine.begin_group().is_ok() {
+            self.group_pool_total_before = total_before;
+        }
     }
 
     /// Aborts the open atomic group without touching disk, restoring in-memory state and
     /// `next_seq` bit-for-bit via [`WalEngine::abort_group`].
     pub fn abort_group(&mut self) -> io::Result<()> {
         self.pending_group_cold_tombstones.clear();
+        self.pending_group_pool_notes.clear();
+        self.group_pool_total_before = 0;
         self.engine.abort_group().map_err(|e| {
             map_engine_error(
                 e.widen(),
@@ -1741,6 +2095,8 @@ impl PersistentLedger {
     /// bit-for-bit via [`WalEngine::abort_group`].
     pub fn rollback_group(&mut self) {
         self.pending_group_cold_tombstones.clear();
+        self.pending_group_pool_notes.clear();
+        self.group_pool_total_before = 0;
         let _ = self.engine.abort_group();
     }
 
@@ -1755,7 +2111,10 @@ impl PersistentLedger {
         if !self.engine.has_open_group() {
             return Ok(());
         }
-        let commit_res = if self.engine.pending_group_record_count() <= 1 {
+        let pool_total_before = self.group_pool_total_before;
+        let capture =
+            SinkSideEffectCapture::new(self.disk_state.is_some(), self.pool_merkle_enabled);
+        let (commit_res, captured) = if self.engine.pending_group_record_count() <= 1 {
             let mut sink = FileWalSink {
                 wal_file: &mut self.wal_file,
                 pending_batch_bytes: &mut self.pending_batch_bytes,
@@ -1763,14 +2122,18 @@ impl PersistentLedger {
                 pending_batch_since: &mut self.pending_batch_since,
                 unflushed_since: &mut self.unflushed_since,
                 seq_offset: self.seq_offset,
+                capture: Some(capture),
             };
-            self.engine.commit_group(&mut sink).map_err(|e| {
+            let res = self.engine.commit_group(&mut sink).map_err(|e| {
                 map_engine_error(e, self.engine.state(), None, &mut self.preflight_stopped)
-            })
+            });
+            (res, sink.capture.take())
         } else {
             // H-1: Flush prior `append_nosync` / buffered frames before snapshotting `len_before`.
             if let Err(e) = self.flush_wal() {
                 self.pending_group_cold_tombstones.clear();
+                self.pending_group_pool_notes.clear();
+                self.group_pool_total_before = 0;
                 let _ = self.engine.abort_group();
                 return Err(e);
             }
@@ -1778,19 +2141,33 @@ impl PersistentLedger {
                 wal_path: &self.wal_path,
                 wal_file: &mut self.wal_file,
                 seq_offset: self.seq_offset,
+                capture: Some(capture),
             };
-            self.engine.commit_group(&mut sink).map_err(|e| {
+            let res = self.engine.commit_group(&mut sink).map_err(|e| {
                 map_engine_error(e, self.engine.state(), None, &mut self.preflight_stopped)
-            })
+            });
+            (res, sink.capture.take())
         };
         if let Err(e) = commit_res {
             self.pending_group_cold_tombstones.clear();
+            self.pending_group_pool_notes.clear();
+            self.group_pool_total_before = 0;
             return Err(e);
         }
         self.unflushed_since = None;
+        self.group_pool_total_before = 0;
         let tombstones = std::mem::take(&mut self.pending_group_cold_tombstones);
         if !tombstones.is_empty() {
             self.tombstone_cold_accounts(&tombstones)?;
+        }
+        let group_notes = std::mem::take(&mut self.pending_group_pool_notes);
+        if !group_notes.is_empty() {
+            self.persist_captured_pool_notes(&group_notes)?;
+        }
+        if let Some(cap) = captured {
+            self.apply_captured_sink_side_effects(cap, pool_total_before)?;
+        } else {
+            self.sync_pool_note_commitments()?;
         }
         Ok(())
     }
@@ -1827,6 +2204,7 @@ impl PersistentLedger {
             pending_batch_since: &mut self.pending_batch_since,
             unflushed_since: &mut self.unflushed_since,
             seq_offset: self.seq_offset,
+            capture: None,
         };
         let engine_seq = self
             .engine
@@ -1834,6 +2212,9 @@ impl PersistentLedger {
             .map_err(|e| {
                 map_engine_error(e, self.engine.state(), None, &mut self.preflight_stopped)
             })?;
+        if !self.engine.has_open_stage() && !self.engine.has_open_group() {
+            self.sync_pool_note_commitments()?;
+        }
         rebase_seq(engine_seq, self.seq_offset)
     }
 
@@ -1855,6 +2236,8 @@ impl PersistentLedger {
         // validation/mutation so balances are never wiped and `state_tree` never gets duplicates.
         self.promote_cold_accounts_for_records(&records)?;
         let archived_addrs = self.collect_archived_if_disk_attached(&records);
+        let captured_pool_notes =
+            collect_pool_note_commitments_from_records(self.engine.state(), &records);
         let count = records.len();
         let hints = BatchErrorHints::from_records(self.engine.state(), &records);
         let mut sink = BufferedGroupWalSink {
@@ -1864,6 +2247,7 @@ impl PersistentLedger {
             unflushed_since: &mut self.unflushed_since,
             seq_offset: self.seq_offset,
             record_count_in_call: count,
+            capture: None,
         };
         self.engine
             .validate_and_append_batch(&mut sink, records, false)
@@ -1876,6 +2260,7 @@ impl PersistentLedger {
                 )
             })?;
         self.record_committed_or_pending_cold_tombstones(archived_addrs)?;
+        self.record_committed_or_pending_pool_notes(captured_pool_notes)?;
         Ok(count)
     }
 
@@ -1959,6 +2344,7 @@ impl PersistentLedger {
                 pending_batch_since: &mut self.pending_batch_since,
                 unflushed_since: &mut self.unflushed_since,
                 seq_offset: self.seq_offset,
+                capture: None,
             };
             self.engine.flush(&mut sink).map_err(|e| {
                 map_engine_error(e, self.engine.state(), None, &mut self.preflight_stopped)
@@ -1984,6 +2370,8 @@ impl PersistentLedger {
         // validation/mutation so balances are never wiped and `state_tree` never gets duplicates.
         self.promote_cold_accounts_for_records(&records)?;
         let archived_addrs = self.collect_archived_if_disk_attached(&records);
+        let captured_pool_notes =
+            collect_pool_note_commitments_from_records(self.engine.state(), &records);
         let hints = BatchErrorHints::from_records(self.engine.state(), &records);
         let mut sink = FileWalSink {
             wal_file: &mut self.wal_file,
@@ -1992,6 +2380,7 @@ impl PersistentLedger {
             pending_batch_since: &mut self.pending_batch_since,
             unflushed_since: &mut self.unflushed_since,
             seq_offset: self.seq_offset,
+            capture: None,
         };
         self.engine
             .validate_and_append_batch(&mut sink, records, sync_now)
@@ -2004,6 +2393,7 @@ impl PersistentLedger {
                 )
             })?;
         self.record_committed_or_pending_cold_tombstones(archived_addrs)?;
+        self.record_committed_or_pending_pool_notes(captured_pool_notes)?;
         Ok(())
     }
 
@@ -2106,13 +2496,52 @@ impl PersistentLedger {
         if current_len <= max_hot_accounts {
             return Ok(0);
         }
-        let target_evict = current_len.saturating_sub(max_hot_accounts);
-        let mut candidates: Vec<(u64, u64, Address)> = self
+        // `CR-17`: Ensure contract secondary protection index is populated if any contract table
+        // has live objects so active handle owners, open book-order makers, and accounts with
+        // active contract references are ALWAYS excluded from cold eviction.
+        {
+            let st = self.engine.state();
+            let has_contract_refs = !st.handles.is_empty()
+                || !st.book_orders.is_empty()
+                || !st.offline_allowances.is_empty()
+                || !st.htlcs.is_empty()
+                || !st.pay_channels.is_empty()
+                || !st.recurring_mandates.is_empty()
+                || !st.cancellable_sends.is_empty()
+                || !st.held_payments.is_empty()
+                || !st.drops.is_empty()
+                || !st.group_pledges.is_empty()
+                || !st.milestone_pledges.is_empty()
+                || !st.asset_balances.is_empty()
+                || !st.amm_lp_shares.is_empty()
+                || !st.script_vaults.is_empty()
+                || !st.deeds.is_empty()
+                || !st.swap_offers.is_empty()
+                || !st.extensions.is_empty()
+                || !st.tokens.is_empty()
+                || !st.state_bond_lock_owners.is_empty()
+                || !st.agent_quota_policies.is_empty();
+            if has_contract_refs && st.account_protection_refcount.is_empty() {
+                self.engine.state_mut().rebuild_contract_secondary_indices();
+            }
+        }
+        let oracle_reporters: BTreeSet<Address> = self
             .engine
             .state()
+            .price_feeds
+            .values()
+            .flat_map(|reps| reps.keys().copied())
+            .collect();
+        let target_evict = current_len.saturating_sub(max_hot_accounts);
+        let state = self.engine.state();
+        let mut candidates: Vec<(u64, u64, Address)> = state
             .accounts
             .iter()
-            .filter(|(addr, _)| !pinned.contains(*addr))
+            .filter(|(addr, _)| {
+                !pinned.contains(*addr)
+                    && !state.is_account_protected_fast(addr)
+                    && !oracle_reporters.contains(*addr)
+            })
             .map(|(&addr, acct)| (acct.state.current_day, acct.state.nonce, addr))
             .collect();
         if candidates.is_empty() {
@@ -2513,6 +2942,28 @@ impl PersistentLedger {
         }
     }
 
+    /// Flushes any deferred cold-store archival tombstones whose initial post-sink write failed
+    /// inside a generic-error `with_engine_and_sink` closure (`RB2-E1`), failing closed on error
+    /// before WAL checkpoint compaction runs.
+    pub(crate) fn flush_pending_retry_cold_tombstones(&mut self) -> io::Result<()> {
+        if self.pending_retry_cold_tombstones.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.pending_retry_cold_tombstones);
+        let evicted: Vec<Address> = pending
+            .into_iter()
+            .filter(|addr| !self.engine.state().accounts.contains_key(addr))
+            .collect();
+        if evicted.is_empty() {
+            return Ok(());
+        }
+        if let Err(err) = self.tombstone_cold_accounts(&evicted) {
+            self.pending_retry_cold_tombstones.extend(evicted);
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Streams every live `(Address, &StoredAccount)` in strictly ascending canonical `Address`
     /// order, merging hot RAM accounts with any cold-evicted accounts stored in [`DiskStateStore`]
     /// using `O(1)` extra RAM (`C-C01`).
@@ -2691,6 +3142,210 @@ impl PersistentLedger {
         };
         let key = cold_pq_note_key(global_index);
         store.try_get(&key)
+    }
+
+    /// Persists any newly committed shielded-pool note commitments (`[pool_merkle_indexed_total ..
+    /// pq_pool_total_notes]`) into `<wal_path>.pool_notes.e<era>` (`CR-16`).
+    pub fn sync_pool_note_commitments(&mut self) -> io::Result<()> {
+        if !self.pool_merkle_enabled || self.engine.has_open_stage() || self.engine.has_open_group()
+        {
+            return Ok(());
+        }
+        let total = self.engine.state().pq_pool_total_notes;
+        if total <= self.pool_merkle_indexed_total {
+            return Ok(());
+        }
+        let _guard = self
+            .pool_merkle_lock
+            .lock()
+            .map_err(|_| io::Error::other("pool Merkle index lock poisoned"))?;
+        persist_pool_notes_from_state(
+            &self.wal_path,
+            self.engine.state(),
+            self.pool_merkle_indexed_total,
+        )?;
+        self.pool_merkle_indexed_total = total;
+        Ok(())
+    }
+
+    fn persist_captured_pool_notes(&mut self, notes: &[(u32, u64, [u8; 32])]) -> io::Result<()> {
+        if !self.pool_merkle_enabled || notes.is_empty() {
+            return Ok(());
+        }
+        let _guard = self
+            .pool_merkle_lock
+            .lock()
+            .map_err(|_| io::Error::other("pool Merkle index lock poisoned"))?;
+        let mut idx = 0usize;
+        while idx < notes.len() {
+            let (era, start_local, _) = notes[idx];
+            let mut run = Vec::new();
+            let mut expected_local = start_local;
+            while idx < notes.len() && notes[idx].0 == era && notes[idx].1 == expected_local {
+                run.push(notes[idx].2);
+                expected_local = expected_local.saturating_add(1);
+                idx += 1;
+            }
+            pool_merkle_index::append_note_commitments(&self.wal_path, era, start_local, &run)?;
+        }
+        self.pool_merkle_indexed_total = self
+            .pool_merkle_indexed_total
+            .max(self.engine.state().pq_pool_total_notes);
+        Ok(())
+    }
+
+    fn record_committed_or_pending_pool_notes(
+        &mut self,
+        captured: Vec<(u32, u64, [u8; 32])>,
+    ) -> io::Result<()> {
+        if captured.is_empty() {
+            return Ok(());
+        }
+        if self.engine.has_open_stage() {
+            self.pending_staged_pool_notes.extend(captured);
+            Ok(())
+        } else if self.engine.has_open_group() {
+            self.pending_group_pool_notes.extend(captured);
+            Ok(())
+        } else {
+            self.persist_captured_pool_notes(&captured)?;
+            self.sync_pool_note_commitments()
+        }
+    }
+
+    fn flush_or_promote_staged_pool_notes(&mut self) -> io::Result<()> {
+        let staged = std::mem::take(&mut self.pending_staged_pool_notes);
+        if self.engine.has_open_group() {
+            self.pending_group_pool_notes.extend(staged);
+            Ok(())
+        } else {
+            if !staged.is_empty() {
+                self.persist_captured_pool_notes(&staged)?;
+            }
+            self.sync_pool_note_commitments()
+        }
+    }
+
+    /// Incrementally updates the persistent 32-level MMR index `<wal_path>.pool_mmr.e<era>` up to
+    /// `era_note_count` in amortized `O(1)` (`<= 32` hashes worst-case) per new note (`CR-16`).
+    ///
+    /// Refuses writing uncommitted staged or grouped notes to disk while a WAL stage or group is
+    /// open (`RB2-H1`).
+    pub fn sync_pool_merkle_mmr<M>(
+        &self,
+        era: u32,
+        era_note_count: u64,
+        merge_pair: M,
+    ) -> io::Result<u64>
+    where
+        M: FnMut(&[u8; 32], &[u8; 32]) -> io::Result<[u8; 32]>,
+    {
+        if self.engine.has_open_stage() || self.engine.has_open_group() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to update pool Merkle MMR while a WAL stage or group is open",
+            ));
+        }
+        if !self.pool_merkle_enabled || era_note_count == 0 {
+            return Ok(0);
+        }
+        let _guard = self
+            .pool_merkle_lock
+            .lock()
+            .map_err(|_| io::Error::other("pool Merkle index lock poisoned"))?;
+        let era_base = u64::from(era) << POOL_MERKLE_DEPTH;
+        pool_merkle_index::sync_era_mmr(
+            &self.wal_path,
+            era,
+            era_note_count,
+            |local_pos| self.load_pq_pool_note_cm_cold_or_hot(era_base + local_pos),
+            merge_pair,
+        )
+    }
+
+    /// Resets `<wal_path>.pool_mmr.e<era>` to an empty valid header (`0` nodes) so the next
+    /// witness query or MMR sync auto-rebuilds it cleanly from `<wal_path>.pool_notes.e<era>`
+    /// (`RB2-H1`). Refuses to mutate disk while a WAL stage or group is open.
+    pub fn reset_pool_merkle_mmr_for_era(&self, era: u32) -> io::Result<()> {
+        if self.engine.has_open_stage() || self.engine.has_open_group() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to reset pool Merkle MMR while a WAL stage or group is open",
+            ));
+        }
+        if !self.pool_merkle_enabled {
+            return Ok(());
+        }
+        let _guard = self
+            .pool_merkle_lock
+            .lock()
+            .map_err(|_| io::Error::other("pool Merkle index lock poisoned"))?;
+        pool_merkle_index::reset_era_mmr(&self.wal_path, era)
+    }
+
+    /// Computes verified 32-level Merkle witnesses for `local_positions` in `era` at tree size
+    /// `era_note_count` using strictly `O(32)` disk lookups and `O(1)` RAM (`CR-16`), supporting
+    /// ANY `era_note_count <= 2^32` (well past `MAX_HOT_POOL_NOTE_CIPHERTEXTS = 4,096`).
+    ///
+    /// Refuses writing uncommitted staged or grouped notes to `.pool_notes`/`.pool_mmr` while a
+    /// WAL stage or group is open (`RB2-H1`).
+    pub fn build_pq_pool_merkle_witnesses<M>(
+        &self,
+        era: u32,
+        era_note_count: u64,
+        local_positions: &[u64],
+        empty_roots: &[[u8; 32]; POOL_MERKLE_DEPTH + 1],
+        merge_pair: M,
+    ) -> io::Result<Option<([u8; 32], Vec<EraPoolWitness>)>>
+    where
+        M: FnMut(&[u8; 32], &[u8; 32]) -> io::Result<[u8; 32]>,
+    {
+        if self.engine.has_open_stage() || self.engine.has_open_group() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to update pool Merkle witness index while a WAL stage or group is open",
+            ));
+        }
+        if !self.pool_merkle_enabled || era_note_count == 0 {
+            return Ok(None);
+        }
+        let _guard = self
+            .pool_merkle_lock
+            .lock()
+            .map_err(|_| io::Error::other("pool Merkle index lock poisoned"))?;
+        // Flush any newly committed hot-window notes in RAM (only when no stage or group is open).
+        if self.engine.state().pq_pool_total_notes > self.pool_merkle_indexed_total {
+            persist_pool_notes_from_state(
+                &self.wal_path,
+                self.engine.state(),
+                self.pool_merkle_indexed_total,
+            )?;
+        }
+        let era_base = u64::from(era) << POOL_MERKLE_DEPTH;
+        pool_merkle_index::build_era_merkle_witnesses(
+            &self.wal_path,
+            era,
+            era_note_count,
+            local_positions,
+            empty_roots,
+            |local_pos| self.load_pq_pool_note_cm_cold_or_hot(era_base + local_pos),
+            merge_pair,
+        )
+    }
+
+    fn load_pq_pool_note_cm_cold_or_hot(&self, global_index: u64) -> io::Result<Option<[u8; 32]>> {
+        let Some(raw) = self.load_pq_pool_note_cold_or_hot(global_index)? else {
+            return Ok(None);
+        };
+        let Some(cm) = raw.get(..32) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt shielded-pool note shorter than 32-byte commitment",
+            ));
+        };
+        let mut out = [0u8; 32];
+        out.copy_from_slice(cm);
+        Ok(Some(out))
     }
 
     /// Streams a bounded sorted key-value page directly from the attached [`DiskStateStore`] in

@@ -60,9 +60,9 @@ use xcr_cli::merchant::{
     PayWithReceipt, ReceiptBook, accept_receipt, accepted_message, build_reserves, check_reserves,
     parse_receipt_id, pay_with_receipt, refund_receipt,
 };
-use xcr_sdk::ZeroizingSeed;
 
 use crate::passphrase_input::PassphraseInput;
+use crate::session::UnlockedWalletHandle;
 use crate::{clean_term, clean_term_multiline};
 use xcr_primitives::Amount;
 use xcr_sdk::parse_decimal_xcr;
@@ -263,10 +263,9 @@ impl Opts {
         )
     }
 
-    fn seed(&self) -> Result<ZeroizingSeed, String> {
+    fn unlock(&self) -> Result<UnlockedWalletHandle, String> {
         let w = &self.wallet_files[0];
-        let unlocked = crate::session::unlock_checked_wallet(w)?;
-        Ok(ZeroizingSeed::new(*unlocked.network_seed()))
+        crate::session::unlock_checked_wallet(w)
     }
 }
 
@@ -460,22 +459,21 @@ fn pay(o: &Opts) -> Result<(), String> {
     if o.to.trim().is_empty() {
         return Err("--to LINK|ADDRESS is required".into());
     }
-    let seed = o.seed()?;
+    let unlocked = o.unlock()?;
+    let seed = unlocked.network_seed();
     let travel_rule = match &o.travel_rule {
         Some(p) => {
             let text = fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
             let mut t = parse_travel_rule_file(&text)?;
             if t.originator.account.is_empty() {
-                t.originator.account = xcr_cli::resolve_active_account_for_seed(seed.as_bytes())
-                    .0
-                    .short_hex();
+                t.originator.account = unlocked.account_address(&o.wallet()).short_hex();
             }
             Some(t)
         }
         None => None,
     };
     let paid = pay_with_receipt(
-        seed.as_bytes(),
+        seed,
         &PayWithReceipt {
             to: &o.to,
             amount: o.amount.unwrap_or(Amount::ZERO),
@@ -501,8 +499,10 @@ fn pay(o: &Opts) -> Result<(), String> {
     Ok(())
 }
 
-fn book_path(o: &Opts) -> PathBuf {
-    xcr_cli::cli_sidecar_path(&o.wallet(), "receipts")
+/// Role-isolated `<wallet>.receipts` path (`HI-30`): routes `SlotRole::Decoy` into scratch
+/// storage so duress sessions never hit AEAD decryption failures on or overwrite primary receipts.
+fn book_path_for_role(wallet_path: &Path, seed: &[u8; 32], role: xcr_sdk::SlotRole) -> PathBuf {
+    xcr_cli::cli_sidecar_path_for_role(wallet_path, seed, role, "receipts")
 }
 
 fn receipt_accept(o: &Opts) -> Result<(), String> {
@@ -510,11 +510,12 @@ fn receipt_accept(o: &Opts) -> Result<(), String> {
     if code.is_empty() {
         return Err("--receipt CODE|FILE is required".into());
     }
-    let seed = o.seed()?;
+    let unlocked = o.unlock()?;
+    let path = book_path_for_role(&o.wallet(), unlocked.network_seed(), unlocked.role());
     let row = accept_receipt(
-        seed.as_bytes(),
+        unlocked.network_seed(),
         &code,
-        &book_path(o),
+        &path,
         now(),
         o.resolved_node(),
     )?;
@@ -528,9 +529,9 @@ fn receipt_accept(o: &Opts) -> Result<(), String> {
 }
 
 fn receipts(o: &Opts) -> Result<(), String> {
-    let seed = o.seed()?;
-    let path = book_path(o);
-    let rows = ReceiptBook::load(&path, seed.as_bytes())
+    let unlocked = o.unlock()?;
+    let path = book_path_for_role(&o.wallet(), unlocked.network_seed(), unlocked.role());
+    let rows = ReceiptBook::load(&path, unlocked.network_seed())
         .map_err(|e| format!("couldn't read {}: {e}", path.display()))?
         .rows();
     if rows.is_empty() {
@@ -569,10 +570,11 @@ fn refund(o: &Opts) -> Result<(), String> {
     let id = parse_receipt_id(&o.receipt)
         .ok_or("--receipt takes a receipt id (64 hex characters, from `xcr-cli receipts`)")?;
     let amount = o.amount.ok_or("--amount is required")?;
-    let seed = o.seed()?;
+    let unlocked = o.unlock()?;
+    let path = book_path_for_role(&o.wallet(), unlocked.network_seed(), unlocked.role());
     let msg = refund_receipt(
-        seed.as_bytes(),
-        &book_path(o),
+        unlocked.network_seed(),
+        &path,
         &id,
         amount,
         now(),
@@ -595,5 +597,31 @@ mod tests {
         t.check().unwrap();
         assert_eq!(t.originator.display_name(), "Alice Citizen");
         assert!(parse_travel_rule_file("nobody.name = x").is_err());
+    }
+
+    #[test]
+    fn hi30_receipts_book_path_isolates_decoy_from_primary() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_hi30_receipts_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let wallet = dir.join("shop.wallet");
+        let real_seed = [0x31u8; 32];
+        let decoy_seed = [0x32u8; 32];
+        let primary = book_path_for_role(&wallet, &real_seed, xcr_sdk::SlotRole::Guarded);
+        let decoy = book_path_for_role(&wallet, &decoy_seed, xcr_sdk::SlotRole::Decoy);
+        assert_ne!(primary, decoy);
+        assert!(primary.starts_with(&dir));
+        assert!(!decoy.starts_with(&dir));
+        // Decoy cleanly loads an empty book even when primary holds unrelated ciphertext.
+        let _ = xcr_secrets::create_owner_only_dir(&dir);
+        xcr_secrets::write_owner_only_file(&primary, b"primary-encrypted-receipts").unwrap();
+        let decoy_book = ReceiptBook::load(&decoy, &decoy_seed).unwrap();
+        assert!(decoy_book.rows().is_empty());
+        if let Some(p) = decoy.parent() {
+            let _ = fs::remove_dir_all(p);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

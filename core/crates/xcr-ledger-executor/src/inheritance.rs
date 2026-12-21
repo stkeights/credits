@@ -34,8 +34,8 @@
 
 //! Protocol-native multi-recipient heartbeat legacy splits.
 //!
-//! Paying an estate out, and the heirs' claim windows, live in [`estate_cascade`] and
-//! [`legacy_distribution`]. A key change runs here too: it is a sign of life on the
+//! Paying an estate out, and the heirs' claim windows, live in `estate_cascade` and
+//! `legacy_distribution`. A key change runs here too: it is a sign of life on the
 //! owner's plan.
 
 use std::collections::BTreeMap;

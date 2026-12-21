@@ -2665,17 +2665,6 @@ pub fn run_swap_maker_http_once_or_loop(
     Ok(local_addr)
 }
 
-/// Alias for [`run_swap_maker_http_once_or_loop`].
-pub fn run_swap_maker_responder(
-    bind_addr: SocketAddr,
-    wallet_path: &WalletFile,
-    engine: &mut SwapMakerEngine,
-    backend: &mut dyn LightningSwapBackend,
-    max_requests: Option<usize>,
-) -> io::Result<SocketAddr> {
-    run_swap_maker_http_once_or_loop(bind_addr, wallet_path, engine, backend, max_requests)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

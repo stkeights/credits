@@ -131,6 +131,32 @@ pub struct ParsedHttpUrl {
     pub is_loopback_literal: bool,
 }
 
+impl ParsedHttpUrl {
+    /// Reconstructs the canonical normalized URL string directly from the validated components
+    /// (lowercase scheme and host, bracketed IPv6 literal when needed, explicit non-default port,
+    /// normalized path & query, fragment stripped, zero raw whitespace or parser-differential
+    /// ambiguities; `S1-14`).
+    pub fn canonical_url(&self) -> String {
+        let scheme = if self.is_https { "https" } else { "http" };
+        let default_port = if self.is_https { 443 } else { 80 };
+        let host_part = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let path = if self.path_and_query.starts_with('/') {
+            self.path_and_query.as_str()
+        } else {
+            "/"
+        };
+        if self.port == default_port {
+            format!("{scheme}://{host_part}{path}")
+        } else {
+            format!("{scheme}://{host_part}:{}{path}", self.port)
+        }
+    }
+}
+
 /// Resolved target with a pinned IP address verified against [`HttpPolicy`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinnedHttpTarget {
@@ -717,7 +743,6 @@ pub fn http_request_with_headers_and_policy(
     if target.parsed.is_https {
         https_via_isolated_curl(
             &method_clean,
-            url,
             &target,
             body,
             extra_headers,
@@ -939,7 +964,6 @@ const STATUS_MARKER: &[u8] = b"\n__XCR_HTTP_STATUS__:";
 #[allow(clippy::too_many_arguments)]
 fn https_via_isolated_curl(
     method: &str,
-    url: &str,
     target: &PinnedHttpTarget,
     body: Option<&str>,
     extra_headers: &[(&str, &str)],
@@ -951,6 +975,7 @@ fn https_via_isolated_curl(
     let secs = timeout.as_secs().max(1);
     let resolve_arg =
         format_curl_resolve_arg(&target.parsed.host, target.parsed.port, target.pinned_ip);
+    let canonical_url = target.parsed.canonical_url();
 
     let mut cmd = Command::new(curl);
     isolate_curl_env(&mut cmd);
@@ -1001,7 +1026,7 @@ fn https_via_isolated_curl(
         };
 
     cmd.arg("--")
-        .arg(url)
+        .arg(&canonical_url)
         .stdin(if stdin_payload.is_some() {
             Stdio::piped()
         } else {
@@ -1461,16 +1486,18 @@ pub fn parse_http402_challenge_from_response(
     ))
 }
 
-fn http402_network_matches_active(network_field: &str) -> bool {
+fn http402_network_matches(network_field: &str, active_network: NetworkProfile) -> bool {
     let trimmed = network_field.trim().to_ascii_lowercase();
     if trimmed.is_empty() {
-        return true;
+        // `S1-14`: Never allow an omitted/empty `network` field on Mainnet so a Testnet/Devnet
+        // HTTP-402 server omitting `network` can NEVER trick a Mainnet wallet into spending real XCR.
+        return active_network != NetworkProfile::Mainnet;
     }
-    let active_chain = crate::cli_chain().chain_id.to_ascii_lowercase();
+    let active_chain = active_network.chain_domain().chain_id.to_ascii_lowercase();
     if trimmed == active_chain {
         return true;
     }
-    match crate::cli_network() {
+    match active_network {
         NetworkProfile::Mainnet => matches!(trimmed.as_str(), "mainnet" | "xcr-mainnet-2027"),
         NetworkProfile::TestnetBeta => matches!(
             trimmed.as_str(),
@@ -1480,6 +1507,10 @@ fn http402_network_matches_active(network_field: &str) -> bool {
             matches!(trimmed.as_str(), "devnet" | "local-devnet" | "practice")
         }
     }
+}
+
+fn http402_network_matches_active(network_field: &str) -> bool {
+    http402_network_matches(network_field, crate::cli_network())
 }
 
 /// Fetches an `HTTP 402 Payment Required` [`Http402Challenge`] from `url` under the active
@@ -1902,7 +1933,7 @@ mod tests {
             xcr_crypto::os_random_32()[0]
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        xcr_secrets::owner_only::create_owner_only_dir(&dir).unwrap();
         let wallet_path = WalletFile::new(dir.join("payer.wallet"));
         let payer_seed = xcr_sdk::new_master_seed();
         crate::wallet_file::save_wallet_seed(&wallet_path, &payer_seed).unwrap();
@@ -2095,5 +2126,91 @@ mod tests {
             "RB2-L03: invalid follow-up Authorization header must fail closed BEFORE spending Credits, got: {err}"
         );
         http_srv.join().unwrap();
+    }
+
+    #[test]
+    fn s1_14_canonical_url_reconstructs_normalized_components_without_raw_ambiguities() {
+        let strict = HttpPolicy::remote_only();
+        // Trims whitespace, lowercases host, omits default :443, strips #fragment, keeps query.
+        let p1 = validate_url(
+            "  https://SHOP.Example:443/api/pay?a=1&b=2#ignored  ",
+            strict,
+        )
+        .unwrap();
+        assert_eq!(p1.canonical_url(), "https://shop.example/api/pay?a=1&b=2");
+
+        // Preserves explicit non-default port and normalizes missing leading slash before query.
+        let p2 = validate_url("https://API.Credits.Org:8443?x=42#top", strict).unwrap();
+        assert_eq!(p2.canonical_url(), "https://api.credits.org:8443/?x=42");
+
+        // Brackets canonicalized IPv6 literals for both default and explicit ports.
+        let p3 = validate_url(
+            "https://[2606:2800:0220:0001:0248:1893:25c8:1946]:8443/v1/item",
+            strict,
+        )
+        .unwrap();
+        assert_eq!(
+            p3.canonical_url(),
+            "https://[2606:2800:220:1:248:1893:25c8:1946]:8443/v1/item"
+        );
+        let p4 = validate_url(
+            "https://[2606:2800:0220:0001:0248:1893:25c8:1946]/v1/item",
+            strict,
+        )
+        .unwrap();
+        assert_eq!(
+            p4.canonical_url(),
+            "https://[2606:2800:220:1:248:1893:25c8:1946]/v1/item"
+        );
+
+        // Explicit loopback HTTP normalizes default :80 vs custom :8080 cleanly.
+        let lb = HttpPolicy::allow_loopback();
+        let p5 = validate_url("http://LOCALHOST:80/status", lb).unwrap();
+        assert_eq!(p5.canonical_url(), "http://localhost/status");
+        let p6 = validate_url("http://127.0.0.1:8080/status", lb).unwrap();
+        assert_eq!(p6.canonical_url(), "http://127.0.0.1:8080/status");
+    }
+
+    #[test]
+    fn s1_14_http402_empty_network_rejected_on_mainnet_and_mismatches_fail_closed() {
+        // On Mainnet, omitted / whitespace-only network MUST be rejected!
+        assert!(!http402_network_matches("", NetworkProfile::Mainnet));
+        assert!(!http402_network_matches("   ", NetworkProfile::Mainnet));
+        assert!(!http402_network_matches("testnet", NetworkProfile::Mainnet));
+        assert!(!http402_network_matches(
+            "xcr-testnet-beta-2027",
+            NetworkProfile::Mainnet
+        ));
+        assert!(!http402_network_matches("devnet", NetworkProfile::Mainnet));
+        assert!(http402_network_matches("mainnet", NetworkProfile::Mainnet));
+        assert!(http402_network_matches(
+            "xcr-mainnet-2027",
+            NetworkProfile::Mainnet
+        ));
+        assert!(http402_network_matches(
+            "  XCR-MAINNET-2027  ",
+            NetworkProfile::Mainnet
+        ));
+
+        // On TestnetBeta & LocalDevnet, omitted network remains accepted while explicit Mainnet
+        // challenges are still rejected.
+        assert!(http402_network_matches("", NetworkProfile::TestnetBeta));
+        assert!(http402_network_matches("", NetworkProfile::LocalDevnet));
+        assert!(!http402_network_matches(
+            "mainnet",
+            NetworkProfile::TestnetBeta
+        ));
+        assert!(!http402_network_matches(
+            "mainnet",
+            NetworkProfile::LocalDevnet
+        ));
+        assert!(http402_network_matches(
+            "testnet",
+            NetworkProfile::TestnetBeta
+        ));
+        assert!(http402_network_matches(
+            "devnet",
+            NetworkProfile::LocalDevnet
+        ));
     }
 }

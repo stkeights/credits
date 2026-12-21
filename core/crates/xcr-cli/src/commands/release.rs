@@ -1099,6 +1099,11 @@ mod tests {
         assert_eq!(art.sha256, expected_sha);
         assert!(art.verify_complete_binary(script_body.as_bytes()));
         assert!(!art.verify_complete_binary(&tampered));
+        // HI-29: Manifest stamps mutable `xcr-release` operational practice-network run pin.
+        assert_eq!(
+            summary.manifest.practice_network_run,
+            xcr_release::MainnetOperationalPins::compiled().practice_network_run()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

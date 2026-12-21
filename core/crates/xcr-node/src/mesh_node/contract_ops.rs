@@ -498,29 +498,14 @@ pub(super) enum OpCheck {
 }
 
 /// Explicit Pocket actors whose spendable state or upfront XCR fee/budget is touched by `req`
-/// even if a composite operation (`ExecuteBundle`, `BestPriceSwap`, `PoolLiquidity`, `CancelOrder`)
-/// credits `>=` XCR back within the same record (`NODE-01`).
+/// even if a composite operation (`ExecuteBundle`, `BestPriceSwap`, `PoolLiquidity`, `CancelOrder`,
+/// `SubmitConsensusTx`, or any Stage-2 mutating RPC) credits `>=` XCR back within the same record
+/// (`NODE-01`, `S1-06`, `S7`), delegating 100% to `xcr_state_transition::epoch_ordering`.
 pub(super) fn explicit_operation_spenders(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
     ledger: &PersistentLedger,
 ) -> BTreeSet<Address> {
-    if let NodeRpcRequest::SubmitConsensusTx { tx_bytes } = req {
-        let mut spenders = BTreeSet::new();
-        if let Some(ctx) = xcr_contracts::consensus_tx::ConsensusTx::decode(tx_bytes) {
-            if let Some(inner) = NodeRpcRequest::decode(&ctx.payload) {
-                spenders.extend(
-                    xcr_state_transition::epoch_ordering::explicit_operation_spenders(
-                        chain, &inner, ledger,
-                    ),
-                );
-            }
-            if let Some(voucher) = &ctx.paymaster_voucher {
-                spenders.insert(voucher.sponsor);
-            }
-        }
-        return spenders;
-    }
     xcr_state_transition::epoch_ordering::explicit_operation_spenders(chain, req, ledger)
 }
 
@@ -912,7 +897,6 @@ impl NodeState {
     /// A contract operation from a client. One that would change nothing as the ledger stands
     /// is answered with the reason; any other is held for the next seal and passed on, and the
     /// client is told to ask for its result ([`Self::rpc_contract_receipt`]).
-    #[allow(deprecated)]
     pub(super) fn submit_contract_op(
         &mut self,
         src: SocketAddr,
@@ -998,12 +982,12 @@ impl NodeState {
 
     /// A contract operation from a peer. It is kept, and passed on if it is new here and would
     /// change something as this node's ledger stands. It is not run.
-    #[allow(deprecated)]
     pub(super) fn on_contract_op(&mut self, src: SocketAddr, msg: P2pMessage) -> io::Result<Flow> {
         let P2pMessage::ContractOp { encoded_rpc } = msg else {
             unreachable!("dispatched by message type")
         };
-        if self.consensus.standby_locked {
+        let now = Instant::now();
+        if self.consensus.standby_locked || !self.peers.p2p_request_budget.allow_request(src, now) {
             return Ok(Flow::Continue);
         }
         let id = xcr_p2p::contract_op_id(&encoded_rpc);
@@ -1014,11 +998,16 @@ impl NodeState {
             return Ok(Flow::Continue);
         }
         let Some(req) = decode_contract_op_with_stage2(&encoded_rpc) else {
+            self.record_peer_misbehavior(src, 1);
             return Ok(Flow::Continue);
         };
         if !self.peers.endpoint.admin_received_on_loopback(src)
-            && matches!(req, NodeRpcRequest::RegisterAccount { .. })
-            && !account_registration_allowed(src.ip(), Instant::now())
+            && matches!(
+                req,
+                NodeRpcRequest::RegisterAccount { .. }
+                    | NodeRpcRequest::SponsoredRegisterAccount { .. }
+            )
+            && !account_registration_allowed(src.ip(), now)
         {
             return Ok(Flow::Continue);
         }
@@ -1034,7 +1023,7 @@ impl NodeState {
         if self
             .settlement
             .contract_ops
-            .admit(id, encoded_rpc.clone(), eligible, Instant::now())
+            .admit(id, encoded_rpc.clone(), eligible, now)
             && eligible
         {
             self.broadcast_contract_op_gossip(Some(src), &P2pMessage::ContractOp { encoded_rpc });
@@ -1083,7 +1072,6 @@ impl NodeState {
     }
 
     /// A peer asks for operations a seal names: send the ones held here.
-    #[allow(deprecated)]
     pub(super) fn on_request_contract_ops(
         &mut self,
         src: SocketAddr,
@@ -1277,9 +1265,14 @@ impl NodeState {
             }
         }
 
-        let rules_now = xcr_state_transition::sealed_execution_rules(
+        let mut rules_now = xcr_state_transition::sealed_execution_rules(
             self.config.rules.rules_at(self.consensus.active_epoch),
         );
+        // [MD-14]: Enforce the active contract room's elastic fee floor inside `run_one_sealed_op`
+        // for non-safety ops, matching `check_contract_op_at` identically!
+        if !is_safety_contract_op(req) {
+            rules_now.min_base_fee_bits = self.contract_min_fee_bits();
+        }
         let active_epoch = self.consensus.active_epoch;
         let mut staged_fee_bits = self.settlement.unsettled_fee_bits;
         // Local non-consensus telemetry mirror only (`RB3-CRIT-03`): canonical batch-auction
@@ -1287,7 +1280,9 @@ impl NodeState {
         // `spent_nullifiers`) inside `xcr-ledger-executor`, identical across restarts/syncs.
         let mut staged_crp = self.settlement.commit_reveal_pool.clone();
         let mut staged_stealth = self.settlement.sealed_stealth.clone();
-        let mut staged_announcements = self.durability.stealth_announcements.clone();
+        // [HI-23]: Use a lightweight touched-address overlay instead of cloning the entire
+        // `65,536`-entry `stealth_announcements` map per contract op (`~19 GiB/seal` saved!).
+        let mut staged_announcements: BTreeMap<Address, StealthAnnouncement> = BTreeMap::new();
         let executor = &self.settlement.executor;
         let in_open_group = self.durability.ledger.engine().has_open_group();
 
@@ -1312,7 +1307,18 @@ impl NodeState {
                 self.settlement.unsettled_fee_bits = staged_fee_bits;
                 self.settlement.commit_reveal_pool = staged_crp;
                 self.settlement.sealed_stealth = staged_stealth;
-                self.durability.stealth_announcements = staged_announcements;
+                for (addr, ann) in staged_announcements {
+                    if in_open_group {
+                        self.settlement
+                            .pending_seal_sidecars
+                            .stealth_undo
+                            .record_announcement_before(
+                                addr,
+                                &self.durability.stealth_announcements,
+                            );
+                    }
+                    self.durability.stealth_announcements.insert(addr, ann);
+                }
                 if mutated
                     && let NodeRpcRequest::ClaimStealthUtxo {
                         one_time_address, ..
@@ -1326,6 +1332,18 @@ impl NodeState {
                         .stealth_utxos
                         .contains_key(one_time_address)
                 {
+                    if in_open_group {
+                        self.settlement
+                            .pending_seal_sidecars
+                            .stealth_undo
+                            .record_removed_stealth_address(
+                                *one_time_address,
+                                &self.durability.stealth_announcements,
+                                &self.durability.stealth_extra_candidates,
+                                &self.durability.stealth_memos,
+                                &self.durability.stealth_v3_meta,
+                            );
+                    }
                     self.durability
                         .stealth_announcements
                         .remove(one_time_address);
@@ -1477,7 +1495,6 @@ impl NodeState {
         }
         if self.peers.sessions.len() <= xcr_p2p::EAGER_GOSSIP_FANOUT + 1 {
             for (encoded, is_ctx) in resend {
-                #[allow(deprecated)]
                 let msg = if is_ctx {
                     P2pMessage::ConsensusTxOp { tx: encoded }
                 } else {
@@ -1506,7 +1523,6 @@ impl NodeState {
                 .sketch_tracker
                 .partition_peers(&ready_peers, None);
             for (encoded, is_ctx) in resend {
-                #[allow(deprecated)]
                 let msg = if is_ctx {
                     P2pMessage::ConsensusTxOp { tx: encoded }
                 } else {

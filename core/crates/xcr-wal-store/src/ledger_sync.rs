@@ -41,17 +41,20 @@ use std::io;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use xcr_crypto::HybridKeyBundle;
+use xcr_crypto::{HybridKeyBundle, Sha256};
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
+use xcr_state::LedgerState;
 use xcr_state::store::BatchOp;
 
 use crate::disk_snapshot::{DiskSnapshotHandle, StreamingSnapshotWriter};
 use crate::ledger::{
-    COLD_ACCOUNT_END, COLD_ACCOUNT_PREFIX, NoopWalSink, PersistentLedger, wal_backup_path,
+    COLD_ACCOUNT_END, COLD_ACCOUNT_PREFIX, NoopWalSink, PersistentLedger,
+    persist_pool_notes_from_state, wal_backup_path,
 };
 use crate::ledger_queries::key_bundle_matches;
+use crate::pool_merkle_index;
 use crate::records::StoredAccount;
-use crate::wal_frame_io::write_buffered_frame;
+use crate::wal_frame_io::{WalFrame, verify_wal_file_streaming_with_digest, write_buffered_frame};
 use crate::wal_raid6_ecc;
 use crate::wal_record::{MAX_NULLIFIERS_PER_RECORD, WAL_MAGIC, WalRecord};
 
@@ -479,16 +482,27 @@ impl PersistentLedger {
         let _ = std::fs::remove_file(wal_raid6_ecc::parity_sidecar_path(&self.wal_path));
         let _ = std::fs::remove_file(crate::ledger::group_pending_path(&self.wal_path));
         let _ = xcr_durable_fs::sync_parent_dir(&self.wal_path);
+        // `S1-07`: `self.wal_path` on disk is already the newly swapped file. Commit `*self = reloaded`
+        // infallibly FIRST (moving `wal_lock` with zero fallible operations in between) so RAM
+        // matches disk and the exclusive OS lock can NEVER be released on a post-swap error, then
+        // reopen `self.wal_file` at EOF BEFORE purging cold accounts.
         let wal_path = self.wal_path.clone();
-        let mut live_file = OpenOptions::new().read(true).write(true).open(&wal_path)?;
-        live_file.seek(SeekFrom::End(0))?;
         reloaded.wal_path = wal_path.clone();
-        reloaded.wal_file = Some(live_file);
         reloaded.wal_lock = self.wal_lock.take();
         reloaded.disk_state = self.disk_state.clone();
         reloaded.cold_eviction_enabled = self.cold_eviction_enabled;
-        self.purge_stale_cold_accounts_in_disk_store()?;
+        reloaded.pool_merkle_enabled = true;
+        pool_merkle_index::purge_all_for_wal(&wal_path);
         *self = reloaded;
+
+        let mut live_file = OpenOptions::new().read(true).write(true).open(&wal_path)?;
+        live_file.seek(SeekFrom::End(0))?;
+        self.wal_file = Some(live_file);
+        self.purge_stale_cold_accounts_in_disk_store()?;
+        if self.engine.state().pq_pool_total_notes > 0 {
+            persist_pool_notes_from_state(&wal_path, self.engine.state(), 0)?;
+            self.pool_merkle_indexed_total = self.engine.state().pq_pool_total_notes;
+        }
         let _ = wal_raid6_ecc::write_wal_parity_sidecar(&wal_path);
         debug_assert_eq!(self.record_count(), seq);
         debug_assert_eq!(self.latest_epoch, latest_epoch);
@@ -583,32 +597,73 @@ impl PersistentLedger {
         let _ = std::fs::remove_file(wal_raid6_ecc::parity_sidecar_path(&self.wal_path));
         let _ = std::fs::remove_file(crate::ledger::group_pending_path(&self.wal_path));
         let _ = xcr_durable_fs::sync_parent_dir(&self.wal_path);
+        // `S1-07`: `self.wal_path` on disk is already the newly swapped file. Commit `*self = reloaded`
+        // infallibly FIRST (moving `wal_lock` with zero fallible operations in between) so RAM
+        // matches disk and the exclusive OS lock can NEVER be released on a post-swap error, then
+        // reopen `self.wal_file` at EOF BEFORE purging cold accounts.
         let wal_path = self.wal_path.clone();
-        let mut live_file = OpenOptions::new().read(true).write(true).open(&wal_path)?;
-        live_file.seek(SeekFrom::End(0))?;
         reloaded.wal_path = wal_path.clone();
-        reloaded.wal_file = Some(live_file);
         reloaded.wal_lock = self.wal_lock.take();
         reloaded.disk_state = self.disk_state.clone();
         reloaded.cold_eviction_enabled = self.cold_eviction_enabled;
-        self.purge_stale_cold_accounts_in_disk_store()?;
+        reloaded.pool_merkle_enabled = true;
+        pool_merkle_index::purge_all_for_wal(&wal_path);
         *self = reloaded;
+
+        let mut live_file = OpenOptions::new().read(true).write(true).open(&wal_path)?;
+        live_file.seek(SeekFrom::End(0))?;
+        self.wal_file = Some(live_file);
+        self.purge_stale_cold_accounts_in_disk_store()?;
+        if self.engine.state().pq_pool_total_notes > 0 {
+            persist_pool_notes_from_state(&wal_path, self.engine.state(), 0)?;
+            self.pool_merkle_indexed_total = self.engine.state().pq_pool_total_notes;
+        }
         let _ = wal_raid6_ecc::write_wal_parity_sidecar(&wal_path);
         Ok(())
     }
 
-    /// Evicts settled/expired contract records from hot RAM while preserving the exact 256-bit
-    /// `state_merkle_root()` and keeping `open_order_index` synchronized, delegated to
-    /// [`xcr_state::LedgerState::prune_closed_contracts`] (`Boundary Audit P0.2`, `WAL Audit M-5`).
+    /// Evicts settled/expired non-consensus closed contract metadata from hot RAM while strictly
+    /// preserving `free_transfers_used_today`, `state_tree`, `state_merkle_root()`, and
+    /// `state_commitment_true_384()` bit-for-bit (`EX-05`, `Boundary Audit P0.2`, `WAL Audit M-5`).
+    ///
+    /// Expired `free_transfers_used_today` slots are pruned ONLY via WAL-atomic
+    /// `WalRecord::PruneFreeTransfersBeforeDay` inside `xcr-protocol`'s
+    /// `EpochSealCommitPlan::commit_into`, NEVER unlogged in RAM!
     pub fn prune_closed_contracts(
         &mut self,
         now_unix: u64,
         htlc_preimage_grace_secs: u64,
     ) -> usize {
         self.pruned_at_unix = self.pruned_at_unix.max(now_unix);
-        self.engine
+        #[cfg(debug_assertions)]
+        let (root_before, wide_before) = (
+            self.engine.state().state_merkle_root(),
+            self.engine.state().state_commitment_true_384(),
+        );
+        // `EX-05`: Detach `free_transfers_used_today` across `LedgerState::prune_closed_contracts`
+        // so closed non-consensus contract caches/metadata are evicted via the canonical protocol
+        // rules WITHOUT mutating `free_transfers_used_today` or `state_tree` without a WAL record.
+        let saved_free_transfers =
+            std::mem::take(&mut self.engine.state_mut().free_transfers_used_today);
+        let evicted = self
+            .engine
             .state_mut()
-            .prune_closed_contracts(now_unix, htlc_preimage_grace_secs)
+            .prune_closed_contracts(now_unix, htlc_preimage_grace_secs);
+        self.engine.state_mut().free_transfers_used_today = saved_free_transfers;
+        #[cfg(debug_assertions)]
+        {
+            debug_assert_eq!(
+                self.engine.state().state_merkle_root(),
+                root_before,
+                "EX-05: prune_closed_contracts must preserve state_merkle_root() bit-for-bit"
+            );
+            debug_assert_eq!(
+                self.engine.state().state_commitment_true_384(),
+                wide_before,
+                "EX-05: prune_closed_contracts must preserve state_commitment_true_384() bit-for-bit"
+            );
+        }
+        evicted
     }
 
     /// Serializes every contract, archival, shielded-pool, and extension subsystem into canonical
@@ -786,24 +841,26 @@ impl PersistentLedger {
             };
             emit(&rec)?;
         }
-        // Delegate 100% of contract, shielded-pool (FIFO `pq_pool_recent_roots`), difficulty,
-        // fee-market, finalized-tx-order, and era-nullifier snapshot serialization to canonical
-        // `xcr_state::LedgerState::contract_snapshot_records` (`C-08`, `C-09`, `13 H-07`).
-        for rec in state.contract_snapshot_records(anchor_tx) {
-            emit(&rec)?;
-        }
+        // Stream every contract, shielded-pool (FIFO `pq_pool_recent_roots` + clean frontier),
+        // difficulty, fee-market, finalized-tx-order, and era-nullifier snapshot record directly
+        // from the canonical `xcr-protocol` encoder in `O(1)` extra RAM (`HI-16` / `DM-A3`).
+        state.for_each_contract_snapshot_record(anchor_tx, |rec| emit(&rec))?;
         Ok(())
     }
 
-    /// Atomically compacts the WAL into a minimal lossless checkpoint snapshot:
-    /// 1. Writes the compacted WAL to a unique staging file (`<wal>.compact.tmp.<random>`),
-    /// 2. Verifies full streaming reload of the staging file via
-    ///    [`Self::open_internal`] (checking supply-floor replay compatibility, exact supply
-    ///    counters, epoch, and `state_merkle_root()`) **BEFORE** touching `credit.wal` (`C-26b` /
-    ///    `13 C-04`),
-    /// 3. Atomically replaces `credit.wal`, reopens `self.wal_file` at EOF, and rebases
-    ///    `seq_offset` in place so a failed compaction NEVER bricks `credit.wal` or leaves
-    ///    `self.wal_file == None`.
+    /// Atomically compacts the WAL into a minimal lossless checkpoint snapshot in bounded
+    /// `O(1)` extra RAM (`S3-03`, eliminating full-state reload and double 384-bit Merkle scans):
+    /// 1. Streams every canonical checkpoint record (including merged hot+cold accounts and
+    ///    bounded-chunk contract tables) to a unique staging file (`<wal>.compact.tmp.<random>`)
+    ///    while validating `legacy_supply_floor_bps` replay compatibility (`C-26b` / `13 C-04`),
+    ///    account balance conservation, and a running SHA-256 digest of all written frames,
+    /// 2. Verifies the `fsync`ed staging file directly from disk in `O(1)` RAM via
+    ///    [`crate::wal_frame_io::verify_wal_file_streaming`] (validating `WAL_MAGIC`, every frame
+    ///    MAC, every frame decode, strict contiguous sequence numbers, zero torn tail, exact
+    ///    record/byte counts, and byte-exact SHA-256 parity) **BEFORE** touching `credit.wal`,
+    /// 3. Atomically replaces `credit.wal`, rebases `seq_offset` in place, and reopens
+    ///    `self.wal_file` at EOF while preserving `self.wal_lock` throughout so a failed
+    ///    compaction NEVER bricks `credit.wal` or leaves `self.wal_file == None`.
     ///
     /// Returns the number of compacted WAL records written to the new checkpoint file.
     pub fn compact_checkpoint_streaming(&mut self) -> io::Result<u64> {
@@ -817,6 +874,11 @@ impl PersistentLedger {
         // Drain any buffered group-commit or unflushed records so the pre-compaction WAL stays
         // consistent if compaction aborts before the atomic swap.
         let _ = self.flush_pending_group_commit()?;
+        // `RB2-E1`: Flush any deferred cold-store archival tombstones before streaming accounts.
+        self.flush_pending_retry_cold_tombstones()?;
+        // `RB2-H1`: Ensure committed hot-window shielded-pool commitments are materialized to
+        // `.pool_notes.e*` before compacting away historical `UpsertPqPool` frames.
+        self.sync_pool_note_commitments()?;
 
         // Closed contracts go at the time the node last pruned them, which is a seal's time:
         // the node's own clock must not decide what the ledger holds.
@@ -828,64 +890,216 @@ impl PersistentLedger {
         let expected_epoch = self.engine.state().latest_epoch;
         let expected_circulating = self.engine.state().circulating_supply;
         let expected_burned = self.engine.state().total_burned;
+        let expected_accounts_total_bits = self.engine.state().accounts_total_bits;
         let expected_root = self.engine.state().state_merkle_root();
-        let expected_true_384 = self.state_commitment_true_384_hot_and_cold()?;
 
         let staging_base = compact_staging_base(&self.wal_path);
         let (tmp_file, tmp_path) = xcr_durable_fs::open_unique_sibling_tmp(&staging_base)?;
-        let write_res: io::Result<u64> = (|| {
+        let write_res: io::Result<(u64, u64, [u8; 32])> = (|| {
             let mut tmp = BufWriter::with_capacity(64 * 1024, tmp_file);
+            let mut write_hasher = Sha256::new();
             tmp.write_all(&WAL_MAGIC)?;
+            write_hasher.update(&WAL_MAGIC);
+            let mut written_bytes = WAL_MAGIC.len() as u64;
             let mut seq = 1u64;
             let mut write_buf = Vec::with_capacity(512);
+            let mut written_accounts_total_bits = 0u128;
+
+            // Lightweight `O(1)` empty `LedgerState` probe verifying `RecordEpochSettlement`
+            // replay compatibility under `legacy_supply_floor_bps` (`C-26b` / `13 C-04`) without
+            // allocating a second full `LedgerState`.
+            let mut supply_floor_probe = LedgerState::new();
+            supply_floor_probe.legacy_supply_floor_bps = floor_bps;
+            supply_floor_probe.legacy_supply_floor_from_epoch = floor_from_epoch;
+
             self.stream_all_checkpoint_records(|rec| {
-                write_buffered_frame(&mut tmp, &mut write_buf, seq, rec)?;
-                seq = seq.saturating_add(1);
+                // `HI-16`: Verify EVERY emitted record passes `check_pq_pool_record` (excluding
+                // canonical snapshot-only `SnapshotPqPool`) and `refuse_unburnable_record` BEFORE
+                // swapping `credit.wal`.
+                if !matches!(rec, WalRecord::SnapshotPqPool { .. }) {
+                    supply_floor_probe.check_pq_pool_record(rec).map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "compacted checkpoint record fails check_pq_pool_record pre-swap check: {e}"
+                            ),
+                        )
+                    })?;
+                }
+                match rec {
+                    WalRecord::RecordEpochSettlement {
+                        epoch,
+                        minted_emission,
+                        worker_fees,
+                        burned_fees,
+                        ..
+                    } => {
+                        let probe_rec = WalRecord::RecordEpochSettlement {
+                            epoch: *epoch,
+                            minted_emission: *minted_emission,
+                            worker_fees: *worker_fees,
+                            burned_fees: *burned_fees,
+                            payouts: Vec::new(),
+                        };
+                        supply_floor_probe
+                            .refuse_epoch_settlement(&probe_rec)
+                            .and_then(|()| supply_floor_probe.refuse_unburnable_record(&probe_rec))
+                            .map_err(|e| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "compacted checkpoint settlement fails supply-floor replay check: {e}"
+                                    ),
+                                )
+                            })?;
+                        supply_floor_probe.apply_in_memory(probe_rec, false);
+                    }
+                    WalRecord::UpsertAccount {
+                        address,
+                        public_key,
+                        state,
+                    } => {
+                        // `HI-16`: Verify exact `account_leaf_hash` Merkle parity against
+                        // `self.engine.state().state_tree` in `O(1)` RAM for every emitted
+                        // account (catching corrupted cold nonces, pubkeys, daily limits, or
+                        // swapped balances even when total balance sum matches!).
+                        let expected_leaf =
+                            xcr_state::state_leaves::account_leaf_hash(address, public_key, state);
+                        if !self.engine.state().state_tree.contains(&expected_leaf) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "compacted checkpoint account {} failed state_tree Merkle leaf verification (corrupt cold account state)",
+                                    address.short_hex()
+                                ),
+                            ));
+                        }
+                        supply_floor_probe.refuse_unburnable_record(rec).map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "compacted checkpoint record fails refuse_unburnable_record pre-swap check: {e}"
+                                ),
+                            )
+                        })?;
+                        written_accounts_total_bits = written_accounts_total_bits
+                            .checked_add(state.balance.bits())
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "compacted checkpoint account balances overflow u128",
+                                )
+                            })?;
+                    }
+                    _ => {
+                        supply_floor_probe.refuse_unburnable_record(rec).map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "compacted checkpoint record fails refuse_unburnable_record pre-swap check: {e}"
+                                ),
+                            )
+                        })?;
+                    }
+                }
+
+                write_buf.clear();
+                rec.encode_frame_into(seq, &mut write_buf)?;
+                tmp.write_all(&write_buf)?;
+                write_hasher.update(&write_buf);
+                written_bytes = written_bytes
+                    .checked_add(write_buf.len() as u64)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "compacted checkpoint byte length overflow",
+                        )
+                    })?;
+                seq = seq
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other("WAL sequence overflow during compaction"))?;
                 Ok(())
             })?;
-            tmp.flush()?;
-            tmp.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-            Ok(seq)
-        })();
-        let seq = match write_res {
-            Ok(seq) => seq,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(e);
-            }
-        };
 
-        // `C-26b` / `13 C-04`: Verify full reload on the staging file BEFORE replacing
-        // `self.wal_path` (keeping `self.wal_file` open and untouched if verification fails!).
-        let verify_res: io::Result<()> = (|| {
-            let verified = Self::open_internal(&tmp_path, floor_bps, floor_from_epoch, false)?;
-            if verified.latest_epoch != expected_epoch
-                || verified.circulating_supply != expected_circulating
-                || verified.total_burned != expected_burned
+            if supply_floor_probe.latest_epoch != expected_epoch
+                || supply_floor_probe.circulating_supply != expected_circulating
+                || supply_floor_probe.total_burned != expected_burned
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "compacted staging WAL supply/epoch mismatch on pre-swap verification",
                 ));
             }
-            // `C-C01` / `RB1-MED-05`: Unconditionally verify `state_merkle_root()` and genuine
-            // 384-bit (`SHAKE256-384`) commitment across hot + cold accounts so cold eviction can
-            // NEVER mask a diverge.
-            if verified.state_merkle_root() != expected_root
-                || verified.state_commitment_true_384() != expected_true_384
+            if written_accounts_total_bits != expected_accounts_total_bits {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "compacted staging WAL account balance conservation mismatch on pre-swap verification",
+                ));
+            }
+
+            tmp.flush()?;
+            tmp.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+            Ok((seq, written_bytes, write_hasher.finalize()))
+        })();
+        let (seq, written_bytes, expected_file_digest) = match write_res {
+            Ok(out) => out,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+        };
+
+        // `S3-03` / `C-26b` / `13 C-04`: Stream-verify the `fsync`ed staging WAL directly from
+        // disk in `O(1)` RAM (`64 KiB` chunks) — checking `WAL_MAGIC`, every frame MAC, every
+        // frame `WalRecord::decode`, contiguous `1..=expected_records`, zero torn tail, exact
+        // byte length, and exact SHA-256 digest match — WITHOUT reloading a second `LedgerState`!
+        let expected_records = seq.saturating_sub(1);
+        let verify_res: io::Result<()> = (|| {
+            let (summary, actual_file_digest) = verify_wal_file_streaming_with_digest(&tmp_path)?;
+            if summary.verified_records != expected_records
+                || summary.next_seq != seq
+                || summary.valid_end_offset != written_bytes
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "compacted staging WAL state_merkle_root / true 384-bit commitment mismatch on pre-swap verification",
+                    "compacted staging WAL record count or byte length mismatch on streaming verification",
                 ));
             }
-            // Drop `verified` before atomic swap so Windows releases its handle on `tmp_path`.
-            drop(verified);
+            if actual_file_digest != expected_file_digest {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "compacted staging WAL SHA-256 digest mismatch on streaming verification",
+                ));
+            }
+            if self.engine.state().state_merkle_root() != expected_root {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "live ledger state_merkle_root mutated unexpectedly during compaction",
+                ));
+            }
             Ok(())
         })();
         if let Err(e) = verify_res {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
+        }
+
+        // `RB2-H1`: Durably `fsync` all `.pool_notes.e*` and `.pool_mmr.e*` index files via
+        // `xcr_durable_fs::sync_file_strict` BEFORE atomically swapping `credit.wal` so historical
+        // commitments past the 4,096-note window are durable before old `UpsertPqPool` frames are
+        // discarded!
+        if self.pool_merkle_enabled {
+            let sync_res: io::Result<()> = (|| {
+                let _guard = self
+                    .pool_merkle_lock
+                    .lock()
+                    .map_err(|_| io::Error::other("pool Merkle index lock poisoned"))?;
+                pool_merkle_index::sync_all_for_wal_strict(&self.wal_path)
+            })();
+            if let Err(e) = sync_res {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
         }
 
         if let Err(e) = self.replace_wal_file_atomically(&tmp_path) {
@@ -897,20 +1111,22 @@ impl PersistentLedger {
         let _ = std::fs::remove_file(crate::ledger::group_pending_path(&self.wal_path));
         let _ = xcr_durable_fs::sync_parent_dir(&self.wal_path);
 
-        // Reopen the newly compacted WAL at EOF and rebase `seq_offset` in place.
+        // `S1-07`: Rebase `seq_offset` and clear engine unflushed counter immediately after atomic
+        // swap (before fallible reopen), then reopen the newly compacted WAL at EOF while keeping
+        // `self.wal_lock` held throughout.
+        if self.engine.unflushed_count() > 0 {
+            let _ = self.engine.flush(&mut NoopWalSink);
+        }
+        self.seq_offset = (seq as i128) - (self.engine.next_seq() as i128);
         let mut reopened = OpenOptions::new()
             .read(true)
             .write(true)
             .open(&self.wal_path)?;
         reopened.seek(SeekFrom::End(0))?;
         self.wal_file = Some(reopened);
-        if self.engine.unflushed_count() > 0 {
-            let _ = self.engine.flush(&mut NoopWalSink);
-        }
-        self.seq_offset = (seq as i128) - (self.engine.next_seq() as i128);
         debug_assert_eq!(self.record_count(), seq);
         let _ = wal_raid6_ecc::write_wal_parity_sidecar(&self.wal_path);
-        Ok(seq.saturating_sub(1))
+        Ok(expected_records)
     }
 
     /// Atomically compacts the WAL into a minimal lossless checkpoint snapshot preserving the

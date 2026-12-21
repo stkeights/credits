@@ -54,6 +54,7 @@
 //! for a snapshot taken in this run.
 
 use super::snapshot_server::{SEAL_SNAPSHOTS_KEPT, SealSnapshot};
+use super::sync_handlers::MAX_PINNED_DAILY_SNAPSHOTS;
 use super::*;
 use xcr_primitives::StateCommitment;
 use xcr_state::disk_formats::{
@@ -159,9 +160,10 @@ pub(super) fn load_seal_snapshots(
         .filter(|epoch| *epoch < active_epoch)
         .collect();
     disk_epochs.sort();
+    let max_loaded = SEAL_SNAPSHOTS_KEPT + MAX_PINNED_DAILY_SNAPSHOTS;
     let mut kept = VecDeque::new();
     for epoch in disk_epochs.into_iter().rev() {
-        if kept.len() >= SEAL_SNAPSHOTS_KEPT {
+        if kept.len() >= max_loaded {
             break;
         }
         if let Ok(handle) = DiskSnapshotHandle::open(disk_snapshot_path(data_dir, epoch))
@@ -189,7 +191,7 @@ pub(super) fn load_seal_snapshots(
         .collect();
     epochs.sort();
     for epoch in epochs.into_iter().rev() {
-        if kept.len() >= SEAL_SNAPSHOTS_KEPT {
+        if kept.len() >= max_loaded {
             break;
         }
         if let Some(snapshot) = fs::read(snapshot_path(&dir, epoch))
@@ -210,21 +212,59 @@ struct SnapshotWrite {
     keep: Vec<EpochId>,
 }
 
-/// Puts the snapshots a node pins on disk, off the node's main loop, using a bounded channel
-/// so slow disk I/O can never accumulate unbounded snapshots in RAM.
+/// Maximum queued background snapshot writes before the oldest unstarted write is dropped so
+/// slow disk I/O NEVER blocks the main consensus thread or grows RAM unboundedly (`MD-16`).
+const MAX_QUEUED_SNAPSHOT_WRITES: usize = 8;
+
+struct SnapshotWriteQueue {
+    pending: VecDeque<SnapshotWrite>,
+    closing: bool,
+}
+
+/// Puts the snapshots a node pins on disk, off the node's main loop, using a bounded non-blocking
+/// `Mutex<SnapshotWriteQueue> + Condvar` queue (`MD-16`) so slow disk I/O NEVER blocks the
+/// main consensus thread while back-to-back pinned snapshots still flush in order.
 pub(super) struct SealSnapshotWriter {
-    tx: Option<mpsc::SyncSender<SnapshotWrite>>,
+    state: Arc<(Mutex<SnapshotWriteQueue>, std::sync::Condvar)>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl SealSnapshotWriter {
     pub(super) fn spawn(data_dir: &Path) -> io::Result<Self> {
         let dir = data_dir.join(SEAL_SNAPSHOT_DIR);
-        let (tx, rx) = mpsc::sync_channel::<SnapshotWrite>(4);
+        let state = Arc::new((
+            Mutex::new(SnapshotWriteQueue {
+                pending: VecDeque::with_capacity(MAX_QUEUED_SNAPSHOT_WRITES),
+                closing: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
         let handle = thread::Builder::new()
             .name("xcr-seal-snapshots".to_owned())
             .spawn(move || {
-                while let Ok(job) = rx.recv() {
+                loop {
+                    let job = {
+                        let mut guard = worker_state
+                            .0
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        loop {
+                            if let Some(next) = guard.pending.pop_front() {
+                                break Some(next);
+                            }
+                            if guard.closing {
+                                break None;
+                            }
+                            guard = worker_state
+                                .1
+                                .wait(guard)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                    };
+                    let Some(job) = job else {
+                        break;
+                    };
                     if let Some(snapshot) = &job.write
                         && let Err(e) = write_snapshot(&dir, snapshot)
                     {
@@ -237,38 +277,61 @@ impl SealSnapshotWriter {
                 }
             })?;
         Ok(Self {
-            tx: Some(tx),
+            state,
             handle: Some(handle),
         })
     }
 
     /// Hands `snapshot` (just pinned) off to the background writer thread in `O(1)` via shallow
-    /// CoW cloning so the main consensus thread NEVER runs `O(|State|)` snapshot materialization
-    /// or serialization per seal (`C-3`), and removes files for snapshots no longer in `kept`.
+    /// CoW cloning without ever blocking the main consensus thread (`C-3`, `MD-16`), and removes
+    /// files for snapshots no longer in `kept`.
     pub(super) fn save(&self, snapshot: &SealSnapshot, kept: &VecDeque<SealSnapshot>) {
-        self.send(SnapshotWrite {
-            write: Some(snapshot.clone_shallow()),
-            keep: kept.iter().map(|s| s.epoch).collect(),
-        });
+        self.send(
+            SnapshotWrite {
+                write: Some(snapshot.clone_shallow()),
+                keep: kept.iter().map(|s| s.epoch).collect(),
+            },
+            false,
+        );
     }
 
-    /// Removes every snapshot file (the node adopted another state).
+    /// Removes every snapshot file (the node adopted another state) without blocking.
     pub(super) fn clear(&self) {
-        self.send(SnapshotWrite {
-            write: None,
-            keep: Vec::new(),
-        });
+        self.send(
+            SnapshotWrite {
+                write: None,
+                keep: Vec::new(),
+            },
+            true,
+        );
     }
 
-    fn send(&self, job: SnapshotWrite) {
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(job);
+    fn send(&self, job: SnapshotWrite, replace_all: bool) {
+        let mut guard = self
+            .state
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if replace_all {
+            guard.pending.clear();
+        } else if guard.pending.len() >= MAX_QUEUED_SNAPSHOT_WRITES {
+            guard.pending.pop_front();
         }
+        guard.pending.push_back(job);
+        self.state.1.notify_one();
     }
 
-    /// Waits for every queued write to reach the disk.
+    /// Waits for any queued latest write to reach the disk.
     pub(super) fn finish(&mut self) {
-        self.tx = None;
+        {
+            let mut guard = self
+                .state
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.closing = true;
+            self.state.1.notify_one();
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }

@@ -164,6 +164,17 @@ fn print_receipt(what: &str, resp: NodeRpcResponse) -> bool {
     }
 }
 
+/// Role-scoped `<wallet>.handlepins` anchor for `key-change` / `replace-escape-key` /
+/// `escape-policy-plan` / `key-record` (`HI-30`): fails closed to the decoy anchor whenever the
+/// unlocked role is `Decoy` or unavailable (`None`).
+pub(crate) fn key_change_handle_pins_anchor(
+    wallet_path: &std::path::Path,
+    role: Option<xcr_sdk::SlotRole>,
+) -> PathBuf {
+    let effective = role.unwrap_or(xcr_sdk::SlotRole::Decoy);
+    xcr_cli::handle_pins_anchor_for_role(wallet_path, effective)
+}
+
 /// `xcr-cli key-change|rotate-key|escape-rotate-key --wallet <current> --new-wallet <new>
 /// [--address <account>] [--scheme <hybrid65|hybrid87|slh-dsa|slh-dsa-256s>] [--use-escape]`:
 /// hands the account to the new wallet's key (including NIST Level-5 post-lattice `SLH-DSA-256s`
@@ -181,13 +192,20 @@ pub(crate) fn cmd_key_change(opts: &CliOpts) {
     if !new_path.exists() {
         fail("the new wallet must exist: make it with `init-wallet --wallet <file>` first");
     }
+    let new_wallet = opts.passphrases.other_wallet(new_path.clone());
+    // Capture BOTH wallets' exact unlocked `SlotRole` BEFORE resolving `--address` or draining
+    // `--password-stdin` (caching both passphrases in memory so stdin is consumed once in strict
+    // `(current, new)` order and failing closed on handle pins & `.accountbinding` if either role
+    // is unavailable or `Decoy`; `RB4-MED-02`, `HI-30`).
+    let (current_role, new_role) = unlock_key_change_roles(&opts.wallet_session, &new_wallet);
+    let pin_anchor = key_change_handle_pins_anchor(opts.wallet_path.path(), current_role);
     let account = if opts.address_arg.trim().is_empty() {
         None
     } else {
         Some(
             opts.call_rpc(|peer| {
                 xcr_cli::cli_resolve_account_address_for_wallet(
-                    Some(opts.wallet_path.path()),
+                    Some(pin_anchor.as_path()),
                     &opts.address_arg,
                     peer,
                 )
@@ -195,12 +213,6 @@ pub(crate) fn cmd_key_change(opts: &CliOpts) {
             .unwrap_or_else(|e| fail(&format!("key-change failed: {e}"))),
         )
     };
-    let new_wallet = opts.passphrases.other_wallet(new_path.clone());
-    // Capture BOTH wallets' exact unlocked `SlotRole` BEFORE `cli_change_account_key*` drains
-    // `--password-stdin` (caching both passphrases in memory so stdin is consumed once in strict
-    // `(current, new)` order and failing closed if either role is unavailable or `Decoy`;
-    // `RB4-MED-02`).
-    let (current_role, new_role) = unlock_key_change_roles(&opts.wallet_session, &new_wallet);
     let (label, target_scheme, result) = match mode {
         KeyChangeMode::DefaultScheme => (
             "Key change",
@@ -315,13 +327,18 @@ pub(crate) fn cmd_replace_escape_key(opts: &CliOpts) {
             "the new escape wallet must exist: create it with `init-wallet --wallet <file>` first",
         );
     }
+    // `HI-30`: Unlock current wallet BEFORE resolving `--address` so `@handle.xcr` TOFU pinning
+    // routes through `handle_pins_anchor_for_role` and never touches primary `.handlepins` under
+    // duress.
+    let current_role = opts.unlock_wallet().ok().map(|u| u.role());
+    let pin_anchor = key_change_handle_pins_anchor(opts.wallet_path.path(), current_role);
     let account = if opts.address_arg.trim().is_empty() {
         None
     } else {
         Some(
             opts.call_rpc(|peer| {
                 xcr_cli::cli_resolve_account_address_for_wallet(
-                    Some(opts.wallet_path.path()),
+                    Some(pin_anchor.as_path()),
                     &opts.address_arg,
                     peer,
                 )
@@ -377,9 +394,15 @@ pub(crate) fn cmd_escape_policy_plan(opts: &CliOpts) {
     let member_refs: Vec<&xcr_cli::WalletFile> = member_wallets.iter().collect();
 
     let account = if !opts.address_arg.trim().is_empty() {
+        let role = opts
+            .wallet_path
+            .exists()
+            .then(|| opts.unlock_wallet().ok().map(|u| u.role()))
+            .flatten();
+        let pin_anchor = key_change_handle_pins_anchor(opts.wallet_path.path(), role);
         opts.call_rpc(|peer| {
             xcr_cli::cli_resolve_account_address_for_wallet(
-                Some(opts.wallet_path.path()),
+                Some(pin_anchor.as_path()),
                 &opts.address_arg,
                 peer,
             )
@@ -449,21 +472,23 @@ pub(crate) fn cmd_key_record(opts: &CliOpts) {
             Some(unlocked.role()),
         )
     } else {
-        let acct = opts
-            .call_rpc(|peer| {
-                xcr_cli::cli_resolve_account_address_for_wallet(
-                    Some(opts.wallet_path.path()),
-                    &opts.address_arg,
-                    peer,
-                )
-            })
-            .unwrap_or_else(|e| fail(&format!("key-record failed: {e}")));
-        // Only inspect local `.accountbinding` if we can verify the session is NOT a decoy.
+        // `HI-30`: Unlock BEFORE resolving `--address` so `@handle.xcr` resolution routes through
+        // `handle_pins_anchor_for_role` and never touches primary `.handlepins` under duress.
         let role = opts
             .wallet_path
             .exists()
             .then(|| opts.unlock_wallet().ok().map(|u| u.role()))
             .flatten();
+        let pin_anchor = key_change_handle_pins_anchor(opts.wallet_path.path(), role);
+        let acct = opts
+            .call_rpc(|peer| {
+                xcr_cli::cli_resolve_account_address_for_wallet(
+                    Some(pin_anchor.as_path()),
+                    &opts.address_arg,
+                    peer,
+                )
+            })
+            .unwrap_or_else(|e| fail(&format!("key-record failed: {e}")));
         (acct, role)
     };
     let local_binding =
@@ -702,6 +727,20 @@ mod tests {
                 Some(primary_binding)
             );
         }
+
+        // HI-30: `key_change_handle_pins_anchor` isolates `Decoy` AND fails closed on `None`.
+        assert_eq!(
+            key_change_handle_pins_anchor(&old_path, Some(xcr_sdk::SlotRole::Guarded)),
+            old_path
+        );
+        assert_eq!(
+            key_change_handle_pins_anchor(&old_path, Some(xcr_sdk::SlotRole::Decoy)),
+            xcr_cli::decoy_handle_pins_anchor(&old_path)
+        );
+        assert_eq!(
+            key_change_handle_pins_anchor(&old_path, None),
+            xcr_cli::decoy_handle_pins_anchor(&old_path)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
