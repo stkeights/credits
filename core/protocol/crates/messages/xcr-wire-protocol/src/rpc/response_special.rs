@@ -57,7 +57,17 @@ pub(crate) fn try_encode_response(
     out: &mut Vec<u8>,
 ) -> Result<(), WireError> {
     match resp {
-        NodeRpcResponse::NetworkTelemetry { .. } | NodeRpcResponse::Peers { .. } => {
+        NodeRpcResponse::NetworkTelemetry { .. } => {
+            encode_response(resp, out);
+            Ok(())
+        }
+        NodeRpcResponse::Peers { peers } => {
+            if peers.len() > MAX_PEERS_IN_REPLY {
+                return Err(WireError::LengthOverflow {
+                    len: peers.len(),
+                    max: MAX_PEERS_IN_REPLY,
+                });
+            }
             encode_response(resp, out);
             Ok(())
         }

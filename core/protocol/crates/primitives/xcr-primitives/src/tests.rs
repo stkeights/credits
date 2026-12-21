@@ -890,3 +890,170 @@ fn unwrap_btc_ntime_u64_handles_pre_2106_rollover_and_year_3027() {
     // Small reference underflow guard (ref < |negative delta|) falls back to ntime_u32 as u64.
     assert_eq!(unwrap_btc_ntime_u64(u32::MAX, 10), u64::from(u32::MAX));
 }
+
+#[test]
+fn da_p1_tg6_year_3027_boundaries_and_legacy_policy_version_enforcement() {
+    // Year-3027 constants (~1,000 years after 2027-01-01):
+    // 1,000 years * 525,600 epochs/yr = 525,600,000 epochs; ~365,250 days;
+    // Unix ms around 3027-01-01 ≈ 33,355,641,600,000 ms (~3.34e13 ms).
+    const YEAR_3027_EPOCH: EpochId = EpochId(525_600_000);
+    const YEAR_3027_DAY: u64 = 365_250;
+    const YEAR_3027_MS: u64 = 33_355_641_600_000;
+    const THIRTY_DAYS_MS: u64 = 30 * 86_400_000;
+
+    // 1. AccountState at Year-3027+ epochs/days and near u64::MAX:
+    let mut acct = AccountState::new(
+        Amount::from_credits(1_000).unwrap(),
+        Amount::from_credits(100).unwrap(),
+    );
+    acct.touch(YEAR_3027_EPOCH);
+    assert_eq!(acct.last_touched_epoch, YEAR_3027_EPOCH);
+    // Earlier epoch must never regress last_touched_epoch.
+    acct.touch(EpochId(YEAR_3027_EPOCH.0 - 1));
+    assert_eq!(acct.last_touched_epoch, YEAR_3027_EPOCH);
+    acct.touch(EpochId(u64::MAX));
+    assert_eq!(acct.last_touched_epoch, EpochId(u64::MAX));
+
+    // Fast spend & contract debit at Year-3027 day index and rollover to next day:
+    acct.spend_fast(Amount::from_credits(60).unwrap(), 0, YEAR_3027_DAY)
+        .unwrap();
+    assert_eq!(acct.current_day, YEAR_3027_DAY);
+    assert_eq!(acct.daily_spent, Amount::from_credits(60).unwrap());
+    acct.debit_contract(Amount::from_credits(40).unwrap(), YEAR_3027_DAY)
+        .unwrap();
+    assert_eq!(acct.daily_spent, Amount::from_credits(100).unwrap());
+    // Exceeding limit on the same Year-3027 day fails without mutating state:
+    assert!(matches!(
+        acct.spend_fast(Amount::from_bits(1), 1, YEAR_3027_DAY),
+        Err(AccountError::DailyAccountLimitExceeded { .. })
+    ));
+    // Next day resets daily_spent cleanly even at day ~365,251 and near u64::MAX:
+    acct.spend_fast(Amount::from_credits(50).unwrap(), 1, YEAR_3027_DAY + 1)
+        .unwrap();
+    assert_eq!(acct.current_day, YEAR_3027_DAY + 1);
+    assert_eq!(acct.daily_spent, Amount::from_credits(50).unwrap());
+    acct.debit_contract(Amount::from_credits(25).unwrap(), u64::MAX)
+        .unwrap();
+    assert_eq!(acct.current_day, u64::MAX);
+    assert_eq!(acct.daily_spent, Amount::from_credits(25).unwrap());
+    // Rescue to own vault still works cleanly with high nonce near Year-3027:
+    acct.rescue_to_own_vault(
+        Amount::from_credits(100).unwrap(),
+        Amount::from_bits(MIN_BASE_FEE_BITS),
+        2,
+    )
+    .unwrap();
+    assert_eq!(acct.nonce, 3);
+
+    // 2. VaultState at Year-3027 ms timestamps (~3.34e13 ms) + overflow protection near u64::MAX:
+    let mut vault = VaultState::new(
+        Amount::from_credits(50_000).unwrap(),
+        THIRTY_DAYS_MS,
+        3,
+        Hash32::from_bytes([0x5a; 32]),
+    );
+    let dest = Address::from_bytes([0x6b; 32]);
+    let w1 = vault
+        .queue_withdrawal(dest, Amount::from_credits(10_000).unwrap(), YEAR_3027_MS)
+        .unwrap();
+    assert_eq!(vault.pending[0].unlock_at_ms, YEAR_3027_MS + THIRTY_DAYS_MS);
+    // 1 ms before maturity must NOT release:
+    assert!(
+        vault
+            .release_matured(YEAR_3027_MS + THIRTY_DAYS_MS - 1)
+            .is_empty()
+    );
+    // Exact maturity ms releases:
+    let released = vault.release_matured(YEAR_3027_MS + THIRTY_DAYS_MS);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].id, w1);
+
+    // Emergency cancel at Year-3027 restores full balance:
+    let w2 = vault
+        .queue_withdrawal(
+            dest,
+            Amount::from_credits(5_000).unwrap(),
+            YEAR_3027_MS + 10 * THIRTY_DAYS_MS,
+        )
+        .unwrap();
+    assert_eq!(
+        vault.emergency_cancel(w2),
+        Ok(Amount::from_credits(5_000).unwrap())
+    );
+    assert_eq!(vault.balance, Amount::from_credits(40_000).unwrap());
+
+    // Overflow of `now_ms + timelock_ms` near `u64::MAX` returns `Err(AccountError::AmountOverflow)`
+    // atomically without mutating balance or pending queue:
+    let vault_snap = vault.clone();
+    assert_eq!(
+        vault.queue_withdrawal(
+            dest,
+            Amount::from_credits(1).unwrap(),
+            u64::MAX - THIRTY_DAYS_MS + 1,
+        ),
+        Err(AccountError::AmountOverflow)
+    );
+    assert_eq!(vault, vault_snap);
+
+    // Exact boundary `now_ms = u64::MAX - timelock_ms` succeeds and matures at `u64::MAX`:
+    let w_edge = vault
+        .queue_withdrawal(
+            dest,
+            Amount::from_credits(1).unwrap(),
+            u64::MAX - THIRTY_DAYS_MS,
+        )
+        .unwrap();
+    assert!(vault.release_matured(u64::MAX - 1).is_empty());
+    let edge_rel = vault.release_matured(u64::MAX);
+    assert_eq!(edge_rel.len(), 1);
+    assert_eq!(edge_rel[0].id, w_edge);
+    assert_eq!(edge_rel[0].unlock_at_ms, u64::MAX);
+
+    // 3. LegacySplitPolicy: DA-P5-7 version enforcement + Year-3027 inactivity/grace epoch bounds:
+    let policy = LegacySplitPolicy {
+        version: LEGACY_POLICY_VERSION_V1,
+        owner: Address::from_bytes([0x11; 32]),
+        allocations: vec![
+            LegacyAllocation {
+                destination: Address::from_bytes([0x22; 32]),
+                share_bps: 6_000,
+                kem_alg: KEM_ALG_ML_KEM_768,
+                ephemeral_pub: [0; 32],
+                view_tag: 0,
+                kem_ciphertext: Vec::new(),
+                sealed_note: [0u8; LEGACY_NOTE_SEALED_BYTES],
+            },
+            LegacyAllocation {
+                destination: Address::from_bytes([0x33; 32]),
+                share_bps: 4_000,
+                kem_alg: KEM_ALG_ML_KEM_768,
+                ephemeral_pub: [0; 32],
+                view_tag: 0,
+                kem_ciphertext: Vec::new(),
+                sealed_note: [0u8; LEGACY_NOTE_SEALED_BYTES],
+            },
+        ],
+        inactivity_epochs: YEAR_3027_EPOCH.0,
+        grace_epochs: 525_600,
+        deeds_recipient_index: 0,
+        pool_owner_commitment: Hash32::ZERO,
+    };
+    assert_eq!(
+        policy.validate(43_200, YEAR_3027_EPOCH.0, 43_200, 1_051_200),
+        Ok(())
+    );
+    // Rejects unsupported versions (0, 2, u8::MAX) with `LegacyPolicyError::UnsupportedVersion`:
+    for bad_ver in [0u8, 2u8, u8::MAX] {
+        let mut bad_policy = policy.clone();
+        bad_policy.version = bad_ver;
+        assert_eq!(
+            bad_policy.validate(43_200, YEAR_3027_EPOCH.0, 43_200, 1_051_200),
+            Err(LegacyPolicyError::UnsupportedVersion)
+        );
+    }
+    // Exact split conservation at huge balances:
+    let estate = Amount::from_credits(1_000_000_000).unwrap();
+    let splits = policy.split_amount(estate).unwrap();
+    assert_eq!(splits.len(), 2);
+    assert_eq!(splits[0].1.checked_add(splits[1].1).unwrap(), estate);
+}

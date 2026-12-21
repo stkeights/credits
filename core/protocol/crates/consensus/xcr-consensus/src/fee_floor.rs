@@ -116,6 +116,9 @@ impl FeeVector4D {
             let deficit = target_u - used_u;
             let delta = (fee / denom).saturating_mul(deficit)
                 + ((fee % denom).saturating_mul(deficit)) / denom;
+            // DA-P3-8: Step down by at least 1 bit whenever `fee > floor` so low fees (< 8 bits)
+            // decay cleanly to `floor` instead of stalling forever under integer floor division.
+            let delta = if delta == 0 && fee > floor { 1 } else { delta };
             let next = fee.saturating_sub(delta);
             if next < floor { floor } else { next }
         }
@@ -680,5 +683,37 @@ mod tests {
             fee_at_100x, 1_125_000,
             "100x saturated epoch must clamp at +12.5% (2x excess cap)"
         );
+    }
+
+    /// `DA-P3-8` / `TG-8`: `FeeVector4D::step_dimension` must step down by at least 1 bit when
+    /// `used == 0` and `fee > floor`, decaying cleanly from `fee = 10` all the way to `floor = 1`
+    /// instead of stalling at `fee = 7`.
+    #[test]
+    fn da_p3_8_fee_vector_4d_decays_from_ten_to_floor_one_without_stalling() {
+        let mut fee = 10u128;
+        let floor = 1u128;
+        let target = 1_000u64;
+        let mut steps = 0usize;
+        while fee > floor {
+            let next = FeeVector4D::step_dimension(fee, 0, target, floor);
+            assert!(
+                next < fee,
+                "FeeVector4D::step_dimension stalled at fee={fee} (next={next})"
+            );
+            assert!(next >= floor);
+            fee = next;
+            steps += 1;
+            assert!(steps <= 10, "decay from 10 to 1 took too many steps");
+        }
+        assert_eq!(fee, 1);
+        assert_eq!(FeeVector4D::step_dimension(1, 0, target, floor), 1);
+
+        // Also verify full 4D vector decays all four axes cleanly to floor = 1.
+        let mut vec4 = FeeVector4D::uniform(10);
+        let floor4 = FeeVector4D::uniform(1);
+        for _ in 0..10 {
+            vec4 = vec4.step([0, 0, 0, 0], [1_000, 1_000, 1_000, 1_000], &floor4);
+        }
+        assert_eq!(vec4, floor4);
     }
 }

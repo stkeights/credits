@@ -1369,6 +1369,7 @@ struct Builder<'a> {
     state: Vec<Fp>,
     row: usize,
     pins: Vec<StmtPin>,
+    pins_count: usize,
     // Track how many elements are currently buffered in `rpo_out` for streaming squeezes.
     rpo_out_rem: usize,
 }
@@ -1394,6 +1395,7 @@ impl<'a> Builder<'a> {
             state: vec![Fp::ZERO; s.width],
             row: 0,
             pins: Vec::new(),
+            pins_count: 0,
             rpo_out_rem: 0,
         }
     }
@@ -2168,6 +2170,7 @@ impl<'a> Builder<'a> {
                         x.stmt.start_digest[limb]
                     }
                 });
+                b.pins_count += 1;
                 if b.record_ctrl {
                     b.pins.push(StmtPin {
                         row_offset: b.row - base_row,
@@ -2418,6 +2421,7 @@ impl<'a> Builder<'a> {
             self.mov(Reg::Acc, Fp3Src::Bank(Fp3Bank::Ood));
             if b_idx < 4 {
                 let limb = b_idx;
+                self.pins_count += 1;
                 if self.record_ctrl {
                     self.pins.push(StmtPin {
                         row_offset: self.row - base_row,
@@ -2440,6 +2444,7 @@ impl<'a> Builder<'a> {
                 self.emit(st);
             } else {
                 let limb = b_idx - 8;
+                self.pins_count += 1;
                 if self.record_ctrl {
                     self.pins.push(StmtPin {
                         row_offset: self.row - base_row,
@@ -2935,7 +2940,7 @@ fn measure_schedule(s: &Shape) -> (usize, usize, usize) {
     b.emit_inner(None, 0);
     let raw_len = b.row + 1;
     let p_len = raw_len.max(CYCLE).next_power_of_two();
-    (raw_len, p_len, b.pins.len())
+    (raw_len, p_len, b.pins_count)
 }
 
 /// Computes the active row count `raw_len` (+1 trailing row so the final assertion is checked),
@@ -4847,13 +4852,65 @@ impl VerifiedEpochCheckpoint {
 }
 
 /// Proves a hardened [`VerifiedEpochCheckpoint`] attested by a real `>= quorum_threshold` subset
-/// of `prev_committee`.
+/// of `prev_committee` using default outer suite `0x01` (SHA-256).
 pub fn prove_verified_epoch_checkpoint(
     statement: &VerifiedEpochCheckpointStatement,
     prev_committee: &[CommitteeMember],
     votes: &[EpochCommitteeVote],
     inner_params: &StarkParams,
     outer_params: &StarkParams,
+    seed: [u8; 32],
+) -> Result<VerifiedEpochCheckpoint, StarkError> {
+    prove_verified_epoch_checkpoint_with_options(
+        statement,
+        prev_committee,
+        votes,
+        inner_params,
+        outer_params,
+        PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+        EPOCH_COMMITTEE_MAX_FAN_IN,
+        EPOCH_COMMITTEE_DEFAULT_AGG_FAN_IN,
+        seed,
+    )
+}
+
+/// Like [`prove_verified_epoch_checkpoint`], allowing explicit selection of `outer_suite`
+/// (`0x01` SHA-256 or `0x02` SHA3-384) with default fan-in bounds.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_verified_epoch_checkpoint_with_suite(
+    statement: &VerifiedEpochCheckpointStatement,
+    prev_committee: &[CommitteeMember],
+    votes: &[EpochCommitteeVote],
+    inner_params: &StarkParams,
+    outer_params: &StarkParams,
+    outer_suite: u8,
+    seed: [u8; 32],
+) -> Result<VerifiedEpochCheckpoint, StarkError> {
+    prove_verified_epoch_checkpoint_with_options(
+        statement,
+        prev_committee,
+        votes,
+        inner_params,
+        outer_params,
+        outer_suite,
+        EPOCH_COMMITTEE_MAX_FAN_IN,
+        EPOCH_COMMITTEE_DEFAULT_AGG_FAN_IN,
+        seed,
+    )
+}
+
+/// Like [`prove_verified_epoch_checkpoint`], allowing explicit selection of `outer_suite`
+/// (`0x01` SHA-256 or `0x02` SHA3-384) and per-layer fan-in bounds (`1..=64`).
+#[allow(clippy::too_many_arguments)]
+pub fn prove_verified_epoch_checkpoint_with_options(
+    statement: &VerifiedEpochCheckpointStatement,
+    prev_committee: &[CommitteeMember],
+    votes: &[EpochCommitteeVote],
+    inner_params: &StarkParams,
+    outer_params: &StarkParams,
+    outer_suite: u8,
+    max_leaf_fan_in: usize,
+    max_agg_fan_in: usize,
     seed: [u8; 32],
 ) -> Result<VerifiedEpochCheckpoint, StarkError> {
     if statement.next_state_root == [0u8; 32]
@@ -4866,12 +4923,15 @@ pub fn prove_verified_epoch_checkpoint(
         ));
     }
     let trans_stmt = statement.to_transition_statement();
-    let transition_proof = prove_epoch_committee_transition(
+    let transition_proof = prove_epoch_committee_transition_with_options(
         &trans_stmt,
         prev_committee,
         votes,
         inner_params,
         outer_params,
+        outer_suite,
+        max_leaf_fan_in,
+        max_agg_fan_in,
         seed,
     )?;
     Ok(VerifiedEpochCheckpoint {
@@ -5999,7 +6059,9 @@ mod epoch_committee_tests {
         // 2. Syntactically shaped outer proof with `pow_nonce = 0` -> fails `ProofOfWork`
         //    BEFORE compiling the 57 MiB periodic schedule or running 114x65536 INTTs!
         let shape = Shape::from_inner(stmt.steps as usize, &inner).unwrap();
-        let (raw_len, period_len, _) = measure_schedule(&shape);
+        let (raw_len, period_len, pins_len) = measure_schedule(&shape);
+        assert_eq!(pins_len, 16);
+        assert_eq!(pins_len, compile_schedule(&shape).3.len());
         let dims = LayoutDims::compute(
             raw_len,
             shape.width,
@@ -6347,5 +6409,117 @@ mod epoch_committee_tests {
             weight: u128::MAX,
         };
         assert!(try_compute_committee_root(&[max_w, valid_member]).is_none());
+    }
+
+    #[test]
+    fn da_p2_tg1_verified_epoch_checkpoint_with_options_pq128_suite_0x02() {
+        let (inner_params, outer_params) = test_params();
+
+        // Confirm `measure_schedule` pins_len matches `compile_schedule().3.len() == 16` across
+        // both small and production inner parameters.
+        for (steps, params) in [
+            (4usize, inner_params),
+            (MAX_STATEMENT_STEPS, StarkParams::RECURSION_INNER),
+        ] {
+            let shape = Shape::from_inner(steps, &params).unwrap();
+            let (_raw, _period, pins_len) = measure_schedule(&shape);
+            assert_eq!(pins_len, 16);
+            assert_eq!(pins_len, compile_schedule(&shape).3.len());
+        }
+
+        let mut kp = [
+            RpoXmssKeypair::from_seed([0xc1; 32]),
+            RpoXmssKeypair::from_seed([0xc2; 32]),
+        ];
+        let committee: Vec<CommitteeMember> = kp
+            .iter()
+            .map(|k| CommitteeMember {
+                public_key: k.public_key(),
+                weight: 500,
+            })
+            .collect();
+        let root0 = compute_committee_root(&committee);
+        let stmt = VerifiedEpochCheckpointStatement {
+            prev_epoch: 50,
+            next_epoch: 51,
+            prev_state_root: [0x50; 32],
+            next_state_root: [0x51; 32],
+            prev_committee_root: root0,
+            next_committee_root: [0x52; 32],
+            seal_id: [0x53; 32],
+            total_committee_weight: 1_000,
+            signed_weight: 1_000,
+            quorum_threshold: 667,
+            voter_count: 2,
+        };
+        let msg = stmt.vote_message();
+        let votes = vec![
+            EpochCommitteeVote {
+                member_index: 0,
+                signature: kp[0].sign_for_slot(0, 0, &msg).unwrap(),
+            },
+            EpochCommitteeVote {
+                member_index: 1,
+                signature: kp[1].sign_for_slot(0, 0, &msg).unwrap(),
+            },
+        ];
+
+        // Prove PQ-128 Suite 0x02 via `prove_verified_epoch_checkpoint_with_options`:
+        let ckpt_02 = prove_verified_epoch_checkpoint_with_options(
+            &stmt,
+            &committee,
+            &votes,
+            &inner_params,
+            &outer_params,
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            EPOCH_COMMITTEE_MAX_FAN_IN,
+            EPOCH_COMMITTEE_DEFAULT_AGG_FAN_IN,
+            [0xc3; 32],
+        )
+        .unwrap();
+        assert_eq!(
+            ckpt_02.transition_proof.layer0_quorum_proofs[0].outer_suite,
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1
+        );
+        assert_eq!(
+            ckpt_02.transition_proof.layers[0][0].outer_suite,
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1
+        );
+        assert_eq!(
+            verify_verified_epoch_checkpoint_with_suite_unchecked_params(
+                &ckpt_02,
+                &inner_params,
+                &outer_params,
+                PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            ),
+            Ok(())
+        );
+        // Suite 0x01 pinned verifier MUST reject a Suite 0x02 checkpoint (no cross-suite confusion):
+        assert_eq!(
+            verify_verified_epoch_checkpoint_with_suite_unchecked_params(
+                &ckpt_02,
+                &inner_params,
+                &outer_params,
+                PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+            ),
+            Err(VerifyError::BadStatement)
+        );
+        // Wire round-trip preserves Suite 0x02 cleanly:
+        let bytes = ckpt_02.to_bytes();
+        let rt = VerifiedEpochCheckpoint::from_bytes(&bytes).unwrap();
+        assert_eq!(rt, ckpt_02);
+
+        // `prove_verified_epoch_checkpoint_with_suite` produces identical Suite 0x02 checkpoint:
+        let ckpt_02_suite = prove_verified_epoch_checkpoint_with_suite(
+            &stmt,
+            &committee,
+            &votes,
+            &inner_params,
+            &outer_params,
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            [0xc3; 32],
+        )
+        .unwrap();
+        assert_eq!(ckpt_02_suite, ckpt_02);
     }
 }

@@ -511,6 +511,33 @@ impl EpochShareDag {
             return Err(ShareError::UnauthenticatedEdgeRelay);
         }
         let author = share.author;
+        // DA-P3-6: Reject non-improving verified relay shares BEFORE overwriting
+        // `verified_relay_commitments`, otherwise a weaker verified share would strip the
+        // incumbent share's `verified = true` flag inside `submit_share` and evict it.
+        if let Some(existing_idx) = self
+            .worker_index
+            .get(&author)
+            .and_then(|w| w.relay_indices.first().copied())
+        {
+            let existing = &self.shares[existing_idx];
+            let old_rank = match existing.work {
+                WorkProof::EdgeRelay {
+                    relayed_packets: old_pkts,
+                    receipt_root: old_root,
+                } => (
+                    self.is_verified_relay_commitment(&existing.author, &old_root, old_pkts),
+                    old_pkts,
+                    existing.id,
+                ),
+                _ => (false, 0, existing.id),
+            };
+            if old_rank >= (true, relayed_packets, share.id) {
+                return Err(ShareError::DagFull {
+                    min_weight: 0,
+                    claimed: 0,
+                });
+            }
+        }
         let prev_commitment = self.verified_relay_commitments.get(&author).copied();
         self.register_verified_relay_bundle(author, receipt_root, relayed_packets);
         let res = self.submit_share(share);
@@ -850,11 +877,33 @@ impl EpochShareDag {
         }
     }
 
+    /// Returns `true` iff `author` currently holds at least one active `WorkProof::EdgeRelay`
+    /// commitment share in this Share-DAG (`DA-P3-5`).
+    #[inline]
+    pub fn has_active_edge_relay(&self, author: &Address) -> bool {
+        self.worker_index
+            .get(author)
+            .is_some_and(|w| !w.relay_indices.is_empty())
+    }
+
     pub fn shares(&self) -> &[ComputeShare] {
         &self.shares
     }
 
+    /// Returns up to `max_tips` recent Share-DAG tips suitable as mining parents, filtering out
+    /// `WorkProof::EdgeRelay` shares unless no non-relay tips exist (`DA-P3-1` Mode 1B).
     pub fn tip_ids(&self, max_tips: usize) -> Vec<Hash32> {
+        let non_relay: Vec<Hash32> = self
+            .shares
+            .iter()
+            .rev()
+            .filter(|s| !matches!(s.work, WorkProof::EdgeRelay { .. }))
+            .take(max_tips)
+            .map(|s| s.id)
+            .collect();
+        if !non_relay.is_empty() {
+            return non_relay;
+        }
         self.shares
             .iter()
             .rev()

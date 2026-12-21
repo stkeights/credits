@@ -126,10 +126,14 @@ pub use seal::{
     MAX_BLACKOUT_RECOVERY_SKEW_SECS, SealHeaderContext, genesis_turn_delay_secs,
     judge_seal_with_ops_and_unsettled_fees, known_work_grace_ms,
     next_trailing_fee_ems_bits_no_stall, propose_seal_time_with_blackout_recovery,
-    record_seal_signals, record_seal_signals_verified, seal_fee_floor_for_ops,
-    seal_header_v2_with_relay_context, seal_outcome_with_relay_context_and_exclusions,
+    propose_seal_time_with_median_and_blackout_recovery, record_seal_signals,
+    record_seal_signals_verified, seal_fee_floor_for_ops, seal_header_v2_with_relay_context,
+    seal_outcome_with_relay_context_and_exclusions, verify_seal_shares_with_eligible_relays,
     verify_seal_shares_with_zk_proofs, verify_seal_shares_with_zk_proofs_bound,
+    verify_seal_shares_with_zk_proofs_bound_and_eligible_relays,
     verify_seal_shares_with_zk_proofs_pinned,
+    verify_seal_shares_with_zk_proofs_pinned_and_eligible_relays,
+    verify_seal_shares_with_zk_verifier_and_eligible_relays,
 };
 pub use seal_apply_order::{
     DUE_CONTRACT_SWEEP_ORDER, DueContractSweepStep, POST_SEAL_HYGIENE_ORDER, PostSealHygieneStep,
@@ -171,8 +175,9 @@ pub use snapshot_commitment::{
     SnapshotPageManifest, SnapshotPageProof, StateDiffInclusionProof, attested_snapshot_commitment,
     attested_snapshot_root, bundle_address, commitment_root_prefix, compute_snapshot_page_hash,
     compute_state_diff_root, digest_seal_snapshot, digest_seal_snapshot_for_width,
-    digest_seal_snapshot_with_diff_root, digest_sync_items, item_link, link_item,
-    prove_state_diff_inclusion, snapshot_contract_anchor, try_attested_snapshot_commitment,
+    digest_seal_snapshot_for_width_with_cold_accounts, digest_seal_snapshot_with_diff_root,
+    digest_sync_items, item_link, link_item, prove_state_diff_inclusion, snapshot_contract_anchor,
+    try_attested_snapshot_commitment, try_digest_seal_snapshot_for_width_with_accounts,
     validate_synced_account_keys, validate_synced_accounts_with_records,
     verify_snapshot_page_proof, verify_state_diff_inclusion,
 };

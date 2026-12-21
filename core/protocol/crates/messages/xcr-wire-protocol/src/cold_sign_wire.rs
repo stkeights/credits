@@ -50,6 +50,7 @@ use core::fmt;
 
 use xcr_codec::base64url::{b64url_decode, b64url_encode};
 use xcr_codec::hex::{hex_decode, hex_encode};
+use xcr_codec::wire::WireError;
 use xcr_consensus::tx_signing_digest;
 pub use xcr_contracts::multipart_qr::{
     MAX_PARTS, PART_PREFIX, Part, PartCollector, PartProgress, QR_PART_CHARS, SMS_PART_CHARS,
@@ -875,18 +876,71 @@ impl ReservesReportWire {
             .try_fold(Amount::ZERO, |t, a| t.checked_add(a.balance))
     }
 
+    /// Fallible canonical encoder enforcing all [`Self::from_bytes`] wire bounds
+    /// (`label <= MAX_RESERVES_LABEL_BYTES`, `entry_count in 1..=MAX_RESERVES_LEAVES`,
+    /// `assets in 1..=MAX_RESERVES_ADDRESSES`, each `ownership_proof <= MAX_OWNERSHIP_PROOF_CHARS`,
+    /// and non-empty `surplus_proof`).
+    pub fn try_to_bytes(&self) -> Result<Vec<u8>, WireError> {
+        if self.label.len() > MAX_RESERVES_LABEL_BYTES {
+            return Err(WireError::LengthOverflow {
+                len: self.label.len(),
+                max: MAX_RESERVES_LABEL_BYTES,
+            });
+        }
+        if self.entry_count == 0 {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        if self.entry_count > MAX_RESERVES_LEAVES {
+            return Err(WireError::LengthOverflow {
+                len: usize::try_from(self.entry_count).unwrap_or(usize::MAX),
+                max: usize::try_from(MAX_RESERVES_LEAVES).unwrap_or(usize::MAX),
+            });
+        }
+        if self.assets.is_empty() {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        if self.assets.len() > MAX_RESERVES_ADDRESSES {
+            return Err(WireError::LengthOverflow {
+                len: self.assets.len(),
+                max: MAX_RESERVES_ADDRESSES,
+            });
+        }
+        for a in &self.assets {
+            if a.ownership_proof.len() > MAX_OWNERSHIP_PROOF_CHARS {
+                return Err(WireError::LengthOverflow {
+                    len: a.ownership_proof.len(),
+                    max: MAX_OWNERSHIP_PROOF_CHARS,
+                });
+            }
+        }
+        if self.surplus_proof.is_empty() {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        Ok(self.to_bytes())
+    }
+
+    /// Fallible canonical text encoder returning `xcrreserves1_<hex>` after checking all wire bounds.
+    pub fn try_to_text(&self) -> Result<String, WireError> {
+        Ok(format!(
+            "{RESERVES_REPORT_PREFIX}{}",
+            hex_encode(&self.try_to_bytes()?)
+        ))
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
+        let asset_count = self.assets.len().min(usize::from(u8::MAX));
         let mut raw = Vec::with_capacity(32 + self.surplus_proof.len());
         raw.push(RESERVES_REPORT_VERSION);
         push_str8(&mut raw, &self.label);
         raw.extend_from_slice(&self.as_of_unix.to_le_bytes());
         raw.extend_from_slice(&self.entry_count.to_le_bytes());
-        raw.push(self.assets.len() as u8);
-        for a in &self.assets {
+        raw.push(asset_count as u8);
+        for a in self.assets.iter().take(asset_count) {
             raw.extend_from_slice(a.address.as_bytes());
             raw.extend_from_slice(&a.balance.bits().to_le_bytes());
-            raw.extend_from_slice(&(a.ownership_proof.len() as u32).to_le_bytes());
-            raw.extend_from_slice(a.ownership_proof.as_bytes());
+            let proof_len = a.ownership_proof.len().min(u32::MAX as usize);
+            raw.extend_from_slice(&(proof_len as u32).to_le_bytes());
+            raw.extend_from_slice(&a.ownership_proof.as_bytes()[..proof_len]);
         }
         raw.extend_from_slice(&self.surplus_proof);
         raw
@@ -899,6 +953,9 @@ impl ReservesReportWire {
             return Err(ReservesWireError);
         }
         let label = r.str8()?;
+        if label.len() > MAX_RESERVES_LABEL_BYTES {
+            return Err(ReservesWireError);
+        }
         let as_of_unix = r.u64()?;
         let entry_count = if version == RESERVES_REPORT_VERSION {
             r.u64()?
@@ -1009,6 +1066,49 @@ impl ReservesEntryWire {
         reserves_customer_tag(&self.label, self.as_of_unix, &self.salt, &self.customer_id)
     }
 
+    /// Fallible canonical encoder enforcing all [`Self::from_code`] wire bounds
+    /// (`label <= MAX_RESERVES_LABEL_BYTES`, `customer_id in 1..=MAX_CUSTOMER_ID_BYTES`,
+    /// `balance <= MAX_RESERVES_SOLVENCY_VALUE`, `siblings in 1..=MAX_RESERVES_TREE_DEPTH`,
+    /// canonical Goldilocks sibling hashes, and sibling sums `<= MAX_RESERVES_SOLVENCY_VALUE`).
+    pub fn try_to_code(&self) -> Result<String, WireError> {
+        if self.label.len() > MAX_RESERVES_LABEL_BYTES {
+            return Err(WireError::LengthOverflow {
+                len: self.label.len(),
+                max: MAX_RESERVES_LABEL_BYTES,
+            });
+        }
+        if self.customer_id.is_empty() {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        if self.customer_id.len() > MAX_CUSTOMER_ID_BYTES {
+            return Err(WireError::LengthOverflow {
+                len: self.customer_id.len(),
+                max: MAX_CUSTOMER_ID_BYTES,
+            });
+        }
+        if self.balance.bits() > MAX_RESERVES_SOLVENCY_VALUE {
+            return Err(WireError::InvalidDiscriminant(0));
+        }
+        if self.siblings.is_empty() {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        if self.siblings.len() > MAX_RESERVES_TREE_DEPTH {
+            return Err(WireError::LengthOverflow {
+                len: self.siblings.len(),
+                max: MAX_RESERVES_TREE_DEPTH,
+            });
+        }
+        for sib in &self.siblings {
+            if !is_canonical_goldilocks_digest(&sib.hash_bytes) {
+                return Err(WireError::InvalidDiscriminant(1));
+            }
+            if sib.sum_bits > MAX_RESERVES_SOLVENCY_VALUE {
+                return Err(WireError::InvalidDiscriminant(2));
+            }
+        }
+        Ok(self.to_code())
+    }
+
     pub fn to_code(&self) -> String {
         let depth = self.siblings.len().min(MAX_RESERVES_TREE_DEPTH) as u8;
         let mut raw = Vec::with_capacity(64 + (depth as usize) * 48);
@@ -1045,6 +1145,9 @@ impl ReservesEntryWire {
                 return Err(ReservesWireError);
             }
             let label = r.str8()?;
+            if label.len() > MAX_RESERVES_LABEL_BYTES {
+                return Err(ReservesWireError);
+            }
             let as_of_unix = r.u64()?;
             let index = if version >= RESERVES_ENTRY_VERSION_V3 {
                 r.u64()?
@@ -1106,7 +1209,11 @@ impl ReservesEntryWire {
 }
 
 fn push_str8(out: &mut Vec<u8>, s: &str) {
-    let b = &s.as_bytes()[..s.len().min(255)];
+    let mut end = s.len().min(255);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let b = &s.as_bytes()[..end];
     out.push(b.len() as u8);
     out.extend_from_slice(b);
 }
@@ -1510,6 +1617,146 @@ mod tests {
         bad_entry.siblings[0].hash_bytes[0..8].copy_from_slice(&GOLDILOCKS_MODULUS.to_le_bytes());
         let bad_code = bad_entry.to_code();
         assert!(ReservesEntryWire::from_code(&bad_code).is_err());
+    }
+
+    #[test]
+    fn reserves_wire_hardening_utf8_boundaries_label_cap_and_fallible_encoders() {
+        // 1. `push_str8` clamps strictly on valid UTF-8 char boundaries for >255-byte multi-byte strings.
+        for s in [
+            "é".repeat(130),                        // 260 bytes (2-byte UTF-8 splits at 255)
+            "🚀".repeat(70),                        // 280 bytes (4-byte UTF-8 splits at 255)
+            alloc::format!("a{}", "🚀".repeat(65)), // 261 bytes (4-byte UTF-8 straddles 255)
+            alloc::format!("ab{}", "€".repeat(90)), // 272 bytes (3-byte UTF-8 straddles 255)
+        ] {
+            let mut buf = Vec::new();
+            push_str8(&mut buf, &s);
+            let n = usize::from(buf[0]);
+            assert!(n <= 255 && n + 1 == buf.len());
+            let decoded = core::str::from_utf8(&buf[1..]).expect("push_str8 must emit valid UTF-8");
+            assert!(s.starts_with(decoded));
+        }
+
+        // 2. `ReservesReportWire`: 64-byte label accepted; 65-byte label rejected by both
+        //    `from_bytes` and `try_to_bytes`; all documented bounds enforced by `try_to_bytes`.
+        let asset = AssetClaimWire {
+            address: Address::from_bytes([0x12; 32]),
+            balance: Amount::from_credits(10).unwrap(),
+            ownership_proof: "xcrown1_abcd".to_owned(),
+        };
+        let valid_report = ReservesReportWire {
+            label: "a".repeat(MAX_RESERVES_LABEL_BYTES),
+            as_of_unix: 1_800_000_000,
+            entry_count: 10,
+            assets: vec![asset.clone()],
+            surplus_proof: vec![0x77; 32],
+        };
+        let checked_bytes = valid_report.try_to_bytes().expect("64B label encodes");
+        assert_eq!(checked_bytes, valid_report.to_bytes());
+        assert_eq!(
+            ReservesReportWire::from_bytes(&checked_bytes),
+            Ok(valid_report.clone())
+        );
+        assert_eq!(valid_report.try_to_text(), Ok(valid_report.to_text()));
+
+        let mut over_label_report = valid_report.clone();
+        over_label_report.label = "a".repeat(MAX_RESERVES_LABEL_BYTES + 1);
+        assert_eq!(
+            over_label_report.try_to_bytes(),
+            Err(WireError::LengthOverflow {
+                len: MAX_RESERVES_LABEL_BYTES + 1,
+                max: MAX_RESERVES_LABEL_BYTES,
+            })
+        );
+        // Raw wire encoding of a 65-byte label MUST be rejected on decode.
+        let raw_over_label = over_label_report.to_bytes();
+        assert!(ReservesReportWire::from_bytes(&raw_over_label).is_err());
+
+        // Multi-byte UTF-8 > 255B label never panics in legacy `to_bytes` and fails cleanly in `try_to_bytes` & `from_bytes`.
+        let mut utf8_over_report = valid_report.clone();
+        utf8_over_report.label = "🚀".repeat(70);
+        assert!(utf8_over_report.try_to_bytes().is_err());
+        let raw_utf8_over = utf8_over_report.to_bytes();
+        assert!(ReservesReportWire::from_bytes(&raw_utf8_over).is_err());
+
+        // `assets.len() == 0` and `assets.len() > 64` rejected by `try_to_bytes`.
+        let mut empty_assets = valid_report.clone();
+        empty_assets.assets.clear();
+        assert_eq!(
+            empty_assets.try_to_bytes(),
+            Err(WireError::LengthUnderflow { len: 0, min: 1 })
+        );
+        let mut too_many_assets = valid_report.clone();
+        too_many_assets.assets = vec![asset; MAX_RESERVES_ADDRESSES + 1];
+        assert_eq!(
+            too_many_assets.try_to_bytes(),
+            Err(WireError::LengthOverflow {
+                len: MAX_RESERVES_ADDRESSES + 1,
+                max: MAX_RESERVES_ADDRESSES,
+            })
+        );
+
+        // `ownership_proof > 128 KiB`, empty `surplus_proof`, `entry_count == 0` rejected.
+        let mut huge_proof = valid_report.clone();
+        huge_proof.assets[0].ownership_proof = "x".repeat(MAX_OWNERSHIP_PROOF_CHARS + 1);
+        assert!(huge_proof.try_to_bytes().is_err());
+
+        let mut empty_surplus = valid_report.clone();
+        empty_surplus.surplus_proof.clear();
+        assert!(empty_surplus.try_to_bytes().is_err());
+
+        let mut zero_entries = valid_report;
+        zero_entries.entry_count = 0;
+        assert!(zero_entries.try_to_bytes().is_err());
+
+        // 3. `ReservesEntryWire`: 64-byte label accepted; 65-byte label rejected by `from_code`
+        //    and `try_to_code`; `customer_id in 1..=128` and `siblings in 1..=40` enforced.
+        let mut sib_hash = [0u8; 32];
+        sib_hash[0..8].copy_from_slice(&7u64.to_le_bytes());
+        let sib = ReservesSiblingWire {
+            hash_bytes: sib_hash,
+            sum_bits: 1_000,
+        };
+        let valid_entry = ReservesEntryWire {
+            label: "b".repeat(MAX_RESERVES_LABEL_BYTES),
+            as_of_unix: 1_800_000_000,
+            index: 1,
+            customer_id: "c".repeat(MAX_CUSTOMER_ID_BYTES),
+            salt: [0x22; 16],
+            balance: Amount::from_bits(500),
+            siblings: vec![sib],
+        };
+        let checked_code = valid_entry.try_to_code().expect("valid entry try_to_code");
+        assert_eq!(checked_code, valid_entry.to_code());
+        assert_eq!(
+            ReservesEntryWire::from_code(&checked_code),
+            Ok(valid_entry.clone())
+        );
+
+        let mut over_label_entry = valid_entry.clone();
+        over_label_entry.label = "b".repeat(MAX_RESERVES_LABEL_BYTES + 1);
+        assert!(over_label_entry.try_to_code().is_err());
+        assert!(ReservesEntryWire::from_code(&over_label_entry.to_code()).is_err());
+
+        let mut empty_cid = valid_entry.clone();
+        empty_cid.customer_id.clear();
+        assert!(empty_cid.try_to_code().is_err());
+
+        let mut over_cid = valid_entry.clone();
+        over_cid.customer_id = "c".repeat(MAX_CUSTOMER_ID_BYTES + 1);
+        assert!(over_cid.try_to_code().is_err());
+
+        let mut empty_sibs = valid_entry.clone();
+        empty_sibs.siblings.clear();
+        assert!(empty_sibs.try_to_code().is_err());
+
+        let mut too_many_sibs = valid_entry.clone();
+        too_many_sibs.siblings = vec![sib; MAX_RESERVES_TREE_DEPTH + 1];
+        assert!(too_many_sibs.try_to_code().is_err());
+
+        let mut bad_goldilocks = valid_entry;
+        bad_goldilocks.siblings[0].hash_bytes[0..8]
+            .copy_from_slice(&GOLDILOCKS_MODULUS.to_le_bytes());
+        assert!(bad_goldilocks.try_to_code().is_err());
     }
 
     #[test]

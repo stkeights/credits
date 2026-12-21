@@ -48,7 +48,9 @@ use xcr_wire_protocol::rpc_family::{
     FamilyAccountWire, LimitedKeyAdjustWire, MAX_FAMILY_ACCOUNT_SPENDS,
 };
 
-use crate::{Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, unchanged};
+use crate::{
+    Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, unchanged, weight_min_fee,
+};
 
 /// Furthest ahead a limited key's end date may be moved: a year (like a new limited key).
 pub const MAX_LIMITED_KEY_LIFETIME_SECS: u64 = 366 * 86_400;
@@ -61,7 +63,7 @@ pub fn execute(
     ctx: &Ctx,
 ) -> Outcome {
     match req {
-        NodeRpcRequest::AdjustLimitedKey(a) => adjust_limited_key(chain, a, state, ctx),
+        NodeRpcRequest::AdjustLimitedKey(a) => adjust_limited_key(chain, req, a, state, ctx),
         NodeRpcRequest::GetFamilyAccount { session_id } => {
             Outcome::Answer(family_account_record(state, session_id))
         }
@@ -71,6 +73,7 @@ pub fn execute(
 
 fn adjust_limited_key(
     chain: &ChainDomain,
+    req: &NodeRpcRequest,
     a: &LimitedKeyAdjustWire,
     state: &LedgerState,
     ctx: &Ctx,
@@ -136,7 +139,7 @@ fn adjust_limited_key(
     if (a.max_spend, a.expiry_unix) == crate::session_keys::effective_limits(state, &grant) {
         return reject(state, a.tx_id, "limited key already has those limits");
     }
-    let fee = ctx.min_fee;
+    let fee = weight_min_fee(req, ctx);
     let new_owner_bal = match debit_balance_checked(state, &grant.owner, fee) {
         Ok(b) => b,
         Err(err) => return reject(state, a.tx_id, err),

@@ -673,12 +673,9 @@ pub fn settle_matured(state: &LedgerState, now_ms: u64) -> (Vec<WalRecord>, usiz
     let mut records = Vec::new();
     let mut written: BTreeMap<Address, Amount> = BTreeMap::new();
     let mut released_total = 0usize;
-    let due = state
-        .vaults
-        .iter()
-        .filter(|(_, v)| v.pending.iter().any(|w| w.unlock_at_ms <= now_ms))
-        .take(MAX_SWEEP_ITEMS_PER_SEAL);
-    for (&owner, vault) in due {
+    let mut due = state.vaults_with_matured_withdrawals(now_ms, MAX_SWEEP_ITEMS_PER_SEAL);
+    due.sort_by_key(|(owner, _)| *owner);
+    for (owner, vault) in due {
         let mut vault = vault.clone();
         let matured = vault.release_matured(now_ms);
         if matured.is_empty() {

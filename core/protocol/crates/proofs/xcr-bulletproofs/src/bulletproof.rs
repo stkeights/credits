@@ -2393,4 +2393,104 @@ mod tests {
         let u_alt = u_pt.double();
         assert!(!honest_pf.verify(&g, &h, &u_alt, &honest_p, static_seed));
     }
+
+    #[test]
+    fn da_p2_tg6_systematic_per_field_tamper_rejected_in_single_and_batch_verify() {
+        let gamma1 = Scalar::hash_from_parts("TEST.BP.TG6", &[b"g1"]);
+        let gamma2 = Scalar::hash_from_parts("TEST.BP.TG6", &[b"g2"]);
+        let (c1, p1) =
+            BulletproofRange64::prove(Amount::from_bits(123_456_789), gamma1, 64, &[0x11; 32])
+                .unwrap();
+        let (c2, p2) =
+            BulletproofRange64::prove(Amount::from_bits(987_654_321), gamma2, 64, &[0x22; 32])
+                .unwrap();
+        assert!(p1.verify(&c1, 64));
+        assert!(p2.verify(&c2, 64));
+        assert!(BulletproofRange64::verify_batch(
+            &[(&c1, &p1), (&c2, &p2)],
+            64,
+            &[0x33; 32],
+        ));
+
+        let delta_pt = |bytes: &mut [u8; 32]| {
+            let pt = EdwardsPoint::from_bytes_torsion_free(bytes).expect("valid proof point");
+            *bytes = (pt + EdwardsPoint::basepoint_b()).to_bytes();
+        };
+        let one = Scalar::from_u64(1);
+
+        // Mutate every single top-level commitment, scalar, and every IPA L_k / R_k / a / b
+        // using valid on-curve torsion-free points / canonical scalars so every mutation reaches
+        // the algebraic verification equations (not just deserialization).
+        let mut cases: Vec<(&'static str, BulletproofRange64)> = Vec::new();
+        {
+            let mut m = p1.clone();
+            delta_pt(&mut m.a_commit);
+            cases.push(("a_commit", m));
+        }
+        {
+            let mut m = p1.clone();
+            delta_pt(&mut m.s_commit);
+            cases.push(("s_commit", m));
+        }
+        {
+            let mut m = p1.clone();
+            delta_pt(&mut m.t1_commit);
+            cases.push(("t1_commit", m));
+        }
+        {
+            let mut m = p1.clone();
+            delta_pt(&mut m.t2_commit);
+            cases.push(("t2_commit", m));
+        }
+        {
+            let mut m = p1.clone();
+            m.tau_x = m.tau_x + one;
+            cases.push(("tau_x", m));
+        }
+        {
+            let mut m = p1.clone();
+            m.mu = m.mu + one;
+            cases.push(("mu", m));
+        }
+        {
+            let mut m = p1.clone();
+            m.t_hat = m.t_hat + one;
+            cases.push(("t_hat", m));
+        }
+        for k in 0..p1.ipa.l_vec.len() {
+            let mut ml = p1.clone();
+            delta_pt(&mut ml.ipa.l_vec[k]);
+            cases.push(("ipa.l_vec[k]", ml));
+
+            let mut mr = p1.clone();
+            delta_pt(&mut mr.ipa.r_vec[k]);
+            cases.push(("ipa.r_vec[k]", mr));
+        }
+        {
+            let mut m = p1.clone();
+            m.ipa.a = m.ipa.a + one;
+            cases.push(("ipa.a", m));
+        }
+        {
+            let mut m = p1.clone();
+            m.ipa.b = m.ipa.b + one;
+            cases.push(("ipa.b", m));
+        }
+
+        assert_eq!(cases.len(), 7 + 2 * 6 + 2);
+        for (label, tampered) in &cases {
+            assert!(
+                !tampered.verify(&c1, 64),
+                "single verify accepted tampered {label}"
+            );
+            assert!(
+                !BulletproofRange64::verify_batch(&[(&c1, tampered), (&c2, &p2)], 64, &[0x44; 32]),
+                "batch verify (slot 0) accepted tampered {label}"
+            );
+            assert!(
+                !BulletproofRange64::verify_batch(&[(&c2, &p2), (&c1, tampered)], 64, &[0x55; 32]),
+                "batch verify (slot 1) accepted tampered {label}"
+            );
+        }
+    }
 }

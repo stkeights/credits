@@ -84,16 +84,63 @@ pub fn sync_item_seal_header(item: &SyncItem) -> Option<&SealHeader> {
     }
 }
 
+/// Walks structured `SealHeader::extensions` records:
+/// - Known fixed-size 36-byte release-authority records: `[b"XCRP" | b"XCRC"][digest: 32 B]`
+/// - Forward-compatible unknown TLV records: `[tag: 4 B][len: u32 LE][value: len B]`
+///
+/// Rejects misaligned/unframed garbage, truncated records, and `XCRP`/`XCRC` byte sequences
+/// buried inside another record's value payload.
+fn extensions_contain_release_authority_record(ext: &[u8]) -> bool {
+    let mut pos = 0usize;
+    let mut found = false;
+    while pos < ext.len() {
+        let Some(tag_end) = pos.checked_add(4) else {
+            return false;
+        };
+        let Some(tag) = ext.get(pos..tag_end) else {
+            return false;
+        };
+        if tag == PRE_SUNSET_ROTATION_EXT_MAGIC || tag == CHECKPOINT_SEAL_EXT_MAGIC {
+            let Some(next) = pos.checked_add(36) else {
+                return false;
+            };
+            if next > ext.len() {
+                return false;
+            }
+            found = true;
+            pos = next;
+        } else {
+            let Some(len_end) = tag_end.checked_add(4) else {
+                return false;
+            };
+            let Some(len_slice) = ext.get(tag_end..len_end) else {
+                return false;
+            };
+            let Ok(len_arr) = <[u8; 4]>::try_from(len_slice) else {
+                return false;
+            };
+            let val_len = u32::from_le_bytes(len_arr) as usize;
+            let Some(next) = len_end.checked_add(val_len) else {
+                return false;
+            };
+            if next > ext.len() {
+                return false;
+            }
+            pos = next;
+        }
+    }
+    found
+}
+
 /// Returns `true` iff `item` is a certified [`SyncItem::SealLink`] whose `header.extensions`
-/// carries a 36-byte `XCRP` (`PreSunsetAnchor`) or `XCRC` (`ReleaseAuthorityCheckpoint`) record.
+/// carries a structured 36-byte `XCRP` (`PreSunsetAnchor`) or `XCRC`
+/// (`ReleaseAuthorityCheckpoint`) record.
 #[must_use]
 pub fn sync_item_has_release_authority_ext(item: &SyncItem) -> bool {
     matches!(
         item,
         SyncItem::SealLink { header, .. }
-            if header.extensions.windows(36).any(|w| {
-                w[..4] == PRE_SUNSET_ROTATION_EXT_MAGIC || w[..4] == CHECKPOINT_SEAL_EXT_MAGIC
-            })
+            if extensions_contain_release_authority_record(&header.extensions)
     )
 }
 
@@ -511,5 +558,70 @@ mod tests {
         let mut bomb = CONVERGENCE_WITNESSES_MAGIC.to_vec();
         bomb.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode_convergence_witnesses(&bomb, 60).is_err());
+    }
+
+    #[test]
+    fn sync_item_has_release_authority_ext_uses_structured_tlv_not_substring_scan() {
+        let with_ext = |extensions: Vec<u8>| SyncItem::SealLink {
+            header: SealHeader {
+                epoch: EpochId(100),
+                extensions,
+                ..SealHeader::default()
+            },
+            certificate: SealCertificate {
+                epoch: EpochId(100),
+                round: 0,
+                seal_id: Hash32([1; 32]),
+                precommits: Vec::new(),
+            },
+            next_committee: Vec::new(),
+        };
+
+        // 1. Valid single XCRP, single XCRC, and consecutive XCRP + XCRC records.
+        let mut xcrp = Vec::new();
+        xcrp.extend_from_slice(&PRE_SUNSET_ROTATION_EXT_MAGIC);
+        xcrp.extend_from_slice(&[0x11; 32]);
+        assert!(sync_item_has_release_authority_ext(&with_ext(xcrp.clone())));
+
+        let mut xcrc = Vec::new();
+        xcrc.extend_from_slice(&CHECKPOINT_SEAL_EXT_MAGIC);
+        xcrc.extend_from_slice(&[0x22; 32]);
+        assert!(sync_item_has_release_authority_ext(&with_ext(xcrc.clone())));
+
+        let mut both = xcrp.clone();
+        both.extend_from_slice(&xcrc);
+        assert!(sync_item_has_release_authority_ext(&with_ext(both)));
+
+        // 2. Valid unknown TLV (`[tag:4][len:u32 LE][val]`) followed by real XCRP succeeds.
+        let mut tlv_then_xcrp = Vec::new();
+        tlv_then_xcrp.extend_from_slice(b"XFUT");
+        tlv_then_xcrp.extend_from_slice(&4u32.to_le_bytes());
+        tlv_then_xcrp.extend_from_slice(&[1, 2, 3, 4]);
+        tlv_then_xcrp.extend_from_slice(&xcrp);
+        assert!(sync_item_has_release_authority_ext(&with_ext(
+            tlv_then_xcrp
+        )));
+
+        // 3. Smuggled `XCRP`/`XCRC` bytes buried INSIDE an unknown TLV's value payload MUST be rejected!
+        let mut smuggled_in_tlv = Vec::new();
+        smuggled_in_tlv.extend_from_slice(b"XFUT");
+        smuggled_in_tlv.extend_from_slice(&36u32.to_le_bytes());
+        smuggled_in_tlv.extend_from_slice(&xcrp);
+        assert!(!sync_item_has_release_authority_ext(&with_ext(
+            smuggled_in_tlv
+        )));
+
+        // 4. Misaligned 1-byte garbage prefix, truncated 35-byte record, and trailing garbage byte MUST fail.
+        let mut misaligned = vec![0x00];
+        misaligned.extend_from_slice(&xcrp);
+        assert!(!sync_item_has_release_authority_ext(&with_ext(misaligned)));
+
+        assert!(!sync_item_has_release_authority_ext(&with_ext(
+            xcrp[..35].to_vec()
+        )));
+
+        let mut trailing = xcrp;
+        trailing.push(0x99);
+        assert!(!sync_item_has_release_authority_ext(&with_ext(trailing)));
     }
 }

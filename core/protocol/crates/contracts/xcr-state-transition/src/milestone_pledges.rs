@@ -609,13 +609,17 @@ pub fn settle(state: &LedgerState, time_unix: u64) -> Vec<WalRecord> {
     let mut stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
     let mut records = Vec::new();
     let mut processed = 0usize;
-    for pledge in state.milestone_pledges.values().filter(|p| p.is_live()) {
+    let scan_cap = MAX_SWEEP_ITEMS_PER_SEAL.saturating_mul(4);
+    let due_ids = state.milestone_pledges_due_capped(time_unix, scan_cap);
+    for id in due_ids {
         if processed >= MAX_SWEEP_ITEMS_PER_SEAL {
             break;
         }
-        let id = pledge.group_pledge_id;
-        let mut pledge = pledge.clone();
-        let mut credits: Vec<(Address, Amount)> = Vec::new();
+        let Some(base_pledge) = state.milestone_pledges.get(&id).filter(|p| p.is_live()) else {
+            continue;
+        };
+        let mut pledge = base_pledge.clone();
+        let mut credits: BTreeMap<Address, Amount> = BTreeMap::new();
         let mut dirty = false;
         if pledge.status == MILESTONE_OPEN && time_unix >= pledge.deadline_unix {
             pledge.status = MILESTONE_REFUNDED;
@@ -645,7 +649,7 @@ pub fn settle(state: &LedgerState, time_unix: u64) -> Vec<WalRecord> {
                         if let Some(new_balance) = written.get(&pledge.beneficiary).copied()
                             && Some(new_balance) != prev
                         {
-                            credits.push((pledge.beneficiary, new_balance));
+                            credits.insert(pledge.beneficiary, new_balance);
                         }
                         pledge.released_tranches = due as u8;
                         if due == pledge.tranches.len() {
@@ -669,7 +673,7 @@ pub fn settle(state: &LedgerState, time_unix: u64) -> Vec<WalRecord> {
                         if let Some(new_balance) = written.get(&backer).copied()
                             && Some(new_balance) != prev
                         {
-                            credits.push((backer, new_balance));
+                            credits.insert(backer, new_balance);
                         }
                         dirty = true;
                         processed += 1;
@@ -684,15 +688,43 @@ pub fn settle(state: &LedgerState, time_unix: u64) -> Vec<WalRecord> {
         if !dirty {
             continue;
         }
+        let mut bond_release: Option<WalRecord> = None;
         if !pledge.is_live() {
             pledge.closed_unix = time_unix;
+            // `DA-P4-HIGH-02`: Refund any locked state-rent bond when the milestone pledge closes.
+            if let Some((bond_owner, bond_bits)) = state.locked_state_bond_with_owner(&id) {
+                let prev = written.get(&bond_owner).copied();
+                if credit_account_or_archived(
+                    state,
+                    &mut written,
+                    &mut stubs,
+                    &bond_owner,
+                    Amount::from_bits(bond_bits),
+                )
+                .is_ok()
+                {
+                    if let Some(new_balance) = written.get(&bond_owner).copied()
+                        && Some(new_balance) != prev
+                    {
+                        credits.insert(bond_owner, new_balance);
+                    }
+                    bond_release = Some(WalRecord::SetStateBondLockWithOwner {
+                        object_id: id,
+                        owner: bond_owner,
+                        locked_bond_bits: 0,
+                    });
+                }
+            }
         }
         records.push(WalRecord::UpsertMilestonePledge {
             tx_id: id,
             pledge,
-            account_updates: credits,
+            account_updates: credits.into_iter().collect(),
             fee_burned: Amount::ZERO,
         });
+        if let Some(rel) = bond_release {
+            records.push(rel);
+        }
         processed += 1;
     }
     records.extend(archive_stub_record(stubs));

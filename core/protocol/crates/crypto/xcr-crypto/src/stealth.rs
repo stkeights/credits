@@ -1560,10 +1560,13 @@ fn stealth_v4_memo_key(kem_ss: &[u8; 32]) -> [u8; 32] {
 
 #[inline]
 fn stealth_v4_tweak_scalar(kem_ss: &[u8; 32]) -> Scalar {
-    let wide = domain_hash_shake256_256("XCR.STEALTH.V4.TWEAK", &[kem_ss]).0;
+    let mut wide = domain_hash_shake256_256("XCR.STEALTH.V4.TWEAK", &[kem_ss]).0;
     let mut wide64 = [0u8; 64];
     wide64[..32].copy_from_slice(&wide);
-    Scalar::from_bytes_mod_order_wide(&wide64)
+    let scalar = Scalar::from_bytes_mod_order_wide(&wide64);
+    zeroize_bytes(&mut wide);
+    zeroize_bytes(&mut wide64);
+    scalar
 }
 
 #[inline]

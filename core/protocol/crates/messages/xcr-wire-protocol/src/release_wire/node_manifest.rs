@@ -792,9 +792,10 @@ impl NodeReleaseManifest {
         first_seen_epoch: u64,
         estimated_network_nodes: u64,
     ) -> (CanaryWave, u64) {
+        let build_hash = self.reproducible_build_hash();
         let h = domain_hash(
             ROLLOUT_SLOT_DOMAIN,
-            &[node_id.as_bytes(), &self.build_number.to_le_bytes()],
+            &[node_id.as_bytes(), build_hash.as_bytes()],
         );
         let slot_u64 = u64::from_le_bytes([
             h.0[0], h.0[1], h.0[2], h.0[3], h.0[4], h.0[5], h.0[6], h.0[7],

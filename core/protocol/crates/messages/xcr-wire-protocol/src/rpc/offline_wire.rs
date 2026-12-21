@@ -142,6 +142,12 @@ impl Codec<OfflineAllowanceWire> for Allowance {
         }
     }
     fn try_put(&self, value: &OfflineAllowanceWire, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if value.claims.len() > MAX_CLAIMS_ON_WIRE {
+            return Err(WireError::LengthOverflow {
+                len: value.claims.len(),
+                max: MAX_CLAIMS_ON_WIRE,
+            });
+        }
         let start = out.len();
         Hash.put(&value.allowance_id, out);
         let flags =
@@ -152,9 +158,8 @@ impl Codec<OfflineAllowanceWire> for Allowance {
         Amt.put(&value.paid_out, out);
         U64.put(&value.pay_until_unix, out);
         U64.put(&value.claims_until_unix, out);
-        let sent = value.claims.len().min(MAX_CLAIMS_ON_WIRE);
-        out.push(sent as u8);
-        for claim in &value.claims[..sent] {
+        out.push(value.claims.len() as u8);
+        for claim in &value.claims {
             if let Err(err) = Claim.try_put(claim, out) {
                 out.truncate(start);
                 return Err(err);
@@ -329,11 +334,33 @@ mod tests {
             _ => None,
         };
 
-        // The count of payments is one byte: the first 255 are sent, the rest left out.
+        // The count of payments is one byte: up to 255 claims round-trip cleanly, while >255
+        // claims fail closed with `WireError::LengthOverflow` instead of silently truncating
+        // (`DA-P5-7`).
         let full = sent(vec![state(MAX_CLAIMS_ON_WIRE, 2)]);
         assert_eq!(full.len(), 2 + 114 + 101 * MAX_CLAIMS_ON_WIRE);
-        assert_eq!(sent(vec![state(300, 2)]), full);
+        assert_eq!(
+            NodeRpcResponse::OfflineAllowanceStates {
+                states: vec![state(MAX_CLAIMS_ON_WIRE, 2)],
+            }
+            .try_encode(),
+            Ok(full.clone())
+        );
         assert_eq!(decoded(&full), Some(vec![state(MAX_CLAIMS_ON_WIRE, 2)]));
+        for over in [MAX_CLAIMS_ON_WIRE + 1, 300] {
+            let mut out = vec![0xaa, 0xbb];
+            assert_eq!(
+                NodeRpcResponse::OfflineAllowanceStates {
+                    states: vec![state(over, 2)],
+                }
+                .try_encode_into(&mut out),
+                Err(WireError::LengthOverflow {
+                    len: over,
+                    max: MAX_CLAIMS_ON_WIRE,
+                })
+            );
+            assert_eq!(out, vec![0xaa, 0xbb]);
+        }
 
         // A status above 2 is rejected at both fallible encode and decode; a flags byte above 7
         // and a fifth allowance are refused on decode.

@@ -52,6 +52,10 @@ pub const MAX_WIRE_VERSION: u8 = 2;
 /// Protocol wire version emitted by encoders.
 pub const WIRE_VERSION: u8 = MAX_WIRE_VERSION;
 
+/// Fixed envelope overhead of one `XCR1` [`WireFrame`]: 4-byte magic + 1-byte version +
+/// 1-byte channel + 4-byte payload length + 8-byte checksum = `18` bytes.
+pub const WIRE_FRAME_OVERHEAD_BYTES: usize = 18;
+
 /// Multiplexed QUIC stream message categories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

@@ -42,7 +42,11 @@ use core::net::SocketAddr;
 use xcr_primitives::{Address, Hash32};
 
 use crate::frame::{ChannelTag, MAX_WIRE_VERSION, MIN_WIRE_VERSION, WireFrame};
-use crate::p2p::{MAX_REQUESTED_CONTRACT_OPS, P2pHandshakePacket, P2pMessage, RETIRED_P2P_TAGS};
+use crate::p2p::{
+    HANDSHAKE_V4_TAG_INIT, HANDSHAKE_V4_TAG_INITIATOR_AUTH, HANDSHAKE_V4_TAG_RESP,
+    HANDSHAKE_V4_TAG_RESPONDER_AUTH, HandshakePacketV4, MAX_REQUESTED_CONTRACT_OPS,
+    NegotiatedHandshakePacket, P2pHandshakePacket, P2pMessage, RETIRED_P2P_TAGS,
+};
 use crate::peer::{PeerDescriptor, decode_socket_addr, encode_socket_addr};
 use crate::rpc::{NodeRpcRequest, NodeRpcResponse, RETIRED_REQUEST_TAGS, RETIRED_RESPONSE_TAGS};
 
@@ -544,7 +548,11 @@ fn p2p_decisions() -> Result<(), String> {
     ops_none.extend_from_slice(&0u32.to_le_bytes());
     let mut dup = ids(1);
     dup.push(dup[0]);
-    let ops_dup = P2pMessage::RequestContractOps { ids: dup };
+    let ops_dup = P2pMessage::RequestContractOps { ids: dup.clone() };
+    let mut ops_dup_wire = vec![46u8];
+    ops_dup_wire.extend_from_slice(&2u32.to_le_bytes());
+    ops_dup_wire.extend_from_slice(dup[0].as_bytes());
+    ops_dup_wire.extend_from_slice(dup[1].as_bytes());
     check(
         "one contract-op id did not round-trip",
         P2pMessage::decode(&ops_one.encode()) == Some(ops_one),
@@ -563,7 +571,7 @@ fn p2p_decisions() -> Result<(), String> {
     )?;
     check(
         "accepted a request that names one contract-op id twice",
-        P2pMessage::decode(&ops_dup.encode()).is_none(),
+        ops_dup.try_encode().is_err() && P2pMessage::decode(&ops_dup_wire).is_none(),
     )?;
 
     let page = P2pMessage::SyncChunkResponse {
@@ -683,6 +691,96 @@ fn handshake_decisions() -> Result<(), String> {
     check(
         "accepted a one-byte flight-1 body past the cookie",
         P2pHandshakePacket::decode(&[8, 0, 0, 0, 0, 0, 0, 0, 0, 1]).is_none(),
+    )?;
+
+    // Handshake V4 (`tags 16..=19`) & `NegotiatedHandshakePacket` decisions (`DA-P5-TG3`).
+    let alice = xcr_crypto::AgilePeerIdentity::from_seed_with_scheme(
+        [0x41; 32],
+        xcr_crypto::SignatureScheme::HybridSchnorr25519MlDsa65,
+    )
+    .ok_or_else(|| "failed to derive V4 probe identity".to_owned())?;
+    let bob = xcr_crypto::AgilePeerIdentity::from_seed_with_scheme(
+        [0x42; 32],
+        xcr_crypto::SignatureScheme::HybridSchnorr25519MlDsa65,
+    )
+    .ok_or_else(|| "failed to derive V4 probe responder identity".to_owned())?;
+    let net = xcr_crypto::handshake_network_id("xcr-release-probe", 1);
+    let (mut init_st, init_v4) = xcr_crypto::InitiatorHandshakeV4::start_with_entropy(
+        &alice,
+        &net,
+        xcr_crypto::KemSuiteId::X25519MlKem768,
+        xcr_crypto::SUITE_MASK_V4_MLKEM768_HYBRID65,
+        &[0x11; 32],
+    )
+    .ok_or_else(|| "failed to build V4 flight 1".to_owned())?;
+    let (resp_st, resp_v4) =
+        xcr_crypto::ResponderHandshakeV4::accept_with_entropy(&bob, &net, &init_v4, &[0x22; 32])
+            .ok_or_else(|| "failed to build V4 flight 2".to_owned())?;
+    let auth_i = init_st
+        .answer(&alice, &resp_v4)
+        .ok_or_else(|| "failed to build V4 flight 3".to_owned())?;
+    let (_, auth_r, _) = resp_st
+        .finish(&bob, &auth_i)
+        .map_err(|_| "failed to build V4 flight 4".to_owned())?;
+
+    let v4_cases = [
+        (
+            HANDSHAKE_V4_TAG_INIT,
+            HandshakePacketV4::Init {
+                cookie: [0x5c; 8],
+                init: init_v4,
+            },
+        ),
+        (HANDSHAKE_V4_TAG_RESP, HandshakePacketV4::Resp(resp_v4)),
+        (
+            HANDSHAKE_V4_TAG_INITIATOR_AUTH,
+            HandshakePacketV4::InitiatorAuth(auth_i),
+        ),
+        (
+            HANDSHAKE_V4_TAG_RESPONDER_AUTH,
+            HandshakePacketV4::ResponderAuth(auth_r),
+        ),
+    ];
+    for (tag, pkt) in v4_cases {
+        let encoded = pkt
+            .try_encode()
+            .map_err(|_| "V4 handshake try_encode failed".to_owned())?;
+        check(
+            "V4 handshake tag mismatch or encode/try_encode diverged",
+            encoded.first().copied() == Some(tag) && encoded == pkt.encode(),
+        )?;
+        check(
+            "V4 handshake packet did not round-trip",
+            HandshakePacketV4::decode(&encoded) == Some(pkt.clone())
+                && NegotiatedHandshakePacket::decode(&encoded)
+                    == Some(NegotiatedHandshakePacket::V4(pkt)),
+        )?;
+        check(
+            "V3 decoder accepted a V4 handshake tag",
+            P2pHandshakePacket::decode(&encoded).is_none(),
+        )?;
+        check(
+            "V4 decoder accepted a truncated flight",
+            HandshakePacketV4::decode(&encoded[..encoded.len() - 1]).is_none(),
+        )?;
+    }
+    check(
+        "accepted a V4 flight-1 body no longer than its cookie",
+        HandshakePacketV4::decode(&[HANDSHAKE_V4_TAG_INIT, 0, 0, 0, 0, 0, 0, 0, 0]).is_none(),
+    )?;
+    check(
+        "NegotiatedHandshakePacket accepted a retired tag",
+        P2pHandshakePacket::RETIRED_TAGS
+            .iter()
+            .all(|&t| NegotiatedHandshakePacket::decode(&[t, 0, 0, 0, 0]).is_none()),
+    )?;
+    let huge_v4 = HandshakePacketV4::InitiatorAuth(xcr_crypto::HandshakeAuthV4 {
+        ciphertext: vec![0u8; usize::from(u16::MAX) + 1],
+        tag: [0u8; 16],
+    });
+    check(
+        "V4 try_encode accepted ciphertext > u16::MAX",
+        huge_v4.try_encode().is_err(),
     )?;
     Ok(())
 }

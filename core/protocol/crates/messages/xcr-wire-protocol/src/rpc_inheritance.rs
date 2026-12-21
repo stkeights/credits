@@ -326,6 +326,26 @@ impl Codec<LegacySplitPolicy> for Policy {
         if value.version != LEGACY_POLICY_VERSION_V1 {
             return Err(WireError::InvalidDiscriminant(value.version));
         }
+        if value.allocations.is_empty() {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        if value.allocations.len() > MAX_LEGACY_RECIPIENTS {
+            return Err(WireError::LengthOverflow {
+                len: value.allocations.len(),
+                max: MAX_LEGACY_RECIPIENTS,
+            });
+        }
+        if usize::from(value.deeds_recipient_index) >= value.allocations.len() {
+            return Err(WireError::InvalidDiscriminant(value.deeds_recipient_index));
+        }
+        let sum: u32 = value
+            .allocations
+            .iter()
+            .map(|a| u32::from(a.share_bps))
+            .sum();
+        if sum != u32::from(LEGACY_BPS_TOTAL) {
+            return Err(WireError::InvalidDiscriminant(0));
+        }
         let start = out.len();
         U8.put(&value.version, out);
         Addr.put(&value.owner, out);
@@ -450,5 +470,60 @@ impl FinalizedLegacyEntryWire {
     /// [`MAX_FINALIZED_LEGACY_PAGE_BYTES`].
     pub fn wire_len(&self) -> usize {
         FinalizedEntry.len(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use xcr_primitives::inheritance::{LEGACY_NOTE_SEALED_BYTES, LegacyAllocation};
+
+    fn sample_alloc(share_bps: u16) -> LegacyAllocation {
+        LegacyAllocation {
+            destination: Address([0x11; 32]),
+            share_bps,
+            kem_alg: KEM_ALG_ML_KEM_768,
+            ephemeral_pub: [0x22; 32],
+            view_tag: 7,
+            kem_ciphertext: Vec::new(),
+            sealed_note: [0x33; LEGACY_NOTE_SEALED_BYTES],
+        }
+    }
+
+    #[test]
+    fn policy_try_put_enforces_deeds_index_and_bps_sum_matching_take() {
+        let valid = LegacySplitPolicy {
+            version: LEGACY_POLICY_VERSION_V1,
+            owner: Address([0x01; 32]),
+            allocations: vec![sample_alloc(4_000), sample_alloc(6_000)],
+            inactivity_epochs: 1_000,
+            grace_epochs: 100,
+            deeds_recipient_index: 1,
+            pool_owner_commitment: Hash32([0xaa; 32]),
+        };
+        let mut buf = Vec::new();
+        Policy
+            .try_put(&valid, &mut buf)
+            .expect("valid policy encodes");
+        let mut pos = 0;
+        assert_eq!(Policy.take(&buf, &mut pos), Some(valid.clone()));
+        assert_eq!(pos, buf.len());
+
+        // `deeds_recipient_index >= allocations.len()` rejected with `out` untouched.
+        let mut bad_idx = valid.clone();
+        bad_idx.deeds_recipient_index = 2;
+        let mut out = vec![0x99];
+        assert!(Policy.try_put(&bad_idx, &mut out).is_err());
+        assert_eq!(out, vec![0x99]);
+
+        // `sum(share_bps) != 10_000` (both 9_999 and 10_001) rejected with `out` untouched.
+        for bad_sum in [5_999u16, 6_001] {
+            let mut bad_bps = valid.clone();
+            bad_bps.allocations[1].share_bps = bad_sum;
+            let mut out = vec![0x88];
+            assert!(Policy.try_put(&bad_bps, &mut out).is_err());
+            assert_eq!(out, vec![0x88]);
+        }
     }
 }

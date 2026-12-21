@@ -72,7 +72,7 @@ use crate::relay_bundle::judge_seal_relay_commitments;
 use crate::seal::{
     RelaySealContext, SealOutcome, SealToJudge, ValidatorView, Verdict, VerifiedSeal,
     judge_seal_with_ops_and_unsettled_fees, seal_outcome_with_relay_context_and_exclusions,
-    verify_seal_shares_with_zk_proofs_pinned,
+    verify_seal_shares_with_zk_proofs_pinned_and_eligible_relays,
 };
 use crate::seal_apply_plan::{
     SealApplyPlanError, advance_consensus_clock, build_epoch_archival_plan,
@@ -136,6 +136,14 @@ pub struct ProposedSealJudgeInput<'a> {
     /// Optional set of slashed / equivocating validators excluded from next-epoch committee
     /// election (`HI-03`).
     pub excluded_validators: Option<&'a BTreeSet<Address>>,
+    /// Incumbent committee for `sealing_epoch` (`None` at Epoch 0 genesis), whose members are
+    /// consensus-eligible to submit PoW-authenticated `EdgeRelay` shares even without a
+    /// current-epoch `CpuVm` share (`DA-P3-1`).
+    pub current_committee: Option<&'a QuorumCommittee>,
+    /// Optional additional consensus-deterministic PoNC-eligible `EdgeRelay` addresses permitted
+    /// alongside `current_committee` members and verified `CpuVm`/`RecursiveZkState` authors and
+    /// reward addresses (`DA-P3-1`).
+    pub eligible_edge_relays: Option<&'a BTreeSet<Address>>,
 }
 
 /// Pure verdict and mandatory payment-guard freeze sets returned by [`judge_proposed_seal_step`].
@@ -193,8 +201,9 @@ fn reserves_lists_are_well_formed(reserves: &SealReserves) -> bool {
 /// Executes EVERY validator pre-vote seal check in one indivisible locked canonical sequence:
 ///
 /// 1. Verify seal shares (including pinned worker-bound Suite-`0x02` STARK `ZkFoldBatchProof`s
-///    for any `RecursiveZkState` shares, `CR-04` / `HI-05`) and derive per-author weights
-///    ([`verify_seal_shares_with_zk_proofs_pinned`] + [`author_shares`]).
+///    for any `RecursiveZkState` shares, `CR-04` / `HI-05`, and `current_committee` / explicit
+///    `eligible_edge_relays`, `DA-P3-1`) and derive per-author weights
+///    ([`verify_seal_shares_with_zk_proofs_pinned_and_eligible_relays`] + [`author_shares`]).
 /// 2. Check MTP clock tolerance, known-work grace coverage, and fee floor
 ///    ([`judge_seal_with_ops_and_unsettled_fees`]).
 /// 3. Check BFT DAG order reference and certified operation prefix/order/anti-omission rules
@@ -206,8 +215,26 @@ fn reserves_lists_are_well_formed(reserves: &SealReserves) -> bool {
 ///    output reserved by `reserves` has an unapplied locked fast-path payment vote).
 #[must_use]
 pub fn judge_proposed_seal_step(input: &ProposedSealJudgeInput<'_>) -> SealJudgeOutcome {
-    // 1. Verify seal shares (including worker-bound ZK batch proofs) & compute per-author weights.
-    let Ok(verified) = verify_seal_shares_with_zk_proofs_pinned(
+    // 1. Verify seal shares (including worker-bound ZK batch proofs & consensus-eligible
+    //    `EdgeRelay` addresses seeded from `current_committee` + `eligible_edge_relays`, `DA-P3-1`)
+    //    and compute per-author weights.
+    let merged_eligible_relays: Option<BTreeSet<Address>> =
+        match (input.current_committee, input.eligible_edge_relays) {
+            (None, None) => None,
+            (committee, explicit) => {
+                let mut set = BTreeSet::new();
+                if let Some(c) = committee {
+                    for member in c.members() {
+                        set.insert(member.address);
+                    }
+                }
+                if let Some(extra) = explicit {
+                    set.extend(extra.iter().copied());
+                }
+                Some(set)
+            }
+        };
+    let Ok(verified) = verify_seal_shares_with_zk_proofs_pinned_and_eligible_relays(
         input.rules,
         input.sealing_epoch,
         input.epoch_seed,
@@ -218,6 +245,7 @@ pub fn judge_proposed_seal_step(input: &ProposedSealJudgeInput<'_>) -> SealJudge
         input.sealed_shares,
         input.max_silent_intervals,
         input.zk_batch_proofs,
+        merged_eligible_relays.as_ref(),
     ) else {
         return reject_seal(Verdict::Invalid);
     };
@@ -620,7 +648,6 @@ impl<'a> EpochSealCommitPlan<'a> {
             next_epoch,
             &archival_excluded,
         );
-        let prune_fast_tx_ids_keep = archival_plan.prune_fast_tx_ids_keep;
         if !archival_plan.wal_records.is_empty()
             && let Err(err) =
                 engine.validate_and_append_batch(sink, archival_plan.wal_records, false)
@@ -669,16 +696,13 @@ impl<'a> EpochSealCommitPlan<'a> {
             return Err(SealApplyStepError::Wal(err));
         }
 
-        // Step 4c (`EX-05`): Stage WAL-atomic pruning of expired daily free-transfer slots
-        // strictly older than `cur_day - 1` (preserving the `+-1` day safety margin).
+        // Step 4c (`EX-05`, `DA-P4-HIGH-05`): Stage WAL-atomic pruning of expired daily
+        // free-transfer slots strictly older than `cur_day - 1` (preserving the `+-1` day
+        // safety margin) using the `O(1)` `free_transfers_by_day` check.
         let cur_day = input.seal_time_unix / 86_400;
         if cur_day >= 2 {
             let min_keep_day = cur_day - 1;
-            if engine
-                .state()
-                .free_transfers_used_today
-                .keys()
-                .any(|&(_, d)| d < min_keep_day)
+            if engine.state().has_free_transfers_before_day(min_keep_day)
                 && let Err(err) = engine.validate_and_append_batch(
                     sink,
                     alloc::vec![WalRecord::PruneFreeTransfersBeforeDay { min_keep_day }],
@@ -869,13 +893,11 @@ impl<'a> EpochSealCommitPlan<'a> {
         // Commit updated signal/holder tallies into `rules` ONLY after WAL durability succeeded.
         *rules = candidate_rules;
 
-        // Step 5 (POST_SEAL_HYGIENE_ORDER): Prune superseded non-nullifier fast-path tx IDs on the
-        // daily archival cadence after durable WAL commit succeeded. (Settled finalized-legacy
-        // compaction and cascaded estate-escrow pruning execute deterministically inside
-        // `WalRecord::RecordEpochSettlement` so live execution and WAL replay match bit-for-bit.)
-        if let Some(keep) = prune_fast_tx_ids_keep {
-            engine.state_mut().prune_superseded_fast_tx_ids(keep);
-        }
+        // Step 5 (POST_SEAL_HYGIENE_ORDER / DA-P3-3): Zero unlogged post-commit RAM mutations.
+        // Settled finalized-legacy compaction, cascaded estate-escrow pruning, and daily
+        // `prune_superseded_fast_tx_ids(MAX_RECENT_FAST_TX_IDS)` all execute deterministically
+        // inside `WalRecord::RecordEpochSettlement` so live execution and WAL replay produce
+        // bit-identical `state_merkle_root()` and `attested_snapshot_root`.
 
         // 6. Advance the consensus MTP clock.
         let mut new_clock = input.clock_before;
@@ -1085,7 +1107,7 @@ mod tests {
     use crate::bft_dag_order::compute_dag_order_ref;
     use crate::epoch::{derive_epoch_seed, new_share_dag};
     use crate::relay_bundle::{build_seal_relay_ref, relay_packet_digest};
-    use crate::seal::verify_seal_shares;
+    use crate::seal::{verify_seal_shares, verify_seal_shares_with_zk_proofs_pinned};
 
     struct MemWalSink {
         bytes: Vec<u8>,
@@ -1278,6 +1300,8 @@ mod tests {
             expected_prev_state_root: None,
             expected_tx_batch_root: None,
             excluded_validators: None,
+            current_committee: None,
+            eligible_edge_relays: None,
         });
         assert_eq!(ok_outcome.verdict, Verdict::Valid);
         assert!(ok_outcome.is_valid());
@@ -1314,6 +1338,8 @@ mod tests {
             expected_prev_state_root: None,
             expected_tx_batch_root: None,
             excluded_validators: None,
+            current_committee: None,
+            eligible_edge_relays: None,
         });
         assert_eq!(bad_shares.verdict, Verdict::Invalid);
         assert!(bad_shares.required_frozen_accounts.is_empty());
@@ -1342,6 +1368,8 @@ mod tests {
             expected_prev_state_root: None,
             expected_tx_batch_root: None,
             excluded_validators: None,
+            current_committee: None,
+            eligible_edge_relays: None,
         });
         assert_eq!(bad_clock.verdict, Verdict::Invalid);
 
@@ -1377,6 +1405,8 @@ mod tests {
             expected_prev_state_root: None,
             expected_tx_batch_root: None,
             excluded_validators: None,
+            current_committee: None,
+            eligible_edge_relays: None,
         });
         assert_eq!(bad_dag.verdict, Verdict::Invalid);
 
@@ -1405,6 +1435,8 @@ mod tests {
             expected_prev_state_root: None,
             expected_tx_batch_root: None,
             excluded_validators: None,
+            current_committee: None,
+            eligible_edge_relays: None,
         });
         assert_eq!(awaiting_relay.verdict, Verdict::AwaitingOps);
 
@@ -1439,6 +1471,8 @@ mod tests {
             expected_prev_state_root: None,
             expected_tx_batch_root: None,
             excluded_validators: None,
+            current_committee: None,
+            eligible_edge_relays: None,
         });
         assert_eq!(bad_relay.verdict, Verdict::Invalid);
 
@@ -1467,6 +1501,8 @@ mod tests {
             expected_prev_state_root: None,
             expected_tx_batch_root: None,
             excluded_validators: None,
+            current_committee: None,
+            eligible_edge_relays: None,
         });
         assert_eq!(conflict_acct.verdict, Verdict::AwaitingReserves);
         assert!(conflict_acct.required_frozen_accounts.is_empty());
@@ -1496,6 +1532,8 @@ mod tests {
             expected_prev_state_root: None,
             expected_tx_batch_root: None,
             excluded_validators: None,
+            current_committee: None,
+            eligible_edge_relays: None,
         });
         assert_eq!(conflict_stealth.verdict, Verdict::AwaitingReserves);
     }
@@ -2566,6 +2604,8 @@ mod tests {
             expected_prev_state_root: Some(prev_state_root),
             expected_tx_batch_root: Some(valid_bp.tx_batch_root),
             excluded_validators: None,
+            current_committee: None,
+            eligible_edge_relays: None,
         });
         assert_eq!(ok.verdict, Verdict::Valid);
 
@@ -2593,6 +2633,8 @@ mod tests {
             expected_prev_state_root: Some(prev_state_root),
             expected_tx_batch_root: Some(valid_bp.tx_batch_root),
             excluded_validators: None,
+            current_committee: None,
+            eligible_edge_relays: None,
         });
         assert_eq!(missing.verdict, Verdict::Invalid);
 
@@ -2620,6 +2662,8 @@ mod tests {
             expected_prev_state_root: Some(prev_state_root),
             expected_tx_batch_root: Some(valid_bp.tx_batch_root),
             excluded_validators: None,
+            current_committee: None,
+            eligible_edge_relays: None,
         });
         assert_eq!(plagiarized.verdict, Verdict::Invalid);
 
@@ -2647,6 +2691,8 @@ mod tests {
             expected_prev_state_root: Some(prev_state_root),
             expected_tx_batch_root: Some(Hash32([0xee; 32])),
             excluded_validators: None,
+            current_committee: None,
+            eligible_edge_relays: None,
         });
         assert_eq!(wrong_tx_root.verdict, Verdict::Invalid);
     }
@@ -3517,5 +3563,687 @@ mod tests {
                 .is_none(),
             "RA3-M1 defense-in-depth: Step 4e MUST refuse HolderProposalSnapshot whenever pq_pool_clean_frontier_era() is compacted"
         );
+    }
+
+    /// `DA-P3-1` / `TG-1`: Verifies BOTH Mode 1A (`current_committee` `EdgeRelay`-only share
+    /// without a simultaneous `CpuVm` share) AND Mode 1B (parent-closed `CpuVm` referencing an
+    /// `EdgeRelay` share in `parents`, both self-authored and `reward`-paid), plus negative tests
+    /// rejecting unauthenticated non-committee `EdgeRelay` shares even when accompanied by an
+    /// invalid `CpuVm` share.
+    #[test]
+    fn da_p3_1_tg1_edge_relay_committee_auth_parent_ordering_and_invalid_cpu_rejection() {
+        use crate::seal::{
+            verify_seal_shares_with_eligible_relays,
+            verify_seal_shares_with_zk_proofs_pinned_and_eligible_relays,
+        };
+
+        let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(1), |r| {
+                r.edge_relay_rewards = true;
+                r.reward_bound_shares = true;
+            })
+            .expect("test schedule");
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let epoch = EpochId(1);
+        let seed = derive_epoch_seed(NetworkProfile::LocalDevnet, epoch, &Hash32([0x7a; 32]));
+        let r1 = rules.rules_at(epoch);
+
+        let miner = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x11; 32]);
+        let committee_relay =
+            Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x12; 32]);
+        let mut peer_rx =
+            Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x13; 32]);
+        let rogue_relay =
+            Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x14; 32]);
+        let pay_to_relay =
+            Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x15; 32]);
+
+        let committee = QuorumCommittee::new(
+            epoch,
+            vec![
+                QuorumMember {
+                    address: miner.address(),
+                    public_key: miner.public_key(),
+                    weight: 100,
+                    wan_rtt_ms: 0,
+                },
+                QuorumMember {
+                    address: committee_relay.address(),
+                    public_key: committee_relay.public_key(),
+                    weight: 100,
+                    wan_rtt_ms: 0,
+                },
+            ],
+        );
+        let eligible_set: BTreeSet<Address> =
+            committee.members().iter().map(|m| m.address).collect();
+
+        let pow_bits = new_share_dag(&rules, epoch, seed).effective_edge_relay_pow_bits();
+
+        // --- Mode 1A: `committee_relay` submits an `EdgeRelay`-only share (NO CpuVm share!) ---
+        let pkt = relay_packet_digest(1, &Hash32([0x31; 32]));
+        let rcpt = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            committee_relay.address(),
+            RelayTrafficKind::FastPayment,
+            pkt,
+            &mut peer_rx,
+        )
+        .unwrap();
+        let rcpts = vec![rcpt];
+        let rcpt_root = compute_receipt_root(epoch, committee_relay.address(), &rcpts);
+        let committee_relay_share = ComputeShare::mine_edge_relay_share(
+            epoch,
+            &seed,
+            committee_relay.address(),
+            Vec::new(),
+            1,
+            rcpt_root,
+            pow_bits,
+        )
+        .expect("committee relay share");
+        let miner_cpu_share = ComputeShare::mine_cpu_share(
+            epoch,
+            &seed,
+            miner.address(),
+            Some(miner.address()),
+            Vec::new(),
+            0,
+            r1.min_cpu_zero_bits,
+            &r1.ponc_vm,
+        );
+        let mode_1a_shares = vec![
+            (
+                miner_cpu_share.clone(),
+                miner.public_key(),
+                miner.public_key(),
+            ),
+            (
+                committee_relay_share.clone(),
+                committee_relay.public_key(),
+                committee_relay.public_key(),
+            ),
+        ];
+
+        // Without committee / eligible_edge_relays -> MUST fail (UnauthenticatedEdgeRelay).
+        assert!(verify_seal_shares(&rules, epoch, &seed, &[], &mode_1a_shares).is_err());
+
+        // With `eligible_set` -> verify_seal_shares_with_eligible_relays succeeds cleanly!
+        let verified_1a = verify_seal_shares_with_eligible_relays(
+            &rules,
+            epoch,
+            &seed,
+            &[],
+            &mode_1a_shares,
+            Some(&eligible_set),
+        )
+        .expect("Mode 1A: current_committee EdgeRelay-only share must verify");
+        assert_eq!(
+            verified_1a.dag.edge_relay_commitments(),
+            vec![(committee_relay.address(), 1, rcpt_root)]
+        );
+        assert_eq!(verified_1a.author_weight(&committee_relay.address()), 0);
+
+        // And through `judge_proposed_seal_step`:
+        let mut dag_1a = new_share_dag(&rules, epoch, seed)
+            .with_eligible_edge_relays(eligible_set.iter().copied());
+        dag_1a.submit_share(miner_cpu_share.clone()).unwrap();
+        dag_1a.submit_share(committee_relay_share).unwrap();
+        let mut share_meta_1a = BTreeMap::new();
+        share_meta_1a.insert(miner.address(), (miner.public_key(), miner.public_key()));
+        share_meta_1a.insert(
+            committee_relay.address(),
+            (committee_relay.public_key(), committee_relay.public_key()),
+        );
+        let settled_work_1a = vec![(miner.address(), dag_1a.worker_weight(&miner.address()))];
+        let mut relay_bundles_1a = BTreeMap::new();
+        relay_bundles_1a.insert((committee_relay.address(), rcpt_root), rcpts);
+        let reserves_1a = SealReserves {
+            relay: Some(build_seal_relay_ref(
+                epoch,
+                &verified_1a.dag.edge_relay_commitments(),
+                250,
+            )),
+            ..SealReserves::default()
+        };
+        let empty_waves = BTreeMap::new();
+        let empty_locks = BTreeSet::new();
+        let view_1a = ValidatorView {
+            now_unix: 1_800_000_060,
+            last_seal_time_unix: 1_800_000_000,
+            seal_time_cap_epoch_ms: Some(60_000),
+            prev_cert_mtp_unix: Some(1_800_000_060),
+            settled_work: &settled_work_1a,
+            dag: &dag_1a,
+            share_meta: &share_meta_1a,
+            unsettled_fee_bits: 0,
+        };
+        let rejected_without_committee = judge_proposed_seal_step(&ProposedSealJudgeInput {
+            rules: &rules,
+            sealing_epoch: epoch,
+            epoch_seed: &seed,
+            prev_difficulty_q8: None,
+            last_seal_shares: &[],
+            max_silent_intervals: 0,
+            time_unix: 1_800_000_060,
+            settled_fees: Amount::ZERO,
+            sealed_shares: &mode_1a_shares,
+            ops: &[],
+            reserves: &reserves_1a,
+            first_proposal: true,
+            view: &view_1a,
+            certified_waves: &empty_waves,
+            runnable_certified_ops: None,
+            relay_bundles_by_root: &relay_bundles_1a,
+            locked_payment_accounts: &empty_locks,
+            locked_payment_stealth: &empty_locks,
+            zk_batch_proofs: &[],
+            expected_prev_state_root: None,
+            expected_tx_batch_root: None,
+            excluded_validators: None,
+            current_committee: None,
+            eligible_edge_relays: None,
+        });
+        assert_eq!(rejected_without_committee.verdict, Verdict::Invalid);
+
+        let accepted_with_committee = judge_proposed_seal_step(&ProposedSealJudgeInput {
+            rules: &rules,
+            sealing_epoch: epoch,
+            epoch_seed: &seed,
+            prev_difficulty_q8: None,
+            last_seal_shares: &[],
+            max_silent_intervals: 0,
+            time_unix: 1_800_000_060,
+            settled_fees: Amount::ZERO,
+            sealed_shares: &mode_1a_shares,
+            ops: &[],
+            reserves: &reserves_1a,
+            first_proposal: true,
+            view: &view_1a,
+            certified_waves: &empty_waves,
+            runnable_certified_ops: None,
+            relay_bundles_by_root: &relay_bundles_1a,
+            locked_payment_accounts: &empty_locks,
+            locked_payment_stealth: &empty_locks,
+            zk_batch_proofs: &[],
+            expected_prev_state_root: None,
+            expected_tx_batch_root: None,
+            excluded_validators: None,
+            current_committee: Some(&committee),
+            eligible_edge_relays: None,
+        });
+        assert_eq!(accepted_with_committee.verdict, Verdict::Valid);
+
+        // --- Mode 1B: Parent-closed `CpuVm` referencing `EdgeRelay` in `parents` ---
+        // (Tests BOTH self-authored relay AND `sh.reward` pay-to relay wallet!)
+        let pkt_b = relay_packet_digest(2, &Hash32([0x32; 32]));
+        let rcpt_b = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            pay_to_relay.address(),
+            RelayTrafficKind::FastPayment,
+            pkt_b,
+            &mut peer_rx,
+        )
+        .unwrap();
+        let rcpts_b = vec![rcpt_b];
+        let rcpt_root_b = compute_receipt_root(epoch, pay_to_relay.address(), &rcpts_b);
+        let pay_to_relay_share = ComputeShare::mine_edge_relay_share(
+            epoch,
+            &seed,
+            pay_to_relay.address(),
+            Vec::new(),
+            1,
+            rcpt_root_b,
+            pow_bits,
+        )
+        .expect("pay-to relay share");
+        // `miner` mines a `CpuVm` share whose parent IS `pay_to_relay_share.id` and whose reward
+        // pays `pay_to_relay.address()` (NOT in `current_committee`!).
+        let cpu_after_relay = ComputeShare::mine_cpu_share(
+            epoch,
+            &seed,
+            miner.address(),
+            Some(pay_to_relay.address()),
+            vec![pay_to_relay_share.id],
+            0,
+            r1.min_cpu_zero_bits,
+            &r1.ponc_vm,
+        );
+        let mode_1b_shares = vec![
+            (
+                cpu_after_relay.clone(),
+                miner.public_key(),
+                pay_to_relay.public_key(),
+            ),
+            (
+                pay_to_relay_share.clone(),
+                pay_to_relay.public_key(),
+                pay_to_relay.public_key(),
+            ),
+        ];
+        // Even with NO `eligible_edge_relays` (`None`), Mode 1B verifies cleanly because
+        // `cpu_after_relay` cryptographically verifies and authorizes its `sh.reward` pay-to!
+        let verified_1b = verify_seal_shares(&rules, epoch, &seed, &[], &mode_1b_shares)
+            .expect("Mode 1B: parent-closed CpuVm referencing EdgeRelay parent must verify");
+        assert_eq!(
+            verified_1b.dag.edge_relay_commitments(),
+            vec![(pay_to_relay.address(), 1, rcpt_root_b)]
+        );
+        let mut dag_1b =
+            new_share_dag(&rules, epoch, seed).with_eligible_edge_relays([pay_to_relay.address()]);
+        dag_1b.submit_share(pay_to_relay_share).unwrap();
+        dag_1b.submit_share(cpu_after_relay).unwrap();
+        let mut share_meta_1b = BTreeMap::new();
+        share_meta_1b.insert(
+            miner.address(),
+            (miner.public_key(), pay_to_relay.public_key()),
+        );
+        share_meta_1b.insert(
+            pay_to_relay.address(),
+            (pay_to_relay.public_key(), pay_to_relay.public_key()),
+        );
+        let settled_work_1b = vec![(miner.address(), dag_1b.worker_weight(&miner.address()))];
+        let mut relay_bundles_1b = BTreeMap::new();
+        relay_bundles_1b.insert((pay_to_relay.address(), rcpt_root_b), rcpts_b);
+        let reserves_1b = SealReserves {
+            relay: Some(build_seal_relay_ref(
+                epoch,
+                &verified_1b.dag.edge_relay_commitments(),
+                250,
+            )),
+            ..SealReserves::default()
+        };
+        let view_1b = ValidatorView {
+            now_unix: 1_800_000_060,
+            last_seal_time_unix: 1_800_000_000,
+            seal_time_cap_epoch_ms: Some(60_000),
+            prev_cert_mtp_unix: Some(1_800_000_060),
+            settled_work: &settled_work_1b,
+            dag: &dag_1b,
+            share_meta: &share_meta_1b,
+            unsettled_fee_bits: 0,
+        };
+        let outcome_1b = judge_proposed_seal_step(&ProposedSealJudgeInput {
+            rules: &rules,
+            sealing_epoch: epoch,
+            epoch_seed: &seed,
+            prev_difficulty_q8: None,
+            last_seal_shares: &[],
+            max_silent_intervals: 0,
+            time_unix: 1_800_000_060,
+            settled_fees: Amount::ZERO,
+            sealed_shares: &mode_1b_shares,
+            ops: &[],
+            reserves: &reserves_1b,
+            first_proposal: true,
+            view: &view_1b,
+            certified_waves: &empty_waves,
+            runnable_certified_ops: None,
+            relay_bundles_by_root: &relay_bundles_1b,
+            locked_payment_accounts: &empty_locks,
+            locked_payment_stealth: &empty_locks,
+            zk_batch_proofs: &[],
+            expected_prev_state_root: None,
+            expected_tx_batch_root: None,
+            excluded_validators: None,
+            current_committee: None,
+            eligible_edge_relays: None,
+        });
+        assert_eq!(outcome_1b.verdict, Verdict::Valid);
+
+        // --- Negative test: Unauthenticated non-committee EdgeRelay paired with INVALID CpuVm ---
+        let rogue_relay_share = ComputeShare::mine_edge_relay_share(
+            epoch,
+            &seed,
+            rogue_relay.address(),
+            Vec::new(),
+            1,
+            Hash32([0x9a; 32]),
+            pow_bits,
+        )
+        .expect("rogue relay share");
+        let mut forged_cpu = ComputeShare::mine_cpu_share(
+            epoch,
+            &seed,
+            rogue_relay.address(),
+            Some(rogue_relay.address()),
+            vec![rogue_relay_share.id],
+            0,
+            r1.min_cpu_zero_bits,
+            &r1.ponc_vm,
+        );
+        // Corrupt the PoNC VM nonce so `forged_cpu` fails cryptographic verification while still
+        // referencing `rogue_relay_share.id` as its parent!
+        if let xcr_ponc::WorkProof::CpuVm { ref mut nonce, .. } = forged_cpu.work {
+            *nonce = nonce.wrapping_add(1);
+        }
+        let forged_shares = vec![
+            (miner_cpu_share, miner.public_key(), miner.public_key()),
+            (
+                rogue_relay_share,
+                rogue_relay.public_key(),
+                rogue_relay.public_key(),
+            ),
+            (
+                forged_cpu,
+                rogue_relay.public_key(),
+                rogue_relay.public_key(),
+            ),
+        ];
+        assert!(
+            verify_seal_shares_with_zk_proofs_pinned_and_eligible_relays(
+                &rules,
+                epoch,
+                &seed,
+                None,
+                None,
+                None,
+                &[],
+                &forged_shares,
+                0,
+                &[],
+                Some(&eligible_set),
+            )
+            .is_err(),
+            "TG-1 negative: invalid CpuVm share must NEVER grant EdgeRelay eligibility"
+        );
+        let rejected_forged = judge_proposed_seal_step(&ProposedSealJudgeInput {
+            rules: &rules,
+            sealing_epoch: epoch,
+            epoch_seed: &seed,
+            prev_difficulty_q8: None,
+            last_seal_shares: &[],
+            max_silent_intervals: 0,
+            time_unix: 1_800_000_060,
+            settled_fees: Amount::ZERO,
+            sealed_shares: &forged_shares,
+            ops: &[],
+            reserves: &reserves_1a,
+            first_proposal: true,
+            view: &view_1a,
+            certified_waves: &empty_waves,
+            runnable_certified_ops: None,
+            relay_bundles_by_root: &relay_bundles_1a,
+            locked_payment_accounts: &empty_locks,
+            locked_payment_stealth: &empty_locks,
+            zk_batch_proofs: &[],
+            expected_prev_state_root: None,
+            expected_tx_batch_root: None,
+            excluded_validators: None,
+            current_committee: Some(&committee),
+            eligible_edge_relays: None,
+        });
+        assert_eq!(rejected_forged.verdict, Verdict::Invalid);
+    }
+
+    /// `DA-P3-3` / `TG-3`: Live `apply_verified_seal_step` across `DAILY_ARCHIVAL_INTERVAL`
+    /// (`sealing_epoch = EpochId(1439)` -> `next_epoch = EpochId(1440)`) with more than
+    /// `MAX_RECENT_FAST_TX_IDS` finalized fast-path txs MUST match WAL replay bit-for-bit on BOTH
+    /// `state_merkle_root()` AND `digest_seal_snapshot_for_width`!
+    #[test]
+    fn da_p3_tg3_wal_replay_matches_live_digest_seal_snapshot_across_daily_archival() {
+        use crate::seal_apply_plan::DAILY_ARCHIVAL_INTERVAL;
+        use crate::snapshot_commitment::digest_seal_snapshot_for_width;
+        use xcr_primitives::{AccountState, DEFAULT_ACCOUNT_DAILY_LIMIT, DigestWidth};
+        use xcr_state::archival::MAX_RECENT_FAST_TX_IDS;
+        use xcr_wire_protocol::p2p::SyncItem;
+
+        let mut rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let mut engine = WalEngine::new_empty();
+        let mut sink = MemWalSink::new();
+
+        // Seed a funded sender account and `MAX_RECENT_FAST_TX_IDS + 20` WAL-logged fast-path
+        // finalized transactions across earlier epochs so daily archival prunes superseded tx IDs.
+        let sender = Keypair::from_seed(SignatureScheme::Ed25519, [0x9c; 32]);
+        let initial_bal = 1_000_000_000u128;
+        engine
+            .validate_and_append(
+                &mut sink,
+                WalRecord::UpsertAccount {
+                    address: sender.address(),
+                    public_key: sender.public_key(),
+                    state: AccountState::new(
+                        Amount::from_bits(initial_bal),
+                        DEFAULT_ACCOUNT_DAILY_LIMIT,
+                    ),
+                },
+                false,
+            )
+            .expect("seed sender account");
+
+        let total_fast = MAX_RECENT_FAST_TX_IDS + 20;
+        let mut fast_records = Vec::with_capacity(total_fast);
+        for i in 0..total_fast {
+            let mut b = [0u8; 32];
+            b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            b[8] = 0x55;
+            let mut stealth = [0u8; 32];
+            stealth[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            stealth[8] = 0x66;
+            let spent = (i as u128) + 1;
+            fast_records.push(WalRecord::RecordFastFinality {
+                tx_id: Hash32(b),
+                sender: sender.address(),
+                new_nonce: (i as u64) + 1,
+                new_balance: Amount::from_bits(initial_bal - spent),
+                new_daily_spent: Amount::from_bits(spent),
+                day_index: 1,
+                recipient_stealth: Address::from_bytes(stealth),
+                stealth_amount: Amount::from_bits(1),
+                fee_worker: Amount::ZERO,
+                fee_burned: Amount::ZERO,
+                nullifier: None,
+                epoch: EpochId((i as u64) / 2),
+            });
+        }
+        engine
+            .validate_and_append_batch(&mut sink, fast_records, false)
+            .expect("seed fast finality WAL records");
+        assert_eq!(engine.state().finalized_txs.len(), total_fast);
+
+        let sealing_epoch = EpochId(DAILY_ARCHIVAL_INTERVAL - 1);
+        let seed = derive_epoch_seed(
+            NetworkProfile::LocalDevnet,
+            sealing_epoch,
+            &Hash32([0x9d; 32]),
+        );
+        let miner = Keypair::from_seed(SignatureScheme::Ed25519, [0x9e; 32]);
+        let share = mine_single_cpu_share(&rules, sealing_epoch, &seed, &miner);
+        let sealed_shares = vec![(share, miner.public_key(), miner.public_key())];
+        let verified =
+            verify_seal_shares(&rules, sealing_epoch, &seed, &[], &sealed_shares).unwrap();
+        let reserves = SealReserves::default();
+
+        let out = apply_verified_seal_step(
+            &mut engine,
+            &mut sink,
+            &mut rules,
+            &VerifiedSealApplyInput {
+                sealing_epoch,
+                epoch_seed: &seed,
+                seal_time_unix: 1_900_000_000,
+                settled_fees: Amount::from_bits(100),
+                sealed_shares: &sealed_shares,
+                verified: &verified,
+                reserves: &reserves,
+                endurance_before: SecurityEndurancePool::default(),
+                current_committee: None,
+                relay_context: None,
+                proof: &SealProof::Genesis(Vec::new()),
+                clock_before: ConsensusClock::new(0),
+                epoch_interval_ms: 60_000,
+                seal_pool_anchor: None,
+                extra_wal_records: &[],
+                lane_counts: ConsensusLaneCounts::zero(),
+                excluded_validators: None,
+            },
+        )
+        .expect("daily archival seal step must commit");
+
+        let replayed = WalEngine::from_replayed_wal_bytes(&sink.bytes, None)
+            .expect("WAL replay across daily archival must succeed");
+
+        assert_eq!(
+            replayed.engine.state().state_merkle_root(),
+            engine.state().state_merkle_root(),
+            "TG-3: replayed state_merkle_root must match live state_merkle_root"
+        );
+        assert_eq!(out.new_state_root, engine.state().state_merkle_root());
+
+        let body = SyncItem::FinalizedTx(Hash32([0xaa; 32]));
+        let live_digest = digest_seal_snapshot_for_width(
+            DigestWidth::Bits256,
+            EpochId(DAILY_ARCHIVAL_INTERVAL),
+            out.outcome.next_epoch_seed,
+            &out.outcome.endurance_after,
+            0,
+            1_900_000_000,
+            engine.state(),
+            &body,
+            &[],
+        );
+        let replayed_digest = digest_seal_snapshot_for_width(
+            DigestWidth::Bits256,
+            EpochId(DAILY_ARCHIVAL_INTERVAL),
+            out.outcome.next_epoch_seed,
+            &out.outcome.endurance_after,
+            0,
+            1_900_000_000,
+            replayed.engine.state(),
+            &body,
+            &[],
+        );
+        assert_eq!(
+            replayed.engine.state().finalized_txs.len(),
+            engine.state().finalized_txs.len(),
+            "DA-P3-3 / TG-3: replayed finalized_txs must match live pruned count"
+        );
+        assert_eq!(
+            replayed_digest, live_digest,
+            "DA-P3-3 / TG-3: replayed digest_seal_snapshot_for_width must match live bit-for-bit"
+        );
+    }
+
+    /// `TG-4`: Year-3027 `EpochId(525_600_000)` & `EpochId(u64::MAX / 2)` full seal pipeline
+    /// (`verify_seal_shares -> seal_outcome -> build_seal_wal_records -> commit_into`) plus
+    /// extreme difficulty `q8` (`0`, `108 * 256`, `u32::MAX`) overflow/panic immunity.
+    #[test]
+    fn da_p3_tg4_millennium_and_half_max_epoch_pipeline_and_extreme_difficulty_q8() {
+        use crate::epoch::{
+            derive_decayed_difficulty_bounded_q8, derive_epoch_difficulty_bounded_q8,
+        };
+        use crate::seal::seal_outcome_with_relay_context;
+        use crate::seal_apply_plan::build_seal_wal_records;
+        use xcr_ponc::{
+            DIFFICULTY_Q8_ONE_BIT, TAIL_EPOCH_EMISSION_BITS,
+            canonical_cpu_share_weight_at_q8_with_baseline, effective_edge_relay_pow_bits,
+            effective_zk_min_zero_bits,
+        };
+
+        // 1. Full seal pipeline at Year-3027 (`525_600_000`) and `u64::MAX / 2`:
+        for target_epoch in [EpochId(525_600_000), EpochId(u64::MAX / 2)] {
+            let mut rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+            let seed = derive_epoch_seed(
+                NetworkProfile::LocalDevnet,
+                target_epoch,
+                &Hash32([0x77; 32]),
+            );
+            let miner = Keypair::from_seed(SignatureScheme::Ed25519, [0x78; 32]);
+            let share = mine_single_cpu_share(&rules, target_epoch, &seed, &miner);
+            let sealed_shares = vec![(share, miner.public_key(), miner.public_key())];
+
+            let verified = verify_seal_shares(&rules, target_epoch, &seed, &[], &sealed_shares)
+                .expect("millennium / half-max epoch shares verify");
+
+            let mut engine = WalEngine::new_empty();
+            let mut sink = MemWalSink::new();
+            let supply = supply_before_seal(&engine);
+            let outcome = seal_outcome_with_relay_context(
+                &rules,
+                target_epoch,
+                &seed,
+                Amount::from_bits(500),
+                supply,
+                &verified,
+                SecurityEndurancePool::default(),
+                None,
+                None,
+                None,
+            );
+            assert_eq!(
+                outcome.settlement.minted_emission.bits(),
+                TAIL_EPOCH_EMISSION_BITS,
+                "epoch {} must mint exact tail emission without overflow",
+                target_epoch.0
+            );
+            assert!(!outcome.settlement.payouts.is_empty());
+
+            let mut dry_rules = rules.clone();
+            let wal_recs = build_seal_wal_records(
+                &mut dry_rules,
+                &engine,
+                target_epoch,
+                Amount::from_bits(500),
+                &sealed_shares,
+                &verified,
+                &outcome,
+            )
+            .expect("build_seal_wal_records must succeed at extreme epoch");
+            assert!(!wal_recs.is_empty());
+
+            let reserves = SealReserves::default();
+            let apply_input = VerifiedSealApplyInput {
+                sealing_epoch: target_epoch,
+                epoch_seed: &seed,
+                seal_time_unix: 33_356_000_000,
+                settled_fees: Amount::from_bits(500),
+                sealed_shares: &sealed_shares,
+                verified: &verified,
+                reserves: &reserves,
+                endurance_before: SecurityEndurancePool::default(),
+                current_committee: None,
+                relay_context: None,
+                proof: &SealProof::Genesis(Vec::new()),
+                clock_before: ConsensusClock::new(0),
+                epoch_interval_ms: 60_000,
+                seal_pool_anchor: None,
+                extra_wal_records: &[],
+                lane_counts: ConsensusLaneCounts::zero(),
+                excluded_validators: None,
+            };
+            let out = EpochSealCommitPlan::from_apply_input(&apply_input)
+                .commit_into(&mut engine, &mut sink, &mut rules)
+                .expect("commit_into must succeed at extreme epoch");
+            assert_eq!(out.new_state_root, engine.state().state_merkle_root());
+            assert_eq!(engine.state().latest_epoch, target_epoch);
+            assert_eq!(out.new_clock.last_epoch, target_epoch);
+        }
+
+        // 2. Extreme difficulty `q8` (`0`, `108 * 256`, `u32::MAX`) across difficulty & weight math:
+        let mainnet = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let r_main = mainnet.rules_at(EpochId(525_600_000));
+        for extreme_q8 in [0u32, 108 * DIFFICULTY_Q8_ONE_BIT, u32::MAX] {
+            let bounded = derive_epoch_difficulty_bounded_q8(r_main, Some(extreme_q8), &[]);
+            let decayed =
+                derive_decayed_difficulty_bounded_q8(r_main, Some(extreme_q8), &[], 1_000);
+            assert!(decayed <= bounded);
+            let zk_bits = effective_zk_min_zero_bits(extreme_q8);
+            let relay_bits = effective_edge_relay_pow_bits(extreme_q8);
+            assert!(zk_bits <= xcr_ponc::MAX_ZK_ZERO_BITS);
+            assert!(relay_bits <= xcr_ponc::EDGE_RELAY_POW_MAX_ZERO_BITS);
+            // Weight evaluation must never panic or overflow at extreme q8.
+            let _w_zero = canonical_cpu_share_weight_at_q8_with_baseline(
+                &Hash32::ZERO,
+                extreme_q8,
+                extreme_q8,
+            );
+            let _w_ff = canonical_cpu_share_weight_at_q8_with_baseline(
+                &Hash32([0xff; 32]),
+                extreme_q8,
+                extreme_q8,
+            );
+        }
     }
 }

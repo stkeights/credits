@@ -70,6 +70,11 @@ impl LedgerState {
         self.accounts_total_bits = self
             .accounts_total_bits
             .saturating_sub(old.state.balance.bits());
+        if !self.finalized_legacy_owners.is_empty()
+            && self.finalized_legacy_owners.contains(address)
+        {
+            self.refresh_finalized_legacy_indices(*address);
+        }
         if update_acc {
             self.state_tree
                 .remove(&account_leaf_hash(address, &old.public_key, &old.state));
@@ -113,6 +118,11 @@ impl LedgerState {
                 .map(|o| (o.state.balance, o.state.last_touched_epoch)),
             Some((new_bal, new_touched)),
         );
+        if !self.finalized_legacy_owners.is_empty()
+            && self.finalized_legacy_owners.contains(&address)
+        {
+            self.refresh_finalized_legacy_indices(address);
+        }
         if let Some(ref old) = old {
             self.accounts_total_bits = self
                 .accounts_total_bits
@@ -233,6 +243,11 @@ impl LedgerState {
                 Some((old_bal, old_touched)),
                 Some((new_account_balance, new_touched)),
             );
+            if !self.finalized_legacy_owners.is_empty()
+                && self.finalized_legacy_owners.contains(&claimant_account)
+            {
+                self.refresh_finalized_legacy_indices(claimant_account);
+            }
         }
         if enforce_burn && !self.apply_burn(active_epoch, fee_burned) {
             unreachable!("burn preconditions were verified before mutation");

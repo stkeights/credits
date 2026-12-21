@@ -55,7 +55,7 @@ use xcr_crypto::{Keypair, PublicKey, chain_domain_hash, sha256};
 use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, ShardId};
 
 use crate::fee_sponsorship::PaymasterVoucher;
-use crate::wire::{Hash, Pubkey, Sig};
+use crate::wire::{Hash, MultisigSig, Pubkey};
 
 /// Current canonical [`ConsensusTx`] envelope version.
 pub const CONSENSUS_TX_VERSION_V1: u16 = 1;
@@ -66,10 +66,11 @@ pub const MAX_ACCESS_LIST_KEYS: usize = 64;
 /// Maximum payload length in bytes inside a [`ConsensusTx`].
 pub const MAX_CONSENSUS_PAYLOAD_BYTES: usize = 262_144;
 
-/// Maximum trailing extension bytes inside a [`ConsensusTx`], sized to carry a full post-lattice
-/// agile outer sender signature (including `SLH-DSA-256s` up to [`crate::wire::MAX_ACCOUNT_SIG_BYTES`])
-/// alongside auxiliary extensions (`C-21`).
-pub const MAX_CONSENSUS_EXTENSIONS_BYTES: usize = 65_536;
+/// Maximum trailing extension bytes inside a [`ConsensusTx`], sized to carry a full suite-agile
+/// `HybridMultisig` outer sender signature (up to [`crate::wire::MAX_MULTISIG_AGILE_SIG_BYTES`])
+/// alongside auxiliary user extensions (`C-21`).
+pub const MAX_CONSENSUS_EXTENSIONS_BYTES: usize =
+    crate::wire::MAX_MULTISIG_AGILE_SIG_BYTES + 16_384;
 
 /// Maximum ciphertext length in bytes inside an [`EncryptedEnvelope`].
 pub const MAX_ENCRYPTED_CIPHERTEXT_BYTES: usize = 262_144;
@@ -245,10 +246,10 @@ impl ConsensusTxOuterAuth {
         if self.signature_bytes.is_empty() {
             return Err(WireError::LengthUnderflow { len: 0, min: 1 });
         }
-        if self.signature_bytes.len() > crate::wire::MAX_ACCOUNT_SIG_BYTES {
+        if self.signature_bytes.len() > crate::wire::MAX_MULTISIG_AGILE_SIG_BYTES {
             return Err(WireError::LengthOverflow {
                 len: self.signature_bytes.len(),
-                max: crate::wire::MAX_ACCOUNT_SIG_BYTES,
+                max: crate::wire::MAX_MULTISIG_AGILE_SIG_BYTES,
             });
         }
         if user_extensions.len() > MAX_CONSENSUS_EXTENSIONS_BYTES {
@@ -263,7 +264,7 @@ impl ConsensusTxOuterAuth {
         out.extend_from_slice(&CONSENSUS_TX_OUTER_AUTH_MAGIC);
         U8.try_put(&CONSENSUS_TX_OUTER_AUTH_VERSION_V1, &mut out)?;
         Pubkey.try_put(&self.signer_pubkey, &mut out)?;
-        Sig.try_put(&self.signature_bytes, &mut out)?;
+        MultisigSig.try_put(&self.signature_bytes, &mut out)?;
         let ext_len =
             u32::try_from(user_extensions.len()).map_err(|_| WireError::LengthOverflow {
                 len: user_extensions.len(),
@@ -314,12 +315,13 @@ impl ConsensusTxOuterAuth {
                     len: extensions.len(),
                     min: cur.saturating_add(1),
                 })?;
-        let signature_bytes = Sig
-            .take(extensions, &mut cur)
-            .ok_or(WireError::LengthUnderflow {
-                len: extensions.len(),
-                min: cur.saturating_add(1),
-            })?;
+        let signature_bytes =
+            MultisigSig
+                .take(extensions, &mut cur)
+                .ok_or(WireError::LengthUnderflow {
+                    len: extensions.len(),
+                    min: cur.saturating_add(1),
+                })?;
         if signature_bytes.is_empty() {
             return Err(WireError::LengthUnderflow { len: 0, min: 1 });
         }

@@ -1710,11 +1710,16 @@ impl LedgerState {
         self.max_order_seq = max_order_seq;
         self.rebuild_open_order_index();
         self.rebuild_dormancy_index();
+        self.rebuild_vaults_pending_index();
         self.rebuild_finalized_legacies_index();
         self.rebuild_handles_by_owner_index();
         self.rebuild_active_pubkey_index();
         self.rebuild_contract_secondary_indices();
         self.rebuild_inheritance_due_indices();
+        self.rebuild_free_transfers_by_day_index();
+        self.rebuild_deeds_by_owner_index();
+        self.rebuild_cancellable_sends_index();
+        self.rebuild_milestone_pledges_due_index();
     }
 }
 

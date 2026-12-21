@@ -39,6 +39,7 @@
 //! [`NodeRpcResponse`] and one line here with a new tag.
 
 use alloc::vec::Vec;
+use core::borrow::Borrow;
 use xcr_crypto::{MAX_STEALTH_OUT_CIPHERTEXT_BYTES, STEALTH_META_ADDRESS_BYTES};
 
 use super::NodeRpcResponse;
@@ -310,7 +311,7 @@ wire_table! {
         covered_from_epoch: U64,
         covered_to_epoch: U64,
         digest_bytes: OmrDigestBytes,
-    } if found == !digest_bytes.is_empty(),
+    } if omr_digest_rule(found, digest_bytes.is_empty()),
     156 => RecursiveCheckpoint {
         found: Flag,
         proof_suite_id: U8,
@@ -349,8 +350,7 @@ wire_table! {
         received_chunks: RangeU16(0, MAX_OMR_HINT_CHUNKS),
         total_chunks: RangeU16(0, MAX_OMR_HINT_CHUNKS),
         message: Str(256),
-    } if received_chunks <= total_chunks
-        && (!complete || (accepted && total_chunks > 0 && received_chunks == total_chunks)),
+    } if omr_hint_chunk_ack_rule(accepted, complete, received_chunks, total_chunks),
     160 => OmrDigestChunk {
         epoch: Epoch,
         hint_id: Hash,
@@ -359,15 +359,53 @@ wire_table! {
         total_chunks: RangeU16(0, MAX_OMR_DIGEST_CHUNKS),
         payload_bytes: RangeU32(0, xcr_crypto::omr::MAX_PAYLOAD_BYTES as u32),
         chunk_data: Bytes(OMR_WIRE_CHUNK_BYTES),
-    } if (total_chunks == 0
+    } if omr_digest_chunk_rule(
+        total_bytes,
+        chunk_index,
+        total_chunks,
+        payload_bytes,
+        chunk_data.is_empty(),
+    ),
+}
+
+#[inline]
+fn omr_digest_rule(found: impl Borrow<bool>, digest_is_empty: bool) -> bool {
+    *found.borrow() == !digest_is_empty
+}
+
+#[inline]
+fn omr_hint_chunk_ack_rule(
+    accepted: impl Borrow<bool>,
+    complete: impl Borrow<bool>,
+    received_chunks: impl Borrow<u16>,
+    total_chunks: impl Borrow<u16>,
+) -> bool {
+    let accepted = *accepted.borrow();
+    let complete = *complete.borrow();
+    let received_chunks = *received_chunks.borrow();
+    let total_chunks = *total_chunks.borrow();
+    received_chunks <= total_chunks
+        && (!complete || (accepted && total_chunks > 0 && received_chunks == total_chunks))
+}
+
+#[inline]
+fn omr_digest_chunk_rule(
+    total_bytes: impl Borrow<u32>,
+    chunk_index: impl Borrow<u16>,
+    total_chunks: impl Borrow<u16>,
+    payload_bytes: impl Borrow<u32>,
+    chunk_is_empty: bool,
+) -> bool {
+    let total_bytes = *total_bytes.borrow();
+    let chunk_index = *chunk_index.borrow();
+    let total_chunks = *total_chunks.borrow();
+    let payload_bytes = *payload_bytes.borrow();
+    (total_chunks == 0
         && chunk_index == 0
         && total_bytes == 0
         && payload_bytes == 0
-        && chunk_data.is_empty())
-        || (total_chunks > 0
-            && chunk_index < total_chunks
-            && total_bytes > 0
-            && !chunk_data.is_empty()),
+        && chunk_is_empty)
+        || (total_chunks > 0 && chunk_index < total_chunks && total_bytes > 0 && !chunk_is_empty)
 }
 
 impl NodeRpcResponse {

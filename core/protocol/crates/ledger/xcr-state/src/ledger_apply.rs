@@ -57,6 +57,7 @@ mod orders;
 mod paychan;
 mod polls;
 mod pq_pool;
+pub use free_transfers::MAX_FREE_TRANSFERS_PRUNE_PER_SEAL;
 pub use pq_pool::{
     CLEAN_LEAF_DOMAIN, HOLDER_SIGNAL_GAP_LEAF_DOMAIN, HOLDER_SIGNAL_GAP_SENTINEL_STEP,
     HOLDER_SIGNAL_GAP_TREE_DEPTH, MAX_HOT_POOL_NOTE_CIPHERTEXTS, MAX_PQ_POOL_ERA,
@@ -1230,6 +1231,11 @@ impl LedgerState {
                     Some((old_bal, old_touched)),
                     Some((new_bal, new_touched)),
                 );
+                if !self.finalized_legacy_owners.is_empty()
+                    && self.finalized_legacy_owners.contains(&addr)
+                {
+                    self.refresh_finalized_legacy_indices(addr);
+                }
             }
         }
         if enforce_burn && !self.apply_burn(active_epoch, fee_burned) {

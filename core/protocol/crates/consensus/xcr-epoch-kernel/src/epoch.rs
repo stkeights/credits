@@ -210,11 +210,13 @@ pub fn take_peer_share(
     }
     let beneficiary = share.reward.unwrap_or(share.author);
     share_meta.insert(share.author, (author_pk, reward_pk));
-    // C-3: Prune evicted authors sharing `beneficiary` whose weight dropped to 0 so `share_meta`
-    // stays consistent with `share_dag` after cross-author beneficiary eviction.
+    // C-3 / DA-P3-5: Prune evicted authors sharing `beneficiary` whose weight dropped to 0 so
+    // `share_meta` stays consistent with `share_dag` after cross-author beneficiary eviction,
+    // while retaining any author that still holds an active `EdgeRelay` commitment share.
     share_meta.retain(|addr, (_, rew_pk)| {
         *addr == share.author
             || share_dag.worker_weight(addr) > 0
+            || share_dag.has_active_edge_relay(addr)
             || rew_pk.to_address() != beneficiary
     });
     true
@@ -1097,5 +1099,75 @@ mod tests {
                 "bounded silence decay stalled at intervals={intervals}"
             );
         }
+    }
+
+    /// `DA-P3-5`: A `CpuVm` share naming an active `EdgeRelay` author as its `reward` beneficiary
+    /// MUST NEVER evict that relay author from `share_meta` inside `take_peer_share`.
+    #[test]
+    fn da_p3_5_take_peer_share_retains_active_edge_relay_author_when_named_as_cpu_reward_beneficiary()
+     {
+        let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(1), |r| {
+                r.edge_relay_rewards = true;
+                r.reward_bound_shares = true;
+            })
+            .expect("test schedule");
+        let epoch = EpochId(1);
+        let seed = derive_epoch_seed(NetworkProfile::LocalDevnet, epoch, &Hash32([0x44; 32]));
+        let r1 = rules.rules_at(epoch);
+
+        let relay_wallet = Keypair::from_seed(SignatureScheme::Ed25519, [0x51; 32]);
+        let miner_node = Keypair::from_seed(SignatureScheme::Ed25519, [0x52; 32]);
+        let relay_addr = relay_wallet.address();
+        assert_ne!(relay_addr, miner_node.address());
+
+        let mut share_dag = new_share_dag(&rules, epoch, seed);
+        share_dag.add_eligible_edge_relay(relay_addr);
+        let pow_bits = share_dag.effective_edge_relay_pow_bits();
+        let relay_share = ComputeShare::mine_edge_relay_share(
+            epoch,
+            &seed,
+            relay_addr,
+            Vec::new(),
+            3,
+            Hash32([0x77; 32]),
+            pow_bits,
+        )
+        .expect("authenticated relay share");
+        share_dag.submit_share(relay_share).unwrap();
+        assert!(share_dag.has_active_edge_relay(&relay_addr));
+        assert_eq!(share_dag.worker_weight(&relay_addr), 0);
+
+        let mut share_meta = BTreeMap::new();
+        share_meta.insert(
+            relay_addr,
+            (relay_wallet.public_key(), relay_wallet.public_key()),
+        );
+
+        // Miner submits a CpuVm share whose reward beneficiary IS `relay_addr`.
+        let cpu_share = ComputeShare::mine_cpu_share(
+            epoch,
+            &seed,
+            miner_node.address(),
+            Some(relay_addr),
+            Vec::new(),
+            0,
+            r1.min_cpu_zero_bits,
+            &r1.ponc_vm,
+        );
+        assert!(take_peer_share(
+            &rules,
+            epoch,
+            &mut share_dag,
+            &mut share_meta,
+            &cpu_share,
+            miner_node.public_key(),
+            relay_wallet.public_key(),
+        ));
+        assert!(
+            share_meta.contains_key(&relay_addr),
+            "DA-P3-5: active EdgeRelay author must remain in share_meta when a CpuVm share names it as reward beneficiary"
+        );
+        assert!(share_meta.contains_key(&miner_node.address()));
     }
 }

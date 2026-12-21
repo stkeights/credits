@@ -64,6 +64,18 @@ pub const FLAG_DATAGRAM_1RTT: u8 = 0x01;
 /// Fixed 21-byte `XQ02` header length: 4 magic + 1 packet type + 8 conn_id + 8 pkt_num.
 pub const XQ02_HEADER_LEN: usize = 21;
 
+/// Fixed wire framing overhead of an `XQ02` packet wrapping one `XCR1` [`WireFrame`]:
+/// `XQ02_HEADER_LEN` (`21`) + [`crate::frame::WIRE_FRAME_OVERHEAD_BYTES`] (`18`) = `39` bytes.
+pub const XQ02_WIRE_FRAME_OVERHEAD_BYTES: usize =
+    XQ02_HEADER_LEN + crate::frame::WIRE_FRAME_OVERHEAD_BYTES;
+
+/// Largest encoded `XQ02` packet accepted by [`fragment_packet`] and
+/// [`fragment_packet_authenticated`]: a full [`MAX_FRAGMENTED_PACKET_BYTES`] (`4 MiB`)
+/// [`WireFrame`] payload plus its [`XQ02_WIRE_FRAME_OVERHEAD_BYTES`] (`39`-byte) framing
+/// (`4,194,343` bytes).
+pub const MAX_FRAGMENTED_XQ02_PACKET_BYTES: usize =
+    MAX_FRAGMENTED_PACKET_BYTES + XQ02_WIRE_FRAME_OVERHEAD_BYTES;
+
 /// Writes the 21-byte `XQ02` 1-RTT header into `out`.
 #[inline]
 pub fn write_quic_header(out: &mut Vec<u8>, connection_id: u64, packet_number: u64) {
@@ -156,8 +168,12 @@ pub const FRAG_HEADER_LEN: usize = 4 + 8 + 8 + 8 + 2 + 2;
 /// Payload bytes carried by every non-final fragment datagram.
 pub const FRAG_CHUNK_BYTES: usize = MAX_DATAGRAM_BYTES - FRAG_HEADER_LEN;
 
-/// Maximum fragments permitted for one [`MAX_FRAGMENTED_PACKET_BYTES`] packet.
-pub const MAX_FRAGMENTS: usize = MAX_FRAGMENTED_PACKET_BYTES.div_ceil(FRAG_CHUNK_BYTES);
+/// Maximum fragments permitted for one [`MAX_FRAGMENTED_XQ02_PACKET_BYTES`] packet
+/// (`4,194,343 / 1,168` = `3,592`, covering a full `4 MiB` `WireFrame` payload plus its
+/// 39-byte `XQ02` + `XCR1` framing).
+pub const MAX_FRAGMENTS: usize = MAX_FRAGMENTED_XQ02_PACKET_BYTES.div_ceil(FRAG_CHUNK_BYTES);
+
+const _: () = assert!(MAX_FRAGMENTS * FRAG_CHUNK_BYTES >= MAX_FRAGMENTED_XQ02_PACKET_BYTES);
 
 /// Incomplete reassemblies kept per sending address, and in segregated known-peer (`192`) vs
 /// unknown-sender (`64`) pools.
@@ -485,7 +501,7 @@ pub fn encode_xqf3_fragment(
     Some(d)
 }
 
-/// Error returned when a packet exceeds [`MAX_FRAGMENTED_PACKET_BYTES`].
+/// Error returned when a packet exceeds [`MAX_FRAGMENTED_XQ02_PACKET_BYTES`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PacketTooLarge {
     pub len: usize,
@@ -512,10 +528,10 @@ pub fn fragment_packet_authenticated(
     if packet.len() <= MAX_DATAGRAM_BYTES {
         return Ok(vec![packet.to_vec()]);
     }
-    if packet.len() > MAX_FRAGMENTED_PACKET_BYTES {
+    if packet.len() > MAX_FRAGMENTED_XQ02_PACKET_BYTES {
         return Err(PacketTooLarge {
             len: packet.len(),
-            max: MAX_FRAGMENTED_PACKET_BYTES,
+            max: MAX_FRAGMENTED_XQ02_PACKET_BYTES,
         });
     }
     let count = packet.len().div_ceil(FRAG_CHUNK_BYTES) as u16;
@@ -547,10 +563,10 @@ pub fn fragment_packet(
     if packet.len() <= MAX_DATAGRAM_BYTES {
         return Ok(vec![packet.to_vec()]);
     }
-    if packet.len() > MAX_FRAGMENTED_PACKET_BYTES {
+    if packet.len() > MAX_FRAGMENTED_XQ02_PACKET_BYTES {
         return Err(PacketTooLarge {
             len: packet.len(),
-            max: MAX_FRAGMENTED_PACKET_BYTES,
+            max: MAX_FRAGMENTED_XQ02_PACKET_BYTES,
         });
     }
     let count = packet.len().div_ceil(FRAG_CHUNK_BYTES) as u16;
@@ -956,8 +972,92 @@ mod tests {
         assert!(encode_xqf3_fragment(&init_tx, 1, 2, 2, &[1, 2, 3]).is_none());
 
         // Oversized packet rejected
-        let err = fragment_packet(1, cookies, &vec![0u8; MAX_FRAGMENTED_PACKET_BYTES + 1]);
-        assert!(err.is_err());
+        let err = fragment_packet(1, cookies, &vec![0u8; MAX_FRAGMENTED_XQ02_PACKET_BYTES + 1]);
+        assert_eq!(
+            err,
+            Err(PacketTooLarge {
+                len: MAX_FRAGMENTED_XQ02_PACKET_BYTES + 1,
+                max: MAX_FRAGMENTED_XQ02_PACKET_BYTES,
+            })
+        );
+    }
+
+    #[test]
+    fn max_payload_wire_frame_xq02_fragment_reassemble_roundtrip() {
+        let mut payload = vec![0u8; MAX_FRAGMENTED_PACKET_BYTES];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 31 + 7) & 0xff) as u8;
+        }
+        let frame = WireFrame {
+            channel: ChannelTag::P2pEncryptedMesh,
+            payload,
+        };
+        let pkt = Xq02Header {
+            connection_id: 0x1122_3344_5566_7788,
+            packet_number: 99,
+            frame,
+        };
+        let encoded = pkt.try_encode().expect("max 4 MiB WireFrame + Xq02Header");
+        assert_eq!(encoded.len(), MAX_FRAGMENTED_XQ02_PACKET_BYTES);
+        assert_eq!(encoded.len(), MAX_FRAGMENTED_PACKET_BYTES + 39);
+
+        // XQF2 fragmentation -> parse_fragment -> reassemble -> Xq02Header::decode
+        let cookies = FragmentCookies {
+            echo: [0xaa; 8],
+            ret: [0xbb; 8],
+        };
+        let frags_v2 = fragment_packet(500, cookies, &encoded)
+            .expect("4 MiB + 39B Xq02Header must fragment under XQF2");
+        assert_eq!(frags_v2.len(), MAX_FRAGMENTS);
+        let mut rebuilt_v2 = Vec::with_capacity(encoded.len());
+        for (i, d) in frags_v2.iter().enumerate() {
+            assert!(d.len() <= MAX_DATAGRAM_BYTES);
+            let parsed = parse_fragment(d).expect("valid XQF2 fragment");
+            assert!(!parsed.is_authenticated);
+            assert_eq!(parsed.index as usize, i);
+            assert_eq!(parsed.count as usize, frags_v2.len());
+            rebuilt_v2.extend_from_slice(parsed.chunk);
+        }
+        assert_eq!(rebuilt_v2, encoded);
+        assert_eq!(Xq02Header::decode(&rebuilt_v2), Some(pkt.clone()));
+
+        // XQF3 authenticated fragmentation -> verify MAC + parse_fragment -> reassemble -> Xq02Header::decode
+        let (tx_key, rx_key) = derive_xqf3_directional_keys(&[0x77; 32], true);
+        let (_, resp_rx) = derive_xqf3_directional_keys(&[0x77; 32], false);
+        assert_eq!(tx_key, resp_rx);
+        let _ = rx_key;
+        let frags_v3 = fragment_packet_authenticated(501, &tx_key, &encoded)
+            .expect("4 MiB + 39B Xq02Header must fragment under XQF3");
+        assert_eq!(frags_v3.len(), MAX_FRAGMENTS);
+        let mut rebuilt_v3 = Vec::with_capacity(encoded.len());
+        for (i, d) in frags_v3.iter().enumerate() {
+            assert!(d.len() <= MAX_DATAGRAM_BYTES);
+            assert!(verify_authenticated_fragment(d, &resp_rx));
+            let parsed = parse_fragment(d).expect("valid XQF3 fragment");
+            assert!(parsed.is_authenticated);
+            assert_eq!(parsed.index as usize, i);
+            rebuilt_v3.extend_from_slice(parsed.chunk);
+        }
+        assert_eq!(rebuilt_v3, encoded);
+        assert_eq!(Xq02Header::decode(&rebuilt_v3), Some(pkt));
+
+        // 1 byte over `MAX_FRAGMENTED_PACKET_BYTES + 39` is strictly rejected by both paths.
+        let mut over = encoded;
+        over.push(0);
+        assert_eq!(
+            fragment_packet(502, cookies, &over),
+            Err(PacketTooLarge {
+                len: MAX_FRAGMENTED_XQ02_PACKET_BYTES + 1,
+                max: MAX_FRAGMENTED_XQ02_PACKET_BYTES,
+            })
+        );
+        assert_eq!(
+            fragment_packet_authenticated(503, &tx_key, &over),
+            Err(PacketTooLarge {
+                len: MAX_FRAGMENTED_XQ02_PACKET_BYTES + 1,
+                max: MAX_FRAGMENTED_XQ02_PACKET_BYTES,
+            })
+        );
     }
 
     #[test]

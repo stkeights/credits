@@ -1698,4 +1698,83 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn p256_deterministic_negative_and_edge_cases() {
+        let sk = from_hex_32("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721");
+        let pk = p256_public_key_from_secret(&sk).unwrap();
+        let (_k, high_s_sig) = p256_sign_deterministic(&sk, b"sample");
+        let low_s_sig = normalize_low_s(&high_s_sig).unwrap();
+
+        // 1. Identity point & off-curve points rejected everywhere:
+        assert!(P256Point::IDENTITY.to_sec1_uncompressed().is_none());
+        assert!(P256Point::IDENTITY.to_sec1_compressed().is_none());
+        assert!(!validate_public_key(&[0x00]));
+        let mut zero_uncompressed = [0u8; 65];
+        zero_uncompressed[0] = 0x04;
+        assert!(!validate_public_key(&zero_uncompressed));
+        assert!(!verify_low_s(&zero_uncompressed, b"sample", &low_s_sig));
+        assert!(!verify_raw(&[0x00], b"sample", &low_s_sig));
+
+        let mut off_curve = pk;
+        off_curve[32] ^= 0x01;
+        assert!(!validate_public_key(&off_curve));
+        assert!(!verify_low_s(&off_curve, b"sample", &low_s_sig));
+
+        // Invalid secret scalars (0, n, n+1, all-0xff) rejected by key derivation:
+        assert!(p256_public_key_from_secret(&[0u8; 32]).is_none());
+        assert!(p256_public_key_from_secret(&limbs_to_be_bytes(N_MOD)).is_none());
+        assert!(p256_public_key_from_secret(&[0xffu8; 32]).is_none());
+
+        // 2. High-S rejected by `verify_low_s` and `verify_prehash_low_s`, accepted by `verify_raw`:
+        assert!(verify_raw(&pk, b"sample", &high_s_sig));
+        assert!(!verify_low_s(&pk, b"sample", &high_s_sig));
+        let digest = sha256(b"sample");
+        assert!(verify_prehash_raw(&pk, &digest, &high_s_sig));
+        assert!(!verify_prehash_low_s(&pk, &digest, &high_s_sig));
+        assert!(verify_prehash_low_s(&pk, &digest, &low_s_sig));
+
+        // 3. Out-of-range (r, s): r=0, s=0, r=n, s=n rejected by verify_raw & verify_low_s:
+        let n_bytes = limbs_to_be_bytes(N_MOD);
+        let mut bad_sigs = Vec::new();
+        for (slot, val) in [(0, [0u8; 32]), (32, [0u8; 32]), (0, n_bytes), (32, n_bytes)] {
+            let mut s = low_s_sig;
+            s[slot..slot + 32].copy_from_slice(&val);
+            bad_sigs.push(s);
+        }
+        for bad in &bad_sigs {
+            assert!(!verify_raw(&pk, b"sample", bad));
+            assert!(!verify_low_s(&pk, b"sample", bad));
+        }
+
+        // 4. Exhaustive non-DER rejections:
+        let bad_ders: &[&[u8]] = &[
+            &[],
+            // Long-form SEQUENCE length (0x81 0x06):
+            &[0x30, 0x81, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01],
+            // Indefinite length (0x80):
+            &[0x30, 0x80, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01, 0x00, 0x00],
+            // Long-form INTEGER length (0x81 0x01):
+            &[0x30, 0x07, 0x02, 0x81, 0x01, 0x01, 0x02, 0x01, 0x01],
+            // Zero-length INTEGER:
+            &[0x30, 0x05, 0x02, 0x00, 0x02, 0x01, 0x01],
+            // Single zero byte integer (0x02 0x01 0x00) rejected by parse_der_uint_32:
+            &[0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x01],
+            // Wrong inner INTEGER tag (0x03 instead of 0x02):
+            &[0x30, 0x06, 0x03, 0x01, 0x01, 0x02, 0x01, 0x01],
+            // 33-byte positive integer (0x00 + 33 bytes -> trimmed 33 > 32):
+            &[
+                0x30, 0x28, 0x02, 0x22, 0x00, 0x80, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0x02, 0x01, 0x01,
+            ],
+            // Truncated sequence:
+            &[0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01],
+        ];
+        for der in bad_ders {
+            assert!(
+                der_to_raw_rs(der).is_none(),
+                "non-DER input {der:02x?} must be rejected"
+            );
+        }
+    }
 }

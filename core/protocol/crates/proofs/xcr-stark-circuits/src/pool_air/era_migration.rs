@@ -2086,4 +2086,257 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn da_p2_tg3_full_statement_mutation_matrix_wire_corruption_and_cheating_traces() {
+        fn air_has_violation(air: &EraMigrationRevivalAir, trace: &[Vec<Fp>]) -> bool {
+            let rows = air.trace_rows();
+            let w = air.width();
+            let periodic = air.periodic_columns();
+            let mut cur = vec![Fp::ZERO; w];
+            let mut next = vec![Fp::ZERO; w];
+            let mut per = vec![Fp::ZERO; periodic.len()];
+            let mut out = vec![Fp::ZERO; air.num_constraints()];
+            for r in 0..rows - 1 {
+                for c in 0..w {
+                    cur[c] = trace[c][r];
+                    next[c] = trace[c][r + 1];
+                }
+                for (p, col) in per.iter_mut().zip(&periodic) {
+                    *p = col[r % col.len()];
+                }
+                air.evaluate(&cur, &next, &per, &mut out);
+                if out.iter().any(|&v| v != Fp::ZERO) {
+                    return true;
+                }
+            }
+            air.boundaries()
+                .iter()
+                .any(|b| trace[b.column][b.row] != b.value)
+        }
+
+        let alice = SpendingKey::from_seed(&[0x61; 32]);
+        let bob = SpendingKey::from_seed(&[0x62; 32]);
+        let retired_era: u64 = 1;
+        let active_era: u64 = 5;
+        let mut retired_tree = NoteTree::new();
+
+        let (spent_note, _) = create_note(&alice.address(), 500, b"sp", &[0x63; 32]).unwrap();
+        let (unspent_note, _) = create_note(&alice.address(), 77_777, b"un", &[0x64; 32]).unwrap();
+        let spent_local = retired_tree.append(spent_note.commitment()).unwrap() as u32;
+        let unspent_local = retired_tree.append(unspent_note.commitment()).unwrap() as u32;
+        let spent_global = global_position(retired_era as u32, spent_local);
+        let unspent_global = global_position(retired_era as u32, unspent_local);
+        let spent_nf = nullifier_global(&spent_note.commitment(), &alice.nk, spent_global).unwrap();
+        let unspent_nf =
+            nullifier_global(&unspent_note.commitment(), &alice.nk, unspent_global).unwrap();
+
+        let retired_nf_set = RetiredEraNullifierSet::with_depth(16, [&spent_nf]);
+        let gap_witness = retired_nf_set.prove_non_membership(&unspent_nf).unwrap();
+        let (revived_note, _) = create_note(&bob.address(), 77_777, b"rv", &[0x65; 32]).unwrap();
+
+        let stmt = EraMigrationRevivalStatement {
+            retired_era,
+            active_era,
+            retired_era_note_root: retired_tree.root(),
+            retired_nullifier_root: retired_nf_set.root(),
+            asset_id: Hash32::ZERO,
+            revival_nullifier: compute_revival_nullifier(&unspent_nf, retired_era),
+            new_commitment: revived_note.commitment(),
+            binding: [0x66; 32],
+        };
+        let witness = EraMigrationRevivalWitness {
+            old_note: unspent_note,
+            retired_global_position: unspent_global,
+            note_merkle_path: retired_tree.path(u64::from(unspent_local)).unwrap(),
+            ask: alice.ask,
+            nk: alice.nk,
+            gap_witness,
+            new_note: revived_note,
+        };
+        let air = EraMigrationRevivalAir::new(stmt.clone(), 16).unwrap();
+        let honest_trace = air.build_trace(&witness).unwrap();
+        assert!(!air_has_violation(&air, &honest_trace));
+
+        let proof = prove_era_migration_revival(&stmt, &witness, [0x67; 32]).unwrap();
+        assert_eq!(verify_era_migration_revival(&stmt, &proof), Ok(()));
+
+        // 1. Full 8-field `EraMigrationRevivalStatement` mutation matrix:
+        let mut s_retired = stmt.clone();
+        s_retired.retired_era += 1;
+        let mut s_active = stmt.clone();
+        s_active.active_era += 1;
+        let mut s_note_root = stmt.clone();
+        s_note_root.retired_era_note_root[0] += Fp::ONE;
+        let mut s_nf_root = stmt.clone();
+        s_nf_root.retired_nullifier_root[0] += Fp::ONE;
+        let mut s_asset = stmt.clone();
+        s_asset.asset_id = Hash32([0xab; 32]);
+        let mut s_rev_nf = stmt.clone();
+        s_rev_nf.revival_nullifier[0] += Fp::ONE;
+        let mut s_new_cm = stmt.clone();
+        s_new_cm.new_commitment[0] += Fp::ONE;
+        let mut s_binding = stmt.clone();
+        s_binding.binding[0] ^= 0x01;
+
+        for (name, mutated) in [
+            ("retired_era", s_retired),
+            ("active_era", s_active),
+            ("retired_era_note_root", s_note_root),
+            ("retired_nullifier_root", s_nf_root),
+            ("asset_id", s_asset),
+            ("revival_nullifier", s_rev_nf),
+            ("new_commitment", s_new_cm),
+            ("binding", s_binding),
+        ] {
+            assert!(
+                verify_era_migration_revival(&mutated, &proof).is_err(),
+                "mutated statement field `{name}` must fail verification"
+            );
+        }
+
+        // 2. Non-canonical `>= P` limb & invariant rejections on `EraMigrationRevivalStatement::from_bytes`:
+        let stmt_wire = stmt.to_bytes();
+        assert!(
+            EraMigrationRevivalStatement::from_bytes(&stmt_wire[..stmt_wire.len() - 1]).is_none()
+        );
+        let mut stmt_long = stmt_wire.to_vec();
+        stmt_long.push(0);
+        assert!(EraMigrationRevivalStatement::from_bytes(&stmt_long).is_none());
+        for digest_off in [16usize, 48, 112, 144] {
+            for limb in 0..4 {
+                for bad_val in [P, P + 1, u64::MAX] {
+                    let mut b = stmt_wire;
+                    b[digest_off + limb * 8..digest_off + (limb + 1) * 8]
+                        .copy_from_slice(&bad_val.to_le_bytes());
+                    assert!(
+                        EraMigrationRevivalStatement::from_bytes(&b).is_none(),
+                        "non-canonical limb {bad_val} at offset {digest_off}+{limb} must be rejected"
+                    );
+                }
+            }
+        }
+        // Invalid era ordering (`active_era == retired_era`) rejected on decode:
+        let mut bad_era_wire = stmt_wire;
+        bad_era_wire[8..16].copy_from_slice(&retired_era.to_le_bytes());
+        assert!(EraMigrationRevivalStatement::from_bytes(&bad_era_wire).is_none());
+
+        // 3. Strided byte-corruption & malformed decode tests on `EraMigrationRevivalProof`:
+        let proof_wire = proof.to_bytes();
+        assert!(EraMigrationRevivalProof::from_bytes(&[]).is_none());
+        assert!(
+            EraMigrationRevivalProof::from_bytes(&proof_wire[..proof_wire.len() - 1]).is_none()
+        );
+        let mut bad_depth0 = proof_wire.clone();
+        bad_depth0[0] = 0;
+        assert!(EraMigrationRevivalProof::from_bytes(&bad_depth0).is_none());
+        let mut bad_depth_hi = proof_wire.clone();
+        bad_depth_hi[0] = (MAX_REVIVAL_GAP_DEPTH as u8) + 1;
+        assert!(EraMigrationRevivalProof::from_bytes(&bad_depth_hi).is_none());
+        let mut trailing_proof = proof_wire.clone();
+        trailing_proof.push(0x00);
+        assert!(
+            EraMigrationRevivalProof::from_bytes(&trailing_proof)
+                .is_none_or(|p| verify_era_migration_revival(&stmt, &p).is_err())
+        );
+
+        let stride = (proof_wire.len() / 64).max(1);
+        for off in (0..proof_wire.len())
+            .step_by(stride)
+            .chain(core::iter::once(proof_wire.len() - 1))
+        {
+            let mut corrupted = proof_wire.clone();
+            corrupted[off] ^= 0x01;
+            if let Some(decoded) = EraMigrationRevivalProof::from_bytes(&corrupted) {
+                assert!(
+                    verify_era_migration_revival(&stmt, &decoded).is_err(),
+                    "corrupted EraMigrationRevivalProof byte at offset {off} verified!"
+                );
+            }
+        }
+
+        // 4. Direct cheating-trace tests on `EraMigrationRevivalAir`:
+        // 4a. Non-canonical `< P` (`hi = u32::MAX, lo = 1`, which wraps `hi * 2^32 + lo == P == 0`):
+        for can_bit in [Fp::ZERO, Fp::ONE] {
+            let mut forged = honest_trace.clone();
+            for row in 0..air.trace_rows() {
+                forged[COL_L][row] = U32_MAX_FP;
+                forged[COL_L + 1][row] = Fp::ONE;
+            }
+            forged[COL_CAN_BIT][1] = can_bit;
+            forged[COL_CAN_INV][1] = Fp::new(42);
+            assert!(
+                air_has_violation(&air, &forged),
+                "non-canonical < P (hi=u32::MAX, lo=1) must fail AIR for can_bit={can_bit:?}"
+            );
+        }
+
+        // 4b. 128-bit lex gap violation (`LOW == NF` on row 198, and `NF == NEXT` on row 199,
+        //     plus invalid non-one-hot `COL_CMP_S`):
+        {
+            let mut forged_eq_lo = honest_trace.clone();
+            for row in 0..air.trace_rows() {
+                for j in 0..4 {
+                    forged_eq_lo[COL_L + j][row] = forged_eq_lo[COL_F + j][row];
+                }
+            }
+            assert!(
+                air_has_violation(&air, &forged_eq_lo),
+                "128-bit lex violation LOW == NF must fail AIR"
+            );
+
+            let mut forged_eq_hi = honest_trace.clone();
+            for row in 0..air.trace_rows() {
+                for j in 0..4 {
+                    forged_eq_hi[COL_N + j][row] = forged_eq_hi[COL_F + j][row];
+                }
+            }
+            assert!(
+                air_has_violation(&air, &forged_eq_hi),
+                "128-bit lex violation NF == NEXT must fail AIR"
+            );
+
+            let mut forged_onehot = honest_trace.clone();
+            for j in 0..4 {
+                forged_onehot[COL_CMP_S + j][198] = Fp::ZERO;
+            }
+            assert!(
+                air_has_violation(&air, &forged_onehot),
+                "zeroed one-hot COL_CMP_S must fail AIR"
+            );
+        }
+
+        // 4c. `NewCm` value conservation violation (minting `old_val + 1` in `NewCm` while
+        //     updating `statement.new_commitment` to match the forged commitment):
+        {
+            let mut forged = honest_trace;
+            let new_cm_c = air
+                .sched
+                .iter()
+                .position(|&k| k == Kind::NewCm)
+                .expect("Kind::NewCm present");
+            let start = CYCLE * new_cm_c;
+            let mut s = [Fp::ZERO; STATE_WIDTH];
+            for j in 0..STATE_WIDTH {
+                s[j] = forged[COL_RPO + j][start];
+            }
+            s[4] += Fp::ONE; // inflate NewCm value by +1 without changing COL_VAL!
+            for r in 0..CYCLE {
+                for j in 0..STATE_WIDTH {
+                    forged[COL_RPO + j][start + r] = s[j];
+                }
+                if r < NUM_ROUNDS {
+                    rpo::apply_round(&mut s, r);
+                }
+            }
+            let forged_cm = rpo::digest_of(&s);
+            let mut inflated_stmt = stmt;
+            inflated_stmt.new_commitment = forged_cm;
+            let inflated_air = EraMigrationRevivalAir::new(inflated_stmt, 16).unwrap();
+            assert!(
+                air_has_violation(&inflated_air, &forged),
+                "NewCm value inflation must violate value-conservation AIR constraint"
+            );
+        }
+    }
 }

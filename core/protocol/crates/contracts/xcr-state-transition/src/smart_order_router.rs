@@ -526,6 +526,30 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                         return reject(state, *tx_id, e);
                     }
                 }
+                // `DA-P4-HIGH-02`: Release and refund any locked state bond on every resting
+                // order closed by this orderbook swap fill.
+                let mut bond_releases: Vec<WalRecord> = Vec::new();
+                for ord in &ob_orders {
+                    if ord.closed
+                        && let Some((bond_owner, bond_bits)) =
+                            state.locked_state_bond_with_owner(&ord.order_id)
+                    {
+                        if let Err(e) = crate::staged_ledger::credit_account_or_archived(
+                            state,
+                            &mut p_map,
+                            &mut stub_map,
+                            &bond_owner,
+                            Amount::from_bits(bond_bits),
+                        ) {
+                            return reject(state, *tx_id, e);
+                        }
+                        bond_releases.push(WalRecord::SetStateBondLockWithOwner {
+                            object_id: ord.order_id,
+                            owner: bond_owner,
+                            locked_bond_bits: 0,
+                        });
+                    }
+                }
                 let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
                 records.push(WalRecord::UpsertLiquidityPool {
                     tx_id: *tx_id,
@@ -536,6 +560,7 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                     account_updates: p_map.into_iter().collect(),
                     fee_burned: fs.burned,
                 });
+                records.extend(bond_releases);
                 records.extend(crate::staged_ledger::archive_stub_record(stub_map));
                 Change::receipt(
                     records,
@@ -693,6 +718,30 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                         return reject(state, *tx_id, e);
                     }
                 }
+                // `DA-P4-HIGH-02`: Release and refund any locked state bond on every resting
+                // bid order closed by this orderbook swap fill.
+                let mut bond_releases: Vec<WalRecord> = Vec::new();
+                for ord in &ob_orders {
+                    if ord.closed
+                        && let Some((bond_owner, bond_bits)) =
+                            state.locked_state_bond_with_owner(&ord.order_id)
+                    {
+                        if let Err(e) = crate::staged_ledger::credit_account_or_archived(
+                            state,
+                            &mut p_map,
+                            &mut stub_map,
+                            &bond_owner,
+                            Amount::from_bits(bond_bits),
+                        ) {
+                            return reject(state, *tx_id, e);
+                        }
+                        bond_releases.push(WalRecord::SetStateBondLockWithOwner {
+                            object_id: ord.order_id,
+                            owner: bond_owner,
+                            locked_bond_bits: 0,
+                        });
+                    }
+                }
                 let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
                 records.push(WalRecord::UpsertLiquidityPool {
                     tx_id: *tx_id,
@@ -703,6 +752,7 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                     account_updates: p_map.into_iter().collect(),
                     fee_burned: fs.burned,
                 });
+                records.extend(bond_releases);
                 records.extend(crate::staged_ledger::archive_stub_record(stub_map));
                 Change::receipt(
                     records,
@@ -739,33 +789,41 @@ fn quote_orderbook_buy(
     asset_id: &Hash32,
     mut rem_budget_bits: u128,
 ) -> OrderbookBuyQuote {
-    let mut ask_keys: Vec<(u128, u64, Hash32)> = state
-        .book_orders
-        .values()
-        .filter(|o| {
-            !o.closed
-                && o.is_sell_asset
-                && o.asset_id == *asset_id
-                && o.remaining_units > 0
-                && o.price_bits_per_unit > 0
-        })
-        .map(|o| (o.price_bits_per_unit, o.seq_priority, o.order_id))
-        .collect();
-    ask_keys.sort_unstable_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
+    // `DA-P4-HIGH-05`: Use `O(log N + MAX_ORDER_FILLS_PER_TX)` price-time index instead of
+    // scanning and sorting all resting orders on every swap.
+    let best_asks: Vec<&StoredOrder> =
+        if !state.open_order_index.is_empty() || state.book_orders.is_empty() {
+            state.best_open_asks(asset_id, MAX_ORDER_FILLS_PER_TX)
+        } else {
+            let mut fallback: Vec<&StoredOrder> = state
+                .book_orders
+                .values()
+                .filter(|o| {
+                    !o.closed && o.is_sell_asset && o.asset_id == *asset_id && o.remaining_units > 0
+                })
+                .collect();
+            fallback.sort_unstable_by(|a, b| {
+                a.price_bits_per_unit
+                    .cmp(&b.price_bits_per_unit)
+                    .then_with(|| a.seq_priority.cmp(&b.seq_priority))
+                    .then_with(|| a.order_id.cmp(&b.order_id))
+            });
+            fallback.truncate(MAX_ORDER_FILLS_PER_TX);
+            fallback
+        };
     let mut bought = 0u64;
     let mut spent = 0u128;
     let mut touched = Vec::new();
     let mut maker_credits = Vec::new();
-    for (price, _, oid) in ask_keys.into_iter().take(MAX_ORDER_FILLS_PER_TX) {
+    for base_ask in best_asks {
+        let price = base_ask.price_bits_per_unit;
+        if price == 0 {
+            continue;
+        }
         let affordable = u64::try_from(rem_budget_bits / price).unwrap_or(u64::MAX);
         if affordable == 0 {
             break;
         }
-        let base_ask = &state.book_orders[&oid];
         let fill = base_ask.remaining_units.min(affordable);
         let Some(cost) = checked_quote_bits_u128(fill, price) else {
             break;
@@ -798,29 +856,39 @@ fn quote_orderbook_sell(
     asset_id: &Hash32,
     mut rem_units: u64,
 ) -> OrderbookSellQuote {
-    let mut bid_keys: Vec<(u128, u64, Hash32)> = state
-        .book_orders
-        .values()
-        .filter(|o| {
-            !o.closed && !o.is_sell_asset && o.asset_id == *asset_id && o.remaining_units > 0
-        })
-        .map(|o| (o.price_bits_per_unit, o.seq_priority, o.order_id))
-        .collect();
-    bid_keys.sort_unstable_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
+    // `DA-P4-HIGH-05`: Use `O(log N + MAX_ORDER_FILLS_PER_TX)` price-time index instead of
+    // scanning and sorting all resting orders on every swap.
+    let best_bids: Vec<&StoredOrder> = if !state.open_order_index.is_empty()
+        || state.book_orders.is_empty()
+    {
+        state.best_open_bids(asset_id, MAX_ORDER_FILLS_PER_TX)
+    } else {
+        let mut fallback: Vec<&StoredOrder> = state
+            .book_orders
+            .values()
+            .filter(|o| {
+                !o.closed && !o.is_sell_asset && o.asset_id == *asset_id && o.remaining_units > 0
+            })
+            .collect();
+        fallback.sort_unstable_by(|a, b| {
+            b.price_bits_per_unit
+                .cmp(&a.price_bits_per_unit)
+                .then_with(|| a.seq_priority.cmp(&b.seq_priority))
+                .then_with(|| a.order_id.cmp(&b.order_id))
+        });
+        fallback.truncate(MAX_ORDER_FILLS_PER_TX);
+        fallback
+    };
     let mut sold = 0u64;
     let mut out_bits = 0u128;
     let mut touched = Vec::new();
     let mut maker_assets = Vec::new();
     let mut maker_refunds = Vec::new();
-    for (price, _, oid) in bid_keys.into_iter().take(MAX_ORDER_FILLS_PER_TX) {
+    for base_bid in best_bids {
         if rem_units == 0 {
             break;
         }
-        let base_bid = &state.book_orders[&oid];
+        let price = base_bid.price_bits_per_unit;
         let fill = rem_units.min(base_bid.remaining_units);
         let Some(proceeds) = checked_quote_bits_u128(fill, price) else {
             break;

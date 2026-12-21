@@ -66,6 +66,11 @@ use crate::wal_record::MAX_SWAP_OFFERS;
 /// eviction runs (`S2-3.1`), preventing unbounded `112 GB` RAM growth at 1B miners.
 pub const MAX_TRACKED_PROVEN_MINERS: usize = 1_048_576;
 
+/// Snapshot chunk size for [`crate::WalRecord::RestoreFinalizedTxOrder`] (`1_024 * 40 + 5 = 40,965 B`,
+/// keeping every snapshot frame well under `64 KiB` while preserving decode compatibility up to
+/// [`crate::wal_record::MAX_FINALIZED_TX_ORDER_PER_RECORD`] = `8_192`).
+pub const SNAPSHOT_FINALIZED_TX_ORDER_CHUNK: usize = 1_024;
+
 /// Everything a node holds about the ledger: every account and contract, the totals, and the
 /// state tree behind its root. Records change it only through [`LedgerState::apply_in_memory`],
 /// so every node that applies the same records holds the same state.
@@ -159,6 +164,34 @@ pub struct LedgerState {
     pub cascaded_estate_escrows: BTreeSet<Address>,
     pub(crate) legacy_due_indexed_count: usize,
     pub(crate) estate_escrow_due_indexed_count: usize,
+    /// `O(k_due)` secondary indices for settled-legacy compaction and late-inflow estate sweeps
+    /// (`DA-P4-HIGH-04`):
+    /// - `compactable_legacy_owners`: non-shielded finalized legacies with absent/cascaded escrow
+    ///   and 0 XCR remaining (when `policy.is_some()`).
+    /// - `finalized_legacy_with_xcr`: finalized legacies whose account or vault holds `> 0` XCR.
+    ///
+    /// Query/sweep indices only (not `state_tree` leaves).
+    pub compactable_legacy_owners: BTreeSet<Address>,
+    pub finalized_legacy_with_xcr: BTreeSet<Address>,
+    /// `O(log N)` secondary day-ordered index over [`Self::free_transfers_used_today`] (`(day, addr)`),
+    /// enabling `O(1)` [`Self::has_free_transfers_before_day`] checks and bounded per-seal pruning.
+    pub free_transfers_by_day: BTreeSet<(u64, Address)>,
+    pub(crate) free_transfers_by_day_indexed_count: usize,
+    /// `O(log N + k)` secondary index mapping each owner to the [`Self::deeds`] they own.
+    pub deeds_by_owner: BTreeMap<Address, BTreeSet<Hash32>>,
+    pub(crate) deeds_by_owner_indexed_count: usize,
+    /// `O(log N + k)` secondary index of vaults with queued pending withdrawals keyed by
+    /// `(earliest_unlock_at_ms, owner)`.
+    pub vaults_with_pending_withdrawals: BTreeSet<(u64, Address)>,
+    pub(crate) vaults_pending_indexed_count: usize,
+    /// `O(log N + k)` secondary index of pending cancellable sends keyed by
+    /// `(cancel_until_unix, send_id)`.
+    pub cancellable_sends_by_expiry: BTreeSet<(u64, Hash32)>,
+    pub(crate) cancellable_sends_indexed_count: usize,
+    /// `O(log N + k)` secondary index of live milestone pledges keyed by
+    /// `(next_action_unix, group_pledge_id)`.
+    pub milestone_pledges_due_index: BTreeSet<(u64, Hash32)>,
+    pub(crate) milestone_pledges_indexed_count: usize,
     pub lane_nonces: BTreeMap<(Address, u32), u64>,
     pub deeds: BTreeMap<Hash32, StoredDeed>,
     pub endorsements: BTreeMap<Hash32, StoredEndorsement>,
@@ -424,6 +457,18 @@ impl LedgerState {
             cascaded_estate_escrows: BTreeSet::new(),
             legacy_due_indexed_count: 0,
             estate_escrow_due_indexed_count: 0,
+            compactable_legacy_owners: BTreeSet::new(),
+            finalized_legacy_with_xcr: BTreeSet::new(),
+            free_transfers_by_day: BTreeSet::new(),
+            free_transfers_by_day_indexed_count: 0,
+            deeds_by_owner: BTreeMap::new(),
+            deeds_by_owner_indexed_count: 0,
+            vaults_with_pending_withdrawals: BTreeSet::new(),
+            vaults_pending_indexed_count: 0,
+            cancellable_sends_by_expiry: BTreeSet::new(),
+            cancellable_sends_indexed_count: 0,
+            milestone_pledges_due_index: BTreeSet::new(),
+            milestone_pledges_indexed_count: 0,
             lane_nonces: BTreeMap::new(),
             deeds: BTreeMap::new(),
             endorsements: BTreeMap::new(),
@@ -677,7 +722,7 @@ impl LedgerState {
             })
             .copied()
             .collect();
-        for chunk in ordered.chunks(crate::wal_record::MAX_FINALIZED_TX_ORDER_PER_RECORD) {
+        for chunk in ordered.chunks(SNAPSHOT_FINALIZED_TX_ORDER_CHUNK) {
             out.push(crate::WalRecord::RestoreFinalizedTxOrder {
                 entries: chunk.to_vec(),
             });
@@ -737,19 +782,37 @@ impl LedgerState {
         self.key_bundles.remove(address)
     }
 
+    /// Returns `true` iff `tx_id` has been finalized, either as a recent fast-payment transaction
+    /// in [`Self::finalized_txs`] or as a nullifier-tracked contract transaction in
+    /// [`Self::spent_nullifiers`] (`DA-P3-3`).
+    #[inline]
+    pub fn is_tx_finalized(&self, tx_id: &Hash32) -> bool {
+        self.finalized_txs.contains(tx_id) || self.spent_nullifiers.contains(tx_id)
+    }
+
     /// Records `tx_id` as finalized at the active seal epoch (or `latest_epoch`) so
     /// [`Self::prune_superseded_fast_tx_ids`] evicts the oldest entries first.
+    ///
+    /// Contract `tx_id`s already recorded in [`Self::spent_nullifiers`] are skipped so they never
+    /// duplicate into `finalized_txs` / `finalized_tx_order` (`DA-P3-3`).
     #[inline]
     pub fn record_finalized_tx(&mut self, tx_id: Hash32) {
+        if self.spent_nullifiers.contains(&tx_id) {
+            return;
+        }
         let epoch = self.seal_clock.map_or(self.latest_epoch, |c| c.epoch);
         if self.finalized_txs.insert(tx_id) {
             self.finalized_tx_order.insert((epoch, tx_id));
         }
     }
 
-    /// Records `tx_id` as finalized at an explicit `epoch`.
+    /// Records `tx_id` as finalized at an explicit `epoch` (skipping entries already covered by
+    /// [`Self::spent_nullifiers`], `DA-P3-3`).
     #[inline]
     pub fn record_finalized_tx_at(&mut self, tx_id: Hash32, epoch: EpochId) {
+        if self.spent_nullifiers.contains(&tx_id) {
+            return;
+        }
         if self.finalized_txs.insert(tx_id) {
             self.finalized_tx_order.insert((epoch, tx_id));
         }
@@ -1768,6 +1831,353 @@ impl LedgerState {
                 .len()
                 .saturating_add(self.cascaded_estate_escrows.len())
                 == self.estate_escrows.len()
+    }
+
+    #[inline]
+    pub fn finalized_legacy_indices_in_sync(&self) -> bool {
+        self.legacy_due_index_in_sync()
+            && self.estate_escrow_due_index_in_sync()
+            && self.dormancy_index.len() == self.accounts.len()
+            && self.vaults_pending_indexed_count == self.vaults.len()
+    }
+
+    #[inline]
+    pub(crate) fn free_transfers_by_day_in_sync(&self) -> bool {
+        self.free_transfers_by_day_indexed_count == self.free_transfers_used_today.len()
+            && self.free_transfers_by_day.len() == self.free_transfers_used_today.len()
+    }
+
+    #[inline]
+    pub(crate) fn deeds_by_owner_in_sync(&self) -> bool {
+        self.deeds_by_owner_indexed_count == self.deeds.len()
+    }
+
+    #[inline]
+    pub(crate) fn vaults_pending_in_sync(&self) -> bool {
+        self.vaults_pending_indexed_count == self.vaults.len()
+    }
+
+    #[inline]
+    pub(crate) fn cancellable_sends_index_in_sync(&self) -> bool {
+        self.cancellable_sends_indexed_count == self.cancellable_sends.len()
+    }
+
+    #[inline]
+    pub(crate) fn milestone_pledges_index_in_sync(&self) -> bool {
+        self.milestone_pledges_indexed_count == self.milestone_pledges.len()
+    }
+
+    /// `O(1)` check whether any tracked free-transfer counter belongs to a day strictly before
+    /// `min_keep_day` (`DA-P4-HIGH-05`).
+    #[inline]
+    pub fn has_free_transfers_before_day(&self, min_keep_day: u64) -> bool {
+        if min_keep_day == 0 {
+            return false;
+        }
+        if self.free_transfers_by_day_in_sync() {
+            return self
+                .free_transfers_by_day
+                .first()
+                .is_some_and(|&(day, _)| day < min_keep_day);
+        }
+        self.free_transfers_used_today
+            .keys()
+            .any(|&(_, day)| day < min_keep_day)
+    }
+
+    /// Returns up to `limit` free-transfer counter entries with `day < min_keep_day`, ordered
+    /// oldest-day first (`(day, addr)`), using `O(log N + k)` range scan when indexed.
+    pub(crate) fn free_transfers_before_day_capped(
+        &self,
+        min_keep_day: u64,
+        limit: usize,
+    ) -> Vec<((Address, u64), u8)> {
+        if min_keep_day == 0 || limit == 0 {
+            return Vec::new();
+        }
+        if self.free_transfers_by_day_in_sync() {
+            let bound = (min_keep_day, Address::from_bytes([0u8; 32]));
+            return self
+                .free_transfers_by_day
+                .range(..bound)
+                .take(limit)
+                .filter_map(|&(day, addr)| {
+                    self.free_transfers_used_today
+                        .get(&(addr, day))
+                        .map(|&used| ((addr, day), used))
+                })
+                .collect();
+        }
+        let mut stale: Vec<((Address, u64), u8)> = self
+            .free_transfers_used_today
+            .iter()
+            .filter(|&(&(_, day), _)| day < min_keep_day)
+            .map(|(&k, &u)| (k, u))
+            .collect();
+        stale.sort_by_key(|&((addr, day), _)| (day, addr));
+        stale.truncate(limit);
+        stale
+    }
+
+    pub(crate) fn adjust_free_transfer_index(
+        &mut self,
+        key: (Address, u64),
+        had_old: bool,
+        has_new: bool,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.free_transfers_by_day_indexed_count,
+            had_old,
+            has_new,
+        );
+        if had_old && !has_new {
+            self.free_transfers_by_day.remove(&(key.1, key.0));
+        } else if !had_old && has_new {
+            self.free_transfers_by_day.insert((key.1, key.0));
+        }
+    }
+
+    /// Rebuilds [`Self::free_transfers_by_day`] from [`Self::free_transfers_used_today`].
+    pub fn rebuild_free_transfers_by_day_index(&mut self) {
+        self.free_transfers_by_day.clear();
+        for &(addr, day) in self.free_transfers_used_today.keys() {
+            self.free_transfers_by_day.insert((day, addr));
+        }
+        self.free_transfers_by_day_indexed_count = self.free_transfers_used_today.len();
+    }
+
+    pub(crate) fn adjust_deed_owner_index(
+        &mut self,
+        deed_id: Hash32,
+        old_owner: Option<Address>,
+        new_owner: Option<Address>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.deeds_by_owner_indexed_count,
+            old_owner.is_some(),
+            new_owner.is_some(),
+        );
+        if old_owner == new_owner {
+            return;
+        }
+        if let Some(o) = old_owner
+            && let Some(set) = self.deeds_by_owner.get_mut(&o)
+        {
+            set.remove(&deed_id);
+            if set.is_empty() {
+                self.deeds_by_owner.remove(&o);
+            }
+        }
+        if let Some(n) = new_owner {
+            self.deeds_by_owner.entry(n).or_default().insert(deed_id);
+        }
+    }
+
+    /// Rebuilds [`Self::deeds_by_owner`] from [`Self::deeds`].
+    pub fn rebuild_deeds_by_owner_index(&mut self) {
+        self.deeds_by_owner.clear();
+        for (&id, d) in &self.deeds {
+            self.deeds_by_owner.entry(d.owner).or_default().insert(id);
+        }
+        self.deeds_by_owner_indexed_count = self.deeds.len();
+    }
+
+    /// Returns all deed IDs currently owned by `owner` in `O(log N + k_owned)` (`DA-P4-HIGH-05`).
+    pub fn deeds_owned_by(&self, owner: &Address) -> Vec<Hash32> {
+        if self.deeds_by_owner_in_sync() {
+            return self
+                .deeds_by_owner
+                .get(owner)
+                .map_or_else(Vec::new, |set| set.iter().copied().collect());
+        }
+        self.deeds
+            .iter()
+            .filter(|(_, d)| d.owner == *owner)
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    #[inline]
+    pub(crate) fn vault_earliest_pending_unlock(v: &VaultState) -> Option<u64> {
+        v.pending.iter().map(|w| w.unlock_at_ms).min()
+    }
+
+    pub(crate) fn adjust_vault_pending_index(
+        &mut self,
+        owner: Address,
+        old: Option<&VaultState>,
+        new: Option<&VaultState>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.vaults_pending_indexed_count,
+            old.is_some(),
+            new.is_some(),
+        );
+        let old_key = old.and_then(Self::vault_earliest_pending_unlock);
+        let new_key = new.and_then(Self::vault_earliest_pending_unlock);
+        if old_key != new_key {
+            if let Some(t) = old_key {
+                self.vaults_with_pending_withdrawals.remove(&(t, owner));
+            }
+            if let Some(t) = new_key {
+                self.vaults_with_pending_withdrawals.insert((t, owner));
+            }
+        }
+    }
+
+    /// Rebuilds [`Self::vaults_with_pending_withdrawals`] from [`Self::vaults`].
+    pub fn rebuild_vaults_pending_index(&mut self) {
+        self.vaults_with_pending_withdrawals.clear();
+        for (&owner, v) in &self.vaults {
+            if let Some(t) = Self::vault_earliest_pending_unlock(v) {
+                self.vaults_with_pending_withdrawals.insert((t, owner));
+            }
+        }
+        self.vaults_pending_indexed_count = self.vaults.len();
+    }
+
+    /// Returns up to `limit` vaults that have at least one pending withdrawal matured at or before
+    /// `now_ms`, in `O(log N + k_matured)` (`DA-P4-HIGH-05`).
+    pub fn vaults_with_matured_withdrawals(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> Vec<(Address, &VaultState)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        if self.vaults_pending_in_sync() {
+            let max_addr = Address::from_bytes([0xFF; 32]);
+            return self
+                .vaults_with_pending_withdrawals
+                .range(..=(now_ms, max_addr))
+                .take(limit)
+                .filter_map(|&(_, owner)| self.vaults.get(&owner).map(|v| (owner, v)))
+                .collect();
+        }
+        self.vaults
+            .iter()
+            .filter(|(_, v)| v.pending.iter().any(|w| now_ms >= w.unlock_at_ms))
+            .take(limit)
+            .map(|(&owner, v)| (owner, v))
+            .collect()
+    }
+
+    pub(crate) fn adjust_cancellable_send_expiry_index(
+        &mut self,
+        send_id: Hash32,
+        old: Option<&StoredCancellableSend>,
+        new: Option<&StoredCancellableSend>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.cancellable_sends_indexed_count,
+            old.is_some(),
+            new.is_some(),
+        );
+        let old_key = old.filter(|s| s.is_pending()).map(|s| s.cancel_until_unix);
+        let new_key = new.filter(|s| s.is_pending()).map(|s| s.cancel_until_unix);
+        if old_key != new_key {
+            if let Some(t) = old_key {
+                self.cancellable_sends_by_expiry.remove(&(t, send_id));
+            }
+            if let Some(t) = new_key {
+                self.cancellable_sends_by_expiry.insert((t, send_id));
+            }
+        }
+    }
+
+    /// Rebuilds [`Self::cancellable_sends_by_expiry`] from [`Self::cancellable_sends`].
+    pub fn rebuild_cancellable_sends_index(&mut self) {
+        self.cancellable_sends_by_expiry.clear();
+        for (&id, s) in &self.cancellable_sends {
+            if s.is_pending() {
+                self.cancellable_sends_by_expiry
+                    .insert((s.cancel_until_unix, id));
+            }
+        }
+        self.cancellable_sends_indexed_count = self.cancellable_sends.len();
+    }
+
+    #[inline]
+    pub(crate) fn milestone_pledge_due_unix(
+        p: &crate::milestone_pledges::StoredMilestonePledge,
+    ) -> Option<u64> {
+        use crate::milestone_pledges::{
+            MILESTONE_FUNDED, MILESTONE_OPEN, MILESTONE_REFUNDED, MILESTONE_VETOED,
+        };
+        if !p.is_live() {
+            return None;
+        }
+        match p.status {
+            MILESTONE_OPEN => Some(p.deadline_unix),
+            MILESTONE_FUNDED => {
+                let released = usize::from(p.released_tranches);
+                if released == 0 {
+                    if p.tranches.is_empty() { None } else { Some(0) }
+                } else {
+                    p.tranches.get(released).map(|t| t.unlock_unix)
+                }
+            }
+            MILESTONE_REFUNDED | MILESTONE_VETOED => Some(0),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn adjust_milestone_pledge_due_index(
+        &mut self,
+        id: Hash32,
+        old: Option<&crate::milestone_pledges::StoredMilestonePledge>,
+        new: Option<&crate::milestone_pledges::StoredMilestonePledge>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.milestone_pledges_indexed_count,
+            old.is_some(),
+            new.is_some(),
+        );
+        let old_key = old.and_then(Self::milestone_pledge_due_unix);
+        let new_key = new.and_then(Self::milestone_pledge_due_unix);
+        if old_key != new_key {
+            if let Some(t) = old_key {
+                self.milestone_pledges_due_index.remove(&(t, id));
+            }
+            if let Some(t) = new_key {
+                self.milestone_pledges_due_index.insert((t, id));
+            }
+        }
+    }
+
+    /// Rebuilds [`Self::milestone_pledges_due_index`] from [`Self::milestone_pledges`].
+    pub fn rebuild_milestone_pledges_due_index(&mut self) {
+        self.milestone_pledges_due_index.clear();
+        for (&id, p) in &self.milestone_pledges {
+            if let Some(t) = Self::milestone_pledge_due_unix(p) {
+                self.milestone_pledges_due_index.insert((t, id));
+            }
+        }
+        self.milestone_pledges_indexed_count = self.milestone_pledges.len();
+    }
+
+    /// Returns up to `limit` live milestone pledge IDs that have an action due at or before
+    /// `time_unix`, in `O(log N + k_due)` (`DA-P4-HIGH-05`).
+    pub fn milestone_pledges_due_capped(&self, time_unix: u64, limit: usize) -> Vec<Hash32> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        if self.milestone_pledges_index_in_sync() {
+            let max_id = Hash32([0xFF; 32]);
+            return self
+                .milestone_pledges_due_index
+                .range(..=(time_unix, max_id))
+                .take(limit)
+                .map(|&(_, id)| id)
+                .collect();
+        }
+        self.milestone_pledges
+            .iter()
+            .filter(|(_, p)| Self::milestone_pledge_due_unix(p).is_some_and(|due| time_unix >= due))
+            .take(limit)
+            .map(|(&id, _)| id)
+            .collect()
     }
 
     #[inline]

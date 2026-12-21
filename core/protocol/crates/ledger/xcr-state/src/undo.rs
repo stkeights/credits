@@ -149,7 +149,9 @@ enum UndoOp {
     RemoveNullifier(Hash32),
     InsertNullifier(Hash32),
     RemoveFinalizedTx(Hash32),
+    InsertFinalizedTx(Hash32),
     RemoveFinalizedTxOrder(EpochId, Hash32),
+    InsertFinalizedTxOrder(EpochId, Hash32),
 }
 
 /// Lightweight `O(k)` undo log capturing only the scalar header, touched pre-image entries, and
@@ -394,6 +396,11 @@ impl LedgerUndoLog {
                         }
                     }
                     state.update_dormancy_index(addr, cur_info, prev_info);
+                    if !state.finalized_legacy_owners.is_empty()
+                        && state.finalized_legacy_owners.contains(&addr)
+                    {
+                        state.refresh_finalized_legacy_indices(addr);
+                    }
                 }
                 UndoOp::KeyBundle(addr, prev_bundle, prev_tick) => {
                     match prev_bundle {
@@ -422,14 +429,19 @@ impl LedgerUndoLog {
                         state.miner_balances.remove(&addr);
                     }
                 },
-                UndoOp::Vault(owner, prev) => match prev {
-                    Some(v) => {
-                        state.vaults.insert(owner, v);
+                UndoOp::Vault(owner, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.vaults.insert(owner, v),
+                        None => state.vaults.remove(&owner),
+                    };
+                    let restored = state.vaults.get(&owner).cloned();
+                    state.adjust_vault_pending_index(owner, cur.as_ref(), restored.as_ref());
+                    if !state.finalized_legacy_owners.is_empty()
+                        && state.finalized_legacy_owners.contains(&owner)
+                    {
+                        state.refresh_finalized_legacy_indices(owner);
                     }
-                    None => {
-                        state.vaults.remove(&owner);
-                    }
-                },
+                }
                 UndoOp::Htlc(id, prev) => {
                     let cur = match prev {
                         Some(v) => state.htlcs.insert(id, v),
@@ -537,6 +549,11 @@ impl LedgerUndoLog {
                     };
                     let restored = state.deeds.get(&id).cloned();
                     state.adjust_deed_protection(cur.as_ref(), restored.as_ref());
+                    state.adjust_deed_owner_index(
+                        id,
+                        cur.as_ref().map(|d| d.owner),
+                        restored.as_ref().map(|d| d.owner),
+                    );
                 }
                 UndoOp::Endorsement(id, prev) => match prev {
                     Some(v) => {
@@ -603,14 +620,13 @@ impl LedgerUndoLog {
                         }
                     }
                 },
-                UndoOp::FreeTransfer(key, prev) => match prev {
-                    Some(v) => {
-                        state.free_transfers_used_today.insert(key, v);
-                    }
-                    None => {
-                        state.free_transfers_used_today.remove(&key);
-                    }
-                },
+                UndoOp::FreeTransfer(key, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.free_transfers_used_today.insert(key, v),
+                        None => state.free_transfers_used_today.remove(&key),
+                    };
+                    state.adjust_free_transfer_index(key, cur.is_some(), prev.is_some());
+                }
                 UndoOp::HeldPayment(id, prev) => {
                     let cur = match prev {
                         Some(v) => state.held_payments.insert(id, v),
@@ -642,6 +658,7 @@ impl LedgerUndoLog {
                     };
                     let restored = state.cancellable_sends.get(&id).cloned();
                     state.adjust_cancellable_send_protection(cur.as_ref(), restored.as_ref());
+                    state.adjust_cancellable_send_expiry_index(id, cur.as_ref(), restored.as_ref());
                 }
                 UndoOp::MilestonePledge(id, prev) => {
                     let cur = match prev {
@@ -650,6 +667,7 @@ impl LedgerUndoLog {
                     };
                     let restored = state.milestone_pledges.get(&id).cloned();
                     state.adjust_milestone_pledge_protection(cur.as_ref(), restored.as_ref());
+                    state.adjust_milestone_pledge_due_index(id, cur.as_ref(), restored.as_ref());
                 }
                 UndoOp::RecurringMandate(id, prev) => {
                     let cur = match prev {
@@ -687,6 +705,7 @@ impl LedgerUndoLog {
                         state.finalized_legacy_owners.remove(&owner);
                         state.finalized_legacies_by_owner.remove(&owner);
                     }
+                    state.refresh_finalized_legacy_indices(owner);
                 }
                 UndoOp::KeyRecord(addr, prev) => {
                     let cur = match prev {
@@ -702,6 +721,11 @@ impl LedgerUndoLog {
                     };
                     let restored = state.estate_escrows.get(&owner).cloned();
                     state.adjust_estate_escrow_due_index(owner, cur.as_ref(), restored.as_ref());
+                    if !state.finalized_legacy_owners.is_empty()
+                        && state.finalized_legacy_owners.contains(&owner)
+                    {
+                        state.refresh_finalized_legacy_indices(owner);
+                    }
                 }
                 UndoOp::ArchivedStub(addr, prev) => match prev {
                     Some(v) => {
@@ -948,8 +972,14 @@ impl LedgerUndoLog {
                 UndoOp::RemoveFinalizedTx(tx_id) => {
                     state.finalized_txs.remove(&tx_id);
                 }
+                UndoOp::InsertFinalizedTx(tx_id) => {
+                    state.finalized_txs.insert(tx_id);
+                }
                 UndoOp::RemoveFinalizedTxOrder(ep, tx_id) => {
                     state.finalized_tx_order.remove(&(ep, tx_id));
+                }
+                UndoOp::InsertFinalizedTxOrder(ep, tx_id) => {
+                    state.finalized_tx_order.insert((ep, tx_id));
                 }
             }
         }
@@ -1332,6 +1362,23 @@ impl LedgerUndoLog {
                                 .push(UndoOp::EstateEscrow(owner, Some(escrow.clone())));
                         }
                     }
+                    // `DA-P3-3`: Deterministic daily pruning of superseded fast-payment tx IDs.
+                    if epoch
+                        .0
+                        .saturating_add(1)
+                        .is_multiple_of(crate::archival::DAILY_ARCHIVAL_INTERVAL)
+                    {
+                        let (ordered, fallback) = state.preview_prune_superseded_fast_tx_ids(
+                            crate::archival::MAX_RECENT_FAST_TX_IDS,
+                        );
+                        for (ep, tx_id) in ordered {
+                            self.ops.push(UndoOp::InsertFinalizedTxOrder(ep, tx_id));
+                            self.ops.push(UndoOp::InsertFinalizedTx(tx_id));
+                        }
+                        for tx_id in fallback {
+                            self.ops.push(UndoOp::InsertFinalizedTx(tx_id));
+                        }
+                    }
                 }
             }
             WalRecord::SetPqPoolFastState { .. } => {
@@ -1387,10 +1434,11 @@ impl LedgerUndoLog {
                 }
             }
             WalRecord::PruneFreeTransfersBeforeDay { min_keep_day } => {
-                for (&(snd, day), &used) in &state.free_transfers_used_today {
-                    if day < *min_keep_day {
-                        self.ops.push(UndoOp::FreeTransfer((snd, day), Some(used)));
-                    }
+                for (key, used) in state.free_transfers_before_day_capped(
+                    *min_keep_day,
+                    crate::MAX_FREE_TRANSFERS_PRUNE_PER_SEAL,
+                ) {
+                    self.ops.push(UndoOp::FreeTransfer(key, Some(used)));
                 }
             }
             WalRecord::CompactRetiredEra { era } => {
@@ -2676,6 +2724,20 @@ mod tests {
             actual.free_transfers_used_today,
             expected.free_transfers_used_today
         );
+        assert_eq!(actual.free_transfers_by_day, expected.free_transfers_by_day);
+        assert_eq!(actual.deeds_by_owner, expected.deeds_by_owner);
+        assert_eq!(
+            actual.vaults_with_pending_withdrawals,
+            expected.vaults_with_pending_withdrawals
+        );
+        assert_eq!(
+            actual.cancellable_sends_by_expiry,
+            expected.cancellable_sends_by_expiry
+        );
+        assert_eq!(
+            actual.milestone_pledges_due_index,
+            expected.milestone_pledges_due_index
+        );
         assert_eq!(actual.legacy_states, expected.legacy_states);
         assert_eq!(
             actual.finalized_legacy_owners,
@@ -2684,6 +2746,14 @@ mod tests {
         assert_eq!(
             actual.finalized_legacies_by_owner,
             expected.finalized_legacies_by_owner
+        );
+        assert_eq!(
+            actual.compactable_legacy_owners,
+            expected.compactable_legacy_owners
+        );
+        assert_eq!(
+            actual.finalized_legacy_with_xcr,
+            expected.finalized_legacy_with_xcr
         );
         assert_eq!(actual.compacted_legacy_root, expected.compacted_legacy_root);
         assert_eq!(

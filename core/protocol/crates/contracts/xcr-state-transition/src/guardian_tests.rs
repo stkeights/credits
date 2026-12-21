@@ -105,7 +105,10 @@ fn a_replacement_guardian_key_waits_a_day_from_the_seal() {
     let Some(Outcome::Write(change)) = crate::execute(&chain, &first, &state, &ctx) else {
         panic!("the first key registers");
     };
-    assert_eq!(change.fees, vec![crate::charge_split(0, ctx.min_fee)]);
+    assert_eq!(
+        change.fees,
+        vec![crate::charge_split(0, crate::weight_min_fee(&first, &ctx))]
+    );
     assert!(matches!(
         change.records.first(),
         Some(WalRecord::UpsertGuardianKey { .. })

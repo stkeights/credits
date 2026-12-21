@@ -72,7 +72,6 @@ use xcr_primitives::{Address, Hash32};
 
 use crate::radix_merkle::RadixMerkleSet;
 use crate::wal_fields::Many;
-use crate::wal_record::MAX_WAL_COLLECTION_ITEMS;
 use crate::{LedgerState, WalRecord};
 
 /// The compute and fees of one applied seal (`RecordSealCompute`).
@@ -397,7 +396,8 @@ impl ReleaseHandoverState {
                 day_compute: Vec::new(),
             }];
         }
-        day.chunks(MAX_WAL_COLLECTION_ITEMS)
+        const SNAPSHOT_DAY_COMPUTE_CHUNK: usize = 1_024;
+        day.chunks(SNAPSHOT_DAY_COMPUTE_CHUNK)
             .map(|chunk| WalRecord::RestoreReleaseHandover {
                 summary: self.summary.clone(),
                 day_compute: chunk.to_vec(),

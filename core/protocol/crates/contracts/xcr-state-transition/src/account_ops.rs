@@ -455,7 +455,7 @@ pub fn claim_stealth(
     if !verify_stealth_claim(chain, &one_time_address, &claimant_account, &claim) {
         return claim_refused(state, "invalid hybrid stealth ownership proof");
     }
-    let fee = ctx.min_fee;
+    let fee = weight_min_fee(req, ctx);
     let Some(held) = utxo_opt else {
         return claim_refused(state, "unspent stealth output not found");
     };

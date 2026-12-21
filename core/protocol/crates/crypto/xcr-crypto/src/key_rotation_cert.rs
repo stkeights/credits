@@ -581,4 +581,215 @@ mod tests {
             None
         ));
     }
+
+    #[test]
+    fn da_p1_tg4_key_rotation_slh_dsa_256s_routine_escape_and_tamper_rejection() {
+        let mut escape_kp = ForsFewTimeKeypair::from_seed([0xd1; 32]);
+        let escape_pk = escape_kp.public_key();
+
+        let mut h65 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xd2; 32]);
+        let mut slh256_a = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xd3; 32]);
+        let mut slh256_b = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xd4; 32]);
+        let mut slh256_c = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xd5; 32]);
+        let mut slh256_d = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xd6; 32]);
+        assert_eq!(slh256_a.public_key().scheme(), SignatureScheme::SlhDsa256s);
+        let account = h65.address();
+
+        // 1. Routine rotation: Hybrid65 (stored bundle) -> SlhDsa256s:
+        let d1 = KeyRotationCert::signing_digest(
+            &crate::TEST_CHAIN,
+            &account,
+            1,
+            &h65.public_key(),
+            &slh256_a.public_key(),
+            EpochId(1_000),
+        );
+        let cert_h65_to_256s = KeyRotationCert {
+            account,
+            generation: 1,
+            previous_pubkey: h65.public_key(),
+            new_pubkey: slh256_a.public_key(),
+            effective_epoch: EpochId(1_000),
+            auth: RotationAuth::OutgoingSpendKey(h65.sign(d1.as_bytes())),
+            new_key_pop_sig: slh256_a.sign(d1.as_bytes()),
+        };
+        let b65 = h65.hybrid_key_bundle().unwrap();
+        assert!(!cert_h65_to_256s.verify(&crate::TEST_CHAIN, 1, &h65.public_key(), None));
+        assert!(cert_h65_to_256s.verify_with_stored_bundle_any(
+            &crate::TEST_CHAIN,
+            1,
+            &h65.public_key(),
+            None,
+            Some(StoredKeyBundle::Hybrid65(b65)),
+        ));
+
+        // 2. FORS post-lattice escape rotation: Hybrid65 -> SlhDsa256s:
+        let d1_esc = KeyRotationCert::signing_digest(
+            &crate::TEST_CHAIN,
+            &account,
+            1,
+            &h65.public_key(),
+            &slh256_b.public_key(),
+            EpochId(1_001),
+        );
+        let cert_h65_escape_256s = KeyRotationCert {
+            account,
+            generation: 1,
+            previous_pubkey: h65.public_key(),
+            new_pubkey: slh256_b.public_key(),
+            effective_epoch: EpochId(1_001),
+            auth: RotationAuth::PostLatticeEscape {
+                escape_pubkey: escape_pk,
+                escape_sig: escape_kp.sign(d1_esc.as_bytes()).unwrap(),
+            },
+            new_key_pop_sig: slh256_b.sign(d1_esc.as_bytes()),
+        };
+        assert!(cert_h65_escape_256s.verify(
+            &crate::TEST_CHAIN,
+            1,
+            &h65.public_key(),
+            Some(&escape_pk.root),
+        ));
+
+        // 3. Routine rotation: SlhDsa256s -> SlhDsa256s (no stored bundle needed):
+        let d2 = KeyRotationCert::signing_digest(
+            &crate::TEST_CHAIN,
+            &account,
+            2,
+            &slh256_a.public_key(),
+            &slh256_c.public_key(),
+            EpochId(2_000),
+        );
+        let cert_256s_to_256s = KeyRotationCert {
+            account,
+            generation: 2,
+            previous_pubkey: slh256_a.public_key(),
+            new_pubkey: slh256_c.public_key(),
+            effective_epoch: EpochId(2_000),
+            auth: RotationAuth::OutgoingSpendKey(slh256_a.sign(d2.as_bytes())),
+            new_key_pop_sig: slh256_c.sign(d2.as_bytes()),
+        };
+        assert!(cert_256s_to_256s.verify_with_stored_bundle_any(
+            &crate::TEST_CHAIN,
+            2,
+            &slh256_a.public_key(),
+            None,
+            None,
+        ));
+
+        // 4. FORS post-lattice escape rotation: SlhDsa256s -> SlhDsa256s:
+        let d3 = KeyRotationCert::signing_digest(
+            &crate::TEST_CHAIN,
+            &account,
+            3,
+            &slh256_c.public_key(),
+            &slh256_d.public_key(),
+            EpochId(3_000),
+        );
+        let cert_256s_escape_256s = KeyRotationCert {
+            account,
+            generation: 3,
+            previous_pubkey: slh256_c.public_key(),
+            new_pubkey: slh256_d.public_key(),
+            effective_epoch: EpochId(3_000),
+            auth: RotationAuth::PostLatticeEscape {
+                escape_pubkey: escape_pk,
+                escape_sig: escape_kp.sign(d3.as_bytes()).unwrap(),
+            },
+            new_key_pop_sig: slh256_d.sign(d3.as_bytes()),
+        };
+        assert!(cert_256s_escape_256s.verify(
+            &crate::TEST_CHAIN,
+            3,
+            &slh256_c.public_key(),
+            Some(&escape_pk.root),
+        ));
+
+        // 5. `verify_account_spend_any` directly on `SlhDsa256s` + tamper rejection:
+        let spend_msg = b"slh-dsa-256s-account-spend";
+        let sig_256s = slh256_c.sign(spend_msg);
+        assert!(
+            slh256_c
+                .public_key()
+                .verify_account_spend_any(spend_msg, &sig_256s, None, None)
+        );
+        assert!(!slh256_c.public_key().verify_account_spend_any(
+            b"tampered-spend",
+            &sig_256s,
+            None,
+            None
+        ));
+        assert!(
+            !slh256_d
+                .public_key()
+                .verify_account_spend_any(spend_msg, &sig_256s, None, None)
+        );
+
+        // 6. Comprehensive tamper rejection across routine & escape certs:
+        // Wrong expected generation / generation == 0:
+        assert!(!cert_256s_to_256s.verify(&crate::TEST_CHAIN, 3, &slh256_a.public_key(), None));
+        let mut gen0 = cert_256s_to_256s.clone();
+        gen0.generation = 0;
+        assert!(!gen0.verify(&crate::TEST_CHAIN, 0, &slh256_a.public_key(), None));
+
+        // Mutated effective_epoch, account, chain domain, or self-rotation (new == previous):
+        let mut bad_epoch = cert_256s_to_256s.clone();
+        bad_epoch.effective_epoch = EpochId(2_001);
+        assert!(!bad_epoch.verify(&crate::TEST_CHAIN, 2, &slh256_a.public_key(), None));
+
+        let mut bad_account = cert_256s_to_256s.clone();
+        bad_account.account = slh256_d.address();
+        assert!(!bad_account.verify(&crate::TEST_CHAIN, 2, &slh256_a.public_key(), None));
+
+        let other_chain = ChainDomain::new("xcr-other-net", Hash32([0xee; 32]));
+        assert!(!cert_256s_to_256s.verify(&other_chain, 2, &slh256_a.public_key(), None));
+
+        let mut self_rot = cert_256s_to_256s.clone();
+        self_rot.new_pubkey = self_rot.previous_pubkey;
+        assert!(!self_rot.verify(&crate::TEST_CHAIN, 2, &slh256_a.public_key(), None));
+
+        // Mutated PoP signature (flip 1 bit in SLH-DSA-256s signature bytes):
+        let mut bad_pop = cert_256s_to_256s.clone();
+        let mut pop_bytes = bad_pop.new_key_pop_sig.to_bytes();
+        let last = pop_bytes.len() - 1;
+        pop_bytes[last] ^= 0x01;
+        bad_pop.new_key_pop_sig = Signature::from_bytes(&pop_bytes).unwrap();
+        assert!(!bad_pop.verify(&crate::TEST_CHAIN, 2, &slh256_a.public_key(), None));
+
+        // Mutated OutgoingSpendKey signature:
+        let mut bad_auth = cert_256s_to_256s.clone();
+        if let RotationAuth::OutgoingSpendKey(ref mut sig) = bad_auth.auth {
+            let mut sb = sig.to_bytes();
+            let idx = sb.len() - 1;
+            sb[idx] ^= 0x01;
+            *sig = Signature::from_bytes(&sb).unwrap();
+        }
+        assert!(!bad_auth.verify(&crate::TEST_CHAIN, 2, &slh256_a.public_key(), None));
+
+        // Mutated escape root or missing escape root on PostLatticeEscape:
+        assert!(!cert_256s_escape_256s.verify(&crate::TEST_CHAIN, 3, &slh256_c.public_key(), None));
+        let mut bad_root = escape_pk.root;
+        bad_root.0[0] ^= 0x01;
+        assert!(!cert_256s_escape_256s.verify(
+            &crate::TEST_CHAIN,
+            3,
+            &slh256_c.public_key(),
+            Some(&bad_root),
+        ));
+        let mut bad_esc_sig = cert_256s_escape_256s;
+        if let RotationAuth::PostLatticeEscape {
+            ref mut escape_sig, ..
+        } = bad_esc_sig.auth
+        {
+            let mut eb = escape_sig.to_bytes();
+            eb[0] ^= 0x01;
+            *escape_sig = ForsFewTimeSignature::from_bytes(&eb).unwrap();
+        }
+        assert!(!bad_esc_sig.verify(
+            &crate::TEST_CHAIN,
+            3,
+            &slh256_c.public_key(),
+            Some(&escape_pk.root),
+        ));
+    }
 }

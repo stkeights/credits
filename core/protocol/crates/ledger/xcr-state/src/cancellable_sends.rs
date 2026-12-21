@@ -153,6 +153,7 @@ impl LedgerState {
         let old = self.cancellable_sends.insert(send_id, send);
         let new_stored = self.cancellable_sends.get(&send_id).cloned();
         self.adjust_cancellable_send_protection(old.as_ref(), new_stored.as_ref());
+        self.adjust_cancellable_send_expiry_index(send_id, old.as_ref(), new_stored.as_ref());
         let old_pending = old.filter(StoredCancellableSend::is_pending);
         let old_locked = old_pending.as_ref().map_or(0, |o| o.amount.bits());
         self.locked_contracts_total_bits = self
@@ -176,13 +177,46 @@ impl LedgerState {
         out
     }
 
-    /// Pending sends whose window and grace are over at `now_unix`: they settle now.
+    /// Pending sends whose window and grace are over at `now_unix`: they settle now (`O(log N + k)`).
     pub fn cancellable_sends_due(&self, now_unix: u64, settle_grace_secs: u64) -> Vec<Hash32> {
+        self.cancellable_sends_due_capped(now_unix, settle_grace_secs, usize::MAX)
+    }
+
+    /// Bounded `O(log N + k_due)` selector of pending sends whose window and grace have elapsed
+    /// at `now_unix` (`DA-P4-HIGH-05`).
+    pub fn cancellable_sends_due_capped(
+        &self,
+        now_unix: u64,
+        settle_grace_secs: u64,
+        limit: usize,
+    ) -> Vec<Hash32> {
+        if limit == 0 || now_unix < settle_grace_secs {
+            return Vec::new();
+        }
+        if self.cancellable_sends_index_in_sync() {
+            let max_cancel_until = if now_unix == u64::MAX {
+                u64::MAX
+            } else {
+                now_unix - settle_grace_secs
+            };
+            let max_id = Hash32([0xFF; 32]);
+            let mut out: Vec<Hash32> = self
+                .cancellable_sends_by_expiry
+                .range(..=(max_cancel_until, max_id))
+                .take(limit)
+                .map(|&(_, id)| id)
+                .collect();
+            if limit == usize::MAX {
+                out.sort();
+            }
+            return out;
+        }
         self.cancellable_sends
             .values()
             .filter(|s| {
                 s.is_pending() && now_unix >= s.cancel_until_unix.saturating_add(settle_grace_secs)
             })
+            .take(limit)
             .map(|s| s.send_id)
             .collect()
     }

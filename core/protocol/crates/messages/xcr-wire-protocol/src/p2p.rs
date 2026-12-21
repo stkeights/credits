@@ -55,8 +55,9 @@ use xcr_consensus::{
 };
 use xcr_contracts::consensus_tx::EncryptedEnvelope;
 use xcr_crypto::{
-    HYBRID_KEY_BUNDLE_BYTES, HYBRID_SIGNATURE_BYTES, HandshakeAuth, HandshakeInit, HandshakeResp,
-    HybridKeyBundle, PublicKey, Signature, SignatureScheme,
+    HYBRID_KEY_BUNDLE_BYTES, HYBRID_SIGNATURE_BYTES, HandshakeAuth, HandshakeAuthV4, HandshakeInit,
+    HandshakeInitV4, HandshakeResp, HandshakeRespV4, HybridKeyBundle, PublicKey, Signature,
+    SignatureScheme,
 };
 use xcr_ponc::{
     ComputeShare, MAX_RELAY_RECEIPTS_PER_BUNDLE, MAX_SHARE_PARENTS, RelayTrafficKind,

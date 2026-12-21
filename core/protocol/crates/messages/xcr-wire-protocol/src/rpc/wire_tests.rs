@@ -222,16 +222,58 @@ fn every_response_round_trips_and_survives_corruption() {
         Some(special_responses()[0].clone())
     );
 
-    // A peer list longer than the maximum is cut when sent.
+    // A peer list longer than the maximum is cut by legacy `encode_into`, while fallible
+    // `try_encode` rejects it with `WireError::LengthOverflow`.
     let too_many = NodeRpcResponse::Peers {
         peers: vec![SocketAddr::from(([10, 0, 0, 1], 1)); MAX_PEERS_IN_REPLY + 5],
     };
+    assert_eq!(
+        too_many.try_encode(),
+        Err(xcr_codec::wire::WireError::LengthOverflow {
+            len: MAX_PEERS_IN_REPLY + 5,
+            max: MAX_PEERS_IN_REPLY,
+        })
+    );
     let mut sent = Vec::new();
     too_many.encode_into(&mut sent);
     let Some(NodeRpcResponse::Peers { peers }) = NodeRpcResponse::decode(&sent) else {
         panic!("peer list did not decode");
     };
     assert_eq!(peers.len(), MAX_PEERS_IN_REPLY);
+}
+
+/// `DA-P5-TG4`: Table-wide `try_encode() == Ok(encode())` parity across every `NodeRpcRequest`
+/// and `NodeRpcResponse` table & special sample.
+#[test]
+fn every_rpc_request_and_response_try_encode_matches_encode() {
+    for mode in MODES {
+        for (req, (tag, name)) in request_table::samples(mode)
+            .into_iter()
+            .zip(request_table::TAGS)
+        {
+            let legacy = req.encode();
+            let checked = req.try_encode().unwrap_or_else(|e| {
+                panic!("NodeRpcRequest::try_encode failed for tag {tag} {name} ({mode:?}): {e:?}")
+            });
+            assert_eq!(checked, legacy, "request tag {tag} {name} ({mode:?})");
+        }
+        for (resp, (tag, name)) in response_table::samples(mode)
+            .into_iter()
+            .zip(response_table::TAGS)
+        {
+            let legacy = resp.encode();
+            let checked = resp.try_encode().unwrap_or_else(|e| {
+                panic!("NodeRpcResponse::try_encode failed for tag {tag} {name} ({mode:?}): {e:?}")
+            });
+            assert_eq!(checked, legacy, "response tag {tag} {name} ({mode:?})");
+        }
+    }
+    for (i, req) in special_requests().into_iter().enumerate() {
+        assert_eq!(req.try_encode(), Ok(req.encode()), "special request {i}");
+    }
+    for (i, resp) in special_responses().into_iter().enumerate() {
+        assert_eq!(resp.try_encode(), Ok(resp.encode()), "special response {i}");
+    }
 }
 
 /// One line per sampled message: what it is, how long it is and the SHA-256 of its bytes.

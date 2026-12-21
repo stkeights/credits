@@ -319,8 +319,10 @@ pub fn seal_sos_pack_text(
         return None;
     }
     let mut eph = domain_hash(SOS_PACK_EPHEMERAL_DOMAIN, &[&entropy]).0;
-    let (output, _, mut memo_key) = derive_stealth_output_with_memo_key(to, &eph)?;
+    let derived = derive_stealth_output_with_memo_key(to, &eph);
     zeroize_bytes(&mut eph);
+    let (output, mut shared, mut memo_key) = derived?;
+    zeroize_bytes(&mut shared);
     let mut key = domain_hash(SOS_PACK_KEY_DOMAIN, &[&memo_key]).0;
     zeroize_bytes(&mut memo_key);
     let mut body = plain_pack.to_vec();
@@ -399,7 +401,8 @@ pub fn open_sos_pack_text(guardian: &StealthKeypair, code: &str) -> Option<Vec<u
     }
     let (ct, tag_slice) = rest.split_at(rest.len() - 16);
     let tag: [u8; 16] = tag_slice.try_into().ok()?;
-    let (_, mut memo_key) = guardian.scan_and_open_with_memo_key(&head)?;
+    let (mut shared, mut memo_key) = guardian.scan_and_open_with_memo_key(&head)?;
+    zeroize_bytes(&mut shared);
     let mut key = domain_hash(SOS_PACK_KEY_DOMAIN, &[&memo_key]).0;
     zeroize_bytes(&mut memo_key);
     let mut body = ct.to_vec();

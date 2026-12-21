@@ -117,6 +117,11 @@ impl LedgerState {
                 Some((old_bal, old_touched)),
                 Some((new_balance, new_touched)),
             );
+            if !self.finalized_legacy_owners.is_empty()
+                && self.finalized_legacy_owners.contains(&sender)
+            {
+                self.refresh_finalized_legacy_indices(sender);
+            }
         }
         if !stealth_amount.is_zero() {
             self.add_stealth_utxo_mem(recipient_stealth, stealth_amount, update_acc);
@@ -319,10 +324,12 @@ impl LedgerState {
                 self.state_tree.replace(old_h.as_ref(), new_h);
             }
         }
-        // `S3-08` & `S3-11`: Promote any pending intra-epoch shielded-pool live root into the
-        // 4,096-epoch seal anchor ring and run deterministic bounded settled-legacy compaction +
-        // cascaded estate-escrow pruning on epoch seal (not on payout continuation records) so
-        // live seal execution and WAL replay always compute bit-identical `state_merkle_root()`.
+        // `S3-08`, `S3-11`, & `DA-P3-3`: Promote any pending intra-epoch shielded-pool live root
+        // into the 4,096-epoch seal anchor ring, run deterministic bounded settled-legacy
+        // compaction + cascaded estate-escrow pruning, and prune superseded fast-payment tx IDs on
+        // the canonical `DAILY_ARCHIVAL_INTERVAL` cadence (not on payout continuation records) so
+        // live seal execution and WAL replay always compute bit-identical `state_merkle_root()`
+        // and `attested_snapshot_root`.
         if !is_payout_continuation {
             let _ = self.record_pq_pool_epoch_anchor(update_acc);
             let _ = self.apply_seal_legacy_and_escrow_hygiene_mem(
@@ -331,6 +338,13 @@ impl LedgerState {
                 crate::POST_SEAL_ESTATE_ESCROW_PRUNE_BATCH,
                 update_acc,
             );
+            if epoch
+                .0
+                .saturating_add(1)
+                .is_multiple_of(crate::archival::DAILY_ARCHIVAL_INTERVAL)
+            {
+                let _ = self.prune_superseded_fast_tx_ids(crate::archival::MAX_RECENT_FAST_TX_IDS);
+            }
         }
         true
     }

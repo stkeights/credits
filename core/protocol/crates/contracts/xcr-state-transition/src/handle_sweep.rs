@@ -81,6 +81,11 @@ pub struct AbandonedHandleSweep {
 /// Builds the exact deterministic [`WalRecord::ReleaseHandle`] records freeing abandoned handles
 /// at the seal moving the network to `next_epoch` at `seal_time_unix`.
 ///
+/// Uses [`LedgerState::abandoned_handles_with_dust_capped`] capped at
+/// [`xcr_state::MAX_HANDLE_EXPIRY_SCAN_PER_EPOCH`] handles per sweep with an epoch-derived
+/// deterministic rotating cursor when `state.handles.len() > MAX_HANDLE_EXPIRY_SCAN_PER_EPOCH`
+/// (`DA-P4-HIGH-05`), guaranteeing strictly `O(log N + MAX_HANDLE_EXPIRY_SCAN_PER_EPOCH)` work.
+///
 /// Returns an empty [`AbandonedHandleSweep`] when handle expiry is disabled in `rules` or
 /// `next_epoch` is not a multiple of [`HANDLE_SWEEP_EVERY_EPOCHS`].
 pub fn build_abandoned_handle_release_records(
@@ -92,13 +97,46 @@ pub fn build_abandoned_handle_release_records(
     if !rules.handle_expiry.is_on() || !next_epoch.is_multiple_of(HANDLE_SWEEP_EVERY_EPOCHS) {
         return AbandonedHandleSweep::default();
     }
-    let freed_names = state.abandoned_handles_with_dust(
+    let scan_cap = xcr_state::MAX_HANDLE_EXPIRY_SCAN_PER_EPOCH;
+    let cursor_buf: Option<[u8; 2]> = if state.handles.len() > scan_cap {
+        const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let cycle = next_epoch / HANDLE_SWEEP_EVERY_EPOCHS;
+        let slot = (cycle % (36 * 36 + 1)) as usize;
+        if slot == 0 {
+            None
+        } else {
+            let idx = slot - 1;
+            Some([ALPHABET[idx / 36], ALPHABET[idx % 36]])
+        }
+    } else {
+        None
+    };
+    let cursor_str = cursor_buf
+        .as_ref()
+        .and_then(|b| core::str::from_utf8(b).ok());
+    let (mut freed_names, next_cursor) = state.abandoned_handles_with_dust_capped(
         next_epoch,
         seal_time_unix,
         rules.handle_expiry.total_epochs(),
         rules.state_hygiene.dust_handle_max_dormancy_epochs,
         MAX_ABANDONED_HANDLES_PER_SWEEP,
+        scan_cap,
+        cursor_str,
     );
+    // If the rotating cursor landed past the lexicographically largest handle, wrap once from
+    // the beginning of the table while keeping total scanned handles strictly bounded by `scan_cap`.
+    if freed_names.is_empty() && cursor_str.is_some() && next_cursor.is_none() {
+        let (wrapped, _) = state.abandoned_handles_with_dust_capped(
+            next_epoch,
+            seal_time_unix,
+            rules.handle_expiry.total_epochs(),
+            rules.state_hygiene.dust_handle_max_dormancy_epochs,
+            MAX_ABANDONED_HANDLES_PER_SWEEP,
+            scan_cap,
+            None,
+        );
+        freed_names = wrapped;
+    }
     let records = freed_names
         .iter()
         .map(|name| WalRecord::ReleaseHandle {

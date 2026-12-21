@@ -209,30 +209,29 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
     rp.claimants.push(*claimant);
     let rem = rp.remaining_claims;
     let mut extra_records = Vec::new();
-    let (onboard, account_updates, msg) = if let Some(sp) = state.accounts.get(claimant) {
-        let Some(new_bal) = sp.state.balance.checked_add(each) else {
-            return reject(state, *drop_id, "overflow");
-        };
+    let mut accounts: BTreeMap<Address, Amount> = BTreeMap::new();
+    let mut stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
+    let (mut onboard, msg) = if state.accounts.contains_key(claimant) {
+        if let Err(err) =
+            credit_account_or_archived(state, &mut accounts, &mut stubs, claimant, each)
+        {
+            return reject(state, *drop_id, err);
+        }
         (
             None,
-            vec![(*claimant, new_bal)],
             format!(
                 "claimed {} from drop ({rem} claims remaining)",
                 each.format_symbolic()
             ),
         )
     } else if state.is_archived(claimant) {
-        let mut accounts: BTreeMap<Address, Amount> = BTreeMap::new();
-        let mut stubs: BTreeMap<Address, ArchivedAccountStub> = BTreeMap::new();
         if let Err(err) =
             credit_account_or_archived(state, &mut accounts, &mut stubs, claimant, each)
         {
             return reject(state, *drop_id, err);
         }
-        extra_records.extend(archive_stub_record(stubs));
         (
             None,
-            Vec::new(),
             format!(
                 "claimed {} from drop into archived stub ({rem} claims remaining)",
                 each.format_symbolic()
@@ -252,18 +251,44 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
         extra_records.extend(clear_rec);
         (
             Some((*claimant, *claimant_pubkey, st)),
-            Vec::new(),
             format!(
                 "auto-onboarded Pocket & claimed {} ({rem} claims remaining)",
                 each.format_symbolic()
             ),
         )
     };
+    // `DA-P4-HIGH-02`: Refund any locked state-rent bond when the final claim closes the drop.
+    if rem == 0
+        && let Some((bond_owner, bond_bits)) = state.locked_state_bond_with_owner(drop_id)
+    {
+        if let Some((addr, _, ref mut st)) = onboard
+            && addr == bond_owner
+        {
+            let Some(next_bal) = st.balance.checked_add(Amount::from_bits(bond_bits)) else {
+                return reject(state, *drop_id, "overflow on state bond refund");
+            };
+            st.balance = next_bal;
+        } else if let Err(err) = credit_account_or_archived(
+            state,
+            &mut accounts,
+            &mut stubs,
+            &bond_owner,
+            Amount::from_bits(bond_bits),
+        ) {
+            return reject(state, *drop_id, err);
+        }
+        extra_records.push(WalRecord::SetStateBondLockWithOwner {
+            object_id: *drop_id,
+            owner: bond_owner,
+            locked_bond_bits: 0,
+        });
+    }
+    extra_records.extend(archive_stub_record(stubs));
     write_drop_record(
         claim_tx,
         rp,
         onboard,
-        account_updates,
+        accounts.into_iter().collect(),
         extra_records,
         each,
         msg,

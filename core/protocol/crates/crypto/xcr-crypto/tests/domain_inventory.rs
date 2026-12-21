@@ -391,6 +391,13 @@ fn canonical_custody_uri_prefixes_and_domain_constants_are_exported_and_register
         xcr_crypto::DEX_BATCH_AUCTION_CLEAR_DOMAIN,
         xcr_crypto::POOL_ERA_REVIVAL_TX_DOMAIN,
         xcr_crypto::POOL_EMERGENCY_EXIT_TX_DOMAIN,
+        "XCR.P2P.PEER_SAMPLE.V1",
+        "XCR.HOLE_PUNCH.SESSION_NONCE.V1",
+        "XCR.SWARM.SELECTION_SEED.V1",
+        "XCR.SWARM.HTTPS_WAVE.V1",
+        "XCR.SWARM.HTTPS_BACKOFF.V1",
+        "XCR.SWARM.RAREST_TIE.V1",
+        "XCR.SELF_CHECK.GAMMA",
     ] {
         assert!(active.contains(tag), "constant domain {tag} not in ACTIVE");
     }

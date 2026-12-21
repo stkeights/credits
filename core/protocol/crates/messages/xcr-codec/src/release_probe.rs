@@ -531,7 +531,12 @@ fn wire_fields() -> Result<(), String> {
     round_trip("unique empty", &unique, &Vec::<u8>::new())?;
     round_trip("unique two", &unique, &vec![1u8, 2])?;
     let mut dup = Vec::new();
-    unique.put(&vec![1u8, 1], &mut dup);
+    List32(0..=2, U8).put(&vec![1u8, 1], &mut dup);
+    if unique.try_put(&vec![1u8, 1], &mut Vec::new())
+        != Err(crate::wire::WireError::InvalidStructure)
+    {
+        return fail("unique32 try_put accepted a repeated item");
+    }
     let mut unique_three = Vec::new();
     Unique32(0..=3, U8).put(&vec![1u8, 2, 3], &mut unique_three);
     if unique.try_put(&vec![1u8, 2, 3], &mut Vec::new()).is_ok() {

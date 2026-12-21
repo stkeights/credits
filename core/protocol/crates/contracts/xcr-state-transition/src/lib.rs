@@ -120,6 +120,8 @@ mod release_probe;
 pub use release_probe::release_probe;
 
 #[cfg(test)]
+mod fp3_hardening_tests;
+#[cfg(test)]
 mod pw5c_wiring_tests;
 
 use alloc::format;
@@ -134,7 +136,12 @@ use xcr_state::{LedgerState, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
 pub use account_ops::{execute_sponsored_register_account, sponsor_voucher_nullifier};
-pub use consensus_dispatch::{required_min_fee_bits, weight_scaled_fee};
+pub use consensus_dispatch::{
+    MAX_DA_SAMPLE_PROOF_DEPTH, MAX_DA_SAMPLES_PER_RPC, decode_archive_inclusion_proof,
+    decode_da_2d_cell_samples, decode_multisig_escape_shares, encode_archive_inclusion_proof,
+    encode_da_2d_cell_samples, encode_multisig_escape_shares, required_min_fee_bits,
+    weight_scaled_fee,
+};
 pub use domain_nullifier::DomainNullifier;
 pub use fast_pay::{SECS_PER_DAY, day_index};
 pub use handles::execute_sponsored_register_handle;

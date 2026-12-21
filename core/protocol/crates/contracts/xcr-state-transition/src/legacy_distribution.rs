@@ -288,14 +288,20 @@ fn holds_xcr(state: &LedgerState, owner: &Address) -> bool {
 
 /// The owners whose estates the seal opening `next_epoch` pays out: plans whose grace window has
 /// ended (selected in `O(log N + k_due)` via [`LedgerState::legacies_ready_to_finalize_capped`]),
-/// and finalized estates that have received XCR since (`S2-3.6`).
+/// and finalized estates that have received XCR since (`S2-3.6`, `DA-P4-HIGH-04` via
+/// [`LedgerState::finalized_legacy_with_xcr`]).
 pub fn estates_due_at(state: &LedgerState, next_epoch: EpochId) -> Vec<Address> {
     let mut due: BTreeSet<Address> = state
         .legacies_ready_to_finalize_capped(next_epoch.0, MAX_SWEEP_ITEMS_PER_SEAL)
         .into_iter()
         .map(|(owner, _)| owner)
         .collect();
-    for &owner in &state.finalized_legacy_owners {
+    let candidate_owners = if state.finalized_legacy_indices_in_sync() {
+        &state.finalized_legacy_with_xcr
+    } else {
+        &state.finalized_legacy_owners
+    };
+    for &owner in candidate_owners {
         if due.len() >= MAX_SWEEP_ITEMS_PER_SEAL {
             break;
         }

@@ -173,13 +173,14 @@ pub const MAX_OMR_DIGEST_BYTES: usize = 2 * 1024 * 1024;
 /// [`crate::rpc::NodeRpcResponse::OmrDigestChunk`] (`tag 160`, `CR-12`).
 pub const OMR_WIRE_CHUNK_BYTES: usize = xcr_crypto::omr::OMR_WIRE_CHUNK_BYTES;
 /// Maximum serialized byte length of a PRG-compressed `XOMRK2` [`xcr_crypto::omr::DetectionKey`]
-/// reassembled across [`crate::rpc::NodeRpcRequest::SubmitOmrHintChunk`] frames (`96 MiB`, `CR-12`).
+/// reassembled across [`crate::rpc::NodeRpcRequest::SubmitOmrHintChunk`] frames (canonical limit
+/// imported from [`xcr_crypto::omr::MAX_OMR_COMPRESSED_DK_BYTES`], bounded within `128 MiB`, `CR-12`).
 pub const MAX_OMR_COMPRESSED_DK_BYTES: usize = xcr_crypto::omr::MAX_OMR_COMPRESSED_DK_BYTES;
 /// Maximum serialized byte length of a chunked `b"XOMR"` [`xcr_crypto::omr::OmrDigest`] streamed
 /// across [`crate::rpc::NodeRpcResponse::OmrDigestChunk`] frames (`16 MiB`, `CR-12`).
 pub const MAX_OMR_DIGEST_CHUNKED_BYTES: usize = xcr_crypto::omr::MAX_OMR_DIGEST_CHUNKED_BYTES;
 /// Maximum chunks accepted for one chunked OMR detection key upload (`256`, covering up to
-/// `128 MiB >= 96 MiB` at `512 KiB`/chunk, `CR-12`).
+/// `128 MiB` at `512 KiB`/chunk, `CR-12`).
 pub const MAX_OMR_HINT_CHUNKS: u16 = 256;
 /// Maximum chunks accepted for one chunked OMR digest download (`256`, `CR-12`).
 pub const MAX_OMR_DIGEST_CHUNKS: u16 = 256;

@@ -328,11 +328,7 @@ pub fn bind_or_use(
             let fee_bound =
                 xcr_contracts::restricted_keys::restricted_key_signing_digest(chain, tx_id, *fee);
             let use_sig_ok = verify_restricted_key_sig(actor_pubkey, &fee_bound, signature_bytes);
-            if bound_pk != *actor_pubkey
-                || bound_role != *role
-                || expected != *tx_id
-                || !use_sig_ok
-                || (*role == KEY_ROLE_POLL_ONLY && !fee.is_zero())
+            if bound_pk != *actor_pubkey || bound_role != *role || expected != *tx_id || !use_sig_ok
             {
                 return reject(
                     state,
@@ -344,6 +340,9 @@ pub fn bind_or_use(
             if *role == KEY_ROLE_POLL_ONLY {
                 if !polls_enabled {
                     return reject(state, *tx_id, POLLS_NOT_ON_THIS_NETWORK);
+                }
+                if require_weight_fee(req, *fee, ctx).is_err() {
+                    return reject(state, *tx_id, "fee below weight-scaled minimum");
                 }
                 if !state.wallet_holds_xcr(owner) {
                     return reject(state, *tx_id, "voting in a poll requires a funded wallet");
@@ -357,6 +356,10 @@ pub fn bind_or_use(
                 if now_unix >= prop.deadline_unix {
                     return reject(state, *tx_id, "this poll has closed");
                 }
+                let new_owner_bal = match debit_balance_checked(state, owner, *fee) {
+                    Ok(b) => b,
+                    Err(err) => return reject(state, *tx_id, err),
+                };
                 if let Some(slot) = prop.votes.iter_mut().find(|(v, _)| v == owner) {
                     slot.1 = *vote_choice_or_side;
                 } else {
@@ -369,18 +372,19 @@ pub fn bind_or_use(
                     }
                     prop.votes.push((*owner, *vote_choice_or_side));
                 }
+                let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
                 records.push(WalRecord::UpsertRestrictedKey {
                     tx_id: *tx_id,
                     proxy_bind: None,
                     poll: Some(prop.clone()),
                     order_updates: Vec::new(),
                     asset_updates: Vec::new(),
-                    account_updates: Vec::new(),
-                    fee_burned: Amount::ZERO,
+                    account_updates: vec![(*owner, new_owner_bal)],
+                    fee_burned: fs.burned,
                 });
                 Change::receipt(
                     records,
-                    None,
+                    Some(fs),
                     *tx_id,
                     Amount::ZERO,
                     format!(

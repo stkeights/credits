@@ -268,18 +268,22 @@ impl<'a> EstateOverlay<'a> {
         owned.into_iter().collect()
     }
 
-    /// Returns all deeds currently owned by `owner` in ascending `deed_id` order.
+    /// Returns all deeds currently owned by `owner` in ascending `deed_id` order (`O(log N + k)`).
     pub(crate) fn owned_deeds(&self, owner: &Address) -> Vec<StoredDeed> {
         let mut owned: BTreeMap<Hash32, StoredDeed> = BTreeMap::new();
-        for (&deed_id, deed) in &self.base.deeds {
-            let current = self.deeds.get(&deed_id).unwrap_or(deed);
-            if current.owner == *owner {
-                owned.insert(deed_id, current.clone());
+        for deed_id in self.base.deeds_owned_by(owner) {
+            if let Some(base_deed) = self.base.deeds.get(&deed_id) {
+                let current = self.deeds.get(&deed_id).unwrap_or(base_deed);
+                if current.owner == *owner {
+                    owned.insert(deed_id, current.clone());
+                }
             }
         }
         for (&deed_id, deed) in &self.deeds {
-            if !self.base.deeds.contains_key(&deed_id) && deed.owner == *owner {
+            if deed.owner == *owner {
                 owned.insert(deed_id, deed.clone());
+            } else {
+                owned.remove(&deed_id);
             }
         }
         owned.into_values().collect()
@@ -314,8 +318,9 @@ impl<'a> EstateOverlay<'a> {
     }
 
     /// Returns legacy policy owners due for finalization or late-inflow sweep at `next_epoch`,
-    /// using the `O(log N + k_due)` [`LedgerState::legacies_ready_to_finalize_capped`] index and
-    /// `finalized_legacy_owners`, in ascending `Address` order (`S2-3.6`).
+    /// using the `O(log N + k_due)` [`LedgerState::legacies_ready_to_finalize_capped`] and
+    /// [`LedgerState::finalized_legacy_with_xcr`] indices, in ascending `Address` order
+    /// (`S2-3.6`, `DA-P4-HIGH-04`).
     pub(crate) fn due_estates(&self, next_epoch: EpochId) -> Vec<Address> {
         let mut due: BTreeSet<Address> = BTreeSet::new();
         let cap = MAX_SWEEP_ITEMS_PER_SEAL.saturating_add(self.legacy_states.len());
@@ -328,7 +333,12 @@ impl<'a> EstateOverlay<'a> {
                 due.insert(owner);
             }
         }
-        for &owner in &self.base.finalized_legacy_owners {
+        let finalized_candidates = if self.base.finalized_legacy_indices_in_sync() {
+            &self.base.finalized_legacy_with_xcr
+        } else {
+            &self.base.finalized_legacy_owners
+        };
+        for &owner in finalized_candidates {
             if due.len() >= cap {
                 break;
             }
@@ -343,6 +353,16 @@ impl<'a> EstateOverlay<'a> {
         for (&owner, st) in &self.legacy_states {
             if st.can_finalize(next_epoch.0)
                 || (st.is_finalized() && st.policy.is_some() && self.holds_xcr(&owner))
+            {
+                due.insert(owner);
+            }
+        }
+        // Any finalized estate whose balance was newly credited inside this overlay also qualifies.
+        for &owner in self.accounts.keys().chain(self.vaults.keys()) {
+            if let Some(current) = self.legacy_state(&owner)
+                && current.is_finalized()
+                && current.policy.is_some()
+                && self.holds_xcr(&owner)
             {
                 due.insert(owner);
             }

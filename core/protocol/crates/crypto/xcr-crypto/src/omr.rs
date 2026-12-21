@@ -42,7 +42,7 @@
 //!
 //! 1. **Negacyclic NTT & RNS Arithmetic**: Operates in `R_q = Z_q[X] / (X^N + 1)` over 50-bit
 //!    NTT-friendly primes `q_k ≡ 1 (mod 2^15)` using exact `u128` modular products, Cooley–Tukey /
-//!    Gentleman–Sande negacyclic NTTs, and a fixed-width 384-bit unsigned integer (`BigU`) for
+//!    Gentleman–Sande negacyclic NTTs, and a fixed-width 512-bit unsigned integer (`BigU`) for
 //!    exact Garner CRT reconstruction and `round(t * x / Q)` scaling (zero floating point, zero
 //!    heap bigints).
 //! 2. **RNS-BFV Homomorphic Encryption**: Scale-invariant BFV with ternary secrets, centered
@@ -71,13 +71,13 @@
 //!
 //! # Security Parameters
 //!
-//! - [`OmrParams::PRODUCTION`]: `t = 257`, `N = 16384`, 6-limb 50-bit RNS (`log2 Q ≈ 300`,
-//!   `log2(Q * p_0) ≈ 350 < 411`), ternary BFV secret, `eta = 2` (>140-bit post-quantum RLWE
+//! - [`OmrParams::PRODUCTION`]: `t = 257`, `N = 16384`, 7-limb 50-bit RNS (`log2 Q ≈ 350`,
+//!   `log2(Q * p_0) ≈ 400 <= 411`), ternary BFV secret, `eta = 2` (>=128-bit post-quantum RLWE
 //!   security). PVW `n = 512, m = 512, ell = 8, r_max = 28, pvw_r_weight = 48` (276.5-bit sparse
 //!   ternary entropy, false-negative rate `≈ 1.5e-8 << 10^-6`, false-positive rate
 //!   `(57/257)^8 ≈ 5.87e-6`, multiplicative depth `8 + 3 = 11`).
-//! - [`OmrParams::PRODUCTION_LOW_FP`]: Same with `ell = 12` (depth `12`, FN rate `≈ 2.3e-8`,
-//!   FP rate `≈ 1.42e-8`).
+//! - [`OmrParams::PRODUCTION_LOW_FP`]: Same 7-limb RNS with `ell = 12` (depth `12`, FN rate
+//!   `≈ 2.3e-8`, FP rate `≈ 1.42e-8`).
 //! - [`OmrParams::TEST_FAST`]: **Toy parameters for unit testing only — NOT secure.**
 
 #![forbid(unsafe_code)]
@@ -114,8 +114,9 @@ pub const DOMAIN_OMR_PRG_KEY_EXPAND: &str = "XCR.OMR.PRG_KEY_EXPAND.V1";
 pub const OMR_COMPRESSED_DK_MAGIC: [u8; 6] = *b"XOMRK2";
 /// Maximum wire chunk size (`512 KiB`) for streaming large OMR detection keys and digests.
 pub const OMR_WIRE_CHUNK_BYTES: usize = 524_288;
-/// Maximum serialized byte length accepted for a PRG-compressed [`DetectionKey`] (`96 MiB`).
-pub const MAX_OMR_COMPRESSED_DK_BYTES: usize = 96 * 1024 * 1024;
+/// Maximum serialized byte length accepted for a PRG-compressed [`DetectionKey`] (`128 MiB`,
+/// covering 7-limb `PRODUCTION` ~112.9 MiB and `PRODUCTION_LOW_FP` ~116.4 MiB with headroom).
+pub const MAX_OMR_COMPRESSED_DK_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum serialized byte length accepted for a chunked [`OmrDigest`] (`16 MiB`).
 pub const MAX_OMR_DIGEST_CHUNKED_BYTES: usize = 16 * 1024 * 1024;
 
@@ -134,7 +135,7 @@ pub const OMR_AUTH_BYTES: usize = OMR_TAG_EPHEMERAL_PK_BYTES + OMR_TAG_KEM_CT_BY
 /// Maximum supported BFV ring degree (`2^14 = 16384`).
 pub const MAX_BFV_N: usize = 16_384;
 /// Maximum number of primary 50-bit RNS limbs in `Q`.
-pub const MAX_RNS_LIMBS: usize = 6;
+pub const MAX_RNS_LIMBS: usize = 7;
 /// Maximum payload byte length accepted during serialization/deserialization.
 pub const MAX_PAYLOAD_BYTES: usize = 4096;
 /// Maximum `k_max` accepted during serialization/deserialization.
@@ -143,13 +144,14 @@ pub const MAX_K_MAX: usize = 1024;
 pub const MAX_BATCH_LEN: usize = 65_536;
 
 /// Verified 50-bit NTT-friendly primes `q_k ≡ 1 (mod 2^15)` supporting all `N <= 16384`.
-pub const CANONICAL_MODULI_50: [u64; 6] = [
+pub const CANONICAL_MODULI_50: [u64; 7] = [
     1_125_899_908_022_273,
     1_125_899_908_612_097,
     1_125_899_909_038_081,
     1_125_899_909_398_529,
     1_125_899_910_316_033,
     1_125_899_911_168_001,
+    1_125_899_911_200_769,
 ];
 
 const WIRE_MAGIC: [u8; 4] = *b"XOMR";
@@ -302,10 +304,11 @@ fn find_primitive_2n_root(n: usize, q: u64) -> Result<u64, OmrError> {
     Err(OmrError::Arithmetic("failed to find primitive 2N-th root"))
 }
 
-/// Fixed-width 448-bit unsigned integer (7 little-endian `u64` limbs).
+/// Fixed-width 512-bit unsigned integer (8 little-endian `u64` limbs).
 ///
-/// Sufficient for up to 7 50-bit primes (350 bits) plus `2 * t` rounding headroom without overflow.
-const BIG_LIMBS: usize = 7;
+/// Sufficient for 7 primary 50-bit primes (`Q ≈ 2^350`), 8 auxiliary 50-bit primes (`P ≈ 2^400`),
+/// and `2 * t` rounding headroom without overflow.
+const BIG_LIMBS: usize = 8;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct BigU([u64; BIG_LIMBS]);
@@ -330,7 +333,7 @@ impl PartialOrd for BigU {
 
 impl BigU {
     const fn from_u64(v: u64) -> Self {
-        Self([v, 0, 0, 0, 0, 0, 0])
+        Self([v, 0, 0, 0, 0, 0, 0, 0])
     }
 
     fn add(&self, rhs: &Self) -> Self {
@@ -475,7 +478,7 @@ fn round_mul_div(u: &BigU, t: u64, modulus: &BigU) -> u64 {
     num.div_small(&den)
 }
 
-/// Precomputed Garner CRT context for up to 6 pairwise-coprime 50-bit primes.
+/// Precomputed Garner CRT context for up to 8 pairwise-coprime 50-bit primes.
 #[derive(Clone, Debug)]
 struct CrtBasis {
     moduli: Vec<u64>,
@@ -1013,7 +1016,7 @@ impl BfvParams {
             ));
         }
         if self.moduli.is_empty() || self.moduli.len() > MAX_RNS_LIMBS {
-            return Err(OmrError::InvalidParams("BFV moduli count must be in 1..=6"));
+            return Err(OmrError::InvalidParams("BFV moduli count must be in 1..=7"));
         }
         if self.eta == 0 || self.eta > 8 {
             return Err(OmrError::InvalidParams("BFV eta must be in 1..=8"));
@@ -1406,6 +1409,24 @@ impl BfvContext {
         )
     }
 
+    /// Encodes a plaintext coefficient `m ∈ Z_t` into centered BFV scaled form modulo `q_k`:
+    /// `Delta * mv` when `mv <= t / 2`, else `-Delta * (t - mv) mod q_k`.
+    ///
+    /// Centering eliminates `~7` bits of wrap noise on small negative plaintext values such as
+    /// `s = -1 ≡ t - 1 (mod t)` with zero wire-format change.
+    #[inline]
+    fn encode_scaled_centered(&self, m: u64, limb_idx: usize) -> u64 {
+        let t = self.params.t;
+        let mv = m % t;
+        let q = self.params.moduli[limb_idx];
+        let delta = self.delta_mod_q[limb_idx];
+        if mv <= t / 2 {
+            mul_mod(delta, mv, q)
+        } else {
+            neg_mod(mul_mod(delta, t - mv, q), q)
+        }
+    }
+
     /// Secret-key BFV encryption using a PRG-expanded uniform `c1` polynomial so `c1` can be
     /// omitted from PRG-compressed [`DetectionKey`] encodings and re-expanded from `a_seed`.
     fn encrypt_pt_symmetric_with_a(
@@ -1424,11 +1445,9 @@ impl BfvContext {
         let c1_s = c1.mul_coeff_rhs_ntt(s_rns_ntt, &self.q_tables);
         let mut c0 = c1_s.add(&e_rns, moduli).neg(moduli);
         for (k, &q) in moduli.iter().enumerate() {
-            let delta = self.delta_mod_q[k];
             let limb = c0.limb_mut(k);
             for (dst, &m) in limb.iter_mut().zip(pt.coeffs.iter()) {
-                let mv = m % self.params.t;
-                *dst = add_mod(*dst, mul_mod(delta, mv, q), q);
+                *dst = add_mod(*dst, self.encode_scaled_centered(m, k), q);
             }
         }
         BfvCiphertext { c0, c1 }
@@ -1552,11 +1571,9 @@ impl BfvContext {
         let c1 = pk.a.mul_coeff(&u_rns, &self.q_tables).add(&e1_rns, moduli);
 
         for (k, &q) in moduli.iter().enumerate() {
-            let delta = self.delta_mod_q[k];
             let limb = c0.limb_mut(k);
             for (dst, &m) in limb.iter_mut().zip(pt.coeffs.iter()) {
-                let mv = m % self.params.t;
-                *dst = add_mod(*dst, mul_mod(delta, mv, q), q);
+                *dst = add_mod(*dst, self.encode_scaled_centered(m, k), q);
             }
         }
         BfvCiphertext { c0, c1 }
@@ -1584,14 +1601,13 @@ impl BfvContext {
         self.encrypt_pt_from_seed(pk, &BfvPlaintext { coeffs }, seed)
     }
 
-    /// Returns a noiseless trivial encryption of scalar `m ∈ F_t` (`(Delta * m, 0)`).
+    /// Returns a noiseless trivial encryption of scalar `m ∈ F_t` (`(±Delta * |m_centered|, 0)`).
     #[must_use]
     pub fn trivial_scalar(&self, m: u64) -> BfvCiphertext {
-        let mv = m % self.params.t;
         let mut c0 = RnsPoly::zero(self.params.n, self.params.moduli.len());
         let c1 = RnsPoly::zero(self.params.n, self.params.moduli.len());
-        for (k, &q) in self.params.moduli.iter().enumerate() {
-            c0.limb_mut(k)[0] = mul_mod(self.delta_mod_q[k], mv, q);
+        for k in 0..self.params.moduli.len() {
+            c0.limb_mut(k)[0] = self.encode_scaled_centered(m, k);
         }
         BfvCiphertext { c0, c1 }
     }
@@ -1657,20 +1673,19 @@ impl BfvContext {
         }
     }
 
-    /// Homomorphic addition with a plaintext polynomial `ct + pt`.
+    /// Homomorphic addition with a plaintext polynomial `ct + pt` (centered plaintext encoding).
     #[must_use]
     pub fn add_plain(&self, ct: &BfvCiphertext, pt: &BfvPlaintext) -> BfvCiphertext {
         let mut out = ct.clone();
         for (k, &q) in self.params.moduli.iter().enumerate() {
-            let delta = self.delta_mod_q[k];
             for (dst, &m) in out.c0.limb_mut(k).iter_mut().zip(pt.coeffs.iter()) {
-                *dst = add_mod(*dst, mul_mod(delta, m % self.params.t, q), q);
+                *dst = add_mod(*dst, self.encode_scaled_centered(m, k), q);
             }
         }
         out
     }
 
-    /// Homomorphic addition with a constant scalar `ct + s`.
+    /// Homomorphic addition with a constant scalar `ct + s` (centered plaintext encoding).
     #[must_use]
     pub fn add_plain_scalar(&self, ct: &BfvCiphertext, s: u64) -> BfvCiphertext {
         let sv = s % self.params.t;
@@ -1680,12 +1695,12 @@ impl BfvContext {
         let mut out = ct.clone();
         for (k, &q) in self.params.moduli.iter().enumerate() {
             let c00 = &mut out.c0.limb_mut(k)[0];
-            *c00 = add_mod(*c00, mul_mod(self.delta_mod_q[k], sv, q), q);
+            *c00 = add_mod(*c00, self.encode_scaled_centered(sv, k), q);
         }
         out
     }
 
-    /// Homomorphic `s - ct` for a constant scalar `s ∈ F_t`.
+    /// Homomorphic `s - ct` for a constant scalar `s ∈ F_t` (centered plaintext encoding).
     #[must_use]
     pub fn sub_from_plain_scalar(&self, s: u64, ct: &BfvCiphertext) -> BfvCiphertext {
         let sv = s % self.params.t;
@@ -1693,7 +1708,7 @@ impl BfvContext {
         let c1 = ct.c1.neg(self.params.moduli);
         if sv != 0 {
             for (k, &q) in self.params.moduli.iter().enumerate() {
-                c0.limb_mut(k)[0] = add_mod(c0.limb(k)[0], mul_mod(self.delta_mod_q[k], sv, q), q);
+                c0.limb_mut(k)[0] = add_mod(c0.limb(k)[0], self.encode_scaled_centered(sv, k), q);
             }
         }
         BfvCiphertext { c0, c1 }
@@ -1995,10 +2010,10 @@ pub struct OmrParams {
 }
 
 impl OmrParams {
-    /// Production parameters (>140-bit post-quantum RLWE security, `< 10^-6` FN rate, `< 10^-5` FP
+    /// Production parameters (>=128-bit post-quantum RLWE security, `< 10^-6` FN rate, `< 10^-5` FP
     /// rate).
     ///
-    /// - BFV: `N = 16384`, `t = 257`, 6-limb 50-bit RNS (`log2 Q ≈ 300`, `log2(Q * p_0) ≈ 350 <<
+    /// - BFV: `N = 16384`, `t = 257`, 7-limb 50-bit RNS (`log2 Q ≈ 350`, `log2(Q * p_0) ≈ 400 <=
     ///   411`), ternary `s`, `eta = 2`.
     /// - PVW: `n = 512`, `m = 512`, `ell = 8`, `r_max = 28`, `eta = 1`, `e2_eta = 1`,
     ///   `pvw_r_weight = 48` (276.5-bit clue randomness entropy).
@@ -2006,7 +2021,8 @@ impl OmrParams {
     ///   rate `1.9e-9`, 8-lane FN rate `1.5e-8 << 10^-6`.
     /// - False-positive rate per non-matching clue: `(57 / 257)^8 ≈ 5.87e-6` (~0.38 FPs per 65,536
     ///   items, filtered by hybrid `X25519 + ML-KEM-768` 64-bit integrity tags during recovery).
-    /// - Multiplicative depth: `ceil(log2 128) + 1 + ceil(log2 8) = 11`.
+    /// - Multiplicative depth: `ceil(log2 128) + 1 + ceil(log2 8) = 11` (`~50+` bits of noise
+    ///   headroom below `Q / (2t)` even at worst-case `M = 65,536, payload = 4,096 B, k_max = 1`).
     pub const PRODUCTION: Self = Self {
         bfv: BfvParams {
             n: 16_384,
@@ -2024,7 +2040,7 @@ impl OmrParams {
     };
 
     /// Production parameters with `ell = 12` for ultra-low false-positive rate (`≈ 1.42e-8`,
-    /// FN rate `≈ 2.3e-8`, depth `12`).
+    /// FN rate `≈ 2.3e-8`, depth `12`, 7-limb RNS with `~30+` bits of noise headroom).
     pub const PRODUCTION_LOW_FP: Self = Self {
         pvw_ell: 12,
         ..Self::PRODUCTION
@@ -2089,9 +2105,9 @@ impl OmrParams {
                 "production BFV ring degree N must be >= 16384",
             ));
         }
-        if self.bfv.moduli.len() < 6 {
+        if self.bfv.moduli.len() < 7 {
             return Err(OmrError::InvalidParams(
-                "production BFV must have >= 6 RNS limbs",
+                "production BFV must have >= 7 RNS limbs",
             ));
         }
         // Explicit HE-Standard 128-bit RLWE security cap on `log2(Q * p_0)` vs ring degree `N`
@@ -5308,7 +5324,8 @@ mod tests {
             .validate_production_security()
             .unwrap();
         assert_eq!(OmrParams::PRODUCTION.bfv.n, 16_384);
-        assert_eq!(OmrParams::PRODUCTION.bfv.moduli.len(), 6);
+        assert_eq!(OmrParams::PRODUCTION.bfv.moduli.len(), 7);
+        assert_eq!(OmrParams::PRODUCTION_LOW_FP.bfv.moduli.len(), 7);
         assert_eq!(OmrParams::PRODUCTION.bfv.t, 257);
         assert_eq!(OmrParams::PRODUCTION.bfv.eta, 2);
         assert_eq!(OmrParams::PRODUCTION.pvw_n, 512);
@@ -5316,7 +5333,7 @@ mod tests {
         assert_eq!(OmrParams::PRODUCTION.pvw_ell, 8);
         assert_eq!(OmrParams::PRODUCTION.pvw_r_weight, 48);
         assert_eq!(OMR_WIRE_CHUNK_BYTES, 524_288);
-        assert_eq!(MAX_OMR_COMPRESSED_DK_BYTES, 96 * 1024 * 1024);
+        assert_eq!(MAX_OMR_COMPRESSED_DK_BYTES, 128 * 1024 * 1024);
         assert_eq!(MAX_OMR_DIGEST_CHUNKED_BYTES, 16 * 1024 * 1024);
 
         // Reject N = 8192, L = 5 (fails both BFV noise budget and 128-bit RLWE security).
@@ -5337,8 +5354,8 @@ mod tests {
         };
         assert!(WEAK_N8192_L5.validate_production_security().is_err());
 
-        // Reject N = 16384, L = 5 (insufficient RNS limb floor for production depth).
-        const WEAK_N16384_L5: OmrParams = OmrParams {
+        // Reject N = 16384, L = 6 (DA-P1-1: 6 limbs overflows BFV noise budget at depth 11-12).
+        const WEAK_N16384_L6: OmrParams = OmrParams {
             bfv: BfvParams {
                 moduli: &[
                     CANONICAL_MODULI_50[0],
@@ -5346,12 +5363,13 @@ mod tests {
                     CANONICAL_MODULI_50[2],
                     CANONICAL_MODULI_50[3],
                     CANONICAL_MODULI_50[4],
+                    CANONICAL_MODULI_50[5],
                 ],
                 ..OmrParams::PRODUCTION.bfv
             },
             ..OmrParams::PRODUCTION
         };
-        assert!(WEAK_N16384_L5.validate_production_security().is_err());
+        assert!(WEAK_N16384_L6.validate_production_security().is_err());
 
         // Reject N = 16384, L = 9 (excessive log2(Q * p_0) > 411 violates 128-bit RLWE bound!).
         const EXCESSIVE_MODULI_9: [u64; 9] = [
@@ -5361,9 +5379,9 @@ mod tests {
             CANONICAL_MODULI_50[3],
             CANONICAL_MODULI_50[4],
             CANONICAL_MODULI_50[5],
-            1_125_899_912_118_273,
-            1_125_899_912_544_257,
-            1_125_899_913_625_601,
+            CANONICAL_MODULI_50[6],
+            1_125_899_911_364_609,
+            1_125_899_912_052_737,
         ];
         const EXCESSIVE_N16384_L9: OmrParams = OmrParams {
             bfv: BfvParams {
@@ -5381,21 +5399,21 @@ mod tests {
             ))
         );
 
-        // Verify compressed total byte size for PRODUCTION (~85.5 MiB / 89.7 MB) stays strictly
-        // below MAX_OMR_COMPRESSED_DK_BYTES (96 MiB) using the exact 25 + l*8 header formula.
-        let prod_body = DetectionKey::compressed_body_bytes(&OmrParams::PRODUCTION).unwrap();
-        let prod_total = OMR_COMPRESSED_DK_MAGIC.len()
-            + 25
-            + OmrParams::PRODUCTION.bfv.moduli.len() * 8
-            + prod_body;
-        assert!(
-            prod_total > 84 * 1024 * 1024 && prod_total < MAX_OMR_COMPRESSED_DK_BYTES,
-            "PRODUCTION compressed total size {prod_total} out of expected range (< 96 MiB)"
-        );
+        // Verify compressed total byte size for PRODUCTION (~112.9 MiB) and PRODUCTION_LOW_FP
+        // (~116.4 MiB) stay strictly below MAX_OMR_COMPRESSED_DK_BYTES (128 MiB).
+        for prod in [OmrParams::PRODUCTION, OmrParams::PRODUCTION_LOW_FP] {
+            let prod_body = DetectionKey::compressed_body_bytes(&prod).unwrap();
+            let prod_total =
+                OMR_COMPRESSED_DK_MAGIC.len() + 25 + prod.bfv.moduli.len() * 8 + prod_body;
+            assert!(
+                prod_total > 110 * 1024 * 1024 && prod_total < MAX_OMR_COMPRESSED_DK_BYTES,
+                "production compressed total size {prod_total} out of expected range (< 128 MiB)"
+            );
+        }
 
-        // 2. Verify 6-limb t=257 depth-11 BFV noise margin (real detect + recover) and exact
+        // 2. Verify 7-limb t=257 depth-11 BFV noise margin (real detect + recover) and exact
         //    XOMRK2 compressed byte count (`out.len() == header_est + body_len`).
-        const DEPTH11_6LIMB: OmrParams = OmrParams {
+        const DEPTH11_7LIMB: OmrParams = OmrParams {
             bfv: BfvParams {
                 n: 64,
                 t: 257,
@@ -5410,14 +5428,14 @@ mod tests {
             pvw_e2_eta: 1,
             pvw_r_weight: 48,
         };
-        let (sk6, ck6, dk6) = keygen_from_seed(DEPTH11_6LIMB, [0x91; 32]).unwrap();
-        let (_, ck6_other, _) = keygen_from_seed(DEPTH11_6LIMB, [0x92; 32]).unwrap();
+        let (sk6, ck6, dk6) = keygen_from_seed(DEPTH11_7LIMB, [0x91; 32]).unwrap();
+        let (_, ck6_other, _) = keygen_from_seed(DEPTH11_7LIMB, [0x92; 32]).unwrap();
         let dk6_comp = dk6.to_compressed_bytes().unwrap();
         let dk6_uncomp = dk6.to_bytes();
         let expected_dk6_total = OMR_COMPRESSED_DK_MAGIC.len()
             + 25
-            + DEPTH11_6LIMB.bfv.moduli.len() * 8
-            + DetectionKey::compressed_body_bytes(&DEPTH11_6LIMB).unwrap();
+            + DEPTH11_7LIMB.bfv.moduli.len() * 8
+            + DetectionKey::compressed_body_bytes(&DEPTH11_7LIMB).unwrap();
         assert_eq!(dk6_comp.len(), expected_dk6_total);
         assert_eq!(&dk6_comp[..6], &OMR_COMPRESSED_DK_MAGIC);
         assert!(
@@ -5427,7 +5445,7 @@ mod tests {
             dk6_uncomp.len()
         );
         let dk6_rt =
-            DetectionKey::from_compressed_bytes_for_params(&dk6_comp, &DEPTH11_6LIMB).unwrap();
+            DetectionKey::from_compressed_bytes_for_params(&dk6_comp, &DEPTH11_7LIMB).unwrap();
         assert_eq!(dk6_rt, dk6);
         assert_eq!(dk6_rt.a_seed, dk6.a_seed);
         assert_eq!(dk6_rt.to_bytes(), dk6_uncomp);
@@ -5507,5 +5525,165 @@ mod tests {
                 "compressed detection key length mismatch"
             ))
         ));
+    }
+
+    #[test]
+    fn da_p1_tg2_production_n16384_l7_bfv_noise_margin_and_decryption_headroom() {
+        // Real `N = 16,384, L = 7` BFV noise-margin & decryption regression test (`DA-P1-1` /
+        // `DA-P1-TG2`): proves BOTH `OmrParams::PRODUCTION` (`ell = 8`, depth 11) and
+        // `OmrParams::PRODUCTION_LOW_FP` (`ell = 12`, depth 12) decrypt cleanly through full
+        // PVW dot-product -> 14-step Galois trace -> diff^2 -> degree-128 Paterson-Stockmeyer ->
+        // lane product tree -> 4 KiB payload bucket compression, with `>= 20` bits of exact
+        // invariant-noise headroom below `Q / (2t)` even after reserving worst-case `M = 65,536`
+        // batch accumulation (`+8` bits for `sqrt(65,536) = 256`).
+        let prod = OmrParams::PRODUCTION;
+        let low_fp = OmrParams::PRODUCTION_LOW_FP;
+        assert_eq!(prod.bfv, low_fp.bfv);
+        assert_eq!(prod.bfv.n, 16_384);
+        assert_eq!(prod.bfv.moduli.len(), 7);
+        assert_eq!(prod.bfv.t, 257);
+
+        let ctx = BfvContext::new(prod.bfv).unwrap();
+        let n = prod.bfv.n;
+        let t = prod.bfv.t;
+        let l = prod.bfv.moduli.len();
+
+        // Exact decryption threshold `floor(Q / (2t))`:
+        let (q_over_2t, _) = ctx.q_crt.product.div_rem_u64(2 * t);
+        let limit_bits = q_over_2t.bit_len();
+        assert!(
+            limit_bits >= 340,
+            "7-limb 50-bit Q/(2t) must provide >= 340 bits, got {limit_bits}"
+        );
+
+        let mut rng = prg_reader(b"DA_P1_TG2_N16384", &[0x5a; 32]);
+        let (bfv_sk, _pk_bfv, rlk, s_rns_ntt, s_ext_ntt) =
+            ctx.keygen_from_seed_with_a_seed([0x11; 32], &[0x22; 32], &prod);
+        let galois_keys = ctx.keygen_galois_trace_keys_with_a_seed(
+            &bfv_sk,
+            &s_ext_ntt,
+            &mut rng,
+            &[0x22; 32],
+            &prod,
+        );
+
+        // Encrypt 1 full 512-row ternary PVW secret lane using exact production symmetric path
+        // (with centered plaintext encoding `s = -1 -> -Delta`).
+        let pvw_s = sample_ternary_vec(&mut rng, prod.pvw_n);
+        let mut s_coeffs = vec![0u64; n];
+        for r in 0..prod.pvw_n {
+            s_coeffs[r] = (pvw_s[r] as i64).rem_euclid(t as i64) as u64;
+        }
+        let dk_lane0 = ctx.encrypt_pt_symmetric_with_a(
+            &s_rns_ntt,
+            &BfvPlaintext { coeffs: s_coeffs },
+            expand_dk_c1(&[0x22; 32], &prod, 0),
+            &mut rng,
+        );
+
+        // Helper measuring exact max invariant noise `||c0 + c1*s - Delta*m_centered||_inf` in bits
+        // across all `N = 16,384` polynomial coefficients.
+        let measure_noise_bits = |ct: &BfvCiphertext, expected_pt: &[u64]| -> u32 {
+            let phase = ct
+                .c1
+                .mul_coeff(&bfv_sk.s_rns, &ctx.q_tables)
+                .add(&ct.c0, ctx.params.moduli);
+            let mut max_bits = 0u32;
+            let mut res = [0u64; MAX_RNS_LIMBS];
+            for (i, &exp_val) in expected_pt.iter().enumerate().take(n) {
+                let m = exp_val % t;
+                for (k, slot) in res[..l].iter_mut().enumerate() {
+                    let q = ctx.params.moduli[k];
+                    let scaled_m = ctx.encode_scaled_centered(m, k);
+                    *slot = sub_mod(phase.limb(k)[i], scaled_m, q);
+                }
+                let (mag, _neg) = ctx.q_crt.reconstruct_centered(&res[..l]);
+                let bits = mag.bit_len();
+                if bits > max_bits {
+                    max_bits = bits;
+                }
+            }
+            max_bits
+        };
+
+        // Construct a realistic PVW clue vector `a` (`pvw_n = 512`) and matching residual `e = 12`
+        // (`|e| <= r_max = 28`).
+        let mut clue_a = Vec::with_capacity(prod.pvw_n);
+        let mut true_dot: i64 = 0;
+        for &sv in &pvw_s {
+            let av = sample_uniform_u64(&mut rng, t);
+            clue_a.push(av as u16);
+            true_dot += (av as i64) * (sv as i64);
+        }
+        let residual_err: i64 = 12;
+        let clue_b = (true_dot + residual_err).rem_euclid(t as i64) as u64;
+
+        // Exact `eval_clue_indicator` step 1..5: reversed `a * N^{-1} mod t` -> mul_plain ->
+        // 14-step Galois trace -> `b - dot` -> `diff^2` -> deg-128 Paterson-Stockmeyer.
+        let inv_n = mod_inv_prime((n as u64) % t, t);
+        let mut a_rev = vec![0u64; n];
+        a_rev[0] = mul_mod((clue_a[0] as u64) % t, inv_n, t);
+        for r in 1..prod.pvw_n {
+            let scaled = mul_mod((clue_a[r] as u64) % t, inv_n, t);
+            a_rev[n - r] = neg_mod(scaled, t);
+        }
+        let dot_packed = ctx.mul_plain(&dk_lane0, &BfvPlaintext { coeffs: a_rev });
+        let dot = ctx.galois_trace(&dot_packed, &galois_keys).unwrap();
+        let diff = ctx.sub_from_plain_scalar(clue_b, &dot);
+        assert_eq!(ctx.decrypt_scalar(&bfv_sk, &diff), residual_err as u64);
+
+        let even_poly = range_indicator_even_poly(t, prod.r_max);
+        let y = ctx.try_mul_ct(&diff, &diff, &rlk).unwrap();
+        let lane_bit = eval_poly_paterson_stockmeyer(&ctx, &rlk, &y, &even_poly);
+        assert_eq!(ctx.decrypt_scalar(&bfv_sk, &lane_bit), 1);
+
+        // Depth-11 (`PRODUCTION`, `ell = 8`: 3 product-tree levels) and Depth-12
+        // (`PRODUCTION_LOW_FP`, `ell = 12`: 4 product-tree levels; using `w_prod * w_prod` is an
+        // upper bound on `ell = 12`'s `(depth-11 * depth-10)` final multiply!).
+        let d9 = ctx.try_mul_ct(&lane_bit, &lane_bit, &rlk).unwrap();
+        let d10 = ctx.try_mul_ct(&d9, &d9, &rlk).unwrap();
+        let w_prod = ctx.try_mul_ct(&d10, &d10, &rlk).unwrap();
+        let w_low_fp = ctx.try_mul_ct(&w_prod, &w_prod, &rlk).unwrap();
+
+        assert_eq!(ctx.decrypt_scalar(&bfv_sk, &w_prod), 1);
+        assert_eq!(ctx.decrypt_scalar(&bfv_sk, &w_low_fp), 1);
+
+        // Apply worst-case 4 KiB payload + 1,128 B auth trailer bucket compression (`4 + 5,224`
+        // full-scale centered `F_257` symbols, worst-case `|s| = 128`).
+        let bucket_slots = 4 + MAX_PAYLOAD_BYTES + OMR_AUTH_BYTES;
+        let mut bucket_coeffs = vec![0u64; n];
+        for (i, slot) in bucket_coeffs[..bucket_slots].iter_mut().enumerate() {
+            // Alternating max-magnitude centered symbols `+128` and `-128 ≡ 129 (mod 257)`.
+            *slot = if i % 2 == 0 { 128 } else { 129 };
+        }
+        let bucket_pt = BfvPlaintext {
+            coeffs: bucket_coeffs.clone(),
+        };
+
+        let bucket_prod = ctx.mul_plain(&w_prod, &bucket_pt);
+        let bucket_low_fp = ctx.mul_plain(&w_low_fp, &bucket_pt);
+
+        assert_eq!(ctx.decrypt_pt(&bfv_sk, &bucket_prod).coeffs, bucket_coeffs);
+        assert_eq!(
+            ctx.decrypt_pt(&bfv_sk, &bucket_low_fp).coeffs,
+            bucket_coeffs
+        );
+
+        let noise_prod_bits = measure_noise_bits(&bucket_prod, &bucket_coeffs);
+        let noise_low_fp_bits = measure_noise_bits(&bucket_low_fp, &bucket_coeffs);
+
+        // Even after reserving `+8` bits for worst-case `M = 65,536` batch accumulation
+        // (`sqrt(65,536) = 256` independent items summing into a bucket), BOTH profiles MUST
+        // retain `>= 20` bits of invariant-noise headroom below `Q / (2t)`.
+        let headroom_prod = limit_bits.saturating_sub(noise_prod_bits);
+        let headroom_low_fp = limit_bits.saturating_sub(noise_low_fp_bits);
+        assert!(
+            headroom_prod >= 28,
+            "PRODUCTION N=16384 L=7 4KiB headroom too small: noise={noise_prod_bits}b, limit={limit_bits}b, headroom={headroom_prod}b"
+        );
+        assert!(
+            headroom_low_fp >= 28,
+            "PRODUCTION_LOW_FP N=16384 L=7 4KiB headroom too small: noise={noise_low_fp_bits}b, limit={limit_bits}b, headroom={headroom_low_fp}b"
+        );
     }
 }

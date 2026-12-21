@@ -124,6 +124,19 @@ pub const MAX_BENCODE_DEPTH: usize = 16;
 /// Maximum bencode items accepted in one KRPC packet.
 pub const MAX_BENCODE_ITEMS: usize = 512;
 
+/// Default persistent filename for cached responsive BitTorrent DHT routers (`[S3-01]`).
+pub const DHT_ROUTERS_FILE: &str = "dht_routers.bin";
+/// Maximum responsive DHT router contacts persisted in [`DHT_ROUTERS_FILE`].
+pub const MAX_PERSISTED_DHT_ROUTERS: usize = 256;
+/// Hard byte cap when reading [`DHT_ROUTERS_FILE`] from disk (`256 * 19 + 15 = 4,879 B`).
+pub const MAX_DHT_ROUTERS_FILE_BYTES: usize = 16 * 1024;
+/// 4-byte wire magic for persistent Mainline DHT router cache files (`"XDR1"`).
+pub const DHT_ROUTERS_MAGIC: [u8; 4] = *b"XDR1";
+/// Current wire version for `XDR1` Mainline DHT router cache files (`1`).
+pub const DHT_ROUTERS_VERSION: u8 = 1;
+/// Domain tag for the 8-byte integrity digest authenticating `XDR1` router cache files.
+pub const DHT_ROUTERS_CHECKSUM_DOMAIN: &str = "XCR.MAINLINE_DHT.ROUTER_CACHE.V1";
+
 /// Domain tag for daily rotating BEP-5 `info_hash` derivation.
 pub const DHT_RENDEZVOUS_DOMAIN: &str = "XCR.SERVERLESS.DHT_RENDEZVOUS.V1";
 /// Domain tag for epoch-salted sharded dual-stack Mainline DHT rendezvous hashes (`C-32`, `BI-H03`).
@@ -680,6 +693,184 @@ pub fn is_lan_or_loopback_ip(ip: IpAddr) -> bool {
             v6.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
         }
     }
+}
+
+/// Rejects unspecified (`0.0.0.0/8`, `::`), broadcast, multicast, Class E (`240.0.0.0/4`),
+/// 6to4 (`2002::/16`), Teredo (`2001:0000::/32`), NAT64 (`64:ff9b::/96`), and RFC 6666 discard
+/// (`100::/64`) addresses from Kademlia/DHT routing (`NODE-15`), while still allowing loopback and
+/// private LAN addresses for local multi-node meshes.
+#[must_use]
+pub fn is_routable_dht_ip(ip: &IpAddr) -> bool {
+    let ip = match *ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && o[0] != 0
+                && o[0] < 240
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let first = segs[0];
+            let is_teredo = first == 0x2001 && segs[1] == 0x0000;
+            let is_6to4 = first == 0x2002;
+            let is_nat64 = first == 0x0064 && segs[1] == 0xff9b;
+            let is_discard = first == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+            !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !is_teredo
+                && !is_6to4
+                && !is_nat64
+                && !is_discard
+        }
+    }
+}
+
+// ── XDR1 Mainline DHT Router Cache Codec ────────────────────────────────────────────────────────
+
+fn encode_clean_dht_routers_bytes(clean: &[SocketAddr]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(7 + clean.len() * 19 + 8);
+    body.extend_from_slice(&DHT_ROUTERS_MAGIC);
+    body.push(DHT_ROUTERS_VERSION);
+    body.extend_from_slice(&(clean.len() as u16).to_le_bytes());
+    for addr in clean {
+        encode_socket_addr(addr, &mut body);
+    }
+    let checksum = domain_hash(DHT_ROUTERS_CHECKSUM_DOMAIN, &[&body]).0;
+    body.extend_from_slice(&checksum[..8]);
+    body
+}
+
+/// Canonical `XDR1` router-cache encoder matching `dht_routers.bin`: canonicalizes IPv4-mapped
+/// IPv6 addresses, drops zero-port / non-routable / duplicate entries, caps at
+/// [`MAX_PERSISTED_DHT_ROUTERS`] (`256`), and appends the 8-byte `XCR.MAINLINE_DHT.ROUTER_CACHE.V1`
+/// integrity checksum.
+#[must_use]
+pub fn encode_dht_routers(routers: &[SocketAddr]) -> Vec<u8> {
+    let mut clean: Vec<SocketAddr> =
+        Vec::with_capacity(routers.len().min(MAX_PERSISTED_DHT_ROUTERS));
+    for &raw in routers {
+        if clean.len() >= MAX_PERSISTED_DHT_ROUTERS {
+            break;
+        }
+        let addr = crate::transport_frame::canonical_peer_addr(raw);
+        if addr.port() == 0 || !is_routable_dht_ip(&addr.ip()) || clean.contains(&addr) {
+            continue;
+        }
+        clean.push(addr);
+    }
+    encode_clean_dht_routers_bytes(&clean)
+}
+
+/// Fallible `XDR1` router-cache encoder rejecting input slices exceeding
+/// [`MAX_PERSISTED_DHT_ROUTERS`] or containing zero-port / non-routable router endpoints.
+/// Canonicalizes IPv4-mapped IPv6 addresses and deduplicates entries before encoding.
+pub fn try_encode_dht_routers(routers: &[SocketAddr]) -> Result<Vec<u8>, WireError> {
+    if routers.len() > MAX_PERSISTED_DHT_ROUTERS {
+        return Err(WireError::LengthOverflow {
+            len: routers.len(),
+            max: MAX_PERSISTED_DHT_ROUTERS,
+        });
+    }
+    let mut clean: Vec<SocketAddr> = Vec::with_capacity(routers.len());
+    for &raw in routers {
+        let addr = crate::transport_frame::canonical_peer_addr(raw);
+        if addr.port() == 0 || !is_routable_dht_ip(&addr.ip()) {
+            return Err(WireError::InvalidDiscriminant(0));
+        }
+        if !clean.contains(&addr) {
+            clean.push(addr);
+        }
+    }
+    Ok(encode_clean_dht_routers_bytes(&clean))
+}
+
+fn decode_dht_routers_inner(
+    bytes: &[u8],
+    allow_loopback: bool,
+) -> Result<Vec<SocketAddr>, WireError> {
+    if bytes.len() < 7 + 8 {
+        return Err(WireError::LengthUnderflow {
+            len: bytes.len(),
+            min: 7 + 8,
+        });
+    }
+    if bytes.len() > MAX_DHT_ROUTERS_FILE_BYTES {
+        return Err(WireError::LengthOverflow {
+            len: bytes.len(),
+            max: MAX_DHT_ROUTERS_FILE_BYTES,
+        });
+    }
+    if bytes[0..4] != DHT_ROUTERS_MAGIC {
+        return Err(WireError::InvalidDiscriminant(bytes[0]));
+    }
+    if bytes[4] != DHT_ROUTERS_VERSION {
+        return Err(WireError::InvalidDiscriminant(bytes[4]));
+    }
+    let payload_end = bytes.len() - 8;
+    let body = &bytes[..payload_end];
+    let expected = domain_hash(DHT_ROUTERS_CHECKSUM_DOMAIN, &[body]).0;
+    if !ct_eq_slice(&bytes[payload_end..], &expected[..8]) {
+        return Err(WireError::InvalidDiscriminant(0xff));
+    }
+    let count = usize::from(u16::from_le_bytes([body[5], body[6]]));
+    if count > MAX_PERSISTED_DHT_ROUTERS {
+        return Err(WireError::LengthOverflow {
+            len: count,
+            max: MAX_PERSISTED_DHT_ROUTERS,
+        });
+    }
+    let addr_bytes = payload_end - 7;
+    if count > addr_bytes / 7 {
+        return Err(WireError::LengthUnderflow {
+            len: addr_bytes,
+            min: count.saturating_mul(7),
+        });
+    }
+    let mut pos = 7usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let decoded = if allow_loopback {
+            decode_socket_addr_allow_loopback(body, &mut pos)
+        } else {
+            decode_socket_addr(body, &mut pos)
+        };
+        let Some(raw) = decoded else {
+            return Err(WireError::InvalidDiscriminant(1));
+        };
+        let addr = crate::transport_frame::canonical_peer_addr(raw);
+        if addr.port() != 0 && is_routable_dht_ip(&addr.ip()) && !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    if pos != payload_end {
+        return Err(WireError::LengthOverflow {
+            len: payload_end,
+            max: pos,
+        });
+    }
+    Ok(out)
+}
+
+/// Decodes a canonical `XDR1` router-cache blob (`dht_routers.bin`), failing closed on bad magic,
+/// version, checksum, oversized length, count overflow, malformed/loopback address, or trailing
+/// bytes. Zero panics and bounded allocations.
+pub fn decode_dht_routers(bytes: &[u8]) -> Result<Vec<SocketAddr>, WireError> {
+    decode_dht_routers_inner(bytes, false)
+}
+
+/// Like [`decode_dht_routers`], permitting loopback addresses (`127.0.0.0/8` / `::1`) for
+/// deterministic local multi-node tests.
+pub fn decode_dht_routers_allow_loopback(bytes: &[u8]) -> Result<Vec<SocketAddr>, WireError> {
+    decode_dht_routers_inner(bytes, true)
 }
 
 // ── XCL1 LAN Rendezvous Frame ───────────────────────────────────────────────────────────────────
@@ -2471,5 +2662,106 @@ mod tests {
             (32..=256).contains(&estimated_1b_t15_per_shard),
             "1B-node tier-15 per-shard announcer estimate {estimated_1b_t15_per_shard} out of range (raw hits={hits_1b_t15})"
         );
+    }
+
+    #[test]
+    fn xdr1_router_cache_roundtrip_canonicalization_and_rejection() {
+        let v4 = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(93, 184, 216, 34), 6881));
+        let v4_mapped = SocketAddr::V6(SocketAddrV6::new(
+            Ipv4Addr::new(93, 184, 216, 34).to_ipv6_mapped(),
+            6881,
+            0,
+            0,
+        ));
+        let v6 = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1),
+            6881,
+            0,
+            0,
+        ));
+        let loopback = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 6881));
+        let zero_port = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 0));
+        let multicast = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 1), 6881));
+        let class_e = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(240, 0, 0, 1), 6881));
+        let teredo = SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0x2001, 0x0000, 0, 0, 0, 0, 0, 1),
+            6881,
+            0,
+            0,
+        ));
+
+        // `encode_dht_routers` filters invalid entries, canonicalizes IPv4-mapped IPv6, and deduplicates.
+        let wire = encode_dht_routers(&[zero_port, v4, v4_mapped, multicast, class_e, teredo, v6]);
+        assert_eq!(&wire[0..4], &DHT_ROUTERS_MAGIC);
+        assert_eq!(wire[4], DHT_ROUTERS_VERSION);
+        assert_eq!(u16::from_le_bytes([wire[5], wire[6]]), 2);
+        let decoded = decode_dht_routers(&wire).expect("decode XDR1");
+        assert_eq!(decoded, alloc::vec![v4, v6]);
+
+        // `try_encode_dht_routers` matches bit-for-bit on valid inputs and rejects invalid/oversized inputs.
+        assert_eq!(
+            try_encode_dht_routers(&[v4, v4_mapped, v6]),
+            Ok(wire.clone())
+        );
+        assert!(try_encode_dht_routers(&[zero_port]).is_err());
+        assert!(try_encode_dht_routers(&[multicast]).is_err());
+        assert!(try_encode_dht_routers(&[teredo]).is_err());
+        let too_many: Vec<SocketAddr> = (0..=MAX_PERSISTED_DHT_ROUTERS)
+            .map(|i| {
+                SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::new(198, 51, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8),
+                    6881,
+                ))
+            })
+            .collect();
+        assert_eq!(
+            try_encode_dht_routers(&too_many),
+            Err(WireError::LengthOverflow {
+                len: MAX_PERSISTED_DHT_ROUTERS + 1,
+                max: MAX_PERSISTED_DHT_ROUTERS,
+            })
+        );
+        let capped = encode_dht_routers(&too_many);
+        assert_eq!(
+            decode_dht_routers(&capped).unwrap().len(),
+            MAX_PERSISTED_DHT_ROUTERS
+        );
+
+        // Loopback rejected by production decoder, accepted by loopback test decoder.
+        let lb_wire = try_encode_dht_routers(&[loopback]).expect("encode loopback");
+        assert!(decode_dht_routers(&lb_wire).is_err());
+        assert_eq!(
+            decode_dht_routers_allow_loopback(&lb_wire),
+            Ok(alloc::vec![loopback])
+        );
+
+        // Corrupt magic, version, checksum, truncation, trailing bytes, forged count bomb, oversized file fail closed.
+        let mut bad_magic = wire.clone();
+        bad_magic[0] = b'Z';
+        assert!(decode_dht_routers(&bad_magic).is_err());
+
+        let mut bad_ver = wire.clone();
+        bad_ver[4] = 2;
+        assert!(decode_dht_routers(&bad_ver).is_err());
+
+        let mut bad_ck = wire.clone();
+        let last = bad_ck.len() - 1;
+        bad_ck[last] ^= 0x01;
+        assert!(decode_dht_routers(&bad_ck).is_err());
+
+        assert!(decode_dht_routers(&wire[..wire.len() - 1]).is_err());
+
+        let mut trailing = wire.clone();
+        trailing.push(0);
+        assert!(decode_dht_routers(&trailing).is_err());
+
+        // Validly checksummed forged count bomb (`count = 256` with 0 address bytes).
+        let mut bomb_body = alloc::vec![b'X', b'D', b'R', b'1', DHT_ROUTERS_VERSION];
+        bomb_body.extend_from_slice(&(MAX_PERSISTED_DHT_ROUTERS as u16).to_le_bytes());
+        let bomb_ck = domain_hash(DHT_ROUTERS_CHECKSUM_DOMAIN, &[&bomb_body]).0;
+        bomb_body.extend_from_slice(&bomb_ck[..8]);
+        assert!(decode_dht_routers(&bomb_body).is_err());
+
+        assert!(decode_dht_routers(&alloc::vec![0u8; MAX_DHT_ROUTERS_FILE_BYTES + 1]).is_err());
     }
 }

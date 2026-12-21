@@ -374,6 +374,13 @@ pub fn argon2(
     let blocks_u32 = lane_length.checked_mul(lanes).ok_or(Argon2Error::Memory)?;
     let blocks = usize::try_from(blocks_u32).map_err(|_| Argon2Error::Memory)?;
 
+    // Allocate memory before computing H0 so OOM never leaves sensitive H0 bytes unzeroized.
+    let mut memory = Vec::new();
+    memory
+        .try_reserve_exact(blocks)
+        .map_err(|_| Argon2Error::Memory)?;
+    memory.resize(blocks, [0u64; QWORDS]);
+
     // H0 (RFC 9106 §3.2).
     let le = |x: usize| (x as u32).to_le_bytes();
     let mut h0 = [0u8; 72];
@@ -397,11 +404,6 @@ pub fn argon2(
         &mut h0[..64],
     );
 
-    let mut memory = Vec::new();
-    memory
-        .try_reserve_exact(blocks)
-        .map_err(|_| Argon2Error::Memory)?;
-    memory.resize(blocks, [0u64; QWORDS]);
     let mut inst = Instance {
         memory,
         lanes,

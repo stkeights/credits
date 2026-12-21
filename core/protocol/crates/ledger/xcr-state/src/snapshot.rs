@@ -83,22 +83,29 @@ impl LedgerState {
         let mut evicted = 0usize;
 
         let before = self.htlcs.len();
-        self.htlcs.retain(|_, h| {
-            h.status == 0 || now_unix < h.expiry_unix.saturating_add(htlc_preimage_grace_secs)
+        let bonds = &self.state_bond_locks;
+        self.htlcs.retain(|id, h| {
+            h.status == 0
+                || now_unix < h.expiry_unix.saturating_add(htlc_preimage_grace_secs)
+                || bonds.get(id).copied().unwrap_or(0) > 0
         });
         evicted += before - self.htlcs.len();
 
         let before = self.pay_channels.len();
-        self.pay_channels.retain(|_, ch| {
+        let bonds = &self.state_bond_locks;
+        self.pay_channels.retain(|id, ch| {
             !ch.closed
                 || now_unix
                     < ch.expiry_unix
                         .saturating_add(CLOSED_CONTRACT_RETENTION_SECS)
+                || bonds.get(id).copied().unwrap_or(0) > 0
         });
         evicted += before - self.pay_channels.len();
 
         let before = self.script_vaults.len();
-        self.script_vaults.retain(|_, sv| !sv.spent);
+        let bonds = &self.state_bond_locks;
+        self.script_vaults
+            .retain(|id, sv| !sv.spent || bonds.get(id).copied().unwrap_or(0) > 0);
         evicted += before - self.script_vaults.len();
 
         let before = self.asset_balances.len();
@@ -106,11 +113,13 @@ impl LedgerState {
         evicted += before - self.asset_balances.len();
 
         let before = self.group_pledges.len();
-        self.group_pledges.retain(|_, c| {
+        let bonds = &self.state_bond_locks;
+        self.group_pledges.retain(|id, c| {
             c.status == 0
                 || now_unix
                     < c.deadline_unix
                         .saturating_add(CLOSED_CONTRACT_RETENTION_SECS)
+                || bonds.get(id).copied().unwrap_or(0) > 0
         });
         evicted += before - self.group_pledges.len();
         evicted += self.prune_milestone_pledges(now_unix, CLOSED_CONTRACT_RETENTION_SECS);
@@ -118,8 +127,10 @@ impl LedgerState {
         let before = self.book_orders.len();
         let mut pruned_dex_escrow = 0u128;
         let open_order_index = &mut self.open_order_index;
-        self.book_orders.retain(|_, o| {
-            let keep = !o.closed && o.remaining_units > 0;
+        let bonds = &self.state_bond_locks;
+        self.book_orders.retain(|id, o| {
+            let keep =
+                (!o.closed && o.remaining_units > 0) || bonds.get(id).copied().unwrap_or(0) > 0;
             if !keep {
                 // WAL Audit M-5: remove pruned orders from the `O(log N)` price-time index so
                 // `open_order_index` can never retain stale keys for evicted `book_orders`.
@@ -144,9 +155,13 @@ impl LedgerState {
             // Never reset `max_order_seq` downward when closed orders are evicted (`STATE-04`).
             self.max_order_seq = self.max_order_seq.max(highest_live);
         }
-        // Every remaining entry in `book_orders` is active (`!closed && remaining_units > 0`),
-        // so any count mismatch indicates prior index drift and triggers an exact rebuild.
-        if self.open_order_index.len() != self.book_orders.len() {
+        // Rebuild `open_order_index` if any active-count drift occurred.
+        let active_order_count = self
+            .book_orders
+            .values()
+            .filter(|o| !o.closed && o.remaining_units > 0)
+            .count();
+        if self.open_order_index.len() != active_order_count {
             self.rebuild_open_order_index();
         }
         evicted += dex_evicted;
@@ -160,22 +175,34 @@ impl LedgerState {
         evicted += self.prune_free_transfers_before_day(cur_day);
 
         let before = self.held_payments.len();
-        self.held_payments.retain(|_, c| !c.closed);
+        let bonds = &self.state_bond_locks;
+        self.held_payments
+            .retain(|id, c| !c.closed || bonds.get(id).copied().unwrap_or(0) > 0);
         evicted += before - self.held_payments.len();
 
         let before = self.drops.len();
-        self.drops.retain(|_, rp| rp.remaining_claims > 0);
+        let bonds = &self.state_bond_locks;
+        self.drops
+            .retain(|id, rp| rp.remaining_claims > 0 || bonds.get(id).copied().unwrap_or(0) > 0);
         evicted += before - self.drops.len();
 
         // Closed allowances stay a month for wallets checking on their payments.
         evicted += self.prune_offline_allowances(now_unix, CLOSED_CONTRACT_RETENTION_SECS);
 
         let before = self.cancellable_sends.len();
-        self.cancellable_sends.retain(|_, s| s.is_pending());
-        evicted += before - self.cancellable_sends.len();
+        let bonds = &self.state_bond_locks;
+        self.cancellable_sends
+            .retain(|id, s| s.is_pending() || bonds.get(id).copied().unwrap_or(0) > 0);
+        let sends_evicted = before - self.cancellable_sends.len();
+        if sends_evicted > 0 {
+            self.rebuild_cancellable_sends_index();
+        }
+        evicted += sends_evicted;
 
         let before = self.recurring_mandates.len();
-        self.recurring_mandates.retain(|_, m| !m.closed);
+        let bonds = &self.state_bond_locks;
+        self.recurring_mandates
+            .retain(|id, m| !m.closed || bonds.get(id).copied().unwrap_or(0) > 0);
         evicted += before - self.recurring_mandates.len();
 
         if evicted > 0 {
@@ -273,7 +300,9 @@ impl LedgerState {
             })?;
         }
         if !self.pq_pool_fast.is_empty() {
-            emit(self.pq_pool_fast.to_record())?;
+            for rec in self.pq_pool_fast.to_snapshot_records() {
+                emit(rec)?;
+            }
         }
         if !self.signal_tally.is_empty() {
             emit(self.signal_tally.to_record())?;
@@ -439,17 +468,36 @@ impl LedgerState {
             || !self.pq_pool_frontier.is_empty()
             || !rolling_roots.is_empty()
         {
-            let note_chunks: Vec<&[Vec<u8>]> = self.pq_pool_notes.chunks(16).collect();
-            let root_chunks: Vec<&[Hash32]> = rolling_roots.chunks(1024).collect();
-            let records = note_chunks.len().max(root_chunks.len()).max(1);
-            for i in 0..records {
+            // `DA-P5-1`: Emit `notes` (`chunks(8)`, `<= 34 KiB` even with 4,096-B V3 OMR notes)
+            // and `roots` (`chunks(1024)`, `<= 34 KiB`) as SEPARATE records — NEVER zip both into
+            // the same `SnapshotPqPool` record — so every emitted record stays `<= 64 KiB`.
+            if self.pq_pool_notes.is_empty() && rolling_roots.is_empty() {
                 emit(WalRecord::SnapshotPqPool {
                     nullifiers: Vec::new(),
-                    notes: note_chunks.get(i).map_or(Vec::new(), |c| c.to_vec()),
-                    roots: root_chunks.get(i).map_or(Vec::new(), |c| c.to_vec()),
+                    notes: Vec::new(),
+                    roots: Vec::new(),
                     frontier: self.pq_pool_frontier.clone(),
                     pool_balance: self.pq_pool_balance,
                 })?;
+            } else {
+                for note_chunk in self.pq_pool_notes.chunks(8) {
+                    emit(WalRecord::SnapshotPqPool {
+                        nullifiers: Vec::new(),
+                        notes: note_chunk.to_vec(),
+                        roots: Vec::new(),
+                        frontier: self.pq_pool_frontier.clone(),
+                        pool_balance: self.pq_pool_balance,
+                    })?;
+                }
+                for root_chunk in rolling_roots.chunks(1_024) {
+                    emit(WalRecord::SnapshotPqPool {
+                        nullifiers: Vec::new(),
+                        notes: Vec::new(),
+                        roots: root_chunk.to_vec(),
+                        frontier: self.pq_pool_frontier.clone(),
+                        pool_balance: self.pq_pool_balance,
+                    })?;
+                }
             }
         }
         // Emit any pending intra-epoch live root (`S3-08`, `CR-06`) separately so it restores into
@@ -754,7 +802,7 @@ impl LedgerState {
         for &(epoch, tx_id) in self.finalized_tx_order.iter() {
             if self.finalized_txs.contains(&tx_id) && !self.spent_nullifiers.contains(&tx_id) {
                 tx_order_chunk.push((epoch, tx_id));
-                if tx_order_chunk.len() == crate::wal_record::MAX_FINALIZED_TX_ORDER_PER_RECORD {
+                if tx_order_chunk.len() == crate::ledger_state::SNAPSHOT_FINALIZED_TX_ORDER_CHUNK {
                     emit(WalRecord::RestoreFinalizedTxOrder {
                         entries: core::mem::take(&mut tx_order_chunk),
                     })?;
@@ -3326,5 +3374,634 @@ mod tests {
             &alloc::collections::BTreeSet::new(),
         );
         assert_eq!(archivable, vec![unprotected.address()]);
+    }
+
+    #[test]
+    fn da_p5_1_every_contract_snapshot_record_stays_under_80kib_worst_case_and_roundtrips() {
+        const MAX_EXPECTED_BYTES: usize = 80 * 1024;
+        const MAX_SYNC_CONTRACT_RECORD_BYTES: usize = 98_304;
+        let mut src = LedgerState::new();
+        let anchor = hash_u64(0xA0_0001);
+        src.insert_nullifier_mem(anchor, true);
+
+        // 1. 16 x 4,092-B V3 OMR shielded notes + 2,048 rolling pool roots + 1,032-B frontier.
+        for i in 0..16u64 {
+            src.pq_pool_notes
+                .push(vec![(i as u8).wrapping_add(1); 4_092]);
+        }
+        src.pq_pool_total_notes = 16;
+        src.pq_pool_frontier = vec![0x42; 1_032];
+        src.pq_pool_balance = Amount::from_bits(500_000_000_000);
+        for i in 0..2_048u64 {
+            src.record_pq_pool_root(hash_u64(0x10_0000 + i), true);
+        }
+
+        // 2. 3,000 finalized fast-payment tx IDs in finalized_txs + finalized_tx_order.
+        for i in 0..3_000u64 {
+            src.record_finalized_tx_at(hash_u64(0x20_0000 + i), EpochId(100 + (i % 50)));
+        }
+
+        // 3. 3,000 daily handover authors in release_handover.day_compute.
+        let authors: Vec<(Address, u64)> = (0..3_000u64)
+            .map(|i| {
+                let mut b = [0u8; 32];
+                b[..8].copy_from_slice(&(0x30_0000 + i).to_le_bytes());
+                (Address::from_bytes(b), 10 + (i % 100))
+            })
+            .collect();
+        src.apply_in_memory(
+            WalRecord::RecordSealCompute {
+                epoch: EpochId(1_440),
+                settled_fees: Amount::from_bits(1_000_000),
+                authors,
+            },
+            true,
+        );
+
+        // 4. 2,000 frozen pool spends + 64 anchors in pq_pool_fast.
+        let fast_anchors: Vec<Hash32> = (0..64u64).map(|i| hash_u64(0x40_0000 + i)).collect();
+        let fast_frozen: Vec<(Hash32, EpochId, Hash32)> = (0..2_000u64)
+            .map(|i| {
+                (
+                    hash_u64(0x50_0000 + i),
+                    EpochId(500 + (i % 10)),
+                    hash_u64(0x60_0000 + i),
+                )
+            })
+            .collect();
+        src.apply_in_memory(
+            WalRecord::SetPqPoolFastState {
+                anchors: fast_anchors,
+                frozen: fast_frozen,
+            },
+            true,
+        );
+
+        // 5. 600 compacted retired pool eras + 600 uncompacted retired eras across all
+        //    ArchiveRecord::StateSnapshot + SetPqPoolMeta maps.
+        for era in 0..600u32 {
+            let note_root = [((era & 0xff) as u8).wrapping_add(1); 32];
+            let nf_root = [((era & 0xff) as u8).wrapping_add(7); 32];
+            let backup_root = [((era & 0xff) as u8).wrapping_add(13); 48];
+            let rec = crate::RetiredEraRecord {
+                era,
+                frozen_note_root: Hash32(note_root),
+                retired_at_epoch: u64::from(era) * 100,
+                unspent_archive_root: Hash32(nf_root),
+                evicted_nullifier_count: u64::from(era) + 1,
+                retired_backup_root_384: backup_root,
+            };
+            src.retired_era_archives.insert(era, rec);
+            src.record_pq_pool_frozen_era_root(hash_u64(0x70_0000 + u64::from(era)), false);
+            src.pq_pool_era_retired_at
+                .insert(600 + era, u64::from(600 + era) * 100);
+            src.retired_era_backup_roots_384.insert(era, backup_root);
+            src.retired_era_note_roots.insert(era, note_root);
+            src.retired_era_nullifier_roots.insert(era, nf_root);
+            src.revival_nullifiers
+                .insert(hash_u64(0x80_0000 + u64::from(era)).0);
+        }
+        src.recompute_state_tree();
+
+        // Stream EVERY snapshot record, assert strict byte bound, and replay into fresh state.
+        let mut fresh = LedgerState::new();
+        fresh.insert_nullifier_mem(anchor, true);
+        let mut max_seen = 0usize;
+        let mut count = 0usize;
+        src.for_each_contract_snapshot_record(Some(anchor), |rec| -> Result<(), ()> {
+            let bytes = rec.to_tagged_bytes();
+            let len = bytes.len();
+            max_seen = max_seen.max(len);
+            count += 1;
+            assert!(
+                len <= MAX_EXPECTED_BYTES,
+                "snapshot record #{count} exceeded 80 KiB cap ({MAX_SYNC_CONTRACT_RECORD_BYTES} B sync limit): {len} B (tag={})",
+                bytes[0]
+            );
+            let decoded = WalRecord::decode(bytes[0], &bytes[1..])
+                .expect("every emitted snapshot record must decode cleanly");
+            assert!(fresh.apply_snapshot_record(decoded, true));
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(count > 10, "expected chunked snapshot records");
+        assert!(max_seen <= MAX_EXPECTED_BYTES);
+        assert_eq!(fresh.pq_pool_notes, src.pq_pool_notes);
+        assert_eq!(fresh.pq_pool_recent_roots, src.pq_pool_recent_roots);
+        assert_eq!(fresh.pq_pool_fast, src.pq_pool_fast);
+        assert_eq!(fresh.release_handover, src.release_handover);
+        assert_eq!(fresh.finalized_tx_order, src.finalized_tx_order);
+        assert_eq!(fresh.retired_era_archives, src.retired_era_archives);
+        assert_eq!(fresh.state_merkle_root(), src.state_merkle_root());
+        assert_eq!(
+            fresh.state_commitment_true_384(),
+            src.state_commitment_true_384()
+        );
+    }
+
+    #[test]
+    fn tg01_full_ledger_state_snapshot_roundtrips_256_and_384_roots() {
+        let mut src = LedgerState::new();
+        let alice = account_keypair(&[0x11; 32]);
+        let bob = account_keypair(&[0x22; 32]);
+        let carol = account_keypair(&[0x33; 32]);
+        let anchor = hash_u64(0xFA01);
+
+        src.apply_in_memory(
+            WalRecord::RecordEpochSettlement {
+                epoch: EpochId(1),
+                minted_emission: Amount::from_bits(1_000_000_000_000),
+                worker_fees: Amount::ZERO,
+                burned_fees: Amount::ZERO,
+                payouts: vec![(alice.address(), Amount::from_bits(5_000))],
+            },
+            true,
+        );
+        for kp in [&alice, &bob, &carol] {
+            src.upsert_account_mem(
+                kp.address(),
+                StoredAccount {
+                    public_key: kp.public_key(),
+                    state: AccountState::new(
+                        Amount::from_bits(100_000_000),
+                        Amount::from_bits(50_000_000),
+                    ),
+                },
+                true,
+            );
+        }
+        src.insert_nullifier_mem(anchor, true);
+
+        // pq_pool_fast, signal_tally, holder_tally, holder_proposal_snapshots
+        src.apply_in_memory(
+            WalRecord::SetPqPoolFastState {
+                anchors: vec![hash_u64(1), hash_u64(2)],
+                frozen: vec![(hash_u64(3), EpochId(5), hash_u64(4))],
+            },
+            true,
+        );
+        src.apply_in_memory(
+            WalRecord::SetSignalTally {
+                last_epoch: Some(EpochId(5)),
+                rows: vec![(2, 1_000, 2_000, Some(10), None)],
+            },
+            true,
+        );
+        src.apply_in_memory(
+            WalRecord::SetHolderTally {
+                rows: vec![(2, 500, 5, 1_000)],
+                nullifiers: vec![(2, hash_u64(5))],
+            },
+            true,
+        );
+        src.apply_in_memory(
+            WalRecord::SetHolderProposalSnapshot {
+                version: 2,
+                snapshot: crate::HolderProposalSnapshot {
+                    snapshot_root: hash_u64(6).0,
+                    unspent_root: hash_u64(7).0,
+                    pool_value_at_snapshot: 100_000,
+                    snapshot_epoch: EpochId(5),
+                },
+            },
+            true,
+        );
+
+        // cross_shard_locked, state_bond_locks + owners, compacted_legacy_root/count
+        src.apply_in_memory(
+            WalRecord::SetCrossShardLocked {
+                source_shard: 0,
+                dest_shard: 1,
+                asset_id: Hash32::ZERO,
+                locked_bits: 77_777,
+            },
+            true,
+        );
+        src.apply_in_memory(
+            WalRecord::SetStateBondLockWithOwner {
+                object_id: hash_u64(8),
+                owner: alice.address(),
+                locked_bond_bits: 25_000,
+            },
+            true,
+        );
+        src.apply_in_memory(
+            WalRecord::SetCompactedLegacies {
+                compacted_root: hash_u64(9),
+                compacted_count: 14,
+            },
+            true,
+        );
+
+        // last_epoch_difficulty_q8, lane_fee_market, finalized_tx_order, dust_swept_dripped_bits
+        src.apply_in_memory(
+            WalRecord::SetEpochDifficulty {
+                difficulty_q8: 4_096,
+            },
+            true,
+        );
+        src.apply_in_memory(
+            WalRecord::SetLaneFeeMarket {
+                market: crate::StoredLaneFeeMarket::new_with_capacities(
+                    10_000_000, true, 1_000, 500, 250,
+                ),
+            },
+            true,
+        );
+        src.record_finalized_tx_at(hash_u64(10), EpochId(3));
+        src.record_finalized_tx_at(hash_u64(11), EpochId(4));
+        src.apply_in_memory(
+            WalRecord::SetDustSweptDripped {
+                dust_swept_dripped_bits: 12_345,
+            },
+            true,
+        );
+
+        // pq_pool_sunset, backup_frontier_384, pq_pool_live_root, pq_pool_clean_frontier,
+        // retired_era_backup_roots_384, pq_pool_era_raw_nullifiers, revival_nullifiers
+        let mut bf = crate::BackupNoteFrontier384::default();
+        bf.append([0xAB; 48]).unwrap();
+        src.apply_in_memory(
+            WalRecord::SetPqPoolBackupFrontier384 {
+                frontier: bf.clone(),
+            },
+            true,
+        );
+        src.apply_in_memory(
+            WalRecord::SetPqPoolSunset {
+                sunset: crate::PoolSunsetState {
+                    frozen_rpo_era: 0,
+                    activated_epoch: EpochId(99),
+                    frozen_pool_balance_bits: 500_000,
+                    reason_code: 1,
+                },
+            },
+            true,
+        );
+        src.apply_in_memory(WalRecord::SetPqPoolLiveRoot { root: hash_u64(13) }, true);
+        src.apply_in_memory(
+            WalRecord::SetPqPoolCleanFrontier {
+                frontier: vec![0x01; 1_032],
+            },
+            true,
+        );
+        src.apply_in_memory(
+            WalRecord::RecordPqPoolEraNullifiers {
+                era: 0,
+                keyed_nullifiers: vec![hash_u64(14)],
+                raw_nullifiers: vec![hash_u64(15)],
+            },
+            true,
+        );
+        src.apply_in_memory(
+            WalRecord::SetPqPoolMeta {
+                total_notes: 5,
+                active_era: 0,
+                note_acc: hash_u64(16),
+                backup_root_384: bf.root(),
+                retired_era_note_roots: vec![(0, hash_u64(17))],
+                retired_era_nullifier_roots: vec![(0, hash_u64(18))],
+                revival_nullifiers: vec![hash_u64(19)],
+            },
+            true,
+        );
+        src.apply_in_memory(
+            WalRecord::Archive(crate::ArchiveRecord::StateSnapshot {
+                root_only_min_post_archive_nonce: 0,
+                root_only_archive_epoch_waterline: EpochId(10),
+                dust_swept_bits: 50_000,
+                next_archive_seq: 2,
+                retired_era_archives: Vec::new(),
+                pq_pool_frozen_era_roots: vec![hash_u64(20)],
+                pq_pool_era_retired_at: vec![(0, 50)],
+                retired_era_backup_roots_384: vec![(0, [0xCD; 48])],
+            }),
+            true,
+        );
+
+        // agent_quota_policies & spends, milestone_pledges, offline_allowances, estate_escrows,
+        // release_handover, revived_account_nonces, StableSwap pool
+        src.apply_in_memory(
+            WalRecord::UpsertAgentQuotaPolicy {
+                tx_id: None,
+                owner: alice.address(),
+                policy: xcr_contracts::restricted_keys::AgentQuotaPolicy {
+                    agent_key: bob.public_key(),
+                    max_bits_per_tx: 5_000,
+                    max_bits_per_epoch: 20_000,
+                    allowed_recipients: vec![carol.address()],
+                    expiry_epoch: Some(500),
+                    revoked_by_owner: false,
+                },
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        src.apply_in_memory(
+            WalRecord::RecordAgentQuotaSpend {
+                tx_id: None,
+                owner: alice.address(),
+                agent: bob.address(),
+                epoch: EpochId(5),
+                epoch_spent_bits: 3_000,
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        src.apply_in_memory(
+            WalRecord::UpsertMilestonePledge {
+                tx_id: hash_u64(21),
+                pledge: crate::milestone_pledges::StoredMilestonePledge {
+                    group_pledge_id: hash_u64(22),
+                    creator: alice.address(),
+                    beneficiary: bob.address(),
+                    title: "Milestone".to_owned(),
+                    goal_amount: Amount::from_bits(10_000),
+                    deadline_unix: 1_900_000_000,
+                    status: crate::milestone_pledges::MILESTONE_OPEN,
+                    tranches: vec![
+                        xcr_contracts::milestone_pledges::Tranche {
+                            share_bps: 5_000,
+                            unlock_unix: 1_900_010_000,
+                        },
+                        xcr_contracts::milestone_pledges::Tranche {
+                            share_bps: 5_000,
+                            unlock_unix: 1_900_020_000,
+                        },
+                    ],
+                    released_tranches: 0,
+                    pledges: vec![(carol.address(), Amount::from_bits(5_000))],
+                    vetoes: Vec::new(),
+                    owed: Vec::new(),
+                    closed_unix: 0,
+                },
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        src.apply_in_memory(
+            WalRecord::UpsertOfflineAllowance {
+                tx_id: hash_u64(23),
+                allowance: crate::offline_allowances::StoredOfflineAllowance {
+                    allowance_id: hash_u64(24),
+                    owner: alice.address(),
+                    owner_pubkey: alice.public_key(),
+                    amount: Amount::from_bits(10_000),
+                    pay_until_unix: 1_900_000_000,
+                    claims_until_unix: 1_900_086_400,
+                    paid_out: Amount::ZERO,
+                    double_spent: false,
+                    closed: false,
+                    claims: Vec::new(),
+                },
+                auto_onboard_account: None,
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        src.apply_in_memory(
+            WalRecord::UpsertEstateEscrow {
+                owner: bob.address(),
+                escrow: crate::CascadingEstateEscrow::new(10, 100, vec![6_000, 4_000]).unwrap(),
+            },
+            true,
+        );
+        src.apply_in_memory(
+            WalRecord::RecordSealCompute {
+                epoch: EpochId(10),
+                settled_fees: Amount::from_bits(50_000),
+                authors: vec![(alice.address(), 100)],
+            },
+            true,
+        );
+        src.apply_in_memory(
+            WalRecord::SetRevivedAccountNonces {
+                entries: vec![(carol.address(), EpochId(9), 42)],
+            },
+            true,
+        );
+        let stable_pool = crate::StoredLiquidityPool::stable_swap(
+            hash_u64(25),
+            Amount::from_bits(50_000),
+            50_000,
+            50_000,
+            100,
+        );
+        src.apply_in_memory(
+            WalRecord::UpsertLiquidityPoolV2 {
+                tx_id: hash_u64(26),
+                pool: Some(stable_pool),
+                lp_updates: Vec::new(),
+                order_updates: Vec::new(),
+                asset_updates: Vec::new(),
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+
+        let expected_256 = src.state_merkle_root();
+        let expected_384 = src.state_commitment_true_384();
+
+        let mut fresh = LedgerState::new();
+        fresh.apply_in_memory(
+            WalRecord::RecordEpochSettlement {
+                epoch: EpochId(1),
+                minted_emission: Amount::from_bits(1_000_000_000_000),
+                worker_fees: Amount::ZERO,
+                burned_fees: Amount::ZERO,
+                payouts: vec![(alice.address(), Amount::from_bits(5_000))],
+            },
+            true,
+        );
+        for (&addr, sp) in &src.accounts {
+            fresh.upsert_account_mem(addr, sp.clone(), true);
+        }
+        for &nf in &src.spent_nullifiers {
+            fresh.insert_nullifier_mem(nf, true);
+        }
+        for rec in src.contract_snapshot_records(Some(anchor)) {
+            assert!(fresh.apply_snapshot_record(rec, true));
+        }
+
+        assert_eq!(fresh.state_merkle_root(), expected_256);
+        assert_eq!(fresh.state_commitment_true_384(), expected_384);
+        assert_eq!(fresh.pq_pool_fast, src.pq_pool_fast);
+        assert_eq!(fresh.signal_tally, src.signal_tally);
+        assert_eq!(fresh.holder_tally, src.holder_tally);
+        assert_eq!(
+            fresh.holder_proposal_snapshots,
+            src.holder_proposal_snapshots
+        );
+        assert_eq!(fresh.cross_shard_locked, src.cross_shard_locked);
+        assert_eq!(fresh.state_bond_locks, src.state_bond_locks);
+        assert_eq!(fresh.state_bond_lock_owners, src.state_bond_lock_owners);
+        assert_eq!(fresh.compacted_legacy_root, src.compacted_legacy_root);
+        assert_eq!(fresh.compacted_legacy_count, src.compacted_legacy_count);
+        assert_eq!(fresh.last_epoch_difficulty_q8, src.last_epoch_difficulty_q8);
+        assert_eq!(fresh.lane_fee_market, src.lane_fee_market);
+        assert_eq!(fresh.finalized_tx_order, src.finalized_tx_order);
+        assert_eq!(fresh.dust_swept_dripped_bits, src.dust_swept_dripped_bits);
+        assert_eq!(fresh.pq_pool_sunset, src.pq_pool_sunset);
+        assert_eq!(
+            fresh.pq_pool_backup_frontier_384,
+            src.pq_pool_backup_frontier_384
+        );
+        assert_eq!(fresh.pq_pool_live_root, src.pq_pool_live_root);
+        assert_eq!(fresh.pq_pool_clean_frontier, src.pq_pool_clean_frontier);
+        assert_eq!(fresh.agent_quota_policies, src.agent_quota_policies);
+        assert_eq!(fresh.agent_quota_epoch_spends, src.agent_quota_epoch_spends);
+        assert_eq!(fresh.milestone_pledges, src.milestone_pledges);
+        assert_eq!(fresh.offline_allowances, src.offline_allowances);
+        assert_eq!(fresh.estate_escrows, src.estate_escrows);
+        assert_eq!(fresh.release_handover, src.release_handover);
+        assert_eq!(fresh.revived_account_nonces, src.revived_account_nonces);
+        assert_eq!(
+            fresh.retired_era_backup_roots_384,
+            src.retired_era_backup_roots_384
+        );
+        assert_eq!(
+            fresh.pq_pool_era_raw_nullifiers,
+            src.pq_pool_era_raw_nullifiers
+        );
+        assert_eq!(fresh.revival_nullifiers, src.revival_nullifiers);
+        assert_eq!(fresh.liquidity_pools, src.liquidity_pools);
+    }
+
+    #[test]
+    fn da_p5_2_upsert_legacy_state_roundtrips_ml_kem_1024_and_rejects_mismatched_alg() {
+        use xcr_primitives::{
+            KEM_ALG_ML_KEM_768, KEM_ALG_ML_KEM_1024, LEGACY_KEM_CT_BYTES,
+            LEGACY_KEM_CT_ML_KEM_1024_BYTES, LEGACY_NOTE_SEALED_BYTES, LEGACY_POLICY_VERSION_V1,
+            LegacyAllocation, LegacySplitPolicy,
+        };
+        let owner = Address::from_bytes([0xA5; 32]);
+        let make_rec = |kem_alg: u8, ct_len: usize| WalRecord::UpsertLegacyState {
+            owner,
+            state: crate::StoredLegacyState::new(
+                Some(LegacySplitPolicy {
+                    version: LEGACY_POLICY_VERSION_V1,
+                    owner,
+                    allocations: vec![LegacyAllocation {
+                        destination: Address::from_bytes([0xB6; 32]),
+                        share_bps: 10_000,
+                        kem_alg,
+                        ephemeral_pub: [0x11; 32],
+                        view_tag: 7,
+                        kem_ciphertext: vec![0x99; ct_len],
+                        sealed_note: [0x22; LEGACY_NOTE_SEALED_BYTES],
+                    }],
+                    inactivity_epochs: 1_000,
+                    grace_epochs: 100,
+                    deeds_recipient_index: 0,
+                    pool_owner_commitment: Hash32::ZERO,
+                }),
+                50,
+            ),
+        };
+
+        // Valid ML-KEM-1024 (1,568 B) encodes, decodes, applies, and snapshots losslessly.
+        let valid_1024 = make_rec(KEM_ALG_ML_KEM_1024, LEGACY_KEM_CT_ML_KEM_1024_BYTES);
+        let mut payload = Vec::new();
+        let tag = valid_1024
+            .try_encode_payload_into(&mut payload)
+            .expect("ML-KEM-1024 legacy state must encode cleanly");
+        assert_eq!(WalRecord::decode(tag, &payload), Some(valid_1024.clone()));
+
+        let mut st = LedgerState::new();
+        st.apply_in_memory(valid_1024.clone(), true);
+        let mut fresh = LedgerState::new();
+        for rec in st.contract_snapshot_records(None) {
+            assert!(fresh.apply_snapshot_record(rec, true));
+        }
+        assert_eq!(fresh.state_merkle_root(), st.state_merkle_root());
+        assert_eq!(
+            fresh.state_commitment_true_384(),
+            st.state_commitment_true_384()
+        );
+
+        // Mismatched (ML-KEM-768 with 1,568 B), (ML-KEM-1024 with 1,088 B), and bad length fail closed!
+        for bad in [
+            make_rec(KEM_ALG_ML_KEM_768, LEGACY_KEM_CT_ML_KEM_1024_BYTES),
+            make_rec(KEM_ALG_ML_KEM_1024, LEGACY_KEM_CT_BYTES),
+            make_rec(KEM_ALG_ML_KEM_1024, 512),
+            make_rec(99, 0),
+        ] {
+            let mut out = Vec::new();
+            assert!(
+                bad.try_encode_payload_into(&mut out).is_err(),
+                "invalid KEM alg/ciphertext pair must be rejected on encode"
+            );
+            let raw = bad.to_tagged_bytes();
+            assert!(
+                WalRecord::decode(raw[0], &raw[1..]).is_none(),
+                "invalid KEM alg/ciphertext pair must be rejected on decode"
+            );
+        }
+    }
+
+    #[test]
+    fn da_p3_3_daily_settlement_prunes_fast_tx_ids_deterministically_with_exact_undo_and_no_contract_leak()
+     {
+        let mut st = LedgerState::new();
+        // 1. 10,000 contract tx_ids recorded in spent_nullifiers NEVER enter finalized_txs!
+        for i in 0..10_000u64 {
+            let tx_id = hash_u64(0xC0_0000 + i);
+            st.insert_nullifier_mem(tx_id, true);
+            st.record_finalized_tx_at(tx_id, EpochId(1));
+        }
+        assert!(st.finalized_txs.is_empty());
+        assert!(st.finalized_tx_order.is_empty());
+        assert!(st.is_tx_finalized(&hash_u64(0xC0_0000)));
+        assert!(st.is_tx_finalized(&hash_u64(0xC0_0000 + 9_999)));
+
+        // 2. Populate MAX_RECENT_FAST_TX_IDS + 200 pure fast-payment tx_ids.
+        let total_fast = (crate::MAX_RECENT_FAST_TX_IDS + 200) as u64;
+        for i in 0..total_fast {
+            st.record_finalized_tx_at(hash_u64(0xD0_0000 + i), EpochId(i / 100));
+        }
+        assert_eq!(st.finalized_txs.len(), total_fast as usize);
+
+        let before = st.clone();
+        let daily_settlement = WalRecord::RecordEpochSettlement {
+            epoch: EpochId(crate::DAILY_ARCHIVAL_INTERVAL - 1),
+            minted_emission: Amount::from_bits(1_000_000),
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        };
+
+        // Undo dry_run restores every single pruned fast tx ID bit-for-bit!
+        st.dry_run(|stage| {
+            stage.apply_in_memory(daily_settlement.clone(), true);
+            assert_eq!(stage.finalized_txs.len(), crate::MAX_RECENT_FAST_TX_IDS);
+            assert_eq!(
+                stage.finalized_tx_order.len(),
+                crate::MAX_RECENT_FAST_TX_IDS
+            );
+            assert!(!stage.finalized_txs.contains(&hash_u64(0xD0_0000)));
+            assert!(
+                stage
+                    .finalized_txs
+                    .contains(&hash_u64(0xD0_0000 + total_fast - 1))
+            );
+        });
+        assert_eq!(st.finalized_txs, before.finalized_txs);
+        assert_eq!(st.finalized_tx_order, before.finalized_tx_order);
+        assert_eq!(st.state_merkle_root(), before.state_merkle_root());
+
+        // Applying live vs replaying into a clone yields bit-identical finalized_txs + roots!
+        let mut replayed = before.clone();
+        st.apply_in_memory(daily_settlement.clone(), true);
+        replayed.apply_in_memory(daily_settlement, true);
+        assert_eq!(st.finalized_txs.len(), crate::MAX_RECENT_FAST_TX_IDS);
+        assert_eq!(st.finalized_txs, replayed.finalized_txs);
+        assert_eq!(st.finalized_tx_order, replayed.finalized_tx_order);
+        assert_eq!(st.state_merkle_root(), replayed.state_merkle_root());
     }
 }

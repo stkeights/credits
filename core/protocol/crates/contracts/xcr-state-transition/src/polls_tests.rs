@@ -273,7 +273,10 @@ fn deposit_filter_is_free_and_reported() {
         signature_bytes,
     };
     let change = write(crate::execute(&chain, &req, &state, &ctx));
-    assert_eq!(change.fees, vec![crate::charge_split(0, ctx.min_fee)]);
+    assert_eq!(
+        change.fees,
+        vec![crate::charge_split(0, crate::weight_min_fee(&req, &ctx))]
+    );
     apply(&mut state, change);
     let Some(Outcome::Answer(NodeRpcResponse::DepositFilterRecord {
         active,

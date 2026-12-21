@@ -1951,13 +1951,22 @@ impl HandshakeAuthV4 {
     /// Maximum wire byte length (`36,982` bytes >= `36,864`).
     pub const MAX_WIRE_LEN: usize = 1 + 2 + AuthPlaintextV4::MAX_LEN + 16;
 
-    pub fn to_bytes(&self) -> Vec<u8> {
+    /// Fallible canonical encoding rejecting `ciphertext.len() > u16::MAX` instead of silently
+    /// truncating the 16-bit length prefix.
+    #[must_use]
+    pub fn try_to_bytes(&self) -> Option<Vec<u8>> {
+        let ct_len = u16::try_from(self.ciphertext.len()).ok()?;
         let mut out = Vec::with_capacity(1 + 2 + self.ciphertext.len() + 16);
         out.push(HANDSHAKE_VERSION_V4);
-        out.extend_from_slice(&(self.ciphertext.len() as u16).to_le_bytes());
+        out.extend_from_slice(&ct_len.to_le_bytes());
         out.extend_from_slice(&self.ciphertext);
         out.extend_from_slice(&self.tag);
-        out
+        Some(out)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.try_to_bytes()
+            .expect("HandshakeAuthV4 ciphertext length exceeds u16::MAX")
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
@@ -2580,6 +2589,27 @@ impl ResponderHandshakeV4 {
             },
             resp,
         ))
+    }
+
+    /// `true` if `auth` decrypts and carries the key confirmation of this V4 handshake without
+    /// consuming `self` or checking the initiator's suite-agile PQ signature.
+    #[must_use]
+    pub fn confirms(&self, auth: &HandshakeAuthV4) -> bool {
+        let Some(plain) = open_auth_v4(Role::Initiator, &self.secret, &self.transcript, auth)
+        else {
+            return false;
+        };
+        let signed = auth_transcript_v4(
+            Role::Initiator,
+            &self.transcript,
+            &plain.static_pub,
+            &plain.validator_pubkey,
+        );
+        let after_initiator = signed_transcript_v4(&signed, &plain);
+        ct_eq_slice(
+            &initiator_confirm_v4(&self.secret, &after_initiator),
+            &plain.confirm,
+        )
     }
 
     pub fn finish(
@@ -3283,13 +3313,27 @@ mod tests {
         let resp = HandshakeRespV4::from_bytes(&resp_wire).unwrap();
 
         let f3 = init_hs.answer(&alice, &resp).unwrap();
-        let f3_wire = f3.to_bytes();
+        let f3_wire = f3.try_to_bytes().expect("valid V4 flight 3 encodes");
+        assert_eq!(f3_wire, f3.to_bytes());
         assert!(f3_wire.len() > 29_857 && f3_wire.len() <= HandshakeAuthV4::MAX_WIRE_LEN);
         let f3 = HandshakeAuthV4::from_bytes(&f3_wire).unwrap();
 
-        // Tampered flight 3 is rejected cleanly.
+        // Fallible encoder rejects oversized ciphertext (> u16::MAX) cleanly.
+        let oversized_auth = HandshakeAuthV4 {
+            ciphertext: vec![0u8; usize::from(u16::MAX) + 1],
+            tag: [0u8; 16],
+        };
+        assert_eq!(oversized_auth.try_to_bytes(), None);
+
+        // Non-consuming `confirms` rejects tampered flight 3 (tag or ciphertext bit flip) while
+        // leaving `resp_hs` intact so the genuine `f3` still confirms and finishes cleanly.
         let mut bad_f3 = f3.clone();
         bad_f3.tag[0] ^= 1;
+        assert!(!resp_hs.confirms(&bad_f3));
+        let mut bad_ct_f3 = f3.clone();
+        bad_ct_f3.ciphertext[0] ^= 1;
+        assert!(!resp_hs.confirms(&bad_ct_f3));
+        assert!(resp_hs.confirms(&f3));
         let (mut bob_cipher, f4, seen_by_bob) = resp_hs.finish(&bob, &f3).unwrap();
         assert_eq!(seen_by_bob.address(), alice.address());
         assert_eq!(seen_by_bob.validator_pubkey, alice.validator_public_key());

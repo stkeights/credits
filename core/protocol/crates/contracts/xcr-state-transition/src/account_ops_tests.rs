@@ -40,9 +40,7 @@ use xcr_consensus::{NetworkProfile, RuleSchedule};
 use xcr_contracts::account_registration::sign_account_registration;
 use xcr_contracts::keys::account_keypair;
 use xcr_crypto::stealth::StealthKeypair;
-use xcr_primitives::{
-    AccountState, Amount, ChainDomain, DEFAULT_ACCOUNT_DAILY_LIMIT, EpochId, MIN_BASE_FEE_BITS,
-};
+use xcr_primitives::{AccountState, Amount, ChainDomain, DEFAULT_ACCOUNT_DAILY_LIMIT, EpochId};
 use xcr_state::{LedgerState, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
@@ -178,10 +176,11 @@ fn a_claim_at_a_seal_takes_what_was_reserved_and_gives_the_rest_back() {
         })
     ));
 
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let c_floor = ctx(5_000);
+    let fee = crate::weight_min_fee(&req, &c_floor);
     let net = xcr(6).checked_sub(fee).unwrap();
     let change = write(
-        claim_stealth(&chain(), &req, &state, &ctx(5_000), Some(xcr(6))),
+        claim_stealth(&chain(), &req, &state, &c_floor, Some(xcr(6))),
         &mut state,
     );
     assert_eq!(change.fees, vec![charge_split(5_000, fee)]);
@@ -310,7 +309,7 @@ fn stealth_v3_announce_and_claim_dispatch_and_hostile_inputs() {
     };
     let out = crate::execute(&chain(), &claim_req, &state, &c).expect("ClaimStealthUtxoV3 handled");
     write(out, &mut state);
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = crate::weight_min_fee(&claim_req, &c);
     assert_eq!(
         state.accounts[&claimant_account].state.balance,
         xcr(5).checked_sub(fee).unwrap()

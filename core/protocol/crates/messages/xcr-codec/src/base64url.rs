@@ -82,7 +82,7 @@ pub fn b64url_decode(text: &str) -> Option<Vec<u8>> {
     if vals.len() % 4 == 1 {
         return None;
     }
-    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    let mut out = Vec::with_capacity((vals.len() / 4) * 3 + (vals.len() % 4).saturating_sub(1));
     for chunk in vals.chunks(4) {
         let mut n = 0u32;
         for (i, v) in chunk.iter().enumerate() {

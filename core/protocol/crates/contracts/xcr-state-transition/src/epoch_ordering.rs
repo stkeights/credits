@@ -718,7 +718,7 @@ fn explicit_operation_spenders_inner(
         }
         NodeRpcRequest::RegisterOrTransferHandle { actor, .. }
         | NodeRpcRequest::IssueOrTransferDeed { actor, .. }
-        | NodeRpcRequest::PollAction { kind: 0, actor, .. } => mark(actor),
+        | NodeRpcRequest::PollAction { actor, .. } => mark(actor),
         NodeRpcRequest::ReleaseHandle { owner, .. }
         | NodeRpcRequest::SetDepositFilter { owner, .. }
         | NodeRpcRequest::BindOrUseRestrictedKey { owner, .. }

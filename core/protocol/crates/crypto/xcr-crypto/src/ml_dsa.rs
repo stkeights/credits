@@ -1424,4 +1424,80 @@ mod tests {
             assert!(exceeds(&p2, bound));
         }
     }
+
+    #[test]
+    fn ml_dsa_87_deterministic_negative_and_malformed_hint_edge_cases() {
+        let p = ML_DSA_87;
+        let (pk, sk) = p.keygen_internal(&[0x71; 32]);
+        let prepared = p.prepare_public_key(&pk).unwrap();
+        let msg = b"ml-dsa-87-level5-edge-cases";
+        let ctx = b"XCR.MLDSA87.V1";
+        let sig = p.sign(sk.as_bytes(), msg, ctx, &[0x72; 32]).unwrap();
+        assert!(p.verify(&pk, msg, ctx, &sig));
+        assert!(prepared.verify(msg, ctx, &sig));
+
+        let ct_len = p.c_tilde_bytes();
+        let z_bytes = p.l * 32 * p.z_bits() as usize;
+        let hint_start = ct_len + z_bytes;
+        assert_eq!(sig.len(), hint_start + p.omega + p.k);
+
+        // 1. Malformed hint packing: `end > omega` -> sig_decode returns None:
+        let mut over_omega = sig.clone();
+        over_omega[hint_start + p.omega + p.k - 1] = (p.omega as u8) + 1;
+        assert!(p.sig_decode(&over_omega).is_none());
+        assert!(!p.verify(&pk, msg, ctx, &over_omega));
+        assert!(!prepared.verify(msg, ctx, &over_omega));
+
+        // 2. Malformed hint packing: non-monotonic segment offset `end[i] < end[i-1]`:
+        let mut non_mono = sig.clone();
+        non_mono[hint_start + p.omega] = 2;
+        non_mono[hint_start + p.omega + 1] = 1;
+        assert!(p.sig_decode(&non_mono).is_none());
+        assert!(!p.verify(&pk, msg, ctx, &non_mono));
+        assert!(!prepared.verify(msg, ctx, &non_mono));
+
+        // 3. Malformed hint packing: unsorted or duplicate hint indices within a polynomial:
+        let mut unsorted_hints = sig.clone();
+        unsorted_hints[hint_start..].fill(0);
+        unsorted_hints[hint_start] = 10;
+        unsorted_hints[hint_start + 1] = 10; // duplicate!
+        for j in 0..p.k {
+            unsorted_hints[hint_start + p.omega + j] = 2;
+        }
+        assert!(p.sig_decode(&unsorted_hints).is_none());
+        assert!(!p.verify(&pk, msg, ctx, &unsorted_hints));
+
+        unsorted_hints[hint_start] = 20;
+        unsorted_hints[hint_start + 1] = 5; // decreasing!
+        assert!(p.sig_decode(&unsorted_hints).is_none());
+        assert!(!p.verify(&pk, msg, ctx, &unsorted_hints));
+
+        // 4. Malformed hint packing: non-zero trailing padding after `end[k-1]`:
+        let mut nonzero_pad = sig.clone();
+        nonzero_pad[hint_start..].fill(0);
+        nonzero_pad[hint_start + p.omega - 1] = 1; // unused slot non-zero when end[k-1] == 0
+        assert!(p.sig_decode(&nonzero_pad).is_none());
+        assert!(!p.verify(&pk, msg, ctx, &nonzero_pad));
+        assert!(!prepared.verify(msg, ctx, &nonzero_pad));
+
+        // 5. `z` infinity-norm bound violation (`z_i = gamma1 - beta` encoded directly):
+        let mut bad_z = sig.clone();
+        let bad_val = p.beta() as u32; // unpacked `gamma1 - bad_val == gamma1 - beta` -> exceeds!
+        let mut z_poly_bad = Vec::new();
+        pack_poly(&mut z_poly_bad, p.z_bits(), |i| {
+            if i == 0 { bad_val } else { p.gamma1 as u32 }
+        });
+        bad_z[ct_len..ct_len + z_poly_bad.len()].copy_from_slice(&z_poly_bad);
+        assert!(!p.verify(&pk, msg, ctx, &bad_z));
+        assert!(!prepared.verify(msg, ctx, &bad_z));
+
+        // 6. Wrong lengths & cross-parameter rejection:
+        let mut extended = sig.clone();
+        extended.push(0);
+        assert!(!p.verify(&pk, msg, ctx, &extended));
+        assert!(!prepared.verify(msg, ctx, &extended));
+        assert!(!p.verify(&pk[..pk.len() - 1], msg, ctx, &sig));
+        assert!(!ML_DSA_65.verify_prepared(&prepared, msg, ctx, &sig));
+        assert!(!ML_DSA_65.verify(&pk, msg, ctx, &sig));
+    }
 }

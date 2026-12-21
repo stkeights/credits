@@ -957,6 +957,14 @@ pub const ACTIVE: &[&str] = &[
     "XCR.DEX.BATCH_AUCTION_CLEAR.V1",
     "XCR.POOL.ERA_REVIVAL_TX.V1",
     "XCR.POOL.EMERGENCY_EXIT_TX.V1",
+    // Core P2P peer sampling, hole-punching, swarm release selection & self-check domains (DA-C2-03)
+    "XCR.HOLE_PUNCH.SESSION_NONCE.V1",
+    "XCR.P2P.PEER_SAMPLE.V1",
+    "XCR.SELF_CHECK.GAMMA",
+    "XCR.SWARM.HTTPS_BACKOFF.V1",
+    "XCR.SWARM.HTTPS_WAVE.V1",
+    "XCR.SWARM.RAREST_TIE.V1",
+    "XCR.SWARM.SELECTION_SEED.V1",
     // Single-site contract signing domains (`xcr-contracts`, 110 tags)
     contract_domain!("ACCOUNT.ESCAPE_ROOT_POP.V1"),
     contract_domain!("ACCOUNT.ESCAPE_ROOT_REGISTER.V2"),

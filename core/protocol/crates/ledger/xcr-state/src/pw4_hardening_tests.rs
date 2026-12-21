@@ -879,7 +879,8 @@ fn c06_ram_leak_hygiene_mutated_keys_finalized_txs_lane_nonces_miners_and_legaci
     }
     let pruned = st.prune_finalized_txs_before(EpochId(6));
     assert_eq!(pruned, 5);
-    assert!(st.finalized_txs.contains(&nf_tx));
+    assert!(st.is_tx_finalized(&nf_tx));
+    assert!(!st.finalized_txs.contains(&nf_tx));
     for ep in 1u64..=5 {
         let ep_b = ep.to_le_bytes();
         assert!(

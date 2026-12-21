@@ -80,6 +80,9 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy --workspace --all-targets --all-features -- -D warnings
 
+      - name: Verify #![no_std] build (--no-default-features)
+        run: cargo check --locked --offline --workspace --lib --no-default-features
+
       - name: Verify default-feature build excludes release-suite probes
         run: cargo check --workspace
 

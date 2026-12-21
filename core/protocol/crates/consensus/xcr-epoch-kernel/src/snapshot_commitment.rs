@@ -396,6 +396,137 @@ pub fn digest_sync_items(width: DigestWidth, items: &[SyncItem]) -> SnapshotItem
     digest.finish_typed()
 }
 
+/// Digests a sealed catch-up snapshot at `width` using a caller-supplied streaming account source
+/// `stream_accounts` that MUST yield every live `(Address, &StoredAccount)` in strictly ascending
+/// canonical `Address` order (`DA-C3 F-01C`).
+///
+/// Enables `O(1)`-RAM streaming over merged hot RAM + cold-evicted disk accounts (matching
+/// `PersistentLedger::for_each_account_hot_and_cold` and `stream_seal_snapshot_to_disk`
+/// bit-for-bit).
+#[allow(clippy::too_many_arguments)]
+pub fn try_digest_seal_snapshot_for_width_with_accounts<E, F>(
+    width: DigestWidth,
+    active_epoch: EpochId,
+    active_epoch_seed: Hash32,
+    endurance_pool: &SecurityEndurancePool,
+    unsettled_fee_bits: i128,
+    seal_time_unix: u64,
+    ledger: &LedgerState,
+    body: &SyncItem,
+    contract_records: &[WalRecord],
+    stream_accounts: F,
+) -> Result<SnapshotItemsDigest, E>
+where
+    F: FnOnce(&mut dyn FnMut(Address, &StoredAccount) -> Result<(), E>) -> Result<(), E>,
+{
+    let mut digest = SnapshotDigest::new_for_width(width);
+    let header = SyncItem::Header {
+        active_epoch,
+        settled_epoch: ledger.latest_epoch,
+        active_epoch_seed,
+        circulating_supply: ledger.circulating_supply,
+        total_burned: ledger.total_burned,
+        endurance_balance: endurance_pool.balance,
+        unsettled_fee_bits,
+        seal_time_unix,
+    };
+    digest.add(&header);
+    digest.add(body);
+    stream_accounts(&mut |address, sp| {
+        digest.add(&SyncItem::Account {
+            address,
+            public_key: sp.public_key,
+            state: sp.state.clone(),
+        });
+        Ok(())
+    })?;
+    // Key bundles are excluded from the digest (`SnapshotDigest::covers`).
+    for (&address, &amount) in &ledger.stealth_utxos {
+        digest.add(&SyncItem::StealthUtxo { address, amount });
+    }
+    for &nullifier in &ledger.spent_nullifiers {
+        digest.add(&SyncItem::SpentNullifier(nullifier));
+    }
+    for rec in contract_records {
+        digest.add(&SyncItem::ContractRecord(rec.to_tagged_bytes()));
+    }
+    for (&address, &amount) in &ledger.miner_balances {
+        digest.add(&SyncItem::MinerBalance { address, amount });
+    }
+    for &tx_id in &ledger.finalized_txs {
+        digest.add(&SyncItem::FinalizedTx(tx_id));
+    }
+    Ok(digest.finish_typed())
+}
+
+/// Digests a sealed catch-up snapshot at `width` by streaming-merging hot RAM `ledger.accounts`
+/// with `cold_accounts` (which MUST be ordered in ascending `Address` order) in canonical
+/// ascending `Address` order (`DA-C3 F-01C`), matching `stream_seal_snapshot_to_disk` bit-for-bit.
+///
+/// Whenever an address appears in both `ledger.accounts` and `cold_accounts`, the hot RAM entry in
+/// `ledger.accounts` supersedes the cold entry.
+#[allow(clippy::too_many_arguments)]
+pub fn digest_seal_snapshot_for_width_with_cold_accounts<I>(
+    width: DigestWidth,
+    active_epoch: EpochId,
+    active_epoch_seed: Hash32,
+    endurance_pool: &SecurityEndurancePool,
+    unsettled_fee_bits: i128,
+    seal_time_unix: u64,
+    ledger: &LedgerState,
+    cold_accounts: I,
+    body: &SyncItem,
+    contract_records: &[WalRecord],
+) -> SnapshotItemsDigest
+where
+    I: IntoIterator<Item = (Address, StoredAccount)>,
+{
+    let Ok(digest) = try_digest_seal_snapshot_for_width_with_accounts::<core::convert::Infallible, _>(
+        width,
+        active_epoch,
+        active_epoch_seed,
+        endurance_pool,
+        unsettled_fee_bits,
+        seal_time_unix,
+        ledger,
+        body,
+        contract_records,
+        |emit| {
+            let mut hot_iter = ledger.accounts.iter().peekable();
+            let mut last_cold: Option<Address> = None;
+            for (cold_addr, cold_stored) in cold_accounts {
+                if last_cold == Some(cold_addr) {
+                    continue;
+                }
+                last_cold = Some(cold_addr);
+                while let Some(&(&hot_addr, hot_stored)) = hot_iter.peek() {
+                    if hot_addr < cold_addr {
+                        emit(hot_addr, hot_stored)?;
+                        hot_iter.next();
+                    } else {
+                        break;
+                    }
+                }
+                if hot_iter
+                    .peek()
+                    .is_some_and(|&(&hot_addr, _)| hot_addr == cold_addr)
+                {
+                    if let Some((&hot_addr, hot_stored)) = hot_iter.next() {
+                        emit(hot_addr, hot_stored)?;
+                    }
+                } else {
+                    emit(cold_addr, &cold_stored)?;
+                }
+            }
+            for (&hot_addr, hot_stored) in hot_iter {
+                emit(hot_addr, hot_stored)?;
+            }
+            Ok(())
+        },
+    );
+    digest
+}
+
 /// Digests a sealed catch-up snapshot at `width` without materializing one [`SyncItem`] per
 /// nullifier or finalized transaction.
 ///
@@ -420,43 +551,18 @@ pub fn digest_seal_snapshot_for_width(
     body: &SyncItem,
     contract_records: &[WalRecord],
 ) -> SnapshotItemsDigest {
-    let mut digest = SnapshotDigest::new_for_width(width);
-    let header = SyncItem::Header {
+    digest_seal_snapshot_for_width_with_cold_accounts(
+        width,
         active_epoch,
-        settled_epoch: ledger.latest_epoch,
         active_epoch_seed,
-        circulating_supply: ledger.circulating_supply,
-        total_burned: ledger.total_burned,
-        endurance_balance: endurance_pool.balance,
+        endurance_pool,
         unsettled_fee_bits,
         seal_time_unix,
-    };
-    digest.add(&header);
-    digest.add(body);
-    for (&address, sp) in &ledger.accounts {
-        digest.add(&SyncItem::Account {
-            address,
-            public_key: sp.public_key,
-            state: sp.state.clone(),
-        });
-    }
-    // Key bundles are excluded from the digest (`SnapshotDigest::covers`).
-    for (&address, &amount) in &ledger.stealth_utxos {
-        digest.add(&SyncItem::StealthUtxo { address, amount });
-    }
-    for &nullifier in &ledger.spent_nullifiers {
-        digest.add(&SyncItem::SpentNullifier(nullifier));
-    }
-    for rec in contract_records {
-        digest.add(&SyncItem::ContractRecord(rec.to_tagged_bytes()));
-    }
-    for (&address, &amount) in &ledger.miner_balances {
-        digest.add(&SyncItem::MinerBalance { address, amount });
-    }
-    for &tx_id in &ledger.finalized_txs {
-        digest.add(&SyncItem::FinalizedTx(tx_id));
-    }
-    digest.finish_typed()
+        ledger,
+        core::iter::empty(),
+        body,
+        contract_records,
+    )
 }
 
 /// Digests a sealed catch-up snapshot at 256-bit V1 width.
@@ -1250,13 +1356,16 @@ mod tests {
             true,
         );
         let nullifier = Hash32([0xcc; 32]);
+        let fast_tx = Hash32([0xdd; 32]);
         ledger.apply_in_memory(
             WalRecord::RecordSpentNullifiers {
                 nullifiers: vec![nullifier],
             },
             true,
         );
-        ledger.record_finalized_tx(nullifier);
+        // `DA-P3-3`: `spent_nullifiers` entries are not duplicated into `finalized_txs`, so
+        // record a distinct fast-path tx ID in `finalized_txs` alongside `nullifier`.
+        ledger.record_finalized_tx(fast_tx);
         assert_eq!(snapshot_contract_anchor(&ledger), Some(nullifier));
 
         let body = SyncItem::SealBody {
@@ -1304,7 +1413,7 @@ mod tests {
             },
             SyncItem::SpentNullifier(nullifier),
             SyncItem::ContractRecord(contract_rec.to_tagged_bytes()),
-            SyncItem::FinalizedTx(nullifier),
+            SyncItem::FinalizedTx(fast_tx),
         ];
         let mut expected = SnapshotDigest::new();
         for item in &manual_items {
@@ -1851,5 +1960,275 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `DA-C3 F-01C`: A ledger whose accounts are split between hot RAM `ledger.accounts` and
+    /// cold-evicted `cold_accounts` (including an address with a stale cold copy superseded by a
+    /// newer hot RAM copy) MUST produce the bit-identical `SnapshotItemsDigest` as a full-RAM
+    /// ledger holding all live accounts in `ledger.accounts` across all three digest widths.
+    #[test]
+    fn da_c3_f01c_merged_hot_and_cold_snapshot_digest_matches_full_ram_bit_for_bit() {
+        use xcr_primitives::{AccountState, Amount, DEFAULT_ACCOUNT_DAILY_LIMIT};
+
+        let mk_stored = |tag: u8, balance: u128, nonce: u64| {
+            let mut state =
+                AccountState::new(Amount::from_bits(balance), DEFAULT_ACCOUNT_DAILY_LIMIT);
+            state.nonce = nonce;
+            let pk = PublicKey {
+                scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+                merkle_root: Hash32([tag; 32]),
+            };
+            StoredAccount {
+                public_key: pk,
+                state,
+            }
+        };
+
+        let addr_01 = Address::from_bytes([0x01; 32]); // cold only (before all hot)
+        let addr_02 = Address::from_bytes([0x02; 32]); // hot only
+        let addr_03 = Address::from_bytes([0x03; 32]); // cold only (between hot entries)
+        let addr_04 = Address::from_bytes([0x04; 32]); // BOTH hot (newer) and cold (stale)
+        let addr_05 = Address::from_bytes([0x05; 32]); // hot only
+        let addr_06 = Address::from_bytes([0x06; 32]); // cold only (after all hot)
+
+        let sp_01 = mk_stored(1, 100, 1);
+        let sp_02 = mk_stored(2, 200, 2);
+        let sp_03 = mk_stored(3, 300, 3);
+        let sp_04_stale = mk_stored(4, 400, 4);
+        let sp_04_hot = mk_stored(4, 444, 5);
+        let sp_05 = mk_stored(5, 500, 6);
+        let sp_06 = mk_stored(6, 600, 7);
+
+        let mut full_ram = LedgerState::new();
+        full_ram.latest_epoch = EpochId(42);
+        full_ram.circulating_supply = Amount::from_bits(2_144);
+        full_ram.total_burned = Amount::from_bits(55);
+        full_ram
+            .stealth_utxos
+            .insert(Address::from_bytes([0x99; 32]), Amount::from_bits(77));
+        full_ram.spent_nullifiers.insert(Hash32([0xab; 32]));
+        full_ram.finalized_txs.insert(Hash32([0xcd; 32]));
+        for (addr, sp) in [
+            (addr_01, sp_01.clone()),
+            (addr_02, sp_02.clone()),
+            (addr_03, sp_03.clone()),
+            (addr_04, sp_04_hot.clone()),
+            (addr_05, sp_05.clone()),
+            (addr_06, sp_06.clone()),
+        ] {
+            full_ram.accounts.insert(addr, sp);
+        }
+
+        let mut split_hot = full_ram.clone();
+        split_hot.accounts.clear();
+        split_hot.accounts.insert(addr_02, sp_02);
+        split_hot.accounts.insert(addr_04, sp_04_hot);
+        split_hot.accounts.insert(addr_05, sp_05);
+
+        let mut cold_map: BTreeMap<Address, StoredAccount> = BTreeMap::new();
+        cold_map.insert(addr_01, sp_01);
+        cold_map.insert(addr_03, sp_03);
+        cold_map.insert(addr_04, sp_04_stale); // stale copy superseded by hot RAM
+        cold_map.insert(addr_06, sp_06);
+
+        let body = SyncItem::FinalizedTx(Hash32([0xef; 32]));
+        let endurance = SecurityEndurancePool {
+            balance: Amount::from_bits(9_999),
+        };
+        let seed = Hash32([0x12; 32]);
+
+        for width in [
+            DigestWidth::Bits256,
+            DigestWidth::Bits384,
+            DigestWidth::Bits512,
+        ] {
+            let full_digest = digest_seal_snapshot_for_width(
+                width,
+                EpochId(43),
+                seed,
+                &endurance,
+                321,
+                1_800_000_000,
+                &full_ram,
+                &body,
+                &[],
+            );
+            let hot_only_digest = digest_seal_snapshot_for_width(
+                width,
+                EpochId(43),
+                seed,
+                &endurance,
+                321,
+                1_800_000_000,
+                &split_hot,
+                &body,
+                &[],
+            );
+            assert_ne!(
+                hot_only_digest, full_digest,
+                "omitting cold accounts must diverge from full-RAM digest"
+            );
+
+            let merged_digest = digest_seal_snapshot_for_width_with_cold_accounts(
+                width,
+                EpochId(43),
+                seed,
+                &endurance,
+                321,
+                1_800_000_000,
+                &split_hot,
+                cold_map.clone(),
+                &body,
+                &[],
+            );
+            assert_eq!(
+                merged_digest, full_digest,
+                "DA-C3 F-01C: merged hot+cold digest must match full-RAM digest bit-for-bit at {width:?}"
+            );
+
+            let streamed_digest =
+                try_digest_seal_snapshot_for_width_with_accounts::<&'static str, _>(
+                    width,
+                    EpochId(43),
+                    seed,
+                    &endurance,
+                    321,
+                    1_800_000_000,
+                    &split_hot,
+                    &body,
+                    &[],
+                    |visit| {
+                        for (&addr, sp) in &full_ram.accounts {
+                            visit(addr, sp)?;
+                        }
+                        Ok(())
+                    },
+                )
+                .expect("streaming account digest succeeds");
+            assert_eq!(streamed_digest, full_digest);
+        }
+
+        // Verify fallible stream error propagation.
+        let err = try_digest_seal_snapshot_for_width_with_accounts::<&'static str, _>(
+            DigestWidth::Bits256,
+            EpochId(43),
+            seed,
+            &endurance,
+            321,
+            1_800_000_000,
+            &split_hot,
+            &body,
+            &[],
+            |_| Err("disk read failure"),
+        );
+        assert_eq!(err, Err("disk read failure"));
+    }
+
+    #[test]
+    fn da_p5_tg1_worst_case_snapshot_records_encode_as_sync_items_and_digest_cleanly() {
+        let mut ledger = LedgerState::new();
+        // 1. 3,000 finalized fast-payment tx orders (previously > 98,304 B at 2,458 entries)
+        for i in 0..3_000u64 {
+            let mut tx = [0u8; 32];
+            tx[..8].copy_from_slice(&i.to_le_bytes());
+            tx[8] = 0x51;
+            let tx_id = Hash32::from_bytes(tx);
+            ledger.finalized_txs.insert(tx_id);
+            ledger
+                .finalized_tx_order
+                .insert((EpochId(1 + (i / 100)), tx_id));
+        }
+        // 2. 3,000 daily release-handover compute authors (previously > 98,304 B at 2,433)
+        for i in 0..3_000u64 {
+            let mut raw = [0u8; 32];
+            raw[..8].copy_from_slice(&i.to_le_bytes());
+            raw[9] = 0x62;
+            ledger
+                .release_handover
+                .day_compute
+                .insert(Address::from_bytes(raw), 100 + i);
+        }
+        // 3. 16 max-size 4,092-B OMR V3 notes + 2,048 rolling pool roots (previously 99,330 B)
+        for i in 0..16u64 {
+            let mut note = alloc::vec![0x7au8; 4_092];
+            note[..8].copy_from_slice(&i.to_le_bytes());
+            ledger.pq_pool_notes.push(note);
+        }
+        for i in 0..2_048u64 {
+            let mut root = [0u8; 32];
+            root[..8].copy_from_slice(&i.to_le_bytes());
+            root[10] = 0x73;
+            ledger
+                .pq_pool_recent_roots
+                .push_back(Hash32::from_bytes(root));
+        }
+        // 4. 2,000 frozen competing fast-pool spends (previously 591,881 B unchunked)
+        for i in 0..2_000u64 {
+            let mut nf = [0u8; 32];
+            let mut sid = [0u8; 32];
+            nf[..8].copy_from_slice(&i.to_le_bytes());
+            nf[11] = 0x84;
+            sid[..8].copy_from_slice(&i.to_le_bytes());
+            sid[12] = 0x95;
+            ledger.pq_pool_fast.frozen.push((
+                Hash32::from_bytes(nf),
+                EpochId(5),
+                Hash32::from_bytes(sid),
+            ));
+        }
+
+        // Every emitted `contract_snapshot_records()` entry must fit strictly under
+        // `MAX_SYNC_CONTRACT_RECORD_BYTES` and round-trip through `SyncItem::ContractRecord`!
+        let mut count = 0usize;
+        for rec in ledger.contract_snapshot_records(None) {
+            let bytes = rec.to_tagged_bytes();
+            assert!(
+                bytes.len() <= xcr_wire_protocol::p2p::MAX_SYNC_CONTRACT_RECORD_BYTES,
+                "DA-P5-TG1: snapshot record length {} exceeds MAX_SYNC_CONTRACT_RECORD_BYTES",
+                bytes.len()
+            );
+            let item = SyncItem::ContractRecord(bytes);
+            let encoded = item
+                .try_encode()
+                .expect("DA-P5-TG1: SyncItem::ContractRecord::try_encode must succeed");
+            let mut pos = 0usize;
+            let decoded = SyncItem::decode_from(&encoded, &mut pos)
+                .expect("DA-P5-TG1: SyncItem::ContractRecord::decode_from must roundtrip");
+            assert_eq!(pos, encoded.len());
+            assert_eq!(decoded, item);
+            count += 1;
+        }
+        assert!(
+            count >= 10,
+            "expected chunked snapshot records, got {count}"
+        );
+
+        // Full `digest_seal_snapshot_for_width` must succeed without panicking across widths.
+        let body = SyncItem::FinalizedTx(Hash32([0xef; 32]));
+        let endurance = SecurityEndurancePool::new();
+        let seed = Hash32([0x33; 32]);
+        let d256 = digest_seal_snapshot_for_width(
+            DigestWidth::Bits256,
+            EpochId(43),
+            seed,
+            &endurance,
+            10,
+            1_800_000_000,
+            &ledger,
+            &body,
+            &[],
+        );
+        let d384 = digest_seal_snapshot_for_width(
+            DigestWidth::Bits384,
+            EpochId(43),
+            seed,
+            &endurance,
+            10,
+            1_800_000_000,
+            &ledger,
+            &body,
+            &[],
+        );
+        assert_ne!(d256, d384);
     }
 }

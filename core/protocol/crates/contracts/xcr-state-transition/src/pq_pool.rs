@@ -88,7 +88,7 @@ use xcr_wire_protocol::rpc::{
 
 use crate::domain_nullifier::DomainNullifier;
 use crate::staged_ledger::archive_stub_record;
-use crate::{Change, Ctx, Outcome, charge_split};
+use crate::{Change, Ctx, Outcome, charge_split, require_weight_fee};
 
 /// The ledger's note-tree frontier does not decode: the ledger is corrupt, and no answer about
 /// the pool can be trusted.
@@ -450,12 +450,29 @@ impl<'a> PqPoolOverlay<'a> {
     pub(crate) fn apply_record(&mut self, record: &WalRecord) {
         match record {
             WalRecord::SetPqPoolFastState { anchors, frozen } => {
-                let mut sorted_frozen = frozen.clone();
-                sorted_frozen.sort_unstable();
-                self.pq_pool_fast = Some(PqPoolFastState {
-                    anchors: anchors.clone(),
-                    frozen: sorted_frozen,
-                });
+                // Match `LedgerState::apply_set_pq_pool_fast_state` chunked continuation semantics
+                // (`DA-P5-1`).
+                let next = if anchors.is_empty() && !frozen.is_empty() {
+                    let cur = self.pq_pool_fast();
+                    let mut merged = cur.frozen.clone();
+                    merged.extend_from_slice(frozen);
+                    merged.sort_unstable();
+                    merged.dedup();
+                    merged.truncate(xcr_state::wal_record::MAX_PQ_POOL_FROZEN_ROWS);
+                    PqPoolFastState {
+                        anchors: cur.anchors.clone(),
+                        frozen: merged,
+                    }
+                } else {
+                    let mut sorted_frozen = frozen.clone();
+                    sorted_frozen.sort_unstable();
+                    sorted_frozen.dedup();
+                    PqPoolFastState {
+                        anchors: anchors.clone(),
+                        frozen: sorted_frozen,
+                    }
+                };
+                self.pq_pool_fast = Some(next);
             }
             WalRecord::UpsertPqPool {
                 tx_id,
@@ -2320,7 +2337,7 @@ pub fn submit_emergency_pool_exit_with_params(
     ctx: &Ctx,
     params: Option<&StarkParams>,
 ) -> Result<Outcome, CorruptFrontier> {
-    let NodeRpcRequest::SubmitEmergencyPoolExit { tx_id, .. } = req else {
+    let NodeRpcRequest::SubmitEmergencyPoolExit { tx_id, fee, .. } = req else {
         unreachable!("dispatched by request type")
     };
     let tx_nullifier = DomainNullifier::emergency_pool_exit(chain, tx_id).as_hash();
@@ -2331,6 +2348,17 @@ pub fn submit_emergency_pool_exit_with_params(
             true,
             Amount::ZERO,
             "emergency pool exit already recorded".into(),
+        )));
+    }
+    // Sunset zero-fee exits are permitted (`fee == 0`), while any paid emergency exit MUST meet
+    // the weight-scaled minimum fee (`DA-P4-MED-03`).
+    if !fee.is_zero() && require_weight_fee(req, *fee, ctx).is_err() {
+        return Ok(Outcome::Answer(receipt(
+            state,
+            *tx_id,
+            false,
+            Amount::ZERO,
+            "emergency pool exit fee below weight-scaled minimum".into(),
         )));
     }
     let verified = match validate_emergency_pool_exit(chain, req, state, params)? {

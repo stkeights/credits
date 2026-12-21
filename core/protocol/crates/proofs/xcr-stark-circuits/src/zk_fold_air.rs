@@ -1396,4 +1396,56 @@ mod tests {
             Some(&Hash32::ZERO),
         ));
     }
+
+    #[test]
+    fn da_p2_tg4_strided_proof_byte_corruption_and_non_canonical_statement_limbs() {
+        use xcr_stark::field::P;
+
+        let epoch = 314u64;
+        let epoch_seed = Hash32([0x41; 32]);
+        let prev_state_root = Hash32([0x52; 32]);
+        let txs = sample_txs(4, 0x63);
+
+        let (stmt, envelope_bytes) =
+            prove_zk_fold_batch_stark(epoch, &epoch_seed, &prev_state_root, &txs).unwrap();
+        assert!(verify_zk_fold_batch_stark(&stmt, &envelope_bytes));
+
+        // 1. Strided proof-byte corruption sweep covering header, commitments, OOD, FRI, openings:
+        let stride = (envelope_bytes.len() / 64).max(1);
+        for off in [0usize, 1]
+            .into_iter()
+            .chain((0..envelope_bytes.len()).step_by(stride))
+            .chain(core::iter::once(envelope_bytes.len() - 1))
+        {
+            let mut corrupted = envelope_bytes.clone();
+            corrupted[off] ^= 0x01;
+            assert!(
+                !verify_zk_fold_batch_stark(&stmt, &corrupted),
+                "corrupted ZK-Fold proof byte at offset {off} must fail verification"
+            );
+        }
+
+        // 2. Non-canonical `>= P` limb rejection on `ZkFoldBatchStatement::from_bytes` for all
+        //    8 Goldilocks limbs (`tx_batch_root` @ 72..104, `new_state` @ 104..136) + bad lengths:
+        let wire = stmt.to_bytes();
+        assert_eq!(ZkFoldBatchStatement::from_bytes(&wire), Some(stmt));
+        assert!(ZkFoldBatchStatement::from_bytes(&wire[..wire.len() - 1]).is_none());
+        let mut long = wire.to_vec();
+        long.push(0);
+        assert!(ZkFoldBatchStatement::from_bytes(&long).is_none());
+
+        for digest_off in [72usize, 104usize] {
+            for limb in 0..4 {
+                for bad_val in [P, P + 1, u64::MAX] {
+                    let mut bad_wire = wire;
+                    bad_wire[digest_off + limb * 8..digest_off + (limb + 1) * 8]
+                        .copy_from_slice(&bad_val.to_le_bytes());
+                    assert!(
+                        ZkFoldBatchStatement::from_bytes(&bad_wire).is_none(),
+                        "non-canonical limb {bad_val} at offset {digest_off}+{limb} must be rejected"
+                    );
+                }
+            }
+        }
+    }
 }

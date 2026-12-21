@@ -79,10 +79,22 @@ pub const TAG_ARCHIVE: u8 = 47;
 /// Most accounts one [`ArchiveRecord::Archive`] may compact. Keeps the record (64 KiB) within
 /// what catch-up sync carries in one contract record (96 KiB).
 pub const MAX_ARCHIVE_BATCH: usize = 2_048;
-/// Roots and stubs per [`ArchiveRecord::Snapshot`]: at most 70 KiB a record, for the same reason.
+/// Maximum roots and stubs accepted per [`ArchiveRecord::Snapshot`] on decode (preserved at `800`
+/// for wire/golden-vector compatibility; snapshot emission chunks at [`EMIT_SNAPSHOT_CHUNK`]).
 const SNAPSHOT_CHUNK: usize = 800;
-/// Maximum items per list in [`ArchiveRecord::StateSnapshot`] (keeps each frame under 72 KiB).
+/// Snapshot emission chunk size for [`ArchiveRecord::Snapshot`] (`<= 48 KiB` per record).
+const EMIT_SNAPSHOT_CHUNK: usize = 512;
+/// Maximum items per list accepted in [`ArchiveRecord::StateSnapshot`] on decode (preserved at
+/// `512` for wire/golden-vector compatibility; snapshot emission chunks at
+/// [`EMIT_EXTENDED_SNAPSHOT_CHUNK`]).
 pub(crate) const EXTENDED_SNAPSHOT_CHUNK: usize = 512;
+/// Snapshot emission chunk size for [`ArchiveRecord::StateSnapshot`] (`<= 58.4 KiB` per record,
+/// `DA-P5-1`).
+const EMIT_EXTENDED_SNAPSHOT_CHUNK: usize = 256;
+
+/// Canonical daily archival / hygiene cadence in 1-minute epochs (`1,440` epochs = 24 hours).
+/// Matches `xcr_epoch_kernel::consensus_driver::DAILY_ARCHIVAL_INTERVAL_EPOCHS`.
+pub const DAILY_ARCHIVAL_INTERVAL: u64 = 1_440;
 
 /// Default inactivity horizon before cold-archiving (`2 years` = `1,051,200` 1-minute epochs).
 pub const DEFAULT_DORMANT_THRESHOLD_EPOCHS: u64 = 1_051_200;
@@ -2488,16 +2500,15 @@ impl LedgerState {
         protected
     }
 
-    /// Evicts the **oldest** superseded non-nullifier transaction IDs from `finalized_txs` until at
-    /// most `max_recent` non-nullifier entries remain, while retaining every `tx_id` present in
-    /// `spent_nullifiers` so checkpoint compaction never loses its `anchor_tx` (`SR-15`).
-    ///
-    /// Uses `finalized_tx_order` (`(EpochId, Hash32)`) so eviction drops oldest-epoch entries first
-    /// rather than lexicographically lowest hashes. Any entries inserted directly into
-    /// `finalized_txs` without updating `finalized_tx_order` are evicted last as a fallback.
-    pub fn prune_superseded_fast_tx_ids(&mut self, max_recent: usize) -> usize {
+    /// Computes the exact `(ordered_victims, fallback_victims)` that
+    /// [`Self::prune_superseded_fast_tx_ids`] would remove for `max_recent`, without mutating
+    /// `self` (used by both [`Self::prune_superseded_fast_tx_ids`] and [`crate::undo::LedgerUndoLog`]).
+    pub(crate) fn preview_prune_superseded_fast_tx_ids(
+        &self,
+        max_recent: usize,
+    ) -> (Vec<(EpochId, Hash32)>, Vec<Hash32>) {
         if self.finalized_txs.len() <= max_recent {
-            return 0;
+            return (Vec::new(), Vec::new());
         }
         let non_nullifier_count = self
             .finalized_txs
@@ -2505,11 +2516,9 @@ impl LedgerState {
             .filter(|tx_id| !self.spent_nullifiers.contains(*tx_id))
             .count();
         if non_nullifier_count <= max_recent {
-            return 0;
+            return (Vec::new(), Vec::new());
         }
-        let mut remaining_to_evict = non_nullifier_count - max_recent;
-        let mut evicted_count = 0usize;
-
+        let remaining_to_evict = non_nullifier_count - max_recent;
         let ordered_victims: Vec<(EpochId, Hash32)> = self
             .finalized_tx_order
             .iter()
@@ -2519,26 +2528,42 @@ impl LedgerState {
             .take(remaining_to_evict)
             .copied()
             .collect();
+        let left = remaining_to_evict.saturating_sub(ordered_victims.len());
+        let fallback = if left > 0 {
+            let ordered_set: BTreeSet<Hash32> = ordered_victims.iter().map(|(_, tx)| *tx).collect();
+            self.finalized_txs
+                .iter()
+                .filter(|tx_id| {
+                    !self.spent_nullifiers.contains(*tx_id) && !ordered_set.contains(*tx_id)
+                })
+                .take(left)
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (ordered_victims, fallback)
+    }
+
+    /// Evicts the **oldest** superseded non-nullifier transaction IDs from `finalized_txs` until at
+    /// most `max_recent` non-nullifier entries remain, while retaining every `tx_id` present in
+    /// `spent_nullifiers` so checkpoint compaction never loses its `anchor_tx` (`SR-15`).
+    ///
+    /// Uses `finalized_tx_order` (`(EpochId, Hash32)`) so eviction drops oldest-epoch entries first
+    /// rather than lexicographically lowest hashes. Any entries inserted directly into
+    /// `finalized_txs` without updating `finalized_tx_order` are evicted last as a fallback.
+    pub fn prune_superseded_fast_tx_ids(&mut self, max_recent: usize) -> usize {
+        let (ordered_victims, fallback) = self.preview_prune_superseded_fast_tx_ids(max_recent);
+        let mut evicted_count = 0usize;
         for (ep, tx_id) in ordered_victims {
             self.finalized_tx_order.remove(&(ep, tx_id));
             if self.finalized_txs.remove(&tx_id) {
                 evicted_count += 1;
-                remaining_to_evict -= 1;
             }
         }
-
-        if remaining_to_evict > 0 {
-            let fallback: Vec<Hash32> = self
-                .finalized_txs
-                .iter()
-                .filter(|tx_id| !self.spent_nullifiers.contains(*tx_id))
-                .take(remaining_to_evict)
-                .copied()
-                .collect();
-            for tx_id in fallback {
-                if self.finalized_txs.remove(&tx_id) {
-                    evicted_count += 1;
-                }
+        for tx_id in fallback {
+            if self.finalized_txs.remove(&tx_id) {
+                evicted_count += 1;
             }
         }
         evicted_count
@@ -2552,8 +2577,8 @@ impl LedgerState {
                 self.archive_roots.iter().map(|(r, &n)| (*r, n)).collect();
             let stubs: Vec<(Address, ArchivedAccountStub)> =
                 self.archived_stubs.iter().map(|(a, s)| (*a, *s)).collect();
-            let mut root_chunks = roots.chunks(SNAPSHOT_CHUNK);
-            let mut stub_chunks = stubs.chunks(SNAPSHOT_CHUNK);
+            let mut root_chunks = roots.chunks(EMIT_SNAPSHOT_CHUNK);
+            let mut stub_chunks = stubs.chunks(EMIT_SNAPSHOT_CHUNK);
             loop {
                 let (r, s) = (root_chunks.next(), stub_chunks.next());
                 if r.is_none() && s.is_none() {
@@ -2613,12 +2638,14 @@ impl LedgerState {
             .collect();
 
         let retired_chunks: Vec<&[RetiredEraRecord]> =
-            retired_eras.chunks(EXTENDED_SNAPSHOT_CHUNK).collect();
-        let frozen_chunks: Vec<&[Hash32]> = frozen_roots.chunks(EXTENDED_SNAPSHOT_CHUNK).collect();
-        let era_chunks: Vec<&[(u32, u64)]> =
-            era_retired_at.chunks(EXTENDED_SNAPSHOT_CHUNK).collect();
+            retired_eras.chunks(EMIT_EXTENDED_SNAPSHOT_CHUNK).collect();
+        let frozen_chunks: Vec<&[Hash32]> =
+            frozen_roots.chunks(EMIT_EXTENDED_SNAPSHOT_CHUNK).collect();
+        let era_chunks: Vec<&[(u32, u64)]> = era_retired_at
+            .chunks(EMIT_EXTENDED_SNAPSHOT_CHUNK)
+            .collect();
         let backup_chunks: Vec<&[(u32, [u8; 48])]> = retired_backup_roots
-            .chunks(EXTENDED_SNAPSHOT_CHUNK)
+            .chunks(EMIT_EXTENDED_SNAPSHOT_CHUNK)
             .collect();
         let records = retired_chunks
             .len()

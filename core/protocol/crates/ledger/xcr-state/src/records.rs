@@ -442,6 +442,36 @@ impl PqPoolFastState {
             frozen: self.frozen.clone(),
         }
     }
+
+    /// Emits `SetPqPoolFastState` snapshot records chunked to `<= 800` frozen rows (`<= 59.7 KiB`)
+    /// per record so every snapshot record stays well within the `64 KiB` / `96 KiB` sync cap.
+    ///
+    /// Chunk 0 carries `self.anchors` (replacing state when `anchors` is non-empty); continuation
+    /// chunks carry `anchors: Vec::new()` and merge their `frozen` rows additively.
+    pub fn to_snapshot_records(&self) -> Vec<WalRecord> {
+        const SNAPSHOT_FROZEN_CHUNK: usize = 800;
+        if self.is_empty() {
+            return Vec::new();
+        }
+        if self.frozen.is_empty() {
+            return alloc::vec![WalRecord::SetPqPoolFastState {
+                anchors: self.anchors.clone(),
+                frozen: Vec::new(),
+            }];
+        }
+        self.frozen
+            .chunks(SNAPSHOT_FROZEN_CHUNK)
+            .enumerate()
+            .map(|(idx, chunk)| WalRecord::SetPqPoolFastState {
+                anchors: if idx == 0 {
+                    self.anchors.clone()
+                } else {
+                    Vec::new()
+                },
+                frozen: chunk.to_vec(),
+            })
+            .collect()
+    }
 }
 
 /// The upgrade-signalling tally the ledger keeps (`docs/UPGRADES.md` §3, §9): the last epoch

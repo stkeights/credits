@@ -955,22 +955,17 @@ pub fn parse_pool_viewing_key_uri(uri: &str) -> Option<PoolViewingKeyBytes> {
 
 /// Fallible, hardened variant of [`seal_pool_scan_cache`] that rejects empty `ivk_bytes` and
 /// all-zero nonces (`ID-12`).
+///
+/// Wire layout: `XCRPSC01 (8B) || nonce (12B) || ciphertext || poly1305_tag (16B)` with AAD =
+/// `XCRPSC01`.
 pub fn try_seal_pool_scan_cache(
     ivk_bytes: &[u8],
     nonce: &[u8; 12],
     plaintext: &[u8],
 ) -> Option<Vec<u8>> {
-    if ivk_bytes.is_empty() || *nonce == [0u8; 12] {
+    if ivk_bytes.is_empty() || ct_eq_slice(nonce, &[0u8; 12]) {
         return None;
     }
-    Some(seal_pool_scan_cache(ivk_bytes, nonce, plaintext))
-}
-
-/// Seals a shielded-pool scan cache payload under `ivk_bytes` with caller-supplied 12-byte `nonce`.
-///
-/// Wire layout: `XCRPSC01 (8B) || nonce (12B) || ciphertext || poly1305_tag (16B)` with AAD =
-/// `XCRPSC01`.
-pub fn seal_pool_scan_cache(ivk_bytes: &[u8], nonce: &[u8; 12], plaintext: &[u8]) -> Vec<u8> {
     let mut body = plaintext.to_vec();
     let key = pool_scan_cache_key(ivk_bytes);
     let tag = seal_in_place(key.as_bytes(), nonce, &POOL_SCAN_CACHE_MAGIC, &mut body);
@@ -980,7 +975,15 @@ pub fn seal_pool_scan_cache(ivk_bytes: &[u8], nonce: &[u8; 12], plaintext: &[u8]
     out.extend_from_slice(&body);
     out.extend_from_slice(&tag);
     zeroize_vec(&mut body);
-    out
+    Some(out)
+}
+
+/// Seals a shielded-pool scan cache payload under `ivk_bytes` with caller-supplied 12-byte `nonce`.
+///
+/// Delegates to [`try_seal_pool_scan_cache`] and returns an empty `Vec` on empty `ivk_bytes` or
+/// all-zero nonces (never emitting a zero-nonce AEAD ciphertext).
+pub fn seal_pool_scan_cache(ivk_bytes: &[u8], nonce: &[u8; 12], plaintext: &[u8]) -> Vec<u8> {
+    try_seal_pool_scan_cache(ivk_bytes, nonce, plaintext).unwrap_or_default()
 }
 
 /// Opens a sealed shielded-pool scan cache (`XCRPSC01`) under `ivk_bytes`, rejecting empty keys
@@ -1504,8 +1507,25 @@ mod tests {
             .is_none()
         );
 
-        // Also verify `open_pool_scan_cache` rejects all-zero nonces consistently.
-        let zero_sealed = seal_pool_scan_cache(&[0xaa; 64], &[0u8; 12], b"payload");
-        assert!(open_pool_scan_cache(&[0xaa; 64], &zero_sealed).is_none());
+        // Verify `seal_pool_scan_cache` never emits a zero-nonce ciphertext and
+        // `open_pool_scan_cache` rejects a crafted zero-nonce ciphertext with a valid tag.
+        let ivk = [0xaa; 64];
+        assert!(try_seal_pool_scan_cache(&ivk, &[0u8; 12], b"payload").is_none());
+        assert!(seal_pool_scan_cache(&ivk, &[0u8; 12], b"payload").is_empty());
+        assert!(seal_pool_scan_cache(&[], &[0x11; 12], b"payload").is_empty());
+        let mut forged_body = b"payload".to_vec();
+        let forged_key = pool_scan_cache_key(&ivk);
+        let forged_tag = seal_in_place(
+            forged_key.as_bytes(),
+            &[0u8; 12],
+            &POOL_SCAN_CACHE_MAGIC,
+            &mut forged_body,
+        );
+        let mut zero_sealed = Vec::new();
+        zero_sealed.extend_from_slice(&POOL_SCAN_CACHE_MAGIC);
+        zero_sealed.extend_from_slice(&[0u8; 12]);
+        zero_sealed.extend_from_slice(&forged_body);
+        zero_sealed.extend_from_slice(&forged_tag);
+        assert!(open_pool_scan_cache(&ivk, &zero_sealed).is_none());
     }
 }

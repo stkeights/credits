@@ -131,7 +131,11 @@ pub fn register_or_transfer(
         {
             return reject(state, *tx_id, "invalid handle transfer");
         }
-        (*target_owner, state.accounts[target_owner].public_key)
+        let active_target_pk = state
+            .key_records
+            .get(target_owner)
+            .map_or(state.accounts[target_owner].public_key, |r| r.active_pubkey);
+        (*target_owner, active_target_pk)
     };
 
     let new_bal = match debit_balance_checked(state, actor, *fee) {
@@ -338,7 +342,11 @@ pub fn execute_sponsored_register_handle(
         {
             return reject(state, *tx_id, "invalid handle transfer");
         }
-        (*target_owner, state.accounts[target_owner].public_key)
+        let active_target_pk = state
+            .key_records
+            .get(target_owner)
+            .map_or(state.accounts[target_owner].public_key, |r| r.active_pubkey);
+        (*target_owner, active_target_pk)
     };
 
     let (voucher, voucher_nf) = match crate::account_ops::verify_sponsor_voucher_for_beneficiary(

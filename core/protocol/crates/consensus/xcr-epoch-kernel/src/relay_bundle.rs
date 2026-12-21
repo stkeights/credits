@@ -418,7 +418,8 @@ pub fn judge_seal_relay_commitments(
 
 /// Pure construction of [`RelaySealContext`] for applying `epoch`'s verified seal.
 ///
-/// Returns `None` when `edge_relay_active` is false or `reserves.relay` is absent.
+/// Returns `None` when `edge_relay_active` is false, `reserves.relay` is absent, or any committed
+/// `EdgeRelay` receipt bundle is missing from `bundles_by_root` (fail-closed, `DA-P3-4`).
 pub fn build_relay_seal_context(
     edge_relay_active: bool,
     chain: ChainDomain,
@@ -432,8 +433,7 @@ pub fn build_relay_seal_context(
     }
     let relay_ref = reserves.relay?;
     let commitments = verified.dag.edge_relay_commitments();
-    let relay_receipts =
-        collect_receipts_for_commitments(&commitments, bundles_by_root).unwrap_or_default();
+    let relay_receipts = collect_receipts_for_commitments(&commitments, bundles_by_root)?;
     Some(RelaySealContext {
         chain: Some(chain),
         relay_receipts,
@@ -881,5 +881,107 @@ mod tests {
             3,
             "all 3 distinct receivers must be selected (r2 must get shared_pkt while r1 & r3 take unique packets)"
         );
+    }
+
+    /// `DA-P3-4`: `build_relay_seal_context` MUST fail closed (`None`) when any committed
+    /// `EdgeRelay` receipt bundle is missing from `bundles_by_root`, rather than silently
+    /// computing a divergent 0-payout context.
+    #[test]
+    fn da_p3_4_build_relay_seal_context_fails_closed_when_committed_bundle_is_missing() {
+        use crate::epoch::{derive_epoch_seed, new_share_dag};
+        use crate::seal::verify_seal_shares;
+        use xcr_consensus::RuleSchedule;
+        use xcr_ponc::ComputeShare;
+
+        let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(1), |r| {
+                r.edge_relay_rewards = true;
+            })
+            .expect("test schedule");
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let epoch = EpochId(1);
+        let seed = derive_epoch_seed(NetworkProfile::LocalDevnet, epoch, &Hash32([0x55; 32]));
+        let r1 = rules.rules_at(epoch);
+
+        let miner = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x61; 32]);
+        let mut peer = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x62; 32]);
+        let relay_addr = miner.address();
+
+        let pkt = relay_packet_digest(1, &Hash32([0x88; 32]));
+        let receipt = SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay_addr,
+            RelayTrafficKind::FastPayment,
+            pkt,
+            &mut peer,
+        )
+        .unwrap();
+        let receipts = alloc::vec![receipt];
+        let receipt_root = compute_receipt_root(epoch, relay_addr, &receipts);
+
+        let cpu_share = ComputeShare::mine_cpu_share(
+            epoch,
+            &seed,
+            relay_addr,
+            None,
+            Vec::new(),
+            0,
+            r1.min_cpu_zero_bits,
+            &r1.ponc_vm,
+        );
+        let pow_bits = new_share_dag(&rules, epoch, seed).effective_edge_relay_pow_bits();
+        let relay_share = ComputeShare::mine_edge_relay_share(
+            epoch,
+            &seed,
+            relay_addr,
+            Vec::new(),
+            1,
+            receipt_root,
+            pow_bits,
+        )
+        .expect("relay share");
+
+        let verified = verify_seal_shares(
+            &rules,
+            epoch,
+            &seed,
+            &[],
+            &[
+                (cpu_share, miner.public_key(), miner.public_key()),
+                (relay_share, miner.public_key(), miner.public_key()),
+            ],
+        )
+        .unwrap();
+        let commitments = verified.dag.edge_relay_commitments();
+        assert_eq!(commitments, alloc::vec![(relay_addr, 1, receipt_root)]);
+
+        let reserves = SealReserves {
+            relay: Some(build_seal_relay_ref(epoch, &commitments, 250)),
+            ..SealReserves::default()
+        };
+
+        // Missing bundle -> MUST return None (fail closed!).
+        assert!(
+            build_relay_seal_context(
+                true,
+                chain,
+                &verified,
+                &reserves,
+                &BTreeMap::new(),
+                BTreeMap::new(),
+            )
+            .is_none(),
+            "DA-P3-4: missing committed receipt bundle must fail closed with None"
+        );
+
+        // Once the committed bundle is present -> returns Some with exact collected receipts.
+        let mut bundles = BTreeMap::new();
+        bundles.insert((relay_addr, receipt_root), receipts.clone());
+        let ctx =
+            build_relay_seal_context(true, chain, &verified, &reserves, &bundles, BTreeMap::new())
+                .expect("present committed bundle must yield RelaySealContext");
+        assert_eq!(ctx.relay_receipts, receipts);
+        assert_eq!(ctx.epoch_confirm_ms, Some(250));
     }
 }

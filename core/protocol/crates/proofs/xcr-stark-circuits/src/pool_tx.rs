@@ -1955,4 +1955,132 @@ mod tests {
         assert!(oversized_01.to_bytes().len() > MAX_POOL_TX_BYTES);
         assert!(oversized_01.try_to_bytes().is_none());
     }
+
+    #[test]
+    fn da_p2_tg5_v3_note_size_budget_and_production_xomi_fit_within_4096_bytes() {
+        use crate::pool::create_note_v3;
+        use xcr_crypto::omr::{
+            OMR_TAG_BYTES, OMR_TAG_EPHEMERAL_PK_BYTES, OMR_TAG_KEM_CT_BYTES, OmrClue, OmrParams,
+        };
+
+        let bob = SpendingKey::from_seed(&[0x71; 32]);
+        let bob_addr = bob.tagged_address();
+        let bob_ivk = bob.incoming_viewing_key();
+
+        // 1. Exact V3 note size-budget pin at `MAX_OUT_CIPHERTEXT_BYTES == 2,352`:
+        //    cm(32) + view_tag(1) + kem_ct(1088) + len_flags(2) + eph_x25519(32) + payload(546)
+        //    + mac(32) + v3_flags(1) + scan_hint(4) + out_len(2) + out_ciphertext(2352) = 4,092 B!
+        let max_out_ct = vec![0x5a; MAX_OUT_CIPHERTEXT_BYTES];
+        let (max_note, max_enc) = create_note_v3(
+            &bob_addr,
+            12_345,
+            b"max-v3-note",
+            &[0x72; 32],
+            [0x11, 0x22, 0x33, 0x44],
+            max_out_ct.clone(),
+        )
+        .expect("V3 note at exact MAX_OUT_CIPHERTEXT_BYTES succeeds");
+        let max_wire = try_note_bytes(&max_enc).expect("exact-budget V3 note encodes");
+        assert_eq!(max_wire.len(), 4_092);
+        assert!(max_wire.len() <= 4_096);
+        let decoded_max = note_from_bytes(&max_wire).expect("exact-budget V3 note decodes");
+        assert_eq!(decoded_max, max_enc);
+        assert_eq!(bob_ivk.decrypt(&decoded_max), Some(max_note));
+
+        // 1 byte past MAX_OUT_CIPHERTEXT_BYTES rejected by create_note_v3:
+        assert!(
+            create_note_v3(
+                &bob_addr,
+                12_345,
+                b"too-big",
+                &[0x73; 32],
+                [0; 4],
+                vec![0x5a; MAX_OUT_CIPHERTEXT_BYTES + 1],
+            )
+            .is_none()
+        );
+
+        // 2. End-to-end `b"XOMI"` envelope fit for BOTH `OmrParams::PRODUCTION` (7 limbs, ell=8)
+        //    and `OmrParams::PRODUCTION_LOW_FP` (7 limbs, ell=12), for both 32-byte commitment
+        //    payloads and 64-byte payloads!
+        let eph_pk = xcr_crypto::x25519_basepoint(&[0x39; 32]);
+        assert!(xcr_crypto::is_canonical_high_order_x25519_point(&eph_pk));
+        let (kem_ek, _kem_dk) = xcr_crypto::ML_KEM_768.keygen_internal(&[0x3a; 32], &[0x3b; 32]);
+        let (_kem_ss, kem_ct) = xcr_crypto::ML_KEM_768
+            .encapsulate_internal(&kem_ek, &[0x3c; 32])
+            .unwrap();
+        assert_eq!(kem_ct.len(), OMR_TAG_KEM_CT_BYTES);
+
+        for (label, prod) in [
+            ("PRODUCTION", OmrParams::PRODUCTION),
+            ("PRODUCTION_LOW_FP", OmrParams::PRODUCTION_LOW_FP),
+        ] {
+            prod.validate_production_security()
+                .expect("production OMR profile passes security check");
+            let clue = OmrClue {
+                a: (0..prod.pvw_n)
+                    .map(|i| ((i * 7 + 3) % prod.bfv.t as usize) as u16)
+                    .collect(),
+                b: (0..prod.pvw_ell)
+                    .map(|j| ((j * 13 + 5) % prod.bfv.t as usize) as u16)
+                    .collect(),
+            };
+            let clue_bytes = clue.to_bytes(&prod);
+            // Round-trip through strict production `OmrClue::from_bytes`!
+            let (rt_params, rt_clue) =
+                OmrClue::from_bytes(&clue_bytes).expect("production clue round-trips");
+            assert_eq!(rt_params, prod);
+            assert_eq!(rt_clue, clue);
+
+            for payload_len in [32usize, 64usize] {
+                let payload = vec![0x42u8; payload_len];
+                let mac = [0x99u8; OMR_TAG_BYTES];
+                // Canonical `b"XOMI"` framing matching `encode_pool_note_omr_item`:
+                let mut xomi = Vec::with_capacity(
+                    4 + 4
+                        + clue_bytes.len()
+                        + 4
+                        + payload.len()
+                        + OMR_TAG_EPHEMERAL_PK_BYTES
+                        + 4
+                        + kem_ct.len()
+                        + OMR_TAG_BYTES,
+                );
+                xomi.extend_from_slice(b"XOMI");
+                xomi.extend_from_slice(&(clue_bytes.len() as u32).to_le_bytes());
+                xomi.extend_from_slice(&clue_bytes);
+                xomi.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                xomi.extend_from_slice(&payload);
+                xomi.extend_from_slice(&eph_pk);
+                xomi.extend_from_slice(&(kem_ct.len() as u32).to_le_bytes());
+                xomi.extend_from_slice(&kem_ct);
+                xomi.extend_from_slice(&mac);
+
+                assert!(
+                    xomi.len() <= MAX_OUT_CIPHERTEXT_BYTES,
+                    "{label} {payload_len}B XOMI ({} B) exceeds MAX_OUT_CIPHERTEXT_BYTES ({MAX_OUT_CIPHERTEXT_BYTES})",
+                    xomi.len()
+                );
+
+                let (note, enc) = create_note_v3(
+                    &bob_addr,
+                    99_000,
+                    b"xomi-shielded",
+                    &[0x74; 32],
+                    [0xaa, 0xbb, 0xcc, 0xdd],
+                    xomi.clone(),
+                )
+                .expect("V3 note embedding production XOMI succeeds");
+                let wire = try_note_bytes(&enc).expect("V3 XOMI note encodes");
+                assert!(
+                    wire.len() <= 4_092,
+                    "{label} {payload_len}B V3 note wire len {} > 4092",
+                    wire.len()
+                );
+                let decoded = note_from_bytes(&wire).expect("V3 XOMI note decodes");
+                assert_eq!(decoded.out_ciphertext, xomi);
+                assert_eq!(bob_ivk.decrypt(&decoded), Some(note));
+            }
+        }
+    }
 }

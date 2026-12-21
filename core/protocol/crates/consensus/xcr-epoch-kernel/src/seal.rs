@@ -202,6 +202,35 @@ pub fn propose_seal_time_with_blackout_recovery(
     now_unix.clamp(floor, cap)
 }
 
+/// Canonical proposer seal timestamp combining committee-certified `prev_cert_mtp_unix`
+/// (`median_seal_clock`) with Dead-Man blackout recovery under simultaneous `seal_time_cap`
+/// (`DA-P3-2`, `CR-03`):
+/// - When `seal_time_cap_epoch_ms` is `Some(ms)` and the network has been silent strictly longer
+///   than `seal_time_cap_secs(ms)` past `last_seal_time_unix > 0`
+///   (`now_unix > last_seal_time_unix + seal_time_cap_secs(ms)`), returns `now_unix` directly so
+///   `judge_seal_with_ops` cleanly enters `in_blackout_recovery` and Dead-Man `-1 bit/interval`
+///   difficulty decay activates instead of deadlocking at stale `prev_cert_mtp_unix`.
+/// - Otherwise anchors to `prev_cert_mtp_unix.unwrap_or(now_unix)` clamped into `[floor, cap]` via
+///   [`proposed_seal_time`].
+pub fn propose_seal_time_with_median_and_blackout_recovery(
+    now_unix: u64,
+    last_seal_time_unix: u64,
+    prev_cert_mtp_unix: Option<u64>,
+    seal_time_cap_epoch_ms: Option<u64>,
+) -> u64 {
+    if let Some(ms) = seal_time_cap_epoch_ms
+        && last_seal_time_unix > 0
+        && now_unix > last_seal_time_unix.saturating_add(seal_time_cap_secs(ms))
+    {
+        return now_unix;
+    }
+    proposed_seal_time(
+        prev_cert_mtp_unix.unwrap_or(now_unix),
+        last_seal_time_unix,
+        seal_time_cap_epoch_ms,
+    )
+}
+
 /// The contents of a seal, as its id commits to them: the contract operations in the order they
 /// run, what is reserved for them, the fees it settles, and every share exactly as it is
 /// gossiped (its work, weight and reward) with the keys named for it.
@@ -1661,15 +1690,34 @@ pub fn verify_seal_shares_with_bounded_decay(
     )
 }
 
-/// [`verify_seal_shares_with_bounded_decay`] verifying all `RecursiveZkState` shares against a
-/// [`xcr_ponc::CanonicalZkFoldVerifier`] deterministically populated from verified
-/// `zk_batch_proofs` (`P-C09`), additionally pinning BOTH:
-/// - every batch proof's `prev_state_root` to `expected_prev_state_root` when `Some(root)` with
-///   `root != Hash32::ZERO` (`C-01`), and
-/// - every batch proof's `tx_batch_root` to `expected_tx_batch_root` when `Some(tx_root)`
-///   (`RA1-M1`), preventing arbitrary dummy transaction-batch folding!
+/// [`verify_seal_shares`] with consensus-eligible `EdgeRelay` addresses (for example incumbent
+/// `current_committee` members permitted to submit PoW-authenticated `EdgeRelay` shares without a
+/// simultaneous current-epoch `CpuVm` share, `DA-P3-1`).
+pub fn verify_seal_shares_with_eligible_relays(
+    rules: &RuleSchedule,
+    sealing_epoch: EpochId,
+    epoch_seed: &Hash32,
+    last_seal_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    eligible_edge_relays: Option<&BTreeSet<Address>>,
+) -> Result<VerifiedSeal, SealRejected> {
+    verify_seal_shares_with_zk_verifier_and_eligible_relays(
+        rules,
+        sealing_epoch,
+        epoch_seed,
+        None,
+        last_seal_shares,
+        sealed_shares,
+        0,
+        None,
+        eligible_edge_relays,
+    )
+}
+
+/// [`verify_seal_shares_with_zk_proofs_pinned`] with optional consensus-eligible `EdgeRelay`
+/// addresses (`current_committee` members, `DA-P3-1`).
 #[allow(clippy::too_many_arguments)]
-pub fn verify_seal_shares_with_zk_proofs_pinned(
+pub fn verify_seal_shares_with_zk_proofs_pinned_and_eligible_relays(
     rules: &RuleSchedule,
     sealing_epoch: EpochId,
     epoch_seed: &Hash32,
@@ -1680,6 +1728,7 @@ pub fn verify_seal_shares_with_zk_proofs_pinned(
     sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
     max_silent_intervals: u64,
     zk_batch_proofs: &[xcr_ponc::ZkFoldBatchProof],
+    eligible_edge_relays: Option<&BTreeSet<Address>>,
 ) -> Result<VerifiedSeal, SealRejected> {
     let verifier: Option<alloc::sync::Arc<dyn xcr_ponc::ZkStateVerifier>> =
         if zk_batch_proofs.is_empty() {
@@ -1716,7 +1765,7 @@ pub fn verify_seal_shares_with_zk_proofs_pinned(
             }
             Some(alloc::sync::Arc::new(canonical))
         };
-    verify_seal_shares_with_zk_verifier(
+    verify_seal_shares_with_zk_verifier_and_eligible_relays(
         rules,
         sealing_epoch,
         epoch_seed,
@@ -1725,6 +1774,72 @@ pub fn verify_seal_shares_with_zk_proofs_pinned(
         sealed_shares,
         max_silent_intervals,
         verifier,
+        eligible_edge_relays,
+    )
+}
+
+/// [`verify_seal_shares_with_bounded_decay`] verifying all `RecursiveZkState` shares against a
+/// [`xcr_ponc::CanonicalZkFoldVerifier`] deterministically populated from verified
+/// `zk_batch_proofs` (`P-C09`), additionally pinning BOTH:
+/// - every batch proof's `prev_state_root` to `expected_prev_state_root` when `Some(root)` with
+///   `root != Hash32::ZERO` (`C-01`), and
+/// - every batch proof's `tx_batch_root` to `expected_tx_batch_root` when `Some(tx_root)`
+///   (`RA1-M1`), preventing arbitrary dummy transaction-batch folding!
+#[allow(clippy::too_many_arguments)]
+pub fn verify_seal_shares_with_zk_proofs_pinned(
+    rules: &RuleSchedule,
+    sealing_epoch: EpochId,
+    epoch_seed: &Hash32,
+    prev_difficulty_q8: Option<u32>,
+    expected_prev_state_root: Option<Hash32>,
+    expected_tx_batch_root: Option<&Hash32>,
+    last_seal_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    max_silent_intervals: u64,
+    zk_batch_proofs: &[xcr_ponc::ZkFoldBatchProof],
+) -> Result<VerifiedSeal, SealRejected> {
+    verify_seal_shares_with_zk_proofs_pinned_and_eligible_relays(
+        rules,
+        sealing_epoch,
+        epoch_seed,
+        prev_difficulty_q8,
+        expected_prev_state_root,
+        expected_tx_batch_root,
+        last_seal_shares,
+        sealed_shares,
+        max_silent_intervals,
+        zk_batch_proofs,
+        None,
+    )
+}
+
+/// [`verify_seal_shares_with_zk_proofs_bound`] with optional consensus-eligible `EdgeRelay`
+/// addresses (`current_committee` members, `DA-P3-1`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_seal_shares_with_zk_proofs_bound_and_eligible_relays(
+    rules: &RuleSchedule,
+    sealing_epoch: EpochId,
+    epoch_seed: &Hash32,
+    prev_difficulty_q8: Option<u32>,
+    expected_prev_state_root: Option<Hash32>,
+    last_seal_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    max_silent_intervals: u64,
+    zk_batch_proofs: &[xcr_ponc::ZkFoldBatchProof],
+    eligible_edge_relays: Option<&BTreeSet<Address>>,
+) -> Result<VerifiedSeal, SealRejected> {
+    verify_seal_shares_with_zk_proofs_pinned_and_eligible_relays(
+        rules,
+        sealing_epoch,
+        epoch_seed,
+        prev_difficulty_q8,
+        expected_prev_state_root,
+        None,
+        last_seal_shares,
+        sealed_shares,
+        max_silent_intervals,
+        zk_batch_proofs,
+        eligible_edge_relays,
     )
 }
 
@@ -1807,6 +1922,35 @@ pub fn verify_seal_shares_with_zk_verifier(
     max_silent_intervals: u64,
     zk_verifier: Option<alloc::sync::Arc<dyn xcr_ponc::ZkStateVerifier>>,
 ) -> Result<VerifiedSeal, SealRejected> {
+    verify_seal_shares_with_zk_verifier_and_eligible_relays(
+        rules,
+        sealing_epoch,
+        epoch_seed,
+        prev_difficulty_q8,
+        last_seal_shares,
+        sealed_shares,
+        max_silent_intervals,
+        zk_verifier,
+        None,
+    )
+}
+
+/// [`verify_seal_shares_with_zk_verifier`] additionally accepting consensus-eligible `EdgeRelay`
+/// addresses (such as incumbent `current_committee` members, `DA-P3-1` Mode 1A) and resolving
+/// parent-closed `CpuVm`-after-`EdgeRelay` parent chains cleanly while enforcing post-loop
+/// cryptographic verification of every `EdgeRelay` author's eligibility (`DA-P3-1` Mode 1B).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_seal_shares_with_zk_verifier_and_eligible_relays(
+    rules: &RuleSchedule,
+    sealing_epoch: EpochId,
+    epoch_seed: &Hash32,
+    prev_difficulty_q8: Option<u32>,
+    last_seal_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    max_silent_intervals: u64,
+    zk_verifier: Option<alloc::sync::Arc<dyn xcr_ponc::ZkStateVerifier>>,
+    eligible_edge_relays: Option<&BTreeSet<Address>>,
+) -> Result<VerifiedSeal, SealRejected> {
     if sealing_epoch.0.checked_add(1).is_none() {
         return Err(SealRejected("seal epoch overflow"));
     }
@@ -1837,6 +1981,29 @@ pub fn verify_seal_shares_with_zk_verifier(
         .with_weight_base_q8(base_q8);
     if let Some(verifier) = zk_verifier {
         verified_dag.set_zk_verifier(Some(verifier));
+    }
+    // `DA-P3-1` Mode 1A + Mode 1B: Pre-seed `verified_dag` with consensus-eligible relays (e.g.
+    // `current_committee` members) PLUS the provisional authors and `sh.reward` pay-to addresses
+    // of `CpuVm`/`RecursiveZkState` shares in `sealed_shares` BEFORE the topological loop so a
+    // valid `CpuVm` share referencing an `EdgeRelay` share as a DAG parent verifies cleanly.
+    // Every `CpuVm`/`RecursiveZkState` share is then cryptographically verified inside the loop,
+    // and after the loop completes we explicitly re-verify every admitted `EdgeRelay` share's
+    // author against `{verified CpuVm/ZK authors} ∪ {their sh.reward} ∪ eligible_edge_relays`.
+    if let Some(relays) = eligible_edge_relays {
+        for &relay_addr in relays {
+            verified_dag.add_eligible_edge_relay(relay_addr);
+        }
+    }
+    for (sh, _, _) in sealed_shares {
+        if matches!(
+            sh.work,
+            WorkProof::CpuVm { .. } | WorkProof::RecursiveZkState { .. }
+        ) {
+            verified_dag.add_eligible_edge_relay(sh.author);
+            if let Some(rew_addr) = sh.reward {
+                verified_dag.add_eligible_edge_relay(rew_addr);
+            }
+        }
     }
     let mut directory = Vec::with_capacity(sealed_shares.len());
     let mut reward_pks: BTreeMap<Address, PublicKey> = BTreeMap::new();
@@ -1916,10 +2083,10 @@ pub fn verify_seal_shares_with_zk_verifier(
         || next_epoch.0 < rules.rules_at(next_epoch).launch_equal_seat_epochs;
     let mut ready_ids: BTreeSet<Hash32> = BTreeSet::new();
     let mut voting_authors: BTreeSet<Address> = BTreeSet::new();
+    let mut verified_work_eligible: BTreeSet<Address> = BTreeSet::new();
+    let mut admitted_relay_authors: Vec<Address> = Vec::new();
     let mut remaining: Vec<(ComputeShare, PublicKey, PublicKey)> = sealed_shares.to_vec();
-    // Process non-relay shares before `EdgeRelay` shares so a miner's `CpuVm` share (and its
-    // `pay_to` reward address eligibility) is registered in `verified_dag` before any `EdgeRelay`
-    // commitment share is checked by `EpochShareDag::submit_share`.
+    // Process non-relay shares before `EdgeRelay` shares when parents allow.
     remaining.sort_by_key(|(sh, _, _)| matches!(sh.work, WorkProof::EdgeRelay { .. }) as u8);
     while !remaining.is_empty() {
         let before = remaining.len();
@@ -1937,6 +2104,7 @@ pub fn verify_seal_shares_with_zk_verifier(
             let parents_ready = sh.parents.iter().all(|p| ready_ids.contains(p));
             if parents_ready {
                 let sh_id = sh.id;
+                let sh_author = sh.author;
                 let is_cpu = matches!(sh.work, WorkProof::CpuVm { .. });
                 let is_zk = matches!(sh.work, WorkProof::RecursiveZkState { .. });
                 let is_relay = matches!(sh.work, WorkProof::EdgeRelay { .. });
@@ -1944,11 +2112,13 @@ pub fn verify_seal_shares_with_zk_verifier(
                 verified_dag
                     .submit_share(sh.clone())
                     .map_err(|_| SealRejected("a seal's PoNC proof is invalid"))?;
-                if is_zk {
-                    verified_dag.add_eligible_edge_relay(sh.author);
-                }
-                if let Some(rew_addr) = work_pay_to {
-                    verified_dag.add_eligible_edge_relay(rew_addr);
+                if is_cpu || is_zk {
+                    verified_work_eligible.insert(sh_author);
+                    if let Some(rew_addr) = work_pay_to {
+                        verified_work_eligible.insert(rew_addr);
+                    }
+                } else if is_relay {
+                    admitted_relay_authors.push(sh_author);
                 }
                 ready_ids.insert(sh_id);
                 let voting_eligible = if require_cpu_for_voting {
@@ -1956,10 +2126,10 @@ pub fn verify_seal_shares_with_zk_verifier(
                 } else {
                     !is_relay
                 };
-                if voting_eligible && voting_authors.insert(sh.author) {
-                    directory.push((sh.author, val_pk, 165u16));
+                if voting_eligible && voting_authors.insert(sh_author) {
+                    directory.push((sh_author, val_pk, 165u16));
                 }
-                reward_pks.insert(sh.author, rew_pk);
+                reward_pks.insert(sh_author, rew_pk);
                 // `EX-04`: Also index `rew_pk.to_address()` so `EdgeRelay` payouts keyed by
                 // `pay_to` wallet `W != sh.author` always resolve their reward public key in
                 // `reward_upserts` without dropping minted supply.
@@ -1974,6 +2144,19 @@ pub fn verify_seal_shares_with_zk_verifier(
             ));
         }
         remaining = next_pass;
+    }
+    // `DA-P3-1` defense-in-depth post-verification gate: guarantee every admitted `EdgeRelay`
+    // share's author is cryptographically backed by at least one verified `CpuVm`/`RecursiveZkState`
+    // share (author or `sh.reward` pay-to) in this seal OR is explicitly in `eligible_edge_relays`.
+    for relay_author in &admitted_relay_authors {
+        let backed_by_verified_work = verified_work_eligible.contains(relay_author);
+        let backed_by_explicit_eligible =
+            eligible_edge_relays.is_some_and(|set| set.contains(relay_author));
+        if !backed_by_verified_work && !backed_by_explicit_eligible {
+            return Err(SealRejected(
+                "a seal contains an unauthenticated EdgeRelay share",
+            ));
+        }
     }
     directory.sort_by_key(|(addr, _, _)| *addr);
     Ok(VerifiedSeal {
@@ -6717,5 +6900,367 @@ mod tests {
             "HI-03: equivocating validator in excluded_validators must be evicted from next_committee"
         );
         assert_eq!(out.next_committee.members().len(), 4);
+    }
+
+    /// `DA-P3-2` / `TG-2`: `propose_seal_time_with_median_and_blackout_recovery` fed directly into
+    /// `judge_seal` under Mainnet's simultaneous `seal_time_cap = true` + `median_seal_clock = true`
+    /// MUST preserve normal 60s steady-state agreement AND recover cleanly from a 6h+ Mainnet
+    /// blackout with Dead-Man `-1 bit/interval` difficulty decay down to `EMERGENCY_DIFFICULTY_FLOOR_Q8`.
+    #[test]
+    fn da_p3_2_tg2_propose_seal_time_with_median_and_blackout_recovery_end_to_end() {
+        use crate::epoch::{EMERGENCY_DIFFICULTY_FLOOR_Q8, consensus_silence_intervals};
+
+        let mainnet = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let r1 = mainnet.rules_at(EpochId(1));
+        assert!(r1.seal_time_cap && r1.median_seal_clock && r1.dynamic_ponc_difficulty);
+        let epoch_ms = 60_000u64;
+        let last_seal = 1_800_000_000u64;
+
+        let dev_rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let epoch = EpochId(1);
+        let seed = derive_epoch_seed(NetworkProfile::LocalDevnet, epoch, &Hash32([0x19; 32]));
+        let miner = Keypair::from_seed(SignatureScheme::Ed25519, [0x91; 32]);
+        let r_dev = dev_rules.rules_at(epoch);
+        let share = ComputeShare::mine_cpu_share(
+            epoch,
+            &seed,
+            miner.address(),
+            None,
+            Vec::new(),
+            0,
+            r_dev.min_cpu_zero_bits,
+            &r_dev.ponc_vm,
+        );
+        let sealed = alloc::vec![(share.clone(), miner.public_key(), miner.public_key())];
+        let verified = verify_seal_shares(&dev_rules, epoch, &seed, &[], &sealed).unwrap();
+        let authors = author_shares(&sealed, |a| verified.author_weight(a));
+        let mut dag = new_share_dag(&dev_rules, epoch, seed);
+        dag.submit_share(share).unwrap();
+        let mut share_meta = BTreeMap::new();
+        share_meta.insert(miner.address(), (miner.public_key(), miner.public_key()));
+        let settled_work = alloc::vec![(miner.address(), verified.author_weight(&miner.address()))];
+
+        // 1. Normal 60s steady-state with `prev_cert_mtp_unix = Some(last_seal)`:
+        let steady_now = last_seal + 60;
+        let steady_t = propose_seal_time_with_median_and_blackout_recovery(
+            steady_now,
+            last_seal,
+            Some(last_seal),
+            Some(epoch_ms),
+        );
+        assert_eq!(steady_t, last_seal + 1);
+        assert_eq!(consensus_silence_intervals(last_seal, steady_t, 60, 0), 0);
+        let steady_seal = SealToJudge {
+            time_unix: steady_t,
+            settled_fees: Amount::ZERO,
+            verified: &verified,
+            authors: &authors,
+        };
+        let steady_view = ValidatorView {
+            now_unix: steady_now,
+            last_seal_time_unix: last_seal,
+            seal_time_cap_epoch_ms: Some(epoch_ms),
+            prev_cert_mtp_unix: Some(last_seal),
+            settled_work: &settled_work,
+            dag: &dag,
+            share_meta: &share_meta,
+            unsettled_fee_bits: 0,
+        };
+        assert_eq!(
+            judge_seal(&steady_seal, true, &steady_view),
+            Verdict::Valid,
+            "steady-state proposal with prev_cert_mtp_unix = Some(last) must be Valid"
+        );
+
+        // 2. 6-hour+ Mainnet blackout (`now = last_seal + 21_600s`) with stale `prev_cert_mtp_unix = Some(last_seal)`:
+        let blackout_now = last_seal + 6 * 3_600;
+        let recovery_t = propose_seal_time_with_median_and_blackout_recovery(
+            blackout_now,
+            last_seal,
+            Some(last_seal),
+            Some(epoch_ms),
+        );
+        assert_eq!(
+            recovery_t, blackout_now,
+            "DA-P3-2: 6h+ blackout must break out of stale prev_cert_mtp_unix and propose now_unix"
+        );
+        // Feed directly into `judge_seal` under both exact clock and ±10s NTP skew.
+        for skew_now in [blackout_now - 10, blackout_now, blackout_now + 10] {
+            let recovery_seal = SealToJudge {
+                time_unix: recovery_t,
+                settled_fees: Amount::ZERO,
+                verified: &verified,
+                authors: &authors,
+            };
+            let recovery_view = ValidatorView {
+                now_unix: skew_now,
+                last_seal_time_unix: last_seal,
+                seal_time_cap_epoch_ms: Some(epoch_ms),
+                prev_cert_mtp_unix: Some(last_seal),
+                settled_work: &settled_work,
+                dag: &dag,
+                share_meta: &share_meta,
+                unsettled_fee_bits: 0,
+            };
+            assert_eq!(
+                judge_seal(&recovery_seal, true, &recovery_view),
+                Verdict::Valid,
+                "6h+ blackout recovery seal must be Valid at validator clock {skew_now}"
+            );
+        }
+
+        // 3. Verify Dead-Man `-1 bit/interval` difficulty decay triggers cleanly on Mainnet!
+        let silent_intervals = consensus_silence_intervals(last_seal, recovery_t, 60, 0);
+        assert_eq!(silent_intervals, 359);
+        let decayed_q8 = derive_decayed_difficulty_bounded_q8(
+            r1,
+            Some(r1.min_cpu_zero_bits * DIFFICULTY_Q8_ONE_BIT),
+            &[],
+            silent_intervals,
+        );
+        assert_eq!(
+            decayed_q8, EMERGENCY_DIFFICULTY_FLOOR_Q8,
+            "6h blackout must decay Mainnet difficulty cleanly to EMERGENCY_DIFFICULTY_FLOOR_Q8 (3 bits)"
+        );
+
+        // Verify a 3-bit Mainnet recovery share actually passes `verify_seal_shares_with_bounded_decay`!
+        let mainnet_seed = derive_epoch_seed(NetworkProfile::Mainnet, epoch, &Hash32([0x29; 32]));
+        let base_q8 = r1.min_cpu_zero_bits * DIFFICULTY_Q8_ONE_BIT;
+        let (recovery_share, _) = ComputeShare::try_mine_cpu_share_budget_128_with_baseline(
+            epoch,
+            &mainnet_seed,
+            miner.address(),
+            Some(miner.address()),
+            Vec::new(),
+            0,
+            2_048,
+            0,
+            decayed_q8,
+            base_q8,
+            &r1.ponc_vm,
+        );
+        let recovery_share = recovery_share.expect("3-bit recovery share found quickly");
+        let verified_mainnet = verify_seal_shares_with_bounded_decay(
+            &mainnet,
+            epoch,
+            &mainnet_seed,
+            Some(base_q8),
+            &[],
+            &[(recovery_share, miner.public_key(), miner.public_key())],
+            silent_intervals,
+        )
+        .expect("Mainnet 3-bit recovery share must verify under 6h blackout silence decay");
+        assert_eq!(
+            verified_mainnet.dag.min_difficulty_q8,
+            EMERGENCY_DIFFICULTY_FLOOR_Q8
+        );
+    }
+
+    /// `TG-5`: Multi-epoch quiet/zero-fee drought cycle under Mainnet `supply_line +
+    /// elastic_fee_rooms + edge_relay_rewards` verifying:
+    /// - `trailing_fee_ems_bits` decays smoothly to exact `0` without dust stall;
+    /// - `LaneFeeMarket` decays all three rooms down to the `1 bit` quiet floor;
+    /// - `SecurityEndurancePool` enters `3Y` drought rationing on zero fees and exits cleanly back
+    ///   to `1Y` drip once fees recover;
+    /// - `ForwardingPhi` stays strictly bounded within `[PHI_FLOOR_MIN_BPS, PHI_HARD_CAP_BPS]`
+    ///   across both fast and slow confirmation latencies.
+    #[test]
+    fn da_p3_tg5_multi_epoch_quiet_drought_cycle_mainnet_supply_line_fees_endurance_and_phi() {
+        use crate::seal_apply_plan::next_lane_fee_market_for_seal;
+        use xcr_ponc::{PHI_FLOOR_MIN_BPS, PHI_HARD_CAP_BPS};
+        use xcr_primitives::{
+            BITS_PER_CREDIT, ELASTIC_FEE_FLOOR_BITS, ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS,
+            MIN_BASE_FEE_BITS,
+        };
+        use xcr_state::{LedgerState, StoredLaneFeeMarket};
+
+        let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_activation(EpochId(0), |r| {
+                r.supply_line = true;
+                r.elastic_fee_rooms = true;
+                r.edge_relay_rewards = true;
+                r.reward_bound_shares = true;
+                r.records_work_rate = true;
+                r.min_base_fee_bits = MIN_BASE_FEE_BITS;
+            })
+            .expect("drought cycle rules");
+        let r0 = *rules.rules_at(EpochId(0));
+        assert!(r0.supply_line && r0.elastic_fee_rooms && r0.edge_relay_rewards);
+
+        let miner = Keypair::from_seed(SignatureScheme::Ed25519, [0x85; 32]);
+        let mut ledger = LedgerState::new();
+        // Start with elevated lane fees at `MIN_BASE_FEE_BITS` (`10x` above `ELASTIC_FEE_FLOOR_BITS`).
+        ledger.lane_fee_market = Some(StoredLaneFeeMarket::new_with_capacities(
+            r0.min_base_fee_bits,
+            true,
+            r0.fast_path_lane_capacity,
+            r0.seal_lane_capacity,
+            r0.shielded_lane_capacity,
+        ));
+        assert!(ledger.lane_fee_market.unwrap().fast_pay_base_fee_bits > ELASTIC_FEE_FLOOR_BITS);
+
+        // Start with small trailing_fee_ems dust (`40` bits < FEE_EMS_TIME_CONSTANT_EPOCHS) that
+        // previously stalled forever under integer floor division (`[M-02]`), plus a large
+        // SecurityEndurancePool (`525_600 XCR` so normal 1Y drip = `1 XCR` and 3Y drought drip =
+        // `BITS_PER_CREDIT / 3`).
+        let mut trailing_ems = 40u128;
+        let mut endurance = SecurityEndurancePool {
+            balance: Amount::from_credits(u128::from(ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS))
+                .unwrap(),
+        };
+        let mut phi = ForwardingPhi::genesis();
+
+        // Phase 1: 45 consecutive quiet zero-fee epochs (alternating slow/fast confirm_ms).
+        let mut saw_drought_rationing = false;
+        for step in 0..45u64 {
+            let epoch = EpochId(step);
+            let seed = derive_epoch_seed(
+                NetworkProfile::LocalDevnet,
+                epoch,
+                &Hash32([step as u8; 32]),
+            );
+            let share = ComputeShare::mine_cpu_share(
+                epoch,
+                &seed,
+                miner.address(),
+                Some(miner.address()),
+                Vec::new(),
+                0,
+                r0.min_cpu_zero_bits,
+                &r0.ponc_vm,
+            );
+            let sealed = alloc::vec![(share, miner.public_key(), miner.public_key())];
+            let verified = verify_seal_shares(&rules, epoch, &seed, &[], &sealed).unwrap();
+
+            let supply = SupplyBeforeSeal {
+                circulating: Amount::from_credits(1_000_000).unwrap(),
+                burned: Amount::ZERO,
+                archived_bits: 0,
+                trailing_fee_ems_bits: trailing_ems,
+                unreplenished_archived_bits: 0,
+                work_per_credit_micros_ema: 0,
+                forwarding_phi_before: phi,
+                dust_swept_bits: 0,
+                dust_swept_dripped_bits: 0,
+            };
+            let confirm_ms = if step % 2 == 0 { 5_000 } else { 200 };
+            let relay_ctx = RelaySealContext {
+                chain: Some(NetworkProfile::LocalDevnet.chain_domain()),
+                relay_receipts: Vec::new(),
+                epoch_confirm_ms: Some(confirm_ms),
+                receiver_bundles: BTreeMap::new(),
+                receipt_proofs: BTreeMap::new(),
+                valid_packet_digests: None,
+            };
+            let bal_before = endurance.balance.bits();
+            let normal_1y_drip = bal_before / u128::from(ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS);
+            let expected_3y_drip =
+                (bal_before / (u128::from(ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS) * 3)).max(1);
+
+            let out = seal_outcome_with_relay_context(
+                &rules,
+                epoch,
+                &seed,
+                Amount::ZERO,
+                supply,
+                &verified,
+                endurance,
+                None,
+                None,
+                Some(&relay_ctx),
+            );
+            assert_eq!(
+                out.settlement.endurance_drip.bits(),
+                expected_3y_drip,
+                "zero-fee drought epoch {step} must ration Endurance Pool drip to 1/(3Y)"
+            );
+            assert!(out.settlement.endurance_drip.bits() < normal_1y_drip);
+            saw_drought_rationing = true;
+
+            trailing_ems = out.trailing_fee_ems_after_bits;
+            endurance = out.endurance_after;
+            phi = out.forwarding_phi_after;
+            assert!(
+                phi.phi_bps >= PHI_FLOOR_MIN_BPS && phi.phi_bps <= PHI_HARD_CAP_BPS,
+                "ForwardingPhi drifted out of bounds at epoch {step}: {}",
+                phi.phi_bps
+            );
+
+            // Step LaneFeeMarket with zero usage across all three rooms.
+            let next_mkt = next_lane_fee_market_for_seal(&r0, &r0, &ledger, 0, 0, 0);
+            ledger.lane_fee_market = Some(next_mkt);
+        }
+
+        assert!(saw_drought_rationing);
+        assert_eq!(
+            trailing_ems, 0,
+            "TG-5: trailing_fee_ems_bits must decay cleanly to exact 0 across quiet zero-fee epochs"
+        );
+        let quiet_mkt = ledger.lane_fee_market.expect("lane fee market present");
+        assert_eq!(quiet_mkt.fast_pay_base_fee_bits, ELASTIC_FEE_FLOOR_BITS);
+        assert_eq!(
+            quiet_mkt.contract_seal_base_fee_bits,
+            ELASTIC_FEE_FLOOR_BITS
+        );
+        assert_eq!(
+            quiet_mkt.shielded_pool_base_fee_bits,
+            ELASTIC_FEE_FLOOR_BITS
+        );
+
+        // Phase 2: Drought exit — a high-fee recovery epoch whose Endurance Pool inflow satisfies
+        // `inflow * 2 >= normal_1y_drip` exits 3Y rationing back to normal 1Y drip!
+        let recovery_epoch = EpochId(45);
+        let rec_seed = derive_epoch_seed(
+            NetworkProfile::LocalDevnet,
+            recovery_epoch,
+            &Hash32([45; 32]),
+        );
+        let rec_share = ComputeShare::mine_cpu_share(
+            recovery_epoch,
+            &rec_seed,
+            miner.address(),
+            Some(miner.address()),
+            Vec::new(),
+            0,
+            r0.min_cpu_zero_bits,
+            &r0.ponc_vm,
+        );
+        let rec_sealed = alloc::vec![(rec_share, miner.public_key(), miner.public_key())];
+        let rec_verified =
+            verify_seal_shares(&rules, recovery_epoch, &rec_seed, &[], &rec_sealed).unwrap();
+        let bal_before_exit = endurance.balance.bits();
+        let expected_1y_drip = bal_before_exit / u128::from(ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS);
+        // Settle 20 XCR of fees so the Endurance Pool deposit comfortably exceeds `normal_1y_drip / 2`.
+        let recovery_fees = Amount::from_credits(20).unwrap();
+        let exit_out = seal_outcome_with_relay_context(
+            &rules,
+            recovery_epoch,
+            &rec_seed,
+            recovery_fees,
+            SupplyBeforeSeal {
+                circulating: Amount::from_credits(1_000_000).unwrap(),
+                burned: Amount::ZERO,
+                archived_bits: 0,
+                trailing_fee_ems_bits: trailing_ems,
+                unreplenished_archived_bits: 0,
+                work_per_credit_micros_ema: 0,
+                forwarding_phi_before: phi,
+                dust_swept_bits: 0,
+                dust_swept_dripped_bits: 0,
+            },
+            &rec_verified,
+            endurance,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            exit_out.settlement.endurance_drip.bits(),
+            expected_1y_drip,
+            "TG-5: fee recovery must cleanly exit 3Y drought rationing back to 1Y drip"
+        );
+        assert!(exit_out.trailing_fee_ems_after_bits > 0);
+        assert!(exit_out.settlement.endurance_deposited.bits() * 2 >= expected_1y_drip);
+        assert!(exit_out.settlement.endurance_drip.bits() >= BITS_PER_CREDIT / 2);
     }
 }

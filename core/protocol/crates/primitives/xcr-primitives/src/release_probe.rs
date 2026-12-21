@@ -948,6 +948,7 @@ fn conserved(parts: &[(Address, Amount)], total: u128) -> bool {
 }
 
 fn legacy() -> Result<(), String> {
+    legacy_text(LegacyPolicyError::UnsupportedVersion, "version")?;
     legacy_text(LegacyPolicyError::EmptyRecipients, "at least 1")?;
     legacy_text(LegacyPolicyError::TooManyRecipients, "at most")?;
     legacy_text(LegacyPolicyError::ZeroShareBps, "at least 1 bps")?;
@@ -961,6 +962,11 @@ fn legacy() -> Result<(), String> {
     legacy_text(LegacyPolicyError::GraceWindowOutOfBounds, "grace")?;
 
     let window = |p: &LegacySplitPolicy| p.validate(1, 2, 0, 0);
+    let mut bad_ver = policy(vec![allocation(2, 10_000, 0)], 0, 1, 0);
+    bad_ver.version = LEGACY_POLICY_VERSION_V1.wrapping_add(1);
+    if window(&bad_ver) != Err(LegacyPolicyError::UnsupportedVersion) {
+        return fail("a legacy policy with an unsupported version was accepted");
+    }
     if window(&policy(Vec::new(), 0, 1, 0)) != Err(LegacyPolicyError::EmptyRecipients) {
         return fail("an empty legacy policy was accepted");
     }

@@ -243,6 +243,26 @@ impl P2pMessage {
     /// Fallible wire encoder appending to `out`, returning [`WireError`] instead of panicking
     /// when any field violates its wire bounds. Leaves `out` unchanged on error.
     pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        match self {
+            Self::SyncChunkResponse {
+                page, total_pages, ..
+            } if *page >= *total_pages => {
+                return Err(WireError::InvalidDiscriminant(11));
+            }
+            Self::ReleaseChunkData {
+                chunk_index,
+                total_chunks,
+                ..
+            } if *chunk_index >= *total_chunks => {
+                return Err(WireError::InvalidDiscriminant(33));
+            }
+            Self::SyncRangeRequest {
+                start_key, end_key, ..
+            } if *start_key > *end_key => {
+                return Err(WireError::InvalidDiscriminant(79));
+            }
+            _ => {}
+        }
         try_encode_into(self, out)
     }
 

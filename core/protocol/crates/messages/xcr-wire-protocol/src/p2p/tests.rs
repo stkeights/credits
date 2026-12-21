@@ -259,7 +259,15 @@ fn seal_agreement_messages_round_trip_and_stay_within_one_packet() {
     // A seal names an operation once, and at most `MAX_SEAL_OPS` of them.
     let mut twice = Vec::new();
     let op_ids = Unique32(0..=MAX_SEAL_OPS, Hash);
-    op_ids.put(&vec![Hash32([1u8; 32]), Hash32([1u8; 32])], &mut twice);
+    assert!(
+        op_ids
+            .try_put(&vec![Hash32([1u8; 32]), Hash32([1u8; 32])], &mut twice)
+            .is_err()
+    );
+    assert!(twice.is_empty());
+    twice.extend_from_slice(&2u32.to_le_bytes());
+    twice.extend_from_slice(&[1u8; 32]);
+    twice.extend_from_slice(&[1u8; 32]);
     assert_eq!(op_ids.take(&twice, &mut 0), None);
     let mut too_many = Vec::new();
     too_many.extend_from_slice(&((MAX_SEAL_OPS + 1) as u32).to_le_bytes());
@@ -1360,11 +1368,18 @@ fn p2p_tags_67_through_75_round_trip_and_enforce_wire_bounds() {
     assert_eq!(raw_dag_v.len(), dag_v_msg.encoded_size_hint());
     assert_eq!(P2pMessage::decode(&raw_dag_v), Some(dag_v_msg));
 
-    // Duplicate parent hash in BftDagVertex is refused on decode.
+    // Duplicate parent hash in BftDagVertex is refused on both try_encode and decode.
     let mut dup_vertex = vertex;
     dup_vertex.parents = vec![Hash32::from_bytes([0x10; 32]); 2];
     let bad_dag_v = P2pMessage::BftDagVertex { vertex: dup_vertex };
-    assert_eq!(P2pMessage::decode(&bad_dag_v.encode_unchecked()), None);
+    assert!(bad_dag_v.try_encode().is_err());
+    let mut dup_raw_dag_v = raw_dag_v;
+    let p2_off = dup_raw_dag_v
+        .windows(32)
+        .position(|w| w == [0x20; 32])
+        .expect("second parent hash present in encoded vertex");
+    dup_raw_dag_v[p2_off..p2_off + 32].fill(0x10);
+    assert_eq!(P2pMessage::decode(&dup_raw_dag_v), None);
 
     let dag_vote = DagOrderVote {
         epoch: EpochId(12),

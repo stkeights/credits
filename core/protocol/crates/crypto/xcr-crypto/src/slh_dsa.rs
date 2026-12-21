@@ -1675,5 +1675,44 @@ mod tests {
             ctx,
             &sig
         ));
+
+        // Hedged signature tamper rejection (R, FORS auth path, HT WOTS+, HT auth path, extended):
+        let fors_start = SLH_DSA_256S_N;
+        let ht_start = fors_start + SlhDsaParams::SHAKE_256S.fors_sig_bytes();
+        for offset in [
+            0,
+            fors_start,
+            fors_start + 64,
+            ht_start,
+            sig_hedged.len() - 1,
+        ] {
+            let mut bad_h = sig_hedged.clone();
+            bad_h[offset] ^= 0x04;
+            assert!(
+                !pk.verify(msg, ctx, &bad_h),
+                "hedged SLH-DSA-256s sig bit flip at offset {offset} must fail"
+            );
+        }
+        let mut extended = sig_hedged.clone();
+        extended.push(0x00);
+        assert!(!pk.verify(msg, ctx, &extended));
+        assert!(!pk.verify(b"other-msg", ctx, &sig_hedged));
+        assert!(!pk.verify(msg, b"other-ctx", &sig_hedged));
+        // Wrong key length in `verify_any`:
+        assert!(!verify_any(
+            SlhDsaParams::SHAKE_256S,
+            &pk_bytes[..32],
+            msg,
+            ctx,
+            &sig_hedged
+        ));
+        // Deterministic `slh_256s_sign_internal` / `slh_256s_verify_internal` round-trip & tamper:
+        let raw_sk = sk.to_bytes();
+        let int_det = slh_256s_sign_internal(msg, &raw_sk, None);
+        let int_hedged = slh_256s_sign_internal(msg, &raw_sk, Some([0x77; 32]));
+        assert_ne!(int_det, int_hedged);
+        assert!(slh_256s_verify_internal(msg, &int_det, &pk_bytes));
+        assert!(slh_256s_verify_internal(msg, &int_hedged, &pk_bytes));
+        assert!(!slh_256s_verify_internal(b"bad", &int_hedged, &pk_bytes));
     }
 }

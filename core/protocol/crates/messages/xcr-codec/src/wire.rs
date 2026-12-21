@@ -70,6 +70,9 @@ pub enum WireError {
     NotStrictlySorted,
     /// A version, mode, or discriminant byte was not recognized by the codec.
     InvalidDiscriminant(u8),
+    /// A value violated a structural codec invariant (e.g. duplicate elements in [`Unique32`]
+    /// or a table-level `if` rule in `wire_table!`).
+    InvalidStructure,
 }
 
 impl core::fmt::Display for WireError {
@@ -86,6 +89,9 @@ impl core::fmt::Display for WireError {
             }
             Self::InvalidDiscriminant(value) => {
                 write!(f, "invalid or unsupported wire discriminant 0x{value:02x}")
+            }
+            Self::InvalidStructure => {
+                write!(f, "wire value violates structural codec invariant")
             }
         }
     }
@@ -134,6 +140,36 @@ pub trait Codec<T> {
 #[inline]
 pub fn min_encoded_bytes_of<S, F, C: Codec<F>>(_field: fn(&S) -> &F, codec: &C) -> usize {
     codec.min_encoded_bytes()
+}
+
+/// Wrapper used by [`wire_table!`](crate::wire_table) to evaluate `if $rule` guards inside
+/// `try_encode_into(&T, ...)` without cloning non-`Copy` fields: `Copy` fields resolve by value
+/// via [`IntoRuleBindingCopy`] while non-`Copy` fields stay borrowed via [`IntoRuleBindingRef`].
+#[doc(hidden)]
+pub struct CopyOrRef<'a, T>(pub &'a T);
+
+#[doc(hidden)]
+pub trait IntoRuleBindingCopy<T> {
+    fn rule_binding(self) -> T;
+}
+
+impl<T: Copy> IntoRuleBindingCopy<T> for CopyOrRef<'_, T> {
+    #[inline]
+    fn rule_binding(self) -> T {
+        *self.0
+    }
+}
+
+#[doc(hidden)]
+pub trait IntoRuleBindingRef<'a, T> {
+    fn rule_binding(&self) -> &'a T;
+}
+
+impl<'a, T> IntoRuleBindingRef<'a, T> for CopyOrRef<'a, T> {
+    #[inline]
+    fn rule_binding(&self) -> &'a T {
+        self.0
+    }
 }
 
 /// Reads exactly `N` bytes.
@@ -1206,5 +1242,109 @@ mod hardening_tests {
                 assert_eq!(p, 0);
             }
         }
+    }
+
+    mod rule_check_fixture {
+        use alloc::vec::Vec;
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub enum RuledMsg {
+            Paged { page: u32, total: u32 },
+            Digest { found: bool, data: Vec<u8> },
+        }
+
+        pub mod tbl {
+            use super::RuledMsg;
+            use crate::wire::{Bytes, Flag, U32};
+            crate::wire_table! {
+                RuledMsg, delegates(enc, dec, hint);
+                1 => Paged { page: U32, total: U32 } if page < total,
+                2 => Digest { found: Flag, data: Bytes(16) } if found == !data.is_empty(),
+            }
+            #[allow(dead_code)]
+            fn enc(_: &RuledMsg, _: &mut alloc::vec::Vec<u8>) {}
+            #[allow(dead_code)]
+            fn dec(_: u8, _: &[u8]) -> Option<RuledMsg> {
+                None
+            }
+            #[allow(dead_code)]
+            fn hint(_: &RuledMsg) -> usize {
+                0
+            }
+        }
+    }
+
+    #[test]
+    fn unique32_and_wire_table_try_encode_enforce_structural_invariants() {
+        use rule_check_fixture::{RuledMsg, tbl};
+
+        // `Unique32::try_put` rejects duplicates with `WireError::InvalidStructure` without
+        // mutating `out`, while accepting unique lists cleanly.
+        let mut buf = vec![0xee];
+        assert_eq!(
+            Unique32(0..=4, U8).try_put(&vec![1u8, 2, 1], &mut buf),
+            Err(WireError::InvalidStructure)
+        );
+        assert_eq!(buf, vec![0xee]);
+        assert_eq!(
+            Unique32(0..=4, U8).try_put(&vec![1u8, 2, 3], &mut buf),
+            Ok(())
+        );
+        let mut pos = 1;
+        assert_eq!(
+            Unique32(0..=4, U8).take(&buf, &mut pos),
+            Some(vec![1u8, 2, 3])
+        );
+        assert_eq!(pos, buf.len());
+
+        // `wire_table!::try_encode_into` enforces `if $rule` guards for both `Copy` and mixed
+        // `Copy`/`!Copy` fields, rolling back `out` on violation.
+        let mut out = vec![0xaa];
+        assert_eq!(
+            tbl::try_encode_into(&RuledMsg::Paged { page: 5, total: 5 }, &mut out),
+            Err(WireError::InvalidStructure)
+        );
+        assert_eq!(out, vec![0xaa]);
+        assert_eq!(
+            tbl::try_encode_into(
+                &RuledMsg::Digest {
+                    found: true,
+                    data: Vec::new(),
+                },
+                &mut out,
+            ),
+            Err(WireError::InvalidStructure)
+        );
+        assert_eq!(out, vec![0xaa]);
+        assert_eq!(
+            tbl::try_encode_into(
+                &RuledMsg::Digest {
+                    found: false,
+                    data: vec![1, 2],
+                },
+                &mut out,
+            ),
+            Err(WireError::InvalidStructure)
+        );
+        assert_eq!(out, vec![0xaa]);
+
+        // Valid messages satisfying `if $rule` encode and round-trip cleanly:
+        let ok1 = tbl::try_encode(&RuledMsg::Paged { page: 2, total: 5 }).unwrap();
+        assert_eq!(
+            tbl::decode(&ok1),
+            Some(RuledMsg::Paged { page: 2, total: 5 })
+        );
+        let ok2 = tbl::try_encode(&RuledMsg::Digest {
+            found: true,
+            data: vec![9, 8],
+        })
+        .unwrap();
+        assert_eq!(
+            tbl::decode(&ok2),
+            Some(RuledMsg::Digest {
+                found: true,
+                data: vec![9, 8],
+            })
+        );
     }
 }

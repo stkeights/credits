@@ -60,14 +60,24 @@ use xcr_contracts::cross_shard::{
     CrossShardReceipt, CrossShardReceiptProof, verify_cross_shard_receipt_proof,
 };
 use xcr_contracts::fee_sponsorship::paymaster_voucher_digest;
-use xcr_contracts::key_rotation::may_act;
-use xcr_crypto::{HybridKeyBundle, PublicKey, Signature, chain_domain_hash, domain_hash};
+use xcr_contracts::key_rotation::{MultisigEscapeShare, may_act};
+use xcr_crypto::{
+    ForsFewTimePublicKey, ForsFewTimeSignature, HybridKeyBundle, MAX_MULTISIG_MEMBERS, PublicKey,
+    Signature, chain_domain_hash, domain_hash,
+};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32, ShardId};
 use xcr_state::{
     ArchiveInclusionProof, ArchiveRecord, ArchivedAccountLeaf, ArchivedAccountStub, LedgerState,
     LedgerUndoLog, MAX_ARCHIVE_PROOF_DEPTH, WalRecord, verify_revival_authorization,
 };
 use xcr_wire_protocol::rpc::NodeRpcRequest;
+use xcr_wire_protocol::shred::{Da2DCellSample, MAX_SHRED_PAYLOAD_BYTES};
+
+/// Maximum number of 2D Cauchy RS DA samples accepted in a single RPC (`DA-C1-4`).
+pub const MAX_DA_SAMPLES_PER_RPC: usize = 128;
+
+/// Maximum Merkle proof depth for a 2D Cauchy RS DA sample (`DA-C1-4`).
+pub const MAX_DA_SAMPLE_PROOF_DEPTH: usize = 16;
 
 use crate::staged_ledger::{archive_stub_record, credit_account_or_archived};
 use crate::{
@@ -923,7 +933,11 @@ pub fn execute_consensus_tx_on_shard(
         let Some(sponsor_acct) = state.accounts.get(&voucher.sponsor) else {
             return reject(state, tx_id, "paymaster sponsor Pocket not found");
         };
-        if !voucher.verify_signature_in(state, chain, &sponsor_acct.public_key) {
+        let active_sponsor_pk = state
+            .key_records
+            .get(&voucher.sponsor)
+            .map_or(sponsor_acct.public_key, |r| r.active_pubkey);
+        if !voucher.verify_signature_in(state, chain, &active_sponsor_pk) {
             return reject(state, tx_id, "invalid paymaster voucher signature");
         }
         let reserve_amt = Amount::from_bits(tx.fee_cap.bits().min(voucher.max_xcr_fee.bits()));
@@ -1724,6 +1738,23 @@ pub fn execute_revive_root_only(
     )
 }
 
+/// Encodes an [`ArchiveInclusionProof`] canonically for
+/// [`NodeRpcRequest::ReviveArchivedAccount`] (`tag 119`):
+/// `leaf_index (u64 LE) || depth (u8, <= MAX_ARCHIVE_PROOF_DEPTH) || depth * Hash32` (`DA-C1-4`).
+#[must_use]
+pub fn encode_archive_inclusion_proof(proof: &ArchiveInclusionProof) -> Option<Vec<u8>> {
+    if proof.siblings.len() > MAX_ARCHIVE_PROOF_DEPTH {
+        return None;
+    }
+    let mut out = Vec::with_capacity(9 + proof.siblings.len() * 32);
+    out.extend_from_slice(&proof.leaf_index.to_le_bytes());
+    out.push(proof.siblings.len() as u8);
+    for sib in &proof.siblings {
+        out.extend_from_slice(sib.as_bytes());
+    }
+    Some(out)
+}
+
 /// Decodes a canonical `ArchiveInclusionProof` wire payload (`leaf_index: u64 LE || depth: u8 ||
 /// depth * Hash32`, bounded by [`MAX_ARCHIVE_PROOF_DEPTH`]).
 #[must_use]
@@ -1750,6 +1781,180 @@ pub fn decode_archive_inclusion_proof(bytes: &[u8]) -> Option<ArchiveInclusionPr
         leaf_index,
         siblings,
     })
+}
+
+/// Encodes a non-empty slice of [`MultisigEscapeShare`]s canonically for
+/// [`NodeRpcRequest::RotateMultisigWithEscape`] (`tag 114`, `DA-C1-4`).
+#[must_use]
+pub fn encode_multisig_escape_shares(shares: &[MultisigEscapeShare]) -> Option<Vec<u8>> {
+    if shares.is_empty() || shares.len() > MAX_MULTISIG_MEMBERS {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.push(shares.len() as u8);
+    for share in shares {
+        match share {
+            MultisigEscapeShare::Fors {
+                index,
+                escape_pubkey,
+                escape_sig,
+            } => {
+                let sig_bytes = escape_sig.to_bytes();
+                let sig_len = u32::try_from(sig_bytes.len()).ok()?;
+                out.push(1u8);
+                out.push(*index);
+                out.extend_from_slice(escape_pubkey.root.as_bytes());
+                out.extend_from_slice(&sig_len.to_le_bytes());
+                out.extend_from_slice(&sig_bytes);
+            }
+            MultisigEscapeShare::SlhDsa { index, signature } => {
+                let sig_bytes = signature.to_bytes();
+                let sig_len = u32::try_from(sig_bytes.len()).ok()?;
+                out.push(2u8);
+                out.push(*index);
+                out.extend_from_slice(&sig_len.to_le_bytes());
+                out.extend_from_slice(&sig_bytes);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Decodes a canonical [`MultisigEscapeShare`] list produced by [`encode_multisig_escape_shares`],
+/// rejecting unknown tags, oversized lists, malformed signatures, and trailing bytes (`DA-C1-4`).
+#[must_use]
+pub fn decode_multisig_escape_shares(bytes: &[u8]) -> Option<Vec<MultisigEscapeShare>> {
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+        let end = pos.checked_add(n)?;
+        let slice = bytes.get(*pos..end)?;
+        *pos = end;
+        Some(slice)
+    };
+    let count = usize::from(*take(&mut pos, 1)?.first()?);
+    if count == 0 || count > MAX_MULTISIG_MEMBERS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let tag = *take(&mut pos, 1)?.first()?;
+        let index = *take(&mut pos, 1)?.first()?;
+        match tag {
+            1 => {
+                let root = Hash32::from_bytes(take(&mut pos, 32)?.try_into().ok()?);
+                let sig_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
+                let sig_bytes = take(&mut pos, sig_len)?;
+                let escape_sig = ForsFewTimeSignature::from_bytes(sig_bytes)?;
+                out.push(MultisigEscapeShare::Fors {
+                    index,
+                    escape_pubkey: ForsFewTimePublicKey { root },
+                    escape_sig,
+                });
+            }
+            2 => {
+                let sig_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
+                let sig_bytes = take(&mut pos, sig_len)?;
+                let signature = Signature::from_bytes(sig_bytes)?;
+                out.push(MultisigEscapeShare::SlhDsa { index, signature });
+            }
+            _ => return None,
+        }
+    }
+    (pos == bytes.len()).then_some(out)
+}
+
+/// Encodes a slice of 2D Cauchy RS [`Da2DCellSample`]s canonically for
+/// [`NodeRpcRequest::SubmitExtensionBatchWithDa`] (`tag 117`, `DA-C1-4`).
+#[must_use]
+pub fn encode_da_2d_cell_samples(samples: &[Da2DCellSample]) -> Option<Vec<u8>> {
+    if samples.len() > MAX_DA_SAMPLES_PER_RPC {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&(samples.len() as u16).to_le_bytes());
+    let push_proof = |proof: &[[u8; 32]], out: &mut Vec<u8>| -> Option<()> {
+        if proof.len() > MAX_DA_SAMPLE_PROOF_DEPTH {
+            return None;
+        }
+        out.push(proof.len() as u8);
+        for node in proof {
+            out.extend_from_slice(node);
+        }
+        Some(())
+    };
+    for s in samples {
+        if s.cell.is_empty() || s.cell.len() > MAX_SHRED_PAYLOAD_BYTES {
+            return None;
+        }
+        out.extend_from_slice(&s.row.to_le_bytes());
+        out.extend_from_slice(&s.col.to_le_bytes());
+        out.extend_from_slice(&(u32::try_from(s.cell.len()).ok()?).to_le_bytes());
+        out.extend_from_slice(&s.cell);
+        push_proof(&s.row_proof, &mut out)?;
+        push_proof(&s.col_proof, &mut out)?;
+        out.extend_from_slice(&s.row_root);
+        out.extend_from_slice(&s.col_root);
+        push_proof(&s.row_roots_proof, &mut out)?;
+        push_proof(&s.col_roots_proof, &mut out)?;
+    }
+    Some(out)
+}
+
+/// Decodes a canonical [`Da2DCellSample`] list produced by [`encode_da_2d_cell_samples`],
+/// enforcing per-sample bounds and rejecting trailing bytes (`DA-C1-4`).
+#[must_use]
+pub fn decode_da_2d_cell_samples(bytes: &[u8]) -> Option<Vec<Da2DCellSample>> {
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+        let end = pos.checked_add(n)?;
+        let slice = bytes.get(*pos..end)?;
+        *pos = end;
+        Some(slice)
+    };
+    let take_proof = |pos: &mut usize| -> Option<Vec<[u8; 32]>> {
+        let depth = usize::from(*take(pos, 1)?.first()?);
+        if depth > MAX_DA_SAMPLE_PROOF_DEPTH {
+            return None;
+        }
+        let mut nodes = Vec::with_capacity(depth);
+        for _ in 0..depth {
+            let h: [u8; 32] = take(pos, 32)?.try_into().ok()?;
+            nodes.push(h);
+        }
+        Some(nodes)
+    };
+    let count = usize::from(u16::from_le_bytes(take(&mut pos, 2)?.try_into().ok()?));
+    if count > MAX_DA_SAMPLES_PER_RPC {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let row = u16::from_le_bytes(take(&mut pos, 2)?.try_into().ok()?);
+        let col = u16::from_le_bytes(take(&mut pos, 2)?.try_into().ok()?);
+        let cell_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
+        if cell_len == 0 || cell_len > MAX_SHRED_PAYLOAD_BYTES {
+            return None;
+        }
+        let cell = take(&mut pos, cell_len)?.to_vec();
+        let row_proof = take_proof(&mut pos)?;
+        let col_proof = take_proof(&mut pos)?;
+        let row_root: [u8; 32] = take(&mut pos, 32)?.try_into().ok()?;
+        let col_root: [u8; 32] = take(&mut pos, 32)?.try_into().ok()?;
+        let row_roots_proof = take_proof(&mut pos)?;
+        let col_roots_proof = take_proof(&mut pos)?;
+        out.push(Da2DCellSample {
+            row,
+            col,
+            cell,
+            row_proof,
+            col_proof,
+            row_root,
+            col_root,
+            row_roots_proof,
+            col_roots_proof,
+        });
+    }
+    (pos == bytes.len()).then_some(out)
 }
 
 /// Like [`execute_revive_root_only`], additionally enforcing `fee == Amount::ZERO` so revivers

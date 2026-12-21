@@ -40,10 +40,11 @@ use xcr_codec::wire::{Codec, NonEmptyBytes, VarU64, VarU128, WireError};
 use xcr_crypto::{PublicKey, Signature, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
 
-use crate::wire::{Addr, Hash, MAX_ACCOUNT_SIG_BYTES};
+use crate::wire::{Addr, Hash, MAX_MULTISIG_AGILE_SIG_BYTES};
 
-/// Maximum encoded byte length of a [`PaymasterVoucher::sponsor_sig`].
-pub const MAX_PAYMASTER_SIG_BYTES: usize = MAX_ACCOUNT_SIG_BYTES;
+/// Maximum encoded byte length of a [`PaymasterVoucher::sponsor_sig`], sized for suite-agile
+/// `HybridMultisig` sponsors (`295,204 B`).
+pub const MAX_PAYMASTER_SIG_BYTES: usize = MAX_MULTISIG_AGILE_SIG_BYTES;
 
 /// Domain tag for [`paymaster_voucher_digest`].
 pub const PAYMASTER_VOUCHER_TAG: &str = "XCR.PAYMASTER.VOUCHER.V2";

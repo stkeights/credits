@@ -47,7 +47,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use xcr_crypto::{
     Keypair, PublicKey, Signature, SignatureScheme, chain_domain_hash, domain_hash,
-    is_agile_pq_scheme, sign_agile_envelope, verify_agile_signature_bytes,
+    is_agile_pq_scheme, sign_agile_envelope, verify_agile_account_signature_bytes,
 };
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
@@ -655,7 +655,7 @@ impl DtnOfflineVoucher {
             return false;
         }
         let digest = self.signing_digest(chain);
-        verify_agile_signature_bytes(
+        verify_agile_account_signature_bytes(
             &self.issuer_pubkey,
             digest.as_bytes(),
             &self.signature,

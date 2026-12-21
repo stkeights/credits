@@ -325,7 +325,7 @@ impl LedgerState {
         let id = allowance.allowance_id;
         let credits_accounts =
             auto_onboard_account.is_some() || !account_updates.is_empty() || !fee_burned.is_zero();
-        if self.finalized_txs.contains(&tx_id) || self.spent_nullifiers.contains(&tx_id) {
+        if self.is_tx_finalized(&tx_id) {
             if credits_accounts {
                 return false;
             }
@@ -399,13 +399,18 @@ impl LedgerState {
         locked
     }
 
-    /// Forgets allowances that closed more than `keep_secs` ago. Closed allowances are not in
-    /// the state root, so this doesn't change it; wallets asking about a forgotten one are told
-    /// it isn't found.
+    /// Forgets allowances that closed more than `keep_secs` ago, skipping any allowance that still
+    /// holds an unrefunded state bond (`DA-P4-HIGH-02`). Closed allowances are not in the state
+    /// root, so this doesn't change it; wallets asking about a forgotten one are told it isn't
+    /// found.
     pub fn prune_offline_allowances(&mut self, now_unix: u64, keep_secs: u64) -> usize {
         let before = self.offline_allowances.len();
-        self.offline_allowances
-            .retain(|_, a| !a.closed || now_unix < a.claims_until_unix.saturating_add(keep_secs));
+        let bonds = &self.state_bond_locks;
+        self.offline_allowances.retain(|id, a| {
+            !a.closed
+                || now_unix < a.claims_until_unix.saturating_add(keep_secs)
+                || bonds.get(id).copied().unwrap_or(0) > 0
+        });
         before - self.offline_allowances.len()
     }
 
@@ -1522,7 +1527,7 @@ mod tests {
             5,
         );
         let tx = Hash32::from_bytes([1; 32]);
-        assert!(ledger.finalized_txs.contains(&tx));
+        assert!(ledger.is_tx_finalized(&tx));
 
         let mut replay = replica(
             1_000,

@@ -52,6 +52,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use xcr_codec::wire::WireError;
 use xcr_crypto::{ct_eq_slice, domain_hash_shake256_256};
 
 /// Primitive polynomial for `GF(2^8)`: `x^8 + x^4 + x^3 + x^2 + 1`.
@@ -177,13 +178,78 @@ impl Shred {
             .saturating_add(self.payload.len())
     }
 
-    /// Appends the canonical wire encoding of this shred into `out`:
-    /// `version(1) | index(1) | k(1) | m(1) | total_len(4 LE) | merkle_root(32) | proof_len(1) | proof(32 * proof_len) | payload_len(4 LE) | payload`.
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    /// Fallible canonical wire encoder appending this shred into `out`, enforcing every
+    /// [`Self::decode`] structural invariant (`1 <= k`, `k + m <= MAX_TOTAL_SHREDS`,
+    /// `index < k + m`, `merkle_proof.len() == expected_merkle_depth(k + m) <= MAX_MERKLE_PROOF_DEPTH`,
+    /// and `payload.len() == expected_shard_len(total_len, k) <= MAX_SHRED_PAYLOAD_BYTES`).
+    /// Leaves `out` unchanged on error.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let k = usize::from(self.k);
+        let m = usize::from(self.m);
+        let total = k.checked_add(m).ok_or(WireError::LengthOverflow {
+            len: usize::MAX,
+            max: MAX_TOTAL_SHREDS,
+        })?;
+        if k == 0 {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        if total > MAX_TOTAL_SHREDS {
+            return Err(WireError::LengthOverflow {
+                len: total,
+                max: MAX_TOTAL_SHREDS,
+            });
+        }
+        if usize::from(self.index) >= total {
+            return Err(WireError::InvalidDiscriminant(self.index));
+        }
+        if self.merkle_proof.len() > MAX_MERKLE_PROOF_DEPTH {
+            return Err(WireError::LengthOverflow {
+                len: self.merkle_proof.len(),
+                max: MAX_MERKLE_PROOF_DEPTH,
+            });
+        }
+        let expected_depth = expected_merkle_depth(total);
+        if self.merkle_proof.len() < expected_depth {
+            return Err(WireError::LengthUnderflow {
+                len: self.merkle_proof.len(),
+                min: expected_depth,
+            });
+        }
+        if self.merkle_proof.len() > expected_depth {
+            return Err(WireError::LengthOverflow {
+                len: self.merkle_proof.len(),
+                max: expected_depth,
+            });
+        }
+        if self.payload.len() > MAX_SHRED_PAYLOAD_BYTES {
+            return Err(WireError::LengthOverflow {
+                len: self.payload.len(),
+                max: MAX_SHRED_PAYLOAD_BYTES,
+            });
+        }
+        let expected_payload_len = expected_shard_len(self.total_len as usize, k);
+        if self.payload.len() < expected_payload_len {
+            return Err(WireError::LengthUnderflow {
+                len: self.payload.len(),
+                min: expected_payload_len,
+            });
+        }
+        if self.payload.len() > expected_payload_len {
+            return Err(WireError::LengthOverflow {
+                len: self.payload.len(),
+                max: expected_payload_len,
+            });
+        }
         let proof_len =
-            u8::try_from(self.merkle_proof.len()).expect("shred merkle_proof exceeds u8::MAX");
+            u8::try_from(self.merkle_proof.len()).map_err(|_| WireError::LengthOverflow {
+                len: self.merkle_proof.len(),
+                max: MAX_MERKLE_PROOF_DEPTH,
+            })?;
         let payload_len =
-            u32::try_from(self.payload.len()).expect("shred payload exceeds u32::MAX");
+            u32::try_from(self.payload.len()).map_err(|_| WireError::LengthOverflow {
+                len: self.payload.len(),
+                max: MAX_SHRED_PAYLOAD_BYTES,
+            })?;
         out.reserve(self.encoded_len());
         out.push(SHRED_WIRE_VERSION);
         out.push(self.index);
@@ -197,9 +263,45 @@ impl Shred {
         }
         out.extend_from_slice(&payload_len.to_le_bytes());
         out.extend_from_slice(&self.payload);
+        Ok(())
     }
 
-    /// Encodes this shred into its canonical wire bytes.
+    /// Fallible canonical wire encoder returning [`WireError`] if any shred invariant is violated.
+    pub fn try_encode(&self) -> Result<Vec<u8>, WireError> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.try_encode_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Appends the canonical wire encoding of this shred into `out`:
+    /// `version(1) | index(1) | k(1) | m(1) | total_len(4 LE) | merkle_root(32) | proof_len(1) | proof(32 * proof_len) | payload_len(4 LE) | payload`.
+    ///
+    /// Non-panicking convenience encoder; prefer [`Self::try_encode_into`] so structurally invalid
+    /// shreds fail explicitly with [`WireError`].
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let proof_count = self.merkle_proof.len().min(usize::from(u8::MAX));
+        let payload_count = self.payload.len().min(u32::MAX as usize);
+        out.reserve(
+            SHRED_FIXED_HEADER_BYTES
+                .saturating_add(proof_count.saturating_mul(32))
+                .saturating_add(4)
+                .saturating_add(payload_count),
+        );
+        out.push(SHRED_WIRE_VERSION);
+        out.push(self.index);
+        out.push(self.k);
+        out.push(self.m);
+        out.extend_from_slice(&self.total_len.to_le_bytes());
+        out.extend_from_slice(&self.merkle_root);
+        out.push(proof_count as u8);
+        for node in self.merkle_proof.iter().take(proof_count) {
+            out.extend_from_slice(node);
+        }
+        out.extend_from_slice(&(payload_count as u32).to_le_bytes());
+        out.extend_from_slice(&self.payload[..payload_count]);
+    }
+
+    /// Encodes this shred into its canonical wire bytes; prefer [`Self::try_encode`].
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.encoded_len());
         self.encode_into(&mut out);
@@ -1643,6 +1745,73 @@ mod tests {
         bomb.push(0); // depth 0 for k=1, m=0
         bomb.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(Shred::decode(&bomb).is_none());
+    }
+
+    #[test]
+    fn shred_try_encode_enforces_all_decode_invariants_and_leaves_out_unchanged() {
+        let data: Vec<u8> = (0..500).map(|i| ((i * 23 + 9) & 0xff) as u8).collect();
+        let shreds = encode(&data, 4, 3).expect("encode");
+        for shred in &shreds {
+            let checked = shred.try_encode().expect("valid shred try_encode");
+            assert_eq!(checked, shred.encode());
+            let mut out = vec![0xde, 0xad];
+            shred.try_encode_into(&mut out).expect("try_encode_into");
+            assert_eq!(&out[..2], &[0xde, 0xad]);
+            assert_eq!(&out[2..], checked.as_slice());
+        }
+
+        let valid = shreds[0].clone();
+        let assert_rejected = |bad: Shred| {
+            assert!(bad.try_encode().is_err());
+            let mut out = vec![0xde, 0xad];
+            assert!(bad.try_encode_into(&mut out).is_err());
+            assert_eq!(out, vec![0xde, 0xad], "out must stay untouched on error");
+        };
+
+        // k == 0
+        let mut bad_k0 = valid.clone();
+        bad_k0.k = 0;
+        assert_rejected(bad_k0);
+
+        // k + m > MAX_TOTAL_SHREDS (255)
+        let mut bad_total = valid.clone();
+        bad_total.k = 200;
+        bad_total.m = 56;
+        assert_rejected(bad_total);
+
+        // index >= k + m
+        let mut bad_index = valid.clone();
+        bad_index.index = valid.k + valid.m;
+        assert_rejected(bad_index);
+
+        // merkle_proof > MAX_MERKLE_PROOF_DEPTH
+        let mut bad_proof_over_max = valid.clone();
+        bad_proof_over_max.merkle_proof = vec![[0u8; 32]; MAX_MERKLE_PROOF_DEPTH + 1];
+        assert_rejected(bad_proof_over_max);
+
+        // merkle_proof shorter / longer than expected_merkle_depth(k + m)
+        let mut bad_proof_short = valid.clone();
+        bad_proof_short.merkle_proof.pop();
+        assert_rejected(bad_proof_short);
+
+        let mut bad_proof_long = valid.clone();
+        bad_proof_long.merkle_proof.push([0u8; 32]);
+        assert_rejected(bad_proof_long);
+
+        // payload shorter / longer than expected_shard_len(total_len, k)
+        let mut bad_payload_short = valid.clone();
+        bad_payload_short.payload.pop();
+        assert_rejected(bad_payload_short);
+
+        let mut bad_payload_long = valid.clone();
+        bad_payload_long.payload.push(0);
+        assert_rejected(bad_payload_long);
+
+        // payload exceeding MAX_SHRED_PAYLOAD_BYTES
+        let mut bad_payload_huge = valid;
+        bad_payload_huge.total_len = (MAX_SHRED_PAYLOAD_BYTES as u32 + 1) * 4;
+        bad_payload_huge.payload = vec![0u8; MAX_SHRED_PAYLOAD_BYTES + 1];
+        assert_rejected(bad_payload_huge);
     }
 
     #[test]

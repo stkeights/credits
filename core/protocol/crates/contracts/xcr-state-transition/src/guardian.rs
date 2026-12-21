@@ -53,7 +53,9 @@ use xcr_state::{LedgerState, StoredGuardianKey, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_wire_protocol::rpc_guardian::{GuardianKeyWire, GuardianRegistrationWire};
 
-use crate::{Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, unchanged};
+use crate::{
+    Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, unchanged, weight_min_fee,
+};
 
 /// Deterministic spent-nullifier marker recording that `root` has already been registered as a
 /// guardian key for `owner`, blocking `A -> B -> C -> A` rotation reuse across `> 2` generations
@@ -73,7 +75,7 @@ pub fn execute(
     ctx: &Ctx,
 ) -> Outcome {
     match req {
-        NodeRpcRequest::RegisterGuardianKey(r) => register_guardian_key(chain, r, state, ctx),
+        NodeRpcRequest::RegisterGuardianKey(r) => register_guardian_key(chain, req, r, state, ctx),
         NodeRpcRequest::GetGuardianKey { owner } => {
             Outcome::Answer(guardian_key_record(state, owner))
         }
@@ -112,6 +114,7 @@ pub fn guardian_key_record(state: &LedgerState, owner: &Address) -> NodeRpcRespo
 
 fn register_guardian_key(
     chain: &ChainDomain,
+    req: &NodeRpcRequest,
     r: &GuardianRegistrationWire,
     state: &LedgerState,
     ctx: &Ctx,
@@ -177,7 +180,7 @@ fn register_guardian_key(
             next.generation, next.active_from_unix
         )
     };
-    let fee = ctx.min_fee;
+    let fee = weight_min_fee(req, ctx);
     let new_owner_bal = match debit_balance_checked(state, &r.owner, fee) {
         Ok(b) => b,
         Err(err) => return reject(state, r.tx_id, err),

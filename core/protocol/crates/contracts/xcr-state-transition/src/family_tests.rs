@@ -109,7 +109,13 @@ fn a_limited_key_change_is_bounded_by_the_seal_time() {
         panic!("the change is within a year of this seal");
     };
     let c_later = ctx(NOW + 1);
-    assert_eq!(change.fees, vec![crate::charge_split(0, c_later.min_fee)]);
+    assert_eq!(
+        change.fees,
+        vec![crate::charge_split(
+            0,
+            crate::weight_min_fee(&far, &c_later)
+        )]
+    );
     let Some(WalRecord::UpsertLimitedKeyLimits { limits, .. }) = change.records.first() else {
         panic!("limits record");
     };

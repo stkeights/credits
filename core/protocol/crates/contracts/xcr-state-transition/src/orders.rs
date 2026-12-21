@@ -53,7 +53,7 @@ pub use xcr_contracts::order_book::{
     decode_batch_auction_order_wire, decode_signed_batch_auction_order,
     encode_batch_auction_order_wire, encode_signed_batch_auction_order,
 };
-use xcr_crypto::{PublicKey, chain_domain_hash, verify_agile_signature_bytes};
+use xcr_crypto::{PublicKey, chain_domain_hash, verify_agile_account_signature_bytes};
 use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
 use xcr_state::{LedgerState, StoredOrder, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
@@ -525,7 +525,7 @@ pub fn execute_batch_auction_commit(
         );
     };
     if !may_act(state, owner, owner_pubkey)
-        || verify_agile_signature_bytes(
+        || verify_agile_account_signature_bytes(
             owner_pubkey,
             expected_commit_id.as_bytes(),
             signature_bytes,
@@ -727,7 +727,7 @@ pub fn verify_signed_batch_auction_order(
         return false;
     }
     let digest = batch_auction_order_digest(chain, asset_id, auction_id, &signed.order);
-    verify_agile_signature_bytes(
+    verify_agile_account_signature_bytes(
         &signed.owner_pubkey,
         digest.as_bytes(),
         &signed.signature_bytes,

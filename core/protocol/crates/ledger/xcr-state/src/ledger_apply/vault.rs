@@ -51,6 +51,12 @@ impl LedgerState {
         let new_locked = vault_locked_bits(&vault);
         let new_h = update_acc.then(|| vault_leaf_hash(&owner, &vault));
         let old = self.vaults.insert(owner, vault);
+        let new_ref = self.vaults.get(&owner).cloned();
+        self.adjust_vault_pending_index(owner, old.as_ref(), new_ref.as_ref());
+        if !self.finalized_legacy_owners.is_empty() && self.finalized_legacy_owners.contains(&owner)
+        {
+            self.refresh_finalized_legacy_indices(owner);
+        }
         let old_locked = old.as_ref().map_or(0, vault_locked_bits);
         self.locked_contracts_total_bits = self
             .locked_contracts_total_bits

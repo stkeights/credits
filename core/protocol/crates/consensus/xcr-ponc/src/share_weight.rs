@@ -100,7 +100,13 @@ pub const fn max_epoch_physical_work_for_vm_u128(
 pub fn physical_cpu_digest_work_u128(digest: &Hash32, vm_config: &PoncVmConfig) -> u128 {
     let raw_z = digest.leading_zeros();
     let z = raw_z.min(MAX_PHYSICAL_WORK_ZERO_BITS);
-    let denom = (256 + extract_post_one_frac8(digest, raw_z)) as u128;
+    // DA-P3-7: Pin `denom = 256` whenever `raw_z` strictly exceeds the saturation cap so physical
+    // work remains strictly monotonic across `z = cap` vs `z = cap + 1` regardless of `frac8`.
+    let denom = if raw_z > MAX_PHYSICAL_WORK_ZERO_BITS {
+        256u128
+    } else {
+        (256 + extract_post_one_frac8(digest, raw_z)) as u128
+    };
     let expected_hashes = ((256u128) << z) / denom;
     let mem_mib_factor = ponc_vm_mem_mib_factor(vm_config);
     expected_hashes.saturating_mul(mem_mib_factor).max(1)
@@ -133,8 +139,14 @@ pub fn canonical_zk_share_weight(
     if z < min_zk_zero_bits {
         return 0;
     }
-    let bonus_z = (z - min_zk_zero_bits).min(12);
-    let denom = (256 + extract_post_one_frac8(proof_digest, z)) as u128;
+    let raw_bonus_z = z - min_zk_zero_bits;
+    let bonus_z = raw_bonus_z.min(12);
+    // DA-P3-7: Pin `denom = 256` above the 12-bit bonus saturation cap for strict monotonicity.
+    let denom = if raw_bonus_z > 12 {
+        256u128
+    } else {
+        (256 + extract_post_one_frac8(proof_digest, z)) as u128
+    };
     let tx_factor = 150u128 + (verified_tx_count.min(10_000) as u128) * 8;
     let numer = (tx_factor * 256u128) << bonus_z;
     (numer / denom).max(1) as u64
@@ -160,12 +172,19 @@ pub fn canonical_cpu_share_weight_at_q8_with_baseline(
     }
     let z = digest.leading_zeros();
     let base_z = (weight_base_q8 / DIFFICULTY_Q8_ONE_BIT).saturating_sub(10);
-    let denom = (256 + extract_post_one_frac8(digest, z)) as u128;
     if z >= base_z {
-        let rel_z = (z - base_z).min(36);
+        let raw_rel_z = z - base_z;
+        let rel_z = raw_rel_z.min(36);
+        // DA-P3-7: Pin `denom = 256` above the 36-bit saturation cap for strict monotonicity.
+        let denom = if raw_rel_z > 36 {
+            256u128
+        } else {
+            (256 + extract_post_one_frac8(digest, z)) as u128
+        };
         let numer = (100u128 * 256u128) << rel_z;
         (numer / denom).max(1) as u64
     } else {
+        let denom = (256 + extract_post_one_frac8(digest, z)) as u128;
         let deficit = base_z - z;
         if deficit >= 64 {
             1
@@ -237,5 +256,99 @@ mod freeze_pins {
         let max_single = physical_cpu_digest_work_u128(&Hash32::ZERO, &laptop);
         assert_eq!(max_single, (1u128 << 108) * 2);
         assert_eq!(max_single * 512, cap);
+    }
+
+    /// Constructs a Hash32 with exact leading zero bit count `z` (`0..=240`) and exact 8-bit
+    /// post-one mantissa `frac8` (`0..=255`).
+    fn digest_with_zeros_and_frac8(z: u32, frac8: u8) -> Hash32 {
+        let mut bytes = [0u8; 32];
+        let mut set_bit = |bit_idx: u32| {
+            let byte_idx = (bit_idx / 8) as usize;
+            let bit_in_byte = 7 - (bit_idx % 8);
+            bytes[byte_idx] |= 1u8 << bit_in_byte;
+        };
+        set_bit(z);
+        for i in 0..8u32 {
+            if (frac8 >> (7 - i)) & 1 == 1 {
+                set_bit(z + 1 + i);
+            }
+        }
+        let h = Hash32(bytes);
+        assert_eq!(h.leading_zeros(), z);
+        assert_eq!(extract_post_one_frac8(&h, z), u32::from(frac8));
+        h
+    }
+
+    /// `DA-P3-7` / `TG-6`: Physical work, ZK share weight, and CPU share weight must remain
+    /// strictly monotonic across the saturation boundary (`z = cap` vs `z = cap + 1`) for both
+    /// `frac8 = 0` and `frac8 = 255`.
+    #[test]
+    fn da_p3_7_share_weights_are_monotonic_across_saturation_caps() {
+        let laptop = PoncVmConfig::laptop_l3_profile();
+
+        // 1. `physical_cpu_digest_work_u128` across `MAX_PHYSICAL_WORK_ZERO_BITS` (108).
+        let phys_cap_f255 = physical_cpu_digest_work_u128(
+            &digest_with_zeros_and_frac8(MAX_PHYSICAL_WORK_ZERO_BITS, 255),
+            &laptop,
+        );
+        let phys_cap_f0 = physical_cpu_digest_work_u128(
+            &digest_with_zeros_and_frac8(MAX_PHYSICAL_WORK_ZERO_BITS, 0),
+            &laptop,
+        );
+        let phys_over_f255 = physical_cpu_digest_work_u128(
+            &digest_with_zeros_and_frac8(MAX_PHYSICAL_WORK_ZERO_BITS + 1, 255),
+            &laptop,
+        );
+        let phys_over_f0 = physical_cpu_digest_work_u128(
+            &digest_with_zeros_and_frac8(MAX_PHYSICAL_WORK_ZERO_BITS + 1, 0),
+            &laptop,
+        );
+        assert!(phys_cap_f255 < phys_cap_f0);
+        assert_eq!(phys_over_f255, phys_cap_f0);
+        assert_eq!(phys_over_f0, phys_cap_f0);
+        assert!(phys_over_f255 >= phys_cap_f0);
+
+        // 2. `canonical_zk_share_weight` across `bonus_z = 12` vs `13`.
+        let min_zk = 6u32;
+        let zk_cap_f255 =
+            canonical_zk_share_weight(&digest_with_zeros_and_frac8(min_zk + 12, 255), 50, min_zk);
+        let zk_cap_f0 =
+            canonical_zk_share_weight(&digest_with_zeros_and_frac8(min_zk + 12, 0), 50, min_zk);
+        let zk_over_f255 =
+            canonical_zk_share_weight(&digest_with_zeros_and_frac8(min_zk + 13, 255), 50, min_zk);
+        let zk_over_f0 =
+            canonical_zk_share_weight(&digest_with_zeros_and_frac8(min_zk + 13, 0), 50, min_zk);
+        assert!(zk_cap_f255 < zk_cap_f0);
+        assert_eq!(zk_over_f255, zk_cap_f0);
+        assert_eq!(zk_over_f0, zk_cap_f0);
+        assert!(zk_over_f255 >= zk_cap_f0);
+
+        // 3. `canonical_cpu_share_weight_at_q8_with_baseline` across `rel_z = 36` vs `37`.
+        let base_q8 = 20 * DIFFICULTY_Q8_ONE_BIT; // base_z = 10
+        let base_z = 10u32;
+        let cpu_cap_f255 = canonical_cpu_share_weight_at_q8_with_baseline(
+            &digest_with_zeros_and_frac8(base_z + 36, 255),
+            base_q8,
+            base_q8,
+        );
+        let cpu_cap_f0 = canonical_cpu_share_weight_at_q8_with_baseline(
+            &digest_with_zeros_and_frac8(base_z + 36, 0),
+            base_q8,
+            base_q8,
+        );
+        let cpu_over_f255 = canonical_cpu_share_weight_at_q8_with_baseline(
+            &digest_with_zeros_and_frac8(base_z + 37, 255),
+            base_q8,
+            base_q8,
+        );
+        let cpu_over_f0 = canonical_cpu_share_weight_at_q8_with_baseline(
+            &digest_with_zeros_and_frac8(base_z + 37, 0),
+            base_q8,
+            base_q8,
+        );
+        assert!(cpu_cap_f255 < cpu_cap_f0);
+        assert_eq!(cpu_over_f255, cpu_cap_f0);
+        assert_eq!(cpu_over_f0, cpu_cap_f0);
+        assert!(cpu_over_f255 >= cpu_cap_f0);
     }
 }

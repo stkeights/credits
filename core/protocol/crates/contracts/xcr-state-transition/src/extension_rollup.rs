@@ -53,7 +53,7 @@ pub use xcr_contracts::extension_rollup::{
 };
 use xcr_contracts::key_rotation::may_act;
 use xcr_crypto::{
-    PublicKey, Signature, SignatureScheme, chain_domain_hash, verify_agile_signature_bytes,
+    PublicKey, Signature, SignatureScheme, chain_domain_hash, verify_agile_account_signature_bytes,
 };
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 use xcr_stark::recursive::{
@@ -161,8 +161,14 @@ fn verify_extension_operator_sig(
         return false;
     }
     Signature::from_bytes(sig_bytes).is_some_and(|sig| operator_pubkey.verify(digest_bytes, &sig))
-        || verify_agile_signature_bytes(operator_pubkey, digest_bytes, sig_bytes, None, None)
-            .is_ok()
+        || verify_agile_account_signature_bytes(
+            operator_pubkey,
+            digest_bytes,
+            sig_bytes,
+            None,
+            None,
+        )
+        .is_ok()
 }
 
 /// Cryptographic fraud proof authorizing [`slash_extension_bond`] (`RA3-HIGH-03`).
@@ -751,6 +757,86 @@ pub fn slash_extension_bond(
         tx_id,
         burned_bond,
         "extension rollup bond slashed (100%) and burned on verified operator equivocation",
+    )
+}
+
+/// Canonical digest signed by `entry.owner` when voluntarily pausing an extension rollup so
+/// the operator can exit cleanly via [`withdraw_extension_bond`] without slashing (`DA-P4-HIGH-03`).
+#[must_use]
+pub fn pause_extension_digest(chain: &ChainDomain, extension_id: Hash32, fee: Amount) -> Hash32 {
+    chain_domain_hash(
+        "XCR.EXTENSION.REGISTER.V1",
+        chain,
+        &[
+            b"PAUSE_EXTENSION",
+            extension_id.as_bytes(),
+            &fee.bits().to_le_bytes(),
+        ],
+    )
+}
+
+/// Owner-authenticated voluntary pause of an active extension rollup (`DA-P4-HIGH-03`),
+/// preserving `entry.bond` and setting `entry.paused = true` so honest operators can complete the
+/// full `register_extension -> pause_extension -> withdraw_extension_bond` lifecycle without
+/// triggering equivocation slashing.
+#[allow(clippy::too_many_arguments)]
+pub fn pause_extension(
+    chain: &ChainDomain,
+    extension_id: Hash32,
+    owner_pubkey: &PublicKey,
+    fee: Amount,
+    signature_bytes: &[u8],
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    let Some(&entry) = state.extensions.get(&extension_id) else {
+        return reject(state, extension_id, "extension not registered");
+    };
+    let digest = pause_extension_digest(chain, extension_id, fee);
+    if state.spent_nullifiers.contains(&digest) {
+        return reject(state, digest, "extension pause already recorded");
+    }
+    if entry.paused {
+        return reject(state, digest, "extension is already paused");
+    }
+    let required_fee = weight_min_fee_for_bytes(85usize.saturating_add(signature_bytes.len()), ctx);
+    if fee < required_fee {
+        return reject(state, digest, "fee below weight-scaled minimum");
+    }
+    if !verify_extension_operator_sig(
+        state,
+        &entry.owner,
+        owner_pubkey,
+        digest.as_bytes(),
+        signature_bytes,
+    ) {
+        return reject(state, digest, "invalid extension owner signature");
+    }
+    let next_bal = match debit_balance_checked(state, &entry.owner, fee) {
+        Ok(b) => b,
+        Err(err) => return reject(state, digest, err),
+    };
+    let updated = ExtensionRegistryEntry {
+        paused: true,
+        ..entry
+    };
+    let fs = charge_split(ctx.legacy_supply_floor_bps, fee);
+    Change::receipt(
+        vec![
+            WalRecord::RecordExtensionEntry { entry: updated },
+            WalRecord::UpsertLaneOrBundle {
+                tx_id: digest,
+                lane_update: None,
+                order_updates: Vec::new(),
+                asset_updates: Vec::new(),
+                account_updates: vec![(entry.owner, next_bal)],
+                fee_burned: fs.burned,
+            },
+        ],
+        Some(fs),
+        digest,
+        Amount::ZERO,
+        "extension rollup paused by owner",
     )
 }
 

@@ -53,8 +53,9 @@ use xcr_contracts::wire::{
 };
 use xcr_crypto::domain_hash;
 use xcr_primitives::{
-    Address, EpochId, Hash32, LEGACY_BPS_TOTAL, LEGACY_KEM_CT_BYTES, LegacyAllocation,
-    LegacySplitPolicy, MAX_LEGACY_RECIPIENTS,
+    Address, EpochId, Hash32, KEM_ALG_ML_KEM_768, KEM_ALG_ML_KEM_1024, LEGACY_BPS_TOTAL,
+    LEGACY_KEM_CT_BYTES, LEGACY_KEM_CT_ML_KEM_1024_BYTES, LegacyAllocation, LegacySplitPolicy,
+    MAX_LEGACY_RECIPIENTS,
 };
 
 use crate::radix_merkle::RadixMerkleSet;
@@ -188,57 +189,118 @@ impl StoredLegacyState {
     }
 }
 
-/// An allocation's ML-KEM ciphertext: a `u16` length, then the bytes. It is either absent
-/// (length 0) or exactly [`LEGACY_KEM_CT_BYTES`]; any other length is refused.
+/// An allocation's ML-KEM ciphertext: a `u16` length, then the bytes. It is absent (`0` B),
+/// ML-KEM-768 ([`LEGACY_KEM_CT_BYTES`], `1,088` B), or ML-KEM-1024
+/// ([`LEGACY_KEM_CT_ML_KEM_1024_BYTES`], `1,568` B); any other length is refused (`DA-P5-2`).
 struct KemCiphertext;
 impl Codec<Vec<u8>> for KemCiphertext {
     fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
         Blob16(ANY).put(value, out);
     }
     fn try_put(&self, value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
-        if !value.is_empty() && value.len() != LEGACY_KEM_CT_BYTES {
-            return Err(if value.len() > LEGACY_KEM_CT_BYTES {
+        let len = value.len();
+        if len != 0 && len != LEGACY_KEM_CT_BYTES && len != LEGACY_KEM_CT_ML_KEM_1024_BYTES {
+            return Err(if len > LEGACY_KEM_CT_ML_KEM_1024_BYTES {
                 WireError::LengthOverflow {
-                    len: value.len(),
-                    max: LEGACY_KEM_CT_BYTES,
+                    len,
+                    max: LEGACY_KEM_CT_ML_KEM_1024_BYTES,
+                }
+            } else if len > LEGACY_KEM_CT_BYTES {
+                WireError::LengthUnderflow {
+                    len,
+                    min: LEGACY_KEM_CT_ML_KEM_1024_BYTES,
                 }
             } else {
                 WireError::LengthUnderflow {
-                    len: value.len(),
+                    len,
                     min: LEGACY_KEM_CT_BYTES,
                 }
             });
         }
-        Blob16(LEGACY_KEM_CT_BYTES).try_put(value, out)
+        Blob16(LEGACY_KEM_CT_ML_KEM_1024_BYTES).try_put(value, out)
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
-        Blob16(LEGACY_KEM_CT_BYTES)
+        Blob16(LEGACY_KEM_CT_ML_KEM_1024_BYTES)
             .take(bytes, pos)
-            .filter(|v| v.is_empty() || v.len() == LEGACY_KEM_CT_BYTES)
+            .filter(|v| {
+                v.is_empty()
+                    || v.len() == LEGACY_KEM_CT_BYTES
+                    || v.len() == LEGACY_KEM_CT_ML_KEM_1024_BYTES
+            })
     }
     fn len(&self, value: &Vec<u8>) -> usize {
         2 + value.len()
     }
     fn sample(&self, s: &mut Sampler) -> Vec<u8> {
-        let present = match s.mode {
-            SampleMode::Smallest => false,
-            SampleMode::Typical => s.next() & 1 == 1,
-            SampleMode::Largest => true,
+        let len = match s.mode {
+            SampleMode::Smallest => 0,
+            SampleMode::Typical => match s.next() % 3 {
+                0 => 0,
+                1 => LEGACY_KEM_CT_BYTES,
+                _ => LEGACY_KEM_CT_ML_KEM_1024_BYTES,
+            },
+            SampleMode::Largest => LEGACY_KEM_CT_ML_KEM_1024_BYTES,
         };
-        s.bytes(if present { LEGACY_KEM_CT_BYTES } else { 0 })
+        s.bytes(len)
     }
 }
 
 struct_codec! {
-    /// One recipient's share. A share of zero is refused.
-    Allocation for LegacyAllocation {
+    AllocationFields for LegacyAllocation {
         destination: Addr, share_bps: U16, kem_alg: U8, ephemeral_pub: Raw, view_tag: U8,
         kem_ciphertext: KemCiphertext, sealed_note: Raw,
-    } accept has_a_share
+    }
 }
 
-fn has_a_share(a: &LegacyAllocation) -> bool {
-    a.share_bps != 0
+/// Validates share non-zero and `(kem_alg, kem_ciphertext.len())` consistency (`DA-P5-2`).
+fn allocation_valid(a: &LegacyAllocation) -> bool {
+    if a.share_bps == 0 {
+        return false;
+    }
+    match a.kem_ciphertext.len() {
+        0 => matches!(a.kem_alg, 0 | KEM_ALG_ML_KEM_768 | KEM_ALG_ML_KEM_1024),
+        LEGACY_KEM_CT_BYTES => a.kem_alg == KEM_ALG_ML_KEM_768,
+        LEGACY_KEM_CT_ML_KEM_1024_BYTES => a.kem_alg == KEM_ALG_ML_KEM_1024,
+        _ => false,
+    }
+}
+
+/// One recipient's share: rejects zero shares and mismatched `(kem_alg, kem_ciphertext)` lengths,
+/// and produces consistent KEM algorithm/ciphertext pairs in [`Codec::sample`].
+struct Allocation;
+impl Codec<LegacyAllocation> for Allocation {
+    fn put(&self, value: &LegacyAllocation, out: &mut Vec<u8>) {
+        AllocationFields.put(value, out);
+    }
+    fn try_put(&self, value: &LegacyAllocation, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if !allocation_valid(value) {
+            return Err(WireError::InvalidDiscriminant(value.kem_alg));
+        }
+        AllocationFields.try_put(value, out)
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<LegacyAllocation> {
+        let start = *pos;
+        let alloc = AllocationFields.take(bytes, pos)?;
+        if !allocation_valid(&alloc) {
+            *pos = start;
+            return None;
+        }
+        Some(alloc)
+    }
+    fn len(&self, value: &LegacyAllocation) -> usize {
+        AllocationFields.len(value)
+    }
+    fn sample(&self, s: &mut Sampler) -> LegacyAllocation {
+        let mut a = AllocationFields.sample(s);
+        if a.share_bps == 0 {
+            a.share_bps = 1;
+        }
+        a.kem_alg = match a.kem_ciphertext.len() {
+            LEGACY_KEM_CT_ML_KEM_1024_BYTES => KEM_ALG_ML_KEM_1024,
+            _ => KEM_ALG_ML_KEM_768,
+        };
+        a
+    }
 }
 
 struct_codec! {
@@ -357,22 +419,57 @@ impl LedgerState {
         let old = self.legacy_states.insert(owner, state);
         let new_ref = self.legacy_states.get(&owner).cloned();
         self.adjust_legacy_due_indices(owner, old.as_ref(), new_ref.as_ref());
+        self.refresh_finalized_legacy_indices(owner);
         if update_tree {
             let old_leaf = old.as_ref().map(|o| legacy_leaf_hash(&owner, o));
             self.state_tree.replace(old_leaf.as_ref(), new_leaf);
         }
     }
 
-    /// Rebuilds [`Self::finalized_legacies_by_owner`] from [`Self::finalized_legacy_owners`] and
+    /// Recomputes `owner`'s membership in [`Self::compactable_legacy_owners`] and
+    /// [`Self::finalized_legacy_with_xcr`] in `O(log N)` (`DA-P4-HIGH-04`).
+    pub fn refresh_finalized_legacy_indices(&mut self, owner: Address) {
+        let Some(st) = self
+            .legacy_states
+            .get(&owner)
+            .filter(|s| s.finalized_epoch.is_some())
+        else {
+            self.compactable_legacy_owners.remove(&owner);
+            self.finalized_legacy_with_xcr.remove(&owner);
+            return;
+        };
+        let holds_xcr = self.holds_xcr_for_legacy(&owner);
+        if holds_xcr {
+            self.finalized_legacy_with_xcr.insert(owner);
+        } else {
+            self.finalized_legacy_with_xcr.remove(&owner);
+        }
+        let active_escrow = self.estate_escrows.get(&owner).is_some_and(|e| !e.cascaded);
+        let compactable = !st.has_shielded_pool_inheritance()
+            && !active_escrow
+            && !(st.policy.is_some() && holds_xcr);
+        if compactable {
+            self.compactable_legacy_owners.insert(owner);
+        } else {
+            self.compactable_legacy_owners.remove(&owner);
+        }
+    }
+
+    /// Rebuilds [`Self::finalized_legacies_by_owner`], [`Self::compactable_legacy_owners`], and
+    /// [`Self::finalized_legacy_with_xcr`] from [`Self::finalized_legacy_owners`] and
     /// [`Self::legacy_states`].
     pub fn rebuild_finalized_legacies_index(&mut self) {
         self.finalized_legacies_by_owner.clear();
-        for &owner in &self.finalized_legacy_owners {
+        self.compactable_legacy_owners.clear();
+        self.finalized_legacy_with_xcr.clear();
+        let owners: Vec<Address> = self.finalized_legacy_owners.iter().copied().collect();
+        for owner in owners {
             if let Some(st) = self.legacy_states.get(&owner)
                 && let Some(fin_ep) = st.finalized_epoch
             {
                 self.finalized_legacies_by_owner
                     .insert(owner, vec![finalized_legacy_id(&owner, fin_ep)]);
+                self.refresh_finalized_legacy_indices(owner);
             }
         }
     }
@@ -468,6 +565,8 @@ impl LedgerState {
         self.adjust_legacy_due_indices(*owner, removed_legacy.as_ref(), None);
         self.finalized_legacy_owners.remove(owner);
         self.finalized_legacies_by_owner.remove(owner);
+        self.compactable_legacy_owners.remove(owner);
+        self.finalized_legacy_with_xcr.remove(owner);
 
         // `S3-11`: Also evict any fully settled (`cascaded == true`) estate escrow for `owner`
         // so `estate_escrows` never accumulates forever across centuries.
@@ -739,10 +838,14 @@ impl LedgerState {
     }
 
     /// Selects up to `max_batch` fully settled finalized legacy owners eligible for deterministic
-    /// compaction during an epoch seal at `seal_epoch` (`S3-11`):
+    /// compaction during an epoch seal at `seal_epoch` (`S3-11`, `DA-P4-HIGH-04`):
     /// - finalized on or before `seal_epoch` (`fin_ep <= seal_epoch.0`),
+    /// - no shielded-pool inheritance commitment,
     /// - no active (non-cascaded) [`CascadingEstateEscrow`], and
     /// - no remaining XCR awaiting late-inflow sweep when `policy.is_some()`.
+    ///
+    /// Runs in `O(k_compactable)` via [`Self::compactable_legacy_owners`] (`O(1)` when all hot
+    /// finalized legacies are shielded-pool inheritances or still hold XCR/active escrows).
     pub fn settled_legacy_compaction_candidates_for_seal(
         &self,
         seal_epoch: EpochId,
@@ -750,6 +853,28 @@ impl LedgerState {
     ) -> Vec<Address> {
         if max_batch == 0 || self.finalized_legacy_owners.is_empty() {
             return Vec::new();
+        }
+        if self.finalized_legacy_indices_in_sync() {
+            if self.compactable_legacy_owners.is_empty() {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity(max_batch.min(self.compactable_legacy_owners.len()));
+            for &owner in &self.compactable_legacy_owners {
+                if out.len() >= max_batch {
+                    break;
+                }
+                if let Some(st) = self.legacy_states.get(&owner)
+                    && st
+                        .finalized_epoch
+                        .is_some_and(|fin_ep| fin_ep <= seal_epoch.0)
+                    && !st.has_shielded_pool_inheritance()
+                    && self.estate_escrows.get(&owner).is_none_or(|e| e.cascaded)
+                    && !(st.policy.is_some() && self.holds_xcr_for_legacy(&owner))
+                {
+                    out.push(owner);
+                }
+            }
+            return out;
         }
         let mut out = Vec::with_capacity(max_batch.min(self.finalized_legacy_owners.len()));
         for &owner in &self.finalized_legacy_owners {
@@ -838,6 +963,9 @@ impl LedgerState {
         for owner in victims {
             if let Some(escrow) = self.estate_escrows.remove(&owner) {
                 self.adjust_estate_escrow_due_index(owner, Some(&escrow), None);
+                if self.finalized_legacy_owners.contains(&owner) {
+                    self.refresh_finalized_legacy_indices(owner);
+                }
                 if update_tree {
                     self.state_tree
                         .remove(&estate_escrow_leaf_hash(&owner, &escrow));
@@ -871,6 +999,9 @@ impl LedgerState {
                 && let Some(escrow) = self.estate_escrows.remove(owner)
             {
                 self.adjust_estate_escrow_due_index(*owner, Some(&escrow), None);
+                if self.finalized_legacy_owners.contains(owner) {
+                    self.refresh_finalized_legacy_indices(*owner);
+                }
                 if update_tree {
                     self.state_tree
                         .remove(&estate_escrow_leaf_hash(owner, &escrow));
@@ -1262,6 +1393,9 @@ impl LedgerState {
         let old = self.estate_escrows.insert(owner, escrow);
         let new_ref = self.estate_escrows.get(&owner).cloned();
         self.adjust_estate_escrow_due_index(owner, old.as_ref(), new_ref.as_ref());
+        if self.finalized_legacy_owners.contains(&owner) {
+            self.refresh_finalized_legacy_indices(owner);
+        }
         if update_tree {
             let old_leaf = old.as_ref().map(|o| estate_escrow_leaf_hash(&owner, o));
             self.state_tree.replace(old_leaf.as_ref(), new_leaf);

@@ -42,10 +42,12 @@ impl LedgerState {
     pub(super) fn apply_deed(&mut self, deed: Option<StoredDeed>, update_acc: bool) {
         if let Some(art) = deed {
             let did = art.deed_id;
+            let new_owner = art.owner;
             let new_h = update_acc.then(|| deed_leaf_hash(&art));
             let old = self.deeds.insert(did, art);
             let new_stored = self.deeds.get(&did).cloned();
             self.adjust_deed_protection(old.as_ref(), new_stored.as_ref());
+            self.adjust_deed_owner_index(did, old.as_ref().map(|d| d.owner), Some(new_owner));
             if update_acc {
                 let old_h = old.as_ref().map(deed_leaf_hash);
                 self.state_tree.replace(old_h.as_ref(), new_h);

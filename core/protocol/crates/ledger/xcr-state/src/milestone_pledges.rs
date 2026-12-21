@@ -187,6 +187,7 @@ impl LedgerState {
         let old = self.milestone_pledges.insert(gid, pledge);
         let new_stored = self.milestone_pledges.get(&gid).cloned();
         self.adjust_milestone_pledge_protection(old.as_ref(), new_stored.as_ref());
+        self.adjust_milestone_pledge_due_index(gid, old.as_ref(), new_stored.as_ref());
         let old_live = old.as_ref().filter(|o| o.is_live());
         let old_locked = old_live.map_or(0, StoredMilestonePledge::held_bits);
         self.locked_contracts_total_bits = self
@@ -225,13 +226,21 @@ impl LedgerState {
         );
     }
 
-    /// Clears away pledges that ended at least `kept_secs` before `now_unix` and owe nothing.
-    /// They have no leaf and hold no money, so the state root and the supply check do not
-    /// move. Returns how many went.
+    /// Clears away pledges that ended at least `kept_secs` before `now_unix` and owe nothing,
+    /// skipping any object that still holds an unrefunded state bond (`DA-P4-HIGH-02`).
+    /// Returns how many went.
     pub fn prune_milestone_pledges(&mut self, now_unix: u64, kept_secs: u64) -> usize {
         let before = self.milestone_pledges.len();
-        self.milestone_pledges
-            .retain(|_, p| p.is_live() || now_unix < p.closed_unix.saturating_add(kept_secs));
-        before - self.milestone_pledges.len()
+        let bonds = &self.state_bond_locks;
+        self.milestone_pledges.retain(|id, p| {
+            p.is_live()
+                || now_unix < p.closed_unix.saturating_add(kept_secs)
+                || bonds.get(id).copied().unwrap_or(0) > 0
+        });
+        let evicted = before - self.milestone_pledges.len();
+        if evicted > 0 {
+            self.rebuild_milestone_pledges_due_index();
+        }
+        evicted
     }
 }

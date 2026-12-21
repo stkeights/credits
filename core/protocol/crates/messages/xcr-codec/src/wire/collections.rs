@@ -194,6 +194,12 @@ impl<T: Ord + Clone, C: Codec<T>> Codec<Vec<T>> for Unique32<C> {
         if len < min {
             return Err(WireError::LengthUnderflow { len, min });
         }
+        let mut seen = alloc::collections::BTreeSet::new();
+        for item in value {
+            if !seen.insert(item) {
+                return Err(WireError::InvalidStructure);
+            }
+        }
         let start = out.len();
         let Ok(count) = u32::try_from(len) else {
             return Err(WireError::LengthOverflow { len, max });

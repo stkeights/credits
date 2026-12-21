@@ -537,9 +537,18 @@ pub fn apply_sealed_pool_spends_on_shard(
             continue;
         }
         let mut candidate_fast = fast.clone();
+        // `DA-P4-LOW-01`: Purge both rows matching `spend.nullifiers` AND every other frozen row
+        // belonging to conflicting `dead_spend_ids` (which can never execute once their shared
+        // nullifier is spent).
+        let dead_spend_ids: BTreeSet<Hash32> = candidate_fast
+            .frozen
+            .iter()
+            .filter(|(nf, _, _)| spend.nullifiers.contains(nf))
+            .map(|(_, _, sid)| *sid)
+            .collect();
         candidate_fast
             .frozen
-            .retain(|(nf, _, _)| !spend.nullifiers.contains(nf));
+            .retain(|(nf, _, sid)| !spend.nullifiers.contains(nf) && !dead_spend_ids.contains(sid));
         let thaw_rec = candidate_fast.to_record();
         let mut candidate_overlay = overlay.clone();
         candidate_overlay.apply_record(&thaw_rec);
@@ -645,6 +654,28 @@ pub fn apply_sealed_pool_spends_on_shard(
         )?;
         match transacted.outcome {
             Outcome::Write(change) => {
+                // `DA-P4-LOW-01`: If any previously frozen row references a nullifier spent by
+                // this executing spend, purge both that nullifier and every other frozen row
+                // belonging to the now-dead conflicting spend IDs.
+                if fast
+                    .frozen
+                    .iter()
+                    .any(|(nf, _, _)| spend.nullifiers.contains(nf))
+                {
+                    let dead_spend_ids: BTreeSet<Hash32> = fast
+                        .frozen
+                        .iter()
+                        .filter(|(nf, _, _)| spend.nullifiers.contains(nf))
+                        .map(|(_, _, sid)| *sid)
+                        .collect();
+                    fast.frozen.retain(|(nf, _, sid)| {
+                        !spend.nullifiers.contains(nf) && !dead_spend_ids.contains(sid)
+                    });
+                    existing_frozen.retain(|(nf, _, sid)| {
+                        !spend.nullifiers.contains(nf) && !dead_spend_ids.contains(sid)
+                    });
+                    frozen_dirty = true;
+                }
                 fees.extend(change.fees);
                 for rec in change.records {
                     overlay.apply_record(&rec);

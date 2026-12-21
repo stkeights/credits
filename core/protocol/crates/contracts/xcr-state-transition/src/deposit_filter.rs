@@ -42,7 +42,9 @@ use xcr_primitives::{Amount, ChainDomain};
 use xcr_state::{LedgerState, StoredDepositFilter, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
-use crate::{Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, unchanged};
+use crate::{
+    Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, unchanged, weight_min_fee,
+};
 
 /// `SetDepositFilter`: the owner's minimum deposit and sender allowlist (at most 16). Charges
 /// `ctx.min_fee` when changing the filter. One `UpsertGovOrShield` record.
@@ -94,7 +96,7 @@ pub fn set(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx: 
     if is_noop {
         return unchanged(state, *tx_id, *min_deposit, "deposit filter unchanged");
     }
-    let fee = ctx.min_fee;
+    let fee = weight_min_fee(req, ctx);
     let new_owner_bal = match debit_balance_checked(state, owner, fee) {
         Ok(b) => b,
         Err(err) => return reject(state, *tx_id, err),

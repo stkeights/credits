@@ -2960,9 +2960,16 @@ fn med05_and_med06_cpuv2_fail_closed_and_share_weight_precision_and_silence_deca
         w_lo > w_hi,
         "harder z=63 digest ({w_lo}) must strictly outweigh easier z=63 digest ({w_hi})"
     );
-    let zk_hi = canonical_zk_share_weight(&Hash32(hi_mantissa), 10, 6);
-    let zk_lo = canonical_zk_share_weight(&Hash32(lo_mantissa), 10, 6);
-    assert!(zk_lo > zk_hi);
+    // Unsaturated `z = 63` (`min_zk_zero_bits = 55`, `bonus_z = 8 <= 12`) preserves exact
+    // `digest.0[8]` post-one mantissa ordering (`MED-06 (a)`), while saturated `z = 63`
+    // (`min_zk_zero_bits = 6`, `raw_bonus_z = 57 > 12`) pins `denom = 256` so weights remain
+    // strictly monotonic above the 12-bit bonus cap (`DA-P3-7`).
+    let zk_hi_unsat = canonical_zk_share_weight(&Hash32(hi_mantissa), 10, 55);
+    let zk_lo_unsat = canonical_zk_share_weight(&Hash32(lo_mantissa), 10, 55);
+    assert!(zk_lo_unsat > zk_hi_unsat);
+    let zk_hi_sat = canonical_zk_share_weight(&Hash32(hi_mantissa), 10, 6);
+    let zk_lo_sat = canonical_zk_share_weight(&Hash32(lo_mantissa), 10, 6);
+    assert_eq!(zk_lo_sat, zk_hi_sat);
 
     // MED-06 (b): Silence-decay admitted shares with `z < base_z` must scale strictly with `2^z`
     // instead of collapsing to the same `rel_z = 0` weight!
@@ -4414,4 +4421,183 @@ fn ra2_high_02_relayer_cannot_tamper_signal_bits_or_release_digest_to_hijack_zk_
     );
     assert_eq!(multi_dag.submit_share(honest_share), Ok(()));
     assert_eq!(multi_dag.zk_share_count(), 1);
+}
+
+/// `DA-P3-6` / `TG-6`: Submitting a verified `EdgeRelay` share with fewer relayed packets than the
+/// author's already-admitted verified `EdgeRelay` share MUST fail early with `ShareError::DagFull`
+/// BEFORE overwriting `verified_relay_commitments`, preserving the stronger share and commitment.
+#[test]
+fn da_p3_6_submit_verified_edge_relay_share_rejects_lower_packet_downgrade() {
+    use std::collections::BTreeMap;
+    use xcr_crypto::{HybridKeyBundle, Keypair, SignatureScheme};
+    use xcr_primitives::ChainDomain;
+
+    let chain = ChainDomain::new("xcr-test-da-p3-6", Hash32([0x66; 32]));
+    let epoch = EpochId(19);
+    let seed = domain_hash("TEST.DA_P3_6", &[b"ep19"]);
+    let cfg = PoncVmConfig::devnet_profile();
+
+    let relay_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x71; 32]);
+    let relay_addr = relay_kp.address();
+    let mut rx1 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x72; 32]);
+    let mut rx2 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x73; 32]);
+    let mut eligible: BTreeMap<Address, HybridKeyBundle> = BTreeMap::new();
+    eligible.insert(relay_addr, relay_kp.hybrid_key_bundle().unwrap().clone());
+    eligible.insert(rx1.address(), rx1.hybrid_key_bundle().unwrap().clone());
+    eligible.insert(rx2.address(), rx2.hybrid_key_bundle().unwrap().clone());
+
+    let receipts_strong = vec![
+        SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay_addr,
+            RelayTrafficKind::FastPayment,
+            Hash32([0x11; 32]),
+            &mut rx1,
+        )
+        .unwrap(),
+        SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay_addr,
+            RelayTrafficKind::FastPayment,
+            Hash32([0x12; 32]),
+            &mut rx2,
+        )
+        .unwrap(),
+        SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay_addr,
+            RelayTrafficKind::ContractOp,
+            Hash32([0x13; 32]),
+            &mut rx1,
+        )
+        .unwrap(),
+        SignedRelayReceipt::sign_with_hybrid(
+            chain,
+            epoch,
+            relay_addr,
+            RelayTrafficKind::ContractOp,
+            Hash32([0x14; 32]),
+            &mut rx2,
+        )
+        .unwrap(),
+    ];
+    let root_strong = compute_receipt_root(epoch, relay_addr, &receipts_strong);
+
+    let receipts_weak = vec![receipts_strong[0].clone(), receipts_strong[1].clone()];
+    let root_weak = compute_receipt_root(epoch, relay_addr, &receipts_weak);
+    assert_ne!(root_strong, root_weak);
+
+    let mut dag = EpochShareDag::new(epoch, seed, 1, cfg)
+        .with_max_shares(16)
+        .with_edge_relay(true);
+    assert!(!dag.has_active_edge_relay(&relay_addr));
+
+    let strong_share =
+        ComputeShare::new_edge_relay_share(epoch, relay_addr, vec![], 4, root_strong).unwrap();
+    assert_eq!(
+        dag.submit_verified_edge_relay_share(
+            strong_share,
+            &chain,
+            &receipts_strong,
+            &eligible,
+            MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH,
+            2,
+        ),
+        Ok(())
+    );
+    assert!(dag.has_active_edge_relay(&relay_addr));
+    assert_eq!(
+        dag.edge_relay_commitments(),
+        vec![(relay_addr, 4, root_strong)]
+    );
+
+    // Attempt to submit a valid verified share with fewer packets (2 < 4): MUST reject early
+    // without clobbering `verified_relay_commitments` or evicting the 4-packet share!
+    let weak_share =
+        ComputeShare::new_edge_relay_share(epoch, relay_addr, vec![], 2, root_weak).unwrap();
+    assert_eq!(
+        dag.submit_verified_edge_relay_share(
+            weak_share.clone(),
+            &chain,
+            &receipts_weak,
+            &eligible,
+            MAX_RELAY_CREDIT_PER_PAIR_PER_EPOCH,
+            2,
+        ),
+        Err(ShareError::DagFull {
+            min_weight: 0,
+            claimed: 0,
+        })
+    );
+    assert_eq!(
+        dag.edge_relay_commitments(),
+        vec![(relay_addr, 4, root_strong)],
+        "stronger 4-packet verified EdgeRelay share must stay active"
+    );
+    // Zero-PoW direct submit of `weak_share` must STILL fail authentication because
+    // `verified_relay_commitments` was never overwritten with `root_weak`.
+    assert_eq!(
+        dag.submit_share(weak_share),
+        Err(ShareError::UnauthenticatedEdgeRelay)
+    );
+}
+
+/// `DA-P3-1` Mode 1B & `DA-P3-5`: `EpochShareDag::tip_ids` filters out `WorkProof::EdgeRelay`
+/// shares whenever non-relay tips exist, falling back to relay tips ONLY when no non-relay tips
+/// exist in the DAG.
+#[test]
+fn da_p3_1_tip_ids_excludes_edge_relay_when_non_relay_tips_exist() {
+    let epoch = EpochId(21);
+    let seed = domain_hash("TEST.TIP_IDS", &[b"ep21"]);
+    let cfg = PoncVmConfig::devnet_profile();
+    let miner = Address::from_bytes([0x31; 32]);
+    let relay = Address::from_bytes([0x32; 32]);
+
+    let mut dag = EpochShareDag::new(epoch, seed, 1, cfg)
+        .with_max_shares(16)
+        .with_edge_relay(true)
+        .with_eligible_edge_relays([relay]);
+
+    // Empty DAG returns empty tips.
+    assert!(dag.tip_ids(2).is_empty());
+
+    // Only EdgeRelay share present -> fallback returns it.
+    let pow_bits = dag.effective_edge_relay_pow_bits();
+    let relay_share = ComputeShare::mine_edge_relay_share(
+        epoch,
+        &seed,
+        relay,
+        vec![],
+        3,
+        Hash32([0xaa; 32]),
+        pow_bits,
+    )
+    .expect("relay share");
+    dag.submit_share(relay_share.clone()).unwrap();
+    assert!(dag.has_active_edge_relay(&relay));
+    assert_eq!(dag.tip_ids(2), vec![relay_share.id]);
+    assert_eq!(dag.tip_ids(0), Vec::<Hash32>::new());
+
+    // Once a CpuVm share exists (even if an even newer EdgeRelay share is added afterwards),
+    // `tip_ids` strictly selects non-relay tips so new CpuVm shares never accidentally parent on
+    // weight-0 EdgeRelay shares.
+    let cpu_share = ComputeShare::mine_cpu_share(epoch, &seed, miner, None, vec![], 0, 1, &cfg);
+    dag.submit_share(cpu_share.clone()).unwrap();
+    let relay2 = Address::from_bytes([0x33; 32]);
+    dag.add_eligible_edge_relay(relay2);
+    let relay_share_2 = ComputeShare::mine_edge_relay_share(
+        epoch,
+        &seed,
+        relay2,
+        vec![],
+        4,
+        Hash32([0xbb; 32]),
+        pow_bits,
+    )
+    .expect("second relay share");
+    dag.submit_share(relay_share_2).unwrap();
+    assert_eq!(dag.tip_ids(2), vec![cpu_share.id]);
 }

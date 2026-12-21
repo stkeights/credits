@@ -436,3 +436,312 @@ fn hostile_handshake_flights_never_panic() {
     tried += assert_never_panics("random handshake bytes", random, P2pHandshakePacket::decode);
     println!("{tried} hostile handshake inputs decoded without a panic");
 }
+
+/// `DA-P5-TG3`: Handshake V4 (`tags 16..=19`) + `NegotiatedHandshakePacket` full 4-flight
+/// roundtrip (`HybridMlDsa65`/`ML-KEM-768` + `SLH-DSA-256s`/`ML-KEM-1024`), fallible overflow
+/// rejection, pinned golden vectors, and hostile-input fuzzing.
+#[test]
+fn handshake_v4_roundtrip_golden_vectors_and_hostile_inputs() {
+    use xcr_codec::wire::WireError;
+    use xcr_crypto::{
+        AgilePeerIdentity, HANDSHAKE_VERSION_V4, HandshakeAuthV4, InitiatorHandshakeV4, KemSuiteId,
+        ResponderHandshakeV4, SUITE_MASK_V4_MLKEM768_HYBRID65, SUITE_MASK_V4_MLKEM1024_SLHDSA256S,
+        SignatureScheme, VersionedKemEnvelope, handshake_network_id,
+    };
+
+    let net = handshake_network_id("xcr-v4-wire-test", 1);
+
+    // 1. Deterministic golden wire vectors for all 4 V4 tags (16..=19), pinning exact tag bytes,
+    //    header structure, and bit-exact encoding parity with `HandshakePacketV4::try_encode`.
+    let alice_h65 = AgilePeerIdentity::from_seed_with_scheme(
+        [0xa1; 32],
+        SignatureScheme::HybridSchnorr25519MlDsa65,
+    )
+    .expect("hybrid65 identity");
+    let bob_h65 = AgilePeerIdentity::from_seed_with_scheme(
+        [0xb1; 32],
+        SignatureScheme::HybridSchnorr25519MlDsa65,
+    )
+    .expect("hybrid65 identity");
+    let (mut init_st65, init65) = InitiatorHandshakeV4::start_with_entropy(
+        &alice_h65,
+        &net,
+        KemSuiteId::X25519MlKem768,
+        SUITE_MASK_V4_MLKEM768_HYBRID65,
+        &[0x13; 32],
+    )
+    .expect("v4 flight 1 (ML-KEM-768)");
+    let (resp_st65, resp65) =
+        ResponderHandshakeV4::accept_with_entropy(&bob_h65, &net, &init65, &[0x24; 32])
+            .expect("v4 flight 2 (ML-KEM-768)");
+    let auth_i65 = init_st65
+        .answer(&alice_h65, &resp65)
+        .expect("v4 flight 3 (ML-KEM-768)");
+    let (_, auth_r65, _) = resp_st65
+        .finish(&bob_h65, &auth_i65)
+        .expect("v4 flight 4 (ML-KEM-768)");
+
+    let pkt_init65 = HandshakePacketV4::Init {
+        cookie: [0x5c; 8],
+        init: init65,
+    };
+    let pkt_resp65 = HandshakePacketV4::Resp(resp65);
+    let pkt_auth_i65 = HandshakePacketV4::InitiatorAuth(auth_i65);
+    let pkt_auth_r65 = HandshakePacketV4::ResponderAuth(auth_r65);
+
+    let init65_wire = pkt_init65.try_encode().expect("v4 init try_encode");
+    assert_eq!(init65_wire, pkt_init65.encode());
+    assert_eq!(init65_wire[0], HANDSHAKE_V4_TAG_INIT);
+    assert_eq!(&init65_wire[1..9], &[0x5c; 8]);
+    assert_eq!(init65_wire[9], HANDSHAKE_VERSION_V4);
+    assert_eq!(init65_wire.len(), 1 + 8 + 1 + 32 + 2 + 32 + 1 + 2 + 1_184);
+
+    let resp65_wire = pkt_resp65.try_encode().expect("v4 resp try_encode");
+    assert_eq!(resp65_wire, pkt_resp65.encode());
+    assert_eq!(resp65_wire[0], HANDSHAKE_V4_TAG_RESP);
+    assert_eq!(resp65_wire[1], HANDSHAKE_VERSION_V4);
+    assert_eq!(resp65_wire.len(), 1 + 1 + 1 + 32 + 1 + 2 + 1_088);
+
+    // Canonical fixed-payload golden wire vectors for tags 18 & 19 (independent of hedged signing).
+    let fixed_auth = HandshakeAuthV4 {
+        ciphertext: vec![0x6a; 128],
+        tag: [0x9e; 16],
+    };
+    let fixed_f3 = HandshakePacketV4::InitiatorAuth(fixed_auth.clone());
+    let fixed_f4 = HandshakePacketV4::ResponderAuth(fixed_auth);
+    let f3_fixed_wire = fixed_f3.try_encode().expect("fixed f3");
+    let f4_fixed_wire = fixed_f4.try_encode().expect("fixed f4");
+    assert_eq!(f3_fixed_wire[0], HANDSHAKE_V4_TAG_INITIATOR_AUTH);
+    assert_eq!(f4_fixed_wire[0], HANDSHAKE_V4_TAG_RESPONDER_AUTH);
+    assert_eq!(f3_fixed_wire.len(), 1 + 1 + 2 + 128 + 16);
+    assert_eq!(f4_fixed_wire.len(), 1 + 1 + 2 + 128 + 16);
+    assert_eq!(
+        HandshakePacketV4::decode(&f3_fixed_wire),
+        Some(fixed_f3.clone())
+    );
+    assert_eq!(
+        HandshakePacketV4::decode(&f4_fixed_wire),
+        Some(fixed_f4.clone())
+    );
+    assert_eq!(
+        NegotiatedHandshakePacket::decode(&f3_fixed_wire),
+        Some(NegotiatedHandshakePacket::V4(fixed_f3))
+    );
+    assert_eq!(
+        NegotiatedHandshakePacket::decode(&f4_fixed_wire),
+        Some(NegotiatedHandshakePacket::V4(fixed_f4))
+    );
+
+    // 2. Full post-lattice `SLH-DSA-256s` (`0x07`) + `ML-KEM-1024` 4-flight V4 roundtrip.
+    let alice_slh =
+        AgilePeerIdentity::from_seed_with_scheme([0xc1; 32], SignatureScheme::SlhDsa256s)
+            .expect("slh-dsa-256s identity");
+    let bob_slh = AgilePeerIdentity::from_seed_with_scheme([0xd1; 32], SignatureScheme::SlhDsa256s)
+        .expect("slh-dsa-256s identity");
+    let (mut init_slh, init1024) = InitiatorHandshakeV4::start_with_entropy(
+        &alice_slh,
+        &net,
+        KemSuiteId::X25519MlKem1024Shake256,
+        SUITE_MASK_V4_MLKEM1024_SLHDSA256S,
+        &[0x35; 32],
+    )
+    .expect("v4 flight 1 (ML-KEM-1024)");
+    let (resp_slh, resp1024) =
+        ResponderHandshakeV4::accept_with_entropy(&bob_slh, &net, &init1024, &[0x46; 32])
+            .expect("v4 flight 2 (ML-KEM-1024)");
+    let auth_i_slh = init_slh
+        .answer(&alice_slh, &resp1024)
+        .expect("v4 flight 3 (SLH-DSA-256s)");
+    let (_, auth_r_slh, _) = resp_slh
+        .finish(&bob_slh, &auth_i_slh)
+        .expect("v4 flight 4 (SLH-DSA-256s)");
+
+    let flights_v4 = [
+        pkt_init65,
+        pkt_resp65,
+        pkt_auth_i65,
+        pkt_auth_r65,
+        HandshakePacketV4::Init {
+            cookie: [0xa5; 8],
+            init: init1024,
+        },
+        HandshakePacketV4::Resp(resp1024),
+        HandshakePacketV4::InitiatorAuth(auth_i_slh),
+        HandshakePacketV4::ResponderAuth(auth_r_slh),
+    ];
+
+    // 3. Fallible `try_encode` rejects `ciphertext.len() > u16::MAX` and `kem.payload.len() > u16::MAX`.
+    let oversized_auth = HandshakePacketV4::InitiatorAuth(HandshakeAuthV4 {
+        ciphertext: vec![0xab; usize::from(u16::MAX) + 1],
+        tag: [0; 16],
+    });
+    assert_eq!(
+        oversized_auth.try_encode(),
+        Err(WireError::LengthOverflow {
+            len: usize::from(u16::MAX) + 1,
+            max: usize::from(u16::MAX),
+        })
+    );
+    assert_eq!(
+        NegotiatedHandshakePacket::V4(oversized_auth).try_encode(),
+        Err(WireError::LengthOverflow {
+            len: usize::from(u16::MAX) + 1,
+            max: usize::from(u16::MAX),
+        })
+    );
+    let oversized_resp = HandshakePacketV4::Resp(HandshakeRespV4 {
+        chosen_suite: 1,
+        ephemeral_pub: xcr_crypto::x25519_basepoint(&[0x09; 32]),
+        kem_ciphertext: VersionedKemEnvelope {
+            suite: KemSuiteId::X25519MlKem768,
+            payload: vec![0xcd; usize::from(u16::MAX) + 1],
+        },
+    });
+    assert!(oversized_resp.try_encode().is_err());
+
+    // 4. `NegotiatedHandshakePacket` cleanly disambiguates V3 and V4 without tag collisions.
+    let v3_probe = NegotiatedHandshakePacket::V3(P2pHandshakePacket::HolePunchProbe {
+        sender: Address::from_bytes([0x55; 32]),
+    });
+    let v3_wire = v3_probe.try_encode().expect("v3 try_encode");
+    assert_eq!(v3_wire, v3_probe.encode());
+    assert_eq!(NegotiatedHandshakePacket::decode(&v3_wire), Some(v3_probe));
+    assert!(HandshakePacketV4::decode(&v3_wire).is_none());
+
+    // 5. Roundtrip + hostile-input fuzzing across all 8 V4 flights.
+    let mut rng = XorShift::new(0x4853_5634_0004);
+    let mut tried = 0;
+    for flight in &flights_v4 {
+        let valid = flight.try_encode().expect("valid V4 flight try_encode");
+        assert_eq!(valid, flight.encode());
+        assert_eq!(HandshakePacketV4::decode(&valid).as_ref(), Some(flight));
+        let neg = NegotiatedHandshakePacket::V4(flight.clone());
+        assert_eq!(neg.try_encode().as_deref(), Ok(valid.as_slice()));
+        assert_eq!(NegotiatedHandshakePacket::decode(&valid), Some(neg));
+        assert!(P2pHandshakePacket::decode(&valid).is_none());
+
+        let rounds = if valid.len() > 8_192 { 150 } else { 600 };
+        let inputs = hostile_variants(&mut rng, &valid, rounds)
+            .chain(length_bombs(&valid))
+            .chain(mutations(&valid));
+        tried += assert_never_panics("V4 handshake flight", inputs, |b| {
+            let _ = HandshakePacketV4::decode(b);
+            let _ = NegotiatedHandshakePacket::decode(b);
+        });
+    }
+    let random = (0..12_000).map(|i| {
+        let mut m = rng.bytes_between(0, 2_048);
+        if let Some(first) = m.first_mut() {
+            *first = HANDSHAKE_V4_TAG_INIT + (i % 4) as u8;
+        }
+        m
+    });
+    tried += assert_never_panics("random V4 handshake bytes", random, |b| {
+        let _ = HandshakePacketV4::decode(b);
+        let _ = NegotiatedHandshakePacket::decode(b);
+    });
+    println!("{tried} hostile V4 handshake inputs decoded without a panic");
+}
+
+/// `DA-P5-TG4`: Table-wide `try_encode() == Ok(encode())` parity across `P2pMessage` and
+/// `SyncItem` + verification that violated `if` guards fail closed on `try_encode` and leave
+/// `out` unchanged on `try_encode_into`.
+#[test]
+fn p2p_and_sync_item_try_encode_parity_and_guard_enforcement() {
+    for (name, message) in all_messages() {
+        let legacy = message.encode();
+        let checked = message
+            .try_encode()
+            .unwrap_or_else(|e| panic!("P2pMessage::try_encode failed for {name}: {e:?}"));
+        assert_eq!(checked, legacy, "P2pMessage try_encode mismatch for {name}");
+        let mut out = vec![0xaa, 0xbb];
+        message
+            .try_encode_into(&mut out)
+            .unwrap_or_else(|e| panic!("P2pMessage::try_encode_into failed for {name}: {e:?}"));
+        assert_eq!(&out[..2], &[0xaa, 0xbb]);
+        assert_eq!(&out[2..], legacy.as_slice());
+    }
+
+    for (name, item) in all_items() {
+        let mut legacy = Vec::new();
+        item.encode_into(&mut legacy);
+        let checked = item
+            .try_encode()
+            .unwrap_or_else(|e| panic!("SyncItem::try_encode failed for {name}: {e:?}"));
+        assert_eq!(checked, legacy, "SyncItem try_encode mismatch for {name}");
+
+        let mut legacy_framed = Vec::new();
+        item.encode_framed(&mut legacy_framed);
+        let mut checked_framed = Vec::new();
+        item.try_encode_framed(&mut checked_framed)
+            .unwrap_or_else(|e| panic!("SyncItem::try_encode_framed failed for {name}: {e:?}"));
+        assert_eq!(
+            checked_framed, legacy_framed,
+            "SyncItem try_encode_framed mismatch for {name}"
+        );
+    }
+
+    // Violated `if` guards on `P2pMessage` MUST be rejected by `try_encode` & `try_encode_into`
+    // (leaving `out` completely untouched!).
+    let invalid_guarded = [
+        P2pMessage::SyncChunkResponse {
+            snapshot_id: 1,
+            page: 0,
+            total_pages: 0,
+            items: Vec::new(),
+        },
+        P2pMessage::SyncChunkResponse {
+            snapshot_id: 1,
+            page: 5,
+            total_pages: 5,
+            items: Vec::new(),
+        },
+        P2pMessage::ReleaseChunkData {
+            build_number: 1,
+            target: "linux-x86_64".to_owned(),
+            chunk_index: 0,
+            total_chunks: 0,
+            chunk_bytes: vec![1],
+            merkle_proof: Vec::new(),
+        },
+        P2pMessage::ReleaseChunkData {
+            build_number: 1,
+            target: "linux-x86_64".to_owned(),
+            chunk_index: 3,
+            total_chunks: 3,
+            chunk_bytes: vec![1],
+            merkle_proof: Vec::new(),
+        },
+        P2pMessage::SyncRangeRequest {
+            root: Hash32::ZERO,
+            shard_id: 0,
+            start_key: Hash32([0x02; 32]),
+            end_key: Hash32([0x01; 32]),
+            max_items: 1,
+            max_bytes: 1_024,
+        },
+    ];
+    for msg in &invalid_guarded {
+        assert!(
+            msg.try_encode().is_err(),
+            "expected try_encode error: {msg:?}"
+        );
+        let mut out = vec![0xde, 0xad];
+        assert!(msg.try_encode_into(&mut out).is_err());
+        assert_eq!(out, vec![0xde, 0xad], "out must stay untouched on error");
+        assert!(P2pMessage::decode(&msg.encode()).is_none());
+    }
+
+    // `DA-P5-6`: SyncPageItems and SyncRangeItems reserve framing + SessionCipher AEAD (24 B)
+    // overhead inside `MAX_FRAGMENTED_PACKET_BYTES`.
+    const {
+        assert!(
+            fields::MAX_SYNC_PAGE_SINGLE_ITEM_BYTES + SYNC_PAGE_HEADER_BYTES + 24
+                <= crate::MAX_FRAGMENTED_PACKET_BYTES
+        );
+        assert!(
+            fields::MAX_SYNC_RANGE_SINGLE_ITEM_BYTES + 42 + MAX_SYNC_BOUNDARY_PROOF_BYTES + 24
+                <= crate::MAX_FRAGMENTED_PACKET_BYTES
+        );
+    }
+}

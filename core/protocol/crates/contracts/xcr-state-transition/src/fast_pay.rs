@@ -455,7 +455,7 @@ pub fn validate_direct_stealth_transfer_state(
     active_epoch: EpochId,
     frozen_stealth: Option<&BTreeSet<Address>>,
 ) -> Result<(), PaymentRejection> {
-    if state.finalized_txs.contains(&tx.id) {
+    if state.is_tx_finalized(&tx.id) {
         return Err(PaymentRejection::Duplicate);
     }
     tx.check_expiry_at(active_epoch)
@@ -579,7 +579,44 @@ pub fn validate_fast_transfer_state(
     frozen_accounts: Option<&BTreeSet<Address>>,
     frozen_stealth: Option<&BTreeSet<Address>>,
 ) -> Result<(), PaymentRejection> {
-    if state.finalized_txs.contains(&tx.id) {
+    validate_fast_transfer_state_with_innocence_mode(
+        chain,
+        tx,
+        value_commitment,
+        bulletproof_672,
+        state,
+        locks,
+        record_lock,
+        min_fee_bits,
+        active_epoch,
+        day,
+        frozen_accounts,
+        frozen_stealth,
+        true,
+    )
+}
+
+/// Like [`validate_fast_transfer_state`], with explicit `verify_innocence` control (`DA-C3 F-12`)
+/// so callers checking an already-verified or deferred innocence proof can validate a
+/// `FastTransfer { innocence_nullifier: Some(nf) }` against the real `tx.id` and
+/// `non_equivocation_locks` without mutating `tx.id`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_fast_transfer_state_with_innocence_mode(
+    chain: &ChainDomain,
+    tx: &Transaction,
+    value_commitment: &[u8; 32],
+    bulletproof_672: &[u8],
+    state: &LedgerState,
+    locks: &mut BTreeMap<(Address, u64), Hash32>,
+    record_lock: bool,
+    min_fee_bits: u128,
+    active_epoch: EpochId,
+    day: u64,
+    frozen_accounts: Option<&BTreeSet<Address>>,
+    frozen_stealth: Option<&BTreeSet<Address>>,
+    verify_innocence: bool,
+) -> Result<(), PaymentRejection> {
+    if state.is_tx_finalized(&tx.id) {
         return Err(PaymentRejection::Duplicate);
     }
     tx.check_expiry_at(active_epoch)
@@ -598,7 +635,7 @@ pub fn validate_fast_transfer_state(
             if amount.is_zero() || amount.checked_add(*fee).is_none() {
                 return Err(PaymentRejection::AmountOverflow);
             }
-            if let Some(nf) = innocence_nullifier {
+            if verify_innocence && let Some(nf) = innocence_nullifier {
                 verify_fast_transfer_innocence(tx, nf, state)?;
             }
             if bulletproof_672.is_empty() {
@@ -725,7 +762,7 @@ pub fn apply_fast_transfer_records(
     legacy_supply_floor_bps: u16,
     state: &LedgerState,
 ) -> Option<FastTransferRecords> {
-    if state.finalized_txs.contains(&tx.id) || tx.check_expiry_at(epoch).is_err() {
+    if state.is_tx_finalized(&tx.id) || tx.check_expiry_at(epoch).is_err() {
         return None;
     }
     match &tx.kind {
@@ -962,11 +999,17 @@ pub fn payment_slot_is_spent(
     number: u64,
     tx_id: &Hash32,
 ) -> bool {
-    if state.finalized_txs.contains(tx_id) {
+    if state.is_tx_finalized(tx_id) {
         return true;
     }
     if let Some(held) = state.accounts.get(addr) {
         return held.state.nonce > number;
+    }
+    // `DA-C3 F-02`: Once an account has been cold-archived out of `state.accounts` (leaving an
+    // `archived_stub`), any pre-archival fast-payment slot is permanently superseded and can
+    // be garbage-collected out of `PaymentGuards` instead of leaking forever.
+    if state.archived_stub(addr).is_some() {
+        return true;
     }
     number == 0
         && !state.stealth_utxos.contains_key(addr)
@@ -984,7 +1027,7 @@ pub fn unapplied_payment_vote(
 ) -> Option<(u64, Hash32)> {
     locks
         .range((account, from_number)..=(account, u64::MAX))
-        .find(|(_, tx_id)| !state.finalized_txs.contains(tx_id))
+        .find(|(_, tx_id)| !state.is_tx_finalized(tx_id))
         .map(|(&(_, number), &tx_id)| (number, tx_id))
 }
 
@@ -1016,7 +1059,7 @@ pub fn unapplied_stealth_payment_vote_with(
         .get(&slot)
         .copied()
         .or_else(|| lookup_locked_tx_id(&slot))?;
-    (!state.finalized_txs.contains(&tx_id)).then_some(tx_id)
+    (!state.is_tx_finalized(&tx_id)).then_some(tx_id)
 }
 
 /// Unapplied `DirectStealthTransfer` spending `stealth_addr` recorded in `locks` or

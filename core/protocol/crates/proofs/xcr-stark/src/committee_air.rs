@@ -2076,4 +2076,314 @@ mod tests {
             Err(VerifyError::ProofOfWork)
         );
     }
+
+    #[test]
+    fn da_p2_tg2_committee_l0_direct_cheating_trace_attacks_fail_air() {
+        fn air_has_violation(air: &CommitteeQuorumLayer0Air, trace: &[Vec<Fp>]) -> bool {
+            let rows = air.trace_rows();
+            let w = air.width();
+            let periodic = air.periodic_columns();
+            let mut cur = vec![Fp::ZERO; w];
+            let mut next = vec![Fp::ZERO; w];
+            let mut per = vec![Fp::ZERO; periodic.len()];
+            let mut out = vec![Fp::ZERO; air.num_constraints()];
+            for r in 0..rows - 1 {
+                for c in 0..w {
+                    cur[c] = trace[c][r];
+                    next[c] = trace[c][r + 1];
+                }
+                for (p, col) in per.iter_mut().zip(&periodic) {
+                    *p = col[r % col.len()];
+                }
+                air.evaluate(&cur, &next, &per, &mut out);
+                if out.iter().any(|&v| v != Fp::ZERO) {
+                    return true;
+                }
+            }
+            air.boundaries()
+                .iter()
+                .any(|b| trace[b.column][b.row] != b.value)
+        }
+
+        // Honest 5-member committee with 2 voters (indices 1 and 3) to exercise multi-voter
+        // monotonicity, member_index bounds, u128 carry, WOTS+, canonicality, and CommRoot.
+        let mut keypairs: Vec<RpoXmssKeypair> = (0..5)
+            .map(|i| RpoXmssKeypair::from_seed([0x61 + i as u8; 32]))
+            .collect();
+        let committee: Vec<CommitteeMember> = keypairs
+            .iter()
+            .enumerate()
+            .map(|(i, kp)| CommitteeMember {
+                public_key: kp.public_key(),
+                weight: 0xffff_ff00u128 + (i as u128) * 1_000 + (1u128 << 33),
+            })
+            .collect();
+        let total_committee_weight: u128 = committee.iter().map(|m| m.weight).sum();
+        let committee_root = compute_committee_root(&committee);
+        let vote_msg = epoch_transition_vote_message(
+            40,
+            41,
+            &[0x12; 32],
+            &[0x34; 32],
+            &committee_root,
+            total_committee_weight,
+        );
+        let indices = [1usize, 3usize];
+        let start = [Fp::new(11), Fp::new(22), Fp::new(33), Fp::new(44)];
+        let stmt_dig = [Fp::new(55), Fp::new(66), Fp::new(77), Fp::new(88)];
+        let mut acc = start;
+        let mut witnesses = Vec::new();
+        let mut chunk_weight = 0u128;
+        for &idx in &indices {
+            let sig = keypairs[idx].sign_for_slot(2, 0, &vote_msg).unwrap();
+            let vote = EpochCommitteeVote {
+                member_index: idx as u16,
+                signature: sig,
+            };
+            let (w, dig) = build_verified_voter_witness(&committee, &vote, &vote_msg).unwrap();
+            acc = rpo::merge_in_domain(&acc, &dig, Fp::new(DOMAIN_RPO_STARK_STMT));
+            chunk_weight += committee[idx].weight;
+            witnesses.push(w);
+        }
+        let stmt = CommitteeQuorumChunkStatement {
+            committee_root,
+            committee_size: 5,
+            total_committee_weight,
+            vote_msg,
+            chunk_voter_count: 2,
+            first_member_index: 1,
+            last_member_index: 3,
+            chunk_weight,
+            chunk_start_digest: start,
+            chunk_end_digest: acc,
+            chunk_steps: 2,
+            chunk_slot_offset: 0,
+            statement_digest: stmt_dig,
+        };
+        let air = CommitteeQuorumLayer0Air::new(stmt).unwrap();
+        let honest = air.build_trace(&witnesses).unwrap();
+        assert!(!air_has_violation(&air, &honest));
+
+        // 1a. WOTS+ `COL_ACTIVE` monotonicity forgery (`1 -> 0` drop inside a chain):
+        {
+            let mut forged = honest.clone();
+            let mut found = false;
+            for (c_idx, &kind) in air.sched.iter().enumerate() {
+                if let Kind::WotsStep(0, _chain, step) = kind
+                    && step > 0
+                {
+                    let prev_end = CYCLE * c_idx - 1;
+                    let cur_start = CYCLE * c_idx;
+                    if forged[COL_ACTIVE][prev_end] == Fp::ONE
+                        && forged[COL_ACTIVE][cur_start] == Fp::ONE
+                    {
+                        for r in 0..CYCLE {
+                            forged[COL_ACTIVE][cur_start + r] = Fp::ZERO;
+                        }
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            assert!(found, "must locate an active WOTS+ continuation step");
+            assert!(
+                air_has_violation(&air, &forged),
+                "WOTS+ active 1->0 monotonicity forgery must fail AIR"
+            );
+        }
+
+        // 1b. WOTS+ checksum forgery at `P_CHAIN_END_CSUM`:
+        {
+            let mut forged = honest.clone();
+            let csum_end_c = air
+                .sched
+                .iter()
+                .position(|&k| k == Kind::WotsStep(0, RPO_WOTS_CHAINS - 1, RPO_WOTS_W as usize - 2))
+                .expect("checksum final step present");
+            let t_end = CYCLE * csum_end_c + CYCLE - 1;
+            forged[COL_CSUM_ACC][t_end] += Fp::ONE;
+            assert!(
+                air_has_violation(&air, &forged),
+                "WOTS+ checksum forgery must fail AIR"
+            );
+        }
+
+        // 2. Non-canonical `< P` wrap (`hi_saved = u32::MAX`, `half_next = 1`, `P = u32::MAX * 2^32 + 1`):
+        {
+            let lo_end_c = air
+                .sched
+                .iter()
+                .position(|&k| k == Kind::WotsStep(0, 15, RPO_WOTS_W as usize - 2))
+                .expect("limb-0 lo end present");
+            let t_end = CYCLE * lo_end_c + CYCLE - 1;
+            let periodic = air.periodic_columns();
+            let mut out = vec![Fp::ZERO; air.num_constraints()];
+            for aux_bit in [Fp::ZERO, Fp::ONE] {
+                let mut cur: Vec<Fp> = (0..TRACE_WIDTH).map(|c| honest[c][t_end]).collect();
+                let next: Vec<Fp> = (0..TRACE_WIDTH).map(|c| honest[c][t_end + 1]).collect();
+                let per: Vec<Fp> = periodic.iter().map(|col| col[t_end % col.len()]).collect();
+                // Forge `hi_saved = u32::MAX`, `half_next = 1` (`d_c = 1`, `half_acc = 0`) and
+                // matching `COL_MSG = 0` so `hi*2^32 + half_next == msg (mod P)` holds, yet
+                // canonicality constraints MUST fail for BOTH `aux_bit = 0` and `aux_bit = 1`!
+                cur[COL_HI_SAVED] = U32_MAX_FP;
+                cur[COL_HALF_ACC] = Fp::ZERO;
+                cur[COL_D_ACC] = Fp::ONE;
+                cur[COL_ACTIVE] = Fp::ONE;
+                cur[COL_MSG] = Fp::ZERO;
+                cur[COL_AUX_BIT] = aux_bit;
+                cur[COL_AUX_INV] = Fp::new(12345);
+                air.evaluate(&cur, &next, &per, &mut out);
+                assert!(
+                    out.iter().any(|&v| v != Fp::ZERO),
+                    "non-canonical < P wrap must fail AIR for aux_bit={aux_bit:?}"
+                );
+            }
+        }
+
+        // Helper to write a 16-bit low decomposition into an RC lane (forging a wrapped value):
+        let forge_rc16 = |tr: &mut [Vec<Fp>], col_rc: usize, col_rb: usize, start: usize, v: Fp| {
+            let mut cur_v = v.value();
+            for k in 0..16 {
+                tr[col_rc][start + k] = Fp::new(cur_v);
+                tr[col_rb][start + k] = Fp::new(cur_v & 1);
+                cur_v >>= 1;
+            }
+            tr[col_rc][start + 16] = Fp::new(cur_v);
+        };
+
+        // 3. Duplicate (`1, 1`) and non-ascending (`1, 0`) `member_index` forgery on voter 1:
+        {
+            let msg0_v1 = air
+                .sched
+                .iter()
+                .position(|&k| k == Kind::Msg0(1))
+                .expect("voter 1 Msg0 present");
+            let t1 = CYCLE * msg0_v1;
+            for bad_idx in [1u64, 0u64] {
+                let mut forged = honest.clone();
+                let mut bad_stmt = stmt;
+                bad_stmt.last_member_index = bad_idx as u16;
+                let bad_air = CommitteeQuorumLayer0Air::new(bad_stmt);
+                // Even if an attacker mutates voter 1's `COL_MEM_IDX` and tries to decompose the
+                // wrapped `delta_prev = bad_idx - 1 - 1 (mod P)` in RC_B, the 16-bit range check
+                // MUST reject it (and `new()` also rejects `last < first` / insufficient span).
+                let target_air = bad_air.as_ref().unwrap_or(&air);
+                forged[COL_MEM_IDX][t1] = Fp::new(bad_idx);
+                let delta_wrapped = Fp::new(bad_idx) - Fp::new(1) - Fp::ONE;
+                forge_rc16(&mut forged, COL_RC_B, COL_RB_B, t1, delta_wrapped);
+                assert!(
+                    air_has_violation(target_air, &forged),
+                    "duplicate/non-ascending member_index={bad_idx} must fail AIR"
+                );
+            }
+        }
+
+        // 4. Out-of-bounds `member_index >= committee_size` (`5 >= 5`) forgery on voter 0:
+        {
+            let msg0_v0 = air
+                .sched
+                .iter()
+                .position(|&k| k == Kind::Msg0(0))
+                .expect("voter 0 Msg0 present");
+            let t0 = CYCLE * msg0_v0;
+            let mut forged = honest.clone();
+            forged[COL_MEM_IDX][t0] = Fp::new(u64::from(stmt.committee_size));
+            let rem_wrapped = Fp::new(u64::from(stmt.committee_size - 1))
+                - Fp::new(u64::from(stmt.committee_size));
+            forge_rc16(&mut forged, COL_RC_A, COL_RB_A, t0, rem_wrapped);
+            assert!(
+                air_has_violation(&air, &forged),
+                "member_index >= committee_size must fail AIR"
+            );
+        }
+
+        // 5. Forged `u128` weight carry (`cy0 = 2` non-binary, plus forged `W_ACC` limb):
+        {
+            let msg0_v0 = air
+                .sched
+                .iter()
+                .position(|&k| k == Kind::Msg0(0))
+                .expect("voter 0 Msg0 present");
+            let t0 = CYCLE * msg0_v0;
+            let mut forged_cy = honest.clone();
+            let two_pow_32 = TWO_POW_32;
+            // Shift `cy0` from its honest binary value to `2`, adjusting `W_ACC[0]` and `W_ACC[1]`
+            // to satisfy the linear addition equations — `P_CHECK_CARRY * cy0 * (cy0 - 1)` catches it!
+            let old_cy0 = forged_cy[COL_CUR][t0];
+            let delta_cy = Fp::new(2) - old_cy0;
+            forged_cy[COL_CUR][t0] = Fp::new(2);
+            forged_cy[COL_W_ACC][t0] -= delta_cy * two_pow_32;
+            forged_cy[COL_W_ACC + 1][t0] += delta_cy;
+            assert!(
+                air_has_violation(&air, &forged_cy),
+                "forged non-binary u128 weight carry must fail AIR"
+            );
+
+            let mut forged_wacc = honest.clone();
+            forged_wacc[COL_W_ACC][t0] += Fp::ONE;
+            assert!(
+                air_has_violation(&air, &forged_wacc),
+                "forged W_ACC limb must fail AIR"
+            );
+        }
+
+        // 6. Forged `CommRoot` sibling (recomputed honestly through RPO -> breaks CommRoot boundary):
+        {
+            let mut forged = honest;
+            let cp0 = air
+                .sched
+                .iter()
+                .position(|&k| k == Kind::CommPath(0, 0))
+                .expect("CommPath(0,0) present");
+            let cr0 = air
+                .sched
+                .iter()
+                .position(|&k| k == Kind::CommRoot(0))
+                .expect("CommRoot(0) present");
+            let start0 = CYCLE * cp0;
+            let bit0 = forged[COL_AUX_BIT][start0].value();
+            let sib_col = if bit0 == 0 { COL_RPO + 4 } else { COL_RPO };
+            forged[sib_col][start0] += Fp::ONE;
+            // Re-run RPO rounds honestly from `cp0` through `cr0` so every transition constraint
+            // inside CommPath..=CommRoot stays satisfied while the final CommRoot digest diverges!
+            let mut prev_state = [Fp::ZERO; STATE_WIDTH];
+            for (c_idx, &kind) in air.sched.iter().enumerate().take(cr0 + 1).skip(cp0) {
+                let st_row = CYCLE * c_idx;
+                let mut s = [Fp::ZERO; STATE_WIDTH];
+                for j in 0..STATE_WIDTH {
+                    s[j] = forged[COL_RPO + j][st_row];
+                }
+                if c_idx > cp0 {
+                    let prev_dig = rpo::digest_of(&prev_state);
+                    match kind {
+                        Kind::CommPath(_, _) => {
+                            let b = forged[COL_AUX_BIT][st_row].value();
+                            if b == 0 {
+                                s[0..4].copy_from_slice(&prev_dig);
+                            } else {
+                                s[4..8].copy_from_slice(&prev_dig);
+                            }
+                        }
+                        Kind::CommRoot(_) => {
+                            s[0..4].copy_from_slice(&prev_dig);
+                        }
+                        _ => {}
+                    }
+                }
+                for r in 0..CYCLE {
+                    for j in 0..STATE_WIDTH {
+                        forged[COL_RPO + j][st_row + r] = s[j];
+                    }
+                    if r < NUM_ROUNDS {
+                        rpo::apply_round(&mut s, r);
+                    }
+                }
+                prev_state = s;
+            }
+            assert!(
+                air_has_violation(&air, &forged),
+                "forged CommRoot sibling must fail AIR CommRoot boundary"
+            );
+        }
+    }
 }

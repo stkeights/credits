@@ -2273,4 +2273,525 @@ mod tests {
             "staggered rollout must remain spread across [notice_ready, deadline], got {max_staggered_delay}s"
         );
     }
+
+    #[test]
+    fn da_p3_tg7_phase2_keyholder_free_authorize_binary_swap() {
+        use crate::release_wire::{CompactSealedComputeWindow, EpochReleaseWorkTally};
+
+        let binary = vec![0x3e; NODE_RELEASE_CHUNK_BYTES * 2 + 257];
+        let art = NodeBinaryArtifact::from_binary(PlatformTarget::LinuxX86_64, &binary, None)
+            .expect("artifact");
+        let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let proto_ver = rules.max_known_version();
+        let manifest = NodeReleaseManifest::unsigned(
+            "2.0.0-phase2",
+            200,
+            proto_ver,
+            1,
+            None,
+            60,
+            "keyholder-free phase 2 compute-attested release",
+            vec![art],
+        )
+        .expect("unsigned Phase-2 manifest");
+        assert!(!manifest.has_keyholder_signatures());
+        let build_hash = manifest.reproducible_build_hash();
+
+        // Build a dispersed 10-epoch CompactSealedComputeWindow where 10 distinct miners each
+        // contribute 10% of PoNC work (max single author 10% <= 15%, top 6 = 60% wait: need
+        // >= 7 authors for 50%, so use 20 distinct miners at 5% each -> top 6 = 30% < 50%!).
+        let handover_rules = ReleaseHandoverRules {
+            window_epochs: 10,
+            grace_epochs: 5,
+        };
+        let mut compact = CompactSealedComputeWindow::new(handover_rules.window_epochs);
+        let authors: Vec<(Address, u128)> =
+            (0u8..20).map(|i| (Address([0xa0 + i; 32]), 50)).collect();
+        for ep in 101..=110 {
+            let mut tally = EpochReleaseWorkTally::new(ep, 1_000, vec![(build_hash, 900)]);
+            tally.author_works = authors.clone();
+            tally.largest_author_work = 50;
+            tally.top_six_authors_work = 300;
+            assert!(compact.observe_epoch(tally));
+        }
+        assert!(compact.covers_full_window());
+        assert!(compact.is_backed(&build_hash));
+
+        // Arbitrary unrelated keyholder authority (keys are retired in Phase 2!).
+        let retired_authority = ReleaseAuthority::single_signer(&[0xfe; 32]);
+        let empty_legacy_window = SealedComputeWindow::new(10);
+        let empty_signals = ReleaseSignalTally::default();
+        let install_ctx = ReleaseInstallContext {
+            network: NetworkProfile::LocalDevnet,
+            current_epoch: EpochId(115),
+            authority: &retired_authority,
+            phase: ReleaseAuthorityPhase::Network {
+                keys_retired_at_epoch: 100,
+            },
+            handover_rules,
+            compute_window: &empty_legacy_window,
+            signals: &empty_signals,
+            backed_since_epoch: Some(EpochId(110)), // 115 - 110 = 5 >= grace_epochs (5)
+            current_rules: &rules,
+            candidate_rules: None,
+            candidate_rule_entries: None,
+            last_authority_activity_epoch: None,
+            compact_compute_window: Some(&compact),
+        };
+
+        let mut assembler = SwarmChunkAssembler::from_installable_node_manifest(
+            &manifest,
+            &install_ctx,
+            PlatformTarget::LinuxX86_64,
+        )
+        .expect("Phase-2 installable assembler");
+        let tree = BinaryChunkTree::build(&binary).unwrap();
+        for idx in 0..tree.total_chunks() {
+            let start = idx as usize * NODE_RELEASE_CHUNK_BYTES;
+            let end = (start + NODE_RELEASE_CHUNK_BYTES).min(binary.len());
+            let proof = tree.prove(idx).unwrap();
+            assembler
+                .ingest_chunk(idx, binary[start..end].to_vec(), &proof)
+                .unwrap();
+        }
+
+        let rollout_gate = NoticePeriodAndRolloutGate::for_manifest(
+            1_900_000_000,
+            DEFAULT_RELEASE_NOTICE_SECS,
+            &manifest,
+        );
+        let node_address = Address([0x77; 32]);
+        let sched = rollout_gate
+            .schedule_for_node(&node_address, &build_hash)
+            .unwrap();
+        let self_check = format_self_check_ok(&manifest.version, manifest.build_number);
+        let challenge = Hash32([0x9c; 32]);
+        let constitution_lines = vec![
+            CONSTITUTION_REPORT_MAGIC.to_owned(),
+            alloc::format!(
+                "{CONSTITUTION_CHALLENGE_PREFIX}{}",
+                xcr_primitives::hex_encode(challenge.as_bytes())
+            ),
+            "emission 0 1000".to_owned(),
+            "rules mainnet entries=1".to_owned(),
+            "rule mainnet 0 version=1".to_owned(),
+            CONSTITUTION_POOL_GUARD_CREATES_ONE_BIT.to_owned(),
+            CONSTITUTION_POOL_GUARD_KEEPS_WITHIN_POOL.to_owned(),
+            CONSTITUTION_REPORT_END.to_owned(),
+        ];
+        let required =
+            required_shadow_seals(manifest.required_by_epoch, install_ctx.current_epoch.0);
+        let mut expected_checkpoints = Vec::new();
+        let mut observed_shadow_lines = vec![format_shadow_alive(1)];
+        for i in 0..required {
+            let cp = ShadowCheckpointLine {
+                epoch: 116 + i,
+                state_root: Hash32([(i & 0xff) as u8; 32]),
+                circulating_bits: 2_000_000 + u128::from(i),
+                burned_bits: 200,
+                pool_bits: 100_000,
+                pockets_bits: 1_800_000,
+                stealth_bits: 100_000,
+                archived_bits: 0,
+            };
+            observed_shadow_lines.push(format_shadow_checkpoint(&cp));
+            expected_checkpoints.push(cp);
+        }
+        let conduct = TrialConductGate::default();
+        let evidence = ShadowReplayEvidence {
+            constitution_challenge: challenge,
+            own_constitution_report_lines: &constitution_lines,
+            constitution_report_lines: &constitution_lines,
+            expected_checkpoints: &expected_checkpoints,
+            observed_shadow_lines: &observed_shadow_lines,
+            trial_conduct: &conduct,
+        };
+
+        let token = authorize_binary_swap(
+            &manifest,
+            &install_ctx,
+            &rollout_gate,
+            &node_address,
+            sched.unlock_unix,
+            PlatformTarget::LinuxX86_64,
+            &assembler,
+            &self_check,
+            &evidence,
+        )
+        .expect("Phase-2 keyholder-free authorize_binary_swap succeeds");
+        assert_eq!(token.build_number(), 200);
+        assert_eq!(token.reproducible_build_hash(), build_hash);
+        assert_eq!(token.verified_bytes(), binary.as_slice());
+
+        // Grace period not yet elapsed MUST still fail closed in Phase 2!
+        let mut premature_ctx = install_ctx;
+        premature_ctx.backed_since_epoch = Some(EpochId(112)); // 115 - 112 = 3 < 5
+        assert!(
+            authorize_binary_swap(
+                &manifest,
+                &premature_ctx,
+                &rollout_gate,
+                &node_address,
+                sched.unlock_unix,
+                PlatformTarget::LinuxX86_64,
+                &assembler,
+                &self_check,
+                &evidence,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn da_p3_tg7_swarm_chunk_assembler_one_byte_tail_and_max_binary_boundary() {
+        let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let proto_ver = rules.max_known_version();
+        let window = SealedComputeWindow::new(10);
+        let signals = ReleaseSignalTally::default();
+
+        // 1. 1-byte tail chunk (`NODE_RELEASE_CHUNK_BYTES + 1` = 32,769 B) AND 1-byte total binary.
+        for binary_len in [1usize, NODE_RELEASE_CHUNK_BYTES + 1] {
+            let binary: Vec<u8> = (0..binary_len)
+                .map(|i| ((i * 17 + 5) & 0xff) as u8)
+                .collect();
+            let art = NodeBinaryArtifact::from_binary(PlatformTarget::LinuxX86_64, &binary, None)
+                .unwrap();
+            let (manifest, auth) = NodeReleaseManifest::sign(
+                &[0x45; 32],
+                "1.5.0",
+                55,
+                proto_ver,
+                1,
+                None,
+                60,
+                "1-byte tail boundary",
+                vec![art],
+            )
+            .unwrap();
+            let ctx = ReleaseInstallContext {
+                network: NetworkProfile::LocalDevnet,
+                current_epoch: EpochId(10),
+                authority: &auth,
+                phase: ReleaseAuthorityPhase::Keyholders,
+                handover_rules: ReleaseHandoverRules::PHASE2,
+                compute_window: &window,
+                signals: &signals,
+                backed_since_epoch: None,
+                current_rules: &rules,
+                candidate_rules: None,
+                candidate_rule_entries: None,
+                last_authority_activity_epoch: None,
+                compact_compute_window: None,
+            };
+            let mut asm = SwarmChunkAssembler::from_installable_node_manifest(
+                &manifest,
+                &ctx,
+                PlatformTarget::LinuxX86_64,
+            )
+            .expect("from_installable_node_manifest");
+            let tree = BinaryChunkTree::build(&binary).unwrap();
+            let last_idx = tree.total_chunks() - 1;
+            // Wrong tail length (2 bytes instead of 1) MUST be rejected.
+            assert_eq!(
+                asm.ingest_chunk(last_idx, vec![0u8; 2], &tree.prove(last_idx).unwrap()),
+                Err(ChunkAssemblyError::InvalidChunkLength {
+                    index: last_idx,
+                    expected: 1,
+                    got: 2,
+                })
+            );
+            for idx in 0..tree.total_chunks() {
+                let start = idx as usize * NODE_RELEASE_CHUNK_BYTES;
+                let end = (start + NODE_RELEASE_CHUNK_BYTES).min(binary.len());
+                let proof = tree.prove(idx).unwrap();
+                asm.ingest_chunk(idx, binary[start..end].to_vec(), &proof)
+                    .unwrap();
+            }
+            assert_eq!(asm.assemble_verified().unwrap(), binary);
+        }
+
+        // 2. `MAX_NODE_RELEASE_BINARY_BYTES` boundary: exact max initializes with expected chunk
+        //    count; `MAX_NODE_RELEASE_BINARY_BYTES + 1` and `0` are refused by both
+        //    `NodeReleaseManifest::sign` and `SwarmChunkAssembler`.
+        let try_sign_with_len = |byte_len: u64| {
+            let art = NodeBinaryArtifact {
+                target: PlatformTarget::LinuxX86_64,
+                byte_len,
+                sha256: [0x11; 32],
+                chunk_merkle_root: Hash32([0x22; 32]),
+                https_url: None,
+            };
+            NodeReleaseManifest::sign(
+                &[0x46; 32],
+                "1.5.1",
+                56,
+                proto_ver,
+                1,
+                None,
+                60,
+                "max binary boundary",
+                vec![art],
+            )
+        };
+
+        let (max_manifest, max_auth) =
+            try_sign_with_len(MAX_NODE_RELEASE_BINARY_BYTES as u64).unwrap();
+        let max_ctx = ReleaseInstallContext {
+            network: NetworkProfile::LocalDevnet,
+            current_epoch: EpochId(10),
+            authority: &max_auth,
+            phase: ReleaseAuthorityPhase::Keyholders,
+            handover_rules: ReleaseHandoverRules::PHASE2,
+            compute_window: &window,
+            signals: &signals,
+            backed_since_epoch: None,
+            current_rules: &rules,
+            candidate_rules: None,
+            candidate_rule_entries: None,
+            last_authority_activity_epoch: None,
+            compact_compute_window: None,
+        };
+        let max_asm = SwarmChunkAssembler::from_installable_node_manifest(
+            &max_manifest,
+            &max_ctx,
+            PlatformTarget::LinuxX86_64,
+        )
+        .expect("exact MAX_NODE_RELEASE_BINARY_BYTES initializes cleanly");
+        assert_eq!(
+            max_asm.total_chunks(),
+            (MAX_NODE_RELEASE_BINARY_BYTES / NODE_RELEASE_CHUNK_BYTES) as u32
+        );
+
+        // Over-max (`MAX_NODE_RELEASE_BINARY_BYTES + 1`) and zero-length artifacts are refused at
+        // manifest creation, at `from_installable_node_manifest`, and at `from_archive_manifest`.
+        assert!(try_sign_with_len(MAX_NODE_RELEASE_BINARY_BYTES as u64 + 1).is_none());
+        assert!(try_sign_with_len(0).is_none());
+        for bad_len in [MAX_NODE_RELEASE_BINARY_BYTES as u64 + 1, 0] {
+            let mut tampered = max_manifest.clone();
+            tampered
+                .artifacts
+                .get_mut(&PlatformTarget::LinuxX86_64)
+                .unwrap()
+                .byte_len = bad_len;
+            assert!(
+                SwarmChunkAssembler::from_installable_node_manifest(
+                    &tampered,
+                    &max_ctx,
+                    PlatformTarget::LinuxX86_64,
+                )
+                .is_err()
+            );
+        }
+
+        let mut arch = ArchiveManifest::new(
+            "v1.5.1",
+            "mainnet",
+            vec![ReleaseArchive {
+                target: "linux-x86_64".to_owned(),
+                file_name: "credits-v1.5.1-linux-x86_64.tar.gz".to_owned(),
+                sha256: [0x11; 32],
+            }],
+        )
+        .unwrap();
+        let arch_auth = arch.sign_single(&[0x46; 32]);
+        assert_eq!(
+            SwarmChunkAssembler::from_archive_manifest(
+                &arch,
+                &arch_auth,
+                "linux-x86_64",
+                MAX_NODE_RELEASE_BINARY_BYTES as u64 + 1,
+                Vec::new(),
+            )
+            .unwrap_err(),
+            ChunkAssemblyError::InvalidBinaryLength
+        );
+        assert_eq!(
+            SwarmChunkAssembler::from_archive_manifest(
+                &arch,
+                &arch_auth,
+                "linux-x86_64",
+                0,
+                Vec::new(),
+            )
+            .unwrap_err(),
+            ChunkAssemblyError::InvalidBinaryLength
+        );
+    }
+
+    #[test]
+    fn da_p3_tg7_trial_conduct_isp_disconnect_interleaving_and_u64_max_latency() {
+        let mut gate = TrialConductGate::default();
+
+        // Interleave ISP disconnects (`connected_peers == 0`) before, between, and after connected
+        // watchdog misses: disconnected ticks NEVER advance misses or trigger rollback.
+        for _ in 0..10 {
+            assert_eq!(gate.record_watchdog_miss(0), TrialVerdict::Healthy);
+        }
+        assert_eq!(gate.watchdog_misses(), 0);
+
+        assert_eq!(
+            gate.record_watchdog_miss(3),
+            TrialVerdict::CooldownRetry {
+                retry_after_secs: DEFAULT_SILENCE_COOLDOWN_SECS,
+                misses: 1,
+            }
+        );
+        for _ in 0..25 {
+            assert_eq!(
+                gate.record_watchdog_miss(0),
+                TrialVerdict::CooldownRetry {
+                    retry_after_secs: DEFAULT_SILENCE_COOLDOWN_SECS,
+                    misses: 1,
+                }
+            );
+        }
+        assert_eq!(gate.watchdog_misses(), 1);
+
+        assert_eq!(
+            gate.record_watchdog_miss(2),
+            TrialVerdict::CooldownRetry {
+                retry_after_secs: DEFAULT_SILENCE_COOLDOWN_SECS,
+                misses: 2,
+            }
+        );
+        for _ in 0..25 {
+            assert_eq!(
+                gate.record_watchdog_miss(0),
+                TrialVerdict::CooldownRetry {
+                    retry_after_secs: DEFAULT_SILENCE_COOLDOWN_SECS,
+                    misses: 2,
+                }
+            );
+        }
+        assert_eq!(
+            gate.record_watchdog_miss(1),
+            TrialVerdict::Rollback(TrialRollbackReason::WatchdogTimeout { misses: 3 })
+        );
+
+        // `u64::MAX` overflow-free latency checks for BOTH seal and confirmation latencies.
+        let mut seal_max_ok = TrialConductGate::default();
+        assert_eq!(
+            seal_max_ok.evaluate_latency_degradation(Some(u64::MAX), Some(u64::MAX), None, None),
+            TrialVerdict::Healthy
+        );
+        assert_eq!(
+            seal_max_ok.evaluate_latency_degradation(
+                Some(u64::MAX - 10),
+                Some(u64::MAX),
+                Some(u64::MAX - 10),
+                Some(u64::MAX),
+            ),
+            TrialVerdict::Healthy
+        );
+
+        let mut seal_max_breach = TrialConductGate::default();
+        assert_eq!(
+            seal_max_breach.evaluate_latency_degradation(Some(1), Some(u64::MAX), None, None),
+            TrialVerdict::Rollback(TrialRollbackReason::SealSlowdown {
+                baseline_ms: 1,
+                observed_ms: u64::MAX,
+            })
+        );
+
+        let mut confirm_max_breach = TrialConductGate::default();
+        assert_eq!(
+            confirm_max_breach.evaluate_latency_degradation(None, None, Some(1), Some(u64::MAX)),
+            TrialVerdict::Rollback(TrialRollbackReason::ConfirmSlowdown {
+                baseline_ms: 1,
+                observed_ms: u64::MAX,
+            })
+        );
+    }
+
+    #[test]
+    fn da_p3_tg7_rollout_schedule_parity_at_1b_nodes() {
+        let binary_a = vec![0x1a; NODE_RELEASE_CHUNK_BYTES + 64];
+        let art_a =
+            NodeBinaryArtifact::from_binary(PlatformTarget::LinuxX86_64, &binary_a, None).unwrap();
+        let (manifest_a, _) = NodeReleaseManifest::sign(
+            &[0x81; 32],
+            "3.0.0",
+            300,
+            1,
+            1,
+            None,
+            1_600,
+            "parity release A",
+            vec![art_a],
+        )
+        .unwrap();
+        let build_hash_a = manifest_a.reproducible_build_hash();
+
+        // Use equal window units (`1_600`) to assert exact wave AND delay parity at `N = 1B` and `N = 0`.
+        let gate = NoticePeriodAndRolloutGate::new(
+            1_800_000_000,
+            DEFAULT_RELEASE_NOTICE_SECS,
+            manifest_a.rollout_window_epochs,
+            None,
+        );
+        let mut saw_early_1b = false;
+        let mut saw_main_1b = false;
+        for scale in [0u64, 1_000_000_000u64] {
+            for i in 0u32..5_000 {
+                let mut raw = [0u8; 32];
+                raw[..4].copy_from_slice(&i.to_le_bytes());
+                let addr = Address(raw);
+                let (m_wave, m_unlock) =
+                    manifest_a.rollout_schedule_for_node_at_scale(&addr, 1_000, scale);
+                let g_sched = gate
+                    .schedule_for_node_at_scale(&addr, &build_hash_a, scale)
+                    .unwrap();
+                assert_eq!(
+                    m_wave, g_sched.wave,
+                    "wave mismatch at scale={scale}, node={i}"
+                );
+                assert_eq!(
+                    m_unlock - 1_000,
+                    g_sched.unlock_unix - g_sched.notice_ready_unix,
+                    "delay mismatch at scale={scale}, node={i}"
+                );
+                if scale == 1_000_000_000 {
+                    if m_wave == CanaryWave::EarlyNinePercent {
+                        saw_early_1b = true;
+                    } else if m_wave == CanaryWave::MainRollingWave {
+                        saw_main_1b = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_early_1b && saw_main_1b);
+
+        // `DA-P3-9`: Two manifests with the SAME `build_number` (300) but DIFFERENT binary hash
+        // MUST produce different per-node rollout schedules (proving `reproducible_build_hash()`
+        // is hashed rather than `build_number`).
+        let binary_b = vec![0x2b; NODE_RELEASE_CHUNK_BYTES + 64];
+        let art_b =
+            NodeBinaryArtifact::from_binary(PlatformTarget::LinuxX86_64, &binary_b, None).unwrap();
+        let (manifest_b, _) = NodeReleaseManifest::sign(
+            &[0x81; 32],
+            "3.0.0",
+            300,
+            1,
+            1,
+            None,
+            1_600,
+            "parity release B",
+            vec![art_b],
+        )
+        .unwrap();
+        assert_ne!(build_hash_a, manifest_b.reproducible_build_hash());
+        let diffs = (0u32..64)
+            .filter(|&i| {
+                let mut raw = [0u8; 32];
+                raw[..4].copy_from_slice(&i.to_le_bytes());
+                let addr = Address(raw);
+                manifest_a.rollout_schedule_for_node_at_scale(&addr, 1_000, 1_000_000_000)
+                    != manifest_b.rollout_schedule_for_node_at_scale(&addr, 1_000, 1_000_000_000)
+            })
+            .count();
+        assert!(
+            diffs > 32,
+            "same build_number with distinct build_hash must re-salt rollout slots"
+        );
+    }
 }

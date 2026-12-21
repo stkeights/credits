@@ -92,7 +92,7 @@ pub mod wal_samples;
 pub use account_spending::{DailyLimitExceeded, FreeTransferOffSealDay, SealClock};
 pub use archival::{
     ArchiveInclusionProof, ArchiveMode, ArchiveRecord, ArchivedAccountLeaf, ArchivedAccountStub,
-    ArchivedBatch, ArchivedBatchRoot, DEFAULT_DORMANT_THRESHOLD_EPOCHS,
+    ArchivedBatch, ArchivedBatchRoot, DAILY_ARCHIVAL_INTERVAL, DEFAULT_DORMANT_THRESHOLD_EPOCHS,
     DUST_ACCOUNT_ARCHIVAL_EPOCHS, DUST_ACCOUNT_THRESHOLD_BITS, DormantArchiveTree,
     EpochNullifierArchive, MAX_ARCHIVAL_REVIVAL_SIG_BYTES, MAX_ARCHIVE_BATCH,
     MAX_ARCHIVE_PROOF_DEPTH, MAX_DAILY_ARCHIVAL_SWEEP, MAX_EPOCH_ARCHIVAL_SWEEP,
@@ -122,6 +122,7 @@ pub use inheritance::{
     TAG_UPSERT_LEGACY_STATE, estate_escrow_leaf_hash, finalized_legacy_id, legacy_leaf_hash,
 };
 pub use key_records::TAG_SET_KEY_RECORD;
+pub use ledger_apply::MAX_FREE_TRANSFERS_PRUNE_PER_SEAL;
 pub use ledger_apply::{
     CLEAN_LEAF_DOMAIN, HOLDER_SIGNAL_GAP_LEAF_DOMAIN, HOLDER_SIGNAL_GAP_SENTINEL_STEP,
     HOLDER_SIGNAL_GAP_TREE_DEPTH, MAX_HOT_POOL_NOTE_CIPHERTEXTS, MAX_PQ_POOL_ERA,

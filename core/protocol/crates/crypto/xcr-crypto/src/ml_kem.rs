@@ -1039,4 +1039,82 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn ml_kem_1024_deterministic_negative_and_edge_cases() {
+        let (ek, dk) = ML_KEM_1024.keygen_internal(&[0x41; 32], &[0x42; 32]);
+        let (ss, ct) = ML_KEM_1024.encapsulate_internal(&ek, &[0x43; 32]).unwrap();
+        assert_eq!(ML_KEM_1024.decapsulate(&dk, &ct).unwrap(), ss);
+
+        // 1. Non-canonical coefficient (>= q = 3329) at start and end of `ek` rejected:
+        for coeff_offset in [0usize, 384 * ML_KEM_1024.k - 3] {
+            let mut non_canon_ek = ek.clone();
+            non_canon_ek[coeff_offset] = 0xff;
+            non_canon_ek[coeff_offset + 1] |= 0x0f;
+            assert!(!ML_KEM_1024.check_encapsulation_key(&non_canon_ek));
+            assert_eq!(
+                ML_KEM_1024.encapsulate_internal(&non_canon_ek, &[0x44; 32]),
+                Err(MlKemError::InvalidEncapsulationKey)
+            );
+        }
+
+        // 2. Corrupted `H(ek)` inside `dk` rejected by both `decapsulate` & `prepare`:
+        let k = ML_KEM_1024.k;
+        let ek_start = 384 * k;
+        let ek_end = 768 * k + 32;
+        let mut bad_h_dk_bytes = dk.as_bytes().to_vec();
+        bad_h_dk_bytes[ek_end] ^= 0x01;
+        assert!(!ML_KEM_1024.check_decapsulation_key(&bad_h_dk_bytes));
+        let bad_h_dk = MlKemDecapsulationKey::from_bytes(&bad_h_dk_bytes);
+        assert_eq!(
+            ML_KEM_1024.decapsulate(&bad_h_dk, &ct),
+            Err(MlKemError::InvalidDecapsulationKey)
+        );
+        assert!(matches!(
+            ML_KEM_1024.prepare_decapsulation_key(&bad_h_dk),
+            Err(MlKemError::InvalidDecapsulationKey)
+        ));
+
+        // 3. Non-canonical embedded `ek` inside `dk` WITH recomputed `H(ek)` STILL rejected:
+        let mut non_canon_dk_bytes = dk.as_bytes().to_vec();
+        non_canon_dk_bytes[ek_start] = 0xff;
+        non_canon_dk_bytes[ek_start + 1] |= 0x0f;
+        let recomputed_h = h(&non_canon_dk_bytes[ek_start..ek_end]);
+        non_canon_dk_bytes[ek_end..ek_end + 32].copy_from_slice(&recomputed_h);
+        let non_canon_dk = MlKemDecapsulationKey::from_bytes(&non_canon_dk_bytes);
+        assert_eq!(
+            ML_KEM_1024.decapsulate(&non_canon_dk, &ct),
+            Err(MlKemError::InvalidEncapsulationKey)
+        );
+        assert!(matches!(
+            ML_KEM_1024.prepare_decapsulation_key(&non_canon_dk),
+            Err(MlKemError::InvalidEncapsulationKey)
+        ));
+
+        // 4. Wrong lengths for `ek`, `dk`, `ct` rejected cleanly; cross-parameter misuse rejected:
+        let short_dk = MlKemDecapsulationKey::from_bytes(&dk.as_bytes()[..dk.as_bytes().len() - 1]);
+        assert_eq!(
+            ML_KEM_1024.decapsulate(&short_dk, &ct),
+            Err(MlKemError::InvalidLength)
+        );
+        assert_eq!(
+            ML_KEM_768.decapsulate(&dk, &ct),
+            Err(MlKemError::InvalidLength)
+        );
+        assert_eq!(
+            ML_KEM_768.encapsulate_internal(&ek, &[0x45; 32]),
+            Err(MlKemError::InvalidLength)
+        );
+
+        // 5. Implicit rejection matches `J(z || c)` deterministically across fresh & prepared dk:
+        let prepared = ML_KEM_1024.prepare_decapsulation_key(&dk).unwrap();
+        for pos in [0usize, ct.len() / 2, ct.len() - 1] {
+            let mut tampered = ct.clone();
+            tampered[pos] ^= 0x80;
+            let k_fresh = ML_KEM_1024.decapsulate(&dk, &tampered).unwrap();
+            let k_prep = prepared.decapsulate(&tampered).unwrap();
+            assert_ne!(k_fresh, ss);
+            assert_eq!(k_fresh, k_prep);
+        }
+    }
 }

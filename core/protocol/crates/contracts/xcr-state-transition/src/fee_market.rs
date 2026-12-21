@@ -509,10 +509,37 @@ pub fn execute_with_fee_market(
             fee_burned: Amount::ZERO,
         });
     } else if quote.bond_delta_bits < 0 && !quote.deleted_objects.is_empty() {
+        // `DA-P4-MED-01`: Only refund a state bond when the underlying object was actually closed:
+        // partial `ClosePayChannel` (`close_channel == false`) and multi-batch
+        // `FinalizeGroupPledge` (`status == 0`) leave the object live on-chain.
+        let inner_req = unwrap_request(req);
         let mut exact_refund = 0u128;
         let mut released_entries: Vec<(Hash32, Address)> = Vec::new();
         for &(obj_id, locked) in &quote.deleted_objects {
             if locked == 0 || already_released.contains(&obj_id) {
+                continue;
+            }
+            let actually_closed = match inner_req {
+                NodeRpcRequest::ClosePayChannel { .. }
+                | NodeRpcRequest::ClosePayChannelSubBit { .. } => {
+                    change.records.iter().any(|rec| {
+                        matches!(
+                            rec,
+                            WalRecord::UpsertPayChan { channel, .. }
+                                if channel.channel_id == obj_id && channel.closed
+                        )
+                    })
+                }
+                NodeRpcRequest::FinalizeGroupPledge { .. } => change.records.iter().any(|rec| {
+                    matches!(
+                        rec,
+                        WalRecord::UpsertGroupPledge { group_pledge, .. }
+                            if group_pledge.group_pledge_id == obj_id && group_pledge.status != 0
+                    )
+                }),
+                _ => true,
+            };
+            if !actually_closed {
                 continue;
             }
             let Some(bond_owner) = state.state_bond_lock_owner(&obj_id) else {

@@ -687,12 +687,36 @@ impl Codec<SyncItem> for FramedItem {
     }
 }
 
+/// Encrypted session AEAD overhead added by `xcr_crypto::SessionCipher::seal`
+/// (`8`-byte nonce + `16`-byte Poly1305 tag = `24` bytes).
+const SESSION_CIPHER_OVERHEAD_BYTES: usize = 24;
+
+/// Maximum framed item payload bytes for a single-item [`P2pMessage::SyncChunkResponse`] so the
+/// complete encrypted message fits strictly inside [`crate::MAX_FRAGMENTED_PACKET_BYTES`]
+/// (`WireFrame` payload cap) after subtracting [`SYNC_PAGE_HEADER_BYTES`] (`29`) and
+/// [`SESSION_CIPHER_OVERHEAD_BYTES`] (`24`).
+pub(crate) const MAX_SYNC_PAGE_SINGLE_ITEM_BYTES: usize =
+    crate::MAX_FRAGMENTED_PACKET_BYTES - SYNC_PAGE_HEADER_BYTES - SESSION_CIPHER_OVERHEAD_BYTES;
+
+/// Worst-case non-items framing overhead of [`P2pMessage::SyncRangeResponse`]:
+/// `tag(1) + root(32) + items_count(4) + boundary_proof_len(4) + MAX_SYNC_BOUNDARY_PROOF_BYTES + has_more(1)`.
+const SYNC_RANGE_FRAMING_OVERHEAD_BYTES: usize = 1 + 32 + 4 + 4 + MAX_SYNC_BOUNDARY_PROOF_BYTES + 1;
+
+/// Maximum framed item payload bytes for a single-item [`P2pMessage::SyncRangeResponse`] so the
+/// complete encrypted message (even with a max-size `boundary_proof`) fits strictly inside
+/// [`crate::MAX_FRAGMENTED_PACKET_BYTES`] after subtracting [`SYNC_RANGE_FRAMING_OVERHEAD_BYTES`]
+/// and [`SESSION_CIPHER_OVERHEAD_BYTES`].
+pub(crate) const MAX_SYNC_RANGE_SINGLE_ITEM_BYTES: usize = crate::MAX_FRAGMENTED_PACKET_BYTES
+    - SYNC_RANGE_FRAMING_OVERHEAD_BYTES
+    - SESSION_CIPHER_OVERHEAD_BYTES;
+
 fn take_bounded_framed_items(
     bytes: &[u8],
     pos: &mut usize,
     max_items: usize,
     max_bytes: usize,
     header_bytes: usize,
+    max_single_item_bytes: usize,
     allow_single_oversize: bool,
 ) -> Option<Vec<SyncItem>> {
     let count = U32.take(bytes, pos)? as usize;
@@ -704,7 +728,7 @@ fn take_bounded_framed_items(
     for _ in 0..count {
         items.push(FramedItem.take(bytes, pos)?);
         let used = *pos - start;
-        if used > crate::MAX_FRAGMENTED_PACKET_BYTES {
+        if used > max_single_item_bytes {
             return None;
         }
         let budget_exceeded = header_bytes.saturating_add(used) > max_bytes;
@@ -744,7 +768,8 @@ fn sample_bounded_framed_items(
 }
 
 /// Items inside a [`P2pMessage::SyncChunkResponse`], enforcing [`MAX_SYNC_PAGE_ITEMS`] and
-/// [`MAX_SYNC_PAGE_BYTES`] (with single oversized items permitted on a page of their own).
+/// [`MAX_SYNC_PAGE_BYTES`] (with single oversized items permitted on a page of their own up to
+/// [`MAX_SYNC_PAGE_SINGLE_ITEM_BYTES`], reserving framing + AEAD overhead).
 pub(super) struct SyncPageItems;
 impl Codec<Vec<SyncItem>> for SyncPageItems {
     fn put(&self, value: &Vec<SyncItem>, out: &mut Vec<u8>) {
@@ -769,11 +794,11 @@ impl Codec<Vec<SyncItem>> for SyncPageItems {
                 return Err(err);
             }
             let used = out.len() - body_start;
-            if used > crate::MAX_FRAGMENTED_PACKET_BYTES {
+            if used > MAX_SYNC_PAGE_SINGLE_ITEM_BYTES {
                 out.truncate(start);
                 return Err(WireError::LengthOverflow {
                     len: used,
-                    max: crate::MAX_FRAGMENTED_PACKET_BYTES,
+                    max: MAX_SYNC_PAGE_SINGLE_ITEM_BYTES,
                 });
             }
             let budget_exceeded = SYNC_PAGE_HEADER_BYTES.saturating_add(used) > MAX_SYNC_PAGE_BYTES;
@@ -794,6 +819,7 @@ impl Codec<Vec<SyncItem>> for SyncPageItems {
             MAX_SYNC_PAGE_ITEMS,
             MAX_SYNC_PAGE_BYTES,
             SYNC_PAGE_HEADER_BYTES,
+            MAX_SYNC_PAGE_SINGLE_ITEM_BYTES,
             true,
         )
     }
@@ -812,8 +838,9 @@ impl Codec<Vec<SyncItem>> for SyncPageItems {
 
 /// Items inside a [`P2pMessage::SyncRangeResponse`], enforcing [`MAX_SYNC_RANGE_ITEMS`] and
 /// [`MAX_SYNC_RANGE_BYTES`] while permitting a single oversized item (such as a 64-validator
-/// `SLH-DSA-256s` `SealLink` certificate `~1.23–1.93 MiB`) up to [`crate::MAX_FRAGMENTED_PACKET_BYTES`]
-/// (`4 MiB`) on a response of its own (`A2-HIGH-04`).
+/// `SLH-DSA-256s` `SealLink` certificate `~1.23–1.93 MiB`) up to
+/// [`MAX_SYNC_RANGE_SINGLE_ITEM_BYTES`] (reserving `SyncRangeResponse` framing, max boundary
+/// proof, and AEAD overhead inside [`crate::MAX_FRAGMENTED_PACKET_BYTES`], `A2-HIGH-04`).
 pub(super) struct SyncRangeItems;
 impl Codec<Vec<SyncItem>> for SyncRangeItems {
     fn put(&self, value: &Vec<SyncItem>, out: &mut Vec<u8>) {
@@ -838,11 +865,11 @@ impl Codec<Vec<SyncItem>> for SyncRangeItems {
                 return Err(err);
             }
             let used = out.len() - body_start;
-            if used > crate::MAX_FRAGMENTED_PACKET_BYTES {
+            if used > MAX_SYNC_RANGE_SINGLE_ITEM_BYTES {
                 out.truncate(start);
                 return Err(WireError::LengthOverflow {
                     len: used,
-                    max: crate::MAX_FRAGMENTED_PACKET_BYTES,
+                    max: MAX_SYNC_RANGE_SINGLE_ITEM_BYTES,
                 });
             }
             if used > MAX_SYNC_RANGE_BYTES && value.len() != 1 {
@@ -862,6 +889,7 @@ impl Codec<Vec<SyncItem>> for SyncRangeItems {
             MAX_SYNC_RANGE_ITEMS,
             MAX_SYNC_RANGE_BYTES,
             0,
+            MAX_SYNC_RANGE_SINGLE_ITEM_BYTES,
             true,
         )
     }

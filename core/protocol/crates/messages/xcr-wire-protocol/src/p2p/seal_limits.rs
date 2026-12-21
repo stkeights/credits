@@ -531,9 +531,13 @@ impl SealHeader {
         Self::ENCODED_LEN + self.extensions.len()
     }
 
-    /// Fallible wire encoder returning [`WireError`] when `extensions` exceeds
-    /// [`MAX_SEAL_HEADER_EXTENSIONS_BYTES`]. Leaves `out` unchanged on error.
+    /// Fallible wire encoder returning [`WireError`] when `version != SEAL_HEADER_VERSION_V2`
+    /// or `extensions` exceeds [`MAX_SEAL_HEADER_EXTENSIONS_BYTES`]. Leaves `out` unchanged on
+    /// error.
     pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if self.version != SEAL_HEADER_VERSION_V2 {
+            return Err(WireError::InvalidDiscriminant((self.version & 0xff) as u8));
+        }
         let max = MAX_SEAL_HEADER_EXTENSIONS_BYTES.min(u32::MAX as usize);
         if self.extensions.len() > max {
             return Err(WireError::LengthOverflow {
@@ -792,5 +796,26 @@ mod tail_extension_tests {
         let word = u32::from_le_bytes(unknown_flag[..4].try_into().unwrap()) | (1 << 28);
         unknown_flag[..4].copy_from_slice(&word.to_le_bytes());
         assert_eq!(SealReserves::decode_from(&unknown_flag, &mut 0), None);
+    }
+
+    #[test]
+    fn seal_header_try_encode_rejects_non_v2_version_and_leaves_out_unchanged() {
+        let valid = SealHeader::default();
+        let mut ok_buf = Vec::new();
+        valid.try_encode_into(&mut ok_buf).expect("V2 encodes");
+        let mut pos = 0;
+        assert_eq!(
+            SealHeader::decode_from(&ok_buf, &mut pos),
+            Some(valid.clone())
+        );
+        assert_eq!(pos, ok_buf.len());
+
+        for bad_ver in [0u16, 1, 3, u16::MAX] {
+            let mut hdr = valid.clone();
+            hdr.version = bad_ver;
+            let mut out = vec![0xca, 0xfe];
+            assert!(hdr.try_encode_into(&mut out).is_err());
+            assert_eq!(out, vec![0xca, 0xfe]);
+        }
     }
 }

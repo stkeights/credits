@@ -90,12 +90,14 @@ pub use frame::{
 };
 pub use p2p::{
     CONVERGENCE_WITNESSES_FILE, CONVERGENCE_WITNESSES_MAGIC,
-    DEFAULT_CONVERGENCE_WITNESS_WINDOW_EPOCHS, MAX_CONVERGENCE_WITNESSES_FILE_BYTES,
-    MAX_PRESERVED_RELEASE_ANCHORS, MAX_RELEASE_AUTHORITY_ANCHORS_FILE_BYTES,
-    MAX_SNAPSHOT_PAGE_PROOF_DEPTH, RELEASE_AUTHORITY_ANCHORS_FILE, RELEASE_AUTHORITY_ANCHORS_MAGIC,
-    SyncEpochWorkWitness, decode_convergence_witnesses, decode_release_authority_anchors,
-    encode_convergence_witnesses, encode_release_authority_anchors,
-    sync_item_has_release_authority_ext, sync_item_seal_header,
+    DEFAULT_CONVERGENCE_WITNESS_WINDOW_EPOCHS, HANDSHAKE_V4_TAG_INIT,
+    HANDSHAKE_V4_TAG_INITIATOR_AUTH, HANDSHAKE_V4_TAG_RESP, HANDSHAKE_V4_TAG_RESPONDER_AUTH,
+    HandshakePacketV4, MAX_CONVERGENCE_WITNESSES_FILE_BYTES, MAX_PRESERVED_RELEASE_ANCHORS,
+    MAX_RELEASE_AUTHORITY_ANCHORS_FILE_BYTES, MAX_SNAPSHOT_PAGE_PROOF_DEPTH,
+    NegotiatedHandshakePacket, P2pHandshakePacket, RELEASE_AUTHORITY_ANCHORS_FILE,
+    RELEASE_AUTHORITY_ANCHORS_MAGIC, SyncEpochWorkWitness, decode_convergence_witnesses,
+    decode_release_authority_anchors, encode_convergence_witnesses,
+    encode_release_authority_anchors, sync_item_has_release_authority_ext, sync_item_seal_header,
 };
 pub use rpc::{
     MAX_POOL_NOTE_OMR_CLUE_BYTES, POOL_NOTE_OMR_ITEM_MAGIC, PoolNoteOmrItemWire,

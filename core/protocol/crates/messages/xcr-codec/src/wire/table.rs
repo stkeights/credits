@@ -103,7 +103,7 @@ macro_rules! wire_table {
         $tag:literal => $v:ident { $($f:ident : $codec:expr),* $(,)? }, $($rest:tt)*
     ) => {
         $crate::wire_table!(@collect $ty $d
-            [$($n)* [$tag $v ({ $($f),* }) (true) $(($f $codec))*]] [$($c)*] $($rest)*);
+            [$($n)* [$tag $v ({ $($f),* }) () $(($f $codec))*]] [$($c)*] $($rest)*);
     };
     // tag => Variant { field: codec, ... } if condition,
     (@collect $ty:ident $d:tt [$($n:tt)*] [$($c:tt)*]
@@ -117,13 +117,13 @@ macro_rules! wire_table {
         $tag:literal => $v:ident ( $($f:ident : $codec:expr),* $(,)? ), $($rest:tt)*
     ) => {
         $crate::wire_table!(@collect $ty $d
-            [$($n)* [$tag $v (( $($f),* )) (true) $(($f $codec))*]] [$($c)*] $($rest)*);
+            [$($n)* [$tag $v (( $($f),* )) () $(($f $codec))*]] [$($c)*] $($rest)*);
     };
     // tag => Variant,
     (@collect $ty:ident $d:tt [$($n:tt)*] [$($c:tt)*]
         $tag:literal => $v:ident, $($rest:tt)*
     ) => {
-        $crate::wire_table!(@collect $ty $d [$($n)* [$tag $v () (true)]] [$($c)*] $($rest)*);
+        $crate::wire_table!(@collect $ty $d [$($n)* [$tag $v () ()]] [$($c)*] $($rest)*);
     };
     // tags => [Variant, ...] via module { decode_from: decode_from_fn, try_encode: try_enc_fn },
     (@collect $ty:ident $d:tt [$($n:tt)*] [$($c:tt)*]
@@ -229,8 +229,26 @@ macro_rules! wire_table {
         delegate::$dec($tag, $bytes)
     }};
 
+    (@eval_rule ()) => {
+        true
+    };
+    (@eval_rule ($rule:expr)) => {
+        $rule
+    };
+
+    (@check_encode_rule () $(($f:ident))*) => {};
+    (@check_encode_rule ($rule:expr) $(($f:ident))*) => {{
+        #[allow(unused_imports)]
+        use $crate::wire::{IntoRuleBindingCopy as _, IntoRuleBindingRef as _};
+        $(let $f = $crate::wire::CopyOrRef($f).rule_binding();)*
+        let allowed: bool = $rule;
+        if !allowed {
+            return Err($crate::wire::WireError::InvalidStructure);
+        }
+    }};
+
     (@collect $ty:ident ($enc:ident $dec:ident $hint:ident $default_dec_from:tt $default_try_enc:tt)
-        [$([$tag:literal $v:ident ($($shape:tt)?) ($rule:expr) $(($f:ident $codec:expr))*])*]
+        [$([$tag:literal $v:ident ($($shape:tt)?) ($($rule:expr)?) $(($f:ident $codec:expr))*])*]
         [$([($ctags:pat) ($cpath:path) $mode:tt $enc_mode:tt $($cv:ident)+])*]
     ) => {
         /// Encoded length. Exact for table messages; hand-written modules give their own.
@@ -269,6 +287,7 @@ macro_rules! wire_table {
             let start = out.len();
             match message {
                 $($ty::$v $($shape)? => {
+                    $crate::wire_table!(@check_encode_rule ($($rule)?) $(($f))*);
                     out.push($tag);
                     $(if let Err(err) = $crate::wire::Codec::try_put(&$codec, $f, out) {
                         out.truncate(start);
@@ -310,7 +329,7 @@ macro_rules! wire_table {
             match tag {
                 $($tag => {
                     $(let $f = $crate::wire::Codec::take(&$codec, bytes, pos)?;)*
-                    let allowed: bool = $rule;
+                    let allowed: bool = $crate::wire_table!(@eval_rule ($($rule)?));
                     allowed.then_some($ty::$v $($shape)?)
                 })*
                 $($ctags => {
@@ -354,7 +373,7 @@ macro_rules! wire_table {
                 #[allow(clippy::never_loop)]
                 all.push(loop {
                     $(let $f = $crate::wire::Codec::sample(&$codec, &mut s);)*
-                    let allowed: bool = $rule;
+                    let allowed: bool = $crate::wire_table!(@eval_rule ($($rule)?));
                     if allowed {
                         break $ty::$v $($shape)?;
                     }

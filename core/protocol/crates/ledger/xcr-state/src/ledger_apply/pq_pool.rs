@@ -1431,7 +1431,7 @@ impl LedgerState {
     /// (`06 MED-05`).
     pub fn push_pq_pool_era_nullifiers_snapshot(&self, out: &mut Vec<crate::WalRecord>) {
         use alloc::collections::BTreeSet;
-        const CHUNK: usize = 1_024;
+        const CHUNK: usize = 768;
         let mut eras: BTreeSet<u32> = BTreeSet::new();
         for &era in self.pq_pool_era_nullifiers.keys() {
             if !self.retired_era_archives.contains_key(&era) {
@@ -1837,8 +1837,25 @@ impl LedgerState {
         mut frozen: Vec<(Hash32, EpochId, Hash32)>,
         update_acc: bool,
     ) {
-        frozen.sort_unstable();
-        let next = crate::PqPoolFastState { anchors, frozen };
+        // Chunked snapshot continuation (`DA-P5-1`): when `anchors` is empty and `frozen` is
+        // non-empty, preserve existing `anchors` and merge `frozen` additively (sorted, deduped,
+        // capped at `MAX_PQ_POOL_FROZEN_ROWS`). When `anchors` is non-empty (or both are empty),
+        // replace the fast-state atomically.
+        let next = if anchors.is_empty() && !frozen.is_empty() {
+            let mut merged_frozen = self.pq_pool_fast.frozen.clone();
+            merged_frozen.append(&mut frozen);
+            merged_frozen.sort_unstable();
+            merged_frozen.dedup();
+            merged_frozen.truncate(crate::wal_record::MAX_PQ_POOL_FROZEN_ROWS);
+            crate::PqPoolFastState {
+                anchors: self.pq_pool_fast.anchors.clone(),
+                frozen: merged_frozen,
+            }
+        } else {
+            frozen.sort_unstable();
+            frozen.dedup();
+            crate::PqPoolFastState { anchors, frozen }
+        };
         if update_acc && self.pq_pool_fast != next {
             let old_h = (!self.pq_pool_fast.is_empty()).then(|| self.pq_pool_fast.leaf_hash());
             let new_h = (!next.is_empty()).then(|| next.leaf_hash());

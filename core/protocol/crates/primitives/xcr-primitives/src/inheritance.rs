@@ -68,6 +68,7 @@ pub const LEGACY_KEM_CT_ML_KEM_1024_BYTES: usize = 1_568;
 /// Validation errors for a [`LegacySplitPolicy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LegacyPolicyError {
+    UnsupportedVersion,
     EmptyRecipients,
     TooManyRecipients,
     ZeroShareBps,
@@ -86,6 +87,10 @@ pub enum LegacyPolicyError {
 impl fmt::Display for LegacyPolicyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnsupportedVersion => write!(
+                f,
+                "unsupported legacy split policy version (expected {LEGACY_POLICY_VERSION_V1})"
+            ),
             Self::EmptyRecipients => f.write_str("legacy policy requires at least 1 recipient"),
             Self::TooManyRecipients => write!(
                 f,
@@ -177,6 +182,9 @@ impl LegacySplitPolicy {
         min_grace_epochs: u64,
         max_grace_epochs: u64,
     ) -> Result<(), LegacyPolicyError> {
+        if self.version != LEGACY_POLICY_VERSION_V1 {
+            return Err(LegacyPolicyError::UnsupportedVersion);
+        }
         if self.allocations.is_empty() {
             return Err(LegacyPolicyError::EmptyRecipients);
         }
