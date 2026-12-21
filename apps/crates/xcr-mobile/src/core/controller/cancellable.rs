@@ -160,10 +160,13 @@ impl Worker {
                             CancellableBook::remember_made(&book, &seed, &signed);
                             self.remember_paid(&seed, &to);
                             // The scam shield knows them from now on, as after any payment.
-                            xcr_wallet::recipient_shield::remember_paid(
+                            let shield_note = match xcr_wallet::recipient_shield::remember_paid(
                                 &seed,
                                 &xcr_wallet::recipient_shield::ShieldTo::both(&to, recipient),
-                            );
+                            ) {
+                                Ok(()) => String::new(),
+                                Err(e) => format!(" Couldn't update your scam-shield book ({e})."),
+                            };
                             self.books.current(&self.paths.data(), &self.state, |b| {
                                 b.record(
                                     &seed,
@@ -176,7 +179,7 @@ impl Worker {
                             let shown = read(&self.state).show(amount);
                             self.ok_with_undo(
                                 format!(
-                                    "Sent {shown}. You can cancel it for {}: Undo here, or under Pending payments on Pay.",
+                                    "Sent {shown}. You can cancel it for {}: Undo here, or under Pending payments on Pay.{shield_note}",
                                     window_label(window_secs)
                                 ),
                                 crate::core::Undo::CancelSend(signed.send_id),

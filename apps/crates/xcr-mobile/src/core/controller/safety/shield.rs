@@ -132,8 +132,14 @@ impl Worker {
     /// Where the open wallet keeps its shield book.
     fn shield_book(&self, seed: &[u8; 32]) -> PathBuf {
         let pin_wallet = self.handle_pin_wallet_path();
-        let me = xcr_wallet::key_change::active_account_for_wallet(Some(&pin_wallet), seed).0;
-        shield_book_path(&self.paths.data(), &me, read(&self.state).network)
+        let net = read(&self.state).network;
+        let me = xcr_wallet::key_change::active_account_for_wallet_on_network(
+            Some(&pin_wallet),
+            seed,
+            net.profile(),
+        )
+        .0;
+        shield_book_path(&self.paths.data(), &me, net)
     }
 
     /// Tells core which wallet is open and where its shield book is, so every send is checked
@@ -145,9 +151,13 @@ impl Worker {
             Some(seed) => {
                 recipient_shield::register_shield_store(&seed, self.shield_book(&seed));
                 let pin_wallet = self.handle_pin_wallet_path();
-                let me =
-                    xcr_wallet::key_change::active_account_for_wallet(Some(&pin_wallet), &seed).0;
                 let shown = read(&self.state);
+                let me = xcr_wallet::key_change::active_account_for_wallet_on_network(
+                    Some(&pin_wallet),
+                    &seed,
+                    shown.network.profile(),
+                )
+                .0;
                 if shown.address == me && (!shown.shield.loaded || shown.shield.owner != me) {
                     refresh(&self.state, &self.paths.data(), &seed, None);
                 }

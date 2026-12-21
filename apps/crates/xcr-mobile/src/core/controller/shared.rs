@@ -121,7 +121,11 @@ pub(super) fn apply_identity_for_wallet(
     wallet_path: Option<&std::path::Path>,
 ) {
     let seed = unlocked.as_bytes();
-    let (addr, kp, binding) = xcr_wallet::key_change::active_account_for_wallet(wallet_path, seed);
+    let (addr, kp, binding) = xcr_wallet::key_change::active_account_for_wallet_on_network(
+        wallet_path,
+        seed,
+        st.network.profile(),
+    );
     let pubkey = kp.public_key();
     let stealth_kp = xcr_sdk::stealth_keypair(seed);
     st.address = addr;

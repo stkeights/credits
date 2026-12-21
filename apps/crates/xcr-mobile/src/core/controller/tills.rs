@@ -268,7 +268,10 @@ impl Worker {
         let res = rpc_call(ep, &req, RPC_TIMEOUT);
         match receipt_result(res.map_err(|e| std::io::Error::other(network_error(&e)))) {
             Ok(_) => {
-                recipient_shield::remember_paid(seed, &shield_to);
+                let shield_note = match recipient_shield::remember_paid(seed, &shield_to) {
+                    Ok(()) => String::new(),
+                    Err(e) => format!(" Couldn't update your scam-shield book ({e})."),
+                };
                 self.remember_paid(seed, text);
                 self.books.current(&self.paths.data(), &self.state, |b| {
                     b.record(seed, xcr_sdk::KIND_SENT, plan.amount, text, &plan.note);
@@ -276,7 +279,7 @@ impl Worker {
                 self.safety_after_send(seed, text, plan.amount);
                 let shown = read(&self.state).show(plan.amount);
                 self.ok(format!(
-                    "Refunded {shown} to {} on till {lane}'s lane. Refunds can't be undone.",
+                    "Refunded {shown} to {} on till {lane}'s lane. Refunds can't be undone.{shield_note}",
                     super::shared::short(text)
                 ));
                 true
