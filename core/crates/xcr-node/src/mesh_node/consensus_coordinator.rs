@@ -396,13 +396,12 @@ impl ConsensusCoordinator {
         if !ledger.engine().has_open_group() && ledger.has_cold_evicted_accounts() {
             let reward_and_relay_addrs =
                 collect_seal_reward_and_relay_addrs(ledger, exec.sealed_shares, exec.relay_context);
+            // [RB3-M1]: Mirror `EpochSealCommitPlan::hygiene_excluded_accounts` strictly
+            // (`reserved` + `reward_and_relay_addrs`, NEVER `self.committee.members()`), so a
+            // cold-evicted carried-over committee member is promoted and archived identically to
+            // full-RAM nodes!
             let mut archival_excluded = reserved.clone();
             archival_excluded.extend(reward_and_relay_addrs.iter().copied());
-            if let Some(comm) = &self.committee {
-                for member in comm.members() {
-                    archival_excluded.insert(member.address);
-                }
-            }
             let _ = xcr_ledger_executor::hygiene::promote_cold_accounts_for_seal_execution(
                 ledger,
                 &reserved,

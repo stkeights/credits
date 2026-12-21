@@ -72,7 +72,7 @@ pub(crate) fn cmd_lane_pay(opts: &CliOpts) {
                 message,
             }) => {
                 println!("Lane Settled   : {accepted} ({})", clean_term(&message));
-                explain_deposit_filter_refusal(accepted, &message, &recipient, node_addr);
+                explain_deposit_filter_refusal(opts, accepted, &message, &recipient, node_addr);
                 println!("Tx ID          : {contract_id}");
                 println!("Paid Amount    : {}", amount.format_symbolic());
                 println!("WAL State Root : {new_state_root}");

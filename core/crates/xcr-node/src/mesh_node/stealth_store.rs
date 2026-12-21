@@ -1045,7 +1045,6 @@ pub(super) fn load_stealth_memos_bounded(
     let mut hot_map: BTreeMap<Address, Vec<u8>> = BTreeMap::new();
     let mut hot_order: VecDeque<Address> = VecDeque::new();
     let mut disk_index: BTreeMap<Address, u64> = BTreeMap::new();
-    let mut seen_all: BTreeSet<Address> = BTreeSet::new();
     let mut offset = 0u64;
     let mut clean_len = 0u64;
     let cap = max_hot.max(1);
@@ -1076,8 +1075,9 @@ pub(super) fn load_stealth_memos_bounded(
         let mut addr_bytes = [0u8; 32];
         addr_bytes.copy_from_slice(&hdr[..32]);
         let addr = Address::from_bytes(addr_bytes);
-        // First-wins replay (`RB1-H4`): ignore later appended duplicate records for `addr`.
-        if !seen_all.insert(addr) || !keep_addr(&addr) {
+        // First-wins replay (`RB1-H4`, `RB3-H2`): check `keep_addr` first so historical spent
+        // outputs consume zero RAM, then enforce first-wins via `disk_index.contains_key`.
+        if !keep_addr(&addr) || disk_index.contains_key(&addr) {
             continue;
         }
         disk_index.insert(addr, rec_offset);
@@ -1181,7 +1181,6 @@ pub(super) fn load_stealth_v3_meta_bounded(
     let mut hot_map: StealthV3Meta = StealthV3Meta::new();
     let mut hot_order: VecDeque<(Address, Hash32)> = VecDeque::new();
     let mut disk_index: BTreeMap<(Address, Hash32), u64> = BTreeMap::new();
-    let mut seen_all: BTreeSet<(Address, Hash32)> = BTreeSet::new();
     let mut offset = 0u64;
     let mut clean_len = 0u64;
     let cap = max_hot.max(1);
@@ -1218,8 +1217,9 @@ pub(super) fn load_stealth_v3_meta_bounded(
 
         let addr = Address::from_bytes(addr_bytes);
         let entry_key = (addr, Hash32::from_bytes(key_bytes));
-        // NODE-H3 first-wins replay (`RB1-H4`): ignore later appended duplicate records!
-        if !seen_all.insert(entry_key) || !keep_addr(&addr) {
+        // NODE-H3 first-wins replay (`RB1-H4`, `RB3-H2`): check `keep_addr` first so historical
+        // spent outputs consume zero RAM, then enforce first-wins via `disk_index.contains_key`.
+        if !keep_addr(&addr) || disk_index.contains_key(&entry_key) {
             continue;
         }
         disk_index.insert(entry_key, rec_offset);

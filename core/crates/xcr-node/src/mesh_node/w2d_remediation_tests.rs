@@ -2596,3 +2596,515 @@ fn rb2_e1_cold_evicted_miners_and_dormant_accounts_match_full_ram_node_on_seal()
     let _ = fs::remove_dir_all(&dir_hot);
     let _ = fs::remove_dir_all(&dir_cold);
 }
+
+/// `[RB3-H2]` (`HI-27`, `NODE-H3`): Proves BOTH:
+/// (a) Restarting with historical spent outputs appearing BEFORE live outputs in
+///     `stealth_memos.bin` and `stealth_v3_meta.bin` spends zero RAM on spent keys in
+///     `disk_index` / `hot_map` / `hot_order`, while preserving 100% first-wins immutability
+///     against later appended forged duplicates for live entries (even after hot eviction!).
+/// (b) Claiming and pruning outputs strictly below `max_hot` shrinks `stealth_hot_order`,
+///     `stealth_memos_order`, and `stealth_v3_meta_order` cleanly to match live map sizes so
+///     the runtime FIFO queues can never leak unboundedly!
+#[test]
+fn rb3_h2_stealth_restart_zero_ram_for_spent_and_runtime_order_queues_shrink() {
+    // (a) Restart OOM & first-wins without `seen_all`:
+    let restart_dir = w2d_dir("rb3_h2_restart");
+    fs::create_dir_all(&restart_dir).expect("mkdir restart_dir");
+    let kem = vec![0x6e; STEALTH_KEM_CT_BYTES];
+
+    // Write 10 spent records (plus duplicates) BEFORE the 3 live records.
+    let mut spent_addrs = Vec::new();
+    for i in 0u8..10 {
+        let spent = Address::from_bytes([0x10 + i; 32]);
+        let eph = PeerIdentity::from_seed([0x20 + i; 32]).static_pub();
+        let key = stealth_v3_meta_key(&eph, i, &kem);
+        assert!(
+            super::stealth_store::append_stealth_memo_indexed(
+                &restart_dir,
+                &spent,
+                format!("spent-memo-{i}").as_bytes(),
+            )
+            .is_some()
+        );
+        // Duplicate spent entry on disk too.
+        assert!(
+            super::stealth_store::append_stealth_memo_indexed(&restart_dir, &spent, b"spent-dup")
+                .is_some()
+        );
+        assert!(
+            super::stealth_store::append_stealth_v3_meta_indexed(
+                &restart_dir,
+                &spent,
+                &key,
+                &[0x11; 16],
+                b"spent-out",
+            )
+            .is_some()
+        );
+        assert!(
+            super::stealth_store::append_stealth_v3_meta_indexed(
+                &restart_dir,
+                &spent,
+                &key,
+                &[0x22; 16],
+                b"spent-out-dup",
+            )
+            .is_some()
+        );
+        spent_addrs.push((spent, key));
+    }
+
+    // Write 3 live records (with `max_hot = 2` so live0 is evicted from hot RAM into disk_index!).
+    let mut live_entries = Vec::new();
+    let mut live_set = BTreeSet::new();
+    for i in 0u8..3 {
+        let live = Address::from_bytes([0x80 + i; 32]);
+        let eph = PeerIdentity::from_seed([0x90 + i; 32]).static_pub();
+        let key = stealth_v3_meta_key(&eph, i, &kem);
+        let memo = format!("live-memo-{i}").into_bytes();
+        let janus = [0xA0 + i; 16];
+        let out_ct = format!("live-out-{i}").into_bytes();
+        assert!(
+            super::stealth_store::append_stealth_memo_indexed(&restart_dir, &live, &memo).is_some()
+        );
+        assert!(
+            super::stealth_store::append_stealth_v3_meta_indexed(
+                &restart_dir,
+                &live,
+                &key,
+                &janus,
+                &out_ct,
+            )
+            .is_some()
+        );
+        live_set.insert(live);
+        live_entries.push((live, key, memo, janus, out_ct));
+    }
+
+    // Append forged duplicates for live0 AFTER live0..live2 so live0 has been FIFO-evicted from
+    // `hot_map` (`max_hot = 2`) when the forged records are encountered during streaming reload.
+    let (live0, key0, ref memo0, janus0, ref out_ct0) = live_entries[0];
+    assert!(
+        super::stealth_store::append_stealth_memo_indexed(&restart_dir, &live0, b"forged-memo")
+            .is_some()
+    );
+    assert!(
+        super::stealth_store::append_stealth_v3_meta_indexed(
+            &restart_dir,
+            &live0,
+            &key0,
+            &[0xFF; 16],
+            b"forged-out",
+        )
+        .is_some()
+    );
+
+    let (memo_hot, memo_order, memo_index) =
+        super::stealth_store::load_stealth_memos_bounded(&restart_dir, 2, |a| live_set.contains(a));
+    assert_eq!(memo_hot.len(), 2);
+    assert_eq!(memo_order.len(), 2);
+    assert_eq!(
+        memo_index.len(),
+        3,
+        "RB3-H2: spent memos MUST NEVER occupy disk_index RAM"
+    );
+    for (spent, _) in &spent_addrs {
+        assert!(!memo_index.contains_key(spent));
+        assert!(!memo_hot.contains_key(spent));
+    }
+    let live0_memo_off = *memo_index.get(&live0).expect("live0 memo indexed");
+    assert_eq!(
+        super::stealth_store::read_stealth_memo_at_offset(&restart_dir, live0_memo_off, &live0),
+        Some(memo0.clone()),
+        "RB3-H2: first-wins memo immutability MUST hold without seen_all"
+    );
+
+    let (v3_hot, v3_order, v3_index) =
+        super::stealth_store::load_stealth_v3_meta_bounded(&restart_dir, 2, |a| {
+            live_set.contains(a)
+        });
+    assert_eq!(v3_hot.len(), 2);
+    assert_eq!(v3_order.len(), 2);
+    assert_eq!(
+        v3_index.len(),
+        3,
+        "RB3-H2: spent V3 meta MUST NEVER occupy disk_index RAM"
+    );
+    for (spent, key) in &spent_addrs {
+        assert!(!v3_index.contains_key(&(*spent, *key)));
+        assert!(!v3_hot.contains_key(&(*spent, *key)));
+    }
+    let live0_v3_off = *v3_index.get(&(live0, key0)).expect("live0 v3 indexed");
+    assert_eq!(
+        super::stealth_store::read_stealth_v3_meta_at_offset(
+            &restart_dir,
+            live0_v3_off,
+            &(live0, key0),
+        ),
+        Some((janus0, out_ct0.clone())),
+        "RB3-H2: NODE-H3 first-wins V3 immutability MUST hold without seen_all"
+    );
+    let _ = fs::remove_dir_all(&restart_dir);
+
+    // (b) Runtime VecDeque shrink below `max_hot` across claim removal + sidecar pruning:
+    let node_dir = w2d_dir("rb3_h2_runtime");
+    let mut node = build_mesh_node_state_with_options(
+        w2d_devnet_cfg(node_dir.clone(), Some(fast_w2d_rules())),
+        NodeRunOptions::default(),
+    )
+    .expect("build node");
+    let _ = seal_one_epoch(&mut node, current_unix_secs());
+    node.durability.stealth_memos_max_hot = 16;
+    node.durability.stealth_v3_meta_max_hot = 16;
+
+    // Seed 4 real stealth outputs (strictly below `max_hot = 16`).
+    let recipient = xcr_crypto::StealthKeypair::from_seed(&[0x73; 32]);
+    let mut derived_outputs = Vec::new();
+    for i in 0u8..4 {
+        let (out, tweak) =
+            xcr_crypto::derive_stealth_output(&recipient.meta_address(), &[0x60 + i; 32])
+                .expect("derive stealth output");
+        let amt = Amount::from_bits(
+            Amount::from_credits(5)
+                .expect("5 XCR")
+                .bits()
+                .saturating_add(u128::from(i)),
+        );
+        node.durability
+            .ledger
+            .append_batch(vec![WalRecord::KeepStealthRemainder {
+                one_time_address: out.one_time_address,
+                amount: amt,
+            }])
+            .expect("fund stealth UTXO in WAL");
+        assert!(node.record_funded_stealth_announcement_v3(
+            out.one_time_address,
+            out.ephemeral_pub,
+            out.view_tag,
+            format!("rt-memo-{i}").as_bytes(),
+            &out.kem_ciphertext,
+            [0xC0 + i; 16],
+            format!("rt-out-{i}").as_bytes(),
+        ));
+        derived_outputs.push((out, tweak));
+    }
+    assert_eq!(node.durability.stealth_announcements.len(), 4);
+    assert_eq!(node.durability.stealth_hot_order.len(), 4);
+    assert_eq!(node.durability.stealth_memos.len(), 4);
+    assert_eq!(node.durability.stealth_memos_order.len(), 4);
+    assert_eq!(node.durability.stealth_v3_meta.len(), 4);
+    assert_eq!(node.durability.stealth_v3_meta_order.len(), 4);
+
+    // 1. Claim output 0 via `execute_unified_contract_rpc` (`client_rpc.rs` claim removal):
+    let (ref out0, tweak0) = derived_outputs[0];
+    let claimant = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x79; 32]);
+    let claim_req = NodeRpcRequest::ClaimStealthUtxo {
+        one_time_address: out0.one_time_address,
+        claimant_account: claimant.address(),
+        claimant_pubkey: claimant.public_key(),
+        spend_pub: recipient.meta_address().spend_pub,
+        stealth_tweak: tweak0,
+        claim_signature: recipient
+            .sign_claim(
+                &node.config.chain,
+                &out0.one_time_address,
+                &claimant.address(),
+                &tweak0,
+            )
+            .to_bytes(),
+    };
+    let (resp, mutated) = node
+        .execute_unified_contract_rpc(&claim_req, current_unix_secs())
+        .expect("claim stealth UTXO");
+    assert!(
+        mutated
+            && matches!(
+                resp,
+                NodeRpcResponse::StealthClaimReceipt { accepted: true, .. }
+            ),
+        "stealth claim must succeed: {resp:?}"
+    );
+    assert_eq!(node.durability.stealth_announcements.len(), 3);
+    assert_eq!(
+        node.durability.stealth_hot_order.len(),
+        3,
+        "RB3-H2: claim removal must shrink stealth_hot_order"
+    );
+    assert_eq!(node.durability.stealth_memos.len(), 3);
+    assert_eq!(
+        node.durability.stealth_memos_order.len(),
+        3,
+        "RB3-H2: claim removal must shrink stealth_memos_order"
+    );
+    assert_eq!(node.durability.stealth_v3_meta.len(), 3);
+    assert_eq!(
+        node.durability.stealth_v3_meta_order.len(),
+        3,
+        "RB3-H2: claim removal must shrink stealth_v3_meta_order"
+    );
+
+    // 2. Mark outputs 1 and 2 spent and call `prune_spent_stealth_sidecars()` below `max_hot`:
+    let ota1 = derived_outputs[1].0.one_time_address;
+    let ota2 = derived_outputs[2].0.one_time_address;
+    node.durability.ledger.stealth_utxos.remove(&ota1);
+    node.durability.ledger.stealth_utxos.remove(&ota2);
+    node.durability.stealth_announcements.remove(&ota1);
+    node.durability.stealth_announcements.remove(&ota2);
+    node.prune_spent_stealth_sidecars();
+
+    assert_eq!(node.durability.stealth_announcements.len(), 1);
+    assert_eq!(
+        node.durability.stealth_hot_order.len(),
+        node.durability.stealth_announcements.len(),
+        "RB3-H2: prune_spent_stealth_sidecars must shrink stealth_hot_order to live announcements"
+    );
+    assert_eq!(node.durability.stealth_memos.len(), 1);
+    assert_eq!(
+        node.durability.stealth_memos_order.len(),
+        node.durability.stealth_memos.len(),
+        "RB3-H2: prune_spent_stealth_sidecars must shrink stealth_memos_order to live memos"
+    );
+    assert_eq!(node.durability.stealth_v3_meta.len(), 1);
+    assert_eq!(
+        node.durability.stealth_v3_meta_order.len(),
+        node.durability.stealth_v3_meta.len(),
+        "RB3-H2: prune_spent_stealth_sidecars must shrink stealth_v3_meta_order to live V3 meta"
+    );
+
+    // 3. RB4 steady-state hot-cache eviction at `MAX_HOT_STEALTH_CACHE`:
+    //    Evicting memos and spent V3 entries inside `record_funded_stealth_announcement` must
+    //    keep `stealth_memos_order` and `stealth_v3_meta_order` strictly bounded (zero monotonic
+    //    unbounded growth between epoch seals).
+    node.durability.stealth_announcements.clear();
+    node.durability.stealth_hot_order.clear();
+    node.durability.stealth_memos.clear();
+    node.durability.stealth_memos_order.clear();
+    node.durability.stealth_v3_meta.clear();
+    node.durability.stealth_v3_meta_order.clear();
+    for i in 0..MAX_HOT_STEALTH_CACHE {
+        let mut raw = [0u8; 32];
+        raw[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+        let addr = Address::from_bytes(raw);
+        let eph = [((i & 0xff) as u8).wrapping_add(1); 32];
+        node.durability
+            .stealth_announcements
+            .insert(addr, (eph, (i & 0xff) as u8, Vec::new()));
+        node.durability.stealth_hot_order.push_back(addr);
+        node.durability.stealth_memos.insert(addr, vec![0xaa; 8]);
+        node.durability.stealth_memos_order.push_back(addr);
+        node.durability
+            .stealth_v3_meta
+            .insert((addr, Hash32(eph)), ([0xbb; 16], Vec::new()));
+        node.durability
+            .stealth_v3_meta_order
+            .push_back((addr, Hash32(eph)));
+    }
+    for j in 0..64u64 {
+        let mut raw = [0u8; 32];
+        raw[..8].copy_from_slice(&(1_000_000 + j).to_le_bytes());
+        let addr = Address::from_bytes(raw);
+        assert!(node.record_funded_stealth_announcement(
+            addr,
+            out0.ephemeral_pub,
+            out0.view_tag,
+            &[0xcc; 8],
+            &out0.kem_ciphertext,
+        ));
+    }
+    assert_eq!(
+        node.durability.stealth_announcements.len(),
+        MAX_HOT_STEALTH_CACHE
+    );
+    assert_eq!(
+        node.durability.stealth_hot_order.len(),
+        MAX_HOT_STEALTH_CACHE,
+        "RB4: stealth_hot_order must stay bounded at MAX_HOT_STEALTH_CACHE"
+    );
+    assert!(
+        node.durability.stealth_memos_order.len()
+            <= node.durability.stealth_memos.len().saturating_mul(2).max(1),
+        "RB4: stealth_memos_order must stay O(1)-bounded during steady-state capacity eviction (order={}, live={})",
+        node.durability.stealth_memos_order.len(),
+        node.durability.stealth_memos.len(),
+    );
+    assert_eq!(
+        node.durability.stealth_memos_order.len(),
+        node.durability.stealth_memos.len(),
+        "RB4: FIFO-aligned capacity eviction should pop stealth_memos_order in O(1) without stale growth"
+    );
+    assert!(
+        node.durability.stealth_v3_meta_order.len()
+            <= node
+                .durability
+                .stealth_v3_meta
+                .len()
+                .saturating_mul(2)
+                .max(1),
+        "RB4: stealth_v3_meta_order must stay bounded during spent V3 capacity eviction (order={}, live={})",
+        node.durability.stealth_v3_meta_order.len(),
+        node.durability.stealth_v3_meta.len(),
+    );
+    assert_eq!(
+        node.durability.stealth_v3_meta_order.len(),
+        node.durability.stealth_v3_meta.len(),
+        "RB4: FIFO-aligned spent V3 eviction should pop stealth_v3_meta_order in O(1)"
+    );
+
+    drop(node);
+    let _ = fs::remove_dir_all(&node_dir);
+}
+
+/// `[RB3-M1]` (`RB2-E1`): Proves a cold-evicted carried-over committee member (present in
+/// `consensus.committee.members()`, absent from `reserved` and `reward_and_relay_addrs`) is
+/// promoted and archived IDENTICALLY on cold-evicted and full-RAM nodes — never skipped into a
+/// consensus fork!
+#[test]
+fn rb3_m1_cold_evicted_carried_over_committee_member_matches_full_ram_archival() {
+    let dir_hot = w2d_dir("rb3_m1_hot");
+    let dir_cold = w2d_dir("rb3_m1_cold");
+
+    let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+        .with_local_test_activation(EpochId(0), |r| {
+            r.dynamic_ponc_difficulty = false;
+            r.min_cpu_zero_bits = 1;
+            r.ponc_vm = PoncVmConfig {
+                scratchpad_words: 64,
+                rounds: 64,
+            };
+            r.state_hygiene.account_archive_dormancy_epochs = 2;
+            r.state_hygiene.empty_account_archival_epochs = 1;
+        })
+        .expect("rules with fast dormancy archival");
+
+    let mut node_hot = build_mesh_node_state_with_options(
+        w2d_devnet_cfg(dir_hot.clone(), Some(rules.clone())),
+        NodeRunOptions::default(),
+    )
+    .expect("build hot node");
+    fs::create_dir_all(&dir_cold).expect("mkdir cold");
+    for fname in ["node_identity.bin", "node.wallet"] {
+        fs::copy(dir_hot.join(fname), dir_cold.join(fname)).expect("copy identity/wallet");
+    }
+    let mut node_cold = build_mesh_node_state_with_options(
+        w2d_devnet_cfg(dir_cold.clone(), Some(rules)),
+        NodeRunOptions::default(),
+    )
+    .expect("build cold node");
+
+    // Seal Epoch 0 identically on both nodes.
+    let t0 = current_unix_secs();
+    let (link0, shares0, ver0) = seal_one_epoch(&mut node_hot, t0);
+    node_cold
+        .apply_seal(
+            EpochId(0),
+            Amount::ZERO,
+            t0,
+            &[],
+            &SealReserves::default(),
+            &shares0,
+            &ver0,
+            link0,
+        )
+        .expect("apply epoch 0 seal on cold node");
+
+    // Seed a zero-balance account for a carried-over committee member that does NOT mine in
+    // Epoch 1..2 (so it is NOT in `reserved` or `reward_and_relay_addrs`).
+    let carried_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xe4; 32]);
+    let seed_records = vec![WalRecord::UpsertAccount {
+        address: carried_kp.address(),
+        public_key: carried_kp.public_key(),
+        state: AccountState::new(Amount::ZERO, Amount::ZERO),
+    }];
+    node_hot
+        .durability
+        .ledger
+        .append_batch(seed_records.clone())
+        .expect("seed carried member on hot node");
+    node_cold
+        .durability
+        .ledger
+        .append_batch(seed_records)
+        .expect("seed carried member on cold node");
+
+    // Inject `carried_kp` as an extra low-weight member of BOTH nodes' active `committee` so the
+    // local miner retains > 2/3 supermajority while `comm.members()` explicitly contains
+    // `carried_kp.address()`!
+    let base_comm = node_hot
+        .consensus
+        .committee
+        .clone()
+        .expect("epoch 1 committee");
+    let mut augmented_members = base_comm.members().to_vec();
+    augmented_members.push(xcr_consensus::QuorumMember {
+        address: carried_kp.address(),
+        public_key: carried_kp.public_key(),
+        weight: 1,
+        wan_rtt_ms: 0,
+    });
+    let augmented_comm = xcr_consensus::QuorumCommittee::new(base_comm.epoch, augmented_members);
+    node_hot.consensus.committee = Some(augmented_comm.clone());
+    node_cold.consensus.committee = Some(augmented_comm);
+
+    // Evict `carried_kp` (and all other accounts) to cold disk on `node_cold`.
+    node_cold.durability.ledger.set_cold_eviction_enabled(true);
+    let evicted = node_cold
+        .durability
+        .ledger
+        .evict_cold_accounts_keeping_hot(0, &BTreeSet::new())
+        .expect("evict accounts to cold disk");
+    assert!(evicted >= 2);
+    assert!(
+        !node_cold
+            .durability
+            .ledger
+            .accounts
+            .contains_key(&carried_kp.address()),
+        "carried committee member must be cold-evicted before Epoch 1 seal"
+    );
+
+    // Seal Epoch 1: `EpochSealCommitPlan` archives the zero-balance carried committee member
+    // (`empty_account_archival_epochs = 1`). Before RB3-M1, `driving.rs` excluded `comm.members()`
+    // from cold promotion so `node_cold` failed to promote & archive `carried_kp`, causing a
+    // `state_merkle_root()` consensus fork!
+    let t1 = t0 + 60;
+    let (link1, shares1, ver1) = seal_one_epoch(&mut node_hot, t1);
+    node_cold
+        .apply_seal(
+            link1.header.epoch,
+            Amount::ZERO,
+            t1,
+            &[],
+            &SealReserves::default(),
+            &shares1,
+            &ver1,
+            link1,
+        )
+        .expect("apply epoch 1 seal on cold node");
+
+    assert_eq!(
+        node_cold.durability.ledger.state_merkle_root(),
+        node_hot.durability.ledger.state_merkle_root(),
+        "RB3-M1: cold-evicted carried-over committee member MUST match full-RAM state_merkle_root()"
+    );
+    assert!(
+        !node_hot
+            .durability
+            .ledger
+            .accounts
+            .contains_key(&carried_kp.address()),
+        "hot node must archive zero-balance carried committee member"
+    );
+    assert!(
+        !node_cold
+            .durability
+            .ledger
+            .accounts
+            .contains_key(&carried_kp.address()),
+        "cold node must also archive zero-balance carried committee member"
+    );
+
+    drop(node_hot);
+    drop(node_cold);
+    let _ = fs::remove_dir_all(&dir_hot);
+    let _ = fs::remove_dir_all(&dir_cold);
+}

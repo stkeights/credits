@@ -343,6 +343,192 @@ struct CliOpts {
 }
 
 impl CliOpts {
+    #[cfg(test)]
+    pub(crate) fn test_fixture(wallet_path: xcr_cli::WalletFile, node_addr: SocketAddr) -> Self {
+        let wallet_session = session::CliWalletSession::new(wallet_path.clone());
+        Self {
+            cmd: String::new(),
+            node_addr,
+            node_given: true,
+            explicit_nodes: vec![node_addr],
+            node_list: vec![node_addr],
+            wallet_path,
+            wallet_session,
+            from_phrase: false,
+            bundle_path: PathBuf::new(),
+            amount_override: None,
+            chips: 0,
+            chips_given: false,
+            recipient: String::new(),
+            recipient_given: false,
+            memo: String::new(),
+            viewing_key: ZeroizingString::default(),
+            invoice_id: String::new(),
+            voucher_uri: ZeroizingString::default(),
+            handle_arg: String::new(),
+            passphrases: passphrase_input::PassphraseInput::Terminal,
+            query_arg: String::new(),
+            challenge_arg: String::new(),
+            address_arg: String::new(),
+            out_path: None,
+            new_wallet_path: None,
+            tax_year: None,
+            threshold: 0,
+            total_shares: 0,
+            shares_list: ZeroizingString::default(),
+            pubkey_hex: String::new(),
+            unsigned_uri: String::new(),
+            signed_uri: String::new(),
+            batch_spec: String::new(),
+            split_ways: 0,
+            sub_label: String::new(),
+            sub_interval: 0,
+            sub_id: 0,
+            multisig_policy_uri: String::new(),
+            replaces_authority: String::new(),
+            node_data_dir: None,
+            source_tree_root_hex: String::new(),
+            toolchain_digest_hex: String::new(),
+            built_binary: None,
+            multisig_members_csv: String::new(),
+            custodian_key: String::new(),
+            new_custodian_key: String::new(),
+            multisig_signatures_csv: ZeroizingString::default(),
+            hashlock_hex: String::new(),
+            preimage_hex: ZeroizingString::default(),
+            contract_id_hex: String::new(),
+            timelock_secs: 0,
+            counter_lock: false,
+            their_expiry_unix: 0,
+            their_confirmations: 0,
+            check_uri: ZeroizingString::default(),
+            reading_uri: String::new(),
+            tranche_specs: Vec::new(),
+            counter_asset: String::new(),
+            counter_amount: String::new(),
+            script_uri: String::new(),
+            limited_key_uri: ZeroizingString::default(),
+            sponsor_wallet: None,
+            asset_ticker: String::new(),
+            asset_supply: 0,
+            is_heir_role: false,
+            dex_sell: false,
+            dex_ioc: false,
+            price_bits: 0,
+            fee_token_units: 0,
+            out_asset_hex: String::new(),
+            min_out_units: 0,
+            lane_id: 0,
+            collection_name: String::new(),
+            schema_name: String::new(),
+            param_key: String::new(),
+            param_key_override: None,
+            param_value: 0,
+            param_value_override: None,
+            vote_choice: String::new(),
+            strict_shield: false,
+            public_payment: false,
+            escape_only: false,
+            allowlist_csv: String::new(),
+            proof_arg: String::new(),
+            feed_id: String::new(),
+            fiat_cents: 0,
+            role_arg: String::new(),
+            owner_arg: String::new(),
+            use_guardian: false,
+            inactivity_epochs: 0,
+            grace_epochs: 0,
+            grace_epochs_override: None,
+            deeds_recipient_index: 0,
+            legacy_recipients: Vec::new(),
+            genesis_headers_hex: String::new(),
+            genesis_headers_file: None,
+            executor_key_uri: ZeroizingString::default(),
+            manifest_path: None,
+            target_arg: String::new(),
+            release_artifacts: Vec::new(),
+            release_tag: String::new(),
+            release_channel: String::new(),
+            release_archives: Vec::new(),
+            protocol_version_arg: 0,
+            required_by_epoch_arg: None,
+            admin_cookie_path: None,
+            group_name: String::new(),
+            group_arg: String::new(),
+            member_name: String::new(),
+            code_arg: ZeroizingString::default(),
+            split_arg: String::new(),
+            duress_pin: ZeroizingString::default(),
+            sos_tickets: 0,
+            sos_first_id: 0,
+            sos_delay_secs: 0,
+            now_unix: 0,
+            not_before_unix: None,
+            units_arg: None,
+            pool_fee_bps: 0,
+            band_args: TradeBandArgs {
+                min_sell_bits: None,
+                max_buy_bits: None,
+                max_units_day: None,
+                max_units_order: None,
+                max_fee_bits: None,
+                max_fee_bits_day: None,
+            },
+            auto_shield: false,
+            consolidate: false,
+            scheme_arg: None,
+            use_escape: false,
+            use_shake256: false,
+            use_v4: false,
+            reset_cursor: false,
+            birthday_epoch: None,
+            start_index: 0,
+            from_epoch: None,
+            to_epoch: None,
+            committee_root_hex: String::new(),
+            state_root_hex: String::new(),
+            min_quorum: 0,
+            checkpoint_file: None,
+            view_tag_filter: None,
+            pq_view_tag_filter: None,
+            output_hex: String::new(),
+            memo_hex: String::new(),
+            target_notes: 0,
+            batch_size: 0,
+            note_position: None,
+            active_era: None,
+            request_file: None,
+            omr_max_matches: 0,
+            omr_profile: None,
+            locktime_unix: None,
+            allow_unchecked: false,
+            cross_target_attested: false,
+            schedule_path: None,
+            first_epoch: None,
+            interval_epochs: None,
+            count_arg: None,
+            signal_file: None,
+            signal_hex: String::new(),
+            proposal_id_hex: String::new(),
+            days_arg: None,
+            mediator_pubkey_hex: String::new(),
+            bond_amount: None,
+            fiat_label: String::new(),
+            ticket_arg: String::new(),
+            pair_request: String::new(),
+            pair_bundle: ZeroizingString::default(),
+            words_sas: String::new(),
+            full_seed: false,
+            sender_address_hex: String::new(),
+            url_arg: String::new(),
+            spent_nullifiers_file: None,
+            source_zone_id: None,
+            target_zone_id: None,
+            claimable_amount: None,
+            locator_hex: String::new(),
+        }
+    }
+
     pub(crate) fn explicit_node(&self) -> Option<SocketAddr> {
         self.node_given.then_some(self.node_addr)
     }
@@ -1693,9 +1879,10 @@ fn run_cli_main() {
     };
     let is_estate_cmd = cmd.starts_with("estate-seal-");
     resolve_secret("--viewing-key", &mut viewing_key, true, true, false);
-    // `RB2-M1` / `MD-19`: Only `voucher-claim` carries a bearer cash secret on `--voucher`;
-    // `sponsor-register-account`, `sponsor-register-handle`, and `channel-close` / `paychan-close`
-    // pass public signed vouchers and continue accepting inline values as well as `-` / `@file`.
+    // `RB2-M1` / `RB3-M3` / `MD-19`: `voucher-claim` (`xcrv1_...`) and `drop-claim`
+    // (`xcrdrop1_...`) carry bearer secrets on `--voucher` and must pass `-` or `@<owner-file>`;
+    // `sponsor-register-account`, `sponsor-register-handle`, `channel-close` / `paychan-close`,
+    // and `drop-reclaim` remain usable inline while still supporting `-` / `@file`.
     resolve_secret(
         "--voucher",
         &mut voucher_uri,
@@ -2353,11 +2540,13 @@ fn print_usage() {
 }
 
 /// Returns `true` iff `--voucher` carries a bearer secret for `cmd` and must reject raw inline
-/// command-line literals (`RB2-M1`, `MD-19`). Public signed vouchers (`sponsor-register-account`,
-/// `sponsor-register-handle`, `channel-close` / `paychan-close`) remain usable inline while still
-/// supporting `-` (stdin) and `@<owner-only-file>`.
+/// command-line literals (`RB2-M1`, `RB3-M3`, `MD-19`). Bearer secrets (`voucher-claim`,
+/// `drop-claim`) must be passed via `-` (stdin) or `@<owner-only-file>`; public signed vouchers
+/// and creator-only reclaim identifiers (`sponsor-register-account`, `sponsor-register-handle`,
+/// `channel-close` / `paychan-close`, `drop-reclaim`) remain usable inline while still supporting
+/// `-` and `@<owner-only-file>`.
 pub(crate) fn voucher_flag_forbids_raw_argv(cmd: &str) -> bool {
-    cmd == "voucher-claim"
+    matches!(cmd, "voucher-claim" | "drop-claim")
 }
 
 /// Validates that a sensitive CLI secret flag (`--viewing-key`, `--voucher`, `--shares-list`,
@@ -2525,20 +2714,26 @@ mod tests {
         assert!(validate_secret_argv_spec("--shares-list", "@c1.txt,@c2.txt", true).is_ok());
         assert!(validate_secret_argv_spec("--shares-list", "@c1.txt,xcrshare1_raw", true).is_err());
 
-        // RB2-M1: `--voucher` forbids raw inline argv strictly on `voucher-claim` (bearer secret),
-        // leaving public signed voucher commands working cleanly while still accepting `-`/`@file`.
-        assert!(voucher_flag_forbids_raw_argv("voucher-claim"));
+        // RB2-M1 / RB3-M3: `--voucher` forbids raw inline argv on bearer-secret commands
+        // (`voucher-claim`, `drop-claim`), leaving non-secret voucher / reclaim commands working
+        // cleanly while still accepting `-`/`@file`.
+        assert!(validate_secret_argv_spec("--voucher", "xcrdrop1_bearer_secret", false).is_err());
+        for bearer_cmd in ["voucher-claim", "drop-claim"] {
+            assert!(
+                voucher_flag_forbids_raw_argv(bearer_cmd),
+                "{bearer_cmd} carries a bearer secret and must reject raw inline --voucher"
+            );
+        }
         for public_cmd in [
             "sponsor-register-account",
             "sponsor-register-handle",
             "channel-close",
             "paychan-close",
-            "drop-claim",
             "drop-reclaim",
         ] {
             assert!(
                 !voucher_flag_forbids_raw_argv(public_cmd),
-                "{public_cmd} takes a public signed voucher and must not reject inline --voucher"
+                "{public_cmd} takes a non-secret voucher/reclaim arg and must not reject inline --voucher"
             );
         }
     }

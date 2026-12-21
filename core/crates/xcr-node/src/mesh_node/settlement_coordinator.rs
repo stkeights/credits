@@ -501,7 +501,7 @@ fn run_omr_digest_job(
 /// Off-loop final-chunk reassembly, SHA3-256 hashing, `XOMRK2` BFV expansion verification, and
 /// bounded compressed disk persistence executed strictly on [`BackgroundOmrWorker`] (`RB1-C1`).
 fn run_omr_hint_validation_job(
-    job: OmrHintValidationJob,
+    mut job: OmrHintValidationJob,
     lru_dk: &mut Option<(Hash32, DetectionKey)>,
 ) -> CompletedOmrWork {
     let reject = |received_chunks: u16, msg: &str| CompletedOmrWork {
@@ -527,14 +527,17 @@ fn run_omr_hint_validation_job(
     }
     let mut combined = Vec::with_capacity(total_len);
     for idx in 0..job.total_chunks {
-        let Some(part) = job.chunks.get(&idx) else {
+        // [RB3-L1]: Consume each chunk via `remove(&idx)` so the ~85.5-96 MiB chunk buffers are
+        // freed progressively BEFORE `DetectionKey::from_compressed_bytes_for_params` allocates!
+        let Some(part) = job.chunks.remove(&idx) else {
             return reject(idx, "rejected: missing chunk in OMR hint reassembly");
         };
         if combined.len().saturating_add(part.len()) > total_len {
             return reject(idx, "rejected: reassembled OMR hint exceeds total_bytes");
         }
-        combined.extend_from_slice(part);
+        combined.extend_from_slice(&part);
     }
+    job.chunks.clear();
     if combined.len() != total_len {
         return reject(
             job.total_chunks,
@@ -1808,6 +1811,112 @@ impl SettlementCoordinator {
         {
             Ok(job) => run_omr_digest_job(&job, &mut lru).response,
             Err(resp) => *resp,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_omr_validation_job(
+        total_bytes: u32,
+        total_chunks: u16,
+        chunks: BTreeMap<u16, Vec<u8>>,
+    ) -> OmrHintValidationJob {
+        let client: SocketAddr = "127.0.0.1:41001".parse().expect("loopback");
+        OmrHintValidationJob {
+            client,
+            hint_id: Hash32([0x5a; 32]),
+            owner_ip: client.ip(),
+            strict_loopback: true,
+            active_epoch: EpochId(1),
+            k_max: 4,
+            params: omr_params_for_profile(xcr_wire_protocol::rpc::OMR_PARAMS_PROFILE_PRODUCTION)
+                .expect("production params"),
+            total_bytes,
+            total_chunks,
+            chunks,
+            hints_dir: std::env::temp_dir().join(format!(
+                "xcr_rb3_l1_omr_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            )),
+        }
+    }
+
+    #[test]
+    fn rb3_l1_omr_hint_validation_consumes_chunks_progressively_and_validates_bounds() {
+        // 1. Multi-chunk reassembly consumes all 4 chunks progressively and reaches XOMRK2
+        //    decoding (rejecting the synthetic payload as invalid XOMRK2, NOT missing chunk).
+        let mut chunks = BTreeMap::new();
+        chunks.insert(0, vec![0xAA; 128]);
+        chunks.insert(1, vec![0xBB; 128]);
+        chunks.insert(2, vec![0xCC; 128]);
+        chunks.insert(3, vec![0xDD; 64]);
+        let mut lru = None;
+        let out = run_omr_hint_validation_job(mk_omr_validation_job(448, 4, chunks), &mut lru);
+        assert!(lru.is_none());
+        match out.response {
+            NodeRpcResponse::OmrHintChunkAck {
+                accepted: false,
+                complete: false,
+                received_chunks: 4,
+                total_chunks: 4,
+                message,
+                ..
+            } => assert!(
+                message.contains("invalid XOMRK2"),
+                "expected XOMRK2 decode error after progressive reassembly, got: {message}"
+            ),
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // 2. Missing middle chunk fails closed at exact missing chunk index.
+        let mut missing_chunks = BTreeMap::new();
+        missing_chunks.insert(0, vec![1u8; 32]);
+        missing_chunks.insert(1, vec![2u8; 32]);
+        missing_chunks.insert(3, vec![4u8; 32]);
+        let out_missing =
+            run_omr_hint_validation_job(mk_omr_validation_job(128, 4, missing_chunks), &mut lru);
+        match out_missing.response {
+            NodeRpcResponse::OmrHintChunkAck {
+                accepted: false,
+                received_chunks: 2,
+                message,
+                ..
+            } => assert!(message.contains("missing chunk"), "got: {message}"),
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // 3. Oversize chunk exceeding total_bytes fails closed before exceeding capacity.
+        let mut over_chunks = BTreeMap::new();
+        over_chunks.insert(0, vec![1u8; 64]);
+        over_chunks.insert(1, vec![2u8; 64]);
+        let out_over =
+            run_omr_hint_validation_job(mk_omr_validation_job(100, 2, over_chunks), &mut lru);
+        match out_over.response {
+            NodeRpcResponse::OmrHintChunkAck {
+                accepted: false,
+                message,
+                ..
+            } => assert!(message.contains("exceeds total_bytes"), "got: {message}"),
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // 4. Undersize sum fails closed with byte length mismatch.
+        let mut short_chunks = BTreeMap::new();
+        short_chunks.insert(0, vec![1u8; 32]);
+        short_chunks.insert(1, vec![2u8; 32]);
+        let out_short =
+            run_omr_hint_validation_job(mk_omr_validation_job(100, 2, short_chunks), &mut lru);
+        match out_short.response {
+            NodeRpcResponse::OmrHintChunkAck {
+                accepted: false,
+                message,
+                ..
+            } => assert!(message.contains("byte length mismatch"), "got: {message}"),
+            other => panic!("unexpected response: {other:?}"),
         }
     }
 }

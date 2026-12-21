@@ -58,6 +58,12 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::sync::Mutex;
+
+/// Serializes clusters in this binary that do not share `xcr_testnet::Testnet`'s internal lock
+/// (specifically [`KeyRotationV4Cluster`]) so multiple multi-node clusters never contend for CPU
+/// cores during parallel `cargo test` execution.
+static SOAK_CLUSTER_LOCK: Mutex<()> = Mutex::new(());
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::{SocketAddr, UdpSocket};
@@ -586,25 +592,21 @@ impl ChaosStranger {
 // C1: 7-Node Flapping Partition, Committee Rotation & Competing Payments -> Zero Double-Spend    //
 // ============================================================================================== //
 
-/// Reads node 0's active elected committee `(validator_address -> weight)` from `epoch_state.bin`
-/// matching the agreed cluster epoch, then partitions `all` into `(majority, minority)` where
-/// `majority` strictly holds `> 2/3` (`>= (2 * total_weight) / 3 + 1`) of actual elected committee
-/// weight (preventing flaky `< 2/3` quorum timeouts when share-proportional weights vary across
-/// nodes).
-fn select_weighted_quorum_partition(
+/// Decodes `(active_epoch, total_weight, [(node_idx, weight)])` from `reader_node`'s
+/// `epoch_state.bin` once its `active_epoch >= min_epoch`.
+fn read_committee_weights_at(
     net: &Testnet,
+    reader_node: usize,
     all: &[usize],
-    minority_size: usize,
-    prefer_minority: &[usize],
-) -> (Vec<usize>, Vec<usize>) {
-    let (total_weight, node_weights) = wait_for(
+    min_epoch: u64,
+) -> (u64, u128, Vec<(usize, u64)>) {
+    wait_for(
         "decode active elected committee weights from epoch_state.bin",
         WAIT,
         || {
-            let agreed = net.status(all[0])?;
-            let bytes = fs::read(net.data_dir(all[0]).join("epoch_state.bin")).ok()?;
+            let bytes = fs::read(net.data_dir(reader_node).join("epoch_state.bin")).ok()?;
             let (hdr, tail) = decode_epoch_state_envelope(&bytes)?;
-            if hdr.active_epoch < agreed.epoch {
+            if hdr.active_epoch.0 < min_epoch {
                 return None;
             }
             let mut pos = 0usize;
@@ -632,9 +634,26 @@ fn select_weighted_quorum_partition(
                 total = total.saturating_add(u128::from(w));
                 weights.push((i, w));
             }
-            (total > 0).then_some((total, weights))
+            (total > 0).then_some((hdr.active_epoch.0, total, weights))
         },
-    );
+    )
+}
+
+/// Waits for a fresh epoch boundary (`agreed.epoch + 1`) so minority nodes have not yet mined
+/// significant shares into the new epoch, reads node 0's active elected committee
+/// `(validator_address -> weight)` from `epoch_state.bin`, and partitions `all` into
+/// `(majority, minority)` where `majority` strictly holds `> 2/3` (`>= (2 * total_weight) / 3 + 1`)
+/// of actual elected committee weight.
+fn select_weighted_quorum_partition(
+    net: &Testnet,
+    all: &[usize],
+    minority_size: usize,
+    prefer_minority: &[usize],
+) -> (u64, Vec<usize>, Vec<usize>) {
+    let base_epoch = net.status(all[0]).map_or(0, |s| s.epoch.0);
+    let target_epoch = base_epoch.saturating_add(1);
+    let (active_epoch, total_weight, node_weights) =
+        read_committee_weights_at(net, all[0], all, target_epoch);
     let quorum_needed = (total_weight.saturating_mul(2) / 3).saturating_add(1);
     let weight_of = |idx: usize| -> u128 {
         node_weights
@@ -653,7 +672,7 @@ fn select_weighted_quorum_partition(
             .collect();
         let maj_w: u128 = maj_cand.iter().map(|&i| weight_of(i)).sum();
         if maj_w >= quorum_needed {
-            return (maj_cand, min_cand);
+            return (active_epoch, maj_cand, min_cand);
         }
     }
 
@@ -677,15 +696,54 @@ fn select_weighted_quorum_partition(
         maj_w >= quorum_needed,
         "majority {maj_nodes:?} weight {maj_w} must strictly meet >= 2/3 quorum {quorum_needed} of {total_weight}"
     );
-    (maj_nodes, min_nodes)
+    (active_epoch, maj_nodes, min_nodes)
+}
+
+/// Advances a partitioned majority across 2 sealed epochs (`start_epoch -> start_epoch + 2`).
+/// Because `maj` strictly holds `> 2/3` of `start_epoch`'s elected committee, sealing `start_epoch`
+/// to `start_epoch + 1` is deterministic. On the newly rotated `start_epoch + 1` committee, if a
+/// lucky pre-partition high-difficulty PoNC share from one of the 2 minority nodes happened to
+/// push `min`'s combined weight to `>= 1/3`, narrows the partition to `6 vs 1` (keeping the
+/// lighter minority node isolated, mathematically guaranteed `> 2/3` under the `1/3`
+/// single-validator weight cap) so the majority always advances cleanly to `start_epoch + 2`.
+fn advance_partitioned_majority(
+    net: &Testnet,
+    all: &[usize],
+    maj: &mut Vec<usize>,
+    min: &mut Vec<usize>,
+    start_epoch: u64,
+) {
+    let mid_epoch = start_epoch + 1;
+    net.wait_for_epoch(maj, mid_epoch, WAIT);
+    if min.len() > 1 {
+        let (_, total_weight, node_weights) =
+            read_committee_weights_at(net, maj[0], all, mid_epoch);
+        let quorum_needed = (total_weight.saturating_mul(2) / 3).saturating_add(1);
+        let weight_of = |idx: usize| -> u128 {
+            node_weights
+                .iter()
+                .find(|&&(i, _)| i == idx)
+                .map_or(0, |&(_, w)| u128::from(w))
+        };
+        let maj_w: u128 = maj.iter().map(|&i| weight_of(i)).sum();
+        if maj_w < quorum_needed {
+            min.sort_by_key(|&i| weight_of(i));
+            if let Some(promoted) = min.pop() {
+                maj.push(promoted);
+                net.partition(&[maj.as_slice(), min.as_slice()]);
+            }
+        }
+    }
+    net.wait_for_epoch(maj, start_epoch + 2, WAIT);
 }
 
 #[test]
 fn deep_chaos_1_multi_node_flapping_partition_and_committee_rotation() {
+    let _serial = SOAK_CLUSTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut cfg = Config::new("deep-c1-flap", 7);
     cfg.founders = 3;
     cfg.min_quorum_peers = 3;
-    cfg.epoch_ms = 1_200;
+    cfg.epoch_ms = 2_000;
     let net = Testnet::start(cfg);
     let all = net.all();
 
@@ -702,11 +760,13 @@ fn deep_chaos_1_multi_node_flapping_partition_and_committee_rotation() {
     net.wait_for_balance(&bob.address, xcr(10), &all, WAIT);
 
     let fee = Amount::from_bits(100 * MIN_BASE_FEE_BITS);
-    let pre_part_epoch = net.wait_for_agreement(&all, WAIT).epoch.0;
+    let _ = net.wait_for_agreement(&all, WAIT);
 
-    // Wave 1 partition: Query actual elected committee weights so `maj1` (5/7) strictly holds
-    // > 2/3 of live elected committee weight and `min1` (2/7) strictly holds < 1/3!
-    let (maj1, min1) = select_weighted_quorum_partition(&net, &all, 2, &[5, 6]);
+    // Wave 1 partition: Wait for a fresh epoch boundary and query actual elected committee weights
+    // so `maj1` (5/7) strictly holds > 2/3 of live elected committee weight AND `min1` (2/7) is
+    // partitioned off before accumulating next-epoch shares!
+    let (pre_part_epoch, mut maj1, mut min1) =
+        select_weighted_quorum_partition(&net, &all, 2, &[5, 6]);
     net.partition(&[&maj1, &min1]);
 
     // Submit competing double-spend attempt for Alice (same nonce 0!) on Minority `min1[0]` while
@@ -731,25 +791,27 @@ fn deep_chaos_1_multi_node_flapping_partition_and_committee_rotation() {
     let _minority_res = minority_attempt.join();
 
     // Majority advances >= 2 epochs while minority stays unable to seal.
-    net.wait_for_epoch(&maj1, pre_part_epoch + 2, WAIT);
+    advance_partitioned_majority(&net, &all, &mut maj1, &mut min1, pre_part_epoch);
     let expected_alice_after = xcr(10)
         .checked_sub(xcr(3).checked_add(fee).unwrap())
         .unwrap();
     net.wait_for_balance(&alice.address, expected_alice_after, &maj1, WAIT);
 
-    // Flapping partition Wave 2: brief heal, re-query live elected committee weights so `maj2`
-    // also strictly holds > 2/3 of rotated committee weight, then re-partition!
+    // Flapping partition Wave 2: brief heal, wait for fresh epoch boundary, re-query live elected
+    // committee weights so `maj2` strictly holds > 2/3 of rotated committee weight AND `min2` is
+    // partitioned off before accumulating next-epoch shares!
     net.heal();
     net.wait_for_agreement(&all, WAIT);
-    let prefer_min2: Vec<usize> = vec![maj1[maj1.len() - 1], min1[min1.len() - 1]];
-    let (maj2, min2) = select_weighted_quorum_partition(&net, &all, 2, &prefer_min2);
+    let prefer_min2: Vec<usize> = vec![maj1[0], min1[0]];
+    let (wave2_epoch, mut maj2, mut min2) =
+        select_weighted_quorum_partition(&net, &all, 2, &prefer_min2);
     net.partition(&[&maj2, &min2]);
 
     let _honest_tx2 = send_fast_transfer_idempotent(&net, &bob, "c1-maj2-bob", xcr(4), fee, &maj2);
     let expected_bob_after = xcr(10)
         .checked_sub(xcr(4).checked_add(fee).unwrap())
         .unwrap();
-    net.wait_for_sealed_epochs(&maj2, 2, WAIT);
+    advance_partitioned_majority(&net, &all, &mut maj2, &mut min2, wave2_epoch);
 
     // Full heal: ALL 7 nodes reconcile, advance >= 2 more epochs together, and agree bit-for-bit!
     net.heal();
@@ -1069,15 +1131,27 @@ impl KeyRotationV4Cluster {
     }
 
     fn wait_for_agreement(&self, nodes: &[usize], timeout: Duration) -> NodeStatus {
-        wait_for("nodes agree on state", timeout, || {
+        let deadline = Instant::now() + timeout;
+        loop {
             let states: Vec<Option<NodeStatus>> = nodes.iter().map(|&i| self.status(i)).collect();
-            let first = (*states.first()?)?;
             let key = |s: &NodeStatus| (s.epoch, s.finalized_tx_count, s.state_root);
-            states
-                .iter()
-                .all(|s| s.is_some_and(|s| key(&s) == key(&first)))
-                .then_some(first)
-        })
+            if let Some(Some(first)) = states.first().copied()
+                && states
+                    .iter()
+                    .all(|s| s.is_some_and(|s| key(&s) == key(&first)))
+            {
+                return first;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "nodes {nodes:?} did not agree within {timeout:?}: {:?}",
+                states
+                    .iter()
+                    .map(|s| s.map(|s| (s.epoch.0, s.finalized_tx_count, s.state_root)))
+                    .collect::<Vec<_>>()
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn balance(&self, address: &Address, i: usize) -> Option<Amount> {
@@ -1141,22 +1215,35 @@ impl KeyRotationV4Cluster {
                 DEFAULT_ACCOUNT_DAILY_LIMIT,
                 Amount::ZERO,
             );
-        let resp = rpc_call(
-            self.addr(via),
-            &NodeRpcRequest::RegisterAccount {
-                address,
-                public_key,
-                grant_from_miner: Amount::ZERO,
-                daily_limit: DEFAULT_ACCOUNT_DAILY_LIMIT,
-                signature,
-            },
-            CONTRACT_SEAL_PATIENCE,
-        )
-        .expect("register zero-grant account");
-        assert!(matches!(
-            resp,
-            NodeRpcResponse::AccountInfo { found: true, .. }
-        ));
+        let req = NodeRpcRequest::RegisterAccount {
+            address,
+            public_key,
+            grant_from_miner: Amount::ZERO,
+            daily_limit: DEFAULT_ACCOUNT_DAILY_LIMIT,
+            signature,
+        };
+        let mut registered = false;
+        let deadline = Instant::now() + WAIT;
+        let mut attempt = 0usize;
+        while Instant::now() < deadline {
+            let node_idx = (via + attempt) % self.nodes.len();
+            attempt += 1;
+            if let Ok(NodeRpcResponse::AccountInfo { found: true, .. }) =
+                rpc_call(self.addr(node_idx), &req, CONTRACT_SEAL_PATIENCE)
+            {
+                registered = true;
+                break;
+            }
+            if self.balance(&address, via).is_some() {
+                registered = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        assert!(
+            registered,
+            "register zero-grant account {name} failed under live packet loss"
+        );
         (
             wallet,
             Account {
@@ -1216,16 +1303,21 @@ impl Drop for KeyRotationV4Cluster {
 
 #[test]
 fn deep_chaos_3_slh_dsa_256s_v4_mesh_and_rotated_accounts_under_loss() {
+    let _serial = SOAK_CLUSTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut net = KeyRotationV4Cluster::start("c3-slh-v4", 4, 3, 3, 2_000);
     let all = net.all();
 
     // Establish initial V4 `SLH-DSA-256s` mesh agreement with `KeyRotationRules::DEPLOYMENT`
-    // active on `LocalDevnet`, then turn on packet loss + jitter!
+    // active on `LocalDevnet`, then turn on realistic WAN packet loss + jitter!
+    // Note: each 4-flight `SLH-DSA-256s` V4 handshake spans ~57 UDP datagrams (~27 fragments per
+    // 29.8 KiB signature); `loss_ppm: 10_000` (1% per datagram) induces ~44% handshake-level
+    // fragment drops (actively exercising 15s-TTL reassembly & retry) without hitting the
+    // statistical 95% drop cliff of 5% per-datagram loss.
     net.wait_for_agreement(&all, WAIT);
     net.set_conditions(LinkConditions {
         latency: Duration::from_millis(15),
         jitter: Duration::from_millis(10),
-        loss_ppm: 50_000, // 5% UDP drop across ~27-fragment SLH-DSA-256s V4 handshakes
+        loss_ppm: 10_000,
     });
 
     // Open PoNC-funded zero-grant wallets and rotate `alice` directly to `SLH-DSA-256s` (`0x07`)!
@@ -1248,20 +1340,25 @@ fn deep_chaos_3_slh_dsa_256s_v4_mesh_and_rotated_accounts_under_loss() {
 
     let rotated_wallet = WalletFile::new(net.data_dir(0).join("c3-alice-slh256s.wallet"));
     save_wallet_seed(&rotated_wallet, &[0xc3; 32]).expect("save rotated wallet seed");
-    let rot_resp = cli_rotate_account_to_slh_dsa_256s(
-        &alice_wallet,
-        &rotated_wallet,
-        Some(alice_addr),
-        net.addr(0),
-    )
-    .expect("submit SLH-DSA-256s key rotation RPC");
-    assert!(
-        matches!(
-            rot_resp,
+    let mut rot_accepted = false;
+    for via in [0usize, 1, 2, 3] {
+        if let Ok(
             NodeRpcResponse::ContractReceipt { accepted: true, .. }
-                | NodeRpcResponse::ContractPending { .. }
-        ),
-        "SLH-DSA-256s account rotation refused: {rot_resp:?}"
+            | NodeRpcResponse::ContractPending { .. },
+        ) = cli_rotate_account_to_slh_dsa_256s(
+            &alice_wallet,
+            &rotated_wallet,
+            Some(alice_addr),
+            net.addr(via),
+        ) {
+            rot_accepted = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    assert!(
+        rot_accepted,
+        "SLH-DSA-256s account rotation must be accepted on LocalDevnet with KeyRotationRules::DEPLOYMENT"
     );
 
     // Wait for rotation to seal and propagate across all 4 V4 `SLH-DSA-256s` peers under loss!

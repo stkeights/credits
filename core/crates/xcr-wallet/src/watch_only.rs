@@ -153,6 +153,7 @@ fn verify_remote_watch_balance_against_root(
     epoch: EpochId,
     state_root: Hash32,
     max_supply: Amount,
+    expected_key_record_commitment: Option<Hash32>,
 ) -> io::Result<(Amount, u64)> {
     let pin_key = derive_watch_pin_key(desc);
     // Read-only monotonic check BEFORE proof verification so a rogue node sending
@@ -206,6 +207,14 @@ fn verify_remote_watch_balance_against_root(
             "SECURITY ALERT: remote LightAccountProof balance exceeds circulating_supply",
         ));
     }
+    if let Some(expected_kr) = expected_key_record_commitment
+        && key_record_commitment != expected_kr
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SECURITY ALERT: remote LightAccountProof key_record_commitment does not match authenticated rotated KeyRecord!",
+        ));
+    }
     let leaf = StateLeaf {
         address: desc.account_address,
         public_key,
@@ -239,10 +248,17 @@ fn verify_remote_watch_balance(
     watch_file: &Path,
     desc: &WatchOnlyDescriptor,
     node_addr: SocketAddr,
+    expected_key_record_commitment: Option<Hash32>,
 ) -> io::Result<(Amount, u64, Amount)> {
     let (epoch, state_root, max_supply) = query_remote_status_root(node_addr)?;
     let (bal, nonce) = verify_remote_watch_balance_against_root(
-        watch_file, desc, node_addr, epoch, state_root, max_supply,
+        watch_file,
+        desc,
+        node_addr,
+        epoch,
+        state_root,
+        max_supply,
+        expected_key_record_commitment,
     )?;
     Ok((bal, nonce, max_supply))
 }
@@ -325,6 +341,7 @@ pub fn cli_watch_audit_report_certified(
         light_client.latest_epoch,
         light_client.latest_state_root,
         light_client.circulating_supply,
+        None,
     )?;
     let stealth_outputs = scan_watched_stealth_outputs_streaming(&desc, node_addr, options, true)?;
     let mut unspent_stealth_balance = Amount::ZERO;
@@ -366,7 +383,73 @@ pub fn cli_watch_audit_report_with_options(
     node_addr: SocketAddr,
     options: &StealthScanOptions,
 ) -> io::Result<WatchAuditReport> {
-    let desc = WatchOnlyDescriptor::load_watch_file(watch_file)?;
+    cli_watch_audit_report_for_account_with_options(watch_file, None, node_addr, options)
+}
+
+/// [`cli_watch_audit_report_with_options`] with optional explicit cross-wallet rotated
+/// `rotated_account` (`MD-18`, `RC1-H1`, `RC2-H1a`, `RC2-H1b`).
+///
+/// When `rotated_account == Some(acct)` and `acct != desc.account_address`, authenticates the
+/// rotated binding live via `GetKeyRecord(acct)` (requiring `rec.active_pubkey ==
+/// desc.account_pubkey`), skips querying the unregistered dummy pubkey-derived address, and on
+/// remote nodes cryptographically binds `key_record_commitment(&acct, Some(&rec))`,
+/// `authenticated_root == status.state_root`, `balance <= circulating_supply`, Merkle inclusion
+/// proof, and monotonic `<watch>.rootpin` verification directly to `acct`.
+pub fn cli_watch_audit_report_for_account_with_options(
+    watch_file: &Path,
+    rotated_account: Option<Address>,
+    node_addr: SocketAddr,
+    options: &StealthScanOptions,
+) -> io::Result<WatchAuditReport> {
+    let mut desc = WatchOnlyDescriptor::load_watch_file(watch_file)?;
+    let mut expected_key_record_commitment: Option<Hash32> = None;
+    if let Some(rotated_addr) = rotated_account
+        && rotated_addr != desc.account_address
+    {
+        if rotated_addr == Address::default() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rotated watch-only account address cannot be all-zero",
+            ));
+        }
+        match rpc_call(
+            node_addr,
+            &NodeRpcRequest::GetKeyRecord {
+                account: rotated_addr,
+            },
+            DEFAULT_RPC_TIMEOUT,
+        )? {
+            NodeRpcResponse::KeyRecordInfo {
+                account,
+                record: Some(rec),
+            } if account == rotated_addr && rec.active_pubkey == desc.account_pubkey => {
+                expected_key_record_commitment = Some(
+                    xcr_contracts::key_rotation::key_record_commitment(&rotated_addr, Some(&rec)),
+                );
+                desc.account_address = rotated_addr;
+            }
+            NodeRpcResponse::KeyRecordInfo { .. } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "SECURITY ALERT: rotated watch-only account binding could not be verified on-chain (missing or mismatched KeyRecord active public key).",
+                ));
+            }
+            NodeRpcResponse::Error(msg) => {
+                return Err(io::Error::other(format!(
+                    "SECURITY ALERT: rotated watch-only account binding could not be verified on-chain: {msg}"
+                )));
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "SECURITY ALERT: rotated watch-only account binding could not be verified on-chain (unexpected RPC reply: {other:?})."
+                    ),
+                ));
+            }
+        }
+    }
+
     let (account_found, mut account_balance, mut account_nonce) = match rpc_call(
         node_addr,
         &NodeRpcRequest::GetAccount {
@@ -401,8 +484,12 @@ pub fn cli_watch_audit_report_with_options(
                 "SECURITY ALERT: remote node reported account not found without a non-existence proof; refusing to report an unverified zero balance (query a trusted local node to confirm an unfunded account)",
             ));
         }
-        let (verified_bal, verified_nonce, max_supply) =
-            verify_remote_watch_balance(watch_file, &desc, node_addr)?;
+        let (verified_bal, verified_nonce, max_supply) = verify_remote_watch_balance(
+            watch_file,
+            &desc,
+            node_addr,
+            expected_key_record_commitment,
+        )?;
         account_balance = verified_bal;
         account_nonce = verified_nonce;
         remote_max_supply = Some(max_supply);
@@ -731,6 +818,192 @@ mod tests {
         assert!(csv_text.contains("45.000000000000"));
 
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rc2_h1_remote_rotated_watch_only_authenticates_key_record_commitment_and_blocks_forgeries() {
+        use std::fs;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        use std::time::Duration;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+        use xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT;
+        use xcr_state::AuthenticatedStateTree;
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_watch_rc2_h1_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let watch_file = dir.join("rotated.watch");
+
+        let seed = [0x61u8; 32];
+        let mut desc = WatchOnlyDescriptor::from_master_seed(&seed, Some("@rotated.xcr"));
+        desc.save_watch_file(&watch_file).unwrap();
+
+        let rotated_addr = Address::from_bytes([0xab; 32]);
+        let active_pk = desc.account_pubkey;
+        let rec = xcr_contracts::key_rotation::KeyRecord {
+            generation: 3,
+            active_pubkey: active_pk,
+            escape_root: None,
+            escape_signed_only: false,
+        };
+        let expected_kr_comm =
+            xcr_contracts::key_rotation::key_record_commitment(&rotated_addr, Some(&rec));
+        desc.account_address = rotated_addr;
+
+        let real_bal = Amount::from_credits(700).unwrap();
+        let supply = Amount::from_credits(1_000).unwrap();
+
+        let good_leaf = StateLeaf {
+            address: rotated_addr,
+            public_key: active_pk,
+            balance: real_bal,
+            nonce: 5,
+            daily_limit: DEFAULT_ACCOUNT_DAILY_LIMIT,
+            daily_spent: Amount::ZERO,
+            current_day: 0,
+            last_touched_epoch: EpochId(12),
+            key_record_commitment: expected_kr_comm,
+        };
+        let good_tree = AuthenticatedStateTree::build(vec![good_leaf]);
+        let (_, good_branch) = good_tree.prove(&rotated_addr).unwrap();
+
+        // Victim leaf with `Hash32::ZERO` key_record_commitment (unrotated victim spoofed by rogue remote node):
+        let victim_leaf = StateLeaf {
+            key_record_commitment: Hash32::ZERO,
+            ..good_leaf
+        };
+        let victim_tree = AuthenticatedStateTree::build(vec![victim_leaf]);
+        let (_, victim_branch) = victim_tree.prove(&rotated_addr).unwrap();
+
+        // Over-supply leaf:
+        let inflated_leaf = StateLeaf {
+            balance: Amount::from_credits(5_000).unwrap(),
+            ..good_leaf
+        };
+        let inflated_tree = AuthenticatedStateTree::build(vec![inflated_leaf]);
+        let (_, inflated_branch) = inflated_tree.prove(&rotated_addr).unwrap();
+
+        // mode 0 = victim mismatched key_record_commitment, 1 = wrong status state_root,
+        // mode 2 = balance > circulating_supply, 3 = valid Merkle-bound rotated proof
+        let mode = Arc::new(AtomicU8::new(0));
+        let mode_bg = Arc::clone(&mode);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let mut ep = DatagramEndpoint::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            0x7719_c201,
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        let node_addr = ep.local_addr();
+        let server = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                if pkt.frame.channel != ChannelTag::ClientRpcRequest {
+                    continue;
+                }
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let cur_mode = mode_bg.load(Ordering::SeqCst);
+                let resp = match req {
+                    NodeRpcRequest::GetStatus => {
+                        let root = match cur_mode {
+                            0 => victim_tree.root(),
+                            1 => Hash32::from_bytes([0x55; 32]),
+                            2 => inflated_tree.root(),
+                            _ => good_tree.root(),
+                        };
+                        NodeRpcResponse::Status {
+                            epoch: EpochId(12),
+                            state_root: root,
+                            circulating_supply: supply,
+                            total_burned: Amount::ZERO,
+                            finalized_tx_count: 1,
+                            validator_address: rotated_addr,
+                        }
+                    }
+                    NodeRpcRequest::GetLightAccountProof { address } => {
+                        assert_eq!(address, rotated_addr);
+                        let (leaf, root, branch_bytes) = match cur_mode {
+                            0 => (&victim_leaf, victim_tree.root(), victim_branch.to_bytes()),
+                            2 => (
+                                &inflated_leaf,
+                                inflated_tree.root(),
+                                inflated_branch.to_bytes(),
+                            ),
+                            _ => (&good_leaf, good_tree.root(), good_branch.to_bytes()),
+                        };
+                        NodeRpcResponse::LightAccountProof {
+                            found: true,
+                            authenticated_root: root,
+                            balance: leaf.balance,
+                            nonce: leaf.nonce,
+                            daily_limit: leaf.daily_limit,
+                            daily_spent: leaf.daily_spent,
+                            current_day: leaf.current_day,
+                            key_record_commitment: leaf.key_record_commitment,
+                            public_key: leaf.public_key,
+                            last_touched_epoch: leaf.last_touched_epoch,
+                            inclusion_proof_bytes: branch_bytes,
+                        }
+                    }
+                    other => panic!("unexpected RPC in rc2_h1 test: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        // 0: Forged GetKeyRecord against unrotated victim's Merkle-proved StateLeaf MUST fail:
+        mode.store(0, Ordering::SeqCst);
+        let err_kr =
+            verify_remote_watch_balance(&watch_file, &desc, node_addr, Some(expected_kr_comm))
+                .expect_err("mismatched Merkle-committed key_record_commitment must fail closed");
+        assert!(
+            err_kr.to_string().contains("key_record_commitment"),
+            "err_kr={err_kr}"
+        );
+
+        // 1: LightAccountProof authenticated_root != GetStatus state_root MUST fail:
+        mode.store(1, Ordering::SeqCst);
+        let err_root =
+            verify_remote_watch_balance(&watch_file, &desc, node_addr, Some(expected_kr_comm))
+                .expect_err("mismatched status state_root must fail closed");
+        assert!(
+            err_root.to_string().contains("status root"),
+            "err_root={err_root}"
+        );
+
+        // 2: Balance exceeding circulating_supply MUST fail:
+        mode.store(2, Ordering::SeqCst);
+        let err_sup =
+            verify_remote_watch_balance(&watch_file, &desc, node_addr, Some(expected_kr_comm))
+                .expect_err("balance exceeding circulating_supply must fail closed");
+        assert!(
+            err_sup.to_string().contains("circulating_supply"),
+            "err_sup={err_sup}"
+        );
+
+        // 3: Valid Merkle-bound rotated proof passes and pins monotonic root:
+        mode.store(3, Ordering::SeqCst);
+        let (bal, nonce, max_sup) =
+            verify_remote_watch_balance(&watch_file, &desc, node_addr, Some(expected_kr_comm))
+                .expect("valid Merkle-committed rotated proof must pass");
+        assert_eq!(bal, real_bal);
+        assert_eq!(nonce, 5);
+        assert_eq!(max_sup, supply);
+
+        stop.store(true, Ordering::Relaxed);
         let _ = server.join();
         let _ = fs::remove_dir_all(&dir);
     }

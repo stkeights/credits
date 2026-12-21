@@ -75,7 +75,7 @@ pub(crate) fn cmd_pay_free(opts: &CliOpts) {
             message,
         }) => {
             println!("Zero-Fee Pay   : {accepted} ({})", clean_term(&message));
-            explain_deposit_filter_refusal(accepted, &message, &recipient, node_addr);
+            explain_deposit_filter_refusal(opts, accepted, &message, &recipient, node_addr);
             println!("Paid Amount    : {}", amount.format_symbolic());
             println!("Tx ID          : {contract_id}");
             println!("WAL State Root : {new_state_root}");

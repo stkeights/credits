@@ -1989,6 +1989,18 @@ impl NodeState {
                 .get(addr)
                 .is_some_and(|a| !a.is_zero())
         });
+        let live_anns = &self.durability.stealth_announcements;
+        self.durability
+            .stealth_hot_order
+            .retain(|a| live_anns.contains_key(a));
+        let live_memos = &self.durability.stealth_memos;
+        self.durability
+            .stealth_memos_order
+            .retain(|a| live_memos.contains_key(a));
+        let live_v3 = &self.durability.stealth_v3_meta;
+        self.durability
+            .stealth_v3_meta_order
+            .retain(|k| live_v3.contains_key(k));
         let live_utxos = &self.durability.ledger.stealth_utxos;
         self.durability
             .stealth_log

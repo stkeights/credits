@@ -1354,6 +1354,20 @@ impl NodeState {
                     self.durability
                         .stealth_v3_meta
                         .retain(|(addr, _), _| addr != one_time_address);
+                    if !in_open_group {
+                        let live_anns = &self.durability.stealth_announcements;
+                        self.durability
+                            .stealth_hot_order
+                            .retain(|a| live_anns.contains_key(a));
+                        let live_memos = &self.durability.stealth_memos;
+                        self.durability
+                            .stealth_memos_order
+                            .retain(|a| live_memos.contains_key(a));
+                        let live_v3 = &self.durability.stealth_v3_meta;
+                        self.durability
+                            .stealth_v3_meta_order
+                            .retain(|k| live_v3.contains_key(k));
+                    }
                 }
                 for (addr, (eph, vt, kem_ct)) in new_anns {
                     if in_open_group {

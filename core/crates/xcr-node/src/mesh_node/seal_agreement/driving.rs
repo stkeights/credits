@@ -394,13 +394,11 @@ impl<'a> SealCommitTx<'a> {
         );
         let next_epoch = EpochId(seal_epoch.0.saturating_add(1));
         let sealing_rules = *node.config.rules.rules_at(seal_epoch);
+        // [RB3-M1]: Mirror `EpochSealCommitPlan::hygiene_excluded_accounts` strictly
+        // (`reserved` + `reward_and_relay_addrs`, NEVER `comm.members()`), so a cold-evicted
+        // carried-over committee member is promoted and archived identically to full-RAM nodes!
         let mut archival_excluded = reserved.clone();
         archival_excluded.extend(reward_and_relay_addrs.iter().copied());
-        if let Some(comm) = &node.consensus.committee {
-            for member in comm.members() {
-                archival_excluded.insert(member.address);
-            }
-        }
         let _ = xcr_ledger_executor::hygiene::promote_cold_accounts_for_seal_execution(
             &mut node.durability.ledger,
             &reserved,

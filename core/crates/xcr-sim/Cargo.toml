@@ -8,23 +8,23 @@ repository.workspace = true
 description = "Deterministic long-horizon simulations of the Credits (XCR) economic and permanent rules over 1,000 years and more (docs/TESTING.md §5)."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
-xcr-ponc = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
+xcr-ponc = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
 
 [dev-dependencies]
-xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
-xcr-epoch-kernel = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
+xcr-epoch-kernel = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
 xcr-p2p = { path = "../xcr-p2p" }
 xcr-secrets = { path = "../xcr-secrets" }
 xcr-self-update = { path = "../xcr-self-update" }
-xcr-stark = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
-xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
-xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
-xcr-state-transition = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
+xcr-stark = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
+xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
+xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
+xcr-state-transition = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
 xcr-wal-store = { path = "../xcr-wal-store" }
-xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "d6314fd4becabdb1009b9ac9566dfe8c40d2f24e" }
+xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
 
 [lints]
 workspace = true

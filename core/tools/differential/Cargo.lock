@@ -558,13 +558,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "xcr-codec"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-protocol.git?rev=e718278ab7ec546d856034662a823fb676477622#e718278ab7ec546d856034662a823fb676477622"
+
+[[package]]
 name = "xcr-crypto"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#4c86034fe9f63781e54f038e3a1c746420e1b112"
+source = "git+https://github.com/xcr-org/xcr-protocol.git?rev=e718278ab7ec546d856034662a823fb676477622#e718278ab7ec546d856034662a823fb676477622"
 dependencies = [
- "xcr-os-rng",
- "xcr-types",
+ "xcr-codec",
+ "xcr-csprng",
+ "xcr-primitives",
 ]
+
+[[package]]
+name = "xcr-csprng"
+version = "0.5.7"
+source = "git+https://github.com/xcr-org/xcr-protocol.git?rev=e718278ab7ec546d856034662a823fb676477622#e718278ab7ec546d856034662a823fb676477622"
 
 [[package]]
 name = "xcr-differential"
@@ -585,14 +596,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "xcr-os-rng"
+name = "xcr-primitives"
 version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#4c86034fe9f63781e54f038e3a1c746420e1b112"
-
-[[package]]
-name = "xcr-types"
-version = "0.5.7"
-source = "git+https://github.com/xcr-org/xcr-protocol.git#4c86034fe9f63781e54f038e3a1c746420e1b112"
+source = "git+https://github.com/xcr-org/xcr-protocol.git?rev=e718278ab7ec546d856034662a823fb676477622#e718278ab7ec546d856034662a823fb676477622"
 
 [[package]]
 name = "zeroize"

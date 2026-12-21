@@ -548,23 +548,25 @@ pub(crate) fn cmd_state_commitment(opts: &CliOpts) {
     }
 }
 
+/// Resolves the optional `--address` filter for `transport-locators` via the role-scoped
+/// query handle-pin anchor (`RB2-H5`, `RB3-M2`).
+pub(crate) fn resolve_transport_locator_filter(
+    opts: &CliOpts,
+) -> std::io::Result<Option<xcr_primitives::Address>> {
+    if opts.address_arg.trim().is_empty() {
+        return Ok(None);
+    }
+    opts.call_rpc(|peer| {
+        crate::session::resolve_scoped_query_account_address(opts, &opts.address_arg, peer)
+    })
+    .map(Some)
+}
+
 /// `xcr-cli transport-locators [--address <node-address>]`: queries signed transport locator
 /// records (`NodeRpcRequest::GetTransportLocators`, tag `238`).
 pub(crate) fn cmd_transport_locators(opts: &CliOpts) {
-    let filter_node = if opts.address_arg.trim().is_empty() {
-        None
-    } else {
-        Some(
-            opts.call_rpc(|peer| {
-                xcr_cli::cli_resolve_account_address_for_wallet(
-                    Some(opts.wallet_path.path()),
-                    &opts.address_arg,
-                    peer,
-                )
-            })
-            .unwrap_or_else(|e| fail(&format!("transport-locators invalid --address: {e}"))),
-        )
-    };
+    let filter_node = resolve_transport_locator_filter(opts)
+        .unwrap_or_else(|e| fail(&format!("transport-locators invalid --address: {e}")));
     match opts.call_rpc(|peer| cli_get_transport_locators(filter_node, peer)) {
         Ok(records) => {
             println!("Transport Locators    : {} record(s)", records.len());

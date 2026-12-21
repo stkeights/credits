@@ -137,7 +137,11 @@ impl NodeState {
                 };
                 self.durability.stealth_announcements.remove(&evict_addr);
                 self.durability.stealth_extra_candidates.remove(&evict_addr);
-                self.durability.stealth_memos.remove(&evict_addr);
+                if self.durability.stealth_memos.remove(&evict_addr).is_some()
+                    && self.durability.stealth_memos_order.front() == Some(&evict_addr)
+                {
+                    self.durability.stealth_memos_order.pop_front();
+                }
                 if !self
                     .durability
                     .ledger
@@ -145,10 +149,44 @@ impl NodeState {
                     .get(&evict_addr)
                     .is_some_and(|amt| !amt.is_zero())
                 {
+                    let before_v3 = self.durability.stealth_v3_meta.len();
                     self.durability
                         .stealth_v3_meta
                         .retain(|(addr, _), _| *addr != evict_addr);
+                    if self.durability.stealth_v3_meta.len() < before_v3 {
+                        while self
+                            .durability
+                            .stealth_v3_meta_order
+                            .front()
+                            .is_some_and(|(addr, _)| *addr == evict_addr)
+                        {
+                            self.durability.stealth_v3_meta_order.pop_front();
+                        }
+                    }
                 }
+            }
+            // Amortized O(1) compaction (`RB4` / `RB3-H2`): reclaim stale non-head evictions in
+            // `stealth_memos_order` and `stealth_v3_meta_order` so neither queue grows unboundedly
+            // under steady-state capacity eviction between epoch seals.
+            if self.durability.stealth_memos.is_empty() {
+                self.durability.stealth_memos_order.clear();
+            } else if self.durability.stealth_memos_order.len()
+                > self.durability.stealth_memos.len().saturating_mul(2)
+            {
+                let live_memos = &self.durability.stealth_memos;
+                self.durability
+                    .stealth_memos_order
+                    .retain(|a| live_memos.contains_key(a));
+            }
+            if self.durability.stealth_v3_meta.is_empty() {
+                self.durability.stealth_v3_meta_order.clear();
+            } else if self.durability.stealth_v3_meta_order.len()
+                > self.durability.stealth_v3_meta.len().saturating_mul(2)
+            {
+                let live_v3 = &self.durability.stealth_v3_meta;
+                self.durability
+                    .stealth_v3_meta_order
+                    .retain(|k| live_v3.contains_key(k));
             }
             if self.durability.stealth_memos.len() >= MAX_HOT_STEALTH_CACHE {
                 self.durability.stealth_memos.retain(|addr, _| {
@@ -158,6 +196,10 @@ impl NodeState {
                         .get(addr)
                         .is_some_and(|amt| !amt.is_zero())
                 });
+                let live_memos = &self.durability.stealth_memos;
+                self.durability
+                    .stealth_memos_order
+                    .retain(|a| live_memos.contains_key(a));
             }
             self.durability.stealth_announcements.insert(
                 one_time_address,
@@ -308,6 +350,10 @@ impl NodeState {
             self.durability
                 .stealth_memos
                 .retain(|a, _| utxos.get(a).is_some_and(|amt| !amt.is_zero()));
+            let live_memos = &self.durability.stealth_memos;
+            self.durability
+                .stealth_memos_order
+                .retain(|a| live_memos.contains_key(a));
             while self.durability.stealth_memos.len() >= max_hot {
                 let evict = self
                     .durability
@@ -324,9 +370,9 @@ impl NodeState {
         self.durability.stealth_memos_order.push_back(addr);
     }
 
-    /// Prunes already-spent stealth addresses from `stealth_memos`, `stealth_v3_meta`, and disk
-    /// sidecar offset indices without dropping any active unspent `janus_tag`s (`S1-04`, `S4-10`,
-    /// `RB1-H4`).
+    /// Prunes already-spent stealth addresses from `stealth_memos`, `stealth_v3_meta`, their
+    /// bounded FIFO eviction queues (`RB3-H2`), and disk sidecar offset indices without dropping
+    /// any active unspent `janus_tag`s (`S1-04`, `S4-10`, `RB1-H4`).
     pub(super) fn prune_spent_stealth_sidecars(&mut self) {
         let utxos = &self.durability.ledger.stealth_utxos;
         self.durability
@@ -335,6 +381,18 @@ impl NodeState {
         self.durability
             .stealth_v3_meta
             .retain(|(addr, _), _| utxos.get(addr).is_some_and(|amt| !amt.is_zero()));
+        let live_anns = &self.durability.stealth_announcements;
+        self.durability
+            .stealth_hot_order
+            .retain(|a| live_anns.contains_key(a));
+        let live_memos = &self.durability.stealth_memos;
+        self.durability
+            .stealth_memos_order
+            .retain(|a| live_memos.contains_key(a));
+        let live_v3 = &self.durability.stealth_v3_meta;
+        self.durability
+            .stealth_v3_meta_order
+            .retain(|k| live_v3.contains_key(k));
         self.durability
             .stealth_log
             .retain_live_sidecar_indices(|addr| utxos.get(addr).is_some_and(|amt| !amt.is_zero()));
