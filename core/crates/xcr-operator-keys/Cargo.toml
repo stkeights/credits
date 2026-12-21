@@ -22,6 +22,6 @@ path = "src/bin/xcr-keys.rs"
 workspace = true
 
 [dependencies]
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git" }
-xcr-release = { git = "https://github.com/xcr-org/xcr-core.git" }
-xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
+xcr-release = { git = "https://github.com/xcr-org/xcr-core.git", rev = "7462c5429197c0bba08f112042b4f8eb0e80cf09" }
+xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "7462c5429197c0bba08f112042b4f8eb0e80cf09" }

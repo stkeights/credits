@@ -60,14 +60,6 @@ private = { ignore = false }
 multiple-versions = "deny"
 wildcards = "deny"
 allow-wildcard-paths = true
-# Transient: xcr-core#fbd452be pins xcr-protocol by `rev = ...` while xcr-keys follows the default
-# branch (`308fb2b`), producing two lock entries for the exact same commit (36e1edbc). Remove once
-# xcr-core pushes its matching unpinned manifests or all repos pin the same release tag.
-skip = [
-    { crate = "xcr-crypto@0.5.7" },
-    { crate = "xcr-csprng@0.5.7" },
-    { crate = "xcr-primitives@0.5.7" },
-]
 
 [sources]
 unknown-registry = "deny"

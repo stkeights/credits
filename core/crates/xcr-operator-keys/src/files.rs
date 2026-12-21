@@ -13,9 +13,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-use xcr_crypto::operator_keys::{
-    SEED_FILE_LEN, encode_node_key_bytes, encode_wallet_seed_bytes,
-};
+use xcr_crypto::operator_keys::{SEED_FILE_LEN, encode_node_key_bytes, encode_wallet_seed_bytes};
 
 /// Writes a plain wallet (`XCRSEED1`) or refuses because `path` is already there.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -113,10 +111,11 @@ mod tests {
     fn a_new_file_holds_the_seed_and_a_second_write_is_refused() {
         let dir = std::env::temp_dir().join(format!("xcr-keys-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
         let wallet = dir.join("account.wallet");
         let seed = [7u8; 32];
         write_wallet(&wallet, &seed).unwrap();
+        assert!(xcr_secrets::is_owner_only(&dir));
+        assert!(xcr_secrets::is_owner_only(&wallet));
         let raw = fs::read(&wallet).unwrap();
         assert_eq!(&raw[..8], b"XCRSEED1");
         assert_eq!(&raw[8..], &seed);

@@ -28,8 +28,9 @@ pub use xcr_crypto::operator_keys::{derive_authentication, derive_classical, der
 
 #[allow(unused_imports)]
 pub use xcr_crypto::operator_keys::{
-    OperatorKeys, PHRASE_KDF, derive_authentication_with, derive_classical_with, derive_enroll_with,
-    derive_operator_keys as derive, derive_operator_keys_with as derive_with, phrase_digest,
+    OperatorKeys, PHRASE_KDF, derive_authentication_with, derive_classical_with,
+    derive_enroll_with, derive_operator_keys as derive, derive_operator_keys_with as derive_with,
+    phrase_digest,
 };
 
 #[cfg(test)]
