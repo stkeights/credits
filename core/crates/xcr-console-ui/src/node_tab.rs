@@ -60,24 +60,24 @@ pub(crate) fn draw_node_body(
     };
 
     let hero_inner = cw.saturating_sub(6);
+    let right_pair = (cw >= 72).then(|| {
+        let epoch_txt = match snap.net {
+            Some(n) => format!("Epoch {} ", group(n.epoch)),
+            None => "Mesh offline ".to_owned(),
+        };
+        let rpc_txt = status
+            .rpc
+            .as_deref()
+            .map(sanitize_display_text)
+            .filter(|r| !r.is_empty())
+            .map_or_else(|| "RPC inactive ".to_owned(), |r| format!("RPC {r} "));
+        (epoch_txt, rpc_txt)
+    });
+    let right_reserve = right_pair.as_ref().map_or(0, |(epoch_txt, rpc_txt)| {
+        str_display_width(epoch_txt).max(str_display_width(rpc_txt)) + 1
+    });
+    let left_max = hero_inner.saturating_sub(right_reserve);
     if hero_h >= 4 {
-        let right_pair = (cw >= 72).then(|| {
-            let epoch_txt = match snap.net {
-                Some(n) => format!("Epoch {} ", group(n.epoch)),
-                None => "Mesh offline ".to_owned(),
-            };
-            let rpc_txt = status
-                .rpc
-                .as_deref()
-                .map(sanitize_display_text)
-                .filter(|r| !r.is_empty())
-                .map_or_else(|| "RPC inactive ".to_owned(), |r| format!("RPC {r} "));
-            (epoch_txt, rpc_txt)
-        });
-        let right_reserve = right_pair.as_ref().map_or(0, |(epoch_txt, rpc_txt)| {
-            str_display_width(epoch_txt).max(str_display_width(rpc_txt)) + 1
-        });
-        let left_max = hero_inner.saturating_sub(right_reserve);
         canvas.put_str(cx + 3, y, left_max, "THIS COMPUTER", HERO_MUTED, false);
         canvas.put_str(cx + 3, y + 1, left_max, &hero_title, WHITE, true);
         canvas.put_str(
@@ -93,15 +93,19 @@ pub(crate) fn draw_node_body(
             canvas.put_spans_right(cx + cw - 2, y + 2, &[Span::plain(rpc_txt, HERO_MUTED)]);
         }
     } else {
-        canvas.put_str(cx + 2, y, hero_inner, &hero_title, WHITE, true);
+        canvas.put_str(cx + 2, y, left_max, &hero_title, WHITE, true);
         canvas.put_str(
             cx + 2,
             y + 1,
-            hero_inner,
+            left_max,
             &clean_reward_line,
             HERO_MUTED,
             false,
         );
+        if let Some((epoch_txt, rpc_txt)) = right_pair {
+            canvas.put_spans_right(cx + cw - 2, y, &[Span::bold(epoch_txt, WHITE)]);
+            canvas.put_spans_right(cx + cw - 2, y + 1, &[Span::plain(rpc_txt, HERO_MUTED)]);
+        }
     }
     y += hero_h + usize::from(rows >= 36);
 
@@ -154,7 +158,7 @@ pub(crate) fn draw_node_body(
         y += 1;
     }
 
-    let actions_h = action_rows_needed(cw.saturating_sub(4), NODE_ACTIONS.len());
+    let actions_h = action_rows_needed(cw.saturating_sub(2), NODE_ACTIONS.len());
     let bottom_gap = usize::from(rows >= 38);
     let body_end = rows.saturating_sub(1 + actions_h + bottom_gap);
 

@@ -19,7 +19,7 @@ use xcr_console_wallet::{
     self as wallet_ops, MobileLightClient, PoolScanOptions, ReceiveInfo, SignatureScheme,
     StealthScanOptions,
 };
-use xcr_types::{Amount, Hash32};
+use xcr_primitives::{Amount, Hash32};
 
 use crate::state::{
     TuiOptions, current_unix_secs, run_tui_with_options, sanitize_untrusted_multiline,
@@ -79,12 +79,12 @@ Desktop & CLI commands:
                       Cross-check @handle.xcr across >=2 peers to detect equivocation
   sponsor-fee <beneficiary> <max_fee_xcr> [valid_secs]
                       Issue a canonical xcrsponsor1:... IFR-06 fee-sponsorship voucher
-  verify-sponsor <xcrsponsor1:...>
-                      Verify a signed fee-sponsorship voucher against active chain & clock
-  sponsor-register-account <voucher> [--daily-limit <xcr>]
-                      Open a zero-balance account using an IFR-06 sponsor voucher (RPC 221)
-  sponsor-register-handle <@handle.xcr> <voucher> [--fee <xcr>]
-                      Register @handle.xcr with fees paid by an IFR-06 sponsor voucher (RPC 222)
+  verify-sponsor [xcrsponsor1:...| -]
+                      Verify a signed fee-sponsorship voucher against active chain & clock (use '-' for stdin)
+  sponsor-register-account <voucher|-> [--daily-limit <xcr>]
+                      Open a zero-balance account using an IFR-06 sponsor voucher (RPC 221; '-' reads stdin)
+  sponsor-register-handle <@handle.xcr> <voucher|-> [--fee <xcr>]
+                      Register @handle.xcr with fees paid by an IFR-06 sponsor voucher (RPC 222; '-' reads stdin)
   heartbeat-schedule <first_epoch> <interval_epochs> <count> <out_path>
                       Export zero-secret XCRHBS01 watch-only pre-signed heartbeat schedule
   heartbeat-submit <schedule_path>
@@ -136,8 +136,8 @@ Constitutional Holder Consent (`UPGRADES.md §12`), & Stage-2 Node RPCs (`235–
   fiat-escrow-inspect <xcrfiat1_...>  Inspect & verify a 2-of-3 fiat escrow ticket for active network
   fiat-escrow-buyer-sign <xcrfiat1_...>
                                       Buyer: sign happy-path payout for a verified fiat escrow ticket
-  fiat-escrow-release <xcrfiat1_...> <buyer_cosig_hex>
-                                      Seller: verify buyer co-sig and release 2-of-3 fiat escrow
+  fiat-escrow-release <xcrfiat1_...> [buyer_cosig_hex|-]
+                                      Seller: verify buyer co-sig and release 2-of-3 fiat escrow ('-'/omitted reads stdin)
   offline-set-aside <xcr> [days]      Lock XCR into an offline allowance (1, 3, 7, or 30 days)
   offline-pay <to> <xcr>              Sign an xcroffline1_... payment offline (zero network)
   offline-accept <xcroffline1_...|->  Verify & accept an incoming offline payment
@@ -172,11 +172,12 @@ Headless server, P2P Canary self-update & maintenance commands:
     )
 }
 
-/// Parses interactive TUI launch flags (`--wallet`, `--miner` / `--node`, `--no-rain`),
-/// returning `Some((tab, no_rain))` or `None` if arguments belong to another command or conflict.
-pub(crate) fn parse_tui_launch_args(args: &[&str]) -> Option<(AppTab, bool)> {
+/// Parses interactive TUI launch flags (`--wallet`, `--miner` / `--node`, `--no-rain`, `--snapshot`),
+/// returning `Some((tab, no_rain, snapshot))` or `None` if arguments belong to another command or conflict.
+pub(crate) fn parse_tui_launch_args_full(args: &[&str]) -> Option<(AppTab, bool, bool)> {
     let mut tab: Option<AppTab> = None;
     let mut no_rain = false;
+    let mut snapshot = false;
     for &arg in args {
         match arg {
             "--wallet" => {
@@ -194,10 +195,19 @@ pub(crate) fn parse_tui_launch_args(args: &[&str]) -> Option<(AppTab, bool)> {
             "--no-rain" => {
                 no_rain = true;
             }
+            "--snapshot" => {
+                snapshot = true;
+            }
             _ => return None,
         }
     }
-    Some((tab.unwrap_or(AppTab::Wallet), no_rain))
+    Some((tab.unwrap_or(AppTab::Wallet), no_rain, snapshot))
+}
+
+#[cfg(test)]
+pub(crate) fn parse_tui_launch_args(args: &[&str]) -> Option<(AppTab, bool)> {
+    let (tab, no_rain, snapshot) = parse_tui_launch_args_full(args)?;
+    (!snapshot).then_some((tab, no_rain))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -547,8 +557,10 @@ pub fn console_main() -> ExitCode {
     }
 
     let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
-    if let Some((tab, no_rain)) = parse_tui_launch_args(&arg_refs) {
-        return run_tui_with_options(tab, TuiOptions::from_env(no_rain));
+    if let Some((tab, no_rain, snapshot)) = parse_tui_launch_args_full(&arg_refs) {
+        let mut opts = TuiOptions::from_env(no_rain);
+        opts.snapshot = snapshot;
+        return run_tui_with_options(tab, opts);
     }
 
     let mut args = arg_refs.into_iter();
@@ -612,17 +624,26 @@ pub fn console_main() -> ExitCode {
             }
         }
         Some("status") => {
-            if args.next().is_some() {
-                return print_usage();
-            }
+            let json = match args.next() {
+                None => false,
+                Some("--json") if args.next().is_none() => true,
+                Some(bad) => {
+                    return print_cli_error(&format!("unexpected flag '{bad}' for 'status'"));
+                }
+            };
             let layout = Layout::from_env().with_live_server_node_dir();
             let st = xcr_console_node::status_at(&layout);
-            if st.running {
+            let cutover = (!st.running)
+                .then(|| xcr_console_node::detect_cutover_testnet_daemon(&layout))
+                .flatten();
+            if json {
+                println!("{}", format_status_json(&st, cutover.as_ref()));
+            } else if st.running {
                 match st.pid {
                     Some(pid) => println!("running pid={pid}"),
                     None => println!("running"),
                 }
-            } else if let Some(cutover) = xcr_console_node::detect_cutover_testnet_daemon(&layout) {
+            } else if let Some(cutover) = cutover {
                 match cutover.pid {
                     Some(pid) => println!(
                         "running pid={pid} (cutover testnet daemon in {})",
@@ -646,16 +667,24 @@ pub fn console_main() -> ExitCode {
             cli_network(&Layout::from_env(), action)
         }
         Some("address") => {
-            if args.next().is_some() {
-                return print_usage();
-            }
-            cli_print_address()
+            let json = match args.next() {
+                None => false,
+                Some("--json") if args.next().is_none() => true,
+                Some(bad) => {
+                    return print_cli_error(&format!("unexpected flag '{bad}' for 'address'"));
+                }
+            };
+            cli_print_address(json)
         }
         Some("balance") => {
-            if args.next().is_some() {
-                return print_usage();
-            }
-            cli_print_balance()
+            let json = match args.next() {
+                None => false,
+                Some("--json") if args.next().is_none() => true,
+                Some(bad) => {
+                    return print_cli_error(&format!("unexpected flag '{bad}' for 'balance'"));
+                }
+            };
+            cli_print_balance(json)
         }
         Some("send" | "pay") => {
             let rest: Vec<&str> = args.collect();
@@ -721,9 +750,7 @@ pub fn console_main() -> ExitCode {
             cli_sponsor_fee(beneficiary, max_fee, valid_secs)
         }
         Some("verify-sponsor") => {
-            let Some(voucher) = args.next() else {
-                return print_usage();
-            };
+            let voucher = args.next();
             if args.next().is_some() {
                 return print_usage();
             }
@@ -796,10 +823,14 @@ pub fn console_main() -> ExitCode {
             cli_reward_split(spec)
         }
         Some("readiness" | "genesis-readiness") => {
-            if args.next().is_some() {
-                return print_usage();
-            }
-            cli_readiness()
+            let json = match args.next() {
+                None => false,
+                Some("--json") if args.next().is_none() => true,
+                Some(bad) => {
+                    return print_cli_error(&format!("unexpected flag '{bad}' for 'readiness'"));
+                }
+            };
+            cli_readiness(json)
         }
         Some("pair-receive") => {
             let rest: Vec<&str> = args.collect();
@@ -1074,13 +1105,14 @@ pub fn console_main() -> ExitCode {
             cli_fiat_escrow_buyer_sign(ticket)
         }
         Some("fiat-escrow-release") => {
-            let (Some(ticket), Some(cosig_hex)) = (args.next(), args.next()) else {
+            let Some(ticket) = args.next() else {
                 return print_usage();
             };
+            let cosig_arg = args.next();
             if args.next().is_some() {
                 return print_usage();
             }
-            cli_fiat_escrow_release(ticket, cosig_hex)
+            cli_fiat_escrow_release(ticket, cosig_arg)
         }
         Some("offline-set-aside") => {
             let Some(amount) = args.next() else {
@@ -1205,13 +1237,118 @@ pub fn console_main() -> ExitCode {
             println!("{}", usage_text());
             ExitCode::SUCCESS
         }
-        _ => print_usage(),
+        Some(unknown) => print_cli_error(&format!("unknown command or flag '{unknown}'")),
+        None => print_cli_error("invalid command arguments"),
     }
 }
 
-fn print_usage() -> ExitCode {
-    eprintln!("{}", usage_text());
+/// Prints a concise 2-line error + hint instead of dumping 140 lines of usage on typos/unknown flags.
+pub(crate) fn format_cli_error_message(reason: &str) -> String {
+    format!(
+        "error: {}\nRun 'xcr-console --help' for usage.",
+        sanitize_untrusted_text(reason)
+    )
+}
+
+fn print_cli_error(reason: &str) -> ExitCode {
+    eprintln!("{}", format_cli_error_message(reason));
     ExitCode::from(2)
+}
+
+fn print_usage() -> ExitCode {
+    print_cli_error("invalid arguments")
+}
+
+/// Minimal zero-dependency JSON string escaper for `--json` read-only CLI inspection output.
+pub(crate) fn json_escape(raw: &str) -> String {
+    let clean = sanitize_untrusted_text(raw);
+    let mut out = String::with_capacity(clean.len() + 2);
+    out.push('"');
+    for ch in clean.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_opt_str(v: Option<&str>) -> String {
+    match v {
+        Some(s) => json_escape(s),
+        None => "null".to_owned(),
+    }
+}
+
+pub(crate) fn format_status_json(
+    st: &xcr_console_node::NodeStatus,
+    cutover: Option<&xcr_console_node::CutoverDaemonInfo>,
+) -> String {
+    let running = st.running || cutover.is_some();
+    let pid_json = st
+        .pid
+        .or_else(|| cutover.and_then(|c| c.pid))
+        .map_or_else(|| "null".to_owned(), |p| p.to_string());
+    let rpc_str = st.rpc.map(|a| a.to_string());
+    let cutover_dir = cutover.map(|c| c.data_dir.display().to_string());
+    format!(
+        "{{\"running\":{running},\"pid\":{pid_json},\"network\":{},\"rpc\":{},\"reward_routing\":{},\"cutover_testnet_dir\":{}}}",
+        json_escape(&st.network),
+        json_opt_str(rpc_str.as_deref()),
+        json_escape(&st.reward_line),
+        json_opt_str(cutover_dir.as_deref()),
+    )
+}
+
+pub(crate) fn format_address_json(info: &ReceiveInfo, scheme_badge: Option<&str>) -> String {
+    format!(
+        "{{\"handle\":{},\"short_code\":{},\"shielded\":{},\"address\":{},\"stealth\":{},\"signing_scheme\":{}}}",
+        json_opt_str(info.handle.as_deref()),
+        json_opt_str(info.short_code.as_deref()),
+        json_opt_str(info.shielded.as_deref()),
+        json_escape(&info.address),
+        json_opt_str(info.stealth.as_deref()),
+        json_opt_str(scheme_badge),
+    )
+}
+
+pub(crate) fn format_balance_json(network: &str, profile: &str, summary_line: &str) -> String {
+    format!(
+        "{{\"network\":{},\"profile\":{},\"summary\":{}}}",
+        json_escape(network),
+        json_escape(profile),
+        json_escape(summary_line),
+    )
+}
+
+pub(crate) fn format_readiness_json(report: &xcr_console_node::ReadinessReport) -> String {
+    let checks: Vec<String> = report
+        .checks
+        .iter()
+        .map(|c| {
+            format!(
+                "{{\"label\":{},\"ok\":{},\"detail\":{}}}",
+                json_escape(c.label),
+                c.ok,
+                json_escape(&c.detail)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"network\":{},\"all_ready\":{},\"checks\":[{}]}}",
+        json_escape(&report.network),
+        report.all_ready,
+        checks.join(","),
+    )
 }
 
 pub(crate) fn format_cli_address_lines(info: &ReceiveInfo) -> Vec<String> {
@@ -1314,14 +1451,18 @@ pub(crate) fn cli_network(layout: &Layout, action: NetworkCliAction) -> ExitCode
     }
 }
 
-fn cli_print_address() -> ExitCode {
+fn cli_print_address(json: bool) -> ExitCode {
     let layout = Layout::from_env().with_live_server_node_dir();
     if wallet_ops::is_active_profile_watch_only(&layout) {
         let empty = xcr_sdk::ZeroizingPassphrase::new(String::new());
         return match wallet_ops::receive_address(&layout, &empty) {
             Ok(info) => {
-                for line in format_cli_address_lines(&info) {
-                    println!("{line}");
+                if json {
+                    println!("{}", format_address_json(&info, Some("watch-only")));
+                } else {
+                    for line in format_cli_address_lines(&info) {
+                        println!("{line}");
+                    }
                 }
                 ExitCode::SUCCESS
             }
@@ -1344,11 +1485,15 @@ fn cli_print_address() -> ExitCode {
     };
     match wallet_ops::receive_address_with_seed(&layout, &seed, role) {
         Ok(info) => {
-            for line in format_cli_address_lines(&info) {
-                println!("{line}");
-            }
             let badge = wallet_ops::active_account_scheme_badge(&layout, role);
-            println!("Signing scheme: {}", sanitize_untrusted_text(&badge));
+            if json {
+                println!("{}", format_address_json(&info, Some(&badge)));
+            } else {
+                for line in format_cli_address_lines(&info) {
+                    println!("{line}");
+                }
+                println!("Signing scheme: {}", sanitize_untrusted_text(&badge));
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -1358,7 +1503,7 @@ fn cli_print_address() -> ExitCode {
     }
 }
 
-fn cli_print_balance() -> ExitCode {
+fn cli_print_balance(json: bool) -> ExitCode {
     let layout = Layout::from_env().with_live_server_node_dir();
     let secret = if wallet_ops::is_active_profile_watch_only(&layout) {
         xcr_sdk::ZeroizingPassphrase::new(String::new())
@@ -1370,7 +1515,15 @@ fn cli_print_balance() -> ExitCode {
     };
     match wallet_ops::balance_line(&layout, &secret) {
         Ok(line) => {
-            println!("{}", sanitize_untrusted_text(&line));
+            if json {
+                let profile = wallet_ops::active_profile_name(&layout);
+                println!(
+                    "{}",
+                    format_balance_json(&layout.network_name(), &profile, &line)
+                );
+            } else {
+                println!("{}", sanitize_untrusted_text(&line));
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -1810,10 +1963,14 @@ fn cli_reward_split(spec_csv: &str) -> ExitCode {
     }
 }
 
-fn cli_readiness() -> ExitCode {
+fn cli_readiness(json: bool) -> ExitCode {
     let layout = Layout::from_env().with_live_server_node_dir();
     let report = xcr_console_node::check_readiness(&layout);
-    print!("{}", report.format_plain());
+    if json {
+        println!("{}", format_readiness_json(&report));
+    } else {
+        print!("{}", report.format_plain());
+    }
     if report.all_ready {
         ExitCode::SUCCESS
     } else {
@@ -2017,9 +2174,30 @@ fn cli_sponsor_fee(beneficiary: &str, max_fee: &str, valid_secs: u64) -> ExitCod
     }
 }
 
-fn cli_verify_sponsor(voucher_uri: &str) -> ExitCode {
+/// Resolves a large post-quantum CLI bundle argument (`xcrsponsor1:` ~40 KiB, `SLH-DSA-256s`
+/// ~60 KiB hex co-signature, etc.) from either an explicit CLI string or stdin when `None`/`"-"`
+/// is passed (preventing Windows' 32 KiB `CreateProcess` command-line truncation).
+fn resolve_bundle_or_stdin(
+    arg: Option<&str>,
+    prompt: &str,
+) -> Option<xcr_sdk::ZeroizingPassphrase> {
+    match arg {
+        None | Some("-") => xcr_console_sys::read_secret_line_with_cap(
+            prompt,
+            xcr_console_sys::MAX_SECRET_BUNDLE_CAPACITY,
+        ),
+        Some(raw) => Some(xcr_sdk::ZeroizingPassphrase::new(raw.to_owned())),
+    }
+}
+
+fn cli_verify_sponsor(voucher_arg: Option<&str>) -> ExitCode {
     let layout = Layout::from_env();
-    match wallet_ops::verify_fee_sponsorship_voucher(&layout, voucher_uri) {
+    let Some(voucher_uri) =
+        resolve_bundle_or_stdin(voucher_arg, "Sponsor voucher (xcrsponsor1:...): ")
+    else {
+        return ExitCode::from(1);
+    };
+    match wallet_ops::verify_fee_sponsorship_voucher(&layout, voucher_uri.as_str()) {
         Ok(v) => {
             println!(
                 "VALID sponsor={} beneficiary={} max_fee={} expires={}",
@@ -2291,6 +2469,12 @@ fn cli_pair_approve(opts: &PairApproveCliOpts) -> ExitCode {
                 "Sender address:     {}",
                 sanitize_untrusted_text(&approved.sender_address)
             );
+            if approved.account_address != approved.sender_address {
+                println!(
+                    "Account address:    {}",
+                    sanitize_untrusted_text(&approved.account_address)
+                );
+            }
             println!(
                 "Confirmation words: {}",
                 sanitize_untrusted_text(&approved.confirmation_words)
@@ -2671,10 +2855,16 @@ fn cli_sponsor_register_account(opts: &SponsorRegisterAccountCliOpts) -> ExitCod
         Ok(s) => s,
         Err(code) => return code,
     };
+    let Some(voucher) = resolve_bundle_or_stdin(
+        Some(opts.voucher.as_str()),
+        "Sponsor voucher (xcrsponsor1:...): ",
+    ) else {
+        return ExitCode::from(1);
+    };
     match wallet_ops::sponsored_register_account(
         &layout,
         &secret,
-        &opts.voucher,
+        voucher.as_str(),
         opts.daily_limit.as_deref(),
     ) {
         Ok(msg) => {
@@ -2745,11 +2935,17 @@ fn cli_sponsor_register_handle(opts: &SponsorRegisterHandleCliOpts) -> ExitCode 
         Ok(s) => s,
         Err(code) => return code,
     };
+    let Some(voucher) = resolve_bundle_or_stdin(
+        Some(opts.voucher.as_str()),
+        "Sponsor voucher (xcrsponsor1:...): ",
+    ) else {
+        return ExitCode::from(1);
+    };
     match wallet_ops::sponsored_register_handle(
         &layout,
         &secret,
         &opts.handle,
-        &opts.voucher,
+        voucher.as_str(),
         opts.fee_override.as_deref(),
     ) {
         Ok(msg) => {
@@ -3784,13 +3980,17 @@ fn cli_fiat_escrow_buyer_sign(ticket: &str) -> ExitCode {
     }
 }
 
-fn cli_fiat_escrow_release(ticket: &str, buyer_cosig_hex: &str) -> ExitCode {
+fn cli_fiat_escrow_release(ticket: &str, buyer_cosig_arg: Option<&str>) -> ExitCode {
     let layout = Layout::from_env().with_live_server_node_dir();
     let secret = match prompt_unlock_active(&layout) {
         Ok(s) => s,
         Err(code) => return code,
     };
-    match wallet_ops::fiat_escrow_release(&layout, &secret, ticket, buyer_cosig_hex) {
+    let Some(buyer_cosig) = resolve_bundle_or_stdin(buyer_cosig_arg, "Buyer co-signature hex: ")
+    else {
+        return ExitCode::from(1);
+    };
+    match wallet_ops::fiat_escrow_release(&layout, &secret, ticket, buyer_cosig.as_str()) {
         Ok(msg) => {
             println!("{}", sanitize_untrusted_text(&msg));
             ExitCode::SUCCESS
@@ -5040,6 +5240,15 @@ mod tests {
                 daily_limit: Some("500".to_owned()),
             })
         );
+        // Stdin sentinel `"-"` accepted for large SLH-DSA-256s (~40 KiB) sponsor vouchers
+        // (avoiding Windows' 32 KiB `CreateProcess` argv ceiling):
+        assert_eq!(
+            parse_sponsor_register_account_args(&["-", "--daily-limit=250"]),
+            Ok(SponsorRegisterAccountCliOpts {
+                voucher: "-".to_owned(),
+                daily_limit: Some("250".to_owned()),
+            })
+        );
         assert!(parse_sponsor_register_account_args(&[]).is_err());
 
         assert_eq!(
@@ -5050,7 +5259,21 @@ mod tests {
                 fee_override: Some("0.05".to_owned()),
             })
         );
+        assert_eq!(
+            parse_sponsor_register_handle_args(&["@sam.xcr", "-"]),
+            Ok(SponsorRegisterHandleCliOpts {
+                handle: "@sam.xcr".to_owned(),
+                voucher: "-".to_owned(),
+                fee_override: None,
+            })
+        );
         assert!(parse_sponsor_register_handle_args(&["@sam.xcr"]).is_err());
+        assert_eq!(
+            resolve_bundle_or_stdin(Some("aabb"), "prompt: ")
+                .expect("inline bundle")
+                .as_str(),
+            "aabb"
+        );
 
         assert_eq!(
             parse_replace_escape_key_args(&["@backup.xcr", "--sha256"]),
@@ -5255,5 +5478,54 @@ mod tests {
             })
         );
         assert!(parse_submit_locality_bridge_args(&["--source-zone", "1"]).is_err());
+    }
+
+    #[test]
+    fn cli_error_is_two_lines_and_json_formatters_escape_safely() {
+        let err = format_cli_error_message("unknown flag '--bogus'");
+        assert_eq!(err.lines().count(), 2);
+        assert!(err.contains("--bogus"));
+        assert!(err.contains("xcr-console --help"));
+
+        let st = xcr_console_node::NodeStatus {
+            running: true,
+            pid: Some(4242),
+            network: "mainnet".to_owned(),
+            reward_line: "Rewards to \"alice\"".to_owned(),
+            rpc: Some("127.0.0.1:9501".parse().unwrap()),
+        };
+        let st_json = format_status_json(&st, None);
+        assert!(st_json.contains("\"running\":true"));
+        assert!(st_json.contains("\"pid\":4242"));
+        assert!(st_json.contains("\\\"alice\\\""));
+
+        let addr_json = format_address_json(
+            &ReceiveInfo {
+                address: "address:abcd".to_owned(),
+                shielded: Some("address/shielded:1234".to_owned()),
+                stealth: None,
+                short_code: Some("xcrsid1_test".to_owned()),
+                handle: Some("@alice.xcr".to_owned()),
+            },
+            Some("SLH-DSA-256s"),
+        );
+        assert!(addr_json.contains("\"handle\":\"@alice.xcr\""));
+        assert!(addr_json.contains("\"shielded\":\"address/shielded:1234\""));
+
+        let bal_json = format_balance_json("mainnet", "default", "42.00 XCR");
+        assert!(bal_json.contains("\"summary\":\"42.00 XCR\""));
+
+        let report = xcr_console_node::ReadinessReport {
+            network: "mainnet".to_owned(),
+            all_ready: true,
+            checks: vec![xcr_console_node::ReadinessCheck {
+                label: "Clock",
+                ok: true,
+                detail: "synced".to_owned(),
+            }],
+        };
+        let ready_json = format_readiness_json(&report);
+        assert!(ready_json.contains("\"all_ready\":true"));
+        assert!(ready_json.contains("\"label\":\"Clock\""));
     }
 }

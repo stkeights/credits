@@ -190,7 +190,7 @@ mod tests {
     use std::time::Duration;
 
     use xcr_p2p::{ChannelTag, DatagramEndpoint, NodeRpcRequest, NodeRpcResponse};
-    use xcr_types::{Address, Amount, EpochId, Hash32};
+    use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
     use crate::layout::TempLayout;
 

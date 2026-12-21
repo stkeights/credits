@@ -15,7 +15,7 @@ use xcr_consensus::NetworkProfile;
 use xcr_node::{
     DEFAULT_MAX_HOT_ACCOUNTS, MeshPeerConfig, NodeRunOptions, NodeShutdownReason, RewardTarget,
 };
-use xcr_types::ChainDomain;
+use xcr_primitives::ChainDomain;
 
 use crate::headless;
 use crate::layout::{self, Layout};
@@ -1471,7 +1471,7 @@ fn open_log_rw_nofollow(path: &Path) -> io::Result<fs::File> {
 /// - Filename must end with `.log` (case-insensitive) so env overrides can never truncate
 ///   `credit.wal`, `wallet.xcr`, `node_identity.bin`, or system files like `/etc/passwd`.
 /// - Parent directory must be a real non-symlink, owner-only directory.
-/// - If the file already exists, it must pass [`open_log_rw_nofollow`] (non-symlink regular file,
+/// - If the file already exists, it must pass `open_log_rw_nofollow` (non-symlink regular file,
 ///   not a FIFO/device/directory, owned by the current user with owner-only permissions).
 pub fn validate_node_log_file_path(path: &Path) -> io::Result<()> {
     let Some(name_str) = path.file_name().and_then(|n| n.to_str()) else {
@@ -1622,7 +1622,7 @@ fn copy_handle_to_owner_only_slot(
 }
 
 /// Performs copy-truncate rotation on `path` when its size exceeds `max_bytes`:
-/// opens `path` once via [`open_log_rw_nofollow`], shifts `node.log.1..max_rotated`, copies from
+/// opens `path` once via `open_log_rw_nofollow`, shifts `node.log.1..max_rotated`, copies from
 /// that verified handle into an owner-only `node.log.1`, and truncates the same handle in place
 /// to 0 bytes so open `O_APPEND` / `FILE_APPEND_DATA` child FDs resume at byte 0 with zero
 /// symlink/ACL TOCTOU (`[S5-C6]`, `[MED-1]`).
@@ -3286,7 +3286,7 @@ mod tests {
     #[test]
     fn cooperative_stop_guard_and_cutover_stop_send_authenticated_shutdown_rpc() {
         use xcr_p2p::{ChannelTag, DatagramEndpoint, NodeRpcRequest, NodeRpcResponse};
-        use xcr_types::{Address, Amount, EpochId, Hash32};
+        use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
         let tmp = TempLayout::new("coop-stop-and-cutover");
         let layout = &tmp.layout;

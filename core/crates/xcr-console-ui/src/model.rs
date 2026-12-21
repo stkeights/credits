@@ -231,33 +231,27 @@ impl AppTab {
     }
 }
 
-/// Interactive toolbar actions for the Wallet tab.
+/// Compact contextual footer actions for the Wallet tab (full action catalog lives in `[?] Commands`).
 pub const WALLET_ACTIONS: &[(&str, &str)] = &[
-    ("1", "Receive"),
-    ("2", "Send"),
-    ("3", "New wallet"),
-    ("4", "Restore"),
-    ("5", "Pay this wallet"),
+    ("s", "Send"),
+    ("r", "Receive"),
     ("h", "History"),
-    ("p", "Profiles"),
-    ("v", "Verify backup"),
-    ("s", "Sweep node"),
-    ("k", "Rotate PQ key"),
-    ("e", "Escape key"),
-    ("g", "Guardian"),
-    ("t", "Handle pins"),
-    ("d", "Pair device"),
-    ("u", "Unlock/Lock"),
-    ("r", "Refresh"),
+    ("z", "Shielded"),
+    ("v", "Vault"),
+    ("b", "Hide"),
+    ("?", "Commands"),
     ("q", "Quit"),
 ];
 
-/// Interactive toolbar actions for the Node tab.
+/// Compact contextual footer actions for the Node tab.
 pub const NODE_ACTIONS: &[(&str, &str)] = &[
     ("1", "Start"),
     ("2", "Stop"),
     ("3", "Network"),
+    ("l", "Logs"),
+    ("i", "Readiness"),
     ("r", "Refresh"),
+    ("?", "Commands"),
     ("q", "Quit"),
 ];
 
@@ -295,6 +289,8 @@ pub struct ModalInput<'a> {
     pub value: &'a str,
     pub secret: bool,
     pub placeholder: &'a str,
+    /// Optional 0-indexed character cursor offset inside `value` (`None` places cursor at end).
+    pub cursor: Option<usize>,
 }
 
 /// Active account signature scheme displayed on the Wallet dashboard and PQ rotation modal (`S5-E5`).
@@ -610,6 +606,8 @@ pub struct DashboardExtras {
     pub wallet_security: WalletSecurityStatus,
     /// Pre-genesis Testnet → Mainnet automatic cutover status banner for the Node tab.
     pub cutover: CutoverStatus,
+    /// Privacy toggle (`b` / `*`) masking all wallet XCR balances with `•••••• XCR`.
+    pub hide_balance: bool,
 }
 
 /// Owned, pre-sanitized modal specification convertible to [`ModalView`] via [`ModalSpec::as_view`].
@@ -623,6 +621,7 @@ pub struct ModalSpec {
     pub input_secret: bool,
     pub input_placeholder: String,
     pub footer_hint: String,
+    pub scroll: usize,
 }
 
 impl ModalSpec {
@@ -637,8 +636,10 @@ impl ModalSpec {
                 value: &self.input_value,
                 secret: self.input_secret,
                 placeholder: &self.input_placeholder,
+                cursor: None,
             }),
             footer_hint: &self.footer_hint,
+            scroll: self.scroll,
         }
     }
 
@@ -654,6 +655,8 @@ pub struct ModalView<'a> {
     pub lines: &'a [DialogLine],
     pub input: Option<ModalInput<'a>>,
     pub footer_hint: &'a str,
+    /// Top visible body row offset for scrollable list/text modals.
+    pub scroll: usize,
 }
 
 /// Computes `(container_x, container_w)` for `cols`.
@@ -668,20 +671,22 @@ pub fn container_bounds(cols: usize) -> (usize, usize) {
     }
 }
 
-/// Number of columns per row inside the interactive Actions bar for a given `inner_w`.
+/// Number of columns per row inside the sleek 1–2 line contextual footer for a given `inner_w`.
 pub fn action_cols_per_row(inner_w: usize, item_count: usize) -> usize {
-    if item_count <= 5 && inner_w >= 88 {
-        item_count.max(1)
-    } else if inner_w >= 88 {
-        4
-    } else if inner_w >= 54 {
-        3
+    if item_count == 0 {
+        return 1;
+    }
+    if inner_w >= item_count * 13 {
+        item_count
+    } else if inner_w >= 56 {
+        item_count.div_ceil(2).max(4)
     } else {
-        2
+        4.min(item_count)
     }
 }
 
+/// Rows needed for the sleek borderless 1–2 line contextual action footer.
 pub(crate) fn action_rows_needed(inner_w: usize, item_count: usize) -> usize {
     let cols_per_row = action_cols_per_row(inner_w, item_count);
-    item_count.div_ceil(cols_per_row) + 2
+    item_count.div_ceil(cols_per_row).clamp(1, 2)
 }

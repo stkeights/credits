@@ -13,11 +13,11 @@ use xcr_console_node::Layout;
 use xcr_console_sys::{is_unsafe_terminal_char, sanitize_terminal_text};
 use xcr_crypto::{PublicKey, Signature, SignatureScheme};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
+use xcr_primitives::{Address, Amount, BITS_PER_CREDIT, MIN_BASE_FEE_BITS};
 use xcr_sdk::{
     MobileLightClient, RotatedAccountBinding, SlotRole, StealthMetaAddressV4, StealthViewKeyV4,
     ZeroizingPassphrase, ZeroizingSeed,
 };
-use xcr_types::{Address, Amount, BITS_PER_CREDIT, MIN_BASE_FEE_BITS};
 use xcr_wallet::guardian::{
     GUARDIAN_LOW_SIGNATURES_WARNING, GuardianAction, GuardianStatus, GuardianView,
     STATELESS_GUARDIAN_UNLIMITED_SIGNATURES,
@@ -675,7 +675,7 @@ pub fn scan_and_claim_passive_with_seed(
 ///   stealth URIs (via 1-RTT 672-byte Bulletproof + ML-KEM-768 stealth payment);
 /// - Public `address:...` accounts (explicitly opted-in via `--public` / `allow_public: true` or
 ///   a `public:` prefix in TUI when shielded-pool deposits are open, or via zero-fee
-///   `cli_free_transfer_with_seed` when pool deposits are closed).
+///   `cli_free_transfer` when pool deposits are closed).
 pub fn send_payment(
     layout: &Layout,
     pin: &ZeroizingPassphrase,
@@ -745,45 +745,9 @@ pub fn send_payment_with_choice(
                 )
             })?;
         if !pool_open {
-            // `[HIGH-2]`: Use `cli_free_transfer(&wallet, ...)` inside `run_legacy_cli` so
-            // `SEED_ACTIVE_ACCOUNT_WALLETS` is populated (honoring rotated `SLH-DSA-256s`
-            // accounts), `SlotRole::Decoy` is isolated, and `.freeslots` is persisted.
-            let resp = svc
-                .run_legacy_cli(|| {
-                    xcr_wallet::cli_free_transfer(&wallet, trimmed, amount, now_unix(), addr)
-                })
-                .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
-            return match resp {
-                NodeRpcResponse::ContractReceipt {
-                    accepted: true,
-                    contract_id,
-                    ..
-                } => {
-                    let session = svc.unlock(pin)?;
-                    append_history_dedup(
-                        wallet.path(),
-                        network,
-                        session.network_seed(),
-                        session.role(),
-                        "sent",
-                        amount,
-                        &contract_id.to_hex(),
-                        memo.trim(),
-                    )?;
-                    Ok(format!(
-                        "Sent publicly ({}, {} fee).",
-                        format_exact_xcr(amount),
-                        format_exact_xcr(Amount::ZERO)
-                    ))
-                }
-                NodeRpcResponse::ContractReceipt {
-                    accepted: false,
-                    message,
-                    ..
-                }
-                | NodeRpcResponse::Error(message) => Err(refusal(&message)),
-                _ => Err("The node answered, but the payment result was not a receipt.".to_owned()),
-            };
+            return send_public_free_transfer_for_wallet(
+                &svc, &wallet, pin, trimmed, amount, memo, addr,
+            );
         }
         if !explicit_public {
             return Err(
@@ -791,8 +755,16 @@ pub fn send_payment_with_choice(
                     .to_owned(),
             );
         }
+        let session = svc.unlock(pin)?;
         let sent = svc
             .run_legacy_cli(|| {
+                if !session.is_decoy() {
+                    xcr_wallet::register_active_account_wallet_for_network(
+                        session.network_seed(),
+                        wallet.path().to_path_buf(),
+                        network,
+                    );
+                }
                 xcr_wallet::private_default::cli_pay(
                     &wallet,
                     trimmed,
@@ -815,8 +787,16 @@ pub fn send_payment_with_choice(
                     .to_owned(),
             );
         }
+        let session = svc.unlock(pin)?;
         let sent = svc
             .run_legacy_cli(|| {
+                if !session.is_decoy() {
+                    xcr_wallet::register_active_account_wallet_for_network(
+                        session.network_seed(),
+                        wallet.path().to_path_buf(),
+                        network,
+                    );
+                }
                 xcr_wallet::private_default::cli_pay(
                     &wallet,
                     trimmed,
@@ -857,6 +837,66 @@ pub fn send_payment_with_choice(
             }
         }
         NodeRpcResponse::FastPayReceipt {
+            accepted: false,
+            message,
+            ..
+        }
+        | NodeRpcResponse::Error(message) => Err(refusal(&message)),
+        _ => Err("The node answered, but the payment result was not a receipt.".to_owned()),
+    }
+}
+
+/// Sends a zero-fee public `FreeDailyTransfer` when shielded-pool deposits are closed (`!pool_open`,
+/// `S1-16`), registering any non-decoy wallet's rotated `.accountbinding` explicitly via
+/// [`xcr_wallet::register_active_account_wallet_for_network`] and invoking wallet-file-aware
+/// [`xcr_wallet::cli_free_transfer`] so rotated accounts sign with their active keypair (never the
+/// revoked genesis key) and `SlotRole::Decoy` stays isolated.
+fn send_public_free_transfer_for_wallet(
+    svc: &WalletSessionService,
+    wallet: &xcr_wallet::WalletFile,
+    pin: &ZeroizingPassphrase,
+    recipient: &str,
+    amount: Amount,
+    memo: &str,
+    addr: SocketAddr,
+) -> Result<String, String> {
+    let network = svc.network();
+    let session = svc.unlock(pin)?;
+    if !session.is_decoy() {
+        xcr_wallet::register_active_account_wallet_for_network(
+            session.network_seed(),
+            wallet.path().to_path_buf(),
+            network,
+        );
+    }
+    let resp = svc
+        .run_legacy_cli(|| {
+            xcr_wallet::cli_free_transfer(wallet, recipient, amount, now_unix(), addr)
+        })
+        .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+    match resp {
+        NodeRpcResponse::ContractReceipt {
+            accepted: true,
+            contract_id,
+            ..
+        } => {
+            append_history_dedup(
+                wallet.path(),
+                network,
+                session.network_seed(),
+                session.role(),
+                "sent",
+                amount,
+                &contract_id.to_hex(),
+                memo.trim(),
+            )?;
+            Ok(format!(
+                "Sent publicly ({}, {} fee).",
+                format_exact_xcr(amount),
+                format_exact_xcr(Amount::ZERO)
+            ))
+        }
+        NodeRpcResponse::ContractReceipt {
             accepted: false,
             message,
             ..
@@ -1446,16 +1486,21 @@ pub fn register_stateless_guardian(
         );
     }
     let addr = require_node_for_wallet(layout)?;
-    let wallet = open_wallet_for_layout(layout, pin)?;
-    let (_master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&wallet)
-        .map_err(|_| PIN_REFUSED.to_owned())?;
-    if role.is_decoy() {
+    let svc = WalletSessionService::for_layout(layout);
+    let session = svc.unlock(pin)?;
+    if session.is_decoy() {
         return Err("Guardian registration is unavailable for this session.".to_owned());
     }
+    let wallet = open_wallet_for_layout(layout, pin)?;
     let target_scheme = scheme.unwrap_or(SignatureScheme::SlhDsa256s);
-    let svc = WalletSessionService::for_layout(layout);
+    let network = svc.network();
     let msg = svc
         .run_legacy_cli(|| {
+            xcr_wallet::register_active_account_wallet_for_network(
+                session.network_seed(),
+                wallet.path().to_path_buf(),
+                network,
+            );
             xcr_wallet::guardian::cli_register_stateless_guardian(
                 &wallet,
                 &layout.root,
@@ -1483,14 +1528,19 @@ pub fn authorize_stateless_guardian(
         );
     }
     let addr = require_node_for_wallet(layout)?;
-    let wallet = open_wallet_for_layout(layout, pin)?;
-    let (_master, role) = xcr_wallet::load_master_seed_with_role_zeroizing(&wallet)
-        .map_err(|_| PIN_REFUSED.to_owned())?;
-    if role.is_decoy() {
+    let svc = WalletSessionService::for_layout(layout);
+    let session = svc.unlock(pin)?;
+    if session.is_decoy() {
         return Err("Guardian authorization is unavailable for this session.".to_owned());
     }
-    let svc = WalletSessionService::for_layout(layout);
+    let wallet = open_wallet_for_layout(layout, pin)?;
+    let network = svc.network();
     svc.run_legacy_cli(|| {
+        xcr_wallet::register_active_account_wallet_for_network(
+            session.network_seed(),
+            wallet.path().to_path_buf(),
+            network,
+        );
         xcr_wallet::guardian::cli_authorize_stateless_guardian(
             &wallet,
             &layout.root,
@@ -2638,7 +2688,7 @@ pub(crate) fn build_handle_register_request_at_epoch(
     keys: &[u8; 32],
     pending_norm: &str,
     current_epoch: u64,
-) -> Result<(String, xcr_types::Hash32, NodeRpcRequest), &'static str> {
+) -> Result<(String, xcr_primitives::Hash32, NodeRpcRequest), &'static str> {
     let launch_dutch = launch_dutch_epochs_for_network(network);
     let fee = xcr_contracts::handles::handle_registration_fee_at(
         pending_norm,
@@ -2722,7 +2772,7 @@ fn write_pending_handle_op(
     norm: &str,
     submitted_epoch: u64,
     submitted_unix: u64,
-    tx_id: xcr_types::Hash32,
+    tx_id: xcr_primitives::Hash32,
 ) {
     let payload = format!(
         "{norm}\t{submitted_epoch}\t{submitted_unix}\t{}\n",
@@ -2833,7 +2883,7 @@ fn register_account_with_seed(
     }
     let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(master_seed.as_bytes(), network);
     let grant = Amount::from_bits(20u128 * BITS_PER_CREDIT);
-    let daily = xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT;
+    let daily = xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT;
     let (address, public_key, signature) =
         xcr_sdk::sign_account_registration(&network.chain_domain(), keys.as_bytes(), daily, grant);
     let request = NodeRpcRequest::RegisterAccount {
@@ -3324,7 +3374,7 @@ pub fn export_presigned_heartbeats(
         .run_legacy_cli(|| {
             xcr_wallet::inheritance::cli_export_presigned_heartbeats(
                 &wallet,
-                xcr_types::EpochId(first_epoch),
+                xcr_primitives::EpochId(first_epoch),
                 interval_epochs,
                 count,
                 out_path,
@@ -3450,7 +3500,7 @@ mod tests {
     };
     use std::sync::Mutex;
     use xcr_console_node::{START_NODE, TempLayout, status_at};
-    use xcr_types::Hash32;
+    use xcr_primitives::Hash32;
 
     #[test]
     fn create_restore_and_offline_balance() {
@@ -3588,7 +3638,7 @@ mod tests {
                 found: true,
                 balance: Amount::from_credits(10).unwrap(),
                 nonce: 1,
-                daily_limit: xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT,
+                daily_limit: xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
             },
             Amount::from_credits(5).unwrap().bits(),
             0,
@@ -3607,7 +3657,7 @@ mod tests {
                 found: true,
                 balance: Amount::from_bits(1),
                 nonce: 2,
-                daily_limit: xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT,
+                daily_limit: xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
             },
             0,
             huge_bits,
@@ -4027,7 +4077,7 @@ mod tests {
                 };
                 let resp = match inner {
                     NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
-                        epoch: xcr_types::EpochId(1),
+                        epoch: xcr_primitives::EpochId(1),
                         circulating_supply: Amount::ZERO,
                         total_burned: Amount::ZERO,
                         finalized_tx_count: 0,
@@ -4035,7 +4085,7 @@ mod tests {
                         validator_address: Address::from_bytes([0u8; 32]),
                     },
                     NodeRpcRequest::GetNetworkTelemetry => NodeRpcResponse::NetworkTelemetry {
-                        epoch: xcr_types::EpochId(1),
+                        epoch: xcr_primitives::EpochId(1),
                         circulating_supply: Amount::ZERO,
                         total_burned: Amount::ZERO,
                         finalized_tx_count: 0,
@@ -4049,7 +4099,7 @@ mod tests {
                         found: true,
                         balance: Amount::from_credits(7).unwrap(),
                         nonce: 0,
-                        daily_limit: xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT,
+                        daily_limit: xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
                     },
                     NodeRpcRequest::GetStealthOutputsSince { from_seq, .. } => {
                         seen_bg.lock().unwrap().push(from_seq);
@@ -4240,7 +4290,7 @@ mod tests {
                 found: false,
                 balance: Amount::ZERO,
                 nonce: 0,
-                daily_limit: xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT,
+                daily_limit: xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
             },
             0,
             0,
@@ -4360,7 +4410,7 @@ mod tests {
                 };
                 let resp = match inner {
                     NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
-                        epoch: xcr_types::EpochId(1_000),
+                        epoch: xcr_primitives::EpochId(1_000),
                         circulating_supply: Amount::from_credits(1_000_000).unwrap(),
                         total_burned: Amount::ZERO,
                         finalized_tx_count: 10,
@@ -4655,7 +4705,7 @@ mod tests {
                 };
                 let resp = match inner {
                     NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
-                        epoch: xcr_types::EpochId(55_000),
+                        epoch: xcr_primitives::EpochId(55_000),
                         circulating_supply: Amount::from_credits(10_000_000_000).unwrap(),
                         total_burned: Amount::ZERO,
                         finalized_tx_count: 100,
@@ -4690,7 +4740,8 @@ mod tests {
                         bulletproof_672,
                         ..
                     } => {
-                        if let xcr_types::TransactionKind::FastTransfer { amount, .. } = &tx.kind
+                        if let xcr_primitives::TransactionKind::FastTransfer { amount, .. } =
+                            &tx.kind
                             && amount.bits() > u128::from(u64::MAX)
                         {
                             assert!(
@@ -5005,7 +5056,7 @@ mod tests {
                 found: true,
                 balance: Amount::from_credits(10).unwrap(),
                 nonce: 1,
-                daily_limit: xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT,
+                daily_limit: xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
             },
             Amount::from_credits(25).unwrap().bits(),
             0,
@@ -5070,9 +5121,9 @@ mod tests {
             shield: None,
             answer: NodeRpcResponse::ContractReceipt {
                 accepted: false,
-                contract_id: xcr_types::Hash32::ZERO,
+                contract_id: xcr_primitives::Hash32::ZERO,
                 amount: Amount::ZERO,
-                new_state_root: xcr_types::Hash32::ZERO,
+                new_state_root: xcr_primitives::Hash32::ZERO,
                 message: "insufficient funds".to_owned(),
             },
             confirmed_in: Duration::from_millis(5),
@@ -5194,7 +5245,7 @@ mod tests {
                 };
                 let resp = match inner {
                     NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
-                        epoch: xcr_types::EpochId(50_000),
+                        epoch: xcr_primitives::EpochId(50_000),
                         circulating_supply: Amount::from_credits(1_000_000).unwrap(),
                         total_burned: Amount::ZERO,
                         finalized_tx_count: 1,
@@ -5419,7 +5470,7 @@ mod tests {
         xcr_secrets::write_owner_only_file(&cursor_p, b"old-cursor").unwrap();
         xcr_secrets::write_owner_only_file(&pending_p, b"old-pending").unwrap();
         xcr_secrets::write_owner_only_file(&rootpin_p, b"old-rootpin").unwrap();
-        fs::create_dir_all(&fors_dir).unwrap();
+        xcr_secrets::ensure_owner_only_dir(&fors_dir).unwrap();
         xcr_secrets::write_owner_only_file(&fors_dir.join("leaf0"), b"used").unwrap();
 
         let fresh_seed = xcr_sdk::new_master_seed();
@@ -5742,7 +5793,7 @@ mod tests {
                 };
                 let resp = match inner {
                     NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
-                        epoch: xcr_types::EpochId(400),
+                        epoch: xcr_primitives::EpochId(400),
                         circulating_supply: Amount::ZERO,
                         total_burned: Amount::ZERO,
                         finalized_tx_count: 0,
@@ -5824,7 +5875,7 @@ mod tests {
                 };
                 let resp = match inner {
                     NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
-                        epoch: xcr_types::EpochId(0),
+                        epoch: xcr_primitives::EpochId(0),
                         circulating_supply: Amount::ZERO,
                         total_burned: Amount::ZERO,
                         finalized_tx_count: 0,
@@ -5856,26 +5907,276 @@ mod tests {
 
         let svc = WalletSessionService::for_layout(layout);
         let wallet = open_wallet_for_layout(layout, &pin).unwrap();
-        let resp = svc
-            .run_legacy_cli(|| {
-                xcr_wallet::cli_free_transfer(
-                    &wallet,
-                    &recipient_str,
-                    Amount::from_credits(1).unwrap(),
-                    now_unix(),
-                    server_addr,
-                )
-            })
-            .expect("cli_free_transfer with rotated SLH-DSA-256s key must succeed");
-        assert!(matches!(
-            resp,
-            NodeRpcResponse::ContractReceipt { accepted: true, .. }
-        ));
+        let sent_msg = send_public_free_transfer_for_wallet(
+            &svc,
+            &wallet,
+            &pin,
+            &recipient_str,
+            Amount::from_credits(1).unwrap(),
+            "rotated-free-send",
+            server_addr,
+        )
+        .expect("send_public_free_transfer_for_wallet with rotated SLH-DSA-256s key must succeed");
+        assert!(sent_msg.contains("Sent publicly"), "msg={sent_msg}");
         assert_eq!(
             *seen_scheme.lock().unwrap(),
             Some(SignatureScheme::SlhDsa256s),
             "free transfer MUST sign with rotated SLH-DSA-256s key, never revoked Hybrid65!"
         );
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn send_payment_public_when_pool_open_uses_rotated_slh_dsa_256s_key() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let tmp = TempLayout::new("ops-public-open-slh");
+        let layout = &tmp.layout;
+        layout.set_network_name("devnet").unwrap();
+        layout.ensure_dirs().unwrap();
+        let pass = "public-open-slh-pass-99";
+        let _w = create_wallet(layout, pass, false).unwrap();
+        let pin = ZeroizingPassphrase::new(pass.to_owned());
+        let wallet_path = active_wallet_path(layout);
+
+        // Rotate in-place to SLH-DSA-256s on Devnet:
+        let mut sess = WalletSessionService::new(&wallet_path, NetworkProfile::LocalDevnet)
+            .unlock(&pin)
+            .unwrap();
+        let genesis_addr = xcr_sdk::account_keypair(sess.network_seed()).address();
+        sess.save_account_binding(&xcr_sdk::RotatedAccountBinding {
+            account_address: genesis_addr,
+            active_scheme: SignatureScheme::SlhDsa256s,
+            generation: 1,
+        })
+        .unwrap();
+        let expected_slh_pk = sess.active_account().public_key();
+        assert_eq!(expected_slh_pk.scheme, SignatureScheme::SlhDsa256s);
+
+        let recipient = Address::from_bytes([0x44; 32]);
+        let recipient_str = xcr_crypto::format_payable_address(&recipient);
+
+        let mut server =
+            DatagramEndpoint::bind_loopback(0xc6c5, Duration::from_millis(25)).unwrap();
+        let server_addr = server.local_addr();
+        let _node_lock = xcr_console_node::try_acquire_node_lock(&layout.node_dir()).unwrap();
+        xcr_secrets::write_owner_only_file(
+            &xcr_console_node::layout::bound_port_file(&layout.node_dir()),
+            format!("{}\n", server_addr.port()).as_bytes(),
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let seen_scheme = Arc::new(Mutex::new(None::<SignatureScheme>));
+        let seen_scheme_bg = Arc::clone(&seen_scheme);
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = server.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let inner = match req {
+                    NodeRpcRequest::WithCookie { inner, .. } => *inner,
+                    other => other,
+                };
+                let resp = match inner {
+                    NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
+                        // Epoch where shielded pool deposits are open on Devnet:
+                        epoch: xcr_primitives::EpochId(100),
+                        circulating_supply: Amount::from_credits(1_000_000).unwrap(),
+                        total_burned: Amount::ZERO,
+                        finalized_tx_count: 10,
+                        state_root: Hash32::ZERO,
+                        validator_address: Address::from_bytes([0u8; 32]),
+                    },
+                    NodeRpcRequest::GetAccount { address } => {
+                        assert_eq!(address, genesis_addr);
+                        NodeRpcResponse::AccountInfo {
+                            found: true,
+                            balance: Amount::from_credits(25).unwrap(),
+                            daily_limit: Amount::from_credits(250).unwrap(),
+                            nonce: 0,
+                        }
+                    }
+                    NodeRpcRequest::FreeDailyTransfer {
+                        sender,
+                        sender_pubkey,
+                        amount,
+                        ..
+                    } => {
+                        *seen_scheme_bg.lock().unwrap() = Some(sender_pubkey.scheme);
+                        assert_eq!(sender, genesis_addr);
+                        assert_eq!(sender_pubkey, expected_slh_pk);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: Hash32::from_bytes([0x88; 32]),
+                            amount,
+                            new_state_root: Hash32::ZERO,
+                            message: "ok".into(),
+                        }
+                    }
+                    other => panic!("unexpected RPC in public-open-slh test: {other:?}"),
+                };
+                let _ = server.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let msg = send_payment_with_choice(
+            layout,
+            &pin,
+            &recipient_str,
+            "1",
+            "rotated-public-open",
+            true,
+        )
+        .expect("explicit --public send on open pool must succeed with rotated SLH-DSA-256s key");
+        assert!(msg.contains("Sent"), "msg={msg}");
+        assert_eq!(
+            *seen_scheme.lock().unwrap(),
+            Some(SignatureScheme::SlhDsa256s),
+            "cli_pay public free transfer MUST sign with rotated SLH-DSA-256s key!"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn cross_profile_rotated_slh_dsa_256s_guardian_registers_and_authorizes() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use xcr_p2p::{ChannelTag, DatagramEndpoint, GuardianKeyWire};
+
+        let tmp = TempLayout::new("ops-cross-profile-guardian-slh");
+        let layout = &tmp.layout;
+        layout.set_network_name("devnet").unwrap();
+        layout.ensure_dirs().unwrap();
+        let pass = "cross-guard-pass-99";
+        let _w = create_wallet(layout, pass, false).unwrap();
+        let pin = ZeroizingPassphrase::new(pass.to_owned());
+        let wallet_path = active_wallet_path(layout);
+
+        // Bind this wallet to a DIFFERENT cross-profile account address under SLH-DSA-256s:
+        let rotated_account_addr = Address::from_bytes([0x9a; 32]);
+        let mut sess = WalletSessionService::new(&wallet_path, NetworkProfile::LocalDevnet)
+            .unlock(&pin)
+            .unwrap();
+        assert_ne!(
+            xcr_sdk::account_keypair(sess.network_seed()).address(),
+            rotated_account_addr
+        );
+        sess.save_account_binding(&xcr_sdk::RotatedAccountBinding {
+            account_address: rotated_account_addr,
+            active_scheme: SignatureScheme::SlhDsa256s,
+            generation: 2,
+        })
+        .unwrap();
+        let expected_slh_pk = sess.active_account().public_key();
+        assert_eq!(expected_slh_pk.scheme, SignatureScheme::SlhDsa256s);
+
+        let mut server =
+            DatagramEndpoint::bind_loopback(0xc6c6, Duration::from_millis(25)).unwrap();
+        let server_addr = server.local_addr();
+        let _node_lock = xcr_console_node::try_acquire_node_lock(&layout.node_dir()).unwrap();
+        xcr_secrets::write_owner_only_file(
+            &xcr_console_node::layout::bound_port_file(&layout.node_dir()),
+            format!("{}\n", server_addr.port()).as_bytes(),
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let stored_guardian: Arc<Mutex<Option<xcr_sdk::guardian_keys::GuardianRecord>>> =
+            Arc::new(Mutex::new(None));
+        let stored_guardian_bg = Arc::clone(&stored_guardian);
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = server.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let inner = match req {
+                    NodeRpcRequest::WithCookie { inner, .. } => *inner,
+                    other => other,
+                };
+                let resp = match inner {
+                    NodeRpcRequest::GetGuardianKey { owner } => {
+                        assert_eq!(
+                            owner, rotated_account_addr,
+                            "guardian RPC must query the rotated account address"
+                        );
+                        let wire = match *stored_guardian_bg.lock().unwrap() {
+                            Some(r) => GuardianKeyWire {
+                                owner,
+                                registered: true,
+                                generation: r.generation,
+                                root: r.root,
+                                active_from_unix: r.active_from_unix,
+                                previous_root: r.previous_root,
+                            },
+                            None => GuardianKeyWire {
+                                owner,
+                                registered: false,
+                                generation: 0,
+                                root: Hash32::ZERO,
+                                active_from_unix: 0,
+                                previous_root: Hash32::ZERO,
+                            },
+                        };
+                        NodeRpcResponse::GuardianKeyRecord(wire)
+                    }
+                    NodeRpcRequest::RegisterGuardianKey(wire) => {
+                        assert_eq!(wire.owner, rotated_account_addr);
+                        assert_eq!(
+                            wire.owner_pubkey, expected_slh_pk,
+                            "RegisterGuardianKey MUST sign with rotated SLH-DSA-256s keypair!"
+                        );
+                        let mut guard = stored_guardian_bg.lock().unwrap();
+                        let next = xcr_sdk::guardian_keys::GuardianRecord::after_registration(
+                            guard.as_ref(),
+                            wire.generation,
+                            wire.new_root,
+                            wire.active_from_unix,
+                        )
+                        .expect("valid guardian record");
+                        *guard = Some(next);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: wire.tx_id,
+                            amount: Amount::ZERO,
+                            new_state_root: Hash32::ZERO,
+                            message: "registered".into(),
+                        }
+                    }
+                    other => panic!("unexpected RPC in cross-profile guardian test: {other:?}"),
+                };
+                let _ = server.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let msg = register_stateless_guardian(layout, &pin, None)
+            .expect("cross-profile rotated SLH-DSA-256s guardian registration must succeed");
+        assert!(msg.contains("unlimited"), "msg={msg}");
+
+        let (g_pk, g_sig) = authorize_stateless_guardian(layout, &pin, b"rotated-vault-cancel")
+            .expect("cross-profile rotated guardian authorization must succeed");
+        assert_eq!(g_pk.scheme, SignatureScheme::SlhDsa256s);
+        let rec = stored_guardian.lock().unwrap().unwrap();
+        assert!(xcr_sdk::StatelessGuardianKey::verify_against_record(
+            &rec,
+            now_unix(),
+            b"rotated-vault-cancel",
+            &g_sig
+        ));
 
         stop.store(true, Ordering::Relaxed);
         srv.join().unwrap();

@@ -47,6 +47,21 @@ pub fn active_wallet_path(layout: &Layout) -> PathBuf {
     profile_wallet_path(layout, &profile)
 }
 
+/// Returns the owner-only per-profile state directory (`layout.wallets_dir()/state/<slug>`)
+/// used to isolate profile-scoped atomic-swap secrets/expectations and offline allowance books
+/// so separate profiles under the same `Layout` never share or collide in `layout.root` (`S6 #10`).
+pub(crate) fn active_profile_state_dir(layout: &Layout) -> Result<PathBuf, String> {
+    let slug = active_profile_name(layout);
+    let wallets_dir = layout.wallets_dir();
+    let state_root = wallets_dir.join("state");
+    let profile_dir = state_root.join(slug);
+    xcr_secrets::ensure_owner_only_dir(&layout.root).map_err(|e| e.to_string())?;
+    xcr_secrets::ensure_owner_only_dir(&wallets_dir).map_err(|e| e.to_string())?;
+    xcr_secrets::ensure_owner_only_dir(&state_root).map_err(|e| e.to_string())?;
+    xcr_secrets::ensure_owner_only_dir(&profile_dir).map_err(|e| e.to_string())?;
+    Ok(profile_dir)
+}
+
 /// Returns the wallet file path for a normalized profile slug.
 pub(crate) fn profile_wallet_path(layout: &Layout, slug: &str) -> PathBuf {
     if slug == DEFAULT_PROFILE {

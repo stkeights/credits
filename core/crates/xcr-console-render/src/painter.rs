@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use crate::canvas::{
     Canvas, Cell, WIDE_CONTINUATION, char_display_width, safe_cell_char, wipe_cell_vec,
 };
-use crate::palette::{Mode, Rgb, write_bg, write_fg};
+use crate::palette::{Mode, Rgb, mono_sgr_attrs, write_bg, write_fg};
 
 /// Wipes every byte of `s` (including spare capacity) with volatile writes via `xcr_secrets`.
 fn wipe_string(s: &mut String) {
@@ -90,6 +90,8 @@ impl ScreenPainter {
         let mut cur_fg: Option<Rgb> = None;
         let mut cur_bg: Option<Rgb> = None;
         let mut cur_bold = false;
+        let mut cur_dim = false;
+        let mut cur_rev = false;
 
         for y in 0..rows {
             let x_limit = if y + 1 == rows {
@@ -126,21 +128,41 @@ impl ScreenPainter {
                 if cur_pos != Some((x, y)) {
                     let _ = write!(self.scratch, "\x1b[{};{}H", y + 1, x + 1);
                 }
-                if cell.bold != cur_bold {
-                    if cell.bold {
-                        self.scratch.push_str("\x1b[1m");
-                    } else {
-                        self.scratch.push_str("\x1b[22m");
+                if mode == Mode::Monochrome {
+                    let (want_bold, want_dim, want_rev) =
+                        mono_sgr_attrs(cell.fg, cell.bg, cell.bold);
+                    if want_bold != cur_bold || want_dim != cur_dim || want_rev != cur_rev {
+                        self.scratch.push_str("\x1b[0m");
+                        if want_bold {
+                            self.scratch.push_str("\x1b[1m");
+                        }
+                        if want_dim {
+                            self.scratch.push_str("\x1b[2m");
+                        }
+                        if want_rev {
+                            self.scratch.push_str("\x1b[7m");
+                        }
+                        cur_bold = want_bold;
+                        cur_dim = want_dim;
+                        cur_rev = want_rev;
                     }
-                    cur_bold = cell.bold;
-                }
-                if cur_fg != Some(cell.fg) {
-                    write_fg(&mut self.scratch, cell.fg, mode);
-                    cur_fg = Some(cell.fg);
-                }
-                if cur_bg != Some(cell.bg) {
-                    write_bg(&mut self.scratch, cell.bg, mode);
-                    cur_bg = Some(cell.bg);
+                } else {
+                    if cell.bold != cur_bold {
+                        if cell.bold {
+                            self.scratch.push_str("\x1b[1m");
+                        } else {
+                            self.scratch.push_str("\x1b[22m");
+                        }
+                        cur_bold = cell.bold;
+                    }
+                    if cur_fg != Some(cell.fg) {
+                        write_fg(&mut self.scratch, cell.fg, mode);
+                        cur_fg = Some(cell.fg);
+                    }
+                    if cur_bg != Some(cell.bg) {
+                        write_bg(&mut self.scratch, cell.bg, mode);
+                        cur_bg = Some(cell.bg);
+                    }
                 }
                 self.scratch.push(emit_ch);
                 cur_pos = Some((x + advance, y));
@@ -155,7 +177,11 @@ impl ScreenPainter {
                 if cur_pos != Some((cols - 1, rows - 1)) {
                     let _ = write!(self.scratch, "\x1b[{};{}H", rows, cols);
                 }
-                if cur_bg != Some(last_cell.bg) {
+                if mode == Mode::Monochrome {
+                    if cur_bold || cur_dim || cur_rev {
+                        self.scratch.push_str("\x1b[0m");
+                    }
+                } else if cur_bg != Some(last_cell.bg) {
                     write_bg(&mut self.scratch, last_cell.bg, mode);
                 }
                 self.scratch.push_str("\x1b[K");
@@ -166,7 +192,11 @@ impl ScreenPainter {
             let last_cell = canvas.cells[last_idx];
             if last_cell != self.prev_cells[last_idx] {
                 let _ = write!(self.scratch, "\x1b[{};1H", rows);
-                if cur_bg != Some(last_cell.bg) {
+                if mode == Mode::Monochrome {
+                    if cur_bold || cur_dim || cur_rev {
+                        self.scratch.push_str("\x1b[0m");
+                    }
+                } else if cur_bg != Some(last_cell.bg) {
                     write_bg(&mut self.scratch, last_cell.bg, mode);
                 }
                 self.scratch.push_str("\x1b[K");

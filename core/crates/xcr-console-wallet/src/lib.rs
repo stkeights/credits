@@ -13,6 +13,7 @@ pub mod policy_and_pairing;
 pub mod profiles;
 pub mod protocols;
 pub mod session_service;
+pub mod tui_features;
 pub mod watch_only;
 
 pub use activity::{
@@ -67,6 +68,16 @@ pub use protocols::{
     resolve_mediator_pubkey_for_network, submit_holder_signal, submit_locality_bridge_commit,
 };
 pub use session_service::WalletSessionService;
+pub use tui_features::{
+    CenturyPlateExport, DuressSetupResult, ShieldedPoolOverview, VaultOverview, VaultPendingEntry,
+    build_innocent_payment_with_seed, cancellable_send_fee_bits, configure_duress_pin,
+    enrol_silent_sos_guardian, export_century_plate_with_seed, format_bits_exact,
+    format_cancel_window, parse_cancel_window, remove_duress_pin_for_active_wallet,
+    send_cancellable_with_session, shield_to_pool_with_seed, shielded_pool_overview_with_seed,
+    shielded_private_spend_with_seed, unshield_from_pool_with_seed,
+    vault_cancel_withdrawal_with_session, vault_deposit_with_session, vault_overview_with_seed,
+    vault_queue_withdrawal_with_session,
+};
 pub use watch_only::{
     MAX_WATCH_HANDLE_BYTES, WATCH_ONLY_CHECKSUM_DOMAIN, WATCH_ONLY_FILE_MAGIC,
     WATCH_ONLY_URI_PREFIX, WATCH_ONLY_URI_VERSION, WatchOnlyDescriptor, WatchOnlyProofSummary,

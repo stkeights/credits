@@ -12,7 +12,7 @@ use xcr_consensus::NetworkProfile;
 use xcr_console_sys::sanitize_terminal_text;
 use xcr_p2p::wallet_peers::{PeerBook, find_nearby_nodes_for_network};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_types::{Address, Amount, BITS_PER_CREDIT};
+use xcr_primitives::{Address, Amount, BITS_PER_CREDIT};
 
 use crate::layout::Layout;
 use crate::lifecycle::{self, NodeStatus};
@@ -1242,7 +1242,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         use xcr_p2p::{ChannelTag, DatagramEndpoint};
-        use xcr_types::{EpochId, Hash32};
+        use xcr_primitives::{EpochId, Hash32};
 
         let dead_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let dead_udp_addr = dead_sock.local_addr().unwrap();

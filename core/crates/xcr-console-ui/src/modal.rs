@@ -75,6 +75,7 @@ pub fn build_pq_key_rotation_modal(
         input_secret: false,
         input_placeholder: "slh-dsa-256s (or hybrid)".to_owned(),
         footer_hint: "[Enter] Rotate signing key  ·  [Esc] Cancel".to_owned(),
+        scroll: 0,
     }
 }
 
@@ -138,6 +139,7 @@ pub fn build_escape_key_recovery_modal(
         input_secret: false,
         input_placeholder: "rotate-slh-dsa-256s / register".to_owned(),
         footer_hint: "[Enter] Continue  ·  [Esc] Cancel".to_owned(),
+        scroll: 0,
     }
 }
 
@@ -207,6 +209,7 @@ pub fn build_stateless_guardian_modal(
         input_secret: false,
         input_placeholder: "register / rotate-stateless".to_owned(),
         footer_hint: "[Enter] Apply guardian action  ·  [Esc] Cancel".to_owned(),
+        scroll: 0,
     }
 }
 
@@ -256,6 +259,7 @@ pub fn build_approve_handle_pin_modal(
         input_secret: false,
         input_placeholder: "@alice.xcr (explicitly approve updated key)".to_owned(),
         footer_hint: "[Enter] Approve & update TOFU pin  ·  [Esc] Cancel".to_owned(),
+        scroll: 0,
     }
 }
 
@@ -303,15 +307,18 @@ pub fn build_pair_device_choose_modal(has_unlocked_wallet: bool) -> ModalSpec {
         } else {
             "Press [1] Receive Pairing  ·  [Esc] Cancel".to_owned()
         },
+        scroll: 0,
     }
 }
 
 /// Builds a pre-sanitized result modal displaying the approving device's `IFR-21` V2 mutual
-/// 6-word SAS confirmation words, sender address, scoped-grant badge, and `xcrpaired2:...` URI.
+/// 6-word SAS confirmation words, sender signing-key address (plus on-chain account address when
+/// rotated), scoped-grant badge, and `xcrpaired2:...` URI.
 pub fn build_pair_approve_result_modal(
     scoped_grant: bool,
     confirmation_words: &str,
     sender_address: &str,
+    account_address: Option<&str>,
     bundle_uri: &str,
 ) -> ModalSpec {
     let (tone, mode_badge) = if scoped_grant {
@@ -325,32 +332,39 @@ pub fn build_pair_approve_result_modal(
             "FULL MASTER SEED MIGRATION (explicit opt-in)",
         )
     };
+    let mut lines = vec![
+        DialogLine::Chip(tone, mode_badge.to_owned()),
+        DialogLine::Blank,
+        DialogLine::KeyVal(
+            "Mutual SAS".to_owned(),
+            sanitize_display_text(confirmation_words),
+        ),
+        DialogLine::KeyVal("Sender".to_owned(), sanitize_display_text(sender_address)),
+    ];
+    if let Some(acct) = account_address.filter(|a| !a.is_empty() && *a != sender_address) {
+        lines.push(DialogLine::KeyVal(
+            "Account".to_owned(),
+            sanitize_display_text(acct),
+        ));
+    }
+    lines.extend([
+        DialogLine::Blank,
+        DialogLine::Muted(
+            "Read the 6 Mutual SAS words aloud to the new device and paste this xcrpaired2:... bundle:"
+                .to_owned(),
+        ),
+        DialogLine::Code(sanitize_display_text(bundle_uri)),
+    ]);
     ModalSpec {
         title: "Device Pairing Approved (Mutual SAS)".to_owned(),
         tone,
-        lines: vec![
-            DialogLine::Chip(tone, mode_badge.to_owned()),
-            DialogLine::Blank,
-            DialogLine::KeyVal(
-                "Mutual SAS".to_owned(),
-                sanitize_display_text(confirmation_words),
-            ),
-            DialogLine::KeyVal(
-                "Sender".to_owned(),
-                sanitize_display_text(sender_address),
-            ),
-            DialogLine::Blank,
-            DialogLine::Muted(
-                "Read the 6 Mutual SAS words aloud to the new device and paste this xcrpaired2:... bundle:"
-                    .to_owned(),
-            ),
-            DialogLine::Code(sanitize_display_text(bundle_uri)),
-        ],
+        lines,
         input_label: None,
         input_value: String::new(),
         input_secret: false,
         input_placeholder: String::new(),
         footer_hint: "[Enter / Esc] Close & wipe pairing bundle from screen".to_owned(),
+        scroll: 0,
     }
 }
 
@@ -463,10 +477,19 @@ pub fn overlay_modal(canvas: &mut Canvas, modal: &ModalView<'_>) -> Option<(usiz
     } else {
         footer_y.saturating_sub(1)
     };
+    let visible_rows = body_bottom_excl.saturating_sub(body_top);
+    let total_rows = rendered.len();
+    let max_scroll = total_rows.saturating_sub(visible_rows);
+    let scroll_offset = modal.scroll.min(max_scroll);
 
-    // Anchor modal content to the top so 24-word backup cards and primary headings are never
-    // cropped off the top on compact 24-row terminals.
-    for (i, row) in rendered.iter().enumerate() {
+    // Render the active scrolled window so long History / Audit / Receive / Profiles / Logs /
+    // Readiness / CommandPalette modals can be navigated cleanly without clipping.
+    for (i, row) in rendered
+        .iter()
+        .skip(scroll_offset)
+        .take(visible_rows)
+        .enumerate()
+    {
         let ry = body_top + i;
         if ry >= body_bottom_excl {
             break;
@@ -517,26 +540,131 @@ pub fn overlay_modal(canvas: &mut Canvas, modal: &ModalView<'_>) -> Option<(usiz
                 );
             }
             cursor = Some((text_x.min(canvas.cols - 1), input_y.min(canvas.rows - 1)));
-        } else {
-            let shown = if inp.secret {
-                let n = inp.value.chars().count();
-                let visible_n = n.min(text_budget);
-                "•".repeat(visible_n)
+        } else if inp.secret {
+            let total_chars = inp.value.chars().count();
+            let cur_char = inp.cursor.unwrap_or(total_chars).min(total_chars);
+            let visible_n = total_chars.min(text_budget);
+            let shown = "•".repeat(visible_n);
+            let _ = canvas.put_str(text_x, input_y, text_budget, &shown, WHITE, true);
+            let offset_cols = if total_chars > text_budget {
+                cur_char.saturating_sub(total_chars.saturating_sub(text_budget))
             } else {
-                tail_display_width(inp.value, text_budget)
+                cur_char
             };
-            let end_x = canvas.put_str(text_x, input_y, text_budget, &shown, WHITE, true);
-            let cx = end_x.min((well_x + well_w).saturating_sub(1));
+            let cx =
+                (text_x + offset_cols.min(text_budget)).min((well_x + well_w).saturating_sub(1));
+            cursor = Some((cx.min(canvas.cols - 1), input_y.min(canvas.rows - 1)));
+        } else {
+            let (shown, cursor_col_offset) =
+                window_around_cursor(inp.value, inp.cursor, text_budget);
+            let _ = canvas.put_str(text_x, input_y, text_budget, &shown, WHITE, true);
+            let cx = (text_x + cursor_col_offset).min((well_x + well_w).saturating_sub(1));
             cursor = Some((cx.min(canvas.cols - 1), input_y.min(canvas.rows - 1)));
         }
     }
 
+    let scroll_badge = (total_rows > visible_rows && visible_rows > 0).then(|| {
+        let first = scroll_offset + 1;
+        let last = (scroll_offset + visible_rows).min(total_rows);
+        let up = if scroll_offset > 0 { "▲" } else { " " };
+        let dn = if scroll_offset < max_scroll {
+            "▼"
+        } else {
+            " "
+        };
+        format!(" {up}{first}–{last}/{total_rows}{dn} ")
+    });
+    let scroll_w = scroll_badge.as_deref().map_or(0, str_display_width);
+    if let Some(ref badge_txt) = scroll_badge
+        && footer_y > card_y
+    {
+        canvas.put_spans_right(
+            modal_x + modal_w.saturating_sub(2),
+            footer_y,
+            &[Span::bold(badge_txt.as_str(), PRIMARY)],
+        );
+    }
+
     let clean_footer = sanitize_display_text(modal.footer_hint);
-    if !clean_footer.is_empty() && footer_y > card_y {
-        canvas.put_str(modal_x + 3, footer_y, inner_w, &clean_footer, MUTED, false);
+    let footer_budget = inner_w.saturating_sub(scroll_w + usize::from(scroll_w > 0));
+    if !clean_footer.is_empty() && footer_y > card_y && footer_budget > 0 {
+        canvas.put_str(
+            modal_x + 3,
+            footer_y,
+            footer_budget,
+            &clean_footer,
+            MUTED,
+            false,
+        );
     }
 
     cursor
+}
+
+/// Computes a display-width-bounded slice of `s` that keeps `cursor_char` visible, returning
+/// `(visible_slice, cursor_column_offset)` while preserving wide glyphs and combining marks.
+fn window_around_cursor(s: &str, cursor_char: Option<usize>, max_cols: usize) -> (String, usize) {
+    if max_cols == 0 {
+        return (String::new(), 0);
+    }
+    let clean = sanitize_display_preserve_spaces(s);
+    let chars: Vec<(usize, char, usize)> = clean
+        .char_indices()
+        .map(|(b, ch)| (b, ch, char_display_width(ch)))
+        .collect();
+    let total_chars = chars.len();
+    let cur = cursor_char.unwrap_or(total_chars).min(total_chars);
+
+    let total_w: usize = chars.iter().map(|c| c.2).sum();
+    if total_w <= max_cols {
+        let cur_w: usize = chars[..cur].iter().map(|c| c.2).sum();
+        return (clean, cur_w);
+    }
+
+    // If cursor is at the end, prefer tail-scrolling so the trailing characters remain visible.
+    if cur == total_chars {
+        let tail = tail_display_width(&clean, max_cols);
+        let w = str_display_width(&tail);
+        return (tail, w);
+    }
+
+    // Center or anchor window so `cur` stays comfortably visible inside `max_cols`.
+    let mut start_idx = cur;
+    let mut left_w = 0usize;
+    let target_left = (max_cols / 2).max(1);
+    while start_idx > 0 {
+        let w = chars[start_idx - 1].2;
+        if left_w + w > target_left {
+            break;
+        }
+        start_idx -= 1;
+        left_w += w;
+    }
+
+    let mut end_idx = cur;
+    let mut used_w = left_w;
+    while end_idx < total_chars {
+        let w = chars[end_idx].2;
+        if used_w + w > max_cols {
+            break;
+        }
+        used_w += w;
+        end_idx += 1;
+    }
+    // Backfill left if space remains on the right:
+    while start_idx > 0 {
+        let w = chars[start_idx - 1].2;
+        if used_w + w > max_cols {
+            break;
+        }
+        start_idx -= 1;
+        left_w += w;
+        used_w += w;
+    }
+
+    let start_byte = chars.get(start_idx).map_or(clean.len(), |c| c.0);
+    let end_byte = chars.get(end_idx).map_or(clean.len(), |c| c.0);
+    (clean[start_byte..end_byte].to_owned(), left_w)
 }
 
 /// Returns the trailing suffix of `s` (after sanitizing unsafe terminal sequences while preserving

@@ -8,11 +8,13 @@ use crate::{Event, Key};
 
 const CARRY_CAP: usize = 32;
 
-/// Stateful byte-stream decoder holding incomplete trailing UTF-8 or escape bytes across reads.
+/// Stateful byte-stream decoder holding incomplete trailing UTF-8 or escape bytes across reads,
+/// plus bracketed-paste (`\x1b[200~` … `\x1b[201~`) framing state.
 #[cfg_attr(not(any(unix, test)), allow(dead_code))]
 pub(crate) struct UnixInputDecoder {
     carry: [u8; CARRY_CAP],
     len: usize,
+    in_paste: bool,
 }
 
 #[cfg_attr(not(any(unix, test)), allow(dead_code))]
@@ -21,6 +23,7 @@ impl UnixInputDecoder {
         Self {
             carry: [0u8; CARRY_CAP],
             len: 0,
+            in_paste: false,
         }
     }
 
@@ -37,7 +40,7 @@ impl UnixInputDecoder {
         xcr_secrets::zeroize_bytes(&mut self.carry);
         self.len = 0;
 
-        let consumed = parse_stream(&combined, false, out);
+        let consumed = parse_stream(&combined, false, &mut self.in_paste, out);
         let rem = &combined[consumed..];
         if !rem.is_empty() {
             if rem.len() <= CARRY_CAP {
@@ -45,7 +48,7 @@ impl UnixInputDecoder {
                 self.len = rem.len();
             } else {
                 // Pathologically long incomplete sequence: flush immediately so input cannot stall.
-                let _ = parse_stream(rem, true, out);
+                let _ = parse_stream(rem, true, &mut self.in_paste, out);
             }
         }
         xcr_secrets::zeroize_vec(&mut combined);
@@ -62,7 +65,7 @@ impl UnixInputDecoder {
         pending[..n].copy_from_slice(&self.carry[..n]);
         xcr_secrets::zeroize_bytes(&mut self.carry);
         self.len = 0;
-        let _ = parse_stream(&pending[..n], true, out);
+        let _ = parse_stream(&pending[..n], true, &mut self.in_paste, out);
         xcr_secrets::zeroize_bytes(&mut pending);
     }
 
@@ -70,6 +73,7 @@ impl UnixInputDecoder {
     pub(crate) fn wipe(&mut self) {
         xcr_secrets::zeroize_bytes(&mut self.carry);
         self.len = 0;
+        self.in_paste = false;
     }
 }
 
@@ -82,19 +86,46 @@ impl Drop for UnixInputDecoder {
 /// Parses a complete byte slice (flushing any trailing partial sequence immediately).
 #[cfg(test)]
 pub(crate) fn parse_unix_input_bytes(bytes: &[u8], out: &mut VecDeque<Event>) {
-    let _ = parse_stream(bytes, true, out);
+    let mut in_paste = false;
+    let _ = parse_stream(bytes, true, &mut in_paste, out);
 }
 
-fn parse_stream(bytes: &[u8], flush: bool, out: &mut VecDeque<Event>) -> usize {
+fn parse_stream(
+    bytes: &[u8],
+    flush: bool,
+    in_paste: &mut bool,
+    out: &mut VecDeque<Event>,
+) -> usize {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
             0x03 => {
+                *in_paste = false;
                 out.push_back(Event::Key(Key::CtrlC));
                 i += 1;
             }
+            0x11 if !*in_paste => {
+                out.push_back(Event::Key(Key::CtrlQ));
+                i += 1;
+            }
+            0x12 if !*in_paste => {
+                out.push_back(Event::Key(Key::CtrlR));
+                i += 1;
+            }
+            0x15 if !*in_paste => {
+                out.push_back(Event::Key(Key::CtrlU));
+                i += 1;
+            }
+            0x17 if !*in_paste => {
+                out.push_back(Event::Key(Key::CtrlW));
+                i += 1;
+            }
             b'\r' => {
-                out.push_back(Event::Key(Key::Enter));
+                if *in_paste {
+                    out.push_back(Event::Key(Key::Char(' ')));
+                } else {
+                    out.push_back(Event::Key(Key::Enter));
+                }
                 if bytes.get(i + 1) == Some(&b'\n') {
                     i += 2;
                 } else {
@@ -102,14 +133,22 @@ fn parse_stream(bytes: &[u8], flush: bool, out: &mut VecDeque<Event>) -> usize {
                 }
             }
             b'\n' => {
-                out.push_back(Event::Key(Key::Enter));
+                if *in_paste {
+                    out.push_back(Event::Key(Key::Char(' ')));
+                } else {
+                    out.push_back(Event::Key(Key::Enter));
+                }
                 i += 1;
             }
             b'\t' => {
-                out.push_back(Event::Key(Key::Tab));
+                if *in_paste {
+                    out.push_back(Event::Key(Key::Char(' ')));
+                } else {
+                    out.push_back(Event::Key(Key::Tab));
+                }
                 i += 1;
             }
-            0x7f | 0x08 => {
+            0x7f | 0x08 if !*in_paste => {
                 out.push_back(Event::Key(Key::Backspace));
                 i += 1;
             }
@@ -118,27 +157,37 @@ fn parse_stream(bytes: &[u8], flush: bool, out: &mut VecDeque<Event>) -> usize {
                     if !flush {
                         return i;
                     }
-                    out.push_back(Event::Key(Key::Esc));
+                    if !*in_paste {
+                        out.push_back(Event::Key(Key::Esc));
+                    }
                     i += 1;
                 }
                 Some(b'[') => match bytes.get(i + 2).copied() {
-                    Some(b'A') => {
+                    Some(b'A') if !*in_paste => {
                         out.push_back(Event::Key(Key::Up));
                         i += 3;
                     }
-                    Some(b'B') => {
+                    Some(b'B') if !*in_paste => {
                         out.push_back(Event::Key(Key::Down));
                         i += 3;
                     }
-                    Some(b'C') => {
+                    Some(b'C') if !*in_paste => {
                         out.push_back(Event::Key(Key::Right));
                         i += 3;
                     }
-                    Some(b'D') => {
+                    Some(b'D') if !*in_paste => {
                         out.push_back(Event::Key(Key::Left));
                         i += 3;
                     }
-                    Some(b'Z') => {
+                    Some(b'H') if !*in_paste => {
+                        out.push_back(Event::Key(Key::Home));
+                        i += 3;
+                    }
+                    Some(b'F') if !*in_paste => {
+                        out.push_back(Event::Key(Key::End));
+                        i += 3;
+                    }
+                    Some(b'Z') if !*in_paste => {
                         out.push_back(Event::Key(Key::Tab));
                         i += 3;
                     }
@@ -156,31 +205,70 @@ fn parse_stream(bytes: &[u8], flush: bool, out: &mut VecDeque<Event>) -> usize {
                         if !found_final && !flush && bytes.len() - i < 16 {
                             return i;
                         }
+                        if found_final {
+                            let seq = &bytes[i + 2..j];
+                            match seq {
+                                b"200~" => {
+                                    *in_paste = true;
+                                    out.push_back(Event::Key(Key::PasteStart));
+                                }
+                                b"201~" => {
+                                    *in_paste = false;
+                                    out.push_back(Event::Key(Key::PasteEnd));
+                                }
+                                b"3~" if !*in_paste => {
+                                    out.push_back(Event::Key(Key::Delete));
+                                }
+                                b"1~" | b"7~" if !*in_paste => {
+                                    out.push_back(Event::Key(Key::Home));
+                                }
+                                b"4~" | b"8~" if !*in_paste => {
+                                    out.push_back(Event::Key(Key::End));
+                                }
+                                b"5~" if !*in_paste => {
+                                    out.push_back(Event::Key(Key::PageUp));
+                                }
+                                b"6~" if !*in_paste => {
+                                    out.push_back(Event::Key(Key::PageDown));
+                                }
+                                _ => {}
+                            }
+                        }
                         i = j;
                     }
                     None => {
                         if !flush {
                             return i;
                         }
-                        out.push_back(Event::Key(Key::Esc));
+                        if !*in_paste {
+                            out.push_back(Event::Key(Key::Esc));
+                        }
                         i += 2;
                     }
                 },
                 Some(b'O') => match bytes.get(i + 2).copied() {
-                    Some(b'A') => {
+                    Some(b'A') if !*in_paste => {
                         out.push_back(Event::Key(Key::Up));
                         i += 3;
                     }
-                    Some(b'B') => {
+                    Some(b'B') if !*in_paste => {
                         out.push_back(Event::Key(Key::Down));
                         i += 3;
                     }
-                    Some(b'C') => {
+                    Some(b'C') if !*in_paste => {
                         out.push_back(Event::Key(Key::Right));
                         i += 3;
                     }
-                    Some(b'D') => {
+                    Some(b'D') if !*in_paste => {
                         out.push_back(Event::Key(Key::Left));
+                        i += 3;
+                    }
+                    Some(b'H') if !*in_paste => {
+                        out.push_back(Event::Key(Key::Home));
+                        i += 3;
+                    }
+                    Some(b'F') if !*in_paste => {
+                        out.push_back(Event::Key(Key::End));
                         i += 3;
                     }
                     Some(_) => {
@@ -190,16 +278,22 @@ fn parse_stream(bytes: &[u8], flush: bool, out: &mut VecDeque<Event>) -> usize {
                         if !flush {
                             return i;
                         }
-                        out.push_back(Event::Key(Key::Esc));
+                        if !*in_paste {
+                            out.push_back(Event::Key(Key::Esc));
+                        }
                         i += 2;
                     }
                 },
                 Some(0x1b) => {
-                    out.push_back(Event::Key(Key::Esc));
+                    if !*in_paste {
+                        out.push_back(Event::Key(Key::Esc));
+                    }
                     i += 2;
                 }
                 Some(_) => {
-                    out.push_back(Event::Key(Key::Esc));
+                    if !*in_paste {
+                        out.push_back(Event::Key(Key::Esc));
+                    }
                     i += 1;
                 }
             },
@@ -370,5 +464,52 @@ mod tests {
             ]
         );
         assert!(dec.has_pending());
+    }
+
+    #[test]
+    fn bracketed_paste_and_extended_editing_keys_decode_across_split_reads() {
+        let mut dec = UnixInputDecoder::new();
+        let mut q = VecDeque::new();
+
+        // Editing & scrolling keys:
+        dec.push_bytes(
+            b"\x1b[3~\x1b[H\x1b[F\x1b[5~\x1b[6~\x1bOH\x1bOF\x15\x17\x12\x11",
+            &mut q,
+        );
+        let got: Vec<Event> = q.drain(..).collect();
+        assert_eq!(
+            got,
+            vec![
+                Event::Key(Key::Delete),
+                Event::Key(Key::Home),
+                Event::Key(Key::End),
+                Event::Key(Key::PageUp),
+                Event::Key(Key::PageDown),
+                Event::Key(Key::Home),
+                Event::Key(Key::End),
+                Event::Key(Key::CtrlU),
+                Event::Key(Key::CtrlW),
+                Event::Key(Key::CtrlR),
+                Event::Key(Key::CtrlQ),
+            ]
+        );
+
+        // Split bracketed paste containing newlines (e.g., 24-word recovery card):
+        dec.push_bytes(b"\x1b[20", &mut q);
+        assert!(q.is_empty());
+        dec.push_bytes(b"0~word1\nword2\r\nword3\x1b[201~", &mut q);
+        let pasted: Vec<Event> = q.drain(..).collect();
+        assert_eq!(pasted.first(), Some(&Event::Key(Key::PasteStart)));
+        assert_eq!(pasted.last(), Some(&Event::Key(Key::PasteEnd)));
+        let text: String = pasted
+            .iter()
+            .filter_map(|e| match e {
+                Event::Key(Key::Char(c)) => Some(*c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "word1 word2 word3");
+        // No premature Enter fired during paste:
+        assert!(!pasted.contains(&Event::Key(Key::Enter)));
     }
 }

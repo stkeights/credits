@@ -16,7 +16,7 @@ release-suite = ["xcr-node/release-suite"]
 
 [dependencies]
 xcr-console-sys.workspace = true
-xcr-types.workspace = true
+xcr-primitives.workspace = true
 xcr-crypto.workspace = true
 xcr-consensus.workspace = true
 xcr-state.workspace = true

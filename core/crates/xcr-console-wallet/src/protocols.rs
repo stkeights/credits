@@ -15,13 +15,13 @@ use xcr_console_node::Layout;
 use xcr_console_sys::{is_unsafe_terminal_char, sanitize_terminal_text};
 use xcr_crypto::{PublicKey, SignatureScheme};
 use xcr_p2p::NodeRpcResponse;
+use xcr_primitives::{Address, Amount, EpochId, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::ZeroizingPassphrase;
 use xcr_stark_circuits::pool::{
     EmergencyExitOpening, Note, SunsetTrigger, TurnstileSunsetCondition, digest_from_bytes,
 };
 use xcr_stark_circuits::pool_air::NullifierGapWitness;
 use xcr_stark_circuits::pool_tx::address_from_uri;
-use xcr_types::{Address, Amount, EpochId, Hash32, MIN_BASE_FEE_BITS};
 use xcr_wallet::fiat_escrow::LocalFiatEscrow;
 use xcr_wallet::node_rpc::{
     FeeMarketSnapshot, LocalityBridgeStatusSnapshot, StateCommitmentSnapshot,
@@ -525,17 +525,25 @@ pub fn post_swap_offer(
     let xcr = xcr_sdk::parse_decimal_xcr(xcr_amount)
         .ok_or_else(|| "Could not read XCR swap amount (e.g. 25.0).".to_owned())?;
     let addr = xcr_console_node::local_rpc(layout)?;
+    let profile_dir = crate::profiles::active_profile_state_dir(layout)?;
     let svc = WalletSessionService::for_layout(layout);
-    // `[HIGH-2]`: Unlock via `load_wallet_seed_with_role_zeroizing` inside `run_legacy_cli` so
-    // `SEED_ACTIVE_ACCOUNT_WALLETS` is populated (honoring rotated `SLH-DSA-256s` accounts).
+    let network = svc.network();
+    // `[HIGH-2]` + `[S6 #1]` + `[S6 #10]`: Register non-decoy wallet binding explicitly for
+    // `network` (honoring rotated `SLH-DSA-256s` `.accountbinding`) and isolate swap secrets and
+    // expectations inside the active profile's dedicated owner-only state directory.
     let (secret, res) = svc.run_legacy_cli(|| -> Result<_, String> {
         let (seed, role) = xcr_wallet::load_wallet_seed_with_role_zeroizing(&wallet)
             .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
         if role.is_decoy() {
             return Err("Atomic swap offers are unavailable for this session.".to_owned());
         }
+        xcr_wallet::register_active_account_wallet_for_network(
+            seed.as_bytes(),
+            wallet.path().to_path_buf(),
+            network,
+        );
         xcr_wallet::atomic_swaps::post_cross_chain_offer(
-            &layout.root,
+            &profile_dir,
             seed.as_bytes(),
             xcr,
             counter_asset.trim(),
@@ -709,6 +717,11 @@ pub fn fiat_escrow_lock(
         if role.is_decoy() {
             return Err("Fiat escrow operations are unavailable for this session.".to_owned());
         }
+        xcr_wallet::register_active_account_wallet_for_network(
+            seed.as_bytes(),
+            wallet.path().to_path_buf(),
+            network,
+        );
         xcr_wallet::fiat_escrow::lock_fiat_escrow_with_mediator(
             seed.as_bytes(),
             buyer_pk,
@@ -773,12 +786,18 @@ pub fn fiat_escrow_buyer_sign(
     let escrow = fiat_escrow_inspect(layout, ticket)?;
     let wallet = require_spending_wallet(layout, pin)?;
     let svc = WalletSessionService::for_layout(layout);
+    let network = svc.network();
     let sig_hex = svc.run_legacy_cli(|| -> Result<_, String> {
         let (seed, role) = xcr_wallet::load_wallet_seed_with_role_zeroizing(&wallet)
             .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
         if role.is_decoy() {
             return Err("Fiat escrow signing is unavailable for this session.".to_owned());
         }
+        xcr_wallet::register_active_account_wallet_for_network(
+            seed.as_bytes(),
+            wallet.path().to_path_buf(),
+            network,
+        );
         xcr_wallet::fiat_escrow::buyer_sign_fiat_sent(seed.as_bytes(), &escrow)
             .map_err(sanitize_terminal_text)
     })?;
@@ -797,12 +816,18 @@ pub fn fiat_escrow_release(
     let wallet = require_spending_wallet(layout, pin)?;
     let addr = xcr_console_node::local_rpc(layout)?;
     let svc = WalletSessionService::for_layout(layout);
+    let network = svc.network();
     let resp = svc.run_legacy_cli(|| -> Result<_, String> {
         let (seed, role) = xcr_wallet::load_wallet_seed_with_role_zeroizing(&wallet)
             .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
         if role.is_decoy() {
             return Err("Fiat escrow release is unavailable for this session.".to_owned());
         }
+        xcr_wallet::register_active_account_wallet_for_network(
+            seed.as_bytes(),
+            wallet.path().to_path_buf(),
+            network,
+        );
         xcr_wallet::fiat_escrow::seller_release_fiat_escrow(
             seed.as_bytes(),
             &escrow,
@@ -851,16 +876,18 @@ fn run_offline_action_for_wallet(
     action: OfflineAction,
 ) -> Result<(String, OfflineView), String> {
     let wallet = require_spending_wallet(layout, pin)?;
+    let profile_dir = crate::profiles::active_profile_state_dir(layout)?;
     let svc = WalletSessionService::for_layout(layout);
+    let network = svc.network();
     let node_addr = if require_online {
         xcr_console_node::local_rpc(layout)?
     } else {
         xcr_console_node::local_rpc(layout).unwrap_or(OFFLINE_DUMMY_NODE)
     };
-    let net_label = offline_network_label(svc.network());
-    // `[HIGH-2]` + `[HIGH-3]`: Scope `cli_network()` to `svc.network()` AND load the network seed
-    // via `load_wallet_seed_with_role_zeroizing` so `offline::run` uses the active ChainDomain and
-    // honors rotated `SLH-DSA-256s` `.accountbinding` keys.
+    let net_label = offline_network_label(network);
+    // `[HIGH-2]` + `[HIGH-3]` + `[S6 #1]` + `[S6 #10]`: Scope `cli_network()` to `network`,
+    // register the active rotated `.accountbinding` explicitly for `network`, and isolate the
+    // offline allowance book inside the active profile's dedicated owner-only state directory.
     svc.run_legacy_cli(|| {
         let (seed, role) = xcr_wallet::load_wallet_seed_with_role_zeroizing(&wallet)
             .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
@@ -869,10 +896,15 @@ fn run_offline_action_for_wallet(
                 "Offline allowance operations are unavailable for this session.".to_owned(),
             );
         }
+        xcr_wallet::register_active_account_wallet_for_network(
+            seed.as_bytes(),
+            wallet.path().to_path_buf(),
+            network,
+        );
         let mut ctx = OfflineCtx {
             seed: Some(*seed.as_bytes()),
             node: node_addr,
-            dir: &layout.root,
+            dir: &profile_dir,
             network: net_label,
             now_unix: now_unix(),
         };
@@ -935,10 +967,13 @@ pub fn offline_accept(
         return Err("Provide an `xcroffline1_...` offline payment code.".to_owned());
     }
     let wallet = require_spending_wallet(layout, pin)?;
+    let profile_dir = crate::profiles::active_profile_state_dir(layout)?;
     let svc = WalletSessionService::for_layout(layout);
+    let network = svc.network();
     let node_addr = xcr_console_node::local_rpc(layout).unwrap_or(OFFLINE_DUMMY_NODE);
-    let net_label = offline_network_label(svc.network());
-    // `[HIGH-2]` + `[HIGH-3]`: Scope `cli_network()` and register rotated account binding.
+    let net_label = offline_network_label(network);
+    // `[HIGH-2]` + `[HIGH-3]` + `[S6 #1]` + `[S6 #10]`: Scope `cli_network()`, register rotated
+    // account binding explicitly for `network`, and isolate per-profile offline state directory.
     svc.run_legacy_cli(|| {
         let (seed, role) = xcr_wallet::load_wallet_seed_with_role_zeroizing(&wallet)
             .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
@@ -947,10 +982,15 @@ pub fn offline_accept(
                 "Offline allowance operations are unavailable for this session.".to_owned(),
             );
         }
+        xcr_wallet::register_active_account_wallet_for_network(
+            seed.as_bytes(),
+            wallet.path().to_path_buf(),
+            network,
+        );
         let mut ctx = OfflineCtx {
             seed: Some(*seed.as_bytes()),
             node: node_addr,
-            dir: &layout.root,
+            dir: &profile_dir,
             network: net_label,
             now_unix: now_unix(),
         };
@@ -1702,5 +1742,383 @@ mod tests {
             )
             .expect("SLH-DSA-256s signature must verify cleanly");
         }
+    }
+
+    #[test]
+    fn rotated_slh_dsa_256s_account_binding_honored_by_swaps_fiat_escrow_and_offline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use xcr_p2p::{ChannelTag, DatagramEndpoint, NodeRpcRequest};
+
+        let tmp = TempLayout::new("proto-s6-1-rot-all");
+        let layout = &tmp.layout;
+        layout.set_network_name("testnet").unwrap();
+        layout.ensure_dirs().unwrap();
+        let net = layout.network_profile();
+
+        let seller_pass = "rot-seller-pass-99";
+        let buyer_pass = "rot-buyer-pass-88";
+        let rot_buyer_pass = "rot-buyer2-pass-77";
+        let _seller = create_profile_wallet(layout, Some("@seller.xcr"), seller_pass, false)
+            .expect("create seller");
+        let _buyer = create_profile_wallet(layout, Some("@buyer.xcr"), buyer_pass, false)
+            .expect("create buyer");
+        let _rot_buyer =
+            create_profile_wallet(layout, Some("@rotbuyer.xcr"), rot_buyer_pass, false)
+                .expect("create rotated buyer");
+        let seller_pin = ZeroizingPassphrase::new(seller_pass.to_owned());
+        let buyer_pin = ZeroizingPassphrase::new(buyer_pass.to_owned());
+        let rot_buyer_pin = ZeroizingPassphrase::new(rot_buyer_pass.to_owned());
+
+        // Rotate seller and `@rotbuyer.xcr` in-place to SLH-DSA-256s (`0x07`):
+        let rotate_profile = |slug: &str, pin: &ZeroizingPassphrase| {
+            switch_wallet_profile(layout, slug).unwrap();
+            let wp = crate::profiles::active_wallet_path(layout);
+            let mut sess = WalletSessionService::new(&wp, net).unlock(pin).unwrap();
+            let genesis_addr = xcr_sdk::account_keypair(sess.network_seed()).address();
+            sess.save_account_binding(&xcr_sdk::RotatedAccountBinding {
+                account_address: genesis_addr,
+                active_scheme: SignatureScheme::SlhDsa256s,
+                generation: 1,
+            })
+            .unwrap();
+            let active = WalletSessionService::new(&wp, net)
+                .unlock(pin)
+                .unwrap()
+                .active_account();
+            assert_eq!(active.address, genesis_addr);
+            assert_eq!(active.public_key().scheme, SignatureScheme::SlhDsa256s);
+            (genesis_addr, active.public_key())
+        };
+        let (seller_addr, seller_slh_pk) = rotate_profile("@seller.xcr", &seller_pin);
+        let (_rot_buyer_addr, rot_buyer_slh_pk) = rotate_profile("@rotbuyer.xcr", &rot_buyer_pin);
+        switch_wallet_profile(layout, "@buyer.xcr").unwrap();
+        let buyer_pk = WalletSessionService::new(crate::profiles::active_wallet_path(layout), net)
+            .unlock(&buyer_pin)
+            .unwrap()
+            .active_account()
+            .public_key();
+        let buyer_pk_hex = xcr_wallet::fiat_escrow::encode_pubkey_hex66(&buyer_pk);
+        let rot_buyer_pk_hex = xcr_wallet::fiat_escrow::encode_pubkey_hex66(&rot_buyer_slh_pk);
+        let med_pk = xcr_sdk::account_keypair(&[0x5c; 32]).public_key();
+        let med_pk_hex = xcr_wallet::fiat_escrow::encode_pubkey_hex66(&med_pk);
+
+        let mut server =
+            DatagramEndpoint::bind_loopback(0xc6c6, Duration::from_millis(25)).unwrap();
+        let port = server.local_addr().port();
+        let _node_lock = xcr_console_node::try_acquire_node_lock(&layout.node_dir()).unwrap();
+        xcr_secrets::write_owner_only_file(
+            &xcr_console_node::layout::bound_port_file(&layout.node_dir()),
+            format!("{port}\n").as_bytes(),
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let seen_swap_pk = Arc::new(Mutex::new(None::<PublicKey>));
+        let seen_swap_pk_bg = Arc::clone(&seen_swap_pk);
+        let seen_lock_pk = Arc::new(Mutex::new(None::<PublicKey>));
+        let seen_lock_pk_bg = Arc::clone(&seen_lock_pk);
+        let seen_endorse_pk = Arc::new(Mutex::new(None::<PublicKey>));
+        let seen_endorse_pk_bg = Arc::clone(&seen_endorse_pk);
+        let saw_spend_vault = Arc::new(AtomicBool::new(false));
+        let saw_spend_vault_bg = Arc::clone(&saw_spend_vault);
+        let chain = net.chain_domain();
+
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = server.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let inner = match req {
+                    NodeRpcRequest::WithCookie { inner, .. } => *inner,
+                    other => other,
+                };
+                let resp = match inner {
+                    NodeRpcRequest::PostSwapOffer { offer_bytes } => {
+                        struct SingleRotatedKey {
+                            addr: Address,
+                            pk: PublicKey,
+                        }
+                        impl xcr_contracts::key_rotation::AccountKeys for SingleRotatedKey {
+                            fn key_record(
+                                &self,
+                                account: &Address,
+                            ) -> Option<xcr_contracts::key_rotation::KeyRecord>
+                            {
+                                (*account == self.addr).then_some(
+                                    xcr_contracts::key_rotation::KeyRecord {
+                                        generation: 1,
+                                        active_pubkey: self.pk,
+                                        escape_root: None,
+                                        escape_signed_only: false,
+                                    },
+                                )
+                            }
+                        }
+                        assert!(
+                            xcr_sdk::AtomicSwapOffer::from_bytes(&chain, &offer_bytes).is_none(),
+                            "stateless NotRotated must reject rotated SLH-DSA-256s swap offer"
+                        );
+                        let keys = SingleRotatedKey {
+                            addr: seller_addr,
+                            pk: seller_slh_pk,
+                        };
+                        let offer =
+                            xcr_sdk::AtomicSwapOffer::from_bytes_in(&keys, &chain, &offer_bytes)
+                                .expect("rotated SLH-DSA-256s swap offer must verify cleanly");
+                        assert_eq!(offer.maker_address, seller_addr);
+                        *seen_swap_pk_bg.lock().unwrap() = Some(offer.maker_pubkey);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: offer.offer_id,
+                            amount: offer.xcr_amount,
+                            new_state_root: Hash32::ZERO,
+                            message: "swap posted".into(),
+                        }
+                    }
+                    NodeRpcRequest::LockScriptVault {
+                        vault_id,
+                        depositor,
+                        depositor_pubkey,
+                        amount,
+                        ..
+                    } => {
+                        assert_eq!(depositor, seller_addr);
+                        *seen_lock_pk_bg.lock().unwrap() = Some(depositor_pubkey);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: vault_id,
+                            amount,
+                            new_state_root: Hash32::ZERO,
+                            message: "escrow locked".into(),
+                        }
+                    }
+                    NodeRpcRequest::SpendScriptVault { vault_id, .. } => {
+                        saw_spend_vault_bg.store(true, Ordering::Relaxed);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: vault_id,
+                            amount: Amount::from_credits(10).unwrap(),
+                            new_state_root: Hash32::ZERO,
+                            message: "escrow spent".into(),
+                        }
+                    }
+                    NodeRpcRequest::IssueOrRevokeEndorsement {
+                        endorsement_id,
+                        endorser,
+                        endorser_pubkey,
+                        ..
+                    } => {
+                        assert_eq!(endorser, seller_addr);
+                        *seen_endorse_pk_bg.lock().unwrap() = Some(endorser_pubkey);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: endorsement_id,
+                            amount: Amount::ZERO,
+                            new_state_root: Hash32::ZERO,
+                            message: "endorsed".into(),
+                        }
+                    }
+                    other => panic!("unexpected RPC in rotated protocols test: {other:?}"),
+                };
+                let _ = server.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        // 1. `post_swap_offer` honors rotated SLH-DSA-256s binding:
+        switch_wallet_profile(layout, "@seller.xcr").unwrap();
+        let swap_msg = post_swap_offer(layout, &seller_pin, "25.0", "BTC", "0.005", 7200)
+            .expect("rotated seller post_swap_offer");
+        assert!(swap_msg.contains("Swap offer posted"), "msg={swap_msg}");
+        assert_eq!(*seen_swap_pk.lock().unwrap(), Some(seller_slh_pk));
+
+        // 2. `fiat_escrow_lock` honors rotated seller SLH-DSA-256s binding:
+        let (escrow, ticket, lock_msg) = fiat_escrow_lock(
+            layout,
+            &seller_pin,
+            &buyer_pk_hex,
+            "10.0",
+            Some("1.0"),
+            Some(&med_pk_hex),
+            "USD:SEPA",
+        )
+        .expect("rotated seller fiat_escrow_lock");
+        assert!(lock_msg.contains("Fiat escrow locked"), "msg={lock_msg}");
+        assert_eq!(escrow.seller_pubkey, seller_slh_pk);
+        assert_eq!(escrow.buyer_pubkey, buyer_pk);
+        assert_eq!(*seen_lock_pk.lock().unwrap(), Some(seller_slh_pk));
+
+        // 3. `fiat_escrow_buyer_sign` + `fiat_escrow_release` honor rotated seller SLH-DSA-256s:
+        switch_wallet_profile(layout, "@buyer.xcr").unwrap();
+        let (signed_vid, buyer_cosig_hex) =
+            fiat_escrow_buyer_sign(layout, &buyer_pin, &ticket).expect("buyer signs happy path");
+        assert_eq!(signed_vid, escrow.vault_id);
+
+        switch_wallet_profile(layout, "@seller.xcr").unwrap();
+        let rel_msg = fiat_escrow_release(layout, &seller_pin, &ticket, &buyer_cosig_hex)
+            .expect("rotated seller fiat_escrow_release");
+        assert!(rel_msg.contains("Fiat escrow released"), "msg={rel_msg}");
+        assert!(saw_spend_vault.load(Ordering::Relaxed));
+        assert_eq!(*seen_endorse_pk.lock().unwrap(), Some(seller_slh_pk));
+
+        // 4. `fiat_escrow_buyer_sign` ALSO honors a rotated SLH-DSA-256s buyer account binding:
+        let (rot_escrow, rot_ticket, _) = fiat_escrow_lock(
+            layout,
+            &seller_pin,
+            &rot_buyer_pk_hex,
+            "5.0",
+            Some("0.5"),
+            Some(&med_pk_hex),
+            "USD:ACH",
+        )
+        .expect("lock escrow for rotated SLH-DSA-256s buyer");
+        assert_eq!(rot_escrow.buyer_pubkey, rot_buyer_slh_pk);
+        switch_wallet_profile(layout, "@rotbuyer.xcr").unwrap();
+        let (rot_vid, rot_buyer_cosig_hex) =
+            fiat_escrow_buyer_sign(layout, &rot_buyer_pin, &rot_ticket)
+                .expect("rotated SLH-DSA-256s buyer fiat_escrow_buyer_sign");
+        assert_eq!(rot_vid, rot_escrow.vault_id);
+        let inspected_rot = fiat_escrow_inspect(layout, &rot_ticket).expect("inspect rot ticket");
+        let rot_sig_bytes = xcr_sdk::hex_decode(&rot_buyer_cosig_hex).expect("valid hex");
+        let rot_digest = xcr_sdk::script_vault_spend_digest(
+            &net.chain_domain(),
+            &inspected_rot.vault_id,
+            &inspected_rot.canonical_happy_payouts(),
+        );
+        xcr_sdk::verify_agile_account_message(
+            &rot_buyer_slh_pk,
+            rot_digest.as_bytes(),
+            &rot_sig_bytes,
+        )
+        .expect("fiat_escrow_buyer_sign MUST sign with rotated SLH-DSA-256s buyer key");
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn swap_and_offline_state_dirs_are_isolated_per_profile() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use xcr_p2p::{ChannelTag, DatagramEndpoint, NodeRpcRequest};
+
+        let tmp = TempLayout::new("proto-s6-10-profile-iso");
+        let layout = &tmp.layout;
+        layout.set_network_name("testnet").unwrap();
+        layout.ensure_dirs().unwrap();
+
+        let alice_pass = "alice-iso-pass-99";
+        let bob_pass = "bob-iso-pass-88";
+        let _alice = create_profile_wallet(layout, Some("@alice.xcr"), alice_pass, false).unwrap();
+        let _bob = create_profile_wallet(layout, Some("@bob.xcr"), bob_pass, false).unwrap();
+        let alice_pin = ZeroizingPassphrase::new(alice_pass.to_owned());
+        let bob_pin = ZeroizingPassphrase::new(bob_pass.to_owned());
+
+        let mut server =
+            DatagramEndpoint::bind_loopback(0xc6c7, Duration::from_millis(25)).unwrap();
+        let port = server.local_addr().port();
+        let _node_lock = xcr_console_node::try_acquire_node_lock(&layout.node_dir()).unwrap();
+        xcr_secrets::write_owner_only_file(
+            &xcr_console_node::layout::bound_port_file(&layout.node_dir()),
+            format!("{port}\n").as_bytes(),
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = server.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let inner = match req {
+                    NodeRpcRequest::WithCookie { inner, .. } => *inner,
+                    other => other,
+                };
+                if let NodeRpcRequest::PostSwapOffer { .. } = inner {
+                    let resp = NodeRpcResponse::ContractReceipt {
+                        accepted: true,
+                        contract_id: Hash32::from_bytes([0xaa; 32]),
+                        amount: Amount::from_credits(10).unwrap(),
+                        new_state_root: Hash32::ZERO,
+                        message: "ok".into(),
+                    };
+                    let _ =
+                        server.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+                }
+            }
+        });
+
+        let rcpt = xcr_crypto::format_payable_address(&Address::from_bytes([0x66; 32]));
+
+        // Alice posts a swap offer and signs an offline relayed payment:
+        switch_wallet_profile(layout, "@alice.xcr").unwrap();
+        post_swap_offer(layout, &alice_pin, "10.0", "BTC", "0.001", 7200)
+            .expect("alice post_swap_offer");
+        let (_, alice_view) =
+            offline_relay_sign(layout, &alice_pin, &rcpt, "1.5").expect("alice offline_relay_sign");
+        let alice_tx_id = alice_view.relay_code.expect("alice relay").id;
+
+        // Bob posts a distinct swap offer and signs a distinct offline relayed payment:
+        switch_wallet_profile(layout, "@bob.xcr").unwrap();
+        post_swap_offer(layout, &bob_pin, "20.0", "ETH", "0.05", 7200)
+            .expect("bob post_swap_offer");
+        let (_, bob_view) =
+            offline_relay_sign(layout, &bob_pin, &rcpt, "3.5").expect("bob offline_relay_sign");
+        let bob_tx_id = bob_view.relay_code.expect("bob relay").id;
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+
+        // 1. Neither swap secrets/expectations nor offline books may pollute shared `&layout.root`:
+        assert!(
+            !layout.root.join("swap_secrets.dat").exists(),
+            "swap_secrets.dat must NOT be stored in shared layout.root"
+        );
+        assert!(
+            !layout.root.join("swap_expectations.dat").exists(),
+            "swap_expectations.dat must NOT be stored in shared layout.root"
+        );
+        for entry in fs::read_dir(&layout.root).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with("offline-"),
+                "offline book `{name}` must NOT be stored in shared layout.root"
+            );
+        }
+
+        // 2. Alice and Bob have strictly separate swap secret & expectation stores:
+        let alice_state = layout.wallets_dir().join("state").join("alice");
+        let bob_state = layout.wallets_dir().join("state").join("bob");
+        let alice_secrets = xcr_wallet::atomic_swaps::load_swap_secrets(&alice_state);
+        let bob_secrets = xcr_wallet::atomic_swaps::load_swap_secrets(&bob_state);
+        assert_eq!(alice_secrets.len(), 1);
+        assert_eq!(bob_secrets.len(), 1);
+        assert_ne!(alice_secrets[0].hashlock, bob_secrets[0].hashlock);
+        assert!(alice_secrets[0].label.contains("BTC"));
+        assert!(bob_secrets[0].label.contains("ETH"));
+
+        // 3. Alice and Bob have strictly isolated offline books and outboxes:
+        switch_wallet_profile(layout, "@alice.xcr").unwrap();
+        let alice_listed = offline_list(layout, &alice_pin).expect("alice offline_list");
+        assert_eq!(alice_listed.outbox.len(), 1);
+        assert_eq!(alice_listed.outbox[0].tx_id, alice_tx_id);
+
+        switch_wallet_profile(layout, "@bob.xcr").unwrap();
+        let bob_listed = offline_list(layout, &bob_pin).expect("bob offline_list");
+        assert_eq!(bob_listed.outbox.len(), 1);
+        assert_eq!(bob_listed.outbox[0].tx_id, bob_tx_id);
+        assert_ne!(alice_tx_id, bob_tx_id);
+
+        // 4. `list_wallet_profiles` must ignore the `wallets/state/` directory:
+        let profiles = crate::profiles::list_wallet_profiles(layout);
+        assert_eq!(profiles, vec!["alice".to_owned(), "bob".to_owned()]);
     }
 }

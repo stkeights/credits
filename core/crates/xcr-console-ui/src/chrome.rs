@@ -3,8 +3,8 @@
 //! and shared `Network` card / stat tiles.
 
 use xcr_console_render::{
-    BLUE, BORDER, BORDER_STRONG, Canvas, MUTED, PRIMARY, PRIMARY_SOFT, Rect, Rgb, SURFACE,
-    SURFACE_RAISED, SURFACE_SUNKEN, Span, TEAL, TEXT, Tile, Tone, WHITE, amount_compact, group,
+    BLUE, BORDER, Canvas, MUTED, PRIMARY, PRIMARY_SOFT, Rect, Rgb, SURFACE, SURFACE_RAISED,
+    SURFACE_SUNKEN, Span, TEAL, TEXT, Tile, Tone, WHITE, amount_compact, group,
     sanitize_terminal_text as sanitize_display_text, str_display_width, whole_credits_compact,
     wrap_words,
 };
@@ -103,7 +103,7 @@ pub(crate) fn draw_bottom_status_bar(
     let left = [
         Span::chip(Tone::Success, "LIVE"),
         Span::plain(
-            " ∀ rain · auto-sync 2s · [Tab] Wallet/Node · [←/→ Enter] or [key] · [q] Quit",
+            " ∀ · [Tab] Wallet/Node · [?] Commands · [b] Hide · [q] Quit",
             TEXT,
         ),
     ];
@@ -172,49 +172,56 @@ pub(crate) fn network_tiles(net: Option<NetworkMetricsView>, tile_inner_w: usize
     ]
 }
 
-/// Draws the interactive toolbar card highlighting `selected_action`.
+/// Draws the sleek 1–2 line contextual footer highlighting `selected_action` without eating
+/// precious vertical rows on `80×24` terminals.
 pub(crate) fn draw_actions_bar(
     canvas: &mut Canvas,
     rect: Rect,
     items: &[(&str, &str)],
     selected_action: usize,
 ) {
-    if rect.h < 3 || rect.w < 16 || items.is_empty() {
+    if rect.h == 0 || rect.w < 16 || items.is_empty() {
         return;
     }
-    let hint = Span::plain(" ←/→/↑/↓ + Enter or press key ", MUTED);
-    canvas.draw_card(
-        rect,
-        "Actions",
-        if rect.w >= 58 { Some(&hint) } else { None },
-        BORDER_STRONG,
-        SURFACE_RAISED,
-        0.90,
-    );
-    let inner_w = rect.w.saturating_sub(4);
-    let inner_rows = rect.h.saturating_sub(2);
-    if inner_w == 0 || inner_rows == 0 {
+    canvas.fill_surface(rect, SURFACE_RAISED, 0.94);
+    let inner_w = rect.w.saturating_sub(2);
+    if inner_w == 0 {
         return;
     }
     let cols_per_row = action_cols_per_row(inner_w, items.len());
-    let cell_w = inner_w / cols_per_row;
+    let cell_w = (inner_w / cols_per_row).max(1);
     let active_idx = selected_action.min(items.len() - 1);
 
-    for (row_idx, chunk) in items.chunks(cols_per_row).take(inner_rows).enumerate() {
-        let y = rect.y + 1 + row_idx;
+    for (row_idx, chunk) in items.chunks(cols_per_row).take(rect.h).enumerate() {
+        let y = rect.y + row_idx;
+        let mut cur_x = rect.x + 1;
+        let row_end = rect.x + rect.w.saturating_sub(1);
         for (col_idx, (key, label)) in chunk.iter().enumerate() {
             let idx = row_idx * cols_per_row + col_idx;
-            let x = rect.x + 2 + col_idx * cell_w;
-            if idx == active_idx {
+            let x = if rect.h == 1 {
+                cur_x
+            } else {
+                rect.x + 1 + col_idx * cell_w
+            };
+            if x >= row_end {
+                break;
+            }
+            let budget = if rect.h == 1 {
+                row_end.saturating_sub(x)
+            } else {
+                cell_w.saturating_sub(1).min(row_end.saturating_sub(x))
+            };
+            let next_x = if idx == active_idx {
                 let pill = Span::pill(format!(" [{key}] {label} "), WHITE, BLUE, true);
-                canvas.put_spans(x, y, cell_w.saturating_sub(1), &[pill]);
+                canvas.put_spans(x, y, budget, &[pill])
             } else {
                 let spans = [
                     Span::pill(format!("[{key}]"), PRIMARY, PRIMARY_SOFT, true),
                     Span::plain(format!(" {label}"), TEXT),
                 ];
-                canvas.put_spans(x, y, cell_w.saturating_sub(1), &spans);
-            }
+                canvas.put_spans(x, y, budget, &spans)
+            };
+            cur_x = next_x.saturating_add(1);
         }
     }
 }

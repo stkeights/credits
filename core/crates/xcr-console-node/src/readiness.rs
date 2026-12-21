@@ -21,8 +21,10 @@ use crate::lifecycle::{describe_reward_routing, select_bind_addr, status_at};
 const MIN_SANE_UTC_UNIX_2026: u64 = 1_767_225_600;
 /// Maximum allowed local clock skew (backward OR forward) relative to a reference UTC source (`18 H-03`).
 pub const MAX_CLOCK_SKEW_SECS: u64 = 5;
-/// Upper sanity cap (`2150-01-01T00:00:00Z`) to catch broken far-future system clocks (`18 H-03`).
-const MAX_SANE_UTC_UNIX_2150: u64 = 5_680_281_600;
+/// Upper sanity cap (`9999-12-31T23:59:59Z`) accommodating Credits' 1,000-year+ operational
+/// horizon (Year 2127 / Year 3027 `EpochId(525_600_000)` / Unix `33_355_766_400`) while catching
+/// corrupted far-future `i64::MAX`/`u64::MAX` system clocks (`18 H-03`).
+const MAX_SANE_UTC_UNIX_9999: u64 = 253_402_300_799;
 
 /// Result of one pre-flight check in [`ReadinessReport`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -368,7 +370,7 @@ fn check_system_clock_with_reference(
             ),
         };
     }
-    if now_unix > MAX_SANE_UTC_UNIX_2150 {
+    if now_unix > MAX_SANE_UTC_UNIX_9999 {
         return ReadinessCheck {
             label: LABEL,
             ok: false,
@@ -677,7 +679,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         use xcr_p2p::ChannelTag;
-        use xcr_types::{Address, Amount, EpochId, Hash32};
+        use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
         let tmp = TempLayout::new("readiness-live-wal");
         tmp.layout.ensure_dirs().unwrap();
@@ -804,6 +806,53 @@ mod tests {
         let at = check_readiness_at(&tmp.layout, xcr_consensus::MAINNET_GENESIS_UNIX);
         assert_eq!(pre.network, "testnet");
         assert_eq!(at.network, "mainnet");
+    }
+
+    #[test]
+    fn system_clock_readiness_supports_year_2127_and_year_3027_and_rejects_corrupt_overflow() {
+        let tmp = TempLayout::new("readiness-millennium-clock");
+        let node_dir = tmp.layout.node_dir();
+
+        // Year 2127 (100 years post-Genesis) & Year 3027 (1,000 years post-Genesis,
+        // `EpochId(525_600_000)`, Unix `33_355_766_400`) MUST pass UTC clock sanity on Mainnet:
+        let year_2127_unix: u64 = 4_954_435_200;
+        let year_3027_unix: u64 = 33_355_766_400;
+
+        for (label, ts) in [
+            ("Year 2127", year_2127_unix),
+            ("Year 3027", year_3027_unix),
+            ("Year 9999 ceiling", MAX_SANE_UTC_UNIX_9999),
+        ] {
+            let ck =
+                check_system_clock_with_reference(ts, Some(ts), NetworkProfile::Mainnet, &node_dir);
+            assert!(ck.ok, "{label} ({ts}) must pass clock check: {ck:?}");
+            assert!(
+                ck.detail.contains(&ts.to_string()),
+                "detail must format {ts}: {}",
+                ck.detail
+            );
+        }
+
+        let report_3027 = check_readiness_at(&tmp.layout, year_3027_unix);
+        assert_eq!(report_3027.network, "mainnet");
+        let clock_3027 = report_3027
+            .checks
+            .iter()
+            .find(|c| c.label == "System UTC clock")
+            .expect("clock check present");
+        assert!(
+            clock_3027.ok,
+            "Year 3027 readiness clock failed: {clock_3027:?}"
+        );
+
+        // Corrupted far-future clocks beyond Year 9999 (`MAX_SANE_UTC_UNIX_9999 + 1`, `u64::MAX`)
+        // MUST still fail closed:
+        for bad_ts in [MAX_SANE_UTC_UNIX_9999 + 1, u64::MAX] {
+            let bad =
+                check_system_clock_with_reference(bad_ts, None, NetworkProfile::Mainnet, &node_dir);
+            assert!(!bad.ok, "corrupt clock {bad_ts} must fail closed");
+            assert!(bad.detail.contains("unrealistically far in the future"));
+        }
     }
 
     #[test]

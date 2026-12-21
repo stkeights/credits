@@ -29,11 +29,10 @@ use xcr_console_wallet::{
     GuardianStatus, GuardianStatusSummary, NewWallet, ReceiveInfo, SignatureScheme, SlotRole,
     ZeroizingSeed,
 };
+use xcr_primitives::Address;
 use xcr_sdk::ZeroizingPassphrase;
-use xcr_types::Address;
 
 use crate::CONSOLE_WORKER_STACK_BYTES;
-use crate::actions::receive_lines;
 use crate::modals::payment_result_modal;
 use crate::state::{
     ActiveModal, PASSIVE_SCAN_BASE_INTERVAL, PassivePollScheduler, PendingWalletAction,
@@ -891,6 +890,99 @@ pub(crate) enum ActionJobKind {
     StopNode {
         layout: Layout,
     },
+    NodeLogs {
+        layout: Layout,
+    },
+    NodeReadiness {
+        layout: Layout,
+    },
+    SendCancellablePayment {
+        layout: Layout,
+        seed: ZeroizingSeed,
+        role: SlotRole,
+        recipient: String,
+        amount: String,
+        window_secs: u64,
+    },
+    LoadShieldedPool {
+        layout: Layout,
+        seed: ZeroizingSeed,
+        role: SlotRole,
+    },
+    ShieldDeposit {
+        layout: Layout,
+        seed: ZeroizingSeed,
+        role: SlotRole,
+        amount: String,
+    },
+    ShieldUnshield {
+        layout: Layout,
+        seed: ZeroizingSeed,
+        role: SlotRole,
+        dest: String,
+        amount: String,
+    },
+    ShieldPrivateSpend {
+        layout: Layout,
+        seed: ZeroizingSeed,
+        role: SlotRole,
+        to: String,
+        amount: String,
+        memo: ZeroizingPassphrase,
+    },
+    ShieldInnocentPayment {
+        layout: Layout,
+        seed: ZeroizingSeed,
+        role: SlotRole,
+        to: String,
+        amount: String,
+        clean_set_hex: String,
+    },
+    LoadSafetyVault {
+        layout: Layout,
+        seed: ZeroizingSeed,
+        role: SlotRole,
+    },
+    VaultDeposit {
+        layout: Layout,
+        seed: ZeroizingSeed,
+        role: SlotRole,
+        amount: String,
+        delay_hours: u64,
+    },
+    VaultWithdraw {
+        layout: Layout,
+        seed: ZeroizingSeed,
+        role: SlotRole,
+        dest: String,
+        amount: String,
+    },
+    VaultCancel {
+        layout: Layout,
+        seed: ZeroizingSeed,
+        role: SlotRole,
+        withdrawal_id: u64,
+    },
+    ExportCenturyPlate {
+        layout: Layout,
+        pin: ZeroizingPassphrase,
+    },
+    SetDuressPin {
+        layout: Layout,
+        real_pin: ZeroizingPassphrase,
+        duress_pin: ZeroizingPassphrase,
+    },
+    RemoveDuressPin {
+        layout: Layout,
+        real_pin: ZeroizingPassphrase,
+    },
+    EnrolSilentSos {
+        layout: Layout,
+        real_pin: ZeroizingPassphrase,
+        duress_pin: ZeroizingPassphrase,
+        guardian_uri: String,
+        label: String,
+    },
     #[cfg(test)]
     TestPanic(String),
 }
@@ -1235,10 +1327,9 @@ fn execute_action_job_kind(job: ActionJobKind) -> ActionResultKind {
                 Err("Wallet is locked. Unlock it first.".to_owned())
             };
             let modal = match res {
-                Ok(info) => ActiveModal::Message {
-                    title: "Receive Credits".to_owned(),
-                    tone: Tone::Primary,
-                    lines: receive_lines(&info),
+                Ok(info) => ActiveModal::ReceiveModal {
+                    info,
+                    copied_msg: None,
                 },
                 Err(err) => ActiveModal::Message {
                     title: "Receive Credits".to_owned(),
@@ -1775,6 +1866,416 @@ fn execute_action_job_kind(job: ActionJobKind) -> ActionResultKind {
             ActionResultKind::ModalReady {
                 modal,
                 refresh_telemetry: true,
+                refresh_security: false,
+            }
+        }
+        ActionJobKind::NodeLogs { layout } => {
+            let lines = xcr_console_node::tail_log_lines(&layout, 200);
+            ActionResultKind::ModalReady {
+                modal: ActiveModal::NodeLogs { lines },
+                refresh_telemetry: false,
+                refresh_security: false,
+            }
+        }
+        ActionJobKind::NodeReadiness { layout } => {
+            let report = xcr_console_node::check_readiness(&layout);
+            ActionResultKind::ModalReady {
+                modal: ActiveModal::NodeReadiness { report },
+                refresh_telemetry: false,
+                refresh_security: false,
+            }
+        }
+        ActionJobKind::SendCancellablePayment {
+            layout,
+            seed,
+            role,
+            recipient,
+            amount,
+            window_secs,
+        } => {
+            let res = wallet_ops::send_cancellable_with_session(
+                &layout,
+                &seed,
+                role,
+                &recipient,
+                &amount,
+                window_secs,
+            );
+            ActionResultKind::ModalReady {
+                modal: payment_result_modal(res),
+                refresh_telemetry: true,
+                refresh_security: false,
+            }
+        }
+        ActionJobKind::LoadShieldedPool { layout, seed, role } => {
+            let overview = wallet_ops::shielded_pool_overview_with_seed(&layout, &seed, role);
+            ActionResultKind::ModalReady {
+                modal: ActiveModal::ShieldedPoolHub {
+                    overview,
+                    copied_msg: None,
+                },
+                refresh_telemetry: false,
+                refresh_security: false,
+            }
+        }
+        ActionJobKind::ShieldDeposit {
+            layout,
+            seed,
+            role,
+            amount,
+        } => {
+            let modal = match wallet_ops::shield_to_pool_with_seed(&layout, &seed, role, &amount) {
+                Ok(msg) => ActiveModal::Message {
+                    title: "Shielded Deposit Complete".to_owned(),
+                    tone: Tone::Success,
+                    lines: vec![DialogLine::Chip(
+                        Tone::Success,
+                        sanitize_untrusted_text(&msg),
+                    )],
+                },
+                Err(err) => ActiveModal::Message {
+                    title: "Shielded Deposit Failed".to_owned(),
+                    tone: Tone::Danger,
+                    lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
+                },
+            };
+            ActionResultKind::ModalReady {
+                modal,
+                refresh_telemetry: true,
+                refresh_security: false,
+            }
+        }
+        ActionJobKind::ShieldUnshield {
+            layout,
+            seed,
+            role,
+            dest,
+            amount,
+        } => {
+            let dest_opt = (!dest.trim().is_empty()).then_some(dest.as_str());
+            let modal = match wallet_ops::unshield_from_pool_with_seed(
+                &layout, &seed, role, dest_opt, &amount,
+            ) {
+                Ok(msg) => ActiveModal::Message {
+                    title: "Unshield Complete".to_owned(),
+                    tone: Tone::Success,
+                    lines: vec![DialogLine::Chip(
+                        Tone::Success,
+                        sanitize_untrusted_text(&msg),
+                    )],
+                },
+                Err(err) => ActiveModal::Message {
+                    title: "Unshield Failed".to_owned(),
+                    tone: Tone::Danger,
+                    lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
+                },
+            };
+            ActionResultKind::ModalReady {
+                modal,
+                refresh_telemetry: true,
+                refresh_security: false,
+            }
+        }
+        ActionJobKind::ShieldPrivateSpend {
+            layout,
+            seed,
+            role,
+            to,
+            amount,
+            memo,
+        } => {
+            let modal = match wallet_ops::shielded_private_spend_with_seed(
+                &layout,
+                &seed,
+                role,
+                &to,
+                &amount,
+                memo.as_str(),
+            ) {
+                Ok(msg) => ActiveModal::Message {
+                    title: "Private Shielded Send Complete".to_owned(),
+                    tone: Tone::Success,
+                    lines: vec![DialogLine::Chip(
+                        Tone::Success,
+                        sanitize_untrusted_text(&msg),
+                    )],
+                },
+                Err(err) => ActiveModal::Message {
+                    title: "Private Shielded Send Failed".to_owned(),
+                    tone: Tone::Danger,
+                    lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
+                },
+            };
+            ActionResultKind::ModalReady {
+                modal,
+                refresh_telemetry: true,
+                refresh_security: false,
+            }
+        }
+        ActionJobKind::ShieldInnocentPayment {
+            layout,
+            seed,
+            role,
+            to,
+            amount,
+            clean_set_hex,
+        } => {
+            let modal = match wallet_ops::build_innocent_payment_with_seed(
+                &layout,
+                &seed,
+                role,
+                &to,
+                &amount,
+                "",
+                &clean_set_hex,
+            ) {
+                Ok(msg) => ActiveModal::Message {
+                    title: "Proof of Innocence (InnocentPayment)".to_owned(),
+                    tone: Tone::Success,
+                    lines: msg
+                        .lines()
+                        .map(|l| DialogLine::Code(sanitize_untrusted_text(l)))
+                        .collect(),
+                },
+                Err(err) => ActiveModal::Message {
+                    title: "Proof of Innocence Failed".to_owned(),
+                    tone: Tone::Danger,
+                    lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
+                },
+            };
+            ActionResultKind::ModalReady {
+                modal,
+                refresh_telemetry: false,
+                refresh_security: false,
+            }
+        }
+        ActionJobKind::LoadSafetyVault { layout, seed, role } => {
+            let overview = wallet_ops::vault_overview_with_seed(&layout, &seed, role);
+            ActionResultKind::ModalReady {
+                modal: ActiveModal::SafetyVaultHub { overview },
+                refresh_telemetry: false,
+                refresh_security: false,
+            }
+        }
+        ActionJobKind::VaultDeposit {
+            layout,
+            seed,
+            role,
+            amount,
+            delay_hours,
+        } => {
+            let modal = match wallet_ops::vault_deposit_with_session(
+                &layout,
+                &seed,
+                role,
+                &amount,
+                delay_hours,
+            ) {
+                Ok(msg) => ActiveModal::Message {
+                    title: "Safety Vault Deposit".to_owned(),
+                    tone: Tone::Success,
+                    lines: vec![DialogLine::Chip(
+                        Tone::Success,
+                        sanitize_untrusted_text(&msg),
+                    )],
+                },
+                Err(err) => ActiveModal::Message {
+                    title: "Safety Vault Deposit Failed".to_owned(),
+                    tone: Tone::Danger,
+                    lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
+                },
+            };
+            ActionResultKind::ModalReady {
+                modal,
+                refresh_telemetry: true,
+                refresh_security: false,
+            }
+        }
+        ActionJobKind::VaultWithdraw {
+            layout,
+            seed,
+            role,
+            dest,
+            amount,
+        } => {
+            let dest_opt = (!dest.trim().is_empty()).then_some(dest.as_str());
+            let modal = match wallet_ops::vault_queue_withdrawal_with_session(
+                &layout, &seed, role, dest_opt, &amount,
+            ) {
+                Ok(msg) => ActiveModal::Message {
+                    title: "Safety Vault Withdrawal Queued".to_owned(),
+                    tone: Tone::Success,
+                    lines: vec![DialogLine::Chip(
+                        Tone::Success,
+                        sanitize_untrusted_text(&msg),
+                    )],
+                },
+                Err(err) => ActiveModal::Message {
+                    title: "Safety Vault Withdrawal Failed".to_owned(),
+                    tone: Tone::Danger,
+                    lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
+                },
+            };
+            ActionResultKind::ModalReady {
+                modal,
+                refresh_telemetry: true,
+                refresh_security: false,
+            }
+        }
+        ActionJobKind::VaultCancel {
+            layout,
+            seed,
+            role,
+            withdrawal_id,
+        } => {
+            let modal = match wallet_ops::vault_cancel_withdrawal_with_session(
+                &layout,
+                &seed,
+                role,
+                withdrawal_id,
+            ) {
+                Ok(msg) => ActiveModal::Message {
+                    title: "Safety Vault Withdrawal Cancelled".to_owned(),
+                    tone: Tone::Success,
+                    lines: vec![DialogLine::Chip(
+                        Tone::Success,
+                        sanitize_untrusted_text(&msg),
+                    )],
+                },
+                Err(err) => ActiveModal::Message {
+                    title: "Safety Vault Cancel Failed".to_owned(),
+                    tone: Tone::Danger,
+                    lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
+                },
+            };
+            ActionResultKind::ModalReady {
+                modal,
+                refresh_telemetry: true,
+                refresh_security: false,
+            }
+        }
+        ActionJobKind::ExportCenturyPlate { layout, pin } => {
+            let modal = match wallet_ops::unlock_active_wallet(&layout, &pin) {
+                Ok((seed, _, _, _)) => {
+                    let exported = wallet_ops::export_century_plate_with_seed(&seed);
+                    ActiveModal::CenturyPlateView {
+                        uri: exported.uri.clone(),
+                        plate: exported.plate.clone(),
+                    }
+                }
+                Err(err) => ActiveModal::Message {
+                    title: "Century Metal Plate Export Failed".to_owned(),
+                    tone: Tone::Danger,
+                    lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
+                },
+            };
+            ActionResultKind::ModalReady {
+                modal,
+                refresh_telemetry: false,
+                refresh_security: false,
+            }
+        }
+        ActionJobKind::SetDuressPin {
+            layout,
+            real_pin,
+            duress_pin,
+        } => {
+            let modal = match wallet_ops::configure_duress_pin(
+                &layout,
+                real_pin.as_str(),
+                duress_pin.as_str(),
+            ) {
+                Ok(res) => ActiveModal::Message {
+                    title: "Duress PIN Configured (XCRENC06 Decoy)".to_owned(),
+                    tone: Tone::Success,
+                    lines: vec![
+                        DialogLine::Chip(
+                            Tone::Success,
+                            "Two-slot XCRENC06 decoy wallet sealed cleanly.".to_owned(),
+                        ),
+                        DialogLine::Blank,
+                        DialogLine::KeyVal(
+                            "Decoy Addr".to_owned(),
+                            sanitize_untrusted_text(&res.decoy_address),
+                        ),
+                        DialogLine::Blank,
+                        DialogLine::Muted(
+                            "Unlocking with your Duress PIN opens this plausible decoy wallet with zero access to your real funds or sidecars."
+                                .to_owned(),
+                        ),
+                    ],
+                },
+                Err(err) => ActiveModal::Message {
+                    title: "Duress PIN Setup Failed".to_owned(),
+                    tone: Tone::Danger,
+                    lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
+                },
+            };
+            ActionResultKind::ModalReady {
+                modal,
+                refresh_telemetry: false,
+                refresh_security: false,
+            }
+        }
+        ActionJobKind::RemoveDuressPin { layout, real_pin } => {
+            let modal =
+                match wallet_ops::remove_duress_pin_for_active_wallet(&layout, real_pin.as_str()) {
+                    Ok(()) => ActiveModal::Message {
+                        title: "Duress PIN Removed".to_owned(),
+                        tone: Tone::Success,
+                        lines: vec![DialogLine::Chip(
+                            Tone::Success,
+                            "Decoy slot overwritten with random cover bytes.".to_owned(),
+                        )],
+                    },
+                    Err(err) => ActiveModal::Message {
+                        title: "Remove Duress PIN Failed".to_owned(),
+                        tone: Tone::Danger,
+                        lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
+                    },
+                };
+            ActionResultKind::ModalReady {
+                modal,
+                refresh_telemetry: false,
+                refresh_security: false,
+            }
+        }
+        ActionJobKind::EnrolSilentSos {
+            layout,
+            real_pin,
+            duress_pin,
+            guardian_uri,
+            label,
+        } => {
+            let modal = match wallet_ops::enrol_silent_sos_guardian(
+                &layout,
+                real_pin.as_str(),
+                duress_pin.as_str(),
+                &guardian_uri,
+                &label,
+            ) {
+                Ok(pack_code) => ActiveModal::Message {
+                    title: "Silent SOS Guardian Enrolled".to_owned(),
+                    tone: Tone::Success,
+                    lines: vec![
+                        DialogLine::Chip(
+                            Tone::Success,
+                            "Deliver this sealed Silent SOS pack code to your trusted guardian:"
+                                .to_owned(),
+                        ),
+                        DialogLine::Blank,
+                        DialogLine::Code(sanitize_untrusted_text(&pack_code)),
+                    ],
+                },
+                Err(err) => ActiveModal::Message {
+                    title: "Silent SOS Enrolment Failed".to_owned(),
+                    tone: Tone::Danger,
+                    lines: vec![DialogLine::Text(sanitize_untrusted_text(&err))],
+                },
+            };
+            ActionResultKind::ModalReady {
+                modal,
+                refresh_telemetry: false,
                 refresh_security: false,
             }
         }

@@ -9,11 +9,11 @@ use std::path::Path;
 use xcr_consensus::NetworkProfile;
 use xcr_console_node::Layout;
 use xcr_console_sys::sanitize_terminal_text;
+use xcr_primitives::{Amount, BITS_PER_CREDIT};
 use xcr_sdk::{
     ActivityEntry, EncryptedActivityLog, EncryptedSegmentedLog, SlotRole, ZeroizingPassphrase,
     ZeroizingSeed,
 };
-use xcr_types::{Amount, BITS_PER_CREDIT};
 use xcr_wallet::stealth::StealthScanOptions;
 
 use crate::profiles::active_wallet_path;
@@ -305,7 +305,7 @@ fn format_exact_xcr(amount: Amount) -> String {
 mod tests {
     use super::*;
     use xcr_console_node::TempLayout;
-    use xcr_types::Amount;
+    use xcr_primitives::Amount;
 
     use crate::ops::{create_wallet, unlock_active_wallet};
 
@@ -465,7 +465,7 @@ mod tests {
 
         // Persist a rotated account binding targeting a distinct rotated account address,
         // and write `.stealthcursor` bound strictly to that rotated account address at seq=77.
-        let rotated_addr = xcr_types::Address::from_bytes([0x9c; 32]);
+        let rotated_addr = xcr_primitives::Address::from_bytes([0x9c; 32]);
         assert_ne!(rotated_addr, genesis_addr);
         let binding = RotatedAccountBinding {
             account_address: rotated_addr,

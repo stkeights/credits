@@ -88,6 +88,7 @@ pub fn build_dashboard_canvas_with_extras(
             who,
             snap,
             &extras.wallet_security,
+            extras.hide_balance,
             selected_action,
             cx,
             cw,
@@ -180,8 +181,12 @@ mod tests {
                 let plain = canvas.render_full(Mode::Plain, None);
                 assert!(plain.contains("CREDITS"), "size={cols}x{rows}\n{plain}");
                 assert!(plain.contains("LIVE"), "size={cols}x{rows}\n{plain}");
-                assert!(plain.contains("[1]"), "size={cols}x{rows}\n{plain}");
                 if tab == AppTab::Wallet {
+                    assert!(plain.contains("[s] Send"), "size={cols}x{rows}\n{plain}");
+                    assert!(
+                        plain.contains("[?] Commands"),
+                        "size={cols}x{rows}\n{plain}"
+                    );
                     assert!(
                         plain.contains("1,234.56 XCR"),
                         "size={cols}x{rows}\n{plain}"
@@ -193,6 +198,8 @@ mod tests {
                         );
                     }
                 } else {
+                    assert!(plain.contains("[1] Start"), "size={cols}x{rows}\n{plain}");
+                    assert!(plain.contains("[l] Logs"), "size={cols}x{rows}\n{plain}");
                     assert!(plain.contains("4242"), "size={cols}x{rows}\n{plain}");
                     if rows >= 28 {
                         assert!(
@@ -252,7 +259,7 @@ mod tests {
         )
         .render_full(Mode::Plain, None);
         assert!(locked.contains("Wallet locked"));
-        assert!(locked.contains("[u] Unlock/Lock"));
+        assert!(locked.contains("press [u]"));
     }
 
     #[test]
@@ -285,8 +292,10 @@ mod tests {
                     value: "supersecret",
                     secret: true,
                     placeholder: "8+ chars or 6-digit PIN",
+                    cursor: None,
                 }),
                 footer_hint: "[Enter] Unlock  ·  [Esc] Leave locked",
+                scroll: 0,
             },
         );
         assert!(cursor.is_some());
@@ -316,10 +325,13 @@ mod tests {
         )
         .render_full(Mode::Plain, None);
         assert!(plain.contains("@sam.xcr · profile: sam"), "{plain}");
+        assert!(plain.contains("[s] Send"), "{plain}");
+        assert!(plain.contains("[r] Receive"), "{plain}");
         assert!(plain.contains("[h] History"), "{plain}");
-        assert!(plain.contains("[p] Profiles"), "{plain}");
-        assert!(plain.contains("[v] Verify backup"), "{plain}");
-        assert!(plain.contains("[s] Sweep node"), "{plain}");
+        assert!(plain.contains("[z] Shielded"), "{plain}");
+        assert!(plain.contains("[v] Vault"), "{plain}");
+        assert!(plain.contains("[b] Hide"), "{plain}");
+        assert!(plain.contains("[?] Commands"), "{plain}");
     }
 
     #[test]
@@ -364,8 +376,10 @@ mod tests {
                     value: "",
                     secret: false,
                     placeholder: "type yes once written on paper",
+                    cursor: None,
                 }),
                 footer_hint: "Type 'yes' + [Enter] to finish",
+                scroll: 0,
             },
         );
         let plain = canvas.render_full(Mode::Plain, None);
@@ -539,8 +553,10 @@ mod tests {
                         value: "\x1b]52;c;pwn\x07typed-ok\u{202e}",
                         secret: false,
                         placeholder: "\x1b[31mplaceholder",
+                        cursor: None,
                     }),
                     footer_hint: "\x1b[32m[Enter] Send\u{2066}",
+                    scroll: 0,
                 },
             );
             assert!(cursor.is_some());
@@ -634,8 +650,10 @@ mod tests {
                             value: wide_tail_value,
                             secret: false,
                             placeholder: "输入备注",
+                            cursor: None,
                         }),
                         footer_hint: "[Enter] 确认",
+                        scroll: 0,
                     },
                 );
                 let (cx, cy) = cursor.expect("cursor must be active for modal input");
@@ -685,6 +703,7 @@ mod tests {
                 "testnet",
                 true,
             ),
+            hide_balance: false,
         };
         assert!(
             low_wots_extras
@@ -716,16 +735,8 @@ mod tests {
                 "missing WOTS+ <100 leaves warning on {cols}x{rows}:\n{wallet_plain}"
             );
             assert!(
-                wallet_plain.contains("[k] Rotate PQ key"),
-                "missing [k] shortcut on {cols}x{rows}:\n{wallet_plain}"
-            );
-            assert!(
-                wallet_plain.contains("[e] Escape key"),
-                "missing [e] shortcut on {cols}x{rows}:\n{wallet_plain}"
-            );
-            assert!(
-                wallet_plain.contains("[g] Guardian"),
-                "missing [g] shortcut on {cols}x{rows}:\n{wallet_plain}"
+                wallet_plain.contains("[?] Commands"),
+                "missing [?] Commands shortcut on {cols}x{rows}:\n{wallet_plain}"
             );
             for line in wallet_plain.lines() {
                 assert!(
@@ -779,6 +790,7 @@ mod tests {
                 target_unix: 1_798_761_600,
                 auto_cutover_armed: true,
             },
+            hide_balance: false,
         };
         assert!(
             !stateless_extras
@@ -837,6 +849,7 @@ mod tests {
                 auto_cutover_armed: true,
                 target_label: Some("\x1b[31m2027-01-01\u{202e}\x1b]0;pwn\x07".to_owned()),
             },
+            hide_balance: false,
         };
 
         for tab in [AppTab::Wallet, AppTab::Node] {
@@ -1076,8 +1089,9 @@ mod tests {
             plain.contains("+3.00 stealth pending"),
             "Hero subline must show pending stealth:\n{plain}"
         );
-        assert!(plain.contains("[t] Handle pins"), "{plain}");
-        assert!(plain.contains("[d] Pair device"), "{plain}");
+        assert!(plain.contains("[z] Shielded"), "{plain}");
+        assert!(plain.contains("[v] Vault"), "{plain}");
+        assert!(plain.contains("[?] Commands"), "{plain}");
 
         // Verify pure modal specs for IFR-05 TOFU & IFR-21 V2 Pairing sanitize hostile text:
         let tofu = build_approve_handle_pin_modal(
@@ -1092,8 +1106,253 @@ mod tests {
             true,
             "alpha bravo charlie delta echo foxtrot",
             "address:deadbeef",
+            Some("address:cafebabe"),
             "xcrpaired2:abc123",
         );
         assert!(pair_res.title.contains("Mutual SAS"));
+    }
+
+    #[test]
+    fn year_3027_millennium_epoch_and_supply_render_cleanly_across_all_viewports() {
+        // Year 3027 (1,000 years post-Genesis): `EpochId(525_600_000)` / Unix `33_355_766_400`.
+        let epoch_3027: u64 = 525_600_000;
+        let unix_3027: u64 = 33_355_766_400;
+        let genesis_2027: u64 = 1_798_761_600;
+        let cutover = CutoverStatus::from_unix_clock(unix_3027, genesis_2027, "mainnet", true);
+        assert_eq!(cutover, CutoverStatus::Inactive);
+
+        let mut snap = DashboardSnapshotView::empty("mainnet");
+        let supply_bits = 120_000_000_000u128 * BITS_PER_CREDIT;
+        let burned_bits = 5_432_100_000u128 * BITS_PER_CREDIT;
+        snap.apply_sample(DashboardSampleView {
+            network_name: "mainnet".to_owned(),
+            node_status: NodeStatusView {
+                running: true,
+                pid: Some(999_999),
+                network: "mainnet".to_owned(),
+                reward_line: "Rewards go to @millennium.xcr.".to_owned(),
+                rpc: Some("127.0.0.1:9501".to_owned()),
+            },
+            net: Some(NetworkMetricsView {
+                epoch: epoch_3027,
+                supply_bits,
+                burned_bits,
+                payments: 987_654_321_000,
+                peers: 64,
+                miners: 32,
+            }),
+            via: Some(ConnectionVia::Local),
+            account: Some(AccountBalanceView::combined(
+                true,
+                12_345u128 * BITS_PER_CREDIT,
+                67_890u128 * BITS_PER_CREDIT,
+                0,
+            )),
+            log_lines: vec!["epoch 525600000 finalised in 720ms (Year 3027)".to_owned()],
+        });
+
+        let id = Identity::Open {
+            text: format!("@millennium.xcr\naddress:{}", "ab12".repeat(16)),
+        };
+        let extras = DashboardExtras {
+            wallet_security: WalletSecurityStatus {
+                signature_scheme: AccountSignatureScheme::SlhDsa256s,
+                key_rotated: true,
+                rotated_account_address: None,
+                escape_key_registered: true,
+                escape_signed_only: false,
+                guardian: GuardianDisplayStatus::StatelessSlhDsa256s {
+                    label: Some("gen 5".to_owned()),
+                },
+            },
+            cutover,
+            hide_balance: false,
+        };
+        let mut cache = BackdropCache::new();
+        for (cols, rows) in [(64, 22), (80, 24), (104, 32), (144, 42)] {
+            for tab in [AppTab::Wallet, AppTab::Node] {
+                let plain = build_dashboard_canvas_with_extras(
+                    tab, "mainnet", &id, &snap, &extras, 0, cols, rows, &mut cache, None,
+                )
+                .render_full(Mode::Plain, None);
+                assert!(
+                    plain.contains("525,600,000"),
+                    "Year 3027 epoch 525,600,000 missing on {tab:?} {cols}x{rows}:\n{plain}"
+                );
+                for line in plain.lines() {
+                    assert!(
+                        str_display_width(line) <= cols,
+                        "overflow on Year 3027 {tab:?} {cols}x{rows}: {line:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layout_80x24_preserves_full_wallet_address_balance_and_pq_guardian_badges() {
+        let snap = sample_snapshot();
+        let addr_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f901234567890abcdef1234567890abcdef";
+        let id = Identity::Open {
+            text: format!("@alice.xcr\naddress:{addr_hex}"),
+        };
+        let extras = DashboardExtras {
+            wallet_security: WalletSecurityStatus {
+                signature_scheme: AccountSignatureScheme::SlhDsa256s,
+                key_rotated: true,
+                rotated_account_address: None,
+                escape_key_registered: true,
+                escape_signed_only: false,
+                guardian: GuardianDisplayStatus::StatelessSlhDsa256s { label: None },
+            },
+            cutover: CutoverStatus::Inactive,
+            hide_balance: false,
+        };
+        let mut cache = BackdropCache::new();
+        let plain = build_dashboard_canvas_with_extras(
+            AppTab::Wallet,
+            "mainnet",
+            &id,
+            &snap,
+            &extras,
+            0,
+            80,
+            24,
+            &mut cache,
+            None,
+        )
+        .render_full(Mode::Plain, None);
+
+        // Balance, PQ badge, Guardian badge, and full start+end of payable address MUST be visible on 80x24:
+        assert!(
+            plain.contains("1,234.56 XCR"),
+            "80x24 missing balance:\n{plain}"
+        );
+        assert!(
+            plain.contains("SLH-DSA-256s"),
+            "80x24 missing PQ badge:\n{plain}"
+        );
+        assert!(
+            plain.contains("Stateless SLH-DSA-256s"),
+            "80x24 missing Guardian badge:\n{plain}"
+        );
+        assert!(
+            plain.contains("a1b2") && plain.contains("cdef"),
+            "80x24 Wallet Card collapsed and hid address:\n{plain}"
+        );
+        assert!(plain.contains("[s] Send"), "80x24 missing footer:\n{plain}");
+        assert!(
+            plain.contains("[?] Commands"),
+            "80x24 missing palette hint:\n{plain}"
+        );
+        for line in plain.lines() {
+            assert!(str_display_width(line) <= 80, "80x24 overflow: {line:?}");
+        }
+    }
+
+    #[test]
+    fn hide_balance_masks_hero_tiles_and_sparkline_amounts() {
+        let snap = sample_snapshot();
+        let id = Identity::Open {
+            text: format!("address:{}", "ab12".repeat(16)),
+        };
+        let extras = DashboardExtras {
+            hide_balance: true,
+            ..DashboardExtras::default()
+        };
+        let mut cache = BackdropCache::new();
+        let plain = build_dashboard_canvas_with_extras(
+            AppTab::Wallet,
+            "testnet",
+            &id,
+            &snap,
+            &extras,
+            0,
+            104,
+            32,
+            &mut cache,
+            None,
+        )
+        .render_full(Mode::Plain, None);
+
+        assert!(plain.contains("•••••• XCR"), "{plain}");
+        assert!(
+            !plain.contains("1,234.56"),
+            "balance leaked while hidden:\n{plain}"
+        );
+    }
+
+    #[test]
+    fn modal_vertical_scrolling_and_mid_string_cursor_render_cleanly() {
+        let snap = sample_snapshot();
+        let mut cache = BackdropCache::new();
+        let lines: Vec<DialogLine> = (1..=48)
+            .map(|i| DialogLine::Code(format!("entry-{i:02}: +1.00 XCR")))
+            .collect();
+
+        let mut c_top = build_dashboard_canvas(
+            AppTab::Wallet,
+            "testnet",
+            &Identity::Locked,
+            &snap,
+            0,
+            80,
+            24,
+            &mut cache,
+            None,
+        );
+        let _ = overlay_modal(
+            &mut c_top,
+            &ModalView {
+                title: "History",
+                tone: Tone::Primary,
+                lines: &lines,
+                input: None,
+                footer_hint: "[↑/↓] Scroll · [Esc] Close",
+                scroll: 0,
+            },
+        );
+        let p_top = c_top.render_full(Mode::Plain, None);
+        assert!(p_top.contains("entry-01"), "{p_top}");
+        assert!(p_top.contains("/48"), "missing scroll indicator:\n{p_top}");
+
+        let mut c_mid = build_dashboard_canvas(
+            AppTab::Wallet,
+            "testnet",
+            &Identity::Locked,
+            &snap,
+            0,
+            80,
+            24,
+            &mut cache,
+            None,
+        );
+        let cur = overlay_modal(
+            &mut c_mid,
+            &ModalView {
+                title: "History",
+                tone: Tone::Primary,
+                lines: &lines,
+                input: Some(ModalInput {
+                    label: "Edit",
+                    value: "abcdef",
+                    secret: false,
+                    placeholder: "",
+                    cursor: Some(2),
+                }),
+                footer_hint: "[↑/↓] Scroll",
+                scroll: 30,
+            },
+        );
+        let p_mid = c_mid.render_full(Mode::Plain, cur);
+        assert!(
+            p_mid.contains("entry-31"),
+            "scroll offset 30 failed:\n{p_mid}"
+        );
+        assert!(
+            p_mid.contains("▲"),
+            "missing upward scroll indicator:\n{p_mid}"
+        );
+        assert!(cur.is_some());
     }
 }

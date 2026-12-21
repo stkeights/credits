@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Currency, sparkline, address safety grouping, stat tile, and text-wrapping helpers.
 
-use xcr_types::{Amount, BITS_PER_CREDIT, group_thousands};
+use xcr_primitives::{Amount, BITS_PER_CREDIT, group_thousands};
 
 use crate::canvas::{Canvas, Rect, Span, char_display_width, str_display_width};
 use crate::palette::{BORDER, MUTED, PRIMARY, SURFACE, TEXT, Tone};
@@ -482,7 +482,7 @@ mod tests {
         assert_eq!(BITS_PER_CREDIT, 1_000_000_000_000);
         assert_eq!(amount(0), "0.00");
         assert_eq!(amount(BITS_PER_CREDIT), "1.00");
-        assert_eq!(amount(xcr_types::MIN_BASE_FEE_BITS), "0.00001");
+        assert_eq!(amount(xcr_primitives::MIN_BASE_FEE_BITS), "0.00001");
         assert_eq!(amount(1_000_000), "0.000001");
         assert_eq!(amount(1), "0.000000000001");
 

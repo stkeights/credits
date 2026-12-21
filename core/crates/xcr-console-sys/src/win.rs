@@ -151,7 +151,22 @@ unsafe extern "system" {
     ) -> i32;
     fn TerminateProcess(hProcess: isize, uExitCode: u32) -> i32;
     fn CloseHandle(hObject: isize) -> i32;
+    fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> isize;
+    fn GlobalLock(hMem: isize) -> *mut core::ffi::c_void;
+    fn GlobalUnlock(hMem: isize) -> i32;
+    fn GlobalFree(hMem: isize) -> isize;
 }
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn OpenClipboard(hWndNewOwner: isize) -> i32;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(uFormat: u32, hMem: isize) -> isize;
+    fn CloseClipboard() -> i32;
+}
+
+const GMEM_MOVEABLE: u32 = 0x0002;
+const CF_UNICODETEXT: u32 = 13;
 
 #[derive(Clone, Copy)]
 struct InitialConsole {
@@ -593,6 +608,31 @@ fn decode_record(rec: &InputRecord, high_surrogate: &mut Option<u16>, queue: &mu
                 queue.push_back(Event::Key(Key::CtrlC));
                 return;
             }
+            if ctrl_held && !alt_held {
+                match vk {
+                    0x51 => {
+                        wipe_option_u16(high_surrogate);
+                        queue.push_back(Event::Key(Key::CtrlQ));
+                        return;
+                    }
+                    0x52 => {
+                        wipe_option_u16(high_surrogate);
+                        queue.push_back(Event::Key(Key::CtrlR));
+                        return;
+                    }
+                    0x55 => {
+                        wipe_option_u16(high_surrogate);
+                        queue.push_back(Event::Key(Key::CtrlU));
+                        return;
+                    }
+                    0x57 => {
+                        wipe_option_u16(high_surrogate);
+                        queue.push_back(Event::Key(Key::CtrlW));
+                        return;
+                    }
+                    _ => {}
+                }
+            }
 
             match vk {
                 0x0D => {
@@ -612,9 +652,40 @@ fn decode_record(rec: &InputRecord, high_surrogate: &mut Option<u16>, queue: &mu
                     }
                     return;
                 }
+                0x2E => {
+                    wipe_option_u16(high_surrogate);
+                    for _ in 0..repeat {
+                        queue.push_back(Event::Key(Key::Delete));
+                    }
+                    return;
+                }
                 0x09 => {
                     wipe_option_u16(high_surrogate);
                     queue.push_back(Event::Key(Key::Tab));
+                    return;
+                }
+                0x21 => {
+                    wipe_option_u16(high_surrogate);
+                    for _ in 0..repeat {
+                        queue.push_back(Event::Key(Key::PageUp));
+                    }
+                    return;
+                }
+                0x22 => {
+                    wipe_option_u16(high_surrogate);
+                    for _ in 0..repeat {
+                        queue.push_back(Event::Key(Key::PageDown));
+                    }
+                    return;
+                }
+                0x23 => {
+                    wipe_option_u16(high_surrogate);
+                    queue.push_back(Event::Key(Key::End));
+                    return;
+                }
+                0x24 => {
+                    wipe_option_u16(high_surrogate);
+                    queue.push_back(Event::Key(Key::Home));
                     return;
                 }
                 0x25 => {
@@ -964,6 +1035,47 @@ pub(crate) fn terminate_process_if_image_matches(pid: u32, expected_images: &[&s
             return false;
         }
         TerminateProcess(h, 0) != 0
+    }
+}
+
+/// Copies UTF-8 `text` onto the Windows clipboard as `CF_UNICODETEXT` without spawning any
+/// subprocess. Returns `false` if the clipboard is busy or unavailable (never panics).
+pub(crate) fn set_clipboard_text(text: &str) -> bool {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let byte_len = match wide.len().checked_mul(core::mem::size_of::<u16>()) {
+        Some(n) if n > 0 => n,
+        _ => return false,
+    };
+    // SAFETY: Standard Win32 clipboard ownership sequence. `hmem` is freed if locking fails or
+    // `SetClipboardData` rejects it; once `SetClipboardData` succeeds, Windows owns `hmem`.
+    unsafe {
+        if OpenClipboard(0) == 0 {
+            return false;
+        }
+        if EmptyClipboard() == 0 {
+            let _ = CloseClipboard();
+            return false;
+        }
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hmem == 0 {
+            let _ = CloseClipboard();
+            return false;
+        }
+        let ptr = GlobalLock(hmem).cast::<u16>();
+        if ptr.is_null() {
+            let _ = GlobalFree(hmem);
+            let _ = CloseClipboard();
+            return false;
+        }
+        core::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hmem);
+        let ok = SetClipboardData(CF_UNICODETEXT, hmem) != 0;
+        if !ok {
+            let _ = GlobalFree(hmem);
+        }
+        let _ = CloseClipboard();
+        ok
     }
 }
 

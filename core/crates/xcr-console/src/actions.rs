@@ -116,21 +116,62 @@ pub(crate) fn handle_dashboard_key(
                 );
             }
         }
-        Key::Esc | Key::CtrlC | Key::Char('q' | 'Q') => {
+        // `Esc` NEVER quits the unlocked dashboard (only closes modals or resets selection).
+        Key::Esc => {
+            app.selected_action = 0;
+            app.in_paste = false;
+        }
+        Key::CtrlC => {
+            app.clear_sensitive_state();
             app.should_quit = true;
+        }
+        Key::CtrlQ | Key::Char('q' | 'Q') => {
+            request_dashboard_quit(app);
+        }
+        Key::Char('?') => {
+            app.reset_modal_ui();
+            app.modal = Some(ActiveModal::CommandPalette { selected: 0 });
+        }
+        Key::Char('b' | 'B' | '*') => {
+            app.hide_balance = !app.hide_balance;
         }
         Key::Char('w' | 'W') => app.set_tab(AppTab::Wallet),
         Key::Char('m' | 'M' | 'n' | 'N') => app.set_tab(AppTab::Node),
+        Key::Char('R') => {
+            cmd_tx.send(WorkerCmd::Refresh);
+        }
         Key::Char(ch) => {
             let mut buf = [0u8; 4];
             let s = ch.encode_utf8(&mut buf).to_ascii_lowercase();
             trigger_action_code(&s, app, layout, snap, auto_cutover_armed, cmd_tx, action_tx);
         }
-        Key::Backspace => {}
+        Key::Backspace
+        | Key::Delete
+        | Key::Home
+        | Key::End
+        | Key::PageUp
+        | Key::PageDown
+        | Key::CtrlR
+        | Key::CtrlU
+        | Key::CtrlW
+        | Key::PasteStart
+        | Key::PasteEnd => {}
     }
 }
 
-fn trigger_action_code(
+fn request_dashboard_quit(app: &mut AppState) {
+    if app.is_unlocked() || app.is_working() {
+        app.reset_modal_ui();
+        app.modal = Some(ActiveModal::ConfirmQuit {
+            in_flight: app.is_working(),
+        });
+    } else {
+        app.should_quit = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn trigger_action_code(
     code: &str,
     app: &mut AppState,
     layout: &Layout,
@@ -140,13 +181,20 @@ fn trigger_action_code(
     action_tx: &ActionTx,
 ) {
     match (app.tab, code) {
-        (_, "r") => {
+        (_, "refresh") | (AppTab::Node, "r") => {
             cmd_tx.send(WorkerCmd::Refresh);
         }
         (_, "q") => {
-            app.should_quit = true;
+            request_dashboard_quit(app);
         }
-        (AppTab::Wallet, "1") => {
+        (_, "?") => {
+            app.reset_modal_ui();
+            app.modal = Some(ActiveModal::CommandPalette { selected: 0 });
+        }
+        (_, "b") => {
+            app.hide_balance = !app.hide_balance;
+        }
+        (AppTab::Wallet, "1" | "r") | (_, "receive") => {
             require_unlocked_or_prompt(
                 PendingWalletAction::Receive,
                 app,
@@ -155,26 +203,52 @@ fn trigger_action_code(
                 action_tx,
             );
         }
-        (AppTab::Wallet, "2") => {
+        (AppTab::Wallet, "2" | "s") | (_, "send") => {
             if wallet_ops::is_active_profile_watch_only(layout) {
                 app.modal = Some(watch_only_blocked_modal("Send"));
                 return;
             }
             require_unlocked_or_prompt(PendingWalletAction::Send, app, layout, cmd_tx, action_tx);
         }
-        (AppTab::Wallet, "3") => {
+        (AppTab::Wallet, "z") | (_, "shielded") => {
+            if wallet_ops::is_active_profile_watch_only(layout) {
+                app.modal = Some(watch_only_blocked_modal("PQ ZK Shielded Pool"));
+                return;
+            }
+            require_unlocked_or_prompt(
+                PendingWalletAction::ShieldedPool,
+                app,
+                layout,
+                cmd_tx,
+                action_tx,
+            );
+        }
+        (AppTab::Wallet, "v") | (_, "vault") => {
+            if wallet_ops::is_active_profile_watch_only(layout) {
+                app.modal = Some(watch_only_blocked_modal("Safety Vault"));
+                return;
+            }
+            require_unlocked_or_prompt(
+                PendingWalletAction::SafetyVault,
+                app,
+                layout,
+                cmd_tx,
+                action_tx,
+            );
+        }
+        (AppTab::Wallet, "3") | (_, "new-wallet") => {
             app.modal = Some(ActiveModal::ChooseHandle {
                 buf: String::new(),
                 error: None,
             });
         }
-        (AppTab::Wallet, "4") => {
+        (AppTab::Wallet, "4") | (_, "restore") => {
             app.modal = Some(ActiveModal::RestoreWords {
                 buf: SecretInputBuf::recovery_phrase(),
                 error: None,
             });
         }
-        (AppTab::Wallet, "5") => {
+        (AppTab::Wallet, "5") | (_, "pay-this-wallet") => {
             require_unlocked_or_prompt(
                 PendingWalletAction::PayThisWallet,
                 app,
@@ -183,7 +257,7 @@ fn trigger_action_code(
                 action_tx,
             );
         }
-        (AppTab::Wallet, "h") => {
+        (AppTab::Wallet, "h") | (_, "history") => {
             require_unlocked_or_prompt(
                 PendingWalletAction::History,
                 app,
@@ -192,7 +266,7 @@ fn trigger_action_code(
                 action_tx,
             );
         }
-        (AppTab::Wallet, "p") => {
+        (AppTab::Wallet, "p") | (_, "profiles") => {
             app.modal = Some(ActiveModal::Profiles {
                 profiles: wallet_ops::list_wallet_profiles(layout),
                 active: wallet_ops::active_profile_name(layout),
@@ -200,7 +274,7 @@ fn trigger_action_code(
                 error: None,
             });
         }
-        (AppTab::Wallet, "v") => {
+        (_, "verify-backup") => {
             if wallet_ops::is_active_profile_watch_only(layout) {
                 app.modal = Some(watch_only_blocked_modal("Verify Backup"));
                 return;
@@ -220,7 +294,7 @@ fn trigger_action_code(
                 });
             }
         }
-        (AppTab::Wallet, "s") => {
+        (_, "sweep-node") => {
             if wallet_ops::is_active_profile_watch_only(layout) {
                 app.modal = Some(watch_only_blocked_modal("Sweep Node"));
                 return;
@@ -233,7 +307,33 @@ fn trigger_action_code(
                 action_tx,
             );
         }
-        (AppTab::Wallet, "k") => {
+        (_, "century-plate") => {
+            if wallet_ops::is_active_profile_watch_only(layout) {
+                app.modal = Some(watch_only_blocked_modal("Century Metal Plate"));
+                return;
+            }
+            require_unlocked_or_prompt(
+                PendingWalletAction::CenturyPlate,
+                app,
+                layout,
+                cmd_tx,
+                action_tx,
+            );
+        }
+        (_, "duress-sos") => {
+            if wallet_ops::is_active_profile_watch_only(layout) {
+                app.modal = Some(watch_only_blocked_modal("Duress PIN / Silent SOS"));
+                return;
+            }
+            require_unlocked_or_prompt(
+                PendingWalletAction::DuressSetup,
+                app,
+                layout,
+                cmd_tx,
+                action_tx,
+            );
+        }
+        (AppTab::Wallet, "k") | (_, "rotate-pq") => {
             if wallet_ops::is_active_profile_watch_only(layout) {
                 app.modal = Some(watch_only_blocked_modal("Rotate PQ Key"));
                 return;
@@ -246,7 +346,7 @@ fn trigger_action_code(
                 action_tx,
             );
         }
-        (AppTab::Wallet, "e") => {
+        (AppTab::Wallet, "e") | (_, "escape-key") => {
             if wallet_ops::is_active_profile_watch_only(layout) {
                 app.modal = Some(watch_only_blocked_modal("Escape Key"));
                 return;
@@ -259,7 +359,7 @@ fn trigger_action_code(
                 action_tx,
             );
         }
-        (AppTab::Wallet, "g") => {
+        (AppTab::Wallet, "g") | (_, "guardian") => {
             if wallet_ops::is_active_profile_watch_only(layout) {
                 app.modal = Some(watch_only_blocked_modal("Stateless Guardian"));
                 return;
@@ -272,7 +372,7 @@ fn trigger_action_code(
                 action_tx,
             );
         }
-        (AppTab::Wallet, "t") => {
+        (AppTab::Wallet, "t") | (_, "handle-pins") => {
             if wallet_ops::is_active_profile_watch_only(layout) {
                 app.modal = Some(watch_only_blocked_modal("TOFU Handle Pins"));
                 return;
@@ -285,13 +385,13 @@ fn trigger_action_code(
                 action_tx,
             );
         }
-        (AppTab::Wallet, "d") => {
+        (AppTab::Wallet, "d") | (_, "pair-device") => {
             app.modal = Some(ActiveModal::PairChoose {
                 has_unlocked: app.is_unlocked()
                     && !wallet_ops::is_active_profile_watch_only(layout),
             });
         }
-        (AppTab::Wallet, "u") => {
+        (AppTab::Wallet, "u") | (_, "unlock-lock") => {
             if wallet_ops::is_active_profile_watch_only(layout) {
                 app.modal = Some(ActiveModal::Message {
                     title: "Watch-Only Profile".to_owned(),
@@ -322,7 +422,7 @@ fn trigger_action_code(
                 });
             }
         }
-        (AppTab::Node, "1") => {
+        (AppTab::Node, "1") | (_, "node-start") => {
             let exe = std::env::current_exe()
                 .map_err(|e| format!("Could not locate xcr-console executable: {e}"));
             enqueue_working_job(
@@ -336,7 +436,7 @@ fn trigger_action_code(
                 },
             );
         }
-        (AppTab::Node, "2") => {
+        (AppTab::Node, "2") | (_, "node-stop") => {
             enqueue_working_job(
                 app,
                 action_tx,
@@ -347,13 +447,35 @@ fn trigger_action_code(
                 },
             );
         }
-        (AppTab::Node, "3") => {
+        (AppTab::Node, "3") | (_, "node-network") => {
             app.modal = Some(ActiveModal::SelectNetwork {
                 current: sanitize_untrusted_text(&snap.network_name),
                 was_running: snap.node_status.running,
                 auto_cutover_armed,
                 testnet_pinned: layout.is_testnet_pinned(),
             });
+        }
+        (AppTab::Node, "l") | (_, "node-logs") => {
+            enqueue_working_job(
+                app,
+                action_tx,
+                "Loading Node Logs",
+                "Reading sanitized node.log tail…",
+                ActionJobKind::NodeLogs {
+                    layout: layout.clone(),
+                },
+            );
+        }
+        (AppTab::Node, "i") | (_, "node-readiness") => {
+            enqueue_working_job(
+                app,
+                action_tx,
+                "Running Launch-Night Readiness Check",
+                "Inspecting permissions, reward routing, UDP/RPC, UTC clock, and WAL health…",
+                ActionJobKind::NodeReadiness {
+                    layout: layout.clone(),
+                },
+            );
         }
         _ => {}
     }
@@ -572,6 +694,67 @@ pub(crate) fn execute_wallet_action(
                 },
             );
         }
+        PendingWalletAction::ShieldedPool => {
+            if is_watch_only {
+                app.modal = Some(watch_only_blocked_modal("PQ ZK Shielded Pool"));
+                return;
+            }
+            let Some(session) = app.session.as_ref() else {
+                return;
+            };
+            enqueue_working_job(
+                app,
+                action_tx,
+                "PQ ZK Shielded Pool",
+                "Scanning shielded notes & deriving viewing keys on 16 MiB worker…",
+                ActionJobKind::LoadShieldedPool {
+                    layout: layout.clone(),
+                    seed: session.seed.clone(),
+                    role: session.role,
+                },
+            );
+        }
+        PendingWalletAction::SafetyVault => {
+            if is_watch_only {
+                app.modal = Some(watch_only_blocked_modal("Safety Vault"));
+                return;
+            }
+            let Some(session) = app.session.as_ref() else {
+                return;
+            };
+            enqueue_working_job(
+                app,
+                action_tx,
+                "On-Chain Safety Vault",
+                "Querying live vault balance, cooling delay & pending withdrawals…",
+                ActionJobKind::LoadSafetyVault {
+                    layout: layout.clone(),
+                    seed: session.seed.clone(),
+                    role: session.role,
+                },
+            );
+        }
+        PendingWalletAction::CenturyPlate => {
+            if is_watch_only {
+                app.modal = Some(watch_only_blocked_modal("Century Metal Plate"));
+                return;
+            }
+            app.modal = Some(ActiveModal::SecurityConfirm {
+                title: "Export Century Metal Plate (RS(44,36))".to_owned(),
+                summary: "Re-enter your wallet passphrase to reveal the language-neutral RS(44,36) metal plate backup."
+                    .to_owned(),
+                buf: SecretInputBuf::passphrase(),
+                error: None,
+                op: crate::state::SecurityConfirmOp::ExportCenturyPlate,
+            });
+        }
+        PendingWalletAction::DuressSetup => {
+            if is_watch_only {
+                app.modal = Some(watch_only_blocked_modal("Duress PIN / Silent SOS"));
+                return;
+            }
+            app.modal = Some(ActiveModal::DuressSetupHub);
+        }
     }
 }
 
@@ -748,9 +931,10 @@ mod tests {
             .expect("receive action result");
         app.apply_action_result(recv_res, &tmp.layout, &tx, &action_tx);
 
-        let Some(ActiveModal::Message { ref lines, .. }) = app.modal else {
-            panic!("expected Receive modal");
+        let Some(ActiveModal::ReceiveModal { ref info, .. }) = app.modal else {
+            panic!("expected ReceiveModal");
         };
+        let lines = receive_lines(info);
         assert!(
             lines
                 .iter()
@@ -822,12 +1006,20 @@ mod tests {
             &action_tx,
         );
         assert!(matches!(app.modal, Some(ActiveModal::PqKeyRotation { .. })));
-        let built_k = build_modal_view(app.modal.as_ref().unwrap());
+        let built_k = build_modal_view(app.modal.as_ref().unwrap(), false, None);
         assert!(built_k.title.contains("SLH-DSA-256s"));
 
         // Enter default (`slh-dsa-256s`) -> transitions to SecurityConfirm with SecretInputBuf:
         app.needs_sensitive_wipe = false;
-        handle_modal_key(Key::Enter, &mut app, &tmp.layout, &tx, &action_tx);
+        handle_modal_key(
+            Key::Enter,
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            &tx,
+            &action_tx,
+        );
         assert!(matches!(
             app.modal,
             Some(ActiveModal::SecurityConfirm { .. })
@@ -836,10 +1028,26 @@ mod tests {
 
         // Type passphrase into SecurityConfirm and press Enter -> dispatches off main thread!
         for ch in pass.chars() {
-            handle_modal_key(Key::Char(ch), &mut app, &tmp.layout, &tx, &action_tx);
+            handle_modal_key(
+                Key::Char(ch),
+                &mut app,
+                &tmp.layout,
+                &snap,
+                true,
+                &tx,
+                &action_tx,
+            );
         }
         app.needs_sensitive_wipe = false;
-        handle_modal_key(Key::Enter, &mut app, &tmp.layout, &tx, &action_tx);
+        handle_modal_key(
+            Key::Enter,
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            &tx,
+            &action_tx,
+        );
         assert!(
             app.is_working(),
             "PQ rotation must dispatch to 16 MiB background worker without blocking main thread"
@@ -878,20 +1086,44 @@ mod tests {
             app.modal,
             Some(ActiveModal::EscapeKeyRecovery { .. })
         ));
-        let built_e = build_modal_view(app.modal.as_ref().unwrap());
+        let built_e = build_modal_view(app.modal.as_ref().unwrap(), false, None);
         assert!(built_e.title.contains("Escape-Key"));
 
         // Type "register" -> SecurityConfirm -> Esc wipes secrets & triggers needs_sensitive_wipe:
         for ch in "register".chars() {
-            handle_modal_key(Key::Char(ch), &mut app, &tmp.layout, &tx, &action_tx);
+            handle_modal_key(
+                Key::Char(ch),
+                &mut app,
+                &tmp.layout,
+                &snap,
+                true,
+                &tx,
+                &action_tx,
+            );
         }
-        handle_modal_key(Key::Enter, &mut app, &tmp.layout, &tx, &action_tx);
+        handle_modal_key(
+            Key::Enter,
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            &tx,
+            &action_tx,
+        );
         assert!(matches!(
             app.modal,
             Some(ActiveModal::SecurityConfirm { .. })
         ));
         app.needs_sensitive_wipe = false;
-        handle_modal_key(Key::Esc, &mut app, &tmp.layout, &tx, &action_tx);
+        handle_modal_key(
+            Key::Esc,
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            &tx,
+            &action_tx,
+        );
         assert!(app.modal.is_none());
         assert!(app.needs_sensitive_wipe);
 
@@ -910,24 +1142,238 @@ mod tests {
             app.modal,
             Some(ActiveModal::StatelessGuardian { .. })
         ));
-        let built_g = build_modal_view(app.modal.as_ref().unwrap());
+        let built_g = build_modal_view(app.modal.as_ref().unwrap(), false, None);
         assert!(built_g.title.contains("Stateless Guardian"));
 
-        handle_modal_key(Key::Enter, &mut app, &tmp.layout, &tx, &action_tx);
+        handle_modal_key(
+            Key::Enter,
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            &tx,
+            &action_tx,
+        );
         assert!(matches!(
             app.modal,
             Some(ActiveModal::SecurityConfirm { .. })
         ));
         for ch in pass.chars() {
-            handle_modal_key(Key::Char(ch), &mut app, &tmp.layout, &tx, &action_tx);
+            handle_modal_key(
+                Key::Char(ch),
+                &mut app,
+                &tmp.layout,
+                &snap,
+                true,
+                &tx,
+                &action_tx,
+            );
         }
-        handle_modal_key(Key::Enter, &mut app, &tmp.layout, &tx, &action_tx);
+        handle_modal_key(
+            Key::Enter,
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            &tx,
+            &action_tx,
+        );
         assert!(app.is_working());
         let g_res = action_rx
             .recv_timeout(Duration::from_secs(15))
             .expect("Guardian worker result");
         app.apply_action_result(g_res, &tmp.layout, &tx, &action_tx);
         assert!(matches!(app.modal, Some(ActiveModal::Message { .. })));
+
+        action_tx.request_stop();
+        assert!(action_guard.wait_and_join_bounded(Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn esc_never_quits_unlocked_dashboard_and_b_question_z_v_l_i_hotkeys_work() {
+        let tmp = TempLayout::new("actions-esc-safety-and-wave5");
+        let pass = "safety-test-pass-1";
+        let _w = wallet_ops::create_wallet(&tmp.layout, pass, false).unwrap();
+        let pin = ZeroizingPassphrase::new(pass.to_owned());
+        let (seed, role, payable, addr) =
+            wallet_ops::unlock_active_wallet(&tmp.layout, &pin).unwrap();
+
+        let mut app = AppState::new(&tmp.layout, AppTab::Wallet);
+        let stop = StopSignal::new();
+        let (tx, _rx) = telemetry_channel(stop.clone());
+        let (action_tx, action_rx, mut action_guard) = spawn_action_worker(stop).unwrap();
+        app.unlock_with_session(&tmp.layout, pin, seed, role, &payable, addr, &tx);
+        app.modal = None;
+
+        let snap = LiveSnapshot::empty("testnet".to_owned());
+
+        // Esc on unlocked dashboard MUST NOT quit or lock the wallet:
+        handle_dashboard_key(
+            Key::Esc,
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            80,
+            &tx,
+            &action_tx,
+        );
+        assert!(!app.should_quit, "Esc must NEVER quit the dashboard");
+        assert!(app.is_unlocked(), "Esc must NEVER wipe an unlocked session");
+
+        // `b` / `*` toggles hide_balance:
+        assert!(!app.hide_balance);
+        handle_dashboard_key(
+            Key::Char('b'),
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            80,
+            &tx,
+            &action_tx,
+        );
+        assert!(app.hide_balance);
+        handle_dashboard_key(
+            Key::Char('*'),
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            80,
+            &tx,
+            &action_tx,
+        );
+        assert!(!app.hide_balance);
+
+        // `q` on unlocked dashboard prompts ConfirmQuit instead of wiping without warning:
+        handle_dashboard_key(
+            Key::Char('q'),
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            80,
+            &tx,
+            &action_tx,
+        );
+        assert!(!app.should_quit);
+        assert!(matches!(app.modal, Some(ActiveModal::ConfirmQuit { .. })));
+        handle_modal_key(
+            Key::Esc,
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            &tx,
+            &action_tx,
+        );
+        assert!(app.modal.is_none());
+        assert!(!app.should_quit);
+
+        // `?` opens categorized CommandPalette:
+        handle_dashboard_key(
+            Key::Char('?'),
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            80,
+            &tx,
+            &action_tx,
+        );
+        assert!(matches!(
+            app.modal,
+            Some(ActiveModal::CommandPalette { .. })
+        ));
+        handle_modal_key(
+            Key::Esc,
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            &tx,
+            &action_tx,
+        );
+
+        // `[z]` dispatches ShieldedPoolHub off-thread:
+        handle_dashboard_key(
+            Key::Char('z'),
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            80,
+            &tx,
+            &action_tx,
+        );
+        assert!(app.is_working());
+        let z_res = action_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("shielded pool overview");
+        app.apply_action_result(z_res, &tmp.layout, &tx, &action_tx);
+        assert!(matches!(
+            app.modal,
+            Some(ActiveModal::ShieldedPoolHub { .. })
+        ));
+        app.close_modal();
+
+        // `[v]` dispatches SafetyVaultHub off-thread:
+        handle_dashboard_key(
+            Key::Char('v'),
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            80,
+            &tx,
+            &action_tx,
+        );
+        assert!(app.is_working());
+        let v_res = action_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("safety vault overview");
+        app.apply_action_result(v_res, &tmp.layout, &tx, &action_tx);
+        assert!(matches!(
+            app.modal,
+            Some(ActiveModal::SafetyVaultHub { .. })
+        ));
+        app.close_modal();
+
+        // Node tab `[l]` opens NodeLogs and `[i]` opens NodeReadiness:
+        app.set_tab(AppTab::Node);
+        handle_dashboard_key(
+            Key::Char('l'),
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            80,
+            &tx,
+            &action_tx,
+        );
+        let l_res = action_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("node logs");
+        app.apply_action_result(l_res, &tmp.layout, &tx, &action_tx);
+        assert!(matches!(app.modal, Some(ActiveModal::NodeLogs { .. })));
+        app.close_modal();
+
+        handle_dashboard_key(
+            Key::Char('i'),
+            &mut app,
+            &tmp.layout,
+            &snap,
+            true,
+            80,
+            &tx,
+            &action_tx,
+        );
+        let i_res = action_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("node readiness");
+        app.apply_action_result(i_res, &tmp.layout, &tx, &action_tx);
+        assert!(matches!(app.modal, Some(ActiveModal::NodeReadiness { .. })));
 
         action_tx.request_stop();
         assert!(action_guard.wait_and_join_bounded(Duration::from_millis(250)));

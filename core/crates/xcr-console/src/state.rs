@@ -22,8 +22,8 @@ use xcr_console_wallet::{
     self as wallet_ops, DevicePairingReceiver, NewWallet, PassiveStealthScan, SignatureScheme,
     SlotRole, ZeroizingSeed,
 };
+use xcr_primitives::Address;
 use xcr_sdk::ZeroizingPassphrase;
-use xcr_types::Address;
 
 use crate::actions::{execute_wallet_action, handle_dashboard_key, receive_lines};
 use crate::modals::{build_modal_view, handle_modal_key};
@@ -133,6 +133,7 @@ pub(crate) fn build_dashboard_extras(
     now_unix: u64,
     network_name: &str,
     auto_cutover_armed: bool,
+    hide_balance: bool,
 ) -> DashboardExtras {
     DashboardExtras {
         wallet_security: wallet_security.clone(),
@@ -142,6 +143,7 @@ pub(crate) fn build_dashboard_extras(
             network_name,
             auto_cutover_armed,
         ),
+        hide_balance,
     }
 }
 
@@ -151,15 +153,18 @@ pub(crate) fn wipe_string(s: &mut String) {
     xcr_secrets::zeroize_vec(&mut bytes);
 }
 
-/// Fixed-capacity UTF-8 secret input buffer (`H5`) that:
+/// Fixed-capacity UTF-8 secret input buffer (`H5`) with full cursor line-editing (`←`, `→`,
+/// `Home`, `End`, `Backspace`, `Delete`, `Ctrl+U`, `Ctrl+W`) that:
 /// - Preallocates its backing `Vec<u8>` up front so typing passphrases, PINs, or 24-word seeds
 ///   never triggers heap reallocations that leave stale secret prefixes in freed chunks.
-/// - Volatile-zeroizes popped UTF-8 bytes in place on every `Key::Backspace` before truncating.
+/// - Volatile-zeroizes deleted/vacated UTF-8 bytes in place before truncating.
 /// - Volatile-zeroizes its entire allocation (live + spare capacity) on `clear()` and `Drop`.
 /// - Intentionally omits `Clone` and redacts `Debug` output.
 pub(crate) struct SecretInputBuf {
     bytes: Vec<u8>,
     char_len: usize,
+    cursor_byte: usize,
+    cursor_char: usize,
     max_chars: usize,
 }
 
@@ -171,6 +176,8 @@ impl SecretInputBuf {
         Self {
             bytes: Vec::with_capacity(cap),
             char_len: 0,
+            cursor_byte: 0,
+            cursor_char: 0,
             max_chars,
         }
     }
@@ -196,9 +203,12 @@ impl SecretInputBuf {
         let mut bytes = Vec::with_capacity(cap);
         bytes.extend_from_slice(text.as_bytes());
         let char_len = text.chars().count();
+        let cursor_byte = bytes.len();
         Self {
             bytes,
             char_len,
+            cursor_byte,
+            cursor_char: char_len,
             max_chars,
         }
     }
@@ -215,6 +225,10 @@ impl SecretInputBuf {
         self.char_len
     }
 
+    pub(crate) fn cursor_char(&self) -> usize {
+        self.cursor_char
+    }
+
     #[cfg(test)]
     pub(crate) fn capacity(&self) -> usize {
         self.bytes.capacity()
@@ -225,16 +239,102 @@ impl SecretInputBuf {
         self.bytes.as_ptr()
     }
 
-    /// Processes a typing or backspace keystroke without ever reallocating the heap buffer.
-    /// Removed UTF-8 bytes on `Key::Backspace` are overwritten in place via
-    /// `xcr_secrets::zeroize_bytes` before truncating.
+    fn remove_byte_range(&mut self, start: usize, end: usize, removed_chars: usize) {
+        if start >= end || end > self.bytes.len() {
+            return;
+        }
+        let old_len = self.bytes.len();
+        let tail_len = old_len - end;
+        if tail_len > 0 {
+            self.bytes.copy_within(end..old_len, start);
+        }
+        let new_len = old_len - (end - start);
+        xcr_secrets::zeroize_bytes(&mut self.bytes[new_len..old_len]);
+        self.bytes.truncate(new_len);
+        self.char_len = self.char_len.saturating_sub(removed_chars);
+        if self.cursor_byte >= end {
+            self.cursor_byte -= end - start;
+            self.cursor_char = self.cursor_char.saturating_sub(removed_chars);
+        } else if self.cursor_byte > start {
+            self.cursor_byte = start;
+            self.cursor_char = self.as_str()[..start].chars().count();
+        }
+    }
+
+    /// Processes full cursor line-editing (`←`, `→`, `Home`, `End`, `Backspace`, `Delete`,
+    /// `Ctrl+U`, `Ctrl+W`, typing) without ever reallocating the heap buffer. Vacated bytes are
+    /// volatile-zeroized in place before truncating.
     pub(crate) fn edit(&mut self, key: Key) -> bool {
         match key {
+            Key::Left => {
+                if self.cursor_byte > 0
+                    && let Some((prev_b, _)) =
+                        self.as_str()[..self.cursor_byte].char_indices().next_back()
+                {
+                    self.cursor_byte = prev_b;
+                    self.cursor_char = self.cursor_char.saturating_sub(1);
+                }
+                true
+            }
+            Key::Right => {
+                if self.cursor_byte < self.bytes.len()
+                    && let Some(ch) = self.as_str()[self.cursor_byte..].chars().next()
+                {
+                    self.cursor_byte += ch.len_utf8();
+                    self.cursor_char = self.cursor_char.saturating_add(1).min(self.char_len);
+                }
+                true
+            }
+            Key::Home => {
+                self.cursor_byte = 0;
+                self.cursor_char = 0;
+                true
+            }
+            Key::End => {
+                self.cursor_byte = self.bytes.len();
+                self.cursor_char = self.char_len;
+                true
+            }
             Key::Backspace => {
-                if let Some((idx, _)) = self.as_str().char_indices().next_back() {
-                    xcr_secrets::zeroize_bytes(&mut self.bytes[idx..]);
-                    self.bytes.truncate(idx);
-                    self.char_len = self.char_len.saturating_sub(1);
+                if self.cursor_byte > 0
+                    && let Some((prev_b, _)) =
+                        self.as_str()[..self.cursor_byte].char_indices().next_back()
+                {
+                    let end = self.cursor_byte;
+                    self.remove_byte_range(prev_b, end, 1);
+                }
+                true
+            }
+            Key::Delete => {
+                if self.cursor_byte < self.bytes.len()
+                    && let Some(ch) = self.as_str()[self.cursor_byte..].chars().next()
+                {
+                    let start = self.cursor_byte;
+                    let end = start + ch.len_utf8();
+                    self.remove_byte_range(start, end, 1);
+                }
+                true
+            }
+            Key::CtrlU => {
+                if self.cursor_byte > 0 {
+                    let end = self.cursor_byte;
+                    let chars = self.cursor_char;
+                    self.remove_byte_range(0, end, chars);
+                }
+                true
+            }
+            Key::CtrlW => {
+                if self.cursor_byte > 0 {
+                    let prefix = &self.as_str()[..self.cursor_byte];
+                    let trimmed_end = prefix.trim_end_matches(char::is_whitespace).len();
+                    let word_start = prefix[..trimmed_end]
+                        .rfind(char::is_whitespace)
+                        .map_or(0, |idx| {
+                            idx + prefix[idx..].chars().next().map_or(1, char::len_utf8)
+                        });
+                    let end = self.cursor_byte;
+                    let chars = self.as_str()[word_start..end].chars().count();
+                    self.remove_byte_range(word_start, end, chars);
                 }
                 true
             }
@@ -243,8 +343,16 @@ impl SecretInputBuf {
                 if self.bytes.len().saturating_add(need) <= self.bytes.capacity() {
                     let mut tmp = [0u8; 4];
                     let encoded = ch.encode_utf8(&mut tmp);
-                    self.bytes.extend_from_slice(encoded.as_bytes());
+                    let old_len = self.bytes.len();
+                    let pos = self.cursor_byte.min(old_len);
+                    self.bytes.resize(old_len + need, 0);
+                    if pos < old_len {
+                        self.bytes.copy_within(pos..old_len, pos + need);
+                    }
+                    self.bytes[pos..pos + need].copy_from_slice(encoded.as_bytes());
                     xcr_secrets::zeroize_bytes(&mut tmp);
+                    self.cursor_byte = pos + need;
+                    self.cursor_char = self.cursor_char.saturating_add(1);
                     self.char_len = self.char_len.saturating_add(1);
                     true
                 } else {
@@ -256,13 +364,15 @@ impl SecretInputBuf {
     }
 
     /// Volatile-zeroizes every byte in the allocation (live + spare capacity) in place without
-    /// reallocating, then resets length to `0`.
+    /// reallocating, then resets length and cursor to `0`.
     pub(crate) fn clear(&mut self) {
         let cap = self.bytes.capacity();
         self.bytes.resize(cap, 0);
         xcr_secrets::zeroize_bytes(&mut self.bytes);
         self.bytes.clear();
         self.char_len = 0;
+        self.cursor_byte = 0;
+        self.cursor_char = 0;
     }
 
     /// Extracts a trimmed `ZeroizingPassphrase` (single exact-size allocation) and volatile-zeroizes
@@ -517,11 +627,12 @@ pub(crate) fn is_ssh_session() -> bool {
     is_ssh_session_from_env(conn.as_deref(), tty.as_deref(), client.as_deref())
 }
 
-/// Launch options controlling ambient rain and SSH/low-power frame pacing (`M2`).
+/// Launch options controlling ambient rain, static snapshot dump, and SSH/low-power frame pacing (`M2`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TuiOptions {
     pub(crate) disable_rain: bool,
     pub(crate) ssh_session: bool,
+    pub(crate) snapshot: bool,
 }
 
 impl TuiOptions {
@@ -535,6 +646,7 @@ impl TuiOptions {
         Self {
             disable_rain: no_rain_flag || env_no_rain,
             ssh_session: is_ssh_session(),
+            snapshot: false,
         }
     }
 
@@ -595,6 +707,10 @@ pub(crate) enum PendingWalletAction {
     EscapeKey,
     Guardian,
     ApproveHandlePin,
+    ShieldedPool,
+    SafetyVault,
+    CenturyPlate,
+    DuressSetup,
 }
 
 /// High-impact cryptographic account mutation awaiting passphrase confirmation via `SecretInputBuf`
@@ -605,6 +721,10 @@ pub(crate) enum SecurityConfirmOp {
     RegisterEscapeKey { escape_signed_only: bool },
     RotateWithEscapeKey { scheme: SignatureScheme },
     RegisterStatelessGuardian,
+    ExportCenturyPlate,
+    SetupDuressPin,
+    RemoveDuressPin,
+    SetupSilentSos,
 }
 
 pub(crate) enum ActiveModal {
@@ -612,6 +732,22 @@ pub(crate) enum ActiveModal {
         title: String,
         tone: Tone,
         lines: Vec<DialogLine>,
+    },
+    ConfirmQuit {
+        in_flight: bool,
+    },
+    CommandPalette {
+        selected: usize,
+    },
+    ReceiveModal {
+        info: wallet_ops::ReceiveInfo,
+        copied_msg: Option<String>,
+    },
+    NodeLogs {
+        lines: Vec<String>,
+    },
+    NodeReadiness {
+        report: xcr_console_node::ReadinessReport,
     },
     Working {
         title: String,
@@ -650,6 +786,13 @@ pub(crate) enum ActiveModal {
         buf: String,
         reminded: bool,
     },
+    BackupSpotCheck {
+        created: NewWallet,
+        idx1: usize,
+        idx2: usize,
+        buf: SecretInputBuf,
+        error: Option<String>,
+    },
     RestoreWords {
         buf: SecretInputBuf,
         error: Option<String>,
@@ -678,11 +821,23 @@ pub(crate) enum ActiveModal {
         amount: String,
         buf: String,
     },
-    SendConfirm {
+    SendCancelWindow {
         to: String,
         amount: String,
         memo: String,
         buf: String,
+        error: Option<String>,
+    },
+    SendConfirm {
+        to: String,
+        amount: String,
+        memo: String,
+        cancel_window_secs: Option<u64>,
+        available_bits: Option<u128>,
+        self_send_warning: bool,
+        lookalike_warning: Option<String>,
+        buf: String,
+        error: Option<String>,
     },
     SelectNetwork {
         current: String,
@@ -738,6 +893,7 @@ pub(crate) enum ActiveModal {
         scoped_grant: bool,
         confirmation_words: String,
         sender_address: String,
+        account_address: Option<String>,
         bundle_uri: String,
     },
     PairReceiveBundle {
@@ -760,12 +916,120 @@ pub(crate) enum ActiveModal {
         buf: SecretInputBuf,
         error: Option<String>,
     },
+    // Wave 5: PQ ZK Shielded Pool (`[z]`)
+    ShieldedPoolHub {
+        overview: wallet_ops::ShieldedPoolOverview,
+        copied_msg: Option<String>,
+    },
+    ShieldedViewingKeys {
+        shielded_address: String,
+        ivk_uri: String,
+        fvk_uri: String,
+        copied_msg: Option<String>,
+    },
+    ShieldedDeposit {
+        buf: String,
+        error: Option<String>,
+    },
+    ShieldedUnshieldDest {
+        buf: String,
+        error: Option<String>,
+    },
+    ShieldedUnshieldAmount {
+        dest: String,
+        buf: String,
+        error: Option<String>,
+    },
+    ShieldedSendTo {
+        buf: String,
+        error: Option<String>,
+    },
+    ShieldedSendAmount {
+        to: String,
+        buf: String,
+        error: Option<String>,
+    },
+    ShieldedSendMemo {
+        to: String,
+        amount: String,
+        buf: String,
+    },
+    ShieldedInnocentTo {
+        buf: String,
+        error: Option<String>,
+    },
+    ShieldedInnocentAmount {
+        to: String,
+        buf: String,
+        error: Option<String>,
+    },
+    ShieldedInnocentCleanSet {
+        to: String,
+        amount: String,
+        buf: String,
+        error: Option<String>,
+    },
+    // Wave 5: On-Chain Safety Vault (`[v]`)
+    SafetyVaultHub {
+        overview: wallet_ops::VaultOverview,
+    },
+    VaultDepositAmount {
+        buf: String,
+        error: Option<String>,
+    },
+    VaultDepositHours {
+        amount: String,
+        buf: String,
+        error: Option<String>,
+    },
+    VaultWithdrawAmount {
+        buf: String,
+        error: Option<String>,
+    },
+    VaultWithdrawDest {
+        amount: String,
+        buf: String,
+        error: Option<String>,
+    },
+    VaultCancelId {
+        buf: String,
+        error: Option<String>,
+    },
+    // Wave 5: Century Metal Plate (`RS(44,36)`) & Duress PIN / Silent SOS
+    CenturyPlateView {
+        uri: String,
+        plate: String,
+    },
+    DuressSetupHub,
+    DuressSetPin {
+        real_pin: ZeroizingPassphrase,
+        buf: SecretInputBuf,
+        error: Option<String>,
+    },
+    SilentSosPin {
+        real_pin: ZeroizingPassphrase,
+        buf: SecretInputBuf,
+        error: Option<String>,
+    },
+    SilentSosGuardianUri {
+        real_pin: ZeroizingPassphrase,
+        duress_pin: ZeroizingPassphrase,
+        buf: String,
+        error: Option<String>,
+    },
+    SilentSosLabel {
+        real_pin: ZeroizingPassphrase,
+        duress_pin: ZeroizingPassphrase,
+        guardian_uri: String,
+        buf: String,
+    },
 }
 
 impl ActiveModal {
     /// Returns `true` for any modal that handles passphrases, PINs, 24-word recovery seeds,
-    /// backup verification, wallet creation/restoration, PQ key / escape-key / guardian
-    /// authorization, device pairing bundles/SAS, or private payment details (`H5`).
+    /// backup verification, Century Metal Plates, Duress PIN / Silent SOS setup, wallet
+    /// creation/restoration, PQ key / escape-key / guardian authorization, device pairing
+    /// bundles/SAS, viewing keys, or private payment details (`H5`).
     pub(crate) fn is_sensitive(&self) -> bool {
         matches!(
             self,
@@ -774,11 +1038,13 @@ impl ActiveModal {
                 | Self::NewPinFirst { .. }
                 | Self::NewPinConfirm { .. }
                 | Self::BackupWords { .. }
+                | Self::BackupSpotCheck { .. }
                 | Self::RestoreWords { .. }
                 | Self::VerifyBackup { .. }
                 | Self::SendRecipient { .. }
                 | Self::SendAmount { .. }
                 | Self::SendMemo { .. }
+                | Self::SendCancelWindow { .. }
                 | Self::SendConfirm { .. }
                 | Self::PqKeyRotation { .. }
                 | Self::EscapeKeyRecovery { .. }
@@ -790,6 +1056,13 @@ impl ActiveModal {
                 | Self::PairReceiveBundle { .. }
                 | Self::PairReceiveConfirm { .. }
                 | Self::PairReceivePin { .. }
+                | Self::ShieldedViewingKeys { .. }
+                | Self::ShieldedSendMemo { .. }
+                | Self::CenturyPlateView { .. }
+                | Self::DuressSetPin { .. }
+                | Self::SilentSosPin { .. }
+                | Self::SilentSosGuardianUri { .. }
+                | Self::SilentSosLabel { .. }
         )
     }
 
@@ -798,10 +1071,23 @@ impl ActiveModal {
             Self::Unlock { buf, .. }
             | Self::NewPinFirst { buf, .. }
             | Self::NewPinConfirm { buf, .. }
+            | Self::BackupSpotCheck { buf, .. }
             | Self::RestoreWords { buf, .. }
             | Self::VerifyBackup { buf, .. }
             | Self::SecurityConfirm { buf, .. }
-            | Self::PairApproveWords { buf, .. } => buf.clear(),
+            | Self::PairApproveWords { buf, .. }
+            | Self::DuressSetPin { buf, .. }
+            | Self::SilentSosPin { buf, .. } => buf.clear(),
+            Self::CenturyPlateView { uri, plate } => {
+                wipe_string(uri);
+                wipe_string(plate);
+            }
+            Self::ShieldedViewingKeys {
+                ivk_uri, fvk_uri, ..
+            } => {
+                wipe_string(ivk_uri);
+                wipe_string(fvk_uri);
+            }
             Self::PairApproveResult {
                 confirmation_words,
                 bundle_uri,
@@ -846,12 +1132,15 @@ impl ActiveModal {
             }
             Self::BackupWords { buf, .. }
             | Self::SendMemo { buf, .. }
+            | Self::ShieldedSendMemo { buf, .. }
             | Self::PqKeyRotation { buf, .. }
             | Self::EscapeKeyRecovery { buf, .. }
             | Self::StatelessGuardian { buf, .. }
             | Self::ApproveHandlePin { buf, .. }
-            | Self::PairApproveRequest { buf, .. } => wipe_string(buf),
-            Self::SendConfirm { memo, buf, .. } => {
+            | Self::PairApproveRequest { buf, .. }
+            | Self::SilentSosGuardianUri { buf, .. }
+            | Self::SilentSosLabel { buf, .. } => wipe_string(buf),
+            Self::SendCancelWindow { memo, buf, .. } | Self::SendConfirm { memo, buf, .. } => {
                 wipe_string(memo);
                 wipe_string(buf);
             }
@@ -956,6 +1245,12 @@ pub(crate) struct AppState {
     pub(crate) last_network_name: String,
     pub(crate) applied_security_revision: u64,
     pub(crate) modal: Option<ActiveModal>,
+    pub(crate) modal_scroll: usize,
+    pub(crate) input_cursor: Option<usize>,
+    pub(crate) input_reveal: bool,
+    pub(crate) in_paste: bool,
+    pub(crate) hide_balance: bool,
+    pub(crate) last_known_balance_bits: Option<u128>,
     pub(crate) last_activity: Instant,
     pub(crate) needs_sensitive_wipe: bool,
     pub(crate) should_quit: bool,
@@ -986,6 +1281,12 @@ impl AppState {
                     last_network_name: initial_network,
                     applied_security_revision: 0,
                     modal: None,
+                    modal_scroll: 0,
+                    input_cursor: None,
+                    input_reveal: false,
+                    in_paste: false,
+                    hide_balance: false,
+                    last_known_balance_bits: None,
                     last_activity: now,
                     needs_sensitive_wipe: false,
                     should_quit: false,
@@ -1019,10 +1320,24 @@ impl AppState {
             last_network_name: initial_network,
             applied_security_revision: 0,
             modal,
+            modal_scroll: 0,
+            input_cursor: None,
+            input_reveal: false,
+            in_paste: false,
+            hide_balance: false,
+            last_known_balance_bits: None,
             last_activity: now,
             needs_sensitive_wipe: false,
             should_quit: false,
         }
+    }
+
+    /// Resets transient modal scroll/cursor/reveal/paste UI state when switching modals.
+    pub(crate) fn reset_modal_ui(&mut self) {
+        self.modal_scroll = 0;
+        self.input_cursor = None;
+        self.input_reveal = false;
+        self.in_paste = false;
     }
 
     /// Monotonically advances the session epoch so any in-flight background job started under a
@@ -1258,6 +1573,12 @@ impl AppState {
         {
             changed = true;
         }
+        self.last_known_balance_bits = telemetry.snap.account.map(|a| {
+            a.public_bits
+                .saturating_add(a.shielded_bits)
+                .saturating_add(a.pending_stealth_bits)
+                .max(a.bits)
+        });
         changed
     }
 
@@ -1438,10 +1759,13 @@ impl AppState {
                 self.mark_sensitive_wipe();
                 match outcome {
                     Ok(approved) => {
+                        let account_address = (approved.account_address != approved.sender_address)
+                            .then_some(approved.account_address);
                         self.modal = Some(ActiveModal::PairApproveResult {
                             scoped_grant: approved.scoped_grant,
                             confirmation_words: approved.confirmation_words,
                             sender_address: approved.sender_address,
+                            account_address,
                             bundle_uri: approved.bundle_uri,
                         });
                     }
@@ -1532,6 +1856,7 @@ impl AppState {
                 } else if refresh_security {
                     cmd_tx.send(WorkerCmd::RefreshSecurity);
                 }
+                self.reset_modal_ui();
                 self.modal = Some(modal);
             }
         }
@@ -1539,6 +1864,7 @@ impl AppState {
 
     /// Closes any open modal, flagging a sensitive wipe if the closed modal held sensitive content.
     pub(crate) fn close_modal(&mut self) {
+        self.reset_modal_ui();
         if let Some(prev) = self.modal.take()
             && prev.is_sensitive()
         {
@@ -1565,7 +1891,10 @@ impl AppState {
         now: Instant,
         cmd_tx: &TelemetrySender,
     ) -> bool {
-        let was_backup_words = matches!(self.modal, Some(ActiveModal::BackupWords { .. }));
+        let was_backup_words = matches!(
+            self.modal,
+            Some(ActiveModal::BackupWords { .. } | ActiveModal::BackupSpotCheck { .. })
+        );
         if (self.watch_only || self.session.is_none()) && !was_backup_words {
             return false;
         }
@@ -1631,7 +1960,7 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
     let layout = Layout::from_env();
     let mode = xcr_console_render::mode();
 
-    if !xcr_console_sys::is_interactive_tty() || mode == Mode::Plain {
+    if !xcr_console_sys::is_interactive_tty() || mode == Mode::Plain || opts.snapshot {
         return run_plain_snapshot(&layout, initial_tab);
     }
 
@@ -1760,7 +2089,11 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
             dirty = true;
         }
 
-        let rain_ref = pacing.paint_rain.then_some(&rain);
+        let rain_ref = if mode == Mode::Monochrome {
+            None
+        } else {
+            pacing.paint_rain.then_some(&rain)
+        };
 
         if dirty {
             let extras = build_dashboard_extras(
@@ -1768,6 +2101,7 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
                 now_unix,
                 &telemetry.snap.network_name,
                 telemetry.auto_cutover_armed,
+                app.hide_balance,
             );
             let snap_view = live_snapshot_to_view(&telemetry.snap);
             let mut canvas = build_dashboard_canvas_with_extras(
@@ -1785,7 +2119,7 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
 
             let is_sensitive_frame = app.modal.as_ref().is_some_and(ActiveModal::is_sensitive);
             let cursor = if let Some(modal_state) = &app.modal {
-                let built = build_modal_view(modal_state);
+                let built = build_modal_view(modal_state, app.input_reveal, app.input_cursor);
                 let view = ModalView {
                     title: &built.title,
                     tone: built.tone,
@@ -1795,8 +2129,10 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
                         value: &inp.value,
                         secret: inp.secret,
                         placeholder: &inp.placeholder,
+                        cursor: inp.cursor,
                     }),
                     footer_hint: &built.footer_hint,
+                    scroll: app.modal_scroll,
                 };
                 overlay_modal(&mut canvas, &view)
             } else {
@@ -1929,6 +2265,7 @@ fn run_plain_snapshot(base_layout: &Layout, tab: AppTab) -> ExitCode {
         current_unix_secs(),
         &snap.network_name,
         layout.auto_cutover_to_mainnet(),
+        false,
     );
     let mut cache = BackdropCache::new();
     let snap_view = live_snapshot_to_view(&snap);
@@ -1970,10 +2307,32 @@ fn handle_event(
             app.clear_sensitive_state();
             app.should_quit = true;
         }
-        Event::Key(key) => {
+        Event::Key(Key::PasteStart) => {
+            app.in_paste = true;
+        }
+        Event::Key(Key::PasteEnd) => {
+            app.in_paste = false;
+        }
+        Event::Key(raw_key) => {
             app.touch_activity();
+            // Inside bracketed paste, convert newlines/tabs to spaces so multi-line 24-word
+            // recovery phrases paste smoothly into a single input well without prematurely
+            // submitting on line 1.
+            let key = if app.in_paste && matches!(raw_key, Key::Enter | Key::Tab) {
+                Key::Char(' ')
+            } else {
+                raw_key
+            };
             if app.modal.is_some() {
-                handle_modal_key(key, app, layout, cmd_tx, action_tx);
+                handle_modal_key(
+                    key,
+                    app,
+                    layout,
+                    snap,
+                    auto_cutover_armed,
+                    cmd_tx,
+                    action_tx,
+                );
             } else {
                 handle_dashboard_key(
                     key,
@@ -2186,6 +2545,28 @@ mod tests {
         assert!(buf.is_empty());
         assert_eq!(buf.capacity(), initial_cap);
         assert_eq!(buf.as_ptr(), initial_ptr);
+
+        // Full cursor editing (Left/Right/Home/End/Delete/CtrlU/CtrlW) without reallocation:
+        for ch in "alpha beta gamma".chars() {
+            assert!(buf.edit(Key::Char(ch)));
+        }
+        assert!(buf.edit(Key::CtrlW));
+        assert_eq!(buf.as_str(), "alpha beta ");
+        assert!(buf.edit(Key::Home));
+        assert!(buf.edit(Key::Delete));
+        assert_eq!(buf.as_str(), "lpha beta ");
+        assert!(buf.edit(Key::Char('A')));
+        assert_eq!(buf.as_str(), "Alpha beta ");
+        assert!(buf.edit(Key::Right));
+        assert!(buf.edit(Key::Right));
+        assert!(buf.edit(Key::CtrlU));
+        assert_eq!(buf.as_str(), "ha beta ");
+        assert!(buf.edit(Key::End));
+        assert!(buf.edit(Key::Left));
+        assert!(buf.edit(Key::Backspace));
+        assert_eq!(buf.as_str(), "ha bet ");
+        assert_eq!(buf.as_ptr(), initial_ptr);
+        buf.clear();
     }
 
     #[test]
@@ -2193,6 +2574,7 @@ mod tests {
         let local_opts = TuiOptions {
             disable_rain: false,
             ssh_session: false,
+            snapshot: false,
         };
         let active = compute_frame_pacing(local_opts, Duration::from_secs(0));
         assert!(active.paint_rain);
@@ -2226,6 +2608,7 @@ mod tests {
         let ssh_opts = TuiOptions {
             disable_rain: false,
             ssh_session: true,
+            snapshot: false,
         };
         let ssh_pacing = compute_frame_pacing(ssh_opts, Duration::ZERO);
         assert!(!ssh_pacing.paint_rain);
@@ -2235,6 +2618,7 @@ mod tests {
         let no_rain_opts = TuiOptions {
             disable_rain: true,
             ssh_session: false,
+            snapshot: false,
         };
         let no_rain_pacing = compute_frame_pacing(no_rain_opts, Duration::ZERO);
         assert!(!no_rain_pacing.paint_rain);
@@ -2408,7 +2792,7 @@ mod tests {
             },
         };
         let pre_genesis_clock = MAINNET_GENESIS_UNIX - (5 * 86_400 + 3 * 3_600 + 20 * 60);
-        let extras = build_dashboard_extras(&security, pre_genesis_clock, "testnet", true);
+        let extras = build_dashboard_extras(&security, pre_genesis_clock, "testnet", true, false);
 
         assert_eq!(
             extras.wallet_security.signature_scheme,

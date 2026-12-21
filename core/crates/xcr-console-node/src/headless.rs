@@ -27,7 +27,7 @@ use xcr_node::{
     is_gpu_zk_boost_enabled, run_mesh_peer_with_options, run_node_daemon, set_gpu_zk_boost_enabled,
     set_node_auto_update_mode, set_ponc_miner_threads, should_cutover_to_mainnet,
 };
-use xcr_types::Amount;
+use xcr_primitives::Amount;
 use xcr_wire_protocol::update_abi::{
     CONSTITUTION_REPORT_FLAG, SELF_CHECK_FLAG, SHADOW_REPLAY_FLAG,
 };
@@ -265,7 +265,7 @@ pub fn try_dispatch(first: &str, rest: &[String]) -> Option<ExitCode> {
 
     match first {
         "--version" | "-V" | "version" => {
-            println!("xcr-console {}", xcr_types::FULL_VERSION);
+            println!("xcr-console {}", xcr_primitives::FULL_VERSION);
             Some(ExitCode::SUCCESS)
         }
         SELF_CHECK_FLAG | "self-check" => {
@@ -345,7 +345,7 @@ fn print_genesis_status() {
     println!("==========================================================================");
     println!("  Credits (∀ / XCR) — {MAINNET_GENESIS_ISO8601} Fair-Launch Genesis Gate");
     println!("==========================================================================");
-    println!("  Node Build         : {}", xcr_types::FULL_VERSION);
+    println!("  Node Build         : {}", xcr_primitives::FULL_VERSION);
     println!(
         "  Mainnet Chain ID   : {}",
         NetworkProfile::Mainnet.chain_id()
@@ -601,6 +601,75 @@ fn resolve_cutover_mainnet_dir(testnet_dir: &Path, explicit_mainnet_dir: Option<
     }
 }
 
+fn peer_help_text() -> &'static str {
+    "\
+Usage: xcr-console peer [OPTIONS]
+
+Run a headless Credits (XCR) mesh peer / compute node.
+
+Options:
+  --testnet                      Join TestnetBeta (auto-cutover to Mainnet at genesis)
+  --mainnet                      Join Mainnet (2027-01-01T00:00:00Z genesis gate)
+  --devnet                       Join LocalDevnet (1s epochs, 127.0.0.1:9500)
+  --network <mode>               Network profile: testnet | testnet-pinned | mainnet | devnet
+  --stay-on-testnet              Opt out of automatic Testnet -> Mainnet cutover
+  --bind <ip:port>               UDP P2P/RPC bind address (default: [::]:9501 or 127.0.0.1:9500)
+  --data-dir <path>              Owner-only node state/WAL directory (default: ./peer-data)
+  --mainnet-data-dir <path>      Target directory for automatic Mainnet cutover
+  --seed <host:port>             Additional bootstrap seed peer (repeatable)
+  --threads <N>                  CPU PoNC compute worker threads
+  --no-gpu                       Disable OpenCL GPU ZK boost worker
+  --auto-update <mode>           Self-update mode: canary | eager | locked-in | stage | off
+  --min-quorum-peers <N>         (devnet only) Minimum quorum peer count
+  --epoch-ms <ms>                (devnet only) Consensus epoch interval in ms
+  -h, --help                     Print this help and exit"
+}
+
+fn daemon_help_text() -> &'static str {
+    "\
+Usage: xcr-console daemon [OPTIONS]
+
+Run a standalone single-node development Credits (XCR) daemon.
+
+Options:
+  --bind <ip:port>               RPC/P2P bind address (default: 127.0.0.1:9400)
+  --data-dir <path>              Owner-only daemon data directory (default: ./credit-data)
+  -h, --help                     Print this help and exit"
+}
+
+/// Formats a clean, structured startup banner for `peer` / `daemon` showing network, data dir,
+/// bind address, and readiness status.
+pub fn format_startup_banner(
+    role: &str,
+    network: NetworkProfile,
+    data_dir: &Path,
+    bind_addr: SocketAddr,
+    readiness_summary: &str,
+) -> String {
+    let clean_dir = xcr_console_sys::sanitize_terminal_text(&data_dir.display().to_string());
+    let clean_ready = xcr_console_sys::sanitize_terminal_text(readiness_summary);
+    format!(
+        "Credits (XCR) {role} starting — {}\n  Network   : {} ({:?})\n  Data dir  : {clean_dir}\n  Bind addr : {bind_addr}\n  Readiness : {clean_ready}",
+        xcr_primitives::FULL_VERSION,
+        network.chain_id(),
+        network,
+    )
+}
+
+fn quick_dir_readiness_summary(data_dir: &Path, network: NetworkProfile) -> String {
+    let owner_ok = xcr_secrets::is_owner_only(data_dir);
+    let has_pay_to = xcr_node::read_pay_to_target(data_dir).is_some()
+        || data_dir.join(xcr_node::PAY_TO_POLICY_FILE).exists();
+    match (owner_ok, has_pay_to, network) {
+        (true, true, _) => "READY (owner-only dir, reward target configured)".to_owned(),
+        (true, false, NetworkProfile::Mainnet) => {
+            "ACTION NEEDED (no pay_to target set for Mainnet; rewards go to node.wallet)".to_owned()
+        }
+        (true, false, _) => "READY (owner-only dir; rewards go to node.wallet)".to_owned(),
+        (false, _, _) => "WARN (check data directory owner-only permissions)".to_owned(),
+    }
+}
+
 fn run_peer_cmd(args: &[String]) -> ExitCode {
     run_peer_with_stop_flag(args, Arc::new(AtomicBool::new(false)))
 }
@@ -609,11 +678,19 @@ fn run_peer_cmd(args: &[String]) -> ExitCode {
 /// rotation (`[S5-C6]`), and automatic Testnet -> Mainnet midnight cutover with atomic
 /// `pay_to.pub` / `pay_to.policy` preservation (`[CRIT-1]`, `[HIGH-1]`).
 pub fn run_peer_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> ExitCode {
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "help"))
+    {
+        println!("{}", peer_help_text());
+        return ExitCode::SUCCESS;
+    }
     let _ = xcr_console_sys::install_graceful_shutdown_handlers();
     let mut parsed = match parse_peer_args(args) {
         Ok(p) => p,
         Err(msg) => {
-            eprintln!("{msg}");
+            eprintln!("error: {msg}");
+            eprintln!("Run 'xcr-console peer --help' for usage.");
             return ExitCode::from(2);
         }
     };
@@ -685,6 +762,17 @@ pub fn run_peer_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> ExitCo
             }
         };
         let stop_guard = CooperativeStopGuard::start(active_data_dir.clone(), Arc::clone(&stop));
+        let ready = quick_dir_readiness_summary(&active_data_dir, active_network);
+        println!(
+            "{}",
+            format_startup_banner(
+                "peer",
+                active_network,
+                &active_data_dir,
+                active_bind_addr,
+                &ready,
+            )
+        );
 
         let mesh = MeshPeerConfig {
             network: crate::lifecycle::to_node_network(active_network),
@@ -776,6 +864,13 @@ fn run_daemon_cmd(args: &[String]) -> ExitCode {
 /// Runs `xcr-console daemon` (single-node devnet) with OS graceful shutdown handlers (`[S5-C5]`),
 /// caller-owned cooperative `stop` flag, and corrupt-identity protection (`[MED-1]`).
 pub fn run_daemon_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> ExitCode {
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "help"))
+    {
+        println!("{}", daemon_help_text());
+        return ExitCode::SUCCESS;
+    }
     let _ = xcr_console_sys::install_graceful_shutdown_handlers();
     let mut bind_addr: SocketAddr = SocketAddr::from((Ipv4Addr::LOCALHOST, 9400));
     let mut data_dir = PathBuf::from("./credit-data");
@@ -787,7 +882,8 @@ pub fn run_daemon_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> Exit
                 bind_addr = match args[i + 1].parse() {
                     Ok(a) => a,
                     Err(e) => {
-                        eprintln!("invalid --bind address '{}': {e}", args[i + 1]);
+                        eprintln!("error: invalid --bind address '{}': {e}", args[i + 1]);
+                        eprintln!("Run 'xcr-console daemon --help' for usage.");
                         return ExitCode::from(2);
                     }
                 };
@@ -798,7 +894,8 @@ pub fn run_daemon_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> Exit
                 i += 2;
             }
             other => {
-                eprintln!("unknown daemon flag: {other}");
+                eprintln!("error: unknown daemon flag '{other}'");
+                eprintln!("Run 'xcr-console daemon --help' for usage.");
                 return ExitCode::from(2);
             }
         }
@@ -833,6 +930,17 @@ pub fn run_daemon_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> Exit
     );
     let _log_rotator = start_log_rotation_monitor_from_env_or_path(None);
     let stop_guard = CooperativeStopGuard::start(data_dir.clone(), stop);
+    let ready = quick_dir_readiness_summary(&data_dir, NetworkProfile::LocalDevnet);
+    println!(
+        "{}",
+        format_startup_banner(
+            "daemon",
+            NetworkProfile::LocalDevnet,
+            &data_dir,
+            bind_addr,
+            &ready,
+        )
+    );
 
     let res = run_node_daemon(bind_addr, &data_dir);
     drop(stop_guard);
@@ -1025,5 +1133,36 @@ mod tests {
         let (code, msg) = res.unwrap_err();
         assert_eq!(code, ExitCode::from(1));
         assert!(msg.contains("corrupt node identity"), "msg={msg}");
+    }
+
+    #[test]
+    fn peer_and_daemon_help_exit_zero_and_startup_banner_is_structured() {
+        assert_eq!(
+            try_dispatch("peer", &["--help".to_owned()]),
+            Some(ExitCode::SUCCESS)
+        );
+        assert_eq!(
+            try_dispatch("peer", &["-h".to_owned()]),
+            Some(ExitCode::SUCCESS)
+        );
+        assert_eq!(
+            try_dispatch("daemon", &["--help".to_owned()]),
+            Some(ExitCode::SUCCESS)
+        );
+        assert_eq!(
+            try_dispatch("daemon", &["-h".to_owned()]),
+            Some(ExitCode::SUCCESS)
+        );
+        let banner = format_startup_banner(
+            "peer",
+            NetworkProfile::Mainnet,
+            Path::new("/var/lib/credits/mainnet"),
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 9501)),
+            "READY (owner-only dir)",
+        );
+        assert!(banner.contains("xcr-mainnet-2027"));
+        assert!(banner.contains("/var/lib/credits/mainnet"));
+        assert!(banner.contains("0.0.0.0:9501"));
+        assert!(banner.contains("READY (owner-only dir)"));
     }
 }

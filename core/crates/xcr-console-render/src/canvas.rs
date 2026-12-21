@@ -9,7 +9,7 @@ use xcr_console_sys::{
 
 use crate::backdrop::{BackdropCache, RainField};
 use crate::format::ellipsize;
-use crate::palette::{Mode, Rgb, TEXT, Tone, WHITE, lerp, write_bg, write_fg};
+use crate::palette::{Mode, Rgb, TEXT, Tone, WHITE, lerp, mono_sgr_attrs, write_bg, write_fg};
 
 /// Sentinel stored in the trailing cell (`x + 1`) occupied by a 2-column-wide glyph placed at `x`.
 pub const WIDE_CONTINUATION: char = '\0';
@@ -590,6 +590,8 @@ impl Canvas {
             let mut cur_fg: Option<Rgb> = None;
             let mut cur_bg: Option<Rgb> = None;
             let mut cur_bold = false;
+            let mut cur_dim = false;
+            let mut cur_rev = false;
 
             let x_limit = if y + 1 == self.rows && self.cols > 1 {
                 self.cols - 1
@@ -619,28 +621,52 @@ impl Canvas {
                     raw_ch
                 };
 
-                if cell.bold != cur_bold {
-                    if cell.bold {
-                        out.push_str("\x1b[1m");
-                    } else {
-                        out.push_str("\x1b[22m");
+                if mode == Mode::Monochrome {
+                    let (want_bold, want_dim, want_rev) =
+                        mono_sgr_attrs(cell.fg, cell.bg, cell.bold);
+                    if want_bold != cur_bold || want_dim != cur_dim || want_rev != cur_rev {
+                        out.push_str("\x1b[0m");
+                        if want_bold {
+                            out.push_str("\x1b[1m");
+                        }
+                        if want_dim {
+                            out.push_str("\x1b[2m");
+                        }
+                        if want_rev {
+                            out.push_str("\x1b[7m");
+                        }
+                        cur_bold = want_bold;
+                        cur_dim = want_dim;
+                        cur_rev = want_rev;
                     }
-                    cur_bold = cell.bold;
-                }
-                if cur_fg != Some(cell.fg) {
-                    write_fg(&mut out, cell.fg, mode);
-                    cur_fg = Some(cell.fg);
-                }
-                if cur_bg != Some(cell.bg) {
-                    write_bg(&mut out, cell.bg, mode);
-                    cur_bg = Some(cell.bg);
+                } else {
+                    if cell.bold != cur_bold {
+                        if cell.bold {
+                            out.push_str("\x1b[1m");
+                        } else {
+                            out.push_str("\x1b[22m");
+                        }
+                        cur_bold = cell.bold;
+                    }
+                    if cur_fg != Some(cell.fg) {
+                        write_fg(&mut out, cell.fg, mode);
+                        cur_fg = Some(cell.fg);
+                    }
+                    if cur_bg != Some(cell.bg) {
+                        write_bg(&mut out, cell.bg, mode);
+                        cur_bg = Some(cell.bg);
+                    }
                 }
                 out.push(emit_ch);
             }
 
             if y + 1 == self.rows && self.cols > 1 {
                 let last = self.cells[row_base + (self.cols - 1)];
-                if cur_bg != Some(last.bg) {
+                if mode == Mode::Monochrome {
+                    if cur_bold || cur_dim || cur_rev {
+                        out.push_str("\x1b[0m");
+                    }
+                } else if cur_bg != Some(last.bg) {
                     write_bg(&mut out, last.bg, mode);
                 }
                 out.push_str("\x1b[K");
@@ -704,6 +730,27 @@ mod tests {
             let ansi256_frame = cached.render_full(Mode::Ansi256, None);
             assert!(ansi256_frame.contains("\x1b[38;5;"));
             assert!(ansi256_frame.contains("\x1b[48;5;"));
+
+            let ansi16_frame = cached.render_full(Mode::Ansi16, None);
+            assert!(ansi16_frame.starts_with("\x1b[?2026h"));
+            assert!(!ansi16_frame.contains("\x1b[38;2;"));
+            assert!(!ansi16_frame.contains("\x1b[38;5;"));
+            assert!(!ansi16_frame.contains("\x1b[48;2;"));
+            assert!(!ansi16_frame.contains("\x1b[48;5;"));
+
+            let mono_frame = cached.render_full(Mode::Monochrome, None);
+            assert!(mono_frame.starts_with("\x1b[?2026h"));
+            assert!(mono_frame.contains("Node"));
+            assert!(!mono_frame.contains("\x1b[38;2;"));
+            assert!(!mono_frame.contains("\x1b[38;5;"));
+            assert!(!mono_frame.contains("\x1b[48;2;"));
+            assert!(!mono_frame.contains("\x1b[48;5;"));
+            for code in (30..=37).chain(40..=47).chain(90..=97).chain(100..=107) {
+                assert!(
+                    !mono_frame.contains(&format!("\x1b[{code}m")),
+                    "Mode::Monochrome emitted color SGR {code}"
+                );
+            }
 
             let plain_frame = cached.render_full(Mode::Plain, None);
             assert!(!plain_frame.contains('\x1b'));

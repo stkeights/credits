@@ -21,10 +21,11 @@ pub use sanitize::{
 /// never reallocates on the heap (avoiding lingering secret chunks) and rejects overflow.
 pub const DEFAULT_SECRET_LINE_CAPACITY: usize = 512;
 
-/// Fixed pre-allocated byte limit for reading large post-quantum pairing/watch URIs (`xcrpaired2:`
-/// scoped companion grants / `SLH-DSA-256s` bundles, `xcrwatch1:`) without heap reallocation
-/// (`18 M-02`).
-pub const MAX_SECRET_BUNDLE_CAPACITY: usize = 128 * 1024;
+/// Fixed pre-allocated byte limit (`256 KiB`) for reading large post-quantum pairing/watch/escrow
+/// URIs (`SLH-DSA-256s` `0x07` scoped `xcrpaired2:<hex>` bundles ~182 KiB, `xcrwatch1:`,
+/// `xcroffline1_`, `xcrsponsor1:`, and ~60 KiB `SLH-DSA-256s` hex co-signatures) without heap
+/// reallocation (`18 M-02`).
+pub const MAX_SECRET_BUNDLE_CAPACITY: usize = 256 * 1024;
 
 /// Fixed-capacity RAII-zeroizing byte buffer used by secret line readers (`18 M-02`).
 /// Never reallocates beyond its initial capacity; rejects overflow cleanly and wipes all bytes
@@ -364,12 +365,23 @@ pub enum Key {
     Enter,
     Esc,
     Backspace,
+    Delete,
     Tab,
     Left,
     Right,
     Up,
     Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
     CtrlC,
+    CtrlQ,
+    CtrlR,
+    CtrlU,
+    CtrlW,
+    PasteStart,
+    PasteEnd,
 }
 
 /// Terminal input or viewport resize event.
@@ -499,7 +511,7 @@ impl RawSession {
         let entered = false;
 
         if entered {
-            print!("\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l");
+            print!("\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[H\x1b[?25l");
             let _ = io::stdout().flush();
         }
 
@@ -596,9 +608,9 @@ impl Drop for RawSession {
     fn drop(&mut self) {
         self.wipe_input_buffers();
         if self.active {
-            // Emit alternate-screen & cursor restore BEFORE restoring console output mode so
-            // VT escape processing is still enabled on Windows.
-            print!("\x1b[0m\x1b[?25h\x1b[?1049l");
+            // Emit alternate-screen, bracketed-paste & cursor restore BEFORE restoring console
+            // output mode so VT escape processing is still enabled on Windows.
+            print!("\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l");
             let _ = io::stdout().flush();
         }
         #[cfg(windows)]
@@ -914,6 +926,66 @@ pub fn terminate_process_if_image_matches(pid: u32, expected_images: &[&str]) ->
     }
 }
 
+/// Encodes `input` as standard Base64 without external dependencies (used for OSC-52 clipboard).
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Builds an OSC-52 terminal clipboard escape sequence for sanitized `text`.
+pub fn format_osc52_clipboard(text: &str) -> String {
+    let clean = sanitize_terminal_text(text);
+    let b64 = encode_base64(clean.as_bytes());
+    format!("\x1b]52;c;{b64}\x07")
+}
+
+/// Copies a non-secret public string (such as a receive address, short code, or viewing key) to
+/// the clipboard using native OS clipboard (Win32 on Windows) and/or OSC-52 terminal escape.
+/// Never panics and always sanitizes control/escape characters before copying.
+pub fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
+    let clean = sanitize_terminal_text(text);
+    if clean.is_empty() {
+        return Err("Nothing to copy.".to_owned());
+    }
+    #[cfg(windows)]
+    let os_ok = win::set_clipboard_text(&clean);
+    #[cfg(not(windows))]
+    let os_ok = false;
+    let mut osc_ok = false;
+    if io::stdout().is_terminal() {
+        let seq = format_osc52_clipboard(&clean);
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        if out.write_all(seq.as_bytes()).is_ok() && out.flush().is_ok() {
+            osc_ok = true;
+        }
+    }
+    match (os_ok, osc_ok) {
+        (true, true) => Ok("Copied to system clipboard & terminal (OSC-52)"),
+        (true, false) => Ok("Copied to system clipboard"),
+        (false, true) => Ok("Sent to terminal clipboard (OSC-52)"),
+        (false, false) => Err("Clipboard unavailable in non-interactive session.".to_owned()),
+    }
+}
+
 fn os_size() -> Option<(usize, usize)> {
     #[cfg(windows)]
     {
@@ -1073,6 +1145,57 @@ mod tests {
         );
         assert!(!buf.try_extend(b"more"));
         drop(buf);
+    }
+
+    #[test]
+    fn secret_line_buf_supports_slh_dsa_256s_256kib_bundles_without_reallocation_and_rejects_overflow()
+     {
+        assert_eq!(MAX_SECRET_BUNDLE_CAPACITY, 256 * 1024);
+
+        // 1. Realistic >128 KiB post-lattice SLH-DSA-256s scoped `xcrpaired2:<hex>` bundle (~186 KiB)
+        //    fits cleanly without heap reallocation or truncation and round-trips through
+        //    `trim_line_zeroizing`.
+        let mut slh_bundle = SecretLineBuf::with_fixed_capacity(MAX_SECRET_BUNDLE_CAPACITY);
+        let ptr_186k = slh_bundle.buf.as_ptr();
+        assert_eq!(slh_bundle.buf.capacity(), 256 * 1024);
+        assert!(slh_bundle.try_extend(b"xcrpaired2:"));
+        let slh_hex_len = 186 * 1024;
+        let chunk = [b'a'; 1024];
+        for _ in 0..(slh_hex_len / chunk.len()) {
+            assert!(slh_bundle.try_extend(&chunk));
+        }
+        assert!(slh_bundle.try_extend(b"\r\n"));
+        assert_eq!(
+            slh_bundle.buf.as_ptr(),
+            ptr_186k,
+            "SLH-DSA-256s bundle must not reallocate"
+        );
+        let trimmed = trim_line_zeroizing(slh_bundle.into_vec()).expect("valid utf8 bundle");
+        assert_eq!(trimmed.as_str().len(), "xcrpaired2:".len() + slh_hex_len);
+        assert!(trimmed.as_str().starts_with("xcrpaired2:"));
+
+        // 2. Exact 256 KiB capacity succeeds with zero heap reallocation, while 256 KiB + 1 is
+        //    rejected cleanly.
+        let mut max_buf = SecretLineBuf::with_fixed_capacity(MAX_SECRET_BUNDLE_CAPACITY);
+        let ptr_max = max_buf.buf.as_ptr();
+        for _ in 0..(MAX_SECRET_BUNDLE_CAPACITY / chunk.len()) {
+            assert!(max_buf.try_extend(&chunk));
+        }
+        assert_eq!(max_buf.buf.len(), MAX_SECRET_BUNDLE_CAPACITY);
+        assert_eq!(
+            max_buf.buf.as_ptr(),
+            ptr_max,
+            "exact 256 KiB fill must not reallocate"
+        );
+        assert!(
+            !max_buf.try_push(b'x'),
+            "256 KiB + 1 byte must be rejected cleanly"
+        );
+        assert!(
+            !max_buf.try_extend(b"overflow"),
+            "extending past 256 KiB must be rejected cleanly"
+        );
+        drop(max_buf);
     }
 
     #[test]

@@ -20,9 +20,9 @@ use xcr_console_node::Layout;
 use xcr_console_sys::{is_unsafe_terminal_char, sanitize_terminal_text};
 use xcr_crypto::{PublicKey, StealthViewKey};
 use xcr_p2p::NodeRpcRequest;
+use xcr_primitives::{Address, Amount, BITS_PER_CREDIT};
 use xcr_sdk::ZeroizingPassphrase;
 use xcr_sdk::watch_only as sdk_watch;
-use xcr_types::{Address, Amount, BITS_PER_CREDIT};
 use xcr_wallet::stealth::StealthScanOptions;
 
 use crate::profiles::{
@@ -334,7 +334,7 @@ struct TreasuryAuditSnapshot {
     matched_outputs: Vec<WatchedStealthUtxo>,
 }
 
-/// Public cryptographic-proof breakdown returned by [`watch_only_audit_report_with_options`]
+/// Public cryptographic-proof breakdown returned by [`watch_only_audit_lines_with_options`]
 /// (`18 H-04`), surfacing Squad C7's `WatchAuditReport` verification flags directly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WatchOnlyProofSummary {
@@ -745,8 +745,8 @@ mod tests {
     use xcr_console_node::TempLayout;
     use xcr_crypto::{derive_stealth_output_with_memo_key, domain_hash, seal_stealth_memo};
     use xcr_p2p::{ChannelTag, DatagramEndpoint, NodeRpcResponse};
+    use xcr_primitives::Hash32;
     use xcr_sdk::{hex_decode, hex_encode};
-    use xcr_types::Hash32;
 
     use crate::ops::{balance_line, create_profile_wallet, receive_address, send_payment};
     use crate::profiles::{has_active_wallet, list_wallet_profiles, switch_wallet_profile};
@@ -957,7 +957,7 @@ mod tests {
                 };
                 let reply = match inner {
                     NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
-                        epoch: xcr_types::EpochId(7),
+                        epoch: xcr_primitives::EpochId(7),
                         circulating_supply: Amount::ZERO,
                         total_burned: Amount::ZERO,
                         finalized_tx_count: 1,
@@ -965,7 +965,7 @@ mod tests {
                         validator_address: Address::from_bytes([0u8; 32]),
                     },
                     NodeRpcRequest::GetNetworkTelemetry => NodeRpcResponse::NetworkTelemetry {
-                        epoch: xcr_types::EpochId(7),
+                        epoch: xcr_primitives::EpochId(7),
                         circulating_supply: Amount::ZERO,
                         total_burned: Amount::ZERO,
                         finalized_tx_count: 1,
@@ -980,7 +980,7 @@ mod tests {
                             found: true,
                             balance: Amount::from_credits(100).unwrap(),
                             nonce: 3,
-                            daily_limit: xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT,
+                            daily_limit: xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
                         }
                     }
                     NodeRpcRequest::GetStealthOutputsSince { from_seq, .. } => {
@@ -1346,7 +1346,7 @@ mod tests {
                             found: true,
                             balance: Amount::from_credits(1_000_000_000).unwrap(),
                             nonce: 12,
-                            daily_limit: xcr_types::DEFAULT_ACCOUNT_DAILY_LIMIT,
+                            daily_limit: xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT,
                         }
                     }
                     NodeRpcRequest::GetStealthHeadersSince {

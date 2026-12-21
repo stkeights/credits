@@ -17,8 +17,8 @@ use xcr_console_node::Layout;
 use xcr_console_sys::sanitize_terminal_text;
 use xcr_crypto::custody_codecs::sidecars::decode_account_binding;
 use xcr_p2p::{ContractWaitPolicy, NodeRpcRequest, NodeRpcResponse, RpcTransport};
+use xcr_primitives::Address;
 use xcr_sdk::{RotatedAccountBinding, SlotRole, ZeroizingPassphrase, ZeroizingSeed};
-use xcr_types::Address;
 use xcr_wallet::{ActiveAccount, SidecarKind, WalletFile, WalletSession, WalletVault};
 
 use crate::passphrase::{PIN_REFUSED, parse_unlock_secret};
@@ -271,7 +271,7 @@ mod tests {
     use xcr_console_node::TempLayout;
     use xcr_crypto::SignatureScheme;
     use xcr_p2p::{ChannelTag, DatagramEndpoint};
-    use xcr_types::Hash32;
+    use xcr_primitives::Hash32;
 
     #[test]
     fn session_service_isolates_networks_decoy_and_honors_rotated_slh_dsa_256s_binding() {
@@ -376,7 +376,7 @@ mod tests {
             xcr_secrets::write_owner_only_file(f, b"fixture").unwrap();
             assert!(f.exists());
         }
-        fs::create_dir_all(&fors_dir).unwrap();
+        xcr_secrets::ensure_owner_only_dir(&fors_dir).unwrap();
         xcr_secrets::write_owner_only_file(&fors_dir.join("leaf0"), b"used").unwrap();
         assert!(fors_dir.is_dir());
 

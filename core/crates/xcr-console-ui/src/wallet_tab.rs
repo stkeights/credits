@@ -24,6 +24,7 @@ pub(crate) fn draw_wallet_body(
     who: &Identity,
     snap: &DashboardSnapshotView,
     security: &WalletSecurityStatus,
+    hide_balance: bool,
     selected_action: usize,
     cx: usize,
     cw: usize,
@@ -38,17 +39,18 @@ pub(crate) fn draw_wallet_body(
     let tile_inner = tile_inner_width(cw, tile_cols).max(6);
 
     let hero_inner = cw.saturating_sub(6);
-    let right_pair = (hero_h >= 4 && cw >= 72).then(|| {
+    let right_pair = (cw >= 72).then(|| {
         let epoch_txt = match snap.net {
             Some(n) => format!("Epoch {} ", group(n.epoch)),
             None => "Network offline ".to_owned(),
         };
         let peer_txt = match snap.net {
-            Some(n) => format!(
+            Some(n) if cw >= 96 => format!(
                 "{} peers · {} computers earning ",
                 group(n.peers),
                 group(n.miners)
             ),
+            Some(n) => format!("{} peers · {} earning ", group(n.peers), group(n.miners)),
             None => "Switch to [Tab] Node to start ".to_owned(),
         };
         (epoch_txt, peer_txt)
@@ -56,13 +58,25 @@ pub(crate) fn draw_wallet_body(
     let right_reserve = right_pair.as_ref().map_or(0, |(epoch_txt, peer_txt)| {
         str_display_width(epoch_txt).max(str_display_width(peer_txt)) + 1
     });
-    let left_max = if hero_h >= 4 {
-        hero_inner.saturating_sub(right_reserve)
-    } else {
-        hero_inner
-    };
+    let left_max = hero_inner.saturating_sub(right_reserve);
 
     let (hero_headline, hero_sub, bal_tile, earned_tile) = match (who, snap.account) {
+        (Identity::Open { .. }, Some(_)) if hide_balance => {
+            let sub = if security.guardian.needs_rotation_warning() {
+                format!(
+                    "Balance hidden ([b] show) · ⚠ {}",
+                    security.guardian.compact_badge_label()
+                )
+            } else {
+                "Balance hidden · press [b] or [*] to reveal".to_owned()
+            };
+            (
+                "•••••• XCR".to_owned(),
+                sub,
+                Tile::new("Balance", "••••••", "hidden [b]", Tone::Primary),
+                Tile::new("Earned", "••••••", "hidden [b]", Tone::Neutral),
+            )
+        }
         (Identity::Open { .. }, Some(acc)) => {
             let total_bits = acc.effective_total_bits();
             let earned = snap.earned_bits(total_bits);
@@ -182,8 +196,12 @@ pub(crate) fn draw_wallet_body(
             canvas.put_spans_right(cx + cw - 2, y + 2, &[Span::plain(peer_txt, HERO_MUTED)]);
         }
     } else {
-        canvas.put_str(cx + 2, y, hero_inner, &hero_headline, WHITE, true);
-        canvas.put_str(cx + 2, y + 1, hero_inner, &hero_sub, HERO_MUTED, false);
+        canvas.put_str(cx + 2, y, left_max, &hero_headline, WHITE, true);
+        canvas.put_str(cx + 2, y + 1, left_max, &hero_sub, HERO_MUTED, false);
+        if let Some((epoch_txt, peer_txt)) = right_pair {
+            canvas.put_spans_right(cx + cw - 2, y, &[Span::bold(epoch_txt, WHITE)]);
+            canvas.put_spans_right(cx + cw - 2, y + 1, &[Span::plain(peer_txt, HERO_MUTED)]);
+        }
     }
     y += hero_h + usize::from(rows >= 36);
 
@@ -217,7 +235,7 @@ pub(crate) fn draw_wallet_body(
         y += 1;
     }
 
-    let actions_h = action_rows_needed(cw.saturating_sub(4), WALLET_ACTIONS.len());
+    let actions_h = action_rows_needed(cw.saturating_sub(2), WALLET_ACTIONS.len());
     let bottom_gap = usize::from(rows >= 38);
     let body_end = rows.saturating_sub(1 + actions_h + bottom_gap);
 
@@ -245,8 +263,24 @@ pub(crate) fn draw_wallet_body(
             node_running,
         );
         y += avail_h;
+    } else if avail_h >= 10 {
+        let top_h = (avail_h * 62 / 100).max(7).min(avail_h.saturating_sub(3));
+        let bot_h = avail_h.saturating_sub(top_h);
+        draw_wallet_card(canvas, Rect::new(cx, y, cw, top_h), who, security);
+        y += top_h;
+        if bot_h >= 3 {
+            draw_network_card(
+                canvas,
+                Rect::new(cx, y, cw, bot_h),
+                network_name,
+                snap.net,
+                snap.via,
+                node_running,
+            );
+            y += bot_h;
+        }
     } else if avail_h >= 6 {
-        let top_h = (avail_h / 2).max(3);
+        let top_h = (avail_h / 2).max(4).min(avail_h.saturating_sub(2));
         let bot_h = avail_h.saturating_sub(top_h);
         draw_wallet_card(canvas, Rect::new(cx, y, cw, top_h), who, security);
         y += top_h;
@@ -267,7 +301,13 @@ pub(crate) fn draw_wallet_body(
     }
 
     if spark_h >= 3 {
-        draw_wallet_sparkline(canvas, Rect::new(cx, y, cw, spark_h), who, snap);
+        draw_wallet_sparkline(
+            canvas,
+            Rect::new(cx, y, cw, spark_h),
+            who,
+            snap,
+            hide_balance,
+        );
     }
 
     let ay = rows.saturating_sub(1 + actions_h);
@@ -284,6 +324,7 @@ fn draw_wallet_sparkline(
     rect: Rect,
     who: &Identity,
     snap: &DashboardSnapshotView,
+    hide_balance: bool,
 ) {
     let samples = snap.readings.max(1);
     let badge = Span::pill(
@@ -305,7 +346,30 @@ fn draw_wallet_sparkline(
         return;
     }
 
-    if matches!(who, Identity::Open { .. }) && !snap.balance_history.is_empty() {
+    if matches!(who, Identity::Open { .. }) && hide_balance {
+        canvas.put_str(
+            rect.x + 2,
+            rect.y + 1,
+            inner,
+            "••••••••••••••••••••••••  (balance curve hidden)",
+            MUTED,
+            false,
+        );
+        if rect.h >= 4 {
+            let net_suffix = match snap.net {
+                Some(n) => format!("{} peers · epoch {}", group(n.peers), group(n.epoch)),
+                None => "offline".to_owned(),
+            };
+            canvas.put_str(
+                rect.x + 2,
+                rect.y + 2,
+                inner,
+                &format!("Press [b] or [*] to reveal amounts · {net_suffix}"),
+                MUTED,
+                false,
+            );
+        }
+    } else if matches!(who, Identity::Open { .. }) && !snap.balance_history.is_empty() {
         let bars = sparkline(&snap.balance_history, inner);
         canvas.put_str(rect.x + 2, rect.y + 1, inner, &bars, PRIMARY, true);
         if rect.h >= 4
@@ -507,7 +571,7 @@ fn draw_wallet_card(
                     rect.x + 2,
                     y_limit - 1,
                     inner_w,
-                    "Press [1] receive, [2] send, [k] PQ key, [e] escape, [g] guardian, [u] lock.",
+                    "[s] Send · [r] Receive · [z] Shielded · [v] Vault · [?] All commands · [u] Lock",
                     MUTED,
                     false,
                 );

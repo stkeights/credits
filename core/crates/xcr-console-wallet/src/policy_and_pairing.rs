@@ -146,16 +146,22 @@ pub fn set_reward_split_policy(
 
 /// Output of approving a mutually-authenticated V2 `ML-KEM-768` device pairing request (`C-29a`).
 ///
-/// Display BOTH `confirmation_words` (6-word mutual SAS) AND `sender_address` on the approving
-/// device so the receiving device can verify them before importing `bundle_uri`.
+/// Display BOTH `confirmation_words` (6-word mutual SAS) AND `sender_address` (the active signing
+/// key's address verified by `pair-receive --sender <...>`) on the approving device so the
+/// receiving device can verify them before importing `bundle_uri` (`S1-09`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovedDevicePairing {
     /// Post-quantum encrypted & sender-signed `xcrpaired2:...` bundle URI.
     pub bundle_uri: String,
     /// 6-word mutual SAS derived over `(receiver_pk || sender_pk || payload_digest)` (`C-29a`).
     pub confirmation_words: String,
-    /// Canonical `address:...` of the approving wallet's active signing account.
+    /// Canonical `address:...` of the approving wallet's active signing key
+    /// (`sender_pubkey.to_address()`), matching `pair-receive --sender` pinning even after
+    /// in-place key rotation (`S1-09`).
     pub sender_address: String,
+    /// Canonical `address:...` of the approving wallet's on-chain account (equals
+    /// `sender_address` unless rotated in-place to a different signing keypair; `S1-09`).
+    pub account_address: String,
     /// `true` when issued as a revocable scoped `LimitedKeyGrant` (recommended default), `false`
     /// only when `--full-seed` was explicitly requested.
     pub scoped_grant: bool,
@@ -171,7 +177,13 @@ fn approve_device_pairing_inner(
     let svc = WalletSessionService::for_layout(layout);
     let session = svc.unlock(pin)?;
     let role = session.role();
-    let sender_addr = session.account_address();
+    let active = session.active_account();
+    // `[S1-09]`: Pin against the active signing key's address (`sender_pubkey.to_address()`),
+    // which equals `completed.sender_pubkey.to_address()` verified by
+    // `DevicePairingReceiver::complete` even after in-place key rotation where
+    // `active.address` remains the genesis account address.
+    let signing_key_addr = active.public_key().to_address();
+    let account_addr = active.address;
     let wallet = open_active_wallet(layout, pin)?;
     let badge = active_handle_badge_for_role(layout, role);
     let clean_hint = badge.as_deref().map(|b| {
@@ -204,7 +216,8 @@ fn approve_device_pairing_inner(
     Ok(ApprovedDevicePairing {
         bundle_uri: approved.bundle_uri,
         confirmation_words: approved.confirmation_words,
-        sender_address: xcr_crypto::format_payable_address(&sender_addr),
+        sender_address: xcr_crypto::format_payable_address(&signing_key_addr),
+        account_address: xcr_crypto::format_payable_address(&account_addr),
         scoped_grant: !full_seed,
     })
 }
@@ -898,5 +911,257 @@ mod tests {
             xcr_sdk::account_keypair(mainnet_sess.network_seed()).public_key();
         assert_eq!(staged.owner_pubkey, expected_mainnet_genesis_pk);
         assert_eq!(staged.revision, 2);
+    }
+
+    #[test]
+    fn duress_pin_cannot_read_or_overwrite_reward_split_policy() {
+        let tmp = xcr_console_node::TempLayout::new("pol-s1-12-duress");
+        let layout = &tmp.layout;
+        let real_pass = "duress-pol-real-99";
+        let decoy_pass = "duress-pol-decoy-88";
+        let _alice = create_profile_wallet(layout, Some("@alice.xcr"), real_pass, false)
+            .expect("create wallet");
+        let wallet_path = active_wallet_path(layout);
+
+        let mut decoy_raw = xcr_sdk::new_master_seed();
+        let decoy_words = xcr_sdk::encode_mnemonic_24(&decoy_raw);
+        xcr_secrets::zeroize_bytes(&mut decoy_raw);
+        xcr_wallet::duress_pin::set_duress_pin(
+            &wallet_path,
+            real_pass,
+            decoy_pass,
+            Some(&decoy_words),
+        )
+        .expect("install duress decoy slot");
+
+        let real_pin = ZeroizingPassphrase::new(real_pass.to_owned());
+        let decoy_pin = ZeroizingPassphrase::new(decoy_pass.to_owned());
+        let policy_path = layout.node_dir().join("pay_to.policy");
+
+        // 1. Before any policy exists: duress PIN MUST be refused without creating `pay_to.policy`.
+        let err_missing = set_reward_split_policy(layout, &decoy_pin, "@decoy.xcr=100")
+            .expect_err("duress PIN must not create pay_to.policy");
+        assert!(
+            err_missing.contains("cannot be modified from this session"),
+            "unexpected error: {err_missing}"
+        );
+        assert!(
+            !policy_path.exists(),
+            "duress PIN must never create pay_to.policy"
+        );
+
+        // 2. Owner saves a real policy; duress PIN MUST NOT overwrite or alter it.
+        set_reward_split_policy(layout, &real_pin, "@alice.xcr=60,@bob.xcr=40")
+            .expect("real owner saves policy");
+        let owner_policy_bytes =
+            xcr_secrets::read_owner_only_file(&policy_path).expect("read owner pay_to.policy");
+        let err_existing = set_reward_split_policy(layout, &decoy_pin, "@decoy.xcr=100")
+            .expect_err("duress PIN must not overwrite existing pay_to.policy");
+        assert!(
+            err_existing.contains("cannot be modified from this session"),
+            "unexpected error: {err_existing}"
+        );
+        assert_eq!(
+            xcr_secrets::read_owner_only_file(&policy_path).unwrap(),
+            owner_policy_bytes,
+            "pay_to.policy bytes must remain untouched after duress attempt"
+        );
+
+        // 3. Even if `pay_to.policy` is corrupt on disk, duress PIN MUST reject BEFORE reading it
+        // (proving decoy isolation short-circuits before touching `layout.node_dir()/pay_to.policy`).
+        xcr_secrets::write_owner_only_file(&policy_path, b"corrupt-policy-bytes").unwrap();
+        let err_corrupt = set_reward_split_policy(layout, &decoy_pin, "@decoy.xcr=100")
+            .expect_err("duress PIN must reject before reading pay_to.policy");
+        assert!(
+            err_corrupt.contains("cannot be modified from this session"),
+            "duress PIN must not leak/parse pay_to.policy state, got: {err_corrupt}"
+        );
+        assert_eq!(
+            xcr_secrets::read_owner_only_file(&policy_path).unwrap(),
+            b"corrupt-policy-bytes"
+        );
+    }
+
+    #[test]
+    fn rotated_account_device_pairing_pins_signing_key_sender_and_roundtrips() {
+        let src_tmp = xcr_console_node::TempLayout::new("pair-s1-09-rot-src");
+        let dst_scoped_tmp = xcr_console_node::TempLayout::new("pair-s1-09-rot-dst-scoped");
+        let dst_full_tmp = xcr_console_node::TempLayout::new("pair-s1-09-rot-dst-full");
+        let dst_bad_pin_tmp = xcr_console_node::TempLayout::new("pair-s1-09-rot-dst-bad");
+
+        let src_layout = &src_tmp.layout;
+        let pass = "rotated-pair-pass-99";
+        let created = create_profile_wallet(src_layout, Some("@sam.xcr"), pass, false)
+            .expect("create source wallet");
+        let src_pin = ZeroizingPassphrase::new(pass.to_owned());
+        let src_wallet = active_wallet_path(src_layout);
+        let net = src_layout.network_profile();
+
+        // Rotate source account in-place to HybridMlDsa87 (`account_address == genesis_addr`,
+        // active signing key == HybridMlDsa87 whose `to_address()` differs from `genesis_addr`).
+        let mut src_sess = WalletSessionService::new(&src_wallet, net)
+            .unlock(&src_pin)
+            .expect("unlock source");
+        let genesis_addr = xcr_sdk::account_keypair(src_sess.network_seed()).address();
+        src_sess
+            .save_account_binding(&xcr_sdk::RotatedAccountBinding {
+                account_address: genesis_addr,
+                active_scheme: xcr_crypto::SignatureScheme::HybridMlDsa87,
+                generation: 1,
+            })
+            .expect("save HybridMlDsa87 binding");
+        let rotated_active = WalletSessionService::new(&src_wallet, net)
+            .unlock(&src_pin)
+            .unwrap()
+            .active_account();
+        assert_eq!(rotated_active.address, genesis_addr);
+        let expected_signing_addr =
+            xcr_crypto::format_payable_address(&rotated_active.public_key().to_address());
+        assert_ne!(
+            expected_signing_addr, created.address,
+            "in-place rotated signing key address must differ from genesis account address"
+        );
+
+        // 1. Default scoped companion grant pairing on rotated account:
+        let rx_scoped = DevicePairingReceiver::new();
+        let req_scoped = rx_scoped.request_uri();
+        let words_scoped = rx_scoped.verification_words();
+        let approved = approve_device_pairing_for_active_wallet(
+            src_layout,
+            &src_pin,
+            &req_scoped,
+            words_scoped,
+        )
+        .expect("approve rotated scoped pairing");
+        assert!(approved.scoped_grant);
+        assert_eq!(approved.sender_address, expected_signing_addr);
+        assert_eq!(approved.account_address, created.address);
+        assert_ne!(approved.sender_address, approved.account_address);
+
+        let paired_msg = complete_device_pairing_into_profile(
+            &dst_scoped_tmp.layout,
+            rx_scoped,
+            &approved.bundle_uri,
+            &approved.confirmation_words,
+            Some(&approved.sender_address),
+            None,
+            "companion-pin-77",
+            false,
+        )
+        .expect("pair-receive --sender <approved.sender_address> must succeed on rotated account");
+        assert!(
+            paired_msg.contains(&expected_signing_addr),
+            "msg={paired_msg}"
+        );
+
+        // Verify persisted LimitedKeyGrant sidecar targets the rotated account (`genesis_addr`)
+        // and was signed by the rotated HybridMlDsa87 keypair (`S1-09`):
+        struct SingleRotatedKey {
+            addr: xcr_primitives::Address,
+            pk: xcr_crypto::PublicKey,
+        }
+        impl xcr_contracts::key_rotation::AccountKeys for SingleRotatedKey {
+            fn key_record(
+                &self,
+                account: &xcr_primitives::Address,
+            ) -> Option<xcr_contracts::key_rotation::KeyRecord> {
+                (*account == self.addr).then_some(xcr_contracts::key_rotation::KeyRecord {
+                    generation: 1,
+                    active_pubkey: self.pk,
+                    escape_root: None,
+                    escape_signed_only: false,
+                })
+            }
+        }
+        let dst_wallet = active_wallet_path(&dst_scoped_tmp.layout);
+        let grant_path = SidecarKind::PairedGrant.path_for(&dst_wallet, net);
+        let grant_uri =
+            String::from_utf8(xcr_secrets::read_owner_only_file(&grant_path).unwrap()).unwrap();
+        let chain = net.chain_domain();
+        assert!(
+            xcr_sdk::LimitedKeyGrant::from_uri(&chain, grant_uri.trim()).is_none(),
+            "stateless NotRotated verification must reject grant signed by rotated key"
+        );
+        let grant_hex = grant_uri
+            .trim()
+            .strip_prefix(xcr_sdk::LimitedKeyGrant::PREFIX)
+            .expect("grant prefix");
+        let grant_raw = xcr_sdk::hex_decode(grant_hex).expect("grant hex");
+        let rotated_keys = SingleRotatedKey {
+            addr: genesis_addr,
+            pk: rotated_active.public_key(),
+        };
+        let grant = xcr_sdk::LimitedKeyGrant::from_bytes_in(&rotated_keys, &chain, &grant_raw)
+            .expect("decode persisted rotated LimitedKeyGrant");
+        assert_eq!(grant.owner, genesis_addr);
+        assert_eq!(grant.owner_pubkey, rotated_active.public_key());
+
+        // 2. Pinning the old account address instead of `approved.sender_address` MUST fail with
+        // UnexpectedSender (proving why `sender_address` must be `sender_pubkey.to_address()`):
+        let rx_bad = DevicePairingReceiver::new();
+        let req_bad = rx_bad.request_uri();
+        let words_bad = rx_bad.verification_words();
+        let approved_bad =
+            approve_device_pairing_for_active_wallet(src_layout, &src_pin, &req_bad, words_bad)
+                .unwrap();
+        assert!(
+            complete_device_pairing_into_profile(
+                &dst_bad_pin_tmp.layout,
+                rx_bad,
+                &approved_bad.bundle_uri,
+                &approved_bad.confirmation_words,
+                Some(&approved_bad.account_address),
+                None,
+                "bad-pin-88",
+                false,
+            )
+            .is_err(),
+            "pinning genesis account address on a rotated signing key must fail UnexpectedSender"
+        );
+
+        // 3. Explicit `--full-seed` pairing also pins cleanly on an SLH-DSA-256s rotated account:
+        let mut slh_sess = WalletSessionService::new(&src_wallet, net)
+            .unlock(&src_pin)
+            .unwrap();
+        slh_sess
+            .save_account_binding(&xcr_sdk::RotatedAccountBinding {
+                account_address: genesis_addr,
+                active_scheme: xcr_crypto::SignatureScheme::SlhDsa256s,
+                generation: 2,
+            })
+            .expect("save SLH-DSA-256s binding");
+        let slh_active = WalletSessionService::new(&src_wallet, net)
+            .unlock(&src_pin)
+            .unwrap()
+            .active_account();
+        let expected_slh_signing_addr =
+            xcr_crypto::format_payable_address(&slh_active.public_key().to_address());
+        assert_ne!(expected_slh_signing_addr, created.address);
+
+        let rx_full = DevicePairingReceiver::new();
+        let req_full = rx_full.request_uri();
+        let words_full = rx_full.verification_words();
+        let approved_full = approve_device_pairing_full_seed_for_active_wallet(
+            src_layout, &src_pin, &req_full, words_full,
+        )
+        .expect("approve rotated SLH-DSA-256s full-seed pairing");
+        assert!(!approved_full.scoped_grant);
+        assert_eq!(approved_full.sender_address, expected_slh_signing_addr);
+        assert_eq!(approved_full.account_address, created.address);
+        let full_msg = complete_device_pairing_into_profile(
+            &dst_full_tmp.layout,
+            rx_full,
+            &approved_full.bundle_uri,
+            &approved_full.confirmation_words,
+            Some(&approved_full.sender_address),
+            None,
+            "full-pin-99",
+            false,
+        )
+        .expect("full-seed pair-receive --sender must succeed on SLH-DSA-256s rotated account");
+        assert!(
+            full_msg.contains(&expected_slh_signing_addr),
+            "msg={full_msg}"
+        );
     }
 }
