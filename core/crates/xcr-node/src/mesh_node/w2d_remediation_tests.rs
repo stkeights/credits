@@ -2445,9 +2445,12 @@ fn rb2_e1_cold_evicted_miners_and_dormant_accounts_match_full_ram_node_on_seal()
         NodeRunOptions::default(),
     )
     .expect("build hot node");
-    fs::create_dir_all(&dir_cold).expect("mkdir cold");
+    xcr_secrets::owner_only::create_owner_only_dir(&dir_cold).expect("mkdir cold");
     for fname in ["node_identity.bin", "node.wallet"] {
-        fs::copy(dir_hot.join(fname), dir_cold.join(fname)).expect("copy identity/wallet");
+        let raw = xcr_secrets::owner_only::read_owner_only_file(&dir_hot.join(fname))
+            .expect("read hot identity/wallet");
+        xcr_secrets::owner_only::write_owner_only_file(&dir_cold.join(fname), &raw)
+            .expect("write cold identity/wallet");
     }
     let mut node_cold = build_mesh_node_state_with_options(
         w2d_devnet_cfg(dir_cold.clone(), Some(rules)),
@@ -2981,9 +2984,12 @@ fn rb3_m1_cold_evicted_carried_over_committee_member_matches_full_ram_archival()
         NodeRunOptions::default(),
     )
     .expect("build hot node");
-    fs::create_dir_all(&dir_cold).expect("mkdir cold");
+    xcr_secrets::owner_only::create_owner_only_dir(&dir_cold).expect("mkdir cold");
     for fname in ["node_identity.bin", "node.wallet"] {
-        fs::copy(dir_hot.join(fname), dir_cold.join(fname)).expect("copy identity/wallet");
+        let raw = xcr_secrets::owner_only::read_owner_only_file(&dir_hot.join(fname))
+            .expect("read hot identity/wallet");
+        xcr_secrets::owner_only::write_owner_only_file(&dir_cold.join(fname), &raw)
+            .expect("write cold identity/wallet");
     }
     let mut node_cold = build_mesh_node_state_with_options(
         w2d_devnet_cfg(dir_cold.clone(), Some(rules)),

@@ -700,7 +700,7 @@ mod tests {
             std::thread::current().id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        xcr_sdk::owner_only::create_owner_only_dir(&dir).unwrap();
 
         let wallet_file = WalletFile::new(dir.join("treasury.wallet"));
         let watch_file = dir.join("treasury.watch");
@@ -838,7 +838,7 @@ mod tests {
             std::thread::current().id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        xcr_sdk::owner_only::create_owner_only_dir(&dir).unwrap();
         let watch_file = dir.join("rotated.watch");
 
         let seed = [0x61u8; 32];
