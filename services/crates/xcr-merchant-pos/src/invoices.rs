@@ -21,7 +21,7 @@ const KEEP_UNDATED_SECS: u64 = 30 * 86_400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Invoice {
-    expected_bits: u64,
+    expected_bits: u128,
     expires_unix: Option<u64>,
     created_unix: u64,
 }
@@ -79,7 +79,7 @@ impl Invoices {
                 else {
                     continue;
                 };
-                let Ok(expected_bits) = bits_s.parse::<u64>() else {
+                let Ok(expected_bits) = bits_s.parse::<u128>() else {
                     continue;
                 };
                 if expected_bits == 0 || !is_valid_invoice_token(token) {
@@ -141,7 +141,7 @@ impl Invoices {
     pub fn register(
         &mut self,
         invoice: &str,
-        expected_bits: u64,
+        expected_bits: u128,
         expires_unix: Option<u64>,
         now_unix: u64,
     ) -> Result<(), &'static str> {
@@ -178,13 +178,13 @@ impl Invoices {
     }
 
     /// The price of `invoice`, if it is open.
-    pub fn expected(&self, invoice: &str) -> Option<u64> {
+    pub fn expected(&self, invoice: &str) -> Option<u128> {
         self.map.get(invoice).map(|i| i.expected_bits)
     }
 
     /// The open invoice a payment's memo names, with its price. Wallets write the reference
     /// alone, as `<reference>: <memo>`, or this gateway as `<reference> (fee covered)`.
-    pub fn named_by(&self, memo: &str) -> Option<(&str, u64)> {
+    pub fn named_by(&self, memo: &str) -> Option<(&str, u128)> {
         let token = memo_invoice_token(memo)?;
         self.map
             .get_key_value(token)
@@ -259,7 +259,7 @@ mod tests {
     fn open_invoices_persist_durably_across_restarts() {
         let dir = std::env::temp_dir().join(format!("xcr-invoices-persist-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
         let path = dir.join("shop.invoices");
 
         let mut book = Invoices::open(path.clone(), 1_000);

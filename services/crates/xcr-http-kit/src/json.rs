@@ -362,6 +362,32 @@ pub fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
     })
 }
 
+/// Extracts an unsigned 128-bit integer (either bare JSON number or decimal string) for `key`.
+pub fn extract_json_u128(json: &str, key: &str) -> Option<u128> {
+    let bytes = json.as_bytes();
+    scan_json_key(json, key, |val_pos, _| {
+        if bytes.get(val_pos) == Some(&b'"') {
+            let (s, after) = parse_json_string(json, val_pos)?;
+            if !is_json_delim(bytes, after)
+                || s.is_empty()
+                || !s.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            return s.parse::<u128>().ok();
+        }
+        let mut end = val_pos;
+        while end < bytes.len() && !is_json_delim(bytes, end) {
+            end += 1;
+        }
+        let token = &json[val_pos..end];
+        if token.starts_with('-') || !is_valid_json_integer_token(token) {
+            return None;
+        }
+        token.parse::<u128>().ok()
+    })
+}
+
 /// Extracts a top-level JSON-RPC `"id"` field as a strictly valid raw JSON scalar (`"str"`,
 /// RFC 8259 integer, or `null`). Malformed `"id"` values collapse to `Some("null")`.
 pub fn extract_json_id(json: &str) -> Option<String> {

@@ -33,7 +33,7 @@ pub struct ReceiptSummary {
 pub struct CheckoutIndex {
     /// Bits paid in (received, and the claim fees the network took on the way), indexed by the
     /// exact canonical invoice token extracted from each payment's memo.
-    paid_by_invoice: BTreeMap<String, u64>,
+    paid_by_invoice: BTreeMap<String, u128>,
     /// The newest receipt for each invoice.
     receipts: BTreeMap<String, ReceiptSummary>,
 }
@@ -45,15 +45,22 @@ impl CheckoutIndex {
         for e in EncryptedActivityLog::load(history, seed).entries() {
             index.record_payment(&e.kind, &e.memo, e.amount.bits());
         }
-        for row in ReceiptBook::load(receipts, seed).rows() {
-            index.record_receipt(&row);
+        match ReceiptBook::load(receipts, seed) {
+            Ok(book) => {
+                for row in book.rows() {
+                    index.record_receipt(&row);
+                }
+            }
+            Err(e) => {
+                eprintln!("warning: could not load merchant receipt book for checkout index: {e}");
+            }
         }
         index
     }
 
     /// Notes a history entry: only money paid in (`received` and the claim fee on it) counts,
     /// credited strictly to the exact invoice token (`memo_invoice_token`).
-    pub fn record_payment(&mut self, kind: &str, memo: &str, bits: u64) {
+    pub fn record_payment(&mut self, kind: &str, memo: &str, bits: u128) {
         if (kind == "received" || kind == CLAIM_FEE_KIND)
             && let Some(token) = memo_invoice_token(memo)
         {
@@ -64,7 +71,7 @@ impl CheckoutIndex {
 
     /// What payers have paid towards `reference`, in bits: exact invoice-token match with no
     /// prefix collision.
-    pub fn paid_towards(&self, reference: &str) -> u64 {
+    pub fn paid_towards(&self, reference: &str) -> u128 {
         if !is_valid_invoice_token(reference) {
             return 0;
         }
@@ -98,8 +105,15 @@ impl CheckoutIndex {
     /// Takes the receipts from the book again (after a refund changed one).
     pub fn reload_receipts(&mut self, receipts: &Path, seed: &[u8; 32]) {
         self.receipts.clear();
-        for row in ReceiptBook::load(receipts, seed).rows() {
-            self.record_receipt(&row);
+        match ReceiptBook::load(receipts, seed) {
+            Ok(book) => {
+                for row in book.rows() {
+                    self.record_receipt(&row);
+                }
+            }
+            Err(e) => {
+                eprintln!("warning: could not reload merchant receipt book: {e}");
+            }
         }
     }
 }
@@ -117,10 +131,10 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
         let history = dir.join("w.history");
         let seed = [9u8; 32];
-        let entries: [(&str, u64, &str); 10] = [
+        let entries: [(&str, u128, &str); 10] = [
             ("received", 9_990, "ORDER-1"),
             (CLAIM_FEE_KIND, 10, "ORDER-1"),
             ("received", 5, "ORDER-1: Coffee"),

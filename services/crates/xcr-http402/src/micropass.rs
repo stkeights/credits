@@ -13,11 +13,17 @@
 use std::path::Path;
 use std::{fs, io};
 
-use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
-use xcr_crypto::{domain_hash, os_random_fill, zeroize_bytes};
+use xcr_contracts::sealed_blobs::{
+    MicropassBookData, micropass_paid_challenge_key, open_micropass_book, seal_micropass_book,
+};
+pub use xcr_contracts::sealed_blobs::{
+    MicropassSiteRule as SiteRule, micropass_site_envelope_name as envelope_name,
+    normalize_micropass_origin as normalize_origin,
+};
+use xcr_crypto::os_random_fill;
 use xcr_primitives::Amount;
+use xcr_sdk::WalletNotebook;
 use xcr_sdk::http_client::json_string_field;
-use xcr_sdk::{WalletNotebook, hex_decode_array, hex_encode};
 
 /// The script a website embeds: defines the `<xcr-micropass>` element.
 pub const EMBED_MICROPASS_JS: &str = include_str!("../web/xcr-micropass.js");
@@ -33,30 +39,6 @@ pub const MAX_USED_CHALLENGES: usize = 4_096;
 pub const MAX_CHALLENGE_TTL_SECS: u64 = 3_600;
 /// Most requests waiting for the visitor to confirm.
 pub const MAX_PENDING_CONFIRMS: usize = 8;
-
-const BOOK_MAGIC: [u8; 8] = *b"XCRMPAS1";
-
-/// A website's origin as a wallet records it: `https://news.example` or
-/// `http://localhost:3000`, lower case, with no path.
-pub fn normalize_origin(origin: &str) -> Option<String> {
-    let o = origin.trim().to_ascii_lowercase();
-    let host = o
-        .strip_prefix("https://")
-        .or_else(|| o.strip_prefix("http://"))?;
-    (!host.is_empty()
-        && o.len() <= 255
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b)))
-    .then_some(o)
-}
-
-/// The notebook envelope that holds a site's monthly budget: `web:` and 26 hex digits of a hash
-/// of the origin.
-pub fn envelope_name(origin: &str) -> String {
-    let h = domain_hash("XCR.GW.MICROPASS.SITE.V1", &[origin.as_bytes()]);
-    format!("web:{}", &h.to_hex()[..26])
-}
 
 /// What a site may charge without the visitor being asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,13 +75,6 @@ pub fn decide(allowance: Option<SiteAllowance>, amount: Amount) -> Decision {
     }
 }
 
-/// A site the visitor gave a budget, as the gateway's own file records it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SiteRule {
-    pub origin: String,
-    pub ceiling: Amount,
-}
-
 /// The gateway's micropass file: the sites with a budget, and the challenges already paid.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MicropassBook {
@@ -109,17 +84,7 @@ pub struct MicropassBook {
 }
 
 fn challenge_key(recipient: &str, challenge_id: &str) -> [u8; 16] {
-    let h = domain_hash(
-        "XCR.GW.MICROPASS.PAID.V1",
-        &[
-            &(recipient.len() as u64).to_le_bytes(),
-            recipient.as_bytes(),
-            challenge_id.as_bytes(),
-        ],
-    );
-    let mut key = [0u8; 16];
-    key.copy_from_slice(&h.0[..16]);
-    key
+    micropass_paid_challenge_key(recipient, challenge_id)
 }
 
 impl MicropassBook {
@@ -174,75 +139,26 @@ impl MicropassBook {
         Ok(())
     }
 
-    fn encode(&self) -> String {
-        let mut out = String::new();
-        for s in &self.sites {
-            out.push_str(&format!("s\t{}\t{}\n", s.origin, s.ceiling.bits()));
-        }
-        for (key, exp) in &self.used {
-            out.push_str(&format!("u\t{}\t{exp}\n", hex_encode(key)));
-        }
-        out
-    }
-
-    fn decode(text: &str) -> Self {
-        let mut book = Self::default();
-        for line in text.lines() {
-            let f: Vec<&str> = line.split('\t').collect();
-            match f.as_slice() {
-                ["s", origin, ceiling] => {
-                    if let (Some(origin), Ok(bits)) =
-                        (normalize_origin(origin), ceiling.parse::<u64>())
-                    {
-                        book.sites.push(SiteRule {
-                            origin,
-                            ceiling: Amount::from_bits(bits),
-                        });
-                    }
-                }
-                ["u", key, exp] => {
-                    if let (Some(key), Ok(exp)) = (hex_decode_array::<16>(key), exp.parse::<u64>())
-                    {
-                        book.used.push((key, exp));
-                    }
-                }
-                _ => {}
-            }
-        }
-        book
-    }
-
-    /// Seals the book with a key from the wallet's `seed` (ChaCha20-Poly1305, a fresh nonce).
+    /// Seals the book with a key from the wallet's `seed` (ChaCha20-Poly1305, a fresh nonce),
+    /// delegating the `XCRMPAS1` wire format to [`xcr_contracts::sealed_blobs::seal_micropass_book`].
     pub fn seal(&self, seed: &[u8; 32]) -> Vec<u8> {
-        let mut key = domain_hash("XCR.GW.MICROPASS.KEY.V1", &[seed]).0;
         let mut nonce = [0u8; 12];
         os_random_fill(&mut nonce);
-        let mut data = self.encode().into_bytes();
-        let tag = seal_in_place(&key, &nonce, &BOOK_MAGIC, &mut data);
-        zeroize_bytes(&mut key);
-        let mut out = Vec::with_capacity(8 + 12 + data.len() + 16);
-        out.extend_from_slice(&BOOK_MAGIC);
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&data);
-        out.extend_from_slice(&tag);
-        out
+        let data = MicropassBookData {
+            sites: self.sites.clone(),
+            used: self.used.clone(),
+        };
+        seal_micropass_book(seed, &nonce, &data)
     }
 
-    /// Opens a sealed book. `None` if it isn't one, was changed, or is another wallet's.
+    /// Opens a sealed `XCRMPAS1` book, delegating to [`xcr_contracts::sealed_blobs::open_micropass_book`].
+    /// Returns `None` if it isn't one, was changed, or is another wallet's.
     pub fn open(raw: &[u8], seed: &[u8; 32]) -> Option<Self> {
-        if raw.len() < 8 + 12 + 16 || raw[..8] != BOOK_MAGIC {
-            return None;
-        }
-        let mut key = domain_hash("XCR.GW.MICROPASS.KEY.V1", &[seed]).0;
-        let nonce: [u8; 12] = raw[8..20].try_into().ok()?;
-        let tag: [u8; 16] = raw[raw.len() - 16..].try_into().ok()?;
-        let mut data = raw[20..raw.len() - 16].to_vec();
-        let ok = open_in_place(&key, &nonce, &BOOK_MAGIC, &mut data, &tag);
-        zeroize_bytes(&mut key);
-        if !ok {
-            return None;
-        }
-        Some(Self::decode(&String::from_utf8(data).ok()?))
+        let data = open_micropass_book(seed, raw)?;
+        Some(Self {
+            sites: data.sites,
+            used: data.used,
+        })
     }
 
     /// Reads the book at `path`. A missing file is an empty book; one that can't be opened is
@@ -324,7 +240,7 @@ impl MicropassRequest {
         {
             return Err(BAD);
         }
-        let amount_bits: u64 = field("amount_bits")?.parse().map_err(|_| BAD)?;
+        let amount_bits: u128 = field("amount_bits")?.parse().map_err(|_| BAD)?;
         if amount_bits == 0 {
             return Err(BAD);
         }
@@ -345,7 +261,7 @@ impl MicropassRequest {
 mod tests {
     use super::*;
 
-    fn bits(n: u64) -> Amount {
+    fn bits(n: u128) -> Amount {
         Amount::from_bits(n)
     }
 
@@ -378,12 +294,12 @@ mod tests {
         };
         assert!(matches!(decide(Some(spent), bits(1)), Decision::Confirm(_)));
         let huge = SiteAllowance {
-            ceiling: bits(u64::MAX),
-            monthly_limit: bits(u64::MAX),
+            ceiling: bits(u128::MAX),
+            monthly_limit: bits(u128::MAX),
             spent_this_month: bits(2),
         };
         assert!(matches!(
-            decide(Some(huge), bits(u64::MAX)),
+            decide(Some(huge), bits(u128::MAX)),
             Decision::Confirm(_)
         ));
     }

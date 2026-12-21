@@ -5,11 +5,11 @@
 //! and metered stream income recording.
 
 use std::collections::HashSet;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use std::{fs, io};
 
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::{
@@ -25,7 +25,7 @@ use xcr_merchant_pos::{
     CLAIM_FEE_KIND, CheckoutIndex, CheckoutIntent, Invoices, PaymentEvent, ReceiptDesk,
     checkout_answer, reference_of,
 };
-use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV2, rpc_call};
+use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, StealthOutputRecordV3, rpc_call};
 use xcr_primitives::{Address, Amount, DEFAULT_ACCOUNT_DAILY_LIMIT, EpochId, Hash32};
 use xcr_sdk::{
     EncryptedActivityLog, KeystoreError, PLAIN_WALLET_MAGIC, UnlockedSeed, ZeroizingSeed,
@@ -101,13 +101,13 @@ pub fn request_host(raw_http: &str) -> Option<String> {
 /// `default_chips` only when neither parameter is present. Returns `None` on malformed input or
 /// arithmetic overflow so callers fail closed with `400 Bad Request` instead of silently charging
 /// `Amount::ZERO`.
-pub fn parse_amount_or_chips(query: &str, default_chips: u64) -> Option<Amount> {
+pub fn parse_amount_or_chips(query: &str, default_chips: u128) -> Option<Amount> {
     if let Some(amt_str) = query_param(query, "amount") {
         let dec = percent_decode(amt_str);
         return parse_decimal_xcr(&dec);
     }
     if let Some(chips_str) = query_param(query, "chips") {
-        let chips = chips_str.parse::<u64>().ok()?;
+        let chips = chips_str.parse::<u128>().ok()?;
         return Amount::from_chips(chips);
     }
     Amount::from_chips(default_chips)
@@ -117,11 +117,57 @@ fn open_wallet_on_disk(
     path: &Path,
     raw: &[u8],
     password: Option<&str>,
+    network: NetworkProfile,
 ) -> io::Result<ZeroizingSeed> {
-    match password {
-        Some(pw) if is_encrypted_wallet_bytes(raw) => unlock_and_pair(path, pw).map(|o| o.seed),
-        _ => open_wallet_file(path).map(|o| o.seed),
+    let opened = match password {
+        // ID-03: Never silently drop a caller-supplied passphrase on a plaintext `XCRSEED1` file.
+        // Reject plaintext immediately and pass `Some(pw)` through to `unlock_and_pair` so disk
+        // TOCTOU swaps to plaintext are also rejected with `PermissionDenied`.
+        Some(pw) => {
+            if raw.starts_with(&PLAIN_WALLET_MAGIC) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "a passphrase was supplied, but the wallet file is unencrypted plaintext (XCRSEED1)",
+                ));
+            }
+            unlock_and_pair(path, pw)?
+        }
+        None => open_wallet_file(path)?,
+    };
+    if !opened.role.is_decoy() {
+        let mut net_seed = xcr_sdk::network_seed(opened.seed.as_bytes(), network);
+        xcr_wallet::register_active_account_wallet_for_network(
+            &net_seed,
+            path.to_path_buf(),
+            network,
+        );
+        zeroize_bytes(&mut net_seed);
     }
+    Ok(opened.seed)
+}
+
+/// Resolves the active `(account_address, active_keypair)` for `wallet_path` on `network`,
+/// honoring any persisted `<wallet>.accountbinding` sidecar after post-quantum key rotation
+/// (`C-30`) so rotated merchant/gateway accounts display and sign for their active address.
+fn active_account_for_wallet_network(
+    wallet_path: &Path,
+    network: NetworkProfile,
+    net_seed: &[u8; 32],
+) -> (Address, xcr_crypto::Keypair) {
+    if xcr_wallet::cli_network() == network {
+        let (addr, kp, _) =
+            xcr_wallet::key_change::active_account_for_wallet(Some(wallet_path), net_seed);
+        return (addr, kp);
+    }
+    let binding_path = xcr_wallet::sidecar_path_for_network(wallet_path, network, "accountbinding");
+    if let Ok(raw) = xcr_sdk::owner_only::read_owner_only_file(&binding_path)
+        && let Some(rec) = xcr_crypto::custody_codecs::sidecars::decode_account_binding(&raw)
+        && let Some(kp) = xcr_sdk::account_keypair_for_scheme(net_seed, rec.active_scheme)
+    {
+        return (rec.account_address, kp);
+    }
+    let (addr, kp, _) = xcr_wallet::key_change::resolve_active_account_for_seed(net_seed);
+    (addr, kp)
 }
 
 fn write_plain_seed_file(path: &Path, seed: &[u8; 32]) -> io::Result<()> {
@@ -211,7 +257,7 @@ impl HeadlessGateway {
             let raw = read_wallet_file(wallet_path)?;
             let encrypted_on_disk = is_encrypted_wallet_bytes(&raw);
             let password = initial_password.filter(|p| !p.is_empty());
-            match open_wallet_on_disk(wallet_path, &raw, password) {
+            match open_wallet_on_disk(wallet_path, &raw, password, network) {
                 Ok(seed) => Self::from_unlocked(
                     wallet_path.to_path_buf(),
                     seed,
@@ -261,7 +307,7 @@ impl HeadlessGateway {
             if let Some(parent) = wallet_path.parent()
                 && !parent.as_os_str().is_empty()
             {
-                fs::create_dir_all(parent)?;
+                xcr_sdk::owner_only::ensure_owner_only_dir(parent)?;
             }
             let seed = xcr_sdk::new_master_seed();
             let encrypted_on_disk = if let Some(pw) = initial_password.filter(|p| !p.is_empty()) {
@@ -307,8 +353,8 @@ impl HeadlessGateway {
         }
         let seed = UnlockedSeed::new(seed, network);
         let sb = seed.as_bytes();
-        let account_kp = xcr_sdk::account_keypair(sb);
-        let account_addr = account_kp.address();
+        let (account_addr, _account_kp) =
+            active_account_for_wallet_network(&wallet_path, network, sb);
 
         // Only request the 20 XCR test faucet grant on Testnet/Devnet, never on Mainnet (L-4).
         if network != NetworkProfile::Mainnet
@@ -626,7 +672,8 @@ impl HeadlessGateway {
 
     pub fn sweep_gateway_stealth_outputs(&mut self, force: bool) -> String {
         let Some(ref seed_guard) = self.unlocked_seed else {
-            return r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000 XCR","memos":[]}"#.to_owned();
+            return r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000000000 XCR","memos":[]}"#
+                .to_owned();
         };
         let wait = if self.last_sweep_failed {
             STEALTH_SWEEP_RETRY
@@ -634,35 +681,50 @@ impl HeadlessGateway {
             STEALTH_SWEEP_DEBOUNCE
         };
         if !force && self.last_stealth_sweep.is_some_and(|t| t.elapsed() < wait) {
-            return r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000 XCR","memos":[]}"#.to_owned();
+            return r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000000000 XCR","memos":[]}"#
+                .to_owned();
         }
         self.last_stealth_sweep = Some(Instant::now());
 
         let master_seed = *seed_guard.as_bytes();
         let chain = seed_guard.chain_domain();
-        let account_kp = xcr_sdk::account_keypair(&master_seed);
+        let (active_addr, account_kp) =
+            active_account_for_wallet_network(&self.wallet_path, self.network, &master_seed);
         let stealth_kp = xcr_sdk::stealth_keypair(&master_seed);
 
-        let outputs: Vec<StealthOutputRecordV2> = match xcr_p2p::fetch_all_stealth_outputs(
+        let outputs: Vec<StealthOutputRecordV3> = match xcr_p2p::fetch_all_stealth_outputs_v3(
             self.node_addr,
             Duration::from_millis(2_500),
         ) {
             Ok(outputs) => outputs,
-            Err(_) => match rpc_call(
+            Err(_) => match xcr_p2p::fetch_all_stealth_outputs(
                 self.node_addr,
-                &NodeRpcRequest::GetStealthOutputs,
-                LIVE_RPC_TIMEOUT,
+                Duration::from_millis(2_500),
             ) {
-                Ok(NodeRpcResponse::StealthOutputs { outputs }) => outputs
+                Ok(outputs) => outputs
                     .into_iter()
-                    .map(|(a, amt, eph, vt, ct)| (a, amt, eph, vt, Vec::new(), ct))
+                    .map(|(a, amt, eph, vt, memo, ct)| {
+                        (a, amt, eph, vt, memo, ct, [0u8; 16], Vec::new())
+                    })
                     .collect(),
-                _ => {
-                    self.last_sweep_failed = true;
-                    self.last_stealth_sweep = Some(Instant::now());
-                    return r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000 XCR","memos":[]}"#
-                        .to_owned();
-                }
+                Err(_) => match rpc_call(
+                    self.node_addr,
+                    &NodeRpcRequest::GetStealthOutputs,
+                    LIVE_RPC_TIMEOUT,
+                ) {
+                    Ok(NodeRpcResponse::StealthOutputs { outputs }) => outputs
+                        .into_iter()
+                        .map(|(a, amt, eph, vt, ct)| {
+                            (a, amt, eph, vt, Vec::new(), ct, [0u8; 16], Vec::new())
+                        })
+                        .collect(),
+                    _ => {
+                        self.last_sweep_failed = true;
+                        self.last_stealth_sweep = Some(Instant::now());
+                        return r#"{"scanned":0,"claimed":0,"amount":"∀ 0.000000000000 XCR","memos":[]}"#
+                            .to_owned();
+                    }
+                },
             },
         };
         self.last_sweep_failed = false;
@@ -678,12 +740,23 @@ impl HeadlessGateway {
             .into_iter()
             .filter(|o| !self.scanned_non_mine.contains(&o.0))
             .map(
-                |(one_time_address, paid, ephemeral_pub, view_tag, enc_memo, kem_ciphertext)| {
+                |(
+                    one_time_address,
+                    paid,
+                    ephemeral_pub,
+                    view_tag,
+                    enc_memo,
+                    kem_ciphertext,
+                    janus_tag,
+                    out_ciphertext,
+                )| {
                     (
                         StealthOutput {
                             ephemeral_pub,
                             kem_ciphertext,
                             view_tag,
+                            janus_tag,
+                            out_ciphertext,
                             one_time_address,
                         },
                         (paid, enc_memo),
@@ -694,23 +767,25 @@ impl HeadlessGateway {
         let opened = stealth_kp.scan_and_open_many_with_memo_key(&fresh);
         for ((cand, (paid, enc_memo)), opened_keys) in fresh.iter().zip(memos).zip(opened) {
             let one_time_address = cand.one_time_address;
-            if let Some((stealth_tweak, memo_key)) = opened_keys {
+            if let Some((mut stealth_tweak, mut memo_key)) = opened_keys {
                 let dec_memo = open_stealth_memo(&memo_key, &enc_memo);
-                let account_addr = self.account_addr.unwrap_or_else(|| account_kp.address());
-                let sig64 = stealth_kp.sign_claim(&chain, &one_time_address, &account_addr);
+                zeroize_bytes(&mut memo_key);
+                let account_addr = self.account_addr.unwrap_or(active_addr);
+                let claim_bytes = stealth_kp
+                    .sign_claim(&chain, &one_time_address, &account_addr, &stealth_tweak)
+                    .to_bytes();
+                zeroize_bytes(&mut stealth_tweak);
                 if let Ok(NodeRpcResponse::StealthClaimReceipt {
                     accepted: true,
                     claimed_amount,
                     ..
                 }) = rpc_call(
                     self.node_addr,
-                    &NodeRpcRequest::ClaimStealthUtxo {
+                    &NodeRpcRequest::ClaimStealthUtxoV3 {
                         one_time_address,
                         claimant_account: account_addr,
                         claimant_pubkey: account_kp.public_key(),
-                        spend_pub: stealth_kp.meta_address().spend_pub,
-                        stealth_tweak,
-                        claim_signature: sig64,
+                        claim_bytes,
                     },
                     LIVE_RPC_TIMEOUT,
                 ) {
@@ -743,7 +818,7 @@ impl HeadlessGateway {
                         memos_json.push(format!("\"{}\"", json_escape(&m)));
                     }
                 }
-            } else {
+            } else if cand.janus_tag != [0u8; 16] {
                 self.scanned_non_mine.insert(one_time_address);
             }
         }
@@ -1107,7 +1182,7 @@ impl HeadlessGateway {
                     );
                 }
             };
-            match open_wallet_on_disk(&self.wallet_path, &raw, Some(password)) {
+            match open_wallet_on_disk(&self.wallet_path, &raw, Some(password), self.network) {
                 Ok(seed) => {
                     match Self::from_unlocked(
                         self.wallet_path.clone(),
@@ -1168,6 +1243,7 @@ impl HeadlessGateway {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::net::Ipv4Addr;
 
     fn scratch_dir(tag: &str) -> PathBuf {
@@ -1176,7 +1252,7 @@ mod tests {
             std::process::id(),
             &Hash32(xcr_crypto::os_random_32()).to_hex()[..8]
         ));
-        fs::create_dir_all(&dir).unwrap();
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
         dir
     }
 
@@ -1244,7 +1320,7 @@ mod tests {
         assert!(gw.encrypted_on_disk);
 
         let decoy_seed =
-            xcr_wallet::duress_pin::set_duress_pin(&path, "real-pass-1", "9999", None).unwrap();
+            xcr_wallet::duress_pin::set_duress_pin(&path, "real-pass-1", "99998888", None).unwrap();
         let before = fs::read(&path).unwrap();
 
         let (st, body) = gw.handle_unlock_or_encrypt(peer, "attacker-pass", None);
@@ -1255,7 +1331,7 @@ mod tests {
         assert_eq!(st, "403 Forbidden", "{body}");
         assert_eq!(fs::read(&path).unwrap(), before);
 
-        let (st, body) = gw.handle_unlock_or_encrypt(peer, "attacker-pass", Some("9999"));
+        let (st, body) = gw.handle_unlock_or_encrypt(peer, "attacker-pass", Some("99998888"));
         assert_eq!(st, "403 Forbidden", "{body}");
         assert_eq!(fs::read(&path).unwrap(), before);
 
@@ -1268,7 +1344,7 @@ mod tests {
             real_opened.seed.as_bytes(),
             gw.unlocked_seed.as_ref().unwrap().master()
         );
-        let decoy_opened = open_any_wallet(&rotated, Some("9999")).unwrap();
+        let decoy_opened = open_any_wallet(&rotated, Some("99998888")).unwrap();
         assert_eq!(decoy_opened.seed.as_bytes(), &decoy_seed);
 
         let _ = fs::remove_dir_all(&dir);
@@ -1285,11 +1361,121 @@ mod tests {
             Some(Amount::from_chips(25).unwrap())
         );
         assert_eq!(
-            parse_amount_or_chips("chips=18446744073709551615", 10),
+            parse_amount_or_chips("chips=340282366920938463463374607431768211455", 10),
             None
         );
-        assert_eq!(parse_amount_or_chips("chips=99999999999999999", 10), None);
+        assert_eq!(
+            parse_amount_or_chips("chips=999999999999999999999999999999", 10),
+            None
+        );
         assert_eq!(parse_amount_or_chips("chips=notanumber", 10), None);
         assert_eq!(parse_amount_or_chips("amount=notanumber", 10), None);
+    }
+
+    #[test]
+    fn open_wallet_on_disk_rejects_plaintext_xcrseed1_when_passphrase_supplied() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_gw_id03_plain_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
+        let path = dir.join("wallet.seed");
+        let seed = [0x42u8; 32];
+        write_plain_seed_file(&path, &seed).unwrap();
+        let raw = read_wallet_file(&path).unwrap();
+
+        // Plaintext opens when NO passphrase is supplied.
+        let opened = open_wallet_on_disk(&path, &raw, None, NetworkProfile::LocalDevnet).unwrap();
+        assert_eq!(opened.as_bytes(), &seed);
+
+        // Plaintext MUST fail closed when a passphrase IS supplied (ID-03 downgrade protection).
+        let err = match open_wallet_on_disk(
+            &path,
+            &raw,
+            Some("expected-passphrase"),
+            NetworkProfile::LocalDevnet,
+        ) {
+            Ok(_) => panic!("plaintext XCRSEED1 must be rejected when a passphrase is provided"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Even if the caller's cached `raw` looked encrypted (TOCTOU swap to plaintext on disk),
+        // `unlock_and_pair` re-reads disk and still rejects plaintext `XCRSEED1`.
+        let fake_enc_header = b"XCRENC06";
+        let err_toctou = match open_wallet_on_disk(
+            &path,
+            fake_enc_header,
+            Some("expected-passphrase"),
+            NetworkProfile::LocalDevnet,
+        ) {
+            Ok(_) => panic!("TOCTOU swap to plaintext XCRSEED1 must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(err_toctou.kind(), io::ErrorKind::PermissionDenied);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotated_account_binding_is_honored_by_headless_gateway() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_gw_c30_rotated_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
+        let path = dir.join("merchant.wallet");
+        let node: SocketAddr = "127.0.0.1:1".parse().unwrap();
+
+        let gw0 = HeadlessGateway::open(
+            &path,
+            None,
+            node,
+            "devnet".into(),
+            NetworkProfile::LocalDevnet,
+        )
+        .unwrap();
+        let genesis_addr = gw0.account_addr.expect("genesis account address");
+        drop(gw0);
+
+        let preserved_account = Address::from_bytes([0x6au8; 32]);
+        assert_ne!(preserved_account, genesis_addr);
+        let binding = xcr_crypto::custody_codecs::sidecars::AccountBindingRecord {
+            account_address: preserved_account,
+            active_scheme: xcr_crypto::SignatureScheme::HybridMlDsa87,
+            generation: 1,
+        };
+        let encoded = xcr_crypto::custody_codecs::sidecars::encode_account_binding(&binding)
+            .expect("encode rotated account binding");
+        let binding_path = xcr_wallet::sidecar_path_for_network(
+            &path,
+            NetworkProfile::LocalDevnet,
+            "accountbinding",
+        );
+        xcr_sdk::owner_only::write_owner_only_file(&binding_path, &encoded).unwrap();
+
+        let gw1 = HeadlessGateway::open(
+            &path,
+            None,
+            node,
+            "devnet".into(),
+            NetworkProfile::LocalDevnet,
+        )
+        .unwrap();
+        assert_eq!(gw1.account_addr, Some(preserved_account));
+        let seed_bytes = gw1.unlocked_seed.as_ref().unwrap().as_bytes();
+        let (active_addr, active_kp) =
+            active_account_for_wallet_network(&path, NetworkProfile::LocalDevnet, seed_bytes);
+        assert_eq!(active_addr, preserved_account);
+        assert_eq!(
+            active_kp.public_key().scheme,
+            xcr_crypto::SignatureScheme::HybridMlDsa87
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

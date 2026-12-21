@@ -17,11 +17,10 @@ pub mod stream_persistence;
 pub mod stream_server;
 pub mod unit_framer;
 
-#[allow(deprecated)]
 pub use agent_allowance::{
     AGENT_CHANNEL_EXTRA_SECS, APPROVAL_TTL_SECS, AgentStreamChannel, ApprovalState,
     MAX_AGENT_STREAM_CHANNELS, MAX_PENDING_APPROVALS, PendingApproval, ScopedAgentAccount,
-    ScopedAgentPocket, ScopedAgentPolicy, agent_overview_json, policy_from_query,
+    ScopedAgentPolicy, agent_overview_json, policy_from_query,
 };
 pub use channel_accounting::{
     ChannelState, SETTLE_MARGIN_SECS, STREAM_CHALLENGE_TTL_SECS, STREAM_SCHEME, StreamChallenge,

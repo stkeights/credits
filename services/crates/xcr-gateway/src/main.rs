@@ -145,7 +145,7 @@ fn usage_text() -> &'static str {
 \n\
 Paid HTTP-402 Reverse Proxy Options:\n\
   --proxy-upstream URL   Turnkey HTTP/1.1 upstream API to monetize (e.g. http://127.0.0.1:8000)\n\
-  --price-bits BITS      Default per-request price in bits (default: 100)\n\
+  --price-bits BITS      Default per-request price in bits (default: 100000000 = 0.0001 XCR)\n\
   --proxy-prefix PREFIX  Public mount prefix (default: /proxy, or /v1 for AI inference servers)\n\
   --proxy-route P=BITS   Repeatable per-endpoint pricing override (e.g. /v1/chat=500)\n\
   --402-price R=BITS     Repeatable minimum HTTP-402 resource price (e.g. /api/v1/pro=5000)"
@@ -153,7 +153,7 @@ Paid HTTP-402 Reverse Proxy Options:\n\
 
 fn build_paid_proxy_config(
     upstream_url: Option<&str>,
-    price_bits: Option<u64>,
+    price_bits: Option<u128>,
     prefix: Option<&str>,
     routes: Vec<(String, xcr_primitives::Amount)>,
 ) -> Result<Option<PaidProxyConfig>, String> {
@@ -198,7 +198,7 @@ fn main() {
     let mut explicit_network: Option<xcr_consensus::NetworkProfile> = None;
     let mut stream_resources = Vec::new();
     let mut proxy_upstream: Option<String> = None;
-    let mut proxy_price_bits: Option<u64> = None;
+    let mut proxy_price_bits: Option<u128> = None;
     let mut proxy_prefix: Option<String> = None;
     let mut proxy_routes: Vec<(String, xcr_primitives::Amount)> = Vec::new();
     let mut http402_prices: Vec<(String, xcr_primitives::Amount)> = Vec::new();
@@ -302,7 +302,7 @@ fn main() {
                 i += 2;
             }
             "--price-bits" if i + 1 < args.len() => {
-                let parsed: u64 = args[i + 1].parse().unwrap_or_else(|e| {
+                let parsed: u128 = args[i + 1].parse().unwrap_or_else(|e| {
                     eprintln!("invalid --price-bits '{}': {e}", args[i + 1]);
                     process::exit(2);
                 });
@@ -608,7 +608,11 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(default_cfg.default_price.bits(), 100);
+        assert_eq!(default_cfg.default_price.bits(), DEFAULT_PROXY_PRICE_BITS);
+        assert_eq!(
+            DEFAULT_PROXY_PRICE_BITS,
+            xcr_primitives::MIN_BASE_FEE_BITS * 10
+        );
         assert_eq!(default_cfg.mount_prefix, "/proxy");
         assert_eq!(
             default_cfg.price_for_path("/proxy/v1/chat"),

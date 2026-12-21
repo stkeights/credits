@@ -441,7 +441,7 @@ mod tests {
             std::thread::current().id()
         ));
         let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
+        xcr_sdk::owner_only::ensure_owner_only_dir(&d).unwrap();
         d
     }
 

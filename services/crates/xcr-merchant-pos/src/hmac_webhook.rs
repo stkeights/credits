@@ -15,144 +15,22 @@ use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use xcr_crypto::ct_eq_slice;
 use xcr_http_kit::json_escape;
 use xcr_primitives::{Amount, Hash32};
 
-use crate::hmac::hmac_sha256_parts;
+pub use xcr_contracts::gateway_interop::{
+    DEFAULT_WEBHOOK_TOLERANCE_SECS, MIN_WEBHOOK_SECRET_LEN, RETIRED_DEFAULT_WEBHOOK_SECRET,
+    VerifiedWebhook, WEBHOOK_SIGNATURE_HEADER, WebhookSignatureError, check_webhook_secret,
+    verify_webhook, verify_webhook_signature, webhook_event_id, webhook_signature,
+};
+
 use crate::outbox;
-
-/// The header a webhook's signature travels in.
-pub const WEBHOOK_SIGNATURE_HEADER: &str = "X-XCR-Signature";
-
-/// How far a webhook's timestamp may be from the receiver's clock, by default: 5 minutes.
-pub const DEFAULT_WEBHOOK_TOLERANCE_SECS: u64 = 300;
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
 
 pub(crate) fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-/// The `X-XCR-Signature` value for a webhook `body` sent at `timestamp` (unix seconds):
-/// `t=<timestamp>,v1=<hex HMAC-SHA256(secret, "{timestamp}.{body}")>`.
-pub fn webhook_signature(secret: &str, timestamp: u64, body: &str) -> String {
-    let t = timestamp.to_string();
-    let mac = hmac_sha256_parts(secret.as_bytes(), &[t.as_bytes(), b".", body.as_bytes()]);
-    format!("t={t},v1={}", hex(&mac))
-}
-
-/// Why [`verify_webhook`] refused a webhook.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WebhookSignatureError {
-    Malformed,
-    Mismatch,
-    Stale,
-    NoEventId,
-}
-
-impl std::fmt::Display for WebhookSignatureError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Malformed => "malformed X-XCR-Signature header",
-            Self::Mismatch => "X-XCR-Signature does not match the body",
-            Self::Stale => "X-XCR-Signature timestamp is outside the tolerance (replayed?)",
-            Self::NoEventId => "the webhook body does not start with an event id",
-        })
-    }
-}
-
-impl std::error::Error for WebhookSignatureError {}
-
-/// A webhook whose signature and timestamp checked out.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VerifiedWebhook {
-    pub timestamp: u64,
-    pub event_id: String,
-}
-
-const MAX_EVENT_ID_LEN: usize = 64;
-
-/// The event id a webhook body starts with (`{"id":"<id>",…`), if it has one.
-pub fn webhook_event_id(body: &str) -> Option<&str> {
-    let rest = body.strip_prefix(r#"{"id":""#)?;
-    let (id, _) = rest.split_once('"')?;
-    (!id.is_empty()
-        && id.len() <= MAX_EVENT_ID_LEN
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
-    .then_some(id)
-}
-
-/// Checks a webhook as a merchant's server must, and returns its timestamp and event id.
-pub fn verify_webhook(
-    secret: &str,
-    body: &str,
-    header_value: &str,
-    now_unix: u64,
-    tolerance_secs: u64,
-) -> Result<VerifiedWebhook, WebhookSignatureError> {
-    let mut timestamp = None;
-    let mut candidates = Vec::new();
-    for item in header_value.trim().split(',') {
-        let (k, v) = item
-            .trim()
-            .split_once('=')
-            .ok_or(WebhookSignatureError::Malformed)?;
-        match k {
-            "t" if timestamp.is_none()
-                && !v.is_empty()
-                && v.len() <= 20
-                && v.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                timestamp = Some(
-                    v.parse::<u64>()
-                        .map_err(|_| WebhookSignatureError::Malformed)?,
-                );
-            }
-            "t" => return Err(WebhookSignatureError::Malformed),
-            "v1" => candidates.push(v),
-            _ => {}
-        }
-    }
-    let t = timestamp.ok_or(WebhookSignatureError::Malformed)?;
-    if candidates.is_empty() {
-        return Err(WebhookSignatureError::Malformed);
-    }
-    let expected = webhook_signature(secret, t, body);
-    let expected = expected.split_once(",v1=").map_or("", |(_, v)| v);
-    let mut matched = false;
-    for c in candidates {
-        matched |= ct_eq_slice(c.to_ascii_lowercase().as_bytes(), expected.as_bytes());
-    }
-    if !matched {
-        return Err(WebhookSignatureError::Mismatch);
-    }
-    if now_unix.abs_diff(t) > tolerance_secs {
-        return Err(WebhookSignatureError::Stale);
-    }
-    let event_id = webhook_event_id(body).ok_or(WebhookSignatureError::NoEventId)?;
-    Ok(VerifiedWebhook {
-        timestamp: t,
-        event_id: event_id.to_owned(),
-    })
-}
-
-/// [`verify_webhook`], returning only the signed timestamp.
-pub fn verify_webhook_signature(
-    secret: &str,
-    body: &str,
-    header_value: &str,
-    now_unix: u64,
-    tolerance_secs: u64,
-) -> Result<u64, WebhookSignatureError> {
-    verify_webhook(secret, body, header_value, now_unix, tolerance_secs).map(|v| v.timestamp)
 }
 
 /// How long [`ProcessedWebhooks`] remembers an event id by default: 5 days.
@@ -255,33 +133,12 @@ impl ProcessedWebhooks {
     }
 }
 
-/// Retired public default webhook secret (always refused).
-pub const RETIRED_DEFAULT_WEBHOOK_SECRET: &str = "whsec_xcr_default";
-
-/// The shortest webhook secret accepted.
-pub const MIN_WEBHOOK_SECRET_LEN: usize = 16;
-
 /// A new random webhook secret: `whsec_` and 64 hex digits (256 bits from the OS).
 pub fn generate_webhook_secret() -> String {
     format!(
         "whsec_{}",
         xcr_primitives::Hash32(xcr_crypto::os_random_32()).to_hex()
     )
-}
-
-/// Checks a webhook secret is fit to sign notifications and checkout intents.
-pub fn check_webhook_secret(secret: &str) -> Result<(), String> {
-    if secret == RETIRED_DEFAULT_WEBHOOK_SECRET {
-        return Err(format!(
-            "the webhook secret `{RETIRED_DEFAULT_WEBHOOK_SECRET}` is public, so anyone could forge a notification with it; choose your own"
-        ));
-    }
-    if secret.chars().count() < MIN_WEBHOOK_SECRET_LEN {
-        return Err(format!(
-            "the webhook secret must be at least {MIN_WEBHOOK_SECRET_LEN} characters"
-        ));
-    }
-    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -507,8 +364,8 @@ pub fn check_webhook_url(url: &str) -> Result<(), String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaymentEvent {
     pub invoice: Option<String>,
-    pub expected_bits: Option<u64>,
-    pub received_bits: u64,
+    pub expected_bits: Option<u128>,
+    pub received_bits: u128,
     pub amount: Amount,
     pub from: String,
     pub memo: String,
@@ -835,7 +692,10 @@ mod tests {
             b"whsec_merchant_secret",
             format!("1765000000.{body}").as_bytes(),
         );
-        assert_eq!(sig, format!("t=1765000000,v1={}", hex(&mac)));
+        assert_eq!(
+            sig,
+            format!("t=1765000000,v1={}", xcr_sdk::hex_encode(&mac))
+        );
 
         let body = r#"{"id":"evt_5f1c0a9e2b7d4c38a6e1f0b9d2c4e7a1","event":"payment.settled","timestamp":1798761600,"invoice":"ORDER-1001","expected_bits":4950000,"received_bits":4950000,"paid":true,"amount":"∀ 4.950000 XCR","bits":4950000,"one_time_address":"address:abc","memo":"ORDER-1001: Flat white"}"#;
         let header =

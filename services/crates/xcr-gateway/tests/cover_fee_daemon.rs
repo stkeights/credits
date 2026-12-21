@@ -132,7 +132,7 @@ fn spawn_daemon(test_name: &str, data_dir: &Path) -> DaemonGuard {
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = env::temp_dir().join(format!("xcr_gateway_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
     dir
 }
 
@@ -219,15 +219,20 @@ fn shop_covers_the_customers_fee_through_its_checkout_link() {
     .unwrap();
     assert!(msg.contains("covered"), "{msg}");
 
-    // The customer paid exactly the price; the shop got the price less the fee it covered.
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    // The customer paid exactly the price; the shop got the price less the weight-scaled network fee it covered.
+    let min_fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     assert_eq!(
         balance(&customer, node),
         customer_start.checked_sub(price).unwrap()
     );
-    assert_eq!(
-        balance(&shop, node),
-        shop_start.saturating_add(price).checked_sub(fee).unwrap()
+    let shop_after = balance(&shop, node);
+    let fee_paid = shop_start
+        .saturating_add(price)
+        .checked_sub(shop_after)
+        .expect("shop must not receive more than price");
+    assert!(
+        fee_paid >= min_fee && fee_paid < Amount::from_chips(1).unwrap(),
+        "unexpected covered fee paid by shop: {fee_paid}"
     );
 
     // The checkout sees the invoice as paid.
@@ -251,7 +256,10 @@ fn shop_covers_the_customers_fee_through_its_checkout_link() {
         (
             &format!(
                 "/api/invoice-uri?{}&cover=1",
-                intent("POS-8", price).replace("amount_bits=4950000", "amount_bits=10000")
+                intent("POS-8", price).replace(
+                    &format!("amount_bits={}", price.bits()),
+                    &format!("amount_bits={}", xcr_primitives::BITS_PER_CHIP),
+                )
             ) as &str,
             403,
         ),
@@ -292,7 +300,10 @@ fn shop_covers_the_customers_fee_through_its_checkout_link() {
 
     // The shop won't cover a payment to someone else, and nothing is spent.
     let elsewhere = xcr_sdk::merchant_checkout::with_fee_cover(
-        &format!("xcr:{}?amount=1", Hash32(other_addr.0).to_hex()),
+        &format!(
+            "xcr:{}?amount=1",
+            xcr_crypto::format_payable_address(&other_addr)
+        ),
         &format!("http://{gw}/api/cover-fee"),
     );
     let refused = run(

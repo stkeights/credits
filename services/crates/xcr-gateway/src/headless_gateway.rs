@@ -36,7 +36,9 @@ use xcr_merchant_pos::{
     EMBED_CHECKOUT_JS, ReceiptDesk, check_webhook_secret, check_webhook_url,
     sponsor_covered_payment,
 };
-use xcr_primitives::{Amount, Hash32};
+use xcr_primitives::Amount;
+#[cfg(test)]
+use xcr_primitives::Hash32;
 use xcr_sdk::{PaymentRequestUri, QrCode, format_pay_button_json, format_well_known_pay_json};
 use xcr_tx_broadcaster::{RelayDesk, handle as handle_relay, spawn_retry_thread};
 
@@ -45,6 +47,10 @@ use crate::headless_session::{
 };
 
 const WALLET_LOCKED_JSON: &str = r#"{"accepted":false,"ok":false,"error":"wallet is locked"}"#;
+/// Maximum HTTP request size (`256 KiB`) accepted by the headless gateway across both proxy and
+/// non-proxy routes, sizing for `SLH-DSA-256s` cheques, vouchers, fee-cover requests, swap offers,
+/// and `/api/relay` payloads while remaining strictly DoS-bounded.
+pub const MAX_GATEWAY_REQUEST_BYTES: usize = 256 * 1024;
 
 /// Options for [`serve_headless_gateway`] / [`serve_live_wallet_gateway_with_options`].
 #[derive(Clone, Default)]
@@ -253,12 +259,7 @@ pub fn serve_live_wallet_gateway_with_options(
 
     gw.record_stream_income();
     let wallet_addr = listeners.wallet_addr();
-    let max_req_bytes = if gw.paid_proxy.is_some() {
-        256 * 1024
-    } else {
-        32_768
-    };
-    let intake = Intake::start_gateway(listeners, max_req_bytes)?;
+    let intake = Intake::start_gateway(listeners, MAX_GATEWAY_REQUEST_BYTES)?;
     let mut gate = gate_for(
         wallet_addr,
         operator_token,
@@ -602,7 +603,7 @@ pub fn serve_live_wallet_gateway_with_options(
                         let cover = query_param(query, "cover").is_some_and(|v| v == "1");
                         let account = query_param(query, "pocket").is_some_and(|v| v == "1");
                         let target = if cover || account {
-                            Hash32(account_addr.0).to_hex()
+                            xcr_crypto::format_payable_address(&account_addr)
                         } else {
                             stealth_meta.to_uri()
                         };
@@ -668,10 +669,12 @@ pub fn serve_live_wallet_gateway_with_options(
                         )
                     } else {
                         let to = match surface {
-                            Surface::Public => Hash32(account_addr.0).to_hex(),
+                            Surface::Public => xcr_crypto::format_payable_address(&account_addr),
                             Surface::Wallet => query_param(query, "to")
                                 .map(percent_decode)
-                                .unwrap_or_else(|| Hash32(account_addr.0).to_hex()),
+                                .unwrap_or_else(|| {
+                                    xcr_crypto::format_payable_address(&account_addr)
+                                }),
                         };
                         let amount = query_param(query, "amount")
                             .map(percent_decode)
@@ -834,7 +837,7 @@ pub fn serve_live_wallet_gateway_with_options(
                     let configured = gate.resource_price(&resource);
                     let has_caller_price = query_param(query, "amount").is_some()
                         || query_param(query, "chips").is_some();
-                    let default_chips = 10u64;
+                    let default_chips = 10u128;
                     let price = if has_caller_price {
                         match parse_amount_or_chips(query, 0) {
                             Some(a) => a,
@@ -1402,7 +1405,7 @@ mod tests {
             &Hash32(xcr_crypto::os_random_32()).to_hex()[..8]
         ));
         let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
+        xcr_sdk::owner_only::ensure_owner_only_dir(&d).unwrap();
         d
     }
 
@@ -1586,11 +1589,12 @@ mod tests {
             "HTTP 402 challenges must never exhaust merchant invoice table"
         );
 
+        let model_price = Amount::from_chips(50).unwrap();
         let (public, owner, token) = start_test_gw(
             &wallet,
             LiveGatewayOptions {
                 webhook_secret: TEST_SECRET.into(),
-                http402_prices: vec![("/v1/model".into(), Amount::from_bits(500_000))],
+                http402_prices: vec![("/v1/model".into(), model_price)],
                 ..LiveGatewayOptions::default()
             },
         );
@@ -1606,7 +1610,10 @@ mod tests {
         let (ch_code, ch_body) =
             crate::http_request(public, "GET", "/api/402/challenge?resource=/v1/model").unwrap();
         assert_eq!(ch_code, 402, "{ch_body}");
-        assert!(ch_body.contains(r#""amount_bits":500000"#), "{ch_body}");
+        assert!(
+            ch_body.contains(&format!(r#""amount_bits":{}"#, model_price.bits())),
+            "{ch_body}"
+        );
 
         let intent =
             crate::webhook::CheckoutIntent::sign(TEST_SECRET, "ORD-402-OK", 250_000, now + 600);
@@ -1760,10 +1767,8 @@ mod tests {
         use std::collections::BTreeSet;
         use std::io::{Read, Write};
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use xcr_http_kit::extract_json_u64;
         use xcr_http402::{ScopedAgentAccount, ScopedAgentPolicy, UpstreamTarget};
         use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-        use xcr_primitives::MIN_BASE_FEE_BITS;
         use xcr_sdk::http_client::json_string_field;
         use xcr_sdk::{PayChanVoucher, ZeroizingSeed, sign_paychan_open};
         use xcr_wallet::{WalletFile, cli_init_wallet};
@@ -1775,9 +1780,11 @@ mod tests {
 
         xcr_wallet::set_cli_network(NetworkProfile::LocalDevnet);
         let dir = temp_dir("paid_proxy_e2e");
+        let node_dir = dir.join("node");
+        xcr_sdk::owner_only::ensure_owner_only_dir(&node_dir).unwrap();
         let daemon = spawn_proxy_test_daemon(
             "headless_gateway::tests::paid_reverse_proxy_end_to_end_402_fast_transfer_and_channel_voucher",
-            &dir.join("node"),
+            &node_dir,
         );
         let node = daemon.addr;
 
@@ -1989,7 +1996,7 @@ mod tests {
         assert_eq!(ch.amount, chat_price);
         assert_eq!(ch.resource, "/proxy/v1/chat");
         assert_eq!(
-            extract_json_u64(&body402, "price_bits"),
+            xcr_http_kit::extract_json_u128(&body402, "price_bits"),
             Some(chat_price.bits())
         );
         assert_eq!(
@@ -2079,7 +2086,7 @@ mod tests {
             "{paid_hdrs}"
         );
         assert_eq!(
-            extract_json_u64(&paid_body, "paid_bits"),
+            xcr_http_kit::extract_json_u128(&paid_body, "paid_bits"),
             Some(chat_price.bits()),
             "{paid_body}"
         );
@@ -2111,8 +2118,8 @@ mod tests {
         assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
 
         // 5. Funded payment-channel voucher (`X-Credits-Stream-Voucher`) deduction & settlement:
-        let deposit = Amount::from_chips(20).unwrap(); // 200,000 bits
-        let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+        let deposit = Amount::from_chips(20).unwrap();
+        let fee = ScopedAgentAccount::stream_open_fee();
         let expiry = now + 3_600;
         let salt = [0x42; 16];
         let chain = NetworkProfile::LocalDevnet.chain_domain();
@@ -2172,7 +2179,7 @@ mod tests {
         .unwrap();
         assert_eq!(v1_code, 200, "{v1_body}");
         assert_eq!(
-            extract_json_u64(&v1_body, "paid_bits"),
+            xcr_http_kit::extract_json_u128(&v1_body, "paid_bits"),
             Some(default_price.bits())
         );
         assert_eq!(
@@ -2208,7 +2215,7 @@ mod tests {
         .unwrap();
         assert_eq!(v2_code, 200, "{v2_body}");
         assert_eq!(
-            extract_json_u64(&v2_body, "paid_bits"),
+            xcr_http_kit::extract_json_u128(&v2_body, "paid_bits"),
             Some(chat_price.bits())
         );
         assert_eq!(upstream_hits.load(Ordering::SeqCst), 3);
@@ -2334,6 +2341,51 @@ mod tests {
         let (c_re, _) =
             crate::http_request(public, "GET", "/api/402/challenge?resource=/v1/test").unwrap();
         assert_eq!(c_re, 402);
+
+        stop_test_gw(owner, &token, dir);
+    }
+
+    #[test]
+    fn non_proxy_headless_gateway_accepts_slh_dsa_256s_body_and_rejects_over_256_kib() {
+        assert_eq!(MAX_GATEWAY_REQUEST_BYTES, 256 * 1024);
+        let dir = temp_dir("slh_dsa_256s_non_proxy_body_cap");
+        let wallet = dir.join("merchant.wallet");
+        let (public, owner, token) = start_test_gw(
+            &wallet,
+            LiveGatewayOptions {
+                webhook_secret: TEST_SECRET.into(),
+                ..LiveGatewayOptions::default()
+            },
+        );
+
+        // ~128 KiB POST /api/relay payload must pass HTTP intake (handled by relay desk, NOT 413).
+        let medium_body = " ".repeat(128 * 1024);
+        let (med_code, _, med_resp) = crate::http_exchange(
+            public,
+            "POST",
+            "/api/relay",
+            "Content-Type: text/plain\r\n",
+            medium_body.as_bytes(),
+        )
+        .unwrap();
+        assert_ne!(
+            med_code, 413,
+            "128 KiB body must not be rejected as 413 on non-proxy gateway: {med_resp}"
+        );
+        assert_eq!(med_code, 400, "{med_resp}");
+        assert!(med_resp.contains("nothing to pass on"), "{med_resp}");
+
+        // > 256 KiB POST /api/relay payload must be rejected with 413 Payload Too Large.
+        let oversized_body = vec![b'a'; MAX_GATEWAY_REQUEST_BYTES + 1];
+        let (over_code, _, over_resp) = crate::http_exchange(
+            public,
+            "POST",
+            "/api/relay",
+            "Content-Type: text/plain\r\n",
+            &oversized_body,
+        )
+        .unwrap();
+        assert_eq!(over_code, 413, "{over_resp}");
 
         stop_test_gw(owner, &token, dir);
     }

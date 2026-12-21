@@ -217,7 +217,7 @@ fn process_receipt(
             true
         }
         PaymentEvidence::Public { to, .. } => {
-            if *to != xcr_sdk::account_keypair(seed).address() {
+            if *to != xcr_wallet::key_change::resolve_active_account_for_seed(seed).0 {
                 return ProcessOutcome::DropPermanent;
             }
             false
@@ -228,7 +228,9 @@ fn process_receipt(
     let _guard = book_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut rb = ReceiptBook::load(book, seed);
+    let Ok(mut rb) = ReceiptBook::load(book, seed) else {
+        return ProcessOutcome::RetryTransient;
+    };
     if let Some(existing) = rb.find(&tx_id) {
         return ProcessOutcome::Accepted(existing.row());
     }

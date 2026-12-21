@@ -1,53 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Credits
 
-//! HMAC-SHA256 (RFC 2104, FIPS 198-1), built on `xcr_crypto::Sha256`.
+//! HMAC-SHA256 (RFC 2104, FIPS 198-1), delegated to [`xcr_contracts::gateway_interop`].
 
-use xcr_crypto::{Sha256, sha256, zeroize_bytes};
-
-/// SHA-256's block size, in bytes.
-const BLOCK: usize = 64;
-
-/// HMAC-SHA256 of the concatenation of `parts` under `key` (RFC 2104).
-pub fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let mut block = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        let mut hashed = sha256(key);
-        block[..32].copy_from_slice(&hashed);
-        zeroize_bytes(&mut hashed);
-    } else {
-        block[..key.len()].copy_from_slice(key);
-    }
-    let mut pad = [0u8; BLOCK];
-
-    for (p, k) in pad.iter_mut().zip(block.iter()) {
-        *p = k ^ 0x36;
-    }
-    let mut inner = Sha256::new();
-    inner.update(&pad);
-    for part in parts {
-        inner.update(part);
-    }
-    let mut inner_hash = inner.finalize();
-
-    for (p, k) in pad.iter_mut().zip(block.iter()) {
-        *p = k ^ 0x5c;
-    }
-    let mut outer = Sha256::new();
-    outer.update(&pad);
-    outer.update(&inner_hash);
-    let tag = outer.finalize();
-
-    zeroize_bytes(&mut block);
-    zeroize_bytes(&mut pad);
-    zeroize_bytes(&mut inner_hash);
-    tag
-}
-
-/// HMAC-SHA256 of `message` under `key` (RFC 2104).
-pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    hmac_sha256_parts(key, &[message])
-}
+pub use xcr_contracts::gateway_interop::{hmac_sha256, hmac_sha256_parts};
 
 #[cfg(test)]
 mod tests {

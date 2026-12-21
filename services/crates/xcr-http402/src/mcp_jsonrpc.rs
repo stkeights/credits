@@ -214,7 +214,7 @@ pub fn handle_mcp_jsonrpc_opt_gate(
                             .units_covered(deposit.bits())
                             .min(ch.terms.max_units),
                         deposit
-                            .saturating_add(ScopedAgentAccount::stream_open_fee())
+                            .saturating_add(agent.stream_open_fee_for_account())
                             .format_symbolic(),
                     );
                     if tool_name == "xcr_stream_parse_challenge" {

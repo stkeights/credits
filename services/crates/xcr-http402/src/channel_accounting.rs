@@ -32,8 +32,10 @@ pub const SETTLE_MARGIN_SECS: u64 = 300;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamTerms {
     pub unit: StreamUnit,
-    /// Price of one unit in pico-XCR (`1 bit = 1_000_000 pico`), so a unit can cost less than a bit.
-    pub price_pico_per_unit: u64,
+    /// Price of one unit in atto-XCR (`1 bit = 10^-12 XCR = 1_000_000` sub-bit pico units, so
+    /// `1 / 1_000_000 bit = 10^-18 XCR`, atto-XCR), allowing a unit to cost less than a single
+    /// bit while supporting high-value per-unit prices beyond `u64::MAX`.
+    pub price_pico_per_unit: u128,
     /// The buyer owes a voucher at least this often, counted in units received.
     pub voucher_interval_units: u64,
     /// Units delivered beyond what has been paid for: the seller's whole exposure.
@@ -44,27 +46,31 @@ pub struct StreamTerms {
 
 impl StreamTerms {
     /// What `units` cost, in bits, rounded up.
-    pub fn cost_bits(&self, units: u64) -> u64 {
-        let pico = u128::from(units) * u128::from(self.price_pico_per_unit);
-        u64::try_from(pico.div_ceil(PICO_PER_BIT)).unwrap_or(u64::MAX)
+    pub fn cost_bits(&self, units: u64) -> u128 {
+        u128::from(units)
+            .checked_mul(self.price_pico_per_unit)
+            .map_or(u128::MAX, |pico| pico.div_ceil(PICO_PER_BIT))
     }
 
     /// How many units `paid_bits` pays for in full.
-    pub fn units_covered(&self, paid_bits: u64) -> u64 {
+    pub fn units_covered(&self, paid_bits: u128) -> u64 {
         if self.price_pico_per_unit == 0 {
             return 0;
         }
-        let units = u128::from(paid_bits) * PICO_PER_BIT / u128::from(self.price_pico_per_unit);
+        let Some(pico) = paid_bits.checked_mul(PICO_PER_BIT) else {
+            return u64::MAX;
+        };
+        let units = pico / self.price_pico_per_unit;
         u64::try_from(units).unwrap_or(u64::MAX)
     }
 
     /// The most the seller can have delivered without being paid: the cost of the credit window.
-    pub fn max_unpaid_bits(&self) -> u64 {
+    pub fn max_unpaid_bits(&self) -> u128 {
         self.cost_bits(self.credit_units)
     }
 
     /// The smallest channel deposit accepted: enough to pay for one credit window.
-    pub fn min_deposit_bits(&self) -> u64 {
+    pub fn min_deposit_bits(&self) -> u128 {
         self.max_unpaid_bits().max(1)
     }
 
@@ -84,7 +90,10 @@ impl StreamTerms {
         if self.max_units == 0 {
             return Err("max_units must be at least 1".into());
         }
-        if self.cost_bits(self.max_units) == u64::MAX {
+        if u128::from(self.max_units)
+            .checked_mul(self.price_pico_per_unit)
+            .is_none()
+        {
             return Err("max_units × price_pico overflows".into());
         }
         Ok(())
@@ -136,6 +145,11 @@ impl StreamResource {
                     .parse::<u64>()
                     .map_err(|_| format!("`{k}` needs a whole number, got `{v}`"))
             };
+            let num128 = || {
+                v.trim()
+                    .parse::<u128>()
+                    .map_err(|_| format!("`{k}` needs a whole number, got `{v}`"))
+            };
             match k.trim() {
                 "unit" => {
                     unit = Some(
@@ -143,7 +157,7 @@ impl StreamResource {
                             .ok_or("unit must be byte, line or sse-event")?,
                     );
                 }
-                "price_pico" => price = Some(num()?),
+                "price_pico" => price = Some(num128()?),
                 "interval" => interval = Some(num()?),
                 "credit" => credit = Some(num()?),
                 "max_units" => max_units = Some(num()?),
@@ -223,8 +237,8 @@ pub struct StreamChallenge {
     pub network: String,
     pub terms: StreamTerms,
     /// `terms.max_unpaid_bits()`, stated so the bound needs no arithmetic to read.
-    pub max_unpaid_bits: u64,
-    pub min_deposit_bits: u64,
+    pub max_unpaid_bits: u128,
+    pub min_deposit_bits: u128,
     /// The channel must not expire sooner than this many seconds after the session opens.
     pub min_channel_ttl_secs: u64,
     pub expires_unix: u64,
@@ -277,9 +291,10 @@ impl StreamChallenge {
         }
         let a = parse_kv_attributes(rest);
         let num = |k: &str| a.get(k)?.parse::<u64>().ok();
+        let num128 = |k: &str| a.get(k)?.parse::<u128>().ok();
         let terms = StreamTerms {
             unit: StreamUnit::parse(a.get("unit")?)?,
-            price_pico_per_unit: num("price_pico_per_unit")?,
+            price_pico_per_unit: num128("price_pico_per_unit")?,
             voucher_interval_units: num("voucher_interval_units")?,
             credit_units: num("credit_units")?,
             max_units: num("max_units")?,
@@ -290,8 +305,8 @@ impl StreamChallenge {
             payee: a.get("payee")?.clone(),
             network: a.get("network")?.clone(),
             terms,
-            max_unpaid_bits: num("max_unpaid_bits")?,
-            min_deposit_bits: num("min_deposit_bits")?,
+            max_unpaid_bits: num128("max_unpaid_bits")?,
+            min_deposit_bits: num128("min_deposit_bits")?,
             min_channel_ttl_secs: num("min_channel_ttl_secs")?,
             expires_unix: num("expires_unix")?,
             mac_hex: a.get("mac")?.clone(),
@@ -364,7 +379,7 @@ impl StreamOpenRequest {
             return None;
         }
         let sig = hex_decode(&field("sig")?)?;
-        if sig.is_empty() || sig.len() > xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES {
+        if sig.is_empty() || sig.len() > xcr_crypto::MAX_AGILE_SIG_BYTES {
             return None;
         }
         Some(Self {
@@ -441,9 +456,9 @@ pub struct ChannelState {
     pub channel_id: Hash32,
     pub payer_pubkey: PublicKey,
     /// Cumulative amount already settled on chain (or owed by a voucher still to be settled).
-    pub base_bits: u64,
+    pub base_bits: u128,
     /// The highest cumulative amount a voucher may name: settled plus what is left in escrow.
-    pub capacity_bits: u64,
+    pub capacity_bits: u128,
     pub expiry_unix: u64,
 }
 
@@ -452,7 +467,7 @@ pub struct ChannelState {
 pub(crate) struct OpenChannel {
     pub expiry_unix: u64,
     /// What this gateway knows the node has paid out of the channel so far, in bits.
-    pub settled_bits: u64,
+    pub settled_bits: u128,
     /// The stream it was last used for.
     pub resource: String,
 }
@@ -483,7 +498,7 @@ pub struct StreamIncome {
     pub resource: String,
     pub amount: Amount,
     /// The channel's cumulative amount after this payment: with the channel id, what names it.
-    pub cumulative_bits: u64,
+    pub cumulative_bits: u128,
 }
 
 impl StreamIncome {
@@ -534,12 +549,12 @@ mod tests {
         assert_eq!(t.max_unpaid_bits(), t.cost_bits(t.credit_units));
         assert_eq!(t.max_unpaid_bits(), 15);
 
-        for price in [1u64, 999_999, 1_000_000, 2_500_000, 7_777_777] {
+        for price in [1u128, 999_999, 1_000_000, 2_500_000, 7_777_777] {
             let t = StreamTerms {
                 price_pico_per_unit: price,
                 ..terms()
             };
-            for paid in 0..200u64 {
+            for paid in 0..200u128 {
                 let deliverable = t.units_covered(paid) + t.credit_units;
                 assert!(
                     t.cost_bits(deliverable) <= paid + t.max_unpaid_bits(),
@@ -607,5 +622,46 @@ mod tests {
                 "expected SSRF upstream `{bad_ip}` to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn price_pico_per_unit_supports_u128_values_above_u64_max() {
+        // 100 XCR per unit in atto-XCR (10^-18 XCR) = 100 * 10^18 > u64::MAX (~1.84 * 10^19).
+        let huge_price: u128 = 100_000_000_000_000_000_000;
+        assert!(huge_price > u128::from(u64::MAX));
+        let spec = format!(
+            "v1/high,unit=sse-event,price_pico={huge_price},interval=1,credit=2,max_units=10,upstream=http://127.0.0.1:9000/stream"
+        );
+        let res = StreamResource::parse_spec(&spec).unwrap();
+        assert_eq!(res.terms.price_pico_per_unit, huge_price);
+        assert_eq!(
+            res.terms.cost_bits(1),
+            100 * xcr_primitives::BITS_PER_CREDIT
+        );
+        assert_eq!(
+            res.terms
+                .units_covered(200 * xcr_primitives::BITS_PER_CREDIT),
+            2
+        );
+
+        let ch = StreamChallenge {
+            challenge_id: "STRM-U128".to_owned(),
+            resource: res.name.clone(),
+            payee: "aa".repeat(32),
+            network: "xcr-devnet-local".to_owned(),
+            terms: res.terms,
+            max_unpaid_bits: res.terms.max_unpaid_bits(),
+            min_deposit_bits: res.terms.min_deposit_bits(),
+            min_channel_ttl_secs: 600,
+            expires_unix: 1_800_000_300,
+            mac_hex: "bb".repeat(32),
+        };
+        let hdr = ch.to_www_authenticate_header();
+        let parsed = StreamChallenge::parse_header(&hdr).expect("u128 price_pico must round-trip");
+        assert_eq!(parsed.terms.price_pico_per_unit, huge_price);
+        assert_eq!(
+            parsed.max_unpaid_bits,
+            200 * xcr_primitives::BITS_PER_CREDIT
+        );
     }
 }

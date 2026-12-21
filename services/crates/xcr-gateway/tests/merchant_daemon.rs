@@ -116,8 +116,24 @@ fn spawn_daemon(test_name: &str, data_dir: &Path) -> DaemonGuard {
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = env::temp_dir().join(format!("xcr_gateway_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
     dir
+}
+
+fn balance_with_password(wallet: &Path, password: &str, node: SocketAddr) -> Amount {
+    match cli_get_balance(
+        &WalletFile::with_passphrase(
+            wallet,
+            xcr_sdk::ZeroizingPassphrase::new(password.to_owned()),
+        ),
+        node,
+    )
+    .unwrap()
+    .1
+    {
+        NodeRpcResponse::AccountInfo { balance, .. } => balance,
+        other => panic!("{other:?}"),
+    }
 }
 
 fn balance(wallet: &Path, node: SocketAddr) -> Amount {
@@ -247,6 +263,10 @@ fn shop_refunds_a_customer_privately_through_the_receipt() {
         )
         .unwrap()
     };
+    // Encrypt the shop's plaintext wallet first so locking and unlocking exercises real
+    // passphrase authentication (plaintext XCRSEED1 wallets refuse passphrases by design).
+    let (enc_code, enc_body) = as_owner("POST", "/api/wallet/unlock", r#"{"password":"shop"}"#);
+    assert_eq!(enc_code, 200, "{enc_body}");
     assert_eq!(as_owner("POST", "/api/wallet/lock", "").0, 200);
     let mut view = MerchantView::default();
     let msg = run_merchant(
@@ -314,12 +334,12 @@ fn shop_refunds_a_customer_privately_through_the_receipt() {
     assert!(receipts.contains(&receipt_id), "{receipts}");
 
     // The shop refunds part of it. Nothing in the request names the customer.
-    let shop_before = balance(&shop, node);
+    let shop_before = balance_with_password(&shop, "shop", node);
     let (code, refund) = owner("POST", &format!("/api/refund?id={receipt_id}&amount=2.00"));
     assert_eq!(code, 200, "{refund}");
     assert_eq!(json_bool_field(&refund, "accepted"), Some(true), "{refund}");
     assert_eq!(
-        balance(&shop, node),
+        balance_with_password(&shop, "shop", node),
         shop_before
             .checked_sub(xcr("2").saturating_add(fee))
             .unwrap()
@@ -479,6 +499,7 @@ fn exchange_receives_travel_rule_details_with_a_deposit_to_its_public_account() 
             &xcr_gateway::merchant::receipts_path(&exchange),
             &exchange_seed,
         )
+        .unwrap()
         .rows();
         if !rows.is_empty() {
             break;
@@ -505,7 +526,18 @@ fn reserves_report_is_checked_against_live_balances() {
     // The gateway here serves devnet, so the CLI uses the wallets' devnet keys too.
     xcr_wallet::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
-        run_node_daemon("127.0.0.1:0".parse().unwrap(), Path::new(&dir)).unwrap();
+        // Use a 60s epoch interval (matching Mainnet) so the PQ-128 STARK reserves report built
+        // and verified in debug mode completes within the same live finalized epoch.
+        xcr_node::run_mesh_peer(xcr_node::MeshPeerConfig {
+            network: xcr_consensus::NetworkProfile::LocalDevnet,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: PathBuf::from(dir),
+            seed_peers: Vec::new(),
+            min_quorum_peers: 1,
+            epoch_interval: Duration::from_secs(60),
+            rules: None,
+        })
+        .unwrap();
         return;
     }
     let dir = temp_dir("reserves");
@@ -639,12 +671,15 @@ fn reserves_report_is_checked_against_live_balances() {
     assert!(short.is_err());
 
     // Moving the reserves out after publishing is caught.
-    let other_addr = xcr_sdk::account_keypair(&xcr_wallet::cli_keys_seed(&[0xF2; 32])).address();
-    xcr_wallet::cli_free_transfer_with_seed(
-        &exchange_seed,
-        &xcr_primitives::Hash32(other_addr.0).to_hex(),
+    let other_meta = xcr_sdk::stealth_keypair(&xcr_wallet::cli_keys_seed(&[0xF2; 32]))
+        .meta_address()
+        .to_uri();
+    xcr_wallet::cli_send_compact_fast_payment_with_memo(
+        &WalletFile::new(&exchange),
+        other_meta.as_bytes(),
         xcr("10"),
-        now(),
+        Amount::from_bits(MIN_BASE_FEE_BITS),
+        "drain",
         node,
     )
     .unwrap();

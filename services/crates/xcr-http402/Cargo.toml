@@ -9,12 +9,14 @@ description = "HTTP 402 Payment Required challenges, MCP JSON-RPC 2.0 AI-agent s
 
 [dependencies]
 xcr-http-kit = { path = "../xcr-http-kit" }
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git" }
-xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git" }
-xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
+xcr-state-transition = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
+xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "7462c5429197c0bba08f112042b4f8eb0e80cf09" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "7462c5429197c0bba08f112042b4f8eb0e80cf09" }
+xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "7462c5429197c0bba08f112042b4f8eb0e80cf09" }
 
 [lints]
 workspace = true

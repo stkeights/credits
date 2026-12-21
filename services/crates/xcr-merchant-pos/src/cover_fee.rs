@@ -13,13 +13,13 @@ use xcr_sdk::EncryptedActivityLog;
 use crate::checkout_index::CLAIM_FEE_KIND;
 use crate::invoices::{is_valid_invoice_token, memo_invoice_token};
 
-/// Smallest payment the shop covers the network fee for (0.01 XCR).
-pub const COVER_FEE_MIN_PAYMENT_BITS: u64 = 10_000;
+/// Smallest payment the shop covers the network fee for (0.01 XCR = 1 chip).
+pub const COVER_FEE_MIN_PAYMENT_BITS: u128 = xcr_primitives::BITS_PER_CHIP;
 
 /// The checkout's answer for invoice `inv`: paid once what was paid towards it reaches the price
 /// the shop set (`expected_bits`). An invoice with no price from the shop is never paid, whatever
 /// arrived for it.
-pub fn checkout_answer(inv: &str, expected_bits: Option<u64>, settled_bits: u64) -> String {
+pub fn checkout_answer(inv: &str, expected_bits: Option<u128>, settled_bits: u128) -> String {
     match expected_bits {
         Some(expected) if settled_bits >= expected => format!(
             r#"{{"paid":true,"amount":"{}","invoice":"{}"}}"#,
@@ -97,7 +97,7 @@ pub fn memo_names_reference(memo: &str, reference: &str) -> bool {
 }
 
 /// What payers have paid towards `reference`, in bits, computed directly from an activity log.
-pub fn paid_towards_reference(log: &EncryptedActivityLog, reference: &str) -> u64 {
+pub fn paid_towards_reference(log: &EncryptedActivityLog, reference: &str) -> u128 {
     log.entries()
         .iter()
         .filter(|e| {
@@ -105,7 +105,7 @@ pub fn paid_towards_reference(log: &EncryptedActivityLog, reference: &str) -> u6
                 && memo_names_reference(&e.memo, reference)
         })
         .map(|e| e.amount.bits())
-        .fold(0u64, u64::saturating_add)
+        .fold(0u128, u128::saturating_add)
 }
 
 #[cfg(test)]
@@ -119,10 +119,10 @@ mod tests {
             std::process::id(),
             std::thread::current().id()
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
         let path = dir.join("w.history");
         let seed = [7u8; 32];
-        let add = |kind: &str, bits: u64, memo: &str| {
+        let add = |kind: &str, bits: u128, memo: &str| {
             EncryptedActivityLog::append_and_persist(
                 &path,
                 &seed,

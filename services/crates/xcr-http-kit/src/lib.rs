@@ -23,8 +23,8 @@ pub use http1_framing::{
     read_http_request_within, write_all_within, write_http_response,
 };
 pub use json::{
-    extract_json_id, extract_json_str, extract_json_u64, is_valid_json, is_valid_json_object,
-    json_escape,
+    extract_json_id, extract_json_str, extract_json_u64, extract_json_u128, is_valid_json,
+    is_valid_json_object, json_escape,
 };
 pub use server::{Conn, GatewayListeners, Incoming, Intake, IntakeLimits, Surface};
 pub use unlock_limiter::UnlockRateLimiter;

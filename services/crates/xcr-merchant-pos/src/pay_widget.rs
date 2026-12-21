@@ -30,8 +30,8 @@ pub const EMBED_CHECKOUT_JS: &str = r##"(function(){
 
   function formatXcr(bits) {
     const b = BigInt(bits);
-    const frac = String(b % 1000000n).padStart(6, '0').replace(/0+$/, '');
-    return (b / 1000000n).toString() + (frac ? '.' + frac.padEnd(2, '0') : '.00');
+    const frac = String(b % 1000000000000n).padStart(12, '0').replace(/0+$/, '');
+    return (b / 1000000000000n).toString() + (frac ? '.' + frac.padEnd(2, '0') : '.00');
   }
 
   function mountButton(el) {

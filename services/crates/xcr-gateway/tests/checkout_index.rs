@@ -54,7 +54,7 @@ use xcr_sdk::EncryptedActivityLog;
 const DEVNET: xcr_consensus::NetworkProfile = xcr_consensus::NetworkProfile::LocalDevnet;
 const SECRET: &str = "whsec_checkout_index_test_secret";
 const SEED: [u8; 32] = [0x5A; 32];
-const PRICE: u64 = 4_950_000;
+const PRICE: u128 = 4_950_000;
 
 fn now() -> u64 {
     SystemTime::now()
@@ -69,7 +69,7 @@ fn temp_dir(tag: &str) -> PathBuf {
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&d);
-    fs::create_dir_all(&d).unwrap();
+    xcr_sdk::owner_only::ensure_owner_only_dir(&d).unwrap();
     d
 }
 
@@ -165,7 +165,7 @@ impl Shop {
     }
 
     /// The shop's server opens `invoice` at `bits` through the public checkout.
-    fn open(&self, invoice: &str, bits: u64) {
+    fn open(&self, invoice: &str, bits: u128) {
         let intent = CheckoutIntent::sign(SECRET, invoice, bits, now() + 600);
         let (code, body) = http_request(
             self.public,

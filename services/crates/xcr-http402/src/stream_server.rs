@@ -63,7 +63,7 @@ struct Session {
 }
 
 impl Session {
-    fn paid_bits(&self) -> u64 {
+    fn paid_bits(&self) -> u128 {
         self.highest.as_ref().map_or(0, |v| {
             v.cumulative_amount
                 .bits()
@@ -78,8 +78,8 @@ struct EndedSession {
     channel_expiry_unix: u64,
     reason: &'static str,
     delivered_units: u64,
-    paid_bits: u64,
-    owed_bits: u64,
+    paid_bits: u128,
+    owed_bits: u128,
     settlement: String,
     settled: bool,
     /// The node has been asked to settle at least once (or there was nothing to settle).
@@ -89,8 +89,8 @@ struct EndedSession {
 #[derive(Clone, Copy)]
 struct KnownChannel {
     payer_pubkey: PublicKey,
-    capacity_bits: u64,
-    settled_bits: u64,
+    capacity_bits: u128,
+    settled_bits: u128,
     expiry_unix: u64,
 }
 
@@ -255,10 +255,10 @@ impl StreamHub {
     pub fn redeem_proxy_voucher(
         &self,
         voucher_uri: &str,
-        required_bits: u64,
+        required_bits: u128,
         resource: &str,
         now: u64,
-    ) -> Result<(Hash32, u64), String> {
+    ) -> Result<(Hash32, u128), String> {
         let v = PayChanVoucher::from_uri(voucher_uri.trim())
             .ok_or_else(|| "malformed xcrchan1_ payment-channel voucher".to_owned())?;
         let need_lookup = {
@@ -762,7 +762,7 @@ impl StreamHub {
         id: &str,
         voucher_uri: &str,
         now: u64,
-    ) -> Result<u64, VoucherError> {
+    ) -> Result<u128, VoucherError> {
         let v = PayChanVoucher::from_uri(voucher_uri).ok_or(VoucherError::Malformed)?;
         let (channel, floor_bits) = {
             let st = self.lock();
@@ -1002,7 +1002,7 @@ impl StreamHub {
             Err(e) => (false, None, format!("node unreachable: {e}")),
         };
         let mut st = self.lock();
-        let mut pending_update: Option<(u64, String, StreamIncome)> = None;
+        let mut pending_update: Option<(u128, String, StreamIncome)> = None;
         if let Some(on_chain) = on_chain
             && let Some(ch) = st.open_channels.get(channel_id)
         {
@@ -1323,7 +1323,7 @@ mod tests {
         )
     }
 
-    fn open_request(hub: &StreamHub, deposit: u64, expiry: u64) -> StreamOpenRequest {
+    fn open_request(hub: &StreamHub, deposit: u128, expiry: u64) -> StreamOpenRequest {
         let ch = hub.issue_challenge("v1/lines", NOW).unwrap();
         let salt = [7u8; 16];
         let fee = Amount::from_bits(500);
@@ -1347,7 +1347,7 @@ mod tests {
         }
     }
 
-    fn session(hub: &StreamHub, deposit: u64) -> (String, Hash32) {
+    fn session(hub: &StreamHub, deposit: u128) -> (String, Hash32) {
         let req = open_request(hub, deposit, NOW + 3_600);
         let (res, channel_id) = hub.check_open(&req, NOW).unwrap();
         let id = hub
@@ -1367,7 +1367,7 @@ mod tests {
         (id, channel_id)
     }
 
-    fn voucher(channel_id: Hash32, bits: u64) -> String {
+    fn voucher(channel_id: Hash32, bits: u128) -> String {
         PayChanVoucher::sign_tick(
             &devnet_chain(),
             &PAYER_SEED,

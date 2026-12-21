@@ -106,7 +106,7 @@ fn spawn_daemon(test_name: &str, data_dir: &Path) -> DaemonGuard {
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = env::temp_dir().join(format!("xcr_gateway_relay_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
     dir
 }
 
@@ -117,7 +117,7 @@ fn balance(wallet: &Path, node: SocketAddr) -> Amount {
     }
 }
 
-fn xcr(n: u64) -> Amount {
+fn xcr(n: u128) -> Amount {
     Amount::from_credits(n).unwrap()
 }
 
@@ -216,19 +216,28 @@ fn a_payment_texted_to_a_relay_settles_and_waits_out_an_outage() {
         if i < last {
             assert!(json.contains("waiting_for_parts"), "{json}");
         } else {
-            assert!(json.contains(r#""status":"accepted""#), "{json}");
+            assert!(
+                json.contains(r#""status":"accepted""#) || json.contains(r#""status":"pending""#),
+                "{json}"
+            );
         }
     }
-    assert_eq!(
-        balance(&shop_w, node),
-        shop_start.checked_add(xcr(3)).unwrap()
-    );
-    let (_, status) = http_request(
-        relay,
-        "GET",
-        &format!("/api/relay-status?id={}", code.id.to_hex()),
-    )
-    .unwrap();
+    let want_first = shop_start.checked_add(xcr(3)).unwrap();
+    let mut status = String::new();
+    for _ in 0..40 {
+        let (_, st) = http_request(
+            relay,
+            "GET",
+            &format!("/api/relay-status?id={}", code.id.to_hex()),
+        )
+        .unwrap();
+        status = st;
+        if balance(&shop_w, node) == want_first && status.contains(r#""settled":true"#) {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert_eq!(balance(&shop_w, node), want_first);
     assert!(status.contains(r#""settled":true"#), "{status}");
     // Junk is turned away.
     let (status, json) = post_form(relay, "/api/relay", "Body=hello");
@@ -268,10 +277,16 @@ fn a_payment_texted_to_a_relay_settles_and_waits_out_an_outage() {
         xcr_consensus::NetworkProfile::LocalDevnet,
     );
     assert_eq!(back.queued(), 1);
-    assert_eq!(back.retry_queue(), 1);
+    let mut settled = 0usize;
+    let want_second = shop_start.checked_add(xcr(5)).unwrap();
+    for _ in 0..40 {
+        settled += back.retry_queue();
+        if back.queued() == 0 && balance(&shop_w, node) == want_second {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(settled >= 1, "expected queued relay tx to settle");
     assert_eq!(back.queued(), 0);
-    assert_eq!(
-        balance(&shop_w, node),
-        shop_start.checked_add(xcr(5)).unwrap()
-    );
+    assert_eq!(balance(&shop_w, node), want_second);
 }

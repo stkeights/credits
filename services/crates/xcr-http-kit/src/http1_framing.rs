@@ -126,7 +126,7 @@ pub fn is_http_1_1(raw_http: &str) -> bool {
 }
 
 /// Largest response head [`HttpResponseStream`] reads.
-const MAX_RESPONSE_HEAD_BYTES: usize = 16 * 1024;
+const MAX_RESPONSE_HEAD_BYTES: usize = 32 * 1024;
 /// Largest total trailer section [`HttpResponseStream`] reads after the terminating `0` chunk.
 const MAX_CHUNK_TRAILERS_BYTES: usize = 8 * 1024;
 
@@ -513,13 +513,15 @@ pub fn check_csrf_request_allowed(raw_http: &str, expected_token: &str) -> bool 
 }
 
 /// Largest request head (request line and headers) the gateway reads.
-pub const MAX_HEAD_BYTES: usize = 16 * 1024;
+/// Sized to hold a `SLH-DSA-256s` voucher/payment header (`~60 KiB` hex) plus ordinary headers.
+pub const MAX_HEAD_BYTES: usize = 96 * 1024;
 /// Most header lines a request may carry, not counting the request line.
 pub const MAX_HEADER_LINES: usize = 64;
 /// Longest single line in the request head (the request line or one header), not counting CRLF.
 pub const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
-/// Longest `X-Credits-Stream-Voucher` header line (hybrid ML-DSA-65 + Schnorr vouchers are ~10.8 KiB hex).
-const MAX_VOUCHER_HEADER_LINE_BYTES: usize = 12 * 1024;
+/// Longest `X-Credits-Stream-Voucher` or `X-XCR-Payment` header line (`HybridMlDsa87` vouchers are
+/// `~14.9 KiB` hex and `SLH-DSA-256s` vouchers are `~60 KiB` hex, plus URI metadata).
+pub const MAX_VOUCHER_HEADER_LINE_BYTES: usize = 80 * 1024;
 /// How long a client has to finish the request head. Counted from the same instant as
 /// [`REQUEST_DEADLINE`], and never allowed to run longer than that total.
 pub const HEADER_DEADLINE: Duration = Duration::from_secs(5);
@@ -569,19 +571,34 @@ fn is_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
+fn is_voucher_header_line(line: &[u8]) -> bool {
+    const VOUCHER_PREFIXES: [&[u8]; 2] = [b"x-credits-stream-voucher:", b"x-xcr-payment:"];
+    VOUCHER_PREFIXES.iter().any(|prefix| {
+        line.len() >= prefix.len() && line[..prefix.len()].eq_ignore_ascii_case(prefix)
+    })
+}
+
 fn header_line_cap(line: &[u8]) -> usize {
-    const PREFIX: &[u8] = b"x-credits-stream-voucher:";
-    if line.len() >= PREFIX.len() && line[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+    if is_voucher_header_line(line) {
         MAX_VOUCHER_HEADER_LINE_BYTES
     } else {
         MAX_HEADER_LINE_BYTES
     }
 }
 
-/// True when a line of the request head, or the unfinished line if the head has not ended, is
-/// longer than its cap ([`MAX_HEADER_LINE_BYTES`], or [`MAX_VOUCHER_HEADER_LINE_BYTES`] for a
-/// hybrid PQ `X-Credits-Stream-Voucher` header). Bytes after the header terminator are the body.
-fn header_line_exceeds_cap(raw: &[u8]) -> bool {
+fn header_line_limit_error(line: &[u8]) -> &'static str {
+    if is_voucher_header_line(line) {
+        "a voucher header line exceeds 80 KiB"
+    } else {
+        "a header line exceeds 8 KiB"
+    }
+}
+
+/// Returns the rejection message when a line of the request head, or the unfinished line if the
+/// head has not ended, is longer than its cap ([`MAX_HEADER_LINE_BYTES`], or
+/// [`MAX_VOUCHER_HEADER_LINE_BYTES`] for a PQ `X-Credits-Stream-Voucher` / `X-XCR-Payment`
+/// header). Bytes after the header terminator are the body.
+fn header_line_exceeds_cap(raw: &[u8]) -> Option<&'static str> {
     let head = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -593,7 +610,7 @@ fn header_line_exceeds_cap(raw: &[u8]) -> bool {
         if head[i] == b'\r' && head[i + 1] == b'\n' {
             let line = &head[start..i];
             if line.len() > header_line_cap(line) {
-                return true;
+                return Some(header_line_limit_error(line));
             }
             i += 2;
             start = i;
@@ -602,7 +619,7 @@ fn header_line_exceeds_cap(raw: &[u8]) -> bool {
         i += 1;
     }
     let tail = &head[start..];
-    tail.len() > header_line_cap(tail)
+    (tail.len() > header_line_cap(tail)).then(|| header_line_limit_error(tail))
 }
 
 fn head_lines(head: &[u8]) -> Option<Vec<&[u8]>> {
@@ -654,7 +671,7 @@ fn parse_request_head(head: &[u8]) -> Result<RequestHead, Rejection> {
         if line.len() > header_line_cap(line) {
             return Err((
                 "431 Request Header Fields Too Large",
-                "a header line exceeds 8 KiB",
+                header_line_limit_error(line),
             ));
         }
         if i == 0 {
@@ -731,7 +748,7 @@ pub(crate) fn read_http_request(stream: &mut TcpStream, max_bytes: usize) -> Htt
 ///
 /// `header_within` and `request_within` are measured from the call. The head and the body share
 /// `request_within`; the head may also end sooner at `header_within`. The connection thread
-/// passes the accept instant to [`read_http_request_since`] so that clock starts when the
+/// passes the accept instant to `read_http_request_since` so that clock starts when the
 /// socket is accepted.
 pub fn read_http_request_within(
     stream: &mut TcpStream,
@@ -828,11 +845,8 @@ pub(crate) fn read_http_request_parts_since(
         if expected_total.is_some() {
             continue;
         }
-        if header_line_exceeds_cap(&raw) {
-            return HttpReadPartsOutcome::Reject(
-                "431 Request Header Fields Too Large",
-                "a header line exceeds 8 KiB",
-            );
+        if let Some(reason) = header_line_exceeds_cap(&raw) {
+            return HttpReadPartsOutcome::Reject("431 Request Header Fields Too Large", reason);
         }
 
         let scan_from = prev_len.saturating_sub(3);
@@ -840,7 +854,7 @@ pub(crate) fn read_http_request_parts_since(
             if raw.len() > head_cap {
                 return HttpReadPartsOutcome::Reject(
                     "431 Request Header Fields Too Large",
-                    "HTTP headers exceed 16 KiB limit",
+                    "HTTP headers exceed 96 KiB limit",
                 );
             }
             continue;
@@ -849,7 +863,7 @@ pub(crate) fn read_http_request_parts_since(
         if hdr_end > head_cap {
             return HttpReadPartsOutcome::Reject(
                 "431 Request Header Fields Too Large",
-                "HTTP headers exceed 16 KiB limit",
+                "HTTP headers exceed 96 KiB limit",
             );
         }
         let head = match parse_request_head(&raw[..hdr_end]) {
@@ -1226,7 +1240,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let srv = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            read_http_request(&mut s, 64 * 1024)
+            read_http_request(&mut s, 256 * 1024)
         });
         let mut cli = TcpStream::connect(addr).unwrap();
         cli.write_all(raw_req).unwrap();
@@ -1275,19 +1289,96 @@ mod tests {
         assert!(took < ms(1_000), "{took:?}");
         drop(cli);
 
-        let pad = "b".repeat(MAX_HEADER_LINE_BYTES - "X-A: ".len());
-        let raw = format!("GET / HTTP/1.1\r\nX-A: {pad}\r\nX-B: {pad}\r\n\r\n");
+        let mut raw = String::from("GET / HTTP/1.1\r\n");
+        for i in 0..13 {
+            let prefix = format!("X-Pad-{i:02}: ");
+            let pad = "b".repeat(MAX_HEADER_LINE_BYTES - prefix.len());
+            raw.push_str(&prefix);
+            raw.push_str(&pad);
+            raw.push_str("\r\n");
+        }
+        raw.push_str("\r\n");
         let outcome = exchange(&raw);
         assert!(
             matches!(
                 outcome,
                 HttpReadOutcome::Reject(
                     "431 Request Header Fields Too Large",
-                    "HTTP headers exceed 16 KiB limit"
+                    "HTTP headers exceed 96 KiB limit"
                 )
             ),
             "{outcome:?}"
         );
+    }
+
+    #[test]
+    fn slh_dsa_256s_voucher_and_payment_headers_pass_while_oversized_and_ordinary_headers_reject_431()
+     {
+        assert_eq!(MAX_HEAD_BYTES, 96 * 1024);
+        assert_eq!(MAX_HEADER_LINE_BYTES, 8 * 1024);
+        assert_eq!(MAX_VOUCHER_HEADER_LINE_BYTES, 80 * 1024);
+
+        let slh_voucher_val = format!("xcrchan1_{}", "a".repeat(62 * 1024));
+        for hdr_name in [
+            "X-Credits-Stream-Voucher",
+            "x-credits-stream-voucher",
+            "X-XCR-Payment",
+            "x-xcr-payment",
+        ] {
+            let req = format!(
+                "GET /proxy/v1/chat HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n{hdr_name}: {slh_voucher_val}\r\n\r\n"
+            );
+            assert!(
+                matches!(exchange(&req), HttpReadOutcome::Request(_)),
+                "~62 KiB SLH-DSA-256s {hdr_name} header must pass framing"
+            );
+
+            let exact_prefix = format!("{hdr_name}: ");
+            let exact = format!(
+                "GET /proxy/v1/chat HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n{exact_prefix}{}\r\n\r\n",
+                "b".repeat(MAX_VOUCHER_HEADER_LINE_BYTES - exact_prefix.len())
+            );
+            assert!(
+                matches!(exchange(&exact), HttpReadOutcome::Request(_)),
+                "exact 80 KiB {hdr_name} header must pass framing"
+            );
+
+            let over = format!(
+                "GET /proxy/v1/chat HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n{exact_prefix}{}\r\n\r\n",
+                "c".repeat(MAX_VOUCHER_HEADER_LINE_BYTES - exact_prefix.len() + 1)
+            );
+            let outcome = exchange(&over);
+            assert!(
+                matches!(
+                    outcome,
+                    HttpReadOutcome::Reject(
+                        "431 Request Header Fields Too Large",
+                        "a voucher header line exceeds 80 KiB"
+                    )
+                ),
+                "> 80 KiB {hdr_name} header must be rejected with 431, got {outcome:?}"
+            );
+        }
+
+        // Ordinary non-voucher headers remain strictly capped at 8 KiB.
+        for ordinary_name in ["X-Ordinary", "Authorization"] {
+            let prefix = format!("{ordinary_name}: ");
+            let over = format!(
+                "GET /proxy/v1/chat HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n{prefix}{}\r\n\r\n",
+                "d".repeat(MAX_HEADER_LINE_BYTES - prefix.len() + 1)
+            );
+            let outcome = exchange(&over);
+            assert!(
+                matches!(
+                    outcome,
+                    HttpReadOutcome::Reject(
+                        "431 Request Header Fields Too Large",
+                        "a header line exceeds 8 KiB"
+                    )
+                ),
+                "> 8 KiB ordinary {ordinary_name} header must be rejected with 431, got {outcome:?}"
+            );
+        }
     }
 
     #[test]

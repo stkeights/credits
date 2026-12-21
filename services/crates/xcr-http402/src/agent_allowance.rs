@@ -10,13 +10,13 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use xcr_consensus::NetworkProfile;
-use xcr_crypto::{domain_hash, os_random_16};
+use xcr_crypto::{PublicKey, SignatureScheme, domain_hash, os_random_16};
 use xcr_http_kit::{json_escape, percent_decode, query_param};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{
-    PayChanVoucher, ZeroizingSeed, hex_decode_array, paychan_reclaim_opens_at, sign_paychan_open,
-    sign_paychan_reclaim,
+    PayChanVoucher, ZeroizingSeed, hex_decode_array, paychan_open_signing_digest,
+    paychan_reclaim_digest, paychan_reclaim_opens_at, paychan_tick_digest, sign_self_contained,
 };
 
 use crate::channel_accounting::{StreamChallenge, StreamOpenRequest, StreamTerms};
@@ -54,9 +54,12 @@ pub struct ScopedAgentPolicy {
 impl Default for ScopedAgentPolicy {
     fn default() -> Self {
         Self {
-            max_per_call: Amount::from_chips(50).unwrap_or(Amount::from_bits(500_000)),
-            max_per_day: Amount::from_credits(5).unwrap_or(Amount::from_bits(5_000_000)),
-            confirm_above: Amount::from_chips(10).unwrap_or(Amount::from_bits(100_000)),
+            max_per_call: Amount::from_chips(50)
+                .unwrap_or(Amount::from_bits(50 * xcr_primitives::BITS_PER_CHIP)),
+            max_per_day: Amount::from_credits(5)
+                .unwrap_or(Amount::from_bits(5 * xcr_primitives::BITS_PER_CREDIT)),
+            confirm_above: Amount::from_chips(10)
+                .unwrap_or(Amount::from_bits(10 * xcr_primitives::BITS_PER_CHIP)),
             max_paid_calls_per_minute: 30,
             allowed_recipients: BTreeSet::new(),
             paused: false,
@@ -111,7 +114,7 @@ pub struct AgentStreamChannel {
     /// The seller's terms when the channel was opened: every voucher is priced by these.
     pub terms: StreamTerms,
     /// The cumulative amount of the highest voucher signed so far, in bits.
-    pub signed_bits: u64,
+    pub signed_bits: u128,
 }
 
 /// Scoped AI-Agent wallet engine exposed to local MCP clients (`POST /mcp`).
@@ -176,7 +179,7 @@ impl ScopedAgentAccount {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            let bits = || v.parse::<u64>().ok().map(Amount::from_bits);
+            let bits = || v.parse::<u128>().ok().map(Amount::from_bits);
             match k {
                 "max_per_call_bits" => {
                     if let Some(a) = bits() {
@@ -545,11 +548,51 @@ impl ScopedAgentAccount {
     pub fn account_address(&self) -> Option<Address> {
         self.agent_seed
             .as_ref()
-            .map(|s| xcr_sdk::account_keypair(s.as_bytes()).address())
+            .map(|s| xcr_wallet::key_change::resolve_active_account_for_seed(s.as_bytes()).0)
     }
 
+    /// Weight-scaled contract fee for `OpenPayChannel` given `scheme`'s maximum canonical wire
+    /// signature size (including `SLH-DSA-256s` `0x07` `29,857 B`), computed via `xcr-protocol`'s
+    /// canonical `xcr_state_transition::weight_scaled_fee`.
+    pub fn stream_open_fee_for_scheme(scheme: SignatureScheme) -> Amount {
+        let probe_sig = vec![0u8; xcr_crypto::max_signature_bytes_for_scheme(scheme)];
+        let probe = NodeRpcRequest::OpenPayChannel {
+            channel_id: Hash32::ZERO,
+            payer: Address::default(),
+            payer_pubkey: PublicKey {
+                scheme,
+                merkle_root: Hash32::ZERO,
+            },
+            payee: Address::default(),
+            deposit: Amount::from_bits(1),
+            fee: Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS),
+            expiry_unix: 1,
+            salt: [0u8; 16],
+            signature_bytes: probe_sig,
+        };
+        xcr_state_transition::weight_scaled_fee(&probe, xcr_primitives::MIN_BASE_FEE_BITS)
+    }
+
+    /// Weight-scaled contract fee for `OpenPayChannel` for this agent's active keypair signature
+    /// suite (honoring rotated keys such as `SLH-DSA-256s`), falling back to `ACCOUNT_SCHEME`
+    /// when no signing seed is loaded.
+    pub fn stream_open_fee_for_account(&self) -> Amount {
+        let scheme = self
+            .agent_seed
+            .as_ref()
+            .map_or(xcr_sdk::ACCOUNT_SCHEME, |s| {
+                xcr_wallet::key_change::resolve_active_account_for_seed(s.as_bytes())
+                    .1
+                    .public_key()
+                    .scheme
+            });
+        Self::stream_open_fee_for_scheme(scheme)
+    }
+
+    /// Weight-scaled contract fee for `OpenPayChannel` using the genesis `ACCOUNT_SCHEME`
+    /// hybrid post-quantum signature size.
     pub fn stream_open_fee() -> Amount {
-        Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS)
+        Self::stream_open_fee_for_scheme(xcr_sdk::ACCOUNT_SCHEME)
     }
 
     pub fn check_stream_challenge(
@@ -579,7 +622,7 @@ impl ScopedAgentAccount {
                 Amount::from_bits(challenge.min_deposit_bits).format_symbolic()
             ));
         }
-        let total = deposit.saturating_add(Self::stream_open_fee());
+        let total = deposit.saturating_add(self.stream_open_fee_for_account());
         if total > self.policy.max_per_call {
             return Err(format!(
                 "channel deposit {} (plus fee) exceeds per-call cap {}",
@@ -614,7 +657,8 @@ impl ScopedAgentAccount {
             return Err("no scoped agent key loaded".to_owned());
         }
         self.check_rate(now)?;
-        let total = deposit.saturating_add(Self::stream_open_fee());
+        let initial_fee = self.stream_open_fee_for_account();
+        let total = deposit.saturating_add(initial_fee);
         let key = Hash32(
             domain_hash(
                 "XCR.GW.AGENT.APPROVAL.V1",
@@ -640,7 +684,9 @@ impl ScopedAgentAccount {
         let payee = hex_decode_array::<32>(&challenge.payee)
             .map(Address::from_bytes)
             .ok_or("stream challenge payee is not a 64-hex pocket address")?;
-        if xcr_sdk::account_keypair(seed.as_bytes()).address() == payee {
+        let (payer, mut payer_kp, _) =
+            xcr_wallet::key_change::resolve_active_account_for_seed(seed.as_bytes());
+        if payer == payee {
             return Err("refusing to open a channel to the agent's own pocket".to_owned());
         }
         // Retain every channel during its expiry + 3-day seller grace period AND any channel that
@@ -655,20 +701,46 @@ impl ScopedAgentAccount {
                     .to_owned(),
             );
         }
-        let fee = Self::stream_open_fee();
         let expiry_unix = now
             .saturating_add(challenge.min_channel_ttl_secs)
             .saturating_add(self.stream_channel_extra_secs);
         let salt = os_random_16();
-        let (_, payer_pubkey, channel_id, sig) = sign_paychan_open(
-            &self.network.chain_domain(),
-            seed.as_bytes(),
-            &payee,
-            deposit,
-            fee,
-            expiry_unix,
-            salt,
-        );
+        let payer_pubkey = payer_kp.public_key();
+        let chain = self.network.chain_domain();
+        let mut fee = Self::stream_open_fee_for_scheme(payer_pubkey.scheme);
+        let mut channel_id = Hash32::ZERO;
+        let mut sig = Vec::new();
+        for _ in 0..3 {
+            channel_id = paychan_open_signing_digest(
+                &chain,
+                &payer,
+                &payee,
+                deposit,
+                fee,
+                expiry_unix,
+                &salt,
+            );
+            sig = sign_self_contained(&mut payer_kp, channel_id.as_bytes());
+            let wire_req = NodeRpcRequest::OpenPayChannel {
+                channel_id,
+                payer,
+                payer_pubkey,
+                payee,
+                deposit,
+                fee,
+                expiry_unix,
+                salt,
+                signature_bytes: sig.clone(),
+            };
+            let needed = xcr_state_transition::weight_scaled_fee(
+                &wire_req,
+                xcr_primitives::MIN_BASE_FEE_BITS,
+            );
+            if fee >= needed {
+                break;
+            }
+            fee = needed;
+        }
         self.spent_today = self.spent_today.saturating_add(deposit).saturating_add(fee);
         self.calls_paid_today = self.calls_paid_today.saturating_add(1);
         self.recent_payments.push_back(now);
@@ -739,12 +811,18 @@ impl ScopedAgentAccount {
             ));
         }
         ch.signed_bits = cumulative;
-        let voucher = PayChanVoucher::sign_tick(
+        let (_, mut active_kp, _) =
+            xcr_wallet::key_change::resolve_active_account_for_seed(seed.as_bytes());
+        let tick_msg = paychan_tick_digest(
             &self.network.chain_domain(),
-            seed.as_bytes(),
-            *channel_id,
+            channel_id,
             Amount::from_bits(cumulative),
         );
+        let voucher = PayChanVoucher {
+            channel_id: *channel_id,
+            cumulative_amount: Amount::from_bits(cumulative),
+            signature_bytes: sign_self_contained(&mut active_kp, tick_msg.as_bytes()),
+        };
         self.stream_vouchers.insert(*channel_id, voucher.to_uri());
         let _ = self.save_state();
         Ok(voucher)
@@ -755,8 +833,10 @@ impl ScopedAgentAccount {
             .agent_seed
             .as_ref()
             .ok_or_else(|| "no scoped agent key loaded".to_owned())?;
-        let signature_bytes =
-            sign_paychan_reclaim(&self.network.chain_domain(), seed.as_bytes(), channel_id);
+        let (_, mut active_kp, _) =
+            xcr_wallet::key_change::resolve_active_account_for_seed(seed.as_bytes());
+        let reclaim_msg = paychan_reclaim_digest(&self.network.chain_domain(), channel_id);
+        let signature_bytes = sign_self_contained(&mut active_kp, reclaim_msg.as_bytes());
         for _ in 0..2 {
             let resp = rpc_call(
                 self.node_addr,
@@ -972,26 +1052,6 @@ fn parse_persisted_stream_channel(line: &str) -> Option<(AgentStreamChannel, Opt
         voucher_uri,
     ))
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `ScopedAgentAccount` (docs/NAMING_MIGRATION.md)"
-)]
-pub type ScopedAgentPocket = ScopedAgentAccount;
-#[allow(dead_code, clippy::too_many_arguments)]
-impl ScopedAgentAccount {
-    #[deprecated(
-        since = "0.5.8",
-        note = "renamed to `account_address` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub fn pocket_address(&self) -> Option<Address> {
-        Self::account_address(self)
-    }
-}
-// xcr-rename: keep-end
 
 #[cfg(test)]
 mod tests {
@@ -1242,5 +1302,24 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stream_open_fee_scales_with_active_signature_scheme_including_slh_dsa_256s() {
+        let hybrid65_fee = ScopedAgentAccount::stream_open_fee_for_scheme(
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+        );
+        let slh256s_fee =
+            ScopedAgentAccount::stream_open_fee_for_scheme(SignatureScheme::SlhDsa256s);
+        assert_eq!(hybrid65_fee, ScopedAgentAccount::stream_open_fee());
+        assert!(
+            hybrid65_fee.bits() >= xcr_primitives::MIN_BASE_FEE_BITS * 11,
+            "hybrid65 open fee must cover ~5.5 KB envelope: {hybrid65_fee}"
+        );
+        assert!(
+            slh256s_fee.bits() >= xcr_primitives::MIN_BASE_FEE_BITS * 59,
+            "SLH-DSA-256s open fee must cover ~30 KB envelope: {slh256s_fee}"
+        );
+        assert!(slh256s_fee > hybrid65_fee);
     }
 }

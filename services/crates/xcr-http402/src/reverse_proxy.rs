@@ -24,8 +24,9 @@ pub const DEFAULT_PROXY_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_MAX_PROXY_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// Default mount prefix on the public gateway listener (`"/proxy"`).
 pub const DEFAULT_PROXY_MOUNT_PREFIX: &str = "/proxy";
-/// Default per-request price in bits (`100` bits) when `--proxy-upstream` is configured.
-pub const DEFAULT_PROXY_PRICE_BITS: u64 = 100;
+/// Default per-request price in bits (`10 * MIN_BASE_FEE_BITS` = `100_000_000` bits = `0.0001 XCR`)
+/// when `--proxy-upstream` is configured.
+pub const DEFAULT_PROXY_PRICE_BITS: u128 = xcr_primitives::MIN_BASE_FEE_BITS * 10;
 
 /// Trusted upstream header carrying the verified settled or deducted amount in bits.
 pub const HEADER_PAID_BITS: &str = "X-Credits-Paid-Bits";
@@ -313,7 +314,7 @@ impl PaidProxyConfig {
             ProxyError::InvalidRequest(format!("expected `/path=bits`, got `{spec}`"))
         })?;
         let route = normalize_route_prefix(raw_route.trim())?;
-        let bits: u64 = raw_bits.trim().parse().map_err(|_| {
+        let bits: u128 = raw_bits.trim().parse().map_err(|_| {
             ProxyError::InvalidRequest(format!(
                 "route price bits must be a positive integer, got `{}`",
                 raw_bits.trim()
@@ -482,7 +483,7 @@ pub fn forward_paid_request(
     path_and_query: &str,
     client_headers: &[(String, String)],
     body: &[u8],
-    paid_bits: u64,
+    paid_bits: u128,
     payment_id: &str,
     payment_mode: PaymentMode,
 ) -> Result<ProxiedHttpResponse, ProxyError> {

@@ -9,7 +9,7 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use xcr_http_kit::{HttpResponseStream, extract_json_u64, http_exchange};
+use xcr_http_kit::{HttpResponseStream, extract_json_u128, http_exchange};
 use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::hex_decode_array;
 use xcr_sdk::http_client::json_string_field;
@@ -32,7 +32,7 @@ pub struct PaidStream {
     pub units_received: u64,
     pub vouchers_sent: u64,
     /// The cumulative amount of the last voucher signed, in bits: all the seller can claim.
-    pub signed_bits: u64,
+    pub signed_bits: u128,
     /// True if the stream ran to its clean end; false if it was cut or stopped early.
     pub complete: bool,
     pub session: String,
@@ -77,7 +77,7 @@ pub fn open_session(gateway: SocketAddr, req: &StreamOpenRequest) -> Result<Stri
 }
 
 /// Posts a voucher. Returns the bits the seller now counts as paid in this session.
-pub fn post_voucher(gateway: SocketAddr, session: &str, voucher_uri: &str) -> Result<u64, String> {
+pub fn post_voucher(gateway: SocketAddr, session: &str, voucher_uri: &str) -> Result<u128, String> {
     let (code, _, body) = http_exchange(
         gateway,
         "POST",
@@ -89,7 +89,7 @@ pub fn post_voucher(gateway: SocketAddr, session: &str, voucher_uri: &str) -> Re
     if code != 200 {
         return Err(format!("voucher refused ({code}): {body}"));
     }
-    extract_json_u64(&body, "paid_bits").ok_or_else(|| format!("no paid_bits in: {body}"))
+    extract_json_u128(&body, "paid_bits").ok_or_else(|| format!("no paid_bits in: {body}"))
 }
 
 /// `GET /api/402/stream/status` for `session`.

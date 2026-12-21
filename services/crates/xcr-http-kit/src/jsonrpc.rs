@@ -20,6 +20,96 @@ use xcr_state::{StateLeaf, verify_account_inclusion_proof};
 
 use crate::json::{extract_json_id, extract_json_str, extract_json_u64, json_escape};
 
+/// Returns `true` iff `req` is a stateless, cryptographically signed Mainnet user/contract
+/// transaction admitted for broadcast via `xcr_sendRawTransaction`.
+///
+/// Strictly blocks privileged admin/node-local RPCs (`ShutdownDaemon`,
+/// `UnlockGenesisWithHeaders`, `SeedNodeReleaseChunk`, `SubmitLocalityBridgeCommit`,
+/// `WithAdminToken`, `WithCookie`), read-only queries, and unauthenticated directory/announcement
+/// helpers.
+pub fn is_admitted_raw_transaction(req: &NodeRpcRequest) -> bool {
+    matches!(
+        req,
+        NodeRpcRequest::SubmitBulletproofFastPay { .. }
+            | NodeRpcRequest::ClaimStealthUtxo { .. }
+            | NodeRpcRequest::ClaimStealthUtxoV3 { .. }
+            | NodeRpcRequest::PqPoolTransact { .. }
+            | NodeRpcRequest::SubmitEraMigrationRevival { .. }
+            | NodeRpcRequest::SubmitEmergencyPoolExit { .. }
+            | NodeRpcRequest::LockHtlc { .. }
+            | NodeRpcRequest::ClaimHtlc { .. }
+            | NodeRpcRequest::RefundHtlc { .. }
+            | NodeRpcRequest::OpenPayChannel { .. }
+            | NodeRpcRequest::ClosePayChannel { .. }
+            | NodeRpcRequest::ClosePayChannelSubBit { .. }
+            | NodeRpcRequest::ReclaimPayChannel { .. }
+            | NodeRpcRequest::CashOrCancelCheck { .. }
+            | NodeRpcRequest::CashOrCancelMeteredCheck { .. }
+            | NodeRpcRequest::PostSwapOffer { .. }
+            | NodeRpcRequest::AcceptSwapOffer { .. }
+            | NodeRpcRequest::CancelSwapOffer { .. }
+            | NodeRpcRequest::LockScriptVault { .. }
+            | NodeRpcRequest::SpendScriptVault { .. }
+            | NodeRpcRequest::ExecuteLimitedKey { .. }
+            | NodeRpcRequest::AdjustLimitedKey(..)
+            | NodeRpcRequest::IssueToken { .. }
+            | NodeRpcRequest::SendToken { .. }
+            | NodeRpcRequest::CreateGroupPledge { .. }
+            | NodeRpcRequest::JoinGroupPledge { .. }
+            | NodeRpcRequest::FinalizeGroupPledge { .. }
+            | NodeRpcRequest::CreateMilestonePledge { .. }
+            | NodeRpcRequest::VetoGroupPledge { .. }
+            | NodeRpcRequest::PlaceOrder { .. }
+            | NodeRpcRequest::CancelOrder { .. }
+            | NodeRpcRequest::ConvertingPayment { .. }
+            | NodeRpcRequest::TokenFeeTransfer { .. }
+            | NodeRpcRequest::RegisterOrTransferHandle { .. }
+            | NodeRpcRequest::ReleaseHandle { .. }
+            | NodeRpcRequest::ParallelLanePay { .. }
+            | NodeRpcRequest::ParallelLanePayV2 { .. }
+            | NodeRpcRequest::LaneAdvance { .. }
+            | NodeRpcRequest::ExecuteBundle { .. }
+            | NodeRpcRequest::IssueOrTransferDeed { .. }
+            | NodeRpcRequest::IssueOrRevokeEndorsement { .. }
+            | NodeRpcRequest::PollAction { .. }
+            | NodeRpcRequest::SubmitHolderSignal { .. }
+            | NodeRpcRequest::SetDepositFilter { .. }
+            | NodeRpcRequest::PoolLiquidity { .. }
+            | NodeRpcRequest::BestPriceSwap { .. }
+            | NodeRpcRequest::SubmitPriceReport { .. }
+            | NodeRpcRequest::LocalCurrencyPayment { .. }
+            | NodeRpcRequest::FreeDailyTransfer { .. }
+            | NodeRpcRequest::CreateHeldPayment { .. }
+            | NodeRpcRequest::ClaimOrReclaimHeldPayment { .. }
+            | NodeRpcRequest::CreateCancellableSend { .. }
+            | NodeRpcRequest::CancelCancellableSend { .. }
+            | NodeRpcRequest::RegisterCopilot { .. }
+            | NodeRpcRequest::CopilotCancelSend { .. }
+            | NodeRpcRequest::CreateDrop { .. }
+            | NodeRpcRequest::ClaimDrop { .. }
+            | NodeRpcRequest::ReclaimDrop { .. }
+            | NodeRpcRequest::BurnWithReceipt { .. }
+            | NodeRpcRequest::BindOrUseRestrictedKey { .. }
+            | NodeRpcRequest::BindTradeKey { .. }
+            | NodeRpcRequest::OpenOfflineAllowance { .. }
+            | NodeRpcRequest::ClaimOfflinePayment { .. }
+            | NodeRpcRequest::CloseOfflineAllowance { .. }
+            | NodeRpcRequest::RegisterGuardianKey(..)
+            | NodeRpcRequest::VaultDeposit(..)
+            | NodeRpcRequest::VaultQueueWithdrawal(..)
+            | NodeRpcRequest::VaultEmergencyCancel(..)
+            | NodeRpcRequest::SetLegacySplitPolicy(..)
+            | NodeRpcRequest::ProofOfLife(..)
+            | NodeRpcRequest::CancelLegacyClaim(..)
+            | NodeRpcRequest::RotateAccountKey(..)
+            | NodeRpcRequest::RegisterEscapeKey(..)
+            | NodeRpcRequest::ReplaceEscapeKey(..)
+            | NodeRpcRequest::CreateRecurringMandate { .. }
+            | NodeRpcRequest::PullRecurringMandate { .. }
+            | NodeRpcRequest::UndoOrCancelRecurringMandate { .. }
+    )
+}
+
 /// Handles a raw `POST /rpc` body and returns a valid `JSON-RPC 2.0` response string.
 pub fn handle_jsonrpc_post(body: &str, primary_node: SocketAddr) -> String {
     handle_jsonrpc_post_inner(body, primary_node, true)
@@ -94,6 +184,8 @@ fn handle_jsonrpc_post_inner(
                     daily_spent,
                     current_day,
                     key_record_commitment,
+                    public_key,
+                    last_touched_epoch,
                     epoch,
                     authenticated_root,
                     inclusion_proof_bytes,
@@ -108,6 +200,8 @@ fn handle_jsonrpc_post_inner(
                             daily_spent,
                             current_day,
                             key_record_commitment,
+                            public_key,
+                            last_touched_epoch,
                         },
                         &authenticated_root,
                     );
@@ -455,51 +549,7 @@ fn handle_jsonrpc_post_inner(
             let Some(decoded_req) = NodeRpcRequest::decode(&raw_bytes) else {
                 return rpc_err(&id_val, -32602, "malformed signed transaction packet");
             };
-            let is_stateless_user_tx = matches!(
-                decoded_req,
-                NodeRpcRequest::SubmitBulletproofFastPay { .. }
-                    | NodeRpcRequest::ClaimStealthUtxo { .. }
-                    | NodeRpcRequest::LockHtlc { .. }
-                    | NodeRpcRequest::ClaimHtlc { .. }
-                    | NodeRpcRequest::RefundHtlc { .. }
-                    | NodeRpcRequest::OpenPayChannel { .. }
-                    | NodeRpcRequest::ClosePayChannel { .. }
-                    | NodeRpcRequest::CashOrCancelCheck { .. }
-                    | NodeRpcRequest::LockScriptVault { .. }
-                    | NodeRpcRequest::SpendScriptVault { .. }
-                    | NodeRpcRequest::ExecuteLimitedKey { .. }
-                    | NodeRpcRequest::IssueToken { .. }
-                    | NodeRpcRequest::SendToken { .. }
-                    | NodeRpcRequest::CreateGroupPledge { .. }
-                    | NodeRpcRequest::JoinGroupPledge { .. }
-                    | NodeRpcRequest::FinalizeGroupPledge { .. }
-                    | NodeRpcRequest::PlaceOrder { .. }
-                    | NodeRpcRequest::CancelOrder { .. }
-                    | NodeRpcRequest::ConvertingPayment { .. }
-                    | NodeRpcRequest::TokenFeeTransfer { .. }
-                    | NodeRpcRequest::RegisterOrTransferHandle { .. }
-                    | NodeRpcRequest::ParallelLanePay { .. }
-                    | NodeRpcRequest::ExecuteBundle { .. }
-                    | NodeRpcRequest::IssueOrTransferDeed { .. }
-                    | NodeRpcRequest::IssueOrRevokeEndorsement { .. }
-                    | NodeRpcRequest::PollAction { .. }
-                    | NodeRpcRequest::SetDepositFilter { .. }
-                    | NodeRpcRequest::PoolLiquidity { .. }
-                    | NodeRpcRequest::BestPriceSwap { .. }
-                    | NodeRpcRequest::SubmitPriceReport { .. }
-                    | NodeRpcRequest::LocalCurrencyPayment { .. }
-                    | NodeRpcRequest::FreeDailyTransfer { .. }
-                    | NodeRpcRequest::CreateHeldPayment { .. }
-                    | NodeRpcRequest::ClaimOrReclaimHeldPayment { .. }
-                    | NodeRpcRequest::CreateDrop { .. }
-                    | NodeRpcRequest::ClaimDrop { .. }
-                    | NodeRpcRequest::ReclaimDrop { .. }
-                    | NodeRpcRequest::ReclaimPayChannel { .. }
-                    | NodeRpcRequest::ReleaseHandle { .. }
-                    | NodeRpcRequest::BurnWithReceipt { .. }
-                    | NodeRpcRequest::BindOrUseRestrictedKey { .. }
-            );
-            if !is_stateless_user_tx {
+            if !is_admitted_raw_transaction(&decoded_req) {
                 return rpc_err(
                     &id_val,
                     -32600,
@@ -540,6 +590,16 @@ fn handle_jsonrpc_post_inner(
                         amount.format_symbolic(),
                         new_state_root,
                         json_escape(&message)
+                    ),
+                ),
+                Ok(NodeRpcResponse::ContractPending {
+                    op_id,
+                    retry_after_ms,
+                }) => rpc_ok(
+                    &id_val,
+                    &format!(
+                        r#"{{"accepted":true,"pending":true,"tx_id":"{}","retry_after_ms":{}}}"#,
+                        op_id, retry_after_ms
                     ),
                 ),
                 Ok(NodeRpcResponse::StealthClaimReceipt {
@@ -617,5 +677,157 @@ mod tests {
                 "expected null id for {bad_id}: {out}"
             );
         }
+    }
+
+    #[test]
+    fn send_raw_transaction_whitelist_admits_signed_mainnet_user_rpcs_and_blocks_admin_rpcs() {
+        use xcr_p2p::{rpc_key_rotation, rpc_node_update};
+        use xcr_primitives::{Amount, EpochId};
+
+        let pk = xcr_sdk::account_keypair(&[0x11; 32]).public_key();
+        let addr = pk.to_address();
+
+        let admitted = [
+            NodeRpcRequest::PqPoolTransact {
+                tx_bytes: vec![1, 2, 3],
+            },
+            NodeRpcRequest::PostSwapOffer {
+                offer_bytes: vec![4, 5, 6],
+            },
+            NodeRpcRequest::AcceptSwapOffer {
+                offer_id: Hash32::ZERO,
+                taker: addr,
+                taker_pubkey: pk,
+                fee: Amount::ZERO,
+                signature_bytes: Vec::new(),
+            },
+            NodeRpcRequest::CancelSwapOffer {
+                offer_id: Hash32::ZERO,
+                maker: addr,
+                maker_pubkey: pk,
+                fee: Amount::ZERO,
+                signature_bytes: Vec::new(),
+            },
+            NodeRpcRequest::SubmitHolderSignal {
+                signal_bytes: vec![7, 8, 9],
+            },
+            NodeRpcRequest::RotateAccountKey(rpc_key_rotation::KeyRotationWire {
+                account: addr,
+                generation: 1,
+                previous_pubkey: pk,
+                new_pubkey: pk,
+                effective_epoch: EpochId(1),
+                outgoing_sig: Some(Vec::new()),
+                escape: None,
+                new_key_pop_sig: Vec::new(),
+            }),
+            NodeRpcRequest::RegisterEscapeKey(rpc_key_rotation::EscapeKeyRegistrationWire {
+                tx_id: Hash32::ZERO,
+                account: addr,
+                pubkey: pk,
+                escape_root: Hash32::ZERO,
+                fee: Amount::ZERO,
+                escape_signed_only: false,
+                sig: Vec::new(),
+            }),
+            NodeRpcRequest::ReplaceEscapeKey(rpc_key_rotation::EscapeKeyReplacementWire {
+                tx_id: Hash32::ZERO,
+                account: addr,
+                old_escape_root: Hash32::ZERO,
+                new_escape_root: Hash32::ZERO,
+                fee: Amount::ZERO,
+                escape_sig_slot: 0,
+                escape_sig: Vec::new(),
+            }),
+            NodeRpcRequest::CashOrCancelMeteredCheck {
+                is_cancel: false,
+                check_bytes: Vec::new(),
+                check_id: Hash32::ZERO,
+                actor_pubkey: pk,
+                actual_amount: Amount::ZERO,
+                reading_amount: Amount::ZERO,
+                reading_sig: Vec::new(),
+                actor_sig: Vec::new(),
+            },
+            NodeRpcRequest::SubmitEraMigrationRevival {
+                tx_id: Hash32::ZERO,
+                source_era: 0,
+                note_position: 0,
+                nullifier: Hash32::ZERO,
+                archive_root: Hash32::ZERO,
+                revival_proof_bytes: Vec::new(),
+                new_encrypted_note: Vec::new(),
+                fee: Amount::ZERO,
+            },
+            NodeRpcRequest::SubmitEmergencyPoolExit {
+                tx_id: Hash32::ZERO,
+                proof_suite_id: 3,
+                era: 0,
+                note_position: 0,
+                nullifier: Hash32::ZERO,
+                recipient: addr,
+                amount: Amount::ZERO,
+                fee: Amount::ZERO,
+                exit_proof_bytes: Vec::new(),
+            },
+        ];
+        for req in &admitted {
+            assert!(
+                is_admitted_raw_transaction(req),
+                "signed Mainnet user RPC must be admitted: {req:?}"
+            );
+        }
+
+        let blocked = [
+            NodeRpcRequest::ShutdownDaemon,
+            NodeRpcRequest::UnlockGenesisWithHeaders {
+                headers: Vec::new(),
+            },
+            NodeRpcRequest::SeedNodeReleaseChunk(rpc_node_update::SeedNodeReleaseChunkWire {
+                manifest_text: String::new(),
+                target: String::new(),
+                chunk_index: 0,
+                total_chunks: 1,
+                chunk_bytes: vec![1],
+                merkle_proof: Vec::new(),
+            }),
+            NodeRpcRequest::SubmitLocalityBridgeCommit {
+                source_zone_id: 1,
+                target_zone_id: 2,
+                source_epoch: EpochId(1),
+                burned_on_source: Amount::ZERO,
+                claimable_on_target: Amount::ZERO,
+                stark_state_root: Hash32::ZERO,
+                target_locator_bytes: Vec::new(),
+            },
+            NodeRpcRequest::WithAdminToken {
+                token: [0u8; 32],
+                inner: Box::new(NodeRpcRequest::ShutdownDaemon),
+            },
+            NodeRpcRequest::WithCookie {
+                cookie: [0u8; 8],
+                inner: Box::new(NodeRpcRequest::GetStatus),
+            },
+            NodeRpcRequest::GetStatus,
+        ];
+        for req in &blocked {
+            assert!(
+                !is_admitted_raw_transaction(req),
+                "privileged admin or non-tx RPC must be strictly blocked: {req:?}"
+            );
+        }
+
+        // End-to-end JSON-RPC handler rejects encoded ShutdownDaemon with -32600 without network I/O.
+        let dummy: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let shutdown_hex = hex_encode(&NodeRpcRequest::ShutdownDaemon.encode());
+        let resp = handle_jsonrpc_post(
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":42,"method":"xcr_sendRawTransaction","params":{{"raw_tx_hex":"{shutdown_hex}"}}}}"#
+            ),
+            dummy,
+        );
+        assert!(is_valid_json_object(&resp), "{resp}");
+        assert!(resp.contains("\"code\":-32600"), "{resp}");
+        assert!(resp.contains("blocked:"), "{resp}");
     }
 }

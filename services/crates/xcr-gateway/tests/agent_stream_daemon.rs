@@ -64,6 +64,9 @@ use xcr_wallet::{WalletFile, cli_init_wallet, cli_shutdown_daemon};
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_GATEWAY_STREAM_DAEMON_DATADIR";
 const DEVNET: xcr_consensus::NetworkProfile = xcr_consensus::NetworkProfile::LocalDevnet;
 const RPC: Duration = Duration::from_secs(8);
+/// Scale factor from legacy 6-decimal test bit values to 12-decimal XCR bits (`10^6`) so test
+/// voucher deltas clear `MIN_BASE_FEE_BITS` (`10_000_000` bits = `0.00001 XCR`).
+const S: u128 = 1_000_000;
 
 struct DaemonGuard {
     child: Option<Child>,
@@ -116,7 +119,7 @@ fn spawn_daemon(test_name: &str, data_dir: &Path) -> DaemonGuard {
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = env::temp_dir().join(format!("xcr_gateway_stream_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    xcr_sdk::owner_only::ensure_owner_only_dir(&dir).unwrap();
     dir
 }
 
@@ -230,7 +233,7 @@ fn resources(upstream: SocketAddr) -> Vec<StreamResource> {
             "/lines",
             StreamTerms {
                 unit: StreamUnit::Line,
-                price_pico_per_unit: 2_500_000, // 2.5 bits a line
+                price_pico_per_unit: 2_500_000 * S, // 2,500,000 bits (0.0000025 XCR) a line
                 voucher_interval_units: 4,
                 credit_units: 6,
                 max_units: 1_000,
@@ -241,7 +244,7 @@ fn resources(upstream: SocketAddr) -> Vec<StreamResource> {
             "/bytes",
             StreamTerms {
                 unit: StreamUnit::Byte,
-                price_pico_per_unit: 100_000, // 0.1 bit a byte
+                price_pico_per_unit: 100_000 * S, // 100,000 bits a byte
                 voucher_interval_units: 500,
                 credit_units: 700,
                 max_units: 2_000, // fewer than the upstream has
@@ -252,7 +255,7 @@ fn resources(upstream: SocketAddr) -> Vec<StreamResource> {
             "/sse",
             StreamTerms {
                 unit: StreamUnit::SseEvent,
-                price_pico_per_unit: 1_000_000, // a bit an event
+                price_pico_per_unit: 2_000_000 * S, // 2,000,000 bits an event
                 voucher_interval_units: 2,
                 credit_units: 3,
                 max_units: 1_000,
@@ -319,8 +322,8 @@ fn funded_agent(seed: [u8; 32], node: SocketAddr) -> (ScopedAgentAccount, Addres
     let account = ScopedAgentAccount::new(
         Some(ZeroizingSeed::new(seed)),
         ScopedAgentPolicy {
-            max_per_call: Amount::from_bits(50_000),
-            max_per_day: Amount::from_bits(200_000),
+            max_per_call: Amount::from_chips(5).unwrap(),
+            max_per_day: Amount::from_chips(20).unwrap(),
             allowed_recipients: BTreeSet::new(),
             paused: false,
             ..ScopedAgentPolicy::default()
@@ -374,7 +377,7 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
     let seller = seller_address(&shop_seed);
     let gw = start_seller(&shop, node, start_upstream());
     let (mut agent, agent_addr) = funded_agent([0xA2; 32], node);
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let fee = ScopedAgentAccount::stream_open_fee();
 
     // The challenge states the price, the voucher interval, the credit window and the bound.
     let (code, head, body) = http_exchange(
@@ -389,10 +392,10 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
     assert!(head.contains("www-authenticate: XCR-402-Stream "), "{head}");
     for field in [
         r#""unit":"line""#,
-        r#""price_pico_per_unit":2500000"#,
+        r#""price_pico_per_unit":2500000000000"#,
         r#""voucher_interval_units":4"#,
         r#""credit_units":6"#,
-        r#""max_unpaid_bits":15"#,
+        r#""max_unpaid_bits":15000000"#,
     ] {
         assert!(body.contains(field), "{field} missing from {body}");
     }
@@ -407,17 +410,17 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
     .unwrap();
     assert_eq!(code, 404);
 
-    // 1. Lines: 50 lines at 2.5 bits, paid every 4 lines.
+    // 1. Lines: 50 lines at 2,500,000 bits, paid every 4 lines.
     let seller_start = balance_of(seller, node);
     let agent_start = balance_of(agent_addr, node);
-    let deposit = Amount::from_bits(1_000);
+    let deposit = Amount::from_bits(1_000 * S);
     let run = run_paid_stream(&mut agent, gw, "v1/lines", deposit, None, None).unwrap();
     let expected: String = (0..LINES).map(line).collect();
     assert_eq!(String::from_utf8_lossy(&run.body), expected);
     assert!(run.complete);
     assert_eq!(run.stopped, None);
     assert_eq!(run.units_received, LINES);
-    assert_eq!(run.signed_bits, 125);
+    assert_eq!(run.signed_bits, 125 * S);
     assert!(run.vouchers_sent >= LINES / 4, "{}", run.vouchers_sent);
     assert!(
         run.status.contains(r#""reason":"complete""#),
@@ -429,15 +432,22 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
         "{}",
         run.status
     );
-    assert!(run.status.contains(r#""paid_bits":125"#), "{}", run.status);
+    assert!(
+        run.status.contains(r#""paid_bits":125000000"#),
+        "{}",
+        run.status
+    );
     assert!(run.status.contains(r#""settled":true"#), "{}", run.status);
     // On chain: exactly the highest voucher went to the seller; the rest is still the payer's
     // escrow, and the payer paid the deposit and the opening fee, nothing else.
     let (left, closed, settled) = channel_on_chain(run.channel_id, node);
-    assert_eq!(settled.bits(), 125);
-    assert_eq!(left.bits(), 875);
+    assert_eq!(settled.bits(), 125 * S);
+    assert_eq!(left.bits(), 875 * S);
     assert!(!closed);
-    assert_eq!(balance_of(seller, node).bits(), seller_start.bits() + 125);
+    assert_eq!(
+        balance_of(seller, node).bits(),
+        seller_start.bits() + 125 * S - MIN_BASE_FEE_BITS
+    );
     assert_eq!(
         balance_of(agent_addr, node).bits(),
         agent_start.bits() - deposit.bits() - fee.bits()
@@ -450,7 +460,7 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
         &mut agent,
         gw,
         "v1/bytes",
-        Amount::from_bits(500),
+        Amount::from_bits(500 * S),
         None,
         None,
     )
@@ -467,14 +477,14 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
         !run.complete,
         "a stream cut at max_units is not a clean end"
     );
-    assert_eq!(run.signed_bits, 200);
+    assert_eq!(run.signed_bits, 200 * S);
     assert!(
         run.status.contains(r#""reason":"max_units""#),
         "{}",
         run.status
     );
     assert!(run.status.contains(r#""settled":true"#), "{}", run.status);
-    assert_eq!(channel_on_chain(run.channel_id, node).2.bits(), 200);
+    assert_eq!(channel_on_chain(run.channel_id, node).2.bits(), 200 * S);
 
     // 3. Server-sent events, with a request body for the upstream, stopped early by the buyer.
     let prompt = "one two three four five six seven eight nine ten eleven twelve";
@@ -482,22 +492,20 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
         &mut agent,
         gw,
         "v1/chat",
-        Amount::from_bits(100),
+        Amount::from_bits(100 * S),
         Some(("text/plain", prompt.as_bytes())),
         Some(5),
     )
     .unwrap();
     assert!(run.units_received >= 5 && run.units_received <= 12);
     assert!(String::from_utf8_lossy(&run.body).starts_with("data: one\n\ndata: two\n\n"));
-    assert_eq!(run.signed_bits, run.units_received);
+    let chat_paid = u128::from(run.units_received) * 2 * S;
+    assert_eq!(run.signed_bits, chat_paid);
     assert!(run.status.contains(r#""settled":true"#), "{}", run.status);
-    assert_eq!(
-        channel_on_chain(run.channel_id, node).2.bits(),
-        run.units_received
-    );
+    assert_eq!(channel_on_chain(run.channel_id, node).2.bits(), chat_paid);
     assert_eq!(
         balance_of(seller, node).bits(),
-        seller_start.bits() + 125 + 200 + run.units_received
+        seller_start.bits() + 125 * S + 200 * S + chat_paid - 3 * MIN_BASE_FEE_BITS
     );
 
     // 4. The same flow through the MCP tools of a second gateway: the buyer's.
@@ -546,7 +554,11 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
         .unwrap();
         assert_eq!(code, 200, "{body}");
         assert!(body.contains(r#""isError":false"#), "{tool}: {body}");
-        json_string_field(&body, "text").unwrap()
+        xcr_sdk::http_client::json_string_pairs(&body)
+            .into_iter()
+            .find(|(k, _)| k == "text")
+            .map(|(_, v)| v)
+            .unwrap()
     };
     let (_, _, tools) = http_exchange(
         buyer_gw,
@@ -573,7 +585,7 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
     );
     assert!(parsed.contains(r#""allowed":true"#), "{parsed}");
     assert!(
-        parsed.contains(r#""seller_max_unpaid_bits":15"#),
+        parsed.contains(r#""seller_max_unpaid_bits":15000000"#),
         "{parsed}"
     );
     assert!(
@@ -641,13 +653,13 @@ fn agent_pays_for_streams_as_they_arrive_and_the_seller_settles_the_highest_vouc
         }
     }
     assert_eq!(received, LINES);
-    assert_eq!(pay(received), 125);
+    assert_eq!(pay(received), 125 * S);
     close(gw, &session).unwrap();
     let st = wait_until_ended(gw, &session, Duration::from_secs(15));
     assert!(st.contains(r#""settled":true"#), "{st}");
-    assert!(st.contains(r#""paid_bits":125"#), "{st}");
+    assert!(st.contains(r#""paid_bits":125000000"#), "{st}");
     let channel_id = Hash32::from_bytes(xcr_sdk::hex_decode_array::<32>(&channel_hex).unwrap());
-    assert_eq!(channel_on_chain(channel_id, node).2.bits(), 125);
+    assert_eq!(channel_on_chain(channel_id, node).2.bits(), 125 * S);
     assert!(balance_of(mcp_agent_addr, node).bits() > 0);
     // The MCP server will not sign for less than it already has, or for a channel it didn't open.
     let (_, _, again) = http_exchange(
@@ -714,9 +726,9 @@ fn a_buyer_who_stops_paying_gets_the_credit_window_and_no_more() {
 
     // 1. A buyer who never pays: exactly the 6 lines of credit, then the stream is cut.
     let challenge = fetch_challenge(gw, "v1/lines").unwrap();
-    assert_eq!(challenge.max_unpaid_bits, 15);
+    assert_eq!(challenge.max_unpaid_bits, 15 * S);
     let open = agent
-        .open_stream_channel(&challenge, Amount::from_bits(100), now())
+        .open_stream_channel(&challenge, Amount::from_bits(100 * S), now())
         .unwrap();
     let session = open_session(gw, &open).unwrap();
     // The same challenge (and the same channel) can't open a second session.
@@ -732,7 +744,7 @@ fn a_buyer_who_stops_paying_gets_the_credit_window_and_no_more() {
     assert!(st.contains(r#""delivered_units":6"#), "{st}");
     assert!(st.contains(r#""paid_bits":0"#), "{st}");
     // What the seller lost is the bound in the challenge, and nothing was settled.
-    assert!(st.contains(r#""owed_bits":15"#), "{st}");
+    assert!(st.contains(r#""owed_bits":15000000"#), "{st}");
     assert_eq!(balance_of(seller, node), seller_start);
     // A finished session streams nothing more and takes no voucher.
     let again = start_stream(&session);
@@ -741,12 +753,12 @@ fn a_buyer_who_stops_paying_gets_the_credit_window_and_no_more() {
     // 2. A buyer who pays once and then stops: what one voucher covers, plus the credit.
     let challenge = fetch_challenge(gw, "v1/lines").unwrap();
     let open = agent
-        .open_stream_channel(&challenge, Amount::from_bits(100), now())
+        .open_stream_channel(&challenge, Amount::from_bits(100 * S), now())
         .unwrap();
     let payee = Address::from_bytes(xcr_sdk::hex_decode_array::<32>(&challenge.payee).unwrap());
     let channel_id = open.channel_id(&DEVNET.chain_domain(), &payee);
     let session = open_session(gw, &open).unwrap();
-    let sign = |bits: u64| {
+    let sign = |bits: u128| {
         PayChanVoucher::sign_tick(
             &DEVNET.chain_domain(),
             &agent_seed,
@@ -767,7 +779,7 @@ fn a_buyer_who_stops_paying_gets_the_credit_window_and_no_more() {
             &DEVNET.chain_domain(),
             &agent_seed,
             Hash32::from_bytes([7; 32]),
-            Amount::from_bits(10),
+            Amount::from_bits(10 * S),
         )
         .to_uri(),
         "different channel",
@@ -777,69 +789,75 @@ fn a_buyer_who_stops_paying_gets_the_credit_window_and_no_more() {
             &DEVNET.chain_domain(),
             &[0xEE; 32],
             channel_id,
-            Amount::from_bits(10),
+            Amount::from_bits(10 * S),
         )
         .to_uri(),
         "invalid voucher signature",
     );
-    refused(&sign(101), "exceeds the channel deposit");
+    refused(&sign(100 * S + 1), "exceeds the channel deposit");
     let mut tampered = PayChanVoucher::sign_tick(
         &DEVNET.chain_domain(),
         &agent_seed,
         channel_id,
-        Amount::from_bits(10),
+        Amount::from_bits(10 * S),
     );
-    tampered.cumulative_amount = Amount::from_bits(60);
+    tampered.cumulative_amount = Amount::from_bits(60 * S);
     refused(&tampered.to_uri(), "invalid voucher signature");
     assert!(
-        post_voucher(gw, "00000000000000000000000000000000", &sign(10))
+        post_voucher(gw, "00000000000000000000000000000000", &sign(10 * S))
             .unwrap_err()
             .contains("404")
     );
 
-    // 10 bits pay for 4 lines.
-    assert_eq!(post_voucher(gw, &session, &sign(10)).unwrap(), 10);
-    refused(&sign(10), "does not exceed");
-    refused(&sign(9), "does not exceed");
+    // 10,000,000 bits pay for 4 lines.
+    assert_eq!(post_voucher(gw, &session, &sign(10 * S)).unwrap(), 10 * S);
+    refused(&sign(10 * S), "does not exceed");
+    refused(&sign(9 * S), "does not exceed");
     let (got, clean) = read_lines(start_stream(&session));
     assert_eq!(got, 4 + 6, "4 paid lines and 6 on credit");
     assert!(!clean);
     let st = wait_until_ended(gw, &session, Duration::from_secs(10));
     assert!(st.contains(r#""reason":"unpaid""#), "{st}");
-    assert!(st.contains(r#""paid_bits":10"#), "{st}");
-    assert!(st.contains(r#""owed_bits":25"#), "{st}");
+    assert!(st.contains(r#""paid_bits":10000000"#), "{st}");
+    assert!(st.contains(r#""owed_bits":25000000"#), "{st}");
     assert!(st.contains(r#""settled":true"#), "{st}");
-    // The one voucher was settled; the seller is out 15 bits, the bound.
-    assert_eq!(balance_of(seller, node).bits(), seller_start.bits() + 10);
-    assert_eq!(channel_on_chain(channel_id, node).2.bits(), 10);
+    // The one voucher was settled (minus the per-close settlement fee); the seller is out 15,000,000 bits, the bound.
+    assert_eq!(
+        balance_of(seller, node).bits(),
+        seller_start.bits() + 10 * S - MIN_BASE_FEE_BITS
+    );
+    assert_eq!(channel_on_chain(channel_id, node).2.bits(), 10 * S);
     // After the session ended its vouchers are worth nothing to it.
     assert!(
-        post_voucher(gw, &session, &sign(50))
+        post_voucher(gw, &session, &sign(50 * S))
             .unwrap_err()
             .contains("404")
     );
 
-    // 3. The same channel again: only what is paid above the 10 bits already settled counts.
+    // 3. The same channel again: only what is paid above the 10,000,000 bits already settled counts.
     let challenge = fetch_challenge(gw, "v1/lines").unwrap();
     let mut reopen = open.clone();
     reopen.challenge_header = challenge.to_www_authenticate_header();
     let session = open_session(gw, &reopen).unwrap();
-    let err = post_voucher(gw, &session, &sign(10)).unwrap_err();
+    let err = post_voucher(gw, &session, &sign(10 * S)).unwrap_err();
     assert!(err.contains("does not exceed"), "{err}");
-    assert_eq!(post_voucher(gw, &session, &sign(30)).unwrap(), 20);
+    assert_eq!(post_voucher(gw, &session, &sign(30 * S)).unwrap(), 20 * S);
     let st = close(gw, &session).unwrap();
     assert!(st.contains(r#""state":"ended""#), "{st}");
     let st = status(gw, &session).unwrap();
     assert!(st.contains(r#""settled":true"#), "{st}");
-    assert_eq!(channel_on_chain(channel_id, node).2.bits(), 30);
-    assert_eq!(balance_of(seller, node).bits(), seller_start.bits() + 30);
+    assert_eq!(channel_on_chain(channel_id, node).2.bits(), 30 * S);
+    assert_eq!(
+        balance_of(seller, node).bits(),
+        seller_start.bits() + 30 * S - 2 * MIN_BASE_FEE_BITS
+    );
 
     // 4. A channel that pays someone else, and one too short-lived to settle, never open.
     let challenge = fetch_challenge(gw, "v1/lines").unwrap();
     let mut elsewhere = challenge.clone();
     elsewhere.payee = "44".repeat(32);
     let mut bad = agent
-        .open_stream_channel(&elsewhere, Amount::from_bits(100), now())
+        .open_stream_channel(&elsewhere, Amount::from_bits(100 * S), now())
         .unwrap();
     bad.challenge_header = challenge.to_www_authenticate_header();
     let err = open_session(gw, &bad).unwrap_err();
@@ -882,7 +900,7 @@ fn an_expired_channel_keeps_the_rest_until_the_payer_reclaims_it() {
         upstream_url: format!("http://{}/lines", start_upstream()),
         terms: StreamTerms {
             unit: StreamUnit::Line,
-            price_pico_per_unit: 2_500_000,
+            price_pico_per_unit: 2_500_000 * S,
             voucher_interval_units: 4,
             credit_units: 6,
             max_units: 1_000,
@@ -894,39 +912,42 @@ fn an_expired_channel_keeps_the_rest_until_the_payer_reclaims_it() {
     let gw = start_seller_of(&shop, node, vec![short]);
     let (mut agent, agent_addr) = funded_agent([0xC2; 32], node);
     agent.stream_channel_extra_secs = 2;
-    let fee = MIN_BASE_FEE_BITS;
+    let fee = ScopedAgentAccount::stream_open_fee().bits();
     let seller_start = balance_of(seller, node).bits();
     let agent_start = balance_of(agent_addr, node).bits();
 
-    // A. 50 lines for 125 bits, from a channel holding 1,000.
+    // A. 50 lines for 125,000,000 bits, from a channel holding 1,000,000,000.
     let paid = run_paid_stream(
         &mut agent,
         gw,
         "v1/short",
-        Amount::from_bits(1_000),
+        Amount::from_bits(1_000 * S),
         None,
         None,
     )
     .unwrap();
-    assert_eq!(paid.signed_bits, 125);
+    assert_eq!(paid.signed_bits, 125 * S);
     assert!(paid.status.contains(r#""settled":true"#), "{}", paid.status);
     assert!(
         paid.status.contains(r#""payer_reclaims_from_unix":"#),
         "{}",
         paid.status
     );
-    // Settled, and the other 875 still in escrow: the node keeps it until the channel expires.
+    // Settled, and the other 875,000,000 still in escrow: the node keeps it until the channel expires.
     let (left, closed, settled) = channel_on_chain(paid.channel_id, node);
-    assert_eq!((left.bits(), closed, settled.bits()), (875, false, 125));
+    assert_eq!(
+        (left.bits(), closed, settled.bits()),
+        (875 * S, false, 125 * S)
+    );
     assert_eq!(
         balance_of(agent_addr, node).bits(),
-        agent_start - 1_000 - fee
+        agent_start - 1_000 * S - fee
     );
 
     // B. A channel the buyer never pays from: opened, then closed without a voucher.
     let challenge = fetch_challenge(gw, "v1/short").unwrap();
     let open = agent
-        .open_stream_channel(&challenge, Amount::from_bits(300), now())
+        .open_stream_channel(&challenge, Amount::from_bits(300 * S), now())
         .unwrap();
     let payee = Address::from_bytes(xcr_sdk::hex_decode_array::<32>(&challenge.payee).unwrap());
     let idle_channel = open.channel_id(&DEVNET.chain_domain(), &payee);
@@ -935,16 +956,16 @@ fn an_expired_channel_keeps_the_rest_until_the_payer_reclaims_it() {
     assert!(st.contains("nothing to settle"), "{st}");
     assert_eq!(
         channel_on_chain(idle_channel, node),
-        (Amount::from_bits(300), false, Amount::ZERO)
+        (Amount::from_bits(300 * S), false, Amount::ZERO)
     );
     assert_eq!(
         balance_of(agent_addr, node).bits(),
-        agent_start - 1_300 - 2 * fee
+        agent_start - 1_300 * S - 2 * fee
     );
     // Both deposits are counted in the agent's budget, and nothing can be reclaimed yet.
-    assert_eq!(agent.spent_today.bits(), 1_300 + 2 * fee);
+    assert_eq!(agent.spent_today.bits(), 1_300 * S + 2 * fee);
     assert_eq!(agent.reclaim_stream_deposits(now()), Amount::ZERO);
-    assert_eq!(agent.spent_today.bits(), 1_300 + 2 * fee);
+    assert_eq!(agent.spent_today.bits(), 1_300 * S + 2 * fee);
 
     // The channels expire. The gateway sends nothing to close them, and could not: the rest of
     // each deposit stays in escrow, and each status says when the payer may reclaim it.
@@ -976,11 +997,15 @@ fn an_expired_channel_keeps_the_rest_until_the_payer_reclaims_it() {
     }
     assert_eq!(
         channel_on_chain(paid.channel_id, node),
-        (Amount::from_bits(875), false, Amount::from_bits(125))
+        (
+            Amount::from_bits(875 * S),
+            false,
+            Amount::from_bits(125 * S)
+        )
     );
     assert_eq!(
         channel_on_chain(idle_channel, node),
-        (Amount::from_bits(300), false, Amount::ZERO)
+        (Amount::from_bits(300 * S), false, Amount::ZERO)
     );
     // No empty close ends a channel at its expiry, the payer's own included.
     match rpc_call(
@@ -1023,13 +1048,16 @@ fn an_expired_channel_keeps_the_rest_until_the_payer_reclaims_it() {
     }
     assert_eq!(agent.reclaim_stream_deposits(now()), Amount::ZERO);
     assert!(agent.stream_channel(&paid.channel_id).is_some());
-    assert_eq!(agent.spent_today.bits(), 1_300 + 2 * fee);
+    assert_eq!(agent.spent_today.bits(), 1_300 * S + 2 * fee);
     // The payer is out the two deposits and fees; the seller has what the voucher paid.
     assert_eq!(
         balance_of(agent_addr, node).bits(),
-        agent_start - 1_300 - 2 * fee
+        agent_start - 1_300 * S - 2 * fee
     );
-    assert_eq!(balance_of(seller, node).bits(), seller_start + 125);
+    assert_eq!(
+        balance_of(seller, node).bits(),
+        seller_start + 125 * S - MIN_BASE_FEE_BITS
+    );
 
     // The seller's history has the stream's income, once.
     let history = xcr_sdk::EncryptedActivityLog::load(
@@ -1043,7 +1071,7 @@ fn an_expired_channel_keeps_the_rest_until_the_payer_reclaims_it() {
         .collect();
     assert_eq!(income.len(), 1, "{:?}", history.entries());
     assert_eq!(income[0].kind, "received");
-    assert_eq!(income[0].amount.bits(), 125);
+    assert_eq!(income[0].amount.bits(), 125 * S);
     // No voucher is left to settle; the gateway remembers the two channels until their payer
     // may reclaim them.
     let store = xcr_wallet::sidecar_path_for_network(&shop, DEVNET, "stream-vouchers");

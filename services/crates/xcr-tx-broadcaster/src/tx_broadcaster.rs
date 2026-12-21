@@ -24,6 +24,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use xcr_consensus::NetworkProfile;
+use xcr_contracts::gateway_interop::{
+    MAX_RELAY_BATCH_ITEMS as PROTOCOL_MAX_RELAY_BATCH_ITEMS, RelayEnvelopeKind,
+    decode_relay_envelope,
+};
 use xcr_contracts::offline_allowance::OfflinePayment;
 use xcr_crypto::Signature;
 use xcr_http_kit::{Incoming, Intake, json_escape, percent_decode, query_param};
@@ -33,7 +37,10 @@ use xcr_sdk::multipart_qr::{PartCollector, PartProgress, parse_part};
 use xcr_sdk::parallel_lane_pay_digest;
 
 /// Maximum whitespace-separated relay items (codes or parts) accepted in one `POST /api/relay`.
-pub const MAX_RELAY_BATCH_ITEMS: usize = 4;
+pub const MAX_RELAY_BATCH_ITEMS: usize = PROTOCOL_MAX_RELAY_BATCH_ITEMS;
+/// Maximum HTTP request size (`256 KiB`) accepted by [`serve_relay`] so batches of `>= 2`
+/// `SLH-DSA-256s` relay codes or `~120 KiB` metered cheque / fee-cover payloads succeed cleanly.
+pub const MAX_RELAY_HTTP_REQUEST_BYTES: usize = 256 * 1024;
 /// Codes being joined from parts at once; the oldest is dropped beyond this.
 const MAX_PARTIAL_CODES: usize = 512;
 /// Parts of a code that haven't all arrived within this are dropped.
@@ -55,63 +62,20 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// Decodes unpadded (or `=`-padded) URL-safe base64 (`A-Za-z0-9-_`).
+/// Decodes unpadded (or `=`-padded) URL-safe base64 (`A-Za-z0-9-_`), delegating to
+/// [`xcr_codec::base64url::b64url_decode`].
 pub fn base64url_decode(input: &str) -> Option<Vec<u8>> {
     let s = input.trim_end_matches('=');
-    if s.is_empty() || s.len() % 4 == 1 {
+    if s.is_empty() {
         return None;
     }
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let mut acc = 0u32;
-    let mut bits = 0u8;
-    for b in s.bytes() {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'-' => 62,
-            b'_' => 63,
-            _ => return None,
-        };
-        acc = (acc << 6) | u32::from(val);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((acc >> bits) & 0xff) as u8);
-        }
-    }
-    if bits > 0 && (acc & ((1 << bits) - 1)) != 0 {
-        return None;
-    }
-    Some(out)
+    xcr_codec::base64url::b64url_decode(s)
 }
 
-/// Encodes `bytes` as URL-safe base64 without padding (`A-Za-z0-9-_`).
+/// Encodes `bytes` as URL-safe base64 without padding (`A-Za-z0-9-_`), delegating to
+/// [`xcr_codec::base64url::b64url_encode`].
 pub fn base64url_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
-    let mut i = 0;
-    while i + 3 <= bytes.len() {
-        let n =
-            (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8) | u32::from(bytes[i + 2]);
-        out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
-        out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
-        out.push(ALPHABET[((n >> 6) & 0x3f) as usize] as char);
-        out.push(ALPHABET[(n & 0x3f) as usize] as char);
-        i += 3;
-    }
-    let rem = bytes.len() - i;
-    if rem == 1 {
-        let n = u32::from(bytes[i]) << 16;
-        out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
-        out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
-    } else if rem == 2 {
-        let n = (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8);
-        out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
-        out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
-        out.push(ALPHABET[((n >> 6) & 0x3f) as usize] as char);
-    }
-    out
+    xcr_codec::base64url::b64url_encode(bytes)
 }
 
 #[derive(Clone, Debug)]
@@ -234,27 +198,24 @@ fn verify_offline_payment_bytes(
 }
 
 fn read_relay_code(code: &str, network: NetworkProfile) -> Result<RelayRequest, String> {
-    let trimmed = code.trim();
-    if let Some(b64) = trimmed.strip_prefix("xcrrelay1_") {
-        let raw = base64url_decode(b64)
-            .ok_or_else(|| "malformed base64url payload in xcrrelay1_ code".to_owned())?;
-        let req = NodeRpcRequest::decode(&raw)
-            .ok_or_else(|| "That relayed payment is incomplete or damaged.".to_owned())?;
-        return verify_parallel_lane_request(req, network);
-    }
-    if let Some(b64) = trimmed.strip_prefix("xcroffline1_") {
-        let raw = base64url_decode(b64)
-            .ok_or_else(|| "malformed base64url payload in xcroffline1_ code".to_owned())?;
-        if let Some(NodeRpcRequest::ClaimOfflinePayment {
-            payment_bytes,
-            recipient_pubkey,
-        }) = NodeRpcRequest::decode(&raw)
-        {
-            return verify_offline_payment_bytes(payment_bytes, recipient_pubkey, network);
+    let env = decode_relay_envelope(code).map_err(|e| e.to_string())?;
+    match env.kind {
+        RelayEnvelopeKind::Relay => {
+            let req = NodeRpcRequest::decode(&env.payload)
+                .ok_or_else(|| "That relayed payment is incomplete or damaged.".to_owned())?;
+            verify_parallel_lane_request(req, network)
         }
-        return verify_offline_payment_bytes(raw, None, network);
+        RelayEnvelopeKind::Offline => {
+            if let Some(NodeRpcRequest::ClaimOfflinePayment {
+                payment_bytes,
+                recipient_pubkey,
+            }) = NodeRpcRequest::decode(&env.payload)
+            {
+                return verify_offline_payment_bytes(payment_bytes, recipient_pubkey, network);
+            }
+            verify_offline_payment_bytes(env.payload, None, network)
+        }
     }
-    Err("relay code must start with xcrrelay1_ or xcroffline1_".to_owned())
 }
 
 fn is_settled(node: SocketAddr, id: &Hash32) -> Option<bool> {
@@ -285,6 +246,30 @@ fn classify_allowance_claim(
 
 fn relay_state(node: SocketAddr, r: &RelayRequest) -> Option<RelayState> {
     let Some(allowance_id) = r.allowance_id else {
+        if let NodeRpcRequest::ParallelLanePay {
+            sender,
+            lane_id,
+            lane_seq,
+            ..
+        }
+        | NodeRpcRequest::ParallelLanePayV2 {
+            sender,
+            lane_id,
+            lane_seq,
+            ..
+        } = &r.request
+            && let Ok(NodeRpcResponse::LaneAndDeedSnapshot { next_lane_seq, .. }) = rpc_call(
+                node,
+                &NodeRpcRequest::GetDeedsAndEndorsements {
+                    owner_or_subject: Some(*sender),
+                    lane_id: *lane_id,
+                },
+                SUBMIT_TIMEOUT,
+            )
+            && next_lane_seq > *lane_seq
+        {
+            return Some(RelayState::Settled);
+        }
         return is_settled(node, &r.tx_id).map(|settled| {
             if settled {
                 RelayState::Settled
@@ -997,7 +982,7 @@ pub fn serve_relay(
         network,
     )));
     spawn_retry_thread(Arc::clone(&desk));
-    let intake = Intake::start(listener, 64 * 1024)?;
+    let intake = Intake::start(listener, MAX_RELAY_HTTP_REQUEST_BYTES)?;
     loop {
         let Incoming {
             request: req_text,
@@ -1184,5 +1169,64 @@ mod tests {
         );
         drop(_guard);
         bg.join().unwrap();
+    }
+
+    #[test]
+    fn serve_relay_accepts_128_kib_body_and_rejects_over_256_kib() {
+        assert_eq!(MAX_RELAY_HTTP_REQUEST_BYTES, 256 * 1024);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let node_addr = blackhole.local_addr().unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_relay_body_cap_test_{}_{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let srv_dir = dir.clone();
+        thread::spawn(move || {
+            let _ = serve_relay(listener, node_addr, &srv_dir, NetworkProfile::LocalDevnet);
+        });
+
+        // ~128 KiB body with two valid signed relay codes must pass HTTP intake (200 OK, not 413).
+        let code1 = make_signed_relay_code(&[0x41; 32], &[0x91; 32], 1);
+        let code2 = make_signed_relay_code(&[0x42; 32], &[0x92; 32], 2);
+        let pad_len = (128 * 1024usize).saturating_sub(code1.len() + code2.len());
+        let body_128k = format!("{code1}{}{code2}", " ".repeat(pad_len));
+        assert_eq!(body_128k.len(), 128 * 1024);
+
+        let (ok_code, _, ok_body) = xcr_http_kit::http_exchange(
+            addr,
+            "POST",
+            "/api/relay",
+            "Content-Type: text/plain\r\n",
+            body_128k.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            ok_code, 200,
+            "128 KiB relay body must be accepted by serve_relay: {ok_body}"
+        );
+        assert!(ok_body.contains(r#""results":"#), "{ok_body}");
+
+        // > 256 KiB body must be rejected with 413 Payload Too Large.
+        let oversized = vec![b'a'; MAX_RELAY_HTTP_REQUEST_BYTES + 1];
+        let (over_code, _, over_body) = xcr_http_kit::http_exchange(
+            addr,
+            "POST",
+            "/api/relay",
+            "Content-Type: text/plain\r\n",
+            &oversized,
+        )
+        .unwrap();
+        assert_eq!(
+            over_code, 413,
+            "> 256 KiB relay body must be rejected with 413: {over_body}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -49,7 +49,11 @@ pub fn receipts_json(seed: Option<&[u8; 32]>, wallet: &Path) -> String {
     let Some(seed) = seed else {
         return String::from(r#"{"receipts":[],"locked":true}"#);
     };
-    let rows: Vec<String> = ReceiptBook::load(&receipts_path(wallet), seed)
+    let book = match ReceiptBook::load(&receipts_path(wallet), seed) {
+        Ok(b) => b,
+        Err(e) => return fail(&format!("Couldn't load receipts: {e}")),
+    };
+    let rows: Vec<String> = book
         .rows()
         .iter()
         .map(|r| {
