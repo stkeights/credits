@@ -44,11 +44,160 @@
 
 use alloc::vec::Vec;
 use core::cmp::Reverse;
-use xcr_crypto::{PublicKey, Signature, chain_domain_hash};
+use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 /// Maximum number of batch-auction orders admitted per pool per epoch.
 pub const MAX_BATCH_AUCTION_ORDERS_PER_POOL_EPOCH: usize = 1_024;
+
+/// Canonical fixed byte length of an encoded [`BatchAuctionOrder`] (`32 + 32 + 1 + 16 + 16 + 16`).
+pub const BATCH_AUCTION_ORDER_WIRE_BYTES: usize = 113;
+
+/// Maximum agile signature byte length inside an encoded [`SignedBatchAuctionOrder`] (`64 KiB`,
+/// accommodating post-quantum schemes including `SLH-DSA-256s`).
+pub const MAX_SIGNED_BATCH_ORDER_SIG_BYTES: usize = 64 * 1024;
+
+/// A cryptographically authenticated [`BatchAuctionOrder`] paired with the owner's public key
+/// and agile signature (`S7`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedBatchAuctionOrder {
+    pub order: BatchAuctionOrder,
+    pub owner_pubkey: PublicKey,
+    pub signature_bytes: Vec<u8>,
+}
+
+/// Computes the canonical chain-bound commit identifier for `SubmitBatchAuctionCommit` (`tag 105`),
+/// domain-separated under `"XCR.DEX.AUCTION_COMMIT.V1"` over
+/// `(chain, owner, asset_id, commit_wave, ciphertext_hash, bond_fee)` (`S7`).
+#[must_use]
+pub fn batch_auction_commit_id(
+    chain: &ChainDomain,
+    owner: &Address,
+    asset_id: &Hash32,
+    commit_wave: u64,
+    ciphertext_hash: &Hash32,
+    bond_fee: Amount,
+) -> Hash32 {
+    chain_domain_hash(
+        "XCR.DEX.AUCTION_COMMIT.V1",
+        chain,
+        &[
+            owner.as_bytes(),
+            asset_id.as_bytes(),
+            &commit_wave.to_le_bytes(),
+            ciphertext_hash.as_bytes(),
+            &bond_fee.bits().to_le_bytes(),
+        ],
+    )
+}
+
+/// Canonical domain-separated reveal nullifier recorded when `RevealBatchAuctionOrder` (`tag 106`)
+/// reveals `commit_id` and releases its locked state bond (`S7`).
+#[must_use]
+pub fn batch_auction_reveal_nullifier(chain: &ChainDomain, commit_id: &Hash32) -> Hash32 {
+    chain_domain_hash("XCR.DEX.AUCTION_REVEAL.V1", chain, &[commit_id.as_bytes()])
+}
+
+/// Encodes a [`BatchAuctionOrder`] canonically into [`BATCH_AUCTION_ORDER_WIRE_BYTES`] (`113`)
+/// bytes: `order_id(32) || owner(32) || is_bid(1) || limit_price(16) || units(16) || fee(16)`.
+#[must_use]
+pub fn encode_batch_auction_order_wire(
+    order: &BatchAuctionOrder,
+) -> [u8; BATCH_AUCTION_ORDER_WIRE_BYTES] {
+    let mut out = [0u8; BATCH_AUCTION_ORDER_WIRE_BYTES];
+    out[0..32].copy_from_slice(order.order_id.as_bytes());
+    out[32..64].copy_from_slice(order.owner.as_bytes());
+    out[64] = u8::from(order.is_bid);
+    out[65..81].copy_from_slice(&order.limit_price_bits.to_le_bytes());
+    out[81..97].copy_from_slice(&order.units.to_le_bytes());
+    out[97..113].copy_from_slice(&order.fee_bits.to_le_bytes());
+    out
+}
+
+/// Decodes a canonical 113-byte [`BatchAuctionOrder`] produced by
+/// [`encode_batch_auction_order_wire`]. Never panics on untrusted input.
+#[must_use]
+pub fn decode_batch_auction_order_wire(bytes: &[u8]) -> Option<BatchAuctionOrder> {
+    if bytes.len() != BATCH_AUCTION_ORDER_WIRE_BYTES {
+        return None;
+    }
+    let order_id = Hash32::from_bytes(bytes.get(0..32)?.try_into().ok()?);
+    let owner = Address::from_bytes(bytes.get(32..64)?.try_into().ok()?);
+    let is_bid = match *bytes.get(64)? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let limit_price_bits = u128::from_le_bytes(bytes.get(65..81)?.try_into().ok()?);
+    let units = u128::from_le_bytes(bytes.get(81..97)?.try_into().ok()?);
+    let fee_bits = u128::from_le_bytes(bytes.get(97..113)?.try_into().ok()?);
+    Some(BatchAuctionOrder {
+        order_id,
+        owner,
+        is_bid,
+        limit_price_bits,
+        units,
+        fee_bits,
+    })
+}
+
+/// Encodes a cryptographically signed [`SignedBatchAuctionOrder`] for `ClearBatchAuction`
+/// (`tag 107`, `S7`):
+/// `order_bytes (113 B) || owner_pubkey.scheme (u8) || owner_pubkey.merkle_root (32 B) ||
+/// sig_len (u32 LE, 1..=65536) || signature_bytes`.
+#[must_use]
+pub fn encode_signed_batch_auction_order(signed: &SignedBatchAuctionOrder) -> Option<Vec<u8>> {
+    if signed.signature_bytes.is_empty()
+        || signed.signature_bytes.len() > MAX_SIGNED_BATCH_ORDER_SIG_BYTES
+    {
+        return None;
+    }
+    let sig_len = u32::try_from(signed.signature_bytes.len()).ok()?;
+    let order_bytes = encode_batch_auction_order_wire(&signed.order);
+    let mut out = Vec::with_capacity(
+        BATCH_AUCTION_ORDER_WIRE_BYTES + 1 + 32 + 4 + signed.signature_bytes.len(),
+    );
+    out.extend_from_slice(&order_bytes);
+    out.push(signed.owner_pubkey.scheme as u8);
+    out.extend_from_slice(signed.owner_pubkey.merkle_root.as_bytes());
+    out.extend_from_slice(&sig_len.to_le_bytes());
+    out.extend_from_slice(&signed.signature_bytes);
+    Some(out)
+}
+
+/// Decodes a canonical [`SignedBatchAuctionOrder`] produced by
+/// [`encode_signed_batch_auction_order`], strictly rejecting raw unsigned 113-byte orders, empty
+/// signatures, unknown signature schemes, oversized signatures, and trailing bytes (`S7`).
+#[must_use]
+pub fn decode_signed_batch_auction_order(bytes: &[u8]) -> Option<SignedBatchAuctionOrder> {
+    let min_len = BATCH_AUCTION_ORDER_WIRE_BYTES + 1 + 32 + 4 + 1;
+    if bytes.len() < min_len {
+        return None;
+    }
+    let order = decode_batch_auction_order_wire(bytes.get(..BATCH_AUCTION_ORDER_WIRE_BYTES)?)?;
+    let scheme = SignatureScheme::from_u8(*bytes.get(BATCH_AUCTION_ORDER_WIRE_BYTES)?)?;
+    let root_start = BATCH_AUCTION_ORDER_WIRE_BYTES + 1;
+    let root_end = root_start + 32;
+    let merkle_root = Hash32::from_bytes(bytes.get(root_start..root_end)?.try_into().ok()?);
+    let sig_len = u32::from_le_bytes(bytes.get(root_end..root_end + 4)?.try_into().ok()?) as usize;
+    if sig_len == 0 || sig_len > MAX_SIGNED_BATCH_ORDER_SIG_BYTES {
+        return None;
+    }
+    let sig_start = root_end + 4;
+    let sig_end = sig_start.checked_add(sig_len)?;
+    if sig_end != bytes.len() {
+        return None;
+    }
+    let signature_bytes = bytes.get(sig_start..sig_end)?.to_vec();
+    Some(SignedBatchAuctionOrder {
+        order,
+        owner_pubkey: PublicKey {
+            scheme,
+            merkle_root,
+        },
+        signature_bytes,
+    })
+}
 
 /// Limit order submitted to a uniform-clearing-price epoch batch auction (zero front-running /
 /// sandwich MEV).
@@ -790,5 +939,71 @@ mod tests {
         for fill in &res.fills {
             assert_eq!(fill.checked_notional_bits(), res.total_notional_bits());
         }
+    }
+
+    #[test]
+    fn s7_batch_auction_commit_reveal_digests_and_signed_wire_roundtrip() {
+        let owner = Address::from_bytes([0xA1; 32]);
+        let asset_id = Hash32([0xB2; 32]);
+        let ct_hash = Hash32([0xC3; 32]);
+        let bond = Amount::from_bits(5_000);
+        let commit_id =
+            batch_auction_commit_id(&crate::TEST_CHAIN, &owner, &asset_id, 12, &ct_hash, bond);
+        let other_wave =
+            batch_auction_commit_id(&crate::TEST_CHAIN, &owner, &asset_id, 13, &ct_hash, bond);
+        assert_ne!(commit_id, other_wave);
+        let other_chain = ChainDomain::new("xcr-other", crate::TEST_CHAIN.genesis_hash);
+        assert_ne!(
+            commit_id,
+            batch_auction_commit_id(&other_chain, &owner, &asset_id, 12, &ct_hash, bond)
+        );
+
+        let rev_nf = batch_auction_reveal_nullifier(&crate::TEST_CHAIN, &commit_id);
+        assert_ne!(rev_nf, commit_id);
+        assert_ne!(
+            rev_nf,
+            batch_auction_reveal_nullifier(&other_chain, &commit_id)
+        );
+
+        let order = BatchAuctionOrder {
+            order_id: Hash32([0x11; 32]),
+            owner,
+            is_bid: true,
+            limit_price_bits: 1_000,
+            units: 50,
+            fee_bits: 25,
+        };
+        let raw_order = encode_batch_auction_order_wire(&order);
+        assert_eq!(decode_batch_auction_order_wire(&raw_order), Some(order));
+        // Raw unsigned 113-byte order MUST be rejected by `decode_signed_batch_auction_order`.
+        assert_eq!(decode_signed_batch_auction_order(&raw_order), None);
+        // Invalid bool byte rejected.
+        let mut bad_bool = raw_order;
+        bad_bool[64] = 2;
+        assert_eq!(decode_batch_auction_order_wire(&bad_bool), None);
+
+        let owner_pubkey =
+            xcr_crypto::Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x99; 32])
+                .public_key();
+        let signed = SignedBatchAuctionOrder {
+            order,
+            owner_pubkey,
+            signature_bytes: alloc::vec![0x5A; 128],
+        };
+        let wire = encode_signed_batch_auction_order(&signed).unwrap();
+        assert_eq!(
+            decode_signed_batch_auction_order(&wire),
+            Some(signed.clone())
+        );
+
+        // Trailing bytes, empty signature, and oversized signature all fail closed.
+        let mut trailing = wire.clone();
+        trailing.push(0);
+        assert_eq!(decode_signed_batch_auction_order(&trailing), None);
+        let empty_sig = SignedBatchAuctionOrder {
+            signature_bytes: Vec::new(),
+            ..signed
+        };
+        assert_eq!(encode_signed_batch_auction_order(&empty_sig), None);
     }
 }

@@ -41,14 +41,9 @@ use crate::seal::{
 };
 use alloc::vec;
 use alloc::vec::Vec;
-#[allow(deprecated)]
-use xcr_consensus::{
-    MAX_COMMITTEE_MEMBERS, MIN_PROLONGED_SILENCE_CPU_SHARES, PROLONGED_SILENCE_START_INTERVALS,
-    PROLONGED_SILENCE_STEP_INTERVALS,
-};
+use xcr_consensus::MAX_COMMITTEE_MEMBERS;
 
 /// Compact pin vector for release / freeze probes.
-#[allow(deprecated)]
 pub fn pin_vector() -> Vec<(&'static str, u64)> {
     vec![
         ("quorum_formula_num", 2),
@@ -57,18 +52,6 @@ pub fn pin_vector() -> Vec<(&'static str, u64)> {
         ("seal_time_max_behind_secs", SEAL_TIME_MAX_BEHIND_SECS),
         ("seal_time_max_ahead_secs", SEAL_TIME_MAX_AHEAD_SECS),
         ("seal_time_cap_epochs", SEAL_TIME_CAP_EPOCHS),
-        (
-            "prolonged_silence_start_intervals",
-            PROLONGED_SILENCE_START_INTERVALS,
-        ),
-        (
-            "prolonged_silence_step_intervals",
-            PROLONGED_SILENCE_STEP_INTERVALS,
-        ),
-        (
-            "min_prolonged_silence_cpu_shares",
-            MIN_PROLONGED_SILENCE_CPU_SHARES as u64,
-        ),
         // Mainnet epoch length 60_000 ms → floor 1s, cap 180s.
         ("mainnet_seal_time_floor_secs", seal_time_floor_secs(60_000)),
         ("mainnet_seal_time_cap_secs", seal_time_cap_secs(60_000)),
@@ -126,9 +109,6 @@ mod tests {
                 ("seal_time_max_behind_secs", 30),
                 ("seal_time_max_ahead_secs", 10),
                 ("seal_time_cap_epochs", 3),
-                ("prolonged_silence_start_intervals", 4_320),
-                ("prolonged_silence_step_intervals", 360),
-                ("min_prolonged_silence_cpu_shares", 64),
                 ("mainnet_seal_time_floor_secs", 1),
                 ("mainnet_seal_time_cap_secs", 180),
             ]

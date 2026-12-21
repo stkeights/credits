@@ -290,11 +290,21 @@ pub fn execute_sponsored_register_handle(
         return reject(state, *tx_id, "non-canonical handle payload");
     }
 
+    let eval_epoch = state.seal_clock.map_or(state.latest_epoch.0, |c| c.epoch.0);
     let (new_owner, new_pubkey) = if !*is_transfer {
+        if !state.accounts.contains_key(actor) {
+            return reject(state, *tx_id, "actor account is not registered");
+        }
+        if ctx.hybrid_accounts_only && !actor_pubkey.scheme.is_quantum_safe_account() {
+            return reject(
+                state,
+                *tx_id,
+                "sponsored handle registration requires a quantum-safe account key",
+            );
+        }
         if state.handles.contains_key(&clean) {
             return reject(state, *tx_id, "handle @name.xcr is already registered");
         }
-        let eval_epoch = state.seal_clock.map_or(state.latest_epoch.0, |c| c.epoch.0);
         let req_fee = registration_fee_for_handle_at_epoch(
             &clean,
             eval_epoch,
@@ -348,10 +358,9 @@ pub fn execute_sponsored_register_handle(
     };
 
     let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
-    let now_epoch = state.latest_epoch.0;
     let owner_since_epoch = match state.handles.get(&clean) {
         Some(h) => h.owner_since_epoch,
-        None => now_epoch,
+        None => eval_epoch,
     };
     let message = format!(
         "sponsored on-chain handle `{}` bound to {}",
@@ -540,5 +549,186 @@ mod sponsored_handle_tests {
                 ..
             }) if message.contains("already redeemed")
         ));
+    }
+
+    #[test]
+    fn s1_05_sponsored_handle_rejects_unregistered_and_classical_accounts_and_uses_seal_clock() {
+        use xcr_crypto::{Keypair, SignatureScheme};
+
+        let chain = NetworkProfile::Mainnet.chain_domain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let now_unix = 1_900_000_000u64;
+        let mut ctx = Ctx::new(schedule.rules_at(EpochId(500)), now_unix);
+        ctx.hybrid_accounts_only = true;
+
+        let mut sponsor_kp = account_keypair(&[0xF1; 32]);
+        let mut unregistered_kp = account_keypair(&[0xF2; 32]);
+        let mut classical_kp = Keypair::from_seed(SignatureScheme::Ed25519, [0xF3; 32]);
+        let mut registered_pq_kp = account_keypair(&[0xF4; 32]);
+
+        let mut state = LedgerState::new();
+        let sponsor_bal = Amount::from_credits(1_000).unwrap();
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: sponsor_kp.address(),
+                public_key: sponsor_kp.public_key(),
+                state: AccountState::new(sponsor_bal, sponsor_bal),
+            },
+            true,
+        );
+        // Classical account exists on-chain, but `ctx.hybrid_accounts_only` must reject it.
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: classical_kp.address(),
+                public_key: classical_kp.public_key(),
+                state: AccountState::new(Amount::ZERO, Amount::ZERO),
+            },
+            true,
+        );
+        // Registered PQ account exists on-chain; `unregistered_kp` does NOT exist in `state.accounts`.
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: registered_pq_kp.address(),
+                public_key: registered_pq_kp.public_key(),
+                state: AccountState::new(Amount::ZERO, Amount::ZERO),
+            },
+            true,
+        );
+        // Pin `seal_clock` to epoch 777 while `latest_epoch` remains 0 so we verify `owner_since_epoch`.
+        state.seal_clock = Some(xcr_state::SealClock::at(EpochId(777), now_unix));
+
+        let fee = Amount::from_credits(100).unwrap();
+        let stealth_uri = String::new();
+
+        // 1. Unregistered PQ account MUST be rejected!
+        let (norm_u, actor_u, pk_u, sfee_u, tx_u, sig_u) =
+            sign_handle_register_with_keypair_and_fee(
+                &chain,
+                unregistered_kp.address(),
+                &mut unregistered_kp,
+                "@ghost.xcr",
+                &stealth_uri,
+                fee,
+                [0xA1; 16],
+            )
+            .unwrap();
+        let voucher_u = SponsoredFeeVoucherWire::sign(
+            &chain,
+            &mut sponsor_kp,
+            unregistered_kp.address(),
+            fee.bits(),
+            now_unix + 3_600,
+            [0xB1; 16],
+        )
+        .unwrap();
+        let req_u = NodeRpcRequest::SponsoredRegisterOrTransferHandle {
+            is_transfer: false,
+            tx_id: tx_u,
+            normalized_name: norm_u,
+            actor: actor_u,
+            actor_pubkey: pk_u,
+            target_owner: actor_u,
+            stealth_uri: stealth_uri.clone(),
+            fee: sfee_u,
+            salt: [0xA1; 16],
+            signature_bytes: sig_u,
+            sponsor_voucher_bytes: voucher_u.encode(),
+        };
+        assert!(matches!(
+            execute_sponsored_register_handle(&chain, &req_u, &state, &ctx),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ref message,
+                ..
+            }) if message.contains("not registered")
+        ));
+
+        // 2. Classical-only Ed25519 account MUST be rejected when `ctx.hybrid_accounts_only` is true!
+        let (norm_c, actor_c, pk_c, sfee_c, tx_c, sig_c) =
+            sign_handle_register_with_keypair_and_fee(
+                &chain,
+                classical_kp.address(),
+                &mut classical_kp,
+                "@classic.xcr",
+                &stealth_uri,
+                fee,
+                [0xA2; 16],
+            )
+            .unwrap();
+        let voucher_c = SponsoredFeeVoucherWire::sign(
+            &chain,
+            &mut sponsor_kp,
+            classical_kp.address(),
+            fee.bits(),
+            now_unix + 3_600,
+            [0xB2; 16],
+        )
+        .unwrap();
+        let req_c = NodeRpcRequest::SponsoredRegisterOrTransferHandle {
+            is_transfer: false,
+            tx_id: tx_c,
+            normalized_name: norm_c,
+            actor: actor_c,
+            actor_pubkey: pk_c,
+            target_owner: actor_c,
+            stealth_uri: stealth_uri.clone(),
+            fee: sfee_c,
+            salt: [0xA2; 16],
+            signature_bytes: sig_c,
+            sponsor_voucher_bytes: voucher_c.encode(),
+        };
+        assert!(matches!(
+            execute_sponsored_register_handle(&chain, &req_c, &state, &ctx),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ref message,
+                ..
+            }) if message.contains("quantum-safe")
+        ));
+
+        // 3. Registered quantum-safe account SUCCEEDS and records `owner_since_epoch == eval_epoch` (777)!
+        let (norm_ok, actor_ok, pk_ok, sfee_ok, tx_ok, sig_ok) =
+            sign_handle_register_with_keypair_and_fee(
+                &chain,
+                registered_pq_kp.address(),
+                &mut registered_pq_kp,
+                "@validpq.xcr",
+                &stealth_uri,
+                fee,
+                [0xA3; 16],
+            )
+            .unwrap();
+        let voucher_ok = SponsoredFeeVoucherWire::sign(
+            &chain,
+            &mut sponsor_kp,
+            registered_pq_kp.address(),
+            fee.bits(),
+            now_unix + 3_600,
+            [0xB3; 16],
+        )
+        .unwrap();
+        let req_ok = NodeRpcRequest::SponsoredRegisterOrTransferHandle {
+            is_transfer: false,
+            tx_id: tx_ok,
+            normalized_name: norm_ok,
+            actor: actor_ok,
+            actor_pubkey: pk_ok,
+            target_owner: actor_ok,
+            stealth_uri,
+            fee: sfee_ok,
+            salt: [0xA3; 16],
+            signature_bytes: sig_ok,
+            sponsor_voucher_bytes: voucher_ok.encode(),
+        };
+        let Outcome::Write(ch_ok) =
+            execute_sponsored_register_handle(&chain, &req_ok, &state, &ctx)
+        else {
+            panic!("registered PQ account sponsored handle must succeed");
+        };
+        for r in ch_ok.records {
+            state.apply_in_memory(r, true);
+        }
+        assert_eq!(state.handles["validpq"].owner, registered_pq_kp.address());
+        assert_eq!(state.handles["validpq"].owner_since_epoch, 777);
     }
 }

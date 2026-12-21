@@ -32,8 +32,9 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! UpsertLegacyState and UpsertEstateEscrow.
+//! UpsertLegacyState, UpsertEstateEscrow, and CompactSettledLegacy.
 
+use alloc::vec::Vec;
 use xcr_primitives::Address;
 
 use crate::inheritance::{CascadingEstateEscrow, StoredLegacyState};
@@ -56,5 +57,16 @@ impl LedgerState {
         update_acc: bool,
     ) {
         self.apply_estate_escrow_mem(owner, escrow, update_acc);
+    }
+
+    #[allow(clippy::needless_pass_by_value)]
+    pub(super) fn apply_compact_settled_legacy(
+        &mut self,
+        owners: Vec<Address>,
+        pruned_cascaded_escrows: Vec<Address>,
+        update_acc: bool,
+    ) {
+        let _ =
+            self.apply_compact_settled_legacy_mem(&owners, &pruned_cascaded_escrows, update_acc);
     }
 }

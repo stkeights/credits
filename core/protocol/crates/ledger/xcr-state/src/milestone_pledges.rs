@@ -127,7 +127,10 @@ impl StoredMilestonePledge {
                 .total_pledged()
                 .bits()
                 .saturating_sub(self.released_amount().bits()),
-            MILESTONE_REFUNDED | MILESTONE_VETOED => self.owed.iter().map(|(_, a)| a.bits()).sum(),
+            MILESTONE_REFUNDED | MILESTONE_VETOED => self
+                .owed
+                .iter()
+                .fold(0u128, |acc, (_, a)| acc.saturating_add(a.bits())),
             _ => 0,
         }
     }
@@ -179,14 +182,17 @@ impl LedgerState {
     pub fn apply_milestone_pledge_mem(&mut self, pledge: StoredMilestonePledge, update_acc: bool) {
         let live = pledge.is_live();
         let new_locked = if live { pledge.held_bits() } else { 0 };
+        let gid = pledge.group_pledge_id;
         let new_leaf = (update_acc && live).then(|| leaf_hash(&pledge));
-        let old = self
-            .milestone_pledges
-            .insert(pledge.group_pledge_id, pledge);
+        let old = self.milestone_pledges.insert(gid, pledge);
+        let new_stored = self.milestone_pledges.get(&gid).cloned();
+        self.adjust_milestone_pledge_protection(old.as_ref(), new_stored.as_ref());
         let old_live = old.as_ref().filter(|o| o.is_live());
         let old_locked = old_live.map_or(0, StoredMilestonePledge::held_bits);
-        self.locked_contracts_total_bits =
-            self.locked_contracts_total_bits - old_locked + new_locked;
+        self.locked_contracts_total_bits = self
+            .locked_contracts_total_bits
+            .saturating_sub(old_locked)
+            .saturating_add(new_locked);
         if update_acc {
             let old_leaf = old_live.map(leaf_hash);
             self.state_tree.replace(old_leaf.as_ref(), new_leaf);
@@ -198,7 +204,7 @@ impl LedgerState {
     pub fn milestone_pledges_into_tree(&self, tree: &mut RadixMerkleSet) -> u128 {
         let mut locked = 0u128;
         for p in self.milestone_pledges.values().filter(|p| p.is_live()) {
-            locked += p.held_bits();
+            locked = locked.saturating_add(p.held_bits());
             tree.insert(leaf_hash(p));
         }
         locked

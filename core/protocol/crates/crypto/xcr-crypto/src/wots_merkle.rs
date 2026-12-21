@@ -58,13 +58,13 @@ pub const WOTS_SIGNATURE_BYTES: usize = 1 + 4 + 32 + WOTS_CHAINS * 32 + WOTS_MER
 pub(crate) const MERKLE_HEIGHT: usize = WOTS_MERKLE_HEIGHT;
 pub(crate) const MERKLE_LEAVES: usize = WOTS_MAX_SIGNATURES as usize;
 
-/// Durable, monotonic record of which one-time keys a [`SignatureScheme::WotsPlusMerkle`] key
-/// has used.
+/// Durable, monotonic record of which one-time keys a [`crate::SignatureScheme::WotsPlusMerkle`]
+/// key has used.
 ///
 /// Signing two different messages with the same WOTS+ one-time key lets anyone forge new
 /// signatures with an ordinary computer. Implementations **must**:
 /// - never return the same leaf twice for the same `key_root`, across restarts, crashes,
-///   and multiple clones of the same [`Keypair`];
+///   and multiple clones of the same [`crate::Keypair`];
 /// - make the reservation durable (e.g. `fsync`) **before** returning it;
 /// - fail rather than guess when their record is missing or unreadable.
 pub trait OneTimeLeafStore {
@@ -73,13 +73,10 @@ pub trait OneTimeLeafStore {
     fn reserve_next_leaf(&mut self, key_root: &Hash32) -> Result<u32, String>;
 }
 
-/// Durable leaf-index persistence trait alias for [`OneTimeLeafStore`].
-pub use OneTimeLeafStore as LeafIndexStore;
-
 /// Why [`crate::Keypair::sign_one_time`] refused to sign. No signature is ever produced on error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OneTimeSignError {
-    /// The keypair uses a stateless scheme; call [`Keypair::sign`] instead.
+    /// The keypair uses a stateless scheme; call [`crate::Keypair::sign`] instead.
     NotStateful,
     /// All [`WOTS_MAX_SIGNATURES`] one-time keys have been used. Register a new key.
     Exhausted,
@@ -118,7 +115,7 @@ impl core::error::Error for OneTimeSignError {}
 
 /// In-memory only — NEVER use in production.
 ///
-/// Ephemeral [`OneTimeLeafStore`] / [`LeafIndexStore`] for tests and throwaway keys.
+/// Ephemeral [`OneTimeLeafStore`] for tests and throwaway keys.
 /// **Not durable.** Never use it for keys that protect funds: the record is lost on restart,
 /// which would cause catastrophic WOTS+ one-time key reuse.
 #[derive(Clone, Debug, Default)]

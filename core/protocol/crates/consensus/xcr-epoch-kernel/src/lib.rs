@@ -78,9 +78,9 @@ pub use bft_dag_order::{
     verify_certified_wave,
 };
 pub use consensus_driver::{
-    EpochSealCommitPlan, ProposedSealJudgeInput, ProtocolAuditReport, SealApplyOutput,
-    SealApplyStepError, SealJudgeOutcome, VerifiedSealApplyInput, apply_verified_seal_step,
-    apply_verified_seal_step_with_lanes, judge_proposed_seal_step,
+    ConsensusLaneCounts, EpochSealCommitPlan, ProposedSealJudgeInput, ProtocolAuditReport,
+    SealApplyOutput, SealApplyStepError, SealJudgeOutcome, VerifiedSealApplyInput,
+    apply_verified_seal_step, apply_verified_seal_step_with_lanes, judge_proposed_seal_step,
     verify_protocol_constitution_and_pins,
 };
 pub use consensus_edges_freeze::{
@@ -123,9 +123,11 @@ pub use relay_bundle::{
 pub use release_probe::release_probe;
 pub use seal::{
     GENESIS_TURN_STAGGER_MAX_SLOTS, GENESIS_TURN_STAGGER_SECS, KNOWN_WORK_GRACE_MAX_SECS,
-    SealHeaderContext, genesis_turn_delay_secs, judge_seal_with_ops_and_unsettled_fees,
-    known_work_grace_ms, next_trailing_fee_ems_bits_no_stall, record_seal_signals,
-    record_seal_signals_verified, seal_fee_floor_for_ops, seal_header_v2_with_relay_context,
+    MAX_BLACKOUT_RECOVERY_SKEW_SECS, SealHeaderContext, genesis_turn_delay_secs,
+    judge_seal_with_ops_and_unsettled_fees, known_work_grace_ms,
+    next_trailing_fee_ems_bits_no_stall, propose_seal_time_with_blackout_recovery,
+    record_seal_signals, record_seal_signals_verified, seal_fee_floor_for_ops,
+    seal_header_v2_with_relay_context, seal_outcome_with_relay_context_and_exclusions,
     verify_seal_shares_with_zk_proofs, verify_seal_shares_with_zk_proofs_bound,
     verify_seal_shares_with_zk_proofs_pinned,
 };
@@ -136,21 +138,26 @@ pub use seal_apply_order::{
 };
 pub use seal_apply_plan::{
     CLOSED_CONTRACT_PRUNE_GRACE_SECS, DAILY_ARCHIVAL_BATCH, DAILY_ARCHIVAL_BATCH_SIZE,
-    DAILY_ARCHIVAL_INTERVAL, DAILY_ARCHIVAL_INTERVAL_EPOCHS, DailyArchivalPlan, SealApplyPlanError,
-    advance_consensus_clock, build_daily_archival_plan, build_seal_wal_records,
-    build_seal_wal_records_with_lane_counts, holder_tally_record, install_persisted_holder_tally,
-    install_persisted_signal_tally, issued_before_seal, next_lane_fee_market_for_seal,
-    proven_miners_of, reconstruct_consensus_clock, reserved_accounts_from_reserves, reward_upserts,
-    seal_compute_by_author, signal_tally_record, supply_before_seal,
-    supply_before_seal_with_dust_dripped,
+    DAILY_ARCHIVAL_INTERVAL, DAILY_ARCHIVAL_INTERVAL_EPOCHS, DailyArchivalPlan,
+    POST_SEAL_ESTATE_ESCROW_PRUNE_BATCH, POST_SEAL_LEGACY_COMPACTION_BATCH,
+    PostSealLegacyHygieneSummary, SealApplyPlanError, advance_consensus_clock,
+    apply_post_seal_legacy_and_escrow_hygiene, build_daily_archival_plan,
+    build_epoch_archival_plan, build_seal_wal_records, build_seal_wal_records_with_lane_counts,
+    holder_tally_record, install_persisted_holder_tally, install_persisted_signal_tally,
+    issued_before_seal, next_lane_fee_market_for_seal, proven_miners_for_candidates,
+    proven_miners_for_seal, reconstruct_consensus_clock, reserved_accounts_from_reserves,
+    reward_upserts, seal_compute_by_author, settled_legacy_compaction_candidates,
+    signal_tally_record, supply_before_seal, supply_before_seal_with_dust_dripped,
 };
 pub use seal_chain::{
-    EpochWorkWitness, GENESIS_CONVERGENCE_EPOCHS, check_seal_chain_with_clock,
-    check_seal_chain_with_genesis_unlock_time, check_seal_chain_with_witnesses_at,
-    check_seal_link_after_prolonged_silence_with_context, check_seal_link_with_clock,
-    check_seal_link_with_genesis_unlock_time, check_seal_link_with_witness_at,
+    EpochWorkWitness, GENESIS_CONVERGENCE_EPOCHS, MAX_RECURSIVE_CHECKPOINT_CUMULATIVE_WORK_U128,
+    RECURSIVE_CHECKPOINT_PROOF_SUITE_ID, RecursiveCheckpointAnchor, VerifiedRecursiveCheckpoint,
+    check_seal_chain_with_clock, check_seal_chain_with_genesis_unlock_time,
+    check_seal_chain_with_witnesses_at, check_seal_link_after_prolonged_silence_with_context,
+    check_seal_link_with_clock, check_seal_link_with_genesis_unlock_time,
+    check_seal_link_with_witness_at, max_cumulative_physical_work_at_epoch_u128,
     max_epoch_physical_work_u128, rival_chain_beats_local_in_convergence,
-    validate_genesis_open_window, validate_genesis_open_window_at,
+    validate_genesis_open_window, validate_genesis_open_window_at, verify_committee_weight_cap,
 };
 pub use seal_shares::{
     MAX_ZK_SEAL_BYTES, MAX_ZK_SEAL_QUOTA_BPS, MAX_ZK_SEAL_SHARES, MIN_CPU_SEAL_RESERVE_BPS,
@@ -160,14 +167,14 @@ pub use snapshot_commitment::{
     MAX_SNAPSHOT_PAGE_PROOF_DEPTH, MAX_STATE_DIFF_PROOF_DEPTH, MultiWidthSnapshotDigest,
     SNAPSHOT_ITEMS_V1_DOMAIN, SNAPSHOT_ITEMS_V2_DOMAIN, SNAPSHOT_ROOT_V1_DOMAIN,
     SNAPSHOT_ROOT_V2_DOMAIN, SNAPSHOT_WITH_DIFF_V1_DOMAIN, STATE_DIFF_EMPTY_DOMAIN,
-    STATE_DIFF_LEAF_DOMAIN, STATE_DIFF_NODE_DOMAIN, STATE_DIFF_ROOT_DOMAIN, SnapshotDigest,
-    SnapshotItemsDigest, SnapshotPageManifest, SnapshotPageProof, StateDiffInclusionProof,
-    attested_snapshot_commitment, attested_snapshot_root, bundle_address, commitment_root_prefix,
-    compute_snapshot_page_hash, compute_state_diff_root, digest_seal_snapshot,
-    digest_seal_snapshot_for_width, digest_seal_snapshot_with_diff_root, digest_sync_items,
-    item_link, link_item, prove_state_diff_inclusion, snapshot_contract_anchor,
-    try_attested_snapshot_commitment, validate_synced_account_keys,
-    validate_synced_accounts_with_records, verify_snapshot_page_proof, verify_state_diff_inclusion,
+    STATE_DIFF_LEAF_DOMAIN, STATE_DIFF_NODE_DOMAIN, SnapshotDigest, SnapshotItemsDigest,
+    SnapshotPageManifest, SnapshotPageProof, StateDiffInclusionProof, attested_snapshot_commitment,
+    attested_snapshot_root, bundle_address, commitment_root_prefix, compute_snapshot_page_hash,
+    compute_state_diff_root, digest_seal_snapshot, digest_seal_snapshot_for_width,
+    digest_seal_snapshot_with_diff_root, digest_sync_items, item_link, link_item,
+    prove_state_diff_inclusion, snapshot_contract_anchor, try_attested_snapshot_commitment,
+    validate_synced_account_keys, validate_synced_accounts_with_records,
+    verify_snapshot_page_proof, verify_state_diff_inclusion,
 };
 pub use vote_safety::{
     DagVoteRequest, DagVoteSafetyGuard, DurableVoteJournal, PersistedDagVertex, PersistedDagVote,

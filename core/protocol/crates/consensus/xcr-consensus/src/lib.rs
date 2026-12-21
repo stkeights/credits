@@ -90,8 +90,7 @@ pub use bft_median_clock::{
     ConsensusClock, MAX_CLOCK_STEP_PER_EPOCH_SECS, ValidatorTimeSample, weighted_median_unix,
 };
 pub use compute_price::hashes_per_credit;
-#[allow(deprecated)]
-pub use epoch_state_machine::{EpochLifecycleEngine, EpochTransitionReport};
+pub use epoch_state_machine::EpochTransitionReport;
 pub use fee_floor::{
     FEE_FLOOR_MIN_BITS, FeeVector4D, LOW_UTILISATION_PPT, MultidimensionalFeeMarket,
     TxResourceUsage, VerifyComputeClass, local_contention_multiplier, step_fee_floor,
@@ -119,12 +118,15 @@ pub use holder_consent::{
 };
 pub use rules::{
     Activation, BOOTSTRAP_SUNSET_EPOCHS, COMMITTEE_DECODE_BOUND, CancelWindowRules,
-    DEFAULT_FAST_PATH_LANE_CAPACITY, DEFAULT_SEAL_LANE_CAPACITY, DEFAULT_SHIELDED_LANE_CAPACITY,
-    HEIR_CLAIM_WINDOW_EPOCHS, HandleExpiryRules, KeyRotationRules, LAUNCH_EQUAL_SEAT_EPOCHS,
-    LegacyWindowRules, MAINNET_GENESIS_CPU_ZERO_BITS, MAX_BOOTSTRAP_SUNSET_EPOCHS,
-    PRACTICE_RULES_V2_EPOCH, PausableModule, ProtocolRules, RuleEntry, RuleSchedule,
-    SHIELDED_DEPOSITS_CLOSED, SIGNAL_VERSION_MAX, SIGNAL_VERSION_SHIFT, SignalTallyRow,
-    SignalledDeploymentStatus, StateHygieneRules, is_core_module, signalled_protocol_version,
+    DEFAULT_FAST_PATH_LANE_CAPACITY, DEFAULT_RETIRED_ERA_NULLIFIER_GRACE_EPOCHS,
+    DEFAULT_SEAL_LANE_CAPACITY, DEFAULT_SHIELDED_LANE_CAPACITY,
+    DEVNET_RETIRED_ERA_NULLIFIER_GRACE_EPOCHS, HEIR_CLAIM_WINDOW_EPOCHS, HandleExpiryRules,
+    KeyRotationRules, LAUNCH_EQUAL_SEAT_EPOCHS, LegacyWindowRules, MAINNET_GENESIS_CPU_ZERO_BITS,
+    MAX_BOOTSTRAP_SUNSET_EPOCHS, PRACTICE_RULES_V2_EPOCH, PausableModule, ProtocolRules, RuleEntry,
+    RuleSchedule, SHIELDED_DEPOSITS_CLOSED, SIGNAL_VERSION_MAX, SIGNAL_VERSION_SHIFT,
+    SignalTallyRow, SignalledDeploymentStatus, StateHygieneRules, decode_signal_version_relative,
+    encode_signal_version_relative, is_core_module, signalled_protocol_version,
+    signalled_protocol_version_at,
 };
 pub use seed_delay_freeze::{
     PIN_DELAYED_OUTPUT, PIN_PRE_DELAY, SEED_PRE_VDF_DOMAIN, SEED_VDF_STEP_DOMAIN,
@@ -186,34 +188,7 @@ mod release_probe;
 #[cfg(any(test, feature = "release-suite"))]
 pub use release_probe::release_probe;
 
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(
-    since = "0.5.8",
-    note = "split into `bft_median_clock` and `sequential_seed_delay`"
-)]
-pub mod consensus_clock {
-    pub use super::bft_median_clock::*;
-    pub use super::sequential_seed_delay::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(
-    since = "0.5.8",
-    note = "split into `genesis_beacon` and `epoch_state_machine`"
-)]
-pub mod lifecycle {
-    pub use super::epoch_state_machine::*;
-    pub use super::genesis_beacon::*;
-}
-
 #[cfg(test)]
 mod robustness_tests;
 #[cfg(test)]
 mod tests;
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(deprecated)]
-pub use rules::PRACTICE_SUPPLY_FLOOR_EPOCH;
-#[allow(deprecated)]
-pub use work_credit::EndogenousThermodynamicIndex;
-// xcr-rename: keep-end

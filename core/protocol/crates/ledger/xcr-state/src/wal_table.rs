@@ -67,7 +67,9 @@ use crate::release_handover::{
     DAY_COMPUTE, Summary, TAG_RECORD_SEAL_COMPUTE, TAG_RESTORE_RELEASE_HANDOVER,
 };
 use crate::trade_keys::TradeKey;
-use crate::wal_fields::{ACCOUNTS, ANY, ASSETS, Blob16, Counted16, Counted32, Many, Text8};
+use crate::wal_fields::{
+    ACCOUNTS, ANY, ASSETS, Blob16, Counted16, Counted32, LP_SHARES, Many, Text8,
+};
 use crate::wal_record::*;
 use crate::wal_structs::{
     Account, AgentQuotaPolicyCodec, ArchivedBatchRootCodec, BackupNoteFrontier384Codec, Deed,
@@ -163,7 +165,7 @@ payload_table! {
         shield: Opt(DepositFilter), fee_burned: Amt, account_updates: ACCOUNTS,
     },
     TAG_UPSERT_LIQUIDITY_POOL => UpsertLiquidityPool {
-        tx_id: Hash, pool: Opt(LiquidityPool), lp_updates: ASSETS, order_updates: ORDERS,
+        tx_id: Hash, pool: Opt(LiquidityPool), lp_updates: LP_SHARES, order_updates: ORDERS,
         asset_updates: ASSETS, fee_burned: Amt, account_updates: ACCOUNTS,
     },
     TAG_UPSERT_PRICE_OR_FREE_TRANSFER => UpsertPriceOrFreeTransfer {
@@ -222,8 +224,8 @@ payload_table! {
         tx_id: Hash, mandate: RecurringMandate, fee_burned: Amt, account_updates: ACCOUNTS,
     },
     TAG_SET_WORK_RATE => SetWorkRate {
-        work_per_credit_micros_ema: U64,
-        last_verified_work: U64,
+        work_per_credit_micros_ema: U128,
+        last_verified_work: U128,
         last_distributed_bits: U128,
     },
     TAG_SET_FORWARDING_PHI => SetForwardingPhi {
@@ -264,7 +266,7 @@ payload_table! {
         revival_nullifiers: Counted16(MAX_PQ_POOL_META_ITEMS, Hash),
     },
     TAG_UPSERT_LIQUIDITY_POOL_V2 => UpsertLiquidityPoolV2 {
-        tx_id: Hash, pool: Opt(LiquidityPoolV2), lp_updates: ASSETS, order_updates: ORDERS,
+        tx_id: Hash, pool: Opt(LiquidityPoolV2), lp_updates: LP_SHARES, order_updates: ORDERS,
         asset_updates: ASSETS, fee_burned: Amt, account_updates: ACCOUNTS,
     },
     TAG_SET_STATE_BOND_LOCK => SetStateBondLock {
@@ -340,6 +342,29 @@ payload_table! {
         dest_shard: U32,
         asset_id: Hash,
         locked_bits: U128,
+    },
+    TAG_RECORD_HOLDER_SIGNAL => RecordHolderSignal {
+        version: U16,
+        choice_yes: Flag01,
+        weight_bits: U128,
+        nullifier: Hash,
+        snapshot_pool_bits: U128,
+    },
+    TAG_SET_PQ_POOL_LIVE_ROOT => SetPqPoolLiveRoot {
+        root: Hash,
+    },
+    TAG_COMPACT_SETTLED_LEGACY => CompactSettledLegacy {
+        owners: Counted32(MAX_COMPACT_LEGACY_BATCH, Addr),
+        pruned_cascaded_escrows: Counted32(MAX_COMPACT_LEGACY_BATCH, Addr),
+    },
+    TAG_PRUNE_FREE_TRANSFERS_BEFORE_DAY => PruneFreeTransfersBeforeDay {
+        min_keep_day: U64,
+    },
+    TAG_COMPACT_RETIRED_ERA => CompactRetiredEra {
+        era: U32,
+    },
+    TAG_SET_PQ_POOL_CLEAN_FRONTIER => SetPqPoolCleanFrontier {
+        frontier: Blob16(4096),
     },
 }
 

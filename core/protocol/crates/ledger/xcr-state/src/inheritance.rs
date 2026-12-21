@@ -35,14 +35,15 @@
 //! Protocol-Native **Multi-Recipient Heartbeat Legacy Splits** Ledger Storage (`TAG_UPSERT_LEGACY_STATE = 45`).
 //!
 //! Stores per-account [`StoredLegacyState`] (`policy`, `last_active_epoch`, `claim_started_epoch`,
-//! `finalized_epoch`) inside [`PersistentLedger::legacy_states`]:
+//! `finalized_epoch`) inside [`LedgerState::legacy_states`]:
 //! - While an owner is active or inside the grace window (`finalized_epoch.is_none()`), recipient
 //!   allocations use one-time stealth destinations + quantum-encrypted `540`-byte personal notes,
-//!   and [`PersistentLedger::finalized_legacies`] strictly excludes every unfinalized policy so
+//!   and [`LedgerState::finalized_legacies`] strictly excludes every unfinalized policy so
 //!   recipient wallets never scan or learn about living plans.
 //! - Every `StoredLegacyState` is committed into the ledger's [`RadixMerkleSet`] (`legacy_leaf_hash`)
 //!   and survives WAL replay and `compact_checkpoint()`.
 
+use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 use xcr_codec::struct_codec;
@@ -52,8 +53,8 @@ use xcr_contracts::wire::{
 };
 use xcr_crypto::domain_hash;
 use xcr_primitives::{
-    Address, Hash32, LEGACY_BPS_TOTAL, LEGACY_KEM_CT_BYTES, LegacyAllocation, LegacySplitPolicy,
-    MAX_LEGACY_RECIPIENTS,
+    Address, EpochId, Hash32, LEGACY_BPS_TOTAL, LEGACY_KEM_CT_BYTES, LegacyAllocation,
+    LegacySplitPolicy, MAX_LEGACY_RECIPIENTS,
 };
 
 use crate::radix_merkle::RadixMerkleSet;
@@ -62,6 +63,14 @@ use crate::{LedgerState, WalRecord};
 
 /// WAL record tag for [`WalRecord::UpsertLegacyState`].
 pub const TAG_UPSERT_LEGACY_STATE: u8 = 45;
+
+/// Bounded per-seal maximum number of settled finalized Heartbeat Legacy Split entries compacted
+/// into `compacted_legacy_root` during [`WalRecord::RecordEpochSettlement`] (`S3-11`).
+pub const POST_SEAL_LEGACY_COMPACTION_BATCH: usize = 512;
+
+/// Bounded per-seal maximum number of already-cascaded [`CascadingEstateEscrow`] entries pruned
+/// from hot RAM during [`WalRecord::RecordEpochSettlement`] (`S3-11`).
+pub const POST_SEAL_ESTATE_ESCROW_PRUNE_BATCH: usize = 512;
 
 /// Materialized Heartbeat Legacy Split state for an account owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +101,16 @@ impl StoredLegacyState {
     #[inline]
     pub const fn is_finalized(&self) -> bool {
         self.finalized_epoch.is_some()
+    }
+
+    /// Returns `true` if this legacy policy commits a non-zero shielded-pool owner binding
+    /// (`EX-02`), meaning `legacy_states[owner]` MUST stay alive in hot RAM so shielded-pool heirs
+    /// can execute `LegacySweep` / `SubmitEraMigrationRevival` without burning shielded funds.
+    #[inline]
+    pub fn has_shielded_pool_inheritance(&self) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|p| p.pool_owner_commitment != Hash32::ZERO)
     }
 
     /// Returns `true` if a claim has entered its grace period and has not yet finalized.
@@ -336,6 +355,8 @@ impl LedgerState {
         }
         let new_leaf = update_tree.then(|| legacy_leaf_hash(&owner, &state));
         let old = self.legacy_states.insert(owner, state);
+        let new_ref = self.legacy_states.get(&owner).cloned();
+        self.adjust_legacy_due_indices(owner, old.as_ref(), new_ref.as_ref());
         if update_tree {
             let old_leaf = old.as_ref().map(|o| legacy_leaf_hash(&owner, o));
             self.state_tree.replace(old_leaf.as_ref(), new_leaf);
@@ -420,7 +441,9 @@ impl LedgerState {
     /// `(compacted_legacy_root, compacted_legacy_count)` commitment (`[C-06]`).
     ///
     /// Refuses to compact while an active (non-cascaded) `CascadingEstateEscrow` still exists for
-    /// `owner` or if the policy is not yet finalized.
+    /// `owner`, if the policy is not yet finalized, or if the policy carries a non-zero
+    /// `pool_owner_commitment` (`EX-02`: shielded-pool heirs require `legacy_states[owner]` alive
+    /// for `LegacySweep` / `SubmitEraMigrationRevival`).
     pub fn compact_settled_finalized_legacy(&mut self, owner: &Address, update_tree: bool) -> bool {
         if let Some(escrow) = self.estate_escrows.get(owner)
             && !escrow.cascaded
@@ -430,7 +453,7 @@ impl LedgerState {
         let Some(state) = self.legacy_states.get(owner) else {
             return false;
         };
-        if state.finalized_epoch.is_none() {
+        if state.finalized_epoch.is_none() || state.has_shielded_pool_inheritance() {
             return false;
         }
         let old_legacy_leaf = legacy_leaf_hash(owner, state);
@@ -441,9 +464,20 @@ impl LedgerState {
             )
         });
 
-        self.legacy_states.remove(owner);
+        let removed_legacy = self.legacy_states.remove(owner);
+        self.adjust_legacy_due_indices(*owner, removed_legacy.as_ref(), None);
         self.finalized_legacy_owners.remove(owner);
         self.finalized_legacies_by_owner.remove(owner);
+
+        // `S3-11`: Also evict any fully settled (`cascaded == true`) estate escrow for `owner`
+        // so `estate_escrows` never accumulates forever across centuries.
+        if let Some(escrow) = self.estate_escrows.remove(owner) {
+            self.adjust_estate_escrow_due_index(*owner, Some(&escrow), None);
+            if update_tree {
+                self.state_tree
+                    .remove(&estate_escrow_leaf_hash(owner, &escrow));
+            }
+        }
 
         self.compacted_legacy_root = domain_hash(
             "XCR.STATE.COMPACTED_LEGACY_STEP.V1",
@@ -477,18 +511,27 @@ impl LedgerState {
         cur_epoch: u64,
         update_tree: bool,
     ) {
-        let Some(existing) = self.legacy_states.get_mut(owner) else {
-            return;
+        let old_state = {
+            let Some(existing) = self.legacy_states.get(owner) else {
+                return;
+            };
+            if existing.finalized_epoch.is_some()
+                || (cur_epoch <= existing.last_active_epoch
+                    && existing.claim_started_epoch.is_none())
+            {
+                return;
+            }
+            existing.clone()
         };
-        if existing.finalized_epoch.is_some()
-            || (cur_epoch <= existing.last_active_epoch && existing.claim_started_epoch.is_none())
-        {
-            return;
-        }
-        let old_leaf = update_tree.then(|| legacy_leaf_hash(owner, existing));
-        if existing.record_activity(cur_epoch) && update_tree {
-            let new_leaf = legacy_leaf_hash(owner, existing);
-            self.state_tree.replace(old_leaf.as_ref(), Some(new_leaf));
+        let old_leaf = update_tree.then(|| legacy_leaf_hash(owner, &old_state));
+        let mut updated = old_state.clone();
+        if updated.record_activity(cur_epoch) {
+            if update_tree {
+                let new_leaf = legacy_leaf_hash(owner, &updated);
+                self.state_tree.replace(old_leaf.as_ref(), Some(new_leaf));
+            }
+            self.legacy_states.insert(*owner, updated.clone());
+            self.adjust_legacy_due_indices(*owner, Some(&old_state), Some(&updated));
         }
     }
 
@@ -525,11 +568,28 @@ impl LedgerState {
             .collect()
     }
 
-    /// Returns unfinalized legacy entries whose inactivity threshold has elapsed at `current_epoch`.
+    /// Returns unfinalized legacy entries whose inactivity threshold has elapsed at `current_epoch`,
+    /// using the `O(log N + k)` [`Self::legacy_claim_due_index`] (`S3-11`).
     pub fn legacies_ready_for_claim(
         &self,
         current_epoch: u64,
     ) -> Vec<(Address, &StoredLegacyState)> {
+        if self.legacy_due_index_in_sync() {
+            let min_addr = Address::from_bytes([0x00; 32]);
+            let max_addr = Address::from_bytes([0xFF; 32]);
+            let mut out: Vec<(Address, &StoredLegacyState)> = self
+                .legacy_claim_due_index
+                .range((0u64, min_addr)..=(current_epoch, max_addr))
+                .filter_map(|&(_, owner)| {
+                    self.legacy_states
+                        .get(&owner)
+                        .filter(|s| s.can_start_claim(current_epoch))
+                        .map(|s| (owner, s))
+                })
+                .collect();
+            out.sort_by_key(|(owner, _)| *owner);
+            return out;
+        }
         self.legacy_states
             .iter()
             .filter(|(_, s)| s.can_start_claim(current_epoch))
@@ -537,16 +597,311 @@ impl LedgerState {
             .collect()
     }
 
-    /// Returns grace-period legacy entries ready to finalize distribution at `current_epoch`.
+    /// Bounded `O(log N + max_batch)` selector of legacy entries due to start claim at
+    /// `current_epoch`, ordered oldest-due first (`S3-11`).
+    pub fn legacies_ready_for_claim_capped(
+        &self,
+        current_epoch: u64,
+        max_batch: usize,
+    ) -> Vec<(Address, &StoredLegacyState)> {
+        if max_batch == 0 {
+            return Vec::new();
+        }
+        if self.legacy_due_index_in_sync() {
+            let min_addr = Address::from_bytes([0x00; 32]);
+            let max_addr = Address::from_bytes([0xFF; 32]);
+            return self
+                .legacy_claim_due_index
+                .range((0u64, min_addr)..=(current_epoch, max_addr))
+                .filter_map(|&(_, owner)| {
+                    self.legacy_states
+                        .get(&owner)
+                        .filter(|s| s.can_start_claim(current_epoch))
+                        .map(|s| (owner, s))
+                })
+                .take(max_batch)
+                .collect();
+        }
+        self.legacy_states
+            .iter()
+            .filter(|(_, s)| s.can_start_claim(current_epoch))
+            .take(max_batch)
+            .map(|(&owner, s)| (owner, s))
+            .collect()
+    }
+
+    /// Returns grace-period legacy entries ready to finalize distribution at `current_epoch`,
+    /// using the `O(log N + k)` [`Self::legacy_finalize_due_index`] (`S3-11`).
     pub fn legacies_ready_to_finalize(
         &self,
         current_epoch: u64,
     ) -> Vec<(Address, &StoredLegacyState)> {
+        if self.legacy_due_index_in_sync() {
+            let min_addr = Address::from_bytes([0x00; 32]);
+            let max_addr = Address::from_bytes([0xFF; 32]);
+            let mut out: Vec<(Address, &StoredLegacyState)> = self
+                .legacy_finalize_due_index
+                .range((0u64, min_addr)..=(current_epoch, max_addr))
+                .filter_map(|&(_, owner)| {
+                    self.legacy_states
+                        .get(&owner)
+                        .filter(|s| s.can_finalize(current_epoch))
+                        .map(|s| (owner, s))
+                })
+                .collect();
+            out.sort_by_key(|(owner, _)| *owner);
+            return out;
+        }
         self.legacy_states
             .iter()
             .filter(|(_, s)| s.can_finalize(current_epoch))
             .map(|(&owner, s)| (owner, s))
             .collect()
+    }
+
+    /// Bounded `O(log N + max_batch)` selector of grace-period legacy entries ready to finalize
+    /// at `current_epoch`, ordered oldest-due first (`S3-11`).
+    pub fn legacies_ready_to_finalize_capped(
+        &self,
+        current_epoch: u64,
+        max_batch: usize,
+    ) -> Vec<(Address, &StoredLegacyState)> {
+        if max_batch == 0 {
+            return Vec::new();
+        }
+        if self.legacy_due_index_in_sync() {
+            let min_addr = Address::from_bytes([0x00; 32]);
+            let max_addr = Address::from_bytes([0xFF; 32]);
+            return self
+                .legacy_finalize_due_index
+                .range((0u64, min_addr)..=(current_epoch, max_addr))
+                .filter_map(|&(_, owner)| {
+                    self.legacy_states
+                        .get(&owner)
+                        .filter(|s| s.can_finalize(current_epoch))
+                        .map(|s| (owner, s))
+                })
+                .take(max_batch)
+                .collect();
+        }
+        self.legacy_states
+            .iter()
+            .filter(|(_, s)| s.can_finalize(current_epoch))
+            .take(max_batch)
+            .map(|(&owner, s)| (owner, s))
+            .collect()
+    }
+
+    /// Bounded `O(log N + max_batch)` selector of cascading estate escrows whose claim window
+    /// closes at or before `current_epoch`, ordered oldest-due first (`S3-11`).
+    pub fn due_estate_escrows_capped(
+        &self,
+        current_epoch: u64,
+        max_batch: usize,
+    ) -> Vec<(Address, &CascadingEstateEscrow)> {
+        if max_batch == 0 {
+            return Vec::new();
+        }
+        if self.estate_escrow_due_index_in_sync() {
+            let min_addr = Address::from_bytes([0x00; 32]);
+            let max_addr = Address::from_bytes([0xFF; 32]);
+            return self
+                .estate_escrow_due_index
+                .range((0u64, min_addr)..=(current_epoch, max_addr))
+                .filter_map(|&(_, owner)| {
+                    self.estate_escrows
+                        .get(&owner)
+                        .filter(|e| e.is_due(current_epoch))
+                        .map(|e| (owner, e))
+                })
+                .take(max_batch)
+                .collect();
+        }
+        self.estate_escrows
+            .iter()
+            .filter(|(_, e)| e.is_due(current_epoch))
+            .take(max_batch)
+            .map(|(&owner, e)| (owner, e))
+            .collect()
+    }
+
+    /// Returns `true` iff `owner` currently holds positive XCR in `accounts` or `vaults`
+    /// (including pending vault withdrawals), meaning a finalized legacy with a policy may still
+    /// have late inflows awaiting distribution.
+    #[inline]
+    fn holds_xcr_for_legacy(&self, owner: &Address) -> bool {
+        self.accounts
+            .get(owner)
+            .is_some_and(|sp| !sp.state.balance.is_zero())
+            || self.vaults.get(owner).is_some_and(|v| {
+                !v.balance.is_zero() || v.pending.iter().any(|w| !w.amount.is_zero())
+            })
+    }
+
+    /// Selects up to `max_batch` fully settled finalized legacy owners eligible for deterministic
+    /// compaction during an epoch seal at `seal_epoch` (`S3-11`):
+    /// - finalized on or before `seal_epoch` (`fin_ep <= seal_epoch.0`),
+    /// - no active (non-cascaded) [`CascadingEstateEscrow`], and
+    /// - no remaining XCR awaiting late-inflow sweep when `policy.is_some()`.
+    pub fn settled_legacy_compaction_candidates_for_seal(
+        &self,
+        seal_epoch: EpochId,
+        max_batch: usize,
+    ) -> Vec<Address> {
+        if max_batch == 0 || self.finalized_legacy_owners.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(max_batch.min(self.finalized_legacy_owners.len()));
+        for &owner in &self.finalized_legacy_owners {
+            if out.len() >= max_batch {
+                break;
+            }
+            if let Some(escrow) = self.estate_escrows.get(&owner)
+                && !escrow.cascaded
+            {
+                continue;
+            }
+            if let Some(st) = self.legacy_states.get(&owner)
+                && st
+                    .finalized_epoch
+                    .is_some_and(|fin_ep| fin_ep <= seal_epoch.0)
+                && !st.has_shielded_pool_inheritance()
+                && !(st.policy.is_some() && self.holds_xcr_for_legacy(&owner))
+            {
+                out.push(owner);
+            }
+        }
+        out
+    }
+
+    /// Selects up to `max_prune` already-cascaded [`CascadingEstateEscrow`] owners in strictly
+    /// `O(k_cascaded)` (`O(1)` when [`Self::cascaded_estate_escrows`] is empty), skipping any
+    /// addresses in `skip`.
+    pub(crate) fn cascaded_estate_escrow_prune_candidates(
+        &self,
+        max_prune: usize,
+        skip: &BTreeSet<Address>,
+    ) -> Vec<Address> {
+        if max_prune == 0 {
+            return Vec::new();
+        }
+        if self.estate_escrow_due_index_in_sync() {
+            if self.cascaded_estate_escrows.is_empty() {
+                return Vec::new();
+            }
+            return self
+                .cascaded_estate_escrows
+                .iter()
+                .copied()
+                .filter(|owner| {
+                    !skip.contains(owner)
+                        && self.estate_escrows.get(owner).is_some_and(|e| e.cascaded)
+                })
+                .take(max_prune)
+                .collect();
+        }
+        self.estate_escrows
+            .iter()
+            .filter(|(owner, e)| e.cascaded && !skip.contains(owner))
+            .take(max_prune)
+            .map(|(&owner, _)| owner)
+            .collect()
+    }
+
+    /// Removes up to `max_prune` settled (`cascaded == true`) entries from
+    /// [`Self::estate_escrows`] (and `state_tree`) in strictly `O(k_cascaded)` (`O(1)` when
+    /// [`Self::cascaded_estate_escrows`] is empty), preventing unbounded estate-escrow RAM growth
+    /// over centuries (`S3-11`). Returns the number of escrows pruned.
+    pub fn prune_cascaded_estate_escrows(&mut self, max_prune: usize, update_tree: bool) -> usize {
+        if max_prune == 0 {
+            return 0;
+        }
+        let victims: Vec<Address> = if self.estate_escrow_due_index_in_sync() {
+            if self.cascaded_estate_escrows.is_empty() {
+                return 0;
+            }
+            self.cascaded_estate_escrows
+                .iter()
+                .copied()
+                .filter(|owner| self.estate_escrows.get(owner).is_some_and(|e| e.cascaded))
+                .take(max_prune)
+                .collect()
+        } else {
+            self.estate_escrows
+                .iter()
+                .filter(|(_, e)| e.cascaded)
+                .take(max_prune)
+                .map(|(&owner, _)| owner)
+                .collect()
+        };
+        let mut pruned = 0usize;
+        for owner in victims {
+            if let Some(escrow) = self.estate_escrows.remove(&owner) {
+                self.adjust_estate_escrow_due_index(owner, Some(&escrow), None);
+                if update_tree {
+                    self.state_tree
+                        .remove(&estate_escrow_leaf_hash(&owner, &escrow));
+                }
+                pruned += 1;
+            }
+        }
+        pruned
+    }
+
+    /// Deterministically compacts the named eligible settled finalized `legacy_states` into
+    /// `(compacted_legacy_root, compacted_legacy_count)` (refusing any shielded-pool inheritance
+    /// entry with `pool_owner_commitment != Hash32::ZERO`, `EX-02`) and removes the named eligible
+    /// cascaded `estate_escrows`, keeping `state_tree` and secondary indices synchronized
+    /// (`EX-05`, [`WalRecord::CompactSettledLegacy`]).
+    pub fn apply_compact_settled_legacy_mem(
+        &mut self,
+        owners: &[Address],
+        pruned_cascaded_escrows: &[Address],
+        update_tree: bool,
+    ) -> (usize, usize) {
+        let mut compacted = 0usize;
+        for owner in owners {
+            if self.compact_settled_finalized_legacy(owner, update_tree) {
+                compacted += 1;
+            }
+        }
+        let mut pruned = 0usize;
+        for owner in pruned_cascaded_escrows {
+            if self.estate_escrows.get(owner).is_some_and(|e| e.cascaded)
+                && let Some(escrow) = self.estate_escrows.remove(owner)
+            {
+                self.adjust_estate_escrow_due_index(*owner, Some(&escrow), None);
+                if update_tree {
+                    self.state_tree
+                        .remove(&estate_escrow_leaf_hash(owner, &escrow));
+                }
+                pruned += 1;
+            }
+        }
+        (compacted, pruned)
+    }
+
+    /// Deterministically compacts up to `max_compact` settled finalized legacies and prunes up to
+    /// `max_prune_escrows` already-cascaded estate escrows during an epoch seal at `seal_epoch`
+    /// (`S3-11`). Invoked when applying [`WalRecord::RecordEpochSettlement`] so live execution
+    /// and WAL replay always produce bit-identical `state_merkle_root()`.
+    pub fn apply_seal_legacy_and_escrow_hygiene_mem(
+        &mut self,
+        seal_epoch: EpochId,
+        max_compact: usize,
+        max_prune_escrows: usize,
+        update_tree: bool,
+    ) -> (usize, usize) {
+        let candidates =
+            self.settled_legacy_compaction_candidates_for_seal(seal_epoch, max_compact);
+        let mut compacted = 0usize;
+        for owner in candidates {
+            if self.compact_settled_finalized_legacy(&owner, update_tree) {
+                compacted += 1;
+            }
+        }
+        let pruned = self.prune_cascaded_estate_escrows(max_prune_escrows, update_tree);
+        (compacted, pruned)
     }
 
     pub fn add_legacy_leaves(&self, tree: &mut RadixMerkleSet) {
@@ -896,7 +1251,7 @@ pub fn estate_escrow_leaf_hash(owner: &Address, escrow: &CascadingEstateEscrow) 
 }
 
 impl LedgerState {
-    /// Applies an estate escrow update in memory, keeping the state tree in step.
+    /// Applies an estate escrow update in memory, keeping the state tree and due index in step.
     pub fn apply_estate_escrow_mem(
         &mut self,
         owner: Address,
@@ -905,6 +1260,8 @@ impl LedgerState {
     ) {
         let new_leaf = update_tree.then(|| estate_escrow_leaf_hash(&owner, &escrow));
         let old = self.estate_escrows.insert(owner, escrow);
+        let new_ref = self.estate_escrows.get(&owner).cloned();
+        self.adjust_estate_escrow_due_index(owner, old.as_ref(), new_ref.as_ref());
         if update_tree {
             let old_leaf = old.as_ref().map(|o| estate_escrow_leaf_hash(&owner, o));
             self.state_tree.replace(old_leaf.as_ref(), new_leaf);

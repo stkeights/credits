@@ -43,8 +43,6 @@
 //!
 //! To add a message, add its variant to [`P2pMessage`] and one line here with a new tag.
 
-#![allow(deprecated)]
-
 use alloc::vec::Vec;
 use xcr_codec::wire::WireError;
 use xcr_codec::wire_table;

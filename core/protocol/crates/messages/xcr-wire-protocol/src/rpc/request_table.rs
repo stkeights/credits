@@ -48,34 +48,36 @@ use alloc::vec::Vec;
 use xcr_crypto::STEALTH_META_ADDRESS_BYTES;
 
 use super::NodeRpcRequest;
-use super::fields::CookieInner;
+use super::fields::{AtMost, BatchAuctionOrdersList, CookieInner, RangeU16, RangeU32};
 use super::offline_wire::{MAX_OFFLINE_ALLOWANCE_QUERY, MAX_OFFLINE_PAYMENT_WIRE_BYTES};
 use super::wire::{
     BATCH_AUCTION_ORDER_WIRE_BYTES, MAX_AGENT_QUOTA_POLICY_WIRE_BYTES,
     MAX_ARCHIVE_INCLUSION_PROOF_WIRE_BYTES, MAX_ARCHIVED_LEAF_WIRE_BYTES,
-    MAX_ATOMIC_BUNDLE_WIRE_BYTES, MAX_BATCH_AUCTION_ORDERS_PER_RPC, MAX_BTC_SPV_RAW_TX_BYTES,
-    MAX_BTC_SPV_WITNESS_WIRE_BYTES, MAX_CROSS_SHARD_PROOF_WIRE_BYTES,
-    MAX_CROSS_SHARD_RECEIPT_WIRE_BYTES, MAX_DTN_OFFLINE_VOUCHER_WIRE_BYTES,
-    MAX_EMERGENCY_EXIT_PROOF_BYTES, MAX_ERA_REVIVAL_PROOF_BYTES, MAX_EXECUTE_BUNDLE_OPS_BYTES,
+    MAX_ATOMIC_BUNDLE_WIRE_BYTES, MAX_BTC_SPV_RAW_TX_BYTES, MAX_BTC_SPV_WITNESS_WIRE_BYTES,
+    MAX_CROSS_SHARD_PROOF_WIRE_BYTES, MAX_CROSS_SHARD_RECEIPT_WIRE_BYTES,
+    MAX_DTN_OFFLINE_VOUCHER_WIRE_BYTES, MAX_EMERGENCY_EXIT_PROOF_BYTES,
+    MAX_ERA_REVIVAL_PROOF_BYTES, MAX_EXECUTE_BUNDLE_OPS_BYTES,
     MAX_EXTENSION_BATCH_SUBMISSION_WIRE_BYTES, MAX_EXTENSION_DA_SAMPLES_WIRE_BYTES,
     MAX_EXTENSION_REGISTRY_ENTRY_WIRE_BYTES, MAX_HOLDER_SIGNAL_WIRE_BYTES,
     MAX_LIMITED_KEY_GRANT_BYTES, MAX_LIMITED_KEY_QUERY, MAX_LOCALITY_TARGET_LOCATOR_BYTES,
     MAX_MULTISIG_ESCAPE_POLICY_WIRE_BYTES, MAX_MULTISIG_ESCAPE_SHARES_WIRE_BYTES,
-    MAX_OMR_CLUE_KEY_BYTES, MAX_POOL_WITNESS_POSITIONS, MAX_PQ_NOTE_WIRE_BYTES,
-    MAX_PQ_NULLIFIER_QUERY, MAX_PQ_POOL_TX_BYTES, MAX_SCRIPT_VAULT_WITNESS_BYTES,
-    MAX_SIGNED_BATCH_AUCTION_ORDER_WIRE_BYTES, MAX_SPONSOR_VOUCHER_BYTES,
-    MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ, MAX_STEALTH_CLAIM_V3_BYTES, MAX_STEALTH_MEMO_V3_BYTES,
-    MAX_STEALTH_OUTPUT_V3_BYTES,
+    MAX_OMR_CLUE_KEY_BYTES, MAX_OMR_COMPRESSED_DK_BYTES, MAX_OMR_DIGEST_CHUNKS,
+    MAX_OMR_HINT_CHUNKS, MAX_OMR_PARAMS_PROFILE, MAX_POOL_WITNESS_POSITIONS,
+    MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_NULLIFIER_QUERY, MAX_PQ_POOL_TX_BYTES,
+    MAX_SCRIPT_VAULT_WITNESS_BYTES, MAX_SPONSOR_VOUCHER_BYTES, MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ,
+    MAX_STEALTH_CLAIM_V3_BYTES, MAX_STEALTH_MEMO_V3_BYTES, MAX_STEALTH_OUTPUT_V3_BYTES,
+    OMR_WIRE_CHUNK_BYTES,
 };
 use xcr_codec::wire::WireError;
 use xcr_codec::wire_table;
 use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
 use xcr_contracts::cheques::DigitalCheque;
+use xcr_contracts::key_rotation::MAX_MULTISIG_ESCAPE_POP_ENVELOPE_BYTES;
 use xcr_contracts::metered_cheques::MeteredCheque;
 use xcr_contracts::restricted_keys::TradeKeyBand;
 use xcr_contracts::wire::{
-    Addr, Amt, Bytes, Epoch, ExactBytes, Flag, Hash, Kem, List8, List16, MultisigSig,
-    NonEmptyBytes, Opt, Pubkey, Raw, Sig, Str, U8, U16, U32, U64, U128,
+    Addr, Amt, Bytes, Epoch, ExactBytes, Flag, Hash, Kem, List8, MultisigSig, NonEmptyBytes, Opt,
+    Pubkey, Raw, Sig, Str, U8, U16, U32, U64, U128,
 };
 
 use crate::p2p::BtcHeaders;
@@ -509,7 +511,7 @@ wire_table! {
         provider_pubkey: Pubkey,
         asset_id: Hash,
         xcr_amount: Amt,
-        asset_units_or_lp_shares: U64,
+        asset_units_or_lp_shares: U128,
         curve_kind: U8,
         stableswap_amp: U64,
         fee: Amt,
@@ -549,10 +551,7 @@ wire_table! {
     107 => ClearBatchAuction {
         asset_id: Hash,
         auction_id: Hash,
-        orders: List16(
-            1..=MAX_BATCH_AUCTION_ORDERS_PER_RPC,
-            NonEmptyBytes(MAX_SIGNED_BATCH_AUCTION_ORDER_WIRE_BYTES),
-        ),
+        orders: BatchAuctionOrdersList,
     },
     108 => SubmitAtomicOpBundle {
         bundle_bytes: NonEmptyBytes(MAX_ATOMIC_BUNDLE_WIRE_BYTES),
@@ -594,7 +593,7 @@ wire_table! {
         presented_pubkey: Pubkey,
         policy_bytes: NonEmptyBytes(MAX_MULTISIG_ESCAPE_POLICY_WIRE_BYTES),
         fee: Amt,
-        multisig_sig_bytes: MultisigSig,
+        multisig_sig_bytes: NonEmptyBytes(MAX_MULTISIG_ESCAPE_POP_ENVELOPE_BYTES),
     },
     114 => RotateMultisigWithEscape {
         account: Addr,
@@ -633,8 +632,8 @@ wire_table! {
         archive_root: Hash,
         leaf_bytes: NonEmptyBytes(MAX_ARCHIVED_LEAF_WIRE_BYTES),
         inclusion_proof_bytes: NonEmptyBytes(MAX_ARCHIVE_INCLUSION_PROOF_WIRE_BYTES),
-        key_bundle_bytes: Bytes(xcr_crypto::HYBRID_KEY_BUNDLE_BYTES),
-        auth_signature_bytes: Sig,
+        key_bundle_bytes: Bytes(xcr_crypto::HYBRID87_KEY_BUNDLE_BYTES),
+        auth_signature_bytes: MultisigSig,
         fee: Amt,
     },
     221 => SponsoredRegisterAccount {
@@ -658,6 +657,20 @@ wire_table! {
         signature_bytes: Sig,
         sponsor_voucher_bytes: NonEmptyBytes(MAX_SPONSOR_VOUCHER_BYTES),
     },
+    223 => SubmitOmrHintChunk {
+        hint_id: Hash,
+        total_bytes: RangeU32(1, MAX_OMR_COMPRESSED_DK_BYTES as u32),
+        chunk_index: RangeU16(0, MAX_OMR_HINT_CHUNKS - 1),
+        total_chunks: RangeU16(1, MAX_OMR_HINT_CHUNKS),
+        k_max: RangeU16(1, xcr_crypto::omr::MAX_K_MAX as u16),
+        params_profile: AtMost(MAX_OMR_PARAMS_PROFILE),
+        chunk_data: NonEmptyBytes(OMR_WIRE_CHUNK_BYTES),
+    } if chunk_index < total_chunks,
+    224 => FetchOmrDigestChunk {
+        epoch: Epoch,
+        hint_id: Hash,
+        chunk_index: RangeU16(0, MAX_OMR_DIGEST_CHUNKS - 1),
+    },
 }
 
 impl NodeRpcRequest {
@@ -669,13 +682,24 @@ impl NodeRpcRequest {
     /// Fallible wire encoder appending to `out`, returning [`WireError`] instead of panicking
     /// when any field violates its wire bounds. Leaves `out` unchanged on error.
     pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if let Self::SubmitOmrHintChunk {
+            chunk_index,
+            total_chunks,
+            ..
+        } = self
+            && *chunk_index >= *total_chunks
+        {
+            return Err(WireError::InvalidDiscriminant(223));
+        }
         try_encode_into(self, out)
     }
 
     /// Fallible wire encoder returning [`WireError`] instead of panicking when any field
     /// violates its wire bounds.
     pub fn try_encode(&self) -> Result<Vec<u8>, WireError> {
-        try_encode(self)
+        let mut out = Vec::new();
+        self.try_encode_into(&mut out)?;
+        Ok(out)
     }
 
     pub fn encode(&self) -> Vec<u8> {

@@ -177,7 +177,10 @@ fn check_spend_in(
     if value_balance > 0 && view.pq_pool_balance().bits() < (value_balance as u128) {
         return Err("turnstile: the pool doesn't hold that much");
     }
-    if !anchors.contains(&anchor_key(spend.tx.era, &spend.tx.root)) {
+    let key = anchor_key(spend.tx.era, &spend.tx.root);
+    let anchor_ok = anchors.contains(&key)
+        || (view.is_frozen_root(&key) && !view.base.is_era_compacted(spend.tx.era));
+    if !anchor_ok {
         return Err("the root it proves against is not a recent seal's (stale or unknown anchor)");
     }
     for nf in &spend.nullifiers {
@@ -190,6 +193,7 @@ fn check_spend_in(
     }
     if let Some(w) = &spend.tx.withdrawal
         && !view.account_exists(&w.to)
+        && view.archived_stub(&w.to).is_none()
     {
         return Err("withdrawal recipient Pocket not found");
     }
@@ -482,7 +486,7 @@ pub const fn effective_sealed_pool_rules(rules: &ProtocolRules) -> ProtocolRules
     crate::sealed_execution_rules(rules)
 }
 
-/// Applies the pool spends a decided seal for `epoch` lists using a zero-clone [`PqPoolOverlay`]
+/// Applies the pool spends a decided seal for `epoch` lists using a zero-clone `PqPoolOverlay`
 /// over `state`: releases first, then each listed spend in order checked against the pre-seal
 /// `anchors`. Competing valid spends that share any nullifier are not applied; instead their
 /// nullifiers are frozen in [`PqPoolFastState`].
@@ -1236,6 +1240,284 @@ mod tests {
         assert!(
             full_state.pq_pool_fast.is_frozen(&high_nf),
             "existing frozen nullifier [0xFF; 32] must NEVER be evicted when freeze table is full"
+        );
+    }
+
+    #[test]
+    fn w1e_cr08_fast_path_spends_frozen_era0_note_past_32_epochs_and_rejects_after_compaction() {
+        use xcr_stark_circuits::pool::nullifier;
+
+        let chain = test_chain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let rules = schedule.rules_at(EpochId(1));
+        let fee = pq_pool_weight_min_fee_bits(160 * 1024, rules.min_base_fee_bits) as u64;
+        let value = fee.saturating_mul(10);
+        let alice = SpendingKey::from_seed(&[0x51; 32]);
+        let mut state = LedgerState::new();
+        let (tree, note, pos) = seed_note_in_state(&mut state, &alice, value, [0x52; 32]);
+
+        // Freeze Era 0 root permanently and advance pool to Era 1.
+        let era0_root = tree.root();
+        let era0_raw_bytes = digest_bytes(&era0_root);
+        let era0_anchor = anchor_key(0, &era0_root);
+        state.record_pq_pool_frozen_era_root(era0_anchor, true);
+        state.record_retired_era_note_root_mem(0, era0_raw_bytes, true);
+        state.mark_era_retired(0, 1);
+        state.pq_pool_active_era = 1;
+        state.pq_pool_total_notes = xcr_state::PQ_POOL_ERA_CAPACITY;
+        state.pq_pool_frontier.clear();
+        state.recompute_state_tree();
+
+        // Record 50 Era 1 seal anchors (> POOL_ANCHOR_WINDOW = 32), evicting `era0_anchor`!
+        let mut fast = state.pq_pool_fast.clone();
+        for i in 1..=50u64 {
+            let mut h = [0u8; 32];
+            h[0..8].copy_from_slice(&i.to_le_bytes());
+            h[31] = 0xE1;
+            fast.anchors.push(Hash32(h));
+        }
+        let excess = fast.anchors.len().saturating_sub(POOL_ANCHOR_WINDOW);
+        fast.anchors.drain(..excess);
+        state.apply_in_memory(fast.to_record(), true);
+        assert_eq!(state.pq_pool_fast.anchors.len(), POOL_ANCHOR_WINDOW);
+        assert!(
+            !state.pq_pool_fast.anchors.contains(&era0_anchor),
+            "sanity: Era 0 anchor must be evicted from 32-epoch fast anchor ring"
+        );
+
+        let input = SpendInput {
+            note: note.clone(),
+            position: pos,
+            path: tree.path(u64::from(pos)).unwrap(),
+            ask: alice.ask,
+            nk: alice.nk,
+        };
+        let out = create_note(&alice.address(), value - fee, b"", &[0x53; 32]).unwrap();
+        let tx = build_pool_tx(
+            &chain,
+            era0_root,
+            &[input],
+            &[out],
+            fee,
+            None,
+            None,
+            [0x54; 32],
+        )
+        .unwrap();
+        let spend = PoolSpend::decode(&chain, &tx.to_bytes()).unwrap();
+        assert_eq!(spend.tx.era, 0);
+
+        // 1. Pre-compaction: fast-path check_spend + apply_sealed_pool_spends MUST succeed!
+        assert_eq!(
+            check_spend(
+                &chain,
+                &spend,
+                &state,
+                rules.min_base_fee_bits,
+                &state.pq_pool_fast.anchors,
+                true,
+            ),
+            Ok(())
+        );
+        let list = SealPoolSpendList {
+            spends: vec![spend.id],
+            releases: Vec::new(),
+        };
+        let applied = apply_sealed_pool_spends(
+            &chain,
+            EpochId(51),
+            &list,
+            &|id| (*id == spend.id).then(|| spend.clone()),
+            &state,
+            rules,
+        )
+        .unwrap();
+        assert_eq!(applied.outcomes, vec![(spend.id, POOL_SPEND_SETTLED)]);
+
+        // 2. Post-compaction (`WalRecord::CompactRetiredEra { era: 0 }`): fast-path MUST reject!
+        let mut compacted_state = state.clone();
+        let dummy_nf = digest_bytes(&nullifier(&note.commitment(), &alice.nk, 999));
+        compacted_state.apply_in_memory(
+            WalRecord::RecordPqPoolEraNullifiers {
+                era: 0,
+                keyed_nullifiers: vec![pq_nullifier_key(&dummy_nf)],
+                raw_nullifiers: vec![Hash32(dummy_nf)],
+            },
+            true,
+        );
+        compacted_state.apply_in_memory(WalRecord::CompactRetiredEra { era: 0 }, true);
+        assert!(compacted_state.is_era_compacted(0));
+        assert!(
+            check_spend(
+                &chain,
+                &spend,
+                &compacted_state,
+                rules.min_base_fee_bits,
+                &compacted_state.pq_pool_fast.anchors,
+                true,
+            )
+            .is_err(),
+            "CR-08: compacted era 0 note must be rejected by fast-path check_spend"
+        );
+        let post_compact = apply_sealed_pool_spends(
+            &chain,
+            EpochId(52),
+            &list,
+            &|id| (*id == spend.id).then(|| spend.clone()),
+            &compacted_state,
+            rules,
+        )
+        .unwrap();
+        assert_eq!(post_compact.outcomes, vec![(spend.id, POOL_SPEND_REFUSED)]);
+    }
+
+    #[test]
+    fn w1e_hi15_fast_path_pool_withdrawal_credits_archived_account_stub() {
+        use xcr_primitives::Address;
+        use xcr_stark_circuits::pool_tx::Withdrawal;
+        use xcr_state::{ArchiveRecord, ArchivedAccountStub};
+
+        let chain = test_chain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let rules = schedule.rules_at(EpochId(1));
+        let fee = pq_pool_weight_min_fee_bits(160 * 1024, rules.min_base_fee_bits) as u64;
+        let w1_amt = fee.saturating_mul(4);
+        let w2_amt = fee.saturating_mul(5);
+        let change_val = fee;
+        let n1_val = w1_amt + fee + change_val;
+        let n2_val = w2_amt + fee + change_val;
+
+        let alice = SpendingKey::from_seed(&[0x61; 32]);
+        let (note1, enc1) = create_note(&alice.address(), n1_val, b"n1", &[0x62; 32]).unwrap();
+        let (note2, enc2) = create_note(&alice.address(), n2_val, b"n2", &[0x63; 32]).unwrap();
+        let mut tree = NoteTree::new();
+        let pos1 = tree.append(enc1.cm).unwrap() as u32;
+        let pos2 = tree.append(enc2.cm).unwrap() as u32;
+        let mut frontier = NoteFrontier::default();
+        frontier.append(enc1.cm).unwrap();
+        frontier.append(enc2.cm).unwrap();
+        let root_key = anchor_key(0, &frontier.root());
+
+        let archived_addr = Address::from_bytes([0xAD; 32]);
+        let unknown_addr = Address::from_bytes([0xEE; 32]);
+        let mut state = LedgerState::new();
+        state.apply_snapshot_record(
+            WalRecord::SnapshotPqPool {
+                nullifiers: Vec::new(),
+                notes: vec![note_bytes(&enc1), note_bytes(&enc2)],
+                roots: vec![root_key],
+                frontier: frontier.to_bytes(),
+                pool_balance: Amount::from_bits(u128::from(n1_val + n2_val)),
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::Archive(ArchiveRecord::Snapshot {
+                roots: Vec::new(),
+                stubs: vec![(
+                    archived_addr,
+                    ArchivedAccountStub {
+                        nonce_floor: 3,
+                        outstanding: 1,
+                        archived_bits: 1_000,
+                    },
+                )],
+            }),
+            true,
+        );
+        let anchor_rec = record_seal_anchor(&state).unwrap();
+        state.apply_in_memory(anchor_rec, true);
+        assert!(!state.accounts.contains_key(&archived_addr));
+        assert!(state.archived_stubs.contains_key(&archived_addr));
+
+        let build_withdrawal_spend =
+            |note: &xcr_stark_circuits::pool::Note, pos: u32, to: Address, amt: u64, seed: u8| {
+                let input = SpendInput {
+                    note: note.clone(),
+                    position: pos,
+                    path: tree.path(u64::from(pos)).unwrap(),
+                    ask: alice.ask,
+                    nk: alice.nk,
+                };
+                let change_out =
+                    create_note(&alice.address(), change_val, b"chg", &[seed ^ 0x11; 32]).unwrap();
+                let tx = build_pool_tx(
+                    &chain,
+                    tree.root(),
+                    &[input],
+                    &[change_out],
+                    fee,
+                    None,
+                    Some(Withdrawal { to, amount: amt }),
+                    [seed; 32],
+                )
+                .unwrap();
+                PoolSpend::decode(&chain, &tx.to_bytes()).unwrap()
+            };
+
+        let spend_unknown = build_withdrawal_spend(&note1, pos1, unknown_addr, w1_amt, 0x70);
+        assert!(
+            check_spend(
+                &chain,
+                &spend_unknown,
+                &state,
+                rules.min_base_fee_bits,
+                &state.pq_pool_fast.anchors,
+                true,
+            )
+            .is_err(),
+            "unknown non-archived recipient must still be rejected"
+        );
+
+        let s1 = build_withdrawal_spend(&note1, pos1, archived_addr, w1_amt, 0x71);
+        let s2 = build_withdrawal_spend(&note2, pos2, archived_addr, w2_amt, 0x72);
+        for s in [&s1, &s2] {
+            assert_eq!(
+                check_spend(
+                    &chain,
+                    s,
+                    &state,
+                    rules.min_base_fee_bits,
+                    &state.pq_pool_fast.anchors,
+                    true,
+                ),
+                Ok(())
+            );
+        }
+
+        let mut list = SealPoolSpendList {
+            spends: vec![s1.id, s2.id],
+            releases: Vec::new(),
+        };
+        list.spends.sort();
+        let held = BTreeMap::from([(s1.id, s1.clone()), (s2.id, s2.clone())]);
+        let applied = apply_sealed_pool_spends(
+            &chain,
+            EpochId(2),
+            &list,
+            &|id| held.get(id).cloned(),
+            &state,
+            rules,
+        )
+        .unwrap();
+        assert_eq!(
+            applied.outcomes,
+            vec![
+                (list.spends[0], POOL_SPEND_SETTLED),
+                (list.spends[1], POOL_SPEND_SETTLED),
+            ]
+        );
+        for rec in applied.records {
+            state.apply_in_memory(rec, true);
+        }
+        assert_eq!(
+            state.pq_pool_balance,
+            Amount::from_bits(u128::from(change_val * 2))
+        );
+        assert_eq!(
+            state.archived_stubs[&archived_addr].archived_bits,
+            1_000 + u128::from(w1_amt) + u128::from(w2_amt),
+            "HI-15: both fast-path withdrawals must credit ArchivedAccountStub without clobbering"
         );
     }
 }

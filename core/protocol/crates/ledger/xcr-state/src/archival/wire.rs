@@ -37,7 +37,7 @@
 use alloc::vec::Vec;
 use xcr_codec::wire::WireError;
 use xcr_codec::{struct_codec, wire_table};
-use xcr_contracts::wire::{Addr, Codec, Epoch, Flag01, Hash, List32, Sampler, U32, U64, U128};
+use xcr_contracts::wire::{Addr, Codec, Epoch, Flag01, Hash, List32, Raw, Sampler, U32, U64, U128};
 
 use super::{
     ArchiveRecord, ArchivedAccountLeaf, ArchivedAccountStub, EXTENDED_SNAPSHOT_CHUNK,
@@ -90,6 +90,7 @@ struct_codec! {
         retired_at_epoch: U64,
         unspent_archive_root: Hash,
         evicted_nullifier_count: U64,
+        retired_backup_root_384: Raw,
     }
 }
 
@@ -112,6 +113,7 @@ wire_table! {
         retired_era_archives: List32(0..=EXTENDED_SNAPSHOT_CHUNK, RetiredEra),
         pq_pool_frozen_era_roots: List32(0..=EXTENDED_SNAPSHOT_CHUNK, Hash),
         pq_pool_era_retired_at: List32(0..=EXTENDED_SNAPSHOT_CHUNK, (U32, U64)),
+        retired_era_backup_roots_384: List32(0..=EXTENDED_SNAPSHOT_CHUNK, (U32, Raw)),
     },
 }
 

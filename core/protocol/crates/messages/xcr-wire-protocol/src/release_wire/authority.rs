@@ -41,7 +41,7 @@
 //!   digests, sunset anchoring, and checkpoint verification are verified by deployed binaries.
 
 use alloc::borrow::ToOwned;
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -953,16 +953,20 @@ impl PreSunsetAnchor {
 }
 
 /// Compacted checkpoint summarizing an arbitrarily long prefix of verified
-/// [`ReleasePolicyRotation`]s (`[S3-03]`, `P-C05`).
+/// [`ReleasePolicyRotation`]s (`[S3-03]`, `P-C05`, `S2-4.3`, `S4-07`).
 ///
-/// Carries the complete set of retired [`Self::seen_authority_hashes`] (preventing replay of any
-/// revoked authority across compaction) and either:
+/// Carries a bounded recent window of retired [`Self::seen_authority_hashes`] (up to
+/// `MAX_RELEASE_POLICY_REPLAY_ROTATIONS + 1`, always including `root` and `checkpoint_authority`)
+/// plus a 32-byte rolling SHAKE256 accumulator [`Self::retired_authorities_root`] committing to
+/// every older evicted authority beyond that window, and either:
 /// 1. The verifiable [`Self::proof_rotations`] chain linking `root` to `checkpoint_authority`
 ///    (verified via [`Self::verify_checkpoint_against_root`]), or
 /// 2. A pruned seal-anchored checkpoint (`proof_rotations` cleared via
-///    [`Self::pruned_for_seal_anchor`]) verified against a finalized on-chain [`SealHeader`] +
-///    [`SealCertificate`] committing to [`Self::checkpoint_digest`] via
-///    [`Self::verify_checkpoint_with_seal_anchor`] or [`Self::verify_checkpoint_with_trusted_digest`].
+///    [`Self::pruned_for_seal_anchor`] / [`Self::pruned_for_seal_anchor_at_epoch`]) verified
+///    against a finalized on-chain [`SealHeader`] + [`SealCertificate`] committing to
+///    [`Self::checkpoint_digest`] via [`Self::verify_checkpoint_with_seal_anchor`] or
+///    [`Self::verify_checkpoint_with_trusted_digest`] (supporting unlimited `compacted_rotations`
+///    across 1,000+ years without exceeding [`MAX_RELEASE_AUTHORITY_CHECKPOINT_TEXT_BYTES`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseAuthorityCheckpoint {
     pub root: ReleaseAuthority,
@@ -971,10 +975,16 @@ pub struct ReleaseAuthorityCheckpoint {
     pub last_compacted_epoch: Option<u64>,
     pub policy_chain_hash: Hash32,
     pub anchor_seal_hash: Option<Hash32>,
-    /// Complete canonical set of retired authority fingerprints (including `root` and
+    /// Optional finalized on-chain seal epoch anchoring this checkpoint (`S4-07`).
+    pub seal_anchor_epoch: Option<u64>,
+    /// Rolling SHAKE256 accumulator committing to all retired authorities evicted beyond the
+    /// bounded `seen_authority_hashes` window (`Hash32::ZERO` while `<= 4,096` rotations have
+    /// been compacted, `S2-4.3` / `S4-07`).
+    pub retired_authorities_root: Hash32,
+    /// Bounded canonical recent window of retired authority fingerprints (including `root` and
     /// `checkpoint_authority`), preventing revoked-key reuse after compaction (`P-C05`).
     pub seen_authority_hashes: Vec<Hash32>,
-    /// Compacted rotation chain proving `root -> ... -> checkpoint_authority`. Empty only when
+    /// Compacted rotation chain proving `root -> ... -> checkpoint_authority`. Empty when
     /// `compacted_rotations == 0` or when pruned for external on-chain seal verification (`P-C05`).
     pub proof_rotations: Vec<ReleasePolicyRotation>,
 }
@@ -982,7 +992,8 @@ pub struct ReleaseAuthorityCheckpoint {
 impl ReleaseAuthorityCheckpoint {
     /// Deterministic domain-separated digest committing to every security-relevant checkpoint
     /// field — `root`, `checkpoint_authority`, `compacted_rotations`, `last_compacted_epoch`,
-    /// `policy_chain_hash`, and the canonical sorted `seen_authority_hashes` set (`P-C05`).
+    /// `policy_chain_hash`, `retired_authorities_root` (when non-zero), and the exact
+    /// chronological FIFO `seen_authority_hashes` sequence (`P-C05`, `S2-4.3`, `CR-07`).
     pub fn checkpoint_digest(&self) -> Hash32 {
         let root_fp = ReleaseAuthorityChain::authority_fingerprint(&self.root);
         let ck_fp = ReleaseAuthorityChain::authority_fingerprint(&self.checkpoint_authority);
@@ -991,29 +1002,50 @@ impl ReleaseAuthorityCheckpoint {
             Some(ep) => ([1u8], ep.to_le_bytes()),
             None => ([0u8], 0u64.to_le_bytes()),
         };
-        let mut sorted_seen: Vec<[u8; 32]> =
-            self.seen_authority_hashes.iter().map(|h| h.0).collect();
-        sorted_seen.sort_unstable();
-        sorted_seen.dedup();
-        let seen_len = (sorted_seen.len() as u64).to_le_bytes();
-        let mut seen_flat = Vec::with_capacity(sorted_seen.len() * 32);
-        for h in &sorted_seen {
+        let mut seen_dedup = BTreeSet::new();
+        let mut ordered_seen: Vec<[u8; 32]> = Vec::with_capacity(self.seen_authority_hashes.len());
+        for h in &self.seen_authority_hashes {
+            if seen_dedup.insert(h.0) {
+                ordered_seen.push(h.0);
+            }
+        }
+        let seen_len = (ordered_seen.len() as u64).to_le_bytes();
+        let mut seen_flat = Vec::with_capacity(ordered_seen.len() * 32);
+        for h in &ordered_seen {
             seen_flat.extend_from_slice(h);
         }
-        domain_hash_shake256_256(
-            RELEASE_POLICY_CHAIN_HASH_DOMAIN,
-            &[
-                b"checkpoint_v2",
-                root_fp.as_bytes(),
-                ck_fp.as_bytes(),
-                &count_bytes,
-                &has_ep,
-                &ep_bytes,
-                self.policy_chain_hash.as_bytes(),
-                &seen_len,
-                &seen_flat,
-            ],
-        )
+        if self.retired_authorities_root == Hash32::ZERO {
+            domain_hash_shake256_256(
+                RELEASE_POLICY_CHAIN_HASH_DOMAIN,
+                &[
+                    b"checkpoint_v2",
+                    root_fp.as_bytes(),
+                    ck_fp.as_bytes(),
+                    &count_bytes,
+                    &has_ep,
+                    &ep_bytes,
+                    self.policy_chain_hash.as_bytes(),
+                    &seen_len,
+                    &seen_flat,
+                ],
+            )
+        } else {
+            domain_hash_shake256_256(
+                RELEASE_POLICY_CHAIN_HASH_DOMAIN,
+                &[
+                    b"checkpoint_v3",
+                    root_fp.as_bytes(),
+                    ck_fp.as_bytes(),
+                    &count_bytes,
+                    &has_ep,
+                    &ep_bytes,
+                    self.policy_chain_hash.as_bytes(),
+                    self.retired_authorities_root.as_bytes(),
+                    &seen_len,
+                    &seen_flat,
+                ],
+            )
+        }
     }
 
     /// Canonical 36-byte `SealHeader::extensions` record committing a finalized seal to this
@@ -1044,13 +1076,26 @@ impl ReleaseAuthorityCheckpoint {
         })
     }
 
-    /// Returns a compact copy with `proof_rotations` cleared (while retaining all
-    /// `seen_authority_hashes` and `checkpoint_digest()`), suitable for persistence once an
-    /// on-chain finalized seal commits to [`Self::checkpoint_digest`].
+    /// Returns a compact copy with `proof_rotations` cleared (while retaining
+    /// `seen_authority_hashes`, `retired_authorities_root`, and `checkpoint_digest()`), suitable
+    /// for persistence and gossip once an on-chain finalized seal commits to
+    /// [`Self::checkpoint_digest`].
     pub fn pruned_for_seal_anchor(&self, anchor_seal_id: Hash32) -> Self {
         let mut out = self.clone();
         out.anchor_seal_hash = Some(anchor_seal_id);
         out.proof_rotations.clear();
+        out
+    }
+
+    /// Like [`Self::pruned_for_seal_anchor`], also recording the finalized `seal_anchor_epoch`
+    /// verified against `SealHeader::epoch` (`S4-07`).
+    pub fn pruned_for_seal_anchor_at_epoch(
+        &self,
+        anchor_seal_id: Hash32,
+        seal_anchor_epoch: EpochId,
+    ) -> Self {
+        let mut out = self.pruned_for_seal_anchor(anchor_seal_id);
+        out.seal_anchor_epoch = Some(seal_anchor_epoch.0);
         out
     }
 
@@ -1080,7 +1125,7 @@ impl ReleaseAuthorityCheckpoint {
         pre_sunset_anchor: Option<(&PreSunsetAnchor, &ChainDomain, &QuorumCommittee)>,
         trusted_pre_sunset_anchor: Option<(&PreSunsetAnchor, &ChainDomain, &Hash32)>,
     ) -> Result<(), RotationRefused> {
-        if self.root != *expected_root {
+        if self.root != *expected_root || self.retired_authorities_root != Hash32::ZERO {
             return Err(RotationRefused::UnverifiedCheckpoint);
         }
         let expected_count = usize::try_from(self.compacted_rotations)
@@ -1116,13 +1161,24 @@ impl ReleaseAuthorityCheckpoint {
         {
             return Err(RotationRefused::UnverifiedCheckpoint);
         }
-        let mut actual_seen = BTreeSet::new();
-        for &fp in &self.seen_authority_hashes {
-            if !actual_seen.insert(fp) {
-                return Err(RotationRefused::UnverifiedCheckpoint);
+        let mut expected_seen_order = Vec::with_capacity(replayed.seen_authority_hashes.len());
+        let mut emitted = BTreeSet::new();
+        let root_fp = ReleaseAuthorityChain::authority_fingerprint(&replayed.root);
+        if emitted.insert(root_fp) {
+            expected_seen_order.push(root_fp);
+        }
+        for &fp in &replayed.checkpoint_seen_authority_order {
+            if emitted.insert(fp) {
+                expected_seen_order.push(fp);
             }
         }
-        if actual_seen != replayed.seen_authority_hashes {
+        for auth in &replayed.authorities {
+            let fp = ReleaseAuthorityChain::authority_fingerprint(auth);
+            if emitted.insert(fp) {
+                expected_seen_order.push(fp);
+            }
+        }
+        if self.seen_authority_hashes != expected_seen_order {
             return Err(RotationRefused::UnverifiedCheckpoint);
         }
         Ok(())
@@ -1147,18 +1203,26 @@ impl ReleaseAuthorityCheckpoint {
             if self.checkpoint_authority != self.root
                 || seen.len() != 1
                 || self.last_compacted_epoch.is_some()
+                || self.retired_authorities_root != Hash32::ZERO
                 || self.policy_chain_hash != ReleaseAuthorityChain::initial_chain_hash(&self.root)
             {
                 return Err(RotationRefused::UnverifiedCheckpoint);
             }
-        } else if self.checkpoint_authority == self.root || seen.len() < 2 {
+        } else if self.checkpoint_authority == self.root
+            || seen.len() < 2
+            || (self.compacted_rotations > MAX_RELEASE_POLICY_REPLAY_ROTATIONS as u64
+                && self.retired_authorities_root == Hash32::ZERO)
+        {
             return Err(RotationRefused::UnverifiedCheckpoint);
         }
         Ok(())
     }
 
     /// Verifies a (possibly pruned) checkpoint against a finalized on-chain [`SealHeader`] and
-    /// BFT [`SealCertificate`] committing to [`Self::checkpoint_digest`] (`P-C05`).
+    /// BFT [`SealCertificate`] committing to [`Self::checkpoint_digest`] (`P-C05`, `S2-4.3`, `S4-07`).
+    ///
+    /// Accepts arbitrary `compacted_rotations: u64` (`> 4,096`) when `proof_rotations` are pruned
+    /// and evicted authorities are accumulated into [`Self::retired_authorities_root`].
     pub fn verify_checkpoint_with_seal_anchor(
         &self,
         expected_root: &ReleaseAuthority,
@@ -1168,6 +1232,11 @@ impl ReleaseAuthorityCheckpoint {
         committee: &QuorumCommittee,
     ) -> Result<(), RotationRefused> {
         if self.root != *expected_root {
+            return Err(RotationRefused::UnverifiedCheckpoint);
+        }
+        if let Some(ep) = self.seal_anchor_epoch
+            && ep != seal_header.epoch.0
+        {
             return Err(RotationRefused::UnverifiedCheckpoint);
         }
         self.verify_seen_authority_structural_invariants()?;
@@ -1300,6 +1369,15 @@ impl ReleaseAuthorityCheckpoint {
         if let Some(seal) = self.anchor_seal_hash {
             out.push_str(&format!("anchor_seal_hash={}\n", seal.to_hex()));
         }
+        if let Some(ep) = self.seal_anchor_epoch {
+            out.push_str(&format!("seal_anchor_epoch={ep}\n"));
+        }
+        if self.retired_authorities_root != Hash32::ZERO {
+            out.push_str(&format!(
+                "retired_authorities_root={}\n",
+                self.retired_authorities_root.to_hex()
+            ));
+        }
         for fp in &self.seen_authority_hashes {
             out.push_str(&format!("seen_authority={}\n", fp.to_hex()));
         }
@@ -1322,10 +1400,12 @@ impl ReleaseAuthorityCheckpoint {
         let mut last_compacted_epoch = None;
         let mut policy_chain_hash = None;
         let mut anchor_seal_hash = None;
+        let mut seal_anchor_epoch = None;
+        let mut retired_authorities_root = Hash32::ZERO;
         let mut seen_authority_hashes = Vec::new();
         let mut seen_authority_dedup = BTreeSet::new();
         let mut proof_rotations = Vec::new();
-        let max_lines = 16 + 2 * (MAX_RELEASE_POLICY_REPLAY_ROTATIONS + 1);
+        let max_lines = 24 + 2 * (MAX_RELEASE_POLICY_REPLAY_ROTATIONS + 1);
         let mut lines = 0usize;
         for raw in text.lines() {
             let line = raw.trim();
@@ -1371,6 +1451,10 @@ impl ReleaseAuthorityCheckpoint {
                         }
                         "policy_chain_hash" => policy_chain_hash = Some(Hash32(decode_hex_32(v)?)),
                         "anchor_seal_hash" => anchor_seal_hash = Some(Hash32(decode_hex_32(v)?)),
+                        "seal_anchor_epoch" => seal_anchor_epoch = Some(v.parse::<u64>().ok()?),
+                        "retired_authorities_root" => {
+                            retired_authorities_root = Hash32(decode_hex_32(v)?)
+                        }
                         _ => return None,
                     }
                 }
@@ -1386,6 +1470,8 @@ impl ReleaseAuthorityCheckpoint {
             last_compacted_epoch,
             policy_chain_hash: policy_chain_hash?,
             anchor_seal_hash,
+            seal_anchor_epoch,
+            retired_authorities_root,
             seen_authority_hashes,
             proof_rotations,
         })
@@ -1402,8 +1488,11 @@ pub struct ReleaseAuthorityChain {
     checkpoint_policy_chain_hash: Hash32,
     policy_chain_hash: Hash32,
     anchor_seal_hash: Option<Hash32>,
+    seal_anchor_epoch: Option<u64>,
+    retired_authorities_root: Hash32,
     compacted_proof_rotations: Vec<ReleasePolicyRotation>,
     checkpoint_seen_authority_hashes: BTreeSet<Hash32>,
+    checkpoint_seen_authority_order: VecDeque<Hash32>,
     rotations: Vec<ReleasePolicyRotation>,
     authorities: Vec<ReleaseAuthority>,
     seen_authority_hashes: BTreeSet<Hash32>,
@@ -1421,6 +1510,44 @@ impl ReleaseAuthorityChain {
     pub(crate) fn initial_chain_hash(root: &ReleaseAuthority) -> Hash32 {
         let fp = Self::authority_fingerprint(root);
         domain_hash_shake256_256(RELEASE_POLICY_CHAIN_HASH_DOMAIN, &[fp.as_bytes()])
+    }
+
+    pub(crate) fn fold_retired_authority(prev_root: &Hash32, evicted_fp: &Hash32) -> Hash32 {
+        domain_hash_shake256_256(
+            RELEASE_POLICY_CHAIN_HASH_DOMAIN,
+            &[
+                b"retired_authority_v1",
+                prev_root.as_bytes(),
+                evicted_fp.as_bytes(),
+            ],
+        )
+    }
+
+    fn record_compacted_authority_fp(&mut self, next_fp: Hash32) {
+        let root_fp = Self::authority_fingerprint(&self.root);
+        if self.checkpoint_seen_authority_hashes.insert(next_fp) && next_fp != root_fp {
+            self.checkpoint_seen_authority_order.push_back(next_fp);
+        }
+        while self.checkpoint_seen_authority_hashes.len() > MAX_RELEASE_POLICY_REPLAY_ROTATIONS + 1
+        {
+            let Some(evicted) = self.checkpoint_seen_authority_order.pop_front() else {
+                break;
+            };
+            if evicted == root_fp || evicted == next_fp {
+                continue;
+            }
+            if self.checkpoint_seen_authority_hashes.remove(&evicted) {
+                self.retired_authorities_root =
+                    Self::fold_retired_authority(&self.retired_authorities_root, &evicted);
+                if !self
+                    .authorities
+                    .iter()
+                    .any(|a| Self::authority_fingerprint(a) == evicted)
+                {
+                    self.seen_authority_hashes.remove(&evicted);
+                }
+            }
+        }
     }
 
     fn step_chain_hash(
@@ -1455,8 +1582,11 @@ impl ReleaseAuthorityChain {
             checkpoint_policy_chain_hash: initial_hash,
             policy_chain_hash: initial_hash,
             anchor_seal_hash: None,
+            seal_anchor_epoch: None,
+            retired_authorities_root: Hash32::ZERO,
             compacted_proof_rotations: Vec::new(),
             checkpoint_seen_authority_hashes: seen.clone(),
+            checkpoint_seen_authority_order: VecDeque::new(),
             rotations: Vec::new(),
             authorities: vec![root],
             seen_authority_hashes: seen,
@@ -1464,11 +1594,20 @@ impl ReleaseAuthorityChain {
     }
 
     fn from_verified_checkpoint_unchecked(checkpoint: ReleaseAuthorityCheckpoint) -> Self {
-        let mut seen: BTreeSet<Hash32> = checkpoint.seen_authority_hashes.into_iter().collect();
-        seen.insert(Self::authority_fingerprint(&checkpoint.root));
-        seen.insert(Self::authority_fingerprint(
-            &checkpoint.checkpoint_authority,
-        ));
+        let root_fp = Self::authority_fingerprint(&checkpoint.root);
+        let ck_fp = Self::authority_fingerprint(&checkpoint.checkpoint_authority);
+        let mut seen = BTreeSet::new();
+        let mut order = VecDeque::new();
+        for fp in checkpoint.seen_authority_hashes {
+            if seen.insert(fp) && fp != root_fp && fp != ck_fp {
+                order.push_back(fp);
+            }
+        }
+        seen.insert(root_fp);
+        seen.insert(ck_fp);
+        if ck_fp != root_fp {
+            order.push_back(ck_fp);
+        }
         Self {
             root: checkpoint.root,
             checkpoint_authority: checkpoint.checkpoint_authority,
@@ -1478,23 +1617,14 @@ impl ReleaseAuthorityChain {
             checkpoint_policy_chain_hash: checkpoint.policy_chain_hash,
             policy_chain_hash: checkpoint.policy_chain_hash,
             anchor_seal_hash: checkpoint.anchor_seal_hash,
+            seal_anchor_epoch: checkpoint.seal_anchor_epoch,
+            retired_authorities_root: checkpoint.retired_authorities_root,
             compacted_proof_rotations: checkpoint.proof_rotations,
             checkpoint_seen_authority_hashes: seen.clone(),
+            checkpoint_seen_authority_order: order,
             rotations: Vec::new(),
             authorities: vec![checkpoint.checkpoint_authority],
             seen_authority_hashes: seen,
-        }
-    }
-
-    /// Initializes a chain from a [`ReleaseAuthorityCheckpoint`] after cryptographically verifying
-    /// its embedded `proof_rotations` and `seen_authority_hashes` against `checkpoint.root`.
-    /// Fails closed to `Self::new(checkpoint.root)` if unverified or tampered (`P-C05`).
-    #[deprecated(note = "use `try_from_verified_checkpoint` with explicit `current_epoch`")]
-    pub fn from_checkpoint(checkpoint: ReleaseAuthorityCheckpoint) -> Self {
-        let root = checkpoint.root;
-        match Self::try_from_verified_checkpoint(checkpoint, &root, None, None) {
-            Ok(chain) => chain,
-            Err(_) => Self::new(root),
         }
     }
 
@@ -1585,16 +1715,51 @@ impl ReleaseAuthorityChain {
         self.policy_chain_hash
     }
 
-    /// Returns `true` iff `authority` has already appeared in this chain (root, compacted, or
-    /// active), preventing revoked-key reuse (`P-C05`).
+    /// Rolling SHAKE256 accumulator committing to all retired authorities evicted beyond the
+    /// bounded recent `seen_authority_hashes` window (`Hash32::ZERO` while `<= 4,096` rotations
+    /// have been compacted, `S2-4.3`).
+    #[inline]
+    pub const fn retired_authorities_root(&self) -> Hash32 {
+        self.retired_authorities_root
+    }
+
+    /// Finalized on-chain seal epoch anchoring this chain's checkpoint, if anchored (`S4-07`).
+    #[inline]
+    pub const fn seal_anchor_epoch(&self) -> Option<u64> {
+        self.seal_anchor_epoch
+    }
+
+    /// Returns `true` iff `authority` has already appeared in this chain (root, compacted recent
+    /// window, or active window), preventing revoked-key reuse (`P-C05`).
     pub fn has_seen_authority(&self, authority: &ReleaseAuthority) -> bool {
         self.seen_authority_hashes
             .contains(&Self::authority_fingerprint(authority))
     }
 
     /// Returns a verified [`ReleaseAuthorityCheckpoint`] representing the compacted prefix of this
-    /// chain, including all retired `seen_authority_hashes` and `proof_rotations`.
+    /// chain, including the bounded `seen_authority_hashes` window in exact chronological FIFO
+    /// order (`root_fp` followed by `checkpoint_seen_authority_order`, excluding duplicates,
+    /// `CR-07`), `retired_authorities_root`, `seal_anchor_epoch`, and any retained
+    /// `proof_rotations`.
     pub fn checkpoint(&self) -> ReleaseAuthorityCheckpoint {
+        let root_fp = Self::authority_fingerprint(&self.root);
+        let mut emitted = BTreeSet::new();
+        let mut seen_authority_hashes =
+            Vec::with_capacity(self.checkpoint_seen_authority_hashes.len());
+        if self.checkpoint_seen_authority_hashes.contains(&root_fp) && emitted.insert(root_fp) {
+            seen_authority_hashes.push(root_fp);
+        }
+        for &fp in &self.checkpoint_seen_authority_order {
+            if self.checkpoint_seen_authority_hashes.contains(&fp) && emitted.insert(fp) {
+                seen_authority_hashes.push(fp);
+            }
+        }
+        // Defensive fallback if any entry existed in the set without an order slot.
+        for &fp in &self.checkpoint_seen_authority_hashes {
+            if emitted.insert(fp) {
+                seen_authority_hashes.push(fp);
+            }
+        }
         ReleaseAuthorityCheckpoint {
             root: self.root,
             checkpoint_authority: self.checkpoint_authority,
@@ -1602,28 +1767,26 @@ impl ReleaseAuthorityChain {
             last_compacted_epoch: self.last_compacted_epoch,
             policy_chain_hash: self.checkpoint_policy_chain_hash,
             anchor_seal_hash: self.anchor_seal_hash,
-            seen_authority_hashes: self
-                .checkpoint_seen_authority_hashes
-                .iter()
-                .copied()
-                .collect(),
+            seal_anchor_epoch: self.seal_anchor_epoch,
+            retired_authorities_root: self.retired_authorities_root,
+            seen_authority_hashes,
             proof_rotations: self.compacted_proof_rotations.clone(),
         }
     }
 
     /// Compacts all active rotations into a finalized checkpoint anchored to `seal_header_hash`,
     /// resetting the active rolling window to zero while preserving `head()`, `total_rotations()`,
-    /// `last_rotation_epoch()`, `policy_chain_hash()`, `seen_authority_hashes`, and
-    /// `proof_rotations`.
+    /// `last_rotation_epoch()`, `policy_chain_hash()`, bounded `seen_authority_hashes`,
+    /// `retired_authorities_root`, and `proof_rotations`.
     pub fn compact_and_anchor(&mut self, seal_header_hash: Hash32) -> ReleaseAuthorityCheckpoint {
         let head = *self.head();
         let active_len = self.rotations.len() as u64;
-        for rot in self.rotations.drain(..) {
+        let drained = core::mem::take(&mut self.rotations);
+        for rot in drained {
             if let Some(next) = rot.next_authority() {
                 self.checkpoint_policy_chain_hash =
                     Self::step_chain_hash(&self.checkpoint_policy_chain_hash, &rot, &next);
-                self.checkpoint_seen_authority_hashes
-                    .insert(Self::authority_fingerprint(&next));
+                self.record_compacted_authority_fp(Self::authority_fingerprint(&next));
             }
             if self.compacted_proof_rotations.len() < MAX_RELEASE_POLICY_REPLAY_ROTATIONS {
                 self.compacted_proof_rotations.push(rot);
@@ -1635,6 +1798,21 @@ impl ReleaseAuthorityChain {
         self.anchor_seal_hash = Some(seal_header_hash);
         self.authorities.clear();
         self.authorities.push(head);
+        self.checkpoint()
+    }
+
+    /// Compacts all active rotations into a seal-anchored checkpoint at `seal_anchor_epoch` and
+    /// prunes `compacted_proof_rotations` to empty (`S2-4.3` / `S4-07`), keeping serialized text
+    /// compact well below `MAX_RELEASE_AUTHORITY_CHECKPOINT_TEXT_BYTES` even after 10,000+
+    /// `SLH-DSA-256s` rotations.
+    pub fn compact_and_anchor_pruned(
+        &mut self,
+        seal_header_hash: Hash32,
+        seal_anchor_epoch: EpochId,
+    ) -> ReleaseAuthorityCheckpoint {
+        let _ = self.compact_and_anchor(seal_header_hash);
+        self.seal_anchor_epoch = Some(seal_anchor_epoch.0);
+        self.compacted_proof_rotations.clear();
         self.checkpoint()
     }
 
@@ -1739,14 +1917,15 @@ impl ReleaseAuthorityChain {
                     &oldest,
                     &oldest_next,
                 );
-                self.checkpoint_seen_authority_hashes
-                    .insert(Self::authority_fingerprint(&oldest_next));
+                self.record_compacted_authority_fp(Self::authority_fingerprint(&oldest_next));
                 self.checkpoint_authority = oldest_next;
             }
             if let Some(ep) = oldest.rotation_epoch {
                 self.last_compacted_epoch = Some(ep);
             }
-            if self.compacted_proof_rotations.len() < MAX_RELEASE_POLICY_REPLAY_ROTATIONS {
+            if self.anchor_seal_hash.is_none()
+                && self.compacted_proof_rotations.len() < MAX_RELEASE_POLICY_REPLAY_ROTATIONS
+            {
                 self.compacted_proof_rotations.push(oldest);
             }
             self.compacted_rotations = self.compacted_rotations.saturating_add(1);
@@ -1834,38 +2013,6 @@ impl ReleaseAuthorityChain {
         {
             if chain
                 .extend_checked(rotation, Some(current_epoch.0), pre_sunset_anchor, None)
-                .is_err()
-            {
-                break;
-            }
-        }
-        chain
-    }
-
-    /// Rebuilds a verified release-authority succession chain from `root` out of rotations stored
-    /// earlier on disk, checking every signature and link again. Rotations before `root` (when a
-    /// newer build pins a later authority) are skipped, and the chain stops at the first rotation
-    /// that does not extend it. If any rotation in `stored` implies an epoch at or beyond
-    /// [`FOUNDER_RELEASE_KEY_SUNSET_EPOCHS`], unanchored founder rotations are rejected (`P-C05`).
-    #[deprecated(note = "use `rebuild_at_epoch` or `rebuild_at_epoch_with_anchor`")]
-    pub fn rebuild(root: ReleaseAuthority, stored: Vec<ReleasePolicyRotation>) -> Self {
-        let implied_epoch = stored
-            .iter()
-            .filter_map(|r| r.rotation_epoch)
-            .max()
-            .filter(|&ep| ep >= FOUNDER_RELEASE_KEY_SUNSET_EPOCHS);
-        let mut chain = Self::new(root);
-        let start = stored
-            .iter()
-            .position(|r| r.previous == root)
-            .unwrap_or(stored.len());
-        for rotation in stored
-            .into_iter()
-            .skip(start)
-            .take(MAX_RELEASE_POLICY_REPLAY_ROTATIONS)
-        {
-            if chain
-                .extend_checked(rotation, implied_epoch, None, None)
                 .is_err()
             {
                 break;

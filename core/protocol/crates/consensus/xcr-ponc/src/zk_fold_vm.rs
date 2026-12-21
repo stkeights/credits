@@ -53,9 +53,61 @@ use xcr_stark::rpo;
 use xcr_stark::rpo_merkle::{digest_from_bytes, digest_to_bytes};
 use xcr_stark_circuits::{
     DOMAIN_ZK_FOLD_TX_STEP, MAX_ZK_FOLD_STARK_PROOF_BYTES, MAX_ZK_FOLD_STARK_STEPS,
-    ZkFoldBatchStatement, prove_zk_fold_batch_stark, rpo_digest_from_hash32,
-    rpo_zk_fold_final_state, rpo_zk_tx_batch_root, verify_zk_fold_batch_stark,
+    ZkFoldBatchStatement, prove_zk_fold_batch_bound, rpo_digest_from_hash32,
+    rpo_zk_fold_final_state, rpo_zk_tx_batch_root, verify_zk_fold_batch_bound,
 };
+
+/// Pre-hashes the epoch-fixed ZK folding context (`epoch`, `epoch_seed`, `author`, `state_root`,
+/// `verified_tx_count`, `signal_bits`, optional non-zero `extra_nonce`, and optional
+/// `release_digest`) into a 32-byte seed passed to GPU (`wgpu` / headless OpenCL) workgroups
+/// (`S2-2.3`, `EX-03`).
+///
+/// Bit-identical to [`zk_fold_context_hash`] whenever `extra_nonce == 0 && release_digest.is_none()`.
+#[allow(clippy::too_many_arguments)]
+pub fn zk_fold_context_hash_with_extra_nonce(
+    epoch: EpochId,
+    epoch_seed: &Hash32,
+    author: &Address,
+    state_root: &Hash32,
+    verified_tx_count: u32,
+    signal_bits: u32,
+    extra_nonce: u64,
+    release_digest: Option<&Hash32>,
+) -> Hash32 {
+    let base_ctx = if extra_nonce == 0 {
+        domain_hash(
+            "XCR.PONC.ZK_FOLD_CTX.V3",
+            &[
+                &epoch.0.to_le_bytes(),
+                epoch_seed.as_bytes(),
+                author.as_bytes(),
+                state_root.as_bytes(),
+                &verified_tx_count.to_le_bytes(),
+                &signal_bits.to_le_bytes(),
+            ],
+        )
+    } else {
+        domain_hash(
+            "XCR.PONC.ZK_FOLD_CTX.V3",
+            &[
+                &epoch.0.to_le_bytes(),
+                epoch_seed.as_bytes(),
+                author.as_bytes(),
+                state_root.as_bytes(),
+                &verified_tx_count.to_le_bytes(),
+                &signal_bits.to_le_bytes(),
+                &extra_nonce.to_le_bytes(),
+            ],
+        )
+    };
+    match release_digest {
+        None => base_ctx,
+        Some(rd) => domain_hash(
+            crate::vm::PONC_RELEASE_DIGEST_DOMAIN,
+            &[b"ZK_FOLD_CTX", base_ctx.as_bytes(), rd.as_bytes()],
+        ),
+    }
+}
 
 /// Pre-hashes the epoch-fixed ZK folding context (`epoch`, `epoch_seed`, `author`, `state_root`,
 /// `verified_tx_count`) into a 32-byte seed passed to GPU (`wgpu` / headless OpenCL) workgroups.
@@ -67,16 +119,15 @@ pub fn zk_fold_context_hash(
     verified_tx_count: u32,
     signal_bits: u32,
 ) -> Hash32 {
-    domain_hash(
-        "XCR.PONC.ZK_FOLD_CTX.V3",
-        &[
-            &epoch.0.to_le_bytes(),
-            epoch_seed.as_bytes(),
-            author.as_bytes(),
-            state_root.as_bytes(),
-            &verified_tx_count.to_le_bytes(),
-            &signal_bits.to_le_bytes(),
-        ],
+    zk_fold_context_hash_with_extra_nonce(
+        epoch,
+        epoch_seed,
+        author,
+        state_root,
+        verified_tx_count,
+        signal_bits,
+        0,
+        None,
     )
 }
 
@@ -123,6 +174,34 @@ pub fn execute_zk_fold_from_context(context_hash: &Hash32, zk_nonce: u64) -> Has
     Hash32::from_bytes(out)
 }
 
+/// Evaluates the **legacy placeholder** `RecursiveZkState` 8-round SHA-256 folding digest over a
+/// full 128-bit nonce space (`zk_nonce = zk_nonce_128 as u64`, `extra_nonce = (zk_nonce_128 >> 64)
+/// as u64`, `S2-2.3`) with optional `release_digest` bound into the folding context (`EX-03`).
+/// Bit-identical to [`execute_zk_fold_vm`] whenever `zk_nonce_128 <= u64::MAX && release_digest.is_none()`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_zk_fold_vm_128(
+    epoch: EpochId,
+    epoch_seed: &Hash32,
+    author: &Address,
+    state_root: &Hash32,
+    verified_tx_count: u32,
+    zk_nonce_128: u128,
+    signal_bits: u32,
+    release_digest: Option<&Hash32>,
+) -> Hash32 {
+    let ctx = zk_fold_context_hash_with_extra_nonce(
+        epoch,
+        epoch_seed,
+        author,
+        state_root,
+        verified_tx_count,
+        signal_bits,
+        (zk_nonce_128 >> 64) as u64,
+        release_digest,
+    );
+    execute_zk_fold_from_context(&ctx, zk_nonce_128 as u64)
+}
+
 /// Evaluates the **legacy placeholder** `RecursiveZkState` 8-round SHA-256 folding digest for a
 /// given epoch context and `zk_nonce`. This is **NOT** a ZK proof; see [`ZkStateVerifier`].
 pub fn execute_zk_fold_vm(
@@ -134,15 +213,16 @@ pub fn execute_zk_fold_vm(
     zk_nonce: u64,
     signal_bits: u32,
 ) -> Hash32 {
-    let ctx = zk_fold_context_hash(
+    execute_zk_fold_vm_128(
         epoch,
         epoch_seed,
         author,
         state_root,
         verified_tx_count,
+        u128::from(zk_nonce),
         signal_bits,
-    );
-    execute_zk_fold_from_context(&ctx, zk_nonce)
+        None,
+    )
 }
 
 /// Cryptographic verifier for `WorkProof::RecursiveZkState` epoch state proofs.
@@ -151,13 +231,19 @@ pub fn execute_zk_fold_vm(
 /// `RecursiveZkState` shares even when `allow_recursive_zk` is `true`, so the legacy 8-round
 /// SHA-256 placeholder can never claim arbitrary `verified_tx_count` or `state_root`.
 pub trait ZkStateVerifier: Send + Sync {
-    /// Returns `true` iff `proof_digest` corresponds to a valid zero-knowledge proof attesting
-    /// `verified_tx_count` verified transactions transitioning to `state_root` in `epoch`.
+    /// Returns `true` iff `proof_digest` corresponds to a valid share-bound zero-knowledge proof
+    /// attesting that `worker` (`share_worker(&author, reward.as_ref())`) proved
+    /// `verified_tx_count` verified transactions transitioning to `state_root` in `epoch`
+    /// with exact `(signal_bits, release_digest)` metadata (`HI-05`, `RA2-HIGH-02`).
+    #[allow(clippy::too_many_arguments)]
     fn verify_state_proof(
         &self,
         epoch: EpochId,
+        worker: &Address,
         state_root: &Hash32,
         verified_tx_count: u32,
+        signal_bits: u32,
+        release_digest: Option<&Hash32>,
         proof_digest: &Hash32,
     ) -> bool;
 }
@@ -171,13 +257,37 @@ impl ZkStateVerifier for RejectAllZkStateVerifier {
     fn verify_state_proof(
         &self,
         _epoch: EpochId,
+        _worker: &Address,
         _state_root: &Hash32,
         _verified_tx_count: u32,
+        _signal_bits: u32,
+        _release_digest: Option<&Hash32>,
         _proof_digest: &Hash32,
     ) -> bool {
         false
     }
 }
+
+/// 4-byte binary magic prefix (`"XCZK"`) for [`ZkFoldBatchProof::to_bytes`] /
+/// [`ZkFoldBatchProof::from_bytes`].
+pub const ZK_FOLD_BATCH_PROOF_BYTES_MAGIC: [u8; 4] = *b"XCZK";
+
+/// Canonical binary schema version (`3`, binding 32-byte non-zero `worker`, `signal_bits`, and
+/// optional `release_digest` inside the Suite-`0x02` STARK transcript, `HI-05`, `RA2-HIGH-02`)
+/// for [`ZkFoldBatchProof::to_bytes`] / [`ZkFoldBatchProof::from_bytes`].
+pub const ZK_FOLD_BATCH_PROOF_BYTES_VERSION: u8 = 3;
+
+/// Minimum serialized byte length of a [`ZkFoldBatchProof`] header (when `release_digest` is
+/// `None`):
+/// `magic(4) + version(1) + epoch(8) + worker(32) + signal_bits(4) + release_digest_tag(1) +
+///  epoch_seed(32) + prev_state_root(32) + tx_batch_root(32) + new_state_root(32) +
+///  verified_tx_count(4) + step_commitments_len(4) + proof_bytes_len(4) = 190` bytes.
+pub const ZK_FOLD_BATCH_PROOF_MIN_BYTES: usize = 4 + 1 + 8 + 32 + 4 + 1 + 32 * 4 + 4 + 4 + 4;
+
+/// Maximum serialized byte length of a [`ZkFoldBatchProof`] envelope (including an optional
+/// 32-byte `release_digest`).
+pub const MAX_ZK_FOLD_BATCH_PROOF_BYTES: usize =
+    ZK_FOLD_BATCH_PROOF_MIN_BYTES + 32 + MAX_ZK_STEP_COMMITMENTS * 32 + MAX_ZK_FOLD_PROOF_BYTES;
 
 /// Maximum verified transaction count accepted per `RecursiveZkState` share by
 /// [`CanonicalZkFoldVerifier`], matching [`MAX_ZK_FOLD_STARK_STEPS`] and the `10_000`-tx
@@ -327,22 +437,35 @@ pub fn compute_zk_tx_batch_root(tx_digests: &[Hash32]) -> Hash32 {
 }
 
 /// Cryptographic full-trace Suite-`0x02` Goldilocks + RPO-256 DEEP-ALI/FRI STARK batch execution
-/// proof attesting that ALL `verified_tx_count` (`1..=10_000`) non-zero transactions committed by
-/// `tx_batch_root` algebraically folded `prev_state_root` into `new_state_root` in `epoch` under
-/// `epoch_seed` (via [`xcr_stark_circuits::ZkFoldBatchAir`], zero probabilistic spot-checking).
+/// proof attesting that `worker` algebraically folded ALL `verified_tx_count` (`1..=10_000`)
+/// non-zero transactions committed by `tx_batch_root` from `prev_state_root` into `new_state_root`
+/// in `epoch` under `epoch_seed` (via [`xcr_stark_circuits::ZkFoldBatchAir`], zero probabilistic
+/// spot-checking, worker-bound under `XCR.ZKFOLD.WORKER.V1` to prevent cross-worker proof
+/// plagiarism, `HI-05`).
 ///
 /// Verification checks:
-/// 1. Non-zero distinct public inputs, `1 <= verified_tx_count <= MAX_ZK_VERIFIED_TX_COUNT`,
+/// 1. Non-zero `worker` and distinct public inputs, `1 <= verified_tx_count <= MAX_ZK_VERIFIED_TX_COUNT`,
 ///    canonical Goldilocks limb encoding for `tx_batch_root` and `new_state_root`, exact
 ///    `step_commitments == [tx_batch_root, new_state_root]`, and proof length within
 ///    [`MAX_ZK_FOLD_PROOF_BYTES`].
-/// 2. Full Suite-`0x02` ([`xcr_stark::PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`]) DEEP-ALI + FRI STARK
-///    verification via [`verify_zk_fold_batch_stark`] constraining all `verified_tx_count` steps
-///    across both lockstep RPO-256 sponges (`>= 107`-bit Johnson-regime soundness up to 10,000
-///    steps, `>= 109` bits for typical batches, and `128`-bit quantum BHT collision resistance).
+/// 2. Full worker-bound Suite-`0x02` ([`xcr_stark::PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`])
+///    DEEP-ALI/FRI STARK verification via [`verify_zk_fold_batch_bound`] constraining all
+///    `verified_tx_count` steps across both lockstep RPO-256 sponges (`>= 107`-bit Johnson-regime
+///    soundness up to 10,000 steps, `>= 109` bits for typical batches, and `128`-bit quantum BHT
+///    collision resistance).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkFoldBatchProof {
     pub epoch: EpochId,
+    /// Proving worker identity (`share_worker(&author, reward.as_ref())`) cryptographically bound
+    /// into the Suite-`0x02` STARK Fiat-Shamir transcript (`HI-05`).
+    pub worker: Address,
+    /// Governance upgrade signaling bits cryptographically bound into the Suite-`0x02` STARK
+    /// Fiat-Shamir transcript (`RA2-HIGH-02`), preventing relayers from tampering votes on a
+    /// prover's proof.
+    pub signal_bits: u32,
+    /// Optional Phase-2 self-update release digest cryptographically bound into the Suite-`0x02`
+    /// STARK Fiat-Shamir transcript (`RA2-HIGH-02`).
+    pub release_digest: Option<Hash32>,
     pub epoch_seed: Hash32,
     pub prev_state_root: Hash32,
     pub tx_batch_root: Hash32,
@@ -356,19 +479,25 @@ pub struct ZkFoldBatchProof {
 
 impl ZkFoldBatchProof {
     /// Executes the full dual-sponge RPO-256 lockstep trace over ALL `tx_digests` from
-    /// `prev_state_root` and generates a real Suite-`0x02` DEEP-ALI/FRI STARK proof via
-    /// [`prove_zk_fold_batch_stark`].
+    /// `prev_state_root` and generates a share-bound Suite-`0x02` DEEP-ALI/FRI STARK proof via
+    /// [`prove_zk_fold_batch_bound`] committing `(worker, signal_bits, release_digest)` into the
+    /// Fiat-Shamir transcript (`HI-05`, `RA2-HIGH-02`).
     ///
-    /// Returns `None` if `epoch_seed == Hash32::ZERO`, `prev_state_root == Hash32::ZERO`,
-    /// `tx_digests` is empty, `tx_digests.len() > MAX_ZK_VERIFIED_TX_COUNT`, any transaction
-    /// digest is [`Hash32::ZERO`], or STARK proving fails.
+    /// Returns `None` if `worker == Address::ZERO`, `epoch_seed == Hash32::ZERO`,
+    /// `prev_state_root == Hash32::ZERO`, `tx_digests` is empty,
+    /// `tx_digests.len() > MAX_ZK_VERIFIED_TX_COUNT`, any transaction digest is [`Hash32::ZERO`],
+    /// or STARK proving fails.
     pub fn prove(
         epoch: EpochId,
+        worker: Address,
         epoch_seed: Hash32,
         prev_state_root: Hash32,
         tx_digests: &[Hash32],
+        signal_bits: u32,
+        release_digest: Option<Hash32>,
     ) -> Option<Self> {
-        if epoch_seed == Hash32::ZERO
+        if worker == Address::ZERO
+            || epoch_seed == Hash32::ZERO
             || prev_state_root == Hash32::ZERO
             || tx_digests.is_empty()
             || tx_digests.len() > MAX_ZK_VERIFIED_TX_COUNT as usize
@@ -376,8 +505,15 @@ impl ZkFoldBatchProof {
         {
             return None;
         }
-        let (stmt, proof_bytes) =
-            prove_zk_fold_batch_stark(epoch.0, &epoch_seed, &prev_state_root, tx_digests)?;
+        let (stmt, proof_bytes) = prove_zk_fold_batch_bound(
+            epoch.0,
+            &epoch_seed,
+            &prev_state_root,
+            tx_digests,
+            worker.as_bytes(),
+            signal_bits,
+            release_digest.as_ref(),
+        )?;
         if proof_bytes.is_empty() || proof_bytes.len() > MAX_ZK_FOLD_PROOF_BYTES {
             return None;
         }
@@ -392,6 +528,9 @@ impl ZkFoldBatchProof {
         let step_commitments = vec![tx_batch_root, new_state_root];
         Some(Self {
             epoch,
+            worker,
+            signal_bits,
+            release_digest,
             epoch_seed,
             prev_state_root,
             tx_batch_root,
@@ -403,11 +542,12 @@ impl ZkFoldBatchProof {
     }
 
     /// Reconstructs the canonical Goldilocks [`ZkFoldBatchStatement`] for this proof, returning
-    /// `None` if either `tx_batch_root` or `new_state_root` contains non-canonical Goldilocks
-    /// limbs `>= P` or structural invariants fail.
+    /// `None` if `self.worker == Address::ZERO`, either `tx_batch_root` or `new_state_root`
+    /// contains non-canonical Goldilocks limbs `>= P`, or structural invariants fail.
     #[must_use]
     pub fn statement(&self) -> Option<ZkFoldBatchStatement> {
-        if self.epoch_seed == Hash32::ZERO
+        if self.worker == Address::ZERO
+            || self.epoch_seed == Hash32::ZERO
             || self.prev_state_root == Hash32::ZERO
             || self.tx_batch_root == Hash32::ZERO
             || self.new_state_root == Hash32::ZERO
@@ -430,10 +570,12 @@ impl ZkFoldBatchProof {
         stmt.check_invariants().then_some(stmt)
     }
 
-    /// Cryptographically verifies the full Suite-`0x02` Goldilocks + RPO-256 DEEP-ALI/FRI STARK
-    /// across ALL `verified_tx_count` steps without trusting any prover claim.
+    /// Cryptographically verifies the share-bound Suite-`0x02` Goldilocks + RPO-256 DEEP-ALI/FRI
+    /// STARK across ALL `verified_tx_count` steps binding `(worker, signal_bits, release_digest)`
+    /// without trusting any prover claim (`HI-05`, `RA2-HIGH-02`).
     pub fn verify(&self) -> bool {
-        if self.proof_bytes.is_empty()
+        if self.worker == Address::ZERO
+            || self.proof_bytes.is_empty()
             || self.proof_bytes.len() > MAX_ZK_FOLD_PROOF_BYTES
             || self.step_commitments.len() != MAX_ZK_STEP_COMMITMENTS
             || self.step_commitments[0] != self.tx_batch_root
@@ -444,22 +586,185 @@ impl ZkFoldBatchProof {
         let Some(stmt) = self.statement() else {
             return false;
         };
-        verify_zk_fold_batch_stark(&stmt, &self.proof_bytes)
+        verify_zk_fold_batch_bound(
+            &stmt,
+            &self.proof_bytes,
+            self.worker.as_bytes(),
+            self.signal_bits,
+            self.release_digest.as_ref(),
+        )
     }
 
-    /// Canonical digest over the entire execution transcript (`tx_batch_root`, `step_commitments`,
-    /// `proof_bytes`), used as `stark_proof_digest` inside [`zk_state_proof_commitment`].
+    /// Cryptographically verifies `self` AND asserts exact binding to non-zero `expected_worker`
+    /// (`HI-05`).
+    pub fn verify_for_worker(&self, expected_worker: &Address) -> bool {
+        *expected_worker != Address::ZERO && self.worker == *expected_worker && self.verify()
+    }
+
+    /// Cryptographically verifies `self` AND asserts exact binding to `(expected_worker,
+    /// expected_signal_bits, expected_release_digest)` (`HI-05`, `RA2-HIGH-02`).
+    pub fn verify_bound(
+        &self,
+        expected_worker: &Address,
+        expected_signal_bits: u32,
+        expected_release_digest: Option<&Hash32>,
+    ) -> bool {
+        *expected_worker != Address::ZERO
+            && self.worker == *expected_worker
+            && self.signal_bits == expected_signal_bits
+            && self.release_digest.as_ref() == expected_release_digest
+            && self.verify()
+    }
+
+    /// Encodes `self` into canonical non-panicking binary bytes (`"XCZK"` v3 including 32-byte
+    /// `worker`, `signal_bits`, and optional `release_digest`, `HI-05`, `RA2-HIGH-02`), returning
+    /// `None` if any field violates structural bounds.
+    #[must_use]
+    pub fn to_bytes(&self) -> Option<Vec<u8>> {
+        if self.worker == Address::ZERO
+            || self.verified_tx_count == 0
+            || self.verified_tx_count > MAX_ZK_VERIFIED_TX_COUNT
+            || self.step_commitments.is_empty()
+            || self.step_commitments.len() > MAX_ZK_STEP_COMMITMENTS
+            || self.proof_bytes.is_empty()
+            || self.proof_bytes.len() > MAX_ZK_FOLD_PROOF_BYTES
+        {
+            return None;
+        }
+        let step_len = u32::try_from(self.step_commitments.len()).ok()?;
+        let proof_len = u32::try_from(self.proof_bytes.len()).ok()?;
+        let rel_extra = if self.release_digest.is_some() { 32 } else { 0 };
+        let total_len = ZK_FOLD_BATCH_PROOF_MIN_BYTES
+            .checked_add(rel_extra)?
+            .checked_add(self.step_commitments.len().checked_mul(32)?)?
+            .checked_add(self.proof_bytes.len())?;
+        if total_len > MAX_ZK_FOLD_BATCH_PROOF_BYTES {
+            return None;
+        }
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(&ZK_FOLD_BATCH_PROOF_BYTES_MAGIC);
+        out.push(ZK_FOLD_BATCH_PROOF_BYTES_VERSION);
+        out.extend_from_slice(&self.epoch.0.to_le_bytes());
+        out.extend_from_slice(self.worker.as_bytes());
+        out.extend_from_slice(&self.signal_bits.to_le_bytes());
+        match &self.release_digest {
+            None => out.push(0),
+            Some(rd) => {
+                out.push(1);
+                out.extend_from_slice(rd.as_bytes());
+            }
+        }
+        out.extend_from_slice(self.epoch_seed.as_bytes());
+        out.extend_from_slice(self.prev_state_root.as_bytes());
+        out.extend_from_slice(self.tx_batch_root.as_bytes());
+        out.extend_from_slice(self.new_state_root.as_bytes());
+        out.extend_from_slice(&self.verified_tx_count.to_le_bytes());
+        out.extend_from_slice(&step_len.to_le_bytes());
+        for cm in &self.step_commitments {
+            out.extend_from_slice(cm.as_bytes());
+        }
+        out.extend_from_slice(&proof_len.to_le_bytes());
+        out.extend_from_slice(&self.proof_bytes);
+        Some(out)
+    }
+
+    /// Decodes a canonical `"XCZK"` v3 [`ZkFoldBatchProof`] from `bytes`, enforcing all length
+    /// bounds, non-zero `worker`, canonical `release_digest` tag, and rejecting trailing garbage
+    /// with zero panics (`HI-05`, `RA2-HIGH-02`).
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < ZK_FOLD_BATCH_PROOF_MIN_BYTES
+            || bytes.len() > MAX_ZK_FOLD_BATCH_PROOF_BYTES
+        {
+            return None;
+        }
+        let mut cur = 0usize;
+        let take = |cur: &mut usize, n: usize| -> Option<&[u8]> {
+            let end = cur.checked_add(n)?;
+            let slice = bytes.get(*cur..end)?;
+            *cur = end;
+            Some(slice)
+        };
+        if take(&mut cur, 4)? != ZK_FOLD_BATCH_PROOF_BYTES_MAGIC {
+            return None;
+        }
+        if take(&mut cur, 1)?[0] != ZK_FOLD_BATCH_PROOF_BYTES_VERSION {
+            return None;
+        }
+        let epoch = EpochId(u64::from_le_bytes(take(&mut cur, 8)?.try_into().ok()?));
+        let worker = Address::from_bytes(take(&mut cur, 32)?.try_into().ok()?);
+        if worker == Address::ZERO {
+            return None;
+        }
+        let signal_bits = u32::from_le_bytes(take(&mut cur, 4)?.try_into().ok()?);
+        let release_digest = match take(&mut cur, 1)?[0] {
+            0 => None,
+            1 => Some(Hash32::from_bytes(take(&mut cur, 32)?.try_into().ok()?)),
+            _ => return None,
+        };
+        let epoch_seed = Hash32::from_bytes(take(&mut cur, 32)?.try_into().ok()?);
+        let prev_state_root = Hash32::from_bytes(take(&mut cur, 32)?.try_into().ok()?);
+        let tx_batch_root = Hash32::from_bytes(take(&mut cur, 32)?.try_into().ok()?);
+        let new_state_root = Hash32::from_bytes(take(&mut cur, 32)?.try_into().ok()?);
+        let verified_tx_count = u32::from_le_bytes(take(&mut cur, 4)?.try_into().ok()?);
+        if verified_tx_count == 0 || verified_tx_count > MAX_ZK_VERIFIED_TX_COUNT {
+            return None;
+        }
+        let step_count = u32::from_le_bytes(take(&mut cur, 4)?.try_into().ok()?) as usize;
+        if step_count == 0 || step_count > MAX_ZK_STEP_COMMITMENTS {
+            return None;
+        }
+        let needed_step_bytes = step_count.checked_mul(32)?;
+        if bytes.len().saturating_sub(cur) < needed_step_bytes {
+            return None;
+        }
+        let mut step_commitments = Vec::with_capacity(step_count);
+        for _ in 0..step_count {
+            step_commitments.push(Hash32::from_bytes(take(&mut cur, 32)?.try_into().ok()?));
+        }
+        let proof_len = u32::from_le_bytes(take(&mut cur, 4)?.try_into().ok()?) as usize;
+        if proof_len == 0 || proof_len > MAX_ZK_FOLD_PROOF_BYTES {
+            return None;
+        }
+        let proof_bytes = take(&mut cur, proof_len)?.to_vec();
+        if cur != bytes.len() {
+            return None;
+        }
+        Some(Self {
+            epoch,
+            worker,
+            signal_bits,
+            release_digest,
+            epoch_seed,
+            prev_state_root,
+            tx_batch_root,
+            new_state_root,
+            verified_tx_count,
+            step_commitments,
+            proof_bytes,
+        })
+    }
+
+    /// Canonical digest over the entire execution transcript (`worker`, `signal_bits`,
+    /// `release_digest`, `tx_batch_root`, `step_commitments`, `proof_bytes`), used as
+    /// `stark_proof_digest` inside [`zk_state_proof_commitment`].
     pub fn transcript_digest(&self) -> Hash32 {
         let mut ckpt_bytes = Vec::with_capacity(self.step_commitments.len().saturating_mul(32));
         for c in &self.step_commitments {
             ckpt_bytes.extend_from_slice(c.as_bytes());
         }
         let proof_hash = sha256(&self.proof_bytes);
+        let release_tag = [u8::from(self.release_digest.is_some())];
+        let release_bytes = self.release_digest.map_or([0u8; 32], |d| d.0);
         domain_hash(
             ZK_FOLD_CTX_TAG,
             &[
                 ZK_FOLD_TRANSCRIPT_SUBTAG,
                 &self.epoch.0.to_le_bytes(),
+                self.worker.as_bytes(),
+                &self.signal_bits.to_le_bytes(),
+                &release_tag,
+                &release_bytes,
                 self.epoch_seed.as_bytes(),
                 self.prev_state_root.as_bytes(),
                 self.tx_batch_root.as_bytes(),
@@ -486,58 +791,175 @@ impl ZkFoldBatchProof {
 }
 
 /// Complete cryptographic share proof pairing a verified [`ZkFoldBatchProof`] with a specific
-/// prover's mined `execute_zk_fold_vm` work binding (`proof_digest`).
+/// prover's mined 128-bit `execute_zk_fold_vm_128` work binding (`proof_digest`), optional
+/// `extra_nonce` (`MD-04`), and optional `release_digest` (`EX-03`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZkFoldShareProof {
     pub batch_proof: ZkFoldBatchProof,
     pub worker: Address,
     pub zk_nonce: u64,
+    /// High 64 bits of the 128-bit ZK-fold nonce space (`MD-04`, `S2-2.3`).
+    pub extra_nonce: u64,
     pub signal_bits: u32,
+    /// Optional Phase-2 self-update release digest bound into the ZK-fold PoW context (`EX-03`).
+    pub release_digest: Option<Hash32>,
     pub proof_digest: Hash32,
 }
 
 impl ZkFoldShareProof {
-    /// Verifies `batch_proof` and mines a valid `zk_nonce` meeting
-    /// `min_zk_zero_bits.max(min_zk_zero_bits_for_tx_count(batch_proof.verified_tx_count))`.
+    /// Returns the full 128-bit nonce `((extra_nonce as u128) << 64) | (zk_nonce as u128)`.
+    #[inline]
+    pub const fn full_nonce_u128(&self) -> u128 {
+        ((self.extra_nonce as u128) << 64) | (self.zk_nonce as u128)
+    }
+
+    /// Verifies `batch_proof` and mines a valid 128-bit `(extra_nonce, zk_nonce)` meeting
+    /// `min_zk_zero_bits.max(min_zk_zero_bits_for_tx_count(batch_proof.verified_tx_count))`
+    /// without wrapping infinitely at `u64::MAX` (`MD-04`).
     pub fn prove_and_mine(
         batch_proof: ZkFoldBatchProof,
         worker: Address,
         signal_bits: u32,
         min_zk_zero_bits: u32,
     ) -> Option<Self> {
-        if !batch_proof.verify() {
+        Self::prove_and_mine_128_internal(
+            batch_proof,
+            worker,
+            signal_bits,
+            None,
+            min_zk_zero_bits,
+            0,
+            None,
+        )
+    }
+
+    /// Verifies `batch_proof` and mines a valid 128-bit `(extra_nonce, zk_nonce)` binding
+    /// `release_digest` directly into the ZK-fold work context (`EX-03`, `MD-04`).
+    pub fn prove_and_mine_with_release_digest(
+        batch_proof: ZkFoldBatchProof,
+        worker: Address,
+        signal_bits: u32,
+        release_digest: Option<Hash32>,
+        min_zk_zero_bits: u32,
+    ) -> Option<Self> {
+        Self::prove_and_mine_128_internal(
+            batch_proof,
+            worker,
+            signal_bits,
+            release_digest,
+            min_zk_zero_bits,
+            0,
+            None,
+        )
+    }
+
+    /// Verifies `batch_proof` and sweeps up to `max_iterations` nonces starting at
+    /// `start_nonce_128`, incrementing `extra_nonce` across `zk_nonce == u64::MAX` and binding
+    /// `release_digest` into the ZK-fold work context (`MD-04`, `EX-03`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_and_mine_128_bounded(
+        batch_proof: ZkFoldBatchProof,
+        worker: Address,
+        signal_bits: u32,
+        release_digest: Option<Hash32>,
+        min_zk_zero_bits: u32,
+        start_nonce_128: u128,
+        max_iterations: u64,
+    ) -> Option<Self> {
+        if max_iterations == 0 {
+            return None;
+        }
+        Self::prove_and_mine_128_internal(
+            batch_proof,
+            worker,
+            signal_bits,
+            release_digest,
+            min_zk_zero_bits,
+            start_nonce_128,
+            Some(max_iterations),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prove_and_mine_128_internal(
+        batch_proof: ZkFoldBatchProof,
+        worker: Address,
+        signal_bits: u32,
+        release_digest: Option<Hash32>,
+        min_zk_zero_bits: u32,
+        start_nonce_128: u128,
+        max_iterations: Option<u64>,
+    ) -> Option<Self> {
+        if worker == Address::ZERO
+            || batch_proof.worker != worker
+            || batch_proof.signal_bits != signal_bits
+            || batch_proof.release_digest != release_digest
+            || !batch_proof.verify()
+        {
             return None;
         }
         let required =
             min_zk_zero_bits.max(min_zk_zero_bits_for_tx_count(batch_proof.verified_tx_count));
-        let ctx = zk_fold_context_hash(
-            batch_proof.epoch,
-            &batch_proof.epoch_seed,
-            &worker,
-            &batch_proof.new_state_root,
-            batch_proof.verified_tx_count,
-            signal_bits,
-        );
-        let mut zk_nonce = 0u64;
+        if required > 255 {
+            return None;
+        }
+        let mut extra_nonce = (start_nonce_128 >> 64) as u64;
+        let mut zk_nonce = start_nonce_128 as u64;
+        let mut remaining = max_iterations;
         loop {
-            let proof_digest = execute_zk_fold_from_context(&ctx, zk_nonce);
-            if proof_digest.leading_zeros() >= required {
-                return Some(Self {
-                    batch_proof,
-                    worker,
-                    zk_nonce,
-                    signal_bits,
-                    proof_digest,
-                });
+            let ctx = zk_fold_context_hash_with_extra_nonce(
+                batch_proof.epoch,
+                &batch_proof.epoch_seed,
+                &worker,
+                &batch_proof.new_state_root,
+                batch_proof.verified_tx_count,
+                signal_bits,
+                extra_nonce,
+                release_digest.as_ref(),
+            );
+            loop {
+                let proof_digest = execute_zk_fold_from_context(&ctx, zk_nonce);
+                if proof_digest != Hash32::ZERO && proof_digest.leading_zeros() >= required {
+                    return Some(Self {
+                        batch_proof,
+                        worker,
+                        zk_nonce,
+                        extra_nonce,
+                        signal_bits,
+                        release_digest,
+                        proof_digest,
+                    });
+                }
+                if let Some(rem) = remaining.as_mut() {
+                    *rem -= 1;
+                    if *rem == 0 {
+                        return None;
+                    }
+                }
+                if zk_nonce == u64::MAX {
+                    zk_nonce = 0;
+                    extra_nonce = extra_nonce.wrapping_add(1);
+                    if ((extra_nonce as u128) << 64) == start_nonce_128 {
+                        return None;
+                    }
+                    break;
+                }
+                zk_nonce += 1;
             }
-            zk_nonce = zk_nonce.wrapping_add(1);
         }
     }
 
-    /// Verifies the underlying [`ZkFoldBatchProof`], recomputes `execute_zk_fold_vm` ==
-    /// `self.proof_digest`, and enforces `verified_tx_count`-scaled minimum work difficulty.
+    /// Verifies the underlying share-bound [`ZkFoldBatchProof`], enforces exact `(worker,
+    /// signal_bits, release_digest)` match (`HI-05`, `RA2-HIGH-02`), recomputes
+    /// `execute_zk_fold_vm_128` == `self.proof_digest` (binding `extra_nonce`, `signal_bits`, and
+    /// `release_digest`), and enforces `verified_tx_count`-scaled minimum work difficulty.
     pub fn verify(&self, min_zk_zero_bits: u32) -> bool {
-        if !self.batch_proof.verify() {
+        if self.worker == Address::ZERO
+            || self.batch_proof.worker != self.worker
+            || self.batch_proof.signal_bits != self.signal_bits
+            || self.batch_proof.release_digest != self.release_digest
+            || !self.batch_proof.verify()
+        {
             return false;
         }
         let required = min_zk_zero_bits.max(min_zk_zero_bits_for_tx_count(
@@ -546,14 +968,15 @@ impl ZkFoldShareProof {
         if self.proof_digest == Hash32::ZERO || self.proof_digest.leading_zeros() < required {
             return false;
         }
-        let expected = execute_zk_fold_vm(
+        let expected = execute_zk_fold_vm_128(
             self.batch_proof.epoch,
             &self.batch_proof.epoch_seed,
             &self.worker,
             &self.batch_proof.new_state_root,
             self.batch_proof.verified_tx_count,
-            self.zk_nonce,
+            self.full_nonce_u128(),
             self.signal_bits,
+            self.release_digest.as_ref(),
         );
         self.proof_digest == expected
     }
@@ -577,6 +1000,8 @@ impl ZkFoldShareProof {
 /// rejects forged 20 µs shares while accepting real proofs via [`Self::register_batch_proof`],
 /// [`Self::register_verified_batch_proof`], [`Self::register_share_proof`],
 /// [`Self::from_batch_proof`], or [`Self::from_share_proof`]).
+type VerifiedBatchProofKey = (EpochId, Address, u32, Option<Hash32>, Hash32, u32);
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CanonicalZkFoldVerifier {
     /// Authoritative epoch state root that `state_root` MUST match when set.
@@ -586,6 +1011,15 @@ pub struct CanonicalZkFoldVerifier {
     pub verified_proof_commitment: Option<Hash32>,
     /// Optional pinned epoch that `epoch` must match when set.
     pub expected_epoch: Option<EpochId>,
+    /// Optional pinned proving worker (`share_worker(&author, reward.as_ref())`) that every proof
+    /// and share MUST match when set (`HI-05`).
+    pub expected_worker: Option<Address>,
+    /// Optional pinned governance `signal_bits` that every proof and share MUST match when set
+    /// (`RA2-HIGH-02`).
+    pub expected_signal_bits: Option<u32>,
+    /// Optional pinned `release_digest` (`Some(rd)` pins exact `Option<Hash32>`) that every proof
+    /// and share MUST match when set (`RA2-HIGH-02`).
+    pub expected_release_digest: Option<Option<Hash32>>,
     /// Optional pinned epoch seed that every batch/transition proof's `epoch_seed` MUST match
     /// when set (prevents future-epoch precomputation replay).
     pub expected_epoch_seed: Option<Hash32>,
@@ -600,9 +1034,11 @@ pub struct CanonicalZkFoldVerifier {
     /// Verified cryptographic batch execution proof bound to this verifier.
     verified_batch_proof: Option<ZkFoldBatchProof>,
     /// Additional verified cryptographic batch execution proofs keyed by
-    /// `(epoch, new_state_root, verified_tx_count) -> (proof, commitment)` so a single epoch seal
-    /// may deterministically verify multiple distinct ZK batch proofs (`P-C09`).
-    verified_batch_proofs: BTreeMap<(EpochId, Hash32, u32), (ZkFoldBatchProof, Hash32)>,
+    /// `(epoch, worker, signal_bits, release_digest, new_state_root, verified_tx_count) ->
+    /// (proof, commitment)` so a single epoch seal may deterministically verify multiple distinct
+    /// share-bound ZK batch proofs while preventing both cross-worker proof plagiarism and
+    /// relayer vote/release-digest tampering (`P-C09`, `HI-05`, `RA2-HIGH-02`).
+    verified_batch_proofs: BTreeMap<VerifiedBatchProofKey, (ZkFoldBatchProof, Hash32)>,
     /// Verified cryptographic share proofs indexed by their exact `proof_digest`.
     verified_share_proofs: BTreeMap<Hash32, ZkFoldShareProof>,
     /// External STARK transition inputs `(prev_state_root, epoch_seed, stark_proof_digest)`
@@ -618,6 +1054,9 @@ impl CanonicalZkFoldVerifier {
             expected_state_root: None,
             verified_proof_commitment: None,
             expected_epoch: None,
+            expected_worker: None,
+            expected_signal_bits: None,
+            expected_release_digest: None,
             expected_epoch_seed: None,
             expected_prev_state_root: None,
             expected_tx_batch_root: None,
@@ -632,6 +1071,28 @@ impl CanonicalZkFoldVerifier {
     /// Pins the authoritative `expected_epoch` that every proof MUST match.
     pub const fn with_expected_epoch(mut self, expected_epoch: EpochId) -> Self {
         self.expected_epoch = Some(expected_epoch);
+        self
+    }
+
+    /// Pins the authoritative proving `expected_worker` (`share_worker(&author, reward.as_ref())`)
+    /// that every proof MUST match (`HI-05`).
+    pub const fn with_expected_worker(mut self, expected_worker: Address) -> Self {
+        self.expected_worker = Some(expected_worker);
+        self
+    }
+
+    /// Pins the authoritative `expected_signal_bits` that every proof MUST match (`RA2-HIGH-02`).
+    pub const fn with_expected_signal_bits(mut self, expected_signal_bits: u32) -> Self {
+        self.expected_signal_bits = Some(expected_signal_bits);
+        self
+    }
+
+    /// Pins the authoritative `expected_release_digest` that every proof MUST match (`RA2-HIGH-02`).
+    pub const fn with_expected_release_digest(
+        mut self,
+        expected_release_digest: Option<Hash32>,
+    ) -> Self {
+        self.expected_release_digest = Some(expected_release_digest);
         self
     }
 
@@ -656,8 +1117,26 @@ impl CanonicalZkFoldVerifier {
 
     #[inline]
     fn matches_pinned_batch_context(&self, proof: &ZkFoldBatchProof) -> bool {
+        if proof.worker == Address::ZERO {
+            return false;
+        }
         if let Some(ep) = self.expected_epoch
             && ep != proof.epoch
+        {
+            return false;
+        }
+        if let Some(worker) = self.expected_worker
+            && (worker == Address::ZERO || worker != proof.worker)
+        {
+            return false;
+        }
+        if let Some(expected_sig) = self.expected_signal_bits
+            && expected_sig != proof.signal_bits
+        {
+            return false;
+        }
+        if let Some(expected_rel) = self.expected_release_digest
+            && expected_rel != proof.release_digest
         {
             return false;
         }
@@ -691,8 +1170,8 @@ impl CanonicalZkFoldVerifier {
         proof.verify(min_zk_zero_bits)
     }
 
-    /// Constructs a verifier cryptographically bound to a verified [`ZkFoldBatchProof`].
-    /// Returns `None` if `proof.verify()` fails.
+    /// Constructs a verifier cryptographically bound to a verified share-bound
+    /// [`ZkFoldBatchProof`]. Returns `None` if `proof.verify()` fails.
     pub fn from_batch_proof(proof: ZkFoldBatchProof) -> Option<Self> {
         if !proof.verify() {
             return None;
@@ -700,6 +1179,9 @@ impl CanonicalZkFoldVerifier {
         let commitment = proof.commitment();
         let expected_state_root = Some(proof.new_state_root);
         let expected_epoch = Some(proof.epoch);
+        let expected_worker = Some(proof.worker);
+        let expected_signal_bits = Some(proof.signal_bits);
+        let expected_release_digest = Some(proof.release_digest);
         let expected_epoch_seed = Some(proof.epoch_seed);
         let expected_prev_state_root = Some(proof.prev_state_root);
         let expected_tx_batch_root = Some(proof.tx_batch_root);
@@ -708,6 +1190,9 @@ impl CanonicalZkFoldVerifier {
             expected_state_root,
             verified_proof_commitment: Some(commitment),
             expected_epoch,
+            expected_worker,
+            expected_signal_bits,
+            expected_release_digest,
             expected_epoch_seed,
             expected_prev_state_root,
             expected_tx_batch_root,
@@ -719,8 +1204,8 @@ impl CanonicalZkFoldVerifier {
         })
     }
 
-    /// Constructs a verifier cryptographically bound to a verified [`ZkFoldShareProof`].
-    /// Returns `None` if `proof.verify(MIN_ZK_ZERO_BITS)` fails.
+    /// Constructs a verifier cryptographically bound to a verified share-bound
+    /// [`ZkFoldShareProof`]. Returns `None` if `proof.verify(MIN_ZK_ZERO_BITS)` fails.
     pub fn from_share_proof(proof: ZkFoldShareProof) -> Option<Self> {
         if !proof.verify(crate::share::MIN_ZK_ZERO_BITS) {
             return None;
@@ -728,6 +1213,9 @@ impl CanonicalZkFoldVerifier {
         let commitment = proof.proof_digest;
         let expected_state_root = Some(proof.batch_proof.new_state_root);
         let expected_epoch = Some(proof.batch_proof.epoch);
+        let expected_worker = Some(proof.worker);
+        let expected_signal_bits = Some(proof.signal_bits);
+        let expected_release_digest = Some(proof.release_digest);
         let expected_epoch_seed = Some(proof.batch_proof.epoch_seed);
         let expected_prev_state_root = Some(proof.batch_proof.prev_state_root);
         let expected_tx_batch_root = Some(proof.batch_proof.tx_batch_root);
@@ -738,6 +1226,9 @@ impl CanonicalZkFoldVerifier {
             expected_state_root,
             verified_proof_commitment: Some(commitment),
             expected_epoch,
+            expected_worker,
+            expected_signal_bits,
+            expected_release_digest,
             expected_epoch_seed,
             expected_prev_state_root,
             expected_tx_batch_root,
@@ -751,7 +1242,8 @@ impl CanonicalZkFoldVerifier {
 
     /// Cryptographically verifies and registers `proof` on this verifier instance.
     /// Returns `false` without mutating state if `proof.verify()` fails or conflicts with pinned
-    /// epoch/epoch_seed/prev_state_root/tx_batch_root/state_root/tx_count constraints.
+    /// epoch/worker/signal_bits/release_digest/epoch_seed/prev_state_root/tx_batch_root/
+    /// state_root/tx_count constraints.
     pub fn register_batch_proof(&mut self, proof: ZkFoldBatchProof) -> bool {
         if !self.matches_pinned_batch_context(&proof) {
             return false;
@@ -771,6 +1263,9 @@ impl CanonicalZkFoldVerifier {
         }
         let commitment = proof.commitment();
         self.expected_epoch = Some(proof.epoch);
+        self.expected_worker = Some(proof.worker);
+        self.expected_signal_bits = Some(proof.signal_bits);
+        self.expected_release_digest = Some(proof.release_digest);
         self.expected_epoch_seed = Some(proof.epoch_seed);
         self.expected_prev_state_root = Some(proof.prev_state_root);
         self.expected_tx_batch_root = Some(proof.tx_batch_root);
@@ -782,12 +1277,13 @@ impl CanonicalZkFoldVerifier {
         true
     }
 
-    /// Cryptographically verifies and registers a [`ZkFoldBatchProof`] into the multi-proof
-    /// verifier map without overwriting previously registered distinct batch proofs (`P-C09`).
+    /// Cryptographically verifies and registers a share-bound [`ZkFoldBatchProof`] into the
+    /// multi-proof verifier map keyed by
+    /// `(epoch, worker, signal_bits, release_digest, new_state_root, verified_tx_count)`
+    /// without overwriting previously registered distinct batch proofs (`P-C09`, `HI-05`,
+    /// `RA2-HIGH-02`).
     ///
-    /// Enforces `expected_epoch`, `expected_epoch_seed`, `expected_prev_state_root`,
-    /// `expected_tx_batch_root`, `expected_state_root`, and `expected_tx_count` when pinned on
-    /// `self` and rejects invalid proofs without mutating state.
+    /// Enforces all pinned constraints on `self` and rejects invalid proofs without mutating state.
     pub fn register_verified_batch_proof(&mut self, proof: ZkFoldBatchProof) -> bool {
         if !self.matches_pinned_batch_context(&proof) {
             return false;
@@ -809,14 +1305,29 @@ impl CanonicalZkFoldVerifier {
         if commitment == Hash32::ZERO {
             return false;
         }
-        let key = (proof.epoch, proof.new_state_root, proof.verified_tx_count);
+        let key = (
+            proof.epoch,
+            proof.worker,
+            proof.signal_bits,
+            proof.release_digest,
+            proof.new_state_root,
+            proof.verified_tx_count,
+        );
         self.verified_batch_proofs.insert(key, (proof, commitment));
         true
     }
 
-    /// Cryptographically verifies and registers a [`ZkFoldShareProof`] on this verifier instance.
-    /// Returns `false` without mutating state if verification fails or conflicts with pinned fields.
+    /// Cryptographically verifies and registers a share-bound [`ZkFoldShareProof`] on this
+    /// verifier instance. Returns `false` without mutating state if verification fails or
+    /// conflicts with pinned fields (`HI-05`, `RA2-HIGH-02`).
     pub fn register_share_proof(&mut self, proof: ZkFoldShareProof) -> bool {
+        if proof.worker == Address::ZERO
+            || proof.batch_proof.worker != proof.worker
+            || proof.batch_proof.signal_bits != proof.signal_bits
+            || proof.batch_proof.release_digest != proof.release_digest
+        {
+            return false;
+        }
         if !self.matches_pinned_batch_context(&proof.batch_proof) {
             return false;
         }
@@ -845,6 +1356,9 @@ impl CanonicalZkFoldVerifier {
             expected_state_root: Some(expected_state_root),
             verified_proof_commitment: None,
             expected_epoch: None,
+            expected_worker: None,
+            expected_signal_bits: None,
+            expected_release_digest: None,
             expected_epoch_seed: None,
             expected_prev_state_root: None,
             expected_tx_batch_root: None,
@@ -865,12 +1379,91 @@ impl CanonicalZkFoldVerifier {
         self
     }
 
-    /// Constructs a verifier cryptographically bound to an externally verified STARK state
-    /// transition `(epoch, prev_state_root -> new_state_root, verified_tx_count, epoch_seed,
-    /// stark_proof_digest)`.
+    /// Constructs a verifier cryptographically bound to an externally verified share-bound STARK
+    /// state transition `(epoch, worker, signal_bits, release_digest, prev_state_root ->
+    /// new_state_root, verified_tx_count, epoch_seed, stark_proof_digest)` (`HI-05`,
+    /// `RA2-HIGH-02`, `RA2-LOW-01`).
     ///
-    /// Returns a fail-closed verifier if any required input is zero, `prev_state_root ==
-    /// new_state_root`, or `verified_tx_count` is outside `1..=MAX_ZK_VERIFIED_TX_COUNT`.
+    /// Returns a fail-closed verifier if `worker == Address::ZERO`, any required root/seed/digest
+    /// is zero, `prev_state_root == new_state_root`, or `verified_tx_count` is outside
+    /// `1..=MAX_ZK_VERIFIED_TX_COUNT`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_verified_transition_bound(
+        epoch: EpochId,
+        worker: Address,
+        signal_bits: u32,
+        release_digest: Option<Hash32>,
+        prev_state_root: Hash32,
+        new_state_root: Hash32,
+        verified_tx_count: u32,
+        epoch_seed: Hash32,
+        stark_proof_digest: Hash32,
+    ) -> Self {
+        if worker == Address::ZERO
+            || prev_state_root == Hash32::ZERO
+            || new_state_root == Hash32::ZERO
+            || prev_state_root == new_state_root
+            || epoch_seed == Hash32::ZERO
+            || stark_proof_digest == Hash32::ZERO
+            || verified_tx_count == 0
+            || verified_tx_count > MAX_ZK_VERIFIED_TX_COUNT
+        {
+            return Self::new();
+        }
+        let commitment = zk_state_proof_commitment(
+            epoch,
+            &prev_state_root,
+            &new_state_root,
+            verified_tx_count,
+            &epoch_seed,
+            &stark_proof_digest,
+        );
+        Self {
+            expected_state_root: Some(new_state_root),
+            verified_proof_commitment: Some(commitment),
+            expected_epoch: Some(epoch),
+            expected_worker: Some(worker),
+            expected_signal_bits: Some(signal_bits),
+            expected_release_digest: Some(release_digest),
+            expected_epoch_seed: Some(epoch_seed),
+            expected_prev_state_root: Some(prev_state_root),
+            expected_tx_batch_root: None,
+            expected_tx_count: Some(verified_tx_count),
+            verified_batch_proof: None,
+            verified_batch_proofs: BTreeMap::new(),
+            verified_share_proofs: BTreeMap::new(),
+            transition_binding: Some((prev_state_root, epoch_seed, stark_proof_digest)),
+        }
+    }
+
+    /// Constructs a verifier cryptographically bound to an externally verified worker-bound STARK
+    /// state transition with `signal_bits = 0` and `release_digest = None` (`HI-05`).
+    pub fn with_verified_transition_for_worker(
+        epoch: EpochId,
+        worker: Address,
+        prev_state_root: Hash32,
+        new_state_root: Hash32,
+        verified_tx_count: u32,
+        epoch_seed: Hash32,
+        stark_proof_digest: Hash32,
+    ) -> Self {
+        Self::with_verified_transition_bound(
+            epoch,
+            worker,
+            0,
+            None,
+            prev_state_root,
+            new_state_root,
+            verified_tx_count,
+            epoch_seed,
+            stark_proof_digest,
+        )
+    }
+
+    /// Test-only constructor binding an externally verified transition without pinning
+    /// `expected_worker` (`RA2-LOW-01`: restricted to `#[cfg(test)]` so production code can NEVER
+    /// construct an unbound verifier).
+    #[cfg(test)]
     pub fn with_verified_transition(
         epoch: EpochId,
         prev_state_root: Hash32,
@@ -901,6 +1494,9 @@ impl CanonicalZkFoldVerifier {
             expected_state_root: Some(new_state_root),
             verified_proof_commitment: Some(commitment),
             expected_epoch: Some(epoch),
+            expected_worker: None,
+            expected_signal_bits: None,
+            expected_release_digest: None,
             expected_epoch_seed: Some(epoch_seed),
             expected_prev_state_root: Some(prev_state_root),
             expected_tx_batch_root: None,
@@ -917,11 +1513,15 @@ impl ZkStateVerifier for CanonicalZkFoldVerifier {
     fn verify_state_proof(
         &self,
         epoch: EpochId,
+        worker: &Address,
         state_root: &Hash32,
         verified_tx_count: u32,
+        signal_bits: u32,
+        release_digest: Option<&Hash32>,
         proof_digest: &Hash32,
     ) -> bool {
-        if *state_root == Hash32::ZERO
+        if *worker == Address::ZERO
+            || *state_root == Hash32::ZERO
             || *proof_digest == Hash32::ZERO
             || verified_tx_count == 0
             || verified_tx_count > MAX_ZK_VERIFIED_TX_COUNT
@@ -937,6 +1537,21 @@ impl ZkStateVerifier for CanonicalZkFoldVerifier {
         {
             return false;
         }
+        if let Some(expected_worker) = self.expected_worker
+            && (expected_worker == Address::ZERO || *worker != expected_worker)
+        {
+            return false;
+        }
+        if let Some(expected_sig) = self.expected_signal_bits
+            && signal_bits != expected_sig
+        {
+            return false;
+        }
+        if let Some(expected_rel) = self.expected_release_digest
+            && release_digest.copied() != expected_rel
+        {
+            return false;
+        }
         if let Some(expected_txs) = self.expected_tx_count
             && verified_tx_count != expected_txs
         {
@@ -948,10 +1563,16 @@ impl ZkStateVerifier for CanonicalZkFoldVerifier {
             return false;
         }
 
-        // 1. Registered cryptographic share proof (`ZkFoldShareProof`): verify full batch
-        //    execution transcript + exact `execute_zk_fold_vm` digest match + pinned context.
+        // 1. Registered cryptographic share proof (`ZkFoldShareProof`): verify full share-bound
+        //    batch execution transcript + exact `execute_zk_fold_vm_128` digest match + pinned context.
         if let Some(share_proof) = self.verified_share_proofs.get(proof_digest) {
             return self.matches_pinned_batch_context(&share_proof.batch_proof)
+                && share_proof.worker == *worker
+                && share_proof.batch_proof.worker == *worker
+                && share_proof.signal_bits == signal_bits
+                && share_proof.batch_proof.signal_bits == signal_bits
+                && share_proof.release_digest.as_ref() == release_digest
+                && share_proof.batch_proof.release_digest.as_ref() == release_digest
                 && share_proof.batch_proof.epoch == epoch
                 && share_proof.batch_proof.new_state_root == *state_root
                 && share_proof.batch_proof.verified_tx_count == verified_tx_count
@@ -960,13 +1581,16 @@ impl ZkStateVerifier for CanonicalZkFoldVerifier {
         }
 
         // 2. Registered cryptographic batch execution proof (`ZkFoldBatchProof`): verify full
-        //    batch transcript + pinned context AND recompute `verified_proof_commitment == bp.commitment()`.
+        //    share-bound batch transcript + pinned context AND recompute `commitment()`.
         if let Some(batch_proof) = &self.verified_batch_proof {
             let Some(commitment) = self.verified_proof_commitment else {
                 return false;
             };
             if commitment == Hash32::ZERO
                 || !self.matches_pinned_batch_context(batch_proof)
+                || batch_proof.worker != *worker
+                || batch_proof.signal_bits != signal_bits
+                || batch_proof.release_digest.as_ref() != release_digest
                 || batch_proof.epoch != epoch
                 || batch_proof.new_state_root != *state_root
                 || batch_proof.verified_tx_count != verified_tx_count
@@ -977,13 +1601,23 @@ impl ZkStateVerifier for CanonicalZkFoldVerifier {
             return batch_proof.commitment() == commitment;
         }
 
-        // 2b. Registered multi-proof cryptographic batch execution proofs (`P-C09`):
-        if let Some((batch_proof, commitment)) =
-            self.verified_batch_proofs
-                .get(&(epoch, *state_root, verified_tx_count))
-        {
+        // 2b. Registered multi-proof share-bound cryptographic batch execution proofs
+        //     (`P-C09`, `HI-05`, `RA2-HIGH-02`): indexed by `(epoch, worker, signal_bits,
+        //     release_digest, state_root, verified_tx_count)` so neither Sybil plagiarism nor
+        //     relayer vote/release-digest tampering can reuse an honest prover's batch proof!
+        if let Some((batch_proof, commitment)) = self.verified_batch_proofs.get(&(
+            epoch,
+            *worker,
+            signal_bits,
+            release_digest.copied(),
+            *state_root,
+            verified_tx_count,
+        )) {
             return *commitment != Hash32::ZERO
                 && self.matches_pinned_batch_context(batch_proof)
+                && batch_proof.worker == *worker
+                && batch_proof.signal_bits == signal_bits
+                && batch_proof.release_digest.as_ref() == release_digest
                 && batch_proof.epoch == epoch
                 && batch_proof.new_state_root == *state_root
                 && batch_proof.verified_tx_count == verified_tx_count

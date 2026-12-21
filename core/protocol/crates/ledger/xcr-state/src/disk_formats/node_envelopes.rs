@@ -242,8 +242,6 @@ pub const SEAL_SNAPSHOT_MAGIC_V2: [u8; 8] = *b"XCRSSN02";
 /// V3 seal snapshot magic (self-identifying `V1_256`/`V2_384`/`V3_512` commitment, `u64` item
 /// count; eliminates `u32` truncation above `4,294,967,295` items, `WAL Audit H-6`).
 pub const SEAL_SNAPSHOT_MAGIC_V3: [u8; 8] = *b"XCRSSN03";
-/// Alias for [`SEAL_SNAPSHOT_MAGIC_V3`].
-pub const SNAPSHOT_MAGIC_V3: [u8; 8] = SEAL_SNAPSHOT_MAGIC_V3;
 /// Trailing domain-hash authenticator tag for `seal_snapshots/<epoch>.bin`.
 pub const SEAL_SNAPSHOT_CHECK_DOMAIN: &str = "XCR.NODE.SEAL_SNAPSHOT_FILE.V1";
 
@@ -1480,8 +1478,9 @@ pub const REWARD_POLICY_MAGIC: [u8; 8] = *b"XCRPOL01";
 pub const REWARD_POLICY_DOMAIN: &str = "XCR.NODE.REWARD_POLICY.V1";
 /// Maximum weighted payout destinations permitted in one [`SignedRewardPolicy`].
 pub const MAX_REWARD_POLICY_TARGETS: usize = 32;
-/// Maximum serialized signature byte length accepted in [`SignedRewardPolicy`].
-pub const MAX_REWARD_POLICY_SIG_BYTES: usize = 16_384;
+/// Maximum serialized signature byte length accepted in [`SignedRewardPolicy`]
+/// (`MAX_AGILE_SIG_BYTES = 36,864`, accommodating `SLH-DSA-256s` `29,857 B` signatures).
+pub const MAX_REWARD_POLICY_SIG_BYTES: usize = xcr_crypto::MAX_AGILE_SIG_BYTES;
 /// Total-weight threshold for smooth weighted round-robin scheduling in [`SignedRewardPolicy`].
 pub const MAX_SMOOTH_SCHEDULE_TOTAL_WEIGHT: u64 = 1_024;
 

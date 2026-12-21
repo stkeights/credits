@@ -144,18 +144,64 @@ pub fn validate_genesis_open_window_at(
 }
 
 /// Hard physical upper bound on the un-normalized PoNC work (`u128`) a single epoch seal may ever
-/// legitimately produce (`MAX_EPOCH_SEAL_SHARES * 2^96 * mem_mib_factor`, `P-C01`).
+/// legitimately produce (`MAX_EPOCH_SEAL_SHARES * 2^108 * mem_mib_factor`, `S2-2.2`, `P-C01`).
 ///
-/// Rejects forged `u128::MAX` and physically impossible `cumulative_ponc_work` jumps on every
-/// `Certified` / `Handover` link even before witness verification.
+/// Delegates directly to [`xcr_ponc::max_epoch_physical_work_for_vm_u128`] so a valid lucky
+/// `CpuVm` share with `z in 106..=108` leading zero bits is never falsely rejected by
+/// [`check_seal_link`], while forged `u128::MAX` and physically impossible `cumulative_ponc_work`
+/// jumps remain unconditionally blocked on every `Certified` / `Handover` link.
 #[inline]
 pub const fn max_epoch_physical_work_u128(vm_config: &PoncVmConfig) -> u128 {
-    let scratchpad_bytes = (vm_config.scratchpad_words as u128).saturating_mul(8);
-    let raw_mib = scratchpad_bytes / (1024 * 1024);
-    let mem_mib_factor = if raw_mib < 1 { 1 } else { raw_mib };
-    (MAX_EPOCH_SEAL_SHARES as u128)
-        .saturating_mul(1u128 << 96)
-        .saturating_mul(mem_mib_factor)
+    xcr_ponc::max_epoch_physical_work_for_vm_u128(MAX_EPOCH_SEAL_SHARES as u128, vm_config)
+}
+
+/// Global hard ceiling on cumulative physical PoNC work accepted in a
+/// [`VerifiedRecursiveCheckpoint`] (`2^124 - 1`, `RA2-CRIT-03`), ensuring `u128::MAX - 1`
+/// fork-choice work poisoning is unconditionally rejected at every epoch while leaving `16x`
+/// headroom below `u128::MAX` for MESS multiplication and exceeding 1,000 years of planetary
+/// memory-hard PoNC by `> 10^13x`.
+pub const MAX_RECURSIVE_CHECKPOINT_CUMULATIVE_WORK_U128: u128 = u128::MAX >> 4;
+
+/// Realistic hard upper bound on cumulative physical PoNC work (`u128`) at `anchor_epoch`
+/// (`RA2-CRIT-03`):
+/// `min((anchor_epoch.0 + 1) * max_epoch_physical_work_u128(vm_config), MAX_RECURSIVE_CHECKPOINT_CUMULATIVE_WORK_U128)`.
+///
+/// Any valid single-epoch (`max_epoch_physical_work_u128`) or multi-century chain passes cleanly,
+/// while forged `u128::MAX - 1` and physically impossible work jumps fail closed at every epoch.
+#[inline]
+pub const fn max_cumulative_physical_work_at_epoch_u128(
+    anchor_epoch: EpochId,
+    vm_config: &PoncVmConfig,
+) -> u128 {
+    let per_epoch = max_epoch_physical_work_u128(vm_config);
+    let epochs_inclusive = (anchor_epoch.0 as u128).saturating_add(1);
+    let scaled = per_epoch.saturating_mul(epochs_inclusive);
+    if scaled < MAX_RECURSIVE_CHECKPOINT_CUMULATIVE_WORK_U128 {
+        scaled
+    } else {
+        MAX_RECURSIVE_CHECKPOINT_CUMULATIVE_WORK_U128
+    }
+}
+
+/// Canonical proof suite ID for verified recursive STARK / fold finality checkpoints (`S2-3.3`).
+pub const RECURSIVE_CHECKPOINT_PROOF_SUITE_ID: u8 = 0x04;
+
+/// Verified recursive-proof checkpoint anchor (`S2-3.3`, Suite `0x04`) behind which historical
+/// `HandoverCertificate` links have been compacted out of [`SealChain`] so a 1,000-year full
+/// node stores `O(1)` links instead of `365,000` daily handovers (`18.6–467 GB`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecursiveCheckpointAnchor {
+    /// Epoch of the verified recursive checkpoint seal.
+    pub anchor_epoch: EpochId,
+    /// Verified checkpoint seal ID (`anchor_link.seal_id(chain)`).
+    pub anchor_seal_id: Hash32,
+    /// Verified ledger / recursive-checkpoint state root at `anchor_epoch`.
+    pub anchor_root: Hash32,
+    /// Verified `committee_root` of the committee elected by `anchor_link` for
+    /// `EpochId(anchor_epoch.0 + 1)`.
+    pub anchor_committee_root: Hash32,
+    /// Proof suite ID that attested this checkpoint (default [`RECURSIVE_CHECKPOINT_PROOF_SUITE_ID`] = `0x04`).
+    pub proof_suite_id: u8,
 }
 
 /// Cryptographic share/body witness binding a certified epoch seal's shares directly to
@@ -758,34 +804,35 @@ pub fn check_seal_link_after_prolonged_silence_with_context(
                 "a recovery seal does not lead where its verified shares dictate",
             ));
         }
+        let next_epoch = link
+            .header
+            .epoch
+            .0
+            .checked_add(1)
+            .map(EpochId)
+            .ok_or(ChainRejected("seal epoch overflow"))?;
+        let cohort_retained_allowed = rules.rules_at(next_epoch).cohort_committee_rotation;
         for (addr, pk, _) in &link.next_committee {
-            let ok = verified
+            let backed_by_shares = verified
                 .directory
                 .binary_search_by(|(a, _, _)| a.cmp(addr))
                 .is_ok_and(|idx| verified.directory[idx].1 == *pk);
-            if !ok {
+            // `HI-02`: Under `cohort_committee_rotation`, non-mining incumbents retained from
+            // `tip.committee` carry their prior `(address, public_key)` even when absent from
+            // `recovery_shares`.
+            let retained_incumbent = cohort_retained_allowed
+                && tip
+                    .committee
+                    .as_ref()
+                    .and_then(|c| c.get_member(addr))
+                    .is_some_and(|m| m.public_key == *pk);
+            if !backed_by_shares && !retained_incumbent {
                 return Err(ChainRejected(
                     "the committee a seal elects is not backed by its verified shares",
                 ));
             }
         }
-        if link.next_committee.len() >= 3 {
-            let total: u128 = link
-                .next_committee
-                .iter()
-                .map(|&(_, _, w)| u128::from(w))
-                .sum();
-            let n = link.next_committee.len();
-            if link.next_committee.iter().any(|&(_, _, w)| {
-                if n >= 4 {
-                    u128::from(w) * 3 >= total
-                } else {
-                    u128::from(w) * 3 > total
-                }
-            }) {
-                return Err(ChainRejected("a seal elects a malformed committee"));
-            }
-        }
+        verify_committee_weight_cap(&link.next_committee)?;
     }
     let mut next_tip = check_seal_link_inner(
         chain,
@@ -1430,6 +1477,204 @@ pub fn check_certified_snapshot_commitment(
     Ok((at.clone(), tips))
 }
 
+/// Enforces the BFT `< 1/3` single-entity voting weight cap (`<= total / 3` at `n == 3`,
+/// strictly `3 * w < total` at `n >= 4`) on an elected committee seat list (`HI-04`).
+pub fn verify_committee_weight_cap(
+    seats: &[(Address, PublicKey, u64)],
+) -> Result<(), ChainRejected> {
+    if seats.len() >= 3 {
+        let total: u128 = seats.iter().map(|&(_, _, w)| u128::from(w)).sum();
+        let n = seats.len();
+        if seats.iter().any(|&(_, _, w)| {
+            if n >= 4 {
+                u128::from(w) * 3 >= total
+            } else {
+                u128::from(w) * 3 > total
+            }
+        }) {
+            return Err(ChainRejected("a seal elects a malformed committee"));
+        }
+    }
+    Ok(())
+}
+
+/// Sealed capability token proving that a real Suite-`0x04`
+/// [`xcr_state::RecursiveLightClientCheckpoint`] verified cryptographically via
+/// [`xcr_state::verify_recursive_light_client_transition`] (`HI-04`).
+///
+/// All fields are private so external callers can ONLY mint this capability via [`Self::verify`],
+/// preventing unverified or forged recursive checkpoint anchors from ever reaching
+/// [`SealChain::from_recursive_checkpoint`] or [`SealChain::compact_behind_recursive_checkpoint`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedRecursiveCheckpoint {
+    chain: ChainDomain,
+    epoch0_seed: Hash32,
+    prev_epoch: EpochId,
+    prev_state_root: Hash32,
+    anchor_epoch: EpochId,
+    anchor_root: Hash32,
+    anchor_committee_root: Hash32,
+    anchor_seal_id: Hash32,
+    prev_committee_root: Hash32,
+    total_committee_weight: u128,
+    cumulative_work: u128,
+}
+
+impl VerifiedRecursiveCheckpoint {
+    /// Verifies a real Suite-`0x04` [`xcr_state::RecursiveLightClientCheckpoint`] via
+    /// [`xcr_state::verify_recursive_light_client_transition`] against a mandatory non-zero
+    /// trusted RPO-256 `expected_prev_committee_root` (`RA2-CRIT-03`, `RA3-H2`) and mints a sealed
+    /// [`VerifiedRecursiveCheckpoint`] binding `(chain, epoch0_seed, prev_epoch, prev_state_root,
+    /// anchor_epoch, anchor_root, anchor_committee_root, prev_committee_root,
+    /// total_committee_weight, cumulative_work)`.
+    pub fn verify(
+        chain: ChainDomain,
+        epoch0_seed: Hash32,
+        checkpoint: &xcr_state::RecursiveLightClientCheckpoint,
+        expected_prev_committee_root: Hash32,
+        cumulative_work: u128,
+    ) -> Result<Self, ChainRejected> {
+        if checkpoint.suite_id != RECURSIVE_CHECKPOINT_PROOF_SUITE_ID {
+            return Err(ChainRejected(
+                "recursive checkpoint must use Suite-0x04 recursive STARK proof",
+            ));
+        }
+        if checkpoint.next_epoch.0 <= checkpoint.prev_epoch.0 {
+            return Err(ChainRejected(
+                "recursive checkpoint next_epoch must strictly advance past prev_epoch",
+            ));
+        }
+        if cumulative_work == 0 || cumulative_work > MAX_RECURSIVE_CHECKPOINT_CUMULATIVE_WORK_U128 {
+            return Err(ChainRejected(
+                "recursive checkpoint cumulative_work must be in 1..=MAX_RECURSIVE_CHECKPOINT_CUMULATIVE_WORK_U128",
+            ));
+        }
+        if expected_prev_committee_root == Hash32::ZERO {
+            return Err(ChainRejected(
+                "recursive checkpoint requires a non-zero trusted expected_prev_committee_root",
+            ));
+        }
+        if checkpoint.next_state_root == Hash32::ZERO
+            || checkpoint.next_committee_root == Hash32::ZERO
+            || checkpoint.prev_committee_root == Hash32::ZERO
+            || checkpoint.seal_id == Hash32::ZERO
+            || checkpoint.total_committee_weight == 0
+        {
+            return Err(ChainRejected(
+                "recursive checkpoint anchor root, committee root, seal_id, and weight must be non-zero",
+            ));
+        }
+        if checkpoint.prev_committee_root != expected_prev_committee_root {
+            return Err(ChainRejected(
+                "recursive checkpoint prev_committee_root does not match trusted committee",
+            ));
+        }
+        if !xcr_state::verify_recursive_light_client_transition(checkpoint) {
+            return Err(ChainRejected(
+                "recursive checkpoint failed Suite-0x04 STARK transition verification",
+            ));
+        }
+        Ok(Self {
+            chain,
+            epoch0_seed,
+            prev_epoch: checkpoint.prev_epoch,
+            prev_state_root: checkpoint.prev_state_root,
+            anchor_epoch: checkpoint.next_epoch,
+            anchor_root: checkpoint.next_state_root,
+            anchor_committee_root: checkpoint.next_committee_root,
+            anchor_seal_id: checkpoint.seal_id,
+            prev_committee_root: checkpoint.prev_committee_root,
+            total_committee_weight: checkpoint.total_committee_weight,
+            cumulative_work,
+        })
+    }
+
+    #[inline]
+    pub const fn chain(&self) -> &ChainDomain {
+        &self.chain
+    }
+
+    #[inline]
+    pub const fn epoch0_seed(&self) -> Hash32 {
+        self.epoch0_seed
+    }
+
+    #[inline]
+    pub const fn prev_epoch(&self) -> EpochId {
+        self.prev_epoch
+    }
+
+    #[inline]
+    pub const fn prev_state_root(&self) -> Hash32 {
+        self.prev_state_root
+    }
+
+    #[inline]
+    pub const fn anchor_epoch(&self) -> EpochId {
+        self.anchor_epoch
+    }
+
+    #[inline]
+    pub const fn anchor_root(&self) -> Hash32 {
+        self.anchor_root
+    }
+
+    #[inline]
+    pub const fn anchor_committee_root(&self) -> Hash32 {
+        self.anchor_committee_root
+    }
+
+    #[inline]
+    pub const fn anchor_seal_id(&self) -> Hash32 {
+        self.anchor_seal_id
+    }
+
+    #[inline]
+    pub const fn prev_committee_root(&self) -> Hash32 {
+        self.prev_committee_root
+    }
+
+    #[inline]
+    pub const fn total_committee_weight(&self) -> u128 {
+        self.total_committee_weight
+    }
+
+    #[inline]
+    pub const fn cumulative_work(&self) -> u128 {
+        self.cumulative_work
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn new_for_test(
+        chain: ChainDomain,
+        epoch0_seed: Hash32,
+        prev_epoch: EpochId,
+        prev_state_root: Hash32,
+        anchor_epoch: EpochId,
+        anchor_root: Hash32,
+        anchor_committee_root: Hash32,
+        anchor_seal_id: Hash32,
+        prev_committee_root: Hash32,
+        total_committee_weight: u128,
+        cumulative_work: u128,
+    ) -> Self {
+        Self {
+            chain,
+            epoch0_seed,
+            prev_epoch,
+            prev_state_root,
+            anchor_epoch,
+            anchor_root,
+            anchor_committee_root,
+            anchor_seal_id,
+            prev_committee_root,
+            total_committee_weight,
+            cumulative_work,
+        }
+    }
+}
+
 /// Stateful seal-chain verifier (`CONS-02`, `[LB-1]`, `[LB-2]`, `[C-03]`) supporting:
 /// - Optional post-launch genesis seal pin (`expected_genesis_seal_id`),
 /// - Minimum genesis open mining window enforcement (`btc_genesis_unlock_unix` +
@@ -1451,6 +1696,12 @@ pub struct SealChain {
     links: Vec<SealLink>,
     tips: Vec<ChainTip>,
     cumulative_work: u128,
+    /// Preserved `Epoch 0` seal ID even after compacting historical links behind a verified
+    /// recursive checkpoint (`S2-3.3`).
+    epoch0_seal_id_cached: Option<Hash32>,
+    /// Optional verified Suite-`0x04` recursive checkpoint anchor behind which older handovers
+    /// were compacted (`S2-3.3`).
+    recursive_checkpoint_anchor: Option<RecursiveCheckpointAnchor>,
 }
 
 impl SealChain {
@@ -1477,7 +1728,284 @@ impl SealChain {
             links: Vec::new(),
             tips: Vec::new(),
             cumulative_work: 0,
+            epoch0_seal_id_cached: None,
+            recursive_checkpoint_anchor: None,
         }
+    }
+
+    /// Bootstraps a [`SealChain`] directly from a cryptographically verified Suite-`0x04`
+    /// [`VerifiedRecursiveCheckpoint`] (`S2-3.3`, `HI-04`), starting with `O(1)` links
+    /// (`[anchor_link]`) instead of replaying centuries of daily `HandoverCertificate`s.
+    pub fn from_recursive_checkpoint(
+        chain: ChainDomain,
+        rules: RuleSchedule,
+        min_genesis_authors: usize,
+        epoch0_seed: Hash32,
+        verified: &VerifiedRecursiveCheckpoint,
+        anchor_link: SealLink,
+    ) -> Result<Self, ChainRejected> {
+        let mut sc = Self::new(chain, rules, min_genesis_authors, epoch0_seed);
+        let _ = sc.compact_behind_recursive_checkpoint(verified, anchor_link)?;
+        Ok(sc)
+    }
+
+    /// Returns the active verified recursive checkpoint anchor, if this chain has been compacted
+    /// or bootstrapped behind one (`S2-3.3`).
+    #[inline]
+    pub fn recursive_checkpoint_anchor(&self) -> Option<&RecursiveCheckpointAnchor> {
+        self.recursive_checkpoint_anchor.as_ref()
+    }
+
+    /// Compacts `self` behind a cryptographically verified Suite-`0x04`
+    /// [`VerifiedRecursiveCheckpoint`] (`S2-3.3`, `HI-04`), dropping all historical
+    /// `HandoverCertificate` / `SealLink` entries strictly older than `verified.anchor_epoch()`
+    /// so a 1,000-year full node never accumulates `365,000` daily handovers (`18.6–467 GB`).
+    ///
+    /// Strictly enforces:
+    /// - `(verified.chain, verified.epoch0_seed)` match `self`,
+    /// - `verified.prev_committee_root != Hash32::ZERO`,
+    /// - `anchor_link.header.chain_domain_hash == seal_chain_domain_hash(&self.chain)`,
+    /// - `anchor_link.header.state_root != Hash32::ZERO && == verified.anchor_root`,
+    /// - `anchor_link.seal_id(&self.chain) == verified.anchor_seal_id`,
+    /// - `< 1/3` single-entity BFT committee weight cap ([`verify_committee_weight_cap`]),
+    /// - `0 < verified.cumulative_work <= max_cumulative_physical_work_at_epoch_u128(anchor_epoch, vm)`
+    ///   AND `anchor_link.header.cumulative_ponc_work == verified.cumulative_work` (`RA2-CRIT-03`),
+    /// - when `self.links` is non-empty, FORBIDS wiping `self.links` unless EITHER:
+    ///   (a) `anchor_epoch` matches an existing verified link in `self.links` with matching
+    ///   `seal_id` and `cumulative_ponc_work`, OR
+    ///   (b) `verified` chains directly from `last = self.links.last()` via exact
+    ///   `(verified.prev_epoch == last.header.epoch, last.header.state_root != Hash32::ZERO,
+    ///   verified.prev_state_root == last.header.state_root)` and non-decreasing
+    ///   `verified.cumulative_work >= self.cumulative_work` (`RA3-H2`, never comparing RPO-256
+    ///   `verified.prev_committee_root` against SHA-256 `committee_root(tip_committee)`).
+    ///
+    /// Returns the number of historical links dropped from `self.links`.
+    pub fn compact_behind_recursive_checkpoint(
+        &mut self,
+        verified: &VerifiedRecursiveCheckpoint,
+        anchor_link: SealLink,
+    ) -> Result<usize, ChainRejected> {
+        self.compact_behind_recursive_checkpoint_with_expected_rpo_committee(
+            verified,
+            anchor_link,
+            None,
+        )
+    }
+
+    /// Like [`Self::compact_behind_recursive_checkpoint`], additionally verifying in Branch (b)
+    /// that `verified.prev_committee_root()` matches a caller-supplied non-zero trusted RPO-256
+    /// tip committee root when `expected_tip_rpo_committee_root` is `Some(...)` (`RA3-H2`).
+    pub fn compact_behind_recursive_checkpoint_with_expected_rpo_committee(
+        &mut self,
+        verified: &VerifiedRecursiveCheckpoint,
+        anchor_link: SealLink,
+        expected_tip_rpo_committee_root: Option<Hash32>,
+    ) -> Result<usize, ChainRejected> {
+        if verified.chain != self.chain {
+            return Err(ChainRejected(
+                "recursive checkpoint chain does not match seal chain",
+            ));
+        }
+        if verified.epoch0_seed != self.epoch0_seed {
+            return Err(ChainRejected(
+                "recursive checkpoint epoch0_seed does not match seal chain",
+            ));
+        }
+        let anchor_epoch = verified.anchor_epoch;
+        let max_cumulative_work = max_cumulative_physical_work_at_epoch_u128(
+            anchor_epoch,
+            &self.rules.rules_at(anchor_epoch).ponc_vm,
+        );
+        if verified.cumulative_work == 0 || verified.cumulative_work > max_cumulative_work {
+            return Err(ChainRejected(
+                "recursive checkpoint cumulative_work exceeds physical epoch ceiling",
+            ));
+        }
+        if anchor_link.header.cumulative_ponc_work != verified.cumulative_work {
+            return Err(ChainRejected(
+                "recursive checkpoint cumulative_work does not match anchor link header",
+            ));
+        }
+        let anchor_root = verified.anchor_root;
+        let anchor_committee_root = verified.anchor_committee_root;
+        let next_epoch = anchor_epoch
+            .0
+            .checked_add(1)
+            .map(EpochId)
+            .ok_or(ChainRejected("seal epoch overflow"))?;
+        if anchor_link.header.chain_domain_hash != seal_chain_domain_hash(&self.chain) {
+            return Err(ChainRejected(
+                "recursive checkpoint link chain_domain_hash does not match chain",
+            ));
+        }
+        if anchor_link.header.epoch != anchor_epoch {
+            return Err(ChainRejected(
+                "recursive checkpoint link epoch does not match anchor_epoch",
+            ));
+        }
+        if anchor_root == Hash32::ZERO
+            || anchor_committee_root == Hash32::ZERO
+            || verified.prev_committee_root == Hash32::ZERO
+            || verified.anchor_seal_id == Hash32::ZERO
+        {
+            return Err(ChainRejected(
+                "recursive checkpoint anchor root, committee roots, and seal_id must be non-zero",
+            ));
+        }
+        if anchor_link.header.state_root == Hash32::ZERO
+            || anchor_link.header.state_root != anchor_root
+        {
+            return Err(ChainRejected(
+                "recursive checkpoint link state_root must be non-zero and match anchor_root",
+            ));
+        }
+        let max_members = self.rules.max_signalled_committee_bound_at(next_epoch);
+        if anchor_link.next_committee.is_empty()
+            || anchor_link.next_committee.len() > max_members
+            || anchor_link
+                .next_committee
+                .windows(2)
+                .any(|pair| pair[0].0 >= pair[1].0)
+        {
+            return Err(ChainRejected("a seal elects a malformed committee"));
+        }
+        let Some(elected) = anchor_link.try_elected_committee() else {
+            return Err(ChainRejected("a seal elects a malformed committee"));
+        };
+        if elected.members().len() != anchor_link.next_committee.len() {
+            return Err(ChainRejected("a seal elects a malformed committee"));
+        }
+        verify_committee_weight_cap(&anchor_link.next_committee)?;
+        let computed_comm_root = committee_root(&elected);
+        if computed_comm_root != anchor_link.header.next_committee_root
+            || computed_comm_root != anchor_committee_root
+        {
+            return Err(ChainRejected(
+                "recursive checkpoint committee root does not match anchor link",
+            ));
+        }
+        if let Some(prev) = &self.recursive_checkpoint_anchor
+            && anchor_epoch < prev.anchor_epoch
+        {
+            return Err(ChainRejected(
+                "recursive checkpoint anchor cannot roll back to an earlier epoch",
+            ));
+        }
+
+        let anchor_seal_id = anchor_link.seal_id(&self.chain);
+        if anchor_seal_id != verified.anchor_seal_id {
+            return Err(ChainRejected(
+                "recursive checkpoint link seal_id does not match verified checkpoint",
+            ));
+        }
+        if self.epoch0_seal_id_cached.is_none()
+            && let Some(first) = self.links.first()
+            && first.header.epoch == EpochId(0)
+        {
+            self.epoch0_seal_id_cached = Some(first.seal_id(&self.chain));
+        }
+
+        let removed = if self.links.is_empty() {
+            // Fresh bootstrap (e.g. `from_recursive_checkpoint`): `verified` was already verified
+            // against a non-zero trusted `expected_prev_committee_root`.
+            let mut anchor_tip = ChainTip::after_with_rules(&self.chain, &self.rules, &anchor_link);
+            anchor_tip.next_epoch = next_epoch;
+            anchor_tip.committee = Some(elected);
+            anchor_tip.cumulative_work = verified.cumulative_work;
+            self.cumulative_work = verified.cumulative_work;
+            self.links.push(anchor_link);
+            self.tips.push(anchor_tip);
+            0
+        } else if let Ok(pos) = self
+            .links
+            .binary_search_by_key(&anchor_epoch, |l| l.header.epoch)
+        {
+            // (a) Anchor matches an existing verified link in `self.links`: enforce exact
+            // `seal_id` AND `cumulative_ponc_work` match before dropping older history!
+            if self.links[pos].seal_id(&self.chain) != anchor_seal_id {
+                return Err(ChainRejected(
+                    "recursive checkpoint anchor forks from the local seal chain",
+                ));
+            }
+            if self.links[pos].header.cumulative_ponc_work != verified.cumulative_work
+                || verified.cumulative_work < self.tips[pos].cumulative_work
+            {
+                return Err(ChainRejected(
+                    "recursive checkpoint cumulative_work does not match existing local link",
+                ));
+            }
+            if pos > 0 {
+                self.links.drain(..pos);
+                self.tips.drain(..pos);
+            }
+            if let Some(tip0) = self.tips.first_mut() {
+                tip0.cumulative_work = tip0.cumulative_work.max(verified.cumulative_work);
+            }
+            self.cumulative_work = self.cumulative_work.max(verified.cumulative_work);
+            pos
+        } else {
+            // (b) Anchor is strictly ahead of `self.links`: FORBID wiping `self.links` unless
+            // the verified checkpoint chains directly from `last = self.links.last()` via exact
+            // `(prev_epoch, prev_state_root)` linkage (`RA3-H2`), non-decreasing cumulative work,
+            // and (when provided) the caller's trusted RPO-256 tip committee root!
+            // NEVER compare RPO-256 `verified.prev_committee_root` against SHA-256
+            // `seal::committee_root(tip_committee)` (incompatible hash domains).
+            let Some(last) = self.links.last() else {
+                return Err(ChainRejected(
+                    "recursive checkpoint cannot replace an empty seal chain via forward branch",
+                ));
+            };
+            if last.header.epoch > anchor_epoch {
+                return Err(ChainRejected(
+                    "recursive checkpoint anchor epoch is absent from existing longer seal chain",
+                ));
+            }
+            if verified.prev_epoch != last.header.epoch {
+                return Err(ChainRejected(
+                    "recursive checkpoint prev_epoch does not match local seal chain tip epoch",
+                ));
+            }
+            if last.header.state_root == Hash32::ZERO
+                || verified.prev_state_root == Hash32::ZERO
+                || verified.prev_state_root != last.header.state_root
+            {
+                return Err(ChainRejected(
+                    "recursive checkpoint prev_state_root does not chain from local seal chain tip",
+                ));
+            }
+            if let Some(expected_rpo) = expected_tip_rpo_committee_root
+                && (expected_rpo == Hash32::ZERO || verified.prev_committee_root != expected_rpo)
+            {
+                return Err(ChainRejected(
+                    "recursive checkpoint prev_committee_root does not match trusted RPO tip committee",
+                ));
+            }
+            if verified.cumulative_work < self.cumulative_work {
+                return Err(ChainRejected(
+                    "recursive checkpoint cumulative_work cannot decrease below local chain work",
+                ));
+            }
+            let prev_len = self.links.len();
+            let mut anchor_tip = ChainTip::after_with_rules(&self.chain, &self.rules, &anchor_link);
+            anchor_tip.next_epoch = next_epoch;
+            anchor_tip.committee = Some(elected);
+            anchor_tip.cumulative_work = verified.cumulative_work;
+            self.cumulative_work = verified.cumulative_work;
+            self.links.clear();
+            self.tips.clear();
+            self.links.push(anchor_link);
+            self.tips.push(anchor_tip);
+            prev_len
+        };
+
+        self.recursive_checkpoint_anchor = Some(RecursiveCheckpointAnchor {
+            anchor_epoch,
+            anchor_seal_id,
+            anchor_root,
+            anchor_committee_root,
+            proof_suite_id: RECURSIVE_CHECKPOINT_PROOF_SUITE_ID,
+        });
+        Ok(removed)
     }
 
     /// Configures an explicit genesis `Epoch 0` seal pin (`Some(seal_id)` post-launch).
@@ -1522,9 +2050,15 @@ impl SealChain {
         &self.links
     }
 
-    /// Returns the `Epoch 0` genesis seal ID of the currently held chain, if any.
+    /// Returns the `Epoch 0` genesis seal ID of the currently held chain, if any (preserved even
+    /// after compacting historical links behind a verified recursive checkpoint).
     pub fn epoch0_seal_id(&self) -> Option<Hash32> {
-        self.links.first().map(|l| l.seal_id(&self.chain))
+        if let Some(first) = self.links.first()
+            && first.header.epoch == EpochId(0)
+        {
+            return Some(first.seal_id(&self.chain));
+        }
+        self.epoch0_seal_id_cached
     }
 
     pub fn latest_tip(&self) -> ChainTip {
@@ -1538,6 +2072,7 @@ impl SealChain {
     /// with zero `Certified` or `Handover` follow-up seals.
     pub fn is_unfinalized_epoch0_only(&self) -> bool {
         self.expected_genesis_seal_id.is_none()
+            && self.recursive_checkpoint_anchor.is_none()
             && self.links.len() == 1
             && matches!(self.links[0].proof, SealProof::Genesis(_))
     }
@@ -1546,6 +2081,7 @@ impl SealChain {
     /// Convergence Window (`epoch <= genesis_convergence_epochs`) (`[LB-1]`).
     pub fn is_in_genesis_convergence_window(&self) -> bool {
         self.expected_genesis_seal_id.is_none()
+            && self.recursive_checkpoint_anchor.is_none()
             && self.genesis_convergence_epochs > 0
             && !self.links.is_empty()
             && self.latest_tip().next_epoch.0 <= self.genesis_convergence_epochs
@@ -1792,11 +2328,13 @@ impl SealChain {
         let mut common_ancestor_time: Option<u64> = None;
         let mut first_divergent_incoming_time: Option<u64> = None;
         for link in incoming {
-            let ep_idx = link.header.epoch.0 as usize;
             let matches_local = self
                 .links
-                .get(ep_idx)
-                .is_some_and(|local| local.seal_id(&self.chain) == link.seal_id(&self.chain));
+                .binary_search_by_key(&link.header.epoch, |local| local.header.epoch)
+                .ok()
+                .is_some_and(|idx| {
+                    self.links[idx].seal_id(&self.chain) == link.seal_id(&self.chain)
+                });
             if matches_local {
                 common_ancestor_time = Some(link.header.time_unix);
             } else {
@@ -2268,5 +2806,1503 @@ mod prolonged_silence_chain_tests {
         assert_eq!(mess_required_work(1_000, u64::MAX, 60), 32_000);
         assert_eq!(mess_required_work(u128::MAX, 360, 60), u128::MAX);
         assert_eq!(mess_required_work(1_000, 1, 0), 32_000);
+    }
+
+    #[test]
+    fn s2_2_2_lucky_z106_to_108_share_passes_check_seal_link_while_impossible_jump_rejected() {
+        let mainnet_vm = PoncVmConfig::laptop_l3_profile();
+        let devnet_vm = PoncVmConfig::devnet_profile();
+        assert_eq!(
+            max_epoch_physical_work_u128(&mainnet_vm),
+            xcr_ponc::max_epoch_physical_work_for_vm_u128(
+                MAX_EPOCH_SEAL_SHARES as u128,
+                &mainnet_vm,
+            )
+        );
+        assert_eq!(max_epoch_physical_work_u128(&mainnet_vm), 1u128 << 118);
+        assert_eq!(max_epoch_physical_work_u128(&devnet_vm), 1u128 << 117);
+
+        // Old broken 2^96 cap on Mainnet was `512 * 2^96 * 2 = 2^106`; a single lucky share at
+        // z in 106..=108 produces physical work in `2^107..=2^109 > 2^106`!
+        let old_broken_cap = (MAX_EPOCH_SEAL_SHARES as u128) * (1u128 << 96) * 2;
+        for z in [106usize, 107, 108] {
+            let mut bytes = [0u8; 32];
+            bytes[z >> 3] = 1u8 << (7 - (z & 7));
+            let single_work = xcr_ponc::physical_cpu_digest_work_u128(&Hash32(bytes), &mainnet_vm);
+            assert!(
+                single_work > old_broken_cap,
+                "z={z} lucky share ({single_work}) exceeded old broken 2^96 cap ({old_broken_cap})"
+            );
+            assert!(
+                single_work <= max_epoch_physical_work_u128(&mainnet_vm),
+                "z={z} lucky share must fit cleanly inside delegated S2-2.2 cap"
+            );
+        }
+
+        // End-to-end `check_seal_link` with a certified Epoch 1 link carrying a legitimate lucky
+        // z = 108 share work delta (`2^108` on devnet profile > old `512 * 2^96 = 2^105` cap!):
+        let chain = ChainDomain::new("xcr-s2-2-2-test", Hash32::ZERO);
+        let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let mut v1 = Keypair::from_seed(SignatureScheme::Ed25519, [0x41; 32]);
+        let mut v2 = Keypair::from_seed(SignatureScheme::Ed25519, [0x42; 32]);
+        let mut v3 = Keypair::from_seed(SignatureScheme::Ed25519, [0x43; 32]);
+        let committee = QuorumCommittee::new(
+            EpochId(1),
+            vec![
+                QuorumMember {
+                    address: v1.address(),
+                    public_key: v1.public_key(),
+                    weight: 100,
+                    wan_rtt_ms: 10,
+                },
+                QuorumMember {
+                    address: v2.address(),
+                    public_key: v2.public_key(),
+                    weight: 100,
+                    wan_rtt_ms: 10,
+                },
+                QuorumMember {
+                    address: v3.address(),
+                    public_key: v3.public_key(),
+                    weight: 100,
+                    wan_rtt_ms: 10,
+                },
+            ],
+        );
+        let next_seats = SealLink::seats_of(&committee);
+        let next_comm_root = committee_root(&QuorumCommittee::new(
+            EpochId(2),
+            committee.members().to_vec(),
+        ));
+        let tip = ChainTip {
+            next_epoch: EpochId(1),
+            seal_id: Hash32([0x10; 32]),
+            next_epoch_seed: Hash32([0x11; 32]),
+            committee: Some(committee),
+            time_unix: 1_800_000_000,
+            endurance: Amount::ZERO,
+            cumulative_work: 500,
+            claimed_header_work: 500,
+        };
+        let sign_link = |claimed_work: u128,
+                         s1: &mut Keypair,
+                         s2: &mut Keypair,
+                         s3: &mut Keypair|
+         -> SealLink {
+            let header = SealHeader {
+                version: xcr_wire_protocol::p2p::SEAL_HEADER_VERSION_V2,
+                shard_id: 0,
+                epoch: EpochId(1),
+                epoch_seed: tip.next_epoch_seed,
+                prev_seal_id: tip.seal_id,
+                time_unix: 1_800_000_060,
+                chain_domain_hash: seal_chain_domain_hash(&chain),
+                state_root: Hash32([0x22; 32]),
+                cumulative_ponc_work: claimed_work,
+                payout_root: Hash32([0x33; 32]),
+                relay_context_digest: Hash32::ZERO,
+                body_digest: Hash32([0x44; 32]),
+                next_epoch_seed: Hash32([0x55; 32]),
+                next_committee_root: next_comm_root,
+                endurance_after: Amount::ZERO,
+                extensions: Vec::new(),
+            };
+            let seal_id = seal_header_id(&chain, &header);
+            let mut precommits = Vec::new();
+            for signer in [s1, s2, s3] {
+                let msg = seal_vote_signing_bytes(
+                    &chain,
+                    EpochId(1),
+                    0,
+                    SealVoteKind::Precommit,
+                    Some(seal_id),
+                    Hash32([0x22; 32]),
+                    Some(1_800_000_060),
+                    None,
+                );
+                precommits.push(SealPrecommit {
+                    validator: signer.address(),
+                    signature: signer.sign(&msg).to_bytes(),
+                    state_root: Hash32([0x22; 32]),
+                    wide_state_commitment: None,
+                    reported_unix: Some(1_800_000_060),
+                });
+            }
+            SealLink {
+                header,
+                proof: SealProof::Certified(SealCertificate {
+                    epoch: EpochId(1),
+                    round: 0,
+                    seal_id,
+                    precommits,
+                }),
+                next_committee: next_seats.clone(),
+            }
+        };
+
+        // 1. Valid lucky z = 108 share work delta (`1u128 << 108`, strictly > old `2^105` cap):
+        //    MUST pass `check_seal_link`!
+        let lucky_z108_link = sign_link(
+            tip.cumulative_work + (1u128 << 108),
+            &mut v1,
+            &mut v2,
+            &mut v3,
+        );
+        let ok_tip = check_seal_link(&chain, &rules, 1, &tip, &lucky_z108_link, &BTreeMap::new())
+            .expect("valid lucky z=108 share work delta must not be falsely rejected");
+        assert_eq!(
+            ok_tip.claimed_header_work,
+            tip.cumulative_work + (1u128 << 108)
+        );
+
+        // 2. Physically impossible jump (`max_epoch_physical_work_u128 + 1`) & `u128::MAX`:
+        //    MUST still be rejected!
+        let impossible_work = tip.cumulative_work
+            + max_epoch_physical_work_u128(&rules.rules_at(EpochId(1)).ponc_vm)
+            + 1;
+        let impossible_link = sign_link(impossible_work, &mut v1, &mut v2, &mut v3);
+        assert_eq!(
+            check_seal_link(&chain, &rules, 1, &tip, &impossible_link, &BTreeMap::new()).err(),
+            Some(ChainRejected(
+                "a seal's cumulative PoNC work exceeds the physical epoch upper bound"
+            ))
+        );
+        let max_link = sign_link(u128::MAX, &mut v1, &mut v2, &mut v3);
+        assert_eq!(
+            check_seal_link(&chain, &rules, 1, &tip, &max_link, &BTreeMap::new()).err(),
+            Some(ChainRejected(
+                "a seal's cumulative PoNC work exceeds the physical epoch upper bound"
+            ))
+        );
+    }
+
+    #[test]
+    fn s2_3_3_seal_chain_compacts_behind_verified_recursive_checkpoint_and_continues() {
+        let chain = ChainDomain::new("xcr-s2-3-3-test", Hash32::ZERO);
+        let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let epoch0_seed =
+            crate::epoch::derive_epoch_seed(NetworkProfile::LocalDevnet, EpochId(0), &Hash32::ZERO);
+        let mut v1 = Keypair::from_seed(SignatureScheme::Ed25519, [0x61; 32]);
+        let mut v2 = Keypair::from_seed(SignatureScheme::Ed25519, [0x62; 32]);
+        let mut v3 = Keypair::from_seed(SignatureScheme::Ed25519, [0x63; 32]);
+
+        let make_comm = |ep: u64, k1: &Keypair, k2: &Keypair, k3: &Keypair| {
+            QuorumCommittee::new(
+                EpochId(ep),
+                vec![
+                    QuorumMember {
+                        address: k1.address(),
+                        public_key: k1.public_key(),
+                        weight: 100,
+                        wan_rtt_ms: 10,
+                    },
+                    QuorumMember {
+                        address: k2.address(),
+                        public_key: k2.public_key(),
+                        weight: 100,
+                        wan_rtt_ms: 10,
+                    },
+                    QuorumMember {
+                        address: k3.address(),
+                        public_key: k3.public_key(),
+                        weight: 100,
+                        wan_rtt_ms: 10,
+                    },
+                ],
+            )
+        };
+        let sign_certified = |ep: u64,
+                              prev_seal_id: Hash32,
+                              seed: Hash32,
+                              next_seed: Hash32,
+                              time_unix: u64,
+                              state_root: Hash32,
+                              cum_work: u128,
+                              s1: &mut Keypair,
+                              s2: &mut Keypair,
+                              s3: &mut Keypair|
+         -> SealLink {
+            let next_comm = make_comm(ep + 1, s1, s2, s3);
+            let header = SealHeader {
+                version: xcr_wire_protocol::p2p::SEAL_HEADER_VERSION_V2,
+                shard_id: 0,
+                epoch: EpochId(ep),
+                epoch_seed: seed,
+                prev_seal_id,
+                time_unix,
+                chain_domain_hash: seal_chain_domain_hash(&chain),
+                state_root,
+                cumulative_ponc_work: cum_work,
+                payout_root: Hash32([ep as u8; 32]),
+                relay_context_digest: Hash32::ZERO,
+                body_digest: Hash32([(ep as u8).wrapping_add(1); 32]),
+                next_epoch_seed: next_seed,
+                next_committee_root: committee_root(&next_comm),
+                endurance_after: Amount::ZERO,
+                extensions: Vec::new(),
+            };
+            let seal_id = seal_header_id(&chain, &header);
+            let mut precommits = Vec::new();
+            for signer in [s1, s2, s3] {
+                let msg = seal_vote_signing_bytes(
+                    &chain,
+                    EpochId(ep),
+                    0,
+                    SealVoteKind::Precommit,
+                    Some(seal_id),
+                    state_root,
+                    Some(time_unix),
+                    None,
+                );
+                precommits.push(SealPrecommit {
+                    validator: signer.address(),
+                    signature: signer.sign(&msg).to_bytes(),
+                    state_root,
+                    wide_state_commitment: None,
+                    reported_unix: Some(time_unix),
+                });
+            }
+            SealLink {
+                header,
+                proof: SealProof::Certified(SealCertificate {
+                    epoch: EpochId(ep),
+                    round: 0,
+                    seal_id,
+                    precommits,
+                }),
+                next_committee: SealLink::seats_of(&next_comm),
+            }
+        };
+
+        // 1. Bootstrap a full-node SealChain directly at Year-1000 Epoch 525_600_000 via a
+        //    verified Suite-0x04 recursive checkpoint (O(1) memory instead of 365,000 handovers!).
+        let anchor_ep = EpochId(525_600_000);
+        let anchor_root = Hash32([0xaa; 32]);
+        let anchor_next_seed = Hash32([0xbb; 32]);
+        let anchor_link = sign_certified(
+            anchor_ep.0,
+            Hash32([0x99; 32]),
+            Hash32([0x98; 32]),
+            anchor_next_seed,
+            33_000_000_000,
+            anchor_root,
+            1_000_000,
+            &mut v1,
+            &mut v2,
+            &mut v3,
+        );
+        let anchor_comm_root = anchor_link.header.next_committee_root;
+        let anchor_seal_id = anchor_link.seal_id(&chain);
+        let prev_comm_root = Hash32([0x55; 32]);
+
+        let mk_verified =
+            |ep: EpochId, root: Hash32, comm_root: Hash32, seal_id: Hash32, cum_work: u128| {
+                VerifiedRecursiveCheckpoint::new_for_test(
+                    chain,
+                    epoch0_seed,
+                    EpochId(ep.0.saturating_sub(1)),
+                    Hash32([0x54; 32]),
+                    ep,
+                    root,
+                    comm_root,
+                    seal_id,
+                    prev_comm_root,
+                    300,
+                    cum_work,
+                )
+            };
+
+        // Forged / mismatched committee root, zero anchor root, zero state_root, wrong chain
+        // domain hash, `cumulative_work == 0` / `u128::MAX`, or `>= 1/3` committee weight MUST
+        // all be refused (`HI-04`).
+        assert!(
+            SealChain::from_recursive_checkpoint(
+                chain,
+                rules.clone(),
+                1,
+                epoch0_seed,
+                &mk_verified(
+                    anchor_ep,
+                    Hash32::ZERO,
+                    anchor_comm_root,
+                    anchor_seal_id,
+                    1_000_000
+                ),
+                anchor_link.clone(),
+            )
+            .is_err()
+        );
+        assert!(
+            SealChain::from_recursive_checkpoint(
+                chain,
+                rules.clone(),
+                1,
+                epoch0_seed,
+                &mk_verified(
+                    anchor_ep,
+                    anchor_root,
+                    Hash32([0xff; 32]),
+                    anchor_seal_id,
+                    1_000_000
+                ),
+                anchor_link.clone(),
+            )
+            .is_err()
+        );
+        // Zero `anchor_link.header.state_root` MUST be rejected!
+        let mut zero_sr_link = anchor_link.clone();
+        zero_sr_link.header.state_root = Hash32::ZERO;
+        let zero_sr_id = zero_sr_link.seal_id(&chain);
+        assert!(
+            SealChain::from_recursive_checkpoint(
+                chain,
+                rules.clone(),
+                1,
+                epoch0_seed,
+                &mk_verified(
+                    anchor_ep,
+                    anchor_root,
+                    anchor_comm_root,
+                    zero_sr_id,
+                    1_000_000
+                ),
+                zero_sr_link,
+            )
+            .is_err()
+        );
+        // Wrong `chain_domain_hash` MUST be rejected!
+        let mut wrong_domain_link = anchor_link.clone();
+        wrong_domain_link.header.chain_domain_hash = Hash32([0xde; 32]);
+        let wrong_domain_id = wrong_domain_link.seal_id(&chain);
+        assert!(
+            SealChain::from_recursive_checkpoint(
+                chain,
+                rules.clone(),
+                1,
+                epoch0_seed,
+                &mk_verified(
+                    anchor_ep,
+                    anchor_root,
+                    anchor_comm_root,
+                    wrong_domain_id,
+                    1_000_000
+                ),
+                wrong_domain_link,
+            )
+            .is_err()
+        );
+        // `cumulative_work == u128::MAX` or `0` MUST be rejected!
+        assert!(
+            SealChain::from_recursive_checkpoint(
+                chain,
+                rules.clone(),
+                1,
+                epoch0_seed,
+                &mk_verified(
+                    anchor_ep,
+                    anchor_root,
+                    anchor_comm_root,
+                    anchor_seal_id,
+                    u128::MAX
+                ),
+                anchor_link.clone(),
+            )
+            .is_err()
+        );
+        assert!(
+            SealChain::from_recursive_checkpoint(
+                chain,
+                rules.clone(),
+                1,
+                epoch0_seed,
+                &mk_verified(anchor_ep, anchor_root, anchor_comm_root, anchor_seal_id, 0),
+                anchor_link.clone(),
+            )
+            .is_err()
+        );
+        // Committee violating `< 1/3` single-entity weight cap (`w = 100` out of `total = 300`
+        // for `n = 4` -> `100 * 3 >= 300`) MUST be rejected!
+        let v4 = Keypair::from_seed(SignatureScheme::Ed25519, [0x64; 32]);
+        let over_cap_comm = QuorumCommittee::new(
+            EpochId(anchor_ep.0 + 1),
+            vec![
+                QuorumMember {
+                    address: v1.address(),
+                    public_key: v1.public_key(),
+                    weight: 100,
+                    wan_rtt_ms: 10,
+                },
+                QuorumMember {
+                    address: v2.address(),
+                    public_key: v2.public_key(),
+                    weight: 70,
+                    wan_rtt_ms: 10,
+                },
+                QuorumMember {
+                    address: v3.address(),
+                    public_key: v3.public_key(),
+                    weight: 70,
+                    wan_rtt_ms: 10,
+                },
+                QuorumMember {
+                    address: v4.address(),
+                    public_key: v4.public_key(),
+                    weight: 60,
+                    wan_rtt_ms: 10,
+                },
+            ],
+        );
+        let mut over_cap_link = anchor_link.clone();
+        over_cap_link.next_committee = SealLink::seats_of(&over_cap_comm);
+        over_cap_link.header.next_committee_root = committee_root(&over_cap_comm);
+        let over_cap_id = over_cap_link.seal_id(&chain);
+        assert!(
+            SealChain::from_recursive_checkpoint(
+                chain,
+                rules.clone(),
+                1,
+                epoch0_seed,
+                &mk_verified(
+                    anchor_ep,
+                    anchor_root,
+                    over_cap_link.header.next_committee_root,
+                    over_cap_id,
+                    1_000_000,
+                ),
+                over_cap_link,
+            )
+            .is_err()
+        );
+        // Malformed Suite-0x04 checkpoint bytes are unconditionally refused by decoder.
+        assert!(
+            xcr_state::RecursiveLightClientCheckpoint::from_bytes(b"XRC2\x04\x02bad").is_none()
+        );
+
+        let verified_anchor = mk_verified(
+            anchor_ep,
+            anchor_root,
+            anchor_comm_root,
+            anchor_seal_id,
+            1_000_000,
+        );
+        let mut sc = SealChain::from_recursive_checkpoint(
+            chain,
+            rules,
+            1,
+            epoch0_seed,
+            &verified_anchor,
+            anchor_link.clone(),
+        )
+        .expect("valid Suite-0x04 recursive checkpoint bootstrap");
+        assert_eq!(sc.links().len(), 1);
+        assert_eq!(
+            sc.cumulative_work(),
+            1_000_000,
+            "HI-04: bootstrap from verified recursive checkpoint must preserve cumulative_work (never 0)"
+        );
+        assert_eq!(sc.latest_tip().cumulative_work, 1_000_000);
+        let cp = sc.recursive_checkpoint_anchor().expect("anchor recorded");
+        assert_eq!(cp.anchor_epoch, anchor_ep);
+        assert_eq!(cp.anchor_root, anchor_root);
+        assert_eq!(cp.anchor_committee_root, anchor_comm_root);
+        assert_eq!(cp.proof_suite_id, RECURSIVE_CHECKPOINT_PROOF_SUITE_ID);
+
+        // 2. Extend chain past the recursive checkpoint with certified seals for anchor+1, anchor+2.
+        let link1 = sign_certified(
+            anchor_ep.0 + 1,
+            anchor_link.seal_id(&chain),
+            anchor_next_seed,
+            Hash32([0xcc; 32]),
+            33_000_000_060,
+            Hash32([0xab; 32]),
+            1_000_500,
+            &mut v1,
+            &mut v2,
+            &mut v3,
+        );
+        let link2 = sign_certified(
+            anchor_ep.0 + 2,
+            link1.seal_id(&chain),
+            Hash32([0xcc; 32]),
+            Hash32([0xdd; 32]),
+            33_000_000_120,
+            Hash32([0xac; 32]),
+            1_001_000,
+            &mut v1,
+            &mut v2,
+            &mut v3,
+        );
+        let changed = sc
+            .replace_chain_if_better(
+                &[anchor_link, link1.clone(), link2.clone()],
+                &BTreeMap::new(),
+                0,
+            )
+            .expect("chain extends cleanly past recursive checkpoint");
+        assert!(changed);
+        assert_eq!(sc.links().len(), 3);
+        assert_eq!(sc.latest_tip().next_epoch, EpochId(anchor_ep.0 + 3));
+
+        // 3. Compact again behind link2: drops anchor_link + link1 (2 historical links) -> O(1)!
+        let verified_link2 = mk_verified(
+            EpochId(anchor_ep.0 + 2),
+            Hash32([0xac; 32]),
+            link2.header.next_committee_root,
+            link2.seal_id(&chain),
+            1_001_000,
+        );
+        let dropped = sc
+            .compact_behind_recursive_checkpoint(&verified_link2, link2)
+            .expect("compaction behind newer verified checkpoint succeeds");
+        assert_eq!(dropped, 2);
+        assert_eq!(sc.links().len(), 1);
+        assert_eq!(sc.cumulative_work(), 1_001_000);
+        assert_eq!(
+            sc.recursive_checkpoint_anchor().unwrap().anchor_epoch,
+            EpochId(anchor_ep.0 + 2)
+        );
+
+        // 4. Rollback to an older checkpoint epoch MUST fail closed!
+        let verified_link1 = mk_verified(
+            EpochId(anchor_ep.0 + 1),
+            Hash32([0xab; 32]),
+            link1.header.next_committee_root,
+            link1.seal_id(&chain),
+            1_000_500,
+        );
+        assert!(
+            sc.compact_behind_recursive_checkpoint(&verified_link1, link1)
+                .is_err()
+        );
+
+        // 5. `RA2-CRIT-03`: Adversarial hardening regression checks!
+        // (a) Mismatched `cumulative_ponc_work` between `verified` and `anchor_link.header` MUST fail!
+        let mut mismatched_work_link = sc.links()[0].clone();
+        mismatched_work_link.header.cumulative_ponc_work = 1_001_000;
+        let wrong_work_verified = mk_verified(
+            mismatched_work_link.header.epoch,
+            mismatched_work_link.header.state_root,
+            mismatched_work_link.header.next_committee_root,
+            mismatched_work_link.seal_id(&chain),
+            1_001_001, // differs by 1 from anchor_link.header.cumulative_ponc_work
+        );
+        assert!(
+            SealChain::from_recursive_checkpoint(
+                chain,
+                RuleSchedule::for_network(NetworkProfile::LocalDevnet),
+                1,
+                epoch0_seed,
+                &wrong_work_verified,
+                mismatched_work_link.clone(),
+            )
+            .is_err(),
+            "RA2-CRIT-03: from_recursive_checkpoint must reject mismatched cumulative_ponc_work"
+        );
+        assert!(
+            sc.compact_behind_recursive_checkpoint(&wrong_work_verified, mismatched_work_link)
+                .is_err(),
+            "RA2-CRIT-03: compact_behind_recursive_checkpoint must reject mismatched cumulative_ponc_work"
+        );
+
+        // (b) `u128::MAX - 1` (and `max_cumulative_physical_work_at_epoch_u128 + 1`) work poisoning
+        //     MUST be unconditionally rejected even when `anchor_link.header.cumulative_ponc_work`
+        //     also claims the poisoned value!
+        let poisoned_link = sign_certified(
+            anchor_ep.0 + 10,
+            sc.links()[0].seal_id(&chain),
+            Hash32([0xdd; 32]),
+            Hash32([0xee; 32]),
+            33_000_000_600,
+            Hash32([0xad; 32]),
+            u128::MAX - 1,
+            &mut v1,
+            &mut v2,
+            &mut v3,
+        );
+        let tip_epoch = sc.links()[0].header.epoch;
+        let tip_state_root = sc.links()[0].header.state_root;
+        let rpo_tip_comm_root = Hash32([0x01; 32]); // canonical RPO-256 committee root (distinct from SHA-256 `committee_root`)
+        let poisoned_verified = VerifiedRecursiveCheckpoint::new_for_test(
+            chain,
+            epoch0_seed,
+            tip_epoch,
+            tip_state_root,
+            poisoned_link.header.epoch,
+            poisoned_link.header.state_root,
+            poisoned_link.header.next_committee_root,
+            poisoned_link.seal_id(&chain),
+            rpo_tip_comm_root,
+            300,
+            u128::MAX - 1,
+        );
+        assert!(
+            SealChain::from_recursive_checkpoint(
+                chain,
+                RuleSchedule::for_network(NetworkProfile::LocalDevnet),
+                1,
+                epoch0_seed,
+                &poisoned_verified,
+                poisoned_link.clone(),
+            )
+            .is_err(),
+            "RA2-CRIT-03: u128::MAX - 1 work poisoning MUST be rejected in from_recursive_checkpoint"
+        );
+        assert!(
+            sc.compact_behind_recursive_checkpoint(&poisoned_verified, poisoned_link)
+                .is_err(),
+            "RA2-CRIT-03: u128::MAX - 1 work poisoning MUST be rejected in compact_behind_recursive_checkpoint"
+        );
+        // Also verify single-epoch ceiling enforcement at Epoch 0 (`max_epoch_physical_work_u128 + 1`).
+        let ep0_rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let ep0_ceiling = max_cumulative_physical_work_at_epoch_u128(
+            EpochId(0),
+            &ep0_rules.rules_at(EpochId(0)).ponc_vm,
+        );
+        let over_ep0_link = sign_certified(
+            0,
+            Hash32::ZERO,
+            epoch0_seed,
+            Hash32([0xee; 32]),
+            33_000_000_000,
+            Hash32([0xae; 32]),
+            ep0_ceiling + 1,
+            &mut v1,
+            &mut v2,
+            &mut v3,
+        );
+        let over_ep0_verified = VerifiedRecursiveCheckpoint::new_for_test(
+            chain,
+            epoch0_seed,
+            EpochId(0),
+            Hash32::ZERO,
+            EpochId(0),
+            over_ep0_link.header.state_root,
+            over_ep0_link.header.next_committee_root,
+            over_ep0_link.seal_id(&chain),
+            prev_comm_root,
+            300,
+            ep0_ceiling + 1,
+        );
+        assert!(
+            SealChain::from_recursive_checkpoint(
+                chain,
+                ep0_rules,
+                1,
+                epoch0_seed,
+                &over_ep0_verified,
+                over_ep0_link,
+            )
+            .is_err(),
+            "RA2-CRIT-03: cumulative_work above max_cumulative_physical_work_at_epoch_u128 MUST be rejected"
+        );
+
+        // (c) Unanchored `(prev_epoch, prev_state_root)` / chain-wipe attack (`RA2-CRIT-03`,
+        //     `RA3-H2`): non-empty `SealChain` MUST FORBID wiping `self.links` unless
+        //     `(verified.prev_epoch, verified.prev_state_root)` matches `self.links.last()`!
+        let future_link = sign_certified(
+            anchor_ep.0 + 50,
+            Hash32([0x77; 32]),
+            Hash32([0x78; 32]),
+            Hash32([0x79; 32]),
+            33_000_003_000,
+            Hash32([0xaf; 32]),
+            1_050_000,
+            &mut v1,
+            &mut v2,
+            &mut v3,
+        );
+        let wrong_prev_root_verified = VerifiedRecursiveCheckpoint::new_for_test(
+            chain,
+            epoch0_seed,
+            tip_epoch,
+            Hash32([0xde; 32]), // mismatched prev_state_root!
+            future_link.header.epoch,
+            future_link.header.state_root,
+            future_link.header.next_committee_root,
+            future_link.seal_id(&chain),
+            rpo_tip_comm_root,
+            300,
+            1_050_000,
+        );
+        let before_anchor = sc.recursive_checkpoint_anchor().cloned();
+        let before_work = sc.cumulative_work();
+        assert_eq!(
+            sc.compact_behind_recursive_checkpoint(&wrong_prev_root_verified, future_link.clone())
+                .err(),
+            Some(ChainRejected(
+                "recursive checkpoint prev_state_root does not chain from local seal chain tip"
+            )),
+            "RA3-H2: chain-wipe with mismatched prev_state_root MUST be rejected"
+        );
+        assert_eq!(sc.links().len(), 1);
+        assert_eq!(sc.cumulative_work(), before_work);
+        assert_eq!(sc.recursive_checkpoint_anchor().cloned(), before_anchor);
+
+        // Mismatched `prev_epoch` MUST also fail closed!
+        let wrong_prev_epoch_verified = VerifiedRecursiveCheckpoint::new_for_test(
+            chain,
+            epoch0_seed,
+            EpochId(tip_epoch.0 + 1),
+            tip_state_root,
+            future_link.header.epoch,
+            future_link.header.state_root,
+            future_link.header.next_committee_root,
+            future_link.seal_id(&chain),
+            rpo_tip_comm_root,
+            300,
+            1_050_000,
+        );
+        assert_eq!(
+            sc.compact_behind_recursive_checkpoint(&wrong_prev_epoch_verified, future_link.clone())
+                .err(),
+            Some(ChainRejected(
+                "recursive checkpoint prev_epoch does not match local seal chain tip epoch"
+            )),
+            "RA3-H2: chain-wipe with mismatched prev_epoch MUST be rejected"
+        );
+
+        // Zero `prev_committee_root` is ALSO unconditionally rejected!
+        let zero_prev_verified = VerifiedRecursiveCheckpoint::new_for_test(
+            chain,
+            epoch0_seed,
+            tip_epoch,
+            tip_state_root,
+            future_link.header.epoch,
+            future_link.header.state_root,
+            future_link.header.next_committee_root,
+            future_link.seal_id(&chain),
+            Hash32::ZERO,
+            300,
+            1_050_000,
+        );
+        assert!(
+            sc.compact_behind_recursive_checkpoint(&zero_prev_verified, future_link.clone())
+                .is_err()
+        );
+
+        // Chaining directly from `last.header` (`prev_epoch == tip_epoch && prev_state_root == tip_state_root`)
+        // with an RPO-256 `prev_committee_root` distinct from SHA-256 `committee_root(tip_committee)`
+        // succeeds cleanly (`RA3-H2`)!
+        let chained_verified = VerifiedRecursiveCheckpoint::new_for_test(
+            chain,
+            epoch0_seed,
+            tip_epoch,
+            tip_state_root,
+            future_link.header.epoch,
+            future_link.header.state_root,
+            future_link.header.next_committee_root,
+            future_link.seal_id(&chain),
+            rpo_tip_comm_root,
+            300,
+            1_050_000,
+        );
+        assert_ne!(
+            chained_verified.prev_committee_root(),
+            committee_root(sc.latest_tip().committee.as_ref().unwrap())
+        );
+        let wiped = sc
+            .compact_behind_recursive_checkpoint(&chained_verified, future_link)
+            .expect(
+                "RA3-H2: compacting forward when (prev_epoch, prev_state_root) chains from local tip succeeds",
+            );
+        assert_eq!(wiped, 1);
+        assert_eq!(sc.links().len(), 1);
+        assert_eq!(sc.cumulative_work(), 1_050_000);
+        assert_eq!(
+            sc.recursive_checkpoint_anchor().unwrap().anchor_epoch,
+            EpochId(anchor_ep.0 + 50)
+        );
+
+        // (d) `VerifiedRecursiveCheckpoint::verify(...)` requires non-zero trusted
+        //     `expected_prev_committee_root: Hash32` and rejects `u128::MAX - 1` / mismatched
+        //     `prev_committee_root` / invalid STARK fail-closed before touching `SealChain`.
+        let canonical_prev_comm = Hash32([0x01; 32]); // all 4 u64 LE limbs < Goldilocks P
+        let mut l0_bytes = Vec::new();
+        l0_bytes.extend_from_slice(canonical_prev_comm.as_bytes()); // committee_root (32)
+        l0_bytes.extend_from_slice(&1u16.to_le_bytes()); // committee_size (2)
+        l0_bytes.extend_from_slice(&300u128.to_le_bytes()); // total_committee_weight (16)
+        l0_bytes.extend_from_slice(&[0x02; 32]); // vote_msg (32)
+        l0_bytes.extend_from_slice(&1u16.to_le_bytes()); // chunk_voter_count (2)
+        l0_bytes.extend_from_slice(&0u16.to_le_bytes()); // first_member_index (2)
+        l0_bytes.extend_from_slice(&0u16.to_le_bytes()); // last_member_index (2)
+        l0_bytes.extend_from_slice(&201u128.to_le_bytes()); // chunk_weight (16)
+        l0_bytes.extend_from_slice(&[0x01; 32]); // chunk_start_digest (32)
+        l0_bytes.extend_from_slice(&[0x02; 32]); // chunk_end_digest (32)
+        l0_bytes.extend_from_slice(&1u16.to_le_bytes()); // chunk_steps (2)
+        l0_bytes.extend_from_slice(&0u16.to_le_bytes()); // chunk_slot_offset (2)
+        l0_bytes.extend_from_slice(&[0x03; 32]); // statement_digest (32)
+        l0_bytes.push(0x01); // outer_suite = SHA256_V1
+        l0_bytes.extend_from_slice(&1u32.to_le_bytes()); // proof_bytes.len()
+        l0_bytes.push(0xaa); // bogus proof byte
+
+        let mut agg_bytes = Vec::new();
+        agg_bytes.push(1u8); // AGGREGATED_PROOF_VERSION = 1
+        agg_bytes.extend_from_slice(&1u16.to_le_bytes()); // inner_count = 1
+        agg_bytes.extend_from_slice(&1u16.to_le_bytes()); // inner_steps = 1
+        agg_bytes.extend_from_slice(&1u16.to_le_bytes()); // RpoStatement.steps = 1
+        agg_bytes.extend_from_slice(&[0x01; 32]); // RpoStatement.start_digest
+        agg_bytes.extend_from_slice(&[0x02; 32]); // RpoStatement.end_digest
+        agg_bytes.push(0x01); // outer_suite = SHA256_V1
+        agg_bytes.extend_from_slice(&1u32.to_le_bytes()); // outer_proof_bytes.len()
+        agg_bytes.push(0xbb); // bogus outer proof byte
+        agg_bytes.extend_from_slice(&[0x04; 32]); // public_inputs_digest
+
+        let mut trans_bytes = Vec::new();
+        trans_bytes.push(2u8); // EPOCH_COMMITTEE_PROOF_VERSION = 2
+        trans_bytes.extend_from_slice(&anchor_ep.0.to_le_bytes());
+        trans_bytes.extend_from_slice(&(anchor_ep.0 + 1).to_le_bytes());
+        trans_bytes.extend_from_slice(anchor_root.as_bytes());
+        trans_bytes.extend_from_slice(&[0xab; 32]);
+        trans_bytes.extend_from_slice(canonical_prev_comm.as_bytes());
+        trans_bytes.extend_from_slice(&300u128.to_le_bytes());
+        trans_bytes.extend_from_slice(&201u128.to_le_bytes());
+        trans_bytes.extend_from_slice(&201u128.to_le_bytes());
+        trans_bytes.extend_from_slice(&2u16.to_le_bytes());
+        trans_bytes.extend_from_slice(&1u16.to_le_bytes()); // committee_size
+        trans_bytes.extend_from_slice(&1u16.to_le_bytes()); // leaf_fan_in
+        trans_bytes.extend_from_slice(&1u16.to_le_bytes()); // agg_fan_in
+        trans_bytes.extend_from_slice(&[0x05; 32]); // votes_root
+        trans_bytes.extend_from_slice(&1u16.to_le_bytes()); // l0_count = 1
+        trans_bytes.extend_from_slice(&(l0_bytes.len() as u32).to_le_bytes());
+        trans_bytes.extend_from_slice(&l0_bytes);
+        trans_bytes.push(1u8); // num_layers = 1
+        trans_bytes.extend_from_slice(&1u16.to_le_bytes()); // layer[0].len() = 1
+        trans_bytes.extend_from_slice(&(agg_bytes.len() as u32).to_le_bytes());
+        trans_bytes.extend_from_slice(&agg_bytes);
+
+        let mut raw_ckpt = Vec::new();
+        raw_ckpt.extend_from_slice(b"XRC2");
+        raw_ckpt.push(RECURSIVE_CHECKPOINT_PROOF_SUITE_ID);
+        raw_ckpt.push(2u8);
+        raw_ckpt.extend_from_slice(&anchor_ep.0.to_le_bytes());
+        raw_ckpt.extend_from_slice(&(anchor_ep.0 + 1).to_le_bytes());
+        raw_ckpt.extend_from_slice(anchor_root.as_bytes());
+        raw_ckpt.extend_from_slice(&[0xab; 32]);
+        raw_ckpt.extend_from_slice(canonical_prev_comm.as_bytes());
+        raw_ckpt.extend_from_slice(anchor_comm_root.as_bytes());
+        raw_ckpt.extend_from_slice(anchor_seal_id.as_bytes());
+        raw_ckpt.extend_from_slice(&300u128.to_le_bytes());
+        raw_ckpt.extend_from_slice(&201u128.to_le_bytes());
+        raw_ckpt.extend_from_slice(&201u128.to_le_bytes());
+        raw_ckpt.extend_from_slice(&2u16.to_le_bytes());
+        raw_ckpt.extend_from_slice(&(trans_bytes.len() as u32).to_le_bytes());
+        raw_ckpt.extend_from_slice(&trans_bytes);
+
+        let dummy_ckpt = xcr_state::RecursiveLightClientCheckpoint::from_bytes(&raw_ckpt)
+            .expect("synthetic v2 checkpoint wire frame decodes");
+        assert_eq!(
+            VerifiedRecursiveCheckpoint::verify(
+                chain,
+                epoch0_seed,
+                &dummy_ckpt,
+                Hash32::ZERO,
+                1_000_000,
+            )
+            .err(),
+            Some(ChainRejected(
+                "recursive checkpoint requires a non-zero trusted expected_prev_committee_root"
+            ))
+        );
+        assert_eq!(
+            VerifiedRecursiveCheckpoint::verify(
+                chain,
+                epoch0_seed,
+                &dummy_ckpt,
+                Hash32([0x99; 32]),
+                1_000_000,
+            )
+            .err(),
+            Some(ChainRejected(
+                "recursive checkpoint prev_committee_root does not match trusted committee"
+            ))
+        );
+        assert_eq!(
+            VerifiedRecursiveCheckpoint::verify(
+                chain,
+                epoch0_seed,
+                &dummy_ckpt,
+                canonical_prev_comm,
+                u128::MAX - 1,
+            )
+            .err(),
+            Some(ChainRejected(
+                "recursive checkpoint cumulative_work must be in 1..=MAX_RECURSIVE_CHECKPOINT_CUMULATIVE_WORK_U128"
+            ))
+        );
+        assert_eq!(
+            VerifiedRecursiveCheckpoint::verify(
+                chain,
+                epoch0_seed,
+                &dummy_ckpt,
+                canonical_prev_comm,
+                1_000_000,
+            )
+            .err(),
+            Some(ChainRejected(
+                "recursive checkpoint failed Suite-0x04 STARK transition verification"
+            ))
+        );
+    }
+
+    #[test]
+    fn hi02_prolonged_silence_recovery_accepts_cohort_retained_incumbents_under_mainnet_rules() {
+        let rules = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let chain = NetworkProfile::Mainnet.chain_domain();
+        let epoch = EpochId(xcr_consensus::LAUNCH_EQUAL_SEAT_EPOCHS + 5);
+        assert!(
+            rules
+                .rules_at(EpochId(epoch.0 + 1))
+                .cohort_committee_rotation
+        );
+
+        // 4 incumbent validators on `tip.committee`; during prolonged silence only 2 new active
+        // miners produce decayed recovery shares, so cohort rotation retains non-mining incumbents
+        // from `tip.committee` whose addresses are NOT in `verified.directory`.
+        let mut inc_kps: Vec<Keypair> = (0u8..4)
+            .map(|i| Keypair::from_seed(SignatureScheme::Ed25519, [0x80 + i; 32]))
+            .collect();
+        let active_kps: Vec<Keypair> = (0u8..2)
+            .map(|i| Keypair::from_seed(SignatureScheme::Ed25519, [0x90 + i; 32]))
+            .collect();
+        let incumbent_comm = QuorumCommittee::new(
+            epoch,
+            inc_kps
+                .iter()
+                .map(|kp| QuorumMember {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    weight: 100,
+                    wan_rtt_ms: 10,
+                })
+                .collect(),
+        );
+        let tip_time = 1_850_000_000u64;
+        let recovery_time = tip_time + 6 * 3_600; // 6-hour silence -> full emergency decay
+        let epoch_seed = Hash32([0x2a; 32]);
+        let tip_seal_id = Hash32([0x2b; 32]);
+        let tip = ChainTip {
+            next_epoch: epoch,
+            seal_id: tip_seal_id,
+            next_epoch_seed: epoch_seed,
+            committee: Some(incumbent_comm.clone()),
+            time_unix: tip_time,
+            endurance: Amount::ZERO,
+            cumulative_work: 500_000,
+            claimed_header_work: 500_000,
+        };
+
+        let r_sealing = rules.rules_at(epoch);
+        let prev_high_q8 = 28 * DIFFICULTY_Q8_ONE_BIT;
+        let silent = prolonged_silence_elapsed_intervals(tip_time, recovery_time, 60);
+        let base_q8 = crate::epoch::derive_decayed_difficulty_bounded_q8(
+            r_sealing,
+            Some(prev_high_q8),
+            &[],
+            0,
+        );
+        let decayed_q8 = crate::epoch::derive_decayed_difficulty_bounded_q8(
+            r_sealing,
+            Some(prev_high_q8),
+            &[],
+            silent,
+        );
+        let recovery_shares: Vec<_> = active_kps
+            .iter()
+            .map(|kp| {
+                let sh = ComputeShare::mine_cpu_share_with_baseline(
+                    epoch,
+                    &epoch_seed,
+                    kp.address(),
+                    None,
+                    vec![],
+                    0,
+                    0,
+                    decayed_q8,
+                    base_q8,
+                    &r_sealing.ponc_vm,
+                );
+                (sh, kp.public_key(), kp.public_key())
+            })
+            .collect();
+        let verified = verify_seal_shares_with_bounded_decay(
+            &rules,
+            epoch,
+            &epoch_seed,
+            Some(prev_high_q8),
+            &[],
+            &recovery_shares,
+            silent,
+        )
+        .expect("decayed recovery shares verify");
+
+        let supply_before = SupplyBeforeSeal::default();
+        let outcome = seal_outcome_with_relay_context(
+            &rules,
+            epoch,
+            &epoch_seed,
+            Amount::ZERO,
+            supply_before,
+            &verified,
+            SecurityEndurancePool {
+                balance: tip.endurance,
+            },
+            tip.committee.as_ref(),
+            None,
+            None,
+        );
+        // Confirm at least one incumbent NOT in `verified.directory` was cohort-retained!
+        assert!(
+            outcome.next_committee.members().iter().any(|m| {
+                !verified.directory.iter().any(|(a, _, _)| *a == m.address)
+                    && incumbent_comm.get_member(&m.address).is_some()
+            }),
+            "Mainnet cohort rotation must retain at least one non-mining incumbent"
+        );
+
+        let reserves = SealReserves::default();
+        let state_root = Hash32([0x77; 32]);
+        let header = crate::seal::seal_header_v2(
+            &chain,
+            0,
+            epoch,
+            &epoch_seed,
+            &tip_seal_id,
+            recovery_time,
+            state_root,
+            tip.cumulative_work,
+            &[],
+            &reserves,
+            Amount::ZERO,
+            &recovery_shares,
+            &outcome,
+        );
+        let seal_id = seal_header_id(&chain, &header);
+        let mut precommits = Vec::new();
+        for kp in &mut inc_kps[..3] {
+            let msg = seal_vote_signing_bytes(
+                &chain,
+                epoch,
+                0,
+                SealVoteKind::Precommit,
+                Some(seal_id),
+                state_root,
+                Some(recovery_time),
+                None,
+            );
+            precommits.push(SealPrecommit {
+                validator: kp.address(),
+                signature: kp.sign(&msg).to_bytes(),
+                state_root,
+                wide_state_commitment: None,
+                reported_unix: Some(recovery_time),
+            });
+        }
+        let link = SealLink {
+            header,
+            proof: SealProof::Certified(SealCertificate {
+                epoch,
+                round: 0,
+                seal_id,
+                precommits,
+            }),
+            next_committee: SealLink::seats_of(&outcome.next_committee),
+        };
+
+        let next_tip = check_seal_link_after_prolonged_silence_with_context(
+            &chain,
+            &rules,
+            1,
+            &tip,
+            &link,
+            &BTreeMap::new(),
+            recovery_time,
+            60,
+            Some(prev_high_q8),
+            supply_before,
+            &[],
+            &recovery_shares,
+            None,
+            &[],
+            &reserves,
+            Amount::ZERO,
+            None,
+        )
+        .expect("HI-02: prolonged-silence recovery must accept cohort-retained incumbents under Mainnet rules");
+        assert_eq!(next_tip.next_epoch, EpochId(epoch.0 + 1));
+
+        // Adversarial check: replacing a retained incumbent with an unbacked phantom key MUST fail!
+        let phantom = Keypair::from_seed(SignatureScheme::Ed25519, [0xff; 32]);
+        let mut bad_link = link;
+        if let Some(slot) = bad_link
+            .next_committee
+            .iter_mut()
+            .find(|(a, _, _)| !verified.directory.iter().any(|(d, _, _)| d == a))
+        {
+            slot.0 = phantom.address();
+            slot.1 = phantom.public_key();
+        }
+        bad_link.next_committee.sort_by_key(|(a, _, _)| *a);
+        assert!(
+            check_seal_link_after_prolonged_silence_with_context(
+                &chain,
+                &rules,
+                1,
+                &tip,
+                &bad_link,
+                &BTreeMap::new(),
+                recovery_time,
+                60,
+                Some(prev_high_q8),
+                supply_before,
+                &[],
+                &recovery_shares,
+                None,
+                &[],
+                &reserves,
+                Amount::ZERO,
+                None,
+            )
+            .is_err(),
+            "phantom key in neither verified.directory nor tip.committee must still be rejected"
+        );
+    }
+
+    #[test]
+    fn ra3_h2_real_stark_recursive_checkpoint_exercises_branch_a_and_branch_b_without_domain_mismatch()
+     {
+        use xcr_stark::{
+            CommitteeMember, EpochCommitteeVote, RpoXmssKeypair, compute_committee_root,
+        };
+        use xcr_state::{
+            RECURSIVE_LC_INNER_PARAMS, RECURSIVE_LC_OUTER_PARAMS, RecursiveLightClientCheckpoint,
+        };
+
+        let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let epoch0_seed = Hash32([0x41; 32]);
+
+        let mut v1 = Keypair::from_seed(SignatureScheme::Ed25519, [0x71; 32]);
+        let mut v2 = Keypair::from_seed(SignatureScheme::Ed25519, [0x72; 32]);
+        let mut v3 = Keypair::from_seed(SignatureScheme::Ed25519, [0x73; 32]);
+
+        // Real 2-validator RPO-XMSS committee (weights `[201, 99]`, total 300, BFT quorum 201)
+        // where validator 0 supplies the >= 2/3 supermajority vote for fast real Suite-0x04 STARKs.
+        let mut rpo_voter0 = RpoXmssKeypair::from_seed([0x81; 32]);
+        let rpo_voter1 = RpoXmssKeypair::from_seed([0x82; 32]);
+        let rpo_committee = vec![
+            CommitteeMember {
+                public_key: rpo_voter0.public_key(),
+                weight: 201,
+            },
+            CommitteeMember {
+                public_key: rpo_voter1.public_key(),
+                weight: 99,
+            },
+        ];
+        let rpo_comm_root = Hash32(compute_committee_root(&rpo_committee));
+        let total_rpo_weight = 300u128;
+        let rpo_quorum_threshold = 201u128;
+
+        #[allow(clippy::too_many_arguments)]
+        let sign_certified = |ep: u64,
+                              prev_seal_id: Hash32,
+                              epoch_seed: Hash32,
+                              next_seed: Hash32,
+                              time_unix: u64,
+                              state_root: Hash32,
+                              cumulative_ponc_work: u128,
+                              s1: &mut Keypair,
+                              s2: &mut Keypair,
+                              s3: &mut Keypair|
+         -> SealLink {
+            let next_comm = QuorumCommittee::new(
+                EpochId(ep + 1),
+                vec![
+                    QuorumMember {
+                        address: s1.address(),
+                        public_key: s1.public_key(),
+                        weight: 100,
+                        wan_rtt_ms: 10,
+                    },
+                    QuorumMember {
+                        address: s2.address(),
+                        public_key: s2.public_key(),
+                        weight: 100,
+                        wan_rtt_ms: 10,
+                    },
+                    QuorumMember {
+                        address: s3.address(),
+                        public_key: s3.public_key(),
+                        weight: 100,
+                        wan_rtt_ms: 10,
+                    },
+                ],
+            );
+            let header = SealHeader {
+                version: xcr_wire_protocol::p2p::SEAL_HEADER_VERSION_V2,
+                shard_id: 0,
+                epoch: EpochId(ep),
+                epoch_seed,
+                prev_seal_id,
+                time_unix,
+                chain_domain_hash: seal_chain_domain_hash(&chain),
+                state_root,
+                cumulative_ponc_work,
+                payout_root: Hash32([ep as u8; 32]),
+                relay_context_digest: Hash32::ZERO,
+                body_digest: Hash32([(ep as u8).wrapping_add(1); 32]),
+                next_epoch_seed: next_seed,
+                next_committee_root: committee_root(&next_comm),
+                endurance_after: Amount::ZERO,
+                extensions: Vec::new(),
+            };
+            let seal_id = seal_header_id(&chain, &header);
+            let mut precommits = Vec::new();
+            for signer in [s1, s2, s3] {
+                let msg = seal_vote_signing_bytes(
+                    &chain,
+                    EpochId(ep),
+                    0,
+                    SealVoteKind::Precommit,
+                    Some(seal_id),
+                    state_root,
+                    Some(time_unix),
+                    None,
+                );
+                precommits.push(SealPrecommit {
+                    validator: signer.address(),
+                    signature: signer.sign(&msg).to_bytes(),
+                    state_root,
+                    wide_state_commitment: None,
+                    reported_unix: Some(time_unix),
+                });
+            }
+            SealLink {
+                header,
+                proof: SealProof::Certified(SealCertificate {
+                    epoch: EpochId(ep),
+                    round: 0,
+                    seal_id,
+                    precommits,
+                }),
+                next_committee: SealLink::seats_of(&next_comm),
+            }
+        };
+
+        let mut prove_real_verified = |prev_epoch: EpochId,
+                                       prev_state_root: Hash32,
+                                       target: &SealLink,
+                                       xmss_slot: u8,
+                                       prover_seed: [u8; 32]|
+         -> VerifiedRecursiveCheckpoint {
+            let target_seal_id = target.seal_id(&chain);
+            let vote_msg = RecursiveLightClientCheckpoint::vote_message(
+                prev_epoch,
+                target.header.epoch,
+                prev_state_root,
+                target.header.state_root,
+                rpo_comm_root,
+                target.header.next_committee_root,
+                target_seal_id,
+                total_rpo_weight,
+                rpo_quorum_threshold,
+                rpo_quorum_threshold,
+                1,
+            );
+            let votes = vec![EpochCommitteeVote {
+                member_index: 0,
+                signature: rpo_voter0.sign_for_slot(0, xmss_slot, &vote_msg).unwrap(),
+            }];
+            let ckpt = RecursiveLightClientCheckpoint::prove_with_params(
+                prev_epoch,
+                target.header.epoch,
+                prev_state_root,
+                target.header.state_root,
+                target.header.next_committee_root,
+                target_seal_id,
+                rpo_quorum_threshold,
+                &rpo_committee,
+                &votes,
+                &RECURSIVE_LC_INNER_PARAMS,
+                &RECURSIVE_LC_OUTER_PARAMS,
+                prover_seed,
+            )
+            .expect("real Suite-0x04 RecursiveLightClientCheckpoint::prove_with_params succeeds");
+            VerifiedRecursiveCheckpoint::verify(
+                chain,
+                epoch0_seed,
+                &ckpt,
+                rpo_comm_root,
+                target.header.cumulative_ponc_work,
+            )
+            .expect("real VerifiedRecursiveCheckpoint::verify succeeds under production params")
+        };
+
+        // Build local chain `[link0 (ep 100), link1 (ep 101), link2 (ep 102)]` bootstrapped from a
+        // REAL Suite-0x04 STARK checkpoint (ZERO `new_for_test`!).
+        let ep0 = 100u64;
+        let link0 = sign_certified(
+            ep0,
+            Hash32([0x90; 32]),
+            Hash32([0x91; 32]),
+            Hash32([0x92; 32]),
+            1_900_000_000,
+            Hash32([0xa0; 32]),
+            50_000,
+            &mut v1,
+            &mut v2,
+            &mut v3,
+        );
+        let verified_boot =
+            prove_real_verified(EpochId(ep0 - 1), Hash32([0x9f; 32]), &link0, 0, [0xc0; 32]);
+        let mut sc = SealChain::from_recursive_checkpoint(
+            chain,
+            rules,
+            1,
+            epoch0_seed,
+            &verified_boot,
+            link0.clone(),
+        )
+        .expect("bootstrap from real Suite-0x04 STARK checkpoint succeeds");
+
+        let link1 = sign_certified(
+            ep0 + 1,
+            link0.seal_id(&chain),
+            Hash32([0x92; 32]),
+            Hash32([0x93; 32]),
+            1_900_000_060,
+            Hash32([0xa1; 32]),
+            50_500,
+            &mut v1,
+            &mut v2,
+            &mut v3,
+        );
+        let link2 = sign_certified(
+            ep0 + 2,
+            link1.seal_id(&chain),
+            Hash32([0x93; 32]),
+            Hash32([0x94; 32]),
+            1_900_000_120,
+            Hash32([0xa2; 32]),
+            51_000,
+            &mut v1,
+            &mut v2,
+            &mut v3,
+        );
+        assert!(
+            sc.replace_chain_if_better(&[link0, link1, link2.clone()], &BTreeMap::new(), 0)
+                .expect("extend local chain to [100, 101, 102]")
+        );
+        assert_eq!(sc.links().len(), 3);
+
+        // Confirm the SHA-256 tip committee root and RPO-256 `prev_committee_root` live in
+        // completely distinct hash domains (this mismatch broke Branch (b) before RA3-H2!).
+        let sha_tip_comm_root = committee_root(sc.latest_tip().committee.as_ref().unwrap());
+        assert_ne!(
+            rpo_comm_root, sha_tip_comm_root,
+            "RPO-256 prev_committee_root and SHA-256 seal::committee_root are distinct domains"
+        );
+
+        // 1. Branch (a): Real STARK checkpoint compacting verified local history behind `link2`!
+        let verified_branch_a =
+            prove_real_verified(EpochId(ep0), Hash32([0xa0; 32]), &link2, 1, [0xc1; 32]);
+        let dropped_a = sc
+            .compact_behind_recursive_checkpoint(&verified_branch_a, link2.clone())
+            .expect(
+                "RA3-H2 Branch (a): real STARK compaction behind existing local link2 succeeds",
+            );
+        assert_eq!(dropped_a, 2);
+        assert_eq!(sc.links().len(), 1);
+        assert_eq!(sc.links()[0].header.epoch, EpochId(ep0 + 2));
+        assert_eq!(sc.cumulative_work(), 51_000);
+
+        // 2. Branch (b): Forward compaction past `link2` (`ep 102 -> ep 112`) with REAL STARK!
+        let future_link = sign_certified(
+            ep0 + 12,
+            Hash32([0x95; 32]),
+            Hash32([0x96; 32]),
+            Hash32([0x97; 32]),
+            1_900_000_720,
+            Hash32([0xb2; 32]),
+            56_000,
+            &mut v1,
+            &mut v2,
+            &mut v3,
+        );
+
+        // 2a. Mismatched `prev_state_root` (even with a REAL valid STARK proof!) MUST fail closed!
+        let verified_bad_prev_root = prove_real_verified(
+            link2.header.epoch,
+            Hash32([0xfe; 32]), // wrong prev_state_root != link2.header.state_root
+            &future_link,
+            2,
+            [0xc2; 32],
+        );
+        assert_eq!(
+            sc.compact_behind_recursive_checkpoint(&verified_bad_prev_root, future_link.clone())
+                .err(),
+            Some(ChainRejected(
+                "recursive checkpoint prev_state_root does not chain from local seal chain tip"
+            )),
+            "RA3-H2 Branch (b): real STARK with mismatched prev_state_root MUST fail closed"
+        );
+        assert_eq!(sc.links().len(), 1);
+        assert_eq!(sc.links()[0].header.epoch, EpochId(ep0 + 2));
+        assert_eq!(sc.cumulative_work(), 51_000);
+
+        // 2b. Matching `(prev_epoch, prev_state_root)` with REAL RPO-256 `prev_committee_root`!
+        let verified_branch_b = prove_real_verified(
+            link2.header.epoch,
+            link2.header.state_root,
+            &future_link,
+            3,
+            [0xc3; 32],
+        );
+        assert_eq!(verified_branch_b.prev_epoch(), link2.header.epoch);
+        assert_eq!(verified_branch_b.prev_state_root(), link2.header.state_root);
+        assert_eq!(verified_branch_b.prev_committee_root(), rpo_comm_root);
+
+        // Explicit wrong `expected_tip_rpo_committee_root` fails closed without mutating `sc`.
+        assert_eq!(
+            sc.compact_behind_recursive_checkpoint_with_expected_rpo_committee(
+                &verified_branch_b,
+                future_link.clone(),
+                Some(sha_tip_comm_root),
+            )
+            .err(),
+            Some(ChainRejected(
+                "recursive checkpoint prev_committee_root does not match trusted RPO tip committee"
+            ))
+        );
+        assert_eq!(sc.links()[0].header.epoch, EpochId(ep0 + 2));
+
+        // Explicit matching `Some(rpo_comm_root)` succeeds cleanly on a clone.
+        let mut sc_explicit_rpo = sc.clone();
+        assert_eq!(
+            sc_explicit_rpo
+                .compact_behind_recursive_checkpoint_with_expected_rpo_committee(
+                    &verified_branch_b,
+                    future_link.clone(),
+                    Some(rpo_comm_root),
+                )
+                .expect("RA3-H2 Branch (b) with explicit matching RPO tip committee root succeeds"),
+            1
+        );
+        assert_eq!(sc_explicit_rpo.links()[0].header.epoch, EpochId(ep0 + 12));
+
+        // Standard `compact_behind_recursive_checkpoint` succeeds cleanly via `(prev_epoch, prev_state_root)`!
+        let dropped_b = sc
+            .compact_behind_recursive_checkpoint(&verified_branch_b, future_link)
+            .expect(
+                "RA3-H2 Branch (b): real STARK forward jump with matching (prev_epoch, prev_state_root) succeeds",
+            );
+        assert_eq!(dropped_b, 1);
+        assert_eq!(sc.links().len(), 1);
+        assert_eq!(sc.links()[0].header.epoch, EpochId(ep0 + 12));
+        assert_eq!(sc.cumulative_work(), 56_000);
+        assert_eq!(
+            sc.recursive_checkpoint_anchor().unwrap().anchor_epoch,
+            EpochId(ep0 + 12)
+        );
     }
 }

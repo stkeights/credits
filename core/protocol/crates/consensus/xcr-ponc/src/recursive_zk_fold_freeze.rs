@@ -175,11 +175,12 @@ mod tests {
 
         let seed = Hash32::from_bytes(PIN_SEED);
         let prev_root = Hash32::from_bytes(PIN_ROOT);
+        let worker = Address::from_bytes(PIN_AUTHOR);
         let txs = [
             Hash32::from_bytes([0x41; 32]),
             Hash32::from_bytes([0x42; 32]),
         ];
-        let proof = ZkFoldBatchProof::prove(PIN_EPOCH, seed, prev_root, &txs)
+        let proof = ZkFoldBatchProof::prove(PIN_EPOCH, worker, seed, prev_root, &txs, 0, None)
             .expect("Suite-0x02 STARK ZkFoldBatchProof must prove");
         assert!(proof.verify());
         let env = ProofEnvelope::decode(&proof.proof_bytes).expect("valid STARK envelope");

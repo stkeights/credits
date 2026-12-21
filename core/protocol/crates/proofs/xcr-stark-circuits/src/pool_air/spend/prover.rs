@@ -416,6 +416,7 @@ pub fn prove_spend_in_era(
     seed: [u8; 32],
 ) -> Result<(SpendStatement, StarkProof), StarkError> {
     let (air, trace) = spend_trace_in_era(era, root, inputs, outputs, binding)?;
+    let trace = crate::pool::ZeroizeMatrix(trace);
     let proof = xcr_stark::prove(&air, &trace, &StarkParams::DEFAULT, seed)?;
     Ok((air.statement, proof))
 }
@@ -431,6 +432,7 @@ pub fn prove_spend_asset_in_era(
     seed: [u8; 32],
 ) -> Result<(SpendStatement, StarkProof), StarkError> {
     let (air, trace) = spend_trace_in_era_for_asset(era, asset_id, root, inputs, outputs, binding)?;
+    let trace = crate::pool::ZeroizeMatrix(trace);
     let proof = xcr_stark::prove(&air, &trace, &StarkParams::DEFAULT, seed)?;
     Ok((air.statement, proof))
 }
@@ -491,6 +493,7 @@ pub fn prove_spend_pq128_asset_in_era(
     seed: [u8; 32],
 ) -> Result<(SpendStatement, StarkProof384), StarkError> {
     let (air, trace) = spend_trace_in_era_for_asset(era, asset_id, root, inputs, outputs, binding)?;
+    let trace = crate::pool::ZeroizeMatrix(trace);
     let proof = xcr_stark::prove_384(&air, &trace, &StarkParams::PQ_128, seed)?;
     Ok((air.statement, proof))
 }
@@ -542,6 +545,7 @@ pub fn prove_spend_global(
     seed: [u8; 32],
 ) -> Result<(SpendStatement, StarkProof), StarkError> {
     let (air, trace) = spend_trace_global(root, asset_id, inputs, outputs, binding)?;
+    let trace = crate::pool::ZeroizeMatrix(trace);
     let proof = xcr_stark::prove(&air, &trace, &StarkParams::DEFAULT, seed)?;
     Ok((air.statement, proof))
 }
@@ -557,6 +561,7 @@ pub fn prove_spend_pq128_global(
     seed: [u8; 32],
 ) -> Result<(SpendStatement, StarkProof384), StarkError> {
     let (air, trace) = spend_trace_global(root, asset_id, inputs, outputs, binding)?;
+    let trace = crate::pool::ZeroizeMatrix(trace);
     let proof = xcr_stark::prove_384(&air, &trace, &StarkParams::PQ_128, seed)?;
     Ok((air.statement, proof))
 }

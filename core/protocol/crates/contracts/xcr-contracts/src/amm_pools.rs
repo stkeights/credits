@@ -304,6 +304,36 @@ impl U256 {
     pub const fn mul_div_ceil(a: u128, b: u128, denom: u128) -> Option<u128> {
         Self::mul_u128(a, b).div_ceil_u128(denom)
     }
+
+    /// Exact integer square root `floor(sqrt(self))` over the full 256-bit unsigned domain.
+    ///
+    /// Because `self <= 2^256 - 1`, `floor(sqrt(self)) <= 2^128 - 1 = u128::MAX` always fits
+    /// losslessly in `u128` without overflow, enabling exact `floor(sqrt(reserve_xcr * reserve_asset))`
+    /// initial LP share minting across full `u128` reserves.
+    pub const fn isqrt_u128(self) -> u128 {
+        if self.hi == 0 && self.lo == 0 {
+            return 0;
+        }
+        let bit_len = if self.hi != 0 {
+            128 + (128 - self.hi.leading_zeros())
+        } else {
+            128 - self.lo.leading_zeros()
+        };
+        let mut root = 0u128;
+        let mut bit = (bit_len - 1) / 2;
+        loop {
+            let candidate = root | (1u128 << bit);
+            let sq = Self::mul_u128(candidate, candidate);
+            if sq.hi < self.hi || (sq.hi == self.hi && sq.lo <= self.lo) {
+                root = candidate;
+            }
+            if bit == 0 {
+                break;
+            }
+            bit -= 1;
+        }
+        root
+    }
 }
 
 /// Exact `u128 * u128 -> (hi, lo)` widening multiplication (zero unsafe, zero floating point).
@@ -865,6 +895,45 @@ pub fn pool_liquidity_digest(
     )
 }
 
+/// Canonical curve-authenticated liquidity signing digest for
+/// `NodeRpcRequest::PoolLiquidityWithCurve` (tag 103, `RA2-CRIT-04`), unconditionally committing to
+/// `curve_kind`, `stableswap_amp`, and the full 16-byte `u128` `asset_units_or_lp_shares` under
+/// dedicated domain `"XCR.POOL.LIQUIDITY_CURVE.V1"`.
+///
+/// Domain-separated from [`pool_liquidity_digest`] (tag 41) so standard liquidity signatures can
+/// never replay as `PoolLiquidityWithCurve` and `curve_kind`/`stableswap_amp` cannot be altered
+/// in transit.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn pool_liquidity_with_curve_digest_u128(
+    chain: &ChainDomain,
+    is_remove: bool,
+    provider: &Address,
+    asset_id: &Hash32,
+    xcr_amount: Amount,
+    asset_units_or_lp_shares: u128,
+    curve_kind: u8,
+    stableswap_amp: u64,
+    fee: Amount,
+    salt: &[u8; 16],
+) -> Hash32 {
+    chain_domain_hash(
+        "XCR.POOL.LIQUIDITY_CURVE.V1",
+        chain,
+        &[
+            &[u8::from(is_remove)],
+            provider.as_bytes(),
+            asset_id.as_bytes(),
+            &xcr_amount.bits().to_le_bytes(),
+            &asset_units_or_lp_shares.to_le_bytes(),
+            &[curve_kind],
+            &stableswap_amp.to_le_bytes(),
+            &fee.bits().to_le_bytes(),
+            salt,
+        ],
+    )
+}
+
 /// V3 liquidity digest binding `min_token_out` (slippage protection on LP removal) and
 /// `deadline_unix` (expiry protection).
 #[allow(clippy::too_many_arguments)]
@@ -1239,5 +1308,242 @@ mod tests {
         let just_over_max = U256::from_hi_lo(1, u128::MAX);
         assert_eq!(just_over_max.div_floor_u128(2), Some(u128::MAX));
         assert_eq!(just_over_max.div_ceil_u128(2), None);
+    }
+
+    #[test]
+    fn u256_isqrt_u128_is_exact_across_full_256_bit_domain() {
+        assert_eq!(U256::ZERO.isqrt_u128(), 0);
+        assert_eq!(U256::ONE.isqrt_u128(), 1);
+        assert_eq!(U256::from_u128(3).isqrt_u128(), 1);
+        assert_eq!(U256::from_u128(4).isqrt_u128(), 2);
+        assert_eq!(
+            U256::from_u128(u128::MAX).isqrt_u128(),
+            u128::from(u64::MAX)
+        );
+        assert_eq!(U256::from_hi_lo(1, 0).isqrt_u128(), 1u128 << 64);
+        assert_eq!(
+            U256::from_hi_lo(u128::MAX, u128::MAX).isqrt_u128(),
+            u128::MAX
+        );
+        assert_eq!(U256::mul_u128(u128::MAX, u128::MAX).isqrt_u128(), u128::MAX);
+
+        // Year-500/1000 deep AMM pool: `reserve_xcr * reserve_asset > 2^128` -> `root > u64::MAX`!
+        let r_xcr: u128 = 100_000_000 * 1_000_000_000_000; // 10^20
+        let r_tok: u128 = 9_000_000_000_000_000_000_000_000; // 9 * 10^24
+        let prod = U256::mul_u128(r_xcr, r_tok);
+        assert!(prod.hi > 0, "product must exceed u128::MAX");
+        let root = prod.isqrt_u128();
+        assert!(
+            root > u128::from(u64::MAX),
+            "LP shares must exceed u64::MAX"
+        );
+        assert!(U256::mul_u128(root, root) <= prod);
+        assert!(U256::mul_u128(root + 1, root + 1) > prod);
+
+        // Adversarial boundary samples around powers of 2 and max u128.
+        for candidate in [
+            2u128,
+            3,
+            1_000_000_007,
+            u128::from(u64::MAX),
+            1u128 << 64,
+            1u128 << 100,
+            (1u128 << 127) - 1,
+            1u128 << 127,
+            u128::MAX - 1,
+        ] {
+            let sq = U256::mul_u128(candidate, candidate);
+            assert_eq!(sq.isqrt_u128(), candidate);
+            let sq_minus_1 = sq.wrapping_sub(U256::ONE);
+            assert_eq!(sq_minus_1.isqrt_u128(), candidate - 1);
+            let sq_plus_1 = sq.wrapping_add(U256::ONE);
+            assert_eq!(sq_plus_1.isqrt_u128(), candidate);
+        }
+    }
+
+    #[test]
+    fn ra2_crit04_pool_liquidity_with_curve_digest_u128_authenticates_curve_and_is_domain_separated()
+     {
+        let chain = crate::TEST_CHAIN;
+        let other_chain = xcr_primitives::ChainDomain::new("xcr-other-net", Hash32([0x55; 32]));
+        let provider = Address([0x11; 32]);
+        let other_provider = Address([0x12; 32]);
+        let asset_id = Hash32([0x22; 32]);
+        let other_asset = Hash32([0x23; 32]);
+        let xcr_amount = Amount::from_bits(1_000_000);
+        let fee = Amount::from_bits(5_000);
+        let salt = [0x33; 16];
+        let other_salt = [0x34; 16];
+
+        let base = crate::pool_liquidity_with_curve_digest_u128(
+            &chain, false, &provider, &asset_id, xcr_amount, 50_000, 0, 0, fee, &salt,
+        );
+        // Crate-root re-export matches `amm_pools::pool_liquidity_with_curve_digest_u128`.
+        assert_eq!(
+            base,
+            pool_liquidity_with_curve_digest_u128(
+                &chain, false, &provider, &asset_id, xcr_amount, 50_000, 0, 0, fee, &salt,
+            )
+        );
+
+        // Must NEVER collide with `pool_liquidity_digest` (tag 41) or `pool_liquidity_digest_v2`
+        // even when `curve_kind == 0`, `stableswap_amp == 0`, and shares fit in `u64`!
+        let v2_tag41 = pool_liquidity_digest(
+            &chain, false, &provider, &asset_id, xcr_amount, 50_000, fee, &salt,
+        );
+        let v3_deadline = pool_liquidity_digest_v2(
+            &chain, false, &provider, &asset_id, xcr_amount, 50_000, 0, 0, fee, &salt,
+        );
+        assert_ne!(base, v2_tag41);
+        assert_ne!(base, v3_deadline);
+
+        // Changing `curve_kind`, `stableswap_amp`, or `asset_units_or_lp_shares` (both `<= u64::MAX`
+        // and `> u64::MAX`) MUST change the digest!
+        let diff_curve = pool_liquidity_with_curve_digest_u128(
+            &chain, false, &provider, &asset_id, xcr_amount, 50_000, 1, 0, fee, &salt,
+        );
+        let diff_amp = pool_liquidity_with_curve_digest_u128(
+            &chain, false, &provider, &asset_id, xcr_amount, 50_000, 1, 100, fee, &salt,
+        );
+        let diff_amp_2 = pool_liquidity_with_curve_digest_u128(
+            &chain, false, &provider, &asset_id, xcr_amount, 50_000, 1, 200, fee, &salt,
+        );
+        let diff_amp_on_cp = pool_liquidity_with_curve_digest_u128(
+            &chain, false, &provider, &asset_id, xcr_amount, 50_000, 0, 100, fee, &salt,
+        );
+        let diff_shares = pool_liquidity_with_curve_digest_u128(
+            &chain, false, &provider, &asset_id, xcr_amount, 50_001, 0, 0, fee, &salt,
+        );
+        let wide_shares = u128::from(u64::MAX) + 123_456_789;
+        let wide_1 = pool_liquidity_with_curve_digest_u128(
+            &chain,
+            true,
+            &provider,
+            &asset_id,
+            Amount::ZERO,
+            wide_shares,
+            1,
+            100,
+            fee,
+            &salt,
+        );
+        let wide_2 = pool_liquidity_with_curve_digest_u128(
+            &chain,
+            true,
+            &provider,
+            &asset_id,
+            Amount::ZERO,
+            wide_shares + 1,
+            1,
+            100,
+            fee,
+            &salt,
+        );
+        assert_ne!(base, diff_curve);
+        assert_ne!(diff_curve, diff_amp);
+        assert_ne!(diff_amp, diff_amp_2);
+        assert_ne!(base, diff_amp_on_cp);
+        assert_ne!(base, diff_shares);
+        assert_ne!(wide_1, wide_2);
+        assert_ne!(base, wide_1);
+
+        // Changing any remaining field (`is_remove`, `chain`, `provider`, `asset_id`, `xcr_amount`,
+        // `fee`, `salt`) also changes the digest.
+        assert_ne!(
+            base,
+            pool_liquidity_with_curve_digest_u128(
+                &chain, true, &provider, &asset_id, xcr_amount, 50_000, 0, 0, fee, &salt,
+            )
+        );
+        assert_ne!(
+            base,
+            pool_liquidity_with_curve_digest_u128(
+                &other_chain,
+                false,
+                &provider,
+                &asset_id,
+                xcr_amount,
+                50_000,
+                0,
+                0,
+                fee,
+                &salt,
+            )
+        );
+        assert_ne!(
+            base,
+            pool_liquidity_with_curve_digest_u128(
+                &chain,
+                false,
+                &other_provider,
+                &asset_id,
+                xcr_amount,
+                50_000,
+                0,
+                0,
+                fee,
+                &salt,
+            )
+        );
+        assert_ne!(
+            base,
+            pool_liquidity_with_curve_digest_u128(
+                &chain,
+                false,
+                &provider,
+                &other_asset,
+                xcr_amount,
+                50_000,
+                0,
+                0,
+                fee,
+                &salt,
+            )
+        );
+        assert_ne!(
+            base,
+            pool_liquidity_with_curve_digest_u128(
+                &chain,
+                false,
+                &provider,
+                &asset_id,
+                Amount::from_bits(1_000_001),
+                50_000,
+                0,
+                0,
+                fee,
+                &salt,
+            )
+        );
+        assert_ne!(
+            base,
+            pool_liquidity_with_curve_digest_u128(
+                &chain,
+                false,
+                &provider,
+                &asset_id,
+                xcr_amount,
+                50_000,
+                0,
+                0,
+                Amount::from_bits(5_001),
+                &salt,
+            )
+        );
+        assert_ne!(
+            base,
+            pool_liquidity_with_curve_digest_u128(
+                &chain,
+                false,
+                &provider,
+                &asset_id,
+                xcr_amount,
+                50_000,
+                0,
+                0,
+                fee,
+                &other_salt,
+            )
+        );
     }
 }

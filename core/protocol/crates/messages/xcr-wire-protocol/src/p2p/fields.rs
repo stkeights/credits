@@ -337,6 +337,8 @@ impl Codec<ComputeShare> for Share {
             reward,
             vrf_anchor: Raw.sample(s),
             shard_id: U16.sample(s),
+            extra_nonce: 0,
+            release_digest: None,
         }
     }
 }
@@ -1667,13 +1669,95 @@ consensus_codec!(
     }
 );
 
+/// Canonical non-panicking wire codec for [`SyncEpochWorkWitness`] (`SyncItem::EpochWorkWitness`, tag `22`).
+pub(super) struct EpochWorkWitnessCodec;
+impl Codec<SyncEpochWorkWitness> for EpochWorkWitnessCodec {
+    fn put(&self, value: &SyncEpochWorkWitness, out: &mut Vec<u8>) {
+        Unique32(0..=MAX_SEAL_OPS, Hash).put(&value.ops, out);
+        Reserves.put(&value.reserves, out);
+        Amt.put(&value.settled_fees, out);
+        SealShares.put(&value.shares, out);
+        Opt(U128).put(&value.trailing_fee_ems_after_bits, out);
+        Opt(U32).put(&value.prev_difficulty_q8, out);
+        SealShares.put(&value.prev_seal_shares, out);
+        U64.put(&value.silent_intervals, out);
+    }
+    fn try_put(&self, value: &SyncEpochWorkWitness, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let start = out.len();
+        if let Err(err) = Unique32(0..=MAX_SEAL_OPS, Hash)
+            .try_put(&value.ops, out)
+            .and_then(|()| Reserves.try_put(&value.reserves, out))
+            .and_then(|()| {
+                Amt.put(&value.settled_fees, out);
+                SealShares.try_put(&value.shares, out)
+            })
+            .and_then(|()| Opt(U128).try_put(&value.trailing_fee_ems_after_bits, out))
+            .and_then(|()| Opt(U32).try_put(&value.prev_difficulty_q8, out))
+            .and_then(|()| SealShares.try_put(&value.prev_seal_shares, out))
+        {
+            out.truncate(start);
+            return Err(err);
+        }
+        U64.put(&value.silent_intervals, out);
+        Ok(())
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<SyncEpochWorkWitness> {
+        let ops = Unique32(0..=MAX_SEAL_OPS, Hash).take(bytes, pos)?;
+        let reserves = Reserves.take(bytes, pos)?;
+        let settled_fees = Amt.take(bytes, pos)?;
+        let shares = SealShares.take(bytes, pos)?;
+        let trailing_fee_ems_after_bits = Opt(U128).take(bytes, pos)?;
+        let prev_difficulty_q8 = Opt(U32).take(bytes, pos)?;
+        let prev_seal_shares = SealShares.take(bytes, pos)?;
+        let silent_intervals = U64.take(bytes, pos)?;
+        Some(SyncEpochWorkWitness {
+            ops,
+            reserves,
+            settled_fees,
+            shares,
+            trailing_fee_ems_after_bits,
+            prev_difficulty_q8,
+            prev_seal_shares,
+            silent_intervals,
+        })
+    }
+    fn len(&self, value: &SyncEpochWorkWitness) -> usize {
+        Unique32(0..=MAX_SEAL_OPS, Hash).len(&value.ops)
+            + Reserves.len(&value.reserves)
+            + Amt.len(&value.settled_fees)
+            + SealShares.len(&value.shares)
+            + Opt(U128).len(&value.trailing_fee_ems_after_bits)
+            + Opt(U32).len(&value.prev_difficulty_q8)
+            + SealShares.len(&value.prev_seal_shares)
+            + U64.len(&value.silent_intervals)
+    }
+    fn min_encoded_bytes(&self) -> usize {
+        4 + 8 + 16 + 4 + 1 + 1 + 4 + 8
+    }
+    fn sample(&self, s: &mut Sampler) -> SyncEpochWorkWitness {
+        SyncEpochWorkWitness {
+            ops: Unique32(0..=MAX_SEAL_OPS, Hash).sample(s),
+            reserves: Reserves.sample(s),
+            settled_fees: Amt.sample(s),
+            shares: SealShares.sample(s),
+            trailing_fee_ems_after_bits: Opt(U128).sample(s),
+            prev_difficulty_q8: Opt(U32).sample(s),
+            prev_seal_shares: SealShares.sample(s),
+            silent_intervals: U64.sample(s),
+        }
+    }
+}
+
 /// Canonical non-panicking wire codec for [`ZkFoldBatchProof`] (`P2pMessage::GossipZkFoldBatchProof`, tag `92`).
 pub(super) struct ZkFoldBatchProofCodec;
 impl Codec<ZkFoldBatchProof> for ZkFoldBatchProofCodec {
     fn put(&self, value: &ZkFoldBatchProof, out: &mut Vec<u8>) {
         out.extend_from_slice(&ZK_FOLD_BATCH_PROOF_WIRE_MAGIC);
-        out.push(ZK_FOLD_BATCH_PROOF_WIRE_VERSION_V1);
+        out.push(ZK_FOLD_BATCH_PROOF_WIRE_VERSION_V3);
         Epoch.put(&value.epoch, out);
+        Addr.put(&value.worker, out);
+        U32.put(&value.signal_bits, out);
+        Opt(Hash).put(&value.release_digest, out);
         Hash.put(&value.epoch_seed, out);
         Hash.put(&value.prev_state_root, out);
         Hash.put(&value.tx_batch_root, out);
@@ -1713,8 +1797,15 @@ impl Codec<ZkFoldBatchProof> for ZkFoldBatchProofCodec {
             SampleMode::Typical => 256,
             SampleMode::Largest => MAX_ZK_FOLD_PROOF_BYTES,
         };
+        let mut worker = Addr.sample(s);
+        if worker == Address::ZERO {
+            worker.0[0] = 1;
+        }
         ZkFoldBatchProof {
             epoch: Epoch.sample(s),
+            worker,
+            signal_bits: U32.sample(s),
+            release_digest: Opt(Hash).sample(s),
             epoch_seed: Hash.sample(s),
             prev_state_root: Hash.sample(s),
             tx_batch_root: Hash.sample(s),

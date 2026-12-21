@@ -137,12 +137,18 @@ pub fn copilot_leaf_hash(c: &StoredCopilot) -> Hash32 {
 impl LedgerState {
     /// Stores an owner's new co-pilot record. An empty one removes the entry and its leaf.
     pub fn apply_copilot_mem(&mut self, copilot: StoredCopilot, update_acc: bool) {
-        let new_leaf = (!copilot.is_empty()).then(|| copilot_leaf_hash(&copilot));
-        let old = if copilot.is_empty() {
-            self.cancel_copilots.remove(&copilot.owner)
+        let owner = copilot.owner;
+        let empty = copilot.is_empty();
+        let new_leaf = (!empty).then(|| copilot_leaf_hash(&copilot));
+        let old = if empty {
+            self.cancel_copilots.remove(&owner)
         } else {
-            self.cancel_copilots.insert(copilot.owner, copilot)
+            self.cancel_copilots.insert(owner, copilot)
         };
+        let new_stored = (!empty)
+            .then(|| self.cancel_copilots.get(&owner).copied())
+            .flatten();
+        self.adjust_cancel_copilot_protection(owner, old.as_ref(), new_stored.as_ref());
         if update_acc {
             let old_leaf = old.as_ref().map(copilot_leaf_hash);
             self.state_tree.replace(old_leaf.as_ref(), new_leaf);

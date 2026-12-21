@@ -108,6 +108,21 @@ pub use backend::{
 };
 pub use blake2b::{Blake2b, blake2b_512, blake2b_into};
 pub use constant_time::ct_eq_slice;
+pub use custody_codecs::sidecars::{
+    COPILOT_UNDO_PREFIX, DEX_BATCH_AUCTION_CLEAR_DOMAIN, DISK_STATE_RANGE_EMPTY_DOMAIN,
+    DISK_STATE_RANGE_LEAF_DOMAIN, DISK_STATE_RANGE_NODE_DOMAIN, FEE_COVER_REQUEST_PREFIX,
+    GROUP_EXPENSE_PREFIX, GROUP_INVITE_PREFIX, GROUP_SIGNATURE_PREFIX, MULTISIG_POLICY_PREFIX,
+    NODE_REWARD_POLICY_DOMAIN, PAYMENT_RECEIPT_PREFIX, PONC_RELEASE_DIGEST_DOMAIN,
+    POOL_EMERGENCY_EXIT_TX_DOMAIN, POOL_ERA_REVIVAL_TX_DOMAIN, PRESIGNED_TX_V1_PREFIX,
+    PRESIGNED_TX_V2_PREFIX, RECEIPT_EPHEMERAL_DOMAIN, RECEIPT_KEY_DOMAIN, RECEIPT_NONCE_DOMAIN,
+    STATE_PQ_POOL_CLEAN_FRONTIER_DOMAIN, STATE_PQ_POOL_FROZEN_ERA_ROOT_DOMAIN,
+    STATE_PQ_POOL_LIVE_ROOT_DOMAIN, SYNC_PAGE0_MATCH_DOMAIN, ZKFOLD_WORKER_DOMAIN,
+    derive_node_omr_digest_seed, derive_node_rpo_checkpoint_proof_seed,
+    derive_node_rpo_checkpoint_xmss_seed,
+};
+pub use custody_codecs::{
+    ESTATE_SEAL_KEY_DOMAIN, ESTATE_SEAL_NONCE_DOMAIN, ESTATE_SEAL_SHARES_DOMAIN,
+};
 pub use domain_hash::{
     SinglePartDomainHasher, chain_domain_hash, chain_domain_hash_384, chain_domain_hash_512,
     chain_domain_hash_shake256_256, chain_domain_hash_shake256_384, domain_hash, domain_hash_384,
@@ -267,7 +282,7 @@ pub use wots::{
     wots_shake256_secret_seed,
 };
 pub use wots_merkle::{
-    EphemeralLeafStore, LeafIndexStore, OneTimeLeafStore, OneTimeSignError, WOTS_MAX_SIGNATURES,
+    EphemeralLeafStore, OneTimeLeafStore, OneTimeSignError, WOTS_MAX_SIGNATURES,
     WOTS_MERKLE_HEIGHT, WOTS_SIGNATURE_BYTES,
 };
 pub use x25519::{
@@ -286,57 +301,6 @@ mod release_probe;
 
 #[cfg(any(test, feature = "release-suite"))]
 pub use release_probe::release_probe;
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.7", note = "split into `signing_keys` and `wots_merkle`")]
-pub mod account_keys {
-    pub use super::signing_keys::*;
-    pub use super::wots_merkle::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(
-    since = "0.5.7",
-    note = "split into `hybrid_handshake` and `session_cipher`"
-)]
-pub mod aead {
-    pub use super::hybrid_handshake::*;
-    pub use super::session_cipher::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.7", note = "split into `constant_time` and `zeroize`")]
-pub mod ct {
-    pub use super::constant_time::*;
-    pub use super::zeroize::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.7", note = "split into `edwards25519` and `schnorr25519`")]
-pub mod edwards {
-    pub use super::edwards25519::*;
-    pub use super::schnorr25519::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.7", note = "split into `fors` and `key_rotation_cert`")]
-pub mod hash_sig {
-    pub use super::fors::*;
-    pub use super::key_rotation_cert::*;
-}
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(deprecated)]
-pub use fors::ForsStatelessKeypair;
-#[allow(deprecated)]
-pub use fors::ForsStatelessPublicKey;
-#[allow(deprecated)]
-pub use fors::ForsStatelessSignature;
-#[allow(deprecated)]
-pub use stealth::compute_scan_tag;
-#[allow(deprecated)]
-pub use stealth::matches_scan_tag;
-// xcr-rename: keep-end
 
 #[cfg(test)]
 mod tests;

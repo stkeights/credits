@@ -115,10 +115,28 @@ impl fmt::Display for AccountError {
 
 impl core::error::Error for AccountError {}
 
-/// Maximum fee permitted on `AccountState::rescue_to_own_vault` (`1_000 * MIN_BASE_FEE_BITS =
-/// 10,000,000,000 bits = 0.01 XCR`), preventing a compromised hot `Account` key from draining
-/// balance past `daily_limit` to a colluding epoch miner via an inflated rescue fee (`CONS-09`).
+/// Maximum base fee permitted on `AccountState::rescue_to_own_vault` when the lane base fee is at
+/// or below `MAX_RESCUE_FEE_BITS / 2` (`1_000 * MIN_BASE_FEE_BITS = 10,000,000,000 bits = 0.01
+/// XCR`), preventing a compromised hot `Account` key from draining balance past `daily_limit` to a
+/// colluding epoch miner via an inflated rescue fee (`CONS-09`).
 pub const MAX_RESCUE_FEE_BITS: u128 = 1_000 * MIN_BASE_FEE_BITS;
+
+/// Computes the effective rescue fee ceiling for a lane currently charging `lane_base_fee_bits`:
+/// `max(MAX_RESCUE_FEE_BITS, 2 * lane_base_fee_bits)` (saturating).
+///
+/// Preserves the `CONS-09` anti-drain cap during normal traffic while ensuring compromised-key
+/// vault rescues can never deadlock if extreme congestion drives `lane_base_fee_bits` above
+/// [`MAX_RESCUE_FEE_BITS`].
+#[inline]
+#[must_use]
+pub const fn max_rescue_fee_bits_for_lane(lane_base_fee_bits: u128) -> u128 {
+    let doubled = lane_base_fee_bits.saturating_mul(2);
+    if doubled > MAX_RESCUE_FEE_BITS {
+        doubled
+    } else {
+        MAX_RESCUE_FEE_BITS
+    }
+}
 
 /// The daily limit of an Account the protocol opens while crediting it: a claimed stealth output,
 /// held payment or drop, a cashed cheque, or a miner's reward Account. It is the same for every
@@ -222,7 +240,7 @@ impl AccountState {
     /// fast-path sequence `nonce` (contracts carry their own signed domain IDs), while strictly
     /// enforcing `daily_limit` and advancing `current_day`. The ledger applies this rule to every
     /// contract record that lowers an Account's balance, on the day of the seal it runs in
-    /// (`xcr_storage::account_spending`).
+    /// (`xcr_state::account_spending`).
     pub fn debit_contract(
         &mut self,
         total_debit: Amount,
@@ -277,6 +295,19 @@ impl AccountState {
         fee: Amount,
         nonce: u64,
     ) -> Result<(), AccountError> {
+        self.rescue_to_own_vault_with_lane_fee(amount, fee, nonce, 0)
+    }
+
+    /// Congestion-aware [`Self::rescue_to_own_vault`] that enforces
+    /// [`max_rescue_fee_bits_for_lane`]`(lane_base_fee_bits)` so vault rescue never deadlocks
+    /// during fee spikes while still capping compromised-key fee drain.
+    pub fn rescue_to_own_vault_with_lane_fee(
+        &mut self,
+        amount: Amount,
+        fee: Amount,
+        nonce: u64,
+        lane_base_fee_bits: u128,
+    ) -> Result<(), AccountError> {
         if nonce != self.nonce {
             return Err(AccountError::InvalidNonce {
                 expected: self.nonce,
@@ -286,9 +317,10 @@ impl AccountState {
         if amount.is_zero() {
             return Err(AccountError::ZeroWithdrawalAmount);
         }
-        if fee.bits() > MAX_RESCUE_FEE_BITS {
+        let max_fee_bits = max_rescue_fee_bits_for_lane(lane_base_fee_bits);
+        if fee.bits() > max_fee_bits {
             return Err(AccountError::FeeExceedsRescueCap {
-                max_fee: Amount::from_bits(MAX_RESCUE_FEE_BITS),
+                max_fee: Amount::from_bits(max_fee_bits),
                 fee,
             });
         }
@@ -311,18 +343,3 @@ impl AccountState {
         Ok(())
     }
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.7",
-    note = "renamed to `DEFAULT_ACCOUNT_DAILY_LIMIT` (docs/NAMING_MIGRATION.md)"
-)]
-pub const DEFAULT_POCKET_DAILY_LIMIT: Amount = DEFAULT_ACCOUNT_DAILY_LIMIT;
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.7",
-    note = "renamed to `AccountState` (docs/NAMING_MIGRATION.md)"
-)]
-pub type PocketState = AccountState;
-// xcr-rename: keep-end

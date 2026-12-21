@@ -67,12 +67,18 @@ impl LedgerState {
         } else {
             self.pay_channels.insert(cid, channel)
         };
+        let new_stored = (!closing)
+            .then(|| self.pay_channels.get(&cid).cloned())
+            .flatten();
+        self.adjust_pay_channel_indices(old.as_ref(), new_stored.as_ref());
         let old_locked = old
             .as_ref()
             .filter(|o| !o.closed)
             .map_or(0, |o| o.deposit.bits());
-        self.locked_contracts_total_bits =
-            self.locked_contracts_total_bits - old_locked + new_locked;
+        self.locked_contracts_total_bits = self
+            .locked_contracts_total_bits
+            .saturating_sub(old_locked)
+            .saturating_add(new_locked);
         if update_acc {
             let old_h = old.as_ref().filter(|o| !o.closed).map(paychan_leaf_hash);
             self.state_tree.replace(old_h.as_ref(), new_h);

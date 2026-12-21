@@ -214,9 +214,18 @@ pub(crate) fn request_explicit_fee_bits(req: &NodeRpcRequest, ctx: &Ctx) -> Opti
         | NodeRpcRequest::UpsertAgentQuotaPolicy { fee, .. }
         | NodeRpcRequest::ExecuteAgentQuotaSpend { fee, .. }
         | NodeRpcRequest::RegisterMultisigEscapePolicy { fee, .. }
-        | NodeRpcRequest::RegisterExtensionRollup { fee, .. }
-        | NodeRpcRequest::ReviveArchivedAccount { fee, .. } => Some(fee.bits()),
-        NodeRpcRequest::SubmitBatchAuctionCommit { bond_fee, .. } => Some(bond_fee.bits()),
+        | NodeRpcRequest::RegisterExtensionRollup { fee, .. } => Some(fee.bits()),
+        // `CR-02`: Return ONLY the non-refundable weight-scaled protocol fee (capped by `bond_fee`),
+        // NEVER the arbitrary refundable state-bond portion of `bond_fee`.
+        NodeRpcRequest::SubmitBatchAuctionCommit {
+            bond_fee,
+            signature_bytes,
+            ..
+        } => Some(
+            crate::orders::batch_auction_commit_protocol_fee(signature_bytes.len(), ctx)
+                .bits()
+                .min(bond_fee.bits()),
+        ),
         NodeRpcRequest::VaultDeposit(w) => Some(w.fee.bits()),
         NodeRpcRequest::VaultQueueWithdrawal(w) => Some(w.fee.bits()),
         NodeRpcRequest::SetLegacySplitPolicy(w) => Some(w.fee.bits()),

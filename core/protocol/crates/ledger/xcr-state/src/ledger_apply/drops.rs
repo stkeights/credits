@@ -49,13 +49,16 @@ impl LedgerState {
             } else {
                 0
             };
-            let new_h = (update_acc && rp.remaining_claims > 0).then(|| drop_leaf_hash(&rp));
+            let new_active = rp.remaining_claims > 0;
+            let new_h = (update_acc && new_active).then(|| drop_leaf_hash(&rp));
             // Exhausted drops (`remaining_claims == 0`) do not enter `state_tree`; prune from hot RAM.
-            let old = if rp.remaining_claims == 0 {
+            let old = if !new_active {
                 self.drops.remove(&did)
             } else {
                 self.drops.insert(did, rp)
             };
+            let new_stored = new_active.then(|| self.drops.get(&did).cloned()).flatten();
+            self.adjust_drop_protection(old.as_ref(), new_stored.as_ref());
             let old_locked = old
                 .as_ref()
                 .filter(|o| o.remaining_claims > 0)

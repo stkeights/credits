@@ -687,15 +687,6 @@ const _: () = assert!(
         <= crate::MAX_FRAGMENTED_PACKET_BYTES
 );
 
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.7",
-    note = "renamed to `MAX_SEAL_RESERVED_ACCOUNTS` (docs/NAMING_MIGRATION.md)"
-)]
-pub const MAX_SEAL_RESERVED_POCKETS: usize = MAX_SEAL_RESERVED_ACCOUNTS;
-// xcr-rename: keep-end
-
 #[cfg(test)]
 mod tail_extension_tests {
     use super::*;

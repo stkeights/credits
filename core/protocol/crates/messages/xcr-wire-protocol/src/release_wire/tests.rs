@@ -1762,8 +1762,11 @@ fn p_c05_founder_sunset_rejects_year_20_backdating_and_forged_anchors() {
                 .unwrap()
         )
     );
-    #[allow(deprecated)]
-    let offline = ReleaseAuthorityChain::rebuild(founder, vec![backdated.clone(), hop2]);
+    let offline = ReleaseAuthorityChain::rebuild_at_epoch(
+        founder,
+        vec![backdated.clone(), hop2],
+        EpochId(year_20),
+    );
     assert_eq!(offline.head(), &founder);
 
     // 5. Post-sunset certified anchor (epoch == FOUNDER_RELEASE_KEY_SUNSET_EPOCHS) is REJECTED!
@@ -1914,6 +1917,8 @@ fn p_c05_release_authority_checkpoint_requires_proof_and_preserves_revoked_keys(
         last_compacted_epoch: Some(100),
         policy_chain_hash: Hash32([0x11; 32]),
         anchor_seal_hash: Some(Hash32([0x22; 32])),
+        seal_anchor_epoch: None,
+        retired_authorities_root: Hash32::ZERO,
         seen_authority_hashes: vec![],
         proof_rotations: vec![],
     };
@@ -1921,9 +1926,15 @@ fn p_c05_release_authority_checkpoint_requires_proof_and_preserves_revoked_keys(
         forged.verify_checkpoint_against_root(&root, Some(EpochId(500)), None),
         Err(RotationRefused::UnverifiedCheckpoint)
     );
-    #[allow(deprecated)]
-    let forged_chain = ReleaseAuthorityChain::from_checkpoint(forged.clone());
-    assert_eq!(forged_chain.head(), &root);
+    assert_eq!(
+        ReleaseAuthorityChain::try_from_verified_checkpoint(
+            forged.clone(),
+            &root,
+            Some(EpochId(500)),
+            None
+        ),
+        Err(RotationRefused::UnverifiedCheckpoint)
+    );
     assert_eq!(
         ReleaseAuthorityChain::from_stored_text_at_epoch(root, &forged.to_text(), EpochId(500))
             .head(),
@@ -1959,9 +1970,15 @@ fn p_c05_release_authority_checkpoint_requires_proof_and_preserves_revoked_keys(
         pruned.verify_checkpoint_against_root(&root, Some(EpochId(500)), None),
         Err(RotationRefused::UnverifiedCheckpoint)
     );
-    #[allow(deprecated)]
-    let pruned_chain = ReleaseAuthorityChain::from_checkpoint(pruned.clone());
-    assert_eq!(pruned_chain.head(), &root);
+    assert_eq!(
+        ReleaseAuthorityChain::try_from_verified_checkpoint(
+            pruned.clone(),
+            &root,
+            Some(EpochId(500)),
+            None
+        ),
+        Err(RotationRefused::UnverifiedCheckpoint)
+    );
 
     // With verified on-chain seal -> succeeds AND remembers revoked `m1`!
     let mut sealed_chain = ReleaseAuthorityChain::try_from_sealed_checkpoint(
@@ -2246,4 +2263,450 @@ fn ra2_med02_compact_window_uses_author_total_and_rejects_mismatched_serialized_
             "tampered total_work in ab_idx={target_ab_idx} must be rejected"
         );
     }
+}
+
+#[test]
+fn release_authority_checkpoint_survives_10000_rotations_with_seal_anchor_and_retired_root() {
+    let (mut k1, mut k2, mut k3) = (member(91), member(92), member(93));
+    let pol =
+        MultisigPolicy::new(2, vec![k1.public_key(), k2.public_key(), k3.public_key()]).unwrap();
+    let (_, cls_root) = derive_release_signing_keypair(&[0xe0; 32]);
+    let (_, cls_10000) = derive_release_signing_keypair(&[0xe1; 32]);
+    let (_, cls_10001) = derive_release_signing_keypair(&[0xe2; 32]);
+    let root = ReleaseAuthority::threshold(cls_root, &pol).unwrap();
+    let head_10000 = ReleaseAuthority::threshold(cls_10000, &pol).unwrap();
+
+    // Simulate 10,000 compacted rotations accumulating evicted authorities into
+    // `retired_authorities_root` while keeping `seen_authority_hashes` bounded at `4,097`.
+    let root_fp = ReleaseAuthorityChain::authority_fingerprint(&root);
+    let head_fp = ReleaseAuthorityChain::authority_fingerprint(&head_10000);
+    let mut retired_root = Hash32::ZERO;
+    let total_compacted: u64 = 10_000;
+    let evicted_count = total_compacted - (MAX_RELEASE_POLICY_REPLAY_ROTATIONS as u64);
+    for idx in 1..=evicted_count {
+        let ev_fp = xcr_crypto::domain_hash_shake256_256(
+            RELEASE_AUTHORITY_FINGERPRINT_DOMAIN,
+            &[b"test-evicted", &idx.to_le_bytes()],
+        );
+        retired_root = ReleaseAuthorityChain::fold_retired_authority(&retired_root, &ev_fp);
+    }
+    assert_ne!(retired_root, Hash32::ZERO);
+
+    let mut seen = Vec::with_capacity(MAX_RELEASE_POLICY_REPLAY_ROTATIONS + 1);
+    seen.push(root_fp);
+    for idx in (evicted_count + 1)..total_compacted {
+        let fp = xcr_crypto::domain_hash_shake256_256(
+            RELEASE_AUTHORITY_FINGERPRINT_DOMAIN,
+            &[b"test-recent", &idx.to_le_bytes()],
+        );
+        seen.push(fp);
+    }
+    seen.push(head_fp);
+    assert_eq!(seen.len(), MAX_RELEASE_POLICY_REPLAY_ROTATIONS + 1);
+
+    let base_ck = ReleaseAuthorityCheckpoint {
+        root,
+        checkpoint_authority: head_10000,
+        compacted_rotations: total_compacted,
+        last_compacted_epoch: Some(1_000_000),
+        policy_chain_hash: Hash32([0x5a; 32]),
+        anchor_seal_hash: None,
+        seal_anchor_epoch: None,
+        retired_authorities_root: retired_root,
+        seen_authority_hashes: seen,
+        proof_rotations: Vec::new(),
+    };
+
+    // Anchor into a BFT-certified on-chain SealHeader at epoch 1_000_005.
+    let chain_domain = ChainDomain::new("xcr-mainnet-2027", Hash32([0x77; 32]));
+    let mut seal_hdr = SealHeader {
+        epoch: EpochId(1_000_005),
+        ..SealHeader::default()
+    };
+    assert!(base_ck.append_to_seal_header(&mut seal_hdr));
+    let (comm, seal_hdr, seal_cert) =
+        test_certified_seal_header(&chain_domain, 1_000_005, seal_hdr.extensions);
+    let seal_id = PreSunsetAnchor::seal_header_id(&chain_domain, &seal_hdr);
+    let anchored = base_ck.pruned_for_seal_anchor_at_epoch(seal_id, EpochId(1_000_005));
+    assert!(anchored.proof_rotations.is_empty());
+    assert_eq!(anchored.checkpoint_digest(), base_ck.checkpoint_digest());
+
+    // Text round-trip stays compact (< 400 KiB — well below 40.96 MiB AND gossip limits!).
+    let text = anchored.to_text();
+    assert!(
+        text.len() < 400 * 1024,
+        "10,000-rotation pruned checkpoint text must stay compact, got {} B",
+        text.len()
+    );
+    assert_eq!(
+        crate::update_abi::classify_release_document(&text),
+        crate::update_abi::ReleaseDocumentKind::AuthorityCheckpoint
+    );
+    let parsed = ReleaseAuthorityCheckpoint::from_text(&text)
+        .expect("10,000-rotation checkpoint must parse cleanly");
+    assert_eq!(parsed, anchored);
+
+    // Seal-anchored verification succeeds at rotation #10,000!
+    assert_eq!(
+        parsed.verify_checkpoint_with_seal_anchor(
+            &root,
+            &seal_hdr,
+            &seal_cert,
+            &chain_domain,
+            &comm
+        ),
+        Ok(())
+    );
+
+    // Tampering with `retired_authorities_root` OR clearing it to ZERO fails closed!
+    let mut tampered = parsed.clone();
+    tampered.retired_authorities_root.0[0] ^= 0x01;
+    assert_eq!(
+        tampered.verify_checkpoint_with_seal_anchor(
+            &root,
+            &seal_hdr,
+            &seal_cert,
+            &chain_domain,
+            &comm
+        ),
+        Err(RotationRefused::UnverifiedCheckpoint)
+    );
+    let mut zeroed = parsed.clone();
+    zeroed.retired_authorities_root = Hash32::ZERO;
+    assert_eq!(
+        zeroed.verify_checkpoint_with_seal_anchor(
+            &root,
+            &seal_hdr,
+            &seal_cert,
+            &chain_domain,
+            &comm
+        ),
+        Err(RotationRefused::UnverifiedCheckpoint)
+    );
+
+    // Restore chain from sealed checkpoint and apply real signed rotation #10,001!
+    let mut chain = ReleaseAuthorityChain::try_from_sealed_checkpoint(
+        parsed,
+        &root,
+        &seal_hdr,
+        &seal_cert,
+        &chain_domain,
+        &comm,
+    )
+    .expect("restore 10,000-rotation sealed chain");
+    assert_eq!(chain.total_rotations(), 10_000);
+    assert_eq!(chain.retired_authorities_root(), retired_root);
+    assert_eq!(chain.seal_anchor_epoch(), Some(1_000_005));
+
+    let mut rot_10001 = ReleasePolicyRotation::draft_at_epoch(
+        head_10000,
+        cls_10001,
+        pol.clone(),
+        "rotation 10,001",
+        1_000_100,
+    )
+    .unwrap();
+    let d = rot_10001.signing_digest();
+    let shares = [
+        pol.sign_share(&mut k1, d.as_bytes()).unwrap(),
+        pol.sign_share(&mut k2, d.as_bytes()).unwrap(),
+        pol.sign_share(&mut k3, d.as_bytes()).unwrap(),
+    ];
+    assert!(
+        rot_10001.attach_authority_signature(&pol.combine_at(&shares, d.as_bytes(), 3).unwrap())
+    );
+    assert_eq!(chain.extend(rot_10001, 1_000_200), Ok(true));
+    assert_eq!(chain.total_rotations(), 10_001);
+
+    // Compacting & pruning clears proof_rotations and updates retired_authorities_root cleanly!
+    let ck_10001 = chain.compact_and_anchor_pruned(Hash32([0xcc; 32]), EpochId(1_000_205));
+    assert_eq!(ck_10001.compacted_rotations, 10_001);
+    assert!(ck_10001.proof_rotations.is_empty());
+    assert_eq!(
+        ck_10001.seen_authority_hashes.len(),
+        MAX_RELEASE_POLICY_REPLAY_ROTATIONS + 1
+    );
+    assert_ne!(ck_10001.retired_authorities_root, retired_root);
+    assert_eq!(ck_10001.seal_anchor_epoch, Some(1_000_205));
+}
+
+#[test]
+fn smooth_rollout_schedule_eliminates_cliffs_preserves_ordering_and_caps_1b_canaries() {
+    let art = NodeBinaryArtifact::from_binary(PlatformTarget::LinuxX86_64, b"bin", None).unwrap();
+    let (manifest, _) = NodeReleaseManifest::sign(
+        &[0x59; 32],
+        "2.0.0",
+        200,
+        1,
+        1,
+        None,
+        1_600,
+        "smooth rollout",
+        vec![art],
+    )
+    .unwrap();
+
+    let mut canary_unlocks = alloc::collections::BTreeSet::new();
+    let mut early_unlocks = alloc::collections::BTreeSet::new();
+    let mut canary_max = 0u64;
+    let mut early_min = u64::MAX;
+    let mut early_max = 0u64;
+    let mut main_min = u64::MAX;
+    let mut main_max = 0u64;
+
+    for i in 0..2_000u32 {
+        let mut raw = [0u8; 32];
+        raw[..4].copy_from_slice(&i.to_le_bytes());
+        let (wave, unlock) = manifest.rollout_schedule_for_node(&Address(raw), 1_000);
+        let delay = unlock - 1_000;
+        match wave {
+            CanaryWave::CanaryOnePercent => {
+                assert!(delay < 100); // window / 16 = 100
+                canary_unlocks.insert(delay);
+                canary_max = canary_max.max(delay);
+            }
+            CanaryWave::EarlyNinePercent => {
+                assert!((100..400).contains(&delay)); // [window/16, window/4)
+                early_unlocks.insert(delay);
+                early_min = early_min.min(delay);
+                early_max = early_max.max(delay);
+            }
+            CanaryWave::MainRollingWave => {
+                assert!((400..1_600).contains(&delay)); // [window/4, window)
+                main_min = main_min.min(delay);
+                main_max = main_max.max(delay);
+            }
+        }
+    }
+    assert!(canary_unlocks.len() > 1, "canary wave must not cliff at 0");
+    assert!(
+        early_unlocks.len() > 10,
+        "early wave must not cliff at window/4"
+    );
+    assert!(canary_max < early_min, "Canary < Early");
+    assert!(early_max < main_min, "Early < Main");
+    assert!(main_max > 1_400);
+
+    // Scale-aware helper caps Canary at `min(1%, 10_000 / N_est)` at 1B nodes.
+    let mut scaled_canaries = 0usize;
+    for i in 0..5_000u32 {
+        let mut raw = [0u8; 32];
+        raw[..4].copy_from_slice(&i.to_le_bytes());
+        let (wave, _) =
+            rollout_schedule_for_node_at_scale(&Address(raw), &manifest, 1_000, 1_000_000_000);
+        if wave == CanaryWave::CanaryOnePercent {
+            scaled_canaries += 1;
+        }
+    }
+    assert!(scaled_canaries <= 3, "got {scaled_canaries} canaries");
+}
+
+#[test]
+fn cr07_release_authority_checkpoint_preserves_fifo_eviction_order_across_reload_at_4097() {
+    let (mut k1, mut k2, mut k3) = (member(101), member(102), member(103));
+    let pol =
+        MultisigPolicy::new(2, vec![k1.public_key(), k2.public_key(), k3.public_key()]).unwrap();
+    let (_, cls_root) = derive_release_signing_keypair(&[0xa0; 32]);
+    let (_, cls_4095) = derive_release_signing_keypair(&[0xa1; 32]);
+    let (_, cls_4096) = derive_release_signing_keypair(&[0xa2; 32]);
+    let (_, cls_4097) = derive_release_signing_keypair(&[0xa3; 32]);
+    let root = ReleaseAuthority::threshold(cls_root, &pol).unwrap();
+    let auth_4095 = ReleaseAuthority::threshold(cls_4095, &pol).unwrap();
+    let auth_4096 = ReleaseAuthority::threshold(cls_4096, &pol).unwrap();
+
+    let sign_rot = |prev: ReleaseAuthority,
+                    next_cls: [u8; 32],
+                    ep: u64,
+                    k1: &mut Keypair,
+                    k2: &mut Keypair,
+                    k3: &mut Keypair| {
+        let mut rot = ReleasePolicyRotation::draft_at_epoch(
+            prev,
+            next_cls,
+            pol.clone(),
+            "fifo eviction test",
+            ep,
+        )
+        .unwrap();
+        let d = rot.signing_digest();
+        let shares = [
+            pol.sign_share(k1, d.as_bytes()).unwrap(),
+            pol.sign_share(k2, d.as_bytes()).unwrap(),
+            pol.sign_share(k3, d.as_bytes()).unwrap(),
+        ];
+        assert!(rot.attach_authority_signature(&pol.combine_at(&shares, d.as_bytes(), 3).unwrap()));
+        rot
+    };
+
+    // Build chronological window of 4,095 compacted rotations (`root_fp`, `fp_1`, ..., `fp_4094`,
+    // `auth_4095_fp`) where `fp_1` (the exact oldest authority) is guaranteed NOT to be the
+    // lexicographically smallest hash (`fp_1 > fp_2`).
+    let root_fp = ReleaseAuthorityChain::authority_fingerprint(&root);
+    let auth_4095_fp = ReleaseAuthorityChain::authority_fingerprint(&auth_4095);
+    let mut fp_1 = Hash32([0xff; 32]);
+    fp_1.0[0] = 0xfe;
+    let mut fp_2 = Hash32([0x00; 32]);
+    fp_2.0[0] = 0x01;
+    assert!(
+        fp_2 < fp_1,
+        "fp_2 must be lexicographically smaller than oldest fp_1"
+    );
+
+    let mut seen_4095 = Vec::with_capacity(MAX_RELEASE_POLICY_REPLAY_ROTATIONS);
+    seen_4095.push(root_fp);
+    seen_4095.push(fp_1);
+    seen_4095.push(fp_2);
+    for idx in 3..(MAX_RELEASE_POLICY_REPLAY_ROTATIONS as u64 - 1) {
+        let fp = xcr_crypto::domain_hash_shake256_256(
+            RELEASE_AUTHORITY_FINGERPRINT_DOMAIN,
+            &[b"cr07-fifo", &idx.to_le_bytes()],
+        );
+        assert_ne!(fp, root_fp);
+        assert_ne!(fp, auth_4095_fp);
+        seen_4095.push(fp);
+    }
+    seen_4095.push(auth_4095_fp);
+    assert_eq!(seen_4095.len(), MAX_RELEASE_POLICY_REPLAY_ROTATIONS);
+
+    let ck_4095_base = ReleaseAuthorityCheckpoint {
+        root,
+        checkpoint_authority: auth_4095,
+        compacted_rotations: (MAX_RELEASE_POLICY_REPLAY_ROTATIONS - 1) as u64,
+        last_compacted_epoch: Some(409_500),
+        policy_chain_hash: Hash32([0x44; 32]),
+        anchor_seal_hash: None,
+        seal_anchor_epoch: None,
+        retired_authorities_root: Hash32::ZERO,
+        seen_authority_hashes: seen_4095,
+        proof_rotations: Vec::new(),
+    };
+    let chain_domain = ChainDomain::new("xcr-mainnet-2027", Hash32([0x88; 32]));
+    let mut hdr_4095 = SealHeader {
+        epoch: EpochId(409_505),
+        ..SealHeader::default()
+    };
+    assert!(ck_4095_base.append_to_seal_header(&mut hdr_4095));
+    let (comm_4095, hdr_4095, cert_4095) =
+        test_certified_seal_header(&chain_domain, 409_505, hdr_4095.extensions);
+    let seal_id_4095 = PreSunsetAnchor::seal_header_id(&chain_domain, &hdr_4095);
+    let ck_4095 = ck_4095_base.pruned_for_seal_anchor_at_epoch(seal_id_4095, EpochId(409_505));
+
+    // Online chain starts at 4,095, applies real rotation #4,096 (filling window to exact cap
+    // `MAX_RELEASE_POLICY_REPLAY_ROTATIONS + 1 = 4,097`, still zero evictions), and checkpoints.
+    let mut chain_online = ReleaseAuthorityChain::try_from_sealed_checkpoint(
+        ck_4095,
+        &root,
+        &hdr_4095,
+        &cert_4095,
+        &chain_domain,
+        &comm_4095,
+    )
+    .expect("restore 4,095-rotation chain");
+
+    let rot_4096 = sign_rot(auth_4095, cls_4096, 409_600, &mut k1, &mut k2, &mut k3);
+    assert_eq!(chain_online.extend(rot_4096, 409_650), Ok(true));
+    assert_eq!(
+        chain_online.total_rotations(),
+        MAX_RELEASE_POLICY_REPLAY_ROTATIONS as u64
+    );
+
+    let seal_4096_placeholder = Hash32([0x96; 32]);
+    let ck_4096 = chain_online.compact_and_anchor_pruned(seal_4096_placeholder, EpochId(409_655));
+    assert_eq!(ck_4096.retired_authorities_root, Hash32::ZERO);
+    assert_eq!(
+        ck_4096.seen_authority_hashes.len(),
+        MAX_RELEASE_POLICY_REPLAY_ROTATIONS + 1
+    );
+    // Exact chronological FIFO order preserved: [root_fp, fp_1, fp_2, ..., auth_4096_fp]!
+    assert_eq!(ck_4096.seen_authority_hashes[0], root_fp);
+    assert_eq!(ck_4096.seen_authority_hashes[1], fp_1);
+    assert_eq!(ck_4096.seen_authority_hashes[2], fp_2);
+    assert_eq!(
+        *ck_4096.seen_authority_hashes.last().unwrap(),
+        ReleaseAuthorityChain::authority_fingerprint(&auth_4096)
+    );
+
+    // Permuting FIFO order changes `checkpoint_digest()` so an attacker cannot reorder evictions!
+    let mut permuted = ck_4096.clone();
+    permuted.seen_authority_hashes.swap(1, 2);
+    assert_ne!(permuted.checkpoint_digest(), ck_4096.checkpoint_digest());
+
+    // Text round-trip preserves exact sequence order and rejects duplicates cleanly.
+    let ck_4096_text = ck_4096.to_text();
+    let parsed_4096 =
+        ReleaseAuthorityCheckpoint::from_text(&ck_4096_text).expect("parse 4,096 checkpoint");
+    assert_eq!(parsed_4096, ck_4096);
+    assert_eq!(parsed_4096.checkpoint_digest(), ck_4096.checkpoint_digest());
+
+    let dup_text = format!("{ck_4096_text}seen_authority={}\n", fp_1.to_hex());
+    assert!(ReleaseAuthorityCheckpoint::from_text(&dup_text).is_none());
+
+    // Seal-anchor `ck_4096` and reload a brand-new chain from the parsed text checkpoint.
+    let mut hdr_4096 = SealHeader {
+        epoch: EpochId(409_655),
+        ..SealHeader::default()
+    };
+    assert!(parsed_4096.append_to_seal_header(&mut hdr_4096));
+    let (comm_4096, hdr_4096, cert_4096) =
+        test_certified_seal_header(&chain_domain, 409_655, hdr_4096.extensions);
+    let seal_id_4096 = PreSunsetAnchor::seal_header_id(&chain_domain, &hdr_4096);
+    let anchored_4096 = parsed_4096.pruned_for_seal_anchor_at_epoch(seal_id_4096, EpochId(409_655));
+
+    // Permuted checkpoint fails seal verification even with the exact same set of hashes!
+    let mut permuted_anchored = anchored_4096.clone();
+    permuted_anchored.seen_authority_hashes.swap(1, 2);
+    assert_eq!(
+        ReleaseAuthorityChain::try_from_sealed_checkpoint(
+            permuted_anchored,
+            &root,
+            &hdr_4096,
+            &cert_4096,
+            &chain_domain,
+            &comm_4096,
+        ),
+        Err(RotationRefused::UnverifiedCheckpoint)
+    );
+
+    let mut chain_reloaded = ReleaseAuthorityChain::try_from_sealed_checkpoint(
+        anchored_4096,
+        &root,
+        &hdr_4096,
+        &cert_4096,
+        &chain_domain,
+        &comm_4096,
+    )
+    .expect("reload 4,096 checkpoint");
+
+    // Apply real rotation #4,097 on BOTH the online chain and the reloaded chain!
+    let rot_4097 = sign_rot(auth_4096, cls_4097, 409_700, &mut k1, &mut k2, &mut k3);
+    assert_eq!(chain_online.extend(rot_4097.clone(), 409_750), Ok(true));
+    assert_eq!(chain_reloaded.extend(rot_4097, 409_750), Ok(true));
+
+    let seal_4097 = Hash32([0x97; 32]);
+    let ck_4097_online = chain_online.compact_and_anchor_pruned(seal_4097, EpochId(409_755));
+    let ck_4097_reloaded = chain_reloaded.compact_and_anchor_pruned(seal_4097, EpochId(409_755));
+
+    // Exact oldest authority `fp_1` was evicted (NOT lexicographically smallest `fp_2`)!
+    let expected_retired_root = ReleaseAuthorityChain::fold_retired_authority(&Hash32::ZERO, &fp_1);
+    let wrong_lex_root = ReleaseAuthorityChain::fold_retired_authority(&Hash32::ZERO, &fp_2);
+    assert_ne!(expected_retired_root, wrong_lex_root);
+    assert_eq!(
+        ck_4097_online.retired_authorities_root,
+        expected_retired_root
+    );
+    assert_eq!(
+        ck_4097_reloaded.retired_authorities_root,
+        ck_4097_online.retired_authorities_root
+    );
+    assert_eq!(
+        ck_4097_reloaded.seen_authority_hashes,
+        ck_4097_online.seen_authority_hashes
+    );
+    assert_eq!(ck_4097_reloaded.seen_authority_hashes[0], root_fp);
+    assert_eq!(ck_4097_reloaded.seen_authority_hashes[1], fp_2);
+    assert!(!ck_4097_reloaded.seen_authority_hashes.contains(&fp_1));
+    assert_eq!(
+        ck_4097_reloaded.checkpoint_digest(),
+        ck_4097_online.checkpoint_digest()
+    );
 }

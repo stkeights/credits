@@ -47,12 +47,13 @@ use xcr_codec::wire::WireError;
 use xcr_codec::wire_table;
 use xcr_consensus::COMMITTEE_DECODE_BOUND;
 use xcr_contracts::wire::{
-    Addr, Amt, Bundle, Bytes, Epoch, Hash, I128, List32, NonEmptyBytes, Pubkey, Raw, U8, U64,
-    Unique32,
+    Addr, Amt, Bundle, Bytes, Epoch, Hash, I128, List8, List32, NonEmptyBytes, Pubkey, Raw, U8,
+    U64, Unique32,
 };
 
 use super::fields::{
-    Account, AgileKem, HandoverCert, Header, Reserves, SEAT, SealCert, SealShares, Share,
+    Account, AgileKem, EpochWorkWitnessCodec, HandoverCert, Header, Reserves, SEAT, SealCert,
+    SealShares, Share,
 };
 use super::*;
 
@@ -98,6 +99,16 @@ wire_table! {
         janus_tag: Raw,
         out_ciphertext: Bytes(xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES),
         epoch: Epoch,
+    },
+    21 => SnapshotPageProof {
+        snapshot_pages_root: Hash,
+        total_pages: U64,
+        page_index: U64,
+        siblings: List8(0..=MAX_SNAPSHOT_PAGE_PROOF_DEPTH, Hash),
+    } if page_index < total_pages,
+    22 => EpochWorkWitness {
+        epoch: Epoch,
+        witness: EpochWorkWitnessCodec,
     },
     // An unrecognised item has no tag of its own: it is the bytes it arrived as. `0` is
     // never read here, because a frame with an unknown tag is kept before the table is asked.
@@ -157,12 +168,23 @@ impl SyncItem {
     /// Checked version of [`Self::encode_into`] returning [`WireError`] instead of panicking when
     /// any field violates its wire bounds. Leaves `out` unchanged on error.
     pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if let Self::SnapshotPageProof {
+            total_pages,
+            page_index,
+            ..
+        } = self
+            && *page_index >= *total_pages
+        {
+            return Err(WireError::InvalidDiscriminant(21));
+        }
         try_encode_into(self, out)
     }
 
     /// Checked version of [`Self::encode_into`] returning the newly encoded bytes.
     pub fn try_encode(&self) -> Result<Vec<u8>, WireError> {
-        try_encode(self)
+        let mut out = Vec::new();
+        self.try_encode_into(&mut out)?;
+        Ok(out)
     }
 
     /// Appends the item: its tag and its fields.

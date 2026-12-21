@@ -39,13 +39,14 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use xcr_codec::wire::WireError;
 use xcr_contracts::wire::{
-    Addr, Bytes, Bytes16, Codec, Raw, SampleMode, Sampler, U8, U16, U32, U64,
+    Addr, Bytes, Bytes16, Codec, NonEmptyBytes, Raw, SampleMode, Sampler, U8, U16, U32, U64,
 };
 
 use super::wire::{
-    COMPACT_STEALTH_HEADER_BYTES, MAX_COOKIE_INNER_BYTES, MAX_OMR_DIGEST_BYTES,
-    MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_POOL_TX_BYTES, OMR_WIRE_MAGIC, PQ_POOL_NOTES_PER_PAGE,
-    PQ_POOL_PAGE_BYTES, is_valid_omr_digest_wire_bytes,
+    COMPACT_STEALTH_HEADER_BYTES, MAX_BATCH_AUCTION_ORDERS_PER_RPC,
+    MAX_CLEAR_BATCH_AUCTION_ORDERS_WIRE_BYTES, MAX_COOKIE_INNER_BYTES, MAX_OMR_DIGEST_BYTES,
+    MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_POOL_TX_BYTES, MAX_SIGNED_BATCH_AUCTION_ORDER_WIRE_BYTES,
+    OMR_WIRE_MAGIC, PQ_POOL_NOTES_PER_PAGE, PQ_POOL_PAGE_BYTES, is_valid_omr_digest_wire_bytes,
 };
 use super::{CompactStealthHeaderWire, NodeRpcRequest};
 use crate::rpc_inheritance::{
@@ -81,7 +82,7 @@ impl Codec<u8> for AtMost {
 const WITH_COOKIE_TAG: u8 = 175;
 /// Tag of [`NodeRpcRequest::WithAdminToken`].
 const WITH_ADMIN_TOKEN_TAG: u8 = 193;
-/// Tag of [`NodeRpcRequest::UnlockMainnetGenesis`].
+/// Retired tag of `UnlockMainnetGenesis` (loopback-only; refused inside `WithCookie`).
 const UNLOCK_MAINNET_GENESIS_TAG: u8 = 7;
 /// Tag of [`NodeRpcRequest::UnlockGenesisWithHeaders`].
 const UNLOCK_GENESIS_WITH_HEADERS_TAG: u8 = 190;
@@ -344,14 +345,191 @@ impl Codec<CompactStealthHeaderWire> for CompactStealthHeader {
     }
 }
 
-/// Raw `b"XOMR"` [`xcr_crypto::OmrDigest`] wire bytes (or empty when `found == false`),
-/// rejecting plaintext `XCROMR01` envelopes on decode, `try_put`, and `put` (`RA2-LOW-03`).
+/// A `u16` bounded inclusively to `self.0..=self.1` on both `try_put` and `take`.
+pub(crate) struct RangeU16(pub u16, pub u16);
+impl Codec<u16> for RangeU16 {
+    fn put(&self, value: &u16, out: &mut Vec<u8>) {
+        U16.put(value, out);
+    }
+    fn try_put(&self, value: &u16, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if *value < self.0 {
+            return Err(WireError::LengthUnderflow {
+                len: usize::from(*value),
+                min: usize::from(self.0),
+            });
+        }
+        if *value > self.1 {
+            return Err(WireError::LengthOverflow {
+                len: usize::from(*value),
+                max: usize::from(self.1),
+            });
+        }
+        U16.put(value, out);
+        Ok(())
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<u16> {
+        U16.take(bytes, pos).filter(|&v| v >= self.0 && v <= self.1)
+    }
+    fn len(&self, _: &u16) -> usize {
+        2
+    }
+    fn min_encoded_bytes(&self) -> usize {
+        2
+    }
+    fn sample(&self, s: &mut Sampler) -> u16 {
+        match s.mode {
+            SampleMode::Smallest => self.0,
+            SampleMode::Largest => self.1,
+            SampleMode::Typical => {
+                let span = u64::from(self.1.saturating_sub(self.0)).saturating_add(1);
+                self.0.saturating_add((s.next() % span) as u16)
+            }
+        }
+    }
+}
+
+/// A `u32` bounded inclusively to `self.0..=self.1` on both `try_put` and `take`.
+pub(crate) struct RangeU32(pub u32, pub u32);
+impl Codec<u32> for RangeU32 {
+    fn put(&self, value: &u32, out: &mut Vec<u8>) {
+        U32.put(value, out);
+    }
+    fn try_put(&self, value: &u32, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if *value < self.0 {
+            return Err(WireError::LengthUnderflow {
+                len: usize::try_from(*value).unwrap_or(usize::MAX),
+                min: usize::try_from(self.0).unwrap_or(usize::MAX),
+            });
+        }
+        if *value > self.1 {
+            return Err(WireError::LengthOverflow {
+                len: usize::try_from(*value).unwrap_or(usize::MAX),
+                max: usize::try_from(self.1).unwrap_or(usize::MAX),
+            });
+        }
+        U32.put(value, out);
+        Ok(())
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<u32> {
+        U32.take(bytes, pos).filter(|&v| v >= self.0 && v <= self.1)
+    }
+    fn len(&self, _: &u32) -> usize {
+        4
+    }
+    fn min_encoded_bytes(&self) -> usize {
+        4
+    }
+    fn sample(&self, s: &mut Sampler) -> u32 {
+        match s.mode {
+            SampleMode::Smallest => self.0,
+            SampleMode::Largest => self.1,
+            SampleMode::Typical => {
+                let span = u64::from(self.1.saturating_sub(self.0)).saturating_add(1);
+                self.0.saturating_add((s.next() % span) as u32)
+            }
+        }
+    }
+}
+
+/// Signed batch-auction orders inside `NodeRpcRequest::ClearBatchAuction` (`tag 107`, `MD-18`):
+/// `u16` count (`1..=MAX_BATCH_AUCTION_ORDERS_PER_RPC`), each order
+/// `1..=MAX_SIGNED_BATCH_AUCTION_ORDER_WIRE_BYTES` (`64 KiB + 256 B` for `HybridMultisig`), and
+/// aggregate body bytes `<= MAX_CLEAR_BATCH_AUCTION_ORDERS_WIRE_BYTES` (`768 KiB - 128 B`).
+pub(crate) struct BatchAuctionOrdersList;
+impl Codec<Vec<Vec<u8>>> for BatchAuctionOrdersList {
+    fn put(&self, value: &Vec<Vec<u8>>, out: &mut Vec<u8>) {
+        let count = value.len().min(usize::from(u16::MAX)) as u16;
+        U16.put(&count, out);
+        for order in value.iter().take(usize::from(count)) {
+            let len = order.len().min(u32::MAX as usize);
+            U32.put(&(len as u32), out);
+            out.extend_from_slice(&order[..len]);
+        }
+    }
+    fn try_put(&self, value: &Vec<Vec<u8>>, out: &mut Vec<u8>) -> Result<(), WireError> {
+        if value.is_empty() {
+            return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+        }
+        let max_count = MAX_BATCH_AUCTION_ORDERS_PER_RPC.min(usize::from(u16::MAX));
+        if value.len() > max_count {
+            return Err(WireError::LengthOverflow {
+                len: value.len(),
+                max: max_count,
+            });
+        }
+        let start = out.len();
+        U16.put(&(value.len() as u16), out);
+        let body_start = out.len();
+        for order in value {
+            if let Err(err) =
+                NonEmptyBytes(MAX_SIGNED_BATCH_AUCTION_ORDER_WIRE_BYTES).try_put(order, out)
+            {
+                out.truncate(start);
+                return Err(err);
+            }
+            let used = out.len() - body_start;
+            if used > MAX_CLEAR_BATCH_AUCTION_ORDERS_WIRE_BYTES {
+                out.truncate(start);
+                return Err(WireError::LengthOverflow {
+                    len: used,
+                    max: MAX_CLEAR_BATCH_AUCTION_ORDERS_WIRE_BYTES,
+                });
+            }
+        }
+        Ok(())
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<Vec<Vec<u8>>> {
+        let count = usize::from(U16.take(bytes, pos)?);
+        if count == 0
+            || count > MAX_BATCH_AUCTION_ORDERS_PER_RPC
+            || count > bytes.len().saturating_sub(*pos) / 5
+        {
+            return None;
+        }
+        let start = *pos;
+        let mut orders = Vec::with_capacity(count);
+        for _ in 0..count {
+            orders.push(NonEmptyBytes(MAX_SIGNED_BATCH_AUCTION_ORDER_WIRE_BYTES).take(bytes, pos)?);
+            if *pos - start > MAX_CLEAR_BATCH_AUCTION_ORDERS_WIRE_BYTES {
+                return None;
+            }
+        }
+        Some(orders)
+    }
+    fn len(&self, value: &Vec<Vec<u8>>) -> usize {
+        2 + value.iter().map(|o| 4 + o.len()).sum::<usize>()
+    }
+    fn min_encoded_bytes(&self) -> usize {
+        7
+    }
+    fn sample(&self, s: &mut Sampler) -> Vec<Vec<u8>> {
+        let target = s.count(1, MAX_BATCH_AUCTION_ORDERS_PER_RPC);
+        let mut orders = Vec::with_capacity(target);
+        let mut used = 0usize;
+        while orders.len() < target {
+            let order = NonEmptyBytes(MAX_SIGNED_BATCH_AUCTION_ORDER_WIRE_BYTES).sample(s);
+            let step = 4 + order.len();
+            if !orders.is_empty()
+                && used.saturating_add(step) > MAX_CLEAR_BATCH_AUCTION_ORDERS_WIRE_BYTES
+            {
+                break;
+            }
+            used = used.saturating_add(step);
+            orders.push(order);
+        }
+        orders
+    }
+}
+
+/// Raw `b"XOMR"` [`xcr_crypto::omr::OmrDigest`] wire bytes (or empty when `found == false`),
+/// rejecting plaintext `XCROMR01` envelopes on decode and `try_put` without ever panicking in
+/// `put` (`RA2-LOW-03`, `MD-10`).
 pub(crate) struct OmrDigestBytes;
 impl Codec<Vec<u8>> for OmrDigestBytes {
     fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
-        self.try_put(value, out).expect(
-            "OmrDigestBytes must be empty or a valid b\"XOMR\" digest within MAX_OMR_DIGEST_BYTES",
-        );
+        let len = value.len().min(u32::MAX as usize);
+        U32.put(&(len as u32), out);
+        out.extend_from_slice(&value[..len]);
     }
     fn try_put(&self, value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
         if value.len() > MAX_OMR_DIGEST_BYTES {

@@ -355,6 +355,36 @@ mod tests {
         assert!(hdr.is_v2);
         assert_eq!(hdr.wal_len, 22_000);
         assert_eq!(hdr.stripe_groups, 1);
+
+        // S3-01: XCRSCRB3 encodes u64 stripe_groups (> u32::MAX -> > 256 TiB WALs) losslessly!
+        let v3_sidecar = encode_wal_parity_sidecar_v3(&original);
+        assert_eq!(&v3_sidecar[..8], &SCRUB_MAGIC_V3);
+        let hdr_v3 = parse_wal_parity_header(&v3_sidecar).unwrap();
+        assert!(hdr_v3.is_v3);
+        assert_eq!(hdr_v3.wal_len, 22_000);
+        assert_eq!(hdr_v3.stripe_groups, 1);
+        assert_eq!(hdr_v3.wal_digest, Some(sha256(&original)));
+        let mut damaged_v3 = original.clone();
+        damaged_v3[100..200].fill(0xAA);
+        assert_eq!(
+            verify_and_heal_wal_bytes(&mut damaged_v3, &v3_sidecar).unwrap(),
+            1
+        );
+        assert_eq!(damaged_v3, original);
+
+        // Synthetic >256 TiB XCRSCRB3 header (`stripe_groups = u32::MAX + 77`) parses without u32 truncation.
+        let huge_groups = u64::from(u32::MAX) + 77;
+        let huge_wal_len =
+            huge_groups * (SCRUB_STRIPE_SECTORS as u64) * (SCRUB_SECTOR_BYTES as u64);
+        let digest = sha256(b"huge-wal");
+        let mut huge_v3 = encode_wal_parity_header_v3(huge_wal_len, huge_groups, digest).to_vec();
+        let mac = domain_hash(WAL_SCRUB_MAC_DOMAIN, &[&huge_v3]);
+        huge_v3.extend_from_slice(mac.as_bytes());
+        let parsed_huge = parse_wal_parity_header(&huge_v3).unwrap();
+        assert!(parsed_huge.is_v3);
+        assert_eq!(parsed_huge.wal_len, huge_wal_len);
+        assert_eq!(parsed_huge.stripe_groups, huge_groups);
+        assert_eq!(parsed_huge.wal_digest, Some(digest));
         assert_eq!(hdr.wal_digest, Some(sha256(&original)));
 
         // Dual-sector corruption (sector 1 and sector 4).
@@ -499,7 +529,7 @@ mod tests {
         let large_count = u64::from(u32::MAX) + 705_032_705; // 5_000_000_000
         let mut s3_auto =
             encode_seal_snapshot_envelope(EpochId(7), sc_v1, large_count, b"framed-items-v3-auto");
-        assert_eq!(&s3_auto[..8], &SNAPSHOT_MAGIC_V3);
+        assert_eq!(&s3_auto[..8], &SEAL_SNAPSHOT_MAGIC_V3);
         let d3_auto = decode_seal_snapshot_envelope(&s3_auto).unwrap();
         assert_eq!(d3_auto.epoch, EpochId(7));
         assert_eq!(d3_auto.commitment, sc_v1);
@@ -1052,5 +1082,32 @@ mod tests {
         );
         scb[12] ^= 0x01;
         assert!(decode_validator_bundles_envelope(&scb).is_err());
+    }
+
+    #[test]
+    fn signed_reward_policy_xcrpol01_roundtrips_slh_dsa_256s_signature() {
+        use xcr_crypto::{Keypair, SignatureScheme};
+
+        let mut slh_owner = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x88; 32]);
+        let target_a = Keypair::from_seed(SignatureScheme::HybridMlDsa87, [0x89; 32]);
+        let targets = vec![
+            RewardTargetSpec::pubkey(target_a.public_key(), 70).unwrap(),
+            RewardTargetSpec::handle("@treasury.xcr", 30).unwrap(),
+        ];
+        let policy = SignedRewardPolicy::sign_with_keypair(&mut slh_owner, 4, targets)
+            .expect("SLH-DSA-256s reward policy signs");
+        assert_eq!(policy.signature_bytes.len(), 29_857);
+        assert!(policy.verify());
+
+        let wire = policy.to_bytes();
+        assert_eq!(&wire[..8], &REWARD_POLICY_MAGIC);
+        let decoded = SignedRewardPolicy::from_bytes(&wire)
+            .expect("SLH-DSA-256s XCRPOL01 reward policy decodes and verifies");
+        assert_eq!(decoded, policy);
+
+        let mut tampered = wire.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(SignedRewardPolicy::from_bytes(&tampered).is_err());
     }
 }

@@ -62,12 +62,16 @@ use crate::store::{AccountIndexRegistry, KeyBundleLru, MAX_CACHED_KEY_BUNDLES};
 
 use crate::wal_record::MAX_SWAP_OFFERS;
 
+/// Default retention ceiling for hot `miner_balances` entries before bounded dust/inactive
+/// eviction runs (`S2-3.1`), preventing unbounded `112 GB` RAM growth at 1B miners.
+pub const MAX_TRACKED_PROVEN_MINERS: usize = 1_048_576;
+
 /// Everything a node holds about the ledger: every account and contract, the totals, and the
 /// state tree behind its root. Records change it only through [`LedgerState::apply_in_memory`],
 /// so every node that applies the same records holds the same state.
 #[derive(Clone)]
 pub struct LedgerState {
-    /// The seal whose operations are being applied ([`WalRecord::OpenSeal`]): the day their
+    /// The seal whose operations are being applied ([`crate::WalRecord::OpenSeal`]): the day their
     /// spends are charged to and the epoch they show their owners alive at
     /// (`account_spending`). Not part of the state root: every seal sets it before it is used.
     pub seal_clock: Option<crate::account_spending::SealClock>,
@@ -133,6 +137,28 @@ pub struct LedgerState {
     /// without scanning closed or other-asset orders. Query index only (not a state-root leaf).
     pub open_order_index: BTreeMap<(Hash32, bool, u128, u64, Hash32), ()>,
     pub handles: BTreeMap<String, StoredOnchainHandle>,
+    /// `O(log N)` secondary index mapping each owner address to the `@name.xcr` handles it owns
+    /// (`S3-07`), eliminating `O(|handles|)` full scans during key rotation.
+    pub handles_by_owner: BTreeMap<Address, BTreeSet<String>>,
+    pub(crate) handles_by_owner_indexed_count: usize,
+    /// `O(log N)` incremental reference count of active non-address-keyed contract objects
+    /// protecting each account from dormant archival (`S2-3.4`), eliminating `O(N_contracts)`
+    /// full contract scans during archival sweeps.
+    pub account_protection_refcount: BTreeMap<Address, u32>,
+    pub(crate) account_protection_indexed_objects: usize,
+    /// `O(log N)` incremental per-address total of XCR locked in open HTLCs, open payment
+    /// channels, and open order-book bids (`S2-3.6`), eliminating quadratic handle-expiry scans.
+    pub account_locked_contract_bits: BTreeMap<Address, u128>,
+    pub(crate) account_locked_indexed_objects: usize,
+    /// `O(log N + k)` secondary due-epoch indices for inheritance claims, finalizations, and
+    /// cascading estate escrow windows (`S3-11`), plus an `O(k_cascaded)` index of already-cascaded
+    /// estate escrows (`O(1)` when empty).
+    pub legacy_claim_due_index: BTreeSet<(u64, Address)>,
+    pub legacy_finalize_due_index: BTreeSet<(u64, Address)>,
+    pub estate_escrow_due_index: BTreeSet<(u64, Address)>,
+    pub cascaded_estate_escrows: BTreeSet<Address>,
+    pub(crate) legacy_due_indexed_count: usize,
+    pub(crate) estate_escrow_due_indexed_count: usize,
     pub lane_nonces: BTreeMap<(Address, u32), u64>,
     pub deeds: BTreeMap<Hash32, StoredDeed>,
     pub endorsements: BTreeMap<Hash32, StoredEndorsement>,
@@ -167,17 +193,23 @@ pub struct LedgerState {
     /// operation; `Some(...)` once consensus sunsets the RPO pool and unlocks Suite `0x03` exits.
     pub pq_pool_sunset: Option<PoolSunsetState>,
     /// Active spend-anchor roots of the quantum-safe pool: at most
-    /// [`crate::ledger_apply::MAX_RECENT_PQ_POOL_ROOTS`] rolling per-tx anchors plus permanent
-    /// frozen Era roots.
+    /// [`crate::ledger_apply::MAX_RECENT_PQ_POOL_ROOTS`] epoch-seal anchors plus the active
+    /// intra-epoch live root ([`Self::pq_pool_live_root`]) and permanent frozen Era roots.
     pub pq_pool_roots: BTreeSet<Hash32>,
-    /// FIFO recency queue bounding rolling per-tx anchors in [`Self::pq_pool_roots`].
+    /// FIFO recency queue bounding epoch-seal anchors in [`Self::pq_pool_roots`] (`S3-08`).
     pub pq_pool_recent_roots: VecDeque<Hash32>,
+    /// Active intra-epoch shielded-pool note-tree root accepted alongside
+    /// [`Self::pq_pool_recent_roots`] without evicting epoch-seal anchors (`S3-08`).
+    pub pq_pool_live_root: Option<Hash32>,
     /// Permanent frozen Era roots retained in [`Self::pq_pool_roots`] across rolling evictions.
     pub pq_pool_frozen_era_roots: BTreeSet<Hash32>,
     /// Total value held by the quantum-safe pool (the turnstile).
     pub pq_pool_balance: Amount,
     /// The note tree's current frontier (encoded `xcr_stark_circuits::pool::NoteFrontier`).
     pub pq_pool_frontier: Vec<u8>,
+    /// Active-era incremental `O(32)` clean-origin `NoteFrontier` over
+    /// `try_clean_leaf_in_era(&cm, era, local_pos)` leaves (`CR-05`, matching `HolderSignalAir`).
+    pub pq_pool_clean_frontier: Vec<u8>,
     /// The pool fast path's anchors and frozen nullifiers (`docs/CONSENSUS_PONC.md` §4.3.1).
     pub pq_pool_fast: crate::PqPoolFastState,
     /// The upgrade-signalling tally (`docs/UPGRADES.md` §3). Empty until a window begins.
@@ -191,10 +223,10 @@ pub struct LedgerState {
     /// Unreplenished balance (in bits) of cold-archived Accounts available to offset `O = min(B, M)`
     /// when `S_live < L` (`docs/SELF_REGULATION.md` `SR-07`).
     pub unreplenished_archived_bits: u128,
-    /// Verified-work-per-credit EMA in micros (`CLAIM-SAFE-06`, `CLAIM-SAFE-24`).
-    pub work_per_credit_micros_ema: u64,
-    /// Verified work settled in the most recent epoch (`CLAIM-SAFE-06`, `CLAIM-SAFE-24`).
-    pub last_epoch_verified_work: u64,
+    /// Verified-work-per-credit EMA in micros (`S2-2.1`: widened to `u128` for 1B-node scale).
+    pub work_per_credit_micros_ema: u128,
+    /// Verified work settled in the most recent epoch (`S2-2.1`: widened to `u128`).
+    pub last_epoch_verified_work: u128,
     /// Bits distributed in the most recent epoch (`CLAIM-SAFE-06`, `CLAIM-SAFE-24`).
     pub last_epoch_distributed_bits: u128,
     /// Canonical 44-byte `ForwardingPhi::to_bytes()` payload (`CLAIM-MINE-02`), `None` while unset.
@@ -206,7 +238,7 @@ pub struct LedgerState {
     /// (`[C-24]`). `None` at genesis until first set.
     pub lane_fee_market: Option<crate::StoredLaneFeeMarket>,
     pub liquidity_pools: BTreeMap<Hash32, StoredLiquidityPool>,
-    pub amm_lp_shares: BTreeMap<(Address, Hash32), u64>,
+    pub amm_lp_shares: BTreeMap<(Address, Hash32), u128>,
     pub price_feeds: BTreeMap<String, BTreeMap<Address, (u64, u64)>>,
     pub free_transfers_used_today: BTreeMap<(Address, u64), u8>,
     pub held_payments: BTreeMap<Hash32, StoredHeldPayment>,
@@ -227,6 +259,13 @@ pub struct LedgerState {
     /// (`key_records`). Committed through each Account's `aux_commitment`; kept when an Account is
     /// archived.
     pub key_records: BTreeMap<Address, xcr_contracts::key_rotation::KeyRecord>,
+    /// `O(log N)` order-independent secondary reverse index mapping
+    /// `record.active_pubkey.to_address()` back to the sorted set of genesis account addresses
+    /// whose [`xcr_contracts::key_rotation::KeyRecord`] currently names that active key (`CR-09`, `RA1-H1`). Kept in lockstep
+    /// with [`Self::key_records`] so inserting, rotating away, rolling back, or rebuilding accounts
+    /// never erases another account sharing an active key. Query index only (not a `state_tree`
+    /// leaf).
+    pub active_pubkey_to_account: BTreeMap<Address, BTreeSet<Address>>,
     /// The release handover: the measurement and, once they retired, the epoch the release
     /// keys retired at (`release_handover`).
     pub release_handover: crate::release_handover::ReleaseHandoverState,
@@ -239,7 +278,7 @@ pub struct LedgerState {
     /// Total count of settled finalized legacies compacted into [`Self::compacted_legacy_root`].
     pub compacted_legacy_count: u64,
     /// Heirs' claim windows of distributed estates, keyed by the deceased owner
-    /// (`legacy_splits::CascadingEstateEscrow`).
+    /// (`inheritance::CascadingEstateEscrow`).
     pub estate_escrows: BTreeMap<Address, crate::inheritance::CascadingEstateEscrow>,
     /// Addresses with archived accounts not yet revived, each with its nonce floor (`archival`).
     pub archived_stubs: BTreeMap<Address, ArchivedAccountStub>,
@@ -326,6 +365,8 @@ pub struct LedgerState {
     pub retired_era_nullifier_roots: BTreeMap<u32, [u8; 32]>,
     /// Per-retired-era frozen note-tree roots (`[E-05]`).
     pub retired_era_note_roots: BTreeMap<u32, [u8; 32]>,
+    /// Per-retired-era frozen depth-32 `SHAKE256-384` emergency backup note roots (`S3-04`).
+    pub retired_era_backup_roots_384: BTreeMap<u32, [u8; 48]>,
     /// One-time nullifiers for era-migration revivals and Suite `0x03` emergency pool exits
     /// preventing any retired or exited note from being claimed twice (`[E-05]`).
     pub revival_nullifiers: BTreeSet<[u8; 32]>,
@@ -371,6 +412,18 @@ impl LedgerState {
             book_orders: BTreeMap::new(),
             open_order_index: BTreeMap::new(),
             handles: BTreeMap::new(),
+            handles_by_owner: BTreeMap::new(),
+            handles_by_owner_indexed_count: 0,
+            account_protection_refcount: BTreeMap::new(),
+            account_protection_indexed_objects: 0,
+            account_locked_contract_bits: BTreeMap::new(),
+            account_locked_indexed_objects: 0,
+            legacy_claim_due_index: BTreeSet::new(),
+            legacy_finalize_due_index: BTreeSet::new(),
+            estate_escrow_due_index: BTreeSet::new(),
+            cascaded_estate_escrows: BTreeSet::new(),
+            legacy_due_indexed_count: 0,
+            estate_escrow_due_indexed_count: 0,
             lane_nonces: BTreeMap::new(),
             deeds: BTreeMap::new(),
             endorsements: BTreeMap::new(),
@@ -388,9 +441,11 @@ impl LedgerState {
             pq_pool_sunset: None,
             pq_pool_roots: BTreeSet::new(),
             pq_pool_recent_roots: VecDeque::new(),
+            pq_pool_live_root: None,
             pq_pool_frozen_era_roots: BTreeSet::new(),
             pq_pool_balance: Amount::ZERO,
             pq_pool_frontier: Vec::new(),
+            pq_pool_clean_frontier: Vec::new(),
             pq_pool_fast: crate::PqPoolFastState::default(),
             signal_tally: crate::SignalTallyState::default(),
             holder_tally: crate::HolderTallyState::default(),
@@ -416,6 +471,7 @@ impl LedgerState {
             cancel_copilots: BTreeMap::new(),
             legacy_states: BTreeMap::new(),
             key_records: BTreeMap::new(),
+            active_pubkey_to_account: BTreeMap::new(),
             estate_escrows: BTreeMap::new(),
             release_handover: Default::default(),
             finalized_legacy_owners: BTreeSet::new(),
@@ -454,6 +510,7 @@ impl LedgerState {
             retired_era_archives: BTreeMap::new(),
             retired_era_nullifier_roots: BTreeMap::new(),
             retired_era_note_roots: BTreeMap::new(),
+            retired_era_backup_roots_384: BTreeMap::new(),
             revival_nullifiers: BTreeSet::new(),
         }
     }
@@ -509,8 +566,8 @@ impl LedgerState {
 
     #[inline]
     pub fn work_rate_leaf_of(
-        work_per_credit_micros_ema: u64,
-        last_epoch_verified_work: u64,
+        work_per_credit_micros_ema: u128,
+        last_epoch_verified_work: u128,
         last_epoch_distributed_bits: u128,
     ) -> Option<Hash32> {
         if work_per_credit_micros_ema == 0
@@ -627,9 +684,10 @@ impl LedgerState {
         }
     }
 
-    /// Returns all active non-frozen rolling shielded-pool anchor roots in exact FIFO insertion
-    /// order (oldest first -> newest last, `[C-08]`), appending any directly-inserted fallback
-    /// root present in [`Self::pq_pool_roots`] so no active anchor is ever lost.
+    /// Returns all active non-frozen epoch-seal shielded-pool anchor roots in exact FIFO insertion
+    /// order (oldest first -> newest last, `[C-08]`, `S3-08`), omitting [`Self::pq_pool_live_root`]
+    /// when it has not yet been promoted into the epoch-seal anchor ring (snapshots emit it
+    /// separately via [`crate::WalRecord::SetPqPoolLiveRoot`]).
     pub fn rolling_pq_pool_roots_fifo(&self) -> Vec<Hash32> {
         let mut rolling = Vec::with_capacity(self.pq_pool_recent_roots.len());
         let mut seen = BTreeSet::new();
@@ -642,7 +700,10 @@ impl LedgerState {
             }
         }
         for &r in &self.pq_pool_roots {
-            if !self.pq_pool_frozen_era_roots.contains(&r) && seen.insert(r) {
+            if !self.pq_pool_frozen_era_roots.contains(&r)
+                && self.pq_pool_live_root != Some(r)
+                && seen.insert(r)
+            {
                 rolling.push(r);
             }
         }
@@ -769,19 +830,31 @@ impl LedgerState {
         locked_bond_bits: u128,
         update_acc: bool,
     ) -> u128 {
+        let old_owner_if_active = self
+            .state_bond_locks
+            .get(&object_id)
+            .copied()
+            .filter(|&b| b > 0)
+            .and_then(|_| self.state_bond_lock_owners.get(&object_id).copied());
         let old = if locked_bond_bits == 0 {
-            if let Some(old_owner) = self.state_bond_lock_owners.remove(&object_id)
-                && update_acc
-            {
-                self.state_tree
-                    .remove(&crate::state_leaves::state_bond_lock_owner_leaf_hash(
-                        &object_id, &old_owner,
-                    ));
+            if let Some(old_owner) = self.state_bond_lock_owners.remove(&object_id) {
+                self.account_protection_indexed_objects =
+                    self.account_protection_indexed_objects.saturating_sub(1);
+                if update_acc {
+                    self.state_tree
+                        .remove(&crate::state_leaves::state_bond_lock_owner_leaf_hash(
+                            &object_id, &old_owner,
+                        ));
+                }
             }
             self.state_bond_locks.remove(&object_id)
         } else {
             self.state_bond_locks.insert(object_id, locked_bond_bits)
         };
+        let new_owner_if_active = (locked_bond_bits > 0)
+            .then(|| self.state_bond_lock_owners.get(&object_id).copied())
+            .flatten();
+        self.adjust_state_bond_owner_protection(old_owner_if_active, new_owner_if_active);
         let old_bits = old.unwrap_or(0);
         self.state_bonds_total_bits = self
             .state_bonds_total_bits
@@ -815,6 +888,11 @@ impl LedgerState {
         let old_bits = self.set_state_bond_lock_mem(object_id, locked_bond_bits, update_acc);
         if locked_bond_bits > 0 {
             let prev_owner = self.state_bond_lock_owners.insert(object_id, owner);
+            if prev_owner.is_none() {
+                self.account_protection_indexed_objects =
+                    self.account_protection_indexed_objects.saturating_add(1);
+            }
+            self.adjust_state_bond_owner_protection(prev_owner, Some(owner));
             if update_acc && prev_owner != Some(owner) {
                 let old_h = prev_owner
                     .map(|o| crate::state_leaves::state_bond_lock_owner_leaf_hash(&object_id, &o));
@@ -1047,7 +1125,9 @@ impl LedgerState {
         }
         let new_h =
             update_acc.then(|| crate::state_leaves::agent_quota_policy_leaf_hash(&owner, &policy));
+        let new_active = !policy.revoked_by_owner;
         let old = self.agent_quota_policies.insert(key, policy);
+        self.adjust_agent_quota_protection(owner, old.as_ref(), Some(new_active));
         if update_acc {
             let old_h = old
                 .as_ref()
@@ -1137,12 +1217,62 @@ impl LedgerState {
         count
     }
 
+    /// `O(log N)` zero-clone check whether `addr` holds a tracked miner balance (`S2-3.1`),
+    /// replacing full `BTreeSet<Address>` clones of `miner_balances.keys()` every epoch seal.
+    #[inline]
+    pub fn is_proven_miner(&self, addr: &Address) -> bool {
+        self.miner_balances.get(addr).is_some_and(|a| !a.is_zero())
+    }
+
     /// Evicts all zero-balance entries from [`Self::miner_balances`] (`[C-06]`), returning the
     /// number of removed entries (zero-balance entries are never committed to `state_tree`).
     pub fn evict_zero_miner_balances(&mut self) -> usize {
         let before = self.miner_balances.len();
         self.miner_balances.retain(|_, amt| !amt.is_zero());
         before - self.miner_balances.len()
+    }
+
+    /// Bounded RAM-capping eviction for [`Self::miner_balances`] (`S2-3.1`): when
+    /// `miner_balances.len() > max_retained`, evicts at most `max_evict_per_call` inactive
+    /// entries whose balance is zero or strictly below `dust_threshold` and absent from hot
+    /// `accounts` (bounded scan of at most `max_evict_per_call * 8` entries per seal so a 60s
+    /// epoch seal never stalls at 1B miners). Updates `miner_balances_total_bits` and `state_tree`
+    /// and returns `(evicted_count, evicted_bits)`.
+    pub fn prune_inactive_miner_balances(
+        &mut self,
+        max_retained: usize,
+        dust_threshold: Amount,
+        max_evict_per_call: usize,
+        update_acc: bool,
+    ) -> (usize, u128) {
+        if max_evict_per_call == 0 || self.miner_balances.len() <= max_retained {
+            return (0, 0);
+        }
+        let target = (self.miner_balances.len() - max_retained).min(max_evict_per_call);
+        let scan_cap = target.saturating_mul(8).max(1_024);
+        let mut victims = Vec::with_capacity(target);
+        for (&addr, &amt) in self.miner_balances.iter().take(scan_cap) {
+            if amt.is_zero() || (amt < dust_threshold && !self.accounts.contains_key(&addr)) {
+                victims.push((addr, amt));
+                if victims.len() >= target {
+                    break;
+                }
+            }
+        }
+        let mut swept_bits = 0u128;
+        for (addr, amt) in &victims {
+            self.miner_balances.remove(addr);
+            if !amt.is_zero() {
+                self.miner_balances_total_bits =
+                    self.miner_balances_total_bits.saturating_sub(amt.bits());
+                swept_bits = swept_bits.saturating_add(amt.bits());
+                if update_acc {
+                    self.state_tree
+                        .remove(&crate::state_leaves::miner_balance_leaf_hash(addr, *amt));
+                }
+            }
+        }
+        (victims.len(), swept_bits)
     }
 
     /// Sweeps dormant dust/zero entries from [`Self::miner_balances`] whose balance is strictly
@@ -1218,8 +1348,10 @@ impl LedgerState {
             return false;
         }
         let new_bits = offer.xcr_amount.bits();
+        let new_maker = offer.maker_address;
         let new_h = update_acc.then(|| crate::state_leaves::swap_offer_leaf_hash(&offer));
         let old = self.swap_offers.insert(id, offer);
+        self.adjust_swap_offer_protection(old.as_ref(), Some(new_maker));
         let old_bits = old.as_ref().map_or(0, |prev| prev.xcr_amount.bits());
         self.locked_contracts_total_bits = self
             .locked_contracts_total_bits
@@ -1229,7 +1361,6 @@ impl LedgerState {
             let old_h = old.as_ref().map(crate::state_leaves::swap_offer_leaf_hash);
             self.state_tree.replace(old_h.as_ref(), new_h);
         }
-        self.mark_state_dirty();
         true
     }
 
@@ -1238,6 +1369,7 @@ impl LedgerState {
     pub fn apply_remove_swap_offer_mem(&mut self, offer_id: &Hash32, update_acc: bool) {
         let old = self.swap_offers.remove(offer_id);
         if let Some(prev) = old.as_ref() {
+            self.adjust_swap_offer_protection(Some(prev), None);
             self.locked_contracts_total_bits = self
                 .locked_contracts_total_bits
                 .saturating_sub(prev.xcr_amount.bits());
@@ -1245,7 +1377,6 @@ impl LedgerState {
                 let old_h = crate::state_leaves::swap_offer_leaf_hash(prev);
                 self.state_tree.replace(Some(&old_h), None);
             }
-            self.mark_state_dirty();
         }
     }
 
@@ -1254,8 +1385,10 @@ impl LedgerState {
     pub fn apply_extension_entry_mem(&mut self, entry: ExtensionRegistryEntry, update_acc: bool) {
         let id = entry.extension_id;
         let new_bond_bits = entry.bond.bits();
+        let new_owner = entry.owner;
         let new_h = update_acc.then(|| crate::state_leaves::extension_leaf_hash(&entry));
         let old = self.extensions.insert(id, entry);
+        self.adjust_extension_protection(old.as_ref(), Some(new_owner));
         let old_bond_bits = old.as_ref().map_or(0, |prev| prev.bond.bits());
         self.locked_contracts_total_bits = self
             .locked_contracts_total_bits
@@ -1510,6 +1643,916 @@ impl LedgerState {
             })
             .take(limit)
             .collect()
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Incremental O(log N) secondary indices for archival protection (`S2-3.4`), handle expiry
+    // (`S2-3.6`), key-rotation handle updates (`S3-07`), and inheritance scheduling (`S3-11`).
+    // -----------------------------------------------------------------------------------------
+
+    #[inline]
+    pub(crate) fn inc_account_protection(&mut self, addr: Address) {
+        let entry = self.account_protection_refcount.entry(addr).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn dec_account_protection(&mut self, addr: Address) {
+        if let Some(count) = self.account_protection_refcount.get_mut(&addr) {
+            if *count <= 1 {
+                self.account_protection_refcount.remove(&addr);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add_account_locked_bits(&mut self, addr: Address, bits: u128) {
+        if bits == 0 {
+            return;
+        }
+        let entry = self.account_locked_contract_bits.entry(addr).or_insert(0);
+        *entry = entry.saturating_add(bits);
+    }
+
+    #[inline]
+    pub(crate) fn sub_account_locked_bits(&mut self, addr: Address, bits: u128) {
+        if bits == 0 {
+            return;
+        }
+        if let Some(cur) = self.account_locked_contract_bits.get_mut(&addr) {
+            *cur = cur.saturating_sub(bits);
+            if *cur == 0 {
+                self.account_locked_contract_bits.remove(&addr);
+            }
+        }
+    }
+
+    /// `O(1)` total object count across all 23 collections indexed in
+    /// [`Self::account_protection_refcount`].
+    #[inline]
+    pub(crate) fn protection_source_object_count(&self) -> usize {
+        self.handles.len()
+            + self.book_orders.len()
+            + self.offline_allowances.len()
+            + self.htlcs.len()
+            + self.pay_channels.len()
+            + self.recurring_mandates.len()
+            + self.cancellable_sends.len()
+            + self.held_payments.len()
+            + self.drops.len()
+            + self.group_pledges.len()
+            + self.milestone_pledges.len()
+            + self.asset_balances.len()
+            + self.amm_lp_shares.len()
+            + self.script_vaults.len()
+            + self.deeds.len()
+            + self.swap_offers.len()
+            + self.extensions.len()
+            + self.tokens.len()
+            + self.guardian_keys.len()
+            + self.cancel_copilots.len()
+            + self.deposit_filters.len()
+            + self.state_bond_lock_owners.len()
+            + self.agent_quota_policies.len()
+    }
+
+    #[inline]
+    pub(crate) fn account_protection_index_in_sync(&self) -> bool {
+        self.account_protection_indexed_objects == self.protection_source_object_count()
+    }
+
+    /// `O(log N)` check whether `addr` is protected from dormant archival by any vault, legacy
+    /// plan, estate escrow, or active contract/token/LP/handle object (`S2-3.4`).
+    #[inline]
+    pub fn is_account_protected_fast(&self, addr: &Address) -> bool {
+        self.vaults.contains_key(addr)
+            || self.legacy_states.contains_key(addr)
+            || self.estate_escrows.contains_key(addr)
+            || self.guardian_keys.contains_key(addr)
+            || self.deposit_filters.contains_key(addr)
+            || self
+                .cancel_copilots
+                .get(addr)
+                .is_some_and(|c| !c.is_empty())
+            || self
+                .account_protection_refcount
+                .get(addr)
+                .copied()
+                .unwrap_or(0)
+                > 0
+    }
+
+    #[inline]
+    pub(crate) fn account_locked_index_in_sync(&self) -> bool {
+        self.account_locked_indexed_objects
+            == self.htlcs.len() + self.pay_channels.len() + self.book_orders.len()
+    }
+
+    #[inline]
+    pub(crate) fn handles_by_owner_in_sync(&self) -> bool {
+        self.handles_by_owner_indexed_count == self.handles.len()
+    }
+
+    #[inline]
+    pub(crate) fn legacy_due_index_in_sync(&self) -> bool {
+        self.legacy_due_indexed_count == self.legacy_states.len()
+    }
+
+    #[inline]
+    pub(crate) fn estate_escrow_due_index_in_sync(&self) -> bool {
+        self.estate_escrow_due_indexed_count == self.estate_escrows.len()
+            && self
+                .estate_escrow_due_index
+                .len()
+                .saturating_add(self.cascaded_estate_escrows.len())
+                == self.estate_escrows.len()
+    }
+
+    #[inline]
+    pub(crate) fn adjust_obj_count(counter: &mut usize, had_old: bool, has_new: bool) {
+        match (had_old, has_new) {
+            (false, true) => *counter = counter.saturating_add(1),
+            (true, false) => *counter = counter.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn adjust_handle_indices(
+        &mut self,
+        old: Option<&StoredOnchainHandle>,
+        new: Option<&StoredOnchainHandle>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.handles_by_owner_indexed_count,
+            old.is_some(),
+            new.is_some(),
+        );
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new.is_some(),
+        );
+        if let Some(o) = old {
+            self.dec_account_protection(o.owner);
+            if let Some(set) = self.handles_by_owner.get_mut(&o.owner) {
+                set.remove(&o.name);
+                if set.is_empty() {
+                    self.handles_by_owner.remove(&o.owner);
+                }
+            }
+        }
+        if let Some(n) = new {
+            self.inc_account_protection(n.owner);
+            self.handles_by_owner
+                .entry(n.owner)
+                .or_default()
+                .insert(n.name.clone());
+        }
+    }
+
+    pub(crate) fn adjust_htlc_indices(
+        &mut self,
+        old: Option<&StoredHtlc>,
+        new: Option<&StoredHtlc>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new.is_some(),
+        );
+        Self::adjust_obj_count(
+            &mut self.account_locked_indexed_objects,
+            old.is_some(),
+            new.is_some(),
+        );
+        if let Some(o) = old.filter(|h| h.status == 0) {
+            self.dec_account_protection(o.sender);
+            self.dec_account_protection(o.recipient);
+            self.sub_account_locked_bits(o.sender, o.amount.bits());
+        }
+        if let Some(n) = new.filter(|h| h.status == 0) {
+            self.inc_account_protection(n.sender);
+            self.inc_account_protection(n.recipient);
+            self.add_account_locked_bits(n.sender, n.amount.bits());
+        }
+    }
+
+    pub(crate) fn adjust_pay_channel_indices(
+        &mut self,
+        old: Option<&StoredPayChannel>,
+        new: Option<&StoredPayChannel>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new.is_some(),
+        );
+        Self::adjust_obj_count(
+            &mut self.account_locked_indexed_objects,
+            old.is_some(),
+            new.is_some(),
+        );
+        if let Some(o) = old.filter(|c| !c.closed) {
+            self.dec_account_protection(o.payer);
+            self.dec_account_protection(o.payee);
+            self.sub_account_locked_bits(o.payer, o.deposit.bits());
+        }
+        if let Some(n) = new.filter(|c| !c.closed) {
+            self.inc_account_protection(n.payer);
+            self.inc_account_protection(n.payee);
+            self.add_account_locked_bits(n.payer, n.deposit.bits());
+        }
+    }
+
+    pub(crate) fn adjust_book_order_indices(
+        &mut self,
+        old: Option<&StoredOrder>,
+        new: Option<&StoredOrder>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new.is_some(),
+        );
+        Self::adjust_obj_count(
+            &mut self.account_locked_indexed_objects,
+            old.is_some(),
+            new.is_some(),
+        );
+        if let Some(o) = old.filter(|o| !o.closed && o.remaining_units > 0) {
+            self.dec_account_protection(o.maker);
+            self.sub_account_locked_bits(o.maker, o.escrowed_xcr.bits());
+        }
+        if let Some(n) = new.filter(|o| !o.closed && o.remaining_units > 0) {
+            self.inc_account_protection(n.maker);
+            self.add_account_locked_bits(n.maker, n.escrowed_xcr.bits());
+        }
+    }
+
+    pub(crate) fn adjust_offline_allowance_protection(
+        &mut self,
+        old: Option<&StoredOfflineAllowance>,
+        new: Option<&StoredOfflineAllowance>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new.is_some(),
+        );
+        if let Some(o) = old.filter(|a| !a.closed) {
+            self.dec_account_protection(o.owner);
+            for c in &o.claims {
+                self.dec_account_protection(c.recipient);
+            }
+        }
+        if let Some(n) = new.filter(|a| !a.closed) {
+            self.inc_account_protection(n.owner);
+            for c in &n.claims {
+                self.inc_account_protection(c.recipient);
+            }
+        }
+    }
+
+    pub(crate) fn adjust_recurring_mandate_protection(
+        &mut self,
+        old: Option<&crate::recurring_mandates::StoredRecurringMandate>,
+        new: Option<&crate::recurring_mandates::StoredRecurringMandate>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new.is_some(),
+        );
+        if let Some(o) = old.filter(|m| !m.closed) {
+            self.dec_account_protection(o.payer);
+            self.dec_account_protection(o.payee);
+        }
+        if let Some(n) = new.filter(|m| !m.closed) {
+            self.inc_account_protection(n.payer);
+            self.inc_account_protection(n.payee);
+        }
+    }
+
+    pub(crate) fn adjust_cancellable_send_protection(
+        &mut self,
+        old: Option<&StoredCancellableSend>,
+        new: Option<&StoredCancellableSend>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new.is_some(),
+        );
+        if let Some(o) = old.filter(|s| s.is_pending()) {
+            self.dec_account_protection(o.sender);
+            self.dec_account_protection(o.recipient);
+        }
+        if let Some(n) = new.filter(|s| s.is_pending()) {
+            self.inc_account_protection(n.sender);
+            self.inc_account_protection(n.recipient);
+        }
+    }
+
+    pub(crate) fn adjust_held_payment_protection(
+        &mut self,
+        old: Option<&StoredHeldPayment>,
+        new: Option<&StoredHeldPayment>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new.is_some(),
+        );
+        if let Some(o) = old.filter(|h| !h.closed) {
+            self.dec_account_protection(o.sender);
+            self.dec_account_protection(o.recipient);
+        }
+        if let Some(n) = new.filter(|h| !h.closed) {
+            self.inc_account_protection(n.sender);
+            self.inc_account_protection(n.recipient);
+        }
+    }
+
+    pub(crate) fn adjust_drop_protection(
+        &mut self,
+        old: Option<&StoredDrop>,
+        new: Option<&StoredDrop>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new.is_some(),
+        );
+        if let Some(o) = old.filter(|d| d.remaining_claims > 0) {
+            self.dec_account_protection(o.creator);
+        }
+        if let Some(n) = new.filter(|d| d.remaining_claims > 0) {
+            self.inc_account_protection(n.creator);
+        }
+    }
+
+    pub(crate) fn adjust_group_pledge_protection(
+        &mut self,
+        old: Option<&StoredGroupPledge>,
+        new: Option<&StoredGroupPledge>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new.is_some(),
+        );
+        if let Some(o) = old.filter(|g| g.status == 0) {
+            self.dec_account_protection(o.creator);
+            self.dec_account_protection(o.beneficiary);
+            for &(backer, _) in &o.pledges {
+                self.dec_account_protection(backer);
+            }
+        }
+        if let Some(n) = new.filter(|g| g.status == 0) {
+            self.inc_account_protection(n.creator);
+            self.inc_account_protection(n.beneficiary);
+            for &(backer, _) in &n.pledges {
+                self.inc_account_protection(backer);
+            }
+        }
+    }
+
+    pub(crate) fn adjust_milestone_pledge_protection(
+        &mut self,
+        old: Option<&crate::milestone_pledges::StoredMilestonePledge>,
+        new: Option<&crate::milestone_pledges::StoredMilestonePledge>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new.is_some(),
+        );
+        if let Some(o) = old.filter(|m| m.held_bits() > 0 || m.status == 0) {
+            self.dec_account_protection(o.creator);
+            self.dec_account_protection(o.beneficiary);
+            for &(backer, _) in &o.pledges {
+                self.dec_account_protection(backer);
+            }
+            for &(backer, _) in &o.owed {
+                self.dec_account_protection(backer);
+            }
+        }
+        if let Some(n) = new.filter(|m| m.held_bits() > 0 || m.status == 0) {
+            self.inc_account_protection(n.creator);
+            self.inc_account_protection(n.beneficiary);
+            for &(backer, _) in &n.pledges {
+                self.inc_account_protection(backer);
+            }
+            for &(backer, _) in &n.owed {
+                self.inc_account_protection(backer);
+            }
+        }
+    }
+
+    pub(crate) fn adjust_asset_balance_protection(
+        &mut self,
+        owner: Address,
+        old_entry: Option<u64>,
+        new_entry: Option<u64>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old_entry.is_some(),
+            new_entry.is_some(),
+        );
+        let was_pos = old_entry.is_some_and(|u| u > 0);
+        let is_pos = new_entry.is_some_and(|u| u > 0);
+        match (was_pos, is_pos) {
+            (false, true) => self.inc_account_protection(owner),
+            (true, false) => self.dec_account_protection(owner),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn adjust_amm_lp_protection(
+        &mut self,
+        owner: Address,
+        old_entry: Option<u128>,
+        new_entry: Option<u128>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old_entry.is_some(),
+            new_entry.is_some(),
+        );
+        let was_pos = old_entry.is_some_and(|s| s > 0);
+        let is_pos = new_entry.is_some_and(|s| s > 0);
+        match (was_pos, is_pos) {
+            (false, true) => self.inc_account_protection(owner),
+            (true, false) => self.dec_account_protection(owner),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn adjust_script_vault_protection(
+        &mut self,
+        old: Option<&StoredScriptVault>,
+        new: Option<&StoredScriptVault>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new.is_some(),
+        );
+        if let Some(o) = old.filter(|v| !v.spent) {
+            self.dec_account_protection(o.depositor);
+        }
+        if let Some(n) = new.filter(|v| !v.spent) {
+            self.inc_account_protection(n.depositor);
+        }
+    }
+
+    pub(crate) fn adjust_deed_protection(
+        &mut self,
+        old: Option<&StoredDeed>,
+        new: Option<&StoredDeed>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new.is_some(),
+        );
+        if let Some(o) = old {
+            self.dec_account_protection(o.owner);
+        }
+        if let Some(n) = new {
+            self.inc_account_protection(n.owner);
+        }
+    }
+
+    pub(crate) fn adjust_swap_offer_protection(
+        &mut self,
+        old: Option<&AtomicSwapOffer>,
+        new_maker: Option<Address>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new_maker.is_some(),
+        );
+        if let Some(o) = old {
+            self.dec_account_protection(o.maker_address);
+        }
+        if let Some(maker) = new_maker {
+            self.inc_account_protection(maker);
+        }
+    }
+
+    pub(crate) fn adjust_extension_protection(
+        &mut self,
+        old: Option<&ExtensionRegistryEntry>,
+        new_owner: Option<Address>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new_owner.is_some(),
+        );
+        if let Some(o) = old {
+            self.dec_account_protection(o.owner);
+        }
+        if let Some(owner) = new_owner {
+            self.inc_account_protection(owner);
+        }
+    }
+
+    pub(crate) fn adjust_token_protection(
+        &mut self,
+        old: Option<&StoredToken>,
+        new_issuer: Option<Address>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new_issuer.is_some(),
+        );
+        if let Some(o) = old {
+            self.dec_account_protection(o.issuer);
+        }
+        if let Some(issuer) = new_issuer {
+            self.inc_account_protection(issuer);
+        }
+    }
+
+    pub(crate) fn adjust_guardian_key_protection(
+        &mut self,
+        map_key: Address,
+        old: Option<&StoredGuardianKey>,
+        new: Option<&StoredGuardianKey>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new.is_some(),
+        );
+        if let Some(o) = old {
+            self.dec_account_protection(map_key);
+            self.dec_account_protection(o.owner);
+        }
+        if let Some(n) = new {
+            self.inc_account_protection(map_key);
+            self.inc_account_protection(n.owner);
+        }
+    }
+
+    pub(crate) fn adjust_cancel_copilot_protection(
+        &mut self,
+        map_key: Address,
+        old: Option<&StoredCopilot>,
+        new: Option<&StoredCopilot>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new.is_some(),
+        );
+        if let Some(o) = old.filter(|c| !c.is_empty()) {
+            self.dec_account_protection(map_key);
+            self.dec_account_protection(o.owner);
+        }
+        if let Some(n) = new.filter(|c| !c.is_empty()) {
+            self.inc_account_protection(map_key);
+            self.inc_account_protection(n.owner);
+        }
+    }
+
+    pub(crate) fn adjust_deposit_filter_protection(
+        &mut self,
+        map_key: Address,
+        old: Option<&StoredDepositFilter>,
+        new: Option<&StoredDepositFilter>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new.is_some(),
+        );
+        if let Some(o) = old {
+            self.dec_account_protection(map_key);
+            self.dec_account_protection(o.owner);
+        }
+        if let Some(n) = new {
+            self.inc_account_protection(map_key);
+            self.inc_account_protection(n.owner);
+        }
+    }
+
+    pub(crate) fn adjust_state_bond_owner_protection(
+        &mut self,
+        old_active_owner: Option<Address>,
+        new_active_owner: Option<Address>,
+    ) {
+        if old_active_owner == new_active_owner {
+            return;
+        }
+        if let Some(old_o) = old_active_owner {
+            self.dec_account_protection(old_o);
+        }
+        if let Some(new_o) = new_active_owner {
+            self.inc_account_protection(new_o);
+        }
+    }
+
+    pub(crate) fn adjust_agent_quota_protection(
+        &mut self,
+        owner: Address,
+        old: Option<&AgentQuotaPolicy>,
+        new_active: Option<bool>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.account_protection_indexed_objects,
+            old.is_some(),
+            new_active.is_some(),
+        );
+        if old.is_some_and(|p| !p.revoked_by_owner) {
+            self.dec_account_protection(owner);
+        }
+        if new_active == Some(true) {
+            self.inc_account_protection(owner);
+        }
+    }
+
+    pub(crate) fn legacy_due_keys(state: &StoredLegacyState) -> (Option<u64>, Option<u64>) {
+        if state.finalized_epoch.is_some() {
+            return (None, None);
+        }
+        let Some(policy) = &state.policy else {
+            return (None, None);
+        };
+        match state.claim_started_epoch {
+            None => (
+                Some(
+                    state
+                        .last_active_epoch
+                        .saturating_add(policy.inactivity_epochs),
+                ),
+                None,
+            ),
+            Some(started) => (None, Some(started.saturating_add(policy.grace_epochs))),
+        }
+    }
+
+    pub(crate) fn adjust_legacy_due_indices(
+        &mut self,
+        owner: Address,
+        old: Option<&StoredLegacyState>,
+        new: Option<&StoredLegacyState>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.legacy_due_indexed_count,
+            old.is_some(),
+            new.is_some(),
+        );
+        if let Some(o) = old {
+            let (c, f) = Self::legacy_due_keys(o);
+            if let Some(ep) = c {
+                self.legacy_claim_due_index.remove(&(ep, owner));
+            }
+            if let Some(ep) = f {
+                self.legacy_finalize_due_index.remove(&(ep, owner));
+            }
+        }
+        if let Some(n) = new {
+            let (c, f) = Self::legacy_due_keys(n);
+            if let Some(ep) = c {
+                self.legacy_claim_due_index.insert((ep, owner));
+            }
+            if let Some(ep) = f {
+                self.legacy_finalize_due_index.insert((ep, owner));
+            }
+        }
+    }
+
+    pub(crate) fn adjust_estate_escrow_due_index(
+        &mut self,
+        owner: Address,
+        old: Option<&crate::inheritance::CascadingEstateEscrow>,
+        new: Option<&crate::inheritance::CascadingEstateEscrow>,
+    ) {
+        Self::adjust_obj_count(
+            &mut self.estate_escrow_due_indexed_count,
+            old.is_some(),
+            new.is_some(),
+        );
+        if let Some(o) = old {
+            if o.cascaded {
+                self.cascaded_estate_escrows.remove(&owner);
+            } else {
+                self.estate_escrow_due_index
+                    .remove(&(o.window_closes_at(), owner));
+            }
+        }
+        if let Some(n) = new {
+            if n.cascaded {
+                self.cascaded_estate_escrows.insert(owner);
+            } else {
+                self.estate_escrow_due_index
+                    .insert((n.window_closes_at(), owner));
+            }
+        }
+    }
+
+    /// Rebuilds [`Self::handles_by_owner`] from [`Self::handles`] (`S3-07`).
+    pub fn rebuild_handles_by_owner_index(&mut self) {
+        self.handles_by_owner.clear();
+        for h in self.handles.values() {
+            self.handles_by_owner
+                .entry(h.owner)
+                .or_default()
+                .insert(h.name.clone());
+        }
+        self.handles_by_owner_indexed_count = self.handles.len();
+    }
+
+    /// Rebuilds [`Self::account_protection_refcount`] and [`Self::account_locked_contract_bits`]
+    /// from all active contract collections (`S2-3.4`, `S2-3.6`).
+    pub fn rebuild_contract_secondary_indices(&mut self) {
+        self.account_protection_refcount.clear();
+        self.account_locked_contract_bits.clear();
+        let mut prot_counts: BTreeMap<Address, u32> = BTreeMap::new();
+        let mut locked_bits: BTreeMap<Address, u128> = BTreeMap::new();
+        let inc = |map: &mut BTreeMap<Address, u32>, addr: Address| {
+            let e = map.entry(addr).or_insert(0);
+            *e = e.saturating_add(1);
+        };
+        let add_locked = |map: &mut BTreeMap<Address, u128>, addr: Address, bits: u128| {
+            if bits > 0 {
+                let e = map.entry(addr).or_insert(0);
+                *e = e.saturating_add(bits);
+            }
+        };
+
+        for h in self.handles.values() {
+            inc(&mut prot_counts, h.owner);
+        }
+        for o in self.book_orders.values() {
+            if !o.closed && o.remaining_units > 0 {
+                inc(&mut prot_counts, o.maker);
+                add_locked(&mut locked_bits, o.maker, o.escrowed_xcr.bits());
+            }
+        }
+        for a in self.offline_allowances.values() {
+            if !a.closed {
+                inc(&mut prot_counts, a.owner);
+                for c in &a.claims {
+                    inc(&mut prot_counts, c.recipient);
+                }
+            }
+        }
+        for h in self.htlcs.values() {
+            if h.status == 0 {
+                inc(&mut prot_counts, h.sender);
+                inc(&mut prot_counts, h.recipient);
+                add_locked(&mut locked_bits, h.sender, h.amount.bits());
+            }
+        }
+        for ch in self.pay_channels.values() {
+            if !ch.closed {
+                inc(&mut prot_counts, ch.payer);
+                inc(&mut prot_counts, ch.payee);
+                add_locked(&mut locked_bits, ch.payer, ch.deposit.bits());
+            }
+        }
+        for m in self.recurring_mandates.values() {
+            if !m.closed {
+                inc(&mut prot_counts, m.payer);
+                inc(&mut prot_counts, m.payee);
+            }
+        }
+        for s in self.cancellable_sends.values() {
+            if s.is_pending() {
+                inc(&mut prot_counts, s.sender);
+                inc(&mut prot_counts, s.recipient);
+            }
+        }
+        for hp in self.held_payments.values() {
+            if !hp.closed {
+                inc(&mut prot_counts, hp.sender);
+                inc(&mut prot_counts, hp.recipient);
+            }
+        }
+        for d in self.drops.values() {
+            if d.remaining_claims > 0 {
+                inc(&mut prot_counts, d.creator);
+            }
+        }
+        for gp in self.group_pledges.values() {
+            if gp.status == 0 {
+                inc(&mut prot_counts, gp.creator);
+                inc(&mut prot_counts, gp.beneficiary);
+                for &(backer, _) in &gp.pledges {
+                    inc(&mut prot_counts, backer);
+                }
+            }
+        }
+        for mp in self.milestone_pledges.values() {
+            if mp.held_bits() > 0 || mp.status == 0 {
+                inc(&mut prot_counts, mp.creator);
+                inc(&mut prot_counts, mp.beneficiary);
+                for &(backer, _) in &mp.pledges {
+                    inc(&mut prot_counts, backer);
+                }
+                for &(backer, _) in &mp.owed {
+                    inc(&mut prot_counts, backer);
+                }
+            }
+        }
+        for (&(owner, _), &units) in &self.asset_balances {
+            if units > 0 {
+                inc(&mut prot_counts, owner);
+            }
+        }
+        for (&(provider, _), &shares) in &self.amm_lp_shares {
+            if shares > 0 {
+                inc(&mut prot_counts, provider);
+            }
+        }
+        for sv in self.script_vaults.values() {
+            if !sv.spent {
+                inc(&mut prot_counts, sv.depositor);
+            }
+        }
+        for d in self.deeds.values() {
+            inc(&mut prot_counts, d.owner);
+        }
+        for o in self.swap_offers.values() {
+            inc(&mut prot_counts, o.maker_address);
+        }
+        for e in self.extensions.values() {
+            inc(&mut prot_counts, e.owner);
+        }
+        for t in self.tokens.values() {
+            inc(&mut prot_counts, t.issuer);
+        }
+        for (&owner, gk) in &self.guardian_keys {
+            inc(&mut prot_counts, owner);
+            inc(&mut prot_counts, gk.owner);
+        }
+        for (&owner, cop) in &self.cancel_copilots {
+            if !cop.is_empty() {
+                inc(&mut prot_counts, owner);
+                inc(&mut prot_counts, cop.owner);
+            }
+        }
+        for (&owner, df) in &self.deposit_filters {
+            inc(&mut prot_counts, owner);
+            inc(&mut prot_counts, df.owner);
+        }
+        for (&obj_id, &owner) in &self.state_bond_lock_owners {
+            if self.state_bond_locks.get(&obj_id).copied().unwrap_or(0) > 0 {
+                inc(&mut prot_counts, owner);
+            }
+        }
+        for (&(owner, _), policy) in &self.agent_quota_policies {
+            if !policy.revoked_by_owner {
+                inc(&mut prot_counts, owner);
+            }
+        }
+
+        self.account_protection_refcount = prot_counts;
+        self.account_protection_indexed_objects = self.protection_source_object_count();
+        self.account_locked_contract_bits = locked_bits;
+        self.account_locked_indexed_objects =
+            self.htlcs.len() + self.pay_channels.len() + self.book_orders.len();
+        if !self.estate_escrow_due_index_in_sync() {
+            self.rebuild_inheritance_due_indices();
+        }
+    }
+
+    /// Rebuilds [`Self::legacy_claim_due_index`], [`Self::legacy_finalize_due_index`],
+    /// [`Self::estate_escrow_due_index`], and [`Self::cascaded_estate_escrows`] (`S3-11`).
+    pub fn rebuild_inheritance_due_indices(&mut self) {
+        self.legacy_claim_due_index.clear();
+        self.legacy_finalize_due_index.clear();
+        for (&owner, st) in &self.legacy_states {
+            let (c, f) = Self::legacy_due_keys(st);
+            if let Some(ep) = c {
+                self.legacy_claim_due_index.insert((ep, owner));
+            }
+            if let Some(ep) = f {
+                self.legacy_finalize_due_index.insert((ep, owner));
+            }
+        }
+        self.legacy_due_indexed_count = self.legacy_states.len();
+
+        self.estate_escrow_due_index.clear();
+        self.cascaded_estate_escrows.clear();
+        for (&owner, escrow) in &self.estate_escrows {
+            if escrow.cascaded {
+                self.cascaded_estate_escrows.insert(owner);
+            } else {
+                self.estate_escrow_due_index
+                    .insert((escrow.window_closes_at(), owner));
+            }
+        }
+        self.estate_escrow_due_indexed_count = self.estate_escrows.len();
     }
 }
 

@@ -368,19 +368,13 @@ pub const fn is_known_wal_tag(tag: u8) -> bool {
         || tag == crate::wal_record::TAG_RECORD_AGENT_QUOTA_SPEND
         || tag == crate::wal_record::TAG_SET_HOLDER_PROPOSAL_SNAPSHOT
         || tag == crate::wal_record::TAG_SET_CROSS_SHARD_LOCKED
+        || tag == crate::wal_record::TAG_RECORD_HOLDER_SIGNAL
+        || tag == crate::wal_record::TAG_SET_PQ_POOL_LIVE_ROOT
+        || tag == crate::wal_record::TAG_COMPACT_SETTLED_LEGACY
+        || tag == crate::wal_record::TAG_PRUNE_FREE_TRANSFERS_BEFORE_DAY
+        || tag == crate::wal_record::TAG_COMPACT_RETIRED_ERA
+        || tag == crate::wal_record::TAG_SET_PQ_POOL_CLEAN_FRONTIER
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `record_checksum_16` (docs/NAMING_MIGRATION.md)"
-)]
-#[inline]
-pub fn record_mac_16(seq: u64, tag: u8, payload: &[u8]) -> [u8; 16] {
-    record_checksum_16(seq, tag, payload)
-}
-// xcr-rename: keep-end
 
 #[cfg(test)]
 mod chunk_tests {

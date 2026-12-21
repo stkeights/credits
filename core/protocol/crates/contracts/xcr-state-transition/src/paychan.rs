@@ -42,10 +42,11 @@ use alloc::vec;
 
 use xcr_contracts::key_rotation::may_act;
 use xcr_contracts::paychan::{
-    ChannelCloseProof, PayChanVoucher, SubBitPayChanVoucher, is_valid_eltoo_replacement,
-    paychan_open_signing_digest, paychan_reclaim_opens_at, verify_paychan_reclaim,
+    ChannelCloseError, ChannelCloseProof, PayChanVoucher, SubBitPayChanVoucher,
+    is_valid_eltoo_replacement, paychan_open_signing_digest, paychan_reclaim_opens_at,
+    verify_paychan_reclaim,
 };
-use xcr_crypto::Signature;
+use xcr_crypto::{PublicKey, Signature};
 use xcr_primitives::{Address, Amount, ChainDomain};
 use xcr_state::{ArchivedAccountStub, LedgerState, StoredPayChannel, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
@@ -148,6 +149,61 @@ pub fn open(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
     )
 }
 
+/// Resolves the payer's currently active authorized key for `ch` (`MD-18`): prefers the rotated
+/// key in `state.key_records`, then `state.accounts`, falling back to `ch.payer_pubkey` only when
+/// unrotated/archived.
+#[inline]
+fn active_payer_pubkey(state: &LedgerState, ch: &StoredPayChannel) -> PublicKey {
+    state
+        .key_records
+        .get(&ch.payer)
+        .map(|r| r.active_pubkey)
+        .or_else(|| state.accounts.get(&ch.payer).map(|a| a.public_key))
+        .unwrap_or(ch.payer_pubkey)
+}
+
+/// Verifies a payer close voucher against either:
+/// 1. the payer's currently active rotated key `active_payer_pubkey(state, ch)` (when authorized
+///    via `may_act`, allowing post-rotation `SLH-DSA-256s` vouchers on an already-open channel,
+///    `MD-18`), OR
+/// 2. `ch.payer_pubkey` (the key that opened and funded the channel, preserving honest payee
+///    settlement rights for earned pre-rotation vouchers so a dishonest payer cannot front-run
+///    `ClosePayChannel` with `RotateAccountKey` to steal escrowed funds, `RA2-HIGH-01`).
+fn verify_voucher_for_close(
+    chain: &ChainDomain,
+    state: &LedgerState,
+    ch: &StoredPayChannel,
+    proof: &ChannelCloseProof,
+) -> Result<Amount, ChannelCloseError> {
+    let active_payer_pk = active_payer_pubkey(state, ch);
+    let active_authorized = may_act(state, &ch.payer, &active_payer_pk);
+    let active_err = if active_authorized {
+        match proof.settle_amount_bits(
+            chain,
+            &ch.channel_id,
+            &active_payer_pk,
+            ch.deposit,
+            ch.settled_amount,
+        ) {
+            Ok(bits) => return Ok(bits),
+            Err(ChannelCloseError::BadSignature) => ChannelCloseError::BadSignature,
+            Err(other) => return Err(other),
+        }
+    } else {
+        ChannelCloseError::BadSignature
+    };
+    if !active_authorized || ch.payer_pubkey != active_payer_pk {
+        return proof.settle_amount_bits(
+            chain,
+            &ch.channel_id,
+            &ch.payer_pubkey,
+            ch.deposit,
+            ch.settled_amount,
+        );
+    }
+    Err(active_err)
+}
+
 /// `ClosePayChannel`: pays the channel out to the payer's whole-bit voucher.
 pub fn close(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     let NodeRpcRequest::ClosePayChannel {
@@ -174,13 +230,7 @@ pub fn close(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
         cumulative_amount: *cumulative_amount,
         signature_bytes: voucher_signature_bytes.clone(),
     });
-    let target_settled = match proof.settle_amount_bits(
-        chain,
-        &ch.channel_id,
-        &ch.payer_pubkey,
-        ch.deposit,
-        ch.settled_amount,
-    ) {
+    let target_settled = match verify_voucher_for_close(chain, state, ch, &proof) {
         Ok(bits) => bits,
         Err(e) => return reject(state, *channel_id, &e.to_string()),
     };
@@ -216,12 +266,7 @@ pub fn reclaim(
     }
     // Verify reclaim against the payer's currently active key (not stale `ch.payer_pubkey`) so a
     // key rotation never locks out a payer from reclaiming their channel.
-    let active_payer_pk = state
-        .key_records
-        .get(&ch.payer)
-        .map(|r| r.active_pubkey)
-        .or_else(|| state.accounts.get(&ch.payer).map(|a| a.public_key))
-        .unwrap_or(ch.payer_pubkey);
+    let active_payer_pk = active_payer_pubkey(state, ch);
     if !may_act(state, &ch.payer, &active_payer_pk)
         || !verify_paychan_reclaim(chain, channel_id, &active_payer_pk, signature_bytes)
     {
@@ -243,7 +288,7 @@ pub fn reclaim(
 /// ([`ChannelCloseProof::settle_amount_bits`]): the signed pico-XCR total rounded down to whole
 /// bits, and never more than the channel ever held. The fraction of a bit stays with the payer.
 /// From there the close is the whole-bit close: the same payout, the same refund and the same
-/// record ([`settle_channel`]).
+/// record (`settle_channel`).
 pub fn close_sub_bit(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
@@ -274,13 +319,7 @@ pub fn close_sub_bit(
         cumulative_pico_xcr: u128::from_le_bytes(*cumulative_pico_xcr_le),
         signature: voucher_sig.clone(),
     });
-    let target_settled = match proof.settle_amount_bits(
-        chain,
-        &ch.channel_id,
-        &ch.payer_pubkey,
-        ch.deposit,
-        ch.settled_amount,
-    ) {
+    let target_settled = match verify_voucher_for_close(chain, state, ch, &proof) {
         Ok(bits) => bits,
         Err(e) => return reject(state, *channel_id, &e.to_string()),
     };

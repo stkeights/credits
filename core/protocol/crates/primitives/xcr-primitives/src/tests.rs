@@ -795,3 +795,98 @@ fn debit_contract_is_atomic_on_error_across_day_rollover_and_display_uses_accoun
         "expected 'daily Account tap limit', got: {err_lim}"
     );
 }
+
+#[test]
+fn rescue_to_own_vault_with_lane_fee_prevents_congestion_deadlock_while_capping_drain() {
+    // Under normal fees (<= MAX_RESCUE_FEE_BITS / 2), floor remains MAX_RESCUE_FEE_BITS.
+    assert_eq!(max_rescue_fee_bits_for_lane(0), MAX_RESCUE_FEE_BITS);
+    assert_eq!(
+        max_rescue_fee_bits_for_lane(MIN_BASE_FEE_BITS),
+        MAX_RESCUE_FEE_BITS
+    );
+    assert_eq!(
+        max_rescue_fee_bits_for_lane(MAX_RESCUE_FEE_BITS / 2),
+        MAX_RESCUE_FEE_BITS
+    );
+
+    // During a congestion spike (e.g. 5 XCR base fee), cap scales to 2x lane fee (10 XCR).
+    let spike_lane_fee = 5 * BITS_PER_CREDIT;
+    let spike_cap = max_rescue_fee_bits_for_lane(spike_lane_fee);
+    assert_eq!(spike_cap, 10 * BITS_PER_CREDIT);
+    assert_eq!(max_rescue_fee_bits_for_lane(u128::MAX), u128::MAX);
+
+    let mut account = AccountState::new(
+        Amount::from_credits(100).unwrap(),
+        Amount::from_bits(10), // stale tiny daily_limit
+    );
+    // Legacy `rescue_to_own_vault` would deadlock at spike_lane_fee > MAX_RESCUE_FEE_BITS.
+    assert!(matches!(
+        account.rescue_to_own_vault(
+            Amount::from_credits(10).unwrap(),
+            Amount::from_bits(spike_lane_fee),
+            0
+        ),
+        Err(AccountError::FeeExceedsRescueCap { .. })
+    ));
+    // Excessive fee > 2x lane fee is still rejected by `rescue_to_own_vault_with_lane_fee`.
+    assert_eq!(
+        account.rescue_to_own_vault_with_lane_fee(
+            Amount::from_credits(10).unwrap(),
+            Amount::from_bits(spike_cap + 1),
+            0,
+            spike_lane_fee,
+        ),
+        Err(AccountError::FeeExceedsRescueCap {
+            max_fee: Amount::from_bits(spike_cap),
+            fee: Amount::from_bits(spike_cap + 1),
+        })
+    );
+    // Legitimate rescue paying spike_lane_fee (or up to 2x spike_lane_fee) succeeds cleanly.
+    account
+        .rescue_to_own_vault_with_lane_fee(
+            Amount::from_credits(90).unwrap(),
+            Amount::from_bits(spike_cap),
+            0,
+            spike_lane_fee,
+        )
+        .expect("congestion-aware vault rescue must not deadlock");
+    assert_eq!(account.balance, Amount::ZERO);
+    assert_eq!(account.nonce, 1);
+}
+
+#[test]
+fn unwrap_btc_ntime_u64_handles_pre_2106_rollover_and_year_3027() {
+    // 2027-01-01 genesis reference: exact identity.
+    let genesis_2027 = 1_798_761_600u64;
+    assert_eq!(
+        unwrap_btc_ntime_u64(genesis_2027 as u32, genesis_2027),
+        genesis_2027
+    );
+    assert_eq!(
+        unwrap_btc_ntime_u64((genesis_2027 + 600) as u32, genesis_2027),
+        genesis_2027 + 600
+    );
+    assert_eq!(
+        unwrap_btc_ntime_u64((genesis_2027 - 600) as u32, genesis_2027),
+        genesis_2027 - 600
+    );
+
+    // 2106-02-07 32-bit wraparound boundary (`2^32 = 4_294_967_296`): forward and backward.
+    let wrap = 1u64 << 32;
+    assert_eq!(unwrap_btc_ntime_u64(5, wrap - 10), wrap + 5);
+    assert_eq!(unwrap_btc_ntime_u64(u32::MAX - 9, wrap + 5), wrap - 10);
+
+    // Year 3027+ (~7.77 wraps past 2^32): exact modular unwrapping.
+    let year_3027 = 33_356_000_000u64;
+    assert_eq!(
+        unwrap_btc_ntime_u64((year_3027 + 3_600) as u32, year_3027),
+        year_3027 + 3_600
+    );
+    assert_eq!(
+        unwrap_btc_ntime_u64((year_3027 - 3_600) as u32, year_3027),
+        year_3027 - 3_600
+    );
+
+    // Small reference underflow guard (ref < |negative delta|) falls back to ntime_u32 as u64.
+    assert_eq!(unwrap_btc_ntime_u64(u32::MAX, 10), u64::from(u32::MAX));
+}

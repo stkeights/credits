@@ -55,7 +55,7 @@ impl LedgerState {
     }
 
     /// Takes `address` out of hot `accounts`, keeping the totals and (with `update_acc`) the
-    /// state tree in step. Only archiving removes an account ([`Self::archive_accounts`]).
+    /// state tree in step. Only archiving removes an account (`archive_plan` / `archive_accounts_root_only`).
     pub fn remove_account_mem(
         &mut self,
         address: &Address,
@@ -256,29 +256,3 @@ impl LedgerState {
         }
     }
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-impl LedgerState {
-    #[deprecated(
-        since = "0.5.8",
-        note = "renamed to `remove_account_mem` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub fn remove_pocket_mem(
-        &mut self,
-        address: &Address,
-        update_acc: bool,
-    ) -> Option<StoredAccount> {
-        Self::remove_account_mem(self, address, update_acc)
-    }
-    #[deprecated(
-        since = "0.5.8",
-        note = "renamed to `upsert_account_mem` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub fn upsert_pocket_mem(&mut self, address: Address, stored: StoredAccount, update_acc: bool) {
-        Self::upsert_account_mem(self, address, stored, update_acc)
-    }
-}
-// xcr-rename: keep-end

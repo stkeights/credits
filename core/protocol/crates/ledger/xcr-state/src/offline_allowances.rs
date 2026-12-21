@@ -366,6 +366,8 @@ impl LedgerState {
         let new_leaf = allowance.leaf_hash();
         let new_pk_leaf = allowance.owner_pubkey_leaf_hash();
         let old = self.offline_allowances.insert(id, allowance);
+        let new_stored = self.offline_allowances.get(&id).cloned();
+        self.adjust_offline_allowance_protection(old.as_ref(), new_stored.as_ref());
         let old_locked = old.as_ref().map_or(0, |o| o.locked().bits());
         self.locked_contracts_total_bits = self
             .locked_contracts_total_bits

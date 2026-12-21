@@ -95,10 +95,11 @@ pub use archival::{
     ArchivedBatch, ArchivedBatchRoot, DEFAULT_DORMANT_THRESHOLD_EPOCHS,
     DUST_ACCOUNT_ARCHIVAL_EPOCHS, DUST_ACCOUNT_THRESHOLD_BITS, DormantArchiveTree,
     EpochNullifierArchive, MAX_ARCHIVAL_REVIVAL_SIG_BYTES, MAX_ARCHIVE_BATCH,
-    MAX_ARCHIVE_PROOF_DEPTH, MAX_DAILY_ARCHIVAL_SWEEP, MAX_RECENT_FAST_TX_IDS,
-    MIN_DAILY_ARCHIVAL_SWEEP, PROPORTIONAL_ARCHIVAL_SWEEP_BPS, RetiredEraRecord, RevivalError,
-    RootOnlyArchivePlan, RootOnlyArchiveResult, TAG_ARCHIVE, archival_revival_signing_digest,
-    proportional_archival_sweep_limit, verify_revival_authorization,
+    MAX_ARCHIVE_PROOF_DEPTH, MAX_DAILY_ARCHIVAL_SWEEP, MAX_EPOCH_ARCHIVAL_SWEEP,
+    MAX_RECENT_FAST_TX_IDS, MIN_DAILY_ARCHIVAL_SWEEP, PROPORTIONAL_ARCHIVAL_SWEEP_BPS,
+    RetiredEraRecord, RevivalError, RootOnlyArchivePlan, RootOnlyArchiveResult, TAG_ARCHIVE,
+    archival_revival_signing_digest, proportional_archival_sweep_limit,
+    verify_revival_authorization,
 };
 pub use cancellable_sends::{
     CANCELLABLE_CANCELLED, CANCELLABLE_PENDING, CANCELLABLE_SETTLED, StoredCancellableSend,
@@ -108,23 +109,28 @@ pub use disk_formats::{
     BRIDGE_NULLIFIER_STORE_MAGIC_V1, BRIDGE_NULLIFIER_STORE_MAGIC_V2, DISK_SNAPSHOT_MAGIC,
     EPOCH_STATE_MAGIC_V1, EPOCH_STATE_MAGIC_V2, KV_SST_V2_MAGIC, LAST_SEAL_SHARES_MAGIC_V2,
     LAST_SEAL_SHARES_MAGIC_V3, PAYMENT_GUARDS_MAGIC_V1, PAYMENT_GUARDS_MAGIC_V2,
-    PROPOSED_SEAL_MAGIC, RECURSIVE_ANCHORS_MAGIC, SEAL_CHAIN_ROOT_MAGIC_V2, SEAL_INDEX_MAGIC,
-    SEAL_SNAPSHOT_MAGIC_V3, SNAPSHOT_MAGIC_V3, VALIDATOR_BUNDLES_MAGIC, WAL_PENDING_V2_MAGIC,
+    PROPOSED_SEAL_MAGIC, RECURSIVE_ANCHORS_MAGIC, SCRUB_MAGIC_V3, SEAL_CHAIN_ROOT_MAGIC_V2,
+    SEAL_INDEX_MAGIC, SEAL_SNAPSHOT_MAGIC_V3, VALIDATOR_BUNDLES_MAGIC, WAL_PENDING_V2_MAGIC,
+    encode_wal_parity_header_v3, encode_wal_parity_sidecar_v3,
 };
 pub use family::{MAX_SPENDS_KEPT_PER_KEY, StoredLimitedKeyLimits, StoredLimitedKeySpend};
 pub use guardian::StoredGuardianKey;
+pub use handle_expiry::MAX_HANDLE_EXPIRY_SCAN_PER_EPOCH;
 pub use inheritance::{
-    CascadingEstateEscrow, DEFAULT_HEIR_CLAIM_WINDOW_EPOCHS, StoredLegacyState,
-    TAG_UPSERT_ESTATE_ESCROW, TAG_UPSERT_LEGACY_STATE, estate_escrow_leaf_hash,
-    finalized_legacy_id, legacy_leaf_hash,
+    CascadingEstateEscrow, DEFAULT_HEIR_CLAIM_WINDOW_EPOCHS, POST_SEAL_ESTATE_ESCROW_PRUNE_BATCH,
+    POST_SEAL_LEGACY_COMPACTION_BATCH, StoredLegacyState, TAG_UPSERT_ESTATE_ESCROW,
+    TAG_UPSERT_LEGACY_STATE, estate_escrow_leaf_hash, finalized_legacy_id, legacy_leaf_hash,
 };
 pub use key_records::TAG_SET_KEY_RECORD;
 pub use ledger_apply::{
-    MAX_HOT_POOL_NOTE_CIPHERTEXTS, MAX_PQ_POOL_ERA, MAX_RECENT_PQ_POOL_ROOTS, PQ_POOL_ERA_CAPACITY,
-    PQ_POOL_FRONTIER_ENCODED_LEN, REVIVAL_GAP_LEAF_DOMAIN, REVIVAL_GAP_TREE_DEPTH,
-    compute_retired_era_nullifier_gap_root, pq_pool_era_anchor_key, pq_pool_frontier_len,
+    CLEAN_LEAF_DOMAIN, HOLDER_SIGNAL_GAP_LEAF_DOMAIN, HOLDER_SIGNAL_GAP_SENTINEL_STEP,
+    HOLDER_SIGNAL_GAP_TREE_DEPTH, MAX_HOT_POOL_NOTE_CIPHERTEXTS, MAX_PQ_POOL_ERA,
+    MAX_RECENT_PQ_POOL_ROOTS, PQ_POOL_ERA_CAPACITY, PQ_POOL_FRONTIER_ENCODED_LEN,
+    REVIVAL_GAP_LEAF_DOMAIN, REVIVAL_GAP_TREE_DEPTH, compute_clean_frontier_root,
+    compute_holder_signal_unspent_gap_root, compute_retired_era_nullifier_gap_root,
+    pq_pool_era_anchor_key, pq_pool_frontier_len, try_clean_leaf_in_era_bytes,
 };
-pub use ledger_state::LedgerState;
+pub use ledger_state::{LedgerState, MAX_TRACKED_PROVEN_MINERS};
 pub use light_client::*;
 pub use milestone_pledges::{
     MILESTONE_COMPLETED, MILESTONE_FUNDED, MILESTONE_OPEN, MILESTONE_REFUNDED, MILESTONE_VETOED,
@@ -165,23 +171,6 @@ pub use wal_record::*;
 
 #[cfg(any(test, feature = "release-suite"))]
 mod release_probe;
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "renamed to `cosigner_cancel`")]
-pub mod cancel_copilots {
-    pub use super::cosigner_cancel::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "renamed to `inheritance`")]
-pub mod legacy_splits {
-    pub use super::inheritance::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "renamed to `wal_header`")]
-pub mod wal_codec {
-    pub use super::wal_header::*;
-}
 
 #[cfg(test)]
 mod pw4_hardening_tests;
@@ -197,18 +186,3 @@ pub use release_probe::release_probe;
 
 #[cfg(feature = "release-suite")]
 pub use wal_vector_tests::check_release_suite;
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `account_spending` (docs/NAMING_MIGRATION.md)"
-)]
-pub mod pocket_spending {
-    pub use super::account_spending::*;
-}
-#[allow(deprecated)]
-pub use archival::ArchivedPocketLeaf;
-#[allow(deprecated)]
-pub use archival::ArchivedPocketStub;
-// xcr-rename: keep-end

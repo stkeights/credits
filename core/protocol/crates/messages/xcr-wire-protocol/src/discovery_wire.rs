@@ -218,7 +218,7 @@ pub const fn dht_shard_count(network: NetworkProfile) -> u16 {
 /// Computes an adaptive power-of-2 shard count scaled to `estimated_network_nodes` so each shard
 /// targets `<= 256` healthy announcers from Genesis launch through `1,000,000,000` nodes.
 ///
-/// When `estimated_network_nodes == 0`, returns [`dht_shard_count(network)`].
+/// When `estimated_network_nodes == 0`, returns [`dht_shard_count`]`(network)`.
 #[must_use]
 pub fn adaptive_dht_shard_count(network: NetworkProfile, estimated_network_nodes: u64) -> u16 {
     match network {
@@ -324,7 +324,7 @@ pub fn network_dht_shard_infohash_for_count(
 }
 
 /// Derives the deterministic 20-byte epoch-salted BEP-5/BEP-32 `info_hash` for
-/// `(network, utc_day, shard)` modulo [`dht_shard_count(network)`].
+/// `(network, utc_day, shard)` modulo [`dht_shard_count`]`(network)`.
 ///
 /// Returns `None` on `NetworkProfile::LocalDevnet`.
 #[must_use]
@@ -354,7 +354,7 @@ pub struct DhtBootstrapShardPlan {
 }
 
 /// Selects bootstrap query and announce shards across an adaptive shard count for
-/// `estimated_network_nodes` (`0` uses [`dht_shard_count(network)`]):
+/// `estimated_network_nodes` (`0` uses [`dht_shard_count`]`(network)`):
 /// 1. Always includes BOTH `utc_day` and `utc_day.saturating_sub(1)` (plus `utc_day + 1` in the
 ///    30-minute pre-midnight lookahead window) to eliminate UTC midnight launch partitions (`C-32`).
 /// 2. Always includes [`MANDATORY_BOOTSTRAP_SHARD`] (`0`) in BOTH `query_shards` AND
@@ -445,7 +445,7 @@ pub fn select_adaptive_bootstrap_shard_plan(
     }
 }
 
-/// Selects bootstrap query and announce shards using [`dht_shard_count(network)`] (`64` on Mainnet,
+/// Selects bootstrap query and announce shards using [`dht_shard_count`]`(network)` (`64` on Mainnet,
 /// `8` on TestnetBeta), enforcing both `utc_day` + `utc_day - 1` overlap and mandatory shard `0`
 /// in both announce and lookup plans (`C-32`).
 #[must_use]
@@ -456,6 +456,152 @@ pub fn select_bootstrap_shard_plan(
     entropy: &[u8; 32],
 ) -> DhtBootstrapShardPlan {
     select_adaptive_bootstrap_shard_plan(network, unix_timestamp_secs, announce, 0, entropy)
+}
+
+// ── Logarithmic Dyadic Mainline DHT Rendezvous Hierarchy (`S4-01`) ──────────────────────────────
+
+/// Number of logarithmic dyadic rendezvous tiers (`L in 0..=15`, `2^0 = 1` up to `2^15 = 32,768`
+/// shards per tier) preventing Shard-0 DDoS across `1M..1B` nodes while keeping Genesis discovery
+/// 100% deterministic (`S4-01`).
+pub const DHT_DYADIC_TIERS: u8 = 16;
+
+/// Target healthy public announcers per shard at every dyadic tier (`128`, `S4-01`).
+pub const DHT_TARGET_ANNOUNCERS_PER_SHARD: u64 = 128;
+
+/// Returns the number of shards `2^tier` at dyadic tier `tier` (clamped to `0..=15`, yielding
+/// `1..=32,768`, `S4-01`).
+#[inline]
+#[must_use]
+pub const fn dyadic_tier_shard_count(tier: u8) -> u32 {
+    let clamped = if tier >= DHT_DYADIC_TIERS {
+        DHT_DYADIC_TIERS - 1
+    } else {
+        tier
+    };
+    1u32 << clamped
+}
+
+/// Deterministically maps `(node_id, utc_day, tier)` to a shard index in
+/// `0..dyadic_tier_shard_count(tier)` (`S4-01`).
+#[must_use]
+pub fn dyadic_shard_for_node(node_id: &Hash32, utc_day: u64, tier: u8) -> u32 {
+    let clamped = tier.min(DHT_DYADIC_TIERS - 1);
+    let count = dyadic_tier_shard_count(clamped);
+    if count <= 1 {
+        return 0;
+    }
+    let digest = domain_hash(
+        DHT_SHARD_DOMAIN,
+        &[
+            b"dyadic-shard-v1",
+            node_id.as_bytes(),
+            &utc_day.to_le_bytes(),
+            &[clamped],
+        ],
+    );
+    let raw = u32::from_le_bytes([digest.0[0], digest.0[1], digest.0[2], digest.0[3]]);
+    raw & (count - 1)
+}
+
+/// Derives the deterministic 20-byte BEP-5/BEP-32 Mainline DHT `info_hash` for dyadic
+/// `(network, utc_day, tier, shard)` using registered active domain [`DHT_SHARD_DOMAIN`]
+/// with explicit `"dyadic-v1"` sub-tag separation (`S4-01`).
+#[must_use]
+pub fn dyadic_dht_infohash(
+    network: NetworkProfile,
+    utc_day: u64,
+    tier: u8,
+    shard: u32,
+) -> [u8; 20] {
+    let clamped = tier.min(DHT_DYADIC_TIERS - 1);
+    let bucket = shard % dyadic_tier_shard_count(clamped);
+    let digest = domain_hash(
+        DHT_SHARD_DOMAIN,
+        &[
+            b"dyadic-v1",
+            network.chain_id().as_bytes(),
+            &utc_day.to_le_bytes(),
+            &[clamped],
+            &bucket.to_le_bytes(),
+        ],
+    );
+    let mut out = [0u8; 20];
+    out.copy_from_slice(&digest.0[..20]);
+    out
+}
+
+/// Deterministic VRF/hash announce gate for dyadic tier `tier` (`S4-01`):
+/// announces with exact probability `min(1, DHT_TARGET_ANNOUNCERS_PER_SHARD * 2^tier / max(1, N_est))`,
+/// guaranteeing `~128` announcers on EVERY shard of EVERY tier — including tier `0` (shard `0`)
+/// even in a `1,000,000,000`-node network!
+#[must_use]
+pub fn should_announce_dyadic_tier(
+    node_id: &Hash32,
+    utc_day: u64,
+    tier: u8,
+    estimated_network_nodes: u64,
+) -> bool {
+    let clamped = tier.min(DHT_DYADIC_TIERS - 1);
+    let shards = u128::from(dyadic_tier_shard_count(clamped));
+    let n = u128::from(estimated_network_nodes.max(1));
+    let target_total = u128::from(DHT_TARGET_ANNOUNCERS_PER_SHARD).saturating_mul(shards);
+    if target_total >= n {
+        return true;
+    }
+    let digest = domain_hash(
+        DHT_SHARD_DOMAIN,
+        &[
+            b"dyadic-announce-v1",
+            node_id.as_bytes(),
+            &utc_day.to_le_bytes(),
+            &[clamped],
+        ],
+    );
+    let ticket = u64::from_le_bytes([
+        digest.0[0],
+        digest.0[1],
+        digest.0[2],
+        digest.0[3],
+        digest.0[4],
+        digest.0[5],
+        digest.0[6],
+        digest.0[7],
+    ]);
+    u128::from(ticket).saturating_mul(n) < target_total.saturating_mul(1u128 << 64)
+}
+
+/// Produces a top-down cold-bootstrap query plan `(info_hash, tier, shard)` descending from
+/// `tier = 15` (`32,768` shards) down to `tier = 0` (`1` shard) across `[utc_day, utc_day - 1]`
+/// (deduplicated at `utc_day == 0`, `S4-01`).
+///
+/// Billion-node swarms converge immediately at high tiers without touching tier `0`, while tiny
+/// Genesis swarms cleanly descend to tier `0` within `<= 16` steps.
+#[must_use]
+pub fn dyadic_cold_bootstrap_query_plan(
+    network: NetworkProfile,
+    node_id: &Hash32,
+    utc_day: u64,
+) -> Vec<([u8; 20], u8, u32)> {
+    let prev_day = utc_day.saturating_sub(1);
+    let day_count = if prev_day == utc_day { 1 } else { 2 };
+    let mut plan = Vec::with_capacity(usize::from(DHT_DYADIC_TIERS) * day_count);
+    for tier in (0..DHT_DYADIC_TIERS).rev() {
+        let shard_cur = dyadic_shard_for_node(node_id, utc_day, tier);
+        plan.push((
+            dyadic_dht_infohash(network, utc_day, tier, shard_cur),
+            tier,
+            shard_cur,
+        ));
+        if prev_day != utc_day {
+            let shard_prev = dyadic_shard_for_node(node_id, prev_day, tier);
+            plan.push((
+                dyadic_dht_infohash(network, prev_day, tier, shard_prev),
+                tier,
+                shard_prev,
+            ));
+        }
+    }
+    plan
 }
 
 // ── IP Classification Helpers ───────────────────────────────────────────────────────────────────
@@ -2230,6 +2376,100 @@ mod tests {
                 1
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn dyadic_dht_hierarchy_caps_tier0_announcers_at_1m_and_1b_nodes_and_walks_top_down() {
+        assert_eq!(DHT_DYADIC_TIERS, 16);
+        assert_eq!(DHT_TARGET_ANNOUNCERS_PER_SHARD, 128);
+        assert_eq!(dyadic_tier_shard_count(0), 1);
+        assert_eq!(dyadic_tier_shard_count(1), 2);
+        assert_eq!(dyadic_tier_shard_count(15), 32_768);
+        assert_eq!(dyadic_tier_shard_count(200), 32_768);
+
+        let utc_day = 20_819u64;
+        let node_a = Hash32(xcr_crypto::sha3_256(b"dyadic-node-a"));
+        let node_b = Hash32(xcr_crypto::sha3_256(b"dyadic-node-b"));
+
+        // Info-hashes are domain-separated across network, day, tier, and shard.
+        let ih_main_t0 = dyadic_dht_infohash(NetworkProfile::Mainnet, utc_day, 0, 0);
+        let ih_test_t0 = dyadic_dht_infohash(NetworkProfile::TestnetBeta, utc_day, 0, 0);
+        let ih_main_t1_s0 = dyadic_dht_infohash(NetworkProfile::Mainnet, utc_day, 1, 0);
+        let ih_main_t1_s1 = dyadic_dht_infohash(NetworkProfile::Mainnet, utc_day, 1, 1);
+        let ih_main_prev = dyadic_dht_infohash(NetworkProfile::Mainnet, utc_day - 1, 0, 0);
+        assert_ne!(ih_main_t0, ih_test_t0);
+        assert_ne!(ih_main_t0, ih_main_t1_s0);
+        assert_ne!(ih_main_t1_s0, ih_main_t1_s1);
+        assert_ne!(ih_main_t0, ih_main_prev);
+        // Distinct from legacy sharded hash on same day/shard.
+        assert_ne!(
+            Some(ih_main_t0),
+            network_dht_shard_infohash(NetworkProfile::Mainnet, utc_day, 0)
+        );
+
+        // Cold bootstrap plan walks strictly top-down from tier 15 to tier 0 across [day, day - 1].
+        let plan = dyadic_cold_bootstrap_query_plan(NetworkProfile::Mainnet, &node_a, utc_day);
+        assert_eq!(plan.len(), usize::from(DHT_DYADIC_TIERS) * 2);
+        assert_eq!(plan[0].1, 15);
+        assert_eq!(plan[1].1, 15);
+        assert_eq!(plan[plan.len() - 2].1, 0);
+        assert_eq!(plan[plan.len() - 2].2, 0);
+        assert_eq!(plan[plan.len() - 1].1, 0);
+        assert_eq!(plan[plan.len() - 1].2, 0);
+        for pair in plan.windows(2) {
+            assert!(pair[0].1 >= pair[1].1, "plan must descend from tier 15..=0");
+        }
+        // Day 0 deduplicates prev_day == utc_day.
+        let plan_day0 = dyadic_cold_bootstrap_query_plan(NetworkProfile::Mainnet, &node_a, 0);
+        assert_eq!(plan_day0.len(), usize::from(DHT_DYADIC_TIERS));
+
+        // Small Genesis swarm (N = 64): every node announces on every tier including tier 0.
+        for tier in 0..DHT_DYADIC_TIERS {
+            assert!(should_announce_dyadic_tier(&node_a, utc_day, tier, 64));
+            assert!(should_announce_dyadic_tier(&node_b, utc_day, tier, 64));
+        }
+
+        // Empirical scale verification across 50,000 deterministic node IDs:
+        // At N = 1_000_000 (sample fraction 1/20): expected ~6.4 hits -> scaled expected <= 256!
+        // At N = 1_000_000_000: expected ~0.0064 hits on tier 0 (zero Shard-0 DDoS!) while
+        // tier 15 (32,768 shards) scales proportionally (`4,194,304 / 10^9` -> ~210 hits in 50,000).
+        let sample_size: u64 = 50_000;
+        let mut hits_1m_t0 = 0u64;
+        let mut hits_1b_t0 = 0u64;
+        let mut hits_1b_t15 = 0u64;
+        for i in 0..sample_size {
+            let mut raw = [0u8; 32];
+            raw[..8].copy_from_slice(&i.to_le_bytes());
+            let nid = Hash32(raw);
+            if should_announce_dyadic_tier(&nid, utc_day, 0, 1_000_000) {
+                hits_1m_t0 += 1;
+            }
+            if should_announce_dyadic_tier(&nid, utc_day, 0, 1_000_000_000) {
+                hits_1b_t0 += 1;
+            }
+            if should_announce_dyadic_tier(&nid, utc_day, 15, 1_000_000_000) {
+                hits_1b_t15 += 1;
+            }
+        }
+        let estimated_1m_tier0 = hits_1m_t0 * (1_000_000 / sample_size);
+        assert!(
+            estimated_1m_tier0 <= 256,
+            "1M-node tier-0 announcer estimate {estimated_1m_tier0} exceeded 256 (raw hits={hits_1m_t0})"
+        );
+        // At 1B nodes, expected tier-0 announcers across the ENTIRE 1B swarm is 128 (so in 50,000
+        // sampled nodes expected hits = 0.0064 -> strictly <= 2).
+        assert!(
+            hits_1b_t0 <= 2,
+            "1B-node tier-0 sample hits {hits_1b_t0} unexpectedly high"
+        );
+        // At 1B nodes on tier 15 (32,768 shards), expected announcers across all 32,768 shards is
+        // 128 * 32,768 = 4,194,304 -> in 50,000 sampled nodes expected ~210 (est per shard <= 256).
+        let estimated_1b_t15_per_shard =
+            (hits_1b_t15 * (1_000_000_000 / sample_size)) / u64::from(dyadic_tier_shard_count(15));
+        assert!(
+            (32..=256).contains(&estimated_1b_t15_per_shard),
+            "1B-node tier-15 per-shard announcer estimate {estimated_1b_t15_per_shard} out of range (raw hits={hits_1b_t15})"
         );
     }
 }

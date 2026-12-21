@@ -125,6 +125,7 @@ const DOMAINS: &[(&str, &str)] = &[
     ("XCR.POOL.BEST_PRICE_SWAP.V3", "smart_order_router.rs"),
     ("XCR.POOL.LIQUIDITY.V2", "amm_pools.rs"),
     ("XCR.POOL.LIQUIDITY.V3", "amm_pools.rs"),
+    ("XCR.POOL.LIQUIDITY_CURVE.V1", "amm_pools.rs"),
     ("XCR.POOL.TIER_KEY.V1", "amm_pools.rs"),
     ("XCR.MANDATE.CREATE.V1", "recurring_mandates.rs"),
     ("XCR.MANDATE.PULL.V1", "recurring_mandates.rs"),

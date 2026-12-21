@@ -59,6 +59,7 @@ use alloc::vec::Vec;
 use xcr_codec::struct_codec;
 use xcr_contracts::key_rotation::{AccountKeys, KeyRecord, key_record_commitment};
 use xcr_contracts::wire::{Flag, Hash, Opt, Pubkey, U32};
+use xcr_crypto::PublicKey;
 use xcr_primitives::{Address, Hash32};
 
 use crate::state_leaves::{handle_leaf_hash, key_record_leaf_hash};
@@ -82,6 +83,119 @@ impl AccountKeys for LedgerState {
 }
 
 impl LedgerState {
+    /// Updates [`Self::active_pubkey_to_account`] when `key_records[account]` transitions from
+    /// `old` to `new` (`CR-09`, `RA1-H1`), maintaining an order-independent `BTreeSet` of owners
+    /// per derived active-key address so rotating away or rolling back one account never erases
+    /// another account sharing the same active key.
+    pub(crate) fn adjust_active_pubkey_index(
+        &mut self,
+        account: Address,
+        old: Option<&KeyRecord>,
+        new: Option<&KeyRecord>,
+    ) {
+        if let Some(old_rec) = old {
+            let old_active_addr = old_rec.active_pubkey.to_address();
+            if let Some(owners) = self.active_pubkey_to_account.get_mut(&old_active_addr) {
+                owners.remove(&account);
+                if owners.is_empty() {
+                    self.active_pubkey_to_account.remove(&old_active_addr);
+                }
+            }
+        }
+        if let Some(new_rec) = new {
+            self.active_pubkey_to_account
+                .entry(new_rec.active_pubkey.to_address())
+                .or_default()
+                .insert(account);
+        }
+    }
+
+    /// Rebuilds [`Self::active_pubkey_to_account`] from [`Self::key_records`] (`CR-09`, `RA1-H1`).
+    pub fn rebuild_active_pubkey_index(&mut self) {
+        self.active_pubkey_to_account.clear();
+        for (&account, rec) in &self.key_records {
+            self.active_pubkey_to_account
+                .entry(rec.active_pubkey.to_address())
+                .or_default()
+                .insert(account);
+        }
+    }
+
+    /// Resolves `pk` to its canonical genesis account address (`CR-09`, `RA1-H1`), deterministically
+    /// returning the lexicographically smallest genesis account whose active key derives to
+    /// `pk.to_address()` (matching [`Self::rebuild_active_pubkey_index`] identically), or
+    /// `pk.to_address()` when no rotated account claims `pk`.
+    #[inline]
+    pub fn canonical_account_for_pubkey(&self, pk: &PublicKey) -> Address {
+        let derived = pk.to_address();
+        if let Some(genesis) = self
+            .active_pubkey_to_account
+            .get(&derived)
+            .and_then(|owners| owners.iter().next().copied())
+        {
+            return genesis;
+        }
+        if !self.key_records.is_empty() && self.active_pubkey_to_account.is_empty() {
+            for (&account, rec) in &self.key_records {
+                if rec.active_pubkey.to_address() == derived {
+                    return account;
+                }
+            }
+        }
+        derived
+    }
+
+    /// Returns `true` iff `pk` is already claimed as an active key or genesis account address by
+    /// any account other than `account` (`RA1-H1`), preventing key-rotation collisions where two
+    /// accounts share an `active_pubkey` or one account rotates onto another account's genesis key.
+    #[inline]
+    pub fn is_active_pubkey_claimed_by_other(&self, pk: &PublicKey, account: &Address) -> bool {
+        let derived = pk.to_address();
+        if let Some(owners) = self.active_pubkey_to_account.get(&derived) {
+            if owners.iter().any(|other| other != account) {
+                return true;
+            }
+        } else if !self.key_records.is_empty()
+            && self.active_pubkey_to_account.is_empty()
+            && self
+                .key_records
+                .iter()
+                .any(|(other, rec)| other != account && rec.active_pubkey.to_address() == derived)
+        {
+            return true;
+        }
+        derived != *account
+            && (self.accounts.contains_key(&derived)
+                || self.key_records.contains_key(&derived)
+                || self.archived_stubs.contains_key(&derived))
+    }
+
+    /// Returns the canonical authorized public key stored on `key_records` / `accounts` for
+    /// `addr` (resolving through [`Self::active_pubkey_to_account`] if `addr` is the derived
+    /// address of a rotated active key, `CR-09`, `RA1-H1`).
+    #[inline]
+    pub fn canonical_genesis_pubkey_for_account(&self, addr: &Address) -> Option<PublicKey> {
+        let genesis = if let Some(g) = self
+            .active_pubkey_to_account
+            .get(addr)
+            .and_then(|owners| owners.iter().next().copied())
+        {
+            g
+        } else if !self.key_records.is_empty() && self.active_pubkey_to_account.is_empty() {
+            self.key_records
+                .iter()
+                .find(|(_, rec)| rec.active_pubkey.to_address() == *addr)
+                .map(|(&account, _)| account)
+                .unwrap_or(*addr)
+        } else {
+            *addr
+        };
+        self.key_records
+            .get(&genesis)
+            .map(|r| r.active_pubkey)
+            .or_else(|| self.accounts.get(&genesis).map(|sp| sp.public_key))
+    }
+
     /// What `account`'s Account must hold in its reserved slot: the hash of its key record, or
     /// zero without one.
     pub fn key_commitment(&self, account: &Address) -> Hash32 {
@@ -97,6 +211,7 @@ impl LedgerState {
     /// - Every `@name.xcr` handle the account owns names the active key from now on.
     pub fn apply_key_record_mem(&mut self, address: Address, record: KeyRecord, update_acc: bool) {
         let old_rec = self.key_records.insert(address, record);
+        self.adjust_active_pubkey_index(address, old_rec.as_ref(), Some(&record));
         if update_acc {
             let old_h = old_rec.as_ref().map(|r| key_record_leaf_hash(&address, r));
             let new_h = key_record_leaf_hash(&address, &record);
@@ -112,12 +227,28 @@ impl LedgerState {
         {
             self.remove_cached_key_bundle(&address);
         }
-        let owned: Vec<String> = self
-            .handles
-            .values()
-            .filter(|h| h.owner == address && h.owner_pubkey != record.active_pubkey)
-            .map(|h| h.name.clone())
-            .collect();
+        let owned: Vec<String> = if self.handles_by_owner_in_sync() {
+            self.handles_by_owner
+                .get(&address)
+                .map(|names| {
+                    names
+                        .iter()
+                        .filter(|name| {
+                            self.handles.get(name.as_str()).is_some_and(|h| {
+                                h.owner == address && h.owner_pubkey != record.active_pubkey
+                            })
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            self.handles
+                .values()
+                .filter(|h| h.owner == address && h.owner_pubkey != record.active_pubkey)
+                .map(|h| h.name.clone())
+                .collect()
+        };
         for name in owned {
             let Some(old) = self.handles.get(&name).cloned() else {
                 continue;

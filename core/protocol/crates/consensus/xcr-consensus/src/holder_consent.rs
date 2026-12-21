@@ -102,11 +102,6 @@ impl HolderTally {
         true
     }
 
-    /// Alias for [`Self::count`] kept for backwards compatibility with explicit `u128` callers.
-    pub fn count_u128(&mut self, nullifier: [u8; 32], value: u128, yes: bool) -> bool {
-        self.count(nullifier, value, yes)
-    }
-
     /// Counts a verified signal against the **authoritative** `authoritative_pool_value` supplied
     /// by `LedgerState` (instead of trusting whatever snapshot value the first voter submits).
     ///
@@ -208,20 +203,18 @@ impl HolderTally {
 
     /// Whether these signals refuse the proposal, given the shielded pool's value at the snapshot.
     ///
-    /// When transparent signals were also recorded (`snapshot_transparent_supply = Some(t)`),
-    /// combines `(shielded + transparent)` weights against the matching combined denominator
-    /// `pool_value_at_snapshot + t` so transparent holdings are NEVER divided by a small
-    /// shielded-only denominator (`HIGH-06`).
+    /// Shielded and transparent veto pools are evaluated independently against their own snapshot
+    /// denominators (`self.refuses_shielded(pool_value_at_snapshot) || self.refuses_transparent(t_supply)`):
+    /// - Transparent votes are NEVER divided by a small shielded-only denominator (`HIGH-06`), AND
+    /// - A 1-bit transparent signal NEVER switches the shielded pool's denominator to
+    ///   `pool_value_at_snapshot + t_supply` to dilute or collapse a valid `>= 10%` shielded veto
+    ///   (`S1-03`).
     pub fn refuses(&self, pool_value_at_snapshot: u128) -> bool {
-        match self.snapshot_transparent_supply {
-            Some(t_supply) => {
-                let total_yes = self.yes_weight.saturating_add(self.transparent_yes_weight);
-                let total_no = self.no_weight.saturating_add(self.transparent_no_weight);
-                let total_denom = pool_value_at_snapshot.saturating_add(t_supply);
-                holders_refuse(total_yes, total_no, total_denom)
-            }
-            None => holders_refuse(self.yes_weight, self.no_weight, pool_value_at_snapshot),
-        }
+        let shielded_refuses = self.refuses_shielded(pool_value_at_snapshot);
+        let transparent_refuses = self
+            .snapshot_transparent_supply
+            .is_some_and(|t_supply| self.refuses_transparent(t_supply));
+        shielded_refuses || transparent_refuses
     }
 }
 
@@ -870,5 +863,49 @@ mod tests {
                 [4; 32]
             ))
         );
+    }
+
+    #[test]
+    fn s1_03_one_bit_transparent_signal_never_dilutes_or_defeats_shielded_veto() {
+        let pool_value = 1_000_000u128;
+        let huge_transparent_supply = 1_000_000_000_000u128; // 1,000,000x larger than pool
+
+        // Shielded holders vote 100% No (or exact 10% No) against the shielded snapshot pool.
+        for shielded_no in [100_000u128, pool_value] {
+            for attacker_choice in [HolderChoiceWire::Yes, HolderChoiceWire::No] {
+                let mut tally = HolderTally::default();
+                assert!(tally.count_with_snapshot(
+                    [0xaa; 32],
+                    shielded_no,
+                    false,
+                    pool_value,
+                    pool_value,
+                ));
+                assert!(
+                    tally.refuses(pool_value),
+                    "shielded_no={shielded_no} >= 10% of pool must refuse before transparent vote"
+                );
+
+                // Attacker casts a 1-bit transparent signal (either Yes or No).
+                let dust_transparent = TransparentHolderSignal {
+                    voter: Address::from_bytes([0xee; 32]),
+                    proposal: [0x11; 32],
+                    version: 4,
+                    choice: attacker_choice,
+                    snapshot_balance: Amount::from_bits(1),
+                    snapshot_epoch: EpochId(200),
+                    signature: vec![0x01; 4],
+                };
+                assert!(tally.count_transparent_signal(&dust_transparent, huge_transparent_supply));
+
+                // 1-bit transparent signal MUST NEVER dilute the shielded veto!
+                assert!(tally.refuses_shielded(pool_value));
+                assert!(!tally.refuses_transparent(huge_transparent_supply));
+                assert!(
+                    tally.refuses(pool_value),
+                    "1-bit transparent {attacker_choice:?} vote must NEVER defeat a shielded veto"
+                );
+            }
+        }
     }
 }

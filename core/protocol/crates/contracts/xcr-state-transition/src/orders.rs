@@ -39,8 +39,8 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 use xcr_consensus::{
-    COMMIT_REVEAL_EXPIRY_WAVES, CommitRevealOrderPool, StateHygieneRules,
-    compute_commit_ciphertext_hash,
+    COMMIT_REVEAL_EXPIRY_WAVES, CommitRevealOrderPool, MIN_COMMIT_REVEAL_BOND_BITS,
+    StateHygieneRules, compute_commit_ciphertext_hash,
 };
 use xcr_contracts::key_rotation::may_act;
 use xcr_contracts::lanes::verify_lane_sig_in;
@@ -48,15 +48,21 @@ use xcr_contracts::order_book::{
     BatchAuctionOrder, LimitOrder, MAX_BATCH_AUCTION_ORDERS_PER_POOL_EPOCH,
     clear_uniform_price_batch_auction, order_cancel_digest,
 };
+pub use xcr_contracts::order_book::{
+    SignedBatchAuctionOrder, batch_auction_commit_id, batch_auction_reveal_nullifier,
+    decode_batch_auction_order_wire, decode_signed_batch_auction_order,
+    encode_batch_auction_order_wire, encode_signed_batch_auction_order,
+};
 use xcr_crypto::{PublicKey, chain_domain_hash, verify_agile_signature_bytes};
-use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
 use xcr_state::{LedgerState, StoredOrder, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
+use crate::domain_nullifier::DomainNullifier;
 use crate::staged_ledger::{StagedLedger, checked_quote_bits_u128};
 use crate::{
     Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, require_weight_fee,
-    unchanged,
+    unchanged, weight_min_fee_for_bytes,
 };
 
 /// `PlaceOrder`: matches a signed limit order against the book and rests what is left (unless
@@ -239,12 +245,6 @@ pub fn place(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
     Change::receipt(records, Some(fs), *order_id, Amount::ZERO, summary_msg)
 }
 
-/// `CancelOrder`: closes the maker's resting order and refunds what it still holds in escrow,
-/// without state-hygiene retention (kept for direct callers without a [`Ctx`]).
-pub fn cancel(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
-    cancel_inner(chain, req, state, StateHygieneRules::OFF, 0)
-}
-
 /// `CancelOrder` under `ctx`: closes the maker's resting order, retains
 /// `early_cancel_retention_bps` of any locked order storage bond (`SR-19`) split via
 /// [`charge_split`], and refunds the remaining escrow to the maker's Account.
@@ -388,24 +388,306 @@ pub fn book(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
 
 /// Encodes a [`BatchAuctionOrder`] canonically for [`CommitRevealOrderPool`] commit-reveal
 /// hashing (`order_id(32) || owner(32) || is_bid(1) || limit_price(16) || units(16) || fee(16)`).
+#[inline]
 pub fn encode_batch_auction_order(order: &BatchAuctionOrder) -> [u8; 113] {
-    let mut out = [0u8; 113];
-    out[0..32].copy_from_slice(order.order_id.as_bytes());
-    out[32..64].copy_from_slice(order.owner.as_bytes());
-    out[64] = u8::from(order.is_bid);
-    out[65..81].copy_from_slice(&order.limit_price_bits.to_le_bytes());
-    out[81..97].copy_from_slice(&order.units.to_le_bytes());
-    out[97..113].copy_from_slice(&order.fee_bits.to_le_bytes());
-    out
+    encode_batch_auction_order_wire(order)
 }
 
-/// A cryptographically authenticated [`BatchAuctionOrder`] paired with the owner's public key
-/// and signature over [`batch_auction_order_digest`] (`A3-HIGH-11`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedBatchAuctionOrder {
-    pub order: BatchAuctionOrder,
-    pub owner_pubkey: PublicKey,
-    pub signature_bytes: Vec<u8>,
+/// Fixed encoded byte overhead of [`NodeRpcRequest::SubmitBatchAuctionCommit`] excluding
+/// `signature_bytes` (`tag(1) + commit_id(32) + owner(32) + owner_pubkey(33) + asset_id(32) +
+/// commit_wave(8) + ciphertext_hash(32) + bond_fee(16) + sig_len(4) = 190`).
+const SUBMIT_BATCH_AUCTION_COMMIT_FIXED_WIRE_BYTES: usize = 190;
+
+/// Computes the non-refundable weight-scaled protocol fee for a
+/// [`NodeRpcRequest::SubmitBatchAuctionCommit`] carrying a `signature_len`-byte signature
+/// (`CR-02`): `ceil(max(190 + signature_len, 1) / 512) * ctx.min_fee`.
+#[inline]
+#[must_use]
+pub fn batch_auction_commit_protocol_fee(signature_len: usize, ctx: &Ctx) -> Amount {
+    weight_min_fee_for_bytes(
+        SUBMIT_BATCH_AUCTION_COMMIT_FIXED_WIRE_BYTES.saturating_add(signature_len),
+        ctx,
+    )
+}
+
+/// Canonical domain-separated binding marker stored in `LedgerState::spent_nullifiers` on commit
+/// so [`execute_reveal_batch_auction_order`] binds `commit_id` uniquely to
+/// `(owner, asset_id, commit_wave, ciphertext_hash, refundable_bond)` strictly from persisted WAL
+/// state even after deducting the non-refundable protocol fee (`CR-02`).
+#[must_use]
+pub fn batch_auction_commit_binding_marker(
+    chain: &ChainDomain,
+    commit_id: &Hash32,
+    owner: &Address,
+    asset_id: &Hash32,
+    commit_wave: u64,
+    ciphertext_hash: &Hash32,
+    refundable_bond: Amount,
+) -> Hash32 {
+    chain_domain_hash(
+        "XCR.DEX.AUCTION_COMMIT.V1",
+        chain,
+        &[
+            b"COMMIT_REVEAL_BINDING",
+            commit_id.as_bytes(),
+            owner.as_bytes(),
+            asset_id.as_bytes(),
+            &commit_wave.to_le_bytes(),
+            ciphertext_hash.as_bytes(),
+            &refundable_bond.bits().to_le_bytes(),
+        ],
+    )
+}
+
+/// Pure deterministic Stage-2 state transition for [`NodeRpcRequest::SubmitBatchAuctionCommit`]
+/// (`tag 105`, `S7`, `CR-02`): validates wave binding, canonical domain-separated `commit_id`
+/// ([`batch_auction_commit_id`]), WAL-persisted anti-replay (`spent_nullifiers` &
+/// `state_bond_locks`, zero RAM pool dependency), asset existence, non-refundable weight-scaled
+/// protocol fee + refundable bond floor, and suite-agile owner signature, then charges the
+/// non-refundable protocol fee via [`charge_split`] and locks ONLY `refundable_bond` in
+/// `SetStateBondLockWithOwner`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_batch_auction_commit(
+    chain: &ChainDomain,
+    commit_id: Hash32,
+    owner: &Address,
+    owner_pubkey: &PublicKey,
+    asset_id: &Hash32,
+    commit_wave: u64,
+    now_epoch: EpochId,
+    ciphertext_hash: Hash32,
+    bond_fee: Amount,
+    signature_bytes: &[u8],
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    if commit_id == Hash32::ZERO || ciphertext_hash == Hash32::ZERO {
+        return reject(
+            state,
+            commit_id,
+            "batch auction commit_id and ciphertext_hash must be non-zero",
+        );
+    }
+    if commit_wave != now_epoch.0 {
+        return reject(
+            state,
+            commit_id,
+            "batch auction commit_wave does not match active seal epoch",
+        );
+    }
+    let expected_commit_id = batch_auction_commit_id(
+        chain,
+        owner,
+        asset_id,
+        commit_wave,
+        &ciphertext_hash,
+        bond_fee,
+    );
+    if commit_id != expected_commit_id {
+        return reject(
+            state,
+            commit_id,
+            "batch auction commit_id does not match canonical domain-separated commit digest",
+        );
+    }
+    if state.spent_nullifiers.contains(&expected_commit_id)
+        || state
+            .locked_state_bond_with_owner(&expected_commit_id)
+            .is_some()
+    {
+        return reject(
+            state,
+            expected_commit_id,
+            "duplicate or already recorded batch auction commit",
+        );
+    }
+    if !state.tokens.contains_key(asset_id) {
+        return reject(
+            state,
+            expected_commit_id,
+            "unknown asset for batch auction commit",
+        );
+    }
+    let protocol_fee = batch_auction_commit_protocol_fee(signature_bytes.len(), ctx);
+    let min_bond_fee = MIN_COMMIT_REVEAL_BOND_BITS.max(protocol_fee.bits().saturating_add(1));
+    if bond_fee.bits() < min_bond_fee {
+        return reject(
+            state,
+            expected_commit_id,
+            "batch auction commit bond below minimum (must cover non-refundable protocol fee + refundable bond)",
+        );
+    }
+    let Some(refundable_bond) = bond_fee.checked_sub(protocol_fee).filter(|b| !b.is_zero()) else {
+        return reject(
+            state,
+            expected_commit_id,
+            "batch auction commit bond must strictly exceed non-refundable protocol fee",
+        );
+    };
+    if !may_act(state, owner, owner_pubkey)
+        || verify_agile_signature_bytes(
+            owner_pubkey,
+            expected_commit_id.as_bytes(),
+            signature_bytes,
+            None,
+            None,
+        )
+        .is_err()
+    {
+        return reject(
+            state,
+            expected_commit_id,
+            "invalid owner signature for batch auction commit",
+        );
+    }
+    let new_bal = match debit_balance_checked(state, owner, bond_fee) {
+        Ok(b) => b,
+        Err(why) => return reject(state, expected_commit_id, why),
+    };
+    let fee_split =
+        (!protocol_fee.is_zero()).then(|| charge_split(ctx.legacy_supply_floor_bps, protocol_fee));
+    let binding_marker = batch_auction_commit_binding_marker(
+        chain,
+        &expected_commit_id,
+        owner,
+        asset_id,
+        commit_wave,
+        &ciphertext_hash,
+        refundable_bond,
+    );
+    Change::receipt(
+        vec![
+            WalRecord::UpsertOrderBook {
+                tx_id: expected_commit_id,
+                order_updates: Vec::new(),
+                asset_updates: Vec::new(),
+                account_updates: vec![(*owner, new_bal)],
+                fee_burned: fee_split.map_or(Amount::ZERO, |fs| fs.burned),
+            },
+            WalRecord::SetStateBondLockWithOwner {
+                object_id: expected_commit_id,
+                owner: *owner,
+                locked_bond_bits: refundable_bond.bits(),
+            },
+            WalRecord::RecordSpentNullifiers {
+                nullifiers: vec![binding_marker],
+            },
+        ],
+        fee_split,
+        expected_commit_id,
+        refundable_bond,
+        format!("batch auction commit locked at wave {commit_wave}"),
+    )
+}
+
+/// Pure deterministic Stage-2 state transition for [`NodeRpcRequest::RevealBatchAuctionOrder`]
+/// (`tag 106`, `S7`, `CR-02`): enforces exact next-epoch reveal window (`commit_wave = now_epoch - 1`),
+/// verifies the persisted commit binding marker against `(commit_id, bond_owner, asset_id,
+/// commit_wave, salt, order_bytes, refundable_bond_bits)` strictly from WAL/snapshot `LedgerState`
+/// with zero RAM pool dependency, enforces domain-separated reveal anti-replay
+/// ([`batch_auction_reveal_nullifier`]), and refunds strictly the locked refundable bond atomically.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_reveal_batch_auction_order(
+    chain: &ChainDomain,
+    commit_id: Hash32,
+    asset_id: &Hash32,
+    auction_id: Hash32,
+    reveal_wave: u64,
+    now_epoch: EpochId,
+    order_bytes: &[u8],
+    salt: &[u8; 32],
+    state: &LedgerState,
+) -> Outcome {
+    let Some(order) = decode_batch_auction_order_wire(order_bytes) else {
+        return reject(state, commit_id, "malformed 113-byte BatchAuctionOrder");
+    };
+    if reveal_wave != now_epoch.0 {
+        return reject(
+            state,
+            commit_id,
+            "batch auction reveal_wave does not match active seal epoch",
+        );
+    }
+    let Some(expected_commit_wave) = now_epoch.0.checked_sub(1) else {
+        return reject(
+            state,
+            commit_id,
+            "batch auction reveal requires seal epoch >= 1",
+        );
+    };
+    if !state.tokens.contains_key(asset_id) {
+        return reject(state, commit_id, "unknown asset for batch auction reveal");
+    }
+    if !state.spent_nullifiers.contains(&commit_id) {
+        return reject(
+            state,
+            commit_id,
+            "unknown or unrecorded batch auction commit_id",
+        );
+    }
+    let Some((bond_owner, bond_bits)) = state
+        .locked_state_bond_with_owner(&commit_id)
+        .filter(|&(_, bits)| bits > 0)
+    else {
+        return reject(state, commit_id, "unknown or already revealed commit_id");
+    };
+    if order.owner != bond_owner {
+        return reject(
+            state,
+            commit_id,
+            "revealed order owner does not match commit bond owner",
+        );
+    }
+    let ciphertext_hash = compute_commit_ciphertext_hash(salt, order_bytes);
+    let expected_binding = batch_auction_commit_binding_marker(
+        chain,
+        &commit_id,
+        &bond_owner,
+        asset_id,
+        expected_commit_wave,
+        &ciphertext_hash,
+        Amount::from_bits(bond_bits),
+    );
+    if !state.spent_nullifiers.contains(&expected_binding) {
+        return reject(
+            state,
+            commit_id,
+            "batch auction reveal does not match persisted commit digest or next-epoch wave window",
+        );
+    }
+    let reveal_nullifier = batch_auction_reveal_nullifier(chain, &commit_id);
+    if state.spent_nullifiers.contains(&reveal_nullifier) {
+        return reject(state, commit_id, "batch auction commit already revealed");
+    }
+    let Some(acc) = state.accounts.get(&bond_owner) else {
+        return reject(state, commit_id, "commit bond owner account not found");
+    };
+    let Some(new_bal) = acc.state.balance.checked_add(Amount::from_bits(bond_bits)) else {
+        return reject(state, commit_id, "commit bond refund overflow");
+    };
+    Change::receipt(
+        vec![
+            WalRecord::UpsertOrderBook {
+                tx_id: reveal_nullifier,
+                order_updates: Vec::new(),
+                asset_updates: Vec::new(),
+                account_updates: vec![(bond_owner, new_bal)],
+                fee_burned: Amount::ZERO,
+            },
+            WalRecord::SetStateBondLockWithOwner {
+                object_id: commit_id,
+                owner: bond_owner,
+                locked_bond_bits: 0,
+            },
+        ],
+        None,
+        commit_id,
+        Amount::from_bits(bond_bits),
+        format!(
+            "batch auction order revealed and bond refunded for auction {}",
+            auction_id.to_hex()
+        ),
+    )
 }
 
 /// Canonical chain-bound signing digest for a [`SignedBatchAuctionOrder`] (`A3-HIGH-11`).
@@ -457,11 +739,11 @@ pub fn verify_signed_batch_auction_order(
 
 /// Deterministically clears and settles a uniform-price epoch batch auction over `orders` for
 /// `asset_id` using [`clear_uniform_price_batch_auction`] with overflow-safe `u128` notional
-/// settlement (`[H-07]`, `[E-07]`, `A3-HIGH-11`).
+/// settlement (`[H-07]`, `[E-07]`, `A3-HIGH-11`, `CR-01`), recording a sealed domain-separated
+/// [`DomainNullifier::batch_auction_clear_unscoped`] key in `spent_nullifiers` so caller-chosen
+/// `auction_id` can never collide with or poison any other subsystem's nullifier.
 ///
-/// **Griefing resistance (`A3-HIGH-11`):** Malformed, overflowing, duplicate, or insolvent
-/// individual orders are iteratively excluded so a single griefing order can NEVER abort honest
-/// traders' epoch batch auction.
+/// Prefer [`execute_batch_auction_clear_in`] whenever a [`ChainDomain`] is available.
 pub fn execute_batch_auction_clear(
     asset_id: &Hash32,
     auction_id: Hash32,
@@ -469,7 +751,48 @@ pub fn execute_batch_auction_clear(
     state: &LedgerState,
     ctx: &Ctx,
 ) -> Outcome {
-    if state.spent_nullifiers.contains(&auction_id) {
+    let clear_nullifier = DomainNullifier::batch_auction_clear_unscoped(asset_id, &auction_id);
+    execute_batch_auction_clear_with_nullifier(
+        asset_id,
+        auction_id,
+        clear_nullifier,
+        orders,
+        state,
+        ctx,
+    )
+}
+
+/// Chain-scoped variant of [`execute_batch_auction_clear`] recording a sealed
+/// [`DomainNullifier::batch_auction_clear`] replay key (`CR-01`, `DM-A3`).
+pub fn execute_batch_auction_clear_in(
+    chain: &ChainDomain,
+    asset_id: &Hash32,
+    auction_id: Hash32,
+    orders: &[BatchAuctionOrder],
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    let clear_nullifier = DomainNullifier::batch_auction_clear(chain, asset_id, &auction_id);
+    execute_batch_auction_clear_with_nullifier(
+        asset_id,
+        auction_id,
+        clear_nullifier,
+        orders,
+        state,
+        ctx,
+    )
+}
+
+fn execute_batch_auction_clear_with_nullifier(
+    asset_id: &Hash32,
+    auction_id: Hash32,
+    clear_nullifier: DomainNullifier,
+    orders: &[BatchAuctionOrder],
+    state: &LedgerState,
+    ctx: &Ctx,
+) -> Outcome {
+    let clear_key = clear_nullifier.as_hash();
+    if state.spent_nullifiers.contains(&clear_key) {
         return unchanged(
             state,
             auction_id,
@@ -656,7 +979,7 @@ pub fn execute_batch_auction_clear(
             let ((order_updates, asset_updates, account_updates), archive_rec) =
                 stage.into_deltas_with_archive();
             let mut records = vec![WalRecord::UpsertOrderBook {
-                tx_id: auction_id,
+                tx_id: clear_key,
                 order_updates,
                 asset_updates,
                 account_updates,
@@ -716,7 +1039,7 @@ pub fn execute_signed_batch_auction_clear(
             "all batch auction orders failed signature or minimum fee validation",
         );
     }
-    execute_batch_auction_clear(asset_id, auction_id, &verified, state, ctx)
+    execute_batch_auction_clear_in(chain, asset_id, auction_id, &verified, state, ctx)
 }
 
 /// Pure non-mutating check verifying a single Phase-2 commit-reveal entry against `pool`
@@ -845,7 +1168,8 @@ pub fn execute_signed_commit_reveal_batch_auction(
         );
     }
 
-    let outcome = execute_batch_auction_clear(asset_id, auction_id, &verified_orders, state, ctx);
+    let outcome =
+        execute_batch_auction_clear_in(chain, asset_id, auction_id, &verified_orders, state, ctx);
     if matches!(outcome, Outcome::Write(_)) {
         for idx in accepted_indices {
             let (commit_id, signed, salt) = &reveals[idx];
@@ -1315,5 +1639,564 @@ mod tests {
             &spoof_salt,
             11,
         ));
+    }
+
+    #[test]
+    fn s7_batch_auction_commit_and_reveal_enforce_conservation_windows_and_replay_protection() {
+        let chain = NetworkProfile::Mainnet.chain_domain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let ctx = Ctx::new(schedule.rules_at(EpochId(10)), 1_900_000_000);
+        let asset = Hash32([0xA7; 32]);
+        let auction_id = Hash32([0xB7; 32]);
+
+        let mut trader = account_keypair(&[0x71; 32]);
+        let initial_bal = Amount::from_credits(50).unwrap();
+        let mut state = LedgerState::new();
+        state.circulating_supply = initial_bal;
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: trader.address(),
+                public_key: trader.public_key(),
+                state: AccountState::new(initial_bal, initial_bal),
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::UpsertToken {
+                tx_id: Hash32([0x72; 32]),
+                asset: Some(StoredToken {
+                    asset_id: asset,
+                    issuer: trader.address(),
+                    ticker: "TEST".into(),
+                    total_supply: 1_000_000,
+                    decimals: 6,
+                }),
+                balance_updates: vec![(trader.address(), asset, 1_000_000)],
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+
+        let ord = BatchAuctionOrder {
+            order_id: Hash32([0x73; 32]),
+            owner: trader.address(),
+            is_bid: true,
+            limit_price_bits: 10_000,
+            units: 50,
+            fee_bits: ctx.min_fee.bits(),
+        };
+        let order_bytes = encode_batch_auction_order(&ord);
+        let salt = [0x74; 32];
+        let ciphertext_hash = compute_commit_ciphertext_hash(&salt, &order_bytes);
+        let bond = Amount::from_bits(MIN_COMMIT_REVEAL_BOND_BITS.max(ctx.min_fee.bits()));
+        let commit_wave = 10u64;
+        let commit_id = batch_auction_commit_id(
+            &chain,
+            &trader.address(),
+            &asset,
+            commit_wave,
+            &ciphertext_hash,
+            bond,
+        );
+        let sig = xcr_contracts::keys::sign_self_contained(&mut trader, commit_id.as_bytes());
+
+        // 1. Wrong wave rejected.
+        assert!(matches!(
+            execute_batch_auction_commit(
+                &chain,
+                commit_id,
+                &trader.address(),
+                &trader.public_key(),
+                &asset,
+                commit_wave,
+                EpochId(11),
+                ciphertext_hash,
+                bond,
+                &sig,
+                &state,
+                &ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+
+        // 2. Valid commit charges non-refundable weight-scaled protocol fee & locks refundable bond
+        //    with exact supply conservation (`CR-02`)!
+        let protocol_fee = batch_auction_commit_protocol_fee(sig.len(), &ctx);
+        let expected_refundable_bond = bond.checked_sub(protocol_fee).unwrap();
+        let Outcome::Write(ch_c) = execute_batch_auction_commit(
+            &chain,
+            commit_id,
+            &trader.address(),
+            &trader.public_key(),
+            &asset,
+            commit_wave,
+            EpochId(commit_wave),
+            ciphertext_hash,
+            bond,
+            &sig,
+            &state,
+            &ctx,
+        ) else {
+            panic!("valid batch auction commit must succeed");
+        };
+        let unsettled_commit_fee: u128 = ch_c
+            .fees
+            .iter()
+            .map(|f| f.worker_reward.bits() + f.endurance_deposit.bits())
+            .sum();
+        assert_eq!(
+            ch_c.fees.iter().map(|f| f.total.bits()).sum::<u128>(),
+            protocol_fee.bits()
+        );
+        for r in ch_c.records {
+            state.apply_in_memory(r, true);
+        }
+        assert_eq!(
+            state.accounts_total_bits
+                + state.locked_contracts_total_bits
+                + state.total_burned.bits()
+                + unsettled_commit_fee,
+            initial_bal.bits()
+        );
+        assert_eq!(
+            state.locked_state_bond_with_owner(&commit_id),
+            Some((trader.address(), expected_refundable_bond.bits()))
+        );
+
+        // 3. Duplicate commit rejected.
+        assert!(matches!(
+            execute_batch_auction_commit(
+                &chain,
+                commit_id,
+                &trader.address(),
+                &trader.public_key(),
+                &asset,
+                commit_wave,
+                EpochId(commit_wave),
+                ciphertext_hash,
+                bond,
+                &sig,
+                &state,
+                &ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+
+        // 4. Same-epoch reveal (front-run) AND late expired reveal (wave + 2) both rejected!
+        assert!(matches!(
+            execute_reveal_batch_auction_order(
+                &chain,
+                commit_id,
+                &asset,
+                auction_id,
+                commit_wave,
+                EpochId(commit_wave),
+                &order_bytes,
+                &salt,
+                &state,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            execute_reveal_batch_auction_order(
+                &chain,
+                commit_id,
+                &asset,
+                auction_id,
+                commit_wave + 2,
+                EpochId(commit_wave + 2),
+                &order_bytes,
+                &salt,
+                &state,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+
+        // 5. Exact next-epoch reveal (wave + 1) refunds strictly `refundable_bond` (retaining
+        //    non-refundable `protocol_fee`) and blocks replay!
+        let Outcome::Write(ch_r) = execute_reveal_batch_auction_order(
+            &chain,
+            commit_id,
+            &asset,
+            auction_id,
+            commit_wave + 1,
+            EpochId(commit_wave + 1),
+            &order_bytes,
+            &salt,
+            &state,
+        ) else {
+            panic!("valid next-epoch reveal must succeed");
+        };
+        for r in ch_r.records {
+            state.apply_in_memory(r, true);
+        }
+        let expected_post_reveal = initial_bal.checked_sub(protocol_fee).unwrap();
+        assert_eq!(
+            state.accounts[&trader.address()].state.balance,
+            expected_post_reveal
+        );
+        assert_eq!(state.locked_contracts_total_bits, 0);
+        assert_eq!(state.accounts_total_bits, expected_post_reveal.bits());
+        assert_eq!(
+            state.accounts_total_bits + state.total_burned.bits() + unsettled_commit_fee,
+            initial_bal.bits()
+        );
+        assert!(
+            state
+                .spent_nullifiers
+                .contains(&batch_auction_reveal_nullifier(&chain, &commit_id))
+        );
+
+        // Replay reveal MUST be rejected!
+        assert!(matches!(
+            execute_reveal_batch_auction_order(
+                &chain,
+                commit_id,
+                &asset,
+                auction_id,
+                commit_wave + 1,
+                EpochId(commit_wave + 1),
+                &order_bytes,
+                &salt,
+                &state,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn w1e_cr01_batch_auction_clear_cannot_poison_victim_nullifiers() {
+        use crate::key_rotation::escape_root_global_claim_marker;
+
+        let chain = NetworkProfile::Mainnet.chain_domain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let ctx = Ctx::new(schedule.rules_at(EpochId(10)), 1_900_000_000);
+        let asset = Hash32([0xD1; 32]);
+
+        let mut buyer = account_keypair(&[0x31; 32]);
+        let mut seller = account_keypair(&[0x32; 32]);
+        let initial_bal = Amount::from_credits(100).unwrap();
+        let mut state = LedgerState::new();
+        for kp in [&buyer, &seller] {
+            state.apply_in_memory(
+                WalRecord::UpsertAccount {
+                    address: kp.address(),
+                    public_key: kp.public_key(),
+                    state: AccountState::new(initial_bal, initial_bal),
+                },
+                true,
+            );
+        }
+        state.apply_in_memory(
+            WalRecord::UpsertToken {
+                tx_id: Hash32([0xD2; 32]),
+                asset: Some(StoredToken {
+                    asset_id: asset,
+                    issuer: seller.address(),
+                    ticker: "POIS".into(),
+                    total_supply: 1_000_000,
+                    decimals: 0,
+                }),
+                balance_updates: vec![(seller.address(), asset, 1_000_000)],
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+
+        let victim_escape_marker = escape_root_global_claim_marker(&chain, &Hash32([0xEE; 32]));
+        let victim_reveal_nf = batch_auction_reveal_nullifier(&chain, &Hash32([0xDD; 32]));
+        let victim_opened_marker = crate::opened_marker(&Hash32([0xCC; 32]));
+
+        for (round, &victim_marker) in
+            [victim_escape_marker, victim_reveal_nf, victim_opened_marker]
+                .iter()
+                .enumerate()
+        {
+            let bid = BatchAuctionOrder {
+                order_id: Hash32([0x40 + round as u8; 32]),
+                owner: buyer.address(),
+                is_bid: true,
+                limit_price_bits: 1_000,
+                units: 10,
+                fee_bits: ctx.min_fee.bits(),
+            };
+            let ask = BatchAuctionOrder {
+                order_id: Hash32([0x50 + round as u8; 32]),
+                owner: seller.address(),
+                is_bid: false,
+                limit_price_bits: 1_000,
+                units: 10,
+                fee_bits: ctx.min_fee.bits(),
+            };
+            let bid_dig = batch_auction_order_digest(&chain, &asset, &victim_marker, &bid);
+            let ask_dig = batch_auction_order_digest(&chain, &asset, &victim_marker, &ask);
+            let signed_orders = vec![
+                SignedBatchAuctionOrder {
+                    order: bid,
+                    owner_pubkey: buyer.public_key(),
+                    signature_bytes: xcr_contracts::keys::sign_self_contained(
+                        &mut buyer,
+                        bid_dig.as_bytes(),
+                    ),
+                },
+                SignedBatchAuctionOrder {
+                    order: ask,
+                    owner_pubkey: seller.public_key(),
+                    signature_bytes: xcr_contracts::keys::sign_self_contained(
+                        &mut seller,
+                        ask_dig.as_bytes(),
+                    ),
+                },
+            ];
+
+            let Outcome::Write(ch) = execute_signed_batch_auction_clear(
+                &chain,
+                &asset,
+                victim_marker,
+                &signed_orders,
+                &state,
+                &ctx,
+            ) else {
+                panic!("signed batch auction clear must succeed");
+            };
+            for r in ch.records {
+                state.apply_in_memory(r, true);
+            }
+            assert!(
+                !state.spent_nullifiers.contains(&victim_marker),
+                "CR-01: raw caller auction_id MUST NEVER enter spent_nullifiers and poison victim marker"
+            );
+            let expected_key =
+                DomainNullifier::batch_auction_clear(&chain, &asset, &victim_marker).as_hash();
+            assert!(state.spent_nullifiers.contains(&expected_key));
+
+            // Replaying the same auction_id is caught cleanly via DomainNullifier.
+            assert!(matches!(
+                execute_signed_batch_auction_clear(
+                    &chain,
+                    &asset,
+                    victim_marker,
+                    &signed_orders,
+                    &state,
+                    &ctx,
+                ),
+                Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                    accepted: true,
+                    ref message,
+                    ..
+                }) if message.contains("already cleared")
+            ));
+        }
+
+        // Legacy chainless `execute_batch_auction_clear` also domain-separates and never writes raw id!
+        let legacy_bid = BatchAuctionOrder {
+            order_id: Hash32([0x61; 32]),
+            owner: buyer.address(),
+            is_bid: true,
+            limit_price_bits: 1_000,
+            units: 5,
+            fee_bits: ctx.min_fee.bits(),
+        };
+        let legacy_ask = BatchAuctionOrder {
+            order_id: Hash32([0x62; 32]),
+            owner: seller.address(),
+            is_bid: false,
+            limit_price_bits: 1_000,
+            units: 5,
+            fee_bits: ctx.min_fee.bits(),
+        };
+        let Outcome::Write(ch_legacy) = execute_batch_auction_clear(
+            &asset,
+            victim_escape_marker,
+            &[legacy_bid, legacy_ask],
+            &state,
+            &ctx,
+        ) else {
+            panic!("legacy execute_batch_auction_clear must succeed");
+        };
+        for r in ch_legacy.records {
+            state.apply_in_memory(r, true);
+        }
+        assert!(!state.spent_nullifiers.contains(&victim_escape_marker));
+        assert!(state.spent_nullifiers.contains(
+            &DomainNullifier::batch_auction_clear_unscoped(&asset, &victim_escape_marker).as_hash()
+        ));
+    }
+
+    #[test]
+    fn w1e_cr02_commit_reveal_charges_non_refundable_protocol_fee_and_rejects_underpaid_bond() {
+        let chain = NetworkProfile::Mainnet.chain_domain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let mut ctx = Ctx::new(schedule.rules_at(EpochId(10)), 1_900_000_000);
+        // Set `legacy_supply_floor_bps = 0` so `FeeSplit::compute` immediately burns a non-zero
+        // share AND emits non-zero worker fees on the commit!
+        ctx.legacy_supply_floor_bps = 0;
+        let asset = Hash32([0xC2; 32]);
+        let mut trader = account_keypair(&[0x88; 32]);
+        let initial_bal = Amount::from_credits(100).unwrap();
+        let mut state = LedgerState::new();
+        state.circulating_supply = initial_bal;
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: trader.address(),
+                public_key: trader.public_key(),
+                state: AccountState::new(initial_bal, initial_bal),
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::UpsertToken {
+                tx_id: Hash32([0xC3; 32]),
+                asset: Some(StoredToken {
+                    asset_id: asset,
+                    issuer: trader.address(),
+                    ticker: "FEE".into(),
+                    total_supply: 1_000,
+                    decimals: 0,
+                }),
+                balance_updates: vec![(trader.address(), asset, 1_000)],
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+
+        let ord = BatchAuctionOrder {
+            order_id: Hash32([0xC4; 32]),
+            owner: trader.address(),
+            is_bid: true,
+            limit_price_bits: 100,
+            units: 10,
+            fee_bits: ctx.min_fee.bits(),
+        };
+        let order_bytes = encode_batch_auction_order(&ord);
+        let salt = [0xC5; 32];
+        let ct_hash = compute_commit_ciphertext_hash(&salt, &order_bytes);
+
+        // High congestion where `protocol_fee > MIN_COMMIT_REVEAL_BOND_BITS`: bond_fee == protocol_fee
+        // MUST be rejected (leaves 0 refundable bond).
+        let mut congested_ctx = ctx;
+        congested_ctx.min_fee = Amount::from_bits(MIN_COMMIT_REVEAL_BOND_BITS);
+        let probe_id = batch_auction_commit_id(
+            &chain,
+            &trader.address(),
+            &asset,
+            10,
+            &ct_hash,
+            congested_ctx.min_fee,
+        );
+        let probe_sig = xcr_contracts::keys::sign_self_contained(&mut trader, probe_id.as_bytes());
+        let congested_proto_fee =
+            batch_auction_commit_protocol_fee(probe_sig.len(), &congested_ctx);
+        let exact_proto_id = batch_auction_commit_id(
+            &chain,
+            &trader.address(),
+            &asset,
+            10,
+            &ct_hash,
+            congested_proto_fee,
+        );
+        let exact_proto_sig =
+            xcr_contracts::keys::sign_self_contained(&mut trader, exact_proto_id.as_bytes());
+        assert!(matches!(
+            execute_batch_auction_commit(
+                &chain,
+                exact_proto_id,
+                &trader.address(),
+                &trader.public_key(),
+                &asset,
+                10,
+                EpochId(10),
+                ct_hash,
+                congested_proto_fee,
+                &exact_proto_sig,
+                &state,
+                &congested_ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ));
+
+        // Normal commit + reveal MUST burn real XCR and pay real worker fees (zero 0-XCR flood!).
+        let bond_fee = Amount::from_bits(MIN_COMMIT_REVEAL_BOND_BITS);
+        let commit_id =
+            batch_auction_commit_id(&chain, &trader.address(), &asset, 10, &ct_hash, bond_fee);
+        let sig = xcr_contracts::keys::sign_self_contained(&mut trader, commit_id.as_bytes());
+        let expected_proto_fee = batch_auction_commit_protocol_fee(sig.len(), &ctx);
+        assert!(expected_proto_fee.bits() > ctx.min_fee.bits());
+
+        let Outcome::Write(ch_c) = execute_batch_auction_commit(
+            &chain,
+            commit_id,
+            &trader.address(),
+            &trader.public_key(),
+            &asset,
+            10,
+            EpochId(10),
+            ct_hash,
+            bond_fee,
+            &sig,
+            &state,
+            &ctx,
+        ) else {
+            panic!("commit must succeed");
+        };
+        assert_eq!(ch_c.fees.len(), 1);
+        assert!(
+            !ch_c.fees[0].burned.is_zero(),
+            "CR-02: commit must burn real protocol fee"
+        );
+        assert!(
+            !ch_c.fees[0].worker_reward.is_zero(),
+            "CR-02: commit must pay real worker fee"
+        );
+        assert_eq!(ch_c.fees[0].total, expected_proto_fee);
+        for r in ch_c.records {
+            state.apply_in_memory(r, true);
+        }
+
+        let Outcome::Write(ch_r) = execute_reveal_batch_auction_order(
+            &chain,
+            commit_id,
+            &asset,
+            Hash32([0xC6; 32]),
+            11,
+            EpochId(11),
+            &order_bytes,
+            &salt,
+            &state,
+        ) else {
+            panic!("reveal must succeed");
+        };
+        for r in ch_r.records {
+            state.apply_in_memory(r, true);
+        }
+        let net_spent = initial_bal
+            .checked_sub(state.accounts[&trader.address()].state.balance)
+            .unwrap();
+        assert_eq!(
+            net_spent, expected_proto_fee,
+            "CR-02: commit + reveal net cost must equal non-refundable weight-scaled protocol fee"
+        );
+        assert!(state.total_burned.bits() > 0);
     }
 }

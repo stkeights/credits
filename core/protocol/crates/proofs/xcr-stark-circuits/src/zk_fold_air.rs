@@ -74,6 +74,10 @@ use xcr_stark::{
 /// AIR identifier for [`ZkFoldBatchAir`].
 pub const ZK_FOLD_BATCH_AIR_ID: &str = "xcr-stark-zk-fold-batch-v1";
 
+/// Domain tag binding a [`ZkFoldBatchAir`] STARK proof's Fiat-Shamir transcript to the proving
+/// worker's identity (`[u8; 32]`), preventing cross-worker proof replay.
+pub const ZK_FOLD_WORKER_DOMAIN: &str = xcr_crypto::ZKFOLD_WORKER_DOMAIN;
+
 /// Maximum transaction steps verified by a single [`ZkFoldBatchAir`] STARK proof.
 pub const MAX_ZK_FOLD_STARK_STEPS: u32 = 10_000;
 
@@ -285,12 +289,82 @@ impl ZkFoldBatchStatement {
 /// Dual-sponge lockstep RPO-256 AIR (`width = 32`, degree `8`) verifying every single transaction
 /// step `k = 0..verified_tx_count - 1` of a ZK-Fold batch with zero spot-checking and enforcing
 /// in-circuit that no step folds `[Fp::ZERO; 4]` or `rpo_digest_from_hash32(&Hash32::ZERO)`.
+///
+/// The proof transcript cryptographically absorbs `(worker, signal_bits, release_digest)` under
+/// [`ZK_FOLD_WORKER_DOMAIN`] so a proof generated for one worker/signal/release cannot be replayed
+/// or tampered with across different share metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ZkFoldBatchAir {
     pub statement: ZkFoldBatchStatement,
+    pub worker: [u8; 32],
+    pub signal_bits: u32,
+    pub release_digest: Option<Hash32>,
 }
 
 impl ZkFoldBatchAir {
+    /// Constructs a [`ZkFoldBatchAir`] with default zero worker/signal/release binding.
+    #[inline]
+    #[must_use]
+    pub const fn new(statement: ZkFoldBatchStatement) -> Self {
+        Self {
+            statement,
+            worker: [0u8; 32],
+            signal_bits: 0,
+            release_digest: None,
+        }
+    }
+
+    /// Constructs a worker-bound [`ZkFoldBatchAir`] absorbing `worker` (with `signal_bits = 0`,
+    /// `release_digest = None`) into the proof's Fiat-Shamir transcript under
+    /// [`ZK_FOLD_WORKER_DOMAIN`].
+    #[inline]
+    #[must_use]
+    pub const fn for_worker(statement: ZkFoldBatchStatement, worker: [u8; 32]) -> Self {
+        Self {
+            statement,
+            worker,
+            signal_bits: 0,
+            release_digest: None,
+        }
+    }
+
+    /// Constructs a fully share-bound [`ZkFoldBatchAir`] absorbing `(worker, signal_bits,
+    /// release_digest)` into the proof's Fiat-Shamir transcript under [`ZK_FOLD_WORKER_DOMAIN`].
+    #[inline]
+    #[must_use]
+    pub const fn bound(
+        statement: ZkFoldBatchStatement,
+        worker: [u8; 32],
+        signal_bits: u32,
+        release_digest: Option<Hash32>,
+    ) -> Self {
+        Self {
+            statement,
+            worker,
+            signal_bits,
+            release_digest,
+        }
+    }
+
+    /// Computes the injective domain-separated binding digest over `(statement, worker,
+    /// signal_bits, release_digest)` under [`ZK_FOLD_WORKER_DOMAIN`].
+    #[must_use]
+    pub fn binding_hash(&self) -> Hash32 {
+        let stmt_bytes = self.statement.to_bytes();
+        let signal_bytes = self.signal_bits.to_le_bytes();
+        let release_tag = [u8::from(self.release_digest.is_some())];
+        let release_bytes = self.release_digest.map_or([0u8; 32], |d| d.0);
+        xcr_crypto::domain_hash(
+            ZK_FOLD_WORKER_DOMAIN,
+            &[
+                &stmt_bytes,
+                &self.worker,
+                &signal_bytes,
+                &release_tag,
+                &release_bytes,
+            ],
+        )
+    }
     /// Builds the exact 32-column execution trace and matching [`ZkFoldBatchStatement`] for
     /// non-zero `tx_digests` (`1 <= tx_digests.len() <= MAX_ZK_FOLD_STARK_STEPS`).
     #[must_use]
@@ -552,7 +626,12 @@ impl Air for ZkFoldBatchAir {
         b
     }
     fn public_inputs(&self) -> Vec<u8> {
-        self.statement.to_bytes().to_vec()
+        let stmt_bytes = self.statement.to_bytes();
+        let worker_bind = self.binding_hash();
+        let mut out = Vec::with_capacity(ZK_FOLD_BATCH_STATEMENT_BYTES + 32);
+        out.extend_from_slice(&stmt_bytes);
+        out.extend_from_slice(worker_bind.as_bytes());
+        out
     }
 }
 
@@ -560,31 +639,39 @@ impl Air for ZkFoldBatchAir {
 // 3. Public Prover & Verifier Entrypoints                                                        //
 // ============================================================================================== //
 
-/// Proves a full-trace dual-sponge lockstep ZK-Fold batch STARK over ALL `tx_digests` using
-/// Suite `0x02` ([`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`]) and [`StarkParams::DEFAULT`].
+/// Fully share-bound full-trace dual-sponge lockstep ZK-Fold batch STARK prover using Suite `0x02`
+/// ([`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`]) and [`StarkParams::DEFAULT`].
 ///
-/// Returns `(statement, encoded_envelope_bytes)`, or `None` if inputs violate invariants or proof
-/// generation fails.
+/// Cryptographically binds the proof's Fiat-Shamir transcript and blinding seed to
+/// `(worker, signal_bits, release_digest)` under [`ZK_FOLD_WORKER_DOMAIN`], so mutating the
+/// worker, signaling bits, or release digest invalidates the proof.
 #[must_use]
-pub fn prove_zk_fold_batch_stark(
+pub fn prove_zk_fold_batch_bound(
     epoch: u64,
     epoch_seed: &Hash32,
     prev_state_root: &Hash32,
     tx_digests: &[Hash32],
+    worker: &[u8; 32],
+    signal_bits: u32,
+    release_digest: Option<&Hash32>,
 ) -> Option<(ZkFoldBatchStatement, Vec<u8>)> {
     if tx_digests.contains(&Hash32::ZERO) {
         return None;
     }
     let (statement, trace) =
         ZkFoldBatchAir::build_trace(epoch, epoch_seed, prev_state_root, tx_digests)?;
-    let air = ZkFoldBatchAir { statement };
-    // `tx_digests` and `statement` are public batch data; derive a deterministic blinding seed
-    // purely via RPO-256 so proving remains 100% deterministic and `no_std`/firewall pure.
-    let seed_digest = rpo::merge_in_domain(
+    let air = ZkFoldBatchAir::bound(statement, *worker, signal_bits, release_digest.copied());
+    // `tx_digests`, `statement`, `worker`, `signal_bits`, and `release_digest` are public share
+    // data; derive a deterministic blinding seed purely via RPO-256 over the full binding digest
+    // so proving remains 100% deterministic and `no_std` pure.
+    let base_seed = rpo::merge_in_domain(
         &statement.tx_batch_root,
         &statement.new_state,
         Fp::new(DOMAIN_ZK_FOLD_PROVER_SEED),
     );
+    let bind_rpo = rpo_digest_from_hash32(&air.binding_hash());
+    let seed_digest =
+        rpo::merge_in_domain(&base_seed, &bind_rpo, Fp::new(DOMAIN_ZK_FOLD_PROVER_SEED));
     let seed = digest_to_bytes(&seed_digest);
     let envelope = prove_envelope(
         &air,
@@ -601,11 +688,18 @@ pub fn prove_zk_fold_batch_stark(
     Some((statement, encoded))
 }
 
-/// Verifies a full-trace dual-sponge lockstep ZK-Fold batch STARK proof against `statement`,
-/// enforcing non-zero inputs, `1 <= verified_tx_count <= MAX_ZK_FOLD_STARK_STEPS`, proof byte cap,
+/// Fully share-bound verifier companion to [`prove_zk_fold_batch_bound`], enforcing exact
+/// `(worker, signal_bits, release_digest)` transcript binding under [`ZK_FOLD_WORKER_DOMAIN`],
+/// non-zero inputs, `1 <= verified_tx_count <= MAX_ZK_FOLD_STARK_STEPS`, proof byte cap,
 /// Suite `0x02` ([`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`]), and [`StarkParams::DEFAULT`].
 #[must_use]
-pub fn verify_zk_fold_batch_stark(statement: &ZkFoldBatchStatement, envelope_bytes: &[u8]) -> bool {
+pub fn verify_zk_fold_batch_bound(
+    statement: &ZkFoldBatchStatement,
+    envelope_bytes: &[u8],
+    worker: &[u8; 32],
+    signal_bits: u32,
+    release_digest: Option<&Hash32>,
+) -> bool {
     if !statement.check_invariants() {
         return false;
     }
@@ -615,9 +709,7 @@ pub fn verify_zk_fold_batch_stark(statement: &ZkFoldBatchStatement, envelope_byt
     let Some(envelope) = ProofEnvelope::decode(envelope_bytes) else {
         return false;
     };
-    let air = ZkFoldBatchAir {
-        statement: *statement,
-    };
+    let air = ZkFoldBatchAir::bound(*statement, *worker, signal_bits, release_digest.copied());
     verify_envelope_with_expected_suite(
         &air,
         &envelope,
@@ -625,6 +717,65 @@ pub fn verify_zk_fold_batch_stark(statement: &ZkFoldBatchStatement, envelope_byt
         PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
     )
     .is_ok()
+}
+
+/// Worker-bound full-trace dual-sponge lockstep ZK-Fold batch STARK prover forwarding
+/// `signal_bits = 0` and `release_digest = None` to [`prove_zk_fold_batch_bound`].
+///
+/// Prefer [`prove_zk_fold_batch_bound`] whenever share signaling bits or release digests are
+/// present.
+#[must_use]
+pub fn prove_zk_fold_batch_for_worker(
+    epoch: u64,
+    epoch_seed: &Hash32,
+    prev_state_root: &Hash32,
+    tx_digests: &[Hash32],
+    worker: &[u8; 32],
+) -> Option<(ZkFoldBatchStatement, Vec<u8>)> {
+    prove_zk_fold_batch_bound(
+        epoch,
+        epoch_seed,
+        prev_state_root,
+        tx_digests,
+        worker,
+        0,
+        None,
+    )
+}
+
+/// Worker-bound verifier companion to [`prove_zk_fold_batch_for_worker`], forwarding
+/// `signal_bits = 0` and `release_digest = None` to [`verify_zk_fold_batch_bound`].
+#[must_use]
+pub fn verify_zk_fold_batch_for_worker(
+    statement: &ZkFoldBatchStatement,
+    envelope_bytes: &[u8],
+    worker: &[u8; 32],
+) -> bool {
+    verify_zk_fold_batch_bound(statement, envelope_bytes, worker, 0, None)
+}
+
+/// Proves a full-trace dual-sponge lockstep ZK-Fold batch STARK over ALL `tx_digests` using
+/// Suite `0x02` ([`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`]) and [`StarkParams::DEFAULT`],
+/// delegating to [`prove_zk_fold_batch_for_worker`] with `worker = &[0u8; 32]`.
+///
+/// Prefer [`prove_zk_fold_batch_for_worker`] whenever binding proofs to a specific worker/author.
+#[must_use]
+pub fn prove_zk_fold_batch_stark(
+    epoch: u64,
+    epoch_seed: &Hash32,
+    prev_state_root: &Hash32,
+    tx_digests: &[Hash32],
+) -> Option<(ZkFoldBatchStatement, Vec<u8>)> {
+    prove_zk_fold_batch_for_worker(epoch, epoch_seed, prev_state_root, tx_digests, &[0u8; 32])
+}
+
+/// Verifies a full-trace dual-sponge lockstep ZK-Fold batch STARK proof against `statement`,
+/// delegating to [`verify_zk_fold_batch_for_worker`] with `worker = &[0u8; 32]`.
+///
+/// Prefer [`verify_zk_fold_batch_for_worker`] whenever enforcing worker/author proof binding.
+#[must_use]
+pub fn verify_zk_fold_batch_stark(statement: &ZkFoldBatchStatement, envelope_bytes: &[u8]) -> bool {
+    verify_zk_fold_batch_for_worker(statement, envelope_bytes, &[0u8; 32])
 }
 
 #[cfg(test)]
@@ -709,7 +860,7 @@ mod tests {
                 ZkFoldBatchStatement::from_bytes(&stmt.to_bytes()),
                 Some(stmt)
             );
-            assert_air_satisfied(&ZkFoldBatchAir { statement: stmt }, &trace);
+            assert_air_satisfied(&ZkFoldBatchAir::new(stmt), &trace);
 
             let (proved_stmt, envelope_bytes) =
                 prove_zk_fold_batch_stark(epoch, &epoch_seed, &prev_state_root, &txs).unwrap();
@@ -731,16 +882,14 @@ mod tests {
         let epoch_seed = Hash32([0x11; 32]);
         let prev_state_root = Hash32([0x22; 32]);
         for count in [1u32, 17, 64, MAX_ZK_FOLD_STARK_STEPS] {
-            let air = ZkFoldBatchAir {
-                statement: ZkFoldBatchStatement {
-                    epoch: 1,
-                    epoch_seed,
-                    prev_state_root,
-                    tx_batch_root: [Fp::new(1); 4],
-                    new_state: [Fp::new(2); 4],
-                    verified_tx_count: count,
-                },
-            };
+            let air = ZkFoldBatchAir::new(ZkFoldBatchStatement {
+                epoch: 1,
+                epoch_seed,
+                prev_state_root,
+                tx_batch_root: [Fp::new(1); 4],
+                new_state: [Fp::new(2); 4],
+                verified_tx_count: count,
+            });
             let report = StarkParams::DEFAULT
                 .proven_security_with_mode(&air, DigestMode::Sha3_384)
                 .unwrap();
@@ -869,7 +1018,7 @@ mod tests {
         let (_, trace) =
             ZkFoldBatchAir::build_trace(epoch, &epoch_seed, &prev_state_root, &txs).unwrap();
         let sha256_env = prove_envelope(
-            &ZkFoldBatchAir { statement: stmt },
+            &ZkFoldBatchAir::new(stmt),
             &trace,
             &StarkParams::DEFAULT,
             [0x19; 32],
@@ -904,9 +1053,7 @@ mod tests {
                 new_state: forged_state,
                 ..stmt
             };
-            let forged_air = ZkFoldBatchAir {
-                statement: forged_stmt,
-            };
+            let forged_air = ZkFoldBatchAir::new(forged_stmt);
             assert_eq!(
                 prove_envelope(
                     &forged_air,
@@ -1060,9 +1207,7 @@ mod tests {
                     new_state: rpo::digest_of(&state_sponge),
                     verified_tx_count: count,
                 };
-                let forged_air = ZkFoldBatchAir {
-                    statement: forged_stmt,
-                };
+                let forged_air = ZkFoldBatchAir::new(forged_stmt);
 
                 // Direct AIR constraint evaluation at row `bad_step * CYCLE` MUST fail on the exact
                 // non-zero enforcement constraint (evaluates to `-1 = P - 1 != 0`)!
@@ -1096,5 +1241,159 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hi05_worker_bound_zk_fold_batch_proof_rejects_cross_worker_replay() {
+        let epoch = 108u64;
+        let epoch_seed = Hash32([0x71; 32]);
+        let prev_state_root = Hash32([0x82; 32]);
+        let txs = sample_txs(5, 0x39);
+        let worker_a = [0xAAu8; 32];
+        let worker_b = [0xBBu8; 32];
+        let mut worker_a_flipped = worker_a;
+        worker_a_flipped[31] ^= 0x01;
+
+        let (stmt_a, proof_a) =
+            prove_zk_fold_batch_for_worker(epoch, &epoch_seed, &prev_state_root, &txs, &worker_a)
+                .expect("worker_a proof succeeds");
+        assert!(verify_zk_fold_batch_for_worker(
+            &stmt_a, &proof_a, &worker_a
+        ));
+
+        // Cross-worker replay (different worker, 1-bit flip, or zero worker) MUST fail!
+        assert!(!verify_zk_fold_batch_for_worker(
+            &stmt_a, &proof_a, &worker_b
+        ));
+        assert!(!verify_zk_fold_batch_for_worker(
+            &stmt_a,
+            &proof_a,
+            &worker_a_flipped
+        ));
+        assert!(!verify_zk_fold_batch_for_worker(
+            &stmt_a, &proof_a, &[0u8; 32]
+        ));
+        assert!(!verify_zk_fold_batch_stark(&stmt_a, &proof_a));
+
+        // Unbound (`[0u8; 32]`) proof MUST NOT verify for any non-zero worker!
+        let (stmt_zero, proof_zero) =
+            prove_zk_fold_batch_stark(epoch, &epoch_seed, &prev_state_root, &txs)
+                .expect("zero-worker compatibility proof succeeds");
+        assert_eq!(stmt_zero, stmt_a);
+        assert!(verify_zk_fold_batch_stark(&stmt_zero, &proof_zero));
+        assert!(!verify_zk_fold_batch_for_worker(
+            &stmt_zero,
+            &proof_zero,
+            &worker_a
+        ));
+    }
+
+    #[test]
+    fn ra2_high_02_zk_fold_batch_bound_rejects_signal_bits_or_release_digest_mutation() {
+        let epoch = 204u64;
+        let epoch_seed = Hash32([0x91; 32]);
+        let prev_state_root = Hash32([0xa2; 32]);
+        let txs = sample_txs(4, 0x6b);
+        let worker = [0xCCu8; 32];
+        let signal_bits = 0x0005_A501u32;
+        let release = Hash32([0x4du8; 32]);
+
+        let (stmt, proof) = prove_zk_fold_batch_bound(
+            epoch,
+            &epoch_seed,
+            &prev_state_root,
+            &txs,
+            &worker,
+            signal_bits,
+            Some(&release),
+        )
+        .expect("bound proof succeeds");
+        assert!(verify_zk_fold_batch_bound(
+            &stmt,
+            &proof,
+            &worker,
+            signal_bits,
+            Some(&release),
+        ));
+
+        // Mutating `signal_bits` by 1 bit or clearing to 0 MUST fail verification!
+        assert!(!verify_zk_fold_batch_bound(
+            &stmt,
+            &proof,
+            &worker,
+            signal_bits ^ 1,
+            Some(&release),
+        ));
+        assert!(!verify_zk_fold_batch_bound(
+            &stmt,
+            &proof,
+            &worker,
+            0,
+            Some(&release),
+        ));
+
+        // Mutating `release_digest` (1-bit flip, zero hash, or stripping to None) MUST fail!
+        let mut flipped_release = release;
+        flipped_release.0[15] ^= 0x80;
+        assert!(!verify_zk_fold_batch_bound(
+            &stmt,
+            &proof,
+            &worker,
+            signal_bits,
+            Some(&flipped_release),
+        ));
+        assert!(!verify_zk_fold_batch_bound(
+            &stmt,
+            &proof,
+            &worker,
+            signal_bits,
+            Some(&Hash32::ZERO),
+        ));
+        assert!(!verify_zk_fold_batch_bound(
+            &stmt,
+            &proof,
+            &worker,
+            signal_bits,
+            None,
+        ));
+
+        // Mutating `worker` or verifying via unbound helper MUST fail!
+        let mut flipped_worker = worker;
+        flipped_worker[0] ^= 1;
+        assert!(!verify_zk_fold_batch_bound(
+            &stmt,
+            &proof,
+            &flipped_worker,
+            signal_bits,
+            Some(&release),
+        ));
+        assert!(!verify_zk_fold_batch_for_worker(&stmt, &proof, &worker));
+
+        // `None` release_digest MUST remain strictly domain-separated from `Some(Hash32::ZERO)`!
+        let (stmt_none, proof_none) = prove_zk_fold_batch_bound(
+            epoch,
+            &epoch_seed,
+            &prev_state_root,
+            &txs,
+            &worker,
+            signal_bits,
+            None,
+        )
+        .expect("none-release bound proof succeeds");
+        assert_eq!(stmt_none, stmt);
+        assert!(verify_zk_fold_batch_bound(
+            &stmt_none,
+            &proof_none,
+            &worker,
+            signal_bits,
+            None,
+        ));
+        assert!(!verify_zk_fold_batch_bound(
+            &stmt_none,
+            &proof_none,
+            &worker,
+            signal_bits,
+            Some(&Hash32::ZERO),
+        ));
     }
 }

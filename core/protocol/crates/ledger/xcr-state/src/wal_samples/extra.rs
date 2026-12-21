@@ -91,7 +91,7 @@ pub fn edge_cases() -> Vec<Sample> {
             WalRecord::UpsertLiquidityPool {
                 tx_id: m.hash(),
                 pool: None,
-                lp_updates: m.assets(n),
+                lp_updates: m.lp_shares(n),
                 order_updates: vec![],
                 asset_updates: vec![],
                 account_updates: vec![],

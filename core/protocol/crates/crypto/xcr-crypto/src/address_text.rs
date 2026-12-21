@@ -45,7 +45,7 @@
 //! - node identity: `node:` + 64 hex + checksum
 //!
 //! Handles stay `@maya`. The checksum is the first four bytes of
-//! [`domain_hash`](crate::domain_hash) over `XCR.ADDRESS.TEXT.V1` with parts
+//! [`domain_hash()`] over `XCR.ADDRESS.TEXT.V1` with parts
 //! `[word_ascii, value_bytes]`, shown as eight lowercase hex characters. Changing the word
 //! (for example `node` → `address`) fails the check. Protocol messages still carry only the
 //! raw value bytes.

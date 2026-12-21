@@ -58,9 +58,12 @@ mod paychan;
 mod polls;
 mod pq_pool;
 pub use pq_pool::{
-    MAX_HOT_POOL_NOTE_CIPHERTEXTS, MAX_PQ_POOL_ERA, MAX_RECENT_PQ_POOL_ROOTS, PQ_POOL_ERA_CAPACITY,
-    PQ_POOL_FRONTIER_ENCODED_LEN, REVIVAL_GAP_LEAF_DOMAIN, REVIVAL_GAP_TREE_DEPTH,
-    compute_retired_era_nullifier_gap_root, pq_pool_era_anchor_key, pq_pool_frontier_len,
+    CLEAN_LEAF_DOMAIN, HOLDER_SIGNAL_GAP_LEAF_DOMAIN, HOLDER_SIGNAL_GAP_SENTINEL_STEP,
+    HOLDER_SIGNAL_GAP_TREE_DEPTH, MAX_HOT_POOL_NOTE_CIPHERTEXTS, MAX_PQ_POOL_ERA,
+    MAX_RECENT_PQ_POOL_ROOTS, PQ_POOL_ERA_CAPACITY, PQ_POOL_FRONTIER_ENCODED_LEN,
+    REVIVAL_GAP_LEAF_DOMAIN, REVIVAL_GAP_TREE_DEPTH, compute_clean_frontier_root,
+    compute_holder_signal_unspent_gap_root, compute_retired_era_nullifier_gap_root,
+    pq_pool_era_anchor_key, pq_pool_frontier_len, try_clean_leaf_in_era_bytes,
 };
 mod prices;
 use alloc::vec;
@@ -113,7 +116,6 @@ impl LedgerState {
     }
 
     pub fn apply_in_memory(&mut self, record: WalRecord, update_acc: bool) {
-        self.mark_state_dirty();
         let debits = crate::account_spending::contract_debits(&self.accounts, &record);
         let applied = self.apply_record_in_memory(record, update_acc, None);
         if applied && !debits.is_empty() {
@@ -134,7 +136,6 @@ impl LedgerState {
         update_acc: bool,
         newly_mutated: &mut Vec<Hash32>,
     ) {
-        self.mark_state_dirty();
         let debits = crate::account_spending::contract_debits(&self.accounts, &record);
         let applied = self.apply_record_in_memory(record, update_acc, Some(newly_mutated));
         if applied && !debits.is_empty() {
@@ -150,7 +151,6 @@ impl LedgerState {
     /// Applies a snapshot record during explicit snapshot restoration. Unlike
     /// [`Self::apply_in_memory`], this accepts [`WalRecord::SnapshotPqPool`].
     pub fn apply_snapshot_record(&mut self, record: WalRecord, update_acc: bool) -> bool {
-        self.mark_state_dirty();
         match record {
             WalRecord::SnapshotPqPool {
                 nullifiers,
@@ -189,7 +189,6 @@ impl LedgerState {
         update_acc: bool,
         newly_mutated: &mut Vec<Hash32>,
     ) -> bool {
-        self.mark_state_dirty();
         match record {
             WalRecord::SnapshotPqPool {
                 nullifiers,
@@ -880,6 +879,39 @@ impl LedgerState {
                 self.apply_set_holder_tally(rows, nullifiers, update_acc);
                 true
             }
+            WalRecord::RecordHolderSignal {
+                version,
+                choice_yes,
+                weight_bits,
+                nullifier,
+                snapshot_pool_bits,
+            } => self.apply_record_holder_signal(
+                version,
+                choice_yes,
+                weight_bits,
+                nullifier,
+                snapshot_pool_bits,
+                update_acc,
+            ),
+            WalRecord::SetPqPoolLiveRoot { root } => {
+                self.apply_set_pq_pool_live_root(root, update_acc);
+                true
+            }
+            WalRecord::CompactSettledLegacy {
+                owners,
+                pruned_cascaded_escrows,
+            } => {
+                self.apply_compact_settled_legacy(owners, pruned_cascaded_escrows, update_acc);
+                true
+            }
+            WalRecord::PruneFreeTransfersBeforeDay { min_keep_day } => {
+                let _ = self.apply_prune_free_transfers_before_day(min_keep_day, update_acc);
+                true
+            }
+            WalRecord::CompactRetiredEra { era } => self.apply_compact_retired_era(era, update_acc),
+            WalRecord::SetPqPoolCleanFrontier { frontier } => {
+                self.apply_set_pq_pool_clean_frontier(frontier, update_acc)
+            }
             WalRecord::RecordSpentNullifiers { nullifiers } => {
                 self.apply_record_spent_nullifiers(nullifiers, update_acc);
                 true
@@ -1066,6 +1098,10 @@ impl LedgerState {
                 // separately and closed orders do not enter `state_tree`.
                 self.book_orders.remove(&oid)
             };
+            let new_stored = new_active
+                .then(|| self.book_orders.get(&oid).cloned())
+                .flatten();
+            self.adjust_book_order_indices(old.as_ref(), new_stored.as_ref());
             if let Some(prev) = old.as_ref().filter(|o| !o.closed && o.remaining_units > 0) {
                 self.open_order_index.remove(&Self::order_index_key(prev));
             }
@@ -1098,11 +1134,13 @@ impl LedgerState {
             self.state_tree.replace(old_seq_h.as_ref(), new_seq_h);
         }
         for (owner, aid, new_units) in asset_updates {
+            let new_entry = (new_units > 0).then_some(new_units);
             let old_units = if new_units == 0 {
                 self.asset_balances.remove(&(owner, aid))
             } else {
                 self.asset_balances.insert((owner, aid), new_units)
             };
+            self.adjust_asset_balance_protection(owner, old_units, new_entry);
             if update_acc {
                 let old_h = old_units
                     .filter(|&u| u > 0)
@@ -1200,25 +1238,6 @@ impl LedgerState {
         true
     }
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-impl LedgerState {
-    #[deprecated(
-        since = "0.5.8",
-        note = "renamed to `apply_account_and_burn_updates` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub fn apply_pocket_and_burn_updates(
-        &mut self,
-        account_updates: Vec<(Address, Amount)>,
-        fee_burned: Amount,
-        update_acc: bool,
-    ) {
-        Self::apply_account_and_burn_updates(self, account_updates, fee_burned, update_acc)
-    }
-}
-// xcr-rename: keep-end
 
 #[cfg(test)]
 mod ram_bounding_tests {

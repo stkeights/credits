@@ -387,33 +387,6 @@ pub fn cheque_status(is_spent: impl Fn(&Hash32) -> bool, check_id: &Hash32) -> u
     }
 }
 
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.7",
-    note = "renamed to `DigitalCheque` (docs/NAMING_MIGRATION.md)"
-)]
-pub type DigitalCheck = DigitalCheque;
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.7",
-    note = "renamed to `cheque_cancelled_marker` (docs/NAMING_MIGRATION.md)"
-)]
-#[inline]
-pub fn check_cancelled_marker(check_id: &Hash32) -> Hash32 {
-    cheque_cancelled_marker(check_id)
-}
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.7",
-    note = "renamed to `cheque_status` (docs/NAMING_MIGRATION.md)"
-)]
-#[inline]
-pub fn check_status(is_spent: impl Fn(&Hash32) -> bool, check_id: &Hash32) -> u8 {
-    cheque_status(is_spent, check_id)
-}
-// xcr-rename: keep-end
-
 /// Delay-Tolerant Offline Store-and-Forward Voucher (`Stage-2 #16b`, hardened for `[H-06]`) for
 /// interplanetary, satellite-relay, and disaster-recovery settlement across partitioned networks.
 ///

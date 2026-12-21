@@ -695,6 +695,8 @@ mod tests {
             reward: None,
             vrf_anchor: [0u8; 32],
             shard_id: 0,
+            extra_nonce: 0,
+            release_digest: None,
         }
     }
 
@@ -859,6 +861,8 @@ mod tests {
                 reward: None,
                 vrf_anchor: [0u8; 32],
                 shard_id: 0,
+                extra_nonce: 0,
+                release_digest: None,
             };
             all.push((sh, pk(1), pk(1)));
             per_author.insert(
@@ -900,6 +904,8 @@ mod tests {
                 reward: None,
                 vrf_anchor: [0x11; 32],
                 shard_id: 0,
+                extra_nonce: 0,
+                release_digest: None,
             };
             all.push((sh, pk(2), pk(2)));
             per_author.insert(
@@ -928,6 +934,8 @@ mod tests {
                 reward: None,
                 vrf_anchor: [0u8; 32],
                 shard_id: 0,
+                extra_nonce: 0,
+                release_digest: None,
             },
             pk(2),
             pk(2),
@@ -1049,6 +1057,8 @@ mod tests {
                 reward: None,
                 vrf_anchor: [0u8; 32],
                 shard_id: 0,
+                extra_nonce: 0,
+                release_digest: None,
             };
             let entry = (sh, pk(2), pk(2));
             let bytes = seal_shares_wire_bytes(core::slice::from_ref(&entry));

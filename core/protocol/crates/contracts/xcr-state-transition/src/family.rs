@@ -202,15 +202,3 @@ pub fn family_account_record(state: &LedgerState, session_id: &Hash32) -> NodeRp
         recent,
     })
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `family_account_record` (docs/NAMING_MIGRATION.md)"
-)]
-#[inline]
-pub fn family_pocket_record(state: &LedgerState, session_id: &Hash32) -> NodeRpcResponse {
-    family_account_record(state, session_id)
-}
-// xcr-rename: keep-end

@@ -103,8 +103,13 @@ pub const MIN_DAILY_ARCHIVAL_SWEEP: usize = 512;
 /// Proportional daily archival sweep rate in basis points (`500 bps = 5%` of current dormant
 /// backlog per day, draining 1B dormant accounts in days rather than 5,351 years, `[S2-CRIT-1]`).
 pub const PROPORTIONAL_ARCHIVAL_SWEEP_BPS: u64 = 500;
-/// Safe upper ceiling on accounts evicted in a single daily archival sweep cycle (`[S2-CRIT-1]`).
-pub const MAX_DAILY_ARCHIVAL_SWEEP: usize = 50_000_000;
+/// Safe upper ceiling on accounts evicted in a single epoch archival sweep cycle (`S2-3.4`):
+/// `16,384` = `8` batches of `2,048` accounts = `23.6M`/day = `8.6B`/year in `< 300 ms/seal`,
+/// preventing a single-seal `50,000,000`-account stall.
+pub const MAX_EPOCH_ARCHIVAL_SWEEP: usize = 16_384;
+/// Safe upper ceiling on accounts evicted in a single archival sweep cycle (`S2-3.4`, bounded to
+/// [`MAX_EPOCH_ARCHIVAL_SWEEP`] = `16,384`).
+pub const MAX_DAILY_ARCHIVAL_SWEEP: usize = MAX_EPOCH_ARCHIVAL_SWEEP;
 /// Suite-agile signature byte ceiling for archival revival authorizations (`36,864 B`, admitting
 /// `SLH-DSA-256s` `0x07` at `29,857 B`, `[E-04]`).
 pub const MAX_ARCHIVAL_REVIVAL_SIG_BYTES: usize = MAX_AGILE_SIG_BYTES;
@@ -225,7 +230,7 @@ impl ArchivedBatchRoot {
 }
 
 /// Compact permanent state commitment replacing all hot spent nullifiers of a retired
-/// shielded-pool era once its post-retirement grace period has elapsed (`Upgrade #15b`).
+/// shielded-pool era once its post-retirement grace period has elapsed (`Upgrade #15b`, `S3-04`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetiredEraRecord {
     pub era: u32,
@@ -233,6 +238,8 @@ pub struct RetiredEraRecord {
     pub retired_at_epoch: u64,
     pub unspent_archive_root: Hash32,
     pub evicted_nullifier_count: u64,
+    /// Frozen depth-32 `SHAKE256-384` emergency backup note root for this retired era (`S3-04`).
+    pub retired_backup_root_384: [u8; 48],
 }
 
 impl RetiredEraRecord {
@@ -247,6 +254,7 @@ impl RetiredEraRecord {
                 &self.retired_at_epoch.to_le_bytes(),
                 self.unspent_archive_root.as_bytes(),
                 &self.evicted_nullifier_count.to_le_bytes(),
+                &self.retired_backup_root_384,
             ],
         )
     }
@@ -505,10 +513,11 @@ pub enum ArchiveRecord {
         roots: Vec<(Hash32, u32)>,
         stubs: Vec<(Address, ArchivedAccountStub)>,
     },
-    /// Extended archival and shielded-pool era snapshot metadata (`WAL Audit C-4`):
+    /// Extended archival and shielded-pool era snapshot metadata (`WAL Audit C-4`, `S3-04`):
     /// preserves root-only archival waterlines, cumulative swept dust, monotonic archive
     /// sequence counter, compacted retired shielded-pool eras, permanent frozen era spend roots,
-    /// and pending era retirement epochs across compaction and catch-up sync.
+    /// pending era retirement epochs, and per-era frozen 384-bit backup roots across compaction
+    /// and catch-up sync.
     StateSnapshot {
         root_only_min_post_archive_nonce: u64,
         root_only_archive_epoch_waterline: EpochId,
@@ -517,6 +526,7 @@ pub enum ArchiveRecord {
         retired_era_archives: Vec<RetiredEraRecord>,
         pq_pool_frozen_era_roots: Vec<Hash32>,
         pq_pool_era_retired_at: Vec<(u32, u64)>,
+        retired_era_backup_roots_384: Vec<(u32, [u8; 48])>,
     },
 }
 
@@ -609,13 +619,6 @@ impl LedgerState {
     #[inline]
     pub fn revived_account_nonce_floor(&self, address: &Address) -> Option<(EpochId, u64)> {
         self.revived_account_nonces.get(address).copied()
-    }
-
-    /// Deprecated legacy global waterline accessor (`[C-02]`, always `0` on new `RootOnly`
-    /// archival batches and never enforced during account creation or revival).
-    #[inline]
-    pub const fn min_post_archive_nonce(&self) -> u64 {
-        self.root_only_min_post_archive_nonce
     }
 
     /// Highest epoch recorded by `RootOnly` cold-archival batches.
@@ -1633,6 +1636,7 @@ impl LedgerState {
                 retired_era_archives,
                 pq_pool_frozen_era_roots,
                 pq_pool_era_retired_at,
+                retired_era_backup_roots_384,
             } => {
                 let next_nonce = self
                     .root_only_min_post_archive_nonce
@@ -1699,6 +1703,13 @@ impl LedgerState {
                         self.state_tree
                             .replace(old_nf_leaf.as_ref(), Some(new_nf_leaf));
                     }
+                    if rec.retired_backup_root_384 != [0u8; 48] {
+                        self.record_retired_era_backup_root_384_mem(
+                            rec.era,
+                            rec.retired_backup_root_384,
+                            update_tree,
+                        );
+                    }
                     if let Some(prev_retired_at) = self.pq_pool_era_retired_at.remove(&rec.era)
                         && update_tree
                     {
@@ -1709,6 +1720,10 @@ impl LedgerState {
                             ),
                         );
                     }
+                }
+
+                for (era, backup_root_384) in retired_era_backup_roots_384 {
+                    self.record_retired_era_backup_root_384_mem(era, backup_root_384, update_tree);
                 }
 
                 for root in pq_pool_frozen_era_roots {
@@ -1785,13 +1800,23 @@ impl LedgerState {
         for rec in self.retired_era_archives.values() {
             tree.insert(rec.leaf_hash());
         }
+        for (&era, backup_root) in &self.retired_era_backup_roots_384 {
+            if *backup_root != [0u8; 48] {
+                tree.insert(crate::state_leaves::retired_era_backup_root_384_leaf_hash(
+                    era,
+                    backup_root,
+                ));
+            }
+        }
         bits
     }
 
     /// Counts candidate dormant accounts across all three activity buckets (`empty`, `dust`,
-    /// `funded`) in `O(k)` time using [`Self::dormancy_index`] without scanning active accounts
-    /// (`[S2-CRIT-1]`), accurately handling custom `dust_threshold_bits` values above or below
-    /// [`DUST_ACCOUNT_THRESHOLD_BITS`].
+    /// `funded`) in bounded `O(cap)` time using [`Self::dormancy_index`] — NEVER executing an
+    /// unbounded `O(1B)` `.count()` traversal (`S2-3.4`).
+    ///
+    /// Caps traversal at `MAX_EPOCH_ARCHIVAL_SWEEP * 20` (`327,680`), which is exact for every
+    /// backlog below the 5% proportional saturation threshold (`MAX_EPOCH_ARCHIVAL_SWEEP`).
     pub fn dormant_archivable_count(
         &self,
         epoch: u64,
@@ -1800,7 +1825,29 @@ impl LedgerState {
         dust_threshold_bits: u128,
         dust_archival_epochs: u64,
     ) -> usize {
-        if self.dormancy_index.is_empty() {
+        self.dormant_archivable_count_capped(
+            epoch,
+            dormancy_epochs,
+            empty_account_epochs,
+            dust_threshold_bits,
+            dust_archival_epochs,
+            MAX_EPOCH_ARCHIVAL_SWEEP.saturating_mul(20),
+        )
+    }
+
+    /// Bounded `O(cap)` counter of candidate dormant accounts across all three activity buckets
+    /// (`empty`, `dust`, `funded`) in [`Self::dormancy_index`] (`S2-3.4`). Stops as soon as `cap`
+    /// candidates have been counted so 1B-account backlogs never stall a 60s seal.
+    pub fn dormant_archivable_count_capped(
+        &self,
+        epoch: u64,
+        dormancy_epochs: u64,
+        empty_account_epochs: u64,
+        dust_threshold_bits: u128,
+        dust_archival_epochs: u64,
+        cap: usize,
+    ) -> usize {
+        if self.dormancy_index.is_empty() || cap == 0 {
             return 0;
         }
         let effective_dust_epochs = if dust_threshold_bits > 0 && dust_archival_epochs > 0 {
@@ -1828,9 +1875,14 @@ impl LedgerState {
             funded_ready.then(|| epoch - dormancy_epochs)
         };
         if let Some(cutoff) = empty_cutoff {
+            let rem = cap.saturating_sub(count);
+            if rem == 0 {
+                return count;
+            }
             count += self
                 .dormancy_index
                 .range((0u8, 0u64, min_addr)..=(0u8, cutoff, max_addr))
+                .take(rem)
                 .count();
         }
 
@@ -1849,27 +1901,38 @@ impl LedgerState {
                 funded_cutoff
             };
             if let Some(cutoff) = t1_cutoff {
+                let rem = cap.saturating_sub(count);
+                if rem == 0 {
+                    return count;
+                }
                 count += self
                     .dormancy_index
                     .range((1u8, 0u64, min_addr)..=(1u8, cutoff, max_addr))
+                    .take(rem)
                     .count();
             }
             if let Some(cutoff) = funded_cutoff {
+                let rem = cap.saturating_sub(count);
+                if rem == 0 {
+                    return count;
+                }
                 count += self
                     .dormancy_index
                     .range((2u8, 0u64, min_addr)..=(2u8, cutoff, max_addr))
+                    .take(rem)
                     .count();
             }
         } else {
-            // Custom `dust_threshold_bits` can reclassify Tier 1 accounts as funded (when smaller
-            // than `DUST_ACCOUNT_THRESHOLD_BITS`) or Tier 2 accounts as dust (when larger), so
-            // widen the scanned tier cutoff and verify each candidate's exact balance & age.
             let t1_cutoff = max_opt(dust_cutoff, funded_cutoff);
             if let Some(cutoff) = t1_cutoff {
                 for &(_, _, addr) in self
                     .dormancy_index
                     .range((1u8, 0u64, min_addr)..=(1u8, cutoff, max_addr))
+                    .take(cap.saturating_sub(count).saturating_mul(4).max(1_024))
                 {
+                    if count >= cap {
+                        return count;
+                    }
                     if let Some(sp) = self.accounts.get(&addr) {
                         let age = epoch.saturating_sub(sp.state.last_touched_epoch.0);
                         let bal_bits = sp.state.balance.bits();
@@ -1896,7 +1959,11 @@ impl LedgerState {
                 for &(_, _, addr) in self
                     .dormancy_index
                     .range((2u8, 0u64, min_addr)..=(2u8, cutoff, max_addr))
+                    .take(cap.saturating_sub(count).saturating_mul(4).max(1_024))
                 {
+                    if count >= cap {
+                        return count;
+                    }
                     if let Some(sp) = self.accounts.get(&addr) {
                         let age = epoch.saturating_sub(sp.state.last_touched_epoch.0);
                         let bal_bits = sp.state.balance.bits();
@@ -1994,7 +2061,11 @@ impl LedgerState {
 
         let min_addr = Address::from_bytes([0x00; 32]);
         let max_addr = Address::from_bytes([0xFF; 32]);
-        let mut out = Vec::with_capacity(max_select.min(MAX_ARCHIVE_BATCH));
+        let bounded_select = max_select.min(MAX_EPOCH_ARCHIVAL_SWEEP);
+        let max_inspect = bounded_select.saturating_mul(8).max(4_096);
+        let mut inspected = 0usize;
+        let mut out = Vec::with_capacity(bounded_select.min(MAX_ARCHIVE_BATCH));
+        let fast_protection = self.account_protection_index_in_sync();
         let mut protected_cache: Option<BTreeSet<Address>> = None;
 
         for (tier, cutoff_opt) in tier_cutoffs {
@@ -2005,9 +2076,10 @@ impl LedgerState {
                 .dormancy_index
                 .range((tier, 0u64, min_addr)..=(tier, cutoff, max_addr))
             {
-                if out.len() >= max_select {
+                if out.len() >= bounded_select || inspected >= max_inspect {
                     return out;
                 }
+                inspected += 1;
                 if excluded.contains(&addr)
                     || self.vaults.contains_key(&addr)
                     || self.legacy_states.contains_key(&addr)
@@ -2033,10 +2105,16 @@ impl LedgerState {
                 if !inactive_enough {
                     continue;
                 }
-                let protected =
-                    protected_cache.get_or_insert_with(|| self.collect_protected_accounts());
-                if protected.contains(&addr) {
-                    continue;
+                if fast_protection {
+                    if self.is_account_protected_fast(&addr) {
+                        continue;
+                    }
+                } else {
+                    let protected =
+                        protected_cache.get_or_insert_with(|| self.collect_protected_accounts());
+                    if protected.contains(&addr) {
+                        continue;
+                    }
                 }
                 out.push(addr);
             }
@@ -2233,6 +2311,7 @@ impl LedgerState {
         let mut out = Vec::new();
         let mut last_seen = None;
         let mut scanned = 0usize;
+        let fast_protection = self.account_protection_index_in_sync();
         let mut protected_cache: Option<BTreeSet<Address>> = None;
 
         for (&addr, sp) in range {
@@ -2260,10 +2339,16 @@ impl LedgerState {
             if !inactive_enough {
                 continue;
             }
-            let protected =
-                protected_cache.get_or_insert_with(|| self.collect_protected_accounts());
-            if protected.contains(&addr) {
-                continue;
+            if fast_protection {
+                if self.is_account_protected_fast(&addr) {
+                    continue;
+                }
+            } else {
+                let protected =
+                    protected_cache.get_or_insert_with(|| self.collect_protected_accounts());
+                if protected.contains(&addr) {
+                    continue;
+                }
             }
             out.push(addr);
         }
@@ -2506,7 +2591,8 @@ impl LedgerState {
             || self.next_archive_seq > 0
             || !self.retired_era_archives.is_empty()
             || !self.pq_pool_frozen_era_roots.is_empty()
-            || !self.pq_pool_era_retired_at.is_empty();
+            || !self.pq_pool_era_retired_at.is_empty()
+            || !self.retired_era_backup_roots_384.is_empty();
         if !has_extended {
             return;
         }
@@ -2519,16 +2605,26 @@ impl LedgerState {
             .iter()
             .map(|(&era, &ep)| (era, ep))
             .collect();
+        let retired_backup_roots: Vec<(u32, [u8; 48])> = self
+            .retired_era_backup_roots_384
+            .iter()
+            .filter(|(_, r)| **r != [0u8; 48])
+            .map(|(&era, &root)| (era, root))
+            .collect();
 
         let retired_chunks: Vec<&[RetiredEraRecord]> =
             retired_eras.chunks(EXTENDED_SNAPSHOT_CHUNK).collect();
         let frozen_chunks: Vec<&[Hash32]> = frozen_roots.chunks(EXTENDED_SNAPSHOT_CHUNK).collect();
         let era_chunks: Vec<&[(u32, u64)]> =
             era_retired_at.chunks(EXTENDED_SNAPSHOT_CHUNK).collect();
+        let backup_chunks: Vec<&[(u32, [u8; 48])]> = retired_backup_roots
+            .chunks(EXTENDED_SNAPSHOT_CHUNK)
+            .collect();
         let records = retired_chunks
             .len()
             .max(frozen_chunks.len())
             .max(era_chunks.len())
+            .max(backup_chunks.len())
             .max(1);
 
         for i in 0..records {
@@ -2540,14 +2636,17 @@ impl LedgerState {
                 retired_era_archives: retired_chunks.get(i).map_or(Vec::new(), |c| c.to_vec()),
                 pq_pool_frozen_era_roots: frozen_chunks.get(i).map_or(Vec::new(), |c| c.to_vec()),
                 pq_pool_era_retired_at: era_chunks.get(i).map_or(Vec::new(), |c| c.to_vec()),
+                retired_era_backup_roots_384: backup_chunks
+                    .get(i)
+                    .map_or(Vec::new(), |c| c.to_vec()),
             }));
         }
     }
 }
 
-/// Epoch-windowed spent-nullifier cold accumulator (`docs/LONG_TERM_SUSTAINABILITY.md` #2):
-/// compacts historical nullifier batches out of hot `BTreeSet<Hash32>` RAM into immutable 32-byte
-/// sorted Merkle roots (`O(log2 N)` membership proofs).
+/// Epoch-windowed spent-nullifier cold accumulator (`docs/LONG_TERM_SUSTAINABILITY.md` #2,
+/// `S3-14`): compacts historical non-pool nullifier batches out of hot `BTreeSet<Hash32>` RAM into
+/// immutable 32-byte sorted Merkle roots (`O(log2 N)` membership proofs).
 #[derive(Clone, Debug)]
 pub struct EpochNullifierArchive {
     sorted_nullifiers: Vec<Hash32>,
@@ -2572,8 +2671,10 @@ impl EpochNullifierArchive {
         }
         lvl0.resize(padded, empty);
         let mut levels = vec![lvl0];
-        while levels.last().unwrap().len() > 1 {
-            let prev = levels.last().unwrap();
+        while let Some(prev) = levels.last() {
+            if prev.len() <= 1 {
+                break;
+            }
             let mut next = Vec::with_capacity(prev.len() / 2);
             for pair in prev.as_chunks::<2>().0 {
                 next.push(domain_hash(
@@ -2589,17 +2690,34 @@ impl EpochNullifierArchive {
         })
     }
 
+    /// Number of unique nullifiers committed in this archive batch.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.sorted_nullifiers.len()
+    }
+
+    /// Returns `true` if this archive contains zero nullifiers.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.sorted_nullifiers.is_empty()
+    }
+
     #[inline]
     pub fn root(&self) -> Hash32 {
-        self.levels.last().unwrap()[0]
+        self.levels
+            .last()
+            .and_then(|top| top.first())
+            .copied()
+            .unwrap_or(Hash32::ZERO)
     }
 
     pub fn prove_membership(&self, nullifier: &Hash32) -> Option<(u64, Vec<Hash32>)> {
         let pos = self.sorted_nullifiers.binary_search(nullifier).ok()?;
-        let mut siblings = Vec::with_capacity(self.levels.len() - 1);
+        let depth = self.levels.len().saturating_sub(1);
+        let mut siblings = Vec::with_capacity(depth);
         let mut idx = pos;
-        for lvl in self.levels.iter().take(self.levels.len() - 1) {
-            siblings.push(lvl[idx ^ 1]);
+        for lvl in self.levels.iter().take(depth) {
+            siblings.push(*lvl.get(idx ^ 1)?);
             idx >>= 1;
         }
         Some((pos as u64, siblings))
@@ -2611,7 +2729,11 @@ impl EpochNullifierArchive {
         siblings: &[Hash32],
         expected_root: &Hash32,
     ) -> bool {
-        if siblings.len() > MAX_ARCHIVE_PROOF_DEPTH || leaf_index >= (1u64 << siblings.len()) {
+        if *expected_root == Hash32::ZERO
+            || siblings.is_empty()
+            || siblings.len() > MAX_ARCHIVE_PROOF_DEPTH
+            || leaf_index >= (1u64 << siblings.len())
+        {
             return false;
         }
         let mut cur = domain_hash("XCR.NULLIFIER_ARCHIVE.LEAF.V1", &[nullifier.as_bytes()]);
@@ -2633,76 +2755,6 @@ impl EpochNullifierArchive {
         &cur == expected_root
     }
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `ArchivedAccountLeaf` (docs/NAMING_MIGRATION.md)"
-)]
-pub type ArchivedPocketLeaf = ArchivedAccountLeaf;
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `ARCHIVED_ACCOUNT_LEAF_BYTES` (docs/NAMING_MIGRATION.md)"
-)]
-pub const ARCHIVED_POCKET_LEAF_BYTES: usize = ARCHIVED_ACCOUNT_LEAF_BYTES;
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `ArchivedAccountStub` (docs/NAMING_MIGRATION.md)"
-)]
-pub type ArchivedPocketStub = ArchivedAccountStub;
-#[allow(dead_code, clippy::too_many_arguments)]
-impl LedgerState {
-    #[deprecated(
-        since = "0.5.8",
-        note = "renamed to `dormant_archivable_accounts` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub fn dormant_archivable_pockets(
-        &self,
-        epoch: u64,
-        seal_time_unix: u64,
-        dormancy_epochs: u64,
-        max_batch: usize,
-        excluded: &BTreeSet<Address>,
-    ) -> Vec<Address> {
-        Self::dormant_archivable_accounts(
-            self,
-            epoch,
-            seal_time_unix,
-            dormancy_epochs,
-            max_batch,
-            excluded,
-        )
-    }
-    #[deprecated(
-        since = "0.5.8",
-        note = "renamed to `dormant_archivable_accounts_with_empty_window` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub fn dormant_archivable_pockets_with_empty_window(
-        &self,
-        epoch: u64,
-        seal_time_unix: u64,
-        dormancy_epochs: u64,
-        empty_account_epochs: u64,
-        max_batch: usize,
-        excluded: &BTreeSet<Address>,
-    ) -> Vec<Address> {
-        Self::dormant_archivable_accounts_with_empty_window(
-            self,
-            epoch,
-            seal_time_unix,
-            dormancy_epochs,
-            empty_account_epochs,
-            max_batch,
-            excluded,
-        )
-    }
-}
-// xcr-rename: keep-end
 
 #[cfg(test)]
 mod tests {
@@ -3352,7 +3404,7 @@ mod tests {
             .unwrap()
             .unwrap();
         // Global nonce waterline stays 0 (`[C-02]`: per-account nonce floor only!).
-        assert_eq!(state.min_post_archive_nonce(), 0);
+        assert_eq!(state.root_only_min_post_archive_nonce, 0);
         assert_eq!(state.root_only_archive_epoch_waterline(), EpochId(500));
         let root_after_archive = state.state_merkle_root();
         state.recompute_state_tree();

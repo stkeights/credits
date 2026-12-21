@@ -1,3 +1,37 @@
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
 //! Every amount, fee, account, and identity decision, on fixed inputs, before a release.
 //!
 //! Boundaries are empty, zero, one, and the maximum. The report names the decisions that held.
@@ -442,7 +476,7 @@ fn fee_controller() -> Result<(), String> {
     let mut rising = DynamicFeeController::new_default();
     let mut base = init;
     for _ in 0..1_000 {
-        if base == u128::MAX {
+        if base == MAX_DYNAMIC_BASE_FEE_BITS {
             break;
         }
         rising.on_window_utilization(10_000);
@@ -451,15 +485,17 @@ fn fee_controller() -> Result<(), String> {
             return fail("the fee controller diverged while rising");
         }
     }
-    if base != u128::MAX {
+    if base != MAX_DYNAMIC_BASE_FEE_BITS {
         return fail("the fee controller did not reach the maximum base fee");
     }
     rising.on_window_utilization(10_000);
-    if rising.base_fee().bits() != u128::MAX {
+    if rising.base_fee().bits() != MAX_DYNAMIC_BASE_FEE_BITS {
         return fail("the fee controller left the maximum while utilization stayed full");
     }
     rising.on_window_utilization(0);
-    if rising.base_fee().bits() == u128::MAX || rising.base_fee().bits() < MIN_BASE_FEE_BITS {
+    if rising.base_fee().bits() == MAX_DYNAMIC_BASE_FEE_BITS
+        || rising.base_fee().bits() < MIN_BASE_FEE_BITS
+    {
         return fail("the fee controller stayed at the maximum when utilization was zero");
     }
     Ok(())

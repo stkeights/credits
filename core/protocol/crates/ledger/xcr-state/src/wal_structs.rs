@@ -49,7 +49,7 @@ use xcr_contracts::wire::{
     Addr, Amt, Codec, Epoch, Flag, Hash, Opt, Pubkey, Raw, Sampler, U8, U16, U32, U64, U128,
     ZeroIsUnset,
 };
-use xcr_crypto::{HYBRID_SIGNATURE_WITH_KEY_BYTES, STEALTH_URI_MAX_LEN};
+use xcr_crypto::{MAX_AGILE_SIG_BYTES, STEALTH_URI_MAX_LEN};
 use xcr_primitives::{AccountState, PendingWithdrawal, VaultState};
 
 use crate::archival::ArchivedBatchRoot;
@@ -173,25 +173,34 @@ struct_codec! {
     }
 }
 
-/// Legacy V1 liquidity pool codec (pinned wire format for `TAG_UPSERT_LIQUIDITY_POOL`, always
-/// decodes `curve: PoolCurve::ConstantProduct`).
+/// Constant-product liquidity pool codec with `u128` reserves/LP shares and `O(1)`
+/// `(base_asset_id, fee_bps)` metadata (`S2-5.1`).
 pub struct LiquidityPool;
 
 impl Codec<StoredLiquidityPool> for LiquidityPool {
     fn put(&self, value: &StoredLiquidityPool, out: &mut Vec<u8>) {
         Hash.put(&value.asset_id, out);
+        Hash.put(&value.base_asset_id, out);
+        U16.put(&value.fee_bps, out);
         Amt.put(&value.reserve_xcr, out);
-        U64.put(&value.reserve_asset, out);
-        U64.put(&value.total_lp_shares, out);
+        U128.put(&value.reserve_asset, out);
+        U128.put(&value.total_lp_shares, out);
     }
 
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<StoredLiquidityPool> {
         let asset_id = Hash.take(bytes, pos)?;
+        let base_asset_id = Hash.take(bytes, pos)?;
+        let fee_bps = U16.take(bytes, pos)?;
+        if fee_bps >= 10_000 {
+            return None;
+        }
         let reserve_xcr = Amt.take(bytes, pos)?;
-        let reserve_asset = U64.take(bytes, pos)?;
-        let total_lp_shares = U64.take(bytes, pos)?;
+        let reserve_asset = U128.take(bytes, pos)?;
+        let total_lp_shares = U128.take(bytes, pos)?;
         Some(StoredLiquidityPool {
             asset_id,
+            base_asset_id,
+            fee_bps,
             reserve_xcr,
             reserve_asset,
             total_lp_shares,
@@ -200,26 +209,34 @@ impl Codec<StoredLiquidityPool> for LiquidityPool {
     }
 
     fn len(&self, _value: &StoredLiquidityPool) -> usize {
-        32 + 16 + 8 + 8
+        32 + 32 + 2 + 16 + 16 + 16
     }
 
     fn min_encoded_bytes(&self) -> usize {
-        32 + 16 + 8 + 8
+        32 + 32 + 2 + 16 + 16 + 16
     }
 
     fn sample(&self, s: &mut Sampler) -> StoredLiquidityPool {
+        let asset_id = Hash.sample(s);
+        let tier = [
+            xcr_contracts::amm_pools::POOL_FEE_TIER_STABLE_BPS,
+            xcr_contracts::amm_pools::POOL_FEE_TIER_STANDARD_BPS,
+            xcr_contracts::amm_pools::POOL_FEE_TIER_VOLATILE_BPS,
+        ][(s.next() as usize) % 3];
         StoredLiquidityPool {
-            asset_id: Hash.sample(s),
+            asset_id,
+            base_asset_id: Hash.sample(s),
+            fee_bps: tier,
             reserve_xcr: Amt.sample(s),
-            reserve_asset: U64.sample(s),
-            total_lp_shares: U64.sample(s),
+            reserve_asset: U128.sample(s),
+            total_lp_shares: U128.sample(s),
             curve: PoolCurve::ConstantProduct,
         }
     }
 }
 
 /// V2 liquidity pool codec encoding curve type (`0 = ConstantProduct`, `1 = StableSwap`) and
-/// `amp: u64` (`[E-07]`).
+/// `amp: u64` (`[E-07]`, `S2-5.1`).
 pub struct LiquidityPoolV2;
 
 impl Codec<StoredLiquidityPool> for LiquidityPoolV2 {
@@ -253,11 +270,11 @@ impl Codec<StoredLiquidityPool> for LiquidityPoolV2 {
     }
 
     fn len(&self, _value: &StoredLiquidityPool) -> usize {
-        32 + 16 + 8 + 8 + 1 + 8
+        32 + 32 + 2 + 16 + 16 + 16 + 1 + 8
     }
 
     fn min_encoded_bytes(&self) -> usize {
-        32 + 16 + 8 + 8 + 1 + 8
+        32 + 32 + 2 + 16 + 16 + 16 + 1 + 8
     }
 
     fn sample(&self, s: &mut Sampler) -> StoredLiquidityPool {
@@ -324,7 +341,7 @@ struct_codec! {
         offer_id: Hash, maker_address: Addr, maker_pubkey: Pubkey, xcr_amount: Amt,
         counter_asset: Text8(1..=24), counter_amount: Text8(1..=32), hashlock: Hash,
         timelock_secs: U64, expiry_unix: U64,
-        signature_bytes: Blob16(HYBRID_SIGNATURE_WITH_KEY_BYTES),
+        signature_bytes: Blob16(MAX_AGILE_SIG_BYTES),
     }
 }
 

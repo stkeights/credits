@@ -1026,6 +1026,15 @@ fn pq_pool_era_migration_revival_verifies_real_stark_and_rejects_replay() {
     ));
 
     // Direct `apply_era_migration_revival_request` path through `LedgerState::apply_era_migration_revival`
+    // (`HI-06`: MUST produce bit-identical `state_merkle_root()` and `state_commitment_true_384()`,
+    // and `CR-01`: MUST record strictly `DomainNullifier::era_migration_revival`, never raw `tx_id`!)
+    let expected_tx_nf = crate::DomainNullifier::era_migration_revival(&chain, &tx_id).as_hash();
+    assert!(state.spent_nullifiers.contains(&expected_tx_nf));
+    assert!(
+        !state.spent_nullifiers.contains(&tx_id),
+        "CR-01: SubmitEraMigrationRevival must not write raw tx_id into spent_nullifiers"
+    );
+
     let mut direct_state = state_for_direct;
     let idx =
         crate::pq_pool::apply_era_migration_revival_request(&chain, &req, &mut direct_state, &ctx)
@@ -1034,6 +1043,26 @@ fn pq_pool_era_migration_revival_verifies_real_stark_and_rejects_replay() {
     assert_eq!(direct_state.pq_pool_total_notes, notes_before + 1);
     assert_ne!(direct_state.pq_pool_backup_root_384, [0u8; 48]);
     assert!(direct_state.revival_nullifiers.contains(&revival_nf_hash.0));
+    assert_eq!(direct_state.pq_pool_live_root, state.pq_pool_live_root);
+    assert_eq!(
+        direct_state.pq_pool_recent_roots,
+        state.pq_pool_recent_roots
+    );
+    assert_eq!(
+        direct_state.pq_pool_clean_frontier,
+        state.pq_pool_clean_frontier
+    );
+    assert_eq!(direct_state.spent_nullifiers, state.spent_nullifiers);
+    assert_eq!(
+        direct_state.state_merkle_root(),
+        state.state_merkle_root(),
+        "HI-06: direct apply_era_migration_revival_request must match WAL state_merkle_root bit-for-bit"
+    );
+    assert_eq!(
+        direct_state.state_commitment_true_384(),
+        state.state_commitment_true_384(),
+        "HI-06: direct apply_era_migration_revival_request must match WAL state_commitment_true_384 bit-for-bit"
+    );
 
     // `P-C03` LegacySweep heir revival path: requires finalized LegacySplitPolicy bound to `alice.legacy_pool_commitment()`.
     let deceased = Address::from_bytes([0xDC; 32]);
@@ -1203,14 +1232,14 @@ fn pq_pool_emergency_exit_verifies_real_suite03_stark_and_turnstile_cap() {
     let dep_resp = apply_outcome(&mut state, dep_done.outcome);
     assert!(is_accepted(&dep_resp), "live deposit failed: {dep_resp:?}");
 
-    // `RA3-CRIT-01`: Verify `pq_pool_backup_root_384` IGNORES the untrusted `XCRBK384` trailer and
-    // commits strictly to the deterministic verified `(cm, global_position, asset_id)` leaf!
-    let mut attacker_btree = BackupNoteTree384::with_depth(xcr_state::BACKUP_NOTE_TREE_384_DEPTH);
+    // `RA3-CRIT-01` + `S3-04`: Verify `pq_pool_backup_root_384` IGNORES the untrusted `XCRBK384`
+    // trailer and commits strictly to the deterministic verified `(cm, global_position, asset_id)`
+    // leaf in per-era depth-32 `BackupNoteFrontier384`!
+    let mut attacker_btree = BackupNoteTree384::with_depth(xcr_state::BACKUP_NOTE_ERA_DEPTH);
     let pos = attacker_btree.append(backup_cm).unwrap();
     assert_eq!(pos, 0);
     let path = attacker_btree.path(pos).unwrap();
-    let mut deterministic_btree =
-        BackupNoteTree384::with_depth(xcr_state::BACKUP_NOTE_TREE_384_DEPTH);
+    let mut deterministic_btree = BackupNoteTree384::with_depth(xcr_state::BACKUP_NOTE_ERA_DEPTH);
     let det_cm = crate::pq_pool::deterministic_backup_cm(&dep_tx.outputs[0].cm, pos, &Hash32::ZERO);
     deterministic_btree.append(det_cm).unwrap();
     assert_eq!(state.pq_pool_backup_root_384, deterministic_btree.root());
@@ -1379,6 +1408,7 @@ fn pq_pool_emergency_exit_verifies_real_suite03_stark_and_turnstile_cap() {
             retired_at_epoch: 10,
             unspent_archive_root: Hash32(digest_bytes(&compacted_nf_set.root())),
             evicted_nullifier_count: 1,
+            retired_backup_root_384: [0u8; 48],
         },
     );
     state_b
@@ -1581,6 +1611,17 @@ fn pq_pool_emergency_exit_verifies_real_suite03_stark_and_turnstile_cap() {
         "Mode B must spend the keyed revival nullifier"
     );
 
+    let expected_exit_tx_nf =
+        crate::DomainNullifier::emergency_pool_exit(&chain, &tx_id_b).as_hash();
+    assert!(
+        state_b.spent_nullifiers.contains(&expected_exit_tx_nf),
+        "CR-01: SubmitEmergencyPoolExit must record DomainNullifier::emergency_pool_exit"
+    );
+    assert!(
+        !state_b.spent_nullifiers.contains(&tx_id_b),
+        "CR-01: SubmitEmergencyPoolExit must never write raw tx_id into spent_nullifiers"
+    );
+
     // Double-exit with fresh tx_id MUST be rejected!
     let double_req = NodeRpcRequest::SubmitEmergencyPoolExit {
         tx_id: Hash32([0xB5; 32]),
@@ -1620,6 +1661,7 @@ fn pq_pool_emergency_exit_verifies_real_suite03_stark_and_turnstile_cap() {
             retired_at_epoch: 5,
             unspent_archive_root: Hash32(digest_bytes(&era0_nf_set.root())),
             evicted_nullifier_count: 1,
+            retired_backup_root_384: [0u8; 48],
         },
     );
     state_b
@@ -1782,8 +1824,8 @@ fn multisig_escape_policy_persists_fors_nullifiers_and_rejects_replay() {
         .position(|k| matches!(k, EscapeKeyKind::SlhDsa256sKey(_)))
         .unwrap() as u8;
 
-    // 1. Register multisig escape policy.
-    let fee = crate::test_fee(&ctx);
+    // 1. Register multisig escape policy (with mandatory `S1-01` FORS PoP + `S1-11` weight fee).
+    let fee = Amount::from_bits(ctx.min_fee.bits() * 64);
     let reg_digest = escape_root_register_digest_for(
         &chain,
         &msig_addr,
@@ -1802,13 +1844,31 @@ fn multisig_escape_policy_persists_fors_nullifiers_and_rejects_replay() {
         .combine(&[sh0, sh1], reg_digest.as_bytes())
         .unwrap()
         .to_bytes();
+    let fors_pop_digest = xcr_contracts::key_rotation::escape_root_pop_digest(
+        &chain,
+        &msig_addr,
+        &escape_fors.public_key().root,
+    );
+    let mut escape_fors_for_pop = escape_keypair_shake256(&[0xF1; 32]);
+    let fors_pop_sig = escape_fors_for_pop
+        .sign(fors_pop_digest.as_bytes())
+        .unwrap()
+        .to_versioned_bytes(xcr_crypto::ForsHashSuite::Shake256V2);
+    let reg_sig_with_pops = xcr_contracts::key_rotation::encode_multisig_escape_reg_sig_with_pops(
+        &reg_sig,
+        &[xcr_contracts::key_rotation::MultisigEscapeMemberPop {
+            member_index: fors_idx,
+            pop_sig_bytes: fors_pop_sig,
+        }],
+    )
+    .unwrap();
     let reg_out = crate::key_rotation::register_multisig_escape_policy(
         &chain,
         &msig_addr,
         &msig_pk,
         &escape_policy,
         fee,
-        &reg_sig,
+        &reg_sig_with_pops,
         &state,
         &ctx,
         epoch,
@@ -2488,7 +2548,7 @@ fn stableswap_pool_create_and_swap_beats_constant_product_and_conserves_d() {
     let swap_in = 2_000_000u128;
     let d_before = stableswap_invariant_d(
         state.liquidity_pools[&stbl].reserve_xcr.bits(),
-        u128::from(state.liquidity_pools[&stbl].reserve_asset),
+        state.liquidity_pools[&stbl].reserve_asset,
         100,
     )
     .unwrap();
@@ -2524,7 +2584,7 @@ fn stableswap_pool_create_and_swap_beats_constant_product_and_conserves_d() {
     let stbl_out = state.asset_balances[&(trader.address(), stbl)];
     let d_after = stableswap_invariant_d(
         state.liquidity_pools[&stbl].reserve_xcr.bits(),
-        u128::from(state.liquidity_pools[&stbl].reserve_asset),
+        state.liquidity_pools[&stbl].reserve_asset,
         100,
     )
     .unwrap();
@@ -3362,7 +3422,8 @@ fn cross_shard_receipt_agent_quota_and_extension_da_2d_matrix() {
     ));
 
     // --- (B) Persisted AgentQuotaPolicy with SLH-DSA-256s Agent Key (`A3-HIGH-12`, `RA3-CRIT-07`) ---
-    let fee = crate::test_fee(&ctx);
+    // SLH-DSA-256s signatures are ~30 KB (~59 weight units), so pay weight-scaled fee (`HI-10`).
+    let fee = Amount::from_bits(ctx.min_fee.bits().saturating_mul(64));
     let policy = AgentQuotaPolicy {
         agent_key: agent.public_key(),
         max_bits_per_epoch: fee.bits() + 700_000,
@@ -3714,4 +3775,253 @@ fn cross_shard_receipt_agent_quota_and_extension_da_2d_matrix() {
             .checked_add(Amount::from_credits(5).unwrap())
             .unwrap()
     );
+}
+
+#[test]
+fn w1e_cr01_revival_and_emergency_exit_cannot_poison_victim_markers() {
+    use crate::key_rotation::escape_root_global_claim_marker;
+    use xcr_contracts::order_book::batch_auction_reveal_nullifier;
+    use xcr_stark::m31_suite::M31_BACKUP_PARAMS;
+    use xcr_stark_circuits::pool::{
+        nullifier_key_commitment, prove_rpo_sunset_ask_auth, spend_auth_key,
+    };
+
+    let (chain, ctx) = dev_chain_and_ctx(1_900_000_000);
+    let victim_escape_marker = escape_root_global_claim_marker(&chain, &Hash32([0x91; 32]));
+    let victim_reveal_nf = batch_auction_reveal_nullifier(&chain, &Hash32([0x92; 32]));
+    let victim_opened = crate::opened_marker(&Hash32([0x93; 32]));
+
+    // --- Part 1: `SubmitEraMigrationRevival` with `tx_id == victim_escape_marker` ---
+    let alice = SpendingKey::from_seed(&[0x55; 32]);
+    let bob = SpendingKey::from_seed(&[0x56; 32]);
+    let retired_era: u32 = 1;
+    let active_era: u32 = 2;
+    let mut retired_tree = NoteTree::new();
+    let (spent_note, _) = create_note(&alice.address(), 100, b"sp", &[0x51; 32]).unwrap();
+    let (unspent_note, _) = create_note(&alice.address(), 50_000, b"un", &[0x52; 32]).unwrap();
+    let spent_local = retired_tree.append(spent_note.commitment()).unwrap() as u32;
+    let unspent_local = retired_tree.append(unspent_note.commitment()).unwrap() as u32;
+    let spent_global = global_position(retired_era, spent_local);
+    let unspent_global = global_position(retired_era, unspent_local);
+    let spent_nf = nullifier_global(&spent_note.commitment(), &alice.nk, spent_global).unwrap();
+    let unspent_nf =
+        nullifier_global(&unspent_note.commitment(), &alice.nk, unspent_global).unwrap();
+    let retired_nf_set = RetiredEraNullifierSet::with_depth(16, [&spent_nf]);
+    let gap_witness = retired_nf_set.prove_non_membership(&unspent_nf).unwrap();
+
+    let (revived_note, _) = create_note(&bob.address(), 50_000, b"rv", &[0x53; 32]).unwrap();
+    let revival_nf = compute_revival_nullifier(&unspent_nf, u64::from(retired_era));
+    let revival_nf_hash = Hash32(digest_bytes(&revival_nf));
+    let archive_root = Hash32(digest_bytes(&retired_nf_set.root()));
+    let mut new_encrypted_note = digest_bytes(&revived_note.commitment()).to_vec();
+    new_encrypted_note.extend_from_slice(b"cr01-revival");
+
+    let rev_binding = crate::pq_pool::era_migration_revival_binding(
+        &chain,
+        &victim_escape_marker,
+        retired_era,
+        unspent_global,
+        &revival_nf_hash,
+        &archive_root,
+        &new_encrypted_note,
+        Amount::ZERO,
+    );
+    let rev_stmt = EraMigrationRevivalStatement {
+        retired_era: u64::from(retired_era),
+        active_era: u64::from(active_era),
+        retired_era_note_root: retired_tree.root(),
+        retired_nullifier_root: retired_nf_set.root(),
+        asset_id: Hash32::ZERO,
+        revival_nullifier: revival_nf,
+        new_commitment: revived_note.commitment(),
+        binding: rev_binding,
+    };
+    let rev_witness = EraMigrationRevivalWitness {
+        old_note: unspent_note,
+        retired_global_position: unspent_global,
+        note_merkle_path: retired_tree.path(u64::from(unspent_local)).unwrap(),
+        ask: alice.ask,
+        nk: alice.nk,
+        gap_witness,
+        new_note: revived_note,
+    };
+    let rev_proof = prove_era_migration_revival_pq128(&rev_stmt, &rev_witness, [0x54; 32]).unwrap();
+    let rev_req = NodeRpcRequest::SubmitEraMigrationRevival {
+        tx_id: victim_escape_marker,
+        source_era: retired_era,
+        note_position: unspent_global,
+        nullifier: revival_nf_hash,
+        archive_root,
+        revival_proof_bytes: rev_proof.to_bytes(),
+        new_encrypted_note,
+        fee: Amount::ZERO,
+    };
+
+    let mut rev_state = LedgerState::new();
+    rev_state.pq_pool_active_era = active_era;
+    rev_state.pq_pool_total_notes = u64::from(active_era) << 32;
+    rev_state.pq_pool_balance = Amount::from_bits(100_000);
+    rev_state
+        .retired_era_note_roots
+        .insert(retired_era, digest_bytes(&retired_tree.root()));
+    rev_state
+        .retired_era_nullifier_roots
+        .insert(retired_era, archive_root.0);
+    let mut rev_direct = rev_state.clone();
+
+    let out_rev = crate::execute(&chain, &rev_req, &rev_state, &ctx).unwrap();
+    let resp_rev = apply_outcome(&mut rev_state, out_rev);
+    assert!(is_accepted(&resp_rev));
+    assert!(
+        !rev_state.spent_nullifiers.contains(&victim_escape_marker),
+        "CR-01: SubmitEraMigrationRevival MUST NOT poison victim escape_root_global_claim_marker"
+    );
+    let rev_tx_nf =
+        crate::DomainNullifier::era_migration_revival(&chain, &victim_escape_marker).as_hash();
+    assert!(rev_state.spent_nullifiers.contains(&rev_tx_nf));
+
+    // Direct apply path matches bit-for-bit and never writes raw `victim_escape_marker`!
+    crate::pq_pool::apply_era_migration_revival_request(&chain, &rev_req, &mut rev_direct, &ctx)
+        .unwrap();
+    assert!(!rev_direct.spent_nullifiers.contains(&victim_escape_marker));
+    assert_eq!(
+        rev_direct.state_merkle_root(),
+        rev_state.state_merkle_root()
+    );
+    assert_eq!(
+        rev_direct.state_commitment_true_384(),
+        rev_state.state_commitment_true_384()
+    );
+
+    // --- Part 2: `SubmitEmergencyPoolExit` with `tx_id == victim_reveal_nf` and `victim_opened` ---
+    let mut state_e = LedgerState::new();
+    let recipient_kp = xcr_contracts::keys::account_keypair(&[0x57; 32]);
+    let recipient = recipient_kp.address();
+    state_e.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: recipient,
+            public_key: recipient_kp.public_key(),
+            state: AccountState::new(Amount::ZERO, Amount::from_credits(100).unwrap()),
+        },
+        true,
+    );
+    let sk = SpendingKey::from_seed(&[0x58; 32]);
+    let diversifier = [0x59u8; DIVERSIFIER_BYTES];
+    let (rpo_note, _) = create_note(
+        &sk.diversified_address(diversifier),
+        42_000,
+        b"e0",
+        &[0x5A; 32],
+    )
+    .unwrap();
+    let mut rpo_tree = NoteTree::new();
+    let local_idx = rpo_tree.append(rpo_note.commitment()).unwrap() as u32;
+    let global_pos = global_position(0, local_idx);
+    let rpo_nf = nullifier_global(&rpo_note.commitment(), &sk.nk, global_pos).unwrap();
+    let (ask_m31, _) = derive_emergency_m31_keys(&[0x5B; 32]);
+    let nk_m31 = derive_rpo_sunset_nk_m31(&rpo_nf, &rpo_note.commitment(), global_pos, 0);
+    let owner_m31 = m31_owner_commitment(&ask_m31, &nk_m31);
+    let nf_m31 = m31_exit_nullifier(&nk_m31, global_pos, rpo_note.value, &Hash32::ZERO);
+    let nf_hash = Hash32(m31_digest_to_bytes(&nf_m31));
+
+    state_e.pq_pool_balance = Amount::from_bits(100_000);
+    state_e.locked_contracts_total_bits = 100_000;
+    state_e.circulating_supply = Amount::from_bits(100_000);
+    state_e.pq_pool_total_notes = 1;
+    state_e.pq_pool_active_era = 0;
+    state_e
+        .pq_pool_roots
+        .insert(anchor_key(0, &rpo_tree.root()));
+    state_e.apply_in_memory(
+        WalRecord::SetPqPoolSunset {
+            sunset: PoolSunsetState {
+                frozen_rpo_era: 0,
+                activated_epoch: EpochId(100),
+                frozen_pool_balance_bits: 100_000,
+                reason_code: SunsetTrigger::EmergencyTurnstileFreeze as u8,
+            },
+        },
+        true,
+    );
+
+    for victim_marker in [victim_reveal_nf, victim_opened] {
+        let mut st_wal = state_e.clone();
+        let mut st_direct = state_e.clone();
+        let binding = crate::pq_pool::emergency_exit_binding(
+            &chain,
+            &victim_marker,
+            0,
+            global_pos,
+            &nf_hash,
+            &recipient,
+            Amount::from_bits(u128::from(rpo_note.value)),
+            Amount::ZERO,
+        );
+        let mut stmt = EmergencyExitStatement {
+            sunset: TurnstileSunsetCondition {
+                trigger: SunsetTrigger::EmergencyTurnstileFreeze,
+                sunset_epoch: 100,
+                frozen_pool_balance: 100_000,
+                frozen_total_notes: 1,
+                frozen_rpo_era: 0,
+                frozen_rpo_root: rpo_tree.root(),
+                frozen_backup_root: [0u8; 48],
+            },
+            global_position: global_pos,
+            value: rpo_note.value,
+            asset_id: Hash32::ZERO,
+            recipient,
+            owner_m31,
+            exit_nullifier_m31: nf_m31,
+            opening: EmergencyExitOpening::TransparentRpoSunsetOpening {
+                ak_rpo: spend_auth_key(&sk.ask),
+                nkc_rpo: nullifier_key_commitment(&sk.nk),
+                nk_rpo: sk.nk,
+                r_rpo: rpo_note.r,
+                diversifier,
+                note_merkle_path: rpo_tree.path(u64::from(local_idx)).unwrap(),
+                spend_nullifier_rpo: rpo_nf,
+                ask_auth_proof: Vec::new(),
+            },
+            binding,
+        };
+        let ask_auth =
+            prove_rpo_sunset_ask_auth(&sk.ask, &stmt, &M31_BACKUP_PARAMS, [0x5C; 32]).unwrap();
+        if let EmergencyExitOpening::TransparentRpoSunsetOpening {
+            ask_auth_proof: ref mut slot,
+            ..
+        } = stmt.opening
+        {
+            *slot = ask_auth;
+        }
+        let proof =
+            prove_emergency_exit(&stmt, &EmergencyExitWitness { ask_m31, nk_m31 }, [0x5D; 32])
+                .unwrap();
+        let exit_req = NodeRpcRequest::SubmitEmergencyPoolExit {
+            tx_id: victim_marker,
+            proof_suite_id: PROOF_SUITE_BACKUP_M31_SHAKE256_V1,
+            era: 0,
+            note_position: global_pos,
+            nullifier: nf_hash,
+            recipient,
+            amount: Amount::from_bits(u128::from(rpo_note.value)),
+            fee: Amount::ZERO,
+            exit_proof_bytes: crate::pq_pool::encode_emergency_exit_payload(&stmt, &proof).unwrap(),
+        };
+
+        let out_exit = crate::execute(&chain, &exit_req, &st_wal, &ctx).unwrap();
+        assert!(is_accepted(&apply_outcome(&mut st_wal, out_exit)));
+        let expected_exit_nf =
+            crate::DomainNullifier::emergency_pool_exit(&chain, &victim_marker).as_hash();
+        assert!(st_wal.spent_nullifiers.contains(&expected_exit_nf));
+        assert!(
+            !st_wal.spent_nullifiers.contains(&victim_marker),
+            "CR-01: SubmitEmergencyPoolExit MUST NOT poison victim marker"
+        );
+
+        crate::pq_pool::apply_emergency_pool_exit_request(&chain, &exit_req, None, &mut st_direct)
+            .unwrap();
+        assert!(st_direct.spent_nullifiers.contains(&expected_exit_nf));
+        assert!(!st_direct.spent_nullifiers.contains(&victim_marker));
+    }
 }

@@ -129,12 +129,6 @@ impl SpentKeyGaps {
         Self { keys, tree }
     }
 
-    /// Alias for [`SpentKeyGaps::new`] accepting canonical 64-bit pool spend-nullifier keys
-    /// (`nf[0].value()`).
-    pub fn from_spent_keys(spent_keys: impl IntoIterator<Item = u64>) -> Self {
-        Self::new(spent_keys)
-    }
-
     /// Builds the spent-key gap tree directly from canonical RPO-256 pool spend nullifiers
     /// (`Digest` = `[Fp; 4]` as emitted in `PoolTx::nullifiers`).
     ///
@@ -461,12 +455,8 @@ pub fn prove_holder_signal(
 ) -> Result<(HolderSignalStatement, HolderSignalProof), StarkError> {
     let (statement, air, gap, depth) =
         prepare_holder_signal(snapshot_root, spent, witness, proposal, choice)?;
-    let mut trace = build_trace(&air, witness, Some(&gap));
-    let res = xcr_stark::prove(&air, &trace, &StarkParams::DEFAULT, seed);
-    for col in &mut trace {
-        xcr_crypto::zeroize_slice(col);
-    }
-    let stark_proof = res?;
+    let trace = crate::pool::ZeroizeMatrix(build_trace(&air, witness, Some(&gap)));
+    let stark_proof = xcr_stark::prove(&air, &trace, &StarkParams::DEFAULT, seed)?;
     Ok((
         statement,
         HolderSignalProof(CleanOriginProof::new_sha256(depth as u8, stark_proof)),
@@ -484,12 +474,8 @@ pub fn prove_holder_signal_pq128(
 ) -> Result<(HolderSignalStatement, HolderSignalProof), StarkError> {
     let (statement, air, gap, depth) =
         prepare_holder_signal(snapshot_root, spent, witness, proposal, choice)?;
-    let mut trace = build_trace(&air, witness, Some(&gap));
-    let res = xcr_stark::prove_384(&air, &trace, &StarkParams::PQ_128, seed);
-    for col in &mut trace {
-        xcr_crypto::zeroize_slice(col);
-    }
-    let stark_proof_384 = res?;
+    let trace = crate::pool::ZeroizeMatrix(build_trace(&air, witness, Some(&gap)));
+    let stark_proof_384 = xcr_stark::prove_384(&air, &trace, &StarkParams::PQ_128, seed)?;
     Ok((
         statement,
         HolderSignalProof(CleanOriginProof::new_pq128(depth as u8, stark_proof_384)),

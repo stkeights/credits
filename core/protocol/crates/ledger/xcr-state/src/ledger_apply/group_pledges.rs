@@ -62,6 +62,8 @@ impl LedgerState {
         let new_h =
             (update_acc && group_pledge.status == 0).then(|| group_pledge_leaf_hash(&group_pledge));
         let old = self.group_pledges.insert(cid, group_pledge);
+        let new_stored = self.group_pledges.get(&cid).cloned();
+        self.adjust_group_pledge_protection(old.as_ref(), new_stored.as_ref());
         let old_pledged_u128: u128 = old.as_ref().filter(|o| o.status == 0).map_or(0, |o| {
             o.pledges
                 .iter()

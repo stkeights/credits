@@ -34,7 +34,7 @@
 
 //! Upgrade legitimacy + compute-weight freeze pins (`docs/UPGRADES.md` §3 / §11; freeze C6).
 //!
-//! [`ProtocolRules::recursive_zk_fold_enabled`] ships enabled at Mainnet Genesis (`C-01`), bounded
+//! [`crate::rules::ProtocolRules::recursive_zk_fold_enabled`] ships enabled at Mainnet Genesis (`C-01`), bounded
 //! strictly by `max_zk_work_share_bps` (`30%`), without redefining CPU weight or the 85% / 30-day
 //! legitimacy thresholds.
 

@@ -81,7 +81,9 @@ impl LedgerState {
     pub fn apply_guardian(&mut self, record: WalRecord, update_acc: bool) {
         match record {
             WalRecord::UpsertGuardianKey { tx_id, key } => {
-                let old = self.guardian_keys.insert(key.owner, key);
+                let owner = key.owner;
+                let old = self.guardian_keys.insert(owner, key);
+                self.adjust_guardian_key_protection(owner, old.as_ref(), Some(&key));
                 if update_acc {
                     let old_leaf = old.as_ref().map(guardian_leaf_hash);
                     self.state_tree

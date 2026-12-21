@@ -141,6 +141,8 @@ fn a_deposit_writes_one_pool_record_once_and_only_on_its_own_network() {
         &change.records[..],
         [
             WalRecord::UpsertPqPool { .. },
+            WalRecord::SetPqPoolLiveRoot { .. },
+            WalRecord::SetPqPoolMeta { .. },
             WalRecord::SetPqPoolBackupFrontier384 { .. }
         ]
     ));
@@ -502,7 +504,13 @@ fn pq_pool_overlay_tracks_rolling_and_frozen_roots_identically_to_ledger() {
         );
     }
     assert!(overlay.has_pq_pool_root(&hash(0)));
-    assert!(!overlay.has_pq_pool_root(&hash(1)));
+    // `S3-08`: intra-epoch `UpsertPqPool` updates `pq_pool_live_root` without evicting
+    // epoch-seal anchors (`hash(1)` survives, superseded live roots `50_000..=50_002` drop,
+    // latest live root `50_003` remains valid).
+    assert!(overlay.has_pq_pool_root(&hash(1)));
+    assert!(!overlay.has_pq_pool_root(&hash(50_000)));
+    assert!(!overlay.has_pq_pool_root(&hash(50_002)));
+    assert!(overlay.has_pq_pool_root(&hash(50_003)));
     assert!(overlay.has_nullifier(&hash(200_003)));
 }
 
@@ -619,4 +627,142 @@ fn ra3_high01_ra2_rollover_records_raw_rpo_root_and_eagerly_resets_frontier() {
     let inc_root1 = state.state_merkle_root();
     state.recompute_state_tree();
     assert_eq!(state.state_merkle_root(), inc_root1);
+}
+
+#[test]
+fn s3_04_and_s3_08_per_era_backup_frontier_rollover_and_4096_intra_epoch_live_roots() {
+    use crate::pq_pool::{RootCheck, transact_decoded};
+    use xcr_stark_circuits::pool::{NoteFrontier, TREE_DEPTH};
+    use xcr_state::{
+        BACKUP_NOTE_ERA_DEPTH, BackupNoteFrontier384, MAX_RECENT_PQ_POOL_ROOTS,
+        PQ_POOL_ERA_CAPACITY,
+    };
+
+    let chain = NetworkProfile::LocalDevnet.chain_domain();
+    let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+    let mut ctx = Ctx::new(schedule.rules_at(EpochId(0)), 1_900_000_000);
+    ctx.pool_note_eras = true;
+    let fee = crate::pq_pool::pq_pool_weight_min_fee_bits(160 * 1024, ctx.min_fee.bits()) as u64;
+    let mut account = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x96; 32]);
+    let mut state = LedgerState::new();
+    let rich = Amount::from_credits(1_000_000).unwrap();
+    state.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: account.address(),
+            public_key: account.public_key(),
+            state: AccountState::new(rich, rich),
+        },
+        true,
+    );
+
+    // --- Part 1 (`S3-04`): Per-era depth-32 `BackupNoteFrontier384` rolls over cleanly at 2^32 ---
+    // Construct a near-full depth-32 backup frontier (`leaves_count = 2^32 - 1`) alongside a
+    // near-full RPO NoteFrontier (`len = 2^32 - 1`).
+    let near_full_rpo = {
+        let mut raw = vec![0u8; 8 + 32 * TREE_DEPTH];
+        raw[..8].copy_from_slice(&(PQ_POOL_ERA_CAPACITY - 1).to_le_bytes());
+        NoteFrontier::from_bytes(&raw).expect("valid frontier")
+    };
+    let near_full_bf = BackupNoteFrontier384 {
+        leaves_count: BackupNoteFrontier384::era_capacity() - 1,
+        filled_subtrees: (0..BACKUP_NOTE_ERA_DEPTH as u8)
+            .map(|lvl| (lvl, [lvl.wrapping_add(0x11); 48]))
+            .collect(),
+    };
+    assert!(near_full_bf.is_valid_for_depth(BACKUP_NOTE_ERA_DEPTH));
+    state.pq_pool_active_era = 0;
+    state.pq_pool_total_notes = PQ_POOL_ERA_CAPACITY - 1;
+    state.pq_pool_frontier = near_full_rpo.to_bytes();
+    state.set_pq_pool_backup_frontier_384_mem(near_full_bf.clone(), true);
+    state.set_pq_pool_backup_root_384(near_full_bf.era_root(), true);
+    state.recompute_state_tree();
+
+    let tx_roll = deposit_tx(&chain, &mut account, 10 * fee, fee);
+    let det_cm = crate::pq_pool::deterministic_backup_cm(
+        &tx_roll.outputs[0].cm,
+        PQ_POOL_ERA_CAPACITY - 1,
+        &Hash32::ZERO,
+    );
+    let mut expected_bf = near_full_bf;
+    let (_, _, expected_frozen_384) = expected_bf.append_for_era(det_cm).unwrap();
+    let expected_frozen_384 = expected_frozen_384.expect("exact 2^32 leaf must freeze era 0");
+
+    let done = transact_decoded(&chain, &tx_roll, &state, &ctx, RootCheck::AnyKnown, true).unwrap();
+    let Outcome::Write(ch) = done.outcome else {
+        panic!("per-era depth-32 backup rollover deposit must succeed");
+    };
+    for r in ch.records {
+        state.apply_in_memory(r, true);
+    }
+    assert_eq!(state.pq_pool_active_era, 1);
+    assert_eq!(state.pq_pool_backup_frontier_384.leaves_count, 0);
+    assert!(state.pq_pool_backup_frontier_384.is_empty());
+    assert_eq!(state.pq_pool_backup_root_384, [0u8; 48]);
+    assert_eq!(
+        state.retired_era_backup_roots_384.get(&0),
+        Some(&expected_frozen_384),
+        "S3-04: completed era 0 384-bit backup root must freeze into retired_era_backup_roots_384"
+    );
+    let root_after_roll = state.state_merkle_root();
+    state.recompute_state_tree();
+    assert_eq!(state.state_merkle_root(), root_after_roll);
+
+    // First note of Era 1 starts cleanly at leaf 0 in depth-32 mode!
+    let tx_e1 = deposit_tx(&chain, &mut account, 12 * fee, fee);
+    let done_e1 =
+        transact_decoded(&chain, &tx_e1, &state, &ctx, RootCheck::AnyKnown, true).unwrap();
+    let Outcome::Write(ch_e1) = done_e1.outcome else {
+        panic!("Era 1 deposit after backup rollover must succeed");
+    };
+    for r in ch_e1.records {
+        state.apply_in_memory(r, true);
+    }
+    assert_eq!(state.pq_pool_backup_frontier_384.leaves_count, 1);
+    assert_eq!(
+        state.pq_pool_backup_root_384,
+        state.pq_pool_backup_frontier_384.era_root(),
+        "S3-04: active era backup root must match depth-32 era_root()"
+    );
+
+    // --- Part 2 (`S3-08`): 4,200+ intra-epoch live roots NEVER evict 4,096 epoch-seal anchors ---
+    let mut ring_state = LedgerState::new();
+    let mut epoch_anchors = Vec::with_capacity(MAX_RECENT_PQ_POOL_ROOTS);
+    for i in 0..MAX_RECENT_PQ_POOL_ROOTS {
+        let mut raw = [0u8; 32];
+        raw[0..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+        raw[31] = 0xAA;
+        let anchor = Hash32(raw);
+        ring_state.record_pq_pool_root(anchor, true);
+        epoch_anchors.push(anchor);
+    }
+    assert_eq!(
+        ring_state.pq_pool_recent_roots.len(),
+        MAX_RECENT_PQ_POOL_ROOTS
+    );
+
+    // Simulate 4,200 intra-epoch shielded txs emitting `SetPqPoolLiveRoot`:
+    let mut last_live = Hash32::ZERO;
+    for tx_idx in 0..4_200u64 {
+        let mut raw = [0u8; 32];
+        raw[0..8].copy_from_slice(&(tx_idx + 1).to_le_bytes());
+        raw[31] = 0xBB;
+        last_live = Hash32(raw);
+        ring_state.apply_in_memory(WalRecord::SetPqPoolLiveRoot { root: last_live }, true);
+    }
+    assert_eq!(ring_state.pq_pool_live_root, Some(last_live));
+    assert!(ring_state.pq_pool_roots.contains(&last_live));
+    assert_eq!(
+        ring_state.pq_pool_recent_roots.len(),
+        MAX_RECENT_PQ_POOL_ROOTS,
+        "S3-08: intra-epoch live root updates must not grow or churn pq_pool_recent_roots"
+    );
+    for anchor in &epoch_anchors {
+        assert!(
+            ring_state.pq_pool_roots.contains(anchor),
+            "S3-08: epoch-seal anchor must NOT be evicted by 4,200 intra-epoch live root updates"
+        );
+    }
+    let inc = ring_state.state_merkle_root();
+    ring_state.recompute_state_tree();
+    assert_eq!(ring_state.state_merkle_root(), inc);
 }

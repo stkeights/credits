@@ -41,7 +41,7 @@
 //! `tests/vectors/{rpc_wire,p2p_wire}.txt`.
 //!
 //! It holds formats only. Sockets, the encrypted transport, the DHT and the RPC client that
-//! send these messages live in `xcr-net-link`, which re-exports everything here under its old paths.
+//! send these messages live in `xcr-p2p`, which re-exports everything here.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
@@ -88,6 +88,19 @@ pub use frame::{
     ChannelTag, MAX_WIRE_VERSION, MIN_WIRE_VERSION, RelayReceipt, WIRE_MAGIC, WIRE_VERSION,
     WireFrame,
 };
+pub use p2p::{
+    CONVERGENCE_WITNESSES_FILE, CONVERGENCE_WITNESSES_MAGIC,
+    DEFAULT_CONVERGENCE_WITNESS_WINDOW_EPOCHS, MAX_CONVERGENCE_WITNESSES_FILE_BYTES,
+    MAX_PRESERVED_RELEASE_ANCHORS, MAX_RELEASE_AUTHORITY_ANCHORS_FILE_BYTES,
+    MAX_SNAPSHOT_PAGE_PROOF_DEPTH, RELEASE_AUTHORITY_ANCHORS_FILE, RELEASE_AUTHORITY_ANCHORS_MAGIC,
+    SyncEpochWorkWitness, decode_convergence_witnesses, decode_release_authority_anchors,
+    encode_convergence_witnesses, encode_release_authority_anchors,
+    sync_item_has_release_authority_ext, sync_item_seal_header,
+};
+pub use rpc::{
+    MAX_POOL_NOTE_OMR_CLUE_BYTES, POOL_NOTE_OMR_ITEM_MAGIC, PoolNoteOmrItemWire,
+    decode_pool_note_omr_item, encode_pool_note_omr_item,
+};
 
 /// Largest single UDP datagram payload carried without fragmentation (IPv6-safe MTU awareness).
 pub const MAX_SINGLE_UDP_DATAGRAM_BYTES: usize = 1_200;
@@ -96,5 +109,5 @@ pub const MAX_SINGLE_UDP_DATAGRAM_BYTES: usize = 1_200;
 /// full 64-validator `SLH-DSA-SHAKE-256s` (`29,857 B`) `SealCertificate`s (`2.36 MiB`),
 /// `DagVertex`es, `RelayReceiptBundle`s, and `768 KiB` release manifests all fit inside one
 /// unified transport limit (`[E-04]`). Message limits here are checked against it, so it is part
-/// of the wire format; both `WireFrame::decode` and the transport in `xcr-net-link` enforce it.
+/// of the wire format; both `WireFrame::decode` and the transport in `xcr-p2p` enforce it.
 pub const MAX_FRAGMENTED_PACKET_BYTES: usize = 4 * 1024 * 1024;

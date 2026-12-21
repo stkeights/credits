@@ -71,6 +71,7 @@ pub mod consensus_dispatch;
 pub mod cosigner_cancel;
 pub mod deeds;
 pub mod deposit_filter;
+pub mod domain_nullifier;
 pub mod drops;
 pub mod endorsements;
 pub mod epoch_ordering;
@@ -134,6 +135,7 @@ use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
 pub use account_ops::{execute_sponsored_register_account, sponsor_voucher_nullifier};
 pub use consensus_dispatch::{required_min_fee_bits, weight_scaled_fee};
+pub use domain_nullifier::DomainNullifier;
 pub use fast_pay::{SECS_PER_DAY, day_index};
 pub use handles::execute_sponsored_register_handle;
 
@@ -174,7 +176,7 @@ pub struct Ctx {
     pub now_unix: u64,
     /// The lowest fee a contract operation may pay.
     pub min_fee: Amount,
-    /// The supply floor in force ([`ProtocolRules::legacy_supply_floor_bps`]), which decides how a fee
+    /// The supply floor in force ([`ProtocolRules::supply_line`]), which decides how a fee
     /// is split when it is charged ([`charge_split`]).
     pub legacy_supply_floor_bps: u16,
     pub hybrid_accounts_only: bool,
@@ -248,7 +250,7 @@ impl Ctx {
 }
 
 /// How a fee is split when it is charged, under the supply floor in force
-/// ([`ProtocolRules::legacy_supply_floor_bps`]). Without a supply floor the record that charges it burns
+/// ([`ProtocolRules::supply_line`]). Without a supply floor the record that charges it burns
 /// its burned share at once ([`FeeSplit::compute`]); with one nothing burns yet and the whole fee
 /// waits for the seal, which takes the burn or, below the floor, sends it to the Endurance Pool
 /// ([`FeeSplit::charged_for_seal`], `docs/LONG_TERM_SUSTAINABILITY.md` #16). Every operation that
@@ -311,6 +313,14 @@ pub fn minimum_fee_for_weight(
 /// Computes the weight-scaled minimum fee for `req` using its canonical encoded size hint (`SR-19`).
 pub fn weight_min_fee(req: &NodeRpcRequest, ctx: &Ctx) -> Amount {
     consensus_dispatch::weight_scaled_fee(req, ctx.min_fee.bits())
+}
+
+/// Computes the canonical weight-scaled minimum fee for an encoded payload of `encoded_wire_len`
+/// bytes: `ceil(max(encoded_wire_len, 1) / 512) * ctx.min_fee` (`SR-19`, `HI-10`).
+#[inline]
+pub(crate) fn weight_min_fee_for_bytes(encoded_wire_len: usize, ctx: &Ctx) -> Amount {
+    let units = (encoded_wire_len.max(1) as u64).div_ceil(512).max(1);
+    Amount::from_bits(ctx.min_fee.bits().saturating_mul(u128::from(units)))
 }
 
 /// Verifies `fee >= weight_min_fee(req, ctx)`.
@@ -565,7 +575,9 @@ pub fn execute(
         NodeRpcRequest::FreeDailyTransfer { .. } => {
             free_transfers::transfer(chain, req, state, ctx)
         }
-        NodeRpcRequest::PoolLiquidity { .. } => amm_pools::pool_liquidity(chain, req, state, ctx),
+        NodeRpcRequest::PoolLiquidity { .. } | NodeRpcRequest::PoolLiquidityWithCurve { .. } => {
+            amm_pools::pool_liquidity(chain, req, state, ctx)
+        }
         NodeRpcRequest::CreateHeldPayment { .. } => held_payments::create(chain, req, state, ctx),
         NodeRpcRequest::ClaimOrReclaimHeldPayment { .. } => {
             held_payments::claim_or_reclaim(chain, req, state, ctx)
@@ -701,50 +713,11 @@ pub fn execute(
             pq_pool::submit_emergency_pool_exit(chain, req, state, ctx)
                 .unwrap_or_else(|_| reject(state, *tx_id, pq_pool::CorruptFrontier::MESSAGE))
         }
+        NodeRpcRequest::ReviveArchivedAccount { .. } => {
+            consensus_dispatch::execute_revive_archived_account_request(chain, req, state)
+        }
         _ => return None,
     })
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "renamed to `smart_order_router`")]
-pub mod best_price_swap {
-    pub use super::smart_order_router::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "renamed to `cosigner_cancel`")]
-pub mod cancel_copilot {
-    pub use super::cosigner_cancel::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "renamed to `cheques`")]
-pub mod checks {
-    pub use super::cheques::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "renamed to `inheritance`")]
-pub mod legacy_policy {
-    pub use super::inheritance::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "renamed to `session_keys`")]
-pub mod limited_keys {
-    pub use super::session_keys::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "renamed to `amm_pools`")]
-pub mod liquidity_pools {
-    pub use super::amm_pools::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "renamed to `metered_cheques`")]
-pub mod metered_checks {
-    pub use super::metered_cheques::*;
 }
 
 #[cfg(test)]

@@ -342,7 +342,7 @@ impl OfflinePayment {
     }
 
     /// `xcroffline1_<url-safe base64>`: about 7,400 characters, shown as a sequence of QR codes
-    /// ([`crate::text_parts`]).
+    /// ([`crate::multipart_qr`]).
     pub fn to_text(&self) -> String {
         let mut s = String::from(OFFLINE_PAYMENT_PREFIX);
         s.push_str(&b64url_encode(&self.encode()));

@@ -141,6 +141,8 @@ impl LedgerState {
         } else {
             self.htlcs.remove(&eid)
         };
+        let new_stored = is_open.then(|| self.htlcs.get(&eid).cloned()).flatten();
+        self.adjust_htlc_indices(old.as_ref(), new_stored.as_ref());
         if is_open && old.is_none() {
             self.insert_nullifier_mem(marker, update_acc);
         }
@@ -148,8 +150,10 @@ impl LedgerState {
             .as_ref()
             .filter(|o| o.status == 0)
             .map_or(0, |o| o.amount.bits());
-        self.locked_contracts_total_bits =
-            self.locked_contracts_total_bits - old_locked + new_locked;
+        self.locked_contracts_total_bits = self
+            .locked_contracts_total_bits
+            .saturating_sub(old_locked)
+            .saturating_add(new_locked);
         if update_acc {
             let old_h = old.as_ref().filter(|o| o.status == 0).map(htlc_leaf_hash);
             self.state_tree.replace(old_h.as_ref(), new_h);

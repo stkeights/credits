@@ -101,16 +101,58 @@ pub(crate) fn decode_btc_header_chain(bytes: &[u8], pos: &mut usize) -> Option<V
     Some(headers.to_vec())
 }
 
+/// High bit set on `ComputeShare` work tag when optional `S2-2.3` (`extra_nonce != 0`) or
+/// `S2-4.1` (`release_digest.is_some()`) extension trailer follows the work payload.
+/// Shares with `(extra_nonce == 0, release_digest == None)` omit this bit and emit exact legacy bytes.
+const SHARE_WORK_TAG_EXT_BIT: u8 = 0x80;
+/// Bit 0 of the `ComputeShare` extension flags byte: non-zero `extra_nonce: u64` follows (8 B LE).
+const SHARE_EXT_FLAG_EXTRA_NONCE: u8 = 0x01;
+/// Bit 1 of the `ComputeShare` extension flags byte: `release_digest: Hash32` follows (32 B).
+const SHARE_EXT_FLAG_RELEASE_DIGEST: u8 = 0x02;
+/// Mask of all defined bits in the `ComputeShare` extension flags byte.
+const SHARE_EXT_FLAGS_MASK: u8 = SHARE_EXT_FLAG_EXTRA_NONCE | SHARE_EXT_FLAG_RELEASE_DIGEST;
+
+#[inline]
+const fn share_ext_flags(share: &ComputeShare) -> u8 {
+    let mut flags = 0u8;
+    if share.extra_nonce != 0 {
+        flags |= SHARE_EXT_FLAG_EXTRA_NONCE;
+    }
+    if share.release_digest.is_some() {
+        flags |= SHARE_EXT_FLAG_RELEASE_DIGEST;
+    }
+    flags
+}
+
+#[inline]
+const fn share_ext_encoded_len(share: &ComputeShare) -> usize {
+    let flags = share_ext_flags(share);
+    if flags == 0 {
+        return 0;
+    }
+    1 + if (flags & SHARE_EXT_FLAG_EXTRA_NONCE) != 0 {
+        8
+    } else {
+        0
+    } + if (flags & SHARE_EXT_FLAG_RELEASE_DIGEST) != 0 {
+        32
+    } else {
+        0
+    }
+}
+
 #[inline]
 pub(super) const fn work_encoded_len(share: &ComputeShare) -> usize {
     // A reward address (work tags 6 and 7) follows the work. `EdgeRelay` and the retired
-    // earn-only work can't carry one.
+    // earn-only work can't carry one. Optional extended fields (`extra_nonce`, `release_digest`)
+    // follow when `SHARE_WORK_TAG_EXT_BIT` is set.
     let reward = if share.reward.is_some() { 32 } else { 0 };
+    let ext = share_ext_encoded_len(share);
     match share.work {
-        WorkProof::CpuVm { .. } => 1 + 8 + 32 + reward,
-        WorkProof::RecursiveZkState { .. } => 1 + 4 + 8 + 32 + 32 + reward,
-        WorkProof::EdgeRelay { .. } => 1 + 4 + 32,
-        WorkProof::EarnOnlyCpu { .. } => 1 + 8 + 32,
+        WorkProof::CpuVm { .. } => 1 + 8 + 32 + reward + ext,
+        WorkProof::RecursiveZkState { .. } => 1 + 4 + 8 + 32 + 32 + reward + ext,
+        WorkProof::EdgeRelay { .. } => 1 + 4 + 32 + ext,
+        WorkProof::EarnOnlyCpu { .. } => 1 + 8 + 32 + ext,
     }
 }
 
@@ -166,9 +208,15 @@ pub(super) fn try_encode_share(share: &ComputeShare, out: &mut Vec<u8>) -> Resul
     }
     out.extend_from_slice(&share.verified_weight.to_le_bytes());
     out.extend_from_slice(&share.signal_bits.to_le_bytes());
+    let ext_flags = share_ext_flags(share);
+    let ext_bit = if ext_flags != 0 {
+        SHARE_WORK_TAG_EXT_BIT
+    } else {
+        0
+    };
     match &share.work {
         WorkProof::CpuVm { nonce, digest } => {
-            out.push(if share.reward.is_some() { 6 } else { 1 });
+            out.push((if share.reward.is_some() { 6 } else { 1 }) | ext_bit);
             out.extend_from_slice(&nonce.to_le_bytes());
             out.extend_from_slice(digest.as_bytes());
             if let Some(reward) = &share.reward {
@@ -181,7 +229,7 @@ pub(super) fn try_encode_share(share: &ComputeShare, out: &mut Vec<u8>) -> Resul
             state_root,
             proof_digest,
         } => {
-            out.push(if share.reward.is_some() { 7 } else { 4 });
+            out.push((if share.reward.is_some() { 7 } else { 4 }) | ext_bit);
             out.extend_from_slice(&verified_tx_count.to_le_bytes());
             out.extend_from_slice(&zk_nonce.to_le_bytes());
             out.extend_from_slice(state_root.as_bytes());
@@ -198,7 +246,7 @@ pub(super) fn try_encode_share(share: &ComputeShare, out: &mut Vec<u8>) -> Resul
                 out.truncate(start);
                 return Err(WireError::InvalidDiscriminant(3));
             }
-            out.push(3);
+            out.push(3 | ext_bit);
             out.extend_from_slice(&relayed_packets.to_le_bytes());
             out.extend_from_slice(receipt_root.as_bytes());
         }
@@ -207,9 +255,18 @@ pub(super) fn try_encode_share(share: &ComputeShare, out: &mut Vec<u8>) -> Resul
                 out.truncate(start);
                 return Err(WireError::InvalidDiscriminant(5));
             }
-            out.push(5);
+            out.push(5 | ext_bit);
             out.extend_from_slice(&nonce.to_le_bytes());
             out.extend_from_slice(digest.as_bytes());
+        }
+    }
+    if ext_flags != 0 {
+        out.push(ext_flags);
+        if share.extra_nonce != 0 {
+            out.extend_from_slice(&share.extra_nonce.to_le_bytes());
+        }
+        if let Some(release_digest) = &share.release_digest {
+            out.extend_from_slice(release_digest.as_bytes());
         }
     }
     Ok(())
@@ -227,10 +284,16 @@ pub(super) fn encode_share(share: &ComputeShare, out: &mut Vec<u8>) {
     }
     out.extend_from_slice(&share.verified_weight.to_le_bytes());
     out.extend_from_slice(&share.signal_bits.to_le_bytes());
+    let ext_flags = share_ext_flags(share);
+    let ext_bit = if ext_flags != 0 {
+        SHARE_WORK_TAG_EXT_BIT
+    } else {
+        0
+    };
     match &share.work {
         // Work committing to a reward address has tags of its own (6 and 7), followed by it.
         WorkProof::CpuVm { nonce, digest } => {
-            out.push(if share.reward.is_some() { 6 } else { 1 });
+            out.push((if share.reward.is_some() { 6 } else { 1 }) | ext_bit);
             out.extend_from_slice(&nonce.to_le_bytes());
             out.extend_from_slice(digest.as_bytes());
             if let Some(reward) = &share.reward {
@@ -243,7 +306,7 @@ pub(super) fn encode_share(share: &ComputeShare, out: &mut Vec<u8>) {
             state_root,
             proof_digest,
         } => {
-            out.push(if share.reward.is_some() { 7 } else { 4 });
+            out.push((if share.reward.is_some() { 7 } else { 4 }) | ext_bit);
             out.extend_from_slice(&verified_tx_count.to_le_bytes());
             out.extend_from_slice(&zk_nonce.to_le_bytes());
             out.extend_from_slice(state_root.as_bytes());
@@ -258,14 +321,23 @@ pub(super) fn encode_share(share: &ComputeShare, out: &mut Vec<u8>) {
             relayed_packets,
             receipt_root,
         } => {
-            out.push(3);
+            out.push(3 | ext_bit);
             out.extend_from_slice(&relayed_packets.to_le_bytes());
             out.extend_from_slice(receipt_root.as_bytes());
         }
         WorkProof::EarnOnlyCpu { nonce, digest } => {
-            out.push(5);
+            out.push(5 | ext_bit);
             out.extend_from_slice(&nonce.to_le_bytes());
             out.extend_from_slice(digest.as_bytes());
+        }
+    }
+    if ext_flags != 0 {
+        out.push(ext_flags);
+        if share.extra_nonce != 0 {
+            out.extend_from_slice(&share.extra_nonce.to_le_bytes());
+        }
+        if let Some(release_digest) = &share.release_digest {
+            out.extend_from_slice(release_digest.as_bytes());
         }
     }
 }
@@ -281,8 +353,10 @@ pub(super) fn decode_share(bytes: &[u8], pos: &mut usize) -> Option<ComputeShare
     let signal_bits = take_u32(bytes, pos)?;
     let w_tag = *bytes.get(*pos)?;
     *pos += 1;
+    let has_ext = (w_tag & SHARE_WORK_TAG_EXT_BIT) != 0;
+    let base_tag = w_tag & !SHARE_WORK_TAG_EXT_BIT;
     let mut reward = None;
-    let work = match w_tag {
+    let work = match base_tag {
         1 => WorkProof::CpuVm {
             nonce: take_u64(bytes, pos)?,
             digest: Hash32::from_bytes(take32(bytes, pos)?),
@@ -323,6 +397,30 @@ pub(super) fn decode_share(bytes: &[u8], pos: &mut usize) -> Option<ComputeShare
         }
         _ => return None,
     };
+    let (extra_nonce, release_digest) = if has_ext {
+        let ext_flags = *bytes.get(*pos)?;
+        *pos += 1;
+        if ext_flags == 0 || (ext_flags & !SHARE_EXT_FLAGS_MASK) != 0 {
+            return None;
+        }
+        let extra_nonce = if (ext_flags & SHARE_EXT_FLAG_EXTRA_NONCE) != 0 {
+            let value = take_u64(bytes, pos)?;
+            if value == 0 {
+                return None;
+            }
+            value
+        } else {
+            0
+        };
+        let release_digest = if (ext_flags & SHARE_EXT_FLAG_RELEASE_DIGEST) != 0 {
+            Some(Hash32::from_bytes(take32(bytes, pos)?))
+        } else {
+            None
+        };
+        (extra_nonce, release_digest)
+    } else {
+        (0, None)
+    };
     Some(ComputeShare {
         id,
         epoch,
@@ -334,6 +432,8 @@ pub(super) fn decode_share(bytes: &[u8], pos: &mut usize) -> Option<ComputeShare
         reward,
         vrf_anchor,
         shard_id,
+        extra_nonce,
+        release_digest,
     })
 }
 

@@ -150,6 +150,8 @@ impl<T, C: Codec<T> + Fixed> Codec<Vec<T>> for Many<C> {
 pub const ACCOUNTS: Many<(Addr, Amt)> = Many((Addr, Amt));
 /// Token balances a record sets: `(owner, asset, units)`.
 pub const ASSETS: Many<(Addr, Hash, U64)> = Many((Addr, Hash, U64));
+/// AMM LP share balances a record sets: `(owner, pool_key, shares_u128)` (`S2-5.1`).
+pub const LP_SHARES: Many<(Addr, Hash, U128)> = Many((Addr, Hash, U128));
 
 /// How many items to sample for a counted list of at most `max`.
 fn sample_count(s: &mut Sampler, max: usize) -> usize {
@@ -175,38 +177,32 @@ macro_rules! counted_list {
                     <$int>::MAX as usize
                 }
             }
+            #[inline]
+            const fn checked_count_prefix(&self, len: usize) -> Result<$int, WireError> {
+                let max = self.effective_max();
+                if len > max {
+                    return Err(WireError::LengthOverflow { len, max });
+                }
+                if len > (<$int>::MAX as usize) {
+                    return Err(WireError::LengthOverflow { len, max });
+                }
+                Ok(len as $int)
+            }
         }
         impl<T, C: Codec<T>> Codec<Vec<T>> for $name<C> {
             fn put(&self, value: &Vec<T>, out: &mut Vec<u8>) {
-                let max = self.effective_max();
-                assert!(
-                    value.len() <= max,
-                    "{} length {} exceeds maximum {}",
-                    stringify!($name),
-                    value.len(),
-                    max
-                );
-                let count = <$int>::try_from(value.len())
-                    .expect(concat!(stringify!($name), " length overflows count prefix"));
-                $count.put(&count, out);
-                for item in value {
-                    self.1.put(item, out);
+                match self.checked_count_prefix(value.len()) {
+                    Ok(count) => {
+                        $count.put(&count, out);
+                        for item in value {
+                            self.1.put(item, out);
+                        }
+                    }
+                    Err(err) => panic!(concat!(stringify!($name), "::put: {}"), err),
                 }
             }
             fn try_put(&self, value: &Vec<T>, out: &mut Vec<u8>) -> Result<(), WireError> {
-                let max = self.effective_max();
-                if value.len() > max {
-                    return Err(WireError::LengthOverflow {
-                        len: value.len(),
-                        max,
-                    });
-                }
-                let Ok(count) = <$int>::try_from(value.len()) else {
-                    return Err(WireError::LengthOverflow {
-                        len: value.len(),
-                        max,
-                    });
-                };
+                let count = self.checked_count_prefix(value.len())?;
                 let start = out.len();
                 $count.put(&count, out);
                 for item in value {
@@ -426,15 +422,6 @@ impl Codec<u8> for AtMost {
         (s.next() % (u64::from(self.0) + 1)) as u8
     }
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `ACCOUNTS` (docs/NAMING_MIGRATION.md)"
-)]
-pub const POCKETS: Many<(Addr, Amt)> = ACCOUNTS;
-// xcr-rename: keep-end
 
 #[cfg(test)]
 mod state_09_tests {

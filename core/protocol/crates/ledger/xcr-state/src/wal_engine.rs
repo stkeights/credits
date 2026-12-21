@@ -124,6 +124,8 @@ pub enum WalEngineError<E = Infallible> {
     NoStageOpen,
     /// Frame encoding failed size limits or decode round-trip verification.
     FrameEncodeFailed,
+    /// WAL sequence counter reached `u64::MAX` (`S3-14`: fail closed instead of saturating).
+    SequenceOverflow,
     /// The underlying [`WalByteSink`] failed to persist or sync WAL bytes.
     Sink(E),
 }
@@ -144,6 +146,7 @@ impl<E> WalEngineError<E> {
             Self::StageAlreadyOpen => WalEngineError::StageAlreadyOpen,
             Self::NoStageOpen => WalEngineError::NoStageOpen,
             Self::FrameEncodeFailed => WalEngineError::FrameEncodeFailed,
+            Self::SequenceOverflow => WalEngineError::SequenceOverflow,
             Self::Sink(e) => WalEngineError::Sink(f(e)),
         }
     }
@@ -185,6 +188,9 @@ impl<E: fmt::Display> fmt::Display for WalEngineError<E> {
             Self::StageAlreadyOpen => f.write_str("a staged WAL operation is already open"),
             Self::NoStageOpen => f.write_str("no staged WAL operation is open"),
             Self::FrameEncodeFailed => f.write_str("WAL record frame encoding failed"),
+            Self::SequenceOverflow => {
+                f.write_str("WAL sequence counter overflow (u64::MAX exhausted)")
+            }
             Self::Sink(e) => write!(f, "WAL sink error: {e}"),
         }
     }
@@ -1290,19 +1296,18 @@ impl WalEngine {
         // Route 1: Staged operation (validated + encoded, applied to in-memory state via stage
         // undo log without touching group or sink until `commit_stage_into`).
         if self.staged_op.is_some() {
-            let base_seq = self.next_staged_seq();
+            let mut staged_seq = self.next_staged_seq();
             self.write_buf.clear();
-            for (idx, rec) in records.iter().enumerate() {
-                if encode_wal_record_frame_into(
-                    rec,
-                    base_seq.saturating_add(idx as u64),
-                    &mut self.write_buf,
-                )
-                .is_err()
-                {
+            for rec in &records {
+                if encode_wal_record_frame_into(rec, staged_seq, &mut self.write_buf).is_err() {
                     self.write_buf.clear();
                     return Err(WalEngineError::FrameEncodeFailed);
                 }
+                let Some(next_s) = staged_seq.checked_add(1) else {
+                    self.write_buf.clear();
+                    return Err(WalEngineError::SequenceOverflow);
+                };
+                staged_seq = next_s;
             }
             if let Some(staged) = self.staged_op.as_mut() {
                 for rec in records {
@@ -1326,7 +1331,11 @@ impl WalEngine {
                 self.write_buf.clear();
                 return Err(WalEngineError::FrameEncodeFailed);
             }
-            seq = seq.saturating_add(1);
+            let Some(next_s) = seq.checked_add(1) else {
+                self.write_buf.clear();
+                return Err(WalEngineError::SequenceOverflow);
+            };
+            seq = next_s;
         }
 
         // Route 2: Open atomic group (buffered frames + tracked by `group.undo`).
@@ -1393,13 +1402,17 @@ impl WalEngine {
             self.write_buf.clear();
             return Err(WalEngineError::FrameEncodeFailed);
         }
+        let Some(next_seq) = seq.checked_add(1) else {
+            self.write_buf.clear();
+            return Err(WalEngineError::SequenceOverflow);
+        };
         if let Some(group) = self.pending_group.as_mut() {
             group.frames.extend_from_slice(&self.write_buf);
             group.record_count = group.record_count.saturating_add(1);
             group
                 .undo
                 .apply_snapshot_record(&mut self.state, record, true);
-            self.next_seq = seq.saturating_add(1);
+            self.next_seq = next_seq;
             return Ok(seq);
         }
         sink.append_bytes(&self.write_buf, sync_now)
@@ -1410,7 +1423,7 @@ impl WalEngine {
             self.unflushed_count = self.unflushed_count.saturating_add(1);
         }
         self.state.apply_snapshot_record(record, true);
-        self.next_seq = seq.saturating_add(1);
+        self.next_seq = next_seq;
         Ok(seq)
     }
 
@@ -1480,7 +1493,12 @@ impl WalEngine {
                 staged.undo.rollback(&mut self.state);
                 return Err(WalEngineError::FrameEncodeFailed);
             }
-            seq = seq.saturating_add(1);
+            let Some(next_s) = seq.checked_add(1) else {
+                self.write_buf.clear();
+                staged.undo.rollback(&mut self.state);
+                return Err(WalEngineError::SequenceOverflow);
+            };
+            seq = next_s;
         }
 
         // If an atomic group is open, roll back `staged.undo` and re-apply through `group.undo`
@@ -1781,7 +1799,7 @@ fn is_inside_torn_outer_blob(
                 return false;
             }
             let sig_len = u16::from_le_bytes([bytes[sig_hdr], bytes[sig_hdr + 1]]) as usize;
-            if sig_len > xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES {
+            if sig_len > xcr_crypto::MAX_AGILE_SIG_BYTES {
                 return false;
             }
             let Some(sig_end) = sig_start.checked_add(sig_len) else {
@@ -3005,5 +3023,75 @@ mod tests {
             if seq == 2 { Err("stop-at-2") } else { Ok(()) }
         });
         assert_eq!(cb_err, Err(WalStreamError::Callback("stop-at-2")));
+    }
+
+    #[test]
+    fn s3_14_wal_engine_fails_closed_on_sequence_overflow() {
+        let mut engine = WalEngine::new_empty();
+        engine.next_seq = u64::MAX;
+        let mut sink = MemWalSink::new_initialized();
+        let bytes_before = sink.bytes.len();
+        let root_before = engine.state().state_merkle_root();
+        let rec = WalRecord::OpenSeal {
+            epoch: xcr_primitives::EpochId(1),
+            time_unix: 1_800_000_000,
+        };
+        let err = engine
+            .validate_and_append(&mut sink, rec, true)
+            .unwrap_err();
+        assert_eq!(err, WalEngineError::SequenceOverflow);
+        assert_eq!(sink.bytes.len(), bytes_before);
+        assert_eq!(engine.next_seq(), u64::MAX);
+        assert_eq!(engine.state().state_merkle_root(), root_before);
+    }
+
+    #[test]
+    fn upsert_swap_offer_roundtrips_slh_dsa_256s_sized_signature_through_wal_engine() {
+        use xcr_contracts::atomic_swap_offers::AtomicSwapOffer;
+        use xcr_crypto::{Keypair, SignatureScheme};
+        use xcr_primitives::Amount;
+
+        let mut maker_kp = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x92; 32]);
+        let slh_sig = maker_kp
+            .sign_self_contained(b"XCR.TEST.SWAP_OFFER.SLH_DSA_256S")
+            .expect("SLH-DSA-256s signs self-contained")
+            .to_bytes();
+        assert_eq!(slh_sig.len(), 29_857);
+
+        let offer = AtomicSwapOffer {
+            offer_id: Hash32([0x55; 32]),
+            maker_address: maker_kp.address(),
+            maker_pubkey: maker_kp.public_key(),
+            xcr_amount: Amount::from_credits(10).unwrap(),
+            counter_asset: alloc::string::String::from("BTC"),
+            counter_amount: alloc::string::String::from("0.01"),
+            hashlock: Hash32([0x66; 32]),
+            timelock_secs: 7_200,
+            expiry_unix: 1_900_000_000,
+            signature_bytes: slh_sig.clone(),
+        };
+        let rec = WalRecord::UpsertSwapOffer {
+            offer: offer.clone(),
+        };
+        let encoded = rec
+            .try_to_tagged_bytes()
+            .expect("SLH-DSA swap offer encodes");
+        assert_eq!(WalRecord::from_tagged_bytes(&encoded), Some(rec.clone()));
+
+        let mut engine = WalEngine::new_empty();
+        let mut sink = MemWalSink::new_initialized();
+        engine
+            .validate_and_append(&mut sink, rec, true)
+            .expect("WAL append of SLH-DSA swap offer succeeds");
+        let replayed =
+            WalEngine::from_replayed_wal_bytes(&sink.bytes, None).expect("WAL replay succeeds");
+        assert_eq!(
+            replayed.engine.state().swap_offers.get(&offer.offer_id),
+            Some(&offer)
+        );
+        assert_eq!(
+            replayed.engine.state().state_merkle_root(),
+            engine.state().state_merkle_root()
+        );
     }
 }

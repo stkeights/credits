@@ -1,3 +1,37 @@
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
 //! Every accept, refuse, and numeric decision in this crate, on fixed inputs.
 //!
 //! Mining uses the devnet virtual machine at one leading-zero bit, so a share appears after a
@@ -7,8 +41,6 @@ use alloc::sync::Arc;
 
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
 
-#[allow(deprecated)]
-use crate::difficulty::DynamicDifficultyController;
 use crate::difficulty::digest_difficulty_q8;
 use crate::epoch_dag::EpochShareDag;
 use crate::share::{
@@ -23,7 +55,8 @@ use crate::zk_fold_vm::{
 };
 use crate::{INITIAL_EPOCH_EMISSION_BITS, TAIL_EPOCH_EMISSION_BITS};
 use crate::{
-    canonical_cpu_share_weight, canonical_cpu_share_weight_at_q8, canonical_zk_share_weight,
+    canonical_cpu_share_weight, canonical_cpu_share_weight_at_q8,
+    canonical_cpu_share_weight_at_q8_with_baseline, canonical_zk_share_weight,
     execute_zk_fold_from_context, execute_zk_fold_vm, fold_digests_match_pins,
     zk_fold_context_hash,
 };
@@ -34,8 +67,11 @@ impl ZkStateVerifier for ProbeAcceptAllZkVerifier {
     fn verify_state_proof(
         &self,
         _epoch: EpochId,
+        _worker: &Address,
         _state_root: &Hash32,
         _verified_tx_count: u32,
+        _signal_bits: u32,
+        _release_digest: Option<&Hash32>,
         _proof_digest: &Hash32,
     ) -> bool {
         true
@@ -65,7 +101,7 @@ fn zk_fold_stark_line() -> Result<String, String> {
     let prover = Address::from_bytes([0x39; 32]);
     let txs = [Hash32([0xa1; 32]), Hash32([0xa2; 32]), Hash32([0xa3; 32])];
 
-    let batch = ZkFoldBatchProof::prove(epoch, seed, prev_root, &txs)
+    let batch = ZkFoldBatchProof::prove(epoch, prover, seed, prev_root, &txs, 0, None)
         .ok_or_else(|| "ponc.zk_fold_stark failed to prove 3-tx Suite-0x02 STARK".to_owned())?;
     if !batch.verify() {
         return Err("ponc.zk_fold_stark honest Suite-0x02 STARK proof failed to verify".into());
@@ -129,8 +165,11 @@ fn zk_fold_stark_line() -> Result<String, String> {
         })?;
     if !verifier.verify_state_proof(
         epoch,
+        &prover,
         &batch.new_state_root,
         batch.verified_tx_count,
+        0,
+        None,
         &share_proof.proof_digest,
     ) {
         return Err("ponc.zk_fold_stark CanonicalZkFoldVerifier failed verify_state_proof".into());
@@ -157,6 +196,8 @@ fn zk_fold_stark_line() -> Result<String, String> {
         reward: None,
         vrf_anchor: [0u8; 32],
         shard_id: 0,
+        extra_nonce: 0,
+        release_digest: None,
     };
     if dag.submit_share(share.clone()) != Err(ShareError::InvalidZkProof) {
         return Err("ponc.zk_fold_stark accepted a bare ZK share without a STARK proof".into());
@@ -226,7 +267,6 @@ fn forwarding_pay_line() -> Result<String, String> {
     )
 }
 
-#[allow(deprecated)]
 fn difficulty_line() -> Result<String, String> {
     let zero = Hash32::ZERO;
     let mut ff = Hash32([0xff; 32]);
@@ -243,70 +283,42 @@ fn difficulty_line() -> Result<String, String> {
     if !(DIFFICULTY_Q8_ONE_BIT..2 * DIFFICULTY_Q8_ONE_BIT).contains(&one_bit) {
         return Err("ponc.difficulty a one-bit digest was outside that band".into());
     }
-    if !(low < one_bit && one_bit < high) {
+    let mut exact_one = Hash32([0x00; 32]);
+    exact_one.0[0] = 0x40; // 1 leading zero, followed by 0s -> highest score in the 1-bit band
+    let one_bit_top = digest_difficulty_q8(&exact_one);
+    if one_bit_top != 2 * DIFFICULTY_Q8_ONE_BIT - 1 {
+        return Err("ponc.difficulty the top of the one-bit band drifted".into());
+    }
+    if !(low < one_bit && one_bit < one_bit_top && one_bit_top < high) {
         return Err("ponc.difficulty the scores were not strictly ordered".into());
     }
 
-    let mut quiet = DynamicDifficultyController::new(0, 0);
-    if quiet.floor_q8() != 0 || quiet.current_q8() != 0 {
-        return Err("ponc.difficulty a zero floor did not start at zero".into());
+    // Verify integer boundary alignment across 0..32 bits and silence-decay weight invariance.
+    for k in 0..32usize {
+        let mut easiest = [0xffu8; 32];
+        for bit in 0..k {
+            easiest[bit >> 3] &= !(1u8 << (7 - (bit & 7)));
+        }
+        if digest_difficulty_q8(&Hash32(easiest)) != (k as u32) * DIFFICULTY_Q8_ONE_BIT {
+            return Err("ponc.difficulty integer boundary alignment drifted".into());
+        }
     }
-    if quiet.observe_sealed_epoch(192) != 0 {
-        return Err("ponc.difficulty a sealed epoch on its target moved the score".into());
+    if EMERGENCY_MIN_DIFFICULTY_Q8 != 3 * DIFFICULTY_Q8_ONE_BIT {
+        return Err("ponc.difficulty emergency silence floor drifted".into());
     }
-    if quiet.observe_sealed_epoch(193) != 1 {
-        return Err("ponc.difficulty one share over the target did not step up by one".into());
-    }
-    if quiet.observe_sealed_epoch(0) != 0 {
-        return Err("ponc.difficulty a silent epoch did not step back down to the floor".into());
-    }
-
-    let mut steered = DynamicDifficultyController::new(1, 1);
-    if steered.current_q8() != DIFFICULTY_Q8_ONE_BIT || steered.floor_q8() != DIFFICULTY_Q8_ONE_BIT
-    {
-        return Err("ponc.difficulty a one-bit controller did not start on that floor".into());
-    }
-    if steered.observe_sealed_epoch(1) != DIFFICULTY_Q8_ONE_BIT {
-        return Err("ponc.difficulty an epoch on a target of one moved the score".into());
-    }
-    if steered.observe_sealed_epoch(2) != DIFFICULTY_Q8_ONE_BIT + 8 {
-        return Err("ponc.difficulty a flood did not take the largest upward step".into());
-    }
-    if steered.observe_sealed_epoch(0) != DIFFICULTY_Q8_ONE_BIT + 2 {
-        return Err("ponc.difficulty a drought did not take the largest downward step".into());
-    }
-    if steered.effective_q8_for_elapsed_intervals(0) != steered.current_q8() {
-        return Err("ponc.difficulty zero extra silence changed the live score".into());
-    }
-    steered.sync_floor_zero_bits(10);
-    if steered.floor_q8() != 10 * DIFFICULTY_Q8_ONE_BIT
-        || steered.current_q8() != 10 * DIFFICULTY_Q8_ONE_BIT
-    {
-        return Err("ponc.difficulty raising the floor did not lift the live score".into());
-    }
-    if steered.observe_sealed_epoch(100) != 10 * DIFFICULTY_Q8_ONE_BIT + 8 {
-        return Err("ponc.difficulty a flood after a floor change did not step up by eight".into());
-    }
-    let decayed = steered.effective_q8_for_elapsed_intervals(1);
-    if decayed != steered.current_q8() - DIFFICULTY_Q8_ONE_BIT {
-        return Err("ponc.difficulty one silent interval did not drop a whole bit".into());
-    }
-    if steered.effective_q8_for_elapsed_intervals(256) != EMERGENCY_MIN_DIFFICULTY_Q8 {
-        return Err("ponc.difficulty a long silence did not stop at the emergency floor".into());
-    }
-    let before = steered.current_q8();
-    steered.sync_floor_zero_bits(1);
-    if steered.current_q8() != before || steered.floor_q8() != DIFFICULTY_Q8_ONE_BIT {
-        return Err("ponc.difficulty lowering the floor pulled the live score down".into());
+    let base_q8 = 10 * DIFFICULTY_Q8_ONE_BIT;
+    let mut d12 = [0u8; 32];
+    d12[1] = 0x08; // 12 leading zero bits
+    let w_before = canonical_cpu_share_weight_at_q8_with_baseline(&Hash32(d12), base_q8, base_q8);
+    let w_after = canonical_cpu_share_weight_at_q8_with_baseline(
+        &Hash32(d12),
+        EMERGENCY_MIN_DIFFICULTY_Q8,
+        base_q8,
+    );
+    if w_before == 0 || w_before != w_after {
+        return Err("ponc.difficulty silence decay shifted an already-mined share weight".into());
     }
     let cap = 250 * DIFFICULTY_Q8_ONE_BIT;
-    let mut capped = DynamicDifficultyController::new(1, 1);
-    for _ in 0..8_000 {
-        capped.observe_sealed_epoch(1_000);
-    }
-    if capped.current_q8() != cap || capped.observe_sealed_epoch(1_000) != cap {
-        return Err("ponc.difficulty the upward cap was not held".into());
-    }
 
     Ok(format!(
         "ponc.difficulty zero_digest_q8={high} ff_digest_q8={low} cap_q8={cap} silence=emergency"
@@ -627,6 +639,8 @@ fn share_line() -> Result<String, String> {
         reward: None,
         vrf_anchor: [0u8; 32],
         shard_id: 0,
+        extra_nonce: 0,
+        release_digest: None,
     };
     if !matches!(fresh.submit_share(forged), Err(ShareError::InvalidDigest)) {
         return Err(
@@ -663,6 +677,8 @@ fn share_line() -> Result<String, String> {
         reward: None,
         vrf_anchor: [0u8; 32],
         shard_id: 0,
+        extra_nonce: 0,
+        release_digest: None,
     };
     if edge.has_canonical_id() {
         return Err("ponc.share an edge-relay share reported a canonical id".into());

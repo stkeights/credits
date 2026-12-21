@@ -173,16 +173,19 @@ impl Drop for ZeroizeBytesMatrix {
     }
 }
 
-fn commit_rows<E: FieldElement, M: DigestTree>(
+fn commit_rows<E: FieldElement + Default, M: DigestTree>(
     cols: &[Vec<E>],
     lde: usize,
 ) -> (M, ZeroizeBytesMatrix) {
     let half = lde / 2;
     let leaves = ZeroizeBytesMatrix(par_ranges(half, 256, |r| {
         r.map(|j| {
-            let lo: Vec<E> = cols.iter().map(|c| c[j]).collect();
-            let hi: Vec<E> = cols.iter().map(|c| c[j + half]).collect();
-            row_bytes(&lo, &hi)
+            let mut lo: Vec<E> = cols.iter().map(|c| c[j]).collect();
+            let mut hi: Vec<E> = cols.iter().map(|c| c[j + half]).collect();
+            let bytes = row_bytes(&lo, &hi);
+            zeroize_slice(&mut lo);
+            zeroize_slice(&mut hi);
+            bytes
         })
         .collect()
     }));
@@ -307,17 +310,18 @@ fn prove_with_backend<A: Air, B: Air, M: DigestTree, T: FiatShamirTranscript>(
     air: &A,
     trace: &[Vec<Fp>],
     params: &StarkParams,
-    seed: [u8; 32],
+    mut seed: [u8; 32],
     lie_for: Option<&B>,
     project_first_layer: bool,
 ) -> Result<RawProof<M::Digest>, StarkError> {
+    let mut rng = ZkMaskPrf { seed, counter: 0 };
+    zeroize_bytes(&mut seed);
     let lay = Layout::new(air, params)?;
     if trace.len() != lay.width || trace.iter().any(|c| c.len() != lay.rows) {
         return Err(StarkError::InvalidTrace(
             "trace shape does not match the AIR",
         ));
     }
-    let mut rng = ZkMaskPrf { seed, counter: 0 };
     let (n, lde, blowup) = (lay.n, lay.lde, params.blowup);
     let half = lde / 2;
 

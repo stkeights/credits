@@ -38,10 +38,10 @@
 //! Designed as a 100% algebraically and cryptographically independent backup STARK engine in case
 //! Goldilocks (`p = 2^64 - 2^32 + 1`), RPO-256, or SHA-256 ever weakens:
 //! - **Base field [`M31`]:** Mersenne-31 prime $p = 2^{31} - 1 = 2{,}147{,}483{,}647$.
-//! - **FFT domain field [`CM31`]:** $\mathbb{F}_{p^2} = \text{M31}[i]/(i^2 + 1)$, whose
+//! - **FFT domain field [`CM31`]:** $\mathbb{F}_{p^2} = \text{M31}\[i\]/(i^2 + 1)$, whose
 //!   multiplicative group has order $p^2 - 1 = 2^{32}(2^{30} - 1)$ (full 2-adicity `32`, enabling
 //!   standard radix-2 NTT and disjoint cosets $\gamma \cdot H_{\text{lde}}$ for $\gamma = 2 + i$).
-//! - **Challenge & FRI field [`QM31`]:** $\mathbb{F}_{p^4} = \text{CM31}[u]/(u^2 - (2 + i))$
+//! - **Challenge & FRI field [`QM31`]:** $\mathbb{F}_{p^4} = \text{CM31}\[u\]/(u^2 - (2 + i))$
 //!   (field size $(2^{31} - 1)^4 \approx 2^{124}$ — >123.99-bit algebraic soundness).
 //! - **Commitments & Fiat-Shamir:** FIPS 202 `SHAKE256` with `48`-byte (`384`-bit) digests
 //!   (`128`-bit quantum BHT collision resistance, `192`-bit quantum Grover preimage resistance),
@@ -50,9 +50,9 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Debug;
-use core::ops::{Add, AddAssign, Mul, MulAssign, Neg, Sub, SubAssign};
+use core::ops::{Add, AddAssign, Deref, DerefMut, Mul, MulAssign, Neg, Sub, SubAssign};
 
-use xcr_crypto::{Shake256, zeroize_bytes};
+use xcr_crypto::{Shake256, zeroize_bytes, zeroize_slice, zeroize_vec};
 
 use crate::par::{first_match, par_map, par_ranges};
 use crate::proof::MAX_PROOF_BYTES;
@@ -220,7 +220,7 @@ impl Neg for M31 {
     }
 }
 
-/// Quadratic extension $\text{CM31} = \text{M31}[i]/(i^2 + 1)$ (`|CM31*| = 2^32 * (2^30 - 1)`).
+/// Quadratic extension $\text{CM31} = \text{M31}\[i\]/(i^2 + 1)$ (`|CM31*| = 2^32 * (2^30 - 1)`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CM31 {
     pub re: M31,
@@ -396,7 +396,7 @@ impl Neg for CM31 {
     }
 }
 
-/// Quartic extension $\text{QM31} = \text{CM31}[u]/(u^2 - (2 + i))$ (`~124`-bit field).
+/// Quartic extension $\text{QM31} = \text{CM31}\[u\]/(u^2 - (2 + i))$ (`~124`-bit field).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct QM31 {
     pub c0: CM31,
@@ -1056,6 +1056,76 @@ impl M31MaskPrf {
 impl Drop for M31MaskPrf {
     fn drop(&mut self) {
         zeroize_bytes(&mut self.seed);
+        zeroize_slice(core::slice::from_mut(&mut self.counter));
+    }
+}
+
+/// RAII wrapper volatile-zeroizing a `Vec<T>` of field elements on drop (including early errors).
+struct ZeroizeM31Vec<T: Copy + Default>(Vec<T>);
+
+impl<T: Copy + Default> Deref for ZeroizeM31Vec<T> {
+    type Target = [T];
+    #[inline]
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+impl<T: Copy + Default> DerefMut for ZeroizeM31Vec<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.0
+    }
+}
+
+impl<T: Copy + Default> Drop for ZeroizeM31Vec<T> {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.0);
+    }
+}
+
+/// RAII wrapper volatile-zeroizing every row of a field-element matrix on drop.
+struct ZeroizeM31Matrix<T: Copy + Default>(Vec<Vec<T>>);
+
+impl<T: Copy + Default> Deref for ZeroizeM31Matrix<T> {
+    type Target = [Vec<T>];
+    #[inline]
+    fn deref(&self) -> &[Vec<T>] {
+        &self.0
+    }
+}
+
+impl<T: Copy + Default> DerefMut for ZeroizeM31Matrix<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [Vec<T>] {
+        &mut self.0
+    }
+}
+
+impl<T: Copy + Default> Drop for ZeroizeM31Matrix<T> {
+    fn drop(&mut self) {
+        for row in &mut self.0 {
+            zeroize_slice(row);
+        }
+    }
+}
+
+/// RAII wrapper volatile-zeroizing every serialized Merkle leaf byte buffer on drop.
+struct ZeroizeM31BytesMatrix(Vec<Vec<u8>>);
+
+impl Deref for ZeroizeM31BytesMatrix {
+    type Target = [Vec<u8>];
+    #[inline]
+    fn deref(&self) -> &[Vec<u8>] {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizeM31BytesMatrix {
+    fn drop(&mut self) {
+        for row in &mut self.0 {
+            zeroize_vec(row);
+        }
     }
 }
 
@@ -1505,16 +1575,19 @@ fn row_bytes<E: M31FieldElement>(lo: &[E], hi: &[E]) -> Vec<u8> {
 fn commit_paired_cols<E: M31FieldElement>(
     cols: &[Vec<E>],
     lde: usize,
-) -> (Shake256MerkleTree, Vec<Vec<u8>>) {
+) -> (Shake256MerkleTree, ZeroizeM31BytesMatrix) {
     let half = lde / 2;
-    let leaves: Vec<Vec<u8>> = par_ranges(half, 256, |r| {
+    let leaves = ZeroizeM31BytesMatrix(par_ranges(half, 256, |r| {
         r.map(|j| {
-            let lo: Vec<E> = cols.iter().map(|c| c[j]).collect();
-            let hi: Vec<E> = cols.iter().map(|c| c[j + half]).collect();
-            row_bytes(&lo, &hi)
+            let mut lo: Vec<E> = cols.iter().map(|c| c[j]).collect();
+            let mut hi: Vec<E> = cols.iter().map(|c| c[j + half]).collect();
+            let bytes = row_bytes(&lo, &hi);
+            zeroize_slice(&mut lo);
+            zeroize_slice(&mut hi);
+            bytes
         })
         .collect()
-    });
+    }));
     let tree = Shake256MerkleTree::new(par_map(&leaves, |l| hash_leaf_shake(l)));
     (tree, leaves)
 }
@@ -1532,31 +1605,36 @@ pub fn prove_m31<A: M31Air>(
     air: &A,
     trace: &[Vec<M31>],
     params: &StarkParams,
-    seed: [u8; 32],
+    mut seed: [u8; 32],
 ) -> Result<StarkProofM31, StarkError> {
+    let mut rng = M31MaskPrf { seed, counter: 0 };
+    zeroize_bytes(&mut seed);
     let lay = M31Layout::new(air, params)?;
     if trace.len() != lay.width || trace.iter().any(|c| c.len() != lay.rows) {
         return Err(StarkError::InvalidTrace(
             "trace dimensions do not match AIR",
         ));
     }
-    let mut rng = M31MaskPrf { seed, counter: 0 };
 
     // 1. Pad trace with random base-field `M31` rows for ZK so every evaluation on `H_n` stays
     //    strictly inside `M31`, interpolate over `H_n`, and LDE-evaluate on `offset * H_lde`.
-    let trace_polys: Vec<Vec<CM31>> = trace
-        .iter()
-        .map(|col| {
-            let mut padded = Vec::with_capacity(lay.n);
-            for &v in col {
-                padded.push(CM31::from_m31(v));
-            }
-            for _ in lay.rows..lay.n {
-                padded.push(CM31::from_m31(rng.m31()));
-            }
-            coset_interpolate_cm31(&padded, CM31::ONE)
-        })
-        .collect();
+    //    All witness-derived polynomials, LDEs, and composition buffers are held in volatile-
+    //    zeroizing RAII guards so secrets are scrubbed on both `Ok` and `Err` paths.
+    let trace_polys = ZeroizeM31Matrix(
+        trace
+            .iter()
+            .map(|col| {
+                let mut padded = ZeroizeM31Vec(Vec::with_capacity(lay.n));
+                for &v in col {
+                    padded.0.push(CM31::from_m31(v));
+                }
+                for _ in lay.rows..lay.n {
+                    padded.0.push(CM31::from_m31(rng.m31()));
+                }
+                coset_interpolate_cm31(&padded, CM31::ONE)
+            })
+            .collect(),
+    );
     let trace_const_terms: Vec<M31> = trace_polys
         .iter()
         .map(|p| {
@@ -1564,10 +1642,10 @@ pub fn prove_m31<A: M31Air>(
             p[0].re
         })
         .collect();
-    let trace_lde: Vec<Vec<CM31>> = par_map(&trace_polys, |p| {
+    let trace_lde = ZeroizeM31Matrix(par_map(&trace_polys, |p| {
         coset_evaluate_cm31(p, lay.offset, lay.lde)
-    });
-    let (trace_tree, _) = commit_paired_cols(&trace_lde, lay.lde);
+    }));
+    let (trace_tree, _trace_leaves) = commit_paired_cols(&trace_lde, lay.lde);
     let trace_root = trace_tree.root();
 
     let mut tr = lay.init_transcript(air, params);
@@ -1628,11 +1706,11 @@ pub fn prove_m31<A: M31Air>(
         .collect();
 
     let step_blowup = params.blowup;
-    let h_lde: Vec<QM31> = par_ranges(lay.lde, 256, |range| {
-        let mut cur = vec![CM31::ZERO; lay.width];
-        let mut next = vec![CM31::ZERO; lay.width];
+    let h_lde = ZeroizeM31Vec(par_ranges(lay.lde, 256, |range| {
+        let mut cur = ZeroizeM31Vec(vec![CM31::ZERO; lay.width]);
+        let mut next = ZeroizeM31Vec(vec![CM31::ZERO; lay.width]);
         let mut per = vec![CM31::ZERO; periodic_lde.len()];
-        let mut out = vec![CM31::ZERO; lay.num_constraints];
+        let mut out = ZeroizeM31Vec(vec![CM31::ZERO; lay.num_constraints]);
         let mut b_denoms = vec![CM31::ZERO; lay.boundaries.len()];
         range
             .map(|j| {
@@ -1646,7 +1724,7 @@ pub fn prove_m31<A: M31Air>(
                 }
                 air.evaluate(&cur, &next, &per, &mut out);
                 let mut acc = QM31::ZERO;
-                for (a, &v) in alphas.iter().zip(&out) {
+                for (a, &v) in alphas.iter().zip(out.iter()) {
                     acc += *a * QM31::from_cm31(v);
                 }
                 acc *= QM31::from_cm31(trans_num[j] * trans_den_inv[j]);
@@ -1664,17 +1742,17 @@ pub fn prove_m31<A: M31Air>(
                 acc
             })
             .collect()
-    });
+    }));
 
     // Interpolate H(X) and verify its degree is within `chunks * chunk_size` (catching broken traces!).
-    let h_coeffs = coset_interpolate_qm31(&h_lde, lay.offset);
+    let h_coeffs = ZeroizeM31Vec(coset_interpolate_qm31(&h_lde, lay.offset));
     let max_h_len = lay.chunks * lay.chunk_size;
     if h_coeffs.len() > max_h_len && h_coeffs[max_h_len..].iter().any(|&c| c != QM31::ZERO) {
         return Err(StarkError::ConstraintsNotSatisfied);
     }
 
     // 3. Split H(X) into `chunks` ZK-masked chunks of degree `< n`, plus 1 FRI blinding poly `R(X)`.
-    let mut comp_polys: Vec<Vec<QM31>> = Vec::with_capacity(lay.chunks + 1);
+    let mut comp_polys = ZeroizeM31Matrix(Vec::with_capacity(lay.chunks + 1));
     for k in 0..lay.chunks {
         let start = k * lay.chunk_size;
         let end = (start + lay.chunk_size).min(h_coeffs.len());
@@ -1682,7 +1760,7 @@ pub fn prove_m31<A: M31Air>(
         if start < end {
             poly[..end - start].copy_from_slice(&h_coeffs[start..end]);
         }
-        comp_polys.push(poly);
+        comp_polys.0.push(poly);
     }
     // Add cancelling ZK masks between adjacent chunks so `sum_k C_k(X) * X^(k * chunk_size) == H(X)`.
     if lay.zk > 0 {
@@ -1696,11 +1774,12 @@ pub fn prove_m31<A: M31Air>(
     }
     // Extra random blinding polynomial `R(X)` of degree `< n` for FRI zero-knowledge.
     let blind_poly: Vec<QM31> = (0..lay.n).map(|_| rng.qm31()).collect();
-    comp_polys.push(blind_poly);
+    comp_polys.0.push(blind_poly);
 
-    let comp_lde: Vec<Vec<QM31>> =
-        par_map(&comp_polys, |p| coset_evaluate_qm31(p, lay.offset, lay.lde));
-    let (comp_tree, _) = commit_paired_cols(&comp_lde, lay.lde);
+    let comp_lde = ZeroizeM31Matrix(par_map(&comp_polys, |p| {
+        coset_evaluate_qm31(p, lay.offset, lay.lde)
+    }));
+    let (comp_tree, _comp_leaves) = commit_paired_cols(&comp_lde, lay.lde);
     let composition_root = comp_tree.root();
     tr.absorb(&composition_root);
 
@@ -1748,7 +1827,7 @@ pub fn prove_m31<A: M31Air>(
             .collect::<Vec<_>>(),
     );
 
-    let deep_evals: Vec<QM31> = par_ranges(lay.lde, 256, |range| {
+    let deep_evals = ZeroizeM31Vec(par_ranges(lay.lde, 256, |range| {
         range
             .map(|j| {
                 let mut sum_z = QM31::ZERO;
@@ -1768,7 +1847,7 @@ pub fn prove_m31<A: M31Air>(
                 sum_z * inv_xz[j] + sum_zg * inv_xzg[j]
             })
             .collect()
-    });
+    }));
 
     // 6. Arity-2 FRI folding over `QM31` with `SHAKE256-384` layer commitments.
     let inv_two = QM31::from(M31::INV_TWO);
@@ -1794,33 +1873,36 @@ pub fn prove_m31<A: M31Air>(
 
     // First fold (uncommitted, from DEEP pairs).
     let alpha0 = tr.draw_qm31();
-    let mut cur_evals = fold_layer(&deep_evals, lay.offset, lay.w, alpha0);
+    let mut cur_evals = ZeroizeM31Vec(fold_layer(&deep_evals, lay.offset, lay.w, alpha0));
     let mut cur_off = lay.offset * lay.offset;
     let mut cur_w = lay.w * lay.w;
 
     let mut fri_trees = Vec::with_capacity(lay.fri_layers);
     let mut fri_roots = Vec::with_capacity(lay.fri_layers);
-    let mut fri_layers_evals = Vec::with_capacity(lay.fri_layers);
+    let mut fri_layers_evals = ZeroizeM31Matrix(Vec::with_capacity(lay.fri_layers));
 
     for _ in 0..lay.fri_layers {
         let half = cur_evals.len() / 2;
-        let leaves: Vec<Vec<u8>> = (0..half)
-            .map(|j| row_bytes(&[cur_evals[j]], &[cur_evals[j + half]]))
-            .collect();
+        let leaves = ZeroizeM31BytesMatrix(
+            (0..half)
+                .map(|j| row_bytes(&[cur_evals[j]], &[cur_evals[j + half]]))
+                .collect(),
+        );
         let tree = Shake256MerkleTree::new(par_map(&leaves, |l| hash_leaf_shake(l)));
         let root = tree.root();
         tr.absorb(&root);
         let alpha = tr.draw_qm31();
-        let next_evals = fold_layer(&cur_evals, cur_off, cur_w, alpha);
+        let next_evals = ZeroizeM31Vec(fold_layer(&cur_evals, cur_off, cur_w, alpha));
         fri_trees.push(tree);
         fri_roots.push(root);
-        fri_layers_evals.push(cur_evals);
-        cur_evals = next_evals;
+        let prev_evals = core::mem::replace(&mut cur_evals.0, next_evals.0.clone());
+        drop(next_evals);
+        fri_layers_evals.0.push(prev_evals);
         cur_off *= cur_off;
         cur_w *= cur_w;
     }
 
-    let rem_full = coset_interpolate_qm31(&cur_evals, cur_off);
+    let rem_full = ZeroizeM31Vec(coset_interpolate_qm31(&cur_evals, cur_off));
     if rem_full.len() > lay.remainder_len
         && rem_full[lay.remainder_len..]
             .iter()

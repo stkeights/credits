@@ -53,6 +53,7 @@
 //! on its own. A payment that empties the wallet is itself activity, certified at a known epoch,
 //! so nodes that have applied it and nodes that have not yet both keep the handle.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use xcr_primitives::Address;
@@ -66,6 +67,9 @@ const EPOCH_SECS: u64 = 60;
 /// Default maximum abandoned handles returned in a single scan pass.
 pub const DEFAULT_MAX_ABANDONED_HANDLES_BATCH: usize = 1_024;
 
+/// Maximum handles inspected in a single bounded per-epoch expiry sweep (`S2-3.6`).
+pub const MAX_HANDLE_EXPIRY_SCAN_PER_EPOCH: usize = 8_192;
+
 /// Dust balance ceiling (`0.01 XCR` = `BITS_PER_CHIP` = `10^10 bits`): a handle whose owner wallet
 /// holds at most this dust amount and shows zero signed activity for `dust_max_dormancy_epochs`
 /// (`25 years`) is freed (`docs/SELF_REGULATION.md` §3.4 `SR-12`), preventing dust from locking
@@ -76,7 +80,21 @@ impl LedgerState {
     /// Total XCR (in bits) held across `owner`'s Account, Savings Vault (including pending
     /// withdrawals), miner balance, open HTLCs, open payment channels, active order-book bids,
     /// and cold-archived Account stubs.
+    ///
+    /// Runs in `O(log N)` using [`Self::account_locked_contract_bits`] (`S2-3.6`), falling back
+    /// to scanning open contracts only if contract maps were mutated directly outside
+    /// [`Self::apply_in_memory`] / [`Self::recompute_state_tree`].
     pub fn wallet_xcr_bits(&self, owner: &Address) -> u128 {
+        let locked_override = self.account_locked_index_in_sync().then(|| {
+            self.account_locked_contract_bits
+                .get(owner)
+                .copied()
+                .unwrap_or(0)
+        });
+        self.wallet_xcr_bits_with_locked(owner, locked_override)
+    }
+
+    fn wallet_xcr_bits_with_locked(&self, owner: &Address, locked_override: Option<u128>) -> u128 {
         let mut total = self
             .accounts
             .get(owner)
@@ -92,6 +110,9 @@ impl LedgerState {
         }
         if let Some(m) = self.miner_balances.get(owner) {
             total = total.saturating_add(m.bits());
+        }
+        if let Some(locked) = locked_override {
+            return total.saturating_add(locked);
         }
         for h in self.htlcs.values() {
             if h.status == 0 && &h.sender == owner {
@@ -109,6 +130,29 @@ impl LedgerState {
             }
         }
         total
+    }
+
+    fn aggregate_locked_contract_bits(&self) -> BTreeMap<Address, u128> {
+        let mut locked = BTreeMap::new();
+        for h in self.htlcs.values() {
+            if h.status == 0 {
+                let entry = locked.entry(h.sender).or_insert(0u128);
+                *entry = entry.saturating_add(h.amount.bits());
+            }
+        }
+        for ch in self.pay_channels.values() {
+            if !ch.closed {
+                let entry = locked.entry(ch.payer).or_insert(0u128);
+                *entry = entry.saturating_add(ch.deposit.bits());
+            }
+        }
+        for o in self.book_orders.values() {
+            if !o.closed && o.remaining_units > 0 {
+                let entry = locked.entry(o.maker).or_insert(0u128);
+                *entry = entry.saturating_add(o.escrowed_xcr.bits());
+            }
+        }
+        locked
     }
 
     /// Whether `owner` holds any XCR across its Account, Vault, miner balance, open contracts, or
@@ -152,16 +196,17 @@ impl LedgerState {
         )
     }
 
-    fn handle_entry_is_abandoned_with_dust(
+    fn handle_entry_is_abandoned_with_dust_and_locked(
         &self,
         handle: &StoredOnchainHandle,
         epoch: u64,
         seal_time_unix: u64,
         inactive_epochs: u64,
         dust_max_dormancy_epochs: u64,
+        locked_override: Option<u128>,
     ) -> bool {
         let owner = handle.owner;
-        let held_bits = self.wallet_xcr_bits(&owner);
+        let held_bits = self.wallet_xcr_bits_with_locked(&owner, locked_override);
         let required_inactive = if held_bits == 0 {
             inactive_epochs
         } else if dust_max_dormancy_epochs > 0 && held_bits <= DUST_HANDLE_BALANCE_CEILING_BITS {
@@ -185,6 +230,30 @@ impl LedgerState {
             >= last_spend_ends_unix.saturating_add(required_inactive.saturating_mul(EPOCH_SECS))
     }
 
+    fn handle_entry_is_abandoned_with_dust(
+        &self,
+        handle: &StoredOnchainHandle,
+        epoch: u64,
+        seal_time_unix: u64,
+        inactive_epochs: u64,
+        dust_max_dormancy_epochs: u64,
+    ) -> bool {
+        let locked_override = self.account_locked_index_in_sync().then(|| {
+            self.account_locked_contract_bits
+                .get(&handle.owner)
+                .copied()
+                .unwrap_or(0)
+        });
+        self.handle_entry_is_abandoned_with_dust_and_locked(
+            handle,
+            epoch,
+            seal_time_unix,
+            inactive_epochs,
+            dust_max_dormancy_epochs,
+            locked_override,
+        )
+    }
+
     /// Up to [`DEFAULT_MAX_ABANDONED_HANDLES_BATCH`] handles due to be freed at a seal of `epoch`
     /// carrying `seal_time_unix` ([`Self::handle_is_abandoned`]), in name order.
     pub fn abandoned_handles(
@@ -205,6 +274,10 @@ impl LedgerState {
     /// Up to `max_batch` handles due to be freed at a seal of `epoch` carrying `seal_time_unix`
     /// under both empty-wallet dormancy (`inactive_epochs`) and dust-wallet dormancy
     /// (`dust_max_dormancy_epochs`, `SR-12`), in name order.
+    ///
+    /// Uses [`Self::account_locked_contract_bits`] (`O(log N)` per handle) or a single pre-pass
+    /// aggregation if the index is out of sync, eliminating quadratic
+    /// `O(|handles| * (|htlcs| + |pay_channels| + |book_orders|))` scans (`S2-3.6`).
     pub fn abandoned_handles_with_dust(
         &self,
         epoch: u64,
@@ -213,24 +286,83 @@ impl LedgerState {
         dust_max_dormancy_epochs: u64,
         max_batch: usize,
     ) -> Vec<String> {
-        if max_batch == 0 {
-            return Vec::new();
+        let (out, _) = self.abandoned_handles_with_dust_capped(
+            epoch,
+            seal_time_unix,
+            inactive_epochs,
+            dust_max_dormancy_epochs,
+            max_batch,
+            usize::MAX,
+            None,
+        );
+        out
+    }
+
+    /// Bounded cursor-paginated variant of [`Self::abandoned_handles_with_dust`] (`S2-3.6`),
+    /// inspecting at most `max_handles_per_epoch` handles strictly after `cursor` (in canonical
+    /// name order) and returning `(abandoned_names, next_cursor)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn abandoned_handles_with_dust_capped(
+        &self,
+        epoch: u64,
+        seal_time_unix: u64,
+        inactive_epochs: u64,
+        dust_max_dormancy_epochs: u64,
+        max_batch: usize,
+        max_handles_per_epoch: usize,
+        cursor: Option<&str>,
+    ) -> (Vec<String>, Option<String>) {
+        if max_batch == 0 || max_handles_per_epoch == 0 || self.handles.is_empty() {
+            return (Vec::new(), None);
         }
-        self.handles
-            .values()
-            .filter(|h| epoch >= h.owner_since_epoch.saturating_add(inactive_epochs))
-            .filter(|h| {
-                self.handle_entry_is_abandoned_with_dust(
-                    h,
-                    epoch,
-                    seal_time_unix,
-                    inactive_epochs,
-                    dust_max_dormancy_epochs,
-                )
-            })
-            .take(max_batch)
-            .map(|h| h.name.clone())
-            .collect()
+        let indexed_locked = self.account_locked_index_in_sync();
+        let mut fallback_locked: Option<BTreeMap<Address, u128>> = None;
+        let range = match cursor {
+            Some(c) => self
+                .handles
+                .range::<str, _>((core::ops::Bound::Excluded(c), core::ops::Bound::Unbounded)),
+            None => self.handles.range::<str, _>(..),
+        };
+        let mut out = Vec::new();
+        let mut scanned = 0usize;
+        let mut last_seen: Option<&str> = None;
+
+        for (name, h) in range {
+            if out.len() >= max_batch || scanned >= max_handles_per_epoch {
+                break;
+            }
+            scanned += 1;
+            last_seen = Some(name.as_str());
+            if epoch < h.owner_since_epoch.saturating_add(inactive_epochs) {
+                continue;
+            }
+            let locked = if indexed_locked {
+                self.account_locked_contract_bits
+                    .get(&h.owner)
+                    .copied()
+                    .unwrap_or(0)
+            } else {
+                let agg =
+                    fallback_locked.get_or_insert_with(|| self.aggregate_locked_contract_bits());
+                agg.get(&h.owner).copied().unwrap_or(0)
+            };
+            if self.handle_entry_is_abandoned_with_dust_and_locked(
+                h,
+                epoch,
+                seal_time_unix,
+                inactive_epochs,
+                dust_max_dormancy_epochs,
+                Some(locked),
+            ) {
+                out.push(h.name.clone());
+            }
+        }
+        let next_cursor = if scanned >= max_handles_per_epoch || out.len() >= max_batch {
+            last_seen.map(String::from)
+        } else {
+            None
+        };
+        (out, next_cursor)
     }
 }
 

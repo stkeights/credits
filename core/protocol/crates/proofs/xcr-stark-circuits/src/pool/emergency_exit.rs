@@ -43,10 +43,11 @@
 //!   `24` full rounds) proved inside [`xcr_stark::m31_suite`] (Suite `0x03`, `QM31` 124-bit
 //!   challenges + `SHAKE256-384` Merkle/Fiat-Shamir).
 //! - Supports BOTH:
-//!   1. [`EmergencyExitMode::Suite03BackupRoot`]: pure `SHAKE256-384` Merkle commitment tree
-//!      ([`BackupNoteTree384`], `u64` positions up to depth `48`) + Suite-`0x03` M31 STARK proving
-//!      knowledge of `(ask_m31, nk_m31)` and deriving the unique `exit_nullifier_m31`.
-//!   2. [`EmergencyExitMode::TransparentRpoSunsetOpening`]: transparent note-commitment opening
+//!   1. [`EmergencyExitOpening::Suite03BackupRoot`]: pure `SHAKE256-384` Merkle commitment tree
+//!      ([`BackupNoteTree384`], supporting both per-era depth-32 trees and wide `u64` positions up
+//!      to depth `60`) + Suite-`0x03` M31 STARK proving knowledge of `(ask_m31, nk_m31)` and
+//!      deriving the unique `exit_nullifier_m31`.
+//!   2. [`EmergencyExitOpening::TransparentRpoSunsetOpening`]: transparent note-commitment opening
 //!      against a frozen RPO-256 `note_root` (ZERO Goldilocks STARK/FRI verification needed)
 //!      paired with a Suite-`0x03` M31 STARK ownership & destination-binding proof.
 
@@ -428,29 +429,74 @@ pub fn backup_root_from_path_u64(
     node
 }
 
-/// Append-only `SHAKE256-384` backup note commitment tree supporting `u64` positions up to depth
-/// [`MAX_NOTE_TREE_DEPTH`] (`60`).
+/// Canonical per-era depth for [`BackupNoteTree384`] (`32`, matching [`TREE_DEPTH`]: `2^32` notes
+/// per era × `2^32 - 2` eras = `>25M` years at 1B users without halting at Year 385.6).
+pub const BACKUP_NOTE_ERA_DEPTH: usize = TREE_DEPTH;
+
+/// Returns the canonical empty 48-byte `SHAKE256-384` root of a [`BackupNoteTree384`] of `depth`
+/// (`1..=MAX_NOTE_TREE_DEPTH`), or `None` if `depth` is out of range.
+#[must_use]
+pub fn backup_empty_root(depth: usize) -> Option<DigestShake384> {
+    if !(1..=MAX_NOTE_TREE_DEPTH).contains(&depth) {
+        return None;
+    }
+    let mut node = [0u8; 48];
+    for _ in 0..depth {
+        node = shake256_384(BACKUP_NODE_TAG, &[&node, &node]);
+    }
+    Some(node)
+}
+
+/// Append-only `SHAKE256-384` backup note commitment tree supporting both per-era depth-32 trees
+/// ([`BackupNoteTree384::per_era`]) and wide `u64` trees up to depth [`MAX_NOTE_TREE_DEPTH`] (`60`).
 #[derive(Clone, Debug)]
 pub struct BackupNoteTree384 {
     depth: usize,
     leaves: Vec<DigestShake384>,
 }
 
+impl Default for BackupNoteTree384 {
+    fn default() -> Self {
+        Self::per_era()
+    }
+}
+
 impl BackupNoteTree384 {
-    pub fn with_depth(depth: usize) -> Self {
-        assert!(
-            (1..=MAX_NOTE_TREE_DEPTH).contains(&depth),
-            "backup tree depth must be in 1..={MAX_NOTE_TREE_DEPTH}"
-        );
-        Self {
+    /// Creates an empty per-era `SHAKE256-384` backup tree of depth [`BACKUP_NOTE_ERA_DEPTH`] (`32`).
+    #[must_use]
+    pub fn per_era() -> Self {
+        Self::with_depth(BACKUP_NOTE_ERA_DEPTH)
+    }
+
+    /// Fallible constructor returning `None` if `depth == 0` or `depth > MAX_NOTE_TREE_DEPTH`.
+    #[must_use]
+    pub fn try_with_depth(depth: usize) -> Option<Self> {
+        if !(1..=MAX_NOTE_TREE_DEPTH).contains(&depth) {
+            return None;
+        }
+        Some(Self {
             depth,
             leaves: Vec::new(),
-        }
+        })
+    }
+
+    pub fn with_depth(depth: usize) -> Self {
+        Self::try_with_depth(depth).expect("backup tree depth must be in 1..=MAX_NOTE_TREE_DEPTH")
     }
 
     #[inline]
     pub fn depth(&self) -> usize {
         self.depth
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> u64 {
+        1u64 << self.depth
+    }
+
+    #[inline]
+    pub fn is_full(&self) -> bool {
+        self.len() >= self.capacity()
     }
 
     #[inline]
@@ -625,11 +671,7 @@ impl EmergencyExitStatement {
                 backup_salt,
                 backup_merkle_path,
             } => {
-                if backup_merkle_path.is_empty()
-                    || backup_merkle_path.len() > MAX_NOTE_TREE_DEPTH
-                    || (backup_merkle_path.len() < 64
-                        && (self.global_position >> backup_merkle_path.len()) != 0)
-                {
+                if backup_merkle_path.is_empty() || backup_merkle_path.len() > MAX_NOTE_TREE_DEPTH {
                     return false;
                 }
                 let cm = backup_note_commitment(
@@ -638,7 +680,26 @@ impl EmergencyExitStatement {
                     backup_salt,
                     &self.asset_id,
                 );
-                let root = backup_root_from_path_u64(&cm, self.global_position, backup_merkle_path);
+                let path_pos = if backup_merkle_path.len() == BACKUP_NOTE_ERA_DEPTH {
+                    // Per-era depth-32 backup tree: scope opening strictly to `frozen_rpo_era`
+                    // so `BackupNoteFrontier384` can roll cleanly across `2^32 - 2` eras without
+                    // halting at `2^48` notes (Year 385.6), while blocking cross-era replays.
+                    let Some((era, local_pos)) = split_global_position(self.global_position) else {
+                        return false;
+                    };
+                    if era != self.sunset.frozen_rpo_era {
+                        return false;
+                    }
+                    u64::from(local_pos)
+                } else {
+                    if backup_merkle_path.len() < 64
+                        && (self.global_position >> backup_merkle_path.len()) != 0
+                    {
+                        return false;
+                    }
+                    self.global_position
+                };
+                let root = backup_root_from_path_u64(&cm, path_pos, backup_merkle_path);
                 root == self.sunset.frozen_backup_root
             }
             EmergencyExitOpening::TransparentRpoSunsetOpening {
@@ -1154,7 +1215,7 @@ pub fn prove_rpo_sunset_ask_auth(
         ak_rpo: *ak_rpo,
         auth_binding: statement.mode_b_auth_binding(),
     };
-    let trace = RpoSunsetAskAuthAir::build_trace(ask_rpo);
+    let trace = super::ZeroizeMatrix(RpoSunsetAskAuthAir::build_trace(ask_rpo));
     let stark = prove_384(&air, &trace, params, seed)?;
     Ok(ProofEnvelope::from_stark_proof_384(&stark).encode())
 }
@@ -1207,7 +1268,7 @@ pub fn prove_emergency_exit_with_params(
     if verify_rpo_sunset_ask_auth(statement, params).is_err() {
         return Err(StarkError::ConstraintsNotSatisfied);
     }
-    let trace = air.build_trace(witness)?;
+    let trace = super::ZeroizeMatrix(air.build_trace(witness)?);
     let stark = prove_m31(&air, &trace, params, seed)?;
     Ok(EmergencyExitProof {
         envelope: ProofEnvelope::from_stark_proof_m31(&stark),
@@ -1551,6 +1612,96 @@ mod tests {
         assert_eq!(
             verify_rpo_sunset_ask_auth(&stmt_b_default, &M31_BACKUP_PARAMS),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn backup_note_tree_384_per_era_depth_32_supports_multi_era_exits_past_year_385() {
+        assert_eq!(BACKUP_NOTE_ERA_DEPTH, TREE_DEPTH);
+        assert!(BackupNoteTree384::try_with_depth(0).is_none());
+        assert!(BackupNoteTree384::try_with_depth(MAX_NOTE_TREE_DEPTH + 1).is_none());
+        assert_eq!(
+            backup_empty_root(BACKUP_NOTE_ERA_DEPTH),
+            Some(BackupNoteTree384::per_era().root())
+        );
+
+        let params = test_m31_params();
+        let wallet_seed = [0x6e; 32];
+        let (ask_m31, nk_m31) = derive_emergency_m31_keys(&wallet_seed);
+        let owner_m31 = m31_owner_commitment(&ask_m31, &nk_m31);
+        let witness = EmergencyExitWitness { ask_m31, nk_m31 };
+        let recipient = Address([0x44; 32]);
+        let value = 42_000u64;
+        let salt = [0x88; 32];
+
+        // Era 100_000 yields `global_position > 2^48`, proving depth-32 per-era trees extend
+        // seamlessly past the old monolithic depth-48 Year-385.6 ceiling!
+        for era in [0u32, 7u32, 100_000u32] {
+            let mut btree = BackupNoteTree384::per_era();
+            assert_eq!(btree.depth(), 32);
+            assert_eq!(btree.capacity(), 1u64 << 32);
+            assert!(!btree.is_full());
+
+            // Prepend two decoys so local_pos == 2 (non-zero index inside the era).
+            btree.append([0x11; 48]).unwrap();
+            btree.append([0x22; 48]).unwrap();
+            let cm = backup_note_commitment(&owner_m31, value, &salt, &Hash32::ZERO);
+            let local_pos = btree.append(cm).unwrap();
+            assert_eq!(local_pos, 2);
+            let path = btree.path(local_pos).unwrap();
+            assert_eq!(path.len(), BACKUP_NOTE_ERA_DEPTH);
+
+            let gpos = global_position(era, local_pos as u32);
+            if era == 100_000 {
+                assert!(gpos > (1u64 << 48));
+            }
+            let nf_m31 = m31_exit_nullifier(&nk_m31, gpos, value, &Hash32::ZERO);
+            let stmt = EmergencyExitStatement {
+                sunset: TurnstileSunsetCondition {
+                    trigger: SunsetTrigger::CryptographicSunset,
+                    sunset_epoch: 500_000_000,
+                    frozen_pool_balance: 1_000_000,
+                    frozen_total_notes: gpos + 1,
+                    frozen_rpo_era: era,
+                    frozen_rpo_root: [Fp::ZERO; 4],
+                    frozen_backup_root: btree.root(),
+                },
+                global_position: gpos,
+                value,
+                asset_id: Hash32::ZERO,
+                recipient,
+                owner_m31,
+                exit_nullifier_m31: nf_m31,
+                opening: EmergencyExitOpening::Suite03BackupRoot {
+                    backup_salt: salt,
+                    backup_merkle_path: path,
+                },
+                binding: [0x55 ^ (era as u8); 32],
+            };
+            assert!(stmt.verify_opening());
+            let proof =
+                prove_emergency_exit_with_params(&stmt, &witness, &params, [0x77; 32]).unwrap();
+            assert_eq!(
+                verify_emergency_exit_with_params(&stmt, &proof, &params),
+                Ok(())
+            );
+
+            // Cross-era replay against a mismatched `frozen_rpo_era` MUST fail closed.
+            let mut wrong_era = stmt.clone();
+            wrong_era.sunset.frozen_rpo_era = era.wrapping_add(1);
+            assert!(!wrong_era.verify_opening());
+            assert!(verify_emergency_exit_with_params(&wrong_era, &proof, &params).is_err());
+        }
+
+        // Legacy depth-48 BackupNoteTree384 still works cleanly alongside depth-16 & depth-32.
+        let mut legacy48 = BackupNoteTree384::with_depth(48);
+        let cm = backup_note_commitment(&owner_m31, value, &salt, &Hash32::ZERO);
+        let pos48 = legacy48.append(cm).unwrap();
+        let path48 = legacy48.path(pos48).unwrap();
+        assert_eq!(path48.len(), 48);
+        assert_eq!(
+            backup_root_from_path_u64(&cm, pos48, &path48),
+            legacy48.root()
         );
     }
 }

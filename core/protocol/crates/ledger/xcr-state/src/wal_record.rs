@@ -84,7 +84,7 @@ pub const TAG_UPSERT_DEED_OR_ENDORSEMENT: u8 = 16;
 pub const TAG_UPSERT_GOV_OR_SHIELD: u8 = 17;
 /// Retired: was `UpsertShieldedPool`, the original RingCT shielded pool, removed before mainnet
 /// genesis. Never reused (`docs/UPGRADES.md` §8); a WAL holding one is refused
-/// ([`is_retired_wal_tag`]).
+/// ([`crate::wal_header::is_retired_wal_tag`]).
 pub const TAG_RETIRED_SHIELDED_POOL: u8 = 18;
 pub const TAG_UPSERT_LIQUIDITY_POOL: u8 = 19;
 pub const TAG_UPSERT_PRICE_OR_FREE_TRANSFER: u8 = 20;
@@ -184,18 +184,37 @@ pub const TAG_SET_HOLDER_PROPOSAL_SNAPSHOT: u8 = 92;
 /// WAL record tag for [`WalRecord::SetCrossShardLocked`] (`RA3-CRIT-05` dedicated cross-shard
 /// locked turnstile balance).
 pub const TAG_SET_CROSS_SHARD_LOCKED: u8 = 93;
+/// WAL record tag for [`WalRecord::RecordHolderSignal`] (`S2-4.2` `O(1)` incremental holder vote).
+pub const TAG_RECORD_HOLDER_SIGNAL: u8 = 94;
+/// WAL record tag for [`WalRecord::SetPqPoolLiveRoot`] (`S3-08` intra-epoch live pool root).
+pub const TAG_SET_PQ_POOL_LIVE_ROOT: u8 = 95;
+/// WAL record tag for [`WalRecord::CompactSettledLegacy`] (`EX-05` WAL-atomic settled-legacy
+/// compaction and cascaded estate-escrow pruning).
+pub const TAG_COMPACT_SETTLED_LEGACY: u8 = 96;
+/// WAL record tag for [`WalRecord::PruneFreeTransfersBeforeDay`] (`EX-05` WAL-atomic pruning of
+/// expired daily free-transfer slots).
+pub const TAG_PRUNE_FREE_TRANSFERS_BEFORE_DAY: u8 = 97;
+/// WAL record tag for [`WalRecord::CompactRetiredEra`] (`EX-05` WAL-atomic retired shielded-pool
+/// era nullifier compaction).
+pub const TAG_COMPACT_RETIRED_ERA: u8 = 98;
+/// WAL record tag for [`WalRecord::SetPqPoolCleanFrontier`] (`CR-05` incremental `O(32)`
+/// clean-origin shielded-pool note frontier for `HolderSignalAir`).
+pub const TAG_SET_PQ_POOL_CLEAN_FRONTIER: u8 = 99;
+/// Maximum owners or pruned cascaded escrows carried by one [`WalRecord::CompactSettledLegacy`].
+pub const MAX_COMPACT_LEGACY_BATCH: usize = 4_096;
 /// Maximum `(Address, EpochId, u64)` entries carried by one [`WalRecord::SetRevivedAccountNonces`].
 pub const MAX_REVIVED_NONCES_PER_RECORD: usize = 1_024;
 /// Maximum `(EpochId, Hash32)` entries carried by one [`WalRecord::RestoreFinalizedTxOrder`] frame.
 pub const MAX_FINALIZED_TX_ORDER_PER_RECORD: usize = 8_192;
 /// Maximum items per list in a single [`WalRecord::SetPqPoolMeta`] frame.
 pub const MAX_PQ_POOL_META_ITEMS: usize = 2_048;
-/// Maximum number of active cross-chain atomic swap offers retained in `LedgerState::swap_offers`.
-pub const MAX_SWAP_OFFERS: usize = 4_096;
-/// Most signalled deployments one [`WalRecord::SetSignalTally`] may carry.
-pub const MAX_SIGNAL_TALLY_ROWS: usize = 64;
-/// Most deployments one [`WalRecord::SetHolderTally`] may carry.
-pub const MAX_HOLDER_TALLY_ROWS: usize = 64;
+/// Maximum number of active cross-chain atomic swap offers retained in `LedgerState::swap_offers`
+/// (`S3-13`).
+pub const MAX_SWAP_OFFERS: usize = 65_536;
+/// Most signalled deployments one [`WalRecord::SetSignalTally`] may carry (`S3-13`).
+pub const MAX_SIGNAL_TALLY_ROWS: usize = 1_024;
+/// Most deployments one [`WalRecord::SetHolderTally`] may carry (`S3-13`).
+pub const MAX_HOLDER_TALLY_ROWS: usize = 1_024;
 /// Most signal nullifiers one [`WalRecord::SetHolderTally`] may carry across all rows.
 pub const MAX_HOLDER_TALLY_NULLIFIERS: usize = 8_192;
 /// Most anchors [`WalRecord::SetPqPoolFastState`] may carry.
@@ -413,7 +432,7 @@ pub enum WalRecord {
     UpsertLiquidityPool {
         tx_id: Hash32,
         pool: Option<StoredLiquidityPool>,
-        lp_updates: Vec<(Address, Hash32, u64)>,
+        lp_updates: Vec<(Address, Hash32, u128)>,
         order_updates: Vec<StoredOrder>,
         asset_updates: Vec<(Address, Hash32, u64)>,
         account_updates: Vec<(Address, Amount)>,
@@ -461,7 +480,8 @@ pub enum WalRecord {
     },
     /// A quantum-safe (STARK) shielded pool transaction (`docs/QUANTUM_READINESS.md` item 14), or a
     /// compaction chunk of the pool's state. `nullifiers` are already keyed with
-    /// [`pq_nullifier_key`]; `notes` are encoded encrypted notes; `roots` are new valid anchors.
+    /// [`crate::state_leaves::pq_nullifier_key`]; `notes` are encoded encrypted notes; `roots` are
+    /// new valid anchors.
     UpsertPqPool {
         tx_id: Hash32,
         nullifiers: Vec<Hash32>,
@@ -570,10 +590,10 @@ pub enum WalRecord {
         fee_burned: Amount,
     },
     /// Verified-work-per-credit EMA and last epoch verified work / distributed bits counters
-    /// (`TAG_SET_WORK_RATE = 65`, `CLAIM-SAFE-06`, `CLAIM-SAFE-24`).
+    /// (`TAG_SET_WORK_RATE = 65`, `S2-2.1`, widened to `u128` for 1B-node scale).
     SetWorkRate {
-        work_per_credit_micros_ema: u64,
-        last_verified_work: u64,
+        work_per_credit_micros_ema: u128,
+        last_verified_work: u128,
         last_distributed_bits: u128,
     },
     /// Canonical 44-byte `ForwardingPhi::to_bytes()` payload (`TAG_SET_FORWARDING_PHI = 66`,
@@ -633,11 +653,11 @@ pub enum WalRecord {
         revival_nullifiers: Vec<Hash32>,
     },
     /// Curve-aware Layer-1 liquidity pool update (`ConstantProduct` or `StableSwap { amp }`,
-    /// `TAG_UPSERT_LIQUIDITY_POOL_V2 = 76`, `[E-07]`).
+    /// `TAG_UPSERT_LIQUIDITY_POOL_V2 = 76`, `[E-07]`, `S2-5.1`).
     UpsertLiquidityPoolV2 {
         tx_id: Hash32,
         pool: Option<StoredLiquidityPool>,
-        lp_updates: Vec<(Address, Hash32, u64)>,
+        lp_updates: Vec<(Address, Hash32, u128)>,
         order_updates: Vec<StoredOrder>,
         asset_updates: Vec<(Address, Hash32, u64)>,
         account_updates: Vec<(Address, Amount)>,
@@ -749,6 +769,39 @@ pub enum WalRecord {
         asset_id: Hash32,
         locked_bits: u128,
     },
+    /// `O(1)` incremental holder-consent upgrade vote (`TAG_RECORD_HOLDER_SIGNAL = 94`, `S2-4.2`):
+    /// records the domain-namespaced `(version, nullifier)` in `spent_nullifiers` (eliminating
+    /// any per-proposal or lifetime nullifier vector ceiling) and accumulates `weight_bits` into
+    /// `LedgerState::holder_tally`.
+    RecordHolderSignal {
+        version: u16,
+        choice_yes: bool,
+        weight_bits: u128,
+        nullifier: Hash32,
+        snapshot_pool_bits: u128,
+    },
+    /// Persists the current intra-epoch live shielded-pool note-tree anchor root across snapshots
+    /// without pushing into or evicting the 4,096-epoch seal anchor ring
+    /// (`TAG_SET_PQ_POOL_LIVE_ROOT = 95`, `S3-08`).
+    SetPqPoolLiveRoot { root: Hash32 },
+    /// Atomically compacts eligible settled finalized `legacy_states` into
+    /// `(compacted_legacy_root, compacted_legacy_count)` (refusing shielded-pool inheritance
+    /// policies with non-zero `pool_owner_commitment`) and prunes eligible cascaded
+    /// `estate_escrows` (`TAG_COMPACT_SETTLED_LEGACY = 96`, `EX-02`, `EX-05`).
+    CompactSettledLegacy {
+        owners: Vec<Address>,
+        pruned_cascaded_escrows: Vec<Address>,
+    },
+    /// Atomically prunes `free_transfers_used_today` entries with `day < min_keep_day` and their
+    /// `state_tree` leaves (`TAG_PRUNE_FREE_TRANSFERS_BEFORE_DAY = 97`, `EX-05`).
+    PruneFreeTransfersBeforeDay { min_keep_day: u64 },
+    /// Atomically compacts a retired shielded-pool era's hot spent nullifiers into
+    /// `retired_era_nullifier_roots` and `retired_era_archives`, clearing stale anchors including
+    /// `pq_pool_live_root` (`TAG_COMPACT_RETIRED_ERA = 98`, `EX-05`).
+    CompactRetiredEra { era: u32 },
+    /// Persists the active-era incremental `O(32)` clean-origin shielded-pool `NoteFrontier`
+    /// across WAL replay and snapshots (`TAG_SET_PQ_POOL_CLEAN_FRONTIER = 99`, `CR-05`).
+    SetPqPoolCleanFrontier { frontier: Vec<u8> },
 }
 
 impl WalRecord {
@@ -992,39 +1045,13 @@ impl WalRecord {
             | Self::ReviveRootOnly { .. }
             | Self::SetStateBondLockWithOwner { .. }
             | Self::SetHolderProposalSnapshot { .. }
-            | Self::SetCrossShardLocked { .. } => Amount::ZERO,
+            | Self::SetCrossShardLocked { .. }
+            | Self::RecordHolderSignal { .. }
+            | Self::SetPqPoolLiveRoot { .. }
+            | Self::CompactSettledLegacy { .. }
+            | Self::PruneFreeTransfersBeforeDay { .. }
+            | Self::CompactRetiredEra { .. }
+            | Self::SetPqPoolCleanFrontier { .. } => Amount::ZERO,
         }
     }
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `TAG_UPSERT_ACCOUNT` (docs/NAMING_MIGRATION.md)"
-)]
-pub const TAG_UPSERT_POCKET: u8 = TAG_UPSERT_ACCOUNT;
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `TAG_UPSERT_HELD_FUNDS_OR_BURN` (docs/NAMING_MIGRATION.md)"
-)]
-pub const TAG_UPSERT_HELD_GIFT_OR_BURN: u8 = TAG_UPSERT_HELD_FUNDS_OR_BURN;
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `TAG_SET_TRAILING_FEE_EMS` (docs/NAMING_MIGRATION.md)"
-)]
-pub const TAG_SET_FEE_YEAR: u8 = TAG_SET_TRAILING_FEE_EMS;
-#[allow(dead_code, clippy::too_many_arguments)]
-impl WalRecord {
-    #[deprecated(
-        since = "0.5.8",
-        note = "renamed to `account_updates` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub fn pocket_updates(&self) -> &[(Address, Amount)] {
-        Self::account_updates(self)
-    }
-}
-// xcr-rename: keep-end

@@ -3107,27 +3107,6 @@ pub(crate) fn seal_legacy_stealth_memo_v1(key: &[u8; 32], memo: &str) -> Vec<u8>
     ct
 }
 
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `compute_view_tag` (docs/NAMING_MIGRATION.md)"
-)]
-#[inline]
-pub fn compute_scan_tag(shared_secret_prefix: &[u8]) -> u8 {
-    compute_view_tag(shared_secret_prefix)
-}
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `matches_view_tag` (docs/NAMING_MIGRATION.md)"
-)]
-#[inline]
-pub fn matches_scan_tag(tag: u8, shared_secret_prefix: &[u8]) -> bool {
-    matches_view_tag(tag, shared_secret_prefix)
-}
-// xcr-rename: keep-end
-
 #[cfg(test)]
 mod memo_tests {
     use super::*;

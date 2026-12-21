@@ -1334,3 +1334,283 @@ pub fn derive_handle_register_salt(entropy: &[u8; 32]) -> [u8; 16] {
     salt.copy_from_slice(&h[..16]);
     salt
 }
+
+// ============================================================================================== //
+// 2f. Outbound Stealth Announcement Outbox Sidecar (`XCRSOUT1`) & Node Deterministic KDF Helpers //
+// ============================================================================================== //
+
+/// Magic header for `<wallet>.stealthoutbox` outbound stealth announcement journals (`XCRSOUT1`),
+/// distinct from [`STEALTH_PENDING_MAGIC`] (`XCRSPND1`, inbound unclaimed sequence numbers).
+pub const STEALTH_OUTBOX_MAGIC: [u8; 8] = *b"XCRSOUT1";
+
+/// AEAD purpose string binding `<wallet>.stealthoutbox` to [`try_seal_wallet_file`] /
+/// [`open_wallet_file`].
+pub const STEALTH_OUTBOX_PURPOSE: &str = "XCR.WALLET.STEALTH_OUTBOX.V1";
+
+/// Maximum pending outbound stealth announcement records permitted in one `XCRSOUT1` journal.
+pub const MAX_STEALTH_OUTBOX_RECORDS: usize = 1_024;
+
+/// Maximum byte length of `output_bytes` or `encrypted_memo` inside one [`StealthOutboxRecord`].
+pub const MAX_STEALTH_OUTBOX_FIELD_BYTES: usize = 8 * 1024;
+
+/// One outbound `AnnounceStealthOutputV3` payload journaled durably BEFORE submitting
+/// `SubmitBulletproofFastPay` so a crash or transient RPC drop never strands stealth funds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StealthOutboxRecord {
+    pub tx_id: Hash32,
+    pub one_time_address: Address,
+    pub output_bytes: Vec<u8>,
+    pub encrypted_memo: Vec<u8>,
+}
+
+/// Encodes `entries` into canonical `XCRSOUT1` plaintext framing:
+/// `XCRSOUT1 (8) || count (u32 LE) || [tx_id (32) || one_time_address (32) ||
+///  out_len (u32 LE) || output_bytes || memo_len (u32 LE) || encrypted_memo]*`.
+///
+/// Fails closed if `entries.len() > MAX_STEALTH_OUTBOX_RECORDS`, any `output_bytes` is empty or
+/// exceeds `MAX_STEALTH_OUTBOX_FIELD_BYTES`, or any `encrypted_memo` exceeds
+/// `MAX_STEALTH_OUTBOX_FIELD_BYTES`.
+pub fn encode_stealth_outbox_records(
+    entries: &[StealthOutboxRecord],
+) -> Result<Vec<u8>, &'static str> {
+    if entries.len() > MAX_STEALTH_OUTBOX_RECORDS {
+        return Err("stealth outbox record count exceeds maximum");
+    }
+    let mut total_bytes = 12usize;
+    for entry in entries {
+        if entry.output_bytes.is_empty()
+            || entry.output_bytes.len() > MAX_STEALTH_OUTBOX_FIELD_BYTES
+        {
+            return Err("stealth outbox output_bytes length out of range");
+        }
+        if entry.encrypted_memo.len() > MAX_STEALTH_OUTBOX_FIELD_BYTES {
+            return Err("stealth outbox encrypted_memo length exceeds maximum");
+        }
+        let rec_bytes = 32usize
+            .checked_add(32)
+            .and_then(|v| v.checked_add(4))
+            .and_then(|v| v.checked_add(entry.output_bytes.len()))
+            .and_then(|v| v.checked_add(4))
+            .and_then(|v| v.checked_add(entry.encrypted_memo.len()))
+            .ok_or("stealth outbox encoded length overflow")?;
+        total_bytes = total_bytes
+            .checked_add(rec_bytes)
+            .ok_or("stealth outbox encoded length overflow")?;
+    }
+    let count = u32::try_from(entries.len()).map_err(|_| "stealth outbox count overflow")?;
+    let mut out = Vec::with_capacity(total_bytes);
+    out.extend_from_slice(&STEALTH_OUTBOX_MAGIC);
+    out.extend_from_slice(&count.to_le_bytes());
+    for entry in entries {
+        let out_len =
+            u32::try_from(entry.output_bytes.len()).map_err(|_| "output_bytes length overflow")?;
+        let memo_len = u32::try_from(entry.encrypted_memo.len())
+            .map_err(|_| "encrypted_memo length overflow")?;
+        out.extend_from_slice(entry.tx_id.as_bytes());
+        out.extend_from_slice(entry.one_time_address.as_bytes());
+        out.extend_from_slice(&out_len.to_le_bytes());
+        out.extend_from_slice(&entry.output_bytes);
+        out.extend_from_slice(&memo_len.to_le_bytes());
+        out.extend_from_slice(&entry.encrypted_memo);
+    }
+    Ok(out)
+}
+
+/// Decodes canonical `XCRSOUT1` plaintext framing, enforcing strict length/count bounds and
+/// rejecting truncated inputs, wrong magic headers, empty `output_bytes`, or trailing bytes.
+pub fn decode_stealth_outbox_records(raw: &[u8]) -> Result<Vec<StealthOutboxRecord>, &'static str> {
+    if raw.len() < 12 || raw[..8] != STEALTH_OUTBOX_MAGIC {
+        return Err("invalid XCRSOUT1 stealth outbox header");
+    }
+    let count = u32::from_le_bytes(
+        raw[8..12]
+            .try_into()
+            .map_err(|_| "truncated stealth outbox count")?,
+    ) as usize;
+    if count > MAX_STEALTH_OUTBOX_RECORDS {
+        return Err("stealth outbox record count exceeds maximum");
+    }
+    // Minimum encoded size per record: tx_id(32) + addr(32) + out_len(4) + out(>=1) + memo_len(4).
+    const MIN_RECORD_BYTES: usize = 32 + 32 + 4 + 1 + 4;
+    if count > (raw.len() - 12) / MIN_RECORD_BYTES {
+        return Err("truncated stealth outbox records");
+    }
+    let mut pos = 12usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let tx_id_bytes: [u8; 32] = raw
+            .get(pos..pos + 32)
+            .ok_or("truncated stealth outbox tx_id")?
+            .try_into()
+            .map_err(|_| "truncated stealth outbox tx_id")?;
+        pos += 32;
+        let addr_bytes: [u8; 32] = raw
+            .get(pos..pos + 32)
+            .ok_or("truncated stealth outbox one_time_address")?
+            .try_into()
+            .map_err(|_| "truncated stealth outbox one_time_address")?;
+        pos += 32;
+        let out_len = u32::from_le_bytes(
+            raw.get(pos..pos + 4)
+                .ok_or("truncated stealth outbox output_bytes length")?
+                .try_into()
+                .map_err(|_| "truncated stealth outbox output_bytes length")?,
+        ) as usize;
+        pos += 4;
+        if out_len == 0 || out_len > MAX_STEALTH_OUTBOX_FIELD_BYTES {
+            return Err("stealth outbox output_bytes length out of range");
+        }
+        let end_out = pos
+            .checked_add(out_len)
+            .ok_or("stealth outbox offset overflow")?;
+        let output_bytes = raw
+            .get(pos..end_out)
+            .ok_or("truncated stealth outbox output_bytes")?
+            .to_vec();
+        pos = end_out;
+        let memo_len = u32::from_le_bytes(
+            raw.get(pos..pos + 4)
+                .ok_or("truncated stealth outbox encrypted_memo length")?
+                .try_into()
+                .map_err(|_| "truncated stealth outbox encrypted_memo length")?,
+        ) as usize;
+        pos += 4;
+        if memo_len > MAX_STEALTH_OUTBOX_FIELD_BYTES {
+            return Err("stealth outbox encrypted_memo length exceeds maximum");
+        }
+        let end_memo = pos
+            .checked_add(memo_len)
+            .ok_or("stealth outbox offset overflow")?;
+        let encrypted_memo = raw
+            .get(pos..end_memo)
+            .ok_or("truncated stealth outbox encrypted_memo")?
+            .to_vec();
+        pos = end_memo;
+        out.push(StealthOutboxRecord {
+            tx_id: Hash32::from_bytes(tx_id_bytes),
+            one_time_address: Address::from_bytes(addr_bytes),
+            output_bytes,
+            encrypted_memo,
+        });
+    }
+    if pos != raw.len() {
+        return Err("trailing bytes in XCRSOUT1 stealth outbox");
+    }
+    Ok(out)
+}
+
+/// Domain tag deriving a node's deterministic RPO-checkpoint XMSS signing seed.
+pub const NODE_RPO_CHECKPOINT_XMSS_DOMAIN: &str = "XCR.NODE.RPO_CHECKPOINT_XMSS.V1";
+
+/// Domain tag deriving a deterministic proof-generation seed for an RPO checkpoint transition.
+pub const NODE_RPO_CHECKPOINT_PROOF_DOMAIN: &str = "XCR.NODE.RPO_CHECKPOINT_PROOF.V1";
+
+/// Domain tag deriving a node's deterministic OMR digest compression seed.
+pub const NODE_OMR_DIGEST_SEED_DOMAIN: &str = "XCR.NODE.OMR_DIGEST_SEED.V1";
+
+/// Deterministically derives a node's 32-byte RPO-checkpoint XMSS key seed from `node_seed`
+/// under [`NODE_RPO_CHECKPOINT_XMSS_DOMAIN`].
+#[must_use]
+pub fn derive_node_rpo_checkpoint_xmss_seed(node_seed: &[u8; 32]) -> [u8; 32] {
+    domain_hash(NODE_RPO_CHECKPOINT_XMSS_DOMAIN, &[node_seed]).0
+}
+
+/// Deterministically derives a 32-byte RPO-checkpoint proof seed binding `(rpo_seed, prev_epoch,
+/// next_epoch, next_state_root)` under [`NODE_RPO_CHECKPOINT_PROOF_DOMAIN`].
+#[must_use]
+pub fn derive_node_rpo_checkpoint_proof_seed(
+    rpo_seed: &[u8; 32],
+    prev_epoch: u64,
+    next_epoch: u64,
+    next_state_root: &Hash32,
+) -> [u8; 32] {
+    domain_hash(
+        NODE_RPO_CHECKPOINT_PROOF_DOMAIN,
+        &[
+            rpo_seed,
+            &prev_epoch.to_le_bytes(),
+            &next_epoch.to_le_bytes(),
+            next_state_root.as_bytes(),
+        ],
+    )
+    .0
+}
+
+/// Deterministically derives a 32-byte OMR digest seed binding `(node_seed, epoch, count,
+/// hint_tag)` under [`NODE_OMR_DIGEST_SEED_DOMAIN`].
+#[must_use]
+pub fn derive_node_omr_digest_seed(
+    node_seed: &[u8; 32],
+    epoch: u64,
+    count: u64,
+    hint_tag: &[u8; 32],
+) -> [u8; 32] {
+    domain_hash(
+        NODE_OMR_DIGEST_SEED_DOMAIN,
+        &[
+            node_seed,
+            &epoch.to_le_bytes(),
+            &count.to_le_bytes(),
+            hint_tag,
+        ],
+    )
+    .0
+}
+
+// ============================================================================================== //
+// 3. Canonical Off-Chain Custody / Interop URI Prefixes & Protocol Domain Constants              //
+// ============================================================================================== //
+
+/// Canonical URI prefix for encrypted payment receipts (`xcrreceipt1_`).
+pub const PAYMENT_RECEIPT_PREFIX: &str = "xcrreceipt1_";
+/// Canonical URI prefix for group-tab invitations (`xcrgroup1_`).
+pub const GROUP_INVITE_PREFIX: &str = "xcrgroup1_";
+/// Canonical URI prefix for signed group-tab expenses (`xcrgroupiou1_`).
+pub const GROUP_EXPENSE_PREFIX: &str = "xcrgroupiou1_";
+/// Canonical URI prefix for group-tab countersignatures (`xcrgroupsig1_`).
+pub const GROUP_SIGNATURE_PREFIX: &str = "xcrgroupsig1_";
+/// Canonical URI prefix for merchant covered-fee checkout requests (`xcrfeecover1_`).
+pub const FEE_COVER_REQUEST_PREFIX: &str = "xcrfeecover1_";
+/// Canonical URI prefix for hybrid multisig policies (`xcrmsig1_`).
+pub const MULTISIG_POLICY_PREFIX: &str = "xcrmsig1_";
+/// Canonical URI prefix for V1 pre-signed offline transactions (`xcrpresigned1_`).
+pub const PRESIGNED_TX_V1_PREFIX: &str = "xcrpresigned1_";
+/// Canonical URI prefix for V2 pre-signed offline lane transactions (`xcrpresigned2_`).
+pub const PRESIGNED_TX_V2_PREFIX: &str = "xcrpresigned2_";
+/// Canonical URI prefix for copilot undo authorization codes (`xcrundo1_`).
+pub const COPILOT_UNDO_PREFIX: &str = "xcrundo1_";
+
+/// Domain tag for payment-receipt ephemeral stealth derivation.
+pub const RECEIPT_EPHEMERAL_DOMAIN: &str = "XCR.RECEIPT.EPHEMERAL.V1";
+/// Domain tag for payment-receipt AEAD key derivation.
+pub const RECEIPT_KEY_DOMAIN: &str = "XCR.RECEIPT.KEY.V1";
+/// Domain tag for payment-receipt AEAD nonce derivation.
+pub const RECEIPT_NONCE_DOMAIN: &str = "XCR.RECEIPT.NONCE.V1";
+
+/// Domain tag for empty disk-state range Merkle proofs.
+pub const DISK_STATE_RANGE_EMPTY_DOMAIN: &str = "XCR.DISK_STATE.RANGE_EMPTY.V1";
+/// Domain tag for disk-state range Merkle leaf hashes.
+pub const DISK_STATE_RANGE_LEAF_DOMAIN: &str = "XCR.DISK_STATE.RANGE_LEAF.V1";
+/// Domain tag for disk-state range Merkle interior nodes.
+pub const DISK_STATE_RANGE_NODE_DOMAIN: &str = "XCR.DISK_STATE.RANGE_NODE.V1";
+/// Domain tag for page-0 snapshot sync match commitments.
+pub const SYNC_PAGE0_MATCH_DOMAIN: &str = "XCR.SYNC.PAGE0_MATCH.V1";
+
+/// Domain tag binding a PoNC share release digest.
+pub const PONC_RELEASE_DIGEST_DOMAIN: &str = "XCR.PONC.RELEASE_DIGEST.V1";
+/// Domain tag binding a ZK-Fold batch STARK proof to a worker identity.
+pub const ZKFOLD_WORKER_DOMAIN: &str = "XCR.ZKFOLD.WORKER.V1";
+/// Domain tag for ledger state root commitment of live PQ pool roots.
+pub const STATE_PQ_POOL_LIVE_ROOT_DOMAIN: &str = "XCR.STATE.PQ_POOL_LIVE_ROOT.V1";
+/// Domain tag for ledger state root commitment of frozen PQ pool era roots.
+pub const STATE_PQ_POOL_FROZEN_ERA_ROOT_DOMAIN: &str = "XCR.STATE.PQ_POOL_FROZEN_ERA_ROOT.V1";
+/// Domain tag for ledger state root commitment of the PQ pool clean-set frontier.
+pub const STATE_PQ_POOL_CLEAN_FRONTIER_DOMAIN: &str = "XCR.STATE.PQ_POOL_CLEAN_FRONTIER.V1";
+/// Domain tag for node reward policy envelopes.
+pub const NODE_REWARD_POLICY_DOMAIN: &str = "XCR.NODE.REWARD_POLICY.V1";
+/// Domain tag for deterministic DEX batch auction clearing commitments.
+pub const DEX_BATCH_AUCTION_CLEAR_DOMAIN: &str = "XCR.DEX.BATCH_AUCTION_CLEAR.V1";
+/// Domain tag for shielded-pool era-migration revival transaction digests.
+pub const POOL_ERA_REVIVAL_TX_DOMAIN: &str = "XCR.POOL.ERA_REVIVAL_TX.V1";
+/// Domain tag for shielded-pool emergency exit transaction digests.
+pub const POOL_EMERGENCY_EXIT_TX_DOMAIN: &str = "XCR.POOL.EMERGENCY_EXIT_TX.V1";

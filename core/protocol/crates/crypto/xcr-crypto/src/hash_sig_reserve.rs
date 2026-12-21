@@ -103,7 +103,7 @@ pub fn verify_hash_signature(public_key: &[u8], message: &[u8], signature: &[u8]
 }
 
 /// Verifies a self-contained `SLH-DSA-SHAKE-256s` account signature (`pk64 || sig29792`,
-/// [`SLH_DSA_256S_SIG_WITH_PK_BYTES`] bytes) against a 32-byte [`PublicKey::merkle_root`]
+/// [`SLH_DSA_256S_SIG_WITH_PK_BYTES`] bytes) against a 32-byte [`crate::PublicKey::merkle_root`]
 /// commitment under [`SLH_DSA_256S_ACCOUNT_CONTEXT`].
 #[must_use]
 pub fn verify_hash_signature_256s(commitment: &Hash32, message: &[u8], sig_with_pk: &[u8]) -> bool {

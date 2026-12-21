@@ -56,10 +56,23 @@ use xcr_primitives::{BITS_PER_CREDIT, DigestWidth, EpochId, MIN_BASE_FEE_BITS};
 
 use crate::{DEFAULT_COMMITTEE_MEMBERS, MAX_COMMITTEE_MEMBERS, NetworkProfile};
 
-/// Maximum protocol version representable in the top byte of `signal_bits` (`255`).
-/// Used to clamp `active_version` when computing zombie-lag decay so miners signalling `255`
-/// never suffer a wrap/cliff once the network reaches version `256+`.
+/// Width (`255`) of the 8-bit protocol-version byte carried in the top byte of
+/// `ComputeShare::signal_bits`:
+/// - `0`: unspecified / legacy share (treated as Genesis `v1`, never wraps).
+/// - `1`: permanently reserved for Genesis `v1` (never wraps, so abandoned Genesis launch rigs
+///   can never resurrect as future versions at `v193..=v65535`, `MD-03`).
+/// - `2..=255`: 254-version sliding ring for `v2..=v65535` with window
+///   `[active_version - 249, active_version + 4]` (`<= 4` future lookahead, `S2-1.2`, `MD-03`).
 pub const SIGNAL_VERSION_MAX: u16 = 255;
+
+/// Backward lag horizon (`249` protocol versions behind `active_version`) covered by the compact
+/// 254-slot sliding ring `2..=255` (`249 >> DEFAULT_ZOMBIE_VERSION_LAG + 64`, with future
+/// lookahead bounded strictly to `<= 4` versions, `S2-1.2`, `MD-03`).
+const SIGNAL_VERSION_WINDOW_LAG: u32 = 249;
+
+/// Maximum future lookahead (`4` protocol versions ahead of `active_version`) covered by
+/// [`decode_signal_version_relative`] (`MD-03`).
+const SIGNAL_VERSION_RING_WIDTH: u32 = 254;
 
 /// Bootstrap circuit-breaker sunset horizon (`788,400` epochs = 18 months at 60 s/epoch).
 /// [`Activation::PauseModule`] entries are strictly forbidden after this epoch.
@@ -152,11 +165,71 @@ impl PausableModule {
 /// ([`RuleSchedule::share_signal_bits_at`]). Deployments use bits `0..24`.
 pub const SIGNAL_VERSION_SHIFT: u32 = 24;
 
-/// The protocol version a share's `signal_bits` say its miner runs: the top byte, `0` for a
-/// share from a release that does not say (`EdgeRelay` and proving work, and releases before
-/// stale-version weighting).
+/// Encodes protocol `version` (`0..=u16::MAX`) into the compact 8-bit top byte of
+/// `ComputeShare::signal_bits` (`0` = unspecified; `1` = permanently reserved for Genesis `v1`;
+/// `2..=255` = `((version - 2) % 254) + 2` for `v2..=v65535`, `S2-1.2`, `MD-03`).
+///
+/// - Exact identity for ALL `v0..=v255` (100% wire-compatible with pre-v256 releases).
+/// - Permanently isolates Genesis `v1` (`1`) from the `v2..=v65535` ring so abandoned launch rigs
+///   can never alias a live future version (`v193`, `v255`, `v256`, ...).
+/// - Independent of the caller's `active_version` so an outdated lagging miner that does not know
+///   about future versions encodes the exact residue validators unwrap against the live chain's
+///   `active_version` via [`decode_signal_version_relative`].
+#[inline]
+pub const fn encode_signal_version_relative(version: u16, _active_version: u16) -> u8 {
+    if version <= 1 {
+        return version as u8;
+    }
+    ((((version as u32) - 2) % SIGNAL_VERSION_RING_WIDTH) + 2) as u8
+}
+
+/// Decodes the 8-bit top byte `encoded` of `ComputeShare::signal_bits` against the chain's
+/// current `active_version` (`1..=u16::MAX`), unwrapping `2..=255` across the 254-version sliding
+/// window `[max(2, active_version - 249), min(u16::MAX, lo + 253)]` (`<= 4` future lookahead,
+/// `S2-1.2`, `MD-03`).
+///
+/// - `encoded == 0` always returns `0` (unspecified/legacy miner, treated as Genesis `v1`).
+/// - `encoded == 1` always returns `1` (Genesis `v1`, never wraps forward into future versions).
+/// - For `active_version <= 251`, every `encoded in 0..=255` returns `encoded as u16` verbatim.
+/// - For `v255 -> v256 -> v1000 -> v65535`, distinguishes lagging miners up to `249` versions
+///   behind and future-upgrade miners up to `4` versions ahead of `active_version`.
+#[inline]
+pub const fn decode_signal_version_relative(encoded: u8, active_version: u16) -> u16 {
+    if encoded <= 1 {
+        return encoded as u16;
+    }
+    let r = (encoded as u32) - 2;
+    let active = active_version as u32;
+    let raw_lo = if active > SIGNAL_VERSION_WINDOW_LAG + 2 {
+        active - SIGNAL_VERSION_WINDOW_LAG
+    } else {
+        2
+    };
+    let max_lo = (u16::MAX as u32) - (SIGNAL_VERSION_RING_WIDTH - 1);
+    let lo = if raw_lo > max_lo { max_lo } else { raw_lo };
+    let lo_rem = (lo - 2) % SIGNAL_VERSION_RING_WIDTH;
+    let offset = if r >= lo_rem {
+        r - lo_rem
+    } else {
+        SIGNAL_VERSION_RING_WIDTH - lo_rem + r
+    };
+    (lo + offset) as u16
+}
+
+/// The raw top-byte protocol version carried in `signal_bits` (`0..=255`).
+///
+/// For `active_version <= 192`, this equals [`signalled_protocol_version_at`]. Past `v255`,
+/// callers evaluating zombie-lag decay MUST use [`signalled_protocol_version_at`] (or
+/// [`decode_signal_version_relative`]) so `v256..=v65535` are unwrapped cleanly (`S2-1.2`).
 pub const fn signalled_protocol_version(signal_bits: u32) -> u16 {
     (signal_bits >> SIGNAL_VERSION_SHIFT) as u16
+}
+
+/// Decodes the full `u16` protocol version carried in `signal_bits` relative to `active_version`
+/// via [`decode_signal_version_relative`] (`S2-1.2`).
+#[inline]
+pub const fn signalled_protocol_version_at(signal_bits: u32, active_version: u16) -> u16 {
+    decode_signal_version_relative((signal_bits >> SIGNAL_VERSION_SHIFT) as u8, active_version)
 }
 
 /// Upper bound for decoding committee and validator-bundle lists from peers and disk. Every
@@ -219,7 +292,7 @@ pub struct ProtocolRules {
     /// (30%). Opt-in on TestnetBeta and LocalDevnet.
     pub recursive_zk_fold_enabled: bool,
     /// Whether autonomous per-epoch `Q8.8` Share-DAG difficulty scaling & Dead-Man silence decay
-    /// (`xcr_ponc::DynamicDifficultyController`) are active (`docs/LONG_TERM_SUSTAINABILITY.md` §3).
+    /// (consensus-level Q8.8 difficulty rules) are active (`docs/LONG_TERM_SUSTAINABILITY.md` §3).
     pub dynamic_ponc_difficulty: bool,
     /// Maximum basis-point share (`0..=10_000`) of epoch settlement & committee weight that
     /// `RecursiveZkState` proofs may claim when CPU miners participate (`3_000` = `30%` on Mainnet).
@@ -316,6 +389,14 @@ pub struct ProtocolRules {
     /// (`CLAIM-SAFE-14`). `DigestWidth::Bits256` at genesis on every network (`CLAIM-GEN-02`);
     /// widens cleanly to `Bits384` or `Bits512` through a later rule entry.
     pub state_commitment_width: DigestWidth,
+    /// Number of epochs after a shielded-pool note era retires during which its per-era nullifiers
+    /// stay live in hot state before archival/revival enforcement (`EX-05`). `525,600` (1 year) on
+    /// Mainnet and TestnetBeta; `64` on LocalDevnet for fast integration tests.
+    pub retired_era_nullifier_grace_epochs: u64,
+    /// Whether the governed quantum/emergency shielded-pool sunset is active (`CR-10`). `false` at
+    /// genesis on every network; activates ONLY via a future governed rule entry (never via
+    /// `PauseModule`).
+    pub pq_pool_sunset_active: bool,
 }
 
 impl ProtocolRules {
@@ -690,7 +771,16 @@ const V1_BASE: ProtocolRules = ProtocolRules {
     records_work_rate: false,
     median_seal_clock: false,
     state_commitment_width: DigestWidth::Bits256,
+    retired_era_nullifier_grace_epochs: DEFAULT_RETIRED_ERA_NULLIFIER_GRACE_EPOCHS,
+    pq_pool_sunset_active: false,
 };
+
+/// Default retired-era nullifier archival grace period (`525,600` epochs = 365 × 1,440 = 1 year,
+/// `EX-05`).
+pub const DEFAULT_RETIRED_ERA_NULLIFIER_GRACE_EPOCHS: u64 = 525_600;
+
+/// Fast local-devnet retired-era nullifier archival grace period (`64` epochs, `EX-05`).
+pub const DEVNET_RETIRED_ERA_NULLIFIER_GRACE_EPOCHS: u64 = 64;
 
 /// Genesis default seal-lane capacity (`ProtocolRules::seal_lane_capacity`).
 pub const DEFAULT_SEAL_LANE_CAPACITY: u32 = 256;
@@ -742,6 +832,8 @@ static MAINNET_TABLE: &[RuleEntry] = &[RuleEntry {
         records_work_rate: true,
         median_seal_clock: true,
         state_commitment_width: DigestWidth::Bits256,
+        retired_era_nullifier_grace_epochs: DEFAULT_RETIRED_ERA_NULLIFIER_GRACE_EPOCHS,
+        pq_pool_sunset_active: false,
         ..V1_BASE
     },
 }];
@@ -799,6 +891,8 @@ static DEVNET_TABLE: &[RuleEntry] = &[RuleEntry {
         records_work_rate: true,
         median_seal_clock: true,
         state_commitment_width: DigestWidth::Bits256,
+        retired_era_nullifier_grace_epochs: DEVNET_RETIRED_ERA_NULLIFIER_GRACE_EPOCHS,
+        pq_pool_sunset_active: false,
         ..V1_BASE
     },
 }];
@@ -1031,11 +1125,13 @@ impl RuleSchedule {
 
     /// The `signal_bits` this release puts on a share it mines in `epoch`: the deployment bits
     /// of [`Self::active_signal_bits_at`], with the highest protocol version this release knows
-    /// ([`Self::max_known_version`], at most 255) in the top byte, so the tally can tell a miner
-    /// left on an old release (`docs/LONG_TERM_SUSTAINABILITY.md` #11).
+    /// ([`Self::max_known_version`]) encoded via [`encode_signal_version_relative`] in the top
+    /// byte, so the tally accurately tracks zombie-lag decay from `v1` past `v255` to `v65535`
+    /// (`docs/LONG_TERM_SUSTAINABILITY.md` #11, `S2-1.2`).
     pub fn share_signal_bits_at(&self, epoch: EpochId) -> u32 {
-        let version = u32::from(self.max_known_version().min(SIGNAL_VERSION_MAX));
-        self.active_signal_bits_at(epoch) | (version << SIGNAL_VERSION_SHIFT)
+        let active = self.rules_at(epoch).version;
+        let encoded = encode_signal_version_relative(self.max_known_version(), active);
+        self.active_signal_bits_at(epoch) | (u32::from(encoded) << SIGNAL_VERSION_SHIFT)
     }
 
     /// Whether this release's table has a signalled deployment. While it has none, no tally is
@@ -1122,16 +1218,24 @@ impl RuleSchedule {
             return false;
         }
         if let Some((tally, frozen_pool)) = self.holder_tallies.get_mut(&version) {
-            if *frozen_pool != authoritative_pool_value {
+            // S1-03: If this tally entry was initialized first by a transparent holder signal,
+            // `*frozen_pool` is `0` (shielded denominator not yet pinned). Allow the first valid
+            // shielded signal to pin `*frozen_pool = authoritative_pool_value` instead of locking
+            // out shielded signals!
+            if *frozen_pool != 0 && *frozen_pool != authoritative_pool_value {
                 return false;
             }
-            return tally.count_with_snapshot(
+            let ok = tally.count_with_snapshot(
                 nullifier,
                 value,
                 yes,
                 pool_value_at_snapshot,
                 authoritative_pool_value,
             );
+            if ok && *frozen_pool == 0 {
+                *frozen_pool = authoritative_pool_value;
+            }
+            return ok;
         }
         let mut tally = crate::holder_consent::HolderTally::default();
         if tally.count_with_snapshot(
@@ -1236,27 +1340,32 @@ impl RuleSchedule {
         if !has_active_signalled {
             return;
         }
-        // Clamp active_version to `SIGNAL_VERSION_MAX` (255) to avoid a zombie-lag decay cliff
-        // once protocol versions exceed the 8-bit top-byte wire width of `signal_bits`.
-        let active_version = self.rules_at(epoch).version.min(SIGNAL_VERSION_MAX);
+        // S2-1.2: Use the full `u16` active version (`v1..=v65535`) and unwrap the top signal byte
+        // via `signalled_protocol_version_at` so zombie-lag decay works across 1,000+ years past v255.
+        let active_version = self.rules_at(epoch).version;
         let share_weights_and_bits: Vec<(u64, u32)> = share_weights_and_bits
             .iter()
             .map(|&(weight, bits)| {
-                // CONS-13: Treat `signalled_protocol_version == 0` as genesis v1 (non-upgraded)
-                // so zeroing the top signal byte never bypasses zombie-lag governance decay.
-                let eff_version = match signalled_protocol_version(bits) {
-                    0 => 1,
-                    v => v,
-                };
-                (
-                    crate::governance::effective_governance_weight(
+                // CONS-13 + MD-03: Treat `signalled_protocol_version == 0` as Genesis v1
+                // (non-upgraded), and treat any decoded version strictly `> active_version + 1`
+                // as stale (`weight / 8`, NOT `lag == 0` 100% weight) so wrapped or spoofed
+                // future versions can never resurrect stale miners at full weight.
+                let eff_weight = match signalled_protocol_version_at(bits, active_version) {
+                    0 => crate::governance::effective_governance_weight(
                         weight,
-                        eff_version,
+                        1,
                         active_version,
                         crate::governance::DEFAULT_ZOMBIE_VERSION_LAG,
                     ),
-                    bits,
-                )
+                    v if v > active_version.saturating_add(1) => weight / 8,
+                    v => crate::governance::effective_governance_weight(
+                        weight,
+                        v,
+                        active_version,
+                        crate::governance::DEFAULT_ZOMBIE_VERSION_LAG,
+                    ),
+                };
+                (eff_weight, bits)
             })
             .collect();
         let total_epoch_weight: u128 = share_weights_and_bits
@@ -1514,6 +1623,13 @@ impl RuleSchedule {
         }) {
             return Err("handle expiry needs a grace period");
         }
+        if self
+            .entries
+            .iter()
+            .any(|e| e.rules.retired_era_nullifier_grace_epochs == 0)
+        {
+            return Err("retired_era_nullifier_grace_epochs must be at least 1");
+        }
         let mut prev_fixed: Option<EpochId> = None;
         let mut last_unconditional_idx: usize = 0;
         let mut signal_windows: Vec<(u8, u64, u64)> = Vec::new();
@@ -1613,15 +1729,6 @@ fn last_fixed_epoch(entries: &[RuleEntry]) -> Option<EpochId> {
     })
 }
 
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `PRACTICE_RULES_V2_EPOCH` (docs/NAMING_MIGRATION.md)"
-)]
-pub const PRACTICE_SUPPLY_FLOOR_EPOCH: EpochId = PRACTICE_RULES_V2_EPOCH;
-// xcr-rename: keep-end
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1695,6 +1802,8 @@ mod tests {
                 records_work_rate: true,
                 median_seal_clock: true,
                 state_commitment_width: DigestWidth::Bits256,
+                retired_era_nullifier_grace_epochs: DEFAULT_RETIRED_ERA_NULLIFIER_GRACE_EPOCHS,
+                pq_pool_sunset_active: false,
             }
         );
         assert_eq!(main.seal_lane_capacity, 256);
@@ -1759,6 +1868,12 @@ mod tests {
                     records_work_rate: net == NetworkProfile::LocalDevnet,
                     median_seal_clock: net == NetworkProfile::LocalDevnet,
                     state_commitment_width: DigestWidth::Bits256,
+                    retired_era_nullifier_grace_epochs: if net == NetworkProfile::LocalDevnet {
+                        DEVNET_RETIRED_ERA_NULLIFIER_GRACE_EPOCHS
+                    } else {
+                        DEFAULT_RETIRED_ERA_NULLIFIER_GRACE_EPOCHS
+                    },
+                    pq_pool_sunset_active: false,
                     ..main
                 }
             );
@@ -2341,5 +2456,344 @@ mod tests {
             *clean_pass.rules_at(EpochId(0)),
             clean_pass.effective_rules_at(EpochId(0))
         );
+    }
+
+    #[test]
+    fn s1_03_early_transparent_signal_does_not_lock_out_shielded_signals_or_dilute_veto() {
+        use crate::holder_consent::{HolderChoiceWire, TransparentHolderSignal};
+        use xcr_primitives::{Address, Amount};
+
+        let mut sched = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+            .with_local_test_signalled_activation(5, EpochId(20), 2, 2, |r| {
+                r.min_base_fee_bits = 777;
+            })
+            .unwrap();
+        let target_ver = sched.max_known_version();
+        let pool_value = 1_000_000u128;
+        let huge_transparent_supply = 500_000_000_000u128;
+
+        // 1. An attacker submits a 1-bit transparent Yes signal FIRST (before any shielded signal).
+        let early_transparent = TransparentHolderSignal {
+            voter: Address::from_bytes([0xde; 32]),
+            proposal: [0x42; 32],
+            version: target_ver,
+            choice: HolderChoiceWire::Yes,
+            snapshot_balance: Amount::from_bits(1),
+            snapshot_epoch: EpochId(0),
+            signature: vec![0x01; 4],
+        };
+        assert!(
+            sched.record_transparent_holder_signal(&early_transparent, huge_transparent_supply)
+        );
+
+        // 2. Subsequent shielded signal MUST NOT be locked out by `*frozen_pool == 0`!
+        assert!(
+            sched.record_holder_signal(
+                target_ver, [0xaa; 32],
+                150_000, // 15% of shielded pool >= 10% refusal threshold
+                false, pool_value, pool_value,
+            ),
+            "early transparent signal must NOT lock out subsequent shielded holder signals"
+        );
+
+        // 3. A conflicting pool value after initialization MUST still be rejected!
+        assert!(!sched.record_holder_signal(
+            target_ver,
+            [0xbb; 32],
+            10_000,
+            true,
+            pool_value + 1,
+            pool_value + 1,
+        ));
+
+        // 4. Even with 100% compute support AND the 1-bit transparent Yes vote, the 15% shielded
+        //    veto MUST block lock-in!
+        let yes_bits = (u32::from(target_ver) << SIGNAL_VERSION_SHIFT) | (1 << 5);
+        sched.record_epoch_share_signals(EpochId(20), &[(1_000, yes_bits)]);
+        sched.record_epoch_share_signals(EpochId(21), &[(1_000, yes_bits)]);
+        assert_ne!(
+            sched.rules_at(EpochId(100)).min_base_fee_bits,
+            777,
+            "1-bit transparent vote must NEVER defeat a >= 10% shielded holder veto"
+        );
+    }
+
+    #[test]
+    fn s2_12_signal_version_relative_scales_across_v255_v256_v1000_and_v65535() {
+        // 1. Exact identity for v1..=v255 at active_version <= 192, and 0 stays 0.
+        assert_eq!(encode_signal_version_relative(0, 1), 0);
+        assert_eq!(decode_signal_version_relative(0, 1), 0);
+        assert_eq!(decode_signal_version_relative(0, 1_000), 0);
+        for v in 1..=255u16 {
+            let enc = encode_signal_version_relative(v, 100);
+            assert_eq!(enc, v as u8);
+            assert_eq!(decode_signal_version_relative(enc, 100), v);
+        }
+
+        // 2. Seamless rollover at v255 -> v256 -> v260 -> v1000 -> v65535 without active-version
+        //    coupling, with bounded future lookahead `<= 4` (`[active - 249, active + 4]`, `MD-03`).
+        for active in [255u16, 256, 260, 510, 511, 1_000, 10_000, 65_535] {
+            let min_v = active.saturating_sub(249).max(2);
+            let max_v = active.saturating_add(4);
+            for miner_v in [
+                active,
+                active.saturating_sub(1),
+                active.saturating_sub(3),
+                active.saturating_sub(4),
+                active.saturating_sub(10),
+                active.saturating_sub(70).max(min_v),
+                min_v,
+                active.saturating_add(1),
+                max_v,
+            ] {
+                if miner_v < min_v || miner_v > max_v || miner_v <= 1 {
+                    continue;
+                }
+                // Miner encodes with its OWN active version (not knowing future `active`!).
+                let enc = encode_signal_version_relative(miner_v, miner_v);
+                assert!(enc >= 2);
+                let decoded = decode_signal_version_relative(enc, active);
+                assert_eq!(
+                    decoded, miner_v,
+                    "active={active} miner_v={miner_v} enc={enc} decoded={decoded}"
+                );
+            }
+            // Genesis v1 (`encoded == 1`) NEVER wraps forward at any active version!
+            assert_eq!(decode_signal_version_relative(1, active), 1);
+        }
+
+        // 3. End-to-end RuleSchedule zombie-lag decay at v260 and v1000:
+        //    Build a schedule with 1,000 versions (v1..=v1000) and verify that at v1000 a v990
+        //    zombie miner (lag = 10 -> shift 7 -> weight/128) decays properly while a v1000 miner
+        //    keeps 100% weight, letting an 85% signalled v1001 upgrade lock in cleanly!
+        let mut sched = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let base_rules = *sched.rules_at(EpochId(0));
+        for v in 2..=1_000u16 {
+            let mut r = base_rules;
+            r.version = v;
+            sched.entries.push(RuleEntry {
+                activation: Activation::Fixed {
+                    epoch: EpochId(u64::from(v)),
+                    reason: "century version progression test",
+                },
+                rules: r,
+            });
+        }
+        let mut r1001 = base_rules;
+        r1001.version = 1_001;
+        r1001.min_base_fee_bits = 1_001;
+        sched.entries.push(RuleEntry {
+            activation: Activation::Signalled {
+                bit: 2,
+                start_epoch: EpochId(1_010),
+                window_epochs: 2,
+                grace_epochs: 2,
+            },
+            rules: r1001,
+        });
+        sched.rebuild_effective_timeline();
+        assert_eq!(sched.check(), Ok(()));
+        assert_eq!(sched.rules_at(EpochId(1_010)).version, 1_000);
+
+        let upgraded_bits = sched.share_signal_bits_at(EpochId(1_010));
+        assert_eq!(signalled_protocol_version_at(upgraded_bits, 1_000), 1_001);
+        assert_ne!(upgraded_bits & (1 << 2), 0);
+
+        // Zombie miner stuck at v990 (encodes relative to v990, no signal bit 2):
+        let zombie_v990_bits =
+            u32::from(encode_signal_version_relative(990, 990)) << SIGNAL_VERSION_SHIFT;
+        assert_eq!(signalled_protocol_version_at(zombie_v990_bits, 1_000), 990);
+
+        // Raw weights: 100 upgraded YES vs 1,000 zombie v990 NO!
+        // Because lag = 10 > 3, zombie weight decays by >> 7 (1000 >> 7 = 7), so upgraded compute
+        // is 100 / 107 = 93.45% >= 85% and locks in cleanly!
+        sched.record_epoch_share_signals(
+            EpochId(1_010),
+            &[(100, upgraded_bits), (1_000, zombie_v990_bits)],
+        );
+        sched.record_epoch_share_signals(
+            EpochId(1_011),
+            &[(100, upgraded_bits), (1_000, zombie_v990_bits)],
+        );
+        assert_eq!(sched.rules_at(EpochId(1_014)).min_base_fee_bits, 1_001);
+    }
+
+    #[test]
+    fn md03_abandoned_genesis_v1_zombie_never_gets_full_weight_and_future_versions_decay() {
+        // Check that abandoned Genesis v1 shares (both `encoded == 1` and legacy `encoded == 0`)
+        // NEVER get 100% weight (`lag == 0`) once `active_version >= 5`, specifically including
+        // the formerly vulnerable `193, 200, 250, 255, 256, 300, 500` active versions!
+        let genesis_v1_bits =
+            u32::from(encode_signal_version_relative(1, 1)) << SIGNAL_VERSION_SHIFT;
+        assert_eq!(genesis_v1_bits, 1 << SIGNAL_VERSION_SHIFT);
+
+        for active in [5u16, 10, 193, 200, 250, 252, 254, 255, 256, 300, 500, 1_000] {
+            assert_eq!(signalled_protocol_version_at(genesis_v1_bits, active), 1);
+            assert_eq!(signalled_protocol_version_at(0, active), 0);
+
+            let mut sched = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+            let base = *sched.rules_at(EpochId(0));
+            for v in 2..=active {
+                let mut r = base;
+                r.version = v;
+                sched.entries.push(RuleEntry {
+                    activation: Activation::Fixed {
+                        epoch: EpochId(u64::from(v)),
+                        reason: "md03 version progression",
+                    },
+                    rules: r,
+                });
+            }
+            let target_ver = active + 1;
+            let mut next_r = base;
+            next_r.version = target_ver;
+            next_r.min_base_fee_bits = 42_424;
+            let start = EpochId(u64::from(active) + 10);
+            sched.entries.push(RuleEntry {
+                activation: Activation::Signalled {
+                    bit: 1,
+                    start_epoch: start,
+                    window_epochs: 1,
+                    grace_epochs: 1,
+                },
+                rules: next_r,
+            });
+            sched.rebuild_effective_timeline();
+            assert_eq!(sched.check(), Ok(()));
+            assert_eq!(sched.rules_at(start).version, active);
+
+            let live_yes_bits = sched.share_signal_bits_at(start);
+            // 1000 live YES vs 200 Genesis v1 NO: if Genesis v1 got 100% weight (lag == 0),
+            // support would be 1000 / 1200 = 83.33% < 85% and FAIL! Because Genesis v1 decays
+            // strictly (< 100% weight -> <= 100 at active=5 and 0 at active>=68), support is
+            // >= 1000 / 1100 = 90.9% >= 85% and MUST lock in!
+            sched.record_epoch_share_signals(
+                start,
+                &[(1_000, live_yes_bits), (200, genesis_v1_bits)],
+            );
+            let (_, rows) = sched.signal_tally_snapshot();
+            let row = rows.iter().find(|r| r.version == target_ver).unwrap();
+            assert!(
+                row.total_weight < 1_200,
+                "active={active}: Genesis v1 must NEVER receive 100% weight (total={})",
+                row.total_weight
+            );
+            if active >= 68 {
+                assert_eq!(
+                    row.total_weight, 1_000,
+                    "active={active}: Genesis v1 must decay completely to 0 weight"
+                );
+            }
+            assert_eq!(
+                sched.rules_at(EpochId(start.0 + 2)).min_base_fee_bits,
+                42_424,
+                "active={active}: abandoned Genesis v1 must not veto live upgrade"
+            );
+        }
+
+        // Any decoded version strictly `> active_version + 1` (e.g. `v2` wrapped to `256` at
+        // `active = 252`, or a spoofed `active + 3` header) MUST be penalized as stale (`w / 8`),
+        // NOT granted 100% weight!
+        let active = 252u16;
+        let v2_bits = u32::from(encode_signal_version_relative(2, 2)) << SIGNAL_VERSION_SHIFT;
+        assert_eq!(
+            signalled_protocol_version_at(v2_bits, active),
+            256,
+            "v2 wraps to active+4=256 at active=252"
+        );
+        let mut sched = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let base = *sched.rules_at(EpochId(0));
+        for v in 2..=active {
+            let mut r = base;
+            r.version = v;
+            sched.entries.push(RuleEntry {
+                activation: Activation::Fixed {
+                    epoch: EpochId(u64::from(v)),
+                    reason: "md03 future lookahead check",
+                },
+                rules: r,
+            });
+        }
+        let mut r253 = base;
+        r253.version = 253;
+        r253.min_base_fee_bits = 55_555;
+        let start = EpochId(300);
+        sched.entries.push(RuleEntry {
+            activation: Activation::Signalled {
+                bit: 2,
+                start_epoch: start,
+                window_epochs: 1,
+                grace_epochs: 1,
+            },
+            rules: r253,
+        });
+        sched.rebuild_effective_timeline();
+        let live_yes = sched.share_signal_bits_at(start);
+        sched.record_epoch_share_signals(start, &[(1_000, live_yes), (800, v2_bits)]);
+        let (_, rows) = sched.signal_tally_snapshot();
+        let row = rows.iter().find(|r| r.version == 253).unwrap();
+        // `800 / 8 == 100` stale penalty, so total = `1_000 + 100 = 1_100` (90.9% >= 85% -> locks in!).
+        assert_eq!(row.total_weight, 1_100);
+        assert_eq!(row.yes_weight, 1_000);
+        assert_eq!(sched.rules_at(EpochId(302)).min_base_fee_bits, 55_555);
+    }
+
+    #[test]
+    fn ex05_and_cr10_protocol_rules_hooks_respect_genesis_defaults_validation_and_pause_immutability()
+     {
+        let main = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let m0 = main.rules_at(EpochId(0));
+        assert_eq!(m0.retired_era_nullifier_grace_epochs, 525_600);
+        assert!(!m0.pq_pool_sunset_active);
+
+        let dev = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let d0 = dev.rules_at(EpochId(0));
+        assert_eq!(
+            d0.retired_era_nullifier_grace_epochs,
+            DEVNET_RETIRED_ERA_NULLIFIER_GRACE_EPOCHS
+        );
+        assert!(!d0.pq_pool_sunset_active);
+
+        // Zero retired-era nullifier grace is rejected by `check()`.
+        let bad_grace = dev.clone().with_local_test_activation(EpochId(5), |r| {
+            r.retired_era_nullifier_grace_epochs = 0;
+        });
+        assert!(bad_grace.is_err());
+
+        // `pq_pool_sunset_active` activates cleanly via governed `Activation::Signalled`!
+        let mut sunset_sched = dev
+            .with_local_test_signalled_activation(6, EpochId(10), 2, 1, |r| {
+                r.pq_pool_sunset_active = true;
+                r.retired_era_nullifier_grace_epochs = 128;
+            })
+            .unwrap();
+        let yes_bits = sunset_sched.share_signal_bits_at(EpochId(10));
+        sunset_sched.record_epoch_share_signals(EpochId(10), &[(1_000, yes_bits)]);
+        sunset_sched.record_epoch_share_signals(EpochId(11), &[(1_000, yes_bits)]);
+        assert!(!sunset_sched.rules_at(EpochId(12)).pq_pool_sunset_active);
+        assert!(sunset_sched.rules_at(EpochId(13)).pq_pool_sunset_active);
+        assert_eq!(
+            sunset_sched
+                .rules_at(EpochId(13))
+                .retired_era_nullifier_grace_epochs,
+            128
+        );
+
+        // `PauseModule` MUST NOT be allowed to smuggle `pq_pool_sunset_active = true` or mutate
+        // `retired_era_nullifier_grace_epochs`!
+        let mut smuggle_sunset = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let mut tampered = *smuggle_sunset.rules_at(EpochId(0));
+        tampered.version = 2;
+        tampered.edge_relay_rewards = false;
+        tampered.pq_pool_sunset_active = true;
+        smuggle_sunset.entries.push(RuleEntry {
+            activation: Activation::PauseModule {
+                epoch: EpochId(100),
+                module_id: PausableModule::EdgeRelayRewards.module_id(),
+                reason: "smuggle sunset",
+            },
+            rules: tampered,
+        });
+        assert!(smuggle_sunset.check().is_err());
     }
 }

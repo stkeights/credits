@@ -83,6 +83,8 @@ fn sealed(
         reward: None,
         vrf_anchor: [0u8; 32],
         shard_id: 0,
+        extra_nonce: 0,
+        release_digest: None,
     };
     let key = PublicKey {
         scheme: SignatureScheme::HybridSchnorr25519MlDsa65,

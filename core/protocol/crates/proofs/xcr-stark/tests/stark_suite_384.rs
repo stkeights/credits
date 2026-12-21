@@ -39,10 +39,11 @@ use xcr_stark::field::P;
 use xcr_stark::proof::MAX_PROOF_BYTES;
 use xcr_stark::{
     Air, BoundaryConstraint, DigestMode, FieldElement, Fp, Fp3, MIN_VERIFIER_BLOWUP,
-    MIN_VERIFIER_QUERIES, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_GOLDILOCKS_SHA256_V1,
-    PROOF_SUITE_RESERVED_M31_WHIR_V2, PROOF_SUITE_RESERVED_RECURSIVE_AGG_V1, ProofEnvelope,
-    StarkError, StarkParams, StarkProof, StarkProof384, VerifyError, prove, prove_384,
-    prove_envelope, verify, verify_384, verify_envelope,
+    MIN_VERIFIER_QUERIES, PROOF_SUITE_BACKUP_M31_SHAKE256_V1,
+    PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+    PROOF_SUITE_GOLDILOCKS_SHA256_V1, ProofEnvelope, StarkError, StarkParams, StarkProof,
+    StarkProof384, VerifyError, prove, prove_384, prove_envelope, verify, verify_384,
+    verify_envelope,
 };
 
 const PARAMS: StarkParams = StarkParams::DEFAULT;
@@ -196,8 +197,8 @@ fn digest_mode_suite_id_mapping() {
     );
     for unknown in [
         0x00,
-        PROOF_SUITE_RESERVED_M31_WHIR_V2,
-        PROOF_SUITE_RESERVED_RECURSIVE_AGG_V1,
+        PROOF_SUITE_BACKUP_M31_SHAKE256_V1,
+        PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1,
         0xff,
     ] {
         assert_eq!(DigestMode::from_suite_id(unknown), None);
@@ -253,11 +254,11 @@ fn suite_384_round_trip_and_envelope_dispatch() {
     assert!(StarkProof::from_bytes(&bytes384).is_none());
     assert!(StarkProof384::from_bytes(&proof256.to_bytes()).is_none());
 
-    // Reserved / unknown suite IDs return BadStatement.
+    // Non-Goldilocks / non-single-proof / unknown suite IDs return BadStatement.
     for bad_suite in [
         0x00,
-        PROOF_SUITE_RESERVED_M31_WHIR_V2,
-        PROOF_SUITE_RESERVED_RECURSIVE_AGG_V1,
+        PROOF_SUITE_BACKUP_M31_SHAKE256_V1,
+        PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1,
         0x7f,
         0xff,
     ] {

@@ -184,8 +184,8 @@ pub struct StoredEndorsement {
     pub revoked: bool,
 }
 
-/// Maximum voters allowed in a single advisory poll (`STATE-09`).
-pub const MAX_POLL_VOTERS: usize = 16_384;
+/// Maximum voters allowed in a single advisory poll (`S3-13`, max exact `Counted16` capacity).
+pub const MAX_POLL_VOTERS: usize = 65_534;
 
 /// Materialized advisory poll (practice network only; changes no rule).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,13 +210,20 @@ pub struct StoredDepositFilter {
 }
 
 /// Materialized Layer-1 liquidity pool supporting both constant-product (`x * y = k`) and
-/// StableSwap (`PoolCurve::StableSwap { amp }`) curves (`[E-07]`).
+/// StableSwap (`PoolCurve::StableSwap { amp }`) curves (`[E-07]`, `S2-5.1`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredLiquidityPool {
+    /// Pool storage key (`== base_asset_id` for standard 30 bps pools; domain-separated for
+    /// 5 bps / 100 bps tiers or token-pair curves).
     pub asset_id: Hash32,
+    /// Canonical base token asset ID (`O(1)` tier/base lookup without scanning `tokens`, `S2-5.1`).
+    pub base_asset_id: Hash32,
+    /// Pool swap fee in basis points (`5`, `30`, `100` for constant-product tiers; `< 10_000`
+    /// for StableSwap pairs, `S2-5.1`).
+    pub fee_bps: u16,
     pub reserve_xcr: Amount,
-    pub reserve_asset: u64,
-    pub total_lp_shares: u64,
+    pub reserve_asset: u128,
+    pub total_lp_shares: u128,
     /// Pricing curve (`PoolCurve::ConstantProduct` by default; `PoolCurve::StableSwap { amp }` for
     /// low-slippage pegged pairs).
     pub curve: PoolCurve,
@@ -227,6 +234,8 @@ impl Default for StoredLiquidityPool {
     fn default() -> Self {
         Self {
             asset_id: Hash32::ZERO,
+            base_asset_id: Hash32::ZERO,
+            fee_bps: xcr_contracts::amm_pools::POOL_FEE_TIER_STANDARD_BPS,
             reserve_xcr: Amount::ZERO,
             reserve_asset: 0,
             total_lp_shares: 0,
@@ -236,16 +245,40 @@ impl Default for StoredLiquidityPool {
 }
 
 impl StoredLiquidityPool {
-    /// Constructs a constant-product (`x * y = k`) pool.
+    /// Constructs a standard-tier (`30 bps`) constant-product (`x * y = k`) pool.
     #[inline]
     pub const fn constant_product(
         asset_id: Hash32,
         reserve_xcr: Amount,
-        reserve_asset: u64,
-        total_lp_shares: u64,
+        reserve_asset: u128,
+        total_lp_shares: u128,
     ) -> Self {
         Self {
             asset_id,
+            base_asset_id: asset_id,
+            fee_bps: xcr_contracts::amm_pools::POOL_FEE_TIER_STANDARD_BPS,
+            reserve_xcr,
+            reserve_asset,
+            total_lp_shares,
+            curve: PoolCurve::ConstantProduct,
+        }
+    }
+
+    /// Constructs a tiered constant-product pool storing explicit `(base_asset_id, fee_bps)` for
+    /// `O(1)` base-asset resolution (`S2-5.1`).
+    #[inline]
+    pub const fn constant_product_tiered(
+        pool_key: Hash32,
+        base_asset_id: Hash32,
+        fee_bps: u16,
+        reserve_xcr: Amount,
+        reserve_asset: u128,
+        total_lp_shares: u128,
+    ) -> Self {
+        Self {
+            asset_id: pool_key,
+            base_asset_id,
+            fee_bps,
             reserve_xcr,
             reserve_asset,
             total_lp_shares,
@@ -258,16 +291,50 @@ impl StoredLiquidityPool {
     pub const fn stable_swap(
         asset_id: Hash32,
         reserve_xcr: Amount,
-        reserve_asset: u64,
-        total_lp_shares: u64,
+        reserve_asset: u128,
+        total_lp_shares: u128,
         amp: u64,
     ) -> Self {
         Self {
             asset_id,
+            base_asset_id: asset_id,
+            fee_bps: xcr_contracts::amm_pools::POOL_FEE_TIER_STANDARD_BPS,
             reserve_xcr,
             reserve_asset,
             total_lp_shares,
             curve: PoolCurve::StableSwap { amp },
+        }
+    }
+
+    /// Constructs a StableSwap pool with explicit `(base_asset_id, fee_bps)` metadata (`S2-5.1`).
+    #[inline]
+    pub const fn stable_swap_with_tier(
+        pool_key: Hash32,
+        base_asset_id: Hash32,
+        fee_bps: u16,
+        reserve_xcr: Amount,
+        reserve_asset: u128,
+        total_lp_shares: u128,
+        amp: u64,
+    ) -> Self {
+        Self {
+            asset_id: pool_key,
+            base_asset_id,
+            fee_bps,
+            reserve_xcr,
+            reserve_asset,
+            total_lp_shares,
+            curve: PoolCurve::StableSwap { amp },
+        }
+    }
+
+    /// Returns `base_asset_id` when populated, falling back to `asset_id` (`O(1)`).
+    #[inline]
+    pub fn effective_base_asset_id(&self) -> Hash32 {
+        if self.base_asset_id == Hash32::ZERO {
+            self.asset_id
+        } else {
+            self.base_asset_id
         }
     }
 
@@ -717,8 +784,13 @@ impl PoolSunsetState {
     }
 }
 
-/// Depth of the parallel `SHAKE256-384` emergency backup note commitment tree (`2^48` notes),
-/// matching `xcr_stark_circuits::pool::emergency_exit::BackupNoteTree384`.
+/// Per-era depth of the parallel `SHAKE256-384` emergency backup note commitment tree
+/// (`2^32` notes per era, matching `PQ_POOL_ERA_CAPACITY`), eliminating the Year-385.6 global
+/// `2^48` ceiling by rolling over cleanly with each shielded-pool era (`S3-04`).
+pub const BACKUP_NOTE_ERA_DEPTH: usize = 32;
+
+/// Maximum depth supported by [`BackupNoteFrontier384`] wire encoding (`48`, covering both
+/// depth-32 per-era trees and legacy depth-48 proofs).
 pub const BACKUP_NOTE_TREE_384_DEPTH: usize = 48;
 
 const BACKUP_NOTE_384_LEAF_TAG: &str = "XCR.POOL.EMERGENCY.TREE.LEAF.SHAKE256.V1";
@@ -726,34 +798,46 @@ const BACKUP_NOTE_384_NODE_TAG: &str = "XCR.POOL.EMERGENCY.TREE.NODE.SHAKE256.V1
 
 /// Incremental `O(depth)` `SHAKE256-384` Merkle frontier maintaining
 /// [`crate::LedgerState::pq_pool_backup_root_384`] bit-identically to
-/// `xcr_stark_circuits::pool::emergency_exit::BackupNoteTree384::with_depth(48)` in `<= 2.4 KiB`
-/// RAM across `2^48` shielded outputs (`P-C03`).
+/// `BackupNoteTree384` in `<= 2.4 KiB` RAM (`P-C03`, `S3-04`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BackupNoteFrontier384 {
-    /// Total number of backup note commitments appended (`0..2^48`).
+    /// Number of backup note commitments appended in the active era (`0..2^32` in per-era mode,
+    /// or `0..2^48` in legacy depth-48 mode).
     pub leaves_count: u64,
     /// Filled left-sibling subtrees sorted in ascending level order `d in 0..48`, containing one
     /// entry for each set bit of `leaves_count`.
     pub filled_subtrees: Vec<(u8, [u8; 48])>,
 }
 
+/// Outcome of appending one 48-byte backup note commitment in depth-32 per-era mode (`S3-04`):
+/// `(pos_in_era, active_root_384, rolled_frozen_era_root_384)`.
+pub type BackupNoteEraAppendOutcome = (u64, [u8; 48], Option<[u8; 48]>);
+
 impl BackupNoteFrontier384 {
+    /// Per-era note capacity (`2^32` notes, matching `PQ_POOL_ERA_CAPACITY`, `S3-04`).
+    #[inline]
+    pub const fn era_capacity() -> u64 {
+        1u64 << BACKUP_NOTE_ERA_DEPTH
+    }
+
     /// Returns `true` when zero backup commitments have been appended.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.leaves_count == 0 && self.filled_subtrees.is_empty()
     }
 
-    /// Validates structural invariants: `leaves_count < 2^48`, levels strictly ascending and
-    /// `< 48`, and levels match the exact set bits of `leaves_count`.
-    pub fn is_valid(&self) -> bool {
-        if self.leaves_count >= (1u64 << BACKUP_NOTE_TREE_384_DEPTH) {
+    /// Validates structural invariants for a tree of `depth` (`1..=BACKUP_NOTE_TREE_384_DEPTH`).
+    pub fn is_valid_for_depth(&self, depth: usize) -> bool {
+        if depth == 0 || depth > BACKUP_NOTE_TREE_384_DEPTH {
+            return false;
+        }
+        if self.leaves_count >= (1u64 << depth) {
             return false;
         }
         let mut mask = 0u64;
         let mut prev: Option<u8> = None;
         for &(level, _) in &self.filled_subtrees {
-            if usize::from(level) >= BACKUP_NOTE_TREE_384_DEPTH {
+            if usize::from(level) >= depth {
                 return false;
             }
             if let Some(p) = prev
@@ -765,6 +849,60 @@ impl BackupNoteFrontier384 {
             mask |= 1u64 << level;
         }
         mask == self.leaves_count
+    }
+
+    /// Validates structural invariants: `leaves_count < 2^48`, levels strictly ascending and
+    /// `< 48`, and levels match the exact set bits of `leaves_count`.
+    pub fn is_valid(&self) -> bool {
+        self.is_valid_for_depth(BACKUP_NOTE_TREE_384_DEPTH)
+    }
+
+    /// Appends one 48-byte `SHAKE256-384` backup note commitment within a depth-32 era (`S3-04`).
+    ///
+    /// Returns `(pos_in_era, active_root_384, rolled_frozen_era_root_384)`. When the `2^32`-th
+    /// note fills the era, `rolled_frozen_era_root_384` carries the frozen 48-byte depth-32 root
+    /// for the completed era and `self` resets cleanly to `BackupNoteFrontier384::default()` for
+    /// the next era (eliminating any multi-century halt!).
+    pub fn append_for_era(
+        &mut self,
+        backup_cm: [u8; 48],
+    ) -> Result<BackupNoteEraAppendOutcome, &'static str> {
+        if !self.is_valid_for_depth(BACKUP_NOTE_ERA_DEPTH) {
+            return Err("corrupt per-era BackupNoteFrontier384 state");
+        }
+        let pos = self.leaves_count;
+        let mut cur = xcr_stark::m31_suite::shake256_384(BACKUP_NOTE_384_LEAF_TAG, &[&backup_cm]);
+        let mut level = 0u8;
+        let mut cursor = pos;
+        let mut remaining = Vec::with_capacity(self.filled_subtrees.len() + 1);
+        let mut iter = self.filled_subtrees.iter().copied().peekable();
+
+        while (cursor & 1) == 1 {
+            let Some((lvl, left)) = iter.next() else {
+                return Err("corrupt BackupNoteFrontier384 missing left sibling");
+            };
+            if lvl != level {
+                return Err("corrupt BackupNoteFrontier384 level mismatch");
+            }
+            cur = xcr_stark::m31_suite::shake256_384(BACKUP_NOTE_384_NODE_TAG, &[&left, &cur]);
+            cursor >>= 1;
+            level = level.saturating_add(1);
+        }
+
+        if pos + 1 == Self::era_capacity() {
+            // Exact 2^32-th leaf: all 32 levels folded into `cur` (the exact depth-32 era root!).
+            let frozen_era_root = cur;
+            self.leaves_count = 0;
+            self.filled_subtrees.clear();
+            return Ok((pos, [0u8; 48], Some(frozen_era_root)));
+        }
+
+        remaining.push((level, cur));
+        remaining.extend(iter);
+        self.filled_subtrees = remaining;
+        self.leaves_count = pos + 1;
+        let active_root = self.era_root();
+        Ok((pos, active_root, None))
     }
 
     /// Appends one 48-byte `SHAKE256-384` backup note commitment and returns its 64-bit global
@@ -802,12 +940,12 @@ impl BackupNoteFrontier384 {
         Ok(pos)
     }
 
-    /// Computes the exact 48-byte `SHAKE256-384` Merkle root matching
-    /// `BackupNoteTree384::with_depth(48).root()`.
-    pub fn root(&self) -> [u8; 48] {
+    /// Computes the exact 48-byte `SHAKE256-384` Merkle root at `depth` (`1..=48`).
+    pub fn root_for_depth(&self, depth: usize) -> [u8; 48] {
+        let depth = depth.clamp(1, BACKUP_NOTE_TREE_384_DEPTH);
         let mut empty = [0u8; 48];
         if self.leaves_count == 0 {
-            for _ in 0..BACKUP_NOTE_TREE_384_DEPTH {
+            for _ in 0..depth {
                 empty =
                     xcr_stark::m31_suite::shake256_384(BACKUP_NOTE_384_NODE_TAG, &[&empty, &empty]);
             }
@@ -815,7 +953,7 @@ impl BackupNoteFrontier384 {
         }
         let mut cur = empty;
         let mut idx = 0usize;
-        for d in 0..BACKUP_NOTE_TREE_384_DEPTH {
+        for d in 0..depth {
             if ((self.leaves_count >> d) & 1) == 1 {
                 let left = self
                     .filled_subtrees
@@ -833,12 +971,25 @@ impl BackupNoteFrontier384 {
             } else {
                 cur = xcr_stark::m31_suite::shake256_384(BACKUP_NOTE_384_NODE_TAG, &[&cur, &empty]);
             }
-            if d + 1 < BACKUP_NOTE_TREE_384_DEPTH {
+            if d + 1 < depth {
                 empty =
                     xcr_stark::m31_suite::shake256_384(BACKUP_NOTE_384_NODE_TAG, &[&empty, &empty]);
             }
         }
         cur
+    }
+
+    /// Computes the exact 48-byte `SHAKE256-384` per-era depth-32 root (`S3-04`).
+    #[inline]
+    pub fn era_root(&self) -> [u8; 48] {
+        self.root_for_depth(BACKUP_NOTE_ERA_DEPTH)
+    }
+
+    /// Computes the exact 48-byte `SHAKE256-384` Merkle root matching
+    /// `BackupNoteTree384::with_depth(48).root()`.
+    #[inline]
+    pub fn root(&self) -> [u8; 48] {
+        self.root_for_depth(BACKUP_NOTE_TREE_384_DEPTH)
     }
 
     /// Canonical 256-bit state-tree leaf committing this backup note frontier.
@@ -847,15 +998,6 @@ impl BackupNoteFrontier384 {
         crate::state_leaves::pq_pool_backup_frontier_384_leaf_hash(self)
     }
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `StoredAccount` (docs/NAMING_MIGRATION.md)"
-)]
-pub type StoredPocket = StoredAccount;
-// xcr-rename: keep-end
 
 #[cfg(test)]
 mod signal_tally_tests {

@@ -78,8 +78,11 @@ pub fn effective_governance_weight(
     if lag <= max_unpenalized_lag {
         return raw_weight;
     }
-    let shift = (lag - max_unpenalized_lag).min(63) as u32;
-    raw_weight >> shift
+    let shift = lag - max_unpenalized_lag;
+    if shift >= 64 {
+        return 0;
+    }
+    raw_weight >> u32::from(shift)
 }
 
 /// Lifecycle state of a protocol upgrade proposal.
@@ -581,6 +584,36 @@ mod tests {
                 RISK_STEWARD_COOLDOWN_EPOCHS,
             ),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn s2_12_zombie_lag_decay_scales_cleanly_past_v255_to_v1000_and_full_u64_zeroing() {
+        // Past v255 (v255 -> v256 -> v1000): lag <= 3 keeps 100%, lag 4 halves, lag 5 quarters.
+        assert_eq!(
+            effective_governance_weight(1_000, 255, 256, DEFAULT_ZOMBIE_VERSION_LAG),
+            1_000
+        );
+        assert_eq!(
+            effective_governance_weight(1_000, 252, 256, DEFAULT_ZOMBIE_VERSION_LAG),
+            500
+        );
+        assert_eq!(
+            effective_governance_weight(1_000, 997, 1_000, DEFAULT_ZOMBIE_VERSION_LAG),
+            1_000
+        );
+        assert_eq!(
+            effective_governance_weight(1_000, 996, 1_000, DEFAULT_ZOMBIE_VERSION_LAG),
+            500
+        );
+        assert_eq!(
+            effective_governance_weight(1_000, 995, 1_000, DEFAULT_ZOMBIE_VERSION_LAG),
+            250
+        );
+        // Even u64::MAX decays strictly to 0 once lag - max_lag >= 64 (no lingering 1-bit residue).
+        assert_eq!(
+            effective_governance_weight(u64::MAX, 1, 1_000, DEFAULT_ZOMBIE_VERSION_LAG),
+            0
         );
     }
 }

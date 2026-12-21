@@ -181,17 +181,6 @@ pub fn verify_rejects_pq_l1_domain(domain: &str) -> Result<(), PedersenDomainErr
     Ok(())
 }
 
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(
-    since = "0.5.8",
-    note = "split into `pedersen`, `borromean_range`, and `confidential_balance`"
-)]
-pub mod range_proof {
-    pub use super::borromean_range::*;
-    pub use super::confidential_balance::*;
-    pub use super::pedersen::*;
-}
-
 #[cfg(any(test, feature = "release-suite"))]
 mod release_probe;
 

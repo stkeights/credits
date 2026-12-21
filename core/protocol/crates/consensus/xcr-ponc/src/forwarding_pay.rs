@@ -907,18 +907,29 @@ pub fn refuse_edge_relay() -> Result<(), crate::ShareError> {
     Err(crate::ShareError::EdgeRelayDisabled)
 }
 
-/// Integer square root of `n` (⌊√n⌋), for √-credit weighting inside the forwarding pool.
+/// Integer square root of `n` (`⌊√n⌋`), for √-credit weighting inside the forwarding pool (`MD-05`).
 pub const fn isqrt_u128(n: u128) -> u64 {
     if n == 0 {
         return 0;
     }
-    let mut x0 = n;
-    let mut x1 = (n >> 1) + 1;
-    while x1 < x0 {
-        x0 = x1;
-        x1 = (x0 + n / x0) >> 1;
+    if n < 4 {
+        return 1;
     }
-    x0 as u64
+    // Initial upper bound `1 << ceil(bit_len / 2)` guarantees strict monotonic Newton convergence
+    // to exact `floor(sqrt(n))` for every `n in 4..=u128::MAX` without overflow.
+    let shift = (128 - n.leading_zeros()).div_ceil(2);
+    let mut x0 = if shift >= 64 {
+        1u128 << 64
+    } else {
+        1u128 << shift
+    };
+    loop {
+        let x1 = (x0 + n / x0) >> 1;
+        if x1 >= x0 {
+            return x0 as u64;
+        }
+        x0 = x1;
+    }
 }
 
 /// √-credit weight of one node's verified forwarding credit for the epoch.
@@ -2263,5 +2274,45 @@ mod tests {
             &opts,
         );
         assert_eq!(scores.get(&relay), Some(&2));
+    }
+
+    #[test]
+    fn md05_isqrt_u128_is_exact_floor_sqrt_across_small_and_full_u128_range() {
+        assert_eq!(isqrt_u128(0), 0);
+        assert_eq!(isqrt_u128(1), 1);
+        assert_eq!(isqrt_u128(2), 1);
+        assert_eq!(isqrt_u128(3), 1);
+        assert_eq!(isqrt_u128(4), 2);
+
+        let assert_exact_floor_sqrt = |n: u128| {
+            let r = u128::from(isqrt_u128(n));
+            let r_sq = r.checked_mul(r).expect("r^2 fits in u128");
+            assert!(r_sq <= n, "r={r} overshot sqrt({n})");
+            if r < u128::from(u64::MAX) {
+                let next = r + 1;
+                let next_sq = next.checked_mul(next).expect("(r+1)^2 fits in u128");
+                assert!(n < next_sq, "r={r} undershot sqrt({n})");
+            } else {
+                // r == u64::MAX => (r+1)^2 == 2^128 > u128::MAX >= n
+                assert_eq!(r, u128::from(u64::MAX));
+            }
+        };
+
+        for n in 0..=1_000u128 {
+            assert_exact_floor_sqrt(n);
+        }
+        for k in 1..=127u32 {
+            let p = 1u128 << k;
+            assert_exact_floor_sqrt(p - 1);
+            assert_exact_floor_sqrt(p);
+            assert_exact_floor_sqrt(p + 1);
+        }
+        let max_sq = u128::from(u64::MAX) * u128::from(u64::MAX);
+        assert_exact_floor_sqrt(max_sq - 1);
+        assert_exact_floor_sqrt(max_sq);
+        assert_exact_floor_sqrt(max_sq + 1);
+        assert_exact_floor_sqrt(u128::MAX - 1);
+        assert_exact_floor_sqrt(u128::MAX);
+        assert_eq!(isqrt_u128(u128::MAX), u64::MAX);
     }
 }

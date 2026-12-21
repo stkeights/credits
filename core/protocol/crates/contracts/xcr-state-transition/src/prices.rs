@@ -96,8 +96,13 @@ pub fn pools_and_prices_at(req: &NodeRpcRequest, state: &LedgerState, now_unix: 
             .filter(|p| p.total_lp_shares > 0)
             .take(24)
             .map(|p| {
-                let ticker = if let Some(tok) = state.tokens.get(&p.asset_id) {
-                    tok.ticker.clone()
+                let base_id = p.effective_base_asset_id();
+                let ticker = if let Some(tok) = state.tokens.get(&base_id) {
+                    if p.fee_bps == xcr_contracts::amm_pools::POOL_FEE_TIER_STANDARD_BPS {
+                        tok.ticker.clone()
+                    } else {
+                        format!("{}@{}bps", tok.ticker, p.fee_bps)
+                    }
                 } else if let Some((base_id, tier_bps)) = resolve_base_asset_and_tier(
                     &p.asset_id,
                     state.tokens.keys().take(MAX_READ_PAGE_ITEMS),
@@ -110,8 +115,8 @@ pub fn pools_and_prices_at(req: &NodeRpcRequest, state: &LedgerState, now_unix: 
                     p.asset_id,
                     ticker,
                     p.reserve_xcr,
-                    p.reserve_asset,
-                    p.total_lp_shares,
+                    u64::try_from(p.reserve_asset).unwrap_or(u64::MAX),
+                    u64::try_from(p.total_lp_shares).unwrap_or(u64::MAX),
                 )
             })
             .collect();

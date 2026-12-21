@@ -163,9 +163,6 @@ pub struct ShieldedAddress {
     pub diversifier: [u8; DIVERSIFIER_BYTES],
 }
 
-/// Alias emphasizing the payment-address role of [`ShieldedAddress`].
-pub type ShieldedPaymentAddress = ShieldedAddress;
-
 /// Deterministically derives the X25519 view-tag scanning keypair `(scan_sk, scan_pub)` from an
 /// ML-KEM-768 decapsulation key under `"XCR.POOL.NOTE.CHEAPKEX.V1"`.
 pub(crate) fn derive_scan_keypair(kem_dk: &MlKemDecapsulationKey) -> ([u8; 32], [u8; 32]) {

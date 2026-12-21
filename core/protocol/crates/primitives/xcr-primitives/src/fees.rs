@@ -355,6 +355,12 @@ impl SecurityEndurancePool {
     }
 }
 
+/// Hard upper ceiling on dynamic lane base fees (`100 XCR = 10^14 bits`).
+///
+/// Prevents sustained 100% lane utilization at 1M/1B-node scale from exploding exponential
+/// `9/8` base-fee steps to `u128::MAX` within hours while preserving strong congestion pricing.
+pub const MAX_DYNAMIC_BASE_FEE_BITS: u128 = 100 * BITS_PER_CREDIT;
+
 /// Dynamic base-fee controller targeting ~50% capacity utilization while pinning micro-fees.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DynamicFeeController {
@@ -418,17 +424,25 @@ impl DynamicFeeController {
         }
     }
 
-    /// Congestion up-step that cannot stick at the quiet floor: `max(min_fee + 1, ⌈fee·9/8⌉)`.
+    /// Congestion up-step that cannot stick at the quiet floor and is hard-clamped at
+    /// [`MAX_DYNAMIC_BASE_FEE_BITS`] (or `min_fee_bits` if configured higher):
+    /// `min(cap, max(min_fee + 1, ⌈fee·9/8⌉))`.
     #[inline]
     pub const fn step_up_escape(fee_bits: u128, min_fee_bits: u128) -> u128 {
+        let cap = if min_fee_bits > MAX_DYNAMIC_BASE_FEE_BITS {
+            min_fee_bits
+        } else {
+            MAX_DYNAMIC_BASE_FEE_BITS
+        };
         let floor_escape = min_fee_bits.saturating_add(1);
         // ⌈fee·9/8⌉ = fee + ⌈fee/8⌉; saturating_add avoids overflow near u128::MAX.
         let ceil_nine_eighths = fee_bits.saturating_add(fee_bits.div_ceil(8));
-        if ceil_nine_eighths > floor_escape {
+        let stepped = if ceil_nine_eighths > floor_escape {
             ceil_nine_eighths
         } else {
             floor_escape
-        }
+        };
+        if stepped > cap { cap } else { stepped }
     }
 
     /// Quiet down-step: `max(min_fee, ⌊fee·7/8⌋)`.
@@ -568,97 +582,33 @@ impl LaneFeeMarket {
     }
 }
 
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.7",
-    note = "renamed to `FEE_EMS_TIME_CONSTANT_EPOCHS` (docs/NAMING_MIGRATION.md)"
-)]
-pub const FEE_YEAR_EPOCHS: u128 = FEE_EMS_TIME_CONSTANT_EPOCHS;
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.7",
-    note = "renamed to `next_trailing_fee_ems_bits` (docs/NAMING_MIGRATION.md)"
-)]
-#[inline]
-pub const fn next_fee_year_bits(trailing_fee_ems_bits: u128, settled_fees: Amount) -> u128 {
-    next_trailing_fee_ems_bits(trailing_fee_ems_bits, settled_fees)
-}
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.7",
-    note = "renamed to `LaneFeeMarket` (docs/NAMING_MIGRATION.md)"
-)]
-pub type ThreeRoomFeeController = LaneFeeMarket;
-#[allow(dead_code, clippy::too_many_arguments)]
-impl FeeSplit {
-    #[deprecated(
-        since = "0.5.7",
-        note = "renamed to `compute_with_legacy_supply_floor` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub const fn compute_with_supply_guard(
-        fee: Amount,
-        circulating_supply: Amount,
-        supply_floor: Amount,
-    ) -> Self {
-        Self::compute_with_legacy_supply_floor(fee, circulating_supply, supply_floor)
-    }
-}
-#[allow(dead_code, clippy::too_many_arguments)]
-impl SecurityEndurancePool {
-    #[deprecated(
-        since = "0.5.7",
-        note = "renamed to `release_for_epoch` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub fn drip_for_epoch(&mut self) -> Amount {
-        Self::release_for_epoch(self)
-    }
-    #[deprecated(
-        since = "0.5.7",
-        note = "renamed to `release_for_epoch_with_inflow` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub fn drip_for_epoch_drought_rationed(&mut self, incoming_deposit: Amount) -> Amount {
-        Self::release_for_epoch_with_inflow(self, incoming_deposit)
-    }
-}
-#[allow(dead_code, clippy::too_many_arguments)]
-impl LaneFeeMarket {
-    #[deprecated(
-        since = "0.5.7",
-        note = "renamed to `FAST_PATH_LANE_CAPACITY` (docs/NAMING_MIGRATION.md)"
-    )]
-    pub const FAST_PAY_ROOM_CAP: usize = Self::FAST_PATH_LANE_CAPACITY;
-    #[deprecated(
-        since = "0.5.7",
-        note = "renamed to `SEAL_LANE_CAPACITY` (docs/NAMING_MIGRATION.md)"
-    )]
-    pub const CONTRACT_SEAL_ROOM_CAP: usize = Self::SEAL_LANE_CAPACITY;
-    #[deprecated(
-        since = "0.5.7",
-        note = "renamed to `SHIELDED_LANE_CAPACITY` (docs/NAMING_MIGRATION.md)"
-    )]
-    pub const SHIELDED_POOL_ROOM_CAP: usize = Self::SHIELDED_LANE_CAPACITY;
-}
-// xcr-rename: keep-end
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn the_fee_controller_never_overflows() {
+    fn the_fee_controller_never_overflows_and_clamps_at_max_dynamic_base_fee() {
         let mut ctrl = DynamicFeeController {
             base_fee_bits: u128::MAX - 10,
             min_fee_bits: MIN_BASE_FEE_BITS,
             target_utilization_bps: 5_000,
         };
         ctrl.on_window_utilization(10_000);
-        assert_eq!(ctrl.base_fee().bits(), u128::MAX);
+        assert_eq!(ctrl.base_fee().bits(), MAX_DYNAMIC_BASE_FEE_BITS);
         ctrl.on_window_utilization(0);
-        assert!(ctrl.base_fee().bits() < u128::MAX);
+        assert!(ctrl.base_fee().bits() < MAX_DYNAMIC_BASE_FEE_BITS);
+
+        // Sustained 100% congestion for 1,000 consecutive epochs never explodes past 100 XCR.
+        let mut congested = DynamicFeeController::new_default();
+        for _ in 0..1_000 {
+            congested.on_window_utilization(10_000);
+            assert!(congested.base_fee().bits() <= MAX_DYNAMIC_BASE_FEE_BITS);
+        }
+        assert_eq!(congested.base_fee().bits(), MAX_DYNAMIC_BASE_FEE_BITS);
+        assert_eq!(
+            DynamicFeeController::step_up_escape(MAX_DYNAMIC_BASE_FEE_BITS, MIN_BASE_FEE_BITS),
+            MAX_DYNAMIC_BASE_FEE_BITS
+        );
     }
 
     /// A fee charged for a seal that takes the burn leaves all of it for the seal.

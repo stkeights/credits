@@ -58,7 +58,6 @@ pub mod zk_fold_vm;
 
 use xcr_primitives::BITS_PER_CREDIT;
 
-#[allow(deprecated)]
 pub use difficulty::*;
 pub use epoch_dag::*;
 pub use forwarding_pay::{
@@ -89,13 +88,6 @@ pub use share::*;
 pub use share_weight::*;
 pub use vm::*;
 pub use zk_fold_vm::*;
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "split into `zk_fold_vm` and `share_weight`")]
-pub mod weights {
-    pub use super::share_weight::*;
-    pub use super::zk_fold_vm::*;
-}
 
 /// Initial Epoch 0 bootstrap issuance (`100 XCR` = `10^14` bits per epoch across all Share-DAG
 /// workers, at 12 decimal places).

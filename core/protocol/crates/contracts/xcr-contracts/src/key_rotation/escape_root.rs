@@ -162,6 +162,30 @@ pub fn verify_escape_root_pop(
     pk.verify_with_suite(suite, digest.as_bytes(), &sig)
 }
 
+/// Like [`verify_escape_root_pop`], additionally requiring that the FORS signature's wire suite
+/// matches `expected_suite` (so a SHA-256 V1 PoP cannot satisfy a `ForsShake256Root` member or
+/// vice versa).
+pub fn verify_escape_root_pop_for_suite(
+    chain: &ChainDomain,
+    account: &Address,
+    escape_root: &Hash32,
+    expected_suite: ForsHashSuite,
+    pop_sig_bytes: &[u8],
+) -> bool {
+    if *escape_root == Hash32::ZERO {
+        return false;
+    }
+    let Some((suite, sig)) = decode_fors_escape_sig(pop_sig_bytes) else {
+        return false;
+    };
+    if suite != expected_suite {
+        return false;
+    }
+    let digest = escape_root_pop_digest(chain, account, escape_root);
+    let pk = ForsFewTimePublicKey { root: *escape_root };
+    pk.verify_with_suite(suite, digest.as_bytes(), &sig)
+}
+
 /// What the account's active key signs to register its escape root. Also the operation's id.
 pub fn escape_root_register_digest(
     chain: &ChainDomain,

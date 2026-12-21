@@ -52,7 +52,10 @@ impl LedgerState {
         update_acc: bool,
     ) {
         let new_h = update_acc.then(|| handle_leaf_hash(&handle));
-        let old = self.handles.insert(handle.name.clone(), handle);
+        let name_key = handle.name.clone();
+        let old = self.handles.insert(name_key.clone(), handle);
+        let new_ref = self.handles.get(&name_key).cloned();
+        self.adjust_handle_indices(old.as_ref(), new_ref.as_ref());
         if update_acc {
             let old_h = old.as_ref().map(handle_leaf_hash);
             self.state_tree.replace(old_h.as_ref(), new_h);
@@ -71,10 +74,11 @@ impl LedgerState {
         fee_burned: Amount,
         update_acc: bool,
     ) {
-        if let Some(old) = self.handles.remove(&name)
-            && update_acc
-        {
-            self.state_tree.replace(Some(&handle_leaf_hash(&old)), None);
+        if let Some(old) = self.handles.remove(&name) {
+            self.adjust_handle_indices(Some(&old), None);
+            if update_acc {
+                self.state_tree.replace(Some(&handle_leaf_hash(&old)), None);
+            }
         }
         self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.insert_nullifier_mem(tx_id, update_acc);

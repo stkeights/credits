@@ -45,7 +45,13 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::net::{IpAddr, SocketAddr};
 
+use xcr_crypto::domain_hash;
+use xcr_primitives::Hash32;
+
 use crate::transport_frame::{PreauthByteCount, PreauthSend, canonical_peer_addr, is_unicast_peer};
+
+/// Registered active domain tag for deterministic session rekey jitter derivation.
+const SESSION_REKEY_JITTER_DOMAIN: &str = "XCR.P2P.SESSION_REKEY.V1";
 
 // ── Default Admission, Session, & Gossip Constants ──────────────────────────────────────────────
 
@@ -58,8 +64,13 @@ pub const OUTBOUND_SESSION_RESERVE: usize = MAX_ESTABLISHED_SESSIONS / 4;
 pub const MAX_INBOUND_SESSIONS: usize = MAX_ESTABLISHED_SESSIONS - OUTBOUND_SESSION_RESERVE;
 /// Maximum concurrent sessions admitted from any single canonical IP address.
 pub const MAX_SESSIONS_PER_IP: usize = 4;
-/// Maximum concurrent sessions admitted from any single public IPv4 `/24` or IPv6 `/32` subnet.
-pub const MAX_PEER_SESSIONS_PER_SUBNET: usize = 4;
+/// Maximum concurrent outbound sessions admitted per IPv4 `/24` or IPv6 `/48` subnet (`S4-12`).
+pub const MAX_OUTBOUND_SESSIONS_PER_SUBNET: usize = 4;
+/// Maximum concurrent inbound sessions admitted per IPv4 `/24` or IPv6 `/48` subnet so CGNAT /
+/// campus subscribers are not starved while outbound eclipse resistance stays strict (`S4-12`).
+pub const MAX_INBOUND_SESSIONS_PER_SUBNET: usize = 16;
+/// Default outbound per-subnet cap alias matching [`MAX_OUTBOUND_SESSIONS_PER_SUBNET`].
+pub const MAX_PEER_SESSIONS_PER_SUBNET: usize = MAX_OUTBOUND_SESSIONS_PER_SUBNET;
 /// Default accumulated misbehavior score at which a peer is banned.
 pub const DEFAULT_BAN_SCORE_THRESHOLD: u32 = 100;
 /// Default peer ban duration in milliseconds (`120` seconds).
@@ -82,42 +93,56 @@ pub const DEFAULT_SESSION_IDLE_TIMEOUT_MS: u64 = 600_000;
 pub const DEFAULT_GOSSIP_RETRY_MS: u64 = 400;
 /// Default total transmission attempts before a reliable gossip entry expires.
 pub const DEFAULT_GOSSIP_MAX_ATTEMPTS: u8 = 6;
-/// Default global cap on unacknowledged reliable gossip entries.
-pub const DEFAULT_MAX_PENDING_GOSSIP: usize = 4_096;
+/// Default global cap on unacknowledged reliable gossip entries (`65,536`, preventing 340 ms
+/// overflow at `1,000+` TPS, `S4-13`).
+pub const DEFAULT_MAX_PENDING_GOSSIP: usize = 65_536;
 /// Default per-peer cap on unacknowledged reliable gossip entries.
 pub const DEFAULT_MAX_PENDING_GOSSIP_PER_PEER: usize = 32;
-/// Default cap on deduplicated inbound `(peer, msg_id)` history.
-pub const DEFAULT_SEEN_GOSSIP_CAP: usize = 8_192;
+/// Default cap on deduplicated inbound `(peer, msg_id)` history (`131,072`, `S4-13`).
+pub const DEFAULT_SEEN_GOSSIP_CAP: usize = 131_072;
 
 // ── Subnet Bucketing & Peer Admission Table ─────────────────────────────────────────────────────
 
-/// Routing-prefix bucket for peer eclipse defence: IPv4 `/24` (including IPv4-mapped IPv6
-/// `::ffff:a.b.c.d`) and IPv6 `/32`, while exempting loopback and unspecified addresses.
+/// Routing-prefix bucket for peer eclipse defence, unified 1:1 with
+/// `xcr_consensus::IpSubnetBucket` (`S4-12`): IPv4 `/24` (including IPv4-mapped IPv6
+/// `::ffff:a.b.c.d`) and IPv6 `/48` (avoiding `/32` consumer-ISP collateral DoS), with dedicated
+/// `Unspecified` bucket and `Loopback` exemption.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IpSubnetBucket {
     Loopback,
+    Unspecified,
     V4Slash24([u8; 3]),
-    V6Slash32([u8; 4]),
+    V6Slash48([u8; 6]),
+}
+
+impl From<xcr_consensus::IpSubnetBucket> for IpSubnetBucket {
+    fn from(b: xcr_consensus::IpSubnetBucket) -> Self {
+        match b {
+            xcr_consensus::IpSubnetBucket::Loopback => Self::Loopback,
+            xcr_consensus::IpSubnetBucket::Unspecified => Self::Unspecified,
+            xcr_consensus::IpSubnetBucket::V4Slash24(v) => Self::V4Slash24(v),
+            xcr_consensus::IpSubnetBucket::V6Slash48(v) => Self::V6Slash48(v),
+        }
+    }
+}
+
+impl From<IpSubnetBucket> for xcr_consensus::IpSubnetBucket {
+    fn from(b: IpSubnetBucket) -> Self {
+        match b {
+            IpSubnetBucket::Loopback => Self::Loopback,
+            IpSubnetBucket::Unspecified => Self::Unspecified,
+            IpSubnetBucket::V4Slash24(v) => Self::V4Slash24(v),
+            IpSubnetBucket::V6Slash48(v) => Self::V6Slash48(v),
+        }
+    }
 }
 
 impl IpSubnetBucket {
-    /// Classifies `ip` into its canonical subnet bucket (`Loopback`, `V4Slash24`, or `V6Slash32`).
+    /// Classifies `ip` into its canonical subnet bucket (`Loopback`, `Unspecified`, `V4Slash24`,
+    /// or `V6Slash48`), delegating directly to `xcr_consensus::IpSubnetBucket::of_ip` (`S4-12`).
     #[must_use]
     pub fn of_ip(ip: IpAddr) -> Self {
-        let canonical = ip.to_canonical();
-        if canonical.is_loopback() || canonical.is_unspecified() {
-            return Self::Loopback;
-        }
-        match canonical {
-            IpAddr::V4(v4) => {
-                let o = v4.octets();
-                Self::V4Slash24([o[0], o[1], o[2]])
-            }
-            IpAddr::V6(v6) => {
-                let o = v6.octets();
-                Self::V6Slash32([o[0], o[1], o[2], o[3]])
-            }
-        }
+        Self::from(xcr_consensus::IpSubnetBucket::of_ip(ip))
     }
 
     /// Classifies a socket address after unwrapping IPv4-mapped IPv6.
@@ -140,7 +165,11 @@ pub struct PeerAdmissionConfig {
     pub max_total_peers: usize,
     pub max_inbound_peers: usize,
     pub max_peers_per_ip: usize,
+    /// Per-subnet cap enforced on outbound sessions (default [`MAX_OUTBOUND_SESSIONS_PER_SUBNET`] = `4`).
     pub max_peers_per_subnet: usize,
+    /// Per-subnet cap enforced on inbound sessions (default [`MAX_INBOUND_SESSIONS_PER_SUBNET`] = `16`,
+    /// `S4-12` CGNAT fairness).
+    pub max_inbound_peers_per_subnet: usize,
     pub ban_threshold: u32,
     pub ban_duration_ms: u64,
     pub max_penalty_entries: usize,
@@ -153,7 +182,8 @@ impl Default for PeerAdmissionConfig {
             max_total_peers: MAX_ESTABLISHED_SESSIONS,
             max_inbound_peers: MAX_INBOUND_SESSIONS,
             max_peers_per_ip: MAX_SESSIONS_PER_IP,
-            max_peers_per_subnet: MAX_PEER_SESSIONS_PER_SUBNET,
+            max_peers_per_subnet: MAX_OUTBOUND_SESSIONS_PER_SUBNET,
+            max_inbound_peers_per_subnet: MAX_INBOUND_SESSIONS_PER_SUBNET,
             ban_threshold: DEFAULT_BAN_SCORE_THRESHOLD,
             ban_duration_ms: DEFAULT_BAN_DURATION_MS,
             max_penalty_entries: DEFAULT_MAX_PENALTY_ENTRIES,
@@ -229,12 +259,17 @@ pub struct PeerAdmissionTable {
     config: PeerAdmissionConfig,
     seeds: BTreeSet<SocketAddr>,
     active: BTreeMap<SocketAddr, AdmittedPeerEntry>,
+    peer_identities: BTreeMap<SocketAddr, Hash32>,
     ip_counts: BTreeMap<IpAddr, usize>,
-    subnet_counts: BTreeMap<IpSubnetBucket, usize>,
+    outbound_subnet_counts: BTreeMap<IpSubnetBucket, usize>,
+    inbound_subnet_counts: BTreeMap<IpSubnetBucket, usize>,
     inbound_count: usize,
-    /// Keyed by canonical [`IpAddr`] (IPv4-mapped IPv6 unwrapped to IPv4) so UDP source-port
-    /// rotation cannot evade bans or evict legitimate bans (`07 HIGH-04`).
+    /// Pre-handshake penalties keyed by canonical [`IpAddr`] (IPv4-mapped IPv6 unwrapped to IPv4)
+    /// so UDP source-port rotation cannot evade bans or evict legitimate bans (`07 HIGH-04`).
     penalties: BTreeMap<IpAddr, PeerPenaltyEntry>,
+    /// Post-handshake authenticated-peer penalties keyed by cryptographic `peer_id` (`S4-02`),
+    /// isolating CGNAT subscribers sharing one public IP from collateral IP-level blackholing.
+    identity_penalties: BTreeMap<Hash32, PeerPenaltyEntry>,
     /// Keyed by canonical [`IpAddr`] so UDP source-port rotation shares one pre-auth
     /// amplification budget (`07 HIGH-04`).
     preauth: BTreeMap<IpAddr, PreauthEntry>,
@@ -254,10 +289,13 @@ impl PeerAdmissionTable {
             config,
             seeds: BTreeSet::new(),
             active: BTreeMap::new(),
+            peer_identities: BTreeMap::new(),
             ip_counts: BTreeMap::new(),
-            subnet_counts: BTreeMap::new(),
+            outbound_subnet_counts: BTreeMap::new(),
+            inbound_subnet_counts: BTreeMap::new(),
             inbound_count: 0,
             penalties: BTreeMap::new(),
+            identity_penalties: BTreeMap::new(),
             preauth: BTreeMap::new(),
         }
     }
@@ -267,7 +305,7 @@ impl PeerAdmissionTable {
         self.seeds.insert(canonical_peer_addr(addr));
     }
 
-    /// Returns whether `addr`'s canonical IP is currently under an active ban at `now_ms`.
+    /// Returns whether `addr`'s canonical IP is currently under an active pre-handshake ban at `now_ms`.
     #[must_use]
     pub fn is_banned(&self, addr: SocketAddr, now_ms: u64) -> bool {
         let ip = canonical_peer_addr(addr).ip();
@@ -275,6 +313,54 @@ impl PeerAdmissionTable {
             .get(&ip)
             .and_then(|p| p.banned_until_ms)
             .is_some_and(|until| now_ms < until)
+    }
+
+    /// Returns whether authenticated identity `peer_id` is currently banned at `now_ms` (`S4-02`).
+    #[must_use]
+    pub fn is_identity_banned(&self, peer_id: &Hash32, now_ms: u64) -> bool {
+        self.identity_penalties
+            .get(peer_id)
+            .and_then(|p| p.banned_until_ms)
+            .is_some_and(|until| now_ms < until)
+    }
+
+    /// Returns the authenticated identity `peer_id`'s current misbehavior score at `now_ms`
+    /// (`0` after a ban has expired, `S4-02`).
+    #[must_use]
+    pub fn identity_misbehavior_score(&self, peer_id: &Hash32, now_ms: u64) -> u32 {
+        let Some(entry) = self.identity_penalties.get(peer_id) else {
+            return 0;
+        };
+        if let Some(until) = entry.banned_until_ms
+            && now_ms >= until
+        {
+            return 0;
+        }
+        entry.score
+    }
+
+    /// Binds an established socket `addr` to its authenticated cryptographic `peer_id` after the
+    /// handshake completes (`S4-02`). Rejects and evicts `addr` if `peer_id` is currently banned.
+    pub fn bind_peer_identity(
+        &mut self,
+        addr: SocketAddr,
+        peer_id: Hash32,
+        now_ms: u64,
+    ) -> Result<(), PeerAdmitError> {
+        let canonical = canonical_peer_addr(addr);
+        if let Some(entry) = self.identity_penalties.get(&peer_id).copied()
+            && let Some(until_ms) = entry.banned_until_ms
+        {
+            if now_ms < until_ms {
+                self.remove_peer(canonical);
+                return Err(PeerAdmitError::Banned { until_ms });
+            }
+            self.identity_penalties.remove(&peer_id);
+        }
+        if self.active.contains_key(&canonical) {
+            self.peer_identities.insert(canonical, peer_id);
+        }
+        Ok(())
     }
 
     /// Returns the peer IP's current misbehavior score at `now_ms` (`0` after a ban has expired).
@@ -293,8 +379,8 @@ impl PeerAdmissionTable {
     }
 
     /// Attempts to admit `addr` in `direction` at `now_ms`, enforcing unicast validation,
-    /// active IP-level bans, total/inbound capacity, per-IP caps, and IPv4 `/24` + IPv6 `/32`
-    /// subnet caps.
+    /// active IP-level bans, total/inbound capacity, per-IP caps, and separate outbound/inbound
+    /// IPv4 `/24` + IPv6 `/48` subnet caps (`S4-12`).
     pub fn try_admit(
         &mut self,
         addr: SocketAddr,
@@ -333,8 +419,17 @@ impl PeerAdmissionTable {
             if ip_used >= self.config.max_peers_per_ip {
                 return Err(PeerAdmitError::PerIpCapExceeded);
             }
-            let subnet_used = self.subnet_counts.get(&subnet).copied().unwrap_or(0);
-            if subnet_used >= self.config.max_peers_per_subnet {
+            let (subnet_used, subnet_cap) = match direction {
+                PeerDirection::Outbound => (
+                    self.outbound_subnet_count(subnet),
+                    self.config.max_peers_per_subnet,
+                ),
+                PeerDirection::Inbound => (
+                    self.inbound_subnet_count(subnet),
+                    self.config.max_inbound_peers_per_subnet,
+                ),
+            };
+            if subnet_used >= subnet_cap {
                 return Err(PeerAdmitError::SubnetCapExceeded(subnet));
             }
         }
@@ -347,22 +442,44 @@ impl PeerAdmissionTable {
                 last_seen_ms: now_ms,
             },
         );
-        if direction == PeerDirection::Inbound {
-            self.inbound_count = self.inbound_count.saturating_add(1);
+        match direction {
+            PeerDirection::Inbound => {
+                self.inbound_count = self.inbound_count.saturating_add(1);
+                *self.inbound_subnet_counts.entry(subnet).or_insert(0) += 1;
+            }
+            PeerDirection::Outbound => {
+                *self.outbound_subnet_counts.entry(subnet).or_insert(0) += 1;
+            }
         }
         *self.ip_counts.entry(canonical.ip()).or_insert(0) += 1;
-        *self.subnet_counts.entry(subnet).or_insert(0) += 1;
         Ok(PeerAdmitOutcome::Admitted)
     }
 
-    /// Removes `addr` from the active peer table, freeing its IP and subnet slots.
+    /// Removes `addr` from the active peer table, freeing its IP and directional subnet slots.
     pub fn remove_peer(&mut self, addr: SocketAddr) -> bool {
         let canonical = canonical_peer_addr(addr);
         let Some(entry) = self.active.remove(&canonical) else {
             return false;
         };
-        if entry.direction == PeerDirection::Inbound {
-            self.inbound_count = self.inbound_count.saturating_sub(1);
+        self.peer_identities.remove(&canonical);
+        match entry.direction {
+            PeerDirection::Inbound => {
+                self.inbound_count = self.inbound_count.saturating_sub(1);
+                if let Some(c) = self.inbound_subnet_counts.get_mut(&entry.subnet) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        self.inbound_subnet_counts.remove(&entry.subnet);
+                    }
+                }
+            }
+            PeerDirection::Outbound => {
+                if let Some(c) = self.outbound_subnet_counts.get_mut(&entry.subnet) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        self.outbound_subnet_counts.remove(&entry.subnet);
+                    }
+                }
+            }
         }
         if let Some(c) = self.ip_counts.get_mut(&canonical.ip()) {
             *c = c.saturating_sub(1);
@@ -370,13 +487,87 @@ impl PeerAdmissionTable {
                 self.ip_counts.remove(&canonical.ip());
             }
         }
-        if let Some(c) = self.subnet_counts.get_mut(&entry.subnet) {
-            *c = c.saturating_sub(1);
-            if *c == 0 {
-                self.subnet_counts.remove(&entry.subnet);
+        true
+    }
+
+    /// Records post-handshake misbehavior against authenticated `peer_id` at `addr` (`S4-02`).
+    ///
+    /// Unlike [`Self::record_misbehavior`], this NEVER installs an IP-level ban and NEVER evicts
+    /// unrelated sessions sharing `addr`'s public IP (preventing CGNAT collateral blackholing).
+    /// When `ban_threshold` is reached, `peer_id` is banned for `ban_duration_ms` and only `addr`
+    /// (plus any other sockets explicitly bound to `peer_id`) is evicted.
+    pub fn record_identity_misbehavior(
+        &mut self,
+        peer_id: &Hash32,
+        addr: SocketAddr,
+        points: u32,
+        now_ms: u64,
+    ) -> MisbehaviorVerdict {
+        let mut entry = match self.identity_penalties.get(peer_id).copied() {
+            Some(existing) if existing.banned_until_ms.is_some_and(|u| now_ms >= u) => {
+                PeerPenaltyEntry {
+                    score: 0,
+                    banned_until_ms: None,
+                    updated_at_ms: now_ms,
+                }
+            }
+            Some(existing) => existing,
+            None => PeerPenaltyEntry {
+                score: 0,
+                banned_until_ms: None,
+                updated_at_ms: now_ms,
+            },
+        };
+        entry.score = entry.score.saturating_add(points);
+        entry.updated_at_ms = now_ms;
+
+        if !self.identity_penalties.contains_key(peer_id)
+            && self.config.max_penalty_entries > 0
+            && self.identity_penalties.len() >= self.config.max_penalty_entries
+        {
+            self.prune_expired_bans(now_ms);
+            if self.identity_penalties.len() >= self.config.max_penalty_entries
+                && let Some(evict_key) = self
+                    .identity_penalties
+                    .iter()
+                    .min_by_key(|(k, v)| {
+                        (v.banned_until_ms.is_some(), v.score, v.updated_at_ms, *k)
+                    })
+                    .map(|(k, _)| *k)
+            {
+                self.identity_penalties.remove(&evict_key);
             }
         }
-        true
+
+        let threshold = self.config.ban_threshold.max(1);
+        if entry.score >= threshold {
+            let until_ms = now_ms.saturating_add(self.config.ban_duration_ms);
+            entry.banned_until_ms = Some(
+                entry
+                    .banned_until_ms
+                    .map_or(until_ms, |prev| prev.max(until_ms)),
+            );
+            self.identity_penalties.insert(*peer_id, entry);
+            let canonical = canonical_peer_addr(addr);
+            self.remove_peer(canonical);
+            let bound_to_peer: Vec<SocketAddr> = self
+                .peer_identities
+                .iter()
+                .filter_map(|(&sa, id)| (id == peer_id).then_some(sa))
+                .collect();
+            for sa in bound_to_peer {
+                self.remove_peer(sa);
+            }
+            return MisbehaviorVerdict::Banned {
+                score: entry.score,
+                until_ms: entry.banned_until_ms.unwrap_or(until_ms),
+            };
+        }
+        self.identity_penalties.insert(*peer_id, entry);
+        MisbehaviorVerdict::Warned {
+            score: entry.score,
+            remaining: threshold.saturating_sub(entry.score),
+        }
     }
 
     /// Adds `points` to `addr`'s canonical IP misbehavior score at `now_ms`. Once the score
@@ -455,12 +646,15 @@ impl PeerAdmissionTable {
         }
     }
 
-    /// Removes all bans that have expired by `now_ms`, returning how many entries were cleared.
+    /// Removes all IP and identity bans that have expired by `now_ms`, returning how many entries
+    /// were cleared.
     pub fn prune_expired_bans(&mut self, now_ms: u64) -> usize {
-        let before = self.penalties.len();
+        let before = self.penalties.len() + self.identity_penalties.len();
         self.penalties
             .retain(|_, p| !p.banned_until_ms.is_some_and(|until| now_ms >= until));
-        before.saturating_sub(self.penalties.len())
+        self.identity_penalties
+            .retain(|_, p| !p.banned_until_ms.is_some_and(|until| now_ms >= until));
+        before.saturating_sub(self.penalties.len() + self.identity_penalties.len())
     }
 
     /// Notes `nbytes` received from an unauthenticated source `addr`'s canonical IP at `now_ms`.
@@ -555,10 +749,29 @@ impl PeerAdmissionTable {
         self.active.contains_key(&canonical_peer_addr(addr))
     }
 
-    /// Number of currently admitted peers in `bucket`.
+    /// Total number of currently admitted peers (outbound + inbound) in `bucket`.
     #[must_use]
     pub fn subnet_count(&self, bucket: IpSubnetBucket) -> usize {
-        self.subnet_counts.get(&bucket).copied().unwrap_or(0)
+        self.outbound_subnet_count(bucket)
+            .saturating_add(self.inbound_subnet_count(bucket))
+    }
+
+    /// Number of currently admitted outbound peers in `bucket`.
+    #[must_use]
+    pub fn outbound_subnet_count(&self, bucket: IpSubnetBucket) -> usize {
+        self.outbound_subnet_counts
+            .get(&bucket)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Number of currently admitted inbound peers in `bucket`.
+    #[must_use]
+    pub fn inbound_subnet_count(&self, bucket: IpSubnetBucket) -> usize {
+        self.inbound_subnet_counts
+            .get(&bucket)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Timestamp when `addr` was admitted, if currently active.
@@ -655,10 +868,14 @@ impl SessionRekeyPolicy {
 }
 
 /// Pure Sans-I/O monotonic send-nonce allocator, 1,024-packet sliding receive replay window,
-/// mandatory rekey gate, and session idle timeout guard.
+/// proactive jittered soft-rekey scheduler (`S4-03`), mandatory hard rekey gate, and session idle
+/// timeout guard.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionNonceGuard {
     policy: SessionRekeyPolicy,
+    soft_rekey_age_ms: u64,
+    soft_rekey_packets: u64,
+    jitter_seed: Option<[u8; 32]>,
     next_tx_nonce: u64,
     packets_since_rekey: u64,
     rekey_epoch: u64,
@@ -669,11 +886,68 @@ pub struct SessionNonceGuard {
 }
 
 impl SessionNonceGuard {
-    /// Initializes a guard for a freshly established session at `now_ms`.
+    const fn compute_soft_rekey_packets(max_packets: u64) -> u64 {
+        if max_packets == 0 {
+            return 0;
+        }
+        let raw = ((max_packets as u128).saturating_mul(75) / 100) as u64;
+        if raw == 0 {
+            1
+        } else if max_packets > 1 && raw >= max_packets {
+            max_packets - 1
+        } else {
+            raw
+        }
+    }
+
+    const fn compute_soft_rekey_age_ms(max_age_ms: u64, pct: u64) -> u64 {
+        if max_age_ms == 0 {
+            return 0;
+        }
+        let clamped_pct = if pct < 75 {
+            75
+        } else if pct > 90 {
+            90
+        } else {
+            pct
+        };
+        let raw = ((max_age_ms as u128).saturating_mul(clamped_pct as u128) / 100) as u64;
+        if raw == 0 {
+            1
+        } else if max_age_ms > 1 && raw >= max_age_ms {
+            max_age_ms - 1
+        } else {
+            raw
+        }
+    }
+
+    fn jitter_pct_for_epoch(session_seed: &[u8; 32], rekey_epoch: u64) -> u64 {
+        let digest = domain_hash(
+            SESSION_REKEY_JITTER_DOMAIN,
+            &[b"soft-jitter", session_seed, &rekey_epoch.to_le_bytes()],
+        );
+        let raw = u64::from_le_bytes([
+            digest.0[0],
+            digest.0[1],
+            digest.0[2],
+            digest.0[3],
+            digest.0[4],
+            digest.0[5],
+            digest.0[6],
+            digest.0[7],
+        ]);
+        75 + (raw % 16)
+    }
+
+    /// Initializes a guard for a freshly established session at `now_ms` with deterministic baseline
+    /// `75%` soft-rekey thresholds.
     #[must_use]
     pub const fn new(policy: SessionRekeyPolicy, now_ms: u64) -> Self {
         Self {
             policy,
+            soft_rekey_age_ms: Self::compute_soft_rekey_age_ms(policy.max_key_age_ms, 75),
+            soft_rekey_packets: Self::compute_soft_rekey_packets(policy.max_packets_per_key),
+            jitter_seed: None,
             next_tx_nonce: 1,
             packets_since_rekey: 0,
             rekey_epoch: 0,
@@ -682,6 +956,59 @@ impl SessionNonceGuard {
             highest_rx_nonce: 0,
             rx_window_bitmap: [0u64; 16],
         }
+    }
+
+    /// Initializes a guard with deterministic `75%..=90%` jittered `soft_rekey_age_ms` derived
+    /// from `session_seed` (`session_id` or `peer_seed`, `S4-03`), preventing synchronized rekey
+    /// storms across fleets while initiating background re-handshake before `needs_rekey` blocks.
+    #[must_use]
+    pub fn new_with_jitter(
+        policy: SessionRekeyPolicy,
+        now_ms: u64,
+        session_seed: [u8; 32],
+    ) -> Self {
+        let pct = Self::jitter_pct_for_epoch(&session_seed, 0);
+        Self {
+            policy,
+            soft_rekey_age_ms: Self::compute_soft_rekey_age_ms(policy.max_key_age_ms, pct),
+            soft_rekey_packets: Self::compute_soft_rekey_packets(policy.max_packets_per_key),
+            jitter_seed: Some(session_seed),
+            next_tx_nonce: 1,
+            packets_since_rekey: 0,
+            rekey_epoch: 0,
+            key_born_ms: now_ms,
+            last_activity_ms: now_ms,
+            highest_rx_nonce: 0,
+            rx_window_bitmap: [0u64; 16],
+        }
+    }
+
+    /// Proactive soft-rekey age threshold in milliseconds (`75%..=90%` of `max_key_age_ms`).
+    #[must_use]
+    pub const fn soft_rekey_age_ms(&self) -> u64 {
+        self.soft_rekey_age_ms
+    }
+
+    /// Proactive soft-rekey packet threshold (`75%` of `max_packets_per_key`).
+    #[must_use]
+    pub const fn soft_rekey_packets(&self) -> u64 {
+        self.soft_rekey_packets
+    }
+
+    /// Returns `true` when the session should initiate a background proactive re-handshake
+    /// (`75%..=90%` of key age or `75%` of packet budget), BEFORE hard fail-closed
+    /// [`Self::needs_rekey`] blocks `next_send_nonce` (`S4-03`).
+    #[must_use]
+    pub const fn soft_rekey_due(&self, now_ms: u64) -> bool {
+        if self.soft_rekey_packets > 0 && self.packets_since_rekey >= self.soft_rekey_packets {
+            return true;
+        }
+        if self.soft_rekey_age_ms > 0
+            && now_ms.saturating_sub(self.key_born_ms) >= self.soft_rekey_age_ms
+        {
+            return true;
+        }
+        self.needs_rekey(now_ms).is_some()
     }
 
     /// Returns whether the session is idle-expired at `now_ms`.
@@ -774,12 +1101,18 @@ impl SessionNonceGuard {
     }
 
     /// Records completion of a symmetric key ratchet at `now_ms`, advancing `rekey_epoch` and
-    /// resetting per-key packet/age counters while keeping `next_tx_nonce` strictly monotonic.
+    /// resetting per-key packet/age counters (and re-jittering `soft_rekey_age_ms` when seeded)
+    /// while keeping `next_tx_nonce` strictly monotonic.
     pub fn complete_rekey(&mut self, now_ms: u64) {
         self.rekey_epoch = self.rekey_epoch.saturating_add(1);
         self.packets_since_rekey = 0;
         self.key_born_ms = now_ms;
         self.last_activity_ms = self.last_activity_ms.max(now_ms);
+        if let Some(seed) = self.jitter_seed {
+            let pct = Self::jitter_pct_for_epoch(&seed, self.rekey_epoch);
+            self.soft_rekey_age_ms =
+                Self::compute_soft_rekey_age_ms(self.policy.max_key_age_ms, pct);
+        }
     }
 
     /// Current rekey epoch counter.
@@ -1066,12 +1399,13 @@ mod tests {
     }
 
     #[test]
-    fn peer_admission_enforces_ipv4_slash24_and_ipv6_slash32_caps_and_exempts_loopback_and_seeds() {
+    fn peer_admission_enforces_ipv4_slash24_and_ipv6_slash48_caps_and_exempts_loopback_and_seeds() {
         let mut table = PeerAdmissionTable::new(PeerAdmissionConfig {
             max_total_peers: 32,
             max_inbound_peers: 24,
             max_peers_per_ip: 2,
             max_peers_per_subnet: 3,
+            max_inbound_peers_per_subnet: 3,
             ..PeerAdmissionConfig::default()
         });
 
@@ -1120,11 +1454,12 @@ mod tests {
             Ok(PeerAdmitOutcome::Admitted)
         );
 
-        // IPv6 /32 cap: 3 hosts in 2001:db8::/32 admitted, 4th rejected, 2001:db9::/32 allowed.
+        // IPv6 /48 cap (`S4-12`): 3 hosts in 2001:db8:abcd::/48 admitted, 4th rejected,
+        // while neighboring /48 (2001:db8:abce::/48, same /32 ISP!) is admitted cleanly.
         for host in 1..=3u16 {
             assert_eq!(
                 table.try_admit(
-                    v6([0x2001, 0x0db8, host, 0, 0, 0, 0, 1], 9730),
+                    v6([0x2001, 0x0db8, 0xabcd, host, 0, 0, 0, 1], 9730),
                     PeerDirection::Outbound,
                     100
                 ),
@@ -1133,17 +1468,17 @@ mod tests {
         }
         assert_eq!(
             table.try_admit(
-                v6([0x2001, 0x0db8, 4, 0, 0, 0, 0, 1], 9730),
+                v6([0x2001, 0x0db8, 0xabcd, 4, 0, 0, 0, 1], 9730),
                 PeerDirection::Outbound,
                 100
             ),
             Err(PeerAdmitError::SubnetCapExceeded(
-                IpSubnetBucket::V6Slash32([0x20, 0x01, 0x0d, 0xb8])
+                IpSubnetBucket::V6Slash48([0x20, 0x01, 0x0d, 0xb8, 0xab, 0xcd])
             ))
         );
         assert_eq!(
             table.try_admit(
-                v6([0x2001, 0x0db9, 1, 0, 0, 0, 0, 1], 9730),
+                v6([0x2001, 0x0db8, 0xabce, 1, 0, 0, 0, 1], 9730),
                 PeerDirection::Outbound,
                 100
             ),
@@ -1166,6 +1501,7 @@ mod tests {
             max_inbound_peers: 2,
             max_peers_per_ip: 4,
             max_peers_per_subnet: 4,
+            max_inbound_peers_per_subnet: 4,
             ban_threshold: 50,
             ban_duration_ms: 10_000,
             max_penalty_entries: 16,
@@ -1265,6 +1601,7 @@ mod tests {
             max_inbound_peers: 8,
             max_peers_per_ip: 4,
             max_peers_per_subnet: 8,
+            max_inbound_peers_per_subnet: 8,
             ban_threshold: 50,
             ban_duration_ms: 10_000,
             max_penalty_entries: 4,
@@ -1464,5 +1801,144 @@ mod tests {
         assert!(queue.record_inbound_delivery(p1, 101));
         assert!(queue.record_inbound_delivery(p1, 102)); // evicts 100
         assert!(queue.record_inbound_delivery(p1, 100));
+
+        // High-TPS default capacities (`S4-13`).
+        assert_eq!(DEFAULT_MAX_PENDING_GOSSIP, 65_536);
+        assert_eq!(DEFAULT_SEEN_GOSSIP_CAP, 131_072);
+    }
+
+    #[test]
+    fn post_handshake_identity_ban_does_not_blackhole_cgnat_neighbors_and_directional_subnet_caps()
+    {
+        let mut table = PeerAdmissionTable::default();
+        // Default directional CGNAT subnet caps (`S4-12`): outbound = 4, inbound = 16.
+        for host in 1..=MAX_INBOUND_SESSIONS_PER_SUBNET as u8 {
+            assert_eq!(
+                table.try_admit(v4(203, 0, 113, host, 9730), PeerDirection::Inbound, 100),
+                Ok(PeerAdmitOutcome::Admitted)
+            );
+        }
+        assert_eq!(
+            table.try_admit(
+                v4(
+                    203,
+                    0,
+                    113,
+                    (MAX_INBOUND_SESSIONS_PER_SUBNET + 1) as u8,
+                    9730
+                ),
+                PeerDirection::Inbound,
+                100
+            ),
+            Err(PeerAdmitError::SubnetCapExceeded(
+                IpSubnetBucket::V4Slash24([203, 0, 113])
+            ))
+        );
+        // Outbound cap stays strict at 4 in a separate /24.
+        for host in 1..=MAX_OUTBOUND_SESSIONS_PER_SUBNET as u8 {
+            assert_eq!(
+                table.try_admit(v4(198, 51, 100, host, 9730), PeerDirection::Outbound, 100),
+                Ok(PeerAdmitOutcome::Admitted)
+            );
+        }
+        assert_eq!(
+            table.try_admit(
+                v4(
+                    198,
+                    51,
+                    100,
+                    (MAX_OUTBOUND_SESSIONS_PER_SUBNET + 1) as u8,
+                    9730
+                ),
+                PeerDirection::Outbound,
+                100
+            ),
+            Err(PeerAdmitError::SubnetCapExceeded(
+                IpSubnetBucket::V4Slash24([198, 51, 100])
+            ))
+        );
+
+        // `S4-02`: Two subscribers behind the exact same CGNAT public IPv4 (203.0.114.50).
+        let alice = v4(203, 0, 114, 50, 40_001);
+        let bob = v4(203, 0, 114, 50, 40_002);
+        let charlie = v4(203, 0, 114, 50, 40_003);
+        let alice_id = Hash32([0xaa; 32]);
+        let bob_id = Hash32([0xbb; 32]);
+        assert_eq!(
+            table.try_admit(alice, PeerDirection::Inbound, 1_000),
+            Ok(PeerAdmitOutcome::Admitted)
+        );
+        assert_eq!(
+            table.try_admit(bob, PeerDirection::Inbound, 1_000),
+            Ok(PeerAdmitOutcome::Admitted)
+        );
+        assert_eq!(table.bind_peer_identity(alice, alice_id, 1_000), Ok(()));
+        assert_eq!(table.bind_peer_identity(bob, bob_id, 1_000), Ok(()));
+
+        // Alice misbehaves post-handshake -> Alice's identity & socket are banned/evicted,
+        // while Bob on the SAME IP remains connected and Charlie on the SAME IP is admitted!
+        assert!(matches!(
+            table.record_identity_misbehavior(&alice_id, alice, 100, 2_000),
+            MisbehaviorVerdict::Banned { .. }
+        ));
+        assert!(table.is_identity_banned(&alice_id, 2_001));
+        assert!(!table.contains(alice));
+        assert!(!table.is_banned(bob, 2_001));
+        assert!(!table.is_identity_banned(&bob_id, 2_001));
+        assert!(table.contains(bob));
+        assert_eq!(
+            table.try_admit(charlie, PeerDirection::Inbound, 2_001),
+            Ok(PeerAdmitOutcome::Admitted)
+        );
+        // Re-binding banned alice_id on a new port is rejected and evicts the socket.
+        let alice_new_port = v4(203, 0, 114, 50, 40_004);
+        assert_eq!(
+            table.try_admit(alice_new_port, PeerDirection::Inbound, 2_002),
+            Ok(PeerAdmitOutcome::Admitted)
+        );
+        assert!(matches!(
+            table.bind_peer_identity(alice_new_port, alice_id, 2_002),
+            Err(PeerAdmitError::Banned { .. })
+        ));
+        assert!(!table.contains(alice_new_port));
+    }
+
+    #[test]
+    fn session_nonce_guard_proactive_soft_rekey_triggers_before_hard_block_with_jitter() {
+        let policy = SessionRekeyPolicy {
+            max_packets_per_key: 100,
+            max_key_age_ms: 10_000,
+            idle_timeout_ms: 60_000,
+        };
+        let mut distinct_soft_ages = BTreeSet::new();
+        for seed_byte in 0u8..64 {
+            let g = SessionNonceGuard::new_with_jitter(policy, 1_000, [seed_byte; 32]);
+            assert!((7_500..=9_000).contains(&g.soft_rekey_age_ms()));
+            assert_eq!(g.soft_rekey_packets(), 75);
+            distinct_soft_ages.insert(g.soft_rekey_age_ms());
+        }
+        assert!(
+            distinct_soft_ages.len() >= 8,
+            "expected spread across 75%..=90%, got {distinct_soft_ages:?}"
+        );
+
+        let mut guard = SessionNonceGuard::new_with_jitter(policy, 1_000, [0x42; 32]);
+        let soft_age = guard.soft_rekey_age_ms();
+        assert!(!guard.soft_rekey_due(1_000 + soft_age - 1));
+        assert!(guard.soft_rekey_due(1_000 + soft_age));
+        // Soft rekey is due, yet hard `needs_rekey` is STILL None so `next_send_nonce` does NOT block!
+        assert_eq!(guard.needs_rekey(1_000 + soft_age), None);
+        assert_eq!(guard.next_send_nonce(1_000 + soft_age), Ok(1));
+
+        // Packet-based soft rekey at 75% (75 packets) triggers before hard block at 100 packets.
+        let mut pkt_guard = SessionNonceGuard::new(policy, 0);
+        for i in 1..=74u64 {
+            assert_eq!(pkt_guard.next_send_nonce(i), Ok(i));
+            assert!(!pkt_guard.soft_rekey_due(i));
+        }
+        assert_eq!(pkt_guard.next_send_nonce(75), Ok(75));
+        assert!(pkt_guard.soft_rekey_due(75));
+        assert_eq!(pkt_guard.needs_rekey(75), None);
+        assert_eq!(pkt_guard.next_send_nonce(76), Ok(76));
     }
 }

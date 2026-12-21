@@ -50,17 +50,17 @@ use crate::payout_root::{PayoutMerkleRoot, reward_vesting_epoch};
 use crate::share::{
     ComputeShare, DIFFICULTY_Q8_ONE_BIT, MAX_CPU_SHARES_PER_WORKER,
     MAX_EDGE_RELAY_PACKETS_PER_SHARE, MAX_SHARE_PARENTS, ShareError, WorkProof,
-    compute_share_id_v3, edge_relay_pow_digest, effective_edge_relay_pow_bits,
+    compute_share_id_v3_ext, edge_relay_pow_digest, effective_edge_relay_pow_bits,
     effective_zk_min_zero_bits, effective_zk_min_zero_bits_for_tx_count, share_worker,
 };
-use crate::vm::{PoncVmConfig, execute_ponc_vm};
+use crate::vm::{PoncVmConfig, execute_ponc_vm_128_with_release_digest};
 use crate::zk_fold_vm::{
     CanonicalZkFoldVerifier, MAX_ZK_VERIFIED_TX_COUNT, ZkFoldBatchProof, ZkStateVerifier,
 };
 use crate::{INITIAL_EPOCH_EMISSION_BITS, TAIL_EPOCH_EMISSION_BITS};
 use crate::{
-    canonical_cpu_share_weight_at_q8_with_baseline, canonical_zk_share_weight, execute_zk_fold_vm,
-    physical_share_work_u128,
+    canonical_cpu_share_weight_at_q8_with_baseline, canonical_zk_share_weight,
+    execute_zk_fold_vm_128, physical_share_work_u128,
 };
 
 /// Default bounded top-K capacity of [`EpochShareDag`]. When full, the weakest share within its
@@ -238,10 +238,10 @@ pub struct EpochShareDag {
     /// (`validate_parents`) and rejected as duplicate re-submissions (FIFO-bounded at `16 * max_shares`).
     retired_ids: BTreeSet<Hash32>,
     retired_order: VecDeque<Hash32>,
-    /// Deduplicates `(author, kind_tag, nonce)` so a single mined nonce cannot fill multiple slots
-    /// (FIFO-bounded at `16 * max_shares`).
-    seen_nonces: BTreeSet<(Address, u8, u64)>,
-    seen_nonce_order: VecDeque<(Address, u8, u64)>,
+    /// Deduplicates `(author, kind_tag, full_nonce_128)` so a single mined nonce cannot fill
+    /// multiple slots (FIFO-bounded at `16 * max_shares`).
+    seen_nonces: BTreeSet<(Address, u8, u128)>,
+    seen_nonce_order: VecDeque<(Address, u8, u128)>,
     /// Maps `author -> WorkerShareIndex` in deterministic `Address` order for `O(log K)` upserts
     /// and `O(W)` settlement.
     worker_index: BTreeMap<Address, WorkerShareIndex>,
@@ -552,8 +552,13 @@ impl EpochShareDag {
         else {
             return Err(ShareError::InvalidZkProof);
         };
+        let worker = share_worker(&share.author, share.reward.as_ref());
         let required_zk_bits = self.effective_zk_min_zero_bits_for_tx_count(verified_tx_count);
-        if batch_proof.epoch != self.epoch
+        if worker == Address::ZERO
+            || batch_proof.worker != worker
+            || batch_proof.signal_bits != share.signal_bits
+            || batch_proof.release_digest != share.release_digest
+            || batch_proof.epoch != self.epoch
             || batch_proof.epoch_seed != self.epoch_seed
             || batch_proof.epoch_seed == Hash32::ZERO
             || batch_proof.prev_state_root == Hash32::ZERO
@@ -579,19 +584,21 @@ impl EpochShareDag {
         // Fail fast on invalid header, duplicate, bad weight, or forged zk_nonce BEFORE running
         // Suite-0x02 FRI verification.
         self.precheck_share_header(&share)?;
-        let expected_digest = execute_zk_fold_vm(
+        let zk_nonce_128 = ((share.extra_nonce as u128) << 64) | u128::from(zk_nonce);
+        let expected_digest = execute_zk_fold_vm_128(
             self.epoch,
             &self.epoch_seed,
-            &share_worker(&share.author, share.reward.as_ref()),
+            &worker,
             &state_root,
             verified_tx_count,
-            zk_nonce,
+            zk_nonce_128,
             share.signal_bits,
+            share.release_digest.as_ref(),
         );
         if expected_digest != proof_digest {
             return Err(ShareError::InvalidDigest);
         }
-        // Cryptographically verify the full Suite-0x02 DEEP-ALI/FRI STARK ONCE.
+        // Cryptographically verify the worker-bound Suite-0x02 DEEP-ALI/FRI STARK ONCE.
         if !batch_proof.verify() {
             return Err(ShareError::InvalidZkProof);
         }
@@ -600,11 +607,15 @@ impl EpochShareDag {
         if self.custom_zk_verifier_installed {
             return self.submit_share(share);
         }
-        // Default fail-closed CanonicalZkFoldVerifier path: bind the already-verified transition
-        // commitment cleanly without re-running Suite-0x02 FRI verification inside `submit_share`.
+        // Default fail-closed CanonicalZkFoldVerifier path: bind the already-verified share-bound
+        // transition commitment cleanly without re-running Suite-0x02 FRI verification inside
+        // `submit_share` (`HI-05`, `RA2-HIGH-02`).
         let transcript = batch_proof.transcript_digest();
-        let bound = CanonicalZkFoldVerifier::with_verified_transition(
+        let bound = CanonicalZkFoldVerifier::with_verified_transition_bound(
             batch_proof.epoch,
+            worker,
+            batch_proof.signal_bits,
+            batch_proof.release_digest,
             batch_proof.prev_state_root,
             batch_proof.new_state_root,
             batch_proof.verified_tx_count,
@@ -823,10 +834,18 @@ impl EpochShareDag {
     }
 
     #[inline]
-    fn work_nonce_key(share: &ComputeShare) -> Option<(Address, u8, u64)> {
+    fn work_nonce_key(share: &ComputeShare) -> Option<(Address, u8, u128)> {
         match &share.work {
-            WorkProof::CpuVm { nonce, .. } => Some((share.author, 0, *nonce)),
-            WorkProof::RecursiveZkState { zk_nonce, .. } => Some((share.author, 2, *zk_nonce)),
+            WorkProof::CpuVm { nonce, .. } => Some((
+                share.author,
+                0,
+                ((share.extra_nonce as u128) << 64) | u128::from(*nonce),
+            )),
+            WorkProof::RecursiveZkState { zk_nonce, .. } => Some((
+                share.author,
+                2,
+                ((share.extra_nonce as u128) << 64) | u128::from(*zk_nonce),
+            )),
             WorkProof::EdgeRelay { .. } | WorkProof::EarnOnlyCpu { .. } => None,
         }
     }
@@ -933,10 +952,11 @@ impl EpochShareDag {
                 if *relayed_packets == 0
                     || *relayed_packets > MAX_EDGE_RELAY_PACKETS_PER_SHARE
                     || *receipt_root == Hash32::ZERO
+                    || share.extra_nonce != 0
                 {
                     return Err(ShareError::InvalidDigest);
                 }
-                if share.signal_bits != 0 {
+                if share.signal_bits != 0 || share.release_digest.is_some() {
                     return Err(ShareError::UnboundSignalBits);
                 }
                 if share.reward.is_some() {
@@ -979,11 +999,13 @@ impl EpochShareDag {
                 );
                 require_exact_weight(share.verified_weight, max_allowed)?;
                 let worker = share_worker(&share.author, share.reward.as_ref());
-                let expected = execute_ponc_vm(
+                let nonce_128 = ((share.extra_nonce as u128) << 64) | u128::from(*nonce);
+                let expected = execute_ponc_vm_128_with_release_digest(
                     &self.epoch_seed,
                     &worker,
-                    *nonce,
+                    nonce_128,
                     share.signal_bits,
+                    share.release_digest.as_ref(),
                     &self.vm_config,
                 );
                 if &expected != digest {
@@ -1016,14 +1038,17 @@ impl EpochShareDag {
                 let max_allowed =
                     canonical_zk_share_weight(proof_digest, *verified_tx_count, epoch_zk_bits);
                 require_exact_weight(share.verified_weight, max_allowed)?;
-                let expected = execute_zk_fold_vm(
+                let worker = share_worker(&share.author, share.reward.as_ref());
+                let zk_nonce_128 = ((share.extra_nonce as u128) << 64) | u128::from(*zk_nonce);
+                let expected = execute_zk_fold_vm_128(
                     self.epoch,
                     &self.epoch_seed,
-                    &share_worker(&share.author, share.reward.as_ref()),
+                    &worker,
                     state_root,
                     *verified_tx_count,
-                    *zk_nonce,
+                    zk_nonce_128,
                     share.signal_bits,
+                    share.release_digest.as_ref(),
                 );
                 if &expected != proof_digest {
                     return Err(ShareError::InvalidDigest);
@@ -1033,8 +1058,11 @@ impl EpochShareDag {
                 };
                 if !verifier.verify_state_proof(
                     self.epoch,
+                    &worker,
                     state_root,
                     *verified_tx_count,
+                    share.signal_bits,
+                    share.release_digest.as_ref(),
                     proof_digest,
                 ) {
                     return Err(ShareError::InvalidZkProof);
@@ -1047,11 +1075,12 @@ impl EpochShareDag {
                 if *relayed_packets == 0
                     || *relayed_packets > MAX_EDGE_RELAY_PACKETS_PER_SHARE
                     || *receipt_root == Hash32::ZERO
+                    || share.extra_nonce != 0
                 {
                     return Err(ShareError::InvalidDigest);
                 }
-                // Relay work doesn't bind signal bits, so a relay share can't carry any.
-                if share.signal_bits != 0 {
+                // Relay work doesn't bind signal bits or release digests, so a relay share can't carry any.
+                if share.signal_bits != 0 || share.release_digest.is_some() {
                     return Err(ShareError::UnboundSignalBits);
                 }
                 // Nor can it commit to a reward address.
@@ -1077,7 +1106,7 @@ impl EpochShareDag {
     /// The share id must be the one its fields and work digest give, so ids (used for parents,
     /// duplicates and seal commitments) can't be swapped between shares or carry other bits.
     fn check_share_id(share: &ComputeShare, work_digest: &Hash32) -> Result<(), ShareError> {
-        let expected = compute_share_id_v3(
+        let expected = compute_share_id_v3_ext(
             share.epoch,
             &share.author,
             &share.parents,
@@ -1085,6 +1114,8 @@ impl EpochShareDag {
             share.signal_bits,
             &share.vrf_anchor,
             share.shard_id,
+            share.extra_nonce,
+            share.release_digest.as_ref(),
         );
         if share.id == expected {
             Ok(())
@@ -1172,7 +1203,7 @@ impl EpochShareDag {
         }
     }
 
-    fn record_seen_nonce(&mut self, key: (Address, u8, u64)) {
+    fn record_seen_nonce(&mut self, key: (Address, u8, u128)) {
         if self.seen_nonces.insert(key) {
             self.seen_nonce_order.push_back(key);
             let cap = self.history_cap();
@@ -1551,15 +1582,20 @@ impl EpochShareDag {
                 actual: share.epoch,
             });
         }
-        let (kind_tag, nonce) = match &share.work {
-            WorkProof::CpuVm { nonce, .. } => (0u8, *nonce),
+        let (kind_tag, nonce_128) = match &share.work {
+            WorkProof::CpuVm { nonce, .. } => (
+                0u8,
+                ((share.extra_nonce as u128) << 64) | u128::from(*nonce),
+            ),
             WorkProof::EarnOnlyCpu { .. } => return Err(ShareError::EarnOnlyRefused),
             WorkProof::RecursiveZkState { .. } => return self.upsert_best_zk_share(share),
             WorkProof::EdgeRelay { .. } => return self.upsert_best_edge_relay_share(share),
         };
         if self.id_index.contains_key(&share.id)
             || self.retired_ids.contains(&share.id)
-            || self.seen_nonces.contains(&(share.author, kind_tag, nonce))
+            || self
+                .seen_nonces
+                .contains(&(share.author, kind_tag, nonce_128))
         {
             return Ok(false);
         }
@@ -1642,18 +1678,18 @@ impl EpochShareDag {
                 actual: share.epoch,
             });
         }
-        let zk_nonce = match &share.work {
+        let zk_nonce_128 = match &share.work {
             WorkProof::RecursiveZkState { zk_nonce, .. } => {
                 if !self.allow_recursive_zk || self.zk_verifier.is_none() {
                     return Err(ShareError::RecursiveZkDisabled);
                 }
-                *zk_nonce
+                ((share.extra_nonce as u128) << 64) | u128::from(*zk_nonce)
             }
             _ => return Err(ShareError::EdgeRelayDisabled),
         };
         if self.id_index.contains_key(&share.id)
             || self.retired_ids.contains(&share.id)
-            || self.seen_nonces.contains(&(share.author, 2, zk_nonce))
+            || self.seen_nonces.contains(&(share.author, 2, zk_nonce_128))
         {
             return Ok(false);
         }
@@ -2142,29 +2178,3 @@ impl EpochShareDag {
         }
     }
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-impl EpochShareDag {
-    #[deprecated(
-        since = "0.5.8",
-        note = "renamed to `settle_epoch_with_legacy_supply_floor` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub fn settle_epoch_with_supply_guard(
-        &self,
-        fees: Amount,
-        circulating_supply: Amount,
-        supply_floor: Amount,
-        endurance_drip: Amount,
-    ) -> EpochSettlement {
-        Self::settle_epoch_with_legacy_supply_floor(
-            self,
-            fees,
-            circulating_supply,
-            supply_floor,
-            endurance_drip,
-        )
-    }
-}
-// xcr-rename: keep-end

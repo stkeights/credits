@@ -113,7 +113,7 @@ fn a_plans_claim_starts_only_after_its_inactivity_window() {
         deeds_recipient_index: 0,
         pool_owner_commitment: Hash32::ZERO,
     };
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let salt = [9; 16];
     let tx_id = legacy_set_policy_digest(&chain, &owner, false, Some(&policy), fee, &salt);
     let set = NodeRpcRequest::SetLegacySplitPolicy(LegacySetPolicyWire {
@@ -214,7 +214,7 @@ fn presigned_cold_heartbeat_batch_enforces_schedule_7_day_window_and_monotonic_e
         deeds_recipient_index: 0,
         pool_owner_commitment: Hash32::ZERO,
     };
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let salt = [0x33; 16];
     let tx_id = legacy_set_policy_digest(&chain, &owner, false, Some(&policy), fee, &salt);
     let set = NodeRpcRequest::SetLegacySplitPolicy(LegacySetPolicyWire {
@@ -390,7 +390,7 @@ fn heartbeat_is_rate_limited_to_once_per_epoch_and_cancel_requires_active_grace_
         deeds_recipient_index: 0,
         pool_owner_commitment: Hash32::ZERO,
     };
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let salt = [0x11; 16];
     let tx_id = legacy_set_policy_digest(&chain, &owner, false, Some(&policy), fee, &salt);
     let set = NodeRpcRequest::SetLegacySplitPolicy(LegacySetPolicyWire {
@@ -472,12 +472,13 @@ fn med04_proof_of_life_succeeds_when_100_percent_of_funds_are_vaulted_or_in_grac
     let mut kp = account_keypair(&ALICE);
     let owner = kp.address();
     let mut state = LedgerState::new();
+    let set_fee = crate::test_fee(&ctx);
     // 1. Register account with enough XCR to set the policy, then move 100% into Safety Vault.
     state.apply_in_memory(
         WalRecord::UpsertAccount {
             address: owner,
             public_key: kp.public_key(),
-            state: AccountState::new(ctx.min_fee, Amount::from_credits(100).unwrap()),
+            state: AccountState::new(set_fee, Amount::from_credits(100).unwrap()),
         },
         true,
     );
@@ -493,15 +494,14 @@ fn med04_proof_of_life_succeeds_when_100_percent_of_funds_are_vaulted_or_in_grac
         pool_owner_commitment: Hash32::ZERO,
     };
     let set_salt = [0x51; 16];
-    let set_tx =
-        legacy_set_policy_digest(&chain, &owner, false, Some(&policy), ctx.min_fee, &set_salt);
+    let set_tx = legacy_set_policy_digest(&chain, &owner, false, Some(&policy), set_fee, &set_salt);
     let set_req = NodeRpcRequest::SetLegacySplitPolicy(LegacySetPolicyWire {
         tx_id: set_tx,
         owner,
         owner_pubkey: kp.public_key(),
         clear: false,
         policy: Some(policy),
-        fee: ctx.min_fee,
+        fee: set_fee,
         salt: set_salt,
         sig: sign_legacy_owner(&mut kp, &set_tx),
     });
@@ -579,4 +579,91 @@ fn med04_proof_of_life_succeeds_when_100_percent_of_funds_are_vaulted_or_in_grac
     assert!(grace_change.fees.is_empty());
     assert!(!state.legacy_states[&owner].is_claim_in_grace());
     assert_eq!(state.legacy_states[&owner].last_active_epoch, due.0);
+}
+
+#[test]
+fn ra2_med01_set_policy_rejects_flat_min_fee_for_slh_dsa_256s_and_matches_wire_size_hint() {
+    use xcr_crypto::{Keypair, SignatureScheme, sign_agile_envelope};
+
+    let chain = NetworkProfile::TestnetBeta.chain_domain();
+    let schedule = RuleSchedule::for_network(NetworkProfile::TestnetBeta);
+    let ctx = Ctx::new(schedule.rules_at(EpochId(0)), 1_900_000_000);
+    let flat_fee = ctx.min_fee;
+
+    let mut slh_owner = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xE5; 32]);
+    let owner = slh_owner.address();
+    let mut state = LedgerState::new();
+    let rich = Amount::from_credits(100).unwrap();
+    state.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: owner,
+            public_key: slh_owner.public_key(),
+            state: AccountState::new(rich, rich),
+        },
+        true,
+    );
+
+    let policy = LegacySplitPolicy {
+        version: 1,
+        owner,
+        allocations: vec![
+            build_direct_legacy_allocation(account_keypair(&BOB).address(), 10_000).unwrap(),
+        ],
+        inactivity_epochs: ctx.legacy_window.min_inactivity_epochs,
+        grace_epochs: ctx.legacy_window.min_grace_epochs,
+        deeds_recipient_index: 0,
+        pool_owner_commitment: Hash32::ZERO,
+    };
+
+    // 1. ~30 KB SLH-DSA-256s `SetLegacySplitPolicy` paying flat `ctx.min_fee` MUST be rejected!
+    let flat_salt = [0x61; 16];
+    let flat_tx =
+        legacy_set_policy_digest(&chain, &owner, false, Some(&policy), flat_fee, &flat_salt);
+    let flat_sig = sign_agile_envelope(&mut slh_owner, flat_tx.as_bytes()).unwrap();
+    assert!(flat_sig.len() > 25_000, "SLH-DSA-256s sig is ~30 KB");
+    let flat_wire = LegacySetPolicyWire {
+        tx_id: flat_tx,
+        owner,
+        owner_pubkey: slh_owner.public_key(),
+        clear: false,
+        policy: Some(policy.clone()),
+        fee: flat_fee,
+        salt: flat_salt,
+        sig: flat_sig,
+    };
+    let wire_len = crate::inheritance::set_policy_wire_len(&flat_wire);
+    let flat_req = NodeRpcRequest::SetLegacySplitPolicy(flat_wire);
+    assert_eq!(
+        wire_len,
+        flat_req.encoded_size_hint(),
+        "set_policy_wire_len must match NodeRpcRequest::encoded_size_hint() byte-for-byte"
+    );
+    assert_rejected_with(
+        execute_at_epoch(&chain, &flat_req, &state, &ctx, EpochId(10)).unwrap(),
+        "weight-scaled",
+    );
+
+    // 2. Paying the exact weight-scaled fee succeeds!
+    let required_fee = crate::weight_min_fee_for_bytes(wire_len, &ctx);
+    assert!(required_fee > flat_fee);
+    let ok_salt = [0x62; 16];
+    let ok_tx =
+        legacy_set_policy_digest(&chain, &owner, false, Some(&policy), required_fee, &ok_salt);
+    let ok_sig = sign_agile_envelope(&mut slh_owner, ok_tx.as_bytes()).unwrap();
+    let ok_req = NodeRpcRequest::SetLegacySplitPolicy(LegacySetPolicyWire {
+        tx_id: ok_tx,
+        owner,
+        owner_pubkey: slh_owner.public_key(),
+        clear: false,
+        policy: Some(policy),
+        fee: required_fee,
+        salt: ok_salt,
+        sig: ok_sig,
+    });
+    let change = apply(
+        execute_at_epoch(&chain, &ok_req, &state, &ctx, EpochId(10)).unwrap(),
+        &mut state,
+    );
+    assert_eq!(change.fees, vec![charge_split(0, required_fee)]);
+    assert!(state.legacy_states[&owner].policy.is_some());
 }

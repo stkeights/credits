@@ -134,20 +134,24 @@ impl NoteTree {
         Self::with_depth(TREE_DEPTH)
     }
 
+    /// Fallible constructor returning `None` if `depth == 0` or `depth > MAX_NOTE_TREE_DEPTH`.
+    pub fn try_with_depth(depth: usize) -> Option<Self> {
+        if !(1..=MAX_NOTE_TREE_DEPTH).contains(&depth) {
+            return None;
+        }
+        Some(Self {
+            depth,
+            leaves: Vec::new(),
+            cache: RefCell::new((Vec::new(), 0)),
+        })
+    }
+
     /// Creates an empty note tree with explicit `depth` in `1..=MAX_NOTE_TREE_DEPTH`.
     ///
     /// # Panics
     /// Panics if `depth == 0` or `depth > MAX_NOTE_TREE_DEPTH`.
     pub fn with_depth(depth: usize) -> Self {
-        assert!(
-            (1..=MAX_NOTE_TREE_DEPTH).contains(&depth),
-            "note tree depth must be in 1..={MAX_NOTE_TREE_DEPTH}"
-        );
-        Self {
-            depth,
-            leaves: Vec::new(),
-            cache: RefCell::new((Vec::new(), 0)),
-        }
+        Self::try_with_depth(depth).expect("note tree depth must be in 1..=MAX_NOTE_TREE_DEPTH")
     }
 
     #[inline]
@@ -243,6 +247,78 @@ impl NoteTree {
             .first()
             .copied()
             .unwrap_or(Self::empty_roots()[self.depth])
+    }
+
+    /// Computes the exact Merkle root that would result from appending `extra_leaves` to this
+    /// tree without mutating `self` or cloning the leaf vector (`O(extra_leaves.len() * depth)`).
+    pub fn preview_root_after(&self, extra_leaves: &[Digest]) -> Result<Digest, NoteTreeError> {
+        let base_len = self.leaves.len() as u64;
+        let extra_len = extra_leaves.len() as u64;
+        let cap = self.capacity();
+        let total_len = base_len
+            .checked_add(extra_len)
+            .ok_or(NoteTreeError::TreeFull {
+                depth: self.depth,
+                capacity: cap,
+            })?;
+        if total_len > cap {
+            return Err(NoteTreeError::TreeFull {
+                depth: self.depth,
+                capacity: cap,
+            });
+        }
+        if extra_leaves.is_empty() {
+            return Ok(self.root());
+        }
+        self.refresh();
+        let cache = self.cache.borrow();
+        let mut filled = vec![[Fp::ZERO; 4]; self.depth];
+        for (d, slot) in filled.iter_mut().enumerate() {
+            if (base_len >> d) & 1 == 1 {
+                let idx = ((base_len >> d) - 1) as usize;
+                let level: &[Digest] = if d == 0 {
+                    &self.leaves
+                } else {
+                    &cache.0[d - 1]
+                };
+                *slot = level[idx];
+            }
+        }
+        drop(cache);
+
+        let mut len = base_len;
+        let mut full_root: Option<Digest> = None;
+        for &leaf in extra_leaves {
+            let mut node = leaf;
+            let mut idx = len;
+            let mut placed = false;
+            for slot in filled.iter_mut() {
+                if idx & 1 == 0 {
+                    *slot = node;
+                    placed = true;
+                    break;
+                }
+                node = rpo::merge(slot, &node);
+                idx >>= 1;
+            }
+            len += 1;
+            if !placed {
+                full_root = Some(node);
+            }
+        }
+        if let Some(root) = full_root {
+            return Ok(root);
+        }
+        let empty = Self::empty_roots();
+        let mut node = empty[0];
+        for (d, e) in empty.iter().enumerate().take(self.depth) {
+            node = if (len >> d) & 1 == 1 {
+                rpo::merge(&filled[d], &node)
+            } else {
+                rpo::merge(&node, e)
+            };
+        }
+        Ok(node)
     }
 
     /// The sibling at every level for the leaf at `position`.
@@ -478,7 +554,7 @@ impl RetiredEraArchiveRoot {
 /// full `2^32`-note `NoteFrontier` eras into `frozen_era_roots` and rolls seamlessly into
 /// `active_era + 1`, expanding lifetime shielded capacity from `4.29B` notes to about
 /// `1.84 x 10^19` notes (eras `0..=MAX_NOTE_ERA`). A note's nullifier and clean-set leaf are
-/// scoped by its [`global_position`], so the same commitment at the same index in two eras is two
+/// scoped by its [`super::notes::global_position`], so the same commitment at the same index in two eras is two
 /// different notes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MultiEraNoteForest {
@@ -550,7 +626,7 @@ impl MultiEraNoteForest {
 
     /// Force-rolls the current era into `frozen_era_roots` (for epoch-scheduled era transitions).
     /// The node never does this: it rolls only when an era is full, which keeps a note's
-    /// [`global_position`] equal to its index in the pool's note list.
+    /// [`super::notes::global_position`] equal to its index in the pool's note list.
     pub fn rollover_era(&mut self) -> Option<(u32, Digest)> {
         let next_era = self
             .active_era
@@ -818,5 +894,42 @@ mod tests {
         let mut diff_unspent = archive;
         diff_unspent.unspent_archive_root.0[31] ^= 1;
         assert_ne!(diff_unspent.commitment(), base_cm);
+    }
+
+    #[test]
+    fn preview_root_after_matches_actual_append_across_full_and_partial_depths() {
+        assert!(NoteTree::try_with_depth(0).is_none());
+        assert!(NoteTree::try_with_depth(MAX_NOTE_TREE_DEPTH + 1).is_none());
+
+        // Depth 3 (capacity 8): test every (base_len, extra_len) pair up to exact fill + overflow.
+        let leaves: Vec<Digest> = (0..10u64)
+            .map(|i| [Fp::new(i * 13 + 1), Fp::new(i + 7), Fp::ONE, Fp::ZERO])
+            .collect();
+        for base_len in 0..=8usize {
+            let mut tree = NoteTree::try_with_depth(3).unwrap();
+            for &l in &leaves[..base_len] {
+                tree.append(l).unwrap();
+            }
+            for extra_len in 0..=(8 - base_len) {
+                let extra = &leaves[base_len..base_len + extra_len];
+                let preview = tree.preview_root_after(extra).unwrap();
+                let mut cloned = tree.clone();
+                for &l in extra {
+                    cloned.append(l).unwrap();
+                }
+                assert_eq!(preview, cloned.root(), "base={base_len} extra={extra_len}");
+            }
+            // Exceeding capacity fails closed without mutating `tree`.
+            let overflow_len = 8 - base_len + 1;
+            let err = tree.preview_root_after(&leaves[..overflow_len]);
+            assert_eq!(
+                err,
+                Err(NoteTreeError::TreeFull {
+                    depth: 3,
+                    capacity: 8,
+                })
+            );
+            assert_eq!(tree.len(), base_len);
+        }
     }
 }

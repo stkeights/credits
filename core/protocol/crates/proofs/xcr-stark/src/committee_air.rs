@@ -52,7 +52,7 @@ use crate::recursive::{
     CommitteeMember, DOMAIN_EPOCH_COMMITTEE_MEMBER, DOMAIN_EPOCH_COMMITTEE_NODE,
     DOMAIN_EPOCH_COMMITTEE_ROOT, DOMAIN_EPOCH_COMMITTEE_VOTE, DOMAIN_RPO_STARK_STMT,
     EPOCH_COMMITTEE_MAX_FAN_IN, EPOCH_COMMITTEE_MAX_VALIDATORS, EpochCommitteeVote,
-    epoch_pad_digest,
+    compute_committee_meta_digest, epoch_pad_digest,
 };
 use crate::rpo::{self, ALPHA, CAPACITY_START, Digest, NUM_ROUNDS, STATE_WIDTH};
 use crate::rpo_air::{self, CYCLE};
@@ -71,8 +71,8 @@ use crate::{
 const COMMITTEE_L0_AIR_ID: &str = "xcr-stark-committee-quorum-l0-v2";
 
 /// Canonical wire length in bytes of [`CommitteeQuorumChunkStatement`]:
-/// `32 + 2 + 32 + 2 + 2 + 2 + 16 + 32 + 32 + 2 + 2 + 32 = 188` bytes.
-pub const COMMITTEE_QUORUM_CHUNK_STATEMENT_BYTES: usize = 188;
+/// `32 + 2 + 16 + 32 + 2 + 2 + 2 + 16 + 32 + 32 + 2 + 2 + 32 = 204` bytes.
+pub const COMMITTEE_QUORUM_CHUNK_STATEMENT_BYTES: usize = 204;
 
 const TWO_POW_32: Fp = Fp::new(1u64 << 32);
 const U32_MAX_FP: Fp = Fp::new(u32::MAX as u64);
@@ -159,6 +159,7 @@ const NUM_CONSTRAINTS: usize = 78;
 pub struct CommitteeQuorumChunkStatement {
     pub committee_root: [u8; 32],
     pub committee_size: u16,
+    pub total_committee_weight: u128,
     pub vote_msg: [u8; 32],
     pub chunk_voter_count: u16,
     pub first_member_index: u16,
@@ -172,22 +173,23 @@ pub struct CommitteeQuorumChunkStatement {
 }
 
 impl CommitteeQuorumChunkStatement {
-    /// Serializes canonically into [`COMMITTEE_QUORUM_CHUNK_STATEMENT_BYTES`] (`188`) bytes.
+    /// Serializes canonically into [`COMMITTEE_QUORUM_CHUNK_STATEMENT_BYTES`] (`204`) bytes.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; COMMITTEE_QUORUM_CHUNK_STATEMENT_BYTES] {
         let mut out = [0u8; COMMITTEE_QUORUM_CHUNK_STATEMENT_BYTES];
         out[0..32].copy_from_slice(&self.committee_root);
         out[32..34].copy_from_slice(&self.committee_size.to_le_bytes());
-        out[34..66].copy_from_slice(&self.vote_msg);
-        out[66..68].copy_from_slice(&self.chunk_voter_count.to_le_bytes());
-        out[68..70].copy_from_slice(&self.first_member_index.to_le_bytes());
-        out[70..72].copy_from_slice(&self.last_member_index.to_le_bytes());
-        out[72..88].copy_from_slice(&self.chunk_weight.to_le_bytes());
-        out[88..120].copy_from_slice(&digest_to_bytes(&self.chunk_start_digest));
-        out[120..152].copy_from_slice(&digest_to_bytes(&self.chunk_end_digest));
-        out[152..154].copy_from_slice(&self.chunk_steps.to_le_bytes());
-        out[154..156].copy_from_slice(&self.chunk_slot_offset.to_le_bytes());
-        out[156..188].copy_from_slice(&digest_to_bytes(&self.statement_digest));
+        out[34..50].copy_from_slice(&self.total_committee_weight.to_le_bytes());
+        out[50..82].copy_from_slice(&self.vote_msg);
+        out[82..84].copy_from_slice(&self.chunk_voter_count.to_le_bytes());
+        out[84..86].copy_from_slice(&self.first_member_index.to_le_bytes());
+        out[86..88].copy_from_slice(&self.last_member_index.to_le_bytes());
+        out[88..104].copy_from_slice(&self.chunk_weight.to_le_bytes());
+        out[104..136].copy_from_slice(&digest_to_bytes(&self.chunk_start_digest));
+        out[136..168].copy_from_slice(&digest_to_bytes(&self.chunk_end_digest));
+        out[168..170].copy_from_slice(&self.chunk_steps.to_le_bytes());
+        out[170..172].copy_from_slice(&self.chunk_slot_offset.to_le_bytes());
+        out[172..204].copy_from_slice(&digest_to_bytes(&self.statement_digest));
         out
     }
 
@@ -199,19 +201,21 @@ impl CommitteeQuorumChunkStatement {
         }
         let committee_root: [u8; 32] = bytes[0..32].try_into().ok()?;
         let committee_size = u16::from_le_bytes(bytes[32..34].try_into().ok()?);
-        let vote_msg: [u8; 32] = bytes[34..66].try_into().ok()?;
-        let chunk_voter_count = u16::from_le_bytes(bytes[66..68].try_into().ok()?);
-        let first_member_index = u16::from_le_bytes(bytes[68..70].try_into().ok()?);
-        let last_member_index = u16::from_le_bytes(bytes[70..72].try_into().ok()?);
-        let chunk_weight = u128::from_le_bytes(bytes[72..88].try_into().ok()?);
-        let chunk_start_digest = digest_from_bytes(&bytes[88..120].try_into().ok()?)?;
-        let chunk_end_digest = digest_from_bytes(&bytes[120..152].try_into().ok()?)?;
-        let chunk_steps = u16::from_le_bytes(bytes[152..154].try_into().ok()?);
-        let chunk_slot_offset = u16::from_le_bytes(bytes[154..156].try_into().ok()?);
-        let statement_digest = digest_from_bytes(&bytes[156..188].try_into().ok()?)?;
+        let total_committee_weight = u128::from_le_bytes(bytes[34..50].try_into().ok()?);
+        let vote_msg: [u8; 32] = bytes[50..82].try_into().ok()?;
+        let chunk_voter_count = u16::from_le_bytes(bytes[82..84].try_into().ok()?);
+        let first_member_index = u16::from_le_bytes(bytes[84..86].try_into().ok()?);
+        let last_member_index = u16::from_le_bytes(bytes[86..88].try_into().ok()?);
+        let chunk_weight = u128::from_le_bytes(bytes[88..104].try_into().ok()?);
+        let chunk_start_digest = digest_from_bytes(&bytes[104..136].try_into().ok()?)?;
+        let chunk_end_digest = digest_from_bytes(&bytes[136..168].try_into().ok()?)?;
+        let chunk_steps = u16::from_le_bytes(bytes[168..170].try_into().ok()?);
+        let chunk_slot_offset = u16::from_le_bytes(bytes[170..172].try_into().ok()?);
+        let statement_digest = digest_from_bytes(&bytes[172..204].try_into().ok()?)?;
         let stmt = Self {
             committee_root,
             committee_size,
+            total_committee_weight,
             vote_msg,
             chunk_voter_count,
             first_member_index,
@@ -233,6 +237,8 @@ impl CommitteeQuorumChunkStatement {
         let steps = usize::from(self.chunk_steps);
         digest_from_bytes(&self.committee_root).is_some()
             && (1..=EPOCH_COMMITTEE_MAX_VALIDATORS).contains(&cs)
+            && self.total_committee_weight > 0
+            && self.chunk_weight <= self.total_committee_weight
             && (1..=EPOCH_COMMITTEE_MAX_FAN_IN).contains(&vc)
             && steps >= vc
             && steps <= EPOCH_COMMITTEE_MAX_FAN_IN
@@ -452,6 +458,7 @@ fn build_schedule(voter_count: usize, tree_depth: usize, pad_count: usize) -> Ve
 pub struct CommitteeQuorumLayer0Air {
     pub statement: CommitteeQuorumChunkStatement,
     committee_root_digest: Digest,
+    comm_meta_digest: Digest,
     vote_msg_fps: [Fp; 8],
     tree_depth: usize,
     sched: Vec<Kind>,
@@ -465,6 +472,10 @@ impl CommitteeQuorumLayer0Air {
             return None;
         }
         let committee_root_digest = digest_from_bytes(&statement.committee_root)?;
+        let comm_meta_digest = compute_committee_meta_digest(
+            usize::from(statement.committee_size),
+            statement.total_committee_weight,
+        );
         let vote_msg_fps = bytes32_to_u32_fps(&statement.vote_msg);
         let tree_depth = statement.tree_depth();
         let pad_count =
@@ -477,6 +488,7 @@ impl CommitteeQuorumLayer0Air {
         Some(Self {
             statement,
             committee_root_digest,
+            comm_meta_digest,
             vote_msg_fps,
             tree_depth,
             sched,
@@ -847,7 +859,7 @@ impl CommitteeQuorumLayer0Air {
                 Kind::CommRoot(_) => {
                     let tree_root = rpo::digest_of(&prev_rpo);
                     rpo_state[0..4].copy_from_slice(&tree_root);
-                    rpo_state[4] = Fp::new(u64::from(self.statement.committee_size));
+                    rpo_state[4..8].copy_from_slice(&self.comm_meta_digest);
                     rpo_state[CAPACITY_START + 1] = Fp::new(DOMAIN_EPOCH_COMMITTEE_ROOT);
                 }
                 Kind::VoteDigest(_) => {
@@ -1174,7 +1186,6 @@ impl Air for CommitteeQuorumLayer0Air {
         let dom_croot = E::from(Fp::new(DOMAIN_EPOCH_COMMITTEE_ROOT));
         let dom_vote = E::from(Fp::new(DOMAIN_EPOCH_COMMITTEE_VOTE));
         let dom_stmt = E::from(Fp::new(DOMAIN_RPO_STARK_STMT));
-        let comm_size_e = E::from(Fp::new(u64::from(self.statement.committee_size)));
 
         // 1. RPO 12 state columns (slots 0..12).
         for j in 0..STATE_WIDTH {
@@ -1283,10 +1294,8 @@ impl Air for CommitteeQuorumLayer0Air {
             };
             let cr = if j < 4 {
                 n - cur[j]
-            } else if j == 4 {
-                n - comm_size_e
             } else if j < 8 {
-                n
+                n - E::from(self.comm_meta_digest[j - 4])
             } else if j == CAPACITY_START + 1 {
                 n - dom_croot
             } else {
@@ -1853,9 +1862,16 @@ mod tests {
                     weight: 100u128 + (i as u128) * 77 + (1u128 << 33), // exercises u128 carries!
                 })
                 .collect();
+            let total_committee_weight: u128 = committee.iter().map(|m| m.weight).sum();
             let committee_root = compute_committee_root(&committee);
-            let vote_msg =
-                epoch_transition_vote_message(10, 11, &[0xaa; 32], &[0xbb; 32], &committee_root);
+            let vote_msg = epoch_transition_vote_message(
+                10,
+                11,
+                &[0xaa; 32],
+                &[0xbb; 32],
+                &committee_root,
+                total_committee_weight,
+            );
             let indices: Vec<usize> = if committee_len == 1 {
                 vec![0]
             } else {
@@ -1884,6 +1900,7 @@ mod tests {
             let stmt = CommitteeQuorumChunkStatement {
                 committee_root,
                 committee_size: committee_len as u16,
+                total_committee_weight,
                 vote_msg,
                 chunk_voter_count: indices.len() as u16,
                 first_member_index: indices[0] as u16,
@@ -1950,6 +1967,11 @@ mod tests {
             let mut bad_weight = proof.clone();
             bad_weight.statement.chunk_weight += 1;
             assert!(verify_committee_quorum_chunk_inner(&bad_weight, &toy, None).is_err());
+
+            // Tampering total_committee_weight MUST fail in-circuit CommRoot constraint!
+            let mut bad_total = proof.clone();
+            bad_total.statement.total_committee_weight += 1;
+            assert!(verify_committee_quorum_chunk_inner(&bad_total, &toy, None).is_err());
         }
     }
 
@@ -1964,6 +1986,7 @@ mod tests {
             let stmt = CommitteeQuorumChunkStatement {
                 committee_root: digest_to_bytes(&[Fp::new(1); 4]),
                 committee_size,
+                total_committee_weight: 1_000,
                 vote_msg: [0x11; 32],
                 chunk_voter_count: vc,
                 first_member_index: 0,
@@ -1999,6 +2022,7 @@ mod tests {
         let stmt = CommitteeQuorumChunkStatement {
             committee_root: digest_to_bytes(&[Fp::new(1); 4]),
             committee_size: EPOCH_COMMITTEE_MAX_VALIDATORS as u16,
+            total_committee_weight: 10_000,
             vote_msg: [0x22; 32],
             chunk_voter_count: max_vc,
             first_member_index: 0,

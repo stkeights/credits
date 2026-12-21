@@ -134,7 +134,7 @@ pub fn accumulate(
 ) -> u128 {
     let mut locked = 0u128;
     for s in sends.values().filter(|s| s.is_pending()) {
-        locked += s.amount.bits();
+        locked = locked.saturating_add(s.amount.bits());
         tree.insert(leaf_hash(s));
     }
     locked
@@ -148,12 +148,17 @@ impl LedgerState {
         } else {
             0
         };
+        let send_id = send.send_id;
         let new_leaf = send.is_pending().then(|| leaf_hash(&send));
-        let old = self.cancellable_sends.insert(send.send_id, send);
+        let old = self.cancellable_sends.insert(send_id, send);
+        let new_stored = self.cancellable_sends.get(&send_id).cloned();
+        self.adjust_cancellable_send_protection(old.as_ref(), new_stored.as_ref());
         let old_pending = old.filter(StoredCancellableSend::is_pending);
         let old_locked = old_pending.as_ref().map_or(0, |o| o.amount.bits());
-        self.locked_contracts_total_bits =
-            self.locked_contracts_total_bits - old_locked + new_locked;
+        self.locked_contracts_total_bits = self
+            .locked_contracts_total_bits
+            .saturating_sub(old_locked)
+            .saturating_add(new_locked);
         if update_acc {
             let old_leaf = old_pending.as_ref().map(leaf_hash);
             self.state_tree.replace(old_leaf.as_ref(), new_leaf);

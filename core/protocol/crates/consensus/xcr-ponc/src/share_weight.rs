@@ -45,6 +45,49 @@ use crate::vm::PoncVmConfig;
 /// scaling and multi-century accumulation without overflow.
 pub const MAX_PHYSICAL_WORK_ZERO_BITS: u32 = 108;
 
+/// Canonical per-share leading-zero shift used by both [`physical_cpu_digest_work_u128`] and
+/// [`max_epoch_physical_work_u128`] so seal-chain work ceiling verification NEVER rejects a
+/// legitimate lucky share with `z in 106..=108` (`S2-2.2`).
+pub const MAX_EPOCH_PHYSICAL_WORK_PER_SHARE_BITS: u32 = MAX_PHYSICAL_WORK_ZERO_BITS;
+
+/// Memory scaling factor `max(1, floor(scratchpad_bytes / 1 MiB))` for `vm_config`.
+#[inline]
+pub const fn ponc_vm_mem_mib_factor(vm_config: &PoncVmConfig) -> u128 {
+    let scratchpad_bytes = (vm_config.scratchpad_words as u128).saturating_mul(8);
+    let raw_mib = scratchpad_bytes / (1024 * 1024);
+    if raw_mib < 1 { 1 } else { raw_mib }
+}
+
+/// Canonical hard physical upper bound on the un-normalized PoNC work (`u128`) a single epoch
+/// seal with at most `max_shares` shares may legitimately produce (`S2-2.2`):
+///
+/// `max_shares * 2^MAX_EPOCH_PHYSICAL_WORK_PER_SHARE_BITS * max(1, mem_mib_factor)`.
+///
+/// For `512` shares at Mainnet `2 MiB` scratchpad (`mem_mib_factor = 2`), this equals
+/// `512 * 2^108 * 2 = 2^118 << u128::MAX`, aligning `xcr-epoch-kernel::seal_chain` with
+/// [`physical_cpu_digest_work_u128`] so a lucky `z in 106..=108` share is never falsely rejected
+/// while forged `u128::MAX` work jumps are still unconditionally blocked.
+#[inline]
+pub const fn max_epoch_physical_work_u128(max_shares: u128, mem_mib_factor: u128) -> u128 {
+    let mem = if mem_mib_factor < 1 {
+        1
+    } else {
+        mem_mib_factor
+    };
+    max_shares
+        .saturating_mul(1u128 << MAX_EPOCH_PHYSICAL_WORK_PER_SHARE_BITS)
+        .saturating_mul(mem)
+}
+
+/// Convenience wrapper computing [`max_epoch_physical_work_u128`] directly from `vm_config`.
+#[inline]
+pub const fn max_epoch_physical_work_for_vm_u128(
+    max_shares: u128,
+    vm_config: &PoncVmConfig,
+) -> u128 {
+    max_epoch_physical_work_u128(max_shares, ponc_vm_mem_mib_factor(vm_config))
+}
+
 /// Computes the un-normalized **physical expected hash work** (`E[hashes] * mem_mib_factor`) of a
 /// `CpuVm` digest, NEVER dividing by `2^base_z` (`[C-03]`):
 ///
@@ -59,8 +102,7 @@ pub fn physical_cpu_digest_work_u128(digest: &Hash32, vm_config: &PoncVmConfig) 
     let z = raw_z.min(MAX_PHYSICAL_WORK_ZERO_BITS);
     let denom = (256 + extract_post_one_frac8(digest, raw_z)) as u128;
     let expected_hashes = ((256u128) << z) / denom;
-    let scratchpad_bytes = (vm_config.scratchpad_words as u128).saturating_mul(8);
-    let mem_mib_factor = (scratchpad_bytes / (1024 * 1024)).max(1);
+    let mem_mib_factor = ponc_vm_mem_mib_factor(vm_config);
     expected_hashes.saturating_mul(mem_mib_factor).max(1)
 }
 
@@ -171,5 +213,29 @@ mod freeze_pins {
         assert_eq!(canonical_cpu_share_weight(&Hash32(d24), 10), 1_677_721_600);
         assert_eq!(canonical_zk_share_weight(&Hash32(zk17), 1, 6), 161_792);
         assert_eq!(canonical_zk_share_weight(&Hash32(zk17), 10, 6), 235_520);
+    }
+
+    #[test]
+    fn max_epoch_physical_work_covers_all_lucky_shares_up_to_z108_without_overflow() {
+        let laptop = PoncVmConfig::laptop_l3_profile();
+        assert_eq!(ponc_vm_mem_mib_factor(&laptop), 2);
+        let cap = max_epoch_physical_work_for_vm_u128(512, &laptop);
+        assert_eq!(cap, max_epoch_physical_work_u128(512, 2));
+        assert_eq!(cap, 1u128 << 118);
+        assert!(cap < u128::MAX);
+
+        // Even 512 maximally lucky shares at z = 106, 107, 108, or 256 fit <= cap.
+        for z in [106usize, 107, 108] {
+            let mut bytes = [0u8; 32];
+            bytes[z >> 3] = 1u8 << (7 - (z & 7));
+            let single = physical_cpu_digest_work_u128(&Hash32(bytes), &laptop);
+            assert!(
+                single.saturating_mul(512) <= cap,
+                "512 shares at z={z} must fit within max_epoch_physical_work_u128"
+            );
+        }
+        let max_single = physical_cpu_digest_work_u128(&Hash32::ZERO, &laptop);
+        assert_eq!(max_single, (1u128 << 108) * 2);
+        assert_eq!(max_single * 512, cap);
     }
 }

@@ -58,7 +58,7 @@ use xcr_contracts::inheritance::{
 };
 use xcr_contracts::vault::verify_owner_sig_in;
 use xcr_crypto::domain_hash;
-use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, LEGACY_NOTE_SEALED_BYTES};
 use xcr_state::{LedgerState, StoredLegacyState, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_wire_protocol::rpc_inheritance::{
@@ -70,8 +70,28 @@ use xcr_wire_protocol::rpc_inheritance::{
 use crate::vault::owner_or_guardian_authorizes;
 use crate::{
     Change, Ctx, MAX_READ_PAGE_ITEMS, MAX_SWEEP_ITEMS_PER_SEAL, Outcome, charge_split,
-    debit_balance_checked, vault,
+    debit_balance_checked, vault, weight_min_fee_for_bytes,
 };
+
+/// Exact wire byte length of `NodeRpcRequest::SetLegacySplitPolicy(s)` matching
+/// `NodeRpcRequest::encoded_size_hint()` (`RA2-MED-01`):
+/// `tag(1) + tx_id(32) + owner(32) + owner_pubkey(33) + clear(1) + policy_opt(1 [+ body]) +
+/// fee(16) + salt(16) + sig_len(4) + sig.len()`.
+#[inline]
+pub(crate) fn set_policy_wire_len(s: &LegacySetPolicyWire) -> usize {
+    const FIXED_OVERHEAD: usize = 1 + 32 + 32 + 33 + 1 + 1 + 16 + 16 + 4;
+    const POLICY_HEADER: usize = 1 + 32 + 8 + 8 + 1 + 32 + 1;
+    const ALLOC_FIXED: usize = 32 + 2 + 1 + 32 + 1 + 4 + LEGACY_NOTE_SEALED_BYTES;
+    let policy_len = s.policy.as_ref().map_or(0, |pol| {
+        pol.allocations.iter().fold(POLICY_HEADER, |acc, alloc| {
+            acc.saturating_add(ALLOC_FIXED)
+                .saturating_add(alloc.kem_ciphertext.len())
+        })
+    });
+    FIXED_OVERHEAD
+        .saturating_add(policy_len)
+        .saturating_add(s.sig.len())
+}
 
 /// A Safety Vault or inheritance plan request run in the seal of `epoch`, or `None` for any
 /// other request.
@@ -187,13 +207,14 @@ pub fn set_policy(
             "estate Legacy Split has already finalized".to_owned(),
         ));
     }
-    if s.fee.bits() < ctx.min_fee.bits() {
+    let required_fee = weight_min_fee_for_bytes(set_policy_wire_len(s), ctx);
+    if s.fee.bits() < required_fee.bits() {
         return Outcome::Answer(receipt(
             state,
             false,
             s.tx_id,
             Amount::ZERO,
-            "fee below network minimum".to_owned(),
+            "fee below weight-scaled network minimum".to_owned(),
         ));
     }
     let next_policy = if s.clear {
@@ -418,14 +439,11 @@ pub fn heartbeat(
     )
 }
 
-/// Bounded per-seal sweep that starts the grace countdown for up to [`MAX_SWEEP_ITEMS_PER_SEAL`]
-/// inactive legacy plans due at `epoch`.
+/// Bounded `O(log N + k_due)` per-seal sweep that starts the grace countdown for up to
+/// [`MAX_SWEEP_ITEMS_PER_SEAL`] inactive legacy plans due at `epoch` (`S2-3.6`).
 pub fn begin_claim_due(state: &LedgerState, epoch: EpochId) -> Vec<WalRecord> {
     let mut records = Vec::new();
-    for (&owner, st) in &state.legacy_states {
-        if records.len() >= MAX_SWEEP_ITEMS_PER_SEAL {
-            break;
-        }
+    for (owner, st) in state.legacies_ready_for_claim_capped(epoch.0, MAX_SWEEP_ITEMS_PER_SEAL) {
         if !st.is_claim_in_grace() && st.can_start_claim(epoch.0) {
             let mut next = st.clone();
             next.claim_started_epoch = Some(epoch.0);

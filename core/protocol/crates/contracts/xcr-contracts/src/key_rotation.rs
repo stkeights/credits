@@ -56,9 +56,10 @@
 
 use alloc::vec::Vec;
 use xcr_crypto::{
-    ForsFewTimeKeypair, ForsFewTimePublicKey, ForsFewTimeSignature, ForsHashSuite, KeyRotationCert,
-    Keypair, MAX_MULTISIG_MEMBERS, PublicKey, RotationAuth, Signature, SignatureScheme,
-    domain_hash, domain_hash_shake256_256, fors_escape_use_nullifier,
+    FORS_SIGNATURE_BYTES, FORS_VERSIONED_SIGNATURE_BYTES, ForsFewTimeKeypair, ForsFewTimePublicKey,
+    ForsFewTimeSignature, ForsHashSuite, KeyRotationCert, Keypair,
+    MAX_MULTISIG_AGILE_SIGNATURE_BYTES, MAX_MULTISIG_MEMBERS, PublicKey, RotationAuth, Signature,
+    SignatureScheme, domain_hash, domain_hash_shake256_256, fors_escape_use_nullifier,
     fors_signature_leaf_nullifiers, verify_agile_account_signature_bytes,
 };
 use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
@@ -1072,11 +1073,230 @@ impl MultisigEscapePolicy {
         }
         Ok(nullifiers)
     }
+
+    /// Returns the canonical indices of every FORS escape member (`ForsRoot` and
+    /// `ForsShake256Root`) in [`Self::escape_keys`] in strictly ascending order.
+    pub fn fors_member_indices(&self) -> Vec<u8> {
+        let mut indices = Vec::new();
+        for (idx, kind) in self.escape_keys.iter().enumerate() {
+            if kind.fors_suite().is_some() {
+                indices.push(idx as u8);
+            }
+        }
+        indices
+    }
+
+    /// Verifies that `pops` provides a valid FORS Proof-of-Possession signature for EVERY FORS
+    /// member root (`EscapeKeyKind::ForsRoot` and `EscapeKeyKind::ForsShake256Root`) in
+    /// [`Self::escape_keys`], bound to `(chain, self.account, member_root)` and matching the
+    /// exact [`ForsHashSuite`] of each member.
+    ///
+    /// Rejects missing FORS members, non-canonical or duplicate `member_index`, PoP attached to a
+    /// non-FORS (`SlhDsaKey` / `SlhDsa256sKey`) member, wrong FORS hash suite, or invalid signature.
+    /// Policies with zero FORS members succeed iff `pops.is_empty()`.
+    pub fn verify_fors_member_pops(
+        &self,
+        chain: &ChainDomain,
+        pops: &[MultisigEscapeMemberPop],
+    ) -> bool {
+        let expected_indices = self.fors_member_indices();
+        if pops.len() != expected_indices.len() {
+            return false;
+        }
+        for (pop, expected_idx) in pops.iter().zip(expected_indices.iter().copied()) {
+            if pop.member_index != expected_idx {
+                return false;
+            }
+            let Some(&kind) = self.escape_keys.get(usize::from(expected_idx)) else {
+                return false;
+            };
+            let Some(suite) = kind.fors_suite() else {
+                return false;
+            };
+            if !verify_escape_root_pop_for_suite(
+                chain,
+                &self.account,
+                &kind.root(),
+                suite,
+                &pop.pop_sig_bytes,
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Wire magic prefix for a multisig escape registration signature carrying per-member FORS
+/// Proof-of-Possession signatures (`S1-01`):
+/// `XCRPOP01 (8 B) || u32_le(multisig_sig_len) || multisig_sig || u32_le(pop_bundle_len) || pop_bundle`.
+pub const MULTISIG_ESCAPE_POP_MAGIC: [u8; 8] = *b"XCRPOP01";
+
+/// Maximum encoded size of a multisig escape registration `XCRPOP01` envelope carrying up to
+/// [`MAX_MULTISIG_MEMBERS`] FORS member Proof-of-Possession signatures.
+pub const MAX_MULTISIG_ESCAPE_POP_ENVELOPE_BYTES: usize = MAX_MULTISIG_AGILE_SIGNATURE_BYTES
+    + 16
+    + 1
+    + MAX_MULTISIG_MEMBERS * (5 + FORS_VERSIONED_SIGNATURE_BYTES);
+
+/// Proof-of-Possession signature proving ownership of the FORS member root at `member_index`
+/// inside a [`MultisigEscapePolicy`] (`S1-01`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultisigEscapeMemberPop {
+    /// Canonical index in [`MultisigEscapePolicy::escape_keys`].
+    pub member_index: u8,
+    /// Encoded FORS signature (`9,248 B` for V1 SHA-256 or `9,249 B` versioned for V2 SHAKE256)
+    /// over [`escape_root_pop_digest`] for `(chain, policy.account, member_root)`.
+    pub pop_sig_bytes: Vec<u8>,
+}
+
+/// Encodes a canonical per-member FORS PoP bundle (`u8(count) || count * (u8(member_index) ||
+/// u32_le(sig_len) || pop_sig_bytes)`), requiring strictly ascending `member_index` and exact
+/// FORS signature lengths (`9,248 B` or `9,249 B`).
+#[must_use]
+pub fn encode_multisig_escape_pop_bundle(pops: &[MultisigEscapeMemberPop]) -> Option<Vec<u8>> {
+    if pops.len() > MAX_MULTISIG_MEMBERS {
+        return None;
+    }
+    if !pops
+        .windows(2)
+        .all(|w| w[0].member_index < w[1].member_index)
+    {
+        return None;
+    }
+    let mut total = 1usize;
+    for pop in pops {
+        if usize::from(pop.member_index) >= MAX_MULTISIG_MEMBERS {
+            return None;
+        }
+        let len = pop.pop_sig_bytes.len();
+        if len != FORS_SIGNATURE_BYTES && len != FORS_VERSIONED_SIGNATURE_BYTES {
+            return None;
+        }
+        total = total.checked_add(5)?.checked_add(len)?;
+    }
+    let mut out = Vec::with_capacity(total);
+    out.push(pops.len() as u8);
+    for pop in pops {
+        out.push(pop.member_index);
+        let sig_len = u32::try_from(pop.pop_sig_bytes.len()).ok()?;
+        out.extend_from_slice(&sig_len.to_le_bytes());
+        out.extend_from_slice(&pop.pop_sig_bytes);
+    }
+    Some(out)
+}
+
+/// Decodes a canonical per-member FORS PoP bundle produced by [`encode_multisig_escape_pop_bundle`].
+/// Never panics on untrusted bytes; rejects unsorted/duplicate indices, invalid lengths, and
+/// trailing bytes.
+#[must_use]
+pub fn decode_multisig_escape_pop_bundle(raw: &[u8]) -> Option<Vec<MultisigEscapeMemberPop>> {
+    let count = usize::from(*raw.first()?);
+    if count > MAX_MULTISIG_MEMBERS {
+        return None;
+    }
+    let mut pos = 1usize;
+    let mut out = Vec::with_capacity(count);
+    let mut prev_idx: Option<u8> = None;
+    for _ in 0..count {
+        let member_index = *raw.get(pos)?;
+        pos = pos.checked_add(1)?;
+        if usize::from(member_index) >= MAX_MULTISIG_MEMBERS {
+            return None;
+        }
+        if let Some(prev) = prev_idx
+            && member_index <= prev
+        {
+            return None;
+        }
+        prev_idx = Some(member_index);
+        let sig_len = u32::from_le_bytes(raw.get(pos..pos + 4)?.try_into().ok()?) as usize;
+        pos = pos.checked_add(4)?;
+        if sig_len != FORS_SIGNATURE_BYTES && sig_len != FORS_VERSIONED_SIGNATURE_BYTES {
+            return None;
+        }
+        let end = pos.checked_add(sig_len)?;
+        let pop_sig_bytes = raw.get(pos..end)?.to_vec();
+        pos = end;
+        out.push(MultisigEscapeMemberPop {
+            member_index,
+            pop_sig_bytes,
+        });
+    }
+    if pos != raw.len() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Encodes `(multisig_sig, member_pops)` into the canonical `XCRPOP01` envelope carried in
+/// `RegisterMultisigEscapePolicy::multisig_sig_bytes` (`S1-01`).
+#[must_use]
+pub fn encode_multisig_escape_reg_sig_with_pops(
+    multisig_sig: &[u8],
+    member_pops: &[MultisigEscapeMemberPop],
+) -> Option<Vec<u8>> {
+    if multisig_sig.is_empty() || multisig_sig.len() > MAX_MULTISIG_AGILE_SIGNATURE_BYTES {
+        return None;
+    }
+    let bundle = encode_multisig_escape_pop_bundle(member_pops)?;
+    let total = 8usize
+        .checked_add(4)?
+        .checked_add(multisig_sig.len())?
+        .checked_add(4)?
+        .checked_add(bundle.len())?;
+    if total > MAX_MULTISIG_ESCAPE_POP_ENVELOPE_BYTES {
+        return None;
+    }
+    let sig_len = u32::try_from(multisig_sig.len()).ok()?;
+    let bundle_len = u32::try_from(bundle.len()).ok()?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&MULTISIG_ESCAPE_POP_MAGIC);
+    out.extend_from_slice(&sig_len.to_le_bytes());
+    out.extend_from_slice(multisig_sig);
+    out.extend_from_slice(&bundle_len.to_le_bytes());
+    out.extend_from_slice(&bundle);
+    Some(out)
+}
+
+/// Decodes a canonical `XCRPOP01` `(multisig_sig, member_pops)` envelope produced by
+/// [`encode_multisig_escape_reg_sig_with_pops`] (`S1-01`). Never panics on untrusted bytes and
+/// rejects trailing bytes.
+#[must_use]
+pub fn decode_multisig_escape_reg_sig_with_pops(
+    raw: &[u8],
+) -> Option<(&[u8], Vec<MultisigEscapeMemberPop>)> {
+    if raw.len() < 17
+        || raw.len() > MAX_MULTISIG_ESCAPE_POP_ENVELOPE_BYTES
+        || raw.get(..8)? != MULTISIG_ESCAPE_POP_MAGIC.as_slice()
+    {
+        return None;
+    }
+    let sig_len = u32::from_le_bytes(raw.get(8..12)?.try_into().ok()?) as usize;
+    if sig_len == 0 || sig_len > MAX_MULTISIG_AGILE_SIGNATURE_BYTES {
+        return None;
+    }
+    let sig_end = 12usize.checked_add(sig_len)?;
+    let multisig_sig = raw.get(12..sig_end)?;
+    let bundle_len_end = sig_end.checked_add(4)?;
+    let bundle_len =
+        u32::from_le_bytes(raw.get(sig_end..bundle_len_end)?.try_into().ok()?) as usize;
+    let bundle_end = bundle_len_end.checked_add(bundle_len)?;
+    if bundle_end != raw.len() || bundle_len == 0 {
+        return None;
+    }
+    let pops = decode_multisig_escape_pop_bundle(raw.get(bundle_len_end..bundle_end)?)?;
+    Some((multisig_sig, pops))
 }
 
 /// Registers a [`MultisigEscapePolicy`] for a `HybridMultisig` account, verified by a `k`-of-`n`
 /// multisig signature over [`escape_root_register_digest_for`] committing to
 /// `policy.commitment()`.
+///
+/// For policies containing any FORS escape root (`ForsRoot` or `ForsShake256Root`), callers MUST
+/// enforce per-member FORS Proof-of-Possession via [`check_multisig_escape_registration_with_pops`]
+/// or [`check_multisig_escape_registration_with_pop_envelope`] before claiming global root markers
+/// (`S1-01`).
 #[allow(clippy::too_many_arguments)]
 pub fn check_multisig_escape_registration(
     chain: &ChainDomain,
@@ -1106,6 +1326,87 @@ pub fn check_multisig_escape_registration(
         validated.escape_signed_only,
         multisig_sig_bytes,
     )
+}
+
+/// [`check_multisig_escape_registration`] plus mandatory per-member FORS Proof-of-Possession
+/// verification for EVERY `EscapeKeyKind::ForsRoot` and `EscapeKeyKind::ForsShake256Root` member
+/// in `policy.escape_keys` (`S1-01`), preventing an attacker from front-running and burning a
+/// victim's global FORS escape-root claim marker.
+#[allow(clippy::too_many_arguments)]
+pub fn check_multisig_escape_registration_with_pops(
+    chain: &ChainDomain,
+    account: &Address,
+    current_key_record: Option<&KeyRecord>,
+    presented_pubkey: &PublicKey,
+    policy: &MultisigEscapePolicy,
+    fee: Amount,
+    multisig_sig_bytes: &[u8],
+    member_pops: &[MultisigEscapeMemberPop],
+) -> Result<KeyRecord, EscapeRootError> {
+    let record = check_multisig_escape_registration(
+        chain,
+        account,
+        current_key_record,
+        presented_pubkey,
+        policy,
+        fee,
+        multisig_sig_bytes,
+    )?;
+    let validated =
+        MultisigEscapePolicy::decode(&policy.encode()).ok_or(EscapeRootError::InvalidEscapeRoot)?;
+    if !validated.verify_fors_member_pops(chain, member_pops) {
+        return Err(EscapeRootError::BadEscapePop);
+    }
+    Ok(record)
+}
+
+/// Verifies a [`MultisigEscapePolicy`] registration whose `sig_or_pop_envelope` carries an
+/// `XCRPOP01` envelope ([`encode_multisig_escape_reg_sig_with_pops`]) containing per-member FORS
+/// PoP signatures (`S1-01`).
+///
+/// - If `policy` contains ANY FORS member (`ForsRoot` or `ForsShake256Root`), a valid `XCRPOP01`
+///   envelope with a matching PoP for EVERY FORS member is mandatory; raw signatures fail closed
+///   with [`EscapeRootError::BadEscapePop`].
+/// - If `policy` contains ONLY stateless `SLH-DSA` keys, either a valid `XCRPOP01` envelope with
+///   zero PoPs or a plain `multisig_sig_bytes` is accepted.
+#[allow(clippy::too_many_arguments)]
+pub fn check_multisig_escape_registration_with_pop_envelope(
+    chain: &ChainDomain,
+    account: &Address,
+    current_key_record: Option<&KeyRecord>,
+    presented_pubkey: &PublicKey,
+    policy: &MultisigEscapePolicy,
+    fee: Amount,
+    sig_or_pop_envelope: &[u8],
+) -> Result<KeyRecord, EscapeRootError> {
+    if sig_or_pop_envelope.starts_with(&MULTISIG_ESCAPE_POP_MAGIC) {
+        let (multisig_sig, member_pops) =
+            decode_multisig_escape_reg_sig_with_pops(sig_or_pop_envelope)
+                .ok_or(EscapeRootError::BadEscapePop)?;
+        check_multisig_escape_registration_with_pops(
+            chain,
+            account,
+            current_key_record,
+            presented_pubkey,
+            policy,
+            fee,
+            multisig_sig,
+            &member_pops,
+        )
+    } else if policy.escape_keys.iter().any(|k| k.fors_suite().is_some()) {
+        Err(EscapeRootError::BadEscapePop)
+    } else {
+        check_multisig_escape_registration_with_pops(
+            chain,
+            account,
+            current_key_record,
+            presented_pubkey,
+            policy,
+            fee,
+            sig_or_pop_envelope,
+            &[],
+        )
+    }
 }
 
 /// Verifies an emergency post-lattice escape rotation of a `HybridMultisig` account authorized by
@@ -1247,7 +1548,7 @@ pub use escape_root::{
     escape_root_pop_digest, escape_root_register_digest, escape_root_register_digest_for,
     escape_root_replace_digest, escape_sig_use_nullifier, sign_escape_root_pop,
     sign_escape_root_pop_durable, sign_escape_root_register, sign_escape_root_replace,
-    sign_escape_root_replace_durable, verify_escape_root_pop,
+    sign_escape_root_replace_durable, verify_escape_root_pop, verify_escape_root_pop_for_suite,
 };
 
 #[cfg(test)]
@@ -2823,5 +3124,227 @@ mod tests {
             &Hash32([0x55; 32]),
             b"short"
         ));
+    }
+
+    #[test]
+    fn s1_01_multisig_escape_registration_enforces_fors_pop_for_every_fors_member() {
+        use xcr_crypto::{DurableForsSink, ForsLeafGuard, MultisigPolicy};
+
+        struct TestForsSink(u32);
+        impl DurableForsSink for TestForsSink {
+            type Error = &'static str;
+            fn persist_used_signatures_bytes(
+                &mut self,
+                _root: Hash32,
+                _old_used: u32,
+                new_used: u32,
+                _encoded: &[u8],
+            ) -> Result<(), Self::Error> {
+                self.0 = new_used;
+                Ok(())
+            }
+        }
+
+        let mut m0 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x41; 32]);
+        let mut m1 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x42; 32]);
+        let msig = MultisigPolicy::new(2, alloc::vec![m0.public_key(), m1.public_key()]).unwrap();
+        let msig_pk = msig.account_public_key();
+        let msig_addr = msig_pk.to_address();
+
+        let mut fors_v1 = escape_keypair(&[0x51; 32]);
+        let mut fors_v2 = escape_keypair_shake256(&[0x52; 32]);
+        let slh_pk = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x53; 32]).public_key();
+
+        let policy = MultisigEscapePolicy::new(
+            msig_addr,
+            2,
+            alloc::vec![
+                EscapeKeyKind::ForsRoot(fors_v1.public_key().root),
+                EscapeKeyKind::ForsShake256Root(fors_v2.public_key().root),
+                EscapeKeyKind::SlhDsa256sKey(slh_pk.merkle_root),
+            ],
+            false,
+        )
+        .unwrap();
+
+        let fee = Amount::from_bits(1_000);
+        let reg_digest = escape_root_register_digest_for(
+            &crate::TEST_CHAIN,
+            &msig_addr,
+            &msig_pk,
+            &policy.commitment(),
+            fee,
+            policy.escape_signed_only,
+        );
+        let sh0 = msig.sign_share(&mut m0, reg_digest.as_bytes()).unwrap();
+        let sh1 = msig.sign_share(&mut m1, reg_digest.as_bytes()).unwrap();
+        let reg_sig = msig
+            .combine(&[sh0, sh1], reg_digest.as_bytes())
+            .unwrap()
+            .to_bytes();
+
+        // 1. Raw multisig sig without XCRPOP01 fails closed with BadEscapePop!
+        assert_eq!(
+            check_multisig_escape_registration_with_pop_envelope(
+                &crate::TEST_CHAIN,
+                &msig_addr,
+                None,
+                &msig_pk,
+                &policy,
+                fee,
+                &reg_sig,
+            ),
+            Err(EscapeRootError::BadEscapePop)
+        );
+
+        // Sign valid PoPs for BOTH FORS members (V1 SHA-256 and V2 SHAKE256) bound to msig_addr.
+        let mut s_v1 = TestForsSink(0);
+        let mut g_v1 = ForsLeafGuard::new_for_key(fors_v1.public_key().root, 0);
+        let pop_v1 = sign_escape_root_pop_durable(
+            &crate::TEST_CHAIN,
+            &msig_addr,
+            &mut fors_v1,
+            &mut g_v1,
+            &mut s_v1,
+        )
+        .unwrap();
+
+        let mut s_v2 = TestForsSink(0);
+        let mut g_v2 = ForsLeafGuard::new_for_key(fors_v2.public_key().root, 0);
+        let pop_v2 = sign_escape_root_pop_durable(
+            &crate::TEST_CHAIN,
+            &msig_addr,
+            &mut fors_v2,
+            &mut g_v2,
+            &mut s_v2,
+        )
+        .unwrap();
+
+        let fors_indices = policy.fors_member_indices();
+        assert_eq!(fors_indices.len(), 2);
+        let idx_v1 = policy
+            .escape_keys
+            .iter()
+            .position(|k| matches!(k, EscapeKeyKind::ForsRoot(_)))
+            .unwrap() as u8;
+        let idx_v2 = policy
+            .escape_keys
+            .iter()
+            .position(|k| matches!(k, EscapeKeyKind::ForsShake256Root(_)))
+            .unwrap() as u8;
+        let mut valid_pops = alloc::vec![
+            MultisigEscapeMemberPop {
+                member_index: idx_v1,
+                pop_sig_bytes: pop_v1.clone(),
+            },
+            MultisigEscapeMemberPop {
+                member_index: idx_v2,
+                pop_sig_bytes: pop_v2.clone(),
+            },
+        ];
+        valid_pops.sort_by_key(|p| p.member_index);
+
+        // 2. Valid XCRPOP01 envelope succeeds!
+        let env = encode_multisig_escape_reg_sig_with_pops(&reg_sig, &valid_pops).unwrap();
+        let rec = check_multisig_escape_registration_with_pop_envelope(
+            &crate::TEST_CHAIN,
+            &msig_addr,
+            None,
+            &msig_pk,
+            &policy,
+            fee,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(rec.escape_root, Some(policy.commitment()));
+
+        // 3. Missing one FORS member PoP fails closed with BadEscapePop.
+        let partial_env =
+            encode_multisig_escape_reg_sig_with_pops(&reg_sig, &valid_pops[..1]).unwrap();
+        assert_eq!(
+            check_multisig_escape_registration_with_pop_envelope(
+                &crate::TEST_CHAIN,
+                &msig_addr,
+                None,
+                &msig_pk,
+                &policy,
+                fee,
+                &partial_env,
+            ),
+            Err(EscapeRootError::BadEscapePop)
+        );
+
+        // 4. Forged/front-run FORS root (wrong account or tampered PoP) fails closed!
+        let mut tampered_pops = valid_pops.clone();
+        tampered_pops[1].pop_sig_bytes[10] ^= 0xFF;
+        let tampered_env =
+            encode_multisig_escape_reg_sig_with_pops(&reg_sig, &tampered_pops).unwrap();
+        assert_eq!(
+            check_multisig_escape_registration_with_pop_envelope(
+                &crate::TEST_CHAIN,
+                &msig_addr,
+                None,
+                &msig_pk,
+                &policy,
+                fee,
+                &tampered_env,
+            ),
+            Err(EscapeRootError::BadEscapePop)
+        );
+
+        // 5. Cross-chain PoP fails closed.
+        let other_chain = ChainDomain::new("xcr-other-chain", crate::TEST_CHAIN.genesis_hash);
+        assert!(!policy.verify_fors_member_pops(&other_chain, &valid_pops));
+
+        // 6. Malformed / truncated XCRPOP01 envelopes fail safely with zero panics.
+        assert!(decode_multisig_escape_reg_sig_with_pops(b"XCRPOP01").is_none());
+        assert!(decode_multisig_escape_reg_sig_with_pops(&env[..env.len() - 1]).is_none());
+        let mut trailing = env.clone();
+        trailing.push(0x00);
+        assert!(decode_multisig_escape_reg_sig_with_pops(&trailing).is_none());
+
+        // 7. Pure SLH-DSA multisig policy (no FORS keys) accepts both raw sig and empty XCRPOP01.
+        let slh_policy =
+            MultisigEscapePolicy::single_slh_dsa_256s(msig_addr, slh_pk.merkle_root, false)
+                .unwrap();
+        let slh_digest = escape_root_register_digest_for(
+            &crate::TEST_CHAIN,
+            &msig_addr,
+            &msig_pk,
+            &slh_policy.commitment(),
+            fee,
+            false,
+        );
+        let sh0 = msig.sign_share(&mut m0, slh_digest.as_bytes()).unwrap();
+        let sh1 = msig.sign_share(&mut m1, slh_digest.as_bytes()).unwrap();
+        let slh_reg_sig = msig
+            .combine(&[sh0, sh1], slh_digest.as_bytes())
+            .unwrap()
+            .to_bytes();
+        assert!(
+            check_multisig_escape_registration_with_pop_envelope(
+                &crate::TEST_CHAIN,
+                &msig_addr,
+                None,
+                &msig_pk,
+                &slh_policy,
+                fee,
+                &slh_reg_sig,
+            )
+            .is_ok()
+        );
+        let slh_env = encode_multisig_escape_reg_sig_with_pops(&slh_reg_sig, &[]).unwrap();
+        assert!(
+            check_multisig_escape_registration_with_pop_envelope(
+                &crate::TEST_CHAIN,
+                &msig_addr,
+                None,
+                &msig_pk,
+                &slh_policy,
+                fee,
+                &slh_env,
+            )
+            .is_ok()
+        );
     }
 }

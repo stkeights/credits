@@ -50,9 +50,9 @@ use xcr_stark::{
 use xcr_stark::{
     DOMAIN_RPO_STARK_STMT, DigestMode, FieldElement, Fp, Fp3,
     PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1, PROOF_SUITE_GOLDILOCKS_RPO256_V1,
-    PROOF_SUITE_GOLDILOCKS_SHA256_V1, PROOF_SUITE_RESERVED_RECURSIVE_AGG_V1, ProofEnvelope,
-    RpoStatement, RpoStatementAir, StarkParams, StarkProofRpo, VerifyError, prove_envelope,
-    prove_rpo, rpo_statement_trace, verify_envelope, verify_rpo,
+    PROOF_SUITE_GOLDILOCKS_SHA256_V1, ProofEnvelope, RpoStatement, RpoStatementAir, StarkParams,
+    StarkProofRpo, VerifyError, prove_envelope, prove_rpo, rpo_statement_trace, verify_envelope,
+    verify_rpo,
 };
 
 fn sample_digest(seed: u64) -> Digest {
@@ -118,7 +118,6 @@ fn assert_air_satisfied<A: Air>(air: &A, trace: &[Vec<Fp>]) {
 #[test]
 fn suite_05_rpo256_round_trip_soundness_and_tamper() {
     assert_eq!(PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1, 0x04);
-    assert_eq!(PROOF_SUITE_RESERVED_RECURSIVE_AGG_V1, 0x04);
     assert_eq!(PROOF_SUITE_GOLDILOCKS_RPO256_V1, 0x05);
     assert_eq!(DigestMode::Rpo256.suite_id(), 0x05);
     assert_eq!(DigestMode::from_suite_id(0x05), Some(DigestMode::Rpo256));

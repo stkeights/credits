@@ -39,11 +39,11 @@ use alloc::vec::Vec;
 use xcr_crypto::{Sha256, domain_hash};
 use xcr_primitives::{Address, EpochId, Hash32, ShardId};
 
-use crate::vm::{PoncVmConfig, execute_ponc_vm, execute_ponc_vm_core};
+use crate::vm::{PoncVmConfig, execute_ponc_vm_128_with_release_digest, execute_ponc_vm_core_ext};
 use crate::{
-    canonical_cpu_share_weight, canonical_cpu_share_weight_at_q8,
-    canonical_cpu_share_weight_at_q8_with_baseline, canonical_zk_share_weight,
-    execute_zk_fold_from_context, execute_zk_fold_vm, zk_fold_context_hash,
+    canonical_cpu_share_weight, canonical_cpu_share_weight_at_q8_with_baseline,
+    canonical_zk_share_weight, execute_zk_fold_from_context, execute_zk_fold_vm_128,
+    zk_fold_context_hash_with_extra_nonce,
 };
 
 /// Verifiable work class submitted in an Epoch Share-DAG vertex.
@@ -113,6 +113,16 @@ pub struct ComputeShare {
     pub vrf_anchor: [u8; 32],
     /// Target shard identifier (`0` for the primary shard).
     pub shard_id: ShardId,
+    /// High 64 bits of the 128-bit PoNC / ZK-fold nonce space (`full_nonce = ((extra_nonce as u128)
+    /// << 64) | (nonce as u128)`, `S2-2.3`). Defaults to `0` (preserving exact legacy digests) and
+    /// prevents nonce exhaustion at high difficulties (`z >= 64`) across 1M–1B nodes × 1,000 years.
+    pub extra_nonce: u64,
+    /// Optional Phase-2 decentralized self-update release digest attested by this compute share
+    /// (`S2-4.1`, `EX-03`), cryptographically bound directly into BOTH the PoNC/ZK-fold work
+    /// digest (under `XCR.PONC.RELEASE_DIGEST.V1`) AND [`Self::share_id`] when `Some`, so no
+    /// attacker or relayer can attach or overwrite `release_digest` without re-mining PoW.
+    /// Defaults to `None`; `EdgeRelay` shares carry no compute weight and must leave it `None`.
+    pub release_digest: Option<Hash32>,
 }
 
 /// Domain tag for canonical `ComputeShare` identifiers (V3 binds `vrf_anchor` and `shard_id`).
@@ -135,8 +145,9 @@ pub const MIN_ZK_ZERO_BITS: u32 = 6;
 /// at 1M–1B node network hash rates.
 pub const ZK_DIFFICULTY_SCALE_BASE_CPU_BITS: u32 = 10;
 
-/// Maximum scaled leading-zero bit floor for `RecursiveZkState` shares.
-pub const MAX_ZK_ZERO_BITS: u32 = 64;
+/// Maximum scaled leading-zero bit floor for `RecursiveZkState` shares (`120` bits, scaling
+/// cleanly across 1M–1B nodes × 1,000 years without hitting a premature 64-bit cap, `S2-2.3`).
+pub const MAX_ZK_ZERO_BITS: u32 = 120;
 
 /// Computes the effective minimum leading-zero bits required on a `RecursiveZkState` `proof_digest`
 /// for an epoch with `Q8.8` CPU difficulty floor `min_difficulty_q8`:
@@ -184,8 +195,9 @@ pub const MAX_EDGE_RELAY_PACKETS_PER_SHARE: u32 =
 /// commitment share at baseline epoch difficulties (`C-07`).
 pub const EDGE_RELAY_POW_MIN_ZERO_BITS: u32 = 8;
 
-/// Upper cap on `EdgeRelay` anti-spam PoW leading-zero bits.
-pub const EDGE_RELAY_POW_MAX_ZERO_BITS: u32 = 24;
+/// Upper cap on `EdgeRelay` anti-spam PoW leading-zero bits (`64` bits, scaling cleanly across
+/// 1M–1B nodes × 1,000 years without hitting a premature 24-bit ceiling, `S2-2.3`).
+pub const EDGE_RELAY_POW_MAX_ZERO_BITS: u32 = 64;
 
 /// Computes the effective minimum anti-spam PoW leading-zero bits for an `EdgeRelay` commitment
 /// share at `Q8.8` CPU difficulty `min_difficulty_q8` (`C-07`).
@@ -273,13 +285,62 @@ impl ComputeShare {
         min_zero_bits: u32,
         cfg: &PoncVmConfig,
     ) -> Option<Self> {
+        Self::try_cpu_share_at_nonce_128(
+            epoch,
+            epoch_seed,
+            author,
+            reward,
+            parents,
+            u128::from(nonce),
+            signal_bits,
+            min_zero_bits,
+            cfg,
+        )
+    }
+
+    /// Evaluates a single 128-bit nonce (`nonce = nonce_128 as u64`,
+    /// `extra_nonce = (nonce_128 >> 64) as u64`) with optional `release_digest` bound directly
+    /// into the PoNC VM work digest (`EX-03`, `S2-4.1`), constructing a `CpuVm` [`ComputeShare`]
+    /// if it meets `min_zero_bits`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_cpu_share_at_nonce_128_with_release_digest(
+        epoch: EpochId,
+        epoch_seed: &Hash32,
+        author: Address,
+        reward: Option<Address>,
+        parents: Vec<Hash32>,
+        nonce_128: u128,
+        signal_bits: u32,
+        release_digest: Option<Hash32>,
+        min_zero_bits: u32,
+        cfg: &PoncVmConfig,
+    ) -> Option<Self> {
+        let nonce = nonce_128 as u64;
+        let extra_nonce = (nonce_128 >> 64) as u64;
         let worker = share_worker(&author, reward.as_ref());
-        let digest = execute_ponc_vm(epoch_seed, &worker, nonce, signal_bits, cfg);
+        let digest = execute_ponc_vm_128_with_release_digest(
+            epoch_seed,
+            &worker,
+            nonce_128,
+            signal_bits,
+            release_digest.as_ref(),
+            cfg,
+        );
         let weight = canonical_cpu_share_weight(&digest, min_zero_bits);
         if weight == 0 {
             return None;
         }
-        let id = compute_share_id(epoch, &author, &parents, &digest, signal_bits);
+        let id = compute_share_id_v3_ext(
+            epoch,
+            &author,
+            &parents,
+            &digest,
+            signal_bits,
+            &[0u8; 32],
+            0,
+            extra_nonce,
+            release_digest.as_ref(),
+        );
         Some(Self {
             id,
             epoch,
@@ -291,7 +352,38 @@ impl ComputeShare {
             reward,
             vrf_anchor: [0u8; 32],
             shard_id: 0,
+            extra_nonce,
+            release_digest,
         })
+    }
+
+    /// Evaluates a single 128-bit nonce (`nonce = nonce_128 as u64`,
+    /// `extra_nonce = (nonce_128 >> 64) as u64`) and constructs a `CpuVm` [`ComputeShare`] if it
+    /// meets `min_zero_bits` (`S2-2.3`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_cpu_share_at_nonce_128(
+        epoch: EpochId,
+        epoch_seed: &Hash32,
+        author: Address,
+        reward: Option<Address>,
+        parents: Vec<Hash32>,
+        nonce_128: u128,
+        signal_bits: u32,
+        min_zero_bits: u32,
+        cfg: &PoncVmConfig,
+    ) -> Option<Self> {
+        Self::try_cpu_share_at_nonce_128_with_release_digest(
+            epoch,
+            epoch_seed,
+            author,
+            reward,
+            parents,
+            nonce_128,
+            signal_bits,
+            None,
+            min_zero_bits,
+            cfg,
+        )
     }
 
     /// Evaluates up to `max_hashes` nonces starting at `start_nonce` against `min_difficulty_q8`
@@ -310,43 +402,49 @@ impl ComputeShare {
         min_difficulty_q8: u32,
         cfg: &PoncVmConfig,
     ) -> (Option<Self>, u64) {
-        let worker = share_worker(&author, reward.as_ref());
-        let words = cfg.normalized_scratchpad_words();
-        let mut buf = vec![0u64; words];
-        let mut nonce = start_nonce;
-        let mut best: Option<(u64, Hash32, u64)> = None;
-        for _ in 0..max_hashes {
-            let digest = execute_ponc_vm_core(
-                epoch_seed,
-                &worker,
-                nonce,
-                signal_bits,
-                cfg.rounds,
-                &mut buf[..words],
-            );
-            let weight = canonical_cpu_share_weight_at_q8(&digest, min_difficulty_q8);
-            if weight > 0 && best.as_ref().is_none_or(|b| weight > b.2) {
-                best = Some((nonce, digest, weight));
-            }
-            nonce = nonce.wrapping_add(1);
-        }
-        let (found, next_nonce) = (best, nonce);
-        let share = found.map(|(nonce, digest, weight)| {
-            let id = compute_share_id(epoch, &author, &parents, &digest, signal_bits);
-            Self {
-                id,
-                epoch,
-                author,
-                parents,
-                work: WorkProof::CpuVm { nonce, digest },
-                verified_weight: weight,
-                signal_bits,
-                reward,
-                vrf_anchor: [0u8; 32],
-                shard_id: 0,
-            }
-        });
-        (share, next_nonce)
+        let (share, next) = Self::try_mine_cpu_share_budget_128(
+            epoch,
+            epoch_seed,
+            author,
+            reward,
+            parents,
+            u128::from(start_nonce),
+            max_hashes,
+            signal_bits,
+            min_difficulty_q8,
+            cfg,
+        );
+        (share, next as u64)
+    }
+
+    /// Evaluates up to `max_hashes` nonces across the full 128-bit nonce space starting at
+    /// `start_nonce_128` against `min_difficulty_q8` (`S2-2.3`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_mine_cpu_share_budget_128(
+        epoch: EpochId,
+        epoch_seed: &Hash32,
+        author: Address,
+        reward: Option<Address>,
+        parents: Vec<Hash32>,
+        start_nonce_128: u128,
+        max_hashes: u32,
+        signal_bits: u32,
+        min_difficulty_q8: u32,
+        cfg: &PoncVmConfig,
+    ) -> (Option<Self>, u128) {
+        Self::try_mine_cpu_share_budget_128_with_baseline(
+            epoch,
+            epoch_seed,
+            author,
+            reward,
+            parents,
+            start_nonce_128,
+            max_hashes,
+            signal_bits,
+            min_difficulty_q8,
+            min_difficulty_q8,
+            cfg,
+        )
     }
 
     /// Evaluates up to `max_hashes` nonces against the active admission floor `min_difficulty_q8`
@@ -365,17 +463,56 @@ impl ComputeShare {
         weight_base_q8: u32,
         cfg: &PoncVmConfig,
     ) -> (Option<Self>, u64) {
+        let (share, next) = Self::try_mine_cpu_share_budget_128_with_baseline(
+            epoch,
+            epoch_seed,
+            author,
+            reward,
+            parents,
+            u128::from(start_nonce),
+            max_hashes,
+            signal_bits,
+            min_difficulty_q8,
+            weight_base_q8,
+            cfg,
+        );
+        (share, next as u64)
+    }
+
+    /// Evaluates up to `max_hashes` nonces across the full 128-bit nonce space against the active
+    /// admission floor `min_difficulty_q8` while normalizing `verified_weight` to the epoch's
+    /// undecayed `weight_base_q8` and binding optional `release_digest` directly into the PoNC VM
+    /// work digest (`C-4`, `S2-2.3`, `EX-03`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_mine_cpu_share_budget_128_with_baseline_and_release_digest(
+        epoch: EpochId,
+        epoch_seed: &Hash32,
+        author: Address,
+        reward: Option<Address>,
+        parents: Vec<Hash32>,
+        start_nonce_128: u128,
+        max_hashes: u32,
+        signal_bits: u32,
+        release_digest: Option<Hash32>,
+        min_difficulty_q8: u32,
+        weight_base_q8: u32,
+        cfg: &PoncVmConfig,
+    ) -> (Option<Self>, u128) {
         let worker = share_worker(&author, reward.as_ref());
         let words = cfg.normalized_scratchpad_words();
         let mut buf = vec![0u64; words];
-        let mut nonce = start_nonce;
-        let mut best: Option<(u64, Hash32, u64)> = None;
+        let mut nonce_128 = start_nonce_128;
+        let mut best: Option<(u128, Hash32, u64)> = None;
         for _ in 0..max_hashes {
-            let digest = execute_ponc_vm_core(
+            let nonce = nonce_128 as u64;
+            let extra_nonce = (nonce_128 >> 64) as u64;
+            let digest = execute_ponc_vm_core_ext(
                 epoch_seed,
                 &worker,
                 nonce,
+                extra_nonce,
                 signal_bits,
+                release_digest.as_ref(),
                 cfg.rounds,
                 &mut buf[..words],
             );
@@ -385,13 +522,24 @@ impl ComputeShare {
                 weight_base_q8,
             );
             if weight > 0 && best.as_ref().is_none_or(|b| weight > b.2) {
-                best = Some((nonce, digest, weight));
+                best = Some((nonce_128, digest, weight));
             }
-            nonce = nonce.wrapping_add(1);
+            nonce_128 = nonce_128.wrapping_add(1);
         }
-        let (found, next_nonce) = (best, nonce);
-        let share = found.map(|(nonce, digest, weight)| {
-            let id = compute_share_id(epoch, &author, &parents, &digest, signal_bits);
+        let share = best.map(|(found_nonce_128, digest, weight)| {
+            let nonce = found_nonce_128 as u64;
+            let extra_nonce = (found_nonce_128 >> 64) as u64;
+            let id = compute_share_id_v3_ext(
+                epoch,
+                &author,
+                &parents,
+                &digest,
+                signal_bits,
+                &[0u8; 32],
+                0,
+                extra_nonce,
+                release_digest.as_ref(),
+            );
             Self {
                 id,
                 epoch,
@@ -403,13 +551,122 @@ impl ComputeShare {
                 reward,
                 vrf_anchor: [0u8; 32],
                 shard_id: 0,
+                extra_nonce,
+                release_digest,
             }
         });
-        (share, next_nonce)
+        (share, nonce_128)
+    }
+
+    /// Evaluates up to `max_hashes` nonces across the full 128-bit nonce space against the active
+    /// admission floor `min_difficulty_q8` while normalizing `verified_weight` to the epoch's
+    /// undecayed `weight_base_q8` (`C-4`, `S2-2.3`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_mine_cpu_share_budget_128_with_baseline(
+        epoch: EpochId,
+        epoch_seed: &Hash32,
+        author: Address,
+        reward: Option<Address>,
+        parents: Vec<Hash32>,
+        start_nonce_128: u128,
+        max_hashes: u32,
+        signal_bits: u32,
+        min_difficulty_q8: u32,
+        weight_base_q8: u32,
+        cfg: &PoncVmConfig,
+    ) -> (Option<Self>, u128) {
+        Self::try_mine_cpu_share_budget_128_with_baseline_and_release_digest(
+            epoch,
+            epoch_seed,
+            author,
+            reward,
+            parents,
+            start_nonce_128,
+            max_hashes,
+            signal_bits,
+            None,
+            min_difficulty_q8,
+            weight_base_q8,
+            cfg,
+        )
     }
 
     /// Mines a valid `CpuVm` share admitted at `min_difficulty_q8` with `verified_weight`
-    /// normalized against the epoch's undecayed `weight_base_q8` (`C-4`).
+    /// normalized against `weight_base_q8`, binding optional `release_digest` directly into the
+    /// PoNC VM work digest (`C-4`, `S2-2.3`, `EX-03`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mine_cpu_share_with_baseline_and_release_digest(
+        epoch: EpochId,
+        epoch_seed: &Hash32,
+        author: Address,
+        reward: Option<Address>,
+        parents: Vec<Hash32>,
+        start_nonce: u64,
+        signal_bits: u32,
+        release_digest: Option<Hash32>,
+        min_difficulty_q8: u32,
+        weight_base_q8: u32,
+        cfg: &PoncVmConfig,
+    ) -> Self {
+        let worker = share_worker(&author, reward.as_ref());
+        let words = cfg.normalized_scratchpad_words();
+        let mut buf = vec![0u64; words];
+        let mut nonce_128 = u128::from(start_nonce);
+        let (found_nonce_128, digest, weight) = loop {
+            let nonce = nonce_128 as u64;
+            let extra_nonce = (nonce_128 >> 64) as u64;
+            let digest = execute_ponc_vm_core_ext(
+                epoch_seed,
+                &worker,
+                nonce,
+                extra_nonce,
+                signal_bits,
+                release_digest.as_ref(),
+                cfg.rounds,
+                &mut buf[..words],
+            );
+            let weight = canonical_cpu_share_weight_at_q8_with_baseline(
+                &digest,
+                min_difficulty_q8,
+                weight_base_q8,
+            );
+            if weight > 0 {
+                break (nonce_128, digest, weight);
+            }
+            nonce_128 = nonce_128.wrapping_add(1);
+        };
+        let nonce = found_nonce_128 as u64;
+        let extra_nonce = (found_nonce_128 >> 64) as u64;
+        let id = compute_share_id_v3_ext(
+            epoch,
+            &author,
+            &parents,
+            &digest,
+            signal_bits,
+            &[0u8; 32],
+            0,
+            extra_nonce,
+            release_digest.as_ref(),
+        );
+        Self {
+            id,
+            epoch,
+            author,
+            parents,
+            work: WorkProof::CpuVm { nonce, digest },
+            verified_weight: weight,
+            signal_bits,
+            reward,
+            vrf_anchor: [0u8; 32],
+            shard_id: 0,
+            extra_nonce,
+            release_digest,
+        }
+    }
+
+    /// Mines a valid `CpuVm` share admitted at `min_difficulty_q8` with `verified_weight`
+    /// normalized against the epoch's undecayed `weight_base_q8` (`C-4`), advancing across the
+    /// full 128-bit nonce space (`S2-2.3`).
     #[allow(clippy::too_many_arguments)]
     pub fn mine_cpu_share_with_baseline(
         epoch: EpochId,
@@ -423,54 +680,61 @@ impl ComputeShare {
         weight_base_q8: u32,
         cfg: &PoncVmConfig,
     ) -> Self {
-        let worker = share_worker(&author, reward.as_ref());
-        let words = cfg.normalized_scratchpad_words();
-        let mut buf = vec![0u64; words];
-        let mut nonce = start_nonce;
-        let (nonce, digest, weight) = loop {
-            let digest = execute_ponc_vm_core(
-                epoch_seed,
-                &worker,
-                nonce,
-                signal_bits,
-                cfg.rounds,
-                &mut buf[..words],
-            );
-            let weight = canonical_cpu_share_weight_at_q8_with_baseline(
-                &digest,
-                min_difficulty_q8,
-                weight_base_q8,
-            );
-            if weight > 0 {
-                break (nonce, digest, weight);
-            }
-            nonce = nonce.wrapping_add(1);
-        };
-        let id = compute_share_id(epoch, &author, &parents, &digest, signal_bits);
-        Self {
-            id,
+        Self::mine_cpu_share_with_baseline_and_release_digest(
             epoch,
+            epoch_seed,
             author,
-            parents,
-            work: WorkProof::CpuVm { nonce, digest },
-            verified_weight: weight,
-            signal_bits,
             reward,
-            vrf_anchor: [0u8; 32],
-            shard_id: 0,
-        }
+            parents,
+            start_nonce,
+            signal_bits,
+            None,
+            min_difficulty_q8,
+            weight_base_q8,
+            cfg,
+        )
     }
 
-    /// Sets `vrf_anchor` (`C-02`) and `shard_id`, recomputing the canonical V3 `self.id`.
-    pub fn with_vrf_anchor_and_shard(mut self, vrf_anchor: [u8; 32], shard_id: ShardId) -> Self {
-        self.vrf_anchor = vrf_anchor;
-        self.shard_id = shard_id;
+    /// Mines a valid `CpuVm` share meeting `min_zero_bits` with optional `release_digest` bound
+    /// directly into the PoNC VM work digest (`EX-03`, `S2-4.1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mine_cpu_share_with_release_digest(
+        epoch: EpochId,
+        epoch_seed: &Hash32,
+        author: Address,
+        reward: Option<Address>,
+        parents: Vec<Hash32>,
+        start_nonce: u64,
+        signal_bits: u32,
+        release_digest: Option<Hash32>,
+        min_zero_bits: u32,
+        cfg: &PoncVmConfig,
+    ) -> Self {
+        let floor_q8 = min_zero_bits.saturating_mul(DIFFICULTY_Q8_ONE_BIT);
+        Self::mine_cpu_share_with_baseline_and_release_digest(
+            epoch,
+            epoch_seed,
+            author,
+            reward,
+            parents,
+            start_nonce,
+            signal_bits,
+            release_digest,
+            floor_q8,
+            floor_q8,
+            cfg,
+        )
+    }
+
+    /// Computes the canonical domain-separated share identifier for `self`, binding `vrf_anchor`,
+    /// `shard_id`, non-zero `extra_nonce` (`S2-2.3`), and `release_digest` when `Some` (`S2-4.1`).
+    pub fn share_id(&self) -> Hash32 {
         let digest = match &self.work {
             WorkProof::CpuVm { digest, .. } | WorkProof::EarnOnlyCpu { digest, .. } => digest,
             WorkProof::RecursiveZkState { proof_digest, .. } => proof_digest,
             WorkProof::EdgeRelay { receipt_root, .. } => receipt_root,
         };
-        self.id = compute_share_id_v3(
+        compute_share_id_v3_ext(
             self.epoch,
             &self.author,
             &self.parents,
@@ -478,35 +742,95 @@ impl ComputeShare {
             self.signal_bits,
             &self.vrf_anchor,
             self.shard_id,
-        );
+            self.extra_nonce,
+            self.release_digest.as_ref(),
+        )
+    }
+
+    /// Returns the full 128-bit nonce `((extra_nonce as u128) << 64) | (nonce as u128)` for
+    /// `CpuVm` and `RecursiveZkState` shares (`S2-2.3`), or `None` for `EdgeRelay` / `EarnOnlyCpu`.
+    #[inline]
+    pub const fn full_nonce_u128(&self) -> Option<u128> {
+        match self.work {
+            WorkProof::CpuVm { nonce, .. } => {
+                Some(((self.extra_nonce as u128) << 64) | (nonce as u128))
+            }
+            WorkProof::RecursiveZkState { zk_nonce, .. } => {
+                Some(((self.extra_nonce as u128) << 64) | (zk_nonce as u128))
+            }
+            WorkProof::EdgeRelay { .. } | WorkProof::EarnOnlyCpu { .. } => None,
+        }
+    }
+
+    /// Sets `vrf_anchor` (`C-02`) and `shard_id`, recomputing the canonical V3 `self.id`.
+    pub fn with_vrf_anchor_and_shard(mut self, vrf_anchor: [u8; 32], shard_id: ShardId) -> Self {
+        self.vrf_anchor = vrf_anchor;
+        self.shard_id = shard_id;
+        self.id = self.share_id();
         self
     }
 
+    /// Cryptographically verifies `self`'s canonical ID and PoNC / ZK-fold work digest against
+    /// `epoch_seed` and `cfg`, including `extra_nonce` and `release_digest` (`EX-03`).
+    pub fn verify_work(&self, epoch_seed: &Hash32, cfg: &PoncVmConfig) -> bool {
+        if !self.has_canonical_id() {
+            return false;
+        }
+        let worker = share_worker(&self.author, self.reward.as_ref());
+        match &self.work {
+            WorkProof::CpuVm { nonce, digest } => {
+                let nonce_128 = ((self.extra_nonce as u128) << 64) | u128::from(*nonce);
+                execute_ponc_vm_128_with_release_digest(
+                    epoch_seed,
+                    &worker,
+                    nonce_128,
+                    self.signal_bits,
+                    self.release_digest.as_ref(),
+                    cfg,
+                ) == *digest
+            }
+            WorkProof::RecursiveZkState {
+                verified_tx_count,
+                zk_nonce,
+                state_root,
+                proof_digest,
+            } => {
+                if *verified_tx_count == 0
+                    || *verified_tx_count > crate::zk_fold_vm::MAX_ZK_VERIFIED_TX_COUNT
+                {
+                    return false;
+                }
+                let zk_nonce_128 = ((self.extra_nonce as u128) << 64) | u128::from(*zk_nonce);
+                execute_zk_fold_vm_128(
+                    self.epoch,
+                    epoch_seed,
+                    &worker,
+                    state_root,
+                    *verified_tx_count,
+                    zk_nonce_128,
+                    self.signal_bits,
+                    self.release_digest.as_ref(),
+                ) == *proof_digest
+            }
+            WorkProof::EdgeRelay { .. } | WorkProof::EarnOnlyCpu { .. } => false,
+        }
+    }
+
     /// Returns `true` iff `self.id` equals the canonical domain-separated hash of its epoch,
-    /// author, parents, work digest, signal bits, VRF anchor, and shard id (rejecting EdgeRelay
-    /// shares without PoW).
+    /// author, parents, work digest, signal bits, VRF anchor, shard id, optional `extra_nonce`,
+    /// and optional `release_digest` (rejecting EdgeRelay shares without PoW).
     pub fn has_canonical_id(&self) -> bool {
-        let digest = match &self.work {
-            WorkProof::CpuVm { digest, .. } => digest,
-            WorkProof::RecursiveZkState { proof_digest, .. } => proof_digest,
+        match &self.work {
+            WorkProof::CpuVm { .. } | WorkProof::RecursiveZkState { .. } => {}
             WorkProof::EdgeRelay { .. } | WorkProof::EarnOnlyCpu { .. } => return false,
-        };
-        self.id
-            == compute_share_id_v3(
-                self.epoch,
-                &self.author,
-                &self.parents,
-                digest,
-                self.signal_bits,
-                &self.vrf_anchor,
-                self.shard_id,
-            )
+        }
+        self.id == self.share_id()
     }
 
     /// Returns `true` iff `self` is a well-formed `WorkProof::EdgeRelay` share whose `id` equals
     /// the canonical domain-separated hash over `(epoch, author, parents, receipt_root, 0,
     /// vrf_anchor, shard_id)` with non-zero `relayed_packets`, non-zero `receipt_root`, zero
-    /// `signal_bits`, and `reward == None`.
+    /// `signal_bits`, zero `extra_nonce`, `reward == None`, and `release_digest == None`.
     pub fn has_canonical_edge_relay_id(&self) -> bool {
         let WorkProof::EdgeRelay {
             relayed_packets,
@@ -520,19 +844,12 @@ impl ComputeShare {
             || *receipt_root == Hash32::ZERO
             || self.signal_bits != 0
             || self.reward.is_some()
+            || self.extra_nonce != 0
+            || self.release_digest.is_some()
         {
             return false;
         }
-        self.id
-            == compute_share_id_v3(
-                self.epoch,
-                &self.author,
-                &self.parents,
-                receipt_root,
-                0,
-                &self.vrf_anchor,
-                self.shard_id,
-            )
+        self.id == self.share_id()
     }
 
     /// Returns `true` iff [`Self::has_canonical_id`] holds, or (when `allow_edge_relay` is true)
@@ -577,6 +894,8 @@ impl ComputeShare {
             reward: None,
             vrf_anchor: [0u8; 32],
             shard_id: 0,
+            extra_nonce: 0,
+            release_digest: None,
         })
     }
 
@@ -619,9 +938,9 @@ impl ComputeShare {
             min_pow_zero_bits.clamp(EDGE_RELAY_POW_MIN_ZERO_BITS, EDGE_RELAY_POW_MAX_ZERO_BITS);
         let mut auth_nonce = [0u8; 32];
         auth_nonce[..4].copy_from_slice(b"ERPW");
-        let mut ctr = 0u64;
+        let mut ctr = 0u128;
         loop {
-            auth_nonce[4..12].copy_from_slice(&ctr.to_le_bytes());
+            auth_nonce[4..20].copy_from_slice(&ctr.to_le_bytes());
             let d = edge_relay_pow_digest(
                 epoch,
                 epoch_seed,
@@ -682,38 +1001,120 @@ impl ComputeShare {
         min_zero_bits: u32,
         cfg: &PoncVmConfig,
     ) -> Self {
-        let worker = share_worker(&author, reward.as_ref());
-        let words = cfg.normalized_scratchpad_words();
-        let mut buf = vec![0u64; words];
-        let mut nonce = start_nonce;
-        let (nonce, digest, weight) = loop {
-            let digest = execute_ponc_vm_core(
-                epoch_seed,
-                &worker,
-                nonce,
-                signal_bits,
-                cfg.rounds,
-                &mut buf[..words],
-            );
-            let weight = canonical_cpu_share_weight(&digest, min_zero_bits);
-            if weight > 0 {
-                break (nonce, digest, weight);
-            }
-            nonce = nonce.wrapping_add(1);
-        };
-        let id = compute_share_id(epoch, &author, &parents, &digest, signal_bits);
-        Self {
+        let floor_q8 = min_zero_bits.saturating_mul(DIFFICULTY_Q8_ONE_BIT);
+        Self::mine_cpu_share_with_baseline(
+            epoch,
+            epoch_seed,
+            author,
+            reward,
+            parents,
+            start_nonce,
+            signal_bits,
+            floor_q8,
+            floor_q8,
+            cfg,
+        )
+    }
+
+    /// Evaluates a single 128-bit `zk_nonce_128` (`zk_nonce = zk_nonce_128 as u64`,
+    /// `extra_nonce = (zk_nonce_128 >> 64) as u64`) with optional `signal_bits` and
+    /// `release_digest` bound directly into the ZK-fold PoW context (`S2-2.3`, `EX-03`),
+    /// constructing a `RecursiveZkState` share paying `reward` if it meets `min_zk_zero_bits`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_zk_prover_share_at_nonce_128_with_difficulty_and_release_digest(
+        epoch: EpochId,
+        epoch_seed: &Hash32,
+        author: Address,
+        reward: Option<Address>,
+        parents: Vec<Hash32>,
+        verified_tx_count: u32,
+        state_root: Hash32,
+        zk_nonce_128: u128,
+        signal_bits: u32,
+        release_digest: Option<Hash32>,
+        min_zk_zero_bits: u32,
+    ) -> Option<Self> {
+        if verified_tx_count == 0 || verified_tx_count > crate::zk_fold_vm::MAX_ZK_VERIFIED_TX_COUNT
+        {
+            return None;
+        }
+        let min_bits = min_zk_zero_bits.max(MIN_ZK_ZERO_BITS);
+        let zk_nonce = zk_nonce_128 as u64;
+        let extra_nonce = (zk_nonce_128 >> 64) as u64;
+        let proof_digest = execute_zk_fold_vm_128(
+            epoch,
+            epoch_seed,
+            &share_worker(&author, reward.as_ref()),
+            &state_root,
+            verified_tx_count,
+            zk_nonce_128,
+            signal_bits,
+            release_digest.as_ref(),
+        );
+        let weight = canonical_zk_share_weight(&proof_digest, verified_tx_count, min_bits);
+        if weight == 0 {
+            return None;
+        }
+        let id = compute_share_id_v3_ext(
+            epoch,
+            &author,
+            &parents,
+            &proof_digest,
+            signal_bits,
+            &[0u8; 32],
+            0,
+            extra_nonce,
+            release_digest.as_ref(),
+        );
+        Some(Self {
             id,
             epoch,
             author,
             parents,
-            work: WorkProof::CpuVm { nonce, digest },
+            work: WorkProof::RecursiveZkState {
+                verified_tx_count,
+                zk_nonce,
+                state_root,
+                proof_digest,
+            },
             verified_weight: weight,
             signal_bits,
             reward,
             vrf_anchor: [0u8; 32],
             shard_id: 0,
-        }
+            extra_nonce,
+            release_digest,
+        })
+    }
+
+    /// Evaluates a single 128-bit `zk_nonce_128` (`zk_nonce = zk_nonce_128 as u64`,
+    /// `extra_nonce = (zk_nonce_128 >> 64) as u64`) and constructs a `RecursiveZkState` share
+    /// paying `reward` if it meets `min_zk_zero_bits` (`S2-2.3`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_zk_prover_share_at_nonce_128_with_difficulty(
+        epoch: EpochId,
+        epoch_seed: &Hash32,
+        author: Address,
+        reward: Option<Address>,
+        parents: Vec<Hash32>,
+        verified_tx_count: u32,
+        state_root: Hash32,
+        zk_nonce_128: u128,
+        min_zk_zero_bits: u32,
+    ) -> Option<Self> {
+        Self::try_zk_prover_share_at_nonce_128_with_difficulty_and_release_digest(
+            epoch,
+            epoch_seed,
+            author,
+            reward,
+            parents,
+            verified_tx_count,
+            state_root,
+            zk_nonce_128,
+            0,
+            None,
+            min_zk_zero_bits,
+        )
     }
 
     /// Evaluates a single `zk_nonce` and constructs a `RecursiveZkState` share paying `reward`
@@ -730,42 +1131,17 @@ impl ComputeShare {
         zk_nonce: u64,
         min_zk_zero_bits: u32,
     ) -> Option<Self> {
-        if verified_tx_count == 0 || verified_tx_count > crate::zk_fold_vm::MAX_ZK_VERIFIED_TX_COUNT
-        {
-            return None;
-        }
-        let min_bits = min_zk_zero_bits.max(MIN_ZK_ZERO_BITS);
-        let proof_digest = execute_zk_fold_vm(
+        Self::try_zk_prover_share_at_nonce_128_with_difficulty(
             epoch,
             epoch_seed,
-            &share_worker(&author, reward.as_ref()),
-            &state_root,
-            verified_tx_count,
-            zk_nonce,
-            0,
-        );
-        let weight = canonical_zk_share_weight(&proof_digest, verified_tx_count, min_bits);
-        if weight == 0 {
-            return None;
-        }
-        let id = compute_share_id(epoch, &author, &parents, &proof_digest, 0);
-        Some(Self {
-            id,
-            epoch,
             author,
-            parents,
-            work: WorkProof::RecursiveZkState {
-                verified_tx_count,
-                zk_nonce,
-                state_root,
-                proof_digest,
-            },
-            verified_weight: weight,
-            signal_bits: 0,
             reward,
-            vrf_anchor: [0u8; 32],
-            shard_id: 0,
-        })
+            parents,
+            verified_tx_count,
+            state_root,
+            u128::from(zk_nonce),
+            min_zk_zero_bits,
+        )
     }
 
     /// Evaluates a single `zk_nonce` and constructs a `RecursiveZkState` share paying `reward`
@@ -794,8 +1170,89 @@ impl ComputeShare {
         )
     }
 
+    /// Mines a valid `RecursiveZkState` share paying `reward` at `min_zk_zero_bits`, binding
+    /// `signal_bits` and optional `release_digest` directly into the ZK-fold PoW context (`EX-03`,
+    /// `S2-2.3`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_zk_prover_share_with_difficulty_and_release_digest(
+        epoch: EpochId,
+        epoch_seed: &Hash32,
+        author: Address,
+        reward: Option<Address>,
+        parents: Vec<Hash32>,
+        verified_tx_count: u32,
+        state_root: Hash32,
+        signal_bits: u32,
+        release_digest: Option<Hash32>,
+        min_zk_zero_bits: u32,
+    ) -> Self {
+        let tx_count = verified_tx_count.clamp(1, crate::zk_fold_vm::MAX_ZK_VERIFIED_TX_COUNT);
+        let epoch_min_bits = min_zk_zero_bits.max(MIN_ZK_ZERO_BITS);
+        let required_bits =
+            epoch_min_bits.max(crate::zk_fold_vm::min_zk_zero_bits_for_tx_count(tx_count));
+        let worker = share_worker(&author, reward.as_ref());
+        let mut extra_nonce = 0u64;
+        loop {
+            let ctx = zk_fold_context_hash_with_extra_nonce(
+                epoch,
+                epoch_seed,
+                &worker,
+                &state_root,
+                tx_count,
+                signal_bits,
+                extra_nonce,
+                release_digest.as_ref(),
+            );
+            let mut zk_nonce = 0u64;
+            loop {
+                let proof_digest = execute_zk_fold_from_context(&ctx, zk_nonce);
+                if proof_digest.leading_zeros() >= required_bits {
+                    let weight = canonical_zk_share_weight(&proof_digest, tx_count, epoch_min_bits);
+                    if weight > 0 {
+                        let id = compute_share_id_v3_ext(
+                            epoch,
+                            &author,
+                            &parents,
+                            &proof_digest,
+                            signal_bits,
+                            &[0u8; 32],
+                            0,
+                            extra_nonce,
+                            release_digest.as_ref(),
+                        );
+                        return Self {
+                            id,
+                            epoch,
+                            author,
+                            parents,
+                            work: WorkProof::RecursiveZkState {
+                                verified_tx_count: tx_count,
+                                zk_nonce,
+                                state_root,
+                                proof_digest,
+                            },
+                            verified_weight: weight,
+                            signal_bits,
+                            reward,
+                            vrf_anchor: [0u8; 32],
+                            shard_id: 0,
+                            extra_nonce,
+                            release_digest,
+                        };
+                    }
+                }
+                if zk_nonce == u64::MAX {
+                    break;
+                }
+                zk_nonce += 1;
+            }
+            extra_nonce = extra_nonce.wrapping_add(1);
+        }
+    }
+
     /// Mines a valid `RecursiveZkState` share paying `reward` at `min_zk_zero_bits` (see
-    /// [`effective_zk_min_zero_bits`]); the CPU fallback when testing or without a GPU.
+    /// [`effective_zk_min_zero_bits`]); the CPU fallback when testing or without a GPU. Sweeps
+    /// across the full 128-bit nonce space (`extra_nonce`, `zk_nonce`) without exhaustion (`S2-2.3`).
     #[allow(clippy::too_many_arguments)]
     pub fn new_zk_prover_share_with_difficulty(
         epoch: EpochId,
@@ -807,40 +1264,18 @@ impl ComputeShare {
         state_root: Hash32,
         min_zk_zero_bits: u32,
     ) -> Self {
-        let tx_count = verified_tx_count.clamp(1, crate::zk_fold_vm::MAX_ZK_VERIFIED_TX_COUNT);
-        let epoch_min_bits = min_zk_zero_bits.max(MIN_ZK_ZERO_BITS);
-        let required_bits =
-            epoch_min_bits.max(crate::zk_fold_vm::min_zk_zero_bits_for_tx_count(tx_count));
-        let worker = share_worker(&author, reward.as_ref());
-        let ctx = zk_fold_context_hash(epoch, epoch_seed, &worker, &state_root, tx_count, 0);
-        let mut zk_nonce = 0u64;
-        loop {
-            let proof_digest = execute_zk_fold_from_context(&ctx, zk_nonce);
-            if proof_digest.leading_zeros() >= required_bits {
-                let weight = canonical_zk_share_weight(&proof_digest, tx_count, epoch_min_bits);
-                if weight > 0 {
-                    let id = compute_share_id(epoch, &author, &parents, &proof_digest, 0);
-                    return Self {
-                        id,
-                        epoch,
-                        author,
-                        parents,
-                        work: WorkProof::RecursiveZkState {
-                            verified_tx_count: tx_count,
-                            zk_nonce,
-                            state_root,
-                            proof_digest,
-                        },
-                        verified_weight: weight,
-                        signal_bits: 0,
-                        reward,
-                        vrf_anchor: [0u8; 32],
-                        shard_id: 0,
-                    };
-                }
-            }
-            zk_nonce = zk_nonce.wrapping_add(1);
-        }
+        Self::new_zk_prover_share_with_difficulty_and_release_digest(
+            epoch,
+            epoch_seed,
+            author,
+            reward,
+            parents,
+            verified_tx_count,
+            state_root,
+            0,
+            None,
+            min_zk_zero_bits,
+        )
     }
 
     /// Mines a valid `RecursiveZkState` share paying `reward` (see [`ComputeShare::reward`]); the
@@ -867,9 +1302,12 @@ impl ComputeShare {
     }
 }
 
-/// Computes the canonical V3 share identifier (`XCR.SHAREDAG.ID.V3`) binding `vrf_anchor` (`C-02`)
-/// and `shard_id` in addition to epoch, author, parents, work digest, and signal bits.
-pub fn compute_share_id_v3(
+/// Computes the canonical V3 share identifier (`XCR.SHAREDAG.ID.V3`) binding `vrf_anchor` (`C-02`),
+/// `shard_id`, optional non-zero `extra_nonce` (`S2-2.3`), and optional `release_digest` (`S2-4.1`).
+///
+/// Bit-identical to [`compute_share_id_v3`] whenever `extra_nonce == 0 && release_digest.is_none()`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_share_id_v3_ext(
     epoch: EpochId,
     author: &Address,
     parents: &[Hash32],
@@ -877,12 +1315,15 @@ pub fn compute_share_id_v3(
     signal_bits: u32,
     vrf_anchor: &[u8; 32],
     shard_id: ShardId,
+    extra_nonce: u64,
+    release_digest: Option<&Hash32>,
 ) -> Hash32 {
     let dom = SHARE_ID_DOMAIN.as_bytes();
+    let part_count = 7u32 + u32::from(extra_nonce != 0) + u32::from(release_digest.is_some());
     let mut hasher = Sha256::new();
     hasher.update(&(dom.len() as u32).to_le_bytes());
     hasher.update(dom);
-    hasher.update(&7u32.to_le_bytes());
+    hasher.update(&part_count.to_le_bytes());
 
     hasher.update(&8u64.to_le_bytes());
     hasher.update(&epoch.0.to_le_bytes());
@@ -907,7 +1348,43 @@ pub fn compute_share_id_v3(
     hasher.update(&2u64.to_le_bytes());
     hasher.update(&shard_id.to_le_bytes());
 
+    if extra_nonce != 0 {
+        hasher.update(&9u64.to_le_bytes());
+        hasher.update(&[0x01]);
+        hasher.update(&extra_nonce.to_le_bytes());
+    }
+
+    if let Some(rd) = release_digest {
+        hasher.update(&33u64.to_le_bytes());
+        hasher.update(&[0x02]);
+        hasher.update(rd.as_bytes());
+    }
+
     Hash32(hasher.finalize())
+}
+
+/// Computes the canonical V3 share identifier (`XCR.SHAREDAG.ID.V3`) binding `vrf_anchor` (`C-02`)
+/// and `shard_id` in addition to epoch, author, parents, work digest, and signal bits.
+pub fn compute_share_id_v3(
+    epoch: EpochId,
+    author: &Address,
+    parents: &[Hash32],
+    work_digest: &Hash32,
+    signal_bits: u32,
+    vrf_anchor: &[u8; 32],
+    shard_id: ShardId,
+) -> Hash32 {
+    compute_share_id_v3_ext(
+        epoch,
+        author,
+        parents,
+        work_digest,
+        signal_bits,
+        vrf_anchor,
+        shard_id,
+        0,
+        None,
+    )
 }
 
 /// Computes the canonical V3 share identifier with default `vrf_anchor = [0u8; 32]` and

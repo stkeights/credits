@@ -480,8 +480,8 @@ pub(super) fn trailing_fee_ems(m: &mut Maker) -> WalRecord {
 
 pub(super) fn work_rate(m: &mut Maker) -> WalRecord {
     WalRecord::SetWorkRate {
-        work_per_credit_micros_ema: m.u64(),
-        last_verified_work: m.u64(),
+        work_per_credit_micros_ema: m.u128(),
+        last_verified_work: m.u128(),
         last_distributed_bits: m.u128(),
     }
 }
@@ -582,6 +582,7 @@ pub(super) fn archive_state_snapshot(m: &mut Maker) -> WalRecord {
     let n_retired = m.pick(0, 2, 16);
     let n_frozen = m.pick(0, 2, 16);
     let n_pending = m.pick(0, 2, 16);
+    let n_backup = m.pick(0, 2, 16);
     WalRecord::Archive(ArchiveRecord::StateSnapshot {
         root_only_min_post_archive_nonce: m.u64(),
         root_only_archive_epoch_waterline: EpochId(m.u64()),
@@ -594,11 +595,15 @@ pub(super) fn archive_state_snapshot(m: &mut Maker) -> WalRecord {
                 retired_at_epoch: m.u64(),
                 unspent_archive_root: m.hash(),
                 evicted_nullifier_count: m.u64(),
+                retired_backup_root_384: m.arr::<48>(),
             })
             .collect(),
         pq_pool_frozen_era_roots: m.hashes(n_frozen),
         pq_pool_era_retired_at: (0..n_pending)
             .map(|i| ((m.u64() as u32) ^ (i as u32), m.u64()))
+            .collect(),
+        retired_era_backup_roots_384: (0..n_backup)
+            .map(|i| ((m.u64() as u32) ^ (i as u32), m.arr::<48>()))
             .collect(),
     })
 }
@@ -804,5 +809,47 @@ pub(super) fn set_cross_shard_locked(m: &mut Maker) -> WalRecord {
         dest_shard: m.u64() as u32,
         asset_id: m.hash(),
         locked_bits: m.u128(),
+    }
+}
+
+pub(super) fn record_holder_signal(m: &mut Maker) -> WalRecord {
+    WalRecord::RecordHolderSignal {
+        version: m.u64() as u16,
+        choice_yes: m.flag(),
+        weight_bits: m.u128(),
+        nullifier: m.hash(),
+        snapshot_pool_bits: m.u128(),
+    }
+}
+
+pub(super) fn set_pq_pool_live_root(m: &mut Maker) -> WalRecord {
+    WalRecord::SetPqPoolLiveRoot { root: m.hash() }
+}
+
+pub(super) fn compact_settled_legacy(m: &mut Maker) -> WalRecord {
+    let n_owners = m.pick(0, 2, 16);
+    let n_escrows = m.pick(0, 2, 16);
+    WalRecord::CompactSettledLegacy {
+        owners: m.addrs(n_owners),
+        pruned_cascaded_escrows: m.addrs(n_escrows),
+    }
+}
+
+pub(super) fn prune_free_transfers_before_day(m: &mut Maker) -> WalRecord {
+    WalRecord::PruneFreeTransfersBeforeDay {
+        min_keep_day: m.u64(),
+    }
+}
+
+pub(super) fn compact_retired_era(m: &mut Maker) -> WalRecord {
+    WalRecord::CompactRetiredEra {
+        era: m.u64() as u32,
+    }
+}
+
+pub(super) fn set_pq_pool_clean_frontier(m: &mut Maker) -> WalRecord {
+    let len = m.pick(0, 64, crate::PQ_POOL_FRONTIER_ENCODED_LEN);
+    WalRecord::SetPqPoolCleanFrontier {
+        frontier: m.s.bytes(len),
     }
 }

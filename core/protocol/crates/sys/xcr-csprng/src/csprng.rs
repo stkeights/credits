@@ -135,7 +135,7 @@ where
 /// If the underlying OS call fails partway through a multi-chunk fill, `buf` is zeroized before
 /// returning `Err` so no partial/low-entropy key material remains in caller memory.
 ///
-/// On `wasm32`, non-empty calls return [`Err(CsprngError::UnsupportedTarget)`] without falling
+/// On `wasm32`, non-empty calls return `Err(CsprngError::UnsupportedTarget)` without falling
 /// back to weak entropy; WASM hosts must supply `crypto.getRandomValues` (or `wasi:random`).
 pub fn fill_bytes(buf: &mut [u8]) -> Result<(), CsprngError> {
     fill_bytes_with(buf, imp::fill)

@@ -32,14 +32,14 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! **Metered cheques** (`xcr_sdk::metered_checks` has the rules).
+//! **Metered cheques** (`xcr_contracts::metered_cheques` has the rules).
 //!
 //! A metered cheque lets its payee take money from the drawer's Account once, before the
 //! cheque expires, up to the latest running total the cheque's meter key signed and never
 //! above the cheque's ceiling. [`NodeRpcRequest::CashOrCancelMeteredCheck`] cashes one (the
 //! payee signs) or cancels one (the drawer signs).
 //!
-//! It is the plain cheque's operation (`crate::checks`) with one more condition, and it keeps the plain cheque's
+//! It is the plain cheque's operation (`crate::cheques`) with one more condition, and it keeps the plain cheque's
 //! bookkeeping: the drawer pays the amount and the network's fee on top, a cancel costs the
 //! drawer the network's minimum fee, and both are recorded with the same record (`WalRecord::SettleCheck`), which puts
 //! the cheque's id among the spent ids so that it is cashed or cancelled once.

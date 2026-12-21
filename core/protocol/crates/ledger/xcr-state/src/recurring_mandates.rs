@@ -140,9 +140,13 @@ impl LedgerState {
         };
         let id = mandate.mandate_id;
         let old = self.recurring_mandates.insert(id, mandate);
+        let new_stored = self.recurring_mandates.get(&id).cloned();
+        self.adjust_recurring_mandate_protection(old.as_ref(), new_stored.as_ref());
         let old_locked = old.as_ref().map_or(0, StoredRecurringMandate::locked_bits);
-        self.locked_contracts_total_bits =
-            self.locked_contracts_total_bits - old_locked + new_locked;
+        self.locked_contracts_total_bits = self
+            .locked_contracts_total_bits
+            .saturating_sub(old_locked)
+            .saturating_add(new_locked);
         if update_acc {
             let old_leaf = old.as_ref().and_then(StoredRecurringMandate::leaf_hash);
             self.state_tree.replace(old_leaf.as_ref(), new_leaf);
@@ -154,7 +158,7 @@ impl LedgerState {
     pub fn recurring_mandates_into_tree(&self, tree: &mut RadixMerkleSet) -> u128 {
         let mut locked = 0u128;
         for m in self.recurring_mandates.values() {
-            locked += m.locked_bits();
+            locked = locked.saturating_add(m.locked_bits());
             if let Some(h) = m.leaf_hash() {
                 tree.insert(h);
             }

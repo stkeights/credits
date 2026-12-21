@@ -657,43 +657,6 @@ impl<'a> StagedLedger<'a> {
     }
 }
 
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `credit_account_or_archived` (docs/NAMING_MIGRATION.md)"
-)]
-#[inline]
-pub(crate) fn credit_pocket_or_archived(
-    state: &LedgerState,
-    accounts: &mut BTreeMap<Address, Amount>,
-    archived_stubs: &mut BTreeMap<Address, ArchivedAccountStub>,
-    addr: &Address,
-    amt: Amount,
-) -> Result<(), &'static str> {
-    credit_account_or_archived(state, accounts, archived_stubs, addr, amt)
-}
-#[allow(dead_code, clippy::too_many_arguments)]
-impl<'a> StagedLedger<'a> {
-    #[deprecated(
-        since = "0.5.8",
-        note = "renamed to `account_exists` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub(crate) fn pocket_exists(&self, addr: &Address) -> bool {
-        Self::account_exists(self, addr)
-    }
-    #[deprecated(
-        since = "0.5.8",
-        note = "renamed to `account_bal` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub(crate) fn pocket_bal(&self, addr: &Address) -> Option<Amount> {
-        Self::account_bal(self, addr)
-    }
-}
-// xcr-rename: keep-end
-
 #[cfg(test)]
 mod tests {
     use super::*;

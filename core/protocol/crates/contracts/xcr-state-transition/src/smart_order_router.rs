@@ -89,25 +89,20 @@ fn eval_pool_leg(
     if dx == 0 || !pool.curve.is_valid() {
         return None;
     }
-    let invariant_ok = |new_rxcr: Amount, new_rast: u64| -> bool {
+    let invariant_ok = |new_rxcr: Amount, new_rast: u128| -> bool {
         match pool.curve {
             PoolCurve::ConstantProduct => {
-                let k_before =
-                    U256::mul_u128(pool.reserve_xcr.bits(), u128::from(pool.reserve_asset));
-                let k_after = U256::mul_u128(new_rxcr.bits(), u128::from(new_rast));
+                let k_before = U256::mul_u128(pool.reserve_xcr.bits(), pool.reserve_asset);
+                let k_after = U256::mul_u128(new_rxcr.bits(), new_rast);
                 wide_ge(k_after, k_before)
             }
             PoolCurve::StableSwap { amp } => {
-                let Some(d_before) = stableswap_invariant_d(
-                    pool.reserve_xcr.bits(),
-                    u128::from(pool.reserve_asset),
-                    amp,
-                ) else {
+                let Some(d_before) =
+                    stableswap_invariant_d(pool.reserve_xcr.bits(), pool.reserve_asset, amp)
+                else {
                     return false;
                 };
-                let Some(d_after) =
-                    stableswap_invariant_d(new_rxcr.bits(), u128::from(new_rast), amp)
-                else {
+                let Some(d_after) = stableswap_invariant_d(new_rxcr.bits(), new_rast, amp) else {
                     return false;
                 };
                 d_after >= d_before
@@ -115,15 +110,12 @@ fn eval_pool_leg(
         }
     };
     if is_buy_asset {
-        let dy = pool.curve.swap_out(
-            pool.reserve_xcr.bits(),
-            u128::from(pool.reserve_asset),
-            dx,
-            fee_bps,
-        )?;
+        let dy = pool
+            .curve
+            .swap_out(pool.reserve_xcr.bits(), pool.reserve_asset, dx, fee_bps)?;
         let dy_u64 = u64::try_from(dy).ok()?;
         let reserve_xcr = pool.reserve_xcr.checked_add(Amount::from_bits(dx))?;
-        let reserve_asset = pool.reserve_asset.checked_sub(dy_u64)?;
+        let reserve_asset = pool.reserve_asset.checked_sub(u128::from(dy_u64))?;
         if dy == 0 || reserve_asset == 0 || !invariant_ok(reserve_xcr, reserve_asset) {
             return None;
         }
@@ -131,6 +123,8 @@ fn eval_pool_leg(
             dy,
             StoredLiquidityPool {
                 asset_id: pool.asset_id,
+                base_asset_id: pool.base_asset_id,
+                fee_bps: pool.fee_bps,
                 reserve_xcr,
                 reserve_asset,
                 total_lp_shares: pool.total_lp_shares,
@@ -139,13 +133,10 @@ fn eval_pool_leg(
         ))
     } else {
         let dx_u64 = u64::try_from(dx).ok()?;
-        let dy = pool.curve.swap_out(
-            u128::from(pool.reserve_asset),
-            pool.reserve_xcr.bits(),
-            dx,
-            fee_bps,
-        )?;
-        let reserve_asset = pool.reserve_asset.checked_add(dx_u64)?;
+        let dy = pool
+            .curve
+            .swap_out(pool.reserve_asset, pool.reserve_xcr.bits(), dx, fee_bps)?;
+        let reserve_asset = pool.reserve_asset.checked_add(u128::from(dx_u64))?;
         let reserve_xcr = pool.reserve_xcr.checked_sub(Amount::from_bits(dy))?;
         if dy == 0 || reserve_xcr.is_zero() || !invariant_ok(reserve_xcr, reserve_asset) {
             return None;
@@ -154,6 +145,8 @@ fn eval_pool_leg(
             dy,
             StoredLiquidityPool {
                 asset_id: pool.asset_id,
+                base_asset_id: pool.base_asset_id,
+                fee_bps: pool.fee_bps,
                 reserve_xcr,
                 reserve_asset,
                 total_lp_shares: pool.total_lp_shares,
@@ -874,23 +867,19 @@ mod c19_wide_math_tests {
         assert!(!wide_ge(k_before, k_after));
 
         let rxcr_bits = (1u128 << 80) + 123_456_789;
-        let rast_units = (1u64 << 52) + 987_654; // product ~ 2^132 > 2^128
-        let pool = StoredLiquidityPool {
-            asset_id: Hash32([0x44; 32]),
-            reserve_xcr: Amount::from_bits(rxcr_bits),
-            reserve_asset: rast_units,
-            total_lp_shares: 1_000_000,
-            curve: PoolCurve::ConstantProduct,
-        };
+        let rast_units = (1u128 << 52) + 987_654; // product ~ 2^132 > 2^128
+        let pool = StoredLiquidityPool::constant_product(
+            Hash32([0x44; 32]),
+            Amount::from_bits(rxcr_bits),
+            rast_units,
+            1_000_000,
+        );
         let dx = 1u128 << 70;
         let (dy, updated) = eval_pool_leg(&pool, POOL_FEE_TIER_STANDARD_BPS, true, dx)
             .expect("valid deep constant-product swap must pass U256 invariant check");
         assert!(dy > 0);
-        let prod_before = U256::mul_u128(pool.reserve_xcr.bits(), u128::from(pool.reserve_asset));
-        let prod_after = U256::mul_u128(
-            updated.reserve_xcr.bits(),
-            u128::from(updated.reserve_asset),
-        );
+        let prod_before = U256::mul_u128(pool.reserve_xcr.bits(), pool.reserve_asset);
+        let prod_after = U256::mul_u128(updated.reserve_xcr.bits(), updated.reserve_asset);
         assert!(prod_before.hi > 0, "test must exercise > 2^128 product");
         assert!(prod_after >= prod_before);
     }

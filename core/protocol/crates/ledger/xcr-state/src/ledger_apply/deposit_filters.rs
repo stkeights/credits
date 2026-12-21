@@ -41,8 +41,11 @@ use crate::state_leaves::shield_leaf_hash;
 impl LedgerState {
     pub(super) fn apply_shield(&mut self, shield: Option<StoredDepositFilter>, update_acc: bool) {
         if let Some(sh) = shield {
+            let owner = sh.owner;
             let new_h = update_acc.then(|| shield_leaf_hash(&sh));
-            let old = self.deposit_filters.insert(sh.owner, sh);
+            let old = self.deposit_filters.insert(owner, sh);
+            let new_stored = self.deposit_filters.get(&owner).cloned();
+            self.adjust_deposit_filter_protection(owner, old.as_ref(), new_stored.as_ref());
             if update_acc {
                 let old_h = old.as_ref().map(shield_leaf_hash);
                 self.state_tree.replace(old_h.as_ref(), new_h);

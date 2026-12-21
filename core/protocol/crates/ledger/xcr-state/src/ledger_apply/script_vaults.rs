@@ -54,6 +54,8 @@ impl LedgerState {
         let new_locked = if now_unspent { vault.amount.bits() } else { 0 };
         let new_h = (update_acc && now_unspent).then(|| script_vault_leaf_hash(&vault));
         let old = self.script_vaults.insert(vid, vault);
+        let new_stored = self.script_vaults.get(&vid).cloned();
+        self.adjust_script_vault_protection(old.as_ref(), new_stored.as_ref());
         let was_unspent = old.as_ref().is_some_and(|o| !o.spent);
         let old_locked = old
             .as_ref()

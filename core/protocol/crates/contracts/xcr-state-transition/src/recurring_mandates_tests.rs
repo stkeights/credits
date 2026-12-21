@@ -462,3 +462,200 @@ fn zero_undo_window_mandate_lets_zero_balance_payee_pull_immediately() {
         xcr(5).checked_sub(fee).unwrap()
     );
 }
+
+#[test]
+fn w1e_md09_recurring_mandates_enforce_daily_limit_on_net_fee_debits() {
+    let chain = NetworkProfile::LocalDevnet.chain_domain();
+    let c0 = ctx_at(START_UNIX, 0);
+    let fee = crate::test_fee(&c0);
+    let tiny_limit = Amount::from_bits(fee.bits() / 2);
+    let period_secs = 30 * 86_400;
+    let undo_secs = 86_400;
+
+    let payer_kp = account_keypair(&PAYER_SEED);
+    let payee_kp = account_keypair(&PAYEE_SEED);
+    let payer_addr = payer_kp.address();
+    let payee_addr = payee_kp.address();
+
+    let mut state = LedgerState::new();
+    let bal = xcr(50);
+    state.circulating_supply = bal.checked_add(bal).unwrap();
+    // Payer starts with generous daily_limit to create mandate, payee has `tiny_limit < fee`.
+    state.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: payer_addr,
+            public_key: payer_kp.public_key(),
+            state: AccountState::new(bal, xcr(100)),
+        },
+        true,
+    );
+    state.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: payee_addr,
+            public_key: payee_kp.public_key(),
+            state: AccountState::new(bal, tiny_limit),
+        },
+        true,
+    );
+
+    let (terms, mandate_id, create_sig) = sign_create_mandate(
+        &chain,
+        &PAYER_SEED,
+        &payee_addr,
+        xcr(10),
+        period_secs,
+        START_UNIX + 365 * 86_400,
+        undo_secs,
+        fee,
+        [0x51; 16],
+    )
+    .unwrap();
+    let create_req = NodeRpcRequest::CreateRecurringMandate {
+        mandate_id,
+        payer: terms.payer,
+        payer_pubkey: terms.payer_pubkey,
+        payee: terms.payee,
+        max_amount_per_period: terms.max_amount_per_period,
+        period_secs: terms.period_secs,
+        expires_unix: terms.expires_unix,
+        undo_window_secs: terms.undo_window_secs,
+        fee: terms.fee,
+        salt: terms.salt,
+        signature_bytes: create_sig,
+    };
+    assert!(accepted(&apply_and_verify_conservation(
+        &chain,
+        &create_req,
+        &mut state,
+        &c0
+    )));
+
+    // 1. `pull` with `undo_window_secs > 0`: `immediate_credit == 0`, so net fee debit is `fee > tiny_limit` -> REJECTED!
+    let tiny_pull = Amount::from_bits(1);
+    let (_, payee_pk, pull_id, pull_sig) =
+        sign_pull_mandate(&chain, &PAYEE_SEED, &mandate_id, tiny_pull, fee, [0x52; 16]);
+    let pull_req = NodeRpcRequest::PullRecurringMandate {
+        pull_id,
+        mandate_id,
+        payee: payee_addr,
+        payee_pubkey: payee_pk,
+        amount: tiny_pull,
+        fee,
+        salt: [0x52; 16],
+        signature_bytes: pull_sig,
+    };
+    assert!(matches!(
+        crate::execute(&chain, &pull_req, &state, &c0).unwrap(),
+        Outcome::Answer(NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            ref message,
+            ..
+        }) if message.contains("daily limit")
+    ));
+
+    // Raise payee daily_limit temporarily so the 1-bit escrowed pull succeeds.
+    state
+        .accounts
+        .get_mut(&payee_addr)
+        .unwrap()
+        .state
+        .daily_limit = xcr(10);
+    state.recompute_state_tree();
+    assert!(accepted(&apply_and_verify_conservation(
+        &chain, &pull_req, &mut state, &c0
+    )));
+
+    // 2. `pull` with `amount == 0` releasing matured 1-bit `prev`: `fee - 1 > tiny_limit` -> REJECTED!
+    state
+        .accounts
+        .get_mut(&payee_addr)
+        .unwrap()
+        .state
+        .daily_limit = tiny_limit;
+    let c_matured = ctx_at(START_UNIX + undo_secs, 0);
+    let (_, _, rel_id, rel_sig) = sign_pull_mandate(
+        &chain,
+        &PAYEE_SEED,
+        &mandate_id,
+        Amount::ZERO,
+        fee,
+        [0x53; 16],
+    );
+    let rel_req = NodeRpcRequest::PullRecurringMandate {
+        pull_id: rel_id,
+        mandate_id,
+        payee: payee_addr,
+        payee_pubkey: payee_pk,
+        amount: Amount::ZERO,
+        fee,
+        salt: [0x53; 16],
+        signature_bytes: rel_sig,
+    };
+    assert!(matches!(
+        crate::execute(&chain, &rel_req, &state, &c_matured).unwrap(),
+        Outcome::Answer(NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            ref message,
+            ..
+        }) if message.contains("daily limit")
+    ));
+
+    // 3. `undo_or_cancel` (`is_cancel = false`) undoing 1-bit pull: `fee - 1 > payer.daily_limit` -> REJECTED!
+    state
+        .accounts
+        .get_mut(&payer_addr)
+        .unwrap()
+        .state
+        .daily_limit = tiny_limit;
+    let c_in_undo = ctx_at(START_UNIX + 60, 0);
+    let (_, payer_pk, undo_id, undo_sig) =
+        sign_undo_or_cancel_mandate(&chain, &PAYER_SEED, &mandate_id, false, fee, [0x54; 16]);
+    let undo_req = NodeRpcRequest::UndoOrCancelRecurringMandate {
+        tx_id: undo_id,
+        mandate_id,
+        is_cancel: false,
+        payer: payer_addr,
+        payer_pubkey: payer_pk,
+        fee,
+        salt: [0x54; 16],
+        signature_bytes: undo_sig,
+    };
+    assert!(matches!(
+        crate::execute(&chain, &undo_req, &state, &c_in_undo).unwrap(),
+        Outcome::Answer(NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            ref message,
+            ..
+        }) if message.contains("daily limit")
+    ));
+
+    // 4. `undo_or_cancel` (`is_cancel = true`) where `cancel_fee > payer_refund` (bond) and
+    //    `cancel_fee - payer_refund > payer.daily_limit` -> REJECTED!
+    let huge_cancel_fee = Amount::from_bits(MANDATE_DEPOSIT_BOND_BITS + fee.bits());
+    let (_, _, cancel_id, cancel_sig) = sign_undo_or_cancel_mandate(
+        &chain,
+        &PAYER_SEED,
+        &mandate_id,
+        true,
+        huge_cancel_fee,
+        [0x55; 16],
+    );
+    let cancel_req = NodeRpcRequest::UndoOrCancelRecurringMandate {
+        tx_id: cancel_id,
+        mandate_id,
+        is_cancel: true,
+        payer: payer_addr,
+        payer_pubkey: payer_pk,
+        fee: huge_cancel_fee,
+        salt: [0x55; 16],
+        signature_bytes: cancel_sig,
+    };
+    assert!(matches!(
+        crate::execute(&chain, &cancel_req, &state, &c_matured).unwrap(),
+        Outcome::Answer(NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            ref message,
+            ..
+        }) if message.contains("daily limit")
+    ));
+}

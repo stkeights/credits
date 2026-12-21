@@ -35,7 +35,8 @@
 //! Partition heal for an offline allowance (`docs/LONG_TERM_SUSTAINABILITY.md` #26).
 //!
 //! After a long split, each side may have recorded offline spends the other has not seen.
-//! [`apply_partition_heal`] asks [`merge_offline_allowances`] whether those spends fit in the
+//! [`apply_partition_heal`] asks [`xcr_state::offline_allowances::merge_offline_allowances`]
+//! whether those spends fit in the
 //! one allowance. It returns the allowance record both sides can keep. It does not credit an
 //! account, burn a fee, or write the ledger. Short partitions are not handled here.
 

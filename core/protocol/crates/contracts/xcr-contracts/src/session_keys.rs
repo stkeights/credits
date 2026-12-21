@@ -305,10 +305,14 @@ impl LimitedKeyGrant {
         )
     }
 
-    /// Mints and owner-signs a fresh `LimitedKeyGrant` bounded by `max_spend` and `expiry_unix`.
-    pub fn issue(
+    /// Mints and owner-signs a fresh `LimitedKeyGrant` bounded by `max_spend` and `expiry_unix`
+    /// using an explicit `(owner, owner_kp)` pair so rotated accounts sign device-pairing grants
+    /// with their active post-rotation keypair instead of the revoked genesis seed (`S1-09`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_for_account(
         chain: &ChainDomain,
-        owner_master_seed: &[u8; 32],
+        owner: Address,
+        owner_kp: &mut Keypair,
         max_spend: Amount,
         allowed_recipient: Option<Address>,
         expiry_unix: u64,
@@ -317,8 +321,6 @@ impl LimitedKeyGrant {
         if max_spend.is_zero() {
             return Err("limited key max_spend must be > 0");
         }
-        let mut owner_kp = crate::keys::account_keypair(owner_master_seed);
-        let owner = owner_kp.address();
         let owner_pubkey = owner_kp.public_key();
 
         let session_secret =
@@ -341,8 +343,8 @@ impl LimitedKeyGrant {
             expiry_unix,
             &salt,
         );
-        let sig_vec = crate::keys::sign_self_contained(&mut owner_kp, session_id.as_bytes());
-        let owner_signature_bytes = sig_vec;
+        let owner_signature_bytes =
+            crate::keys::sign_self_contained(owner_kp, session_id.as_bytes());
         Ok(Self {
             session_id,
             owner,
@@ -361,12 +363,36 @@ impl LimitedKeyGrant {
         })
     }
 
-    /// Mints and owner-signs a V3 `LimitedKeyGrant` committing cryptographically to extended
-    /// `allowed_opcodes`, `per_asset_caps`, `allowed_recipients`, and optional `p256_webauthn_pk`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn issue_with_policy(
+    /// Mints and owner-signs a fresh `LimitedKeyGrant` bounded by `max_spend` and `expiry_unix`.
+    pub fn issue(
         chain: &ChainDomain,
         owner_master_seed: &[u8; 32],
+        max_spend: Amount,
+        allowed_recipient: Option<Address>,
+        expiry_unix: u64,
+        entropy: [u8; 32],
+    ) -> Result<Self, &'static str> {
+        let mut owner_kp = crate::keys::account_keypair(owner_master_seed);
+        let owner = owner_kp.address();
+        Self::issue_for_account(
+            chain,
+            owner,
+            &mut owner_kp,
+            max_spend,
+            allowed_recipient,
+            expiry_unix,
+            entropy,
+        )
+    }
+
+    /// Mints and owner-signs a V3 `LimitedKeyGrant` committing cryptographically to extended
+    /// `allowed_opcodes`, `per_asset_caps`, `allowed_recipients`, and optional `p256_webauthn_pk`
+    /// using an explicit `(owner, owner_kp)` pair for rotated accounts (`S1-09`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_with_policy_for_account(
+        chain: &ChainDomain,
+        owner: Address,
+        owner_kp: &mut Keypair,
         max_spend: Amount,
         allowed_recipient: Option<Address>,
         expiry_unix: u64,
@@ -400,8 +426,6 @@ impl LimitedKeyGrant {
         {
             return Err("invalid P-256 WebAuthn session public key");
         }
-        let mut owner_kp = crate::keys::account_keypair(owner_master_seed);
-        let owner = owner_kp.address();
         let owner_pubkey = owner_kp.public_key();
 
         let session_secret =
@@ -444,7 +468,7 @@ impl LimitedKeyGrant {
             )
         };
         let owner_signature_bytes =
-            crate::keys::sign_self_contained(&mut owner_kp, session_id.as_bytes());
+            crate::keys::sign_self_contained(owner_kp, session_id.as_bytes());
         Ok(Self {
             session_id,
             owner,
@@ -461,6 +485,38 @@ impl LimitedKeyGrant {
             allowed_recipients,
             p256_webauthn_pk,
         })
+    }
+
+    /// Mints and owner-signs a V3 `LimitedKeyGrant` committing cryptographically to extended
+    /// `allowed_opcodes`, `per_asset_caps`, `allowed_recipients`, and optional `p256_webauthn_pk`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_with_policy(
+        chain: &ChainDomain,
+        owner_master_seed: &[u8; 32],
+        max_spend: Amount,
+        allowed_recipient: Option<Address>,
+        expiry_unix: u64,
+        entropy: [u8; 32],
+        allowed_opcodes: Vec<u16>,
+        per_asset_caps: Vec<(Hash32, Amount)>,
+        allowed_recipients: Option<Vec<Address>>,
+        p256_webauthn_pk: Option<Vec<u8>>,
+    ) -> Result<Self, &'static str> {
+        let mut owner_kp = crate::keys::account_keypair(owner_master_seed);
+        let owner = owner_kp.address();
+        Self::issue_with_policy_for_account(
+            chain,
+            owner,
+            &mut owner_kp,
+            max_spend,
+            allowed_recipient,
+            expiry_unix,
+            entropy,
+            allowed_opcodes,
+            per_asset_caps,
+            allowed_recipients,
+            p256_webauthn_pk,
+        )
     }
 
     /// Returns `true` when `p256_webauthn_pk`, if present, is a valid SEC1 P-256 public key.
@@ -1380,5 +1436,77 @@ mod tests {
             ),
             Err(LimitedKeyPolicyError::BadSessionSignature)
         );
+    }
+
+    #[test]
+    fn s1_09_rotated_account_issues_grant_passing_onchain_verification() {
+        struct RotatedKeyView {
+            account: Address,
+            record: crate::key_rotation::KeyRecord,
+        }
+        impl crate::key_rotation::AccountKeys for RotatedKeyView {
+            fn key_record(&self, account: &Address) -> Option<crate::key_rotation::KeyRecord> {
+                (*account == self.account).then_some(self.record)
+            }
+        }
+
+        let genesis_seed = [0x61; 32];
+        let owner_addr = crate::keys::account_keypair(&genesis_seed).address();
+        let mut rotated_kp = Keypair::from_seed(SignatureScheme::HybridMlDsa87, [0x62; 32]);
+        let view = RotatedKeyView {
+            account: owner_addr,
+            record: crate::key_rotation::KeyRecord {
+                generation: 1,
+                active_pubkey: rotated_kp.public_key(),
+                escape_root: None,
+                escape_signed_only: false,
+            },
+        };
+
+        // Grant issued by the rotated account's active keypair passes on-chain `verify_grant_in`.
+        let grant = LimitedKeyGrant::issue_for_account(
+            &crate::TEST_CHAIN,
+            owner_addr,
+            &mut rotated_kp,
+            Amount::from_credits(10).unwrap(),
+            None,
+            2_000_000_000,
+            [0x77; 32],
+        )
+        .unwrap();
+        assert_eq!(grant.owner, owner_addr);
+        assert_eq!(grant.owner_pubkey, rotated_kp.public_key());
+        assert!(grant.verify_grant_in(&view, &crate::TEST_CHAIN));
+        // Stateless pre-rotation check rejects because owner_pubkey != genesis key.
+        assert!(!grant.verify_grant(&crate::TEST_CHAIN));
+
+        // Grant signed with the revoked genesis seed MUST fail against the rotated key record.
+        let revoked_grant = LimitedKeyGrant::issue(
+            &crate::TEST_CHAIN,
+            &genesis_seed,
+            Amount::from_credits(10).unwrap(),
+            None,
+            2_000_000_000,
+            [0x78; 32],
+        )
+        .unwrap();
+        assert!(!revoked_grant.verify_grant_in(&view, &crate::TEST_CHAIN));
+
+        // V3 policy grant issued via `issue_with_policy_for_account` also passes after rotation.
+        let v3_grant = LimitedKeyGrant::issue_with_policy_for_account(
+            &crate::TEST_CHAIN,
+            owner_addr,
+            &mut rotated_kp,
+            Amount::from_credits(5).unwrap(),
+            None,
+            2_000_000_000,
+            [0x79; 32],
+            alloc::vec![crate::consensus_tx::opcodes::OP_SESSION_KEYS],
+            alloc::vec![],
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(v3_grant.verify_grant_in(&view, &crate::TEST_CHAIN));
     }
 }

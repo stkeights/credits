@@ -66,7 +66,9 @@ use xcr_state::{ArchivedAccountStub, LedgerState, WalRecord};
 use xcr_wire_protocol::shred::{Da2DCellSample, MAX_DA_2D_K};
 
 use crate::staged_ledger::{archive_stub_record, credit_account_or_archived};
-use crate::{Change, Ctx, Outcome, charge_split, debit_balance_checked, reject};
+use crate::{
+    Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, weight_min_fee_for_bytes,
+};
 
 /// Maximum number of withdrawals allowed in a single extension batch (aligned with
 /// [`MAX_WITHDRAWALS`]).
@@ -309,7 +311,8 @@ fn verify_extension_stark_proof_digests(
             if proof.len() < 4 {
                 return false;
             }
-            let Ok(steps) = u16::try_from(u32::from_le_bytes(proof[0..4].try_into().unwrap()))
+            let Ok(steps) =
+                u16::try_from(u32::from_le_bytes([proof[0], proof[1], proof[2], proof[3]]))
             else {
                 return false;
             };
@@ -384,6 +387,11 @@ pub fn register_extension_digest(
     )
 }
 
+/// Fixed wire overhead of [`register_extension`] excluding `signature_bytes` (`tag(1) +
+/// extension_id(32) + verifier_suite_id(1) + state_root(32) + batch_nonce(8) + owner(32) +
+/// bond(16) + paused(1) + owner_pubkey(33) + fee(16) + sig_len(4) = 176`).
+const REGISTER_EXTENSION_FIXED_WIRE_BYTES: usize = 176;
+
 /// Registers a new extension rollup (`S-05`), rejecting unknown proof suites.
 pub fn register_extension(
     chain: &ChainDomain,
@@ -404,8 +412,12 @@ pub fn register_extension(
             "initial extension batch_nonce must be 0",
         );
     }
-    if fee < ctx.min_fee {
-        return reject(state, entry.extension_id, "fee below minimum");
+    let required_fee = weight_min_fee_for_bytes(
+        REGISTER_EXTENSION_FIXED_WIRE_BYTES.saturating_add(signature_bytes.len()),
+        ctx,
+    );
+    if fee < required_fee {
+        return reject(state, entry.extension_id, "fee below weight-scaled minimum");
     }
     if !is_supported_proof_suite(entry.verifier_suite_id) {
         return reject(
@@ -431,10 +443,13 @@ pub fn register_extension(
         );
     }
     let digest = register_extension_digest(chain, &entry, fee);
-    if !may_act(state, &entry.owner, owner_pubkey)
-        || Signature::from_bytes(signature_bytes)
-            .is_none_or(|sig| !owner_pubkey.verify(digest.as_bytes(), &sig))
-    {
+    if !verify_extension_operator_sig(
+        state,
+        &entry.owner,
+        owner_pubkey,
+        digest.as_bytes(),
+        signature_bytes,
+    ) {
         return reject(
             state,
             entry.extension_id,
@@ -510,13 +525,18 @@ pub fn deposit_to_extension(
     if amount.is_zero() {
         return reject(state, digest, "extension deposit amount must be positive");
     }
-    if fee < ctx.min_fee {
-        return reject(state, digest, "fee below minimum");
+    let required_fee =
+        weight_min_fee_for_bytes(173usize.saturating_add(signature_bytes.len()), ctx);
+    if fee < required_fee {
+        return reject(state, digest, "fee below weight-scaled minimum");
     }
-    if !may_act(state, &depositor, depositor_pubkey)
-        || Signature::from_bytes(signature_bytes)
-            .is_none_or(|sig| !depositor_pubkey.verify(digest.as_bytes(), &sig))
-    {
+    if !verify_extension_operator_sig(
+        state,
+        &depositor,
+        depositor_pubkey,
+        digest.as_bytes(),
+        signature_bytes,
+    ) {
         return reject(state, digest, "invalid extension depositor signature");
     }
     let cur_locked = state
@@ -696,15 +716,22 @@ pub fn slash_extension_bond(
             "extension bond slash already recorded for nonce",
         );
     }
-    if slash_amount.is_zero() || slash_amount > entry.bond {
-        return reject(state, tx_id, "invalid extension bond slash amount");
+    if entry.bond.is_zero() {
+        return reject(state, tx_id, "extension has no bond to slash");
     }
-    let remaining_bond = entry
-        .bond
-        .checked_sub(slash_amount)
-        .expect("checked slash_amount <= entry.bond");
+    // `S1-17`: Protocol-fixed deterministic 100% bond slash on verified operator equivocation.
+    // Unconditionally refuses caller-chosen partial (e.g. 1-bit) self-slash griefing so an
+    // equivocating operator can never burn 1 bit, mark `tx_id` spent, and withdraw the rest!
+    if slash_amount != entry.bond {
+        return reject(
+            state,
+            tx_id,
+            "extension equivocation slash must burn 100% of entry.bond",
+        );
+    }
+    let burned_bond = entry.bond;
     let updated = ExtensionRegistryEntry {
-        bond: remaining_bond,
+        bond: Amount::ZERO,
         paused: true,
         ..entry
     };
@@ -717,13 +744,13 @@ pub fn slash_extension_bond(
                 order_updates: Vec::new(),
                 asset_updates: Vec::new(),
                 account_updates: Vec::new(),
-                fee_burned: slash_amount,
+                fee_burned: burned_bond,
             },
         ],
         None,
         tx_id,
-        slash_amount,
-        "extension rollup bond slashed and burned on verified operator equivocation",
+        burned_bond,
+        "extension rollup bond slashed (100%) and burned on verified operator equivocation",
     )
 }
 
@@ -773,13 +800,17 @@ pub fn withdraw_extension_bond(
             "cannot withdraw extension bond while turnstile assets remain locked",
         );
     }
-    if fee < ctx.min_fee {
-        return reject(state, digest, "fee below minimum");
+    let required_fee = weight_min_fee_for_bytes(85usize.saturating_add(signature_bytes.len()), ctx);
+    if fee < required_fee {
+        return reject(state, digest, "fee below weight-scaled minimum");
     }
-    if !may_act(state, &entry.owner, owner_pubkey)
-        || Signature::from_bytes(signature_bytes)
-            .is_none_or(|sig| !owner_pubkey.verify(digest.as_bytes(), &sig))
-    {
+    if !verify_extension_operator_sig(
+        state,
+        &entry.owner,
+        owner_pubkey,
+        digest.as_bytes(),
+        signature_bytes,
+    ) {
         return reject(state, digest, "invalid extension owner signature");
     }
     let Some(owner_acc) = state.accounts.get(&entry.owner) else {
@@ -1347,14 +1378,15 @@ mod tests {
             owner,
             bond,
         );
-        let reg_digest = register_extension_digest(&chain, &entry, ctx.min_fee);
+        let reg_fee = crate::test_fee(&ctx);
+        let reg_digest = register_extension_digest(&chain, &entry, reg_fee);
         let reg_sig = sign_self_contained(&mut owner_kp, reg_digest.as_bytes());
         let Outcome::Write(reg_ch) = register_extension(
             &chain,
             entry,
             &owner_kp.public_key(),
             &reg_sig,
-            ctx.min_fee,
+            reg_fee,
             &state,
             &ctx,
         ) else {
@@ -1628,14 +1660,15 @@ mod tests {
             owner,
             bond,
         );
-        let reg_digest = register_extension_digest(&chain, &entry, ctx.min_fee);
+        let reg_fee = crate::test_fee(&ctx);
+        let reg_digest = register_extension_digest(&chain, &entry, reg_fee);
         let reg_sig = sign_self_contained(&mut owner_kp, reg_digest.as_bytes());
         let Outcome::Write(reg_ch) = register_extension(
             &chain,
             entry,
             &owner_kp.public_key(),
             &reg_sig,
-            ctx.min_fee,
+            reg_fee,
             &state,
             &ctx,
         ) else {
@@ -1654,6 +1687,7 @@ mod tests {
 
         // Lock 6 XCR into the turnstile via `deposit_to_extension`.
         let deposit_amt = Amount::from_credits(6).unwrap();
+        let dep_fee = crate::test_fee(&ctx);
         let dep_digest = chain_domain_hash(
             "XCR.EXTENSION.REGISTER.V1",
             &chain,
@@ -1663,7 +1697,7 @@ mod tests {
                 owner.as_bytes(),
                 Hash32::ZERO.as_bytes(),
                 &deposit_amt.bits().to_le_bytes(),
-                &ctx.min_fee.bits().to_le_bytes(),
+                &dep_fee.bits().to_le_bytes(),
                 &1u64.to_le_bytes(),
             ],
         );
@@ -1675,7 +1709,7 @@ mod tests {
             &owner_kp.public_key(),
             Hash32::ZERO,
             deposit_amt,
-            ctx.min_fee,
+            dep_fee,
             1,
             &dep_sig,
             &state,
@@ -1837,8 +1871,8 @@ mod tests {
         assert_eq!(state.locked_contracts_total_bits, bond.bits());
         assert_conserved(&state, unsettled_worker_fees_bits);
 
-        // Bond lifecycle (`RA3-HIGH-03`): unauthenticated / bogus fraud proofs MUST BE REJECTED!
-        let slash_amt = Amount::from_credits(3).unwrap();
+        // Bond lifecycle (`RA3-HIGH-03`, `S1-17`): unauthenticated / bogus fraud proofs AND
+        // partial/1-bit self-slash attempts MUST BE REJECTED!
         let conflicting_b = ExtensionBatchSubmission {
             new_state_root: Hash32([0x29; 32]),
             proof: Vec::new(),
@@ -1857,7 +1891,7 @@ mod tests {
             sig_b: outsider_sig_b,
         };
         assert!(matches!(
-            slash_extension_bond(&chain, ext_id, slash_amt, &fake_fraud, &state),
+            slash_extension_bond(&chain, ext_id, bond, &fake_fraud, &state),
             Outcome::Answer(NodeRpcResponse::ContractReceipt {
                 accepted: false,
                 ..
@@ -1874,14 +1908,14 @@ mod tests {
             sig_b: owner_batch_sig.clone(),
         };
         assert!(matches!(
-            slash_extension_bond(&chain, ext_id, slash_amt, &non_equiv, &state),
+            slash_extension_bond(&chain, ext_id, bond, &non_equiv, &state),
             Outcome::Answer(NodeRpcResponse::ContractReceipt {
                 accepted: false,
                 ..
             })
         ));
 
-        // Real operator-signed equivocation on batch_nonce 1 -> burn 3 XCR & pause!
+        // Real operator-signed equivocation on batch_nonce 1:
         let owner_sig_b = sign_self_contained(&mut owner_kp, dig_b.as_bytes());
         let real_fraud = ExtensionFraudProof::Equivocation {
             operator_pubkey: owner_kp.public_key(),
@@ -1892,10 +1926,23 @@ mod tests {
             da_b: None,
             sig_b: owner_sig_b,
         };
+
+        // `S1-17`: 1-bit self-slash griefing attempt MUST be refused without consuming `tx_id`!
+        assert!(matches!(
+            slash_extension_bond(&chain, ext_id, Amount::from_bits(1), &real_fraud, &state),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ref message,
+                ..
+            }) if message.contains("100%")
+        ));
+        assert_eq!(state.extensions[&ext_id].bond, bond);
+
+        // Full 100% slash burns entire bond & pauses extension cleanly!
         let Outcome::Write(slash_ch) =
-            slash_extension_bond(&chain, ext_id, slash_amt, &real_fraud, &state)
+            slash_extension_bond(&chain, ext_id, bond, &real_fraud, &state)
         else {
-            panic!("verified equivocation slash_extension_bond must succeed");
+            panic!("verified equivocation 100% slash_extension_bond must succeed");
         };
         unsettled_worker_fees_bits += slash_ch
             .fees
@@ -1905,14 +1952,14 @@ mod tests {
         for r in slash_ch.records {
             state.apply_in_memory(r, true);
         }
-        let rem_bond = Amount::from_credits(7).unwrap();
-        assert_eq!(state.extensions[&ext_id].bond, rem_bond);
-        assert_eq!(state.locked_contracts_total_bits, rem_bond.bits());
+        assert_eq!(state.extensions[&ext_id].bond, Amount::ZERO);
+        assert!(state.extensions[&ext_id].paused);
+        assert_eq!(state.locked_contracts_total_bits, 0);
         assert_conserved(&state, unsettled_worker_fees_bits);
 
-        // Replaying the same equivocation (even swapped!) MUST be rejected!
+        // Replaying the same equivocation MUST be rejected!
         assert!(matches!(
-            slash_extension_bond(&chain, ext_id, slash_amt, &real_fraud, &state),
+            slash_extension_bond(&chain, ext_id, bond, &real_fraud, &state),
             Outcome::Answer(NodeRpcResponse::ContractReceipt {
                 accepted: false,
                 ..
@@ -1930,7 +1977,7 @@ mod tests {
             owner,
             Amount::from_credits(1).unwrap(),
         );
-        let hijack_dig = register_extension_digest(&chain, &hijack_entry, ctx.min_fee);
+        let hijack_dig = register_extension_digest(&chain, &hijack_entry, reg_fee);
         let hijack_sig = sign_self_contained(&mut owner_kp, hijack_dig.as_bytes());
         assert!(matches!(
             register_extension(
@@ -1938,7 +1985,7 @@ mod tests {
                 hijack_entry,
                 &owner_kp.public_key(),
                 &hijack_sig,
-                ctx.min_fee,
+                reg_fee,
                 &state,
                 &ctx,
             ),
@@ -1950,23 +1997,60 @@ mod tests {
         ));
         state.set_extension_locked_mem(prelocked_id, Hash32::ZERO, Amount::ZERO, true);
 
+        // Clean voluntary pause + full `withdraw_extension_bond` on a second extension:
+        let ext_id_2 = Hash32([0xEA; 32]);
+        let bond2 = Amount::from_credits(7).unwrap();
+        let entry2 = ExtensionRegistryEntry {
+            paused: true,
+            ..ExtensionRegistryEntry::new(
+                ext_id_2,
+                PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+                root0,
+                owner,
+                bond2,
+            )
+        };
+        let reg2_dig = register_extension_digest(&chain, &entry2, reg_fee);
+        let reg2_sig = sign_self_contained(&mut owner_kp, reg2_dig.as_bytes());
+        let Outcome::Write(reg2_ch) = register_extension(
+            &chain,
+            entry2,
+            &owner_kp.public_key(),
+            &reg2_sig,
+            reg_fee,
+            &state,
+            &ctx,
+        ) else {
+            panic!("paused extension registration must succeed");
+        };
+        unsettled_worker_fees_bits += reg2_ch
+            .fees
+            .iter()
+            .map(|f| f.worker_reward.bits() + f.endurance_deposit.bits())
+            .sum::<u128>();
+        for r in reg2_ch.records {
+            state.apply_in_memory(r, true);
+        }
+        assert_conserved(&state, unsettled_worker_fees_bits);
+
+        let wd_fee = crate::test_fee(&ctx);
         let wd_digest = chain_domain_hash(
             "XCR.EXTENSION.REGISTER.V1",
             &chain,
             &[
                 b"WITHDRAW_BOND",
-                ext_id.as_bytes(),
+                ext_id_2.as_bytes(),
                 owner.as_bytes(),
-                &rem_bond.bits().to_le_bytes(),
-                &ctx.min_fee.bits().to_le_bytes(),
+                &bond2.bits().to_le_bytes(),
+                &wd_fee.bits().to_le_bytes(),
             ],
         );
         let wd_sig = sign_self_contained(&mut owner_kp, wd_digest.as_bytes());
         let Outcome::Write(wd_ch) = withdraw_extension_bond(
             &chain,
-            ext_id,
+            ext_id_2,
             &owner_kp.public_key(),
-            ctx.min_fee,
+            wd_fee,
             &wd_sig,
             &state,
             &ctx,
@@ -1981,8 +2065,335 @@ mod tests {
         for r in wd_ch.records {
             state.apply_in_memory(r, true);
         }
-        assert_eq!(state.extensions[&ext_id].bond, Amount::ZERO);
+        assert_eq!(state.extensions[&ext_id_2].bond, Amount::ZERO);
         assert_eq!(state.locked_contracts_total_bits, 0);
         assert_conserved(&state, unsettled_worker_fees_bits);
+    }
+
+    #[test]
+    fn s1_10_hybrid_multisig_owner_can_register_deposit_and_withdraw_extension_bond() {
+        use xcr_crypto::{Keypair, MultisigPolicy};
+
+        let (chain, ctx, mut state, _, _, _) = test_env();
+        let mut m0 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xA1; 32]);
+        let mut m1 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xA2; 32]);
+        let policy = MultisigPolicy::new(2, vec![m0.public_key(), m1.public_key()]).unwrap();
+        let msig_pk = policy.account_public_key();
+        let msig_addr = msig_pk.to_address();
+        let bal = Amount::from_credits(100).unwrap();
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: msig_addr,
+                public_key: msig_pk,
+                state: AccountState::new(bal, bal),
+            },
+            true,
+        );
+
+        let sign_msig = |m0: &mut Keypair, m1: &mut Keypair, digest: &Hash32| -> Vec<u8> {
+            let s0 = policy.sign_share(m0, digest.as_bytes()).unwrap();
+            let s1 = policy.sign_share(m1, digest.as_bytes()).unwrap();
+            policy
+                .combine(&[s0, s1], digest.as_bytes())
+                .unwrap()
+                .to_bytes()
+        };
+
+        // 1. HybridMultisig owner registers an extension rollup (initially active).
+        let ext_id = Hash32([0xD1; 32]);
+        let bond = Amount::from_credits(15).unwrap();
+        let entry = ExtensionRegistryEntry::new(
+            ext_id,
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            Hash32([0x11; 32]),
+            msig_addr,
+            bond,
+        );
+        let msig_fee = crate::test_fee(&ctx);
+        let reg_dig = register_extension_digest(&chain, &entry, msig_fee);
+        let reg_sig = sign_msig(&mut m0, &mut m1, &reg_dig);
+        let Outcome::Write(reg_ch) =
+            register_extension(&chain, entry, &msig_pk, &reg_sig, msig_fee, &state, &ctx)
+        else {
+            panic!("HybridMultisig register_extension must succeed");
+        };
+        for r in reg_ch.records {
+            state.apply_in_memory(r, true);
+        }
+
+        // 2. HybridMultisig account deposits into the extension turnstile (paying weight-scaled fee).
+        let dep_amt = Amount::from_credits(5).unwrap();
+        let dep_dig = chain_domain_hash(
+            "XCR.EXTENSION.REGISTER.V1",
+            &chain,
+            &[
+                b"DEPOSIT",
+                ext_id.as_bytes(),
+                msig_addr.as_bytes(),
+                Hash32::ZERO.as_bytes(),
+                &dep_amt.bits().to_le_bytes(),
+                &msig_fee.bits().to_le_bytes(),
+                &1u64.to_le_bytes(),
+            ],
+        );
+        let dep_sig = sign_msig(&mut m0, &mut m1, &dep_dig);
+        let Outcome::Write(dep_ch) = deposit_to_extension(
+            &chain,
+            ext_id,
+            msig_addr,
+            &msig_pk,
+            Hash32::ZERO,
+            dep_amt,
+            msig_fee,
+            1,
+            &dep_sig,
+            &state,
+            &ctx,
+        ) else {
+            panic!("HybridMultisig deposit_to_extension must succeed");
+        };
+        for r in dep_ch.records {
+            state.apply_in_memory(r, true);
+        }
+        assert_eq!(state.extension_locked[&(ext_id, Hash32::ZERO)], dep_amt);
+
+        // 3. After turnstile clears and extension is paused, HybridMultisig owner withdraws bond!
+        let mut paused_entry = state.extensions[&ext_id];
+        paused_entry.paused = true;
+        state.apply_in_memory(
+            WalRecord::SetExtensionLocked {
+                extension_id: ext_id,
+                asset_id: Hash32::ZERO,
+                amount: Amount::ZERO,
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::RecordExtensionEntry {
+                entry: paused_entry,
+            },
+            true,
+        );
+
+        let wd_dig = chain_domain_hash(
+            "XCR.EXTENSION.REGISTER.V1",
+            &chain,
+            &[
+                b"WITHDRAW_BOND",
+                ext_id.as_bytes(),
+                msig_addr.as_bytes(),
+                &bond.bits().to_le_bytes(),
+                &msig_fee.bits().to_le_bytes(),
+            ],
+        );
+        let wd_sig = sign_msig(&mut m0, &mut m1, &wd_dig);
+        let bal_before_wd = state.accounts[&msig_addr].state.balance;
+        let Outcome::Write(wd_ch) =
+            withdraw_extension_bond(&chain, ext_id, &msig_pk, msig_fee, &wd_sig, &state, &ctx)
+        else {
+            panic!("HybridMultisig withdraw_extension_bond must succeed without permanent lock");
+        };
+        for r in wd_ch.records {
+            state.apply_in_memory(r, true);
+        }
+        assert_eq!(state.extensions[&ext_id].bond, Amount::ZERO);
+        assert_eq!(
+            state.accounts[&msig_addr].state.balance,
+            bal_before_wd
+                .checked_add(bond)
+                .unwrap()
+                .checked_sub(msig_fee)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn w1e_hi10_extension_deposit_and_withdraw_enforce_weight_scaled_fee_for_slh_dsa_256s() {
+        use xcr_crypto::{Keypair, sign_agile_envelope};
+
+        let (chain, ctx, mut state, _, _, _) = test_env();
+        let flat_fee = ctx.min_fee;
+        let slh_fee = Amount::from_bits(ctx.min_fee.bits().saturating_mul(64));
+
+        let mut owner = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xF1; 32]);
+        let owner_addr = owner.address();
+        let rich = Amount::from_credits(200).unwrap();
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: owner_addr,
+                public_key: owner.public_key(),
+                state: AccountState::new(rich, rich),
+            },
+            true,
+        );
+
+        let ext_id = Hash32([0xF2; 32]);
+        let bond = Amount::from_credits(10).unwrap();
+        let entry = ExtensionRegistryEntry::new(
+            ext_id,
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            Hash32([0x11; 32]),
+            owner_addr,
+            bond,
+        );
+        // 0. `RA2-MED-01`: ~30 KB SLH-DSA-256s `register_extension` paying flat `ctx.min_fee`
+        //    MUST be rejected before accepting at the weight-scaled fee!
+        let flat_reg_dig = register_extension_digest(&chain, &entry, flat_fee);
+        let flat_reg_sig = sign_agile_envelope(&mut owner, flat_reg_dig.as_bytes()).unwrap();
+        assert!(flat_reg_sig.len() > 25_000);
+        assert!(matches!(
+            register_extension(
+                &chain,
+                entry,
+                &owner.public_key(),
+                &flat_reg_sig,
+                flat_fee,
+                &state,
+                &ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ref message,
+                ..
+            }) if message.contains("weight-scaled")
+        ));
+
+        let reg_dig = register_extension_digest(&chain, &entry, slh_fee);
+        let reg_sig = sign_agile_envelope(&mut owner, reg_dig.as_bytes()).unwrap();
+        assert!(reg_sig.len() > 25_000);
+        let Outcome::Write(reg_ch) = register_extension(
+            &chain,
+            entry,
+            &owner.public_key(),
+            &reg_sig,
+            slh_fee,
+            &state,
+            &ctx,
+        ) else {
+            panic!("extension registration must succeed");
+        };
+        for r in reg_ch.records {
+            state.apply_in_memory(r, true);
+        }
+
+        // 1. `deposit_to_extension`: flat `ctx.min_fee` rejected; weight-scaled fee accepted.
+        let dep_amt = Amount::from_credits(5).unwrap();
+        let mk_dep_dig = |fee: Amount, nonce: u64| {
+            chain_domain_hash(
+                "XCR.EXTENSION.REGISTER.V1",
+                &chain,
+                &[
+                    b"DEPOSIT",
+                    ext_id.as_bytes(),
+                    owner_addr.as_bytes(),
+                    Hash32::ZERO.as_bytes(),
+                    &dep_amt.bits().to_le_bytes(),
+                    &fee.bits().to_le_bytes(),
+                    &nonce.to_le_bytes(),
+                ],
+            )
+        };
+        let flat_dep_sig =
+            sign_agile_envelope(&mut owner, mk_dep_dig(flat_fee, 1).as_bytes()).unwrap();
+        assert!(matches!(
+            deposit_to_extension(
+                &chain,
+                ext_id,
+                owner_addr,
+                &owner.public_key(),
+                Hash32::ZERO,
+                dep_amt,
+                flat_fee,
+                1,
+                &flat_dep_sig,
+                &state,
+                &ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ref message,
+                ..
+            }) if message.contains("weight-scaled")
+        ));
+
+        let ok_dep_sig =
+            sign_agile_envelope(&mut owner, mk_dep_dig(slh_fee, 2).as_bytes()).unwrap();
+        let Outcome::Write(dep_ch) = deposit_to_extension(
+            &chain,
+            ext_id,
+            owner_addr,
+            &owner.public_key(),
+            Hash32::ZERO,
+            dep_amt,
+            slh_fee,
+            2,
+            &ok_dep_sig,
+            &state,
+            &ctx,
+        ) else {
+            panic!("weight-scaled deposit_to_extension must succeed");
+        };
+        for r in dep_ch.records {
+            state.apply_in_memory(r, true);
+        }
+
+        // Pause extension and clear locked funds to test `withdraw_extension_bond`.
+        let mut paused = state.extensions[&ext_id];
+        paused.paused = true;
+        state.apply_in_memory(
+            WalRecord::SetExtensionLocked {
+                extension_id: ext_id,
+                asset_id: Hash32::ZERO,
+                amount: Amount::ZERO,
+            },
+            true,
+        );
+        state.apply_in_memory(WalRecord::RecordExtensionEntry { entry: paused }, true);
+
+        // 2. `withdraw_extension_bond`: flat `ctx.min_fee` rejected; weight-scaled fee accepted.
+        let mk_wd_dig = |fee: Amount| {
+            chain_domain_hash(
+                "XCR.EXTENSION.REGISTER.V1",
+                &chain,
+                &[
+                    b"WITHDRAW_BOND",
+                    ext_id.as_bytes(),
+                    owner_addr.as_bytes(),
+                    &bond.bits().to_le_bytes(),
+                    &fee.bits().to_le_bytes(),
+                ],
+            )
+        };
+        let flat_wd_sig = sign_agile_envelope(&mut owner, mk_wd_dig(flat_fee).as_bytes()).unwrap();
+        assert!(matches!(
+            withdraw_extension_bond(
+                &chain,
+                ext_id,
+                &owner.public_key(),
+                flat_fee,
+                &flat_wd_sig,
+                &state,
+                &ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ref message,
+                ..
+            }) if message.contains("weight-scaled")
+        ));
+
+        let ok_wd_sig = sign_agile_envelope(&mut owner, mk_wd_dig(slh_fee).as_bytes()).unwrap();
+        assert!(matches!(
+            withdraw_extension_bond(
+                &chain,
+                ext_id,
+                &owner.public_key(),
+                slh_fee,
+                &ok_wd_sig,
+                &state,
+                &ctx,
+            ),
+            Outcome::Write(_)
+        ));
     }
 }

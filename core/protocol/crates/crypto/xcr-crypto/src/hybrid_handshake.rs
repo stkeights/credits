@@ -423,7 +423,7 @@ impl HandshakeAuth {
     }
 }
 
-/// Plaintext state sealed inside a [`ResumptionTicket`] for fast 1-RTT reconnects (`183` B wire).
+/// Plaintext state sealed inside a [`ResumptionTicket`] for fast 1-RTT reconnects (`185` B wire).
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResumptionState {
     pub psk: [u8; 32],
@@ -431,6 +431,15 @@ pub struct ResumptionState {
     pub peer_commitment: Hash32,
     pub expires_epoch: u64,
     pub suite: u8,
+}
+
+impl ResumptionState {
+    /// Returns the [`KemSuiteId`] bound to `self.suite`, if recognized.
+    #[inline]
+    #[must_use]
+    pub fn kem_suite(&self) -> Option<KemSuiteId> {
+        v4_suite_kem(self.suite)
+    }
 }
 
 impl core::fmt::Debug for ResumptionState {
@@ -451,10 +460,11 @@ impl Drop for ResumptionState {
     }
 }
 
-/// Encrypted length of a [`ResumptionTicket`] on the wire (`183` bytes):
-/// `version (1) || key_id (1) || network_id (32) || ticket_id (16) || nonce (12) ||
-///  ciphertext (105) || tag (16)`.
-pub const RESUMPTION_TICKET_BYTES: usize = 1 + 1 + 32 + 16 + 12 + (32 + 32 + 32 + 8 + 1) + 16;
+/// Encrypted length of a [`ResumptionTicket`] on the wire (`185` bytes):
+/// `version (1) || key_id (1) || suite_id (1) || kem_suite_id (1) || network_id (32) ||
+///  ticket_id (16) || nonce (12) || ciphertext (105) || tag (16)`.
+pub const RESUMPTION_TICKET_BYTES: usize =
+    1 + 1 + 1 + 1 + 32 + 16 + 12 + (32 + 32 + 32 + 8 + 1) + 16;
 
 /// Opaque session resumption ticket sealed under the responder's rotating 32-byte ticket key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -462,6 +472,10 @@ pub struct ResumptionTicket {
     /// Rotating ticket-key identifier so the responder selects the matching key without trial
     /// decryption. Authenticated in the AEAD AAD and ticket key derivation.
     pub key_id: u8,
+    /// Negotiated V3/V4 cipher suite identifier authenticated in the AEAD AAD.
+    pub suite_id: u8,
+    /// Negotiated [`KemSuiteId`] byte authenticated in the AEAD AAD alongside `suite_id`.
+    pub kem_suite_id: u8,
     /// Network identifier binding this ticket to a single chain/run.
     pub network_id: Hash32,
     /// Unique 128-bit identifier used for single-use replay detection ([`TicketReplayCache`]).
@@ -471,21 +485,34 @@ pub struct ResumptionTicket {
     pub tag: [u8; 16],
 }
 
+fn is_supported_resumption_suite(suite_id: u8) -> bool {
+    ALL_V4_ACTIVE_SUITES.contains(&suite_id)
+}
+
 impl ResumptionTicket {
     const PLAINTEXT_LEN: usize = 32 + 32 + 32 + 8 + 1;
     const AAD_PREFIX: &[u8] = b"XCR.HS.V3.TICKET.AAD";
 
-    fn build_aad(key_id: u8, network_id: &Hash32, ticket_id: &[u8; 16]) -> [u8; 20 + 1 + 32 + 16] {
-        let mut aad = [0u8; 20 + 1 + 32 + 16];
+    fn build_aad(
+        key_id: u8,
+        suite_id: u8,
+        kem_suite_id: u8,
+        network_id: &Hash32,
+        ticket_id: &[u8; 16],
+    ) -> [u8; 20 + 1 + 1 + 1 + 32 + 16] {
+        let mut aad = [0u8; 20 + 1 + 1 + 1 + 32 + 16];
         aad[0..20].copy_from_slice(Self::AAD_PREFIX);
         aad[20] = key_id;
-        aad[21..53].copy_from_slice(network_id.as_bytes());
-        aad[53..69].copy_from_slice(ticket_id);
+        aad[21] = suite_id;
+        aad[22] = kem_suite_id;
+        aad[23..55].copy_from_slice(network_id.as_bytes());
+        aad[55..71].copy_from_slice(ticket_id);
         aad
     }
 
-    /// Seals `state` under `ticket_key` (tagged by `key_id` and `network_id`) with a fresh 12-byte
-    /// OS nonce and fresh 16-byte `ticket_id`.
+    /// Seals `state` under `ticket_key` (tagged by `key_id`, `state.suite`, its paired
+    /// [`KemSuiteId`], and `network_id`) with a fresh 12-byte OS nonce and fresh 16-byte
+    /// `ticket_id`.
     pub fn seal(
         ticket_key: &[u8; 32],
         key_id: u8,
@@ -500,18 +527,22 @@ impl ResumptionTicket {
         while ticket_id == [0u8; 16] {
             os_random_fill(&mut ticket_id);
         }
+        let suite_id = state.suite;
+        let kem_suite_id = v4_suite_kem(suite_id).map_or(0, |kem| kem as u8);
         let mut buf = Vec::with_capacity(Self::PLAINTEXT_LEN);
         buf.extend_from_slice(&state.psk);
         buf.extend_from_slice(state.peer_address.as_bytes());
         buf.extend_from_slice(state.peer_commitment.as_bytes());
         buf.extend_from_slice(&state.expires_epoch.to_le_bytes());
         buf.push(state.suite);
-        let aad = Self::build_aad(key_id, &network_id, &ticket_id);
+        let aad = Self::build_aad(key_id, suite_id, kem_suite_id, &network_id, &ticket_id);
         let mut key = domain_hash("XCR.HS.V3.TICKET.KEY", &[ticket_key, &[key_id]]).0;
         let tag = crate::chacha20poly1305::seal_in_place(&key, &nonce, &aad, &mut buf);
         zeroize_bytes(&mut key);
         Self {
             key_id,
+            suite_id,
+            kem_suite_id,
             network_id,
             ticket_id,
             nonce,
@@ -521,7 +552,11 @@ impl ResumptionTicket {
     }
 
     /// Opens and authenticates this ticket, returning `None` if tampered, bound to another
-    /// `network_id`, expired, or carrying an unsupported cipher suite.
+    /// `network_id`, expired, or carrying an unsupported or inconsistent `(suite_id, kem_suite_id)`.
+    ///
+    /// Accepts all active V4 suites (`SUITE_V4_MLKEM768_HYBRID65`, `SUITE_V4_MLKEM1024_HYBRID87`,
+    /// `SUITE_V4_MLKEM1024_SLHDSA256S`, and `SUITE_V4_MLKEM768_SLHDSA256S`), strictly verifying
+    /// `(suite_id, kem_suite_id)` inside the Poly1305 AAD and against the sealed plaintext.
     pub fn open(
         &self,
         ticket_key: &[u8; 32],
@@ -530,10 +565,21 @@ impl ResumptionTicket {
     ) -> Option<ResumptionState> {
         if !ct_eq_slice(self.network_id.as_bytes(), expected_network_id.as_bytes())
             || self.ciphertext.len() != Self::PLAINTEXT_LEN
+            || !is_supported_resumption_suite(self.suite_id)
         {
             return None;
         }
-        let aad = Self::build_aad(self.key_id, &self.network_id, &self.ticket_id);
+        let expected_kem = v4_suite_kem(self.suite_id)?;
+        if expected_kem.ml_kem_params().is_none() || self.kem_suite_id != expected_kem as u8 {
+            return None;
+        }
+        let aad = Self::build_aad(
+            self.key_id,
+            self.suite_id,
+            self.kem_suite_id,
+            &self.network_id,
+            &self.ticket_id,
+        );
         let mut buf = self.ciphertext.clone();
         let mut key = domain_hash("XCR.HS.V3.TICKET.KEY", &[ticket_key, &[self.key_id]]).0;
         let ok =
@@ -545,7 +591,10 @@ impl ResumptionTicket {
         }
         let expires_epoch = u64::from_le_bytes(buf[96..104].try_into().ok()?);
         let suite = buf[104];
-        if current_epoch > expires_epoch || suite != SUITE_X25519_MLKEM768_HYBRID65 {
+        if current_epoch > expires_epoch
+            || suite != self.suite_id
+            || !is_supported_resumption_suite(suite)
+        {
             zeroize_vec(&mut buf);
             return None;
         }
@@ -564,6 +613,8 @@ impl ResumptionTicket {
         let mut out = Vec::with_capacity(RESUMPTION_TICKET_BYTES);
         out.push(HANDSHAKE_VERSION);
         out.push(self.key_id);
+        out.push(self.suite_id);
+        out.push(self.kem_suite_id);
         out.extend_from_slice(self.network_id.as_bytes());
         out.extend_from_slice(&self.ticket_id);
         out.extend_from_slice(&self.nonce);
@@ -576,13 +627,15 @@ impl ResumptionTicket {
         if bytes.len() != RESUMPTION_TICKET_BYTES || bytes[0] != HANDSHAKE_VERSION {
             return None;
         }
-        let ct_start = 62;
+        let ct_start = 64;
         let ct_end = ct_start + Self::PLAINTEXT_LEN;
         Some(Self {
             key_id: bytes[1],
-            network_id: Hash32(bytes[2..34].try_into().ok()?),
-            ticket_id: bytes[34..50].try_into().ok()?,
-            nonce: bytes[50..62].try_into().ok()?,
+            suite_id: bytes[2],
+            kem_suite_id: bytes[3],
+            network_id: Hash32(bytes[4..36].try_into().ok()?),
+            ticket_id: bytes[36..52].try_into().ok()?,
+            nonce: bytes[52..64].try_into().ok()?,
             ciphertext: bytes[ct_start..ct_end].to_vec(),
             tag: bytes[ct_end..].try_into().ok()?,
         })
@@ -2842,11 +2895,96 @@ mod tests {
         bad_kid.key_id ^= 1;
         assert!(bad_kid.open(&tkey, &net(), 50).is_none());
         let bad_suite_state = ResumptionState {
-            suite: SUITE_X25519_MLKEM1024_HYBRID87,
+            suite: SUITE_V4_CODEKEM_SLHDSA256S_RESERVED,
             ..rstate
         };
         let bad_suite_ticket = ResumptionTicket::seal(&tkey, 7, net(), &bad_suite_state);
         assert!(bad_suite_ticket.open(&tkey, &net(), 50).is_none());
+
+        // S4-15: All 4 active V4 suites (ML-KEM-768/1024 × Hybrid65/Hybrid87/SLH-DSA-256s)
+        // round-trip cleanly, bind `(suite_id, kem_suite_id)` into the AEAD AAD, and reject
+        // header suite/KEM tampering or unsupported suite bytes.
+        for &(suite, expected_kem) in &[
+            (SUITE_V4_MLKEM768_HYBRID65, KemSuiteId::X25519MlKem768),
+            (
+                SUITE_V4_MLKEM1024_HYBRID87,
+                KemSuiteId::X25519MlKem1024Shake256,
+            ),
+            (
+                SUITE_V4_MLKEM1024_SLHDSA256S,
+                KemSuiteId::X25519MlKem1024Shake256,
+            ),
+            (SUITE_V4_MLKEM768_SLHDSA256S, KemSuiteId::X25519MlKem768),
+        ] {
+            let v4_state = ResumptionState {
+                psk: [0xbb ^ suite; 32],
+                peer_address: alice.address(),
+                peer_commitment: alice_commit,
+                expires_epoch: 200,
+                suite,
+            };
+            assert_eq!(v4_state.kem_suite(), Some(expected_kem));
+            let v4_ticket = ResumptionTicket::seal(&tkey, 9, net(), &v4_state);
+            assert_eq!(v4_ticket.suite_id, suite);
+            assert_eq!(v4_ticket.kem_suite_id, expected_kem as u8);
+            let wire = v4_ticket.to_bytes();
+            assert_eq!(wire.len(), RESUMPTION_TICKET_BYTES);
+            let parsed = ResumptionTicket::from_bytes(&wire).unwrap();
+            let opened = parsed
+                .open(&tkey, &net(), 150)
+                .expect("active V4 suite ticket must open cleanly");
+            assert_eq!(opened, v4_state);
+
+            // Tampering `suite_id` or `kem_suite_id` in the ticket header must fail AAD auth.
+            let mut tampered_suite = parsed.clone();
+            tampered_suite.suite_id = if suite == SUITE_V4_MLKEM768_HYBRID65 {
+                SUITE_V4_MLKEM768_SLHDSA256S
+            } else {
+                SUITE_V4_MLKEM768_HYBRID65
+            };
+            assert!(tampered_suite.open(&tkey, &net(), 150).is_none());
+
+            let mut tampered_kem = parsed.clone();
+            tampered_kem.kem_suite_id = if expected_kem == KemSuiteId::X25519MlKem768 {
+                KEM_SUITE_X25519_MLKEM1024_SHAKE256
+            } else {
+                KEM_SUITE_X25519_MLKEM768
+            };
+            assert!(tampered_kem.open(&tkey, &net(), 150).is_none());
+
+            // 1-RTT resumed session derivation works for every active V4 suite.
+            let mut c_init = derive_resumption_session(
+                &opened.psk,
+                &net(),
+                &opened.peer_commitment,
+                opened.suite,
+                &[0x11; 32],
+                &[0x22; 32],
+                true,
+            );
+            let mut c_resp = derive_resumption_session(
+                &opened.psk,
+                &net(),
+                &opened.peer_commitment,
+                opened.suite,
+                &[0x11; 32],
+                &[0x22; 32],
+                false,
+            );
+            let msg = c_init.seal(b"v4-1rtt-resumed");
+            assert_eq!(c_resp.open(&msg).unwrap(), b"v4-1rtt-resumed");
+        }
+        for unsupported in [0x00u8, SUITE_V4_CODEKEM_SLHDSA256S_RESERVED, 0x06, 0xff] {
+            let bad = ResumptionState {
+                psk: [0xcc; 32],
+                peer_address: alice.address(),
+                peer_commitment: alice_commit,
+                expires_epoch: 200,
+                suite: unsupported,
+            };
+            let t = ResumptionTicket::seal(&tkey, 9, net(), &bad);
+            assert!(t.open(&tkey, &net(), 150).is_none());
+        }
 
         let mut replay = TicketReplayCache::with_capacity(2);
         assert!(replay.check_and_insert(decoded.ticket_id));

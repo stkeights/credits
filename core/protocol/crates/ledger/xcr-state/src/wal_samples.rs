@@ -191,6 +191,12 @@ impl Maker {
             .collect()
     }
 
+    pub fn lp_shares(&mut self, n: usize) -> Vec<(Address, Hash32, u128)> {
+        (0..n)
+            .map(|_| (self.addr(), self.hash(), self.u128()))
+            .collect()
+    }
+
     /// Orders the decoder accepts: an open order has a price, and an open bid's cost fits.
     pub fn orders(&mut self, n: usize) -> Vec<StoredOrder> {
         (0..n)
@@ -371,6 +377,16 @@ const KINDS: &[(&str, Build, &[&str])] = &[
         &[],
     ),
     ("SetCrossShardLocked", set_cross_shard_locked, &[]),
+    ("RecordHolderSignal", record_holder_signal, &[]),
+    ("SetPqPoolLiveRoot", set_pq_pool_live_root, &[]),
+    ("CompactSettledLegacy", compact_settled_legacy, &[]),
+    (
+        "PruneFreeTransfersBeforeDay",
+        prune_free_transfers_before_day,
+        &[],
+    ),
+    ("CompactRetiredEra", compact_retired_era, &[]),
+    ("SetPqPoolCleanFrontier", set_pq_pool_clean_frontier, &[]),
 ];
 
 /// Every sample: each kind at each size, each optional part alone, and the extra cases.
@@ -400,17 +416,3 @@ pub fn all() -> Vec<Sample> {
     out.extend(extra::edge_cases());
     out
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-impl Maker {
-    #[deprecated(
-        since = "0.5.8",
-        note = "renamed to `accounts` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub fn pockets(&mut self, n: usize) -> Vec<(Address, Amount)> {
-        Self::accounts(self, n)
-    }
-}
-// xcr-rename: keep-end

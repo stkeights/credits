@@ -43,6 +43,7 @@ extern crate alloc;
 
 pub mod account_registration;
 pub mod amm_pools;
+pub use amm_pools::pool_liquidity_with_curve_digest_u128;
 pub mod atomic_swap_offers;
 pub mod bundles;
 pub mod burn_receipts;
@@ -83,6 +84,7 @@ pub mod payment_uri;
 pub mod polls;
 pub mod recurring_mandates;
 pub mod restricted_keys;
+pub mod reward_policy;
 pub mod sealed_blobs;
 pub mod session_keys;
 pub mod shamir_codec;
@@ -99,84 +101,6 @@ mod release_probe;
 
 #[cfg(any(test, feature = "release-suite"))]
 pub use release_probe::release_probe;
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.7", note = "renamed to `cosigner_cancel`")]
-pub mod cancel_copilot {
-    pub use super::cosigner_cancel::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.7", note = "renamed to `cheques`")]
-pub mod checks {
-    pub use super::cheques::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.7", note = "split into `htlc` and `atomic_swap_offers`")]
-pub mod htlc_offers {
-    pub use super::atomic_swap_offers::*;
-    pub use super::htlc::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.7", note = "renamed to `inheritance`")]
-pub mod legacy {
-    pub use super::inheritance::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(
-    since = "0.5.7",
-    note = "split into `session_keys` and `fee_sponsorship`"
-)]
-pub mod limited_keys {
-    pub use super::fee_sponsorship::*;
-    pub use super::session_keys::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(
-    since = "0.5.7",
-    note = "split into `amm_pools` and `smart_order_router`"
-)]
-pub mod liquidity_pools {
-    pub use super::amm_pools::*;
-    pub use super::smart_order_router::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.7", note = "renamed to `metered_cheques`")]
-pub mod metered_checks {
-    pub use super::metered_cheques::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.7", note = "renamed to `handles`")]
-pub mod onchain_names {
-    pub use super::handles::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(
-    since = "0.5.7",
-    note = "split into `oracle_feeds` and `fiat_indexed_pay`"
-)]
-pub mod price_feeds {
-    pub use super::fiat_indexed_pay::*;
-    pub use super::oracle_feeds::*;
-}
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.7",
-    note = "renamed to `account_registration` (docs/NAMING_MIGRATION.md)"
-)]
-pub mod pocket_registration {
-    pub use super::account_registration::*;
-}
-// xcr-rename: keep-end
 
 #[cfg(test)]
 pub(crate) const TEST_CHAIN: xcr_primitives::ChainDomain =

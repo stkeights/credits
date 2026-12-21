@@ -530,12 +530,15 @@ pub fn read_ownership_proof(
     let address = Address(addr);
     let clen = u16::from_le_bytes([raw[33], raw[34]]) as usize;
     let rest = &raw[35..];
-    if clen > MAX_OWNERSHIP_CHALLENGE_BYTES || rest.len() < clen {
+    if clen == 0 || clen > MAX_OWNERSHIP_CHALLENGE_BYTES || rest.len() < clen {
         return Err(OwnershipCodecError::Malformed);
     }
     let challenge = core::str::from_utf8(&rest[..clen])
         .map_err(|_| OwnershipCodecError::Malformed)?
         .to_string();
+    if challenge.trim() != challenge {
+        return Err(OwnershipCodecError::Malformed);
+    }
     let sig_bytes = &rest[clen..];
     if sig_bytes.len() > MAX_AGILE_SIG_BYTES {
         return Err(OwnershipCodecError::Malformed);

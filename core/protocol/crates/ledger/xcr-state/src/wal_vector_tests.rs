@@ -143,10 +143,16 @@ fn kind(record: &WalRecord) -> &'static str {
         WalRecord::RecordAgentQuotaSpend { .. } => "RecordAgentQuotaSpend",
         WalRecord::SetHolderProposalSnapshot { .. } => "SetHolderProposalSnapshot",
         WalRecord::SetCrossShardLocked { .. } => "SetCrossShardLocked",
+        WalRecord::RecordHolderSignal { .. } => "RecordHolderSignal",
+        WalRecord::SetPqPoolLiveRoot { .. } => "SetPqPoolLiveRoot",
+        WalRecord::CompactSettledLegacy { .. } => "CompactSettledLegacy",
+        WalRecord::PruneFreeTransfersBeforeDay { .. } => "PruneFreeTransfersBeforeDay",
+        WalRecord::CompactRetiredEra { .. } => "CompactRetiredEra",
+        WalRecord::SetPqPoolCleanFrontier { .. } => "SetPqPoolCleanFrontier",
     }
 }
 
-const KIND_COUNT: usize = 79;
+const KIND_COUNT: usize = 85;
 
 /// One line per sample: its name, size, tag, length and the SHA-256 of `tag ‖ payload`, and
 /// the bytes themselves when there are few.

@@ -55,6 +55,8 @@ fn earn_only_shares_round_trip_in_gossip() {
         reward: None,
         vrf_anchor: [0u8; 32],
         shard_id: 0,
+        extra_nonce: 0,
+        release_digest: None,
     };
     let msg = P2pMessage::GossipShare {
         share,
@@ -88,6 +90,8 @@ fn seal_agreement_messages_round_trip_and_stay_within_one_packet() {
             reward: Some(validator.address()),
             vrf_anchor: [0u8; 32],
             shard_id: 0,
+            extra_nonce: 0,
+            release_digest: None,
         }
     };
     let shares: Vec<_> = (0..3)
@@ -149,7 +153,6 @@ fn seal_agreement_messages_round_trip_and_stay_within_one_packet() {
         P2pMessage::RequestStealthFunding {
             one_time_addresses: vec![Address::from_bytes([6u8; 32])],
         },
-        #[allow(deprecated)]
         P2pMessage::ContractOp {
             encoded_rpc: vec![9u8; 40],
         },
@@ -297,6 +300,8 @@ fn a_seal_with_more_shares_than_the_budget_is_refused() {
             reward: None,
             vrf_anchor: [0u8; 32],
             shard_id: 0,
+            extra_nonce: 0,
+            release_digest: None,
         }
     };
     let one = [(share(0), author.public_key(), author.public_key())];
@@ -839,6 +844,8 @@ fn gossip_share_rejects_non_canonical_w_tag_2_state_12() {
         reward: None,
         vrf_anchor: [0u8; 32],
         shard_id: 0,
+        extra_nonce: 0,
+        release_digest: None,
     };
     let msg = P2pMessage::GossipShare {
         share,
@@ -858,6 +865,147 @@ fn gossip_share_rejects_non_canonical_w_tag_2_state_12() {
     non_canonical.extend_from_slice(&canonical[w_off + 1..w_off + 5]); // verified_tx_count
     non_canonical.extend_from_slice(&canonical[w_off + 13..]); // skip 8-byte zk_nonce, keep roots + pubkeys
     assert_eq!(P2pMessage::decode(&non_canonical), None);
+}
+
+#[test]
+fn compute_share_extra_nonce_and_release_digest_round_trip_and_canonical_encoding() {
+    let miner = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x74; 32]);
+    let reward_addr = Address::from_bytes([0x33; 32]);
+    let w_off = 1 + 32 + 8 + 2 + 32 + 32 + 4 + 8 + 4;
+
+    type ShareCase = (WorkProof, Option<Address>, u64, Option<Hash32>, u8);
+    let cases: &[ShareCase] = &[
+        (
+            WorkProof::CpuVm {
+                nonce: 11,
+                digest: Hash32([0x11; 32]),
+            },
+            None,
+            0,
+            None,
+            1,
+        ),
+        (
+            WorkProof::CpuVm {
+                nonce: 12,
+                digest: Hash32([0x12; 32]),
+            },
+            Some(reward_addr),
+            u64::MAX,
+            Some(Hash32([0xAB; 32])),
+            6 | 0x80,
+        ),
+        (
+            WorkProof::RecursiveZkState {
+                verified_tx_count: 256,
+                zk_nonce: 99,
+                state_root: Hash32([0x21; 32]),
+                proof_digest: Hash32([0x22; 32]),
+            },
+            None,
+            0x0123_4567_89ab_cdef,
+            None,
+            4 | 0x80,
+        ),
+        (
+            WorkProof::RecursiveZkState {
+                verified_tx_count: 512,
+                zk_nonce: 100,
+                state_root: Hash32([0x23; 32]),
+                proof_digest: Hash32([0x24; 32]),
+            },
+            Some(reward_addr),
+            0,
+            Some(Hash32([0xCD; 32])),
+            7 | 0x80,
+        ),
+        (
+            WorkProof::EdgeRelay {
+                relayed_packets: 12,
+                receipt_root: Hash32([0x31; 32]),
+            },
+            None,
+            0,
+            None,
+            3,
+        ),
+    ];
+
+    for (work, reward, extra_nonce, release_digest, expected_tag) in cases {
+        let share = ComputeShare {
+            id: Hash32([0x55; 32]),
+            epoch: EpochId(99),
+            author: miner.address(),
+            parents: Vec::new(),
+            work: work.clone(),
+            verified_weight: 65_000,
+            signal_bits: 0x03,
+            reward: *reward,
+            vrf_anchor: [0x2a; 32],
+            shard_id: 2,
+            extra_nonce: *extra_nonce,
+            release_digest: *release_digest,
+        };
+        let msg = P2pMessage::GossipShare {
+            share,
+            author_pubkey: miner.public_key(),
+            reward_pubkey: miner.public_key(),
+        };
+        let bytes = msg.try_encode().expect("fallible share encode");
+        assert_eq!(bytes.len(), msg.encoded_size_hint());
+        assert_eq!(bytes[w_off], *expected_tag);
+        assert_eq!(P2pMessage::decode(&bytes), Some(msg));
+        // Any truncation must be refused cleanly.
+        assert_eq!(P2pMessage::decode(&bytes[..bytes.len() - 1]), None);
+    }
+
+    // Non-canonical extension trailers must be rejected:
+    // 1. ext bit set with ext_flags = 0x00
+    // 2. ext bit set with reserved bit (0x04)
+    // 3. ext bit set with extra_nonce flag (0x01) but extra_nonce == 0
+    let base_share = ComputeShare {
+        id: Hash32([0x55; 32]),
+        epoch: EpochId(99),
+        author: miner.address(),
+        parents: Vec::new(),
+        work: WorkProof::CpuVm {
+            nonce: 1,
+            digest: Hash32([0x11; 32]),
+        },
+        verified_weight: 65_000,
+        signal_bits: 0,
+        reward: None,
+        vrf_anchor: [0; 32],
+        shard_id: 0,
+        extra_nonce: 7,
+        release_digest: None,
+    };
+    let valid_ext = P2pMessage::GossipShare {
+        share: base_share,
+        author_pubkey: miner.public_key(),
+        reward_pubkey: miner.public_key(),
+    }
+    .encode();
+    // ext_flags byte sits immediately after w_tag(1) + nonce(8) + digest(32) = w_off + 41.
+    let ext_flags_off = w_off + 1 + 8 + 32;
+    assert_eq!(valid_ext[ext_flags_off], 0x01);
+
+    // Zero extra_nonce with extra_nonce flag set -> rejected!
+    let mut zero_extra = valid_ext.clone();
+    zero_extra[ext_flags_off + 1..ext_flags_off + 9].copy_from_slice(&0u64.to_le_bytes());
+    assert_eq!(P2pMessage::decode(&zero_extra), None);
+
+    // Reserved bit set in ext_flags -> rejected!
+    let mut reserved_flag = valid_ext.clone();
+    reserved_flag[ext_flags_off] = 0x05;
+    assert_eq!(P2pMessage::decode(&reserved_flag), None);
+
+    // ext_flags == 0x00 with ext bit set -> rejected!
+    let mut empty_ext = Vec::new();
+    empty_ext.extend_from_slice(&valid_ext[..ext_flags_off]);
+    empty_ext.push(0x00);
+    empty_ext.extend_from_slice(&valid_ext[ext_flags_off + 9..]);
+    assert_eq!(P2pMessage::decode(&empty_ext), None);
 }
 
 #[test]
@@ -1926,15 +2074,19 @@ fn a3_med_01_reserves_and_consensus_codecs_try_put_fail_closed_without_panicking
 fn stage2_p2p_tags_92_to_94_zk_fold_and_da_2d_cell_roundtrip() {
     use xcr_ponc::ZkFoldBatchProof;
 
+    let worker = Address::from_bytes([0x77; 32]);
     let step_commitments = [
         Hash32::from_bytes([0x11; 32]),
         Hash32::from_bytes([0x22; 32]),
     ];
     let proof = ZkFoldBatchProof::prove(
         EpochId(42),
+        worker,
         Hash32::from_bytes([0x33; 32]),
         Hash32::from_bytes([0x44; 32]),
         &step_commitments,
+        0b0101,
+        Some(Hash32::from_bytes([0x88; 32])),
     )
     .expect("prove real Suite-0x02 STARK ZkFoldBatchProof");
     assert!(proof.verify());
@@ -1948,6 +2100,21 @@ fn stage2_p2p_tags_92_to_94_zk_fold_and_da_2d_cell_roundtrip() {
     assert_eq!(raw_zk[0], 92);
     assert_eq!(raw_zk.len(), gossip_zk.encoded_size_hint());
     assert_eq!(P2pMessage::decode(&raw_zk), Some(gossip_zk));
+
+    // HI-05: Zero worker must be rejected on both try_encode and decode!
+    let mut bad_worker_proof = proof.clone();
+    bad_worker_proof.worker = Address::ZERO;
+    assert!(
+        P2pMessage::GossipZkFoldBatchProof {
+            proof: bad_worker_proof
+        }
+        .try_encode()
+        .is_err()
+    );
+    let mut raw_zero_worker = raw_zk;
+    // tag(1) + magic(4) + ver(1) + epoch(8) = offset 14 for 32-byte worker
+    raw_zero_worker[14..46].fill(0);
+    assert_eq!(P2pMessage::decode(&raw_zero_worker), None);
 
     let req_zk = P2pMessage::RequestZkFoldBatchProof {
         epoch: EpochId(42),
@@ -1969,4 +2136,109 @@ fn stage2_p2p_tags_92_to_94_zk_fold_and_da_2d_cell_roundtrip() {
         .expect("GossipDa2DCellSample encodes");
     assert_eq!(raw_da[0], 94);
     assert_eq!(P2pMessage::decode(&raw_da), Some(da_sample));
+}
+
+#[test]
+fn dm_a1_sync_item_tags_21_and_22_roundtrip_and_bounds() {
+    // 1. Tag 21: `SyncItem::SnapshotPageProof` (including > u32::MAX page indices).
+    let proof_item = SyncItem::SnapshotPageProof {
+        snapshot_pages_root: Hash32([0xaa; 32]),
+        total_pages: u64::from(u32::MAX) + 100,
+        page_index: u64::from(u32::MAX) + 42,
+        siblings: (0..MAX_SNAPSHOT_PAGE_PROOF_DEPTH as u8)
+            .map(|i| Hash32([i; 32]))
+            .collect(),
+    };
+    assert!(!crate::sync_machine::sync_item_covered_by_digest(
+        &proof_item
+    ));
+    let mut framed = Vec::new();
+    proof_item
+        .try_encode_framed(&mut framed)
+        .expect("encode tag 21");
+    assert_eq!(framed.len(), proof_item.framed_len());
+    let mut pos = 0;
+    assert_eq!(SyncItem::decode_framed(&framed, &mut pos), Some(proof_item));
+    assert_eq!(pos, framed.len());
+
+    // Invalid `page_index >= total_pages` or `siblings > 32` rejected cleanly.
+    let bad_index = SyncItem::SnapshotPageProof {
+        snapshot_pages_root: Hash32([0xaa; 32]),
+        total_pages: 10,
+        page_index: 10,
+        siblings: Vec::new(),
+    };
+    assert!(bad_index.try_encode().is_err());
+    let mut raw_bad = Vec::new();
+    bad_index.encode_into(&mut raw_bad);
+    assert_eq!(SyncItem::decode_from(&raw_bad, &mut 0), None);
+
+    let too_deep = SyncItem::SnapshotPageProof {
+        snapshot_pages_root: Hash32([0xaa; 32]),
+        total_pages: 10,
+        page_index: 0,
+        siblings: vec![Hash32([0x11; 32]); MAX_SNAPSHOT_PAGE_PROOF_DEPTH + 1],
+    };
+    assert!(too_deep.try_encode().is_err());
+
+    // 2. Tag 22: `SyncItem::EpochWorkWitness` carrying full typed `SyncEpochWorkWitness`.
+    let kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x61; 32]);
+    let share = ComputeShare {
+        id: Hash32([0x11; 32]),
+        epoch: EpochId(12),
+        author: kp.address(),
+        parents: Vec::new(),
+        work: WorkProof::CpuVm {
+            nonce: 7,
+            digest: Hash32([0x22; 32]),
+        },
+        verified_weight: 50_000,
+        signal_bits: 0,
+        reward: Some(kp.address()),
+        vrf_anchor: [0x33; 32],
+        shard_id: 0,
+        extra_nonce: 0,
+        release_digest: None,
+    };
+    let witness = SyncEpochWorkWitness {
+        ops: vec![Hash32([0x44; 32]), Hash32([0x55; 32])],
+        reserves: SealReserves::default(),
+        settled_fees: Amount::from_bits(1_234),
+        shares: vec![(share.clone(), kp.public_key(), kp.public_key())],
+        trailing_fee_ems_after_bits: Some(9_999),
+        prev_difficulty_q8: Some(2_048),
+        prev_seal_shares: vec![(share, kp.public_key(), kp.public_key())],
+        silent_intervals: 3,
+    };
+    let witness_item = SyncItem::EpochWorkWitness {
+        epoch: EpochId(12),
+        witness: witness.clone(),
+    };
+    assert!(!crate::sync_machine::sync_item_covered_by_digest(
+        &witness_item
+    ));
+    let mut w_framed = Vec::new();
+    witness_item
+        .try_encode_framed(&mut w_framed)
+        .expect("encode tag 22");
+    assert_eq!(w_framed.len(), witness_item.framed_len());
+    let mut w_pos = 0;
+    assert_eq!(
+        SyncItem::decode_framed(&w_framed, &mut w_pos),
+        Some(witness_item)
+    );
+    assert_eq!(w_pos, w_framed.len());
+
+    // Standalone `SyncEpochWorkWitness` encode/decode parity.
+    let mut standalone = Vec::new();
+    witness
+        .try_encode_into(&mut standalone)
+        .expect("standalone witness encode");
+    assert_eq!(standalone.len(), witness.encoded_len());
+    let mut s_pos = 0;
+    assert_eq!(
+        SyncEpochWorkWitness::decode_from(&standalone, &mut s_pos),
+        Some(witness)
+    );
+    assert_eq!(s_pos, standalone.len());
 }

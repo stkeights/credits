@@ -28,5 +28,8 @@ xcr-consensus = { path = "../../consensus/xcr-consensus", default-features = fal
 xcr-state = { path = "../../ledger/xcr-state", default-features = false }
 xcr-wire-protocol = { path = "../../messages/xcr-wire-protocol", default-features = false }
 
+[dev-dependencies]
+xcr-stark = { path = "../../proofs/xcr-stark", default-features = false }
+
 [lints]
 workspace = true

@@ -199,7 +199,7 @@ fn with_no_orders_a_swap_goes_to_the_pool_at_its_price() {
     assert_eq!(state.liquidity_pools[&asset_id].reserve_xcr, xcr(5));
 
     let pool = state.liquidity_pools[&asset_id].clone();
-    let back = pool_swap_out(u128::from(pool.reserve_asset), pool.reserve_xcr.bits(), out).unwrap();
+    let back = pool_swap_out(pool.reserve_asset, pool.reserve_xcr.bits(), out).unwrap();
     let coins_before = state.accounts[&trader].state.balance;
     assert!(accepted(&run(
         &chain,
@@ -320,12 +320,7 @@ fn best_price_swap_splits_across_5_30_100_bps_tiers_and_conserves_supply_per_wal
         .into_iter()
         .filter_map(|bps| {
             let p = &state.liquidity_pools[&pool_key_for_tier(&m.asset_id, bps).unwrap()];
-            pool_swap_out_with_fee_bps(
-                u128::from(p.reserve_asset),
-                p.reserve_xcr.bits(),
-                15_000,
-                bps,
-            )
+            pool_swap_out_with_fee_bps(p.reserve_asset, p.reserve_xcr.bits(), 15_000, bps)
         })
         .max()
         .unwrap();

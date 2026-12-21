@@ -37,8 +37,8 @@
 //! - [`submit_holder_signal`] (`NodeRpcRequest::SubmitHolderSignal`): verifies a private ZK
 //!   `HolderSignalProof` against `SpentKeyGaps` built strictly from canonical raw RPO pool
 //!   nullifiers (`LedgerState::pq_pool_raw_nullifiers`, `C-15`), enforces authoritative
-//!   `pool_value_at_snapshot` and per-(version, nullifier) replay protection, and emits
-//!   [`WalRecord::SetHolderTally`].
+//!   `pool_value_at_snapshot` and `O(log N)` per-(version, nullifier) replay protection via
+//!   [`LedgerState::holder_signal_recorded`], and emits `O(1)` [`WalRecord::RecordHolderSignal`].
 //! - [`get_holder_tally`] (`NodeRpcRequest::GetHolderTally`): answers the current holder-consent
 //!   tally and constitutional refusal predicate (`xcr_consensus::holders_refuse`) for a proposal.
 
@@ -58,25 +58,23 @@ use xcr_stark_circuits::holder_signal::{
     verify_holder_signal_pq128,
 };
 use xcr_stark_circuits::pool::{NoteTree, digest_bytes, digest_from_bytes, split_global_position};
-use xcr_state::{
-    HolderProposalSnapshot, LedgerState, MAX_HOLDER_TALLY_NULLIFIERS, MAX_HOLDER_TALLY_ROWS,
-    WalRecord,
-};
+use xcr_state::{HolderProposalSnapshot, LedgerState, MAX_HOLDER_TALLY_ROWS, WalRecord};
 use xcr_wire_protocol::rpc::{NodeRpcRequest, NodeRpcResponse};
 
 use crate::{Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, unchanged};
 
 /// Minimum shielded note weight (in bits) required to submit an anonymous holder-consent signal,
-/// preventing zero-cost 1-bit spam (`P-C04`).
+/// preventing zero-cost 1-bit spam (`P-C04`). Combined dynamically with
+/// `snapshot_pool_bits / HOLDER_SIGNAL_POOL_FLOOR_DIVISOR` (`0.001%` of snapshot pool, `S2-4.2`).
 pub const MIN_HOLDER_SIGNAL_NOTE_VALUE_BITS: u128 = 1_000;
 
-/// Maximum signal nullifiers permitted for any single proposal version (`P-C04`), preventing one
-/// version from exhausting the global `MAX_HOLDER_TALLY_NULLIFIERS` table and starving future
-/// proposals.
-pub const MAX_HOLDER_NULLIFIERS_PER_VERSION: usize = {
-    let per = MAX_HOLDER_TALLY_NULLIFIERS / 8;
-    if per == 0 { 1 } else { per }
-};
+/// Divisor for the dynamic anti-spam holder-signal note-value floor (`snapshot_pool_bits / 100_000`,
+/// `S2-4.2`): caps worst-case signal cardinality at `100,000` distinct notes regardless of pool size.
+pub const HOLDER_SIGNAL_POOL_FLOOR_DIVISOR: u128 = 100_000;
+
+/// Legacy constant retained for documentation; `O(1)` [`WalRecord::RecordHolderSignal`] removes
+/// per-version and global voter caps (`S2-4.2`).
+pub const MAX_HOLDER_NULLIFIERS_PER_VERSION: usize = usize::MAX;
 
 /// Precomputed per-epoch holder-consent snapshot context avoiding `O(N log N)` `SpentKeyGaps`
 /// rebuilds on every submitted signal (`P-C04`).
@@ -154,6 +152,14 @@ pub fn capture_holder_proposal_snapshot(
     snapshot_epoch: EpochId,
 ) -> Option<(HolderProposalSnapshot, WalRecord)> {
     if version == 0 || state.holder_proposal_snapshot(version).is_some() {
+        return None;
+    }
+    // `RA3-M1`: Refuse snapshot capture if `pq_pool_clean_frontier` still points to an era whose
+    // hot nullifiers have already been compacted out of `pq_pool_raw_nullifiers`.
+    if state
+        .pq_pool_clean_frontier_era()
+        .is_some_and(|era| state.is_era_compacted(era))
+    {
         return None;
     }
     let pool_value_at_snapshot = state.pq_pool_balance.bits();
@@ -234,30 +240,49 @@ pub fn is_active_holder_proposal(state: &LedgerState, version: u16) -> bool {
             })
 }
 
-/// Reconstructs the authoritative clean-origin snapshot `NoteTree` root directly from on-chain
-/// `state.pq_pool_notes` when the note window starts at global index `0` and matches
-/// `state.pq_pool_total_notes`.
+/// Derives the authoritative clean-origin snapshot `NoteTree` root for `HolderSignalAir` proofs
+/// directly from on-chain state (`CR-05`):
+/// 1. Whenever `state.pq_pool_clean_frontier` is non-empty, computes its `O(32)` canonical root via
+///    [`LedgerState::pq_pool_clean_frontier_root`] (which incrementally hashes
+///    `try_clean_leaf_in_era(&cm, era, local_pos)` leaves and remains exact past `4,096` notes).
+/// 2. Falls back to constructing a `NoteTree` of `try_clean_leaf_in_era` leaves ONLY when
+///    `pq_pool_clean_frontier` is empty, `pq_pool_notes_window_start == 0`, and
+///    `pq_pool_notes.len() as u64 == pq_pool_total_notes`.
 ///
-/// Returns `None` (fail-closed) if the pool has no notes, if any stored note commitment is
-/// non-canonical, or if hot notes have been windowed past index `0` (in which case the caller
-/// must supply the pinned historical snapshot root via [`HolderSnapshotContext`]).
+/// Fails closed (`None`) otherwise — NEVER falls back to raw-commitment `pq_pool_frontier`,
+/// `retired_era_note_roots`, or BLAKE3 `pq_pool_live_root` / `pq_pool_recent_roots`.
 pub fn derive_onchain_clean_snapshot_root(state: &LedgerState) -> Option<[u8; 32]> {
-    if state.pq_pool_notes_window_start != 0
-        || state.pq_pool_notes.is_empty()
-        || (state.pq_pool_notes.len() as u64) != state.pq_pool_total_notes
-    {
+    if state.pq_pool_total_notes == 0 {
         return None;
     }
-    let mut tree = NoteTree::new();
-    for (idx, raw_note) in state.pq_pool_notes.iter().enumerate() {
-        let cm_bytes = raw_note.get(..32)?;
-        let cm = digest_from_bytes(cm_bytes)?;
-        let global_pos = u64::try_from(idx).ok()?;
-        let (era, local_pos) = split_global_position(global_pos)?;
-        let leaf = try_clean_leaf_in_era(&cm, era, local_pos)?;
-        tree.append(leaf).ok()?;
+    if !state.pq_pool_clean_frontier.is_empty() {
+        if state
+            .pq_pool_clean_frontier_era()
+            .is_some_and(|era| state.is_era_compacted(era))
+        {
+            return None;
+        }
+        return state.pq_pool_clean_frontier_root();
     }
-    Some(digest_bytes(&tree.root()))
+    if state.pq_pool_notes_window_start == 0
+        && !state.pq_pool_notes.is_empty()
+        && (state.pq_pool_notes.len() as u64) == state.pq_pool_total_notes
+    {
+        if state.is_era_compacted(0) {
+            return None;
+        }
+        let mut tree = NoteTree::new();
+        for (idx, raw_note) in state.pq_pool_notes.iter().enumerate() {
+            let cm_bytes = raw_note.get(..32)?;
+            let cm = digest_from_bytes(cm_bytes)?;
+            let global_pos = u64::try_from(idx).ok()?;
+            let (era, local_pos) = split_global_position(global_pos)?;
+            let leaf = try_clean_leaf_in_era(&cm, era, local_pos)?;
+            tree.append(leaf).ok()?;
+        }
+        return Some(digest_bytes(&tree.root()));
+    }
+    None
 }
 
 /// Computes the weight-scaled anti-spam minimum fee for a fee-sponsored holder signal submission
@@ -293,9 +318,9 @@ pub fn holder_signal_fee_digest(
 
 /// Validates and tallies a [`NodeRpcRequest::SubmitHolderSignal`] strictly against the immutable
 /// on-chain [`HolderProposalSnapshot`] persisted in `LedgerState::holder_proposal_snapshots`
-/// (`RA3-CRIT-03`, `RA3-HIGH-02`), verifying PQ-128 STARK proofs via
+/// (`RA3-CRIT-03`, `RA3-HIGH-02`, `S2-4.2`), verifying PQ-128 STARK proofs via
 /// [`verify_holder_signal_pq128`], enforcing `yes + no <= pool_value_at_snapshot`, and emitting
-/// [`WalRecord::SetHolderTally`].
+/// `O(1)` [`WalRecord::RecordHolderSignal`].
 ///
 /// Never recomputes live `NoteTree` or `SpentKeyGaps` on RPC submission: fails closed in `O(1)`
 /// when no immutable on-chain `HolderProposalSnapshot` exists for `signal.version`.
@@ -513,16 +538,13 @@ fn submit_holder_signal_inner(
         );
     }
     let nf_hash = Hash32::from_bytes(signal.signal_nullifier);
-    if state
-        .holder_tally
-        .nullifiers
-        .iter()
-        .any(|&(v, nf)| v == signal.version && nf == nf_hash)
-    {
+    // `S2-4.2`: `O(log N)` replay check against `spent_nullifiers` (and legacy `holder_tally.nullifiers`).
+    if state.holder_signal_recorded(signal.version, &nf_hash) {
         return unchanged(state, op_id, Amount::ZERO, "holder signal already counted");
     }
 
-    // Check row, per-version, and global caps BEFORE snapshot/STARK work (`P-C04(c)`).
+    // Check simultaneous active-deployment row cap BEFORE snapshot/STARK work; `O(1)`
+    // `WalRecord::RecordHolderSignal` removes the `1,024`/proposal and `8,192` lifetime caps (`S2-4.2`).
     let existing_row = state
         .holder_tally
         .rows
@@ -535,22 +557,6 @@ fn submit_holder_signal_inner(
             op_id,
             "maximum active holder tally deployments reached",
         );
-    }
-    let version_nf_count = state
-        .holder_tally
-        .nullifiers
-        .iter()
-        .filter(|&&(v, _)| v == signal.version)
-        .count();
-    if version_nf_count >= MAX_HOLDER_NULLIFIERS_PER_VERSION {
-        return reject(
-            state,
-            op_id,
-            "maximum holder tally nullifiers reached for this version",
-        );
-    }
-    if state.holder_tally.nullifiers.len() >= MAX_HOLDER_TALLY_NULLIFIERS {
-        return reject(state, op_id, "maximum holder tally nullifiers reached");
     }
 
     // `RA3-CRIT-03`: Require an immutable on-chain `HolderProposalSnapshot` captured ONCE when
@@ -572,6 +578,17 @@ fn submit_holder_signal_inner(
             state,
             op_id,
             "on-chain HolderProposalSnapshot is invalid or empty",
+        );
+    }
+    // `S2-4.2`: Dynamic anti-spam floor `max(MIN_HOLDER_SIGNAL_NOTE_VALUE_BITS, snapshot_pool_bits / 100_000)`
+    // stops `< 0.001%` dust-note zero-fee censorship BEFORE heavy STARK verification.
+    let dynamic_min_floor =
+        min_floor.max(snap.pool_value_at_snapshot / HOLDER_SIGNAL_POOL_FLOOR_DIVISOR);
+    if signal.value < dynamic_min_floor {
+        return reject(
+            state,
+            op_id,
+            "holder signal note value below dynamic anti-spam minimum floor",
         );
     }
 
@@ -694,22 +711,16 @@ fn submit_holder_signal_inner(
         );
     }
 
-    let mut rows = state.holder_tally.rows.clone();
-    let mut nullifiers = state.holder_tally.nullifiers.clone();
-    if let Some(row) = rows.iter_mut().find(|(v, _, _, _)| *v == signal.version) {
-        row.1 = next_yes;
-        row.2 = next_no;
-        row.3 = authoritative_pool_value;
-    } else {
-        rows.push((signal.version, next_yes, next_no, authoritative_pool_value));
-    }
-    rows.sort_by_key(|r| r.0);
-    nullifiers.push((signal.version, nf_hash));
-    nullifiers.sort();
-    nullifiers.dedup();
-
+    // `S2-4.2`: Emit `O(1)` `WalRecord::RecordHolderSignal` storing the domain-namespaced
+    // nullifier in `spent_nullifiers` with zero voter-count brick walls.
     Change::receipt(
-        vec![WalRecord::SetHolderTally { rows, nullifiers }],
+        vec![WalRecord::RecordHolderSignal {
+            version: signal.version,
+            choice_yes: signal.choice.is_yes(),
+            weight_bits: signal.value,
+            nullifier: nf_hash,
+            snapshot_pool_bits: authoritative_pool_value,
+        }],
         None,
         op_id,
         Amount::from_bits(signal.value),
@@ -744,12 +755,17 @@ pub fn get_holder_tally(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
         });
     match matched {
         Some((version, yes_weight, no_weight, pool_value_at_snapshot)) => {
-            let signal_count = state
+            let legacy_count = state
                 .holder_tally
                 .nullifiers
                 .iter()
                 .filter(|&&(v, _)| v == version)
                 .count() as u64;
+            let signal_count = if legacy_count > 0 {
+                legacy_count
+            } else {
+                u64::from(yes_weight > 0 || no_weight > 0)
+            };
             let refuses = holders_refuse(yes_weight, no_weight, pool_value_at_snapshot);
             Outcome::Answer(NodeRpcResponse::HolderTally {
                 found: true,
@@ -790,6 +806,7 @@ mod tests {
     use xcr_primitives::EpochId;
     use xcr_stark_circuits::association_set_air::{CleanOriginWitness, clean_leaf};
     use xcr_stark_circuits::holder_signal::{prove_holder_signal, prove_holder_signal_pq128};
+    use xcr_stark_circuits::pool::NoteFrontier;
     use xcr_stark_circuits::pool::{NoteTree, SpendingKey, create_note, digest_bytes, nullifier};
     use xcr_stark_circuits::pool_tx::note_bytes;
 
@@ -951,15 +968,19 @@ mod tests {
             })
         ));
 
-        // 1. Valid PQ-128 signal verifies against immutable HolderProposalSnapshot and emits SetHolderTally.
+        // 1. Valid PQ-128 signal verifies against immutable HolderProposalSnapshot and emits O(1) RecordHolderSignal.
         let Outcome::Write(ch) = submit_holder_signal(&req, &state) else {
-            panic!("valid holder signal must write SetHolderTally");
+            panic!("valid holder signal must write RecordHolderSignal");
         };
         assert!(matches!(
             &ch.records[..],
-            [WalRecord::SetHolderTally { rows, nullifiers }]
-                if rows == &[(2, 0, 5_000, 10_000)]
-                    && nullifiers == &[(2, Hash32::from_bytes(sealed.signal_nullifier))]
+            [WalRecord::RecordHolderSignal {
+                version: 2,
+                choice_yes: false,
+                weight_bits: 5_000,
+                nullifier,
+                snapshot_pool_bits: 10_000,
+            }] if *nullifier == Hash32::from_bytes(sealed.signal_nullifier)
         ));
         for rec in ch.records {
             state.apply_in_memory(rec, true);
@@ -1197,15 +1218,29 @@ mod tests {
             ));
         }
 
-        // Attack 4 (`P-C04(c)`): Per-version nullifier cap stops v2 from starving v5!
-        let mut saturated_v2 = state.clone();
-        saturated_v2.holder_tally.nullifiers = (0..MAX_HOLDER_NULLIFIERS_PER_VERSION)
-            .map(|i| {
-                let mut nf = [0u8; 32];
-                nf[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
-                (2u16, Hash32(nf))
-            })
-            .collect();
+        // Attack 4 (`S2-4.2`): Recording > 1,024 distinct holder signals on v2 via `O(1)`
+        // `RecordHolderSignal` neither starves v5 NOR bricks v2 at 1,024!
+        let mut high_turnout = state.clone();
+        // Bump snapshot pool value on v2 so 1,100 votes fit within `pool_value_at_snapshot`.
+        let mut big_snap_v2 = snap_v2;
+        big_snap_v2.pool_value_at_snapshot = 10_000_000;
+        high_turnout
+            .holder_proposal_snapshots
+            .insert(2, big_snap_v2);
+        for i in 0..1_100u64 {
+            let mut nf = [0u8; 32];
+            nf[..8].copy_from_slice(&(i + 1).to_le_bytes());
+            high_turnout.apply_in_memory(
+                WalRecord::RecordHolderSignal {
+                    version: 2,
+                    choice_yes: true,
+                    weight_bits: 1_000,
+                    nullifier: Hash32(nf),
+                    snapshot_pool_bits: 10_000_000,
+                },
+                true,
+            );
+        }
         let prop5 = holder_proposal_id_for_version(5);
         let (v5_stmt, v5_proof) = prove_holder_signal_pq128(
             onchain_tree.root(),
@@ -1227,15 +1262,14 @@ mod tests {
             pool_value_at_snapshot: 10_000,
             proof: v5_proof.to_bytes(),
         });
-        // v5 succeeds via O(1) cached `HolderSnapshotContext` even though v2 hit its per-version cap!
         let Outcome::Write(v5_ch) =
-            submit_holder_signal_with_context(&v5_bytes, &saturated_v2, &snap_ctx)
+            submit_holder_signal_with_context(&v5_bytes, &high_turnout, &snap_ctx)
         else {
-            panic!("active v5 signal must succeed even when v2 is at per-version cap");
+            panic!("active v5 signal must succeed even with > 1,024 votes on v2");
         };
         assert!(!v5_ch.records.is_empty());
 
-        // Meanwhile v2 itself rejects additional signals once at `MAX_HOLDER_NULLIFIERS_PER_VERSION`.
+        // Meanwhile v2 ALSO accepts the 1,101st distinct vote cleanly (`S2-4.2`)!
         let (v2_stmt, v2_proof) = prove_holder_signal_pq128(
             onchain_tree.root(),
             &gaps,
@@ -1253,16 +1287,22 @@ mod tests {
             value: v2_stmt.value,
             signal_nullifier: digest_bytes(&v2_stmt.signal_nullifier),
             version: 2,
-            pool_value_at_snapshot: 10_000,
+            pool_value_at_snapshot: 10_000_000,
             proof: v2_proof.to_bytes(),
         });
-        assert!(matches!(
-            submit_holder_signal_with_context(&v2_bytes, &saturated_v2, &snap_ctx),
-            Outcome::Answer(NodeRpcResponse::ContractReceipt {
-                accepted: false,
-                ..
-            })
-        ));
+        let big_snap_ctx = HolderSnapshotContext::from_proposal_snapshot(&big_snap_v2, 1_000);
+        let Outcome::Write(v2_ch) =
+            submit_holder_signal_with_context(&v2_bytes, &high_turnout, &big_snap_ctx)
+        else {
+            panic!("v2 must accept > 1,024 signals via O(1) RecordHolderSignal");
+        };
+        for rec in v2_ch.records {
+            high_turnout.apply_in_memory(rec, true);
+        }
+        assert!(
+            high_turnout
+                .holder_signal_recorded(2, &Hash32(digest_bytes(&v2_stmt.signal_nullifier)))
+        );
     }
 
     #[test]
@@ -1466,22 +1506,628 @@ mod tests {
         ));
 
         // (iv) Voting still succeeds cleanly when `pq_pool_total_notes > 4_096` (hot note window
-        // moved past index 0, so `derive_onchain_clean_snapshot_root` would return `None`!).
+        // moved past index 0), and an empty `pq_pool_clean_frontier` with windowed notes fails
+        // closed (`CR-05`).
         let mut windowed_state = state.clone();
         windowed_state.holder_tally.rows.clear();
         windowed_state.holder_tally.nullifiers.clear();
+        windowed_state.spent_nullifiers.clear();
         windowed_state.pq_pool_total_notes = 5_000;
         windowed_state.pq_pool_notes_window_start = 904;
+        windowed_state.pq_pool_clean_frontier.clear();
         assert!(
             derive_onchain_clean_snapshot_root(&windowed_state).is_none(),
-            "sanity: hot window past index 0 cannot recompute live tree"
+            "sanity: empty clean frontier + windowed notes must fail closed"
         );
         let Outcome::Write(win_ch) = submit_holder_signal(&req0, &windowed_state) else {
             panic!("holder signal must still succeed when pq_pool_total_notes > 4_096");
         };
         assert!(matches!(
             &win_ch.records[..],
-            [WalRecord::SetHolderTally { rows, .. }] if rows == &[(7, 0, 6_000, 6_000)]
+            [WalRecord::RecordHolderSignal {
+                version: 7,
+                choice_yes: false,
+                weight_bits: 6_000,
+                snapshot_pool_bits: 6_000,
+                ..
+            }]
         ));
+    }
+
+    #[test]
+    fn s2_4_2_dynamic_note_floor_and_post_4096_note_snapshot_capture_work_cleanly() {
+        let alice = SpendingKey::from_seed(&[0x91; 32]);
+        let (_note, enc) = create_note(&alice.address(), 5_000, b"big-pool", &[0x92; 32]).unwrap();
+
+        let mut state = LedgerState::new();
+        // Raw-cm `pq_pool_frontier` alone MUST NEVER be returned as a clean snapshot root (`CR-05`).
+        let mut raw_frontier = NoteFrontier::default();
+        raw_frontier.append(enc.cm).unwrap();
+        state.pq_pool_balance = Amount::from_credits(100_000).unwrap(); // 10^17 bits -> floor = 10^12 bits (1 XCR)
+        state.pq_pool_total_notes = 10_000;
+        state.pq_pool_notes_window_start = 5_904;
+        state.pq_pool_frontier = raw_frontier.to_bytes();
+        assert!(
+            derive_onchain_clean_snapshot_root(&state).is_none(),
+            "CR-05: raw-cm pq_pool_frontier must never be used for HolderSignalAir snapshot roots"
+        );
+
+        // Build a non-empty incremental clean-origin `pq_pool_clean_frontier` simulating > 4,096 notes.
+        let mut clean_frontier = NoteFrontier::default();
+        let clean_leaf0 = try_clean_leaf_in_era(&enc.cm, 0, 0).unwrap();
+        clean_frontier.append(clean_leaf0).unwrap();
+        let expected_frontier_root = digest_bytes(&clean_frontier.root());
+        state.pq_pool_clean_frontier = clean_frontier.to_bytes();
+        state.apply_in_memory(
+            WalRecord::SetSignalTally {
+                last_epoch: Some(EpochId(30)),
+                rows: vec![(9, 100, 200, None, None)],
+            },
+            true,
+        );
+
+        // 1. `derive_onchain_clean_snapshot_root` AND `capture_holder_proposal_snapshot` MUST
+        //    succeed from `pq_pool_clean_frontier` even after `pq_pool_notes_window_start != 0`!
+        assert_eq!(
+            derive_onchain_clean_snapshot_root(&state),
+            Some(expected_frontier_root)
+        );
+        let (snap_v9, snap_rec) =
+            capture_holder_proposal_snapshot(&state, 9, EpochId(30)).expect("post-4096 snapshot");
+        assert_eq!(snap_v9.snapshot_root, expected_frontier_root);
+        assert_eq!(snap_v9.pool_value_at_snapshot, state.pq_pool_balance.bits());
+        state.apply_in_memory(snap_rec, true);
+
+        // 2. Dynamic minimum note value (`snapshot_pool_bits / 100_000 = 1 XCR = 10^12 bits`)
+        //    rejects `< 0.002 XCR` dust signals BEFORE STARK verification!
+        let dust_signal = encode_holder_signal_op(&SealedHolderSignal {
+            snapshot_root: snap_v9.snapshot_root,
+            unspent_root: snap_v9.unspent_root,
+            proposal: holder_proposal_id_for_version(9).0,
+            choice: HolderChoiceWire::No,
+            value: 5_000, // above static 1_000, but far below 10^17 / 100_000 = 10^12!
+            signal_nullifier: [0x9A; 32],
+            version: 9,
+            pool_value_at_snapshot: snap_v9.pool_value_at_snapshot,
+            proof: vec![0x01; 16],
+        });
+        let dust_req = NodeRpcRequest::SubmitHolderSignal {
+            signal_bytes: dust_signal,
+        };
+        assert!(matches!(
+            submit_holder_signal(&dust_req, &state),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ref message,
+                ..
+            }) if message.contains("dynamic anti-spam")
+        ));
+    }
+
+    #[test]
+    fn w1e_cr05_clean_snapshot_root_and_real_stark_proof_succeed_past_4096_notes() {
+        let alice = SpendingKey::from_seed(&[0xB1; 32]);
+        let (alice_note, alice_enc) =
+            create_note(&alice.address(), 50_000, b"alice-4096+", &[0xB2; 32]).unwrap();
+        let mut clean_tree = NoteTree::new();
+        clean_tree
+            .append(try_clean_leaf_in_era(&alice_enc.cm, 0, 0).unwrap())
+            .unwrap();
+
+        let total_notes: usize = 4_098; // strictly > MAX_HOT_POOL_NOTE_CIPHERTEXTS (4,096)
+        let mut encoded_notes = Vec::with_capacity(total_notes);
+        encoded_notes.push(note_bytes(&alice_enc));
+        for idx in 1..total_notes {
+            let mut cm_bytes = [0u8; 32];
+            cm_bytes[0..8].copy_from_slice(&(idx as u64 + 1).to_le_bytes());
+            // Keep limbs well below Goldilocks modulus `P` so `digest_from_bytes` always succeeds.
+            let cm = digest_from_bytes(&cm_bytes).unwrap();
+            let leaf = try_clean_leaf_in_era(&cm, 0, idx as u32).unwrap();
+            clean_tree.append(leaf).unwrap();
+            encoded_notes.push(cm_bytes.to_vec());
+        }
+
+        let mut state = LedgerState::new();
+        let depositor = xcr_contracts::keys::account_keypair(&[0xB3; 32]);
+        let pool_bal = Amount::from_bits(50_000);
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: depositor.address(),
+                public_key: depositor.public_key(),
+                state: xcr_primitives::AccountState::new(pool_bal, pool_bal),
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::UpsertPqPool {
+                tx_id: Hash32([0xB4; 32]),
+                nullifiers: Vec::new(),
+                notes: encoded_notes,
+                roots: vec![Hash32([0xB5; 32])],
+                frontier: Vec::new(),
+                new_pool_balance: pool_bal,
+                account_updates: vec![(depositor.address(), Amount::ZERO)],
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::SetSignalTally {
+                last_epoch: Some(EpochId(40)),
+                rows: vec![(11, 50, 100, None, None)],
+            },
+            true,
+        );
+
+        assert_eq!(state.pq_pool_total_notes, total_notes as u64);
+        assert_eq!(
+            state.pq_pool_notes_window_start, 2,
+            "hot ciphertext window must have slid past index 0 (> 4,096 notes)"
+        );
+        assert!(!state.pq_pool_clean_frontier.is_empty());
+
+        let derived_root = derive_onchain_clean_snapshot_root(&state)
+            .expect("CR-05: derive_onchain_clean_snapshot_root must succeed past 4,096 notes");
+        assert_eq!(derived_root, digest_bytes(&clean_tree.root()));
+
+        let (snap_v11, snap_rec) =
+            capture_holder_proposal_snapshot(&state, 11, EpochId(40)).expect("snapshot v11");
+        assert_eq!(snap_v11.snapshot_root, derived_root);
+        state.apply_in_memory(snap_rec, true);
+
+        // Verify a REAL PQ-128 `HolderSignalAir` STARK proof for note #0 against the post-4096 root!
+        let gaps = SpentKeyGaps::try_from_pool_nullifier_bytes(state.pq_pool_raw_nullifiers.iter())
+            .unwrap();
+        let witness = CleanOriginWitness::from_note(
+            &alice_note,
+            alice.ask,
+            alice.nk,
+            0,
+            0,
+            clean_tree.path(0).unwrap(),
+        );
+        let prop11 = holder_proposal_id_for_version(11);
+        let (stmt, proof) = prove_holder_signal_pq128(
+            clean_tree.root(),
+            &gaps,
+            &witness,
+            prop11.0,
+            HolderChoice::No,
+            [0xB6; 32],
+        )
+        .unwrap();
+        let req = NodeRpcRequest::SubmitHolderSignal {
+            signal_bytes: encode_holder_signal_op(&SealedHolderSignal {
+                snapshot_root: digest_bytes(&stmt.snapshot_root),
+                unspent_root: digest_bytes(&stmt.unspent_root),
+                proposal: stmt.proposal,
+                choice: HolderChoiceWire::No,
+                value: stmt.value,
+                signal_nullifier: digest_bytes(&stmt.signal_nullifier),
+                version: 11,
+                pool_value_at_snapshot: 50_000,
+                proof: proof.to_bytes(),
+            }),
+        };
+        let Outcome::Write(ch) = submit_holder_signal(&req, &state) else {
+            panic!("CR-05: real HolderSignalAir STARK proof must verify past 4,096 notes");
+        };
+        assert!(!ch.records.is_empty());
+
+        // Never fall back to raw-cm frontier, retired era roots, live root, or recent roots!
+        let mut no_clean = state.clone();
+        no_clean.pq_pool_clean_frontier.clear();
+        let mut raw_f = NoteFrontier::default();
+        raw_f.append(alice_enc.cm).unwrap();
+        no_clean.pq_pool_frontier = raw_f.to_bytes();
+        no_clean.pq_pool_live_root = Some(Hash32([0xB7; 32]));
+        no_clean.pq_pool_recent_roots.push_back(Hash32([0xB8; 32]));
+        assert!(
+            derive_onchain_clean_snapshot_root(&no_clean).is_none(),
+            "CR-05: must fail closed instead of falling back to raw-cm or BLAKE3 roots"
+        );
+    }
+
+    #[test]
+    fn ra1_c1_unspent_gap_root_matches_stark_circuit_and_verifies_in_ctx_past_4096_notes() {
+        use xcr_consensus::{NetworkProfile, RuleSchedule};
+
+        // 1. Bit-identity check between `xcr_state::compute_holder_signal_unspent_gap_root` and
+        //    `SpentKeyGaps::try_from_pool_nullifier_bytes(...).root()` for empty AND populated
+        //    nullifier sets (including real RPO nullifiers, unsorted order, and duplicates).
+        let empty_state_root =
+            xcr_state::compute_holder_signal_unspent_gap_root(core::iter::empty::<&[u8; 32]>());
+        let empty_circuit_gaps =
+            SpentKeyGaps::try_from_pool_nullifier_bytes(core::iter::empty::<&[u8; 32]>())
+                .expect("empty SpentKeyGaps");
+        assert_eq!(
+            empty_state_root,
+            digest_bytes(&empty_circuit_gaps.root()),
+            "RA1-C1: empty unspent gap root must be bit-identical across xcr-state and xcr-stark-circuits"
+        );
+
+        let alice = SpendingKey::from_seed(&[0xC1; 32]);
+        let bob = SpendingKey::from_seed(&[0xC2; 32]);
+        let note_value_u64: u64 = u64::try_from(Amount::from_credits(1).unwrap().bits()).unwrap();
+        let note_value = u128::from(note_value_u64);
+        let (_spent0, enc_spent0) =
+            create_note(&alice.address(), note_value_u64, b"spent-0", &[0xC3; 32]).unwrap();
+        let (alice_live, enc_live) =
+            create_note(&alice.address(), note_value_u64, b"live-1", &[0xC4; 32]).unwrap();
+        let (_spent2, enc_spent2) =
+            create_note(&bob.address(), note_value_u64, b"spent-2", &[0xC5; 32]).unwrap();
+
+        let nf_spent0 = digest_bytes(&nullifier(&enc_spent0.cm, &alice.nk, 0));
+        let nf_spent2 = digest_bytes(&nullifier(&enc_spent2.cm, &bob.nk, 2));
+        let populated = [&nf_spent2, &nf_spent0, &nf_spent2];
+        let populated_state_root = xcr_state::compute_holder_signal_unspent_gap_root(populated);
+        let populated_circuit_gaps =
+            SpentKeyGaps::try_from_pool_nullifier_bytes(populated).expect("populated SpentKeyGaps");
+        assert_eq!(
+            populated_state_root,
+            digest_bytes(&populated_circuit_gaps.root()),
+            "RA1-C1: populated unspent gap root must be bit-identical across xcr-state and xcr-stark-circuits"
+        );
+        assert_ne!(populated_state_root, empty_state_root);
+
+        // 2. End-to-end STARK proof past 4,096 notes using `HolderProposalSnapshot` built directly
+        //    from `derive_onchain_clean_snapshot_root(&state)` and
+        //    `xcr_state::compute_holder_signal_unspent_gap_root(state.pq_pool_raw_nullifiers.iter())`,
+        //    verified through `submit_holder_signal_in_ctx`!
+        let mut clean_tree = NoteTree::new();
+        clean_tree
+            .append(try_clean_leaf_in_era(&enc_spent0.cm, 0, 0).unwrap())
+            .unwrap();
+        clean_tree
+            .append(try_clean_leaf_in_era(&enc_live.cm, 0, 1).unwrap())
+            .unwrap();
+        clean_tree
+            .append(try_clean_leaf_in_era(&enc_spent2.cm, 0, 2).unwrap())
+            .unwrap();
+
+        let total_notes: usize = 4_099; // strictly > MAX_HOT_POOL_NOTE_CIPHERTEXTS (4,096)
+        let mut encoded_notes = Vec::with_capacity(total_notes);
+        encoded_notes.push(note_bytes(&enc_spent0));
+        encoded_notes.push(note_bytes(&enc_live));
+        encoded_notes.push(note_bytes(&enc_spent2));
+        for idx in 3..total_notes {
+            let mut cm_bytes = [0u8; 32];
+            cm_bytes[0..8].copy_from_slice(&(idx as u64 + 100).to_le_bytes());
+            let cm = digest_from_bytes(&cm_bytes).unwrap();
+            clean_tree
+                .append(try_clean_leaf_in_era(&cm, 0, idx as u32).unwrap())
+                .unwrap();
+            encoded_notes.push(cm_bytes.to_vec());
+        }
+
+        let mut state = LedgerState::new();
+        let depositor = xcr_contracts::keys::account_keypair(&[0xC6; 32]);
+        let pool_bal = Amount::from_credits(3).unwrap();
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: depositor.address(),
+                public_key: depositor.public_key(),
+                state: xcr_primitives::AccountState::new(pool_bal, pool_bal),
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::UpsertPqPool {
+                tx_id: Hash32([0xC7; 32]),
+                nullifiers: Vec::new(),
+                notes: encoded_notes,
+                roots: vec![Hash32([0xC8; 32])],
+                frontier: Vec::new(),
+                new_pool_balance: pool_bal,
+                account_updates: vec![(depositor.address(), Amount::ZERO)],
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::RecordPqPoolEraNullifiers {
+                era: 0,
+                keyed_nullifiers: Vec::new(),
+                raw_nullifiers: vec![Hash32(nf_spent0), Hash32(nf_spent2)],
+            },
+            true,
+        );
+        let proposal_version = 12u16;
+        state.apply_in_memory(
+            WalRecord::SetSignalTally {
+                last_epoch: Some(EpochId(50)),
+                rows: vec![(proposal_version, 50, 100, None, None)],
+            },
+            true,
+        );
+        assert_eq!(state.pq_pool_total_notes, total_notes as u64);
+        assert_eq!(state.pq_pool_notes_window_start, 3);
+
+        let derived_clean_root = derive_onchain_clean_snapshot_root(&state)
+            .expect("clean snapshot root must derive past 4,096 notes");
+        let computed_unspent_root =
+            xcr_state::compute_holder_signal_unspent_gap_root(state.pq_pool_raw_nullifiers.iter());
+        let gaps = SpentKeyGaps::try_from_pool_nullifier_bytes(state.pq_pool_raw_nullifiers.iter())
+            .expect("SpentKeyGaps from state.pq_pool_raw_nullifiers");
+        assert_eq!(derived_clean_root, digest_bytes(&clean_tree.root()));
+        assert_eq!(computed_unspent_root, digest_bytes(&gaps.root()));
+
+        let snapshot = HolderProposalSnapshot {
+            snapshot_root: derived_clean_root,
+            unspent_root: computed_unspent_root,
+            pool_value_at_snapshot: state.pq_pool_balance.bits(),
+            snapshot_epoch: EpochId(50),
+        };
+        state.apply_in_memory(
+            WalRecord::SetHolderProposalSnapshot {
+                version: proposal_version,
+                snapshot,
+            },
+            true,
+        );
+
+        let witness = CleanOriginWitness::from_note(
+            &alice_live,
+            alice.ask,
+            alice.nk,
+            1,
+            1,
+            clean_tree.path(1).unwrap(),
+        );
+        let prop_id = holder_proposal_id_for_version(proposal_version);
+        let (stmt, proof) = prove_holder_signal_pq128(
+            clean_tree.root(),
+            &gaps,
+            &witness,
+            prop_id.0,
+            HolderChoice::No,
+            [0xC9; 32],
+        )
+        .expect("real prove_holder_signal_pq128 proof must succeed");
+        assert_eq!(digest_bytes(&stmt.snapshot_root), snapshot.snapshot_root);
+        assert_eq!(digest_bytes(&stmt.unspent_root), snapshot.unspent_root);
+
+        let req = NodeRpcRequest::SubmitHolderSignal {
+            signal_bytes: encode_holder_signal_op(&SealedHolderSignal {
+                snapshot_root: digest_bytes(&stmt.snapshot_root),
+                unspent_root: digest_bytes(&stmt.unspent_root),
+                proposal: stmt.proposal,
+                choice: HolderChoiceWire::No,
+                value: stmt.value,
+                signal_nullifier: digest_bytes(&stmt.signal_nullifier),
+                version: proposal_version,
+                pool_value_at_snapshot: snapshot.pool_value_at_snapshot,
+                proof: proof.to_bytes(),
+            }),
+        };
+        let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let ctx = Ctx::new(schedule.rules_at(EpochId(50)), 1_900_000_000);
+        let Outcome::Write(ch) = submit_holder_signal_in_ctx(&req, &state, &ctx) else {
+            panic!(
+                "RA1-C1: real PQ-128 STARK proof against xcr_state::compute_holder_signal_unspent_gap_root must verify through submit_holder_signal_in_ctx past 4,096 notes"
+            );
+        };
+        assert!(matches!(
+            &ch.records[..],
+            [WalRecord::RecordHolderSignal {
+                version,
+                choice_yes: false,
+                weight_bits,
+                snapshot_pool_bits,
+                ..
+            }] if *version == proposal_version
+                && *weight_bits == note_value
+                && *snapshot_pool_bits == pool_bal.bits()
+        ));
+        for rec in ch.records {
+            state.apply_in_memory(rec, true);
+        }
+        match get_holder_tally(
+            &NodeRpcRequest::GetHolderTally {
+                proposal_id: prop_id,
+            },
+            &state,
+        ) {
+            Outcome::Answer(NodeRpcResponse::HolderTally {
+                found: true,
+                version,
+                no_weight,
+                pool_value_at_snapshot,
+                refuses: true,
+                ..
+            }) => {
+                assert_eq!(version, proposal_version);
+                assert_eq!(no_weight, note_value);
+                assert_eq!(pool_value_at_snapshot, pool_bal.bits());
+            }
+            other => panic!("expected updated HolderTally with refuses=true, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ra3_m1_spent_era0_notes_cannot_capture_snapshot_or_vote_after_compact_retired_era() {
+        use xcr_consensus::{NetworkProfile, RuleSchedule};
+        use xcr_state::{PQ_POOL_ERA_CAPACITY, pq_nullifier_key};
+
+        // Construct a real Era 0 note held by Alice that was ALREADY SPENT in Era 0, then roll
+        // Era 0 across `PQ_POOL_ERA_CAPACITY` (`2^32`) with 0 notes in Era 1 yet.
+        let alice = SpendingKey::from_seed(&[0xD1; 32]);
+        let note_value_u64: u64 = u64::try_from(Amount::from_credits(2).unwrap().bits()).unwrap();
+        let (alice_spent_note, alice_spent_enc) = create_note(
+            &alice.address(),
+            note_value_u64,
+            b"alice-spent-era0",
+            &[0xD2; 32],
+        )
+        .unwrap();
+        let alice_raw_nf = digest_bytes(&nullifier(&alice_spent_enc.cm, &alice.nk, 0));
+        let alice_keyed_nf = pq_nullifier_key(&alice_raw_nf);
+
+        // Build a matching depth-32 clean tree containing Alice's spent note at Era 0 index 0 and
+        // materialize its frontier into `state` at exact `2^32 - 1` before appending the final
+        // Era 0 note (preserving Era 0's completed clean frontier across rollover).
+        let mut clean_tree = NoteTree::new();
+        clean_tree
+            .append(try_clean_leaf_in_era(&alice_spent_enc.cm, 0, 0).unwrap())
+            .unwrap();
+        let mut pre_rollover_cf = vec![0u8; xcr_state::PQ_POOL_FRONTIER_ENCODED_LEN];
+        pre_rollover_cf[0..8].copy_from_slice(&(PQ_POOL_ERA_CAPACITY - 1).to_le_bytes());
+        let leaf0_bytes = digest_bytes(&try_clean_leaf_in_era(&alice_spent_enc.cm, 0, 0).unwrap());
+        pre_rollover_cf[8..40].copy_from_slice(&leaf0_bytes);
+
+        let mut state = LedgerState::new();
+        let depositor = xcr_contracts::keys::account_keypair(&[0xD3; 32]);
+        let pool_bal = Amount::from_credits(2).unwrap();
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: depositor.address(),
+                public_key: depositor.public_key(),
+                state: xcr_primitives::AccountState::new(pool_bal, pool_bal),
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::SetPqPoolMeta {
+                total_notes: PQ_POOL_ERA_CAPACITY - 1,
+                active_era: 0,
+                note_acc: Hash32([0xD4; 32]),
+                backup_root_384: [0xD5; 48],
+                retired_era_note_roots: Vec::new(),
+                retired_era_nullifier_roots: Vec::new(),
+                revival_nullifiers: Vec::new(),
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::SetPqPoolCleanFrontier {
+                frontier: pre_rollover_cf,
+            },
+            true,
+        );
+        let era0_frozen_root = Hash32([0xD6; 32]);
+        let mut final_note = vec![0u8; 64];
+        final_note[0] = 0x11;
+        final_note[8] = 0x22;
+        final_note[16] = 0x33;
+        final_note[24] = 0x44;
+        state.apply_in_memory(
+            WalRecord::UpsertPqPool {
+                tx_id: Hash32([0xD7; 32]),
+                nullifiers: Vec::new(),
+                notes: vec![final_note],
+                roots: vec![era0_frozen_root],
+                frontier: Vec::new(),
+                new_pool_balance: pool_bal,
+                account_updates: vec![(depositor.address(), Amount::ZERO)],
+                fee_burned: Amount::ZERO,
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::RecordPqPoolEraNullifiers {
+                era: 0,
+                keyed_nullifiers: vec![alice_keyed_nf],
+                raw_nullifiers: vec![Hash32(alice_raw_nf)],
+            },
+            true,
+        );
+        state.record_retired_era_note_root_mem(0, era0_frozen_root.0, true);
+        let proposal_version = 13u16;
+        state.apply_in_memory(
+            WalRecord::SetSignalTally {
+                last_epoch: Some(EpochId(60)),
+                rows: vec![(proposal_version, 60, 120, None, None)],
+            },
+            true,
+        );
+
+        let saved_completed_era0_frontier = state.pq_pool_clean_frontier.clone();
+        assert_eq!(state.pq_pool_clean_frontier_era(), Some(0));
+        assert!(state.pq_pool_raw_nullifiers.contains(&alice_raw_nf));
+
+        // Compact retired Era 0: evicts Alice's spent nullifier AND clears `pq_pool_clean_frontier`!
+        state.apply_in_memory(WalRecord::CompactRetiredEra { era: 0 }, true);
+        assert!(state.is_era_compacted(0));
+        assert!(!state.pq_pool_raw_nullifiers.contains(&alice_raw_nf));
+        assert!(state.pq_pool_clean_frontier.is_empty());
+
+        // Snapshot capture and clean-root derivation MUST both fail closed (`None`)!
+        assert_eq!(derive_onchain_clean_snapshot_root(&state), None);
+        assert!(
+            capture_holder_proposal_snapshot(&state, proposal_version, EpochId(60)).is_none(),
+            "RA3-M1: capture_holder_proposal_snapshot must fail closed after CompactRetiredEra(0)"
+        );
+
+        // Even if Alice crafts a REAL PQ-128 `HolderSignalAir` STARK proof for her ALREADY-SPENT
+        // Era 0 note against the now-evicted `SpentKeyGaps`, `submit_holder_signal_in_ctx` MUST
+        // reject it fail-closed because no snapshot could be captured for compacted Era 0!
+        let post_compaction_gaps =
+            SpentKeyGaps::try_from_pool_nullifier_bytes(state.pq_pool_raw_nullifiers.iter())
+                .unwrap();
+        let witness = CleanOriginWitness::from_note(
+            &alice_spent_note,
+            alice.ask,
+            alice.nk,
+            0,
+            0,
+            clean_tree.path(0).unwrap(),
+        );
+        let prop_id = holder_proposal_id_for_version(proposal_version);
+        let (stmt, proof) = prove_holder_signal_pq128(
+            clean_tree.root(),
+            &post_compaction_gaps,
+            &witness,
+            prop_id.0,
+            HolderChoice::No,
+            [0xD8; 32],
+        )
+        .expect("spent note proves unspent against post-compaction empty SpentKeyGaps");
+        let req = NodeRpcRequest::SubmitHolderSignal {
+            signal_bytes: encode_holder_signal_op(&SealedHolderSignal {
+                snapshot_root: digest_bytes(&stmt.snapshot_root),
+                unspent_root: digest_bytes(&stmt.unspent_root),
+                proposal: stmt.proposal,
+                choice: HolderChoiceWire::No,
+                value: stmt.value,
+                signal_nullifier: digest_bytes(&stmt.signal_nullifier),
+                version: proposal_version,
+                pool_value_at_snapshot: pool_bal.bits(),
+                proof: proof.to_bytes(),
+            }),
+        };
+        let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let ctx = Ctx::new(schedule.rules_at(EpochId(60)), 1_900_000_000);
+        assert!(
+            matches!(
+                submit_holder_signal_in_ctx(&req, &state, &ctx),
+                Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                    accepted: false,
+                    ..
+                })
+            ),
+            "RA3-M1: spent Era 0 note MUST NOT vote after CompactRetiredEra(0)"
+        );
+
+        // Defense-in-depth check: even if Era 0's completed clean frontier is artificially restored
+        // while `state.is_era_compacted(0) == true`, BOTH `capture_holder_proposal_snapshot` AND
+        // `derive_onchain_clean_snapshot_root` STILL refuse fail-closed (`None`)!
+        let mut tampered = state.clone();
+        tampered.apply_in_memory(
+            WalRecord::SetPqPoolCleanFrontier {
+                frontier: saved_completed_era0_frontier,
+            },
+            true,
+        );
+        assert_eq!(tampered.pq_pool_clean_frontier_era(), Some(0));
+        assert!(tampered.is_era_compacted(0));
+        assert_eq!(
+            derive_onchain_clean_snapshot_root(&tampered),
+            None,
+            "RA3-M1 defense-in-depth: derive_onchain_clean_snapshot_root must reject compacted era"
+        );
+        assert!(
+            capture_holder_proposal_snapshot(&tampered, proposal_version, EpochId(60)).is_none(),
+            "RA3-M1 defense-in-depth: capture_holder_proposal_snapshot must reject compacted era"
+        );
     }
 }

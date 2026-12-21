@@ -131,12 +131,9 @@ pub enum P2pMessage {
         encrypted_memo: Vec<u8>,
         kem_ciphertext: Vec<u8>,
     },
-    /// Deprecated: a contract operation carrying a raw encoded `NodeRpcRequest` (`tag 45`).
-    /// New code should use [`Self::ConsensusTxOp`] (tag 76) over canonical `ConsensusTx` bytes.
-    #[deprecated(
-        since = "0.5.7",
-        note = "use `P2pMessage::ConsensusTxOp` carrying canonical `ConsensusTx` bytes"
-    )]
+    /// Active V1 P2P gossip/op-id wire path for `NodeRpcRequest` contract ops (`tag 45`)
+    /// alongside V2 [`Self::ConsensusTxOp`] (tag 76) / `consensus_tx_op_id` over canonical
+    /// `ConsensusTx` bytes.
     ContractOp {
         encoded_rpc: Vec<u8>,
     },

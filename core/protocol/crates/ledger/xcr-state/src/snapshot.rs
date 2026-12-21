@@ -178,6 +178,10 @@ impl LedgerState {
         self.recurring_mandates.retain(|_, m| !m.closed);
         evicted += before - self.recurring_mandates.len();
 
+        if evicted > 0 {
+            self.rebuild_contract_secondary_indices();
+        }
+
         evicted
     }
 
@@ -203,188 +207,224 @@ impl LedgerState {
         }
     }
 
-    /// Serializes every contract and state-extension subsystem into canonical [`WalRecord`]s.
+    /// Streams every contract, shielded-pool, archival, and state-extension snapshot
+    /// [`WalRecord`] in canonical order using `O(1)` extra RAM (`HI-16` / `DM-A3`).
     ///
-    /// Applying these records (via [`Self::apply_snapshot_record`]) to a ledger that already has
-    /// the accounts, stealth UTXOs, miner balances, and spent nullifiers rebuilds the full
-    /// contract, archival, shielded-pool, and extension state with an identical
-    /// `state_merkle_root()`. Canonical ordering is strictly preserved for
-    /// `attested_snapshot_commitment`.
-    pub fn contract_snapshot_records(&self, anchor: Option<Hash32>) -> Vec<WalRecord> {
-        let mut out = Vec::new();
+    /// Applying the emitted records (via [`Self::apply_snapshot_record`]) to a ledger that already
+    /// holds the accounts, stealth UTXOs, miner balances, and spent nullifiers rebuilds the full
+    /// contract, archival, shielded-pool, and extension state with bit-identical
+    /// `state_merkle_root()` and `state_commitment_true_384()`.
+    pub fn for_each_contract_snapshot_record<E, F>(
+        &self,
+        anchor: Option<Hash32>,
+        mut emit: F,
+    ) -> Result<(), E>
+    where
+        F: FnMut(WalRecord) -> Result<(), E>,
+    {
+        const CONTRACT_CHUNK: usize = 32;
+        let mut sub_buf: Vec<WalRecord> = Vec::new();
+        let flush_sub = |buf: &mut Vec<WalRecord>, emit: &mut F| -> Result<(), E> {
+            for rec in buf.drain(..) {
+                emit(rec)?;
+            }
+            Ok(())
+        };
+
         for (&owner, vault) in &self.vaults {
-            if vault.pending.is_empty() && vault.next_withdrawal_id == 1 {
-                out.push(WalRecord::UpsertVault {
+            let rec = if vault.pending.is_empty() && vault.next_withdrawal_id == 1 {
+                WalRecord::UpsertVault {
                     owner,
                     timelock_ms: vault.timelock_ms,
                     balance: vault.balance,
                     guardian_threshold: vault.guardian_threshold,
                     pq_guardian_root: vault.pq_guardian_root,
-                });
+                }
             } else {
-                out.push(WalRecord::UpsertVaultState {
+                WalRecord::UpsertVaultState {
                     tx_id: None,
                     owner,
                     vault: vault.clone(),
                     account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
-                });
-            }
+                }
+            };
+            emit(rec)?;
         }
         for htlc in self.htlcs.values() {
-            out.push(WalRecord::UpsertHtlc {
+            emit(WalRecord::UpsertHtlc {
                 htlc: htlc.clone(),
                 account_updates: Vec::new(),
                 fee_burned: Amount::ZERO,
-            });
+            })?;
         }
         for ch in self.pay_channels.values().filter(|c| !c.closed) {
-            out.push(WalRecord::UpsertPayChan {
+            emit(WalRecord::UpsertPayChan {
                 channel: ch.clone(),
                 account_updates: Vec::new(),
                 fee_burned: Amount::ZERO,
-            });
+            })?;
         }
         for sv in self.script_vaults.values().filter(|v| !v.spent) {
-            out.push(WalRecord::UpsertScriptVault {
+            emit(WalRecord::UpsertScriptVault {
                 vault: sv.clone(),
                 account_updates: Vec::new(),
                 fee_burned: Amount::ZERO,
-            });
+            })?;
         }
         if !self.pq_pool_fast.is_empty() {
-            out.push(self.pq_pool_fast.to_record());
+            emit(self.pq_pool_fast.to_record())?;
         }
         if !self.signal_tally.is_empty() {
-            out.push(self.signal_tally.to_record());
+            emit(self.signal_tally.to_record())?;
         }
         if !self.holder_tally.is_empty() {
-            out.push(self.holder_tally.to_record());
+            emit(self.holder_tally.to_record())?;
         }
         if let Some(anchor_tx) = anchor {
             for st in self.session_states.values() {
-                out.push(WalRecord::UpsertSessionState {
+                emit(WalRecord::UpsertSessionState {
                     tx_id: anchor_tx,
                     state: st.clone(),
                     account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
-                });
+                })?;
             }
             for a in self.tokens.values() {
-                out.push(WalRecord::UpsertToken {
+                emit(WalRecord::UpsertToken {
                     tx_id: anchor_tx,
                     asset: Some(a.clone()),
                     balance_updates: Vec::new(),
                     account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
-                });
+                })?;
             }
-            let live_asset_bals: Vec<(Address, Hash32, u64)> = self
-                .asset_balances
-                .iter()
-                .filter(|&(_, &u)| u > 0)
-                .map(|(&(o, aid), &u)| (o, aid, u))
-                .collect();
-            for chunk in live_asset_bals.chunks(32) {
-                out.push(WalRecord::UpsertToken {
+            let mut bal_chunk: Vec<(Address, Hash32, u64)> = Vec::with_capacity(CONTRACT_CHUNK);
+            for (&(o, aid), &u) in self.asset_balances.iter().filter(|&(_, &u)| u > 0) {
+                bal_chunk.push((o, aid, u));
+                if bal_chunk.len() == CONTRACT_CHUNK {
+                    emit(WalRecord::UpsertToken {
+                        tx_id: anchor_tx,
+                        asset: None,
+                        balance_updates: core::mem::take(&mut bal_chunk),
+                        account_updates: Vec::new(),
+                        fee_burned: Amount::ZERO,
+                    })?;
+                    bal_chunk.reserve(CONTRACT_CHUNK);
+                }
+            }
+            if !bal_chunk.is_empty() {
+                emit(WalRecord::UpsertToken {
                     tx_id: anchor_tx,
                     asset: None,
-                    balance_updates: chunk.to_vec(),
+                    balance_updates: bal_chunk,
                     account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
-                });
+                })?;
             }
             for c in self.group_pledges.values().filter(|c| c.status == 0) {
-                out.push(WalRecord::UpsertGroupPledge {
+                emit(WalRecord::UpsertGroupPledge {
                     tx_id: anchor_tx,
                     group_pledge: c.clone(),
                     account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
-                });
+                })?;
             }
-            let live_orders: Vec<StoredOrder> = self
+            let mut order_chunk: Vec<StoredOrder> = Vec::with_capacity(CONTRACT_CHUNK);
+            for ord in self
                 .book_orders
                 .values()
                 .filter(|o| !o.closed && o.remaining_units > 0)
-                .cloned()
-                .collect();
-            for chunk in live_orders.chunks(32) {
-                out.push(WalRecord::UpsertOrderBook {
+            {
+                order_chunk.push(ord.clone());
+                if order_chunk.len() == CONTRACT_CHUNK {
+                    emit(WalRecord::UpsertOrderBook {
+                        tx_id: anchor_tx,
+                        order_updates: core::mem::take(&mut order_chunk),
+                        asset_updates: Vec::new(),
+                        account_updates: Vec::new(),
+                        fee_burned: Amount::ZERO,
+                    })?;
+                    order_chunk.reserve(CONTRACT_CHUNK);
+                }
+            }
+            if !order_chunk.is_empty() {
+                emit(WalRecord::UpsertOrderBook {
                     tx_id: anchor_tx,
-                    order_updates: chunk.to_vec(),
+                    order_updates: order_chunk,
                     asset_updates: Vec::new(),
                     account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
-                });
+                })?;
             }
             if let Some(rec) = self.order_seq_snapshot_record(anchor_tx) {
-                out.push(rec);
+                emit(rec)?;
             }
             for h in self.handles.values() {
-                out.push(WalRecord::UpsertHandle {
+                emit(WalRecord::UpsertHandle {
                     tx_id: anchor_tx,
                     handle: h.clone(),
                     account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
-                });
+                })?;
             }
             for (&(owner, lid), &lseq) in &self.lane_nonces {
-                out.push(WalRecord::UpsertLaneOrBundle {
+                emit(WalRecord::UpsertLaneOrBundle {
                     tx_id: anchor_tx,
                     lane_update: Some((owner, lid, lseq)),
                     order_updates: Vec::new(),
                     asset_updates: Vec::new(),
                     account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
-                });
+                })?;
             }
             for art in self.deeds.values() {
-                out.push(WalRecord::UpsertDeedOrEndorsement {
+                emit(WalRecord::UpsertDeedOrEndorsement {
                     tx_id: anchor_tx,
                     deed: Some(art.clone()),
                     endorsement: None,
                     account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
-                });
+                })?;
             }
             for att in self.endorsements.values() {
-                out.push(WalRecord::UpsertDeedOrEndorsement {
+                emit(WalRecord::UpsertDeedOrEndorsement {
                     tx_id: anchor_tx,
                     deed: None,
                     endorsement: Some(att.clone()),
                     account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
-                });
+                })?;
             }
             for prop in self.polls.values() {
-                out.push(WalRecord::UpsertGovOrShield {
+                emit(WalRecord::UpsertGovOrShield {
                     tx_id: anchor_tx,
                     poll: Some(prop.clone()),
                     delegate_update: None,
                     shield: None,
                     account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
-                });
+                })?;
             }
             for (&del, &delegate) in &self.poll_delegations {
-                out.push(WalRecord::UpsertGovOrShield {
+                emit(WalRecord::UpsertGovOrShield {
                     tx_id: anchor_tx,
                     poll: None,
                     delegate_update: Some((del, delegate)),
                     shield: None,
                     account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
-                });
+                })?;
             }
             for sh in self.deposit_filters.values() {
-                out.push(WalRecord::UpsertGovOrShield {
+                emit(WalRecord::UpsertGovOrShield {
                     tx_id: anchor_tx,
                     poll: None,
                     delegate_update: None,
                     shield: Some(sh.clone()),
                     account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
-                });
+                })?;
             }
         }
         // `SnapshotPqPool` requires no anchor transaction ID; emit it in its exact canonical slot
@@ -403,26 +443,44 @@ impl LedgerState {
             let root_chunks: Vec<&[Hash32]> = rolling_roots.chunks(1024).collect();
             let records = note_chunks.len().max(root_chunks.len()).max(1);
             for i in 0..records {
-                out.push(WalRecord::SnapshotPqPool {
+                emit(WalRecord::SnapshotPqPool {
                     nullifiers: Vec::new(),
                     notes: note_chunks.get(i).map_or(Vec::new(), |c| c.to_vec()),
                     roots: root_chunks.get(i).map_or(Vec::new(), |c| c.to_vec()),
                     frontier: self.pq_pool_frontier.clone(),
                     pool_balance: self.pq_pool_balance,
-                });
+                })?;
             }
+        }
+        // Emit any pending intra-epoch live root (`S3-08`, `CR-06`) separately so it restores into
+        // `pq_pool_live_root` + `pq_pool_roots` + its dedicated `PQ_POOL_LIVE_ROOT` leaf without
+        // occupying an extra slot in the `4,096`-epoch seal anchor ring (`pq_pool_recent_roots`).
+        if let Some(live_root) = self.pq_pool_live_root
+            && !self.pq_pool_frozen_era_roots.contains(&live_root)
+        {
+            emit(WalRecord::SetPqPoolLiveRoot { root: live_root })?;
         }
         // Emit decoupled shielded-pool metadata (`total_notes`, `active_era`, `note_acc`,
         // `backup_root_384`, retired era roots, revival nullifiers) AFTER `SnapshotPqPool` so
         // replay sets exact `pq_pool_total_notes` even when old notes were pruned from hot RAM.
-        self.push_pq_pool_meta_snapshot(&mut out);
+        self.push_pq_pool_meta_snapshot(&mut sub_buf);
+        flush_sub(&mut sub_buf, &mut emit)?;
+        // Emit the active-era incremental `O(32)` clean-origin `NoteFrontier` (`CR-05`, `RA1-L4`)
+        // AFTER `SnapshotPqPool` + `SetPqPoolMeta` whenever either `pq_pool_clean_frontier` OR
+        // `pq_pool_notes` is non-empty, so an explicitly cleared clean frontier round-trips with
+        // identical `state_merkle_root()` after `SnapshotPqPool` replays its hot notes.
+        if !self.pq_pool_clean_frontier.is_empty() || !self.pq_pool_notes.is_empty() {
+            emit(WalRecord::SetPqPoolCleanFrontier {
+                frontier: self.pq_pool_clean_frontier.clone(),
+            })?;
+        }
         if let Some(anchor_tx) = anchor {
             for pool in self.liquidity_pools.values() {
                 if pool.total_lp_shares > 0 || !pool.reserve_xcr.is_zero() || pool.reserve_asset > 0
                 {
                     match pool.curve {
                         xcr_contracts::amm_pools::PoolCurve::ConstantProduct => {
-                            out.push(WalRecord::UpsertLiquidityPool {
+                            emit(WalRecord::UpsertLiquidityPool {
                                 tx_id: anchor_tx,
                                 pool: Some(pool.clone()),
                                 lp_updates: Vec::new(),
@@ -430,10 +488,10 @@ impl LedgerState {
                                 asset_updates: Vec::new(),
                                 account_updates: Vec::new(),
                                 fee_burned: Amount::ZERO,
-                            });
+                            })?;
                         }
                         xcr_contracts::amm_pools::PoolCurve::StableSwap { .. } => {
-                            out.push(WalRecord::UpsertLiquidityPoolV2 {
+                            emit(WalRecord::UpsertLiquidityPoolV2 {
                                 tx_id: anchor_tx,
                                 pool: Some(pool.clone()),
                                 lp_updates: Vec::new(),
@@ -441,50 +499,60 @@ impl LedgerState {
                                 asset_updates: Vec::new(),
                                 account_updates: Vec::new(),
                                 fee_burned: Amount::ZERO,
-                            });
+                            })?;
                         }
                     }
                 }
             }
-            let live_lp: Vec<(Address, Hash32, u64)> = self
-                .amm_lp_shares
-                .iter()
-                .filter(|&(_, &s)| s > 0)
-                .map(|(&(o, aid), &s)| (o, aid, s))
-                .collect();
-            for chunk in live_lp.chunks(32) {
-                out.push(WalRecord::UpsertLiquidityPool {
+            let mut lp_chunk: Vec<(Address, Hash32, u128)> = Vec::with_capacity(CONTRACT_CHUNK);
+            for (&(o, aid), &s) in self.amm_lp_shares.iter().filter(|&(_, &s)| s > 0) {
+                lp_chunk.push((o, aid, s));
+                if lp_chunk.len() == CONTRACT_CHUNK {
+                    emit(WalRecord::UpsertLiquidityPool {
+                        tx_id: anchor_tx,
+                        pool: None,
+                        lp_updates: core::mem::take(&mut lp_chunk),
+                        order_updates: Vec::new(),
+                        asset_updates: Vec::new(),
+                        account_updates: Vec::new(),
+                        fee_burned: Amount::ZERO,
+                    })?;
+                    lp_chunk.reserve(CONTRACT_CHUNK);
+                }
+            }
+            if !lp_chunk.is_empty() {
+                emit(WalRecord::UpsertLiquidityPool {
                     tx_id: anchor_tx,
                     pool: None,
-                    lp_updates: chunk.to_vec(),
+                    lp_updates: lp_chunk,
                     order_updates: Vec::new(),
                     asset_updates: Vec::new(),
                     account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
-                });
+                })?;
             }
             for (feed, reps) in &self.price_feeds {
                 for (&rep, &(price, ts)) in reps {
-                    out.push(WalRecord::UpsertPriceOrFreeTransfer {
+                    emit(WalRecord::UpsertPriceOrFreeTransfer {
                         tx_id: anchor_tx,
                         oracle_report: Some((feed.clone(), rep, price, ts)),
                         free_slot: None,
                         account_updates: Vec::new(),
                         fee_burned: Amount::ZERO,
-                    });
+                    })?;
                 }
             }
             for (&(snd, day), &used) in &self.free_transfers_used_today {
-                out.push(WalRecord::UpsertPriceOrFreeTransfer {
+                emit(WalRecord::UpsertPriceOrFreeTransfer {
                     tx_id: anchor_tx,
                     oracle_report: None,
                     free_slot: Some((snd, day, used)),
                     account_updates: Vec::new(),
                     fee_burned: Amount::ZERO,
-                });
+                })?;
             }
             for cl in self.held_payments.values().filter(|c| !c.closed) {
-                out.push(WalRecord::UpsertHeldFundsOrBurn {
+                emit(WalRecord::UpsertHeldFundsOrBurn {
                     tx_id: anchor_tx,
                     held_payment: Some(cl.clone()),
                     drop_entry: None,
@@ -493,11 +561,19 @@ impl LedgerState {
                     asset_updates: Vec::new(),
                     account_updates: Vec::new(),
                     total_burned_delta: Amount::ZERO,
-                });
+                })?;
             }
-            self.offline_allowance_snapshot(anchor_tx, &mut out);
+            for a in self.offline_allowances.values().filter(|a| !a.closed) {
+                emit(WalRecord::UpsertOfflineAllowance {
+                    tx_id: anchor_tx,
+                    allowance: a.clone(),
+                    auto_onboard_account: None,
+                    account_updates: Vec::new(),
+                    fee_burned: Amount::ZERO,
+                })?;
+            }
             for rp in self.drops.values().filter(|r| r.remaining_claims > 0) {
-                out.push(WalRecord::UpsertHeldFundsOrBurn {
+                emit(WalRecord::UpsertHeldFundsOrBurn {
                     tx_id: anchor_tx,
                     held_payment: None,
                     drop_entry: Some(rp.clone()),
@@ -506,11 +582,11 @@ impl LedgerState {
                     asset_updates: Vec::new(),
                     account_updates: Vec::new(),
                     total_burned_delta: Amount::ZERO,
-                });
+                })?;
             }
             for (&(owner, _), &(pk, role, bind_id)) in &self.role_proxies {
                 if role > 0 {
-                    out.push(WalRecord::UpsertRestrictedKey {
+                    emit(WalRecord::UpsertRestrictedKey {
                         tx_id: anchor_tx,
                         proxy_bind: Some((owner, pk, role, bind_id)),
                         poll: None,
@@ -518,40 +594,230 @@ impl LedgerState {
                         asset_updates: Vec::new(),
                         account_updates: Vec::new(),
                         fee_burned: Amount::ZERO,
-                    });
+                    })?;
                 }
             }
-            out.extend(self.trade_key_snapshot(anchor_tx));
-            out.extend(self.cancellable_send_snapshot(anchor_tx));
-            self.push_copilot_snapshot(anchor_tx, &mut out);
-            self.push_milestone_pledge_snapshot(anchor_tx, &mut out);
-            self.push_recurring_mandate_snapshot(anchor_tx, &mut out);
+            for key in self.trade_keys.values() {
+                emit(WalRecord::UpsertTradeKey {
+                    tx_id: anchor_tx,
+                    key: key.clone(),
+                    order_updates: Vec::new(),
+                    asset_updates: Vec::new(),
+                    account_updates: Vec::new(),
+                    fee_burned: Amount::ZERO,
+                })?;
+            }
+            for send in self.cancellable_sends.values().filter(|s| s.is_pending()) {
+                emit(WalRecord::UpsertCancellableSend {
+                    tx_id: anchor_tx,
+                    send: send.clone(),
+                    account_updates: Vec::new(),
+                    fee_burned: Amount::ZERO,
+                })?;
+            }
+            for &copilot in self.cancel_copilots.values() {
+                emit(WalRecord::UpsertCopilot {
+                    tx_id: anchor_tx,
+                    copilot,
+                    account_updates: Vec::new(),
+                    fee_burned: Amount::ZERO,
+                })?;
+            }
+            for pledge in self.milestone_pledges.values().filter(|p| p.is_live()) {
+                emit(WalRecord::UpsertMilestonePledge {
+                    tx_id: anchor_tx,
+                    pledge: pledge.clone(),
+                    account_updates: Vec::new(),
+                    fee_burned: Amount::ZERO,
+                })?;
+            }
+            for mandate in self.recurring_mandates.values().filter(|m| !m.closed) {
+                emit(WalRecord::UpsertRecurringMandate {
+                    tx_id: anchor_tx,
+                    mandate: mandate.clone(),
+                    account_updates: Vec::new(),
+                    fee_burned: Amount::ZERO,
+                })?;
+            }
         }
-        self.push_guardian_snapshot(anchor, &mut out);
-        self.push_family_snapshot(anchor, &mut out);
-        self.push_legacy_snapshot(&mut out);
-        self.push_estate_escrow_snapshot(&mut out);
-        self.push_key_record_snapshot(&mut out);
-        self.push_archive_snapshot(&mut out);
-        self.push_release_handover_snapshot(&mut out);
-        self.push_fee_year_snapshot(&mut out);
-        self.push_work_rate_snapshot(&mut out);
-        self.push_forwarding_phi_snapshot(&mut out);
-        self.push_extensions_snapshot(&mut out);
-        self.push_extension_locked_snapshot(&mut out);
-        self.push_cross_shard_locked_snapshot(&mut out);
-        self.push_holder_proposal_snapshots_snapshot(&mut out);
-        self.push_swap_offers_snapshot(&mut out);
-        self.push_state_bond_locks_snapshot(&mut out);
-        self.push_compacted_legacies_snapshot(&mut out);
-        self.push_epoch_difficulty_snapshot(&mut out);
-        self.push_lane_fee_market_snapshot(&mut out);
-        self.push_finalized_tx_order_snapshot(&mut out);
-        self.push_dust_swept_dripped_snapshot(&mut out);
-        self.push_pq_pool_sunset_snapshot(&mut out);
-        self.push_pq_pool_backup_frontier_384_snapshot(&mut out);
-        self.push_agent_quotas_snapshot(&mut out);
+        if let Some(anchor_tx) = anchor {
+            for &key in self.guardian_keys.values() {
+                emit(WalRecord::UpsertGuardianKey {
+                    tx_id: anchor_tx,
+                    key,
+                })?;
+            }
+            for &limits in self.limited_key_limits.values() {
+                emit(WalRecord::UpsertLimitedKeyLimits {
+                    tx_id: anchor_tx,
+                    limits,
+                })?;
+            }
+        }
+        for notes in self.limited_key_spends.values() {
+            for &n in notes.iter().rev() {
+                emit(WalRecord::LimitedKeySpendNote(n))?;
+            }
+        }
+        for (&owner, state) in &self.legacy_states {
+            emit(WalRecord::UpsertLegacyState {
+                owner,
+                state: state.clone(),
+            })?;
+        }
+        for (&owner, escrow) in &self.estate_escrows {
+            emit(WalRecord::UpsertEstateEscrow {
+                owner,
+                escrow: escrow.clone(),
+            })?;
+        }
+        for (&address, &record) in &self.key_records {
+            emit(WalRecord::SetKeyRecord {
+                tx_id: None,
+                address,
+                record,
+                fee_burned: Amount::ZERO,
+                account_updates: Vec::new(),
+            })?;
+        }
+        self.push_archive_snapshot(&mut sub_buf);
+        flush_sub(&mut sub_buf, &mut emit)?;
+        self.push_release_handover_snapshot(&mut sub_buf);
+        flush_sub(&mut sub_buf, &mut emit)?;
+        self.push_fee_year_snapshot(&mut sub_buf);
+        flush_sub(&mut sub_buf, &mut emit)?;
+        self.push_work_rate_snapshot(&mut sub_buf);
+        flush_sub(&mut sub_buf, &mut emit)?;
+        self.push_forwarding_phi_snapshot(&mut sub_buf);
+        flush_sub(&mut sub_buf, &mut emit)?;
+        for &entry in self.extensions.values() {
+            emit(WalRecord::RecordExtensionEntry { entry })?;
+        }
+        for (&(extension_id, asset_id), &amount) in &self.extension_locked {
+            if !amount.is_zero() {
+                emit(WalRecord::SetExtensionLocked {
+                    extension_id,
+                    asset_id,
+                    amount,
+                })?;
+            }
+        }
+        for (&(source_shard, dest_shard, asset_id), &locked_bits) in &self.cross_shard_locked {
+            if locked_bits > 0 {
+                emit(WalRecord::SetCrossShardLocked {
+                    source_shard,
+                    dest_shard,
+                    asset_id,
+                    locked_bits,
+                })?;
+            }
+        }
+        for (&version, &snapshot) in &self.holder_proposal_snapshots {
+            emit(WalRecord::SetHolderProposalSnapshot { version, snapshot })?;
+        }
+        for offer in self.swap_offers.values() {
+            emit(WalRecord::UpsertSwapOffer {
+                offer: offer.clone(),
+            })?;
+        }
+        for (&object_id, &locked_bond_bits) in &self.state_bond_locks {
+            if locked_bond_bits > 0 {
+                if let Some(&owner) = self.state_bond_lock_owners.get(&object_id) {
+                    emit(WalRecord::SetStateBondLockWithOwner {
+                        object_id,
+                        owner,
+                        locked_bond_bits,
+                    })?;
+                } else {
+                    emit(WalRecord::SetStateBondLock {
+                        object_id,
+                        locked_bond_bits,
+                    })?;
+                }
+            }
+        }
+        if self.compacted_legacy_count > 0 {
+            emit(WalRecord::SetCompactedLegacies {
+                compacted_root: self.compacted_legacy_root,
+                compacted_count: self.compacted_legacy_count,
+            })?;
+        }
+        if self.last_epoch_difficulty_q8 > 0 {
+            emit(WalRecord::SetEpochDifficulty {
+                difficulty_q8: self.last_epoch_difficulty_q8,
+            })?;
+        }
+        if let Some(market) = self.lane_fee_market {
+            emit(WalRecord::SetLaneFeeMarket { market })?;
+        }
+        let mut tx_order_chunk: Vec<(xcr_primitives::EpochId, Hash32)> = Vec::new();
+        for &(epoch, tx_id) in self.finalized_tx_order.iter() {
+            if self.finalized_txs.contains(&tx_id) && !self.spent_nullifiers.contains(&tx_id) {
+                tx_order_chunk.push((epoch, tx_id));
+                if tx_order_chunk.len() == crate::wal_record::MAX_FINALIZED_TX_ORDER_PER_RECORD {
+                    emit(WalRecord::RestoreFinalizedTxOrder {
+                        entries: core::mem::take(&mut tx_order_chunk),
+                    })?;
+                }
+            }
+        }
+        if !tx_order_chunk.is_empty() {
+            emit(WalRecord::RestoreFinalizedTxOrder {
+                entries: tx_order_chunk,
+            })?;
+        }
+        if self.dust_swept_dripped_bits > 0 {
+            emit(WalRecord::SetDustSweptDripped {
+                dust_swept_dripped_bits: self.dust_swept_dripped_bits,
+            })?;
+        }
+        if let Some(sunset) = self.pq_pool_sunset {
+            emit(WalRecord::SetPqPoolSunset { sunset })?;
+        }
+        if !self.pq_pool_backup_frontier_384.is_empty() {
+            emit(WalRecord::SetPqPoolBackupFrontier384 {
+                frontier: self.pq_pool_backup_frontier_384.clone(),
+            })?;
+        }
+        for (&(owner, _), policy) in &self.agent_quota_policies {
+            emit(WalRecord::UpsertAgentQuotaPolicy {
+                tx_id: None,
+                owner,
+                policy: policy.clone(),
+                account_updates: Vec::new(),
+                fee_burned: Amount::ZERO,
+            })?;
+        }
+        for (&(owner, agent), &(epoch, epoch_spent_bits)) in &self.agent_quota_epoch_spends {
+            if epoch_spent_bits > 0 {
+                emit(WalRecord::RecordAgentQuotaSpend {
+                    tx_id: None,
+                    owner,
+                    agent,
+                    epoch,
+                    epoch_spent_bits,
+                    account_updates: Vec::new(),
+                    fee_burned: Amount::ZERO,
+                })?;
+            }
+        }
 
+        Ok(())
+    }
+
+    /// Serializes every contract and state-extension subsystem into canonical [`WalRecord`]s.
+    ///
+    /// Delegates directly to [`Self::for_each_contract_snapshot_record`] so streaming and
+    /// materialized snapshots are guaranteed bit-identical (`HI-16` / `DM-A3`).
+    pub fn contract_snapshot_records(&self, anchor: Option<Hash32>) -> Vec<WalRecord> {
+        let mut out = Vec::new();
+        let Ok(()) = self.for_each_contract_snapshot_record(
+            anchor,
+            |rec| -> Result<(), core::convert::Infallible> {
+                out.push(rec);
+                Ok(())
+            },
+        );
         out
     }
 
@@ -575,7 +841,7 @@ trait DebitStateLookup {
         self.account(addr).is_some()
     }
     fn asset_balance(&self, owner: &Address, asset_id: &Hash32) -> u64;
-    fn lp_shares(&self, owner: &Address, asset_id: &Hash32) -> u64;
+    fn lp_shares(&self, owner: &Address, asset_id: &Hash32) -> u128;
     fn order_is_open(&self, order_id: &Hash32) -> bool;
     fn swap_offer(&self, offer_id: &Hash32) -> Option<&AtomicSwapOffer>;
     fn extension(&self, extension_id: &Hash32) -> Option<&ExtensionRegistryEntry>;
@@ -597,7 +863,7 @@ impl DebitStateLookup for LedgerState {
     }
 
     #[inline]
-    fn lp_shares(&self, owner: &Address, asset_id: &Hash32) -> u64 {
+    fn lp_shares(&self, owner: &Address, asset_id: &Hash32) -> u128 {
         self.amm_lp_shares
             .get(&(*owner, *asset_id))
             .copied()
@@ -636,7 +902,7 @@ struct DebitOverlay<'a> {
     base: &'a LedgerState,
     accounts: BTreeMap<Address, Option<StoredAccount>>,
     asset_balances: BTreeMap<(Address, Hash32), u64>,
-    amm_lp_shares: BTreeMap<(Address, Hash32), u64>,
+    amm_lp_shares: BTreeMap<(Address, Hash32), u128>,
     book_orders: BTreeMap<Hash32, bool>,
     swap_offers: BTreeMap<Hash32, Option<AtomicSwapOffer>>,
     extensions: BTreeMap<Hash32, ExtensionRegistryEntry>,
@@ -1036,7 +1302,13 @@ impl<'a> DebitOverlay<'a> {
             | WalRecord::SetPqPoolBackupFrontier384 { .. }
             | WalRecord::SetRevivedAccountNonces { .. }
             | WalRecord::SetHolderProposalSnapshot { .. }
-            | WalRecord::SetCrossShardLocked { .. } => {}
+            | WalRecord::SetCrossShardLocked { .. }
+            | WalRecord::RecordHolderSignal { .. }
+            | WalRecord::SetPqPoolLiveRoot { .. }
+            | WalRecord::CompactSettledLegacy { .. }
+            | WalRecord::PruneFreeTransfersBeforeDay { .. }
+            | WalRecord::CompactRetiredEra { .. }
+            | WalRecord::SetPqPoolCleanFrontier { .. } => {}
         }
     }
 }
@@ -1056,7 +1328,7 @@ impl DebitStateLookup for DebitOverlay<'_> {
             .unwrap_or_else(|| self.base.asset_balance(owner, asset_id))
     }
 
-    fn lp_shares(&self, owner: &Address, asset_id: &Hash32) -> u64 {
+    fn lp_shares(&self, owner: &Address, asset_id: &Hash32) -> u128 {
         self.amm_lp_shares
             .get(&(*owner, *asset_id))
             .copied()
@@ -1397,7 +1669,13 @@ fn collect_debited_accounts<S: DebitStateLookup>(
         | WalRecord::SetPqPoolBackupFrontier384 { .. }
         | WalRecord::SetRevivedAccountNonces { .. }
         | WalRecord::SetHolderProposalSnapshot { .. }
-        | WalRecord::SetCrossShardLocked { .. } => {}
+        | WalRecord::SetCrossShardLocked { .. }
+        | WalRecord::RecordHolderSignal { .. }
+        | WalRecord::SetPqPoolLiveRoot { .. }
+        | WalRecord::CompactSettledLegacy { .. }
+        | WalRecord::PruneFreeTransfersBeforeDay { .. }
+        | WalRecord::CompactRetiredEra { .. }
+        | WalRecord::SetPqPoolCleanFrontier { .. } => {}
     }
 }
 
@@ -1923,6 +2201,8 @@ mod tests {
                 tx_id: hash_u64(121),
                 pool: Some(StoredLiquidityPool {
                     asset_id: asset,
+                    base_asset_id: Hash32::ZERO,
+                    fee_bps: 30,
                     reserve_xcr: Amount::from_bits(50_000),
                     reserve_asset: 500,
                     total_lp_shares: 1_000,

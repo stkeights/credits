@@ -410,7 +410,7 @@ impl SealCertificate {
     /// Whether precommits in this certificate holding more than a third of `committee`'s weight
     /// attest `commitment`.
     ///
-    /// - For [`StateCommitment::V1_256(h)`]: checks `wide_state_commitment.is_none() && p.state_root == *h`
+    /// - For [`StateCommitment::V1_256`]`(h)`: checks `wide_state_commitment.is_none() && p.state_root == *h`
     ///   (and `!commitment.is_zero()`).
     /// - For [`StateCommitment::V2_384`] / [`StateCommitment::V3_512`]: checks
     ///   `p.wide_state_commitment == Some(*commitment)` (and `!commitment.is_zero()`).

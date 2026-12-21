@@ -676,3 +676,121 @@ fn pool_innocence_pq128_roundtrips_and_rejects_suite_downgrade() {
     assert!(verify_pool_innocence(&CHAIN, &tx_pq128, &poi_sha256, clean.roots()).is_ok());
     assert!(verify_pool_innocence_pq128(&CHAIN, &tx_pq128, &poi_sha256, clean.roots()).is_err());
 }
+
+#[test]
+fn carry_forward_indexed_delta_and_clean_era_rotation_work_end_to_end() {
+    use xcr_stark_circuits::association_set_proof::{CleanSetDelta, EraPoolIndex};
+    use xcr_stark_circuits::pool_tx::build_pool_tx;
+
+    let alice = SpendingKey::from_seed(&[0xf1; 32]);
+    let bob = SpendingKey::from_seed(&[0xf2; 32]);
+    let mut tree = NoteTree::new();
+    let mut era_index = EraPoolIndex::new(0).unwrap();
+
+    let (note, enc) = create_note(&alice.address(), 1_000, b"indexed", &[0xf3; 32]).unwrap();
+    let pos = tree.append(enc.cm).unwrap() as u32;
+    assert_eq!(era_index.append(&enc.cm), Ok(pos));
+
+    // Depth-32 era-scoped publisher & follower synchronized strictly via compact XCSD1 deltas.
+    let mut publisher = CleanSet::for_era_depth_32();
+    let mut follower = CleanSet::for_era_depth_32();
+    let init_delta = publisher
+        .try_add_notes_in_era_delta(0, &[(enc.cm, pos)])
+        .unwrap()
+        .expect("initial clean deposit delta");
+    let init_wire = init_delta.try_to_bytes().unwrap();
+    follower
+        .apply_delta(&CleanSetDelta::from_bytes(&init_wire).unwrap())
+        .unwrap();
+    assert_eq!(follower.root(), publisher.root());
+
+    let leaf = publisher.leaf(&enc.cm, pos).unwrap();
+    assert_eq!(leaf.siblings.len(), 32);
+
+    let inp = SpendInput {
+        note,
+        position: pos,
+        path: tree.path(u64::from(pos)).unwrap(),
+        ask: alice.ask,
+        nk: alice.nk,
+    };
+    let out = create_note(&bob.address(), 990, b"bob-out", &[0xf4; 32]).unwrap();
+    let anchor = tree.root();
+    let tx = build_pool_tx(
+        &CHAIN,
+        anchor,
+        std::slice::from_ref(&inp),
+        std::slice::from_ref(&out),
+        10,
+        None,
+        None,
+        [0xf5; 32],
+    )
+    .unwrap();
+    let poi = prove_pool_innocence(
+        &CHAIN,
+        &tx,
+        std::slice::from_ref(&inp),
+        std::slice::from_ref(&leaf),
+        publisher.root(),
+        [0xf6; 32],
+    )
+    .unwrap();
+    let tx_id = tx.tx_id(&CHAIN);
+
+    // Before output is indexed in `era_index`, `carry_forward_indexed` rejects OutputNotInPool.
+    assert_eq!(
+        publisher.carry_forward_indexed(&CHAIN, &tx, &poi, &anchor, &tx_id, &era_index),
+        Err(CarryError::OutputNotInPool)
+    );
+
+    // Settle output into pool tree & indexed era map: `carry_forward_indexed_delta` succeeds
+    // in O(log N) lookup and emits an XCSD1 delta that brings `follower` to the identical root!
+    let out_pos = tree.append(tx.outputs[0].cm).unwrap() as u32;
+    assert_eq!(era_index.append(&tx.outputs[0].cm), Ok(out_pos));
+
+    let carry_delta = publisher
+        .carry_forward_indexed_delta(&CHAIN, &tx, &poi, &anchor, &tx_id, &era_index)
+        .unwrap()
+        .expect("carry-forward emits XCSD1 delta");
+    assert_eq!(carry_delta.added_leaves.len(), 1);
+    assert_eq!(carry_delta.carried_nullifiers, tx.nullifiers);
+    assert_eq!(carry_delta.carried_tx_ids, vec![tx_id]);
+
+    let carry_wire = carry_delta.try_to_bytes().unwrap();
+    assert_eq!(
+        follower.apply_delta(&CleanSetDelta::from_bytes(&carry_wire).unwrap()),
+        Ok(1)
+    );
+    assert_eq!(follower.root(), publisher.root());
+    assert!(follower.contains(&tx.outputs[0].cm, out_pos));
+
+    // Idempotent re-delivery returns Ok(None) without double-appending.
+    assert_eq!(
+        publisher
+            .carry_forward_indexed_delta(&CHAIN, &tx, &poi, &anchor, &tx_id, &era_index)
+            .unwrap(),
+        None
+    );
+
+    // Rotate clean era on publisher: pre-rotation PoI (against earlier era-0 root) still verifies
+    // against `accepted_roots()`, while anti-replay `carried_nullifiers` persists across rotation!
+    let pre_carry_root = init_delta.new_root;
+    let (new_era, frozen_root) = publisher.rotate_era().unwrap();
+    assert_eq!(new_era, 1);
+    assert_eq!(
+        verify_pool_innocence(&CHAIN, &tx, &poi, &publisher.accepted_roots()),
+        Ok(())
+    );
+    assert_eq!(publisher.frozen_era_roots(), &[pre_carry_root, frozen_root]);
+
+    // Ambiguous duplicate output in `EraPoolIndex` fails closed with AmbiguousOutput.
+    let mut dup_index = era_index.clone();
+    dup_index.append(&tx.outputs[0].cm).unwrap();
+    let mut fresh_pub = CleanSet::for_era_depth_32();
+    fresh_pub.try_add_notes_in_era(0, &[(enc.cm, pos)]).unwrap();
+    assert_eq!(
+        fresh_pub.carry_forward_indexed(&CHAIN, &tx, &poi, &anchor, &tx_id, &dup_index),
+        Err(CarryError::AmbiguousOutput)
+    );
+}

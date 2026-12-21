@@ -64,7 +64,7 @@ use alloc::vec::Vec;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegacySweepStatement {
     pub root: Digest,
-    /// The note-tree era `root` belongs to (as in [`SpendStatement::era`]).
+    /// The note-tree era `root` belongs to (as in [`super::SpendStatement::era`]).
     pub era: u32,
     pub owner: Digest,
     pub lk: Digest,
@@ -593,6 +593,7 @@ pub fn prove_legacy_sweep_in_era(
     seed: [u8; 32],
 ) -> Result<(LegacySweepStatement, StarkProof), StarkError> {
     let (air, t) = legacy_sweep_trace_in_era(era, root, inputs, zero_output, binding)?;
+    let t = crate::pool::ZeroizeMatrix(t);
     let proof = xcr_stark::prove(&air, &t, &StarkParams::DEFAULT, seed)?;
     Ok((air.statement, proof))
 }
@@ -619,6 +620,7 @@ pub fn prove_legacy_sweep_pq128_in_era(
     seed: [u8; 32],
 ) -> Result<(LegacySweepStatement, StarkProof384), StarkError> {
     let (air, t) = legacy_sweep_trace_in_era(era, root, inputs, zero_output, binding)?;
+    let t = crate::pool::ZeroizeMatrix(t);
     let proof = xcr_stark::prove_384(&air, &t, &StarkParams::PQ_128, seed)?;
     Ok((air.statement, proof))
 }

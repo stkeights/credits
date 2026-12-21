@@ -881,27 +881,6 @@ impl ForsFewTimePublicKey {
     }
 }
 
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `ForsFewTimePublicKey` (docs/NAMING_MIGRATION.md)"
-)]
-pub type ForsStatelessPublicKey = ForsFewTimePublicKey;
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `ForsFewTimeSignature` (docs/NAMING_MIGRATION.md)"
-)]
-pub type ForsStatelessSignature = ForsFewTimeSignature;
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "FORS is few-time (NOT stateless); renamed to `ForsFewTimeKeypair` (docs/NAMING_MIGRATION.md)"
-)]
-pub type ForsStatelessKeypair = ForsFewTimeKeypair;
-// xcr-rename: keep-end
-
 #[cfg(test)]
 mod tests {
     use super::*;

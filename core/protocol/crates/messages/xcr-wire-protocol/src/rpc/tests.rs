@@ -1639,4 +1639,405 @@ mod wave_b2_rpc_hardening_tests {
         assert_eq!(raw_fee.len(), fee_resp.encoded_size_hint());
         assert_eq!(NodeRpcResponse::decode(&raw_fee), Some(fee_resp));
     }
+
+    #[test]
+    fn xomi_pool_note_omr_item_round_trips_production_and_rejects_toy_params() {
+        use xcr_crypto::omr::{
+            OMR_TAG_BYTES, OMR_TAG_KEM_CT_BYTES, OmrClue, OmrItem, OmrParams, OmrPayloadTag,
+        };
+        use xcr_crypto::x25519_basepoint;
+
+        let eph_pk = x25519_basepoint(&[0x42; 32]);
+        assert!(xcr_crypto::is_canonical_high_order_x25519_point(&eph_pk));
+
+        let make_item = |params: &OmrParams| OmrItem {
+            clue: OmrClue {
+                a: (0..params.pvw_n)
+                    .map(|i| ((i as u64 * 7 + 3) % params.bfv.t) as u16)
+                    .collect(),
+                b: (0..params.pvw_ell)
+                    .map(|i| ((i as u64 * 11 + 5) % params.bfv.t) as u16)
+                    .collect(),
+            },
+            payload: vec![0x5a; 64],
+            tag: OmrPayloadTag {
+                ephemeral_pk: eph_pk,
+                kem_ct: vec![0x3c; OMR_TAG_KEM_CT_BYTES],
+                mac: [0x99; OMR_TAG_BYTES],
+            },
+        };
+
+        // 1. Both production profiles round-trip cleanly.
+        for prod in [OmrParams::PRODUCTION, OmrParams::PRODUCTION_LOW_FP] {
+            let item = make_item(&prod);
+            let wire = encode_pool_note_omr_item(&prod, &item).expect("production XOMI encodes");
+            assert_eq!(&wire[..4], &POOL_NOTE_OMR_ITEM_MAGIC);
+            let decoded =
+                decode_pool_note_omr_item(&wire).expect("production XOMI must decode cleanly");
+            assert_eq!(
+                decoded,
+                PoolNoteOmrItemWire {
+                    params: prod,
+                    item: item.clone(),
+                }
+            );
+            // Truncation & trailing garbage are rejected.
+            assert!(decode_pool_note_omr_item(&wire[..wire.len() - 1]).is_none());
+            let mut trailed = wire.clone();
+            trailed.push(0);
+            assert!(decode_pool_note_omr_item(&trailed).is_none());
+            let mut bad_magic = wire.clone();
+            bad_magic[3] = b'R';
+            assert!(decode_pool_note_omr_item(&bad_magic).is_none());
+        }
+
+        // 2. Toy `OmrParams::TEST_FAST` is strictly rejected by BOTH encoder and decoder!
+        let toy_item = make_item(&OmrParams::TEST_FAST);
+        assert!(encode_pool_note_omr_item(&OmrParams::TEST_FAST, &toy_item).is_err());
+        let raw_toy = encode_pool_note_omr_item_checked(&OmrParams::TEST_FAST, &toy_item)
+            .expect("internal framing for toy downgrade test");
+        assert!(
+            decode_pool_note_omr_item(&raw_toy).is_none(),
+            "production XOMI decoder MUST reject toy OmrParams::TEST_FAST"
+        );
+
+        // 3. Low-order / non-canonical X25519 ephemeral_pk rejected on encode & decode!
+        let mut bad_pk_item = make_item(&OmrParams::PRODUCTION);
+        bad_pk_item.tag.ephemeral_pk = [0u8; 32];
+        assert!(encode_pool_note_omr_item(&OmrParams::PRODUCTION, &bad_pk_item).is_err());
+        let valid_wire =
+            encode_pool_note_omr_item(&OmrParams::PRODUCTION, &make_item(&OmrParams::PRODUCTION))
+                .unwrap();
+        let eph_off = valid_wire.len() - (32 + 4 + OMR_TAG_KEM_CT_BYTES + OMR_TAG_BYTES);
+        let mut low_order_wire = valid_wire.clone();
+        low_order_wire[eph_off..eph_off + 32].fill(0);
+        assert!(decode_pool_note_omr_item(&low_order_wire).is_none());
+
+        // 4. Empty payload and wrong kem_ct length rejected!
+        let mut empty_payload = make_item(&OmrParams::PRODUCTION);
+        empty_payload.payload.clear();
+        assert!(encode_pool_note_omr_item(&OmrParams::PRODUCTION, &empty_payload).is_err());
+        let mut bad_kem = make_item(&OmrParams::PRODUCTION);
+        bad_kem.tag.kem_ct.pop();
+        assert!(encode_pool_note_omr_item(&OmrParams::PRODUCTION, &bad_kem).is_err());
+    }
+
+    #[test]
+    fn tag_113_and_119_roundtrip_slh_dsa_256s_multisig_pop_and_hybrid87_bundles() {
+        use xcr_contracts::key_rotation::MAX_MULTISIG_ESCAPE_POP_ENVELOPE_BYTES;
+
+        let addr = Address::from_bytes([11; 32]);
+        let pk = sample_pk(12);
+        let h = Hash32([13; 32]);
+        let amt = Amount::from_credits(2).unwrap();
+
+        // 1. Tag 113 (`RegisterMultisigEscapePolicy`): 8-of-8 SLH-DSA-256s XCRPOP01 bundle
+        //    (`312,946 B` > old `MultisigSig` cap `294,953 B`, <= `369,002 B`).
+        let pop_8_of_8 = vec![0x5A; 312_946];
+        let req_113 = NodeRpcRequest::RegisterMultisigEscapePolicy {
+            account: addr,
+            presented_pubkey: pk,
+            policy_bytes: vec![0x71; 512],
+            fee: amt,
+            multisig_sig_bytes: pop_8_of_8,
+        };
+        let wire_113 = req_113
+            .try_encode()
+            .expect("8-of-8 SLH-DSA-256s XCRPOP01 RegisterMultisigEscapePolicy must encode");
+        assert_eq!(wire_113[0], 113);
+        assert_eq!(wire_113.len(), req_113.encoded_size_hint());
+        assert_eq!(NodeRpcRequest::decode(&wire_113), Some(req_113));
+
+        // Exceeding MAX_MULTISIG_ESCAPE_POP_ENVELOPE_BYTES is rejected cleanly without panicking.
+        let oversized_113 = NodeRpcRequest::RegisterMultisigEscapePolicy {
+            account: addr,
+            presented_pubkey: pk,
+            policy_bytes: vec![0x71; 64],
+            fee: amt,
+            multisig_sig_bytes: vec![0x5A; MAX_MULTISIG_ESCAPE_POP_ENVELOPE_BYTES + 1],
+        };
+        assert!(oversized_113.try_encode().is_err());
+
+        // 2. Tag 119 (`ReviveArchivedAccount`): multi-signer SLH-DSA-256s HybridMultisig
+        //    (`~239 KiB`) + HybridMlDsa87 (`2,624 B`) key bundle.
+        let req_119 = NodeRpcRequest::ReviveArchivedAccount {
+            tx_id: h,
+            archive_root: h,
+            leaf_bytes: vec![0xA1; 256],
+            inclusion_proof_bytes: vec![0xA2; 512],
+            key_bundle_bytes: vec![0xA3; xcr_crypto::HYBRID87_KEY_BUNDLE_BYTES],
+            auth_signature_bytes: vec![0xA4; 239_000],
+            fee: amt,
+        };
+        let wire_119 = req_119.try_encode().expect(
+            "SLH-DSA-256s HybridMultisig + HybridMlDsa87 ReviveArchivedAccount must encode",
+        );
+        assert_eq!(wire_119[0], 119);
+        assert_eq!(wire_119.len(), req_119.encoded_size_hint());
+        assert_eq!(NodeRpcRequest::decode(&wire_119), Some(req_119));
+
+        // Exceeding HYBRID87_KEY_BUNDLE_BYTES is rejected cleanly without panicking.
+        let oversized_kb_119 = NodeRpcRequest::ReviveArchivedAccount {
+            tx_id: h,
+            archive_root: h,
+            leaf_bytes: vec![0xA1; 64],
+            inclusion_proof_bytes: vec![0xA2; 64],
+            key_bundle_bytes: vec![0xA3; xcr_crypto::HYBRID87_KEY_BUNDLE_BYTES + 1],
+            auth_signature_bytes: vec![0xA4; 64],
+            fee: amt,
+        };
+        assert!(oversized_kb_119.try_encode().is_err());
+    }
+
+    #[test]
+    fn cr12_chunked_omr_hi08_u128_lp_burn_md10_omr_put_and_md18_multisig_batch_auction() {
+        let h = Hash32([0x51; 32]);
+        let pk = sample_pk(19);
+        let addr = Address::from_bytes([0x61; 32]);
+        let amt = Amount::from_credits(10).unwrap();
+
+        // 1. CR-12: Chunked production OMR RPC tags (`223`, `224`, `159`, `160`).
+        assert!(!RETIRED_REQUEST_TAGS.contains(&223));
+        assert!(!RETIRED_REQUEST_TAGS.contains(&224));
+        assert!(!RETIRED_RESPONSE_TAGS.contains(&159));
+        assert!(!RETIRED_RESPONSE_TAGS.contains(&160));
+        assert_eq!(MAX_OMR_PARAMS_PROFILE, 1);
+        assert_eq!(
+            omr_params_for_profile(OMR_PARAMS_PROFILE_PRODUCTION),
+            Some(xcr_crypto::omr::OmrParams::PRODUCTION)
+        );
+        assert_eq!(
+            omr_params_for_profile(OMR_PARAMS_PROFILE_PRODUCTION_LOW_FP),
+            Some(xcr_crypto::omr::OmrParams::PRODUCTION_LOW_FP)
+        );
+        // `RA1-C2`: Retired unsafe compact profile `2` and any unknown profile MUST be rejected.
+        assert_eq!(omr_params_for_profile(2), None);
+        assert_eq!(omr_params_for_profile(MAX_OMR_PARAMS_PROFILE + 1), None);
+
+        let submit_chunk = NodeRpcRequest::SubmitOmrHintChunk {
+            hint_id: h,
+            total_bytes: MAX_OMR_COMPRESSED_DK_BYTES as u32,
+            chunk_index: 0,
+            total_chunks: 192,
+            k_max: 64,
+            params_profile: OMR_PARAMS_PROFILE_PRODUCTION_LOW_FP,
+            chunk_data: vec![0xab; OMR_WIRE_CHUNK_BYTES],
+        };
+        let raw_submit = submit_chunk.try_encode().expect("tag 223 encodes");
+        assert_eq!(raw_submit[0], 223);
+        assert_eq!(raw_submit.len(), submit_chunk.encoded_size_hint());
+        assert_eq!(NodeRpcRequest::decode(&raw_submit), Some(submit_chunk));
+
+        // Oversized chunk, invalid chunk_index >= total_chunks, >256 chunks, >96 MiB, bad profile rejected.
+        let oversized_chunk_req = NodeRpcRequest::SubmitOmrHintChunk {
+            hint_id: h,
+            total_bytes: 100,
+            chunk_index: 0,
+            total_chunks: 1,
+            k_max: 4,
+            params_profile: 0,
+            chunk_data: vec![0xab; OMR_WIRE_CHUNK_BYTES + 1],
+        };
+        assert!(oversized_chunk_req.try_encode().is_err());
+        let mut raw_oversized_chunk = vec![223u8];
+        raw_oversized_chunk.extend_from_slice(h.as_bytes());
+        raw_oversized_chunk.extend_from_slice(&100u32.to_le_bytes());
+        raw_oversized_chunk.extend_from_slice(&0u16.to_le_bytes());
+        raw_oversized_chunk.extend_from_slice(&1u16.to_le_bytes());
+        raw_oversized_chunk.extend_from_slice(&4u16.to_le_bytes());
+        raw_oversized_chunk.push(0u8);
+        raw_oversized_chunk.extend_from_slice(&((OMR_WIRE_CHUNK_BYTES + 1) as u32).to_le_bytes());
+        raw_oversized_chunk.resize(raw_oversized_chunk.len() + OMR_WIRE_CHUNK_BYTES + 1, 0xab);
+        assert_eq!(NodeRpcRequest::decode(&raw_oversized_chunk), None);
+
+        for bad_req in [
+            NodeRpcRequest::SubmitOmrHintChunk {
+                hint_id: h,
+                total_bytes: 100,
+                chunk_index: 2,
+                total_chunks: 2,
+                k_max: 4,
+                params_profile: 0,
+                chunk_data: vec![0xab; 16],
+            },
+            NodeRpcRequest::SubmitOmrHintChunk {
+                hint_id: h,
+                total_bytes: (MAX_OMR_COMPRESSED_DK_BYTES as u32) + 1,
+                chunk_index: 0,
+                total_chunks: 1,
+                k_max: 4,
+                params_profile: 0,
+                chunk_data: vec![0xab; 16],
+            },
+            NodeRpcRequest::SubmitOmrHintChunk {
+                hint_id: h,
+                total_bytes: 100,
+                chunk_index: 0,
+                total_chunks: MAX_OMR_HINT_CHUNKS + 1,
+                k_max: 4,
+                params_profile: 0,
+                chunk_data: vec![0xab; 16],
+            },
+            NodeRpcRequest::SubmitOmrHintChunk {
+                hint_id: h,
+                total_bytes: 100,
+                chunk_index: 0,
+                total_chunks: 1,
+                k_max: 4,
+                params_profile: MAX_OMR_PARAMS_PROFILE + 1,
+                chunk_data: vec![0xab; 16],
+            },
+        ] {
+            assert!(bad_req.try_encode().is_err());
+            assert_eq!(NodeRpcRequest::decode(&bad_req.encode()), None);
+        }
+
+        let fetch_chunk = NodeRpcRequest::FetchOmrDigestChunk {
+            epoch: EpochId(777),
+            hint_id: h,
+            chunk_index: 5,
+        };
+        let raw_fetch = fetch_chunk.try_encode().expect("tag 224 encodes");
+        assert_eq!(raw_fetch[0], 224);
+        assert_eq!(NodeRpcRequest::decode(&raw_fetch), Some(fetch_chunk));
+
+        let ack = NodeRpcResponse::OmrHintChunkAck {
+            hint_id: h,
+            accepted: true,
+            complete: true,
+            received_chunks: 12,
+            total_chunks: 12,
+            message: "hint complete".to_owned(),
+        };
+        let raw_ack = ack.try_encode().expect("tag 159 encodes");
+        assert_eq!(raw_ack[0], 159);
+        assert_eq!(NodeRpcResponse::decode(&raw_ack), Some(ack));
+
+        let bad_ack = NodeRpcResponse::OmrHintChunkAck {
+            hint_id: h,
+            accepted: true,
+            complete: true,
+            received_chunks: 11,
+            total_chunks: 12,
+            message: "impossible complete".to_owned(),
+        };
+        assert!(bad_ack.try_encode().is_err());
+        assert_eq!(NodeRpcResponse::decode(&bad_ack.encode()), None);
+
+        let digest_chunk = NodeRpcResponse::OmrDigestChunk {
+            epoch: EpochId(777),
+            hint_id: h,
+            total_bytes: 1_048_576,
+            chunk_index: 1,
+            total_chunks: 2,
+            payload_bytes: 1_280,
+            chunk_data: vec![0xcd; OMR_WIRE_CHUNK_BYTES],
+        };
+        let raw_digest = digest_chunk.try_encode().expect("tag 160 encodes");
+        assert_eq!(raw_digest[0], 160);
+        assert_eq!(NodeRpcResponse::decode(&raw_digest), Some(digest_chunk));
+
+        let empty_digest_chunk = NodeRpcResponse::OmrDigestChunk {
+            epoch: EpochId(777),
+            hint_id: h,
+            total_bytes: 0,
+            chunk_index: 0,
+            total_chunks: 0,
+            payload_bytes: 0,
+            chunk_data: Vec::new(),
+        };
+        assert_eq!(
+            NodeRpcResponse::decode(&empty_digest_chunk.try_encode().unwrap()),
+            Some(empty_digest_chunk)
+        );
+
+        let bad_digest_chunk = NodeRpcResponse::OmrDigestChunk {
+            epoch: EpochId(777),
+            hint_id: h,
+            total_bytes: 100,
+            chunk_index: 2,
+            total_chunks: 2,
+            payload_bytes: 64,
+            chunk_data: vec![0xcd; 16],
+        };
+        assert!(bad_digest_chunk.try_encode().is_err());
+        assert_eq!(NodeRpcResponse::decode(&bad_digest_chunk.encode()), None);
+
+        // 2. HI-08: `PoolLiquidityWithCurve` (tag 103) carries full `u128` LP share burns > u64::MAX!
+        let deep_lp_burn: u128 = u128::from(u64::MAX) + 987_654_321_000;
+        let lp_req = NodeRpcRequest::PoolLiquidityWithCurve {
+            is_remove: true,
+            tx_id: h,
+            provider: addr,
+            provider_pubkey: pk,
+            asset_id: h,
+            xcr_amount: Amount::ZERO,
+            asset_units_or_lp_shares: deep_lp_burn,
+            curve_kind: 1,
+            stableswap_amp: 200,
+            fee: amt,
+            salt: [0x22; 16],
+            signature_bytes: vec![0x33; 65],
+        };
+        let raw_lp = lp_req.try_encode().expect("HI-08 u128 LP burn encodes");
+        assert_eq!(raw_lp[0], 103);
+        assert_eq!(raw_lp.len(), lp_req.encoded_size_hint());
+        assert_eq!(NodeRpcRequest::decode(&raw_lp), Some(lp_req));
+
+        // 3. MD-10: `OmrDigestBytes::put` never panics even on invalid `XCROMR01` payload;
+        //    `try_encode()` returns `Err` and `decode()` strictly rejects it!
+        let bad_omr_resp = NodeRpcResponse::OmrDigestResponse {
+            found: true,
+            hint_id: h,
+            covered_from_epoch: 1,
+            covered_to_epoch: 10,
+            digest_bytes: encode_omr_digest_reply(&h, 1, 10, &[1, 2]),
+        };
+        assert!(bad_omr_resp.try_encode().is_err());
+        let non_panicking_raw = bad_omr_resp.encode();
+        assert_eq!(NodeRpcResponse::decode(&non_panicking_raw), None);
+
+        // 4. MD-18: `ClearBatchAuction` (tag 107) accepts full `HybridMultisig` (`64 KiB + 256 B`)
+        //    signed orders while keeping aggregate clear payloads strictly within gossip limits!
+        let multisig_order = vec![0xee; MAX_SIGNED_BATCH_AUCTION_ORDER_WIRE_BYTES];
+        let clear_multisig = NodeRpcRequest::ClearBatchAuction {
+            asset_id: h,
+            auction_id: h,
+            orders: vec![multisig_order.clone(), multisig_order],
+        };
+        let raw_clear = clear_multisig
+            .try_encode()
+            .expect("MD-18 HybridMultisig ClearBatchAuction encodes");
+        assert_eq!(raw_clear[0], 107);
+        assert!(raw_clear.len() <= crate::p2p::MAX_GOSSIPED_CONTRACT_RPC_BYTES);
+        assert_eq!(NodeRpcRequest::decode(&raw_clear), Some(clear_multisig));
+
+        // 20 compact orders still fit cleanly.
+        let twenty_compact = NodeRpcRequest::ClearBatchAuction {
+            asset_id: h,
+            auction_id: h,
+            orders: vec![vec![0xaa; 5_500]; MAX_BATCH_AUCTION_ORDERS_PER_RPC],
+        };
+        assert_eq!(
+            NodeRpcRequest::decode(&twenty_compact.try_encode().unwrap()),
+            Some(twenty_compact)
+        );
+
+        // Exceeding per-order bound OR aggregate gossip bound fails cleanly without panicking.
+        let oversized_order = NodeRpcRequest::ClearBatchAuction {
+            asset_id: h,
+            auction_id: h,
+            orders: vec![vec![0xff; MAX_SIGNED_BATCH_AUCTION_ORDER_WIRE_BYTES + 1]],
+        };
+        assert!(oversized_order.try_encode().is_err());
+        assert_eq!(NodeRpcRequest::decode(&oversized_order.encode()), None);
+
+        let over_aggregate = NodeRpcRequest::ClearBatchAuction {
+            asset_id: h,
+            auction_id: h,
+            orders: vec![vec![0xee; MAX_SIGNED_BATCH_AUCTION_ORDER_WIRE_BYTES]; 13],
+        };
+        assert!(over_aggregate.try_encode().is_err());
+        assert_eq!(NodeRpcRequest::decode(&over_aggregate.encode()), None);
+    }
 }

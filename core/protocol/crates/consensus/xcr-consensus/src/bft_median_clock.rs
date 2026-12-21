@@ -128,6 +128,57 @@ impl ConsensusClock {
         Some(self.current_mtp_unix)
     }
 
+    /// Advances `current_mtp_unix` from a certified seal and its validator precommit clock
+    /// samples, strictly enforcing [`Self::advance_from_quorum_bounded`] during normal operation
+    /// while resyncing the clock after a certified prolonged blackout (`RA2-CRIT-02`).
+    ///
+    /// - Rejects stale/duplicate epochs (`epoch <= self.last_epoch`) with `None`.
+    /// - **Normal operation** (`certified_seal_time_unix <= self.current_mtp_unix.saturating_add(max(min_step_secs, max_step_secs))`):
+    ///   behaves identically to [`Self::advance_from_quorum_bounded`] — 100% strict
+    ///   `[+min_step_secs, +max_step_secs]` cap with zero loosening.
+    /// - **Certified blackout recovery** (`certified_seal_time_unix > self.current_mtp_unix.saturating_add(max(min_step_secs, max_step_secs))`):
+    ///   computes the deduplicated weighted median from `samples` (falling back to
+    ///   `certified_seal_time_unix` if `samples` does not meet `quorum_threshold`), clamps it to
+    ///   `[certified_seal_time_unix.saturating_sub(max_future_skew_secs).max(self.current_mtp_unix.saturating_add(min_step_secs.max(1))), certified_seal_time_unix.saturating_add(max_future_skew_secs)]`,
+    ///   and advances `self.current_mtp_unix` and `self.last_epoch` so the following epoch
+    ///   resumes normal 60-second cadence immediately.
+    #[allow(clippy::too_many_arguments)]
+    pub fn advance_from_quorum_with_blackout_recovery(
+        &mut self,
+        epoch: EpochId,
+        certified_seal_time_unix: u64,
+        samples: &[ValidatorTimeSample],
+        quorum_threshold: u128,
+        min_step_secs: u64,
+        max_step_secs: u64,
+        max_future_skew_secs: u64,
+    ) -> Option<u64> {
+        if epoch <= self.last_epoch {
+            return None;
+        }
+        let effective_max = max_step_secs.max(min_step_secs);
+        if certified_seal_time_unix <= self.current_mtp_unix.saturating_add(effective_max) {
+            return self.advance_from_quorum_bounded(
+                epoch,
+                samples,
+                quorum_threshold,
+                min_step_secs,
+                max_step_secs,
+            );
+        }
+        let raw_candidate =
+            weighted_median_unix(samples, quorum_threshold).unwrap_or(certified_seal_time_unix);
+        let floor = certified_seal_time_unix
+            .saturating_sub(max_future_skew_secs)
+            .max(self.current_mtp_unix.saturating_add(min_step_secs.max(1)));
+        let ceiling = certified_seal_time_unix
+            .saturating_add(max_future_skew_secs)
+            .max(floor);
+        self.current_mtp_unix = raw_candidate.clamp(floor, ceiling);
+        self.last_epoch = epoch;
+        Some(self.current_mtp_unix)
+    }
+
     /// Advances `current_mtp_unix` from deduplicated validator samples reaching `quorum_threshold`,
     /// clamped to `[+1s, +MAX_CLOCK_STEP_PER_EPOCH_SECS]`.
     pub fn advance_from_quorum(
@@ -433,5 +484,324 @@ mod tests {
             .advance_from_quorum_partition_safe(EpochId(101), &next_spoof, 667)
             .expect("quorum met");
         assert_eq!(single_step, capped + MAX_CLOCK_STEP_PER_EPOCH_SECS);
+    }
+
+    #[test]
+    fn ra2_crit_02_normal_epochs_stay_strictly_clamped_under_blackout_recovery_helper() {
+        const SKEW: u64 = 120;
+        let t0 = 1_800_000_000u64;
+        let mut clk = ConsensusClock::new(t0);
+
+        // 1. Normal +60s epoch behaves identically to `advance_from_quorum_bounded`.
+        let normal_samples = [
+            ValidatorTimeSample {
+                validator: Address::from_bytes([1; 32]),
+                weight: 300,
+                reported_unix: 0, // Byzantine low outlier
+            },
+            ValidatorTimeSample {
+                validator: Address::from_bytes([2; 32]),
+                weight: 400,
+                reported_unix: t0 + 60,
+            },
+            ValidatorTimeSample {
+                validator: Address::from_bytes([3; 32]),
+                weight: 300,
+                reported_unix: u64::MAX, // Byzantine high outlier
+            },
+        ];
+        assert_eq!(
+            clk.advance_from_quorum_with_blackout_recovery(
+                EpochId(1),
+                t0 + 60,
+                &normal_samples,
+                667,
+                1,
+                MAX_CLOCK_STEP_PER_EPOCH_SECS,
+                SKEW,
+            ),
+            Some(t0 + 60)
+        );
+        assert_eq!(clk.current_mtp_unix, t0 + 60);
+        assert_eq!(clk.last_epoch, EpochId(1));
+
+        // 2. Spoofed samples (+24h) on a normal-dated seal (<= prev + 180s) MUST stay strictly
+        //    clamped at `<= prev + 180s` (zero loosening of normal clock step caps!).
+        let spoof_samples = [
+            ValidatorTimeSample {
+                validator: Address::from_bytes([1; 32]),
+                weight: 500,
+                reported_unix: t0 + 86_460,
+            },
+            ValidatorTimeSample {
+                validator: Address::from_bytes([2; 32]),
+                weight: 500,
+                reported_unix: t0 + 90_000,
+            },
+        ];
+        // Test right on the boundary (`certified_seal_time_unix == prev + 180`).
+        let prev = clk.current_mtp_unix;
+        let capped = clk
+            .advance_from_quorum_with_blackout_recovery(
+                EpochId(2),
+                prev + MAX_CLOCK_STEP_PER_EPOCH_SECS,
+                &spoof_samples,
+                667,
+                1,
+                MAX_CLOCK_STEP_PER_EPOCH_SECS,
+                SKEW,
+            )
+            .expect("quorum met");
+        assert_eq!(capped, prev + MAX_CLOCK_STEP_PER_EPOCH_SECS);
+        assert_eq!(clk.last_epoch, EpochId(2));
+
+        // 3. Normal mode rejects insufficient sample quorum without mutating clock state.
+        let sub_quorum = [ValidatorTimeSample {
+            validator: Address::from_bytes([1; 32]),
+            weight: 300,
+            reported_unix: capped + 60,
+        }];
+        assert_eq!(
+            clk.advance_from_quorum_with_blackout_recovery(
+                EpochId(3),
+                capped + 60,
+                &sub_quorum,
+                667,
+                1,
+                MAX_CLOCK_STEP_PER_EPOCH_SECS,
+                SKEW,
+            ),
+            None
+        );
+        assert_eq!(clk.current_mtp_unix, capped);
+        assert_eq!(clk.last_epoch, EpochId(2));
+
+        // 4. Stale/duplicate epochs are rejected in normal mode without mutation.
+        assert_eq!(
+            clk.advance_from_quorum_with_blackout_recovery(
+                EpochId(2),
+                capped + 60,
+                &spoof_samples,
+                667,
+                1,
+                MAX_CLOCK_STEP_PER_EPOCH_SECS,
+                SKEW,
+            ),
+            None
+        );
+        assert_eq!(clk.current_mtp_unix, capped);
+    }
+
+    #[test]
+    fn ra2_crit_02_24h_blackout_recovery_resyncs_clock_and_restores_60s_cadence() {
+        const SKEW: u64 = 120;
+        const MEDIAN_CLOCK_TOLERANCE_SECS: u64 = 30;
+        let t0 = 1_800_000_000u64;
+        let blackout_secs = 86_400u64; // 24-hour blackout
+        let t_recovery = t0 + blackout_secs;
+
+        let recovery_samples = [
+            ValidatorTimeSample {
+                validator: Address::from_bytes([1; 32]),
+                weight: 300,
+                reported_unix: 0, // Byzantine low outlier
+            },
+            ValidatorTimeSample {
+                validator: Address::from_bytes([2; 32]),
+                weight: 400,
+                reported_unix: t_recovery + 60, // End-of-recovery-epoch precommit time
+            },
+            ValidatorTimeSample {
+                validator: Address::from_bytes([3; 32]),
+                weight: 300,
+                reported_unix: u64::MAX, // Byzantine high outlier
+            },
+        ];
+
+        // Demonstrate the RA2-CRIT-02 trap in legacy `advance_from_quorum_bounded`: it clamps
+        // `current_mtp_unix` to `t0 + 180`, leaving it 86_220s behind `t_recovery`!
+        let mut legacy_clk = ConsensusClock::new(t0);
+        let stalled_mtp = legacy_clk
+            .advance_from_quorum_bounded(
+                EpochId(1),
+                &recovery_samples,
+                667,
+                1,
+                MAX_CLOCK_STEP_PER_EPOCH_SECS,
+            )
+            .expect("quorum met");
+        assert_eq!(stalled_mtp, t0 + MAX_CLOCK_STEP_PER_EPOCH_SECS);
+        let legacy_expected_next = stalled_mtp.clamp(t_recovery + 1, t_recovery + 180);
+        assert!(
+            (t_recovery + 60).abs_diff(legacy_expected_next) > MEDIAN_CLOCK_TOLERANCE_SECS,
+            "legacy bounded clock stalls epoch e+1 outside median_seal_clock tolerance"
+        );
+
+        // With `advance_from_quorum_with_blackout_recovery`, a certified 24h blackout recovery
+        // seal resyncs `current_mtp_unix` directly into `[t_recovery - skew, t_recovery + skew]`!
+        let mut clk = ConsensusClock::new(t0);
+        let resynced = clk
+            .advance_from_quorum_with_blackout_recovery(
+                EpochId(1),
+                t_recovery,
+                &recovery_samples,
+                667,
+                1,
+                MAX_CLOCK_STEP_PER_EPOCH_SECS,
+                SKEW,
+            )
+            .expect("certified blackout recovery must resync");
+        assert_eq!(resynced, t_recovery + 60);
+        assert_eq!(clk.current_mtp_unix, t_recovery + 60);
+        assert_eq!(clk.last_epoch, EpochId(1));
+
+        // Epoch e+1 (60s later at `t_next = t_recovery + 60`) immediately passes
+        // `median_seal_clock` tolerance (`|t_next - clamped(prev_mtp)| <= 30s`) and returns to
+        // normal strictly-bounded operation (`<= prev + 180s`).
+        let t_next = t_recovery + 60;
+        let expected_next =
+            resynced.clamp(t_recovery + 1, t_recovery + MAX_CLOCK_STEP_PER_EPOCH_SECS);
+        assert!(
+            t_next.abs_diff(expected_next) <= MEDIAN_CLOCK_TOLERANCE_SECS,
+            "epoch e+1 at {t_next} must pass median_seal_clock tolerance against {expected_next}"
+        );
+        let next_samples = [
+            ValidatorTimeSample {
+                validator: Address::from_bytes([1; 32]),
+                weight: 400,
+                reported_unix: t_next + 60,
+            },
+            ValidatorTimeSample {
+                validator: Address::from_bytes([2; 32]),
+                weight: 400,
+                reported_unix: t_next + 62,
+            },
+            ValidatorTimeSample {
+                validator: Address::from_bytes([3; 32]),
+                weight: 200,
+                reported_unix: u64::MAX,
+            },
+        ];
+        let mtp_e2 = clk
+            .advance_from_quorum_with_blackout_recovery(
+                EpochId(2),
+                t_next,
+                &next_samples,
+                667,
+                1,
+                MAX_CLOCK_STEP_PER_EPOCH_SECS,
+                SKEW,
+            )
+            .expect("normal epoch e+1 must succeed");
+        assert_eq!(mtp_e2, t_next + 62);
+        assert_eq!(clk.last_epoch, EpochId(2));
+
+        // Subsequent normal epoch e+2 with spoofed +10_000s samples is strictly clamped at +180s.
+        let spoof_after = [ValidatorTimeSample {
+            validator: Address::from_bytes([1; 32]),
+            weight: 1_000,
+            reported_unix: mtp_e2 + 10_000,
+        }];
+        let capped_e3 = clk
+            .advance_from_quorum_with_blackout_recovery(
+                EpochId(3),
+                t_next + 60,
+                &spoof_after,
+                667,
+                1,
+                MAX_CLOCK_STEP_PER_EPOCH_SECS,
+                SKEW,
+            )
+            .expect("quorum met");
+        assert_eq!(capped_e3, mtp_e2 + MAX_CLOCK_STEP_PER_EPOCH_SECS);
+
+        // Edge cases during certified blackout recovery:
+        // (a) Extreme sample skew above/below `certified_seal_time_unix` clamps strictly to
+        //     `[certified - skew, certified + skew]` (and always `>= prev + 1`).
+        let mut high_skew_clk = ConsensusClock::new(t0);
+        let all_high = [ValidatorTimeSample {
+            validator: Address::from_bytes([1; 32]),
+            weight: 1_000,
+            reported_unix: u64::MAX,
+        }];
+        assert_eq!(
+            high_skew_clk.advance_from_quorum_with_blackout_recovery(
+                EpochId(1),
+                t_recovery,
+                &all_high,
+                667,
+                1,
+                MAX_CLOCK_STEP_PER_EPOCH_SECS,
+                SKEW,
+            ),
+            Some(t_recovery + SKEW)
+        );
+
+        let mut low_skew_clk = ConsensusClock::new(t0);
+        let all_low = [ValidatorTimeSample {
+            validator: Address::from_bytes([1; 32]),
+            weight: 1_000,
+            reported_unix: 0,
+        }];
+        assert_eq!(
+            low_skew_clk.advance_from_quorum_with_blackout_recovery(
+                EpochId(1),
+                t_recovery,
+                &all_low,
+                667,
+                1,
+                MAX_CLOCK_STEP_PER_EPOCH_SECS,
+                SKEW,
+            ),
+            Some(t_recovery - SKEW)
+        );
+
+        // Monotonicity floor (`>= prev + 1`) holds even if `max_future_skew_secs` exceeds the gap.
+        let mut mono_clk = ConsensusClock::new(t0);
+        assert_eq!(
+            mono_clk.advance_from_quorum_with_blackout_recovery(
+                EpochId(1),
+                t0 + MAX_CLOCK_STEP_PER_EPOCH_SECS + 1,
+                &all_low,
+                667,
+                1,
+                MAX_CLOCK_STEP_PER_EPOCH_SECS,
+                1_000,
+            ),
+            Some(t0 + 1)
+        );
+
+        // (b) Empty/sub-quorum samples on a certified blackout seal fall back to
+        //     `certified_seal_time_unix`.
+        let mut fallback_clk = ConsensusClock::new(t0);
+        assert_eq!(
+            fallback_clk.advance_from_quorum_with_blackout_recovery(
+                EpochId(1),
+                t_recovery,
+                &[],
+                667,
+                1,
+                MAX_CLOCK_STEP_PER_EPOCH_SECS,
+                SKEW,
+            ),
+            Some(t_recovery)
+        );
+        assert_eq!(fallback_clk.current_mtp_unix, t_recovery);
+        assert_eq!(fallback_clk.last_epoch, EpochId(1));
+
+        // (c) Stale/duplicate epoch is rejected even with a blackout-sized timestamp.
+        assert_eq!(
+            fallback_clk.advance_from_quorum_with_blackout_recovery(
+                EpochId(1),
+                t_recovery + blackout_secs,
+                &recovery_samples,
+                667,
+                1,
+                MAX_CLOCK_STEP_PER_EPOCH_SECS,
+                SKEW,
+            ),
+            None
+        );
+        assert_eq!(fallback_clk.current_mtp_unix, t_recovery);
     }
 }

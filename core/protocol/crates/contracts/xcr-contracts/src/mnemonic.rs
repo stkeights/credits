@@ -155,11 +155,6 @@ pub fn encode_mnemonic_24(seed: &[u8; 32]) -> String {
     words.join(" ")
 }
 
-/// Alias for [`encode_mnemonic_24`].
-pub fn encode_seed_words(seed: &[u8; 32]) -> String {
-    encode_mnemonic_24(seed)
-}
-
 /// Formats a numbered 4x6 printable recovery card for terminal or paper backup.
 pub fn format_backup_card_24(seed: &[u8; 32]) -> String {
     let phrase = encode_mnemonic_24(seed);
@@ -220,11 +215,6 @@ pub fn decode_mnemonic_24(phrase: &str) -> Result<[u8; 32], MnemonicError> {
     Ok(seed)
 }
 
-/// Alias for [`decode_mnemonic_24`].
-pub fn decode_seed_words(phrase: &str) -> Result<[u8; 32], MnemonicError> {
-    decode_mnemonic_24(phrase)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,10 +237,9 @@ mod tests {
     #[test]
     fn mnemonic_24_roundtrip_and_checksum_tamper_rejection() {
         let seed = [0x7Au8; 32];
-        let phrase = encode_seed_words(&seed);
-        assert_eq!(phrase, encode_mnemonic_24(&seed));
+        let phrase = encode_mnemonic_24(&seed);
         assert_eq!(phrase.split_whitespace().count(), 24);
-        assert_eq!(decode_seed_words(&phrase).unwrap(), seed);
+        assert_eq!(decode_mnemonic_24(&phrase).unwrap(), seed);
         assert_eq!(
             decode_mnemonic_24(&phrase.to_ascii_uppercase().replace(' ', ", ")).unwrap(),
             seed

@@ -1248,12 +1248,8 @@ pub fn prove_clean_origin(
     seed: [u8; 32],
 ) -> Result<(CleanOriginStatement, CleanOriginProof), StarkError> {
     let (statement, air, depth) = prepare_clean_origin(association_root, witness, tx_binding)?;
-    let mut trace = build_trace(&air, witness, None);
-    let res = xcr_stark::prove(&air, &trace, &StarkParams::DEFAULT, seed);
-    for col in &mut trace {
-        xcr_crypto::zeroize_slice(col);
-    }
-    let stark_proof = res?;
+    let trace = crate::pool::ZeroizeMatrix(build_trace(&air, witness, None));
+    let stark_proof = xcr_stark::prove(&air, &trace, &StarkParams::DEFAULT, seed)?;
     Ok((
         statement,
         CleanOriginProof::new_sha256(depth as u8, stark_proof),
@@ -1268,12 +1264,8 @@ pub fn prove_clean_origin_pq128(
     seed: [u8; 32],
 ) -> Result<(CleanOriginStatement, CleanOriginProof), StarkError> {
     let (statement, air, depth) = prepare_clean_origin(association_root, witness, tx_binding)?;
-    let mut trace = build_trace(&air, witness, None);
-    let res = xcr_stark::prove_384(&air, &trace, &StarkParams::PQ_128, seed);
-    for col in &mut trace {
-        xcr_crypto::zeroize_slice(col);
-    }
-    let stark_proof_384 = res?;
+    let trace = crate::pool::ZeroizeMatrix(build_trace(&air, witness, None));
+    let stark_proof_384 = xcr_stark::prove_384(&air, &trace, &StarkParams::PQ_128, seed)?;
     Ok((
         statement,
         CleanOriginProof::new_pq128(depth as u8, stark_proof_384),

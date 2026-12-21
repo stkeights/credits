@@ -65,7 +65,7 @@
 
 use alloc::vec::Vec;
 use xcr_crypto::sha256;
-use xcr_primitives::{EpochId, Hash32};
+use xcr_primitives::{EpochId, Hash32, unwrap_btc_ntime_u64};
 
 /// Size of a serialized Bitcoin block header.
 pub const BITCOIN_HEADER_BYTES: usize = 80;
@@ -296,7 +296,10 @@ pub fn bitcoin_next_work_required(
 ) -> Option<u32> {
     let limit = expand_bitcoin_compact_target(pow_limit_bits)?;
     let prev_target = expand_bitcoin_compact_target(prev_bits)?;
-    let actual = (i64::from(period_last_time) - i64::from(period_first_time)).clamp(
+    // S2-1.1: Compute modular signed 32-bit delta so retarget periods crossing the 2106-02-07
+    // `u32::MAX -> 0` `nTime` rollover (and Year 3027+) preserve the exact timespan instead of
+    // subtracting ~4.29B and triggering a spurious 4x target jump.
+    let actual = i64::from(period_last_time.wrapping_sub(period_first_time) as i32).clamp(
         BITCOIN_TARGET_TIMESPAN_SECS / 4,
         BITCOIN_TARGET_TIMESPAN_SECS * 4,
     ) as u64;
@@ -450,7 +453,7 @@ impl BitcoinCheckpoint {
         }
         verify_bitcoin_header_pow(&self.header, rules.min_zero_bits)
             .map_err(|_| "Bitcoin checkpoint header fails its own proof of work")?;
-        let into_period = i64::from(self.time()) - i64::from(self.period_start_time);
+        let into_period = i64::from(self.time().wrapping_sub(self.period_start_time) as i32);
         if self.height.is_multiple_of(BITCOIN_RETARGET_INTERVAL) {
             if into_period != 0 {
                 return Err(
@@ -478,11 +481,11 @@ impl BitcoinCheckpoint {
         }
         verify_bitcoin_header_pow(&self.header, rules.min_zero_bits)
             .map_err(|_| "Bitcoin checkpoint header fails its own proof of work")?;
-        let time = u64::from(self.time());
+        let time = unwrap_btc_ntime_u64(self.time(), target_unix);
         if time.saturating_add(GENESIS_CHECKPOINT_MIN_LEAD_SECS) >= target_unix {
             return Err("Bitcoin checkpoint must be dated more than 2 hours before genesis");
         }
-        let into_period = i64::from(self.time()) - i64::from(self.period_start_time);
+        let into_period = i64::from(self.time().wrapping_sub(self.period_start_time) as i32);
         if self.height.is_multiple_of(BITCOIN_RETARGET_INTERVAL) {
             if into_period != 0 {
                 return Err(
@@ -557,16 +560,36 @@ struct ChainCursor {
     internal_hash: [u8; 32],
     bits: u32,
     time: u32,
+    /// Extended 64-bit unwrapped `nTime` (`unwrap_btc_ntime_u64`), tracking timestamps seamlessly
+    /// across the 2106-02-07 `u32::MAX -> 0` rollover and Year 3027+ (`S2-1.1`).
+    time_u64: u64,
     period_start_time: u32,
 }
 
 impl ChainCursor {
+    /// Initializes a cursor anchored in the `>= 2^32` unwrapped epoch so relative MTP-11 and
+    /// `u32::MAX -> 0` rollover comparisons never underflow even when `checkpoint.time() == 0`.
     fn at(checkpoint: &BitcoinCheckpoint) -> Self {
+        let t = checkpoint.time();
         Self {
             height: checkpoint.height,
             internal_hash: bitcoin_sha256d(&checkpoint.header),
             bits: checkpoint.bits(),
-            time: checkpoint.time(),
+            time: t,
+            time_u64: (1u64 << 32) | u64::from(t),
+            period_start_time: checkpoint.period_start_time,
+        }
+    }
+
+    /// Initializes a cursor anchored to an explicit 64-bit Unix reference timestamp (`ref_unix_u64`).
+    fn at_anchored(checkpoint: &BitcoinCheckpoint, ref_unix_u64: u64) -> Self {
+        let t = checkpoint.time();
+        Self {
+            height: checkpoint.height,
+            internal_hash: bitcoin_sha256d(&checkpoint.header),
+            bits: checkpoint.bits(),
+            time: t,
+            time_u64: unwrap_btc_ntime_u64(t, ref_unix_u64),
             period_start_time: checkpoint.period_start_time,
         }
     }
@@ -595,15 +618,18 @@ impl ChainCursor {
         }
     }
 
-    fn advance(&mut self, header: &[u8; 80], internal_hash: [u8; 32]) -> Result<(), &'static str> {
+    fn advance(&mut self, header: &[u8; 80], internal_hash: [u8; 32]) -> Result<u64, &'static str> {
+        let next_time = bitcoin_header_time(header);
+        let next_time_u64 = unwrap_btc_ntime_u64(next_time, self.time_u64);
         self.height = self.next_height()?;
         self.internal_hash = internal_hash;
         self.bits = bitcoin_header_bits(header);
-        self.time = bitcoin_header_time(header);
+        self.time = next_time;
+        self.time_u64 = next_time_u64;
         if self.height.is_multiple_of(BITCOIN_RETARGET_INTERVAL) {
             self.period_start_time = self.time;
         }
-        Ok(())
+        Ok(next_time_u64)
     }
 }
 
@@ -719,8 +745,8 @@ pub fn verify_btc_tx_inclusion(
     }
     checkpoint.check_rules(rules)?;
     let mut cursor = ChainCursor::at(checkpoint);
-    let mut recent_times = [0u32; 11];
-    recent_times[0] = checkpoint.time();
+    let mut recent_times = [0u64; 11];
+    recent_times[0] = cursor.time_u64;
     let mut target_block_hash = [0u8; 32];
     for (recent_count, (index, hdr)) in (1usize..).zip(headers.iter().enumerate()) {
         if hdr[4..36] != cursor.internal_hash {
@@ -734,19 +760,19 @@ pub fn verify_btc_tx_inclusion(
             return Err("Bitcoin header nBits is not the target Bitcoin requires at its height");
         }
         let (internal, _block_hash) = verify_bitcoin_header_pow(hdr, rules.min_zero_bits)?;
-        let time = bitcoin_header_time(hdr);
+        let time_u64 = unwrap_btc_ntime_u64(bitcoin_header_time(hdr), cursor.time_u64);
         if recent_count >= 11 {
             let mut window = recent_times;
             window.sort_unstable();
             let mtp11 = window[5];
-            if time <= mtp11 {
+            if time_u64 <= mtp11 {
                 return Err(
                     "Bitcoin header timestamp is not strictly greater than MTP-11 of the previous 11 blocks",
                 );
             }
         }
-        recent_times[recent_count % 11] = time;
-        cursor.advance(hdr, internal)?;
+        recent_times[recent_count % 11] = time_u64;
+        let _ = cursor.advance(hdr, internal)?;
         if index == target_header_idx {
             target_block_hash = internal;
         }
@@ -812,13 +838,16 @@ impl BitcoinGenesisChainProof {
         out
     }
 
-    /// Returns the Unix timestamp (`nTime`) of the 6th confirmation Bitcoin header burying
-    /// `crossing` (`headers[crossing.index + GENESIS_CROSSING_CONFIRMATIONS]`), or `None` if the
-    /// proof does not include enough confirmation headers past `crossing.index` (`[LB-2]`).
-    pub fn sixth_confirmation_time_unix(&self, crossing: &GenesisCrossing) -> Option<u64> {
+    /// Returns the unwrapped 64-bit Unix timestamp of the 6th confirmation Bitcoin header burying
+    /// `crossing`, anchored around `ref_unix_u64` via [`unwrap_btc_ntime_u64`] (`S2-1.1`).
+    pub fn sixth_confirmation_time_unix_anchored(
+        &self,
+        crossing: &GenesisCrossing,
+        ref_unix_u64: u64,
+    ) -> Option<u64> {
         let conf_idx = crossing.index.checked_add(GENESIS_CROSSING_CONFIRMATIONS)?;
         let hdr = self.headers.get(conf_idx)?;
-        Some(u64::from(bitcoin_header_time(hdr)))
+        Some(unwrap_btc_ntime_u64(bitcoin_header_time(hdr), ref_unix_u64))
     }
 
     /// Parses back-to-back headers. `None` unless the length is a whole number of headers
@@ -858,10 +887,10 @@ impl BitcoinGenesisChainProof {
         check_header_count(self.headers.len())?;
         checkpoint.check(rules, target_unix)?;
         let latest_time = now_unix.saturating_add(BITCOIN_MAX_FUTURE_BLOCK_TIME_SECS);
-        let mut cursor = ChainCursor::at(checkpoint);
+        let mut cursor = ChainCursor::at_anchored(checkpoint, target_unix);
         let mut crossing: Option<GenesisCrossing> = None;
-        let mut recent_times = [0u32; 11];
-        recent_times[0] = checkpoint.time();
+        let mut recent_times = [0u64; 11];
+        recent_times[0] = cursor.time_u64;
         for (recent_count, (index, hdr)) in (1usize..).zip(self.headers.iter().enumerate()) {
             if hdr[4..36] != cursor.internal_hash {
                 return Err(if index == 0 {
@@ -877,22 +906,23 @@ impl BitcoinGenesisChainProof {
             }
             let (internal, block_hash) = verify_bitcoin_header_pow(hdr, rules.min_zero_bits)?;
             let time = bitcoin_header_time(hdr);
-            if u64::from(time) > latest_time {
+            let time_u64 = unwrap_btc_ntime_u64(time, cursor.time_u64);
+            if time_u64 > latest_time {
                 return Err("Bitcoin header is dated more than 2 hours ahead of this node's clock");
             }
             if recent_count >= 11 {
                 let mut window = recent_times;
                 window.sort_unstable();
                 let mtp11 = window[5];
-                if time <= mtp11 {
+                if time_u64 <= mtp11 {
                     return Err(
                         "Bitcoin header timestamp is not strictly greater than MTP-11 of the previous 11 blocks",
                     );
                 }
             }
-            recent_times[recent_count % 11] = time;
-            cursor.advance(hdr, internal)?;
-            if crossing.is_none() && u64::from(time) >= target_unix {
+            recent_times[recent_count % 11] = time_u64;
+            let _ = cursor.advance(hdr, internal)?;
+            if crossing.is_none() && time_u64 >= target_unix {
                 crossing = Some(GenesisCrossing {
                     block_hash,
                     height: cursor.height,
@@ -2095,7 +2125,7 @@ mod tests {
             .unwrap();
         assert_eq!(crossing.index, 1);
         let t6 = proof
-            .sixth_confirmation_time_unix(&crossing)
+            .sixth_confirmation_time_unix_anchored(&crossing, target_unix)
             .expect("6th confirmation header must exist");
         assert_eq!(t6, 1_798_761_000 + 7 * 600);
         assert_eq!(
@@ -2140,6 +2170,144 @@ mod tests {
         let pin = Hash32([0xab; 32]);
         assert!(
             verify_mainnet_genesis_chain_with_crossing(&p, crate::MAINNET_GENESIS_UNIX, Some(&pin))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn s2_11_btc_retarget_spv_mtp11_and_genesis_verify_across_year_2106_rollover_and_year_3027() {
+        // 1. Retarget across `2106-02-07T06:28:15Z` (`u32::MAX -> 0`):
+        //    Exact 2-week timespan spanning the 32-bit wrap MUST preserve `prev_bits` instead of
+        //    computing `-4.29B` and clamping to a spurious 4x target jump!
+        let two_weeks = BITCOIN_TARGET_TIMESPAN_SECS as u32;
+        let first_pre_wrap = u32::MAX - (two_weeks / 2) + 1;
+        let last_post_wrap = two_weeks / 2;
+        assert_eq!(last_post_wrap.wrapping_sub(first_pre_wrap), two_weeks);
+        assert_eq!(
+            bitcoin_next_work_required(
+                0x1c05_a3f4,
+                first_pre_wrap,
+                last_post_wrap,
+                BITCOIN_MAINNET_POW_LIMIT_BITS,
+            ),
+            Some(0x1c05_a3f4),
+            "2-week retarget crossing 2106-02-07 u32::MAX -> 0 must preserve exact target"
+        );
+        // Same check for an exact Bitcoin history delta shifted across u32::MAX -> 0:
+        let hist_delta = 1_262_152_739u32 - 1_261_130_161u32;
+        let wrap_first = u32::MAX - 500_000;
+        let wrap_last = wrap_first.wrapping_add(hist_delta);
+        assert!(wrap_last < wrap_first, "must cross u32::MAX -> 0");
+        assert_eq!(
+            bitcoin_next_work_required(
+                0x1d00_ffff,
+                wrap_first,
+                wrap_last,
+                BITCOIN_MAINNET_POW_LIMIT_BITS,
+            ),
+            Some(0x1d00_d86a)
+        );
+
+        // 2. SPV `verify_btc_tx_inclusion` with MTP-11 AND a retarget boundary crossing 2106-02-07!
+        //    Place checkpoint 5 blocks before a 2,016-block retarget boundary and 6 blocks before
+        //    `u32::MAX -> 0`, with 16 headers spanning BOTH the 2106 rollover and MTP-11 (>11 blocks).
+        let wrap_unix: u64 = 1u64 << 32; // 2106-02-07T06:28:16Z
+        let cp_height = 500 * BITCOIN_RETARGET_INTERVAL - 5;
+        let cp_time_u64 = wrap_unix - 3_600; // 1 hour before u32::MAX -> 0
+        let period_start_u64 = cp_time_u64 - (BITCOIN_TARGET_TIMESPAN_SECS as u64 - 3_000);
+        let cp_2106 = BitcoinCheckpoint::mine_for_test(
+            cp_height,
+            cp_time_u64 as u32,
+            period_start_u64 as u32,
+            TEST_BITS,
+            0,
+            0x21,
+        );
+        assert_eq!(cp_2106.check_rules(&TEST_RULES), Ok(()));
+
+        let txid = [0x42u8; 32];
+        let mut cursor = ChainCursor::at_anchored(&cp_2106, wrap_unix);
+        let mut headers = Vec::new();
+        for i in 1..=16u64 {
+            let t_u64 = cp_time_u64 + i * 600; // crosses wrap_unix at i = 6 (u32 wraps to 0!)
+            let bits = cursor.next_bits(&TEST_RULES).unwrap();
+            let merkle = if i == 8 { txid } else { [i as u8; 32] };
+            let hdr = mine_bitcoin_header_with_merkle_for_test(
+                cursor.internal_hash,
+                merkle,
+                t_u64 as u32,
+                bits,
+                0,
+            );
+            let _ = cursor.advance(&hdr, bitcoin_sha256d(&hdr)).unwrap();
+            headers.push(hdr);
+        }
+        // Confirm headers actually wrapped from high u32 (~u32::MAX) to small u32 (>= 0)!
+        assert!(bitcoin_header_time(&headers[0]) > 4_000_000_000);
+        assert!(bitcoin_header_time(&headers[7]) < 10_000);
+        let tx_proof = BtcMerkleProof {
+            txid_le: txid,
+            merkle_branch: Vec::new(),
+            tx_index: 0,
+        };
+        assert_eq!(
+            verify_btc_tx_inclusion(&cp_2106, &headers, 7, &tx_proof, 6, &TEST_RULES),
+            Ok(bitcoin_sha256d(&headers[7])),
+            "SPV MTP-11 + retarget MUST succeed across the 2106-02-07 u32::MAX -> 0 rollover"
+        );
+
+        // 3. `verify_from_checkpoint` crossing 2106-02-07 (`target_unix = wrap_unix + 600`):
+        let target_2106 = wrap_unix + 600;
+        let cp_gen_2106 = BitcoinCheckpoint::mine_for_test(
+            MID_PERIOD_HEIGHT,
+            (target_2106 - 86_400) as u32,
+            (target_2106 - 86_400 - 500 * 600) as u32,
+            TEST_BITS,
+            0,
+            0x22,
+        );
+        let times_2106: Vec<u32> = (0..14u64)
+            .map(|i| (wrap_unix - 1_800 + i * 600) as u32)
+            .collect();
+        let proof_2106 =
+            BitcoinGenesisChainProof::mine_for_test(&cp_gen_2106, &TEST_RULES, &times_2106, 0x23);
+        let crossing_2106 = proof_2106
+            .verify_from_checkpoint(&cp_gen_2106, &TEST_RULES, target_2106, target_2106 + 7_200)
+            .expect("genesis chain crossing 2106-02-07 rollover must verify");
+        assert_eq!(crossing_2106.index, 4); // wrap_unix - 1800 + 4*600 = wrap_unix + 600
+        assert_eq!(
+            proof_2106.sixth_confirmation_time_unix_anchored(&crossing_2106, target_2106),
+            Some(target_2106 + 6 * 600)
+        );
+
+        // 4. Year 3027 (~1,000 years after 2027, multiple 2^32 wraps past 2106):
+        let year_3027: u64 = G + 1_000 * 365 * 86_400;
+        assert!(year_3027 > wrap_unix * 7);
+        let cp_3027 = BitcoinCheckpoint::mine_for_test(
+            MID_PERIOD_HEIGHT,
+            (year_3027 - 86_400) as u32,
+            (year_3027 - 86_400 - 500 * 600) as u32,
+            TEST_BITS,
+            0,
+            0x30,
+        );
+        let times_3027: Vec<u32> = (0..14u64)
+            .map(|i| (year_3027 - 1_200 + i * 600) as u32)
+            .collect();
+        let proof_3027 =
+            BitcoinGenesisChainProof::mine_for_test(&cp_3027, &TEST_RULES, &times_3027, 0x31);
+        let crossing_3027 = proof_3027
+            .verify_from_checkpoint(&cp_3027, &TEST_RULES, year_3027, year_3027 + 7_200)
+            .expect("Year 3027 chain must verify cleanly with unwrapped u64 timestamps");
+        assert_eq!(crossing_3027.index, 2);
+        assert_eq!(
+            proof_3027.sixth_confirmation_time_unix_anchored(&crossing_3027, year_3027),
+            Some(year_3027 + 6 * 600)
+        );
+        // Future clock check STILL rejects headers > 2h ahead in Year 3027!
+        assert!(
+            proof_3027
+                .verify_from_checkpoint(&cp_3027, &TEST_RULES, year_3027, year_3027 - 10_000)
                 .is_err()
         );
     }

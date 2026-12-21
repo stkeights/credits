@@ -382,7 +382,7 @@ pub fn derive_epoch_difficulty_bounded_q8(
 
 /// Applies consensus-verifiable Dead-Man silence decay (`-1.0 bit` per silent interval, down to
 /// [`EMERGENCY_DIFFICULTY_FLOOR_Q8`]) on networks with `dynamic_ponc_difficulty` enabled
-/// (`docs/SELF_REGULATION.md` §2.1 `SR-02`).
+/// (`docs/SELF_REGULATION.md` §2.1 `SR-02`, `S2-2.4`).
 pub fn derive_decayed_difficulty_q8(
     rules: &ProtocolRules,
     prev_sealed: &[(ComputeShare, PublicKey, PublicKey)],
@@ -392,14 +392,15 @@ pub fn derive_decayed_difficulty_q8(
     if !rules.dynamic_ponc_difficulty || extra_silent_intervals == 0 {
         return base_q8;
     }
-    let decay_q8 = (extra_silent_intervals.min(64) as u32).saturating_mul(DIFFICULTY_Q8_ONE_BIT);
+    let decay_q8 = (extra_silent_intervals.min(256) as u32).saturating_mul(DIFFICULTY_Q8_ONE_BIT);
     base_q8
         .saturating_sub(decay_q8)
         .max(EMERGENCY_DIFFICULTY_FLOOR_Q8.min(base_q8))
 }
 
 /// [`derive_decayed_difficulty_q8`] starting from [`derive_epoch_difficulty_bounded_q8`] so
-/// upward bursts stay bounded by [`MAX_UPWARD_EPOCH_STEP_Q8`] before any silence decay (`SR-16`).
+/// upward bursts stay bounded by [`MAX_UPWARD_EPOCH_STEP_Q8`] before any silence decay (`SR-16`,
+/// `S2-2.4`).
 pub fn derive_decayed_difficulty_bounded_q8(
     rules: &ProtocolRules,
     prev_difficulty_q8: Option<u32>,
@@ -410,7 +411,7 @@ pub fn derive_decayed_difficulty_bounded_q8(
     if !rules.dynamic_ponc_difficulty || extra_silent_intervals == 0 {
         return base_q8;
     }
-    let decay_q8 = (extra_silent_intervals.min(64) as u32).saturating_mul(DIFFICULTY_Q8_ONE_BIT);
+    let decay_q8 = (extra_silent_intervals.min(256) as u32).saturating_mul(DIFFICULTY_Q8_ONE_BIT);
     base_q8
         .saturating_sub(decay_q8)
         .max(EMERGENCY_DIFFICULTY_FLOOR_Q8.min(base_q8))
@@ -546,6 +547,8 @@ mod tests {
                     reward: None,
                     vrf_anchor: [0u8; 32],
                     shard_id: 0,
+                    extra_nonce: 0,
+                    release_digest: None,
                 };
                 (sh, pk, pk)
             })
@@ -813,6 +816,8 @@ mod tests {
                             reward: None,
                             vrf_anchor: [0u8; 32],
                             shard_id: 0,
+                            extra_nonce: 0,
+                            release_digest: None,
                         },
                         pk,
                         pk,
@@ -965,6 +970,8 @@ mod tests {
                                 reward: None,
                                 vrf_anchor: [0u8; 32],
                                 shard_id: 0,
+                                extra_nonce: 0,
+                                release_digest: None,
                             },
                             pk,
                             pk,
@@ -1016,6 +1023,79 @@ mod tests {
                 "recovery below floor must not overshoot floor_q8"
             );
             cur_q8 = next_q8;
+        }
+    }
+
+    #[test]
+    fn s2_2_4_dead_man_silence_decay_at_75_bits_reaches_emergency_floor() {
+        let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let rules = *schedule.rules_at(EpochId(0));
+        let kp = Keypair::from_seed(SignatureScheme::Ed25519, [0x75; 32]);
+        let pk = kp.public_key();
+
+        // Construct >= 192 CPU shares at z = 75 leading zero bits (bytes 0..9 = 0x00,
+        // byte 9 = 0x1f -> 9 * 8 + 3 = 75 leading zero bits, exceeding the old 67-bit ceiling!).
+        let mut digest_75 = [0xffu8; 32];
+        for b in digest_75.iter_mut().take(9) {
+            *b = 0;
+        }
+        digest_75[9] = 0x1f;
+        assert_eq!(Hash32(digest_75).leading_zeros(), 75);
+
+        let high_shares: Vec<(ComputeShare, PublicKey, PublicKey)> = (0
+            ..DEFAULT_TARGET_EPOCH_SHARES)
+            .map(|i| {
+                (
+                    ComputeShare {
+                        id: Hash32([(i & 0xff) as u8; 32]),
+                        epoch: EpochId(100),
+                        author: kp.address(),
+                        parents: vec![],
+                        work: WorkProof::CpuVm {
+                            nonce: i as u64,
+                            digest: Hash32(digest_75),
+                        },
+                        verified_weight: 100,
+                        signal_bits: 0,
+                        reward: None,
+                        vrf_anchor: [0u8; 32],
+                        shard_id: 0,
+                        extra_nonce: 0,
+                        release_digest: None,
+                    },
+                    pk,
+                    pk,
+                )
+            })
+            .collect();
+
+        let prev_75_q8 = 75 * DIFFICULTY_Q8_ONE_BIT;
+        // At 64 silent intervals, difficulty is still > EMERGENCY_DIFFICULTY_FLOOR_Q8 (11 bits).
+        let at_64 = derive_decayed_difficulty_q8(&rules, &high_shares, 64);
+        assert!(at_64 > EMERGENCY_DIFFICULTY_FLOOR_Q8);
+        let bounded_at_64 =
+            derive_decayed_difficulty_bounded_q8(&rules, Some(prev_75_q8), &high_shares, 64);
+        assert!(bounded_at_64 > EMERGENCY_DIFFICULTY_FLOOR_Q8);
+
+        // Past 72+ silent intervals (up to 256 and u64::MAX), BOTH unbounded and bounded decay
+        // cleanly all the way down to `EMERGENCY_DIFFICULTY_FLOOR_Q8` (3.0 zero bits), proving
+        // global blackout recovery works above z = 67.0 zero bits without overflow.
+        for intervals in [73u64, 100, 256, 10_000, u64::MAX] {
+            assert_eq!(
+                derive_decayed_difficulty_q8(&rules, &high_shares, intervals),
+                EMERGENCY_DIFFICULTY_FLOOR_Q8,
+                "unbounded silence decay stalled at intervals={intervals}"
+            );
+            assert_eq!(
+                derive_decayed_difficulty_bounded_q8(
+                    &rules,
+                    Some(prev_75_q8),
+                    &high_shares,
+                    intervals,
+                ),
+                EMERGENCY_DIFFICULTY_FLOOR_Q8,
+                "bounded silence decay stalled at intervals={intervals}"
+            );
         }
     }
 }

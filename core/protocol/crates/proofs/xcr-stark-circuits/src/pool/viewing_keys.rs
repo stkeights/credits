@@ -126,7 +126,7 @@ impl IncomingViewingKey {
     /// Rejects all-zero and RFC 7748 low-order X25519 ephemeral public keys and zeroizes the
     /// intermediate shared secret before returning.
     pub fn matches_compact_header(&self, header: &CompactNoteHeader) -> bool {
-        if ct_eq_slice(&header.eph_pk, &[0u8; 32]) {
+        if !xcr_crypto::is_canonical_high_order_x25519_point(&header.eph_pk) {
             return false;
         }
         let mut x_ss = xcr_crypto::x25519(&self.scan_sk, &header.eph_pk);
@@ -229,6 +229,9 @@ impl IncomingViewingKey {
         if !out.pq_view_tag
             && let Some(eph_pub) = &out.ephemeral_x25519
         {
+            if !xcr_crypto::is_canonical_high_order_x25519_point(eph_pub) {
+                return (None, false);
+            }
             let mut x_ss = xcr_crypto::x25519(&self.scan_sk, eph_pub);
             let is_zero = ct_eq_slice(&x_ss, &[0u8; 32]);
             let tag_matches = cheap_kex_view_tag(&x_ss, eph_pub, &out.cm) == out.view_tag;
@@ -243,6 +246,10 @@ impl IncomingViewingKey {
         let mut enc_ss = if out.pq_view_tag {
             match &out.ephemeral_x25519 {
                 Some(eph_pub) => {
+                    if !xcr_crypto::is_canonical_high_order_x25519_point(eph_pub) {
+                        zeroize_bytes(&mut kem_ss);
+                        return (None, true);
+                    }
                     let mut x_ss = xcr_crypto::x25519(&self.scan_sk, eph_pub);
                     let is_zero = ct_eq_slice(&x_ss, &[0u8; 32]);
                     let ok = !is_zero

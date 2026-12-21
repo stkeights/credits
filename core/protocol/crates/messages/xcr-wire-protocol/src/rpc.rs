@@ -33,7 +33,7 @@
 // ============================================================================================== //
 
 //! Binary Client <-> Daemon RPC codec: every request and reply a node and a wallet exchange.
-//! The client that sends them over UDP is `xcr_net_link::rpc`.
+//! The client that sends them over UDP is `xcr_p2p::rpc`.
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):
 //! - `[CONSENSUS-FROZEN]`: Mutating `NodeRpcRequest` tags and encoded wire sizes are consensus-critical
@@ -140,15 +140,213 @@ pub fn decode_omr_digest_reply(bytes: &[u8]) -> Option<OmrDigestReply> {
     })
 }
 
+/// Embedded OMR item envelope magic carried inside shielded-pool note payloads (`b"XOMI"`, `S7`).
+pub const POOL_NOTE_OMR_ITEM_MAGIC: [u8; 4] = *b"XOMI";
+/// Maximum serialized [`xcr_crypto::omr::OmrClue`] bytes accepted inside a `b"XOMI"` pool note
+/// OMR item envelope (`16 KiB`).
+pub const MAX_POOL_NOTE_OMR_CLUE_BYTES: usize = 16 * 1024;
+
+/// Decoded canonical `b"XOMI"` shielded-pool note OMR item envelope (`S7`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolNoteOmrItemWire {
+    pub params: xcr_crypto::omr::OmrParams,
+    pub item: xcr_crypto::omr::OmrItem,
+}
+
+/// Fallible canonical encoder for a `b"XOMI"` shielded-pool note OMR item envelope (`S7`).
+///
+/// Strictly enforces [`xcr_crypto::omr::OmrParams::validate_production_security`] (rejecting toy
+/// or weak BFV/PVW parameters), canonical high-order X25519 ephemeral keys, and exact ML-KEM-768
+/// ciphertext and payload bounds.
+pub fn encode_pool_note_omr_item(
+    params: &xcr_crypto::omr::OmrParams,
+    item: &xcr_crypto::omr::OmrItem,
+) -> Result<Vec<u8>, xcr_codec::wire::WireError> {
+    if params.validate_production_security().is_err() {
+        return Err(xcr_codec::wire::WireError::InvalidDiscriminant(0));
+    }
+    encode_pool_note_omr_item_checked(params, item)
+}
+
+fn encode_pool_note_omr_item_checked(
+    params: &xcr_crypto::omr::OmrParams,
+    item: &xcr_crypto::omr::OmrItem,
+) -> Result<Vec<u8>, xcr_codec::wire::WireError> {
+    use xcr_codec::wire::WireError;
+    use xcr_crypto::omr::{
+        MAX_PAYLOAD_BYTES, OMR_TAG_BYTES, OMR_TAG_EPHEMERAL_PK_BYTES, OMR_TAG_KEM_CT_BYTES,
+    };
+
+    if params.validate().is_err() {
+        return Err(WireError::InvalidDiscriminant(0));
+    }
+    if item.clue.a.len() != params.pvw_n || item.clue.b.len() != params.pvw_ell {
+        return Err(WireError::LengthOverflow {
+            len: item.clue.a.len().saturating_add(item.clue.b.len()),
+            max: params.pvw_n.saturating_add(params.pvw_ell),
+        });
+    }
+    let t_bound = params.bfv.t;
+    if item.clue.a.iter().any(|&v| u64::from(v) >= t_bound)
+        || item.clue.b.iter().any(|&v| u64::from(v) >= t_bound)
+    {
+        return Err(WireError::InvalidDiscriminant(1));
+    }
+    if item.payload.is_empty() {
+        return Err(WireError::LengthUnderflow { len: 0, min: 1 });
+    }
+    if item.payload.len() > MAX_PAYLOAD_BYTES {
+        return Err(WireError::LengthOverflow {
+            len: item.payload.len(),
+            max: MAX_PAYLOAD_BYTES,
+        });
+    }
+    if !xcr_crypto::is_canonical_high_order_x25519_point(&item.tag.ephemeral_pk) {
+        return Err(WireError::InvalidDiscriminant(2));
+    }
+    if item.tag.kem_ct.len() != OMR_TAG_KEM_CT_BYTES {
+        return Err(if item.tag.kem_ct.len() < OMR_TAG_KEM_CT_BYTES {
+            WireError::LengthUnderflow {
+                len: item.tag.kem_ct.len(),
+                min: OMR_TAG_KEM_CT_BYTES,
+            }
+        } else {
+            WireError::LengthOverflow {
+                len: item.tag.kem_ct.len(),
+                max: OMR_TAG_KEM_CT_BYTES,
+            }
+        });
+    }
+
+    let clue_bytes = item.clue.to_bytes(params);
+    if clue_bytes.len() > MAX_POOL_NOTE_OMR_CLUE_BYTES {
+        return Err(WireError::LengthOverflow {
+            len: clue_bytes.len(),
+            max: MAX_POOL_NOTE_OMR_CLUE_BYTES,
+        });
+    }
+    let clue_len = u32::try_from(clue_bytes.len()).map_err(|_| WireError::LengthOverflow {
+        len: clue_bytes.len(),
+        max: MAX_POOL_NOTE_OMR_CLUE_BYTES,
+    })?;
+    let payload_len = u32::try_from(item.payload.len()).map_err(|_| WireError::LengthOverflow {
+        len: item.payload.len(),
+        max: MAX_PAYLOAD_BYTES,
+    })?;
+    let kem_len = u32::try_from(item.tag.kem_ct.len()).map_err(|_| WireError::LengthOverflow {
+        len: item.tag.kem_ct.len(),
+        max: OMR_TAG_KEM_CT_BYTES,
+    })?;
+
+    let mut out = Vec::with_capacity(
+        4 + 4
+            + clue_bytes.len()
+            + 4
+            + item.payload.len()
+            + OMR_TAG_EPHEMERAL_PK_BYTES
+            + 4
+            + item.tag.kem_ct.len()
+            + OMR_TAG_BYTES,
+    );
+    out.extend_from_slice(&POOL_NOTE_OMR_ITEM_MAGIC);
+    out.extend_from_slice(&clue_len.to_le_bytes());
+    out.extend_from_slice(&clue_bytes);
+    out.extend_from_slice(&payload_len.to_le_bytes());
+    out.extend_from_slice(&item.payload);
+    out.extend_from_slice(&item.tag.ephemeral_pk);
+    out.extend_from_slice(&kem_len.to_le_bytes());
+    out.extend_from_slice(&item.tag.kem_ct);
+    out.extend_from_slice(&item.tag.mac);
+    Ok(out)
+}
+
+/// Decodes a canonical `b"XOMI"` shielded-pool note OMR item envelope (`S7`).
+///
+/// Strictly enforces [`xcr_crypto::omr::OmrParams::validate_production_security`] via
+/// [`xcr_crypto::omr::OmrClue::from_bytes`] and rejects toy/weak parameters, non-canonical
+/// low-order X25519 ephemeral keys, oversized clues/payloads, invalid ML-KEM-768 ciphertexts,
+/// and trailing bytes.
+#[must_use]
+pub fn decode_pool_note_omr_item(bytes: &[u8]) -> Option<PoolNoteOmrItemWire> {
+    use xcr_crypto::omr::{
+        MAX_PAYLOAD_BYTES, OMR_TAG_BYTES, OMR_TAG_EPHEMERAL_PK_BYTES, OMR_TAG_KEM_CT_BYTES,
+        OmrClue, OmrItem, OmrPayloadTag,
+    };
+
+    let rest = bytes.strip_prefix(&POOL_NOTE_OMR_ITEM_MAGIC)?;
+    let mut pos = 0usize;
+    let clue_len = usize::try_from(u32::from_le_bytes(
+        rest.get(pos..pos.checked_add(4)?)?.try_into().ok()?,
+    ))
+    .ok()?;
+    pos = pos.checked_add(4)?;
+    if clue_len == 0 || clue_len > MAX_POOL_NOTE_OMR_CLUE_BYTES {
+        return None;
+    }
+    let clue_end = pos.checked_add(clue_len)?;
+    let clue_bytes = rest.get(pos..clue_end)?;
+    pos = clue_end;
+
+    // `OmrClue::from_bytes` enforces `OmrParams::validate_production_security()`.
+    let (params, clue) = OmrClue::from_bytes(clue_bytes).ok()?;
+    params.validate_production_security().ok()?;
+
+    let payload_len = usize::try_from(u32::from_le_bytes(
+        rest.get(pos..pos.checked_add(4)?)?.try_into().ok()?,
+    ))
+    .ok()?;
+    pos = pos.checked_add(4)?;
+    if payload_len == 0 || payload_len > MAX_PAYLOAD_BYTES {
+        return None;
+    }
+    let payload_end = pos.checked_add(payload_len)?;
+    let payload = rest.get(pos..payload_end)?.to_vec();
+    pos = payload_end;
+
+    let eph_end = pos.checked_add(OMR_TAG_EPHEMERAL_PK_BYTES)?;
+    let ephemeral_pk: [u8; OMR_TAG_EPHEMERAL_PK_BYTES] = rest.get(pos..eph_end)?.try_into().ok()?;
+    if !xcr_crypto::is_canonical_high_order_x25519_point(&ephemeral_pk) {
+        return None;
+    }
+    pos = eph_end;
+
+    let kem_len = usize::try_from(u32::from_le_bytes(
+        rest.get(pos..pos.checked_add(4)?)?.try_into().ok()?,
+    ))
+    .ok()?;
+    pos = pos.checked_add(4)?;
+    if kem_len != OMR_TAG_KEM_CT_BYTES {
+        return None;
+    }
+    let kem_end = pos.checked_add(kem_len)?;
+    let kem_ct = rest.get(pos..kem_end)?.to_vec();
+    pos = kem_end;
+
+    let mac_end = pos.checked_add(OMR_TAG_BYTES)?;
+    let mac: [u8; OMR_TAG_BYTES] = rest.get(pos..mac_end)?.try_into().ok()?;
+    pos = mac_end;
+    if pos != rest.len() {
+        return None;
+    }
+    Some(PoolNoteOmrItemWire {
+        params,
+        item: OmrItem {
+            clue,
+            payload,
+            tag: OmrPayloadTag {
+                ephemeral_pk,
+                kem_ct,
+                mac,
+            },
+        },
+    })
+}
+
 /// Unclaimed stealth outputs a node lists per page.
 pub const STEALTH_OUTPUTS_PER_PAGE: usize = 64;
 
-/// Deprecated: the legacy id of a contract operation hashed from raw `NodeRpcRequest` bytes.
-/// Use [`consensus_tx_op_id`] over canonical `ConsensusTx` bytes instead.
-#[deprecated(
-    since = "0.5.7",
-    note = "use `consensus_tx_op_id` over canonical `ConsensusTx` bytes"
-)]
+/// Active V1 P2P gossip/op-id wire path for `NodeRpcRequest` contract ops alongside V2
+/// `ConsensusTxOp` (tag 76) / [`consensus_tx_op_id`].
 pub fn contract_op_id(encoded_rpc: &[u8]) -> Hash32 {
     xcr_crypto::domain_hash("XCR.CONTRACT.OP.V1", &[encoded_rpc])
 }
@@ -848,7 +1046,7 @@ pub enum NodeRpcRequest {
     UnlockGenesisWithHeaders {
         headers: Vec<[u8; 80]>,
     },
-    /// Streams a `32 KiB` Merkle-verified `xcr-headless-node` binary chunk into the node's P2P release
+    /// Streams a `32 KiB` Merkle-verified `xcr-console` binary chunk into the node's P2P release
     /// swarm store and broadcasts `AnnounceNodeRelease` (`tag 191`).
     SeedNodeReleaseChunk(crate::rpc_node_update::SeedNodeReleaseChunkWire),
     /// Queries live P2P self-update, canary wave, and Phase B signalling status (`tag 192`).
@@ -893,7 +1091,7 @@ pub enum NodeRpcRequest {
         signature_bytes: Vec<u8>,
     },
     /// The owner registers, replaces or removes (`copilot: None`) the co-pilot of their
-    /// cancellable sends (`xcr_sdk::cancel_copilot`, `tag 202`). `tx_id` is the signed id.
+    /// cancellable sends (`xcr_contracts::cosigner_cancel`, `tag 202`). `tx_id` is the signed id.
     /// Removing or replacing a co-pilot in force takes effect only after the network's longest
     /// cancel window.
     RegisterCopilot {
@@ -920,7 +1118,7 @@ pub enum NodeRpcRequest {
     GetCopilot {
         owner: Address,
     },
-    /// Cashes or cancels a metered cheque (`xcr_sdk::metered_checks`, `tag 205`).
+    /// Cashes or cancels a metered cheque (`xcr_contracts::metered_cheques`, `tag 205`).
     ///
     /// To cash, the payee sends the cheque, the amount to take, the running total of the latest
     /// reading the payer's meter key signed (`reading_amount`, `reading_sig`) and their own
@@ -938,7 +1136,7 @@ pub enum NodeRpcRequest {
         reading_sig: Vec<u8>,
         actor_sig: Vec<u8>,
     },
-    /// Opens a milestone pledge (`xcr_sdk::milestone_pledges`, `tag 206`): a group pledge whose
+    /// Opens a milestone pledge (`xcr_contracts::milestone_pledges`, `tag 206`): a group pledge whose
     /// pot is released to the beneficiary in the 2 to 4 `tranches` the creator signs, each a
     /// `(share in basis points, unlock time)`. The shares sum to 10,000; the first tranche has
     /// unlock time 0 and is released when the pledge is funded. Backers join it with
@@ -981,19 +1179,18 @@ pub enum NodeRpcRequest {
         backer: Option<Address>,
     },
     /// Changes an account's key without changing its address (tag 213,
-    /// `docs/KEY_ROTATION_PLAN.md`). Refused until a signalled upgrade switches key rotation
-    /// on.
+    /// `docs/KEY_ROTATION_PLAN.md`). Key rotation ships enabled at Mainnet Epoch 0.
     RotateAccountKey(crate::rpc_key_rotation::KeyRotationWire),
-    /// Registers an account's hash-only escape key, once (tag 214). Refused until a signalled
-    /// upgrade switches key rotation on.
+    /// Registers an account's hash-only escape key, once (tag 214). Key rotation ships enabled at
+    /// Mainnet Epoch 0.
     RegisterEscapeKey(crate::rpc_key_rotation::EscapeKeyRegistrationWire),
     /// Reads an account's key record (read-only, tag 215). Answered with
     /// [`NodeRpcResponse::KeyRecordInfo`].
     GetKeyRecord {
         account: Address,
     },
-    /// Replaces an account's escape root, signed by the current escape key (tag 216). Refused
-    /// until a signalled upgrade switches key rotation on.
+    /// Replaces an account's escape root, signed by the current escape key (tag 216). Key rotation
+    /// ships enabled at Mainnet Epoch 0.
     ReplaceEscapeKey(crate::rpc_key_rotation::EscapeKeyReplacementWire),
     /// Opens a bounded recurring pull subscription mandate (`IFR-18`, `tag 231`).
     CreateRecurringMandate {
@@ -1226,7 +1423,8 @@ pub enum NodeRpcRequest {
         tx_bytes: Vec<u8>,
     },
     /// Adds or removes liquidity targeting an explicit `PoolCurve` (`curve_kind: 0 = ConstantProduct`,
-    /// `1 = StableSwap { amp: stableswap_amp }`, `tag 103`).
+    /// `1 = StableSwap { amp: stableswap_amp }`, `tag 103`, `HI-08`: widened to `u128` so LPs can
+    /// atomically burn full `u128` LP share balances in deep pools).
     PoolLiquidityWithCurve {
         is_remove: bool,
         tx_id: Hash32,
@@ -1234,7 +1432,7 @@ pub enum NodeRpcRequest {
         provider_pubkey: PublicKey,
         asset_id: Hash32,
         xcr_amount: Amount,
-        asset_units_or_lp_shares: u64,
+        asset_units_or_lp_shares: u128,
         curve_kind: u8,
         stableswap_amp: u64,
         fee: Amount,
@@ -1400,6 +1598,26 @@ pub enum NodeRpcRequest {
         salt: [u8; 16],
         signature_bytes: Vec<u8>,
         sponsor_voucher_bytes: Vec<u8>,
+    },
+    /// Uploads one `<= 512 KiB` chunk of a PRG-compressed `XOMRK2` production OMR
+    /// [`xcr_crypto::omr::DetectionKey`] (`tag 223`, `CR-12`), answered with
+    /// [`NodeRpcResponse::OmrHintChunkAck`].
+    SubmitOmrHintChunk {
+        hint_id: Hash32,
+        total_bytes: u32,
+        chunk_index: u16,
+        total_chunks: u16,
+        k_max: u16,
+        params_profile: u8,
+        chunk_data: Vec<u8>,
+    },
+    /// Requests one `<= 512 KiB` chunk of a server-compressed `b"XOMR"` production OMR digest
+    /// for `(epoch, hint_id)` (`tag 224`, `CR-12`), answered with
+    /// [`NodeRpcResponse::OmrDigestChunk`].
+    FetchOmrDigestChunk {
+        epoch: EpochId,
+        hint_id: Hash32,
+        chunk_index: u16,
     },
 }
 
@@ -1745,7 +1963,7 @@ pub enum NodeRpcResponse {
     /// (`tag 106`). Contract operations run only where a certified epoch seal lists them, in
     /// the seal's order and at the seal's time, so every node gets the same result. Sending the
     /// same request again returns this until the operation has run, and its receipt after
-    /// that. [`rpc_call`] and [`PersistentRpcChannel::call`] do that by themselves.
+    /// that. `rpc_call` and `PersistentRpcChannel::call` do that by themselves.
     ContractPending {
         /// The operation's id: `contract_op_id` of the encoded request.
         op_id: Hash32,
@@ -1988,6 +2206,27 @@ pub enum NodeRpcResponse {
         verify_price_bits: u128,
         state_bond_per_byte_bits: u128,
         locked_bond_bits: u128,
+    },
+    /// Acknowledgement for one chunked production OMR detection-key upload (`tag 159`, `CR-12`),
+    /// answering [`NodeRpcRequest::SubmitOmrHintChunk`].
+    OmrHintChunkAck {
+        hint_id: Hash32,
+        accepted: bool,
+        complete: bool,
+        received_chunks: u16,
+        total_chunks: u16,
+        message: String,
+    },
+    /// One `<= 512 KiB` chunk of a server-compressed `b"XOMR"` production OMR digest (`tag 160`,
+    /// `CR-12`), answering [`NodeRpcRequest::FetchOmrDigestChunk`].
+    OmrDigestChunk {
+        epoch: EpochId,
+        hint_id: Hash32,
+        total_bytes: u32,
+        chunk_index: u16,
+        total_chunks: u16,
+        payload_bytes: u32,
+        chunk_data: Vec<u8>,
     },
 }
 

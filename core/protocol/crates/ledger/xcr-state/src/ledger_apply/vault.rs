@@ -42,9 +42,8 @@ use crate::state_leaves::{vault_leaf_hash, vault_locked_bits};
 
 impl LedgerState {
     /// Updates a `Savings Vault` (`balance` + queued `pending` withdrawals) in memory while
-    /// maintaining `locked_contracts_total_bits` and the [`RadixMerkleSet`] state commitment.
+    /// maintaining `locked_contracts_total_bits` and the [`crate::RadixMerkleSet`] state commitment.
     pub fn set_vault_state(&mut self, owner: Address, vault: VaultState) {
-        self.mark_state_dirty();
         self.upsert_vault_mem(owner, vault, true);
     }
 
@@ -53,8 +52,10 @@ impl LedgerState {
         let new_h = update_acc.then(|| vault_leaf_hash(&owner, &vault));
         let old = self.vaults.insert(owner, vault);
         let old_locked = old.as_ref().map_or(0, vault_locked_bits);
-        self.locked_contracts_total_bits =
-            self.locked_contracts_total_bits - old_locked + new_locked;
+        self.locked_contracts_total_bits = self
+            .locked_contracts_total_bits
+            .saturating_sub(old_locked)
+            .saturating_add(new_locked);
         if update_acc {
             let old_h = old.as_ref().map(|o| vault_leaf_hash(&owner, o));
             self.state_tree.replace(old_h.as_ref(), new_h);

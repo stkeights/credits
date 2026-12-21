@@ -285,18 +285,20 @@ impl<'a> EstateOverlay<'a> {
         owned.into_values().collect()
     }
 
-    /// Returns all estate escrow owners whose claim window is due at `epoch`, in ascending
-    /// `Address` order (iterating only active `estate_escrows`, never `accounts`).
+    /// Returns up to `MAX_SWEEP_ITEMS_PER_SEAL` estate escrow owners whose claim window is due
+    /// at `epoch`, in ascending `Address` order, using the `O(log N + k_due)`
+    /// [`LedgerState::due_estate_escrows_capped`] index (`S2-3.6`).
     pub(crate) fn due_estate_windows(&self, epoch: u64) -> Vec<Address> {
         let mut due: BTreeSet<Address> = BTreeSet::new();
-        for (&owner, escrow) in &self.base.estate_escrows {
+        let cap = MAX_SWEEP_ITEMS_PER_SEAL.saturating_add(self.estate_escrows.len());
+        for (owner, escrow) in self.base.due_estate_escrows_capped(epoch, cap) {
             let current = self.estate_escrows.get(&owner).unwrap_or(escrow);
             if current.is_due(epoch) {
                 due.insert(owner);
             }
         }
         for (&owner, escrow) in &self.estate_escrows {
-            if !self.base.estate_escrows.contains_key(&owner) && escrow.is_due(epoch) {
+            if escrow.is_due(epoch) {
                 due.insert(owner);
             }
         }
@@ -311,22 +313,36 @@ impl<'a> EstateOverlay<'a> {
             })
     }
 
-    /// Returns all legacy policy owners due for finalization or late-inflow sweep at `next_epoch`,
-    /// iterating only active `legacy_states` (never `accounts`), in ascending `Address` order.
+    /// Returns legacy policy owners due for finalization or late-inflow sweep at `next_epoch`,
+    /// using the `O(log N + k_due)` [`LedgerState::legacies_ready_to_finalize_capped`] index and
+    /// `finalized_legacy_owners`, in ascending `Address` order (`S2-3.6`).
     pub(crate) fn due_estates(&self, next_epoch: EpochId) -> Vec<Address> {
         let mut due: BTreeSet<Address> = BTreeSet::new();
-        for (&owner, st) in &self.base.legacy_states {
+        let cap = MAX_SWEEP_ITEMS_PER_SEAL.saturating_add(self.legacy_states.len());
+        for (owner, st) in self
+            .base
+            .legacies_ready_to_finalize_capped(next_epoch.0, cap)
+        {
             let current = self.legacy_states.get(&owner).unwrap_or(st);
-            if current.can_finalize(next_epoch.0)
-                || (current.is_finalized() && current.policy.is_some() && self.holds_xcr(&owner))
+            if current.can_finalize(next_epoch.0) {
+                due.insert(owner);
+            }
+        }
+        for &owner in &self.base.finalized_legacy_owners {
+            if due.len() >= cap {
+                break;
+            }
+            if let Some(current) = self.legacy_state(&owner)
+                && current.is_finalized()
+                && current.policy.is_some()
+                && self.holds_xcr(&owner)
             {
                 due.insert(owner);
             }
         }
         for (&owner, st) in &self.legacy_states {
-            if !self.base.legacy_states.contains_key(&owner)
-                && (st.can_finalize(next_epoch.0)
-                    || (st.is_finalized() && st.policy.is_some() && self.holds_xcr(&owner)))
+            if st.can_finalize(next_epoch.0)
+                || (st.is_finalized() && st.policy.is_some() && self.holds_xcr(&owner))
             {
                 due.insert(owner);
             }
@@ -691,7 +707,8 @@ pub(crate) fn pay_estate_records_in(
 /// Builds the exact deterministic [`WalRecord`]s and stealth announcements to pay `amount` of
 /// `owner`'s estate to the heirs of `policy`.
 ///
-/// An estate without a claim window pays directly via [`distribute_to_legacy_allocations_records`].
+/// An estate without a claim window pays directly via
+/// [`crate::legacy_distribution::distribute_to_legacy_allocations_records`].
 /// One with a window pays each heir's share into their stealth output or wave-indexed held escrow
 /// while open, and after closing pays only surviving heirs pro rata (or all heirs if nobody
 /// claimed).

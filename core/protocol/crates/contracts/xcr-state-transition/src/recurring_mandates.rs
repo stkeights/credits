@@ -256,6 +256,12 @@ pub fn pull(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                 "escrowed pull undo window has not matured yet",
             );
         }
+        if *fee > prev.amount
+            && let Some(net_debit) = fee.checked_sub(prev.amount)
+            && let Err(err) = debit_balance_checked(state, payee, net_debit)
+        {
+            return reject(state, *pull_id, err);
+        }
         let Some(new_payee_bal) = payee_bal
             .checked_add(prev.amount)
             .and_then(|v| v.checked_sub(*fee))
@@ -329,6 +335,12 @@ pub fn pull(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         });
         released_prev
     };
+    if *fee > immediate_credit
+        && let Some(net_debit) = fee.checked_sub(immediate_credit)
+        && let Err(err) = debit_balance_checked(state, payee, net_debit)
+    {
+        return reject(state, *pull_id, err);
+    }
     let Some(new_payee_bal) = payee_bal
         .checked_add(immediate_credit)
         .and_then(|v| v.checked_sub(*fee))
@@ -427,6 +439,12 @@ pub fn undo_or_cancel(
         if ctx.now_unix >= pull.pulled_at_unix.saturating_add(m.undo_window_secs) {
             return reject(state, *tx_id, "undo window has expired");
         }
+        if *fee > pull.amount
+            && let Some(net_debit) = fee.checked_sub(pull.amount)
+            && let Err(err) = debit_balance_checked(state, payer, net_debit)
+        {
+            return reject(state, *tx_id, err);
+        }
         let Some(new_payer_bal) = payer_bal
             .checked_add(pull.amount)
             .and_then(|v| v.checked_sub(*fee))
@@ -466,6 +484,12 @@ pub fn undo_or_cancel(
         }
     }
 
+    if *fee > payer_refund
+        && let Some(net_debit) = fee.checked_sub(payer_refund)
+        && let Err(err) = debit_balance_checked(state, payer, net_debit)
+    {
+        return reject(state, *tx_id, err);
+    }
     let Some(new_payer_bal) = payer_bal
         .checked_add(payer_refund)
         .and_then(|v| v.checked_sub(*fee))

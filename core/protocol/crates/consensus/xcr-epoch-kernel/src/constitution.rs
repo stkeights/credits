@@ -240,6 +240,8 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
         records_work_rate,
         median_seal_clock,
         state_commitment_width,
+        retired_era_nullifier_grace_epochs,
+        pq_pool_sunset_active,
     } = rules;
     let StateHygieneRules {
         order_storage_bond_bits,
@@ -415,6 +417,11 @@ fn rules_fields(rules: &ProtocolRules) -> Vec<(&'static str, String)> {
             "state_commitment_width",
             format!("{state_commitment_width:?}"),
         ),
+        (
+            "retired_era_nullifier_grace_epochs",
+            retired_era_nullifier_grace_epochs.to_string(),
+        ),
+        ("pq_pool_sunset_active", pq_pool_sunset_active.to_string()),
     ]
 }
 
@@ -997,6 +1004,7 @@ fn check_mainnet_entry_rules(
         "records_work_rate",
         "key_rotation.enabled",
         "key_rotation.escape_signed_only",
+        "pq_pool_sunset_active",
     ] {
         if parse_bool(b).is_none() {
             return Err(bad("invalid boolean protocol rule field"));
@@ -1032,6 +1040,9 @@ fn check_mainnet_entry_rules(
     }
     if parse_u64("heir_claim_window_epochs").unwrap_or(0) == 0 {
         return Err(bad("heir_claim_window_epochs must be > 0"));
+    }
+    if parse_u64("retired_era_nullifier_grace_epochs").unwrap_or(0) == 0 {
+        return Err(bad("retired_era_nullifier_grace_epochs must be >= 1"));
     }
     if parse_u32("seal_lane_capacity").unwrap_or(0) == 0
         || parse_u32("shielded_lane_capacity").unwrap_or(0) == 0
@@ -1568,6 +1579,8 @@ mod tests {
             ("seal_time_cap", "false"),
             ("median_seal_clock", "false"),
             ("demo_fiat_mediator_enabled", "true"),
+            ("retired_era_nullifier_grace_epochs", "0"),
+            ("pq_pool_sunset_active", "not_a_bool"),
         ] {
             let weakened = with_entry(
                 "mainnet",
@@ -1585,6 +1598,24 @@ mod tests {
                 "expected rejection for mainnet override {bad_override:?}"
             );
         }
+        // Activating `pq_pool_sunset_active = true` via a compliant signalled entry with
+        // valid `retired_era_nullifier_grace_epochs >= 1` is permitted on Mainnet.
+        let sunset_ok = with_entry(
+            "mainnet",
+            &[
+                ("activation.kind", "signalled"),
+                ("activation.bit", "2"),
+                ("activation.start_epoch", "100"),
+                ("activation.window_epochs", &MIN_NOTICE_EPOCHS.to_string()),
+                ("activation.grace_epochs", "0"),
+                ("pq_pool_sunset_active", "true"),
+                ("retired_era_nullifier_grace_epochs", "1000"),
+            ],
+        );
+        assert_eq!(
+            check_successor_report(&own, &sunset_ok, NetworkProfile::Mainnet, 100),
+            Ok(())
+        );
     }
 
     #[test]

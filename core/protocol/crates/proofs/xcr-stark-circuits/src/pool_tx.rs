@@ -73,6 +73,10 @@ use xcr_stark::{
 
 /// ML-KEM-768 ciphertext size.
 pub const NOTE_KEM_CT_BYTES: usize = 1088;
+/// Maximum spent note inputs (`nullifiers`) permitted in a [`PoolTx`].
+pub const MAX_INPUTS: usize = 2;
+/// Maximum output notes permitted in a [`PoolTx`].
+pub const MAX_OUTPUTS: usize = 2;
 /// High bit of the 16-bit note `payload_len` field indicating a 32-byte ephemeral X25519
 /// public key precedes `payload` (V2/V3 view-tag note encoding).
 pub const NOTE_FLAG_X25519_VIEW_TAG: u16 = 0x8000;
@@ -266,6 +270,62 @@ fn encode_note(n: &EncryptedNote, out: &mut Vec<u8>) {
     }
 }
 
+/// Fallible encrypted-note wire encoder validating `kem_ciphertext.len() == NOTE_KEM_CT_BYTES`,
+/// `payload.len() == NOTE_PLAINTEXT_BYTES`, `out_ciphertext.len() <= MAX_OUT_CIPHERTEXT_BYTES`,
+/// and canonical high-order `ephemeral_x25519` (mirroring `note_from_bytes`) without silent `u16`
+/// truncation or panicking.
+pub fn try_encode_note(n: &EncryptedNote, out: &mut Vec<u8>) -> Option<()> {
+    if n.kem_ciphertext.len() != NOTE_KEM_CT_BYTES
+        || n.payload.len() != NOTE_PLAINTEXT_BYTES
+        || n.out_ciphertext.len() > MAX_OUT_CIPHERTEXT_BYTES
+    {
+        return None;
+    }
+    if let Some(eph_pub) = &n.ephemeral_x25519
+        && !xcr_crypto::is_canonical_high_order_x25519_point(eph_pub)
+    {
+        return None;
+    }
+    let payload_len = u16::try_from(n.payload.len()).ok()?;
+    if (payload_len & NOTE_FLAGS_MASK) != 0 {
+        return None;
+    }
+    let out_len = u16::try_from(n.out_ciphertext.len()).ok()?;
+    out.extend_from_slice(&digest_bytes(&n.cm));
+    out.push(n.view_tag);
+    out.extend_from_slice(&n.kem_ciphertext);
+    let mut raw_len = payload_len;
+    if n.ephemeral_x25519.is_some() {
+        raw_len |= NOTE_FLAG_X25519_VIEW_TAG;
+    }
+    let has_v3 = n.has_v3_extensions();
+    if has_v3 {
+        raw_len |= NOTE_FLAG_EXTENDED_V3;
+    }
+    out.extend_from_slice(&raw_len.to_le_bytes());
+    if let Some(eph_pub) = &n.ephemeral_x25519 {
+        out.extend_from_slice(eph_pub);
+    }
+    out.extend_from_slice(&n.payload);
+    out.extend_from_slice(&n.mac);
+    if has_v3 {
+        out.push(u8::from(n.pq_view_tag));
+        out.extend_from_slice(&n.scan_hint);
+        out.extend_from_slice(&out_len.to_le_bytes());
+        out.extend_from_slice(&n.out_ciphertext);
+    }
+    Some(())
+}
+
+/// Fallible single-note wire serializer returning `None` on malformed field lengths.
+pub fn try_note_bytes(n: &EncryptedNote) -> Option<Vec<u8>> {
+    let eph_len = if n.ephemeral_x25519.is_some() { 32 } else { 0 };
+    let mut out =
+        Vec::with_capacity(32 + 1 + NOTE_KEM_CT_BYTES + 2 + eph_len + n.payload.len() + 32);
+    try_encode_note(n, &mut out)?;
+    Some(out)
+}
+
 /// One encrypted note's bytes (as nodes store and serve them).
 pub fn note_bytes(n: &EncryptedNote) -> Vec<u8> {
     let eph_len = if n.ephemeral_x25519.is_some() { 32 } else { 0 };
@@ -314,7 +374,7 @@ impl<'a> Reader<'a> {
         }
         let ephemeral_x25519 = if has_eph {
             let pk: [u8; 32] = self.take(32)?.try_into().ok()?;
-            if pk == [0u8; 32] {
+            if !xcr_crypto::is_canonical_high_order_x25519_point(&pk) {
                 return None;
             }
             Some(pk)
@@ -522,13 +582,108 @@ impl PoolTx {
         }
     }
 
-    /// Fallible wire encoder: returns `None` if both `withdrawal` and `legacy_sweep` are set
-    /// (mutually exclusive on the wire), preventing silent field truncation.
+    /// Fallible wire encoder mirroring [`PoolTx::from_bytes`] structural guards: validates
+    /// `era <= MAX_NOTE_ERA`, `proof_suite_id` in `{0x01, 0x02}` (with `proof_384.is_some()` for
+    /// `0x02`), `nullifiers.len() <= MAX_INPUTS`, `1 <= outputs.len() <= MAX_OUTPUTS`, every
+    /// output note's exact field lengths & canonical X25519 key, deposit signature length,
+    /// `legacy_sweep` invariants, proof length, and final encoded byte cap (`MAX_POOL_TX_BYTES`
+    /// for suite `0x01` / `MAX_POOL_TX_BYTES_PQ128` for suite `0x02`) without silent truncation
+    /// or panics.
     pub fn try_to_bytes(&self) -> Option<Vec<u8>> {
+        if self.era > MAX_NOTE_ERA {
+            return None;
+        }
         if self.withdrawal.is_some() && self.legacy_sweep.is_some() {
             return None;
         }
-        Some(self.to_bytes())
+        if self.nullifiers.len() > MAX_INPUTS
+            || self.outputs.is_empty()
+            || self.outputs.len() > MAX_OUTPUTS
+        {
+            return None;
+        }
+        if let Some(ls) = &self.legacy_sweep
+            && (ls.amount == 0
+                || self.deposit.is_some()
+                || self.outputs.len() != 1
+                || self.nullifiers.is_empty()
+                || self.asset_id.0 != NATIVE_ASSET_ID)
+        {
+            return None;
+        }
+        let (proof, max_bytes) = match self.proof_suite_id {
+            PROOF_SUITE_GOLDILOCKS_SHA256_V1 => (self.proof.to_bytes(), MAX_POOL_TX_BYTES),
+            PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 => {
+                let p384 = self.proof_384.as_ref()?;
+                (p384.to_bytes(), MAX_POOL_TX_BYTES_PQ128)
+            }
+            _ => return None,
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(&digest_bytes(&self.root));
+        out.push(u8::try_from(self.nullifiers.len()).ok()?);
+        for n in &self.nullifiers {
+            out.extend_from_slice(&digest_bytes(n));
+        }
+        out.push(u8::try_from(self.outputs.len()).ok()?);
+        for n in &self.outputs {
+            try_encode_note(n, &mut out)?;
+        }
+        out.extend_from_slice(&self.fee.to_le_bytes());
+        match &self.deposit {
+            Some(d) => {
+                if d.signature.len() > xcr_crypto::MAX_MULTISIG_SIGNATURE_BYTES {
+                    return None;
+                }
+                let sig_len = u32::try_from(d.signature.len()).ok()?;
+                out.push(1);
+                out.extend_from_slice(d.from.as_bytes());
+                out.extend_from_slice(&d.amount.to_le_bytes());
+                out.push(d.public_key.scheme as u8);
+                out.extend_from_slice(d.public_key.merkle_root.as_bytes());
+                out.extend_from_slice(&sig_len.to_le_bytes());
+                out.extend_from_slice(&d.signature);
+            }
+            None => out.push(0),
+        }
+        match (&self.withdrawal, &self.legacy_sweep) {
+            (None, None) => out.push(0),
+            (Some(w), None) => {
+                out.push(1);
+                out.extend_from_slice(w.to.as_bytes());
+                out.extend_from_slice(&w.amount.to_le_bytes());
+            }
+            (None, Some(ls)) => {
+                out.push(2);
+                out.extend_from_slice(ls.account.as_bytes());
+                out.extend_from_slice(&digest_bytes(&ls.owner));
+                out.extend_from_slice(&digest_bytes(&ls.lk));
+                out.extend_from_slice(&ls.amount.to_le_bytes());
+            }
+            (Some(_), Some(_)) => return None,
+        }
+        let proof_len = u32::try_from(proof.len()).ok()?;
+        out.extend_from_slice(&proof_len.to_le_bytes());
+        out.extend_from_slice(&proof);
+        if self.asset_id.0 != NATIVE_ASSET_ID {
+            out.extend_from_slice(&self.era.to_le_bytes());
+            out.push(POOL_TX_TRAILER_V4_ASSET);
+            out.extend_from_slice(&self.pool_shard_id.to_le_bytes());
+            out.push(self.proof_suite_id);
+            out.extend_from_slice(self.asset_id.as_bytes());
+        } else if self.pool_shard_id != 0 || self.proof_suite_id != PROOF_SUITE_GOLDILOCKS_SHA256_V1
+        {
+            out.extend_from_slice(&self.era.to_le_bytes());
+            out.push(POOL_TX_TRAILER_V3);
+            out.extend_from_slice(&self.pool_shard_id.to_le_bytes());
+            out.push(self.proof_suite_id);
+        } else if self.era != 0 {
+            out.extend_from_slice(&self.era.to_le_bytes());
+        }
+        if out.len() > max_bytes {
+            return None;
+        }
+        Some(out)
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -1314,7 +1469,7 @@ pub fn address_from_uri(uri: &str) -> Option<crate::pool::ShieldedAddress> {
         }
         l if l == v2_len => {
             let pk: [u8; 32] = raw[v1_len..].try_into().ok()?;
-            if pk == [0u8; 32] {
+            if !xcr_crypto::is_canonical_high_order_x25519_point(&pk) {
                 return None;
             }
             (Some(pk), [0u8; DIVERSIFIER_BYTES])
@@ -1322,7 +1477,9 @@ pub fn address_from_uri(uri: &str) -> Option<crate::pool::ShieldedAddress> {
         _ => {
             let pk: [u8; 32] = raw[v1_len..v2_len].try_into().ok()?;
             let div: [u8; DIVERSIFIER_BYTES] = raw[v2_len..].try_into().ok()?;
-            if pk == [0u8; 32] || div == [0u8; DIVERSIFIER_BYTES] {
+            if !xcr_crypto::is_canonical_high_order_x25519_point(&pk)
+                || div == [0u8; DIVERSIFIER_BYTES]
+            {
                 return None;
             }
             (Some(pk), div)
@@ -1569,5 +1726,233 @@ mod tests {
             downgrade_suite.verify_proof(&chain),
             Err(VerifyError::BadStatement)
         );
+    }
+
+    #[test]
+    fn hi01_rejects_rfc7748_low_order_and_non_canonical_x25519_across_shielded_pool() {
+        use crate::pool::{CompactNoteHeader, create_note_v3};
+
+        let bob = SpendingKey::from_seed(&[0x51; 32]);
+        let bob_addr = bob.tagged_address();
+        let bob_ivk = bob.incoming_viewing_key();
+        let (_, valid_v2) = create_note(&bob_addr, 42, b"v2", &[0x52; 32]).unwrap();
+        let (_, valid_v3) =
+            create_note_v3(&bob_addr, 42, b"v3", &[0x53; 32], [1, 2, 3, 4], Vec::new()).unwrap();
+        assert!(valid_v2.ephemeral_x25519.is_some());
+        assert!(valid_v3.ephemeral_x25519.is_some());
+
+        // Collect all RFC 7748 low-order points (0, 1, order-8, p-1, etc.) + non-canonical
+        // high-bit (`pk[31] |= 0x80`) + `>= 2^255 - 19` encodings.
+        let mut bad_points: Vec<[u8; 32]> = xcr_crypto::X25519_LOW_ORDER_POINTS.to_vec();
+        let mut one = [0u8; 32];
+        one[0] = 1;
+        bad_points.push(one);
+        let mut p_minus_1 = [0xffu8; 32];
+        p_minus_1[0] = 0xec;
+        p_minus_1[31] = 0x7f;
+        bad_points.push(p_minus_1);
+        let mut p_exact = [0xffu8; 32];
+        p_exact[0] = 0xed;
+        p_exact[31] = 0x7f;
+        bad_points.push(p_exact);
+        let mut high_bit_set = valid_v2.ephemeral_x25519.unwrap();
+        high_bit_set[31] |= 0x80;
+        bad_points.push(high_bit_set);
+        let mut over_p = [0xffu8; 32];
+        over_p[31] = 0x7f;
+        bad_points.push(over_p);
+
+        for bad_pk in &bad_points {
+            assert!(
+                !xcr_crypto::is_canonical_high_order_x25519_point(bad_pk),
+                "test point must be rejected by canonical check"
+            );
+
+            // 1. `PoolTx::from_bytes` & `note_from_bytes` reject low-order / non-canonical eph_pk.
+            let mut bad_note = valid_v2.clone();
+            bad_note.ephemeral_x25519 = Some(*bad_pk);
+            let bad_note_wire = note_bytes(&bad_note);
+            assert!(note_from_bytes(&bad_note_wire).is_none());
+
+            let mut bad_tx = sample_tx();
+            bad_tx.outputs = vec![bad_note.clone()];
+            let bad_tx_wire = bad_tx.to_bytes();
+            assert!(PoolTx::from_bytes(&bad_tx_wire).is_none());
+
+            // 2. `CompactNoteHeader::from_bytes` & `EncryptedNote::compact_header` reject bad_pk.
+            let hdr_wire = CompactNoteHeader {
+                view_tag: bad_note.view_tag,
+                eph_pk: *bad_pk,
+                shard_hint: 7,
+            }
+            .to_bytes();
+            assert!(CompactNoteHeader::from_bytes(&hdr_wire).is_none());
+            assert!(bad_note.compact_header(7).is_none());
+
+            // 3. `address_from_uri` rejects bad `scan_pub` in BOTH V2 and V3 diversified URIs.
+            let mut bad_v2_addr = bob_addr.clone();
+            bad_v2_addr.scan_pub = Some(*bad_pk);
+            bad_v2_addr.diversifier = [0u8; DIVERSIFIER_BYTES];
+            assert!(address_from_uri(&address_to_uri(&bad_v2_addr)).is_none());
+
+            let mut bad_v3_addr = bad_v2_addr.clone();
+            bad_v3_addr.diversifier = [0x99; DIVERSIFIER_BYTES];
+            assert!(address_from_uri(&address_to_uri(&bad_v3_addr)).is_none());
+
+            // 4. `create_note` / `create_note_v3` (`derive_x25519_ephemeral`) reject bad `scan_pub`.
+            assert!(create_note(&bad_v2_addr, 10, b"hi", &[0x54; 32]).is_none());
+            assert!(
+                create_note_v3(&bad_v2_addr, 10, b"hi", &[0x55; 32], [0; 4], Vec::new()).is_none()
+            );
+
+            // 5. Viewing-key `matches_compact_header` & `decrypt_with_stats` (V2 + V3) reject bad_pk.
+            let bad_hdr = CompactNoteHeader {
+                view_tag: 0,
+                eph_pk: *bad_pk,
+                shard_hint: 0,
+            };
+            assert!(!bob_ivk.matches_compact_header(&bad_hdr));
+            assert_eq!(bob_ivk.decrypt_with_stats(&bad_note), (None, false));
+
+            let mut bad_v3_note = valid_v3.clone();
+            bad_v3_note.ephemeral_x25519 = Some(*bad_pk);
+            assert!(bob_ivk.decrypt_with_stats(&bad_v3_note).0.is_none());
+        }
+    }
+
+    #[test]
+    fn lo01_try_to_bytes_and_try_encode_note_validate_all_bounds_without_panicking() {
+        let valid_tx = sample_tx();
+        let bytes = valid_tx.try_to_bytes().expect("valid tx encodes");
+        assert_eq!(bytes, valid_tx.to_bytes());
+        assert_eq!(
+            try_note_bytes(&valid_tx.outputs[0]).unwrap(),
+            note_bytes(&valid_tx.outputs[0])
+        );
+
+        // 1. Wrong note payload length (too short or too long, including >= 0x4000 flag overlap).
+        let mut short_payload = valid_tx.clone();
+        short_payload.outputs[0].payload.pop();
+        assert!(try_note_bytes(&short_payload.outputs[0]).is_none());
+        assert!(short_payload.try_to_bytes().is_none());
+
+        let mut huge_payload = valid_tx.clone();
+        huge_payload.outputs[0].payload = vec![0u8; 0x4000 + 10];
+        assert!(try_note_bytes(&huge_payload.outputs[0]).is_none());
+        assert!(huge_payload.try_to_bytes().is_none());
+
+        // 2. Oversized `out_ciphertext` (> MAX_OUT_CIPHERTEXT_BYTES).
+        let mut huge_out_ct = valid_tx.clone();
+        huge_out_ct.outputs[0].out_ciphertext = vec![0xaa; MAX_OUT_CIPHERTEXT_BYTES + 1];
+        assert!(try_note_bytes(&huge_out_ct.outputs[0]).is_none());
+        assert!(huge_out_ct.try_to_bytes().is_none());
+
+        // 3. Invalid `kem_ciphertext` length.
+        let mut bad_kem = valid_tx.clone();
+        bad_kem.outputs[0].kem_ciphertext.pop();
+        assert!(try_note_bytes(&bad_kem.outputs[0]).is_none());
+        assert!(bad_kem.try_to_bytes().is_none());
+
+        // 4. `nullifiers.len() > MAX_INPUTS` rejected without silent u8 truncation.
+        let mut too_many_inputs = valid_tx.clone();
+        too_many_inputs.nullifiers = vec![[Fp::ONE; 4]; MAX_INPUTS + 1];
+        assert!(too_many_inputs.try_to_bytes().is_none());
+
+        // 5. `outputs.is_empty()` or `outputs.len() > MAX_OUTPUTS` rejected cleanly.
+        let mut zero_outputs = valid_tx.clone();
+        zero_outputs.outputs.clear();
+        assert!(zero_outputs.try_to_bytes().is_none());
+
+        let mut too_many_outputs = valid_tx.clone();
+        let n0 = valid_tx.outputs[0].clone();
+        too_many_outputs.outputs = vec![n0.clone(), n0.clone(), n0];
+        assert!(too_many_outputs.try_to_bytes().is_none());
+    }
+
+    #[test]
+    fn ra1_l2_try_to_bytes_and_try_encode_note_mirror_from_bytes_guards() {
+        let valid_tx = sample_tx();
+        assert!(valid_tx.try_to_bytes().is_some());
+
+        // 1. Low-order / non-canonical ephemeral_x25519 rejected by try_encode_note & try_to_bytes.
+        let mut low_order_note = valid_tx.outputs[0].clone();
+        low_order_note.ephemeral_x25519 = Some([0u8; 32]);
+        assert!(try_note_bytes(&low_order_note).is_none());
+        let mut bad_eph_tx = valid_tx.clone();
+        bad_eph_tx.outputs[0] = low_order_note;
+        assert!(bad_eph_tx.try_to_bytes().is_none());
+
+        // 2. Era > MAX_NOTE_ERA rejected.
+        let mut bad_era = valid_tx.clone();
+        bad_era.era = MAX_NOTE_ERA + 1;
+        assert!(bad_era.try_to_bytes().is_none());
+
+        // 3. Unknown proof_suite_id rejected, and suite 0x02 without proof_384 rejected.
+        let mut bad_suite = valid_tx.clone();
+        bad_suite.proof_suite_id = 0x03;
+        assert!(bad_suite.try_to_bytes().is_none());
+
+        let mut missing_p384 = valid_tx.clone();
+        missing_p384.proof_suite_id = PROOF_SUITE_GOLDILOCKS_SHA3_384_V1;
+        missing_p384.proof_384 = None;
+        assert!(missing_p384.try_to_bytes().is_none());
+
+        // 4. `legacy_sweep` structural invariants (amount > 0, no deposit, 1 output, >=1 nullifier,
+        //    native asset_id == ZERO).
+        let valid_sweep = LegacyPoolSweep {
+            account: Address::from_bytes([0x11; 32]),
+            owner: [Fp::new(1); 4],
+            lk: [Fp::new(2); 4],
+            amount: 100,
+        };
+        let mut ok_sweep_tx = valid_tx.clone();
+        ok_sweep_tx.deposit = None;
+        ok_sweep_tx.withdrawal = None;
+        ok_sweep_tx.nullifiers = vec![[Fp::new(7); 4]];
+        ok_sweep_tx.outputs = vec![valid_tx.outputs[0].clone()];
+        ok_sweep_tx.legacy_sweep = Some(valid_sweep);
+        let sweep_wire = ok_sweep_tx
+            .try_to_bytes()
+            .expect("valid legacy_sweep encodes");
+        assert_eq!(PoolTx::from_bytes(&sweep_wire), Some(ok_sweep_tx.clone()));
+
+        // amount == 0 rejected
+        let mut zero_amt = ok_sweep_tx.clone();
+        zero_amt.legacy_sweep.as_mut().unwrap().amount = 0;
+        assert!(zero_amt.try_to_bytes().is_none());
+
+        // deposit.is_some() rejected
+        let mut with_dep = ok_sweep_tx.clone();
+        with_dep.deposit = Some(Deposit {
+            from: Address::from_bytes([0x22; 32]),
+            amount: 10,
+            public_key: PublicKey {
+                scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+                merkle_root: Hash32([0x33; 32]),
+            },
+            signature: Vec::new(),
+        });
+        assert!(with_dep.try_to_bytes().is_none());
+
+        // outputs.len() != 1 rejected
+        let mut two_out = ok_sweep_tx.clone();
+        two_out.outputs.push(valid_tx.outputs[0].clone());
+        assert!(two_out.try_to_bytes().is_none());
+
+        // nullifiers.is_empty() rejected
+        let mut no_nf = ok_sweep_tx.clone();
+        no_nf.nullifiers.clear();
+        assert!(no_nf.try_to_bytes().is_none());
+
+        // non-native asset_id rejected
+        let mut non_native = ok_sweep_tx;
+        non_native.asset_id = Hash32([0x99; 32]);
+        assert!(non_native.try_to_bytes().is_none());
+
+        // 5. Final encoded byte cap (`MAX_POOL_TX_BYTES` for suite 0x01) enforced.
+        let mut oversized_01 = valid_tx;
+        oversized_01.proof.fri_remainder = vec![xcr_stark::field::Fp3::default(); 5_000];
+        assert!(oversized_01.to_bytes().len() > MAX_POOL_TX_BYTES);
+        assert!(oversized_01.try_to_bytes().is_none());
     }
 }

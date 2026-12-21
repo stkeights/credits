@@ -360,16 +360,6 @@ pub fn split_secret_shamir(
     Ok(shares)
 }
 
-/// Alias for [`split_secret_shamir`].
-pub fn split_with_entropy(
-    secret: &[u8; 32],
-    threshold: u8,
-    total_shares: u8,
-    entropy: &[u8; 32],
-) -> Result<Vec<ShamirShare>, ShamirError> {
-    split_secret_shamir(secret, threshold, total_shares, entropy)
-}
-
 /// Evaluates the Lagrange interpolation at `target_x` across `(x_m, y_m)` points in `GF(256)`.
 fn lagrange_eval_at<F>(subset: &[ShamirShare], target_x: u8, byte_of: F) -> u8
 where
@@ -510,11 +500,6 @@ fn combine_secret_shamir_inner(
     Ok(out)
 }
 
-/// Alias for [`combine_secret_shamir`].
-pub fn combine(shares: &[ShamirShare]) -> Result<ZeroizingSeed, ShamirError> {
-    combine_secret_shamir(shares)
-}
-
 #[inline]
 fn gf256_mul(mut a: u8, mut b: u8) -> u8 {
     let mut p = 0u8;
@@ -556,7 +541,7 @@ mod tests {
     #[test]
     fn shamir_2_of_3_and_3_of_5_reconstruct_across_any_subset() {
         let seed = [0x9C; 32];
-        let shares = split_with_entropy(&seed, 2, 3, &[0x11; 32]).unwrap();
+        let shares = split_secret_shamir(&seed, 2, 3, &[0x11; 32]).unwrap();
         assert_eq!(shares.len(), 3);
 
         // Verify URI roundtrip and Guardian Card formatting on every share:
@@ -571,7 +556,7 @@ mod tests {
 
         // Any 2-of-3 combination recovers exact master seed:
         assert_eq!(
-            combine(&[shares[0].clone(), shares[1].clone()])
+            combine_secret_shamir(&[shares[0].clone(), shares[1].clone()])
                 .unwrap()
                 .as_bytes(),
             &seed

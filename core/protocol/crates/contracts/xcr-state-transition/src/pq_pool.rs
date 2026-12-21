@@ -48,7 +48,7 @@
 //! ([`Transact::estate`]), because paying an estate also writes the heirs' stealth
 //! announcements.
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -56,7 +56,7 @@ use alloc::vec::Vec;
 
 use xcr_contracts::keys::verify_address_sig_in;
 use xcr_crypto::{PublicKey, domain_hash};
-use xcr_primitives::{Address, Amount, ChainDomain, Hash32, LegacySplitPolicy, ShardId};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, LegacySplitPolicy, ShardId};
 use xcr_stark::field::P;
 use xcr_stark::m31_suite::M31;
 use xcr_stark::rpo::Digest;
@@ -77,15 +77,16 @@ use xcr_stark_circuits::pool_air::{
 use xcr_stark_circuits::pool_tx::{PoolTx, note_bytes};
 use xcr_state::state_leaves::pq_pool_note_acc_step;
 use xcr_state::{
-    ArchiveRecord, ArchivedAccountStub, BackupNoteFrontier384, LedgerState,
-    MAX_RECENT_PQ_POOL_ROOTS, PQ_POOL_ERA_CAPACITY, PqPoolFastState, StoredLegacyState, WalRecord,
-    pq_nullifier_key, pq_pool_era_anchor_key, pq_pool_frontier_len,
+    ArchiveRecord, ArchivedAccountStub, BackupNoteFrontier384, LedgerState, PQ_POOL_ERA_CAPACITY,
+    PqPoolFastState, StoredLegacyState, WalRecord, pq_nullifier_key, pq_pool_era_anchor_key,
+    pq_pool_frontier_len,
 };
 use xcr_wire_protocol::rpc::{
     MAX_EMERGENCY_EXIT_PROOF_BYTES, MAX_PQ_NULLIFIER_QUERY, NodeRpcRequest, NodeRpcResponse,
     PQ_POOL_NOTES_PER_PAGE, PQ_POOL_PAGE_BYTES,
 };
 
+use crate::domain_nullifier::DomainNullifier;
 use crate::staged_ledger::archive_stub_record;
 use crate::{Change, Ctx, Outcome, charge_split};
 
@@ -268,6 +269,7 @@ pub(crate) struct PqPoolOverlay<'a> {
     pq_pool_total_notes: u64,
     pq_pool_active_era: u32,
     pq_pool_note_acc: Hash32,
+    pq_pool_live_root: Option<Hash32>,
     spent_nullifiers: BTreeSet<Hash32>,
     revival_nullifiers: BTreeSet<[u8; 32]>,
     pq_pool_fast: Option<PqPoolFastState>,
@@ -276,10 +278,6 @@ pub(crate) struct PqPoolOverlay<'a> {
     added_roots: BTreeSet<Hash32>,
     added_frozen_roots: BTreeSet<Hash32>,
     evicted_roots: BTreeSet<Hash32>,
-    base_recent_promoted: BTreeSet<Hash32>,
-    base_recent_cursor: usize,
-    new_recent_roots: VecDeque<Hash32>,
-    recent_len: usize,
 }
 
 impl<'a> PqPoolOverlay<'a> {
@@ -297,6 +295,7 @@ impl<'a> PqPoolOverlay<'a> {
             pq_pool_total_notes: base_total,
             pq_pool_active_era: base.pq_pool_active_era,
             pq_pool_note_acc: base.pq_pool_note_acc,
+            pq_pool_live_root: base.pq_pool_live_root,
             spent_nullifiers: BTreeSet::new(),
             revival_nullifiers: BTreeSet::new(),
             pq_pool_fast: None,
@@ -305,10 +304,6 @@ impl<'a> PqPoolOverlay<'a> {
             added_roots: BTreeSet::new(),
             added_frozen_roots: BTreeSet::new(),
             evicted_roots: BTreeSet::new(),
-            base_recent_promoted: BTreeSet::new(),
-            base_recent_cursor: 0,
-            new_recent_roots: VecDeque::new(),
-            recent_len: base.pq_pool_recent_roots.len(),
         }
     }
 
@@ -370,7 +365,7 @@ impl<'a> PqPoolOverlay<'a> {
     }
 
     #[inline]
-    fn is_frozen_root(&self, root: &Hash32) -> bool {
+    pub(crate) fn is_frozen_root(&self, root: &Hash32) -> bool {
         self.added_frozen_roots.contains(root) || self.base.pq_pool_frozen_era_roots.contains(root)
     }
 
@@ -402,49 +397,25 @@ impl<'a> PqPoolOverlay<'a> {
     }
 
     fn record_frozen_era_root(&mut self, root: Hash32) {
-        let newly_frozen = !self.is_frozen_root(&root);
-        if newly_frozen {
+        if !self.is_frozen_root(&root) {
             self.added_frozen_roots.insert(root);
         }
-        let newly_inserted = !self.has_pq_pool_root(&root);
-        if newly_inserted {
+        if self.pq_pool_live_root == Some(root) {
+            self.pq_pool_live_root = None;
+        }
+        if !self.has_pq_pool_root(&root) {
             self.evicted_roots.remove(&root);
             self.added_roots.insert(root);
         }
-        if newly_frozen && !newly_inserted {
-            let mut removed = 0usize;
-            let before_new = self.new_recent_roots.len();
-            self.new_recent_roots.retain(|r| r != &root);
-            removed += before_new - self.new_recent_roots.len();
-            if !self.base_recent_promoted.contains(&root) {
-                let base_hits = self
-                    .base
-                    .pq_pool_recent_roots
-                    .iter()
-                    .skip(self.base_recent_cursor)
-                    .filter(|r| **r == root)
-                    .count();
-                if base_hits > 0 {
-                    self.base_recent_promoted.insert(root);
-                    removed += base_hits;
-                }
-            }
-            self.recent_len = self.recent_len.saturating_sub(removed);
-        }
     }
 
-    fn pop_oldest_recent_root(&mut self) -> Option<Hash32> {
-        while self.base_recent_cursor < self.base.pq_pool_recent_roots.len() {
-            let r = self.base.pq_pool_recent_roots[self.base_recent_cursor];
-            self.base_recent_cursor += 1;
-            if !self.base_recent_promoted.contains(&r) {
-                return Some(r);
-            }
-        }
-        self.new_recent_roots.pop_front()
+    fn is_in_recent_roots(&self, root: &Hash32) -> bool {
+        self.base.pq_pool_recent_roots.contains(root)
     }
 
-    fn record_rolling_root(&mut self, root: Hash32) {
+    /// Mirrors [`LedgerState::record_pq_pool_live_root`] (`S3-08`): updates the active intra-epoch
+    /// live root without churning the `4,096`-epoch `pq_pool_recent_roots` anchor ring.
+    fn record_live_root(&mut self, root: Hash32) {
         if self.is_frozen_root(&root) {
             if !self.has_pq_pool_root(&root) {
                 self.evicted_roots.remove(&root);
@@ -452,24 +423,26 @@ impl<'a> PqPoolOverlay<'a> {
             }
             return;
         }
-        if !self.has_pq_pool_root(&root) {
-            self.evicted_roots.remove(&root);
-            self.added_roots.insert(root);
-            self.new_recent_roots.push_back(root);
-            self.recent_len += 1;
-            while self.recent_len > MAX_RECENT_PQ_POOL_ROOTS {
-                let Some(evicted) = self.pop_oldest_recent_root() else {
-                    break;
-                };
-                self.recent_len -= 1;
-                if !self.is_frozen_root(&evicted) && self.has_pq_pool_root(&evicted) {
-                    self.added_roots.remove(&evicted);
-                    if self.base.pq_pool_roots.contains(&evicted) {
-                        self.evicted_roots.insert(evicted);
-                    }
-                }
+        if self.pq_pool_live_root == Some(root) {
+            if !self.has_pq_pool_root(&root) {
+                self.evicted_roots.remove(&root);
+                self.added_roots.insert(root);
+            }
+            return;
+        }
+        if let Some(old_live) = self.pq_pool_live_root.replace(root)
+            && old_live != root
+            && !self.is_frozen_root(&old_live)
+            && !self.is_in_recent_roots(&old_live)
+            && self.has_pq_pool_root(&old_live)
+        {
+            self.added_roots.remove(&old_live);
+            if self.base.pq_pool_roots.contains(&old_live) {
+                self.evicted_roots.insert(old_live);
             }
         }
+        self.evicted_roots.remove(&root);
+        self.added_roots.insert(root);
     }
 
     /// Applies the pool-relevant effects of `record` into this overlay, matching
@@ -562,10 +535,16 @@ impl<'a> PqPoolOverlay<'a> {
                     for &r in &roots[..last_idx] {
                         self.record_frozen_era_root(r);
                     }
-                    self.record_rolling_root(roots[last_idx]);
+                    self.record_live_root(roots[last_idx]);
+                } else if roots.len() == 1
+                    && self.pq_pool_active_era > pre_notes_active_era
+                    && self.pq_pool_total_notes
+                        == u64::from(self.pq_pool_active_era).saturating_mul(PQ_POOL_ERA_CAPACITY)
+                {
+                    self.record_frozen_era_root(roots[0]);
                 } else {
                     for &r in roots {
-                        self.record_rolling_root(r);
+                        self.record_live_root(r);
                     }
                 }
                 self.pq_pool_balance = *new_pool_balance;
@@ -573,6 +552,9 @@ impl<'a> PqPoolOverlay<'a> {
                     self.accounts.insert(addr, bal);
                 }
                 self.spent_nullifiers.insert(*tx_id);
+            }
+            WalRecord::SetPqPoolLiveRoot { root } => {
+                self.record_live_root(*root);
             }
             WalRecord::Archive(ArchiveRecord::Snapshot { stubs, .. }) => {
                 for &(addr, stub) in stubs {
@@ -932,7 +914,10 @@ pub(crate) fn transact_decoded_in(
                 view.has_pq_pool_root(&key)
                     || (tx.era == 0 && first_tree && tx.root == frontier.root())
             }
-            RootCheck::Anchors(anchors) => anchors.contains(&key),
+            RootCheck::Anchors(anchors) => {
+                anchors.contains(&key)
+                    || (view.is_frozen_root(&key) && !view.base.is_era_compacted(tx.era))
+            }
         };
         if !known {
             return no("unknown note-tree root");
@@ -1131,7 +1116,8 @@ pub(crate) fn transact_decoded_in(
         .iter()
         .map(|&(_, anchor, _)| anchor)
         .collect();
-    roots.push(anchor_key(forest.active_era, &new_root));
+    let active_live_root = anchor_key(forest.active_era, &new_root);
+    roots.push(active_live_root);
     let fs = charge_split(
         ctx.legacy_supply_floor_bps,
         Amount::from_bits(u128::from(tx.fee)),
@@ -1152,28 +1138,39 @@ pub(crate) fn transact_decoded_in(
         account_updates,
         fee_burned: fs.burned,
     };
-    // `P-C03` + `RA3-CRIT-01`: Advance the parallel 384-bit SHAKE256 `BackupNoteFrontier384`
-    // deterministically from verified `(cm, global_position, asset_id)` — NEVER untrusted
-    // `XCRBK384` ciphertext bytes.
-    let next_backup_frontier = if tx.outputs.is_empty() {
-        None
+    // `P-C03` + `RA3-CRIT-01` + `S3-04`: Advance the parallel 384-bit SHAKE256
+    // `BackupNoteFrontier384` in per-era depth-32 mode (`append_for_era`), rolling over cleanly
+    // into `retired_era_backup_roots_384[era]` at every `2^32`-note era boundary instead of
+    // hitting a global depth-48 halt!
+    let mut rolled_backup_eras: Vec<(u32, [u8; 48])> = Vec::new();
+    let (next_backup_frontier, next_backup_root_384) = if tx.outputs.is_empty() {
+        (None, state.pq_pool_backup_root_384)
     } else {
         let mut bf = view.backup_frontier_384();
+        let mut cur_backup_era = active_era;
         for (i, o) in tx.outputs.iter().enumerate() {
             let global_pos = total_notes.saturating_add(i as u64);
             let backup_cm = deterministic_backup_cm(&o.cm, global_pos, &tx.asset_id);
-            if bf.append(backup_cm).is_err() {
-                return no("backup note tree 384 capacity exhausted or corrupt");
+            let (_, _, rolled_frozen) = match bf.append_for_era(backup_cm) {
+                Ok(res) => res,
+                Err(_) => return no("backup note tree 384 capacity exhausted or corrupt"),
+            };
+            if let Some(frozen_384) = rolled_frozen {
+                rolled_backup_eras.push((cur_backup_era, frozen_384));
+                cur_backup_era = cur_backup_era.saturating_add(1);
             }
         }
-        Some(bf)
+        let next_root = if bf.is_empty() {
+            [0u8; 48]
+        } else {
+            bf.era_root()
+        };
+        (Some(bf), next_root)
     };
-    // `RA2-HIGH-01` + `RA3-HIGH-01`: Whenever an era rolls over (especially Era `>= 1` where
-    // `UpsertPqPool.roots` holds the BLAKE3 `ERA_ANCHOR` key rather than raw RPO), emit
-    // `WalRecord::SetPqPoolMeta` carrying the exact raw RPO `Digest` in `retired_era_note_roots`.
-    let rollover_meta_record = if newly_frozen_eras.is_empty() {
-        None
-    } else {
+    // Emit `WalRecord::SetPqPoolMeta` whenever outputs were appended (so `SetPqPoolBackupFrontier384`
+    // preserves the per-era depth-32 `era_root()`, `S3-04`) OR whenever an era rolled over
+    // (`RA2-HIGH-01` + `RA3-HIGH-01`: exact raw RPO `Digest` in `retired_era_note_roots`).
+    let meta_record = if !tx.outputs.is_empty() || !newly_frozen_eras.is_empty() {
         let mut next_note_acc = view.pq_pool_note_acc();
         for (i, note_raw) in encoded_notes.iter().enumerate() {
             next_note_acc = pq_pool_note_acc_step(
@@ -1185,9 +1182,6 @@ pub(crate) fn transact_decoded_in(
         let next_total_notes = total_notes.saturating_add(encoded_notes.len() as u64);
         let next_active_era = LedgerState::active_pq_pool_era_for_total_notes(next_total_notes)
             .max(forest.active_era);
-        let next_backup_root_384 = next_backup_frontier
-            .as_ref()
-            .map_or(state.pq_pool_backup_root_384, BackupNoteFrontier384::root);
         let retired_era_note_roots: Vec<(u32, Hash32)> = newly_frozen_eras
             .iter()
             .map(|&(era, _, raw_root)| (era, raw_root))
@@ -1201,22 +1195,43 @@ pub(crate) fn transact_decoded_in(
             retired_era_nullifier_roots: Vec::new(),
             revival_nullifiers: Vec::new(),
         })
+    } else {
+        None
     };
     let mut records = Vec::with_capacity(
-        1 + usize::from(!raw_nullifiers.is_empty())
+        2 + usize::from(!raw_nullifiers.is_empty())
+            + usize::from(meta_record.is_some())
             + usize::from(next_backup_frontier.is_some())
-            + usize::from(rollover_meta_record.is_some())
+            + usize::from(!rolled_backup_eras.is_empty())
             + extra_records.len()
             + usize::from(!stub_map.is_empty()),
     );
     records.push(record);
+    // `S3-08`: Update the intra-epoch live pool root without churning `pq_pool_recent_roots`.
+    records.push(WalRecord::SetPqPoolLiveRoot {
+        root: active_live_root,
+    });
+    // Emit `SetPqPoolMeta` BEFORE `SetPqPoolBackupFrontier384` so `set_pq_pool_backup_frontier_384_mem`
+    // sees `pq_pool_backup_root_384 == frontier.era_root()` and preserves the depth-32 root (`S3-04`).
+    if let Some(meta_rec) = meta_record {
+        records.push(meta_rec);
+    }
     if let Some(frontier_384) = next_backup_frontier {
         records.push(WalRecord::SetPqPoolBackupFrontier384 {
             frontier: frontier_384,
         });
     }
-    if let Some(meta_rec) = rollover_meta_record {
-        records.push(meta_rec);
+    if !rolled_backup_eras.is_empty() {
+        records.push(WalRecord::Archive(ArchiveRecord::StateSnapshot {
+            root_only_min_post_archive_nonce: 0,
+            root_only_archive_epoch_waterline: EpochId(0),
+            dust_swept_bits: 0,
+            next_archive_seq: 0,
+            retired_era_archives: Vec::new(),
+            pq_pool_frozen_era_roots: Vec::new(),
+            pq_pool_era_retired_at: Vec::new(),
+            retired_era_backup_roots_384: rolled_backup_eras,
+        }));
     }
     // `08 HIGH-09` + `C-15`: Persist canonical raw 32-byte RPO pool spend nullifiers on every
     // pool spend so `SpentKeyGaps::try_from_pool_nullifier_bytes(&state.pq_pool_raw_nullifiers)`
@@ -1284,13 +1299,13 @@ pub fn era_migration_revival_binding(
 }
 
 /// 4-byte wire magic prefix inside `SubmitEraMigrationRevival::revival_proof_bytes` selecting
-/// the finalized-estate [`EraMigrationAuth::LegacySweep`] heir revival path (`P-C03`).
+/// the finalized-estate `EraMigrationAuth::LegacySweep` heir revival path (`P-C03`).
 ///
 /// Standard owner [`EraMigrationRevivalProof`] payloads begin with `gap_tree_depth: u8` in
 /// `1..=48`, whereas `b'X' == 88`, so this prefix is unconditionally unambiguous.
 pub const ERA_MIGRATION_LEGACY_SWEEP_MAGIC: [u8; 4] = *b"XLSW";
 
-/// Encodes a [`SubmitEraMigrationRevival::revival_proof_bytes`] payload for a finalized-estate
+/// Encodes a `SubmitEraMigrationRevival::revival_proof_bytes` payload for a finalized-estate
 /// `LegacySweep` heir revival (`XLSW || deceased(32) || owner_digest(32) || lk_digest(32) ||
 /// proof_bytes`, `P-C03`).
 #[must_use]
@@ -1342,6 +1357,7 @@ struct VerifiedEraRevival {
     next_note_acc: Hash32,
     next_backup_frontier: BackupNoteFrontier384,
     next_backup_root_384: [u8; 48],
+    rolled_backup_era_root_384: Option<(u32, [u8; 48])>,
 }
 
 fn validate_era_migration_revival(
@@ -1506,10 +1522,17 @@ fn validate_era_migration_revival(
     let note_idx = state.pq_pool_total_notes;
     let mut next_backup_frontier = state.pq_pool_backup_frontier_384.clone();
     let backup_cm = deterministic_backup_cm(&new_commitment, note_idx, &Hash32::ZERO);
-    if next_backup_frontier.append(backup_cm).is_err() {
-        return Ok(Err("backup note tree 384 capacity exhausted or corrupt"));
-    }
-    let next_backup_root_384 = next_backup_frontier.root();
+    let (_, _, rolled_frozen_384) = match next_backup_frontier.append_for_era(backup_cm) {
+        Ok(res) => res,
+        Err(_) => return Ok(Err("backup note tree 384 capacity exhausted or corrupt")),
+    };
+    let next_backup_root_384 = if next_backup_frontier.is_empty() {
+        [0u8; 48]
+    } else {
+        next_backup_frontier.era_root()
+    };
+    let rolled_backup_era_root_384 =
+        rolled_frozen_384.map(|frozen| (state.pq_pool_active_era, frozen));
 
     let next_total_notes = note_idx.saturating_add(1);
     let next_active_era =
@@ -1532,6 +1555,7 @@ fn validate_era_migration_revival(
         next_note_acc,
         next_backup_frontier,
         next_backup_root_384,
+        rolled_backup_era_root_384,
     }))
 }
 
@@ -1550,7 +1574,8 @@ pub fn submit_era_migration_revival(
     let NodeRpcRequest::SubmitEraMigrationRevival { tx_id, .. } = req else {
         unreachable!("dispatched by request type")
     };
-    if state.spent_nullifiers.contains(tx_id) {
+    let tx_nullifier = DomainNullifier::era_migration_revival(chain, tx_id).as_hash();
+    if state.spent_nullifiers.contains(&tx_nullifier) {
         return Ok(Outcome::Answer(receipt(
             state,
             *tx_id,
@@ -1577,9 +1602,9 @@ pub fn submit_era_migration_revival(
         .iter()
         .map(|&(era, _, raw_root)| (era, raw_root))
         .collect();
-    let records = vec![
+    let mut records = vec![
         WalRecord::UpsertPqPool {
-            tx_id: *tx_id,
+            tx_id: tx_nullifier,
             nullifiers: vec![keyed_nf],
             notes: vec![verified.new_encrypted_note],
             roots: verified.roots,
@@ -1587,6 +1612,9 @@ pub fn submit_era_migration_revival(
             new_pool_balance: state.pq_pool_balance,
             account_updates: Vec::new(),
             fee_burned: Amount::ZERO,
+        },
+        WalRecord::SetPqPoolLiveRoot {
+            root: verified.new_pool_root,
         },
         WalRecord::SetPqPoolMeta {
             total_notes: verified.next_total_notes,
@@ -1601,6 +1629,18 @@ pub fn submit_era_migration_revival(
             frontier: verified.next_backup_frontier,
         },
     ];
+    if let Some((era, frozen_384)) = verified.rolled_backup_era_root_384 {
+        records.push(WalRecord::Archive(ArchiveRecord::StateSnapshot {
+            root_only_min_post_archive_nonce: 0,
+            root_only_archive_epoch_waterline: EpochId(0),
+            dust_swept_bits: 0,
+            next_archive_seq: 0,
+            retired_era_archives: Vec::new(),
+            pq_pool_frozen_era_roots: Vec::new(),
+            pq_pool_era_retired_at: Vec::new(),
+            retired_era_backup_roots_384: vec![(era, frozen_384)],
+        }));
+    }
     Ok(Change::receipt(
         records,
         None,
@@ -1627,7 +1667,8 @@ pub fn apply_era_migration_revival_request(
     let NodeRpcRequest::SubmitEraMigrationRevival { tx_id, .. } = req else {
         return Err("not a SubmitEraMigrationRevival request");
     };
-    if state.spent_nullifiers.contains(tx_id) {
+    let tx_nullifier = DomainNullifier::era_migration_revival(chain, tx_id).as_hash();
+    if state.spent_nullifiers.contains(&tx_nullifier) {
         return Err("era migration revival already recorded");
     }
     let verified = validate_era_migration_revival(chain, req, state, ctx)
@@ -1646,35 +1687,36 @@ pub fn apply_era_migration_revival_request(
     for &(_, frozen_anchor, _) in &verified.newly_frozen_eras {
         state.record_pq_pool_frozen_era_root(frozen_anchor, true);
     }
-    if !verified.newly_frozen_eras.is_empty() || state.pq_pool_active_era < verified.next_active_era
-    {
-        let retired_note_roots: Vec<(u32, Hash32)> = verified
-            .newly_frozen_eras
-            .iter()
-            .map(|&(era, _, raw_root)| (era, raw_root))
-            .collect();
-        state.apply_in_memory(
-            WalRecord::SetPqPoolMeta {
-                total_notes: state.pq_pool_total_notes,
-                active_era: verified.next_active_era,
-                note_acc: state.pq_pool_note_acc,
-                backup_root_384: verified.next_backup_root_384,
-                retired_era_note_roots: retired_note_roots,
-                retired_era_nullifier_roots: Vec::new(),
-                revival_nullifiers: Vec::new(),
-            },
-            true,
-        );
-    }
+    state.record_pq_pool_live_root(verified.new_pool_root, true);
+    let retired_note_roots: Vec<(u32, Hash32)> = verified
+        .newly_frozen_eras
+        .iter()
+        .map(|&(era, _, raw_root)| (era, raw_root))
+        .collect();
+    state.apply_in_memory(
+        WalRecord::SetPqPoolMeta {
+            total_notes: state.pq_pool_total_notes,
+            active_era: verified.next_active_era,
+            note_acc: state.pq_pool_note_acc,
+            backup_root_384: verified.next_backup_root_384,
+            retired_era_note_roots: retired_note_roots,
+            retired_era_nullifier_roots: Vec::new(),
+            revival_nullifiers: Vec::new(),
+        },
+        true,
+    );
     state.apply_in_memory(
         WalRecord::SetPqPoolBackupFrontier384 {
             frontier: verified.next_backup_frontier,
         },
         true,
     );
+    if let Some((era, frozen_384)) = verified.rolled_backup_era_root_384 {
+        state.record_retired_era_backup_root_384_mem(era, frozen_384, true);
+    }
     state.apply_in_memory(
         WalRecord::RecordSpentNullifiers {
-            nullifiers: vec![*tx_id, pq_nullifier_key(&verified.revival_nullifier)],
+            nullifiers: vec![tx_nullifier, pq_nullifier_key(&verified.revival_nullifier)],
         },
         true,
     );
@@ -2281,7 +2323,8 @@ pub fn submit_emergency_pool_exit_with_params(
     let NodeRpcRequest::SubmitEmergencyPoolExit { tx_id, .. } = req else {
         unreachable!("dispatched by request type")
     };
-    if state.spent_nullifiers.contains(tx_id) {
+    let tx_nullifier = DomainNullifier::emergency_pool_exit(chain, tx_id).as_hash();
+    if state.spent_nullifiers.contains(&tx_nullifier) {
         return Ok(Outcome::Answer(receipt(
             state,
             *tx_id,
@@ -2350,7 +2393,7 @@ pub fn submit_emergency_pool_exit_with_params(
     }
     let mut records = vec![
         WalRecord::UpsertPqPool {
-            tx_id: *tx_id,
+            tx_id: tx_nullifier,
             nullifiers: Vec::new(),
             notes: Vec::new(),
             roots: Vec::new(),
@@ -2415,7 +2458,8 @@ pub fn apply_emergency_pool_exit_request_with_params(
     if !fee.is_zero() {
         return Err("direct apply_emergency_pool_exit_request requires fee = 0");
     }
-    if state.spent_nullifiers.contains(tx_id) {
+    let tx_nullifier = DomainNullifier::emergency_pool_exit(chain, tx_id).as_hash();
+    if state.spent_nullifiers.contains(&tx_nullifier) {
         return Err("emergency pool exit already recorded");
     }
     let verified = validate_emergency_pool_exit(chain, req, state, params)
@@ -2428,7 +2472,7 @@ pub fn apply_emergency_pool_exit_request_with_params(
         verified.expected_backup_root_384,
         true,
     )?;
-    let mut nfs = vec![*tx_id, pq_nullifier_key(&verified.exit_nullifier)];
+    let mut nfs = vec![tx_nullifier, pq_nullifier_key(&verified.exit_nullifier)];
     if let Some(mb) = &verified.mode_b_nullifiers {
         nfs.push(mb.rpo_key);
         nfs.push(mb.revival_key);

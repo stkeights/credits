@@ -767,21 +767,6 @@ pub fn sign_metered_cancel(
     (kp.public_key(), sig)
 }
 
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.7",
-    note = "renamed to `MeteredChequeError` (docs/NAMING_MIGRATION.md)"
-)]
-pub type MeteredCheckError = MeteredChequeError;
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.7",
-    note = "renamed to `MeteredCheque` (docs/NAMING_MIGRATION.md)"
-)]
-pub type MeteredCheck = MeteredCheque;
-// xcr-rename: keep-end
-
 #[cfg(test)]
 mod tests {
     use super::*;

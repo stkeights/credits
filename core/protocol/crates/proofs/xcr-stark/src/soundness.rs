@@ -224,8 +224,8 @@ impl StarkParams {
 mod tests {
     use super::*;
     use crate::{
-        PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_GOLDILOCKS_SHA256_V1,
-        PROOF_SUITE_RESERVED_M31_WHIR_V2, PROOF_SUITE_RESERVED_RECURSIVE_AGG_V1, ProofEnvelope,
+        PROOF_SUITE_BACKUP_M31_SHAKE256_V1, PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1,
+        PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_GOLDILOCKS_SHA256_V1, ProofEnvelope,
         transcript::Transcript384,
     };
 
@@ -262,8 +262,8 @@ mod tests {
     fn proof_envelope_and_transcript384_round_trip() {
         assert_eq!(PROOF_SUITE_GOLDILOCKS_SHA256_V1, 0x01);
         assert_eq!(PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, 0x02);
-        assert_eq!(PROOF_SUITE_RESERVED_M31_WHIR_V2, 0x03);
-        assert_eq!(PROOF_SUITE_RESERVED_RECURSIVE_AGG_V1, 0x04);
+        assert_eq!(PROOF_SUITE_BACKUP_M31_SHAKE256_V1, 0x03);
+        assert_eq!(PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1, 0x04);
         assert_eq!(DigestMode::Sha256.digest_bytes(), 32);
         assert_eq!(DigestMode::Sha3_384.digest_bytes(), 48);
 

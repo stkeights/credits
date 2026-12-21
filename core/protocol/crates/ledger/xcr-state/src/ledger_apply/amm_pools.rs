@@ -47,7 +47,7 @@ impl LedgerState {
         &mut self,
         tx_id: Hash32,
         pool: Option<StoredLiquidityPool>,
-        lp_updates: Vec<(Address, Hash32, u64)>,
+        lp_updates: Vec<(Address, Hash32, u128)>,
         order_updates: Vec<StoredOrder>,
         asset_updates: Vec<(Address, Hash32, u64)>,
         account_updates: Vec<(Address, Amount)>,
@@ -61,8 +61,10 @@ impl LedgerState {
             let new_h = (update_acc && new_active).then(|| amm_pool_leaf_hash(&p));
             let old = self.liquidity_pools.insert(p.asset_id, p);
             let old_locked = old.as_ref().map_or(0, |o| o.reserve_xcr.bits());
-            self.locked_contracts_total_bits =
-                self.locked_contracts_total_bits - old_locked + new_locked;
+            self.locked_contracts_total_bits = self
+                .locked_contracts_total_bits
+                .saturating_sub(old_locked)
+                .saturating_add(new_locked);
             if update_acc {
                 let old_h = old
                     .as_ref()
@@ -74,11 +76,13 @@ impl LedgerState {
             }
         }
         for (owner, aid, new_shares) in lp_updates {
+            let new_entry = (new_shares > 0).then_some(new_shares);
             let old_s = if new_shares == 0 {
                 self.amm_lp_shares.remove(&(owner, aid))
             } else {
                 self.amm_lp_shares.insert((owner, aid), new_shares)
             };
+            self.adjust_amm_lp_protection(owner, old_s, new_entry);
             if update_acc {
                 let old_h = old_s
                     .filter(|&s| s > 0)

@@ -51,7 +51,10 @@ use xcr_contracts::restricted_keys::{
     TradeKeyBand, TradeKeyUsage, check_trade_key_order_with_caps, restricted_key_bind_digest,
     restricted_key_use_digest, verify_restricted_key_sig, verify_trade_key_bind_in,
 };
-use xcr_crypto::{PublicKey, chain_domain_hash, verify_agile_signature_bytes};
+use xcr_crypto::{
+    PublicKey, chain_domain_hash, verify_agile_account_signature_bytes,
+    verify_agile_signature_bytes,
+};
 use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
 use xcr_state::{
     ArchivedAccountStub, LedgerState, MAX_POLL_VOTERS, StoredOrder, StoredTradeKey, WalRecord,
@@ -64,7 +67,7 @@ use crate::staged_ledger::{
 };
 use crate::{
     Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, require_weight_fee,
-    unchanged,
+    unchanged, weight_min_fee_for_bytes,
 };
 
 /// Maximum active restricted delegate keys bound to a single owner (`STATE-09`).
@@ -701,11 +704,21 @@ pub fn register_agent_quota_policy(
     if state.spent_nullifiers.contains(&tx_id) {
         return unchanged(state, tx_id, Amount::ZERO, "agent quota policy registered");
     }
-    if fee < ctx.min_fee {
-        return reject(state, tx_id, "fee below minimum");
-    }
     if let Err(err) = policy.validate() {
         return reject(state, tx_id, err);
+    }
+    let policy_wire_len = match policy.encode() {
+        Ok(bytes) => bytes.len(),
+        Err(err) => return reject(state, tx_id, err),
+    };
+    let required_fee = weight_min_fee_for_bytes(
+        122usize
+            .saturating_add(policy_wire_len)
+            .saturating_add(owner_signature_bytes.len()),
+        ctx,
+    );
+    if fee < required_fee {
+        return reject(state, tx_id, "fee below weight-scaled minimum");
     }
     if policy.revoked_by_owner {
         return reject(
@@ -721,7 +734,7 @@ pub fn register_agent_quota_policy(
         return reject(state, tx_id, "maximum agent quota policies reached");
     }
     if !may_act(state, owner, owner_pubkey)
-        || verify_agile_signature_bytes(
+        || verify_agile_account_signature_bytes(
             owner_pubkey,
             tx_id.as_bytes(),
             owner_signature_bytes,
@@ -770,14 +783,16 @@ pub fn revoke_agent_quota_policy(
     if state.spent_nullifiers.contains(&tx_id) {
         return unchanged(state, tx_id, Amount::ZERO, "agent quota policy revoked");
     }
-    if fee < ctx.min_fee {
-        return reject(state, tx_id, "fee below minimum");
+    let required_fee =
+        weight_min_fee_for_bytes(166usize.saturating_add(owner_signature_bytes.len()), ctx);
+    if fee < required_fee {
+        return reject(state, tx_id, "fee below weight-scaled minimum");
     }
     let Some(mut policy) = state.agent_quota_policy(owner, agent).cloned() else {
         return reject(state, tx_id, "AgentQuotaPolicy not found");
     };
     if !may_act(state, owner, owner_pubkey)
-        || verify_agile_signature_bytes(
+        || verify_agile_account_signature_bytes(
             owner_pubkey,
             tx_id.as_bytes(),
             owner_signature_bytes,
@@ -918,8 +933,13 @@ pub fn execute_agent_quota_spend_tracked(
     if amount.is_zero() {
         return (reject(state, tx_id, "agent spend amount must be > 0"), None);
     }
-    if fee < ctx.min_fee {
-        return (reject(state, tx_id, "fee below minimum"), None);
+    let required_fee =
+        weight_min_fee_for_bytes(190usize.saturating_add(agent_signature_bytes.len()), ctx);
+    if fee < required_fee {
+        return (
+            reject(state, tx_id, "fee below weight-scaled minimum"),
+            None,
+        );
     }
     // `RA3-CRIT-07` (4): ALWAYS load and require the exact on-chain persisted policy, rejecting
     // any unpersisted or caller-relaxed policy struct.
@@ -1381,7 +1401,8 @@ mod state_14_16_17_tests {
         let chain = NetworkProfile::LocalDevnet.chain_domain();
         let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
         let ctx = Ctx::new(schedule.rules_at(EpochId(0)), 1_900_000_000);
-        let fee = ctx.min_fee;
+        // SLH-DSA-256s signatures are ~30 KB (~59 weight units), so pay weight-scaled fee (`HI-10`).
+        let fee = Amount::from_bits(ctx.min_fee.bits().saturating_mul(64));
 
         let s_owner = [0xC1; 32];
         let s_vendor = [0xC2; 32];
@@ -1740,6 +1761,355 @@ mod state_14_16_17_tests {
                 accepted: false,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn w1e_hi09_hybrid_multisig_can_register_and_revoke_agent_quota_policy() {
+        use xcr_consensus::{NetworkProfile, RuleSchedule};
+        use xcr_contracts::keys::account_keypair;
+        use xcr_crypto::{Keypair, MultisigPolicy, SignatureScheme, sign_agile_envelope};
+        use xcr_primitives::AccountState;
+
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let ctx = Ctx::new(schedule.rules_at(EpochId(0)), 1_900_000_000);
+        let fee = Amount::from_bits(ctx.min_fee.bits().saturating_mul(64));
+
+        let mut m0 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xD1; 32]);
+        let mut m1 = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xD2; 32]);
+        let msig_policy = MultisigPolicy::new(2, vec![m0.public_key(), m1.public_key()]).unwrap();
+        let owner_pk = msig_policy.account_public_key();
+        let owner_addr = owner_pk.to_address();
+
+        let vendor = account_keypair(&[0xD3; 32]);
+        let mut agent = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xD4; 32]);
+        let agent_addr = agent.public_key().to_address();
+
+        let mut state = LedgerState::new();
+        state.latest_epoch = EpochId(5);
+        let rich = Amount::from_credits(100).unwrap();
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: owner_addr,
+                public_key: owner_pk,
+                state: AccountState::new(rich, rich),
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: vendor.address(),
+                public_key: vendor.public_key(),
+                state: AccountState::new(rich, rich),
+            },
+            true,
+        );
+
+        let sign_msig = |k0: &mut Keypair, k1: &mut Keypair, d: &Hash32| -> Vec<u8> {
+            let s0 = msig_policy.sign_share(k0, d.as_bytes()).unwrap();
+            let s1 = msig_policy.sign_share(k1, d.as_bytes()).unwrap();
+            msig_policy
+                .combine(&[s0, s1], d.as_bytes())
+                .unwrap()
+                .to_bytes()
+        };
+
+        let quota = AgentQuotaPolicy {
+            agent_key: agent.public_key(),
+            max_bits_per_epoch: fee.bits() + 50_000,
+            max_bits_per_tx: fee.bits() + 50_000,
+            allowed_recipients: vec![vendor.address()],
+            revoked_by_owner: false,
+            expiry_epoch: Some(10),
+        };
+
+        // 1. Register `AgentQuotaPolicy` signed by 2-of-2 `HybridMultisig` owner.
+        let reg_salt = [0xD5; 16];
+        let reg_dig =
+            agent_quota_policy_register_digest(&chain, &owner_addr, &quota, fee, &reg_salt);
+        let reg_sig = sign_msig(&mut m0, &mut m1, &reg_dig);
+        let Outcome::Write(reg_ch) = register_agent_quota_policy(
+            &chain,
+            &owner_addr,
+            &owner_pk,
+            quota,
+            fee,
+            &reg_salt,
+            &reg_sig,
+            &state,
+            &ctx,
+        ) else {
+            panic!("HI-09: HybridMultisig register_agent_quota_policy must succeed");
+        };
+        for r in reg_ch.records {
+            state.apply_in_memory(r, true);
+        }
+        assert!(state.agent_quota_policy(&owner_addr, &agent_addr).is_some());
+
+        // 2. Agent executes valid spend under the multisig-owned policy.
+        let sp_salt = [0xD6; 16];
+        let sp_dig = agent_quota_spend_digest(
+            &chain,
+            &owner_addr,
+            &vendor.address(),
+            Amount::from_bits(10_000),
+            fee,
+            5,
+            &sp_salt,
+        );
+        let sp_sig = sign_agile_envelope(&mut agent, sp_dig.as_bytes()).unwrap();
+        let Outcome::Write(sp_ch) = execute_persisted_agent_quota_spend(
+            &chain,
+            &owner_addr,
+            &agent_addr,
+            &vendor.address(),
+            Amount::from_bits(10_000),
+            fee,
+            5,
+            None,
+            &sp_salt,
+            &sp_sig,
+            &state,
+            &ctx,
+        ) else {
+            panic!("agent spend under HybridMultisig policy must succeed");
+        };
+        for r in sp_ch.records {
+            state.apply_in_memory(r, true);
+        }
+
+        // 3. Revoke `AgentQuotaPolicy` signed by 2-of-2 `HybridMultisig` owner.
+        let rev_salt = [0xD7; 16];
+        let rev_dig =
+            agent_quota_policy_revoke_digest(&chain, &owner_addr, &agent_addr, fee, &rev_salt);
+        let rev_sig = sign_msig(&mut m0, &mut m1, &rev_dig);
+        let Outcome::Write(rev_ch) = revoke_agent_quota_policy(
+            &chain,
+            &owner_addr,
+            &owner_pk,
+            &agent_addr,
+            fee,
+            &rev_salt,
+            &rev_sig,
+            &state,
+            &ctx,
+        ) else {
+            panic!("HI-09: HybridMultisig revoke_agent_quota_policy must succeed");
+        };
+        for r in rev_ch.records {
+            state.apply_in_memory(r, true);
+        }
+        assert!(
+            state
+                .agent_quota_policy(&owner_addr, &agent_addr)
+                .unwrap()
+                .revoked_by_owner
+        );
+    }
+
+    #[test]
+    fn w1e_hi10_agent_quota_handlers_enforce_weight_scaled_fee_for_slh_dsa_256s() {
+        use xcr_consensus::{NetworkProfile, RuleSchedule};
+        use xcr_contracts::keys::account_keypair;
+        use xcr_crypto::{Keypair, SignatureScheme, sign_agile_envelope};
+        use xcr_primitives::AccountState;
+
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        let ctx = Ctx::new(schedule.rules_at(EpochId(0)), 1_900_000_000);
+        let flat_fee = ctx.min_fee;
+        let slh_fee = Amount::from_bits(ctx.min_fee.bits().saturating_mul(64));
+
+        let mut owner = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xE1; 32]);
+        let mut agent = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xE2; 32]);
+        let vendor = account_keypair(&[0xE3; 32]);
+        let owner_addr = owner.address();
+        let agent_addr = agent.public_key().to_address();
+
+        let mut state = LedgerState::new();
+        state.latest_epoch = EpochId(3);
+        let rich = Amount::from_credits(100).unwrap();
+        for (addr, pk) in [
+            (owner_addr, owner.public_key()),
+            (vendor.address(), vendor.public_key()),
+        ] {
+            state.apply_in_memory(
+                WalRecord::UpsertAccount {
+                    address: addr,
+                    public_key: pk,
+                    state: AccountState::new(rich, rich),
+                },
+                true,
+            );
+        }
+
+        let policy = AgentQuotaPolicy {
+            agent_key: agent.public_key(),
+            max_bits_per_epoch: slh_fee.bits() * 4,
+            max_bits_per_tx: slh_fee.bits() * 2,
+            allowed_recipients: vec![vendor.address()],
+            revoked_by_owner: false,
+            expiry_epoch: Some(10),
+        };
+
+        // 1. Register: flat `ctx.min_fee` rejected; weight-scaled fee accepted.
+        let reg_flat_d =
+            agent_quota_policy_register_digest(&chain, &owner_addr, &policy, flat_fee, &[0x01; 16]);
+        let reg_flat_sig = sign_agile_envelope(&mut owner, reg_flat_d.as_bytes()).unwrap();
+        assert!(reg_flat_sig.len() > 25_000);
+        assert!(matches!(
+            register_agent_quota_policy(
+                &chain,
+                &owner_addr,
+                &owner.public_key(),
+                policy.clone(),
+                flat_fee,
+                &[0x01; 16],
+                &reg_flat_sig,
+                &state,
+                &ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ref message,
+                ..
+            }) if message.contains("weight-scaled")
+        ));
+
+        let reg_ok_d =
+            agent_quota_policy_register_digest(&chain, &owner_addr, &policy, slh_fee, &[0x02; 16]);
+        let reg_ok_sig = sign_agile_envelope(&mut owner, reg_ok_d.as_bytes()).unwrap();
+        let Outcome::Write(reg_ch) = register_agent_quota_policy(
+            &chain,
+            &owner_addr,
+            &owner.public_key(),
+            policy.clone(),
+            slh_fee,
+            &[0x02; 16],
+            &reg_ok_sig,
+            &state,
+            &ctx,
+        ) else {
+            panic!("weight-scaled register_agent_quota_policy must succeed");
+        };
+        for r in reg_ch.records {
+            state.apply_in_memory(r, true);
+        }
+
+        // 2. Spend: flat `ctx.min_fee` rejected; weight-scaled fee accepted.
+        let sp_flat_d = agent_quota_spend_digest(
+            &chain,
+            &owner_addr,
+            &vendor.address(),
+            Amount::from_bits(1_000),
+            flat_fee,
+            3,
+            &[0x03; 16],
+        );
+        let sp_flat_sig = sign_agile_envelope(&mut agent, sp_flat_d.as_bytes()).unwrap();
+        assert!(matches!(
+            execute_agent_quota_spend_tracked(
+                &chain,
+                &owner_addr,
+                &policy,
+                0,
+                &vendor.address(),
+                Amount::from_bits(1_000),
+                flat_fee,
+                3,
+                &[0x03; 16],
+                &sp_flat_sig,
+                &state,
+                &ctx,
+            )
+            .0,
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ref message,
+                ..
+            }) if message.contains("weight-scaled")
+        ));
+
+        let sp_ok_d = agent_quota_spend_digest(
+            &chain,
+            &owner_addr,
+            &vendor.address(),
+            Amount::from_bits(1_000),
+            slh_fee,
+            3,
+            &[0x04; 16],
+        );
+        let sp_ok_sig = sign_agile_envelope(&mut agent, sp_ok_d.as_bytes()).unwrap();
+        let (Outcome::Write(sp_ch), _) = execute_agent_quota_spend_tracked(
+            &chain,
+            &owner_addr,
+            &policy,
+            0,
+            &vendor.address(),
+            Amount::from_bits(1_000),
+            slh_fee,
+            3,
+            &[0x04; 16],
+            &sp_ok_sig,
+            &state,
+            &ctx,
+        ) else {
+            panic!("weight-scaled execute_agent_quota_spend_tracked must succeed");
+        };
+        for r in sp_ch.records {
+            state.apply_in_memory(r, true);
+        }
+
+        // 3. Revoke: flat `ctx.min_fee` rejected; weight-scaled fee accepted.
+        let rev_flat_d = agent_quota_policy_revoke_digest(
+            &chain,
+            &owner_addr,
+            &agent_addr,
+            flat_fee,
+            &[0x05; 16],
+        );
+        let rev_flat_sig = sign_agile_envelope(&mut owner, rev_flat_d.as_bytes()).unwrap();
+        assert!(matches!(
+            revoke_agent_quota_policy(
+                &chain,
+                &owner_addr,
+                &owner.public_key(),
+                &agent_addr,
+                flat_fee,
+                &[0x05; 16],
+                &rev_flat_sig,
+                &state,
+                &ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ref message,
+                ..
+            }) if message.contains("weight-scaled")
+        ));
+
+        let rev_ok_d = agent_quota_policy_revoke_digest(
+            &chain,
+            &owner_addr,
+            &agent_addr,
+            slh_fee,
+            &[0x06; 16],
+        );
+        let rev_ok_sig = sign_agile_envelope(&mut owner, rev_ok_d.as_bytes()).unwrap();
+        assert!(matches!(
+            revoke_agent_quota_policy(
+                &chain,
+                &owner_addr,
+                &owner.public_key(),
+                &agent_addr,
+                slh_fee,
+                &[0x06; 16],
+                &rev_ok_sig,
+                &state,
+                &ctx,
+            ),
+            Outcome::Write(_)
         ));
     }
 }

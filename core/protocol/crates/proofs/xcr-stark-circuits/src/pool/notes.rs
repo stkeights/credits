@@ -279,15 +279,15 @@ impl CompactNoteHeader {
         out
     }
 
-    /// Decodes a canonical 35-byte compact scan header, rejecting wrong lengths and all-zero
-    /// ephemeral public keys.
+    /// Decodes a canonical 35-byte compact scan header, rejecting wrong lengths, RFC 7748
+    /// low-order points, and non-canonical X25519 ephemeral public keys.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != COMPACT_NOTE_HEADER_BYTES {
             return None;
         }
         let view_tag = bytes[0];
         let eph_pk: [u8; 32] = bytes[1..33].try_into().ok()?;
-        if ct_eq_slice(&eph_pk, &[0u8; 32]) {
+        if !xcr_crypto::is_canonical_high_order_x25519_point(&eph_pk) {
             return None;
         }
         let shard_hint = u16::from_le_bytes([bytes[33], bytes[34]]);
@@ -346,7 +346,7 @@ impl EncryptedNote {
             return None;
         }
         let eph_pk = self.ephemeral_x25519?;
-        if ct_eq_slice(&eph_pk, &[0u8; 32]) {
+        if !xcr_crypto::is_canonical_high_order_x25519_point(&eph_pk) {
             return None;
         }
         Some(CompactNoteHeader {
@@ -592,13 +592,17 @@ fn derive_x25519_ephemeral(
     entropy: &[u8; 32],
     scan_pub: &[u8; 32],
 ) -> Option<([u8; 32], [u8; 32])> {
+    if !xcr_crypto::is_canonical_high_order_x25519_point(scan_pub) {
+        return None;
+    }
     let mut eph_hash = domain_hash("XCR.POOL.NOTE.CHEAPKEX.V1", &[b"eph_sk", entropy]);
     let mut eph_sk = eph_hash.0;
     zeroize_bytes(&mut eph_hash.0);
     let eph_pub = xcr_crypto::x25519_basepoint(&eph_sk);
     let mut x_ss = xcr_crypto::x25519(&eph_sk, scan_pub);
     zeroize_bytes(&mut eph_sk);
-    if ct_eq_slice(&x_ss, &[0u8; 32]) || ct_eq_slice(&eph_pub, &[0u8; 32]) {
+    if ct_eq_slice(&x_ss, &[0u8; 32]) || !xcr_crypto::is_canonical_high_order_x25519_point(&eph_pub)
+    {
         zeroize_bytes(&mut x_ss);
         return None;
     }
@@ -704,50 +708,9 @@ fn encrypt_note_inner(
     ))
 }
 
-/// Domain of the reserved cheap-scan tag. Hashes the recipient's public key bytes only.
+/// Domain of the cheap-scan view-tag KEX (`XCR.POOL.NOTE.CHEAPKEX.V1`).
 /// Distinct from [`note_view_tag`], which hashes the ML-KEM shared secret.
 pub const RECIPIENT_VIEW_TAG_DOMAIN: &str = "XCR.POOL.NOTE.CHEAPKEX.V1";
-
-/// 1-byte scan tag from the recipient's public key bytes. Does not use the ML-KEM shared secret.
-#[cfg(test)]
-#[deprecated(
-    note = "static per-recipient public-key tag leaks 8 bits of recipient linkability across notes; use create_note / create_note_v3"
-)]
-pub fn recipient_view_tag(recipient_public_key: &[u8]) -> u8 {
-    domain_hash(RECIPIENT_VIEW_TAG_DOMAIN, &[recipient_public_key]).0[0]
-}
-
-/// Same note as [`create_note`], with [`recipient_view_tag`] written into the reserved byte and
-/// authenticated under the note MAC.
-#[cfg(test)]
-#[deprecated(
-    note = "static per-recipient public-key tag leaks 8 bits of recipient linkability across notes; use create_note / create_note_v3"
-)]
-pub fn create_note_with_recipient_view_tag(
-    to: &ShieldedAddress,
-    value: u64,
-    memo: &[u8],
-    entropy: &[u8; 32],
-) -> Option<(Note, EncryptedNote)> {
-    #[allow(deprecated)]
-    let tag = recipient_view_tag(&to.kem_ek);
-    create_note_with_view_tag(to, value, memo, entropy, tag)
-}
-
-/// `true` when `note`'s tag is not the recipient's public-key tag, so a scanner can skip it
-/// before ML-KEM decapsulation.
-#[cfg(test)]
-#[deprecated(
-    note = "static per-recipient public-key tag leaks 8 bits of recipient linkability across notes; use create_note / create_note_v3"
-)]
-pub fn scanner_rejects_recipient_view_tag(
-    note: &EncryptedNote,
-    recipient_public_key: &[u8],
-) -> bool {
-    #[allow(deprecated)]
-    let expected = recipient_view_tag(recipient_public_key);
-    note.view_tag != expected
-}
 
 pub(super) fn xor_keystream(ss: &[u8; 32], data: &[u8]) -> Vec<u8> {
     let mut x = Shake256::new();
@@ -865,43 +828,32 @@ mod tests {
     use crate::pool::keys::SpendingKey;
 
     #[test]
-    #[allow(deprecated)]
-    fn scanner_rejects_a_note_whose_view_tag_does_not_match_its_public_key_without_ml_kem() {
+    fn note_mac_authenticates_view_tag_and_rejects_tampering() {
         let bob = SpendingKey::from_seed(&[0x17; 32]);
         let address = bob.address();
-        let public_key = address.kem_ek.clone();
-        // The encapsulation key is not a 32-byte ML-KEM shared secret.
-        assert_ne!(public_key.len(), 32);
         let entropy = [0x44; 32];
+        let custom_tag = 0x5Au8;
         let (plain, genesis) = create_note(&address, 9, b"scan", &entropy).unwrap();
         let (plain_tagged, tagged) =
-            create_note_with_recipient_view_tag(&address, 9, b"scan", &entropy).unwrap();
+            create_note_with_view_tag(&address, 9, b"scan", &entropy, custom_tag).unwrap();
         assert_eq!(plain, plain_tagged);
         assert_eq!(genesis.view_tag, 0);
         assert_eq!(genesis.cm, tagged.cm);
         assert_eq!(genesis.payload, tagged.payload);
         assert_eq!(genesis.kem_ciphertext, tagged.kem_ciphertext);
-        assert_eq!(tagged.view_tag, recipient_view_tag(&public_key));
+        assert_eq!(tagged.view_tag, custom_tag);
         // MAC covers `view_tag`, so both decrypt cleanly and tampering with `view_tag` is rejected.
         let ivk = bob.incoming_viewing_key();
         assert_eq!(ivk.decrypt(&genesis), Some(plain));
         assert_eq!(ivk.decrypt(&tagged), Some(plain_tagged));
-        assert!(!scanner_rejects_recipient_view_tag(&tagged, &public_key));
 
         let mut mismatched = tagged.clone();
         mismatched.view_tag = tagged.view_tag.wrapping_add(1);
-        assert!(scanner_rejects_recipient_view_tag(&mismatched, &public_key));
         assert_eq!(ivk.decrypt(&mismatched), None);
 
         let mut genesis_tampered = genesis.clone();
         genesis_tampered.view_tag = 1;
         assert_eq!(ivk.decrypt(&genesis_tampered), None);
-
-        let carol = SpendingKey::from_seed(&[0x18; 32]);
-        let carol_key = carol.address().kem_ek;
-        if recipient_view_tag(&carol_key) != tagged.view_tag {
-            assert!(scanner_rejects_recipient_view_tag(&tagged, &carol_key));
-        }
     }
 
     #[test]

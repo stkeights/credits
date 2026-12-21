@@ -59,21 +59,32 @@ use crate::p2p::SyncItem;
 pub const MAX_SYNC_PAGE_BYTES: usize = MAX_SINGLE_UDP_DATAGRAM_BYTES;
 const _: () = assert!(MAX_SYNC_PAGE_BYTES <= 1_200);
 
+/// Default fragmented WAN sync page budget (`64 KiB`, `S4-05`), matching the P2P sync page ceiling
+/// for high-throughput multi-million-page snapshots.
+pub const DEFAULT_MAX_SYNC_PAGE_BYTES: usize = 64 * 1024;
+/// Upper bound on configurable `WanSyncConfig::max_chunk_bytes` (`4 MiB`).
+pub const MAX_CONFIGURABLE_SYNC_PAGE_BYTES: usize = crate::MAX_FRAGMENTED_PACKET_BYTES;
+
 /// Default per-chunk retry interval in milliseconds (`300 ms`).
 pub const DEFAULT_SYNC_RETRY_INTERVAL_MS: u64 = 300;
 /// Default overall stall timeout without forward cursor progress (`2,000 ms`).
 pub const DEFAULT_SYNC_STALL_TIMEOUT_MS: u64 = 2_000;
 /// Default maximum retries for a single stalled cursor before aborting.
 pub const DEFAULT_MAX_SYNC_RETRIES_PER_CURSOR: u32 = 8;
-/// Default cap on total pages accepted in one sync session (`u64`, `[H-01]`).
-pub const DEFAULT_MAX_SYNC_PAGES: u64 = 65_536;
-/// Default pre-certificate byte budget (`4 MiB`).
-pub const DEFAULT_MAX_SYNC_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+/// Default cap on total pages accepted in one sync session (`16,777,216` pages = `> 1 TiB` at
+/// `64 KiB`/page, `[H-01]`, `S4-05`).
+pub const DEFAULT_MAX_SYNC_PAGES: u64 = 16_777_216;
+/// Default buffered pre-certificate byte budget (`64 MiB`, `S4-05`).
+pub const DEFAULT_MAX_SYNC_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+/// Default streaming `O(1)`-RAM snapshot byte budget (`1 TiB`, `S4-05`).
+pub const DEFAULT_STREAMING_MAX_SYNC_TOTAL_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 
 /// Registered domain tag for V1 256-bit streamed snapshot item digests (`xcr-epoch-kernel`).
 const SNAPSHOT_ITEMS_V1_DOMAIN: &str = "XCR.NODE.SNAPSHOT_ITEMS.V1";
 /// Registered domain tag for V1 256-bit attested snapshot roots (`xcr-epoch-kernel`).
 const SNAPSHOT_ROOT_V1_DOMAIN: &str = "XCR.NODE.SNAPSHOT_ROOT.V1";
+/// Registered domain tag for `O(1)`-RAM streaming snapshot page Merkle commitments (`S4-05`).
+const SNAPSHOT_MANIFEST_V1_DOMAIN: &str = "XCR.SYNC.SNAPSHOT_MANIFEST.V1";
 
 /// Returns whether `item` is covered by the canonical snapshot items digest.
 ///
@@ -93,6 +104,8 @@ pub fn sync_item_covered_by_digest(item: &SyncItem) -> bool {
             | SyncItem::GenesisSealLink { .. }
             | SyncItem::SealLink { .. }
             | SyncItem::HandoverSealLink { .. }
+            | SyncItem::SnapshotPageProof { .. }
+            | SyncItem::EpochWorkWitness { .. }
             | SyncItem::Unrecognized { .. }
     )
 }
@@ -116,15 +129,15 @@ pub fn attested_snapshot_root(ledger_root: &Hash32, items_digest: &Hash32) -> Ha
     )
 }
 
-/// Splits `items` into MTU-safe `[start, end)` ranges whose framed byte lengths each stay
-/// `<= max_chunk_bytes` (clamped to [`MAX_SYNC_PAGE_BYTES`]). Returns `None` if any single item's
-/// framed length exceeds `max_chunk_bytes`.
+/// Splits `items` into `[start, end)` page ranges whose framed byte lengths each stay
+/// `<= max_chunk_bytes` (clamped to `1..=MAX_CONFIGURABLE_SYNC_PAGE_BYTES`, `S4-05`). Returns
+/// `None` if any single item's framed length exceeds the clamped budget.
 #[must_use]
-pub fn paginate_mtu_sync_items(
+pub fn paginate_sync_items(
     items: &[SyncItem],
     max_chunk_bytes: usize,
 ) -> Option<Vec<(usize, usize)>> {
-    let cap = max_chunk_bytes.clamp(1, MAX_SYNC_PAGE_BYTES);
+    let cap = max_chunk_bytes.clamp(1, MAX_CONFIGURABLE_SYNC_PAGE_BYTES);
     if items.is_empty() {
         return Some(Vec::new());
     }
@@ -146,6 +159,124 @@ pub fn paginate_mtu_sync_items(
     }
     pages.push((start, items.len()));
     Some(pages)
+}
+
+/// Splits `items` into MTU-safe `[start, end)` ranges whose framed byte lengths each stay
+/// `<= max_chunk_bytes` (clamped to [`MAX_SYNC_PAGE_BYTES`]). Returns `None` if any single item's
+/// framed length exceeds `max_chunk_bytes`.
+#[must_use]
+pub fn paginate_mtu_sync_items(
+    items: &[SyncItem],
+    max_chunk_bytes: usize,
+) -> Option<Vec<(usize, usize)>> {
+    paginate_sync_items(items, max_chunk_bytes.clamp(1, MAX_SYNC_PAGE_BYTES))
+}
+
+/// Computes the canonical leaf digest for snapshot page `page_index` (`u64`, `S4-05`), committing
+/// to the page index and every item in stream order under `XCR.SYNC.SNAPSHOT_MANIFEST.V1`.
+#[must_use]
+pub fn sync_page_leaf_digest(page_index: u64, items: &[SyncItem]) -> Hash32 {
+    let mut hasher = Sha256::new();
+    hasher.update(&(SNAPSHOT_MANIFEST_V1_DOMAIN.len() as u32).to_le_bytes());
+    hasher.update(SNAPSHOT_MANIFEST_V1_DOMAIN.as_bytes());
+    hasher.update(b"page-leaf\0");
+    hasher.update(&page_index.to_le_bytes());
+    hasher.update(&(items.len() as u64).to_le_bytes());
+    let mut scratch = Vec::new();
+    for item in items {
+        scratch.clear();
+        item.encode_into(&mut scratch);
+        hasher.update(&(scratch.len() as u64).to_le_bytes());
+        hasher.update(&scratch);
+    }
+    Hash32(hasher.finalize())
+}
+
+fn sync_page_merkle_node(left: &Hash32, right: &Hash32) -> Hash32 {
+    domain_hash(
+        SNAPSHOT_MANIFEST_V1_DOMAIN,
+        &[b"page-node", left.as_bytes(), right.as_bytes()],
+    )
+}
+
+/// `O(1)`-RAM (`<= 64` hashes = `2 KiB` for up to `2^64` pages) streaming binary Merkle frontier
+/// computing `snapshot_pages_root: Hash32` across arbitrarily large multi-million-page snapshots
+/// without retaining received pages in RAM (`S4-05`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamingPageMerkleAccumulator {
+    frontier: [Option<Hash32>; 64],
+    count: u64,
+}
+
+impl Default for StreamingPageMerkleAccumulator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StreamingPageMerkleAccumulator {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            frontier: [None; 64],
+            count: 0,
+        }
+    }
+
+    /// Number of pages folded into this accumulator so far.
+    #[must_use]
+    pub const fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// Pushes one sequential page's leaf digest in `O(1)` amortized hashes and `O(1)` RAM.
+    pub fn push_page_leaf(&mut self, leaf: Hash32) {
+        let mut cur = leaf;
+        let mut idx = self.count;
+        let mut level = 0usize;
+        while (idx & 1) == 1 && level < 64 {
+            if let Some(left) = self.frontier[level].take() {
+                cur = sync_page_merkle_node(&left, &cur);
+            }
+            idx >>= 1;
+            level += 1;
+        }
+        if level < 64 {
+            self.frontier[level] = Some(cur);
+        }
+        self.count = self.count.saturating_add(1);
+    }
+
+    /// Pushes one page's items directly via [`sync_page_leaf_digest`].
+    pub fn push_page(&mut self, page_index: u64, items: &[SyncItem]) {
+        self.push_page_leaf(sync_page_leaf_digest(page_index, items));
+    }
+
+    /// Finalizes the deterministic `snapshot_pages_root: Hash32` without consuming `self`.
+    #[must_use]
+    pub fn root(&self) -> Hash32 {
+        if self.count == 0 {
+            return domain_hash(SNAPSHOT_MANIFEST_V1_DOMAIN, &[b"pages-empty"]);
+        }
+        let mut acc: Option<Hash32> = None;
+        for node in self.frontier.iter().flatten() {
+            acc = Some(match acc {
+                None => *node,
+                Some(right) => sync_page_merkle_node(node, &right),
+            });
+        }
+        acc.unwrap_or_else(|| domain_hash(SNAPSHOT_MANIFEST_V1_DOMAIN, &[b"pages-empty"]))
+    }
+}
+
+/// Computes the canonical `snapshot_pages_root: Hash32` across ordered `pages` (`S4-05`).
+#[must_use]
+pub fn compute_snapshot_pages_root(pages: &[&[SyncItem]]) -> Hash32 {
+    let mut acc = StreamingPageMerkleAccumulator::new();
+    for (idx, page) in pages.iter().enumerate() {
+        acc.push_page(idx as u64, page);
+    }
+    acc.root()
 }
 
 #[derive(Clone)]
@@ -191,10 +322,22 @@ pub struct SyncTarget {
     pub expected_items_digest: Hash32,
 }
 
+/// Verified consensus target for `O(1)`-RAM root-only streaming sync (`S4-05`), optionally
+/// binding `expected_pages_root: Option<Hash32>` computed via [`compute_snapshot_pages_root`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamingSyncTarget {
+    pub target_epoch: EpochId,
+    pub expected_state_root: Hash32,
+    pub expected_items_digest: Hash32,
+    pub expected_pages_root: Option<Hash32>,
+}
+
 /// Configuration bounds and retry/stall timeouts for [`WanSyncMachine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WanSyncConfig {
-    /// Maximum framed bytes accepted in one chunk (strictly clamped to `<= MAX_SYNC_PAGE_BYTES`).
+    /// Maximum framed bytes accepted in one chunk (clamped to `1..=MAX_CONFIGURABLE_SYNC_PAGE_BYTES`;
+    /// defaults to [`MAX_SYNC_PAGE_BYTES`] for MTU-safe single-datagram sync, or use
+    /// [`Self::large_snapshot`] for [`DEFAULT_MAX_SYNC_PAGE_BYTES`] = `64 KiB` pages).
     pub max_chunk_bytes: usize,
     pub max_pages: u64,
     pub max_total_bytes: usize,
@@ -207,6 +350,22 @@ impl Default for WanSyncConfig {
     fn default() -> Self {
         Self {
             max_chunk_bytes: MAX_SYNC_PAGE_BYTES,
+            max_pages: DEFAULT_MAX_SYNC_PAGES,
+            max_total_bytes: DEFAULT_MAX_SYNC_TOTAL_BYTES,
+            retry_interval_ms: DEFAULT_SYNC_RETRY_INTERVAL_MS,
+            stall_timeout_ms: DEFAULT_SYNC_STALL_TIMEOUT_MS,
+            max_retries_per_cursor: DEFAULT_MAX_SYNC_RETRIES_PER_CURSOR,
+        }
+    }
+}
+
+impl WanSyncConfig {
+    /// High-throughput configuration for multi-million-page snapshots using `64 KiB` pages
+    /// ([`DEFAULT_MAX_SYNC_PAGE_BYTES`]) and `16,777,216` max pages (`S4-05`).
+    #[must_use]
+    pub const fn large_snapshot() -> Self {
+        Self {
+            max_chunk_bytes: DEFAULT_MAX_SYNC_PAGE_BYTES,
             max_pages: DEFAULT_MAX_SYNC_PAGES,
             max_total_bytes: DEFAULT_MAX_SYNC_TOTAL_BYTES,
             retry_interval_ms: DEFAULT_SYNC_RETRY_INTERVAL_MS,
@@ -229,6 +388,7 @@ pub enum SyncAbortReason {
     EpochMismatch { expected: EpochId, got: EpochId },
     StateRootMismatch { expected: Hash32, got: Hash32 },
     ItemsDigestMismatch { expected: Hash32, got: Hash32 },
+    PagesRootMismatch { expected: Hash32, got: Hash32 },
     RetryBudgetExhausted,
     Stalled,
 }
@@ -243,7 +403,7 @@ impl fmt::Display for SyncAbortReason {
             Self::ChunkExceedsMtu { bytes, max } => {
                 write!(
                     f,
-                    "sync chunk of {bytes} bytes exceeds MTU cap of {max} bytes"
+                    "sync chunk of {bytes} bytes exceeds configured page cap of {max} bytes"
                 )
             }
             Self::TotalByteLimitExceeded => {
@@ -263,6 +423,9 @@ impl fmt::Display for SyncAbortReason {
             }
             Self::ItemsDigestMismatch { .. } => {
                 f.write_str("sync items digest does not match expected target items digest")
+            }
+            Self::PagesRootMismatch { .. } => {
+                f.write_str("sync snapshot_pages_root does not match expected target pages root")
             }
             Self::RetryBudgetExhausted => {
                 f.write_str("sync cursor retry budget exhausted without progress")
@@ -291,18 +454,25 @@ pub enum SyncPhase {
     Aborted(SyncAbortReason),
 }
 
-/// Pure Sans-I/O MTU-bounded WAN state-sync cursor machine.
+/// Pure Sans-I/O WAN state-sync cursor machine supporting configurable page budgets up to
+/// [`MAX_CONFIGURABLE_SYNC_PAGE_BYTES`], `u64` page indices, and `O(1)`-RAM root-only streaming
+/// verification via `snapshot_pages_root: Hash32` (`S4-05`).
 #[derive(Clone)]
 pub struct WanSyncMachine {
     config: WanSyncConfig,
+    max_total_bytes_u64: u64,
+    streaming_root_only: bool,
     phase: SyncPhase,
     target: Option<SyncTarget>,
+    expected_pages_root: Option<Hash32>,
     snapshot_id: Option<u64>,
     total_pages: Option<u64>,
     next_cursor: u64,
     received_items: Vec<SyncItem>,
-    accumulated_bytes: usize,
+    accumulated_bytes: u64,
     digest: StreamingSyncDigest,
+    pages_merkle: StreamingPageMerkleAccumulator,
+    snapshot_pages_root: Hash32,
     observed_header_epoch: Option<EpochId>,
     observed_target_state_root: Option<Hash32>,
     last_progress_ms: u64,
@@ -314,13 +484,17 @@ impl fmt::Debug for WanSyncMachine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WanSyncMachine")
             .field("config", &self.config)
+            .field("max_total_bytes_u64", &self.max_total_bytes_u64)
+            .field("streaming_root_only", &self.streaming_root_only)
             .field("phase", &self.phase)
             .field("target", &self.target)
+            .field("expected_pages_root", &self.expected_pages_root)
             .field("snapshot_id", &self.snapshot_id)
             .field("total_pages", &self.total_pages)
             .field("next_cursor", &self.next_cursor)
             .field("received_items_len", &self.received_items.len())
             .field("accumulated_bytes", &self.accumulated_bytes)
+            .field("snapshot_pages_root", &self.snapshot_pages_root)
             .field("last_progress_ms", &self.last_progress_ms)
             .field("retries_for_cursor", &self.retries_for_cursor)
             .finish()
@@ -335,20 +509,28 @@ impl Default for WanSyncMachine {
 
 impl WanSyncMachine {
     /// Creates an idle WAN sync state machine, clamping `config.max_chunk_bytes` to
-    /// `<= MAX_SYNC_PAGE_BYTES` (`1,200` bytes).
+    /// `1..=MAX_CONFIGURABLE_SYNC_PAGE_BYTES` (`S4-05`).
     #[must_use]
     pub fn new(mut config: WanSyncConfig) -> Self {
-        config.max_chunk_bytes = config.max_chunk_bytes.clamp(1, MAX_SYNC_PAGE_BYTES);
+        config.max_chunk_bytes = config
+            .max_chunk_bytes
+            .clamp(1, MAX_CONFIGURABLE_SYNC_PAGE_BYTES);
+        let max_total_bytes_u64 = config.max_total_bytes as u64;
         Self {
             config,
+            max_total_bytes_u64,
+            streaming_root_only: false,
             phase: SyncPhase::Idle,
             target: None,
+            expected_pages_root: None,
             snapshot_id: None,
             total_pages: None,
             next_cursor: 0,
             received_items: Vec::new(),
             accumulated_bytes: 0,
             digest: StreamingSyncDigest::new(),
+            pages_merkle: StreamingPageMerkleAccumulator::new(),
+            snapshot_pages_root: StreamingPageMerkleAccumulator::new().root(),
             observed_header_epoch: None,
             observed_target_state_root: None,
             last_progress_ms: 0,
@@ -357,8 +539,50 @@ impl WanSyncMachine {
         }
     }
 
-    /// Starts syncing toward `target` at `now_ms`, returning the initial chunk request at cursor 0.
+    /// Creates a WAN sync state machine configured with a 64-bit byte budget (`max_total_bytes`)
+    /// for multi-million-page `O(1)`-RAM root-only streaming snapshots (`S4-05`).
+    #[must_use]
+    pub fn new_streaming(config: WanSyncConfig, max_total_bytes: u64) -> Self {
+        let mut machine = Self::new(config);
+        machine.max_total_bytes_u64 = max_total_bytes;
+        machine.streaming_root_only = true;
+        machine
+    }
+
+    /// Overrides the 64-bit total byte budget on this machine (`S4-05`).
+    #[must_use]
+    pub const fn with_max_total_bytes_u64(mut self, max_total_bytes: u64) -> Self {
+        self.max_total_bytes_u64 = max_total_bytes;
+        self
+    }
+
+    /// Starts buffered syncing toward `target` at `now_ms`, returning the initial chunk request
+    /// at cursor 0.
     pub fn start(&mut self, target: SyncTarget, now_ms: u64) -> SyncAction {
+        self.streaming_root_only = false;
+        self.expected_pages_root = None;
+        self.reset_for_target(target, now_ms)
+    }
+
+    /// Starts `O(1)`-RAM root-only streaming sync toward `target` at `now_ms` (`S4-05`).
+    ///
+    /// In streaming mode, received items are verified page-by-page into the streaming items digest
+    /// and [`StreamingPageMerkleAccumulator`] (`snapshot_pages_root: Hash32`) without retaining
+    /// items in `received_items`; callers persist each validated page directly to staging storage.
+    pub fn start_streaming(&mut self, target: StreamingSyncTarget, now_ms: u64) -> SyncAction {
+        self.streaming_root_only = true;
+        self.expected_pages_root = target.expected_pages_root;
+        self.reset_for_target(
+            SyncTarget {
+                target_epoch: target.target_epoch,
+                expected_state_root: target.expected_state_root,
+                expected_items_digest: target.expected_items_digest,
+            },
+            now_ms,
+        )
+    }
+
+    fn reset_for_target(&mut self, target: SyncTarget, now_ms: u64) -> SyncAction {
         self.phase = SyncPhase::Syncing;
         self.target = Some(target);
         self.snapshot_id = None;
@@ -367,6 +591,8 @@ impl WanSyncMachine {
         self.received_items.clear();
         self.accumulated_bytes = 0;
         self.digest = StreamingSyncDigest::new();
+        self.pages_merkle = StreamingPageMerkleAccumulator::new();
+        self.snapshot_pages_root = self.pages_merkle.root();
         self.observed_header_epoch = None;
         self.observed_target_state_root = None;
         self.last_progress_ms = now_ms;
@@ -387,19 +613,69 @@ impl WanSyncMachine {
         items: Vec<SyncItem>,
         now_ms: u64,
     ) -> Option<SyncAction> {
+        if self.streaming_root_only {
+            return self.on_chunk_streaming(snapshot_id, page, total_pages, &items, now_ms);
+        }
+        let target = self.validate_chunk_prefix(snapshot_id, page, total_pages, &items)?;
+        let (target, chunk_bytes) = match target {
+            Ok(v) => v,
+            Err(abort) => return Some(abort),
+        };
+
+        self.pages_merkle.push_page(page, &items);
+        self.snapshot_pages_root = self.pages_merkle.root();
+        for item in items {
+            self.digest.add(&item);
+            self.received_items.push(item);
+        }
+        self.advance_after_chunk(target, total_pages, chunk_bytes, now_ms)
+    }
+
+    /// Zero-clone `O(1)`-RAM streaming page ingestion (`S4-05`): validates `items` on `page`,
+    /// folds them into the streaming items digest and `snapshot_pages_root` Merkle frontier
+    /// (`<= 2 KiB` RAM), and never buffers `items` in memory.
+    pub fn on_chunk_streaming(
+        &mut self,
+        snapshot_id: u64,
+        page: u64,
+        total_pages: u64,
+        items: &[SyncItem],
+        now_ms: u64,
+    ) -> Option<SyncAction> {
+        let target = self.validate_chunk_prefix(snapshot_id, page, total_pages, items)?;
+        let (target, chunk_bytes) = match target {
+            Ok(v) => v,
+            Err(abort) => return Some(abort),
+        };
+
+        self.pages_merkle.push_page(page, items);
+        self.snapshot_pages_root = self.pages_merkle.root();
+        for item in items {
+            self.digest.add(item);
+        }
+        self.advance_after_chunk(target, total_pages, chunk_bytes, now_ms)
+    }
+
+    fn validate_chunk_prefix(
+        &mut self,
+        snapshot_id: u64,
+        page: u64,
+        total_pages: u64,
+        items: &[SyncItem],
+    ) -> Option<Result<(SyncTarget, u64), SyncAction>> {
         if self.phase != SyncPhase::Syncing {
             return None;
         }
         let target = self.target?;
 
         if items.is_empty() {
-            return Some(self.abort(SyncAbortReason::EmptyChunk));
+            return Some(Err(self.abort(SyncAbortReason::EmptyChunk)));
         }
         if snapshot_id == 0 || total_pages == 0 {
-            return Some(self.abort(SyncAbortReason::InvalidSnapshotHeader));
+            return Some(Err(self.abort(SyncAbortReason::InvalidSnapshotHeader)));
         }
         if total_pages > self.config.max_pages {
-            return Some(self.abort(SyncAbortReason::PageLimitExceeded));
+            return Some(Err(self.abort(SyncAbortReason::PageLimitExceeded)));
         }
 
         // Pin snapshot metadata on page 0; ignore responses from unrelated snapshots or wrong cursor.
@@ -416,39 +692,42 @@ impl WanSyncMachine {
                     return None;
                 }
                 if total_pages != expected_total {
-                    return Some(self.abort(SyncAbortReason::TotalPagesMismatch));
+                    return Some(Err(self.abort(SyncAbortReason::TotalPagesMismatch)));
                 }
                 if page != self.next_cursor {
                     return None;
                 }
             }
-            _ => return Some(self.abort(SyncAbortReason::InvalidSnapshotHeader)),
+            _ => return Some(Err(self.abort(SyncAbortReason::InvalidSnapshotHeader))),
         }
 
         let chunk_bytes = items
             .iter()
             .fold(0usize, |acc, item| acc.saturating_add(item.framed_len()));
         if chunk_bytes > self.config.max_chunk_bytes {
-            return Some(self.abort(SyncAbortReason::ChunkExceedsMtu {
+            return Some(Err(self.abort(SyncAbortReason::ChunkExceedsMtu {
                 bytes: chunk_bytes,
                 max: self.config.max_chunk_bytes,
-            }));
+            })));
         }
-        let Some(new_total_bytes) = self.accumulated_bytes.checked_add(chunk_bytes) else {
-            return Some(self.abort(SyncAbortReason::TotalByteLimitExceeded));
+        let chunk_bytes_u64 = chunk_bytes as u64;
+        let Some(new_total_bytes) = self.accumulated_bytes.checked_add(chunk_bytes_u64) else {
+            return Some(Err(self.abort(SyncAbortReason::TotalByteLimitExceeded)));
         };
-        if new_total_bytes > self.config.max_total_bytes {
-            return Some(self.abort(SyncAbortReason::TotalByteLimitExceeded));
+        if new_total_bytes > self.max_total_bytes_u64 {
+            return Some(Err(self.abort(SyncAbortReason::TotalByteLimitExceeded)));
         }
 
-        for item in &items {
+        for item in items {
             match item {
                 SyncItem::Unrecognized {
                     critical: true,
                     body,
                 } => {
                     let tag = body.first().copied().unwrap_or(0);
-                    return Some(self.abort(SyncAbortReason::UnrecognizedCriticalItem(tag)));
+                    return Some(Err(
+                        self.abort(SyncAbortReason::UnrecognizedCriticalItem(tag))
+                    ));
                 }
                 SyncItem::Header { active_epoch, .. } => {
                     self.observed_header_epoch = Some(*active_epoch);
@@ -464,10 +743,16 @@ impl WanSyncMachine {
             }
         }
 
-        for item in items {
-            self.digest.add(&item);
-            self.received_items.push(item);
-        }
+        Some(Ok((target, new_total_bytes)))
+    }
+
+    fn advance_after_chunk(
+        &mut self,
+        target: SyncTarget,
+        total_pages: u64,
+        new_total_bytes: u64,
+        now_ms: u64,
+    ) -> Option<SyncAction> {
         self.accumulated_bytes = new_total_bytes;
         self.next_cursor = self.next_cursor.saturating_add(1);
         self.retries_for_cursor = 0;
@@ -532,6 +817,16 @@ impl WanSyncMachine {
                 got: finished,
             });
         }
+        let pages_root = self.pages_merkle.root();
+        self.snapshot_pages_root = pages_root;
+        if let Some(expected_pages_root) = self.expected_pages_root
+            && !ct_eq_slice(pages_root.as_bytes(), expected_pages_root.as_bytes())
+        {
+            return self.abort(SyncAbortReason::PagesRootMismatch {
+                expected: expected_pages_root,
+                got: pages_root,
+            });
+        }
         self.phase = SyncPhase::Completed;
         let verified_items = core::mem::take(&mut self.received_items);
         SyncAction::Complete { verified_items }
@@ -556,16 +851,40 @@ impl WanSyncMachine {
         self.target
     }
 
-    /// Next expected chunk cursor.
+    /// Next expected chunk cursor (`u64`).
     #[must_use]
     pub const fn next_cursor(&self) -> u64 {
         self.next_cursor
     }
 
-    /// Framed bytes accumulated so far in the active sync session.
+    /// Framed bytes accumulated so far in the active sync session (saturated to `usize`).
     #[must_use]
-    pub const fn accumulated_bytes(&self) -> usize {
+    pub fn accumulated_bytes(&self) -> usize {
+        usize::try_from(self.accumulated_bytes).unwrap_or(usize::MAX)
+    }
+
+    /// Full 64-bit count of framed bytes accumulated in the active sync session (`S4-05`).
+    #[must_use]
+    pub const fn accumulated_bytes_u64(&self) -> u64 {
         self.accumulated_bytes
+    }
+
+    /// Canonical `O(1)`-RAM Merkle root of all snapshot pages received so far (`S4-05`).
+    #[must_use]
+    pub const fn snapshot_pages_root(&self) -> Hash32 {
+        self.snapshot_pages_root
+    }
+
+    /// Returns `true` when running in `O(1)`-RAM root-only streaming mode (`S4-05`).
+    #[must_use]
+    pub const fn is_streaming_root_only(&self) -> bool {
+        self.streaming_root_only
+    }
+
+    /// Number of items currently buffered in RAM (always `0` in streaming mode).
+    #[must_use]
+    pub fn received_items_buffered_len(&self) -> usize {
+        self.received_items.len()
     }
 
     /// Active snapshot ID learned from page 0, if any.
@@ -1299,5 +1618,135 @@ mod tests {
             Err(HandoverRejectReason::SlotCapacityExceeded)
         );
         assert_eq!(agg.vote_count(&honest_pair), 2);
+    }
+
+    #[test]
+    fn wan_sync_streaming_64k_pages_root_only_o1_ram_and_multi_million_page_budget() {
+        assert_eq!(DEFAULT_MAX_SYNC_PAGE_BYTES, 64 * 1024);
+        const { assert!(DEFAULT_MAX_SYNC_PAGES >= 10_000_000) };
+
+        // Build > 4 MiB of items paginated at 64 KiB/page (exceeding the legacy 4 MiB cap!).
+        let mut items = Vec::with_capacity(140);
+        items.push(SyncItem::Header {
+            active_epoch: EpochId(900),
+            settled_epoch: EpochId(899),
+            active_epoch_seed: Hash32([0x44; 32]),
+            circulating_supply: Amount::from_bits(5_000_000),
+            total_burned: Amount::from_bits(1_000),
+            endurance_balance: Amount::from_bits(50_000),
+            unsettled_fee_bits: 0,
+            seal_time_unix: 1_800_000_000,
+        });
+        for i in 0..130u32 {
+            let mut rec = vec![(i & 0xff) as u8; 36_000];
+            rec[..4].copy_from_slice(&i.to_le_bytes());
+            items.push(SyncItem::ContractRecord(rec));
+        }
+
+        let page_ranges = paginate_sync_items(&items, DEFAULT_MAX_SYNC_PAGE_BYTES)
+            .expect("items must paginate into 64 KiB pages");
+        assert!(page_ranges.len() >= 65);
+        let page_slices: Vec<&[SyncItem]> =
+            page_ranges.iter().map(|&(s, e)| &items[s..e]).collect();
+        let expected_pages_root = compute_snapshot_pages_root(&page_slices);
+        let expected_items_digest = compute_sync_items_digest(&items);
+
+        let mut machine = WanSyncMachine::new_streaming(
+            WanSyncConfig::large_snapshot(),
+            DEFAULT_STREAMING_MAX_SYNC_TOTAL_BYTES,
+        );
+        assert!(machine.is_streaming_root_only());
+        assert_eq!(
+            machine.start_streaming(
+                StreamingSyncTarget {
+                    target_epoch: EpochId(900),
+                    expected_state_root: Hash32([0x12; 32]),
+                    expected_items_digest,
+                    expected_pages_root: Some(expected_pages_root),
+                },
+                1_000,
+            ),
+            SyncAction::RequestChunk { cursor: 0 }
+        );
+
+        let total_pages = page_slices.len() as u64;
+        for (idx, slice) in page_slices.iter().enumerate() {
+            let action = machine
+                .on_chunk_streaming(99, idx as u64, total_pages, slice, 1_000 + idx as u64 * 10)
+                .expect("chunk action");
+            // O(1)-RAM invariant: received_items stays strictly empty throughout streaming!
+            assert_eq!(machine.received_items_buffered_len(), 0);
+            if idx + 1 < page_slices.len() {
+                assert_eq!(
+                    action,
+                    SyncAction::RequestChunk {
+                        cursor: (idx + 1) as u64
+                    }
+                );
+            } else {
+                assert_eq!(
+                    action,
+                    SyncAction::Complete {
+                        verified_items: Vec::new()
+                    }
+                );
+            }
+        }
+        assert_eq!(machine.phase(), SyncPhase::Completed);
+        assert!(machine.accumulated_bytes_u64() > 4 * 1024 * 1024);
+        assert_eq!(machine.snapshot_pages_root(), expected_pages_root);
+
+        // Wrong expected_pages_root MUST abort with PagesRootMismatch.
+        let mut mismatch = WanSyncMachine::new_streaming(
+            WanSyncConfig::large_snapshot(),
+            DEFAULT_STREAMING_MAX_SYNC_TOTAL_BYTES,
+        );
+        mismatch.start_streaming(
+            StreamingSyncTarget {
+                target_epoch: EpochId(900),
+                expected_state_root: Hash32([0x12; 32]),
+                expected_items_digest,
+                expected_pages_root: Some(Hash32([0xff; 32])),
+            },
+            1_000,
+        );
+        let mut last_action = None;
+        for (idx, slice) in page_slices.iter().enumerate() {
+            last_action = mismatch.on_chunk_streaming(
+                100,
+                idx as u64,
+                total_pages,
+                slice,
+                1_000 + idx as u64,
+            );
+        }
+        assert_eq!(
+            last_action,
+            Some(SyncAction::Abort {
+                reason: SyncAbortReason::PagesRootMismatch {
+                    expected: Hash32([0xff; 32]),
+                    got: expected_pages_root,
+                }
+            })
+        );
+
+        // Multi-million total_pages (e.g. 5,000,000 pages) is accepted without PageLimitExceeded!
+        let mut mega = WanSyncMachine::new_streaming(
+            WanSyncConfig::large_snapshot(),
+            DEFAULT_STREAMING_MAX_SYNC_TOTAL_BYTES,
+        );
+        mega.start_streaming(
+            StreamingSyncTarget {
+                target_epoch: EpochId(900),
+                expected_state_root: Hash32::ZERO,
+                expected_items_digest: Hash32::ZERO,
+                expected_pages_root: None,
+            },
+            0,
+        );
+        assert_eq!(
+            mega.on_chunk_streaming(101, 0, 5_000_000, &[items[0].clone()], 10),
+            Some(SyncAction::RequestChunk { cursor: 1 })
+        );
     }
 }

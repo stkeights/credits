@@ -322,8 +322,9 @@ pub const ALT_LINK_MAC_DOMAIN: &str = "XCR.NET.ALT_LINK.V1";
 pub const OVERLAY_AUTH_KEY_DOMAIN: &str = "XCR.NET.OVERLAY_AUTH_KEY.V2";
 /// Length in bytes of the keyed authentication tag appended to every [`AltLinkEnvelope`].
 pub const ALT_LINK_MAC_LEN: usize = 16;
-/// Maximum payload carried inside one [`AltLinkEnvelope`].
-pub const MAX_ALT_ENVELOPE_PAYLOAD: usize = 8_192;
+/// Maximum payload carried inside one [`AltLinkEnvelope`] (`40 KiB`, accommodating
+/// `SLH-DSA-256s`-signed `TransportLocatorRecord` and `DtnOfflineVoucher` payloads).
+pub const MAX_ALT_ENVELOPE_PAYLOAD: usize = 40 * 1024;
 
 /// Maximum datagram payload for overlay bridge frames.
 pub const OVERLAY_MTU: usize = 1_200;
@@ -332,7 +333,7 @@ pub const LORA_MTU: usize = 222;
 /// Maximum pre-KISS frame size for [`TransportLocator::BleLocalMesh`].
 pub const BLE_MTU: usize = 244;
 /// Maximum authenticated envelope size carried inside one `XDTN` v1 bundle.
-pub const DTN_MTU: usize = 8_192 + 256;
+pub const DTN_MTU: usize = MAX_ALT_ENVELOPE_PAYLOAD + 256;
 /// Fixed header size on the overlay UDP bridge wire: `[dest_pk: 32][src_pk: 32][len: u16]`.
 pub const OVERLAY_BRIDGE_HEADER_LEN: usize = 32 + 32 + 2;
 
@@ -1404,5 +1405,51 @@ mod tests {
             .seal_frame(LOOPBACK_CLASS_BRIDGE, &encode_bridge_commit(&bad))
             .unwrap();
         assert!(b.open_frame(&raw_bad).is_none());
+    }
+
+    #[test]
+    fn xal1_and_xdtn_roundtrip_40kib_slh_dsa_256s_payloads_and_reject_oversized() {
+        assert_eq!(MAX_ALT_ENVELOPE_PAYLOAD, 40_960);
+        assert_eq!(DTN_MTU, 41_216);
+
+        let key = [0xA7; 32];
+        let src = TransportLocator::DelayTolerantBundle {
+            endpoint_id: "dtn://earth.xcr/slh".to_owned(),
+            one_way_light_secs: 180,
+        };
+        let payload_40k = vec![0x5D; MAX_ALT_ENVELOPE_PAYLOAD];
+        let env_wire = AltLinkEnvelope::seal_payload(&src, &key, &payload_40k)
+            .expect("40 KiB SLH-DSA-256s AltLinkEnvelope must seal");
+        assert!(env_wire.len() <= DTN_MTU);
+        let opened = AltLinkEnvelope::open(&env_wire, &key)
+            .expect("40 KiB SLH-DSA-256s AltLinkEnvelope must open");
+        assert_eq!(opened.payload, payload_40k);
+
+        let bundle = DtnBundle::new(
+            "dtn://earth.xcr/slh".to_owned(),
+            "dtn://lunar.xcr/slh".to_owned(),
+            1_800_000_000,
+            DEFAULT_DTN_TTL_SECS,
+            2,
+            env_wire,
+        )
+        .expect("40 KiB XDTN bundle must construct");
+        let raw_bundle = bundle.encode().expect("40 KiB XDTN bundle must encode");
+        assert_eq!(DtnBundle::decode(&raw_bundle), Some(bundle));
+
+        // Oversized payload (> MAX_ALT_ENVELOPE_PAYLOAD) and oversized DTN envelope (> DTN_MTU) fail closed.
+        let oversized_payload = vec![0x5D; MAX_ALT_ENVELOPE_PAYLOAD + 1];
+        assert!(AltLinkEnvelope::seal_payload(&src, &key, &oversized_payload).is_none());
+        assert!(
+            DtnBundle::new(
+                "dtn://earth.xcr/slh".to_owned(),
+                "dtn://lunar.xcr/slh".to_owned(),
+                1_800_000_000,
+                DEFAULT_DTN_TTL_SECS,
+                2,
+                vec![0x5E; DTN_MTU + 1],
+            )
+            .is_none()
+        );
     }
 }

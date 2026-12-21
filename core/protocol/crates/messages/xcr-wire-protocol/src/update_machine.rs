@@ -442,6 +442,10 @@ pub enum RolloutGateRefused {
         provided: u64,
     },
     DeadlineWithoutMandatoryEpoch,
+    DeadlineBeforeMandatoryEpoch {
+        min_deadline_unix: u64,
+        provided: u64,
+    },
     NoticePeriodNotElapsed {
         now_unix: u64,
         notice_ready_unix: u64,
@@ -473,6 +477,13 @@ impl fmt::Display for RolloutGateRefused {
             Self::DeadlineWithoutMandatoryEpoch => {
                 f.write_str("rollout deadline cannot be set when manifest has no required_by_epoch")
             }
+            Self::DeadlineBeforeMandatoryEpoch {
+                min_deadline_unix,
+                provided,
+            } => write!(
+                f,
+                "rollout deadline {provided}s collapses ahead of mandatory epoch deadline {min_deadline_unix}s"
+            ),
             Self::NoticePeriodNotElapsed {
                 now_unix,
                 notice_ready_unix,
@@ -617,8 +628,22 @@ impl NoticePeriodAndRolloutGate {
                 provided: self.rollout_window_secs,
             });
         }
-        if self.deadline_unix.is_some() && manifest.required_by_epoch.is_none() {
-            return Err(RolloutGateRefused::DeadlineWithoutMandatoryEpoch);
+        match (self.deadline_unix, manifest.required_by_epoch) {
+            (Some(_), None) => return Err(RolloutGateRefused::DeadlineWithoutMandatoryEpoch),
+            (Some(deadline), Some(req)) => {
+                let remaining_epochs = req.saturating_sub(1).saturating_sub(active_epoch);
+                let min_deadline_unix = self
+                    .announced_unix
+                    .checked_add(remaining_epochs.saturating_mul(EPOCH_SECS))
+                    .ok_or(RolloutGateRefused::TimestampOverflow)?;
+                if deadline < min_deadline_unix {
+                    return Err(RolloutGateRefused::DeadlineBeforeMandatoryEpoch {
+                        min_deadline_unix,
+                        provided: deadline,
+                    });
+                }
+            }
+            (None, _) => {}
         }
         Ok(())
     }
@@ -630,31 +655,51 @@ impl NoticePeriodAndRolloutGate {
             ROLLOUT_SLOT_DOMAIN,
             &[node_address.as_bytes(), build_hash.as_bytes()],
         );
-        u64::from_le_bytes(h.0[..8].try_into().expect("8 bytes")) % 10_000
+        u64::from_le_bytes([
+            h.0[0], h.0[1], h.0[2], h.0[3], h.0[4], h.0[5], h.0[6], h.0[7],
+        ]) % 10_000
     }
 
-    /// Computes this node's deterministic canary wave and unlock timestamp for `build_hash`.
+    /// Computes this node's smooth-jittered deterministic canary wave and unlock timestamp for
+    /// `build_hash` (`CanaryOnePercent` in `[0, window/16)`, `EarlyNinePercent` in
+    /// `[window/16, window/4)`, `MainRollingWave` in `[window/4, window)`, `S4-08`).
     pub fn schedule_for_node(
         &self,
         node_address: &Address,
         build_hash: &Hash32,
     ) -> Result<RolloutSchedule, RolloutGateRefused> {
+        self.schedule_for_node_at_scale(node_address, build_hash, 0)
+    }
+
+    /// Scale-aware smooth-jittered rollout schedule capping Canary cohort size at
+    /// `min(1%, 10_000 / N_est)` (`S4-08`).
+    pub fn schedule_for_node_at_scale(
+        &self,
+        node_address: &Address,
+        build_hash: &Hash32,
+        estimated_network_nodes: u64,
+    ) -> Result<RolloutSchedule, RolloutGateRefused> {
         let notice_ready_unix = self
             .announced_unix
             .checked_add(self.required_notice_secs)
             .ok_or(RolloutGateRefused::TimestampOverflow)?;
-        let slot_bps = Self::rollout_bucket_bps(node_address, build_hash);
-        let window = self.rollout_window_secs;
-        let (wave, delay_secs) = if window == 0 || slot_bps < 100 {
-            (CanaryWave::CanaryOnePercent, 0)
-        } else if slot_bps < 1_000 {
-            (CanaryWave::EarlyNinePercent, (window / 4).max(1))
-        } else {
-            let early = (window / 4).max(1);
-            let span = window.saturating_sub(early).max(1);
-            let offset = ((u128::from(slot_bps - 1_000) * u128::from(span)) / 9_000) as u64;
-            (CanaryWave::MainRollingWave, early.saturating_add(offset))
-        };
+        let h = domain_hash(
+            ROLLOUT_SLOT_DOMAIN,
+            &[node_address.as_bytes(), build_hash.as_bytes()],
+        );
+        let slot_u64 = u64::from_le_bytes([
+            h.0[0], h.0[1], h.0[2], h.0[3], h.0[4], h.0[5], h.0[6], h.0[7],
+        ]);
+        let jitter_u64 = u64::from_le_bytes([
+            h.0[8], h.0[9], h.0[10], h.0[11], h.0[12], h.0[13], h.0[14], h.0[15],
+        ]);
+        let (wave, delay_secs, slot_bps) =
+            crate::release_wire::compute_smooth_rollout_wave_and_delay(
+                slot_u64,
+                jitter_u64,
+                self.rollout_window_secs,
+                estimated_network_nodes,
+            );
         let mut unlock_unix = notice_ready_unix.saturating_add(delay_secs);
         if let Some(deadline) = self.deadline_unix {
             unlock_unix = unlock_unix.min(deadline).max(notice_ready_unix);
@@ -2051,10 +2096,14 @@ mod tests {
             Ok(())
         );
 
-        let mut saw_canary = false;
-        let mut saw_early_min_delay = None::<u64>;
+        let mut canary_delays = alloc::collections::BTreeSet::new();
+        let mut early_delays = alloc::collections::BTreeSet::new();
+        let mut canary_max_delay = 0u64;
+        let mut early_min_delay = u64::MAX;
+        let mut early_max_delay = 0u64;
+        let mut main_min_delay = u64::MAX;
         let mut saw_main_max_delay = 0u64;
-        for i in 0u32..1_000 {
+        for i in 0u32..2_000 {
             let mut addr = [0u8; 32];
             addr[..4].copy_from_slice(&i.to_le_bytes());
             let sched = gate.schedule_for_node(&Address(addr), &build_hash).unwrap();
@@ -2062,25 +2111,67 @@ mod tests {
             let delay = sched.unlock_unix - sched.notice_ready_unix;
             match sched.wave {
                 CanaryWave::CanaryOnePercent => {
-                    assert_eq!(delay, 0);
-                    saw_canary = true;
+                    // Window / 16 = 7,200 / 16 = 450s continuous jitter (`S4-08`).
+                    assert!(delay < 450, "canary delay {delay} >= 450");
+                    canary_delays.insert(delay);
+                    canary_max_delay = canary_max_delay.max(delay);
                 }
                 CanaryWave::EarlyNinePercent => {
-                    // Window / 4 = 7,200 / 4 = 1,800 s (30 min), NOT 120 / 4 = 30 s!
-                    assert_eq!(delay, 1_800);
-                    saw_early_min_delay = Some(delay);
+                    // [window/16, window/4) = [450, 1,800) continuous jitter (`S4-08`).
+                    assert!(
+                        (450..1_800).contains(&delay),
+                        "early delay {delay} out of [450, 1800)"
+                    );
+                    early_delays.insert(delay);
+                    early_min_delay = early_min_delay.min(delay);
+                    early_max_delay = early_max_delay.max(delay);
                 }
                 CanaryWave::MainRollingWave => {
-                    assert!((1_800..=7_200).contains(&delay));
+                    assert!(
+                        (1_800..7_200).contains(&delay),
+                        "main delay {delay} out of [1800, 7200)"
+                    );
+                    main_min_delay = main_min_delay.min(delay);
                     saw_main_max_delay = saw_main_max_delay.max(delay);
                 }
             }
         }
-        assert!(saw_canary);
-        assert_eq!(saw_early_min_delay, Some(1_800));
+        assert!(
+            canary_delays.len() > 1,
+            "canary wave must spread smoothly, not cliff at 0"
+        );
+        assert!(
+            early_delays.len() > 10,
+            "early wave must spread smoothly, not cliff at window/4"
+        );
+        assert!(
+            canary_max_delay < early_min_delay,
+            "strict Canary < Early ordering"
+        );
+        assert!(
+            early_max_delay < main_min_delay,
+            "strict Early < Main ordering"
+        );
         assert!(
             saw_main_max_delay > 6_500,
             "main wave must spread across the 7,200s window, got max {saw_main_max_delay}s"
+        );
+
+        // `S4-08` billion-node scale cap: Canary shrinks to `10,000 / 1,000,000,000` (0.001%)!
+        let mut scaled_canaries = 0usize;
+        for i in 0u32..5_000 {
+            let mut addr = [0u8; 32];
+            addr[..4].copy_from_slice(&i.to_le_bytes());
+            let sched = gate
+                .schedule_for_node_at_scale(&Address(addr), &build_hash, 1_000_000_000)
+                .unwrap();
+            if sched.wave == CanaryWave::CanaryOnePercent {
+                scaled_canaries += 1;
+            }
+        }
+        assert!(
+            scaled_canaries <= 3,
+            "at 1B nodes expected ~0.05 canaries in 5,000 samples, got {scaled_canaries}"
         );
 
         // Mandatory release (`required_by_epoch = Some(700)` at `active_epoch = 500`):
@@ -2126,6 +2217,60 @@ mod tests {
                 required: 6_000,
                 provided: 100,
             })
+        );
+
+        // MD-08 regression: `deadline_unix = Some(0)` or any premature deadline before
+        // `announced_unix + (required_by_epoch - 1 - active_epoch) * EPOCH_SECS` MUST be rejected
+        // so callers cannot collapse staggered canary/early/main rollout waves to 0 delay!
+        let expected_min_deadline = 1_800_000_000 + 199 * EPOCH_SECS;
+        for forged_deadline in [
+            0u64,
+            1_800_000_000,
+            1_800_000_000 + min_notice_secs,
+            expected_min_deadline - 1,
+        ] {
+            let collapsed_gate = NoticePeriodAndRolloutGate::new(
+                1_800_000_000,
+                min_notice_secs,
+                120 * EPOCH_SECS,
+                Some(forged_deadline),
+            );
+            assert_eq!(
+                collapsed_gate.check_manifest_invariants(&mandatory_manifest, 500),
+                Err(RolloutGateRefused::DeadlineBeforeMandatoryEpoch {
+                    min_deadline_unix: expected_min_deadline,
+                    provided: forged_deadline,
+                }),
+                "forged deadline {forged_deadline} must be rejected"
+            );
+        }
+
+        // Exact mandatory deadline passes and preserves staggered rollout spread (> 0 delay).
+        let valid_mandatory_gate = NoticePeriodAndRolloutGate::new(
+            1_800_000_000,
+            min_notice_secs,
+            120 * EPOCH_SECS,
+            Some(expected_min_deadline),
+        );
+        assert_eq!(
+            valid_mandatory_gate.check_manifest_invariants(&mandatory_manifest, 500),
+            Ok(())
+        );
+        let mandatory_build_hash = mandatory_manifest.reproducible_build_hash();
+        let max_staggered_delay = (0u32..500)
+            .map(|i| {
+                let mut raw = [0u8; 32];
+                raw[..4].copy_from_slice(&i.to_le_bytes());
+                let sched = valid_mandatory_gate
+                    .schedule_for_node(&Address(raw), &mandatory_build_hash)
+                    .unwrap();
+                sched.unlock_unix - sched.notice_ready_unix
+            })
+            .max()
+            .unwrap();
+        assert!(
+            max_staggered_delay > 5_000,
+            "staggered rollout must remain spread across [notice_ready, deadline], got {max_staggered_delay}s"
         );
     }
 }

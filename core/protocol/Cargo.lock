@@ -53,6 +53,7 @@ dependencies = [
  "xcr-crypto",
  "xcr-ponc",
  "xcr-primitives",
+ "xcr-stark",
  "xcr-state",
  "xcr-wire-protocol",
 ]

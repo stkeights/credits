@@ -3534,8 +3534,8 @@ pub const EPOCH_COMMITTEE_MAX_VALIDATORS: usize = 4_096;
 pub const MAX_EPOCH_COMMITTEE_PROOF_BYTES: usize = 16 * 1024 * 1024;
 
 /// Canonical wire length in bytes of [`EpochCommitteeTransitionStatement`]:
-/// `8 + 8 + 32 + 32 + 32 + 16 + 16 + 2 = 146` bytes.
-pub const EPOCH_COMMITTEE_STATEMENT_BYTES: usize = 146;
+/// `8 + 8 + 32 + 32 + 32 + 16 + 16 + 16 + 2 = 162` bytes.
+pub const EPOCH_COMMITTEE_STATEMENT_BYTES: usize = 162;
 
 const EPOCH_COMMITTEE_MAX_LAYERS: usize = 8;
 const EPOCH_COMMITTEE_MAX_TOTAL_AGG_PROOFS: usize = 128;
@@ -3551,6 +3551,23 @@ pub(crate) const DOMAIN_EPOCH_COMMITTEE_ROOT: u64 = 0x5990_0000;
 const DOMAIN_EPOCH_COMMITTEE_SEED: u64 = 0x5998_0000;
 const DOMAIN_EPOCH_CHECKPOINT_BIND: u64 = 0x59A0_0000;
 
+/// Computes the exact, overflow-free strict BFT `> 2/3` supermajority quorum threshold
+/// `floor(2 * total / 3) + 1` for a non-zero `total_committee_weight`.
+///
+/// Returns `None` iff `total_committee_weight == 0`. For all `total >= 1`, the returned value
+/// `min_quorum` satisfies `min_quorum <= total` and is the smallest integer such that
+/// `3 * min_quorum > 2 * total` (computed without `2 * total` overflow across the full `u128`
+/// domain).
+#[inline]
+#[must_use]
+pub const fn bft_supermajority_quorum(total_committee_weight: u128) -> Option<u128> {
+    if total_committee_weight == 0 {
+        return None;
+    }
+    let min_quorum = (total_committee_weight / 3) * 2 + ((total_committee_weight % 3) * 2) / 3 + 1;
+    Some(min_quorum)
+}
+
 /// Public statement for an epoch committee transition attested by a quorum of ephemeral
 /// [`RpoXmssPublicKey`] committee signatures and recursively aggregated inside a suite `0x04`
 /// Goldilocks STARK.
@@ -3561,6 +3578,7 @@ pub struct EpochCommitteeTransitionStatement {
     pub prev_state_root: [u8; 32],
     pub next_state_root: [u8; 32],
     pub committee_root: [u8; 32],
+    pub total_committee_weight: u128,
     pub signed_weight: u128,
     pub quorum_threshold: u128,
     pub voter_count: u16,
@@ -3568,7 +3586,7 @@ pub struct EpochCommitteeTransitionStatement {
 
 impl EpochCommitteeTransitionStatement {
     /// Serializes canonically in little-endian fixed-width order
-    /// ([`EPOCH_COMMITTEE_STATEMENT_BYTES`] = 146 bytes).
+    /// ([`EPOCH_COMMITTEE_STATEMENT_BYTES`] = 162 bytes).
     #[must_use]
     pub fn to_bytes(&self) -> [u8; EPOCH_COMMITTEE_STATEMENT_BYTES] {
         let mut out = [0u8; EPOCH_COMMITTEE_STATEMENT_BYTES];
@@ -3577,9 +3595,10 @@ impl EpochCommitteeTransitionStatement {
         out[16..48].copy_from_slice(&self.prev_state_root);
         out[48..80].copy_from_slice(&self.next_state_root);
         out[80..112].copy_from_slice(&self.committee_root);
-        out[112..128].copy_from_slice(&self.signed_weight.to_le_bytes());
-        out[128..144].copy_from_slice(&self.quorum_threshold.to_le_bytes());
-        out[144..146].copy_from_slice(&self.voter_count.to_le_bytes());
+        out[112..128].copy_from_slice(&self.total_committee_weight.to_le_bytes());
+        out[128..144].copy_from_slice(&self.signed_weight.to_le_bytes());
+        out[144..160].copy_from_slice(&self.quorum_threshold.to_le_bytes());
+        out[160..162].copy_from_slice(&self.voter_count.to_le_bytes());
         out
     }
 
@@ -3596,9 +3615,10 @@ impl EpochCommitteeTransitionStatement {
             prev_state_root: bytes[16..48].try_into().ok()?,
             next_state_root: bytes[48..80].try_into().ok()?,
             committee_root: bytes[80..112].try_into().ok()?,
-            signed_weight: u128::from_le_bytes(bytes[112..128].try_into().ok()?),
-            quorum_threshold: u128::from_le_bytes(bytes[128..144].try_into().ok()?),
-            voter_count: u16::from_le_bytes(bytes[144..146].try_into().ok()?),
+            total_committee_weight: u128::from_le_bytes(bytes[112..128].try_into().ok()?),
+            signed_weight: u128::from_le_bytes(bytes[128..144].try_into().ok()?),
+            quorum_threshold: u128::from_le_bytes(bytes[144..160].try_into().ok()?),
+            voter_count: u16::from_le_bytes(bytes[160..162].try_into().ok()?),
         })
     }
 
@@ -3612,18 +3632,20 @@ impl EpochCommitteeTransitionStatement {
             &self.prev_state_root,
             &self.next_state_root,
             &self.committee_root,
+            self.total_committee_weight,
         )
     }
 
     /// Computes the injective RPO-256 digest committing to every field of this statement.
     #[must_use]
     pub fn digest(&self) -> Digest {
-        let mut elems = Vec::with_capacity(2 + 2 + 8 + 8 + 8 + 4 + 4 + 1);
+        let mut elems = Vec::with_capacity(2 + 2 + 8 + 8 + 8 + 4 + 4 + 4 + 1);
         push_u64_limbs(&mut elems, self.prev_epoch);
         push_u64_limbs(&mut elems, self.next_epoch);
         push_bytes32_limbs(&mut elems, &self.prev_state_root);
         push_bytes32_limbs(&mut elems, &self.next_state_root);
         push_bytes32_limbs(&mut elems, &self.committee_root);
+        push_u128_limbs(&mut elems, self.total_committee_weight);
         push_u128_limbs(&mut elems, self.signed_weight);
         push_u128_limbs(&mut elems, self.quorum_threshold);
         elems.push(Fp::new(u64::from(self.voter_count)));
@@ -3632,8 +3654,14 @@ impl EpochCommitteeTransitionStatement {
 
     #[inline]
     fn check_invariants(&self) -> bool {
+        let Some(min_quorum) = bft_supermajority_quorum(self.total_committee_weight) else {
+            return false;
+        };
         self.next_epoch > self.prev_epoch
-            && self.quorum_threshold > 0
+            && self.total_committee_weight > 0
+            && self.signed_weight <= self.total_committee_weight
+            && self.quorum_threshold >= min_quorum
+            && self.quorum_threshold <= self.total_committee_weight
             && self.signed_weight >= self.quorum_threshold
             && self.voter_count > 0
             && usize::from(self.voter_count) <= EPOCH_COMMITTEE_MAX_VALIDATORS
@@ -3869,7 +3897,8 @@ fn push_bytes32_limbs(out: &mut Vec<Fp>, bytes: &[u8; 32]) {
 }
 
 /// Computes the canonical 32-byte vote message signed by committee validators for an epoch
-/// transition `(prev_epoch -> next_epoch, prev_state_root -> next_state_root, committee_root)`.
+/// transition `(prev_epoch -> next_epoch, prev_state_root -> next_state_root, committee_root,
+/// total_committee_weight)`.
 #[must_use]
 pub fn epoch_transition_vote_message(
     prev_epoch: u64,
@@ -3877,35 +3906,61 @@ pub fn epoch_transition_vote_message(
     prev_state_root: &[u8; 32],
     next_state_root: &[u8; 32],
     committee_root: &[u8; 32],
+    total_committee_weight: u128,
 ) -> [u8; 32] {
-    let mut elems = Vec::with_capacity(2 + 2 + 8 + 8 + 8);
+    let mut elems = Vec::with_capacity(2 + 2 + 8 + 8 + 8 + 4);
     push_u64_limbs(&mut elems, prev_epoch);
     push_u64_limbs(&mut elems, next_epoch);
     push_bytes32_limbs(&mut elems, prev_state_root);
     push_bytes32_limbs(&mut elems, next_state_root);
     push_bytes32_limbs(&mut elems, committee_root);
+    push_u128_limbs(&mut elems, total_committee_weight);
     digest_to_bytes(&rpo::hash_elements_in_domain(
         &elems,
         Fp::new(DOMAIN_EPOCH_COMMITTEE_MSG),
     ))
 }
 
-/// Computes the canonical RPO-256 Merkle commitment [`EpochCommitteeTransitionStatement::committee_root`]
-/// binding the ordered committee slice `(index, RpoXmssPublicKey, weight)` and exact member count.
+/// Computes the canonical 4-limb RPO-256 metadata commitment binding `(committee_size,
+/// total_committee_weight)` (4 canonical `u32` limbs) folded into [`compute_committee_root`] and
+/// constrained in-circuit inside [`crate::committee_air::CommitteeQuorumLayer0Air`].
 #[must_use]
-pub fn compute_committee_root(members: &[CommitteeMember]) -> [u8; 32] {
+pub(crate) fn compute_committee_meta_digest(
+    committee_size: usize,
+    total_committee_weight: u128,
+) -> Digest {
+    let mut elems = Vec::with_capacity(5);
+    elems.push(Fp::new(committee_size as u64));
+    push_u128_limbs(&mut elems, total_committee_weight);
+    rpo::hash_elements_in_domain(&elems, Fp::new(DOMAIN_EPOCH_COMMITTEE_ROOT))
+}
+
+/// Fallible companion to [`compute_committee_root`] returning `None` if `members.len()` exceeds
+/// [`EPOCH_COMMITTEE_MAX_VALIDATORS`], any member public-key limb is non-canonical (`>= P`), or
+/// summing member weights overflows `u128`; otherwise returning
+/// `(committee_root, total_committee_weight)`.
+#[must_use]
+pub fn try_compute_committee_root(members: &[CommitteeMember]) -> Option<([u8; 32], u128)> {
+    if members.len() > EPOCH_COMMITTEE_MAX_VALIDATORS {
+        return None;
+    }
     if members.is_empty() {
-        return digest_to_bytes(&rpo::hash_elements_in_domain(
-            &[],
-            Fp::new(DOMAIN_EPOCH_COMMITTEE_ROOT),
+        return Some((
+            digest_to_bytes(&rpo::hash_elements_in_domain(
+                &[],
+                Fp::new(DOMAIN_EPOCH_COMMITTEE_ROOT),
+            )),
+            0,
         ));
     }
+    let mut total_weight = 0u128;
     let mut leaves = Vec::with_capacity(members.len().next_power_of_two());
     for (idx, member) in members.iter().enumerate() {
+        total_weight = total_weight.checked_add(member.weight)?;
         let mut elems = Vec::with_capacity(1 + 4 + 4);
         elems.push(Fp::new(idx as u64));
         for &limb in &member.public_key.0 {
-            elems.push(Fp::new(limb));
+            elems.push(Fp::from_canonical(limb)?);
         }
         push_u128_limbs(&mut elems, member.weight);
         leaves.push(rpo::hash_elements_in_domain(
@@ -3927,12 +3982,25 @@ pub fn compute_committee_root(members: &[CommitteeMember]) -> [u8; 32] {
         }
         leaves = next;
     }
-    let count_digest = [Fp::new(members.len() as u64), Fp::ZERO, Fp::ZERO, Fp::ZERO];
-    digest_to_bytes(&rpo::merge_in_domain(
-        &leaves[0],
-        &count_digest,
-        Fp::new(DOMAIN_EPOCH_COMMITTEE_ROOT),
+    let meta_digest = compute_committee_meta_digest(members.len(), total_weight);
+    Some((
+        digest_to_bytes(&rpo::merge_in_domain(
+            &leaves[0],
+            &meta_digest,
+            Fp::new(DOMAIN_EPOCH_COMMITTEE_ROOT),
+        )),
+        total_weight,
     ))
+}
+
+/// Computes the canonical RPO-256 Merkle commitment [`EpochCommitteeTransitionStatement::committee_root`]
+/// binding the ordered committee slice `(index, RpoXmssPublicKey, weight)`, exact member count,
+/// and exact checked `total_committee_weight` (`u128`, 4 canonical `u32` limbs).
+#[must_use]
+pub fn compute_committee_root(members: &[CommitteeMember]) -> [u8; 32] {
+    try_compute_committee_root(members)
+        .expect("committee satisfies validator cap, canonical limbs, and u128 total weight")
+        .0
 }
 
 /// Computes the canonical RPO-256 digest of a single verified committee vote, binding the voter's
@@ -3989,7 +4057,7 @@ pub fn compute_epoch_vote_digest(
 ///
 /// Guarantees every layer has fan-in `<= EPOCH_COMMITTEE_MAX_FAN_IN` (`64`), strictly shrinks
 /// until the final layer has exactly `1` root [`AggregatedProof`], and stays within
-/// [`EPOCH_COMMITTEE_MAX_LAYERS`] and [`EPOCH_COMMITTEE_MAX_TOTAL_AGG_PROOFS`].
+/// `EPOCH_COMMITTEE_MAX_LAYERS` and `EPOCH_COMMITTEE_MAX_TOTAL_AGG_PROOFS`.
 #[must_use]
 pub fn plan_epoch_committee_tree(
     voter_count: usize,
@@ -4157,7 +4225,14 @@ pub fn prove_epoch_committee_transition_with_options(
             "committee contains non-canonical RpoXmssPublicKey limb",
         ));
     }
-    if compute_committee_root(committee) != statement.committee_root {
+    let Some((computed_committee_root, committee_total_weight)) =
+        try_compute_committee_root(committee)
+    else {
+        return Err(StarkError::InvalidTrace("committee total weight overflow"));
+    };
+    if committee_total_weight != statement.total_committee_weight
+        || computed_committee_root != statement.committee_root
+    {
         return Err(StarkError::InvalidTrace(
             "committee slice does not match statement.committee_root",
         ));
@@ -4245,6 +4320,7 @@ pub fn prove_epoch_committee_transition_with_options(
                 let l0_stmt = CommitteeQuorumChunkStatement {
                     committee_root: statement.committee_root,
                     committee_size,
+                    total_committee_weight: statement.total_committee_weight,
                     vote_msg,
                     chunk_voter_count: chunk_witnesses.len() as u16,
                     first_member_index: chunk_witnesses[0].member_index,
@@ -4491,6 +4567,7 @@ fn verify_epoch_committee_transition_inner(
         );
         if qs.committee_root != statement.committee_root
             || qs.committee_size != proof.committee_size
+            || qs.total_committee_weight != statement.total_committee_weight
             || qs.vote_msg != expected_vote_msg
             || usize::from(qs.chunk_voter_count) != expected_chunk_voters
             || usize::from(qs.chunk_steps) != l0_shape.chunk_steps
@@ -4518,8 +4595,13 @@ fn verify_epoch_committee_transition_inner(
         expected_layer0_ends.push(qs.chunk_end_digest);
     }
 
+    let Some(min_quorum) = bft_supermajority_quorum(statement.total_committee_weight) else {
+        return Err(VerifyError::BadStatement);
+    };
     if verified_voter_count != usize::from(statement.voter_count)
         || verified_weight != statement.signed_weight
+        || verified_weight > statement.total_committee_weight
+        || statement.quorum_threshold < min_quorum
         || verified_weight < statement.quorum_threshold
     {
         return Err(VerifyError::BadStatement);
@@ -4605,16 +4687,17 @@ fn verify_epoch_committee_transition_inner(
 // ============================================================================================== //
 
 /// Canonical byte length of [`VerifiedEpochCheckpointStatement`]:
-/// `8 + 8 + 32 + 32 + 32 + 32 + 32 + 16 + 16 + 2 = 210` bytes.
-pub const VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES: usize = 210;
+/// `8 + 8 + 32 + 32 + 32 + 32 + 32 + 16 + 16 + 16 + 2 = 226` bytes.
+pub const VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES: usize = 226;
 
 /// Full light-client epoch checkpoint statement binding `(prev_epoch, next_epoch,
 /// prev_state_root, next_state_root, prev_committee_root, next_committee_root, seal_id,
-/// signed_weight, quorum_threshold, voter_count)` directly into an in-circuit Layer-0 verified
-/// [`EpochCommitteeTransitionProof`].
+/// total_committee_weight, signed_weight, quorum_threshold, voter_count)` directly into an
+/// in-circuit Layer-0 verified [`EpochCommitteeTransitionProof`].
 ///
 /// Unlike raw [`RpoStatementAir`] chains, a [`VerifiedEpochCheckpoint`] **cannot** be forged
-/// without `>= quorum_threshold` private `RpoXmss` keys committed in `prev_committee_root`.
+/// without a strict `> 2/3` BFT supermajority of private `RpoXmss` keys committed in
+/// `prev_committee_root` (which binds exact `total_committee_weight`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifiedEpochCheckpointStatement {
     pub prev_epoch: u64,
@@ -4624,6 +4707,7 @@ pub struct VerifiedEpochCheckpointStatement {
     pub prev_committee_root: [u8; 32],
     pub next_committee_root: [u8; 32],
     pub seal_id: [u8; 32],
+    pub total_committee_weight: u128,
     pub signed_weight: u128,
     pub quorum_threshold: u128,
     pub voter_count: u16,
@@ -4654,6 +4738,7 @@ impl VerifiedEpochCheckpointStatement {
             prev_state_root: self.prev_state_root,
             next_state_root: self.bound_transition_root(),
             committee_root: self.prev_committee_root,
+            total_committee_weight: self.total_committee_weight,
             signed_weight: self.signed_weight,
             quorum_threshold: self.quorum_threshold,
             voter_count: self.voter_count,
@@ -4666,7 +4751,14 @@ impl VerifiedEpochCheckpointStatement {
         self.to_transition_statement().vote_message()
     }
 
-    /// Serializes canonically into [`VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES`] (`210`) bytes.
+    /// Computes the injective RPO-256 digest committing to every field of this checkpoint
+    /// statement (via its bound [`EpochCommitteeTransitionStatement`]).
+    #[must_use]
+    pub fn digest(&self) -> Digest {
+        self.to_transition_statement().digest()
+    }
+
+    /// Serializes canonically into [`VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES`] (`226`) bytes.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES] {
         let mut out = [0u8; VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES];
@@ -4677,13 +4769,14 @@ impl VerifiedEpochCheckpointStatement {
         out[80..112].copy_from_slice(&self.prev_committee_root);
         out[112..144].copy_from_slice(&self.next_committee_root);
         out[144..176].copy_from_slice(&self.seal_id);
-        out[176..192].copy_from_slice(&self.signed_weight.to_le_bytes());
-        out[192..208].copy_from_slice(&self.quorum_threshold.to_le_bytes());
-        out[208..210].copy_from_slice(&self.voter_count.to_le_bytes());
+        out[176..192].copy_from_slice(&self.total_committee_weight.to_le_bytes());
+        out[192..208].copy_from_slice(&self.signed_weight.to_le_bytes());
+        out[208..224].copy_from_slice(&self.quorum_threshold.to_le_bytes());
+        out[224..226].copy_from_slice(&self.voter_count.to_le_bytes());
         out
     }
 
-    /// Parses a canonical 210-byte [`VerifiedEpochCheckpointStatement`].
+    /// Parses a canonical 226-byte [`VerifiedEpochCheckpointStatement`].
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES {
@@ -4697,9 +4790,10 @@ impl VerifiedEpochCheckpointStatement {
             prev_committee_root: bytes[80..112].try_into().ok()?,
             next_committee_root: bytes[112..144].try_into().ok()?,
             seal_id: bytes[144..176].try_into().ok()?,
-            signed_weight: u128::from_le_bytes(bytes[176..192].try_into().ok()?),
-            quorum_threshold: u128::from_le_bytes(bytes[192..208].try_into().ok()?),
-            voter_count: u16::from_le_bytes(bytes[208..210].try_into().ok()?),
+            total_committee_weight: u128::from_le_bytes(bytes[176..192].try_into().ok()?),
+            signed_weight: u128::from_le_bytes(bytes[192..208].try_into().ok()?),
+            quorum_threshold: u128::from_le_bytes(bytes[208..224].try_into().ok()?),
+            voter_count: u16::from_le_bytes(bytes[224..226].try_into().ok()?),
         })
     }
 }
@@ -4849,6 +4943,16 @@ fn verify_verified_epoch_checkpoint_inner(
         || s.prev_committee_root == [0u8; 32]
         || s.next_committee_root == [0u8; 32]
         || s.seal_id == [0u8; 32]
+    {
+        return Err(VerifyError::BadStatement);
+    }
+    let Some(min_quorum) = bft_supermajority_quorum(s.total_committee_weight) else {
+        return Err(VerifyError::BadStatement);
+    };
+    if s.signed_weight > s.total_committee_weight
+        || s.quorum_threshold < min_quorum
+        || s.quorum_threshold > s.total_committee_weight
+        || s.signed_weight < s.quorum_threshold
     {
         return Err(VerifyError::BadStatement);
     }
@@ -5046,6 +5150,7 @@ mod epoch_committee_tests {
             prev_state_root: [0x11; 32],
             next_state_root: [0x22; 32],
             committee_root: [0x33; 32],
+            total_committee_weight: 1_000,
             signed_weight: 850,
             quorum_threshold: 667,
             voter_count: 4,
@@ -5089,6 +5194,7 @@ mod epoch_committee_tests {
             prev_state_root: [0xaa; 32],
             next_state_root: [0xbb; 32],
             committee_root,
+            total_committee_weight: 1_000,
             signed_weight: 850,
             quorum_threshold: 667,
             voter_count: 4,
@@ -5432,6 +5538,7 @@ mod epoch_committee_tests {
             prev_state_root: [0x11; 32],
             next_state_root: [0xde; 32],
             committee_root: real_committee_root,
+            total_committee_weight: 1_000,
             signed_weight: 750,
             quorum_threshold: 667,
             voter_count: 3,
@@ -5583,35 +5690,43 @@ mod epoch_committee_tests {
         );
 
         // Attempt D: Duplicate voter across Layer-0 chunks (cross-chunk replay) MUST fail!
-        let single_voter_stmt = EpochCommitteeTransitionStatement {
-            signed_weight: 250,
-            quorum_threshold: 250,
-            voter_count: 1,
+        let dup_stmt = EpochCommitteeTransitionStatement {
+            signed_weight: 750,
+            quorum_threshold: 667,
+            voter_count: 3,
             ..honest_stmt
         };
-        let one_vote_proof = prove_epoch_committee_transition_with_options(
-            &single_voter_stmt,
-            &committee,
-            &honest_votes[..1],
-            &inner_params,
+        let dup_stmt_digest = dup_stmt.digest();
+        let (w0, d0) =
+            build_verified_voter_witness(&committee, &honest_votes[0], &honest_msg).unwrap();
+        let chunk_start0 = epoch_chunk_start_digest(&dup_stmt_digest, 0, 0, 3, 1, 4);
+        let chunk_end0 = rpo::merge_in_domain(&chunk_start0, &d0, Fp::new(DOMAIN_RPO_STARK_STMT));
+        let l0_chunk0 = crate::committee_air::prove_committee_quorum_chunk(
+            &CommitteeQuorumChunkStatement {
+                committee_root: real_committee_root,
+                committee_size: 4,
+                total_committee_weight: 1_000,
+                vote_msg: honest_msg,
+                chunk_voter_count: 1,
+                first_member_index: 0,
+                last_member_index: 0,
+                chunk_weight: 250,
+                chunk_start_digest: chunk_start0,
+                chunk_end_digest: chunk_end0,
+                chunk_steps: 1,
+                chunk_slot_offset: 0,
+                statement_digest: dup_stmt_digest,
+            },
+            &[w0],
             &outer_params,
             PROOF_SUITE_GOLDILOCKS_SHA256_V1,
-            1,
-            2,
             [0x1e; 32],
         )
         .unwrap();
-        // Try duplicating voter 0's Layer-0 chunk to reach weight 500 across 2 chunks!
-        let dup_stmt = EpochCommitteeTransitionStatement {
-            signed_weight: 500,
-            quorum_threshold: 400,
-            voter_count: 2,
-            ..honest_stmt
-        };
-        let mut dup_proof = one_vote_proof.clone();
+        let mut dup_proof = honest_proof.clone();
         dup_proof.statement = dup_stmt;
-        let l0_clone = dup_proof.layer0_quorum_proofs[0].clone();
-        dup_proof.layer0_quorum_proofs.push(l0_clone);
+        dup_proof.leaf_fan_in = 1;
+        dup_proof.layer0_quorum_proofs = vec![l0_chunk0.clone(), l0_chunk0.clone(), l0_chunk0];
         assert!(
             verify_epoch_committee_transition_unchecked_params(
                 &dup_stmt,
@@ -5662,6 +5777,7 @@ mod epoch_committee_tests {
             prev_committee_root: root0,
             next_committee_root: root1,
             seal_id: [0xa1; 32],
+            total_committee_weight: 1_000,
             signed_weight: 1_000,
             quorum_threshold: 667,
             voter_count: 2,
@@ -5695,6 +5811,7 @@ mod epoch_committee_tests {
             prev_committee_root: root1,
             next_committee_root: root2,
             seal_id: [0xa2; 32],
+            total_committee_weight: 1_200,
             signed_weight: 1_200,
             quorum_threshold: 801,
             voter_count: 2,
@@ -5795,6 +5912,7 @@ mod epoch_committee_tests {
             prev_state_root: [0xaa; 32],
             next_state_root: [0xbb; 32],
             committee_root: root,
+            total_committee_weight: 100,
             signed_weight: 100,
             quorum_threshold: 67,
             voter_count: 1,
@@ -5976,5 +6094,258 @@ mod epoch_committee_tests {
             rec_air.build_trace(&[bad_fri]),
             Err(StarkError::InvalidTrace(_))
         ));
+    }
+
+    #[test]
+    fn ex01_single_weight_1_validator_cannot_forge_light_client_checkpoint_over_1000_committee() {
+        let (inner_params, outer_params) = test_params();
+
+        // Exact overflow-free BFT supermajority quorum boundary checks across full u128 domain:
+        assert_eq!(bft_supermajority_quorum(0), None);
+        assert_eq!(bft_supermajority_quorum(1), Some(1));
+        assert_eq!(bft_supermajority_quorum(2), Some(2));
+        assert_eq!(bft_supermajority_quorum(3), Some(3));
+        assert_eq!(bft_supermajority_quorum(4), Some(3));
+        assert_eq!(bft_supermajority_quorum(100), Some(67));
+        assert_eq!(bft_supermajority_quorum(1_000), Some(667));
+        assert_eq!(bft_supermajority_quorum(1_200), Some(801));
+        let max_q = bft_supermajority_quorum(u128::MAX).unwrap();
+        assert!(max_q > (u128::MAX / 3) * 2 && max_q < u128::MAX);
+
+        // Honest committee with total weight = 1000; attacker controls ONLY validator 0 (weight 1).
+        let weights: [u128; 5] = [1, 249, 250, 250, 250];
+        let mut kps: Vec<RpoXmssKeypair> = (0..5u8)
+            .map(|i| RpoXmssKeypair::from_seed([0x80 + i; 32]))
+            .collect();
+        let committee: Vec<CommitteeMember> = kps
+            .iter()
+            .zip(weights)
+            .map(|(kp, weight)| CommitteeMember {
+                public_key: kp.public_key(),
+                weight,
+            })
+            .collect();
+        let (real_committee_root, total_w) = try_compute_committee_root(&committee).unwrap();
+        assert_eq!(total_w, 1_000);
+        assert_eq!(real_committee_root, compute_committee_root(&committee));
+
+        // Committee root MUST change if total_committee_weight changes (even with same keys).
+        let mut altered_committee = committee.clone();
+        altered_committee[1].weight = 250;
+        assert_ne!(
+            compute_committee_root(&altered_committee),
+            real_committee_root
+        );
+
+        // Attempt 1: Attacker declares truthful `total_committee_weight = 1000` but lowers
+        // `quorum_threshold = 1` so their single weight-1 signature passes `signed >= quorum`!
+        let low_quorum_stmt = VerifiedEpochCheckpointStatement {
+            prev_epoch: 10,
+            next_epoch: 11,
+            prev_state_root: [0x10; 32],
+            next_state_root: [0xde; 32],
+            prev_committee_root: real_committee_root,
+            next_committee_root: [0xad; 32],
+            seal_id: [0xbe; 32],
+            total_committee_weight: 1_000,
+            signed_weight: 1,
+            quorum_threshold: 1,
+            voter_count: 1,
+        };
+        let low_msg = low_quorum_stmt.vote_message();
+        let solo_vote_low = vec![EpochCommitteeVote {
+            member_index: 0,
+            signature: kps[0].sign_for_slot(0, 0, &low_msg).unwrap(),
+        }];
+        assert!(
+            prove_verified_epoch_checkpoint(
+                &low_quorum_stmt,
+                &committee,
+                &solo_vote_low,
+                &inner_params,
+                &outer_params,
+                [0x91; 32],
+            )
+            .is_err(),
+            "prover must reject quorum_threshold = 1 < 667"
+        );
+
+        // Attempt 2: Attacker lies that `total_committee_weight = 1` (so `quorum_threshold = 1`
+        // would satisfy `> 2/3` of 1) while keeping `prev_committee_root = real_committee_root`.
+        let lied_total_stmt = VerifiedEpochCheckpointStatement {
+            total_committee_weight: 1,
+            signed_weight: 1,
+            quorum_threshold: 1,
+            voter_count: 1,
+            ..low_quorum_stmt
+        };
+        let lied_msg = lied_total_stmt.vote_message();
+        let solo_vote_lied = vec![EpochCommitteeVote {
+            member_index: 0,
+            signature: kps[0].sign_for_slot(1, 0, &lied_msg).unwrap(),
+        }];
+        assert!(
+            prove_verified_epoch_checkpoint(
+                &lied_total_stmt,
+                &committee,
+                &solo_vote_lied,
+                &inner_params,
+                &outer_params,
+                [0x92; 32],
+            )
+            .is_err(),
+            "prover must reject lied total_committee_weight != sum(committee)"
+        );
+
+        // Attempt 3: Even if attacker generates a REAL valid proof for a fake 1-member weight-1
+        // committee and splices `prev_committee_root = real_committee_root` onto the checkpoint,
+        // the verifier MUST reject it (in-circuit `CommRoot` binds `(size, total_weight)` into
+        // `committee_root`!).
+        let solo_committee = vec![committee[0]];
+        let solo_root = compute_committee_root(&solo_committee);
+        assert_ne!(solo_root, real_committee_root);
+        let solo_stmt = VerifiedEpochCheckpointStatement {
+            prev_committee_root: solo_root,
+            total_committee_weight: 1,
+            signed_weight: 1,
+            quorum_threshold: 1,
+            voter_count: 1,
+            ..low_quorum_stmt
+        };
+        let solo_msg = solo_stmt.vote_message();
+        let solo_votes = vec![EpochCommitteeVote {
+            member_index: 0,
+            signature: kps[0].sign_for_slot(2, 0, &solo_msg).unwrap(),
+        }];
+        let solo_ckpt = prove_verified_epoch_checkpoint(
+            &solo_stmt,
+            &solo_committee,
+            &solo_votes,
+            &inner_params,
+            &outer_params,
+            [0x93; 32],
+        )
+        .unwrap();
+
+        // Trying to pass `solo_ckpt` against the trusted `real_committee_root` fails chain verify!
+        assert!(
+            verify_epoch_checkpoint_chain_unchecked_params(
+                10,
+                [0x10; 32],
+                real_committee_root,
+                core::slice::from_ref(&solo_ckpt),
+                &inner_params,
+                &outer_params,
+            )
+            .is_err()
+        );
+
+        // Even patching `prev_committee_root` / `committee_root` directly onto `solo_ckpt` fails!
+        let mut forged_ckpt = solo_ckpt;
+        forged_ckpt.statement.prev_committee_root = real_committee_root;
+        forged_ckpt.transition_proof.statement.committee_root = real_committee_root;
+        forged_ckpt.transition_proof.layer0_quorum_proofs[0]
+            .statement
+            .committee_root = real_committee_root;
+        assert!(
+            verify_verified_epoch_checkpoint_unchecked_params(
+                &forged_ckpt,
+                &inner_params,
+                &outer_params,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_epoch_checkpoint_chain_unchecked_params(
+                10,
+                [0x10; 32],
+                real_committee_root,
+                &[forged_ckpt],
+                &inner_params,
+                &outer_params,
+            )
+            .is_err()
+        );
+
+        // Sanity check: honest >= 667 weight (validators 1, 2, 3 = 249 + 250 + 250 = 749) succeeds!
+        let honest_stmt = VerifiedEpochCheckpointStatement {
+            total_committee_weight: 1_000,
+            signed_weight: 749,
+            quorum_threshold: 667,
+            voter_count: 3,
+            ..low_quorum_stmt
+        };
+        let honest_msg = honest_stmt.vote_message();
+        let honest_votes: Vec<EpochCommitteeVote> = [1usize, 2, 3]
+            .iter()
+            .map(|&idx| EpochCommitteeVote {
+                member_index: idx as u16,
+                signature: kps[idx].sign_for_slot(0, 0, &honest_msg).unwrap(),
+            })
+            .collect();
+        let honest_ckpt = prove_verified_epoch_checkpoint(
+            &honest_stmt,
+            &committee,
+            &honest_votes,
+            &inner_params,
+            &outer_params,
+            [0x94; 32],
+        )
+        .unwrap();
+        let tip = verify_epoch_checkpoint_chain_unchecked_params(
+            10,
+            [0x10; 32],
+            real_committee_root,
+            &[honest_ckpt],
+            &inner_params,
+            &outer_params,
+        )
+        .unwrap();
+        assert_eq!(tip, (11, [0xde; 32], [0xad; 32]));
+    }
+
+    #[test]
+    fn ra1_l3_try_compute_committee_root_enforces_canonical_limbs_and_max_validators() {
+        use crate::field::P;
+
+        let valid_member = CommitteeMember {
+            public_key: RpoXmssPublicKey([1, 2, 3, 4]),
+            weight: 10,
+        };
+        let (root, total) = try_compute_committee_root(&[valid_member]).unwrap();
+        assert_eq!(total, 10);
+        assert_eq!(root, compute_committee_root(&[valid_member]));
+
+        // Non-canonical limb == P must be rejected (no silent reduction aliasing 0).
+        let limb_p = CommitteeMember {
+            public_key: RpoXmssPublicKey([P, 2, 3, 4]),
+            weight: 10,
+        };
+        assert!(try_compute_committee_root(&[limb_p]).is_none());
+
+        // Non-canonical limb == u64::MAX must be rejected in any slot.
+        for slot in 0..4 {
+            let mut limbs = [1u64, 2, 3, 4];
+            limbs[slot] = u64::MAX;
+            let bad = CommitteeMember {
+                public_key: RpoXmssPublicKey(limbs),
+                weight: 10,
+            };
+            assert!(
+                try_compute_committee_root(&[valid_member, bad]).is_none(),
+                "non-canonical limb in slot {slot} must fail"
+            );
+        }
+
+        // Exact cap succeeds; EPOCH_COMMITTEE_MAX_VALIDATORS + 1 is rejected cleanly.
+        let oversized = vec![valid_member; EPOCH_COMMITTEE_MAX_VALIDATORS + 1];
+        assert!(try_compute_committee_root(&oversized).is_none());
+
+        // Weight u128 overflow is still rejected.
+        let max_w = CommitteeMember {
+            public_key: RpoXmssPublicKey([5, 6, 7, 8]),
+            weight: u128::MAX,
+        };
+        assert!(try_compute_committee_root(&[max_w, valid_member]).is_none());
     }
 }

@@ -196,3 +196,202 @@ fn long_lived_digests_wrap_as_v1_state_commitment_envelopes() {
         assert_eq!(&bytes[1..], dig.as_bytes());
     }
 }
+
+fn is_domain_tag_char(b: u8) -> bool {
+    b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-' | b':')
+}
+
+/// Extracts all double-quoted `"XCR.<tag>"` string literals from a single Rust source line,
+/// ignoring line comments and plain `"XCR."` prefix checks.
+fn extract_xcr_domain_literals(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Stop at `//` line comment outside quotes.
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            break;
+        }
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            i += 1;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if escaped {
+                    escaped = false;
+                } else if c == b'\\' {
+                    escaped = true;
+                } else if c == b'"' {
+                    let lit = &line[start..i];
+                    if let Some(rest) = lit.strip_prefix("XCR.")
+                        && !rest.is_empty()
+                        && rest.bytes().all(is_domain_tag_char)
+                        && rest.bytes().any(|b| b.is_ascii_uppercase())
+                    {
+                        out.push(lit.to_owned());
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Scans a Rust source file's non-test production code for `"XCR.*"` domain literals, skipping
+/// comments, `#[cfg(test)]` items/modules (via brace/semicolon tracking), and reserved-successor
+/// `pub const ..._NEXT` pins in `*_freeze.rs`.
+fn scan_production_xcr_domains(path: &Path, text: &str) -> Vec<(usize, String)> {
+    let is_freeze_pin = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with("_freeze.rs"));
+
+    let mut out = Vec::new();
+    let mut pending_cfg_test = false;
+    let mut skip_brace_depth: usize = 0;
+
+    for (line_idx, raw_line) in text.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+
+        if skip_brace_depth > 0 {
+            for b in trimmed.bytes() {
+                if b == b'{' {
+                    skip_brace_depth += 1;
+                } else if b == b'}' {
+                    skip_brace_depth = skip_brace_depth.saturating_sub(1);
+                }
+            }
+            continue;
+        }
+
+        if trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[cfg(all(test,") {
+            pending_cfg_test = true;
+            continue;
+        }
+
+        if pending_cfg_test {
+            if trimmed.starts_with("#[") || trimmed.is_empty() {
+                continue;
+            }
+            let opens = trimmed.bytes().filter(|&b| b == b'{').count();
+            let closes = trimmed.bytes().filter(|&b| b == b'}').count();
+            if opens > 0 {
+                pending_cfg_test = false;
+                skip_brace_depth = opens.saturating_sub(closes);
+                continue;
+            }
+            if trimmed.ends_with(';') {
+                pending_cfg_test = false;
+                continue;
+            }
+            // Multi-line signature before `{` or `;` (e.g., `fn foo(...)` across lines).
+            continue;
+        }
+
+        let is_reserved_const_decl =
+            is_freeze_pin && trimmed.starts_with("pub const ") && trimmed.contains("_NEXT: &str =");
+        if is_reserved_const_decl {
+            continue;
+        }
+
+        for tag in extract_xcr_domain_literals(raw_line) {
+            out.push((line_idx + 1, tag));
+        }
+    }
+    out
+}
+
+#[test]
+fn all_production_xcr_domain_tags_are_registered_in_active_inventory() {
+    let active: BTreeSet<&str> = ACTIVE.iter().copied().collect();
+    let mut files = Vec::new();
+    for root in workspace_src_roots() {
+        rust_files(&root, &mut files);
+    }
+    assert!(
+        files.len() > 50,
+        "expected full xcr-protocol workspace sources"
+    );
+
+    let inventory_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/domain_inventory.rs");
+    let mut missing = Vec::new();
+
+    for path in &files {
+        if path == &inventory_path {
+            continue;
+        }
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        // Skip test-only / release-probe modules gated behind `#[cfg(test)]` or `release-suite`.
+        if stem == "release_probe"
+            || stem == "tests"
+            || stem.ends_with("_tests")
+            || stem.ends_with("_test")
+        {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(path) else {
+            continue;
+        };
+        for (line_no, tag) in scan_production_xcr_domains(path, &text) {
+            if !active.contains(tag.as_str()) {
+                missing.push(format!("{tag} ({}:{line_no})", path.display()));
+            }
+        }
+    }
+
+    assert!(
+        missing.is_empty(),
+        "production \"XCR.*\" domain tags missing from domain_inventory::ACTIVE ({} found):\n{}",
+        missing.len(),
+        missing.join("\n")
+    );
+}
+
+#[test]
+fn canonical_custody_uri_prefixes_and_domain_constants_are_exported_and_registered() {
+    let active: BTreeSet<&str> = ACTIVE.iter().copied().collect();
+
+    assert_eq!(xcr_crypto::PAYMENT_RECEIPT_PREFIX, "xcrreceipt1_");
+    assert_eq!(xcr_crypto::GROUP_INVITE_PREFIX, "xcrgroup1_");
+    assert_eq!(xcr_crypto::GROUP_EXPENSE_PREFIX, "xcrgroupiou1_");
+    assert_eq!(xcr_crypto::GROUP_SIGNATURE_PREFIX, "xcrgroupsig1_");
+    assert_eq!(xcr_crypto::FEE_COVER_REQUEST_PREFIX, "xcrfeecover1_");
+    assert_eq!(xcr_crypto::MULTISIG_POLICY_PREFIX, "xcrmsig1_");
+    assert_eq!(xcr_crypto::PRESIGNED_TX_V1_PREFIX, "xcrpresigned1_");
+    assert_eq!(xcr_crypto::PRESIGNED_TX_V2_PREFIX, "xcrpresigned2_");
+    assert_eq!(xcr_crypto::COPILOT_UNDO_PREFIX, "xcrundo1_");
+
+    for tag in [
+        xcr_crypto::ESTATE_SEAL_KEY_DOMAIN,
+        xcr_crypto::ESTATE_SEAL_NONCE_DOMAIN,
+        xcr_crypto::ESTATE_SEAL_SHARES_DOMAIN,
+        xcr_crypto::RECEIPT_EPHEMERAL_DOMAIN,
+        xcr_crypto::RECEIPT_KEY_DOMAIN,
+        xcr_crypto::RECEIPT_NONCE_DOMAIN,
+        xcr_crypto::DISK_STATE_RANGE_EMPTY_DOMAIN,
+        xcr_crypto::DISK_STATE_RANGE_LEAF_DOMAIN,
+        xcr_crypto::DISK_STATE_RANGE_NODE_DOMAIN,
+        xcr_crypto::SYNC_PAGE0_MATCH_DOMAIN,
+        xcr_crypto::omr::DOMAIN_OMR_PRG_KEY_EXPAND,
+        xcr_crypto::PONC_RELEASE_DIGEST_DOMAIN,
+        xcr_crypto::ZKFOLD_WORKER_DOMAIN,
+        xcr_crypto::STATE_PQ_POOL_LIVE_ROOT_DOMAIN,
+        xcr_crypto::STATE_PQ_POOL_FROZEN_ERA_ROOT_DOMAIN,
+        xcr_crypto::STATE_PQ_POOL_CLEAN_FRONTIER_DOMAIN,
+        xcr_crypto::NODE_REWARD_POLICY_DOMAIN,
+        xcr_crypto::DEX_BATCH_AUCTION_CLEAR_DOMAIN,
+        xcr_crypto::POOL_ERA_REVIVAL_TX_DOMAIN,
+        xcr_crypto::POOL_EMERGENCY_EXIT_TX_DOMAIN,
+    ] {
+        assert!(active.contains(tag), "constant domain {tag} not in ACTIVE");
+    }
+}

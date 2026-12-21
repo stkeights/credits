@@ -85,13 +85,13 @@ use crate::pool::{
 /// AIR identifier for [`EraMigrationRevivalAir`].
 pub const ERA_MIGRATION_REVIVAL_AIR_ID: &str = "xcr-pool-era-migration-revival-v1";
 
-/// RPO domain separating [`revival_nullifier`] (`< NF_DOMAIN`).
+/// RPO domain separating [`compute_revival_nullifier`] (`< NF_DOMAIN`).
 pub const REVIVAL_NF_DOMAIN: u64 = 0x5245_5631;
 
 /// RPO domain separating 128-bit sorted non-membership gap leaves (`< NF_DOMAIN`).
 pub const REVIVAL_GAP_LEAF_DOMAIN: u64 = 0x5245_5632;
 
-/// Domain tag binding a [`NodeRpcRequest::SubmitEraMigrationRevival`] payload into
+/// Domain tag binding a `NodeRpcRequest::SubmitEraMigrationRevival` payload into
 /// [`EraMigrationRevivalStatement::binding`].
 pub const ERA_MIGRATION_REVIVAL_BINDING_DOMAIN: &str = "XCR.POOL.ERA_MIGRATION_REVIVAL.BINDING.V1";
 
@@ -1499,7 +1499,7 @@ pub fn prove_era_migration_revival_with_suite(
     let air = EraMigrationRevivalAir::new(statement.clone(), depth).ok_or(
         StarkError::InvalidParams("invalid era migration revival statement"),
     )?;
-    let trace = air.build_trace(witness)?;
+    let trace = crate::pool::ZeroizeMatrix(air.build_trace(witness)?);
     let envelope = match suite_id {
         PROOF_SUITE_GOLDILOCKS_SHA256_V1 => {
             ProofEnvelope::from_stark_proof(&xcr_stark::prove(&air, &trace, params, seed)?)
@@ -1613,7 +1613,7 @@ pub fn prove_era_migration_revival_legacy_sweep_with_suite(
     .ok_or(StarkError::InvalidParams(
         "invalid legacy sweep era migration revival statement",
     ))?;
-    let trace = air.build_legacy_sweep_trace(witness)?;
+    let trace = crate::pool::ZeroizeMatrix(air.build_legacy_sweep_trace(witness)?);
     let envelope = match suite_id {
         PROOF_SUITE_GOLDILOCKS_SHA256_V1 => {
             ProofEnvelope::from_stark_proof(&xcr_stark::prove(&air, &trace, params, seed)?)

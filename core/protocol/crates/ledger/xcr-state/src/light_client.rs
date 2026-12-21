@@ -56,8 +56,8 @@ use xcr_primitives::{Address, Amount, EpochId, Hash32, ShardId};
 use xcr_bulletproofs::PedersenCommitment;
 use xcr_stark::{
     CommitteeMember, EPOCH_COMMITTEE_PROOF_VERSION, EpochCommitteeVote, StarkParams,
-    VerifiedEpochCheckpoint, VerifiedEpochCheckpointStatement, compute_committee_root,
-    prove_verified_epoch_checkpoint, verify_epoch_checkpoint_chain,
+    VerifiedEpochCheckpoint, VerifiedEpochCheckpointStatement, bft_supermajority_quorum,
+    compute_committee_root, prove_verified_epoch_checkpoint, verify_epoch_checkpoint_chain,
     verify_verified_epoch_checkpoint,
 };
 
@@ -458,8 +458,8 @@ impl RadixAccountProof {
 }
 
 /// Verifies serialized account inclusion proof bytes — either a consensus-bound
-/// [`RadixAccountProof`] (`XRP3`) against [`crate::LedgerState::state_merkle_root`] or a legacy
-/// [`StateInclusionProof`] against an [`AuthenticatedStateTree`] root.
+/// [`RadixAccountProof`] (`XRP3`) against [`crate::LedgerState::state_merkle_root`] or a
+/// V1/V2 (`XSP2`) [`StateInclusionProof`] against an [`AuthenticatedStateTree`] root (`S1-08`).
 pub fn verify_account_inclusion_proof(
     proof_bytes: &[u8],
     leaf: &StateLeaf,
@@ -471,14 +471,7 @@ pub fn verify_account_inclusion_proof(
     if let Some(p) = RadixAccountProof::from_bytes(proof_bytes) {
         return p.verify(leaf, expected_root);
     }
-    if proof_bytes.len() >= 8 {
-        let count = u32::from_le_bytes(proof_bytes[4..8].try_into().unwrap()) as usize;
-        if count <= MAX_STATE_TREE_DEPTH && proof_bytes.len() == 8 + 32 * count {
-            return StateInclusionProof::from_bytes(proof_bytes)
-                .is_some_and(|b| b.verify(leaf, expected_root));
-        }
-    }
-    false
+    StateInclusionProof::from_bytes(proof_bytes).is_some_and(|b| b.verify(leaf, expected_root))
 }
 
 /// Canonical binary Merkle tree over all active `StateLeaf` records in an epoch.
@@ -1208,6 +1201,9 @@ pub struct RecursiveLightClientCheckpoint {
     pub next_committee_root: Hash32,
     /// Canonical seal / header digest bound inside every committee signature.
     pub seal_id: Hash32,
+    /// Total weight of every validator committed inside `prev_committee_root` (`> 2/3` BFT
+    /// supermajority quorum enforced in-circuit via `bft_supermajority_quorum`).
+    pub total_committee_weight: u128,
     pub signed_weight: u128,
     pub quorum_threshold: u128,
     pub voter_count: u16,
@@ -1232,6 +1228,7 @@ impl RecursiveLightClientCheckpoint {
             prev_committee_root: self.prev_committee_root.0,
             next_committee_root: self.next_committee_root.0,
             seal_id: self.seal_id.0,
+            total_committee_weight: self.total_committee_weight,
             signed_weight: self.signed_weight,
             quorum_threshold: self.quorum_threshold,
             voter_count: self.voter_count,
@@ -1240,7 +1237,7 @@ impl RecursiveLightClientCheckpoint {
 
     /// Computes the canonical 32-byte vote message validators in `prev_committee` must sign with
     /// their `RpoXmss` keys to attest `(prev_epoch -> next_epoch, next_state_root,
-    /// next_committee_root, seal_id)`.
+    /// next_committee_root, seal_id, total_committee_weight)`.
     #[allow(clippy::too_many_arguments)]
     pub fn vote_message(
         prev_epoch: EpochId,
@@ -1250,6 +1247,7 @@ impl RecursiveLightClientCheckpoint {
         prev_committee_root: Hash32,
         next_committee_root: Hash32,
         seal_id: Hash32,
+        total_committee_weight: u128,
         signed_weight: u128,
         quorum_threshold: u128,
         voter_count: u16,
@@ -1262,6 +1260,7 @@ impl RecursiveLightClientCheckpoint {
             prev_committee_root: prev_committee_root.0,
             next_committee_root: next_committee_root.0,
             seal_id: seal_id.0,
+            total_committee_weight,
             signed_weight,
             quorum_threshold,
             voter_count,
@@ -1328,6 +1327,13 @@ impl RecursiveLightClientCheckpoint {
         {
             return None;
         }
+        let total_committee_weight = prev_committee
+            .iter()
+            .try_fold(0u128, |acc, m| acc.checked_add(m.weight))?;
+        let min_quorum = bft_supermajority_quorum(total_committee_weight)?;
+        if quorum_threshold < min_quorum {
+            return None;
+        }
         let voter_count = u16::try_from(votes.len()).ok()?;
         let mut seen = BTreeSet::new();
         let mut signed_weight = 0u128;
@@ -1338,7 +1344,7 @@ impl RecursiveLightClientCheckpoint {
             let member = prev_committee.get(usize::from(v.member_index))?;
             signed_weight = signed_weight.checked_add(member.weight)?;
         }
-        if signed_weight < quorum_threshold {
+        if signed_weight < quorum_threshold || signed_weight > total_committee_weight {
             return None;
         }
         let prev_committee_root = Hash32(compute_committee_root(prev_committee));
@@ -1353,6 +1359,7 @@ impl RecursiveLightClientCheckpoint {
             prev_committee_root: prev_committee_root.0,
             next_committee_root: next_committee_root.0,
             seal_id: seal_id.0,
+            total_committee_weight,
             signed_weight,
             quorum_threshold,
             voter_count,
@@ -1375,6 +1382,7 @@ impl RecursiveLightClientCheckpoint {
             prev_committee_root,
             next_committee_root,
             seal_id,
+            total_committee_weight,
             signed_weight,
             quorum_threshold,
             voter_count,
@@ -1396,6 +1404,7 @@ impl RecursiveLightClientCheckpoint {
             prev_committee_root: Hash32(s.prev_committee_root),
             next_committee_root: Hash32(s.next_committee_root),
             seal_id: Hash32(s.seal_id),
+            total_committee_weight: s.total_committee_weight,
             signed_weight: s.signed_weight,
             quorum_threshold: s.quorum_threshold,
             voter_count: s.voter_count,
@@ -1478,11 +1487,16 @@ pub fn verify_recursive_light_client_transition_with_params(
     inner_params: &StarkParams,
     outer_params: &StarkParams,
 ) -> bool {
+    let Some(min_quorum) = bft_supermajority_quorum(checkpoint.total_committee_weight) else {
+        return false;
+    };
     if checkpoint.suite_id != PROOF_SUITE_RECURSIVE_STARK
         || checkpoint.verified_checkpoint.transition_proof.version != EPOCH_COMMITTEE_PROOF_VERSION
         || checkpoint.next_epoch.0 <= checkpoint.prev_epoch.0
-        || checkpoint.quorum_threshold == 0
+        || checkpoint.total_committee_weight == 0
+        || checkpoint.quorum_threshold < min_quorum
         || checkpoint.signed_weight < checkpoint.quorum_threshold
+        || checkpoint.signed_weight > checkpoint.total_committee_weight
         || checkpoint.voter_count == 0
         || checkpoint.next_state_root == Hash32::ZERO
         || checkpoint.prev_committee_root == Hash32::ZERO
@@ -1534,6 +1548,12 @@ pub fn verify_recursive_light_client_header_transition_with_params(
     if prev_committee.is_empty() {
         return false;
     }
+    let Some(expected_total_weight) = prev_committee
+        .iter()
+        .try_fold(0u128, |acc, m| acc.checked_add(m.weight))
+    else {
+        return false;
+    };
     let expected_prev_comm = Hash32(compute_committee_root(prev_committee));
     if next_header.epoch.0 <= prev_header.epoch.0
         || checkpoint.prev_epoch != prev_header.epoch
@@ -1544,6 +1564,7 @@ pub fn verify_recursive_light_client_header_transition_with_params(
         || checkpoint.prev_committee_root != expected_prev_comm
         || checkpoint.next_committee_root != next_header.next_committee_root
         || checkpoint.seal_id != next_header.header_hash()
+        || checkpoint.total_committee_weight != expected_total_weight
         || checkpoint.quorum_threshold != quorum_threshold
     {
         return false;
@@ -1784,24 +1805,6 @@ impl LightClientVerifier {
         verify_account_inclusion_proof(proof_bytes, leaf, &self.trusted_state_root)
     }
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-impl StateLeaf {
-    #[deprecated(
-        since = "0.5.8",
-        note = "renamed to `of_account` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub const fn of_pocket(
-        address: Address,
-        public_key: PublicKey,
-        state: &xcr_primitives::AccountState,
-    ) -> Self {
-        Self::of_account(address, public_key, state)
-    }
-}
-// xcr-rename: keep-end
 
 #[cfg(test)]
 mod tests {
@@ -2303,11 +2306,15 @@ mod tests {
             .collect();
         let committee: Vec<CommitteeMember> = honest_kps
             .iter()
-            .map(|kp| CommitteeMember {
+            .zip([101u128, 100u128, 99u128])
+            .map(|(kp, weight)| CommitteeMember {
                 public_key: kp.public_key(),
-                weight: 100,
+                weight,
             })
             .collect();
+        let total_committee_weight = 300u128;
+        let quorum_threshold = bft_supermajority_quorum(total_committee_weight).unwrap();
+        assert_eq!(quorum_threshold, 201);
         let comm_root = Hash32(compute_committee_root(&committee));
         let next_comm_root = Hash32::from_bytes([0x05; 32]);
         let prev_root = Hash32::from_bytes([0x11; 32]);
@@ -2337,7 +2344,7 @@ mod tests {
         };
         let seal_id = next_hdr.header_hash();
 
-        // 2-of-3 quorum (weight 200 >= threshold 200) signs the canonical vote message.
+        // 2-of-3 strict >2/3 supermajority quorum (weight 201 >= threshold 201 of total 300).
         let vote_msg = RecursiveLightClientCheckpoint::vote_message(
             EpochId(10),
             EpochId(11),
@@ -2346,8 +2353,9 @@ mod tests {
             comm_root,
             next_comm_root,
             seal_id,
-            200,
-            200,
+            total_committee_weight,
+            201,
+            quorum_threshold,
             2,
         );
         let votes: Vec<EpochCommitteeVote> = (0..2)
@@ -2357,7 +2365,7 @@ mod tests {
             })
             .collect();
 
-        // Under-quorum, zero-threshold, empty votes, and non-advancing epochs cannot be proved.
+        // Under-quorum, sub-supermajority (<201), empty votes, and non-advancing epochs cannot be proved.
         assert!(
             RecursiveLightClientCheckpoint::prove_with_params(
                 EpochId(10),
@@ -2366,7 +2374,7 @@ mod tests {
                 next_root,
                 next_comm_root,
                 seal_id,
-                201,
+                202,
                 &committee,
                 &votes,
                 &inner_params,
@@ -2383,7 +2391,24 @@ mod tests {
                 next_root,
                 next_comm_root,
                 seal_id,
-                200,
+                200, // strictly below bft_supermajority_quorum(300) = 201
+                &committee,
+                &votes,
+                &inner_params,
+                &outer_params,
+                [0xAA; 32],
+            )
+            .is_none()
+        );
+        assert!(
+            RecursiveLightClientCheckpoint::prove_with_params(
+                EpochId(10),
+                EpochId(11),
+                prev_root,
+                next_root,
+                next_comm_root,
+                seal_id,
+                quorum_threshold,
                 &committee,
                 &[],
                 &inner_params,
@@ -2400,7 +2425,7 @@ mod tests {
                 next_root,
                 next_comm_root,
                 seal_id,
-                200,
+                quorum_threshold,
                 &committee,
                 &votes,
                 &inner_params,
@@ -2417,7 +2442,7 @@ mod tests {
             next_root,
             next_comm_root,
             seal_id,
-            200,
+            quorum_threshold,
             &committee,
             &votes,
             &inner_params,
@@ -2426,6 +2451,7 @@ mod tests {
         )
         .expect("valid hardened suite 0x04 Layer-0 committee-quorum checkpoint");
         assert_eq!(checkpoint.suite_id, PROOF_SUITE_RECURSIVE_STARK);
+        assert_eq!(checkpoint.total_committee_weight, total_committee_weight);
         assert_eq!(
             checkpoint.verified_checkpoint.transition_proof.version,
             EPOCH_COMMITTEE_PROOF_VERSION
@@ -2445,7 +2471,7 @@ mod tests {
             &prev_hdr,
             &next_hdr,
             &committee,
-            200,
+            quorum_threshold,
             &checkpoint,
             &inner_params,
             &outer_params,
@@ -2457,7 +2483,7 @@ mod tests {
                 &prev_hdr,
                 &wrong_next_hdr,
                 &committee,
-                200,
+                quorum_threshold,
                 &checkpoint,
                 &inner_params,
                 &outer_params,
@@ -2465,7 +2491,8 @@ mod tests {
         );
 
         // `[E-02]` ADVERSARIAL ZERO-KEY FORGERY SUITE ON `LightClientVerifier`:
-        let mut verifier = LightClientVerifier::new(EpochId(10), prev_root, comm_root, 200);
+        let mut verifier =
+            LightClientVerifier::new(EpochId(10), prev_root, comm_root, quorum_threshold);
 
         // Attack 1: Legacy keyless v1 checkpoint payload (starting with `0x04`) MUST be rejected!
         let mut legacy_v1_forged = vec![PROOF_SUITE_RECURSIVE_STARK];
@@ -2500,7 +2527,7 @@ mod tests {
         let mut attacker_kp = RpoXmssKeypair::from_seed([0xE0; 32]);
         let attacker_comm = vec![CommitteeMember {
             public_key: attacker_kp.public_key(),
-            weight: 200,
+            weight: 201,
         }];
         let attacker_comm_root = Hash32(compute_committee_root(&attacker_comm));
         let forged_state = Hash32::from_bytes([0xEE; 32]);
@@ -2512,8 +2539,9 @@ mod tests {
             attacker_comm_root,
             next_comm_root,
             seal_id,
-            200,
-            200,
+            201,
+            201,
+            201,
             1,
         );
         let attacker_votes = vec![EpochCommitteeVote {
@@ -2527,7 +2555,7 @@ mod tests {
             forged_state,
             next_comm_root,
             seal_id,
-            200,
+            201,
             &attacker_comm,
             &attacker_votes,
             &inner_params,
@@ -2598,5 +2626,100 @@ mod tests {
                 got_next: EpochId(11),
             })
         );
+    }
+
+    #[test]
+    fn s1_08_verify_account_inclusion_proof_accepts_v1_and_v2_xsp2_and_never_panics() {
+        let leaf = StateLeaf {
+            address: Address::from_bytes([0x44; 32]),
+            public_key: PublicKey {
+                scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+                merkle_root: Hash32([0x55; 32]),
+            },
+            balance: Amount::from_bits(123_456),
+            nonce: 7,
+            daily_limit: Amount::from_bits(1_000_000),
+            daily_spent: Amount::ZERO,
+            current_day: 2,
+            last_touched_epoch: EpochId(10),
+            key_record_commitment: Hash32::ZERO,
+        };
+
+        // 1. V1 StateInclusionProof (leaf_index <= u32::MAX, depth <= 32).
+        let tree = AuthenticatedStateTree::build(vec![leaf]);
+        let (_, v1_proof) = tree.prove(&leaf.address).unwrap();
+        let v1_bytes = v1_proof.to_bytes();
+        assert!(verify_account_inclusion_proof(
+            &v1_bytes,
+            &leaf,
+            &tree.root()
+        ));
+        let mut tampered_v1 = v1_bytes.clone();
+        tampered_v1[8] ^= 0x01;
+        assert!(!verify_account_inclusion_proof(
+            &tampered_v1,
+            &leaf,
+            &tree.root()
+        ));
+
+        // 2. V2 `XSP2` StateInclusionProof (leaf_index > u32::MAX, depth = 36 > 32).
+        let v2_index = (1u64 << 35) + 42;
+        let siblings: Vec<Hash32> = (0..36u8).map(|i| Hash32([i + 1; 32])).collect();
+        let mut expected_v2_root = leaf.hash();
+        let mut idx = v2_index;
+        for sib in &siblings {
+            expected_v2_root = if idx & 1 == 0 {
+                domain_hash(
+                    "XCR.LIGHT.STATE_NODE.V1",
+                    &[expected_v2_root.as_bytes(), sib.as_bytes()],
+                )
+            } else {
+                domain_hash(
+                    "XCR.LIGHT.STATE_NODE.V1",
+                    &[sib.as_bytes(), expected_v2_root.as_bytes()],
+                )
+            };
+            idx >>= 1;
+        }
+        let v2_proof = StateInclusionProof {
+            leaf_index: v2_index,
+            siblings,
+        };
+        let v2_bytes = v2_proof.to_bytes();
+        assert_eq!(&v2_bytes[..4], &STATE_INCLUSION_PROOF_V2_MAGIC);
+        assert!(verify_account_inclusion_proof(
+            &v2_bytes,
+            &leaf,
+            &expected_v2_root
+        ));
+
+        // 3. Tampered V2 proof, truncated bytes, zero root, and garbage never panic and return false.
+        let mut tampered_v2 = v2_bytes.clone();
+        tampered_v2[20] ^= 0x80;
+        assert!(!verify_account_inclusion_proof(
+            &tampered_v2,
+            &leaf,
+            &expected_v2_root
+        ));
+        assert!(!verify_account_inclusion_proof(
+            &v2_bytes[..12],
+            &leaf,
+            &expected_v2_root
+        ));
+        assert!(!verify_account_inclusion_proof(
+            &[],
+            &leaf,
+            &expected_v2_root
+        ));
+        assert!(!verify_account_inclusion_proof(
+            b"XSP2",
+            &leaf,
+            &expected_v2_root
+        ));
+        assert!(!verify_account_inclusion_proof(
+            &v2_bytes,
+            &leaf,
+            &Hash32::ZERO
+        ));
     }
 }

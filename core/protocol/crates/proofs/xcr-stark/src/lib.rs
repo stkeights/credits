@@ -137,11 +137,12 @@ pub use recursive::{
     MAX_EPOCH_COMMITTEE_PROOF_BYTES, RecursiveVerifierAir, RpoStatement, RpoStatementAir,
     VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES, VerifiedEpochCheckpoint,
     VerifiedEpochCheckpointStatement, aggregate_rpo_proofs, aggregate_rpo_proofs_with_suite,
-    compute_committee_root, compute_epoch_vote_digest, epoch_transition_vote_message,
-    plan_epoch_committee_tree, prove_epoch_committee_transition,
+    bft_supermajority_quorum, compute_committee_root, compute_epoch_vote_digest,
+    epoch_transition_vote_message, plan_epoch_committee_tree, prove_epoch_committee_transition,
     prove_epoch_committee_transition_with_options, prove_verified_epoch_checkpoint,
-    rpo_statement_trace, verify_aggregated_envelope, verify_aggregated_envelope_with_suite,
-    verify_aggregated_proof, verify_aggregated_proof_with_suite, verify_epoch_checkpoint_chain,
+    rpo_statement_trace, try_compute_committee_root, verify_aggregated_envelope,
+    verify_aggregated_envelope_with_suite, verify_aggregated_proof,
+    verify_aggregated_proof_with_suite, verify_epoch_checkpoint_chain,
     verify_epoch_checkpoint_chain_with_suite, verify_epoch_committee_transition,
     verify_epoch_committee_transition_envelope,
     verify_epoch_committee_transition_envelope_with_suite,
@@ -195,15 +196,9 @@ pub const PROOF_SUITE_GOLDILOCKS_SHA3_384_V1: u8 = 0x02;
 /// algebraically and cryptographically independent of Goldilocks, RPO-256, and SHA-256.
 pub const PROOF_SUITE_BACKUP_M31_SHAKE256_V1: u8 = 0x03;
 
-/// Backwards-compatible alias for [`PROOF_SUITE_BACKUP_M31_SHAKE256_V1`].
-pub const PROOF_SUITE_RESERVED_M31_WHIR_V2: u8 = PROOF_SUITE_BACKUP_M31_SHAKE256_V1;
-
 /// Active proof suite: recursive STARK batch proof aggregation (verifies multiple suite-`0x05`
 /// RPO-256 inner proofs inside an outer suite-`0x01` or suite-`0x02` STARK).
 pub const PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1: u8 = 0x04;
-
-/// Backwards-compatible alias for [`PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1`].
-pub const PROOF_SUITE_RESERVED_RECURSIVE_AGG_V1: u8 = PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1;
 
 /// Active proof suite: Goldilocks field + DEEP-ALI/FRI + RPO-256 Merkle/transcript (`32 B`
 /// canonical digests of 4 Goldilocks limbs; STARK-friendly inner suite for recursive aggregation).
@@ -728,8 +723,3 @@ impl Layout {
         h
     }
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(deprecated)]
-pub use air::Boundary;
-// xcr-rename: keep-end

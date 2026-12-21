@@ -346,3 +346,269 @@ fn payer_one_bit_voucher_at_expiry_cannot_close_channel_or_steal_grace_window_c2
         payer_after_open.checked_add(xcr(10)).unwrap()
     );
 }
+
+#[test]
+fn w1e_md18_paychan_close_and_close_sub_bit_accept_rotated_slh_dsa_256s_key() {
+    use xcr_contracts::key_rotation::KeyRecord;
+    use xcr_contracts::paychan::{PICO_PER_BIT, paychan_subbit_tick_digest, paychan_tick_digest};
+    use xcr_crypto::{Keypair, SignatureScheme, sign_agile_envelope};
+    use xcr_wire_protocol::rpc::NodeRpcResponse;
+
+    let chain = NetworkProfile::LocalDevnet.chain_domain();
+    let ctx_now = ctx(0, NOW);
+    let fee = crate::test_fee(&ctx_now);
+    let mut state = with_accounts();
+    let payer = account_keypair(&PAYER).address();
+    let payee = account_keypair(&PAYEE).address();
+
+    // Open two channels pre-rotation under payer's original Hybrid key.
+    let (ch1_id, open1) = open(&chain, fee);
+    write(&chain, &open1, &mut state, &ctx_now);
+
+    let (p2, pk2, ch2_id, sig2) =
+        sign_paychan_open(&chain, &PAYER, &payee, xcr(10), fee, NOW + 3_600, [6; 16]);
+    let open2 = NodeRpcRequest::OpenPayChannel {
+        channel_id: ch2_id,
+        payer: p2,
+        payer_pubkey: pk2,
+        payee,
+        deposit: xcr(10),
+        fee,
+        expiry_unix: NOW + 3_600,
+        salt: [6; 16],
+        signature_bytes: sig2,
+    };
+    write(&chain, &open2, &mut state, &ctx_now);
+
+    // Rotate payer's active key to `SLH-DSA-256s` (`WalRecord::SetKeyRecord`).
+    let mut slh_kp = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x99; 32]);
+    let slh_pk = slh_kp.public_key();
+    state.apply_in_memory(
+        WalRecord::SetKeyRecord {
+            tx_id: Some(Hash32([0x9A; 32])),
+            address: payer,
+            record: KeyRecord {
+                generation: 1,
+                active_pubkey: slh_pk,
+                escape_root: None,
+                escape_signed_only: false,
+            },
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        },
+        true,
+    );
+
+    // 1. An unrelated attacker key MUST still be rejected after rotation!
+    let mut attacker_kp = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x77; 32]);
+    let atk_digest = paychan_tick_digest(&chain, &ch1_id, xcr(10));
+    let atk_sig = sign_agile_envelope(&mut attacker_kp, atk_digest.as_bytes()).unwrap();
+    let atk_close = NodeRpcRequest::ClosePayChannel {
+        channel_id: ch1_id,
+        cumulative_amount: xcr(10),
+        voucher_signature_bytes: atk_sig,
+    };
+    assert!(matches!(
+        crate::execute(&chain, &atk_close, &state, &ctx_now).unwrap(),
+        Outcome::Answer(NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            ..
+        })
+    ));
+
+    // 2. Whole-bit voucher signed by rotated `SLH-DSA-256s` key closes channel #1 cleanly!
+    let tick_digest = paychan_tick_digest(&chain, &ch1_id, xcr(10));
+    let slh_whole_sig = sign_agile_envelope(&mut slh_kp, tick_digest.as_bytes()).unwrap();
+    let close_whole = NodeRpcRequest::ClosePayChannel {
+        channel_id: ch1_id,
+        cumulative_amount: xcr(10),
+        voucher_signature_bytes: slh_whole_sig,
+    };
+    write(&chain, &close_whole, &mut state, &ctx_now);
+    assert!(!state.pay_channels.contains_key(&ch1_id));
+    assert_eq!(state.accounts[&payee].state.balance, xcr(60));
+
+    // 3. Sub-bit voucher signed by rotated `SLH-DSA-256s` key closes channel #2 cleanly!
+    let sub_pico = xcr(10).bits().saturating_mul(PICO_PER_BIT);
+    let sub_digest = paychan_subbit_tick_digest(&chain, &ch2_id, sub_pico);
+    let slh_sub_sig = sign_agile_envelope(&mut slh_kp, sub_digest.as_bytes()).unwrap();
+    let close_sub = NodeRpcRequest::ClosePayChannelSubBit {
+        channel_id: ch2_id,
+        cumulative_pico_xcr_le: sub_pico.to_le_bytes(),
+        voucher_sig: slh_sub_sig,
+    };
+    write(&chain, &close_sub, &mut state, &ctx_now);
+    assert!(!state.pay_channels.contains_key(&ch2_id));
+    assert_eq!(state.accounts[&payee].state.balance, xcr(70));
+}
+
+#[test]
+fn ra2_high01_rotation_cannot_frontrun_pre_rotation_vouchers_while_reclaim_requires_rotated_key() {
+    use xcr_contracts::key_rotation::KeyRecord;
+    use xcr_contracts::paychan::{
+        PICO_PER_BIT, SubBitPayChanVoucher, paychan_reclaim_digest, paychan_reclaim_opens_at,
+        paychan_subbit_tick_digest, paychan_tick_digest, sign_paychan_reclaim,
+    };
+    use xcr_crypto::{Keypair, SignatureScheme, sign_agile_envelope};
+    use xcr_wire_protocol::rpc::NodeRpcResponse;
+
+    let chain = NetworkProfile::LocalDevnet.chain_domain();
+    let ctx_now = ctx(0, NOW);
+    let fee = crate::test_fee(&ctx_now);
+    let mut state = with_accounts();
+    // Top up Alice so she can fund 4 channels cleanly.
+    let payer = account_keypair(&PAYER).address();
+    let payee = account_keypair(&PAYEE).address();
+    state.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: payer,
+            public_key: account_keypair(&PAYER).public_key(),
+            state: AccountState::new(xcr(100), xcr(100)),
+        },
+        true,
+    );
+
+    let open_with_salt = |salt: [u8; 16], state: &mut LedgerState| -> Hash32 {
+        let (p, pk, ch_id, sig) =
+            sign_paychan_open(&chain, &PAYER, &payee, xcr(10), fee, NOW + 3_600, salt);
+        let req = NodeRpcRequest::OpenPayChannel {
+            channel_id: ch_id,
+            payer: p,
+            payer_pubkey: pk,
+            payee,
+            deposit: xcr(10),
+            fee,
+            expiry_unix: NOW + 3_600,
+            salt,
+            signature_bytes: sig,
+        };
+        write(&chain, &req, state, &ctx_now);
+        ch_id
+    };
+
+    // Alice opens 4 channels under her original Hybrid key `pk_old`:
+    //   ch1: closed with pre-rotation whole-bit voucher (`pk_old`)
+    //   ch2: closed with pre-rotation sub-bit voucher (`pk_old`)
+    //   ch3: closed with post-rotation whole-bit + sub-bit vouchers (`pk_new`)
+    //   ch4: tested for post-grace `reclaim` (must reject `pk_old`, accept `pk_new`)
+    let ch1 = open_with_salt([0x11; 16], &mut state);
+    let ch2 = open_with_salt([0x12; 16], &mut state);
+    let ch3 = open_with_salt([0x13; 16], &mut state);
+    let ch4 = open_with_salt([0x14; 16], &mut state);
+
+    // Before rotating, Alice signs honest off-chain vouchers for Bob with `pk_old`.
+    let old_whole_close = close(&chain, ch1, xcr(10));
+    let old_sub_pico = xcr(10).bits().saturating_mul(PICO_PER_BIT);
+    let old_sub_v = SubBitPayChanVoucher::sign_subbit_tick(&chain, &PAYER, ch2, old_sub_pico);
+    let old_sub_close = NodeRpcRequest::ClosePayChannelSubBit {
+        channel_id: ch2,
+        cumulative_pico_xcr_le: old_sub_v.cumulative_pico_xcr.to_le_bytes(),
+        voucher_sig: old_sub_v.signature,
+    };
+
+    // Dishonest Alice front-runs Bob's settlement by rotating her key to `SLH-DSA-256s` (`pk_new`)!
+    let mut slh_new = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xAA; 32]);
+    let pk_new = slh_new.public_key();
+    state.apply_in_memory(
+        WalRecord::SetKeyRecord {
+            tx_id: Some(Hash32([0xAB; 32])),
+            address: payer,
+            record: KeyRecord {
+                generation: 1,
+                active_pubkey: pk_new,
+                escape_root: None,
+                escape_signed_only: false,
+            },
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        },
+        true,
+    );
+
+    // (a) Bob STILL redeems BOTH his pre-rotation `pk_old` whole-bit AND sub-bit vouchers!
+    write(&chain, &old_whole_close, &mut state, &ctx_now);
+    assert!(!state.pay_channels.contains_key(&ch1));
+    assert_eq!(state.accounts[&payee].state.balance, xcr(60));
+
+    write(&chain, &old_sub_close, &mut state, &ctx_now);
+    assert!(!state.pay_channels.contains_key(&ch2));
+    assert_eq!(state.accounts[&payee].state.balance, xcr(70));
+
+    // (b) Post-rotation vouchers signed with `pk_new` ALSO settle cleanly (partial whole-bit +
+    //     final sub-bit on ch3)!
+    let new_whole_dig = paychan_tick_digest(&chain, &ch3, xcr(4));
+    let new_whole_sig = sign_agile_envelope(&mut slh_new, new_whole_dig.as_bytes()).unwrap();
+    let new_whole_req = NodeRpcRequest::ClosePayChannel {
+        channel_id: ch3,
+        cumulative_amount: xcr(4),
+        voucher_signature_bytes: new_whole_sig,
+    };
+    write(&chain, &new_whole_req, &mut state, &ctx_now);
+    assert_eq!(state.pay_channels[&ch3].settled_amount, xcr(4));
+
+    let new_sub_pico = xcr(10).bits().saturating_mul(PICO_PER_BIT);
+    let new_sub_dig = paychan_subbit_tick_digest(&chain, &ch3, new_sub_pico);
+    let new_sub_sig = sign_agile_envelope(&mut slh_new, new_sub_dig.as_bytes()).unwrap();
+    let new_sub_req = NodeRpcRequest::ClosePayChannelSubBit {
+        channel_id: ch3,
+        cumulative_pico_xcr_le: new_sub_pico.to_le_bytes(),
+        voucher_sig: new_sub_sig,
+    };
+    write(&chain, &new_sub_req, &mut state, &ctx_now);
+    assert!(!state.pay_channels.contains_key(&ch3));
+
+    // (c) An unrelated attacker key is STILL rejected on both `close` and `close_sub_bit`!
+    let mut attacker = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xCC; 32]);
+    let atk_whole_dig = paychan_tick_digest(&chain, &ch4, xcr(5));
+    let atk_whole_req = NodeRpcRequest::ClosePayChannel {
+        channel_id: ch4,
+        cumulative_amount: xcr(5),
+        voucher_signature_bytes: sign_agile_envelope(&mut attacker, atk_whole_dig.as_bytes())
+            .unwrap(),
+    };
+    assert!(matches!(
+        crate::execute(&chain, &atk_whole_req, &state, &ctx_now).unwrap(),
+        Outcome::Answer(NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            ..
+        })
+    ));
+    let atk_sub_pico = xcr(5).bits().saturating_mul(PICO_PER_BIT);
+    let atk_sub_dig = paychan_subbit_tick_digest(&chain, &ch4, atk_sub_pico);
+    let atk_sub_req = NodeRpcRequest::ClosePayChannelSubBit {
+        channel_id: ch4,
+        cumulative_pico_xcr_le: atk_sub_pico.to_le_bytes(),
+        voucher_sig: sign_agile_envelope(&mut attacker, atk_sub_dig.as_bytes()).unwrap(),
+    };
+    assert!(matches!(
+        crate::execute(&chain, &atk_sub_req, &state, &ctx_now).unwrap(),
+        Outcome::Answer(NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            ..
+        })
+    ));
+
+    // (d) Post-grace `reclaim` strictly requires `pk_new` — revoked `pk_old` is REJECTED!
+    let after_grace = ctx(0, paychan_reclaim_opens_at(NOW + 3_600));
+    let stale_reclaim = NodeRpcRequest::ReclaimPayChannel {
+        channel_id: ch4,
+        signature_bytes: sign_paychan_reclaim(&chain, &PAYER, &ch4),
+    };
+    assert!(
+        matches!(
+            crate::execute(&chain, &stale_reclaim, &state, &after_grace).unwrap(),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ),
+        "reclaim with revoked pre-rotation key pk_old must be rejected"
+    );
+    let reclaim_dig = paychan_reclaim_digest(&chain, &ch4);
+    let valid_reclaim = NodeRpcRequest::ReclaimPayChannel {
+        channel_id: ch4,
+        signature_bytes: sign_agile_envelope(&mut slh_new, reclaim_dig.as_bytes()).unwrap(),
+    };
+    write(&chain, &valid_reclaim, &mut state, &after_grace);
+    assert!(!state.pay_channels.contains_key(&ch4));
+}

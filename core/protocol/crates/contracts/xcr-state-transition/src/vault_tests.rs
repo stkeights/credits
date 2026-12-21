@@ -134,7 +134,7 @@ fn queue(chain: &ChainDomain, seed: &[u8; 32], amount: Amount, fee: Amount) -> N
 fn a_cancel_puts_a_queued_withdrawal_back_into_the_vault() {
     let chain = NetworkProfile::TestnetBeta.chain_domain();
     let ctx = ctx(5_000);
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let mut state = with_accounts(&[ALICE, CAROL], xcr(10));
     let Outcome::Write(change) = run(
         &chain,
@@ -191,7 +191,7 @@ fn a_cancel_puts_a_queued_withdrawal_back_into_the_vault() {
 fn two_vaults_paying_one_destination_at_one_seal_credit_it_both() {
     let chain = NetworkProfile::TestnetBeta.chain_domain();
     let ctx = ctx(0);
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let mut state = with_accounts(&[ALICE, BOB, CAROL], xcr(10));
     for (seed, amount) in [(ALICE, xcr(2)), (BOB, xcr(3))] {
         assert!(matches!(
@@ -225,7 +225,7 @@ fn short_timelock_without_guardian_enforces_daily_limit_and_fee_cap_state_05_and
  {
     let chain = NetworkProfile::TestnetBeta.chain_domain();
     let ctx = ctx(0);
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let kp = account_keypair(&ALICE);
     let alice = kp.address();
     let mut state = LedgerState::new();
@@ -389,7 +389,7 @@ fn first_time_guardian_with_short_timelock_cannot_bypass_daily_limit_c1() {
 
     let chain = NetworkProfile::TestnetBeta.chain_domain();
     let ctx = ctx(0);
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let kp = account_keypair(&ALICE);
     let alice = kp.address();
     let mut state = LedgerState::new();
@@ -455,7 +455,7 @@ fn first_time_guardian_with_short_timelock_cannot_bypass_daily_limit_c1() {
 fn settle_matured_keeps_withdrawal_pending_on_destination_overflow_c5() {
     let chain = NetworkProfile::TestnetBeta.chain_domain();
     let ctx = ctx(0);
-    let fee = ctx.min_fee;
+    let fee = crate::test_fee(&ctx);
     let mut state = with_accounts(&[ALICE], xcr(10));
     let carol_kp = account_keypair(&CAROL);
     let carol = carol_kp.address();
@@ -497,4 +497,331 @@ fn settle_matured_keeps_withdrawal_pending_on_destination_overflow_c5() {
             .len(),
         1
     );
+}
+
+#[test]
+fn s2_5_2_vault_rescue_succeeds_during_congested_fee_spikes_while_capping_excess_drain() {
+    let chain = NetworkProfile::TestnetBeta.chain_domain();
+    // Simulate severe fee congestion where lane base fee exceeds static `MAX_VAULT_OP_FEE_BITS`.
+    let mut congested_ctx = ctx(0);
+    let spike_min_fee = Amount::from_bits(crate::vault::MAX_VAULT_OP_FEE_BITS * 3);
+    congested_ctx.min_fee = spike_min_fee;
+
+    let mut kp = account_keypair(&ALICE);
+    let alice = kp.address();
+    let mut state = LedgerState::new();
+    // 100 XCR balance, tiny 1 XCR daily_limit: compromised-key vault rescue (>=24h timelock)
+    // MUST still succeed at the congested lane fee (`3x MAX_VAULT_OP_FEE_BITS`)!
+    state.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: alice,
+            public_key: kp.public_key(),
+            state: AccountState::new(xcr(100), xcr(1)),
+        },
+        true,
+    );
+
+    let tl_24h = 86_400_000;
+    let rescue_amt = xcr(50);
+
+    // 1. Excessive fee (> 4 * weight_scaled_min_fee) is STILL rejected to prevent fee-drain attacks!
+    let excessive_fee = Amount::from_bits(spike_min_fee.bits() * 4 * 12 + 1);
+    let bad_salt = [0x91; 16];
+    let bad_tx = vault_deposit_digest(&chain, &alice, rescue_amt, tl_24h, excessive_fee, &bad_salt);
+    let bad_req = NodeRpcRequest::VaultDeposit(VaultDepositWire {
+        tx_id: bad_tx,
+        owner: alice,
+        owner_pubkey: kp.public_key(),
+        amount: rescue_amt,
+        timelock_ms: tl_24h,
+        fee: excessive_fee,
+        salt: bad_salt,
+        sig: sign_vault_owner(&mut kp, &bad_tx),
+    });
+    assert!(matches!(
+        run(&chain, &bad_req, &mut state, &congested_ctx),
+        Outcome::Answer(NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            ..
+        })
+    ));
+
+    // 2. Rescue paying the congested weight-scaled lane fee (`> MAX_VAULT_OP_FEE_BITS`) SUCCEEDS!
+    let good_fee = Amount::from_bits(spike_min_fee.bits() * 12);
+    let good_salt = [0x92; 16];
+    let good_tx = vault_deposit_digest(&chain, &alice, rescue_amt, tl_24h, good_fee, &good_salt);
+    let good_req = NodeRpcRequest::VaultDeposit(VaultDepositWire {
+        tx_id: good_tx,
+        owner: alice,
+        owner_pubkey: kp.public_key(),
+        amount: rescue_amt,
+        timelock_ms: tl_24h,
+        fee: good_fee,
+        salt: good_salt,
+        sig: sign_vault_owner(&mut kp, &good_tx),
+    });
+    assert!(matches!(
+        run(&chain, &good_req, &mut state, &congested_ctx),
+        Outcome::Write(_)
+    ));
+    assert_eq!(state.vaults[&alice].balance, rescue_amt);
+    assert_eq!(
+        state.accounts[&alice].state.balance,
+        xcr(100)
+            .checked_sub(rescue_amt)
+            .unwrap()
+            .checked_sub(good_fee)
+            .unwrap()
+    );
+}
+
+#[test]
+fn w1e_hi13_slh_dsa_256s_vault_deposit_and_queue_succeed_under_high_fee_floor() {
+    use xcr_crypto::{Keypair, SignatureScheme, sign_agile_envelope};
+
+    let chain = NetworkProfile::TestnetBeta.chain_domain();
+    let mut congested_ctx = ctx(0);
+    // High congested fee floor > 0.01 XCR (MAX_RESCUE_FEE_BITS = 10_000_000_000 bits = 0.01 XCR).
+    let high_floor = Amount::from_bits(20_000_000_000); // 0.02 XCR per weight unit
+    congested_ctx.min_fee = high_floor;
+
+    let mut slh_owner = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xA9; 32]);
+    let owner = slh_owner.address();
+    let carol = account_keypair(&CAROL);
+    let mut state = LedgerState::new();
+    let rich = xcr(1_000);
+    // Tiny 1 XCR daily_limit: 24h vault rescue MUST bypass daily_limit even with SLH-DSA-256s!
+    state.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: owner,
+            public_key: slh_owner.public_key(),
+            state: AccountState::new(rich, xcr(1)),
+        },
+        true,
+    );
+    state.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: carol.address(),
+            public_key: carol.public_key(),
+            state: AccountState::new(xcr(10), xcr(10)),
+        },
+        true,
+    );
+
+    let tl_24h = 86_400_000;
+    let rescue_amt = xcr(50);
+
+    // 1. SLH-DSA-256s signature is ~30 KB (~59 weight units -> 59 * 0.02 XCR = 1.18 XCR).
+    let probe_tx =
+        vault_deposit_digest(&chain, &owner, rescue_amt, tl_24h, high_floor, &[0x11; 16]);
+    let probe_sig = sign_agile_envelope(&mut slh_owner, probe_tx.as_bytes()).unwrap();
+    assert!(probe_sig.len() > 25_000);
+    let dep_units = (158usize + probe_sig.len()).div_ceil(512) as u128;
+    assert!(dep_units >= 55);
+    let weight_fee = Amount::from_bits(high_floor.bits().saturating_mul(dep_units));
+
+    let dep_salt = [0x12; 16];
+    let dep_tx = vault_deposit_digest(&chain, &owner, rescue_amt, tl_24h, weight_fee, &dep_salt);
+    let dep_req = NodeRpcRequest::VaultDeposit(VaultDepositWire {
+        tx_id: dep_tx,
+        owner,
+        owner_pubkey: slh_owner.public_key(),
+        amount: rescue_amt,
+        timelock_ms: tl_24h,
+        fee: weight_fee,
+        salt: dep_salt,
+        sig: sign_agile_envelope(&mut slh_owner, dep_tx.as_bytes()).unwrap(),
+    });
+    assert!(crate::epoch_ordering::is_safety_contract_op(&dep_req));
+    assert!(matches!(
+        run(&chain, &dep_req, &mut state, &congested_ctx),
+        Outcome::Write(_)
+    ));
+    assert_eq!(state.vaults[&owner].balance, rescue_amt);
+
+    // 2. Abusive fee > 4 * weight_scaled_min_fee is STILL rejected (typo/drain protection!).
+    let drain_fee = Amount::from_bits(weight_fee.bits().saturating_mul(4) + 1);
+    let bad_salt = [0x13; 16];
+    let bad_tx = vault_deposit_digest(&chain, &owner, xcr(1), tl_24h, drain_fee, &bad_salt);
+    let bad_req = NodeRpcRequest::VaultDeposit(VaultDepositWire {
+        tx_id: bad_tx,
+        owner,
+        owner_pubkey: slh_owner.public_key(),
+        amount: xcr(1),
+        timelock_ms: tl_24h,
+        fee: drain_fee,
+        salt: bad_salt,
+        sig: sign_agile_envelope(&mut slh_owner, bad_tx.as_bytes()).unwrap(),
+    });
+    assert!(matches!(
+        run(&chain, &bad_req, &mut state, &congested_ctx),
+        Outcome::Answer(NodeRpcResponse::ContractReceipt {
+            accepted: false,
+            ..
+        })
+    ));
+
+    // 3. `VaultQueueWithdrawal` with SLH-DSA-256s paying weight-scaled fee ALSO succeeds!
+    let q_units = (182usize + probe_sig.len()).div_ceil(512) as u128;
+    let q_weight_fee = Amount::from_bits(high_floor.bits().saturating_mul(q_units));
+    let q_salt = [0x14; 16];
+    let q_tx = vault_queue_withdrawal_digest(
+        &chain,
+        &owner,
+        &carol.address(),
+        xcr(10),
+        q_weight_fee,
+        &q_salt,
+    );
+    let q_req = NodeRpcRequest::VaultQueueWithdrawal(VaultQueueWire {
+        tx_id: q_tx,
+        owner,
+        owner_pubkey: slh_owner.public_key(),
+        destination: carol.address(),
+        amount: xcr(10),
+        fee: q_weight_fee,
+        salt: q_salt,
+        sig: sign_agile_envelope(&mut slh_owner, q_tx.as_bytes()).unwrap(),
+    });
+    assert!(matches!(
+        run(&chain, &q_req, &mut state, &congested_ctx),
+        Outcome::Write(_)
+    ));
+}
+
+#[test]
+fn ra2_med01_vault_deposit_and_queue_withdrawal_reject_flat_min_fee_for_slh_dsa_256s() {
+    use xcr_crypto::{Keypair, SignatureScheme, sign_agile_envelope};
+
+    let chain = NetworkProfile::TestnetBeta.chain_domain();
+    let ctx = ctx(0);
+    let flat_fee = ctx.min_fee;
+
+    let mut slh_owner = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xD9; 32]);
+    let owner = slh_owner.address();
+    let carol = account_keypair(&CAROL);
+    let mut state = LedgerState::new();
+    let rich = xcr(100);
+    state.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: owner,
+            public_key: slh_owner.public_key(),
+            state: AccountState::new(rich, rich),
+        },
+        true,
+    );
+    state.apply_in_memory(
+        WalRecord::UpsertAccount {
+            address: carol.address(),
+            public_key: carol.public_key(),
+            state: AccountState::new(xcr(10), xcr(10)),
+        },
+        true,
+    );
+
+    let tl_24h = 86_400_000;
+    // 1. ~30 KB SLH-DSA-256s `VaultDeposit` paying flat `ctx.min_fee` MUST be rejected!
+    let flat_dep_salt = [0x21; 16];
+    let flat_dep_tx =
+        vault_deposit_digest(&chain, &owner, xcr(10), tl_24h, flat_fee, &flat_dep_salt);
+    let flat_dep_sig = sign_agile_envelope(&mut slh_owner, flat_dep_tx.as_bytes()).unwrap();
+    assert!(flat_dep_sig.len() > 25_000, "SLH-DSA-256s sig is ~30 KB");
+    let flat_dep_req = NodeRpcRequest::VaultDeposit(VaultDepositWire {
+        tx_id: flat_dep_tx,
+        owner,
+        owner_pubkey: slh_owner.public_key(),
+        amount: xcr(10),
+        timelock_ms: tl_24h,
+        fee: flat_fee,
+        salt: flat_dep_salt,
+        sig: flat_dep_sig.clone(),
+    });
+    assert_eq!(
+        158usize + flat_dep_sig.len(),
+        flat_dep_req.encoded_size_hint()
+    );
+    assert!(
+        matches!(
+            run(&chain, &flat_dep_req, &mut state, &ctx),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ),
+        "30 KB SLH-DSA-256s VaultDeposit paying flat ctx.min_fee must be rejected"
+    );
+
+    // Paying exact weight-scaled fee succeeds!
+    let dep_fee = crate::weight_min_fee_for_bytes(158usize + flat_dep_sig.len(), &ctx);
+    assert!(dep_fee > flat_fee);
+    let ok_dep_salt = [0x22; 16];
+    let ok_dep_tx = vault_deposit_digest(&chain, &owner, xcr(10), tl_24h, dep_fee, &ok_dep_salt);
+    let ok_dep_req = NodeRpcRequest::VaultDeposit(VaultDepositWire {
+        tx_id: ok_dep_tx,
+        owner,
+        owner_pubkey: slh_owner.public_key(),
+        amount: xcr(10),
+        timelock_ms: tl_24h,
+        fee: dep_fee,
+        salt: ok_dep_salt,
+        sig: sign_agile_envelope(&mut slh_owner, ok_dep_tx.as_bytes()).unwrap(),
+    });
+    assert!(matches!(
+        run(&chain, &ok_dep_req, &mut state, &ctx),
+        Outcome::Write(_)
+    ));
+
+    // 2. ~30 KB SLH-DSA-256s `VaultQueueWithdrawal` paying flat `ctx.min_fee` MUST be rejected!
+    let flat_q_salt = [0x23; 16];
+    let flat_q_tx = vault_queue_withdrawal_digest(
+        &chain,
+        &owner,
+        &carol.address(),
+        xcr(2),
+        flat_fee,
+        &flat_q_salt,
+    );
+    let flat_q_sig = sign_agile_envelope(&mut slh_owner, flat_q_tx.as_bytes()).unwrap();
+    let flat_q_req = NodeRpcRequest::VaultQueueWithdrawal(VaultQueueWire {
+        tx_id: flat_q_tx,
+        owner,
+        owner_pubkey: slh_owner.public_key(),
+        destination: carol.address(),
+        amount: xcr(2),
+        fee: flat_fee,
+        salt: flat_q_salt,
+        sig: flat_q_sig.clone(),
+    });
+    assert_eq!(182usize + flat_q_sig.len(), flat_q_req.encoded_size_hint());
+    assert!(
+        matches!(
+            run(&chain, &flat_q_req, &mut state, &ctx),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ..
+            })
+        ),
+        "30 KB SLH-DSA-256s VaultQueueWithdrawal paying flat ctx.min_fee must be rejected"
+    );
+
+    // Paying exact weight-scaled fee succeeds!
+    let q_fee = crate::weight_min_fee_for_bytes(182usize + flat_q_sig.len(), &ctx);
+    assert!(q_fee > flat_fee);
+    let ok_q_salt = [0x24; 16];
+    let ok_q_tx =
+        vault_queue_withdrawal_digest(&chain, &owner, &carol.address(), xcr(2), q_fee, &ok_q_salt);
+    let ok_q_req = NodeRpcRequest::VaultQueueWithdrawal(VaultQueueWire {
+        tx_id: ok_q_tx,
+        owner,
+        owner_pubkey: slh_owner.public_key(),
+        destination: carol.address(),
+        amount: xcr(2),
+        fee: q_fee,
+        salt: ok_q_salt,
+        sig: sign_agile_envelope(&mut slh_owner, ok_q_tx.as_bytes()).unwrap(),
+    });
+    assert!(matches!(
+        run(&chain, &ok_q_req, &mut state, &ctx),
+        Outcome::Write(_)
+    ));
 }

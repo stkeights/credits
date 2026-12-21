@@ -51,6 +51,48 @@ pub const MAX_SYNC_PAGE_ITEMS: usize = 2_048;
 /// page count (8) and item count (4) (`[H-01]`).
 pub(super) const SYNC_PAGE_HEADER_BYTES: usize = 1 + 8 + 8 + 8 + 4;
 
+/// Maximum Merkle proof depth supported by [`SyncItem::SnapshotPageProof`] (`32` siblings,
+/// covering up to `2^32` snapshot pages, matching `xcr_epoch_kernel::snapshot_commitment`).
+pub const MAX_SNAPSHOT_PAGE_PROOF_DEPTH: usize = 32;
+
+/// Canonical convergence-window epoch work witness (`SyncItem::EpochWorkWitness`, tag `22`,
+/// `RB3-CRIT-05`) carrying the typed seal body and previous-seal share context needed to verify
+/// genuine cumulative physical PoNC work across disjoint zero-seed islands inside the Genesis
+/// Convergence Window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncEpochWorkWitness {
+    pub ops: Vec<Hash32>,
+    pub reserves: SealReserves,
+    pub settled_fees: Amount,
+    pub shares: Vec<(ComputeShare, PublicKey, PublicKey)>,
+    pub trailing_fee_ems_after_bits: Option<u128>,
+    pub prev_difficulty_q8: Option<u32>,
+    pub prev_seal_shares: Vec<(ComputeShare, PublicKey, PublicKey)>,
+    pub silent_intervals: u64,
+}
+
+impl SyncEpochWorkWitness {
+    /// Exact encoded wire byte length of this witness.
+    #[inline]
+    pub fn encoded_len(&self) -> usize {
+        use xcr_codec::wire::Codec;
+        super::fields::EpochWorkWitnessCodec.len(self)
+    }
+
+    /// Fallible, non-panicking wire encoder appending this witness into `out`. Leaves `out`
+    /// unchanged on error.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
+        use xcr_codec::wire::Codec;
+        super::fields::EpochWorkWitnessCodec.try_put(self, out)
+    }
+
+    /// Decodes one witness starting at `*pos`, advancing `*pos` past it on success.
+    pub fn decode_from(bytes: &[u8], pos: &mut usize) -> Option<Self> {
+        use xcr_codec::wire::Codec;
+        super::fields::EpochWorkWitnessCodec.take(bytes, pos)
+    }
+}
+
 /// Individual bounded state item streamed across paginated catch-up sync pages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyncItem {
@@ -95,7 +137,7 @@ pub enum SyncItem {
     },
     /// A committee member's hybrid validator key bundle, so a catching-up peer can check votes.
     ValidatorKeyBundle(HybridKeyBundle),
-    /// One contract-state WAL record (`xcr_storage::WalRecord::to_tagged_bytes`): vaults,
+    /// One contract-state WAL record (`xcr_state::WalRecord::to_tagged_bytes`): vaults,
     /// HTLCs, payment channels, the shielded pool, liquidity pools, the order book and every other contract, exactly
     /// as WAL compaction writes them.
     ContractRecord(Vec<u8>),
@@ -148,6 +190,22 @@ pub enum SyncItem {
         janus_tag: [u8; 16],
         out_ciphertext: Vec<u8>,
         epoch: EpochId,
+    },
+    /// Per-page Merkle inclusion proof (`tag 21`, `[C-25]`) binding a streamed snapshot page to
+    /// its committed `snapshot_pages_root` (`SnapshotPageManifest::root`) with at most
+    /// [`MAX_SNAPSHOT_PAGE_PROOF_DEPTH`] (`32`) sibling hashes.
+    SnapshotPageProof {
+        snapshot_pages_root: Hash32,
+        total_pages: u64,
+        page_index: u64,
+        siblings: Vec<Hash32>,
+    },
+    /// Convergence-window certified epoch work witness (`tag 22`, `RB3-CRIT-05`) carrying the
+    /// typed [`SyncEpochWorkWitness`] for `epoch` so disjoint zero-seed islands compare genuine
+    /// cumulative witnessed physical PoNC work during Genesis Convergence.
+    EpochWorkWitness {
+        epoch: EpochId,
+        witness: SyncEpochWorkWitness,
     },
     /// An item from a newer release that this one doesn't recognise, kept as its raw bytes
     /// (tag first). A `critical` item holds state the importing node needs, so the node stops

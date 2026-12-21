@@ -181,18 +181,7 @@ pub fn btc_header_hash_le(header: &[u8; BTC_HEADER_BYTES]) -> [u8; 32] {
 #[inline]
 #[must_use]
 pub const fn btc_ntime_to_unix_u64(ntime_u32: u32, reference_unix_u64: u64) -> u64 {
-    let ref_low = reference_unix_u64 as u32;
-    let signed_delta = ntime_u32.wrapping_sub(ref_low) as i32;
-    if signed_delta >= 0 {
-        reference_unix_u64.saturating_add(signed_delta as u64)
-    } else {
-        let mag = signed_delta.unsigned_abs() as u64;
-        if reference_unix_u64 >= mag {
-            reference_unix_u64 - mag
-        } else {
-            ntime_u32 as u64
-        }
-    }
+    xcr_primitives::unwrap_btc_ntime_u64(ntime_u32, reference_unix_u64)
 }
 
 /// Expands a Bitcoin 32-bit compact `nBits` field into a 32-byte big-endian PoW target,

@@ -83,12 +83,3 @@ pub trait Air: Sync {
         None
     }
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `BoundaryConstraint` (docs/NAMING_MIGRATION.md)"
-)]
-pub type Boundary = BoundaryConstraint;
-// xcr-rename: keep-end

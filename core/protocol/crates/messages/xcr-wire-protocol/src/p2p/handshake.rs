@@ -39,7 +39,7 @@ use alloc::vec::Vec;
 
 /// Unencrypted outer control packets carried on `ChannelTag::P2pHandshake`.
 ///
-/// The four handshake flights (`xcr_crypto::aead`, handshake version 3; `HandshakeInit::WIRE_LEN =
+/// The four handshake flights (`xcr_crypto::hybrid_handshake`, handshake version 3; `HandshakeInit::WIRE_LEN =
 /// 1,251`, `HandshakeResp::WIRE_LEN = 1,122`, `HandshakeAuth::WIRE_LEN = 5,438`) each have a tag
 /// of their own. Tags `1` and `2` were the two flights of handshake version 1, and tag `4` was
 /// flight 1 without a return-routability cookie; they are retired and never parsed, so a peer

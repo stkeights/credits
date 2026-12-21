@@ -287,17 +287,27 @@ fn holds_xcr(state: &LedgerState, owner: &Address) -> bool {
 }
 
 /// The owners whose estates the seal opening `next_epoch` pays out: plans whose grace window has
-/// ended, and finalized estates that have received XCR since.
+/// ended (selected in `O(log N + k_due)` via [`LedgerState::legacies_ready_to_finalize_capped`]),
+/// and finalized estates that have received XCR since (`S2-3.6`).
 pub fn estates_due_at(state: &LedgerState, next_epoch: EpochId) -> Vec<Address> {
-    state
-        .legacy_states
-        .iter()
-        .filter(|(owner, st)| {
-            st.can_finalize(next_epoch.0)
-                || (st.is_finalized() && st.policy.is_some() && holds_xcr(state, owner))
-        })
-        .map(|(&owner, _)| owner)
-        .collect()
+    let mut due: BTreeSet<Address> = state
+        .legacies_ready_to_finalize_capped(next_epoch.0, MAX_SWEEP_ITEMS_PER_SEAL)
+        .into_iter()
+        .map(|(owner, _)| owner)
+        .collect();
+    for &owner in &state.finalized_legacy_owners {
+        if due.len() >= MAX_SWEEP_ITEMS_PER_SEAL {
+            break;
+        }
+        if let Some(st) = state.legacy_states.get(&owner)
+            && st.is_finalized()
+            && st.policy.is_some()
+            && holds_xcr(state, &owner)
+        {
+            due.insert(owner);
+        }
+    }
+    due.into_iter().collect()
 }
 
 /// Pure deterministic result of finalizing a single owner's legacy estate distribution.
@@ -557,11 +567,9 @@ pub fn advance_legacy_policies_records(
     let mut out = EstateCascadeOutput::default();
 
     let due_claims: Vec<Address> = state
-        .legacy_states
-        .iter()
-        .filter(|(_, st)| st.can_start_claim(next_epoch.0))
-        .map(|(&owner, _)| owner)
-        .take(MAX_SWEEP_ITEMS_PER_SEAL)
+        .legacies_ready_for_claim_capped(next_epoch.0, MAX_SWEEP_ITEMS_PER_SEAL)
+        .into_iter()
+        .map(|(owner, _)| owner)
         .collect();
     for owner in due_claims {
         if let Outcome::Write(change) = crate::inheritance::begin_claim(&owner, state, next_epoch) {

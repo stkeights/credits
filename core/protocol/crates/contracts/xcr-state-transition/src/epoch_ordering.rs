@@ -45,8 +45,16 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 
+use xcr_contracts::bundles::{AtomicOpBundle, MAX_ATOMIC_BUNDLE_OPS, OP_ATOMIC_BUNDLE};
+use xcr_contracts::cheques::DtnOfflineVoucher;
+use xcr_contracts::consensus_tx::{ConsensusTx, opcodes};
+use xcr_contracts::extension_rollup::ExtensionRegistryEntry;
+use xcr_contracts::order_book::{
+    decode_batch_auction_order_wire, decode_signed_batch_auction_order,
+};
 use xcr_crypto::domain_hash;
 use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, MIN_BASE_FEE_BITS};
+use xcr_stark_circuits::pool_tx::PoolTx;
 use xcr_state::LedgerState;
 use xcr_wire_protocol::p2p::{
     MAX_SEAL_OPS, MAX_SEAL_RESERVED_ACCOUNTS, MAX_SEAL_RESERVED_STEALTH, SealReserves,
@@ -81,7 +89,8 @@ pub fn dex_epoch_order_key(epoch_seed: &Hash32, op_id: &Hash32) -> Hash32 {
 pub fn is_safety_contract_op(req: &NodeRpcRequest) -> bool {
     matches!(
         req,
-        NodeRpcRequest::VaultEmergencyCancel(_)
+        NodeRpcRequest::VaultDeposit(_)
+            | NodeRpcRequest::VaultEmergencyCancel(_)
             | NodeRpcRequest::CancelCancellableSend { .. }
             | NodeRpcRequest::CopilotCancelSend { .. }
             | NodeRpcRequest::ProofOfLife(_)
@@ -89,6 +98,9 @@ pub fn is_safety_contract_op(req: &NodeRpcRequest) -> bool {
             | NodeRpcRequest::RotateAccountKey(_)
             | NodeRpcRequest::RegisterEscapeKey(_)
             | NodeRpcRequest::ReplaceEscapeKey(_)
+            | NodeRpcRequest::RegisterMultisigEscapePolicy { .. }
+            | NodeRpcRequest::RotateMultisigWithEscape { .. }
+            | NodeRpcRequest::ClaimHtlcBtcSpv { .. }
             | NodeRpcRequest::CancelSwapOffer { .. }
             | NodeRpcRequest::SubmitHolderSignal { .. }
             | NodeRpcRequest::SubmitEraMigrationRevival { .. }
@@ -167,7 +179,26 @@ pub fn contract_op_fee_bits(req: &NodeRpcRequest) -> u128 {
         NodeRpcRequest::AcceptSwapOffer { fee, .. }
         | NodeRpcRequest::CancelSwapOffer { fee, .. }
         | NodeRpcRequest::SubmitEraMigrationRevival { fee, .. }
-        | NodeRpcRequest::SubmitEmergencyPoolExit { fee, .. } => fee.bits(),
+        | NodeRpcRequest::SubmitEmergencyPoolExit { fee, .. }
+        | NodeRpcRequest::PoolLiquidityWithCurve { fee, .. }
+        | NodeRpcRequest::SwapStableSwap { fee, .. }
+        | NodeRpcRequest::UpsertAgentQuotaPolicy { fee, .. }
+        | NodeRpcRequest::ExecuteAgentQuotaSpend { fee, .. }
+        | NodeRpcRequest::RegisterMultisigEscapePolicy { fee, .. }
+        | NodeRpcRequest::RegisterExtensionRollup { fee, .. } => fee.bits(),
+        // `HI-14`: `ReviveArchivedAccount` is a zero-fee archival revival; never let an uncharged
+        // caller-supplied `fee` buy L1 priority preemption.
+        NodeRpcRequest::ReviveArchivedAccount { .. } => 0,
+        // `CR-02`: `SubmitBatchAuctionCommit::bond_fee` is predominantly a refundable state bond,
+        // NOT a priority fee bid (explicit priority bidding goes through non-refundable
+        // `ConsensusTx.builder_tip`).
+        NodeRpcRequest::SubmitBatchAuctionCommit { .. } => 0,
+        NodeRpcRequest::SubmitAtomicOpBundle { bundle_bytes, .. } => {
+            AtomicOpBundle::decode(bundle_bytes).map_or(0, |b| b.max_fee_bits)
+        }
+        NodeRpcRequest::SubmitConsensusTx { tx_bytes } => {
+            ConsensusTx::decode(tx_bytes).map_or(0, |tx| tx.fee_cap.bits())
+        }
         NodeRpcRequest::SponsoredRegisterAccount {
             sponsor_voucher_bytes,
             ..
@@ -180,7 +211,8 @@ pub fn contract_op_fee_bits(req: &NodeRpcRequest) -> u128 {
         | NodeRpcRequest::PollAction { kind: 0, .. }
         | NodeRpcRequest::RegisterGuardianKey(_)
         | NodeRpcRequest::AdjustLimitedKey(_)
-        | NodeRpcRequest::RotateAccountKey(_) => MIN_BASE_FEE_BITS,
+        | NodeRpcRequest::RotateAccountKey(_)
+        | NodeRpcRequest::RotateMultisigWithEscape { .. } => MIN_BASE_FEE_BITS,
         _ => 0,
     }
 }
@@ -192,9 +224,14 @@ pub fn market_asset_and_is_trade(req: &NodeRpcRequest) -> (Option<Hash32>, bool)
         NodeRpcRequest::WithCookie { inner, .. } | NodeRpcRequest::WithAdminToken { inner, .. } => {
             market_asset_and_is_trade(inner)
         }
-        NodeRpcRequest::PoolLiquidity { asset_id, .. } => (Some(*asset_id), false),
+        NodeRpcRequest::PoolLiquidity { asset_id, .. }
+        | NodeRpcRequest::PoolLiquidityWithCurve { asset_id, .. } => (Some(*asset_id), false),
         NodeRpcRequest::BestPriceSwap { asset_id, .. }
-        | NodeRpcRequest::PlaceOrder { asset_id, .. } => (Some(*asset_id), true),
+        | NodeRpcRequest::PlaceOrder { asset_id, .. }
+        | NodeRpcRequest::SubmitBatchAuctionCommit { asset_id, .. }
+        | NodeRpcRequest::RevealBatchAuctionOrder { asset_id, .. }
+        | NodeRpcRequest::ClearBatchAuction { asset_id, .. } => (Some(*asset_id), true),
+        NodeRpcRequest::SwapStableSwap { pool_key, .. } => (Some(*pool_key), true),
         NodeRpcRequest::ConvertingPayment {
             in_asset_id,
             out_asset_id,
@@ -321,10 +358,28 @@ pub fn is_contract_request(req: &NodeRpcRequest) -> bool {
             | NodeRpcRequest::PullRecurringMandate { .. }
             | NodeRpcRequest::UndoOrCancelRecurringMandate { .. }
             | NodeRpcRequest::GetRecurringMandates { .. }
+            | NodeRpcRequest::SubmitConsensusTx { .. }
+            | NodeRpcRequest::PoolLiquidityWithCurve { .. }
+            | NodeRpcRequest::SwapStableSwap { .. }
+            | NodeRpcRequest::SubmitBatchAuctionCommit { .. }
+            | NodeRpcRequest::RevealBatchAuctionOrder { .. }
+            | NodeRpcRequest::ClearBatchAuction { .. }
+            | NodeRpcRequest::SubmitAtomicOpBundle { .. }
+            | NodeRpcRequest::UpsertAgentQuotaPolicy { .. }
+            | NodeRpcRequest::ExecuteAgentQuotaSpend { .. }
+            | NodeRpcRequest::ClaimDtnOfflineVoucher { .. }
+            | NodeRpcRequest::ClaimHtlcBtcSpv { .. }
+            | NodeRpcRequest::RegisterMultisigEscapePolicy { .. }
+            | NodeRpcRequest::RotateMultisigWithEscape { .. }
+            | NodeRpcRequest::ClaimCrossShardReceipt { .. }
+            | NodeRpcRequest::RegisterExtensionRollup { .. }
+            | NodeRpcRequest::SubmitExtensionBatchWithDa { .. }
+            | NodeRpcRequest::GetFeeMarket4D { .. }
+            | NodeRpcRequest::ReviveArchivedAccount { .. }
     )
 }
 
-/// Whether `req` is a read-only contract query.
+/// Whether `req` is a read-only contract query (including Stage-2 `GetFeeMarket4D`).
 pub fn is_contract_query(req: &NodeRpcRequest) -> bool {
     matches!(
         req,
@@ -355,6 +410,7 @@ pub fn is_contract_query(req: &NodeRpcRequest) -> bool {
             | NodeRpcRequest::GetVaultState { .. }
             | NodeRpcRequest::GetFinalizedLegacies { .. }
             | NodeRpcRequest::GetOwnLegacyStatus(_)
+            | NodeRpcRequest::GetFeeMarket4D { .. }
     )
 }
 
@@ -512,21 +568,84 @@ pub fn eligible_in_order_for_epoch(ops: &[EligibleOpMeta], epoch_seed: &Hash32) 
     out
 }
 
+/// Maximum recursion depth when unwrapping nested envelopes (`WithCookie`, `WithAdminToken`,
+/// `SubmitConsensusTx`, `SubmitAtomicOpBundle`) inside [`explicit_operation_spenders`].
+const MAX_SPENDER_UNWRAP_DEPTH: u8 = 4;
+
 /// Explicit Pocket actors whose spendable state or upfront XCR fee/budget is touched by `req`
 /// even if a composite operation (`ExecuteBundle`, `BestPriceSwap`, `PoolLiquidity`,
-/// `CancelOrder`) credits `>=` XCR back within the same record (`NODE-01`).
+/// `CancelOrder`, `SubmitConsensusTx`, or any Stage-2 mutating RPC) credits `>=` XCR back within
+/// the same record (`NODE-01`, `S1-06`).
 pub fn explicit_operation_spenders(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
     state: &LedgerState,
 ) -> BTreeSet<Address> {
     let mut out = BTreeSet::new();
+    explicit_operation_spenders_inner(chain, req, state, 0, &mut out);
+    out
+}
+
+fn explicit_operation_spenders_inner(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    state: &LedgerState,
+    depth: u8,
+    out: &mut BTreeSet<Address>,
+) {
+    if depth >= MAX_SPENDER_UNWRAP_DEPTH {
+        return;
+    }
     let mut mark = |addr: &Address| {
         if state.accounts.contains_key(addr) {
             out.insert(*addr);
         }
     };
     match req {
+        NodeRpcRequest::WithCookie { inner, .. } | NodeRpcRequest::WithAdminToken { inner, .. } => {
+            explicit_operation_spenders_inner(chain, inner, state, depth + 1, out);
+        }
+        NodeRpcRequest::SubmitConsensusTx { tx_bytes } => {
+            if let Some(tx) = ConsensusTx::decode(tx_bytes) {
+                if let Some(voucher) = &tx.paymaster_voucher {
+                    mark(&voucher.sponsor);
+                    mark(&voucher.payer);
+                }
+                match tx.opcode {
+                    OP_ATOMIC_BUNDLE => {
+                        if let Some((bundle, _, _)) =
+                            crate::bundles::decode_atomic_bundle_payload(&tx.payload)
+                        {
+                            mark(&bundle.sender);
+                            for op in bundle.ops.iter().take(MAX_ATOMIC_BUNDLE_OPS) {
+                                if let Some(inner) = NodeRpcRequest::decode(&op.payload) {
+                                    explicit_operation_spenders_inner(
+                                        chain,
+                                        &inner,
+                                        state,
+                                        depth + 1,
+                                        out,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    opcodes::OP_VERIFY_EXTENSION_BATCH => {
+                        if let Some((sub, _)) =
+                            crate::extension_rollup::decode_extension_batch_payload(&tx.payload)
+                            && let Some(entry) = state.extensions.get(&sub.extension_id)
+                        {
+                            mark(&entry.owner);
+                        }
+                    }
+                    _ => {
+                        if let Some(inner) = NodeRpcRequest::decode(&tx.payload) {
+                            explicit_operation_spenders_inner(chain, &inner, state, depth + 1, out);
+                        }
+                    }
+                }
+            }
+        }
         NodeRpcRequest::LockHtlc { sender, .. }
         | NodeRpcRequest::SendToken { sender, .. }
         | NodeRpcRequest::TokenFeeTransfer { sender, .. }
@@ -605,10 +724,75 @@ pub fn explicit_operation_spenders(
         | NodeRpcRequest::BindOrUseRestrictedKey { owner, .. }
         | NodeRpcRequest::BindTradeKey { owner, .. }
         | NodeRpcRequest::OpenOfflineAllowance { owner, .. }
-        | NodeRpcRequest::RegisterCopilot { owner, .. } => mark(owner),
+        | NodeRpcRequest::RegisterCopilot { owner, .. }
+        | NodeRpcRequest::SubmitBatchAuctionCommit { owner, .. }
+        | NodeRpcRequest::UpsertAgentQuotaPolicy { owner, .. }
+        | NodeRpcRequest::ExecuteAgentQuotaSpend { owner, .. } => mark(owner),
         NodeRpcRequest::IssueOrRevokeEndorsement { endorser, .. } => mark(endorser),
-        NodeRpcRequest::PoolLiquidity { provider, .. } => mark(provider),
-        NodeRpcRequest::BestPriceSwap { trader, .. } => mark(trader),
+        NodeRpcRequest::PoolLiquidity { provider, .. }
+        | NodeRpcRequest::PoolLiquidityWithCurve { provider, .. } => mark(provider),
+        NodeRpcRequest::BestPriceSwap { trader, .. }
+        | NodeRpcRequest::SwapStableSwap { trader, .. } => mark(trader),
+        NodeRpcRequest::RevealBatchAuctionOrder {
+            commit_id,
+            order_bytes,
+            ..
+        } => {
+            if let Some((bond_owner, _)) = state.locked_state_bond_with_owner(commit_id) {
+                mark(&bond_owner);
+            }
+            if let Some(ord) = decode_batch_auction_order_wire(order_bytes) {
+                mark(&ord.owner);
+            }
+        }
+        NodeRpcRequest::ClearBatchAuction { orders, .. } => {
+            for raw in orders {
+                if let Some(signed) = decode_signed_batch_auction_order(raw) {
+                    mark(&signed.order.owner);
+                } else if let Some(ord) = decode_batch_auction_order_wire(raw) {
+                    mark(&ord.owner);
+                }
+            }
+        }
+        NodeRpcRequest::SubmitAtomicOpBundle { bundle_bytes, .. } => {
+            if let Ok(bundle) = AtomicOpBundle::decode(bundle_bytes) {
+                mark(&bundle.sender);
+                for op in bundle.ops.iter().take(MAX_ATOMIC_BUNDLE_OPS) {
+                    if let Some(inner) = NodeRpcRequest::decode(&op.payload) {
+                        explicit_operation_spenders_inner(chain, &inner, state, depth + 1, out);
+                    }
+                }
+            }
+        }
+        NodeRpcRequest::ClaimDtnOfflineVoucher { voucher_bytes, .. } => {
+            if let Some(v) = DtnOfflineVoucher::decode(voucher_bytes) {
+                mark(&v.issuer);
+            }
+        }
+        NodeRpcRequest::RegisterExtensionRollup { entry_bytes, .. } => {
+            if let Some(entry) = ExtensionRegistryEntry::decode(entry_bytes) {
+                mark(&entry.owner);
+            }
+        }
+        NodeRpcRequest::SubmitExtensionBatchWithDa {
+            submission_bytes, ..
+        } => {
+            if let Some((sub, _)) =
+                crate::extension_rollup::decode_extension_batch_payload(submission_bytes)
+                && let Some(entry) = state.extensions.get(&sub.extension_id)
+            {
+                mark(&entry.owner);
+            }
+        }
+        NodeRpcRequest::PqPoolTransact { tx_bytes } => {
+            if let Some(tx) = PoolTx::from_bytes(tx_bytes)
+                && let Some(dep) = &tx.deposit
+            {
+                mark(&dep.from);
+            }
+        }
+        NodeRpcRequest::SubmitEraMigrationRevival { .. }
+        | NodeRpcRequest::SubmitEmergencyPoolExit { .. } => {}
         NodeRpcRequest::SubmitPriceReport { reporter, .. } => mark(reporter),
         NodeRpcRequest::BurnWithReceipt { burner, .. } => mark(burner),
         NodeRpcRequest::PostSwapOffer { offer_bytes } => {
@@ -628,6 +812,8 @@ pub fn explicit_operation_spenders(
         NodeRpcRequest::RegisterEscapeKey(w) => mark(&w.account),
         NodeRpcRequest::ReplaceEscapeKey(w) => mark(&w.account),
         NodeRpcRequest::RotateAccountKey(w) => mark(&w.account),
+        NodeRpcRequest::RegisterMultisigEscapePolicy { account, .. }
+        | NodeRpcRequest::RotateMultisigWithEscape { account, .. } => mark(account),
         NodeRpcRequest::RegisterGuardianKey(w) => mark(&w.owner),
         NodeRpcRequest::AdjustLimitedKey(w) => {
             if let Some(grant) = xcr_contracts::session_keys::LimitedKeyGrant::from_bytes_in(
@@ -640,7 +826,6 @@ pub fn explicit_operation_spenders(
         }
         _ => {}
     }
-    out
 }
 
 /// Outcome of dry-running a candidate sealed operation to collect its debited Accounts (`NODE-01`).
@@ -869,10 +1054,11 @@ pub fn filter_runnable_seal_ops_with_reserves(
     )
 }
 
-/// Alias for [`filter_runnable_seal_ops_with_reserves`] returning the selected `(ops, reserves)`
-/// pair directly using explicit `caps` (`C-05`).
+/// Test-only helper pairing [`select_runnable_seal_ops_with_ctx`] with
+/// [`SelectedSealOps::into_seal_reserves`] under explicit `caps` (`S5`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub fn select_runnable_seal_ops(
+fn select_runnable_seal_ops(
     chain: &ChainDomain,
     state: &LedgerState,
     active_epoch: EpochId,
@@ -1591,5 +1777,475 @@ mod tests {
         assert!(is_contract_request(&holder_query));
         assert!(is_contract_query(&holder_query));
         assert!(!is_contract_operation(&holder_query));
+    }
+
+    #[test]
+    fn s1_06_explicit_spenders_and_classifiers_cover_consensus_tx_bundles_and_all_stage2_rpcs() {
+        use xcr_contracts::bundles::AtomicBundleOp;
+        use xcr_contracts::consensus_tx::CONSENSUS_TX_VERSION_V1;
+        use xcr_contracts::extension_rollup::{
+            ExtensionBatchSubmission, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+        };
+        use xcr_contracts::fee_sponsorship::PaymasterVoucher;
+        use xcr_contracts::order_book::{
+            BatchAuctionOrder, SignedBatchAuctionOrder, encode_batch_auction_order_wire,
+            encode_signed_batch_auction_order,
+        };
+
+        let chain = NetworkProfile::LocalDevnet.chain_domain();
+        let alice = Address::from_bytes([0x11; 32]);
+        let bob = Address::from_bytes([0x22; 32]);
+        let sponsor = Address::from_bytes([0x33; 32]);
+        let ext_owner = Address::from_bytes([0x44; 32]);
+        let ext_id = Hash32([0xE1; 32]);
+        let commit_id = Hash32([0xC1; 32]);
+
+        let mut state = LedgerState::new();
+        for (idx, addr) in [alice, bob, sponsor, ext_owner].into_iter().enumerate() {
+            state.apply_in_memory(
+                WalRecord::UpsertAccount {
+                    address: addr,
+                    public_key: dummy_pk((idx + 1) as u8),
+                    state: AccountState::new(
+                        Amount::from_credits(100).unwrap(),
+                        Amount::from_credits(100).unwrap(),
+                    ),
+                },
+                true,
+            );
+        }
+        state.apply_in_memory(
+            WalRecord::RecordExtensionEntry {
+                entry: ExtensionRegistryEntry::new(
+                    ext_id,
+                    PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+                    Hash32([0x01; 32]),
+                    ext_owner,
+                    Amount::from_credits(10).unwrap(),
+                ),
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::SetStateBondLockWithOwner {
+                object_id: commit_id,
+                owner: bob,
+                locked_bond_bits: 5_000,
+            },
+            true,
+        );
+
+        // 1. `GetFeeMarket4D` is a read-only contract query; all mutating Stage-2 RPCs are contract ops.
+        let fm_query = NodeRpcRequest::GetFeeMarket4D {
+            account: Some(alice),
+            object_id: None,
+        };
+        assert!(is_contract_request(&fm_query));
+        assert!(is_contract_query(&fm_query));
+        assert!(!is_contract_operation(&fm_query));
+
+        // 2. `SubmitConsensusTx` wrapping `OP_ATOMIC_BUNDLE` + `PaymasterVoucher` extracts
+        //    sponsor, bundle.sender, AND inner operation spenders!
+        let inner_burn = NodeRpcRequest::BurnWithReceipt {
+            burn_id: id(0x91),
+            burner: bob,
+            burner_pubkey: dummy_pk(2),
+            asset_id: None,
+            amount_bits_or_units: 100,
+            memo: String::new(),
+            fee: Amount::from_bits(100),
+            salt: [0; 16],
+            signature_bytes: vec![0; 65],
+        };
+        let bundle = AtomicOpBundle {
+            sender: alice,
+            nonce: 1,
+            expiry_epoch: 100,
+            max_fee_bits: 10_000,
+            ops: vec![AtomicBundleOp {
+                opcode: 0x0001,
+                payload: inner_burn.encode(),
+            }],
+        };
+        let bundle_payload =
+            crate::bundles::encode_atomic_bundle_payload(&bundle, &dummy_pk(1), &[0xAA; 65])
+                .unwrap();
+        let consensus_tx_bundle = ConsensusTx {
+            version: CONSENSUS_TX_VERSION_V1,
+            chain_id_hash: xcr_contracts::consensus_tx::consensus_chain_id_hash(&chain),
+            shard_id: 0,
+            opcode: OP_ATOMIC_BUNDLE,
+            payload: bundle_payload,
+            expiry_epoch: xcr_primitives::EpochId(100),
+            fee_cap: Amount::from_bits(50_000),
+            access_list: None,
+            paymaster_voucher: Some(PaymasterVoucher {
+                sponsor,
+                payer: alice,
+                nonce: 1,
+                tx_id: id(0x92),
+                token_id: Hash32::ZERO,
+                max_token_fee: Amount::ZERO,
+                max_xcr_fee: Amount::from_bits(50_000),
+                expiry_epoch: xcr_primitives::EpochId(100),
+                sponsor_sig: vec![0; 65],
+            }),
+            builder_tip: None,
+            extensions: Vec::new(),
+        };
+        let submit_bundle_ctx = NodeRpcRequest::SubmitConsensusTx {
+            tx_bytes: consensus_tx_bundle.encode().unwrap(),
+        };
+        assert!(is_contract_operation(&submit_bundle_ctx));
+        let spenders = explicit_operation_spenders(&chain, &submit_bundle_ctx, &state);
+        assert!(spenders.contains(&sponsor));
+        assert!(spenders.contains(&alice));
+        assert!(spenders.contains(&bob));
+
+        // 3. `SubmitConsensusTx` wrapping `OP_VERIFY_EXTENSION_BATCH` extracts `entry.owner`!
+        let ext_sub = ExtensionBatchSubmission {
+            extension_id: ext_id,
+            batch_nonce: 1,
+            prev_state_root: Hash32([0x01; 32]),
+            new_state_root: Hash32([0x02; 32]),
+            withdrawals: Vec::new(),
+            proof_suite_id: PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            proof: vec![0xBB; 32],
+        };
+        let ext_payload =
+            crate::extension_rollup::encode_extension_batch_payload(&ext_sub, None).unwrap();
+        let consensus_tx_ext = ConsensusTx {
+            version: CONSENSUS_TX_VERSION_V1,
+            chain_id_hash: xcr_contracts::consensus_tx::consensus_chain_id_hash(&chain),
+            shard_id: 0,
+            opcode: opcodes::OP_VERIFY_EXTENSION_BATCH,
+            payload: ext_payload.clone(),
+            expiry_epoch: xcr_primitives::EpochId(100),
+            fee_cap: Amount::from_bits(50_000),
+            access_list: None,
+            paymaster_voucher: None,
+            builder_tip: None,
+            extensions: Vec::new(),
+        };
+        let submit_ext_ctx = NodeRpcRequest::SubmitConsensusTx {
+            tx_bytes: consensus_tx_ext.encode().unwrap(),
+        };
+        assert!(explicit_operation_spenders(&chain, &submit_ext_ctx, &state).contains(&ext_owner));
+
+        // 4. Direct Stage-2 RPCs extract exact spenders and classify as contract operations.
+        let batch_ord = BatchAuctionOrder {
+            order_id: id(0xA1),
+            owner: alice,
+            is_bid: true,
+            limit_price_bits: 100,
+            units: 10,
+            fee_bits: 1_000,
+        };
+        let signed_ord_bytes = encode_signed_batch_auction_order(&SignedBatchAuctionOrder {
+            order: batch_ord,
+            owner_pubkey: dummy_pk(1),
+            signature_bytes: vec![0xCC; 65],
+        })
+        .unwrap();
+
+        let stage2_cases: Vec<(NodeRpcRequest, Address)> = vec![
+            (
+                NodeRpcRequest::PoolLiquidityWithCurve {
+                    is_remove: false,
+                    tx_id: id(1),
+                    provider: alice,
+                    provider_pubkey: dummy_pk(1),
+                    asset_id: id(2),
+                    xcr_amount: Amount::from_bits(1_000),
+                    asset_units_or_lp_shares: 1_000,
+                    curve_kind: 1,
+                    stableswap_amp: 100,
+                    fee: Amount::from_bits(500),
+                    salt: [0; 16],
+                    signature_bytes: vec![0; 65],
+                },
+                alice,
+            ),
+            (
+                NodeRpcRequest::SwapStableSwap {
+                    tx_id: id(3),
+                    trader: bob,
+                    trader_pubkey: dummy_pk(2),
+                    pool_key: id(2),
+                    is_buy_asset: true,
+                    amount_in: 500,
+                    min_out: 1,
+                    fee: Amount::from_bits(500),
+                    salt: [0; 16],
+                    signature_bytes: vec![0; 65],
+                },
+                bob,
+            ),
+            (
+                NodeRpcRequest::SubmitBatchAuctionCommit {
+                    commit_id,
+                    owner: alice,
+                    owner_pubkey: dummy_pk(1),
+                    asset_id: id(2),
+                    commit_wave: 1,
+                    ciphertext_hash: id(4),
+                    bond_fee: Amount::from_bits(5_000),
+                    signature_bytes: vec![0; 65],
+                },
+                alice,
+            ),
+            (
+                NodeRpcRequest::RevealBatchAuctionOrder {
+                    commit_id,
+                    asset_id: id(2),
+                    auction_id: id(5),
+                    reveal_wave: 2,
+                    order_bytes: encode_batch_auction_order_wire(&batch_ord).to_vec(),
+                    salt: [0; 32],
+                },
+                bob,
+            ),
+            (
+                NodeRpcRequest::ClearBatchAuction {
+                    asset_id: id(2),
+                    auction_id: id(5),
+                    orders: vec![signed_ord_bytes],
+                },
+                alice,
+            ),
+            (
+                NodeRpcRequest::SubmitAtomicOpBundle {
+                    bundle_bytes: bundle.encode().unwrap(),
+                    sender_pubkey: dummy_pk(1),
+                    signature_bytes: vec![0; 65],
+                },
+                bob,
+            ),
+            (
+                NodeRpcRequest::UpsertAgentQuotaPolicy {
+                    tx_id: id(6),
+                    owner: alice,
+                    owner_pubkey: dummy_pk(1),
+                    policy_bytes: Vec::new(),
+                    fee: Amount::from_bits(500),
+                    signature_bytes: vec![0; 65],
+                },
+                alice,
+            ),
+            (
+                NodeRpcRequest::ExecuteAgentQuotaSpend {
+                    tx_id: id(7),
+                    owner: bob,
+                    agent_pubkey: dummy_pk(2),
+                    recipient: alice,
+                    amount: Amount::from_bits(100),
+                    fee: Amount::from_bits(500),
+                    epoch: 1,
+                    salt: [0; 16],
+                    agent_signature_bytes: vec![0; 65],
+                },
+                bob,
+            ),
+            (
+                NodeRpcRequest::RegisterMultisigEscapePolicy {
+                    account: alice,
+                    presented_pubkey: dummy_pk(1),
+                    policy_bytes: Vec::new(),
+                    fee: Amount::from_bits(500),
+                    multisig_sig_bytes: vec![0; 65],
+                },
+                alice,
+            ),
+            (
+                NodeRpcRequest::RotateMultisigWithEscape {
+                    account: bob,
+                    previous_pubkey: dummy_pk(2),
+                    new_pubkey: dummy_pk(1),
+                    generation: 1,
+                    effective_epoch: EpochId(1),
+                    policy_bytes: Vec::new(),
+                    escape_shares_bytes: Vec::new(),
+                    new_key_pop_sig: vec![0; 65],
+                },
+                bob,
+            ),
+            (
+                NodeRpcRequest::RegisterExtensionRollup {
+                    entry_bytes: ExtensionRegistryEntry::new(
+                        Hash32([0xE2; 32]),
+                        PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+                        Hash32([0x01; 32]),
+                        ext_owner,
+                        Amount::from_credits(5).unwrap(),
+                    )
+                    .encode(),
+                    owner_pubkey: dummy_pk(4),
+                    fee: Amount::from_bits(500),
+                    signature_bytes: vec![0; 65],
+                },
+                ext_owner,
+            ),
+            (
+                NodeRpcRequest::SubmitExtensionBatchWithDa {
+                    submission_bytes: ext_payload,
+                    da_commitment_bytes: Vec::new(),
+                    matrix_k: None,
+                    da_samples_bytes: Vec::new(),
+                },
+                ext_owner,
+            ),
+        ];
+
+        for (req, expected_spender) in stage2_cases {
+            assert!(is_contract_operation(&req), "must be contract op: {req:?}");
+            assert!(
+                explicit_operation_spenders(&chain, &req, &state).contains(&expected_spender),
+                "missing expected spender {expected_spender:?} for {req:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn w1e_cr02_hi13_hi14_and_omr_chunk_ordering_invariants() {
+        use xcr_wire_protocol::rpc_vault::VaultDepositWire;
+
+        let chain = NetworkProfile::Mainnet.chain_domain();
+        let schedule = xcr_consensus::RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let ctx = crate::Ctx::new(schedule.rules_at(EpochId(10)), 1_900_000_000);
+        let state = LedgerState::new();
+        let alice = Address::from_bytes([0x11; 32]);
+        let pk = xcr_crypto::PublicKey {
+            scheme: xcr_crypto::SignatureScheme::HybridSchnorr25519MlDsa65,
+            merkle_root: Hash32([0x22; 32]),
+        };
+
+        // 1. `CR-02`: A `SubmitBatchAuctionCommit` with `bond_fee = 100 XCR` MUST report 0
+        //    priority fee in `contract_op_fee_bits` and MUST NOT outrank an honest L1 op paying
+        //    0.001 XCR non-refundable fee!
+        let attacker_commit = NodeRpcRequest::SubmitBatchAuctionCommit {
+            commit_id: Hash32([0xA1; 32]),
+            owner: alice,
+            owner_pubkey: pk,
+            asset_id: Hash32([0xA2; 32]),
+            commit_wave: 10,
+            ciphertext_hash: Hash32([0xA3; 32]),
+            bond_fee: Amount::from_credits(100).unwrap(),
+            signature_bytes: vec![0xAA; 256],
+        };
+        assert_eq!(contract_op_fee_bits(&attacker_commit), 0);
+        let fm_fee = crate::fee_market::request_explicit_fee_bits(&attacker_commit, &ctx).unwrap();
+        assert_eq!(
+            fm_fee,
+            crate::orders::batch_auction_commit_protocol_fee(256, &ctx).bits()
+        );
+        assert!(fm_fee < Amount::from_credits(1).unwrap().bits());
+
+        let honest_op = NodeRpcRequest::PlaceOrder {
+            order_id: Hash32([0xB1; 32]),
+            maker: alice,
+            maker_pubkey: pk,
+            asset_id: Hash32([0xB2; 32]),
+            is_sell_asset: true,
+            asset_units: 10,
+            price_bits_per_unit: 1_000,
+            immediate_or_cancel: false,
+            fee: Amount::from_bits(1_000_000_000), // 0.001 XCR non-refundable fee
+            salt: [0xBB; 16],
+            signature_bytes: vec![0xBB; 256],
+        };
+        let c_commit = classify_contract_op(&attacker_commit, attacker_commit.encoded_size_hint());
+        let c_honest = classify_contract_op(&honest_op, honest_op.encoded_size_hint());
+        assert_eq!(c_commit.fee_density_key, 0);
+        assert!(c_honest.fee_density_key > 0);
+
+        // 2. `HI-14`: `ReviveArchivedAccount` with `fee = u128::MAX` reports 0 priority fee and
+        //    cannot preempt honest L1 ops!
+        let attacker_revive = NodeRpcRequest::ReviveArchivedAccount {
+            tx_id: Hash32([0xC1; 32]),
+            archive_root: Hash32([0xC2; 32]),
+            leaf_bytes: vec![0x01; 64],
+            inclusion_proof_bytes: vec![0x02; 41],
+            key_bundle_bytes: Vec::new(),
+            auth_signature_bytes: vec![0x03; 65],
+            fee: Amount::from_bits(u128::MAX),
+        };
+        assert_eq!(contract_op_fee_bits(&attacker_revive), 0);
+        assert!(crate::fee_market::request_explicit_fee_bits(&attacker_revive, &ctx).is_none());
+        let c_revive = classify_contract_op(&attacker_revive, attacker_revive.encoded_size_hint());
+        assert_eq!(c_revive.fee_density_key, 0);
+
+        let ordered = eligible_in_order_for_epoch(
+            &[
+                EligibleOpMeta {
+                    id: Hash32([0x01; 32]),
+                    arrival: 1,
+                    is_safety: c_commit.is_safety,
+                    fee_density_key: c_commit.fee_density_key,
+                    market_asset: c_commit.market_asset,
+                    is_market_trade: c_commit.is_market_trade,
+                },
+                EligibleOpMeta {
+                    id: Hash32([0x02; 32]),
+                    arrival: 2,
+                    is_safety: c_revive.is_safety,
+                    fee_density_key: c_revive.fee_density_key,
+                    market_asset: c_revive.market_asset,
+                    is_market_trade: c_revive.is_market_trade,
+                },
+                EligibleOpMeta {
+                    id: Hash32([0x03; 32]),
+                    arrival: 3,
+                    is_safety: c_honest.is_safety,
+                    fee_density_key: c_honest.fee_density_key,
+                    market_asset: c_honest.market_asset,
+                    is_market_trade: c_honest.is_market_trade,
+                },
+            ],
+            &Hash32::ZERO,
+        );
+        assert_eq!(
+            ordered[0],
+            Hash32([0x03; 32]),
+            "honest 0.001 XCR op must outrank 100-XCR refundable commit and u128::MAX revive"
+        );
+
+        // 3. `HI-13`: `VaultDeposit` MUST be classified as a safety-lane contract operation!
+        let vault_dep = NodeRpcRequest::VaultDeposit(VaultDepositWire {
+            tx_id: Hash32([0xD1; 32]),
+            owner: alice,
+            owner_pubkey: pk,
+            amount: Amount::from_credits(10).unwrap(),
+            timelock_ms: 86_400_000,
+            fee: ctx.min_fee,
+            salt: [0xDD; 16],
+            sig: vec![0xDD; 65],
+        });
+        assert!(is_safety_contract_op(&vault_dep));
+
+        // 4. W1D OMR chunk RPCs (`SubmitOmrHintChunk` tag 223, `FetchOmrDigestChunk` tag 224) are
+        //    non-sealed local node RPCs (not contract operations or queries).
+        let omr_submit = NodeRpcRequest::SubmitOmrHintChunk {
+            hint_id: Hash32([0xE1; 32]),
+            total_bytes: 1_024,
+            chunk_index: 0,
+            total_chunks: 1,
+            k_max: 4,
+            params_profile: 0,
+            chunk_data: vec![0x42; 64],
+        };
+        let omr_fetch = NodeRpcRequest::FetchOmrDigestChunk {
+            epoch: EpochId(10),
+            hint_id: Hash32([0xE1; 32]),
+            chunk_index: 0,
+        };
+        for req in [&omr_submit, &omr_fetch] {
+            assert!(!is_contract_request(req));
+            assert!(!is_contract_operation(req));
+            assert!(!is_contract_query(req));
+            assert!(!is_safety_contract_op(req));
+            assert_eq!(contract_op_fee_bits(req), 0);
+            assert!(explicit_operation_spenders(&chain, req, &state).is_empty());
+            assert!(crate::execute(&chain, req, &state, &ctx).is_none());
+        }
     }
 }

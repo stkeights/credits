@@ -696,28 +696,118 @@ impl NodeReleaseManifest {
                 ms_bytes,
             )
     }
+}
 
+/// Maximum target Canary cohort size across billion-node swarms (`10,000` nodes, `S4-08`).
+pub const MAX_CANARY_COHORT_NODES: u64 = 10_000;
+
+/// Computes smooth continuous deterministic per-node rollout cohort and delay across
+/// `CanaryOnePercent` (`[0, window/16)`), `EarlyNinePercent` (`[window/16, window/4)`), and
+/// `MainRollingWave` (`[window/4, window)`), capping Canary count at `min(1%, 10_000 / N_est)`
+/// (`S4-08`). Preserves strict wave ordering `Canary < Early < Main` whenever `window >= 8`.
+pub(crate) fn compute_smooth_rollout_wave_and_delay(
+    slot_u64: u64,
+    jitter_u64: u64,
+    window: u64,
+    estimated_network_nodes: u64,
+) -> (CanaryWave, u64, u64) {
+    let slot_bps = slot_u64 % 10_000;
+    if window == 0 {
+        return (CanaryWave::CanaryOnePercent, 0, slot_bps);
+    }
+    let is_canary = if estimated_network_nodes > MAX_CANARY_COHORT_NODES.saturating_mul(100) {
+        u128::from(slot_u64).saturating_mul(u128::from(estimated_network_nodes))
+            < u128::from(MAX_CANARY_COHORT_NODES).saturating_mul(1u128 << 64)
+    } else {
+        slot_bps < 100
+    };
+    let canary_end = window / 16;
+    let early_end = (window / 4).max(1);
+    let early_start = canary_end.max(1).min(early_end);
+    let main_start = early_end;
+
+    if is_canary {
+        let offset = if canary_end == 0 {
+            0
+        } else {
+            ((u128::from(jitter_u64).saturating_mul(u128::from(canary_end))) >> 64) as u64
+        };
+        (CanaryWave::CanaryOnePercent, offset, slot_bps)
+    } else if slot_bps < 1_000 {
+        let span = early_end.saturating_sub(early_start);
+        let offset = if span == 0 {
+            0
+        } else {
+            ((u128::from(jitter_u64).saturating_mul(u128::from(span))) >> 64) as u64
+        };
+        (
+            CanaryWave::EarlyNinePercent,
+            early_start.saturating_add(offset),
+            slot_bps,
+        )
+    } else {
+        let span = window.saturating_sub(main_start);
+        let offset = if span == 0 {
+            0
+        } else {
+            ((u128::from(jitter_u64).saturating_mul(u128::from(span))) >> 64) as u64
+        };
+        (
+            CanaryWave::MainRollingWave,
+            main_start.saturating_add(offset),
+            slot_bps,
+        )
+    }
+}
+
+/// Scale-aware rollout helper capping the Canary cohort at `min(1%, 10_000 / N_est)` with smooth
+/// continuous deterministic per-node jitter inside every wave (`S4-08`).
+#[must_use]
+pub fn rollout_schedule_for_node_at_scale(
+    node_id: &Address,
+    manifest: &NodeReleaseManifest,
+    first_seen_epoch: u64,
+    estimated_network_nodes: u64,
+) -> (CanaryWave, u64) {
+    manifest.rollout_schedule_for_node_at_scale(node_id, first_seen_epoch, estimated_network_nodes)
+}
+
+impl NodeReleaseManifest {
+    /// Computes this node's deterministic smooth-jittered rollout cohort and unlock epoch
+    /// (`CanaryOnePercent` in `[0, window/16)`, `EarlyNinePercent` in `[window/16, window/4)`,
+    /// `MainRollingWave` in `[window/4, window)`, `S4-08`).
     pub fn rollout_schedule_for_node(
         &self,
         node_id: &Address,
         first_seen_epoch: u64,
     ) -> (CanaryWave, u64) {
+        self.rollout_schedule_for_node_at_scale(node_id, first_seen_epoch, 0)
+    }
+
+    /// Scale-aware smooth-jittered rollout schedule capping Canary nodes at
+    /// `min(1%, 10_000 / N_est)` (`S4-08`).
+    pub fn rollout_schedule_for_node_at_scale(
+        &self,
+        node_id: &Address,
+        first_seen_epoch: u64,
+        estimated_network_nodes: u64,
+    ) -> (CanaryWave, u64) {
         let h = domain_hash(
             ROLLOUT_SLOT_DOMAIN,
             &[node_id.as_bytes(), &self.build_number.to_le_bytes()],
         );
-        let slot_bps = u64::from_le_bytes(h.0[..8].try_into().unwrap()) % 10_000;
-        let window = self.rollout_window_epochs;
-        let (wave, raw_delay) = if window == 0 || slot_bps < 100 {
-            (CanaryWave::CanaryOnePercent, 0)
-        } else if slot_bps < 1_000 {
-            (CanaryWave::EarlyNinePercent, (window / 4).max(1))
-        } else {
-            let early = (window / 4).max(1);
-            let span = window.saturating_sub(early).max(1);
-            let offset = ((u128::from(slot_bps - 1_000) * u128::from(span)) / 9_000) as u64;
-            (CanaryWave::MainRollingWave, early.saturating_add(offset))
-        };
+        let slot_u64 = u64::from_le_bytes([
+            h.0[0], h.0[1], h.0[2], h.0[3], h.0[4], h.0[5], h.0[6], h.0[7],
+        ]);
+        let jitter_u64 = u64::from_le_bytes([
+            h.0[8], h.0[9], h.0[10], h.0[11], h.0[12], h.0[13], h.0[14], h.0[15],
+        ]);
+        let (wave, raw_delay, _) = compute_smooth_rollout_wave_and_delay(
+            slot_u64,
+            jitter_u64,
+            self.rollout_window_epochs,
+            estimated_network_nodes,
+        );
         let mut unlock = first_seen_epoch.saturating_add(raw_delay);
         if let Some(deadline) = self.required_by_epoch {
             unlock = unlock.min(deadline.saturating_sub(1));
@@ -982,9 +1072,6 @@ pub struct ReproducibleBuildAttestation {
     pub signature: Vec<u8>,
 }
 
-/// Alias matching concise naming conventions.
-pub type ReproBuildAttestation = ReproducibleBuildAttestation;
-
 /// A release together with miners' signals for its reproducible build.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComputeAttestedRelease {
@@ -1152,7 +1239,7 @@ pub struct ReleaseInstallContext<'a> {
     pub network: NetworkProfile,
     /// Active consensus epoch at which installability is evaluated.
     pub current_epoch: EpochId,
-    /// Current head of the verified [`ReleaseAuthorityChain`].
+    /// Current head of the verified [`super::authority::ReleaseAuthorityChain`].
     pub authority: &'a ReleaseAuthority,
     /// Active release authority phase (`Keyholders` or ledger-recorded `Network`).
     pub phase: ReleaseAuthorityPhase,

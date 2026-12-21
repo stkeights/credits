@@ -129,12 +129,8 @@ pub fn sign_best_price_swap(
     Ok((trader, kp.public_key(), tx_id, signature_bytes))
 }
 
-/// Checks an account's own signature `signature_bytes` over `digest`: `pubkey` may act for `actor` and
-/// signed it.
-///
-/// Stateless: valid if the account has not rotated its key. A node checks through the
-/// ledger with [`verify_pool_sig_in`] (`docs/KEY_ROTATION_PLAN.md` §4, problem 1).
-
+/// Single resting price level on the limit order book, used to quote best-price routing against
+/// the AMM liquidity pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BookLevel {
     pub price_bits_per_unit: u128,

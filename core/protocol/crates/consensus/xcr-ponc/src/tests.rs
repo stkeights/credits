@@ -48,8 +48,11 @@ impl ZkStateVerifier for AcceptAllTestZkVerifier {
     fn verify_state_proof(
         &self,
         _epoch: EpochId,
+        _worker: &Address,
         _state_root: &Hash32,
         _verified_tx_count: u32,
+        _signal_bits: u32,
+        _release_digest: Option<&Hash32>,
         _proof_digest: &Hash32,
     ) -> bool {
         true
@@ -223,6 +226,8 @@ fn signal_bits_are_bound_into_the_work_and_the_id() {
         reward: None,
         vrf_anchor: [0u8; 32],
         shard_id: 0,
+        extra_nonce: 0,
+        release_digest: None,
     };
     let mut dag = EpochShareDag::new(EpochId(7), seed, 3, cfg);
     dag.submit_share(signalling.clone()).unwrap();
@@ -336,6 +341,8 @@ fn reward_address_is_bound_into_the_work() {
         reward: Some(wallet),
         vrf_anchor: [0u8; 32],
         shard_id: 0,
+        extra_nonce: 0,
+        release_digest: None,
     };
     let mut dag = EpochShareDag::new(EpochId(3), seed, 3, cfg);
     assert_eq!(dag.submit_share(relay), Err(ShareError::UnboundReward));
@@ -357,6 +364,8 @@ fn reward_address_is_bound_into_the_work() {
         reward: None,
         vrf_anchor: [0u8; 32],
         shard_id: 0,
+        extra_nonce: 0,
+        release_digest: None,
     };
     assert_eq!(
         dag.submit_share(forged_relay.clone()),
@@ -537,6 +546,8 @@ fn earn_only_work_is_refused_even_when_genuine() {
         reward: None,
         vrf_anchor: [0u8; 32],
         shard_id: 0,
+        extra_nonce: 0,
+        release_digest: None,
     };
     let mut dag = EpochShareDag::new(EpochId(0), seed, 3, cfg);
     assert!(!earn.has_canonical_id());
@@ -597,6 +608,8 @@ fn low_difficulty_precheck_and_work_gates_reject_spam_without_2mib_vm() {
             reward: None,
             vrf_anchor: [0u8; 32],
             shard_id: 0,
+            extra_nonce: 0,
+            release_digest: None,
         };
         assert_eq!(
             dag.precheck_share_header(&spam),
@@ -629,6 +642,8 @@ fn low_difficulty_precheck_and_work_gates_reject_spam_without_2mib_vm() {
         reward: None,
         vrf_anchor: [0u8; 32],
         shard_id: 0,
+        extra_nonce: 0,
+        release_digest: None,
     };
     assert_eq!(
         dag.precheck_share_header(&earn),
@@ -718,6 +733,8 @@ fn referenced_upgrades_and_nonce_dedup() {
         reward: None,
         vrf_anchor: [0u8; 32],
         shard_id: 0,
+        extra_nonce: 0,
+        release_digest: None,
     };
     assert_ne!(dup_nonce_share.id, weak_0.id);
     assert_eq!(
@@ -804,7 +821,6 @@ fn referenced_upgrades_and_nonce_dedup() {
 }
 
 #[test]
-#[allow(deprecated)]
 fn q8_dynamic_difficulty_dead_man_decay_relative_z_and_zk_cap_invariants() {
     // 1. Exact integer boundary compatibility & strict monotonicity of `digest_difficulty_q8`:
     for k in 0..40usize {
@@ -836,17 +852,7 @@ fn q8_dynamic_difficulty_dead_man_decay_relative_z_and_zk_cap_invariants() {
         "65-bit hash must outweigh 62-bit hash above 60-bit floor"
     );
 
-    // 3. DynamicDifficultyController escalates on over-mining, damps down, and decays on silence:
-    let mut ctrl = DynamicDifficultyController::new(10, 192);
-    assert_eq!(ctrl.current_q8(), 10 * 256);
-    let up = ctrl.observe_sealed_epoch(512); // saturated seal -> steps up (+8 Q8)
-    assert_eq!(up, 10 * 256 + 8);
-    let down = ctrl.observe_sealed_epoch(10); // quiet epoch -> damped step down (-5 Q8)
-    assert!(down < up && down >= 10 * 256);
-    // Dead-Man silence rescue drops 1.00 bit per silent extra interval down to emergency floor:
-    assert_eq!(ctrl.effective_q8_for_elapsed_intervals(8), 3 * 256);
-
-    // 4. `max_zk_share_bps = 3_000` (30% cap) protects a solo laptop against a massive ZK farm:
+    // 3. `max_zk_share_bps = 3_000` (30% cap) protects a solo laptop against a massive ZK farm:
     let seed = domain_hash("TEST.ZK.CAP", &[b"ep0"]);
     let mut dag = EpochShareDag::new(EpochId(0), seed, 2, PoncVmConfig::devnet_profile())
         .with_recursive_zk(true)
@@ -2405,7 +2411,7 @@ fn c01_canonical_zk_fold_verifier_verifies_real_batch_proofs_and_rejects_forgeri
     let tx_digests: Vec<Hash32> = (0u32..5)
         .map(|i| domain_hash("TEST.C01.TX", &[&i.to_le_bytes()]))
         .collect();
-    let batch_proof = ZkFoldBatchProof::prove(epoch, seed, prev_root, &tx_digests)
+    let batch_proof = ZkFoldBatchProof::prove(epoch, prover, seed, prev_root, &tx_digests, 0, None)
         .expect("real Suite-0x02 STARK batch proof generation must succeed");
     assert!(batch_proof.verify());
     assert_eq!(batch_proof.verified_tx_count, 5);
@@ -2513,8 +2519,11 @@ fn c01_canonical_zk_fold_verifier_verifies_real_batch_proofs_and_rejects_forgeri
     ]);
     assert!(!commit_verifier.verify_state_proof(
         epoch,
+        &prover,
         &batch_proof.new_state_root,
         5,
+        0,
+        None,
         &fake_digest,
     ));
     let zero_leading_commit = Hash32([
@@ -2525,15 +2534,26 @@ fn c01_canonical_zk_fold_verifier_verifies_real_batch_proofs_and_rejects_forgeri
     assert!(
         !CanonicalZkFoldVerifier::new()
             .with_proof_commitment(zero_leading_commit)
-            .verify_state_proof(epoch, &batch_proof.new_state_root, 5, &zero_leading_commit)
+            .verify_state_proof(
+                epoch,
+                &prover,
+                &batch_proof.new_state_root,
+                5,
+                0,
+                None,
+                &zero_leading_commit,
+            )
     );
     let exact_commit_verifier =
         CanonicalZkFoldVerifier::with_expected_state_root(batch_proof.new_state_root)
             .with_proof_commitment(zero_leading_commit);
     assert!(exact_commit_verifier.verify_state_proof(
         epoch,
+        &prover,
         &batch_proof.new_state_root,
         5,
+        0,
+        None,
         &zero_leading_commit,
     ));
     // Unbacked `verified_tx_count = 10_000` with insufficient zero bits fails even with exact commitment.
@@ -2546,8 +2566,11 @@ fn c01_canonical_zk_fold_verifier_verifies_real_batch_proofs_and_rejects_forgeri
             .with_proof_commitment(low_bits_commit);
     assert!(!low_commit_verifier.verify_state_proof(
         epoch,
+        &prover,
         &batch_proof.new_state_root,
         10_000,
+        0,
+        None,
         &low_bits_commit,
     ));
 
@@ -2564,8 +2587,11 @@ fn c01_canonical_zk_fold_verifier_verifies_real_batch_proofs_and_rejects_forgeri
     let verifier = CanonicalZkFoldVerifier::from_share_proof(share_proof.clone()).expect("valid");
     assert!(verifier.verify_state_proof(
         epoch,
+        &prover,
         &share_proof.batch_proof.new_state_root,
         5,
+        0,
+        None,
         &share_proof.proof_digest,
     ));
 
@@ -2590,6 +2616,8 @@ fn c01_canonical_zk_fold_verifier_verifies_real_batch_proofs_and_rejects_forgeri
         reward: None,
         vrf_anchor: [0u8; 32],
         shard_id: 0,
+        extra_nonce: 0,
+        release_digest: None,
     };
 
     // Default verifier rejects bare share without real STARK batch proof, while
@@ -2652,6 +2680,8 @@ fn c07_unauthenticated_edge_relay_flood_and_u32_max_spam_are_rejected() {
         reward: None,
         vrf_anchor: [0u8; 32],
         shard_id: 0,
+        extra_nonce: 0,
+        release_digest: None,
     };
     assert!(!forged_max.has_canonical_edge_relay_id());
 
@@ -3072,18 +3102,26 @@ fn pc09_and_a2_low03_zk_reclaims_unreserved_cpu_slots_and_zero_bps_grants_zero_s
 fn canonical_zk_fold_verifier_registers_multiple_distinct_batch_proofs() {
     let epoch = EpochId(2);
     let seed = domain_hash("TEST.MULTI_ZK", &[b"seed"]);
+    let worker_a = Address::from_bytes([0x31; 32]);
+    let worker_b = Address::from_bytes([0x32; 32]);
     let bp_a = ZkFoldBatchProof::prove(
         epoch,
+        worker_a,
         seed,
         Hash32([0x11; 32]),
         &[Hash32([0xa1; 32]), Hash32([0xa2; 32])],
+        0,
+        None,
     )
     .expect("batch proof A");
     let bp_b = ZkFoldBatchProof::prove(
         epoch,
+        worker_b,
         seed,
         Hash32([0x22; 32]),
         &[Hash32([0xb1; 32]), Hash32([0xb2; 32]), Hash32([0xb3; 32])],
+        0,
+        None,
     )
     .expect("batch proof B");
 
@@ -3099,7 +3137,7 @@ fn canonical_zk_fold_verifier_registers_multiple_distinct_batch_proofs() {
     let sh_a = ComputeShare::new_zk_prover_share_with_difficulty(
         epoch,
         &seed,
-        Address::from_bytes([0x31; 32]),
+        worker_a,
         None,
         vec![],
         bp_a.verified_tx_count,
@@ -3109,7 +3147,7 @@ fn canonical_zk_fold_verifier_registers_multiple_distinct_batch_proofs() {
     let sh_b = ComputeShare::new_zk_prover_share_with_difficulty(
         epoch,
         &seed,
-        Address::from_bytes([0x32; 32]),
+        worker_b,
         None,
         vec![],
         bp_b.verified_tx_count,
@@ -3131,21 +3169,35 @@ fn ra1_h1_submit_verified_zk_share_enforces_epoch_seed_custom_verifier_and_pinni
     let txs_a = vec![Hash32([0xa1; 32]), Hash32([0xa2; 32]), Hash32([0xa3; 32])];
     let txs_b = vec![Hash32([0xb1; 32]), Hash32([0xb2; 32]), Hash32([0xb3; 32])];
     let prover = Address::from_bytes([0x61; 32]);
+    let prover_wrong_seed = Address::from_bytes([0x62; 32]);
+    let prover_other_prev = Address::from_bytes([0x63; 32]);
+    let prover_other_txs = Address::from_bytes([0x64; 32]);
     let cfg = PoncVmConfig::devnet_profile();
 
-    let batch_real = ZkFoldBatchProof::prove(epoch, real_seed, prev_a, &txs_a).expect("real batch");
-    let batch_wrong_seed =
-        ZkFoldBatchProof::prove(epoch, wrong_seed, prev_a, &txs_a).expect("wrong-seed batch");
+    let batch_real = ZkFoldBatchProof::prove(epoch, prover, real_seed, prev_a, &txs_a, 0, None)
+        .expect("real batch");
+    let batch_wrong_seed = ZkFoldBatchProof::prove(
+        epoch,
+        prover_wrong_seed,
+        wrong_seed,
+        prev_a,
+        &txs_a,
+        0,
+        None,
+    )
+    .expect("wrong-seed batch");
     let batch_other_prev =
-        ZkFoldBatchProof::prove(epoch, real_seed, prev_b, &txs_a).expect("other-prev batch");
+        ZkFoldBatchProof::prove(epoch, prover_other_prev, real_seed, prev_b, &txs_a, 0, None)
+            .expect("other-prev batch");
     let batch_other_txs =
-        ZkFoldBatchProof::prove(epoch, real_seed, prev_a, &txs_b).expect("other-txs batch");
+        ZkFoldBatchProof::prove(epoch, prover_other_txs, real_seed, prev_a, &txs_b, 0, None)
+            .expect("other-txs batch");
 
-    let build_share = |seed: &Hash32, bp: &ZkFoldBatchProof, author_tag: u8| {
+    let build_share = |seed: &Hash32, bp: &ZkFoldBatchProof, author: Address| {
         ComputeShare::new_zk_prover_share_with_difficulty(
             epoch,
             seed,
-            Address::from_bytes([author_tag; 32]),
+            author,
             None,
             vec![],
             bp.verified_tx_count,
@@ -3156,7 +3208,7 @@ fn ra1_h1_submit_verified_zk_share_enforces_epoch_seed_custom_verifier_and_pinni
 
     // (i) Precomputed ZkFoldBatchProof built under a different epoch_seed MUST be rejected!
     let mut dag = EpochShareDag::new(epoch, real_seed, 1, cfg).with_recursive_zk(true);
-    let share_for_wrong_seed_batch = build_share(&real_seed, &batch_wrong_seed, 0x62);
+    let share_for_wrong_seed_batch = build_share(&real_seed, &batch_wrong_seed, prover_wrong_seed);
     assert_eq!(
         dag.submit_verified_zk_share(share_for_wrong_seed_batch, &batch_wrong_seed),
         Err(ShareError::InvalidZkProof),
@@ -3166,7 +3218,7 @@ fn ra1_h1_submit_verified_zk_share_enforces_epoch_seed_custom_verifier_and_pinni
 
     // (ii) Explicitly installed RejectAllZkStateVerifier (via with_zk_verifier OR set_zk_verifier)
     //      MUST NOT be silently bypassed by submit_verified_zk_share!
-    let real_share = build_share(&real_seed, &batch_real, 0x61);
+    let real_share = build_share(&real_seed, &batch_real, prover);
     let mut reject_dag = EpochShareDag::new(epoch, real_seed, 1, cfg)
         .with_recursive_zk(true)
         .with_zk_verifier(Arc::new(RejectAllZkStateVerifier));
@@ -3202,8 +3254,8 @@ fn ra1_h1_submit_verified_zk_share_enforces_epoch_seed_custom_verifier_and_pinni
         .with_recursive_zk(true)
         .with_expected_prev_state_root(prev_a)
         .with_expected_tx_batch_root(batch_real.tx_batch_root);
-    let share_other_prev = build_share(&real_seed, &batch_other_prev, 0x63);
-    let share_other_txs = build_share(&real_seed, &batch_other_txs, 0x64);
+    let share_other_prev = build_share(&real_seed, &batch_other_prev, prover_other_prev);
+    let share_other_txs = build_share(&real_seed, &batch_other_txs, prover_other_txs);
     assert_eq!(
         dag_pinned.submit_verified_zk_share(share_other_prev, &batch_other_prev),
         Err(ShareError::InvalidZkProof),
@@ -3223,7 +3275,7 @@ fn ra1_h1_submit_verified_zk_share_enforces_epoch_seed_custom_verifier_and_pinni
 
     // Default fail-closed verifier is restored after submit_verified_zk_share: bare unverified
     // share for another author still fails closed!
-    let unverified_share = build_share(&real_seed, &batch_real, 0x65);
+    let unverified_share = build_share(&real_seed, &batch_real, Address::from_bytes([0x65; 32]));
     assert_eq!(
         dag_pinned.submit_share(unverified_share),
         Err(ShareError::InvalidZkProof)
@@ -3245,7 +3297,8 @@ fn ra1_h1_submit_verified_zk_share_enforces_epoch_seed_custom_verifier_and_pinni
     assert!(!v_seed.register_verified_batch_proof(batch_other_txs.clone()));
 
     let share_proof_wrong_seed =
-        ZkFoldShareProof::prove_and_mine(batch_wrong_seed, prover, 0, MIN_ZK_ZERO_BITS).unwrap();
+        ZkFoldShareProof::prove_and_mine(batch_wrong_seed, prover_wrong_seed, 0, MIN_ZK_ZERO_BITS)
+            .unwrap();
     assert!(!v_seed.register_share_proof(share_proof_wrong_seed));
 
     assert!(v_seed.register_verified_batch_proof(batch_real.clone()));
@@ -3255,8 +3308,11 @@ fn ra1_h1_submit_verified_zk_share_enforces_epoch_seed_custom_verifier_and_pinni
     };
     assert!(v_seed.verify_state_proof(
         epoch,
+        &prover,
         &batch_real.new_state_root,
         batch_real.verified_tx_count,
+        0,
+        None,
         &share_digest,
     ));
 
@@ -3265,24 +3321,33 @@ fn ra1_h1_submit_verified_zk_share_enforces_epoch_seed_custom_verifier_and_pinni
     v_tightened.expected_epoch_seed = Some(wrong_seed);
     assert!(!v_tightened.verify_state_proof(
         epoch,
+        &prover,
         &batch_real.new_state_root,
         batch_real.verified_tx_count,
+        0,
+        None,
         &share_digest,
     ));
     let mut v_tightened_prev = v_seed.clone();
     v_tightened_prev.expected_prev_state_root = Some(prev_b);
     assert!(!v_tightened_prev.verify_state_proof(
         epoch,
+        &prover,
         &batch_real.new_state_root,
         batch_real.verified_tx_count,
+        0,
+        None,
         &share_digest,
     ));
     let mut v_tightened_tx = v_seed;
     v_tightened_tx.expected_tx_batch_root = Some(batch_other_txs.tx_batch_root);
     assert!(!v_tightened_tx.verify_state_proof(
         epoch,
+        &prover,
         &batch_real.new_state_root,
         batch_real.verified_tx_count,
+        0,
+        None,
         &share_digest,
     ));
 }
@@ -3330,6 +3395,8 @@ fn ra1_l1_precheck_share_header_enforces_max_tx_count_and_tx_scaled_difficulty()
         reward: None,
         vrf_anchor: [0u8; 32],
         shard_id: 0,
+        extra_nonce: 0,
+        release_digest: None,
     };
     assert_eq!(
         dag.precheck_share_header(&share_over),
@@ -3496,4 +3563,855 @@ fn ra1_l2_submit_verified_edge_relay_share_rolls_back_commitment_on_submit_error
         Err(ShareError::UnauthenticatedEdgeRelay)
     );
     assert_eq!(dag.edge_relay_commitments(), vec![(relay_addr, 2, root_1)]);
+}
+
+#[test]
+fn s2_23_and_s2_41_extended_128bit_nonces_high_caps_and_release_digest_binding() {
+    // 1. S2-2.3: Raised 1M/1B-node x 1,000-year difficulty ceilings.
+    assert_eq!(MAX_ZK_ZERO_BITS, 120);
+    assert_eq!(EDGE_RELAY_POW_MAX_ZERO_BITS, 64);
+    assert_eq!(effective_zk_min_zero_bits(120 * DIFFICULTY_Q8_ONE_BIT), 116);
+    assert_eq!(effective_zk_min_zero_bits(200 * DIFFICULTY_Q8_ONE_BIT), 120);
+    assert_eq!(
+        effective_edge_relay_pow_bits(60 * DIFFICULTY_Q8_ONE_BIT),
+        58
+    );
+    assert_eq!(
+        effective_edge_relay_pow_bits(100 * DIFFICULTY_Q8_ONE_BIT),
+        64
+    );
+
+    let epoch = EpochId(42);
+    let seed = domain_hash("TEST.EXT_NONCE.RELEASE", &[b"ep42"]);
+    let cfg = PoncVmConfig::devnet_profile();
+    let miner = Address::from_bytes([0x51; 32]);
+
+    // 2. S2-2.3: Mining & verifying across the u64::MAX -> (extra_nonce=1, nonce=0) boundary.
+    let boundary_start = u128::from(u64::MAX).wrapping_sub(2);
+    let mut cursor = boundary_start;
+    let hi_share = loop {
+        let (found, next) = ComputeShare::try_mine_cpu_share_budget_128(
+            epoch,
+            &seed,
+            miner,
+            None,
+            vec![],
+            cursor,
+            32,
+            0,
+            DIFFICULTY_Q8_ONE_BIT,
+            &cfg,
+        );
+        cursor = next;
+        if let Some(sh) = found
+            && sh.extra_nonce == 1
+        {
+            break sh;
+        }
+    };
+    assert_eq!(hi_share.extra_nonce, 1);
+    assert!(hi_share.full_nonce_u128().unwrap() > u128::from(u64::MAX));
+    assert!(hi_share.has_canonical_id());
+    assert_eq!(hi_share.id, hi_share.share_id());
+
+    // Tampering `extra_nonce` breaks both canonical ID and VM digest verification.
+    let mut bad_extra = hi_share.clone();
+    bad_extra.extra_nonce = 0;
+    assert!(!bad_extra.has_canonical_id());
+    let mut dag = EpochShareDag::new(epoch, seed, 1, cfg);
+    assert_eq!(dag.submit_share(bad_extra), Err(ShareError::IdMismatch));
+
+    // Submitting a recomputed-ID share with wrong `extra_nonce` fails VM digest check.
+    let mut forged_extra = hi_share.clone();
+    forged_extra.extra_nonce = 2;
+    forged_extra.id = forged_extra.share_id();
+    assert_eq!(
+        dag.submit_share(forged_extra),
+        Err(ShareError::InvalidDigest)
+    );
+
+    // Valid extra_nonce=1 share submits cleanly, and a distinct extra_nonce=0 share with the same
+    // low u64 nonce is NOT falsely flagged as a duplicate nonce!
+    let WorkProof::CpuVm {
+        nonce: hi_low_nonce,
+        ..
+    } = hi_share.work
+    else {
+        panic!("expected CpuVm");
+    };
+    assert_eq!(dag.submit_share(hi_share.clone()), Ok(()));
+    // Re-submitting same (author, extra_nonce=1, nonce) is rejected as duplicate.
+    assert_eq!(
+        dag.submit_share(hi_share.clone()),
+        Err(ShareError::DuplicateShare(hi_share.id))
+    );
+
+    // 3. S2-2.3: 128-bit ZK-fold nonce space with extra_nonce > 0 verifies cleanly.
+    let root = Hash32([0x99; 32]);
+    let mut zk_n = (1u128 << 64) | 7;
+    let zk_hi = loop {
+        if let Some(sh) = ComputeShare::try_zk_prover_share_at_nonce_128_with_difficulty(
+            epoch,
+            &seed,
+            miner,
+            None,
+            vec![],
+            1,
+            root,
+            zk_n,
+            MIN_ZK_ZERO_BITS,
+        ) {
+            break sh;
+        }
+        zk_n += 1;
+    };
+    assert_eq!(zk_hi.extra_nonce, 1);
+    assert!(zk_hi.has_canonical_id());
+    let mut zk_dag = EpochShareDag::new(epoch, seed, 1, cfg)
+        .with_recursive_zk(true)
+        .with_zk_verifier(accept_all_zk());
+    assert_eq!(zk_dag.submit_share(zk_hi.clone()), Ok(()));
+    assert_eq!(
+        zk_dag.submit_share(zk_hi.clone()),
+        Err(ShareError::DuplicateShare(zk_hi.id))
+    );
+
+    // 4. S2-4.1 + EX-03: `release_digest` is bound directly into BOTH the PoNC/ZK-fold PoW digest
+    //    AND `ComputeShare::share_id()`. Post-mining mutation (even after recomputing `share.id`)
+    //    MUST fail `verify_work` and `EpochShareDag::submit_share`!
+    let rel_hash = Hash32([0xab; 32]);
+    let rel_hash_2 = Hash32([0xcd; 32]);
+    let miner_b = Address::from_bytes([0x52; 32]);
+    let base_share =
+        ComputeShare::mine_cpu_share(epoch, &seed, miner_b, None, vec![], hi_low_nonce, 1, &cfg);
+    assert_eq!(base_share.release_digest, None);
+    assert!(base_share.verify_work(&seed, &cfg));
+
+    // Mining with `Some(rel_hash)` binds `rel_hash` into the PoNC VM work digest and share ID.
+    let with_rel = ComputeShare::mine_cpu_share_with_release_digest(
+        epoch,
+        &seed,
+        miner_b,
+        None,
+        vec![],
+        hi_low_nonce,
+        0,
+        Some(rel_hash),
+        1,
+        &cfg,
+    );
+    assert_eq!(with_rel.release_digest, Some(rel_hash));
+    assert_ne!(with_rel.id, base_share.id);
+    assert!(with_rel.has_canonical_id());
+    assert!(with_rel.verify_work(&seed, &cfg));
+
+    // EX-03: Swapping `release_digest` without updating `id` is rejected as IdMismatch.
+    let mut tampered_rel = with_rel.clone();
+    tampered_rel.release_digest = Some(rel_hash_2);
+    assert!(!tampered_rel.has_canonical_id());
+    assert!(!tampered_rel.verify_work(&seed, &cfg));
+    assert_eq!(
+        dag.submit_share(tampered_rel.clone()),
+        Err(ShareError::IdMismatch)
+    );
+
+    // EX-03: Swapping `release_digest` AND recomputing `share.id` MUST STILL FAIL PoW verification!
+    tampered_rel.id = tampered_rel.share_id();
+    assert!(tampered_rel.has_canonical_id());
+    assert!(!tampered_rel.verify_work(&seed, &cfg));
+    assert_eq!(
+        dag.submit_share(tampered_rel),
+        Err(ShareError::InvalidDigest)
+    );
+
+    // EX-03: Attaching `release_digest` to an already-mined `None` share + recomputing `id` fails!
+    let mut hijacked_base = base_share.clone();
+    hijacked_base.release_digest = Some(rel_hash);
+    hijacked_base.id = hijacked_base.share_id();
+    assert!(!hijacked_base.verify_work(&seed, &cfg));
+    assert_eq!(
+        dag.submit_share(hijacked_base),
+        Err(ShareError::InvalidDigest)
+    );
+
+    // EX-03: Stripping `release_digest` (both without and with recomputed `id`) fails!
+    let mut stripped_rel = with_rel.clone();
+    stripped_rel.release_digest = None;
+    assert!(!stripped_rel.has_canonical_id());
+    assert_eq!(
+        dag.submit_share(stripped_rel.clone()),
+        Err(ShareError::IdMismatch)
+    );
+    stripped_rel.id = stripped_rel.share_id();
+    assert!(!stripped_rel.verify_work(&seed, &cfg));
+    assert_eq!(
+        dag.submit_share(stripped_rel),
+        Err(ShareError::InvalidDigest)
+    );
+
+    // Chaining `with_vrf_anchor_and_shard` onto a share mined with `release_digest` preserves PoW.
+    let anchored_with_rel = with_rel.with_vrf_anchor_and_shard([0x33; 32], 2);
+    assert_eq!(anchored_with_rel.release_digest, Some(rel_hash));
+    assert!(anchored_with_rel.has_canonical_id());
+    assert!(anchored_with_rel.verify_work(&seed, &cfg));
+    assert_eq!(dag.submit_share(anchored_with_rel), Ok(()));
+
+    // EX-03: Exact same PoW-binding enforcement for `RecursiveZkState` shares!
+    let zk_with_rel = ComputeShare::new_zk_prover_share_with_difficulty_and_release_digest(
+        epoch,
+        &seed,
+        miner_b,
+        None,
+        vec![],
+        1,
+        root,
+        0,
+        Some(rel_hash),
+        MIN_ZK_ZERO_BITS,
+    );
+    assert_eq!(zk_with_rel.release_digest, Some(rel_hash));
+    assert!(zk_with_rel.verify_work(&seed, &cfg));
+
+    let mut zk_swapped_rel = zk_with_rel.clone();
+    zk_swapped_rel.release_digest = Some(rel_hash_2);
+    zk_swapped_rel.id = zk_swapped_rel.share_id();
+    assert!(zk_swapped_rel.has_canonical_id());
+    assert!(!zk_swapped_rel.verify_work(&seed, &cfg));
+    assert_eq!(
+        zk_dag.submit_share(zk_swapped_rel),
+        Err(ShareError::InvalidDigest)
+    );
+
+    let mut zk_stripped_rel = zk_with_rel.clone();
+    zk_stripped_rel.release_digest = None;
+    zk_stripped_rel.id = zk_stripped_rel.share_id();
+    assert!(!zk_stripped_rel.verify_work(&seed, &cfg));
+    assert_eq!(
+        zk_dag.submit_share(zk_stripped_rel),
+        Err(ShareError::InvalidDigest)
+    );
+
+    let mut fresh_zk_dag = EpochShareDag::new(epoch, seed, 1, cfg)
+        .with_recursive_zk(true)
+        .with_zk_verifier(accept_all_zk());
+    let mut zk_hijacked_none = zk_hi;
+    zk_hijacked_none.release_digest = Some(rel_hash);
+    zk_hijacked_none.id = zk_hijacked_none.share_id();
+    assert!(!zk_hijacked_none.verify_work(&seed, &cfg));
+    assert_eq!(
+        fresh_zk_dag.submit_share(zk_hijacked_none),
+        Err(ShareError::InvalidDigest)
+    );
+
+    assert_eq!(zk_dag.submit_share(zk_with_rel), Ok(()));
+
+    // EdgeRelay shares MUST reject non-None `release_digest` and non-zero `extra_nonce`.
+    let relay_addr = Address::from_bytes([0x53; 32]);
+    let relay_share = ComputeShare::mine_edge_relay_share(
+        epoch,
+        &seed,
+        relay_addr,
+        vec![],
+        5,
+        Hash32([0x77; 32]),
+        EDGE_RELAY_POW_MIN_ZERO_BITS,
+    )
+    .unwrap();
+    let mut relay_dag = EpochShareDag::new(epoch, seed, 1, cfg)
+        .with_edge_relay(true)
+        .with_eligible_edge_relays([relay_addr]);
+    let mut relay_with_rel = relay_share.clone();
+    relay_with_rel.release_digest = Some(rel_hash);
+    relay_with_rel.id = relay_with_rel.share_id();
+    assert!(!relay_with_rel.has_canonical_edge_relay_id());
+    assert_eq!(
+        relay_dag.submit_share(relay_with_rel),
+        Err(ShareError::UnboundSignalBits)
+    );
+    let mut relay_with_extra = relay_share;
+    relay_with_extra.extra_nonce = 1;
+    relay_with_extra.id = relay_with_extra.share_id();
+    assert!(!relay_with_extra.has_canonical_edge_relay_id());
+    assert_eq!(
+        relay_dag.submit_share(relay_with_extra),
+        Err(ShareError::InvalidDigest)
+    );
+}
+
+#[test]
+fn md04_and_ex03_zk_fold_share_proof_extra_nonce_rollover_and_release_digest_in_canonical_verifier()
+{
+    let epoch = EpochId(19);
+    let seed = domain_hash("TEST.MD04.EX03", &[b"ep19"]);
+    let prev_root = domain_hash("TEST.MD04.PREV", &[b"prev"]);
+    let prover = Address::from_bytes([0x73; 32]);
+    let rel_digest = Hash32([0xee; 32]);
+    let wrong_rel_digest = Hash32([0xef; 32]);
+    let txs = [
+        domain_hash("TEST.MD04.TX", &[b"0"]),
+        domain_hash("TEST.MD04.TX", &[b"1"]),
+    ];
+    let batch = ZkFoldBatchProof::prove(epoch, prover, seed, prev_root, &txs, 0, Some(rel_digest))
+        .expect("Suite-0x02 batch proof succeeds");
+
+    // 1. Start right at `u64::MAX` so mining MUST roll over `zk_nonce == u64::MAX` into
+    //    `extra_nonce = 1` instead of looping infinitely inside the low 64-bit space (`MD-04`).
+    let start_128 = u128::from(u64::MAX);
+    // Pairing a batch bound to `Some(rel_digest)` with `None` or `Some(wrong_rel_digest)` fails!
+    assert!(
+        ZkFoldShareProof::prove_and_mine_128_bounded(
+            batch.clone(),
+            prover,
+            0,
+            None,
+            MIN_ZK_ZERO_BITS,
+            0,
+            1_000,
+        )
+        .is_none()
+    );
+    assert!(
+        ZkFoldShareProof::prove_and_mine_128_bounded(
+            batch.clone(),
+            prover,
+            0,
+            Some(wrong_rel_digest),
+            MIN_ZK_ZERO_BITS,
+            0,
+            1_000,
+        )
+        .is_none()
+    );
+    let share_proof = ZkFoldShareProof::prove_and_mine_128_bounded(
+        batch.clone(),
+        prover,
+        0,
+        Some(rel_digest),
+        MIN_ZK_ZERO_BITS,
+        start_128,
+        100_000,
+    )
+    .expect("bounded 128-bit ZK share mining must succeed across u64::MAX -> extra_nonce=1");
+    assert_eq!(
+        share_proof.extra_nonce, 1,
+        "mining from u64::MAX must advance extra_nonce to 1"
+    );
+    assert_eq!(share_proof.release_digest, Some(rel_digest));
+    assert!(share_proof.full_nonce_u128() > u128::from(u64::MAX));
+    assert!(share_proof.verify(MIN_ZK_ZERO_BITS));
+
+    // Tampering `extra_nonce` or `release_digest` breaks verification immediately.
+    let mut bad_extra = share_proof.clone();
+    bad_extra.extra_nonce = 0;
+    assert!(!bad_extra.verify(MIN_ZK_ZERO_BITS));
+
+    let mut bad_rel = share_proof.clone();
+    bad_rel.release_digest = Some(wrong_rel_digest);
+    assert!(!bad_rel.verify(MIN_ZK_ZERO_BITS));
+
+    let mut stripped_rel = share_proof.clone();
+    stripped_rel.release_digest = None;
+    assert!(!stripped_rel.verify(MIN_ZK_ZERO_BITS));
+
+    // Bounded guard returns `None` instead of looping forever when budget is exhausted or
+    // difficulty is impossible (> 255).
+    assert!(
+        ZkFoldShareProof::prove_and_mine_128_bounded(
+            batch.clone(),
+            prover,
+            0,
+            Some(rel_digest),
+            256,
+            0,
+            10,
+        )
+        .is_none()
+    );
+    assert!(
+        ZkFoldShareProof::prove_and_mine_128_bounded(
+            batch.clone(),
+            prover,
+            0,
+            Some(rel_digest),
+            64,
+            0,
+            4,
+        )
+        .is_none()
+    );
+
+    // 2. Registering the `extra_nonce = 1` + `release_digest` `ZkFoldShareProof` in
+    //    `CanonicalZkFoldVerifier` verifies cleanly, and submitting the corresponding
+    //    `ComputeShare` via `submit_verified_zk_share` succeeds while tampered `release_digest`
+    //    fails closed!
+    let mut verifier = CanonicalZkFoldVerifier::new()
+        .with_expected_epoch(epoch)
+        .with_expected_epoch_seed(seed)
+        .with_expected_prev_state_root(prev_root)
+        .with_expected_tx_batch_root(batch.tx_batch_root);
+    assert!(!verifier.register_share_proof(bad_extra));
+    assert!(!verifier.register_share_proof(bad_rel));
+    assert!(verifier.register_share_proof(share_proof.clone()));
+    assert!(verifier.verify_state_proof(
+        epoch,
+        &prover,
+        &batch.new_state_root,
+        batch.verified_tx_count,
+        0,
+        Some(&rel_digest),
+        &share_proof.proof_digest,
+    ));
+    assert!(!verifier.verify_state_proof(
+        epoch,
+        &prover,
+        &batch.new_state_root,
+        batch.verified_tx_count,
+        0,
+        Some(&wrong_rel_digest),
+        &share_proof.proof_digest,
+    ));
+    assert!(!verifier.verify_state_proof(
+        epoch,
+        &prover,
+        &batch.new_state_root,
+        batch.verified_tx_count,
+        0,
+        None,
+        &share_proof.proof_digest,
+    ));
+
+    let mut dag =
+        EpochShareDag::new(epoch, seed, 1, PoncVmConfig::devnet_profile()).with_recursive_zk(true);
+    let share_id = compute_share_id_v3_ext(
+        epoch,
+        &prover,
+        &[],
+        &share_proof.proof_digest,
+        0,
+        &[0u8; 32],
+        0,
+        share_proof.extra_nonce,
+        Some(&rel_digest),
+    );
+    let valid_share = ComputeShare {
+        id: share_id,
+        epoch,
+        author: prover,
+        parents: vec![],
+        work: WorkProof::RecursiveZkState {
+            verified_tx_count: batch.verified_tx_count,
+            zk_nonce: share_proof.zk_nonce,
+            state_root: batch.new_state_root,
+            proof_digest: share_proof.proof_digest,
+        },
+        verified_weight: canonical_zk_share_weight(
+            &share_proof.proof_digest,
+            batch.verified_tx_count,
+            dag.effective_zk_min_zero_bits(),
+        ),
+        signal_bits: 0,
+        reward: None,
+        vrf_anchor: [0u8; 32],
+        shard_id: 0,
+        extra_nonce: share_proof.extra_nonce,
+        release_digest: Some(rel_digest),
+    };
+    assert!(valid_share.verify_work(&seed, &PoncVmConfig::devnet_profile()));
+
+    let mut hijacked_share = valid_share.clone();
+    hijacked_share.release_digest = Some(wrong_rel_digest);
+    hijacked_share.id = hijacked_share.share_id();
+    assert_eq!(
+        dag.submit_verified_zk_share(hijacked_share, &batch),
+        Err(ShareError::InvalidZkProof)
+    );
+    assert_eq!(dag.submit_verified_zk_share(valid_share, &batch), Ok(()));
+    assert_eq!(dag.zk_share_count(), 1);
+}
+
+#[test]
+fn hi05_worker_bound_zk_fold_batch_proof_blocks_cross_worker_plagiarism_and_roundtrips_bytes() {
+    let epoch = EpochId(23);
+    let seed = domain_hash("TEST.HI05.WORKER_BIND", &[b"ep23"]);
+    let prev_root = domain_hash("TEST.HI05.PREV", &[b"prev"]);
+    let txs = [
+        domain_hash("TEST.HI05.TX", &[b"0"]),
+        domain_hash("TEST.HI05.TX", &[b"1"]),
+        domain_hash("TEST.HI05.TX", &[b"2"]),
+    ];
+    let worker_a = Address::from_bytes([0xa1; 32]);
+    let worker_b = Address::from_bytes([0xb2; 32]);
+    let reward_a = Address::from_bytes([0xc3; 32]);
+    let cfg = PoncVmConfig::devnet_profile();
+
+    // 1. Proving for Address::ZERO fails closed.
+    assert!(
+        ZkFoldBatchProof::prove(epoch, Address::ZERO, seed, prev_root, &txs, 0, None).is_none()
+    );
+
+    // 2. Honest prover `worker_A` proves a worker-bound Suite-0x02 STARK batch proof.
+    let batch_a = ZkFoldBatchProof::prove(epoch, worker_a, seed, prev_root, &txs, 0, None)
+        .expect("honest worker_A batch proof succeeds");
+    assert_eq!(batch_a.worker, worker_a);
+    assert!(batch_a.verify());
+    assert!(batch_a.verify_for_worker(&worker_a));
+    assert!(batch_a.verify_bound(&worker_a, 0, None));
+    assert!(!batch_a.verify_for_worker(&worker_b));
+    assert!(!batch_a.verify_for_worker(&Address::ZERO));
+
+    // Binary codec round-trip & hostile decode rejection.
+    let encoded = batch_a.to_bytes().expect("to_bytes succeeds");
+    let decoded = ZkFoldBatchProof::from_bytes(&encoded).expect("from_bytes succeeds");
+    assert_eq!(decoded, batch_a);
+    assert!(decoded.verify());
+    let mut trailing = encoded.clone();
+    trailing.push(0);
+    assert!(ZkFoldBatchProof::from_bytes(&trailing).is_none());
+    let mut zero_worker_wire = encoded;
+    zero_worker_wire[13..45].fill(0);
+    assert!(ZkFoldBatchProof::from_bytes(&zero_worker_wire).is_none());
+
+    // 3. Re-labeling `batch_a.worker` to `worker_B` or `Address::ZERO` breaks STARK verification!
+    let mut forged_for_b = batch_a.clone();
+    forged_for_b.worker = worker_b;
+    assert!(
+        !forged_for_b.verify(),
+        "plagiarized ZkFoldBatchProof with worker_A STARK bytes relabeled to worker_B MUST fail verify()"
+    );
+    assert!(!forged_for_b.verify_for_worker(&worker_b));
+    let mut forged_zero = batch_a.clone();
+    forged_zero.worker = Address::ZERO;
+    assert!(!forged_zero.verify());
+
+    // ZkFoldShareProof refuses to pair worker_B with worker_A's batch proof.
+    assert!(
+        ZkFoldShareProof::prove_and_mine(batch_a.clone(), worker_b, 0, MIN_ZK_ZERO_BITS).is_none()
+    );
+
+    // 4. Sybil attacker `worker_B` mines its own cheap 8-round SHA-256 `proof_digest` over
+    //    `worker_A`'s exact `(epoch, new_state_root, verified_tx_count)` and tries to plagiarize
+    //    `batch_a` across `CanonicalZkFoldVerifier` AND `EpochShareDag::submit_verified_zk_share`!
+    let share_a = ComputeShare::new_zk_prover_share_with_difficulty(
+        epoch,
+        &seed,
+        worker_a,
+        None,
+        vec![],
+        batch_a.verified_tx_count,
+        batch_a.new_state_root,
+        min_zk_zero_bits_for_tx_count(batch_a.verified_tx_count),
+    );
+    let plagiarized_share_b = ComputeShare::new_zk_prover_share_with_difficulty(
+        epoch,
+        &seed,
+        worker_b,
+        None,
+        vec![],
+        batch_a.verified_tx_count,
+        batch_a.new_state_root,
+        min_zk_zero_bits_for_tx_count(batch_a.verified_tx_count),
+    );
+    let digest_a = match share_a.work {
+        WorkProof::RecursiveZkState { proof_digest, .. } => proof_digest,
+        _ => unreachable!(),
+    };
+    let digest_b = match plagiarized_share_b.work {
+        WorkProof::RecursiveZkState { proof_digest, .. } => proof_digest,
+        _ => unreachable!(),
+    };
+
+    // Multi-proof `CanonicalZkFoldVerifier` (indexed by `(epoch, worker, signal_bits, release_digest, state_root, tx_count)`):
+    let mut multi_verifier = CanonicalZkFoldVerifier::new().with_expected_epoch(epoch);
+    assert!(!multi_verifier.register_verified_batch_proof(forged_for_b.clone()));
+    assert!(multi_verifier.register_verified_batch_proof(batch_a.clone()));
+    assert!(multi_verifier.verify_state_proof(
+        epoch,
+        &worker_a,
+        &batch_a.new_state_root,
+        batch_a.verified_tx_count,
+        0,
+        None,
+        &digest_a,
+    ));
+    assert!(
+        !multi_verifier.verify_state_proof(
+            epoch,
+            &worker_b,
+            &batch_a.new_state_root,
+            batch_a.verified_tx_count,
+            0,
+            None,
+            &digest_b,
+        ),
+        "CanonicalZkFoldVerifier multi-proof map MUST NOT let worker_B plagiarize worker_A's batch proof"
+    );
+
+    // Single-proof `CanonicalZkFoldVerifier::from_batch_proof`:
+    let single_verifier = CanonicalZkFoldVerifier::from_batch_proof(batch_a.clone()).unwrap();
+    assert!(single_verifier.verify_state_proof(
+        epoch,
+        &worker_a,
+        &batch_a.new_state_root,
+        batch_a.verified_tx_count,
+        0,
+        None,
+        &digest_a,
+    ));
+    assert!(!single_verifier.verify_state_proof(
+        epoch,
+        &worker_b,
+        &batch_a.new_state_root,
+        batch_a.verified_tx_count,
+        0,
+        None,
+        &digest_b,
+    ));
+
+    // `EpochShareDag` with `multi_verifier` installed: accepts `share_a`, rejects `plagiarized_share_b`!
+    let mut multi_dag = EpochShareDag::new(epoch, seed, 1, cfg)
+        .with_recursive_zk(true)
+        .with_zk_verifier(Arc::new(multi_verifier));
+    assert_eq!(
+        multi_dag.submit_share(plagiarized_share_b.clone()),
+        Err(ShareError::InvalidZkProof)
+    );
+    assert_eq!(multi_dag.submit_share(share_a.clone()), Ok(()));
+    assert_eq!(multi_dag.zk_share_count(), 1);
+
+    // `EpochShareDag::submit_verified_zk_share`: rejects `worker_B` replaying `batch_a` (both raw
+    // and forged-worker), and accepts honest `worker_A`!
+    let mut direct_dag = EpochShareDag::new(epoch, seed, 1, cfg).with_recursive_zk(true);
+    assert_eq!(
+        direct_dag.submit_verified_zk_share(plagiarized_share_b.clone(), &batch_a),
+        Err(ShareError::InvalidZkProof)
+    );
+    assert_eq!(
+        direct_dag.submit_verified_zk_share(plagiarized_share_b, &forged_for_b),
+        Err(ShareError::InvalidZkProof)
+    );
+    assert_eq!(
+        direct_dag.submit_verified_zk_share(share_a, &batch_a),
+        Ok(())
+    );
+    assert_eq!(direct_dag.zk_share_count(), 1);
+
+    // 5. Reward-bound worker binding (`share_worker(&author, Some(&reward))`):
+    let reward_worker = share_worker(&worker_a, Some(&reward_a));
+    assert_ne!(reward_worker, worker_a);
+    let reward_batch =
+        ZkFoldBatchProof::prove(epoch, reward_worker, seed, prev_root, &txs, 0, None)
+            .expect("reward-bound worker proof succeeds");
+    let reward_share = ComputeShare::new_zk_prover_share_with_difficulty(
+        epoch,
+        &seed,
+        worker_a,
+        Some(reward_a),
+        vec![],
+        reward_batch.verified_tx_count,
+        reward_batch.new_state_root,
+        min_zk_zero_bits_for_tx_count(reward_batch.verified_tx_count),
+    );
+    // Unbound `worker_a` (reward = None) CANNOT use `reward_batch`, and `reward_share` CANNOT use `batch_a`!
+    let mut reward_dag = EpochShareDag::new(epoch, seed, 1, cfg).with_recursive_zk(true);
+    assert_eq!(
+        reward_dag.submit_verified_zk_share(reward_share.clone(), &batch_a),
+        Err(ShareError::InvalidZkProof)
+    );
+    assert_eq!(
+        reward_dag.submit_verified_zk_share(reward_share, &reward_batch),
+        Ok(())
+    );
+}
+
+#[test]
+fn ra2_high_02_relayer_cannot_tamper_signal_bits_or_release_digest_to_hijack_zk_vote_or_weight_cap()
+{
+    let epoch = EpochId(29);
+    let seed = domain_hash("TEST.RA2_HIGH_02.SEED", &[b"ep29"]);
+    let prev_root = domain_hash("TEST.RA2_HIGH_02.PREV", &[b"prev"]);
+    let txs = [
+        domain_hash("TEST.RA2_HIGH_02.TX", &[b"0"]),
+        domain_hash("TEST.RA2_HIGH_02.TX", &[b"1"]),
+    ];
+    let author = Address::from_bytes([0xd1; 32]);
+    let reward = Address::from_bytes([0xd2; 32]);
+    let worker = share_worker(&author, Some(&reward));
+    let honest_signal_bits: u32 = 0b0001;
+    let hijacked_signal_bits: u32 = 0b0010;
+    let honest_release = Some(Hash32([0x5a; 32]));
+    let hijacked_release = Some(Hash32([0x6b; 32]));
+    let cfg = PoncVmConfig::devnet_profile();
+
+    // 1. Honest prover generates a real Suite-0x02 STARK bound to `(worker, honest_signal_bits,
+    //    honest_release)`.
+    let honest_batch = ZkFoldBatchProof::prove(
+        epoch,
+        worker,
+        seed,
+        prev_root,
+        &txs,
+        honest_signal_bits,
+        honest_release,
+    )
+    .expect("honest share-bound ZkFoldBatchProof proves");
+    assert_eq!(honest_batch.signal_bits, honest_signal_bits);
+    assert_eq!(honest_batch.release_digest, honest_release);
+    assert!(honest_batch.verify());
+    assert!(honest_batch.verify_bound(&worker, honest_signal_bits, honest_release.as_ref()));
+    assert!(!honest_batch.verify_bound(&worker, hijacked_signal_bits, honest_release.as_ref()));
+    assert!(!honest_batch.verify_bound(&worker, honest_signal_bits, hijacked_release.as_ref()));
+    assert!(!honest_batch.verify_bound(&worker, honest_signal_bits, None));
+
+    // Binary v3 round-trip preserves `(signal_bits, release_digest)` and rejects retired v2 or
+    // invalid Option tag bytes.
+    let wire = honest_batch.to_bytes().expect("v3 to_bytes");
+    assert_eq!(
+        ZkFoldBatchProof::from_bytes(&wire),
+        Some(honest_batch.clone())
+    );
+    let mut retired_v2 = wire.clone();
+    retired_v2[4] = 2;
+    assert!(ZkFoldBatchProof::from_bytes(&retired_v2).is_none());
+    let mut bad_opt_tag = wire;
+    bad_opt_tag[4 + 1 + 8 + 32 + 4] = 2;
+    assert!(ZkFoldBatchProof::from_bytes(&bad_opt_tag).is_none());
+
+    // 2. Relayer tries to mutate `signal_bits` or `release_digest` on the proof struct directly:
+    //    Suite-0x02 Fiat-Shamir verification MUST fail!
+    let mut tampered_sig_batch = honest_batch.clone();
+    tampered_sig_batch.signal_bits = hijacked_signal_bits;
+    assert!(
+        !tampered_sig_batch.verify(),
+        "mutating signal_bits on ZkFoldBatchProof must break STARK verification"
+    );
+    assert_ne!(
+        tampered_sig_batch.transcript_digest(),
+        honest_batch.transcript_digest()
+    );
+
+    let mut tampered_rel_batch = honest_batch.clone();
+    tampered_rel_batch.release_digest = hijacked_release;
+    assert!(
+        !tampered_rel_batch.verify(),
+        "mutating release_digest on ZkFoldBatchProof must break STARK verification"
+    );
+    assert_ne!(
+        tampered_rel_batch.transcript_digest(),
+        honest_batch.transcript_digest()
+    );
+
+    let mut stripped_rel_batch = honest_batch.clone();
+    stripped_rel_batch.release_digest = None;
+    assert!(!stripped_rel_batch.verify());
+
+    // 3. Relayer keeps the EXACT SAME `(author, reward)` (same `worker`!), grinds a high-weight
+    //    `bonus_z = 12` (min_zk_zero_bits + 12 = 18 leading zero bits, ~milliseconds in SHA-256!)
+    //    `ComputeShare` with tampered `signal_bits` OR `release_digest` to hijack the prover's
+    //    governance vote and displace honest shares inside the 30% ZK cap!
+    let honest_share = ComputeShare::new_zk_prover_share_with_difficulty_and_release_digest(
+        epoch,
+        &seed,
+        author,
+        Some(reward),
+        vec![],
+        honest_batch.verified_tx_count,
+        honest_batch.new_state_root,
+        honest_signal_bits,
+        honest_release,
+        MIN_ZK_ZERO_BITS,
+    );
+    let high_weight_bits = MIN_ZK_ZERO_BITS + 12; // bonus_z = 12 max weight multiplier!
+    let mut hijacked_sig_share =
+        ComputeShare::new_zk_prover_share_with_difficulty_and_release_digest(
+            epoch,
+            &seed,
+            author,
+            Some(reward),
+            vec![],
+            honest_batch.verified_tx_count,
+            honest_batch.new_state_root,
+            hijacked_signal_bits,
+            honest_release,
+            high_weight_bits,
+        );
+    // Keep weight canonical against the DAG's epoch floor (MIN_ZK_ZERO_BITS):
+    if let WorkProof::RecursiveZkState { proof_digest, .. } = hijacked_sig_share.work {
+        assert!(proof_digest.leading_zeros() >= high_weight_bits);
+        hijacked_sig_share.verified_weight = canonical_zk_share_weight(
+            &proof_digest,
+            honest_batch.verified_tx_count,
+            MIN_ZK_ZERO_BITS,
+        );
+    }
+    assert!(
+        hijacked_sig_share.verified_weight > honest_share.verified_weight,
+        "relayer's bonus_z=12 share would otherwise outrank the honest prover's share"
+    );
+
+    let mut hijacked_rel_share =
+        ComputeShare::new_zk_prover_share_with_difficulty_and_release_digest(
+            epoch,
+            &seed,
+            author,
+            Some(reward),
+            vec![],
+            honest_batch.verified_tx_count,
+            honest_batch.new_state_root,
+            honest_signal_bits,
+            hijacked_release,
+            high_weight_bits,
+        );
+    if let WorkProof::RecursiveZkState { proof_digest, .. } = hijacked_rel_share.work {
+        hijacked_rel_share.verified_weight = canonical_zk_share_weight(
+            &proof_digest,
+            honest_batch.verified_tx_count,
+            MIN_ZK_ZERO_BITS,
+        );
+    }
+
+    // (a) `EpochShareDag::submit_verified_zk_share` MUST reject both hijacked shares against
+    //     both `honest_batch` and the tampered batch proofs, and accept ONLY `honest_share`!
+    let mut dag = EpochShareDag::new(epoch, seed, 1, cfg).with_recursive_zk(true);
+    assert_eq!(
+        dag.submit_verified_zk_share(hijacked_sig_share.clone(), &honest_batch),
+        Err(ShareError::InvalidZkProof)
+    );
+    assert_eq!(
+        dag.submit_verified_zk_share(hijacked_sig_share.clone(), &tampered_sig_batch),
+        Err(ShareError::InvalidZkProof)
+    );
+    assert_eq!(
+        dag.submit_verified_zk_share(hijacked_rel_share.clone(), &honest_batch),
+        Err(ShareError::InvalidZkProof)
+    );
+    assert_eq!(
+        dag.submit_verified_zk_share(hijacked_rel_share.clone(), &tampered_rel_batch),
+        Err(ShareError::InvalidZkProof)
+    );
+    assert_eq!(
+        dag.submit_verified_zk_share(honest_share.clone(), &honest_batch),
+        Ok(())
+    );
+    assert_eq!(dag.zk_share_count(), 1);
+
+    // (b) `CanonicalZkFoldVerifier` multi-proof registration path MUST also reject both hijacked
+    //     `bonus_z = 12` shares while accepting `honest_share`!
+    let mut verifier = CanonicalZkFoldVerifier::new().with_expected_epoch(epoch);
+    assert!(!verifier.register_verified_batch_proof(tampered_sig_batch));
+    assert!(!verifier.register_verified_batch_proof(tampered_rel_batch));
+    assert!(verifier.register_verified_batch_proof(honest_batch));
+
+    let mut multi_dag = EpochShareDag::new(epoch, seed, 1, cfg)
+        .with_recursive_zk(true)
+        .with_zk_verifier(Arc::new(verifier));
+    assert_eq!(
+        multi_dag.submit_share(hijacked_sig_share),
+        Err(ShareError::InvalidZkProof)
+    );
+    assert_eq!(
+        multi_dag.submit_share(hijacked_rel_share),
+        Err(ShareError::InvalidZkProof)
+    );
+    assert_eq!(multi_dag.submit_share(honest_share), Ok(()));
+    assert_eq!(multi_dag.zk_share_count(), 1);
 }

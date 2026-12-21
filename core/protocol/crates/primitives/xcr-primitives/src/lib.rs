@@ -110,6 +110,29 @@ pub const ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS: u64 = 525_600;
 /// Release, Handshake, and Stealth paths never wire-reject hash-based migration suites (`[E-04]`).
 pub const MAX_AGILE_SIG_BYTES: usize = 36_864;
 
+/// Unwraps a 32-bit Bitcoin `nTime` timestamp into an extended 64-bit Unix timestamp anchored
+/// within `±2^31` seconds (`±68.09` years) of `ref_unix_u64`.
+///
+/// Eliminates the Year-2106 (`2^32 = 4,294,967,296`, `2106-02-07`) 32-bit `nTime` rollover cliff
+/// across multi-century genesis and HTLC timestamp comparisons while remaining exact for pre-2106,
+/// rollover-boundary, and Year-3027+ timestamps.
+#[inline]
+#[must_use]
+pub const fn unwrap_btc_ntime_u64(ntime_u32: u32, ref_unix_u64: u64) -> u64 {
+    let ref_low = ref_unix_u64 as u32;
+    let signed_delta = ntime_u32.wrapping_sub(ref_low) as i32;
+    if signed_delta >= 0 {
+        ref_unix_u64.saturating_add(signed_delta as u64)
+    } else {
+        let mag = signed_delta.unsigned_abs() as u64;
+        if ref_unix_u64 >= mag {
+            ref_unix_u64 - mag
+        } else {
+            ntime_u32 as u64
+        }
+    }
+}
+
 pub mod account_state;
 mod amount;
 mod chain_domain;
@@ -136,29 +159,6 @@ pub use state_commitment::*;
 pub use transactions::*;
 pub use vault_state::*;
 
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.7", note = "split into `account_state` and `vault_state`")]
-pub mod accounts {
-    pub use super::account_state::*;
-    pub use super::vault_state::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(
-    since = "0.5.7",
-    note = "split into `state_commitment` and `credchip_status`"
-)]
-pub mod commitment {
-    pub use super::credchip_status::*;
-    pub use super::state_commitment::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.7", note = "renamed to `inheritance`")]
-pub mod legacy_policy {
-    pub use super::inheritance::*;
-}
-
 #[cfg(test)]
 mod tests;
 
@@ -167,12 +167,3 @@ mod release_probe;
 
 #[cfg(any(test, feature = "release-suite"))]
 pub use release_probe::release_probe;
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.7",
-    note = "renamed to `ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS` (docs/NAMING_MIGRATION.md)"
-)]
-pub const ENDURANCE_EPOCH_DRIP_DIVISOR: u64 = ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS;
-// xcr-rename: keep-end

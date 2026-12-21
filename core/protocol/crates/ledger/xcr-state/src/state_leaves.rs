@@ -274,9 +274,28 @@ pub fn pq_root_leaf_hash(root: &Hash32) -> Hash32 {
     domain_hash("XCR.STATE.PQ_ROOT.V1", &[root.as_bytes()])
 }
 
+/// State-root leaf committing the active intra-epoch shielded-pool live root (`CR-06`).
+#[inline]
+pub fn pq_pool_live_root_leaf_hash(root: &Hash32) -> Hash32 {
+    domain_hash("XCR.STATE.PQ_POOL_LIVE_ROOT.V1", &[root.as_bytes()])
+}
+
+/// State-root leaf committing a permanent frozen shielded-pool era anchor root (`CR-06`).
+#[inline]
+pub fn pq_pool_frozen_era_root_leaf_hash(root: &Hash32) -> Hash32 {
+    domain_hash("XCR.STATE.PQ_POOL_FROZEN_ERA_ROOT.V1", &[root.as_bytes()])
+}
+
 #[inline]
 pub fn pq_frontier_leaf_hash(frontier: &[u8]) -> Hash32 {
     domain_hash("XCR.STATE.PQ_FRONTIER.V1", &[frontier])
+}
+
+/// State-root leaf committing the active-era incremental `O(32)` clean-origin shielded-pool
+/// `NoteFrontier` (`CR-05`).
+#[inline]
+pub fn pq_pool_clean_frontier_leaf_hash(frontier: &[u8]) -> Hash32 {
+    domain_hash("XCR.STATE.PQ_POOL_CLEAN_FRONTIER.V1", &[frontier])
 }
 
 pub fn pq_bal_leaf_hash(bal: Amount) -> Hash32 {
@@ -379,6 +398,31 @@ pub fn account_leaf_hash_384(
     )
 }
 
+/// Domain-separated `spent_nullifiers` key for an `O(1)` holder-consent upgrade vote
+/// (`S2-4.2`), guaranteeing zero collision with transaction IDs, fast-path nullifiers, or
+/// shielded-pool spend nullifiers and allowing unlimited holder participation per proposal.
+#[inline]
+pub fn holder_signal_nullifier_key(version: u16, nullifier: &Hash32) -> Hash32 {
+    domain_hash(
+        "XCR.HOLDER.SIGNAL.OP.V1",
+        &[
+            b"HOLDER_SIGNAL_NF",
+            &version.to_le_bytes(),
+            nullifier.as_bytes(),
+        ],
+    )
+}
+
+/// State-root leaf committing a retired shielded-pool era's frozen 48-byte `SHAKE256-384`
+/// backup note tree root (`S3-04`).
+#[inline]
+pub fn retired_era_backup_root_384_leaf_hash(era: u32, backup_root_384: &[u8; 48]) -> Hash32 {
+    domain_hash(
+        "XCR.STATE.PQ_BACKUP_FRONTIER_384.V1",
+        &[b"RETIRED_ERA", &era.to_le_bytes(), backup_root_384],
+    )
+}
+
 #[inline]
 pub fn amm_pool_leaf_hash(p: &StoredLiquidityPool) -> Hash32 {
     match p.curve {
@@ -386,6 +430,8 @@ pub fn amm_pool_leaf_hash(p: &StoredLiquidityPool) -> Hash32 {
             "XCR.STATE.LIQUIDITY_POOL.V1",
             &[
                 p.asset_id.as_bytes(),
+                p.base_asset_id.as_bytes(),
+                &p.fee_bps.to_le_bytes(),
                 &p.reserve_xcr.bits().to_le_bytes(),
                 &p.reserve_asset.to_le_bytes(),
                 &p.total_lp_shares.to_le_bytes(),
@@ -395,6 +441,8 @@ pub fn amm_pool_leaf_hash(p: &StoredLiquidityPool) -> Hash32 {
             "XCR.STATE.LIQUIDITY_POOL.V2",
             &[
                 p.asset_id.as_bytes(),
+                p.base_asset_id.as_bytes(),
+                &p.fee_bps.to_le_bytes(),
                 &p.reserve_xcr.bits().to_le_bytes(),
                 &p.reserve_asset.to_le_bytes(),
                 &p.total_lp_shares.to_le_bytes(),
@@ -406,7 +454,7 @@ pub fn amm_pool_leaf_hash(p: &StoredLiquidityPool) -> Hash32 {
 }
 
 #[inline]
-pub fn amm_lp_leaf_hash(owner: &Address, asset_id: &Hash32, shares: u64) -> Hash32 {
+pub fn amm_lp_leaf_hash(owner: &Address, asset_id: &Hash32, shares: u128) -> Hash32 {
     domain_hash(
         "XCR.STATE.POOL_LP.V1",
         &[owner.as_bytes(), asset_id.as_bytes(), &shares.to_le_bytes()],
@@ -943,19 +991,3 @@ pub fn agent_quota_spend_leaf_hash(
         ],
     )
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.8",
-    note = "renamed to `account_leaf_hash` (docs/NAMING_MIGRATION.md)"
-)]
-#[inline]
-pub fn pocket_leaf_hash(
-    addr: &Address,
-    public_key: &PublicKey,
-    state: &xcr_primitives::AccountState,
-) -> Hash32 {
-    account_leaf_hash(addr, public_key, state)
-}
-// xcr-rename: keep-end

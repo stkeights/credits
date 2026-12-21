@@ -452,12 +452,3 @@ impl FinalizedLegacyEntryWire {
         FinalizedEntry.len(self)
     }
 }
-
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.7",
-    note = "renamed to `ProofOfLifeWire` (docs/NAMING_MIGRATION.md)"
-)]
-pub type HeartbeatPingWire = ProofOfLifeWire;
-// xcr-rename: keep-end

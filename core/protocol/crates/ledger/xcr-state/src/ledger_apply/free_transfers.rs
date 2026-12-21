@@ -58,27 +58,36 @@ impl LedgerState {
         }
     }
 
-    /// Prunes free-transfer counters strictly older than `min_day - 1`, keeping `state_tree`
-    /// synchronized (`STATE-01`) and preserving the `±1` day safety margin.
-    pub fn prune_free_transfers_before_day(&mut self, min_day: u64) -> usize {
-        let cutoff_day = min_day.saturating_sub(1);
+    /// Applies [`crate::WalRecord::PruneFreeTransfersBeforeDay`], deterministically removing all
+    /// entries in `free_transfers_used_today` with `day < min_keep_day` and removing their
+    /// `free_transfer_slot_leaf_hash` from `state_tree` when `update_acc` is true (`EX-05`).
+    pub fn apply_prune_free_transfers_before_day(
+        &mut self,
+        min_keep_day: u64,
+        update_acc: bool,
+    ) -> usize {
         let stale: Vec<((Address, u64), u8)> = self
             .free_transfers_used_today
             .iter()
-            .filter(|&(&(_, day), _)| day < cutoff_day)
+            .filter(|&(&(_, day), _)| day < min_keep_day)
             .map(|(&k, &u)| (k, u))
             .collect();
         if stale.is_empty() {
             return 0;
         }
-        self.mark_state_dirty();
         for ((snd, day), used) in &stale {
             self.free_transfers_used_today.remove(&(*snd, *day));
-            if *used > 0 {
+            if update_acc && *used > 0 {
                 let old_h = free_transfer_slot_leaf_hash(snd, *day, *used);
                 self.state_tree.replace(Some(&old_h), None);
             }
         }
         stale.len()
+    }
+
+    /// Prunes free-transfer counters strictly older than `min_day - 1`, keeping `state_tree`
+    /// synchronized (`STATE-01`) and preserving the `±1` day safety margin.
+    pub fn prune_free_transfers_before_day(&mut self, min_day: u64) -> usize {
+        self.apply_prune_free_transfers_before_day(min_day.saturating_sub(1), true)
     }
 }

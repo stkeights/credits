@@ -39,7 +39,7 @@
 //! Until it matures, the owner or the guardian key in force may cancel it ([`emergency_cancel`]),
 //! and the amount goes back into the vault. At each seal, [`settle_matured`] pays out every
 //! withdrawal whose timelock has passed. Each vault operation also counts as the owner being
-//! alive for their inheritance plan ([`crate::legacy_policy`]).
+//! alive for their inheritance plan ([`crate::inheritance`]).
 //!
 //! The operations take the seal's epoch, which is not in [`Ctx`], so the node calls them
 //! through [`crate::inheritance::execute_at_epoch`] rather than [`crate::execute`].
@@ -57,7 +57,9 @@ use xcr_contracts::vault::{
     vault_queue_withdrawal_digest, verify_guardian_sig_in, verify_owner_sig_in,
 };
 use xcr_crypto::{PublicKey, Signature, SignatureScheme, domain_hash};
-use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, VaultState};
+use xcr_primitives::{
+    Address, Amount, ChainDomain, EpochId, Hash32, VaultState, max_rescue_fee_bits_for_lane,
+};
 use xcr_state::{LedgerState, WalRecord};
 use xcr_wire_protocol::rpc::NodeRpcResponse;
 use xcr_wire_protocol::rpc_vault::{
@@ -65,7 +67,9 @@ use xcr_wire_protocol::rpc_vault::{
 };
 
 use crate::inheritance::{receipt, touch_owner_liveness};
-use crate::{Change, Ctx, MAX_SWEEP_ITEMS_PER_SEAL, Outcome, charge_split};
+use crate::{
+    Change, Ctx, MAX_SWEEP_ITEMS_PER_SEAL, Outcome, charge_split, weight_min_fee_for_bytes,
+};
 
 /// Minimum Safety Vault timelock on public networks (`10 minutes` = `600,000 ms`).
 pub const MIN_PUBLIC_VAULT_TIMELOCK_MS: u64 = 600_000;
@@ -77,6 +81,28 @@ pub const MAX_VAULT_TIMELOCK_MS: u64 = 30 * 86_400_000;
 pub const MAX_VAULT_OP_FEE_BITS: u128 = 1_000 * xcr_primitives::MIN_BASE_FEE_BITS;
 /// Minimum timelock (`24h`) required to exempt a Safety Vault deposit from `daily_limit`.
 pub const MIN_EXEMPT_VAULT_TIMELOCK_MS: u64 = 86_400_000;
+
+/// Fixed wire overhead of [`VaultDepositWire`] excluding `sig` (`tag(1) + tx_id(32) + owner(32) +
+/// owner_pubkey(33) + amount(16) + timelock_ms(8) + fee(16) + salt(16) + sig_len(4) = 158`).
+const VAULT_DEPOSIT_FIXED_WIRE_BYTES: usize = 158;
+/// Fixed wire overhead of [`VaultQueueWire`] excluding `sig` (`tag(1) + tx_id(32) + owner(32) +
+/// owner_pubkey(33) + destination(32) + amount(16) + fee(16) + salt(16) + sig_len(4) = 182`).
+const VAULT_QUEUE_FIXED_WIRE_BYTES: usize = 182;
+
+/// Computes the congestion- and PQ-signature-aware lane fee basis fed to
+/// [`max_rescue_fee_bits_for_lane`] (`HI-13`), yielding an upper cap of
+/// `MAX_RESCUE_FEE_BITS.max(4 * weight_scaled_min_fee)`.
+///
+/// Preserves `MAX_RESCUE_FEE_BITS` (`0.01 XCR`) typo/drain protection during normal traffic while
+/// preventing congestion deadlocks when large post-quantum signatures (`SLH-DSA-256s` ~59 weight
+/// units) or elevated fee floors (`ctx.min_fee > 0.01 XCR`) push weight-scaled fees above
+/// `MAX_RESCUE_FEE_BITS`.
+#[inline]
+fn vault_effective_rescue_lane_fee_bits(encoded_len: usize, ctx: &Ctx) -> u128 {
+    let units = (encoded_len.max(1) as u64).div_ceil(512).max(1);
+    let weight_min_fee_bits = ctx.min_fee.bits().saturating_mul(u128::from(units));
+    weight_min_fee_bits.saturating_mul(2)
+}
 
 /// Deterministic one-time nullifier for a WOTS+ Guardian Merkle leaf (`STATE-13`).
 pub fn wots_guardian_leaf_nullifier(guardian_root: &Hash32, leaf_index: u32) -> Hash32 {
@@ -214,9 +240,13 @@ pub fn deposit(
             "invalid Safety Vault deposit signature".to_owned(),
         ));
     }
+    let encoded_wire_len = VAULT_DEPOSIT_FIXED_WIRE_BYTES.saturating_add(v.sig.len());
+    let min_vault_fee = weight_min_fee_for_bytes(encoded_wire_len, ctx);
+    let effective_rescue_lane_fee = vault_effective_rescue_lane_fee_bits(encoded_wire_len, ctx);
+    let max_vault_fee_bits = max_rescue_fee_bits_for_lane(effective_rescue_lane_fee);
     if v.amount.is_zero()
-        || v.fee.bits() < ctx.min_fee.bits()
-        || v.fee.bits() > MAX_VAULT_OP_FEE_BITS
+        || v.fee.bits() < min_vault_fee.bits()
+        || v.fee.bits() > max_vault_fee_bits
     {
         return Outcome::Answer(receipt(
             state,
@@ -256,7 +286,7 @@ pub fn deposit(
             "amount overflow".to_owned(),
         ));
     };
-    let Some(account_bal) = state.accounts.get(&v.owner).map(|p| p.state.balance) else {
+    let Some(stored_account) = state.accounts.get(&v.owner) else {
         return Outcome::Answer(receipt(
             state,
             false,
@@ -265,7 +295,7 @@ pub fn deposit(
             "owner Pocket not found".to_owned(),
         ));
     };
-    let Some(new_account_bal) = account_bal.checked_sub(total_debit) else {
+    let Some(new_account_bal) = stored_account.state.balance.checked_sub(total_debit) else {
         return Outcome::Answer(receipt(
             state,
             false,
@@ -301,16 +331,38 @@ pub fn deposit(
         vault.guardian_threshold = 1;
     }
     let exempt_from_daily_limit = vault.timelock_ms >= MIN_EXEMPT_VAULT_TIMELOCK_MS;
-    if !exempt_from_daily_limit && let Err(e) = state.contract_debit_preview(&v.owner, total_debit)
-    {
-        return Outcome::Answer(receipt(
-            state,
-            false,
-            v.tx_id,
-            Amount::ZERO,
-            format!("Safety Vault deposit without >=24h timelock exceeds Pocket daily limit: {e}"),
-        ));
-    }
+    let new_account_bal = if exempt_from_daily_limit {
+        let mut rescue_preview = stored_account.state.clone();
+        rescue_preview.nonce = 0;
+        if let Err(e) = rescue_preview.rescue_to_own_vault_with_lane_fee(
+            v.amount,
+            v.fee,
+            0,
+            effective_rescue_lane_fee,
+        ) {
+            return Outcome::Answer(receipt(
+                state,
+                false,
+                v.tx_id,
+                Amount::ZERO,
+                format!("Safety Vault rescue rejected: {e}"),
+            ));
+        }
+        rescue_preview.balance
+    } else {
+        if let Err(e) = state.contract_debit_preview(&v.owner, total_debit) {
+            return Outcome::Answer(receipt(
+                state,
+                false,
+                v.tx_id,
+                Amount::ZERO,
+                format!(
+                    "Safety Vault deposit without >=24h timelock exceeds Pocket daily limit: {e}"
+                ),
+            ));
+        }
+        new_account_bal
+    };
 
     let fs = charge_split(ctx.legacy_supply_floor_bps, v.fee);
     records.push(WalRecord::UpsertVaultState {
@@ -368,9 +420,13 @@ pub fn queue_withdrawal(
             "invalid Safety Vault withdrawal signature".to_owned(),
         ));
     }
+    let encoded_wire_len = VAULT_QUEUE_FIXED_WIRE_BYTES.saturating_add(v.sig.len());
+    let min_vault_fee = weight_min_fee_for_bytes(encoded_wire_len, ctx);
+    let effective_rescue_lane_fee = vault_effective_rescue_lane_fee_bits(encoded_wire_len, ctx);
+    let max_vault_fee_bits = max_rescue_fee_bits_for_lane(effective_rescue_lane_fee);
     if v.amount.is_zero()
-        || v.fee.bits() < ctx.min_fee.bits()
-        || v.fee.bits() > MAX_VAULT_OP_FEE_BITS
+        || v.fee.bits() < min_vault_fee.bits()
+        || v.fee.bits() > max_vault_fee_bits
     {
         return Outcome::Answer(receipt(
             state,

@@ -103,7 +103,7 @@ enum UndoOp {
     PollDelegation(Address, Option<Address>),
     DepositFilter(Address, Option<StoredDepositFilter>),
     LiquidityPool(Hash32, Option<StoredLiquidityPool>),
-    AmmLpShares((Address, Hash32), Option<u64>),
+    AmmLpShares((Address, Hash32), Option<u128>),
     PriceFeedWhole(String, Option<BTreeMap<Address, (u64, u64)>>),
     PriceFeedReporter(String, Address, Option<(u64, u64)>),
     FreeTransfer((Address, u64), Option<u8>),
@@ -131,9 +131,13 @@ enum UndoOp {
     PqPoolEraRetiredAt(u32, Option<u64>),
     PqPoolEraNullifier(u32, Hash32),
     PqPoolEraRawNullifier(u32, [u8; 32]),
+    RestorePqPoolEraNullifiers(u32, Option<BTreeSet<Hash32>>),
+    RestorePqPoolEraRawNullifiers(u32, Option<BTreeSet<[u8; 32]>>),
     RemovePqPoolRawNullifier([u8; 32]),
+    InsertPqPoolRawNullifier([u8; 32]),
     RetiredEraNoteRoot(u32, Option<[u8; 32]>),
     RetiredEraNullifierRoot(u32, Option<[u8; 32]>),
+    RetiredEraBackupRoot384(u32, Option<[u8; 48]>),
     RemoveRevivalNullifier([u8; 32]),
     StateBondLock(Hash32, Option<u128>),
     StateBondLockOwner(Hash32, Option<Address>),
@@ -143,6 +147,7 @@ enum UndoOp {
     CrossShardLocked((u32, u32, Hash32), Option<u128>),
     RevivedAccountNonce(Address, Option<(EpochId, u64)>),
     RemoveNullifier(Hash32),
+    InsertNullifier(Hash32),
     RemoveFinalizedTx(Hash32),
     RemoveFinalizedTxOrder(EpochId, Hash32),
 }
@@ -164,6 +169,7 @@ pub struct LedgerUndoLog {
     circulating_supply: Amount,
     total_burned: Amount,
     pq_pool_balance: Amount,
+    pq_pool_live_root: Option<Hash32>,
     pq_pool_total_notes: u64,
     pq_pool_active_era: u32,
     pq_pool_note_acc: Hash32,
@@ -173,8 +179,8 @@ pub struct LedgerUndoLog {
     pq_pool_notes_window_start: u64,
     trailing_fee_ems_bits: u128,
     unreplenished_archived_bits: u128,
-    work_per_credit_micros_ema: u64,
-    last_epoch_verified_work: u64,
+    work_per_credit_micros_ema: u128,
+    last_epoch_verified_work: u128,
     last_epoch_distributed_bits: u128,
     forwarding_phi_bytes: Option<[u8; 44]>,
     last_epoch_difficulty_q8: u32,
@@ -201,6 +207,7 @@ pub struct LedgerUndoLog {
     epoch_mutated_keys_backup: Option<BTreeSet<Hash32>>,
     pq_pool_notes_backup: Option<Vec<Vec<u8>>>,
     pq_pool_frontier: Option<Vec<u8>>,
+    pq_pool_clean_frontier: Option<Vec<u8>>,
     pq_pool_backup_frontier_384: Option<BackupNoteFrontier384>,
     pq_pool_roots_backup: Option<PqPoolRootsBackup>,
     pq_pool_fast: Option<PqPoolFastState>,
@@ -226,6 +233,7 @@ impl LedgerUndoLog {
             circulating_supply: state.circulating_supply,
             total_burned: state.total_burned,
             pq_pool_balance: state.pq_pool_balance,
+            pq_pool_live_root: state.pq_pool_live_root,
             pq_pool_total_notes: state.pq_pool_total_notes,
             pq_pool_active_era: state.pq_pool_active_era,
             pq_pool_note_acc: state.pq_pool_note_acc,
@@ -259,6 +267,7 @@ impl LedgerUndoLog {
             epoch_mutated_keys_backup: None,
             pq_pool_notes_backup: None,
             pq_pool_frontier: None,
+            pq_pool_clean_frontier: None,
             pq_pool_backup_frontier_384: None,
             pq_pool_roots_backup: None,
             pq_pool_fast: None,
@@ -278,6 +287,7 @@ impl LedgerUndoLog {
             + usize::from(self.epoch_mutated_keys_backup.is_some())
             + usize::from(self.pq_pool_notes_backup.is_some())
             + usize::from(self.pq_pool_frontier.is_some())
+            + usize::from(self.pq_pool_clean_frontier.is_some())
             + usize::from(self.pq_pool_backup_frontier_384.is_some())
             + usize::from(self.pq_pool_roots_backup.is_some())
             + usize::from(self.pq_pool_fast.is_some())
@@ -420,38 +430,38 @@ impl LedgerUndoLog {
                         state.vaults.remove(&owner);
                     }
                 },
-                UndoOp::Htlc(id, prev) => match prev {
-                    Some(v) => {
-                        state.htlcs.insert(id, v);
-                    }
-                    None => {
-                        state.htlcs.remove(&id);
-                    }
-                },
-                UndoOp::SwapOffer(id, prev) => match prev {
-                    Some(v) => {
-                        state.swap_offers.insert(id, v);
-                    }
-                    None => {
-                        state.swap_offers.remove(&id);
-                    }
-                },
-                UndoOp::PayChannel(id, prev) => match prev {
-                    Some(v) => {
-                        state.pay_channels.insert(id, v);
-                    }
-                    None => {
-                        state.pay_channels.remove(&id);
-                    }
-                },
-                UndoOp::ScriptVault(id, prev) => match prev {
-                    Some(v) => {
-                        state.script_vaults.insert(id, v);
-                    }
-                    None => {
-                        state.script_vaults.remove(&id);
-                    }
-                },
+                UndoOp::Htlc(id, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.htlcs.insert(id, v),
+                        None => state.htlcs.remove(&id),
+                    };
+                    let restored = state.htlcs.get(&id).cloned();
+                    state.adjust_htlc_indices(cur.as_ref(), restored.as_ref());
+                }
+                UndoOp::SwapOffer(id, prev) => {
+                    let new_maker = prev.as_ref().map(|v| v.maker_address);
+                    let cur = match prev {
+                        Some(v) => state.swap_offers.insert(id, v),
+                        None => state.swap_offers.remove(&id),
+                    };
+                    state.adjust_swap_offer_protection(cur.as_ref(), new_maker);
+                }
+                UndoOp::PayChannel(id, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.pay_channels.insert(id, v),
+                        None => state.pay_channels.remove(&id),
+                    };
+                    let restored = state.pay_channels.get(&id).cloned();
+                    state.adjust_pay_channel_indices(cur.as_ref(), restored.as_ref());
+                }
+                UndoOp::ScriptVault(id, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.script_vaults.insert(id, v),
+                        None => state.script_vaults.remove(&id),
+                    };
+                    let restored = state.script_vaults.get(&id).cloned();
+                    state.adjust_script_vault_protection(cur.as_ref(), restored.as_ref());
+                }
                 UndoOp::SessionState(id, prev) => match prev {
                     Some(v) => {
                         state.session_states.insert(id, v);
@@ -460,38 +470,38 @@ impl LedgerUndoLog {
                         state.session_states.remove(&id);
                     }
                 },
-                UndoOp::Token(id, prev) => match prev {
-                    Some(v) => {
-                        state.tokens.insert(id, v);
-                    }
-                    None => {
-                        state.tokens.remove(&id);
-                    }
-                },
-                UndoOp::AssetBalance(key, prev) => match prev {
-                    Some(v) => {
-                        state.asset_balances.insert(key, v);
-                    }
-                    None => {
-                        state.asset_balances.remove(&key);
-                    }
-                },
-                UndoOp::GroupPledge(id, prev) => match prev {
-                    Some(v) => {
-                        state.group_pledges.insert(id, v);
-                    }
-                    None => {
-                        state.group_pledges.remove(&id);
-                    }
-                },
+                UndoOp::Token(id, prev) => {
+                    let new_issuer = prev.as_ref().map(|v| v.issuer);
+                    let cur = match prev {
+                        Some(v) => state.tokens.insert(id, v),
+                        None => state.tokens.remove(&id),
+                    };
+                    state.adjust_token_protection(cur.as_ref(), new_issuer);
+                }
+                UndoOp::AssetBalance(key, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.asset_balances.insert(key, v),
+                        None => state.asset_balances.remove(&key),
+                    };
+                    state.adjust_asset_balance_protection(key.0, cur, prev);
+                }
+                UndoOp::GroupPledge(id, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.group_pledges.insert(id, v),
+                        None => state.group_pledges.remove(&id),
+                    };
+                    let restored = state.group_pledges.get(&id).cloned();
+                    state.adjust_group_pledge_protection(cur.as_ref(), restored.as_ref());
+                }
                 UndoOp::BookOrder(id, prev) => {
-                    if let Some(cur) = state.book_orders.remove(&id)
-                        && !cur.closed
-                        && cur.remaining_units > 0
+                    let cur = state.book_orders.remove(&id);
+                    if let Some(ref c) = cur
+                        && !c.closed
+                        && c.remaining_units > 0
                     {
                         state
                             .open_order_index
-                            .remove(&LedgerState::order_index_key(&cur));
+                            .remove(&LedgerState::order_index_key(c));
                     }
                     if let Some(p) = prev {
                         if !p.closed && p.remaining_units > 0 {
@@ -501,15 +511,17 @@ impl LedgerUndoLog {
                         }
                         state.book_orders.insert(id, p);
                     }
+                    let restored = state.book_orders.get(&id).cloned();
+                    state.adjust_book_order_indices(cur.as_ref(), restored.as_ref());
                 }
-                UndoOp::Handle(name, prev) => match prev {
-                    Some(v) => {
-                        state.handles.insert(name, v);
-                    }
-                    None => {
-                        state.handles.remove(&name);
-                    }
-                },
+                UndoOp::Handle(name, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.handles.insert(name.clone(), v),
+                        None => state.handles.remove(&name),
+                    };
+                    let restored = state.handles.get(&name).cloned();
+                    state.adjust_handle_indices(cur.as_ref(), restored.as_ref());
+                }
                 UndoOp::LaneNonce(key, prev) => match prev {
                     Some(v) => {
                         state.lane_nonces.insert(key, v);
@@ -518,14 +530,14 @@ impl LedgerUndoLog {
                         state.lane_nonces.remove(&key);
                     }
                 },
-                UndoOp::Deed(id, prev) => match prev {
-                    Some(v) => {
-                        state.deeds.insert(id, v);
-                    }
-                    None => {
-                        state.deeds.remove(&id);
-                    }
-                },
+                UndoOp::Deed(id, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.deeds.insert(id, v),
+                        None => state.deeds.remove(&id),
+                    };
+                    let restored = state.deeds.get(&id).cloned();
+                    state.adjust_deed_protection(cur.as_ref(), restored.as_ref());
+                }
                 UndoOp::Endorsement(id, prev) => match prev {
                     Some(v) => {
                         state.endorsements.insert(id, v);
@@ -550,14 +562,14 @@ impl LedgerUndoLog {
                         state.poll_delegations.remove(&del);
                     }
                 },
-                UndoOp::DepositFilter(owner, prev) => match prev {
-                    Some(v) => {
-                        state.deposit_filters.insert(owner, v);
-                    }
-                    None => {
-                        state.deposit_filters.remove(&owner);
-                    }
-                },
+                UndoOp::DepositFilter(owner, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.deposit_filters.insert(owner, v),
+                        None => state.deposit_filters.remove(&owner),
+                    };
+                    let restored = state.deposit_filters.get(&owner).cloned();
+                    state.adjust_deposit_filter_protection(owner, cur.as_ref(), restored.as_ref());
+                }
                 UndoOp::LiquidityPool(id, prev) => match prev {
                     Some(v) => {
                         state.liquidity_pools.insert(id, v);
@@ -566,14 +578,13 @@ impl LedgerUndoLog {
                         state.liquidity_pools.remove(&id);
                     }
                 },
-                UndoOp::AmmLpShares(key, prev) => match prev {
-                    Some(v) => {
-                        state.amm_lp_shares.insert(key, v);
-                    }
-                    None => {
-                        state.amm_lp_shares.remove(&key);
-                    }
-                },
+                UndoOp::AmmLpShares(key, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.amm_lp_shares.insert(key, v),
+                        None => state.amm_lp_shares.remove(&key),
+                    };
+                    state.adjust_amm_lp_protection(key.0, cur, prev);
+                }
                 UndoOp::PriceFeedWhole(feed, prev) => match prev {
                     Some(map) => {
                         state.price_feeds.insert(feed, map);
@@ -600,72 +611,70 @@ impl LedgerUndoLog {
                         state.free_transfers_used_today.remove(&key);
                     }
                 },
-                UndoOp::HeldPayment(id, prev) => match prev {
-                    Some(v) => {
-                        state.held_payments.insert(id, v);
-                    }
-                    None => {
-                        state.held_payments.remove(&id);
-                    }
-                },
-                UndoOp::DropEntry(id, prev) => match prev {
-                    Some(v) => {
-                        state.drops.insert(id, v);
-                    }
-                    None => {
-                        state.drops.remove(&id);
-                    }
-                },
-                UndoOp::OfflineAllowance(id, prev) => match prev {
-                    Some(v) => {
-                        state.offline_allowances.insert(id, v);
-                    }
-                    None => {
-                        state.offline_allowances.remove(&id);
-                    }
-                },
-                UndoOp::CancellableSend(id, prev) => match prev {
-                    Some(v) => {
-                        state.cancellable_sends.insert(id, v);
-                    }
-                    None => {
-                        state.cancellable_sends.remove(&id);
-                    }
-                },
-                UndoOp::MilestonePledge(id, prev) => match prev {
-                    Some(v) => {
-                        state.milestone_pledges.insert(id, v);
-                    }
-                    None => {
-                        state.milestone_pledges.remove(&id);
-                    }
-                },
-                UndoOp::RecurringMandate(id, prev) => match prev {
-                    Some(v) => {
-                        state.recurring_mandates.insert(id, v);
-                    }
-                    None => {
-                        state.recurring_mandates.remove(&id);
-                    }
-                },
-                UndoOp::CancelCopilot(owner, prev) => match prev {
-                    Some(v) => {
-                        state.cancel_copilots.insert(owner, v);
-                    }
-                    None => {
-                        state.cancel_copilots.remove(&owner);
-                    }
-                },
+                UndoOp::HeldPayment(id, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.held_payments.insert(id, v),
+                        None => state.held_payments.remove(&id),
+                    };
+                    let restored = state.held_payments.get(&id).cloned();
+                    state.adjust_held_payment_protection(cur.as_ref(), restored.as_ref());
+                }
+                UndoOp::DropEntry(id, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.drops.insert(id, v),
+                        None => state.drops.remove(&id),
+                    };
+                    let restored = state.drops.get(&id).cloned();
+                    state.adjust_drop_protection(cur.as_ref(), restored.as_ref());
+                }
+                UndoOp::OfflineAllowance(id, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.offline_allowances.insert(id, v),
+                        None => state.offline_allowances.remove(&id),
+                    };
+                    let restored = state.offline_allowances.get(&id).cloned();
+                    state.adjust_offline_allowance_protection(cur.as_ref(), restored.as_ref());
+                }
+                UndoOp::CancellableSend(id, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.cancellable_sends.insert(id, v),
+                        None => state.cancellable_sends.remove(&id),
+                    };
+                    let restored = state.cancellable_sends.get(&id).cloned();
+                    state.adjust_cancellable_send_protection(cur.as_ref(), restored.as_ref());
+                }
+                UndoOp::MilestonePledge(id, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.milestone_pledges.insert(id, v),
+                        None => state.milestone_pledges.remove(&id),
+                    };
+                    let restored = state.milestone_pledges.get(&id).cloned();
+                    state.adjust_milestone_pledge_protection(cur.as_ref(), restored.as_ref());
+                }
+                UndoOp::RecurringMandate(id, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.recurring_mandates.insert(id, v),
+                        None => state.recurring_mandates.remove(&id),
+                    };
+                    let restored = state.recurring_mandates.get(&id).cloned();
+                    state.adjust_recurring_mandate_protection(cur.as_ref(), restored.as_ref());
+                }
+                UndoOp::CancelCopilot(owner, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.cancel_copilots.insert(owner, v),
+                        None => state.cancel_copilots.remove(&owner),
+                    };
+                    let restored = state.cancel_copilots.get(&owner).copied();
+                    state.adjust_cancel_copilot_protection(owner, cur.as_ref(), restored.as_ref());
+                }
                 UndoOp::LegacyState(owner, prev, was_finalized) => {
                     let prev_fin_ep = prev.as_ref().and_then(|v| v.finalized_epoch);
-                    match prev {
-                        Some(v) => {
-                            state.legacy_states.insert(owner, v);
-                        }
-                        None => {
-                            state.legacy_states.remove(&owner);
-                        }
-                    }
+                    let cur = match prev {
+                        Some(v) => state.legacy_states.insert(owner, v),
+                        None => state.legacy_states.remove(&owner),
+                    };
+                    let restored = state.legacy_states.get(&owner).cloned();
+                    state.adjust_legacy_due_indices(owner, cur.as_ref(), restored.as_ref());
                     if was_finalized {
                         state.finalized_legacy_owners.insert(owner);
                         if let Some(ep) = prev_fin_ep {
@@ -679,22 +688,21 @@ impl LedgerUndoLog {
                         state.finalized_legacies_by_owner.remove(&owner);
                     }
                 }
-                UndoOp::KeyRecord(addr, prev) => match prev {
-                    Some(v) => {
-                        state.key_records.insert(addr, v);
-                    }
-                    None => {
-                        state.key_records.remove(&addr);
-                    }
-                },
-                UndoOp::EstateEscrow(owner, prev) => match prev {
-                    Some(v) => {
-                        state.estate_escrows.insert(owner, v);
-                    }
-                    None => {
-                        state.estate_escrows.remove(&owner);
-                    }
-                },
+                UndoOp::KeyRecord(addr, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.key_records.insert(addr, v),
+                        None => state.key_records.remove(&addr),
+                    };
+                    state.adjust_active_pubkey_index(addr, cur.as_ref(), prev.as_ref());
+                }
+                UndoOp::EstateEscrow(owner, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.estate_escrows.insert(owner, v),
+                        None => state.estate_escrows.remove(&owner),
+                    };
+                    let restored = state.estate_escrows.get(&owner).cloned();
+                    state.adjust_estate_escrow_due_index(owner, cur.as_ref(), restored.as_ref());
+                }
                 UndoOp::ArchivedStub(addr, prev) => match prev {
                     Some(v) => {
                         state.archived_stubs.insert(addr, v);
@@ -719,14 +727,14 @@ impl LedgerUndoLog {
                         state.archived_batch_roots.remove(&root);
                     }
                 },
-                UndoOp::Extension(id, prev) => match prev {
-                    Some(v) => {
-                        state.extensions.insert(id, v);
-                    }
-                    None => {
-                        state.extensions.remove(&id);
-                    }
-                },
+                UndoOp::Extension(id, prev) => {
+                    let new_owner = prev.as_ref().map(|v| v.owner);
+                    let cur = match prev {
+                        Some(v) => state.extensions.insert(id, v),
+                        None => state.extensions.remove(&id),
+                    };
+                    state.adjust_extension_protection(cur.as_ref(), new_owner);
+                }
                 UndoOp::ExtensionLocked(key, prev) => match prev {
                     Some(v) => {
                         state.extension_locked.insert(key, v);
@@ -751,14 +759,14 @@ impl LedgerUndoLog {
                         state.trade_keys.remove(&key);
                     }
                 },
-                UndoOp::GuardianKey(owner, prev) => match prev {
-                    Some(v) => {
-                        state.guardian_keys.insert(owner, v);
-                    }
-                    None => {
-                        state.guardian_keys.remove(&owner);
-                    }
-                },
+                UndoOp::GuardianKey(owner, prev) => {
+                    let cur = match prev {
+                        Some(v) => state.guardian_keys.insert(owner, v),
+                        None => state.guardian_keys.remove(&owner),
+                    };
+                    let restored = state.guardian_keys.get(&owner).copied();
+                    state.adjust_guardian_key_protection(owner, cur.as_ref(), restored.as_ref());
+                }
                 UndoOp::LimitedKeyLimits(id, prev) => match prev {
                     Some(v) => {
                         state.limited_key_limits.insert(id, v);
@@ -807,8 +815,27 @@ impl LedgerUndoLog {
                         }
                     }
                 }
+                UndoOp::RestorePqPoolEraNullifiers(era, prev) => match prev {
+                    Some(set) => {
+                        state.pq_pool_era_nullifiers.insert(era, set);
+                    }
+                    None => {
+                        state.pq_pool_era_nullifiers.remove(&era);
+                    }
+                },
+                UndoOp::RestorePqPoolEraRawNullifiers(era, prev) => match prev {
+                    Some(set) => {
+                        state.pq_pool_era_raw_nullifiers.insert(era, set);
+                    }
+                    None => {
+                        state.pq_pool_era_raw_nullifiers.remove(&era);
+                    }
+                },
                 UndoOp::RemovePqPoolRawNullifier(raw_nf) => {
                     state.pq_pool_raw_nullifiers.remove(&raw_nf);
+                }
+                UndoOp::InsertPqPoolRawNullifier(raw_nf) => {
+                    state.pq_pool_raw_nullifiers.insert(raw_nf);
                 }
                 UndoOp::RetiredEraNoteRoot(era, prev) => match prev {
                     Some(v) => {
@@ -826,33 +853,60 @@ impl LedgerUndoLog {
                         state.retired_era_nullifier_roots.remove(&era);
                     }
                 },
+                UndoOp::RetiredEraBackupRoot384(era, prev) => match prev {
+                    Some(v) => {
+                        state.retired_era_backup_roots_384.insert(era, v);
+                    }
+                    None => {
+                        state.retired_era_backup_roots_384.remove(&era);
+                    }
+                },
                 UndoOp::RemoveRevivalNullifier(nf) => {
                     state.revival_nullifiers.remove(&nf);
                 }
-                UndoOp::StateBondLock(obj_id, prev) => match prev {
-                    Some(v) => {
-                        state.state_bond_locks.insert(obj_id, v);
+                UndoOp::StateBondLock(obj_id, prev) => {
+                    let old_active_owner = state
+                        .state_bond_locks
+                        .get(&obj_id)
+                        .copied()
+                        .filter(|&b| b > 0)
+                        .and_then(|_| state.state_bond_lock_owners.get(&obj_id).copied());
+                    match prev {
+                        Some(v) => {
+                            state.state_bond_locks.insert(obj_id, v);
+                        }
+                        None => {
+                            state.state_bond_locks.remove(&obj_id);
+                        }
                     }
-                    None => {
-                        state.state_bond_locks.remove(&obj_id);
-                    }
-                },
-                UndoOp::StateBondLockOwner(obj_id, prev) => match prev {
-                    Some(v) => {
-                        state.state_bond_lock_owners.insert(obj_id, v);
-                    }
-                    None => {
-                        state.state_bond_lock_owners.remove(&obj_id);
-                    }
-                },
-                UndoOp::AgentQuotaPolicy(key, prev) => match prev {
-                    Some(v) => {
-                        state.agent_quota_policies.insert(key, v);
-                    }
-                    None => {
-                        state.agent_quota_policies.remove(&key);
-                    }
-                },
+                    let new_active_owner = prev
+                        .filter(|&b| b > 0)
+                        .and_then(|_| state.state_bond_lock_owners.get(&obj_id).copied());
+                    state.adjust_state_bond_owner_protection(old_active_owner, new_active_owner);
+                }
+                UndoOp::StateBondLockOwner(obj_id, prev) => {
+                    let is_locked = state.state_bond_locks.get(&obj_id).copied().unwrap_or(0) > 0;
+                    let cur = match prev {
+                        Some(v) => state.state_bond_lock_owners.insert(obj_id, v),
+                        None => state.state_bond_lock_owners.remove(&obj_id),
+                    };
+                    LedgerState::adjust_obj_count(
+                        &mut state.account_protection_indexed_objects,
+                        cur.is_some(),
+                        prev.is_some(),
+                    );
+                    let old_active = is_locked.then_some(cur).flatten();
+                    let new_active = is_locked.then_some(prev).flatten();
+                    state.adjust_state_bond_owner_protection(old_active, new_active);
+                }
+                UndoOp::AgentQuotaPolicy(key, prev) => {
+                    let new_active = prev.as_ref().map(|p| !p.revoked_by_owner);
+                    let cur = match prev {
+                        Some(v) => state.agent_quota_policies.insert(key, v),
+                        None => state.agent_quota_policies.remove(&key),
+                    };
+                    state.adjust_agent_quota_protection(key.0, cur.as_ref(), new_active);
+                }
                 UndoOp::AgentQuotaSpend(key, prev) => match prev {
                     Some(v) => {
                         state.agent_quota_epoch_spends.insert(key, v);
@@ -888,6 +942,9 @@ impl LedgerUndoLog {
                 UndoOp::RemoveNullifier(nf) => {
                     state.spent_nullifiers.remove(&nf);
                 }
+                UndoOp::InsertNullifier(nf) => {
+                    state.spent_nullifiers.insert(nf);
+                }
                 UndoOp::RemoveFinalizedTx(tx_id) => {
                     state.finalized_txs.remove(&tx_id);
                 }
@@ -915,6 +972,9 @@ impl LedgerUndoLog {
         // 5. Restore any lazily captured bulk structures.
         if let Some(frontier) = self.pq_pool_frontier {
             state.pq_pool_frontier = frontier;
+        }
+        if let Some(clean_frontier) = self.pq_pool_clean_frontier {
+            state.pq_pool_clean_frontier = clean_frontier;
         }
         if let Some(backup_frontier) = self.pq_pool_backup_frontier_384 {
             state.pq_pool_backup_frontier_384 = backup_frontier;
@@ -951,6 +1011,7 @@ impl LedgerUndoLog {
         state.circulating_supply = self.circulating_supply;
         state.total_burned = self.total_burned;
         state.pq_pool_balance = self.pq_pool_balance;
+        state.pq_pool_live_root = self.pq_pool_live_root;
         state.pq_pool_total_notes = self.pq_pool_total_notes;
         state.pq_pool_active_era = self.pq_pool_active_era;
         state.pq_pool_note_acc = self.pq_pool_note_acc;
@@ -1222,12 +1283,55 @@ impl LedgerUndoLog {
                 }
                 self.save_recorded_finalized_tx(state, *tx_id, *epoch);
             }
-            WalRecord::RecordEpochSettlement { payouts, .. } => {
+            WalRecord::RecordEpochSettlement {
+                epoch,
+                minted_emission,
+                burned_fees,
+                payouts,
+                ..
+            } => {
                 for &(addr, _) in payouts {
                     self.ops.push(UndoOp::MinerBalance(
                         addr,
                         state.miner_balances.get(&addr).copied(),
                     ));
+                }
+                let is_payout_continuation = state.settled_any
+                    && *epoch == state.latest_epoch
+                    && minted_emission.is_zero()
+                    && burned_fees.is_zero()
+                    && !payouts.is_empty();
+                if !is_payout_continuation {
+                    // `S3-08`: Epoch seal promotes any pending `pq_pool_live_root` into
+                    // `pq_pool_recent_roots`.
+                    if state.pq_pool_live_root.is_some() {
+                        self.save_pq_pool_roots_if_needed(state);
+                    }
+                    // `S3-11`: Epoch seal deterministically compacts settled finalized legacies
+                    // (and their cascaded escrows) and prunes remaining cascaded estate escrows.
+                    let legacy_victims = state.settled_legacy_compaction_candidates_for_seal(
+                        *epoch,
+                        crate::POST_SEAL_LEGACY_COMPACTION_BATCH,
+                    );
+                    let mut saved_escrow_owners = BTreeSet::new();
+                    for &owner in &legacy_victims {
+                        self.save_legacy(state, owner);
+                        if let Some(escrow) = state.estate_escrows.get(&owner) {
+                            self.ops
+                                .push(UndoOp::EstateEscrow(owner, Some(escrow.clone())));
+                            saved_escrow_owners.insert(owner);
+                        }
+                    }
+                    let escrow_victims = state.cascaded_estate_escrow_prune_candidates(
+                        crate::POST_SEAL_ESTATE_ESCROW_PRUNE_BATCH,
+                        &saved_escrow_owners,
+                    );
+                    for owner in escrow_victims {
+                        if let Some(escrow) = state.estate_escrows.get(&owner) {
+                            self.ops
+                                .push(UndoOp::EstateEscrow(owner, Some(escrow.clone())));
+                        }
+                    }
                 }
             }
             WalRecord::SetPqPoolFastState { .. } => {
@@ -1243,6 +1347,101 @@ impl LedgerUndoLog {
             WalRecord::SetHolderTally { .. } => {
                 if self.holder_tally.is_none() {
                     self.holder_tally = Some(state.holder_tally.clone());
+                }
+            }
+            WalRecord::RecordHolderSignal {
+                version, nullifier, ..
+            } => {
+                if self.holder_tally.is_none() {
+                    self.holder_tally = Some(state.holder_tally.clone());
+                }
+                self.save_nullifier(
+                    state,
+                    crate::state_leaves::holder_signal_nullifier_key(*version, nullifier),
+                );
+            }
+            WalRecord::SetPqPoolLiveRoot { .. } => {
+                self.save_pq_pool_roots_if_needed(state);
+            }
+            WalRecord::CompactSettledLegacy {
+                owners,
+                pruned_cascaded_escrows,
+            } => {
+                let mut saved_escrow_owners = BTreeSet::new();
+                for &owner in owners {
+                    self.save_legacy(state, owner);
+                    if let Some(escrow) = state.estate_escrows.get(&owner) {
+                        self.ops
+                            .push(UndoOp::EstateEscrow(owner, Some(escrow.clone())));
+                        saved_escrow_owners.insert(owner);
+                    }
+                }
+                for &owner in pruned_cascaded_escrows {
+                    if !saved_escrow_owners.contains(&owner)
+                        && let Some(escrow) = state.estate_escrows.get(&owner)
+                    {
+                        self.ops
+                            .push(UndoOp::EstateEscrow(owner, Some(escrow.clone())));
+                        saved_escrow_owners.insert(owner);
+                    }
+                }
+            }
+            WalRecord::PruneFreeTransfersBeforeDay { min_keep_day } => {
+                for (&(snd, day), &used) in &state.free_transfers_used_today {
+                    if day < *min_keep_day {
+                        self.ops.push(UndoOp::FreeTransfer((snd, day), Some(used)));
+                    }
+                }
+            }
+            WalRecord::CompactRetiredEra { era } => {
+                if !state.retired_era_archives.contains_key(era) {
+                    if let Some(era_raw) = state.pq_pool_era_raw_nullifiers.get(era) {
+                        self.ops.push(UndoOp::RestorePqPoolEraRawNullifiers(
+                            *era,
+                            Some(era_raw.clone()),
+                        ));
+                        for &raw_nf in era_raw {
+                            if state.pq_pool_raw_nullifiers.contains(&raw_nf) {
+                                self.ops.push(UndoOp::InsertPqPoolRawNullifier(raw_nf));
+                            }
+                        }
+                    }
+                    if let Some(era_nfs) = state.pq_pool_era_nullifiers.get(era) {
+                        self.ops.push(UndoOp::RestorePqPoolEraNullifiers(
+                            *era,
+                            Some(era_nfs.clone()),
+                        ));
+                        for &nf in era_nfs {
+                            if state.spent_nullifiers.contains(&nf) {
+                                self.ops.push(UndoOp::InsertNullifier(nf));
+                            }
+                        }
+                    }
+                    self.save_pq_pool_roots_if_needed(state);
+                    if self.pq_pool_clean_frontier.is_none() {
+                        self.pq_pool_clean_frontier = Some(state.pq_pool_clean_frontier.clone());
+                    }
+                    self.ops.push(UndoOp::RetiredEraArchive(
+                        *era,
+                        state.retired_era_archives.get(era).copied(),
+                    ));
+                    self.ops.push(UndoOp::RetiredEraNoteRoot(
+                        *era,
+                        state.retired_era_note_roots.get(era).copied(),
+                    ));
+                    self.ops.push(UndoOp::RetiredEraNullifierRoot(
+                        *era,
+                        state.retired_era_nullifier_roots.get(era).copied(),
+                    ));
+                    self.ops.push(UndoOp::PqPoolEraRetiredAt(
+                        *era,
+                        state.pq_pool_era_retired_at.get(era).copied(),
+                    ));
+                }
+            }
+            WalRecord::SetPqPoolCleanFrontier { .. } => {
+                if self.pq_pool_clean_frontier.is_none() {
+                    self.pq_pool_clean_frontier = Some(state.pq_pool_clean_frontier.clone());
                 }
             }
             WalRecord::UpsertVault { owner, .. } => {
@@ -1691,10 +1890,20 @@ impl LedgerUndoLog {
                     {
                         self.pq_pool_notes_backup = Some(state.pq_pool_notes.clone());
                     }
-                    // `P-C07`: Unconditionally capture `pq_pool_era_retired_at` &
-                    // `retired_era_note_roots` for every era that note appends may cross (`2^32`).
+                    if self.pq_pool_clean_frontier.is_none() {
+                        self.pq_pool_clean_frontier = Some(state.pq_pool_clean_frontier.clone());
+                    }
+                    // `P-C07` / `S3-04`: Unconditionally capture `pq_pool_era_retired_at`,
+                    // `retired_era_note_roots`, `retired_era_backup_roots_384`, and
+                    // `pq_pool_backup_frontier_384` for every era that note appends may cross (`2^32`).
                     let post_total = state.pq_pool_total_notes.saturating_add(notes.len() as u64);
                     let post_era = LedgerState::active_pq_pool_era_for_total_notes(post_total);
+                    if post_era > state.pq_pool_active_era
+                        && self.pq_pool_backup_frontier_384.is_none()
+                    {
+                        self.pq_pool_backup_frontier_384 =
+                            Some(state.pq_pool_backup_frontier_384.clone());
+                    }
                     for era in state.pq_pool_active_era..post_era {
                         self.ops.push(UndoOp::PqPoolEraRetiredAt(
                             era,
@@ -1703,6 +1912,10 @@ impl LedgerUndoLog {
                         self.ops.push(UndoOp::RetiredEraNoteRoot(
                             era,
                             state.retired_era_note_roots.get(&era).copied(),
+                        ));
+                        self.ops.push(UndoOp::RetiredEraBackupRoot384(
+                            era,
+                            state.retired_era_backup_roots_384.get(&era).copied(),
                         ));
                     }
                     post_era
@@ -1753,13 +1966,30 @@ impl LedgerUndoLog {
                         {
                             self.pq_pool_notes_backup = Some(state.pq_pool_notes.clone());
                         }
+                        if self.pq_pool_clean_frontier.is_none() {
+                            self.pq_pool_clean_frontier =
+                                Some(state.pq_pool_clean_frontier.clone());
+                        }
+                        // `HI-07` / `S3-04`: Mirror `UpsertPqPool`'s era-rollover capture of
+                        // `pq_pool_backup_frontier_384` and `RetiredEraBackupRoot384` for every
+                        // crossed era.
                         let post_total =
                             state.pq_pool_total_notes.saturating_add(notes.len() as u64);
                         let post_era = LedgerState::active_pq_pool_era_for_total_notes(post_total);
+                        if post_era > state.pq_pool_active_era
+                            && self.pq_pool_backup_frontier_384.is_none()
+                        {
+                            self.pq_pool_backup_frontier_384 =
+                                Some(state.pq_pool_backup_frontier_384.clone());
+                        }
                         for era in state.pq_pool_active_era..post_era {
                             self.ops.push(UndoOp::PqPoolEraRetiredAt(
                                 era,
                                 state.pq_pool_era_retired_at.get(&era).copied(),
+                            ));
+                            self.ops.push(UndoOp::RetiredEraBackupRoot384(
+                                era,
+                                state.retired_era_backup_roots_384.get(&era).copied(),
                             ));
                         }
                     }
@@ -1903,10 +2133,24 @@ impl LedgerUndoLog {
                 ));
                 self.save_account(state, *address);
                 self.save_key_bundle(state, *address);
-                for h in state.handles.values() {
-                    if h.owner == *address && h.owner_pubkey != record.active_pubkey {
-                        self.ops
-                            .push(UndoOp::Handle(h.name.clone(), Some(h.clone())));
+                if state.handles_by_owner_in_sync() {
+                    if let Some(names) = state.handles_by_owner.get(address) {
+                        for name in names {
+                            if let Some(h) = state.handles.get(name.as_str())
+                                && h.owner == *address
+                                && h.owner_pubkey != record.active_pubkey
+                            {
+                                self.ops
+                                    .push(UndoOp::Handle(h.name.clone(), Some(h.clone())));
+                            }
+                        }
+                    }
+                } else {
+                    for h in state.handles.values() {
+                        if h.owner == *address && h.owner_pubkey != record.active_pubkey {
+                            self.ops
+                                .push(UndoOp::Handle(h.name.clone(), Some(h.clone())));
+                        }
                     }
                 }
                 self.save_account_updates(state, account_updates);
@@ -1975,6 +2219,7 @@ impl LedgerUndoLog {
                     retired_era_archives,
                     pq_pool_frozen_era_roots,
                     pq_pool_era_retired_at,
+                    retired_era_backup_roots_384,
                     ..
                 } => {
                     for rec in retired_era_archives {
@@ -1990,9 +2235,19 @@ impl LedgerUndoLog {
                             rec.era,
                             state.retired_era_nullifier_roots.get(&rec.era).copied(),
                         ));
+                        self.ops.push(UndoOp::RetiredEraBackupRoot384(
+                            rec.era,
+                            state.retired_era_backup_roots_384.get(&rec.era).copied(),
+                        ));
                         self.ops.push(UndoOp::PqPoolEraRetiredAt(
                             rec.era,
                             state.pq_pool_era_retired_at.get(&rec.era).copied(),
+                        ));
+                    }
+                    for &(era, _) in retired_era_backup_roots_384 {
+                        self.ops.push(UndoOp::RetiredEraBackupRoot384(
+                            era,
+                            state.retired_era_backup_roots_384.get(&era).copied(),
                         ));
                     }
                     if !pq_pool_frozen_era_roots.is_empty() {
@@ -2435,11 +2690,32 @@ mod tests {
             actual.compacted_legacy_count,
             expected.compacted_legacy_count
         );
+        assert_eq!(actual.estate_escrows, expected.estate_escrows);
+        assert_eq!(
+            actual.cascaded_estate_escrows,
+            expected.cascaded_estate_escrows
+        );
+        assert_eq!(
+            actual.estate_escrow_due_index,
+            expected.estate_escrow_due_index
+        );
+        assert_eq!(
+            actual.account_protection_refcount,
+            expected.account_protection_refcount
+        );
+        assert_eq!(
+            actual.account_protection_indexed_objects,
+            expected.account_protection_indexed_objects
+        );
         assert_eq!(
             actual.revived_account_nonces,
             expected.revived_account_nonces
         );
         assert_eq!(actual.key_records, expected.key_records);
+        assert_eq!(
+            actual.active_pubkey_to_account,
+            expected.active_pubkey_to_account
+        );
         assert_eq!(actual.archived_stubs, expected.archived_stubs);
         assert_eq!(actual.archive_roots, expected.archive_roots);
         assert_eq!(actual.archived_batch_roots, expected.archived_batch_roots);
@@ -2502,6 +2778,10 @@ mod tests {
         );
         assert_eq!(actual.pq_pool_balance, expected.pq_pool_balance);
         assert_eq!(actual.pq_pool_frontier, expected.pq_pool_frontier);
+        assert_eq!(
+            actual.pq_pool_clean_frontier,
+            expected.pq_pool_clean_frontier
+        );
         assert_eq!(actual.pq_pool_fast, expected.pq_pool_fast);
         assert_eq!(actual.signal_tally, expected.signal_tally);
         assert_eq!(actual.holder_tally, expected.holder_tally);
@@ -2825,9 +3105,11 @@ mod tests {
                     retired_at_epoch: 3,
                     unspent_archive_root: hash_u64(217),
                     evicted_nullifier_count: 10,
+                    retired_backup_root_384: [0x38; 48],
                 }],
                 pq_pool_frozen_era_roots: vec![hash_u64(218)],
                 pq_pool_era_retired_at: vec![(1, 5)],
+                retired_era_backup_roots_384: vec![(0, [0x38; 48])],
             }),
             WalRecord::SetTrailingFeeEms {
                 trailing_fee_ems_bits: 55_555,
@@ -2958,5 +3240,185 @@ mod tests {
             state.accounts[&target.address()].state.balance,
             Amount::from_bits(1_000)
         );
+    }
+
+    #[test]
+    fn incremental_state_bond_lock_undo_restores_protection_indices_bit_exact() {
+        let mut state = LedgerState::new();
+        let alice = Address::from_bytes([0xA1; 32]);
+        let bob = Address::from_bytes([0xB2; 32]);
+        let obj1 = hash_u64(101);
+        let obj2 = hash_u64(102);
+        let obj3 = hash_u64(103);
+
+        // Pre-existing owner-bound bond on obj1 (alice) and legacy unowned bond on obj2.
+        state.apply_in_memory(
+            WalRecord::SetStateBondLockWithOwner {
+                object_id: obj1,
+                owner: alice,
+                locked_bond_bits: 5_000,
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::SetStateBondLock {
+                object_id: obj2,
+                locked_bond_bits: 2_000,
+            },
+            true,
+        );
+        assert!(state.account_protection_index_in_sync());
+        assert!(state.is_account_protected_fast(&alice));
+        assert!(!state.is_account_protected_fast(&bob));
+
+        let baseline = state.clone();
+        let root_before = state.state_merkle_root();
+
+        // Stage a sequence covering: reassign owner (alice -> bob), release (obj1 -> 0),
+        // add owner to unowned bond (obj2 -> bob), and create new bond (obj3 -> alice), then roll back!
+        let mut undo = LedgerUndoLog::begin(&state);
+        undo.apply_in_memory(
+            &mut state,
+            WalRecord::SetStateBondLockWithOwner {
+                object_id: obj1,
+                owner: bob,
+                locked_bond_bits: 7_500,
+            },
+            true,
+        );
+        assert!(!state.is_account_protected_fast(&alice));
+        assert!(state.is_account_protected_fast(&bob));
+        undo.apply_in_memory(
+            &mut state,
+            WalRecord::SetStateBondLock {
+                object_id: obj1,
+                locked_bond_bits: 0,
+            },
+            true,
+        );
+        undo.apply_in_memory(
+            &mut state,
+            WalRecord::SetStateBondLockWithOwner {
+                object_id: obj2,
+                owner: bob,
+                locked_bond_bits: 3_000,
+            },
+            true,
+        );
+        undo.apply_in_memory(
+            &mut state,
+            WalRecord::SetStateBondLockWithOwner {
+                object_id: obj3,
+                owner: alice,
+                locked_bond_bits: 9_000,
+            },
+            true,
+        );
+        assert!(state.account_protection_index_in_sync());
+        assert_ne!(state.state_merkle_root(), root_before);
+
+        undo.rollback(&mut state);
+        assert!(state.account_protection_index_in_sync());
+        assert!(state.is_account_protected_fast(&alice));
+        assert!(!state.is_account_protected_fast(&bob));
+        assert_states_identical(&state, &baseline);
+    }
+
+    #[test]
+    fn record_epoch_settlement_undo_restores_compacted_legacies_and_cascaded_escrows() {
+        let mut state = LedgerState::new();
+        let settled_owner = Address::from_bytes([0x61; 32]);
+        let standalone_cascaded = Address::from_bytes([0x62; 32]);
+        let active_owner = Address::from_bytes([0x63; 32]);
+
+        state.apply_in_memory(
+            WalRecord::UpsertLegacyState {
+                owner: settled_owner,
+                state: StoredLegacyState {
+                    policy: None,
+                    last_active_epoch: 0,
+                    claim_started_epoch: Some(5),
+                    finalized_epoch: Some(10),
+                },
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::UpsertEstateEscrow {
+                owner: settled_owner,
+                escrow: CascadingEstateEscrow {
+                    finalized_epoch: 10,
+                    claim_window_epochs: 5,
+                    shares_bps: alloc::vec![10_000],
+                    claimed: alloc::vec![true],
+                    stealth_paid_bits: alloc::vec![100],
+                    cascaded: true,
+                },
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::UpsertEstateEscrow {
+                owner: standalone_cascaded,
+                escrow: CascadingEstateEscrow {
+                    finalized_epoch: 8,
+                    claim_window_epochs: 4,
+                    shares_bps: alloc::vec![10_000],
+                    claimed: alloc::vec![true],
+                    stealth_paid_bits: alloc::vec![200],
+                    cascaded: true,
+                },
+            },
+            true,
+        );
+        state.apply_in_memory(
+            WalRecord::UpsertEstateEscrow {
+                owner: active_owner,
+                escrow: CascadingEstateEscrow {
+                    finalized_epoch: 12,
+                    claim_window_epochs: 50,
+                    shares_bps: alloc::vec![10_000],
+                    claimed: alloc::vec![false],
+                    stealth_paid_bits: alloc::vec![300],
+                    cascaded: false,
+                },
+            },
+            true,
+        );
+
+        assert!(state.cascaded_estate_escrows.contains(&settled_owner));
+        assert!(state.cascaded_estate_escrows.contains(&standalone_cascaded));
+        assert!(!state.cascaded_estate_escrows.contains(&active_owner));
+
+        let baseline = state.clone();
+        let root_before = state.state_merkle_root();
+
+        let mut undo = LedgerUndoLog::begin(&state);
+        undo.apply_in_memory(
+            &mut state,
+            WalRecord::RecordEpochSettlement {
+                epoch: EpochId(20),
+                minted_emission: Amount::from_bits(1_000),
+                worker_fees: Amount::ZERO,
+                burned_fees: Amount::ZERO,
+                payouts: alloc::vec![(Address::from_bytes([0x77; 32]), Amount::from_bits(1_000))],
+            },
+            true,
+        );
+        assert!(!state.legacy_states.contains_key(&settled_owner));
+        assert!(!state.estate_escrows.contains_key(&settled_owner));
+        assert!(!state.estate_escrows.contains_key(&standalone_cascaded));
+        assert!(state.cascaded_estate_escrows.is_empty());
+        assert!(state.estate_escrows.contains_key(&active_owner));
+        assert_eq!(state.compacted_legacy_count, 1);
+        assert_ne!(state.compacted_legacy_root, Hash32::ZERO);
+        let root_after = state.state_merkle_root();
+        assert_ne!(root_after, root_before);
+        let mut recomputed = state.clone();
+        recomputed.recompute_state_tree();
+        assert_eq!(recomputed.state_merkle_root(), root_after);
+
+        undo.rollback(&mut state);
+        assert_states_identical(&state, &baseline);
     }
 }

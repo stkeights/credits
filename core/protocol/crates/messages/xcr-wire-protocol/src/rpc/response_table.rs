@@ -42,16 +42,18 @@ use alloc::vec::Vec;
 use xcr_crypto::{MAX_STEALTH_OUT_CIPHERTEXT_BYTES, STEALTH_META_ADDRESS_BYTES};
 
 use super::NodeRpcResponse;
-use super::fields::{CompactStealthHeader, FinalizedLegacyList, OmrDigestBytes, PqPoolNotesList};
+use super::fields::{
+    CompactStealthHeader, FinalizedLegacyList, OmrDigestBytes, PqPoolNotesList, RangeU16, RangeU32,
+};
 use super::offline_wire::{Allowance, MAX_OFFLINE_ALLOWANCE_QUERY};
 use super::wire::{
     MAX_CANCELLABLE_SENDS_REPLY, MAX_COMPACT_HEADERS_PER_REPLY, MAX_LIMITED_KEY_QUERY,
-    MAX_LOCALITY_STATUS_MESSAGE_BYTES, MAX_MILESTONE_PLEDGE_LIST, MAX_POOL_WITNESS_DEPTH,
-    MAX_POOL_WITNESS_POSITIONS, MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_NULLIFIER_QUERY,
-    MAX_RECURSIVE_CHECKPOINT_BYTES, MAX_STATE_COMMITMENT_WIRE_BYTES,
-    MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ, MAX_STEALTH_HEADERS_PER_PAGE,
-    MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE, MAX_TRANSPORT_LOCATOR_RECORD_BYTES,
-    MAX_TRANSPORT_LOCATORS_REPLY,
+    MAX_LOCALITY_STATUS_MESSAGE_BYTES, MAX_MILESTONE_PLEDGE_LIST, MAX_OMR_DIGEST_CHUNKED_BYTES,
+    MAX_OMR_DIGEST_CHUNKS, MAX_OMR_HINT_CHUNKS, MAX_POOL_WITNESS_DEPTH, MAX_POOL_WITNESS_POSITIONS,
+    MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_NULLIFIER_QUERY, MAX_RECURSIVE_CHECKPOINT_BYTES,
+    MAX_STATE_COMMITMENT_WIRE_BYTES, MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ,
+    MAX_STEALTH_HEADERS_PER_PAGE, MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE,
+    MAX_TRANSPORT_LOCATOR_RECORD_BYTES, MAX_TRANSPORT_LOCATORS_REPLY, OMR_WIRE_CHUNK_BYTES,
 };
 use xcr_codec::wire::WireError;
 use xcr_codec::wire_table;
@@ -340,6 +342,32 @@ wire_table! {
         state_bond_per_byte_bits: U128,
         locked_bond_bits: U128,
     },
+    159 => OmrHintChunkAck {
+        hint_id: Hash,
+        accepted: Flag,
+        complete: Flag,
+        received_chunks: RangeU16(0, MAX_OMR_HINT_CHUNKS),
+        total_chunks: RangeU16(0, MAX_OMR_HINT_CHUNKS),
+        message: Str(256),
+    } if received_chunks <= total_chunks
+        && (!complete || (accepted && total_chunks > 0 && received_chunks == total_chunks)),
+    160 => OmrDigestChunk {
+        epoch: Epoch,
+        hint_id: Hash,
+        total_bytes: RangeU32(0, MAX_OMR_DIGEST_CHUNKED_BYTES as u32),
+        chunk_index: RangeU16(0, MAX_OMR_DIGEST_CHUNKS - 1),
+        total_chunks: RangeU16(0, MAX_OMR_DIGEST_CHUNKS),
+        payload_bytes: RangeU32(0, xcr_crypto::omr::MAX_PAYLOAD_BYTES as u32),
+        chunk_data: Bytes(OMR_WIRE_CHUNK_BYTES),
+    } if (total_chunks == 0
+        && chunk_index == 0
+        && total_bytes == 0
+        && payload_bytes == 0
+        && chunk_data.is_empty())
+        || (total_chunks > 0
+            && chunk_index < total_chunks
+            && total_bytes > 0
+            && !chunk_data.is_empty()),
 }
 
 impl NodeRpcResponse {
@@ -351,14 +379,46 @@ impl NodeRpcResponse {
     /// Fallible wire encoder appending to `out`, returning [`WireError`] instead of panicking
     /// when any field violates its wire bounds. Leaves `out` unchanged on error.
     pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
-        if let Self::OmrDigestResponse {
-            found,
-            digest_bytes,
-            ..
-        } = self
-            && *found != !digest_bytes.is_empty()
-        {
-            return Err(WireError::InvalidDiscriminant(u8::from(*found)));
+        match self {
+            Self::OmrDigestResponse {
+                found,
+                digest_bytes,
+                ..
+            } if *found != !digest_bytes.is_empty() => {
+                return Err(WireError::InvalidDiscriminant(u8::from(*found)));
+            }
+            Self::OmrHintChunkAck {
+                accepted,
+                complete,
+                received_chunks,
+                total_chunks,
+                ..
+            } if *received_chunks > *total_chunks
+                || (*complete
+                    && (!*accepted || *total_chunks == 0 || *received_chunks != *total_chunks)) =>
+            {
+                return Err(WireError::InvalidDiscriminant(159));
+            }
+            Self::OmrDigestChunk {
+                total_bytes,
+                chunk_index,
+                total_chunks,
+                payload_bytes,
+                chunk_data,
+                ..
+            } if !((*total_chunks == 0
+                && *chunk_index == 0
+                && *total_bytes == 0
+                && *payload_bytes == 0
+                && chunk_data.is_empty())
+                || (*total_chunks > 0
+                    && *chunk_index < *total_chunks
+                    && *total_bytes > 0
+                    && !chunk_data.is_empty())) =>
+            {
+                return Err(WireError::InvalidDiscriminant(160));
+            }
+            _ => {}
         }
         try_encode_into(self, out)
     }

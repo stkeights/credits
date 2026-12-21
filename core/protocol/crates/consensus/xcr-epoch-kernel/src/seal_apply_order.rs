@@ -1,4 +1,38 @@
-﻿//! Consensus-critical order in which a node applies a sealed epoch (`docs/UPGRADES.md` §10).
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
+//! Consensus-critical order in which a node applies a sealed epoch (`docs/UPGRADES.md` §10).
 //!
 //! The node (`xcr-node`) used to own this ordering in `mesh_node::apply_seal`. Anything peers
 //! must agree on belongs in the rules layer behind the sealed firewall. This module is the
@@ -62,8 +96,15 @@ pub enum PostSealHygieneStep {
     AdvanceLegacyPolicies,
     /// Release abandoned `@name.xcr` handles at `(next_epoch, seal_time_unix)`.
     ReleaseAbandonedHandles,
-    /// Run daily cold-Account archival every [`DAILY_ARCHIVAL_INTERVAL_EPOCHS`] epochs (batch cap
-    /// [`DAILY_ARCHIVAL_BATCH_SIZE`]).
+    /// Run bounded per-epoch `ArchiveRootOnly` cold-Account archival
+    /// ([`crate::seal_apply_plan::build_epoch_archival_plan`], batch cap
+    /// [`DAILY_ARCHIVAL_BATCH_SIZE`]) together with in-stage WAL-atomic post-seal hygiene:
+    /// settled-legacy compaction & cascaded estate-escrow pruning
+    /// (`WalRecord::CompactSettledLegacy`), expired daily free-transfer slot pruning
+    /// (`WalRecord::PruneFreeTransfersBeforeDay`), retired shielded-pool era nullifier compaction
+    /// (`WalRecord::CompactRetiredEra`), holder-proposal snapshot capture
+    /// (`WalRecord::SetHolderProposalSnapshot`), and consensus-gated shielded-pool sunset
+    /// activation (`WalRecord::SetPqPoolSunset`).
     DailyArchivalSweep,
     /// Prune superseded non-nullifier fast-path tx IDs on the daily archival cadence.
     PruneSupersededFastTxIds,
@@ -226,7 +267,11 @@ mod tests {
     #[test]
     fn post_seal_hygiene_order_and_archival_constants_are_canonical() {
         assert_eq!(DAILY_ARCHIVAL_INTERVAL_EPOCHS, 1_440);
-        assert_eq!(DAILY_ARCHIVAL_BATCH_SIZE, 512);
+        assert_eq!(
+            DAILY_ARCHIVAL_BATCH_SIZE,
+            xcr_state::MAX_EPOCH_ARCHIVAL_SWEEP
+        );
+        assert_eq!(DAILY_ARCHIVAL_BATCH_SIZE, 16_384);
         assert_eq!(CLOSED_CONTRACT_PRUNE_GRACE_SECS, 3_600);
         assert_eq!(
             POST_SEAL_HYGIENE_ORDER,

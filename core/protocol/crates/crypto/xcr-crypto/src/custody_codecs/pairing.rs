@@ -81,8 +81,10 @@ pub const PAIRING_SENDER_AUTH_DOMAIN_V2: &str = "XCR.PAIRING.SENDER_AUTH.V2";
 pub const PAIRING_WORD_COUNT: usize = 6;
 /// Maximum UTF-8 byte length of an optional `@handle.xcr` hint in a pairing bundle.
 pub const MAX_PAIRING_HANDLE_HINT_BYTES: usize = 64;
-/// Maximum serialized scoped-grant payload bytes carried inside [`PairingPayload::ScopedDeviceGrant`].
-pub const MAX_PAIRING_GRANT_BYTES: usize = 16_384;
+/// Maximum serialized scoped-grant payload bytes carried inside [`PairingPayload::ScopedDeviceGrant`]
+/// (`u16::MAX = 65,535`, accommodating `SLH-DSA-256s` `LimitedKeyGrant::to_uri()` payloads ~`59.9 KiB`
+/// inside the existing `u16` length-prefixed framing).
+pub const MAX_PAIRING_GRANT_BYTES: usize = u16::MAX as usize;
 /// Maximum raw wire bytes of a valid `xcrpaired2:` bundle.
 pub const MAX_PAIRING_BUNDLE_WIRE_BYTES: usize = ML_KEM_768.ciphertext_bytes
     + 1

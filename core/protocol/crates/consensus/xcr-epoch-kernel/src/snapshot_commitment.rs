@@ -69,8 +69,6 @@ pub const STATE_DIFF_LEAF_DOMAIN: &str = "XCR.STATE.DIFF_LEAF.V1";
 pub const STATE_DIFF_NODE_DOMAIN: &str = "XCR.STATE.DIFF_NODE.V1";
 /// Domain tag for canonical `state_diff_root` empty padding leaves (`06 MEDIUM-07`, unified with `xcr-state`).
 pub const STATE_DIFF_EMPTY_DOMAIN: &str = "XCR.STATE.DIFF_EMPTY.V1";
-/// Legacy retained constant alias for backwards export compatibility.
-pub const STATE_DIFF_ROOT_DOMAIN: &str = "XCR.STATE.DIFF_NODE.V1";
 /// Domain tag binding a sealed snapshot digest to its per-epoch `state_diff_root` (`#13a`).
 pub const SNAPSHOT_WITH_DIFF_V1_DOMAIN: &str = "XCR.NODE.SNAPSHOT_WITH_DIFF.V1";
 /// Maximum supported Merkle proof depth for [`StateDiffInclusionProof`] (matches `xcr-state`).
@@ -550,21 +548,71 @@ pub struct SnapshotPageProof {
     pub siblings: Vec<Hash32>,
 }
 
-/// Ordered per-page hash manifest enabling immediate on-arrival verification of streamed snapshot
-/// pages (`[C-25]`).
+fn build_snapshot_page_tree_levels(page_hashes: &[Hash32]) -> (Vec<Vec<Hash32>>, Hash32) {
+    if page_hashes.is_empty() {
+        return (Vec::new(), Hash32::ZERO);
+    }
+    let page_count = page_hashes.len() as u64;
+    let leaves: Vec<Hash32> = page_hashes
+        .iter()
+        .enumerate()
+        .map(|(i, h)| snapshot_page_leaf(i as u64, h))
+        .collect();
+    let mut levels: Vec<Vec<Hash32>> = Vec::new();
+    levels.push(leaves);
+    while let Some(prev) = levels.last() {
+        if prev.len() <= 1 {
+            break;
+        }
+        let mut next = Vec::with_capacity(prev.len().div_ceil(2));
+        let mut i = 0usize;
+        while i + 1 < prev.len() {
+            next.push(snapshot_page_node(&prev[i], &prev[i + 1]));
+            i += 2;
+        }
+        if i < prev.len() {
+            next.push(prev[i]);
+        }
+        levels.push(next);
+    }
+    let root = levels
+        .last()
+        .and_then(|top| top.first())
+        .map_or(Hash32::ZERO, |top| {
+            snapshot_page_manifest_root(page_count, top)
+        });
+    (levels, root)
+}
+
+/// Ordered per-page hash manifest enabling immediate `O(page_bytes)` arrival verification and
+/// `O(log P)` Merkle inclusion proofs for streamed snapshot pages (`[C-25]`, `S4-05`).
+///
+/// The internal binary Merkle tree levels (`tree_levels`) and root (`cached_root`) are built
+/// once in `O(P)` during [`Self::from_page_hashes`] / [`Self::from_pages`], so
+/// [`Self::prove_page`] extracts sibling hashes in `O(log P)` array lookups without rebuilding
+/// the tree.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotPageManifest {
-    pub page_hashes: Vec<Hash32>,
+    page_hashes: Vec<Hash32>,
+    tree_levels: Vec<Vec<Hash32>>,
+    cached_root: Hash32,
 }
 
 impl SnapshotPageManifest {
-    /// Builds a manifest from precomputed page hashes in ascending `page_index` order (`0..N`).
+    /// Builds a manifest from precomputed page hashes in ascending `page_index` order (`0..N`),
+    /// precomputing the binary Merkle tree levels once in `O(N)` (`S4-05`).
     #[must_use]
     pub fn from_page_hashes(page_hashes: Vec<Hash32>) -> Self {
-        Self { page_hashes }
+        let (tree_levels, cached_root) = build_snapshot_page_tree_levels(&page_hashes);
+        Self {
+            page_hashes,
+            tree_levels,
+            cached_root,
+        }
     }
 
-    /// Builds a manifest directly from ordered snapshot pages.
+    /// Builds a manifest directly from ordered snapshot pages, precomputing the binary Merkle
+    /// tree levels once in `O(N)` (`S4-05`).
     #[must_use]
     pub fn from_pages(pages: &[&[SyncItem]]) -> Self {
         let page_hashes = pages
@@ -572,7 +620,14 @@ impl SnapshotPageManifest {
             .enumerate()
             .map(|(idx, items)| compute_snapshot_page_hash(idx as u64, items))
             .collect();
-        Self { page_hashes }
+        Self::from_page_hashes(page_hashes)
+    }
+
+    /// Returns the ordered per-page hashes committed by this manifest.
+    #[must_use]
+    #[inline]
+    pub fn page_hashes(&self) -> &[Hash32] {
+        &self.page_hashes
     }
 
     /// Total number of pages committed by this manifest.
@@ -582,33 +637,19 @@ impl SnapshotPageManifest {
         self.page_hashes.len()
     }
 
-    /// Computes the canonical 32-byte Merkle root committing to `(page_count, page_hashes[0..N])`.
-    /// Returns [`Hash32::ZERO`] when the manifest is empty.
+    /// Returns the canonical 32-byte Merkle root committing to `(page_count, page_hashes[0..N])`
+    /// in `O(1)` from the cached tree (`Hash32::ZERO` when empty).
     #[must_use]
-    pub fn root(&self) -> Hash32 {
-        if self.page_hashes.is_empty() {
-            return Hash32::ZERO;
-        }
-        let page_count = self.page_hashes.len() as u64;
-        let mut level: Vec<Hash32> = self
-            .page_hashes
-            .iter()
-            .enumerate()
-            .map(|(i, h)| snapshot_page_leaf(i as u64, h))
-            .collect();
-        while level.len() > 1 {
-            let mut next = Vec::with_capacity(level.len().div_ceil(2));
-            let mut i = 0usize;
-            while i + 1 < level.len() {
-                next.push(snapshot_page_node(&level[i], &level[i + 1]));
-                i += 2;
-            }
-            if i < level.len() {
-                next.push(level[i]);
-            }
-            level = next;
-        }
-        snapshot_page_manifest_root(page_count, &level[0])
+    #[inline]
+    pub const fn root(&self) -> Hash32 {
+        self.cached_root
+    }
+
+    /// Alias for [`Self::root`].
+    #[must_use]
+    #[inline]
+    pub const fn pages_root(&self) -> Hash32 {
+        self.cached_root
     }
 
     /// Verifies an incoming snapshot page immediately against this manifest in `O(page_bytes)`.
@@ -623,7 +664,9 @@ impl SnapshotPageManifest {
         compute_snapshot_page_hash(page_index, items) == expected
     }
 
-    /// Generates an `O(log N)` [`SnapshotPageProof`] proving `page_index` belongs to [`Self::root`].
+    /// Extracts an `O(log N)` [`SnapshotPageProof`] proving `page_index` belongs to
+    /// [`Self::root`] directly from the cached Merkle levels (`S4-05`: `<= 32` array reads,
+    /// zero hashing).
     #[must_use]
     pub fn prove_page(&self, page_index: u64) -> Option<SnapshotPageProof> {
         let page_count = self.page_hashes.len() as u64;
@@ -634,28 +677,16 @@ impl SnapshotPageManifest {
             return None;
         }
         let mut idx = usize::try_from(page_index).ok()?;
-        let mut level: Vec<Hash32> = self
-            .page_hashes
-            .iter()
-            .enumerate()
-            .map(|(i, h)| snapshot_page_leaf(i as u64, h))
-            .collect();
-        let mut siblings = Vec::new();
-        while level.len() > 1 {
+        let mut siblings = Vec::with_capacity(self.tree_levels.len().saturating_sub(1));
+        for level in &self.tree_levels {
+            if level.len() <= 1 {
+                break;
+            }
             let promoted = idx == level.len() - 1 && !level.len().is_multiple_of(2);
             if !promoted {
-                siblings.push(level[idx ^ 1]);
+                let sibling = *level.get(idx ^ 1)?;
+                siblings.push(sibling);
             }
-            let mut next = Vec::with_capacity(level.len().div_ceil(2));
-            let mut i = 0usize;
-            while i + 1 < level.len() {
-                next.push(snapshot_page_node(&level[i], &level[i + 1]));
-                i += 2;
-            }
-            if i < level.len() {
-                next.push(level[i]);
-            }
-            level = next;
             idx /= 2;
         }
         Some(SnapshotPageProof {
@@ -1708,5 +1739,117 @@ mod tests {
             .state
             .aux_commitment = Hash32::ZERO;
         assert!(validate_synced_account_keys(&rotated_zero_aux, &mainnet_rules).is_err());
+    }
+
+    #[test]
+    fn s4_05_snapshot_page_manifest_proves_4096_pages_in_o_log_p_bit_exact() {
+        // Reference uncached O(P) root & proof builder to confirm bit-exact identity across
+        // even, power-of-two, and odd page counts (including promoted trailing leaves).
+        fn reference_root_and_proof(
+            page_hashes: &[Hash32],
+            page_index: u64,
+        ) -> (Hash32, SnapshotPageProof) {
+            let page_count = page_hashes.len() as u64;
+            let mut level: Vec<Hash32> = page_hashes
+                .iter()
+                .enumerate()
+                .map(|(i, h)| snapshot_page_leaf(i as u64, h))
+                .collect();
+            let mut idx = page_index as usize;
+            let mut siblings = Vec::new();
+            while level.len() > 1 {
+                let promoted = idx == level.len() - 1 && !level.len().is_multiple_of(2);
+                if !promoted {
+                    siblings.push(level[idx ^ 1]);
+                }
+                let mut next = Vec::with_capacity(level.len().div_ceil(2));
+                let mut i = 0usize;
+                while i + 1 < level.len() {
+                    next.push(snapshot_page_node(&level[i], &level[i + 1]));
+                    i += 2;
+                }
+                if i < level.len() {
+                    next.push(level[i]);
+                }
+                level = next;
+                idx /= 2;
+            }
+            let root = snapshot_page_manifest_root(page_count, &level[0]);
+            (
+                root,
+                SnapshotPageProof {
+                    page_count,
+                    page_index,
+                    siblings,
+                },
+            )
+        }
+
+        // Empty manifest returns Hash32::ZERO and refuses any page proof.
+        let empty = SnapshotPageManifest::from_page_hashes(Vec::new());
+        assert_eq!(empty.root(), Hash32::ZERO);
+        assert_eq!(empty.pages_root(), Hash32::ZERO);
+        assert_eq!(empty.prove_page(0), None);
+
+        // Edge & odd page counts: exact bit-for-bit parity with reference algorithm.
+        for count in [1usize, 2, 3, 5, 7, 17, 63, 64, 65] {
+            let pages: Vec<Vec<SyncItem>> = (0..count)
+                .map(|i| {
+                    let mut b = [0u8; 32];
+                    b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                    b[8] = count as u8;
+                    vec![SyncItem::FinalizedTx(Hash32(b))]
+                })
+                .collect();
+            let refs: Vec<&[SyncItem]> = pages.iter().map(|p| p.as_slice()).collect();
+            let manifest = SnapshotPageManifest::from_pages(&refs);
+            assert_eq!(manifest.page_count(), count);
+            assert_eq!(manifest.root(), manifest.pages_root());
+            for (idx, page) in pages.iter().enumerate() {
+                let (ref_root, ref_proof) =
+                    reference_root_and_proof(manifest.page_hashes(), idx as u64);
+                assert_eq!(manifest.root(), ref_root);
+                let proof = manifest.prove_page(idx as u64).expect("proof");
+                assert_eq!(proof, ref_proof);
+                assert!(verify_snapshot_page_proof(
+                    &ref_root, idx as u64, page, &proof
+                ));
+            }
+            assert_eq!(manifest.prove_page(count as u64), None);
+        }
+
+        // 4,096 pages (and odd 4,095 / 4,097): building once in O(P) and extracting ALL 4,096
+        // proofs in O(log P) must complete effortlessly in milliseconds and match bit-for-bit.
+        for total_pages in [4_095usize, 4_096, 4_097] {
+            let page_items: Vec<Vec<SyncItem>> = (0..total_pages)
+                .map(|i| {
+                    let mut b = [0u8; 32];
+                    b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                    b[16..24].copy_from_slice(&(total_pages as u64).to_le_bytes());
+                    vec![SyncItem::FinalizedTx(Hash32(b))]
+                })
+                .collect();
+            let page_hashes: Vec<Hash32> = page_items
+                .iter()
+                .enumerate()
+                .map(|(i, items)| compute_snapshot_page_hash(i as u64, items))
+                .collect();
+            let manifest = SnapshotPageManifest::from_page_hashes(page_hashes.clone());
+            let root = manifest.pages_root();
+            assert_ne!(root, Hash32::ZERO);
+
+            // Prove EVERY single page (4,096 proofs in O(P log P) array reads, zero re-hashing).
+            for (idx, items) in page_items.iter().enumerate() {
+                let proof = manifest.prove_page(idx as u64).expect("cached page proof");
+                assert!(proof.siblings.len() <= 13);
+                // Spot-check verification + bit-exact reference parity on boundaries & stride.
+                if idx == 0 || idx == total_pages - 1 || idx % 511 == 0 {
+                    assert!(verify_snapshot_page_proof(&root, idx as u64, items, &proof));
+                    let (ref_root, ref_proof) = reference_root_and_proof(&page_hashes, idx as u64);
+                    assert_eq!(root, ref_root);
+                    assert_eq!(proof, ref_proof);
+                }
+            }
+        }
     }
 }

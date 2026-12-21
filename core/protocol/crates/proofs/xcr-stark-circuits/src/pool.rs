@@ -59,12 +59,35 @@
 //! - Neither can spend: that needs `ask`, which no viewing key contains (it isn't even
 //!   derivable from `ak`, since RPO is one way).
 
+use alloc::vec::Vec;
+use core::ops::Deref;
+
 use xcr_crypto::domain_hash;
 
 use xcr_stark::field::{Fp, P};
 
 #[cfg(test)]
 use xcr_stark::rpo::Digest;
+
+/// RAII wrapper volatile-zeroizing every column of a secret STARK witness trace on drop
+/// (including early `Err` returns and unwinding paths).
+pub(crate) struct ZeroizeMatrix<T: Copy + Default>(pub Vec<Vec<T>>);
+
+impl<T: Copy + Default> Deref for ZeroizeMatrix<T> {
+    type Target = [Vec<T>];
+    #[inline]
+    fn deref(&self) -> &[Vec<T>] {
+        &self.0
+    }
+}
+
+impl<T: Copy + Default> Drop for ZeroizeMatrix<T> {
+    fn drop(&mut self) {
+        for col in &mut self.0 {
+            xcr_crypto::zeroize_slice(col);
+        }
+    }
+}
 
 #[inline]
 pub(super) fn ct_eq_slice(a: &[u8], b: &[u8]) -> bool {
@@ -106,24 +129,24 @@ mod notes;
 mod viewing_keys;
 
 pub use emergency_exit::{
-    BackupNoteTree384, EMERGENCY_EXIT_BINDING_DOMAIN, EMERGENCY_EXIT_M31_AIR_ID,
-    EmergencyExitM31Air, EmergencyExitOpening, EmergencyExitProof, EmergencyExitStatement,
-    EmergencyExitWitness, M31_DIGEST_ELEMS, M31_DOMAIN_EXIT_NF, M31_DOMAIN_OWNER, M31_HASH_WIDTH,
-    M31_PERM_ROUNDS, M31Digest, RPO_SUNSET_ASK_AUTH_AIR_ID, SunsetTrigger,
-    TurnstileSunsetCondition, backup_note_commitment, backup_root_from_path_u64,
-    derive_emergency_m31_keys, derive_rpo_sunset_nk_m31, emergency_exit_binding,
-    encode_exit_context_m31, m31_apply_round, m31_compress, m31_digest_from_bytes,
-    m31_digest_to_bytes, m31_exit_nullifier, m31_linear_layer, m31_owner_commitment, m31_permute,
-    m31_round_constants, prove_emergency_exit, prove_emergency_exit_with_params,
-    prove_rpo_sunset_ask_auth, prove_rpo_sunset_ask_auth_default, verify_emergency_exit,
-    verify_emergency_exit_with_params, verify_rpo_sunset_ask_auth,
+    BACKUP_NOTE_ERA_DEPTH, BackupNoteTree384, EMERGENCY_EXIT_BINDING_DOMAIN,
+    EMERGENCY_EXIT_M31_AIR_ID, EmergencyExitM31Air, EmergencyExitOpening, EmergencyExitProof,
+    EmergencyExitStatement, EmergencyExitWitness, M31_DIGEST_ELEMS, M31_DOMAIN_EXIT_NF,
+    M31_DOMAIN_OWNER, M31_HASH_WIDTH, M31_PERM_ROUNDS, M31Digest, RPO_SUNSET_ASK_AUTH_AIR_ID,
+    SunsetTrigger, TurnstileSunsetCondition, backup_empty_root, backup_note_commitment,
+    backup_root_from_path_u64, derive_emergency_m31_keys, derive_rpo_sunset_nk_m31,
+    emergency_exit_binding, encode_exit_context_m31, m31_apply_round, m31_compress,
+    m31_digest_from_bytes, m31_digest_to_bytes, m31_exit_nullifier, m31_linear_layer,
+    m31_owner_commitment, m31_permute, m31_round_constants, prove_emergency_exit,
+    prove_emergency_exit_with_params, prove_rpo_sunset_ask_auth, prove_rpo_sunset_ask_auth_default,
+    verify_emergency_exit, verify_emergency_exit_with_params, verify_rpo_sunset_ask_auth,
 };
 
 pub use keys::{
     AK_DOMAIN, DIVERSIFIER_BYTES, DIVERSIFY_OWNER_DOMAIN, DIVERSIFY_OWNER_RPO_DOMAIN,
     LEGACY_SWEEP_KEY_PREFIX, LK_DOMAIN, LegacySweepKey, NKC_DOMAIN, OWNER_DOMAIN, ShieldedAddress,
-    ShieldedPaymentAddress, SpendingKey, compute_legacy_pool_commitment, diversifier_to_fps,
-    diversify_owner, legacy_auth_key, nullifier_key_commitment, owner_of, spend_auth_key,
+    SpendingKey, compute_legacy_pool_commitment, diversifier_to_fps, diversify_owner,
+    legacy_auth_key, nullifier_key_commitment, owner_of, spend_auth_key,
 };
 pub use note_tree::{
     CLEAN_SET_DEPTH, DEFAULT_ERA_COMPACTION_GRACE_EPOCHS, EraCompactionPolicy, MAX_NOTE_ERA,
@@ -141,11 +164,6 @@ pub use notes::{
     derive_note_shared_secret_v3, digest_bytes, digest_from_bytes, global_position,
     note_commitment, note_commitment_with_asset, note_view_tag, nullifier, nullifier_domain,
     nullifier_global, nullifier_in_era, pq_view_tag_v3, split_global_position,
-};
-#[cfg(test)]
-#[allow(deprecated)]
-pub use notes::{
-    create_note_with_recipient_view_tag, recipient_view_tag, scanner_rejects_recipient_view_tag,
 };
 pub use viewing_keys::{FullViewingKey, IncomingViewingKey};
 

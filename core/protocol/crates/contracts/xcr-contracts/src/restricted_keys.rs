@@ -72,8 +72,8 @@
 //! or revoke the key. Units count against the day when the order is placed, filled or not.
 
 use alloc::vec::Vec;
-use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash};
-use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
+use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash, domain_hash};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
 
 /// Maximum number of [`AgentQuotaPolicy`] entries bound to a single owner account (`Stage-2 #17`).
 pub const MAX_AGENT_POLICIES_PER_ACCOUNT: usize = 16;
@@ -263,6 +263,69 @@ impl AgentQuotaPolicy {
         policy.validate().ok()?;
         Some(policy)
     }
+}
+
+/// Derives a deterministic non-zero 16-byte salt for `UpsertAgentQuotaPolicy` from
+/// `(now_epoch, owner, agent, revoked_by_owner)` using the registered domain tag
+/// `"XCR.AGENT_QUOTA.UPSERT_SALT.V1"` (`S7`).
+#[must_use]
+pub fn agent_quota_policy_epoch_salt(
+    now_epoch: EpochId,
+    owner: &Address,
+    agent: &Address,
+    revoked_by_owner: bool,
+) -> [u8; 16] {
+    let digest = domain_hash(
+        "XCR.AGENT_QUOTA.UPSERT_SALT.V1",
+        &[
+            &now_epoch.0.to_le_bytes(),
+            owner.as_bytes(),
+            agent.as_bytes(),
+            &[u8::from(revoked_by_owner)],
+        ],
+    );
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&digest.0[..16]);
+    if salt == [0u8; 16] {
+        salt[0] = 1;
+    }
+    salt
+}
+
+/// Encodes an [`AgentQuotaPolicy`] with an explicit non-zero 16-byte `salt` (`encoded || salt[16]`)
+/// so repeated register/revoke cycles within the same epoch never collide on nullifiers (`S7`).
+#[must_use]
+pub fn encode_salted_agent_quota_policy(
+    policy: &AgentQuotaPolicy,
+    salt: &[u8; 16],
+) -> Option<Vec<u8>> {
+    if *salt == [0u8; 16] {
+        return None;
+    }
+    let mut out = policy.encode().ok()?;
+    out.extend_from_slice(salt);
+    Some(out)
+}
+
+/// Decodes either a plain [`AgentQuotaPolicy`] payload or a salted
+/// (`policy.encode() || non_zero_salt[16]`) payload (`S7`).
+#[must_use]
+pub fn decode_salted_agent_quota_policy(
+    bytes: &[u8],
+) -> Option<(AgentQuotaPolicy, Option<[u8; 16]>)> {
+    if let Some(policy) = AgentQuotaPolicy::decode(bytes) {
+        return Some((policy, None));
+    }
+    if bytes.len() > 16 {
+        let split = bytes.len() - 16;
+        let salt: [u8; 16] = bytes.get(split..)?.try_into().ok()?;
+        if salt == [0u8; 16] {
+            return None;
+        }
+        let policy = AgentQuotaPolicy::decode(bytes.get(..split)?)?;
+        return Some((policy, Some(salt)));
+    }
+    None
 }
 
 pub const KEY_ROLE_REVOKE: u8 = 0;
@@ -1532,5 +1595,48 @@ mod tests {
             ..policy
         };
         assert!(over_allowlist.check_spend(10, 0, &api_provider).is_err());
+    }
+
+    #[test]
+    fn s7_agent_quota_policy_salted_codec_and_epoch_salt_roundtrip() {
+        let owner = Address::from_bytes([0x11; 32]);
+        let agent = Address::from_bytes([0x22; 32]);
+        let s_active = agent_quota_policy_epoch_salt(EpochId(42), &owner, &agent, false);
+        let s_revoked = agent_quota_policy_epoch_salt(EpochId(42), &owner, &agent, true);
+        let s_next = agent_quota_policy_epoch_salt(EpochId(43), &owner, &agent, false);
+        assert_ne!(s_active, [0u8; 16]);
+        assert_ne!(s_active, s_revoked);
+        assert_ne!(s_active, s_next);
+
+        let agent_pk =
+            xcr_crypto::Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x33; 32])
+                .public_key();
+        let policy = AgentQuotaPolicy {
+            agent_key: agent_pk,
+            max_bits_per_epoch: 10_000,
+            max_bits_per_tx: 2_500,
+            allowed_recipients: alloc::vec![Address::from_bytes([0x44; 32])],
+            revoked_by_owner: false,
+            expiry_epoch: Some(100),
+        };
+
+        // Plain payload decodes with salt = None.
+        let plain = policy.encode().unwrap();
+        assert_eq!(
+            decode_salted_agent_quota_policy(&plain),
+            Some((policy.clone(), None))
+        );
+
+        // Salted payload roundtrips and rejects all-zero salt.
+        assert_eq!(encode_salted_agent_quota_policy(&policy, &[0u8; 16]), None);
+        let salted = encode_salted_agent_quota_policy(&policy, &s_active).unwrap();
+        assert_eq!(
+            decode_salted_agent_quota_policy(&salted),
+            Some((policy.clone(), Some(s_active)))
+        );
+
+        let mut zero_salted = plain;
+        zero_salted.extend_from_slice(&[0u8; 16]);
+        assert_eq!(decode_salted_agent_quota_policy(&zero_salted), None);
     }
 }

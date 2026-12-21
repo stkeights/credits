@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Parallel lane payments. Moving a lane forward is [`advance`].
+//! Parallel lane payments. Moving a lane forward is [`lane_advance`].
 
 use alloc::format;
 use alloc::string::ToString;

@@ -46,6 +46,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
+use xcr_codec::wire::WireError;
 use xcr_crypto::{HandshakeInit, HandshakeInitV4, ct_eq_slice, domain_hash};
 use xcr_primitives::Hash32;
 
@@ -81,8 +82,25 @@ pub struct Xq02Header {
 }
 
 impl Xq02Header {
+    /// Fallible `XQ02` packet encoder returning [`WireError::LengthOverflow`] when the inner
+    /// [`WireFrame`] payload exceeds [`MAX_FRAGMENTED_PACKET_BYTES`].
+    pub fn try_encode(&self) -> Result<Vec<u8>, WireError> {
+        let mut out = Vec::with_capacity(
+            XQ02_HEADER_LEN
+                .saturating_add(18)
+                .saturating_add(self.frame.payload.len()),
+        );
+        write_quic_header(&mut out, self.connection_id, self.packet_number);
+        WireFrame::try_encode_raw_into(self.frame.channel, &self.frame.payload, &mut out)?;
+        Ok(out)
+    }
+
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(XQ02_HEADER_LEN + 18 + self.frame.payload.len());
+        let mut out = Vec::with_capacity(
+            XQ02_HEADER_LEN
+                .saturating_add(18)
+                .saturating_add(self.frame.payload.len()),
+        );
         write_quic_header(&mut out, self.connection_id, self.packet_number);
         WireFrame::encode_raw_into(self.frame.channel, &self.frame.payload, &mut out);
         out
@@ -217,14 +235,31 @@ pub fn fragment_message_id(datagram: &[u8]) -> Option<u64> {
     parse_fragment(datagram).map(|f| f.message_id)
 }
 
-/// Sliding 128-bit replay window for completed `XQF3` fragment `message_id`s (`M-1`), defeating
-/// on-path replay of authenticated fragments.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Sliding replay window size in completed `XQF3` fragment `message_id`s (`4,096` IDs, `512 B`
+/// per session, `S4-14`), preventing ~2,060-fragment `SLH-DSA-256s` seals from being dropped under
+/// `1,000+` TPS concurrent traffic.
+pub const FRAG_REPLAY_WINDOW_IDS: u64 = 4_096;
+
+/// Sliding 4,096-bit (`[u64; 64]`, `512 B` per session) replay window for completed `XQF3`
+/// fragment `message_id`s (`M-1`, `S4-14`), defeating on-path replay of authenticated fragments
+/// without dropping large multi-thousand-fragment seals under high TPS concurrency.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FragReplayWindow {
     initialized: bool,
     highest: u64,
-    /// Bit `k` (`0..128`) is set iff `highest.wrapping_sub(k)` was already reassembled.
-    bitmap: u128,
+    /// Bit `k` (`0..4_096`) at word `k >> 6`, bit `k & 63` is set iff
+    /// `highest.wrapping_sub(k)` was already reassembled.
+    bitmap: [u64; 64],
+}
+
+impl Default for FragReplayWindow {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            highest: 0,
+            bitmap: [0u64; 64],
+        }
+    }
 }
 
 impl FragReplayWindow {
@@ -237,32 +272,49 @@ impl FragReplayWindow {
             return false;
         }
         let behind = self.highest.wrapping_sub(message_id);
-        if behind >= 128 {
+        if behind >= FRAG_REPLAY_WINDOW_IDS {
             return true;
         }
-        (self.bitmap & (1u128 << behind)) != 0
+        let word = (behind >> 6) as usize;
+        let bit = behind & 63;
+        (self.bitmap[word] & (1u64 << bit)) != 0
     }
 
     pub fn mark_completed(&mut self, message_id: u64) {
         if !self.initialized {
             self.initialized = true;
             self.highest = message_id;
-            self.bitmap = 1;
+            self.bitmap = [0u64; 64];
+            self.bitmap[0] = 1;
             return;
         }
         let delta = message_id.wrapping_sub(self.highest) as i64;
         if delta > 0 {
             let shift = delta as u64;
-            if shift >= 128 {
-                self.bitmap = 1;
+            if shift >= FRAG_REPLAY_WINDOW_IDS {
+                self.bitmap = [0u64; 64];
+                self.bitmap[0] = 1;
             } else {
-                self.bitmap = (self.bitmap << shift) | 1;
+                let word_shift = (shift >> 6) as usize;
+                let bit_shift = (shift & 63) as u32;
+                for i in (0..64).rev() {
+                    if i < word_shift {
+                        self.bitmap[i] = 0;
+                    } else {
+                        let mut v = self.bitmap[i - word_shift] << bit_shift;
+                        if bit_shift > 0 && i > word_shift {
+                            v |= self.bitmap[i - word_shift - 1] >> (64 - bit_shift);
+                        }
+                        self.bitmap[i] = v;
+                    }
+                }
+                self.bitmap[0] |= 1;
             }
             self.highest = message_id;
         } else {
             let behind = self.highest.wrapping_sub(message_id);
-            if behind < 128 {
-                self.bitmap |= 1u128 << behind;
+            if behind < FRAG_REPLAY_WINDOW_IDS {
+                self.bitmap[(behind >> 6) as usize] |= 1u64 << (behind & 63);
             }
         }
     }
@@ -790,12 +842,6 @@ pub fn inbound_handshake_v4_id(init: &HandshakeInitV4) -> Hash32 {
     domain_hash(INBOUND_HANDSHAKE_V4_ID, &[&init.to_bytes()])
 }
 
-/// Alias for [`inbound_handshake_v4_id`] matching the V3 helper naming convention.
-#[inline]
-pub fn inbound_handshake_v4_init_id(init: &HandshakeInitV4) -> Hash32 {
-    inbound_handshake_v4_id(init)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -915,18 +961,38 @@ mod tests {
     }
 
     #[test]
-    fn frag_replay_window_tracks_128_ids() {
+    fn frag_replay_window_tracks_4096_ids_and_handles_2500_id_gap() {
         let mut w = FragReplayWindow::default();
         assert!(!w.is_replayed(10));
         w.mark_completed(10);
         assert!(w.is_replayed(10));
         assert!(!w.is_replayed(11));
-        w.mark_completed(200);
-        assert!(w.is_replayed(200));
-        assert!(w.is_replayed(10)); // older than 128 behind highest
-        assert!(!w.is_replayed(150));
-        w.mark_completed(150);
-        assert!(w.is_replayed(150));
+
+        // Gap of 2,500 concurrent IDs (e.g. ~2,060-fragment SLH-DSA-256s seal completing after
+        // 2,500 smaller concurrent messages): out-of-order ID inside window is accepted once and
+        // exact duplicates are rejected!
+        w.mark_completed(2_510);
+        assert!(w.is_replayed(2_510));
+        assert!(w.is_replayed(10)); // previously marked, still tracked 2,500 behind highest
+        assert!(!w.is_replayed(11)); // uncompleted ID 2,499 behind highest accepted cleanly!
+        w.mark_completed(11);
+        assert!(w.is_replayed(11)); // exact duplicate now rejected!
+
+        // Boundary at 4,095 vs 4,096 behind highest.
+        w.mark_completed(5_000);
+        assert!(!w.is_replayed(5_000 - 4_095));
+        w.mark_completed(5_000 - 4_095);
+        assert!(w.is_replayed(5_000 - 4_095));
+        assert!(w.is_replayed(5_000 - 4_096)); // strictly outside 4,096-ID window
+
+        // Wrapping across u64::MAX works cleanly.
+        let mut wrap = FragReplayWindow::default();
+        wrap.mark_completed(u64::MAX - 10);
+        wrap.mark_completed(2_490); // 2,501 ahead modulo 2^64
+        assert!(wrap.is_replayed(u64::MAX - 10));
+        assert!(!wrap.is_replayed(u64::MAX - 9));
+        wrap.mark_completed(u64::MAX - 9);
+        assert!(wrap.is_replayed(u64::MAX - 9));
     }
 
     #[test]
@@ -995,7 +1061,7 @@ mod tests {
         )
         .expect("start v4 handshake");
         let id1 = inbound_handshake_v4_id(&init_v4);
-        let id2 = inbound_handshake_v4_init_id(&init_v4);
+        let id2 = inbound_handshake_v4_id(&init_v4);
         assert_eq!(id1, id2);
         let expected = domain_hash(INBOUND_HANDSHAKE_V4_ID, &[&init_v4.to_bytes()]);
         assert_eq!(id1, expected);

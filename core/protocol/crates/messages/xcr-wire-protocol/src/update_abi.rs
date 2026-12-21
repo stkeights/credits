@@ -53,7 +53,8 @@ use xcr_consensus::NetworkProfile;
 use xcr_primitives::{Hash32, hex_encode};
 
 pub use crate::release_wire::{
-    NODE_RELEASE_MANIFEST_FORMAT, RELEASE_POLICY_ROTATION_FORMAT, RELEASE_SIGNAL_FORMAT,
+    NODE_RELEASE_MANIFEST_FORMAT, RELEASE_AUTHORITY_CHECKPOINT_FORMAT,
+    RELEASE_POLICY_ROTATION_FORMAT, RELEASE_SIGNAL_FORMAT,
 };
 
 // ── --self-check CLI & Stdout ABI ───────────────────────────────────────────────────────────────
@@ -419,6 +420,9 @@ pub enum ReleaseDocumentKind {
     Manifest,
     Rotation,
     Signal,
+    /// Seal-anchored [`crate::release_wire::ReleaseAuthorityCheckpoint`]
+    /// (`XCR_RELEASE_AUTHORITY_CHECKPOINT_V1`, `S4-07`), enabling gossip past Rotation `#65`.
+    AuthorityCheckpoint,
     Unknown,
 }
 
@@ -435,17 +439,21 @@ pub fn classify_release_document(text: &str) -> ReleaseDocumentKind {
         Some(NODE_RELEASE_MANIFEST_FORMAT) => ReleaseDocumentKind::Manifest,
         Some(RELEASE_POLICY_ROTATION_FORMAT) => ReleaseDocumentKind::Rotation,
         Some(RELEASE_SIGNAL_FORMAT) => ReleaseDocumentKind::Signal,
+        Some(RELEASE_AUTHORITY_CHECKPOINT_FORMAT) => ReleaseDocumentKind::AuthorityCheckpoint,
         _ => ReleaseDocumentKind::Unknown,
     }
 }
 
-/// Returns `true` for a replacement release policy (`XCR_RELEASE_POLICY_ROTATION_V1`) or a miner
-/// build signal (`XCR_RELEASE_SIGNAL_V1`) — documents that travel without a binary.
+/// Returns `true` for a replacement release policy (`XCR_RELEASE_POLICY_ROTATION_V1`), a miner
+/// build signal (`XCR_RELEASE_SIGNAL_V1`), or a seal-anchored authority checkpoint
+/// (`XCR_RELEASE_AUTHORITY_CHECKPOINT_V1`) — documents that travel without a binary.
 #[must_use]
 pub fn is_release_side_document(text: &str) -> bool {
     matches!(
         classify_release_document(text),
-        ReleaseDocumentKind::Rotation | ReleaseDocumentKind::Signal
+        ReleaseDocumentKind::Rotation
+            | ReleaseDocumentKind::Signal
+            | ReleaseDocumentKind::AuthorityCheckpoint
     )
 }
 
@@ -576,6 +584,13 @@ mod tests {
             ReleaseDocumentKind::Signal
         );
         assert!(is_release_side_document("format=XCR_RELEASE_SIGNAL_V1\n"));
+        assert_eq!(
+            classify_release_document("format=XCR_RELEASE_AUTHORITY_CHECKPOINT_V1\n"),
+            ReleaseDocumentKind::AuthorityCheckpoint
+        );
+        assert!(is_release_side_document(
+            "format=XCR_RELEASE_AUTHORITY_CHECKPOINT_V1\n"
+        ));
         assert_eq!(
             classify_release_document("format=UNKNOWN\n"),
             ReleaseDocumentKind::Unknown

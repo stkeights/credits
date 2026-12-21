@@ -69,22 +69,27 @@ pub use association_set_air::{
     prove_clean_origin, prove_clean_origin_pq128, try_clean_leaf_in_era, verify_clean_origin,
     verify_clean_origin_pq128,
 };
-pub use association_set_proof::{prove_pool_innocence_pq128, verify_pool_innocence_pq128};
+pub use association_set_proof::{
+    CLEAN_SET_DELTA_MAGIC, CleanSetDelta, CleanSetDeltaError, EraPoolIndex, EraPoolLookup,
+    INNOCENT_PAYMENT_MAGIC, InnocentPayment, MAX_CLEAN_SET_DELTA_BYTES,
+    MAX_CLEAN_SET_DELTA_CARRIED, MAX_CLEAN_SET_DELTA_LEAVES, MAX_INNOCENT_PAYMENT_BYTES,
+    prove_pool_innocence_pq128, verify_pool_innocence_pq128,
+};
 pub use holder_signal::{prove_holder_signal_pq128, verify_holder_signal_pq128};
 pub use pool::{
-    ASSET_CM_DOMAIN, ASSET_ID_DOMAIN, BackupNoteTree384, COMPACT_NOTE_HEADER_BYTES,
-    CompactNoteHeader, DEFAULT_ERA_COMPACTION_GRACE_EPOCHS, EMERGENCY_EXIT_BINDING_DOMAIN,
-    EMERGENCY_EXIT_M31_AIR_ID, EmergencyExitM31Air, EmergencyExitOpening, EmergencyExitProof,
-    EmergencyExitStatement, EmergencyExitWitness, EraCompactionPolicy, M31Digest,
-    MAX_ASSET_MEMO_BYTES, RETIRED_ERA_ARCHIVE_DOMAIN, RETIRED_ERA_ARCHIVE_ROOT_BYTES,
-    RPO_SUNSET_ASK_AUTH_AIR_ID, RetiredEraArchiveRoot, SunsetTrigger, TurnstileSunsetCondition,
-    asset_digest, backup_note_commitment, backup_root_from_path_u64, compact_view_tag,
-    create_note_v3_with_asset, create_note_with_asset, derive_emergency_m31_keys,
-    derive_rpo_sunset_nk_m31, emergency_exit_binding, m31_exit_nullifier, m31_owner_commitment,
-    note_commitment_with_asset, nullifier_global, prove_emergency_exit,
-    prove_emergency_exit_with_params, prove_rpo_sunset_ask_auth, prove_rpo_sunset_ask_auth_default,
-    split_global_position, verify_emergency_exit, verify_emergency_exit_with_params,
-    verify_rpo_sunset_ask_auth,
+    ASSET_CM_DOMAIN, ASSET_ID_DOMAIN, BACKUP_NOTE_ERA_DEPTH, BackupNoteTree384,
+    COMPACT_NOTE_HEADER_BYTES, CompactNoteHeader, DEFAULT_ERA_COMPACTION_GRACE_EPOCHS,
+    EMERGENCY_EXIT_BINDING_DOMAIN, EMERGENCY_EXIT_M31_AIR_ID, EmergencyExitM31Air,
+    EmergencyExitOpening, EmergencyExitProof, EmergencyExitStatement, EmergencyExitWitness,
+    EraCompactionPolicy, M31Digest, MAX_ASSET_MEMO_BYTES, RETIRED_ERA_ARCHIVE_DOMAIN,
+    RETIRED_ERA_ARCHIVE_ROOT_BYTES, RPO_SUNSET_ASK_AUTH_AIR_ID, RetiredEraArchiveRoot,
+    SunsetTrigger, TurnstileSunsetCondition, asset_digest, backup_empty_root,
+    backup_note_commitment, backup_root_from_path_u64, compact_view_tag, create_note_v3_with_asset,
+    create_note_with_asset, derive_emergency_m31_keys, derive_rpo_sunset_nk_m31,
+    emergency_exit_binding, m31_exit_nullifier, m31_owner_commitment, note_commitment_with_asset,
+    nullifier_global, prove_emergency_exit, prove_emergency_exit_with_params,
+    prove_rpo_sunset_ask_auth, prove_rpo_sunset_ask_auth_default, split_global_position,
+    verify_emergency_exit, verify_emergency_exit_with_params, verify_rpo_sunset_ask_auth,
 };
 pub use pool_air::{
     ERA_MIGRATION_REVIVAL_AIR_ID, ERA_MIGRATION_REVIVAL_BINDING_DOMAIN,
@@ -101,8 +106,8 @@ pub use pool_air::{
     verify_era_migration_revival_pq128,
 };
 pub use pool_tx::{
-    build_pool_tx_global, build_pool_tx_pq128_asset, build_pool_tx_pq128_asset_in_era,
-    build_pool_tx_pq128_global,
+    MAX_INPUTS, MAX_OUTPUTS, build_pool_tx_global, build_pool_tx_pq128_asset,
+    build_pool_tx_pq128_asset_in_era, build_pool_tx_pq128_global, try_encode_note, try_note_bytes,
 };
 pub use pq_reserves::{
     MAX_SOLVENCY_VALUE, PQ_CUSTOMER_SUM_SIBLING_V3_BYTES, PQ_RES_LEAF_DOMAIN_V3,
@@ -124,19 +129,9 @@ pub use zk_fold_air::{
     DOMAIN_ZK_FOLD_CTX, DOMAIN_ZK_FOLD_HASH32, DOMAIN_ZK_FOLD_STATE_INIT,
     DOMAIN_ZK_FOLD_STATE_STEP, DOMAIN_ZK_FOLD_TX_INIT, DOMAIN_ZK_FOLD_TX_STEP,
     MAX_ZK_FOLD_STARK_PROOF_BYTES, MAX_ZK_FOLD_STARK_STEPS, ZERO_TX_RPO_DIGEST,
-    ZK_FOLD_BATCH_AIR_ID, ZK_FOLD_BATCH_STATEMENT_BYTES, ZkFoldBatchAir, ZkFoldBatchStatement,
+    ZK_FOLD_BATCH_AIR_ID, ZK_FOLD_BATCH_STATEMENT_BYTES, ZK_FOLD_WORKER_DOMAIN, ZkFoldBatchAir,
+    ZkFoldBatchStatement, prove_zk_fold_batch_bound, prove_zk_fold_batch_for_worker,
     prove_zk_fold_batch_stark, rpo_digest_from_hash32, rpo_zk_fold_final_state,
-    rpo_zk_tx_batch_root, verify_zk_fold_batch_stark,
+    rpo_zk_tx_batch_root, verify_zk_fold_batch_bound, verify_zk_fold_batch_for_worker,
+    verify_zk_fold_batch_stark,
 };
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "renamed to `association_set_air`")]
-pub mod clean_origin {
-    pub use super::association_set_air::*;
-}
-
-#[allow(dead_code, deprecated, unused_imports)]
-#[deprecated(since = "0.5.8", note = "renamed to `association_set_proof`")]
-pub mod pool_innocence {
-    pub use super::association_set_proof::*;
-}

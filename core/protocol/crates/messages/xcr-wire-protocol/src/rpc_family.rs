@@ -92,21 +92,6 @@ struct_codec! {
     }
 }
 
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.7",
-    note = "renamed to `MAX_FAMILY_ACCOUNT_SPENDS` (docs/NAMING_MIGRATION.md)"
-)]
-pub const MAX_FAMILY_POCKET_SPENDS: usize = MAX_FAMILY_ACCOUNT_SPENDS;
-#[allow(dead_code, clippy::too_many_arguments)]
-#[deprecated(
-    since = "0.5.7",
-    note = "renamed to `FamilyAccountWire` (docs/NAMING_MIGRATION.md)"
-)]
-pub type FamilyPocketWire = FamilyAccountWire;
-// xcr-rename: keep-end
-
 #[cfg(test)]
 mod tests {
     use super::*;

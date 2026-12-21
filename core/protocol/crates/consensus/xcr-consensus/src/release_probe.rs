@@ -1,5 +1,38 @@
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
 //! Fixed-input accept and refuse checks for every public consensus decision that is pure.
-#![allow(deprecated)]
 
 use alloc::collections::BTreeMap;
 
@@ -44,10 +77,7 @@ use crate::{
     ConsensusClock, MAX_CLOCK_STEP_PER_EPOCH_SECS, ValidatorTimeSample,
     prove_ungrindable_epoch_seed, seed_delay_digests_match_pins, verify_ungrindable_epoch_seed,
 };
-use crate::{
-    EpochLifecycleEngine, GenesisStandbyStatus, MAINNET_GENESIS_UNIX, NetworkProfile,
-    VerifiableGenesisBeacon,
-};
+use crate::{GenesisStandbyStatus, MAINNET_GENESIS_UNIX, NetworkProfile, VerifiableGenesisBeacon};
 
 const CHAIN: ChainDomain = ChainDomain::new("xcr-consensus-probe", Hash32([0x11; 32]));
 
@@ -1167,19 +1197,24 @@ fn lifecycle() -> Result<String, String> {
             .is_err(),
         "consensus.lifecycle mainnet unlocked without a pinned checkpoint",
     )?;
-    let mut engine = EpochLifecycleEngine::from_fair_genesis(beacon);
     let dag = EpochShareDag::new(
         EpochId(0),
-        engine.current_epoch_seed,
+        beacon.derive_epoch0_seed(),
         3,
         PoncVmConfig::devnet_profile(),
     );
-    let report = engine.advance_epoch(&dag, Amount::ZERO, 0, &[]);
+    let settlement = dag.settle_epoch(Amount::ZERO);
+    let mut work_rate = WorkPerCreditEma::new(1_000_000);
+    let rate_after = work_rate.observe_epoch(0, Amount::ZERO);
+    let next_committee = QuorumCommittee::elect_from_settlement(EpochId(1), &settlement, &[]);
+    let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
     yes(
-        report.closed_epoch == EpochId(0)
-            && report.next_epoch == EpochId(1)
-            && report.work_rate_micros == 1_000_000,
-        "consensus.lifecycle an empty epoch moved the work rate or did not advance",
+        settlement.epoch == EpochId(0)
+            && settlement.payouts.is_empty()
+            && next_committee.members().is_empty()
+            && schedule.rules_at(EpochId(0)).version == 1
+            && rate_after == 1_000_000,
+        "consensus.lifecycle an empty epoch moved the work rate or did not keep genesis state",
     )?;
     Ok("consensus.lifecycle standby=countdown ready=accept premine=accept premine=refuse empty_epoch=rate_stays".to_owned())
 }

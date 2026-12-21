@@ -40,8 +40,8 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 use xcr_contracts::amm_pools::{
-    POOL_FEE_TIER_STANDARD_BPS, PoolCurve, U256, isqrt_u128, mul_div_floor_u128,
-    pool_liquidity_digest, pool_liquidity_digest_v2, resolve_base_asset_and_tier,
+    POOL_FEE_TIER_STANDARD_BPS, PoolCurve, U256, mul_div_floor_u128, pool_liquidity_digest,
+    pool_liquidity_digest_v2, pool_liquidity_with_curve_digest_u128, resolve_base_asset_and_tier,
     stableswap_invariant_d, verify_pool_sig_in,
 };
 use xcr_crypto::{PublicKey, chain_domain_hash};
@@ -51,13 +51,19 @@ use xcr_wire_protocol::rpc::NodeRpcRequest;
 
 use crate::{
     Change, Ctx, Outcome, charge_split, debit_balance_checked, reject, require_weight_fee,
-    unchanged,
+    unchanged, weight_min_fee_for_bytes,
 };
 
 /// Dead shares permanently locked at `Address([0u8; 32])` on first pool deposit (`STATE-06`).
 pub const MINIMUM_LIQUIDITY: u64 = 1_000;
 
-/// Runs a [`NodeRpcRequest::PoolLiquidity`]: adds liquidity, or removes it when `is_remove`.
+/// Fixed wire overhead of [`NodeRpcRequest::SwapStableSwap`] excluding `signature_bytes`
+/// (`tag(1) + tx_id(32) + trader(32) + trader_pubkey(33) + pool_key(32) + is_buy_asset(1) +
+/// amount_in(16) + min_out(16) + fee(16) + salt(16) + sig_len(4) = 199`).
+const SWAP_STABLESWAP_FIXED_WIRE_BYTES: usize = 199;
+
+/// Runs a [`NodeRpcRequest::PoolLiquidity`] (tag 41) or [`NodeRpcRequest::PoolLiquidityWithCurve`]
+/// (tag 103): adds liquidity, or removes it when `is_remove`.
 pub fn pool_liquidity(
     chain: &ChainDomain,
     req: &NodeRpcRequest,
@@ -67,11 +73,15 @@ pub fn pool_liquidity(
     pool_liquidity_inner(chain, req, None, None, None, state, ctx)
 }
 
-/// Runs a [`NodeRpcRequest::PoolLiquidity`] targeting an explicit [`PoolCurve`]
-/// (`PoolCurve::ConstantProduct` or `PoolCurve::StableSwap { amp }`, `[E-07]`).
+/// Runs a [`NodeRpcRequest::PoolLiquidity`] or [`NodeRpcRequest::PoolLiquidityWithCurve`]
+/// targeting an explicit [`PoolCurve`] (`PoolCurve::ConstantProduct` or
+/// `PoolCurve::StableSwap { amp }`, `[E-07]`, `RA2-CRIT-04`).
 ///
-/// Creating a new `StableSwap` pool validates `MIN_STABLESWAP_AMP <= amp <= MAX_STABLESWAP_AMP`
-/// and `stableswap_invariant_d(reserve_xcr, reserve_asset, amp) > 0`, and persists the pool via
+/// Tag-103 [`NodeRpcRequest::PoolLiquidityWithCurve`] requests are authenticated unconditionally
+/// via [`pool_liquidity_with_curve_digest_u128`] (committing to `curve_kind`, `stableswap_amp`,
+/// and full `u128` LP share counts under `"XCR.POOL.LIQUIDITY_CURVE.V1"`). Creating a new
+/// `StableSwap` pool validates `MIN_STABLESWAP_AMP <= amp <= MAX_STABLESWAP_AMP` and
+/// `stableswap_invariant_d(reserve_xcr, reserve_asset, amp) > 0`, and persists the pool via
 /// [`WalRecord::UpsertLiquidityPoolV2`]. Existing pools reject curve mismatches.
 pub fn pool_liquidity_with_curve(
     chain: &ChainDomain,
@@ -115,7 +125,7 @@ fn pool_liquidity_inner(
     ctx: &Ctx,
 ) -> Outcome {
     let mut records: Vec<WalRecord> = Vec::new();
-    let NodeRpcRequest::PoolLiquidity {
+    let (
         is_remove,
         tx_id,
         provider,
@@ -126,9 +136,82 @@ fn pool_liquidity_inner(
         fee,
         salt,
         signature_bytes,
-    } = req
-    else {
-        unreachable!("dispatched by request type")
+        requested_curve,
+        wire_curve_fields,
+    ) = match req {
+        NodeRpcRequest::PoolLiquidity {
+            is_remove,
+            tx_id,
+            provider,
+            provider_pubkey,
+            asset_id,
+            xcr_amount,
+            asset_units_or_lp_shares,
+            fee,
+            salt,
+            signature_bytes,
+        } => (
+            *is_remove,
+            tx_id,
+            provider,
+            provider_pubkey,
+            asset_id,
+            xcr_amount,
+            u128::from(*asset_units_or_lp_shares),
+            fee,
+            salt,
+            signature_bytes,
+            requested_curve,
+            None,
+        ),
+        NodeRpcRequest::PoolLiquidityWithCurve {
+            is_remove,
+            tx_id,
+            provider,
+            provider_pubkey,
+            asset_id,
+            xcr_amount,
+            asset_units_or_lp_shares,
+            curve_kind,
+            stableswap_amp,
+            fee,
+            salt,
+            signature_bytes,
+        } => {
+            let wire_curve = match *curve_kind {
+                0 => PoolCurve::ConstantProduct,
+                1 => PoolCurve::StableSwap {
+                    amp: *stableswap_amp,
+                },
+                _ => {
+                    return reject(state, *tx_id, "unsupported liquidity pool curve_kind");
+                }
+            };
+            if let Some(explicit_curve) = requested_curve
+                && explicit_curve != wire_curve
+            {
+                return reject(
+                    state,
+                    *tx_id,
+                    "requested liquidity pool curve does not match wire curve_kind",
+                );
+            }
+            (
+                *is_remove,
+                tx_id,
+                provider,
+                provider_pubkey,
+                asset_id,
+                xcr_amount,
+                *asset_units_or_lp_shares,
+                fee,
+                salt,
+                signature_bytes,
+                Some(wire_curve),
+                Some((*curve_kind, *stableswap_amp)),
+            )
+        }
+        _ => unreachable!("dispatched by request type"),
     };
     {
         if state.spent_nullifiers.contains(tx_id) {
@@ -139,39 +222,88 @@ fn pool_liquidity_inner(
         {
             return reject(state, *tx_id, "pool liquidity deadline expired");
         }
-        let expected: Hash32 = match (min_token_out, deadline_unix) {
-            (Some(min_tok), Some(deadline)) => pool_liquidity_digest_v2(
-                chain,
-                *is_remove,
-                provider,
-                asset_id,
-                *xcr_amount,
-                *asset_units_or_lp_shares,
-                min_tok,
-                deadline,
-                *fee,
-                salt,
-            ),
-            _ => pool_liquidity_digest(
-                chain,
-                *is_remove,
-                provider,
-                asset_id,
-                *xcr_amount,
-                *asset_units_or_lp_shares,
-                *fee,
-                salt,
-            ),
+        let expected: Hash32 = match (wire_curve_fields, min_token_out, deadline_unix) {
+            (Some((curve_kind, stableswap_amp)), None, None) => {
+                pool_liquidity_with_curve_digest_u128(
+                    chain,
+                    is_remove,
+                    provider,
+                    asset_id,
+                    *xcr_amount,
+                    asset_units_or_lp_shares,
+                    curve_kind,
+                    stableswap_amp,
+                    *fee,
+                    salt,
+                )
+            }
+            (Some(_), _, _) => {
+                return reject(
+                    state,
+                    *tx_id,
+                    "pool_liquidity_v2 does not support PoolLiquidityWithCurve",
+                );
+            }
+            (None, Some(min_tok), Some(deadline)) => {
+                let Ok(v64) = u64::try_from(asset_units_or_lp_shares) else {
+                    return reject(
+                        state,
+                        *tx_id,
+                        "pool_liquidity_v2 asset_units_or_lp_shares exceeds u64",
+                    );
+                };
+                pool_liquidity_digest_v2(
+                    chain,
+                    is_remove,
+                    provider,
+                    asset_id,
+                    *xcr_amount,
+                    v64,
+                    min_tok,
+                    deadline,
+                    *fee,
+                    salt,
+                )
+            }
+            (None, _, _) => {
+                let Ok(v64) = u64::try_from(asset_units_or_lp_shares) else {
+                    return reject(
+                        state,
+                        *tx_id,
+                        "pool_liquidity asset_units_or_lp_shares exceeds u64",
+                    );
+                };
+                pool_liquidity_digest(
+                    chain,
+                    is_remove,
+                    provider,
+                    asset_id,
+                    *xcr_amount,
+                    v64,
+                    *fee,
+                    salt,
+                )
+            }
         };
         // Verify fee, digest, and signature BEFORE scanning `state.tokens`.
         if expected != *tx_id
             || require_weight_fee(req, *fee, ctx).is_err()
-            || *asset_units_or_lp_shares == 0
+            || asset_units_or_lp_shares == 0
             || !verify_pool_sig_in(state, provider_pubkey, provider, tx_id, signature_bytes)
         {
             return reject(state, *tx_id, "invalid pool liquidity signature or token");
         }
-        let resolved_tier = if state.tokens.contains_key(asset_id) {
+        let existing_pool = state.liquidity_pools.get(asset_id);
+        // `S2-5.1`: O(1) base-asset & fee-tier resolution from `StoredLiquidityPool` metadata on
+        // existing pools (falling back to linear scan only when creating a brand-new derived tier).
+        let resolved_tier = if let Some(existing) = existing_pool {
+            let base_id = existing.effective_base_asset_id();
+            if state.tokens.contains_key(&base_id) {
+                Some((base_id, existing.fee_bps))
+            } else {
+                resolve_base_asset_and_tier(asset_id, state.tokens.keys())
+            }
+        } else if state.tokens.contains_key(asset_id) {
             Some((*asset_id, POOL_FEE_TIER_STANDARD_BPS))
         } else {
             resolve_base_asset_and_tier(asset_id, state.tokens.keys())
@@ -203,7 +335,7 @@ fn pool_liquidity_inner(
         {
             return reject(state, *tx_id, "invalid liquidity pool curve parameters");
         }
-        let mut pool = if let Some(existing) = state.liquidity_pools.get(asset_id) {
+        let mut pool = if let Some(existing) = existing_pool {
             if let Some(curve) = requested_curve
                 && existing.curve != curve
             {
@@ -213,34 +345,52 @@ fn pool_liquidity_inner(
                     "liquidity pool curve mismatch against existing pool",
                 );
             }
-            existing.clone()
+            let mut p = existing.clone();
+            if p.base_asset_id == Hash32::ZERO {
+                p.base_asset_id = base_asset_id;
+                p.fee_bps = tier_bps;
+            }
+            p
         } else {
             let curve = requested_curve.unwrap_or(PoolCurve::ConstantProduct);
             match curve {
-                PoolCurve::ConstantProduct => {
-                    StoredLiquidityPool::constant_product(*asset_id, Amount::ZERO, 0, 0)
-                }
-                PoolCurve::StableSwap { amp } => {
-                    StoredLiquidityPool::stable_swap(*asset_id, Amount::ZERO, 0, 0, amp)
-                }
+                PoolCurve::ConstantProduct => StoredLiquidityPool::constant_product_tiered(
+                    *asset_id,
+                    base_asset_id,
+                    tier_bps,
+                    Amount::ZERO,
+                    0,
+                    0,
+                ),
+                PoolCurve::StableSwap { amp } => StoredLiquidityPool::stable_swap_with_tier(
+                    *asset_id,
+                    base_asset_id,
+                    tier_bps,
+                    Amount::ZERO,
+                    0,
+                    0,
+                    amp,
+                ),
             }
         };
 
-        if !*is_remove {
-            let add_units = *asset_units_or_lp_shares;
+        if !is_remove {
+            let Ok(add_units) = u64::try_from(asset_units_or_lp_shares) else {
+                return reject(state, *tx_id, "token deposit units exceed u64");
+            };
             if xcr_amount.is_zero() || cur_units < add_units {
                 return reject(state, *tx_id, "insufficient token balance for pool deposit");
             }
-            let min_lock = ctx
-                .state_hygiene
-                .minimum_lp_liquidity
-                .max(MINIMUM_LIQUIDITY);
+            let min_lock = u128::from(
+                ctx.state_hygiene
+                    .minimum_lp_liquidity
+                    .max(MINIMUM_LIQUIDITY),
+            );
             let was_empty = pool.total_lp_shares == 0;
             let (gross_lp, minted_lp, actual_xcr_in, actual_token_in) = if was_empty {
-                let Some(prod) = xcr_amount.bits().checked_mul(u128::from(add_units)) else {
-                    return reject(state, *tx_id, "initial liquidity product overflow");
-                };
-                let gross = isqrt_u128(prod);
+                // `S2-5.1`: 256-bit widening product + exact 256-bit integer square root eliminates
+                // initial product overflow on Year-1000 deep liquidity (`100M XCR * 4e18 units`).
+                let gross = U256::mul_u128(xcr_amount.bits(), u128::from(add_units)).isqrt_u128();
                 if gross <= min_lock {
                     return reject(
                         state,
@@ -255,34 +405,31 @@ fn pool_liquidity_inner(
                 }
                 let Some(by_xcr) = mul_div_floor_u128(
                     xcr_amount.bits(),
-                    u128::from(pool.total_lp_shares),
+                    pool.total_lp_shares,
                     pool.reserve_xcr.bits(),
                 ) else {
                     return reject(state, *tx_id, "LP share calculation overflow");
                 };
                 let Some(by_ast) = mul_div_floor_u128(
                     u128::from(add_units),
-                    u128::from(pool.total_lp_shares),
-                    u128::from(pool.reserve_asset),
+                    pool.total_lp_shares,
+                    pool.reserve_asset,
                 ) else {
                     return reject(state, *tx_id, "LP share calculation overflow");
                 };
-                let minted = u64::try_from(by_xcr.min(by_ast)).unwrap_or(0);
+                // `S2-5.1`: Exact `u128` LP share math — never silently truncate via `u64::try_from`.
+                let minted = by_xcr.min(by_ast);
                 if minted == 0 {
                     return reject(state, *tx_id, "liquidity deposit too small for LP share");
                 }
-                let Some(req_xcr_bits) = mul_div_ceil_u128(
-                    u128::from(minted),
-                    pool.reserve_xcr.bits(),
-                    u128::from(pool.total_lp_shares),
-                ) else {
+                let Some(req_xcr_bits) =
+                    mul_div_ceil_u128(minted, pool.reserve_xcr.bits(), pool.total_lp_shares)
+                else {
                     return reject(state, *tx_id, "XCR overflow");
                 };
-                let Some(req_units) = mul_div_ceil_u128(
-                    u128::from(minted),
-                    u128::from(pool.reserve_asset),
-                    u128::from(pool.total_lp_shares),
-                ) else {
+                let Some(req_units) =
+                    mul_div_ceil_u128(minted, pool.reserve_asset, pool.total_lp_shares)
+                else {
                     return reject(state, *tx_id, "token units overflow");
                 };
                 let Ok(req_units_u64) = u64::try_from(req_units) else {
@@ -315,7 +462,7 @@ fn pool_liquidity_inner(
             let Some(new_rxcr) = pool.reserve_xcr.checked_add(actual_xcr_in) else {
                 return reject(state, *tx_id, "pool XCR reserve overflow");
             };
-            let Some(new_rast) = pool.reserve_asset.checked_add(actual_token_in) else {
+            let Some(new_rast) = pool.reserve_asset.checked_add(u128::from(actual_token_in)) else {
                 return reject(state, *tx_id, "pool asset reserve overflow");
             };
             let Some(new_tot_lp) = pool.total_lp_shares.checked_add(gross_lp) else {
@@ -325,12 +472,8 @@ fn pool_liquidity_inner(
             pool.reserve_asset = new_rast;
             pool.total_lp_shares = new_tot_lp;
             if let PoolCurve::StableSwap { amp } = pool.curve
-                && stableswap_invariant_d(
-                    pool.reserve_xcr.bits(),
-                    u128::from(pool.reserve_asset),
-                    amp,
-                )
-                .is_none_or(|d| d == 0)
+                && stableswap_invariant_d(pool.reserve_xcr.bits(), pool.reserve_asset, amp)
+                    .is_none_or(|d| d == 0)
             {
                 return reject(
                     state,
@@ -396,22 +539,18 @@ fn pool_liquidity_inner(
                 ),
             )
         } else {
-            let burn_lp = *asset_units_or_lp_shares;
+            let burn_lp = asset_units_or_lp_shares;
             if cur_lp < burn_lp || pool.total_lp_shares < burn_lp || pool.total_lp_shares == 0 {
                 return reject(state, *tx_id, "insufficient LP shares");
             }
-            let Some(out_xcr_bits) = mul_div_floor_u128(
-                pool.reserve_xcr.bits(),
-                u128::from(burn_lp),
-                u128::from(pool.total_lp_shares),
-            ) else {
+            let Some(out_xcr_bits) =
+                mul_div_floor_u128(pool.reserve_xcr.bits(), burn_lp, pool.total_lp_shares)
+            else {
                 return reject(state, *tx_id, "pool withdrawal XCR overflow");
             };
-            let Some(out_units_u128) = mul_div_floor_u128(
-                u128::from(pool.reserve_asset),
-                u128::from(burn_lp),
-                u128::from(pool.total_lp_shares),
-            ) else {
+            let Some(out_units_u128) =
+                mul_div_floor_u128(pool.reserve_asset, burn_lp, pool.total_lp_shares)
+            else {
                 return reject(state, *tx_id, "pool withdrawal token overflow");
             };
             let Ok(out_units) = u64::try_from(out_units_u128) else {
@@ -447,9 +586,15 @@ fn pool_liquidity_inner(
             let Some(reserve_left) = pool.reserve_xcr.checked_sub(out_xcr) else {
                 return reject(state, *tx_id, "pool XCR reserve too low");
             };
+            let Some(asset_left) = pool.reserve_asset.checked_sub(u128::from(out_units)) else {
+                return reject(state, *tx_id, "pool asset reserve too low");
+            };
+            let Some(lp_left) = pool.total_lp_shares.checked_sub(burn_lp) else {
+                return reject(state, *tx_id, "pool LP share underflow");
+            };
             pool.reserve_xcr = reserve_left;
-            pool.reserve_asset -= out_units;
-            pool.total_lp_shares -= burn_lp;
+            pool.reserve_asset = asset_left;
+            pool.total_lp_shares = lp_left;
 
             let fs = charge_split(ctx.legacy_supply_floor_bps, *fee);
             let is_v2 = pool.curve != PoolCurve::ConstantProduct;
@@ -553,9 +698,13 @@ pub fn swap_stableswap(
         fee,
         salt,
     );
+    let required_fee = weight_min_fee_for_bytes(
+        SWAP_STABLESWAP_FIXED_WIRE_BYTES.saturating_add(signature_bytes.len()),
+        ctx,
+    );
     if expected != tx_id
         || amount_in == 0
-        || fee < ctx.min_fee
+        || fee < required_fee
         || !verify_pool_sig_in(state, trader_pubkey, trader, &tx_id, signature_bytes)
     {
         return reject(state, tx_id, "invalid StableSwap swap signature or fee");
@@ -569,16 +718,18 @@ pub fn swap_stableswap(
     if !pool.curve.is_valid() || pool.reserve_xcr.is_zero() || pool.reserve_asset == 0 {
         return reject(state, tx_id, "invalid or empty StableSwap pool");
     }
-    let resolved_tier = if state.tokens.contains_key(pool_key) {
-        Some((*pool_key, POOL_FEE_TIER_STANDARD_BPS))
+    let eff_base = pool.effective_base_asset_id();
+    let resolved_tier = if state.tokens.contains_key(&eff_base) {
+        Some((eff_base, pool.fee_bps))
+    } else if state.tokens.contains_key(pool_key) {
+        Some((*pool_key, pool.fee_bps))
     } else {
         resolve_base_asset_and_tier(pool_key, state.tokens.keys())
     };
     let Some((base_asset_id, fee_bps)) = resolved_tier else {
         return reject(state, tx_id, "unknown token for StableSwap pool");
     };
-    let Some(d_before) =
-        stableswap_invariant_d(pool.reserve_xcr.bits(), u128::from(pool.reserve_asset), amp)
+    let Some(d_before) = stableswap_invariant_d(pool.reserve_xcr.bits(), pool.reserve_asset, amp)
     else {
         return reject(state, tx_id, "StableSwap invariant D failed");
     };
@@ -594,7 +745,7 @@ pub fn swap_stableswap(
     let (updated_pool, new_trader_xcr, new_trader_units, dy) = if is_buy_asset {
         let Some(dy) = pool.curve.swap_out(
             pool.reserve_xcr.bits(),
-            u128::from(pool.reserve_asset),
+            pool.reserve_asset,
             amount_in,
             fee_bps,
         ) else {
@@ -609,14 +760,13 @@ pub fn swap_stableswap(
         let Some(new_rxcr) = pool.reserve_xcr.checked_add(Amount::from_bits(amount_in)) else {
             return reject(state, tx_id, "StableSwap XCR reserve overflow");
         };
-        let Some(new_rast) = pool.reserve_asset.checked_sub(dy_u64) else {
+        let Some(new_rast) = pool.reserve_asset.checked_sub(u128::from(dy_u64)) else {
             return reject(state, tx_id, "StableSwap asset reserve underflow");
         };
         if new_rast == 0 {
             return reject(state, tx_id, "StableSwap cannot drain asset reserve");
         }
-        let Some(d_after) = stableswap_invariant_d(new_rxcr.bits(), u128::from(new_rast), amp)
-        else {
+        let Some(d_after) = stableswap_invariant_d(new_rxcr.bits(), new_rast, amp) else {
             return reject(state, tx_id, "StableSwap post-swap invariant failed");
         };
         if d_after < d_before {
@@ -633,8 +783,10 @@ pub fn swap_stableswap(
             return reject(state, tx_id, "trader token balance overflow");
         };
         (
-            StoredLiquidityPool::stable_swap(
+            StoredLiquidityPool::stable_swap_with_tier(
                 pool.asset_id,
+                base_asset_id,
+                fee_bps,
                 new_rxcr,
                 new_rast,
                 pool.total_lp_shares,
@@ -652,7 +804,7 @@ pub fn swap_stableswap(
             return reject(state, tx_id, "insufficient token units for StableSwap sell");
         }
         let Some(dy) = pool.curve.swap_out(
-            u128::from(pool.reserve_asset),
+            pool.reserve_asset,
             pool.reserve_xcr.bits(),
             amount_in,
             fee_bps,
@@ -662,7 +814,7 @@ pub fn swap_stableswap(
         if dy == 0 || dy < min_out {
             return reject(state, tx_id, "StableSwap output below min_out");
         }
-        let Some(new_rast) = pool.reserve_asset.checked_add(dx_u64) else {
+        let Some(new_rast) = pool.reserve_asset.checked_add(u128::from(dx_u64)) else {
             return reject(state, tx_id, "StableSwap asset reserve overflow");
         };
         let Some(new_rxcr) = pool.reserve_xcr.checked_sub(Amount::from_bits(dy)) else {
@@ -671,8 +823,7 @@ pub fn swap_stableswap(
         if new_rxcr.is_zero() {
             return reject(state, tx_id, "StableSwap cannot drain XCR reserve");
         }
-        let Some(d_after) = stableswap_invariant_d(new_rxcr.bits(), u128::from(new_rast), amp)
-        else {
+        let Some(d_after) = stableswap_invariant_d(new_rxcr.bits(), new_rast, amp) else {
             return reject(state, tx_id, "StableSwap post-swap invariant failed");
         };
         if d_after < d_before {
@@ -692,8 +843,10 @@ pub fn swap_stableswap(
             return reject(state, tx_id, "insufficient XCR for fee");
         };
         (
-            StoredLiquidityPool::stable_swap(
+            StoredLiquidityPool::stable_swap_with_tier(
                 pool.asset_id,
+                base_asset_id,
+                fee_bps,
                 new_rxcr,
                 new_rast,
                 pool.total_lp_shares,

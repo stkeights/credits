@@ -106,6 +106,18 @@ pub const DOMAIN_OMR_TAG: &str = "XCR.OMR.TAG.V3";
 pub const DOMAIN_OMR_MATRIX: &str = "XCR.OMR.MATRIX.V1";
 /// Domain separator for deterministic SHAKE256 PRG expansion during keygen/encryption.
 pub const DOMAIN_OMR_PRG: &str = "XCR.OMR.PRG.V1";
+/// Domain separator for deterministic SHAKE256 PRG expansion of uniform `a` polynomials inside
+/// PRG-compressed [`DetectionKey`] wire frames (`XOMRK2`).
+pub const DOMAIN_OMR_PRG_KEY_EXPAND: &str = "XCR.OMR.PRG_KEY_EXPAND.V1";
+
+/// Wire magic header for PRG-seeded compressed [`DetectionKey`] encodings (`XOMRK2`).
+pub const OMR_COMPRESSED_DK_MAGIC: [u8; 6] = *b"XOMRK2";
+/// Maximum wire chunk size (`512 KiB`) for streaming large OMR detection keys and digests.
+pub const OMR_WIRE_CHUNK_BYTES: usize = 524_288;
+/// Maximum serialized byte length accepted for a PRG-compressed [`DetectionKey`] (`96 MiB`).
+pub const MAX_OMR_COMPRESSED_DK_BYTES: usize = 96 * 1024 * 1024;
+/// Maximum serialized byte length accepted for a chunked [`OmrDigest`] (`16 MiB`).
+pub const MAX_OMR_DIGEST_CHUNKED_BYTES: usize = 16 * 1024 * 1024;
 
 /// Length in bytes of the ephemeral X25519 public key accompanying each secret-keyed OMR tag.
 pub const OMR_TAG_EPHEMERAL_PK_BYTES: usize = 32;
@@ -631,6 +643,16 @@ impl NttTable {
     }
 }
 
+/// Computes `ceil(log2(v))` exactly for any `u64` (`0` for `v <= 1`).
+#[inline]
+const fn ceil_log2_u64(v: u64) -> u32 {
+    if v <= 1 {
+        0
+    } else {
+        64 - (v - 1).leading_zeros()
+    }
+}
+
 /// Finds `count` distinct 50-bit primes `p ≡ 1 (mod step)` not in `exclude`.
 fn find_auxiliary_primes(exclude: &[u64], count: usize, step: u64) -> Result<Vec<u64>, OmrError> {
     let mut out = Vec::with_capacity(count);
@@ -777,13 +799,18 @@ impl RnsPoly {
 
     /// Multiplies two polynomials in coefficient domain modulo `Q`.
     fn mul_coeff(&self, rhs: &Self, tables: &[NttTable]) -> Self {
-        let mut a = self.clone();
         let mut b = rhs.clone();
-        a.forward_ntt(tables);
         b.forward_ntt(tables);
+        self.mul_coeff_rhs_ntt(&b, tables)
+    }
+
+    /// Multiplies `self` (in coefficient domain) by `rhs_ntt` (already in forward NTT form).
+    fn mul_coeff_rhs_ntt(&self, rhs_ntt: &Self, tables: &[NttTable]) -> Self {
+        let mut a = self.clone();
+        a.forward_ntt(tables);
         for (k, tbl) in tables.iter().enumerate() {
             let q = tbl.q;
-            for (x, &y) in a.limb_mut(k).iter_mut().zip(b.limb(k)) {
+            for (x, &y) in a.limb_mut(k).iter_mut().zip(rhs_ntt.limb(k)) {
                 *x = mul_mod(*x, y, q);
             }
             tbl.inverse(a.limb_mut(k));
@@ -804,6 +831,56 @@ fn prg_reader(tag: &[u8], seed: &[u8; 32]) -> ShakeReader {
     xof.update(&[0u8]);
     xof.update(seed);
     xof.finalize_xof()
+}
+
+fn prg_key_expand_reader(
+    a_seed: &[u8; 32],
+    params: &OmrParams,
+    component: &[u8],
+    index_a: u32,
+    index_b: u32,
+) -> ShakeReader {
+    let mut xof = Shake256::new();
+    xof.update(DOMAIN_OMR_PRG_KEY_EXPAND.as_bytes());
+    xof.update(&[0u8]);
+    xof.update(component);
+    xof.update(&[0u8]);
+    xof.update(a_seed);
+    xof.update(&(params.bfv.n as u32).to_le_bytes());
+    xof.update(&params.bfv.t.to_le_bytes());
+    xof.update(&(params.bfv.moduli.len() as u8).to_le_bytes());
+    for &q in params.bfv.moduli {
+        xof.update(&q.to_le_bytes());
+    }
+    xof.update(&index_a.to_le_bytes());
+    xof.update(&index_b.to_le_bytes());
+    xof.finalize_xof()
+}
+
+fn expand_pk_a(a_seed: &[u8; 32], params: &OmrParams) -> RnsPoly {
+    let mut r = prg_key_expand_reader(a_seed, params, b"PK_A", 0, 0);
+    sample_uniform_rns(&mut r, params.bfv.n, params.bfv.moduli)
+}
+
+fn expand_rlk_a(a_seed: &[u8; 32], params: &OmrParams, ext_moduli: &[u64], k: usize) -> RnsPoly {
+    let mut r = prg_key_expand_reader(a_seed, params, b"RLK_A", k as u32, 0);
+    sample_uniform_rns(&mut r, params.bfv.n, ext_moduli)
+}
+
+fn expand_galois_a(
+    a_seed: &[u8; 32],
+    params: &OmrParams,
+    ext_moduli: &[u64],
+    step: u32,
+    k: usize,
+) -> RnsPoly {
+    let mut r = prg_key_expand_reader(a_seed, params, b"GALOIS_A", step, k as u32);
+    sample_uniform_rns(&mut r, params.bfv.n, ext_moduli)
+}
+
+fn expand_dk_c1(a_seed: &[u8; 32], params: &OmrParams, idx: usize) -> RnsPoly {
+    let mut r = prg_key_expand_reader(a_seed, params, b"DK_C1", idx as u32, 0);
+    sample_uniform_rns(&mut r, params.bfv.n, params.bfv.moduli)
 }
 
 fn sample_uniform_u64(reader: &mut ShakeReader, modulus: u64) -> u64 {
@@ -1132,16 +1209,35 @@ impl BfvContext {
         s_in_q: &RnsPoly,
         rng: &mut ShakeReader,
     ) -> Vec<(RnsPoly, RnsPoly)> {
+        let mut s_ext_ntt = s_ext.clone();
+        s_ext_ntt.forward_ntt(&self.q_ext_tables);
+        let n = self.params.n;
+        let ext_moduli = &self.q_ext_moduli;
+        self.gen_key_switch_key_with_a(&s_ext_ntt, s_in_q, rng, |_k, r| {
+            sample_uniform_rns(r, n, ext_moduli)
+        })
+    }
+
+    fn gen_key_switch_key_with_a<F>(
+        &self,
+        s_ext_ntt: &RnsPoly,
+        s_in_q: &RnsPoly,
+        rng: &mut ShakeReader,
+        mut make_a: F,
+    ) -> Vec<(RnsPoly, RnsPoly)>
+    where
+        F: FnMut(usize, &mut ShakeReader) -> RnsPoly,
+    {
         let n = self.params.n;
         let ext_moduli = &self.q_ext_moduli;
         let mut keys = Vec::with_capacity(self.params.moduli.len());
         for (k, &qk) in self.params.moduli.iter().enumerate() {
-            let ak = sample_uniform_rns(rng, n, ext_moduli);
+            let ak = make_a(k, rng);
             let mut ek = sample_cbd_vec(rng, n, self.params.eta);
             let ek_rns = RnsPoly::from_small_signed(&ek, ext_moduli);
             zeroize_slice(&mut ek);
 
-            let ak_s = ak.mul_coeff(s_ext, &self.q_ext_tables);
+            let ak_s = ak.mul_coeff_rhs_ntt(s_ext_ntt, &self.q_ext_tables);
             let mut bk = ak_s.add(&ek_rns, ext_moduli).neg(ext_moduli);
             let p0_k = self.p0_mod_q[k];
             for (dst, &sv) in bk.limb_mut(k).iter_mut().zip(s_in_q.limb(k)) {
@@ -1233,21 +1329,109 @@ impl BfvContext {
         Ok((self.mod_down_p0(&acc0), self.mod_down_p0(&acc1)))
     }
 
-    /// Generates the `log2(N)` Galois trace keys `g_j = N / 2^j + 1` for `sk`.
-    fn keygen_galois_trace_keys(&self, sk: &BfvSecretKey, rng: &mut ShakeReader) -> Vec<GaloisKey> {
+    /// Generates the `log2(N)` Galois trace keys `g_j = N / 2^j + 1` for `sk` with PRG-seeded
+    /// uniform `a` polynomials derived from `a_seed` under [`DOMAIN_OMR_PRG_KEY_EXPAND`].
+    fn keygen_galois_trace_keys_with_a_seed(
+        &self,
+        sk: &BfvSecretKey,
+        s_ext_ntt: &RnsPoly,
+        rng: &mut ShakeReader,
+        a_seed: &[u8; 32],
+        params: &OmrParams,
+    ) -> Vec<GaloisKey> {
         let log_n = self.params.n.trailing_zeros() as usize;
-        let s_ext = RnsPoly::from_small_signed(&sk.coeffs, &self.q_ext_moduli);
+        let ext_moduli = &self.q_ext_moduli;
         let mut out = Vec::with_capacity(log_n);
         for j in 0..log_n {
             let g = (self.params.n >> j) + 1;
+            let step = g as u32;
             let tau_s = apply_automorphism_rns(&sk.s_rns, g, self.params.moduli);
-            let keys = self.gen_key_switch_key(&s_ext, &tau_s, rng);
-            out.push(GaloisKey {
-                step: g as u32,
-                keys,
+            let keys = self.gen_key_switch_key_with_a(s_ext_ntt, &tau_s, rng, |k, _| {
+                expand_galois_a(a_seed, params, ext_moduli, step, k)
             });
+            out.push(GaloisKey { step, keys });
         }
         out
+    }
+
+    /// Deterministically generates `(secret_key, public_key, relinearization_key, s_rns_ntt, s_ext_ntt)`
+    /// with uniform `a` polynomials expanded from `a_seed` under [`DOMAIN_OMR_PRG_KEY_EXPAND`].
+    fn keygen_from_seed_with_a_seed(
+        &self,
+        seed: [u8; 32],
+        a_seed: &[u8; 32],
+        params: &OmrParams,
+    ) -> (
+        BfvSecretKey,
+        BfvPublicKey,
+        RelinearizationKey,
+        RnsPoly,
+        RnsPoly,
+    ) {
+        let n = self.params.n;
+        let moduli = self.params.moduli;
+        let mut rng = prg_reader(b"BFV.KEYGEN", &seed);
+
+        let s_vec = sample_ternary_vec(&mut rng, n);
+        let s_rns = RnsPoly::from_small_signed(&s_vec, moduli);
+        let mut s_rns_ntt = s_rns.clone();
+        s_rns_ntt.forward_ntt(&self.q_tables);
+        let mut s_ext_ntt = RnsPoly::from_small_signed(&s_vec, &self.q_ext_moduli);
+        s_ext_ntt.forward_ntt(&self.q_ext_tables);
+
+        let a = expand_pk_a(a_seed, params);
+        let mut e_pk = sample_cbd_vec(&mut rng, n, self.params.eta);
+        let e_pk_rns = RnsPoly::from_small_signed(&e_pk, moduli);
+        zeroize_slice(&mut e_pk);
+
+        let a_s = a.mul_coeff_rhs_ntt(&s_rns_ntt, &self.q_tables);
+        let b = a_s.add(&e_pk_rns, moduli).neg(moduli);
+
+        let s2 = s_rns.mul_coeff_rhs_ntt(&s_rns_ntt, &self.q_tables);
+        let ext_moduli = &self.q_ext_moduli;
+        let rlk_keys = self.gen_key_switch_key_with_a(&s_ext_ntt, &s2, &mut rng, |k, _| {
+            expand_rlk_a(a_seed, params, ext_moduli, k)
+        });
+
+        (
+            BfvSecretKey {
+                n,
+                coeffs: s_vec,
+                s_rns,
+            },
+            BfvPublicKey { b, a },
+            RelinearizationKey { keys: rlk_keys },
+            s_rns_ntt,
+            s_ext_ntt,
+        )
+    }
+
+    /// Secret-key BFV encryption using a PRG-expanded uniform `c1` polynomial so `c1` can be
+    /// omitted from PRG-compressed [`DetectionKey`] encodings and re-expanded from `a_seed`.
+    fn encrypt_pt_symmetric_with_a(
+        &self,
+        s_rns_ntt: &RnsPoly,
+        pt: &BfvPlaintext,
+        c1: RnsPoly,
+        rng: &mut ShakeReader,
+    ) -> BfvCiphertext {
+        let n = self.params.n;
+        let moduli = self.params.moduli;
+        let mut e = sample_cbd_vec(rng, n, self.params.eta);
+        let e_rns = RnsPoly::from_small_signed(&e, moduli);
+        zeroize_slice(&mut e);
+
+        let c1_s = c1.mul_coeff_rhs_ntt(s_rns_ntt, &self.q_tables);
+        let mut c0 = c1_s.add(&e_rns, moduli).neg(moduli);
+        for (k, &q) in moduli.iter().enumerate() {
+            let delta = self.delta_mod_q[k];
+            let limb = c0.limb_mut(k);
+            for (dst, &m) in limb.iter_mut().zip(pt.coeffs.iter()) {
+                let mv = m % self.params.t;
+                *dst = add_mod(*dst, mul_mod(delta, mv, q), q);
+            }
+        }
+        BfvCiphertext { c0, c1 }
     }
 
     /// Applies the negacyclic Galois automorphism `X -> X^{gk.step}` homomorphically.
@@ -1897,22 +2081,46 @@ impl OmrParams {
     }
 
     /// Validates that `self` meets the production cryptographic security floor (rejects toy/weak
-    /// downgrade profiles such as [`Self::TEST_FAST`] during untrusted wire deserialization).
+    /// downgrade profiles such as [`Self::TEST_FAST`] and under-dimensioned RLWE rings during
+    /// untrusted wire deserialization).
     pub fn validate_production_security(&self) -> Result<(), OmrError> {
-        self.validate()?;
-        if self.bfv.n < 8_192 {
+        if self.bfv.n < 16_384 {
             return Err(OmrError::InvalidParams(
-                "production BFV ring degree N must be >= 8192",
+                "production BFV ring degree N must be >= 16384",
             ));
         }
+        if self.bfv.moduli.len() < 6 {
+            return Err(OmrError::InvalidParams(
+                "production BFV must have >= 6 RNS limbs",
+            ));
+        }
+        // Explicit HE-Standard 128-bit RLWE security cap on `log2(Q * p_0)` vs ring degree `N`
+        // (for ternary secret & `eta >= 2`, `N = 16384` caps `log2(Q * p_0) <= 411`).
+        let max_q_ext_bits: u32 =
+            ((self.bfv.n as u64).saturating_mul(411) / 16_384).min(u32::MAX as u64) as u32;
+        let aux_bits: u32 = if self.bfv.moduli.iter().all(|&q| q > 1 && q < (1u64 << 52)) {
+            find_auxiliary_primes(self.bfv.moduli, 1, 1u64 << 15)
+                .ok()
+                .and_then(|v| v.first().copied())
+                .map(ceil_log2_u64)
+                .unwrap_or(52)
+        } else {
+            52
+        };
+        let total_q_ext_bits: u32 = self
+            .bfv
+            .moduli
+            .iter()
+            .fold(aux_bits, |acc, &q| acc.saturating_add(ceil_log2_u64(q)));
+        if total_q_ext_bits > max_q_ext_bits {
+            return Err(OmrError::InvalidParams(
+                "production BFV log2(Q * p_0) exceeds 128-bit RLWE security bound for N",
+            ));
+        }
+        self.validate()?;
         if self.bfv.t < 257 {
             return Err(OmrError::InvalidParams(
                 "production BFV plaintext modulus t must be >= 257",
-            ));
-        }
-        if self.bfv.moduli.len() < 5 {
-            return Err(OmrError::InvalidParams(
-                "production BFV must have >= 5 RNS limbs",
             ));
         }
         if self.bfv.eta < 2 {
@@ -2099,9 +2307,9 @@ impl PvwClueKey {
 /// Public detection key supplied to an untrusted server for oblivious scanning.
 ///
 /// Packs each PVW secret lane `S_{*, j}` into polynomial coefficients (`ceil(pvw_n / N) * ell`
-/// BFV ciphertexts; for `PRODUCTION` this is just `8` ciphertexts) together with `log2(N)`
-/// negacyclic Galois trace keys over `Q * p_0`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// BFV ciphertexts; for [`OmrParams::PRODUCTION`] this is just `8` ciphertexts)
+/// together with `log2(N)` negacyclic Galois trace keys over `Q * p_0`.
+#[derive(Clone, Debug, Eq)]
 pub struct DetectionKey {
     /// OMR parameter profile.
     pub params: OmrParams,
@@ -2114,6 +2322,19 @@ pub struct DetectionKey {
     pub galois_keys: Vec<GaloisKey>,
     /// BFV public key.
     pub pk_bfv: BfvPublicKey,
+    /// Optional 32-byte public PRG seed expanding `pk_bfv.a`, `rlk` `ak`, `galois_keys` `ak`,
+    /// and `dk` `c1` under [`DOMAIN_OMR_PRG_KEY_EXPAND`] for ~2x smaller `XOMRK2` serialization.
+    pub a_seed: Option<[u8; 32]>,
+}
+
+impl PartialEq for DetectionKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.params == other.params
+            && self.dk == other.dk
+            && self.rlk == other.rlk
+            && self.galois_keys == other.galois_keys
+            && self.pk_bfv == other.pk_bfv
+    }
 }
 
 impl DetectionKey {
@@ -2143,6 +2364,224 @@ impl DetectionKey {
             write_ct(&mut out, ct);
         }
         out
+    }
+
+    /// PRG-seeded compressed binary encoding (`XOMRK2`), storing `a_seed` (32 bytes) plus only
+    /// the `b`/first-component polynomials (`pk_bfv.b`, `rlk` `rk0`, `galois_keys` `k0`, `dk` `c0`)
+    /// and omitting all uniform `a` polynomials (~50% wire size reduction with bit-exact
+    /// reconstruction).
+    pub fn to_compressed_bytes(&self) -> Result<Vec<u8>, OmrError> {
+        self.params.validate()?;
+        let a_seed = self.a_seed.ok_or(OmrError::InvalidEncoding(
+            "detection key lacks PRG a_seed for XOMRK2 compression",
+        ))?;
+        let n = self.params.bfv.n;
+        let l = self.params.bfv.moduli.len();
+        let ext_l = l + 1;
+        let log_n = n.trailing_zeros() as usize;
+        let expected_dk = self.params.dk_chunks() * self.params.pvw_ell;
+        if !self.pk_bfv.b.matches_dims(n, l)
+            || self.rlk.keys.len() != l
+            || self.rlk.keys.iter().any(|(b, _)| !b.matches_dims(n, ext_l))
+            || self.galois_keys.len() != log_n
+            || self.galois_keys.iter().enumerate().any(|(j, gk)| {
+                gk.step != ((n >> j) + 1) as u32
+                    || gk.keys.len() != l
+                    || gk.keys.iter().any(|(b, _)| !b.matches_dims(n, ext_l))
+            })
+            || self.dk.len() != expected_dk
+            || self.dk.iter().any(|ct| !ct.c0.matches_dims(n, l))
+        {
+            return Err(OmrError::DimensionMismatch(
+                "detection key dimensions invalid for XOMRK2 compression",
+            ));
+        }
+        let body_len = Self::compressed_body_bytes(&self.params)?;
+        let header_est = OMR_COMPRESSED_DK_MAGIC.len() + 25 + l * 8;
+        let total = header_est
+            .checked_add(body_len)
+            .ok_or(OmrError::InvalidEncoding(
+                "compressed detection key overflow",
+            ))?;
+        if total > MAX_OMR_COMPRESSED_DK_BYTES {
+            return Err(OmrError::InvalidEncoding(
+                "compressed detection key exceeds MAX_OMR_COMPRESSED_DK_BYTES",
+            ));
+        }
+
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&OMR_COMPRESSED_DK_MAGIC);
+        write_params_body(&mut out, &self.params);
+        out.extend_from_slice(&a_seed);
+        write_rns(&mut out, &self.pk_bfv.b);
+        out.extend_from_slice(&(self.rlk.keys.len() as u32).to_le_bytes());
+        for (rk0, _) in &self.rlk.keys {
+            write_rns(&mut out, rk0);
+        }
+        out.extend_from_slice(&(self.galois_keys.len() as u32).to_le_bytes());
+        for gk in &self.galois_keys {
+            out.extend_from_slice(&gk.step.to_le_bytes());
+            out.extend_from_slice(&(gk.keys.len() as u32).to_le_bytes());
+            for (k0, _) in &gk.keys {
+                write_rns(&mut out, k0);
+            }
+        }
+        out.extend_from_slice(&(self.dk.len() as u32).to_le_bytes());
+        for ct in &self.dk {
+            write_rns(&mut out, &ct.c0);
+        }
+        debug_assert_eq!(out.len(), total);
+        Ok(out)
+    }
+
+    fn compressed_body_bytes(params: &OmrParams) -> Result<usize, OmrError> {
+        let n = params.bfv.n;
+        let l = params.bfv.moduli.len();
+        let ext_l = l
+            .checked_add(1)
+            .ok_or(OmrError::InvalidEncoding("detection key size overflow"))?;
+        let log_n = n.trailing_zeros() as usize;
+        let expected_dk = params
+            .dk_chunks()
+            .checked_mul(params.pvw_ell)
+            .ok_or(OmrError::InvalidEncoding("dk size overflow"))?;
+        let rns_base_bytes = n
+            .checked_mul(l)
+            .and_then(|v| v.checked_mul(8))
+            .ok_or(OmrError::InvalidEncoding("detection key size overflow"))?;
+        let rns_ext_bytes = n
+            .checked_mul(ext_l)
+            .and_then(|v| v.checked_mul(8))
+            .ok_or(OmrError::InvalidEncoding("detection key size overflow"))?;
+        let ksk_b_vec_bytes = l
+            .checked_mul(rns_ext_bytes)
+            .ok_or(OmrError::InvalidEncoding("detection key size overflow"))?;
+        let gk_entry_bytes = 8usize
+            .checked_add(ksk_b_vec_bytes)
+            .ok_or(OmrError::InvalidEncoding("detection key size overflow"))?;
+        32usize // a_seed
+            .checked_add(rns_base_bytes) // pk_b
+            .and_then(|v| v.checked_add(4)) // rlk_len
+            .and_then(|v| v.checked_add(ksk_b_vec_bytes)) // rlk rk0 entries
+            .and_then(|v| v.checked_add(4)) // gk_count
+            .and_then(|v| {
+                log_n
+                    .checked_mul(gk_entry_bytes)
+                    .and_then(|gk_all| v.checked_add(gk_all))
+            })
+            .and_then(|v| v.checked_add(4)) // dk_len
+            .and_then(|v| {
+                expected_dk
+                    .checked_mul(rns_base_bytes)
+                    .and_then(|dk_all| v.checked_add(dk_all))
+            })
+            .ok_or(OmrError::InvalidEncoding("detection key size overflow"))
+    }
+
+    /// Strict canonical `XOMRK2` compressed decoding enforcing
+    /// [`OmrParams::validate_production_security`] and [`MAX_OMR_COMPRESSED_DK_BYTES`].
+    pub fn from_compressed_bytes(bytes: &[u8]) -> Result<Self, OmrError> {
+        Self::from_compressed_bytes_inner(bytes, None)
+    }
+
+    /// Strict canonical `XOMRK2` compressed decoding pinned to an explicit `expected_params`
+    /// profile (e.g., [`OmrParams::PRODUCTION`], [`OmrParams::PRODUCTION_LOW_FP`], or
+    /// [`OmrParams::TEST_FAST`]).
+    pub fn from_compressed_bytes_for_params(
+        bytes: &[u8],
+        expected_params: &OmrParams,
+    ) -> Result<Self, OmrError> {
+        expected_params.validate()?;
+        Self::from_compressed_bytes_inner(bytes, Some(expected_params))
+    }
+
+    fn from_compressed_bytes_inner(
+        bytes: &[u8],
+        expected_params: Option<&OmrParams>,
+    ) -> Result<Self, OmrError> {
+        if bytes.len() > MAX_OMR_COMPRESSED_DK_BYTES {
+            return Err(OmrError::InvalidEncoding(
+                "compressed detection key exceeds MAX_OMR_COMPRESSED_DK_BYTES",
+            ));
+        }
+        let mut r = Reader::new(bytes);
+        if r.read_array::<6>()? != OMR_COMPRESSED_DK_MAGIC {
+            return Err(OmrError::InvalidEncoding("bad XOMRK2 magic"));
+        }
+        let params = r.read_params_body(expected_params)?;
+        let expected_body_bytes = Self::compressed_body_bytes(&params)?;
+        if r.remaining() != expected_body_bytes {
+            return Err(OmrError::InvalidEncoding(
+                "compressed detection key length mismatch",
+            ));
+        }
+
+        let n = params.bfv.n;
+        let moduli = params.bfv.moduli;
+        let log_n = n.trailing_zeros() as usize;
+        let expected_dk = params.dk_chunks() * params.pvw_ell;
+
+        let ctx = BfvContext::new(params.bfv)?;
+        let ext_moduli = ctx.ext_moduli();
+
+        let a_seed = r.read_array::<32>()?;
+        let pk_b = r.read_rns(n, moduli)?;
+        let pk_a = expand_pk_a(&a_seed, &params);
+
+        let rlk_len = r.read_u32()? as usize;
+        if rlk_len != moduli.len() {
+            return Err(OmrError::InvalidEncoding("rlk length mismatch"));
+        }
+        let mut keys = Vec::with_capacity(rlk_len);
+        for k in 0..rlk_len {
+            let rk0 = r.read_rns(n, ext_moduli)?;
+            let rk1 = expand_rlk_a(&a_seed, &params, ext_moduli, k);
+            keys.push((rk0, rk1));
+        }
+
+        let gk_count = r.read_u32()? as usize;
+        if gk_count != log_n {
+            return Err(OmrError::InvalidEncoding("galois key count mismatch"));
+        }
+        let mut galois_keys = Vec::with_capacity(gk_count);
+        for j in 0..gk_count {
+            let step = r.read_u32()?;
+            let expected_step = ((n >> j) + 1) as u32;
+            if step != expected_step {
+                return Err(OmrError::InvalidEncoding("galois key step mismatch"));
+            }
+            let klen = r.read_u32()? as usize;
+            if klen != moduli.len() {
+                return Err(OmrError::InvalidEncoding("galois ksk length mismatch"));
+            }
+            let mut gkeys = Vec::with_capacity(klen);
+            for k in 0..klen {
+                let k0 = r.read_rns(n, ext_moduli)?;
+                let k1 = expand_galois_a(&a_seed, &params, ext_moduli, step, k);
+                gkeys.push((k0, k1));
+            }
+            galois_keys.push(GaloisKey { step, keys: gkeys });
+        }
+
+        let dk_len = r.read_u32()? as usize;
+        if dk_len != expected_dk {
+            return Err(OmrError::InvalidEncoding("dk length mismatch"));
+        }
+        let mut dk = Vec::with_capacity(dk_len);
+        for idx in 0..dk_len {
+            let c0 = r.read_rns(n, moduli)?;
+            let c1 = expand_dk_c1(&a_seed, &params, idx);
+            dk.push(BfvCiphertext { c0, c1 });
+        }
+        r.finish()?;
+        Ok(Self {
+            params,
+            dk,
+            rlk: RelinearizationKey { keys },
+            galois_keys,
+            pk_bfv: BfvPublicKey { b: pk_b, a: pk_a },
+            a_seed: Some(a_seed),
+        })
     }
 
     /// Strict canonical decoding enforcing [`OmrParams::validate_production_security`].
@@ -2273,6 +2712,7 @@ impl DetectionKey {
             rlk: RelinearizationKey { keys },
             galois_keys,
             pk_bfv: BfvPublicKey { b: pk_b, a: pk_a },
+            a_seed: None,
         })
     }
 }
@@ -2500,8 +2940,11 @@ pub fn keygen_from_seed(
     let mut rng = prg_reader(b"OMR.KEYGEN", &seed);
 
     let mut bfv_seed = [0u8; 32];
+    let mut dk_a_seed = [0u8; 32];
     rng.squeeze(&mut bfv_seed);
-    let (bfv_sk, pk_bfv, rlk) = ctx.keygen_from_seed(bfv_seed);
+    rng.squeeze(&mut dk_a_seed);
+    let (bfv_sk, pk_bfv, rlk, s_rns_ntt, s_ext_ntt) =
+        ctx.keygen_from_seed_with_a_seed(bfv_seed, &dk_a_seed, &params);
     zeroize_bytes(&mut bfv_seed);
 
     let mut a_seed = [0u8; 32];
@@ -2548,7 +2991,9 @@ pub fn keygen_from_seed(
         .map_err(|_| OmrError::Arithmetic("failed to prepare ML-KEM-768 decapsulation key"))?;
     drop(raw_kem_dk);
 
-    let galois_keys = ctx.keygen_galois_trace_keys(&bfv_sk, &mut rng);
+    let galois_keys = ctx
+        .keygen_galois_trace_keys_with_a_seed(&bfv_sk, &s_ext_ntt, &mut rng, &dk_a_seed, &params);
+    zeroize_slice(&mut { s_ext_ntt }.data);
 
     let clue_key = PvwClueKey {
         params,
@@ -2560,11 +3005,11 @@ pub fn keygen_from_seed(
     let clue_key_hash = clue_key.fingerprint();
 
     // Pack each PVW secret lane `S_{c*N + r, j}` into polynomial coefficients of `ceil(n/N)`
-    // BFV ciphertexts (just `ell` ciphertexts whenever `pvw_n <= bfv.n`).
+    // BFV ciphertexts (just `ell` ciphertexts whenever `pvw_n <= bfv.n`), using PRG-expanded
+    // `c1` polynomials from `dk_a_seed` so `DetectionKey::to_compressed_bytes` cuts wire size 2x.
     let chunks = params.dk_chunks();
     let bfv_n = params.bfv.n;
     let mut dk = Vec::with_capacity(chunks * ell);
-    let mut enc_seed = [0u8; 32];
     for c in 0..chunks {
         let start = c * bfv_n;
         let end = (start + bfv_n).min(n);
@@ -2573,11 +3018,17 @@ pub fn keygen_from_seed(
             for r in start..end {
                 coeffs[r - start] = (s[r * ell + j] as i64).rem_euclid(t as i64) as u64;
             }
-            rng.squeeze(&mut enc_seed);
-            dk.push(ctx.encrypt_pt_from_seed(&pk_bfv, &BfvPlaintext { coeffs }, enc_seed));
+            let dk_idx = c * ell + j;
+            let c1 = expand_dk_c1(&dk_a_seed, &params, dk_idx);
+            dk.push(ctx.encrypt_pt_symmetric_with_a(
+                &s_rns_ntt,
+                &BfvPlaintext { coeffs },
+                c1,
+                &mut rng,
+            ));
         }
     }
-    zeroize_bytes(&mut enc_seed);
+    zeroize_slice(&mut { s_rns_ntt }.data);
 
     let sk = OmrSecretKey {
         params,
@@ -2595,6 +3046,7 @@ pub fn keygen_from_seed(
         rlk,
         galois_keys,
         pk_bfv,
+        a_seed: Some(dk_a_seed),
     };
     Ok((sk, clue_key, detection_key))
 }
@@ -3798,10 +4250,7 @@ pub fn recover(sk: &OmrSecretKey, digest: &OmrDigest) -> Result<Vec<RecoveredMes
 // 6. Canonical Binary Serialization Helpers                                                      //
 // ============================================================================================== //
 
-fn write_header(out: &mut Vec<u8>, tag: u8, p: &OmrParams) {
-    out.extend_from_slice(&WIRE_MAGIC);
-    out.push(WIRE_VERSION);
-    out.push(tag);
+fn write_params_body(out: &mut Vec<u8>, p: &OmrParams) {
     out.extend_from_slice(&(p.bfv.n as u32).to_le_bytes());
     out.extend_from_slice(&p.bfv.t.to_le_bytes());
     out.push(p.bfv.eta);
@@ -3816,6 +4265,13 @@ fn write_header(out: &mut Vec<u8>, tag: u8, p: &OmrParams) {
     out.push(p.pvw_eta);
     out.push(p.pvw_e2_eta);
     out.extend_from_slice(&(p.pvw_r_weight as u16).to_le_bytes());
+}
+
+fn write_header(out: &mut Vec<u8>, tag: u8, p: &OmrParams) {
+    out.extend_from_slice(&WIRE_MAGIC);
+    out.push(WIRE_VERSION);
+    out.push(tag);
+    write_params_body(out, p);
 }
 
 fn write_rns(out: &mut Vec<u8>, p: &RnsPoly) {
@@ -3904,6 +4360,13 @@ impl<'a> Reader<'a> {
         if self.read_u8()? != expected_tag {
             return Err(OmrError::InvalidEncoding("unexpected object tag"));
         }
+        self.read_params_body(expected_params)
+    }
+
+    fn read_params_body(
+        &mut self,
+        expected_params: Option<&OmrParams>,
+    ) -> Result<OmrParams, OmrError> {
         let bfv_n = self.read_u32()? as usize;
         let bfv_t = self.read_u64()?;
         let bfv_eta = self.read_u8()?;
@@ -4831,6 +5294,218 @@ mod tests {
         assert!(matches!(
             OmrDigest::from_bytes(&dig_hdr),
             Err(OmrError::InvalidEncoding("digest length mismatch"))
+        ));
+    }
+
+    #[test]
+    fn cr12_production_compact_and_prg_compressed_detection_key_parity() {
+        // 1. Validate PRODUCTION and PRODUCTION_LOW_FP security floor, RLWE 128-bit bound, and
+        //    chunk framing constants (RA1-C2: unsafe N = 8192 compact profile removed).
+        OmrParams::PRODUCTION
+            .validate_production_security()
+            .unwrap();
+        OmrParams::PRODUCTION_LOW_FP
+            .validate_production_security()
+            .unwrap();
+        assert_eq!(OmrParams::PRODUCTION.bfv.n, 16_384);
+        assert_eq!(OmrParams::PRODUCTION.bfv.moduli.len(), 6);
+        assert_eq!(OmrParams::PRODUCTION.bfv.t, 257);
+        assert_eq!(OmrParams::PRODUCTION.bfv.eta, 2);
+        assert_eq!(OmrParams::PRODUCTION.pvw_n, 512);
+        assert_eq!(OmrParams::PRODUCTION.pvw_m, 512);
+        assert_eq!(OmrParams::PRODUCTION.pvw_ell, 8);
+        assert_eq!(OmrParams::PRODUCTION.pvw_r_weight, 48);
+        assert_eq!(OMR_WIRE_CHUNK_BYTES, 524_288);
+        assert_eq!(MAX_OMR_COMPRESSED_DK_BYTES, 96 * 1024 * 1024);
+        assert_eq!(MAX_OMR_DIGEST_CHUNKED_BYTES, 16 * 1024 * 1024);
+
+        // Reject N = 8192, L = 5 (fails both BFV noise budget and 128-bit RLWE security).
+        const WEAK_N8192_L5: OmrParams = OmrParams {
+            bfv: BfvParams {
+                n: 8_192,
+                t: 257,
+                moduli: &[
+                    CANONICAL_MODULI_50[0],
+                    CANONICAL_MODULI_50[1],
+                    CANONICAL_MODULI_50[2],
+                    CANONICAL_MODULI_50[3],
+                    CANONICAL_MODULI_50[4],
+                ],
+                eta: 2,
+            },
+            ..OmrParams::PRODUCTION
+        };
+        assert!(WEAK_N8192_L5.validate_production_security().is_err());
+
+        // Reject N = 16384, L = 5 (insufficient RNS limb floor for production depth).
+        const WEAK_N16384_L5: OmrParams = OmrParams {
+            bfv: BfvParams {
+                moduli: &[
+                    CANONICAL_MODULI_50[0],
+                    CANONICAL_MODULI_50[1],
+                    CANONICAL_MODULI_50[2],
+                    CANONICAL_MODULI_50[3],
+                    CANONICAL_MODULI_50[4],
+                ],
+                ..OmrParams::PRODUCTION.bfv
+            },
+            ..OmrParams::PRODUCTION
+        };
+        assert!(WEAK_N16384_L5.validate_production_security().is_err());
+
+        // Reject N = 16384, L = 9 (excessive log2(Q * p_0) > 411 violates 128-bit RLWE bound!).
+        const EXCESSIVE_MODULI_9: [u64; 9] = [
+            CANONICAL_MODULI_50[0],
+            CANONICAL_MODULI_50[1],
+            CANONICAL_MODULI_50[2],
+            CANONICAL_MODULI_50[3],
+            CANONICAL_MODULI_50[4],
+            CANONICAL_MODULI_50[5],
+            1_125_899_912_118_273,
+            1_125_899_912_544_257,
+            1_125_899_913_625_601,
+        ];
+        const EXCESSIVE_N16384_L9: OmrParams = OmrParams {
+            bfv: BfvParams {
+                n: 16_384,
+                t: 257,
+                moduli: &EXCESSIVE_MODULI_9,
+                eta: 2,
+            },
+            ..OmrParams::PRODUCTION
+        };
+        assert_eq!(
+            EXCESSIVE_N16384_L9.validate_production_security(),
+            Err(OmrError::InvalidParams(
+                "production BFV log2(Q * p_0) exceeds 128-bit RLWE security bound for N"
+            ))
+        );
+
+        // Verify compressed total byte size for PRODUCTION (~85.5 MiB / 89.7 MB) stays strictly
+        // below MAX_OMR_COMPRESSED_DK_BYTES (96 MiB) using the exact 25 + l*8 header formula.
+        let prod_body = DetectionKey::compressed_body_bytes(&OmrParams::PRODUCTION).unwrap();
+        let prod_total = OMR_COMPRESSED_DK_MAGIC.len()
+            + 25
+            + OmrParams::PRODUCTION.bfv.moduli.len() * 8
+            + prod_body;
+        assert!(
+            prod_total > 84 * 1024 * 1024 && prod_total < MAX_OMR_COMPRESSED_DK_BYTES,
+            "PRODUCTION compressed total size {prod_total} out of expected range (< 96 MiB)"
+        );
+
+        // 2. Verify 6-limb t=257 depth-11 BFV noise margin (real detect + recover) and exact
+        //    XOMRK2 compressed byte count (`out.len() == header_est + body_len`).
+        const DEPTH11_6LIMB: OmrParams = OmrParams {
+            bfv: BfvParams {
+                n: 64,
+                t: 257,
+                moduli: &CANONICAL_MODULI_50,
+                eta: 2,
+            },
+            pvw_n: 32,
+            pvw_m: 64,
+            pvw_ell: 8,
+            r_max: 28,
+            pvw_eta: 1,
+            pvw_e2_eta: 1,
+            pvw_r_weight: 48,
+        };
+        let (sk6, ck6, dk6) = keygen_from_seed(DEPTH11_6LIMB, [0x91; 32]).unwrap();
+        let (_, ck6_other, _) = keygen_from_seed(DEPTH11_6LIMB, [0x92; 32]).unwrap();
+        let dk6_comp = dk6.to_compressed_bytes().unwrap();
+        let dk6_uncomp = dk6.to_bytes();
+        let expected_dk6_total = OMR_COMPRESSED_DK_MAGIC.len()
+            + 25
+            + DEPTH11_6LIMB.bfv.moduli.len() * 8
+            + DetectionKey::compressed_body_bytes(&DEPTH11_6LIMB).unwrap();
+        assert_eq!(dk6_comp.len(), expected_dk6_total);
+        assert_eq!(&dk6_comp[..6], &OMR_COMPRESSED_DK_MAGIC);
+        assert!(
+            dk6_comp.len() * 2 < dk6_uncomp.len() + 256,
+            "compressed DK ({}) should be ~half of uncompressed ({})",
+            dk6_comp.len(),
+            dk6_uncomp.len()
+        );
+        let dk6_rt =
+            DetectionKey::from_compressed_bytes_for_params(&dk6_comp, &DEPTH11_6LIMB).unwrap();
+        assert_eq!(dk6_rt, dk6);
+        assert_eq!(dk6_rt.a_seed, dk6.a_seed);
+        assert_eq!(dk6_rt.to_bytes(), dk6_uncomp);
+
+        let items6 = vec![
+            build_item_from_seed(&ck6_other, 0, b"prod-noise".to_vec(), [0x11; 32]).unwrap(),
+            build_item_from_seed(&ck6, 1, b"prod-match".to_vec(), [0x22; 32]).unwrap(),
+        ];
+        let dig_orig = detect_and_compress(&dk6, &items6, 2, [0x93; 32]).unwrap();
+        let dig_comp = detect_and_compress(&dk6_rt, &items6, 2, [0x93; 32]).unwrap();
+        assert_eq!(dig_comp, dig_orig);
+        assert_eq!(
+            recover(&sk6, &dig_comp).unwrap(),
+            vec![RecoveredMessage {
+                index: 1,
+                payload: b"prod-match".to_vec(),
+            }]
+        );
+
+        // 3. Fast TEST_FAST PRG-compressed round-trip, exact length match, bit-for-bit
+        //    detect/recover parity, downgrade rejection, truncation, bad magic, and missing-seed.
+        let (sk_fast, ck_fast, dk_fast) =
+            keygen_from_seed(OmrParams::TEST_FAST, [0x81; 32]).unwrap();
+        let fast_comp = dk_fast.to_compressed_bytes().unwrap();
+        let fast_uncomp = dk_fast.to_bytes();
+        let expected_fast_total = OMR_COMPRESSED_DK_MAGIC.len()
+            + 25
+            + OmrParams::TEST_FAST.bfv.moduli.len() * 8
+            + DetectionKey::compressed_body_bytes(&OmrParams::TEST_FAST).unwrap();
+        assert_eq!(fast_comp.len(), expected_fast_total);
+        assert!(fast_comp.len() * 2 < fast_uncomp.len() + 256);
+        // Default `from_compressed_bytes` MUST reject toy TEST_FAST downgrade!
+        assert!(DetectionKey::from_compressed_bytes(&fast_comp).is_err());
+        let dk_fast_rt =
+            DetectionKey::from_compressed_bytes_for_params(&fast_comp, &OmrParams::TEST_FAST)
+                .unwrap();
+        assert_eq!(dk_fast_rt, dk_fast);
+        assert_eq!(dk_fast_rt.to_bytes(), fast_uncomp);
+        // Bit-for-bit identical digest between original and decompressed DetectionKey:
+        let item_fast =
+            build_item_from_seed(&ck_fast, 0, b"fast-parity!!".to_vec(), [0x82; 32]).unwrap();
+        let d_a = detect_and_compress(&dk_fast, core::slice::from_ref(&item_fast), 2, [0x83; 32])
+            .unwrap();
+        let d_b = detect_and_compress(&dk_fast_rt, &[item_fast], 2, [0x83; 32]).unwrap();
+        assert_eq!(d_a, d_b);
+        assert_eq!(
+            recover(&sk_fast, &d_b).unwrap()[0].payload,
+            b"fast-parity!!"
+        );
+
+        // Malformed XOMRK2 frames rejected cleanly before BfvContext allocation:
+        assert!(
+            DetectionKey::from_compressed_bytes_for_params(
+                &fast_comp[..fast_comp.len() - 1],
+                &OmrParams::TEST_FAST
+            )
+            .is_err()
+        );
+        let mut bad_magic = fast_comp.clone();
+        bad_magic[5] = b'1';
+        assert!(
+            DetectionKey::from_compressed_bytes_for_params(&bad_magic, &OmrParams::TEST_FAST)
+                .is_err()
+        );
+        // Uncompressed decode clears `a_seed`, so re-compressing without seed returns Err.
+        let dk_no_seed =
+            DetectionKey::from_bytes_for_params(&fast_uncomp, &OmrParams::TEST_FAST).unwrap();
+        assert!(dk_no_seed.a_seed.is_none());
+        assert!(dk_no_seed.to_compressed_bytes().is_err());
+
+        // Fast pre-length-check DoS test on truncated PRODUCTION XOMRK2 header:
+        let mut prod_hdr = OMR_COMPRESSED_DK_MAGIC.to_vec();
+        write_params_body(&mut prod_hdr, &OmrParams::PRODUCTION);
+        assert!(matches!(
+            DetectionKey::from_compressed_bytes(&prod_hdr),
+            Err(OmrError::InvalidEncoding(
+                "compressed detection key length mismatch"
+            ))
         ));
     }
 }

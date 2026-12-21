@@ -140,6 +140,11 @@ pub fn execute_ponc_vm_with_buf(
     )
 }
 
+/// Domain tag mixing an optional Phase-2 decentralized self-update `release_digest` directly into
+/// PoNC CPU VM scratchpad seeding and finalization (`EX-03`, `S2-4.1`). Only applied when
+/// `release_digest.is_some()`, preserving `None` digests bit-for-bit.
+pub const PONC_RELEASE_DIGEST_DOMAIN: &str = "XCR.PONC.RELEASE_DIGEST.V1";
+
 pub(crate) fn execute_ponc_vm_core(
     epoch_seed: &Hash32,
     worker: &Address,
@@ -148,19 +153,54 @@ pub(crate) fn execute_ponc_vm_core(
     rounds: u32,
     pad: &mut [u64],
 ) -> Hash32 {
+    execute_ponc_vm_core_ext(epoch_seed, worker, nonce, 0, signal_bits, None, rounds, pad)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_ponc_vm_core_ext(
+    epoch_seed: &Hash32,
+    worker: &Address,
+    nonce: u64,
+    extra_nonce: u64,
+    signal_bits: u32,
+    release_digest: Option<&Hash32>,
+    rounds: u32,
+    pad: &mut [u64],
+) -> Hash32 {
     let mask = pad.len() - 1;
     let nonce_bytes = nonce.to_le_bytes();
     // The upgrade signal bits are part of the work, so no relaying node can change them.
     let signal_bytes = signal_bits.to_le_bytes();
-    let init = domain_hash(
-        "XCR.PONC.SCRATCH.V2",
-        &[
-            epoch_seed.as_bytes(),
-            worker.as_bytes(),
-            &nonce_bytes,
-            &signal_bytes,
-        ],
-    );
+    let extra_bytes = extra_nonce.to_le_bytes();
+    let base_init = if extra_nonce == 0 {
+        domain_hash(
+            "XCR.PONC.SCRATCH.V2",
+            &[
+                epoch_seed.as_bytes(),
+                worker.as_bytes(),
+                &nonce_bytes,
+                &signal_bytes,
+            ],
+        )
+    } else {
+        domain_hash(
+            "XCR.PONC.SCRATCH.V2",
+            &[
+                epoch_seed.as_bytes(),
+                worker.as_bytes(),
+                &nonce_bytes,
+                &signal_bytes,
+                &extra_bytes,
+            ],
+        )
+    };
+    let init = match release_digest {
+        None => base_init,
+        Some(rd) => domain_hash(
+            PONC_RELEASE_DIGEST_DOMAIN,
+            &[b"SCRATCH", base_init.as_bytes(), rd.as_bytes()],
+        ),
+    };
 
     let mut s0 = u64::from_le_bytes(init.0[0..8].try_into().unwrap());
     let mut s1 = u64::from_le_bytes(init.0[8..16].try_into().unwrap()) | 1;
@@ -179,7 +219,7 @@ pub(crate) fn execute_ponc_vm_core(
     // Full-scratchpad data-dependent pseudo-random mixing pass (`CONS-10`): every slot mixes with
     // a pseudo-random distant slot across the 2 MiB buffer so `O(1)` register-checkpoint TMTO
     // recomputation on GPUs/ASICs blows up exponentially in depth while staying < 1 ms on L3 CPUs.
-    let mut mix = s1 ^ s3 ^ nonce;
+    let mut mix = s1 ^ s3 ^ nonce ^ extra_nonce;
     for i in 0..pad.len() {
         let ref_idx = (mix.rotate_right(19) as usize) & mask;
         let ref_word = pad[ref_idx];
@@ -191,8 +231,8 @@ pub(crate) fn execute_ponc_vm_core(
     }
 
     // Data-dependent CPU execution rounds (models RandomX-class cache + ALU dependency chains).
-    let mut acc_a = s0 ^ mix ^ nonce;
-    let mut acc_b = s1.wrapping_add(nonce);
+    let mut acc_a = s0 ^ mix ^ nonce ^ extra_nonce;
+    let mut acc_b = s1.wrapping_add(nonce).wrapping_add(extra_nonce);
     for r in 0..rounds {
         let idx_a = (acc_a as usize) & mask;
         let mem_a = pad[idx_a];
@@ -212,19 +252,193 @@ pub(crate) fn execute_ponc_vm_core(
 
     let fold_a = pad[(acc_a as usize) & mask];
     let fold_b = pad[(acc_b as usize) & mask];
-    domain_hash(
-        "XCR.PONC.FINAL.V2",
-        &[
-            epoch_seed.as_bytes(),
-            worker.as_bytes(),
-            &nonce_bytes,
-            &signal_bytes,
-            &acc_a.to_le_bytes(),
-            &acc_b.to_le_bytes(),
-            &fold_a.to_le_bytes(),
-            &fold_b.to_le_bytes(),
-        ],
+    let base_final = if extra_nonce == 0 {
+        domain_hash(
+            "XCR.PONC.FINAL.V2",
+            &[
+                epoch_seed.as_bytes(),
+                worker.as_bytes(),
+                &nonce_bytes,
+                &signal_bytes,
+                &acc_a.to_le_bytes(),
+                &acc_b.to_le_bytes(),
+                &fold_a.to_le_bytes(),
+                &fold_b.to_le_bytes(),
+            ],
+        )
+    } else {
+        domain_hash(
+            "XCR.PONC.FINAL.V2",
+            &[
+                epoch_seed.as_bytes(),
+                worker.as_bytes(),
+                &nonce_bytes,
+                &signal_bytes,
+                &acc_a.to_le_bytes(),
+                &acc_b.to_le_bytes(),
+                &fold_a.to_le_bytes(),
+                &fold_b.to_le_bytes(),
+                &extra_bytes,
+            ],
+        )
+    };
+    match release_digest {
+        None => base_final,
+        Some(rd) => domain_hash(
+            PONC_RELEASE_DIGEST_DOMAIN,
+            &[b"FINAL", base_final.as_bytes(), rd.as_bytes()],
+        ),
+    }
+}
+
+/// Executes the memory-hard randomized CPU virtual machine over a full 128-bit nonce space
+/// (`nonce = nonce_128 as u64`, `extra_nonce = (nonce_128 >> 64) as u64`) with optional
+/// `release_digest` bound into scratchpad seeding and finalization (`EX-03`, `S2-2.3`, `S2-4.1`),
+/// using a caller-supplied `scratchpad` buffer. Bit-identical to [`execute_ponc_vm_128_with_buf`]
+/// whenever `release_digest.is_none()`.
+pub fn execute_ponc_vm_128_with_buf_and_release_digest(
+    epoch_seed: &Hash32,
+    worker: &Address,
+    nonce_128: u128,
+    signal_bits: u32,
+    release_digest: Option<&Hash32>,
+    cfg: &PoncVmConfig,
+    scratchpad: &mut [u64],
+) -> Hash32 {
+    let nonce = nonce_128 as u64;
+    let extra_nonce = (nonce_128 >> 64) as u64;
+    let words = cfg.normalized_scratchpad_words();
+    if scratchpad.len() < words {
+        let mut fallback = vec![0u64; words];
+        return execute_ponc_vm_core_ext(
+            epoch_seed,
+            worker,
+            nonce,
+            extra_nonce,
+            signal_bits,
+            release_digest,
+            cfg.rounds,
+            &mut fallback,
+        );
+    }
+    execute_ponc_vm_core_ext(
+        epoch_seed,
+        worker,
+        nonce,
+        extra_nonce,
+        signal_bits,
+        release_digest,
+        cfg.rounds,
+        &mut scratchpad[..words],
     )
+}
+
+/// Executes the memory-hard randomized CPU virtual machine over a full 128-bit nonce space
+/// (`nonce = nonce_128 as u64`, `extra_nonce = (nonce_128 >> 64) as u64`) using a caller-supplied
+/// `scratchpad` buffer (`S2-2.3`). Bit-identical to [`execute_ponc_vm_with_buf`] when
+/// `nonce_128 <= u64::MAX`.
+pub fn execute_ponc_vm_128_with_buf(
+    epoch_seed: &Hash32,
+    worker: &Address,
+    nonce_128: u128,
+    signal_bits: u32,
+    cfg: &PoncVmConfig,
+    scratchpad: &mut [u64],
+) -> Hash32 {
+    execute_ponc_vm_128_with_buf_and_release_digest(
+        epoch_seed,
+        worker,
+        nonce_128,
+        signal_bits,
+        None,
+        cfg,
+        scratchpad,
+    )
+}
+
+/// Executes the memory-hard randomized CPU virtual machine over a full 128-bit nonce space with
+/// optional `release_digest` bound into the PoNC work (`EX-03`, `S2-4.1`), using a caller-owned
+/// [`PoncScratchpad`].
+pub fn execute_ponc_vm_128_with_scratchpad_and_release_digest(
+    epoch_seed: &Hash32,
+    worker: &Address,
+    nonce_128: u128,
+    signal_bits: u32,
+    release_digest: Option<&Hash32>,
+    cfg: &PoncVmConfig,
+    scratchpad: &mut PoncScratchpad,
+) -> Hash32 {
+    let words = cfg.normalized_scratchpad_words();
+    let buf = scratchpad.as_mut_slice_for(words);
+    execute_ponc_vm_core_ext(
+        epoch_seed,
+        worker,
+        nonce_128 as u64,
+        (nonce_128 >> 64) as u64,
+        signal_bits,
+        release_digest,
+        cfg.rounds,
+        buf,
+    )
+}
+
+/// Executes the memory-hard randomized CPU virtual machine over a full 128-bit nonce space
+/// using a caller-owned [`PoncScratchpad`] (`S2-2.3`). Bit-identical to
+/// [`execute_ponc_vm_with_scratchpad`] when `nonce_128 <= u64::MAX`.
+pub fn execute_ponc_vm_128_with_scratchpad(
+    epoch_seed: &Hash32,
+    worker: &Address,
+    nonce_128: u128,
+    signal_bits: u32,
+    cfg: &PoncVmConfig,
+    scratchpad: &mut PoncScratchpad,
+) -> Hash32 {
+    execute_ponc_vm_128_with_scratchpad_and_release_digest(
+        epoch_seed,
+        worker,
+        nonce_128,
+        signal_bits,
+        None,
+        cfg,
+        scratchpad,
+    )
+}
+
+/// Executes the memory-hard randomized CPU virtual machine over a full 128-bit nonce space with
+/// optional `release_digest` bound into scratchpad seeding and finalization (`EX-03`, `S2-4.1`).
+/// Bit-identical to [`execute_ponc_vm_128`] whenever `release_digest.is_none()`.
+pub fn execute_ponc_vm_128_with_release_digest(
+    epoch_seed: &Hash32,
+    worker: &Address,
+    nonce_128: u128,
+    signal_bits: u32,
+    release_digest: Option<&Hash32>,
+    cfg: &PoncVmConfig,
+) -> Hash32 {
+    let words = cfg.normalized_scratchpad_words();
+    let mut buf = vec![0u64; words];
+    execute_ponc_vm_core_ext(
+        epoch_seed,
+        worker,
+        nonce_128 as u64,
+        (nonce_128 >> 64) as u64,
+        signal_bits,
+        release_digest,
+        cfg.rounds,
+        &mut buf[..words],
+    )
+}
+
+/// Executes the memory-hard randomized CPU virtual machine over a full 128-bit nonce space
+/// (`S2-2.3`). Bit-identical to [`execute_ponc_vm`] when `nonce_128 <= u64::MAX`.
+pub fn execute_ponc_vm_128(
+    epoch_seed: &Hash32,
+    worker: &Address,
+    nonce_128: u128,
+    signal_bits: u32,
+    cfg: &PoncVmConfig,
+) -> Hash32 {
+    execute_ponc_vm_128_with_release_digest(epoch_seed, worker, nonce_128, signal_bits, None, cfg)
 }
 
 /// Executes the memory-hard randomized CPU virtual machine using a caller-owned

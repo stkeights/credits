@@ -52,19 +52,23 @@ impl LedgerState {
         update_acc: bool,
     ) {
         if let Some(a) = asset {
+            let new_issuer = a.issuer;
             let new_h = update_acc.then(|| token_leaf_hash(&a));
             let old = self.tokens.insert(a.asset_id, a);
+            self.adjust_token_protection(old.as_ref(), Some(new_issuer));
             if update_acc {
                 let old_h = old.as_ref().map(token_leaf_hash);
                 self.state_tree.replace(old_h.as_ref(), new_h);
             }
         }
         for (owner, aid, new_units) in balance_updates {
+            let new_entry = (new_units > 0).then_some(new_units);
             let old_units = if new_units == 0 {
                 self.asset_balances.remove(&(owner, aid))
             } else {
                 self.asset_balances.insert((owner, aid), new_units)
             };
+            self.adjust_asset_balance_protection(owner, old_units, new_entry);
             if update_acc {
                 let old_h = old_units
                     .filter(|&u| u > 0)

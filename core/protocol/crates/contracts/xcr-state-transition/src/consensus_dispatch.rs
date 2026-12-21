@@ -42,7 +42,8 @@
 //!
 //! Enforces envelope version, `chain_id_hash`, `shard_id`, `expiry_epoch`, `fee_cap`, `E-01`
 //! [`AccessList`] validation with the `15%` compute-fee discount, `G-02` [`BuilderTip`] resolution
-//! and settlement (both sponsored and self-paid), and `F-03` [`PaymasterVoucher`] binding
+//! and settlement (both sponsored and self-paid), and `F-03`
+//! [`xcr_contracts::fee_sponsorship::PaymasterVoucher`] binding
 //! (`tx_id`, `payer`, `fee + tip <= max_xcr_fee`) with zero-clone post-execution settlement.
 
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -64,12 +65,20 @@ use xcr_crypto::{HybridKeyBundle, PublicKey, Signature, chain_domain_hash, domai
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32, ShardId};
 use xcr_state::{
     ArchiveInclusionProof, ArchiveRecord, ArchivedAccountLeaf, ArchivedAccountStub, LedgerState,
-    LedgerUndoLog, WalRecord, verify_revival_authorization,
+    LedgerUndoLog, MAX_ARCHIVE_PROOF_DEPTH, WalRecord, verify_revival_authorization,
 };
 use xcr_wire_protocol::rpc::NodeRpcRequest;
 
 use crate::staged_ledger::{archive_stub_record, credit_account_or_archived};
-use crate::{Change, Ctx, Outcome, charge_split, debit_balance_checked, execute, reject};
+use crate::{
+    Change, Ctx, Outcome, charge_split, debit_balance_checked, execute, reject,
+    weight_min_fee_for_bytes,
+};
+
+/// Fixed wire byte overhead of [`execute_cross_shard_outbound_lock`] excluding `signature_bytes`
+/// (`source_shard(2) + dest_shard(2) + sequence(8) + sender(32) + sender_pubkey(33) +
+/// recipient(32) + asset_id(32) + amount(16) + fee(16) + sig_len(4) = 177`).
+const CROSS_SHARD_OUTBOUND_LOCK_FIXED_WIRE_BYTES: usize = 177;
 
 /// Compute-fee discount granted when a valid `E-01` `AccessList` is supplied (`15%` = `1_500` bps).
 pub const ACCESS_LIST_DISCOUNT_BPS: u128 = 1_500;
@@ -165,6 +174,9 @@ fn inner_request_payer(
     state: &LedgerState,
 ) -> Option<Address> {
     match req {
+        NodeRpcRequest::WithCookie { inner, .. } | NodeRpcRequest::WithAdminToken { inner, .. } => {
+            inner_request_payer(chain, inner, state)
+        }
         NodeRpcRequest::RegisterAccount { address, .. } => Some(*address),
         NodeRpcRequest::SponsoredRegisterAccount {
             sponsor_voucher_bytes,
@@ -261,8 +273,13 @@ fn inner_request_payer(
                 .map(|p| p.recipient)
         }
         NodeRpcRequest::IssueOrRevokeEndorsement { endorser, .. } => Some(*endorser),
-        NodeRpcRequest::PoolLiquidity { provider, .. } => Some(*provider),
-        NodeRpcRequest::BestPriceSwap { trader, .. } => Some(*trader),
+        NodeRpcRequest::PoolLiquidity { provider, .. }
+        | NodeRpcRequest::PoolLiquidityWithCurve { provider, .. } => Some(*provider),
+        NodeRpcRequest::BestPriceSwap { trader, .. }
+        | NodeRpcRequest::SwapStableSwap { trader, .. } => Some(*trader),
+        NodeRpcRequest::SubmitBatchAuctionCommit { owner, .. }
+        | NodeRpcRequest::UpsertAgentQuotaPolicy { owner, .. }
+        | NodeRpcRequest::ExecuteAgentQuotaSpend { owner, .. } => Some(*owner),
         NodeRpcRequest::SubmitPriceReport { reporter, .. } => Some(*reporter),
         NodeRpcRequest::BurnWithReceipt { burner, .. } => Some(*burner),
         NodeRpcRequest::PostSwapOffer { offer_bytes } => {
@@ -289,6 +306,35 @@ fn inner_request_payer(
             state.htlcs.get(escrow_id).map(|h| h.recipient)
         }
         NodeRpcRequest::RefundHtlc { escrow_id } => state.htlcs.get(escrow_id).map(|h| h.sender),
+        _ => None,
+    }
+}
+
+/// Resolves the canonical outer fee/auth payer for a [`ConsensusTx`] envelope against `state`,
+/// using the exact same opcode decoding and `inner_request_payer` resolution as
+/// [`execute_consensus_tx_on_shard`] (`HI-28`).
+#[must_use]
+pub fn consensus_tx_outer_payer(
+    chain: &ChainDomain,
+    tx: &ConsensusTx,
+    state: &LedgerState,
+) -> Option<Address> {
+    match tx.opcode {
+        opcodes::OP_VERIFY_EXTENSION_BATCH => {
+            let (sub, _) = crate::extension_rollup::decode_extension_batch_payload(&tx.payload)?;
+            state.extensions.get(&sub.extension_id).map(|e| e.owner)
+        }
+        OP_ATOMIC_BUNDLE => {
+            let (bundle, _, _) = crate::bundles::decode_atomic_bundle_payload(&tx.payload)?;
+            Some(bundle.sender)
+        }
+        opcode if is_contract_opcode(opcode) => {
+            let req = NodeRpcRequest::decode(&tx.payload)?;
+            if !opcode_matches_request(opcode, &req) {
+                return None;
+            }
+            inner_request_payer(chain, &req, state)
+        }
         _ => None,
     }
 }
@@ -1381,8 +1427,12 @@ pub fn execute_cross_shard_outbound_lock(
     if amount.is_zero() {
         return reject(state, lock_id, "cross-shard lock amount must be > 0");
     }
-    if fee < ctx.min_fee {
-        return reject(state, lock_id, "fee below minimum");
+    let required_fee = weight_min_fee_for_bytes(
+        CROSS_SHARD_OUTBOUND_LOCK_FIXED_WIRE_BYTES.saturating_add(signature_bytes.len()),
+        ctx,
+    );
+    if fee < required_fee {
+        return reject(state, lock_id, "fee below weight-scaled minimum");
     }
     if !may_act(state, &sender, sender_pubkey)
         || Signature::from_bytes(signature_bytes)
@@ -1674,6 +1724,123 @@ pub fn execute_revive_root_only(
     )
 }
 
+/// Decodes a canonical `ArchiveInclusionProof` wire payload (`leaf_index: u64 LE || depth: u8 ||
+/// depth * Hash32`, bounded by [`MAX_ARCHIVE_PROOF_DEPTH`]).
+#[must_use]
+pub fn decode_archive_inclusion_proof(bytes: &[u8]) -> Option<ArchiveInclusionProof> {
+    if bytes.len() < 9 {
+        return None;
+    }
+    let leaf_index = u64::from_le_bytes(bytes.get(0..8)?.try_into().ok()?);
+    let depth = usize::from(*bytes.get(8)?);
+    if depth > MAX_ARCHIVE_PROOF_DEPTH {
+        return None;
+    }
+    let expected_len = 9usize.checked_add(depth.checked_mul(32)?)?;
+    if bytes.len() != expected_len {
+        return None;
+    }
+    let mut siblings = Vec::with_capacity(depth);
+    for i in 0..depth {
+        let start = 9 + i * 32;
+        let h: [u8; 32] = bytes.get(start..start + 32)?.try_into().ok()?;
+        siblings.push(Hash32::from_bytes(h));
+    }
+    Some(ArchiveInclusionProof {
+        leaf_index,
+        siblings,
+    })
+}
+
+/// Like [`execute_revive_root_only`], additionally enforcing `fee == Amount::ZERO` so revivers
+/// cannot attach an uncharged non-zero `fee` (`HI-14`).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_revive_root_only_with_fee(
+    chain: &ChainDomain,
+    archive_root: Hash32,
+    leaf: &ArchivedAccountLeaf,
+    proof: &ArchiveInclusionProof,
+    signature_bytes: &[u8],
+    key_bundle: Option<HybridKeyBundle>,
+    fee: Amount,
+    state: &LedgerState,
+) -> Outcome {
+    if !fee.is_zero() {
+        return reject(
+            state,
+            leaf.revival_nullifier(&archive_root),
+            "ReviveArchivedAccount requires fee == 0",
+        );
+    }
+    execute_revive_root_only(
+        chain,
+        archive_root,
+        leaf,
+        proof,
+        signature_bytes,
+        key_bundle,
+        state,
+    )
+}
+
+/// Pure deterministic handler for [`NodeRpcRequest::ReviveArchivedAccount`] (`tag 119`, `HI-14`):
+/// enforces `fee == Amount::ZERO` unconditionally before decoding and executing
+/// [`execute_revive_root_only`].
+pub fn execute_revive_archived_account_request(
+    chain: &ChainDomain,
+    req: &NodeRpcRequest,
+    state: &LedgerState,
+) -> Outcome {
+    let NodeRpcRequest::ReviveArchivedAccount {
+        tx_id,
+        archive_root,
+        leaf_bytes,
+        inclusion_proof_bytes,
+        key_bundle_bytes,
+        auth_signature_bytes,
+        fee,
+    } = req
+    else {
+        unreachable!("dispatched by request type");
+    };
+    if !fee.is_zero() {
+        return reject(state, *tx_id, "ReviveArchivedAccount requires fee == 0");
+    }
+    let Some(leaf) = ArchivedAccountLeaf::from_bytes(leaf_bytes) else {
+        return reject(state, *tx_id, "malformed ArchivedAccountLeaf payload");
+    };
+    let Some(proof) = decode_archive_inclusion_proof(inclusion_proof_bytes) else {
+        return reject(state, *tx_id, "malformed ArchiveInclusionProof payload");
+    };
+    let key_bundle = if key_bundle_bytes.is_empty() {
+        None
+    } else {
+        match HybridKeyBundle::from_bytes(key_bundle_bytes) {
+            Some(kb) => Some(kb),
+            None => {
+                return reject(state, *tx_id, "malformed HybridKeyBundle payload");
+            }
+        }
+    };
+    let expected_nullifier = leaf.revival_nullifier(archive_root);
+    if *tx_id != Hash32::ZERO && *tx_id != expected_nullifier {
+        return reject(
+            state,
+            *tx_id,
+            "ReviveArchivedAccount tx_id does not match leaf revival nullifier",
+        );
+    }
+    execute_revive_root_only(
+        chain,
+        *archive_root,
+        &leaf,
+        &proof,
+        auth_signature_bytes,
+        key_bundle,
+        state,
+    )
+}
+
 pub(crate) const fn is_contract_opcode(opcode: u16) -> bool {
     opcode >= opcodes::OP_ACCOUNT_REGISTRATION && opcode <= opcodes::OP_VAULT
 }
@@ -1684,14 +1851,15 @@ pub(crate) fn opcode_matches_request(opcode: u16, req: &NodeRpcRequest) -> bool 
         (
             opcodes::OP_ACCOUNT_REGISTRATION,
             NodeRpcRequest::RegisterAccount { .. }
-        ) | (opcodes::OP_AMM_POOLS, NodeRpcRequest::PoolLiquidity { .. })
-            | (
-                opcodes::OP_ATOMIC_SWAP_OFFERS,
-                NodeRpcRequest::PostSwapOffer { .. }
-                    | NodeRpcRequest::AcceptSwapOffer { .. }
-                    | NodeRpcRequest::CancelSwapOffer { .. }
-            )
-            | (opcodes::OP_BUNDLES, NodeRpcRequest::ExecuteBundle { .. })
+        ) | (
+            opcodes::OP_AMM_POOLS,
+            NodeRpcRequest::PoolLiquidity { .. } | NodeRpcRequest::PoolLiquidityWithCurve { .. }
+        ) | (
+            opcodes::OP_ATOMIC_SWAP_OFFERS,
+            NodeRpcRequest::PostSwapOffer { .. }
+                | NodeRpcRequest::AcceptSwapOffer { .. }
+                | NodeRpcRequest::CancelSwapOffer { .. }
+        ) | (opcodes::OP_BUNDLES, NodeRpcRequest::ExecuteBundle { .. })
             | (
                 opcodes::OP_BURN_RECEIPTS,
                 NodeRpcRequest::BurnWithReceipt { .. }
@@ -2561,7 +2729,7 @@ mod tests {
         ));
 
         // 2. Lock outbound funds into shard (0 -> 2) bridge turnstile, then claim receipt!
-        let fee = ctx.min_fee;
+        let fee = crate::test_fee(&ctx);
         let lock_digest = cross_shard_outbound_lock_digest(
             &chain,
             0,
@@ -2724,7 +2892,7 @@ mod tests {
 
         // 1. Alice locks 10 XCR in the (shard 0 -> shard 1) cross-shard bridge turnstile.
         let bridge_amt = Amount::from_credits(10).unwrap();
-        let lock_fee = ctx.min_fee;
+        let lock_fee = crate::test_fee(&ctx);
         let lock_dig = cross_shard_outbound_lock_digest(
             &chain,
             0,
@@ -2779,14 +2947,15 @@ mod tests {
             attacker,
             Amount::from_credits(1).unwrap(),
         );
-        let reg_dig = register_extension_digest(&chain, &entry, ctx.min_fee);
+        let reg_fee = crate::test_fee(&ctx);
+        let reg_dig = register_extension_digest(&chain, &entry, reg_fee);
         let reg_sig = sign_self_contained(&mut attacker_kp, reg_dig.as_bytes());
         let Outcome::Write(reg_ch) = register_extension(
             &chain,
             entry,
             &attacker_kp.public_key(),
             &reg_sig,
-            ctx.min_fee,
+            reg_fee,
             &state,
             &ctx,
         ) else {
@@ -2965,5 +3134,342 @@ mod tests {
             replay_state.compute_state_merkle_root(),
             "fresh LedgerState WAL replay must yield identical state_merkle_root"
         );
+    }
+
+    #[test]
+    fn w1e_hi10_cross_shard_outbound_lock_enforces_weight_scaled_fee_for_slh_dsa_256s() {
+        use xcr_crypto::{Keypair, SignatureScheme, sign_agile_envelope};
+
+        let s_bob = [0xD2; 32];
+        let (chain, ctx, mut state, addrs) = setup_state(&[&s_bob], 100);
+        let bob = addrs[0];
+        let mut slh_sender = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0xD1; 32]);
+        let sender = slh_sender.address();
+        let rich = Amount::from_credits(100).unwrap();
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: sender,
+                public_key: slh_sender.public_key(),
+                state: AccountState::new(rich, rich),
+            },
+            true,
+        );
+
+        let lock_amt = Amount::from_credits(5).unwrap();
+        let flat_fee = ctx.min_fee;
+        let flat_dig = cross_shard_outbound_lock_digest(
+            &chain,
+            0,
+            2,
+            1,
+            &sender,
+            &bob,
+            &Hash32::ZERO,
+            lock_amt,
+            flat_fee,
+        );
+        let flat_sig = sign_agile_envelope(&mut slh_sender, flat_dig.as_bytes()).unwrap();
+        assert!(flat_sig.len() > 25_000);
+        assert!(matches!(
+            execute_cross_shard_outbound_lock(
+                &chain,
+                0,
+                2,
+                1,
+                sender,
+                &slh_sender.public_key(),
+                bob,
+                Hash32::ZERO,
+                lock_amt,
+                flat_fee,
+                &flat_sig,
+                &state,
+                &ctx,
+            ),
+            Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                ref message,
+                ..
+            }) if message.contains("weight-scaled")
+        ));
+
+        let weight_units =
+            (CROSS_SHARD_OUTBOUND_LOCK_FIXED_WIRE_BYTES + flat_sig.len()).div_ceil(512) as u128;
+        let weighted_fee = Amount::from_bits(ctx.min_fee.bits().saturating_mul(weight_units));
+        let ok_dig = cross_shard_outbound_lock_digest(
+            &chain,
+            0,
+            2,
+            2,
+            &sender,
+            &bob,
+            &Hash32::ZERO,
+            lock_amt,
+            weighted_fee,
+        );
+        let ok_sig = sign_agile_envelope(&mut slh_sender, ok_dig.as_bytes()).unwrap();
+        assert!(matches!(
+            execute_cross_shard_outbound_lock(
+                &chain,
+                0,
+                2,
+                2,
+                sender,
+                &slh_sender.public_key(),
+                bob,
+                Hash32::ZERO,
+                lock_amt,
+                weighted_fee,
+                &ok_sig,
+                &state,
+                &ctx,
+            ),
+            Outcome::Write(_)
+        ));
+    }
+
+    #[test]
+    fn w1e_hi14_revive_archived_account_rejects_nonzero_fee_and_succeeds_at_zero() {
+        use xcr_state::archival_revival_signing_digest;
+
+        let s_dormant = [0x94; 32];
+        let (chain, ctx, mut state, _) = setup_state(&[&[0x95; 32]], 10);
+        let mut dormant_kp = account_keypair(&s_dormant);
+        let dormant = dormant_kp.address();
+        let dormant_bal = Amount::from_credits(15).unwrap();
+        state.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: dormant,
+                public_key: dormant_kp.public_key(),
+                state: AccountState::new(dormant_bal, dormant_bal),
+            },
+            true,
+        );
+        let (batch_root, batch) = state
+            .archive_accounts_root_only(&[dormant], EpochId(50), Amount::from_bits(1), false, true)
+            .unwrap()
+            .expect("RootOnly archival batch");
+        let (leaf, inc_proof) = batch.tree.prove(&dormant).unwrap();
+        let auth_digest = archival_revival_signing_digest(&chain, &batch_root.root, &leaf);
+        let good_sig = sign_self_contained(&mut dormant_kp, auth_digest.as_bytes());
+        let nullifier = leaf.revival_nullifier(&batch_root.root);
+
+        let mut proof_bytes = Vec::with_capacity(9 + inc_proof.siblings.len() * 32);
+        proof_bytes.extend_from_slice(&inc_proof.leaf_index.to_le_bytes());
+        proof_bytes.push(inc_proof.siblings.len() as u8);
+        for s in &inc_proof.siblings {
+            proof_bytes.extend_from_slice(s.as_bytes());
+        }
+        assert_eq!(
+            decode_archive_inclusion_proof(&proof_bytes),
+            Some(inc_proof.clone())
+        );
+
+        // 1. Non-zero fee (including `u128::MAX` priority-preemption exploit!) MUST be rejected!
+        for bad_fee in [Amount::from_bits(1), Amount::from_bits(u128::MAX)] {
+            let bad_req = NodeRpcRequest::ReviveArchivedAccount {
+                tx_id: nullifier,
+                archive_root: batch_root.root,
+                leaf_bytes: leaf.to_bytes().to_vec(),
+                inclusion_proof_bytes: proof_bytes.clone(),
+                key_bundle_bytes: Vec::new(),
+                auth_signature_bytes: good_sig.clone(),
+                fee: bad_fee,
+            };
+            assert!(matches!(
+                execute_revive_archived_account_request(&chain, &bad_req, &state),
+                Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                    accepted: false,
+                    ref message,
+                    ..
+                }) if message.contains("fee == 0")
+            ));
+            assert!(matches!(
+                crate::execute(&chain, &bad_req, &state, &ctx).unwrap(),
+                Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                    accepted: false,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                execute_revive_root_only_with_fee(
+                    &chain,
+                    batch_root.root,
+                    &leaf,
+                    &inc_proof,
+                    &good_sig,
+                    None,
+                    bad_fee,
+                    &state,
+                ),
+                Outcome::Answer(NodeRpcResponse::ContractReceipt {
+                    accepted: false,
+                    ..
+                })
+            ));
+        }
+
+        // 2. Zero fee succeeds cleanly via `crate::execute` and `execute_revive_archived_account_request`!
+        let good_req = NodeRpcRequest::ReviveArchivedAccount {
+            tx_id: nullifier,
+            archive_root: batch_root.root,
+            leaf_bytes: leaf.to_bytes().to_vec(),
+            inclusion_proof_bytes: proof_bytes,
+            key_bundle_bytes: Vec::new(),
+            auth_signature_bytes: good_sig,
+            fee: Amount::ZERO,
+        };
+        let Outcome::Write(ch) = crate::execute(&chain, &good_req, &state, &ctx).unwrap() else {
+            panic!("HI-14: ReviveArchivedAccount with fee == 0 must succeed");
+        };
+        for r in ch.records {
+            state.apply_in_memory(r, true);
+        }
+        assert_eq!(state.accounts[&dormant].state.balance, dormant_bal);
+    }
+
+    #[test]
+    fn w1e_hi28_consensus_tx_outer_payer_matches_execution_across_all_three_classes() {
+        use xcr_contracts::bundles::{AtomicBundleOp, AtomicOpBundle};
+        use xcr_contracts::extension_rollup::{
+            ExtensionBatchSubmission, ExtensionRegistryEntry, PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+        };
+        use xcr_wire_protocol::rpc_key_rotation::KeyRotationWire;
+        use xcr_wire_protocol::rpc_vault::VaultDepositWire;
+
+        let s_alice = [0xE1; 32];
+        let s_bob = [0xE2; 32];
+        let s_ext_owner = [0xE3; 32];
+        let (chain, ctx, mut state, addrs) = setup_state(&[&s_alice, &s_bob, &s_ext_owner], 100);
+        let (alice, bob, ext_owner) = (addrs[0], addrs[1], addrs[2]);
+        let fee = crate::test_fee(&ctx);
+
+        // Class 1: Multi-spender ops (`PullRecurringMandate`, `OP_ATOMIC_BUNDLE`,
+        // `OP_VERIFY_EXTENSION_BATCH`) resolve strictly to their consensus outer payer!
+        let pull_req = NodeRpcRequest::PullRecurringMandate {
+            pull_id: Hash32([0x11; 32]),
+            mandate_id: Hash32([0x12; 32]),
+            payee: bob,
+            payee_pubkey: account_keypair(&s_bob).public_key(),
+            amount: Amount::from_credits(1).unwrap(),
+            fee,
+            salt: [0x13; 16],
+            signature_bytes: vec![0xAA; 65],
+        };
+        let pull_tx = base_consensus_tx(&chain, opcodes::OP_RECURRING_MANDATES, &pull_req, fee);
+        assert_eq!(
+            consensus_tx_outer_payer(&chain, &pull_tx, &state),
+            Some(bob)
+        );
+
+        let bundle = AtomicOpBundle {
+            sender: alice,
+            nonce: 1,
+            expiry_epoch: 100,
+            max_fee_bits: fee.bits(),
+            ops: vec![AtomicBundleOp {
+                opcode: opcodes::OP_LANES,
+                payload: pull_req.encode(),
+            }],
+        };
+        let bundle_tx = ConsensusTx {
+            payload: crate::bundles::encode_atomic_bundle_payload(
+                &bundle,
+                &account_keypair(&s_alice).public_key(),
+                &[0xBB; 65],
+            )
+            .unwrap(),
+            ..base_consensus_tx(&chain, OP_ATOMIC_BUNDLE, &pull_req, fee)
+        };
+        assert_eq!(
+            consensus_tx_outer_payer(&chain, &bundle_tx, &state),
+            Some(alice)
+        );
+
+        let ext_id = Hash32([0xEE; 32]);
+        state.apply_in_memory(
+            WalRecord::RecordExtensionEntry {
+                entry: ExtensionRegistryEntry::new(
+                    ext_id,
+                    PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+                    Hash32([0x01; 32]),
+                    ext_owner,
+                    Amount::from_credits(5).unwrap(),
+                ),
+            },
+            true,
+        );
+        let ext_sub = ExtensionBatchSubmission {
+            extension_id: ext_id,
+            batch_nonce: 1,
+            prev_state_root: Hash32([0x01; 32]),
+            new_state_root: Hash32([0x02; 32]),
+            withdrawals: Vec::new(),
+            proof_suite_id: PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
+            proof: vec![0xCC; 32],
+        };
+        let ext_tx = ConsensusTx {
+            payload: crate::extension_rollup::encode_extension_batch_payload(&ext_sub, None)
+                .unwrap(),
+            ..base_consensus_tx(&chain, opcodes::OP_VERIFY_EXTENSION_BATCH, &pull_req, fee)
+        };
+        assert_eq!(
+            consensus_tx_outer_payer(&chain, &ext_tx, &state),
+            Some(ext_owner)
+        );
+
+        // Class 2: Onboarding `RegisterAccount` (not yet present in `state.accounts`!).
+        let s_newbie = [0xE4; 32];
+        let newbie_kp = account_keypair(&s_newbie);
+        let newbie = newbie_kp.address();
+        assert!(!state.accounts.contains_key(&newbie));
+        let limit = Amount::from_credits(10).unwrap();
+        let (_, _, reg_sig) = sign_account_registration(&chain, &s_newbie, limit, Amount::ZERO);
+        let reg_req = NodeRpcRequest::RegisterAccount {
+            address: newbie,
+            public_key: newbie_kp.public_key(),
+            grant_from_miner: Amount::ZERO,
+            daily_limit: limit,
+            signature: reg_sig,
+        };
+        let reg_tx = base_consensus_tx(&chain, opcodes::OP_ACCOUNT_REGISTRATION, &reg_req, fee);
+        assert_eq!(
+            consensus_tx_outer_payer(&chain, &reg_tx, &state),
+            Some(newbie)
+        );
+
+        // Class 3: `VaultDeposit` and `RotateAccountKey`.
+        let vault_req = NodeRpcRequest::VaultDeposit(VaultDepositWire {
+            tx_id: Hash32([0x31; 32]),
+            owner: alice,
+            owner_pubkey: account_keypair(&s_alice).public_key(),
+            amount: Amount::from_credits(2).unwrap(),
+            timelock_ms: 86_400_000,
+            fee,
+            salt: [0x32; 16],
+            sig: vec![0x33; 65],
+        });
+        let vault_tx = base_consensus_tx(&chain, opcodes::OP_VAULT, &vault_req, fee);
+        assert_eq!(
+            consensus_tx_outer_payer(&chain, &vault_tx, &state),
+            Some(alice)
+        );
+
+        let rot_req = NodeRpcRequest::RotateAccountKey(KeyRotationWire {
+            account: bob,
+            generation: 1,
+            previous_pubkey: account_keypair(&s_bob).public_key(),
+            new_pubkey: newbie_kp.public_key(),
+            effective_epoch: EpochId(1),
+            outgoing_sig: Some(vec![0x44; 65]),
+            escape: None,
+            new_key_pop_sig: vec![0x45; 65],
+        });
+        let rot_tx = base_consensus_tx(&chain, opcodes::OP_KEY_ROTATION, &rot_req, fee);
+        assert_eq!(consensus_tx_outer_payer(&chain, &rot_tx, &state), Some(bob));
+
+        // Mismatched opcode / payload fails closed (`None`).
+        let mismatch_tx = base_consensus_tx(&chain, opcodes::OP_LANES, &vault_req, fee);
+        assert_eq!(consensus_tx_outer_payer(&chain, &mismatch_tx, &state), None);
     }
 }

@@ -773,6 +773,66 @@ mod tests {
     }
 
     #[test]
+    fn device_pairing_v2_roundtrips_slh_dsa_256s_and_60kib_scoped_grant() {
+        let mut slh_kp = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x75; 32]);
+        let session = DevicePairingSessionV2::new();
+        let req_uri = session.request_uri();
+        let words = *session.request_word_indices();
+
+        // ~60 KiB scoped grant payload (matching SLH-DSA-256s LimitedKeyGrant::to_uri() ~59.9 KiB).
+        let large_grant = vec![0x61u8; 61_338];
+        let payload = PairingPayload::ScopedDeviceGrant {
+            device_subkey_seed: ZeroizingSeed::new([0x4B; 32]),
+            grant_bytes: large_grant.clone(),
+        };
+        let approved = approve_device_pairing_v2(
+            &req_uri,
+            &words,
+            &mut slh_kp,
+            &payload,
+            Some("@pq-owner.xcr"),
+        )
+        .expect("SLH-DSA-256s + 60 KiB scoped grant must approve cleanly");
+        let completed = session
+            .complete(
+                &approved.bundle_uri,
+                &approved.confirmation_sas,
+                Some(&slh_kp.address()),
+            )
+            .expect("SLH-DSA-256s + 60 KiB scoped grant must verify and complete");
+        assert_eq!(completed.sender_address, slh_kp.address());
+        assert_eq!(completed.sender_pubkey, slh_kp.public_key());
+        assert_eq!(completed.handle_hint.as_deref(), Some("@pq-owner.xcr"));
+        match &completed.payload {
+            PairingPayload::ScopedDeviceGrant {
+                device_subkey_seed,
+                grant_bytes,
+            } => {
+                assert_eq!(device_subkey_seed.as_bytes(), &[0x4B; 32]);
+                assert_eq!(grant_bytes, &large_grant);
+            }
+            PairingPayload::FullMasterSeed(_) => panic!("expected scoped grant payload"),
+        }
+
+        // Oversized grant (> MAX_PAIRING_GRANT_BYTES = 65,535) is cleanly rejected.
+        let session_oversized = DevicePairingSessionV2::new();
+        let oversized = PairingPayload::ScopedDeviceGrant {
+            device_subkey_seed: ZeroizingSeed::new([0x4C; 32]),
+            grant_bytes: vec![0x62u8; MAX_PAIRING_GRANT_BYTES + 1],
+        };
+        assert_eq!(
+            approve_device_pairing_v2(
+                &session_oversized.request_uri(),
+                session_oversized.request_word_indices(),
+                &mut slh_kp,
+                &oversized,
+                None,
+            ),
+            Err(DevicePairingError::GrantTooLong)
+        );
+    }
+
+    #[test]
     fn guardian_wallet_kdf_fiat_escrow_and_handle_salt_helpers_are_deterministic_and_distinct() {
         let seed = [0x42u8; 32];
         let owner = Address::from_bytes([0x19; 32]);
@@ -826,5 +886,148 @@ mod tests {
         let r1 = random_handle_register_salt();
         let r2 = random_handle_register_salt();
         assert_ne!(r1, r2);
+    }
+
+    #[test]
+    fn stealth_outbox_codec_uses_xcrsout1_and_enforces_bounds_plus_node_kdfs() {
+        assert_eq!(STEALTH_OUTBOX_MAGIC, *b"XCRSOUT1");
+        assert_ne!(STEALTH_OUTBOX_MAGIC, STEALTH_PENDING_MAGIC);
+        assert_eq!(STEALTH_OUTBOX_PURPOSE, "XCR.WALLET.STEALTH_OUTBOX.V1");
+
+        let recs = vec![
+            StealthOutboxRecord {
+                tx_id: Hash32([0x11; 32]),
+                one_time_address: Address([0x22; 32]),
+                output_bytes: vec![0x33; 120],
+                encrypted_memo: vec![0x44; 48],
+            },
+            StealthOutboxRecord {
+                tx_id: Hash32([0x55; 32]),
+                one_time_address: Address([0x66; 32]),
+                output_bytes: vec![0x77; 1],
+                encrypted_memo: Vec::new(),
+            },
+        ];
+        let encoded = encode_stealth_outbox_records(&recs).unwrap();
+        assert_eq!(&encoded[..8], b"XCRSOUT1");
+        assert_eq!(decode_stealth_outbox_records(&encoded).unwrap(), recs);
+
+        // Wrong magic (legacy collision with XCRSPND1), truncated, trailing bytes rejected.
+        let mut wrong_magic = encoded.clone();
+        wrong_magic[..8].copy_from_slice(&STEALTH_PENDING_MAGIC);
+        assert!(decode_stealth_outbox_records(&wrong_magic).is_err());
+        assert!(decode_stealth_outbox_records(&encoded[..encoded.len() - 1]).is_err());
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(decode_stealth_outbox_records(&trailing).is_err());
+
+        // Empty output_bytes and oversized fields rejected fail-closed on both encode & decode.
+        let bad_empty = vec![StealthOutboxRecord {
+            tx_id: Hash32([1; 32]),
+            one_time_address: Address([2; 32]),
+            output_bytes: Vec::new(),
+            encrypted_memo: Vec::new(),
+        }];
+        assert!(encode_stealth_outbox_records(&bad_empty).is_err());
+        let bad_memo = vec![StealthOutboxRecord {
+            tx_id: Hash32([1; 32]),
+            one_time_address: Address([2; 32]),
+            output_bytes: vec![1],
+            encrypted_memo: vec![0; MAX_STEALTH_OUTBOX_FIELD_BYTES + 1],
+        }];
+        assert!(encode_stealth_outbox_records(&bad_memo).is_err());
+
+        // Sealed via wallet-private AEAD with STEALTH_OUTBOX_PURPOSE roundtrips cleanly.
+        let seed = [0x91; 32];
+        let sealed = try_seal_wallet_file(&seed, STEALTH_OUTBOX_PURPOSE, &encoded, [0x12; 12])
+            .expect("seal stealth outbox");
+        let opened =
+            open_wallet_file(&seed, STEALTH_OUTBOX_PURPOSE, &sealed).expect("open stealth outbox");
+        assert_eq!(decode_stealth_outbox_records(&opened).unwrap(), recs);
+
+        // Deterministic node KDF helpers: domain-separated and sensitive to every parameter.
+        let node_seed = [0x3a; 32];
+        let xmss_seed = derive_node_rpo_checkpoint_xmss_seed(&node_seed);
+        assert_ne!(xmss_seed, node_seed);
+        assert_eq!(
+            xmss_seed,
+            crate::derive_node_rpo_checkpoint_xmss_seed(&node_seed)
+        );
+
+        let root_a = Hash32([0xa1; 32]);
+        let root_b = Hash32([0xa2; 32]);
+        let pf_a = derive_node_rpo_checkpoint_proof_seed(&xmss_seed, 10, 20, &root_a);
+        let pf_b = derive_node_rpo_checkpoint_proof_seed(&xmss_seed, 10, 20, &root_b);
+        let pf_c = derive_node_rpo_checkpoint_proof_seed(&xmss_seed, 10, 21, &root_a);
+        assert_ne!(pf_a, pf_b);
+        assert_ne!(pf_a, pf_c);
+        assert_ne!(pf_a, xmss_seed);
+
+        let hint = [0x7b; 32];
+        let omr_a = derive_node_omr_digest_seed(&node_seed, 100, 5, &hint);
+        let omr_b = derive_node_omr_digest_seed(&node_seed, 100, 6, &hint);
+        assert_ne!(omr_a, omr_b);
+        assert_ne!(omr_a, xmss_seed);
+        assert_eq!(
+            omr_a,
+            crate::derive_node_omr_digest_seed(&node_seed, 100, 5, &hint)
+        );
+    }
+
+    #[test]
+    fn ownership_proof_rejects_empty_and_untrimmed_wire_challenges_lo02() {
+        let mut kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x6b; 32]);
+        let address = kp.address();
+
+        // Honest trimmed challenge round-trips cleanly.
+        let ok_proof = prove_ownership(&TEST_CHAIN, &mut kp, "  verify-me-2027  ").unwrap();
+        let verified = read_ownership_proof(&TEST_CHAIN, &ok_proof).unwrap();
+        assert_eq!(verified.address, address);
+        assert_eq!(verified.challenge, "verify-me-2027");
+        assert_eq!(
+            verify_ownership(&TEST_CHAIN, &ok_proof, "verify-me-2027"),
+            Ok(address)
+        );
+
+        // Helper crafting raw `xcrown1_` wire bytes with a valid signature over arbitrary challenge.
+        let craft_raw_proof = |kp: &mut Keypair, raw_challenge: &str| -> String {
+            let digest = ownership_proof_digest(&TEST_CHAIN, &address, raw_challenge);
+            let sig = kp
+                .sign_self_contained(digest.as_bytes())
+                .expect("hybrid self-contained sig")
+                .to_bytes();
+            let mut raw = Vec::new();
+            raw.push(1u8); // OWNERSHIP_VERSION
+            raw.extend_from_slice(address.as_bytes());
+            raw.extend_from_slice(&(raw_challenge.len() as u16).to_le_bytes());
+            raw.extend_from_slice(raw_challenge.as_bytes());
+            raw.extend_from_slice(&sig);
+            format!("{OWNERSHIP_PROOF_PREFIX}{}", hex_encode(&raw))
+        };
+
+        // 1. Empty challenge (`clen == 0`) with valid signature MUST be rejected as Malformed.
+        let empty_wire = craft_raw_proof(&mut kp, "");
+        assert_eq!(
+            read_ownership_proof(&TEST_CHAIN, &empty_wire),
+            Err(OwnershipCodecError::Malformed)
+        );
+
+        // 2. Leading/trailing whitespace in wire challenge (`challenge.trim() != challenge`)
+        //    MUST be rejected as Malformed even when the signature verifies the trimmed digest.
+        for untrimmed in [
+            " verify-me-2027",
+            "verify-me-2027 ",
+            " verify-me-2027 ",
+            "\tverify-me-2027",
+            "verify-me-2027\n",
+            "   ",
+        ] {
+            let malleable = craft_raw_proof(&mut kp, untrimmed);
+            assert_eq!(
+                read_ownership_proof(&TEST_CHAIN, &malleable),
+                Err(OwnershipCodecError::Malformed),
+                "untrimmed wire challenge {untrimmed:?} must be rejected"
+            );
+        }
     }
 }

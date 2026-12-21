@@ -71,7 +71,7 @@ pub const MAX_TRACKED_RELEASE_BUILDS: usize = 16;
 /// [`CompactSealedComputeWindow`] using top-K work-weighted eviction (`[S3-04]`).
 pub const MAX_TRACKED_RELEASE_DIGESTS: usize = MAX_TRACKED_RELEASE_BUILDS;
 /// Maximum distinct compute signers tracked per build digest in legacy [`ReleaseSignalTally`] and
-/// [`ComputeAttestedRelease`]. Production Phase-2 supermajority tracking uses
+/// [`super::node_manifest::ComputeAttestedRelease`]. Production Phase-2 supermajority tracking uses
 /// [`CompactSealedComputeWindow`], which has zero per-miner signer cap (`[S3-04]`).
 pub const MAX_SIGNERS_PER_RELEASE_DIGEST: usize = 16_384;
 /// Maximum time buckets retained in a [`CompactSealedComputeWindow`] (`720` = 1-hour resolution
@@ -1686,9 +1686,6 @@ pub struct ReleaseBuildSignal {
     pub signer: PublicKey,
     pub signature: Vec<u8>,
 }
-
-/// Alias matching concise naming conventions.
-pub type ReleaseSignal = ReleaseBuildSignal;
 
 impl ReleaseBuildSignal {
     pub fn digest(

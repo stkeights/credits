@@ -69,7 +69,7 @@ pub const MAX_CANCELLABLE_SENDS_REPLY: usize = 64;
 pub const MAX_MILESTONE_PLEDGE_LIST: usize = 64;
 /// Most recurring mandates in one `RecurringMandateList` reply (`IFR-18`).
 pub const MAX_RECURRING_MANDATES_REPLY: usize = 64;
-/// Most peers one [`NodeRpcResponse::Peers`] carries: enough for a wallet's introductions, small
+/// Most peers one [`crate::rpc::NodeRpcResponse::Peers`] carries: enough for a wallet's introductions, small
 /// enough for one datagram.
 pub const MAX_PEERS_IN_REPLY: usize = 32;
 /// Largest encoded limited-key grant: matches [`xcr_contracts::session_keys::LimitedKeyGrant::MAX_RAW_LEN`],
@@ -159,18 +159,63 @@ pub const MAX_STEALTH_HEADERS_PER_PAGE: usize = 4_096;
 /// [`crate::rpc::NodeRpcRequest::GetStealthAnnouncementsBySeq`] /
 /// [`crate::rpc::NodeRpcResponse::StealthAnnouncementsBySeq`] round-trip (`[S5-E3]`).
 pub const MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ: usize = 64;
-/// Canonical 4-byte wire magic (`"XOMR"`) of `xcr_crypto::OmrDigest` payloads carried in
+/// Canonical 4-byte wire magic (`"XOMR"`) of `xcr_crypto::omr::OmrDigest` payloads carried in
 /// [`crate::rpc::NodeRpcResponse::OmrDigestResponse`] (rejects plaintext `XCROMR01` envelopes).
 pub const OMR_WIRE_MAGIC: [u8; 4] = *b"XOMR";
 /// Maximum OMR clue/detection key bytes submitted in [`crate::rpc::NodeRpcRequest::SubmitOmrHint`]
 /// (`64 KiB`, `[S5-E2]`, `[E-07]`).
 pub const MAX_OMR_CLUE_KEY_BYTES: usize = 64 * 1024;
-/// Maximum raw `b"XOMR"` [`xcr_crypto::OmrDigest`] bytes returned in
+/// Maximum raw `b"XOMR"` [`xcr_crypto::omr::OmrDigest`] bytes returned in
 /// [`crate::rpc::NodeRpcResponse::OmrDigestResponse`] (`2 MiB`, `[S5-E2]`, `[E-07]`).
 pub const MAX_OMR_DIGEST_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum single wire chunk payload (`512 KiB`) carried by
+/// [`crate::rpc::NodeRpcRequest::SubmitOmrHintChunk`] (`tag 223`) and
+/// [`crate::rpc::NodeRpcResponse::OmrDigestChunk`] (`tag 160`, `CR-12`).
+pub const OMR_WIRE_CHUNK_BYTES: usize = xcr_crypto::omr::OMR_WIRE_CHUNK_BYTES;
+/// Maximum serialized byte length of a PRG-compressed `XOMRK2` [`xcr_crypto::omr::DetectionKey`]
+/// reassembled across [`crate::rpc::NodeRpcRequest::SubmitOmrHintChunk`] frames (`96 MiB`, `CR-12`).
+pub const MAX_OMR_COMPRESSED_DK_BYTES: usize = xcr_crypto::omr::MAX_OMR_COMPRESSED_DK_BYTES;
+/// Maximum serialized byte length of a chunked `b"XOMR"` [`xcr_crypto::omr::OmrDigest`] streamed
+/// across [`crate::rpc::NodeRpcResponse::OmrDigestChunk`] frames (`16 MiB`, `CR-12`).
+pub const MAX_OMR_DIGEST_CHUNKED_BYTES: usize = xcr_crypto::omr::MAX_OMR_DIGEST_CHUNKED_BYTES;
+/// Maximum chunks accepted for one chunked OMR detection key upload (`256`, covering up to
+/// `128 MiB >= 96 MiB` at `512 KiB`/chunk, `CR-12`).
+pub const MAX_OMR_HINT_CHUNKS: u16 = 256;
+/// Maximum chunks accepted for one chunked OMR digest download (`256`, `CR-12`).
+pub const MAX_OMR_DIGEST_CHUNKS: u16 = 256;
+/// Production OMR parameter profile ID for [`xcr_crypto::omr::OmrParams::PRODUCTION`].
+pub const OMR_PARAMS_PROFILE_PRODUCTION: u8 = 0;
+/// Production OMR parameter profile ID for [`xcr_crypto::omr::OmrParams::PRODUCTION_LOW_FP`].
+pub const OMR_PARAMS_PROFILE_PRODUCTION_LOW_FP: u8 = 1;
+/// Maximum valid production OMR `params_profile` discriminant on the wire (`CR-12`, `RA1-C2`).
+pub const MAX_OMR_PARAMS_PROFILE: u8 = OMR_PARAMS_PROFILE_PRODUCTION_LOW_FP;
+
+/// Maps a wire `params_profile` byte from [`crate::rpc::NodeRpcRequest::SubmitOmrHintChunk`] to
+/// its canonical production [`xcr_crypto::omr::OmrParams`], rejecting toy, retired, or unknown
+/// profiles (`RA1-C2`).
+#[inline]
+#[must_use]
+pub const fn omr_params_for_profile(profile: u8) -> Option<xcr_crypto::omr::OmrParams> {
+    match profile {
+        OMR_PARAMS_PROFILE_PRODUCTION => Some(xcr_crypto::omr::OmrParams::PRODUCTION),
+        OMR_PARAMS_PROFILE_PRODUCTION_LOW_FP => Some(xcr_crypto::omr::OmrParams::PRODUCTION_LOW_FP),
+        _ => None,
+    }
+}
+
+const _: () =
+    assert!(1 + 32 + 4 + 2 + 2 + 2 + 1 + (4 + OMR_WIRE_CHUNK_BYTES) <= MAX_COOKIE_INNER_BYTES);
+const _: () = assert!(
+    1 + 8 + 32 + 4 + 2 + 2 + 4 + (4 + OMR_WIRE_CHUNK_BYTES) <= crate::MAX_FRAGMENTED_PACKET_BYTES
+);
+const _: () =
+    assert!((MAX_OMR_HINT_CHUNKS as usize) * OMR_WIRE_CHUNK_BYTES >= MAX_OMR_COMPRESSED_DK_BYTES);
+const _: () = assert!(
+    (MAX_OMR_DIGEST_CHUNKS as usize) * OMR_WIRE_CHUNK_BYTES >= MAX_OMR_DIGEST_CHUNKED_BYTES
+);
 
 /// Returns `true` iff `bytes` is either empty (no digest present) or a bounded canonical
-/// `b"XOMR"` [`xcr_crypto::OmrDigest`] wire payload.
+/// `b"XOMR"` [`xcr_crypto::omr::OmrDigest`] wire payload.
 #[inline]
 #[must_use]
 pub fn is_valid_omr_digest_wire_bytes(bytes: &[u8]) -> bool {
@@ -186,14 +231,21 @@ pub const MAX_EXECUTE_BUNDLE_OPS_BYTES: usize = 256 * 1024;
 /// Canonical fixed byte length of one encoded `BatchAuctionOrder` (`113` bytes).
 pub const BATCH_AUCTION_ORDER_WIRE_BYTES: usize = 113;
 /// Maximum byte length of one signed `SignedBatchAuctionOrder` wire payload in
-/// [`crate::rpc::NodeRpcRequest::ClearBatchAuction`] (`32 KiB`, accommodating `113 B` order +
-/// `1 B` scheme + `32 B` pubkey + `4 B` sig len + `29,857 B` `SLH-DSA-256s` signature = `30,007 B`).
-pub const MAX_SIGNED_BATCH_AUCTION_ORDER_WIRE_BYTES: usize = 32 * 1024;
+/// [`crate::rpc::NodeRpcRequest::ClearBatchAuction`] (`64 KiB + 256 B`, aligning with
+/// `xcr_contracts::order_book::MAX_SIGNED_BATCH_ORDER_SIG_BYTES = 64 KiB` plus `150 B` order/key
+/// framing so `HybridMultisig` batch orders decode cleanly, `MD-18`).
+pub const MAX_SIGNED_BATCH_AUCTION_ORDER_WIRE_BYTES: usize = 64 * 1024 + 256;
 /// Maximum signed batch-auction orders submitted in one
-/// [`crate::rpc::NodeRpcRequest::ClearBatchAuction`] (`20`, ensuring worst-case `SLH-DSA-256s`
-/// signed clear requests fit strictly inside `MAX_GOSSIPED_CONTRACT_RPC_BYTES` and
-/// `MAX_COOKIE_INNER_BYTES`).
+/// [`crate::rpc::NodeRpcRequest::ClearBatchAuction`] (`20`), bounded jointly with
+/// [`MAX_CLEAR_BATCH_AUCTION_ORDERS_WIRE_BYTES`] so worst-case `HybridMultisig` and `SLH-DSA-256s`
+/// signed clear requests fit strictly inside `MAX_GOSSIPED_CONTRACT_RPC_BYTES` (`768 KiB`) and
+/// `MAX_COOKIE_INNER_BYTES` (`1 MiB`).
 pub const MAX_BATCH_AUCTION_ORDERS_PER_RPC: usize = 20;
+/// Maximum aggregate wire bytes of all length-prefixed signed order entries inside one
+/// [`crate::rpc::NodeRpcRequest::ClearBatchAuction`] (`768 KiB - 128 B = 786,304 B`), keeping
+/// full `tag 107` requests strictly inside `MAX_GOSSIPED_CONTRACT_RPC_BYTES` (`MD-18`).
+pub const MAX_CLEAR_BATCH_AUCTION_ORDERS_WIRE_BYTES: usize =
+    crate::p2p::MAX_GOSSIPED_CONTRACT_RPC_BYTES - 128;
 /// Maximum encoded [`xcr_contracts::bundles::AtomicOpBundle`] payload in
 /// [`crate::rpc::NodeRpcRequest::SubmitAtomicOpBundle`] (`256 KiB`).
 pub const MAX_ATOMIC_BUNDLE_WIRE_BYTES: usize = 256 * 1024;
@@ -268,14 +320,18 @@ const _: () =
 // extension batch RPCs (`tag 117` `SubmitExtensionBatchWithDa`) fit strictly inside BOTH
 // `MAX_COOKIE_INNER_BYTES` (`1 MiB`) and `MAX_GOSSIPED_CONTRACT_RPC_BYTES` (`768 KiB`), and that
 // `SubmitConsensusTx` (`tag 102`) fits strictly inside `MAX_COOKIE_INNER_BYTES`.
-const MAX_TAG_107_CLEAR_BATCH_AUCTION_BYTES: usize = 1
-    + 32
-    + 32
-    + 2
-    + MAX_BATCH_AUCTION_ORDERS_PER_RPC * (4 + MAX_SIGNED_BATCH_AUCTION_ORDER_WIRE_BYTES);
+const MAX_TAG_107_CLEAR_BATCH_AUCTION_BYTES: usize =
+    1 + 32 + 32 + 2 + MAX_CLEAR_BATCH_AUCTION_ORDERS_WIRE_BYTES;
 const _: () = assert!(MAX_TAG_107_CLEAR_BATCH_AUCTION_BYTES <= MAX_COOKIE_INNER_BYTES);
 const _: () =
     assert!(MAX_TAG_107_CLEAR_BATCH_AUCTION_BYTES <= crate::p2p::MAX_GOSSIPED_CONTRACT_RPC_BYTES);
+const _: () = assert!(
+    MAX_SIGNED_BATCH_AUCTION_ORDER_WIRE_BYTES
+        >= xcr_contracts::order_book::BATCH_AUCTION_ORDER_WIRE_BYTES
+            + 33
+            + 4
+            + xcr_contracts::order_book::MAX_SIGNED_BATCH_ORDER_SIG_BYTES
+);
 const MAX_TAG_114_ROTATE_MULTISIG_WITH_ESCAPE_BYTES: usize = 1
     + 32
     + 33

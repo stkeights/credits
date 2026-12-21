@@ -202,7 +202,7 @@ impl LedgerState {
         Ok(())
     }
 
-    /// Returns `true` iff [`Self::apply_burn`] would succeed without modifying state.
+    /// Returns `true` iff `apply_burn` would succeed without modifying state.
     pub fn can_burn(&self, epoch: EpochId, fee_burned: Amount) -> bool {
         if fee_burned.is_zero() {
             return true;
@@ -319,6 +319,19 @@ impl LedgerState {
                 self.state_tree.replace(old_h.as_ref(), new_h);
             }
         }
+        // `S3-08` & `S3-11`: Promote any pending intra-epoch shielded-pool live root into the
+        // 4,096-epoch seal anchor ring and run deterministic bounded settled-legacy compaction +
+        // cascaded estate-escrow pruning on epoch seal (not on payout continuation records) so
+        // live seal execution and WAL replay always compute bit-identical `state_merkle_root()`.
+        if !is_payout_continuation {
+            let _ = self.record_pq_pool_epoch_anchor(update_acc);
+            let _ = self.apply_seal_legacy_and_escrow_hygiene_mem(
+                epoch,
+                crate::POST_SEAL_LEGACY_COMPACTION_BATCH,
+                crate::POST_SEAL_ESTATE_ESCROW_PRUNE_BATCH,
+                update_acc,
+            );
+        }
         true
     }
 
@@ -353,6 +366,71 @@ impl LedgerState {
         self.holder_tally = next;
     }
 
+    /// Returns `true` iff `(version, nullifier)` has already voted in holder signalling via either
+    /// `O(1)` incremental [`crate::WalRecord::RecordHolderSignal`] (`spent_nullifiers`) or legacy
+    /// `holder_tally.nullifiers` (`S2-4.2`).
+    #[inline]
+    pub fn holder_signal_recorded(&self, version: u16, nullifier: &Hash32) -> bool {
+        let key = crate::state_leaves::holder_signal_nullifier_key(version, nullifier);
+        self.spent_nullifiers.contains(&key)
+            || self
+                .holder_tally
+                .nullifiers
+                .iter()
+                .any(|&(v, nf)| v == version && nf == *nullifier)
+    }
+
+    /// Applies an `O(1)` incremental [`crate::WalRecord::RecordHolderSignal`] vote (`S2-4.2`),
+    /// recording the domain-namespaced nullifier in `spent_nullifiers` and updating `holder_tally`
+    /// with zero `1,024`/proposal or `8,192` lifetime voter caps.
+    pub(super) fn apply_record_holder_signal(
+        &mut self,
+        version: u16,
+        choice_yes: bool,
+        weight_bits: u128,
+        nullifier: Hash32,
+        snapshot_pool_bits: u128,
+        update_acc: bool,
+    ) -> bool {
+        if version == 0 || weight_bits == 0 || nullifier == Hash32::ZERO {
+            return false;
+        }
+        if self.holder_signal_recorded(version, &nullifier) {
+            return false;
+        }
+        let old_h =
+            (update_acc && !self.holder_tally.is_empty()).then(|| self.holder_tally.leaf_hash());
+        if let Some(row) = self.holder_tally.rows.iter_mut().find(|r| r.0 == version) {
+            if choice_yes {
+                row.1 = row.1.saturating_add(weight_bits);
+            } else {
+                row.2 = row.2.saturating_add(weight_bits);
+            }
+            if row.3 == 0 && snapshot_pool_bits > 0 {
+                row.3 = snapshot_pool_bits;
+            }
+        } else {
+            if self.holder_tally.rows.len() >= crate::wal_record::MAX_HOLDER_TALLY_ROWS {
+                return false;
+            }
+            let (yes, no) = if choice_yes {
+                (weight_bits, 0u128)
+            } else {
+                (0u128, weight_bits)
+            };
+            self.holder_tally
+                .rows
+                .push((version, yes, no, snapshot_pool_bits));
+        }
+        if update_acc {
+            let new_h = Some(self.holder_tally.leaf_hash());
+            self.state_tree.replace(old_h.as_ref(), new_h);
+        }
+        let key = crate::state_leaves::holder_signal_nullifier_key(version, &nullifier);
+        self.insert_nullifier_mem(key, update_acc);
+        true
+    }
+
     pub(super) fn apply_set_fee_year(
         &mut self,
         trailing_fee_ems_bits: u128,
@@ -373,8 +451,8 @@ impl LedgerState {
 
     pub(super) fn apply_set_work_rate(
         &mut self,
-        work_per_credit_micros_ema: u64,
-        last_verified_work: u64,
+        work_per_credit_micros_ema: u128,
+        last_verified_work: u128,
         last_distributed_bits: u128,
         update_acc: bool,
     ) {
@@ -394,7 +472,6 @@ impl LedgerState {
         self.work_per_credit_micros_ema = work_per_credit_micros_ema;
         self.last_epoch_verified_work = last_verified_work;
         self.last_epoch_distributed_bits = last_distributed_bits;
-        self.mark_state_dirty();
     }
 
     pub(super) fn apply_set_forwarding_phi(&mut self, phi_bytes: [u8; 44], update_acc: bool) {
@@ -405,7 +482,6 @@ impl LedgerState {
             self.state_tree.replace(old_h.as_ref(), new_h);
         }
         self.forwarding_phi_bytes = next;
-        self.mark_state_dirty();
     }
 
     pub(super) fn apply_set_epoch_difficulty(&mut self, difficulty_q8: u32, update_acc: bool) {
@@ -415,7 +491,6 @@ impl LedgerState {
             self.state_tree.replace(old_h.as_ref(), new_h);
         }
         self.last_epoch_difficulty_q8 = difficulty_q8;
-        self.mark_state_dirty();
     }
 
     pub(super) fn apply_set_lane_fee_market(
@@ -430,7 +505,6 @@ impl LedgerState {
             self.state_tree.replace(old_h.as_ref(), new_h);
         }
         self.lane_fee_market = next;
-        self.mark_state_dirty();
     }
 
     pub(super) fn apply_restore_finalized_tx_order(&mut self, entries: Vec<(EpochId, Hash32)>) {

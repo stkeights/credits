@@ -925,28 +925,6 @@ impl AblaController {
     }
 }
 
-// xcr-rename: keep-begin (deprecated aliases for renamed items; docs/NAMING_MIGRATION.md)
-#[allow(dead_code, clippy::too_many_arguments)]
-impl ShardedFastPathCluster {
-    #[deprecated(
-        since = "0.5.8",
-        note = "renamed to `register_account` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub fn register_pocket(&mut self, pubkey: PublicKey, state: AccountState) -> (u16, Address) {
-        Self::register_account(self, pubkey, state)
-    }
-    #[deprecated(
-        since = "0.5.8",
-        note = "renamed to `account_state` (docs/NAMING_MIGRATION.md)"
-    )]
-    #[inline]
-    pub fn pocket_state(&self, addr: &Address) -> Option<&AccountState> {
-        Self::account_state(self, addr)
-    }
-}
-// xcr-rename: keep-end
-
 #[cfg(test)]
 mod tests {
     use super::*;

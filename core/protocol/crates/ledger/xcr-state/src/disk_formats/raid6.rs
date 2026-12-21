@@ -47,8 +47,11 @@ use super::wal_frame::wal_is_intact_xcrwal;
 
 /// V1 WAL RAID-6 parity sidecar magic (20-byte header without full-file WAL digest).
 pub const SCRUB_MAGIC: [u8; 8] = *b"XCRSCRB1";
-/// V2 WAL RAID-6 parity sidecar magic (52-byte header with 32-byte full-file SHA-256 WAL digest).
+/// V2 WAL RAID-6 parity sidecar magic (52-byte header with `u32` stripe_groups + 32-byte digest).
 pub const SCRUB_MAGIC_V2: [u8; 8] = *b"XCRSCRB2";
+/// V3 WAL RAID-6 parity sidecar magic (56-byte header with `u64` `stripe_groups` supporting
+/// `> 256 TiB` WALs up to exabytes + 32-byte full-file SHA-256 WAL digest, `S3-01`).
+pub const SCRUB_MAGIC_V3: [u8; 8] = *b"XCRSCRB3";
 /// Fixed sector size (`4 KiB`) protected by RAID-6 `P + Q` parity.
 pub const SCRUB_SECTOR_BYTES: usize = 4_096;
 /// Maximum number of `4 KiB` data sectors per RAID-6 stripe group (`64 KiB` per stripe).
@@ -190,23 +193,26 @@ pub fn heal_raid6_stripe_dual(
     (rec_i, rec_j)
 }
 
-/// Parsed header of a verified `XCRSCRB1` or `XCRSCRB2` parity sidecar.
+/// Parsed header of a verified `XCRSCRB1`, `XCRSCRB2`, or `XCRSCRB3` (`u64` `stripe_groups`)
+/// parity sidecar (`S3-01`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WalParityHeader {
     pub is_v2: bool,
+    pub is_v3: bool,
     pub wal_len: u64,
-    pub stripe_groups: u32,
+    pub stripe_groups: u64,
     pub wal_digest: Option<[u8; 32]>,
     pub stripes_offset: usize,
     pub body_end: usize,
 }
 
 /// Verifies the trailing `XCR.STORAGE.WAL_SCRUB_MAC.V1` authenticator and parses the header of a
-/// V1 (`XCRSCRB1`) or V2 (`XCRSCRB2`) WAL parity sidecar.
+/// V1 (`XCRSCRB1`), V2 (`XCRSCRB2`), or V3 (`XCRSCRB3`, `u64` `stripe_groups`) WAL parity sidecar.
 pub fn parse_wal_parity_header(parity_bytes: &[u8]) -> Result<WalParityHeader, DiskFormatError> {
+    let is_v3 = parity_bytes.len() >= 56 + 32 && parity_bytes[..8] == SCRUB_MAGIC_V3;
     let is_v2 = parity_bytes.len() >= 52 + 32 && parity_bytes[..8] == SCRUB_MAGIC_V2;
     let is_v1 = parity_bytes.len() >= 20 + 32 && parity_bytes[..8] == SCRUB_MAGIC;
-    if !is_v2 && !is_v1 {
+    if !is_v3 && !is_v2 && !is_v1 {
         return Err(DiskFormatError::InvalidData(
             "corrupt WAL parity sidecar header",
         ));
@@ -228,20 +234,42 @@ pub fn parse_wal_parity_header(parity_bytes: &[u8]) -> Result<WalParityHeader, D
         parity_bytes[14],
         parity_bytes[15],
     ]);
-    let stripe_groups = u32::from_le_bytes([
-        parity_bytes[16],
-        parity_bytes[17],
-        parity_bytes[18],
-        parity_bytes[19],
-    ]);
-    let wal_digest = is_v2.then(|| {
+    let (stripe_groups, wal_digest, stripes_offset) = if is_v3 {
+        let groups = u64::from_le_bytes([
+            parity_bytes[16],
+            parity_bytes[17],
+            parity_bytes[18],
+            parity_bytes[19],
+            parity_bytes[20],
+            parity_bytes[21],
+            parity_bytes[22],
+            parity_bytes[23],
+        ]);
+        let mut d = [0u8; 32];
+        d.copy_from_slice(&parity_bytes[24..56]);
+        (groups, Some(d), 56)
+    } else if is_v2 {
+        let groups = u64::from(u32::from_le_bytes([
+            parity_bytes[16],
+            parity_bytes[17],
+            parity_bytes[18],
+            parity_bytes[19],
+        ]));
         let mut d = [0u8; 32];
         d.copy_from_slice(&parity_bytes[20..52]);
-        d
-    });
-    let stripes_offset = if is_v2 { 52 } else { 20 };
+        (groups, Some(d), 52)
+    } else {
+        let groups = u64::from(u32::from_le_bytes([
+            parity_bytes[16],
+            parity_bytes[17],
+            parity_bytes[18],
+            parity_bytes[19],
+        ]));
+        (groups, None, 20)
+    };
     Ok(WalParityHeader {
         is_v2,
+        is_v3,
         wal_len,
         stripe_groups,
         wal_digest,
@@ -250,22 +278,29 @@ pub fn parse_wal_parity_header(parity_bytes: &[u8]) -> Result<WalParityHeader, D
     })
 }
 
-/// Encodes a complete authenticated `XCRSCRB2` RAID-6 parity sidecar covering all bytes of
-/// `wal_raw`.
-pub fn encode_wal_parity_sidecar(wal_raw: &[u8]) -> Vec<u8> {
-    let total_len = wal_raw.len() as u64;
-    let wal_digest = sha256(wal_raw);
-    let total_sectors = wal_raw.len().div_ceil(SCRUB_SECTOR_BYTES);
-    let stripe_groups = total_sectors.div_ceil(SCRUB_STRIPE_SECTORS);
+/// Encodes the 56-byte `XCRSCRB3` parity sidecar header carrying a `u64` `stripe_groups` count
+/// (`S3-01`), supporting WAL sizes above `256 TiB`.
+#[inline]
+#[must_use]
+pub fn encode_wal_parity_header_v3(
+    wal_len: u64,
+    stripe_groups: u64,
+    wal_digest: [u8; 32],
+) -> [u8; 56] {
+    let mut hdr = [0u8; 56];
+    hdr[0..8].copy_from_slice(&SCRUB_MAGIC_V3);
+    hdr[8..16].copy_from_slice(&wal_len.to_le_bytes());
+    hdr[16..24].copy_from_slice(&stripe_groups.to_le_bytes());
+    hdr[24..56].copy_from_slice(&wal_digest);
+    hdr
+}
 
-    let mut out = Vec::with_capacity(
-        64 + stripe_groups * (1 + SCRUB_STRIPE_SECTORS * 32 + 2 * SCRUB_SECTOR_BYTES + 64),
-    );
-    out.extend_from_slice(&SCRUB_MAGIC_V2);
-    out.extend_from_slice(&total_len.to_le_bytes());
-    out.extend_from_slice(&(stripe_groups as u32).to_le_bytes());
-    out.extend_from_slice(&wal_digest);
-
+fn encode_wal_parity_stripes(
+    wal_raw: &[u8],
+    total_sectors: usize,
+    stripe_groups: usize,
+    out: &mut Vec<u8>,
+) {
     for g in 0..stripe_groups {
         let start_sec = g * SCRUB_STRIPE_SECTORS;
         let count = (total_sectors - start_sec).min(SCRUB_STRIPE_SECTORS);
@@ -285,9 +320,47 @@ pub fn encode_wal_parity_sidecar(wal_raw: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&p);
         out.extend_from_slice(&q);
     }
-
-    let tag = domain_hash(WAL_SCRUB_MAC_DOMAIN, &[&out]);
+    let tag = domain_hash(WAL_SCRUB_MAC_DOMAIN, &[out.as_slice()]);
     out.extend_from_slice(tag.as_bytes());
+}
+
+/// Encodes a complete authenticated `XCRSCRB2` (auto-upgrading to `XCRSCRB3` above `u32::MAX`
+/// stripe groups) RAID-6 parity sidecar covering all bytes of `wal_raw` (`S3-01`).
+pub fn encode_wal_parity_sidecar(wal_raw: &[u8]) -> Vec<u8> {
+    let total_sectors = wal_raw.len().div_ceil(SCRUB_SECTOR_BYTES);
+    let stripe_groups = total_sectors.div_ceil(SCRUB_STRIPE_SECTORS);
+    if u32::try_from(stripe_groups).is_err() {
+        return encode_wal_parity_sidecar_v3(wal_raw);
+    }
+    let total_len = wal_raw.len() as u64;
+    let wal_digest = sha256(wal_raw);
+    let mut out = Vec::with_capacity(
+        64 + stripe_groups * (1 + SCRUB_STRIPE_SECTORS * 32 + 2 * SCRUB_SECTOR_BYTES + 64),
+    );
+    out.extend_from_slice(&SCRUB_MAGIC_V2);
+    out.extend_from_slice(&total_len.to_le_bytes());
+    out.extend_from_slice(&(stripe_groups as u32).to_le_bytes());
+    out.extend_from_slice(&wal_digest);
+    encode_wal_parity_stripes(wal_raw, total_sectors, stripe_groups, &mut out);
+    out
+}
+
+/// Encodes a complete authenticated `XCRSCRB3` (`u64` `stripe_groups`) RAID-6 parity sidecar
+/// covering all bytes of `wal_raw` (`S3-01`).
+pub fn encode_wal_parity_sidecar_v3(wal_raw: &[u8]) -> Vec<u8> {
+    let total_len = wal_raw.len() as u64;
+    let wal_digest = sha256(wal_raw);
+    let total_sectors = wal_raw.len().div_ceil(SCRUB_SECTOR_BYTES);
+    let stripe_groups = total_sectors.div_ceil(SCRUB_STRIPE_SECTORS);
+    let mut out = Vec::with_capacity(
+        68 + stripe_groups * (1 + SCRUB_STRIPE_SECTORS * 32 + 2 * SCRUB_SECTOR_BYTES + 64),
+    );
+    out.extend_from_slice(&encode_wal_parity_header_v3(
+        total_len,
+        stripe_groups as u64,
+        wal_digest,
+    ));
+    encode_wal_parity_stripes(wal_raw, total_sectors, stripe_groups, &mut out);
     out
 }
 
@@ -315,7 +388,7 @@ pub fn verify_and_heal_wal_bytes(
         .len()
         .div_ceil(SCRUB_SECTOR_BYTES)
         .div_ceil(SCRUB_STRIPE_SECTORS);
-    if header.stripe_groups as usize != expected_groups {
+    if header.stripe_groups != expected_groups as u64 {
         return Err(DiskFormatError::InvalidData(
             "WAL parity sidecar stripe group count mismatch",
         ));
