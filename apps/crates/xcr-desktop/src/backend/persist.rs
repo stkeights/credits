@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 
 use xcr_primitives::VaultState;
 
-use super::snapshot::{ActiveNetworkMode, CpuPowerMode, UiSnapshot, mode_net_tag};
+use super::snapshot::{ActiveNetworkMode, CpuPowerMode, ThemePreference, UiSnapshot, mode_net_tag};
 
 fn vault_ledger_path(app_dir: &Path, mode: ActiveNetworkMode) -> PathBuf {
     app_dir.join(format!("vault-{}.txt", mode_net_tag(mode)))
@@ -91,6 +91,24 @@ pub(super) fn apply_settings_text(cfg_txt: &str, st: &mut UiSnapshot) {
             st.gpu_boost_enabled = v != "0";
         } else if let Some(v) = ln.strip_prefix("dark_mode=") {
             st.dark_mode = v == "1";
+            if !cfg_txt.lines().any(|l| l.starts_with("theme=")) {
+                st.theme_preference = if st.dark_mode {
+                    ThemePreference::Dark
+                } else {
+                    ThemePreference::Light
+                };
+            }
+        } else if let Some(v) = ln.strip_prefix("theme=") {
+            st.theme_preference = ThemePreference::from_code(v);
+            match st.theme_preference {
+                ThemePreference::Light => st.dark_mode = false,
+                ThemePreference::Dark => st.dark_mode = true,
+                ThemePreference::System => {}
+            }
+        } else if let Some(v) = ln.strip_prefix("high_contrast=") {
+            st.high_contrast = v == "1";
+        } else if let Some(v) = ln.strip_prefix("reduce_motion=") {
+            st.reduce_motion = v == "1";
         } else if let Some(v) = ln.strip_prefix("hide_figures=") {
             st.hide_figures = v == "1";
         } else if let Some(v) = ln.strip_prefix("auto_update=") {
@@ -110,7 +128,7 @@ pub(super) fn apply_settings_text(cfg_txt: &str, st: &mut UiSnapshot) {
 
 pub(crate) fn format_settings_body(st: &UiSnapshot) -> String {
     format!(
-        "onboarding_done={}\nearning={}\narm_mainnet={}\nhandle_practice={}\nhandle_mainnet={}\npower_mode={}\ngpu_boost={}\ndark_mode={}\nhide_figures={}\nauto_update={}\n",
+        "onboarding_done={}\nearning={}\narm_mainnet={}\nhandle_practice={}\nhandle_mainnet={}\npower_mode={}\ngpu_boost={}\ndark_mode={}\ntheme={}\nhigh_contrast={}\nreduce_motion={}\nhide_figures={}\nauto_update={}\n",
         st.onboarding_done as u8,
         st.earning_enabled as u8,
         st.auto_mainnet_armed as u8,
@@ -119,6 +137,9 @@ pub(crate) fn format_settings_body(st: &UiSnapshot) -> String {
         st.cpu_power_mode.as_code(),
         st.gpu_boost_enabled as u8,
         st.dark_mode as u8,
+        st.theme_preference.as_code(),
+        st.high_contrast as u8,
+        st.reduce_motion as u8,
         st.hide_figures as u8,
         st.auto_update_enabled as u8
     )

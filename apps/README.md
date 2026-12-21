@@ -26,7 +26,7 @@ Credits Desktop is the windowed wallet for **Credits (`XCR`)**. It is not the la
 - a calm security checkup (Security and recovery, Checkup): what is in place and what is left, including a check of your written recovery phrase by picking 3 words from a few choices, with every safeguard one click away and every feature findable from the command palette (Ctrl+K);
 - after each action, a message that says what happened and what happens next, with Undo (through the review) for a cancellable send or a metered cheque just written;
 - an embedded node that mines and proves in the background, with a `wgpu` compute prover;
-- Other assets, an optional Bitcoin and Litecoin wallet that is off until you turn it on. Other coins stay in `xcr-chain-review` and are not available until reviewed;
+- Other assets, an optional Bitcoin and Litecoin wallet that is off until you turn it on. Additional chains are not available until reviewed;
 - an updater that asks before it installs anything, and installs a release only when the pinned authentication key and the release key both approve it (an app whose release key is not a `k`-of-`n` record of keyholders checks and installs no update);
 - the command line tool `xcr-cli` (wallets, payments, cheques, cold signing, release checks and more), built from the same xcr-core as the app and kept up to date with it. See [Command line tool](#command-line-tool).
 
@@ -34,7 +34,7 @@ The application forbids `unsafe` code. Build it from this source. There is no ex
 
 ## Install
 
-Build from source with Rust 1.88 or later. This checkout pins `xcr-immutable`, `xcr-core` and `xcr-ui` by commit hash in `crates/xcr-desktop/Cargo.toml`.
+Build from source with Rust 1.88 or later. This checkout pins `xcr-protocol`, `xcr-core` and `xcr-ui` by commit hash in `crates/xcr-desktop/Cargo.toml`.
 
 ```bash
 cargo run --release -p xcr-desktop

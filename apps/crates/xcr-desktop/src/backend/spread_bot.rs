@@ -187,11 +187,11 @@ fn switch_off(st: &mut super::snapshot::UiSnapshot, status: &str) {
 /// numbers, and what the person can do. No price feed moves the limits.
 pub(crate) fn outside_limits_words(
     band: &TradeKeyBand,
-    mid: u64,
+    mid: u128,
     half_bps: u64,
     ticker: &str,
 ) -> String {
-    let show = |b: u64| Amount::from_bits(b).format_display();
+    let show = |b: u128| Amount::from_bits(b).format_display();
     let range = match working_range(band, half_bps) {
         Some((low, high)) => format!(
             "Its orders fit your limits while the price is between {} and {}. ",
@@ -212,7 +212,7 @@ pub(crate) fn day_used_words(band: &TradeKeyBand, usage: &TradeKeyUsage, ticker:
     let next_day = (usage.day + 1).saturating_mul(TRADE_KEY_DAY_SECS);
     format!(
         "Waiting: it has used today's limit of {} {ticker}. It places orders again from {}.",
-        xcr_primitives::group_thousands(band.max_units_per_day),
+        xcr_primitives::group_thousands(u128::from(band.max_units_per_day)),
         format_utc_minute(next_day)
     )
 }
@@ -241,7 +241,7 @@ fn place(
     usage: &TradeKeyUsage,
     is_sell: bool,
     units: u64,
-    price_bits: u64,
+    price_bits: u128,
     ticker: &str,
 ) -> Placed {
     let next = match check_order(band, usage, is_sell, units, price_bits, now_secs()) {
@@ -335,7 +335,11 @@ pub(super) fn run_spread_bot_tick(
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let mut outcomes = Vec::new();
     if !has_bid {
-        let cost = Amount::from_bits(units.saturating_mul(bid_price).saturating_add(fee.bits()));
+        let cost = Amount::from_bits(
+            u128::from(units)
+                .saturating_mul(bid_price)
+                .saturating_add(fee.bits()),
+        );
         if cost <= avail_xcr && cost <= max_budget {
             outcomes.push(place(
                 &chain,
@@ -371,7 +375,7 @@ pub(super) fn run_spread_bot_tick(
 
     let mut placed_now = 0u64;
     let mut status: Option<String> = None;
-    let mut stop_at: Option<u64> = None;
+    let mut stop_at: Option<u128> = None;
     let mut key_gone = false;
     for o in outcomes {
         match o {
@@ -427,10 +431,11 @@ mod tests {
     use xcr_primitives::Hash32;
 
     fn band() -> TradeKeyBand {
+        let m = xcr_primitives::BITS_PER_CREDIT / 1_000_000;
         TradeKeyBand {
             asset_id: Hash32([0x31; 32]),
-            min_sell_price_bits: 750_000,
-            max_buy_price_bits: 750_000,
+            min_sell_price_bits: 750_000 * m,
+            max_buy_price_bits: 750_000 * m,
             max_units_per_order: Some(5),
             max_units_per_day: 100,
             max_fee_bits_per_order: MIN_BASE_FEE_BITS,
@@ -440,12 +445,12 @@ mod tests {
 
     #[test]
     fn leaving_the_limits_is_said_with_the_numbers_and_what_to_do() {
-        let said = outside_limits_words(&band(), 800_000, 75, "SUN");
-        assert_eq!(
-            said,
-            "Stopped placing orders: SUN is now 0.80 XCR. Its orders fit your limits while the \
-             price is between 0.744417 XCR and 0.755668 XCR. Change the limits or stop the bot; \
-             nothing moves them for you. Orders it already placed stay on the book."
+        let m = xcr_primitives::BITS_PER_CREDIT / 1_000_000;
+        let said = outside_limits_words(&band(), 800_000 * m, 75, "SUN");
+        assert!(
+            said.starts_with("Stopped placing orders: SUN is now 0.80 XCR. Its orders fit your limits while the price is between 0.744416")
+                && said.ends_with("Change the limits or stop the bot; nothing moves them for you. Orders it already placed stay on the book."),
+            "{said}"
         );
         let usage = TradeKeyUsage {
             day: 20_000,

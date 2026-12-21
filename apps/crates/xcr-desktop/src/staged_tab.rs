@@ -392,8 +392,8 @@ pub(crate) fn veto_review(_snap: &UiSnapshot, p: &MilestonePledgeView, withdraw:
                 .detail("You can veto again later, as long as the pledge is still paying out."),
         );
     }
-    let passes = u128::from(p.veto_weight.bits()) + u128::from(p.my_pledge.bits());
-    let passes = 2 * passes > u128::from(p.pledged.bits());
+    let passes = p.veto_weight.bits().saturating_add(p.my_pledge.bits());
+    let passes = passes.saturating_mul(2) > p.pledged.bits();
     let r = common(
         Review::new("You're vetoing the stages not yet paid", "Veto", cmd)
             .summary("Your pledge counts towards stopping the stages not yet paid.")

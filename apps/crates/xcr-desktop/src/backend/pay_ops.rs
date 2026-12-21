@@ -275,7 +275,7 @@ pub(super) fn handle_create_drop(cmd: UserCommand, ctx: &CommandCtx<'_>) {
                     state,
                     &seed,
                     "voucher_out",
-                    Amount::from_bits(each.bits().saturating_mul(u64::from(claims.max(1)))),
+                    Amount::from_bits(each.bits().saturating_mul(u128::from(claims.max(1)))),
                     "Drop",
                     "",
                 );
@@ -409,7 +409,10 @@ pub(super) fn handle_send_native_currency(cmd: UserCommand, ctx: &CommandCtx<'_>
         };
         match res {
             Ok(NodeRpcResponse::ContractReceipt { accepted: true, .. }) => {
-                let done = format!("Sent {} {ticker}.", xcr_primitives::group_thousands(units));
+                let done = format!(
+                    "Sent {} {ticker}.",
+                    xcr_primitives::group_thousands(u128::from(units))
+                );
                 mutate_state(state, |st| set_toast(st, done, true));
                 refresh_exchange_snapshot(addr, ep, fallback_rpc_endpoint(mode), state, None);
             }

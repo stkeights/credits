@@ -60,7 +60,7 @@ fn me() -> Address {
 }
 
 fn xcr(n: u64) -> Amount {
-    Amount::from_credits(n).unwrap()
+    Amount::from_credits(u128::from(n)).unwrap()
 }
 
 fn wallet() -> UiSnapshot {
@@ -216,7 +216,10 @@ fn a_cash_link_put_into_send_opens_claim_and_asks_for_its_pin() {
     let (link, text) = link(true);
     let mut st = PaymentsUi::default();
     let mut send_box = format!(" {text} ");
-    assert_eq!(take_code_from_send_box(&mut st, &mut send_box), Some(3));
+    assert_eq!(
+        take_code_from_send_box(&mut st, &mut send_box),
+        Some(crate::nav::pay::MORE)
+    );
     assert!(send_box.is_empty(), "left in the recipient box");
     assert_eq!(st.cash.mode, CLAIM);
     assert_eq!(st.cash.link_in, text);
@@ -258,7 +261,10 @@ fn the_web_form_of_a_cash_link_is_recognised_and_a_damaged_one_is_explained() {
     let url = link.to_url(xcr_sdk::CASH_LINK_DEFAULT_HOST).unwrap();
     let mut st = PaymentsUi::default();
     let mut send_box = url.clone();
-    assert_eq!(take_code_from_send_box(&mut st, &mut send_box), Some(3));
+    assert_eq!(
+        take_code_from_send_box(&mut st, &mut send_box),
+        Some(crate::nav::pay::MORE)
+    );
     assert_eq!(st.cash.link_in, url);
     let (tx, _rx) = mpsc::channel();
     // No PIN on this one: it goes straight to the review.

@@ -90,12 +90,17 @@ pub(super) fn render_simple_swap_ticket_card(
         xcr_ui::AmountInput::new(&label, &mut ex_ui.swap_input_str, pay_ticker)
             .available(&have)
             .show(ui, &th);
-        let amount_in_raw: u64 = if ex_ui.swap_buy_asset {
+        let amount_in_raw: u128 = if ex_ui.swap_buy_asset {
             parse_decimal_xcr(&ex_ui.swap_input_str)
                 .map(|a| a.bits())
                 .unwrap_or(0)
         } else {
-            ex_ui.swap_input_str.trim().parse::<u64>().unwrap_or(0)
+            ex_ui
+                .swap_input_str
+                .trim()
+                .parse::<u64>()
+                .map(u128::from)
+                .unwrap_or(0)
         };
 
         ui.add_space(xcr_ui::space::SM);
@@ -123,7 +128,11 @@ pub(super) fn render_simple_swap_ticket_card(
         pal.well().show(ui, |ui| {
             ui.set_width(ui.available_width());
             let out_display = if ex_ui.swap_buy_asset {
-                format_units(quote.best_out, &asset.ticker, snap.hide_figures)
+                format_units(
+                    u64::try_from(quote.best_out).unwrap_or(u64::MAX),
+                    &asset.ticker,
+                    snap.hide_figures,
+                )
             } else {
                 snap.display_amount(Amount::from_bits(quote.best_out))
             };
@@ -163,7 +172,7 @@ pub(super) fn render_simple_swap_ticket_card(
         let over = if ex_ui.swap_buy_asset {
             amount_in_raw.saturating_add(MIN_BASE_FEE_BITS) > snap.available_wallet_balance().bits()
         } else {
-            amount_in_raw > asset.owner_balance
+            amount_in_raw > u128::from(asset.owner_balance)
         };
         let (btn_lbl, can_exec) = if amount_in_raw == 0 {
             (String::from("Enter an amount"), false)
@@ -176,8 +185,9 @@ pub(super) fn render_simple_swap_ticket_card(
         };
         if crate::theme_qr::primary_button(ui, pal, &btn_lbl, can_exec).clicked() {
             let buy = ex_ui.swap_buy_asset;
-            let xcr = |b: u64| Amount::from_bits(b).format_display();
-            let units = |u: u64| format!("{} {}", xcr_primitives::group_thousands(u), asset.ticker);
+            let xcr = |b: u128| Amount::from_bits(b).format_display();
+            let units =
+                |u: u128| format!("{} {}", xcr_primitives::group_thousands(u), asset.ticker);
             let (pay, get, min) = if buy {
                 (
                     xcr(amount_in_raw),
@@ -360,7 +370,7 @@ pub(super) fn render_compact_depth_ladder(
             if hide {
                 String::from("•••")
             } else {
-                xcr_primitives::group_thousands(o.remaining_units)
+                xcr_primitives::group_thousands(u128::from(o.remaining_units))
             },
             f,
             pal.text,
@@ -371,7 +381,7 @@ pub(super) fn render_compact_depth_ladder(
             if hide {
                 String::from("•••")
             } else {
-                xcr_primitives::group_thousands(o.remaining_units)
+                xcr_primitives::group_thousands(u128::from(o.remaining_units))
             },
             format_price_bits(o.price_bits_per_unit, hide)
         );

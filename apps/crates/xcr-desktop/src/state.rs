@@ -114,6 +114,7 @@ pub fn vault_state_from_wire(info: &VaultInfoWire) -> VaultState {
         .saturating_add(1);
     let next_id = info.next_withdrawal_id.max(after_pending);
     VaultState {
+        version: xcr_primitives::VAULT_STATE_VERSION_V1,
         balance: info.balance,
         timelock_ms: info.timelock_ms,
         guardian_threshold: u8::from(info.has_active_guardian),
@@ -148,7 +149,7 @@ pub fn format_epochs_window(epochs: u64) -> String {
         if n == 1 {
             format!("1 {one}")
         } else {
-            format!("{} {one}s", xcr_primitives::group_thousands(n))
+            format!("{} {one}s", xcr_primitives::group_thousands(u128::from(n)))
         }
     };
     if epochs >= EPOCHS_PER_DAY && epochs.is_multiple_of(EPOCHS_PER_DAY) {

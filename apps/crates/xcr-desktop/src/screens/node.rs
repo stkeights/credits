@@ -35,31 +35,60 @@
 //! Node: which network this app follows, how it's connected, and the network's own figures.
 
 use eframe::egui;
+use xcr_primitives::Amount;
 use xcr_ui::{Button, Icon, StatTile, StatusChip, TextField, Tone, space};
 
 use crate::backend::{ActiveNetworkMode, UserCommand, mainnet_opens_in, mainnet_opens_text};
 use crate::kit;
-use crate::nav::Screen;
+use crate::nav::{self, NODE_SEGMENTS, Screen};
 use crate::shell::Cx;
 
-pub fn show(ui: &mut egui::Ui, cx: &mut Cx, offline: &mut crate::offline_tab::OfflineUi) {
+/// Combined Mining and Node screen (`["Mining and proving", "Node"]`).
+pub fn show_combined(
+    ui: &mut egui::Ui,
+    cx: &mut Cx,
+    segment: &mut usize,
+    offline: &mut crate::offline_tab::OfflineUi,
+) {
     let th = cx.th;
     let snap = cx.snap;
-    kit::page_header(ui, &th, "Node", Screen::Node.blurb(), |ui| {
-        let chip = if snap.node_online {
-            StatusChip::new(Tone::Success, Icon::Online, "Connected")
+    kit::page_header(ui, &th, Screen::Node.label(), Screen::Node.blurb(), |ui| {
+        if *segment == nav::node::MINING {
+            let chip = if snap.earning_enabled {
+                StatusChip::new(Tone::Success, Icon::Earn, "Earning")
+            } else {
+                StatusChip::new(Tone::Neutral, Icon::Held, "Paused")
+            };
+            chip.show(ui, &th);
         } else {
-            StatusChip::new(Tone::Warning, Icon::Syncing, "Connecting")
-        };
-        chip.show(ui, &th);
+            let chip = if snap.node_online {
+                StatusChip::new(Tone::Success, Icon::Online, "Connected")
+            } else {
+                StatusChip::new(Tone::Warning, Icon::Syncing, "Connecting")
+            };
+            chip.show(ui, &th);
+        }
     });
+    *segment = (*segment).min(NODE_SEGMENTS.len() - 1);
+    kit::segments(ui, &th, segment, &NODE_SEGMENTS);
+    ui.add_space(space::MD);
+    if *segment == nav::node::MINING {
+        super::mining::render_body(ui, cx);
+    } else {
+        render_node_body(ui, cx, offline);
+    }
+}
+
+fn render_node_body(ui: &mut egui::Ui, cx: &mut Cx, offline: &mut crate::offline_tab::OfflineUi) {
+    let th = cx.th;
+    let snap = cx.snap;
 
     let epoch = kit::count(snap.epoch);
     let peers = kit::count(u64::from(snap.connected_peers));
     let miners = kit::count(u64::from(snap.active_miners.max(1)));
     // The network's figure, not the user's: shown even while balances are hidden.
     // Whole XCR: the decimals of a supply in the millions only make the tile overflow.
-    let supply = kit::count(snap.circulating_supply.bits() / 1_000_000);
+    let supply = kit::count(snap.circulating_supply.bits() / xcr_primitives::BITS_PER_CREDIT);
     let unit = "XCR";
     let cols = kit::stat_columns(ui);
     let tiles: [(&str, &str, Option<&str>, Icon, Tone); 4] = [
@@ -171,6 +200,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, offline: &mut crate::offline_tab::Of
                     &snap.display_amount(snap.total_burned),
                 );
             });
+            telemetry_card(ui, cx);
         },
         |ui, cx| {
             kit::card(ui, &th, "Nodes", |ui| {
@@ -208,4 +238,71 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, offline: &mut crate::offline_tab::Of
     crate::phone_link_tab::render(ui, cx);
     // Offline and connectivity: paying and receiving without a connection.
     crate::offline_tab::render(ui, cx.snap, &cx.th.pal, offline, cx.host.cmd_tx);
+}
+
+/// Live fee-room, relay reachability, and supply-line telemetry from the node.
+fn telemetry_card(ui: &mut egui::Ui, cx: &Cx) {
+    let th = cx.th;
+    let snap = cx.snap;
+    let t = &snap.node_telemetry;
+    kit::card(ui, &th, "Network telemetry", |ui| {
+        kit::kv(
+            ui,
+            &th,
+            "Peers reached (24h)",
+            &kit::count(u64::from(t.peers_seen_24h)),
+        );
+        kit::kv(
+            ui,
+            &th,
+            "Finalized transactions",
+            &kit::count(t.finalized_tx_count),
+        );
+        if t.fee_market_loaded {
+            kit::divider(ui, &th);
+            kit::kv(
+                ui,
+                &th,
+                "Elastic fee rooms",
+                if t.elastic_fee_active {
+                    "Active (busy)"
+                } else {
+                    "Normal (base floor)"
+                },
+            );
+            kit::kv(
+                ui,
+                &th,
+                "Fast-pay min fee",
+                &Amount::from_bits(t.fast_pay_min_fee_bits).format_display(),
+            );
+            kit::kv(
+                ui,
+                &th,
+                "Contract min fee",
+                &Amount::from_bits(t.contract_min_fee_bits).format_display(),
+            );
+            kit::kv(
+                ui,
+                &th,
+                "Private pool min fee",
+                &Amount::from_bits(t.pool_min_fee_bits).format_display(),
+            );
+        }
+        if t.work_rate_loaded {
+            kit::divider(ui, &th);
+            kit::kv(
+                ui,
+                &th,
+                "Supply line work (last minute)",
+                &kit::count(t.last_verified_work),
+            );
+            kit::kv(
+                ui,
+                &th,
+                "Supply line distributed",
+                &Amount::from_bits(t.last_distributed_bits).format_display(),
+            );
+        }
+    });
 }

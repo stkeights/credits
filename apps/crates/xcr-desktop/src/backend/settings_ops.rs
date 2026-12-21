@@ -44,7 +44,8 @@ use super::node_supervisor::ensure_node_running;
 use super::persist::{format_settings_body, write_settings_body};
 use super::session::switch_network;
 use super::snapshot::{
-    ActiveNetworkMode, CpuPowerMode, UiSnapshot, mutate_state, read_state, set_toast,
+    ActiveNetworkMode, CpuPowerMode, ThemePreference, UiSnapshot, mutate_state, read_state,
+    set_toast,
 };
 use super::wallet_route;
 
@@ -65,6 +66,37 @@ fn change_setting(ctx: &CommandCtx<'_>, change: impl FnOnce(&mut UiSnapshot) -> 
 pub(super) fn set_dark_mode(dark: bool, ctx: &CommandCtx<'_>) {
     change_setting(ctx, |st| {
         st.dark_mode = dark;
+        st.theme_preference = if dark {
+            ThemePreference::Dark
+        } else {
+            ThemePreference::Light
+        };
+        None
+    });
+}
+
+pub(super) fn set_theme_preference(pref: ThemePreference, ctx: &CommandCtx<'_>) {
+    change_setting(ctx, |st| {
+        st.theme_preference = pref;
+        match pref {
+            ThemePreference::Light => st.dark_mode = false,
+            ThemePreference::Dark => st.dark_mode = true,
+            ThemePreference::System => {}
+        }
+        None
+    });
+}
+
+pub(super) fn set_high_contrast(enabled: bool, ctx: &CommandCtx<'_>) {
+    change_setting(ctx, |st| {
+        st.high_contrast = enabled;
+        None
+    });
+}
+
+pub(super) fn set_reduce_motion(enabled: bool, ctx: &CommandCtx<'_>) {
+    change_setting(ctx, |st| {
+        st.reduce_motion = enabled;
         None
     });
 }

@@ -49,7 +49,7 @@ use xcr_sdk::{
     sign_lane_advance,
 };
 use xcr_wallet::community::receipt_result;
-use xcr_wallet::{cli_resolve_account_address, payments::read_presigned_any};
+use xcr_wallet::{cli_resolve_account_address_for_wallet, payments::read_presigned_any};
 
 use super::mutate_state as mutate;
 use super::worker::{Worker, fee, network_error, now_secs};
@@ -148,10 +148,15 @@ impl Worker<'_> {
                 if not_before_unix <= now_secs() {
                     return self.fail("Pick a date that is still to come.");
                 }
-                let Ok(sender) = cli_resolve_account_address(&from, ep) else {
+                let pin_wallet = self.handle_pin_wallet_path();
+                let Ok(sender) =
+                    cli_resolve_account_address_for_wallet(Some(&pin_wallet), &from, ep)
+                else {
                     return self.fail(format!("Couldn't find `{}` on the network.", from.trim()));
                 };
-                let Ok(recipient) = cli_resolve_account_address(&to, ep) else {
+                let Ok(recipient) =
+                    cli_resolve_account_address_for_wallet(Some(&pin_wallet), &to, ep)
+                else {
                     return self.fail(format!(
                         "Couldn't find `{}` on the network. A pre-signed transfer goes to a \
                          public address (address:…) or an @handle.",

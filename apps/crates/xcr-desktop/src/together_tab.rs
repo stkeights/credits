@@ -864,7 +864,9 @@ fn burn_card(
                                     format!(
                                         "{} (you hold {})",
                                         a.ticker,
-                                        xcr_primitives::group_thousands(a.owner_balance)
+                                        xcr_primitives::group_thousands(u128::from(
+                                            a.owner_balance
+                                        ))
                                     ),
                                 )
                                 .clicked()
@@ -1181,7 +1183,7 @@ fn poll_row(ui: &mut egui::Ui, p: &PollView, pal: &ThemePalette, now: u64) {
         };
         ui.label(RichText::new(about).small().color(pal.text_muted));
         let total = p.yes.saturating_add(p.no).saturating_add(p.abstain).max(1);
-        let pct = |v: u64| (v as f64 * 100.0 / total as f64).round() as u64;
+        let pct = |v: u128| (v as f64 * 100.0 / total as f64).round() as u64;
         ui.horizontal(|ui| {
             for (label, v, col) in [
                 ("Yes", p.yes, pal.success),

@@ -53,7 +53,7 @@ use crate::together_tab::TogetherUi;
 const NOW: u64 = 1_900_000_000;
 
 fn xcr(n: u64) -> Amount {
-    Amount::from_credits(n).unwrap()
+    Amount::from_credits(u128::from(n)).unwrap()
 }
 
 fn stage(share_bps: u16, unlock_unix: u64, amount: Amount, released: bool) -> TrancheView {

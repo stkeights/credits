@@ -36,11 +36,13 @@
 
 use xcr_primitives::{Amount, Hash32};
 
-use super::snapshot::{ActiveNetworkMode, CpuPowerMode};
+use super::snapshot::{ActiveNetworkMode, CpuPowerMode, ThemePreference};
 use super::tills::TillsCommand;
 use super::warranty::WarrantyCommand;
-use super::{cancellable, group_tabs, milestones, ownership, together};
-use super::{cash_links, metered, presigned_later, trade_keys};
+use super::{
+    cancellable, cold_sign, group_tabs, key_rotation, milestones, multisig, ownership, together,
+};
+use super::{cash_links, metered, presigned_later, shielded_pool, subscriptions, trade_keys};
 use super::{estate, shield, sos};
 
 pub enum UserCommand {
@@ -58,6 +60,11 @@ pub enum UserCommand {
     },
     SetEarningEnabled(bool),
     SetDarkMode(bool),
+    SetThemePreference(ThemePreference),
+    SetHighContrast(bool),
+    SetReduceMotion(bool),
+    /// Reloads persistent encrypted activity entries from `AccountBook` into the snapshot.
+    RefreshActivityHistory,
     /// Something asked of the wallet's assets on other chains (`xcr_multichain::app`).
     External(xcr_multichain::app::Action),
     /// Shows a message from the other-chain engine where every other message shows.
@@ -108,8 +115,8 @@ pub enum UserCommand {
         asset_id: Hash32,
         ticker: String,
         is_buy_asset: bool,
-        amount_in_bits_or_units: u64,
-        min_out_units_or_bits: u64,
+        amount_in_bits_or_units: u128,
+        min_out_units_or_bits: u128,
     },
     /// Pays `to` with up to `max_in_units` of one token, converted through the order book so
     /// they get exactly `min_out` XCR bits (`out_asset_id` = `None`) or at least `min_out` units
@@ -120,7 +127,7 @@ pub enum UserCommand {
         in_ticker: String,
         max_in_units: u64,
         out_asset_id: Option<Hash32>,
-        min_out: u64,
+        min_out: u128,
     },
     /// Runs up to 16 steps all-or-nothing, signed with `max_xcr_debit` from
     /// `xcr_sdk::check_bundle` (see `crate::bundles`).
@@ -133,7 +140,7 @@ pub enum UserCommand {
         ticker: String,
         is_sell_asset: bool,
         units: u64,
-        price_bits_per_unit: u64,
+        price_bits_per_unit: u128,
         immediate_or_cancel: bool,
     },
     CancelLimitOrder {
@@ -168,6 +175,12 @@ pub enum UserCommand {
         xcr_amount_str: String,
         timelock_secs: u64,
     },
+    AcceptSwapOffer {
+        offer_id: Hash32,
+    },
+    CancelSwapOffer {
+        offer_id: Hash32,
+    },
     LockCrossChainHtlc {
         recipient: String,
         xcr_amount_str: String,
@@ -192,6 +205,7 @@ pub enum UserCommand {
     },
     LockP2pFiatEscrow {
         buyer_pubkey_hex66: String,
+        mediator_pubkey_hex66: String,
         trade_xcr_str: String,
         bond_pct: u64,
         fiat_label: String,
@@ -288,4 +302,14 @@ pub enum UserCommand {
     /// Warranty cards (`warranty_tab`): issuing one as a deed (only after the review dialog),
     /// keeping and checking a card's text, and the shop's void note.
     Warranty(WarrantyCommand),
+    /// Post-quantum shielded pool operations (Pay, Private pool).
+    ShieldedPool(shielded_pool::ShieldedPoolCommand),
+    /// Post-quantum account key rotation and FORS escape key registration.
+    KeyRotation(key_rotation::KeyRotationCommand),
+    /// Multisig accounts (`m`-of-`n`) creation, signing, and combining.
+    Multisig(multisig::MultisigCommand),
+    /// Air-gapped cold signing and watch-only descriptors (`xcrwatch1:`).
+    ColdSign(cold_sign::ColdSignCommand),
+    /// Local pull-free subscriptions (`XCRSUBS1`) and recurring pull mandates.
+    Subscriptions(subscriptions::SubscriptionsCommand),
 }

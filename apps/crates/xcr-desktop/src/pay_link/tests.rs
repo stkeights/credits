@@ -89,7 +89,7 @@ fn a_payment_request_opens_in_both_forms() {
     assert_eq!(shop.invoice.as_deref(), Some("POS-104"));
     assert_eq!(
         opens("xcr:@cafe.xcr?amount=4.95").amount,
-        Some(Amount::from_bits(4_950_000))
+        Some(Amount::from_chips(495).unwrap())
     );
     assert_eq!(opens("xcr:@cafe.xcr").amount, None);
 }
@@ -181,8 +181,8 @@ fn damaged_or_unknown_parts_refuse_the_whole_request() {
         "xcr:@maya.xcr?chips=5e3",
         "xcr:@maya.xcr?chips=+5",
         "xcr:@maya.xcr?chips=99999999999999999999999",
-        "xcr:@maya.xcr?bits=18446744073709551616",
-        "xcr:@maya.xcr?amount=1.2345678",
+        "xcr:@maya.xcr?bits=340282366920938463463374607431768211456",
+        "xcr:@maya.xcr?amount=1.2345678901234",
         "xcr:@maya.xcr?amount=%E2%88%80%205",
         "xcr:@maya.xcr?amount=5XCR",
         "xcr:@maya.xcr?amount=.",
@@ -279,4 +279,37 @@ fn only_the_websites_own_pay_links_are_routed_here() {
     assert!(!is_web_link("https://xcr-credits.com.evil.example/pay#x"));
     assert!(!is_web_link("http://xcr-credits.com/pay#x"));
     assert!(!is_web_link("xcr:@maya.xcr"));
+}
+
+#[test]
+fn bits_and_amount_caps_match_u128_scale_while_rejecting_overflow() {
+    // 39-digit u128::MAX bits is accepted cleanly.
+    let max_bits = u128::MAX.to_string();
+    assert_eq!(max_bits.len(), 39);
+    let parsed_bits = opens(&format!("xcr:@maya.xcr?bits={max_bits}"));
+    assert_eq!(parsed_bits.amount, Some(Amount::from_bits(u128::MAX)));
+
+    // 40-char decimal amount representing u128::MAX bits is accepted cleanly.
+    let max_dec = "340282366920938463463374607.431768211455";
+    assert_eq!(max_dec.len(), 40);
+    let parsed_dec = opens(&format!("xcr:@maya.xcr?amount={max_dec}"));
+    assert_eq!(parsed_dec.amount, Some(Amount::from_bits(u128::MAX)));
+
+    // Strictly reject u128 overflow and over-cap lengths.
+    assert_eq!(
+        refused("xcr:@maya.xcr?bits=340282366920938463463374607431768211456"),
+        LinkError::Damaged
+    );
+    assert_eq!(
+        refused(&format!("xcr:@maya.xcr?bits={}", "1".repeat(40))),
+        LinkError::Damaged
+    );
+    assert_eq!(
+        refused("xcr:@maya.xcr?amount=340282366920938463463374607.431768211456"),
+        LinkError::Damaged
+    );
+    assert_eq!(
+        refused("xcr:@maya.xcr?amount=0340282366920938463463374607.431768211455"),
+        LinkError::Damaged
+    );
 }

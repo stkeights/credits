@@ -40,7 +40,7 @@
 #   - the base system: a Debian 12 image named by its digest, not by a tag that can move;
 #   - every package installed on top: taken from snapshot.debian.org at one instant, so the same
 #     compiler, linker, C library and MinGW files are installed whenever and wherever this is built;
-#   - Rust: rustup-init checked against a pinned SHA-256, and the 1.100.1 release checked against
+#   - Rust: rustup-init checked against a pinned SHA-256, and the 1.100.0 release checked against
 #     the pinned SHA-256 of its channel manifest, which in turn lists the hash of every component.
 #
 # The image itself is not meant to be byte-identical (Docker records when layers were made); the
@@ -54,8 +54,8 @@ FROM docker.io/library/debian:bookworm-20261123-slim@sha256:e67eeead736ff7bbe258
 
 # The moment of the Debian archive the packages come from (the base image's own snapshot).
 ARG DEBIAN_SNAPSHOT=20261123T000000Z
-ARG RUST_VERSION=1.100.1
-ARG RUST_CHANNEL_SHA256=5b7037aed7436905b9c8ebc5af92554df9e045408a294a8f08f216ff7687d273
+ARG RUST_VERSION=1.100.0
+ARG RUST_CHANNEL_SHA256=8265ca1d3ad5912461c870284754eed75541b0d52afbe2c06331d5066d4896a3
 ARG RUSTUP_VERSION=1.29.3
 ARG RUSTUP_INIT_SHA256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
 
@@ -99,6 +99,8 @@ RUN set -eu; \
     CARGO_HOME=/opt/cargo /tmp/rustup-init -y --no-modify-path --profile minimal \
       --default-toolchain "${RUST_VERSION}" \
       --target x86_64-pc-windows-gnu; \
+    # Verify the channel manifest actually installed by rustup matches the pinned SHA-256 (no TOCTOU).
+    echo "${RUST_CHANNEL_SHA256}  /opt/rustup/toolchains/${RUST_VERSION}-x86_64-unknown-linux-gnu/lib/rustlib/multirust-channel-manifest.toml" | sha256sum -c -; \
     rm -f /tmp/rustup-init /tmp/channel.toml; \
     chmod -R a+rX /opt/rustup /opt/cargo; \
     rustc --version; \

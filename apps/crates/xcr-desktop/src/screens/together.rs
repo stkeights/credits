@@ -44,15 +44,20 @@ use crate::nav::{Screen, TOGETHER_SEGMENTS};
 use crate::shell::Cx;
 use crate::together_tab::{self, TogetherUi};
 
-pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut TogetherUi) {
+pub fn show(
+    ui: &mut egui::Ui,
+    cx: &mut Cx,
+    st: &mut TogetherUi,
+    ownership: &mut super::ownership::OwnershipScreenUi,
+) {
     let th = cx.th;
     kit::page_header(ui, &th, "Together", Screen::Together.blurb(), |_| {});
-    // Two segments rather than one long page: splitting costs is its own task with its own
-    // master and detail (Hick's law: fewer things to choose from at once).
+    st.segment = st.segment.min(TOGETHER_SEGMENTS.len() - 1);
     kit::segments(ui, &th, &mut st.segment, &TOGETHER_SEGMENTS);
     ui.add_space(space::MD);
     match st.segment {
         1 => crate::split_tab::render(ui, cx, &mut st.split),
+        2 => super::ownership::render_body(ui, cx, ownership),
         _ => together_tab::render(ui, cx, st),
     }
 }

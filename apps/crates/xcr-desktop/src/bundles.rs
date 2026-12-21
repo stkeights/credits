@@ -173,7 +173,7 @@ fn add_step_card(ui: &mut egui::Ui, snap: &UiSnapshot, st: &mut BundleUiState, p
                             let txt = format!(
                                 "{} (you have {})",
                                 a.ticker,
-                                xcr_primitives::group_thousands(a.owner_balance)
+                                xcr_primitives::group_thousands(u128::from(a.owner_balance))
                             );
                             ui.selectable_value(&mut st.token, Some(a.asset_id), txt);
                         }
@@ -344,26 +344,27 @@ mod tests {
 
     #[test]
     fn review_lists_every_step_and_sends_the_signed_limit() {
+        let m = xcr_primitives::BITS_PER_CREDIT / 1_000_000;
         let steps = vec![
             BundleStep::Sell {
                 asset_id: Hash32([1; 32]),
                 ticker: "USDX".into(),
                 units: 10,
-                min_price_bits: 450_000,
+                min_price_bits: 450_000 * m,
             },
             BundleStep::PayXcr {
                 to: "@maya".into(),
-                amount: Amount::from_bits(2_000_000),
+                amount: Amount::from_bits(2_000_000 * m),
             },
             BundleStep::PayXcr {
                 to: "@sam".into(),
-                amount: Amount::from_bits(1_000_000),
+                amount: Amount::from_bits(1_000_000 * m),
             },
         ];
         let most = check_bundle(
             &steps,
             Amount::from_bits(MIN_BASE_FEE_BITS),
-            Amount::from_bits(1_000),
+            Amount::from_bits(MIN_BASE_FEE_BITS),
             &[(Hash32([1; 32]), 10)],
         )
         .unwrap();
@@ -386,7 +387,9 @@ mod tests {
         h.run();
         for s in &steps {
             assert!(
-                h.query_by_label(&s.describe()).is_some(),
+                h.query_all_by_label_contains(&s.describe())
+                    .next()
+                    .is_some(),
                 "{}",
                 s.describe()
             );

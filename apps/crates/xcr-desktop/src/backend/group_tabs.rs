@@ -43,8 +43,8 @@
 use std::path::PathBuf;
 
 use xcr_primitives::{Address, Amount, Hash32};
+use xcr_sdk::format_payable_address;
 use xcr_sdk::group_tabs::GroupTabBook;
-use xcr_sdk::hex_encode;
 use xcr_wallet::community::is_on_chain;
 use xcr_wallet::group_tabs::{
     add_expense, create_group, export_tab, import_codes, invite_code, join_group,
@@ -78,7 +78,7 @@ impl SplitChoice {
     /// The split as core reads it (`xcr_wallet::group_tabs::parse_split`), naming every member by
     /// full address so two members with one name can't be mixed up.
     pub fn spec(&self) -> String {
-        let full = |a: &Address| hex_encode(a.as_bytes());
+        let full = |a: &Address| format_payable_address(a);
         match self {
             Self::Even(who) => who.iter().map(full).collect::<Vec<_>>().join(","),
             Self::Exact(shares) => shares

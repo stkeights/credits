@@ -107,7 +107,7 @@ pub fn parse_code(text: &str) -> Result<LockCode, CodeError> {
         .flatten()
         .map(Hash32)
         .ok_or(CodeError::Damaged)?;
-    let bits: u64 = (!bits.starts_with('+'))
+    let bits: u128 = (!bits.starts_with('+'))
         .then(|| bits.parse().ok())
         .flatten()
         .filter(|b| *b > 0)

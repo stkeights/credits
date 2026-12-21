@@ -71,8 +71,12 @@ impl TickWallet {
             (st.active_mode, st.account_address, dir)
         };
         // A seed of another wallet or network than the view (one opening, locking or
-        // switching) is not this tick's.
-        let seed = seed.filter(|s| xcr_sdk::account_keypair(s).address() == addr);
+        // switching) is not this tick's. Honor rotated account bindings for primary sessions.
+        let primary_wallet = (dir == real_app_dir).then(|| real_app_dir.join("wallet.dat"));
+        let seed = seed.filter(|s| {
+            xcr_wallet::key_change::active_account_for_wallet(primary_wallet.as_deref(), s).0
+                == addr
+        });
         Self {
             mode,
             addr,

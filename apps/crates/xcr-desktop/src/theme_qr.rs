@@ -35,7 +35,7 @@
 //! Desktop density for the shared Credits look (`xcr-ui`): theme metrics, the window icon,
 //! QR tiles and the kit-backed primary button.
 
-use eframe::egui::{self, Color32, FontFamily, FontId, Stroke, TextStyle, Vec2};
+use eframe::egui::{self, Color32};
 use xcr_sdk::QrCode;
 
 // The palette, brand colours, banner gradient, logo, QR tiles and font fallback live in
@@ -45,68 +45,28 @@ pub use xcr_ui::install_fonts;
 /// The shared light and dark colour tokens.
 pub type ThemePalette = xcr_ui::Palette;
 
-/// Applies the Credits light or dark tokens (`xcr-ui`) to `ctx` at desktop density: egui's
-/// own widgets (text edits, combo boxes, scroll bars, tooltips, menus) take the kit's visuals,
-/// and spacing follows the 4-point grid with 32 px minimum pointer targets (`docs/DESIGN.md` §4).
+/// Applies the Credits light or dark tokens (`xcr-ui`) to `ctx` at desktop density using
+/// [`xcr_ui::Theme::style`] (eliminating duplicated egui visuals/spacing setup).
+#[cfg(test)]
 pub fn apply_credits_theme(ctx: &egui::Context, dark_mode: bool) {
-    let pal = ThemePalette::for_mode(dark_mode);
-    let theme = crate::kit::theme(&pal);
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = Vec2::new(xcr_ui::space::XS, xcr_ui::space::XS);
-    style.spacing.button_padding = Vec2::new(xcr_ui::space::SM, 6.0);
-    style.spacing.interact_size = Vec2::new(40.0, xcr_ui::Density::Desktop.min_target());
-    style.spacing.window_margin = egui::Margin::same(xcr_ui::space::LG as i8);
-    style.spacing.menu_margin = egui::Margin::same(xcr_ui::space::XS as i8);
-    style.spacing.combo_height = 320.0;
-    style.spacing.scroll = egui::style::ScrollStyle::thin();
+    apply_credits_theme_with(ctx, dark_mode, false, false);
+}
 
-    let body = FontId::new(14.0, FontFamily::Proportional);
-    style
-        .text_styles
-        .insert(TextStyle::Heading, xcr_ui::TextRole::Headline.font());
-    style.text_styles.insert(TextStyle::Body, body.clone());
-    style.text_styles.insert(
-        TextStyle::Button,
-        FontId::new(14.0, xcr_ui::Weight::Medium.family()),
-    );
-    style.text_styles.insert(
-        TextStyle::Monospace,
-        FontId::new(13.0, FontFamily::Monospace),
-    );
-    style
-        .text_styles
-        .insert(TextStyle::Small, xcr_ui::TextRole::Caption.font());
-
-    let mut vis = theme.visuals();
-    // Selected text: a tint, so the text on it stays the text colour.
-    vis.selection.bg_fill = pal
-        .primary
-        .gamma_multiply(if dark_mode { 0.45 } else { 0.25 });
-    vis.selection.stroke = Stroke::new(1.0_f32, pal.text);
-    // `.strong()` text takes the active colour; keep it the text colour.
-    vis.widgets.active.fg_stroke = Stroke::new(1.0_f32, pal.text);
-    vis.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, pal.text);
-    vis.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.border);
-    vis.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, pal.text);
-    vis.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.primary);
-    vis.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, pal.text);
-    vis.widgets.inactive.expansion = 0.0;
-    vis.widgets.hovered.expansion = 0.0;
-    vis.widgets.active.expansion = 0.0;
-    vis.override_text_color = None;
-    vis.interact_cursor = Some(egui::CursorIcon::PointingHand);
-    vis.striped = false;
-
-    style.visuals = vis;
-    // Pin the theme: egui keeps separate light and dark styles and follows the OS, so setting
-    // only "the current" style lets a system theme switch bring back egui's defaults.
-    let theme = if dark_mode {
-        egui::Theme::Dark
+/// Applies the Credits theme with explicit `dark_mode`, `high_contrast`, and `reduce_motion`
+/// flags using `xcr-ui`'s canonical [`xcr_ui::Theme::apply`].
+pub fn apply_credits_theme_with(
+    ctx: &egui::Context,
+    dark_mode: bool,
+    high_contrast: bool,
+    reduce_motion: bool,
+) {
+    let pal = if high_contrast {
+        ThemePalette::high_contrast(dark_mode)
     } else {
-        egui::Theme::Light
+        ThemePalette::for_mode(dark_mode)
     };
-    ctx.set_style_of(theme, style);
-    ctx.set_theme(theme);
+    let theme = crate::kit::theme(&pal).with_reduce_motion(reduce_motion);
+    theme.apply(ctx);
 }
 
 /// The window and taskbar icon: the Credits mark (`xcr_ui::APP_ICON_256_PNG`) rendered at 256 px.

@@ -59,7 +59,7 @@ fn me() -> Address {
 }
 
 fn xcr(n: u64) -> Amount {
-    Amount::from_credits(n).unwrap()
+    Amount::from_credits(u128::from(n)).unwrap()
 }
 
 fn wallet() -> UiSnapshot {
@@ -123,7 +123,7 @@ fn open_cheque() -> WrittenCheque {
         payee: Address::from_bytes([80; 32]),
         max_amount: xcr(60),
         expiry_unix: now_unix() + 5 * 3_600,
-        last_reading: Some(Amount::from_bits(18_400_000)),
+        last_reading: Some(Amount::from_chips(1_840).unwrap()),
         state: ChequeState::Open,
     }
 }
@@ -208,7 +208,7 @@ fn a_reading_below_the_last_or_above_the_limit_is_refused_and_a_good_one_reviewe
     assert!(matches!(
         signed(&rx).as_slice(),
         [UserCommand::Metered(MeteredCommand::SignReading { check_id, total })]
-            if *check_id == open.check_id && *total == Amount::from_bits(25_500_000)
+            if *check_id == open.check_id && *total == Amount::from_chips(2_550).unwrap()
     ));
 }
 
@@ -253,7 +253,10 @@ fn a_pasted_cheque_and_reading_open_get_paid_and_cashing_reviews_the_reading() {
     let (check, cheque, reading) = cheque_with_reading(me(), total);
     let mut st = PaymentsUi::default();
     let mut send_box = cheque.clone();
-    assert_eq!(take_code_from_send_box(&mut st, &mut send_box), Some(3));
+    assert_eq!(
+        take_code_from_send_box(&mut st, &mut send_box),
+        Some(crate::nav::pay::MORE)
+    );
     assert_eq!(st.meter.mode, GET_PAID);
     let (tx, _rx) = mpsc::channel();
     let h = harness(wallet(), tx, st);

@@ -36,32 +36,18 @@
 //! boost, what this computer has earned and when the next payout lands.
 
 use eframe::egui;
-use xcr_ui::{Icon, StatTile, StatusChip, Tone, space};
+use xcr_ui::{Icon, StatTile, Tone, space};
 
 use crate::backend::{
     ActiveNetworkMode, CpuPowerMode, UserCommand, mainnet_opens_in, mainnet_opens_text,
 };
 use crate::kit;
-use crate::nav::Screen;
 use crate::shell::Cx;
 
-pub fn show(ui: &mut egui::Ui, cx: &mut Cx) {
+/// Renders Mining and proving inside `Mining and node > Mining and proving`.
+pub fn render_body(ui: &mut egui::Ui, cx: &mut Cx) {
     let th = cx.th;
     let snap = cx.snap;
-    kit::page_header(
-        ui,
-        &th,
-        "Mining and proving",
-        Screen::Mining.blurb(),
-        |ui| {
-            let chip = if snap.earning_enabled {
-                StatusChip::new(Tone::Success, Icon::Earn, "Earning")
-            } else {
-                StatusChip::new(Tone::Neutral, Icon::Held, "Paused")
-            };
-            chip.show(ui, &th);
-        },
-    );
 
     // Figures across the top.
     let (earned, unit) = super::number_and_unit(snap, snap.session_earned);

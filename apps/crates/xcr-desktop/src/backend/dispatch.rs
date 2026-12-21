@@ -78,6 +78,13 @@ impl CommandCtx<'_> {
         crate::safety_tab::data_dir(self.real_app_dir)
     }
 
+    /// Scoped wallet anchor path for persistent `<wallet>.handlepins` TOFU verification and
+    /// rotated-account lookup: points at `wallet.dat` during primary sessions and an isolated
+    /// path inside the decoy's throwaway folder during duress sessions.
+    pub(super) fn handle_pin_wallet_path(&self) -> PathBuf {
+        self.data_dir().join("wallet.dat")
+    }
+
     /// Where this command's wallet requests go ([`wallet_route`](super::wallet_route)).
     pub(super) fn wallet_rpc_endpoint(&self, mode: ActiveNetworkMode) -> SocketAddr {
         wallet_rpc_endpoint(mode, self.t_port, self.m_port)
@@ -183,6 +190,10 @@ fn route(cmd: UserCommand, ctx: &CommandCtx<'_>) {
 
         // Settings, updates, networks and nodes.
         C::SetDarkMode(dark) => settings_ops::set_dark_mode(dark, ctx),
+        C::SetThemePreference(pref) => settings_ops::set_theme_preference(pref, ctx),
+        C::SetHighContrast(enabled) => settings_ops::set_high_contrast(enabled, ctx),
+        C::SetReduceMotion(enabled) => settings_ops::set_reduce_motion(enabled, ctx),
+        C::RefreshActivityHistory => history::handle_refresh_activity_history(ctx),
         C::SetHideFigures(hide) => settings_ops::set_hide_figures(hide, ctx),
         C::External(action) => external::handle_action(action, ctx),
         C::Notify { text, ok } => external::handle_notify(text, ok, ctx),
@@ -215,6 +226,11 @@ fn route(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         C::PresignedLater(cmd) => Worker::new(ctx).handle_presigned_later(cmd),
         C::Tills(cmd) => Worker::new(ctx).handle_tills(cmd),
         C::Warranty(cmd) => Worker::new(ctx).handle_warranty(cmd),
+        C::ShieldedPool(cmd) => Worker::new(ctx).handle_shielded_pool(cmd),
+        C::KeyRotation(cmd) => Worker::new(ctx).handle_key_rotation(cmd),
+        C::Multisig(cmd) => Worker::new(ctx).handle_multisig(cmd),
+        C::ColdSign(cmd) => Worker::new(ctx).handle_cold_sign(cmd),
+        C::Subscriptions(cmd) => Worker::new(ctx).handle_subscriptions(cmd),
         C::Cancellable(cmd) => cancellable::handle(cmd, ctx),
         C::Shield(cmd) => Worker::new(ctx).handle_shield(cmd),
         C::Estate(cmd) => Worker::new(ctx).handle_estate(cmd),
@@ -243,6 +259,8 @@ fn route(cmd: UserCommand, ctx: &CommandCtx<'_>) {
 
         // Cross-chain swaps.
         cmd @ C::PostCrossChainOffer { .. } => swap_ops::handle_post_cross_chain_offer(cmd, ctx),
+        C::AcceptSwapOffer { offer_id } => swap_ops::handle_accept_swap_offer(offer_id, ctx),
+        C::CancelSwapOffer { offer_id } => swap_ops::handle_cancel_swap_offer(offer_id, ctx),
         cmd @ C::LockCrossChainHtlc { .. } => swap_ops::handle_lock_cross_chain_htlc(cmd, ctx),
         C::ClaimCrossChainHtlc {
             escrow_hex,

@@ -44,7 +44,7 @@ use crate::backend::UserCommand;
 use crate::backend::cancellable::CancellableCommand;
 use crate::cancellable_ui::{self, CancellableUi};
 use crate::kit;
-use crate::nav::{PAY_SEGMENTS, Screen};
+use crate::nav::{self, PAY_SEGMENTS, Screen};
 use crate::payments_tab::{self, PaymentsUi};
 use crate::review::{self, Review};
 use crate::shell::Cx;
@@ -83,6 +83,10 @@ pub struct PayUi {
     pub link: Option<link::Notice>,
     /// Warranty cards a shop issues, on Request (`warranty_tab`).
     pub warranty: crate::warranty_tab::IssueUi,
+    /// Post-quantum shielded pool (Pay, Private pool).
+    pub shielded: crate::shielded_pool_tab::ShieldedPoolUi,
+    /// Subscriptions and recurring mandates (Pay, More).
+    pub subscriptions: crate::subscriptions_tab::SubscriptionsUi,
 }
 
 impl Default for PayUi {
@@ -109,6 +113,8 @@ impl Default for PayUi {
             lightning: Default::default(),
             link: None,
             warranty: Default::default(),
+            shielded: Default::default(),
+            subscriptions: Default::default(),
         }
     }
 }
@@ -131,23 +137,27 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
     if !st.send_to.is_empty() {
         crate::merchant_tab::take_code_from_send_box(&mut st.merchant, &mut st.send_to);
         if st.send_to.is_empty() {
-            st.segment = 2;
+            st.segment = nav::pay::REQUEST;
         }
     }
     if !st.send_to.is_empty() {
         crate::offline_tab::take_code_from_send_box(&mut st.offline, &mut st.send_to);
         if st.send_to.is_empty() {
-            cx.go = Some(crate::nav::Target::screen(Screen::Node));
+            cx.go = Some(crate::nav::Target::segment(Screen::Node, nav::node::NODE));
         }
     }
     if !st.send_to.is_empty() && st.lightning.take_code_from_send_box(&mut st.send_to) {
         // A Lightning invoice, or a code from someone paying one: More, Lightning invoices.
-        cx.go = Some(crate::nav::Target::segment(Screen::Pay, 3).card(crate::lightning_tab::TITLE));
+        cx.go = Some(
+            crate::nav::Target::segment(Screen::Pay, nav::pay::MORE)
+                .card(crate::lightning_tab::TITLE),
+        );
     }
+    st.segment = st.segment.min(PAY_SEGMENTS.len() - 1);
     kit::segments(ui, &th, &mut st.segment, &PAY_SEGMENTS);
     ui.add_space(space::MD);
     match st.segment {
-        0 => kit::split_ratio(
+        nav::pay::SEND => kit::split_ratio(
             ui,
             0.58,
             &mut (&mut *cx, &mut *st),
@@ -160,7 +170,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
                 drop_card(ui, cx, st);
             },
         ),
-        1 => kit::split(
+        nav::pay::RECEIVE => kit::split(
             ui,
             &mut (&mut *cx, &mut *st),
             |ui, (cx, st)| receive_card(ui, cx, st),
@@ -169,7 +179,7 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
                 claim_card(ui, cx, st);
             },
         ),
-        2 => {
+        nav::pay::REQUEST => {
             payments_tab::render_requests(ui, cx, &mut st.payments);
             crate::tills_tab::render(ui, cx, &mut st.tills);
             if std::mem::take(&mut st.tills.go_receipts) {
@@ -178,8 +188,12 @@ pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
             crate::merchant_tab::render(ui, cx.snap, &cx.th.pal, &mut st.merchant, cx.host.cmd_tx);
             crate::warranty_tab::render_issue(ui, cx, &mut st.warranty);
         }
+        nav::pay::PRIVATE_POOL => {
+            crate::shielded_pool_tab::show(ui, cx, &mut st.shielded);
+        }
         _ => {
             payments_tab::render_more(ui, cx, &mut st.payments);
+            crate::subscriptions_tab::render(ui, cx, &mut st.subscriptions);
             crate::lightning_tab::render(ui, cx, &mut st.lightning);
         }
     }
@@ -363,6 +377,29 @@ fn request_send_review(ctx: &egui::Context, cx: &Cx, st: &PayUi, kind: &str, amo
     }
     // Look-alike and first-payment checks from the wallet safeguards.
     r = crate::safety_tab::annotate_review(r, snap, &named, amount);
+    let is_self_send = match xcr_sdk::parse_recipient(&named) {
+        Ok(parsed) => match parsed.recipient {
+            xcr_sdk::Recipient::Account(ref s) => {
+                let s = s.trim();
+                s.eq_ignore_ascii_case(&snap.account_address.to_string())
+                    || s.eq_ignore_ascii_case(&snap.account_address.to_hex())
+            }
+            xcr_sdk::Recipient::Handle(ref h) => {
+                !snap.claimed_handle.is_empty()
+                    && snap
+                        .claimed_handle
+                        .trim_start_matches('@')
+                        .eq_ignore_ascii_case(h.trim_start_matches('@'))
+            }
+            _ => false,
+        },
+        Err(_) => false,
+    };
+    if is_self_send {
+        r = r
+            .warn_first("This is your own address. You are sending to yourself.")
+            .require_hold();
+    }
     if !memo.is_empty() {
         r = r.line("Note", memo);
     }
@@ -425,7 +462,7 @@ fn drop_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
         ui.add_space(space::SM);
         let each = xcr_sdk::parse_decimal_xcr(st.gift_amount.trim()).filter(|a| !a.is_zero());
         st.gift_claims = st.claims_text.trim().parse::<u16>().unwrap_or(0);
-        let n = u64::from(st.gift_claims);
+        let n = u128::from(st.gift_claims);
         let total = each.map(|e| Amount::from_bits(e.bits().saturating_mul(n)));
         let blocked = match total {
             _ if !(1..=50).contains(&st.gift_claims) => Some("Enter how many can claim"),
@@ -507,7 +544,7 @@ fn receive_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
     }
     kit::card(ui, &th, "Receive XCR", |ui| {
         ui.vertical_centered(|ui| {
-            xcr_ui::qr(
+            xcr_ui::qr_with_mark(
                 ui,
                 st.qr_cache.as_ref().map(|(_, c)| c),
                 200.0,
@@ -552,6 +589,22 @@ fn receive_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
     });
 }
 
+/// Live registration fee for `name`, using the active network's Dutch-decay schedule. When the
+/// node is offline, falls back to the launch-hour upper bound (`0`) so scarce 3–4 character names
+/// never surprise the user with a higher charge on submission (`IFR-21`).
+pub(crate) fn live_handle_registration_fee(
+    name: &str,
+    snap: &crate::backend::UiSnapshot,
+) -> Option<Amount> {
+    let live_step = if snap.node_online { snap.epoch } else { 0 };
+    xcr_contracts::handles::handle_registration_fee_at(
+        name,
+        live_step,
+        xcr_contracts::handles::DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS,
+        0,
+    )
+}
+
 fn handle_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
     let th = cx.th;
     let snap = cx.snap;
@@ -580,7 +633,22 @@ fn handle_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
         ui.add_space(space::SM);
         let fee = normal
             .as_ref()
-            .map(|n| xcr_sdk::registration_fee_for_handle(n));
+            .and_then(|n| live_handle_registration_fee(n, snap));
+        if let (Some(name), Some(f)) = (&normal, fee) {
+            let short_launch = name.len() <= 4
+                && (!snap.node_online
+                    || snap.epoch < xcr_contracts::handles::DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS);
+            let note = if short_launch {
+                format!(
+                    "Current fee: {} (short 3–4 character names start at 50.00 XCR at launch and step down to 1.00 XCR over 30 days).",
+                    f.format_display()
+                )
+            } else {
+                format!("Registration fee: {}", f.format_display())
+            };
+            kit::note(ui, &th, &note);
+            ui.add_space(space::XS);
+        }
         let blocked = if normal.is_none() {
             Some("Enter a handle")
         } else if fee.is_some_and(|f| f > snap.available_wallet_balance()) {
@@ -649,4 +717,48 @@ fn claim_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut PayUi) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handle_fee_tracks_launch_dutch_decay_and_falls_back_safely_when_offline() {
+        let mut snap = crate::backend::UiSnapshot {
+            node_online: false,
+            epoch: 50_000,
+            ..Default::default()
+        };
+        // Offline MUST fall back to launch-hour 50x upper bound for scarce 3-4 char names!
+        assert_eq!(
+            live_handle_registration_fee("bob", &snap),
+            Some(Amount::from_credits(50).unwrap())
+        );
+        assert_eq!(
+            live_handle_registration_fee("alice", &snap),
+            Some(Amount::from_chips(10).unwrap())
+        );
+
+        // Online at epoch 0: 50.00 XCR for scarce name.
+        snap.node_online = true;
+        snap.epoch = 0;
+        assert_eq!(
+            live_handle_registration_fee("bob", &snap),
+            Some(Amount::from_credits(50).unwrap())
+        );
+
+        // Online halfway through launch month: strictly between 1.00 XCR and 50.00 XCR.
+        snap.epoch = xcr_contracts::handles::DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS / 2;
+        let mid = live_handle_registration_fee("bob", &snap).unwrap();
+        assert!(mid > Amount::from_credits(1).unwrap());
+        assert!(mid < Amount::from_credits(50).unwrap());
+
+        // Online after launch month: settles to 1.00 XCR.
+        snap.epoch = xcr_contracts::handles::DEFAULT_HANDLE_LAUNCH_DUTCH_EPOCHS;
+        assert_eq!(
+            live_handle_registration_fee("bob", &snap),
+            Some(Amount::from_credits(1).unwrap())
+        );
+    }
 }

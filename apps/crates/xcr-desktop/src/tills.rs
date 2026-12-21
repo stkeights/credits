@@ -288,7 +288,7 @@ fn append(path: &Path, seed: &[u8; 32], kind: &str, amount: Amount, reference: S
 
 /// Saves this device's name and number. `false` if it couldn't be written.
 pub fn save_setup(path: &Path, seed: &[u8; 32], setup: &TillSetup) -> bool {
-    let number = u64::from(setup.lane().unwrap_or(0));
+    let number = u128::from(setup.lane().unwrap_or(0));
     append(
         path,
         seed,
@@ -348,11 +348,12 @@ pub fn paid_in(history: &[ActivityEntry], book: &Path, seed: &[u8; 32]) -> Vec<P
 pub(crate) fn demo_tills(me: Address, mode: ActiveNetworkMode) -> TillsView {
     // A time on Thu 3 Dec 2026, UTC.
     const DAY: u64 = 1_796_256_000;
-    let paid = |at: u64, bits: u64, label: &str, refunded: u64| PaidIn {
+    let m = xcr_primitives::BITS_PER_CREDIT / 1_000_000;
+    let paid = |at: u64, micros: u128, label: &str, refunded: u128| PaidIn {
         at_unix: DAY + at,
-        amount: Amount::from_bits(bits),
+        amount: Amount::from_bits(micros * m),
         label: label.into(),
-        refunded: Amount::from_bits(refunded),
+        refunded: Amount::from_bits(refunded * m),
     };
     TillsView {
         loaded_for: Some((me, mode)),

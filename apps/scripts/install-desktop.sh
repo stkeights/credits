@@ -140,6 +140,26 @@ fi
 if [ -z "${VERIFIER_TAG}" ] || [ -z "${VERIFIER_SHA256}" ]; then
   fail "this installer pins the authentication key and the release key but not the xcr-release-verify program, so it can't check an updated version; nothing was installed. Use install-desktop.sh from a later tag (https://github.com/${REPO}/releases)."
 fi
+case "${VERIFIER_TAG}" in
+  main | master | HEAD)
+    fail "VERIFIER_TAG must be an immutable release tag matching ^v[0-9].*, not a branch name (main, master, HEAD); nothing was installed."
+    ;;
+  v[0-9]*)
+    ;;
+  *)
+    if [ -z "${XCR_VERIFIER_URL:-}" ]; then
+      fail "VERIFIER_TAG '${VERIFIER_TAG}' must match ^v[0-9].* so xcr-release-verify is downloaded from an immutable tag, not a branch; nothing was installed."
+    fi
+    ;;
+esac
+if ! printf '%s' "${VERIFIER_SHA256}" | grep -Eq '^[0-9a-f]{64}$'; then
+  fail "VERIFIER_SHA256 must be a 64-character lowercase hex SHA-256 digest; nothing was installed."
+fi
+case "${XCR_DESKTOP_RELEASE_URL:-}" in
+  */release-channels/* | *refs/heads/main* | *refs/heads/master* | *refs/heads/HEAD*)
+    fail "XCR_DESKTOP_RELEASE_URL must point at an immutable release tag, not a mutable branch; nothing was installed."
+    ;;
+esac
 
 BASE_URL="${XCR_DESKTOP_RELEASE_URL:-https://github.com/${REPO}/releases/download/${TAG}}"
 TMP_DIR="$(mktemp -d)"
@@ -148,7 +168,8 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 fetch() {
   case "$1" in
     file://*) cp "${1#file://}" "$2" ;;
-    *) curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "$1" -o "$2" ;;
+    https://*) curl --proto '=https' --proto-redir '=https' --tlsv1.2 --globoff -fsSL -o "$2" -- "$1" ;;
+    *) fail "refusing non-HTTPS download URL: $1" ;;
   esac
 }
 

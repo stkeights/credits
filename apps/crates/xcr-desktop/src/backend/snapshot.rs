@@ -48,9 +48,61 @@ use xcr_wallet::fiat_escrow::P2pFiatSnapshot;
 use crate::exchange::ExchangeSnapshot;
 use crate::updater::AutoUpdateStatus;
 
-use super::{cancellable, group_tabs, milestones, ownership};
-use super::{cash_links, metered, presigned_later, trade_keys};
+use super::{cancellable, cold_sign, group_tabs, key_rotation, milestones, multisig, ownership};
+use super::{cash_links, metered, presigned_later, shielded_pool, subscriptions, trade_keys};
 use super::{estate, shield, sos};
+
+/// User theme choice: follow the OS, force Light, or force Dark.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Self {
+        match s.trim() {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    /// Resolves effective dark mode using `os_dark` when set to [`Self::System`].
+    pub const fn resolves_dark(self, os_dark: bool) -> bool {
+        match self {
+            Self::System => os_dark,
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+}
+
+/// Live network telemetry beyond the four headline tiles: elastic fee rooms, supply-line work
+/// rate, and 24-hour peer reachability.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeTelemetryExtra {
+    pub peers_seen_24h: u32,
+    pub finalized_tx_count: u64,
+    pub fee_market_loaded: bool,
+    pub elastic_fee_active: bool,
+    pub fast_pay_min_fee_bits: u128,
+    pub contract_min_fee_bits: u128,
+    pub pool_min_fee_bits: u128,
+    pub work_rate_loaded: bool,
+    pub last_verified_work: u64,
+    pub last_distributed_bits: u128,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActiveNetworkMode {
@@ -135,7 +187,12 @@ pub struct UiSnapshot {
     pub locked: bool,
     pub encrypted_on_disk: bool,
     pub dark_mode: bool,
+    pub theme_preference: ThemePreference,
+    pub high_contrast: bool,
+    pub reduce_motion: bool,
     pub hide_figures: bool,
+    /// Non-empty while the background worker is signing, proving, or submitting a transaction.
+    pub busy_label: Option<String>,
     pub earning_enabled: bool,
     pub auto_mainnet_armed: bool,
     pub cpu_power_mode: CpuPowerMode,
@@ -169,6 +226,7 @@ pub struct UiSnapshot {
     pub connected_peers: u32,
     pub active_miners: u32,
     pub node_online: bool,
+    pub node_telemetry: NodeTelemetryExtra,
     /// A mainnet node has said mainnet is open (it has left genesis standby). Only asked once
     /// core says mainnet may be open ([`super::poller::mainnet_may_be_open`]).
     pub mainnet_open: bool,
@@ -185,6 +243,8 @@ pub struct UiSnapshot {
     pub atomic_swaps: AtomicSwapSnapshot,
     pub p2p_fiat: P2pFiatSnapshot,
     pub recent_events: VecDeque<String>,
+    /// Persistent encrypted activity history loaded from `AccountBook` (newest first).
+    pub activity_history: Vec<xcr_sdk::ActivityEntry>,
     pub latest_drop: String,
     /// Where the last tax CSV was saved.
     pub last_tax_export: String,
@@ -245,6 +305,16 @@ pub struct UiSnapshot {
     pub estate: estate::EstateView,
     /// Silent SOS: the owner's settings while open, and the guardian's side.
     pub sos: sos::SosView,
+    /// Post-quantum shielded pool balance, viewing keys, and Proof of Innocence state.
+    pub shielded_pool: shielded_pool::ShieldedPoolView,
+    /// Post-quantum account key rotation and FORS escape key status.
+    pub key_rotation: key_rotation::KeyRotationView,
+    /// Multisig accounts (`m`-of-`n`) outputs.
+    pub multisig: multisig::MultisigView,
+    /// Air-gapped cold signing and watch-only (`xcrwatch1:`) outputs.
+    pub cold_sign: cold_sign::ColdSignView,
+    /// Subscriptions (`XCRSUBS1`) and recurring pull mandates.
+    pub subscriptions: subscriptions::SubscriptionsView,
 }
 
 impl Default for UiSnapshot {
@@ -255,7 +325,11 @@ impl Default for UiSnapshot {
             locked: false,
             encrypted_on_disk: false,
             dark_mode: false,
+            theme_preference: ThemePreference::System,
+            high_contrast: false,
+            reduce_motion: false,
             hide_figures: false,
+            busy_label: None,
             earning_enabled: true,
             auto_mainnet_armed: true,
             cpu_power_mode: CpuPowerMode::Balanced,
@@ -288,6 +362,7 @@ impl Default for UiSnapshot {
             connected_peers: 0,
             active_miners: 0,
             node_online: false,
+            node_telemetry: NodeTelemetryExtra::default(),
             mainnet_open: false,
             seconds_to_mainnet: 0,
             last_epoch_change: Instant::now(),
@@ -299,6 +374,7 @@ impl Default for UiSnapshot {
             atomic_swaps: AtomicSwapSnapshot::default(),
             p2p_fiat: P2pFiatSnapshot::default(),
             recent_events: VecDeque::new(),
+            activity_history: Vec::new(),
             latest_drop: String::new(),
             last_tax_export: String::new(),
             seed_outdated: false,
@@ -330,6 +406,11 @@ impl Default for UiSnapshot {
             shield: Default::default(),
             estate: Default::default(),
             sos: Default::default(),
+            shielded_pool: Default::default(),
+            key_rotation: Default::default(),
+            multisig: Default::default(),
+            cold_sign: Default::default(),
+            subscriptions: Default::default(),
         }
     }
 }

@@ -58,7 +58,8 @@ use super::persist::{apply_settings_text, load_vault_state_for_mode};
 use super::poller::poll_network_and_wallet;
 use super::rpc_pool::PollerRpcPool;
 use super::session::{
-    apply_cached_identity, apply_derived_identity, derive_identity_from_seed, read_identity_cache,
+    apply_cached_identity, apply_derived_identity, derive_identity_from_seed_for_wallet,
+    read_identity_cache,
 };
 use super::snapshot::{ActiveNetworkMode, SharedUiState, UiSnapshot, mutate_state, read_state};
 use super::updates::run_background_update_cycle;
@@ -192,9 +193,14 @@ impl DesktopController {
                 }
 
                 while let Ok(cmd) = cmd_rx.recv() {
+                    if let Some(label) = busy_label_for(&cmd) {
+                        mutate_state(&state_c, |st| st.busy_label = Some(label.to_owned()));
+                        ctx_c.request_repaint();
+                    }
                     let keep_going = handle_command(
                         cmd, &app_dir_c, &state_c, &seed_c, &bot_c, &t_port_c, &m_port_c,
                     );
+                    mutate_state(&state_c, |st| st.busy_label = None);
                     ctx_c.request_repaint();
                     if !keep_going {
                         break;
@@ -328,6 +334,54 @@ impl DesktopController {
     }
 }
 
+/// Status text shown beside a spinner while a slow signing, proving, or network command runs.
+fn busy_label_for(cmd: &UserCommand) -> Option<&'static str> {
+    use UserCommand as C;
+    match cmd {
+        C::ShieldedPool(super::shielded_pool::ShieldedPoolCommand::Refresh) => {
+            Some("Scanning private pool…")
+        }
+        C::ShieldedPool(_) => Some("Signing and proving…"),
+        C::KeyRotation(super::key_rotation::KeyRotationCommand::Refresh) => {
+            Some("Checking key status…")
+        }
+        C::KeyRotation(_) => Some("Signing key rotation…"),
+        C::SendSimplePayment { .. }
+        | C::SendNativeCurrency { .. }
+        | C::ClaimHandle { .. }
+        | C::CreateDrop { .. }
+        | C::RedeemGiftOrHeldPayment { .. }
+        | C::VaultDeposit { .. }
+        | C::VaultQueueWithdraw { .. }
+        | C::VaultEmergencyUndo { .. }
+        | C::ExecuteBestPriceSwap { .. }
+        | C::PayConverting { .. }
+        | C::RunBundle { .. }
+        | C::PlaceLimitOrder { .. }
+        | C::CancelLimitOrder { .. }
+        | C::ModifyPoolLiquidity { .. }
+        | C::LaunchAssetAndOptionalPool { .. }
+        | C::LockCrossChainHtlc { .. }
+        | C::ClaimCrossChainHtlc { .. }
+        | C::RefundCrossChainHtlc { .. }
+        | C::ConfirmWalletMove
+        | C::Cancellable(_)
+        | C::Subscriptions(
+            super::subscriptions::SubscriptionsCommand::CreateMandate { .. }
+            | super::subscriptions::SubscriptionsCommand::PullMandate { .. }
+            | super::subscriptions::SubscriptionsCommand::UndoPull { .. }
+            | super::subscriptions::SubscriptionsCommand::CancelMandate { .. },
+        )
+        | C::Multisig(super::multisig::MultisigCommand::SignShare { .. })
+        | C::ColdSign(
+            super::cold_sign::ColdSignCommand::PrepareTransfer { .. }
+            | super::cold_sign::ColdSignCommand::SignOffline { .. }
+            | super::cold_sign::ColdSignCommand::BroadcastReply { .. },
+        ) => Some("Signing and proving…"),
+        _ => None,
+    }
+}
+
 fn bootstrap_wallet(
     app_dir: &Path,
     unlocked_seed: &Arc<Mutex<Option<UnlockedSeed>>>,
@@ -358,7 +412,12 @@ fn bootstrap_wallet(
         match open_wallet_bytes(&raw, None) {
             Ok(seed) => {
                 let mode = init_st.active_mode;
-                let derived = derive_identity_from_seed(seed.as_bytes(), mode);
+                // Register wallet path in xcr-wallet's active-account & handle-pin registries.
+                let _ = xcr_wallet::load_wallet_seed_with_role_zeroizing(
+                    &xcr_wallet::WalletFile::new(&wallet_file),
+                );
+                let derived =
+                    derive_identity_from_seed_for_wallet(seed.as_bytes(), mode, Some(&wallet_file));
                 let _ = fs::write(&pubkey_cache_file, &derived.pubkey_cache_hex);
                 init_st.seed_outdated = note_seed_check(
                     app_dir,
@@ -368,6 +427,14 @@ fn bootstrap_wallet(
                 let keys = ZeroizingSeed::new(*derived.keys_seed.as_bytes());
                 let acct_addr = derived.account_address;
                 apply_derived_identity(&mut init_st, derived);
+                let data_dir = crate::safety_tab::data_dir(app_dir);
+                super::history::load_activity_history_into_snapshot(
+                    &data_dir,
+                    acct_addr,
+                    mode,
+                    keys.as_bytes(),
+                    &mut init_st,
+                );
                 crate::safety_tab::begin_session(
                     app_dir,
                     &mut init_st,
@@ -375,7 +442,6 @@ fn bootstrap_wallet(
                     xcr_sdk::SlotRole::Alone,
                 );
                 // Load swap secrets and fiat escrows only after the wallet is unlocked.
-                let data_dir = crate::safety_tab::data_dir(app_dir);
                 init_st.atomic_swaps.local_secrets =
                     super::swap_ops::load_scoped_swap_state(&data_dir, acct_addr, mode);
                 init_st.p2p_fiat.escrows = load_fiat_escrows(&data_dir);

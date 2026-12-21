@@ -47,7 +47,8 @@ use super::dispatch::CommandCtx;
 use super::node_supervisor::{ensure_node_running, stop_node_if_running};
 use super::persist::{format_settings_body, write_settings_body};
 use super::session::{
-    apply_derived_identity, clear_wallet_view, derive_identity_from_seed, restore_real_wallet_view,
+    apply_derived_identity, clear_wallet_view, derive_identity_from_seed,
+    derive_identity_from_seed_for_wallet, restore_real_wallet_view,
 };
 use super::snapshot::{ActiveNetworkMode, mutate_state, read_state, set_toast};
 use super::wallet_move_ops::note_seed_check;
@@ -140,6 +141,11 @@ pub(super) fn handle_create_or_setup_wallet(cmd: UserCommand, ctx: &CommandCtx<'
 
         let mode = read_state(state).active_mode;
         let derived = derive_identity_from_seed(&seed_bytes, mode);
+        xcr_wallet::key_change::register_active_account_wallet_for_network(
+            derived.keys_seed.as_bytes(),
+            wallet_file.to_path_buf(),
+            mode.network(),
+        );
         let _ = fs::write(pubkey_cache_file, &derived.pubkey_cache_hex);
         let outdated = note_seed_check(app_dir, &seed_bytes, derived.mainnet_pubkey.to_address());
         let keys = ZeroizingSeed::new(*derived.keys_seed.as_bytes());
@@ -193,7 +199,19 @@ pub(super) fn handle_unlock_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) {
             Ok(opened) => {
                 let (seed, role) = (opened.seed, opened.role);
                 let mode = read_state(state).active_mode;
-                let derived = derive_identity_from_seed(seed.as_bytes(), mode);
+                xcr_wallet::set_cli_network(mode.network());
+                let derived = derive_identity_from_seed_for_wallet(
+                    seed.as_bytes(),
+                    mode,
+                    (!role.is_decoy()).then_some(wallet_file),
+                );
+                if !role.is_decoy() {
+                    xcr_wallet::key_change::register_active_account_wallet_for_network(
+                        derived.keys_seed.as_bytes(),
+                        wallet_file.to_path_buf(),
+                        mode.network(),
+                    );
+                }
                 let pk = derived.mainnet_pubkey;
                 let outdated = if role.is_decoy() {
                     // The decoy leaves the real wallet's cached identity and notes alone.
@@ -214,6 +232,13 @@ pub(super) fn handle_unlock_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) {
                     st.seed_outdated = outdated;
                     crate::safety_tab::begin_session(app_dir, st, keys.as_bytes(), role);
                     let scoped_dir = crate::safety_tab::data_dir(app_dir);
+                    super::history::load_activity_history_into_snapshot(
+                        &scoped_dir,
+                        acct_addr,
+                        mode,
+                        keys.as_bytes(),
+                        st,
+                    );
                     st.atomic_swaps.local_secrets =
                         super::swap_ops::load_scoped_swap_state(&scoped_dir, acct_addr, mode);
                     st.p2p_fiat.escrows = xcr_wallet::fiat_escrow::load_fiat_escrows(&scoped_dir);
@@ -374,6 +399,12 @@ pub(super) fn handle_lock_wallet(ctx: &CommandCtx<'_>) {
         st.atomic_swaps = Default::default();
         st.p2p_fiat.escrows.clear();
         st.recent_events.clear();
+        st.activity_history.clear();
+        st.shielded_pool = Default::default();
+        st.key_rotation = Default::default();
+        st.multisig = Default::default();
+        st.cold_sign = Default::default();
+        st.subscriptions = Default::default();
         st.safety = Default::default();
         st.payments.new_limited_key = None;
         st.payments.presigned_signed.clear();

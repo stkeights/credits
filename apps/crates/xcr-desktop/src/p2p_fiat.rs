@@ -39,12 +39,14 @@ use std::collections::BTreeMap;
 
 use eframe::egui::{self, RichText};
 use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS};
-use xcr_wallet::fiat_escrow::{fiat_lock_total, seller_bond};
+use xcr_wallet::fiat_escrow::{
+    decode_pubkey_hex66, default_community_mediator_pubkey, fiat_lock_total, seller_bond,
+};
 
 pub use xcr_wallet::atomic_swaps::FIAT_OFFER_PREFIX;
 pub use xcr_wallet::fiat_escrow::{FIAT_RAILS, encode_fiat_escrow_ticket, encode_pubkey_hex66};
 
-use crate::backend::{UiSnapshot, UserCommand};
+use crate::backend::{ActiveNetworkMode, UiSnapshot, UserCommand};
 use crate::kit;
 use crate::review::{self, Review};
 use crate::shell::Cx;
@@ -55,6 +57,7 @@ pub struct P2pFiatUiState {
     pub offer_xcr_str: String,
     pub offer_fiat_amount_str: String,
     pub lock_buyer_pubkey_hex66: String,
+    pub lock_mediator_pubkey_hex66: String,
     pub lock_trade_xcr_str: String,
     pub lock_bond_pct: u64,
     pub lock_fiat_memo: String,
@@ -71,6 +74,7 @@ impl Default for P2pFiatUiState {
             offer_xcr_str: String::from("50.00"),
             offer_fiat_amount_str: String::from("75.00"),
             lock_buyer_pubkey_hex66: String::new(),
+            lock_mediator_pubkey_hex66: String::new(),
             lock_trade_xcr_str: String::from("50.00"),
             lock_bond_pct: 15, // 15% Bisq-style anti-fraud security deposit
             lock_fiat_memo: String::from("AUD PayID, ref XCR"),
@@ -216,6 +220,22 @@ fn render_p2p_fiat_left_card(
                 .desired_width(ui.available_width() - 16.0),
         );
         ui.add_space(4.0);
+        let on_mainnet = snap.active_mode == ActiveNetworkMode::MainnetLiveOrStandby;
+        ui.label(if on_mainnet {
+            "Verified mediator's PQ Hybrid key (required on Mainnet)"
+        } else {
+            "Mediator's key (optional on practice network)"
+        });
+        ui.add(
+            kit::input(&mut f_ui.lock_mediator_pubkey_hex66)
+                .hint_text(if on_mainnet {
+                    "Paste an agreed quantum-safe mediator key"
+                } else {
+                    "Leave blank for the practice demo mediator, or paste a PQ key"
+                })
+                .desired_width(ui.available_width() - 16.0),
+        );
+        ui.add_space(4.0);
         ui.columns(2, |cols| {
             cols[0].label("XCR to sell");
             cols[0].add(kit::input(&mut f_ui.lock_trade_xcr_str).desired_width(f32::INFINITY));
@@ -236,8 +256,31 @@ fn render_p2p_fiat_left_card(
         ui.add_space(4.0);
         let trade_amt =
             xcr_sdk::parse_decimal_xcr(f_ui.lock_trade_xcr_str.trim()).filter(|a| !a.is_zero());
+        let mediator_trimmed = f_ui.lock_mediator_pubkey_hex66.trim();
+        let mediator_blocked = if on_mainnet {
+            if mediator_trimmed.is_empty() {
+                Some("Mainnet requires an explicit verified PQ Hybrid mediator key")
+            } else {
+                match decode_pubkey_hex66(mediator_trimmed) {
+                    None => Some("Enter a valid mediator PublicKey"),
+                    Some(pk) if pk == default_community_mediator_pubkey() => {
+                        Some("The practice demo mediator is disabled on Mainnet")
+                    }
+                    Some(pk) if !pk.scheme.is_quantum_safe_account() => {
+                        Some("Mainnet mediator key must be a quantum-safe Hybrid key")
+                    }
+                    Some(_) => None,
+                }
+            }
+        } else if !mediator_trimmed.is_empty() && decode_pubkey_hex66(mediator_trimmed).is_none() {
+            Some("Enter a valid mediator PublicKey")
+        } else {
+            None
+        };
         let lock_blocked = if f_ui.lock_buyer_pubkey_hex66.trim().is_empty() {
             Some("Enter the buyer's key")
+        } else if let Some(msg) = mediator_blocked {
+            Some(msg)
         } else if trade_amt.is_none() {
             Some("Enter a valid XCR amount")
         } else {
@@ -253,32 +296,38 @@ fn render_p2p_fiat_left_card(
             let bond_xcr = seller_bond(trade_xcr, f_ui.lock_bond_pct);
             let total_xcr = fiat_lock_total(trade_xcr, bond_xcr);
             let fee_xcr = Amount::from_bits(MIN_BASE_FEE_BITS);
+            let mut rev = Review::new(
+                "You're locking XCR for a cash trade",
+                format!("Lock {}", total_xcr.format_display()),
+                UserCommand::LockP2pFiatEscrow {
+                    buyer_pubkey_hex66: f_ui.lock_buyer_pubkey_hex66.clone(),
+                    mediator_pubkey_hex66: mediator_trimmed.to_owned(),
+                    trade_xcr_str: trade_xcr.to_decimal_string(),
+                    bond_pct: f_ui.lock_bond_pct,
+                    fiat_label: f_ui.lock_fiat_memo.clone(),
+                },
+            )
+            .hero(total_xcr.format_display())
+            .address(
+                "Buyer's key",
+                f_ui.lock_buyer_pubkey_hex66.trim().to_owned(),
+            );
+            if !mediator_trimmed.is_empty() {
+                rev = rev.address("Mediator's key", mediator_trimmed.to_owned());
+            }
             review::request(
                 ui.ctx(),
-                Review::new(
-                    "You're locking XCR for a cash trade",
-                    format!("Lock {}", total_xcr.format_display()),
-                    UserCommand::LockP2pFiatEscrow {
-                        buyer_pubkey_hex66: f_ui.lock_buyer_pubkey_hex66.clone(),
-                        trade_xcr_str: trade_xcr.to_decimal_string(),
-                        bond_pct: f_ui.lock_bond_pct,
-                        fiat_label: f_ui.lock_fiat_memo.clone(),
-                    },
-                )
-                .hero(total_xcr.format_display())
-                .address(
-                    "Buyer's key",
-                    f_ui.lock_buyer_pubkey_hex66.trim().to_owned(),
-                )
-                .line("Trade amount", trade_xcr.format_display())
-                .line(
-                    "Your bond",
-                    format!("{} ({}%)", bond_xcr.format_display(), f_ui.lock_bond_pct),
-                )
-                .line("Network fee", fee_xcr.format_display())
-                .line("Total leaving wallet", total_xcr.format_display())
-                .line("For", f_ui.lock_fiat_memo.trim().to_owned())
-                .warn("Only release the XCR once the payment has really arrived in your account."),
+                rev.line("Trade amount", trade_xcr.format_display())
+                    .line(
+                        "Your bond",
+                        format!("{} ({}%)", bond_xcr.format_display(), f_ui.lock_bond_pct),
+                    )
+                    .line("Network fee", fee_xcr.format_display())
+                    .line("Total leaving wallet", total_xcr.format_display())
+                    .line("For", f_ui.lock_fiat_memo.trim().to_owned())
+                    .warn(
+                        "Only release the XCR once the payment has really arrived in your account.",
+                    ),
             );
         }
 

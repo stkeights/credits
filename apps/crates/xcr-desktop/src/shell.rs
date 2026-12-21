@@ -233,11 +233,14 @@ pub struct DesktopUi {
     pub grow: screens::grow::GrowUi,
     pub together: crate::together_tab::TogetherUi,
     pub ownership: screens::ownership::OwnershipScreenUi,
+    pub node_segment: usize,
     pub security: screens::security::SecurityUi,
     pub settings: screens::settings::SettingsUi,
     pub advanced: screens::advanced::AdvancedUi,
-    /// Family accounts and recovery contacts (Security) and the vault guardian (Grow).
+    /// Family accounts and recovery contacts (Security).
     pub family: crate::family_tab::FamilyUi,
+    /// Global Help dialog (WCAG 3.2.6 Consistent Help).
+    pub help_open: bool,
     /// The "A new update is available." dialog: when it may show (see [`UpdatePrompt`]).
     update_prompt: UpdatePrompt,
     /// The card the last [`Target`] named, and how many more frames to wait for it to be drawn.
@@ -268,10 +271,12 @@ impl DesktopUi {
             grow: Default::default(),
             together: Default::default(),
             ownership: Default::default(),
+            node_segment: 0,
             security: Default::default(),
             settings: Default::default(),
             advanced: Default::default(),
             family: Default::default(),
+            help_open: false,
             update_prompt: UpdatePrompt::default(),
             focus: None,
             held_link: None,
@@ -291,9 +296,10 @@ impl DesktopUi {
                     self.activity.tax.reopen();
                 }
                 Screen::Trade => self.trade_segment = seg,
-                Screen::Grow => self.grow.segment = seg,
                 Screen::Together => self.together.segment = seg,
+                Screen::Node => self.node_segment = seg,
                 Screen::Security => self.security.segment = seg,
+                Screen::Settings => self.settings.segment = seg,
                 _ => {}
             }
         }
@@ -303,8 +309,16 @@ impl DesktopUi {
 
     /// Draws one frame.
     pub fn show(&mut self, ctx: &egui::Context, snap: &UiSnapshot, host: &Host) {
-        let pal = Palette::for_mode(snap.dark_mode);
-        let th = kit::theme(&pal).with_reduce_motion(reduce_motion(ctx));
+        let os_dark = ctx
+            .system_theme()
+            .map_or(snap.dark_mode, |t| t == egui::Theme::Dark);
+        let dark = snap.theme_preference.resolves_dark(os_dark);
+        let pal = if snap.high_contrast {
+            Palette::high_contrast(dark)
+        } else {
+            Palette::for_mode(dark)
+        };
+        let th = kit::theme(&pal).with_reduce_motion(reduce_motion(ctx, snap.reduce_motion));
         let ready = snap.initialized && snap.onboarding_done && !snap.locked;
         let mut cx = Cx {
             th,
@@ -323,7 +337,9 @@ impl DesktopUi {
             self.external.scrub_secrets();
             self.pay.payments.scrub_secrets();
             self.pay.lightning.scrub_secrets();
+            self.pay.shielded.scrub_secrets();
             self.security.scrub_secrets();
+            self.help_open = false;
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(pal.bg))
                 .show(ctx, |ui| {
@@ -385,9 +401,10 @@ impl DesktopUi {
         if std::mem::take(&mut cx.ask_update) {
             self.update_prompt.reopen();
         }
-        if !review::is_open(ctx) && !self.palette.open {
+        if !review::is_open(ctx) && !self.palette.open && !self.help_open {
             self.update_dialog(ctx, &cx);
         }
+        self.help_dialog(ctx, &mut cx);
         self.command_palette(ctx, &mut cx);
         if let Some(t) = show_toast(ctx, &th, snap, true) {
             cx.go = Some(t);
@@ -421,10 +438,13 @@ impl DesktopUi {
         if let Some(code) = self.pay.group_code.take() {
             self.together.accept_code(&code);
         }
+        if self.screen != Screen::Pay || self.pay.segment != nav::pay::PRIVATE_POOL {
+            self.pay.shielded.scrub_secrets();
+        }
         // A Lightning invoice pasted into Other assets is paid on Pay, More.
         if let Some(invoice) = self.external.take_lightning() {
             self.pay.lightning.open_invoice(&invoice);
-            self.go(Target::segment(Screen::Pay, 3).card(crate::lightning_tab::TITLE));
+            self.go(Target::segment(Screen::Pay, nav::pay::MORE).card(crate::lightning_tab::TITLE));
         }
     }
 
@@ -435,19 +455,20 @@ impl DesktopUi {
             Screen::Activity => activity::show(ui, cx, &mut self.activity),
             Screen::Pay => pay::show(ui, cx, &mut self.pay),
             Screen::Trade => trade::show(ui, cx, &mut self.trade, &mut self.trade_segment),
-            Screen::Grow => grow::show(ui, cx, &mut self.grow, &mut self.trade, &mut self.family),
-            Screen::Together => together::show(ui, cx, &mut self.together),
-            Screen::Ownership => ownership::show(ui, cx, &mut self.ownership),
-            Screen::Mining => mining::show(ui, cx),
-            Screen::Node => node::show(ui, cx, &mut self.pay.offline),
-            Screen::Security => security::show(ui, cx, &mut self.security, &mut self.family),
+            Screen::Grow => grow::show(ui, cx, &mut self.grow, &mut self.trade),
+            Screen::Together => together::show(ui, cx, &mut self.together, &mut self.ownership),
+            Screen::Node => {
+                node::show_combined(ui, cx, &mut self.node_segment, &mut self.pay.offline);
+            }
+            Screen::Security => {
+                security::show(ui, cx, &mut self.security, &mut self.grow, &mut self.family)
+            }
             Screen::OtherAssets => external::show(ui, cx, &mut self.external),
-            Screen::Settings => settings::show(ui, cx, &mut self.settings),
-            Screen::Advanced => advanced::show(ui, cx, &mut self.advanced),
+            Screen::Settings => settings::show(ui, cx, &mut self.settings, &mut self.advanced),
         }
     }
 
-    /// Ctrl+K, Ctrl+B, Ctrl+Shift+H, Ctrl+L and Ctrl+1 … Ctrl+9 (⌘ on a Mac).
+    /// Ctrl+K, Ctrl+B, Ctrl+Shift+H, Ctrl+L and Ctrl+1 … Ctrl+9, Ctrl+0 (⌘ on a Mac).
     fn shortcuts(&mut self, ctx: &egui::Context, cx: &Cx) {
         let cmd = Modifiers::COMMAND;
         let shift = Modifiers::COMMAND | Modifiers::SHIFT;
@@ -460,7 +481,7 @@ impl DesktopUi {
             self.palette.query.clear();
             self.palette.selected = 0;
         }
-        if review::is_open(ctx) || self.palette.open {
+        if review::is_open(ctx) || self.palette.open || self.help_open {
             return;
         }
         if consume(cmd, Key::B) {
@@ -482,10 +503,13 @@ impl DesktopUi {
             Key::Num7,
             Key::Num8,
             Key::Num9,
+            Key::Num0,
         ];
         for (i, k) in digits.into_iter().enumerate() {
-            if consume(cmd, k) {
-                self.go(Target::screen(Screen::ALL[i]));
+            if consume(cmd, k)
+                && let Some(&screen) = Screen::ALL.get(i)
+            {
+                self.go(Target::screen(screen));
             }
         }
     }
@@ -506,6 +530,7 @@ impl DesktopUi {
             Action::ToggleEarning => cx.send(UserCommand::SetEarningEnabled(!snap.earning_enabled)),
             Action::ToggleSidebar => self.sidebar_collapsed = !self.sidebar_collapsed,
             Action::CheckForUpdates => cx.send(UserCommand::CheckForUpdatesNow),
+            Action::ShowHelp => self.help_open = true,
         }
     }
 
@@ -638,6 +663,18 @@ impl DesktopUi {
                             if r.hovered() {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
+                            if r.has_focus() {
+                                ui.painter().rect_stroke(
+                                    r.rect.expand(2.0),
+                                    CornerRadius::same(radius::PILL),
+                                    Stroke::new(2.0_f32, pal.primary),
+                                    StrokeKind::Outside,
+                                );
+                            }
+                            let ear_label = format!("{words}. Open Mining and proving");
+                            r.widget_info(|| {
+                                WidgetInfo::labeled(WidgetType::Button, true, &ear_label)
+                            });
                             open_mining = r.on_hover_text("Open Mining and proving").clicked();
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 fold = kit::icon_action(ui, &th, fold_icon, fold_tip).clicked();
@@ -645,7 +682,7 @@ impl DesktopUi {
                         });
                     }
                     if open_mining {
-                        cx.go = Some(Target::screen(Screen::Mining));
+                        cx.go = Some(Target::segment(Screen::Node, nav::node::MINING));
                     }
                     if fold {
                         self.sidebar_collapsed = !collapsed;
@@ -674,38 +711,63 @@ impl DesktopUi {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = space::XS;
-                    let search_w = (ui.available_width() * 0.42).clamp(220.0, 440.0);
+                    let search_w = (ui.available_width() * 0.36).clamp(140.0, 440.0);
                     if search_box(ui, &th, search_w).clicked() {
                         self.palette.open = true;
                         self.palette.just_opened = true;
                         self.palette.query.clear();
                         self.palette.selected = 0;
                     }
+                    // In-flight signing / proving spinner so the UI never appears frozen.
+                    if let Some(busy) = &snap.busy_label {
+                        egui::Frame::NONE
+                            .fill(pal.primary_soft)
+                            .corner_radius(CornerRadius::same(radius::PILL))
+                            .inner_margin(egui::Margin::symmetric(space::SM as i8, 6))
+                            .show(ui, |ui| {
+                                let _ = xcr_ui::Spinner::new(busy)
+                                    .size(16.0)
+                                    .tone(Tone::Info)
+                                    .show(ui, &th);
+                            });
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = space::XS;
                         // Lock
                         let lock_tip = if snap.encrypted_on_disk {
-                            "Lock (Ctrl+L)"
+                            format!("Lock ({})", nav::shortcut_label("L"))
                         } else {
-                            "Set a password in Security and recovery to lock"
+                            String::from("Set a password in Security and recovery to lock")
                         };
-                        if kit::icon_action(ui, &th, Icon::Lock, lock_tip).clicked() {
+                        if kit::icon_action(ui, &th, Icon::Lock, &lock_tip).clicked() {
                             self.run(Action::Lock, cx);
                         }
                         // Hide balances
                         let (icon, tip) = if snap.hide_figures {
-                            (Icon::Show, "Show balances (Ctrl+Shift+H)")
+                            (
+                                Icon::Show,
+                                format!("Show balances ({})", nav::shift_shortcut_label("H")),
+                            )
                         } else {
-                            (Icon::Hide, "Hide balances (Ctrl+Shift+H)")
+                            (
+                                Icon::Hide,
+                                format!("Hide balances ({})", nav::shift_shortcut_label("H")),
+                            )
                         };
-                        if kit::icon_action(ui, &th, icon, tip).clicked() {
+                        if kit::icon_action(ui, &th, icon, &tip).clicked() {
                             self.run(Action::ToggleHideBalances, cx);
+                        }
+                        // Consistent global Help entry (WCAG 3.2.6).
+                        if kit::icon_action(ui, &th, Icon::Support, "Help and keyboard shortcuts")
+                            .clicked()
+                        {
+                            self.help_open = true;
                         }
                         ui.add_space(space::XXS);
                         // Network and sync
                         let r = network_pill(ui, &th, snap);
                         if r.clicked() {
-                            cx.go = Some(Target::screen(Screen::Node));
+                            cx.go = Some(Target::segment(Screen::Node, nav::node::NODE));
                         }
                         // Update
                         update_control(ui, &th, snap, cx, &mut self.update_prompt);
@@ -792,6 +854,81 @@ impl DesktopUi {
     }
 
     // -----------------------------------------------------------------------------------------
+    // Global Help dialog (WCAG 3.2.6 Consistent Help)
+    // -----------------------------------------------------------------------------------------
+
+    fn help_dialog(&mut self, ctx: &egui::Context, cx: &mut Cx) {
+        if !self.help_open {
+            return;
+        }
+        let th = cx.th;
+        let pal = th.pal;
+        let mut close = false;
+        let width = 520.0_f32.min(ctx.screen_rect().width() - 2.0 * space::XXL);
+        let modal = egui::Modal::new(Id::new("global_help_modal"))
+            .frame(
+                pal.sheet()
+                    .inner_margin(egui::Margin::same(space::XL as i8)),
+            )
+            .backdrop_color(pal.scrim)
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        TextRole::Title2
+                            .text("Help and shortcuts")
+                            .color(pal.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if xcr_ui::icon_button(ui, &th, Icon::Close).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(space::XS);
+                kit::para(
+                    ui,
+                    &th,
+                    "Every signing action opens a Review dialog before anything leaves your wallet. \
+                     Use the command palette to jump to any screen or feature from anywhere.",
+                );
+                ui.add_space(space::SM);
+                kit::kv(ui, &th, "Search screens and actions", nav::search_keycap());
+                kit::kv(
+                    ui,
+                    &th,
+                    "Jump to Home … Settings",
+                    &format!(
+                        "{} … {}, {}",
+                        nav::shortcut_label("1"),
+                        nav::shortcut_label("9"),
+                        nav::shortcut_label("0")
+                    ),
+                );
+                kit::kv(ui, &th, "Hide or show balances", &nav::shift_shortcut_label("H"));
+                kit::kv(ui, &th, "Lock wallet", &nav::shortcut_label("L"));
+                kit::kv(ui, &th, "Toggle sidebar", &nav::shortcut_label("B"));
+                kit::divider(ui, &th);
+                kit::button_row(ui, |ui| {
+                    if kit::secondary(ui, &th, Icon::Security, "Open Security checkup").clicked() {
+                        cx.go = Some(Target::segment(Screen::Security, nav::security::CHECKUP));
+                        close = true;
+                    }
+                    if kit::secondary(ui, &th, Icon::Settings, "Open Settings").clicked() {
+                        cx.go = Some(Target::screen(Screen::Settings));
+                        close = true;
+                    }
+                    if xcr_ui::Button::tertiary("Close").compact().show(ui, &th).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close || modal.should_close() {
+            self.help_open = false;
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
     // Command palette
     // -----------------------------------------------------------------------------------------
 
@@ -802,30 +939,55 @@ impl DesktopUi {
         let th = cx.th;
         let pal = th.pal;
 
-        // Entries: every screen, then every action, filtered by the query.
+        // Entries: every screen, then every action, filtered by the query, with breadcrumb subtitles.
+        // Title matches are ranked above blurb/keyword-only matches so typing e.g. "vault"
+        // jumps straight to "Move money into the Safety Vault" rather than a broader screen blurb.
         let q = self.palette.query.trim().to_owned();
-        let mut entries: Vec<(String, Icon, Action, Option<String>)> = Vec::new();
+        let mut ranked: Vec<(u8, String, String, Icon, Action, Option<String>)> = Vec::new();
         for s in Screen::ALL {
             let title = format!("Go to {}", s.label());
+            let action = Action::Go(Target::screen(s));
             if q.is_empty() || nav::matches(&q, &format!("{title} {}", s.blurb())) {
-                entries.push((
+                let rank = if q.is_empty() || nav::matches(&q, &title) {
+                    0
+                } else {
+                    1
+                };
+                ranked.push((
+                    rank,
                     title,
+                    String::from("Screen"),
                     s.icon(),
-                    Action::Go(Target::screen(s)),
+                    action,
                     nav::screen_shortcut(s),
                 ));
             }
         }
         for c in nav::COMMANDS {
-            if q.is_empty() || nav::matches(&q, &format!("{} {}", c.title, c.keywords)) {
-                entries.push((
+            let crumb = c.action.breadcrumb();
+            if q.is_empty() || nav::matches(&q, &format!("{} {} {}", c.title, c.keywords, crumb)) {
+                let rank = if q.is_empty() || nav::matches(&q, c.title) {
+                    0
+                } else {
+                    1
+                };
+                ranked.push((
+                    rank,
                     c.title.to_owned(),
+                    crumb,
                     c.icon,
                     c.action,
-                    c.shortcut.map(str::to_owned),
+                    c.shortcut.map(nav::format_command_shortcut),
                 ));
             }
         }
+        if !q.is_empty() {
+            ranked.sort_by_key(|(rank, ..)| *rank);
+        }
+        let entries: Vec<(String, String, Icon, Action, Option<String>)> = ranked
+            .into_iter()
+            .map(|(_, title, crumb, icon, action, shortcut)| (title, crumb, icon, action, shortcut))
+            .collect();
         let n = entries.len();
         if n > 0 {
             self.palette.selected = self.palette.selected.min(n - 1);
@@ -894,12 +1056,14 @@ impl DesktopUi {
                             });
                             ui.add_space(space::MD);
                         }
-                        for (i, (title, icon, action, shortcut)) in entries.iter().enumerate() {
+                        for (i, (title, crumb, icon, action, shortcut)) in entries.iter().enumerate()
+                        {
                             let r = palette_row(
                                 ui,
                                 &th,
                                 *icon,
                                 title,
+                                crumb,
                                 shortcut.as_deref(),
                                 i == self.palette.selected,
                             );
@@ -920,12 +1084,15 @@ impl DesktopUi {
                     kit::note(
                         ui,
                         &th,
-                        "Arrow keys move, Enter opens, Esc closes. Ctrl+K opens this from anywhere.",
+                        &format!(
+                            "Arrow keys move, Enter opens, Esc closes. {} opens this from anywhere.",
+                            nav::search_keycap()
+                        ),
                     );
                 });
             });
         if enter && chosen.is_none() {
-            chosen = entries.get(self.palette.selected).map(|e| e.2);
+            chosen = entries.get(self.palette.selected).map(|e| e.3);
         }
         if let Some(a) = chosen {
             self.palette.open = false;
@@ -936,11 +1103,18 @@ impl DesktopUi {
     }
 }
 
-/// Whether the system asks for less motion. egui has no such signal yet, so tests and
-/// screenshots set `XCR_REDUCE_MOTION`.
-fn reduce_motion(ctx: &egui::Context) -> bool {
+/// Whether reduced motion is active: honors the Settings toggle and OS/environment reduced-motion
+/// signals (`XCR_REDUCE_MOTION`, `PREFERS_REDUCED_MOTION`, `GTK_ENABLE_ANIMATIONS=0`).
+pub(crate) fn reduce_motion(ctx: &egui::Context, user_pref: bool) -> bool {
     let _ = ctx;
-    std::env::var_os("XCR_REDUCE_MOTION").is_some()
+    user_pref
+        || std::env::var_os("XCR_REDUCE_MOTION").is_some()
+        || std::env::var("PREFERS_REDUCED_MOTION")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || std::env::var("GTK_ENABLE_ANIMATIONS")
+            .ok()
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
 }
 
 /// A sidebar destination: icon and label, selected with a tint and the filled icon.
@@ -1056,8 +1230,8 @@ fn search_box(ui: &mut Ui, th: &Theme, width: f32) -> egui::Response {
         TextRole::Subhead.font(),
         pal.text_faint,
     );
-    // The shortcut, as a key cap.
-    let kbd = "Ctrl K";
+    // The shortcut, as a key cap (`⌘K` on macOS, `Ctrl+K` elsewhere).
+    let kbd = nav::search_keycap();
     let g = ui
         .painter()
         .layout_no_wrap(kbd.to_owned(), TextRole::Caption.font(), pal.text_muted);
@@ -1084,10 +1258,9 @@ fn search_box(ui: &mut Ui, th: &Theme, width: f32) -> egui::Response {
             StrokeKind::Outside,
         );
     }
-    resp.widget_info(|| {
-        WidgetInfo::labeled(WidgetType::Button, true, "Search or jump to (Ctrl+K)")
-    });
-    resp.on_hover_text("Search screens and actions (Ctrl+K)")
+    let acc_label = format!("Search or jump to ({kbd})");
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &acc_label));
+    resp.on_hover_text(format!("Search screens and actions ({kbd})"))
 }
 
 /// The network and sync pill: which network, and whether it's connected.
@@ -1096,18 +1269,15 @@ fn network_pill(ui: &mut Ui, th: &Theme, snap: &UiSnapshot) -> egui::Response {
         ActiveNetworkMode::PracticeTestnet => "Practice network",
         ActiveNetworkMode::MainnetLiveOrStandby => "Mainnet",
     };
-    let chip = if snap.node_online {
-        StatusChip::new(
-            Tone::Success,
-            Icon::Online,
-            format!("{net} \u{00b7} Synced"),
-        )
+    let status_text = if snap.node_online {
+        format!("{net} \u{00b7} Synced")
     } else {
-        StatusChip::new(
-            Tone::Warning,
-            Icon::Syncing,
-            format!("{net} \u{00b7} Connecting"),
-        )
+        format!("{net} \u{00b7} Connecting")
+    };
+    let chip = if snap.node_online {
+        StatusChip::new(Tone::Success, Icon::Online, &status_text)
+    } else {
+        StatusChip::new(Tone::Warning, Icon::Syncing, &status_text)
     };
     let r = chip.show(ui, th);
     let tip = if snap.node_online {
@@ -1123,6 +1293,16 @@ fn network_pill(ui: &mut Ui, th: &Theme, snap: &UiSnapshot) -> egui::Response {
     if r.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    if r.has_focus() {
+        ui.painter().rect_stroke(
+            r.rect.expand(2.0),
+            CornerRadius::same(radius::PILL),
+            Stroke::new(2.0_f32, th.pal.primary),
+            StrokeKind::Outside,
+        );
+    }
+    let acc = format!("{status_text}. {tip}");
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &acc));
     r.on_hover_text(tip)
 }
 
@@ -1186,18 +1366,19 @@ fn required_notice(ui: &mut Ui, th: &Theme, required_by_epoch: Option<u64>, curr
     }
 }
 
-/// A command palette row.
+/// A command palette row with a section breadcrumb subtitle.
 fn palette_row(
     ui: &mut Ui,
     th: &Theme,
     icon: Icon,
     title: &str,
+    breadcrumb: &str,
     shortcut: Option<&str>,
     selected: bool,
 ) -> egui::Response {
     let pal = &th.pal;
     let (rect, resp) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 48.0), Sense::click());
     let p = ui.painter();
     if selected || resp.hovered() {
         p.rect_filled(rect, CornerRadius::same(radius::CONTROL), pal.primary_soft);
@@ -1215,11 +1396,18 @@ fn palette_row(
         IconStyle::Regular,
     );
     p.text(
-        Pos2::new(rect.left() + 44.0, rect.center().y),
+        Pos2::new(rect.left() + 44.0, rect.center().y - 8.0),
         Align2::LEFT_CENTER,
         title,
         TextRole::Subhead.font_weighted(Weight::Medium),
         pal.text,
+    );
+    p.text(
+        Pos2::new(rect.left() + 44.0, rect.center().y + 10.0),
+        Align2::LEFT_CENTER,
+        breadcrumb,
+        TextRole::Caption.font(),
+        pal.text_muted,
     );
     if let Some(s) = shortcut {
         p.text(
@@ -1233,8 +1421,8 @@ fn palette_row(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let title = title.to_owned();
-    resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, selected, &title));
+    let label = format!("{title} ({breadcrumb})");
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, selected, &label));
     resp
 }
 
@@ -1270,7 +1458,9 @@ fn run_undo(ctx: &egui::Context, snap: &UiSnapshot, undo: crate::backend::Undo) 
         },
         Undo::CancelCheque(id) => match snap.metered.written.iter().find(|c| c.check_id == id) {
             Some(c) => review::request(ctx, crate::payments_tab::metered::cancel_review(snap, c)),
-            None => return Some(Target::segment(Screen::Pay, 3).card("Metered cheques")),
+            None => {
+                return Some(Target::segment(Screen::Pay, nav::pay::MORE).card("Metered cheques"));
+            }
         },
     }
     None

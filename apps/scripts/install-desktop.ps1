@@ -76,7 +76,7 @@
 
 param(
     [switch]$AutoStartOnLogin,
-    [ValidatePattern('^(desktop-\d+\.\d+\.\d+)?$')]
+    [ValidatePattern('^(?-i)(desktop-\d+\.\d+\.\d+)?$')]
     [string]$ReleaseTag = "",
     # Refuse to install unless the build-provenance attestation was checked.
     [switch]$RequireAttestation,
@@ -105,7 +105,7 @@ $ExeAsset = "xcr-desktop-windows-x86_64.exe"
 
 if ($ReleaseTag -eq "" -and $env:XCR_DESKTOP_TAG) { $ReleaseTag = $env:XCR_DESKTOP_TAG }
 if ($ReleaseTag -eq "") { $ReleaseTag = $PinnedTag }
-if ($ReleaseTag -ne "" -and $ReleaseTag -notmatch '^desktop-\d+\.\d+\.\d+$') {
+if ($ReleaseTag -ne "" -and $ReleaseTag -cnotmatch '^desktop-\d+\.\d+\.\d+$') {
     throw "'$ReleaseTag' is not a Credits Desktop release tag (desktop-X.Y.N)"
 }
 
@@ -204,11 +204,17 @@ if ($ReleaseTag -ne "") {
     }
     # Only a pinned launch key (04...) or k-of-n release policy (05...), never the all-zero
     # placeholder, and a pinned verifier can check a release. Without them nothing is installed.
-    if ($ReleaseAuthorityKey -notmatch '^0[45][0-9a-f]{64}$' -or $ReleaseAuthorityKey -match '^0[45]0{64}$') {
+    if ($ReleaseAuthorityKey -cnotmatch '^0[45][0-9a-f]{64}$' -or $ReleaseAuthorityKey -cmatch '^0[45]0{64}$') {
         throw "This installer doesn't pin the release key yet, so it can't check a signed updated version; nothing was installed. Use install-desktop.ps1 from an updated version (https://github.com/$Repo/releases)."
     }
     if ($VerifierTag -eq "" -or $VerifierSha256 -eq "") {
         throw "This installer pins the authentication key and the release key but not the xcr-release-verify program, so it can't check an updated version; nothing was installed. Use install-desktop.ps1 from a later tag (https://github.com/$Repo/releases)."
+    }
+    if ($VerifierTag -ieq "main" -or $VerifierTag -ieq "master" -or $VerifierTag -ieq "HEAD" -or $VerifierTag -cnotmatch '^v[0-9]') {
+        throw "VerifierTag '$VerifierTag' must be an immutable release tag matching ^v[0-9].* (not a branch name main, master, or HEAD). Nothing was installed."
+    }
+    if ($VerifierSha256 -cnotmatch '^[0-9a-f]{64}$') {
+        throw "VerifierSha256 must be a 64-character lowercase hex SHA-256 digest; nothing was installed."
     }
     $BaseUrl = "https://github.com/$Repo/releases/download/$ReleaseTag"
     $SystemCurl = Join-Path $env:SystemRoot "System32\curl.exe"
@@ -226,7 +232,7 @@ if ($ReleaseTag -ne "") {
     $VerifierUrl = "https://github.com/xcr-org/xcr-core/releases/download/$VerifierTag/xcr-release-verify-windows-x86_64.exe"
     & $SystemCurl --proto "=https" --proto-redir "=https" --tlsv1.2 -fsSL --max-time 300 $VerifierUrl -o $Verifier
     if ($LASTEXITCODE -ne 0) { throw "Couldn't download xcr-release-verify from $VerifierUrl" }
-    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $Verifier).Hash.ToLowerInvariant() -ne $VerifierSha256) {
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $Verifier).Hash.ToLowerInvariant() -cne $VerifierSha256) {
         throw "SECURITY ALERT: the downloaded xcr-release-verify.exe doesn't match the SHA-256 pinned in this installer; nothing was installed"
     }
 

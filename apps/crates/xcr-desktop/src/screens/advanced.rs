@@ -32,23 +32,21 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Advanced: the details behind the wallet (its full id, the pinned release key, where data
-//! lives).
+//! Advanced wallet details (folded into `Settings > Advanced`): full id, pinned release keys,
+//! and where data lives.
 
 use eframe::egui;
 use xcr_ui::space;
 
 use crate::kit;
-use crate::nav::Screen;
 use crate::shell::Cx;
 use crate::updater::pinned_release_authority;
 
 #[derive(Default)]
 pub struct AdvancedUi;
 
-pub fn show(ui: &mut egui::Ui, cx: &mut Cx, _st: &mut AdvancedUi) {
-    let th = cx.th;
-    kit::page_header(ui, &th, "Advanced", Screen::Advanced.blurb(), |_| {});
+/// Draws the Advanced wallet details card inside `Settings > Advanced`.
+pub fn render_details(ui: &mut egui::Ui, cx: &mut Cx, _st: &mut AdvancedUi) {
     details(ui, cx);
 }
 

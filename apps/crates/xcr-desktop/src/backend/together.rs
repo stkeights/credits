@@ -335,9 +335,9 @@ pub(super) fn handle(cmd: TogetherCommand, ctx: &CommandCtx<'_>) {
             amount_str,
             memo,
         } => {
-            let amount = match &token {
-                None => xcr_amount(&amount_str).map(|a| a.bits()),
-                Some(_) => units(&amount_str),
+            let amount: Result<u128, String> = match &token {
+                None => xcr_amount(&amount_str).map(Amount::bits),
+                Some(_) => units(&amount_str).map(u128::from),
             };
             let amount = match amount {
                 Ok(a) => a,
@@ -461,7 +461,10 @@ mod tests {
     fn form_values_are_checked_before_anything_is_signed() {
         assert!(xcr_amount("0").is_err());
         assert!(xcr_amount("abc").is_err());
-        assert_eq!(xcr_amount(" 2.5 ").unwrap(), Amount::from_bits(2_500_000));
+        assert_eq!(
+            xcr_amount(" 2.5 ").unwrap(),
+            Amount::from_chips(250).unwrap()
+        );
         assert_eq!(units("1,000").unwrap(), 1_000);
         assert!(units("0").is_err());
         assert!(days_from_now(0).is_err());

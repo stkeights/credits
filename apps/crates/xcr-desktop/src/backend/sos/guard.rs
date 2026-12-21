@@ -233,7 +233,8 @@ fn refresh_with(
     waiting: &[(Address, u64, String)],
 ) {
     let st = read_state(state);
-    let me = xcr_sdk::account_keypair(seed).address();
+    let pin_wallet = dir.join("wallet.dat");
+    let me = xcr_wallet::key_change::active_account_for_wallet(Some(&pin_wallet), seed).0;
     if st.account_address != me {
         return;
     }
@@ -299,7 +300,8 @@ pub(in crate::backend) fn poll(
     node: SocketAddr,
 ) {
     let st = read_state(state);
-    let me = xcr_sdk::account_keypair(seed).address();
+    let pin_wallet = dir.join("wallet.dat");
+    let me = xcr_wallet::key_change::active_account_for_wallet(Some(&pin_wallet), seed).0;
     if st.account_address != me {
         return;
     }

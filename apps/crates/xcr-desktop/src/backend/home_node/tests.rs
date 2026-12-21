@@ -48,7 +48,7 @@ use super::*;
 fn temp(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("xcr-desk-home-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
-    fs::create_dir_all(&d).unwrap();
+    xcr_secrets::ensure_owner_only_dir(&d).unwrap();
     d
 }
 

@@ -142,15 +142,15 @@ fn a_decoy_session_looks_like_a_wallet_without_sos_and_leaves_the_app_folder_alo
     let session_decoy = xcr_sdk::new_master_seed();
     app.run(UserCommand::Safety(SafetyCommand::SetDuressPin {
         password: PIN.into(),
-        pin: "731905".into(),
+        pin: "73190582".into(),
         decoy_words: encode_mnemonic_24(&session_decoy),
     }));
     assert_eq!(app.toast(), "Duress PIN is on.");
     assert_eq!(
-        app.worker(|w| w.session_decoy_seed(PIN, "731905")),
+        app.worker(|w| w.session_decoy_seed(PIN, "73190582")),
         Ok(xcr_wallet::cli_keys_seed(&session_decoy))
     );
-    for (password, pin) in [(PASSWORD, "731905"), (PIN, PIN), (PASSWORD, PIN)] {
+    for (password, pin) in [(PASSWORD, "73190582"), (PIN, PIN), (PASSWORD, PIN)] {
         assert_eq!(
             app.worker(|w| w.session_decoy_seed(password, pin)),
             Err(SOS_SETUP_REFUSED.to_owned()),
@@ -348,8 +348,8 @@ fn a_decoy_takes_only_its_own_password_for_the_duress_pin_as_a_real_wallet_does(
     app.run(UserCommand::UnlockWallet {
         password: PASSWORD.into(),
     });
-    let refused = set(PIN, "731905");
-    assert_eq!(refused, xcr_sdk::DuressError::NotTheWallet.to_string());
+    let refused = set(PIN, "73190582");
+    assert_eq!(refused, xcr_sdk::DuressError::WrongPassword.to_string());
     assert_eq!(remove(PIN), refused);
     app.run(UserCommand::LockWallet);
 
@@ -359,15 +359,15 @@ fn a_decoy_takes_only_its_own_password_for_the_duress_pin_as_a_real_wallet_does(
         password: PIN.into(),
     });
     assert!(in_decoy(&app));
-    assert_eq!(set(PASSWORD, "731905"), refused);
+    assert_eq!(set(PASSWORD, "73190582"), refused);
     assert_eq!(remove(PASSWORD), refused);
-    assert_eq!(set("not a password", "731905"), refused);
-    assert_eq!(set(PIN, "731905"), "Duress PIN is on.");
-    assert!(crate::safety_tab::session_decoy(&app.dir, "731905").is_some());
+    assert_eq!(set("not a password", "73190582"), refused);
+    assert_eq!(set(PIN, "73190582"), "Duress PIN is on.");
+    assert!(crate::safety_tab::session_decoy(&app.dir, "73190582").is_some());
     assert_eq!(remove(PASSWORD), refused);
-    assert!(crate::safety_tab::session_decoy(&app.dir, "731905").is_some());
+    assert!(crate::safety_tab::session_decoy(&app.dir, "73190582").is_some());
     assert_eq!(remove(PIN), "Duress PIN is off.");
-    assert!(crate::safety_tab::session_decoy(&app.dir, "731905").is_none());
+    assert!(crate::safety_tab::session_decoy(&app.dir, "73190582").is_none());
     app.run(UserCommand::LockWallet);
 }
 
@@ -433,7 +433,7 @@ fn a_second_duress_pin_does_in_the_decoy_what_it_does_in_the_real_wallet() {
         password: PASSWORD.into(),
     });
     assert!(app.snap().safety.duress_on, "the card offers only Turn off");
-    let real_answer = set(PASSWORD, "864209");
+    let real_answer = set(PASSWORD, "86420917");
     assert_eq!(real_answer, "Duress PIN is on.");
     assert!(app.snap().safety.duress_on);
     app.run(UserCommand::LockWallet);
@@ -445,17 +445,17 @@ fn a_second_duress_pin_does_in_the_decoy_what_it_does_in_the_real_wallet() {
         "the first PIN no longer opens"
     );
     app.run(UserCommand::UnlockWallet {
-        password: "864209".into(),
+        password: "86420917".into(),
     });
     assert!(in_decoy(&app), "the second one does");
 
     // The decoy: the same steps give the same answers, and the second PIN replaces the first.
     assert!(!app.snap().safety.duress_on);
-    assert_eq!(set("864209", "731905"), real_answer);
+    assert_eq!(set("86420917", "73190582"), real_answer);
     assert!(app.snap().safety.duress_on, "the card offers only Turn off");
-    assert_eq!(set("864209", "550217"), real_answer);
+    assert_eq!(set("86420917", "55021783"), real_answer);
     assert!(app.snap().safety.duress_on);
-    assert!(crate::safety_tab::session_decoy(&app.dir, "550217").is_some());
-    assert!(crate::safety_tab::session_decoy(&app.dir, "731905").is_none());
+    assert!(crate::safety_tab::session_decoy(&app.dir, "55021783").is_some());
+    assert!(crate::safety_tab::session_decoy(&app.dir, "73190582").is_none());
     app.run(UserCommand::LockWallet);
 }

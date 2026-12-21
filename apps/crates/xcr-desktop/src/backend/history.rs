@@ -85,7 +85,8 @@ pub(super) fn count_the_safety_vault_from_now(history: &Path) {
     }
 }
 
-/// Writes down something the wallet did, in the current wallet's history.
+/// Writes down something the wallet did, in the current wallet's history, and refreshes the
+/// persistent activity list shown on the Activity screen.
 pub(crate) fn record_in_book(
     app_dir: &Path,
     state: &SharedUiState,
@@ -96,8 +97,58 @@ pub(crate) fn record_in_book(
     memo: &str,
 ) {
     let snap = read_state(state);
-    with_book(app_dir, snap.account_address, snap.active_mode, |b| {
+    let entries = with_book(app_dir, snap.account_address, snap.active_mode, |b| {
         b.record(seed, kind, amount, reference, memo);
+        let mut all = b.entries(seed);
+        all.reverse();
+        if all.len() > 500 {
+            all.truncate(500);
+        }
+        all
+    });
+    mutate_state(state, |st| {
+        st.activity_history = entries;
+    });
+}
+
+/// Reloads persistent encrypted activity entries from `AccountBook` (newest first) into the
+/// snapshot for the current wallet and network.
+pub(crate) fn load_activity_history_into_snapshot(
+    app_dir: &Path,
+    addr: Address,
+    mode: ActiveNetworkMode,
+    seed: &[u8; 32],
+    st: &mut super::snapshot::UiSnapshot,
+) {
+    let mut entries = with_book(app_dir, addr, mode, |b| b.entries(seed));
+    entries.reverse();
+    if entries.len() > 500 {
+        entries.truncate(500);
+    }
+    st.activity_history = entries;
+}
+
+pub(super) fn handle_refresh_activity_history(ctx: &CommandCtx<'_>) {
+    let Some(seed) = ctx
+        .unlocked_seed
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|z| *z.as_bytes())
+    else {
+        return;
+    };
+    let snap = read_state(ctx.state);
+    let app_dir = ctx.data_dir();
+    let mut entries = with_book(&app_dir, snap.account_address, snap.active_mode, |b| {
+        b.entries(&seed)
+    });
+    entries.reverse();
+    if entries.len() > 500 {
+        entries.truncate(500);
+    }
+    mutate_state(ctx.state, |st| {
+        st.activity_history = entries;
     });
 }
 

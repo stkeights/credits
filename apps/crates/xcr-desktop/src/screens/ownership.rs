@@ -39,7 +39,6 @@ use eframe::egui;
 use xcr_ui::{Icon, TextField, Tone, space};
 
 use crate::kit;
-use crate::nav::Screen;
 use crate::ownership_ui::{self, OwnershipUi};
 use crate::shell::Cx;
 
@@ -50,9 +49,8 @@ pub struct OwnershipScreenUi {
     proof: Option<Result<String, String>>,
 }
 
-pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OwnershipScreenUi) {
-    let th = cx.th;
-    kit::page_header(ui, &th, "Ownership", Screen::Ownership.blurb(), |_| {});
+/// Renders the Ownership cards inside `Together > Ownership`.
+pub fn render_body(ui: &mut egui::Ui, cx: &mut Cx, st: &mut OwnershipScreenUi) {
     ownership_ui::render_deeds_and_endorsements(ui, cx, &mut st.inner);
     kit::split(
         ui,

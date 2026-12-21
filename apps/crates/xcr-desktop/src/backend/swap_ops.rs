@@ -46,8 +46,9 @@ use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{decode_hex_32, parse_decimal_xcr};
 use xcr_wallet::atomic_swaps::{
-    HtlcView, StoredSwapSecret, claim_htlc, claimable_htlcs, load_swap_secrets, lock_htlc,
-    post_cross_chain_offer, refund_htlc,
+    HtlcView, StoredSwapSecret, claim_htlc, claimable_htlcs, cli_accept_swap_offer_with_keypair,
+    cli_cancel_swap_offer_with_keypair, load_swap_secrets, lock_htlc, post_cross_chain_offer,
+    refund_htlc,
 };
 use xcr_wallet::cli_htlc_claim;
 use xcr_wallet::fiat_escrow::SwapBoard;
@@ -72,7 +73,7 @@ const EXPECTATIONS_FILE: &str = "swap_expectations.txt";
 pub(crate) struct ExpectedSwapClaim {
     pub owner: Address,
     pub mode: ActiveNetworkMode,
-    pub min_xcr_bits: u64,
+    pub min_xcr_bits: u128,
 }
 
 static EXPECTED_SWAP_CLAIMS: Mutex<BTreeMap<Hash32, ExpectedSwapClaim>> =
@@ -136,7 +137,7 @@ fn load_expectations_file(
         let Some(hl) = decode_hex_32(parts[0]).map(Hash32) else {
             continue;
         };
-        let Ok(min_xcr_bits) = parts[3].parse::<u64>() else {
+        let Ok(min_xcr_bits) = parts[3].parse::<u128>() else {
             continue;
         };
         if min_xcr_bits > 0 {
@@ -158,7 +159,7 @@ fn record_expected_claim(
     hashlock: Hash32,
     owner: Address,
     mode: ActiveNetworkMode,
-    min_xcr_bits: u64,
+    min_xcr_bits: u128,
 ) {
     if min_xcr_bits == 0 {
         return;
@@ -261,7 +262,7 @@ pub(super) fn handle_post_cross_chain_offer(cmd: UserCommand, ctx: &CommandCtx<'
             return;
         }
         let ep = ctx.wallet_rpc_endpoint(mode);
-        let (secret, res) = post_cross_chain_offer(
+        let (secret, res) = match post_cross_chain_offer(
             &scoped_dir,
             &seed,
             xcr_amt,
@@ -269,7 +270,15 @@ pub(super) fn handle_post_cross_chain_offer(cmd: UserCommand, ctx: &CommandCtx<'
             &counter_amount,
             timelock_secs,
             ep,
-        );
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                mutate_state(state, |st| {
+                    set_toast(st, format!("Couldn't save swap secret: {e}"), false);
+                });
+                return;
+            }
+        };
         record_expected_claim(&scoped_dir, secret.hashlock, owner, mode, xcr_amt.bits());
         let addr = mutate_state(state, |st| {
             if !st.locked && st.account_address == owner && st.active_mode == mode {
@@ -306,6 +315,60 @@ pub(super) fn handle_post_cross_chain_offer(cmd: UserCommand, ctx: &CommandCtx<'
             Err(e) => mutate_state(state, |st| set_toast(st, format!("{e}"), false)),
         }
     }
+}
+
+pub(super) fn handle_accept_swap_offer(offer_id: Hash32, ctx: &CommandCtx<'_>) {
+    let ep = ctx.wallet_rpc_endpoint(read_state(ctx.state).active_mode);
+    accept_swap_offer_at(offer_id, ep, ctx);
+}
+
+fn accept_swap_offer_at(offer_id: Hash32, ep: SocketAddr, ctx: &CommandCtx<'_>) {
+    let Some(seed) = ctx
+        .unlocked_seed
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|z| *z.as_bytes())
+    else {
+        mutate_state(ctx.state, |st| set_toast(st, "Unlock wallet first.", false));
+        return;
+    };
+    let snap = read_state(ctx.state);
+    let pin_wallet = ctx.handle_pin_wallet_path();
+    let (taker, mut taker_kp, _) =
+        xcr_wallet::key_change::active_account_for_wallet(Some(&pin_wallet), &seed);
+    let res = cli_accept_swap_offer_with_keypair(taker, &mut taker_kp, offer_id, ep);
+    show_htlc_receipt(res, "Swap offer accepted.", &snap, ep, ctx.state);
+}
+
+pub(super) fn handle_cancel_swap_offer(offer_id: Hash32, ctx: &CommandCtx<'_>) {
+    let ep = ctx.wallet_rpc_endpoint(read_state(ctx.state).active_mode);
+    cancel_swap_offer_at(offer_id, ep, ctx);
+}
+
+fn cancel_swap_offer_at(offer_id: Hash32, ep: SocketAddr, ctx: &CommandCtx<'_>) {
+    let Some(seed) = ctx
+        .unlocked_seed
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|z| *z.as_bytes())
+    else {
+        mutate_state(ctx.state, |st| set_toast(st, "Unlock wallet first.", false));
+        return;
+    };
+    let snap = read_state(ctx.state);
+    let pin_wallet = ctx.handle_pin_wallet_path();
+    let (maker, mut maker_kp, _) =
+        xcr_wallet::key_change::active_account_for_wallet(Some(&pin_wallet), &seed);
+    let res = cli_cancel_swap_offer_with_keypair(maker, &mut maker_kp, offer_id, ep);
+    show_htlc_receipt(
+        res,
+        "Swap offer cancelled. Your XCR is back in your wallet.",
+        &snap,
+        ep,
+        ctx.state,
+    );
 }
 
 pub(super) fn handle_lock_cross_chain_htlc(cmd: UserCommand, ctx: &CommandCtx<'_>) {
@@ -510,7 +573,7 @@ pub(super) fn refresh_swaps_and_fiat_snapshot(
 mod tests {
     use super::*;
 
-    fn sample_htlc(recipient: Address, hashlock: Hash32, bits: u64) -> HtlcView {
+    fn sample_htlc(recipient: Address, hashlock: Hash32, bits: u128) -> HtlcView {
         HtlcView {
             escrow_id: Hash32([1; 32]),
             sender: Address([2; 32]),
@@ -585,5 +648,130 @@ mod tests {
             true,
             &expected
         ));
+    }
+
+    #[test]
+    fn accept_and_cancel_swap_offer_commands_roundtrip_via_mock_node() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint, NodeRpcRequest};
+        use xcr_sdk::ZeroizingSeed;
+
+        let mut ep = DatagramEndpoint::bind_loopback(0xc751, Duration::from_millis(80)).unwrap();
+        let node_addr = ep.local_addr();
+        let port = node_addr.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let saw_accept = Arc::new(AtomicUsize::new(0));
+        let saw_cancel = Arc::new(AtomicUsize::new(0));
+        let sa = Arc::clone(&saw_accept);
+        let sc = Arc::clone(&saw_cancel);
+        let offer_id = Hash32::from_bytes([0x6b; 32]);
+
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::AcceptSwapOffer {
+                        offer_id: oid,
+                        signature_bytes,
+                        ..
+                    } => {
+                        assert_eq!(oid, offer_id);
+                        assert!(!signature_bytes.is_empty());
+                        sa.fetch_add(1, Ordering::Relaxed);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: oid,
+                            amount: Amount::ZERO,
+                            new_state_root: Hash32::ZERO,
+                            message: "offer accepted".into(),
+                        }
+                    }
+                    NodeRpcRequest::CancelSwapOffer {
+                        offer_id: oid,
+                        signature_bytes,
+                        ..
+                    } => {
+                        assert_eq!(oid, offer_id);
+                        assert!(!signature_bytes.is_empty());
+                        sc.fetch_add(1, Ordering::Relaxed);
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: oid,
+                            amount: Amount::ZERO,
+                            new_state_root: Hash32::ZERO,
+                            message: "offer cancelled".into(),
+                        }
+                    }
+                    NodeRpcRequest::GetSwapOffers => {
+                        NodeRpcResponse::SwapOfferList { offers: vec![] }
+                    }
+                    NodeRpcRequest::GetHtlcs => NodeRpcResponse::HtlcList { escrows: vec![] },
+                    _ => NodeRpcResponse::Error("unexpected".into()),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_desk_c18_swap_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
+        let mode = ActiveNetworkMode::PracticeTestnet;
+        xcr_wallet::set_cli_network(mode.network());
+        let seed = ZeroizingSeed::new([0x71u8; 32]);
+        let unlocked = super::super::UnlockedSeed::new(seed, mode.network());
+        let state = Arc::new(Mutex::new(Arc::new(UiSnapshot {
+            active_mode: mode,
+            locked: false,
+            account_address: xcr_sdk::account_keypair(unlocked.as_bytes()).address(),
+            ..UiSnapshot::default()
+        })));
+        let unlocked_seed = Arc::new(Mutex::new(Some(unlocked)));
+        let bot_proxy_seed = Arc::new(Mutex::new(None));
+        let t_port = Arc::new(Mutex::new(Some(port)));
+        let m_port = Arc::new(Mutex::new(None));
+        let wallet_file = dir.join("wallet.dat");
+        let pubkey_cache_file = dir.join("public_identity.hex");
+        let ctx = CommandCtx {
+            real_app_dir: &dir,
+            state: &state,
+            unlocked_seed: &unlocked_seed,
+            bot_proxy_seed: &bot_proxy_seed,
+            t_port: &t_port,
+            m_port: &m_port,
+            wallet_file: &wallet_file,
+            pubkey_cache_file: &pubkey_cache_file,
+        };
+
+        accept_swap_offer_at(offer_id, node_addr, &ctx);
+        assert!(
+            read_state(&state)
+                .toast
+                .as_ref()
+                .is_some_and(|(_, ok, _)| *ok)
+        );
+        cancel_swap_offer_at(offer_id, node_addr, &ctx);
+        assert!(
+            read_state(&state)
+                .toast
+                .as_ref()
+                .is_some_and(|(_, ok, _)| *ok)
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+        assert_eq!(saw_accept.load(Ordering::Relaxed), 1);
+        assert_eq!(saw_cancel.load(Ordering::Relaxed), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

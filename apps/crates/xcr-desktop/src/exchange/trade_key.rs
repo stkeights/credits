@@ -64,7 +64,7 @@ pub fn submit_proxy_dex_quote(
     asset_id: Hash32,
     is_sell: bool,
     units: u64,
-    price_bits: u64,
+    price_bits: u128,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let salt = random_salt16("XCR.DESKTOP.TRADE_KEY_QUOTE_SALT.V1");

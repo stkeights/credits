@@ -57,16 +57,15 @@ pub const ORDERS_A_DAY: u64 = 20;
 
 /// The network fee the bot attaches to every order: the smallest one, so its key may pay no
 /// more than that for an order.
-pub const BOT_FEE_BITS: u64 = MIN_BASE_FEE_BITS;
+pub const BOT_FEE_BITS: u128 = MIN_BASE_FEE_BITS;
 
 /// The buy and sell prices the bot quotes around the market price `mid_bits`, `half_bps`
 /// hundredths of a percent below and above it.
-pub fn quotes(mid_bits: u64, half_bps: u64) -> (u64, u64) {
-    let bid = ((u128::from(mid_bits) * 10_000u128.saturating_sub(u128::from(half_bps))) / 10_000)
-        .max(1) as u64;
-    let ask = ((u128::from(mid_bits) * (10_000 + u128::from(half_bps))) / 10_000)
-        .min(u128::from(u64::MAX)) as u64;
-    (bid, ask.max(bid + 1))
+pub fn quotes(mid_bits: u128, half_bps: u64) -> (u128, u128) {
+    let bid =
+        (mid_bits.saturating_mul(10_000u128.saturating_sub(u128::from(half_bps))) / 10_000).max(1);
+    let ask = mid_bits.saturating_mul(10_000 + u128::from(half_bps)) / 10_000;
+    (bid, ask.max(bid.saturating_add(1)))
 }
 
 /// The limits suggested for the bot: it sells no lower and buys no higher than today's market
@@ -74,7 +73,7 @@ pub fn quotes(mid_bits: u64, half_bps: u64) -> (u64, u64) {
 /// size, for [`ORDERS_A_DAY`] orders a day at the smallest fee. A buy limit equal to the sell
 /// limit is the widest core allows (`B <= S`), which leaves the bot the most room before the
 /// price moves outside them.
-pub fn suggested_band(asset_id: Hash32, mid_bits: u64, units_per_side: u64) -> TradeKeyBand {
+pub fn suggested_band(asset_id: Hash32, mid_bits: u128, units_per_side: u64) -> TradeKeyBand {
     let per_order = units_per_side.max(1);
     TradeKeyBand {
         asset_id,
@@ -83,20 +82,28 @@ pub fn suggested_band(asset_id: Hash32, mid_bits: u64, units_per_side: u64) -> T
         max_units_per_order: Some(per_order),
         max_units_per_day: per_order.saturating_mul(ORDERS_A_DAY),
         max_fee_bits_per_order: BOT_FEE_BITS,
-        max_fee_bits_per_day: BOT_FEE_BITS * ORDERS_A_DAY,
+        max_fee_bits_per_day: BOT_FEE_BITS.saturating_mul(u128::from(ORDERS_A_DAY)),
     }
 }
 
 /// The lowest and highest market price at which both of the bot's orders fit `band`: its sell
 /// order is no lower than the band's sell limit and its buy order no higher than its buy limit.
 /// `None` when no price fits both.
-pub fn working_range(band: &TradeKeyBand, half_bps: u64) -> Option<(u64, u64)> {
+pub fn working_range(band: &TradeKeyBand, half_bps: u64) -> Option<(u128, u128)> {
     let h = u128::from(half_bps.min(9_999));
     // The ask is mid * (1 + h) rounded down: at least the sell limit once mid reaches this.
-    let low = (u128::from(band.min_sell_price_bits) * 10_000).div_ceil(10_000 + h);
+    let low = band
+        .min_sell_price_bits
+        .saturating_mul(10_000)
+        .div_ceil(10_000 + h);
     // The bid is mid * (1 - h) rounded down: at most the buy limit up to this mid.
-    let high = ((u128::from(band.max_buy_price_bits) + 1) * 10_000 - 1) / (10_000 - h);
-    let (low, high) = (low.max(1) as u64, high.min(u128::from(u64::MAX)) as u64);
+    let high = band
+        .max_buy_price_bits
+        .saturating_add(1)
+        .saturating_mul(10_000)
+        .saturating_sub(1)
+        / (10_000 - h);
+    let (low, high) = (low.max(1), high);
     let fits = |mid| fits_band(band, mid, half_bps).is_some();
     // Rounding at a tiny price can move an edge by a bit; the range shown is one the bot works in.
     let low = (low..=high.min(low.saturating_add(2))).find(|m| fits(*m))?;
@@ -107,7 +114,7 @@ pub fn working_range(band: &TradeKeyBand, half_bps: u64) -> Option<(u64, u64)> {
 }
 
 /// The bot's two prices at market price `mid_bits`, when both fit `band`.
-pub fn fits_band(band: &TradeKeyBand, mid_bits: u64, half_bps: u64) -> Option<(u64, u64)> {
+pub fn fits_band(band: &TradeKeyBand, mid_bits: u128, half_bps: u64) -> Option<(u128, u128)> {
     let (bid, ask) = quotes(mid_bits, half_bps);
     (bid <= band.max_buy_price_bits && ask >= band.min_sell_price_bits).then_some((bid, ask))
 }
@@ -120,7 +127,7 @@ pub fn check_order(
     usage: &TradeKeyUsage,
     is_sell: bool,
     units: u64,
-    price_bits: u64,
+    price_bits: u128,
     now_unix: u64,
 ) -> Result<TradeKeyUsage, TradeKeyOrderError> {
     check_trade_key_order_with_caps(
@@ -153,7 +160,7 @@ pub struct BotLimitsForm {
 impl BotLimitsForm {
     /// Fills the fields with [`suggested_band`] while the person hasn't changed them. With no
     /// market price there is nothing to suggest, and the price fields are left for the person.
-    pub fn follow_suggestion(&mut self, asset_id: Hash32, mid: Option<u64>, units_per_side: u64) {
+    pub fn follow_suggestion(&mut self, asset_id: Hash32, mid: Option<u128>, units_per_side: u64) {
         if self.edited {
             return;
         }
@@ -201,7 +208,7 @@ impl BotLimitsForm {
             max_units_per_order: Some(per_order),
             max_units_per_day,
             max_fee_bits_per_order: BOT_FEE_BITS,
-            max_fee_bits_per_day: BOT_FEE_BITS.saturating_mul(orders_a_day),
+            max_fee_bits_per_day: BOT_FEE_BITS.saturating_mul(u128::from(orders_a_day)),
         };
         band.validate()
             .map_err(|e| String::from(crate::payments_tab::band_problem(e)))?;
@@ -282,17 +289,18 @@ mod tests {
 
     #[test]
     fn the_form_follows_the_market_until_the_person_types_and_says_what_is_missing() {
+        let m = xcr_primitives::BITS_PER_CREDIT / 1_000_000;
         let mut f = BotLimitsForm::default();
-        f.follow_suggestion(SUN, Some(750_000), 5);
+        f.follow_suggestion(SUN, Some(750_000 * m), 5);
         assert_eq!((f.sell.as_str(), f.buy.as_str()), ("0.75", "0.75"));
         assert_eq!(f.units_day, "100");
-        assert_eq!(f.band(SUN, 5).unwrap(), suggested_band(SUN, 750_000, 5));
-        f.follow_suggestion(SUN, Some(800_000), 5);
+        assert_eq!(f.band(SUN, 5).unwrap(), suggested_band(SUN, 750_000 * m, 5));
+        f.follow_suggestion(SUN, Some(800_000 * m), 5);
         assert_eq!(f.sell, "0.8");
 
         f.edited = true;
         f.buy = String::from("0.9");
-        f.follow_suggestion(SUN, Some(700_000), 5);
+        f.follow_suggestion(SUN, Some(700_000 * m), 5);
         assert_eq!(f.sell, "0.8", "a typed value stays");
         assert_eq!(
             f.band(SUN, 5).unwrap_err(),

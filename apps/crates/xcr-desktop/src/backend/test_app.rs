@@ -47,7 +47,7 @@ use super::{SharedUiState, UiSnapshot, UserCommand, read_state};
 use crate::safety_tab::SafetyCommand;
 
 pub(super) const PASSWORD: &str = "correct horse battery";
-pub(super) const PIN: &str = "258046";
+pub(super) const PIN: &str = "25804619";
 
 /// One app folder and the command thread's shared state.
 pub(super) struct App {
@@ -63,7 +63,7 @@ impl App {
     pub(super) fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("xcr-desk-sos-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
         Self {
             dir,
             state: Arc::new(Mutex::new(Arc::new(UiSnapshot::default()))),

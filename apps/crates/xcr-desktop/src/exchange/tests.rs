@@ -66,7 +66,7 @@ fn smart_router_preview_picks_best_venue_between_amm_and_orderbook() {
             asset_id,
             is_sell_asset: true,
             remaining_units: 20,
-            price_bits_per_unit: 800_000, // 0.80 XCR cheap Ask on book!
+            price_bits_per_unit: xcr_primitives::BITS_PER_CHIP * 80, // 0.80 XCR cheap Ask on book!
             escrowed_xcr: Amount::ZERO,
         }],
         price_feeds: Vec::new(),
@@ -79,7 +79,8 @@ fn smart_router_preview_picks_best_venue_between_amm_and_orderbook() {
     // Buying with 8.00 XCR:
     // - Orderbook @ 0.80 XCR/unit gives 10 USDX!
     // - The pool (100 XCR / 100 USDX) gives (100 * 8_000_000 * 997) / (100_000_000*1000 + 8_000_000*997) = 7 USDX!
-    let buy_q = snap.quote_best_price_swap(&asset_id, true, 8_000_000, 100);
+    let eight_xcr = 8 * xcr_primitives::BITS_PER_CREDIT;
+    let buy_q = snap.quote_best_price_swap(&asset_id, true, eight_xcr, 100);
     assert_eq!(buy_q.orderbook_out, 10);
     assert_eq!(buy_q.amm_out, 7);
     assert_eq!(buy_q.best_out, 10);
@@ -88,7 +89,7 @@ fn smart_router_preview_picks_best_venue_between_amm_and_orderbook() {
     // Remove the cheap order book ask, and the pool wins.
     snap.orders.clear();
     snap.rebuild_derived_caches();
-    let buy_amm = snap.quote_best_price_swap(&asset_id, true, 8_000_000, 100);
+    let buy_amm = snap.quote_best_price_swap(&asset_id, true, eight_xcr, 100);
     assert_eq!(buy_amm.best_out, 7);
     assert_eq!(buy_amm.venue, BestPriceVenue::LiquidityPool);
 }

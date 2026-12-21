@@ -39,9 +39,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, VaultDepositWire, VaultInfoWire, VaultQueueWire};
-use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS, PendingWithdrawal};
+use xcr_primitives::{Address, Amount, ChainDomain, MIN_BASE_FEE_BITS, PendingWithdrawal};
 use xcr_sdk::{
-    AccountBook, account_keypair, parse_decimal_xcr, sign_vault_owner, vault_deposit_digest,
+    AccountBook, parse_decimal_xcr, sign_vault_owner, vault_deposit_digest,
     vault_queue_withdrawal_digest,
 };
 
@@ -300,6 +300,77 @@ pub(crate) fn probe_device_wots_guardian<'a>(
     (ctx, ready)
 }
 
+/// Builds and signs a contract [`NodeRpcRequest`] whose fee is guaranteed to satisfy
+/// `xcr_state_transition::consensus_dispatch::weight_scaled_fee` at `base_fee_bits` (including
+/// post-lattice `SLH-DSA-256s` `0x07` ~30 KB signatures).
+fn build_weighted_vault_request(
+    base_fee_bits: u128,
+    mut build: impl FnMut(Amount) -> NodeRpcRequest,
+) -> (NodeRpcRequest, Amount) {
+    let mut fee = Amount::from_bits(base_fee_bits);
+    for _ in 0..3 {
+        let req = build(fee);
+        let needed =
+            xcr_state_transition::consensus_dispatch::weight_scaled_fee(&req, base_fee_bits);
+        if fee >= needed {
+            return (req, fee);
+        }
+        fee = needed;
+    }
+    let req = build(fee);
+    (req, fee)
+}
+
+fn build_vault_deposit_request(
+    chain: &ChainDomain,
+    owner: Address,
+    kp: &mut xcr_crypto::Keypair,
+    amount: Amount,
+    timelock_ms: u64,
+    salt: [u8; 16],
+) -> (NodeRpcRequest, Amount) {
+    let owner_pubkey = kp.public_key();
+    build_weighted_vault_request(MIN_BASE_FEE_BITS, |fee| {
+        let tx_id = vault_deposit_digest(chain, &owner, amount, timelock_ms, fee, &salt);
+        let sig = sign_vault_owner(kp, &tx_id);
+        NodeRpcRequest::VaultDeposit(VaultDepositWire {
+            tx_id,
+            owner,
+            owner_pubkey,
+            amount,
+            timelock_ms,
+            fee,
+            salt,
+            sig,
+        })
+    })
+}
+
+fn build_vault_queue_request(
+    chain: &ChainDomain,
+    owner: Address,
+    kp: &mut xcr_crypto::Keypair,
+    destination: Address,
+    amount: Amount,
+    salt: [u8; 16],
+) -> (NodeRpcRequest, Amount) {
+    let owner_pubkey = kp.public_key();
+    build_weighted_vault_request(MIN_BASE_FEE_BITS, |fee| {
+        let tx_id = vault_queue_withdrawal_digest(chain, &owner, &destination, amount, fee, &salt);
+        let sig = sign_vault_owner(kp, &tx_id);
+        NodeRpcRequest::VaultQueueWithdrawal(VaultQueueWire {
+            tx_id,
+            owner,
+            owner_pubkey,
+            destination,
+            amount,
+            fee,
+            salt,
+            sig,
+        })
+    })
+}
+
 pub(super) fn handle_vault_deposit(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let CommandCtx {
         state,
@@ -327,8 +398,19 @@ pub(super) fn handle_vault_deposit(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         });
         return;
     };
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let snap = read_state(state);
+    let mode = snap.active_mode;
+    let owner = snap.account_address;
+    let primary = ctx.wallet_rpc_endpoint(mode);
+    let fallback = fallback_rpc_endpoint(mode);
+    // Build and sign ONCE with a single salt so a UDP timeout fallback never double-deposits.
+    let pin_wallet = app_dir.join("wallet.dat");
+    let (_, mut kp, _) =
+        xcr_wallet::key_change::active_account_for_wallet(Some(&pin_wallet), &seed);
+    let timelock_ms = xcr_sdk::DEFAULT_SAFETY_VAULT_TIMELOCK_MS;
+    let salt = xcr_crypto::os_random_16();
+    let (req, fee) =
+        build_vault_deposit_request(&mode.chain_domain(), owner, &mut kp, amt, timelock_ms, salt);
     if amt.saturating_add(fee) > snap.available_wallet_balance() {
         mutate_state(state, |st| {
             set_toast(
@@ -339,26 +421,6 @@ pub(super) fn handle_vault_deposit(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         });
         return;
     }
-    let mode = snap.active_mode;
-    let owner = snap.account_address;
-    let primary = ctx.wallet_rpc_endpoint(mode);
-    let fallback = fallback_rpc_endpoint(mode);
-    // Build and sign ONCE with a single salt so a UDP timeout fallback never double-deposits.
-    let mut kp = account_keypair(&seed);
-    let timelock_ms = xcr_sdk::DEFAULT_SAFETY_VAULT_TIMELOCK_MS;
-    let salt = xcr_crypto::os_random_16();
-    let tx_id = vault_deposit_digest(&mode.chain_domain(), &owner, amt, timelock_ms, fee, &salt);
-    let sig = sign_vault_owner(&mut kp, &tx_id);
-    let req = NodeRpcRequest::VaultDeposit(VaultDepositWire {
-        tx_id,
-        owner,
-        owner_pubkey: kp.public_key(),
-        amount: amt,
-        timelock_ms,
-        fee,
-        salt,
-        sig,
-    });
     let timeout = std::time::Duration::from_secs(5);
     let res = xcr_p2p::rpc_call(primary, &req, timeout)
         .or_else(|_| xcr_p2p::rpc_call(fallback, &req, timeout));
@@ -449,10 +511,20 @@ pub(crate) fn submit_vault_queue_withdraw(
     }
     let mode = snap.active_mode;
     let owner = snap.account_address;
+    let pin_wallet = app_dir.join("wallet.dat");
     let dest = match destination_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw_dest) => match xcr_wallet::cli_resolve_account_address(raw_dest, primary)
-            .or_else(|_| xcr_wallet::cli_resolve_account_address(raw_dest, fallback))
-        {
+        Some(raw_dest) => match xcr_wallet::cli_resolve_account_address_for_wallet(
+            Some(&pin_wallet),
+            raw_dest,
+            primary,
+        )
+        .or_else(|_| {
+            xcr_wallet::cli_resolve_account_address_for_wallet(
+                Some(&pin_wallet),
+                raw_dest,
+                fallback,
+            )
+        }) {
             Ok(a) => a,
             Err(e) => {
                 mutate_state(state, |st| {
@@ -463,22 +535,12 @@ pub(crate) fn submit_vault_queue_withdraw(
         },
         None => owner,
     };
-    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     // Build and sign ONCE with a single salt so a UDP timeout fallback never double-queues.
-    let mut kp = account_keypair(&seed);
+    let (_, mut kp, _) =
+        xcr_wallet::key_change::active_account_for_wallet(Some(&pin_wallet), &seed);
     let salt = xcr_crypto::os_random_16();
-    let tx_id = vault_queue_withdrawal_digest(&mode.chain_domain(), &owner, &dest, amt, fee, &salt);
-    let sig = sign_vault_owner(&mut kp, &tx_id);
-    let req = NodeRpcRequest::VaultQueueWithdrawal(VaultQueueWire {
-        tx_id,
-        owner,
-        owner_pubkey: kp.public_key(),
-        destination: dest,
-        amount: amt,
-        fee,
-        salt,
-        sig,
-    });
+    let (req, fee) =
+        build_vault_queue_request(&mode.chain_domain(), owner, &mut kp, dest, amt, salt);
     let timeout = std::time::Duration::from_secs(5);
     let res = xcr_p2p::rpc_call(primary, &req, timeout)
         .or_else(|_| xcr_p2p::rpc_call(fallback, &req, timeout));
@@ -647,7 +709,7 @@ pub(super) fn handle_vault_emergency_undo(id: u64, ctx: &CommandCtx<'_>) {
 #[cfg(test)]
 mod tests {
     use xcr_p2p::VaultInfoWire;
-    use xcr_primitives::{Address, Amount, PendingWithdrawal};
+    use xcr_primitives::{Address, Amount, BITS_PER_CREDIT, PendingWithdrawal};
     use xcr_sdk::{AccountBook, KIND_RECEIVED};
 
     use super::{SeenPending, observe_in, record_vault_fee, returned_home};
@@ -661,7 +723,7 @@ mod tests {
     const MODE: ActiveNetworkMode = ActiveNetworkMode::PracticeTestnet;
 
     fn xcr(n: u64) -> Amount {
-        Amount::from_bits(n * 1_000_000)
+        Amount::from_bits(u128::from(n) * BITS_PER_CREDIT)
     }
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -720,7 +782,10 @@ mod tests {
         let shop = Address::from_bytes([2; 32]);
         let fee = Amount::from_bits(1_000);
         let now_ms = now_secs() * 1_000;
-        let less = |a: Amount, n: u64| a.checked_sub(Amount::from_bits(1_000 * n)).unwrap();
+        let less = |a: Amount, n: u64| {
+            a.checked_sub(Amount::from_bits(1_000 * u128::from(n)))
+                .unwrap()
+        };
 
         // 100 XCR in the Account, nothing in the Safety Vault.
         let empty = wire(me, Amount::ZERO, &[], now_ms);
@@ -826,7 +891,7 @@ mod tests {
         let history = dir.join("history-me-practice.dat");
         let me = Address::from_bytes([3; 32]);
         // The last reading from before counted the Account alone: 60 XCR, with 40 in the vault.
-        std::fs::create_dir_all(&dir).unwrap();
+        xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
         std::fs::write(
             history.with_extension("balance"),
             xcr(60).bits().to_string(),
@@ -867,5 +932,72 @@ mod tests {
         // The node paid out the one home and the shop's; the cooling one was cancelled.
         let after = wire(me, xcr(5), &[], now_ms);
         assert_eq!(returned_home(&before, &after, me), xcr(40));
+    }
+
+    #[test]
+    fn slh_dsa_256s_vault_ops_cover_canonical_weight_scaled_fee_floor() {
+        use super::{
+            MIN_BASE_FEE_BITS, NodeRpcRequest, build_vault_deposit_request,
+            build_vault_queue_request,
+        };
+        let chain = xcr_consensus::NetworkProfile::TestnetBeta.chain_domain();
+        let owner = Address::from_bytes([0x51u8; 32]);
+        let dest = Address::from_bytes([0x52u8; 32]);
+        let mut kp =
+            xcr_sdk::account_keypair_for_scheme(&SEED, xcr_crypto::SignatureScheme::SlhDsa256s)
+                .expect("SLH-DSA-256s keypair");
+        let salt = [0x99u8; 16];
+
+        let (dep_req, dep_fee) = build_vault_deposit_request(
+            &chain,
+            owner,
+            &mut kp,
+            xcr(10),
+            xcr_sdk::DEFAULT_SAFETY_VAULT_TIMELOCK_MS,
+            salt,
+        );
+        let dep_min = xcr_state_transition::consensus_dispatch::weight_scaled_fee(
+            &dep_req,
+            MIN_BASE_FEE_BITS,
+        );
+        assert!(dep_fee >= dep_min);
+        assert!(
+            dep_fee.bits() > MIN_BASE_FEE_BITS * 12,
+            "SLH-DSA-256s (~30 KB sig) must exceed baseline hybrid fee"
+        );
+        let NodeRpcRequest::VaultDeposit(ref wire_dep) = dep_req else {
+            panic!("expected VaultDeposit");
+        };
+        assert_eq!(wire_dep.fee, dep_fee);
+        assert!(
+            xcr_crypto::verify_agile_signature_bytes(
+                &wire_dep.owner_pubkey,
+                wire_dep.tx_id.as_bytes(),
+                &wire_dep.sig,
+                None,
+                None,
+            )
+            .is_ok()
+        );
+
+        let (q_req, q_fee) = build_vault_queue_request(&chain, owner, &mut kp, dest, xcr(5), salt);
+        let q_min =
+            xcr_state_transition::consensus_dispatch::weight_scaled_fee(&q_req, MIN_BASE_FEE_BITS);
+        assert!(q_fee >= q_min);
+        assert!(q_fee.bits() > MIN_BASE_FEE_BITS * 12);
+        let NodeRpcRequest::VaultQueueWithdrawal(ref wire_q) = q_req else {
+            panic!("expected VaultQueueWithdrawal");
+        };
+        assert_eq!(wire_q.fee, q_fee);
+        assert!(
+            xcr_crypto::verify_agile_signature_bytes(
+                &wire_q.owner_pubkey,
+                wire_q.tx_id.as_bytes(),
+                &wire_q.sig,
+                None,
+                None,
+            )
+            .is_ok()
+        );
     }
 }

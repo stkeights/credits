@@ -48,7 +48,7 @@ use crate::lightning::{LightningView, LnItem, Role, book_path};
 const NET: ActiveNetworkMode = ActiveNetworkMode::PracticeTestnet;
 
 fn xcr(whole: u64) -> Amount {
-    Amount::from_credits(whole).unwrap()
+    Amount::from_credits(u128::from(whole)).unwrap()
 }
 
 fn run(app: &App, c: LightningCommand) -> String {

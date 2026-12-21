@@ -79,6 +79,12 @@ pub struct SecurityUi {
     pub plate: super::plate::PlateUi,
     pub move_ui: MoveUi,
     pub safety: crate::safety_tab::SafetyUi,
+    /// Post-quantum account key rotation & FORS escape key.
+    pub key_rotation: crate::key_rotation_tab::KeyRotationUi,
+    /// Multisig accounts (`m`-of-`n`).
+    pub multisig: crate::multisig_tab::MultisigUi,
+    /// Air-gapped cold signing and watch-only (`xcrwatch1:`).
+    pub cold_sign: crate::cold_sign_tab::ColdSignUi,
 }
 
 impl SecurityUi {
@@ -120,7 +126,7 @@ type Safeguard = (&'static str, Icon, Screen, usize, &'static str);
 /// Every safeguard, grouped by what a person is trying to do (recognition over recall: the
 /// choice is first "what for", then "which"). The same in every session: what is listed never
 /// depends on what is set up (`backend/sos.rs`).
-pub const SAFEGUARDS: [(&str, &[Safeguard]); 3] = [
+pub const SAFEGUARDS: [(&str, &[Safeguard]); 4] = [
     (
         "Everyday payments",
         &[
@@ -155,8 +161,15 @@ pub const SAFEGUARDS: [(&str, &[Safeguard]); 3] = [
         ],
     ),
     (
-        "Savings and heirs",
+        "Vault and heirs",
         &[
+            (
+                "Safety Vault",
+                Icon::Vault,
+                Screen::Security,
+                security::SAVINGS,
+                "Savings that take 24 hours to leave, so a theft can be stopped",
+            ),
             (
                 "Legacy plan",
                 Icon::Family,
@@ -178,14 +191,31 @@ pub const SAFEGUARDS: [(&str, &[Safeguard]); 3] = [
                 security::SAVINGS,
                 "Split your recovery phrase between people you trust",
             ),
-            // The vault itself is on Grow (`docs/DESIGN.md` §7); listed here too because it is
-            // a safeguard, and the row says where it leads.
+        ],
+    ),
+    (
+        "Keys and cold sign",
+        &[
             (
-                "Safety Vault",
-                Icon::Vault,
-                Screen::Grow,
-                0,
-                "On Grow: savings that take 24 hours to leave, so a theft can be stopped",
+                crate::key_rotation_tab::TITLE,
+                Icon::Key,
+                Screen::Security,
+                security::KEYS,
+                "Rotate to ML-DSA-87 or SLH-DSA-256s and register a FORS escape key",
+            ),
+            (
+                crate::multisig_tab::TITLE,
+                Icon::Together,
+                Screen::Security,
+                security::KEYS,
+                "Create m-of-n shared custody accounts and combine member shares",
+            ),
+            (
+                crate::cold_sign_tab::TITLE,
+                Icon::Security,
+                Screen::Security,
+                security::KEYS,
+                "Air-gapped offline signing and xcrwatch1: watch-only auditing",
             ),
         ],
     ),
@@ -228,6 +258,7 @@ pub fn show(
     ui: &mut egui::Ui,
     cx: &mut Cx,
     st: &mut SecurityUi,
+    grow: &mut super::grow::GrowUi,
     family: &mut crate::family_tab::FamilyUi,
 ) {
     let th = cx.th;
@@ -243,7 +274,7 @@ pub fn show(
                     .icon(Icon::Lock)
                     .compact()
                     .show(ui, &th)
-                    .on_hover_text("Lock (Ctrl+L)")
+                    .on_hover_text(format!("Lock ({})", crate::nav::shortcut_label("L")))
                     .clicked()
             {
                 cx.send(UserCommand::LockWallet);
@@ -264,7 +295,21 @@ pub fn show(
             crate::safety_tab::render_payments(ui, cx.snap, pal, &mut st.safety, tx);
         }
         security::SAVINGS => {
+            super::grow::render_vault_section(ui, cx, grow, family);
             crate::safety_tab::render_savings(ui, cx.snap, pal, &mut st.safety, tx);
+        }
+        security::KEYS => {
+            kit::split(
+                ui,
+                &mut (&mut *cx, &mut *st),
+                |ui, (cx, st)| {
+                    crate::key_rotation_tab::render(ui, cx, &mut st.key_rotation);
+                    crate::multisig_tab::render(ui, cx, &mut st.multisig);
+                },
+                |ui, (cx, st)| {
+                    crate::cold_sign_tab::render(ui, cx, &mut st.cold_sign);
+                },
+            );
         }
         security::FAMILY => {
             crate::safety_tab::render_looked_after(ui, cx.snap, pal, &mut st.safety, tx);
@@ -319,11 +364,14 @@ fn safeguards(ui: &mut egui::Ui, cx: &mut Cx) {
                 }
             };
         if kit::wide(ui) {
-            kit::columns(ui, SAFEGUARDS.len(), |c| {
-                for (col, g) in c.iter_mut().zip(SAFEGUARDS) {
-                    group(col, g, &mut go);
-                }
-            });
+            for pair in SAFEGUARDS.chunks(2) {
+                kit::columns(ui, pair.len(), |c| {
+                    for (col, g) in c.iter_mut().zip(pair) {
+                        group(col, *g, &mut go);
+                    }
+                });
+                ui.add_space(space::SM);
+            }
         } else {
             for g in SAFEGUARDS {
                 group(ui, g, &mut go);

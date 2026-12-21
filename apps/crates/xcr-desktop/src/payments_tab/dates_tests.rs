@@ -145,7 +145,10 @@ fn dated(not_before_unix: u64) -> (PresignedTransferV2, String, String) {
 fn at_step(code: &str) -> PaymentsUi {
     let mut st = PaymentsUi::default();
     let mut send_box = code.to_owned();
-    assert_eq!(take_code_from_send_box(&mut st, &mut send_box), Some(3));
+    assert_eq!(
+        take_code_from_send_box(&mut st, &mut send_box),
+        Some(crate::nav::pay::MORE)
+    );
     assert!(send_box.is_empty());
     st
 }

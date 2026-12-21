@@ -32,25 +32,39 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Settings: appearance, privacy of figures, updates, keyboard shortcuts and licences.
+//! Settings: appearance (System / Light / Dark), accessibility (High contrast, Reduce motion),
+//! privacy of figures, updates, accurate keyboard shortcuts, licences, and Advanced wallet details.
 
 use eframe::egui;
 use xcr_ui::{Icon, StatusChip, TextRole, Tone, space};
 
-use crate::backend::UserCommand;
+use crate::backend::{ThemePreference, UserCommand};
 use crate::kit;
-use crate::nav::{self, Screen};
+use crate::nav::{self, SETTINGS_SEGMENTS, Screen};
 use crate::shell::Cx;
 use crate::updater::{APP_FULL_VERSION, APP_GIT_SHA, AutoUpdateStatus};
 
 #[derive(Default)]
 pub struct SettingsUi {
+    pub segment: usize,
     open_licence: Option<usize>,
 }
 
-pub fn show(ui: &mut egui::Ui, cx: &mut Cx, st: &mut SettingsUi) {
+pub fn show(
+    ui: &mut egui::Ui,
+    cx: &mut Cx,
+    st: &mut SettingsUi,
+    advanced: &mut super::advanced::AdvancedUi,
+) {
     let th = cx.th;
     kit::page_header(ui, &th, "Settings", Screen::Settings.blurb(), |_| {});
+    st.segment = st.segment.min(SETTINGS_SEGMENTS.len() - 1);
+    kit::segments(ui, &th, &mut st.segment, &SETTINGS_SEGMENTS);
+    ui.add_space(space::MD);
+    if st.segment == nav::settings::ADVANCED {
+        super::advanced::render_details(ui, cx, advanced);
+        return;
+    }
     kit::split(
         ui,
         &mut (&mut *cx, &mut *st),
@@ -70,21 +84,51 @@ fn appearance(ui: &mut egui::Ui, cx: &mut Cx) {
     let snap = cx.snap;
     kit::card(ui, &th, "Appearance and privacy", |ui| {
         kit::subheading(ui, &th, "Theme");
-        let mut sel = usize::from(snap.dark_mode);
-        if kit::segments(ui, &th, &mut sel, &["Light", "Dark"]).changed() {
-            cx.send(UserCommand::SetDarkMode(sel == 1));
+        let prefs = [
+            ThemePreference::System,
+            ThemePreference::Light,
+            ThemePreference::Dark,
+        ];
+        let mut sel = prefs
+            .iter()
+            .position(|p| *p == snap.theme_preference)
+            .unwrap_or(0);
+        if kit::segments(ui, &th, &mut sel, &["System", "Light", "Dark"]).changed() {
+            cx.send(UserCommand::SetThemePreference(prefs[sel]));
         }
         kit::divider(ui, &th);
-        let mut hide = snap.hide_figures;
+        let mut hc = snap.high_contrast;
         if kit::toggle_row(
             ui,
             &th,
-            &mut hide,
-            "Hide balances",
-            "Shows dots instead of amounts everywhere, for when others can see your screen. Ctrl+Shift+H.",
+            &mut hc,
+            "High contrast",
+            "Strengthens text and border contrast across light and dark themes.",
         )
         .changed()
         {
+            cx.send(UserCommand::SetHighContrast(hc));
+        }
+        kit::divider(ui, &th);
+        let mut rm = snap.reduce_motion;
+        if kit::toggle_row(
+            ui,
+            &th,
+            &mut rm,
+            "Reduce motion",
+            "Disables transition animations and spinning indicators (also follows your OS setting).",
+        )
+        .changed()
+        {
+            cx.send(UserCommand::SetReduceMotion(rm));
+        }
+        kit::divider(ui, &th);
+        let mut hide = snap.hide_figures;
+        let hide_detail = format!(
+            "Shows dots instead of amounts everywhere, for when others can see your screen. {}.",
+            nav::shift_shortcut_label("H")
+        );
+        if kit::toggle_row(ui, &th, &mut hide, "Hide balances", &hide_detail).changed() {
             cx.send(UserCommand::SetHideFigures(hide));
         }
     });
@@ -110,7 +154,6 @@ fn updates(ui: &mut egui::Ui, cx: &mut Cx) {
                 AutoUpdateStatus::Checking => {
                     StatusChip::new(Tone::Neutral, Icon::Refresh, "Checking").show(ui, &th);
                 }
-                // A check that failed is not "Up to date": say so, and why, below.
                 AutoUpdateStatus::Error(_) => {
                     StatusChip::new(Tone::Warning, Icon::Alert, "Not checked").show(ui, &th);
                 }
@@ -157,15 +200,28 @@ fn updates(ui: &mut egui::Ui, cx: &mut Cx) {
     });
 }
 
-/// Every keyboard shortcut, as the command palette lists them (§9).
+/// Every keyboard shortcut, accurately matching `Screen::ALL` and `nav::COMMANDS`.
 fn shortcuts(ui: &mut egui::Ui, cx: &mut Cx) {
     let th = cx.th;
     kit::card(ui, &th, "Keyboard shortcuts", |ui| {
-        kit::kv(ui, &th, "Search screens and actions", "Ctrl+K");
+        kit::kv(ui, &th, "Search screens and actions", nav::search_keycap());
         for c in nav::COMMANDS.iter().filter(|c| c.shortcut.is_some()) {
-            kit::kv(ui, &th, c.title, c.shortcut.unwrap_or_default());
+            let formatted = c
+                .shortcut
+                .map(nav::format_command_shortcut)
+                .unwrap_or_default();
+            kit::kv(ui, &th, c.title, &formatted);
         }
-        kit::kv(ui, &th, "Open Home … Node", "Ctrl+1 … Ctrl+9");
+        let first = Screen::ALL.first().map_or("Home", |s| s.label());
+        let last = Screen::ALL.last().map_or("Settings", |s| s.label());
+        let range_label = format!("Open {first} … {last}");
+        let keys_label = format!(
+            "{} … {}, {}",
+            nav::shortcut_label("1"),
+            nav::shortcut_label("9"),
+            nav::shortcut_label("0")
+        );
+        kit::kv(ui, &th, &range_label, &keys_label);
         kit::kv(ui, &th, "Confirm or submit", "Enter");
         kit::kv(ui, &th, "Close a dialog", "Esc");
         kit::kv(ui, &th, "Move between controls", "Tab, Shift+Tab");

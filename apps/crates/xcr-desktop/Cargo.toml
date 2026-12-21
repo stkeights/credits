@@ -14,6 +14,8 @@ workspace = true
 [dependencies]
 xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git" }
+xcr-state-transition = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-ponc = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git" }
 xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git" }

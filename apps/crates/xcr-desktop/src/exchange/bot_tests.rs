@@ -54,7 +54,7 @@ use super::view::ExchangeUiState;
 
 const SUN: Hash32 = Hash32([0x31; 32]);
 
-fn order(id: u8, sell: bool, price: u64) -> OrderbookRow {
+fn order(id: u8, sell: bool, price: u128) -> OrderbookRow {
     OrderbookRow {
         order_id: Hash32([id; 32]),
         maker: Address([0x99; 32]),

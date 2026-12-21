@@ -175,18 +175,20 @@ fn before_the_date_it_is_named_and_after_it_the_network_decides() {
 
 #[test]
 fn only_a_node_taking_shares_says_mainnet_is_open() {
-    let job = |open: bool| NodeRpcResponse::MiningJob {
-        epoch: EpochId(0),
-        epoch_seed: Hash32::ZERO,
-        min_cpu_zero_bits: 0,
-        scratchpad_words: 0,
-        rounds: 0,
-        ms_left_in_epoch: 0,
-        mining_open: open,
+    let telemetry = |open: bool| NodeRpcResponse::NetworkTelemetry {
+        epoch: EpochId(u64::from(open)),
+        circulating_supply: Amount::ZERO,
+        total_burned: Amount::ZERO,
+        finalized_tx_count: 0,
+        state_root: Hash32::ZERO,
+        validator_address: Address::ZERO,
+        connected_peers: 0,
+        active_miners: u32::from(open),
+        peers_seen_24h: 0,
     };
-    assert!(reply_says_mainnet_open(&job(true)));
-    // A node in genesis standby (or still catching up) isn't taking shares.
-    assert!(!reply_says_mainnet_open(&job(false)));
+    assert!(reply_says_mainnet_open(&telemetry(true)));
+    // A node in genesis standby (epoch 0, zero supply, zero miners) isn't open yet.
+    assert!(!reply_says_mainnet_open(&telemetry(false)));
     assert!(!reply_says_mainnet_open(&NodeRpcResponse::Error(
         "not offered".into()
     )));

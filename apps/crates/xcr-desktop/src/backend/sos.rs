@@ -178,7 +178,9 @@ impl Worker<'_> {
         let mut armed = ARMED.lock().unwrap();
         match seed {
             Some(seed) => {
-                let me = xcr_sdk::account_keypair(&seed).address();
+                let pin_wallet = self.handle_pin_wallet_path();
+                let me =
+                    xcr_wallet::key_change::active_account_for_wallet(Some(&pin_wallet), &seed).0;
                 let kit = self.sos_kit();
                 if armed.as_ref() != Some(&(me, kit.clone())) {
                     self.ensure_sos_covers();
@@ -337,7 +339,12 @@ impl Worker<'_> {
                 my_name,
                 tickets,
             } => {
-                let meta = match xcr_wallet::resolve_recipient_destination(None, to.trim(), ep) {
+                let pin_wallet = self.handle_pin_wallet_path();
+                let meta = match xcr_wallet::resolve_recipient_destination(
+                    Some(&pin_wallet),
+                    to.trim(),
+                    ep,
+                ) {
                     Ok((meta, ..)) => meta,
                     Err(e) => return self.fail(format!("Couldn't find {}: {e}", to.trim())),
                 };

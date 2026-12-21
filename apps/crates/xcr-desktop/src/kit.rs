@@ -250,15 +250,16 @@ pub fn plain_card<R>(ui: &mut Ui, th: &Theme, add: impl FnOnce(&mut Ui) -> R) ->
     out
 }
 
-/// How many stat tiles go across: four where each gets about 250 px (a seven-figure number in
-/// the Display size, its unit and its icon), else two. A tile can't shrink below its content,
-/// so a row of four too narrow pushes the page wider than the window and the cards under it
-/// run off its right edge.
+/// How many stat tiles go across: four where each gets about 250 px, two on medium widths,
+/// and one on very narrow/200%-zoomed viewports so figures and units never clip.
 pub fn stat_columns(ui: &Ui) -> usize {
-    if ui.available_width() >= 4.0 * 250.0 + 3.0 * space::CARD_GAP {
+    let w = ui.available_width();
+    if w >= 4.0 * 250.0 + 3.0 * space::CARD_GAP {
         4
-    } else {
+    } else if w >= 460.0 {
         2
+    } else {
+        1
     }
 }
 
@@ -348,13 +349,7 @@ pub fn button_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 /// A hairline between groups inside a card.
 pub fn divider(ui: &mut Ui, th: &Theme) {
-    ui.add_space(space::XS);
-    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().line_segment(
-        [r.left_center(), r.right_center()],
-        Stroke::new(1.0_f32, th.pal.border),
-    );
-    ui.add_space(space::XS);
+    let _ = xcr_ui::divider(ui, th);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -528,28 +523,20 @@ pub fn clear_secret_clipboard_if_needed(ctx: &egui::Context) {
     }
 }
 
-/// "Copy": copies `value` and says so in the tooltip.
+/// "Copy": copies `value` and transitions briefly to `"Copied"` via `xcr_ui::CopyButton`.
 pub fn copy_button(ui: &mut Ui, th: &Theme, value: &str) -> Response {
-    let r = Button::tertiary("Copy")
-        .icon(Icon::Copy)
-        .compact()
-        .show(ui, th);
-    if r.clicked() {
-        ui.ctx().copy_text(value.to_owned());
-    }
-    r.on_hover_text("Copy to the clipboard")
+    xcr_ui::CopyButton::new(value).show(ui, th).response
 }
 
 /// "Copy" for sensitive values: marks the clipboard dirty so lock/exit clears it.
 pub fn copy_secret_button(ui: &mut Ui, th: &Theme, value: &str) -> Response {
-    let r = Button::tertiary("Copy")
-        .icon(Icon::Copy)
-        .compact()
+    let out = xcr_ui::CopyButton::new(value)
+        .tooltip("Copy to the clipboard (cleared on lock or exit)")
         .show(ui, th);
-    if r.clicked() {
-        copy_secret(ui.ctx(), value.to_owned());
+    if out.copied {
+        SECRET_CLIPBOARD_DIRTY.store(true, std::sync::atomic::Ordering::Release);
     }
-    r.on_hover_text("Copy to the clipboard (cleared on lock or exit)")
+    out.response
 }
 
 /// A read-only secret value with its label above and a tracked Copy button.
@@ -604,97 +591,18 @@ pub fn copy_field(ui: &mut Ui, th: &Theme, label: &str, value: &str, mono: bool)
     });
 }
 
-/// A label with a value on the right: summaries and details.
+/// A label with a value on the right: summaries and details (`xcr_ui::KeyValueRow`).
 pub fn kv(ui: &mut Ui, th: &Theme, key: &str, value: &str) {
-    kv_colored(ui, th, key, value, th.pal.text);
+    let _ = xcr_ui::KeyValueRow::new(key, value).show(ui, th);
 }
 
-/// [`kv`] with the value in `color`.
-pub fn kv_colored(ui: &mut Ui, th: &Theme, key: &str, value: &str, color: Color32) {
-    ui.horizontal(|ui| {
-        ui.label(TextRole::Subhead.text(key).color(th.pal.text_muted));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add(
-                egui::Label::new(
-                    TextRole::Subhead
-                        .text(value)
-                        .font(TextRole::Subhead.font_weighted(Weight::Medium))
-                        .color(color),
-                )
-                .truncate(),
-            );
-        });
-    });
-}
-
-/// An on/off switch: the pill, its knob, and the accessible state.
-pub fn switch(ui: &mut Ui, th: &Theme, on: &mut bool, label: &str) -> Response {
-    let pal = &th.pal;
-    let size = Vec2::new(40.0, 22.0);
-    let (rect, mut resp) =
-        ui.allocate_exact_size(Vec2::new(size.x, th.density.min_target()), Sense::click());
-    if resp.clicked() {
-        *on = !*on;
-        resp.mark_changed();
-    }
-    let track = Rect::from_center_size(rect.center(), size);
-    let t = ui.ctx().animate_bool_with_time(
-        resp.id,
-        *on,
-        xcr_ui::motion::duration(xcr_ui::motion::FAST, th.reduce_motion),
-    );
-    let fill = xcr_ui::lerp(pal.border_strong, pal.primary, t);
-    let p = ui.painter();
-    p.rect_filled(track, CornerRadius::same(radius::PILL), fill);
-    let knob_x = egui::lerp(track.left() + 11.0..=track.right() - 11.0, t);
-    p.circle_filled(Pos2::new(knob_x, track.center().y), 8.0, pal.surface);
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if resp.has_focus() {
-        p.rect_stroke(
-            track.expand(2.0),
-            CornerRadius::same(radius::PILL),
-            Stroke::new(2.0_f32, pal.primary),
-            StrokeKind::Outside,
-        );
-    }
-    let label = label.to_owned();
-    let state = *on;
-    resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, state, &label));
-    resp
-}
-
-/// A setting row: title, explanation, and a switch on the right.
+/// A setting row: title, explanation, and a switch on the right (`xcr_ui::Switch::show_row`).
 pub fn toggle_row(ui: &mut Ui, th: &Theme, on: &mut bool, title: &str, detail: &str) -> Response {
-    let pal = &th.pal;
-    let mut changed = None;
-    ui.horizontal(|ui| {
-        let w = (ui.available_width() - 56.0).max(120.0);
-        ui.allocate_ui_with_layout(Vec2::new(w, 0.0), Layout::top_down(Align::Min), |ui| {
-            ui.set_max_width(w.min(TEXT_WIDTH));
-            ui.spacing_mut().item_spacing.y = 2.0;
-            // Painted rather than a label: the switch carries the title as its accessible name,
-            // so screen readers hear it once.
-            let g = ui.painter().layout(
-                title.to_owned(),
-                TextRole::Body.font_weighted(Weight::Medium),
-                pal.text,
-                w,
-            );
-            let (r, _) = ui.allocate_exact_size(g.size(), Sense::hover());
-            ui.painter().galley(r.min, g, pal.text);
-            if !detail.is_empty() {
-                ui.add(
-                    egui::Label::new(TextRole::Subhead.text(detail).color(pal.text_muted)).wrap(),
-                );
-            }
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            changed = Some(switch(ui, th, on, title));
-        });
-    });
-    changed.expect("switch drawn")
+    let mut sw = xcr_ui::Switch::new(on, title);
+    if !detail.is_empty() {
+        sw = sw.detail(detail);
+    }
+    sw.show_row(ui, th)
 }
 
 /// A picker for a few peers (segmented control) that returns the chosen index.
@@ -722,34 +630,19 @@ pub fn segments(ui: &mut Ui, th: &Theme, selected: &mut usize, options: &[&str])
     }
 }
 
-/// A progress bar in the tokens, with words beside it (never the bar alone).
+/// A progress bar in the tokens, with words beside it (`xcr_ui::ProgressBar`).
 pub fn progress(ui: &mut Ui, th: &Theme, fraction: f32, words: &str, tone: Tone) {
-    let pal = &th.pal;
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = space::XXS;
-        meter(ui, th, fraction, words, tone);
-        ui.label(TextRole::Caption.text(words).color(pal.text_muted));
-    });
+    let _ = xcr_ui::ProgressBar::new(fraction, words)
+        .tone(tone)
+        .show_label(true)
+        .show(ui, th);
 }
 
-/// A thin bar whose accessible name says in words what it shows ("12.00 XCR of 50.00 XCR"),
-/// so a screen reader announces more than a bare progress indicator (WCAG 1.3.1, 4.1.2).
-/// Callers put the same words on screen too: the bar never speaks by colour or length alone
-/// (WCAG 1.4.1).
+/// A thin bar whose accessible name says in words what it shows (`xcr_ui::ProgressBar`).
 pub fn meter(ui: &mut Ui, th: &Theme, fraction: f32, words: &str, tone: Tone) -> Response {
-    let pal = &th.pal;
-    let (fg, _) = pal.tone(tone);
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(r, CornerRadius::same(4), pal.surface_sunken);
-    let f = fraction.clamp(0.0, 1.0);
-    if f > 0.0 {
-        let fill = Rect::from_min_size(r.min, Vec2::new((r.width() * f).max(8.0), r.height()));
-        p.rect_filled(fill, CornerRadius::same(4), fg);
-    }
-    let words = words.to_owned();
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::ProgressIndicator, true, &words));
-    resp
+    xcr_ui::ProgressBar::new(fraction, words)
+        .tone(tone)
+        .show(ui, th)
 }
 
 /// Gives a list row the accessible name it reads as on screen: its title, its status word and
@@ -818,6 +711,8 @@ impl Col {
 #[derive(Clone, Debug, PartialEq, PartialOrd)]
 pub enum SortKey {
     Num(f64),
+    U128(u128),
+    I128(i128),
     Text(String),
     None,
 }
@@ -830,7 +725,19 @@ impl From<f64> for SortKey {
 
 impl From<u64> for SortKey {
     fn from(v: u64) -> Self {
-        Self::Num(v as f64)
+        Self::U128(u128::from(v))
+    }
+}
+
+impl From<u128> for SortKey {
+    fn from(v: u128) -> Self {
+        Self::U128(v)
+    }
+}
+
+impl From<i128> for SortKey {
+    fn from(v: i128) -> Self {
+        Self::I128(v)
     }
 }
 
@@ -1151,7 +1058,7 @@ pub fn now_unix() -> u64 {
 
 /// `1585.7` as `1,585.70`: thousands grouped, two decimals.
 pub fn group_figure(v: f64) -> String {
-    let cents = (v.abs() * 100.0).round() as u64;
+    let cents = (v.abs() * 100.0).round() as u128;
     let sign = if v < 0.0 { "-" } else { "" };
     format!(
         "{sign}{}.{:02}",
@@ -1161,8 +1068,8 @@ pub fn group_figure(v: f64) -> String {
 }
 
 /// A whole number with thousands grouped: `18,214`.
-pub fn count(n: u64) -> String {
-    xcr_primitives::group_thousands(n)
+pub fn count(n: impl Into<u128>) -> String {
+    xcr_primitives::group_thousands(n.into())
 }
 
 /// An XCR amount as typed in a box, shown the way the rest of the app shows amounts
@@ -1252,19 +1159,20 @@ mod tests {
 
     #[test]
     fn input_amounts_keep_every_digit_and_at_least_two_decimals() {
+        let m = xcr_primitives::BITS_PER_CREDIT / 1_000_000;
         assert_eq!(
-            super::input_amount(Amount::from_bits(100_000_000)),
+            super::input_amount(Amount::from_bits(100_000_000 * m)),
             "100.00"
         );
         assert_eq!(
-            super::input_amount(Amount::from_bits(1_284_520_000)),
+            super::input_amount(Amount::from_bits(1_284_520_000 * m)),
             "1284.52"
         );
         assert_eq!(
-            super::input_amount(Amount::from_bits(1_234_567)),
+            super::input_amount(Amount::from_bits(1_234_567 * m)),
             "1.234567"
         );
-        assert_eq!(super::input_amount(Amount::from_bits(500_000)), "0.50");
+        assert_eq!(super::input_amount(Amount::from_bits(500_000 * m)), "0.50");
         assert_eq!(super::input_amount(Amount::ZERO), "0.00");
     }
 
@@ -1275,5 +1183,19 @@ mod tests {
         assert_eq!(super::typed_xcr("lots"), "lots XCR");
         assert_eq!(super::typed_units("10400", "USDX"), "10,400 USDX");
         assert_eq!(super::typed_units("1.5", "USDX"), "1.5 USDX");
+    }
+
+    #[test]
+    fn sort_key_preserves_exact_128_bit_order_above_f64_mantissa() {
+        let a: u128 = 9_007_199_254_740_992; // 2^53 bits (~9,007.199 XCR)
+        let b: u128 = 9_007_199_254_740_993; // 2^53 + 1 bits
+        assert_eq!(
+            a as f64, b as f64,
+            "sanity check: f64 loses 1-bit precision"
+        );
+        assert!(super::SortKey::U128(a) < super::SortKey::U128(b));
+        assert!(super::SortKey::from(a) < super::SortKey::from(b));
+        assert!(super::SortKey::I128(-(b as i128)) < super::SortKey::I128(-(a as i128)));
+        assert!(super::SortKey::from(a as i128) < super::SortKey::from(b as i128));
     }
 }

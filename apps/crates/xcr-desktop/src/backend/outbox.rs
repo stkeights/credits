@@ -213,7 +213,8 @@ impl Ctx<'_> {
     /// does; without, it only reads the record. Nothing happens for a wallet that never used
     /// offline payments.
     fn core_view(&self, refresh: bool) {
-        let me = xcr_sdk::account_keypair(&self.seed).address();
+        let pin_wallet = self.dir.join("wallet.dat");
+        let me = xcr_wallet::key_change::active_account_for_wallet(Some(&pin_wallet), &self.seed).0;
         let network = network_label(read_state(self.state).active_mode);
         if !offline_book_path(self.dir, &me, network).exists() {
             return;

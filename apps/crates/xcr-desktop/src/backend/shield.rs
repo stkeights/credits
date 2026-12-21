@@ -126,11 +126,9 @@ fn outcome_text(outcome: ChangeOutcome, now: u64, at_once: &str, later: &str) ->
 impl Worker<'_> {
     /// Where the open wallet keeps its shield book.
     fn shield_book(&self, seed: &[u8; 32]) -> PathBuf {
-        shield_book_path(
-            &self.data(),
-            &xcr_sdk::account_keypair(seed).address(),
-            self.mode(),
-        )
+        let pin_wallet = self.handle_pin_wallet_path();
+        let me = xcr_wallet::key_change::active_account_for_wallet(Some(&pin_wallet), seed).0;
+        shield_book_path(&self.data(), &me, self.mode())
     }
 
     /// Tells core which network the app is on, which wallet is open and where its shield book
@@ -143,7 +141,9 @@ impl Worker<'_> {
         match self.seed_quiet() {
             Some(seed) => {
                 recipient_shield::register_shield_store(&seed, self.shield_book(&seed));
-                let me = xcr_sdk::account_keypair(&seed).address();
+                let pin_wallet = self.handle_pin_wallet_path();
+                let me =
+                    xcr_wallet::key_change::active_account_for_wallet(Some(&pin_wallet), &seed).0;
                 let shown = read(self.state());
                 if shown.account_address == me && (!shown.shield.loaded || shown.shield.owner != me)
                 {

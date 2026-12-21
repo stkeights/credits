@@ -66,7 +66,7 @@ fn harness(
     setup: impl FnOnce(&mut LightningUi),
 ) -> Harness<'static, Scene> {
     let (tx, _rx) = mpsc::channel();
-    let mut ui = DesktopUi::new(Target::segment(Screen::Pay, 3).card(TITLE));
+    let mut ui = DesktopUi::new(Target::segment(Screen::Pay, crate::nav::pay::MORE).card(TITLE));
     setup(&mut ui.pay.lightning);
     let mut h = Harness::builder()
         .with_size(Vec2::new(1440.0, 3200.0))
@@ -117,7 +117,7 @@ fn the_card_draws_both_sides_in_light_and_dark() {
         let mut snap = crate::screenshots::sample(dark);
         snap.dark_mode = dark;
         let mut h = harness(snap, dark, |_| {});
-        assert_eq!(h.state().ui.pay.segment, 3);
+        assert_eq!(h.state().ui.pay.segment, crate::nav::pay::MORE);
         for label in [
             TITLE,
             "Pay an invoice",
@@ -320,7 +320,7 @@ fn search_finds_it_on_pay_more() {
         };
         assert_eq!(
             (t.screen, t.segment, t.card),
-            (Screen::Pay, Some(3), Some(TITLE))
+            (Screen::Pay, Some(crate::nav::pay::MORE), Some(TITLE))
         );
     }
 }

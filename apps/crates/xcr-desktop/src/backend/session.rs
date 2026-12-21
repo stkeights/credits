@@ -63,20 +63,48 @@ pub(super) struct DerivedIdentity {
     pub(super) keys_seed: ZeroizingSeed,
 }
 
-/// The wallet with master seed `master` as seen on `mode`'s network.
+/// The wallet with master seed `master` as seen on `mode`'s network (genesis key only; use
+/// [`derive_identity_from_seed_for_wallet`] when opening a non-decoy wallet file so rotated
+/// `<wallet>.accountbinding` accounts are honored).
 pub(super) fn derive_identity_from_seed(
     master: &[u8; 32],
     mode: ActiveNetworkMode,
 ) -> DerivedIdentity {
+    derive_identity_from_seed_for_wallet(master, mode, None)
+}
+
+/// The wallet with master seed `master` as seen on `mode`'s network, honoring any persisted
+/// `<wallet>.accountbinding` rotation when `wallet_path` is `Some` (primary wallet, never decoy;
+/// `C-30`).
+pub(super) fn derive_identity_from_seed_for_wallet(
+    master: &[u8; 32],
+    mode: ActiveNetworkMode,
+    wallet_path: Option<&Path>,
+) -> DerivedIdentity {
     let keys_seed = ZeroizingSeed::new(xcr_sdk::network_seed(master, mode.network()));
-    let kp = xcr_sdk::account_keypair(keys_seed.as_bytes());
+    let (addr, kp, _) =
+        xcr_wallet::key_change::active_account_for_wallet(wallet_path, keys_seed.as_bytes());
     let pk = kp.public_key();
-    let addr = kp.address();
     let stealth_uri = xcr_sdk::stealth_keypair(keys_seed.as_bytes())
         .meta_address()
         .to_uri();
     let earning_key = |m: ActiveNetworkMode| {
-        xcr_sdk::account_keypair(&xcr_sdk::network_seed(master, m.network())).public_key()
+        let net_seed = xcr_sdk::network_seed(master, m.network());
+        if m == mode {
+            return pk;
+        }
+        if let Some(wp) = wallet_path {
+            let bp = xcr_wallet::sidecar_path_for_network(wp, m.network(), "accountbinding");
+            if let Ok(raw) = xcr_sdk::owner_only::read_owner_only_file(&bp)
+                && let Some(rec) =
+                    xcr_crypto::custody_codecs::sidecars::decode_account_binding(&raw)
+                && let Some(rot_kp) =
+                    xcr_sdk::account_keypair_for_scheme(&net_seed, rec.active_scheme)
+            {
+                return rot_kp.public_key();
+            }
+        }
+        xcr_sdk::account_keypair(&net_seed).public_key()
     };
     let practice_pubkey = earning_key(ActiveNetworkMode::PracticeTestnet);
     let mainnet_pubkey = earning_key(ActiveNetworkMode::MainnetLiveOrStandby);
@@ -147,12 +175,20 @@ pub(crate) fn switch_network(
     // network-dependent limits (cancel windows, the SOS kit's file) are the new network's.
     xcr_wallet::set_cli_network(mode.network());
 
+    let scoped_dir = crate::safety_tab::data_dir(app_dir);
+    let primary_wallet_path = (scoped_dir == app_dir).then(|| app_dir.join("wallet.dat"));
     // The seed's lock is released before the UI state's is taken.
     let derived = unlocked_seed.lock().unwrap().as_mut().map(|seed| {
         seed.set_network(mode.network());
-        derive_identity_from_seed(seed.master(), mode)
+        if let Some(wp) = &primary_wallet_path {
+            xcr_wallet::key_change::register_active_account_wallet_for_network(
+                seed.as_bytes(),
+                wp.clone(),
+                mode.network(),
+            );
+        }
+        derive_identity_from_seed_for_wallet(seed.master(), mode, primary_wallet_path.as_deref())
     });
-    let scoped_dir = crate::safety_tab::data_dir(app_dir);
     mutate_state(state, |st| {
         st.active_mode = mode;
         st.balance = Amount::ZERO;
@@ -165,6 +201,8 @@ pub(crate) fn switch_network(
         st.connected_peers = 0;
         st.active_miners = 0;
         st.node_online = false;
+        st.node_telemetry = Default::default();
+        st.activity_history.clear();
 
         // Re-scope Vault, Legacy, Guardian, Handle, and Spread Bot / Exchange state:
         st.vault = VaultState::new(Amount::ZERO, 86_400_000, 2, Hash32::ZERO);
@@ -194,6 +232,11 @@ pub(crate) fn switch_network(
         st.shield = Default::default();
         st.estate = Default::default();
         st.sos = Default::default();
+        st.shielded_pool = Default::default();
+        st.key_rotation = Default::default();
+        st.multisig = Default::default();
+        st.cold_sign = Default::default();
+        st.subscriptions = Default::default();
         st.latest_drop.clear();
         st.claimed_handle = match mode {
             ActiveNetworkMode::PracticeTestnet => st.practice_claimed_handle.clone(),
@@ -216,6 +259,13 @@ pub(crate) fn switch_network(
                 let keys = ZeroizingSeed::new(*d.keys_seed.as_bytes());
                 let acct_addr = d.account_address;
                 apply_derived_identity(st, d);
+                super::history::load_activity_history_into_snapshot(
+                    &scoped_dir,
+                    acct_addr,
+                    mode,
+                    keys.as_bytes(),
+                    st,
+                );
                 crate::safety_tab::reload_notebook(app_dir, st, keys.as_bytes());
                 st.atomic_swaps.local_secrets =
                     super::swap_ops::load_scoped_swap_state(&scoped_dir, acct_addr, mode);
@@ -269,6 +319,7 @@ pub(super) fn clear_wallet_view(st: &mut UiSnapshot) {
     st.atomic_swaps = fresh.atomic_swaps;
     st.p2p_fiat = fresh.p2p_fiat;
     st.recent_events = fresh.recent_events;
+    st.activity_history = fresh.activity_history;
     st.latest_drop = fresh.latest_drop;
     st.last_tax_export = fresh.last_tax_export;
     st.wallet_move = fresh.wallet_move;
@@ -288,6 +339,11 @@ pub(super) fn clear_wallet_view(st: &mut UiSnapshot) {
     st.shield = fresh.shield;
     st.estate = fresh.estate;
     st.sos = fresh.sos;
+    st.shielded_pool = fresh.shielded_pool;
+    st.key_rotation = fresh.key_rotation;
+    st.multisig = fresh.multisig;
+    st.cold_sign = fresh.cold_sign;
+    st.subscriptions = fresh.subscriptions;
 }
 
 /// After a decoy session: the real wallet's view as it was when the decoy opened (its network
@@ -319,4 +375,145 @@ fn parse_pubkey_hex66(s: &str) -> Option<PublicKey> {
         scheme,
         merkle_root: Hash32::from_bytes(raw[1..33].try_into().ok()?),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotated_account_binding_is_honored_for_primary_wallet_and_isolated_from_decoy() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_desk_c30_rot_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
+        let wallet_path = dir.join("wallet.dat");
+        let master = [0x44u8; 32];
+        let mode = ActiveNetworkMode::PracticeTestnet;
+        xcr_wallet::set_cli_network(mode.network());
+
+        let genesis = derive_identity_from_seed(&master, mode);
+        let preserved = Address::from_bytes([0x9au8; 32]);
+        assert_ne!(genesis.account_address, preserved);
+
+        let rec = xcr_crypto::custody_codecs::sidecars::AccountBindingRecord {
+            account_address: preserved,
+            active_scheme: SignatureScheme::HybridMlDsa87,
+            generation: 3,
+        };
+        let encoded = xcr_crypto::custody_codecs::sidecars::encode_account_binding(&rec).unwrap();
+        let bp =
+            xcr_wallet::sidecar_path_for_network(&wallet_path, mode.network(), "accountbinding");
+        xcr_secrets::write_owner_only_file(&bp, &encoded).unwrap();
+
+        let rotated = derive_identity_from_seed_for_wallet(&master, mode, Some(&wallet_path));
+        assert_eq!(rotated.account_address, preserved);
+        assert_eq!(
+            rotated.account_pubkey.scheme,
+            SignatureScheme::HybridMlDsa87
+        );
+
+        // Decoy (wallet_path = None) MUST NOT inherit the primary wallet's rotation binding.
+        let decoy = derive_identity_from_seed_for_wallet(&master, mode, None);
+        assert_eq!(decoy.account_address, genesis.account_address);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_network_registers_rotated_account_wallet_for_seed_helpers() {
+        let _guards = super::super::guards_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_desk_s6_netswitch_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
+        let wallet_path = dir.join("wallet.dat");
+
+        // Fresh unique master seed so registry keys cannot collide with any other test.
+        let master = xcr_sdk::new_master_seed();
+        let mainnet_preserved = Address::from_bytes([0x61u8; 32]);
+        let testnet_preserved = Address::from_bytes([0x62u8; 32]);
+
+        for (mode, addr, scheme) in [
+            (
+                ActiveNetworkMode::MainnetLiveOrStandby,
+                mainnet_preserved,
+                SignatureScheme::SlhDsa256s,
+            ),
+            (
+                ActiveNetworkMode::PracticeTestnet,
+                testnet_preserved,
+                SignatureScheme::HybridMlDsa87,
+            ),
+        ] {
+            let rec = xcr_crypto::custody_codecs::sidecars::AccountBindingRecord {
+                account_address: addr,
+                active_scheme: scheme,
+                generation: 1,
+            };
+            let encoded =
+                xcr_crypto::custody_codecs::sidecars::encode_account_binding(&rec).unwrap();
+            let bp = xcr_wallet::sidecar_path_for_network(
+                &wallet_path,
+                mode.network(),
+                "accountbinding",
+            );
+            xcr_secrets::write_owner_only_file(&bp, &encoded).unwrap();
+        }
+
+        let state: SharedUiState = Arc::new(Mutex::new(Arc::new(UiSnapshot::default())));
+        let unlocked = Arc::new(Mutex::new(Some(UnlockedSeed::new(
+            ZeroizingSeed::new(master),
+            ActiveNetworkMode::PracticeTestnet.network(),
+        ))));
+        let bot_proxy = Arc::new(Mutex::new(None));
+
+        // Ensure primary (non-decoy) session is active so `data_dir(&dir) == dir`.
+        let init_net_seed = *unlocked.lock().unwrap().as_ref().unwrap().as_bytes();
+        mutate_state(&state, |st| {
+            crate::safety_tab::begin_session(&dir, st, &init_net_seed, xcr_sdk::SlotRole::Alone);
+        });
+
+        switch_network(
+            &dir,
+            &state,
+            &unlocked,
+            &bot_proxy,
+            ActiveNetworkMode::MainnetLiveOrStandby,
+        );
+        let main_net_seed = *unlocked.lock().unwrap().as_ref().unwrap().as_bytes();
+        let (resolved_main, kp_main, _) =
+            xcr_wallet::key_change::resolve_active_account_for_seed(&main_net_seed);
+        assert_eq!(resolved_main, mainnet_preserved);
+        assert_eq!(kp_main.public_key().scheme, SignatureScheme::SlhDsa256s);
+        assert_eq!(
+            super::super::snapshot::read_state(&state).account_address,
+            mainnet_preserved
+        );
+
+        switch_network(
+            &dir,
+            &state,
+            &unlocked,
+            &bot_proxy,
+            ActiveNetworkMode::PracticeTestnet,
+        );
+        let test_net_seed = *unlocked.lock().unwrap().as_ref().unwrap().as_bytes();
+        let (resolved_test, kp_test, _) =
+            xcr_wallet::key_change::resolve_active_account_for_seed(&test_net_seed);
+        assert_eq!(resolved_test, testnet_preserved);
+        assert_eq!(kp_test.public_key().scheme, SignatureScheme::HybridMlDsa87);
+        assert_eq!(
+            super::super::snapshot::read_state(&state).account_address,
+            testnet_preserved
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

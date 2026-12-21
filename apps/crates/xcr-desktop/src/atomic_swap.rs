@@ -78,6 +78,7 @@ pub struct AtomicSwapUiState {
     pub btc_refund_pub33_hex: String,
     pub generated_btc_p2wsh_addr: String,
     pub generated_btc_script_hex: String,
+    pub btc_p2wsh_error: Option<String>,
 }
 
 impl Default for AtomicSwapUiState {
@@ -97,6 +98,7 @@ impl Default for AtomicSwapUiState {
             btc_refund_pub33_hex: String::new(),
             generated_btc_p2wsh_addr: String::new(),
             generated_btc_script_hex: String::new(),
+            btc_p2wsh_error: None,
         }
     }
 }
@@ -362,12 +364,25 @@ pub(crate) fn parse_btc_amount_sats(raw: &str) -> Option<u64> {
 
 /// Computes the Bitcoin P2WSH refund locktime with a mandatory Bitcoin safety stagger
 /// (`SwapChain::Bitcoin::min_timeout_gap_secs()`) strictly beyond the posted XCR offer timelock.
-pub(crate) fn btc_p2wsh_locktime_unix(now_unix: u64, post_timelock_mins: u64) -> u32 {
+///
+/// Fails closed if the locktime exceeds Bitcoin's 32-bit unsigned Unix `nLockTime` ceiling
+/// (`u32::MAX`, `2106-02-07T06:28:15Z`) rather than clamping to an already-expired timestamp.
+pub(crate) fn btc_p2wsh_locktime_unix(
+    now_unix: u64,
+    post_timelock_mins: u64,
+) -> Result<u32, &'static str> {
     let offer_secs = post_timelock_mins
-        .saturating_mul(60)
+        .checked_mul(60)
+        .ok_or("Bitcoin HTLC locktime overflows 32-bit Unix nLockTime.")?
         .max(xcr_wallet::atomic_swaps::MIN_TIMELOCK_SECS);
-    let btc_secs = offer_secs.saturating_add(SwapChain::Bitcoin.min_timeout_gap_secs());
-    now_unix.saturating_add(btc_secs).min(u32::MAX as u64) as u32
+    let btc_secs = offer_secs
+        .checked_add(SwapChain::Bitcoin.min_timeout_gap_secs())
+        .ok_or("Bitcoin HTLC locktime overflows 32-bit Unix nLockTime.")?;
+    let lock_unix = now_unix
+        .checked_add(btc_secs)
+        .ok_or("Bitcoin HTLC locktime overflows 32-bit Unix nLockTime.")?;
+    u32::try_from(lock_unix)
+        .map_err(|_| "Bitcoin HTLC refund locktime exceeds Bitcoin's 2106 32-bit nLockTime limit.")
 }
 
 /// Computes a safe XCR counter-lock duration when taking another party's cross-chain offer,
@@ -797,17 +812,25 @@ fn render_atomic_post_card(
                             snap.active_mode,
                             crate::backend::ActiveNetworkMode::MainnetLiveOrStandby
                         );
-                        let lock_u32 =
-                            btc_p2wsh_locktime_unix(now_unix, sw_ui.post_timelock_mins);
-                        if let Ok((script, addr)) = build_bitcoin_p2wsh_htlc(
-                            is_main,
-                            &latest_sec.hashlock,
-                            &c_pk,
-                            &r_pk,
-                            lock_u32,
-                        ) {
-                            sw_ui.generated_btc_p2wsh_addr = addr;
-                            sw_ui.generated_btc_script_hex = hex_encode_bytes(&script);
+                        match btc_p2wsh_locktime_unix(now_unix, sw_ui.post_timelock_mins) {
+                            Ok(lock_u32) => {
+                                if let Ok((script, addr)) = build_bitcoin_p2wsh_htlc(
+                                    is_main,
+                                    &latest_sec.hashlock,
+                                    &c_pk,
+                                    &r_pk,
+                                    lock_u32,
+                                ) {
+                                    sw_ui.generated_btc_p2wsh_addr = addr;
+                                    sw_ui.generated_btc_script_hex = hex_encode_bytes(&script);
+                                    sw_ui.btc_p2wsh_error = None;
+                                }
+                            }
+                            Err(msg) => {
+                                sw_ui.generated_btc_p2wsh_addr.clear();
+                                sw_ui.generated_btc_script_hex.clear();
+                                sw_ui.btc_p2wsh_error = Some(msg.to_owned());
+                            }
                         }
                     }
                     if !sw_ui.generated_btc_p2wsh_addr.is_empty() {
@@ -849,6 +872,9 @@ fn render_atomic_post_card(
                             .monospace()
                             .color(pal.warning),
                     );
+                }
+                if let Some(err) = &sw_ui.btc_p2wsh_error {
+                    ui.label(RichText::new(err).small().color(pal.danger));
                 }
                 if !sw.btc_address_probe_status.is_empty() {
                     ui.label(
@@ -922,6 +948,29 @@ fn render_atomic_board_card(
                             ui.ctx().copy_text(off.to_uri());
                         }
                         if off.maker_address != snap.account_address {
+                            if xcr_ui::Button::secondary("Accept offer")
+                                .compact()
+                                .show(ui, &kit::theme(pal))
+                                .clicked()
+                            {
+                                review::request(
+                                    ui.ctx(),
+                                    Review::new(
+                                        "You're accepting a swap offer",
+                                        "Accept offer",
+                                        UserCommand::AcceptSwapOffer {
+                                            offer_id: off.offer_id,
+                                        },
+                                    )
+                                    .hero(format!(
+                                        "{} for {} {}",
+                                        off.xcr_amount.format_display(),
+                                        off.counter_amount,
+                                        off.counter_asset
+                                    ))
+                                    .address("Offer from", Hash32(off.maker_address.0).to_hex()),
+                                );
+                            }
                             let safe_lock = safe_taker_timelock_secs(
                                 &off.counter_asset,
                                 off.timelock_secs,
@@ -970,6 +1019,23 @@ fn render_atomic_board_card(
                                     let _ = cmd_tx.send(cmd);
                                 }
                             }
+                        } else if xcr_ui::Button::secondary("Cancel offer")
+                            .compact()
+                            .show(ui, &kit::theme(pal))
+                            .clicked()
+                        {
+                            review::request(
+                                ui.ctx(),
+                                Review::new(
+                                    "You're cancelling your swap offer",
+                                    "Cancel offer",
+                                    UserCommand::CancelSwapOffer {
+                                        offer_id: off.offer_id,
+                                    },
+                                )
+                                .hero(off.xcr_amount.format_display())
+                                .line("Returns", "Your locked XCR back to your wallet"),
+                            );
                         }
                     });
                 });
@@ -1324,7 +1390,7 @@ mod tests {
     fn cross_chain_timelocks_enforce_stagger_and_upper_bound() {
         let now = 1_800_000_000u64;
         // Bitcoin P2WSH locktime must stagger beyond post_timelock_mins by at least 1 hour.
-        let btc_lock = btc_p2wsh_locktime_unix(now, 180) as u64;
+        let btc_lock = u64::from(btc_p2wsh_locktime_unix(now, 180).unwrap());
         assert_eq!(
             btc_lock,
             now + 180 * 60 + SwapChain::Bitcoin.min_timeout_gap_secs()
@@ -1347,5 +1413,27 @@ mod tests {
         assert!(safe_taker_timelock_secs("BTC", 100 * 3_600, now).is_err());
         // Valid 2-hour BTC offer produces a 1-hour XCR counter-lock.
         assert_eq!(safe_taker_timelock_secs("BTC", 7_200, now), Ok(3_600));
+    }
+
+    #[test]
+    fn btc_p2wsh_locktime_fails_closed_after_year_2106() {
+        let stagger = 180 * 60 + SwapChain::Bitcoin.min_timeout_gap_secs();
+        let exact_max_now = u64::from(u32::MAX) - stagger;
+        assert_eq!(btc_p2wsh_locktime_unix(exact_max_now, 180), Ok(u32::MAX));
+        assert!(
+            btc_p2wsh_locktime_unix(exact_max_now + 1, 180).is_err(),
+            "one second past u32::MAX must fail closed rather than clamp"
+        );
+
+        // Year 2106 (just before 2106-02-07T06:28:15Z) with a 120-minute offer overflows u32.
+        let near_2106 = u64::from(u32::MAX) - 100;
+        assert!(btc_p2wsh_locktime_unix(near_2106, 120).is_err());
+
+        // Year 2127 (2127-01-01T00:00:00Z, 100 years after Genesis) must fail closed.
+        let year_2127_unix = 4_954_435_200u64;
+        assert!(btc_p2wsh_locktime_unix(year_2127_unix, 120).is_err());
+
+        // Extreme post_timelock_mins overflow must also fail closed.
+        assert!(btc_p2wsh_locktime_unix(1_800_000_000, u64::MAX).is_err());
     }
 }

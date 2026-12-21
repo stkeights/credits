@@ -53,7 +53,7 @@ impl Worker<'_> {
         let fees = Amount::from_bits(
             settlement_fee()
                 .bits()
-                .saturating_mul(tab.my_bundles.max(1) as u64),
+                .saturating_mul(tab.my_bundles.max(1) as u128),
         );
         if !tab.my_payments.is_empty() && !self.spendable_check(tab.my_total().saturating_add(fees))
         {

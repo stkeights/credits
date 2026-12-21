@@ -98,16 +98,23 @@ pub(crate) fn mainnet_may_be_open(now_unix: u64) -> bool {
         )
 }
 
-/// Whether a mainnet node's answer says mainnet is open: the node takes mining shares, which it
-/// does only once it has left genesis standby (and caught up).
+/// Whether a mainnet node's answer says mainnet is open: the node has left genesis standby
+/// (sealed beyond Epoch 0, minted supply, or reporting active miners).
 pub(crate) fn reply_says_mainnet_open(resp: &NodeRpcResponse) -> bool {
-    matches!(
-        resp,
-        NodeRpcResponse::MiningJob {
-            mining_open: true,
+    match resp {
+        NodeRpcResponse::NetworkTelemetry {
+            epoch,
+            circulating_supply,
+            active_miners,
             ..
-        }
-    )
+        } => epoch.0 > 0 || !circulating_supply.is_zero() || *active_miners > 0,
+        NodeRpcResponse::Status {
+            epoch,
+            circulating_supply,
+            ..
+        } => epoch.0 > 0 || !circulating_supply.is_zero(),
+        _ => false,
+    }
 }
 
 /// Asks a mainnet node whether mainnet has opened: Desktop's own mainnet node when it runs (it
@@ -118,7 +125,11 @@ fn ask_whether_mainnet_open(m_port: &PortSlot) -> bool {
         Some(port) => std::net::SocketAddr::from(([127, 0, 0, 1], port)),
         None => fallback_rpc_endpoint(ActiveNetworkMode::MainnetLiveOrStandby),
     };
-    let res = rpc_call(target, &NodeRpcRequest::GetMiningJob, MAINNET_CHECK_TIMEOUT);
+    let res = rpc_call(
+        target,
+        &NodeRpcRequest::GetNetworkTelemetry,
+        MAINNET_CHECK_TIMEOUT,
+    );
     if own.is_none() {
         fallback_answered(ActiveNetworkMode::MainnetLiveOrStandby, target, res.is_ok());
     }
@@ -273,8 +284,10 @@ pub(super) fn poll_network_and_wallet(
         epoch,
         circulating_supply,
         total_burned,
+        finalized_tx_count,
         connected_peers,
         active_miners,
+        peers_seen_24h,
         ..
     }) = telem
     {
@@ -287,8 +300,42 @@ pub(super) fn poll_network_and_wallet(
             st.total_burned = total_burned;
             st.connected_peers = connected_peers;
             st.active_miners = active_miners;
+            st.node_telemetry.peers_seen_24h = peers_seen_24h;
+            st.node_telemetry.finalized_tx_count = finalized_tx_count;
             st.node_online = true;
         });
+    }
+
+    // Refresh elastic fee rooms and supply-line work-credit telemetry every ~15 seconds.
+    if tick == 1 || tick.is_multiple_of(10) {
+        if let Ok(NodeRpcResponse::FeeMarketInfo {
+            elastic_active,
+            fast_pay_min_fee_bits,
+            contract_min_fee_bits,
+            pool_min_fee_bits,
+            ..
+        }) = rpc_pool.call_prefer_primary(primary, fallback, &NodeRpcRequest::GetFeeMarket)
+        {
+            mutate_state(state, |st| {
+                st.node_telemetry.fee_market_loaded = true;
+                st.node_telemetry.elastic_fee_active = elastic_active;
+                st.node_telemetry.fast_pay_min_fee_bits = fast_pay_min_fee_bits;
+                st.node_telemetry.contract_min_fee_bits = contract_min_fee_bits;
+                st.node_telemetry.pool_min_fee_bits = pool_min_fee_bits;
+            });
+        }
+        if let Ok(NodeRpcResponse::WorkCreditRate {
+            last_verified_work,
+            last_distributed_bits,
+            ..
+        }) = rpc_pool.call_prefer_primary(primary, fallback, &NodeRpcRequest::GetWorkCreditRate)
+        {
+            mutate_state(state, |st| {
+                st.node_telemetry.work_rate_loaded = true;
+                st.node_telemetry.last_verified_work = last_verified_work;
+                st.node_telemetry.last_distributed_bits = last_distributed_bits;
+            });
+        }
     }
 
     let account_res = rpc_pool.call_prefer_primary(
@@ -318,6 +365,15 @@ pub(super) fn poll_network_and_wallet(
                 observe_with_vault(app_dir, addr, active_mode, &seed, account, vault, state)
             {
                 crate::safety_tab::after_balance_change(state, kind, amount);
+                mutate_state(state, |st| {
+                    super::history::load_activity_history_into_snapshot(
+                        app_dir,
+                        addr,
+                        active_mode,
+                        &seed,
+                        st,
+                    );
+                });
             }
         }
         // A withdrawal home landing in the Account is the person's own money coming back, not
@@ -349,7 +405,7 @@ pub(super) fn poll_network_and_wallet(
             }
             st.balance = new_bal;
             st.session_earned = new_bal.checked_sub(start).unwrap_or(Amount::ZERO);
-            let xcr_f64 = new_bal.bits() as f64 / 1_000_000.0;
+            let xcr_f64 = new_bal.bits() as f64 / xcr_primitives::BITS_PER_CREDIT as f64;
             if st
                 .balance_history
                 .last()
@@ -401,6 +457,13 @@ pub(super) fn poll_network_and_wallet(
         );
         if !labelled.is_empty() || !total_in.is_zero() {
             mutate_state(state, |st| {
+                super::history::load_activity_history_into_snapshot(
+                    app_dir,
+                    addr,
+                    active_mode,
+                    &seed,
+                    st,
+                );
                 for (amount, label) in &labelled {
                     let shown = st.display_amount(*amount);
                     set_toast(st, format!("Received {shown} for {label}"), true);

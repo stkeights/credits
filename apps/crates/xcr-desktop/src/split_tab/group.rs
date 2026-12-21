@@ -176,7 +176,7 @@ fn settle(ui: &mut egui::Ui, cx: &Cx, tab: &TabCard) {
         return;
     }
     let total = tab.my_total();
-    let fees = Amount::from_bits(fee().bits().saturating_mul(tab.my_bundles.max(1) as u64));
+    let fees = Amount::from_bits(fee().bits().saturating_mul(tab.my_bundles.max(1) as u128));
     let paid_before = tab.my_unconfirmed().count() > 0;
     ui.add_space(space::XS);
     // Core's limit, said plainly: one payment can only ever spend from one wallet.

@@ -283,7 +283,7 @@ fn the_form_says_what_is_missing_and_makes_the_card() {
         "Use the customer's @handle or public address"
     );
     assert_eq!(
-        err(|d| d.customer = "3a".repeat(32)),
+        err(|d| d.customer = xcr_crypto::format_payable_address(&Address::from_bytes([0x3a; 32]))),
         "That's this wallet: enter the customer"
     );
     assert_eq!(err(|d| d.item = " ".into()), "Name the item");
@@ -341,7 +341,7 @@ fn the_book_is_sealed_for_its_wallet() {
     let path = book_file(&dir, &me, "practice");
     assert_eq!(
         path.file_name().unwrap(),
-        "warranties-010101010101-practice.dat"
+        "warranties-01010101010101010101010101010101-practice.dat"
     );
     assert_eq!(
         WarrantyBook::load(&path, &seed).unwrap(),

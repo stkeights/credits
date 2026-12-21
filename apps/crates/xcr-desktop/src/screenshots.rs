@@ -65,7 +65,7 @@ use crate::review::{self, Review};
 use crate::shell::{DesktopUi, Host, NoSecrets};
 
 fn xcr(n: f64) -> Amount {
-    Amount::from_bits((n * 1_000_000.0).round() as u64)
+    Amount::from_bits((n * xcr_primitives::BITS_PER_CREDIT as f64).round() as u128)
 }
 
 fn now_ms() -> u64 {
@@ -130,7 +130,7 @@ pub fn sample(dark: bool) -> UiSnapshot {
                 asset_id: usdx,
                 is_sell_asset: true,
                 remaining_units: 120,
-                price_bits_per_unit: 510_000,
+                price_bits_per_unit: 510_000_000_000,
                 escrowed_xcr: Amount::ZERO,
             },
             OrderbookRow {
@@ -139,7 +139,7 @@ pub fn sample(dark: bool) -> UiSnapshot {
                 asset_id: usdx,
                 is_sell_asset: false,
                 remaining_units: 80,
-                price_bits_per_unit: 490_000,
+                price_bits_per_unit: 490_000_000_000,
                 escrowed_xcr: xcr(39.2),
             },
         ],
@@ -165,6 +165,11 @@ pub fn sample(dark: bool) -> UiSnapshot {
         locked: false,
         encrypted_on_disk: true,
         dark_mode: dark,
+        theme_preference: if dark {
+            crate::backend::ThemePreference::Dark
+        } else {
+            crate::backend::ThemePreference::Light
+        },
         earning_enabled: true,
         hashrate_hps: 18_400,
         local_epoch_weight: 42,
@@ -194,6 +199,18 @@ pub fn sample(dark: bool) -> UiSnapshot {
         connected_peers: 14,
         active_miners: 211,
         node_online: true,
+        node_telemetry: crate::backend::NodeTelemetryExtra {
+            peers_seen_24h: 48,
+            finalized_tx_count: 12_400,
+            fee_market_loaded: true,
+            elastic_fee_active: false,
+            fast_pay_min_fee_bits: xcr_primitives::MIN_BASE_FEE_BITS,
+            contract_min_fee_bits: xcr_primitives::MIN_BASE_FEE_BITS * 12,
+            pool_min_fee_bits: xcr_primitives::MIN_BASE_FEE_BITS * 64,
+            work_rate_loaded: true,
+            last_verified_work: 9_800,
+            last_distributed_bits: xcr(120.0).bits(),
+        },
         mainnet_open: false,
         seconds_to_mainnet: 30 * 86_400 + 4 * 3_600,
         last_epoch_change: Instant::now(),
@@ -210,6 +227,51 @@ pub fn sample(dark: bool) -> UiSnapshot {
         .into_iter()
         .map(String::from)
         .collect(),
+        activity_history: vec![
+            xcr_sdk::ActivityEntry {
+                timestamp_unix: now.saturating_sub(3_600),
+                kind: String::from("sent"),
+                amount: xcr(12.50),
+                reference: String::from("@maria"),
+                memo: String::from("Coffee and lunch"),
+            },
+            xcr_sdk::ActivityEntry {
+                timestamp_unix: now.saturating_sub(7_200),
+                kind: String::from("received"),
+                amount: xcr(25.00),
+                reference: String::from("@sam"),
+                memo: String::from("Design workshop"),
+            },
+        ],
+        shielded_pool: crate::backend::shielded_pool::ShieldedPoolView {
+            loaded: true,
+            shielded_balance: xcr(75.25),
+            note_count: 3,
+            shielded_address_uri: String::from("address/shielded:9f3a7c2e1122334455667788"),
+            ivk_uri: String::from("xcrivk1_sampleivk0000111122223333"),
+            fvk_uri: String::from("xcrfvk1_samplefvk0000111122223333"),
+            ..Default::default()
+        },
+        key_rotation: crate::backend::key_rotation::KeyRotationView {
+            loaded: true,
+            active_scheme: String::from("Hybrid ML-DSA-65 + Schnorr (default)"),
+            generation: 0,
+            escape_registered: false,
+            ..Default::default()
+        },
+        multisig: crate::backend::multisig::MultisigView {
+            my_pubkey_hex66: format!("04{}", "3a".repeat(32)),
+            ..Default::default()
+        },
+        cold_sign: crate::backend::cold_sign::ColdSignView {
+            watch_descriptor_uri: String::from("xcrwatch1:sampledescriptor"),
+            watch_pubkey_hex66: format!("04{}", "3a".repeat(32)),
+            ..Default::default()
+        },
+        subscriptions: crate::backend::subscriptions::SubscriptionsView {
+            loaded: true,
+            ..Default::default()
+        },
         together: CommunitySnapshot {
             loaded: true,
             pledges: vec![GroupPledgeView {
@@ -319,7 +381,7 @@ fn harness(
     h
 }
 
-/// What must be on each screen.
+/// What must be on each streamlined screen.
 fn expect(screen: Screen) -> &'static [&'static str] {
     match screen {
         Screen::Home => &[
@@ -330,7 +392,7 @@ fn expect(screen: Screen) -> &'static [&'static str] {
             "Holdings",
             "Market",
         ],
-        Screen::Activity => &["This session", "Tax report"],
+        Screen::Activity => &["History", "Tax report"],
         Screen::Pay => &[
             "Send XCR",
             "Enter a recipient",
@@ -344,30 +406,15 @@ fn expect(screen: Screen) -> &'static [&'static str] {
             "Local currency and prices",
         ],
         Screen::Trade => &["Swap", "Orders", "Bitcoin", "Cash"],
-        Screen::Grow => &[
-            "Safety Vault",
-            "Withdrawals on their way",
-            "Cancel withdrawal",
-        ],
-        Screen::Together => &["Together"],
-        Screen::Ownership => &["Prove this wallet is yours"],
-        Screen::Mining => &["Earn in the background", "Processor power"],
-        Screen::Node => &[
-            "Practice network",
-            "Mainnet",
-            "Use this computer from your phone",
-            "xcrhome1_testnet_192.168.1.20:9501",
-            "unencrypted",
-            "Send rewards to a phone",
-            "Offline and relayed payments",
-        ],
+        Screen::Grow => &["Safety Vault (in Security)", "Earned by this computer"],
+        Screen::Together => &["Together", "Ownership"],
+        Screen::Node => &["Earn in the background", "Processor power"],
         Screen::Security => &["Checkup", "Recovery phrase", "Safeguards", "Family pockets"],
         Screen::Settings => &[
             "Appearance and privacy",
             "Keyboard shortcuts",
             "Open-source licences",
         ],
-        Screen::Advanced => &["Wallet details"],
     }
 }
 
@@ -413,8 +460,12 @@ fn the_sidebar_and_the_command_palette_navigate() {
     h.query_all_by_label("Trade").next().unwrap().click();
     h.run();
     assert_eq!(h.state().ui.screen, Screen::Trade);
-    // Ctrl+K, type, Enter.
-    h.get_by_label("Search or jump to (Ctrl+K)").click();
+    // Ctrl+K (or ⌘K on macOS), type, Enter.
+    h.get_by_label(&format!(
+        "Search or jump to ({})",
+        crate::nav::search_keycap()
+    ))
+    .click();
     h.run();
     // The palette's search field has focus as soon as it opens.
     h.query_all_by_role(egui::accesskit::Role::TextInput)
@@ -427,7 +478,8 @@ fn the_sidebar_and_the_command_palette_navigate() {
         .expect("the field keeps focus")
         .press_keys(&[egui_kittest::kittest::Key::Enter]);
     h.run();
-    assert_eq!(h.state().ui.screen, Screen::Grow);
+    assert_eq!(h.state().ui.screen, Screen::Security);
+    assert_eq!(h.state().ui.security.segment, crate::nav::security::SAVINGS);
 }
 
 #[test]
@@ -473,11 +525,21 @@ fn together_draws_split_costs_and_pledges_in_stages() {
                 id: Hash32([0x44; 32]),
                 name: "Lisbon trip".into(),
                 members: vec![
-                    member(0x3a, "Sam", true, -12_000_000),
-                    member(2, "Maya", false, 12_000_000),
+                    member(
+                        0x3a,
+                        "Sam",
+                        true,
+                        -12 * (xcr_primitives::BITS_PER_CREDIT as i128),
+                    ),
+                    member(
+                        2,
+                        "Maya",
+                        false,
+                        12 * (xcr_primitives::BITS_PER_CREDIT as i128),
+                    ),
                 ],
                 counted: 2,
-                my_net_bits: -12_000_000,
+                my_net_bits: -12 * (xcr_primitives::BITS_PER_CREDIT as i128),
                 plan: Vec::new(),
                 fewest: true,
                 my_payments: Vec::new(),
@@ -517,24 +579,23 @@ fn together_draws_split_costs_and_pledges_in_stages() {
 /// Home, Node and Mining show no seconds counter.
 #[test]
 fn mainnet_opening_is_told_in_days_not_ticking_seconds() {
-    for screen in [Screen::Home, Screen::Node, Screen::Mining] {
-        let mut h = harness(
-            Target::screen(screen),
-            Vec2::new(1440.0, 900.0),
-            false,
-            false,
-            false,
-        );
-        h.state_mut().snap.auto_mainnet_armed = screen == Screen::Mining;
+    for target in [
+        Target::screen(Screen::Home),
+        Target::segment(Screen::Node, crate::nav::node::NODE),
+        Target::segment(Screen::Node, crate::nav::node::MINING),
+    ] {
+        let mut h = harness(target, Vec2::new(1440.0, 900.0), false, false, false);
+        h.state_mut().snap.auto_mainnet_armed =
+            target == Target::segment(Screen::Node, crate::nav::node::MINING);
         h.run();
         assert!(
             h.query_all_by_label_contains("in 31 days").next().is_some(),
-            "{screen:?}: no coarse mainnet date"
+            "{target:?}: no coarse mainnet date"
         );
         for counter in ["00m", "04h", "30d "] {
             assert!(
                 h.query_all_by_label_contains(counter).next().is_none(),
-                "{screen:?}: a countdown in seconds ({counter:?})"
+                "{target:?}: a countdown in seconds ({counter:?})"
             );
         }
     }
@@ -544,29 +605,26 @@ fn mainnet_opening_is_told_in_days_not_ticking_seconds() {
 /// and never a bar filling up.
 #[test]
 fn the_next_payout_is_told_without_a_seconds_counter() {
-    for screen in [Screen::Home, Screen::Mining] {
-        let h = harness(
-            Target::screen(screen),
-            Vec2::new(1440.0, 900.0),
-            false,
-            false,
-            false,
-        );
+    for target in [
+        Target::screen(Screen::Home),
+        Target::segment(Screen::Node, crate::nav::node::MINING),
+    ] {
+        let h = harness(target, Vec2::new(1440.0, 900.0), false, false, false);
         assert!(
             h.query_all_by_label_contains("Within a minute")
                 .next()
                 .is_some(),
-            "{screen:?}: no calm payout line"
+            "{target:?}: no calm payout line"
         );
         assert!(
             h.query_all_by_label_contains("In about").next().is_none(),
-            "{screen:?}: a payout countdown"
+            "{target:?}: a payout countdown"
         );
         // Nor a bar filling up toward it: still words only.
         assert!(
             !h.query_all_by_label_contains("Within a minute")
                 .any(|n| n.role() == egui::accesskit::Role::ProgressIndicator),
-            "{screen:?}: a moving payout bar"
+            "{target:?}: a moving payout bar"
         );
     }
 }
@@ -592,14 +650,13 @@ fn the_password_step_opens_the_password_card() {
     assert!(h.query_by_label("Add a password").is_some());
 }
 
-/// The Safety Vault is on Grow, once: its main path is an amount and two buttons in plain
-/// words, and who can cancel, the waiting time, the key names and a withdrawal elsewhere sit
-/// under Details. No part of Security and recovery has a second copy of it.
+/// The Safety Vault lives cleanly under Security > Vault & heirs with its detail folded away,
+/// and Grow shows a clear pointer to it instead of duplicating vault controls.
 #[test]
-fn the_safety_vault_lives_on_grow_with_its_detail_folded_away() {
+fn the_safety_vault_lives_in_security_with_its_detail_folded_away() {
     let mut h = harness(
-        Target::segment(Screen::Grow, 0),
-        Vec2::new(1440.0, 900.0),
+        Target::segment(Screen::Security, crate::nav::security::SAVINGS),
+        Vec2::new(1440.0, 1200.0),
         false,
         false,
         false,
@@ -621,24 +678,21 @@ fn the_safety_vault_lives_on_grow_with_its_detail_folded_away() {
     ] {
         assert!(
             h.query_all_by_label_contains(label).next().is_some(),
-            "Grow's vault Details: nothing labelled {label:?}"
+            "Security Vault Details: nothing labelled {label:?}"
         );
     }
-    for seg in 0..crate::nav::SECURITY_SEGMENTS.len() {
-        let h = harness(
-            Target::segment(Screen::Security, seg),
-            Vec2::new(1440.0, 900.0),
-            false,
-            false,
-            false,
-        );
-        for label in ["WOTS", "Safety Vault controls", "Queue withdrawal"] {
-            assert!(
-                h.query_all_by_label_contains(label).next().is_none(),
-                "Security part {seg} still shows {label:?}"
-            );
-        }
-    }
+    // Grow points to Security instead of duplicating vault controls.
+    let mut g = harness(
+        Target::screen(Screen::Grow),
+        Vec2::new(1440.0, 900.0),
+        false,
+        false,
+        false,
+    );
+    g.get_by_label("Open Safety Vault").click();
+    g.run();
+    assert_eq!(g.state().ui.screen, Screen::Security);
+    assert_eq!(g.state().ui.security.segment, crate::nav::security::SAVINGS);
 }
 
 /// Progress bars speak in words: a screen reader hears what the bar shows ("40.00 XCR of
@@ -660,14 +714,13 @@ fn progress_bars_have_names_a_screen_reader_can_say() {
     );
 }
 
-/// Pay, More: cash links, metered cheques and trading keys beside the older cards, in light
-/// and dark.
+/// Pay, More: cash links, subscriptions, metered cheques and trading keys, in light and dark.
 #[test]
 fn pay_more_draws_cash_links_metered_cheques_and_trading_keys() {
     for dark in [false, true] {
         let mut h = harness(
-            Target::segment(Screen::Pay, 3),
-            Vec2::new(1440.0, 900.0),
+            Target::segment(Screen::Pay, crate::nav::pay::MORE),
+            Vec2::new(1440.0, 2200.0),
             dark,
             false,
             false,
@@ -680,6 +733,7 @@ fn pay_more_draws_cash_links_metered_cheques_and_trading_keys() {
             "Trading key",
             "Metered cheques",
             "Get paid",
+            crate::subscriptions_tab::TITLE,
         ] {
             assert!(
                 h.query_all_by_label_contains(label).next().is_some(),
@@ -697,13 +751,12 @@ fn pay_more_draws_cash_links_metered_cheques_and_trading_keys() {
     }
 }
 
-/// Security and recovery's four parts, each with its cards, in light and dark; and every
-/// safeguard listed on Checkup opens its part (three clicks from launch: the sidebar, the
-/// part, the card).
+/// Security and recovery's five parts, each with its cards, in light and dark; and every
+/// safeguard listed on Checkup opens its part.
 #[test]
 fn every_safeguard_is_one_click_from_the_checkup_and_each_part_draws() {
     use crate::nav::{SECURITY_SEGMENTS, security};
-    let parts: [(usize, &[&str]); 4] = [
+    let parts: [(usize, &[&str]); 5] = [
         (
             security::CHECKUP,
             &["Checkup", "Recovery phrase", "Safeguards", "in place"],
@@ -720,7 +773,20 @@ fn every_safeguard_is_one_click_from_the_checkup_and_each_part_draws() {
         ),
         (
             security::SAVINGS,
-            &["Legacy plan", "Estate cards", "Backup shares"],
+            &[
+                "Safety Vault",
+                "Legacy plan",
+                "Estate cards",
+                "Backup shares",
+            ],
+        ),
+        (
+            security::KEYS,
+            &[
+                crate::key_rotation_tab::TITLE,
+                crate::multisig_tab::TITLE,
+                crate::cold_sign_tab::TITLE,
+            ],
         ),
         (
             security::FAMILY,
@@ -736,7 +802,7 @@ fn every_safeguard_is_one_click_from_the_checkup_and_each_part_draws() {
         for (seg, labels) in parts {
             let h = harness(
                 Target::segment(Screen::Security, seg),
-                Vec2::new(1440.0, 900.0),
+                Vec2::new(1440.0, 2200.0),
                 dark,
                 false,
                 false,
@@ -758,7 +824,7 @@ fn every_safeguard_is_one_click_from_the_checkup_and_each_part_draws() {
         for &(card, _, screen, seg, _) in rows {
             let mut h = harness(
                 Target::segment(Screen::Security, security::CHECKUP),
-                Vec2::new(1440.0, 900.0),
+                Vec2::new(1440.0, 2200.0),
                 false,
                 false,
                 false,
@@ -770,11 +836,7 @@ fn every_safeguard_is_one_click_from_the_checkup_and_each_part_draws() {
             h.run();
             let ui = &h.state().ui;
             assert_eq!(ui.screen, screen, "{card}");
-            let part = match screen {
-                Screen::Grow => ui.grow.segment,
-                _ => ui.security.segment,
-            };
-            assert_eq!(part, seg, "{card}");
+            assert_eq!(ui.security.segment, seg, "{card}");
             assert!(
                 h.query_all_by_label_contains(card).next().is_some(),
                 "{card} isn't drawn on its part"
@@ -812,15 +874,7 @@ fn the_newer_features_are_found_by_search() {
             "{query:?} doesn't find {title:?}"
         );
     }
-    let segments = |s: Screen| match s {
-        Screen::Pay => crate::nav::PAY_SEGMENTS.len(),
-        Screen::Trade => crate::nav::TRADE_SEGMENTS.len(),
-        Screen::Grow => crate::nav::GROW_SEGMENTS.len(),
-        Screen::Together => crate::nav::TOGETHER_SEGMENTS.len(),
-        Screen::Security => crate::nav::SECURITY_SEGMENTS.len(),
-        Screen::Activity => crate::nav::ACTIVITY_SEGMENTS.len(),
-        _ => 0,
-    };
+    let segments = |s: Screen| s.segment_labels().len();
     for c in COMMANDS {
         if let crate::nav::Action::Go(t) = c.action
             && let Some(seg) = t.segment
@@ -920,8 +974,8 @@ fn needs_you_leads_to_where_each_thing_is_done() {
         .expect("the vault withdrawal is on Home")
         .click();
     h.run();
-    assert_eq!(h.state().ui.screen, Screen::Grow);
-    assert_eq!(h.state().ui.grow.segment, 0);
+    assert_eq!(h.state().ui.screen, Screen::Security);
+    assert_eq!(h.state().ui.security.segment, crate::nav::security::SAVINGS);
 
     let mut h = harness(
         Target::screen(Screen::Home),
@@ -1089,7 +1143,7 @@ fn rewards_go_to_a_phone_only_after_the_person_agrees() {
     let phone = xcr_sdk::account_keypair(&[0x77; 32]).public_key();
     let key = watch_key_hex(&phone);
     let mut h = harness(
-        Target::screen(Screen::Node),
+        Target::segment(Screen::Node, crate::nav::node::NODE),
         Vec2::new(1440.0, 2400.0),
         false,
         false,
@@ -1137,7 +1191,7 @@ fn rewards_go_to_a_phone_only_after_the_person_agrees() {
     ));
 
     let mut m = harness(
-        Target::screen(Screen::Mining),
+        Target::segment(Screen::Node, crate::nav::node::MINING),
         Vec2::new(1440.0, 900.0),
         true,
         false,
@@ -1375,5 +1429,243 @@ fn warranty_cards_draw_and_issuing_opens_the_review() {
                 "Warranties (dark={dark}): open card has no {label:?}"
             );
         }
+    }
+}
+
+/// Wave 4: Home KPI tiles use compact formatting, Portfolio is not exposed as a clickable
+/// button, Available/In vault/Earned are keyboard-accessible buttons, and sample order prices
+/// use realistic 10^12 atomic units (~0.50 XCR, never 0.000001).
+#[test]
+fn home_kpi_formatting_non_clickable_portfolio_and_realistic_sample_prices() {
+    let h = harness(
+        Target::screen(Screen::Home),
+        Vec2::new(1440.0, 900.0),
+        false,
+        false,
+        false,
+    );
+    assert!(
+        h.query_all_by_role(egui::accesskit::Role::Button)
+            .all(|n| !n.label().unwrap_or_default().starts_with("Portfolio")),
+        "Portfolio tile must not advertise a Button role"
+    );
+    for prefix in ["Available,", "In vault,", "Earned this session,"] {
+        assert!(
+            h.query_all_by_role(egui::accesskit::Role::Button)
+                .any(|n| n.label().unwrap_or_default().starts_with(prefix)),
+            "Clickable Home KPI tile {prefix:?} missing AccessKit Button"
+        );
+    }
+    let mid = h
+        .state()
+        .snap
+        .exchange
+        .mid_price_bits(&Hash32([1; 32]))
+        .expect("USDX mid price");
+    assert_eq!(
+        mid, 500_000_000_000,
+        "sample USDX mid price must be 0.50 XCR"
+    );
+}
+
+/// Wave 4: Activity renders persistent AccountBook history and supports search & direction filters.
+#[test]
+fn activity_persistent_history_renders_and_filters_by_search_and_direction() {
+    let mut h = harness(
+        Target::screen(Screen::Activity),
+        Vec2::new(1440.0, 1200.0),
+        false,
+        false,
+        false,
+    );
+    assert!(
+        h.query_all_by_label_contains("Coffee and lunch")
+            .next()
+            .is_some()
+    );
+    assert!(
+        h.query_all_by_label_contains("Design workshop")
+            .next()
+            .is_some()
+    );
+    h.state_mut().ui.activity.search = String::from("workshop");
+    h.run();
+    assert!(
+        h.query_all_by_label_contains("Design workshop")
+            .next()
+            .is_some()
+    );
+    assert!(
+        h.query_all_by_label_contains("Coffee and lunch")
+            .next()
+            .is_none()
+    );
+    h.state_mut().ui.activity.search.clear();
+    h.state_mut().ui.activity.filter = 2; // Money out
+    h.run();
+    assert!(
+        h.query_all_by_label_contains("Coffee and lunch")
+            .next()
+            .is_some()
+    );
+    assert!(
+        h.query_all_by_label_contains("Design workshop")
+            .next()
+            .is_none()
+    );
+}
+
+/// Wave 4: In-flight signing/proving spinner shows in the top bar while `busy_label` is active,
+/// and the consistent global Help entry opens the Help dialog (WCAG 3.2.6).
+#[test]
+fn in_flight_spinner_and_global_help_dialog_work() {
+    let mut h = harness(
+        Target::screen(Screen::Home),
+        Vec2::new(1440.0, 900.0),
+        false,
+        false,
+        false,
+    );
+    h.state_mut().snap.busy_label = Some(String::from("Signing and proving…"));
+    // Spinner requests continuous animation repaints, so step deterministically.
+    h.run_steps(2);
+    assert!(
+        h.query_all_by_label_contains("Signing and proving")
+            .any(|n| n.role() == egui::accesskit::Role::ProgressIndicator),
+        "busy_label must display an accessible Spinner"
+    );
+    h.state_mut().snap.busy_label = None;
+    h.run();
+    h.get_by_label("Help and keyboard shortcuts").click();
+    h.run();
+    assert!(h.query_by_label("Help and shortcuts").is_some());
+    assert!(h.query_by_label("Open Security checkup").is_some());
+}
+
+/// Wave 4: 200% zoom resilience (effective 640×480 logical viewport renders without panic or loss
+/// of core controls).
+#[test]
+fn two_hundred_percent_zoom_renders_cleanly() {
+    let h = harness(
+        Target::screen(Screen::Home),
+        Vec2::new(640.0, 480.0),
+        false,
+        false,
+        false,
+    );
+    assert!(h.query_all_by_label_contains("Portfolio").next().is_some());
+    assert!(h.query_all_by_label_contains("Available").next().is_some());
+}
+
+/// Wave 5: PQ ZK Shielded Pool (`Pay > Private pool`) displays shielded balance, reveals
+/// viewing keys (`IVK`/`FVK`), and routes Shield/Spend/Proof of Innocence through `Review`.
+#[test]
+fn wave5_shielded_pool_viewing_keys_and_proof_of_innocence_gate_through_review() {
+    for dark in [false, true] {
+        let mut h = harness(
+            Target::segment(Screen::Pay, crate::nav::pay::PRIVATE_POOL),
+            Vec2::new(1440.0, 1800.0),
+            dark,
+            false,
+            false,
+        );
+        for label in [
+            "Shielded balance",
+            "Unspent notes",
+            "Viewing keys",
+            "Proof of Innocence",
+            "Private spend",
+            "Unshield",
+        ] {
+            assert!(
+                h.query_all_by_label_contains(label).next().is_some(),
+                "Shielded pool (dark={dark}): missing {label:?}"
+            );
+        }
+        // Viewing keys stay masked until explicitly revealed.
+        assert!(h.query_all_by_label_contains("xcrivk1_").next().is_none());
+        h.get_by_label("Reveal viewing keys").click();
+        h.run();
+        assert!(h.query_all_by_label_contains("xcrivk1_").next().is_some());
+        assert!(h.query_all_by_label_contains("xcrfvk1_").next().is_some());
+    }
+}
+
+/// Wave 5: Post-Quantum Key Rotation, Multisig Accounts, and Air-Gapped Cold Signing /
+/// Watch-Only draw inside `Security > Keys & cold sign` and gate writes through `Review`.
+#[test]
+fn wave5_key_rotation_multisig_and_cold_sign_gate_through_review() {
+    let mut h = harness(
+        Target::segment(Screen::Security, crate::nav::security::KEYS),
+        Vec2::new(1440.0, 2200.0),
+        false,
+        false,
+        false,
+    );
+    for label in [
+        crate::key_rotation_tab::TITLE,
+        "ML-DSA-87",
+        "SLH-DSA-256s",
+        "FORS escape key",
+        crate::multisig_tab::TITLE,
+        crate::cold_sign_tab::TITLE,
+        "xcrwatch1:sampledescriptor",
+    ] {
+        assert!(
+            h.query_all_by_label_contains(label).next().is_some(),
+            "Keys & cold sign: missing {label:?}"
+        );
+    }
+    assert!(!review::is_open(&h.ctx));
+    h.get_by_label("Review key rotation").click();
+    h.run();
+    assert!(
+        review::is_open(&h.ctx),
+        "PQ key rotation must open Review dialog"
+    );
+}
+
+/// Wave 5: Subscriptions (`Pay > More`) and Node Telemetry (`Mining and node > Node`) draw
+/// real backend-backed state and respect all search keywords in `Ctrl+K`.
+#[test]
+fn wave5_subscriptions_and_node_telemetry_draw() {
+    let h = harness(
+        Target::segment(Screen::Node, crate::nav::node::NODE),
+        Vec2::new(1440.0, 2000.0),
+        false,
+        false,
+        false,
+    );
+    for label in [
+        "Network telemetry",
+        "Elastic fee rooms",
+        "Supply line work",
+        "Peers reached (24h)",
+    ] {
+        assert!(
+            h.query_all_by_label_contains(label).next().is_some(),
+            "Node telemetry missing {label:?}"
+        );
+    }
+
+    for (query, title) in [
+        ("shielded", "Private shielded pool"),
+        ("fvk", "Viewing keys (FVK and IVK)"),
+        ("innocence", "Proof of Innocence"),
+        ("rotation", "Post-quantum keys and key rotation"),
+        ("multisig", "Multisig accounts"),
+        ("xcrwatch1", "Cold signing and watch-only"),
+        ("subscription", "Subscriptions and mandates"),
+        ("advanced", "Wallet details (Advanced)"),
+        ("help", "Help and keyboard shortcuts"),
+    ] {
+        assert!(
+            crate::nav::COMMANDS.iter().any(|c| c.title == title
+                && crate::nav::matches(
+                    query,
+                    &format!("{} {} {}", c.title, c.keywords, c.action.breadcrumb())
+                )),
+            "Palette query {query:?} did not find {title:?}"
+        );
     }
 }

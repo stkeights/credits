@@ -352,9 +352,9 @@ pub fn take_code_from_send_box(st: &mut PaymentsUi, send_to: &mut String) -> Opt
     st.open_next = Some(key);
     send_to.clear();
     Some(if matches!(key, "pay_local_invoice" | "open_pay_button") {
-        2
+        crate::nav::pay::REQUEST
     } else {
-        3
+        crate::nav::pay::MORE
     })
 }
 

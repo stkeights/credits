@@ -43,7 +43,7 @@
 use std::sync::{Arc, Mutex, mpsc};
 
 use eframe::egui::{self, Align, Layout};
-use xcr_ui::{Banner, Button, Icon, TextRole, Theme, Weight, space};
+use xcr_ui::{Banner, Button, HoldButton, Icon, TextRole, Theme, Weight, space};
 
 use crate::backend::UserCommand;
 use crate::kit;
@@ -64,6 +64,11 @@ pub struct Review {
     first_time: bool,
     lines: Vec<(String, String)>,
     warnings: Vec<String>,
+    /// True when a high-risk warning (look-alike recipient, self-send, override) requires
+    /// explicit acknowledgment in addition to press-and-hold confirmation.
+    serious_warning: bool,
+    /// User has checked the acknowledgment box for a high-risk warning.
+    warning_acknowledged: bool,
     confirm: String,
     // Shared so the review can live in egui's context data, which needs `Clone`.
     command: Arc<Mutex<Option<UserCommand>>>,
@@ -99,6 +104,8 @@ impl Review {
             first_time: false,
             lines: Vec::new(),
             warnings: Vec::new(),
+            serious_warning: false,
+            warning_acknowledged: false,
             confirm: confirm.into(),
             command: Arc::new(Mutex::new(Some(command))),
             cancel_window: None,
@@ -190,15 +197,25 @@ impl Review {
     }
 
     /// A warning shown above the others, for something that matters more (a look-alike
-    /// recipient).
+    /// recipient or first-time recipient notice).
     pub fn warn_first(mut self, w: impl Into<String>) -> Self {
         self.warnings.insert(0, w.into());
+        self
+    }
+
+    /// Requires explicit warning acknowledgment plus press-and-hold confirmation before sending
+    /// (used for look-alike overrides, self-send, and unusually high fees).
+    pub fn require_hold(mut self) -> Self {
+        self.serious_warning = true;
         self
     }
 
     /// Renames the confirm button, e.g. "Send anyway" after a serious warning.
     pub fn confirm_label(mut self, label: impl Into<String>) -> Self {
         self.confirm = label.into();
+        if !self.warnings.is_empty() {
+            self.serious_warning = true;
+        }
         self
     }
 
@@ -269,9 +286,12 @@ pub fn show(ctx: &egui::Context, pal: &ThemePalette, cmd_tx: &mpsc::Sender<UserC
     let mut confirm = false;
     let mut cancel = false;
     let mut window = review.cancel_window.clone();
+    let mut ack = review.warning_acknowledged;
     let screen = ctx.screen_rect();
     let width = 520.0_f32.min(screen.width() - 2.0 * space::XXL);
-    let max_body = (screen.height() - 2.0 * space::XXL - 160.0).max(200.0);
+    let has_warnings = !review.warnings.is_empty();
+    let pinned_reserve = if has_warnings { 260.0 } else { 160.0 };
+    let max_body = (screen.height() - 2.0 * space::XXL - pinned_reserve).max(160.0);
     let modal = egui::Modal::new(egui::Id::new("money_review_modal"))
         .frame(
             pal.sheet()
@@ -288,21 +308,60 @@ pub fn show(ctx: &egui::Context, pal: &ThemePalette, cmd_tx: &mpsc::Sender<UserC
                     }
                 });
             });
+            // Warnings are pinned ABOVE the ScrollArea so look-alike alerts, self-send notices,
+            // and high-fee warnings are NEVER clipped below the fold on 1440×900 or 1024×768.
+            if has_warnings {
+                ui.add_space(space::XS);
+                for w in &review.warnings {
+                    let banner = if review.serious_warning {
+                        Banner::danger(w)
+                    } else {
+                        Banner::warning(w)
+                    };
+                    let _ = banner.show(ui, &th);
+                    ui.add_space(space::XXS);
+                }
+            }
             ui.add_space(space::XS);
             egui::ScrollArea::vertical()
                 .max_height(max_body)
                 .auto_shrink([false, true])
                 .show(ui, |ui| body(ui, &th, &review, window.as_mut()));
+            if review.serious_warning {
+                ui.add_space(space::SM);
+                ui.checkbox(&mut ack, "I checked the warning above and want to proceed");
+            }
             ui.add_space(space::MD);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = space::XS;
-                if Button::primary(&review.confirm).show(ui, &th).clicked() {
+            if review.serious_warning {
+                let blocked = (!ack).then_some("Check the warning acknowledgment above");
+                if HoldButton::new(&review.confirm)
+                    .id_salt("review_hold_confirm")
+                    .destructive()
+                    .blocked(blocked)
+                    .show(ui, &th)
+                    .confirmed
+                {
                     confirm = true;
                 }
-                if Button::tertiary("Cancel").show(ui, &th).clicked() {
+                ui.add_space(space::XS);
+                if Button::tertiary("Cancel")
+                    .full_width()
+                    .show(ui, &th)
+                    .clicked()
+                {
                     cancel = true;
                 }
-            });
+            } else {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = space::XS;
+                    if Button::primary(&review.confirm).show(ui, &th).clicked() {
+                        confirm = true;
+                    }
+                    if Button::tertiary("Cancel").show(ui, &th).clicked() {
+                        cancel = true;
+                    }
+                });
+            }
         });
     if modal.should_close() {
         cancel = true;
@@ -318,10 +377,11 @@ pub fn show(ctx: &egui::Context, pal: &ThemePalette, cmd_tx: &mpsc::Sender<UserC
         ctx.data_mut(|d| d.remove::<Review>(slot()));
     } else if cancel {
         ctx.data_mut(|d| d.remove::<Review>(slot()));
-    } else if let Some(w) = window {
-        // Keep the user's choice for the next frame.
+    } else {
+        // Keep the user's cancel-window and warning-acknowledgment state for the next frame.
         let mut kept = review;
-        kept.cancel_window = Some(w);
+        kept.cancel_window = window;
+        kept.warning_acknowledged = ack;
         ctx.data_mut(|d| d.insert_temp(slot(), kept));
     }
 }
@@ -384,10 +444,6 @@ fn body(ui: &mut egui::Ui, th: &Theme, review: &Review, window: Option<&mut Canc
         let has_note = review.lines.iter().any(|(k, _)| k == "Note");
         ui.add_space(space::SM);
         show_cancel_window(ui, th, w, has_note);
-    }
-    for w in &review.warnings {
-        ui.add_space(space::XS);
-        let _ = Banner::warning(w).show(ui, th);
     }
 }
 
@@ -478,19 +534,30 @@ mod tests {
         .hero("25.00 XCR")
         .address("To", "address:9f2c41aa0b7e")
         .line("Network fee (at most)", "0.00001 XCR")
-        .warn("Payments can't be undone.")
     }
 
-    fn harness(tx: mpsc::Sender<UserCommand>) -> Harness<'static> {
+    fn sample_with_warning() -> Review {
+        sample().warn("Payments can't be undone.")
+    }
+
+    fn harness_review(
+        tx: mpsc::Sender<UserCommand>,
+        size: egui::Vec2,
+        review: Review,
+    ) -> Harness<'static> {
         let pal = ThemePalette::light();
         let mut h = Harness::builder()
-            .with_size(egui::vec2(800.0, 640.0))
+            .with_size(size)
             .build(move |ctx| show(ctx, &pal, &tx));
         crate::theme_qr::install_fonts(&h.ctx);
         crate::theme_qr::apply_credits_theme(&h.ctx, false);
-        request(&h.ctx, sample());
+        request(&h.ctx, review);
         h.run();
         h
+    }
+
+    fn harness(tx: mpsc::Sender<UserCommand>) -> Harness<'static> {
+        harness_review(tx, egui::vec2(800.0, 640.0), sample())
     }
 
     #[test]
@@ -508,6 +575,99 @@ mod tests {
             h.query_by_label("Send 25.00 XCR").is_none(),
             "dialog stayed open"
         );
+    }
+
+    /// Wave 4: Warnings are pinned ABOVE the scroll area so look-alike and self-send alerts
+    /// are never clipped below the fold even in short viewports.
+    #[test]
+    fn warnings_are_pinned_above_the_scroll_body() {
+        let (tx, _rx) = mpsc::channel();
+        let r = sample_with_warning().warn_first("Looks like @maya but isn't the same address.");
+        let h = harness_review(tx, egui::vec2(800.0, 480.0), r);
+        let warn_box = h
+            .query_all_by_label_contains("Looks like @maya")
+            .next()
+            .expect("pinned warning rendered")
+            .bounding_box()
+            .expect("warning bbox");
+        let summary_box = h
+            .query_all_by_label_contains("You're sending 25.00 XCR")
+            .next()
+            .expect("summary rendered")
+            .bounding_box()
+            .expect("summary bbox");
+        assert!(
+            warn_box.y1 <= summary_box.y0 + 8.0,
+            "warning (y1={}) must sit above the scrollable body (y0={})",
+            warn_box.y1,
+            summary_box.y0
+        );
+    }
+
+    /// Wave 4: Warning-bearing transfers require deliberate press-and-hold (quick single click
+    /// does not send), and serious warnings (`Send anyway` / look-alike) require explicit
+    /// acknowledgment checkbox before confirming.
+    #[test]
+    fn warning_and_look_alike_reviews_require_deliberate_confirmation() {
+        let (tx, rx) = mpsc::channel();
+        let r = sample_with_warning()
+            .warn_first("Looks like @maya but isn't the same address.")
+            .confirm_label("Send anyway");
+        let mut h = harness_review(tx, egui::vec2(800.0, 720.0), r);
+        // Confirm button is blocked until the warning checkbox is checked.
+        assert!(
+            h.query_by_label("Check the warning acknowledgment above")
+                .is_some()
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Checking the acknowledgment enables the HoldButton; a brief pointer tap (well under
+        // HoldButton's 0.6s hold duration) must NOT confirm.
+        h.get_by_label("I checked the warning above and want to proceed")
+            .click();
+        h.run();
+        let rect = h
+            .query_all_by_label_contains("Send anyway, Press and hold to confirm")
+            .next()
+            .expect("Send anyway hold button enabled")
+            .bounding_box()
+            .expect("hold button bbox");
+        let center = egui::pos2(
+            ((rect.x0 + rect.x1) * 0.5) as f32,
+            ((rect.y0 + rect.y1) * 0.5) as f32,
+        );
+        h.input_mut().events.push(egui::Event::PointerMoved(center));
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        assert!(
+            rx.try_recv().is_err(),
+            "quick pointer tap must not bypass HoldButton on warning transfer"
+        );
+        assert!(is_open(&h.ctx), "review stays open after a quick tap");
+
+        // Deliberate keyboard/accessibility activation confirms once and closes the modal.
+        h.query_all_by_label_contains("Send anyway, Press and hold to confirm")
+            .next()
+            .expect("Send anyway hold button still open")
+            .click();
+        h.run();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UserCommand::SendSimplePayment { .. })
+        ));
+        assert!(!is_open(&h.ctx));
     }
 
     fn harness_with_window(tx: mpsc::Sender<UserCommand>, on: bool) -> Harness<'static> {
@@ -609,7 +769,11 @@ mod tests {
                 .is_none(),
             "no switch the shield would overrule"
         );
-        assert!(h.query_by_label("Required by your scam shield").is_some());
+        assert!(
+            h.query_all_by_label_contains("Required by your scam shield")
+                .next()
+                .is_some()
+        );
         assert!(h.query_by_label_contains("keeps this on because").is_some());
         h.get_by_label("Send 25.00 XCR").click();
         h.run();

@@ -84,7 +84,7 @@ pub(super) fn choose(f: &Form, tab: &TabCard) -> Result<(Amount, SplitChoice), S
             return Err("Pick someone besides you".into());
         }
         // Core gives everyone at least one bit.
-        if amount.bits() < who.len() as u64 {
+        if amount.bits() < who.len() as u128 {
             return Err("Too small to split".into());
         }
         return Ok((amount, SplitChoice::Even(who)));
@@ -185,7 +185,7 @@ pub(super) fn form(ui: &mut egui::Ui, cx: &Cx, f: &mut Form, tab: &TabCard) {
     }
     let chosen = choose(f, tab);
     if let Ok((amount, SplitChoice::Even(who))) = &chosen {
-        let each = Amount::from_bits(amount.bits() / who.len().max(1) as u64);
+        let each = Amount::from_bits(amount.bits() / who.len().max(1) as u128);
         kit::note(
             ui,
             &cx.th,

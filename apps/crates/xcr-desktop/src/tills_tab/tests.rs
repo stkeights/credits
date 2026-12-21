@@ -95,7 +95,7 @@ fn a_refund_on_a_lane_says_so_and_is_sent_only_when_confirmed() {
     match confirm(review) {
         Some(UserCommand::Tills(TillsCommand::Refund(plan))) => {
             assert_eq!(plan.route, RefundRoute::Lane(2));
-            assert_eq!(plan.amount, Amount::from_bits(4_950_000));
+            assert_eq!(plan.amount, Amount::from_chips(495).unwrap());
             assert_eq!(plan.paid_in, Some(paid.key()));
         }
         _ => panic!("expected the refund after confirming"),

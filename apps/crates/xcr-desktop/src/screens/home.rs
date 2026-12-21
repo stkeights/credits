@@ -36,20 +36,20 @@
 //! earned), then activity and holdings on the left and what needs you, the market and the
 //! earnings chart on the right. One column under 1100 px.
 
-use eframe::egui;
+use eframe::egui::{self, CornerRadius, Stroke, StrokeKind, WidgetInfo, WidgetType};
 use xcr_primitives::Amount;
 use xcr_ui::{
     ActivityRow, Avatar, Change, EmptyState, Icon, ListRow, StatTile, StatusChip, Tone, Trend,
-    space,
+    radius, space,
 };
 
 use crate::backend::{ActiveNetworkMode, format_vault_remaining};
 use crate::kit;
-use crate::nav::{Screen, Target};
+use crate::nav::{self, Screen, Target};
 use crate::shell::Cx;
 use crate::wallet_tab::{estimated_total_portfolio_xcr, reserved_in_orders_and_escrows};
 
-use super::{event_line, number_and_unit};
+use super::{compact_number_and_unit, event_line};
 
 #[derive(Default)]
 pub struct HomeUi {
@@ -107,10 +107,10 @@ fn stat_tiles(ui: &mut egui::Ui, cx: &mut Cx) {
     let portfolio = estimated_total_portfolio_xcr(snap);
     let available = snap.available_wallet_balance();
     let vault = snap.total_in_vault();
-    let (p_n, unit) = number_and_unit(snap, portfolio);
-    let (a_n, _) = number_and_unit(snap, available);
-    let (v_n, _) = number_and_unit(snap, vault);
-    let (e_n, _) = number_and_unit(snap, snap.session_earned);
+    let (p_n, unit, p_tip) = compact_number_and_unit(snap, portfolio);
+    let (a_n, _, a_tip) = compact_number_and_unit(snap, available);
+    let (v_n, _, v_tip) = compact_number_and_unit(snap, vault);
+    let (e_n, _, e_tip) = compact_number_and_unit(snap, snap.session_earned);
     let spark: Vec<f32> = snap.balance_history.iter().map(|v| *v as f32).collect();
     let reserved = reserved_in_orders_and_escrows(snap);
 
@@ -161,6 +161,30 @@ fn stat_tiles(ui: &mut egui::Ui, cx: &mut Cx) {
     };
     let mut clicked = None;
     let mut track = |r: egui::Response, i: usize, ui: &mut egui::Ui| {
+        let exact_tip = match i {
+            0 => p_tip.as_deref(),
+            1 => a_tip.as_deref(),
+            2 => v_tip.as_deref(),
+            _ => e_tip.as_deref(),
+        };
+        // Portfolio (0) is an informational summary tile — no clickable sense or misleading hand cursor.
+        if i == 0 {
+            if let Some(tip) = exact_tip {
+                let _ = r.on_hover_text(tip);
+            }
+            return;
+        }
+        let (acc_name, dest_tip) = match i {
+            1 => (format!("Available, {a_n} {unit}. Open Pay"), "Open Pay"),
+            2 => (
+                format!("In vault, {v_n} {unit}. Open Safety Vault"),
+                "Open Safety Vault",
+            ),
+            _ => (
+                format!("Earned this session, {e_n} {unit}. Open Mining and proving"),
+                "Open Mining and proving",
+            ),
+        };
         let r = ui.interact(
             r.rect,
             egui::Id::new(("home_tile", i)),
@@ -169,33 +193,58 @@ fn stat_tiles(ui: &mut egui::Ui, cx: &mut Cx) {
         if r.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if r.clicked() {
+        if r.has_focus() {
+            ui.painter().rect_stroke(
+                r.rect.expand(2.0),
+                CornerRadius::same(radius::CARD),
+                Stroke::new(2.0_f32, th.pal.primary),
+                StrokeKind::Outside,
+            );
+        }
+        r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &acc_name));
+        let hover = match exact_tip {
+            Some(tip) => format!("{tip}\n{dest_tip}"),
+            None => dest_tip.to_owned(),
+        };
+        if r.on_hover_text(hover).clicked() {
             clicked = Some(i);
         }
     };
-    if kit::stat_columns(ui) == 4 {
-        kit::columns(ui, 4, |c| {
-            for (i, col) in c.iter_mut().enumerate() {
-                let r = tiles(col, i);
-                track(r, i, col);
-            }
-        });
-    } else {
-        for row in 0..2 {
-            kit::columns(ui, 2, |c| {
-                for (j, col) in c.iter_mut().enumerate() {
-                    let i = row * 2 + j;
+    match kit::stat_columns(ui) {
+        4 => {
+            kit::columns(ui, 4, |c| {
+                for (i, col) in c.iter_mut().enumerate() {
                     let r = tiles(col, i);
                     track(r, i, col);
                 }
             });
-            ui.add_space(space::CARD_GAP);
+        }
+        2 => {
+            for row in 0..2 {
+                kit::columns(ui, 2, |c| {
+                    for (j, col) in c.iter_mut().enumerate() {
+                        let i = row * 2 + j;
+                        let r = tiles(col, i);
+                        track(r, i, col);
+                    }
+                });
+                ui.add_space(space::CARD_GAP);
+            }
+        }
+        _ => {
+            for i in 0..4 {
+                let r = tiles(ui, i);
+                track(r, i, ui);
+                ui.add_space(space::XS);
+            }
         }
     }
     cx.go = match clicked {
-        Some(1) => Some(Target::segment(Screen::Pay, 0)),
-        Some(2) => Some(Target::segment(Screen::Grow, 0)),
-        Some(3) => Some(Target::screen(Screen::Mining)),
+        Some(1) => Some(Target::segment(Screen::Pay, nav::pay::SEND)),
+        Some(2) => {
+            Some(Target::segment(Screen::Security, nav::security::SAVINGS).card("Safety Vault"))
+        }
+        Some(3) => Some(Target::segment(Screen::Node, nav::node::MINING)),
         _ => cx.go,
     };
 }
@@ -266,7 +315,9 @@ fn holdings_card(ui: &mut egui::Ui, cx: &mut Cx) {
         )
         .clicked()
         {
-            go = Some(Target::segment(Screen::Grow, 0));
+            go = Some(
+                Target::segment(Screen::Security, nav::security::SAVINGS).card("Safety Vault"),
+            );
         }
         let reserved = reserved_in_orders_and_escrows(snap);
         if !reserved.is_zero()
@@ -287,7 +338,7 @@ fn holdings_card(ui: &mut egui::Ui, cx: &mut Cx) {
             } else {
                 format!(
                     "{} {}",
-                    xcr_primitives::group_thousands(a.owner_balance),
+                    xcr_primitives::group_thousands(u128::from(a.owner_balance)),
                     a.ticker
                 )
             };
@@ -295,8 +346,7 @@ fn holdings_card(ui: &mut egui::Ui, cx: &mut Cx) {
                 Some(mid) => format!(
                     "\u{2248} {}",
                     snap.display_amount(Amount::from_bits(
-                        (u128::from(a.owner_balance) * u128::from(mid)).min(u128::from(u64::MAX))
-                            as u64
+                        u128::from(a.owner_balance).saturating_mul(mid)
                     ))
                 ),
                 None => String::from("No price yet"),
@@ -421,6 +471,6 @@ fn earnings_card(ui: &mut egui::Ui, cx: &mut Cx) {
         }
     });
     if open {
-        cx.go = Some(Target::screen(Screen::Mining));
+        cx.go = Some(Target::segment(Screen::Node, nav::node::MINING));
     }
 }

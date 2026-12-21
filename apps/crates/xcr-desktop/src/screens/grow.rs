@@ -42,45 +42,77 @@ use xcr_ui::{AmountInput, Button, EmptyState, Icon, StatusChip, TextRole, Tone, 
 use crate::backend::{UserCommand, format_vault_remaining, vault_unlock_progress};
 use crate::exchange::{self, ExchangeUiState};
 use crate::kit;
-use crate::nav::{GROW_SEGMENTS, Screen, Target};
+use crate::nav::{self, Screen, Target};
 use crate::review::{self, Review};
 use crate::shell::Cx;
 
 #[derive(Default)]
 pub struct GrowUi {
-    pub segment: usize,
     amount: String,
     /// Where a withdrawal goes when it shouldn't come back to this wallet (under Details).
     elsewhere: String,
 }
 
-pub fn show(
+/// Grow: liquidity pools that earn trading fees, computer earnings summary, and a clear
+/// pointer to the 0%-yield Safety Vault in Security and recovery.
+pub fn show(ui: &mut egui::Ui, cx: &mut Cx, _st: &mut GrowUi, ex: &mut ExchangeUiState) {
+    let th = cx.th;
+    kit::page_header(ui, &th, "Grow", Screen::Grow.blurb(), |_| {});
+    exchange::pools_segment(ui, cx, ex);
+    ui.add_space(space::CARD_GAP);
+    kit::split(
+        ui,
+        cx,
+        |ui, cx| earned_card(ui, cx),
+        |ui, cx| vault_pointer_card(ui, cx),
+    );
+}
+
+/// Renders the full 24-hour Safety Vault (deposit, withdrawals, guardian) inside
+/// `Security and recovery > Vault & heirs`.
+pub fn render_vault_section(
     ui: &mut egui::Ui,
     cx: &mut Cx,
     st: &mut GrowUi,
-    ex: &mut ExchangeUiState,
     family: &mut crate::family_tab::FamilyUi,
 ) {
-    let th = cx.th;
-    kit::page_header(ui, &th, "Grow", Screen::Grow.blurb(), |_| {});
-    kit::segments(ui, &th, &mut st.segment, &GROW_SEGMENTS);
+    kit::split_ratio(
+        ui,
+        0.55,
+        &mut (&mut *cx, &mut *st),
+        |ui, (cx, st)| vault_card(ui, cx, st),
+        |ui, (cx, _)| {
+            withdrawals_card(ui, cx);
+        },
+    );
+    crate::family_tab::render_guardian(ui, cx.snap, family, cx.host.cmd_tx, &cx.th.pal);
     ui.add_space(space::MD);
-    if st.segment == 0 {
-        kit::split_ratio(
+}
+
+fn vault_pointer_card(ui: &mut egui::Ui, cx: &mut Cx) {
+    let th = cx.th;
+    let snap = cx.snap;
+    kit::card(ui, &th, "Safety Vault (in Security)", |ui| {
+        kit::para(
             ui,
-            0.55,
-            &mut (&mut *cx, &mut *st),
-            |ui, (cx, st)| vault_card(ui, cx, st),
-            |ui, (cx, _)| {
-                withdrawals_card(ui, cx);
-                earned_card(ui, cx);
-            },
+            &th,
+            "Looking for the 24-hour Safety Vault? Because vaulting protects your XCR without \
+             yield, it lives under Security and recovery.",
         );
-        // Guardian approval for vault withdrawals (family and recovery).
-        crate::family_tab::render_guardian(ui, cx.snap, family, cx.host.cmd_tx, &cx.th.pal);
-    } else {
-        exchange::pools_segment(ui, cx, ex);
-    }
+        ui.add_space(space::XS);
+        kit::kv(
+            ui,
+            &th,
+            "In vault now",
+            &snap.display_amount(snap.total_in_vault()),
+        );
+        ui.add_space(space::SM);
+        if kit::secondary(ui, &th, Icon::Vault, "Open Safety Vault").clicked() {
+            cx.go = Some(
+                Target::segment(Screen::Security, nav::security::SAVINGS).card("Safety Vault"),
+            );
+        }
+    });
 }
 
 fn vault_card(ui: &mut egui::Ui, cx: &mut Cx, st: &mut GrowUi) {
@@ -379,7 +411,7 @@ fn earned_card(ui: &mut egui::Ui, cx: &mut Cx) {
         );
     });
     if open {
-        cx.go = Some(Target::screen(Screen::Mining));
+        cx.go = Some(Target::segment(Screen::Node, nav::node::MINING));
     }
 }
 

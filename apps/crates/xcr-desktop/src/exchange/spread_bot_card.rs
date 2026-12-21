@@ -218,7 +218,7 @@ fn limits(
     pal: &ThemePalette,
     asset: &MarketAssetInfo,
     ex_ui: &mut ExchangeUiState,
-    mid: Option<u64>,
+    mid: Option<u128>,
 ) -> Result<TradeKeyBand, String> {
     let per = &asset.ticker;
     let units = ex_ui.bot_units_per_side;
@@ -279,7 +279,7 @@ fn start_review(
     ex_ui: &ExchangeUiState,
     asset: &MarketAssetInfo,
     band: TradeKeyBand,
-    mid: Option<u64>,
+    mid: Option<u128>,
     max_budget: xcr_primitives::Amount,
 ) -> Review {
     let per = asset.ticker.as_str();
@@ -305,7 +305,7 @@ fn start_review(
         "Order size",
         format!(
             "{} {per}",
-            xcr_primitives::group_thousands(ex_ui.bot_units_per_side)
+            xcr_primitives::group_thousands(u128::from(ex_ui.bot_units_per_side))
         ),
     )
     .line("Most XCR it can use", max_budget.format_display());

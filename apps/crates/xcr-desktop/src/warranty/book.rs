@@ -208,7 +208,7 @@ impl WarrantyBook {
     /// Writes the book, sealed for this wallet only, replacing the file in one step.
     pub fn save(&self, path: &Path, seed: &[u8; 32]) -> io::Result<()> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            xcr_secrets::ensure_owner_only_dir(dir)?;
         }
         let sealed = seal_for_wallet(
             seed,

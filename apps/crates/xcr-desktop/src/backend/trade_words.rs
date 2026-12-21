@@ -36,10 +36,10 @@
 //! developers ("best-price swap via pool: … (order book offered …)", "resting order cancelled
 //! and escrow refunded in 1-RTT"); a toast says what happened and what happens next in plain
 //! words instead (`docs/DESIGN.md` §6, snackbar), and names no route, protocol or field. The
-//! texts read here are the ones `xcr-node` writes (`pools_and_onboarding/best_price_swap.rs`,
-//! `exchange_and_polls/orders.rs` and its staged ledger, `pools_and_onboarding/restricted_keys.rs`
-//! for the spread bot's key); one this app doesn't know still gets a plain sentence, never the
-//! node's own words.
+//! texts read here are the ones `xcr-node` and `xcr-state-transition` write
+//! (`xcr-state-transition/src/smart_order_router.rs`, `exchange_and_polls/orders.rs` and its
+//! staged ledger, `pools_and_onboarding/restricted_keys.rs` for the spread bot's key); one this
+//! app doesn't know still gets a plain sentence, never the node's own words.
 
 use xcr_primitives::Amount;
 use xcr_sdk::parse_decimal_xcr;
@@ -64,7 +64,10 @@ pub(crate) fn swap_done_words(receipt: &str, bought_token: bool, ticker: &str) -
     };
     match read() {
         Some((xcr, units)) => {
-            let token = format!("{} {ticker}", xcr_primitives::group_thousands(units));
+            let token = format!(
+                "{} {ticker}",
+                xcr_primitives::group_thousands(u128::from(units))
+            );
             if bought_token {
                 format!("Swapped {} for {token}", xcr.format_display())
             } else {
@@ -76,7 +79,8 @@ pub(crate) fn swap_done_words(receipt: &str, bought_token: bool, ticker: &str) -
     }
 }
 
-/// Why the network turned a swap down, from the reasons `best_price_swap.rs` gives. Each says
+/// Why the network turned a swap down, from the reasons
+/// `xcr-state-transition/src/smart_order_router.rs` gives. Each says
 /// that nothing moved and what to do about it (Nielsen 9: recognise, diagnose, recover).
 pub(crate) fn swap_refused(reason: &str, ticker: &str) -> String {
     let r = reason.to_ascii_lowercase();
@@ -135,14 +139,14 @@ pub(crate) fn order_refused(reason: &str, ticker: &str) -> String {
 pub(crate) fn order_placed(
     sell: bool,
     units: u64,
-    price_bits: u64,
+    price_bits: u128,
     ticker: &str,
     immediate_or_cancel: bool,
 ) -> String {
     let order = format!(
         "{} {} {ticker} at {} each.",
         if sell { "sell" } else { "buy" },
-        xcr_primitives::group_thousands(units),
+        xcr_primitives::group_thousands(u128::from(units)),
         Amount::from_bits(price_bits).format_display(),
     );
     if immediate_or_cancel {
@@ -307,8 +311,8 @@ mod tests {
         assert_eq!(e.words, "Swapped 10,400 USDX for XCR");
     }
 
-    /// Every reason `best_price_swap.rs` and `orders.rs` give, and one they might add, reads
-    /// as a plain sentence with none of the node's words in it.
+    /// Every reason `xcr-state-transition/src/smart_order_router.rs` and `orders.rs` give, and
+    /// one they might add, reads as a plain sentence with none of the node's words in it.
     #[test]
     fn refusals_and_cancels_name_no_route_or_field() {
         let swap_reasons = [
@@ -427,7 +431,13 @@ mod tests {
             "Order cancelled. What it was holding is back in your wallet."
         );
         assert_eq!(
-            order_placed(true, 1_000, 500_000, "USDX", false),
+            order_placed(
+                true,
+                1_000,
+                xcr_primitives::BITS_PER_CREDIT / 2,
+                "USDX",
+                false
+            ),
             "Order placed: sell 1,000 USDX at 0.50 XCR each. It waits on the book until it fills \
              or you cancel it."
         );

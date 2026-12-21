@@ -120,13 +120,13 @@ pub(super) fn remove_pin(password: &str, ctx: &SafetyCtx<'_>) {
 
 /// The open wallet's own slot, if `password` opens it. In the decoy, the wallet open is the
 /// decoy: its password is the duress PIN that opened it, and the real wallet's password is
-/// refused, as a real wallet refuses its duress PIN ([`DuressError::NotTheWallet`] reads the
+/// refused, as a real wallet refuses its duress PIN ([`DuressError::WrongPassword`] reads the
 /// same as a wrong password). Opening tries both slots whatever the password, as core's does.
 fn open_own(raw: &[u8], session: &[u8; 32], password: &str) -> Result<OpenedWallet, String> {
     let opened =
         open_paired_wallet(raw, password).map_err(|_| DuressError::WrongPassword.to_string())?;
     if opened.seed.as_bytes() != session {
-        return Err(DuressError::NotTheWallet.to_string());
+        return Err(DuressError::WrongPassword.to_string());
     }
     Ok(opened)
 }

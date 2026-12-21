@@ -86,7 +86,7 @@ git -c core.autocrlf=false -c advice.detachedHead=false clone --quiet --no-local
 git -C "$BUILD" -c core.autocrlf=false checkout --quiet --detach "$commit"
 SOURCE_DATE_EPOCH="$(git -C "$BUILD" log -1 --format=%ct)"
 export SOURCE_DATE_EPOCH
-# The version string's commit (build.rs here and in xcr-types) comes from here, not from CI.
+# The version string's commit (build.rs here and in xcr-primitives) comes from here, not from CI.
 export XCR_GIT_SHA="$commit"
 say "Building $commit (commit time $SOURCE_DATE_EPOCH) with $(rustc --version)"
 

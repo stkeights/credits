@@ -165,7 +165,7 @@ pub(super) fn handle_place_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         let snap = read_state(state);
         if !is_sell_asset {
             let need = Amount::from_bits(
-                units
+                u128::from(units)
                     .saturating_mul(price_bits_per_unit)
                     .saturating_add(MIN_BASE_FEE_BITS),
             );
@@ -332,13 +332,13 @@ pub(super) fn handle_modify_pool_liquidity(cmd: UserCommand, ctx: &CommandCtx<'_
                 let done = if is_remove {
                     format!(
                         "Took {} pool shares out of the {ticker} pool. Your part of both sides is back in your wallet.",
-                        xcr_primitives::group_thousands(units_or_lp)
+                        xcr_primitives::group_thousands(u128::from(units_or_lp))
                     )
                 } else {
                     format!(
                         "Put {} and {} {ticker} into the {ticker} pool.",
                         xcr_amt.format_display(),
-                        xcr_primitives::group_thousands(units_or_lp)
+                        xcr_primitives::group_thousands(u128::from(units_or_lp))
                     )
                 };
                 mutate_state(state, |st| set_toast(st, done, true));
@@ -402,7 +402,7 @@ pub(super) fn handle_launch_asset_and_optional_pool(cmd: UserCommand, ctx: &Comm
                 contract_id: minted_asset_id,
                 ..
             }) => {
-                let supply = xcr_primitives::group_thousands(total_supply);
+                let supply = xcr_primitives::group_thousands(u128::from(total_supply));
                 let mut final_msg = format!("Made {supply} {ticker}. They're all in your wallet.");
                 let mut toast_ok = true;
                 if !pool_xcr.is_zero() && pool_units > 0 && pool_units <= total_supply {
@@ -420,7 +420,7 @@ pub(super) fn handle_launch_asset_and_optional_pool(cmd: UserCommand, ctx: &Comm
                             final_msg = format!(
                                 "Made {supply} {ticker} and opened its pool with {} and {} {ticker}.",
                                 pool_xcr.format_display(),
-                                xcr_primitives::group_thousands(pool_units)
+                                xcr_primitives::group_thousands(u128::from(pool_units))
                             );
                         }
                         Ok(NodeRpcResponse::ContractReceipt { message, .. })

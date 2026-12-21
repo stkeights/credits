@@ -172,8 +172,8 @@ fn a_trading_key_band_is_checked_before_its_review() {
         [UserCommand::TradeKeys(TradeKeyCommand::Bind { delegate, band, .. })] => {
             assert_eq!(*delegate, key_code(0x92));
             assert_eq!(band.asset_id, SUN);
-            assert_eq!(band.min_sell_price_bits, 50_000);
-            assert_eq!(band.max_buy_price_bits, 40_000);
+            assert_eq!(band.min_sell_price_bits, 5 * xcr_primitives::BITS_PER_CHIP);
+            assert_eq!(band.max_buy_price_bits, 4 * xcr_primitives::BITS_PER_CHIP);
             assert_eq!(band.max_units_per_day, 100);
             assert_eq!(band.max_units_per_order, None);
             assert!(band.validate().is_ok());

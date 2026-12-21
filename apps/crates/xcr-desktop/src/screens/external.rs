@@ -752,7 +752,7 @@ fn checked(ui: &mut egui::Ui, cx: &Cx, st: &mut ExternalUi, view: &View, q: &Quo
                 r = r.warn("No price is available right now, so this payment will be recorded without a local-currency value.");
             }
             if let Some(w) = &q.fee_warning {
-                r = r.warn_first(w.clone());
+                r = r.warn_first(w.clone()).require_hold();
             }
             review::request(ui.ctx(), r);
         }

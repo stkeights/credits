@@ -51,39 +51,142 @@
 #    Authenticode signature is removed (Get-XcrBuildHash).
 # It throws on anything else, so nothing is signed.
 
+# Returns $true iff $Bytes[$Start .. ($Start + $Length - 1)] is a single canonical ASN.1 DER
+# SEQUENCE covering the exact slice (mirrors contrib/repro/strip-authenticode.py).
+function Test-XcrExactDerSequence([byte[]]$Bytes, [long]$Start, [long]$Length) {
+    if ($Length -lt 2 -or $Bytes[$Start] -ne 0x30) { return $false }
+    [int]$lenByte = $Bytes[$Start + 1]
+    [long]$headerLen = 0
+    [long]$contentLen = 0
+    if ($lenByte -lt 0x80) {
+        $headerLen = 2
+        $contentLen = $lenByte
+    } else {
+        [int]$count = $lenByte -band 0x7F
+        # Reject indefinite length (0x80) and > 4-byte length octets.
+        if ($count -eq 0 -or $count -gt 4 -or (2 + $count) -gt $Length) { return $false }
+        # Canonical DER forbids leading zero bytes in definite length encodings.
+        if ($Bytes[$Start + 2] -eq 0) { return $false }
+        for ($i = 0; $i -lt $count; $i++) {
+            $contentLen = ($contentLen * 256) + [long]$Bytes[$Start + 2 + $i]
+        }
+        # Lengths < 128 must use the short form.
+        if ($contentLen -lt 0x80) { return $false }
+        $headerLen = 2 + $count
+    }
+    return ($headerLen + $contentLen) -eq $Length
+}
+
+# Strictly validates one or more 8-byte-aligned WIN_CERTIFICATE PKCS#7 SignedData DER structures
+# starting at $TableOffset and covering the exact remainder of $Bytes.
+function Test-XcrWinCertificateTable([byte[]]$Bytes, [long]$TableOffset) {
+    [long]$tableLen = $Bytes.Length - $TableOffset
+    if ($tableLen -lt 8) { return $false }
+    [long]$pos = 0
+    [int]$records = 0
+    while ($pos -lt $tableLen) {
+        if (($pos + 8) -gt $tableLen) { return $false }
+        [long]$dwLength = [BitConverter]::ToUInt32($Bytes, [int]($TableOffset + $pos))
+        [int]$wRevision = [BitConverter]::ToUInt16($Bytes, [int]($TableOffset + $pos + 4))
+        [int]$wCertType = [BitConverter]::ToUInt16($Bytes, [int]($TableOffset + $pos + 6))
+        if ($dwLength -lt 8 -or $wRevision -ne 0x0200 -or $wCertType -ne 0x0002) { return $false }
+        [long]$recEnd = $pos + $dwLength
+        if ($recEnd -gt $tableLen) { return $false }
+        if (-not (Test-XcrExactDerSequence $Bytes ($TableOffset + $pos + 8) ($dwLength - 8))) {
+            return $false
+        }
+        $records++
+        if ($recEnd -eq $tableLen) {
+            $pos = $recEnd
+            break
+        }
+        [long]$alignedLen = ($dwLength + 7) -band (-bnot 7L)
+        [long]$nextPos = $pos + $alignedLen
+        if ($nextPos -gt $tableLen) { return $false }
+        for ([long]$pad = $recEnd; $pad -lt $nextPos; $pad++) {
+            if ($Bytes[$TableOffset + $pad] -ne 0) { return $false }
+        }
+        $pos = $nextPos
+    }
+    return ($records -gt 0 -and $pos -eq $tableLen)
+}
+
 # The SHA-256 of a file as it was built: for a Windows PE file, without its Authenticode signature
-# (the certificate table cut off, its header entry and the PE checksum cleared, padded to a
-# multiple of 8 bytes); any other file as it is. Same as contrib/repro/strip-authenticode.py and
+# (validates COFF headers, all PE section raw bounds, and strict 8-byte-aligned WIN_CERTIFICATE
+# PKCS#7 SignedData DER framing to block unhashed overlay smuggling, cuts the verified certificate
+# table off the end, clears its header entry and the PE checksum, and verifies 8-byte alignment);
+# any other file as it is. Same as contrib/repro/strip-authenticode.py and
 # `xcr-release-verify --build-sums`.
 function Get-XcrBuildHash([string]$Path) {
     [byte[]]$b = [System.IO.File]::ReadAllBytes($Path)
     if ($b.Length -ge 64 -and $b[0] -eq 0x4D -and $b[1] -eq 0x5A) {
-        [long]$pe = [BitConverter]::ToUInt32($b, 60)
-        if ($pe + 24 -le $b.Length -and $b[$pe] -eq 0x50 -and $b[$pe + 1] -eq 0x45 -and $b[$pe + 2] -eq 0 -and $b[$pe + 3] -eq 0) {
-            [long]$opt = $pe + 24
+        [long]$lfanew = [BitConverter]::ToUInt32($b, 60)
+        if (($lfanew + 4) -le $b.Length -and $b[$lfanew] -eq 0x50 -and $b[$lfanew + 1] -eq 0x45 -and $b[$lfanew + 2] -eq 0 -and $b[$lfanew + 3] -eq 0) {
+            if (($lfanew + 24) -gt $b.Length) { throw "${Path}: truncated PE COFF header" }
+            [int]$numSections = [BitConverter]::ToUInt16($b, [int]($lfanew + 6))
+            [int]$sizeOfOptHeader = [BitConverter]::ToUInt16($b, [int]($lfanew + 20))
+            [long]$opt = $lfanew + 24
+            [long]$optEnd = $opt + $sizeOfOptHeader
+            if ($optEnd -gt $b.Length -or ($opt + 2) -gt $optEnd) {
+                throw "${Path}: invalid PE SizeOfOptionalHeader"
+            }
             [int]$magic = [BitConverter]::ToUInt16($b, [int]$opt)
-            [long]$dirs = switch ($magic) { 0x10b { $opt + 96 } 0x20b { $opt + 112 } default { -1 } }
-            if ($dirs -lt 0 -or $b.Length -lt $dirs) { throw "${Path}: the PE header is damaged or of an unknown kind" }
+            [long]$dirs = switch ($magic) { 0x10B { $opt + 96 } 0x20B { $opt + 112 } default { -1 } }
+            if ($dirs -lt 0) { throw "${Path}: unknown PE optional header" }
+            if ($dirs -gt $optEnd) { throw "${Path}: PE optional header smaller than data directory base" }
             [long]$count = [BitConverter]::ToUInt32($b, [int]($dirs - 4))
+            if (($dirs + $count * 8) -gt $optEnd) {
+                throw "${Path}: PE data directories exceed SizeOfOptionalHeader"
+            }
+            if (($opt + 68) -gt $optEnd) {
+                throw "${Path}: PE optional header missing SizeOfHeaders/CheckSum"
+            }
+            [long]$sizeOfHeaders = [BitConverter]::ToUInt32($b, [int]($opt + 60))
+            if ($sizeOfHeaders -gt $b.Length) { throw "${Path}: PE SizeOfHeaders exceeds file length" }
+            [long]$secTableEnd = $optEnd + ([long]$numSections * 40)
+            if ($secTableEnd -gt $b.Length) { throw "${Path}: PE section table exceeds file length" }
+
+            [long]$maxRawEnd = [Math]::Max($secTableEnd, $sizeOfHeaders)
+            for ($i = 0; $i -lt $numSections; $i++) {
+                [long]$secOff = $optEnd + ([long]$i * 40)
+                [long]$rawSize = [BitConverter]::ToUInt32($b, [int]($secOff + 16))
+                [long]$rawPtr = [BitConverter]::ToUInt32($b, [int]($secOff + 20))
+                if ($rawSize -gt 0) {
+                    [long]$secEnd = $rawPtr + $rawSize
+                    if ($secEnd -gt $b.Length) {
+                        throw "${Path}: PE section $i raw data exceeds file length"
+                    }
+                    if ($secEnd -gt $maxRawEnd) { $maxRawEnd = $secEnd }
+                }
+            }
+
             [long]$length = $b.Length
             [Array]::Clear($b, [int]($opt + 64), 4)
             if ($count -gt 4) {
                 [long]$entry = $dirs + 32
-                if ($entry + 8 -gt $b.Length) { throw "${Path}: the PE header is damaged" }
+                if (($entry + 8) -gt $optEnd) { throw "${Path}: PE security directory entry out of bounds" }
                 [long]$offset = [BitConverter]::ToUInt32($b, [int]$entry)
                 [long]$size = [BitConverter]::ToUInt32($b, [int]($entry + 4))
-                if ($size -ne 0) {
-                    if (($offset % 8) -ne 0 -or ($offset + $size) -ne $b.Length -or $offset -lt ($entry + 8)) {
-                        throw "${Path}: the certificate table is not at the end of the file"
+                if ($size -eq 0) {
+                    if ($offset -ne 0) {
+                        throw "${Path}: PE security directory has non-zero offset with zero size"
+                    }
+                } else {
+                    if ($size -lt 8 -or ($offset % 8) -ne 0 -or $offset -lt $maxRawEnd -or ($offset + $size) -ne $b.Length -or -not (Test-XcrWinCertificateTable $b $offset)) {
+                        throw "${Path}: invalid or non-trailing WIN_CERTIFICATE table"
                     }
                     $length = $offset
                 }
                 [Array]::Clear($b, [int]$entry, 8)
             }
-            [long]$padded = [long]([Math]::Ceiling($length / 8.0)) * 8
-            $out = New-Object byte[] $padded
-            [Array]::Copy($b, $out, $length)
-            $b = $out
+            if (($length % 8) -ne 0) {
+                throw "${Path}: PE image length is not 8-byte aligned"
+            }
+            if ($length -ne $b.Length) {
+                $out = New-Object byte[] $length
+                [Array]::Copy($b, $out, $length)
+                $b = $out
+            }
         }
     }
     $sha = [System.Security.Cryptography.SHA256]::Create()

@@ -159,7 +159,7 @@ fn paid(amount: &str, label: &str, refunded: &str) -> PaidIn {
 
 #[test]
 fn a_refund_uses_the_devices_lane_only_for_a_public_address() {
-    let public = "ab12cd34".repeat(8);
+    let public = xcr_crypto::format_payable_address(&Address::from_bytes([0xab; 32]));
     let p = paid("4.95", "Front counter", "");
     let plan = plan_refund(&public, "4.95", Some(&p), Some(2), xcr("100"), FEE).unwrap();
     assert_eq!(plan.route, RefundRoute::Lane(2));
@@ -199,7 +199,7 @@ fn a_refund_is_checked_before_the_review() {
         Err("Enter an amount like 5 or 2.50")
     );
     assert_eq!(
-        plan(to, "1.2345678", None, "5"),
+        plan(to, "1.2345678901234", None, "5"),
         Err("Enter an amount like 5 or 2.50")
     );
     // Never more than is left of the payment.
@@ -221,7 +221,7 @@ fn a_refund_is_checked_before_the_review() {
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!("xcr-desktop-tills-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
+    xcr_secrets::ensure_owner_only_dir(&d).unwrap();
     d
 }
 

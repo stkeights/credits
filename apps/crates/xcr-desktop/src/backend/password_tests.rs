@@ -171,12 +171,9 @@ fn the_decoy_changes_its_own_password_exactly_as_the_real_wallet_does() {
     assert_eq!(real_says[1], decoy_says[1]);
     assert_eq!(decoy_says[1], "Use at least 8 characters.");
     assert_eq!(real_says[2], "That's the password it has now.");
-    // The PIN is shorter than 8, so the length rule speaks first, as it does for a real
-    // wallet whose password was set short at setup. The same order of checks on both sides.
-    assert_eq!(decoy_says[2], "Use at least 8 characters.");
+    assert_eq!(decoy_says[2], "That's the password it has now.");
 
-    // A new password that would open the other slot is refused with neutral words. From the
-    // real wallet the PIN is too short to be a password at all, which is the same rule.
+    // A new password that would open the other slot is refused with neutral words.
     assert_eq!(
         change(&app, Some(PIN), PASSWORD),
         "Choose a different password."
@@ -185,7 +182,7 @@ fn the_decoy_changes_its_own_password_exactly_as_the_real_wallet_does() {
     assert_eq!(unlock(&app, PASSWORD), "Wallet unlocked.");
     assert_eq!(
         change(&app, Some(PASSWORD), PIN),
-        "Use at least 8 characters."
+        "Choose a different password."
     );
     app.run(UserCommand::LockWallet);
     assert_eq!(unlock(&app, PIN), "Wallet unlocked.");

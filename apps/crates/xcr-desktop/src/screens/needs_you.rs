@@ -236,7 +236,7 @@ pub fn prompts(snap: &UiSnapshot, now: u64) -> Vec<Prompt> {
             ),
             Icon::Vault,
             Tone::Warning,
-            Target::segment(Screen::Grow, 0).card("Withdrawals on their way"),
+            Target::segment(Screen::Security, security::SAVINGS).card("Withdrawals on their way"),
         );
     }
 
@@ -351,7 +351,7 @@ pub fn prompts(snap: &UiSnapshot, now: u64) -> Vec<Prompt> {
             );
         }
         if t.my_net_bits < 0 {
-            let owed = Amount::from_bits(u64::try_from(-t.my_net_bits).unwrap_or(u64::MAX));
+            let owed = Amount::from_bits(t.my_net_bits.unsigned_abs());
             add(
                 Urgency::Whenever,
                 0,
@@ -450,7 +450,7 @@ pub fn prompts(snap: &UiSnapshot, now: u64) -> Vec<Prompt> {
             ),
             Icon::Upload,
             Tone::Warning,
-            Target::screen(Screen::Node).card(crate::outbox_tab::TITLE),
+            Target::segment(Screen::Node, crate::nav::node::NODE).card(crate::outbox_tab::TITLE),
         );
     }
 
@@ -487,7 +487,7 @@ pub fn prompts(snap: &UiSnapshot, now: u64) -> Vec<Prompt> {
             String::from("Credits is looking for other computers on the network."),
             Icon::Offline,
             Tone::Neutral,
-            Target::screen(Screen::Node),
+            Target::segment(Screen::Node, crate::nav::node::NODE),
         );
     }
 

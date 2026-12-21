@@ -233,6 +233,45 @@ static STAMPED: Mutex<Option<HashMap<PathBuf, FileMark>>> = Mutex::new(None);
 /// payments the history gained in the last few minutes. `dir` is the wallet's data folder (the
 /// decoy session's while it is open), so a decoy prices only its own payments, in its own
 /// folder.
+/// Combined size and newest mtime across legacy monolithic `<history>` and rolling V3
+/// `<history>.seg.*` files (`EncryptedSegmentedLog`).
+fn history_mark(history: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let mut total_len = 0u64;
+    let mut newest: Option<std::time::SystemTime> = None;
+    let mut found = false;
+    if let Ok(meta) = std::fs::metadata(history) {
+        total_len = total_len.saturating_add(meta.len());
+        newest = meta.modified().ok();
+        found = true;
+    }
+    if let (Some(parent), Some(base_name)) = (
+        history.parent(),
+        history.file_name().and_then(|s| s.to_str()),
+    ) {
+        let prefix = format!("{base_name}.seg.");
+        if let Ok(rd) = std::fs::read_dir(parent) {
+            for ent in rd.flatten() {
+                if ent
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(&prefix))
+                    && let Ok(meta) = ent.metadata()
+                {
+                    total_len = total_len.saturating_add(meta.len());
+                    if let Ok(mt) = meta.modified() {
+                        newest = Some(match newest {
+                            Some(cur) if cur >= mt => cur,
+                            _ => mt,
+                        });
+                    }
+                    found = true;
+                }
+            }
+        }
+    }
+    found.then_some((total_len, newest))
+}
+
 pub(super) fn stamp_new_payments(
     dir: &Path,
     addr: Address,
@@ -247,10 +286,9 @@ pub(super) fn stamp_new_payments(
         return;
     }
     let history = with_book(dir, addr, mode, |b| b.history_path().to_owned());
-    let Ok(meta) = std::fs::metadata(&history) else {
+    let Some(mark) = history_mark(&history) else {
         return;
     };
-    let mark = (meta.len(), meta.modified().ok());
     {
         let seen = STAMPED.lock().unwrap();
         if seen.as_ref().and_then(|m| m.get(&history)) == Some(&mark) {

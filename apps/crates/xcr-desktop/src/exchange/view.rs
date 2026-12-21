@@ -105,7 +105,7 @@ impl Default for ExchangeUiState {
 }
 
 /// A price as a number only (`10,012.00`); every caller adds the unit.
-pub(super) fn format_price_bits(bits: u64, hide: bool) -> String {
+pub(super) fn format_price_bits(bits: u128, hide: bool) -> String {
     if hide {
         String::from("••••")
     } else {
@@ -118,7 +118,10 @@ pub(super) fn format_units(units: u64, ticker: &str, hide: bool) -> String {
     if hide {
         format!("•••• {ticker}")
     } else {
-        format!("{} {ticker}", xcr_primitives::group_thousands(units))
+        format!(
+            "{} {ticker}",
+            xcr_primitives::group_thousands(u128::from(units))
+        )
     }
 }
 
@@ -334,7 +337,7 @@ pub fn pools_segment(ui: &mut egui::Ui, cx: &Cx, ex_ui: &mut ExchangeUiState) {
                                 if snap.hide_figures {
                                     String::from("•••• XCR")
                                 } else {
-                                    Amount::from_bits(v.round() as u64).format_display()
+                                    Amount::from_bits(v.round() as u128).format_display()
                                 }
                             },
                         ),

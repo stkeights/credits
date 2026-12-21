@@ -68,12 +68,46 @@ use crate::backend::UiSnapshot;
 /// An amount as a number and its unit, for stat tiles ("1,284.52", "XCR"), or dots while
 /// balances are hidden.
 pub fn number_and_unit(snap: &UiSnapshot, a: Amount) -> (String, &'static str) {
+    let (n, unit, _) = compact_number_and_unit(snap, a);
+    (n, unit)
+}
+
+/// Compact human-readable KPI amount formatting (2 decimals for ≥ 1 XCR, up to 4 significant
+/// decimals for small non-zero amounts) plus an optional full-precision tooltip string so
+/// narrow KPI `StatTile`s never clip trailing dust while preserving exact precision on hover.
+pub fn compact_number_and_unit(
+    snap: &UiSnapshot,
+    a: Amount,
+) -> (String, &'static str, Option<String>) {
     if snap.hide_figures {
-        return (String::from("••••"), "XCR");
+        return (String::from("••••"), "XCR", None);
     }
-    let s = a.format_display();
-    let n = s.strip_suffix(" XCR").unwrap_or(&s).to_owned();
-    (n, "XCR")
+    let full_display = a.format_display();
+    let (whole, frac_with_dot) = a.display_parts();
+    let frac = frac_with_dot.strip_prefix('.').unwrap_or("");
+    let compact = if a.is_zero() {
+        String::from("0.00")
+    } else if whole != "0" {
+        // ≥ 1 XCR: show clean 2 decimals (e.g. "1,584.52").
+        let two = &frac[..2.min(frac.len())];
+        if two.len() == 2 {
+            format!("{whole}.{two}")
+        } else {
+            format!("{whole}.{two:0<2}")
+        }
+    } else {
+        // < 1 XCR: show up to 4 significant decimals (at least 2).
+        let trimmed = frac.trim_end_matches('0');
+        let take = trimmed.len().clamp(2, 4).min(frac.len());
+        let slice = &frac[..take];
+        if slice.chars().all(|c| c == '0') {
+            String::from("<0.0001")
+        } else {
+            format!("{whole}.{slice}")
+        }
+    };
+    let tooltip = Some(format!("Exact balance: {full_display}"));
+    (compact, "XCR", tooltip)
 }
 
 /// One line of the activity feed, read from the backend's words: what kind of event, what it

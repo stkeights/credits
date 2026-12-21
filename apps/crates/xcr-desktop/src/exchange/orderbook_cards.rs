@@ -185,7 +185,9 @@ pub(super) fn render_orderbook_entry_card(
         let price_bits = parse_decimal_xcr(ex_ui.order_price_xcr_str.trim())
             .filter(|a| !a.is_zero())
             .map(|a| a.bits());
-        let total_quote_bits = units.zip(price_bits).and_then(|(u, p)| u.checked_mul(p));
+        let total_quote_bits = units
+            .zip(price_bits)
+            .and_then(|(u, p)| u128::from(u).checked_mul(p));
 
         ui.add_space(6.0);
         ui.label(
@@ -205,13 +207,13 @@ pub(super) fn render_orderbook_entry_card(
         let btn_txt = if ex_ui.order_is_sell {
             format!(
                 "Review order: sell {} {}",
-                xcr_primitives::group_thousands(units_val),
+                xcr_primitives::group_thousands(u128::from(units_val)),
                 asset.ticker
             )
         } else {
             format!(
                 "Review order: buy {} {}",
-                xcr_primitives::group_thousands(units_val),
+                xcr_primitives::group_thousands(u128::from(units_val)),
                 asset.ticker
             )
         };
@@ -252,7 +254,7 @@ pub(super) fn render_orderbook_entry_card(
                 .hero(format!(
                     "{} {} {}",
                     if sell { "Sell" } else { "Buy" },
-                    xcr_primitives::group_thousands(units),
+                    xcr_primitives::group_thousands(u128::from(units)),
                     asset.ticker
                 ))
                 .line(

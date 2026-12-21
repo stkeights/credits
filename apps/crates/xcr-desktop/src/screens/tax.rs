@@ -464,17 +464,7 @@ fn payments(ui: &mut egui::Ui, cx: &mut Cx, st: &mut TaxUi, rep: &Report) {
             &cols,
             rows.len(),
             560.0,
-            |row, col| {
-                let r = rows[row];
-                match col {
-                    0 => SortKey::Num(r.timestamp_unix as f64),
-                    1 => SortKey::Text(r.flow.label().to_owned()),
-                    2 => SortKey::Num(r.amount.bits() as f64),
-                    4 => SortKey::Num(r.value.unwrap_or(0) as f64),
-                    5 => SortKey::Num(r.gain.unwrap_or(0) as f64),
-                    _ => SortKey::Num(0.0),
-                }
-            },
+            |row, col| tax_row_sort_key(rows[row], col),
             |ui, row, col| {
                 let r = rows[row];
                 match col {
@@ -683,5 +673,56 @@ fn price_source(ui: &mut egui::Ui, th: &Theme, r: &Row) {
             "This came from your own old wallet. If your country carries the original cost over, \
              enter what it cost you per XCR.",
         );
+    }
+}
+
+fn tax_row_sort_key(r: &Row, col: usize) -> SortKey {
+    match col {
+        0 => SortKey::U128(u128::from(r.timestamp_unix)),
+        1 => SortKey::Text(r.flow.label().to_owned()),
+        2 => SortKey::U128(r.amount.bits()),
+        4 => SortKey::I128(r.value.unwrap_or(0)),
+        5 => SortKey::I128(r.gain.unwrap_or(0)),
+        _ => SortKey::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xcr_primitives::Amount;
+
+    fn sample_row(bits: u128, value: Option<i128>, gain: Option<i128>) -> Row {
+        Row {
+            key: String::from("k"),
+            timestamp_unix: 1_800_000_000,
+            kind: String::from("received"),
+            flow: Flow::In,
+            amount: Amount::from_bits(bits),
+            reference: String::new(),
+            memo: String::new(),
+            price: None,
+            value,
+            cost: None,
+            cost_unknown: Amount::ZERO,
+            gain,
+        }
+    }
+
+    #[test]
+    fn tax_table_sorts_amounts_and_gains_exactly_above_2_to_53() {
+        let low = sample_row(
+            9_007_199_254_740_992,
+            Some(9_007_199_254_740_992),
+            Some(-9_007_199_254_740_993),
+        );
+        let high = sample_row(
+            9_007_199_254_740_993,
+            Some(9_007_199_254_740_993),
+            Some(-9_007_199_254_740_992),
+        );
+        assert!(tax_row_sort_key(&low, 2) < tax_row_sort_key(&high, 2));
+        assert!(tax_row_sort_key(&low, 4) < tax_row_sort_key(&high, 4));
+        assert!(tax_row_sort_key(&low, 5) < tax_row_sort_key(&high, 5));
     }
 }

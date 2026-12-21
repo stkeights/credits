@@ -83,6 +83,8 @@ mod wallet_move_ops;
 pub mod cancellable;
 /// Cash links: money anyone with the link and its PIN can claim (Pay, More ways to pay).
 pub mod cash_links;
+/// Air-gapped cold signing and watch-only descriptors (Security, Keys and cold sign).
+pub mod cold_sign;
 /// Estate cards for the owner and the heirs (Security and recovery, beside Legacy).
 pub mod estate;
 /// Other chains: the `xcr_multichain` engine and keeping it in step with the wallet.
@@ -92,12 +94,16 @@ pub mod group_tabs;
 /// Use this computer from your phone: the node's fixed port, the code a phone reads, and
 /// rewards to a phone's wallet (Node).
 pub mod home_node;
+/// Post-quantum account key rotation and FORS escape key registration (Security, Keys and cold sign).
+pub mod key_rotation;
 /// Paying a Lightning invoice with XCR through someone who has Lightning (Pay, More).
 pub mod lightning;
 /// Metered cheques: pay as a meter reading comes in, up to a cap (Pay, More ways to pay).
 pub mod metered;
 /// Pledges paid in stages that their backers can stop (Together).
 pub mod milestones;
+/// Multisig accounts (`m`-of-`n`) policy creation, signing, and share combining.
+pub mod multisig;
 /// Payments waiting for a connection, sent once the app reaches the network (Node).
 pub mod outbox;
 /// Deeds, endorsements and the deposit filter (`ownership::OwnershipCommand`).
@@ -106,8 +112,12 @@ pub mod ownership;
 pub mod presigned_later;
 /// The scam shield and the co-pilot, both sides (Security and recovery).
 pub mod shield;
+/// Post-quantum shielded pool: deposits, private spends, viewing keys, and Proof of Innocence.
+pub mod shielded_pool;
 /// Silent SOS: the duress PIN owner's guardians, and the guardian's side (Security and recovery).
 pub mod sos;
+/// Recurring schedules (`XCRSUBS1`) and bounded recurring pull mandates (Pay, More).
+pub mod subscriptions;
 /// The tax report: a year's payments with prices, cost and gains (Activity, Tax report).
 pub mod tax;
 /// Tills: this computer's name and number, and refunds from a till (Pay, Request).
@@ -166,7 +176,11 @@ pub(crate) use history::record_in_book;
 pub use password_ops::{MIN_PASSWORD_LEN, PasswordRefusal};
 pub(crate) use persist::format_settings_body;
 pub use rpc_pool::{PollerRpcPool, rpc_call_prefer_primary_pooled};
-pub use snapshot::{ActiveNetworkMode, CpuPowerMode, SharedUiState, UiSnapshot, Undo, WalletMove};
+#[cfg(test)]
+pub use snapshot::NodeTelemetryExtra;
+pub use snapshot::{
+    ActiveNetworkMode, CpuPowerMode, SharedUiState, ThemePreference, UiSnapshot, Undo, WalletMove,
+};
 pub(crate) use snapshot::{mutate_state, read_state, set_toast};
 pub(crate) use vault_ops::{
     probe_device_wots_guardian, refresh_vault_and_legacy_from_node, submit_vault_queue_withdraw,

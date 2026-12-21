@@ -72,7 +72,7 @@ pub fn sample(me: Address) -> (LightningView, Vec<HtlcView>) {
     let now = crate::kit::now_unix();
     let maker = Address::from_bytes([0x4c; 32]);
     let payer = Address::from_bytes([0x4d; 32]);
-    let xcr = |whole: u64| Amount::from_credits(whole).expect("an amount");
+    let xcr = |whole: u64| Amount::from_credits(u128::from(whole)).expect("an amount");
     let (waiting, _, waiting_hash) = invoice(0x81, 42_000, "Coffee and cake, table 4", 300, 10_800);
     let (paid, paid_pre, paid_hash) = invoice(0x82, 15_500, "Bookshop order 2291", 7_200, 3_600);
     let (theirs, _, theirs_hash) = invoice(0x83, 120_000, "Train ticket", 600, 14_400);

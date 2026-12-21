@@ -66,12 +66,22 @@ fn tab() -> TabCard {
         id: Hash32([7; 32]),
         name: "Flat".into(),
         members: vec![
-            member(1, "Sam", true, -30_000_000),
-            member(2, "Maya", false, 30_000_000),
+            member(
+                1,
+                "Sam",
+                true,
+                -30 * (xcr_primitives::BITS_PER_CREDIT as i128),
+            ),
+            member(
+                2,
+                "Maya",
+                false,
+                30 * (xcr_primitives::BITS_PER_CREDIT as i128),
+            ),
             member(3, "Jon", false, 0),
         ],
         counted: 1,
-        my_net_bits: -30_000_000,
+        my_net_bits: -30 * (xcr_primitives::BITS_PER_CREDIT as i128),
         plan: Vec::new(),
         fewest: true,
         my_payments: Vec::new(),
@@ -132,7 +142,7 @@ fn an_even_split_needs_someone_besides_the_payer() {
     f.left_out.insert(t.members[2].address);
     assert_eq!(choose(&f, &t).unwrap_err(), "Pick someone besides you");
     assert_eq!(
-        choose(&form("0.000002"), &t).unwrap_err(),
+        choose(&form("0.000000000002"), &t).unwrap_err(),
         "Too small to split"
     );
     let mut f = form("1");
@@ -171,12 +181,13 @@ fn custom_shares_must_add_up_exactly() {
 #[test]
 fn standings_read_as_sentences_and_respect_hidden_figures() {
     let mut snap = UiSnapshot::default();
+    let five = 5 * (xcr_primitives::BITS_PER_CREDIT as i128);
     assert_eq!(my_standing(&snap, 0), "You're settled up");
-    assert!(my_standing(&snap, -5_000_000).starts_with("You owe 5"));
-    assert!(my_standing(&snap, 5_000_000).starts_with("You're owed 5"));
+    assert!(my_standing(&snap, -five).starts_with("You owe 5"));
+    assert!(my_standing(&snap, five).starts_with("You're owed 5"));
     assert!(standing(&snap, -1).starts_with("owes "));
     snap.hide_figures = true;
-    assert_eq!(my_standing(&snap, -5_000_000), "You owe •••• XCR");
+    assert_eq!(my_standing(&snap, -five), "You owe •••• XCR");
 }
 
 /// A wallet in one group: it owes Maya 30 and Jon's dinner waits for its agreement.

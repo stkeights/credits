@@ -82,7 +82,7 @@ fn the_shield_holds_large_payments_to_new_recipients_and_the_form_knows_before_s
     let _guards = guards_test_lock();
     let dir = std::env::temp_dir().join(format!("xcr-desk-shield-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
     let state: SharedUiState = Arc::new(Mutex::new(Arc::new(UiSnapshot::default())));
     let unlocked: Arc<Mutex<Option<UnlockedSeed>>> = Arc::new(Mutex::new(None));
     let bot: Arc<Mutex<Option<ZeroizingSeed>>> = Arc::new(Mutex::new(None));

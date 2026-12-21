@@ -65,7 +65,7 @@ pub struct OrderbookRow {
     pub asset_id: Hash32,
     pub is_sell_asset: bool,
     pub remaining_units: u64,
-    pub price_bits_per_unit: u64,
+    pub price_bits_per_unit: u128,
     pub escrowed_xcr: Amount,
 }
 
@@ -95,7 +95,7 @@ pub struct SpreadBotConfig {
     /// The market price at which the bot stopped because its orders no longer fit its limits.
     /// It places no order until the person changes the limits or stops it: no price feed moves
     /// them (GETTING_STARTED, "Trade-only keys have limits you set").
-    pub stopped_at_price: Option<u64>,
+    pub stopped_at_price: Option<u128>,
 }
 
 impl Default for SpreadBotConfig {
@@ -128,7 +128,7 @@ pub struct ExchangeSnapshot {
     pub spread_bot: SpreadBotConfig,
     pub asks_by_asset: std::collections::HashMap<Hash32, Vec<OrderbookRow>>,
     pub bids_by_asset: std::collections::HashMap<Hash32, Vec<OrderbookRow>>,
-    pub mid_prices: std::collections::HashMap<Hash32, u64>,
+    pub mid_prices: std::collections::HashMap<Hash32, u128>,
 }
 
 impl ExchangeSnapshot {
@@ -194,7 +194,7 @@ impl ExchangeSnapshot {
                 .map(|o| o.price_bits_per_unit);
             let pool = self
                 .pool_for(&aid)
-                .map(|p| (p.reserve_xcr.bits(), p.reserve_asset));
+                .map(|p| (p.reserve_xcr.bits(), u128::from(p.reserve_asset)));
             let mid = reference_mid_price(best_ask, best_bid, pool);
             if let Some(m) = mid {
                 self.mid_prices.insert(aid, m);
@@ -232,7 +232,7 @@ impl ExchangeSnapshot {
     }
 
     /// Returns cached reference mid-price (`bits per 1 asset unit`) in `O(1)` (`0` allocations per frame).
-    pub fn mid_price_bits(&self, asset_id: &Hash32) -> Option<u64> {
+    pub fn mid_price_bits(&self, asset_id: &Hash32) -> Option<u128> {
         self.mid_prices.get(asset_id).copied()
     }
 
@@ -242,12 +242,12 @@ impl ExchangeSnapshot {
         &self,
         asset_id: &Hash32,
         is_buy_asset: bool,
-        amount_in_bits_or_units: u64,
+        amount_in_bits_or_units: u128,
         slippage_bps: u64,
     ) -> BestPricePreview {
         let pool = self
             .pool_for(asset_id)
-            .map(|p| (p.reserve_xcr.bits(), p.reserve_asset));
+            .map(|p| (p.reserve_xcr.bits(), u128::from(p.reserve_asset)));
         let level = |o: &OrderbookRow| BookLevel {
             price_bits_per_unit: o.price_bits_per_unit,
             remaining_units: o.remaining_units,

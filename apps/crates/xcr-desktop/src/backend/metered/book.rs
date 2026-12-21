@@ -161,7 +161,7 @@ mod tests {
     use super::*;
     use xcr_sdk::sign_metered_cash;
 
-    fn xcr(n: u64) -> Amount {
+    fn xcr(n: u128) -> Amount {
         Amount::from_credits(n).unwrap()
     }
 
@@ -169,7 +169,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("xcr_desktop_meter_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        xcr_secrets::ensure_owner_only_dir(&dir).unwrap();
         meter_book_file(&dir, &Address::from_bytes([9; 32]), "practice")
     }
 

@@ -96,7 +96,7 @@ pub(super) fn handle_pay_converting(cmd: UserCommand, ctx: &CommandCtx<'_>) {
                 st,
                 format!(
                     "Not enough {in_ticker}: this payment can use up to {} {in_ticker}.",
-                    xcr_primitives::group_thousands(max_in_units)
+                    xcr_primitives::group_thousands(u128::from(max_in_units))
                 ),
                 false,
             );

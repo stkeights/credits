@@ -245,7 +245,7 @@ pub fn save(path: &Path, seed: &[u8; 32], items: &[OutboxItem]) -> io::Result<()
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)?;
+        xcr_secrets::ensure_owner_only_dir(parent)?;
     }
     let sealed = seal_for_wallet(
         seed,

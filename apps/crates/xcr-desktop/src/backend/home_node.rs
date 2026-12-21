@@ -455,7 +455,7 @@ pub(super) fn handle(cmd: HomeNodeCommand, ctx: &super::dispatch::CommandCtx<'_>
                 Err(why) => return say(why.to_owned(), false),
             };
             let dir = ctx.data_dir();
-            let _ = fs::create_dir_all(&dir);
+            let _ = xcr_secrets::ensure_owner_only_dir(&dir);
             if let Err(e) = fs::write(
                 reward_file(&dir, &own, is_mainnet),
                 format!("{}\n", watch_key_hex(&phone)),

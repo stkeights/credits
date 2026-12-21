@@ -179,9 +179,49 @@ pub fn shown_reference(reference: &str) -> String {
     }
 }
 
+/// Exact `floor(a * b / c)` for `c > 0` without intermediate `u128` overflow.
+fn mul_div_u128(a: u128, b: u128, c: u128) -> u128 {
+    if let Some(prod) = a.checked_mul(b) {
+        return prod / c;
+    }
+    let (qa, ra) = (a / c, a % c);
+    let (qb, rb) = (b / c, b % c);
+    let base = qa.saturating_mul(b).saturating_add(ra.saturating_mul(qb));
+    let tail = if let Some(p) = ra.checked_mul(rb) {
+        p / c
+    } else {
+        let mut q = 0u128;
+        let mut r = 0u128;
+        for bit in (0..128).rev() {
+            q <<= 1;
+            let carry = r >= c - r;
+            r = if carry { r - (c - r) } else { r + r };
+            if carry {
+                q += 1;
+            }
+            if (ra >> bit) & 1 == 1 {
+                let add_carry = r >= c - rb;
+                r = if add_carry { r - (c - rb) } else { r + rb };
+                if add_carry {
+                    q += 1;
+                }
+            }
+        }
+        q
+    };
+    base.saturating_add(tail)
+}
+
+fn prop_i128(total: i128, num: u128, den: u128) -> i128 {
+    let mag = mul_div_u128(total.unsigned_abs(), num, den);
+    let signed = i128::try_from(mag).unwrap_or(i128::MAX);
+    if total < 0 { -signed } else { signed }
+}
+
 /// The value of `amount` XCR at `price_micros` per XCR, in micros of the currency.
 pub fn value_micros(amount: Amount, price_micros: u64) -> i128 {
-    i128::from(amount.bits()) * i128::from(price_micros) / i128::from(BITS_PER_CREDIT)
+    let v = mul_div_u128(amount.bits(), u128::from(price_micros), BITS_PER_CREDIT);
+    i128::try_from(v).unwrap_or(i128::MAX)
 }
 
 /// One payment in the report.
@@ -292,12 +332,12 @@ impl Report {
 /// XCR held, with what it cost, for one method.
 enum Holdings {
     /// Lots oldest first: (bits left, cost of those bits if known, key of the payment).
-    Fifo(VecDeque<(u64, Option<i128>, String)>),
+    Fifo(VecDeque<(u128, Option<i128>, String)>),
     /// One pool: bits with a known cost and their cost, and bits without one.
     Average {
-        known_bits: u64,
+        known_bits: u128,
         known_cost: i128,
-        unknown_bits: u64,
+        unknown_bits: u128,
         /// Payments that put XCR without a known cost into the pool.
         unknown_keys: BTreeSet<String>,
     },
@@ -306,9 +346,9 @@ enum Holdings {
 /// What a disposal took out of the holdings.
 struct Taken {
     cost: i128,
-    unknown: u64,
+    unknown: u128,
     /// The part of `unknown` that no recorded payment explains.
-    beyond: u64,
+    beyond: u128,
 }
 
 impl Holdings {
@@ -324,7 +364,7 @@ impl Holdings {
         }
     }
 
-    fn add(&mut self, bits: u64, cost: Option<i128>, key: &str) {
+    fn add(&mut self, bits: u128, cost: Option<i128>, key: &str) {
         if bits == 0 {
             return;
         }
@@ -337,18 +377,18 @@ impl Holdings {
                 unknown_keys,
             } => match cost {
                 Some(c) => {
-                    *known_bits += bits;
-                    *known_cost += c;
+                    *known_bits = known_bits.saturating_add(bits);
+                    *known_cost = known_cost.saturating_add(c);
                 }
                 None => {
-                    *unknown_bits += bits;
+                    *unknown_bits = unknown_bits.saturating_add(bits);
                     unknown_keys.insert(key.to_owned());
                 }
             },
         }
     }
 
-    fn take(&mut self, mut bits: u64) -> Taken {
+    fn take(&mut self, mut bits: u128) -> Taken {
         let mut t = Taken {
             cost: 0,
             unknown: 0,
@@ -363,11 +403,11 @@ impl Holdings {
                         // A part of a lot carries its share of the cost; the rest stays with
                         // what is left, so the shares always add up to the lot's cost.
                         Some(c) => {
-                            let part = *c * i128::from(n) / i128::from(lot.0);
+                            let part = prop_i128(*c, n, lot.0);
                             *c -= part;
                             t.cost += part;
                         }
-                        None => t.unknown += n,
+                        None => t.unknown = t.unknown.saturating_add(n),
                     }
                     lot.0 -= n;
                     bits -= n;
@@ -382,18 +422,18 @@ impl Holdings {
                 unknown_bits,
                 unknown_keys,
             } => {
-                let held = *known_bits + *unknown_bits;
+                let held = known_bits.saturating_add(*unknown_bits);
                 let n = bits.min(held);
                 if n > 0 {
                     // Without-cost XCR leaves in proportion to how much of the pool it is.
-                    let mut k = (u128::from(n) * u128::from(*known_bits) / u128::from(held)) as u64;
+                    let mut k = mul_div_u128(n, *known_bits, held);
                     let mut u = n - k;
                     if u > *unknown_bits {
                         k += u - *unknown_bits;
                         u = *unknown_bits;
                     }
                     if k > 0 {
-                        let part = *known_cost * i128::from(k) / i128::from(*known_bits);
+                        let part = prop_i128(*known_cost, k, *known_bits);
                         *known_cost -= part;
                         *known_bits -= k;
                         t.cost += part;
@@ -402,12 +442,12 @@ impl Holdings {
                     if *unknown_bits == 0 {
                         unknown_keys.clear();
                     }
-                    t.unknown += u;
+                    t.unknown = t.unknown.saturating_add(u);
                 }
                 bits -= n;
             }
         }
-        t.unknown += bits;
+        t.unknown = t.unknown.saturating_add(bits);
         t.beyond = bits;
         t
     }
@@ -440,7 +480,7 @@ pub fn build(
     let mut rows = Vec::new();
     let mut earlier_rows = Vec::new();
     let mut totals = Totals::default();
-    let mut before_records = 0u64;
+    let mut before_records = 0u128;
     let mut year_started = false;
     let mut still_unknown_at_start = BTreeSet::new();
 
@@ -541,7 +581,7 @@ pub fn years(entries: &[ActivityEntry], this_year: i64) -> Vec<i64> {
 /// Micros of a currency as `1,234.56`, rounded half away from zero to the cent.
 pub fn money(micros: i128) -> String {
     let cents = (micros.unsigned_abs() + 5_000) / 10_000;
-    let whole = u64::try_from(cents / 100).unwrap_or(u64::MAX);
+    let whole = cents / 100;
     let sign = if micros < 0 && cents > 0 { "-" } else { "" };
     format!(
         "{sign}{}.{:02}",

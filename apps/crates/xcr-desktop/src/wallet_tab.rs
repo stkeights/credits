@@ -107,19 +107,20 @@ pub fn estimated_total_portfolio_xcr(snap: &UiSnapshot) -> Amount {
     } else {
         snap.balance
     };
-    let mut total_bits: u128 = (base_xcr.bits() as u128)
-        .saturating_add(reserved_in_orders_and_escrows(snap).bits() as u128);
+    let mut total_bits: u128 = base_xcr
+        .bits()
+        .saturating_add(reserved_in_orders_and_escrows(snap).bits());
 
     for asset in &snap.exchange.assets {
         if asset.owner_balance > 0
             && let Some(mid_bits) = snap.exchange.mid_price_bits(&asset.asset_id)
         {
             total_bits =
-                total_bits.saturating_add((asset.owner_balance as u128) * (mid_bits as u128));
+                total_bits.saturating_add(u128::from(asset.owner_balance).saturating_mul(mid_bits));
         }
     }
 
-    Amount::from_bits(total_bits.min(u64::MAX as u128) as u64)
+    Amount::from_bits(total_bits)
 }
 
 /// "Send another token": shown when the wallet holds a token other than XCR.
@@ -146,7 +147,7 @@ pub fn token_send_card(ui: &mut egui::Ui, cx: &mut Cx, w_ui: &mut WalletTabUiSta
         } else {
             format!(
                 "{} {}",
-                xcr_primitives::group_thousands(a.owner_balance),
+                xcr_primitives::group_thousands(u128::from(a.owner_balance)),
                 a.ticker
             )
         }
@@ -235,7 +236,7 @@ pub fn token_send_card(ui: &mut egui::Ui, cx: &mut Cx, w_ui: &mut WalletTabUiSta
             {
                 let amount = format!(
                     "{} {}",
-                    xcr_primitives::group_thousands(units),
+                    xcr_primitives::group_thousands(u128::from(units)),
                     active.ticker
                 );
                 let fee_text = if w_ui.fee_in_token {

@@ -147,6 +147,12 @@ impl<'a> Worker<'a> {
         self.ctx.data_dir()
     }
 
+    /// Scoped wallet anchor path for handle TOFU pinning (`<wallet>.handlepins`) and rotated
+    /// account bindings.
+    pub(super) fn handle_pin_wallet_path(&self) -> PathBuf {
+        self.ctx.handle_pin_wallet_path()
+    }
+
     pub(super) fn endpoint(&self) -> SocketAddr {
         self.ctx.wallet_rpc_endpoint(self.mode())
     }
@@ -228,9 +234,10 @@ mod tests {
 
     #[test]
     fn plain_amounts_have_no_unit_or_separators() {
-        assert_eq!(plain_xcr(Amount::from_bits(1_284_520_000)), "1284.52");
-        assert_eq!(plain_xcr(Amount::from_bits(5_000_000)), "5");
-        assert_eq!(plain_xcr(Amount::from_bits(1_234_567)), "1.234567");
+        let m = xcr_primitives::BITS_PER_CREDIT / 1_000_000;
+        assert_eq!(plain_xcr(Amount::from_bits(1_284_520_000 * m)), "1284.52");
+        assert_eq!(plain_xcr(Amount::from_bits(5_000_000 * m)), "5");
+        assert_eq!(plain_xcr(Amount::from_bits(1_234_567 * m)), "1.234567");
     }
 
     #[test]

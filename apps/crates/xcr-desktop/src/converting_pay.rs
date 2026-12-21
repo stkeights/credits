@@ -89,7 +89,7 @@ pub fn quote(
     ex: &ExchangeSnapshot,
     pay: &Hash32,
     payout: Payout,
-    out_amount: u64,
+    out_amount: u128,
     slippage_bps: u64,
 ) -> Option<ConvertingQuote> {
     let bids = levels(ex.sorted_bids(pay));
@@ -221,8 +221,8 @@ pub fn render_send_option(
         }
     });
 
-    let out_amount = if out.is_some() {
-        st.out_amount.trim().parse::<u64>().ok()
+    let out_amount: Option<u128> = if out.is_some() {
+        st.out_amount.trim().parse::<u128>().ok()
     } else {
         parse_decimal_xcr(st.out_amount.trim()).map(Amount::bits)
     }
@@ -273,7 +273,7 @@ mod tests {
     use super::*;
     use xcr_primitives::Address;
 
-    fn row(asset: u8, sell: bool, units: u64, price: u64) -> OrderbookRow {
+    fn row(asset: u8, sell: bool, units: u64, price: u128) -> OrderbookRow {
         OrderbookRow {
             order_id: Hash32([price as u8 ^ units as u8 ^ asset; 32]),
             maker: Address::default(),
@@ -281,7 +281,7 @@ mod tests {
             is_sell_asset: sell,
             remaining_units: units,
             price_bits_per_unit: price,
-            escrowed_xcr: Amount::from_bits(units * price),
+            escrowed_xcr: Amount::from_bits(u128::from(units) * price),
         }
     }
 
@@ -297,9 +297,13 @@ mod tests {
     }
 
     fn market() -> ExchangeSnapshot {
+        let m = xcr_primitives::BITS_PER_CREDIT / 1_000_000;
         let mut ex = ExchangeSnapshot {
             assets: vec![asset(1, "USDX", 100), asset(2, "USDY", 0)],
-            orders: vec![row(1, false, 50, 500_000), row(2, true, 50, 250_000)],
+            orders: vec![
+                row(1, false, 50, 500_000 * m),
+                row(2, true, 50, 250_000 * m),
+            ],
             ..ExchangeSnapshot::default()
         };
         ex.rebuild_derived_caches();
@@ -310,13 +314,25 @@ mod tests {
     fn quotes_from_the_cached_book_and_reviews_the_signed_limits() {
         let ex = market();
         let usdx = &ex.assets[0];
+        let five_xcr = 5 * xcr_primitives::BITS_PER_CREDIT;
         // They get 5.00 XCR: 10 USDX at 0.50, plus 1% room = 11 USDX.
-        let q = quote(&ex, &usdx.asset_id, Payout::Xcr, 5_000_000, 100).unwrap();
+        let q = quote(&ex, &usdx.asset_id, Payout::Xcr, five_xcr, 100).unwrap();
         assert_eq!((q.needed_in_units, q.max_in_units), (10, 11));
         // They get 8 USDY (2.00 XCR): 4 USDX.
         let q2 = quote(&ex, &usdx.asset_id, Payout::Token(Hash32([2; 32])), 8, 0).unwrap();
         assert_eq!(q2.max_in_units, 4);
         assert!(quote(&ex, &usdx.asset_id, Payout::Same, 8, 0).is_none());
+
+        // Amounts above the legacy 18.45M XCR u64::MAX bits cap work cleanly in u128!
+        let mut deep_ex = market();
+        deep_ex.orders[0].remaining_units = 100_000_000;
+        deep_ex.orders[0].escrowed_xcr = Amount::from_credits(50_000_000).unwrap();
+        deep_ex.rebuild_derived_caches();
+        let huge_xcr = 25_000_000 * xcr_primitives::BITS_PER_CREDIT;
+        assert!(huge_xcr > u128::from(u64::MAX));
+        let q_big = quote(&deep_ex, &usdx.asset_id, Payout::Xcr, huge_xcr, 0).unwrap();
+        assert_eq!(q_big.min_out, huge_xcr);
+        assert_eq!(q_big.max_in_units, 50_000_000);
 
         // The review shows the figures and sends exactly the quoted limits on confirm.
         use egui_kittest::Harness;
@@ -346,7 +362,7 @@ mod tests {
                 ..
             }) => {
                 assert_eq!(to, "@maya");
-                assert_eq!((max_in_units, out_asset_id, min_out), (11, None, 5_000_000));
+                assert_eq!((max_in_units, out_asset_id, min_out), (11, None, five_xcr));
             }
             _ => panic!("expected the converting payment"),
         }

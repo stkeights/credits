@@ -158,7 +158,7 @@ pub fn agree_to(
     let found = tab
         .entry(entry)
         .ok_or("That entry isn't on this computer.")?;
-    let me = xcr_sdk::account_keypair(seed).address();
+    let me = xcr_wallet::key_change::resolve_active_account_for_seed(seed).0;
     if !found.missing_signers().is_ok_and(|m| m.contains(&me)) {
         return Err(String::from("That entry isn't waiting for you."));
     }

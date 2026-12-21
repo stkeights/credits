@@ -117,7 +117,10 @@ param(
     # requiring >=1 listed builder's local rebuild to match every release file byte-for-byte.
     [switch]$EmergencySingleBuilder,
     # Explicitly exclude a broken or compromised dissenting builder (logged loudly; never counted).
-    [string[]]$IgnoreDissent = @()
+    [string[]]$IgnoreDissent = @(),
+    # Optional pinned 40-hex xcr-core commit SHA when no local sibling ../xcr-core checkout exists.
+    [ValidatePattern('^([0-9a-f]{40})?$')]
+    [string]$CoreRev = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -278,32 +281,41 @@ $CliExe = if (Test-Path (Join-Path $SiblingCore "Cargo.toml")) {
     if ($LASTEXITCODE -ne 0) { throw "cargo build xcr-cli in sibling core repo failed" }
     Join-Path $SiblingCore "target\release\xcr-cli.exe"
 } else {
+    $PinnedCoreRev = $CoreRev
+    if ($PinnedCoreRev -eq "" -and (Test-Path (Join-Path $RepoRoot "Cargo.lock"))) {
+        $LockRaw = [System.IO.File]::ReadAllText((Join-Path $RepoRoot "Cargo.lock"))
+        $CoreMatch = [regex]::Match($LockRaw, 'git\+https://github\.com/xcr-org/xcr-core\.git[^#"]*#([0-9a-f]{40})')
+        if ($CoreMatch.Success) { $PinnedCoreRev = $CoreMatch.Groups[1].Value }
+    }
+    if ($PinnedCoreRev -notmatch '^[0-9a-f]{40}$') {
+        throw "No local sibling xcr-core checkout found and no pinned 40-hex xcr-core rev in Cargo.lock; check out sibling ../xcr-core or pass -CoreRev <40-hex-sha> (unpinned branch installs are forbidden)."
+    }
     $ToolsDir = Join-Path $RepoRoot "target\release\core-cli"
-    & cargo install --locked --root $ToolsDir --git https://github.com/xcr-org/xcr-core.git --branch main xcr-cli
-    if ($LASTEXITCODE -ne 0) { throw "cargo install xcr-cli failed" }
+    & cargo install --locked --root $ToolsDir --git https://github.com/xcr-org/xcr-core.git --rev $PinnedCoreRev xcr-cli
+    if ($LASTEXITCODE -ne 0) { throw "cargo install xcr-cli at pinned rev $PinnedCoreRev failed" }
     Join-Path $ToolsDir "bin\xcr-cli.exe"
 }
 
 $ManifestPath = Join-Path $StageDir "desktop-update.manifest"
 
 # The release being shipped must pin the current keys, or it could never be updated again. Both
-# are pinned in xcr-core (`crates/xcr-release/src/release_authority.rs`), which the app and this
-# xcr-cli are built from: the classical key and the quantum-safe key. An update is refused unless
-# it is signed with both.
+# are pinned in xcr-protocol (`xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire.rs`),
+# which the app and this xcr-cli are built from: the classical key and the quantum-safe key. An
+# update is refused unless it is signed with both.
 $PinnedKeys = Read-ReleaseKeys (& $CliExe release-authority)
 if ($LASTEXITCODE -ne 0) { throw "Couldn't read the pinned release authority" }
 $CurrentKeys = Read-ReleaseKeys (& $CliExe release-keygen --wallet $CurrentKeyWallet)
 if ($LASTEXITCODE -ne 0) { throw "Couldn't read the current release key" }
 if ($CurrentKeys.Classical -ne $PinnedKeys.Classical) {
-    throw "xcr-core pins classical key $($PinnedKeys.Classical) but release-signing-v2.wallet is $($CurrentKeys.Classical); refusing to ship a build that pins the wrong key"
+    throw "xcr-protocol (xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire.rs) pins classical key $($PinnedKeys.Classical) but release-signing-v2.wallet is $($CurrentKeys.Classical); refusing to ship a build that pins the wrong key"
 }
 if ($PinnedKeys.QuantumSafe -match '^0[45]0{64}$') {
-    throw "xcr-core still pins the placeholder quantum-safe key. Pin OFFICIAL_RELEASE_AUTHORITY_KEY_HEX to $($CurrentKeys.QuantumSafe), tag xcr-core, and build the release from that tag: an app built with the placeholder could never be updated again."
+    throw "xcr-protocol (xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire.rs) still pins the placeholder quantum-safe key. Pin OFFICIAL_RELEASE_AUTHORITY_KEY_HEX to $($CurrentKeys.QuantumSafe), tag xcr-protocol and xcr-core, and build the release from that tag: an app built with the placeholder could never be updated again."
 }
 # Installed apps and installers take an update under a pinned launch key (04...) or a k-of-n
 # release policy (05...), never an all-zero placeholder or malformed key.
 if ($PinnedKeys.QuantumSafe -notmatch '^0[45][0-9a-f]{64}$' -or $PinnedKeys.QuantumSafe -match '^0[45]0{64}$') {
-    throw "xcr-core pins an invalid quantum-safe release key ($($PinnedKeys.QuantumSafe)). Pin a valid launch (04...) or k-of-n (05...) release key, tag xcr-core, and build the release from that tag."
+    throw "xcr-protocol (xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire.rs) pins an invalid quantum-safe release key ($($PinnedKeys.QuantumSafe)). Pin a valid launch (04...) or k-of-n (05...) release key, tag xcr-protocol and xcr-core, and build the release from that tag."
 }
 if ($AuthorisationKeys -ne "") {
     if ($Policy -eq "" -or $Signed -ne "") {

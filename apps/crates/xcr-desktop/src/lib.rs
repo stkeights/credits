@@ -39,8 +39,8 @@
 //!
 //! The look and layout follow `docs/DESIGN.md` (§9 for desktop) and are drawn with the shared
 //! design kit `xcr-ui`: a grouped left sidebar, a top bar with search and the command palette,
-//! and screens built from the kit's cards, rows, buttons and chips. [`shell`] is the frame,
-//! [`screens`] the destinations, [`kit`] the desktop-only building blocks and [`review`] the
+//! and screens built from the kit's cards, rows, buttons and chips. `shell` is the frame,
+//! `screens` the destinations, `kit` the desktop-only building blocks and `review` the
 //! dialog every signing action goes through.
 
 mod atomic_swap;
@@ -48,16 +48,19 @@ mod backend;
 mod bundled_cli;
 mod bundles;
 mod cancellable_ui;
+mod cold_sign_tab;
 mod converting_pay;
 mod exchange;
 mod family_tab;
 mod gpu_wgpu;
+mod key_rotation_tab;
 mod kit;
 mod lightning;
 mod lightning_tab;
 /// Payment links the system asks the app to open, and one window per person.
 mod links;
 mod merchant_tab;
+mod multisig_tab;
 mod nav;
 mod offline_tab;
 mod outbox;
@@ -74,9 +77,11 @@ mod review;
 mod safety_tab;
 mod screens;
 mod shell;
+mod shielded_pool_tab;
 mod split_tab;
 mod staged_tab;
 pub mod state;
+mod subscriptions_tab;
 mod theme_qr;
 /// Tills: labelled payment requests, and refunds on a device's own payment lane.
 mod tills;
@@ -98,13 +103,13 @@ use std::time::Duration;
 use backend::{DesktopController, UserCommand};
 use eframe::egui::{self, Vec2};
 use shell::{DesktopUi, Host};
-use theme_qr::{apply_credits_theme, build_app_icon, install_fonts};
+use theme_qr::{apply_credits_theme_with, build_app_icon, install_fonts};
 use updater::APP_FULL_VERSION;
 
 struct CreditsDesktopApp {
     ctrl: DesktopController,
     ui: DesktopUi,
-    applied_dark_mode: Option<bool>,
+    applied_theme: Option<(bool, bool, bool)>,
     /// Payment links from the command line and from later starts of the app.
     links: links::Inbox,
 }
@@ -112,9 +117,16 @@ struct CreditsDesktopApp {
 impl CreditsDesktopApp {
     fn new(cc: &eframe::CreationContext<'_>, links: links::Inbox) -> Self {
         let ctrl = DesktopController::start(cc.egui_ctx.clone());
-        let initial_dark = ctrl.state.lock().unwrap().dark_mode;
+        let snap = std::sync::Arc::clone(&ctrl.state.lock().unwrap());
+        let os_dark = cc
+            .egui_ctx
+            .system_theme()
+            .map_or(snap.dark_mode, |t| t == egui::Theme::Dark);
+        let initial_dark = snap.theme_preference.resolves_dark(os_dark);
+        let initial_hc = snap.high_contrast;
+        let initial_rm = shell::reduce_motion(&cc.egui_ctx, snap.reduce_motion);
         install_fonts(&cc.egui_ctx);
-        apply_credits_theme(&cc.egui_ctx, initial_dark);
+        apply_credits_theme_with(&cc.egui_ctx, initial_dark, initial_hc, initial_rm);
         let mut args: Vec<String> = std::env::args().skip(1).collect();
         // A start with a link opens Pay, Send once unlocked; nothing else on its line counts.
         if matches!(links::launch(&args), links::Launch::App { link: Some(_) }) {
@@ -127,7 +139,7 @@ impl CreditsDesktopApp {
         Self {
             ctrl,
             ui,
-            applied_dark_mode: Some(initial_dark),
+            applied_theme: Some((initial_dark, initial_hc, initial_rm)),
             links,
         }
     }
@@ -137,9 +149,15 @@ impl eframe::App for CreditsDesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_secs(1));
         let snap = std::sync::Arc::clone(&self.ctrl.state.lock().unwrap());
-        if self.applied_dark_mode != Some(snap.dark_mode) {
-            apply_credits_theme(ctx, snap.dark_mode);
-            self.applied_dark_mode = Some(snap.dark_mode);
+        let os_dark = ctx
+            .system_theme()
+            .map_or(snap.dark_mode, |t| t == egui::Theme::Dark);
+        let eff_dark = snap.theme_preference.resolves_dark(os_dark);
+        let eff_hc = snap.high_contrast;
+        let eff_rm = shell::reduce_motion(ctx, snap.reduce_motion);
+        if self.applied_theme != Some((eff_dark, eff_hc, eff_rm)) {
+            apply_credits_theme_with(ctx, eff_dark, eff_hc, eff_rm);
+            self.applied_theme = Some((eff_dark, eff_hc, eff_rm));
         }
         let host = Host {
             cmd_tx: &self.ctrl.cmd_tx,
@@ -162,7 +180,7 @@ impl eframe::App for CreditsDesktopApp {
 
 /// Runs the native `eframe` Credits Desktop application, or one of its window-less commands:
 /// `--version`, and `--install-cli [--replace]`, which puts the command line tool `xcr-cli` this
-/// release carries beside the app ([`bundled_cli`]) and exits with its status.
+/// release carries beside the app (`bundled_cli`) and exits with its status.
 pub fn run_desktop_main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let link = match links::launch(&args) {
@@ -202,12 +220,31 @@ pub fn run_desktop_main() -> eframe::Result<()> {
 #[cfg(test)]
 mod glyph_tests {
     /// Every desktop source file the UI text comes from, by name.
-    const SOURCES: [(&str, &str); 193] = [
+    const SOURCES: [(&str, &str); 203] = [
         ("main.rs", include_str!("main.rs")),
         ("lib.rs", include_str!("lib.rs")),
         ("state.rs", include_str!("state.rs")),
         ("backend.rs", include_str!("backend.rs")),
         ("backend/command.rs", include_str!("backend/command.rs")),
+        (
+            "backend/shielded_pool.rs",
+            include_str!("backend/shielded_pool.rs"),
+        ),
+        (
+            "backend/key_rotation.rs",
+            include_str!("backend/key_rotation.rs"),
+        ),
+        ("backend/multisig.rs", include_str!("backend/multisig.rs")),
+        ("backend/cold_sign.rs", include_str!("backend/cold_sign.rs")),
+        (
+            "backend/subscriptions.rs",
+            include_str!("backend/subscriptions.rs"),
+        ),
+        ("shielded_pool_tab.rs", include_str!("shielded_pool_tab.rs")),
+        ("key_rotation_tab.rs", include_str!("key_rotation_tab.rs")),
+        ("multisig_tab.rs", include_str!("multisig_tab.rs")),
+        ("cold_sign_tab.rs", include_str!("cold_sign_tab.rs")),
+        ("subscriptions_tab.rs", include_str!("subscriptions_tab.rs")),
         ("backend/display.rs", include_str!("backend/display.rs")),
         ("backend/snapshot.rs", include_str!("backend/snapshot.rs")),
         (
@@ -913,7 +950,7 @@ mod glyph_tests {
 
     #[test]
     fn screens_draw_no_emoji() {
-        let allowed = "·…—–•≈→←“”‘’×±€£≥≤⇄∀↑↓−";
+        let allowed = "·…—–•≈→←“”‘’×±€£≥≤⇄∀↑↓−⌘";
         let mut found = Vec::new();
         // Backend messages too: a toast or feed line starts with words, not an emoji.
         for (name, src) in SOURCES {
