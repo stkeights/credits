@@ -616,7 +616,7 @@ jobs:
   # Signs xcr-console.exe with the project's Authenticode certificate in Azure Artifact Signing
   # in an isolated job so signing credentials are never present while anything is compiled.
   # Mainnet tags fail closed if ARTIFACT_SIGNING_ACCOUNT is unset; canonical testnet tags and
-  # workflow_dispatch runs warn and ship unsigned.
+  # non-tag workflow_dispatch runs warn and ship unsigned.
   sign-windows:
     name: Sign Windows binary (Azure Artifact Signing)
     needs: [readiness-gate, windows]
@@ -670,14 +670,14 @@ jobs:
           set -euo pipefail
           mkdir -p bin
           cp unsigned/xcr-console.exe bin/xcr-console.exe
-          IS_TESTNET_OR_DISPATCH=0
-          if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] || [[ "${GITHUB_REF_NAME:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-testnet([.-][0-9A-Za-z]+)?$ ]]; then
-            IS_TESTNET_OR_DISPATCH=1
+          IS_TESTNET_OR_NON_TAG=0
+          if [[ "${GITHUB_REF:-}" != refs/tags/v* ]] || [[ "${GITHUB_REF_NAME:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-testnet([.-][0-9A-Za-z]+)?$ ]]; then
+            IS_TESTNET_OR_NON_TAG=1
           fi
           if [ -n "$ACCOUNT" ]; then
             echo "sign=true" >> "$GITHUB_OUTPUT"
-          elif [ "$IS_TESTNET_OR_DISPATCH" -eq 1 ]; then
-            echo "::warning::Windows signing is not configured (ARTIFACT_SIGNING_ACCOUNT is unset): packaging unsigned binary for testnet/dispatch."
+          elif [ "$IS_TESTNET_OR_NON_TAG" -eq 1 ]; then
+            echo "::warning::Windows signing is not configured (ARTIFACT_SIGNING_ACCOUNT is unset): packaging unsigned binary for testnet or non-tag dispatch."
             echo "sign=false" >> "$GITHUB_OUTPUT"
           else
             echo "::error::Mainnet release tag ${GITHUB_REF_NAME} must ship an Authenticode-signed xcr-console.exe. Configure Azure Artifact Signing (ARTIFACT_SIGNING_ACCOUNT / ARTIFACT_SIGNING_ENDPOINT / ARTIFACT_SIGNING_PROFILE)."
