@@ -5,7 +5,7 @@
 Keyless read-only public network explorer and validator state snapshotter for **Credits (`XCR`)**.
 
 - **Provably keyless (`Cargo.toml` & `Cargo.lock`):** `xcr-explorer` has zero dependency on `xcr-wallet` and holds no keys, passphrases, or wallet files.
-- **Aggregate network-only telemetry:** Dynamically probes mesh introducers and `GetPeers` neighbors over UDP (`GetNetworkTelemetry` / `GetStatus`) with a 2-second in-memory cache so web traffic never amplifies node load, publishing strictly aggregate state (`epoch`, `circulating_supply`, `total_burned`, `finalized_tx_count`, `canonical_state_root`, `network_online`, `consensus_synced`) with **zero per-device IP or machine listings**.
+- **Aggregate network-only telemetry:** Probes explicitly configured `--seeds` (trusted quorum endpoints plus `GetPeers` neighbors) — or LAN and Mainline DHT-discovered peers when `--seeds` is omitted — over UDP (`GetNetworkTelemetry` / `GetStatus`) with a 2-second in-memory cache so web traffic never amplifies node load, publishing strictly aggregate state (`epoch`, `circulating_supply`, `total_burned`, `finalized_tx_count`, `canonical_state_root`, `network_online`, `consensus_synced`) with **zero per-device IP or machine listings**.
 - **Cryptographic `<256B` Merkle proof verification:** `GET /api/inspect?q=…` verifies `StateInclusionProof` branches against the authenticated state root before returning account balances or finalized transaction confirmations.
 - **Static JSON snapshotter (`--snapshot FILE`):** Probes validators once, emits a strictly typed flat JSON snapshot containing only numbers, amounts, and hex hashes, writes it to `FILE`, and exits (used by scheduled CI static explorer jobs).
 
@@ -17,7 +17,7 @@ Keyless read-only public network explorer and validator state snapshotter for **
 
 ## Build
 
-Requires Rust 1.88 or later:
+Requires Rust 1.100.0 or later:
 
 ```bash
 cargo build --release -p xcr-explorer
@@ -26,7 +26,7 @@ cargo build --release -p xcr-explorer
 ## Usage
 
 ```bash
-# Serve the read-only explorer on the practice network (default)
+# Serve the read-only explorer (auto-cuts over to Mainnet at MAINNET_GENESIS_UNIX, 2027-01-01T00:00:00Z; TestnetBeta before)
 xcr-explorer --http 127.0.0.1:8080 --open
 
 # Serve the read-only explorer on Mainnet or against custom validator endpoints
@@ -42,8 +42,8 @@ xcr-explorer --testnet --snapshot ./explorer-status.json
 | Option | Meaning |
 | --- | --- |
 | `--http ADDR` | Bind address for the read-only explorer HTTP server (default `127.0.0.1:8080`). |
-| `--testnet`, `--mainnet`, `--devnet` | Network profile whose seed hints and chain ID are queried (`TestnetBeta` by default). |
-| `--seeds NAME=IP:PORT,...` | Explicit comma-separated validator UDP endpoints to probe instead of default seed hints. |
+| `--testnet`, `--mainnet`, `--devnet` | Network profile and chain ID to query. When omitted, auto-cuts over at `MAINNET_GENESIS_UNIX` (`2027-01-01T00:00:00Z`): `TestnetBeta` before, `Mainnet` at or after. |
+| `--seeds NAME=IP:PORT,...` | Explicit comma-separated trusted validator UDP endpoints (trusted quorum + `GetPeers`); when omitted, falls back to LAN + Mainline DHT peer discovery. |
 | `--snapshot FILE` | One-shot mode: probe the mesh, write the aggregate JSON snapshot to `FILE`, print it, and exit. |
 | `--open` | Open the explorer page in the default browser on startup. |
 | `--version` | Print `xcr-explorer` version and exit. |
@@ -57,8 +57,7 @@ xcr-explorer --testnet --snapshot ./explorer-status.json
 | `GET /api/inspect?q=…` | Account (`StateInclusionProof` verified) or transaction confirmation lookup |
 | `GET /api/qr.svg?data=…` | Zero-dependency SVG QR code renderer |
 | `GET /api/checkout-status` | Read-only balance/transaction settlement status check |
-| `GET /api/pay-button` | Public `@treasury.xcr` pay-button descriptor (`?to=` override rejected with `403`) |
-| `POST /rpc` | Stateless JSON-RPC 2.0 proxy to the primary validator endpoint |
+| `POST /rpc` | Stateless read-only JSON-RPC 2.0 proxy to the primary validator endpoint |
 | `GET /healthz` | Liveness probe (`{"ok":true}`) |
 
 ## Related repositories
