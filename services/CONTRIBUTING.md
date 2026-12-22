@@ -9,7 +9,7 @@ the process is in [GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/d
 
 ## How changes are made
 
-The whole Credits project follows one process, written down in `xcr-core`:
+The whole Credits project follows one process, written down in `xcr-org/.github`:
 [docs/GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md). For this repository, in short:
 
 - **Work in a fork and open a pull request against `main`.** Sign every commit
@@ -24,7 +24,7 @@ The whole Credits project follows one process, written down in `xcr-core`:
   its changes need no network coordination. A change that needs a new consensus rule, primitive
   (`xcr-primitives`), or wire format belongs in `xcr-protocol` (with thin runtime/node wiring in
   `xcr-core` and TUI/daemon presentation in `xcr-console`), and starts as an improvement proposal
-  in `xcr-core` ([docs/proposals/](https://github.com/xcr-org/.github/tree/main/docs/proposals)).
+  in `xcr-org/.github` ([docs/proposals/](https://github.com/xcr-org/.github/tree/main/docs/proposals)).
 
 ## Commits made with an AI agent
 
@@ -38,7 +38,7 @@ git config author.email "<id>+<login>@users.noreply.github.com"   # your GitHub 
 ```
 
 The committer stays the agent's own identity, so its signing key still verifies the commit. The
-`Commit authors` CI job fails if a commit is authored by an agent identity.
+`No commit is authored by an AI agent identity` step in `.github/workflows/ci.yml` fails if a commit is authored by an agent identity.
 
 ## Licence of your contribution
 

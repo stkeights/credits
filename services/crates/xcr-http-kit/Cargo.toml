@@ -8,12 +8,12 @@ repository.workspace = true
 description = "Zero-dependency HTTP/1.1 framing, dual-surface listeners, origin/CSRF guards, operator login, and JSON-RPC 2.0 handler for Credits (XCR)."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
-xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
-xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "7462c5429197c0bba08f112042b4f8eb0e80cf09" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "7462c5429197c0bba08f112042b4f8eb0e80cf09" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "ca8af31caf827826f6ca217a0fb33560e6c1d6ff" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "ca8af31caf827826f6ca217a0fb33560e6c1d6ff" }
+xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "ca8af31caf827826f6ca217a0fb33560e6c1d6ff" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "ca8af31caf827826f6ca217a0fb33560e6c1d6ff" }
+xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "82c89f39541244c67618d46b26b41f93b31b4d47" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "82c89f39541244c67618d46b26b41f93b31b4d47" }
 
 [lints]
 workspace = true

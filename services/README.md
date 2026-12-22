@@ -9,7 +9,7 @@
 | [`crates/xcr-http-kit`](crates/xcr-http-kit) | `http1_framing.rs`, `url_query.rs`, `json.rs`, `http_guard.rs`, `operator.rs`, `jsonrpc.rs`, `server.rs`, `unlock_limiter.rs` | Reusable zero-dependency HTTP/1.1 framing, dual-socket isolation (`Public` vs loopback `Wallet`/`Operator` surface), CSRF/DNS-rebinding/proxy defense, owner-only operator tokens, and JSON-RPC 2.0. **Zero `xcr-wallet` dependency.** |
 | [`crates/xcr-tx-broadcaster`](crates/xcr-tx-broadcaster) | `tx_broadcaster.rs` | Keyless public store-and-forward transaction relay desk and SMS multi-part collector (`--relay`). **Zero `xcr-wallet` dependency.** |
 | [`crates/xcr-merchant-pos`](crates/xcr-merchant-pos) | `hmac.rs`, `hmac_webhook.rs`, `outbox.rs`, `checkout_intent.rs`, `checkout_index.rs`, `cover_fee.rs`, `invoices.rs`, `merchant.rs`, `pay_widget.rs`, `receipt_desk.rs` | HMAC-SHA256 merchant webhooks, durable 3-day retry outbox, signed checkout intents, in-memory checkout index, background receipt desk, fee sponsorship, QR SVG, travel-rule receipts, private refunds, and proof-of-reserves. |
-| [`crates/xcr-http402`](crates/xcr-http402) | `http402_auth.rs`, `mcp_jsonrpc.rs`, `agent_allowance.rs`, `stream_server.rs`, `stream_client.rs`, `stream_persistence.rs`, `channel_accounting.rs`, `unit_framer.rs`, `micropass.rs` | `HTTP 402 Payment Required` challenges, metered payment-channel streaming, prompt-injection-guarded `/mcp` AI-agent spending budgets, and `<xcr-micropass>`. |
+| [`crates/xcr-http402`](crates/xcr-http402) | `http402_auth.rs`, `reverse_proxy.rs`, `mcp_jsonrpc.rs`, `agent_allowance.rs`, `stream_server.rs`, `stream_client.rs`, `stream_persistence.rs`, `channel_accounting.rs`, `unit_framer.rs`, `micropass.rs` | `HTTP 402 Payment Required` challenges, paid HTTP-402 reverse proxy, metered payment-channel streaming, prompt-injection-guarded `/mcp` AI-agent spending budgets, and `<xcr-micropass>`. |
 | [`crates/xcr-gateway`](crates/xcr-gateway) | `lib.rs`, `headless_gateway.rs`, `headless_session.rs`, `main.rs` | Headless Merchant POS, `HTTP 402`, metered stream, `MCP`, and `--relay` binary and library facade (serves zero HTML browser wallet UI). |
 
 Companion standalone repositories extracted from the former monolith:
@@ -21,7 +21,7 @@ The gateway has zero `crates.io` dependencies; its only external dependencies ar
 
 ## Build
 
-Requires Rust 1.88 or later:
+Requires Rust 1.100.0 or later (see `rust-toolchain.toml`):
 
 ```bash
 cargo build --release -p xcr-gateway
@@ -37,7 +37,7 @@ cargo install --locked --path crates/xcr-gateway
 
 | Flag | Serves | May bind to | Default |
 | --- | --- | --- | --- |
-| `--http ADDR` | **Public listener.** Customer-facing merchant & paid-API routes only: `/embed/xcr-checkout.js`, `/embed/xcr-micropass.js`, `/api/invoice-uri`, `/api/qr.svg`, `/api/checkout-status`, `/api/pay-button`, `/api/receipt`, `/api/receipt-key`, `/api/reserves`, `/api/cover-fee`, `/api/402/challenge`, `/api/402/verify`, `/api/402/stream*`, `/api/relay`, `/api/relay-status`, and `/.well-known/xcr-pay.json`. Every operator/wallet route answers `404`. | Any address. Safe behind a reverse proxy. | `127.0.0.1:8080` when neither flag is given |
+| `--http ADDR` | **Public listener.** Customer-facing merchant & paid-API routes only: `/embed/xcr-checkout.js`, `/embed/xcr-micropass.js`, `/api/invoice-uri`, `/api/qr.svg`, `/api/checkout-status`, `/api/pay-button`, `/api/receipt`, `/api/receipt-key`, `/api/reserves`, `/api/cover-fee`, `/api/402/challenge`, `/api/402/verify`, `/api/402/stream*`, `/api/relay`, `/api/relay-status`, and `/.well-known/xcr-pay.json`, plus the paid HTTP-402 reverse proxy under `--proxy-prefix` (default `/proxy`) when `--proxy-upstream` is configured. Every operator/wallet route answers `404`. | Any address. Safe behind a reverse proxy. | `127.0.0.1:8080` when neither flag is given |
 | `--admin-http ADDR` *(alias `--wallet-http`)* | **Operator listener.** Headless administration routes (`/rpc`, `/mcp`, `/api/state`, `/api/receipts`, `/api/refund`, `/api/reserves/publish`, `/api/agent*`, `/api/wallet/lock`, `/api/wallet/unlock`, `/api/scan-stealth`, `/api/shutdown`). Authenticated with the owner-only operator Bearer token (`Authorization: Bearer <token>`) or `/mcp` agent token. | Loopback IP only (`127.0.0.1:PORT` or `[::1]:PORT`). Hostnames such as `localhost` are refused. | Off unless given |
 
 ### Operator & AI-agent authentication
@@ -83,6 +83,11 @@ xcr-gateway --relay --testnet --http 0.0.0.0:8080 --data-dir ./relay-data
 | `--password-file FILE`, `--password-stdin` | Wallet passphrase read from an owner-only file or stdin (`--password` on the command line is refused). |
 | `--webhook URL` | Signed `POST` webhook target (`https://`, or `http://` strictly on loopback), retried up to 3 days via `xcr_merchant_pos::outbox::WebhookOutbox`. |
 | `--webhook-secret-file FILE` | Shop HMAC secret (`>= 16` chars, or `XCR_WEBHOOK_SECRET` env var) for signing webhooks and verifying `CheckoutIntent`s. |
+| `--proxy-upstream URL` | Turnkey HTTP/1.1 upstream API to monetize behind the paid HTTP-402 reverse proxy (e.g. `http://127.0.0.1:8000[/BASE]`). |
+| `--price-bits BITS` | Default per-request price in bits for the paid reverse proxy (default `100000000` = `0.0001 XCR`; requires `--proxy-upstream`). |
+| `--proxy-prefix PREFIX` | Public mount prefix for the paid reverse proxy (default `/proxy`, or e.g. `/v1` for AI inference servers; requires `--proxy-upstream`). |
+| `--proxy-route PATH=BITS` | Per-endpoint pricing override for the paid reverse proxy (e.g. `/v1/chat=500`; repeatable; requires `--proxy-upstream`). |
+| `--402-price RESOURCE=BITS` | Minimum `HTTP 402` resource price (e.g. `/api/v1/pro=5000`; repeatable). |
 | `--stream SPEC` | Sell a metered stream (`name,unit=byte|line|sse-event,price_pico=N,interval=N,credit=N,max_units=N,upstream=http://HOST:PORT/PATH`). Repeatable. |
 | `--relay` | Run keyless relay desk mode only (`xcr-tx-broadcaster`). |
 | `--data-dir PATH` | Storage directory for `--relay` queue persistence (default `./gateway-data`). |
@@ -100,7 +105,7 @@ xcr-gateway --relay --testnet --http 0.0.0.0:8080 --data-dir ./relay-data
 2. **Embed the pay button:**
    ```html
    <script src="https://pay.shop.example/embed/xcr-checkout.js"></script>
-   <div class="xcr-pay-button" data-invoice="ORDER-1042" data-amount-bits="4950000"
+   <div class="xcr-pay-button" data-invoice="ORDER-1042" data-amount-bits="4950000000000"
         data-expires="1767225600" data-sig="…64 hex…" data-memo="Indie Game Key"></div>
    ```
 3. **Verify each webhook** (`X-XCR-Signature: t=<unix seconds>,v1=<hex>` over `"{t}.{raw body}"`) using `xcr_merchant_pos::verify_webhook` and `ProcessedWebhooks` (check HMAC before parsing JSON, enforce a 5-minute timestamp window, and deduplicate `event.id` atomically).
@@ -124,7 +129,7 @@ cargo test --workspace
 | [`xcr-org/xcr-web-wallet`](https://github.com/xcr-org/xcr-web-wallet) | Loopback browser wallet UI (`xcr-web-wallet`), `<xcr-micropass>` popup, and standalone practice-chain sandbox |
 | [`xcr-org/xcr-explorer`](https://github.com/xcr-org/xcr-explorer) | Keyless public network explorer and `--snapshot` emitter (`xcr-explorer`) |
 | [`xcr-org/xcr-evm-swaps`](https://github.com/xcr-org/xcr-evm-swaps) | Ownerless Solidity SHA-256 HTLC atomic-swap contract (`CreditAtomicSwap.sol`) |
-| [`xcr-org/xcr-web`](https://github.com/xcr-org/xcr-web) | Credits websites (`xcr-credits.com`, `.org`, `.dev`, `.net`) and documentation generator |
+| [`xcr-org/xcr-websites`](https://github.com/xcr-org/xcr-websites) | Credits websites (`xcr-credits.com`, `.org`, `.dev`, `.net`) and documentation generator |
 
 ## Contributing
 
