@@ -600,4 +600,36 @@ fn console_product_verifies_archives_strips_windows_zip_authenticode_and_rejects
             "{label}: expected safe extraction failure, got:\n{out}"
         );
     }
+
+    // `RC-CORE-1-04`: Packing any extra entry alongside `xcr-console.exe` (such as a Windows DLL
+    // sideloading payload like `version.dll` or an extra subdirectory) MUST fail closed!
+    for (label, script) in [
+        (
+            "dll-sideload",
+            "import sys, zipfile; zf = zipfile.ZipFile(sys.argv[1], 'w'); zf.writestr('xcr-console.exe', open(sys.argv[2], 'rb').read()); zf.writestr('version.dll', b'MZ-evil-dll'); zf.close()",
+        ),
+        (
+            "extra-subdir",
+            "import sys, zipfile; zf = zipfile.ZipFile(sys.argv[1], 'w'); zf.writestr('xcr-console.exe', open(sys.argv[2], 'rb').read()); zf.writestr('sub/helper.dll', b'MZ-evil-dll'); zf.close()",
+        ),
+    ] {
+        let (ok, out) = run(Command::new("python3")
+            .args(["-I", "-c", script])
+            .arg(&zip_path)
+            .arg(&signed_exe_path));
+        assert!(ok, "{label}: {out}");
+        let (ok, out) = f.check_args(&["--product", "console"]);
+        assert!(
+            !ok,
+            "console Windows zip with extra entries ({label}) must fail closed:\n{out}"
+        );
+        assert!(
+            out.contains("unexpected entries in console Windows zip"),
+            "{label}: expected unexpected-entries rejection, got:\n{out}"
+        );
+        assert!(
+            out.contains("failed safe extraction"),
+            "{label}: expected safe extraction failure, got:\n{out}"
+        );
+    }
 }

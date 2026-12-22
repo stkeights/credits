@@ -333,6 +333,63 @@ pub(super) fn parse_sent(reference: &str, amount: Amount) -> Option<SentRecord> 
     })
 }
 
+/// Extracts `(tx_id, from, offline_payment)` from a stored outbox code.
+///
+/// Tries stateless [`read_relay_code`] first (fast path for unrotated accounts). If that fails
+/// (for example, because the signer or recipient rotated their account key, `DA-C4-05`,
+/// `RC-CORE-3-03`, and `OfflineBook::load` has no network handle to query `GetKeyRecord`), falls
+/// back to structural decoding of the already AEAD-authenticated local `EncryptedActivityLog`
+/// entry without requiring `NotRotated`. Every network submission path (`forward_outbox`,
+/// `send_now`, `cancel_relayed`) still re-verifies cryptographically via
+/// [`read_relay_code_for_node`].
+fn decode_outbox_code_meta(code: &str) -> Option<(Hash32, Address, bool)> {
+    if let Ok(r) = read_relay_code(code) {
+        return Some((
+            r.tx_id,
+            r.from,
+            matches!(r.request, NodeRpcRequest::ClaimOfflinePayment { .. }),
+        ));
+    }
+    let t = code.trim();
+    if t.starts_with(OFFLINE_PAYMENT_PREFIX) {
+        let p = OfflinePayment::from_text(t)?;
+        return Some((p.payment_id(&crate::cli_chain()), p.terms.owner, true));
+    }
+    let body = t.strip_prefix(RELAY_PREFIX)?;
+    let bytes = b64url_decode(body)?;
+    match NodeRpcRequest::decode(&bytes)? {
+        NodeRpcRequest::ParallelLanePay {
+            tx_id,
+            sender,
+            recipient,
+            lane_id,
+            lane_seq,
+            amount,
+            fee,
+            ..
+        } => {
+            let expected = parallel_lane_pay_digest(
+                &crate::cli_chain(),
+                &sender,
+                &recipient,
+                lane_id,
+                lane_seq,
+                amount,
+                fee,
+            );
+            if expected != tx_id {
+                return None;
+            }
+            Some((tx_id, sender, false))
+        }
+        NodeRpcRequest::ClaimOfflinePayment { payment_bytes, .. } => {
+            let p = OfflinePayment::decode(&payment_bytes)?;
+            Some((p.payment_id(&crate::cli_chain()), p.terms.owner, true))
+        }
+        _ => None,
+    }
+}
+
 /// Reads one outbox entry: the code, and `to|lane|made|via|status` (version 1) or
 /// `to|lane|made|tries|next_try|via|status` (version 2). A code that no longer checks out is
 /// dropped.
@@ -353,15 +410,15 @@ pub(super) fn parse_outbox(
     };
     let via = it.next()?.to_owned();
     let status = it.next()?.to_owned();
-    let r = read_relay_code(code).ok()?;
+    let (tx_id, from, offline_payment) = decode_outbox_code_meta(code)?;
     Some(OutboxRecord {
         code: code.to_owned(),
-        tx_id: r.tx_id,
-        from: r.from,
+        tx_id,
+        from,
         to,
         amount,
         lane_id,
-        offline_payment: matches!(r.request, NodeRpcRequest::ClaimOfflinePayment { .. }),
+        offline_payment,
         made_unix,
         via,
         status,
@@ -397,6 +454,111 @@ mod tests {
         fs::write(&truncated, []).unwrap();
         assert!(matches!(
             OfflineBook::load(&truncated, &seed),
+            BookLoad::Unreadable
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rc_core_3_03_rotated_slh_dsa_256s_outbox_reloads_cleanly_without_unreadable() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_rc3_03_offline_book_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let seed = [0x44; 32];
+        let canonical_sender = Address::from_bytes([0xC1; 32]);
+        let recipient = Address::from_bytes([0xD2; 32]);
+        let mut slh_kp =
+            xcr_sdk::account_keypair_for_scheme(&seed, xcr_crypto::SignatureScheme::SlhDsa256s)
+                .unwrap();
+        let slh_pk = slh_kp.public_key();
+        assert_ne!(slh_pk.to_address(), canonical_sender);
+
+        let amount = Amount::from_credits(3).unwrap();
+        let fee = Amount::from_credits(1).unwrap();
+        let tx_id = parallel_lane_pay_digest(
+            &crate::cli_chain(),
+            &canonical_sender,
+            &recipient,
+            7,
+            0,
+            amount,
+            fee,
+        );
+        let sig = xcr_sdk::sign_self_contained(&mut slh_kp, tx_id.as_bytes());
+        let req = NodeRpcRequest::ParallelLanePay {
+            tx_id,
+            sender: canonical_sender,
+            sender_pubkey: slh_pk,
+            recipient,
+            lane_id: 7,
+            lane_seq: 0,
+            amount,
+            fee,
+            signature_bytes: sig,
+        };
+        let code = relay_code(&req);
+        // Stateless `read_relay_code` (`NotRotated`) rejects the rotated signer:
+        assert!(read_relay_code(&code).is_err());
+
+        // Saving into `OfflineBook` and reloading MUST succeed cleanly (NOT `BookLoad::Unreadable`).
+        let mut book = OfflineBook::default();
+        book.outbox.push(OutboxRecord {
+            code: code.clone(),
+            tx_id,
+            from: canonical_sender,
+            to: recipient,
+            amount,
+            lane_id: 7,
+            offline_payment: false,
+            made_unix: 1_900_000_000,
+            via: "sms".into(),
+            status: "waiting".into(),
+            tries: 0,
+            next_try_unix: 1_900_000_000,
+        });
+        let path = offline_book_path(&dir, &canonical_sender, "practice");
+        book.save(&path, &seed, 1_900_000_000).unwrap();
+
+        let loaded = match OfflineBook::load(&path, &seed) {
+            BookLoad::Loaded(b) => b,
+            BookLoad::Fresh => panic!("expected Loaded, got Fresh"),
+            BookLoad::Unreadable => {
+                panic!("RC-CORE-3-03: rotated SLH-DSA-256s outbox bricked OfflineBook::load")
+            }
+        };
+        assert_eq!(loaded.outbox.len(), 1);
+        assert_eq!(loaded.outbox[0].tx_id, tx_id);
+        assert_eq!(loaded.outbox[0].from, canonical_sender);
+        assert_eq!(loaded.outbox[0].to, recipient);
+        assert_eq!(loaded.outbox[0].code, code);
+        assert!(!loaded.outbox[0].offline_payment);
+
+        // Corrupt / unsupported outbox entries MUST still fail closed as `BookLoad::Unreadable`.
+        let bad_path = dir.join("bad_outbox.dat");
+        let mut bad_book = OfflineBook::default();
+        bad_book.outbox.push(OutboxRecord {
+            code: relay_code(&NodeRpcRequest::ShutdownDaemon),
+            tx_id,
+            from: canonical_sender,
+            to: recipient,
+            amount,
+            lane_id: 7,
+            offline_payment: false,
+            made_unix: 1_900_000_000,
+            via: String::new(),
+            status: "waiting".into(),
+            tries: 0,
+            next_try_unix: 1_900_000_000,
+        });
+        bad_book.save(&bad_path, &seed, 1_900_000_001).unwrap();
+        assert!(matches!(
+            OfflineBook::load(&bad_path, &seed),
             BookLoad::Unreadable
         ));
 

@@ -729,6 +729,7 @@ impl NodeState {
                                 last_hello_sent: None,
                                 since: now,
                                 outbound: false,
+                                v4_inbound_flight4_pending: false,
                             };
                             let was_rekey = self
                                 .peers
@@ -795,6 +796,7 @@ impl NodeState {
                             last_hello_sent: None,
                             since: now,
                             outbound: true,
+                            v4_inbound_flight4_pending: false,
                         };
                         if self.admit_established_session(src, peer) {
                             self.record_peer_seen(remote_addr, Instant::now());
@@ -952,6 +954,7 @@ impl NodeState {
                             last_hello_sent: None,
                             since: session_now,
                             outbound: false,
+                            v4_inbound_flight4_pending: true,
                         };
                         let was_rekey = self
                             .peers
@@ -1073,6 +1076,7 @@ impl NodeState {
                                 last_hello_sent: None,
                                 since: session_now,
                                 outbound: true,
+                                v4_inbound_flight4_pending: false,
                             };
                             if self.admit_established_session(src, peer) {
                                 self.record_peer_seen(remote_addr, session_now);
@@ -1222,6 +1226,7 @@ impl NodeState {
         let first = peer.hello.is_none();
         let needs_intro = first || !self.peers.bundle_sent_to.contains(&src);
         peer.hello = Some((protocol_version, max_known_version, build_number));
+        peer.v4_inbound_flight4_pending = false;
         const HELLO_RESEND: Duration = Duration::from_millis(500);
         if needs_intro
             || !peer.hello_sent
@@ -2690,6 +2695,7 @@ mod session_reservation_tests {
             last_hello_sent: Some(last_heard),
             since: last_heard,
             outbound,
+            v4_inbound_flight4_pending: false,
         }
     }
 

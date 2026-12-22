@@ -446,16 +446,25 @@ impl NodeState {
             .map(|(a, _)| *a)
             .collect();
         for addr in silent {
-            let was_v4_flight4_pending = self
+            // [RC-CORE-2-05]: Check `peer.v4_inbound_flight4_pending` directly on the session so
+            // Flight-4 loss under packet drop NEVER poisons `hello_backoff` for 10 minutes even
+            // after `tick.rs` expires the 15 s `v4_responder_auth_cache` resend entry.
+            let peer_v4_flight4_pending = self
+                .peers
+                .sessions
+                .get(&addr)
+                .is_some_and(|p| p.v4_inbound_flight4_pending);
+            let cache_v4_flight4_pending = self
                 .peers
                 .v4_responder_auth_cache
                 .remove(&xcr_p2p::canonical_peer_addr(addr))
                 .is_some();
+            let was_v4_flight4_pending = peer_v4_flight4_pending || cache_v4_flight4_pending;
             self.remove_peer_session(addr);
             if was_v4_flight4_pending {
                 // Inbound V4 session whose fragmented ~30 KiB `ResponderAuth` (Flight 4) never
                 // completed under packet loss: drop the half-open session without poisoning
-                // `hello_backoff` for 10 minutes (`C3`).
+                // `hello_backoff` for 10 minutes (`C3`, `RC-CORE-2-05`).
                 continue;
             }
             const MAX_HELLO_BACKOFF: usize = 4_096;

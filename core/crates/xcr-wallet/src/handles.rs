@@ -787,7 +787,9 @@ pub fn register_handle_pin_wallet(seed: &[u8; 32], wallet_path: PathBuf) {
     }
 }
 
-fn registered_handle_pin_wallet_for_addr(addr: &Address) -> Option<PathBuf> {
+/// Returns the registered per-wallet handle-pin anchor path for `addr`, if any wallet has been
+/// unlocked in this process for that active account address.
+pub fn registered_handle_pin_wallet_for_addr(addr: &Address) -> Option<PathBuf> {
     seed_handle_pin_wallets()
         .lock()
         .ok()

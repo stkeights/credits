@@ -569,9 +569,19 @@ impl CliWalletSession {
         let file_leaks_seed = xcr_sdk::keystore_leaks_seed(raw.as_slice(), master_seed.as_bytes());
         drop(raw);
 
-        // `DA-C4-03` & `DA-C4-04`: Register role-strict `.copilot` and `.handlepins` stores for
-        // BOTH primary and decoy sessions so decoy unlocks NEVER read, trial-decrypt, or poison
-        // the real wallet's `.copilot` or `.handlepins` sidecars.
+        // `DA-C4-03`, `DA-C4-04`, `DA-C4-05`, & `RC-CORE-3-01`: Register the active-account
+        // wallet binding for primary sessions STRICTLY BEFORE `register_handle_pin_wallet` so
+        // cross-wallet rotated primary accounts (`C != G`) index `SEED_HANDLE_PIN_WALLETS` under
+        // their canonical rotated address `C` rather than Genesis `G`. Register role-strict
+        // `.copilot` and `.handlepins` stores for BOTH primary and decoy sessions so decoy
+        // unlocks NEVER read, trial-decrypt, or poison the real wallet's sidecars.
+        if !role.is_decoy() {
+            xcr_cli::key_change::register_active_account_wallet_for_network(
+                network_seed.as_bytes(),
+                self.wallet.path().to_path_buf(),
+                network,
+            );
+        }
         xcr_cli::recipient_shield::register_shield_store(
             network_seed.as_bytes(),
             xcr_cli::recipient_shield::cli_co_pilot_path_for_role(
@@ -584,13 +594,6 @@ impl CliWalletSession {
             network_seed.as_bytes(),
             xcr_cli::handles::handle_pins_anchor_for_role(self.wallet.path(), role),
         );
-        if !role.is_decoy() {
-            xcr_cli::key_change::register_active_account_wallet_for_network(
-                network_seed.as_bytes(),
-                self.wallet.path().to_path_buf(),
-                network,
-            );
-        }
         xcr_cli::silent_sos::arm(
             &xcr_cli::silent_sos::sos_kit_path(self.wallet.path()),
             network_seed.as_bytes(),
@@ -1017,6 +1020,125 @@ mod tests {
         if let Some(p) = registered_copilot.parent() {
             let _ = fs::remove_dir_all(p);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rc_core_3_01_cli_session_unlock_registers_handle_pin_wallet_under_rotated_canonical_address()
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_rc3_01_rotated_pins_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        xcr_secrets::create_owner_only_dir(&dir).unwrap();
+        let wallet_path = dir.join("rotated_new.wallet");
+
+        // Fresh wallet whose network seed has Genesis address `G`, bound via `.accountbinding`
+        // to a distinct canonical rotated account address `C != G` (cross-wallet key rotation).
+        let new_master_seed = [0x6Eu8; 32];
+        let wf = WalletFile::new(&wallet_path);
+        xcr_cli::save_wallet_seed(&wf, &new_master_seed).unwrap();
+        let net_seed =
+            xcr_sdk::wallet_keys::network_seed_zeroizing(&new_master_seed, xcr_cli::cli_network());
+        let genesis_g = xcr_sdk::account_keypair(net_seed.as_bytes()).address();
+        let canonical_c = Address::from_bytes([0xC7; 32]);
+        assert_ne!(canonical_c, genesis_g);
+
+        let rec = xcr_crypto::custody_codecs::sidecars::AccountBindingRecord {
+            account_address: canonical_c,
+            active_scheme: SignatureScheme::SlhDsa256s,
+            generation: 2,
+        };
+        let encoded = xcr_crypto::custody_codecs::sidecars::encode_account_binding(&rec).unwrap();
+        let binding_path =
+            xcr_cli::SidecarKind::AccountBinding.path_for(&wallet_path, xcr_cli::cli_network());
+        xcr_secrets::write_owner_only_file(&binding_path, &encoded).unwrap();
+
+        // Unlock via `CliWalletSession::unlock` (which opens the wallet directly without
+        // `load_master_seed_with_role_zeroizing`): `SEED_HANDLE_PIN_WALLETS` MUST be keyed by
+        // canonical `C` (NOT `G`).
+        let sess = CliWalletSession::new(wf);
+        let unlocked = sess.unlock().unwrap();
+        assert_eq!(
+            xcr_cli::handles::registered_handle_pin_wallet_for_addr(&canonical_c),
+            Some(wallet_path.clone()),
+            "RC-CORE-3-01: CliWalletSession::unlock must register <new_wf> under canonical rotated C"
+        );
+
+        let real_carol = Address::from_bytes([0xCC; 32]);
+        let spoof_carol = Address::from_bytes([0xEE; 32]);
+        let carol_stealth = xcr_sdk::stealth_keypair(&[0xCC; 32])
+            .meta_address()
+            .to_uri();
+        let serve_spoof = Arc::new(AtomicBool::new(false));
+        let serve_spoof_bg = Arc::clone(&serve_spoof);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let mut ep =
+            xcr_p2p::DatagramEndpoint::bind_loopback(0xc851, Duration::from_millis(50)).unwrap();
+        let peer = ep.local_addr();
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(xcr_p2p::NodeRpcRequest::ResolveHandle { name }) =
+                    xcr_p2p::NodeRpcRequest::decode(&pkt.frame.payload)
+                else {
+                    continue;
+                };
+                let resp = xcr_p2p::NodeRpcResponse::HandleResolution {
+                    found: true,
+                    normalized_name: xcr_sdk::normalize_xcr_handle(&name).unwrap_or(name),
+                    owner: if serve_spoof_bg.load(Ordering::SeqCst) {
+                        spoof_carol
+                    } else {
+                        real_carol
+                    },
+                    stealth_uri: carol_stealth.clone(),
+                    owner_since_epoch: 1,
+                };
+                let _ =
+                    ep.send_1rtt_raw(src, xcr_p2p::ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let resolved = xcr_cli::cli_resolve_account_address_for_seed(
+            unlocked.network_seed(),
+            None,
+            "@carol.xcr",
+            peer,
+        )
+        .unwrap();
+        assert_eq!(resolved, real_carol);
+        let has_pins = fs::read_dir(&dir).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("handlepins")
+        });
+        assert!(
+            has_pins,
+            "RC-CORE-3-01: rotated primary wallet must persist TOFU pin to <new_wf>.handlepins"
+        );
+        serve_spoof.store(true, Ordering::SeqCst);
+        assert!(
+            xcr_cli::cli_resolve_account_address_for_seed(
+                unlocked.network_seed(),
+                None,
+                "@carol.xcr",
+                peer,
+            )
+            .is_err(),
+            "RC-CORE-3-01: rotated primary wallet must enforce TOFU pin against key substitution"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

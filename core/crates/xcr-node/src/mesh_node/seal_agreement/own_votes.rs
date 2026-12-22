@@ -122,6 +122,17 @@ impl NodeState {
                         .rules
                         .rules_at(epoch)
                         .effective_sealed_min_fee_bits();
+                    // [RC-CORE-2-08]: Promote cold-evicted withdrawal/legacy-sweep recipients
+                    // referenced by held pool spends BEFORE `pool_book.build_list` calls
+                    // `check_spend` on them.
+                    if self.durability.ledger.has_cold_evicted_accounts() {
+                        for (spend, _) in self.settlement.pool_book.held.values() {
+                            let _ = pool_spends::promote_pool_spend_cold_accounts(
+                                &mut self.durability.ledger,
+                                spend,
+                            );
+                        }
+                    }
                     let list = self.settlement.pool_book.build_list(
                         &self.config.chain,
                         epoch,
@@ -463,7 +474,7 @@ impl NodeState {
 
     /// The committee decided. Applies the seal if this node holds it and every contract
     /// operation it lists, and otherwise asks for what is missing.
-    pub(super) fn on_seal_decided(
+    pub(in crate::mesh_node) fn on_seal_decided(
         &mut self,
         certificate: SealCertificate,
         from: Option<SocketAddr>,
@@ -542,6 +553,22 @@ impl NodeState {
             held_back = true;
         }
         if !held_back {
+            // [RC-CORE-2-08]: Promote cold-evicted reserved accounts before `check_reserves` so
+            // decided seals touching cold accounts never stall as `accounts_behind`.
+            if self.durability.ledger.has_cold_evicted_accounts()
+                && !body.reserves.account_nonce_pins.is_empty()
+            {
+                let pin_addrs: Vec<Address> = body
+                    .reserves
+                    .account_nonce_pins
+                    .iter()
+                    .map(|&(a, _)| a)
+                    .collect();
+                let _ = self
+                    .durability
+                    .ledger
+                    .promote_cold_accounts_if_needed(&pin_addrs)?;
+            }
             let check = check_reserves(&body.reserves, &self.durability.ledger);
             if let Some(account) = check.account_ahead {
                 // More than two thirds of the committee would have had to break their word for

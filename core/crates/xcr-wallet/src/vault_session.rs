@@ -934,6 +934,10 @@ impl WalletVault {
                 self.network,
             );
         }
+        crate::silent_sos::arm(
+            &SidecarKind::SosKit.path_for(self.wallet.path(), self.network),
+            net_seed.as_bytes(),
+        );
         let binding_path = scope.resolve_path(
             self.wallet.path(),
             self.network,
@@ -1906,12 +1910,24 @@ mod tests {
         assert!(!hist_seg.exists());
         assert!(!bak_path.exists());
         for f in extra_files {
-            assert!(
-                !f.exists(),
-                "RB2-M01: wipe_all_sidecars left behind {}",
-                f.display()
-            );
+            if f == &sos_path {
+                // `restore_wallet` wipes the stale `.sos` file first, then `unlock()` arms
+                // `silent_sos`, creating a fresh `SOS_KIT_FILE_LEN`-byte cover file (never the
+                // old stale bytes).
+                let cover = fs::read(&sos_path).unwrap();
+                assert_eq!(cover.len(), xcr_sdk::SOS_KIT_FILE_LEN);
+                assert_ne!(cover.as_slice(), b"rb2-m01-sidecar");
+            } else {
+                assert!(
+                    !f.exists(),
+                    "RB2-M01: wipe_all_sidecars left behind {}",
+                    f.display()
+                );
+            }
         }
+        // Direct `wipe_all_sidecars()` removes the `.sos` file completely as well.
+        vault.wipe_all_sidecars().unwrap();
+        assert!(!sos_path.exists());
 
         // Untrusted wallet bytes open cleanly under untrusted KDF caps.
         let sealed = xcr_sdk::seal_paired_wallet(&seed_b, "untrusted-pass-123").unwrap();

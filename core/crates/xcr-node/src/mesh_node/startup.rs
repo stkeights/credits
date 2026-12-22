@@ -957,6 +957,7 @@ pub(super) fn build_mesh_node_state_with_options(
     let mut stealth_log = stealth_store::StealthIndexedLog::open(&cfg.data_dir, active_epoch)?;
     stealth_log.set_sidecar_disk_indices(stealth_memos_disk_index, stealth_v3_meta_disk_index);
     let recursive_checkpoint_prover = RecursiveCheckpointProver::spawn(checkpoint_rpo_seed)?;
+    let recursive_checkpoint_verifier = durability_engine::RecursiveCheckpointVerifier::spawn()?;
     let peer_admission = new_peer_admission_table(&cfg.seed_peers);
     let shard_controller = xcr_consensus::sharding::ShardSplitController::new(
         0,
@@ -1014,6 +1015,7 @@ pub(super) fn build_mesh_node_state_with_options(
             stealth_announcements,
             stealth_hot_order,
             stealth_log,
+            stealth_compactor: stealth_store::StealthSidecarCompactor::default(),
             stealth_dir_order,
             stealth_directory,
             stealth_disk_dirty: false,
@@ -1030,6 +1032,7 @@ pub(super) fn build_mesh_node_state_with_options(
             last_wal_flush,
             pending_durable_receipts: Vec::new(),
             recursive_checkpoint_prover,
+            recursive_checkpoint_verifier,
             trusted_rpo_committee_roots,
             pending_wal_compaction: false,
         },
@@ -1118,6 +1121,8 @@ pub(super) fn build_mesh_node_state_with_options(
             relayed_vote_origins: BTreeMap::new(),
             genesis_proof_served: BTreeMap::new(),
             genesis_proof_asked: (Instant::now(), 0),
+            pending_recursive_checkpoint_reqs: BTreeMap::new(),
+            recursive_checkpoint_peer_cursor: 0,
         },
         consensus: ConsensusCoordinator {
             active_epoch,

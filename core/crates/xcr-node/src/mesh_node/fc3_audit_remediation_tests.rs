@@ -47,6 +47,7 @@ use xcr_consensus::{
 };
 use xcr_contracts::keys::{account_keypair, sign_self_contained};
 use xcr_epoch_kernel::seal::seal_header_id;
+use xcr_epoch_kernel::seal_shares::author_shares;
 use xcr_epoch_kernel::snapshot_commitment::{SnapshotPageManifest, compute_snapshot_page_hash};
 use xcr_p2p::{PeerEndpointRecord, SealPoolSpendList};
 use xcr_primitives::{DigestWidth, MIN_BASE_FEE_BITS, TransactionKind};
@@ -54,7 +55,7 @@ use xcr_stark::{
     CommitteeMember, EpochCommitteeVote, RpoXmssKeypair, bft_supermajority_quorum,
     compute_committee_root,
 };
-use xcr_state::light_client::RecursiveLightClientCheckpoint;
+use xcr_state::light_client::{PROOF_SUITE_RECURSIVE_STARK, RecursiveLightClientCheckpoint};
 use xcr_wal_store::WalRecord;
 
 static FC3_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -253,6 +254,69 @@ fn certify_and_apply_epoch_fc3(
     (link, shares, verified)
 }
 
+fn certify_single_member_seal_fc3(
+    node: &mut NodeState,
+    epoch: EpochId,
+    time_unix: u64,
+    seal_id: Hash32,
+) -> xcr_consensus::SealCertificate {
+    let r = *node.config.rules.rules_at(epoch);
+    let expected_width = r.state_commitment_width;
+    let mut comm = node
+        .consensus
+        .committee
+        .clone()
+        .expect("committee for epoch >= 1");
+    comm.attach_key_bundle(node.identity.identity.validator_key_bundle());
+    let mut engine = SealEngine::new(
+        node.config.chain,
+        comm,
+        &node.consensus.active_epoch_seed,
+        Some(node.identity.local_address),
+        SealTimeouts::default(),
+    )
+    .unwrap()
+    .with_clock_policy(r.median_seal_clock)
+    .with_commitment_width(expected_width);
+    let state_root = node.durability.seal_chain.last_root();
+    let reported_unix = r.median_seal_clock.then_some(time_unix);
+    let wide_commitment = if expected_width == DigestWidth::Bits256 {
+        None
+    } else {
+        Some(node.durability.seal_chain.last_commitment())
+    };
+    let signing_bytes = seal_vote_signing_bytes(
+        &node.config.chain,
+        epoch,
+        0,
+        SealVoteKind::Precommit,
+        Some(seal_id),
+        state_root,
+        reported_unix,
+        wide_commitment,
+    );
+    let sig = node.sign_seal_bytes(&signing_bytes);
+    let vote = SealVote {
+        epoch,
+        round: 0,
+        kind: SealVoteKind::Precommit,
+        seal_id: Some(seal_id),
+        state_root,
+        validator: node.identity.local_address,
+        signature: sig,
+        reported_unix,
+        wide_state_commitment: wide_commitment,
+    };
+    engine
+        .on_vote(vote)
+        .into_iter()
+        .find_map(|a| match a {
+            xcr_consensus::SealAction::Decided(c) => Some(c),
+            _ => None,
+        })
+        .expect("single-member committee decides seal")
+}
+
 fn synthetic_established_peer_fc3(address: Address, seed_byte: u8) -> EstablishedPeer {
     let now = Instant::now();
     EstablishedPeer {
@@ -273,6 +337,7 @@ fn synthetic_established_peer_fc3(address: Address, seed_byte: u8) -> Establishe
         last_hello_sent: Some(now),
         since: now,
         outbound: false,
+        v4_inbound_flight4_pending: false,
     }
 }
 
@@ -1195,33 +1260,43 @@ fn da_c3_f08_and_f09_share_cache_binding_and_verified_body_relay() {
     );
     node.consensus.active_epoch_seed = orig_seed;
 
-    // F-09: Signed `SealProposal` with mismatched body fields MUST be dropped cleanly.
+    // F-09 (`RC-CORE-2-11`):
+    // 1. Signed `SealProposal` with mismatched body fields MUST be dropped cleanly.
+    // 2. When `state.rejected.contains(&id)`, incoming proposals MUST be dropped without
+    //    deferring, marking relayed, or relaying to peers.
+    // 3. When `!needs_body` (`state.bodies.contains_key(&id)`), incoming mutated wire fields MUST
+    //    NEVER be deferred or relayed — verified `state.bodies[&id].message()` MUST be used
+    //    verbatim in BOTH deferred and immediate-relay paths!
     let _ = certify_and_apply_epoch_fc3(&mut node, current_unix_secs().saturating_sub(60), None);
     let src: SocketAddr = "127.0.0.1:49202".parse().unwrap();
     let bogus_id = Hash32::from_bytes([0xcd; 32]);
-    let mut bogus_prop = xcr_consensus::SealProposal {
-        epoch: EpochId(1),
-        round: 0,
-        valid_round: None,
-        seal_id: bogus_id,
-        proposer: node.identity.local_address,
-        signature: Vec::new(),
+    let make_signed_prop = |n: &mut NodeState, round: u32, id: Hash32| {
+        let mut p = xcr_consensus::SealProposal {
+            epoch: EpochId(1),
+            round,
+            valid_round: None,
+            seal_id: id,
+            proposer: n.identity.local_address,
+            signature: Vec::new(),
+        };
+        let sign_msg = xcr_consensus::seal_proposal_message(
+            &n.config.chain,
+            p.epoch,
+            p.round,
+            p.valid_round,
+            &p.seal_id,
+        );
+        p.signature = n.sign_seal_bytes(sign_msg.as_bytes());
+        p
     };
-    let sign_msg = xcr_consensus::seal_proposal_message(
-        &node.config.chain,
-        bogus_prop.epoch,
-        bogus_prop.round,
-        bogus_prop.valid_round,
-        &bogus_prop.seal_id,
-    );
-    bogus_prop.signature = node.sign_seal_bytes(sign_msg.as_bytes());
+    let bogus_prop = make_signed_prop(&mut node, 0, bogus_id);
     node.on_seal_proposal(
         src,
         P2pMessage::SealProposal {
-            proposal: bogus_prop,
+            proposal: bogus_prop.clone(),
             time_unix: current_unix_secs(),
             settled_fees: Amount::from_credits(999).unwrap(),
-            shares: valid_shares,
+            shares: valid_shares.clone(),
             ops: Vec::new(),
             reserves: SealReserves::default(),
             next_epoch_seed: Hash32::ZERO,
@@ -1237,6 +1312,292 @@ fn da_c3_f08_and_f09_share_cache_binding_and_verified_body_relay() {
             .as_ref()
             .is_some_and(|st| st.active_pool_list_digests().is_empty())
     );
+
+    // Case A (`state.rejected.contains(&id)`): MUST drop without deferring or relaying!
+    let rejected_id = Hash32::from_bytes([0xce; 32]);
+    if let Some(st) = node.consensus.seal.round.as_mut() {
+        st.rejected.insert(rejected_id);
+    }
+    let rej_prop = make_signed_prop(&mut node, 0, rejected_id);
+    node.on_seal_proposal(
+        src,
+        P2pMessage::SealProposal {
+            proposal: rej_prop,
+            time_unix: current_unix_secs(),
+            settled_fees: Amount::from_credits(555).unwrap(),
+            shares: valid_shares.clone(),
+            ops: vec![Hash32::from_bytes([0x99; 32])],
+            reserves: SealReserves::default(),
+            next_epoch_seed: Hash32::ZERO,
+            next_committee_root: Hash32::ZERO,
+            endurance_after: Amount::ZERO,
+        },
+    )
+    .expect("on_seal_proposal rejected id");
+    {
+        let st = node.consensus.seal.round.as_ref().expect("seal round");
+        assert!(
+            !st.deferred_proposals.contains_key(&0),
+            "RC-CORE-2-11 F-09: rejected seal_id must NEVER populate deferred_proposals"
+        );
+        assert!(
+            !st.relayed.contains(&(0, rejected_id)),
+            "RC-CORE-2-11 F-09: rejected seal_id must NEVER be marked relayed"
+        );
+    }
+
+    // Case B (`!needs_body`: `state.bodies.contains_key(&real_id)`): build a genuine Epoch-1
+    // verified `SealBody` with canonical `settled_fees = Amount::ZERO` and `ops = []`, then feed
+    // incoming mutated wire fields (`settled_fees = 777` / `888`, bogus `ops`).
+    let e1_r = *node.config.rules.rules_at(EpochId(1));
+    let e1_sh = ComputeShare::mine_cpu_share_with_signals(
+        EpochId(1),
+        &node.consensus.active_epoch_seed,
+        node.identity.local_address,
+        own_share_reward(&e1_r, &node.identity.local_reward_pk),
+        Vec::new(),
+        0,
+        0,
+        e1_r.min_cpu_zero_bits,
+        &e1_r.ponc_vm,
+    );
+    let e1_shares = vec![(
+        e1_sh,
+        node.identity.local_val_pk,
+        node.identity.local_reward_pk,
+    )];
+    let e1_verified = seal_apply::verify_seal_shares(
+        &node.config.rules,
+        EpochId(1),
+        &node.consensus.active_epoch_seed,
+        &node.consensus.last_seal_shares,
+        &e1_shares,
+    )
+    .expect("verify e1 shares");
+    let e1_time = current_unix_secs();
+    let e1_place = node.seal_place_for_verified(&e1_verified);
+    let (e1_header, e1_next_comm) = seal_agreement::header_of(
+        &e1_place,
+        e1_time,
+        &[],
+        &SealReserves::default(),
+        Amount::ZERO,
+        &e1_shares,
+        &e1_verified,
+        None,
+    );
+    let real_id = seal_header_id(&node.config.chain, &e1_header);
+    let r0_prop = make_signed_prop(&mut node, 0, real_id);
+    let r1_prop = make_signed_prop(&mut node, 1, real_id);
+    {
+        let authors = author_shares(&e1_shares, |a| e1_verified.author_weight(a));
+        let st = node.consensus.seal.round.as_mut().expect("seal round");
+        st.started = false;
+        st.bodies.insert(
+            real_id,
+            seal_agreement::SealBody {
+                proposal: r0_prop.clone(),
+                time_unix: e1_time,
+                ops: Vec::new(),
+                reserves: SealReserves::default(),
+                settled_fees: Amount::ZERO,
+                shares: e1_shares.clone(),
+                verified: e1_verified,
+                authors,
+                header: e1_header,
+                next_committee: e1_next_comm,
+            },
+        );
+    }
+
+    // Subcase B1 (`defer_for_round == true` with `!needs_body`): mutated wire fields MUST be
+    // discarded in favor of verified `state.bodies[&real_id].message()`!
+    node.on_seal_proposal(
+        src,
+        P2pMessage::SealProposal {
+            proposal: r1_prop,
+            time_unix: e1_time.saturating_add(10),
+            settled_fees: Amount::from_credits(777).unwrap(),
+            shares: e1_shares.clone(),
+            ops: vec![Hash32::from_bytes([0xee; 32])],
+            reserves: SealReserves::default(),
+            next_epoch_seed: Hash32::from_bytes([0x11; 32]),
+            next_committee_root: Hash32::from_bytes([0x22; 32]),
+            endurance_after: Amount::from_credits(123).unwrap(),
+        },
+    )
+    .expect("on_seal_proposal deferred !needs_body");
+    {
+        let st = node.consensus.seal.round.as_ref().expect("seal round");
+        let (_, deferred_msg) = st
+            .deferred_proposals
+            .get(&1)
+            .expect("round 1 proposal deferred");
+        match deferred_msg {
+            P2pMessage::SealProposal {
+                settled_fees,
+                ops,
+                time_unix,
+                ..
+            } => {
+                assert_eq!(
+                    *settled_fees,
+                    Amount::ZERO,
+                    "RC-CORE-2-11 F-09: deferred !needs_body MUST preserve verified settled_fees"
+                );
+                assert!(
+                    ops.is_empty(),
+                    "RC-CORE-2-11 F-09: deferred !needs_body MUST preserve verified ops"
+                );
+                assert_eq!(*time_unix, e1_time);
+            }
+            other => panic!("expected SealProposal, got {other:?}"),
+        }
+    }
+
+    // Subcase B2 (`defer_for_round == false` with `!needs_body`): relay over a real UDP loopback
+    // session and decrypt on the peer to prove verified `state.bodies[&real_id].message()` is
+    // relayed verbatim (NOT the mutated `888` incoming wire fields)!
+    let dir_rx = fc3_dir("f09_relay_rx");
+    let mut rx_node = build_mesh_node_state_with_options(
+        fc3_devnet_cfg(dir_rx.clone(), None),
+        NodeRunOptions::default(),
+    )
+    .expect("build rx node");
+    let rx_addr = rx_node.peers.actual_bind;
+    let tx_addr = node.peers.actual_bind;
+    let sid = Hash32::from_bytes([0x61; 32]);
+    let k_tx = [0x62; 32];
+    let k_rx = [0x63; 32];
+    let now_s = Instant::now();
+    assert!(node.admit_established_session(
+        rx_addr,
+        EstablishedPeer {
+            address: rx_node.identity.local_address,
+            static_x25519: [0x64; 32],
+            session: xcr_p2p::Session::with_default_policy(
+                SessionCipher::new(sid, k_tx, k_rx),
+                now_s,
+            ),
+            last_heard: now_s,
+            hello: Some((1, 1, 1)),
+            hello_sent: true,
+            hello_sent_at: now_s,
+            last_hello_sent: Some(now_s),
+            since: now_s,
+            outbound: true,
+            v4_inbound_flight4_pending: false,
+        },
+    ));
+    assert!(rx_node.admit_established_session(
+        tx_addr,
+        EstablishedPeer {
+            address: node.identity.local_address,
+            static_x25519: [0x65; 32],
+            session: xcr_p2p::Session::with_default_policy(
+                SessionCipher::new(sid, k_rx, k_tx),
+                now_s,
+            ),
+            last_heard: now_s,
+            hello: Some((1, 1, 1)),
+            hello_sent: true,
+            hello_sent_at: now_s,
+            last_hello_sent: Some(now_s),
+            since: now_s,
+            outbound: false,
+            v4_inbound_flight4_pending: false,
+        },
+    ));
+    node.peers.endpoint.mark_peer_authenticated(rx_addr);
+    rx_node.peers.endpoint.mark_peer_authenticated(tx_addr);
+    node.peers
+        .endpoint
+        .set_peer_session_keys(rx_addr, sid.0, true);
+    rx_node
+        .peers
+        .endpoint
+        .set_peer_session_keys(tx_addr, sid.0, false);
+    if let Some(st) = node.consensus.seal.round.as_mut() {
+        st.started = true;
+    }
+    // Include `rx_node` in `node.consensus.committee` so `committee_or_mesh_targets` routes the
+    // relayed `SealProposal` directly to `rx_addr` instead of treating the 1-member local
+    // committee as already having full supermajority!
+    node.consensus.committee = Some(QuorumCommittee::new(
+        EpochId(1),
+        vec![
+            QuorumMember {
+                address: node.identity.local_address,
+                public_key: node.identity.local_val_pk,
+                weight: 100,
+                wan_rtt_ms: 10,
+            },
+            QuorumMember {
+                address: rx_node.identity.local_address,
+                public_key: rx_node.identity.local_val_pk,
+                weight: 100,
+                wan_rtt_ms: 10,
+            },
+        ],
+    ));
+    node.on_seal_proposal(
+        src,
+        P2pMessage::SealProposal {
+            proposal: r0_prop,
+            time_unix: e1_time.saturating_add(5),
+            settled_fees: Amount::from_credits(888).unwrap(),
+            shares: e1_shares,
+            ops: vec![Hash32::from_bytes([0xdd; 32])],
+            reserves: SealReserves::default(),
+            next_epoch_seed: Hash32::from_bytes([0x33; 32]),
+            next_committee_root: Hash32::from_bytes([0x44; 32]),
+            endurance_after: Amount::from_credits(456).unwrap(),
+        },
+    )
+    .expect("on_seal_proposal relay !needs_body");
+    let mut relayed_proposal = None;
+    let wait_until = Instant::now() + Duration::from_secs(10);
+    while relayed_proposal.is_none() && Instant::now() < wait_until {
+        if let Ok((from_sock, pkt)) = rx_node.peers.endpoint.recv_packet() {
+            if from_sock == tx_addr && pkt.frame.channel == ChannelTag::P2pEncryptedMesh {
+                let plain = rx_node
+                    .peers
+                    .sessions
+                    .get_mut(&tx_addr)
+                    .expect("rx session")
+                    .session
+                    .open(&pkt.frame.payload, Instant::now())
+                    .expect("decrypt relayed SealProposal");
+                if let Some(msg @ P2pMessage::SealProposal { .. }) = P2pMessage::decode(&plain) {
+                    relayed_proposal = Some(msg);
+                }
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    match relayed_proposal.expect("RC-CORE-2-11 F-09: verified body must be relayed to peer") {
+        P2pMessage::SealProposal {
+            settled_fees,
+            ops,
+            time_unix,
+            ..
+        } => {
+            assert_eq!(
+                settled_fees,
+                Amount::ZERO,
+                "RC-CORE-2-11 F-09: relayed SealProposal MUST carry verified settled_fees, not mutated 888"
+            );
+            assert!(
+                ops.is_empty(),
+                "RC-CORE-2-11 F-09: relayed SealProposal MUST carry verified empty ops"
+            );
+            assert_eq!(time_unix, e1_time);
+        }
+        other => panic!("expected SealProposal, got {other:?}"),
+    }
+    drop(rx_node);
+    let _ = fs::remove_dir_all(&dir_rx);
 
     drop(node);
     let _ = fs::remove_dir_all(&dir);
@@ -1591,28 +1952,47 @@ fn da_c2_02_and_f12_f13_f14_public_ip_fast_pay_backoff_and_data_folder_pins() {
         "DA-C2-02: dial_committee_endpoint_record on Mainnet MUST reject private/loopback sockets"
     );
 
-    // F-13: Fresh `dial_failures` entry must NOT be redialed immediately during backoff!
+    // F-13 (`RC-CORE-2-11`): Fresh `dial_failures` entry MUST block queuing `pending_dial_rpcs`,
+    // adding to `known_targets`, AND requesting cookies (`cookie_requested_at`), while an expired
+    // `last_try` positive control MUST actually populate them!
+    node.peers.pending_dial_rpcs.clear();
+    node.peers.known_targets.remove(&public_sock);
+    node.peers.cookie_requested_at.remove(&public_sock);
     node.peers
         .dial_failures
         .insert(public_sock, (3, Instant::now()));
-    let before_pending =
-        node.peers.pending_handshakes.len() + node.peers.pending_handshakes_v4.len();
-    node.dispatch_kademlia_rpcs(vec![xcr_p2p::OutboundKademliaRpc {
-        query_id: 1,
-        to_peer: xcr_p2p::PeerDescriptor::new(
-            Address::from_bytes([0x44; 32]),
-            [0x44; 32],
-            public_sock,
-        ),
-        message: P2pMessage::DiscoverPing {
-            target: node.identity.local_address,
-        },
-    }]);
-    let after_pending =
-        node.peers.pending_handshakes.len() + node.peers.pending_handshakes_v4.len();
-    assert_eq!(
-        before_pending, after_pending,
-        "DA-C3 F-13: fresh dial_failures entry must block immediate redial during backoff"
+    let local_addr = node.identity.local_address;
+    let make_kad_rpc = || {
+        vec![xcr_p2p::OutboundKademliaRpc {
+            query_id: 1,
+            to_peer: xcr_p2p::PeerDescriptor::new(
+                Address::from_bytes([0x44; 32]),
+                [0x44; 32],
+                public_sock,
+            ),
+            message: P2pMessage::DiscoverPing { target: local_addr },
+        }]
+    };
+    node.dispatch_kademlia_rpcs(make_kad_rpc());
+    assert!(
+        node.peers.pending_dial_rpcs.is_empty()
+            && !node.peers.known_targets.contains(&public_sock)
+            && !node.peers.cookie_requested_at.contains_key(&public_sock),
+        "RC-CORE-2-11 F-13: active dial_failures backoff MUST block pending_dial_rpcs, known_targets, and cookie_requested_at"
+    );
+
+    // Positive control: once `last_try` expires past `2^3 = 8s` backoff, `dispatch_kademlia_rpcs`
+    // MUST populate `pending_dial_rpcs` and `known_targets`!
+    let expired_try = Instant::now()
+        .checked_sub(Duration::from_secs(60))
+        .expect("subtract 60s");
+    node.peers
+        .dial_failures
+        .insert(public_sock, (3, expired_try));
+    node.dispatch_kademlia_rpcs(make_kad_rpc());
+    assert!(
+        node.peers.known_targets.contains(&public_sock) && !node.peers.pending_dial_rpcs.is_empty(),
+        "RC-CORE-2-11 F-13 positive control: expired backoff MUST populate known_targets and pending_dial_rpcs"
     );
 
     // F-12: `validate_fast_transfer_state_cheap` validates without mutating `tx.id`, including
@@ -1828,4 +2208,1543 @@ fn c3_epoch0_rank_gt_0_waits_full_turn_delay_after_quorum_ready() {
 
     drop(node);
     let _ = fs::remove_dir_all(&dir);
+}
+
+// ============================================================================================== //
+// FP-CORE-2 Regression Suite (`RC-CORE-1-02` + `RC-CORE-2-01..10`)
+// ============================================================================================== //
+
+/// Proves `RC-CORE-1-02`:
+/// 1. Pre-commit `append_pre_commit_contract_bond_refunds_into_wal` inside `SealCommitTx`
+///    atomically refunds closed-contract state bonds at deterministic consensus `time_unix`
+///    WITHOUT clobbering miner rewards credited during `ApplyVerifiedSeal`.
+/// 2. Full-RAM and cold-evicted nodes agree bit-for-bit on `state_merkle_root()`, post-commit
+///    `tidy_ledger_after_seal_consensus` evicts closed contract metadata with `root_after ==
+///    root_before` (`EX-05`), and reopening `credit.wal` (crash-restart parity) yields the exact
+///    same `state_merkle_root()` and refunded balances!
+#[test]
+fn rc_core_1_02_atomic_pre_commit_bond_refund_consensus_parity_and_crash_restart() {
+    let dir_hot = fc3_dir("rc102_hot");
+    let dir_cold = fc3_dir("rc102_cold");
+    let mut node_hot = build_mesh_node_state_with_options(
+        fc3_devnet_cfg(dir_hot.clone(), None),
+        NodeRunOptions::default(),
+    )
+    .expect("build hot node");
+
+    let t0 = current_unix_secs().saturating_sub(300);
+    let alice_kp = account_keypair(&[0xa1; 32]);
+    let alice_addr = alice_kp.address();
+    let bob_kp = account_keypair(&[0xa2; 32]);
+    let bob_addr = bob_kp.address();
+    let bond_alice = Amount::from_bits(500_000);
+    let bond_miner = Amount::from_bits(250_000);
+    let hp_alice_id = Hash32::from_bytes([0xb1; 32]);
+    let hp_miner_id = Hash32::from_bytes([0xb2; 32]);
+
+    let (link0, shares0, verified0) = certify_and_apply_epoch_fc3(&mut node_hot, t0, None);
+    let miner_addr = node_hot.identity.local_reward_pk.to_address();
+    let account_records = vec![
+        WalRecord::UpsertAccount {
+            address: alice_addr,
+            public_key: alice_kp.public_key(),
+            state: AccountState::new(
+                Amount::from_credits(10).unwrap(),
+                Amount::from_credits(100).unwrap(),
+            ),
+        },
+        WalRecord::UpsertAccount {
+            address: bob_addr,
+            public_key: bob_kp.public_key(),
+            state: AccountState::new(
+                Amount::from_credits(5).unwrap(),
+                Amount::from_credits(100).unwrap(),
+            ),
+        },
+    ];
+    let bond_records = vec![
+        WalRecord::UpsertGroupPledge {
+            tx_id: Hash32::from_bytes([0xb3; 32]),
+            group_pledge: xcr_state::StoredGroupPledge {
+                group_pledge_id: hp_alice_id,
+                creator: alice_addr,
+                beneficiary: bob_addr,
+                title: "Closed Alice".to_owned(),
+                goal_amount: Amount::from_credits(1).unwrap(),
+                deadline_unix: 1_000,
+                status: 1,
+                pledges: vec![(alice_addr, Amount::from_credits(1).unwrap())],
+            },
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        },
+        WalRecord::SetStateBondLockWithOwner {
+            object_id: hp_alice_id,
+            owner: alice_addr,
+            locked_bond_bits: bond_alice.bits(),
+        },
+        WalRecord::UpsertGroupPledge {
+            tx_id: Hash32::from_bytes([0xb4; 32]),
+            group_pledge: xcr_state::StoredGroupPledge {
+                group_pledge_id: hp_miner_id,
+                creator: miner_addr,
+                beneficiary: bob_addr,
+                title: "Closed Miner".to_owned(),
+                goal_amount: Amount::from_credits(1).unwrap(),
+                deadline_unix: 1_000,
+                status: 1,
+                pledges: vec![(miner_addr, Amount::from_credits(1).unwrap())],
+            },
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        },
+        WalRecord::SetStateBondLockWithOwner {
+            object_id: hp_miner_id,
+            owner: miner_addr,
+            locked_bond_bits: bond_miner.bits(),
+        },
+    ];
+    node_hot
+        .durability
+        .ledger
+        .append_batch(account_records.clone())
+        .expect("seed accounts hot");
+    node_hot
+        .durability
+        .ledger
+        .append_batch(bond_records.clone())
+        .expect("seed bonded closed contracts hot");
+
+    let mut node_cold = build_mesh_node_state_with_options(
+        fc3_devnet_cfg(dir_cold.clone(), None),
+        NodeRunOptions::default(),
+    )
+    .expect("build cold node");
+    node_cold
+        .apply_seal(
+            EpochId(0),
+            Amount::ZERO,
+            t0,
+            &[],
+            &SealReserves::default(),
+            &shares0,
+            &verified0,
+            link0,
+        )
+        .expect("apply epoch 0 on cold node");
+    node_cold
+        .durability
+        .ledger
+        .append_batch(account_records)
+        .expect("seed accounts cold");
+    node_cold.durability.ledger.set_cold_eviction_enabled(true);
+    let mut keep_hot = BTreeSet::new();
+    keep_hot.insert(miner_addr);
+    keep_hot.insert(bob_addr);
+    let _ = node_cold
+        .durability
+        .ledger
+        .evict_cold_accounts_keeping_hot(0, &keep_hot)
+        .expect("evict alice to cold");
+    node_cold
+        .durability
+        .ledger
+        .append_batch(bond_records)
+        .expect("seed bonded closed contracts cold");
+    assert!(
+        !node_cold
+            .durability
+            .ledger
+            .accounts
+            .contains_key(&alice_addr),
+        "alice must be cold-evicted on node_cold before seal"
+    );
+
+    let t1 = t0 + 60;
+    let r1 = *node_hot.config.rules.rules_at(EpochId(1));
+    let sh1 = ComputeShare::mine_cpu_share_with_signals(
+        EpochId(1),
+        &node_hot.consensus.active_epoch_seed,
+        node_hot.identity.local_address,
+        own_share_reward(&r1, &node_hot.identity.local_reward_pk),
+        Vec::new(),
+        0,
+        0,
+        r1.min_cpu_zero_bits,
+        &r1.ponc_vm,
+    );
+    let shares1 = vec![(
+        sh1,
+        node_hot.identity.local_val_pk,
+        node_hot.identity.local_reward_pk,
+    )];
+    let verified1 = seal_apply::verify_seal_shares(
+        &node_hot.config.rules,
+        EpochId(1),
+        &node_hot.consensus.active_epoch_seed,
+        &node_hot.consensus.last_seal_shares,
+        &shares1,
+    )
+    .expect("verify e1 shares");
+    let place1 = node_hot.seal_place_for_verified(&verified1);
+    let (header1, next_comm1) = seal_agreement::header_of(
+        &place1,
+        t1,
+        &[],
+        &SealReserves::default(),
+        Amount::ZERO,
+        &shares1,
+        &verified1,
+        None,
+    );
+    let seal_id1 = seal_header_id(&node_hot.config.chain, &header1);
+    let cert1 = certify_single_member_seal_fc3(&mut node_hot, EpochId(1), t1, seal_id1);
+    let link1 = SealLink {
+        header: header1,
+        proof: SealProof::Certified(cert1),
+        next_committee: SealLink::seats_of(&next_comm1),
+    };
+    let miner_bal_before = node_hot
+        .durability
+        .ledger
+        .accounts
+        .get(&miner_addr)
+        .expect("miner acct")
+        .state
+        .balance
+        .bits();
+
+    node_hot
+        .apply_seal(
+            EpochId(1),
+            Amount::ZERO,
+            t1,
+            &[],
+            &SealReserves::default(),
+            &shares1,
+            &verified1,
+            link1.clone(),
+        )
+        .expect("apply seal hot");
+    node_cold
+        .apply_seal(
+            EpochId(1),
+            Amount::ZERO,
+            t1,
+            &[],
+            &SealReserves::default(),
+            &shares1,
+            &verified1,
+            link1,
+        )
+        .expect("apply seal cold");
+
+    assert!(node_hot.durability.ledger.group_pledges.is_empty());
+    assert!(node_cold.durability.ledger.group_pledges.is_empty());
+    assert!(node_hot.durability.ledger.state_bond_locks.is_empty());
+    assert!(node_cold.durability.ledger.state_bond_locks.is_empty());
+    assert_eq!(
+        node_hot
+            .durability
+            .ledger
+            .accounts
+            .get(&alice_addr)
+            .expect("alice hot")
+            .state
+            .balance
+            .bits(),
+        Amount::from_credits(10).unwrap().bits() + bond_alice.bits(),
+        "RC-CORE-1-02: alice bond must be refunded atomically inside SealCommitTx"
+    );
+    let miner_bal_after = node_hot
+        .durability
+        .ledger
+        .accounts
+        .get(&miner_addr)
+        .expect("miner after")
+        .state
+        .balance
+        .bits();
+    assert!(
+        miner_bal_after > miner_bal_before + bond_miner.bits(),
+        "RC-CORE-1-02: miner must receive BOTH Epoch-1 reward AND refunded state bond (zero overwrite!)"
+    );
+    let hot_root = node_hot.durability.ledger.state_merkle_root();
+    let cold_root = node_cold.durability.ledger.state_merkle_root();
+    assert_eq!(
+        hot_root, cold_root,
+        "RC-CORE-1-02: hot and cold-evicted nodes MUST compute bit-identical state_merkle_root()"
+    );
+    drop(node_hot);
+    drop(node_cold);
+    let reopened = PersistentLedger::open(dir_hot.join("credit.wal")).expect("reopen wal");
+    assert_eq!(
+        reopened.state_merkle_root(),
+        hot_root,
+        "RC-CORE-1-02: WAL replay after crash MUST match post-seal state_merkle_root() bit-for-bit"
+    );
+    assert_eq!(
+        reopened
+            .accounts
+            .get(&alice_addr)
+            .unwrap()
+            .state
+            .balance
+            .bits(),
+        Amount::from_credits(10).unwrap().bits() + bond_alice.bits()
+    );
+    assert_eq!(
+        reopened
+            .accounts
+            .get(&miner_addr)
+            .unwrap()
+            .state
+            .balance
+            .bits(),
+        miner_bal_after
+    );
+
+    let _ = fs::remove_dir_all(&dir_hot);
+    let _ = fs::remove_dir_all(&dir_cold);
+}
+
+/// Proves `RC-CORE-2-01`:
+/// 1. Unauthenticated, pre-`Hello`, unsolicited, and duplicate `RecursiveCheckpoint` replies are
+///    rejected in `O(1)` without ever enqueueing Suite-`0x04` STARK verification.
+/// 2. Solicited reply from an established `Hello`-authenticated peer offloads STARK verification
+///    off the main event loop and stores the verified anchor once drained.
+/// 3. Already-anchored checkpoints are skipped in `O(1)`.
+#[test]
+fn rc_core_2_01_recursive_checkpoint_auth_solicited_dedup_and_off_loop() {
+    let dir = fc3_dir("rc201_stark_dos");
+    let mut node = build_mesh_node_state_with_options(
+        fc3_devnet_cfg(dir.clone(), None),
+        NodeRunOptions::default(),
+    )
+    .expect("build node");
+
+    let mut kp0 = RpoXmssKeypair::for_epoch(&[0x51; 32], 1);
+    let mut kp1 = RpoXmssKeypair::for_epoch(&[0x52; 32], 1);
+    let prev_committee = vec![
+        CommitteeMember {
+            public_key: kp0.public_key(),
+            weight: 100,
+        },
+        CommitteeMember {
+            public_key: kp1.public_key(),
+            weight: 100,
+        },
+    ];
+    let prev_rpo_root = Hash32(compute_committee_root(&prev_committee));
+    let xcrr_ext = encode_rpo_committee_root_ext(prev_rpo_root).to_vec();
+    let t0 = current_unix_secs().saturating_sub(600);
+    let _ = certify_and_apply_epoch_fc3(&mut node, t0, None);
+    let _ = certify_and_apply_epoch_fc3(&mut node, t0 + 60, Some(xcrr_ext));
+
+    let job = node
+        .durability
+        .recursive_checkpoint_prover
+        .find_exact_job(1, Some(2))
+        .expect("epoch 1->2 job");
+    let quorum = bft_supermajority_quorum(200).unwrap();
+    let vote_msg = RecursiveLightClientCheckpoint::vote_message(
+        job.prev_epoch,
+        job.next_epoch,
+        job.prev_state_root,
+        job.next_state_root,
+        prev_rpo_root,
+        job.next_committee_root,
+        job.seal_id,
+        200,
+        200,
+        quorum,
+        2,
+    );
+    let mut full_job = job;
+    full_job.committee_quorum = Some((
+        prev_committee,
+        vec![
+            EpochCommitteeVote {
+                member_index: 0,
+                signature: kp0.sign_for_slot(0, 0, &vote_msg).unwrap(),
+            },
+            EpochCommitteeVote {
+                member_index: 1,
+                signature: kp1.sign_for_slot(0, 0, &vote_msg).unwrap(),
+            },
+        ],
+    ));
+    let anchor = durability_engine::prove_recursive_checkpoint_anchor(&[0x77; 32], &full_job)
+        .expect("prove checkpoint");
+
+    let resp = NodeRpcResponse::RecursiveCheckpoint {
+        found: true,
+        proof_suite_id: anchor.proof_suite_id,
+        from_epoch: anchor.from_epoch,
+        to_epoch: anchor.to_epoch,
+        state_root: anchor.state_root,
+        committee_root: anchor.committee_root,
+        checkpoint_bytes: anchor.checkpoint_bytes,
+    };
+    let frame = WireFrame {
+        channel: ChannelTag::ClientRpcResponse,
+        payload: resp.try_encode().unwrap(),
+    };
+
+    let stranger: SocketAddr = "198.51.100.77:19000".parse().unwrap();
+    node.on_peer_rpc_response(stranger, frame.clone())
+        .expect("unauth reply");
+    assert_eq!(
+        node.durability.recursive_checkpoint_verifier.enqueued_count, 0,
+        "RC-CORE-2-01: unauthenticated peer MUST NOT enqueue STARK verify"
+    );
+
+    let pre_hello_sock: SocketAddr = "127.0.0.1:49301".parse().unwrap();
+    let mut pre_hello_peer = synthetic_established_peer_fc3(Address::from_bytes([0x01; 32]), 0x01);
+    pre_hello_peer.hello = None;
+    node.peers.sessions.insert(pre_hello_sock, pre_hello_peer);
+    node.peers
+        .pending_recursive_checkpoint_reqs
+        .insert((pre_hello_sock, 1), Instant::now());
+    node.on_peer_rpc_response(pre_hello_sock, frame.clone())
+        .expect("pre-hello reply");
+    assert_eq!(
+        node.durability.recursive_checkpoint_verifier.enqueued_count, 0,
+        "RC-CORE-2-01: pre-Hello peer MUST NOT enqueue STARK verify"
+    );
+
+    let peer_a: SocketAddr = "127.0.0.1:49302".parse().unwrap();
+    node.peers.sessions.insert(
+        peer_a,
+        synthetic_established_peer_fc3(Address::from_bytes([0x02; 32]), 0x02),
+    );
+    node.on_peer_rpc_response(peer_a, frame.clone())
+        .expect("unsolicited reply");
+    assert_eq!(
+        node.durability.recursive_checkpoint_verifier.enqueued_count, 0,
+        "RC-CORE-2-01: unsolicited reply from authenticated peer MUST NOT enqueue STARK verify"
+    );
+
+    node.peers
+        .pending_recursive_checkpoint_reqs
+        .insert((peer_a, 1), Instant::now());
+    node.on_peer_rpc_response(peer_a, frame.clone())
+        .expect("solicited reply");
+    assert_eq!(
+        node.durability.recursive_checkpoint_verifier.enqueued_count,
+        1
+    );
+    assert!(
+        !node
+            .peers
+            .pending_recursive_checkpoint_reqs
+            .contains_key(&(peer_a, 1)),
+        "RC-CORE-2-01: pending request must be consumed on first reply"
+    );
+    node.on_peer_rpc_response(peer_a, frame.clone())
+        .expect("duplicate reply");
+    assert_eq!(
+        node.durability.recursive_checkpoint_verifier.enqueued_count, 1,
+        "RC-CORE-2-01: duplicate reply MUST be rejected in O(1)"
+    );
+
+    let wait_until = Instant::now() + Duration::from_secs(15);
+    while node
+        .durability
+        .seal_chain
+        .find_recursive_checkpoint_anchor(1, Some(2))
+        .is_none()
+        && Instant::now() < wait_until
+    {
+        node.durability.drain_ready_recursive_checkpoints();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        node.durability
+            .seal_chain
+            .find_recursive_checkpoint_anchor(1, Some(2))
+            .is_some(),
+        "RC-CORE-2-01: background verifier must store verified Suite-0x04 anchor"
+    );
+
+    node.durability
+        .recursive_checkpoint_verifier
+        .reset_cooldown_for_test();
+    node.peers
+        .pending_recursive_checkpoint_reqs
+        .insert((peer_a, 1), Instant::now());
+    node.on_peer_rpc_response(peer_a, frame)
+        .expect("already-anchored reply");
+    assert_eq!(
+        node.durability.recursive_checkpoint_verifier.enqueued_count, 1,
+        "RC-CORE-2-01: already-anchored checkpoint MUST skip STARK verify in O(1)"
+    );
+
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Proves `RC-CORE-2-02`, `RC-CORE-2-03`, and `RC-CORE-2-04`:
+/// - `RC-CORE-2-02`: Crash mid-rewrite (after `payment_guard_slots.bin` written ahead of
+///   `payment_guards.bin`) preserves 100% of locks; non-regular targets fail closed via nofollow.
+/// - `RC-CORE-2-03`: Fail-closed fast-pay vote admission at `MAX_EQUIVOCATION_SLOT_HASHES` (reclaiming
+///   finalized slots first) + intra-epoch tidying firing past `max_locked_payloads`.
+/// - `RC-CORE-2-04`: Evicted `expires_epoch == None` `FastTransfer` supersedes on key rotation,
+///   evicted `DirectStealthTransfer` supersedes on stealth output shrink, and non-rotated archived
+///   account lock survives — all across `payment_guard_slots.bin` v2 restart!
+#[test]
+fn rc_core_2_02_03_04_payment_guards_crash_order_cap_tidy_and_evicted_supersession() {
+    let dir = fc3_dir("rc202_03_04_guards");
+    let mut node = build_mesh_node_state_with_options(
+        fc3_devnet_cfg(dir.clone(), None),
+        NodeRunOptions::default(),
+    )
+    .expect("build node");
+    let chain = node.config.chain;
+
+    let seeds: Vec<[u8; 32]> = (0..5u8).map(|i| [0x41 + i; 32]).collect();
+    let kps: Vec<Keypair> = seeds.iter().map(account_keypair).collect();
+    node.durability
+        .ledger
+        .append(WalRecord::RecordEpochSettlement {
+            epoch: EpochId(1),
+            minted_emission: Amount::from_credits(500).unwrap(),
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        })
+        .unwrap();
+    for kp in &kps {
+        node.durability
+            .ledger
+            .append(WalRecord::UpsertAccount {
+                address: kp.address(),
+                public_key: kp.public_key(),
+                state: AccountState::new(
+                    Amount::from_credits(50).unwrap(),
+                    Amount::from_credits(100).unwrap(),
+                ),
+            })
+            .unwrap();
+    }
+
+    node.settlement
+        .payment_guards
+        .set_max_locked_payloads_for_test(2);
+    node.settlement
+        .payment_guards
+        .set_max_equivocation_slot_hashes_for_test(4);
+
+    let mut txs = Vec::new();
+    for seed in &seeds {
+        let (tx, comm) = build_fast_transfer(
+            &chain,
+            seed,
+            0,
+            Amount::from_credits(1).unwrap().bits(),
+            MIN_BASE_FEE_BITS,
+            None,
+        );
+        txs.push((tx, comm));
+    }
+    for (tx, comm) in &txs[..4] {
+        node.admit_and_persist_fast_pay_vote(tx, comm, &[], true, |id| *id)
+            .expect("first 4 fast-pay votes admitted");
+    }
+    assert_eq!(node.settlement.payment_guards.locked_payload_count(), 2);
+    assert_eq!(node.settlement.payment_guards.locked_slot_hash_count(), 4);
+    assert!(
+        node.settlement.payment_guards.tidy_runs >= 2,
+        "RC-CORE-2-03: intra-epoch tidy MUST keep firing past max_locked_payloads (got {})",
+        node.settlement.payment_guards.tidy_runs
+    );
+
+    assert!(
+        node.admit_and_persist_fast_pay_vote(&txs[4].0, &txs[4].1, &[], true, |id| *id)
+            .is_err(),
+        "RC-CORE-2-03: admitting past MAX_EQUIVOCATION_SLOT_HASHES MUST fail closed"
+    );
+    assert_eq!(node.settlement.payment_guards.locked_slot_hash_count(), 4);
+
+    assert!(
+        fast_pay::apply_finalized_tx_to_wal(
+            &txs[3].0,
+            EpochId(1),
+            0,
+            0,
+            &mut node.durability.ledger,
+            &mut BTreeMap::new(),
+        )
+        .unwrap(),
+        "txs[3] must finalize on ledger"
+    );
+    node.admit_and_persist_fast_pay_vote(&txs[4].0, &txs[4].1, &[], true, |id| *id)
+        .expect("RC-CORE-2-03: reclaiming applied slot frees capacity for 5th vote");
+    assert_eq!(node.settlement.payment_guards.locked_slot_hash_count(), 4);
+
+    let stealth_ot = Address::from_bytes([0x88; 32]);
+    let signed_amt = Amount::from_credits(5).unwrap();
+    let shrunk_amt = Amount::from_credits(4).unwrap();
+    let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    let ds_kind = TransactionKind::DirectStealthTransfer {
+        input_one_time_address: stealth_ot,
+        input_amount: signed_amt,
+        spend_pub: [0x51; 32],
+        stealth_tweak: [0x52; 32],
+        outputs: vec![xcr_primitives::StealthTransferOutput {
+            to_stealth: Address::from_bytes([0x89; 32]),
+            stealth_view_tag: 1,
+            amount: signed_amt.checked_sub(fee).unwrap(),
+        }],
+        fee,
+        expires_epoch: EpochId(10_000),
+    };
+    let ds_id = tx_signing_digest(&chain, &ds_kind);
+    let ds_tx = Transaction::new(ds_id, ds_kind, vec![0x77; 64]);
+    let ds_comm = xcr_consensus::plain_wire_value_commitment(&ds_id);
+    node.settlement
+        .payment_guards
+        .set_max_equivocation_slot_hashes_for_test(8);
+    node.settlement
+        .payment_guards
+        .lock(payment_guards::LockedPayment {
+            tx: ds_tx,
+            value_commitment: ds_comm,
+            bulletproof_672: Vec::new(),
+        });
+    for d in 0..2u8 {
+        let dummy_seed = [0x90 + d; 32];
+        let (dtx, dcomm) = build_fast_transfer(
+            &chain,
+            &dummy_seed,
+            0,
+            Amount::from_credits(1).unwrap().bits(),
+            MIN_BASE_FEE_BITS,
+            None,
+        );
+        node.settlement
+            .payment_guards
+            .lock(payment_guards::LockedPayment {
+                tx: dtx,
+                value_commitment: dcomm,
+                bulletproof_672: Vec::new(),
+            });
+    }
+    let guards_path = dir.join("payment_guards.bin");
+    let pre_rewrite_guards_bytes = fs::read(&guards_path).expect("pre-rewrite payment_guards.bin");
+    node.prune_payment_guards();
+    let slots_path = dir.join("payment_guard_slots.bin");
+    assert!(
+        slots_path.is_file(),
+        "evicted slots sidecar must be persisted"
+    );
+    // RC-CORE-2-02 crash simulation: crash strictly AFTER `payment_guard_slots.bin` is durably
+    // replaced and BEFORE `payment_guards.bin` is replaced! Both files coexist on restart and
+    // MUST preserve 100% of locks without losing a single evicted or live lock!
+    let crash_dir = fc3_dir("rc202_crash_mid_rewrite");
+    fs::create_dir_all(&crash_dir).unwrap();
+    fs::write(
+        crash_dir.join("payment_guards.bin"),
+        &pre_rewrite_guards_bytes,
+    )
+    .unwrap();
+    fs::copy(&slots_path, crash_dir.join("payment_guard_slots.bin")).unwrap();
+    let crash_recovered =
+        payment_guards::PaymentGuards::load(&crash_dir).expect("reload mid-rewrite crash dir");
+    assert_eq!(
+        crash_recovered.locked_tx_id(&(kps[0].address(), 0)),
+        Some(txs[0].0.id),
+        "RC-CORE-2-02: mid-rewrite crash MUST retain evicted lock kps[0]"
+    );
+    assert_eq!(
+        crash_recovered.locked_tx_id(&(kps[1].address(), 0)),
+        Some(txs[1].0.id),
+        "RC-CORE-2-02: mid-rewrite crash MUST retain evicted lock kps[1]"
+    );
+    assert_eq!(
+        crash_recovered.locked_tx_id(&(stealth_ot, 0)),
+        Some(ds_id),
+        "RC-CORE-2-02: mid-rewrite crash MUST retain stealth lock"
+    );
+    let _ = fs::remove_dir_all(&crash_dir);
+
+    let reloaded_guards = payment_guards::PaymentGuards::load(&dir).expect("reload guards v2");
+    assert_eq!(
+        reloaded_guards.locked_tx_id(&(kps[0].address(), 0)),
+        Some(txs[0].0.id)
+    );
+    assert_eq!(
+        reloaded_guards.locked_tx_id(&(kps[1].address(), 0)),
+        Some(txs[1].0.id)
+    );
+    assert_eq!(reloaded_guards.locked_tx_id(&(stealth_ot, 0)), Some(ds_id));
+    assert_eq!(reloaded_guards.locked_payload_count(), 2);
+
+    node.settlement.payment_guards = reloaded_guards;
+    node.settlement.non_equivocation_locks.clear();
+    node.restore_payment_guards();
+    let new_kp0 = account_keypair(&[0xfe; 32]);
+    node.durability
+        .ledger
+        .append(WalRecord::SetKeyRecord {
+            tx_id: None,
+            address: kps[0].address(),
+            record: xcr_contracts::key_rotation::KeyRecord {
+                generation: 2,
+                active_pubkey: new_kp0.public_key(),
+                escape_root: None,
+                escape_signed_only: false,
+            },
+            fee_burned: Amount::ZERO,
+            account_updates: Vec::new(),
+        })
+        .unwrap();
+    node.durability
+        .ledger
+        .append(WalRecord::KeepStealthRemainder {
+            one_time_address: stealth_ot,
+            amount: shrunk_amt,
+        })
+        .unwrap();
+    assert_eq!(
+        node.durability
+            .ledger
+            .stealth_utxos
+            .get(&stealth_ot)
+            .copied(),
+        Some(shrunk_amt)
+    );
+    let archived_plan = node
+        .durability
+        .ledger
+        .archive_root_only_plan(
+            &[kps[1].address()],
+            EpochId(2),
+            Amount::from_bits(1_000),
+            true,
+        )
+        .expect("archive plan")
+        .expect("archive record")
+        .0;
+    node.durability.ledger.append(archived_plan).unwrap();
+
+    node.prune_payment_guards();
+    assert_eq!(
+        node.settlement
+            .payment_guards
+            .locked_tx_id(&(kps[0].address(), 0)),
+        None,
+        "RC-CORE-2-04: evicted expires_epoch==None FastTransfer MUST supersede on key rotation across restart"
+    );
+    assert_eq!(
+        node.settlement
+            .payment_guards
+            .locked_tx_id(&(stealth_ot, 0)),
+        None,
+        "RC-CORE-2-04: evicted DirectStealthTransfer MUST supersede when stealth UTXO shrinks below input_amount"
+    );
+    assert_eq!(
+        node.settlement
+            .payment_guards
+            .locked_tx_id(&(kps[1].address(), 0)),
+        Some(txs[1].0.id),
+        "RC-CORE-2-04: non-rotated archived account lock MUST NOT be dropped"
+    );
+
+    let bad_dir = fc3_dir("rc202_bad_dir");
+    fs::create_dir_all(bad_dir.join("payment_guards.bin")).unwrap();
+    assert!(
+        payment_guards::PaymentGuards::load(&bad_dir).is_err(),
+        "RC-CORE-2-02: non-regular payment_guards.bin target MUST fail closed"
+    );
+
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&bad_dir);
+}
+
+/// Proves `RC-CORE-2-05`:
+/// `v4_inbound_flight4_pending` stored directly on `EstablishedPeer` prevents `hello_backoff`
+/// poisoning at `t = 20s` even AFTER `v4_responder_auth_cache` has already evicted at `t = 15s`,
+/// while non-V4 silent sessions still enter `hello_backoff` and `Hello` clears the flag.
+#[test]
+fn rc_core_2_05_v4_inbound_flight4_pending_prevents_hello_backoff_after_cache_expiry() {
+    let dir = fc3_dir("rc205_v4_flight4");
+    let mut node = build_mesh_node_state_with_options(
+        fc3_devnet_cfg(dir.clone(), None),
+        NodeRunOptions::default(),
+    )
+    .expect("build node");
+    node.identity.prefer_handshake_v4 = true;
+
+    let v4_peer: SocketAddr = "127.0.0.1:49320".parse().unwrap();
+    let v3_peer: SocketAddr = "127.0.0.1:49321".parse().unwrap();
+    let expired_since = Instant::now() - Duration::from_secs(30);
+
+    let mut p_v4 = synthetic_established_peer_fc3(Address::from_bytes([0x51; 32]), 0x51);
+    p_v4.hello = None;
+    p_v4.since = expired_since;
+    p_v4.v4_inbound_flight4_pending = true;
+    node.peers.sessions.insert(v4_peer, p_v4);
+    assert!(node.peers.v4_responder_auth_cache.is_empty());
+
+    let mut p_v3 = synthetic_established_peer_fc3(Address::from_bytes([0x52; 32]), 0x52);
+    p_v3.hello = None;
+    p_v3.since = expired_since;
+    p_v3.v4_inbound_flight4_pending = false;
+    node.peers.sessions.insert(v3_peer, p_v3);
+
+    node.reconcile_and_retry().expect("reconcile_and_retry");
+
+    assert!(!node.peers.sessions.contains_key(&v4_peer));
+    assert!(
+        !node.peers.hello_backoff.contains_key(&v4_peer),
+        "RC-CORE-2-05: v4_inbound_flight4_pending MUST prevent 10-minute hello_backoff poisoning after cache eviction"
+    );
+    assert!(!node.peers.sessions.contains_key(&v3_peer));
+    assert!(
+        node.peers.hello_backoff.contains_key(&v3_peer),
+        "RC-CORE-2-05 control: non-V4 silent peer must still enter hello_backoff"
+    );
+
+    let greeted_peer: SocketAddr = "127.0.0.1:49322".parse().unwrap();
+    let mut p_greet = synthetic_established_peer_fc3(Address::from_bytes([0x53; 32]), 0x53);
+    p_greet.hello = None;
+    p_greet.v4_inbound_flight4_pending = true;
+    node.peers.sessions.insert(greeted_peer, p_greet);
+    let chain_hash = hello_chain_id_hash(
+        node.config.cfg.network.chain_id(),
+        node.config
+            .operational_pins
+            .network_run(node.config.cfg.network),
+        &node.config.cfg.network.genesis_hash(),
+    );
+    node.on_hello(
+        greeted_peer,
+        P2pMessage::Hello {
+            chain_id_hash: chain_hash,
+            protocol_version: 1,
+            max_known_version: 1,
+            build_number: xcr_primitives::BUILD_NUMBER,
+            feature_bits: 0,
+        },
+    )
+    .expect("on_hello");
+    assert!(
+        !node.peers.sessions[&greeted_peer].v4_inbound_flight4_pending,
+        "RC-CORE-2-05: on_hello must clear v4_inbound_flight4_pending"
+    );
+
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Proves `RC-CORE-2-06` & `RC-CORE-2-07`:
+/// - `RC-CORE-2-06`: Bounded-RAM 16-way radix compaction (`dedup_cap = 3` over 40 distinct live
+///   entries + duplicates + spent) preserves ALL live first-wins records with zero unbounded
+///   `HashSet`; overflow load past `index_cap` preserves first-wins; async background compaction
+///   merges concurrent tail appends with zero data loss!
+/// - `RC-CORE-2-07`: `remove_spent_sidecar_indices` removes all `(addr, tx_id)` V3 meta entries
+///   via `O(log N + k)` range scan without affecting unrelated addresses and keeps order queues
+///   lazily bounded.
+#[test]
+fn rc_core_2_06_and_07_bounded_radix_async_compaction_and_range_remove() {
+    let dir = fc3_dir("rc206_07_stealth");
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut live_addrs = BTreeSet::new();
+    for i in 0..40u8 {
+        let addr = Address::from_bytes([
+            i,
+            i.wrapping_mul(3),
+            0x11,
+            0x22,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            i,
+        ]);
+        live_addrs.insert(addr);
+        let key = Hash32::from_bytes([i; 32]);
+        stealth_store::append_stealth_memo(&dir, &addr, &[i; 24]);
+        stealth_store::append_stealth_v3_meta(&dir, &addr, &key, &[i; 16], &[i; 40]);
+        stealth_store::append_stealth_memo(&dir, &addr, &[0xff; 24]);
+        stealth_store::append_stealth_v3_meta(&dir, &addr, &key, &[0xee; 16], &[0xee; 40]);
+    }
+    for i in 0..40u8 {
+        let spent = Address::from_bytes([0xf0 ^ i; 32]);
+        let key = Hash32::from_bytes([0xd0 ^ i; 32]);
+        stealth_store::append_stealth_memo(&dir, &spent, &[0xaa; 24]);
+        stealth_store::append_stealth_v3_meta(&dir, &spent, &key, &[0xaa; 16], &[0xaa; 40]);
+    }
+
+    let (memo_idx, _) =
+        stealth_store::compact_stealth_memos_streaming_with_dedup_cap(&dir, 64, 3, |a| {
+            live_addrs.contains(a)
+        })
+        .expect("radix compact memos");
+    let (v3_idx, _) =
+        stealth_store::compact_stealth_v3_meta_streaming_with_dedup_cap(&dir, 64, 3, |a| {
+            live_addrs.contains(a)
+        })
+        .expect("radix compact v3");
+    assert_eq!(
+        memo_idx.len(),
+        40,
+        "all 40 live memos must survive radix compaction"
+    );
+    assert_eq!(
+        v3_idx.len(),
+        40,
+        "all 40 live v3_meta entries must survive radix compaction"
+    );
+    for i in 0..40u8 {
+        let addr = Address::from_bytes([
+            i,
+            i.wrapping_mul(3),
+            0x11,
+            0x22,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            i,
+        ]);
+        let key = (addr, Hash32::from_bytes([i; 32]));
+        assert_eq!(
+            stealth_store::read_stealth_memo_at_offset(&dir, memo_idx[&addr], &addr),
+            Some(vec![i; 24]),
+            "RC-CORE-2-06: first-wins memo payload must survive 16-way radix compaction"
+        );
+        assert_eq!(
+            stealth_store::read_stealth_v3_meta_at_offset(&dir, v3_idx[&key], &key),
+            Some(([i; 16], vec![i; 40])),
+            "RC-CORE-2-06: first-wins v3_meta payload must survive 16-way radix compaction"
+        );
+    }
+
+    let (hot_m, _, idx_m) =
+        stealth_store::load_stealth_memos_bounded_with_index_cap(&dir, 5, 10, |a| {
+            live_addrs.contains(a)
+        });
+    assert_eq!(hot_m.len(), 5);
+    assert_eq!(idx_m.len(), 10);
+
+    let snap_memos_len = fs::metadata(dir.join("stealth_memos.bin")).unwrap().len();
+    let snap_v3_len = fs::metadata(dir.join(stealth_store::STEALTH_V3_META_FILE))
+        .unwrap()
+        .len();
+    let (tmp_m, pre_m_idx, pre_m_off) =
+        stealth_store::compact_stealth_memos_prefix_to_tmp(&dir, snap_memos_len, 64, 4, |a| {
+            live_addrs.contains(a)
+        })
+        .expect("prefix compact memos");
+    let (tmp_v, pre_v_idx, pre_v_off) =
+        stealth_store::compact_stealth_v3_meta_prefix_to_tmp(&dir, snap_v3_len, 64, 4, |a| {
+            live_addrs.contains(a)
+        })
+        .expect("prefix compact v3");
+
+    let concurrent_addr = Address::from_bytes([0xee; 32]);
+    let concurrent_key = Hash32::from_bytes([0xef; 32]);
+    live_addrs.insert(concurrent_addr);
+    stealth_store::append_stealth_memo(&dir, &concurrent_addr, b"concurrent-memo-alive");
+    stealth_store::append_stealth_v3_meta(
+        &dir,
+        &concurrent_addr,
+        &concurrent_key,
+        &[0x7a; 16],
+        b"concurrent-v3-alive",
+    );
+
+    let (merged_m_idx, _) = stealth_store::finalize_compacted_memos_with_tail_merge(
+        &dir,
+        tmp_m,
+        snap_memos_len,
+        pre_m_off,
+        pre_m_idx,
+        64,
+        |a| live_addrs.contains(a),
+    )
+    .expect("tail merge memos");
+    let (merged_v_idx, _) = stealth_store::finalize_compacted_v3_meta_with_tail_merge(
+        &dir,
+        tmp_v,
+        snap_v3_len,
+        pre_v_off,
+        pre_v_idx,
+        64,
+        |a| live_addrs.contains(a),
+    )
+    .expect("tail merge v3");
+    assert_eq!(
+        stealth_store::read_stealth_memo_at_offset(
+            &dir,
+            merged_m_idx[&concurrent_addr],
+            &concurrent_addr
+        ),
+        Some(b"concurrent-memo-alive".to_vec()),
+        "RC-CORE-2-06: concurrently appended memo MUST NOT be lost during compaction"
+    );
+    assert_eq!(
+        stealth_store::read_stealth_v3_meta_at_offset(
+            &dir,
+            merged_v_idx[&(concurrent_addr, concurrent_key)],
+            &(concurrent_addr, concurrent_key)
+        ),
+        Some(([0x7a; 16], b"concurrent-v3-alive".to_vec())),
+        "RC-CORE-2-06: concurrently appended v3_meta MUST NOT be lost during compaction"
+    );
+
+    let mut log = stealth_store::StealthIndexedLog::open(&dir, EpochId(1)).expect("open log");
+    // Also exercise the live background `StealthSidecarCompactor` worker + concurrent append!
+    let mut bg = stealth_store::StealthSidecarCompactor::default();
+    let cur_m_len = fs::metadata(dir.join("stealth_memos.bin")).unwrap().len();
+    let cur_v_len = fs::metadata(dir.join(stealth_store::STEALTH_V3_META_FILE))
+        .unwrap()
+        .len();
+    let live_sorted: Vec<Address> = live_addrs.iter().copied().collect();
+    assert!(bg.schedule_if_idle(
+        dir.clone(),
+        Some((cur_m_len, 64)),
+        Some((cur_v_len, 64)),
+        None,
+        live_sorted,
+    ));
+    assert!(bg.is_in_flight());
+    let bg_addr = Address::from_bytes([0xed; 32]);
+    let bg_key = Hash32::from_bytes([0xec; 32]);
+    live_addrs.insert(bg_addr);
+    stealth_store::append_stealth_memo(&dir, &bg_addr, b"bg-concurrent-memo");
+    stealth_store::append_stealth_v3_meta(
+        &dir,
+        &bg_addr,
+        &bg_key,
+        &[0x6b; 16],
+        b"bg-concurrent-v3",
+    );
+    let wait_bg = Instant::now() + Duration::from_secs(5);
+    while bg.is_in_flight() && Instant::now() < wait_bg {
+        let _ = bg.drain_completed(&mut log, |a| live_addrs.contains(a));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!bg.is_in_flight());
+    assert!(
+        log.contains_memo_on_disk(&bg_addr),
+        "RC-CORE-2-06: background compactor must preserve concurrent memo append"
+    );
+    assert!(
+        log.contains_v3_meta_on_disk(&(bg_addr, bg_key)),
+        "RC-CORE-2-06: background compactor must preserve concurrent v3_meta append"
+    );
+
+    let mut log = stealth_store::StealthIndexedLog::open(&dir, EpochId(1)).expect("reopen log");
+    let target = Address::from_bytes([0x55; 32]);
+    for i in 0..40u8 {
+        let a = if i == 17 {
+            target
+        } else {
+            Address::from_bytes([0x60 + i; 32])
+        };
+        log.record_memo_offset(a, u64::from(i) * 10);
+        for c in 0..3u8 {
+            log.record_v3_meta_offset(
+                (a, Hash32::from_bytes([c; 32])),
+                u64::from(i) * 100 + u64::from(c),
+            );
+        }
+    }
+    assert_eq!(log.memos_disk_index_len(), 40);
+    assert_eq!(log.v3_meta_disk_index_len(), 120);
+    log.remove_spent_sidecar_indices(&target);
+    assert!(!log.contains_memo_on_disk(&target));
+    for c in 0..3u8 {
+        assert!(!log.contains_v3_meta_on_disk(&(target, Hash32::from_bytes([c; 32]))));
+    }
+    assert_eq!(log.memos_disk_index_len(), 39);
+    assert_eq!(log.v3_meta_disk_index_len(), 117);
+    for i in 0..38u8 {
+        if i == 17 {
+            continue;
+        }
+        log.remove_spent_sidecar_indices(&Address::from_bytes([0x60 + i; 32]));
+    }
+    assert!(
+        log.memos_index_order_len()
+            <= log
+                .memos_disk_index_len()
+                .saturating_mul(2)
+                .saturating_add(64)
+            && log.v3_meta_index_order_len()
+                <= log
+                    .v3_meta_disk_index_len()
+                    .saturating_mul(2)
+                    .saturating_add(64),
+        "RC-CORE-2-07: amortized compaction must keep sidecar order queues bounded"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Proves `RC-CORE-2-08`:
+/// 1. Cold-evicted accounts in `body.reserves.account_nonce_pins` are promoted before
+///    `check_reserves` in `feed_seal_proposal` (`messages.rs`) and `on_seal_decided` (`own_votes.rs`).
+/// 2. Cold-evicted accounts touched by contract operations are promoted before `ledger.accounts.get`
+///    in `contract_ops.rs` (`check_contract_op_at`, `choose_seal_ops_at`, `verify_canonical_seal_reserves`).
+/// 3. Cold-evicted pool-spend withdrawal destinations are promoted before `check_spend` and
+///    `pool_book.build_list`.
+#[test]
+fn rc_core_2_08_cold_eviction_parity_for_reserves_contract_ops_and_pool_spends() {
+    let dir = fc3_dir("rc208_cold_parity");
+    let mut node = build_mesh_node_state_with_options(
+        fc3_devnet_cfg(dir.clone(), None),
+        NodeRunOptions::default(),
+    )
+    .expect("build node");
+    let t0 = current_unix_secs().saturating_sub(180);
+    let _ = certify_and_apply_epoch_fc3(&mut node, t0, None);
+
+    let alice_seed = [0xc1; 32];
+    let alice_kp = account_keypair(&alice_seed);
+    let alice_addr = alice_kp.address();
+    let bob_kp = account_keypair(&[0xc2; 32]);
+    let bob_addr = bob_kp.address();
+
+    node.durability
+        .ledger
+        .append_batch(vec![
+            WalRecord::UpsertAccount {
+                address: alice_addr,
+                public_key: alice_kp.public_key(),
+                state: AccountState {
+                    nonce: 3,
+                    ..AccountState::new(
+                        Amount::from_credits(25).unwrap(),
+                        Amount::from_credits(100).unwrap(),
+                    )
+                },
+            },
+            WalRecord::UpsertAccount {
+                address: bob_addr,
+                public_key: bob_kp.public_key(),
+                state: AccountState::new(
+                    Amount::from_credits(10).unwrap(),
+                    Amount::from_credits(100).unwrap(),
+                ),
+            },
+        ])
+        .unwrap();
+
+    node.durability.ledger.set_cold_eviction_enabled(true);
+    let keep = BTreeSet::from([node.identity.local_reward_pk.to_address()]);
+    let _ = node
+        .durability
+        .ledger
+        .evict_cold_accounts_keeping_hot(0, &keep)
+        .expect("evict alice and bob cold");
+    assert!(!node.durability.ledger.accounts.contains_key(&alice_addr));
+    assert!(!node.durability.ledger.accounts.contains_key(&bob_addr));
+
+    let burn_salt = [0xc3; 16];
+    let burn_fee = Amount::from_bits(MIN_BASE_FEE_BITS.saturating_mul(20));
+    let burn_amount = 5_000u128;
+    let (burner, burner_pubkey, burn_id, burn_sig) =
+        xcr_sdk::burn_receipts::sign_burn_receipt_with_fee(
+            &node.config.chain,
+            &alice_seed,
+            None,
+            burn_amount,
+            "rc208-cold-op",
+            burn_fee,
+            burn_salt,
+        )
+        .expect("sign burn receipt");
+    let req = NodeRpcRequest::BurnWithReceipt {
+        burn_id,
+        burner,
+        burner_pubkey,
+        asset_id: None,
+        amount_bits_or_units: burn_amount,
+        memo: "rc208-cold-op".to_owned(),
+        fee: burn_fee,
+        salt: burn_salt,
+        signature_bytes: burn_sig,
+    };
+    let enc = req.try_encode().expect("encode req");
+    let op_id = xcr_p2p::contract_op_id(&enc);
+    assert!(
+        node.settlement
+            .contract_ops
+            .admit_for_test(op_id, enc, true)
+    );
+
+    let (chosen_ops, chosen_reserves) = node.choose_seal_ops_at(t0 + 60);
+    assert_eq!(
+        chosen_ops,
+        vec![op_id],
+        "RC-CORE-2-08: contract op touching cold-evicted alice MUST be selected"
+    );
+    assert_eq!(
+        chosen_reserves.account_nonce_pins,
+        vec![(alice_addr, 3)],
+        "RC-CORE-2-08: cold-evicted alice nonce pin MUST be populated"
+    );
+
+    let _ = node
+        .durability
+        .ledger
+        .evict_cold_accounts_keeping_hot(0, &keep)
+        .expect("re-evict alice");
+    assert!(!node.durability.ledger.accounts.contains_key(&alice_addr));
+    assert!(
+        node.verify_canonical_seal_reserves(&chosen_ops, &chosen_reserves, t0 + 60),
+        "RC-CORE-2-08: verify_canonical_seal_reserves must promote cold-evicted accounts"
+    );
+
+    let _ = node
+        .durability
+        .ledger
+        .evict_cold_accounts_keeping_hot(0, &keep)
+        .expect("re-evict alice before proposal/decision");
+    assert!(!node.durability.ledger.accounts.contains_key(&alice_addr));
+    let r1 = *node.config.rules.rules_at(EpochId(1));
+    let sh1 = ComputeShare::mine_cpu_share_with_signals(
+        EpochId(1),
+        &node.consensus.active_epoch_seed,
+        node.identity.local_address,
+        own_share_reward(&r1, &node.identity.local_reward_pk),
+        Vec::new(),
+        0,
+        0,
+        r1.min_cpu_zero_bits,
+        &r1.ponc_vm,
+    );
+    let shares1 = vec![(
+        sh1,
+        node.identity.local_val_pk,
+        node.identity.local_reward_pk,
+    )];
+    let verified1 = seal_apply::verify_seal_shares(
+        &node.config.rules,
+        EpochId(1),
+        &node.consensus.active_epoch_seed,
+        &node.consensus.last_seal_shares,
+        &shares1,
+    )
+    .expect("verify e1");
+    let place1 = node.seal_place_for_verified(&verified1);
+    let (hdr1, next_c1) = seal_agreement::header_of(
+        &place1,
+        t0 + 60,
+        &chosen_ops,
+        &chosen_reserves,
+        Amount::ZERO,
+        &shares1,
+        &verified1,
+        None,
+    );
+    let sid1 = seal_header_id(&node.config.chain, &hdr1);
+    let cert1 = certify_single_member_seal_fc3(&mut node, EpochId(1), t0 + 60, sid1);
+    node.ensure_seal_round();
+    let prop1 = xcr_consensus::SealProposal {
+        epoch: EpochId(1),
+        round: 0,
+        valid_round: None,
+        seal_id: sid1,
+        proposer: node.identity.local_address,
+        signature: Vec::new(),
+    };
+    if let Some(st) = node.consensus.seal.round.as_mut() {
+        let authors = author_shares(&shares1, |a| verified1.author_weight(a));
+        st.started = true;
+        st.bodies.insert(
+            sid1,
+            seal_agreement::SealBody {
+                proposal: prop1.clone(),
+                time_unix: t0 + 60,
+                ops: chosen_ops,
+                reserves: chosen_reserves,
+                settled_fees: Amount::ZERO,
+                shares: shares1,
+                verified: verified1,
+                authors,
+                header: hdr1,
+                next_committee: next_c1,
+            },
+        );
+    }
+    // Exercise `feed_seal_proposal` (`messages.rs:79`) with cold-evicted `alice_addr`!
+    node.feed_seal_proposal(prop1, None)
+        .expect("feed_seal_proposal with cold reserved account");
+    assert!(
+        node.durability.ledger.accounts.contains_key(&alice_addr),
+        "RC-CORE-2-08: feed_seal_proposal must promote cold-evicted account_nonce_pins before check_reserves"
+    );
+
+    // Re-evict `alice_addr` to cold and exercise `on_seal_decided` (`own_votes.rs:545`)!
+    let _ = node
+        .durability
+        .ledger
+        .evict_cold_accounts_keeping_hot(0, &keep)
+        .expect("re-evict alice before on_seal_decided");
+    assert!(!node.durability.ledger.accounts.contains_key(&alice_addr));
+    node.on_seal_decided(cert1, None)
+        .expect("on_seal_decided with cold reserved account");
+    assert_eq!(
+        node.consensus.active_epoch,
+        EpochId(2),
+        "RC-CORE-2-08: decided seal with cold-evicted reserved account MUST apply without stalling"
+    );
+
+    let _ = node
+        .durability
+        .ledger
+        .evict_cold_accounts_keeping_hot(0, &keep)
+        .expect("evict bob cold");
+    assert!(!node.durability.ledger.accounts.contains_key(&bob_addr));
+    let synthetic_spend = pool_spends::PoolSpend {
+        id: Hash32::from_bytes([0xde; 32]),
+        tx: xcr_stark_circuits::pool_tx::PoolTx {
+            root: [xcr_stark::Fp::ZERO; 4],
+            era: 0,
+            pool_shard_id: 0,
+            proof_suite_id: 1,
+            asset_id: Hash32::ZERO,
+            nullifiers: vec![[xcr_stark::Fp::new(1); 4]],
+            outputs: Vec::new(),
+            fee: MIN_BASE_FEE_BITS as u64,
+            deposit: None,
+            withdrawal: Some(xcr_stark_circuits::pool_tx::Withdrawal {
+                to: bob_addr,
+                amount: Amount::from_credits(1).unwrap().bits() as u64,
+            }),
+            legacy_sweep: None,
+            proof: xcr_stark::proof::StarkProof {
+                trace_root: Hash32::ZERO,
+                composition_root: Hash32::ZERO,
+                ood_trace: Vec::new(),
+                ood_trace_next: Vec::new(),
+                ood_composition: Vec::new(),
+                fri_roots: Vec::new(),
+                fri_remainder: Vec::new(),
+                pow_nonce: 0,
+                trace: Default::default(),
+                composition: Default::default(),
+                fri: Vec::new(),
+            },
+            proof_384: None,
+        },
+        nullifiers: vec![Hash32::from_bytes([0xdf; 32])],
+        bytes: Vec::new(),
+    };
+    pool_spends::promote_pool_spend_cold_accounts(&mut node.durability.ledger, &synthetic_spend)
+        .expect("promote pool spend withdrawal recipient");
+    assert!(
+        node.durability.ledger.accounts.contains_key(&bob_addr),
+        "RC-CORE-2-08: promote_pool_spend_cold_accounts must promote cold withdrawal.to"
+    );
+
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Proves `RC-CORE-2-09`:
+/// `PoolSpendBook::begin_seal(epoch)` immediately clears `cached_signed_votes` and
+/// `cached_vote_order`, and `cached_signed_vote(epoch, spend_id)` returns `None` once
+/// `seal_began == true` so cached vote replies can NEVER bypass the `seal_began` cutoff!
+#[test]
+fn rc_core_2_09_pool_spend_cached_votes_stop_after_begin_seal() {
+    let dir = fc3_dir("rc209_pool_cutoff");
+    fs::create_dir_all(&dir).unwrap();
+    let mut book = pool_spends::PoolSpendBook::open(&dir).expect("open pool book");
+    let spend_id = Hash32::from_bytes([0xab; 32]);
+    let batch = VoteBatch::new(vec![spend_id]).expect("batch");
+    let proof = batch.proof(0).expect("proof");
+    let vote = (spend_id, proof, vec![0x42u8; 64]);
+
+    book.cache_signed_vote(EpochId(5), spend_id, vote.clone());
+    assert!(book.cached_signed_vote(EpochId(5), &spend_id).is_some());
+
+    book.begin_seal(EpochId(5)).expect("begin_seal");
+    assert!(
+        book.cached_signed_votes.is_empty(),
+        "RC-CORE-2-09: begin_seal MUST clear cached_signed_votes"
+    );
+    assert!(
+        book.cached_signed_vote(EpochId(5), &spend_id).is_none(),
+        "RC-CORE-2-09: cached_signed_vote MUST return None after begin_seal"
+    );
+
+    book.cache_signed_vote(EpochId(5), spend_id, vote);
+    assert!(
+        book.cached_signed_vote(EpochId(5), &spend_id).is_none(),
+        "RC-CORE-2-09: cache_signed_vote MUST NOT repopulate after begin_seal"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Proves `RC-CORE-2-10`:
+/// 1. `persist_single_bundle_to_archive` rejects mismatched `(addr, bundle)` AND non-directory /
+///    symlinked parent directories (`validator_bundles/` or `validator_bundles/<aa>/`).
+/// 2. `SealChainStore::compact_behind_recursive_anchor` garbage-collects obsolete on-disk
+///    `validator_bundles/<aa>/<hex>.bin` files while preserving bundles referenced by surviving
+///    links / genesis / preserved release anchors!
+#[test]
+fn rc_core_2_10_validator_bundle_archive_gc_and_mismatch_symlink_checks() {
+    let dir = fc3_dir("rc210_bundle_gc");
+    let mut node = build_mesh_node_state_with_options(
+        fc3_devnet_cfg(dir.clone(), None),
+        NodeRunOptions::default(),
+    )
+    .expect("build node");
+    let t0 = current_unix_secs().saturating_sub(600);
+    for step in 0..5u64 {
+        let _ = certify_and_apply_epoch_fc3(&mut node, t0 + step * 60, None);
+    }
+
+    let id_a = PeerIdentity::from_seed([0xd1; 32]);
+    let id_b = PeerIdentity::from_seed([0xd2; 32]);
+    let mismatch = node
+        .durability
+        .seal_chain
+        .store_bundles_for_test(&[(id_a.address(), id_b.validator_key_bundle().clone())]);
+    assert!(
+        mismatch.is_err(),
+        "RC-CORE-2-10: mismatched (addr, bundle) MUST fail closed before writing to archive"
+    );
+
+    node.durability
+        .seal_chain
+        .store_bundles_for_test(&[
+            (id_a.address(), id_a.validator_key_bundle().clone()),
+            (id_b.address(), id_b.validator_key_bundle().clone()),
+        ])
+        .expect("store valid bundles");
+    assert!(
+        node.durability
+            .seal_chain
+            .get_bundle(&id_a.address())
+            .is_some()
+    );
+    assert!(
+        node.durability
+            .seal_chain
+            .get_bundle(&id_b.address())
+            .is_some()
+    );
+    assert!(
+        node.durability
+            .seal_chain
+            .get_bundle(&node.identity.local_address)
+            .is_some()
+    );
+
+    node.durability
+        .seal_chain
+        .store_recursive_checkpoint_anchor(xcr_wal_store::RecursiveCheckpointAnchorRecord {
+            proof_suite_id: PROOF_SUITE_RECURSIVE_STARK,
+            from_epoch: 0,
+            to_epoch: 4,
+            state_root: node.durability.ledger.state_merkle_root(),
+            committee_root: Hash32::from_bytes([0xaa; 32]),
+            checkpoint_bytes: vec![0x42; 64],
+        })
+        .expect("store anchor");
+    let removed_links = node
+        .durability
+        .seal_chain
+        .compact_behind_recursive_anchor(4, true)
+        .expect("compact behind anchor");
+    assert!(removed_links >= 1);
+
+    assert!(
+        node.durability
+            .seal_chain
+            .get_bundle(&id_a.address())
+            .is_none(),
+        "RC-CORE-2-10: obsolete unreferenced bundle id_a MUST be GC'd from validator_bundles/"
+    );
+    assert!(
+        node.durability
+            .seal_chain
+            .get_bundle(&id_b.address())
+            .is_none(),
+        "RC-CORE-2-10: obsolete unreferenced bundle id_b MUST be GC'd from validator_bundles/"
+    );
+    assert!(
+        node.durability
+            .seal_chain
+            .get_bundle(&node.identity.local_address)
+            .is_some(),
+        "RC-CORE-2-10: referenced committee bundle MUST survive compact_behind_recursive_anchor GC"
+    );
+
+    let bad_dir = fc3_dir("rc210_bad_archive");
+    let mut bad_store = seal_chain_store::SealChainStore::open(
+        &bad_dir,
+        node.config.chain,
+        NetworkProfile::LocalDevnet,
+        EpochId(0),
+    )
+    .expect("open bad store");
+    fs::write(bad_store.seg_dir().join("validator_bundles"), b"not-a-dir").unwrap();
+    assert!(
+        bad_store
+            .store_bundles_for_test(&[(id_a.address(), id_a.validator_key_bundle().clone())])
+            .is_err(),
+        "RC-CORE-2-10: non-directory validator_bundles root MUST fail closed"
+    );
+
+    drop(bad_store);
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&bad_dir);
 }

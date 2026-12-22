@@ -1005,3 +1005,211 @@ fn da_c2_01_year1_policy_rotation_sync_bounds_custodian_activity_to_accepted_epo
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Regression test (`RC-CORE-1-01`): presenting a backdated `ReleasePolicyRotation`
+/// (`rotation_epoch = Some(sunset - 1_000)`) OR a backdated `ReleaseAuthorityCheckpoint`
+/// (`last_compacted_epoch = Some(sunset - 1_000)`, via either `ingest_authority_checkpoint` or
+/// `ingest_sealed_authority_checkpoint`) at `active_epoch = sunset + 500_000` (when
+/// `custodian_sunset_epoch == None`) MUST irreversibly latch sunset at `sunset` and keep
+/// `last_custodian_activity_epoch == 0` (never evaluating release phase at the backdated epoch!).
+#[test]
+fn rc_core_1_01_backdated_rotation_and_checkpoint_cannot_bypass_custodian_sunset() {
+    let dir = temp_dir("rc_core_1_01_backdated_sunset_bypass");
+    let p0 = policy(2, &[1, 2, 3]);
+    let p1 = policy(2, &[1, 2, 4]);
+    let root = ReleaseAuthority::threshold(classical(20), &p0).unwrap();
+    let sunset = xcr_release::CUSTODIAN_INACTIVITY_SUNSET_EPOCHS;
+    let backdated_epoch = sunset - 1_000;
+    let active_epoch = sunset + 500_000;
+
+    // Draft a valid rotation carrying a backdated `rotation_epoch = Some(sunset - 1_000)`.
+    let backdated_rot = ReleasePolicyRotation::draft_at_epoch(
+        root,
+        classical(21),
+        p1.clone(),
+        "backdated pre-sunset rotation",
+        backdated_epoch,
+    )
+    .unwrap();
+    let backdated_rot_txt =
+        rotation_signed_by(backdated_rot, &p0, vec![member(1), member(2), member(3)]);
+    let parsed_rot = ReleasePolicyRotation::from_text(&backdated_rot_txt).unwrap();
+
+    // Build an unpruned checkpoint carrying `last_compacted_epoch = Some(sunset - 1_000)`.
+    let mut source_chain = ReleaseAuthorityChain::new(root);
+    assert_eq!(source_chain.extend(parsed_rot, backdated_epoch), Ok(true));
+    let backdated_ck = source_chain.compact_and_anchor(Hash32::ZERO);
+    assert_eq!(backdated_ck.last_compacted_epoch, Some(backdated_epoch));
+    let backdated_ck_txt = backdated_ck.to_text();
+
+    // 1. Fresh node (`custodian_sunset_epoch == None`, `last_custodian_activity_epoch == 0`)
+    //    receives the backdated `ReleasePolicyRotation` at `active_epoch = sunset + 500_000`.
+    let dir_rot = dir.join("node_rot");
+    let mut node_rot = NodeSwarmUpdater::open(
+        dir_rot.clone(),
+        Address([0x31; 32]),
+        AutoUpdateMode::Eager,
+        root,
+    );
+    assert_eq!(node_rot.custodian_sunset_epoch(), None);
+    assert_eq!(node_rot.last_custodian_activity_epoch(), 0);
+    assert_eq!(
+        node_rot.ingest_policy_rotation(&backdated_rot_txt, active_epoch),
+        Ok(true)
+    );
+    assert_eq!(
+        node_rot.custodian_sunset_epoch(),
+        Some(sunset),
+        "backdated ReleasePolicyRotation must irreversibly latch custodian sunset at `sunset`"
+    );
+    assert_eq!(
+        node_rot.last_custodian_activity_epoch(),
+        0,
+        "backdated ReleasePolicyRotation must NOT advance last_custodian_activity_epoch"
+    );
+    assert_eq!(
+        node_rot.release_phase(),
+        ReleaseAuthorityPhase::Network {
+            keys_retired_at_epoch: sunset,
+        }
+    );
+    let post_sunset_manifest =
+        policy_signed(unsigned_manifest(21, build(11)), 21, &p1, &[1, 2]).unwrap();
+    assert!(!node_rot.release_authorized(&post_sunset_manifest, active_epoch));
+    drop(node_rot);
+    let reloaded_rot =
+        NodeSwarmUpdater::open(dir_rot, Address([0x31; 32]), AutoUpdateMode::Eager, root);
+    assert_eq!(reloaded_rot.custodian_sunset_epoch(), Some(sunset));
+    assert_eq!(reloaded_rot.last_custodian_activity_epoch(), 0);
+
+    // 2. Fresh node receives the backdated `ReleaseAuthorityCheckpoint` via
+    //    `ingest_authority_checkpoint` at `active_epoch = sunset + 500_000`.
+    let dir_ck = dir.join("node_ck");
+    let mut node_ck = NodeSwarmUpdater::open(
+        dir_ck.clone(),
+        Address([0x32; 32]),
+        AutoUpdateMode::Eager,
+        root,
+    );
+    assert_eq!(node_ck.custodian_sunset_epoch(), None);
+    assert_eq!(node_ck.last_custodian_activity_epoch(), 0);
+    assert_eq!(
+        node_ck.ingest_authority_checkpoint(&backdated_ck_txt, active_epoch),
+        Ok(true)
+    );
+    assert_eq!(
+        node_ck.custodian_sunset_epoch(),
+        Some(sunset),
+        "backdated ReleaseAuthorityCheckpoint must irreversibly latch custodian sunset at `sunset`"
+    );
+    assert_eq!(
+        node_ck.last_custodian_activity_epoch(),
+        0,
+        "backdated ReleaseAuthorityCheckpoint must NOT advance last_custodian_activity_epoch"
+    );
+    assert_eq!(
+        node_ck.release_phase(),
+        ReleaseAuthorityPhase::Network {
+            keys_retired_at_epoch: sunset,
+        }
+    );
+    assert!(!node_ck.release_authorized(&post_sunset_manifest, active_epoch));
+    drop(node_ck);
+    let reloaded_ck =
+        NodeSwarmUpdater::open(dir_ck, Address([0x32; 32]), AutoUpdateMode::Eager, root);
+    assert_eq!(reloaded_ck.custodian_sunset_epoch(), Some(sunset));
+    assert_eq!(reloaded_ck.last_custodian_activity_epoch(), 0);
+
+    // 3. Fresh node receives the backdated `ReleaseAuthorityCheckpoint` via
+    //    `ingest_sealed_authority_checkpoint` at `active_epoch = sunset + 500_000`.
+    let chain_domain = xcr_consensus::NetworkProfile::Mainnet.chain_domain();
+    let mut vals: Vec<Keypair> = (1..=3u8)
+        .map(|i| Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x70 + i; 32]))
+        .collect();
+    let members: Vec<xcr_consensus::QuorumMember> = vals
+        .iter()
+        .map(|k| xcr_consensus::QuorumMember {
+            address: k.address(),
+            public_key: k.public_key(),
+            weight: 100,
+            wan_rtt_ms: 10,
+        })
+        .collect();
+    let mut committee = xcr_consensus::QuorumCommittee::new(EpochId(backdated_epoch), members);
+    for k in &vals {
+        assert!(committee.attach_key_bundle(k.hybrid_key_bundle().unwrap()));
+    }
+    let seal_header = xcr_wire_protocol::p2p::SealHeader {
+        epoch: EpochId(backdated_epoch),
+        extensions: backdated_ck.seal_extension_commitment().to_vec(),
+        ..xcr_wire_protocol::p2p::SealHeader::default()
+    };
+    let seal_id = PreSunsetAnchor::seal_header_id(&chain_domain, &seal_header);
+    let mut precommits = Vec::new();
+    for k in &mut vals {
+        let msg = xcr_consensus::seal_vote_signing_bytes(
+            &chain_domain,
+            EpochId(backdated_epoch),
+            0,
+            xcr_consensus::SealVoteKind::Precommit,
+            Some(seal_id),
+            Hash32::ZERO,
+            None,
+            None,
+        );
+        precommits.push(xcr_consensus::SealPrecommit {
+            validator: k.address(),
+            state_root: Hash32::ZERO,
+            signature: k.sign(&msg).to_bytes(),
+            reported_unix: None,
+            wide_state_commitment: None,
+        });
+    }
+    let seal_cert = xcr_consensus::SealCertificate {
+        epoch: EpochId(backdated_epoch),
+        round: 0,
+        seal_id,
+        precommits,
+    };
+    let mut sealed_ck = backdated_ck.pruned_for_seal_anchor(seal_id);
+    sealed_ck.seal_anchor_epoch = Some(backdated_epoch);
+    assert_eq!(sealed_ck.last_compacted_epoch, Some(backdated_epoch));
+    let sealed_ck_txt = sealed_ck.to_text();
+    let dir_sealed = dir.join("node_sealed_ck");
+    let mut node_sealed = NodeSwarmUpdater::open(
+        dir_sealed.clone(),
+        Address([0x33; 32]),
+        AutoUpdateMode::Eager,
+        root,
+    );
+    assert_eq!(node_sealed.custodian_sunset_epoch(), None);
+    assert_eq!(node_sealed.last_custodian_activity_epoch(), 0);
+    assert_eq!(
+        node_sealed.ingest_sealed_authority_checkpoint(
+            &sealed_ck_txt,
+            &seal_header,
+            &seal_cert,
+            &chain_domain,
+            &committee,
+            active_epoch,
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        node_sealed.custodian_sunset_epoch(),
+        Some(sunset),
+        "sealed backdated checkpoint must irreversibly latch custodian sunset at `sunset`"
+    );
+    assert_eq!(
+        node_sealed.last_custodian_activity_epoch(),
+        0,
+        "sealed backdated checkpoint must NOT advance last_custodian_activity_epoch"
+    );
+    drop(node_sealed);
+    let reloaded_sealed =
+        NodeSwarmUpdater::open(dir_sealed, Address([0x33; 32]), AutoUpdateMode::Eager, root);
+    assert_eq!(reloaded_sealed.custodian_sunset_epoch(), Some(sunset));
+    assert_eq!(reloaded_sealed.last_custodian_activity_epoch(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -130,19 +130,110 @@ const PAYMENT_GUARDS_COMPACT_APPENDS: usize = 128;
 /// Optional companion sidecar persisting payload-evicted equivocation slot hashes across restarts.
 const PAYMENT_GUARD_SLOTS_FILE: &str = "payment_guard_slots.bin";
 const PAYMENT_GUARD_SLOTS_MAGIC: [u8; 8] = *b"XCRPGSL1";
+const PAYMENT_GUARD_SLOTS_VERSION_V2: u8 = 2;
+const SLOT_HASH_ENTRY_LEN_V1: usize = 81;
+const SLOT_HASH_ENTRY_LEN_V2: usize = 132;
+const MAX_PAYMENT_GUARDS_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_PAYMENT_GUARD_SLOTS_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Compact anti-equivocation slot metadata retained even after full payment payloads are evicted
+/// from `PaymentGuards::locked`, preserving exact expiry, stealth-amount supersession, and
+/// key-rotation supersession across payload eviction and restart (`DA-C3 F-02`, `RC-CORE-2-04`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LockedSlotMeta {
+    pub(crate) tx_id: Hash32,
+    pub(crate) expires_epoch: Option<EpochId>,
+    pub(crate) min_stealth_amount: Option<Amount>,
+    pub(crate) signer_pk: Option<PublicKey>,
+}
+
+impl LockedSlotMeta {
+    pub(crate) fn from_tx(tx: &Transaction, signer_pk: Option<PublicKey>) -> Self {
+        let min_stealth_amount = match &tx.kind {
+            TransactionKind::DirectStealthTransfer { input_amount, .. } => Some(*input_amount),
+            _ => None,
+        };
+        let account_signer_pk = match &tx.kind {
+            TransactionKind::FastTransfer { .. } | TransactionKind::BatchFastTransfer { .. } => {
+                signer_pk
+            }
+            _ => None,
+        };
+        Self {
+            tx_id: tx.id,
+            expires_epoch: tx.expires_epoch(),
+            min_stealth_amount,
+            signer_pk: account_signer_pk,
+        }
+    }
+}
+
+fn signature_scheme_to_u8(scheme: SignatureScheme) -> u8 {
+    match scheme {
+        SignatureScheme::AccountSchnorr25519 => 1,
+        SignatureScheme::Ed25519 => 2,
+        SignatureScheme::WotsPlusMerkle => 3,
+        SignatureScheme::HybridSchnorr25519MlDsa65 => 4,
+        SignatureScheme::HybridMultisig => 5,
+        SignatureScheme::SlhDsa => 6,
+        SignatureScheme::HybridMlDsa87 => 7,
+        SignatureScheme::SlhDsa256s => 8,
+    }
+}
+
+fn signature_scheme_from_u8(raw: u8) -> Option<SignatureScheme> {
+    match raw {
+        1 => Some(SignatureScheme::AccountSchnorr25519),
+        2 => Some(SignatureScheme::Ed25519),
+        3 => Some(SignatureScheme::WotsPlusMerkle),
+        4 => Some(SignatureScheme::HybridSchnorr25519MlDsa65),
+        5 => Some(SignatureScheme::HybridMultisig),
+        6 => Some(SignatureScheme::SlhDsa),
+        7 => Some(SignatureScheme::HybridMlDsa87),
+        8 => Some(SignatureScheme::SlhDsa256s),
+        _ => None,
+    }
+}
+
+fn reject_symlink_or_reparse(path: &Path) -> io::Result<()> {
+    match xcr_durable_fs::is_symlink_or_reparse(path) {
+        Ok(true) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to follow symlink or reparse point at {}",
+                path.display()
+            ),
+        )),
+        Ok(false) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
 
 fn encode_slot_hashes_sidecar(
-    slots: &BTreeMap<(Address, u64), (Hash32, Option<EpochId>)>,
-) -> Vec<u8> {
-    let count = slots.len().min(MAX_EQUIVOCATION_SLOT_HASHES);
-    let mut out = Vec::with_capacity(12 + count * 81 + 32);
+    slots: &BTreeMap<(Address, u64), LockedSlotMeta>,
+) -> io::Result<Vec<u8>> {
+    // [RC-CORE-2-03]: Fail closed instead of silently truncating active anti-equivocation locks!
+    if slots.len() > MAX_EQUIVOCATION_SLOT_HASHES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "refusing to truncate {} active payment guard slot hashes past cap {}",
+                slots.len(),
+                MAX_EQUIVOCATION_SLOT_HASHES
+            ),
+        ));
+    }
+    let count = slots.len();
+    let mut out = Vec::with_capacity(13 + count * SLOT_HASH_ENTRY_LEN_V2 + 32);
     out.extend_from_slice(&PAYMENT_GUARD_SLOTS_MAGIC);
+    out.push(PAYMENT_GUARD_SLOTS_VERSION_V2);
     out.extend_from_slice(&(count as u32).to_le_bytes());
-    for (&(addr, nonce), &(tx_id, exp)) in slots.iter().take(count) {
+    for (&(addr, nonce), meta) in slots {
         out.extend_from_slice(addr.as_bytes());
         out.extend_from_slice(&nonce.to_le_bytes());
-        out.extend_from_slice(tx_id.as_bytes());
-        match exp {
+        out.extend_from_slice(meta.tx_id.as_bytes());
+        match meta.expires_epoch {
             Some(ep) => {
                 out.push(1);
                 out.extend_from_slice(&ep.0.to_le_bytes());
@@ -152,20 +243,98 @@ fn encode_slot_hashes_sidecar(
                 out.extend_from_slice(&0u64.to_le_bytes());
             }
         }
+        match meta.min_stealth_amount {
+            Some(amt) => {
+                out.push(1);
+                out.extend_from_slice(&amt.bits().to_le_bytes());
+            }
+            None => {
+                out.push(0);
+                out.extend_from_slice(&0u128.to_le_bytes());
+            }
+        }
+        match meta.signer_pk {
+            Some(pk) => {
+                out.push(1);
+                out.push(signature_scheme_to_u8(pk.scheme));
+                out.extend_from_slice(pk.merkle_root.as_bytes());
+            }
+            None => {
+                out.push(0);
+                out.push(0);
+                out.extend_from_slice(&[0u8; 32]);
+            }
+        }
     }
     let checksum = xcr_crypto::sha3_256(&out);
     out.extend_from_slice(&checksum);
-    out
+    Ok(out)
 }
 
-type LockedSlotHashMap = BTreeMap<(Address, u64), (Hash32, Option<EpochId>)>;
+type LockedSlotHashMap = BTreeMap<(Address, u64), LockedSlotMeta>;
 
 fn decode_slot_hashes_sidecar(bytes: &[u8]) -> Option<LockedSlotHashMap> {
     if bytes.len() < 12 + 32 || bytes[..8] != PAYMENT_GUARD_SLOTS_MAGIC {
         return None;
     }
+    // Prefer v2 (includes `min_stealth_amount` + `signer_pk` supersession metadata, `RC-CORE-2-04`)
+    // when header version byte == 2, length matches exact v2 stride, and SHA3-256 checksum matches.
+    if bytes.len() >= 13 + 32 && bytes[8] == PAYMENT_GUARD_SLOTS_VERSION_V2 {
+        let count = u32::from_le_bytes(bytes[9..13].try_into().ok()?) as usize;
+        if count <= MAX_EQUIVOCATION_SLOT_HASHES
+            && let Some(body_len) = 13usize.checked_add(count.checked_mul(SLOT_HASH_ENTRY_LEN_V2)?)
+            && bytes.len() == body_len.checked_add(32)?
+            && bytes[body_len..] == xcr_crypto::sha3_256(&bytes[..body_len])
+        {
+            let mut out = BTreeMap::new();
+            let mut at = 13usize;
+            for _ in 0..count {
+                let addr: [u8; 32] = bytes[at..at + 32].try_into().ok()?;
+                let nonce = u64::from_le_bytes(bytes[at + 32..at + 40].try_into().ok()?);
+                let tx_id: [u8; 32] = bytes[at + 40..at + 72].try_into().ok()?;
+                let has_exp = bytes[at + 72];
+                let exp_u64 = u64::from_le_bytes(bytes[at + 73..at + 81].try_into().ok()?);
+                let has_min_stealth = bytes[at + 81];
+                let min_stealth_bits =
+                    u128::from_le_bytes(bytes[at + 82..at + 98].try_into().ok()?);
+                let has_signer_pk = bytes[at + 98];
+                let signer_scheme = bytes[at + 99];
+                let signer_root: [u8; 32] = bytes[at + 100..at + 132].try_into().ok()?;
+                at += SLOT_HASH_ENTRY_LEN_V2;
+                let expires_epoch = match has_exp {
+                    0 => None,
+                    1 => Some(EpochId(exp_u64)),
+                    _ => return None,
+                };
+                let min_stealth_amount = match has_min_stealth {
+                    0 => None,
+                    1 => Some(Amount::from_bits(min_stealth_bits)),
+                    _ => return None,
+                };
+                let signer_pk = match has_signer_pk {
+                    0 => None,
+                    1 => Some(PublicKey {
+                        scheme: signature_scheme_from_u8(signer_scheme)?,
+                        merkle_root: Hash32::from_bytes(signer_root),
+                    }),
+                    _ => return None,
+                };
+                out.insert(
+                    (Address::from_bytes(addr), nonce),
+                    LockedSlotMeta {
+                        tx_id: Hash32::from_bytes(tx_id),
+                        expires_epoch,
+                        min_stealth_amount,
+                        signer_pk,
+                    },
+                );
+            }
+            return Some(out);
+        }
+    }
+    // Backward-compatible v1 reader (`8 B magic || 4 B count || count * 81 B || 32 B checksum`).
     let count = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
-    let body_len = 12usize.checked_add(count.checked_mul(81)?)?;
+    let body_len = 12usize.checked_add(count.checked_mul(SLOT_HASH_ENTRY_LEN_V1)?)?;
     if count > MAX_EQUIVOCATION_SLOT_HASHES || bytes.len() != body_len.checked_add(32)? {
         return None;
     }
@@ -181,15 +350,20 @@ fn decode_slot_hashes_sidecar(bytes: &[u8]) -> Option<LockedSlotHashMap> {
         let tx_id: [u8; 32] = bytes[at + 40..at + 72].try_into().ok()?;
         let has_exp = bytes[at + 72];
         let exp_u64 = u64::from_le_bytes(bytes[at + 73..at + 81].try_into().ok()?);
-        at += 81;
-        let exp = match has_exp {
+        at += SLOT_HASH_ENTRY_LEN_V1;
+        let expires_epoch = match has_exp {
             0 => None,
             1 => Some(EpochId(exp_u64)),
             _ => return None,
         };
         out.insert(
             (Address::from_bytes(addr), nonce),
-            (Hash32::from_bytes(tx_id), exp),
+            LockedSlotMeta {
+                tx_id: Hash32::from_bytes(tx_id),
+                expires_epoch,
+                min_stealth_amount: None,
+                signer_pk: None,
+            },
         );
     }
     Some(out)
@@ -207,9 +381,9 @@ pub(crate) struct PaymentGuards {
     locked: BTreeMap<(Address, u64), LockedPayment>,
     /// FIFO arrival order for bounding full-payload entries in `locked`.
     locked_order: VecDeque<(Address, u64)>,
-    /// Compact equivocation slot hashes `(addr, nonce) -> (tx_id, expires_epoch)` retained even
-    /// after full-payload metadata is evicted from `locked` (`DA-C3 F-02`).
-    locked_slot_hashes: BTreeMap<(Address, u64), (Hash32, Option<EpochId>)>,
+    /// Compact equivocation slot hashes + supersession metadata retained even after full-payload
+    /// metadata is evicted from `locked` (`DA-C3 F-02`, `RC-CORE-2-04`).
+    locked_slot_hashes: BTreeMap<(Address, u64), LockedSlotMeta>,
     /// The epoch `frozen` and `frozen_stealth` belong to.
     frozen_epoch: EpochId,
     /// The Accounts reserved by seals this validator voted for in `frozen_epoch`.
@@ -225,14 +399,20 @@ pub(crate) struct PaymentGuards {
     journal_dirty: bool,
     /// Number of incremental append writes since the last compacted rewrite.
     appended_since_rewrite: usize,
+    /// Number of new lock insertions since the last intra-epoch tidy pass (`RC-CORE-2-03`).
+    inserts_since_tidy: usize,
     /// Optional override for `MAX_LOCKED_PAYMENT_PAYLOADS` in unit tests.
     max_locked_payloads_override: Option<usize>,
+    /// Optional override for `MAX_EQUIVOCATION_SLOT_HASHES` in unit tests (`RC-CORE-2-03`).
+    max_equivocation_slot_hashes_override: Option<usize>,
     /// When this node last took up each unfinished payment.
     adopted_at: BTreeMap<(Address, u64), Instant>,
-    /// The number of remembered payments at which applied ones are next cleared from memory.
+    /// The number of total remembered slot locks at which applied ones are next cleared from memory.
     tidy_at: usize,
     #[cfg(test)]
     pub(crate) rewrite_count: usize,
+    #[cfg(test)]
+    pub(crate) tidy_runs: usize,
 }
 
 impl PaymentGuards {
@@ -243,9 +423,29 @@ impl PaymentGuards {
             .max(1)
     }
 
+    #[inline]
+    pub(crate) fn max_equivocation_slot_hashes(&self) -> usize {
+        self.max_equivocation_slot_hashes_override
+            .unwrap_or(MAX_EQUIVOCATION_SLOT_HASHES)
+            .max(1)
+    }
+
+    /// Returns `true` iff `slot` is already locked or inserting a new lock stays strictly within
+    /// `max_equivocation_slot_hashes()` (`RC-CORE-2-03`).
+    #[inline]
+    pub(crate) fn can_admit_slot(&self, slot: &(Address, u64)) -> bool {
+        self.locked_slot_hashes.contains_key(slot)
+            || self.locked_slot_hashes.len() < self.max_equivocation_slot_hashes()
+    }
+
     #[cfg(test)]
     pub(crate) fn set_max_locked_payloads_for_test(&mut self, cap: usize) {
         self.max_locked_payloads_override = Some(cap.max(1));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_equivocation_slot_hashes_for_test(&mut self, cap: usize) {
+        self.max_equivocation_slot_hashes_override = Some(cap.max(1));
     }
 
     #[cfg(test)]
@@ -269,11 +469,12 @@ impl PaymentGuards {
         self.locked
             .get(slot)
             .map(|p| p.tx.id)
-            .or_else(|| self.locked_slot_hashes.get(slot).map(|&(id, _)| id))
+            .or_else(|| self.locked_slot_hashes.get(slot).map(|m| m.tx_id))
     }
 
     /// Enforces `self.locked.len() <= max_locked_payloads()` by evicting oldest full payloads
-    /// while preserving their `(tx_id, expires_epoch)` in `self.locked_slot_hashes` (`DA-C3 F-02`).
+    /// while preserving their [`LockedSlotMeta`] in `self.locked_slot_hashes` (`DA-C3 F-02`,
+    /// `RC-CORE-2-04`).
     fn enforce_locked_payload_cap(&mut self) {
         let cap = self.max_locked_payloads();
         while self.locked.len() > cap {
@@ -287,7 +488,7 @@ impl PaymentGuards {
             if let Some(evicted) = self.locked.remove(&evict_slot) {
                 self.locked_slot_hashes
                     .entry(evict_slot)
-                    .or_insert((evicted.tx.id, evicted.tx.expires_epoch()));
+                    .or_insert_with(|| LockedSlotMeta::from_tx(&evicted.tx, None));
                 self.adopted_at.remove(&evict_slot);
                 self.journal_dirty = true;
             }
@@ -300,15 +501,20 @@ impl PaymentGuards {
         }
     }
 
-    fn insert_locked_in_memory(&mut self, slot: (Address, u64), payment: LockedPayment) -> bool {
-        let tx_id = payment.tx.id;
-        let expires = payment.tx.expires_epoch();
+    fn insert_locked_in_memory(
+        &mut self,
+        slot: (Address, u64),
+        payment: LockedPayment,
+        signer_pk: Option<PublicKey>,
+    ) -> bool {
         if self.locked.contains_key(&slot) || self.locked_slot_hashes.contains_key(&slot) {
             return false;
         }
-        self.locked_slot_hashes.insert(slot, (tx_id, expires));
+        let meta = LockedSlotMeta::from_tx(&payment.tx, signer_pk);
+        self.locked_slot_hashes.insert(slot, meta);
         self.locked.insert(slot, payment);
         self.locked_order.push_back(slot);
+        self.inserts_since_tidy = self.inserts_since_tidy.saturating_add(1);
         self.enforce_locked_payload_cap();
         true
     }
@@ -384,7 +590,16 @@ impl PaymentGuards {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn lock(&mut self, payment: LockedPayment) {
+        self.lock_with_signer(payment, None);
+    }
+
+    pub(crate) fn lock_with_signer(
+        &mut self,
+        payment: LockedPayment,
+        signer_pk: Option<PublicKey>,
+    ) {
         let Some(slot) = payment.slot() else {
             return;
         };
@@ -394,7 +609,7 @@ impl PaymentGuards {
                 &PaymentGuardEntry::LockedPayment(&encoded),
                 &mut self.unsaved,
             );
-            self.insert_locked_in_memory(slot, payment);
+            self.insert_locked_in_memory(slot, payment, signer_pk);
         }
     }
 
@@ -451,10 +666,11 @@ impl PaymentGuards {
                     let Some(slot) = payment.slot() else {
                         break;
                     };
-                    guards.insert_locked_in_memory(slot, payment);
+                    guards.insert_locked_in_memory(slot, payment, None);
                 }
             }
         }
+        guards.inserts_since_tidy = 0;
         let minimal_entries =
             1 + guards.frozen.len() + guards.frozen_stealth.len() + guards.locked.len();
         if total_entries > minimal_entries {
@@ -467,23 +683,27 @@ impl PaymentGuards {
     ///
     /// A missing file is an empty journal. A file that is present and will not decode is an
     /// error: starting with an empty journal would forget votes this validator is bound by.
+    /// Strictly uses `xcr_durable_fs::read_regular_nofollow` to refuse symlinks/reparse points
+    /// (`RC-CORE-2-02`).
     pub(crate) fn load(data_dir: &Path) -> io::Result<Self> {
         let path = data_dir.join(PAYMENT_GUARDS_FILE);
-        let mut guards = match fs::read(&path) {
-            Ok(bytes) => Self::decode(&bytes).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{} cannot be read; restore it before this validator votes again",
-                        path.display()
-                    ),
-                )
-            })?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
-            Err(e) => return Err(e),
-        };
+        let mut guards =
+            match xcr_durable_fs::read_regular_nofollow(&path, MAX_PAYMENT_GUARDS_FILE_BYTES) {
+                Ok(bytes) => Self::decode(&bytes).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{} cannot be read; restore it before this validator votes again",
+                            path.display()
+                        ),
+                    )
+                })?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
+                Err(e) => return Err(e),
+            };
         let slots_path = data_dir.join(PAYMENT_GUARD_SLOTS_FILE);
-        match fs::read(&slots_path) {
+        match xcr_durable_fs::read_regular_nofollow(&slots_path, MAX_PAYMENT_GUARD_SLOTS_FILE_BYTES)
+        {
             Ok(bytes) => {
                 let extra = decode_slot_hashes_sidecar(&bytes).ok_or_else(|| {
                     io::Error::new(
@@ -533,9 +753,19 @@ impl PaymentGuards {
 
     /// Records a payment lock whose `XCRPGRD1` journal entry has already been durably flushed via
     /// [`PaymentGuardJournalSink`], enforcing the bounded full-payload cap (`DA-C3 F-02`) while
-    /// preserving every equivocation slot hash.
+    /// preserving every equivocation slot hash and compact supersession metadata (`RC-CORE-2-04`).
+    #[allow(dead_code)]
     pub(crate) fn record_persisted_lock(&mut self, slot: (Address, u64), payment: LockedPayment) {
-        self.insert_locked_in_memory(slot, payment);
+        self.insert_locked_in_memory(slot, payment, None);
+    }
+
+    pub(crate) fn record_persisted_lock_with_signer(
+        &mut self,
+        slot: (Address, u64),
+        payment: LockedPayment,
+        signer_pk: Option<PublicKey>,
+    ) {
+        self.insert_locked_in_memory(slot, payment, signer_pk);
     }
 
     /// Appends a pre-encoded `XCRPGRD1` entry to `payment_guards.bin` and `fsync`s it BEFORE any
@@ -590,26 +820,38 @@ impl PaymentGuards {
 
     /// Writes the journal out afresh, holding exactly what is held now (and persisting any
     /// payload-evicted equivocation slot hashes in `payment_guard_slots.bin`, `DA-C3 F-02`).
+    ///
+    /// [RC-CORE-2-02]: Strict crash-safe write ordering + nofollow reopen:
+    /// - When `!evicted_slots.is_empty()`: durably write `payment_guard_slots.bin` **STRICTLY
+    ///   BEFORE** replacing `payment_guards.bin`, so a power cut mid-rewrite NEVER deletes newly
+    ///   evicted anti-equivocation locks!
+    /// - When `evicted_slots.is_empty()`: replace `payment_guards.bin` **FIRST** and remove
+    ///   `payment_guard_slots.bin` **SECOND**!
+    /// - Reopen the append handle via `xcr_durable_fs::open_or_create_rw_nofollow` + `SeekFrom::End(0)`.
     fn rewrite(&mut self, data_dir: &Path) -> io::Result<()> {
+        use std::io::{Seek, SeekFrom};
         self.journal = None;
         let path = data_dir.join(PAYMENT_GUARDS_FILE);
-        xcr_durable_fs::replace_file_durably(&path, &self.encode())?;
         let slots_path = data_dir.join(PAYMENT_GUARD_SLOTS_FILE);
-        let evicted_slots: BTreeMap<(Address, u64), (Hash32, Option<EpochId>)> = self
+        reject_symlink_or_reparse(&path)?;
+        reject_symlink_or_reparse(&slots_path)?;
+        let evicted_slots: BTreeMap<(Address, u64), LockedSlotMeta> = self
             .locked_slot_hashes
             .iter()
             .filter(|(slot, _)| !self.locked.contains_key(*slot))
-            .map(|(&slot, &val)| (slot, val))
+            .map(|(&slot, &meta)| (slot, meta))
             .collect();
         if evicted_slots.is_empty() {
+            xcr_durable_fs::replace_file_durably(&path, &self.encode())?;
             let _ = fs::remove_file(&slots_path);
         } else {
-            xcr_durable_fs::replace_file_durably(
-                &slots_path,
-                &encode_slot_hashes_sidecar(&evicted_slots),
-            )?;
+            let encoded_slots = encode_slot_hashes_sidecar(&evicted_slots)?;
+            xcr_durable_fs::replace_file_durably(&slots_path, &encoded_slots)?;
+            xcr_durable_fs::replace_file_durably(&path, &self.encode())?;
         }
-        self.journal = Some(fs::OpenOptions::new().append(true).open(&path)?);
+        let mut f = xcr_durable_fs::open_or_create_rw_nofollow(&path)?;
+        f.seek(SeekFrom::End(0))?;
+        self.journal = Some(f);
         self.unsaved.clear();
         self.journal_dirty = false;
         self.appended_since_rewrite = 0;
@@ -662,7 +904,7 @@ fn release_applied_payment_votes(
     active_epoch: EpochId,
     locked: &mut BTreeMap<(Address, u64), LockedPayment>,
     locked_order: &mut VecDeque<(Address, u64)>,
-    locked_slot_hashes: &mut BTreeMap<(Address, u64), (Hash32, Option<EpochId>)>,
+    locked_slot_hashes: &mut BTreeMap<(Address, u64), LockedSlotMeta>,
     equivocation: &mut BTreeMap<(Address, u64), Hash32>,
     adopted_at: &mut BTreeMap<(Address, u64), Instant>,
 ) -> bool {
@@ -689,21 +931,40 @@ fn release_applied_payment_votes(
         .collect();
     for (slot, tx_id) in superseded {
         locked.remove(&slot);
-        if locked_slot_hashes.get(&slot).map(|&(id, _)| id) == Some(tx_id) {
+        if locked_slot_hashes.get(&slot).map(|m| m.tx_id) == Some(tx_id) {
             locked_slot_hashes.remove(&slot);
         }
         if equivocation.get(&slot) == Some(&tx_id) {
             equivocation.remove(&slot);
         }
     }
-    let expired_hash_slots: Vec<((Address, u64), Hash32)> = locked_slot_hashes
+    // [RC-CORE-2-04]: Evaluate expiry AND compact supersession predicates (`min_stealth_amount`,
+    // `signer_pk` vs `ledger.key_records`) for ALL `locked_slot_hashes` entries — including
+    // payload-evicted entries with `expires_epoch == None` — without dropping locks across
+    // non-rotating `Archive`/`Revive` or evicted `key_bundles`.
+    let superseded_hash_slots: Vec<((Address, u64), Hash32)> = locked_slot_hashes
         .iter()
-        .filter(|&(_, &(_, exp_opt))| {
-            exp_opt.is_some_and(|exp| exp.0.saturating_add(grace) < active_epoch.0)
+        .filter(|&(&(addr, _), meta)| {
+            let expired = meta
+                .expires_epoch
+                .is_some_and(|exp| exp.0.saturating_add(grace) < active_epoch.0);
+            let stealth_shrunk = meta.min_stealth_amount.is_some_and(|min_amt| {
+                ledger
+                    .stealth_utxos
+                    .get(&addr)
+                    .is_some_and(|live| *live < min_amt)
+            });
+            let key_rotated = meta.signer_pk.is_some_and(|signer_pk| {
+                ledger
+                    .key_records
+                    .get(&addr)
+                    .is_some_and(|rec| rec.active_pubkey != signer_pk)
+            });
+            expired || stealth_shrunk || key_rotated
         })
-        .map(|(&slot, &(tx_id, _))| (slot, tx_id))
+        .map(|(&slot, meta)| (slot, meta.tx_id))
         .collect();
-    for (slot, tx_id) in expired_hash_slots {
+    for (slot, tx_id) in superseded_hash_slots {
         locked.remove(&slot);
         locked_slot_hashes.remove(&slot);
         if equivocation.get(&slot) == Some(&tx_id) {
@@ -718,8 +979,8 @@ fn release_applied_payment_votes(
             &payment.tx.id,
         )
     });
-    locked_slot_hashes.retain(|(addr, number), (tx_id, _)| {
-        !xcr_state_transition::fast_pay::payment_slot_is_spent(ledger, addr, *number, tx_id)
+    locked_slot_hashes.retain(|(addr, number), meta| {
+        !xcr_state_transition::fast_pay::payment_slot_is_spent(ledger, addr, *number, &meta.tx_id)
     });
     equivocation.retain(|(addr, number), tx_id| {
         !xcr_state_transition::fast_pay::payment_slot_is_spent(ledger, addr, *number, tx_id)
@@ -745,23 +1006,50 @@ impl NodeState {
         value_commitment: [u8; 32],
         bulletproof_672: &[u8],
     ) {
-        self.settlement.payment_guards.lock(LockedPayment {
-            tx: tx.clone(),
-            value_commitment,
-            bulletproof_672: bulletproof_672.to_vec(),
-        });
+        let signer_pk = xcr_state_transition::fast_pay::SenderKey::of(tx, &self.durability.ledger)
+            .map(|k| k.public_key);
+        self.settlement.payment_guards.lock_with_signer(
+            LockedPayment {
+                tx: tx.clone(),
+                value_commitment,
+                bulletproof_672: bulletproof_672.to_vec(),
+            },
+            signer_pk,
+        );
         self.tidy_locked_payments_if_needed();
     }
 
-    /// Drops applied payment votes from memory once the in-memory lock table grows past its tidy
-    /// threshold.
+    /// Drops applied payment votes from memory driven by total slot-lock count and append counter
+    /// (`RC-CORE-2-03`), ensuring intra-epoch tidying keeps firing even after `locked.len()` hits
+    /// `MAX_LOCKED_PAYMENT_PAYLOADS` (`4,096`).
     pub(super) fn tidy_locked_payments_if_needed(&mut self) {
-        if self.settlement.payment_guards.locked.len()
-            >= self.settlement.payment_guards.tidy_at.max(TIDY_LOCKED_AT)
+        let interval = self
+            .settlement
+            .payment_guards
+            .max_locked_payloads()
+            .clamp(1, TIDY_LOCKED_AT);
+        let threshold = self.settlement.payment_guards.tidy_at.max(interval);
+        if self.settlement.payment_guards.inserts_since_tidy >= interval
+            || self.settlement.payment_guards.locked_slot_hashes.len() >= threshold
         {
             self.forget_applied_payment_votes();
-            self.settlement.payment_guards.tidy_at =
-                self.settlement.payment_guards.locked.len() * 2;
+            self.settlement.payment_guards.inserts_since_tidy = 0;
+            self.settlement.payment_guards.tidy_at = self
+                .settlement
+                .payment_guards
+                .locked_slot_hashes
+                .len()
+                .saturating_add(interval)
+                .min(
+                    self.settlement
+                        .payment_guards
+                        .max_equivocation_slot_hashes(),
+                );
+            #[cfg(test)]
+            {
+                self.settlement.payment_guards.tidy_runs =
+                    self.settlement.payment_guards.tidy_runs.saturating_add(1);
+            }
         }
     }
 
@@ -787,7 +1075,7 @@ impl NodeState {
     /// A credit that arrives after a quorum has voted changes the amount and that spend can
     /// never apply. The vote and its equivocation lock are dropped then, so the coins can be
     /// spent again or claimed in a seal.
-    fn forget_applied_payment_votes(&mut self) -> bool {
+    pub(super) fn forget_applied_payment_votes(&mut self) -> bool {
         let pruned = release_applied_payment_votes(
             &self.config.chain,
             &self.durability.ledger,
@@ -838,19 +1126,49 @@ impl NodeState {
     }
 
     /// Restores, after a restart, the votes this validator is bound by (both full-payload locks
-    /// and compact equivocation slot hashes, `DA-C3 F-02`).
+    /// and compact equivocation slot hashes, `DA-C3 F-02`, `RC-CORE-2-04`).
     pub(super) fn restore_payment_guards(&mut self) {
+        let mut backfilled_signers: Vec<((Address, u64), PublicKey)> = Vec::new();
         for (slot, payment) in &self.settlement.payment_guards.locked {
             self.settlement
                 .non_equivocation_locks
                 .entry(*slot)
                 .or_insert(payment.tx.id);
+            if self
+                .settlement
+                .payment_guards
+                .locked_slot_hashes
+                .get(slot)
+                .is_some_and(|m| m.signer_pk.is_none())
+                && matches!(
+                    &payment.tx.kind,
+                    TransactionKind::FastTransfer { .. }
+                        | TransactionKind::BatchFastTransfer { .. }
+                )
+                && let Some(key) = xcr_state_transition::fast_pay::SenderKey::of(
+                    &payment.tx,
+                    &self.durability.ledger,
+                )
+                && check_fast_transfer_signature(&self.config.chain, &payment.tx, &key).is_ok()
+            {
+                backfilled_signers.push((*slot, key.public_key));
+            }
         }
-        for (slot, &(tx_id, _)) in &self.settlement.payment_guards.locked_slot_hashes {
+        for (slot, pk) in backfilled_signers {
+            if let Some(meta) = self
+                .settlement
+                .payment_guards
+                .locked_slot_hashes
+                .get_mut(&slot)
+            {
+                meta.signer_pk = Some(pk);
+            }
+        }
+        for (slot, meta) in &self.settlement.payment_guards.locked_slot_hashes {
             self.settlement
                 .non_equivocation_locks
                 .entry(*slot)
-                .or_insert(tx_id);
+                .or_insert(meta.tx_id);
         }
         self.prune_payment_guards();
     }

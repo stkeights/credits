@@ -658,6 +658,17 @@ impl NodeState {
                     }
                 }
             })?;
+            // [DA-P4-HIGH-02] / [RC-CORE-1-02]: Atomically refund owner-bound state bonds for
+            // closed contracts eligible at deterministic consensus `time_unix` INSIDE
+            // `SealCommitTx`'s open WAL group BEFORE `seal_chain.append` and `commit_group()`.
+            // Runs after `ApplyVerifiedSeal` so miner rewards are preserved, reverts atomically
+            // via `LedgerUndoLog` on any abort/rollback, and keeps post-commit
+            // `tidy_ledger_after_seal_consensus` 100% `state_merkle_root()`-preserving (`EX-05`).
+            let _ = xcr_ledger_executor::hygiene::append_pre_commit_contract_bond_refunds_into_wal(
+                &mut tx.node_mut().durability.ledger,
+                time_unix,
+                xcr_wal_store::HTLC_PREIMAGE_GRACE_SECS,
+            )?;
             tx.append_seal_link(link)?;
             tx.commit(time_unix, shares, applied_delta.as_ref())?;
         }
@@ -917,7 +928,7 @@ impl NodeState {
     }
 
     /// Makes sure the vote for the active epoch exists, once the epoch's committee is known.
-    pub(super) fn ensure_seal_round(&mut self) {
+    pub(in crate::mesh_node) fn ensure_seal_round(&mut self) {
         let Some(committee) = self
             .consensus
             .committee

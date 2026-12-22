@@ -45,8 +45,9 @@ fn covered_fee_weight_cap(
 ) -> Amount {
     let owner_sig_len = crate::presigned::expected_self_contained_sig_len(owner_scheme);
     let sponsor_sig_len = crate::presigned::expected_self_contained_sig_len(sponsor_scheme);
-    // Conservative public LimitedKeyGrant payload: 164-byte header + owner_sig_len.
-    let probe_grant_len = 164usize.saturating_add(owner_sig_len);
+    // Exact public `LimitedKeyGrant::to_bytes()` base length with `allowed_recipient = Some(...)`
+    // is 206 bytes + `owner_sig_len`.
+    let probe_grant_len = 206usize.saturating_add(owner_sig_len);
     let probe_req = NodeRpcRequest::ExecuteLimitedKey {
         is_revoke: false,
         grant_bytes: vec![0u8; probe_grant_len],

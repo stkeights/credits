@@ -621,6 +621,32 @@ pub fn has_eligible_retired_pool_eras(state: &LedgerState, sealed_epoch: EpochId
         })
 }
 
+/// Appends canonical WAL bond-refund records
+/// (`WalRecord::SetStateBondLockWithOwner { locked_bond_bits: 0 }` + `WalRecord::UpsertAccount`
+/// / `WalRecord::Archive(ArchiveRecord::Snapshot)`) for all closed contracts eligible for pruning
+/// at `(now_unix, htlc_preimage_grace_secs)` into `ledger`'s currently open atomic WAL commit
+/// group BEFORE `SealCommitTx::commit()` (`DA-P4-HIGH-02`, `RC-CORE-1-02`).
+///
+/// Must be called inside an open WAL group (`ledger.engine().has_open_group() == true`),
+/// guaranteeing that any `SealCommitTx` rollback reverts every bond refund atomically via
+/// `LedgerUndoLog` while post-commit [`run_post_seal_hygiene_consensus`] stays 100%
+/// `state_merkle_root()`-preserving (`EX-05`). Transparently promotes any cold-evicted bond
+/// owners before building records and matches
+/// `xcr_state_transition::fee_market::prune_closed_contracts_with_bond_refunds` predicates
+/// bit-for-bit.
+///
+/// Returns `(refunded_contract_count, total_refunded_bond_bits)`.
+pub fn append_pre_commit_contract_bond_refunds_into_wal(
+    ledger: &mut PersistentLedger,
+    now_unix: u64,
+    htlc_preimage_grace_secs: u64,
+) -> io::Result<(usize, u128)> {
+    ledger.append_prune_closed_contracts_bond_refunds_into_open_group(
+        now_unix,
+        htlc_preimage_grace_secs,
+    )
+}
+
 fn run_post_seal_hygiene_inner(
     ledger: &mut PersistentLedger,
     epoch: EpochId,
@@ -638,13 +664,13 @@ fn run_post_seal_hygiene_inner(
     let (epoch_state_diff_root, zero_miners_evicted, finalized_txs_pruned) =
         ledger.run_post_seal_hygiene(cutoff);
 
-    // 2. Refund any remaining owner-bound state bonds on prunable closed contracts via
-    //    WAL-durable `prune_closed_contracts_with_bond_refunds` (`DA-P4-HIGH-02`), then prune
-    //    closed non-consensus contract metadata (strictly preserving `free_transfers_used_today`
-    //    and `state_tree`, `EX-05`).
-    let (closed_contracts_pruned, refunded_bond_bits) =
-        ledger.prune_closed_contracts_with_bond_refunds(now_unix, cfg.htlc_preimage_grace_secs)?;
-    let root_after_bond_refunds = ledger.state_merkle_root();
+    // 2. Strictly root-preserving RAM-only eviction of closed non-consensus contract metadata
+    //    whose state bonds were already refunded pre-commit via
+    //    [`append_pre_commit_contract_bond_refunds_into_wal`] (`EX-05`, `DA-P4-HIGH-02`,
+    //    `RC-CORE-1-02`). Emits zero post-commit WAL records and preserves
+    //    `free_transfers_used_today` and `state_tree` bit-for-bit.
+    let closed_contracts_pruned =
+        ledger.prune_closed_contracts_ram_only(now_unix, cfg.htlc_preimage_grace_secs);
 
     // 3. Evict cold unreferenced accounts to `DiskStateStore` when opted in (`CR-17`), excluding
     //    active handle owners, open book-order makers, and accounts with active contract refs.
@@ -670,19 +696,14 @@ fn run_post_seal_hygiene_inner(
     // Guarantee zero residual `epoch_mutated_keys` on completion.
     ledger.epoch_mutated_keys.clear();
 
-    // `EX-05` invariant: post-seal local hygiene MUST NEVER mutate consensus `state_merkle_root()`
-    // outside WAL-persisted state-bond refunds (`refunded_bond_bits > 0`, `DA-P4-HIGH-02`).
-    let expected_root = if refunded_bond_bits == 0 {
-        root_before
-    } else {
-        root_after_bond_refunds
-    };
+    // Strict `EX-05` invariant: post-seal local hygiene MUST NEVER mutate consensus
+    // `state_merkle_root()`!
     let root_after = ledger.state_merkle_root();
     debug_assert_eq!(
-        root_after, expected_root,
+        root_after, root_before,
         "EX-05: run_post_seal_hygiene_inner must never mutate consensus state_merkle_root()"
     );
-    if root_after != expected_root {
+    if root_after != root_before {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "EX-05 invariant violation: post-seal hygiene unexpectedly mutated state_merkle_root()",

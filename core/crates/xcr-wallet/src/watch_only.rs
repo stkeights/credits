@@ -229,25 +229,29 @@ pub fn cli_import_watch_descriptor(
     descriptor_uri: &str,
 ) -> io::Result<WatchOnlyDescriptor> {
     let (desc, rotated_override) = parse_watch_descriptor_uri(descriptor_uri)?;
+    let encoded_binding = rotated_override
+        .map(|rotated_addr| {
+            let rec = AccountBindingRecord {
+                account_address: rotated_addr,
+                active_scheme: desc.account_pubkey.scheme,
+                generation: 1,
+            };
+            encode_account_binding(&rec).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "unsupported rotated watch-only account scheme {:?}",
+                        desc.account_pubkey.scheme
+                    ),
+                )
+            })
+        })
+        .transpose()?;
     let mut base_desc = desc.clone();
     base_desc.account_address = desc.account_pubkey.to_address();
     base_desc.save_watch_file(watch_file)?;
     let rotated_path = watch_rotated_account_path(watch_file);
-    if let Some(rotated_addr) = rotated_override {
-        let rec = AccountBindingRecord {
-            account_address: rotated_addr,
-            active_scheme: desc.account_pubkey.scheme,
-            generation: 1,
-        };
-        let encoded = encode_account_binding(&rec).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "unsupported rotated watch-only account scheme {:?}",
-                    desc.account_pubkey.scheme
-                ),
-            )
-        })?;
+    if let Some(encoded) = encoded_binding {
         xcr_secrets::owner_only::write_owner_only_file(&rotated_path, &encoded)?;
     } else {
         match std::fs::remove_file(&rotated_path) {
@@ -1806,6 +1810,79 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rc_core_3_04_import_watch_descriptor_rejects_non_agile_rotated_uri_before_touching_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_rc3_04_watch_atomic_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let existing_watch = dir.join("treasury.watch");
+        let existing_account = watch_rotated_account_path(&existing_watch);
+        let fresh_watch = dir.join("fresh.watch");
+        let fresh_account = watch_rotated_account_path(&fresh_watch);
+
+        // 1. Seed a valid existing rotated watch-only file on disk.
+        let valid_seed = [0x33u8; 32];
+        let valid_base = WatchOnlyDescriptor::from_master_seed(&valid_seed, Some("@audit.xcr"));
+        let valid_rotated_addr = Address::from_bytes([0xA1; 32]);
+        let valid_uri = format!(
+            "{}?account={}",
+            valid_base.encode_uri(),
+            xcr_crypto::format_payable_address(&valid_rotated_addr)
+        );
+        cli_import_watch_descriptor(&existing_watch, &valid_uri).unwrap();
+        let before_watch_bytes = fs::read(&existing_watch).unwrap();
+        let before_account_bytes = fs::read(&existing_account).unwrap();
+
+        // 2. Construct a watch URI whose pubkey uses a non-agile scheme (`Ed25519`) paired with
+        //    a `?account=` rotated override so `parse_watch_descriptor_uri` succeeds but
+        //    `encode_account_binding` fails closed.
+        let non_agile_pk = xcr_crypto::PublicKey {
+            scheme: xcr_crypto::SignatureScheme::Ed25519,
+            merkle_root: Hash32::from_bytes([0x55; 32]),
+        };
+        let bad_desc = WatchOnlyDescriptor {
+            account_address: non_agile_pk.to_address(),
+            account_pubkey: non_agile_pk,
+            stealth_view_key: valid_base.stealth_view_key,
+            handle_hint: None,
+        };
+        let bad_uri = format!(
+            "{}?account={}",
+            bad_desc.encode_uri(),
+            xcr_crypto::format_payable_address(&Address::from_bytes([0xB2; 32]))
+        );
+
+        // Overwriting an existing watch file MUST fail BEFORE mutating `<watch_file>` or `.account`.
+        let err_existing = cli_import_watch_descriptor(&existing_watch, &bad_uri).unwrap_err();
+        assert_eq!(err_existing.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            fs::read(&existing_watch).unwrap(),
+            before_watch_bytes,
+            "RC-CORE-3-04: failed ?account= import MUST NOT clobber existing <watch_file>"
+        );
+        assert_eq!(
+            fs::read(&existing_account).unwrap(),
+            before_account_bytes,
+            "RC-CORE-3-04: failed ?account= import MUST NOT clobber existing <watch_file>.account"
+        );
+
+        // Importing to a fresh path MUST fail without leaving any partial `<watch_file>` behind.
+        let err_fresh = cli_import_watch_descriptor(&fresh_watch, &bad_uri).unwrap_err();
+        assert_eq!(err_fresh.kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            !fresh_watch.exists(),
+            "RC-CORE-3-04: failed ?account= import MUST NOT create partial <watch_file>"
+        );
+        assert!(!fresh_account.exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

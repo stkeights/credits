@@ -266,6 +266,11 @@ impl ContractOps {
         self.admit_with_kind(id, encoded, false, None, eligible, now)
     }
 
+    #[cfg(test)]
+    pub(super) fn admit_for_test(&mut self, id: Hash32, encoded: Vec<u8>, eligible: bool) -> bool {
+        self.admit(id, encoded, eligible, Instant::now())
+    }
+
     /// Takes in a full [`xcr_contracts::consensus_tx::ConsensusTx`] envelope, classifying its
     /// priority from `inner_payload` (and any `builder_tip`) while retaining the full outer
     /// envelope bytes untouched.
@@ -547,6 +552,15 @@ impl NodeState {
         let active_epoch = self.consensus.active_epoch;
         let explicit =
             explicit_operation_spenders(&self.config.chain, req, &self.durability.ledger);
+        // [RC-CORE-2-08]: Promote explicit cold-evicted spenders BEFORE `dry_run_operation` opens
+        // its rollback stage so both dry-run and post-dry-run reserve checks see hot accounts.
+        if self.durability.ledger.has_cold_evicted_accounts() && !explicit.is_empty() {
+            let addrs: Vec<Address> = explicit.iter().copied().collect();
+            let _ = self
+                .durability
+                .ledger
+                .promote_cold_accounts_if_needed(&addrs)?;
+        }
         // Whatever the operation touches besides the ledger is given a copy.
         let mut fee_bits = self.settlement.unsettled_fee_bits;
         let mut staged_crp = self.settlement.commit_reveal_pool.clone();
@@ -576,6 +590,16 @@ impl NodeState {
                 });
         let mut spenders = self.durability.ledger.end_spend_guard();
         spenders.extend(explicit);
+        // [RC-CORE-2-08]: `dry_run_operation` rolls back any cold promotion performed inside its
+        // stage; promote all discovered `spenders` now so `select_runnable_seal_ops_with_ctx` and
+        // `contract_ops.rs:647` see hot accounts via `ledger.accounts.get(addr)`.
+        if self.durability.ledger.has_cold_evicted_accounts() && !spenders.is_empty() {
+            let addrs: Vec<Address> = spenders.iter().copied().collect();
+            let _ = self
+                .durability
+                .ledger
+                .promote_cold_accounts_if_needed(&addrs)?;
+        }
         match outcome {
             Err(e) if xcr_wal_store::is_preflight_stop(&e) => Ok(OpCheck::WouldRun { spenders }),
             Err(e)
@@ -728,6 +752,24 @@ impl NodeState {
             self.select_runnable_seal_ops_canonical(&candidate_order, seal_time_unix, true);
         let mut estate_adoptions: Vec<(Address, u64)> = Vec::new();
         let active_epoch = self.consensus.active_epoch;
+        // [RC-CORE-2-08]: Promote cold-evicted legacy/estate owners BEFORE `into_seal_reserves`
+        // inspects `ledger.accounts.get(owner)`.
+        if self.durability.ledger.has_cold_evicted_accounts() {
+            let estate_owners: Vec<Address> = self
+                .durability
+                .ledger
+                .legacy_states
+                .keys()
+                .chain(self.durability.ledger.estate_escrows.keys())
+                .copied()
+                .collect();
+            if !estate_owners.is_empty() {
+                let _ = self
+                    .durability
+                    .ledger
+                    .promote_cold_accounts_if_needed(&estate_owners);
+            }
+        }
         let (ops, reserves) = selected.into_seal_reserves(
             &self.durability.ledger,
             active_epoch,
@@ -767,6 +809,23 @@ impl NodeState {
     ) -> bool {
         let chain = self.config.chain;
         let active_epoch = self.consensus.active_epoch;
+        // [RC-CORE-2-08]: Promote cold-evicted reserved accounts and estate/legacy owners BEFORE
+        // `verify_canonical_seal_reserves_with_ctx` inspects `ledger.accounts`.
+        if self.durability.ledger.has_cold_evicted_accounts() {
+            let mut to_promote: Vec<Address> = reserves
+                .account_nonce_pins
+                .iter()
+                .map(|&(a, _)| a)
+                .collect();
+            to_promote.extend(self.durability.ledger.legacy_states.keys().copied());
+            to_promote.extend(self.durability.ledger.estate_escrows.keys().copied());
+            if !to_promote.is_empty() {
+                let _ = self
+                    .durability
+                    .ledger
+                    .promote_cold_accounts_if_needed(&to_promote);
+            }
+        }
         verify_canonical_seal_reserves_with_ctx(
             self,
             &chain,

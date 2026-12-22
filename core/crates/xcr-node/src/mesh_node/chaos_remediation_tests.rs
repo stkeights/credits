@@ -109,6 +109,7 @@ fn make_established_peer(
         last_hello_sent: hello.map(|_| last_heard),
         since: last_heard,
         outbound,
+        v4_inbound_flight4_pending: false,
     }
 }
 
@@ -1348,6 +1349,7 @@ fn c2_c5_restarted_peer_receives_hello_reply_immediately_after_rehandshake() {
             last_hello_sent: Some(now),
             since: now,
             outbound: true,
+            v4_inbound_flight4_pending: false,
         },
     ));
 
@@ -1373,6 +1375,7 @@ fn c2_c5_restarted_peer_receives_hello_reply_immediately_after_rehandshake() {
             last_hello_sent: None,
             since: now2,
             outbound: false,
+            v4_inbound_flight4_pending: false,
         },
     ));
     assert!(node_b.admit_established_session(
@@ -1391,6 +1394,7 @@ fn c2_c5_restarted_peer_receives_hello_reply_immediately_after_rehandshake() {
             last_hello_sent: None,
             since: now2,
             outbound: true,
+            v4_inbound_flight4_pending: false,
         },
     ));
 

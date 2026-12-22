@@ -615,15 +615,220 @@ impl PersistentLedger {
         Ok(())
     }
 
+    /// Collects canonical WAL bond-refund records
+    /// (`WalRecord::SetStateBondLockWithOwner { locked_bond_bits: 0 }` +
+    /// `WalRecord::UpsertAccount` / `WalRecord::Archive(ArchiveRecord::Snapshot)`) for all closed
+    /// contracts eligible for pruning at `(now_unix, htlc_preimage_grace_secs)` that hold a
+    /// non-zero owner-bound state bond (`DA-P4-HIGH-02`, `RC-CORE-1-02`).
+    ///
+    /// Matches `xcr_state_transition::fee_market::prune_closed_contracts_with_bond_refunds`
+    /// predicates and iteration order bit-for-bit (zero consensus predicate drift between
+    /// `xcr-core` and `xcr-protocol`), and transparently promotes any cold-evicted bond owners
+    /// from [`crate::DiskStateStore`] before constructing account update records.
+    ///
+    /// Does NOT write WAL records or mutate `state_merkle_root()` directly — callers may pass the
+    /// returned records into `append_batch`, an open WAL commit group (`SealCommitTx`), or
+    /// `EpochSealCommitPlan`'s `extra_wal_records`.
+    ///
+    /// Returns `(wal_records, total_refunded_bond_bits)`.
+    pub fn collect_prune_closed_contracts_bond_refund_records(
+        &mut self,
+        now_unix: u64,
+        htlc_preimage_grace_secs: u64,
+    ) -> io::Result<(Vec<WalRecord>, u128)> {
+        if self.engine.state().state_bond_locks.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let retention = xcr_state::CLOSED_CONTRACT_RETENTION_SECS;
+        let prunable_bonded: Vec<(Hash32, Address, u128)> = {
+            let state = self.engine.state();
+            let mut ids: Vec<Hash32> = Vec::new();
+            for (&id, h) in &state.htlcs {
+                if h.status != 0
+                    && now_unix >= h.expiry_unix.saturating_add(htlc_preimage_grace_secs)
+                {
+                    ids.push(id);
+                }
+            }
+            for (&id, ch) in &state.pay_channels {
+                if ch.closed && now_unix >= ch.expiry_unix.saturating_add(retention) {
+                    ids.push(id);
+                }
+            }
+            for (&id, sv) in &state.script_vaults {
+                if sv.spent {
+                    ids.push(id);
+                }
+            }
+            for (&id, gp) in &state.group_pledges {
+                if gp.status != 0 && now_unix >= gp.deadline_unix.saturating_add(retention) {
+                    ids.push(id);
+                }
+            }
+            for (&id, mp) in &state.milestone_pledges {
+                if mp.status != 0 && now_unix >= mp.deadline_unix.saturating_add(retention) {
+                    ids.push(id);
+                }
+            }
+            for (&id, ord) in &state.book_orders {
+                if ord.closed || ord.remaining_units == 0 {
+                    ids.push(id);
+                }
+            }
+            for (&id, d) in &state.drops {
+                if d.remaining_claims == 0 {
+                    ids.push(id);
+                }
+            }
+            for (&id, hp) in &state.held_payments {
+                if hp.closed {
+                    ids.push(id);
+                }
+            }
+            for (&id, cs) in &state.cancellable_sends {
+                if cs.status != 0 {
+                    ids.push(id);
+                }
+            }
+            for (&id, oa) in &state.offline_allowances {
+                if oa.closed {
+                    ids.push(id);
+                }
+            }
+            for (&id, rm) in &state.recurring_mandates {
+                if rm.closed {
+                    ids.push(id);
+                }
+            }
+            let mut seen_ids: BTreeSet<Hash32> = BTreeSet::new();
+            ids.into_iter()
+                .filter(|id| seen_ids.insert(*id))
+                .filter_map(|obj_id| {
+                    state
+                        .locked_state_bond_with_owner(&obj_id)
+                        .filter(|&(_, bits)| bits > 0)
+                        .map(|(owner, bits)| (obj_id, owner, bits))
+                })
+                .collect()
+        };
+
+        if prunable_bonded.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+
+        if self.has_cold_evicted_accounts() {
+            let cold_owners: Vec<Address> = prunable_bonded
+                .iter()
+                .map(|&(_, owner, _)| owner)
+                .filter(|owner| !self.engine.state().accounts.contains_key(owner))
+                .collect();
+            if !cold_owners.is_empty() {
+                self.promote_cold_accounts(&cold_owners)?;
+            }
+        }
+
+        let mut total_refunded_bits = 0u128;
+        let mut records: Vec<WalRecord> = Vec::with_capacity(prunable_bonded.len() * 2);
+        let mut running_accounts: BTreeMap<Address, StoredAccount> = BTreeMap::new();
+        let mut running_stubs: BTreeMap<Address, xcr_state::ArchivedAccountStub> = BTreeMap::new();
+        {
+            let state = self.engine.state();
+            for (obj_id, owner, bond_bits) in prunable_bonded {
+                let amt = Amount::from_bits(bond_bits);
+                if let Some(mut existing) = running_accounts
+                    .get(&owner)
+                    .cloned()
+                    .or_else(|| state.accounts.get(&owner).cloned())
+                {
+                    let Some(next_bal) = existing.state.balance.checked_add(amt) else {
+                        continue;
+                    };
+                    existing.state.balance = next_bal;
+                    records.push(WalRecord::SetStateBondLockWithOwner {
+                        object_id: obj_id,
+                        owner,
+                        locked_bond_bits: 0,
+                    });
+                    records.push(WalRecord::UpsertAccount {
+                        address: owner,
+                        public_key: existing.public_key,
+                        state: existing.state.clone(),
+                    });
+                    running_accounts.insert(owner, existing);
+                    total_refunded_bits = total_refunded_bits.saturating_add(bond_bits);
+                } else if let Some(mut stub) = running_stubs
+                    .get(&owner)
+                    .copied()
+                    .or_else(|| state.archived_stubs.get(&owner).copied())
+                {
+                    let Some(next_archived) = stub.archived_bits.checked_add(bond_bits) else {
+                        continue;
+                    };
+                    stub.archived_bits = next_archived;
+                    records.push(WalRecord::SetStateBondLockWithOwner {
+                        object_id: obj_id,
+                        owner,
+                        locked_bond_bits: 0,
+                    });
+                    records.push(WalRecord::Archive(ArchiveRecord::Snapshot {
+                        roots: Vec::new(),
+                        stubs: vec![(owner, stub)],
+                    }));
+                    running_stubs.insert(owner, stub);
+                    total_refunded_bits = total_refunded_bits.saturating_add(bond_bits);
+                }
+            }
+        }
+
+        Ok((records, total_refunded_bits))
+    }
+
+    /// Appends canonical WAL bond-refund records for eligible closed contracts into the currently
+    /// open atomic WAL group (`has_open_group() == true`), BEFORE `commit_group()` (`DA-P4-HIGH-02`,
+    /// `RC-CORE-1-02`).
+    ///
+    /// Fails closed with [`io::ErrorKind::InvalidInput`] if no WAL group is open. Does NOT evict
+    /// closed contract RAM maps prior to commit so aborting/rolling back the open WAL group
+    /// restores state bit-for-bit via `LedgerUndoLog`; pair with strictly root-preserving
+    /// post-commit [`Self::prune_closed_contracts_ram_only`].
+    ///
+    /// Returns `(refunded_contract_count, total_refunded_bond_bits)`.
+    pub fn append_prune_closed_contracts_bond_refunds_into_open_group(
+        &mut self,
+        now_unix: u64,
+        htlc_preimage_grace_secs: u64,
+    ) -> io::Result<(usize, u128)> {
+        if !self.engine.has_open_group() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot append pre-commit contract bond refunds without an open WAL group",
+            ));
+        }
+        let (records, total_refunded_bits) = self
+            .collect_prune_closed_contracts_bond_refund_records(
+                now_unix,
+                htlc_preimage_grace_secs,
+            )?;
+        let refunded_contracts = records.len() / 2;
+        if !records.is_empty() {
+            self.append_batch(records)?;
+        }
+        Ok((refunded_contracts, total_refunded_bits))
+    }
+
     /// Refunds any owner-bound locked state bonds on closed contracts eligible for pruning at
     /// `(now_unix, htlc_preimage_grace_secs)` by emitting canonical WAL records
     /// (`WalRecord::SetStateBondLockWithOwner { locked_bond_bits: 0 }` + `WalRecord::UpsertAccount`
     /// or `WalRecord::Archive(ArchiveRecord::Snapshot)`), then prunes closed non-consensus
     /// contract metadata while strictly preserving `free_transfers_used_today` (`DA-P4-HIGH-02`,
-    /// `EX-05`).
+    /// `EX-05`, `RC-CORE-1-02`).
     ///
-    /// When no prunable closed contract holds a non-zero owner-bound state bond, emits zero WAL
-    /// records and preserves `state_merkle_root()` and `state_commitment_true_384()` bit-for-bit.
+    /// Works BOTH inside an open WAL group (`has_open_group() == true`, buffering into the open
+    /// group via [`Self::append_batch`]) AND standalone (writing+syncing via [`Self::append_batch`]).
+    /// Never call post-commit after a seal commit; use
+    /// [`Self::append_prune_closed_contracts_bond_refunds_into_open_group`] pre-commit +
+    /// [`Self::prune_closed_contracts_ram_only`] post-commit so post-seal hygiene stays 100%
+    /// `state_merkle_root()`-preserving.
     ///
     /// Returns `(evicted_contract_entries, total_refunded_bond_bits)`.
     pub fn prune_closed_contracts_with_bond_refunds(
@@ -631,161 +836,28 @@ impl PersistentLedger {
         now_unix: u64,
         htlc_preimage_grace_secs: u64,
     ) -> io::Result<(usize, u128)> {
-        self.pruned_at_unix = self.pruned_at_unix.max(now_unix);
-
-        let mut total_refunded_bits = 0u128;
-        if !self.engine.state().state_bond_locks.is_empty() {
-            let retention = xcr_state::CLOSED_CONTRACT_RETENTION_SECS;
-            let prunable_bonded: Vec<(Hash32, Address, u128)> = {
-                let state = self.engine.state();
-                let mut ids: Vec<Hash32> = Vec::new();
-                for (&id, h) in &state.htlcs {
-                    if h.status != 0
-                        && now_unix >= h.expiry_unix.saturating_add(htlc_preimage_grace_secs)
-                    {
-                        ids.push(id);
-                    }
-                }
-                for (&id, ch) in &state.pay_channels {
-                    if ch.closed && now_unix >= ch.expiry_unix.saturating_add(retention) {
-                        ids.push(id);
-                    }
-                }
-                for (&id, sv) in &state.script_vaults {
-                    if sv.spent {
-                        ids.push(id);
-                    }
-                }
-                for (&id, gp) in &state.group_pledges {
-                    if gp.status != 0 && now_unix >= gp.deadline_unix.saturating_add(retention) {
-                        ids.push(id);
-                    }
-                }
-                for (&id, mp) in &state.milestone_pledges {
-                    if !mp.is_live() && now_unix >= mp.closed_unix.saturating_add(retention) {
-                        ids.push(id);
-                    }
-                }
-                for (&id, ord) in &state.book_orders {
-                    if ord.closed || ord.remaining_units == 0 {
-                        ids.push(id);
-                    }
-                }
-                for (&id, d) in &state.drops {
-                    if d.remaining_claims == 0 {
-                        ids.push(id);
-                    }
-                }
-                for (&id, hp) in &state.held_payments {
-                    if hp.closed {
-                        ids.push(id);
-                    }
-                }
-                for (&id, cs) in &state.cancellable_sends {
-                    if !cs.is_pending() {
-                        ids.push(id);
-                    }
-                }
-                for (&id, oa) in &state.offline_allowances {
-                    if oa.closed && now_unix >= oa.claims_until_unix.saturating_add(retention) {
-                        ids.push(id);
-                    }
-                }
-                for (&id, rm) in &state.recurring_mandates {
-                    if rm.closed {
-                        ids.push(id);
-                    }
-                }
-                ids.into_iter()
-                    .filter_map(|obj_id| {
-                        state
-                            .locked_state_bond_with_owner(&obj_id)
-                            .map(|(owner, bits)| (obj_id, owner, bits))
-                    })
-                    .collect()
-            };
-
-            if !prunable_bonded.is_empty() {
-                if self.has_cold_evicted_accounts() {
-                    let cold_owners: Vec<Address> = prunable_bonded
-                        .iter()
-                        .map(|&(_, owner, _)| owner)
-                        .filter(|owner| !self.engine.state().accounts.contains_key(owner))
-                        .collect();
-                    if !cold_owners.is_empty() {
-                        self.promote_cold_accounts(&cold_owners)?;
-                    }
-                }
-
-                let mut records: Vec<WalRecord> = Vec::with_capacity(prunable_bonded.len() * 2);
-                let mut running_accounts: BTreeMap<Address, StoredAccount> = BTreeMap::new();
-                let mut running_stubs: BTreeMap<Address, xcr_state::ArchivedAccountStub> =
-                    BTreeMap::new();
-                {
-                    let state = self.engine.state();
-                    for (obj_id, owner, bond_bits) in prunable_bonded {
-                        let amt = Amount::from_bits(bond_bits);
-                        if let Some(mut existing) = running_accounts
-                            .get(&owner)
-                            .cloned()
-                            .or_else(|| state.accounts.get(&owner).cloned())
-                        {
-                            let Some(next_bal) = existing.state.balance.checked_add(amt) else {
-                                continue;
-                            };
-                            existing.state.balance = next_bal;
-                            records.push(WalRecord::SetStateBondLockWithOwner {
-                                object_id: obj_id,
-                                owner,
-                                locked_bond_bits: 0,
-                            });
-                            records.push(WalRecord::UpsertAccount {
-                                address: owner,
-                                public_key: existing.public_key,
-                                state: existing.state.clone(),
-                            });
-                            running_accounts.insert(owner, existing);
-                            total_refunded_bits = total_refunded_bits.saturating_add(bond_bits);
-                        } else if let Some(mut stub) = running_stubs
-                            .get(&owner)
-                            .copied()
-                            .or_else(|| state.archived_stubs.get(&owner).copied())
-                        {
-                            let Some(next_archived) = stub.archived_bits.checked_add(bond_bits)
-                            else {
-                                continue;
-                            };
-                            stub.archived_bits = next_archived;
-                            records.push(WalRecord::SetStateBondLockWithOwner {
-                                object_id: obj_id,
-                                owner,
-                                locked_bond_bits: 0,
-                            });
-                            records.push(WalRecord::Archive(ArchiveRecord::Snapshot {
-                                roots: Vec::new(),
-                                stubs: vec![(owner, stub)],
-                            }));
-                            running_stubs.insert(owner, stub);
-                            total_refunded_bits = total_refunded_bits.saturating_add(bond_bits);
-                        }
-                    }
-                }
-
-                if !records.is_empty() {
-                    self.append_batch(records)?;
-                }
-            }
+        let (records, total_refunded_bits) = self
+            .collect_prune_closed_contracts_bond_refund_records(
+                now_unix,
+                htlc_preimage_grace_secs,
+            )?;
+        if !records.is_empty() {
+            self.append_batch(records)?;
         }
-
         let evicted = self.prune_closed_contracts_ram_only(now_unix, htlc_preimage_grace_secs);
         Ok((evicted, total_refunded_bits))
     }
 
-    fn prune_closed_contracts_ram_only(
+    /// Strictly root-preserving RAM-only eviction of settled/expired closed non-consensus contract
+    /// metadata (`EX-05`, `RC-CORE-1-02`). Emits zero WAL records, skips any closed contract still
+    /// holding a non-zero state bond, strictly preserves `free_transfers_used_today`, and asserts
+    /// bit-identical `state_merkle_root()` and `state_commitment_true_384()`.
+    pub fn prune_closed_contracts_ram_only(
         &mut self,
         now_unix: u64,
         htlc_preimage_grace_secs: u64,
     ) -> usize {
+        self.pruned_at_unix = self.pruned_at_unix.max(now_unix);
         #[cfg(debug_assertions)]
         let (root_before, wide_before) = (
             self.engine.state().state_merkle_root(),
@@ -806,41 +878,35 @@ impl PersistentLedger {
             debug_assert_eq!(
                 self.engine.state().state_merkle_root(),
                 root_before,
-                "EX-05: prune_closed_contracts must preserve state_merkle_root() bit-for-bit"
+                "EX-05: prune_closed_contracts_ram_only must preserve state_merkle_root() bit-for-bit"
             );
             debug_assert_eq!(
                 self.engine.state().state_commitment_true_384(),
                 wide_before,
-                "EX-05: prune_closed_contracts must preserve state_commitment_true_384() bit-for-bit"
+                "EX-05: prune_closed_contracts_ram_only must preserve state_commitment_true_384() bit-for-bit"
             );
         }
         evicted
     }
 
-    /// Evicts settled/expired closed contract metadata from hot RAM, refunding any owner-bound
-    /// state bonds via WAL-persisted [`Self::prune_closed_contracts_with_bond_refunds`]
-    /// (`DA-P4-HIGH-02`) while strictly preserving `free_transfers_used_today` (`EX-05`,
-    /// `Boundary Audit P0.2`, `WAL Audit M-5`).
+    /// Strictly root-preserving RAM-only eviction of settled/expired closed non-consensus contract
+    /// metadata (`EX-05`, `Boundary Audit P0.2`, `WAL Audit M-5`, `RC-CORE-1-02`).
+    ///
+    /// Emits zero WAL records and NEVER mutates `free_transfers_used_today`, `state_tree`,
+    /// `state_merkle_root()`, or `state_commitment_true_384()`. Closed contracts carrying a
+    /// non-zero state bond remain retained until their bond is refunded via WAL-durable
+    /// [`Self::append_prune_closed_contracts_bond_refunds_into_open_group`] or
+    /// [`Self::prune_closed_contracts_with_bond_refunds`].
     ///
     /// Expired `free_transfers_used_today` slots are pruned ONLY via WAL-atomic
     /// `WalRecord::PruneFreeTransfersBeforeDay` inside `xcr-protocol`'s
-    /// `EpochSealCommitPlan::commit_into`, NEVER unlogged in RAM!
-    ///
-    /// Callers that need explicit I/O error propagation on bond-refund WAL commits should prefer
-    /// [`Self::prune_closed_contracts_with_bond_refunds`].
+    /// `EpochSealCommitPlan::commit_into`, NEVER unlogged in RAM.
     pub fn prune_closed_contracts(
         &mut self,
         now_unix: u64,
         htlc_preimage_grace_secs: u64,
     ) -> usize {
-        if self.engine.is_preflight() {
-            self.pruned_at_unix = self.pruned_at_unix.max(now_unix);
-            return self.prune_closed_contracts_ram_only(now_unix, htlc_preimage_grace_secs);
-        }
-        match self.prune_closed_contracts_with_bond_refunds(now_unix, htlc_preimage_grace_secs) {
-            Ok((evicted, _)) => evicted,
-            Err(_) => self.prune_closed_contracts_ram_only(now_unix, htlc_preimage_grace_secs),
-        }
+        self.prune_closed_contracts_ram_only(now_unix, htlc_preimage_grace_secs)
     }
 
     /// Serializes every contract, archival, shielded-pool, and extension subsystem into canonical
@@ -1059,10 +1125,12 @@ impl PersistentLedger {
 
         // Closed contracts go at the time the node last pruned them, which is a seal's time:
         // the node's own clock must not decide what the ledger holds.
-        let _ = self.prune_closed_contracts_with_bond_refunds(
+        // `EX-05` / `RC-CORE-1-02`: WAL compaction MUST remain strictly root-preserving and NEVER
+        // emit consensus-mutating bond-refund WAL records or change `state_merkle_root()`.
+        let _ = self.prune_closed_contracts_ram_only(
             self.pruned_at_unix,
             xcr_state::HTLC_PREIMAGE_GRACE_SECS,
-        )?;
+        );
 
         let floor_bps = self.engine.state().legacy_supply_floor_bps;
         let floor_from_epoch = self.engine.state().legacy_supply_floor_from_epoch;

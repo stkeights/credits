@@ -214,6 +214,7 @@ with zipfile.ZipFile(zip_path, "r") as zf:
     infos = zf.infolist()
     if not infos:
         sys.exit("empty zip archive")
+    validated = []
     for info in infos:
         raw = info.filename
         if not raw or "\x00" in raw or "\\" in raw:
@@ -238,13 +239,13 @@ with zipfile.ZipFile(zip_path, "r") as zf:
             sys.exit(f"duplicate zip entry rejected: {raw!r}")
         seen_paths.add(norm)
         if info.is_dir():
-            target = os.path.realpath(os.path.join(dest_dir, *norm.split("/")))
-            if target != dest_dir and not target.startswith(dest_dir + os.sep):
-                sys.exit(f"zip directory escapes target root: {raw!r}")
-            os.makedirs(target, exist_ok=True)
-            continue
+            sys.exit(f"unexpected entries in console Windows zip: {sorted(seen_paths)!r}")
         if info.file_size > max_total_bytes:
             sys.exit(f"zip entry exceeds size cap: {raw!r}")
+        validated.append((info, raw, norm))
+    if seen_paths != {"xcr-console.exe"}:
+        sys.exit(f"unexpected entries in console Windows zip: {sorted(seen_paths)!r}")
+    for info, raw, norm in validated:
         target_parts = norm.split("/")
         parent = (
             os.path.realpath(os.path.join(dest_dir, *target_parts[:-1]))

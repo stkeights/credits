@@ -84,6 +84,11 @@ pub(super) struct EstablishedPeer {
     /// This node dialled the peer (it answered our handshake), rather than the peer dialling
     /// us. Only such peers can become anchors ([`super::anchors`]).
     pub(super) outbound: bool,
+    /// True for inbound Handshake V4 sessions admitted on Flight 3 whose Flight-4 `ResponderAuth`
+    /// has not yet been confirmed by a decrypted `Hello` (`RC-CORE-2-05`). Prevents Flight-4
+    /// packet loss from poisoning `hello_backoff` for 10 minutes even after the 15 s
+    /// `v4_responder_auth_cache` TTL expires.
+    pub(super) v4_inbound_flight4_pending: bool,
 }
 
 /// How long a new session may go without the peer's `Hello`. Until it arrives nothing else the

@@ -1714,6 +1714,7 @@ fn rb3_med_01_quorum_vote_request_rejects_empty_sig_ghost_sender_and_budget_exha
             last_hello_sent: Some(now),
             since: now,
             outbound: true,
+            v4_inbound_flight4_pending: false,
         },
     );
 
@@ -2003,6 +2004,7 @@ fn rb3_med_02_handshake_v4_spoofed_flight4_does_not_abort_and_rekey_preserves_v4
             last_hello_sent: Some(hs_clock),
             since: hs_clock,
             outbound: true,
+            v4_inbound_flight4_pending: false,
         },
     );
     let mut rec = xcr_p2p::PeerEndpointRecord {
@@ -2183,6 +2185,7 @@ fn rb3_med_04_da2d_cell_sample_stops_relaying_past_64_samples() {
             last_hello_sent: Some(now),
             since: now,
             outbound: true,
+            v4_inbound_flight4_pending: false,
         },
     );
 
@@ -2390,6 +2393,7 @@ fn rb5_med_02_v4_committee_dial_reconcile_and_nat_endpoint_binding() {
             last_hello_sent: Some(now),
             since: now,
             outbound: true,
+            v4_inbound_flight4_pending: false,
         },
     );
     node_a
@@ -2421,6 +2425,7 @@ fn rb5_med_02_v4_committee_dial_reconcile_and_nat_endpoint_binding() {
             last_hello_sent: Some(now),
             since: now,
             outbound: false,
+            v4_inbound_flight4_pending: false,
         },
     );
     node_a.identity.agile_identity = xcr_crypto::AgilePeerIdentity::from_seed_with_scheme(
@@ -2590,6 +2595,7 @@ fn opposite_direction_rehandshake_preserves_bidirectional_xqf3_fragment_keys() {
             outbound: true,
             since: now,
             last_heard: now,
+            v4_inbound_flight4_pending: false,
         },
     ));
     assert!(node_b.admit_established_session(
@@ -2608,6 +2614,7 @@ fn opposite_direction_rehandshake_preserves_bidirectional_xqf3_fragment_keys() {
             outbound: false,
             since: now,
             last_heard: now,
+            v4_inbound_flight4_pending: false,
         },
     ));
 
@@ -2634,6 +2641,7 @@ fn opposite_direction_rehandshake_preserves_bidirectional_xqf3_fragment_keys() {
             outbound: false,
             since: now2,
             last_heard: now2,
+            v4_inbound_flight4_pending: false,
         },
     ));
     // Simulate B starting fresh (or rekeying) with `outbound = true`.
@@ -2655,6 +2663,7 @@ fn opposite_direction_rehandshake_preserves_bidirectional_xqf3_fragment_keys() {
             outbound: true,
             since: now2,
             last_heard: now2,
+            v4_inbound_flight4_pending: false,
         },
     ));
     assert!(

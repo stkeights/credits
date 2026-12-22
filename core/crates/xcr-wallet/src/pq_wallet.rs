@@ -72,7 +72,6 @@ use xcr_crypto::omr::{
     PvwClueKey, RecoveredMessage,
 };
 #[cfg(test)]
-#[cfg(test)]
 use xcr_crypto::wallet_derivation::try_seal_pool_scan_cache;
 pub use xcr_crypto::wallet_derivation::{
     POOL_FVK_PREFIX as FVK_PREFIX, POOL_IVK_PREFIX as IVK_PREFIX, POOL_KEYS_TAG,

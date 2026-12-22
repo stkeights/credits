@@ -398,35 +398,69 @@ impl NodeState {
             .retain_live_sidecar_indices(|addr| utxos.get(addr).is_some_and(|amt| !amt.is_zero()));
     }
 
-    /// Periodic online compaction for `stealth_memos.bin`, `stealth_v3_meta.bin`, and
-    /// `stealth_directory.bin` (`DA-C3 F-06`): reclaims spent/evicted/duplicate space on disk
-    /// without restarting the node and without discarding live entries evicted past `max_hot`.
+    /// Periodic non-blocking online compaction for `stealth_memos.bin`, `stealth_v3_meta.bin`, and
+    /// `stealth_directory.bin` (`DA-C3 F-06`, `RC-CORE-2-06`): offloads heavy multi-GB disk
+    /// rewrites onto the single bounded [`stealth_store::StealthSidecarCompactor`] worker thread
+    /// and merges concurrent tail appends atomically on completion without ever stalling the main
+    /// consensus event loop.
     pub(super) fn maybe_compact_stealth_sidecars_online(&mut self) {
         self.maybe_compact_stealth_sidecars_with_min_bytes(
             stealth_store::STEALTH_ONLINE_COMPACT_MIN_BYTES,
         );
     }
 
-    pub(super) fn maybe_compact_stealth_sidecars_with_min_bytes(&mut self, min_file_bytes: u64) {
+    pub(super) fn drain_stealth_sidecar_compaction(&mut self) -> bool {
         let utxos = &self.durability.ledger.stealth_utxos;
         self.durability
-            .stealth_log
-            .maybe_compact_sidecars_online(min_file_bytes, |addr| {
+            .stealth_compactor
+            .drain_completed(&mut self.durability.stealth_log, |addr| {
                 utxos.get(addr).is_some_and(|amt| !amt.is_zero())
-            });
+            })
+    }
+
+    pub(super) fn maybe_compact_stealth_sidecars_with_min_bytes(&mut self, min_file_bytes: u64) {
+        let _ = self.drain_stealth_sidecar_compaction();
+        let (memos_snap, v3_snap) = self
+            .durability
+            .stealth_log
+            .online_compaction_targets(min_file_bytes);
         let dir_path = self.config.cfg.data_dir.join(STEALTH_DIRECTORY_FILE);
-        if let Ok(dir_len) = xcr_durable_fs::open_regular_nofollow(&dir_path)
+        let directory_snapshot = xcr_durable_fs::open_regular_nofollow(&dir_path)
             .and_then(|f| f.metadata().map(|m| m.len()))
-        {
-            let live_dir_bytes = (self.durability.stealth_directory.len() as u64)
-                .saturating_mul(STEALTH_META_ADDRESS_BYTES as u64);
-            if dir_len >= min_file_bytes && dir_len > live_dir_bytes.saturating_mul(2) {
-                compact_stealth_directory(
-                    &self.config.cfg.data_dir,
-                    &self.durability.stealth_directory,
-                );
-            }
+            .ok()
+            .and_then(|dir_len| {
+                let live_dir_bytes = (self.durability.stealth_directory.len() as u64)
+                    .saturating_mul(STEALTH_META_ADDRESS_BYTES as u64);
+                (dir_len >= min_file_bytes && dir_len > live_dir_bytes.saturating_mul(2)).then(
+                    || {
+                        xcr_state::disk_formats::encode_stealth_directory(
+                            &self.durability.stealth_directory,
+                        )
+                    },
+                )
+            });
+        if memos_snap.is_none() && v3_snap.is_none() && directory_snapshot.is_none() {
+            return;
         }
+        let memos_target =
+            memos_snap.map(|len| (len, self.durability.stealth_log.memos_index_cap()));
+        let v3_target = v3_snap.map(|len| (len, self.durability.stealth_log.v3_meta_index_cap()));
+        // `BTreeMap` iterates in strictly sorted `Address` order so `binary_search` works in
+        // `O(log N)` on the background thread with zero sort or `HashSet` overhead.
+        let live_addrs_sorted: Vec<Address> = self
+            .durability
+            .ledger
+            .stealth_utxos
+            .iter()
+            .filter_map(|(&addr, amt)| (!amt.is_zero()).then_some(addr))
+            .collect();
+        let _ = self.durability.stealth_compactor.schedule_if_idle(
+            self.config.cfg.data_dir.clone(),
+            memos_target,
+            v3_target,
+            directory_snapshot,
+            live_addrs_sorted,
+        );
     }
 
     /// Promotes any short-TTL pending P2P gossip announcements whose `one_time_address` has now
@@ -1043,14 +1077,17 @@ impl NodeState {
     /// Handles peer `ClientRpcResponse` frames:
     /// - Rejects unencrypted external `StealthAddressLookup` replies (`M-3`): peers with an
     ///   established Noise session MUST reply encrypted over `P2pEncryptedMesh`.
-    /// - Accepts rate-limited `RecursiveCheckpoint` replies (`DA-C3 F-05`) and cryptographically
-    ///   verifies the Suite-`0x04` STARK proof against locally-trusted consensus-committed
-    ///   `trusted_rpo_committee_roots` before storing or compacting `seal_chain`.
+    /// - Accepts `RecursiveCheckpoint` replies (`DA-C3 F-05`, `RC-CORE-2-01`) STRICTLY from an
+    ///   established authenticated peer session (`hello.is_some()`), matching and consuming an
+    ///   outstanding in-flight `pending_recursive_checkpoint_reqs` entry, skipping duplicates in
+    ///   `O(1)`, and offloading Suite-`0x04` STARK verification to the cooldown-gated background
+    ///   worker so the main consensus event loop can NEVER be stalled.
     pub(super) fn on_peer_rpc_response(
         &mut self,
         src: SocketAddr,
         frame: WireFrame,
     ) -> io::Result<Flow> {
+        const RECURSIVE_CP_REQ_TTL: Duration = Duration::from_secs(30);
         let Some(resp) = NodeRpcResponse::decode(&frame.payload) else {
             return Ok(Flow::Continue);
         };
@@ -1063,19 +1100,66 @@ impl NodeState {
             }
             NodeRpcResponse::RecursiveCheckpoint {
                 found: true,
+                from_epoch,
+                to_epoch,
                 checkpoint_bytes,
                 ..
-            } if !checkpoint_bytes.is_empty()
-                && checkpoint_bytes.len() <= xcr_p2p::rpc::MAX_RECURSIVE_CHECKPOINT_BYTES
-                && !self.durability.trusted_rpo_committee_roots.is_empty()
-                && self
+            } => {
+                let now = Instant::now();
+                let canon_src = xcr_p2p::canonical_peer_addr(src);
+                // 1. Require an established, authenticated (`Hello`-completed) peer session!
+                let authenticated_peer = self
                     .peers
-                    .p2p_request_budget
-                    .allow_request(src, Instant::now()) =>
-            {
-                let _ = self
+                    .sessions
+                    .get(&src)
+                    .or_else(|| self.peers.sessions.get(&canon_src))
+                    .is_some_and(|p| p.hello.is_some());
+                if !authenticated_peer {
+                    return Ok(Flow::Continue);
+                }
+                // 2. Prune expired in-flight requests and consume the matching outstanding request
+                //    so unsolicited or duplicate replies are rejected in `O(1)`.
+                self.peers
+                    .pending_recursive_checkpoint_reqs
+                    .retain(|_, sent_at| {
+                        now.saturating_duration_since(*sent_at) < RECURSIVE_CP_REQ_TTL
+                    });
+                let solicited = self
+                    .peers
+                    .pending_recursive_checkpoint_reqs
+                    .remove(&(src, from_epoch))
+                    .or_else(|| {
+                        self.peers
+                            .pending_recursive_checkpoint_reqs
+                            .remove(&(canon_src, from_epoch))
+                    })
+                    .is_some();
+                if !solicited {
+                    return Ok(Flow::Continue);
+                }
+                // 3. Enforce wire size bounds, trusted root presence, rate budget, and `O(1)`
+                //    duplicate-anchor skip BEFORE offloading STARK verify to the background worker!
+                if checkpoint_bytes.is_empty()
+                    || checkpoint_bytes.len() > xcr_p2p::rpc::MAX_RECURSIVE_CHECKPOINT_BYTES
+                    || self.durability.trusted_rpo_committee_roots.is_empty()
+                    || !self.peers.p2p_request_budget.allow_request(src, now)
+                {
+                    return Ok(Flow::Continue);
+                }
+                let target_to = (to_epoch > 0).then_some(to_epoch);
+                if self
                     .durability
-                    .ingest_verified_recursive_checkpoint(checkpoint_bytes);
+                    .seal_chain
+                    .find_recursive_checkpoint_anchor(from_epoch, target_to)
+                    .is_some()
+                {
+                    return Ok(Flow::Continue);
+                }
+                let _ = self.durability.enqueue_remote_recursive_checkpoint_verify(
+                    from_epoch,
+                    checkpoint_bytes,
+                    now,
+                );
             }
             _ => {}
         }

@@ -180,6 +180,8 @@ pub(super) fn release_known_work_grace() -> (u64, u64) {
 }
 
 pub(in crate::mesh_node) use catch_up::detect_seal_state_divergence;
+#[cfg(test)]
+pub(in crate::mesh_node) use judging::SealBody;
 pub(in crate::mesh_node) use judging::{SealPlace, epoch_interval_ms, header_of};
 use judging::{Verdict, *};
 use known_work::*;
@@ -190,15 +192,15 @@ pub(in crate::mesh_node) struct SealRound {
     /// Pure Sans-I/O write-before-send anti-equivocation guard backing `seal_votes.bin`.
     pub(in crate::mesh_node) vote_guard: SealVoteSafetyGuard,
     /// Whether this node has begun voting (its own epoch timer has run out).
-    started: bool,
-    bodies: BTreeMap<Hash32, SealBody>,
+    pub(in crate::mesh_node) started: bool,
+    pub(in crate::mesh_node) bodies: BTreeMap<Hash32, SealBody>,
     /// Seals whose shares did not verify.
-    rejected: BTreeSet<Hash32>,
+    pub(in crate::mesh_node) rejected: BTreeSet<Hash32>,
     /// Proposals held until this node has seen the fees they settle, holds the contract
     /// operations they list, and has applied the payments their reserves count.
     awaiting_fees: Vec<SealProposal>,
     /// Proposals (round and seal) already checked and passed on to peers.
-    relayed: BTreeSet<(u32, Hash32)>,
+    pub(in crate::mesh_node) relayed: BTreeSet<(u32, Hash32)>,
     timers: Vec<(Instant, u32, SealStep)>,
     /// While datagrams are waiting unread, a due timer is held until this instant instead of
     /// firing. The packet read happens after this pass, so firing immediately would time out a
@@ -219,7 +221,7 @@ pub(in crate::mesh_node) struct SealRound {
     complained: BTreeSet<Hash32>,
     /// Signed leader proposals received before this validator's epoch seal window opened or for a
     /// future round (`NODE-02`), buffered without side effects (`<= 1` per round).
-    deferred_proposals: BTreeMap<u32, (SocketAddr, P2pMessage)>,
+    pub(in crate::mesh_node) deferred_proposals: BTreeMap<u32, (SocketAddr, P2pMessage)>,
 }
 
 impl SealRound {

@@ -98,92 +98,11 @@ pub fn linux_o_nofollow_for_arch(arch: &str) -> Option<i32> {
 #[cfg(unix)]
 pub use xcr_durable_fs::unix_o_nofollow;
 
-/// Platform `O_NONBLOCK` flag for `OpenOptionsExt::custom_flags` on Unix so opening a path that
-/// was raced with a FIFO never hangs.
+/// Canonical platform `O_NONBLOCK` flag for `OpenOptionsExt::custom_flags` on Unix so opening a
+/// path that was raced with a FIFO never hangs (`RC-CORE-1-05`), re-exported from
+/// [`xcr_durable_fs::unix_o_nonblock`].
 #[cfg(unix)]
-pub const fn unix_o_nonblock() -> Option<i32> {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        Some(0x0004)
-    }
-    #[cfg(any(
-        target_os = "illumos",
-        target_os = "solaris",
-        all(
-            any(target_os = "linux", target_os = "android"),
-            any(target_arch = "mips", target_arch = "mips64")
-        )
-    ))]
-    {
-        Some(0x0080)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "sparc", target_arch = "sparc64")
-    ))]
-    {
-        Some(0x4000)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "s390x",
-            target_arch = "m68k",
-            target_arch = "loongarch64"
-        )
-    ))]
-    {
-        Some(0x0800)
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        target_os = "illumos",
-        target_os = "solaris",
-        all(
-            any(target_os = "linux", target_os = "android"),
-            any(
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_arch = "sparc",
-                target_arch = "sparc64",
-                target_arch = "x86",
-                target_arch = "x86_64",
-                target_arch = "arm",
-                target_arch = "aarch64",
-                target_arch = "riscv32",
-                target_arch = "riscv64",
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-                target_arch = "s390x",
-                target_arch = "m68k",
-                target_arch = "loongarch64"
-            )
-        )
-    )))]
-    {
-        None
-    }
-}
+pub use xcr_durable_fs::unix_o_nonblock;
 
 #[cfg(unix)]
 const fn unix_private_open_flags() -> Option<i32> {

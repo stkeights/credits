@@ -93,8 +93,9 @@ pub use executor::{
 pub use held_payments::refund_expired_held_payments;
 pub use hygiene::{
     ConsensusExcludedAccounts, DEFAULT_HYGIENE_MAX_HOT_ACCOUNTS, PostSealHygieneConfig,
-    PostSealHygieneReport, archive_dormant_root_only_batches, archive_dormant_root_only_consensus,
-    evict_cold_accounts, has_eligible_retired_pool_eras, promote_cold_accounts_for_seal_execution,
+    PostSealHygieneReport, append_pre_commit_contract_bond_refunds_into_wal,
+    archive_dormant_root_only_batches, archive_dormant_root_only_consensus, evict_cold_accounts,
+    has_eligible_retired_pool_eras, promote_cold_accounts_for_seal_execution,
     promote_cold_accounts_for_seal_sweeps, run_post_seal_hygiene, run_post_seal_hygiene_consensus,
     tidy_ledger_after_seal_consensus_only,
 };

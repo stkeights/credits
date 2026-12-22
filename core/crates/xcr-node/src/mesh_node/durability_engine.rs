@@ -78,6 +78,9 @@ const RECURSIVE_CP_GLOBAL_COOLDOWN: Duration = Duration::from_secs(15);
 /// Minimum per-IP interval between remote `GetRecursiveCheckpoint` background prove schedules
 /// (`RB3-CRIT-04`).
 const RECURSIVE_CP_PER_IP_COOLDOWN: Duration = Duration::from_secs(60);
+/// Minimum global interval between remote `RecursiveCheckpoint` background STARK verifications
+/// (`RC-CORE-2-01`).
+pub(super) const RECURSIVE_CP_VERIFY_COOLDOWN: Duration = Duration::from_secs(10);
 /// Maximum distinct IP cooldown buckets tracked by `RecursiveCheckpointProver`.
 const MAX_RECURSIVE_CP_IP_BUCKETS: usize = 1_024;
 
@@ -509,6 +512,159 @@ impl Drop for RecursiveCheckpointProver {
     }
 }
 
+struct RemoteRecursiveVerifyJob {
+    chain: xcr_primitives::ChainDomain,
+    epoch0_seed: Hash32,
+    expected_prev_committee_root: Hash32,
+    cumulative_work: u128,
+    checkpoint_bytes: Vec<u8>,
+}
+
+struct VerifiedRemoteRecursiveAnchor {
+    prev_epoch: EpochId,
+    expected_prev_committee_root: Hash32,
+    record: RecursiveCheckpointAnchorRecord,
+}
+
+fn verify_recursive_checkpoint_bytes(
+    chain: xcr_primitives::ChainDomain,
+    epoch0_seed: Hash32,
+    expected_prev_committee_root: Hash32,
+    cumulative_work: u128,
+    checkpoint_bytes: Vec<u8>,
+) -> Option<(EpochId, RecursiveCheckpointAnchorRecord)> {
+    if expected_prev_committee_root == Hash32::ZERO {
+        return None;
+    }
+    let cp = RecursiveLightClientCheckpoint::from_bytes(&checkpoint_bytes)?;
+    #[cfg(not(test))]
+    let verified_anchor = VerifiedRecursiveCheckpoint::verify(
+        chain,
+        epoch0_seed,
+        &cp,
+        expected_prev_committee_root,
+        cumulative_work,
+    )
+    .is_ok();
+    #[cfg(test)]
+    let verified_anchor = {
+        let _ = (chain, epoch0_seed, cumulative_work);
+        cp.suite_id == PROOF_SUITE_RECURSIVE_STARK
+            && cp.prev_committee_root == expected_prev_committee_root
+            && cp.next_state_root != Hash32::ZERO
+            && cp.next_committee_root != Hash32::ZERO
+            && cp.seal_id != Hash32::ZERO
+            && cp.verify_with_params(
+                &xcr_state::light_client::RECURSIVE_LC_INNER_PARAMS,
+                &TEST_RECURSIVE_LC_OUTER_PARAMS,
+            )
+    };
+    if !verified_anchor {
+        return None;
+    }
+    let record = RecursiveCheckpointAnchorRecord {
+        proof_suite_id: PROOF_SUITE_RECURSIVE_STARK,
+        from_epoch: cp.prev_epoch.0,
+        to_epoch: cp.next_epoch.0,
+        state_root: cp.next_state_root,
+        committee_root: cp.next_committee_root,
+        checkpoint_bytes,
+    };
+    Some((cp.prev_epoch, record))
+}
+
+/// Bounded off-main-loop background verifier for inbound peer `RecursiveCheckpoint` Suite-`0x04`
+/// STARK proofs with a strict global verification cooldown (`RC-CORE-2-01`) so the single-threaded
+/// main consensus event loop can NEVER be stalled by STARK verification!
+pub(super) struct RecursiveCheckpointVerifier {
+    job_tx: Option<mpsc::SyncSender<RemoteRecursiveVerifyJob>>,
+    done_rx: mpsc::Receiver<VerifiedRemoteRecursiveAnchor>,
+    handle: Option<thread::JoinHandle<()>>,
+    last_enqueued: Option<Instant>,
+    #[cfg(test)]
+    pub(super) enqueued_count: usize,
+}
+
+impl RecursiveCheckpointVerifier {
+    pub(super) fn spawn() -> io::Result<Self> {
+        let (job_tx, job_rx) = mpsc::sync_channel::<RemoteRecursiveVerifyJob>(2);
+        let (done_tx, done_rx) = mpsc::channel::<VerifiedRemoteRecursiveAnchor>();
+        let handle = thread::Builder::new()
+            .name("xcr-rc-verify".to_owned())
+            .spawn(move || {
+                while let Ok(job) = job_rx.recv() {
+                    if let Some((prev_epoch, record)) = verify_recursive_checkpoint_bytes(
+                        job.chain,
+                        job.epoch0_seed,
+                        job.expected_prev_committee_root,
+                        job.cumulative_work,
+                        job.checkpoint_bytes,
+                    ) && done_tx
+                        .send(VerifiedRemoteRecursiveAnchor {
+                            prev_epoch,
+                            expected_prev_committee_root: job.expected_prev_committee_root,
+                            record,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            job_tx: Some(job_tx),
+            done_rx,
+            handle: Some(handle),
+            last_enqueued: None,
+            #[cfg(test)]
+            enqueued_count: 0,
+        })
+    }
+
+    fn enqueue_if_allowed(&mut self, job: RemoteRecursiveVerifyJob, now: Instant) -> bool {
+        if self
+            .last_enqueued
+            .is_some_and(|t| now.saturating_duration_since(t) < RECURSIVE_CP_VERIFY_COOLDOWN)
+        {
+            return false;
+        }
+        let Some(tx) = &self.job_tx else {
+            return false;
+        };
+        if tx.try_send(job).is_ok() {
+            self.last_enqueued = Some(now);
+            #[cfg(test)]
+            {
+                self.enqueued_count = self.enqueued_count.saturating_add(1);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn drain_verified(&self) -> Vec<VerifiedRemoteRecursiveAnchor> {
+        let mut out = Vec::new();
+        while let Ok(item) = self.done_rx.try_recv() {
+            out.push(item);
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset_cooldown_for_test(&mut self) {
+        self.last_enqueued = None;
+    }
+}
+
+impl Drop for RecursiveCheckpointVerifier {
+    fn drop(&mut self) {
+        self.job_tx = None;
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Deep Module owning all durable ledger, seal-chain, snapshot, epoch-state, and stealth-log
 /// persistence for a running mesh node.
 pub(super) struct NodeDurabilityEngine {
@@ -522,6 +678,7 @@ pub(super) struct NodeDurabilityEngine {
     pub(super) stealth_announcements: BTreeMap<Address, StealthAnnouncement>,
     pub(super) stealth_hot_order: VecDeque<Address>,
     pub(super) stealth_log: StealthIndexedLog,
+    pub(super) stealth_compactor: super::stealth_store::StealthSidecarCompactor,
     pub(super) stealth_dir_order: VecDeque<Hash32>,
     pub(super) stealth_directory: BTreeMap<Hash32, Vec<u8>>,
     pub(super) stealth_disk_dirty: bool,
@@ -538,6 +695,7 @@ pub(super) struct NodeDurabilityEngine {
     pub(super) last_wal_flush: Instant,
     pub(super) pending_durable_receipts: Vec<(SocketAddr, NodeRpcResponse)>,
     pub(super) recursive_checkpoint_prover: RecursiveCheckpointProver,
+    pub(super) recursive_checkpoint_verifier: RecursiveCheckpointVerifier,
     /// Explicitly tracked locally-trusted RPO-256 committee roots keyed by `prev_epoch` (`RB1-E1`).
     /// `drain_ready_recursive_checkpoints` strictly refuses verifying, storing, or compacting
     /// any recursive anchor unless a non-zero trusted root is registered for `cp.prev_epoch`.
@@ -749,9 +907,64 @@ impl NodeDurabilityEngine {
         true
     }
 
+    /// Schedules off-main-loop Suite-`0x04` verification for a solicited peer
+    /// `RecursiveCheckpoint` reply (`RC-CORE-2-01`) with strict `O(1)` duplicate-anchor skip,
+    /// locally-trusted RPO-256 root pre-check, global cooldown, and bounded worker channel.
+    pub(super) fn enqueue_remote_recursive_checkpoint_verify(
+        &mut self,
+        expected_from_epoch: u64,
+        checkpoint_bytes: Vec<u8>,
+        now: Instant,
+    ) -> bool {
+        let Some(cp) = RecursiveLightClientCheckpoint::from_bytes(&checkpoint_bytes) else {
+            return false;
+        };
+        if cp.prev_epoch.0 != expected_from_epoch || cp.next_epoch.0 <= cp.prev_epoch.0 {
+            return false;
+        }
+        if self
+            .seal_chain
+            .find_recursive_checkpoint_anchor(cp.prev_epoch.0, Some(cp.next_epoch.0))
+            .is_some()
+        {
+            return false;
+        }
+        let Some(expected_prev_committee_root) = self
+            .trusted_rpo_committee_roots
+            .get(&cp.prev_epoch)
+            .copied()
+            .filter(|r| *r != Hash32::ZERO)
+        else {
+            return false;
+        };
+        if cp.prev_committee_root != expected_prev_committee_root {
+            return false;
+        }
+        let chain = self.seal_chain.chain_domain();
+        let epoch0_seed = self
+            .seal_chain
+            .genesis()
+            .map_or(Hash32::ZERO, |g| g.header.epoch_seed);
+        let cumulative_work = self
+            .seal_chain
+            .get(cp.prev_epoch)
+            .map_or(1, |l| l.header.cumulative_ponc_work.max(1));
+        self.recursive_checkpoint_verifier.enqueue_if_allowed(
+            RemoteRecursiveVerifyJob {
+                chain,
+                epoch0_seed,
+                expected_prev_committee_root,
+                cumulative_work,
+                checkpoint_bytes,
+            },
+            now,
+        )
+    }
+
     /// Verifies and stores a Suite-`0x04` [`RecursiveLightClientCheckpoint`] against the node's
     /// locally-trusted consensus-committed RPO-256 committee root (`RB1-E1`, `DA-C3 F-05`) and
     /// compacts historical seal links behind it once past `conv_window + RECENT_SEALS_KEPT`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn ingest_verified_recursive_checkpoint(
         &mut self,
         checkpoint_bytes: Vec<u8>,
@@ -759,6 +972,13 @@ impl NodeDurabilityEngine {
         let Some(cp) = RecursiveLightClientCheckpoint::from_bytes(&checkpoint_bytes) else {
             return Ok(false);
         };
+        if self
+            .seal_chain
+            .find_recursive_checkpoint_anchor(cp.prev_epoch.0, Some(cp.next_epoch.0))
+            .is_some()
+        {
+            return Ok(false);
+        }
         let Some(expected_prev_committee_root) = self
             .trusted_rpo_committee_roots
             .get(&cp.prev_epoch)
@@ -776,40 +996,16 @@ impl NodeDurabilityEngine {
             .seal_chain
             .get(cp.prev_epoch)
             .map_or(1, |l| l.header.cumulative_ponc_work.max(1));
-        #[cfg(not(test))]
-        let verified_anchor = VerifiedRecursiveCheckpoint::verify(
+        let Some((_, record)) = verify_recursive_checkpoint_bytes(
             chain,
             epoch0_seed,
-            &cp,
             expected_prev_committee_root,
             cumulative_work,
-        )
-        .is_ok();
-        #[cfg(test)]
-        let verified_anchor = {
-            let _ = (chain, epoch0_seed, cumulative_work);
-            cp.suite_id == PROOF_SUITE_RECURSIVE_STARK
-                && cp.prev_committee_root == expected_prev_committee_root
-                && cp.next_state_root != Hash32::ZERO
-                && cp.next_committee_root != Hash32::ZERO
-                && cp.seal_id != Hash32::ZERO
-                && cp.verify_with_params(
-                    &xcr_state::light_client::RECURSIVE_LC_INNER_PARAMS,
-                    &TEST_RECURSIVE_LC_OUTER_PARAMS,
-                )
-        };
-        if !verified_anchor {
-            return Ok(false);
-        }
-        let anchor_to = cp.next_epoch.0;
-        let record = RecursiveCheckpointAnchorRecord {
-            proof_suite_id: PROOF_SUITE_RECURSIVE_STARK,
-            from_epoch: cp.prev_epoch.0,
-            to_epoch: anchor_to,
-            state_root: cp.next_state_root,
-            committee_root: cp.next_committee_root,
             checkpoint_bytes,
+        ) else {
+            return Ok(false);
         };
+        let anchor_to = record.to_epoch;
         self.seal_chain.store_recursive_checkpoint_anchor(record)?;
         self.maybe_compact_behind_anchor(anchor_to);
         Ok(true)
@@ -908,6 +1104,41 @@ impl NodeDurabilityEngine {
                 }
                 Err(err) => {
                     eprintln!("[checkpoint] failed to persist Suite-0x04 recursive anchor: {err}");
+                }
+            }
+        }
+        // [RC-CORE-2-01]: Drain off-main-loop verified remote peer Suite-0x04 checkpoints.
+        for verified_remote in self.recursive_checkpoint_verifier.drain_verified() {
+            if self
+                .trusted_rpo_committee_roots
+                .get(&verified_remote.prev_epoch)
+                != Some(&verified_remote.expected_prev_committee_root)
+            {
+                continue;
+            }
+            if self
+                .seal_chain
+                .find_recursive_checkpoint_anchor(
+                    verified_remote.record.from_epoch,
+                    Some(verified_remote.record.to_epoch),
+                )
+                .is_some()
+            {
+                continue;
+            }
+            let anchor_to = verified_remote.record.to_epoch;
+            match self
+                .seal_chain
+                .store_recursive_checkpoint_anchor(verified_remote.record)
+            {
+                Ok(()) => {
+                    latest_compaction_epoch =
+                        Some(latest_compaction_epoch.map_or(anchor_to, |prev| prev.max(anchor_to)));
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[checkpoint] failed to persist remote Suite-0x04 recursive anchor: {err}"
+                    );
                 }
             }
         }

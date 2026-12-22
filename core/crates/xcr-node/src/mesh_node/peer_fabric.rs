@@ -174,6 +174,13 @@ pub(super) struct PeerFabric {
     pub(super) relayed_vote_origins: BTreeMap<u64, (SocketAddr, u64, Instant)>,
     pub(super) genesis_proof_served: BTreeMap<SocketAddr, Instant>,
     pub(super) genesis_proof_asked: (Instant, usize),
+    /// Bounded in-flight outbound `GetRecursiveCheckpoint` requests keyed by `(peer_socket,
+    /// from_epoch)` with 30 s TTL (`RC-CORE-2-01`) so unsolicited or replayed `RecursiveCheckpoint`
+    /// replies are rejected in `O(1)` before any STARK verification!
+    pub(super) pending_recursive_checkpoint_reqs: BTreeMap<(SocketAddr, u64), Instant>,
+    /// Rotating peer cursor for `GetRecursiveCheckpoint` queries across greeted sessions
+    /// (`RC-CORE-2-01`).
+    pub(super) recursive_checkpoint_peer_cursor: usize,
 }
 
 impl PeerFabric {

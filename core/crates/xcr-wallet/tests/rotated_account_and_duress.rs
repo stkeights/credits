@@ -1550,3 +1550,174 @@ fn da_c4_05_all_ten_rotated_slh_dsa_256s_wallet_flows_verify_end_to_end() {
     srv.join().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rc_core_3_01_cross_wallet_rotated_primary_resolves_per_wallet_handlepins_and_enforces_tofu() {
+    let dir = fresh_temp_dir("rc_core_3_01_rotated_handlepins");
+    let new_wallet_path = dir.join("rotated_new.wallet");
+    let new_wf = WalletFile::new(&new_wallet_path);
+
+    // Create a fresh primary wallet whose Genesis address is `G`, then bind `.accountbinding` to
+    // a cross-wallet canonical account address `C != G` rotated to `SLH-DSA-256s`.
+    let new_master_seed = [0x7Bu8; 32];
+    save_wallet_seed(&new_wf, &new_master_seed).unwrap();
+    let expected_net_seed = cli_keys_seed(&new_master_seed);
+    let genesis_g = xcr_sdk::account_keypair(&expected_net_seed).address();
+    let canonical_c = Address::from_bytes([0xC9; 32]);
+    assert_ne!(canonical_c, genesis_g);
+
+    save_rotated_account_binding(
+        &new_wallet_path,
+        &RotatedAccountBinding {
+            account_address: canonical_c,
+            active_scheme: SignatureScheme::SlhDsa256s,
+            generation: 2,
+        },
+    )
+    .unwrap();
+
+    // Unlocking the rotated primary wallet via `load_wallet_seed_with_role_zeroizing` MUST
+    // register `SEED_ACTIVE_ACCOUNT_WALLETS` BEFORE `SEED_HANDLE_PIN_WALLETS`, so
+    // `registered_handle_pin_wallet_for_addr(&C)` returns `Some(<new_wf>)` (NOT `None`!).
+    let (net_seed, role) = xcr_wallet::load_wallet_seed_with_role_zeroizing(&new_wf).unwrap();
+    assert!(!role.is_decoy());
+    assert_eq!(net_seed.as_bytes(), &expected_net_seed);
+    assert_eq!(
+        xcr_wallet::handles::registered_handle_pin_wallet_for_addr(&canonical_c),
+        Some(new_wallet_path.clone()),
+        "RC-CORE-3-01: rotated primary wallet must be registered in SEED_HANDLE_PIN_WALLETS under C"
+    );
+
+    let real_dave = Address::from_bytes([0xDA; 32]);
+    let spoof_dave = Address::from_bytes([0xEF; 32]);
+    let dave_stealth = xcr_sdk::stealth_keypair(&[0xDA; 32])
+        .meta_address()
+        .to_uri();
+    let serve_spoof = Arc::new(AtomicBool::new(false));
+    let serve_spoof_bg = Arc::clone(&serve_spoof);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let mut ep = DatagramEndpoint::bind_loopback(0xc816, Duration::from_millis(50)).unwrap();
+    let node_addr = ep.local_addr();
+    let srv = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok((src, pkt)) = ep.recv_packet() else {
+                continue;
+            };
+            let Some(NodeRpcRequest::ResolveHandle { name }) =
+                NodeRpcRequest::decode(&pkt.frame.payload)
+            else {
+                continue;
+            };
+            let resp = NodeRpcResponse::HandleResolution {
+                found: true,
+                normalized_name: xcr_sdk::normalize_xcr_handle(&name).unwrap_or(name),
+                owner: if serve_spoof_bg.load(Ordering::SeqCst) {
+                    spoof_dave
+                } else {
+                    real_dave
+                },
+                stealth_uri: dave_stealth.clone(),
+                owner_since_epoch: 1,
+            };
+            let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+        }
+    });
+
+    // Seed-only handle resolution (`check_or_record_seed_handle_tofu_pin`) MUST persist the TOFU
+    // pin into `<new_wf>.handlepins` (NOT global store) and block subsequent key substitution!
+    let resolved = xcr_wallet::cli_resolve_account_address_for_seed(
+        net_seed.as_bytes(),
+        None,
+        "@dave.xcr",
+        node_addr,
+    )
+    .unwrap();
+    assert_eq!(resolved, real_dave);
+    let persisted_pins = xcr_wallet::handles::load_handle_pins(&new_wallet_path).unwrap();
+    assert!(
+        persisted_pins
+            .iter()
+            .any(|p| p.normalized_name == "dave" && p.owner_hex == real_dave.to_hex()),
+        "RC-CORE-3-01: expected @dave.xcr TOFU pin persisted in <new_wf>.handlepins, got {persisted_pins:?}"
+    );
+
+    serve_spoof.store(true, Ordering::SeqCst);
+    assert!(
+        xcr_wallet::cli_resolve_account_address_for_seed(
+            net_seed.as_bytes(),
+            None,
+            "@dave.xcr",
+            node_addr,
+        )
+        .is_err(),
+        "RC-CORE-3-01: <new_wf>.handlepins must block subsequent handle key substitution"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    srv.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rc_core_3_03_rotated_slh_dsa_256s_offline_sign_for_relay_reloads_via_offline_action_load() {
+    use xcr_wallet::offline::{OfflineAction, OfflineCtx, OfflineView, RelayStatus};
+
+    let dir = fresh_temp_dir("rc_core_3_03_offline_reload");
+    let wallet_path = dir.join("rotated_offline.wallet");
+    let wf = WalletFile::new(&wallet_path);
+
+    let master_seed = [0x8Cu8; 32];
+    save_wallet_seed(&wf, &master_seed).unwrap();
+    let net_seed_init = cli_keys_seed(&master_seed);
+    let canonical_addr = Address::from_bytes([0xCA; 32]);
+    save_rotated_account_binding(
+        &wallet_path,
+        &RotatedAccountBinding {
+            account_address: canonical_addr,
+            active_scheme: SignatureScheme::SlhDsa256s,
+            generation: 2,
+        },
+    )
+    .unwrap();
+    let (net_seed, _) = xcr_wallet::load_wallet_seed_with_role_zeroizing(&wf).unwrap();
+    assert_eq!(net_seed.as_bytes(), &net_seed_init);
+
+    let recipient = Address::from_bytes([0xDD; 32]);
+    let ctx = OfflineCtx {
+        seed: Some(*net_seed.as_bytes()),
+        node: "127.0.0.1:9".parse().unwrap(),
+        dir: &dir,
+        network: "practice",
+        now_unix: 1_900_000_000,
+    };
+
+    let mut sign_view = OfflineView::default();
+    xcr_wallet::offline::run(
+        OfflineAction::SignForRelay {
+            to: xcr_crypto::format_payable_address(&recipient),
+            amount: Amount::from_credits(2).unwrap(),
+        },
+        &ctx,
+        &mut sign_view,
+    )
+    .expect("rotated SLH-DSA-256s SignForRelay must succeed");
+    assert!(!sign_view.book_unreadable);
+    let signed_code = sign_view.relay_code.clone().unwrap();
+    assert!(xcr_wallet::offline::read_relay_code(&signed_code.text).is_err());
+
+    // Reloading the offline book via `OfflineAction::Load` MUST NOT return `book_unreadable = true`!
+    let mut reload_view = OfflineView::default();
+    xcr_wallet::offline::run(OfflineAction::Load, &ctx, &mut reload_view)
+        .expect("OfflineAction::Load must succeed");
+    assert!(
+        !reload_view.book_unreadable,
+        "RC-CORE-3-03: rotated SLH-DSA-256s outbox MUST NOT mark OfflineBook unreadable"
+    );
+    assert_eq!(reload_view.outbox.len(), 1);
+    assert_eq!(reload_view.outbox[0].tx_id, signed_code.id);
+    assert_eq!(reload_view.outbox[0].from, canonical_addr);
+    assert_eq!(reload_view.outbox[0].status, RelayStatus::Waiting);
+
+    let _ = fs::remove_dir_all(&dir);
+}

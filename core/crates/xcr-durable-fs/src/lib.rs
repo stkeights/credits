@@ -201,6 +201,122 @@ pub const fn unix_o_nofollow() -> Option<i32> {
     }
 }
 
+/// Returns the Linux/Android `O_NONBLOCK` open flag for a Rust `target_arch` name (`RC-CORE-1-05`).
+///
+/// Verified against Linux kernel `include/uapi/asm-generic/fcntl.h` (`0o4000` = `0x0800`) and
+/// architecture-specific `arch/*/include/uapi/asm/fcntl.h` headers:
+/// - `mips`, `mips64`: `0x0080`.
+/// - `sparc`, `sparc64`: `0x4000`.
+/// - `x86`, `x86_64`, `arm`, `aarch64`, `riscv32`, `riscv64`, `powerpc`, `powerpc64`, `s390x`,
+///   `m68k`, `loongarch64`: `0x0800`.
+pub fn linux_o_nonblock_for_arch(arch: &str) -> Option<i32> {
+    match arch {
+        "mips" | "mips64" => Some(0x0080),
+        "sparc" | "sparc64" => Some(0x4000),
+        "x86" | "x86_64" | "arm" | "aarch64" | "riscv32" | "riscv64" | "powerpc" | "powerpc64"
+        | "s390x" | "m68k" | "loongarch64" => Some(0x0800),
+        _ => None,
+    }
+}
+
+/// Platform `O_NONBLOCK` flag for `OpenOptionsExt::custom_flags` on Unix (`RC-CORE-1-05`) so
+/// opening a path that was raced with a FIFO never hangs `open(O_RDONLY)` / `open(O_WRONLY)`
+/// indefinitely.
+#[cfg(unix)]
+pub const fn unix_o_nonblock() -> Option<i32> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        Some(0x0004)
+    }
+    #[cfg(any(
+        target_os = "illumos",
+        target_os = "solaris",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "mips", target_arch = "mips64")
+        )
+    ))]
+    {
+        Some(0x0080)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        Some(0x4000)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "s390x",
+            target_arch = "m68k",
+            target_arch = "loongarch64"
+        )
+    ))]
+    {
+        Some(0x0800)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64",
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "s390x",
+                target_arch = "m68k",
+                target_arch = "loongarch64"
+            )
+        )
+    )))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+const fn unix_nofollow_nonblock_flags() -> Option<i32> {
+    match (unix_o_nofollow(), unix_o_nonblock()) {
+        (Some(nf), Some(nb)) => Some(nf | nb),
+        (Some(nf), None) => Some(nf),
+        (None, Some(nb)) => Some(nb),
+        (None, None) => None,
+    }
+}
+
 #[cfg(windows)]
 const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 #[cfg(windows)]
@@ -240,8 +356,9 @@ pub fn is_symlink_or_reparse(path: &Path) -> io::Result<bool> {
     Ok(metadata_is_symlink_or_reparse(&meta))
 }
 
-/// Configures `opts` with platform no-follow open flags (`O_NOFOLLOW` on Unix via
-/// [`unix_o_nofollow`]; `FILE_FLAG_OPEN_REPARSE_POINT` on Windows, `DA-C1-5`).
+/// Configures `opts` with platform no-follow open flags (`O_NOFOLLOW | O_NONBLOCK` on Unix via
+/// [`unix_o_nofollow`] and [`unix_o_nonblock`]; `FILE_FLAG_OPEN_REPARSE_POINT` on Windows,
+/// `DA-C1-5`, `RC-CORE-1-05`).
 ///
 /// Because `OpenOptionsExt::custom_flags` replaces any previously configured custom flags on
 /// `opts`, invoke this helper instead of setting separate `custom_flags`, and verify the opened
@@ -250,8 +367,8 @@ pub fn open_options_nofollow(opts: &mut OpenOptions) -> &mut OpenOptions {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        if let Some(nofollow) = unix_o_nofollow() {
-            opts.custom_flags(nofollow);
+        if let Some(flags) = unix_nofollow_nonblock_flags() {
+            opts.custom_flags(flags);
         }
     }
     #[cfg(windows)]
@@ -329,7 +446,8 @@ fn reject_existing_symlink_or_non_regular(
 }
 
 /// Opens an existing regular file at `path` read-only without following symbolic links or
-/// Windows NTFS reparse points (`DA-C1-5`).
+/// Windows NTFS reparse points (`DA-C1-5`), ORing `O_NONBLOCK` on Unix (`RC-CORE-1-05`) so a
+/// raced FIFO can never hang `open(O_RDONLY)` indefinitely.
 ///
 /// Verifies `!is_symlink_or_reparse && is_file()` both before opening (`symlink_metadata`) and
 /// directly on the opened OS file handle (plus `(dev, ino)` parity on Unix).
@@ -337,7 +455,17 @@ pub fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
     reject_existing_symlink_or_non_regular(path, false, "open_regular_nofollow")?;
     let mut opts = OpenOptions::new();
     opts.read(true);
-    open_options_nofollow(&mut opts);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(flags) = unix_nofollow_nonblock_flags() {
+            opts.custom_flags(flags);
+        }
+    }
+    #[cfg(windows)]
+    {
+        open_options_nofollow(&mut opts);
+    }
     let file = opts.open(path)?;
     ensure_opened_regular_file(&file, "open_regular_nofollow")?;
     #[cfg(unix)]
@@ -492,8 +620,8 @@ pub fn sync_path_strict(path: &Path) -> io::Result<()> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.read(true);
-        if let Some(nofollow) = unix_o_nofollow() {
-            opts.custom_flags(nofollow);
+        if let Some(flags) = unix_nofollow_nonblock_flags() {
+            opts.custom_flags(flags);
         }
     }
     #[cfg(windows)]
@@ -1407,6 +1535,45 @@ mod tests {
         assert_eq!(linux_o_nofollow_for_arch("unknown_arch"), None);
     }
 
+    #[test]
+    fn linux_o_nonblock_constants_match_kernel_uapi_headers_rc_core_1_05() {
+        for arch in ["mips", "mips64"] {
+            assert_eq!(
+                linux_o_nonblock_for_arch(arch),
+                Some(0x0080),
+                "wrong O_NONBLOCK for {arch}"
+            );
+        }
+        for arch in ["sparc", "sparc64"] {
+            assert_eq!(
+                linux_o_nonblock_for_arch(arch),
+                Some(0x4000),
+                "wrong O_NONBLOCK for {arch}"
+            );
+        }
+        for arch in [
+            "x86",
+            "x86_64",
+            "arm",
+            "aarch64",
+            "riscv32",
+            "riscv64",
+            "powerpc",
+            "powerpc64",
+            "s390x",
+            "m68k",
+            "loongarch64",
+        ] {
+            assert_eq!(
+                linux_o_nonblock_for_arch(arch),
+                Some(0x0800),
+                "wrong O_NONBLOCK for {arch}"
+            );
+            assert_eq!(Some(0o4000), linux_o_nonblock_for_arch(arch));
+        }
+        assert_eq!(linux_o_nonblock_for_arch("unknown_arch"), None);
+    }
+
     #[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
     #[test]
     fn current_linux_unix_o_nofollow_matches_table() {
@@ -1414,6 +1581,30 @@ mod tests {
             unix_o_nofollow(),
             linux_o_nofollow_for_arch(std::env::consts::ARCH)
         );
+        assert_eq!(
+            unix_o_nonblock(),
+            linux_o_nonblock_for_arch(std::env::consts::ARCH)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_nofollow_includes_o_nonblock_and_refuses_fifo_without_hanging() {
+        if let Some(nb) = unix_o_nonblock() {
+            let combined =
+                unix_nofollow_nonblock_flags().expect("unix flags must include O_NONBLOCK");
+            assert_ne!(combined & nb, 0, "open flags must OR in O_NONBLOCK");
+        }
+        let dir = scratch("fifo_nonblock_rc_core_1_05");
+        let fifo = dir.join("raced.fifo");
+        let status = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if let Ok(st) = status
+            && st.success()
+        {
+            let err = open_regular_nofollow(&fifo).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -268,6 +268,7 @@ impl NodeState {
             let state_ok = if pending.frozen_candidate {
                 Ok(())
             } else {
+                pool_spends::promote_pool_spend_cold_accounts(&mut self.durability.ledger, &spend)?;
                 check_spend(
                     &self.config.chain,
                     &spend,
@@ -380,6 +381,7 @@ impl NodeState {
             );
             return Ok(Flow::Continue);
         }
+        pool_spends::promote_pool_spend_cold_accounts(&mut self.durability.ledger, &spend)?;
         if let Err(why) = check_spend(
             &self.config.chain,
             &spend,
@@ -508,6 +510,7 @@ impl NodeState {
             }
             return Ok(Flow::Continue);
         }
+        pool_spends::promote_pool_spend_cold_accounts(&mut self.durability.ledger, spend)?;
         let min_fee_bits = self.pool_min_fee();
         let max_committee_members = self.config.rules.rules_at(epoch).max_committee_members;
         let ctx = PoolSpendAdmissionCtx {
@@ -733,8 +736,9 @@ impl NodeState {
                     .is_some_and(|(_, c)| c.contains(&spend.id))
             });
             // Cheap `O(1)` pre-check BEFORE queuing STARK verification (`NODE-09`):
-            if !frozen_candidate
-                && check_spend(
+            if !frozen_candidate {
+                pool_spends::promote_pool_spend_cold_accounts(&mut self.durability.ledger, &spend)?;
+                if check_spend(
                     &self.config.chain,
                     &spend,
                     &self.durability.ledger,
@@ -743,8 +747,9 @@ impl NodeState {
                     false,
                 )
                 .is_err()
-            {
-                return Ok(Flow::Continue);
+                {
+                    return Ok(Flow::Continue);
+                }
             }
             if self.settlement.in_flight_pool_spends.len() >= MAX_PENDING_POOL_VERIFY_JOBS
                 || self.count_inflight_pool_jobs_for_source(src) >= MAX_POOL_VERIFY_PER_IP

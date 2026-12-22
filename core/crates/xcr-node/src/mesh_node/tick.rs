@@ -563,6 +563,7 @@ impl NodeState {
         if self.peers.last_maintenance.elapsed() >= Duration::from_millis(75) {
             self.peers.last_maintenance = Instant::now();
             self.durability.drain_ready_recursive_checkpoints();
+            let _ = self.drain_stealth_sidecar_compaction();
             self.flush_private_relay(self.peers.last_maintenance);
             self.flush_gossip_sketches(self.peers.last_maintenance);
             if !self
@@ -818,12 +819,19 @@ impl NodeState {
                 );
             }
         }
-        // [S4-06] / [DA-C3 F-05]: Persist ready Suite-0x04 recursive checkpoint anchors and
-        // compact historical seal links strictly behind verified anchors. If historical links
-        // remain compactable behind a consensus-committed `trusted_rpo_committee_roots` entry that
-        // is not yet anchored locally, request the verified Suite-0x04 checkpoint from a connected
-        // peer so long-lived nodes compact cleanly in production.
+        // [S4-06] / [DA-C3 F-05] / [RC-CORE-2-01]: Persist ready Suite-0x04 recursive checkpoint
+        // anchors and compact historical seal links strictly behind verified anchors. If historical
+        // links remain compactable behind a consensus-committed `trusted_rpo_committee_roots` entry
+        // that is not yet anchored locally, rotate across established authenticated (`Hello`-
+        // completed) peers and track the bounded in-flight request so unsolicited replies are
+        // rejected in `O(1)`.
         self.durability.drain_ready_recursive_checkpoints();
+        const MAX_PENDING_RECURSIVE_CP_REQS: usize = 64;
+        const RECURSIVE_CP_REQ_TTL: Duration = Duration::from_secs(30);
+        let now_rc = Instant::now();
+        self.peers
+            .pending_recursive_checkpoint_reqs
+            .retain(|_, sent_at| now_rc.saturating_duration_since(*sent_at) < RECURSIVE_CP_REQ_TTL);
         if let Some((&rpo_ep, _)) = self
             .durability
             .trusted_rpo_committee_roots
@@ -838,17 +846,40 @@ impl NodeState {
                 .durability
                 .seal_chain
                 .has_compactable_links_before(rpo_ep.0.saturating_add(1), true)
-            && let Some(&peer) = self.peers.sessions.keys().next()
-            && let Ok(payload) = (NodeRpcRequest::GetRecursiveCheckpoint {
-                from_epoch: rpo_ep.0,
-                to_epoch: None,
-            })
-            .try_encode()
         {
-            let _ = self
+            let greeted: Vec<SocketAddr> = self
                 .peers
-                .endpoint
-                .send_1rtt_raw(peer, ChannelTag::ClientRpcRequest, &payload);
+                .sessions
+                .iter()
+                .filter_map(|(&addr, p)| p.hello.is_some().then_some(addr))
+                .collect();
+            if !greeted.is_empty() {
+                let idx = self.peers.recursive_checkpoint_peer_cursor % greeted.len();
+                self.peers.recursive_checkpoint_peer_cursor =
+                    self.peers.recursive_checkpoint_peer_cursor.wrapping_add(1);
+                let peer = greeted[idx];
+                if !self
+                    .peers
+                    .pending_recursive_checkpoint_reqs
+                    .contains_key(&(peer, rpo_ep.0))
+                    && self.peers.pending_recursive_checkpoint_reqs.len()
+                        < MAX_PENDING_RECURSIVE_CP_REQS
+                    && let Ok(payload) = (NodeRpcRequest::GetRecursiveCheckpoint {
+                        from_epoch: rpo_ep.0,
+                        to_epoch: None,
+                    })
+                    .try_encode()
+                {
+                    self.peers
+                        .pending_recursive_checkpoint_reqs
+                        .insert((peer, rpo_ep.0), now_rc);
+                    let _ = self.peers.endpoint.send_1rtt_raw(
+                        peer,
+                        ChannelTag::ClientRpcRequest,
+                        &payload,
+                    );
+                }
+            }
         }
         // [S4-08]: Refresh estimated live network scale for swarm HTTPS wave staggering.
         let estimated_nodes = self.estimate_network_nodes();

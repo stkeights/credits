@@ -257,6 +257,21 @@ impl NodeState {
         // [DA-C3 F-01B]: Promote cold-evicted sender account before fast-pay vote admission.
         let _ = promote_fast_pay_sender_if_needed(&mut self.durability.ledger, tx)
             .map_err(FastPayVoteError::Sink)?;
+        // [RC-CORE-2-03]: Enforce `MAX_EQUIVOCATION_SLOT_HASHES` fail-closed BEFORE persisting or
+        // signing a new fast-pay vote so active anti-equivocation locks are never truncated or
+        // allowed to grow unbounded in RAM!
+        if let Some(slot) = fast_path_slot(tx)
+            && !self.settlement.payment_guards.can_admit_slot(&slot)
+        {
+            self.forget_applied_payment_votes();
+            if !self.settlement.payment_guards.can_admit_slot(&slot) {
+                return Err(FastPayVoteError::Sink(io::Error::other(
+                    "payment guard equivocation slot capacity reached",
+                )));
+            }
+        }
+        let signer_pk = xcr_state_transition::fast_pay::SenderKey::of(tx, &self.durability.ledger)
+            .map(|k| k.public_key);
         let min_fee_bits = self.fast_pay_min_fee_bits();
         let day = xcr_state_transition::day_index(self.consensus.seal.last_seal_time_unix);
         let frozen_accounts = self
@@ -300,14 +315,17 @@ impl NodeState {
             },
             sign_vote,
         )?;
-        self.settlement.payment_guards.record_persisted_lock(
-            persisted.lock_slot(),
-            payment_guards::LockedPayment {
-                tx: tx.clone(),
-                value_commitment: *value_commitment,
-                bulletproof_672: bulletproof_672.to_vec(),
-            },
-        );
+        self.settlement
+            .payment_guards
+            .record_persisted_lock_with_signer(
+                persisted.lock_slot(),
+                payment_guards::LockedPayment {
+                    tx: tx.clone(),
+                    value_commitment: *value_commitment,
+                    bulletproof_672: bulletproof_672.to_vec(),
+                },
+                signer_pk,
+            );
         self.tidy_locked_payments_if_needed();
         Ok(persisted)
     }

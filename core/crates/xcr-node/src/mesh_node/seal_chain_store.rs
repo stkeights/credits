@@ -144,23 +144,71 @@ fn bundle_archive_path(seg_dir: &Path, addr: &Address) -> PathBuf {
         .join(name)
 }
 
+fn parse_archive_bundle_filename(name: &str) -> Option<Address> {
+    let hex = name.strip_suffix(".bin")?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut bytes = [0u8; 32];
+    for (i, slot) in bytes.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(Address::from_bytes(bytes))
+}
+
 fn persist_single_bundle_to_archive(
     seg_dir: &Path,
     addr: &Address,
     bundle: &HybridKeyBundle,
 ) -> io::Result<()> {
-    let path = bundle_archive_path(seg_dir, addr);
-    if matches!(xcr_durable_fs::is_symlink_or_reparse(&path), Ok(true)) {
+    // [RC-CORE-2-10]: Verify `bundle_address(bundle) == *addr` BEFORE writing so mismatched or
+    // forged entries can never pollute the disk archive!
+    if bundle_address(bundle) != *addr {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "refusing to follow symlink in validator_bundles archive",
+            "validator bundle address mismatch",
+        ));
+    }
+    let bytes = addr.as_bytes();
+    let bucket = format!("{:02x}", bytes[0]);
+    let archive_root = seg_dir.join(VALIDATOR_BUNDLES_ARCHIVE_DIR);
+    let bucket_dir = archive_root.join(&bucket);
+    let path = bundle_archive_path(seg_dir, addr);
+    // [RC-CORE-2-10]: Refuse symlinks/reparse points on BOTH parent directories (`validator_bundles`
+    // and `validator_bundles/<aa>`) AND target file BEFORE `create_dir_all` / `replace_file_durably`!
+    for check in [&archive_root, &bucket_dir, &path] {
+        if matches!(xcr_durable_fs::is_symlink_or_reparse(check), Ok(true)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to follow symlink or reparse point in validator_bundles archive: {}",
+                    check.display()
+                ),
+            ));
+        }
+    }
+    if archive_root.exists() && !archive_root.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "validator_bundles archive root is not a directory",
+        ));
+    }
+    if bucket_dir.exists() && !bucket_dir.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "validator_bundles bucket path is not a directory",
         ));
     }
     if path.exists() {
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    fs::create_dir_all(&bucket_dir)?;
+    // Re-check bucket dir after creation against concurrent swap before writing.
+    if matches!(xcr_durable_fs::is_symlink_or_reparse(&bucket_dir), Ok(true)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to follow symlinked validator_bundles bucket directory",
+        ));
     }
     let encoded = encode_single_bundle(bundle)?;
     xcr_durable_fs::replace_file_durably(&path, &encoded)
@@ -1824,7 +1872,9 @@ impl SealChainStore {
     }
 
     /// Compacts historical seal/handover entries strictly behind a verified Suite-`0x04`
-    /// recursive checkpoint anchor so Year-1,000 chain sync stays `< 1 MB` (`[S2-EXIST-5]`).
+    /// recursive checkpoint anchor so Year-1,000 chain sync stays `< 1 MB` (`[S2-EXIST-5]`),
+    /// and garbage-collects unreferenced on-disk `validator_bundles/<aa>/<hex>.bin` archive files
+    /// so 1,000 years of validator churn stays bounded on disk (`RC-CORE-2-10`).
     pub(super) fn compact_behind_recursive_anchor(
         &mut self,
         anchor_to_epoch: u64,
@@ -1844,7 +1894,108 @@ impl SealChainStore {
         if !keep_genesis && anchor_to_epoch > 0 {
             self.genesis_link = None;
         }
+        // [RC-CORE-2-10]: Collect every validator address referenced by surviving hot links,
+        // genesis link, surviving on-disk `seg_log` records, and preserved release anchors, then
+        // GC obsolete bundles from both RAM (`bundles`) and `validator_bundles/<aa>/<hex>.bin`.
+        let referenced = self.collect_referenced_bundle_addresses();
+        self.bundles.retain(|addr, _| referenced.contains(addr));
+        self.bundles_order
+            .retain(|addr| self.bundles.contains_key(addr));
         self.bound_validator_bundles();
+        let _ = self.persist_bundles();
+        let _ = self.gc_unreferenced_bundle_archive_files(&referenced);
+        Ok(removed)
+    }
+
+    fn collect_referenced_bundle_addresses(&self) -> BTreeSet<Address> {
+        let mut referenced = BTreeSet::new();
+        if let Some(g) = &self.genesis_link {
+            for (addr, _, _) in &g.next_committee {
+                referenced.insert(*addr);
+            }
+        }
+        for link in self.hot_links.values() {
+            for (addr, _, _) in &link.next_committee {
+                referenced.insert(*addr);
+            }
+        }
+        for (prev, anchor) in &self.preserved_release_anchors {
+            for (addr, _, _) in &prev.next_committee {
+                referenced.insert(*addr);
+            }
+            for (addr, _, _) in &anchor.next_committee {
+                referenced.insert(*addr);
+            }
+        }
+        for ep in self.retained_epochs() {
+            if self.hot_links.contains_key(&ep) || (ep == 0 && self.genesis_link.is_some()) {
+                continue;
+            }
+            if let Some((link, _)) = self.load_record_from_seg(ep) {
+                for (addr, _, _) in &link.next_committee {
+                    referenced.insert(*addr);
+                }
+            }
+        }
+        referenced
+    }
+
+    fn gc_unreferenced_bundle_archive_files(
+        &self,
+        referenced: &BTreeSet<Address>,
+    ) -> io::Result<usize> {
+        let archive_root = self.seg_dir.join(VALIDATOR_BUNDLES_ARCHIVE_DIR);
+        if matches!(
+            xcr_durable_fs::is_symlink_or_reparse(&archive_root),
+            Ok(true)
+        ) {
+            return Ok(0);
+        }
+        let entries = match fs::read_dir(&archive_root) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        let mut removed = 0usize;
+        for bucket_entry in entries.flatten() {
+            let bucket_path = bucket_entry.path();
+            if matches!(
+                xcr_durable_fs::is_symlink_or_reparse(&bucket_path),
+                Ok(true)
+            ) || !bucket_path.is_dir()
+            {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(&bucket_path) else {
+                continue;
+            };
+            let mut remaining_in_bucket = 0usize;
+            for file_entry in files.flatten() {
+                let file_path = file_entry.path();
+                if matches!(xcr_durable_fs::is_symlink_or_reparse(&file_path), Ok(true)) {
+                    remaining_in_bucket += 1;
+                    continue;
+                }
+                let Some(name) = file_entry.file_name().to_str().map(str::to_owned) else {
+                    remaining_in_bucket += 1;
+                    continue;
+                };
+                if let Some(addr) = parse_archive_bundle_filename(&name)
+                    && !referenced.contains(&addr)
+                {
+                    if fs::remove_file(&file_path).is_ok() {
+                        removed = removed.saturating_add(1);
+                    } else {
+                        remaining_in_bucket += 1;
+                    }
+                } else {
+                    remaining_in_bucket += 1;
+                }
+            }
+            if remaining_in_bucket == 0 {
+                let _ = fs::remove_dir(&bucket_path);
+            }
+        }
         Ok(removed)
     }
 

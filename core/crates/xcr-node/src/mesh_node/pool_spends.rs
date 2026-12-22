@@ -94,6 +94,24 @@ pub(crate) fn current_note_root(ledger: &PersistentLedger) -> Option<Hash32> {
     xcr_state_transition::pool_spends::current_note_root(ledger)
 }
 
+/// Promotes any cold-evicted withdrawal destination or legacy-sweep account referenced by `spend`
+/// back into hot RAM before `check_spend` / `admit_and_persist_vote` / `build_list` (`RC-CORE-2-08`).
+pub(super) fn promote_pool_spend_cold_accounts(
+    ledger: &mut PersistentLedger,
+    spend: &PoolSpend,
+) -> io::Result<()> {
+    if !ledger.has_cold_evicted_accounts() {
+        return Ok(());
+    }
+    if let Some(w) = &spend.tx.withdrawal {
+        let _ = ledger.promote_cold_account_if_needed(&w.to)?;
+    }
+    if let Some(ls) = &spend.tx.legacy_sweep {
+        let _ = ledger.promote_cold_account_if_needed(&ls.account)?;
+    }
+    Ok(())
+}
+
 /// The checks a member makes before it votes, and every node again when a seal applies the
 /// spend, against the ledger as the seal that opened the epoch left it.
 pub(crate) fn check_spend(
@@ -246,12 +264,19 @@ impl PoolSpendBook {
 
     /// Records, on disk, that this member has begun voting on the seal of `epoch`: it votes for
     /// no more spends of that epoch. Called before any seal vote is decided on.
+    ///
+    /// [RC-CORE-2-09]: Clears `cached_signed_votes` and `cached_vote_order` once `seal_began` is
+    /// recorded so no cached vote reply can ever bypass the `seal_began` cutoff!
     pub(crate) fn begin_seal(&mut self, epoch: EpochId) -> io::Result<()> {
         if self.vote_state.votes_epoch == epoch && self.vote_state.seal_began {
+            self.cached_signed_votes.clear();
+            self.cached_vote_order.clear();
             return Ok(());
         }
         let mut sink = PoolSpendVoteFileSink(self.data_dir.as_deref());
         self.vote_state.begin_seal_and_persist(epoch, &mut sink)?;
+        self.cached_signed_votes.clear();
+        self.cached_vote_order.clear();
         Ok(())
     }
 
@@ -297,23 +322,30 @@ impl PoolSpendBook {
     }
 
     /// Returns this validator's already-signed cached pool-spend vote for `(epoch, spend_id)` in
-    /// `O(1)` (`DA-C3 F-03`).
+    /// `O(1)` (`DA-C3 F-03`), strictly enforcing the `seal_began` cutoff (`RC-CORE-2-09`).
     pub(crate) fn cached_signed_vote(
         &self,
         epoch: EpochId,
         spend_id: &Hash32,
     ) -> Option<&CachedPoolVote> {
+        if self.vote_state.votes_epoch == epoch && self.vote_state.seal_began {
+            return None;
+        }
         self.cached_signed_votes.get(&(epoch, *spend_id))
     }
 
     /// Caches this validator's signed vote for `(epoch, spend_id)` under a strict FIFO cap
-    /// (`MAX_CACHED_POOL_VOTES`), clearing stale entries from earlier epochs (`DA-C3 F-03`).
+    /// (`MAX_CACHED_POOL_VOTES`), clearing stale entries from earlier epochs (`DA-C3 F-03`) and
+    /// refusing to populate entries after `begin_seal(epoch)` (`RC-CORE-2-09`).
     pub(crate) fn cache_signed_vote(
         &mut self,
         epoch: EpochId,
         spend_id: Hash32,
         vote: CachedPoolVote,
     ) {
+        if self.vote_state.votes_epoch == epoch && self.vote_state.seal_began {
+            return;
+        }
         if self
             .cached_vote_order
             .front()

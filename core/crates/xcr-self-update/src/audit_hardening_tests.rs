@@ -4042,6 +4042,72 @@ fn authority_chain_persistence_fails_closed_and_seal_ext_rejects_embedded_xcrc()
         "ONLY the genuine framed XCRC commitment may be accepted"
     );
 
+    // 2d. `RC-CORE-1-03`: Canonical 40-byte `XCRR` structured TLV (`encode_rpo_committee_root_ext_tlv`)
+    //     coexists cleanly with `XCRC` in BOTH orders (`[XCRR][XCRC]` and `[XCRC][XCRR]`, plus
+    //     with `XCRP`), while truncated TLVs and length-overflow TLVs still fail closed!
+    let rpo_root = Hash32([0x5a; 32]);
+    let xcrr_tlv = xcr_wire_protocol::p2p::encode_rpo_committee_root_ext_tlv(rpo_root);
+    let xcrc_rec = ck_before_anchor.seal_extension_commitment();
+
+    // `[XCRR (40B)][XCRC (36B)]`
+    let mut xcrr_then_xcrc = xcrr_tlv.to_vec();
+    xcrr_then_xcrc.extend_from_slice(&xcrc_rec);
+    let (comm_d, hdr_d, cert_d) = test_certified_seal_header(&chain_domain, 203, xcrr_then_xcrc);
+    assert_eq!(
+        xcr_wire_protocol::p2p::extract_rpo_committee_root_ext(&hdr_d),
+        Some(rpo_root)
+    );
+    let got_d = verifier
+        .register_verified_seal_checkpoint_commitment(&hdr_d, &cert_d, &chain_domain, &comm_d)
+        .expect("certified seal header verifies");
+    assert_eq!(
+        got_d,
+        vec![real_digest],
+        "[XCRR (40B)][XCRC (36B)] must extract XCRC cleanly"
+    );
+
+    // `[XCRC (36B)][XCRR (40B)]`
+    let mut xcrc_then_xcrr = xcrc_rec.to_vec();
+    xcrc_then_xcrr.extend_from_slice(&xcrr_tlv);
+    let (comm_e, hdr_e, cert_e) = test_certified_seal_header(&chain_domain, 204, xcrc_then_xcrr);
+    assert_eq!(
+        xcr_wire_protocol::p2p::extract_rpo_committee_root_ext(&hdr_e),
+        Some(rpo_root)
+    );
+    let got_e = verifier
+        .register_verified_seal_checkpoint_commitment(&hdr_e, &cert_e, &chain_domain, &comm_e)
+        .expect("certified seal header verifies");
+    assert_eq!(
+        got_e,
+        vec![real_digest],
+        "[XCRC (36B)][XCRR (40B)] must extract XCRC cleanly"
+    );
+
+    // Truncated trailing TLV and u32::MAX overflow length fail closed (`vec![]`).
+    let mut truncated_tlv = xcrc_rec.to_vec();
+    truncated_tlv.extend_from_slice(&xcrr_tlv[..20]);
+    let (comm_f, hdr_f, cert_f) = test_certified_seal_header(&chain_domain, 205, truncated_tlv);
+    assert!(
+        verifier
+            .register_verified_seal_checkpoint_commitment(&hdr_f, &cert_f, &chain_domain, &comm_f)
+            .expect("certified seal header verifies")
+            .is_empty(),
+        "truncated trailing TLV must fail closed"
+    );
+
+    let mut overflow_tlv = Vec::new();
+    overflow_tlv.extend_from_slice(b"XFOO");
+    overflow_tlv.extend_from_slice(&u32::MAX.to_le_bytes());
+    overflow_tlv.extend_from_slice(&xcrc_rec);
+    let (comm_g, hdr_g, cert_g) = test_certified_seal_header(&chain_domain, 206, overflow_tlv);
+    assert!(
+        verifier
+            .register_verified_seal_checkpoint_commitment(&hdr_g, &cert_g, &chain_domain, &comm_g)
+            .expect("certified seal header verifies")
+            .is_empty(),
+        "length-overflow TLV must fail closed"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 

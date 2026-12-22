@@ -128,6 +128,7 @@ fn make_established_peer(
         last_hello_sent: hello.map(|_| now),
         since: now,
         outbound,
+        v4_inbound_flight4_pending: false,
     }
 }
 

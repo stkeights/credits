@@ -55,24 +55,24 @@ use xcr_epoch_kernel::seal::{
 };
 
 /// A proposed seal whose shares have all been verified.
-pub(super) struct SealBody {
+pub(in crate::mesh_node) struct SealBody {
     /// The first signed proposal seen for these contents.
-    pub(super) proposal: SealProposal,
-    pub(super) time_unix: u64,
+    pub(in crate::mesh_node) proposal: SealProposal,
+    pub(in crate::mesh_node) time_unix: u64,
     /// The contract operations the seal runs, in order.
-    pub(super) ops: Vec<Hash32>,
+    pub(in crate::mesh_node) ops: Vec<Hash32>,
     /// The Accounts and stealth outputs those operations may spend from, as they must stand
     /// when the operations run.
-    pub(super) reserves: SealReserves,
-    pub(super) settled_fees: Amount,
-    pub(super) shares: SealShares,
-    pub(super) verified: VerifiedSeal,
+    pub(in crate::mesh_node) reserves: SealReserves,
+    pub(in crate::mesh_node) settled_fees: Amount,
+    pub(in crate::mesh_node) shares: SealShares,
+    pub(in crate::mesh_node) verified: VerifiedSeal,
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) authors: BTreeMap<Address, AuthorShares>,
+    pub(in crate::mesh_node) authors: BTreeMap<Address, AuthorShares>,
     /// What the seal's id commits to, its outcome as this node computed it included.
-    pub(super) header: SealHeader,
+    pub(in crate::mesh_node) header: SealHeader,
     /// The committee the seal elects for the next epoch.
-    pub(super) next_committee: QuorumCommittee,
+    pub(in crate::mesh_node) next_committee: QuorumCommittee,
 }
 
 impl SealBody {

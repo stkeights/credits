@@ -733,6 +733,11 @@ impl NodeSwarmUpdater {
         if self.refuses_releases {
             return Err(REFUSING_RELEASES.to_owned());
         }
+        if let Err(err) = self.latch_custodian_sunset(active_epoch) {
+            return Err(format!(
+                "failed persisting custodian sunset state at epoch {active_epoch}: {err}"
+            ));
+        }
         let mut checkpoint = ReleaseAuthorityCheckpoint::from_text(text)
             .ok_or_else(|| "malformed release authority checkpoint".to_owned())?;
         let root = *self.chain.root();
@@ -808,6 +813,11 @@ impl NodeSwarmUpdater {
     ) -> Result<bool, String> {
         if self.refuses_releases {
             return Err(REFUSING_RELEASES.to_owned());
+        }
+        if let Err(err) = self.latch_custodian_sunset(active_epoch) {
+            return Err(format!(
+                "failed persisting custodian sunset state at epoch {active_epoch}: {err}"
+            ));
         }
         let mut checkpoint = ReleaseAuthorityCheckpoint::from_text(text)
             .ok_or_else(|| "malformed release authority checkpoint".to_owned())?;
@@ -1096,7 +1106,7 @@ impl NodeSwarmUpdater {
         if new_chain.total_rotations() > prev_total_rotations
             && let Some(ep) = checkpoint.last_compacted_epoch
             && ep <= active_epoch
-            && let Err(err) = self.note_custodian_activity(ep)
+            && let Err(err) = self.note_custodian_activity(ep, active_epoch)
         {
             let _ = durable_write(&chain_path, &prev_chain_text);
             return Err(format!(
@@ -1205,6 +1215,11 @@ impl NodeSwarmUpdater {
         if self.refuses_releases {
             return Err(REFUSING_RELEASES.to_owned());
         }
+        if let Err(err) = self.latch_custodian_sunset(active_epoch) {
+            return Err(format!(
+                "failed persisting custodian sunset state at epoch {active_epoch}: {err}"
+            ));
+        }
         let rotation = ReleasePolicyRotation::from_text(text)
             .ok_or_else(|| "malformed release policy rotation".to_owned())?;
         let rot_digest = rotation.signing_digest();
@@ -1229,7 +1244,7 @@ impl NodeSwarmUpdater {
             .map_err(|err| format!("failed to persist rotation acceptance epoch: {err}"))?;
             durable_write(&chain_path, &staged.to_checkpointed_text())
                 .map_err(|err| format!("failed to persist release authority chain: {err}"))?;
-            if let Err(err) = self.note_custodian_activity(bounded_accepted_epoch) {
+            if let Err(err) = self.note_custodian_activity(bounded_accepted_epoch, active_epoch) {
                 let _ = durable_write(&chain_path, &prev_chain_text);
                 return Err(format!(
                     "failed to persist custodian activity epoch for policy rotation: {err}"
@@ -1350,16 +1365,23 @@ impl NodeSwarmUpdater {
         Ok(false)
     }
 
-    pub(super) fn note_custodian_activity(&mut self, epoch: u64) -> io::Result<()> {
-        // `DA-C2-01`: Once governance has exited `Keyholders` (via ledger handover OR custodian
-        // inactivity sunset), custodian activity can NEVER advance or revive keyholder authority.
-        if self.effective_release_phase(epoch) != ReleaseAuthorityPhase::Keyholders {
-            let _ = self.latch_custodian_sunset(epoch);
+    pub(super) fn note_custodian_activity(
+        &mut self,
+        activity_epoch: u64,
+        active_epoch: u64,
+    ) -> io::Result<()> {
+        // `DA-C2-01` / `RC-CORE-1-01`: Evaluate release phase and latch custodian sunset strictly
+        // at `active_epoch` (NEVER at a potentially backdated `activity_epoch`!). Once governance
+        // has exited `Keyholders` (via ledger handover OR custodian inactivity sunset), custodian
+        // activity can NEVER advance or revive keyholder authority.
+        if self.effective_release_phase(active_epoch) != ReleaseAuthorityPhase::Keyholders {
+            self.latch_custodian_sunset(active_epoch)?;
             return Ok(());
         }
-        if epoch > self.last_custodian_activity_epoch {
+        let bounded_epoch = activity_epoch.min(active_epoch);
+        if bounded_epoch > self.last_custodian_activity_epoch {
             let prev = self.last_custodian_activity_epoch;
-            self.last_custodian_activity_epoch = epoch;
+            self.last_custodian_activity_epoch = bounded_epoch;
             if let Err(err) = self.save_handover_state() {
                 self.last_custodian_activity_epoch = prev;
                 return Err(err);
@@ -1378,7 +1400,7 @@ impl NodeSwarmUpdater {
         epoch: u64,
     ) -> io::Result<()> {
         if self.effective_release_phase(epoch) != ReleaseAuthorityPhase::Keyholders {
-            let _ = self.latch_custodian_sunset(epoch);
+            self.latch_custodian_sunset(epoch)?;
             return Ok(());
         }
         let prev_build = self.highest_keyholder_build;
@@ -2287,26 +2309,36 @@ fn read_compact_signal_log(path: &Path) -> io::Result<Vec<String>> {
     Ok(decode_signal_log(&bytes).unwrap_or_default())
 }
 
-/// Parses `SealHeader::extensions` sequentially by canonical framed record boundaries,
-/// extracting verified `XCRC` (`CHECKPOINT_SEAL_EXT_MAGIC || 32-byte digest`) records while
-/// cleanly stepping past `XCRP` (`PRE_SUNSET_ROTATION_EXT_MAGIC || 32-byte digest`) records and
-/// failing closed (`break`) on any unknown/unrelated extension tag or truncated trailing bytes.
+/// Parses `SealHeader::extensions` sequentially by canonical structured record boundaries
+/// (mirroring `xcr_wire_protocol::p2p::sync_envelopes`'s TLV walker, `S3-DIFF-REDTEAM` P2 #6,
+/// `RC-CORE-1-03`):
+/// - Fixed 36-byte `XCRC` (`CHECKPOINT_SEAL_EXT_MAGIC || 32-byte digest`) records are extracted;
+/// - Fixed 36-byte `XCRP` (`PRE_SUNSET_ROTATION_EXT_MAGIC || 32-byte digest`) records are skipped;
+/// - Forward-compatible structured TLV records (`[tag: 4 B][len: u32 LE][val: len B]`, including
+///   40-byte `XCRR` RPO-256 committee root extensions) are stepped past safely via checked
+///   arithmetic;
+/// - Any truncated record, length overflow, or trailing unframed bytes fails closed (`Vec::new()`).
 ///
 /// Unlike an unstructured `.windows(36)` byte scan, raw `b"XCRC" || <32 bytes>` sequences
 /// embedded inside an unrelated TLV extension payload or inside an `XCRP` digest are NEVER
-/// misidentified as trusted checkpoint commitments (`S3-DIFF-REDTEAM` P2 #6).
+/// misidentified as trusted checkpoint commitments.
 fn extract_framed_seal_checkpoint_digests(extensions: &[u8]) -> Vec<Hash32> {
     const FIXED_COMMITMENT_RECORD_LEN: usize = 4 + 32;
     let mut found = Vec::new();
     let mut pos = 0usize;
     while pos < extensions.len() {
-        let Some(tag) = extensions.get(pos..pos + 4) else {
-            break;
+        let Some(tag_end) = pos.checked_add(4) else {
+            return Vec::new();
+        };
+        let Some(tag) = extensions.get(pos..tag_end) else {
+            return Vec::new();
         };
         if tag == CHECKPOINT_SEAL_EXT_MAGIC {
-            let Some(digest_slice) = extensions.get(pos + 4..pos + FIXED_COMMITMENT_RECORD_LEN)
-            else {
-                break;
+            let Some(next) = pos.checked_add(FIXED_COMMITMENT_RECORD_LEN) else {
+                return Vec::new();
+            };
+            let Some(digest_slice) = extensions.get(tag_end..next) else {
+                return Vec::new();
             };
             let mut raw = [0u8; 32];
             raw.copy_from_slice(digest_slice);
@@ -2314,14 +2346,33 @@ fn extract_framed_seal_checkpoint_digests(extensions: &[u8]) -> Vec<Hash32> {
             if !found.contains(&digest) {
                 found.push(digest);
             }
-            pos += FIXED_COMMITMENT_RECORD_LEN;
+            pos = next;
         } else if tag == PRE_SUNSET_ROTATION_EXT_MAGIC {
-            if pos + FIXED_COMMITMENT_RECORD_LEN > extensions.len() {
-                break;
+            let Some(next) = pos.checked_add(FIXED_COMMITMENT_RECORD_LEN) else {
+                return Vec::new();
+            };
+            if next > extensions.len() {
+                return Vec::new();
             }
-            pos += FIXED_COMMITMENT_RECORD_LEN;
+            pos = next;
         } else {
-            break;
+            let Some(len_end) = pos.checked_add(8) else {
+                return Vec::new();
+            };
+            let Some(len_slice) = extensions.get(tag_end..len_end) else {
+                return Vec::new();
+            };
+            let Ok(len_arr) = <[u8; 4]>::try_from(len_slice) else {
+                return Vec::new();
+            };
+            let val_len = u32::from_le_bytes(len_arr) as usize;
+            let Some(next) = len_end.checked_add(val_len) else {
+                return Vec::new();
+            };
+            if next > extensions.len() {
+                return Vec::new();
+            }
+            pos = next;
         }
     }
     found

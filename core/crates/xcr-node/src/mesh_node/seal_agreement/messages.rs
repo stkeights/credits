@@ -43,7 +43,7 @@ use super::*;
 
 impl NodeState {
     /// Gives the engine a proposal whose contents this node holds, with its verdict on them.
-    pub(super) fn feed_seal_proposal(
+    pub(in crate::mesh_node) fn feed_seal_proposal(
         &mut self,
         proposal: SealProposal,
         from: Option<SocketAddr>,
@@ -76,6 +76,22 @@ impl NodeState {
                 } else if !self.settlement.contract_ops.missing(&body.ops).is_empty() {
                     (Some(Verdict::AwaitingOps), None)
                 } else {
+                    // [RC-CORE-2-08]: Promote cold-evicted reserved accounts before `check_reserves`
+                    // so cold-evicted nodes agree bit-for-bit with full-RAM nodes.
+                    if self.durability.ledger.has_cold_evicted_accounts()
+                        && !body.reserves.account_nonce_pins.is_empty()
+                    {
+                        let pin_addrs: Vec<Address> = body
+                            .reserves
+                            .account_nonce_pins
+                            .iter()
+                            .map(|&(a, _)| a)
+                            .collect();
+                        let _ = self
+                            .durability
+                            .ledger
+                            .promote_cold_accounts_if_needed(&pin_addrs)?;
+                    }
                     let check = check_reserves(&body.reserves, &self.durability.ledger);
                     if check.account_ahead.is_some() {
                         // A payment from a reserved Account became final after the seal was built.
