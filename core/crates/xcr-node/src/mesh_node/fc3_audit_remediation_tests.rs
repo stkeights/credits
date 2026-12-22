@@ -5230,3 +5230,136 @@ fn rc_core_3f_02_startup_detects_poisoned_hot_duplicate_and_cyclic_live_bloat_pa
     }
     let _ = fs::remove_dir_all(&dir2);
 }
+
+/// Proves `RC-CORE-4F-01`:
+/// 1. When `stealth_v3_meta.bin` accumulates `> 2 * MAX_STEALTH_CANDIDATES_PER_UTXO` (`9 > 8`)
+///    distinct `(addr, key)` records per live UTXO past `index_cap` (e.g., candidate flood after
+///    hot-cache eviction), Startup #1 triggers compaction (`compacted == true`) and trims each
+///    live address down to its earliest first-wins `MAX_STEALTH_CANDIDATES_PER_UTXO` (`4`) keys,
+///    so Startup #2 returns `compacted == false` with ZERO infinite compaction thrash!
+/// 2. Radix-partitioned compaction with `dedup_cap = 3 < MAX_STEALTH_CANDIDATES_PER_UTXO` keeps
+///    all records for the same `Address` co-located across all 64 nibbles, preserving exact
+///    first-wins `4` candidates per address without dropping the 4th key or keeping a 5th!
+#[test]
+fn rc_core_4f_01_v3_compaction_caps_per_address_candidates_and_prevents_startup_thrash() {
+    let cap_per_utxo = xcr_state::disk_formats::MAX_STEALTH_CANDIDATES_PER_UTXO;
+    assert_eq!(cap_per_utxo, 4);
+
+    // --- Part 1: Startup #1 compacts flooded distinct candidates; Startup #2 does NOT thrash ---
+    let dir = fc3_dir("rc4f01_v3_candidate_flood");
+    fs::create_dir_all(&dir).unwrap();
+    let mut live_addrs = BTreeSet::new();
+    let mut addrs = Vec::new();
+    for a in 0..3u8 {
+        let addr = Address::from_bytes([0x40 + a; 32]);
+        live_addrs.insert(addr);
+        addrs.push(addr);
+        for k in 0..9u8 {
+            let key = Hash32::from_bytes([0x80 + a * 16 + k; 32]);
+            let jtag = [0x10 + a * 16 + k; 16];
+            let out = vec![0x20 + a * 16 + k; 32];
+            stealth_store::append_stealth_v3_meta(&dir, &addr, &key, &jtag, &out);
+        }
+    }
+    let v3_path = dir.join(stealth_store::STEALTH_V3_META_FILE);
+    let flooded_bytes = fs::metadata(&v3_path).unwrap().len();
+    let v3_live_cap = (live_addrs.len() as u64) * (cap_per_utxo as u64); // 3 * 4 = 12; 27 > 24!
+
+    let (_, compacted_1) = stealth_store::load_stealth_v3_meta_bounded_with_index_cap_report(
+        &dir,
+        5,
+        10,
+        Some(v3_live_cap),
+        |a| live_addrs.contains(a),
+    );
+    assert!(
+        compacted_1,
+        "RC-CORE-4F-01: flooded stealth_v3_meta.bin (27 > 2*12) MUST trigger startup compaction"
+    );
+    let after_bytes = fs::metadata(&v3_path).unwrap().len();
+    assert!(
+        after_bytes < flooded_bytes / 2,
+        "RC-CORE-4F-01: compaction MUST reclaim >50% of flooded candidate bytes (before={flooded_bytes}, after={after_bytes})"
+    );
+    let loaded = stealth_store::load_stealth_v3_meta(&dir);
+    assert_eq!(
+        loaded.len(),
+        addrs.len() * cap_per_utxo,
+        "RC-CORE-4F-01: compacted file must keep exact first-wins MAX_STEALTH_CANDIDATES_PER_UTXO per address"
+    );
+    for (ai, addr) in addrs.iter().enumerate() {
+        let a = ai as u8;
+        for k in 0..9u8 {
+            let key = Hash32::from_bytes([0x80 + a * 16 + k; 32]);
+            if usize::from(k) < cap_per_utxo {
+                assert_eq!(
+                    loaded.get(&(*addr, key)),
+                    Some(&([0x10 + a * 16 + k; 16], vec![0x20 + a * 16 + k; 32])),
+                    "RC-CORE-4F-01: first-wins candidate {k} for addr {a} must survive"
+                );
+            } else {
+                assert!(
+                    !loaded.contains_key(&(*addr, key)),
+                    "RC-CORE-4F-01: excess candidate {k} for addr {a} must be evicted"
+                );
+            }
+        }
+    }
+
+    // Startup #2 on the compacted file (12 entries > index_cap=10, <= 12) MUST NOT thrash!
+    let (_, compacted_2) = stealth_store::load_stealth_v3_meta_bounded_with_index_cap_report(
+        &dir,
+        5,
+        10,
+        Some(v3_live_cap),
+        |a| live_addrs.contains(a),
+    );
+    assert!(
+        !compacted_2,
+        "RC-CORE-4F-01: Startup #2 after compaction MUST NOT thrash (compacted_2 must be false)"
+    );
+    let _ = fs::remove_dir_all(&dir);
+
+    // --- Part 2: Forced radix partitioning with `dedup_cap = 3 < 4` preserves exact 4 per addr ---
+    let dir_radix = fc3_dir("rc4f01_v3_radix_dedup3");
+    fs::create_dir_all(&dir_radix).unwrap();
+    let mut live_r = BTreeSet::new();
+    let mut r_addrs = Vec::new();
+    for a in 0..3u8 {
+        let addr = Address::from_bytes([0x70 + a; 32]);
+        live_r.insert(addr);
+        r_addrs.push(addr);
+        for k in 0..7u8 {
+            let key = Hash32::from_bytes([0xa0 + a * 16 + k; 32]);
+            stealth_store::append_stealth_v3_meta(
+                &dir_radix,
+                &addr,
+                &key,
+                &[0x30 + a * 16 + k; 16],
+                &[0x40 + a * 16 + k; 24],
+            );
+        }
+    }
+    let _ =
+        stealth_store::compact_stealth_v3_meta_streaming_with_dedup_cap(&dir_radix, 64, 3, |a| {
+            live_r.contains(a)
+        })
+        .expect("radix compact dedup_cap=3");
+    let loaded_r = stealth_store::load_stealth_v3_meta(&dir_radix);
+    assert_eq!(
+        loaded_r.len(),
+        r_addrs.len() * cap_per_utxo,
+        "RC-CORE-4F-01 radix: dedup_cap=3 must keep exact 4 first-wins candidates per address without dropping 4th or keeping 5th+"
+    );
+    for (ai, addr) in r_addrs.iter().enumerate() {
+        let a = ai as u8;
+        for k in 0..7u8 {
+            let key = Hash32::from_bytes([0xa0 + a * 16 + k; 32]);
+            assert_eq!(
+                loaded_r.contains_key(&(*addr, key)),
+                usize::from(k) < cap_per_utxo
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&dir_radix);
+}

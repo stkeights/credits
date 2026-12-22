@@ -1407,15 +1407,6 @@ fn nibble_of_32(bytes: &[u8; 32], depth: usize) -> usize {
     }
 }
 
-#[inline]
-fn nibble_of_64(a: &[u8; 32], b: &[u8; 32], depth: usize) -> usize {
-    if depth < 64 {
-        nibble_of_32(a, depth)
-    } else {
-        nibble_of_32(b, depth - 64)
-    }
-}
-
 enum BoundedDedupPass {
     Done,
     Overflowed,
@@ -2085,6 +2076,8 @@ fn try_single_pass_dedup_v3_meta(
     let mut reader = BufReader::new(src);
     let mut seen_live: std::collections::HashSet<(Address, Hash32)> =
         std::collections::HashSet::new();
+    let mut per_addr_counts: std::collections::HashMap<Address, u8> =
+        std::collections::HashMap::new();
     let mut read_offset = 0u64;
     let mut hdr = [0u8; STEALTH_V3_META_HEADER_BYTES];
     let mut out_buf: Vec<u8> = Vec::new();
@@ -2114,13 +2107,22 @@ fn try_single_pass_dedup_v3_meta(
         key_bytes.copy_from_slice(&hdr[32..64]);
         let addr = Address::from_bytes(addr_bytes);
         let entry_key = (addr, Hash32::from_bytes(key_bytes));
-        if !keep_addr(&addr) || seen_live.contains(&entry_key) {
+        // [RC-CORE-4F-01]: Enforce the first-wins `MAX_STEALTH_CANDIDATES_PER_UTXO` per-address
+        // cap during compaction so candidate floods past hot-cache eviction are reclaimed and
+        // freshly compacted files ALWAYS satisfy `records <= live_utxos * MAX_STEALTH_CANDIDATES_PER_UTXO`.
+        if !keep_addr(&addr)
+            || seen_live.contains(&entry_key)
+            || usize::from(per_addr_counts.get(&addr).copied().unwrap_or(0))
+                >= MAX_STEALTH_CANDIDATES_PER_UTXO
+        {
             continue;
         }
         if seen_live.len() >= dedup_cap {
             return Ok(BoundedDedupPass::Overflowed);
         }
         seen_live.insert(entry_key);
+        let count = per_addr_counts.entry(addr).or_insert(0);
+        *count = count.saturating_add(1);
         let rec_offset = *write_offset;
         writer.write_all(&hdr)?;
         writer.write_all(&out_buf)?;
@@ -2185,13 +2187,14 @@ fn compact_v3_meta_radix_into(
 
         let mut addr_bytes = [0u8; 32];
         addr_bytes.copy_from_slice(&hdr[..32]);
-        let mut key_bytes = [0u8; 32];
-        key_bytes.copy_from_slice(&hdr[32..64]);
         let addr = Address::from_bytes(addr_bytes);
         if depth == 0 && !keep_addr(&addr) {
             continue;
         }
-        let bucket = nibble_of_64(&addr_bytes, &key_bytes, depth);
+        // [RC-CORE-4F-01]: Partition strictly by `Address` nibbles (`0..64`) so all candidate
+        // keys for the same `Address` remain co-located in one shard and the per-address
+        // `MAX_STEALTH_CANDIDATES_PER_UTXO` cap is globally exact.
+        let bucket = nibble_of_32(&addr_bytes, depth);
         if shard_writers[bucket].is_none() {
             let (f, p) = xcr_durable_fs::open_unique_sibling_tmp(anchor_path)?;
             cleanup.0.push(p.clone());
@@ -2216,7 +2219,7 @@ fn compact_v3_meta_radix_into(
         let Some(shard_path) = shard_paths[bucket].take() else {
             continue;
         };
-        if shard_counts[bucket] <= dedup_cap || depth + 1 >= 128 {
+        if shard_counts[bucket] <= dedup_cap || depth + 1 >= 64 {
             let _ = try_single_pass_dedup_v3_meta(
                 &shard_path,
                 u64::MAX,
@@ -2226,7 +2229,7 @@ fn compact_v3_meta_radix_into(
                 new_order,
                 prefix_overflowed,
                 index_cap,
-                dedup_cap.max(1),
+                dedup_cap.max(MAX_STEALTH_CANDIDATES_PER_UTXO),
                 &mut always_keep,
             )?;
         } else {
