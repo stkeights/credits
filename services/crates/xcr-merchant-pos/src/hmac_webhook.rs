@@ -405,6 +405,7 @@ pub fn payment_event_json(event: &PaymentEvent, timestamp: u64, id: &str) -> Str
 
 /// Why one delivery attempt did not succeed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum DeliveryError {
     Transport(io::Error),
     Status(u16),

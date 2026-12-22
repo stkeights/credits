@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
-use xcr_crypto::{os_random_fill, zeroize_bytes};
+use xcr_crypto::{domain_hash, os_random_fill, zeroize_bytes};
 
 use crate::hmac::hmac_sha256;
 use crate::hmac_webhook::{
@@ -31,7 +31,10 @@ pub const MAX_RETRY_SECS: u64 = 6 * 3_600;
 /// The most events kept waiting.
 pub const MAX_PENDING: usize = 10_000;
 
-const FILE_MAGIC: [u8; 8] = *b"XCRWHQ01";
+const FILE_MAGIC_V1: [u8; 8] = *b"XCRWHQ01";
+const FILE_MAGIC_V2: [u8; 8] = *b"XCRWHQ02";
+const SALT_LEN: usize = 24;
+const OUTBOX_SUBKEY_DOMAIN: &str = "XCR.GW.OUTBOX_SUBKEY.V2";
 
 /// How long to wait after `failures` failed deliveries in a row (`failures` >= 1).
 pub fn retry_delay(failures: u32) -> u64 {
@@ -284,14 +287,43 @@ fn queue_key(secret: &str) -> [u8; 32] {
     hmac_sha256(secret.as_bytes(), b"xcr-webhook-outbox.v1")
 }
 
+fn derive_v2_subkey(master_key: &[u8; 32], salt: &[u8; SALT_LEN]) -> [u8; 32] {
+    domain_hash(OUTBOX_SUBKEY_DOMAIN, &[master_key, salt]).0
+}
+
+fn is_all_zero(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| b == 0)
+}
+
+fn random_nonzero_bytes<const N: usize>() -> [u8; N] {
+    let mut out = [0u8; N];
+    loop {
+        os_random_fill(&mut out);
+        if !is_all_zero(&out) {
+            return out;
+        }
+    }
+}
+
+fn v2_aad(salt: &[u8; SALT_LEN]) -> [u8; 8 + SALT_LEN] {
+    let mut aad = [0u8; 8 + SALT_LEN];
+    aad[..8].copy_from_slice(&FILE_MAGIC_V2);
+    aad[8..].copy_from_slice(salt);
+    aad
+}
+
 fn seal(secret: &str, mut data: Vec<u8>) -> Vec<u8> {
-    let mut key = queue_key(secret);
-    let mut nonce = [0u8; 12];
-    os_random_fill(&mut nonce);
-    let tag = seal_in_place(&key, &nonce, &FILE_MAGIC, &mut data);
-    zeroize_bytes(&mut key);
-    let mut out = Vec::with_capacity(8 + 12 + data.len() + 16);
-    out.extend_from_slice(&FILE_MAGIC);
+    let mut master = queue_key(secret);
+    let salt: [u8; SALT_LEN] = random_nonzero_bytes();
+    let nonce: [u8; 12] = random_nonzero_bytes();
+    let mut subkey = derive_v2_subkey(&master, &salt);
+    zeroize_bytes(&mut master);
+    let aad = v2_aad(&salt);
+    let tag = seal_in_place(&subkey, &nonce, &aad, &mut data);
+    zeroize_bytes(&mut subkey);
+    let mut out = Vec::with_capacity(8 + SALT_LEN + 12 + data.len() + 16);
+    out.extend_from_slice(&FILE_MAGIC_V2);
+    out.extend_from_slice(&salt);
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&data);
     out.extend_from_slice(&tag);
@@ -299,19 +331,51 @@ fn seal(secret: &str, mut data: Vec<u8>) -> Vec<u8> {
 }
 
 fn open_sealed(secret: &str, raw: &[u8]) -> Option<VecDeque<Pending>> {
-    if raw.len() < 8 + 12 + 16 || raw[..8] != FILE_MAGIC {
+    let data = if raw.len() >= 8 + SALT_LEN + 12 + 16 && raw[..8] == FILE_MAGIC_V2 {
+        let salt: [u8; SALT_LEN] = raw[8..8 + SALT_LEN].try_into().ok()?;
+        let nonce: [u8; 12] = raw[8 + SALT_LEN..8 + SALT_LEN + 12].try_into().ok()?;
+        if is_all_zero(&salt) || is_all_zero(&nonce) {
+            return None;
+        }
+        let tag: [u8; 16] = raw[raw.len() - 16..].try_into().ok()?;
+        let mut data = raw[8 + SALT_LEN + 12..raw.len() - 16].to_vec();
+        let mut master = queue_key(secret);
+        let mut subkey = derive_v2_subkey(&master, &salt);
+        zeroize_bytes(&mut master);
+        let aad = v2_aad(&salt);
+        let ok = open_in_place(&subkey, &nonce, &aad, &mut data, &tag);
+        zeroize_bytes(&mut subkey);
+        if !ok {
+            zeroize_bytes(&mut data);
+            return None;
+        }
+        data
+    } else if raw.len() >= 8 + 12 + 16 && raw[..8] == FILE_MAGIC_V1 {
+        let nonce: [u8; 12] = raw[8..20].try_into().ok()?;
+        if is_all_zero(&nonce) {
+            return None;
+        }
+        let tag: [u8; 16] = raw[raw.len() - 16..].try_into().ok()?;
+        let mut data = raw[20..raw.len() - 16].to_vec();
+        let mut key = queue_key(secret);
+        let ok = open_in_place(&key, &nonce, &FILE_MAGIC_V1, &mut data, &tag);
+        zeroize_bytes(&mut key);
+        if !ok {
+            zeroize_bytes(&mut data);
+            return None;
+        }
+        data
+    } else {
         return None;
-    }
-    let nonce: [u8; 12] = raw[8..20].try_into().ok()?;
-    let tag: [u8; 16] = raw[raw.len() - 16..].try_into().ok()?;
-    let mut data = raw[20..raw.len() - 16].to_vec();
-    let mut key = queue_key(secret);
-    let ok = open_in_place(&key, &nonce, &FILE_MAGIC, &mut data, &tag);
-    zeroize_bytes(&mut key);
-    if !ok {
-        return None;
-    }
-    let text = String::from_utf8(data).ok()?;
+    };
+    let text = match String::from_utf8(data) {
+        Ok(s) => s,
+        Err(e) => {
+            let mut bad = e.into_bytes();
+            zeroize_bytes(&mut bad);
+            return None;
+        }
+    };
     text.lines()
         .map(|line| {
             let mut f = line.splitn(5, '\t');
@@ -571,5 +635,56 @@ mod tests {
         let dbg = format!("{outbox:?}");
         assert!(!dbg.contains(secret), "{dbg}");
         assert!(dbg.contains("<redacted>"), "{dbg}");
+    }
+
+    #[test]
+    fn v2_seal_derives_salted_subkeys_rejects_zero_nonce_or_salt_and_opens_legacy_v1() {
+        let secret = "whsec_outbox_v2_subkey_test_secret";
+        let line = "evt_1\t100\t0\t100\t{\"id\":\"evt_1\"}\n";
+        let a = seal(secret, line.as_bytes().to_vec());
+        let b = seal(secret, line.as_bytes().to_vec());
+        assert_eq!(&a[..8], &FILE_MAGIC_V2);
+        assert_eq!(&b[..8], &FILE_MAGIC_V2);
+        assert_ne!(&a[8..8 + SALT_LEN], &b[8..8 + SALT_LEN]);
+        assert_ne!(a, b);
+        let opened = open_sealed(secret, &a).unwrap();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].id, "evt_1");
+
+        // Tampering with the salt invalidates both the derived subkey and AAD.
+        let mut bad_salt = a.clone();
+        bad_salt[8] ^= 0x01;
+        assert!(open_sealed(secret, &bad_salt).is_none());
+
+        // All-zero salt or all-zero nonce in v2 must be rejected even with a matching tag.
+        let mut zero_nonce = a.clone();
+        zero_nonce[8 + SALT_LEN..8 + SALT_LEN + 12].fill(0);
+        assert!(open_sealed(secret, &zero_nonce).is_none());
+        let mut zero_salt = a.clone();
+        zero_salt[8..8 + SALT_LEN].fill(0);
+        assert!(open_sealed(secret, &zero_salt).is_none());
+
+        // Legacy XCRWHQ01 blobs remain readable on upgrade, while zero-nonce v1 is rejected.
+        let key = queue_key(secret);
+        let nonce = [0x11u8; 12];
+        let mut ct = line.as_bytes().to_vec();
+        let tag = seal_in_place(&key, &nonce, &FILE_MAGIC_V1, &mut ct);
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(&FILE_MAGIC_V1);
+        v1.extend_from_slice(&nonce);
+        v1.extend_from_slice(&ct);
+        v1.extend_from_slice(&tag);
+        let legacy = open_sealed(secret, &v1).unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].id, "evt_1");
+
+        let mut ct_zero = line.as_bytes().to_vec();
+        let tag_zero = seal_in_place(&key, &[0u8; 12], &FILE_MAGIC_V1, &mut ct_zero);
+        let mut v1_zero = Vec::new();
+        v1_zero.extend_from_slice(&FILE_MAGIC_V1);
+        v1_zero.extend_from_slice(&[0u8; 12]);
+        v1_zero.extend_from_slice(&ct_zero);
+        v1_zero.extend_from_slice(&tag_zero);
+        assert!(open_sealed(secret, &v1_zero).is_none());
     }
 }

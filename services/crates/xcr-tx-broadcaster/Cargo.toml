@@ -2,6 +2,7 @@
 name = "xcr-tx-broadcaster"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 repository.workspace = true
@@ -9,13 +10,13 @@ description = "Keyless public store-and-forward transaction broadcaster and SMS 
 
 [dependencies]
 xcr-http-kit = { path = "../xcr-http-kit" }
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "ca8af31caf827826f6ca217a0fb33560e6c1d6ff" }
-xcr-codec = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "ca8af31caf827826f6ca217a0fb33560e6c1d6ff" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "ca8af31caf827826f6ca217a0fb33560e6c1d6ff" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "ca8af31caf827826f6ca217a0fb33560e6c1d6ff" }
-xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "ca8af31caf827826f6ca217a0fb33560e6c1d6ff" }
-xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "82c89f39541244c67618d46b26b41f93b31b4d47" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "82c89f39541244c67618d46b26b41f93b31b4d47" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
+xcr-codec = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
+xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
 
 [lints]
 workspace = true

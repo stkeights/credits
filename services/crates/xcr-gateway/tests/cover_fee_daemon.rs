@@ -37,6 +37,8 @@
 //! Desktop and Credits Mobile run) signs the payment and posts it, and the gateway adds the fee
 //! and submits it.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

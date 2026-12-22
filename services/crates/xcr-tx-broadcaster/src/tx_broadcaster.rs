@@ -19,7 +19,7 @@ use std::fs;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,7 +30,10 @@ use xcr_contracts::gateway_interop::{
 };
 use xcr_contracts::offline_allowance::OfflinePayment;
 use xcr_crypto::Signature;
-use xcr_http_kit::{Incoming, Intake, json_escape, percent_decode, query_param};
+use xcr_http_kit::{
+    GatewayMetrics, Incoming, Intake, PROMETHEUS_CONTENT_TYPE, ShutdownSignal, healthz_json,
+    json_escape, log_event, metrics_env_enabled, percent_decode, query_param,
+};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_primitives::Hash32;
 use xcr_sdk::multipart_qr::{PartCollector, PartProgress, parse_part};
@@ -371,6 +374,7 @@ fn submit_relay(node: SocketAddr, r: &RelayRequest, timeout: Duration) -> RelayO
 
 /// What happened to one code posted to the desk.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DeskResult {
     /// The network took it: settled, or an offline payment paid.
     Accepted {
@@ -955,14 +959,36 @@ pub fn handle(
     }
 }
 
-/// Starts the thread that sends queued codes again every 30 seconds.
+/// Starts the thread that sends queued codes again every 30 seconds until `desk` is dropped.
 pub fn spawn_retry_thread(desk: Arc<Mutex<RelayDesk>>) {
+    spawn_retry_thread_with_shutdown(desk, ShutdownSignal::new());
+}
+
+/// Starts the retry thread and stops cleanly as soon as `shutdown` is triggered or all strong
+/// references to `desk` are dropped.
+pub fn spawn_retry_thread_with_shutdown(desk: Arc<Mutex<RelayDesk>>, shutdown: ShutdownSignal) {
+    let weak: Weak<Mutex<RelayDesk>> = Arc::downgrade(&desk);
     let _ = thread::Builder::new()
         .name("xcr-relay-retry".into())
         .spawn(move || {
-            loop {
-                thread::sleep(RETRY_EVERY);
-                let _ = retry_queue_unlocked(&desk);
+            const POLL_STEP: Duration = Duration::from_millis(250);
+            let mut waited = Duration::ZERO;
+            while !shutdown.is_triggered() {
+                if weak.strong_count() == 0 {
+                    return;
+                }
+                thread::sleep(POLL_STEP);
+                waited += POLL_STEP;
+                if waited >= RETRY_EVERY {
+                    waited = Duration::ZERO;
+                    let Some(desk) = weak.upgrade() else {
+                        return;
+                    };
+                    if shutdown.is_triggered() {
+                        return;
+                    }
+                    let _ = retry_queue_unlocked(&desk);
+                }
             }
         });
 }
@@ -975,32 +1001,103 @@ pub fn serve_relay(
     data_dir: &std::path::Path,
     network: NetworkProfile,
 ) -> io::Result<()> {
+    serve_relay_with_shutdown(
+        listener,
+        node,
+        data_dir,
+        network,
+        metrics_env_enabled(),
+        ShutdownSignal::new(),
+    )
+}
+
+/// Runs a relay-only gateway until `shutdown` is triggered, serving `POST /api/relay`,
+/// `GET /api/relay-status`, unauthenticated `GET /healthz`, and optional `GET /metrics`, then
+/// draining in-flight sockets and flushing the on-disk relay queue before returning `Ok(())`.
+pub fn serve_relay_with_shutdown(
+    listener: TcpListener,
+    node: SocketAddr,
+    data_dir: &std::path::Path,
+    network: NetworkProfile,
+    enable_metrics: bool,
+    shutdown: ShutdownSignal,
+) -> io::Result<()> {
+    const SAFE_HDRS: &str = "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n";
     fs::create_dir_all(data_dir)?;
     let desk = Arc::new(Mutex::new(RelayDesk::new(
         node,
         Some(data_dir.join("relay-queue.txt")),
         network,
     )));
-    spawn_retry_thread(Arc::clone(&desk));
+    spawn_retry_thread_with_shutdown(Arc::clone(&desk), shutdown.clone());
+    let local_str = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| String::from("unknown"));
     let intake = Intake::start(listener, MAX_RELAY_HTTP_REQUEST_BYTES)?;
-    loop {
-        let Incoming {
+    let metrics = GatewayMetrics::default();
+    log_event(
+        "info",
+        "relay.started",
+        &[
+            ("mode", "relay"),
+            ("listen", &local_str),
+            ("network", network.chain_id()),
+        ],
+    );
+
+    while !shutdown.is_triggered() {
+        let Some(Incoming {
             request: req_text,
             mut conn,
             ..
-        } = intake.next();
+        }) = intake.next_timeout(Duration::from_millis(200))
+        else {
+            continue;
+        };
         let first_line = req_text.lines().next().unwrap_or("");
         let mut parts = first_line.split_whitespace();
         let method = parts.next().unwrap_or("GET");
         let target = parts.next().unwrap_or("/");
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        if method == "GET" && path == "/healthz" {
+            metrics.record_healthz_check();
+            metrics.record_http_status("200 OK");
+            let body = healthz_json("relay", None);
+            conn.respond("200 OK", "application/json", SAFE_HDRS, body.as_bytes());
+            continue;
+        }
+        if method == "GET" && path == "/metrics" && enable_metrics {
+            metrics.record_http_status("200 OK");
+            let body = metrics.render_prometheus("relay");
+            conn.respond(
+                "200 OK",
+                PROMETHEUS_CONTENT_TYPE,
+                SAFE_HDRS,
+                body.as_bytes(),
+            );
+            continue;
+        }
         let body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+        if method == "POST" && path == "/api/relay" {
+            metrics.record_relay_submission();
+        }
         let (status, json) = handle(&desk, method, path, query, body).unwrap_or((
             "404 Not Found",
             r#"{"error":"this gateway only relays payments: POST /api/relay, GET /api/relay-status?id="}"#.to_owned(),
         ));
-        conn.respond(status, "application/json", "", json.as_bytes());
+        metrics.record_http_status(status);
+        conn.respond(status, "application/json", SAFE_HDRS, json.as_bytes());
     }
+
+    // Drain in-flight connections before flushing the on-disk relay queue.
+    drop(intake);
+    {
+        let d = desk.lock().unwrap_or_else(|e| e.into_inner());
+        d.save_queue();
+    }
+    log_event("info", "relay.shutdown", &[("mode", "relay")]);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1226,6 +1323,53 @@ mod tests {
             over_code, 413,
             "> 256 KiB relay body must be rejected with 413: {over_body}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serve_relay_exposes_healthz_optional_metrics_and_shuts_down_on_signal() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let node_addr = blackhole.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_relay_shutdown_healthz_{}_{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let srv_dir = dir.clone();
+        let stop = ShutdownSignal::new();
+        let srv_stop = stop.clone();
+
+        let handle = thread::spawn(move || {
+            serve_relay_with_shutdown(
+                listener,
+                node_addr,
+                &srv_dir,
+                NetworkProfile::LocalDevnet,
+                true,
+                srv_stop,
+            )
+        });
+
+        let (h_code, h_body) = xcr_http_kit::http_request(addr, "GET", "/healthz").unwrap();
+        assert_eq!(h_code, 200, "{h_body}");
+        assert_eq!(h_body, r#"{"ok":true,"mode":"relay"}"#);
+
+        let (m_code, m_hdrs, m_body) =
+            xcr_http_kit::http_exchange(addr, "GET", "/metrics", "", b"").unwrap();
+        assert_eq!(m_code, 200, "{m_body}");
+        assert!(m_hdrs.contains("text/plain; version=0.0.4"), "{m_hdrs}");
+        assert!(
+            m_body.contains(r#"xcr_gateway_healthz_checks_total{mode="relay"} 1"#),
+            "{m_body}"
+        );
+
+        stop.trigger();
+        let res = handle.join().unwrap();
+        assert!(res.is_ok(), "{res:?}");
 
         let _ = fs::remove_dir_all(&dir);
     }

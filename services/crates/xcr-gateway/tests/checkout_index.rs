@@ -38,6 +38,8 @@
 //! No node runs: the gateway points at a closed local port. The payments the checkout sees are
 //! written into the wallet's history before the gateway starts, as an earlier run would have.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

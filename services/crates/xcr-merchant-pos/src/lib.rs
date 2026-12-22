@@ -6,6 +6,7 @@
 //! checkout widget, travel-rule receipts, private refunds, and proof-of-reserves.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod checkout_index;
 pub mod checkout_intent;

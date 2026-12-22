@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use xcr_crypto::{sha256, zeroize_bytes};
+use xcr_crypto::{ct_eq_slice, domain_hash, zeroize_bytes};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::payment_receipts::{PaymentEvidence, PaymentReceipt};
@@ -49,8 +49,13 @@ pub struct ReceiptDesk {
     seed_tag: Option<[u8; 32]>,
 }
 
+const RECEIPT_DESK_SEED_DOMAIN: &str = "XCR.GW.RECEIPT_DESK_SEED.V1";
+
 impl Drop for ReceiptDesk {
     fn drop(&mut self) {
+        if let Some(mut old_tag) = self.seed_tag.take() {
+            zeroize_bytes(&mut old_tag);
+        }
         let mut guard = self
             .shared_seed
             .lock()
@@ -105,8 +110,16 @@ impl ReceiptDesk {
     /// Synchronously updates and zeroizes the shared seed slot so locking takes effect
     /// immediately even if the receipt channel is full.
     pub fn set_seed(&mut self, seed: Option<&[u8; 32]>) {
-        let tag = seed.map(|s| sha256(s));
-        if tag != self.seed_tag {
+        let tag = seed.map(|s| domain_hash(RECEIPT_DESK_SEED_DOMAIN, &[s]).0);
+        let unchanged = match (&tag, &self.seed_tag) {
+            (Some(a), Some(b)) => ct_eq_slice(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !unchanged {
+            if let Some(mut old_tag) = self.seed_tag.take() {
+                zeroize_bytes(&mut old_tag);
+            }
             self.seed_tag = tag;
             {
                 let mut guard = self
@@ -379,5 +392,26 @@ mod tests {
         );
         assert!(matches!(outcome, ProcessOutcome::DropPermanent));
         assert!(t0.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn set_seed_tracks_domain_separated_tag_and_clears_on_lock() {
+        let node: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let dir = std::env::temp_dir().join(format!("xcr-pos-seed-tag-{}", std::process::id()));
+        let mut desk = ReceiptDesk::start(dir.join("w.receipts"), node);
+        let seed_a = [0x11u8; 32];
+        let seed_b = [0x22u8; 32];
+        desk.set_seed(Some(&seed_a));
+        assert_eq!(
+            desk.seed_tag,
+            Some(domain_hash(RECEIPT_DESK_SEED_DOMAIN, &[&seed_a]).0)
+        );
+        desk.set_seed(Some(&seed_b));
+        assert_eq!(
+            desk.seed_tag,
+            Some(domain_hash(RECEIPT_DESK_SEED_DOMAIN, &[&seed_b]).0)
+        );
+        desk.set_seed(None);
+        assert!(desk.seed_tag.is_none());
     }
 }

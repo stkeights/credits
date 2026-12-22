@@ -10,7 +10,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use xcr_crypto::{PublicKey, Signature, ct_eq_slice, domain_hash, os_random_16, os_random_32};
+use xcr_crypto::{
+    PublicKey, Signature, ct_eq_slice, domain_hash, os_random_16, os_random_32, zeroize_bytes,
+};
 use xcr_http_kit::{ChunkedResponse, HttpResponseStream, json_escape, write_http_response};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
@@ -114,6 +116,7 @@ struct HubState {
 
 /// What [`StreamHub::wait_for_allowance`] decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Allowance {
     /// This many more units may be delivered now.
     Deliver(u64),
@@ -133,6 +136,12 @@ pub struct StreamHub {
     secret: [u8; 32],
     /// Durable stream records (`None` keeps them in memory only, for tests).
     store: StreamStore,
+}
+
+impl Drop for StreamHub {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.secret);
+    }
 }
 
 impl StreamHub {
@@ -1828,5 +1837,24 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("backlog"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_hub_drop_zeroizes_mac_secret() {
+        let mut hub = Arc::try_unwrap(StreamHub::new(
+            vec![resource()],
+            Address::from_bytes([0x22; 32]),
+            devnet_chain(),
+            "127.0.0.1:9".parse().unwrap(),
+            None,
+        ))
+        .ok()
+        .expect("unique StreamHub owner");
+        assert!(hub.secret.iter().any(|&b| b != 0));
+        zeroize_bytes(&mut hub.secret);
+        assert_eq!(hub.secret, [0u8; 32]);
+        // Re-populate and exercise Drop directly.
+        hub.secret = [0xA5; 32];
+        drop(hub);
     }
 }

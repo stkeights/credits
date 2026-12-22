@@ -19,6 +19,7 @@ use crate::http1_framing::{
 
 /// Which listener a request came in by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Surface {
     /// The public listener: the shop's customers, from anywhere, often through a reverse proxy.
     Public,
@@ -289,6 +290,62 @@ pub struct Incoming {
     pub conn: Conn,
 }
 
+/// Cooperative shutdown signal checked by server loops.
+///
+/// Combines a per-instance atomic flag (useful in tests and programmatic stops) with an optional
+/// process-wide static flag set by an async-signal-safe OS termination handler.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_http_kit::ShutdownSignal;
+///
+/// let stop = ShutdownSignal::new();
+/// assert!(!stop.is_triggered());
+/// stop.trigger();
+/// assert!(stop.is_triggered());
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct ShutdownSignal {
+    instance: Arc<AtomicBool>,
+    global: Option<&'static AtomicBool>,
+}
+
+impl ShutdownSignal {
+    /// Creates a fresh per-instance shutdown signal initially untriggered.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Wraps an existing shared atomic flag.
+    pub fn from_arc(instance: Arc<AtomicBool>) -> Self {
+        Self {
+            instance,
+            global: None,
+        }
+    }
+
+    /// Creates a shutdown signal that observes both a per-instance flag and a process-wide
+    /// static flag (such as an OS signal latch).
+    pub fn with_global(global: &'static AtomicBool) -> Self {
+        Self {
+            instance: Arc::new(AtomicBool::new(false)),
+            global: Some(global),
+        }
+    }
+
+    /// Triggers this instance's shutdown signal.
+    pub fn trigger(&self) {
+        self.instance.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` once either the per-instance flag or the attached global flag is set.
+    pub fn is_triggered(&self) -> bool {
+        self.instance.load(Ordering::Acquire)
+            || self.global.is_some_and(|g| g.load(Ordering::Acquire))
+    }
+}
+
 #[derive(Default)]
 struct QueueState {
     wallet: VecDeque<Incoming>,
@@ -324,11 +381,37 @@ impl Queue {
         }
     }
 
+    fn pop_timeout(&self, timeout: Duration) -> Option<Incoming> {
+        let deadline = Instant::now() + timeout;
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(incoming) = s.wallet.pop_front().or_else(|| s.public.pop_front()) {
+                return Some(incoming);
+            }
+            if s.closed {
+                return None;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            let (guard, wait_res) = self
+                .ready
+                .wait_timeout(s, left)
+                .unwrap_or_else(|e| e.into_inner());
+            s = guard;
+            if wait_res.timed_out() && s.wallet.is_empty() && s.public.is_empty() {
+                return None;
+            }
+        }
+    }
+
     fn close(&self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.closed = true;
         s.wallet.clear();
         s.public.clear();
+        self.ready.notify_all();
     }
 }
 
@@ -418,6 +501,12 @@ impl Intake {
     #[allow(clippy::should_implement_trait)]
     pub fn next(&self) -> Incoming {
         self.queue.pop()
+    }
+
+    /// Waits up to `timeout` for the next complete request, returning `None` on timeout or once
+    /// the queue is closed so callers can poll cooperative shutdown signals cleanly.
+    pub fn next_timeout(&self, timeout: Duration) -> Option<Incoming> {
+        self.queue.pop_timeout(timeout)
     }
 
     #[cfg(test)]

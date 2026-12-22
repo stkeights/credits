@@ -37,6 +37,8 @@
 //! The channel is opened and closed on chain, so what the seller settles is checked against the
 //! node, not against the gateway's own word.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;

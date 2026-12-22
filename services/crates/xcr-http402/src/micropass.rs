@@ -53,6 +53,7 @@ pub struct SiteAllowance {
 
 /// Whether a payment goes through unasked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Decision {
     /// Within the site's ceiling and budget.
     Auto,

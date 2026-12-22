@@ -216,6 +216,7 @@ impl Drop for OperatorGate {
 }
 
 /// What [`OperatorGate::check`] decided about a request on the wallet listener.
+#[non_exhaustive]
 pub enum Admission {
     Operator { bearer: bool },
     Open,
@@ -347,7 +348,7 @@ impl OperatorGate {
                     String::from(r#"{"ok":true}"#),
                 );
             }
-            ("GET", "/micropass") => return Admission::Open,
+            ("GET", "/micropass") | ("GET", "/healthz") => return Admission::Open,
             ("POST", "/mcp") if self.agent_bearer_ok(raw_http) => {
                 return Admission::Operator { bearer: true };
             }

@@ -22,8 +22,9 @@ use xcr_http_kit::operator::{
     OperatorToken, admit_operator, agent_token_path_for_wallet, gate_for, token_path_for_wallet,
 };
 use xcr_http_kit::{
-    GatewayListeners, Incoming, Intake, Surface, check_csrf_request_allowed, generate_csrf_token,
-    is_http_1_1, json_escape, percent_decode, query_param,
+    GatewayListeners, GatewayMetrics, Incoming, Intake, PROMETHEUS_CONTENT_TYPE, ShutdownSignal,
+    Surface, check_csrf_request_allowed, generate_csrf_token, healthz_json, is_http_1_1,
+    json_escape, log_event, percent_decode, query_param,
 };
 use xcr_http402::micropass::EMBED_MICROPASS_JS;
 use xcr_http402::{
@@ -40,7 +41,7 @@ use xcr_primitives::Amount;
 #[cfg(test)]
 use xcr_primitives::Hash32;
 use xcr_sdk::{PaymentRequestUri, QrCode, format_pay_button_json, format_well_known_pay_json};
-use xcr_tx_broadcaster::{RelayDesk, handle as handle_relay, spawn_retry_thread};
+use xcr_tx_broadcaster::{RelayDesk, handle as handle_relay, spawn_retry_thread_with_shutdown};
 
 use crate::headless_session::{
     HeadlessGateway, body_string_param, parse_amount_or_chips, request_host,
@@ -62,6 +63,9 @@ pub struct LiveGatewayOptions {
     pub http402_prices: Vec<(String, Amount)>,
     pub operator_token: Option<OperatorToken>,
     pub paid_proxy: Option<PaidProxyConfig>,
+    /// When `true`, exposes Prometheus text metrics on the public `--http` listener (`GET /metrics`).
+    /// The loopback operator listener (`--admin-http`) always serves `GET /metrics` once authenticated.
+    pub enable_public_metrics: bool,
 }
 
 impl std::fmt::Debug for LiveGatewayOptions {
@@ -84,6 +88,7 @@ impl std::fmt::Debug for LiveGatewayOptions {
             .field("http402_prices", &self.http402_prices)
             .field("operator_token", &self.operator_token)
             .field("paid_proxy", &self.paid_proxy)
+            .field("enable_public_metrics", &self.enable_public_metrics)
             .finish()
     }
 }
@@ -100,13 +105,36 @@ pub fn serve_headless_gateway(
     network: NetworkProfile,
     options: HeadlessGatewayOptions,
 ) -> io::Result<()> {
-    serve_live_wallet_gateway_with_options(
+    serve_live_wallet_gateway_with_shutdown(
         listeners,
         wallet_path,
         node_addr,
         network_label,
         network,
         options,
+        ShutdownSignal::new(),
+    )
+}
+
+/// Serves the headless gateway until `POST /api/shutdown` or `shutdown` is triggered, then drains
+/// in-flight connections and flushes accumulated payment-channel vouchers and stream income.
+pub fn serve_headless_gateway_with_shutdown(
+    listeners: GatewayListeners,
+    wallet_path: &Path,
+    node_addr: SocketAddr,
+    network_label: String,
+    network: NetworkProfile,
+    options: HeadlessGatewayOptions,
+    shutdown: ShutdownSignal,
+) -> io::Result<()> {
+    serve_live_wallet_gateway_with_shutdown(
+        listeners,
+        wallet_path,
+        node_addr,
+        network_label,
+        network,
+        options,
+        shutdown,
     )
 }
 
@@ -172,6 +200,7 @@ pub fn serve_live_wallet_gateway_full(
             http402_prices: Vec::new(),
             operator_token: None,
             paid_proxy: None,
+            enable_public_metrics: false,
         },
     )
 }
@@ -184,6 +213,26 @@ pub fn serve_live_wallet_gateway_with_options(
     network: NetworkProfile,
     options: LiveGatewayOptions,
 ) -> io::Result<()> {
+    serve_live_wallet_gateway_with_shutdown(
+        listeners,
+        wallet_path,
+        node_addr,
+        network_label,
+        network,
+        options,
+        ShutdownSignal::new(),
+    )
+}
+
+pub fn serve_live_wallet_gateway_with_shutdown(
+    listeners: GatewayListeners,
+    wallet_path: &Path,
+    node_addr: SocketAddr,
+    network_label: String,
+    network: NetworkProfile,
+    options: LiveGatewayOptions,
+    shutdown: ShutdownSignal,
+) -> io::Result<()> {
     let LiveGatewayOptions {
         mut initial_password,
         webhook_url,
@@ -192,6 +241,7 @@ pub fn serve_live_wallet_gateway_with_options(
         http402_prices,
         operator_token,
         paid_proxy,
+        enable_public_metrics,
     } = options;
     if let Some(ref proxy_cfg) = paid_proxy {
         proxy_cfg
@@ -255,11 +305,19 @@ pub fn serve_live_wallet_gateway_with_options(
         )),
         network,
     )));
-    spawn_retry_thread(Arc::clone(&relay_desk));
+    spawn_retry_thread_with_shutdown(Arc::clone(&relay_desk), shutdown.clone());
 
     gw.record_stream_income();
+    let public_addr_str = listeners
+        .public_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| String::from("off"));
     let wallet_addr = listeners.wallet_addr();
+    let admin_addr_str = wallet_addr
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| String::from("off"));
     let intake = Intake::start_gateway(listeners, MAX_GATEWAY_REQUEST_BYTES)?;
+    let metrics = GatewayMetrics::default();
     let mut gate = gate_for(
         wallet_addr,
         operator_token,
@@ -275,14 +333,28 @@ pub fn serve_live_wallet_gateway_with_options(
         ReceiptDesk::start(crate::merchant::receipts_path(wallet_path), node_addr);
     gw.sync_receipts(&mut receipt_desk);
 
-    loop {
-        let Incoming {
+    log_event(
+        "info",
+        "gateway.started",
+        &[
+            ("mode", "headless"),
+            ("network", network.chain_id()),
+            ("public", &public_addr_str),
+            ("admin", &admin_addr_str),
+        ],
+    );
+
+    while !shutdown.is_triggered() {
+        let Some(Incoming {
             request: req_text,
             body: raw_body_bytes,
             peer: peer_addr,
             surface,
             mut conn,
-        } = intake.next();
+        }) = intake.next_timeout(Duration::from_millis(200))
+        else {
+            continue;
+        };
         gw.record_stream_income();
         gw.sync_receipts(&mut receipt_desk);
         let first_line = req_text.lines().next().unwrap_or("");
@@ -307,6 +379,8 @@ pub fn serve_live_wallet_gateway_with_options(
             |m, p| {
                 if is_paid_proxy_route {
                     Endpoint::Shop { cors: true }
+                } else if enable_public_metrics && m == "GET" && p == "/metrics" {
+                    Endpoint::Shop { cors: false }
                 } else {
                     http_guard::endpoint(m, p)
                 }
@@ -314,6 +388,7 @@ pub fn serve_live_wallet_gateway_with_options(
         ) {
             Ok(kind) => kind,
             Err((status, why)) => {
+                metrics.record_http_status(status);
                 let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
                 conn.respond(
                     status,
@@ -333,13 +408,18 @@ pub fn serve_live_wallet_gateway_with_options(
             &mut conn,
             http_guard::response_headers(surface, kind),
         ) else {
+            metrics.record_http_status("401 Unauthorized");
             continue;
         };
         let mut extra_hdrs = Cow::Borrowed(http_guard::response_headers(surface, kind));
 
         if path.starts_with("/api/relay") {
             let body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+            if method == "POST" && path == "/api/relay" {
+                metrics.record_relay_submission();
+            }
             if let Some((status, json)) = handle_relay(&relay_desk, method, path, query, body) {
+                metrics.record_http_status(status);
                 conn.respond(status, "application/json", &extra_hdrs, json.as_bytes());
                 continue;
             }
@@ -349,6 +429,7 @@ pub fn serve_live_wallet_gateway_with_options(
             handle_paid_proxy_request(
                 &mut gw,
                 &mut receipt_desk,
+                &metrics,
                 &proxy_cfg,
                 surface,
                 kind,
@@ -367,6 +448,7 @@ pub fn serve_live_wallet_gateway_with_options(
             && !operator_bearer
             && !check_csrf_request_allowed(&req_text, &csrf_token)
         {
+            metrics.record_http_status("403 Forbidden");
             let body = r#"{"accepted":false,"error":"blocked by CSRF / session token protection"}"#;
             conn.respond(
                 "403 Forbidden",
@@ -379,6 +461,19 @@ pub fn serve_live_wallet_gateway_with_options(
 
         let mut should_shutdown = false;
         let (status, content_type, body): (&str, &str, Cow<'_, str>) = match (method, path) {
+            ("GET", "/healthz") => {
+                metrics.record_healthz_check();
+                (
+                    "200 OK",
+                    "application/json",
+                    Cow::Owned(healthz_json("headless", Some(gw.unlocked_seed.is_none()))),
+                )
+            }
+            ("GET", "/metrics") => (
+                "200 OK",
+                PROMETHEUS_CONTENT_TYPE,
+                Cow::Owned(metrics.render_prometheus("headless")),
+            ),
             ("POST", "/rpc") => {
                 let http_body = req_text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
                 (
@@ -669,12 +764,12 @@ pub fn serve_live_wallet_gateway_with_options(
                         )
                     } else {
                         let to = match surface {
-                            Surface::Public => xcr_crypto::format_payable_address(&account_addr),
                             Surface::Wallet => query_param(query, "to")
                                 .map(percent_decode)
                                 .unwrap_or_else(|| {
                                     xcr_crypto::format_payable_address(&account_addr)
                                 }),
+                            _ => xcr_crypto::format_payable_address(&account_addr),
                         };
                         let amount = query_param(query, "amount")
                             .map(percent_decode)
@@ -692,6 +787,7 @@ pub fn serve_live_wallet_gateway_with_options(
             },
             ("POST", "/api/wallet/lock") => {
                 gw.lock(&mut receipt_desk);
+                log_event("info", "wallet.locked", &[("mode", "headless")]);
                 (
                     "200 OK",
                     "application/json",
@@ -920,11 +1016,18 @@ pub fn serve_live_wallet_gateway_with_options(
                         .unwrap_or(0);
                     match Http402Credential::parse_header(auth) {
                         Some(cred) => {
-                            let mac_check = gw
-                                .http402_gate
-                                .as_ref()
-                                .unwrap()
-                                .check_credential_mac(&cred, &resource, min_price, now);
+                            let Some(mac_check) = gw.http402_gate.as_ref().map(|gate| {
+                                gate.check_credential_mac(&cred, &resource, min_price, now)
+                            }) else {
+                                conn.respond(
+                                    "503 Service Unavailable",
+                                    "application/json",
+                                    &extra_hdrs,
+                                    WALLET_LOCKED_JSON.as_bytes(),
+                                );
+                                metrics.record_http_status("503 Service Unavailable");
+                                continue;
+                            };
                             match mac_check {
                                 Err(e) => (
                                     "402 Payment Required",
@@ -942,13 +1045,25 @@ pub fn serve_live_wallet_gateway_with_options(
                                         let _ = gw.sweep_gateway_stealth_outputs(can_force);
                                     }
                                     let gross_settled = gw.index.paid_towards(&cred.challenge_id);
-                                    match gw.http402_gate.as_mut().unwrap().verify_and_redeem(
-                                        &cred,
-                                        &resource,
-                                        min_price,
-                                        gross_settled,
-                                        now,
-                                    ) {
+                                    let Some(redeem_res) = gw.http402_gate.as_mut().map(|gate| {
+                                        gate.verify_and_redeem(
+                                            &cred,
+                                            &resource,
+                                            min_price,
+                                            gross_settled,
+                                            now,
+                                        )
+                                    }) else {
+                                        conn.respond(
+                                            "503 Service Unavailable",
+                                            "application/json",
+                                            &extra_hdrs,
+                                            WALLET_LOCKED_JSON.as_bytes(),
+                                        );
+                                        metrics.record_http_status("503 Service Unavailable");
+                                        continue;
+                                    };
+                                    match redeem_res {
                                         Ok(()) => (
                                             "200 OK",
                                             "application/json",
@@ -1056,6 +1171,11 @@ pub fn serve_live_wallet_gateway_with_options(
                     .map(percent_decode)
                     .unwrap_or_default();
                 let (st, json) = gw.handle_stream_voucher(&session, raw_body);
+                if st == "200 OK" {
+                    metrics.record_voucher_accepted();
+                } else {
+                    metrics.record_voucher_rejected();
+                }
                 (st, "application/json", Cow::Owned(json))
             }
             ("POST", "/api/402/stream/close") => {
@@ -1091,6 +1211,7 @@ pub fn serve_live_wallet_gateway_with_options(
             ),
         };
 
+        metrics.record_http_status(status);
         conn.respond(status, content_type, &extra_hdrs, body.as_bytes());
 
         if std::mem::take(&mut gw.sweep_wanted) {
@@ -1099,15 +1220,33 @@ pub fn serve_live_wallet_gateway_with_options(
         gw.sync_receipts(&mut receipt_desk);
 
         if should_shutdown {
-            return Ok(());
+            break;
         }
     }
+
+    // Stop accepting new sockets and drain in-flight connections before final flush.
+    drop(intake);
+    if let Some(ref hub) = gw.stream_hub {
+        hub.flush_proxy_vouchers();
+    }
+    gw.record_stream_income();
+    gw.sync_receipts(&mut receipt_desk);
+    log_event("info", "gateway.shutdown", &[("mode", "headless")]);
+    Ok(())
 }
 
 fn is_reserved_gateway_path(path: &str) -> bool {
     matches!(
         path,
-        "/rpc" | "/mcp" | "/login" | "/micropass" | "/api" | "/embed" | "/.well-known"
+        "/healthz"
+            | "/metrics"
+            | "/rpc"
+            | "/mcp"
+            | "/login"
+            | "/micropass"
+            | "/api"
+            | "/embed"
+            | "/.well-known"
     ) || path.starts_with("/api/")
         || path.starts_with("/embed/")
         || path.starts_with("/.well-known/")
@@ -1146,6 +1285,7 @@ fn format_paid_proxy_402_json(ch: &Http402Challenge, err: Option<&str>) -> Strin
 fn handle_paid_proxy_request(
     gw: &mut HeadlessGateway,
     receipt_desk: &mut ReceiptDesk,
+    metrics: &GatewayMetrics,
     proxy_cfg: &PaidProxyConfig,
     surface: Surface,
     kind: Endpoint,
@@ -1165,6 +1305,7 @@ fn handle_paid_proxy_request(
         let cors_hdrs = format!(
             "{base_hdrs}Access-Control-Allow-Methods: GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, X-XCR-Payment, {HEADER_STREAM_VOUCHER}\r\nAccess-Control-Expose-Headers: WWW-Authenticate\r\n"
         );
+        metrics.record_http_status("204 No Content");
         conn.respond("204 No Content", "text/plain", &cors_hdrs, b"");
         return;
     }
@@ -1176,6 +1317,7 @@ fn handle_paid_proxy_request(
             r#"{{"ok":false,"error":"{}"}}"#,
             json_escape(&err.to_string())
         );
+        metrics.record_http_status(err.http_status());
         conn.respond(
             err.http_status(),
             "application/json",
@@ -1191,6 +1333,7 @@ fn handle_paid_proxy_request(
                 r#"{{"ok":false,"error":"{}"}}"#,
                 json_escape(&err.to_string())
             );
+            metrics.record_http_status(err.http_status());
             conn.respond(
                 err.http_status(),
                 "application/json",
@@ -1208,6 +1351,7 @@ fn handle_paid_proxy_request(
                 r#"{{"ok":false,"error":"{}"}}"#,
                 json_escape(&err.to_string())
             );
+            metrics.record_http_status(err.http_status());
             conn.respond(
                 err.http_status(),
                 "application/json",
@@ -1218,6 +1362,7 @@ fn handle_paid_proxy_request(
         }
     };
     let Some(required_price) = proxy_cfg.price_for_path(path) else {
+        metrics.record_http_status("400 Bad Request");
         conn.respond(
             "400 Bad Request",
             "application/json",
@@ -1228,6 +1373,7 @@ fn handle_paid_proxy_request(
     };
 
     if gw.http402_gate.is_none() {
+        metrics.record_http_status("503 Service Unavailable");
         conn.respond(
             "503 Service Unavailable",
             "application/json",
@@ -1245,16 +1391,23 @@ fn handle_paid_proxy_request(
     let send_402 = |gw: &mut HeadlessGateway,
                     conn: &mut xcr_http_kit::server::Conn,
                     err: Option<&str>| {
-        let ch = gw
-            .http402_gate
-            .as_mut()
-            .expect("unlocked 402 gate")
-            .issue_challenge(path, required_price, now);
+        let Some(gate) = gw.http402_gate.as_mut() else {
+            metrics.record_http_status("503 Service Unavailable");
+            conn.respond(
+                "503 Service Unavailable",
+                "application/json",
+                base_hdrs,
+                WALLET_LOCKED_JSON.as_bytes(),
+            );
+            return;
+        };
+        let ch = gate.issue_challenge(path, required_price, now);
         let hdrs = format!(
             "{base_hdrs}Access-Control-Expose-Headers: WWW-Authenticate\r\nWWW-Authenticate: {}\r\n",
             ch.to_www_authenticate_header()
         );
         let body = format_paid_proxy_402_json(&ch, err);
+        metrics.record_http_status("402 Payment Required");
         conn.respond(
             "402 Payment Required",
             "application/json; charset=utf-8",
@@ -1271,69 +1424,94 @@ fn handle_paid_proxy_request(
         .map(str::trim)
         .filter(|v| !v.is_empty());
 
-    let (paid_bits, payment_id, payment_mode) = if let Some(voucher_uri) = voucher_hdr {
-        let Some(hub) = gw.proxy_stream_hub() else {
-            conn.respond(
-                "503 Service Unavailable",
-                "application/json",
-                base_hdrs,
-                WALLET_LOCKED_JSON.as_bytes(),
-            );
+    let (paid_bits, payment_id, payment_mode) =
+        if let Some(voucher_uri) = voucher_hdr {
+            let Some(hub) = gw.proxy_stream_hub() else {
+                metrics.record_http_status("503 Service Unavailable");
+                conn.respond(
+                    "503 Service Unavailable",
+                    "application/json",
+                    base_hdrs,
+                    WALLET_LOCKED_JSON.as_bytes(),
+                );
+                return;
+            };
+            match hub.redeem_proxy_voucher(voucher_uri, required_price.bits(), path, now) {
+                Ok((channel_id, delta_bits)) => {
+                    metrics.record_voucher_accepted();
+                    (delta_bits, channel_id.to_hex(), PaymentMode::PaymentChannel)
+                }
+                Err(why) => {
+                    metrics.record_voucher_rejected();
+                    log_event(
+                        "warn",
+                        "proxy.voucher_rejected",
+                        &[("path", path), ("error", &why)],
+                    );
+                    send_402(gw, conn, Some(&why));
+                    return;
+                }
+            }
+        } else if let Some(raw_auth) = auth_hdr {
+            let Some(cred) = Http402Credential::parse_header(raw_auth) else {
+                send_402(
+                    gw,
+                    conn,
+                    Some("missing or malformed Authorization: XCR-402 header"),
+                );
+                return;
+            };
+            let Some(mac_res) = gw
+                .http402_gate
+                .as_ref()
+                .map(|gate| gate.check_credential_mac(&cred, path, required_price, now))
+            else {
+                metrics.record_http_status("503 Service Unavailable");
+                conn.respond(
+                    "503 Service Unavailable",
+                    "application/json",
+                    base_hdrs,
+                    WALLET_LOCKED_JSON.as_bytes(),
+                );
+                return;
+            };
+            let min_bits = match mac_res {
+                Ok(bits) => bits,
+                Err(why) => {
+                    send_402(gw, conn, Some(why));
+                    return;
+                }
+            };
+            if gw.index.paid_towards(&cred.challenge_id) < min_bits {
+                // Respect STEALTH_SWEEP_DEBOUNCE (force = false) to prevent sweep-amplification DoS.
+                let _ = gw.sweep_gateway_stealth_outputs(false);
+                gw.sync_receipts(receipt_desk);
+            }
+            let gross_settled = gw.index.paid_towards(&cred.challenge_id);
+            let Some(redeem_res) = gw.http402_gate.as_mut().map(|gate| {
+                gate.verify_and_redeem(&cred, path, required_price, gross_settled, now)
+            }) else {
+                metrics.record_http_status("503 Service Unavailable");
+                conn.respond(
+                    "503 Service Unavailable",
+                    "application/json",
+                    base_hdrs,
+                    WALLET_LOCKED_JSON.as_bytes(),
+                );
+                return;
+            };
+            match redeem_res {
+                // Forward gateway-verified `cred.challenge_id` (not unverified client `cred.tx_id`).
+                Ok(()) => (gross_settled, cred.challenge_id, PaymentMode::FastTransfer),
+                Err(why) => {
+                    send_402(gw, conn, Some(why));
+                    return;
+                }
+            }
+        } else {
+            send_402(gw, conn, None);
             return;
         };
-        match hub.redeem_proxy_voucher(voucher_uri, required_price.bits(), path, now) {
-            Ok((channel_id, delta_bits)) => {
-                (delta_bits, channel_id.to_hex(), PaymentMode::PaymentChannel)
-            }
-            Err(why) => {
-                send_402(gw, conn, Some(&why));
-                return;
-            }
-        }
-    } else if let Some(raw_auth) = auth_hdr {
-        let Some(cred) = Http402Credential::parse_header(raw_auth) else {
-            send_402(
-                gw,
-                conn,
-                Some("missing or malformed Authorization: XCR-402 header"),
-            );
-            return;
-        };
-        let min_bits = match gw
-            .http402_gate
-            .as_ref()
-            .expect("unlocked 402 gate")
-            .check_credential_mac(&cred, path, required_price, now)
-        {
-            Ok(bits) => bits,
-            Err(why) => {
-                send_402(gw, conn, Some(why));
-                return;
-            }
-        };
-        if gw.index.paid_towards(&cred.challenge_id) < min_bits {
-            // Respect STEALTH_SWEEP_DEBOUNCE (force = false) to prevent sweep-amplification DoS.
-            let _ = gw.sweep_gateway_stealth_outputs(false);
-            gw.sync_receipts(receipt_desk);
-        }
-        let gross_settled = gw.index.paid_towards(&cred.challenge_id);
-        match gw
-            .http402_gate
-            .as_mut()
-            .expect("unlocked 402 gate")
-            .verify_and_redeem(&cred, path, required_price, gross_settled, now)
-        {
-            // Forward gateway-verified `cred.challenge_id` (not unverified client `cred.tx_id`).
-            Ok(()) => (gross_settled, cred.challenge_id, PaymentMode::FastTransfer),
-            Err(why) => {
-                send_402(gw, conn, Some(why));
-                return;
-            }
-        }
-    } else {
-        send_402(gw, conn, None);
-        return;
-    };
 
     match forward_paid_request(
         proxy_cfg,
@@ -1360,6 +1538,7 @@ fn handle_paid_proxy_request(
                 merged_hdrs.push_str(val);
                 merged_hdrs.push_str("\r\n");
             }
+            metrics.record_http_status(&status_line);
             conn.respond(
                 &status_line,
                 &upstream_resp.content_type,
@@ -1368,10 +1547,16 @@ fn handle_paid_proxy_request(
             );
         }
         Err(err) => {
+            log_event(
+                "warn",
+                "proxy.upstream_error",
+                &[("path", path), ("error", &err.to_string())],
+            );
             let json = format!(
                 r#"{{"ok":false,"error":"{}"}}"#,
                 json_escape(&err.to_string())
             );
+            metrics.record_http_status(err.http_status());
             conn.respond(
                 err.http_status(),
                 "application/json",
@@ -2388,5 +2573,108 @@ mod tests {
         assert_eq!(over_code, 413, "{over_resp}");
 
         stop_test_gw(owner, &token, dir);
+    }
+
+    #[test]
+    fn healthz_metrics_and_graceful_shutdown_signal_work_cleanly() {
+        let dir = temp_dir("healthz_metrics_signal");
+        let wallet = dir.join("merchant.wallet");
+        let public = TcpListener::bind("127.0.0.1:0").unwrap();
+        let owner = TcpListener::bind("127.0.0.1:0").unwrap();
+        let public_addr = public.local_addr().unwrap();
+        let wallet_addr = owner.local_addr().unwrap();
+        let no_node = UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let stop = ShutdownSignal::new();
+        let srv_stop = stop.clone();
+        let w = wallet.clone();
+        let handle = thread::spawn(move || {
+            serve_live_wallet_gateway_with_shutdown(
+                GatewayListeners::both(public, owner),
+                &w,
+                no_node,
+                "devnet".into(),
+                NetworkProfile::LocalDevnet,
+                LiveGatewayOptions {
+                    webhook_secret: TEST_SECRET.into(),
+                    enable_public_metrics: false,
+                    ..LiveGatewayOptions::default()
+                },
+                srv_stop,
+            )
+        });
+        let tok_path = token_path_for_wallet(&wallet, NetworkProfile::LocalDevnet);
+        let token = (0..2400)
+            .find_map(|_| {
+                OperatorToken::read(&tok_path).ok().or_else(|| {
+                    thread::sleep(Duration::from_millis(25));
+                    None
+                })
+            })
+            .expect("operator token");
+
+        // Unauthenticated GET /healthz succeeds on both public and admin listeners.
+        let (h_pub_code, h_pub_body) = crate::http_request(public_addr, "GET", "/healthz").unwrap();
+        assert_eq!(h_pub_code, 200, "{h_pub_body}");
+        assert_eq!(
+            h_pub_body,
+            r#"{"ok":true,"mode":"headless","wallet_locked":false}"#
+        );
+        let (h_adm_code, h_adm_body) = crate::http_request(wallet_addr, "GET", "/healthz").unwrap();
+        assert_eq!(h_adm_code, 200, "{h_adm_body}");
+        assert!(h_adm_body.contains(r#""ok":true"#), "{h_adm_body}");
+
+        // Public GET /metrics is 404 by default; authenticated admin GET /metrics returns 200 Prometheus text.
+        let (m_pub_code, _) = crate::http_request(public_addr, "GET", "/metrics").unwrap();
+        assert_eq!(m_pub_code, 404);
+        let (m_adm_code, m_adm_body) =
+            crate::operator::operator_request(wallet_addr, &token, "GET", "/metrics", "", b"")
+                .unwrap();
+        assert_eq!(m_adm_code, 200, "{m_adm_body}");
+        assert!(
+            m_adm_body.contains(r#"xcr_gateway_healthz_checks_total{mode="headless"} 2"#),
+            "{m_adm_body}"
+        );
+
+        // Trigger cooperative OS shutdown signal and confirm clean thread exit.
+        stop.trigger();
+        let res = handle.join().unwrap();
+        assert!(res.is_ok(), "{res:?}");
+
+        // Also verify public GET /metrics when explicitly opted in.
+        let public2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let public2_addr = public2.local_addr().unwrap();
+        let stop2 = ShutdownSignal::new();
+        let srv_stop2 = stop2.clone();
+        let w2 = wallet.clone();
+        let handle2 = thread::spawn(move || {
+            serve_live_wallet_gateway_with_shutdown(
+                GatewayListeners::public_only(public2),
+                &w2,
+                no_node,
+                "devnet".into(),
+                NetworkProfile::LocalDevnet,
+                LiveGatewayOptions {
+                    webhook_secret: TEST_SECRET.into(),
+                    enable_public_metrics: true,
+                    ..LiveGatewayOptions::default()
+                },
+                srv_stop2,
+            )
+        });
+        let (mp_code, mp_hdrs, mp_body) =
+            crate::http_exchange(public2_addr, "GET", "/metrics", "", b"").unwrap();
+        assert_eq!(mp_code, 200, "{mp_body}");
+        assert!(mp_hdrs.contains("text/plain; version=0.0.4"), "{mp_hdrs}");
+        assert!(
+            mp_body.contains(r#"xcr_gateway_requests_total{mode="headless"}"#),
+            "{mp_body}"
+        );
+        stop2.trigger();
+        assert!(handle2.join().unwrap().is_ok());
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

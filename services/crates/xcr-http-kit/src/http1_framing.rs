@@ -732,6 +732,7 @@ fn parse_request_head(head: &[u8]) -> Result<RequestHead, Rejection> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HttpReadOutcome {
     Empty,
     Request(String),

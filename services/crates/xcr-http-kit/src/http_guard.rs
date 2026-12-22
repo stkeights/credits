@@ -10,6 +10,7 @@ use crate::server::Surface;
 
 /// The kind of endpoint a request is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Endpoint {
     /// For a shop's customers. `cors` says whether responses carry
     /// `Access-Control-Allow-Origin: *`.
@@ -48,7 +49,8 @@ const DEFAULT_SHOP_CORS_GETS: [&str; 11] = [
 
 const DEFAULT_SHOP_CORS_POSTS: [&str; 1] = ["/api/receipt"];
 
-const DEFAULT_SHOP_PLAIN_GETS: [&str; 4] = [
+const DEFAULT_SHOP_PLAIN_GETS: [&str; 5] = [
+    "/healthz",
     "/api/relay-status",
     "/api/402/stream/challenge",
     "/api/402/stream",
@@ -90,6 +92,16 @@ impl RoutePolicy<'_> {
 }
 
 /// Sorts a request into a shop, popup, or wallet endpoint under [`DEFAULT_ROUTE_POLICY`].
+///
+/// # Examples
+///
+/// ```
+/// use xcr_http_kit::http_guard::{Endpoint, endpoint};
+///
+/// assert_eq!(endpoint("GET", "/healthz"), Endpoint::Shop { cors: false });
+/// assert_eq!(endpoint("GET", "/api/invoice-uri"), Endpoint::Shop { cors: true });
+/// assert_eq!(endpoint("POST", "/api/shutdown"), Endpoint::Wallet);
+/// ```
 pub fn endpoint(method: &str, path: &str) -> Endpoint {
     DEFAULT_ROUTE_POLICY.classify(method, path)
 }
@@ -371,12 +383,14 @@ mod tests {
         );
         assert_eq!(endpoint("GET", "/api/receipt"), Endpoint::Wallet);
         for (m, p) in [
+            ("GET", "/healthz"),
             ("POST", "/api/cover-fee"),
             ("POST", "/api/relay"),
             ("GET", "/api/relay-status"),
         ] {
             assert_eq!(endpoint(m, p), Endpoint::Shop { cors: false }, "{m} {p}");
         }
+        assert_eq!(endpoint("POST", "/healthz"), Endpoint::Wallet);
         for p in [
             "/api/402/stream/challenge",
             "/api/402/stream",

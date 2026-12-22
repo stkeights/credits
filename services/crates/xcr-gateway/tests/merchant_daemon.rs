@@ -36,6 +36,8 @@
 //! daemon. The customer's side runs the same code as Credits Desktop and Credits Mobile
 //! (`xcr_wallet::merchant`); the shop's side is the gateway's checkout and point of sale.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

@@ -36,6 +36,8 @@
 //! real daemon: as text messages posted to `xcr-gateway --relay` the way an SMS gateway posts
 //! them, and stored and forwarded while the node is unreachable.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};

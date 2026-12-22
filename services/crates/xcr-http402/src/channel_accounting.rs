@@ -417,6 +417,7 @@ impl StreamOpenRequest {
 
 /// Why a voucher was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum VoucherError {
     UnknownSession,
     Malformed,

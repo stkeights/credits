@@ -8,6 +8,7 @@ pub const MAX_UNIT_BYTES: usize = 64 * 1024;
 
 /// What the gateway counts and charges for in a stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StreamUnit {
     /// Every byte of the body.
     Byte,

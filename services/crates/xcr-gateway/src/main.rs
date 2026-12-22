@@ -5,17 +5,26 @@
 //! challenges, metered payment-channel streams, `MCP` AI-agent allowances, and keyless transaction
 //! relay (`--relay`).
 
+#![deny(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![warn(clippy::undocumented_unsafe_blocks)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+mod signal;
+
 use std::env;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process;
 
-use xcr_gateway::headless_gateway::{LiveGatewayOptions, serve_live_wallet_gateway_with_options};
+use xcr_gateway::headless_gateway::{LiveGatewayOptions, serve_live_wallet_gateway_with_shutdown};
 use xcr_gateway::operator::{OperatorToken, agent_token_path_for_wallet, token_path_for_wallet};
 use xcr_gateway::{
     DEFAULT_PROXY_MOUNT_PREFIX, DEFAULT_PROXY_PRICE_BITS, GatewayListeners, PaidProxyConfig,
-    UpstreamTarget,
+    UpstreamTarget, log_event, metrics_env_enabled,
 };
+
+const DEFAULT_LOCAL_NODE_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9500);
 
 fn secret_flag_refused(flag: &str) -> String {
     let instead = if flag == "--password" {
@@ -141,14 +150,18 @@ fn usage_text() -> &'static str {
 [--proxy-upstream http://127.0.0.1:8000[/BASE]] [--price-bits BITS] \
 [--proxy-prefix /PREFIX] [--proxy-route /PATH=BITS]... [--402-price /RESOURCE=BITS]... \
 [--stream NAME,unit=byte|line|sse-event,price_pico=N,interval=N,credit=N,max_units=N,upstream=http://HOST:PORT/PATH]... \
-[--relay] [--data-dir PATH]\n\
+[--relay] [--data-dir PATH] [--metrics]\n\
 \n\
 Paid HTTP-402 Reverse Proxy Options:\n\
   --proxy-upstream URL   Turnkey HTTP/1.1 upstream API to monetize (e.g. http://127.0.0.1:8000)\n\
   --price-bits BITS      Default per-request price in bits (default: 100000000 = 0.0001 XCR)\n\
   --proxy-prefix PREFIX  Public mount prefix (default: /proxy, or /v1 for AI inference servers)\n\
   --proxy-route P=BITS   Repeatable per-endpoint pricing override (e.g. /v1/chat=500)\n\
-  --402-price R=BITS     Repeatable minimum HTTP-402 resource price (e.g. /api/v1/pro=5000)"
+  --402-price R=BITS     Repeatable minimum HTTP-402 resource price (e.g. /api/v1/pro=5000)\n\
+\n\
+Observability Options:\n\
+  --metrics              Expose Prometheus metrics on public --http /metrics (also XCR_GATEWAY_METRICS=1)\n\
+  XCR_LOG_FORMAT=json    Emit structured single-line JSON events to stderr"
 }
 
 fn build_paid_proxy_config(
@@ -202,6 +215,7 @@ fn main() {
     let mut proxy_prefix: Option<String> = None;
     let mut proxy_routes: Vec<(String, xcr_primitives::Amount)> = Vec::new();
     let mut http402_prices: Vec<(String, xcr_primitives::Amount)> = Vec::new();
+    let mut enable_public_metrics = metrics_env_enabled();
 
     let args: Vec<String> = env::args().skip(1).collect();
     if matches!(
@@ -347,6 +361,10 @@ fn main() {
                 relay_mode = true;
                 i += 1;
             }
+            "--metrics" => {
+                enable_public_metrics = true;
+                i += 1;
+            }
             "--explorer" | "--seeds" | "--snapshot" => {
                 eprintln!(
                     "{} moved to the keyless standalone `xcr-explorer` binary (`xcr-org/xcr-explorer`).",
@@ -404,6 +422,18 @@ fn main() {
         }
     };
 
+    let shutdown = match signal::install() {
+        Ok(sig) => sig,
+        Err(err) => {
+            log_event(
+                "warn",
+                "signal.install_failed",
+                &[("error", &err.to_string())],
+            );
+            xcr_gateway::ShutdownSignal::new()
+        }
+    };
+
     if relay_mode {
         if admin_bind.is_some() {
             eprintln!(
@@ -422,7 +452,11 @@ fn main() {
             "--http",
             public_bind.as_deref().unwrap_or(DEFAULT_PUBLIC_ADDR),
         );
-        let browser_url = format!("http://{}", listener.local_addr().unwrap());
+        let local_addr = listener.local_addr().unwrap_or_else(|e| {
+            eprintln!("failed to query local address of --http listener: {e}");
+            process::exit(1);
+        });
+        let browser_url = format!("http://{local_addr}");
         let target_node = live_node_addr.unwrap_or_else(|| {
             xcr_p2p::resolve_network_bootstrap_peers(
                 public_network,
@@ -430,7 +464,7 @@ fn main() {
             )
             .into_iter()
             .next()
-            .unwrap_or_else(|| "127.0.0.1:9500".parse().unwrap())
+            .unwrap_or(DEFAULT_LOCAL_NODE_ADDR)
         });
         println!("==========================================================================");
         println!(
@@ -439,12 +473,25 @@ fn main() {
         );
         println!("  Passes signed payments on to : {target_node}");
         println!("  POST {browser_url}/api/relay  (codes, parts or an SMS gateway's form)");
+        println!("  GET  {browser_url}/healthz    (liveness check)");
         println!("==========================================================================");
-        if let Err(err) =
-            xcr_gateway::relay::serve_relay(listener, target_node, &data_dir, public_network)
-        {
+        if let Err(err) = xcr_gateway::relay::serve_relay_with_shutdown(
+            listener,
+            target_node,
+            &data_dir,
+            public_network,
+            enable_public_metrics,
+            shutdown,
+        ) {
             eprintln!("relay error: {err}");
             process::exit(1);
+        }
+        if let Some(sig) = signal::signal_name() {
+            log_event(
+                "info",
+                "signal.handled",
+                &[("signal", sig), ("mode", "relay")],
+            );
         }
         return;
     }
@@ -460,7 +507,7 @@ fn main() {
     let w_path = wallet_path.unwrap_or_else(|| PathBuf::from("./credit.wallet"));
     xcr_wallet::set_cli_network(network);
     let target_node = live_node_addr.unwrap_or_else(|| match network {
-        xcr_consensus::NetworkProfile::LocalDevnet => "127.0.0.1:9500".parse().unwrap(),
+        xcr_consensus::NetworkProfile::LocalDevnet => DEFAULT_LOCAL_NODE_ADDR,
         _ => xcr_wallet::cli_wallet_node(&w_path),
     });
 
@@ -496,7 +543,7 @@ fn main() {
             proxy.route_prices.len()
         );
     }
-    if let Err(err) = serve_live_wallet_gateway_with_options(
+    if let Err(err) = serve_live_wallet_gateway_with_shutdown(
         listeners,
         &w_path,
         target_node,
@@ -510,10 +557,19 @@ fn main() {
             http402_prices,
             operator_token,
             paid_proxy,
+            enable_public_metrics,
         },
+        shutdown,
     ) {
         eprintln!("headless gateway error: {err}");
         process::exit(1);
+    }
+    if let Some(sig) = signal::signal_name() {
+        log_event(
+            "info",
+            "signal.handled",
+            &[("signal", sig), ("mode", "headless")],
+        );
     }
 }
 

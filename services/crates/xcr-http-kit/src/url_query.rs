@@ -4,6 +4,15 @@
 //! URL query string lookup and percent-decoding helpers.
 
 /// Looks up `key` in a `&`-separated query string and returns its raw (undecoded) slice.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_http_kit::query_param;
+///
+/// assert_eq!(query_param("inv=ORD%2D42&amount=5.00", "inv"), Some("ORD%2D42"));
+/// assert_eq!(query_param("inv=ORD%2D42", "missing"), None);
+/// ```
 pub fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=')
@@ -16,6 +25,14 @@ pub fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// Percent-decodes an application/x-www-form-urlencoded or query component (`+` -> space).
+///
+/// # Examples
+///
+/// ```
+/// use xcr_http_kit::percent_decode;
+///
+/// assert_eq!(percent_decode("ORD%2D42+coffee%21"), "ORD-42 coffee!");
+/// ```
 pub fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

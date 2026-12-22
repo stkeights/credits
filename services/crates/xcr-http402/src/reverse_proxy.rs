@@ -42,6 +42,7 @@ const MAX_UPSTREAM_HEADER_LINES: usize = 128;
 
 /// Verified settlement mechanism used to authorize a proxied API call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PaymentMode {
     /// Single-request 1-RTT transfer receipt verified through `Http402Gate`.
     FastTransfer,
@@ -67,6 +68,7 @@ impl fmt::Display for PaymentMode {
 /// Errors produced when validating an upstream URL, checking incoming request safety, or
 /// forwarding an HTTP/1.1 call to the upstream service.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProxyError {
     InvalidUpstreamUrl(String),
     SsrfBlocked(String),

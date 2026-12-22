@@ -15,20 +15,23 @@
 //! in `xcr-explorer`; EVM SHA-256 atomic swaps live in `xcr-evm-swaps`.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod headless_gateway;
 pub mod headless_session;
 
 pub use headless_gateway as live_wallet;
 pub use headless_gateway::{
-    HeadlessGatewayOptions, LiveGatewayOptions, serve_headless_gateway, serve_live_wallet_gateway,
+    HeadlessGatewayOptions, LiveGatewayOptions, serve_headless_gateway,
+    serve_headless_gateway_with_shutdown, serve_live_wallet_gateway,
     serve_live_wallet_gateway_full, serve_live_wallet_gateway_with_options,
-    serve_live_wallet_gateway_with_password,
+    serve_live_wallet_gateway_with_password, serve_live_wallet_gateway_with_shutdown,
 };
 pub use xcr_http_kit::{
-    GatewayListeners, HttpResponseStream, check_csrf_request_allowed, generate_csrf_token,
-    http_exchange, http_guard, http_request, http_request_with_token, json_escape, jsonrpc,
-    operator, percent_decode, query_param, server, write_http_response,
+    GatewayListeners, GatewayMetrics, HttpResponseStream, PROMETHEUS_CONTENT_TYPE, ShutdownSignal,
+    check_csrf_request_allowed, generate_csrf_token, healthz_json, http_exchange, http_guard,
+    http_request, http_request_with_token, json_escape, jsonrpc, log_event, metrics_env_enabled,
+    observability, operator, percent_decode, query_param, server, write_http_response,
 };
 pub use xcr_http402::micropass;
 pub use xcr_http402::reverse_proxy::{

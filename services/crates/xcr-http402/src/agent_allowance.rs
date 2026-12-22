@@ -69,6 +69,7 @@ impl Default for ScopedAgentPolicy {
 
 /// Where a payment that needs the owner's approval stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ApprovalState {
     Waiting,
     Approved,

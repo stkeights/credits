@@ -366,7 +366,8 @@ impl HeadlessGateway {
                 LIVE_RPC_TIMEOUT,
             )
         {
-            let grant_from_miner = Amount::from_credits(20).unwrap();
+            let grant_from_miner =
+                Amount::from_bits(20u128.saturating_mul(xcr_primitives::BITS_PER_CREDIT));
             let daily_limit = DEFAULT_ACCOUNT_DAILY_LIMIT;
             let (address, public_key, signature) = xcr_sdk::sign_account_registration(
                 &seed.chain_domain(),
@@ -498,7 +499,11 @@ impl HeadlessGateway {
                     nonce,
                     daily_limit,
                 }) => (balance, nonce, daily_limit),
-                _ => (Amount::ZERO, 0, Amount::from_credits(250).unwrap()),
+                _ => (
+                    Amount::ZERO,
+                    0,
+                    Amount::from_bits(250u128.saturating_mul(xcr_primitives::BITS_PER_CREDIT)),
+                ),
             },
             _ => (Amount::ZERO, 0, Amount::ZERO),
         };
@@ -580,6 +585,10 @@ impl HeadlessGateway {
                 }
                 Ok((named, amount))
             }
+            _ => Err((
+                "403 Forbidden",
+                error_json("unsigned invoices are only permitted on the loopback operator surface"),
+            )),
         }
     }
 

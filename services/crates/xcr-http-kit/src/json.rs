@@ -5,6 +5,14 @@
 
 /// Escapes `s` for safe embedding inside a double-quoted JSON string literal, including all
 /// ASCII control characters `0x00..=0x1f`.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_http_kit::json_escape;
+///
+/// assert_eq!(json_escape("a\"b\\c\n"), "a\\\"b\\\\c\\n");
+/// ```
 pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {

@@ -37,8 +37,8 @@ cargo install --locked --path crates/xcr-gateway
 
 | Flag | Serves | May bind to | Default |
 | --- | --- | --- | --- |
-| `--http ADDR` | **Public listener.** Customer-facing merchant & paid-API routes only: `/embed/xcr-checkout.js`, `/embed/xcr-micropass.js`, `/api/invoice-uri`, `/api/qr.svg`, `/api/checkout-status`, `/api/pay-button`, `/api/receipt`, `/api/receipt-key`, `/api/reserves`, `/api/cover-fee`, `/api/402/challenge`, `/api/402/verify`, `/api/402/stream*`, `/api/relay`, `/api/relay-status`, and `/.well-known/xcr-pay.json`, plus the paid HTTP-402 reverse proxy under `--proxy-prefix` (default `/proxy`) when `--proxy-upstream` is configured. Every operator/wallet route answers `404`. | Any address. Safe behind a reverse proxy. | `127.0.0.1:8080` when neither flag is given |
-| `--admin-http ADDR` *(alias `--wallet-http`)* | **Operator listener.** Headless administration routes (`/rpc`, `/mcp`, `/api/state`, `/api/receipts`, `/api/refund`, `/api/reserves/publish`, `/api/agent*`, `/api/wallet/lock`, `/api/wallet/unlock`, `/api/scan-stealth`, `/api/shutdown`). Authenticated with the owner-only operator Bearer token (`Authorization: Bearer <token>`) or `/mcp` agent token. | Loopback IP only (`127.0.0.1:PORT` or `[::1]:PORT`). Hostnames such as `localhost` are refused. | Off unless given |
+| `--http ADDR` | **Public listener.** Customer-facing merchant & paid-API routes only: `/healthz`, `/embed/xcr-checkout.js`, `/embed/xcr-micropass.js`, `/api/invoice-uri`, `/api/qr.svg`, `/api/checkout-status`, `/api/pay-button`, `/api/receipt`, `/api/receipt-key`, `/api/reserves`, `/api/cover-fee`, `/api/402/challenge`, `/api/402/verify`, `/api/402/stream*`, `/api/relay`, `/api/relay-status`, and `/.well-known/xcr-pay.json`, plus optional `/metrics` when `--metrics` or `XCR_GATEWAY_METRICS=1` is set and the paid HTTP-402 reverse proxy under `--proxy-prefix` (default `/proxy`) when `--proxy-upstream` is configured. Every operator/wallet route answers `404`. | Any address. Safe behind a reverse proxy. | `127.0.0.1:8080` when neither flag is given |
+| `--admin-http ADDR` *(alias `--wallet-http`)* | **Operator listener.** Headless administration routes (`/healthz`, `/metrics`, `/rpc`, `/mcp`, `/api/state`, `/api/receipts`, `/api/refund`, `/api/reserves/publish`, `/api/agent*`, `/api/wallet/lock`, `/api/wallet/unlock`, `/api/scan-stealth`, `/api/shutdown`). Authenticated with the owner-only operator Bearer token (`Authorization: Bearer <token>`) or `/mcp` agent token (except unauthenticated liveness probe `GET /healthz`). | Loopback IP only (`127.0.0.1:PORT` or `[::1]:PORT`). Hostnames such as `localhost` are refused. | Off unless given |
 
 ### Operator & AI-agent authentication
 
@@ -91,7 +91,15 @@ xcr-gateway --relay --testnet --http 0.0.0.0:8080 --data-dir ./relay-data
 | `--stream SPEC` | Sell a metered stream (`name,unit=byte|line|sse-event,price_pico=N,interval=N,credit=N,max_units=N,upstream=http://HOST:PORT/PATH`). Repeatable. |
 | `--relay` | Run keyless relay desk mode only (`xcr-tx-broadcaster`). |
 | `--data-dir PATH` | Storage directory for `--relay` queue persistence (default `./gateway-data`). |
+| `--metrics` | Expose Prometheus text exposition metrics at `GET /metrics` on the public `--http` listener (also enabled via `XCR_GATEWAY_METRICS=1`; authenticated `GET /metrics` on `--admin-http` is always enabled). |
 | `--version` | Print `xcr-gateway` version and exit. |
+
+### Observability & graceful shutdown
+
+- **Liveness probe (`GET /healthz`):** Always available unauthenticated in both headless gateway mode (`{"ok":true,"mode":"headless","wallet_locked":...}`) and `--relay` mode (`{"ok":true,"mode":"relay"}`).
+- **Prometheus metrics (`GET /metrics`):** Serves `text/plain; version=0.0.4` request, status-class, payment-channel voucher, relay, and healthcheck counters (authenticated on `--admin-http`; opt-in on public `--http` / `--relay` via `--metrics` or `XCR_GATEWAY_METRICS=1`).
+- **Structured JSON logging:** Set `XCR_LOG_FORMAT=json` to emit single-line JSON lifecycle and error events to `stderr`.
+- **Graceful OS signal shutdown:** Handles `SIGINT`, `SIGTERM`, and non-ignored `SIGHUP` on Unix (`sigaction`) and console control events (`Ctrl-C`, `Ctrl-Break`, close, shutdown) on Windows (`SetConsoleCtrlHandler`) to stop accepting connections, drain in-flight sockets, flush accumulated payment-channel vouchers and stream income, and save pending relay queues before exiting.
 
 ### Checkout for merchants
 
@@ -131,9 +139,15 @@ cargo test --workspace
 | [`xcr-org/xcr-evm-swaps`](https://github.com/xcr-org/xcr-evm-swaps) | Ownerless Solidity SHA-256 HTLC atomic-swap contract (`CreditAtomicSwap.sol`) |
 | [`xcr-org/xcr-websites`](https://github.com/xcr-org/xcr-websites) | Credits websites (`xcr-credits.com`, `.org`, `.dev`, `.net`) and documentation generator |
 
+## Security & Audit Posture
+
+- **Zero third-party dependencies:** `xcr-gateway` has zero `crates.io` dependencies (enforced in CI via `cargo deny check`) and compiles cleanly against Rust `1.100.0` with `clippy::unwrap_used`, `clippy::expect_used`, and `clippy::panic` denied in production code.
+- **Hand-rolled zero-dependency cryptography:** All cryptographic primitives (ChaCha20-Poly1305 AEAD, SHA-256/SHA-512, HMAC-SHA256, Argon2id, Curve25519, ML-KEM, ML-DSA, SLH-DSA) come from Credits' first-party zero-dependency `xcr-protocol` / `xcr-crypto` crates and local HMAC wrappers. Formal third-party cryptographic and runtime security audits are scheduled prior to Mainnet Genesis (`2027-01-01T00:00:00Z`).
+- **`unsafe` isolation:** All four library crates (`xcr-http-kit`, `xcr-tx-broadcaster`, `xcr-merchant-pos`, `xcr-http402`) and `crates/xcr-gateway/src/lib.rs` enforce `#![forbid(unsafe_code)]`. Only the binary-only module `crates/xcr-gateway/src/signal.rs` is permitted scoped `unsafe` FFI to install async-signal-safe OS termination handlers (`sigaction` on Unix, `SetConsoleCtrlHandler` on Windows).
+
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Report security vulnerabilities privately via [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new).
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report security vulnerabilities privately via [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new) (see `SECURITY.md` in `xcr-org/xcr-core`).
 
 ## Licence
 

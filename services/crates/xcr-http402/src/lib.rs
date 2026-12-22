@@ -5,6 +5,7 @@
 //! guardrails, metered payment-channel streaming, and `<xcr-micropass>` capability.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod agent_allowance;
 pub mod channel_accounting;
