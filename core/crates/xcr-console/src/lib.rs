@@ -4,6 +4,8 @@
 //!
 //! 100% safe Rust (`#![forbid(unsafe_code)]`).
 
+#![forbid(unsafe_code)]
+
 mod actions;
 mod cli;
 mod modal_machine;

@@ -1598,7 +1598,7 @@ fn step_inner(
                 }
                 let entered = buf.take_passphrase();
                 if let Some(session_pin) = ctx.session_pin
-                    && entered.as_str() != session_pin.as_str()
+                    && !wallet_ops::ct_eq_secret_str(entered.as_str(), session_pin.as_str())
                 {
                     *error = Some("Passphrase did not match the active wallet session.".to_owned());
                     return (Some(modal), ModalEffect::None);
@@ -2553,7 +2553,7 @@ fn step_inner(
                     *error = Some(msg);
                     return (Some(modal), ModalEffect::None);
                 }
-                if trimmed == real_pin.as_str() {
+                if wallet_ops::ct_eq_secret_str(trimmed, real_pin.as_str()) {
                     buf.clear();
                     *error = Some(
                         "Duress PIN must differ from your real wallet passphrase.".to_owned(),
@@ -2678,6 +2678,7 @@ fn step_inner(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use xcr_console_ui::{GuardianDisplayStatus, WalletSecurityStatus};

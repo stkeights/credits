@@ -101,6 +101,7 @@ impl From<DashboardSnapshotAdapter<'_>> for DashboardSnapshotView {
             via: snap.via.map(|v| match v {
                 Via::Local => ConnectionVia::Local,
                 Via::Seed => ConnectionVia::Seed,
+                _ => ConnectionVia::Seed,
             }),
             account: snap.account.map(|a| AccountBalanceView {
                 found: a.found,
@@ -2346,10 +2347,12 @@ fn handle_event(
                 );
             }
         }
+        _ => {}
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::worker::telemetry_channel;

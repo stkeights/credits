@@ -5,6 +5,9 @@
 //! This is the ONLY crate in the `xcr-console` workspace permitted to use `unsafe_code`,
 //! keeping all higher-level rendering, node, wallet, and UI crates `#![forbid(unsafe_code)]`.
 
+#![deny(unsafe_op_in_unsafe_fn)]
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 mod ansi_input;
 pub mod sanitize;
 #[cfg(unix)]
@@ -199,6 +202,7 @@ use xcr_secrets::ZeroizingPassphrase;
 /// OS termination signal or cooperative shutdown reason recorded by the graceful shutdown
 /// subsystem (`S5-C5`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 #[repr(u8)]
 pub enum ShutdownSignal {
     /// No shutdown request has been received.
@@ -460,6 +464,19 @@ pub const fn clamp_canvas_size(cols: usize, rows: usize) -> (usize, usize) {
 
 /// Clamps reported terminal dimensions to `[MIN_COLS..=MAX_TUI_COLS] × [MIN_ROWS..=MAX_TUI_ROWS]`
 /// (always at least `1×1` and never larger than `MAX_TUI_COLS × MAX_TUI_ROWS`).
+///
+/// # Examples
+///
+/// ```
+/// use xcr_console_sys::{MAX_TUI_COLS, MAX_TUI_ROWS, MIN_COLS, MIN_ROWS, clamp_terminal_size};
+///
+/// assert_eq!(clamp_terminal_size(0, 0), (MIN_COLS, MIN_ROWS));
+/// assert_eq!(clamp_terminal_size(120, 40), (120, 40));
+/// assert_eq!(
+///     clamp_terminal_size(65_535, 65_535),
+///     (usize::from(MAX_TUI_COLS), usize::from(MAX_TUI_ROWS))
+/// );
+/// ```
 #[inline]
 pub const fn clamp_terminal_size(cols: usize, rows: usize) -> (usize, usize) {
     let (c, r) = clamp_canvas_size(cols, rows);
@@ -470,6 +487,7 @@ pub const fn clamp_terminal_size(cols: usize, rows: usize) -> (usize, usize) {
 
 /// Normalized keyboard input keys delivered to the 60-FPS TUI event loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Key {
     Char(char),
     Enter,
@@ -496,6 +514,7 @@ pub enum Key {
 
 /// Terminal input or viewport resize event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     Key(Key),
     Resize(usize, usize),
@@ -1054,6 +1073,16 @@ fn encode_base64(input: &[u8]) -> String {
 }
 
 /// Builds an OSC-52 terminal clipboard escape sequence for sanitized `text`.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_console_sys::format_osc52_clipboard;
+///
+/// // Control/ANSI escapes are stripped before Base64 encoding into OSC-52.
+/// let seq = format_osc52_clipboard("\x1b[31maddress:abc\x1b[0m");
+/// assert_eq!(seq, "\x1b]52;c;YWRkcmVzczphYmM=\x07");
+/// ```
 pub fn format_osc52_clipboard(text: &str) -> String {
     let clean = sanitize_terminal_text(text);
     let b64 = encode_base64(clean.as_bytes());
@@ -1105,6 +1134,7 @@ fn os_size() -> Option<(usize, usize)> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 

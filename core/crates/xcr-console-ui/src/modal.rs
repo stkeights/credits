@@ -452,6 +452,7 @@ pub fn overlay_modal(canvas: &mut Canvas, modal: &ModalView<'_>) -> Option<(usiz
             Tone::Danger => "Error",
             Tone::Primary => "Action",
             Tone::Neutral => "Info",
+            _ => "Info",
         },
     );
     let border_c = match modal.tone {

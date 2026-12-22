@@ -5,6 +5,8 @@
 //!
 //! 100% safe Rust (`#![forbid(unsafe_code)]`) with zero third-party crates.
 
+#![forbid(unsafe_code)]
+
 mod backdrop;
 mod canvas;
 mod format;

@@ -138,7 +138,17 @@ jobs:
 
       - name: Run Clippy
         if: matrix.os == 'ubuntu-22.04'
-        run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked --offline -- -D warnings
+
+      - name: Check rustdoc (zero warnings)
+        if: matrix.os == 'ubuntu-22.04'
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --locked --offline --workspace
+
+      - name: Run doc-tests
+        if: matrix.os == 'ubuntu-22.04'
+        run: cargo test --locked --offline --workspace --doc
 
       - name: Run workspace tests
         run: cargo test --workspace --locked --offline

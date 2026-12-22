@@ -4,6 +4,8 @@
 //!
 //! 100% safe Rust (`#![forbid(unsafe_code)]`).
 
+#![forbid(unsafe_code)]
+
 pub mod headless;
 pub mod layout;
 pub mod lifecycle;
@@ -11,7 +13,11 @@ pub mod readiness;
 pub mod telemetry;
 pub mod wal;
 
-pub use headless::{run_daemon_with_stop_flag, run_peer_with_stop_flag, try_dispatch};
+pub use headless::{
+    LOG_FORMAT_ENV, LogFormat, format_headless_log_line, format_startup_banner,
+    format_startup_banner_with_format, run_daemon_with_stop_flag, run_peer_with_stop_flag,
+    try_dispatch,
+};
 pub use layout::{
     Layout, NETWORK_MODE_AUTO, NETWORK_MODE_TESTNET_ONLY, NETWORK_MODE_TESTNET_PINNED, TempLayout,
     derive_mainnet_cutover_dir,

@@ -259,6 +259,18 @@ pub struct Canvas {
 impl Canvas {
     /// Creates a frame using the cached sky backdrop + optional ambient `∀` rain.
     /// Defensively clamps dimensions to `1..=MAX_TUI_COLS` × `1..=MAX_TUI_ROWS`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xcr_console_render::{BackdropCache, Canvas, Mode, TEXT};
+    ///
+    /// let mut cache = BackdropCache::new();
+    /// let mut canvas = Canvas::with_backdrop(32, 4, 32, &mut cache, None);
+    /// canvas.put_str(0, 0, 32, "CREDITS", TEXT, true);
+    /// let plain = canvas.render_full(Mode::Plain, None);
+    /// assert!(plain.contains("CREDITS"));
+    /// ```
     pub fn with_backdrop(
         cols: usize,
         rows: usize,
@@ -692,6 +704,7 @@ impl Drop for Canvas {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::palette::{BORDER_STRONG, SURFACE_RAISED};

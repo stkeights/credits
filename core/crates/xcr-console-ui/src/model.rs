@@ -24,6 +24,7 @@ const SPARKLINE_BITS_PER_CREDIT: f64 = 1_000_000_000_000.0;
 
 /// Telemetry connection source displayed in the top navigation bar and Network card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ConnectionVia {
     Local,
     Seed,
@@ -217,6 +218,7 @@ fn push_history_capped(buf: &mut Vec<f64>, val: f64) {
 
 /// Active top-level dashboard tab (`Wallet` or `Node`), switchable live with `[Tab]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AppTab {
     Wallet,
     Node,
@@ -264,6 +266,7 @@ pub const fn actions_for_tab(tab: AppTab) -> &'static [(&'static str, &'static s
 
 /// Current session wallet unlock state.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Identity {
     Missing,
     Locked,
@@ -272,6 +275,7 @@ pub enum Identity {
 
 /// A line inside a floating modal card.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum DialogLine {
     Blank,
     Text(String),
@@ -295,6 +299,7 @@ pub struct ModalInput<'a> {
 
 /// Active account signature scheme displayed on the Wallet dashboard and PQ rotation modal (`S5-E5`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AccountSignatureScheme {
     /// Genesis default hybrid signature scheme (Schnorr-25519 + ML-DSA-65).
     #[default]
@@ -340,6 +345,7 @@ impl AccountSignatureScheme {
 
 /// Guardian protection status surfaced on the Wallet dashboard and Guardian modal (`S5-C4`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GuardianDisplayStatus {
     /// No guardian key registered for this wallet.
     #[default]
@@ -467,6 +473,7 @@ pub struct WalletSecurityStatus {
 /// Pure zero-I/O value type: callers supply the current Unix clock or standby evaluation rather
 /// than reading `SystemTime::now()` inside `xcr-console-ui`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CutoverStatus {
     /// No cutover banner (already post-genesis live Mainnet, or LocalDevnet).
     #[default]

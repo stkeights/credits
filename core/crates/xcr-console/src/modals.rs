@@ -66,6 +66,7 @@ impl Drop for OwnedModal {
                     wipe_string(k);
                     wipe_string(v);
                 }
+                _ => {}
             }
         }
     }
@@ -2361,6 +2362,7 @@ pub(crate) fn handle_modal_key(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use std::time::Duration;

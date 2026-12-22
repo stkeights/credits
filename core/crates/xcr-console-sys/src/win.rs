@@ -552,6 +552,7 @@ pub(crate) fn poll_console_events(
             if rc != WAIT_OBJECT_0 {
                 return;
             }
+            // SAFETY: `stdin_handle` is a valid console input handle checked in `enter_raw_mode`.
             let ok_after =
                 unsafe { GetNumberOfConsoleInputEvents(stdin_handle, &raw mut avail) != 0 };
             if !ok_after || avail == 0 {
@@ -763,6 +764,7 @@ pub(crate) fn read_stdin_line(max_bytes: usize) -> Option<Vec<u8>> {
     let mut overflowed = false;
     loop {
         let mut read_bytes: u32 = 0;
+        // SAFETY: `handle` is a valid non-null stdin handle and `byte` is stack-allocated.
         let ok = unsafe {
             ReadFile(
                 handle,
@@ -885,17 +887,28 @@ pub(crate) fn read_no_echo_line(max_bytes: usize) -> Option<Vec<u8>> {
 /// Checks whether the open process handle `h` is still alive (`18 M-04`).
 /// Prefers `WaitForSingleObject(h, 0) == WAIT_TIMEOUT` when `SYNCHRONIZE` is granted so a process
 /// exiting with code `259` (`STILL_ACTIVE`) is never misclassified as running.
+///
+/// # Safety
+/// `h` must be an open Win32 process handle with `SYNCHRONIZE` (if `has_synchronize` is `true`)
+/// or `PROCESS_QUERY_LIMITED_INFORMATION` access.
 unsafe fn handle_is_running(h: isize, has_synchronize: bool) -> bool {
     if has_synchronize {
+        // SAFETY: Caller guarantees `h` is a valid open process handle with `SYNCHRONIZE` access.
         return unsafe { WaitForSingleObject(h, 0) == WAIT_TIMEOUT };
     }
     let mut exit_code: u32 = 0;
+    // SAFETY: Caller guarantees `h` is a valid open process handle with query access; `exit_code` is stack-allocated.
     unsafe { GetExitCodeProcess(h, &raw mut exit_code) != 0 && exit_code == STILL_ACTIVE }
 }
 
+/// Queries the base executable filename for an open Win32 process handle `h`.
+///
+/// # Safety
+/// `h` must be an open Win32 process handle with `PROCESS_QUERY_LIMITED_INFORMATION` access.
 unsafe fn query_image_base_name(h: isize) -> Option<String> {
     let mut buf = [0u16; 1024];
     let mut cap = buf.len() as u32;
+    // SAFETY: Caller guarantees `h` is a valid open process handle and `buf` holds `cap` UTF-16 units.
     if unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &raw mut cap) } == 0 || cap == 0
     {
         return None;
@@ -1031,6 +1044,7 @@ pub(crate) fn set_clipboard_text(text: &str) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 

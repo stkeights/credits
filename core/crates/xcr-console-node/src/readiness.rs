@@ -672,6 +672,7 @@ fn check_wal_health_with_rpc(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use std::fs;
 

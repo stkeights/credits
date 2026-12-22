@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+#![forbid(unsafe_code)]
+
 use std::process::ExitCode;
 
 /// Installs the bit-exact-verified SIMD crypto backend once at startup, emitting a non-fatal

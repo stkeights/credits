@@ -154,6 +154,15 @@ fn strip_terminal_sequences(raw: &str, mode: WhitespaceMode) -> String {
 /// Strips ANSI / C1 escape sequences (`\x1b`, CSI, OSC, DCS, SOS, PM, APC, nF, Fe/Fp/Fs), C0/C1
 /// control characters, BiDi overrides/isolates/marks, zero-width marks, and Unicode Tag characters
 /// from untrusted network, log, or RPC strings before terminal display.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_console_sys::sanitize_terminal_text;
+///
+/// let untrusted = "\x1b]52;c;cHdu\x07\u{202e}\x1b[31m@alice.xcr\x1b[0m\n";
+/// assert_eq!(sanitize_terminal_text(untrusted), "@alice.xcr");
+/// ```
 pub fn sanitize_terminal_text(raw: &str) -> String {
     strip_terminal_sequences(raw, WhitespaceMode::SingleLineCollapse)
         .trim()

@@ -563,6 +563,7 @@ pub fn cancel_stuck_nonce(layout: &Layout, pin: &ZeroizingPassphrase) -> Result<
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::ops::create_profile_wallet;

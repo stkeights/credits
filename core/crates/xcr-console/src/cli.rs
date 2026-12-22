@@ -4861,6 +4861,7 @@ fn cli_locality_bridge_status(nullifier_hex: &str) -> ExitCode {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use xcr_console_node::TempLayout;

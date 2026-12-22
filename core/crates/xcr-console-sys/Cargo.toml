@@ -2,6 +2,7 @@
 name = "xcr-console-sys"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 repository.workspace = true
@@ -9,8 +10,16 @@ description = "Zero-dependency native Win32 & POSIX terminal raw-mode, secret in
 
 # Intentionally isolates native OS console & process FFI (`kernel32` on Windows, `libc` on Unix)
 # inside this single platform crate so every other `xcr-console-*` crate stays `#![forbid(unsafe_code)]`.
+# Mirrors `[workspace.lints.rust]` (except `unsafe_code`) and `[workspace.lints.clippy]`.
 [lints.rust]
 unsafe_code = "allow"
+unused_must_use = "deny"
+unreachable_patterns = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
 
 [dependencies]
 xcr-secrets.workspace = true

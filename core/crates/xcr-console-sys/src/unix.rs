@@ -638,9 +638,10 @@ unsafe fn query_sigaction(sig: c_int) -> io::Result<SigAction> {
 }
 
 unsafe fn install_sigaction(sig: c_int, handler: usize, flags: c_int) -> io::Result<SigAction> {
-    // SAFETY: Builds a clean `SigAction` with empty `sa_mask` and installs it atomically.
+    // SAFETY: Builds a clean `SigAction` with empty `sa_mask` via `sigemptyset`.
     let act = unsafe { SigAction::new(handler, flags) };
     let mut old = SigAction::default();
+    // SAFETY: Installs `act` atomically for `sig` and captures the previous disposition into `old`.
     if unsafe { sigaction(sig, &raw const act, &raw mut old) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -1130,6 +1131,7 @@ pub(crate) fn terminate_process(pid: u32) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 

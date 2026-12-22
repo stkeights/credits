@@ -7,6 +7,15 @@ use crate::canvas::{Canvas, Rect, Span, char_display_width, str_display_width};
 use crate::palette::{BORDER, MUTED, PRIMARY, SURFACE, TEXT, Tone};
 
 /// Plain text cut to `max` display columns, ending in `…` when it was longer.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_console_render::ellipsize;
+///
+/// assert_eq!(ellipsize("credits", 10), "credits");
+/// assert_eq!(ellipsize("credits-console", 8), "credits…");
+/// ```
 pub fn ellipsize(s: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
@@ -109,6 +118,16 @@ pub fn whole_credits(bits: u128) -> String {
 ///
 /// Uses [`Amount::display_parts`] so at least two fractional digits are always shown while
 /// preserving every significant non-zero decimal place up to 12 decimals.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_console_render::amount;
+///
+/// assert_eq!(amount(1_000_000_000_000), "1.00");
+/// assert_eq!(amount(1_234_560_000_000_000), "1,234.56");
+/// assert_eq!(amount(10_000_000), "0.00001");
+/// ```
 pub fn amount(bits: u128) -> String {
     let (whole, frac) = Amount::from_bits(bits).display_parts();
     format!("{whole}{frac}")

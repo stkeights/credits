@@ -36,6 +36,7 @@ const LOG_TAIL_MAX_LINES: usize = 256;
 
 /// Where live network figures came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Via {
     Local,
     Seed,
@@ -727,13 +728,14 @@ fn poll_shared_telemetry_pool(
     let profile = network_profile_for_label(network_name);
     let local_port = local_addr.map(|a| a.port());
     let mut guard = POOL.lock().unwrap_or_else(|poison| poison.into_inner());
-    let needs_init = guard
+    let pool = if guard
         .as_ref()
-        .is_none_or(|p| !p.matches_layout(layout, network_name));
-    if needs_init {
-        *guard = Some(TelemetryPeerPool::for_layout(layout, network_name));
-    }
-    let pool = guard.as_mut().expect("initialized above");
+        .is_none_or(|p| !p.matches_layout(layout, network_name))
+    {
+        guard.insert(TelemetryPeerPool::for_layout(layout, network_name))
+    } else {
+        guard.get_or_insert_with(|| TelemetryPeerPool::for_layout(layout, network_name))
+    };
     pool.probe_telemetry(
         Instant::now(),
         local_addr,
@@ -868,6 +870,7 @@ pub fn tail_log_lines(layout: &Layout, max_lines: usize) -> Vec<String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::layout::TempLayout;

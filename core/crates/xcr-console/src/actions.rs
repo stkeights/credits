@@ -156,6 +156,7 @@ pub(crate) fn handle_dashboard_key(
         | Key::CtrlW
         | Key::PasteStart
         | Key::PasteEnd => {}
+        _ => {}
     }
 }
 
@@ -807,6 +808,7 @@ pub(crate) fn receive_lines(info: &ReceiveInfo) -> Vec<DialogLine> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use std::time::Duration;
@@ -948,6 +950,7 @@ mod tests {
             | DialogLine::Address(s) => s.contains("hiddenreal"),
             DialogLine::KeyVal(k, v) => k.contains("hiddenreal") || v.contains("hiddenreal"),
             DialogLine::Blank => false,
+            _ => false,
         }));
 
         // History action under decoy session runs off main thread via `recent_activity_lines_with_seed`:

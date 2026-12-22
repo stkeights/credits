@@ -23,7 +23,7 @@ use xcr_wallet::silent_sos;
 use xcr_wallet::vault;
 
 use crate::ops::{DEFAULT_TX_FEE, format_exact_xcr};
-use crate::passphrase::parse_pin;
+use crate::passphrase::{ct_eq_secret_str, parse_pin};
 use crate::profiles::active_wallet_path;
 use crate::session_service::WalletSessionService;
 
@@ -72,7 +72,10 @@ fn format_rpc_receipt(action: &str, resp: NodeRpcResponse) -> Result<String, Str
 // ============================================================================
 
 /// Live summary of the active wallet's PQ ZK Shielded Pool state and viewing keys.
-#[derive(Clone, Debug)]
+///
+/// Redacts `ivk_uri` and `fvk_uri` in [`std::fmt::Debug`] output and wipes both viewing-key
+/// strings from memory on [`Drop`].
+#[derive(Clone)]
 pub struct ShieldedPoolOverview {
     pub shielded_address: String,
     pub shielded_bits: u128,
@@ -81,6 +84,31 @@ pub struct ShieldedPoolOverview {
     pub fvk_uri: String,
     pub online: bool,
     pub status_note: String,
+}
+
+impl std::fmt::Debug for ShieldedPoolOverview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShieldedPoolOverview")
+            .field("shielded_address", &self.shielded_address)
+            .field("shielded_bits", &self.shielded_bits)
+            .field("note_count", &self.note_count)
+            .field("ivk_uri", &"[REDACTED]")
+            .field("fvk_uri", &"[REDACTED]")
+            .field("online", &self.online)
+            .field("status_note", &self.status_note)
+            .finish()
+    }
+}
+
+impl Drop for ShieldedPoolOverview {
+    fn drop(&mut self) {
+        let mut ivk = std::mem::take(&mut self.ivk_uri).into_bytes();
+        ivk.resize(ivk.capacity(), 0);
+        xcr_crypto::zeroize_bytes(&mut ivk);
+        let mut fvk = std::mem::take(&mut self.fvk_uri).into_bytes();
+        fvk.resize(fvk.capacity(), 0);
+        xcr_crypto::zeroize_bytes(&mut fvk);
+    }
 }
 
 /// Inspects the active wallet's PQ ZK Shielded Pool address, viewing keys (`FVK`/`IVK`),
@@ -461,6 +489,16 @@ pub fn vault_cancel_withdrawal_with_session(
 // ============================================================================
 
 /// Parses a user-entered cancel window (`10m`, `1h`, `24h`, `90s`, or plain seconds).
+///
+/// # Examples
+///
+/// ```
+/// use xcr_console_wallet::{format_cancel_window, parse_cancel_window};
+///
+/// assert_eq!(parse_cancel_window("10m"), Some(600));
+/// assert_eq!(parse_cancel_window("1h"), Some(3600));
+/// assert_eq!(format_cancel_window(600), "10 minutes");
+/// ```
 pub fn parse_cancel_window(text: &str) -> Option<u64> {
     cancellable::parse_window(text)
 }
@@ -583,7 +621,7 @@ pub fn configure_duress_pin(
     duress_pin: &str,
 ) -> Result<DuressSetupResult, String> {
     parse_pin(duress_pin)?;
-    if real_password == duress_pin {
+    if ct_eq_secret_str(real_password, duress_pin) {
         return Err("Duress PIN must be different from your real wallet passphrase.".to_owned());
     }
     let path = active_wallet_path(layout);
@@ -657,6 +695,7 @@ pub fn format_bits_exact(bits: u128) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use xcr_console_node::TempLayout;
@@ -863,5 +902,39 @@ mod tests {
         let mut lock_os = decoy_pins.as_os_str().to_owned();
         lock_os.push(".lock");
         let _ = fs::remove_file(PathBuf::from(lock_os));
+    }
+
+    #[test]
+    fn shielded_pool_overview_debug_redacts_viewing_keys_and_drops_cleanly() {
+        let ivk_secret = "xcrivk1_secret_incoming_viewing_key_material_9f8e7d6c";
+        let fvk_secret = "xcrfvk1_secret_full_viewing_key_material_1a2b3c4d";
+        let overview = ShieldedPoolOverview {
+            shielded_address: "address/shielded:public_demo_addr".to_owned(),
+            shielded_bits: 1_500_000_000_000,
+            note_count: 2,
+            ivk_uri: ivk_secret.to_owned(),
+            fvk_uri: fvk_secret.to_owned(),
+            online: true,
+            status_note: "Synced (2 unspent shielded notes)".to_owned(),
+        };
+        let dbg = format!("{overview:?}");
+        assert!(
+            !dbg.contains(ivk_secret),
+            "ShieldedPoolOverview Debug leaked ivk_uri: {dbg}"
+        );
+        assert!(
+            !dbg.contains(fvk_secret),
+            "ShieldedPoolOverview Debug leaked fvk_uri: {dbg}"
+        );
+        assert!(
+            dbg.contains("ivk_uri: \"[REDACTED]\""),
+            "expected redacted ivk_uri in Debug output: {dbg}"
+        );
+        assert!(
+            dbg.contains("fvk_uri: \"[REDACTED]\""),
+            "expected redacted fvk_uri in Debug output: {dbg}"
+        );
+        assert!(dbg.contains("address/shielded:public_demo_addr"));
+        drop(overview);
     }
 }

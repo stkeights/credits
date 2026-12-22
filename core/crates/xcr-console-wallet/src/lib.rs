@@ -5,6 +5,8 @@
 //!
 //! 100% safe Rust (`#![forbid(unsafe_code)]`).
 
+#![forbid(unsafe_code)]
+
 pub mod activity;
 pub mod backup_verify;
 pub mod ops;
@@ -45,7 +47,9 @@ pub use ops::{
     unlock_active_wallet, verify_fee_sponsorship_voucher, wallet_birthday_epoch,
     watch_and_mine_handle,
 };
-pub use passphrase::{MIN_PASSPHRASE_CHARS, PIN_REFUSED, parse_pin, parse_unlock_secret};
+pub use passphrase::{
+    MIN_PASSPHRASE_CHARS, PIN_REFUSED, ct_eq_secret_str, parse_pin, parse_unlock_secret,
+};
 pub use policy_and_pairing::{
     ApprovedDevicePairing, DevicePairingReceiver, approve_device_pairing_for_active_wallet,
     approve_device_pairing_full_seed_for_active_wallet, cancel_stuck_nonce,

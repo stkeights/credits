@@ -457,11 +457,31 @@ pub fn import_watch_only_profile(
     Ok(sanitize_terminal_text(&summary))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct WatchedStealthUtxo {
     one_time_address: Address,
     amount: Amount,
     decrypted_memo: Option<String>,
+}
+
+impl std::fmt::Debug for WatchedStealthUtxo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WatchedStealthUtxo")
+            .field("one_time_address", &self.one_time_address)
+            .field("amount", &self.amount)
+            .field("decrypted_memo", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for WatchedStealthUtxo {
+    fn drop(&mut self) {
+        if let Some(memo) = self.decrypted_memo.take() {
+            let mut bytes = memo.into_bytes();
+            bytes.resize(bytes.capacity(), 0);
+            xcr_crypto::zeroize_bytes(&mut bytes);
+        }
+    }
 }
 
 struct TreasuryAuditSnapshot {
@@ -899,6 +919,7 @@ pub(crate) fn format_decimal_12(amount: Amount) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use std::sync::Arc;
@@ -1953,5 +1974,34 @@ mod tests {
         assert_eq!(summary.account_balance, acct_amt);
         assert_eq!(summary.unspent_stealth_balance, stealth_amt);
         assert_eq!(summary.total_balance, Amount::from_credits(525).unwrap());
+    }
+
+    #[test]
+    fn watched_stealth_utxo_debug_redacts_decrypted_memo() {
+        let memo_secret = "CONFIDENTIAL_PAYROLL_INVOICE_994821";
+        let with_memo = WatchedStealthUtxo {
+            one_time_address: Address::default(),
+            amount: Amount::from_credits(42).unwrap(),
+            decrypted_memo: Some(memo_secret.to_owned()),
+        };
+        let dbg_some = format!("{with_memo:?}");
+        assert!(
+            !dbg_some.contains(memo_secret),
+            "WatchedStealthUtxo Debug leaked decrypted_memo: {dbg_some}"
+        );
+        assert!(
+            dbg_some.contains("decrypted_memo: \"[REDACTED]\""),
+            "expected redacted decrypted_memo in Debug output: {dbg_some}"
+        );
+
+        let without_memo = WatchedStealthUtxo {
+            one_time_address: Address::default(),
+            amount: Amount::ZERO,
+            decrypted_memo: None,
+        };
+        let dbg_none = format!("{without_memo:?}");
+        assert!(dbg_none.contains("decrypted_memo: \"[REDACTED]\""));
+        drop(with_memo);
+        drop(without_memo);
     }
 }

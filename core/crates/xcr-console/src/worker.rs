@@ -2280,6 +2280,7 @@ fn execute_action_job_kind(job: ActionJobKind) -> ActionResultKind {
             }
         }
         #[cfg(test)]
+        #[allow(clippy::panic)]
         ActionJobKind::TestPanic(msg) => {
             panic!("{msg}");
         }
@@ -2287,6 +2288,7 @@ fn execute_action_job_kind(job: ActionJobKind) -> ActionResultKind {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use std::thread;

@@ -7,6 +7,7 @@ use std::io::{self, IsTerminal};
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Mode {
     Plain,
     /// Interactive monochrome SGR TUI (`NO_COLOR=1` on a live TTY): uses bold, dim, and reverse
@@ -117,6 +118,16 @@ impl Rgb {
     /// `[0, 95, 135, 175, 215, 255]` and the 24-step greyscale ramp (`8 + 10*i`), picking the
     /// closer index so dark Smoked Gunmetal surfaces map to dark greys (`232..=236`) rather than
     /// navy (`17`) or mid-grey (`59`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xcr_console_render::{Rgb, SKY_TOP};
+    ///
+    /// assert_eq!(Rgb(0, 0, 0).to_ansi256(), 16);
+    /// assert_eq!(Rgb(255, 255, 255).to_ansi256(), 231);
+    /// assert!((232..=236).contains(&SKY_TOP.to_ansi256()));
+    /// ```
     pub const fn to_ansi256(self) -> u8 {
         index256(self)
     }
@@ -163,6 +174,7 @@ pub const DANGER_SOFT: Rgb = Rgb(0x36, 0x17, 0x17);
 
 /// Semantic tone for figures and status chips.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Tone {
     Neutral,
     Primary,

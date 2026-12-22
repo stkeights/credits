@@ -10,6 +10,7 @@
 //! indefinitely. See `xcr-org/.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`.
 
 use std::env;
+use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -39,6 +40,160 @@ use crate::lifecycle::{
     try_acquire_node_lock_for_upgrade_handoff, verify_existing_node_identity,
 };
 use crate::wal::{run_compact_wal_cmd, run_repair_wal_cmd};
+
+/// Environment variable selecting headless `peer`/`daemon` log line formatting (`human` default,
+/// or `json` for single-line RFC 8259 structured JSON logs with zero third-party dependencies).
+pub const LOG_FORMAT_ENV: &str = "XCR_LOG_FORMAT";
+
+/// Output format for headless `peer` / `daemon` log messages (`XCR_LOG_FORMAT`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LogFormat {
+    /// Human-readable terminal/journald log lines (default).
+    #[default]
+    Human,
+    /// Single-line RFC 8259 JSON objects (`XCR_LOG_FORMAT=json`).
+    Json,
+}
+
+impl LogFormat {
+    /// Parses a raw `XCR_LOG_FORMAT` value (`"json"` case-insensitively selects [`LogFormat::Json`];
+    /// any unset, empty, or other value preserves [`LogFormat::Human`] as the safe default).
+    #[inline]
+    #[must_use]
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("json") => Self::Json,
+            _ => Self::Human,
+        }
+    }
+
+    /// Reads [`LOG_FORMAT_ENV`] (`XCR_LOG_FORMAT`) from the process environment.
+    #[inline]
+    #[must_use]
+    pub fn from_env() -> Self {
+        let raw = env::var(LOG_FORMAT_ENV).ok();
+        Self::parse(raw.as_deref())
+    }
+}
+
+/// Appends `value` as a quoted RFC 8259 JSON string after stripping unsafe terminal escapes/BiDi
+/// characters so JSON logs remain valid and terminal-safe with zero external crates.
+fn push_json_escaped_str(out: &mut String, value: &str) {
+    let clean = xcr_console_sys::sanitize_terminal_text(value);
+    out.push('"');
+    for ch in clean.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Formats one headless `peer`/`daemon` log record as either human-readable text
+/// ([`LogFormat::Human`], the default) or a single-line RFC 8259 JSON object
+/// ([`LogFormat::Json`], selected via `XCR_LOG_FORMAT=json`) with zero third-party dependencies.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_console_node::{LogFormat, format_headless_log_line};
+///
+/// let human = format_headless_log_line(
+///     LogFormat::Human,
+///     1_798_761_600,
+///     "info",
+///     "PoNC",
+///     "Active CPU compute threads: 4",
+///     &[("threads", "4")],
+/// );
+/// assert_eq!(human, "[PoNC] Active CPU compute threads: 4");
+///
+/// let json = format_headless_log_line(
+///     LogFormat::Json,
+///     1_798_761_600,
+///     "info",
+///     "PoNC",
+///     "Active CPU compute threads: 4",
+///     &[("threads", "4")],
+/// );
+/// assert_eq!(
+///     json,
+///     r#"{"ts_unix":1798761600,"level":"info","component":"PoNC","msg":"Active CPU compute threads: 4","threads":"4"}"#
+/// );
+/// ```
+#[must_use]
+pub fn format_headless_log_line(
+    format: LogFormat,
+    ts_unix: u64,
+    level: &str,
+    component: &str,
+    message: &str,
+    fields: &[(&str, &str)],
+) -> String {
+    match format {
+        LogFormat::Human => {
+            let clean_msg = xcr_console_sys::sanitize_terminal_text(message);
+            let clean_comp = xcr_console_sys::sanitize_terminal_text(component);
+            if clean_comp.is_empty() {
+                clean_msg
+            } else {
+                format!("[{clean_comp}] {clean_msg}")
+            }
+        }
+        LogFormat::Json => {
+            let mut out = String::with_capacity(96 + message.len());
+            let _ = write!(out, "{{\"ts_unix\":{ts_unix},\"level\":");
+            push_json_escaped_str(&mut out, level);
+            out.push_str(",\"component\":");
+            push_json_escaped_str(&mut out, component);
+            out.push_str(",\"msg\":");
+            push_json_escaped_str(&mut out, message);
+            for &(key, val) in fields {
+                out.push(',');
+                push_json_escaped_str(&mut out, key);
+                out.push(':');
+                push_json_escaped_str(&mut out, val);
+            }
+            out.push('}');
+            out
+        }
+    }
+}
+
+fn emit_headless_stderr(level: &str, component: &str, message: &str, fields: &[(&str, &str)]) {
+    let line = format_headless_log_line(
+        LogFormat::from_env(),
+        current_unix_secs(),
+        level,
+        component,
+        message,
+        fields,
+    );
+    eprintln!("{line}");
+}
+
+fn emit_headless_stdout(level: &str, component: &str, message: &str, fields: &[(&str, &str)]) {
+    let line = format_headless_log_line(
+        LogFormat::from_env(),
+        current_unix_secs(),
+        level,
+        component,
+        message,
+        fields,
+    );
+    println!("{line}");
+}
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn start_opencl_gpu_worker() -> Option<String> {
@@ -78,7 +233,7 @@ pub fn configure_runtime_and_watchdog(
     .map(|_| ())
     .map_err(|(code, msg)| {
         if !msg.is_empty() {
-            eprintln!("{msg}");
+            emit_headless_stderr("error", "runtime", &msg, &[]);
         }
         code
     })
@@ -94,15 +249,23 @@ pub(crate) fn configure_runtime_and_watchdog_with_lock(
     network: NetworkProfile,
     explicit_update_mode: Option<AutoUpdateMode>,
 ) -> Result<NodeLockGuard, (ExitCode, String)> {
-    configure_runtime_inner(
+    match configure_runtime_inner(
         data_dir,
         seed_peers,
         bind_addr,
         network,
         explicit_update_mode,
         true,
-    )
-    .map(|guard| guard.expect("lock requested"))
+    )? {
+        Some(guard) => Ok(guard),
+        None => Err((
+            ExitCode::from(1),
+            format!(
+                "internal error: exclusive node lock was not acquired for {}",
+                data_dir.display()
+            ),
+        )),
+    }
 }
 
 fn configure_runtime_inner(
@@ -195,15 +358,26 @@ fn configure_runtime_inner(
     {
         set_ponc_miner_threads(parsed_t.max(1));
     }
-    eprintln!(
-        "[PoNC] Active CPU compute threads: {} (proportional difficulty-weighted Share-DAG)",
-        current_ponc_miner_threads()
+    let threads = current_ponc_miner_threads();
+    let threads_str = threads.to_string();
+    emit_headless_stderr(
+        "info",
+        "PoNC",
+        &format!(
+            "Active CPU compute threads: {threads} (proportional difficulty-weighted Share-DAG)"
+        ),
+        &[("threads", &threads_str)],
     );
     if is_gpu_zk_boost_enabled()
         && let Some(gpu_name) = start_opencl_gpu_worker()
     {
-        eprintln!(
-            "[PoNC-GPU] Headless GPU ZK prover ready in its worker process: {gpu_name} (0W idle until tx flow)"
+        emit_headless_stderr(
+            "info",
+            "PoNC-GPU",
+            &format!(
+                "Headless GPU ZK prover ready in its worker process: {gpu_name} (0W idle until tx flow)"
+            ),
+            &[("gpu", &gpu_name)],
         );
     }
 
@@ -219,17 +393,31 @@ fn configure_runtime_inner(
             let days = seconds_remaining / 86_400;
             let hours = (seconds_remaining % 86_400) / 3_600;
             let mins = (seconds_remaining % 3_600) / 60;
-            println!(
-                "[STANDBY] Mainnet ({}) armed in Live Standby Mesh — {days}d {hours}h {mins}m until {} (auto-unlocks once the first Bitcoin block at or after {} has {} confirmations, about an hour later).",
-                network.chain_id(),
-                MAINNET_GENESIS_ISO8601,
-                MAINNET_GENESIS_ISO8601,
-                xcr_consensus::GENESIS_CROSSING_CONFIRMATIONS
+            let rem_str = seconds_remaining.to_string();
+            emit_headless_stdout(
+                "info",
+                "STANDBY",
+                &format!(
+                    "Mainnet ({}) armed in Live Standby Mesh — {days}d {hours}h {mins}m until {} (auto-unlocks once the first Bitcoin block at or after {} has {} confirmations, about an hour later).",
+                    network.chain_id(),
+                    MAINNET_GENESIS_ISO8601,
+                    MAINNET_GENESIS_ISO8601,
+                    xcr_consensus::GENESIS_CROSSING_CONFIRMATIONS
+                ),
+                &[
+                    ("chain_id", network.chain_id()),
+                    ("seconds_remaining", &rem_str),
+                ],
             );
         }
         if xcr_consensus::MAINNET_BTC_GENESIS_CHECKPOINT.is_none() {
-            eprintln!(
-                "[STANDBY] WARNING: this build has no pinned Bitcoin genesis checkpoint and can never unlock Mainnet Epoch 0. Install the final Mainnet readiness release before {MAINNET_GENESIS_ISO8601}."
+            emit_headless_stderr(
+                "warn",
+                "STANDBY",
+                &format!(
+                    "WARNING: this build has no pinned Bitcoin genesis checkpoint and can never unlock Mainnet Epoch 0. Install the final Mainnet readiness release before {MAINNET_GENESIS_ISO8601}."
+                ),
+                &[("chain_id", network.chain_id())],
             );
         }
     }
@@ -648,8 +836,31 @@ Options:
 }
 
 /// Formats a clean, structured startup banner for `peer` / `daemon` showing network, data dir,
-/// bind address, and readiness status.
+/// bind address, and readiness status (human-readable default).
 pub fn format_startup_banner(
+    role: &str,
+    network: NetworkProfile,
+    data_dir: &Path,
+    bind_addr: SocketAddr,
+    readiness_summary: &str,
+) -> String {
+    format_startup_banner_with_format(
+        LogFormat::Human,
+        0,
+        role,
+        network,
+        data_dir,
+        bind_addr,
+        readiness_summary,
+    )
+}
+
+/// Formats the `peer` / `daemon` startup record in either [`LogFormat::Human`] (multi-line human
+/// banner) or [`LogFormat::Json`] (single-line RFC 8259 JSON object for `XCR_LOG_FORMAT=json`).
+#[must_use]
+pub fn format_startup_banner_with_format(
+    format: LogFormat,
+    ts_unix: u64,
     role: &str,
     network: NetworkProfile,
     data_dir: &Path,
@@ -658,12 +869,33 @@ pub fn format_startup_banner(
 ) -> String {
     let clean_dir = xcr_console_sys::sanitize_terminal_text(&data_dir.display().to_string());
     let clean_ready = xcr_console_sys::sanitize_terminal_text(readiness_summary);
-    format!(
-        "Credits (XCR) {role} starting — {}\n  Network   : {} ({:?})\n  Data dir  : {clean_dir}\n  Bind addr : {bind_addr}\n  Readiness : {clean_ready}",
-        xcr_primitives::FULL_VERSION,
-        network.chain_id(),
-        network,
-    )
+    match format {
+        LogFormat::Human => format!(
+            "Credits (XCR) {role} starting — {}\n  Network   : {} ({:?})\n  Data dir  : {clean_dir}\n  Bind addr : {bind_addr}\n  Readiness : {clean_ready}",
+            xcr_primitives::FULL_VERSION,
+            network.chain_id(),
+            network,
+        ),
+        LogFormat::Json => {
+            let bind_str = bind_addr.to_string();
+            let net_debug = format!("{network:?}");
+            format_headless_log_line(
+                LogFormat::Json,
+                ts_unix,
+                "info",
+                role,
+                &format!("Credits (XCR) {role} starting"),
+                &[
+                    ("version", xcr_primitives::FULL_VERSION),
+                    ("chain_id", network.chain_id()),
+                    ("network", &net_debug),
+                    ("data_dir", &clean_dir),
+                    ("bind_addr", &bind_str),
+                    ("readiness", &clean_ready),
+                ],
+            )
+        }
+    }
 }
 
 fn quick_dir_readiness_summary(data_dir: &Path, network: NetworkProfile) -> String {
@@ -732,13 +964,23 @@ pub fn run_peer_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> ExitCo
     ) {
         let mainnet_dir =
             resolve_cutover_mainnet_dir(&active_data_dir, parsed.mainnet_data_dir.as_deref());
-        eprintln!(
-            "[CUTOVER] Mainnet genesis ({MAINNET_GENESIS_ISO8601}) already reached; promoting pre-staged Mainnet reward routing from {} into {} and launching Mainnet.",
-            active_data_dir.display(),
-            mainnet_dir.display()
+        let from_dir = active_data_dir.display().to_string();
+        let to_dir = mainnet_dir.display().to_string();
+        emit_headless_stderr(
+            "info",
+            "CUTOVER",
+            &format!(
+                "Mainnet genesis ({MAINNET_GENESIS_ISO8601}) already reached; promoting pre-staged Mainnet reward routing from {from_dir} into {to_dir} and launching Mainnet."
+            ),
+            &[("from_dir", &from_dir), ("to_dir", &to_dir)],
         );
         if let Err(err) = migrate_pay_to_for_mainnet_cutover(&active_data_dir, &mainnet_dir) {
-            eprintln!("xcr-console peer failed promoting Mainnet reward routing: {err}");
+            emit_headless_stderr(
+                "error",
+                "CUTOVER",
+                &format!("xcr-console peer failed promoting Mainnet reward routing: {err}"),
+                &[],
+            );
             return ExitCode::from(1);
         }
         active_network = NetworkProfile::Mainnet;
@@ -766,7 +1008,7 @@ pub fn run_peer_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> ExitCo
             Ok(lock) => lock,
             Err((code, msg)) => {
                 if !msg.is_empty() {
-                    eprintln!("{msg}");
+                    emit_headless_stderr("error", "peer", &msg, &[]);
                 }
                 return code;
             }
@@ -775,7 +1017,9 @@ pub fn run_peer_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> ExitCo
         let ready = quick_dir_readiness_summary(&active_data_dir, active_network);
         println!(
             "{}",
-            format_startup_banner(
+            format_startup_banner_with_format(
+                LogFormat::from_env(),
+                current_unix_secs(),
                 "peer",
                 active_network,
                 &active_data_dir,
@@ -809,9 +1053,14 @@ pub fn run_peer_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> ExitCo
                 // `node_lock` has already been dropped above so the upgraded process can take
                 // `node.lock` immediately on Windows without a handle-teardown race (`20 HIGH-09`).
                 if let Err(err) = xcr_node::self_update::exec_or_spawn_updated_node(&new_exe) {
-                    eprintln!(
-                        "xcr-console peer failed launching upgraded node {}: {err}",
-                        new_exe.display()
+                    emit_headless_stderr(
+                        "error",
+                        "peer",
+                        &format!(
+                            "xcr-console peer failed launching upgraded node {}: {err}",
+                            new_exe.display()
+                        ),
+                        &[],
                     );
                     return ExitCode::from(1);
                 }
@@ -825,26 +1074,40 @@ pub fn run_peer_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> ExitCo
                     &active_data_dir,
                     parsed.mainnet_data_dir.as_deref(),
                 );
-                eprintln!(
-                    "[CUTOVER] TestnetBeta flushed WAL and released {} cleanly at {MAINNET_GENESIS_ISO8601}; transitioning to Mainnet in {}.",
-                    active_bind_addr,
-                    mainnet_dir.display()
+                let bind_str = active_bind_addr.to_string();
+                let to_dir = mainnet_dir.display().to_string();
+                emit_headless_stderr(
+                    "info",
+                    "CUTOVER",
+                    &format!(
+                        "TestnetBeta flushed WAL and released {bind_str} cleanly at {MAINNET_GENESIS_ISO8601}; transitioning to Mainnet in {to_dir}."
+                    ),
+                    &[("bind_addr", &bind_str), ("mainnet_dir", &to_dir)],
                 );
                 match migrate_pay_to_for_mainnet_cutover(&active_data_dir, &mainnet_dir) {
                     Ok(migrated) => {
                         if migrated.any_copied() {
-                            eprintln!(
-                                "[CUTOVER] Promoted Mainnet reward routing into {} (pay_to.pub={}, pay_to.policy={}, pay_to.handle={}).",
-                                mainnet_dir.display(),
-                                migrated.copied_pay_to_pub,
-                                migrated.copied_pay_to_policy,
-                                migrated.copied_pay_to_handle
+                            emit_headless_stderr(
+                                "info",
+                                "CUTOVER",
+                                &format!(
+                                    "Promoted Mainnet reward routing into {to_dir} (pay_to.pub={}, pay_to.policy={}, pay_to.handle={}).",
+                                    migrated.copied_pay_to_pub,
+                                    migrated.copied_pay_to_policy,
+                                    migrated.copied_pay_to_handle
+                                ),
+                                &[("mainnet_dir", &to_dir)],
                             );
                         }
                     }
                     Err(err) => {
-                        eprintln!(
-                            "xcr-console peer failed promoting Mainnet reward routing: {err}"
+                        emit_headless_stderr(
+                            "error",
+                            "CUTOVER",
+                            &format!(
+                                "xcr-console peer failed promoting Mainnet reward routing: {err}"
+                            ),
+                            &[],
                         );
                         return ExitCode::from(1);
                     }
@@ -859,8 +1122,14 @@ pub fn run_peer_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> ExitCo
                 active_epoch_ms = NetworkProfile::Mainnet.epoch_interval_ms();
                 auto_cutover = false;
             }
+            Ok(_) => return ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("xcr-console peer exited with error: {err}");
+                emit_headless_stderr(
+                    "error",
+                    "peer",
+                    &format!("xcr-console peer exited with error: {err}"),
+                    &[],
+                );
                 return ExitCode::from(1);
             }
         }
@@ -916,21 +1185,26 @@ pub fn run_daemon_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> Exit
     }
 
     if let Err(err) = xcr_secrets::ensure_owner_only_dir(&data_dir) {
-        eprintln!(
-            "failed to prepare owner-only data directory {}: {err}",
-            data_dir.display()
+        emit_headless_stderr(
+            "error",
+            "daemon",
+            &format!(
+                "failed to prepare owner-only data directory {}: {err}",
+                data_dir.display()
+            ),
+            &[],
         );
         return ExitCode::from(1);
     }
     if let Err(msg) = verify_existing_node_identity(&data_dir) {
-        eprintln!("{msg}");
+        emit_headless_stderr("error", "daemon", &msg, &[]);
         return ExitCode::from(1);
     }
 
     let _node_lock = match try_acquire_node_lock(&data_dir) {
         Ok(lock) => lock,
         Err(msg) => {
-            eprintln!("{msg}");
+            emit_headless_stderr("error", "daemon", &msg, &[]);
             return ExitCode::from(1);
         }
     };
@@ -943,7 +1217,9 @@ pub fn run_daemon_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> Exit
     let ready = quick_dir_readiness_summary(&data_dir, NetworkProfile::LocalDevnet);
     println!(
         "{}",
-        format_startup_banner(
+        format_startup_banner_with_format(
+            LogFormat::from_env(),
+            current_unix_secs(),
             "daemon",
             NetworkProfile::LocalDevnet,
             &data_dir,
@@ -956,13 +1232,19 @@ pub fn run_daemon_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> Exit
     drop(stop_guard);
     clear_own_pid_in_dir(&data_dir);
     if let Err(err) = res {
-        eprintln!("xcr-console daemon exited with error: {err}");
+        emit_headless_stderr(
+            "error",
+            "daemon",
+            &format!("xcr-console daemon exited with error: {err}"),
+            &[],
+        );
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -1206,5 +1488,70 @@ mod tests {
         assert!(banner.contains("/var/lib/credits/mainnet"));
         assert!(banner.contains("0.0.0.0:9501"));
         assert!(banner.contains("READY (owner-only dir)"));
+    }
+
+    #[test]
+    fn headless_log_format_defaults_human_and_emits_escaped_json_when_enabled() {
+        assert_eq!(LogFormat::parse(None), LogFormat::Human);
+        assert_eq!(LogFormat::parse(Some("")), LogFormat::Human);
+        assert_eq!(LogFormat::parse(Some("human")), LogFormat::Human);
+        assert_eq!(LogFormat::parse(Some("invalid")), LogFormat::Human);
+        assert_eq!(LogFormat::parse(Some("json")), LogFormat::Json);
+        assert_eq!(LogFormat::parse(Some(" JSON ")), LogFormat::Json);
+
+        let human = format_headless_log_line(
+            LogFormat::Human,
+            MAINNET_GENESIS_UNIX,
+            "info",
+            "CUTOVER",
+            "Transitioning cleanly",
+            &[("bind_addr", "[::]:9501")],
+        );
+        assert_eq!(human, "[CUTOVER] Transitioning cleanly");
+
+        let json = format_headless_log_line(
+            LogFormat::Json,
+            MAINNET_GENESIS_UNIX,
+            "warn",
+            "STANDBY",
+            "Path \"C:\\xcr\" \x1b[31m\u{202e}alert\nline2",
+            &[("node", "peer\"1")],
+        );
+        assert!(json.starts_with("{\"ts_unix\":1798761600,"));
+        assert!(json.ends_with('}'));
+        assert!(
+            !json.contains('\n'),
+            "JSON log line must be single-line: {json}"
+        );
+        assert!(
+            !json.contains('\x1b'),
+            "ANSI escape leaked into JSON: {json}"
+        );
+        assert!(
+            !json.contains('\u{202e}'),
+            "BiDi override leaked into JSON: {json}"
+        );
+        assert!(
+            json.contains(r#"\"C:\\xcr\""#),
+            "quotes and backslashes must be RFC 8259 escaped: {json}"
+        );
+        assert!(
+            json.contains(r#""node":"peer\"1""#),
+            "fields missing: {json}"
+        );
+
+        let json_banner = format_startup_banner_with_format(
+            LogFormat::Json,
+            MAINNET_GENESIS_UNIX,
+            "peer",
+            NetworkProfile::Mainnet,
+            Path::new("/var/lib/credits/mainnet"),
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 9501)),
+            "READY (owner-only dir)",
+        );
+        assert!(json_banner.contains(r#""component":"peer""#));
+        assert!(json_banner.contains(r#""chain_id":"xcr-mainnet-2027""#));
+        assert!(json_banner.contains(r#""bind_addr":"0.0.0.0:9501""#));
+        assert!(!json_banner.contains('\n'));
     }
 }

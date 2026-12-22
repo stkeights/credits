@@ -5,6 +5,8 @@
 //! 100% safe Rust (`#![forbid(unsafe_code)]`) with zero disk, network, or subprocess I/O on the
 //! render path.
 
+#![forbid(unsafe_code)]
+
 mod chrome;
 mod modal;
 mod model;
@@ -109,6 +111,7 @@ pub fn build_dashboard_canvas_with_extras(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use xcr_console_render::{Mode, Tone, str_display_width};

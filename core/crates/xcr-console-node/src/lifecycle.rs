@@ -876,6 +876,7 @@ pub fn run_at_with_stop_flag(layout: &Layout, stop: Arc<AtomicBool>) -> Result<(
                     reward_line,
                 };
             }
+            _ => return Ok(()),
         }
     }
 }
@@ -2225,9 +2226,7 @@ fn clear_pid_in_dir(node_dir: &Path) {
 }
 
 fn stop_node_in_dir(node_dir: &Path) -> Result<String, String> {
-    let pid_opt = live_pid_in_dir(node_dir, |p| is_live_node_pid_for_dir(p, node_dir));
-
-    if pid_opt.is_none() {
+    let Some(pid) = live_pid_in_dir(node_dir, |p| is_live_node_pid_for_dir(p, node_dir)) else {
         clear_pid_in_dir(node_dir);
         let has_external_rpc = probe_live_rpc_in_dir(node_dir).is_some();
         let lock_held = is_node_lock_held(node_dir);
@@ -2261,9 +2260,8 @@ fn stop_node_in_dir(node_dir: &Path) -> Result<String, String> {
             ));
         }
         return Ok("The node is stopped.".to_owned());
-    }
+    };
 
-    let pid = pid_opt.expect("checked Some above");
     let stop_marker = node_dir.join(STOP_REQUEST_FILE);
     let _ = xcr_secrets::write_owner_only_file(&stop_marker, b"stop\n");
 
@@ -2979,6 +2977,7 @@ fn verify_pid_for_termination(pid: u32, data_dir: &Path) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::layout::TempLayout;

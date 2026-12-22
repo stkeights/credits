@@ -3512,6 +3512,7 @@ fn now_unix() -> u64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use crate::activity::{recent_activity_lines, recent_activity_lines_with_seed};
