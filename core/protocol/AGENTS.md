@@ -26,7 +26,7 @@
      - `Messages`: `xcr-wire-protocol`
      - `Transition`: `xcr-epoch-kernel`, `xcr-state-transition`
    - `unsafe_code = "forbid"` applies to **13 of the 14 crates** (every crate except `xcr-csprng`).
-   - All crates MUST pass `crates/contracts/xcr-contracts/tests/firewall.rs`: **ZERO** `std::fs`, `std::net` sockets (`UdpSocket`/`TcpStream`/`TcpListener`/`ToSocketAddrs`), `std::time`, `std::thread` (outside listed deterministic `xcr-stark/src/par.rs` helpers), `std::env`, `std::process`, `HashMap`, `HashSet`, `RandomState`, floats (`f32`/`f64`) in consensus/wire paths, `OnceLock<Mutex<...>>`, `LazyLock`, `Mutex`, `RwLock`, `Atomic*`, `thread_local!`, or `Box::leak`.
+   - All crates MUST pass `crates/contracts/xcr-contracts/tests/firewall.rs`: **ZERO** `std::fs`, `std::net` sockets (`UdpSocket`/`TcpStream`/`TcpListener`/`ToSocketAddrs`), `std::time`, `std::thread`, `std::env`, `std::process`, `HashMap`, `HashSet`, `RandomState`, floats (`f32`/`f64`) in consensus/wire paths, `OnceLock<Mutex<...>>`, `LazyLock`, `Mutex`, `RwLock`, `Atomic*`, `thread_local!`, or `Box::leak` (outside the explicit crate-relative allowlists in `firewall.rs` such as `xcr-stark/src/par.rs`, `xcr-crypto/src/{stealth,prepared_cache}.rs`, and `xcr-csprng`).
    - Keep every crate's `release_probe()` behind `#[cfg(any(test, feature = "release-suite"))]`.
 
 ---
@@ -34,10 +34,10 @@
 ## 2. Boundary Discipline (What Belongs Here vs. What Is Forbidden Here)
 
 - **100% of breaking rules, codecs, and Sans-I/O drivers live HERE:**
-  - Consensus rules, state transitions, difficulty/emission/fee/weight math (`weight_scaled_fee`, `required_min_fee_bits`), unified `select_and_verify_seal_ops`, `xcr-state::snapshot`, `state_merkle_root()`, and `check_frozen_mainnet_constitution_report`.
+  - Consensus rules, state transitions, difficulty/emission/fee/weight math (`weight_scaled_fee`, `required_min_fee_bits`), `select_runnable_seal_ops_with_ctx` / `verify_canonical_seal_reserves`, `xcr-state::snapshot`, `state_merkle_root()`, and `check_frozen_mainnet_constitution_report`.
   - All P2P/RPC/transport/discovery/alt/release/update-ABI wire codecs and magics (`XQ02`, `XQF2`/`XQF3`, `b"\xfeXCRSL"`, `GossipStealthOutputV3`, unified dual-stack sharded Mainline DHT `info_hash` derivation, `XCRSIG01`).
   - All cryptographic primitives, custodian KDFs (`operator_keys`), and `domain_hash(...)` tags.
-  - All custody/wallet/backup/sidecar/URI/WAL byte codecs (`XCRENC01`–`06`, `XCRSCUR1`, `XCRSC02\0`, `XCRHBS01`, `XCRRPIN1`, `XCRHIST1`/`2`, `XCRSUBS1`, `XCRCOPL1`, `XCRGTAB1`, `XCRWAL02`, `xcrpair1:`, `xcrcash1_`, `xcrwatch1:`, `estate_seal`, `family_accounts`, `silent_sos`, `payment_receipts`, `ownership`, `stealth_outputs_v2`, disambiguated `MultisigShare`/`ShamirShare`).
+  - All custody/wallet/backup/sidecar/URI/WAL byte codecs (`XCRENC01`–`06`, `XCRSCUR1`, `XCRSC02\0`, `XCRHBS01`, `XCRRPIN1`, `XCRHIST1`/`2`, `XCRSUBS1`/`2`, `XCRCOPL1`/`2`, `XCRGTAB1`, `XCRWAL02`, `xcrpair2:`/`xcrpaired2:`, `xcrcash1_`, `xcrwatch1:`, `custody_codecs` prefixes `xcrestate1_`, `xcrfamilyjoin1_`/`xcrfamilyask1_`, `xcrsos1_`, `xcrown1_`, `payment_receipts`, `stealth_outputs_v2`, disambiguated `MultisigShare`/`ShamirShare`).
   - All **11** §3.4 Sans-I/O drivers & sealed capability guards (`CryptoBackend`, `WotsLeafGuard`, `WalEngine`, `DurableGuardSink`, `apply_certified_fast_pay_into_wal`, `apply_sealed_pool_spends_into_wal`, `execute_contract_op_into_wal`, `DurableVoteJournal` + `judge_proposed_seal_step` + `apply_verified_seal_step`, `PeerAdmissionTable` + `SessionNonceGuard` + `GossipRetryQueue`, `WanSyncMachine` + `HandoverAggregator`, `SwarmChunkAssembler` + `NoticePeriodAndRolloutGate` + `TrialConductGate` + sealed 5-gate `MaySwapBinary`).
 - **FORBIDDEN inside read-only `xcr-protocol` (keep in `xcr-core`):**
   - Post-launch Bitcoin genesis crossing block hints (keep only pre-launch `MAINNET_GENESIS_UNIX`, `MAINNET_BTC_GENESIS_CHECKPOINT`, and pure header-chain verification).
@@ -60,7 +60,7 @@
 6. **Cryptography, ZK & Math Hygiene:**
    - Named `struct U256 { hi: u128, lo: u128 }` (never `(u128, u128)` tuples).
    - 64-bit counter bounds (`(u32::MAX - counter) as u64 + 1`) for 32-bit targets.
-   - `is_canonical_high_order_x25519_point` everywhere; RPO domain-length padding (`&[] != [0; 8]`); verify size caps, pinned `ProofSuiteId`, and PoW BEFORE compiling STARK periodic schedules or allocating buffers; domain-namespace all `spent_nullifiers`; reject plaintext `XCRSEED1` when `Some(passphrase)` is supplied; NEVER derive `Clone`/`Copy` on `WotsLeafGuard` / `ReservedWotsLeaf` / `Persisted*Vote`; require outer `inner_payer` signature on `ConsensusTx::builder_tip`; require PQ binding & unlinkability on Stealth V3 / `DirectStealthTransfer`.
+   - `is_canonical_high_order_x25519_point` everywhere; RPO domain-length padding (`&[] != [0; 8]`); verify size caps, pinned `ProofEnvelope::suite_id` (`PROOF_SUITE_*`), and PoW BEFORE compiling STARK periodic schedules or allocating buffers; domain-namespace all `spent_nullifiers`; reject plaintext `XCRSEED1` when `Some(passphrase)` is supplied; NEVER derive `Clone`/`Copy` on `WotsLeafGuard` / `ReservedWotsLeaf` / `Persisted*Vote`; require outer `inner_payer` signature on `ConsensusTx::builder_tip`; require PQ binding & unlinkability on Stealth V3 / `DirectStealthTransfer`.
 7. **Golden Vectors & Headers:** Preserve the 33-line Credits Apache-2.0 banner and `Post-Launch Change Impact` header on every file. Only update golden vectors (`rpc_wire.txt`, `p2p_wire.txt`, `wal_records.txt`, `wal_leaf_hashes.txt`) for intentional pre-launch wire fixes (never silently drift).
 
 ---
