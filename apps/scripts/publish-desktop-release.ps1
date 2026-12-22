@@ -49,7 +49,7 @@
 #           their build-provenance attestations (built by this repository's release workflow,
 #           from this tag), and then that independent builders reproduced them
 #           (contrib/repro/Check-Builds.ps1, docs/REPRODUCIBLE_BUILDS.md): at least -MinBuilders
-#           (default 3) builders listed in contrib/repro/builders/allowed_signers signed the same
+#           (default 0 -> K(N) = min(3, floor((N + 1) / 2))) builders listed in contrib/repro/builders/allowed_signers signed the same
 #           SHA256SUMS on the build-attestations branch, the Linux app is byte-for-byte theirs,
 #           and the Windows app is too once its Authenticode signature is removed. Nothing is
 #           signed otherwise;
@@ -299,7 +299,7 @@ $CliExe = if (Test-Path (Join-Path $SiblingCore "Cargo.toml")) {
 $ManifestPath = Join-Path $StageDir "desktop-update.manifest"
 
 # The release being shipped must pin the current keys, or it could never be updated again. Both
-# are pinned in xcr-protocol (`xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire.rs`),
+# are pinned in xcr-protocol (`xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire/authority.rs`),
 # which the app and this xcr-cli are built from: the classical key and the quantum-safe key. An
 # update is refused unless it is signed with both.
 $PinnedKeys = Read-ReleaseKeys (& $CliExe release-authority)
@@ -307,15 +307,15 @@ if ($LASTEXITCODE -ne 0) { throw "Couldn't read the pinned release authority" }
 $CurrentKeys = Read-ReleaseKeys (& $CliExe release-keygen --wallet $CurrentKeyWallet)
 if ($LASTEXITCODE -ne 0) { throw "Couldn't read the current release key" }
 if ($CurrentKeys.Classical -ne $PinnedKeys.Classical) {
-    throw "xcr-protocol (xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire.rs) pins classical key $($PinnedKeys.Classical) but release-signing-v2.wallet is $($CurrentKeys.Classical); refusing to ship a build that pins the wrong key"
+    throw "xcr-protocol (xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire/authority.rs) pins classical key $($PinnedKeys.Classical) but release-signing-v2.wallet is $($CurrentKeys.Classical); refusing to ship a build that pins the wrong key"
 }
 if ($PinnedKeys.QuantumSafe -match '^0[45]0{64}$') {
-    throw "xcr-protocol (xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire.rs) still pins the placeholder quantum-safe key. Pin OFFICIAL_RELEASE_AUTHORITY_KEY_HEX to $($CurrentKeys.QuantumSafe), tag xcr-protocol and xcr-core, and build the release from that tag: an app built with the placeholder could never be updated again."
+    throw "xcr-protocol (xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire/authority.rs) still pins the placeholder quantum-safe key. Pin OFFICIAL_RELEASE_AUTHORITY_KEY_HEX to $($CurrentKeys.QuantumSafe), tag xcr-protocol and xcr-core, and build the release from that tag: an app built with the placeholder could never be updated again."
 }
 # Installed apps and installers take an update under a pinned launch key (04...) or a k-of-n
 # release policy (05...), never an all-zero placeholder or malformed key.
 if ($PinnedKeys.QuantumSafe -notmatch '^0[45][0-9a-f]{64}$' -or $PinnedKeys.QuantumSafe -match '^0[45]0{64}$') {
-    throw "xcr-protocol (xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire.rs) pins an invalid quantum-safe release key ($($PinnedKeys.QuantumSafe)). Pin a valid launch (04...) or k-of-n (05...) release key, tag xcr-protocol and xcr-core, and build the release from that tag."
+    throw "xcr-protocol (xcr-protocol/crates/messages/xcr-wire-protocol/src/release_wire/authority.rs) pins an invalid quantum-safe release key ($($PinnedKeys.QuantumSafe)). Pin a valid launch (04...) or k-of-n (05...) release key, tag xcr-protocol and xcr-core, and build the release from that tag."
 }
 if ($AuthorisationKeys -ne "") {
     if ($Policy -eq "" -or $Signed -ne "") {

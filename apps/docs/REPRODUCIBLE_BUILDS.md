@@ -4,7 +4,7 @@
 
 Credits Desktop is built the way xcr-core is: in a locked environment that gives the same bytes
 on any machine, checked by independent builders before the release keys sign anything. The
-method, what is pinned and why, is in xcr-core
+method, what is pinned and why, is in `xcr-org/.github`
 [`docs/REPRODUCIBLE_BUILDS.md`](https://github.com/xcr-org/.github/blob/main/docs/REPRODUCIBLE_BUILDS.md).
 This page lists what differs for the app.
 
@@ -49,7 +49,10 @@ go on the `build-attestations` branch of this repository, as `<tag>/<builder>/SH
   `.github/workflows/release.yml` CI jobs are added before the first post-launch `desktop-X.Y.N`
   release is cut; today `.github/workflows/ci.yml` verifies the workspace and installer checks.)
 - `scripts/publish-desktop-release.ps1` runs `Assert-ReproducedRelease`
-  (`contrib/repro/Check-Builds.ps1`) before it signs the update manifest: at least three listed
-  builders must have signed the same `SHA256SUMS`, and both apps must match it. `-MinBuilders`
-  can ask for fewer before Mainnet launch, with a warning; xcr-core `docs/GOVERNANCE.md` §7
-  requires three for every release.
+  (`contrib/repro/Check-Builds.ps1`) before it signs the update manifest: a fault-tolerant quorum
+  of `K(N) = min(3, floor((N + 1) / 2))` agreeing builders out of the `N` listed in
+  `contrib/repro/builders/allowed_signers` (`-MinBuilders 0` auto default; see
+  `xcr-org/.github/docs/GOVERNANCE.md` §7) must have signed the same `SHA256SUMS`, and both apps
+  must match it. `-EmergencySingleBuilder` lowers the floor to 1 for audited urgent hotfixes
+  (still requiring at least one listed builder's byte-for-byte match), and `-IgnoreDissent`
+  explicitly excludes a broken or compromised dissenting builder.
