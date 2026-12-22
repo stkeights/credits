@@ -12,7 +12,7 @@
 ## 1. Thin-Shell & Zero-Duplication Mandate
 
 1. **Delegate 100% of Protocol Rules & Codecs to `xcr-protocol`:**
-   - NEVER duplicate consensus rules, fee/weight formulas (`weight_scaled_fee`, `required_min_fee_bits`), snapshot record builders (`xcr-wal-store/src/ledger_sync.rs` MUST delegate 100% to `xcr_state::snapshot`), wire magics (`b"XCR..."`, `b"\xfeXCRSL"`, `XQF2`/`XQF3`, `XCRSIG01`), `domain_hash(...)` tags, custodian KDFs (`xcr-cli/src/release_phrase.rs` MUST delegate to `xcr_crypto::operator_keys`), or custody/sidecar envelopes (`XCRENC06`, `XCRSCUR1`, `XCRSC02\0`, `XCRHBS01`, `XCRRPIN1`, `XCRHIST*`, `XCRSUBS1`, `XCRCOPL1`, `XCRGTAB1`, `xcrpair1:`, `xcrcash1_`, etc.).
+   - NEVER duplicate consensus rules, fee/weight formulas (`weight_scaled_fee`, `required_min_fee_bits`), snapshot record builders (`xcr-wal-store/src/ledger_sync.rs` MUST delegate 100% to `xcr_state::snapshot`), wire magics (`b"XCR..."`, `b"\xfeXCRSL"`, `XQF2`/`XQF3`, `XCRSIG01`), `domain_hash(...)` tags, custodian KDFs (`xcr-cli/src/release_phrase.rs` MUST delegate to `xcr_crypto::operator_keys`), or custody/sidecar envelopes (`XCRENC06`, `XCRSCUR1`, `XCRSC02\0`, `XCRHBS01`, `XCRRPIN1`, `XCRHIST*`, `XCRSUBS1`/`2`, `XCRCOPL1`/`2`, `XCRGTAB1`, `xcrpair2:`/`xcrpaired2:`, `xcrcash1_`, etc.).
    - Keep mutable post-launch operational config HERE (never in read-only `xcr-protocol`): post-launch Bitcoin crossing hints, downstream semver, practice-network `PRACTICE_NETWORK_RUN` overrides, and third-party Mainline DHT router DNS host lists / operator peer overrides.
 2. **All Genesis Features Ship Enabled & Wired End-to-End:**
    - Mainnet launches at `2027-01-01T00:00:00Z` (`1_798_761_600`) with every Genesis feature enabled. Never disable features, stub out handlers, or fall back to fake/simulated backends on Mainnet (e.g., never run `LoopbackSelfCustodyLnBackend` on Mainnet in `swap-maker`).
@@ -24,7 +24,7 @@
 
 Every single one of the **11** `xcr-protocol` §3.4 Sans-I/O drivers MUST be wired as the **sole** production execution path in `xcr-core` — NEVER leave a public unsealed bypass alongside a sealed guard:
 
-1. `CryptoBackend` (`xcr-crypto-simd::install()` via `register_verified_crypto_backend`, dispatched via `active_crypto_backend()`).
+1. `CryptoBackend` (`xcr_crypto_simd::install_simd_backend()` / `SimdBackend::install()` via `register_verified_crypto_backend`, dispatched via `active_crypto_backend()`).
 2. `WotsLeafGuard` / `DurableWotsLeafSink` / non-`Clone` `ReservedWotsLeaf` (`wots_leaf_store.rs` + `StatelessGuardianKey`).
 3. `WalEngine` / `WalByteSink` / `WalSpendGuard` (`xcr-wal-store` — zero full `self.state.clone()`).
 4. `DurableGuardSink` (`PersistedFastPayVote` / `PersistedPoolSpendVote` — route `reconcile_and_retry` exclusively through `admit_and_persist_fast_pay_vote` with full signature verification!).
@@ -41,7 +41,7 @@ Every single one of the **11** `xcr-protocol` §3.4 Sans-I/O drivers MUST be wir
 ## 3. Runtime, Storage, Network, Self-Update & Wallet Hardening
 
 - **Zero panics & zero silent error drops:** Never `.unwrap()`, `.expect()`, or panicking indexing on untrusted input; never `let _ =` on WAL commits, `compact_checkpoint()`, `apply_burn()`, custody/preimage writes, `OfflineBook::load`, or vote journals; never use silent `.unwrap_or(...)` fallbacks on CLI security flags (e.g. `--min-units`).
-- **Single canonical `unix_o_nofollow()` in `xcr-secrets`:** Linux/Android ARM, ARM64, PowerPC, PowerPC64 MUST return `0x8000` (NEVER `0x10000` `O_DIRECT`!). Do not duplicate `unix_o_nofollow()` into `stealth_store.rs` or other crates.
+- **Single canonical `unix_o_nofollow()` in `xcr-durable-fs` (re-exported by `xcr-secrets`):** Linux/Android ARM, ARM64, PowerPC, PowerPC64 MUST return `0x8000` (NEVER `0x10000` `O_DIRECT`!). Do not duplicate `unix_o_nofollow()` into `stealth_store.rs` or other crates.
 - **Windows hardening:** Set `SO_EXCLUSIVEADDRUSE` on UDP/IPC sockets (`xcr-net-socket`); use `FILE_FLAG_OPEN_REPARSE_POINT` + protected DACLs (`owner_only::windows_acl`); use `FlushFileBuffers` + `MOVEFILE_WRITE_THROUGH` for durable replaces; never prompt passphrases via `powershell.exe -NonInteractive` + `Read-Host`.
 - **Dedicated loopback-only admin socket:** Public validators MUST bind a dedicated loopback (`127.0.0.1`/`::1`) admin socket for privileged RPCs (`ShutdownDaemon`, `UnlockGenesisWithHeaders`, `SeedNodeReleaseChunk`, `SubmitLocalityBridgeCommit`); enforce `admin_received_on_loopback` (never raw `src.ip().is_loopback()`); rotate `admin.cookie` per launch; fail closed on mismatched explicit `--admin-cookie`; clean up `bound_port.txt` / `port-*.cookie` on exit.
 - **WAL & state sync:** Acquire an exclusive OS file lock on `credit.wal` across all tools; stage-verify-swap in `compact_checkpoint()` (never overwrite before reload check or leave `wal_file == None`); keep streaming 64 KiB RAID-6 open (never 2.14x full-file RAM loads); never clone `stealth_announcements` per contract RPC; index/cap `GetStealthOutputsSince`.

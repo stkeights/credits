@@ -18,12 +18,12 @@
 ## Checklist
 
 - [ ] Every commit is signed
-- [ ] `grep "source =" Cargo.lock` prints nothing (no third-party crates)
+- [ ] `grep '^source =' Cargo.lock | grep -v 'xcr-org/xcr-protocol'` prints nothing and `cargo deny check` passes (no third-party crates)
 - [ ] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` pass
 - [ ] No file under `crates/*/tests/vectors/` changed, or every changed line is explained above (a changed line is always Tier 3)
 - [ ] A rule change is a new `RuleSchedule` entry, not an edit to an existing rule
 - [ ] Documents updated in the same change, and the claims ledger (https://github.com/xcr-org/.github/blob/main/docs/CLAIMS.md) if a claim's wording or status changed
-- [ ] Changes needed in other repositories (`xcr-gateway`, `xcr-ui`, `xcr-desktop`, `xcr-ios`, `xcr-android`, `xcr-websites`) are listed below
+- [ ] Changes needed in other repositories (`xcr-protocol`, `xcr-console`, `xcr-keys`, `xcr-gateway`, `xcr-web-wallet`, `xcr-explorer`, `xcr-evm-swaps`, `xcr-ui`, `xcr-desktop`, `xcr-mobile`, `xcr-websites`) are listed below
 
 ## Other repositories affected
 

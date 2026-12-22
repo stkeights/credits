@@ -18,9 +18,9 @@ see `../crates/xcr-bench-fuzz/`.
 | `fuzz_btc_genesis` | `BitcoinGenesisChainProof::from_bytes`, `verify_mainnet_genesis_chain`, `verify_devnet_rehearsal_genesis_chain`, and `genesis_chain_candidate_from_headers_reply` |
 | `fuzz_wal_raid6` | `WalEngine::from_replayed_wal_bytes`, `XCRWAL02` frame decoding, `WalChunkReassembler`, `XCRSCRB2` RAID-6 dual-sector healing, `XCRPGRD2`, `XBN2`, and snapshot/epoch envelopes |
 | `fuzz_bulletproof` | `BulletproofRange64::from_bytes` + `verify`, `PedersenCommitment`, `EdwardsPoint`, and `Scalar` canonical decoding |
-| `fuzz_stark_circuits` | `ProofEnvelope`, `StarkProof`, `AggregatedProof`, `EpochCommitteeTransitionProof`, `PoolTx`, `CleanSet`, `PoolInnocence`, `HolderSignalProof`, `PqSolvencyProofV3`, and `ZkFoldBatchProof` decode + `.verify(...)` |
+| `fuzz_stark_circuits` | `ProofEnvelope`, `StarkProof`, `AggregatedProof`, `EpochCommitteeTransitionProof`, `PoolTx`, `CleanSet`, `PoolInnocence`, `HolderSignalProof`, `PqSolvencyProofV3`, and `verify_zk_fold_batch_stark` (`ZkFoldBatchStatement`) |
 | `fuzz_credscript` | `CredScript::from_bytes`, `CredScript::from_uri`, `analyze_script`, `decode_witness_stack`, and `evaluate` / `evaluate_with_covenant` / `evaluate_payouts_with_context` with hostile witnesses |
-| `fuzz_stealth_keystore` | `StealthOutput`, `StealthClaim` + `verify_stealth_claim`, `StealthMetaAddress`, `XCRENC06`/`XCRSEED1` keystores, `custody_codecs` sidecars (`XCRSUBS2`, `XCRHIST2`, `XCRCOPL2`, `XCRRPIN1`, `XCRSCUR1`, `XCRABND1`, `XCRSPND1`, `xcrcash1_`, `xcrestate1_`, `xcrsos1_`, `xcrown1_`), pairing V2 (`xcrpair2:` / `xcrpaired2:`), and `SponsoredFeeVoucherWire` (`xcrsponsor1:`) |
+| `fuzz_stealth_keystore` | `StealthOutput`, `StealthClaim` + `verify_stealth_claim`, `StealthMetaAddress`, `XCRENC06`/`XCRSEED1` keystores, `custody_codecs` sidecars (`XCRSUBS2`, `XCRHIST2`, `XCRCOPL2`, `XCRRPIN1`, `XCRABND1`, `XCRSPND1`, `xcrcash1_`, `xcrestate1_`, `xcrsos1_`, `xcrown1_`), pairing V2 (`xcrpair2:` / `xcrpaired2:`), and `SponsoredFeeVoucherWire` (`xcrsponsor1:`) |
 
 ## Prerequisites
 

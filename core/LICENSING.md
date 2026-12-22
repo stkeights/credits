@@ -28,6 +28,5 @@ The brand-asset renderer in `assets/brand/render` is a separate workspace that u
 third-party `resvg` crate; it is not part of the Credits build. Third-party UI and platform
 libraries used by Credits Desktop and Credits Mobile are documented in
 [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop),
-[`xcr-org/xcr-ios`](https://github.com/xcr-org/xcr-ios),
-[`xcr-org/xcr-android`](https://github.com/xcr-org/xcr-android), and
+[`xcr-org/xcr-mobile`](https://github.com/xcr-org/xcr-mobile), and
 [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui).

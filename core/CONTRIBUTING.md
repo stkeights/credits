@@ -70,7 +70,7 @@ file and refuses to compile one that has two, or one whose value is not a licenc
 
 ## Before you open a pull request
 
-Run the same checks that continuous integration runs, with a stable Rust toolchain (1.88 or later). If you are developing alongside a local `../xcr-protocol` checkout, run `sh scripts/enable-local-patch.sh` (or `.\scripts\enable-local-patch.ps1`) during local iteration and `sh scripts/pin-revs.sh` before opening a pull request:
+Run the same checks that continuous integration runs, with the pinned Rust toolchain (`1.100.0` in `rust-toolchain.toml`, matching `xcr-protocol`'s `rust-version`). If you are developing alongside a local `../xcr-protocol` checkout, run `sh scripts/enable-local-patch.sh` (or `.\scripts\enable-local-patch.ps1`) during local iteration and `sh scripts/pin-revs.sh` before opening a pull request:
 
 ```sh
 # 1. Confirm that Cargo.lock lists no third-party crates (only xcr-org/xcr-protocol is permitted) and passes deny.toml
@@ -89,8 +89,9 @@ alters a message or record format that nodes already exchange or store needs net
 see [docs/UPGRADES.md](https://github.com/xcr-org/.github/blob/main/docs/UPGRADES.md), section 10.
 
 Some changes span several repositories (`xcr-protocol`, `xcr-core`, `xcr-console`,
-`xcr-operator-keys`, `xcr-gateway`, `xcr-web-wallet`, `xcr-explorer`, `xcr-evm-swaps`,
-`xcr-client-shared`, `xcr-desktop`, `xcr-ios`, `xcr-android` and
-`xcr-web`). For the tag order (`protocol-X.Y.Z`, then `core-X.Y.Z`, then downstream consumers), keeping the bundled `assets/licences.txt` notices current with
-`cargo fetch`, and regenerating the `xcr-web` reference documents (`scripts/dev-site.rs` and
-`web/org/tools/build.rs`), see [docs/RELEASE_AND_OPERATIONS.md](https://github.com/xcr-org/.github/blob/main/docs/RELEASE_AND_OPERATIONS.md).
+`xcr-keys`, `xcr-gateway`, `xcr-web-wallet`, `xcr-explorer`, `xcr-evm-swaps`,
+`xcr-ui`, `xcr-desktop`, `xcr-mobile`, and `xcr-websites`). For the tag order
+(`protocol-X.Y.Z`, then `core-X.Y.Z`, then downstream consumers), keeping the bundled
+`assets/licences.txt` notices current with `cargo fetch`, and regenerating the
+`xcr-websites` reference documents (`scripts/dev-site.rs` and `web/org/tools/build.rs`),
+see [docs/RELEASE_AND_OPERATIONS.md](https://github.com/xcr-org/.github/blob/main/docs/RELEASE_AND_OPERATIONS.md).
