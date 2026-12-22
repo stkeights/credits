@@ -109,6 +109,7 @@ jobs:
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
         with:
+          toolchain: "1.100.0"
           components: rustfmt, clippy
 
       - name: Cache Cargo
@@ -132,13 +133,21 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Verify zero Clippy warnings in xcr-immutable
-        run: cargo clippy --locked --offline --manifest-path ../xcr-immutable/Cargo.toml --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --offline --manifest-path ../xcr-immutable/Cargo.toml --workspace --all-targets --all-features -- -D warnings
 
       - name: Run xcr-immutable unit and consensus test suite
         run: cargo test --locked --offline --manifest-path ../xcr-immutable/Cargo.toml --workspace
 
       - name: Verify zero Clippy warnings (#![forbid(unsafe_code)])
-        run: cargo clippy --locked --offline --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings
+
+      - name: Verify zero rustdoc warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --locked --offline --workspace
+
+      - name: Run workspace documentation tests
+        run: cargo test --locked --offline --workspace --doc
 
       # The network and attack tests (crates/xcr-testnet) start networks of real nodes and
       # take minutes, so they run in the network-tests job below, on merges to main.
@@ -220,6 +229,8 @@ jobs:
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
+        with:
+          toolchain: "1.100.0"
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -291,6 +302,8 @@ jobs:
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
+        with:
+          toolchain: "1.100.0"
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -358,6 +371,8 @@ jobs:
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
+        with:
+          toolchain: "1.100.0"
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -379,6 +394,8 @@ jobs:
           cargo fetch --locked --manifest-path tools/differential/Cargo.toml
 
       - name: xcr-crypto agrees with the reference implementations
+        env:
+          XCR_PROTOCOL_DIR: ../xcr-immutable
         run: cargo run --release --locked --offline --manifest-path tools/differential/Cargo.toml -- 300
 
   # xcr-core takes no crates from outside the workspace. cargo-deny (rules in deny.toml) fails
@@ -408,6 +425,24 @@ jobs:
         with:
           command: check advisories bans licenses sources
           arguments: --locked
+      - name: Fetch locked differential dependencies (ephemeral auth)
+        shell: bash
+        env:
+          ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
+        run: |
+          set -eu
+          if [ -n "${ORG_TOKEN:-}" ]; then
+            auth_b64="$(printf 'x-access-token:%s' "$ORG_TOKEN" | base64 | tr -d '\r\n')"
+            export GIT_CONFIG_COUNT=1
+            export GIT_CONFIG_KEY_0="http.https://github.com/xcr-org/.extraheader"
+            export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          fi
+          cargo fetch --locked --manifest-path tools/differential/Cargo.toml
+      - name: Audit tools/differential reference-crypto crates (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories bans licenses sources
+          arguments: --locked --manifest-path tools/differential/Cargo.toml
 
   # Runs scripts/redeploy-testnet-node.sh the way a validator does, against a node archive packaged
   # as xcr-console-linux-x86_64.tar.gz. The node it starts is a local
@@ -459,6 +494,8 @@ jobs:
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch, 2026-12-04
+        with:
+          toolchain: "1.100.0"
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

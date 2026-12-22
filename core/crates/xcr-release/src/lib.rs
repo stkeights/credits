@@ -32,6 +32,8 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
+#![forbid(unsafe_code)]
+
 //! Manifests for updated versions of Credits nodes and apps (`xcr-release`).
 //!
 //! - [`release_authority`]: who may sign an updated version.

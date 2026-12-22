@@ -60,6 +60,7 @@ pub const SESSION_REKEY_GRACE_MS: u64 = 5_000;
 
 /// Errors produced when installing rotated key material into [`Session`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SessionRekeyError {
     /// Refused to rekey with a `SessionCipher` reusing the current `session_id`.
     SameSessionId,
@@ -90,6 +91,7 @@ fn elapsed_ms(origin: Instant, now: Instant) -> u64 {
 
 /// Errors produced when opening an encrypted packet through [`Session`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SessionOpenError {
     /// Session idle-expiry, zero-nonce, or 1,024-packet sliding anti-replay guard rejected the packet.
     Guard(SessionGuardError),

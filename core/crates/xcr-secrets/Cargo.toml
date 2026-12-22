@@ -2,19 +2,22 @@
 name = "xcr-secrets"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 repository.workspace = true
 description = "Local secrets of a Credits (XCR) node or wallet: the master seed, its per-network seed and the node's admin token."
 
 [dependencies]
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "ca8af31caf827826f6ca217a0fb33560e6c1d6ff" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "ca8af31caf827826f6ca217a0fb33560e6c1d6ff" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
-xcr-csprng = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "ca8af31caf827826f6ca217a0fb33560e6c1d6ff" }
+xcr-csprng = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
 
 # The workspace forbids `unsafe` code. Here it is denied instead, so that exactly one module
 # can allow it: `owner_only::windows_acl`, the few Windows calls that give a secret file an
 # owner-only access-control list (see that module; a test checks nothing else uses `unsafe`).
 [lints.rust]
 unsafe_code = "deny"
+unused_must_use = "deny"
+unreachable_patterns = "deny"

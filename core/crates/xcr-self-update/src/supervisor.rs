@@ -233,6 +233,7 @@ impl Drop for NodeInstanceLock {
 
 /// Why [`NodeLifecycleSupervisor`] transitioned into [`LifecyclePhase::RestartRequired`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RestartReason {
     /// Startup boot watchdog recovered an interrupted swap or rolled back a crash-looping build.
     BootWatchdogRollback,
@@ -269,6 +270,7 @@ pub enum LifecyclePhase {
 
 /// Result of [`NodeLifecycleSupervisor::start`] / [`NodeLifecycleSupervisor::start_for_executable`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StartupCheckOutcome {
     /// Startup watchdog passed; lock is held and `node.pid` is written.
     Ready,
@@ -279,6 +281,7 @@ pub enum StartupCheckOutcome {
 
 /// Result of [`NodeLifecycleSupervisor::apply_authorized_swap`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SwapOutcome {
     /// Mainnet already staged `build_number`; skipped duplicate swap to keep `<exe>.prev` intact.
     AlreadyStagedOnMainnet { build_number: u64 },

@@ -80,6 +80,7 @@ const ALT_LOCATOR_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Authenticated event drained by [`AltTransportManager::poll_inbound`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AltInboundEvent {
     /// Authenticated opaque payload relayed over Overlay, LoRa, BLE, or DTN.
     RawPayload {

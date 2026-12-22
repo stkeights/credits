@@ -127,6 +127,7 @@ pub const MAX_JUDGED_NOTES: usize = 512;
 
 /// Why something here was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SosError {
     /// The text or file isn't what it should be, or isn't for this wallet.
     Malformed,

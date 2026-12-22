@@ -62,6 +62,7 @@ pub enum SafeSendOutcome {
 
 /// Why [`cli_send_to_recipient_with_seed`] didn't send. Nothing was spent in either case.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SafeSendError {
     /// The node or a handle's host couldn't be reached.
     Network(io::Error),

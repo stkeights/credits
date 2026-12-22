@@ -65,7 +65,7 @@ use xcr_crypto::custody_codecs::sidecars::{
     self as proto_sidecars, SEGMENT_FRAME_OVERHEAD, SEGMENT_HEADER_LEN, SegmentHeaderRecord,
     SegmentIndexRecord, SegmentMetaRecord,
 };
-use xcr_crypto::{ct_eq_slice, domain_hash, os_random_fill};
+use xcr_crypto::{ct_eq_slice, domain_hash};
 
 pub use xcr_crypto::custody_codecs::sidecars::{
     DEFAULT_SEGMENTED_STORE_DOMAIN, SEGMENT_HEADER_MAGIC, SEGMENT_INDEX_MAGIC,
@@ -253,6 +253,31 @@ fn decode_and_verify_segment_header(
     })
 }
 
+fn derive_record_nonce(
+    key: &ZeroizingSeed,
+    domain: &str,
+    segment_id: u64,
+    record_seq: u64,
+) -> [u8; 12] {
+    let mut digest = domain_hash(
+        "XCR.ENC_SEG_LOG.NONCE.V1",
+        &[
+            key.as_bytes(),
+            domain.as_bytes(),
+            &segment_id.to_le_bytes(),
+            &record_seq.to_le_bytes(),
+        ],
+    )
+    .0;
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&digest[..12]);
+    wipe_bytes(&mut digest);
+    if ct_eq_slice(&nonce, &[0u8; 12]) {
+        nonce[0] = 1;
+    }
+    nonce
+}
+
 fn encode_frame(
     key: Option<&ZeroizingSeed>,
     domain: &str,
@@ -260,18 +285,7 @@ fn encode_frame(
     record_seq: u64,
     payload: &[u8],
 ) -> io::Result<Vec<u8>> {
-    let mut nonce_opt = if key.is_some() {
-        let mut nonce = [0u8; 12];
-        loop {
-            os_random_fill(&mut nonce);
-            if !ct_eq_slice(&nonce, &[0u8; 12]) {
-                break;
-            }
-        }
-        Some(nonce)
-    } else {
-        None
-    };
+    let mut nonce_opt = key.map(|k| derive_record_nonce(k, domain, segment_id, record_seq));
     let frame = proto_sidecars::try_encode_segment_frame(
         key.map(ZeroizingSeed::as_bytes),
         domain,
@@ -1762,9 +1776,11 @@ impl Iterator for SegmentedRecordIter {
 /// Ergonomic domain-separated ChaCha20-Poly1305 AEAD wrapper over [`SegmentedOwnerOnlyStore`]
 /// keyed from a wallet's 32-byte `master_seed`.
 ///
-/// Each record is individually AEAD-sealed with a fresh OS-random 96-bit nonce and AAD bound to
-/// `(domain, segment_id, record_seq)`, so no single segment ever exceeds `4 MiB` and appending
-/// takes `O(1)` time without rewriting earlier records.
+/// Each record is individually AEAD-sealed with a deterministic domain-separated 96-bit nonce
+/// derived from `(key, domain, segment_id, record_seq)` and AAD bound to
+/// `(domain, segment_id, record_seq)`, eliminating static-key random nonce collisions while
+/// remaining backward-compatible when reading previously written random-nonce frames. No single
+/// segment ever exceeds `4 MiB` and appending takes `O(1)` time without rewriting earlier records.
 #[derive(Debug)]
 pub struct EncryptedSegmentedLog {
     store: SegmentedOwnerOnlyStore,
@@ -2371,5 +2387,39 @@ mod tests {
         assert!(new_seg_paths[0].exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_frames_use_deterministic_monotonic_nonces_and_read_legacy_random_frames() {
+        let key = ZeroizingSeed::new([0x7Au8; 32]);
+        let domain = "XCR.TEST.DET_NONCE.V1";
+        let f0a = encode_frame(Some(&key), domain, 0, 0, b"payload-a").unwrap();
+        let f0b = encode_frame(Some(&key), domain, 0, 0, b"payload-a").unwrap();
+        let f1 = encode_frame(Some(&key), domain, 0, 1, b"payload-a").unwrap();
+        let f_seg1 = encode_frame(Some(&key), domain, 1, 0, b"payload-a").unwrap();
+        assert_eq!(
+            f0a, f0b,
+            "same (key, domain, seg, seq) must be deterministic"
+        );
+        assert_ne!(f0a, f1, "distinct record_seq must derive distinct nonce");
+        assert_ne!(
+            f0a, f_seg1,
+            "distinct segment_id must derive distinct nonce"
+        );
+
+        // Frames previously encoded with an arbitrary non-zero random nonce must still decode!
+        let legacy_nonce = [0x13u8; 12];
+        let legacy_frame = proto_sidecars::try_encode_segment_frame(
+            Some(key.as_bytes()),
+            domain,
+            0,
+            0,
+            b"legacy-payload",
+            Some(legacy_nonce),
+        )
+        .unwrap();
+        let decoded = decode_and_verify_frame(&legacy_frame, Some(&key), domain, 0, 1024).unwrap();
+        assert_eq!(decoded.seq, 0);
+        assert_eq!(decoded.payload, b"legacy-payload");
     }
 }

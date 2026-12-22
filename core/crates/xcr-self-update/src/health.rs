@@ -81,6 +81,7 @@ const ROLLED_BACK_FILE: &str = "rolled_back.txt";
 
 /// Classification of a health-watch rollback trigger (WAL Audit H-2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RollbackCause {
     /// No seals arrived for [`NO_SEAL_ROLLBACK`]: may be a transient P2P eclipse, so apply a
     /// bounded cooldown retry instead of permanent blacklisting.

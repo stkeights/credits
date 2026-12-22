@@ -1283,7 +1283,7 @@ mod tests {
                     if enc.ephemeral_x25519.is_none() {
                         legacy_v1_found = true;
                     }
-                    own_found.push((note.value, note.memo));
+                    own_found.push((note.value, note.memo.clone()));
                 }
                 None => {
                     assert!(

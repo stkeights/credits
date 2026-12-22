@@ -147,6 +147,7 @@ pub const CASH_LINK_SWEEP_GRACE_SECS: u64 = 365 * 24 * 60 * 60;
 
 /// Why a cash link, its PIN or its parameters were refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CashLinkError {
     /// The text is neither `xcrcash1_…` nor an `https://…/claim#k=…` URL.
     NotACashLink,

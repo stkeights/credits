@@ -79,6 +79,7 @@ fuzz_target!(|data: &[u8]| {
             prev_state_root: [0x11; 32],
             next_state_root: [0x22; 32],
             committee_root: [0x33; 32],
+            total_committee_weight: 300,
             signed_weight: 300,
             quorum_threshold: 201,
             voter_count: 3,

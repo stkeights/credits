@@ -739,3 +739,28 @@ fn da_c1_5_persistent_ledger_and_cut_wal_refuse_windows_ntfs_junction() {
     let _ = fs::remove_dir(&wal);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn persistent_ledger_drop_flushes_dirty_nosync_records() {
+    let (dir, wal) = temp_wal("drop_flush_dirty");
+    let kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0x91; 32]);
+    let addr = kp.address();
+    let expected_root;
+    {
+        let mut ledger = PersistentLedger::open(&wal).unwrap();
+        ledger
+            .append_nosync(upsert(addr, kp.public_key(), 42))
+            .unwrap();
+        expected_root = ledger.state_merkle_root();
+        // Deliberately drop without calling `flush_wal()` explicitly: Drop performs a
+        // best-effort flush so dirty committed WAL frames survive graceful shutdown.
+    }
+    let reopened = PersistentLedger::open(&wal).unwrap();
+    assert_eq!(reopened.state_merkle_root(), expected_root);
+    assert_eq!(
+        reopened.accounts.get(&addr).unwrap().state.balance,
+        Amount::from_credits(42).unwrap()
+    );
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}

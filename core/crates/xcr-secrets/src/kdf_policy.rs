@@ -124,6 +124,7 @@ impl KdfPreset {
 
 /// Why an [`Argon2Params`] header was rejected by [`validate_kdf_params`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum KdfPolicyError {
     /// Violated RFC 9106 minimums (`m_kib < 8 * p`, `t == 0`, or `p == 0`) or Argon2 engine limits.
     InvalidArgon2Params,
@@ -198,6 +199,16 @@ pub const fn kdf_total_work_factor_kib_passes(params: Argon2Params, slot_count: 
 
 /// Validates `params` against RFC 9106 minimums and the 1,000-year interactive ceilings
 /// (`m_kib <= 2 GiB`, `t <= 256`, `p <= 64`, `m_kib * t <= 64 GiB-passes`).
+///
+/// # Examples
+///
+/// ```
+/// use xcr_secrets::{KdfPreset, validate_kdf_params, validate_untrusted_kdf_params};
+///
+/// let std_params = KdfPreset::Standard.params();
+/// assert!(validate_kdf_params(std_params).is_ok());
+/// assert!(validate_untrusted_kdf_params(std_params, 2).is_ok());
+/// ```
 #[inline]
 pub fn validate_kdf_params(params: Argon2Params) -> Result<(), KdfPolicyError> {
     validate_kdf_params_with_caps(

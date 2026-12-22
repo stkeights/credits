@@ -189,6 +189,7 @@ pub fn classify_kit(kit_path: &Path, seed: &[u8; 32]) -> KitOpen {
             Err(KitOpenError::Malformed) => KitOpen::Unreadable(String::from(
                 "kit opened under this seed but the plaintext would not decode",
             )),
+            Err(other) => KitOpen::Unreadable(format!("could not open kit: {other:?}")),
         },
     }
 }

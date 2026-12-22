@@ -360,6 +360,7 @@ impl RegisteredNatPeer {
 
 /// Reason [`HolePunchRelay::handle_relay_message`] declined a hole-punch or circuit-relay request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RelayDenyReason {
     /// Message was not a `P2pMessage::HolePunchRelay` or `initiator` did not match the
     /// authenticated session sender.

@@ -90,6 +90,7 @@ pub const NATIONAL_ID_TYPES: [(&str, &str); 9] = [
 
 /// Why a receipt can't be made, read or trusted.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ReceiptError {
     Malformed,
     /// Sealed to a different address, or tampered with.

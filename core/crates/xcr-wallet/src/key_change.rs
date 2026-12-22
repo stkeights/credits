@@ -82,7 +82,7 @@ fn seed_active_account_wallets() -> &'static Mutex<ActiveAccountWalletMap> {
 
 #[inline]
 fn seed_wallet_registry_key(net_seed: &[u8; 32]) -> [u8; 32] {
-    xcr_crypto::sha256(net_seed)
+    xcr_crypto::domain_hash("XCR.WALLET.KEY_CHANGE_REG.V1", &[net_seed]).0
 }
 
 /// Associates a non-decoy wallet file's network-scoped `net_seed` with its on-disk `wallet_path`

@@ -48,6 +48,7 @@ pub const MAX_QR_VERSION: u8 = 40;
 
 /// Errors returned when encoding an oversized QR payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum QrError {
     PayloadTooLarge { len: usize, max: usize },
 }

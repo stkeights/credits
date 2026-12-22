@@ -50,6 +50,7 @@
 //!   compiler or driver can crash only that worker, which holds no keys or node state.
 
 #![deny(unsafe_op_in_unsafe_fn)]
+#![warn(clippy::undocumented_unsafe_blocks)]
 
 pub mod worker;
 
@@ -368,6 +369,8 @@ mod imp {
         if wide_nul_name.last() != Some(&0) {
             return ptr::null_mut();
         }
+        // SAFETY: `wide_nul_name` is checked above to be NUL-terminated UTF-16 and
+        // `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts lookup strictly to `%SystemRoot%\System32`.
         unsafe {
             LoadLibraryExW(
                 wide_nul_name.as_ptr(),
@@ -380,6 +383,8 @@ mod imp {
     #[cfg(all(test, target_os = "windows"))]
     pub(crate) unsafe fn close_dll(lib: *mut c_void) {
         if !lib.is_null() {
+            // SAFETY: Caller guarantees `lib` is a valid module handle returned by
+            // `load_system32_dll` that has not yet been freed.
             let _ = unsafe { FreeLibrary(lib) };
         }
     }
@@ -391,6 +396,7 @@ mod imp {
                 if c.to_bytes().first() != Some(&b'/') {
                     continue;
                 }
+                // SAFETY: `c` is a static NUL-terminated absolute path to system `libOpenCL`.
                 let lib = unsafe { dlopen(c.as_ptr(), RTLD_NOW) };
                 if !lib.is_null() {
                     return lib;
@@ -400,6 +406,7 @@ mod imp {
         }
         #[cfg(target_os = "windows")]
         {
+            // SAFETY: `OPENCL_DLL_WIDE` is a static NUL-terminated UTF-16 DLL name.
             unsafe { load_system32_dll(&OPENCL_DLL_WIDE) }
         }
     }
@@ -408,10 +415,14 @@ mod imp {
         if lib.is_null() {
             return;
         }
+        // SAFETY: Caller guarantees `lib` is a live handle returned by `open_opencl_library`
+        // whose dependent OpenCL objects have already been released.
         #[cfg(target_os = "linux")]
         unsafe {
             let _ = dlclose(lib);
         }
+        // SAFETY: Caller guarantees `lib` is a live module handle returned by
+        // `open_opencl_library` whose dependent OpenCL objects have already been released.
         #[cfg(target_os = "windows")]
         unsafe {
             let _ = FreeLibrary(lib);
@@ -517,10 +528,14 @@ mod imp {
         rel_ctx: FnReleaseHandle,
     }
 
+    // SAFETY: `OpenClSession` owns its OpenCL handles exclusively and is only ever accessed
+    // while holding `HeadlessLinuxGpu`'s internal `Mutex<OpenClSession>`.
     unsafe impl Send for OpenClSession {}
 
     impl Drop for OpenClSession {
         fn drop(&mut self) {
+            // SAFETY: All handles were created by `HeadlessLinuxGpu::probe()` and are released
+            // once in reverse dependency order before closing the OpenCL dynamic library.
             unsafe {
                 let _ = (self.rel_mem)(self.params_buf);
                 let _ = (self.rel_mem)(self.out_buf);
@@ -648,6 +663,8 @@ mod imp {
         // of this handle) AND a separate `NUL` write handle for Win32 `SetStdHandle`.
         // SAFETY: `NUL_WIDE` is a NUL-terminated static UTF-16 string.
         let open_nul = || -> std::io::Result<*mut c_void> {
+            // SAFETY: `NUL_WIDE` is a NUL-terminated static UTF-16 string and `CreateFileW`
+            // accepts NULL security attributes and template handle.
             let h = unsafe {
                 CreateFileW(
                     NUL_WIDE.as_ptr(),
@@ -671,6 +688,7 @@ mod imp {
         let nul_fd = unsafe { _open_osfhandle(nul_crt_handle as isize, CRT_O_WRONLY) };
         if nul_fd < 0 {
             let err = std::io::Error::last_os_error();
+            // SAFETY: `_open_osfhandle` failed, so we still uniquely own `nul_crt_handle`.
             unsafe {
                 let _ = CloseHandle(nul_crt_handle);
             }
@@ -700,6 +718,7 @@ mod imp {
         // on success Windows owns it as `STD_OUTPUT_HANDLE` for the lifetime of this worker.
         if unsafe { SetStdHandle(STD_OUTPUT_HANDLE, nul_handle) } == 0 {
             let err = std::io::Error::last_os_error();
+            // SAFETY: `SetStdHandle` failed, so we still uniquely own `nul_handle`.
             unsafe {
                 let _ = CloseHandle(nul_handle);
             }
@@ -715,13 +734,19 @@ mod imp {
                 "OpenCL symbol target type must be pointer-sized"
             );
         }
+        // SAFETY: Caller guarantees `lib` is an open dynamic library handle and `symbol` is a
+        // valid NUL-terminated C string.
         #[cfg(target_os = "linux")]
         let raw = unsafe { dlsym(lib, symbol.as_ptr()) };
+        // SAFETY: Caller guarantees `lib` is an open Win32 module handle and `symbol` is a valid
+        // NUL-terminated ASCII export name.
         #[cfg(target_os = "windows")]
         let raw = unsafe { GetProcAddress(lib, symbol.as_ptr()) };
         if raw.is_null() {
             None
         } else {
+            // SAFETY: `raw` is non-null, `size_of::<T>() == size_of::<*mut c_void>()` is checked
+            // at compile time, and caller specifies the matching OpenCL C function pointer ABI `T`.
             Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&raw) })
         }
     }
@@ -734,11 +759,15 @@ mod imp {
 
     impl HeadlessLinuxGpu {
         pub fn probe() -> Option<Self> {
+            // SAFETY: Opens the system OpenCL ICD library using static system-only paths.
             let lib = unsafe { open_opencl_library() };
             if lib.is_null() {
                 return None;
             }
 
+            // SAFETY: `lib` is a non-null OpenCL handle; all symbols are resolved with exact
+            // OpenCL C ABI signatures, every buffer/output pointer is validly aligned and sized,
+            // and all partial OpenCL resources are released on every early-return path.
             unsafe {
                 let Some(get_platforms) = load_sym::<FnGetPlatformIDs>(lib, c"clGetPlatformIDs")
                 else {
@@ -1071,6 +1100,9 @@ mod imp {
             let mut read_out = [0u32; 4];
 
             let guard = self.inner.lock().ok()?;
+            // SAFETY: `guard` exclusively serializes access to valid OpenCL session handles,
+            // `params` (48 bytes), `zero_out` (16 bytes), and `read_out` (16 bytes) match the
+            // allocated device buffer sizes, and `clFinish` completes before reading `read_out`.
             unsafe {
                 if (guard.enqueue_write)(
                     guard.queue,
@@ -1253,6 +1285,7 @@ mod tests {
             std::fs::write(&planted, b"MZ-not-in-system32").unwrap();
             let mut planted_wide: Vec<u16> = "XcrPlantedOpenClTest.dll".encode_utf16().collect();
             planted_wide.push(0);
+            // SAFETY: `planted_wide` is NUL-terminated UTF-16.
             let h = unsafe { imp::load_system32_dll(&planted_wide) };
             assert!(
                 h.is_null(),
@@ -1260,8 +1293,10 @@ mod tests {
             );
             let mut kernel32_wide: Vec<u16> = "kernel32.dll".encode_utf16().collect();
             kernel32_wide.push(0);
+            // SAFETY: `kernel32_wide` is NUL-terminated UTF-16.
             let k32 = unsafe { imp::load_system32_dll(&kernel32_wide) };
             assert!(!k32.is_null(), "System32 kernel32.dll must load cleanly");
+            // SAFETY: `k32` was returned non-null by `load_system32_dll` above.
             unsafe { imp::close_dll(k32) };
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -1300,6 +1335,8 @@ mod tests {
             // UCRT stdio `puts`, and UCRT POSIX `fd 1` `_write` MUST all go to NUL (`LO-07`).
             println!("{NOISE}");
             let _ = std::io::stdout().flush();
+            // SAFETY: `CRT_NOISE` is a static NUL-terminated byte slice and `fflush(NULL)`
+            // flushes all open UCRT output streams.
             unsafe {
                 let _ = puts(CRT_NOISE.as_ptr().cast());
                 let _ = _write(1, CRT_NOISE.as_ptr().cast(), (CRT_NOISE.len() - 1) as u32);

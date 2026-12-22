@@ -32,6 +32,8 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
+#![forbid(unsafe_code)]
+
 //! Deterministic long-horizon simulations of the economic rules (`docs/TESTING.md` §5).
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):

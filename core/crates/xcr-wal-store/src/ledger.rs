@@ -1240,6 +1240,20 @@ impl std::ops::Deref for PersistentLedger {
     }
 }
 
+impl Drop for PersistentLedger {
+    fn drop(&mut self) {
+        if self.wal_file.is_some()
+            && !self.engine.has_open_stage()
+            && !self.engine.has_open_group()
+            && (!self.pending_batch_bytes.is_empty() || self.engine.unflushed_count() > 0)
+        {
+            // Best-effort flush on drop so buffered `append_nosync` / group-commit frames are
+            // persisted if a caller drops the ledger during graceful shutdown or unwinding.
+            let _ = self.flush_wal();
+        }
+    }
+}
+
 impl std::ops::DerefMut for PersistentLedger {
     #[inline]
     fn deref_mut(&mut self) -> &mut LedgerState {
@@ -1517,7 +1531,17 @@ impl PersistentLedger {
             };
             if matches!(record, WalRecord::SnapshotPqPool { .. }) {
                 awaiting_snapshot_pool_meta = true;
-                engine.state_mut().apply_snapshot_record(record, false);
+                if !engine.state_mut().apply_snapshot_record(record, false) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "WAL {} record seq {} (byte offset {}): snapshot pool record was rejected; the file has been left untouched",
+                            wal_path.display(),
+                            frame.seq,
+                            frame.offset,
+                        ),
+                    ));
+                }
             } else {
                 let is_pool_meta = matches!(record, WalRecord::SetPqPoolMeta { .. });
                 engine.state().check_pq_pool_record(&record).map_err(|e| {

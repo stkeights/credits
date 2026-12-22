@@ -113,6 +113,22 @@ The rules every node must compute identically live in [`xcr-protocol`](https://g
 
 ---
 
+## Security & Audit Posture (Hand-Rolled Zero-Dependency Cryptography)
+
+**Full transparency on cryptographic implementations:** Credits (`xcr-protocol` + `xcr-core`) deliberately ships with **zero third-party Rust (`crates.io`) dependencies**. Every cryptographic primitive — including SHA-256, SHA-3/SHAKE, ChaCha20-Poly1305, Argon2id, Curve25519/X25519/Edwards25519, P-256, secp256k1, FIPS 203 ML-KEM (512/768/1024), FIPS 204 ML-DSA (44/65/87), FIPS 205 SLH-DSA (`SLH-DSA-256s`), WOTS+, FORS, Bulletproofs, Goldilocks FRI STARKs, and Oblivious Message Retrieval (OMR) — is **implemented in-house in pure Rust** (with optional runtime-dispatched `core::arch` SIMD acceleration in `xcr-crypto-simd` verified bit-for-bit against scalar fallbacks).
+
+Hand-rolled cryptography carries elevated implementation and side-channel risk until independently audited. Ahead of the `2027-01-01T00:00:00Z` Mainnet launch, every primitive is continuously tested against:
+- Pinned NIST / FIPS / RFC / Wycheproof Known-Answer Test (KAT) vectors and cross-implementation differential fuzzing,
+- Statistical constant-time Welch's t-test timing checks (`xcr-bench-fuzz --bin ct_timing`, dudect methodology),
+- Stateful reference-model differential ledger tests, WAL crash-recovery / RAID-6 ECC suites, multi-node adversarial network impairment tests (`xcr-testnet`), and bounded model checking (`Kani`), and
+- Independent external cryptographic & protocol security audits prior to Mainnet activation.
+
+For the complete threat model, constant-time discipline, audit scope, and private vulnerability disclosure policy, read:
+- **[`SECURITY.md`](https://github.com/xcr-org/.github/blob/main/docs/SECURITY.md)** *(local workspace: `../.github/docs/SECURITY.md`)*
+- **[`PROTOCOL_SPEC.md`](https://github.com/xcr-org/.github/blob/main/docs/PROTOCOL_SPEC.md)** *(local workspace: `../.github/docs/PROTOCOL_SPEC.md`)*
+
+---
+
 ## Quick start
 
 ### Install a release build

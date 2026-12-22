@@ -71,9 +71,14 @@ use std::hint::black_box;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use xcr_crypto::ml_kem::MlKemParams;
+use xcr_crypto::multichain_hd::secp256k1_public_key_compressed;
+use xcr_crypto::omr::{self, BfvContext, OmrParams};
 use xcr_crypto::{
-    EdwardsPoint, ML_DSA_65, ML_KEM_768, MlKemDecapsulationKey, Scalar, chacha20poly1305,
-    ct_eq_slice, os_random_fill, schnorr_sign, sha3_256, x25519, x25519_basepoint,
+    EdwardsPoint, ForsFewTimeKeypair, ML_DSA_44, ML_DSA_65, ML_DSA_87, ML_KEM_512, ML_KEM_768,
+    ML_KEM_1024, MlKemDecapsulationKey, SLH_DSA_256S_SEED_BYTES, Scalar, SlhDsa256sSecretKey,
+    chacha20poly1305, ct_eq_slice, os_random_fill, p256_public_key_from_secret, schnorr_sign,
+    sha3_256, wots_shake256_one_time_sign, x25519, x25519_basepoint,
 };
 
 /// xorshift64* for choosing classes and filling random inputs. Not for keys anyone uses.
@@ -202,11 +207,16 @@ fn analyse(samples: &[Sample]) -> Outcome {
     }
 }
 
-/// A fresh valid ML-KEM-768 ciphertext to `ek` (class 0), or random bytes of the same length
+/// A fresh valid ML-KEM ciphertext to `ek` (class 0), or random bytes of the same length
 /// (class 1, which decapsulation implicitly rejects). Both classes run the same encapsulation
 /// first, so the code and data it leaves in the caches are the same for both.
-fn valid_or_random_ciphertext(ek: &[u8], class: u8, rng: &mut Rng) -> Vec<u8> {
-    let mut c = ML_KEM_768
+fn valid_or_random_ciphertext_for(
+    params: &MlKemParams,
+    ek: &[u8],
+    class: u8,
+    rng: &mut Rng,
+) -> Vec<u8> {
+    let mut c = params
         .encapsulate_internal(ek, &rng.bytes())
         .expect("valid key")
         .1;
@@ -214,6 +224,19 @@ fn valid_or_random_ciphertext(ek: &[u8], class: u8, rng: &mut Rng) -> Vec<u8> {
         rng.fill(&mut c);
     }
     c
+}
+
+fn valid_or_random_ciphertext(ek: &[u8], class: u8, rng: &mut Rng) -> Vec<u8> {
+    valid_or_random_ciphertext_for(&ML_KEM_768, ek, class, rng)
+}
+
+/// Generates a non-zero 255-bit scalar strictly below both the P-256 and secp256k1 group orders
+/// without rejection sampling.
+fn uniform_255bit_scalar(rng: &mut Rng) -> [u8; 32] {
+    let mut sk = rng.bytes::<32>();
+    sk[0] &= 0x7f;
+    sk[31] |= 1;
+    sk
 }
 
 /// One operation under test. `scale` shrinks the sample count for slow operations.
@@ -449,6 +472,206 @@ const TARGETS: &[Target] = &[
                     ML_DSA_65
                         .sign(sk, message, b"ct-timing", rnd)
                         .expect("valid key")
+                },
+            )
+        },
+    },
+    Target {
+        name: "ml_kem_512_decaps",
+        classes: "fixed ML-KEM-512 key: valid vs random (implicitly rejected) ciphertext",
+        scale: 0.5,
+        run: |n, rng| {
+            let (ek, dk) = ML_KEM_512.keygen_internal(&rng.bytes(), &rng.bytes());
+            measure(
+                n,
+                1,
+                rng,
+                |class, rng| valid_or_random_ciphertext_for(&ML_KEM_512, &ek, class, rng),
+                |c| ML_KEM_512.decapsulate(&dk, c).expect("right lengths"),
+            )
+        },
+    },
+    Target {
+        name: "ml_kem_1024_decaps",
+        classes: "fixed ML-KEM-1024 key: valid vs random (implicitly rejected) ciphertext",
+        scale: 0.5,
+        run: |n, rng| {
+            let (ek, dk) = ML_KEM_1024.keygen_internal(&rng.bytes(), &rng.bytes());
+            measure(
+                n,
+                1,
+                rng,
+                |class, rng| valid_or_random_ciphertext_for(&ML_KEM_1024, &ek, class, rng),
+                |c| ML_KEM_1024.decapsulate(&dk, c).expect("right lengths"),
+            )
+        },
+    },
+    Target {
+        name: "ml_dsa_44_sign",
+        classes: "fixed vs random ML-DSA-44 secret key, random message and hedging bytes",
+        scale: 0.1,
+        run: |n, rng| {
+            let fixed = ML_DSA_44.keygen_internal(&rng.bytes()).1;
+            measure(
+                n,
+                1,
+                rng,
+                |class, rng| {
+                    let random = ML_DSA_44.keygen_internal(&rng.bytes()).1;
+                    let sk = pick(class, &fixed, &random).as_bytes().to_vec();
+                    (sk, rng.bytes::<32>(), rng.bytes::<32>())
+                },
+                |(sk, message, rnd)| {
+                    ML_DSA_44
+                        .sign(sk, message, b"ct-timing", rnd)
+                        .expect("valid key")
+                },
+            )
+        },
+    },
+    Target {
+        name: "ml_dsa_87_sign",
+        classes: "fixed vs random ML-DSA-87 secret key, random message and hedging bytes",
+        scale: 0.1,
+        run: |n, rng| {
+            let fixed = ML_DSA_87.keygen_internal(&rng.bytes()).1;
+            measure(
+                n,
+                1,
+                rng,
+                |class, rng| {
+                    let random = ML_DSA_87.keygen_internal(&rng.bytes()).1;
+                    let sk = pick(class, &fixed, &random).as_bytes().to_vec();
+                    (sk, rng.bytes::<32>(), rng.bytes::<32>())
+                },
+                |(sk, message, rnd)| {
+                    ML_DSA_87
+                        .sign(sk, message, b"ct-timing", rnd)
+                        .expect("valid key")
+                },
+            )
+        },
+    },
+    Target {
+        name: "slh_dsa_256s_sign",
+        classes: "fixed vs random SLH-DSA-256s secret key, random message and opt_rand",
+        scale: 0.01,
+        run: |n, rng| {
+            let fixed_seed = rng.bytes::<SLH_DSA_256S_SEED_BYTES>();
+            measure(
+                n,
+                1,
+                rng,
+                |class, rng| {
+                    let seed = pick(class, fixed_seed, rng.bytes::<SLH_DSA_256S_SEED_BYTES>());
+                    let sk = SlhDsa256sSecretKey::keygen_from_seed(seed);
+                    (sk, rng.bytes::<32>(), rng.bytes::<32>())
+                },
+                |(sk, message, opt_rand)| {
+                    sk.sign(message, b"ct-timing", Some(*opt_rand))
+                        .expect("valid context")
+                },
+            )
+        },
+    },
+    Target {
+        name: "p256_scalar_mul",
+        classes: "fixed vs random secret P-256 scalar times generator",
+        scale: 0.5,
+        run: |n, rng| {
+            let fixed = uniform_255bit_scalar(rng);
+            measure(
+                n,
+                1,
+                rng,
+                |class, rng| pick(class, fixed, uniform_255bit_scalar(rng)),
+                |sk| p256_public_key_from_secret(sk).expect("valid P-256 scalar"),
+            )
+        },
+    },
+    Target {
+        name: "secp256k1_mul_basepoint",
+        classes: "fixed vs random secret secp256k1 scalar times generator",
+        scale: 0.5,
+        run: |n, rng| {
+            let fixed = uniform_255bit_scalar(rng);
+            measure(
+                n,
+                1,
+                rng,
+                |class, rng| pick(class, fixed, uniform_255bit_scalar(rng)),
+                |sk| secp256k1_public_key_compressed(sk).expect("valid secp256k1 scalar"),
+            )
+        },
+    },
+    Target {
+        name: "wots_sign",
+        classes: "fixed vs random WOTS+ secret seed, fixed pub_seed, root, and message",
+        scale: 0.5,
+        run: |n, rng| {
+            let fixed = rng.bytes::<32>();
+            let pub_seed = rng.bytes::<32>();
+            let root = rng.bytes::<32>();
+            let message = rng.bytes::<32>();
+            measure(
+                n,
+                1,
+                rng,
+                |class, rng| pick(class, fixed, rng.bytes::<32>()),
+                |sk| wots_shake256_one_time_sign(sk, &pub_seed, &root, &message),
+            )
+        },
+    },
+    Target {
+        name: "fors_sign",
+        classes: "fixed vs random FORS-SHAKE256 secret keypair, fixed message",
+        scale: 0.25,
+        run: |n, rng| {
+            let fixed_seed = rng.bytes::<32>();
+            let message = rng.bytes::<32>();
+            measure(
+                n,
+                1,
+                rng,
+                |class, rng| {
+                    let seed = pick(class, fixed_seed, rng.bytes::<32>());
+                    ForsFewTimeKeypair::from_seed_shake256(seed)
+                },
+                |kp| kp.sign(&message).expect("fresh FORS keypair"),
+            )
+        },
+    },
+    Target {
+        name: "omr_decrypt",
+        classes: "fixed OMR key: matching vs non-matching PVW clue + fixed vs random BFV ct",
+        scale: 0.5,
+        run: |n, rng| {
+            let params = OmrParams::TEST_FAST;
+            let (sk, clue_key, _dk) =
+                omr::keygen_from_seed(params, rng.bytes::<32>()).expect("valid OMR params");
+            let ctx = BfvContext::new(params.bfv).expect("valid BFV params");
+            let (bfv_sk, bfv_pk, _rlk) = ctx.keygen_from_seed(rng.bytes::<32>());
+            let fixed_pt = rng.next_u64() % params.bfv.t;
+            measure(
+                n,
+                1,
+                rng,
+                |class, rng| {
+                    let mut clue = omr::generate_clue_from_seed(&clue_key, rng.bytes::<32>())
+                        .expect("valid clue");
+                    if class == 1 {
+                        for x in &mut clue.b {
+                            *x = (rng.next_u64() % params.bfv.t) as u16;
+                        }
+                    }
+                    let pt = pick(class, fixed_pt, rng.next_u64() % params.bfv.t);
+                    let ct = ctx.encrypt_scalar_from_seed(&bfv_pk, pt, rng.bytes::<32>());
+                    (clue, ct)
+                },
+                |(clue, ct)| {
+                    let res = sk.decrypt_clue_residuals(clue).expect("clue dims");
+                    let scalar = ctx.decrypt_scalar(&bfv_sk, ct);
+                    (res, scalar)
                 },
             )
         },

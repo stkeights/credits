@@ -52,6 +52,7 @@ pub const MIN_DURESS_PIN_LEN: usize = 8;
 
 /// Why a duress PIN couldn't be set.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DuressError {
     /// The file isn't a two-slot wallet, or the passphrase doesn't open the slot named.
     WrongPassword,
@@ -159,7 +160,13 @@ pub fn set_decoy(
     if pin.chars().count() < MIN_DURESS_PIN_LEN {
         return Err(DuressError::PinTooShort);
     }
-    if pin == password {
+    let mut pin_digest = xcr_crypto::domain_hash("XCR.SDK.DURESS.PIN_EQ.V1", &[pin.as_bytes()]).0;
+    let mut pw_digest =
+        xcr_crypto::domain_hash("XCR.SDK.DURESS.PIN_EQ.V1", &[password.as_bytes()]).0;
+    let pin_equals_password = xcr_crypto::ct_eq_slice(&pin_digest, &pw_digest);
+    xcr_secrets::wipe_bytes(&mut pin_digest);
+    xcr_secrets::wipe_bytes(&mut pw_digest);
+    if pin_equals_password {
         return Err(DuressError::PinIsPassword);
     }
     let opened = open_paired_wallet(raw, password).map_err(|e| match e {
@@ -171,7 +178,7 @@ pub fn set_decoy(
         // matched a decoy slot (`16 H-04`).
         return Err(DuressError::WrongPassword);
     }
-    if opened.seed.as_bytes() == decoy_seed {
+    if xcr_crypto::ct_eq_slice(opened.seed.as_bytes(), decoy_seed) {
         return Err(DuressError::SameWallet);
     }
     let mine = opened.slot.expect("two-slot file");

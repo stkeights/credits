@@ -450,7 +450,7 @@ fn notes_fit_an_encrypted_memo_and_round_trip() {
             text.len()
         );
         assert_eq!(text.trim(), text);
-        assert_eq!(CoPilotMemo::parse(&text), Some(*m));
+        assert_eq!(CoPilotMemo::parse(&text), Some(m.clone()));
     }
     for junk in [
         "",

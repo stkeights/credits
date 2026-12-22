@@ -326,6 +326,7 @@ fn network_name(network: NetworkProfile) -> &'static str {
 
 /// What a shadow run came to.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ShadowVerdict {
     /// Still running: this many seals agreed so far, of the number required.
     Running { agreed: u64, required: u64 },

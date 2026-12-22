@@ -265,7 +265,15 @@ impl WalFollower {
                 }
                 if matches!(record, WalRecord::SnapshotPqPool { .. }) {
                     before_apply(seq, &record, &self.state)?;
-                    self.state.apply_snapshot_record(record, update_tree);
+                    if !self.state.apply_snapshot_record(record, update_tree) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "WAL {} record seq {seq}: snapshot pool record was rejected",
+                                self.path.display()
+                            ),
+                        ));
+                    }
                 } else {
                     self.state.check_pq_pool_record(&record).map_err(|e| {
                         io::Error::new(

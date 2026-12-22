@@ -101,6 +101,7 @@ pub struct ParsedRecipient {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RecipientError {
     Empty,
     Unrecognized,
@@ -225,6 +226,7 @@ pub struct StealthTarget {
 
 /// Why [`resolve_stealth_target`] couldn't produce an address. Nothing should be signed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ResolveError {
     Empty,
     /// Not a format any wallet recognises.

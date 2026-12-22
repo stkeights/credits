@@ -161,6 +161,7 @@ node.cancel_copilot none_in_force
 node.cancellable_sends none_due unsigned_cancel_refused
 node.vault_and_legacy vault_read_is_read status_is_not
 node.self_update shadow_day=1440 shadow_deadline=60 mode_parsed side_document health_rollback
+node.logging json_escaped text_sanitized rfc3339_genesis
 mesh.alt_transports has_alt=false pending=0 delivered=0
 mesh.anchors bad=0 good=1
 mesh.bft_dag_ordering good=true reordered=false omitted=false prefix_bad=false

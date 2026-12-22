@@ -118,6 +118,7 @@ impl ContractWaitPolicy {
 
 /// Progress, retry, failover, and latency events emitted by [`RpcTransport`] to an [`RpcObserver`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RpcEvent<'a> {
     /// Starting an RPC call attempt against `endpoint` (`attempt` starts at `1`).
     AttemptStarted { endpoint: SocketAddr, attempt: u32 },

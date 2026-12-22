@@ -109,6 +109,7 @@ const EPOCH_DURATION_SECS: u64 = 60;
 
 /// Why a report can't be built, read or trusted.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ReservesError {
     /// The text isn't a report or entry, or is damaged.
     Malformed,

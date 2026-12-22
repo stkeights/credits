@@ -178,12 +178,21 @@ pub struct NodeStatus {
 }
 
 /// An Account the harness opened, with the seed its key is made from.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Account {
     /// The seed of the Account's key (`xcr_contracts::keys::account_keypair`), already for
     /// [`NETWORK`].
     pub seed: [u8; 32],
     pub address: Address,
+}
+
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Account")
+            .field("seed", &"<redacted>")
+            .field("address", &self.address)
+            .finish()
+    }
 }
 
 struct NodeProcess {
@@ -826,5 +835,21 @@ impl Drop for Testnet {
         } else {
             let _ = fs::remove_dir_all(&self.base);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_debug_redacts_seed() {
+        let acct = Account {
+            seed: [0xBA; 32],
+            address: Address::from_bytes([0x12; 32]),
+        };
+        let dbg = format!("{acct:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(!dbg.contains("186, 186, 186"), "seed leaked: {dbg}");
     }
 }

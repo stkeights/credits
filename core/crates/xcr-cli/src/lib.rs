@@ -32,12 +32,18 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
+#![forbid(unsafe_code)]
+
 //! Library half of the `xcr-cli` command-line tool.
 //!
 //! Wallet logic lives in [`xcr_wallet`], which the apps and the gateway use directly; it is
 //! re-exported here whole, so `xcr_cli::payments` and every other earlier path still resolve.
 //! What this crate adds is only of use at a command line: release signing, node update
 //! announcements and the audit benchmark.
+//!
+//! Long-running operator commands such as `xcr-cli swap-maker` support graceful drain and exit
+//! via `--shutdown-file <PATH>` (stop as soon as the sentinel file is created) and
+//! `--shutdown-on-eof` (stop when stdin closes).
 
 pub mod audit_bench;
 pub mod node_update_cli;

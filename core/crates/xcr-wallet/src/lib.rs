@@ -32,6 +32,8 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
+#![forbid(unsafe_code)]
+
 //! Wallet library (`xcr-wallet`) speaking `NodeRpcRequest` over UDP: what the desktop and
 //! mobile apps, the gateway and `xcr-cli` all use to hold a wallet and talk to a node.
 //!

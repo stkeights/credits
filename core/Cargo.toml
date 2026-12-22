@@ -45,6 +45,7 @@ default-members = [
 [workspace.package]
 version = "0.5.7"
 edition = "2024"
+rust-version = "1.100.0"
 license = "Apache-2.0"
 repository = "https://github.com/xcr-org/xcr-core"
 # Never published to crates.io: other repositories take these crates from git, by commit.
@@ -52,6 +53,8 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+unused_must_use = "deny"
+unreachable_patterns = "deny"
 
 # Optimize finite-field, Curve25519, and Bulletproof IPA math in dev/test builds.
 [profile.dev.package.xcr-crypto]

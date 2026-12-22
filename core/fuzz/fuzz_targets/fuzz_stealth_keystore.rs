@@ -111,7 +111,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = open_sos_kit_bytes(&seed, data);
     let guardian = StealthKeypair::from_seed(&[0x33; 32]);
     let _ = open_sos_pack_text(&guardian, &text);
-    let _ = read_ownership_proof(&text);
+    let _ = read_ownership_proof(&chain, &text);
 
     // 4. Pairing V2 (`xcrpair2:` / `xcrpaired2:`).
     let mut sender_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x55; 32]);

@@ -61,6 +61,7 @@ pub const MAX_CHALLENGE_BYTES: usize = MAX_OWNERSHIP_CHALLENGE_BYTES;
 
 /// Why a proof couldn't be made or didn't check out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OwnershipError {
     EmptyChallenge,
     ChallengeTooLong,

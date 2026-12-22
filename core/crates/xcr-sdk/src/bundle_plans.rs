@@ -221,6 +221,7 @@ pub fn sell_price_limit(bids: &[BookLevel], units: u64, slippage_bps: u64) -> Op
 
 /// Why a bundle can't be sent as built. `step` counts from 1, as the review lists them.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BundleProblem {
     NoSteps,
     TooManySteps,

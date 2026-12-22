@@ -71,6 +71,18 @@ fn refused(e: impl ToString) -> io::Error {
 
 /// Seals `seed`'s legacy sweep key, its account address and `letter` into `total_cards` cards,
 /// any `threshold` of which open them. `entropy` must be fresh secret randomness.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_wallet::estate_seal::{open_estate_seal, split_estate_seal_with_seed};
+///
+/// let seed = [0x51u8; 32];
+/// let cards = split_estate_seal_with_seed(&seed, 2, 3, "For the heirs", &[0x77u8; 32]).unwrap();
+/// assert_eq!(cards.len(), 3);
+/// let opened = open_estate_seal(&cards[..2]).unwrap();
+/// assert_eq!(opened.letter, "For the heirs");
+/// ```
 pub fn split_estate_seal_with_seed(
     seed: &[u8; 32],
     threshold: u8,
@@ -179,6 +191,13 @@ impl std::fmt::Debug for OpenedEstate {
             .field("legacy_key_uri", &"<redacted>")
             .field("letter", &"<redacted>")
             .finish()
+    }
+}
+
+impl Drop for OpenedEstate {
+    fn drop(&mut self) {
+        xcr_secrets::wipe_string(&mut self.legacy_key_uri);
+        xcr_secrets::wipe_string(&mut self.letter);
     }
 }
 
@@ -383,7 +402,10 @@ mod tests {
         let (owner, key_uri) = export_legacy_sweep_key_with_seed(&seed);
         let two_files = format!("@{},@{}", paths[2].display(), paths[0].display());
         let opened = open_estate_seal(&read_estate_cards_argument(&two_files).unwrap()).unwrap();
-        assert_eq!((opened.owner, opened.legacy_key_uri), (owner, key_uri));
+        assert_eq!(
+            (opened.owner, opened.legacy_key_uri.as_str()),
+            (owner, key_uri.as_str())
+        );
 
         // A missing file, an empty argument, and a file damaged on disk.
         let missing = read_estate_cards_argument("@/nonexistent/estate-card.txt").unwrap_err();
@@ -440,6 +462,26 @@ mod tests {
         assert_eq!(
             estate_stage(&st(true, 50, Some(150), Some(160), 900)),
             EstateStage::Finalized { epoch: 160 }
+        );
+    }
+
+    #[test]
+    fn opened_estate_debug_redacts_legacy_key_uri_and_letter() {
+        let opened = OpenedEstate {
+            estate_id: String::from("01020304"),
+            owner: Address::from_bytes([7; 32]),
+            legacy_key_uri: String::from("xcrlegacy1_secret_sweep_key_material_999"),
+            letter: String::from("private-heir-letter-4412"),
+        };
+        let dbg = format!("{opened:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(
+            !dbg.contains("xcrlegacy1_secret_sweep_key_material_999"),
+            "legacy_key_uri leaked: {dbg}"
+        );
+        assert!(
+            !dbg.contains("private-heir-letter-4412"),
+            "letter leaked: {dbg}"
         );
     }
 }

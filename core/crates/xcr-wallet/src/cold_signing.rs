@@ -380,9 +380,9 @@ pub fn cold_prepare_for_account(
         ephemeral_pub: output.stealth_output.ephemeral_pub,
         bulletproof: bp_proof.to_bytes(),
         encrypted_memo,
-        kem_ciphertext: output.stealth_output.kem_ciphertext,
+        kem_ciphertext: std::mem::take(&mut output.stealth_output.kem_ciphertext),
         janus_tag: output.stealth_output.janus_tag,
-        out_ciphertext: output.stealth_output.out_ciphertext,
+        out_ciphertext: std::mem::take(&mut output.stealth_output.out_ciphertext),
     })
 }
 

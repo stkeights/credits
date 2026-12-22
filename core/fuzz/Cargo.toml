@@ -22,8 +22,10 @@ xcr-stark = { path = "../../xcr-protocol/crates/proofs/xcr-stark" }
 xcr-stark-circuits = { path = "../../xcr-protocol/crates/proofs/xcr-stark-circuits" }
 xcr-ponc = { path = "../../xcr-protocol/crates/consensus/xcr-ponc" }
 xcr-consensus = { path = "../../xcr-protocol/crates/consensus/xcr-consensus" }
+xcr-epoch-kernel = { path = "../../xcr-protocol/crates/consensus/xcr-epoch-kernel" }
 xcr-state = { path = "../../xcr-protocol/crates/ledger/xcr-state" }
 xcr-contracts = { path = "../../xcr-protocol/crates/contracts/xcr-contracts" }
+xcr-state-transition = { path = "../../xcr-protocol/crates/contracts/xcr-state-transition" }
 xcr-wire-protocol = { path = "../../xcr-protocol/crates/messages/xcr-wire-protocol" }
 xcr-p2p = { path = "../crates/xcr-p2p" }
 
@@ -112,6 +114,76 @@ bench = false
 [[bin]]
 name = "fuzz_stealth_keystore"
 path = "fuzz_targets/fuzz_stealth_keystore.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_p256_webauthn"
+path = "fuzz_targets/fuzz_p256_webauthn.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pe_release_wire"
+path = "fuzz_targets/fuzz_pe_release_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_m31_stark"
+path = "fuzz_targets/fuzz_m31_stark.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pool_exit_migration"
+path = "fuzz_targets/fuzz_pool_exit_migration.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_kv_store_envelopes"
+path = "fuzz_targets/fuzz_kv_store_envelopes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_discovery_alt_wire"
+path = "fuzz_targets/fuzz_discovery_alt_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_bft_seal"
+path = "fuzz_targets/fuzz_bft_seal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_contracts_all"
+path = "fuzz_targets/fuzz_contracts_all.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_state_transition_payloads"
+path = "fuzz_targets/fuzz_state_transition_payloads.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_custody_omr_codecs"
+path = "fuzz_targets/fuzz_custody_omr_codecs.rs"
 test = false
 doc = false
 bench = false

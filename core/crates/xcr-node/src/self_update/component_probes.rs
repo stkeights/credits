@@ -504,6 +504,39 @@ fn node_lines() -> Result<Vec<String>, String> {
         "node.self_update shadow_day={day} shadow_deadline={short} mode_parsed side_document health_rollback"
     ));
 
+    if crate::logging::parse_log_format(Some("json")) != crate::logging::LogFormat::Json
+        || crate::logging::parse_log_format(Some("text")) != crate::logging::LogFormat::Text
+        || crate::logging::parse_log_format(None) != crate::logging::LogFormat::Text
+    {
+        return Err("node.logging mis-parsed log format selector".to_owned());
+    }
+    if crate::logging::format_rfc3339_utc(1_798_761_600) != "2027-01-01T00:00:00Z" {
+        return Err("node.logging formatted Mainnet genesis timestamp incorrectly".to_owned());
+    }
+    let json_line = crate::logging::format_log_line(
+        crate::logging::LogFormat::Json,
+        1_798_761_600,
+        crate::logging::LogLevel::Warn,
+        "node",
+        "a\"b\x1b[31m\nc",
+    );
+    let text_line = crate::logging::format_log_line(
+        crate::logging::LogFormat::Text,
+        1_798_761_600,
+        crate::logging::LogLevel::Info,
+        "node",
+        "hello\x1b[31m\nworld",
+    );
+    if !json_line.contains("\\\"b\\u001b[31m\\nc")
+        || json_line.contains('\n')
+        || json_line.contains('\x1b')
+        || text_line.contains('\n')
+        || text_line.contains('\x1b')
+    {
+        return Err("node.logging failed to escape JSON or sanitize control bytes".to_owned());
+    }
+    lines.push("node.logging json_escaped text_sanitized rfc3339_genesis".to_owned());
+
     let _ = std::fs::remove_dir_all(&dir);
     Ok(lines)
 }

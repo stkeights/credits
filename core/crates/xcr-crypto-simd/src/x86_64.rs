@@ -680,11 +680,15 @@ unsafe fn keccak_f1600_avx2_inner(a: &mut [u64; 25]) {
         // θ: vectorize columns 0..4 across the 5 rows; keep column 4 scalar.
         let base_ptr = a.as_ptr();
         // SAFETY: offsets 0, 5, 10, 15, 20 each have >= 4 `u64` lanes remaining within `a[..25]`.
-        let r0 = unsafe { load4_u64(base_ptr) };
-        let r1 = unsafe { load4_u64(base_ptr.add(5)) };
-        let r2 = unsafe { load4_u64(base_ptr.add(10)) };
-        let r3 = unsafe { load4_u64(base_ptr.add(15)) };
-        let r4 = unsafe { load4_u64(base_ptr.add(20)) };
+        let (r0, r1, r2, r3, r4) = unsafe {
+            (
+                load4_u64(base_ptr),
+                load4_u64(base_ptr.add(5)),
+                load4_u64(base_ptr.add(10)),
+                load4_u64(base_ptr.add(15)),
+                load4_u64(base_ptr.add(20)),
+            )
+        };
 
         let c_vec = _mm256_xor_si256(
             _mm256_xor_si256(_mm256_xor_si256(r0, r1), _mm256_xor_si256(r2, r3)),
@@ -731,8 +735,12 @@ unsafe fn keccak_f1600_avx2_inner(a: &mut [u64; 25]) {
             let w4 = a[off + 4];
 
             // SAFETY: for `y <= 4`, `off + 1 + 4 <= 25`, so both 4-lane loads stay inside `a`.
-            let v0 = unsafe { load4_u64(a.as_ptr().add(off)) };
-            let v1 = unsafe { load4_u64(a.as_ptr().add(off + 1)) };
+            let (v0, v1) = unsafe {
+                (
+                    load4_u64(a.as_ptr().add(off)),
+                    load4_u64(a.as_ptr().add(off + 1)),
+                )
+            };
             let v2 = _mm256_setr_epi64x(w2 as i64, w3 as i64, w4 as i64, w0 as i64);
 
             let res = _mm256_xor_si256(v0, _mm256_andnot_si256(v1, v2));

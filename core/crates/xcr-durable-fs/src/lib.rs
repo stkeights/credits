@@ -357,7 +357,7 @@ pub fn is_symlink_or_reparse(path: &Path) -> io::Result<bool> {
 }
 
 /// Configures `opts` with platform no-follow open flags (`O_NOFOLLOW | O_NONBLOCK` on Unix via
-/// [`unix_o_nofollow`] and [`unix_o_nonblock`]; `FILE_FLAG_OPEN_REPARSE_POINT` on Windows,
+/// `unix_o_nofollow` and `unix_o_nonblock`; `FILE_FLAG_OPEN_REPARSE_POINT` on Windows,
 /// `DA-C1-5`, `RC-CORE-1-05`).
 ///
 /// Because `OpenOptionsExt::custom_flags` replaces any previously configured custom flags on

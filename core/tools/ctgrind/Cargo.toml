@@ -1,0 +1,23 @@
+[package]
+name = "xcr-ctgrind"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Standalone Valgrind memcheck constant-time taint-analysis (ctgrind) harness for xcr-crypto secret-bearing operations (excluded from xcr-core workspace)."
+
+# Isolated standalone workspace so this Linux CI tool never enters xcr-core/Cargo.lock.
+[workspace]
+
+[features]
+default = []
+# Enable on Linux with `valgrind` headers installed (`valgrind/memcheck.h`).
+valgrind = []
+
+[dependencies]
+xcr-crypto = { path = "../../../xcr-protocol/crates/crypto/xcr-crypto" }
+xcr-primitives = { path = "../../../xcr-protocol/crates/primitives/xcr-primitives" }
+
+[profile.release]
+opt-level = 3
+debug = true

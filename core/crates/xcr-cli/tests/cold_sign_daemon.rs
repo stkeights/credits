@@ -422,7 +422,10 @@ fn schnorr_only_accounts_and_replies_are_refused_even_where_the_node_registers_t
     .unwrap();
     let text = fs::read_to_string(&bundle).unwrap();
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    let mut unsigned = ColdTransferRequest::from_uri(&lines[0]).unwrap().transfer;
+    let mut unsigned = ColdTransferRequest::from_uri(&lines[0])
+        .unwrap()
+        .transfer
+        .clone();
     unsigned.from = classical_addr;
     lines[0] = unsigned.to_uri();
     lines[1] = classical_key_hex;

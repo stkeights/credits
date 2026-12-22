@@ -87,7 +87,6 @@ pub struct StreamingSnapshotWriter {
     total_payload_bytes: u64,
     item_count: u64,
     page_count: u64,
-    digest_hasher: Sha3_256,
     epoch: EpochId,
     state_root: Hash32,
     state_commitment_bytes: Vec<u8>,
@@ -130,8 +129,6 @@ impl StreamingSnapshotWriter {
                 return Err(e);
             }
         };
-        let mut digest_hasher = Sha3_256::new();
-        digest_hasher.update(DISK_SNAPSHOT_DIGEST_DOMAIN);
         Ok(Self {
             dest_path,
             data_tmp_path,
@@ -144,7 +141,6 @@ impl StreamingSnapshotWriter {
             total_payload_bytes: 0,
             item_count: 0,
             page_count: 0,
-            digest_hasher,
             epoch,
             state_root,
             state_commitment_bytes,
@@ -229,7 +225,6 @@ impl StreamingSnapshotWriter {
         .encode();
         self.index_writer.write_all(&idx_entry)?;
 
-        self.digest_hasher.update(&idx_entry);
         self.page_count = self.page_count.saturating_add(1);
         Ok(())
     }
@@ -241,9 +236,21 @@ impl StreamingSnapshotWriter {
         self.flush_current_page()?;
         self.index_writer.flush()?;
 
-        // Stream-copy the fixed-stride page index onto the end of the snapshot file.
+        // Compute length-prefixed snapshot transcript digest in `O(1)` RAM while streaming the
+        // fixed-stride page index onto the end of the snapshot file.
+        let page_index_bytes_len = self
+            .page_count
+            .checked_mul(DISK_SNAPSHOT_PAGE_INDEX_ENTRY_BYTES as u64)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "page index size overflow")
+            })?;
+        let mut digest_hasher = Sha3_256::new();
+        digest_hasher.update(DISK_SNAPSHOT_DIGEST_DOMAIN);
+        digest_hasher.update(&page_index_bytes_len.to_le_bytes());
+
         let page_index_offset = self.bytes_written;
         let mut idx_file = File::open(&self.index_tmp_path)?;
+        let mut copied_index_bytes = 0u64;
         let mut copy_buf = [0u8; 64 * 1024];
         loop {
             let n = idx_file.read(&mut copy_buf)?;
@@ -251,9 +258,17 @@ impl StreamingSnapshotWriter {
                 break;
             }
             self.data_writer.write_all(&copy_buf[..n])?;
+            digest_hasher.update(&copy_buf[..n]);
             self.bytes_written = self.bytes_written.saturating_add(n as u64);
+            copied_index_bytes = copied_index_bytes.saturating_add(n as u64);
         }
         drop(idx_file);
+        if copied_index_bytes != page_index_bytes_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot temporary page index length mismatch",
+            ));
+        }
 
         let header_offset = self.bytes_written;
         let header_placeholder = DiskSnapshotHeader {
@@ -269,8 +284,9 @@ impl StreamingSnapshotWriter {
             snapshot_digest: Hash32::ZERO,
         };
         let header_bytes = header_placeholder.encode_body().map_err(disk_format_err)?;
-        self.digest_hasher.update(&header_bytes);
-        let snapshot_digest = Hash32::from_bytes(self.digest_hasher.clone().finalize());
+        digest_hasher.update(&(header_bytes.len() as u64).to_le_bytes());
+        digest_hasher.update(&header_bytes);
+        let snapshot_digest = Hash32::from_bytes(digest_hasher.finalize());
 
         self.data_writer.write_all(&header_bytes)?;
         self.bytes_written = self.bytes_written.saturating_add(header_bytes.len() as u64);
@@ -369,9 +385,11 @@ impl DiskSnapshotHandle {
             ));
         }
 
-        // Verify the snapshot digest over the page index + header in streaming 64 KiB chunks (`O(1)` RAM).
+        // Verify the length-prefixed snapshot digest over the page index + header in streaming
+        // 64 KiB chunks (`O(1)` RAM).
         let mut hasher = Sha3_256::new();
         hasher.update(DISK_SNAPSHOT_DIGEST_DOMAIN);
+        hasher.update(&expected_index_bytes.to_le_bytes());
         file.seek(SeekFrom::Start(trailer.page_index_offset))?;
         let mut remaining = expected_index_bytes;
         let mut reader = BufReader::with_capacity(64 * 1024, &mut file);
@@ -383,6 +401,7 @@ impl DiskSnapshotHandle {
             remaining -= want as u64;
         }
         drop(reader);
+        hasher.update(&(header_bytes.len() as u64).to_le_bytes());
         hasher.update(&header_bytes);
         if Hash32::from_bytes(hasher.finalize()) != trailer.snapshot_digest {
             return Err(io::Error::new(
@@ -574,4 +593,62 @@ pub fn open_streaming_snapshot_reader(
     path: impl AsRef<Path>,
 ) -> io::Result<StreamingSnapshotReader> {
     DiskSnapshotHandle::open(path)?.open_streaming_reader()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_digest_is_strictly_length_prefixed() {
+        let dir =
+            std::env::temp_dir().join(format!("xcr_disk_snap_lenprefix_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let snap_path = dir.join("snap.xcrsnp");
+
+        let mut writer = StreamingSnapshotWriter::create(
+            &snap_path,
+            EpochId(7),
+            Hash32::from_bytes([0x22; 32]),
+            vec![0x33; 32],
+            Amount::from_credits(100).unwrap(),
+            Amount::from_credits(5).unwrap(),
+            1024,
+        )
+        .unwrap();
+        writer.push_item(b"snapshot-item-alpha").unwrap();
+        writer.push_item(b"snapshot-item-beta").unwrap();
+        let handle = writer.finish().unwrap();
+
+        let raw = fs::read(&snap_path).unwrap();
+        let file_bytes = raw.len() as u64;
+        let trailer_start = raw.len() - DISK_SNAPSHOT_TRAILER_BYTES;
+        let trailer = DiskSnapshotTrailer::decode(&raw[trailer_start..], file_bytes).unwrap();
+        let index_bytes = &raw[trailer.page_index_offset as usize..trailer.header_offset as usize];
+        let header_bytes = &raw[trailer.header_offset as usize..trailer_start];
+
+        let mut expected = Sha3_256::new();
+        expected.update(DISK_SNAPSHOT_DIGEST_DOMAIN);
+        expected.update(&(index_bytes.len() as u64).to_le_bytes());
+        expected.update(index_bytes);
+        expected.update(&(header_bytes.len() as u64).to_le_bytes());
+        expected.update(header_bytes);
+        assert_eq!(
+            handle.header().snapshot_digest,
+            Hash32::from_bytes(expected.finalize())
+        );
+
+        let mut unprefixed = Sha3_256::new();
+        unprefixed.update(DISK_SNAPSHOT_DIGEST_DOMAIN);
+        unprefixed.update(index_bytes);
+        unprefixed.update(header_bytes);
+        assert_ne!(
+            handle.header().snapshot_digest,
+            Hash32::from_bytes(unprefixed.finalize())
+        );
+
+        drop(handle);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

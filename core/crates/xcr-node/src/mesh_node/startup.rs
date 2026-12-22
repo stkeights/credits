@@ -106,6 +106,7 @@ impl Default for NodeRunOptions {
 
 /// Clean shutdown reason returned by [`run_mesh_peer_with_options`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NodeShutdownReason {
     /// Normal operator shutdown (`ShutdownDaemon` RPC or stop signal).
     Stopped,
@@ -179,12 +180,33 @@ pub fn run_mesh_peer_with_options(
                     boot_marked = true;
                 }
             }
-            Flow::Stop => return Ok(NodeShutdownReason::Stopped),
+            Flow::Stop => {
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Info,
+                    "node.lifecycle",
+                    "graceful shutdown requested; flushing WAL and exiting",
+                );
+                let _ = node.durability.ledger.flush_wal();
+                drop(node);
+                return Ok(NodeShutdownReason::Stopped);
+            }
             Flow::MainnetCutover => {
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Info,
+                    "node.lifecycle",
+                    "Mainnet genesis cutover reached; flushing WAL and exiting",
+                );
+                let _ = node.durability.ledger.flush_wal();
                 drop(node);
                 return Ok(NodeShutdownReason::MainnetCutoverReached);
             }
             Flow::UpgradeRestart(new_exe) => {
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Info,
+                    "node.lifecycle",
+                    "authorized self-update staged; flushing WAL for restart",
+                );
+                let _ = node.durability.ledger.flush_wal();
                 // Drop `node` first so `endpoint` closes `bind_addr` and worker pools stop cleanly,
                 // then return `UpgradeRestart(new_exe)` so supervisors (such as `xcr-console-node`)
                 // drop outer locks (`node.lock`) BEFORE spawning the replacement binary (`20 HIGH-09`).

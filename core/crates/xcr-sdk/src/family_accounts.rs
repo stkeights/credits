@@ -84,9 +84,23 @@ pub const MAX_ASK_NOTE_BYTES: usize = 80;
 
 /// The child's Family Account key: rebuilt from the child's wallet seed and 32 bytes of
 /// randomness the child's device keeps. Holds no secret itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ChildKey {
     pub entropy: [u8; 32],
+}
+
+impl core::fmt::Debug for ChildKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ChildKey")
+            .field("entropy", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for ChildKey {
+    fn drop(&mut self) {
+        xcr_secrets::wipe_bytes(&mut self.entropy);
+    }
 }
 
 impl ChildKey {
@@ -577,5 +591,15 @@ mod tests {
             ..ask
         };
         assert_eq!(FamilyAsk::parse(&oversized.to_code()), None);
+    }
+
+    #[test]
+    fn child_key_debug_redacts_entropy() {
+        let key = ChildKey {
+            entropy: [0xE7; 32],
+        };
+        let dbg = format!("{key:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(!dbg.contains("231, 231, 231"), "entropy leaked: {dbg}");
     }
 }

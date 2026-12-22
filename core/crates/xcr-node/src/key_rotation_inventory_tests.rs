@@ -130,16 +130,6 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "stores a delegated AgentQuotaPolicy under its delegated agent key hash",
     ),
     (
-        "xcr-state/src/disk_formats/node_envelopes.rs",
-        "let owner_addr = self.owner_pubkey.to_address();",
-        "local pay_to.policy file signature is self-contained and verified against owner_pubkey on disk before ledger load",
-    ),
-    (
-        "xcr-state/src/disk_formats/node_envelopes.rs",
-        "xcr_contracts::handles::verify_handle_sig(",
-        "verifies self-contained hybrid signature of local pay_to.policy against owner_pubkey",
-    ),
-    (
         "xcr-state/src/undo.rs",
         "let agent = policy.agent_key.to_address();",
         "records undo entry for a delegated AgentQuotaPolicy stored under its delegated agent key hash",

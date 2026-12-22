@@ -48,6 +48,18 @@ use crate::ZeroizingSeed;
 
 /// The seed a wallet uses on `network`: every key it signs or receives with there comes from
 /// this, never from the master seed directly.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_consensus::NetworkProfile;
+/// use xcr_secrets::{network_seed, network_seed::network_seed_zeroizing};
+///
+/// let master = [0x42u8; 32];
+/// let mainnet = network_seed(&master, NetworkProfile::Mainnet);
+/// let testnet = network_seed_zeroizing(&master, NetworkProfile::TestnetBeta);
+/// assert_ne!(&mainnet, testnet.as_bytes());
+/// ```
 pub fn network_seed(master_seed: &[u8; 32], network: NetworkProfile) -> [u8; 32] {
     xcr_crypto::wallet_derivation::network_seed(master_seed, network.chain_id())
 }

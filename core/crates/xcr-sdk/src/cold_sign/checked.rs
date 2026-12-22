@@ -52,7 +52,7 @@ use super::{ColdSignError, SignedColdTransfer, UnsignedColdTransfer};
 
 /// Everything a cold transfer's output is made from, worked out the same way by the online
 /// device that prepares it and the offline device that checks it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ColdPaymentOutput {
     /// The on-chain output header: one-time address, view tag, and what the recipient opens it
     /// with (the ephemeral key and the ML-KEM ciphertext, announced after the payment).
@@ -68,6 +68,28 @@ pub struct ColdPaymentOutput {
     pub value_commitment: [u8; 32],
     /// Seed of the range proof's own randomness (online device only).
     pub bulletproof_seed: [u8; 32],
+}
+
+impl core::fmt::Debug for ColdPaymentOutput {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ColdPaymentOutput")
+            .field("stealth_output", &self.stealth_output)
+            .field("stealth_tweak", &"<redacted>")
+            .field("memo_key", &"<redacted>")
+            .field("gamma", &"<redacted>")
+            .field("value_commitment", &self.value_commitment)
+            .field("bulletproof_seed", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for ColdPaymentOutput {
+    fn drop(&mut self) {
+        xcr_secrets::wipe_bytes(&mut self.stealth_tweak);
+        xcr_secrets::wipe_bytes(&mut self.memo_key);
+        xcr_secrets::wipe_bytes(&mut self.bulletproof_seed);
+        self.gamma = Scalar::ZERO;
+    }
 }
 
 /// Works out the output of a cold transfer of `amount` to `recipient` from the transfer's
@@ -97,7 +119,7 @@ pub fn derive_cold_payment_output(
 
 /// A cold transfer with everything the offline device needs to check who it pays
 /// (`xcrunsigned2_<url-safe base64>`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ColdTransferRequest {
     /// The transfer as it is signed: exactly what an `xcrunsigned1_` request carries.
     pub transfer: UnsignedColdTransfer,
@@ -109,13 +131,31 @@ pub struct ColdTransferRequest {
     pub memo: String,
 }
 
+impl core::fmt::Debug for ColdTransferRequest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ColdTransferRequest")
+            .field("transfer", &self.transfer)
+            .field("recipient", &self.recipient)
+            .field("entropy", &"<redacted>")
+            .field("memo", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for ColdTransferRequest {
+    fn drop(&mut self) {
+        xcr_secrets::wipe_bytes(&mut self.entropy);
+        xcr_secrets::wipe_string(&mut self.memo);
+    }
+}
+
 impl From<wire::ColdTransferRequest> for ColdTransferRequest {
-    fn from(r: wire::ColdTransferRequest) -> Self {
+    fn from(mut r: wire::ColdTransferRequest) -> Self {
         Self {
-            transfer: r.transfer.into(),
-            recipient: r.recipient,
+            transfer: r.transfer.clone().into(),
+            recipient: r.recipient.clone(),
             entropy: r.entropy,
-            memo: r.memo,
+            memo: std::mem::take(&mut r.memo),
         }
     }
 }
@@ -142,6 +182,27 @@ impl ColdTransferRequest {
     /// The online device's side: builds the request for a transfer of `amount` (plus `fee`) from
     /// `from` at `nonce` to `recipient`, and the output it pays, which the online device needs
     /// for the range proof and the announcement.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
+    /// use xcr_sdk::{ColdTransferRequest, stealth_keypair};
+    ///
+    /// let recipient = stealth_keypair(&[0x22u8; 32]).meta_address();
+    /// let (req, out) = ColdTransferRequest::prepare(
+    ///     Address::from_bytes([0x11u8; 32]),
+    ///     0,
+    ///     recipient,
+    ///     Amount::from_credits(1).unwrap(),
+    ///     Amount::from_bits(MIN_BASE_FEE_BITS),
+    ///     "invoice #42",
+    ///     [0x33u8; 32],
+    /// )
+    /// .unwrap();
+    /// let checked = req.check().unwrap();
+    /// assert_eq!(checked.value_commitment, out.value_commitment);
+    /// ```
     pub fn prepare(
         from: Address,
         nonce: u64,
@@ -225,5 +286,69 @@ impl ColdTransferRequest {
     /// The offline device reads them in any order with a [`super::ColdRequestCollector`].
     pub fn to_qr_parts(&self) -> Vec<String> {
         self.to_wire().to_qr_parts()
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn cold_transfer_request_and_output_debug_redact_secrets() {
+        let recipient = xcr_crypto::StealthKeypair::from_seed(&[0x31; 32]).meta_address();
+        let entropy = [0xABu8; 32];
+        let secret_memo = "super-confidential-cold-memo-8841";
+        let (req, out) = ColdTransferRequest::prepare(
+            Address::from_bytes([0x11; 32]),
+            7,
+            recipient,
+            Amount::from_credits(2).unwrap(),
+            Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS),
+            secret_memo,
+            entropy,
+        )
+        .unwrap();
+        let req_dbg = format!("{req:?}");
+        assert!(req_dbg.contains("<redacted>"), "{req_dbg}");
+        assert!(!req_dbg.contains(secret_memo), "memo leaked: {req_dbg}");
+        assert!(
+            !req_dbg.contains("171, 171, 171"),
+            "entropy leaked: {req_dbg}"
+        );
+
+        let out_dbg = format!("{out:?}");
+        let tweak_frag = format!(
+            "{}, {}, {}",
+            out.stealth_tweak[0], out.stealth_tweak[1], out.stealth_tweak[2]
+        );
+        let memo_key_frag = format!(
+            "{}, {}, {}",
+            out.memo_key[0], out.memo_key[1], out.memo_key[2]
+        );
+        let bp_frag = format!(
+            "{}, {}, {}",
+            out.bulletproof_seed[0], out.bulletproof_seed[1], out.bulletproof_seed[2]
+        );
+        assert!(
+            out_dbg.contains("stealth_tweak: \"<redacted>\""),
+            "{out_dbg}"
+        );
+        assert!(out_dbg.contains("memo_key: \"<redacted>\""), "{out_dbg}");
+        assert!(
+            out_dbg.contains("bulletproof_seed: \"<redacted>\""),
+            "{out_dbg}"
+        );
+        assert!(
+            !out_dbg.contains(&tweak_frag),
+            "stealth_tweak leaked: {out_dbg}"
+        );
+        assert!(
+            !out_dbg.contains(&memo_key_frag),
+            "memo_key leaked: {out_dbg}"
+        );
+        assert!(
+            !out_dbg.contains(&bp_frag),
+            "bulletproof_seed leaked: {out_dbg}"
+        );
     }
 }

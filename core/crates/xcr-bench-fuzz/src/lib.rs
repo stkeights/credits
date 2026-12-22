@@ -32,6 +32,8 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
+#![forbid(unsafe_code)]
+
 //! Stage-3 **Adversarial Decoder Fuzzing**, **Byzantine `< 1/3` Attacker Simulations**,
 //! and **Sharded Throughput Benchmarking** (`xcr-bench-fuzz`).
 //!

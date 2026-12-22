@@ -100,6 +100,7 @@ const KIT_HEADER_BYTES: usize = 1 + 32 + 2;
 
 /// Why cards could not be made, read or combined.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EstateSealError {
     /// `2 <= threshold <= total <= 16` does not hold.
     InvalidParameters,

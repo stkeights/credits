@@ -32,6 +32,8 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
+#![forbid(unsafe_code)]
+
 //! Self-Custody `Account & Vault` Wallet SDK (`xcr-sdk`).
 //!
 //! Unifies `Spending Account` instant payments, X25519 Stealth Addresses, opt-in encrypted

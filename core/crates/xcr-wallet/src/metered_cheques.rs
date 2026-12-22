@@ -78,7 +78,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 /// A metered cheque this wallet wrote, with the secret of its meter key.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WrittenMeteredCheck {
     pub check_id: Hash32,
     pub payee: Address,
@@ -88,6 +88,26 @@ pub struct WrittenMeteredCheck {
     pub meter_secret: [u8; 32],
     /// The highest running total this wallet has signed for the cheque.
     pub last_reading: Option<Amount>,
+}
+
+impl std::fmt::Debug for WrittenMeteredCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WrittenMeteredCheck")
+            .field("check_id", &self.check_id)
+            .field("payee", &self.payee)
+            .field("max_amount", &self.max_amount)
+            .field("expiry_unix", &self.expiry_unix)
+            .field("salt", &self.salt)
+            .field("meter_secret", &"<redacted>")
+            .field("last_reading", &self.last_reading)
+            .finish()
+    }
+}
+
+impl Drop for WrittenMeteredCheck {
+    fn drop(&mut self) {
+        xcr_secrets::wipe_bytes(&mut self.meter_secret);
+    }
 }
 
 fn issue_metered_cheque_with_keypair(
@@ -574,5 +594,23 @@ mod tests {
         assert_eq!(MeterBook::load(&path, &[0x44; 32]), MeterBook::default());
         assert!(by_id.rebuild(&[0x44; 32]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn written_metered_check_debug_redacts_meter_secret() {
+        let secret = [0x9Bu8; 32];
+        let chk = WrittenMeteredCheck {
+            check_id: Hash32::from_bytes([0x11; 32]),
+            payee: Address::from_bytes([0x22; 32]),
+            max_amount: xcr(10),
+            expiry_unix: 1_900_000_000,
+            salt: [0x33; 16],
+            meter_secret: secret,
+            last_reading: None,
+        };
+        let dbg = format!("{chk:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(!dbg.contains("155, 155, 155"), "secret leaked: {dbg}");
+        assert!(!dbg.contains("9b9b9b"), "secret leaked: {dbg}");
     }
 }

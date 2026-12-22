@@ -59,7 +59,7 @@ fn mainnet_shielded_pool_deposits_open_at_genesis_with_pq128_posture() {
         PROOF_SUITE_GOLDILOCKS_SHA3_384_V1
     );
     assert_eq!(DigestMode::Sha3_384.digest_bytes(), 48);
-    assert_eq!(DigestMode::Sha3_384.bht_collision_bits(), 128.0);
+    assert_eq!(DigestMode::Sha3_384.digest_bits() / 3, 128);
     assert_eq!(StarkParams::PQ_128.blowup, 32);
     assert_eq!(StarkParams::PQ_128.queries, 48);
     assert_eq!(StarkParams::PQ_128.grinding_bits, 20);

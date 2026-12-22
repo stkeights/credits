@@ -86,11 +86,27 @@ pub use xcr_crypto::wallet_derivation::{
 
 /// The guardian key this device created, as remembered in [`GUARDIAN_KEY_FILE`]. Holds no
 /// secret: the key itself is rebuilt from the wallet seed and `device_entropy`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DeviceGuardianKey {
     pub generation: u32,
     pub device_entropy: [u8; 32],
     pub root: Hash32,
+}
+
+impl core::fmt::Debug for DeviceGuardianKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DeviceGuardianKey")
+            .field("generation", &self.generation)
+            .field("device_entropy", &"<redacted>")
+            .field("root", &self.root)
+            .finish()
+    }
+}
+
+impl Drop for DeviceGuardianKey {
+    fn drop(&mut self) {
+        xcr_secrets::wipe_bytes(&mut self.device_entropy);
+    }
 }
 
 /// File in the wallet's folder that remembers the device's guardian key.
@@ -529,7 +545,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let key = DeviceGuardianKey::create(&seed, &owner, 1);
         key.save(&dir).unwrap();
-        assert_eq!(DeviceGuardianKey::load(&dir).unwrap(), Some(key));
+        assert_eq!(DeviceGuardianKey::load(&dir).unwrap(), Some(key.clone()));
         // A key file a newer version wrote is refused, so no caller replaces it.
         let path = DeviceGuardianKey::path_in(&dir);
         let saved = fs::read(&path).unwrap();
@@ -784,5 +800,20 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn device_guardian_key_debug_redacts_entropy() {
+        let key = DeviceGuardianKey {
+            generation: 1,
+            device_entropy: [0xC9; 32],
+            root: root(0x11),
+        };
+        let dbg = format!("{key:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(
+            !dbg.contains("201, 201, 201"),
+            "device_entropy leaked: {dbg}"
+        );
     }
 }

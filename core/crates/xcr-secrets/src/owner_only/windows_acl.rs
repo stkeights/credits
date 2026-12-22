@@ -863,18 +863,53 @@ pub fn replace_file_write_through_preserving_acl(tmp: &Path, dst: &Path) -> io::
         }
     }
 
-    // SAFETY: Both paths are NUL-terminated UTF-16. `MOVEFILE_REPLACE_EXISTING` performs an
-    // atomic replacement on NTFS without deleting `dst` beforehand; `MOVEFILE_WRITE_THROUGH`
-    // flushes the rename before returning.
-    let move_ok = unsafe {
-        MoveFileExW(
-            tmp_wide.as_ptr(),
-            dst_wide.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
+    const WIN_ERROR_ACCESS_DENIED: i32 = 5;
+    const WIN_ERROR_SHARING_VIOLATION: i32 = 32;
+    const WIN_RETRY_BACKOFF_MS: &[u64] = &[5, 10, 20, 40];
+
+    let attempt_move = || -> io::Result<()> {
+        // SAFETY: Both paths are NUL-terminated UTF-16. `MOVEFILE_REPLACE_EXISTING` performs an
+        // atomic replacement on NTFS without deleting `dst` beforehand; `MOVEFILE_WRITE_THROUGH`
+        // flushes the rename before returning.
+        let move_ok = unsafe {
+            MoveFileExW(
+                tmp_wide.as_ptr(),
+                dst_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if move_ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
     };
-    if move_ok == 0 {
-        let err = io::Error::last_os_error();
+
+    let mut move_res = attempt_move();
+    if let Err(ref err) = move_res
+        && matches!(
+            err.raw_os_error(),
+            Some(WIN_ERROR_ACCESS_DENIED | WIN_ERROR_SHARING_VIOLATION)
+        )
+    {
+        for &delay_ms in WIN_RETRY_BACKOFF_MS {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            move_res = attempt_move();
+            match move_res {
+                Ok(()) => break,
+                Err(ref retry_err)
+                    if matches!(
+                        retry_err.raw_os_error(),
+                        Some(WIN_ERROR_ACCESS_DENIED | WIN_ERROR_SHARING_VIOLATION)
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    if let Err(err) = move_res {
         if let Some(orig_attrs) = restored_attrs {
             // SAFETY: `dst_wide` is NUL-terminated UTF-16.
             let _ = unsafe { SetFileAttributesW(dst_wide.as_ptr(), orig_attrs) };
@@ -882,13 +917,44 @@ pub fn replace_file_write_through_preserving_acl(tmp: &Path, dst: &Path) -> io::
         return Err(err);
     }
 
-    let file = OpenOptions::new()
-        .access_mode(
-            FILE_READ_ATTRIBUTES | FILE_WRITE_DATA | FILE_APPEND_DATA | READ_CONTROL | WRITE_DAC,
+    let open_dst = || {
+        OpenOptions::new()
+            .access_mode(
+                FILE_READ_ATTRIBUTES
+                    | FILE_WRITE_DATA
+                    | FILE_APPEND_DATA
+                    | READ_CONTROL
+                    | WRITE_DAC,
+            )
+            .share_mode(FILE_SHARE_ALL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
+            .open(dst)
+    };
+    let mut file_res = open_dst();
+    if let Err(ref err) = file_res
+        && matches!(
+            err.raw_os_error(),
+            Some(WIN_ERROR_ACCESS_DENIED | WIN_ERROR_SHARING_VIOLATION)
         )
-        .share_mode(FILE_SHARE_ALL)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
-        .open(dst)?;
+    {
+        for &delay_ms in WIN_RETRY_BACKOFF_MS {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            file_res = open_dst();
+            match file_res {
+                Ok(_) => break,
+                Err(ref retry_err)
+                    if matches!(
+                        retry_err.raw_os_error(),
+                        Some(WIN_ERROR_ACCESS_DENIED | WIN_ERROR_SHARING_VIOLATION)
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    let file = file_res?;
     verify_regular_non_reparse_file(&file, dst)?;
 
     // Post-rename verification (defense-in-depth): verify the published destination still carries

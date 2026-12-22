@@ -158,6 +158,7 @@ const FORMAT_VERSION: u8 = 2;
 
 /// Why a group, entry, ledger or settlement was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TabError {
     /// The text isn't a well-formed code of the expected kind.
     BadCode,

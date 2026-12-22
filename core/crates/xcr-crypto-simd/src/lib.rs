@@ -32,6 +32,8 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 //! Zero-dependency, `core::arch` SIMD-accelerated [`CryptoBackend`] implementation (`Q-05`).
 //!
 //! Post-launch change impact (see `docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`):

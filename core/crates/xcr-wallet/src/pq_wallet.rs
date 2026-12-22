@@ -5287,10 +5287,11 @@ pub fn build_emergency_pool_exit_request_with_params(
     let nullifier = Hash32(m31_digest_to_bytes(&exit_nullifier_m31));
 
     // Consensus (`DA-P4-MED-03`) permits zero-fee sunset exits (`fee == 0`), while any paid
-    // emergency exit MUST meet `weight_scaled_fee(MIN_BASE_FEE_BITS, &rpc)`. Iterate up to 3
-    // times so paid exits always satisfy exact encoded wire-byte weight scaling.
+    // emergency exit MUST meet `weight_scaled_fee(MIN_BASE_FEE_BITS, &rpc)`. Deduplicated FRI
+    // Merkle openings vary by a few 512-byte weight units across random Fiat-Shamir queries, so
+    // iterate up to 8 times and add a 2-unit headroom on auto-bump when the note value allows.
     let mut effective_fee = req.fee;
-    for _ in 0..3 {
+    for _ in 0..8 {
         let amount_bits = u128::from(req.note_value)
             .checked_sub(effective_fee.bits())
             .filter(|&v| v > 0)
@@ -5373,7 +5374,13 @@ pub fn build_emergency_pool_exit_request_with_params(
         if effective_fee >= min_needed {
             return Ok((rpc, statement, proof));
         }
-        effective_fee = min_needed;
+        let headroom = xcr_primitives::MIN_BASE_FEE_BITS.saturating_mul(2);
+        let bumped_bits = min_needed.bits().saturating_add(headroom);
+        effective_fee = if bumped_bits < u128::from(req.note_value) {
+            Amount::from_bits(bumped_bits)
+        } else {
+            min_needed
+        };
     }
     Err(bad(
         "emergency pool exit fee did not converge to weight-scaled minimum",

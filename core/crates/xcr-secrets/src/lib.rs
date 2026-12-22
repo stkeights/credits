@@ -32,6 +32,8 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 //! Local secrets of a Credits node or wallet (`xcr-secrets`).
 //!
 //! - [`wipe`]: overwriting secrets in memory with volatile writes the compiler cannot remove.

@@ -83,7 +83,7 @@ fn invalid(e: impl fmt::Display) -> io::Error {
 }
 
 /// A cash link that is funded on chain, in both forms, with what the sender should keep.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CreatedCashLink {
     pub link: CashLink,
     /// `https://<host>/claim#k=…`
@@ -100,8 +100,28 @@ pub struct CreatedCashLink {
     pub total_cost: Amount,
 }
 
+impl fmt::Debug for CreatedCashLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedCashLink")
+            .field("link", &self.link)
+            .field("url", &"<redacted>")
+            .field("text", &"<redacted>")
+            .field("record", &self.record)
+            .field("gift", &self.gift)
+            .field("total_cost", &self.total_cost)
+            .finish()
+    }
+}
+
+impl Drop for CreatedCashLink {
+    fn drop(&mut self) {
+        xcr_secrets::wipe_string(&mut self.url);
+        xcr_secrets::wipe_string(&mut self.text);
+    }
+}
+
 /// What a new cash link is made with, apart from the amount.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct CashLinkTerms<'a> {
     /// The PIN or passphrase to tell the recipient separately, if any.
     pub pin: Option<&'a str>,
@@ -111,6 +131,17 @@ pub struct CashLinkTerms<'a> {
     pub host: &'a str,
     /// Passes of the keystore function, e.g. [`xcr_sdk::CASH_LINK_DEFAULT_KDF_ROUNDS`].
     pub kdf_rounds: u8,
+}
+
+impl fmt::Debug for CashLinkTerms<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CashLinkTerms")
+            .field("pin", &self.pin.map(|_| "<redacted>"))
+            .field("expiry_unix", &self.expiry_unix)
+            .field("host", &self.host)
+            .field("kdf_rounds", &self.kdf_rounds)
+            .finish()
+    }
 }
 
 /// Makes a cash link worth `gift` to whoever claims it and funds it from the wallet of `seed`.
@@ -258,6 +289,7 @@ pub fn cash_link_state(
 
 /// Why a cash link could not be claimed.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CashLinkClaimError {
     /// The link or the PIN is not usable as given.
     Link(CashLinkError),
@@ -530,6 +562,26 @@ fn refused_claim(link: &CashLink, why: &str, node_addr: SocketAddr) -> CashLinkC
 /// refunds an expired held payment by itself at the next epoch seal, so this is true only for
 /// the moment before that seal (or for longer if the sender's Account no longer exists). A
 /// sender who does not want to wait can take it back by hand in that moment.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_primitives::{Address, Amount, Hash32};
+/// use xcr_wallet::cash_links::cash_link_needs_take_back;
+/// use xcr_wallet::community::{HeldPaymentRecord, HeldPaymentView, HeldStatus};
+///
+/// let view = HeldPaymentView {
+///     record: HeldPaymentRecord {
+///         claim_id: Hash32::from_bytes([1u8; 32]),
+///         recipient: Address::from_bytes([2u8; 32]),
+///         amount: Amount::from_credits(1).unwrap(),
+///         expiry_unix: 1_900_000_000,
+///     },
+///     status: HeldStatus::Waiting,
+/// };
+/// assert!(!cash_link_needs_take_back(&view, 1_899_999_999));
+/// assert!(cash_link_needs_take_back(&view, 1_900_000_000));
+/// ```
 pub fn cash_link_needs_take_back(view: &HeldPaymentView, now_unix: u64) -> bool {
     view.status == HeldStatus::Waiting && now_unix >= view.record.expiry_unix
 }
@@ -679,5 +731,43 @@ mod tests {
         assert!(text.contains(&id.to_string()) && text.contains("again"));
         assert!(CashLinkClaimError::WrongPin.to_string().contains("PIN"));
         assert_eq!(CashLinkState::TakenBack.label(), "Taken back by the sender");
+    }
+
+    #[test]
+    fn cash_link_types_redact_secrets_in_debug() {
+        let t = terms(Some("secret-pin-9481"), CASH_LINK_DEFAULT_HOST);
+        let t_dbg = format!("{t:?}");
+        assert!(t_dbg.contains("<redacted>"), "{t_dbg}");
+        assert!(!t_dbg.contains("secret-pin-9481"), "PIN leaked: {t_dbg}");
+
+        let link = CashLink {
+            secret: [0xCD; 32],
+            claim_id: Hash32::from_bytes([1; 32]),
+            sender: Address::from_bytes([2; 32]),
+            amount: Amount::from_credits(1).unwrap(),
+            expiry_unix: 1_900_000_000,
+            pin_required: true,
+            kdf_rounds: 1,
+        };
+        let url = link.to_url(CASH_LINK_DEFAULT_HOST).unwrap();
+        let text = link.to_text();
+        let created = CreatedCashLink {
+            record: HeldPaymentRecord {
+                claim_id: link.claim_id,
+                recipient: Address::from_bytes([3; 32]),
+                amount: link.amount,
+                expiry_unix: link.expiry_unix,
+            },
+            link,
+            url: url.clone(),
+            text: text.clone(),
+            gift: Amount::from_credits(1).unwrap(),
+            total_cost: Amount::from_credits(1).unwrap(),
+        };
+        let dbg = format!("{created:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(!dbg.contains(&url), "url leaked: {dbg}");
+        assert!(!dbg.contains(&text), "text leaked: {dbg}");
+        assert!(!dbg.contains("205, 205, 205"), "secret leaked: {dbg}");
     }
 }

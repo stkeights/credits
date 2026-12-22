@@ -69,6 +69,19 @@ pub const POST_LATTICE_ACCOUNT_SCHEME: SignatureScheme = SignatureScheme::SlhDsa
 /// ([`network_seed`]). [`Self::as_bytes`] is the network's seed, so code that signs, receives or
 /// shows an address uses the right keys without knowing about networks; the master seed is only
 /// for the recovery words and the wallet file ([`Self::master`]). Both are wiped on drop.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_consensus::NetworkProfile;
+/// use xcr_sdk::{UnlockedSeed, ZeroizingSeed, account_keypair};
+///
+/// let unlocked = UnlockedSeed::new(ZeroizingSeed::new([0x11u8; 32]), NetworkProfile::Mainnet);
+/// let kp = account_keypair(unlocked.as_bytes());
+/// assert_ne!(unlocked.as_bytes(), unlocked.master());
+/// assert_eq!(unlocked.network(), NetworkProfile::Mainnet);
+/// assert_eq!(kp.address(), kp.public_key().to_address());
+/// ```
 pub struct UnlockedSeed {
     master: crate::ZeroizingSeed,
     keys: crate::ZeroizingSeed,

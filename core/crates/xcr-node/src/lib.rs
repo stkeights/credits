@@ -32,6 +32,8 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
+#![forbid(unsafe_code)]
+
 //! The node: peers, the epoch loop, payments, epoch seals, and the node's own wallet.
 //!
 //! Credits Desktop and Credits Console (`xcr-console`, both interactive TUI and headless server
@@ -39,8 +41,14 @@
 //! live in `xcr-ledger-executor`. The release swarm, the executable swap, and the rollback live in
 //! `xcr-self-update`.
 
+pub mod logging;
 pub mod mesh_node;
 pub mod self_update;
+
+pub use logging::{
+    LOG_FORMAT_ENV, LogFormat, LogLevel, active_log_format, format_log_line, format_rfc3339_utc,
+    json_escape, log_event, parse_log_format,
+};
 
 pub use xcr_ledger_executor::{
     account_ops, add_unsettled_fee, amm_pools, btc_genesis_fetch, burn_receipts, cancellable_sends,

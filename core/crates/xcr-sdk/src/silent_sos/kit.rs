@@ -202,6 +202,7 @@ impl SosKit {
 
 /// Why [`SosKit::try_open`] refused a kit file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum KitOpenError {
     /// The file is not exactly [`SOS_KIT_FILE_LEN`] bytes.
     WrongLength,
