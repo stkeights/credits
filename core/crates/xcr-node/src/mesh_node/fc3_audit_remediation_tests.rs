@@ -3181,12 +3181,12 @@ fn rc_core_2_06_and_07_bounded_radix_async_compaction_and_range_remove() {
     let snap_v3_len = fs::metadata(dir.join(stealth_store::STEALTH_V3_META_FILE))
         .unwrap()
         .len();
-    let (tmp_m, pre_m_idx, pre_m_off) =
+    let pre_m =
         stealth_store::compact_stealth_memos_prefix_to_tmp(&dir, snap_memos_len, 64, 4, |a| {
             live_addrs.contains(a)
         })
         .expect("prefix compact memos");
-    let (tmp_v, pre_v_idx, pre_v_off) =
+    let pre_v =
         stealth_store::compact_stealth_v3_meta_prefix_to_tmp(&dir, snap_v3_len, 64, 4, |a| {
             live_addrs.contains(a)
         })
@@ -3206,21 +3206,23 @@ fn rc_core_2_06_and_07_bounded_radix_async_compaction_and_range_remove() {
 
     let (merged_m_idx, _) = stealth_store::finalize_compacted_memos_with_tail_merge(
         &dir,
-        tmp_m,
+        pre_m.tmp_path,
         snap_memos_len,
-        pre_m_off,
-        pre_m_idx,
+        pre_m.write_offset,
+        pre_m.index,
         64,
+        pre_m.prefix_overflowed,
         |a| live_addrs.contains(a),
     )
     .expect("tail merge memos");
     let (merged_v_idx, _) = stealth_store::finalize_compacted_v3_meta_with_tail_merge(
         &dir,
-        tmp_v,
+        pre_v.tmp_path,
         snap_v3_len,
-        pre_v_off,
-        pre_v_idx,
+        pre_v.write_offset,
+        pre_v.index,
         64,
+        pre_v.prefix_overflowed,
         |a| live_addrs.contains(a),
     )
     .expect("tail merge v3");
@@ -3253,8 +3255,16 @@ fn rc_core_2_06_and_07_bounded_radix_async_compaction_and_range_remove() {
     let live_sorted: Vec<Address> = live_addrs.iter().copied().collect();
     assert!(bg.schedule_if_idle(
         dir.clone(),
-        Some((cur_m_len, 64)),
-        Some((cur_v_len, 64)),
+        Some(stealth_store::StealthSidecarCompactTarget {
+            snapshot_len: cur_m_len,
+            index_cap: 64,
+            pruned_at_schedule: log.memos_pruned_since_compact(),
+        }),
+        Some(stealth_store::StealthSidecarCompactTarget {
+            snapshot_len: cur_v_len,
+            index_cap: 64,
+            pruned_at_schedule: log.v3_meta_pruned_since_compact(),
+        }),
         None,
         live_sorted,
     ));
@@ -3743,8 +3753,1109 @@ fn rc_core_2_10_validator_bundle_archive_gc_and_mismatch_symlink_checks() {
         "RC-CORE-2-10: non-directory validator_bundles root MUST fail closed"
     );
 
+    // [RC-CORE-2B-05]: Rotating validator committees across epochs where Link `anchor_to_epoch`'s
+    // `Certified` precommit signer, a surviving `Handover` signer, and a surviving `pending_ho`
+    // signer are NOT in their respective link's `next_committee` — ALL proof-signer bundles MUST
+    // survive GC while truly unreferenced historical committees are deleted from disk!
+    let rot_dir = fc3_dir("rc2b05_rotating_committees");
+    let rot_chain = NetworkProfile::LocalDevnet.chain_domain();
+    let mut rot_store = seal_chain_store::SealChainStore::open(
+        &rot_dir,
+        rot_chain,
+        NetworkProfile::LocalDevnet,
+        EpochId(0),
+    )
+    .expect("open rotating seal chain store");
+    let v_gen = PeerIdentity::from_seed([0x01; 32]);
+    let v_e1 = PeerIdentity::from_seed([0x02; 32]);
+    let v_e2 = PeerIdentity::from_seed([0x03; 32]);
+    let v_e3_cert_signer = PeerIdentity::from_seed([0x04; 32]);
+    let v_e4_next = PeerIdentity::from_seed([0x05; 32]);
+    let v_mid = PeerIdentity::from_seed([0x06; 32]);
+    let v_ho16_signer = PeerIdentity::from_seed([0x07; 32]);
+    let v_e16_next = PeerIdentity::from_seed([0x08; 32]);
+    let v_pending_ho24_signer = PeerIdentity::from_seed([0x09; 32]);
+    let v_e24_next = PeerIdentity::from_seed([0x0a; 32]);
+    let all_rot_validators = [
+        &v_gen,
+        &v_e1,
+        &v_e2,
+        &v_e3_cert_signer,
+        &v_e4_next,
+        &v_mid,
+        &v_ho16_signer,
+        &v_e16_next,
+        &v_pending_ho24_signer,
+        &v_e24_next,
+    ];
+    let rot_bundles: BTreeMap<Address, HybridKeyBundle> = all_rot_validators
+        .iter()
+        .map(|v| (v.address(), v.validator_key_bundle().clone()))
+        .collect();
+    let make_rot_link = |prev: Option<&xcr_epoch_kernel::seal_chain::SealLink>,
+                         epoch: u64,
+                         signer: &PeerIdentity,
+                         next_member: &PeerIdentity| {
+        let header = SealHeader {
+            epoch: EpochId(epoch),
+            epoch_seed: Hash32::from_bytes([epoch as u8; 32]),
+            prev_seal_id: prev.map_or(Hash32::ZERO, |p| p.seal_id(&rot_chain)),
+            time_unix: 2_000 + epoch * 60,
+            body_digest: Hash32::from_bytes([0x11; 32]),
+            next_epoch_seed: Hash32::from_bytes([(epoch as u8).wrapping_add(1); 32]),
+            next_committee_root: Hash32::from_bytes([0x22; 32]),
+            endurance_after: Amount::ZERO,
+            ..SealHeader::default()
+        };
+        let sid = seal_header_id(&rot_chain, &header);
+        let proof = if epoch == 0 {
+            xcr_epoch_kernel::seal_chain::SealProof::Genesis(Vec::new())
+        } else {
+            xcr_epoch_kernel::seal_chain::SealProof::Certified(xcr_consensus::SealCertificate {
+                epoch: EpochId(epoch),
+                round: 0,
+                seal_id: sid,
+                precommits: vec![xcr_consensus::SealPrecommit {
+                    validator: signer.address(),
+                    state_root: Hash32::from_bytes([0x33; 32]),
+                    signature: vec![0x44; 64],
+                    reported_unix: None,
+                    wide_state_commitment: None,
+                }],
+            })
+        };
+        xcr_epoch_kernel::seal_chain::SealLink {
+            header,
+            proof,
+            next_committee: vec![(
+                next_member.address(),
+                next_member.validator_public_key(),
+                100,
+            )],
+        }
+    };
+    let mut rot_links = Vec::new();
+    for ep in 0..=24u64 {
+        let (signer, next_member): (&PeerIdentity, &PeerIdentity) = match ep {
+            0 => (&v_gen, &v_gen),
+            1 => (&v_gen, &v_e1),
+            2 => (&v_e1, &v_e2),
+            3 => (&v_e2, &v_e3_cert_signer),
+            // Link `anchor_to_epoch = 4`: Certified precommit signer is `v_e3_cert_signer`,
+            // while `next_committee` is `[v_e4_next]` (disjoint from `v_e3_cert_signer`!).
+            4 => (&v_e3_cert_signer, &v_e4_next),
+            5..=7 => (&v_e4_next, &v_mid),
+            // Checkpoint 8 elects `v_ho16_signer` (who signs Handover `8 -> 16`, NOT in epoch 16's
+            // `next_committee`!).
+            8 => (&v_mid, &v_ho16_signer),
+            9..=15 => (&v_ho16_signer, &v_mid),
+            16 => (&v_mid, &v_e16_next),
+            17..=23 => (&v_e16_next, &v_mid),
+            24 => (&v_mid, &v_e24_next),
+            _ => unreachable!(),
+        };
+        let link = make_rot_link(rot_links.last(), ep, signer, next_member);
+        rot_store.append(link.clone(), &rot_bundles).unwrap();
+        rot_links.push(link);
+    }
+    // Persist `v_pending_ho24_signer`'s bundle so it is archived on disk before GC runs.
+    rot_store
+        .store_bundles_for_test(&[(
+            v_pending_ho24_signer.address(),
+            v_pending_ho24_signer.validator_key_bundle().clone(),
+        )])
+        .expect("store pending_ho signer bundle");
+    // Handover `8 -> 16` signed by `v_ho16_signer` (NOT in epoch 16's `next_committee`!):
+    // upgrades epoch 16 to `SealProof::Handover` because `last_epoch = 24 >= 16 + RECENT_SEALS_KEPT`.
+    let ho16 = xcr_consensus::HandoverCertificate {
+        from_epoch: EpochId(8),
+        from_seal_id: rot_links[8].seal_id(&rot_chain),
+        to_epoch: EpochId(16),
+        to_seal_id: rot_links[16].seal_id(&rot_chain),
+        signatures: vec![xcr_consensus::HandoverSignature {
+            validator: v_ho16_signer.address(),
+            signature: vec![0x55; 64],
+        }],
+    };
+    assert!(rot_store.add_handover(&rot_chain, ho16).unwrap());
+    // Handover `16 -> 24` signed by `v_pending_ho24_signer` (NOT in epoch 24's `next_committee`!):
+    // attached as `pending_ho` on epoch 24 (within `RECENT_SEALS_KEPT`).
+    let ho24 = xcr_consensus::HandoverCertificate {
+        from_epoch: EpochId(16),
+        from_seal_id: rot_links[16].seal_id(&rot_chain),
+        to_epoch: EpochId(24),
+        to_seal_id: rot_links[24].seal_id(&rot_chain),
+        signatures: vec![xcr_consensus::HandoverSignature {
+            validator: v_pending_ho24_signer.address(),
+            signature: vec![0x66; 64],
+        }],
+    };
+    assert!(rot_store.add_handover(&rot_chain, ho24).unwrap());
+    rot_store
+        .store_recursive_checkpoint_anchor(xcr_wal_store::RecursiveCheckpointAnchorRecord {
+            proof_suite_id: PROOF_SUITE_RECURSIVE_STARK,
+            from_epoch: 0,
+            to_epoch: 4,
+            state_root: Hash32::from_bytes([0xbb; 32]),
+            committee_root: Hash32::from_bytes([0xcc; 32]),
+            checkpoint_bytes: vec![0x42; 64],
+        })
+        .expect("store rotating anchor");
+    let removed_rot = rot_store
+        .compact_behind_recursive_anchor(4, true)
+        .expect("compact rotating chain behind anchor 4");
+    assert!(removed_rot >= 3);
+    assert!(
+        rot_store.get_bundle(&v_e1.address()).is_none()
+            && rot_store.get_bundle(&v_e2.address()).is_none(),
+        "RC-CORE-2B-05: dropped historical committees v_e1/v_e2 MUST be GC'd"
+    );
+    assert!(
+        rot_store.get_bundle(&v_gen.address()).is_some(),
+        "RC-CORE-2B-05: genesis committee bundle MUST survive"
+    );
+    assert!(
+        rot_store.get_bundle(&v_e3_cert_signer.address()).is_some(),
+        "RC-CORE-2B-05: Link anchor_to_epoch Certified proof signer MUST survive GC even when absent from Link 4 next_committee"
+    );
+    assert!(
+        rot_store.get_bundle(&v_ho16_signer.address()).is_some(),
+        "RC-CORE-2B-05: surviving Handover proof signer MUST survive GC even when absent from Link 16 next_committee"
+    );
+    assert!(
+        rot_store
+            .get_bundle(&v_pending_ho24_signer.address())
+            .is_some(),
+        "RC-CORE-2B-05: surviving pending_ho signer MUST survive GC even when absent from Link 24 next_committee"
+    );
+    assert!(
+        rot_store.get_bundle(&v_e4_next.address()).is_some()
+            && rot_store.get_bundle(&v_e16_next.address()).is_some()
+            && rot_store.get_bundle(&v_e24_next.address()).is_some(),
+        "RC-CORE-2B-05: surviving next_committee bundles MUST survive GC"
+    );
+    let link4 = rot_store.get(EpochId(4)).expect("link 4 retained");
+    let link16 = rot_store.get(EpochId(16)).expect("link 16 retained");
+    let fetched = rot_store.bundles_for_links([&link4, &link16]);
+    assert!(
+        fetched.contains_key(&v_e3_cert_signer.address())
+            && fetched.contains_key(&v_ho16_signer.address()),
+        "RC-CORE-2B-05: bundles_for_links must still resolve both Certified and Handover proof signers after GC"
+    );
+    // Advance compaction anchor to 16 (dropping epoch 8, which elected `v_ho16_signer`!):
+    // `v_ho16_signer` is now ONLY referenced by Link 16's `SealProof::Handover`, while
+    // `v_e3_cert_signer` and `v_e4_next` are dropped behind anchor 16 and MUST be GC'd!
+    rot_store
+        .store_recursive_checkpoint_anchor(xcr_wal_store::RecursiveCheckpointAnchorRecord {
+            proof_suite_id: PROOF_SUITE_RECURSIVE_STARK,
+            from_epoch: 0,
+            to_epoch: 16,
+            state_root: Hash32::from_bytes([0xbd; 32]),
+            committee_root: Hash32::from_bytes([0xcd; 32]),
+            checkpoint_bytes: vec![0x43; 64],
+        })
+        .expect("store rotating anchor 16");
+    let removed_rot2 = rot_store
+        .compact_behind_recursive_anchor(16, true)
+        .expect("compact rotating chain behind anchor 16");
+    assert!(removed_rot2 >= 1);
+    assert!(
+        rot_store.get_bundle(&v_e3_cert_signer.address()).is_none()
+            && rot_store.get_bundle(&v_e4_next.address()).is_none(),
+        "RC-CORE-2B-05: once anchor advances to 16, dropped epoch 4 bundles MUST be GC'd"
+    );
+    assert!(
+        rot_store.get_bundle(&v_ho16_signer.address()).is_some(),
+        "RC-CORE-2B-05: Link 16 Handover signer MUST survive even after epoch 8 is dropped behind anchor 16"
+    );
+    assert!(
+        rot_store
+            .get_bundle(&v_pending_ho24_signer.address())
+            .is_some(),
+        "RC-CORE-2B-05: Link 24 pending_ho signer MUST survive anchor 16 compaction"
+    );
+
+    drop(rot_store);
     drop(bad_store);
     drop(node);
+    let _ = fs::remove_dir_all(&rot_dir);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&bad_dir);
+}
+
+/// Proves `RC-CORE-2B-01`:
+/// Background compaction of `stealth_directory.bin` writes only to a sibling temp file on
+/// `xcr-stealth-cmp`, and `drain_completed` on the main thread tail-merges any concurrent
+/// stealth address registrations before atomic `rename_durably` so BOTH old and concurrent
+/// registrations survive disk reload (and `Drop` cleans up unconsumed temp files).
+#[test]
+fn rc_core_2b_01_background_directory_compaction_preserves_concurrent_registration() {
+    let dir = fc3_dir("rc2b01_dir_compact");
+    fs::create_dir_all(&dir).unwrap();
+
+    let kp_old = xcr_crypto::StealthKeypair::from_seed(&[0x31; 32]);
+    let meta_old = kp_old.meta_address().to_bytes();
+    let id_old = stealth_address_id(&meta_old);
+    let kp_concurrent = xcr_crypto::StealthKeypair::from_seed(&[0x32; 32]);
+    let meta_concurrent = kp_concurrent.meta_address().to_bytes();
+    let id_concurrent = stealth_address_id(&meta_concurrent);
+
+    let dir_path = dir.join(stealth_store::STEALTH_DIRECTORY_FILE);
+    let mut bloated = Vec::new();
+    for _ in 0..6 {
+        bloated.extend_from_slice(&meta_old);
+    }
+    fs::write(&dir_path, &bloated).unwrap();
+    let snap_len = fs::metadata(&dir_path).unwrap().len();
+    assert_eq!(snap_len as usize, meta_old.len() * 6);
+
+    let mut directory = BTreeMap::new();
+    directory.insert(id_old, meta_old.clone());
+    let mut dir_order = VecDeque::from([id_old]);
+    let dir_bytes = xcr_state::disk_formats::encode_stealth_directory(&directory);
+
+    let mut log = stealth_store::StealthIndexedLog::open(&dir, EpochId(1)).expect("open log");
+    let mut bg = stealth_store::StealthSidecarCompactor::default();
+    assert!(bg.schedule_if_idle(
+        dir.clone(),
+        None,
+        None,
+        Some((snap_len, dir_bytes.clone())),
+        Vec::new(),
+    ));
+    assert!(bg.is_in_flight());
+
+    // Wait briefly so the background thread finishes staging its sibling temp file BEFORE the
+    // concurrent registration lands — proving the background thread NEVER overwrote
+    // `stealth_directory.bin` out from under the main thread!
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        fs::metadata(&dir_path).unwrap().len(),
+        snap_len,
+        "RC-CORE-2B-01: background thread MUST NOT replace stealth_directory.bin before main-thread drain"
+    );
+
+    // Concurrent `RegisterStealthAddress` / `PublishStealthAddress` on the main thread while
+    // compaction is in flight!
+    let accepted = stealth_store::accept_stealth_address_ordered(
+        &mut directory,
+        &mut dir_order,
+        &dir,
+        &meta_concurrent,
+    );
+    assert_eq!(accepted, Some((id_concurrent, true)));
+
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while bg.is_in_flight() && Instant::now() < wait_deadline {
+        let _ = bg.drain_completed(&mut log, |_| true);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!bg.is_in_flight());
+
+    let reloaded = stealth_store::load_stealth_directory(&dir);
+    assert_eq!(
+        reloaded.get(&id_old),
+        Some(&meta_old),
+        "RC-CORE-2B-01: pre-compaction stealth directory registration must survive"
+    );
+    assert_eq!(
+        reloaded.get(&id_concurrent),
+        Some(&meta_concurrent),
+        "RC-CORE-2B-01: concurrent stealth directory registration during compaction MUST survive disk reload"
+    );
+    assert_eq!(
+        fs::metadata(&dir_path).unwrap().len() as usize,
+        meta_old.len() + meta_concurrent.len(),
+        "RC-CORE-2B-01: bloated duplicates must be compacted away while keeping both live entries"
+    );
+
+    // Also prove `Drop` cleans up any staged directory temp file on shutdown without `drain_completed`.
+    let snap2 = fs::metadata(&dir_path).unwrap().len();
+    let mut bg_drop = stealth_store::StealthSidecarCompactor::default();
+    assert!(bg_drop.schedule_if_idle(
+        dir.clone(),
+        None,
+        None,
+        Some((snap2, dir_bytes)),
+        Vec::new()
+    ));
+    drop(bg_drop);
+    let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "RC-CORE-2B-01: Drop must clean up staged stealth_directory temp files"
+    );
+
+    // Also exercise the live `NodeState` wiring (`maybe_compact_stealth_sidecars_with_min_bytes`
+    // + `rpc_publish_stealth_address` + `drain_stealth_sidecar_compaction`).
+    let node_dir = fc3_dir("rc2b01_node_dir_compact");
+    let mut node = build_mesh_node_state_with_options(
+        fc3_devnet_cfg(node_dir.clone(), None),
+        NodeRunOptions::default(),
+    )
+    .expect("build node");
+    let kp_n1 = xcr_crypto::StealthKeypair::from_seed(&[0x33; 32]);
+    let meta_n1 = kp_n1.meta_address().to_bytes();
+    let id_n1 = stealth_address_id(&meta_n1);
+    let kp_n2 = xcr_crypto::StealthKeypair::from_seed(&[0x34; 32]);
+    let meta_n2 = kp_n2.meta_address().to_bytes();
+    let id_n2 = stealth_address_id(&meta_n2);
+    let node_dir_path = node_dir.join(stealth_store::STEALTH_DIRECTORY_FILE);
+    let mut node_bloated = Vec::new();
+    for _ in 0..6 {
+        node_bloated.extend_from_slice(&meta_n1);
+    }
+    fs::write(&node_dir_path, &node_bloated).unwrap();
+    node.durability
+        .stealth_directory
+        .insert(id_n1, meta_n1.clone());
+    node.durability.stealth_dir_order.push_back(id_n1);
+    node.maybe_compact_stealth_sidecars_with_min_bytes(1);
+    assert!(node.durability.stealth_compactor.is_in_flight());
+    let local_src: SocketAddr = "127.0.0.1:49999".parse().unwrap();
+    node.rpc_publish_stealth_address(
+        local_src,
+        NodeRpcRequest::PublishStealthAddress {
+            meta_bytes: meta_n2.clone(),
+        },
+    )
+    .expect("concurrent rpc_publish_stealth_address");
+    let wait_node = Instant::now() + Duration::from_secs(5);
+    while node.durability.stealth_compactor.is_in_flight() && Instant::now() < wait_node {
+        let _ = node.drain_stealth_sidecar_compaction();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!node.durability.stealth_compactor.is_in_flight());
+    let node_reloaded = stealth_store::load_stealth_directory(&node_dir);
+    assert_eq!(node_reloaded.get(&id_n1), Some(&meta_n1));
+    assert_eq!(
+        node_reloaded.get(&id_n2),
+        Some(&meta_n2),
+        "RC-CORE-2B-01: NodeState concurrent PublishStealthAddress during compaction must survive reload"
+    );
+    drop(node);
+    let _ = fs::remove_dir_all(&node_dir);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Proves `RC-CORE-2B-02`:
+/// Spending output `A` while background compaction is in flight MUST NOT resurrect `A` into
+/// `memos_index` / `v3_meta_index` after `drain_completed`, AND mid-flight
+/// `*_pruned_since_compact` churn MUST be preserved (subtracting only `pruned_at_schedule`).
+#[test]
+fn rc_core_2b_02_mid_flight_spend_not_resurrected_and_churn_preserved() {
+    let dir = fc3_dir("rc2b02_mid_flight_spend");
+    fs::create_dir_all(&dir).unwrap();
+
+    let addr_a = Address::from_bytes([0xa1; 32]);
+    let key_a = Hash32::from_bytes([0xb1; 32]);
+    let addr_b = Address::from_bytes([0xa2; 32]);
+    let key_b = Hash32::from_bytes([0xb2; 32]);
+    let addr_pre_spent1 = Address::from_bytes([0xa3; 32]);
+    let key_pre_spent1 = Hash32::from_bytes([0xb3; 32]);
+    let addr_pre_spent2 = Address::from_bytes([0xa4; 32]);
+    let key_pre_spent2 = Hash32::from_bytes([0xb4; 32]);
+
+    let mut log = stealth_store::StealthIndexedLog::open(&dir, EpochId(1)).expect("open log");
+    for (addr, key, tag) in [
+        (addr_a, key_a, 1u8),
+        (addr_b, key_b, 2u8),
+        (addr_pre_spent1, key_pre_spent1, 3u8),
+        (addr_pre_spent2, key_pre_spent2, 4u8),
+    ] {
+        let m_off =
+            stealth_store::append_stealth_memo_indexed(&dir, &addr, &[tag; 24]).expect("memo");
+        let v_off = stealth_store::append_stealth_v3_meta_indexed(
+            &dir, &addr, &key, &[tag; 16], &[tag; 32],
+        )
+        .expect("v3");
+        log.record_memo_offset(addr, m_off);
+        log.record_v3_meta_offset((addr, key), v_off);
+    }
+    // Pre-schedule churn = 2 for both memos and v3_meta.
+    log.remove_spent_sidecar_indices(&addr_pre_spent1);
+    log.remove_spent_sidecar_indices(&addr_pre_spent2);
+    assert_eq!(log.memos_pruned_since_compact(), 2);
+    assert_eq!(log.v3_meta_pruned_since_compact(), 2);
+
+    let mut live_addrs = BTreeSet::from([addr_a, addr_b]);
+    let memos_snap = fs::metadata(dir.join("stealth_memos.bin")).unwrap().len();
+    let v3_snap = fs::metadata(dir.join(stealth_store::STEALTH_V3_META_FILE))
+        .unwrap()
+        .len();
+    let mut bg = stealth_store::StealthSidecarCompactor::default();
+    assert!(bg.schedule_if_idle(
+        dir.clone(),
+        Some(stealth_store::StealthSidecarCompactTarget {
+            snapshot_len: memos_snap,
+            index_cap: 64,
+            pruned_at_schedule: log.memos_pruned_since_compact(),
+        }),
+        Some(stealth_store::StealthSidecarCompactTarget {
+            snapshot_len: v3_snap,
+            index_cap: 64,
+            pruned_at_schedule: log.v3_meta_pruned_since_compact(),
+        }),
+        None,
+        live_addrs.iter().copied().collect(),
+    ));
+
+    // Spend output `A` while background compaction is in flight!
+    live_addrs.remove(&addr_a);
+    log.remove_spent_sidecar_indices(&addr_a);
+    assert_eq!(log.memos_pruned_since_compact(), 3);
+    assert_eq!(log.v3_meta_pruned_since_compact(), 3);
+
+    // Also append a brand-new live output `C` concurrently so tail-merge path runs too.
+    let addr_c = Address::from_bytes([0xa5; 32]);
+    let key_c = Hash32::from_bytes([0xb5; 32]);
+    live_addrs.insert(addr_c);
+    let m_off_c =
+        stealth_store::append_stealth_memo_indexed(&dir, &addr_c, b"live-c-memo").expect("memo c");
+    let v_off_c = stealth_store::append_stealth_v3_meta_indexed(
+        &dir,
+        &addr_c,
+        &key_c,
+        &[0xc5; 16],
+        b"live-c-v3",
+    )
+    .expect("v3 c");
+    log.record_memo_offset(addr_c, m_off_c);
+    log.record_v3_meta_offset((addr_c, key_c), v_off_c);
+
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while bg.is_in_flight() && Instant::now() < wait_deadline {
+        let _ = bg.drain_completed(&mut log, |addr| live_addrs.contains(addr));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!bg.is_in_flight());
+
+    assert!(
+        !log.contains_memo_on_disk(&addr_a),
+        "RC-CORE-2B-02: mid-flight spent output A MUST NOT be resurrected into memos_index"
+    );
+    assert!(
+        !log.contains_v3_meta_on_disk(&(addr_a, key_a)),
+        "RC-CORE-2B-02: mid-flight spent output A MUST NOT be resurrected into v3_meta_index"
+    );
+    assert!(log.contains_memo_on_disk(&addr_b) && log.contains_memo_on_disk(&addr_c));
+    assert!(
+        log.contains_v3_meta_on_disk(&(addr_b, key_b))
+            && log.contains_v3_meta_on_disk(&(addr_c, key_c))
+    );
+    assert_eq!(
+        log.memos_pruned_since_compact(),
+        1,
+        "RC-CORE-2B-02: mid-flight memos churn (3 - 2 = 1) MUST be preserved"
+    );
+    assert_eq!(
+        log.v3_meta_pruned_since_compact(),
+        1,
+        "RC-CORE-2B-02: mid-flight v3_meta churn (3 - 2 = 1) MUST be preserved"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Proves `RC-CORE-2B-03`:
+/// When compacted prefix unique live keys exceed `index_cap` (`prefix_overflowed == true`), an
+/// evicted prefix key `X` (holding `M_1`) that receives a duplicate `M_2` in the concurrent tail
+/// MUST NOT be duplicated or overwritten in `stealth_memos.bin` / `stealth_v3_meta.bin` or
+/// `new_index`, while legitimate new tail key `Y` (`N_1`) IS preserved cleanly.
+#[test]
+fn rc_core_2b_03_first_wins_preserved_during_tail_merge_past_index_cap() {
+    use std::io::Read as _;
+    let dir = fc3_dir("rc2b03_first_wins_overflow");
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut live_addrs = BTreeSet::new();
+    let mut keys_in_prefix = Vec::new();
+    for i in 0..6u8 {
+        let addr = Address::from_bytes([0x10 + i; 32]);
+        let key = Hash32::from_bytes([0x20 + i; 32]);
+        let memo1 = vec![0x30 + i; 20];
+        let jtag1 = [0x40 + i; 16];
+        let out1 = vec![0x50 + i; 28];
+        live_addrs.insert(addr);
+        stealth_store::append_stealth_memo(&dir, &addr, &memo1);
+        stealth_store::append_stealth_v3_meta(&dir, &addr, &key, &jtag1, &out1);
+        keys_in_prefix.push((addr, key, memo1, jtag1, out1));
+    }
+
+    let snap_m = fs::metadata(dir.join("stealth_memos.bin")).unwrap().len();
+    let snap_v = fs::metadata(dir.join(stealth_store::STEALTH_V3_META_FILE))
+        .unwrap()
+        .len();
+    let index_cap = 4usize;
+    let pre_m =
+        stealth_store::compact_stealth_memos_prefix_to_tmp(&dir, snap_m, index_cap, 3, |a| {
+            live_addrs.contains(a)
+        })
+        .expect("prefix memos");
+    let pre_v =
+        stealth_store::compact_stealth_v3_meta_prefix_to_tmp(&dir, snap_v, index_cap, 3, |a| {
+            live_addrs.contains(a)
+        })
+        .expect("prefix v3");
+    assert!(
+        pre_m.prefix_overflowed && pre_v.prefix_overflowed,
+        "RC-CORE-2B-03: 6 live keys with index_cap=4 must mark prefix_overflowed=true"
+    );
+
+    // Pick a prefix key `X` that was FIFO-evicted from `pre_m.index` / `pre_v.index`.
+    let (evicted_x, evicted_x_key, m1, j1, o1) = keys_in_prefix
+        .iter()
+        .find(|(a, k, _, _, _)| {
+            !pre_m.index.contains_key(a) && !pre_v.index.contains_key(&(*a, *k))
+        })
+        .cloned()
+        .expect("at least one prefix key must be evicted from index_cap=4");
+
+    // Concurrent tail receives: malicious duplicate `M_2` for `X` + legitimate new `N_1` for `Y`
+    // + duplicate `N_2` for `Y`.
+    let addr_y = Address::from_bytes([0xee; 32]);
+    let key_y = Hash32::from_bytes([0xef; 32]);
+    live_addrs.insert(addr_y);
+    stealth_store::append_stealth_memo(&dir, &evicted_x, b"SECOND-WINS-POISON-M2");
+    stealth_store::append_stealth_memo(&dir, &addr_y, b"LEGIT-TAIL-N1");
+    stealth_store::append_stealth_memo(&dir, &addr_y, b"DUP-TAIL-N2");
+    stealth_store::append_stealth_v3_meta(
+        &dir,
+        &evicted_x,
+        &evicted_x_key,
+        &[0xff; 16],
+        b"SECOND-WINS-V3-POISON",
+    );
+    stealth_store::append_stealth_v3_meta(&dir, &addr_y, &key_y, &[0x77; 16], b"LEGIT-TAIL-V3-N1");
+    stealth_store::append_stealth_v3_meta(&dir, &addr_y, &key_y, &[0x88; 16], b"DUP-TAIL-V3-N2");
+
+    let (merged_m_idx, _) = stealth_store::finalize_compacted_memos_with_tail_merge(
+        &dir,
+        pre_m.tmp_path,
+        snap_m,
+        pre_m.write_offset,
+        pre_m.index,
+        index_cap,
+        pre_m.prefix_overflowed,
+        |a| live_addrs.contains(a),
+    )
+    .expect("finalize memos");
+    let (merged_v_idx, _) = stealth_store::finalize_compacted_v3_meta_with_tail_merge(
+        &dir,
+        pre_v.tmp_path,
+        snap_v,
+        pre_v.write_offset,
+        pre_v.index,
+        index_cap,
+        pre_v.prefix_overflowed,
+        |a| live_addrs.contains(a),
+    )
+    .expect("finalize v3");
+
+    // Inspect EVERY record on disk in `stealth_memos.bin`: exact 7 unique records, `X` == `M_1`,
+    // `Y` == `N_1`, zero duplicates!
+    let mut memo_records: BTreeMap<Address, Vec<Vec<u8>>> = BTreeMap::new();
+    let mut mf = fs::File::open(dir.join("stealth_memos.bin")).unwrap();
+    let mut mhdr = [0u8; xcr_state::disk_formats::STEALTH_MEMO_HEADER_BYTES];
+    while mf.read_exact(&mut mhdr).is_ok() {
+        let len = mhdr[32] as usize;
+        let mut body = vec![0u8; len];
+        mf.read_exact(&mut body).unwrap();
+        let mut ab = [0u8; 32];
+        ab.copy_from_slice(&mhdr[..32]);
+        memo_records
+            .entry(Address::from_bytes(ab))
+            .or_default()
+            .push(body);
+    }
+    assert_eq!(memo_records.len(), 7);
+    assert_eq!(
+        memo_records.get(&evicted_x),
+        Some(&vec![m1]),
+        "RC-CORE-2B-03: evicted prefix key X MUST keep M_1 with ZERO duplicate M_2 records"
+    );
+    assert_eq!(
+        memo_records.get(&addr_y),
+        Some(&vec![b"LEGIT-TAIL-N1".to_vec()]),
+        "RC-CORE-2B-03: legitimate new tail key Y MUST keep N_1 with ZERO duplicate N_2 records"
+    );
+    assert!(
+        !merged_m_idx.contains_key(&evicted_x),
+        "RC-CORE-2B-03: duplicate tail M_2 must NOT insert/overwrite evicted_x in new_index"
+    );
+    assert_eq!(
+        stealth_store::read_stealth_memo_at_offset(&dir, merged_m_idx[&addr_y], &addr_y),
+        Some(b"LEGIT-TAIL-N1".to_vec())
+    );
+
+    // Inspect EVERY record on disk in `stealth_v3_meta.bin`: exact 7 unique records, `X` == `(j1, o1)`,
+    // `Y` == `([0x77; 16], "LEGIT-TAIL-V3-N1")`, zero duplicates!
+    type V3RecordMap = BTreeMap<(Address, Hash32), Vec<([u8; 16], Vec<u8>)>>;
+    let mut v3_records: V3RecordMap = BTreeMap::new();
+    let mut vf = fs::File::open(dir.join(stealth_store::STEALTH_V3_META_FILE)).unwrap();
+    let mut vhdr = [0u8; xcr_state::disk_formats::STEALTH_V3_META_HEADER_BYTES];
+    while vf.read_exact(&mut vhdr).is_ok() {
+        let out_len = u16::from_le_bytes([vhdr[80], vhdr[81]]) as usize;
+        let mut out_ct = vec![0u8; out_len];
+        vf.read_exact(&mut out_ct).unwrap();
+        let mut ab = [0u8; 32];
+        ab.copy_from_slice(&vhdr[..32]);
+        let mut kb = [0u8; 32];
+        kb.copy_from_slice(&vhdr[32..64]);
+        let mut jt = [0u8; 16];
+        jt.copy_from_slice(&vhdr[64..80]);
+        v3_records
+            .entry((Address::from_bytes(ab), Hash32::from_bytes(kb)))
+            .or_default()
+            .push((jt, out_ct));
+    }
+    assert_eq!(v3_records.len(), 7);
+    assert_eq!(
+        v3_records.get(&(evicted_x, evicted_x_key)),
+        Some(&vec![(j1, o1)]),
+        "RC-CORE-2B-03: evicted prefix V3 key X MUST keep V_1 with ZERO duplicate V_2 records"
+    );
+    assert_eq!(
+        v3_records.get(&(addr_y, key_y)),
+        Some(&vec![([0x77; 16], b"LEGIT-TAIL-V3-N1".to_vec())]),
+        "RC-CORE-2B-03: legitimate new V3 tail key Y MUST keep N_1 with ZERO duplicate N_2 records"
+    );
+    assert!(
+        !merged_v_idx.contains_key(&(evicted_x, evicted_x_key)),
+        "RC-CORE-2B-03: duplicate tail V_2 must NOT insert/overwrite evicted_x in v3 new_index"
+    );
+    assert_eq!(
+        stealth_store::read_stealth_v3_meta_at_offset(
+            &dir,
+            merged_v_idx[&(addr_y, key_y)],
+            &(addr_y, key_y)
+        ),
+        Some(([0x77; 16], b"LEGIT-TAIL-V3-N1".to_vec()))
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Proves `RC-CORE-2B-04`:
+/// - Path A: Mid-rewrite crash leaving v2 `payment_guard_slots.bin` alongside the old pre-rewrite
+///   `payment_guards.bin` merges `signer_pk` + `min_stealth_amount` + `expires_epoch` in
+///   `PaymentGuards::load`, so subsequent key rotation supersedes cleanly!
+/// - Path B: Reloading `> 4,096` fast-pay votes from a pre-rewrite `payment_guards.bin` (with NO
+///   `payment_guard_slots.bin`) defers `enforce_locked_payload_cap()` until
+///   `restore_payment_guards()` backfills `signer_pk` across ALL loaded payloads and prunes, so
+///   rotating an early evicted account's key releases its lock cleanly!
+#[test]
+fn rc_core_2b_04_payment_guards_mid_rewrite_merge_and_over_4096_pre_rewrite_reload() {
+    let dir = fc3_dir("rc2b04_guards");
+    let mut node = build_mesh_node_state_with_options(
+        fc3_devnet_cfg(dir.clone(), None),
+        NodeRunOptions::default(),
+    )
+    .expect("build node");
+    let chain = node.config.chain;
+
+    let seed_a = [0x61; 32];
+    let seed_b = [0x62; 32];
+    let seed_c = [0x63; 32];
+    let kp_a = account_keypair(&seed_a);
+    let kp_b = account_keypair(&seed_b);
+    let kp_c = account_keypair(&seed_c);
+    node.durability
+        .ledger
+        .append(WalRecord::RecordEpochSettlement {
+            epoch: EpochId(1),
+            minted_emission: Amount::from_credits(10_000).unwrap(),
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        })
+        .unwrap();
+    for kp in [&kp_a, &kp_b, &kp_c] {
+        node.durability
+            .ledger
+            .append(WalRecord::UpsertAccount {
+                address: kp.address(),
+                public_key: kp.public_key(),
+                state: AccountState::new(
+                    Amount::from_credits(500).unwrap(),
+                    Amount::from_credits(1_000).unwrap(),
+                ),
+            })
+            .unwrap();
+    }
+
+    // --- Path A: Mid-rewrite crash with v2 `payment_guard_slots.bin` + old `payment_guards.bin` ---
+    node.settlement
+        .payment_guards
+        .set_max_locked_payloads_for_test(1);
+    let (tx_a, comm_a) = build_fast_transfer(
+        &chain,
+        &seed_a,
+        0,
+        Amount::from_credits(1).unwrap().bits(),
+        MIN_BASE_FEE_BITS,
+        None,
+    );
+    let (tx_b, comm_b) = build_fast_transfer(
+        &chain,
+        &seed_b,
+        0,
+        Amount::from_credits(1).unwrap().bits(),
+        MIN_BASE_FEE_BITS,
+        None,
+    );
+    node.admit_and_persist_fast_pay_vote(&tx_a, &comm_a, &[], true, |id| *id)
+        .expect("admit tx_a");
+    node.admit_and_persist_fast_pay_vote(&tx_b, &comm_b, &[], true, |id| *id)
+        .expect("admit tx_b (evicts tx_a payload)");
+    let pre_rewrite_guards =
+        fs::read(dir.join("payment_guards.bin")).expect("pre-rewrite payment_guards.bin");
+    node.prune_payment_guards();
+    let v2_slots =
+        fs::read(dir.join("payment_guard_slots.bin")).expect("v2 payment_guard_slots.bin");
+
+    let crash_dir = fc3_dir("rc2b04_path_a_crash");
+    fs::create_dir_all(&crash_dir).unwrap();
+    fs::write(crash_dir.join("payment_guards.bin"), &pre_rewrite_guards).unwrap();
+    fs::write(crash_dir.join("payment_guard_slots.bin"), &v2_slots).unwrap();
+
+    let mut crash_loaded =
+        payment_guards::PaymentGuards::load(&crash_dir).expect("load mid-rewrite crash dir");
+    assert_eq!(
+        crash_loaded
+            .locked_slot_meta_for_test(&(kp_a.address(), 0))
+            .and_then(|m| m.signer_pk),
+        Some(kp_a.public_key()),
+        "RC-CORE-2B-04 Path A: PaymentGuards::load MUST merge signer_pk from v2 payment_guard_slots.bin into existing payment_guards.bin entry"
+    );
+    crash_loaded.set_max_locked_payloads_for_test(1);
+    node.settlement.payment_guards = crash_loaded;
+    node.settlement.non_equivocation_locks.clear();
+    node.restore_payment_guards();
+    // `kp_a` is now evicted from `locked` (cap == 1) and tracked via `locked_slot_hashes` only.
+    assert_eq!(node.settlement.payment_guards.locked_payload_count(), 1);
+    let new_kp_a = account_keypair(&[0xe1; 32]);
+    node.durability
+        .ledger
+        .append(WalRecord::SetKeyRecord {
+            tx_id: None,
+            address: kp_a.address(),
+            record: xcr_contracts::key_rotation::KeyRecord {
+                generation: 2,
+                active_pubkey: new_kp_a.public_key(),
+                escape_root: None,
+                escape_signed_only: false,
+            },
+            fee_burned: Amount::ZERO,
+            account_updates: Vec::new(),
+        })
+        .unwrap();
+    node.prune_payment_guards();
+    assert_eq!(
+        node.settlement
+            .payment_guards
+            .locked_tx_id(&(kp_a.address(), 0)),
+        None,
+        "RC-CORE-2B-04 Path A: key rotation after mid-rewrite crash MUST release superseded lock"
+    );
+    assert!(
+        !node
+            .settlement
+            .non_equivocation_locks
+            .contains_key(&(kp_a.address(), 0))
+    );
+
+    // --- Path B: Pre-rewrite `> 4,096` fast-pay votes reload (real default cap 4,096) ---
+    let over_dir = fc3_dir("rc2b04_path_b_over_4096");
+    let mut node_b = build_mesh_node_state_with_options(
+        fc3_devnet_cfg(over_dir.clone(), None),
+        NodeRunOptions::default(),
+    )
+    .expect("build node_b");
+    let seed_early = [0x71; 32];
+    let seed_filler = [0x72; 32];
+    let kp_early = account_keypair(&seed_early);
+    let kp_filler = account_keypair(&seed_filler);
+    node_b
+        .durability
+        .ledger
+        .append(WalRecord::RecordEpochSettlement {
+            epoch: EpochId(1),
+            minted_emission: Amount::from_credits(100_000).unwrap(),
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        })
+        .unwrap();
+    for kp in [&kp_early, &kp_filler] {
+        node_b
+            .durability
+            .ledger
+            .append(WalRecord::UpsertAccount {
+                address: kp.address(),
+                public_key: kp.public_key(),
+                state: AccountState::new(
+                    Amount::from_credits(50_000).unwrap(),
+                    Amount::from_credits(100_000).unwrap(),
+                ),
+            })
+            .unwrap();
+    }
+    // Synthesize a pre-rewrite `payment_guards.bin` containing `4,100` (`> 4,096`) signed
+    // `LockedPayment` entries with NO `payment_guard_slots.bin` sidecar on disk.
+    let (early_tx, early_comm) = build_fast_transfer(
+        &chain,
+        &seed_early,
+        0,
+        Amount::from_credits(1).unwrap().bits(),
+        MIN_BASE_FEE_BITS,
+        None,
+    );
+    let mut raw_msgs: Vec<Vec<u8>> = Vec::with_capacity(4_100);
+    raw_msgs.push(
+        P2pMessage::QuorumVoteRequest {
+            request_id: 0,
+            tx: early_tx.clone(),
+            value_commitment: early_comm,
+            bulletproof_672: Vec::new(),
+        }
+        .encode(),
+    );
+    // Keep 1 real signed filler vote for `kp_filler` at nonce 0 + 4,098 synthetic filler votes on
+    // `kp_filler` (nonces 1..4099) so `early_tx` is strictly past index 4,096 and evicted by FIFO!
+    let (filler0_tx, filler0_comm) = build_fast_transfer(
+        &chain,
+        &seed_filler,
+        0,
+        Amount::from_credits(1).unwrap().bits(),
+        MIN_BASE_FEE_BITS,
+        None,
+    );
+    raw_msgs.push(
+        P2pMessage::QuorumVoteRequest {
+            request_id: 0,
+            tx: filler0_tx.clone(),
+            value_commitment: filler0_comm,
+            bulletproof_672: Vec::new(),
+        }
+        .encode(),
+    );
+    for nonce in 1..4_099u64 {
+        let (tx, comm) = build_fast_transfer(
+            &chain,
+            &seed_filler,
+            nonce,
+            Amount::from_bits(1_000).bits(),
+            MIN_BASE_FEE_BITS,
+            None,
+        );
+        raw_msgs.push(
+            P2pMessage::QuorumVoteRequest {
+                request_id: 0,
+                tx,
+                value_commitment: comm,
+                bulletproof_672: Vec::new(),
+            }
+            .encode(),
+        );
+    }
+    let journal_bytes = xcr_state::disk_formats::encode_payment_guards_journal(
+        EpochId(0),
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        raw_msgs.iter().map(Vec::as_slice),
+    )
+    .expect("encode 4100-entry journal");
+    fs::write(over_dir.join("payment_guards.bin"), &journal_bytes).unwrap();
+    assert!(!over_dir.join("payment_guard_slots.bin").exists());
+
+    let reloaded_over =
+        payment_guards::PaymentGuards::load(&over_dir).expect("reload >4096 pre-rewrite journal");
+    assert_eq!(
+        reloaded_over.locked_payload_count(),
+        4_100,
+        "RC-CORE-2B-04 Path B: PaymentGuards::decode MUST defer enforce_locked_payload_cap until restore_payment_guards"
+    );
+    node_b.settlement.payment_guards = reloaded_over;
+    node_b.settlement.non_equivocation_locks.clear();
+    node_b.restore_payment_guards();
+    assert_eq!(
+        node_b.settlement.payment_guards.locked_payload_count(),
+        4_096,
+        "RC-CORE-2B-04 Path B: restore_payment_guards MUST enforce 4,096 payload cap AFTER backfill"
+    );
+    assert_eq!(
+        node_b
+            .settlement
+            .payment_guards
+            .locked_slot_meta_for_test(&(kp_early.address(), 0))
+            .and_then(|m| m.signer_pk),
+        Some(kp_early.public_key()),
+        "RC-CORE-2B-04 Path B: evicted early slot MUST have backfilled signer_pk"
+    );
+    assert_eq!(
+        node_b
+            .settlement
+            .payment_guards
+            .locked_slot_meta_for_test(&(kp_filler.address(), 0))
+            .and_then(|m| m.signer_pk),
+        Some(kp_filler.public_key())
+    );
+    assert!(
+        over_dir.join("payment_guard_slots.bin").is_file(),
+        "RC-CORE-2B-04 Path B: evicted slots with backfilled signer_pk must be persisted on rewrite"
+    );
+
+    // Rotate `kp_early`'s key and prove its evicted lock is cleanly superseded, while `kp_filler`
+    // (not rotated) keeps its evicted lock!
+    let new_kp_early = account_keypair(&[0xe2; 32]);
+    node_b
+        .durability
+        .ledger
+        .append(WalRecord::SetKeyRecord {
+            tx_id: None,
+            address: kp_early.address(),
+            record: xcr_contracts::key_rotation::KeyRecord {
+                generation: 2,
+                active_pubkey: new_kp_early.public_key(),
+                escape_root: None,
+                escape_signed_only: false,
+            },
+            fee_burned: Amount::ZERO,
+            account_updates: Vec::new(),
+        })
+        .unwrap();
+    node_b.prune_payment_guards();
+    assert_eq!(
+        node_b
+            .settlement
+            .payment_guards
+            .locked_tx_id(&(kp_early.address(), 0)),
+        None,
+        "RC-CORE-2B-04 Path B: rotating kp_early after >4,096 pre-rewrite reload MUST release evicted lock"
+    );
+    assert!(
+        !node_b
+            .settlement
+            .non_equivocation_locks
+            .contains_key(&(kp_early.address(), 0))
+    );
+    assert_eq!(
+        node_b
+            .settlement
+            .payment_guards
+            .locked_tx_id(&(kp_filler.address(), 0)),
+        Some(filler0_tx.id),
+        "RC-CORE-2B-04 Path B control: unrotated kp_filler evicted lock must remain active"
+    );
+
+    drop(node_b);
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&crash_dir);
+    let _ = fs::remove_dir_all(&over_dir);
+}
+
+/// Proves `RC-CORE-2B-06`:
+/// A compact `stealth_memos.bin` / `stealth_v3_meta.bin` holding `> index_cap` live entries with
+/// zero dead/duplicate bytes MUST NOT trigger synchronous startup compaction (`compacted == false`),
+/// while a bloated file (`> 2x` dead/duplicate bytes) DOES compact (`compacted == true`) and then
+/// stops compacting on subsequent startups.
+#[test]
+fn rc_core_2b_06_no_startup_compaction_thrash_past_index_cap_unless_bloated() {
+    let dir = fc3_dir("rc2b06_no_thrash");
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut live_addrs = BTreeSet::new();
+    for i in 0..40u8 {
+        let addr = Address::from_bytes([0x20 + i; 32]);
+        let key = Hash32::from_bytes([0x60 + i; 32]);
+        live_addrs.insert(addr);
+        stealth_store::append_stealth_memo(&dir, &addr, &[i; 24]);
+        stealth_store::append_stealth_v3_meta(&dir, &addr, &key, &[i; 16], &[i; 36]);
+    }
+    let memos_path = dir.join("stealth_memos.bin");
+    let v3_path = dir.join(stealth_store::STEALTH_V3_META_FILE);
+    let compact_memos_bytes = fs::read(&memos_path).unwrap();
+    let compact_v3_bytes = fs::read(&v3_path).unwrap();
+
+    let ((hot_m, _, idx_m), compacted_m) =
+        stealth_store::load_stealth_memos_bounded_with_index_cap_report(&dir, 5, 10, |a| {
+            live_addrs.contains(a)
+        });
+    let ((hot_v, _, idx_v), compacted_v) =
+        stealth_store::load_stealth_v3_meta_bounded_with_index_cap_report(&dir, 5, 10, |a| {
+            live_addrs.contains(a)
+        });
+    assert!(
+        !compacted_m,
+        "RC-CORE-2B-06: compact stealth_memos.bin with >index_cap live entries MUST NOT trigger startup compaction"
+    );
+    assert!(
+        !compacted_v,
+        "RC-CORE-2B-06: compact stealth_v3_meta.bin with >index_cap live entries MUST NOT trigger startup compaction"
+    );
+    assert_eq!(hot_m.len(), 5);
+    assert_eq!(idx_m.len(), 10);
+    assert_eq!(hot_v.len(), 5);
+    assert_eq!(idx_v.len(), 10);
+    assert_eq!(fs::read(&memos_path).unwrap(), compact_memos_bytes);
+    assert_eq!(fs::read(&v3_path).unwrap(), compact_v3_bytes);
+
+    // Now bloat both files past 2x with dead + duplicate records!
+    for i in 0..50u8 {
+        let dead = Address::from_bytes([0xb0 + i; 32]);
+        let dead_k = Hash32::from_bytes([0xc0 + i; 32]);
+        stealth_store::append_stealth_memo(&dir, &dead, &[0xdd; 24]);
+        stealth_store::append_stealth_v3_meta(&dir, &dead, &dead_k, &[0xdd; 16], &[0xdd; 36]);
+    }
+    assert!(fs::metadata(&memos_path).unwrap().len() as usize > compact_memos_bytes.len() * 2);
+    assert!(fs::metadata(&v3_path).unwrap().len() as usize > compact_v3_bytes.len() * 2);
+
+    let ((hot_m2, _, idx_m2), compacted_m2) =
+        stealth_store::load_stealth_memos_bounded_with_index_cap_report(&dir, 5, 10, |a| {
+            live_addrs.contains(a)
+        });
+    let ((hot_v2, _, idx_v2), compacted_v2) =
+        stealth_store::load_stealth_v3_meta_bounded_with_index_cap_report(&dir, 5, 10, |a| {
+            live_addrs.contains(a)
+        });
+    assert!(
+        compacted_m2,
+        "RC-CORE-2B-06: bloated stealth_memos.bin (>2x dead bytes) MUST trigger startup compaction"
+    );
+    assert!(
+        compacted_v2,
+        "RC-CORE-2B-06: bloated stealth_v3_meta.bin (>2x dead bytes) MUST trigger startup compaction"
+    );
+    assert_eq!(hot_m2.len(), 5);
+    assert_eq!(idx_m2.len(), 10);
+    assert_eq!(hot_v2.len(), 5);
+    assert_eq!(idx_v2.len(), 10);
+    assert_eq!(
+        fs::metadata(&memos_path).unwrap().len() as usize,
+        compact_memos_bytes.len()
+    );
+    assert_eq!(
+        fs::metadata(&v3_path).unwrap().len() as usize,
+        compact_v3_bytes.len()
+    );
+
+    // Subsequent startup on the freshly compacted >index_cap files MUST NOT compact again!
+    let (_, compacted_m3) =
+        stealth_store::load_stealth_memos_bounded_with_index_cap_report(&dir, 5, 10, |a| {
+            live_addrs.contains(a)
+        });
+    let (_, compacted_v3) =
+        stealth_store::load_stealth_v3_meta_bounded_with_index_cap_report(&dir, 5, 10, |a| {
+            live_addrs.contains(a)
+        });
+    assert!(!compacted_m3 && !compacted_v3);
+
+    let _ = fs::remove_dir_all(&dir);
 }

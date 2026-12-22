@@ -679,8 +679,8 @@ pub fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
-        if let Some(nofollow) = unix_o_nofollow() {
-            opts.custom_flags(nofollow);
+        if let Some(flags) = unix_nofollow_nonblock_flags() {
+            opts.custom_flags(flags);
         }
     }
     #[cfg(windows)]
@@ -733,8 +733,8 @@ pub fn append_synced_write_through(path: &Path, bytes: &[u8]) -> io::Result<()> 
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
-        if let Some(nofollow) = unix_o_nofollow() {
-            opts.custom_flags(nofollow);
+        if let Some(flags) = unix_nofollow_nonblock_flags() {
+            opts.custom_flags(flags);
         }
     }
     #[cfg(windows)]
@@ -776,8 +776,8 @@ fn sync_source_before_rename(from: &Path, from_meta: &fs::Metadata) -> io::Resul
         use std::os::unix::fs::OpenOptionsExt;
         let mut opts = OpenOptions::new();
         opts.read(true);
-        if let Some(nofollow) = unix_o_nofollow() {
-            opts.custom_flags(nofollow);
+        if let Some(flags) = unix_nofollow_nonblock_flags() {
+            opts.custom_flags(flags);
         }
         match opts.open(from) {
             Ok(f) => {
@@ -1603,6 +1603,62 @@ mod tests {
         {
             let err = open_regular_nofollow(&fifo).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+            if unix_o_nonblock().is_some() {
+                // `RC-CORE-2A-02`: exercise kernel `open(2)` directly via `open_options_nofollow`
+                // (bypassing pre-open `symlink_metadata`, simulating a TOCTOU swap to a FIFO):
+                // 1. `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` must return immediately without hanging
+                //    for a writer, and post-open `ensure_opened_regular_file` must reject it.
+                let mut ro_opts = OpenOptions::new();
+                ro_opts.read(true);
+                open_options_nofollow(&mut ro_opts);
+                let ro_file = ro_opts.open(&fifo).expect(
+                    "O_RDONLY | O_NONBLOCK open on FIFO must return immediately without hanging",
+                );
+                let post_err =
+                    ensure_opened_regular_file(&ro_file, "fifo_nonblock_test").unwrap_err();
+                assert_eq!(post_err.kind(), io::ErrorKind::InvalidInput);
+                drop(ro_file);
+
+                // 2. `O_WRONLY | O_NOFOLLOW | O_NONBLOCK` with no reader must fail immediately
+                //    with `ENXIO` (non-hanging error) rather than blocking for a reader.
+                let mut wo_opts = OpenOptions::new();
+                wo_opts.write(true);
+                open_options_nofollow(&mut wo_opts);
+                let wo_err = wo_opts.open(&fifo).expect_err(
+                    "O_WRONLY | O_NONBLOCK open on readerless FIFO must fail immediately",
+                );
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "netbsd",
+                    target_os = "dragonfly",
+                    target_os = "illumos",
+                    target_os = "solaris",
+                ))]
+                assert_eq!(
+                    wo_err.raw_os_error(),
+                    Some(6),
+                    "expected ENXIO (6) from O_WRONLY | O_NONBLOCK on readerless FIFO, got {wo_err:?}"
+                );
+                #[cfg(not(any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "netbsd",
+                    target_os = "dragonfly",
+                    target_os = "illumos",
+                    target_os = "solaris",
+                )))]
+                let _ = wo_err;
+            }
         }
         fs::remove_dir_all(&dir).unwrap();
     }

@@ -823,12 +823,13 @@ impl PersistentLedger {
     /// contract metadata while strictly preserving `free_transfers_used_today` (`DA-P4-HIGH-02`,
     /// `EX-05`, `RC-CORE-1-02`).
     ///
-    /// Works BOTH inside an open WAL group (`has_open_group() == true`, buffering into the open
-    /// group via [`Self::append_batch`]) AND standalone (writing+syncing via [`Self::append_batch`]).
-    /// Never call post-commit after a seal commit; use
-    /// [`Self::append_prune_closed_contracts_bond_refunds_into_open_group`] pre-commit +
-    /// [`Self::prune_closed_contracts_ram_only`] post-commit so post-seal hygiene stays 100%
-    /// `state_merkle_root()`-preserving.
+    /// Standalone-only (`RC-CORE-2A-01`): fails closed with [`io::ErrorKind::InvalidInput`] if a
+    /// WAL group (`has_open_group() == true`) or atomic stage (`has_open_stage() == true`) is
+    /// currently open, because post-refund RAM eviction is not rolled back by `LedgerUndoLog`.
+    /// Inside an open WAL group (such as pre-commit seal execution), call
+    /// [`Self::append_prune_closed_contracts_bond_refunds_into_open_group`] before `commit_group()`
+    /// and pair it with strictly root-preserving [`Self::prune_closed_contracts_ram_only`] after
+    /// `commit_group()`.
     ///
     /// Returns `(evicted_contract_entries, total_refunded_bond_bits)`.
     pub fn prune_closed_contracts_with_bond_refunds(
@@ -836,6 +837,12 @@ impl PersistentLedger {
         now_unix: u64,
         htlc_preimage_grace_secs: u64,
     ) -> io::Result<(usize, u128)> {
+        if self.engine.has_open_group() || self.engine.has_open_stage() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "prune_closed_contracts_with_bond_refunds is standalone-only; inside an open WAL group call append_prune_closed_contracts_bond_refunds_into_open_group and run prune_closed_contracts_ram_only after commit_group",
+            ));
+        }
         let (records, total_refunded_bits) = self
             .collect_prune_closed_contracts_bond_refund_records(
                 now_unix,

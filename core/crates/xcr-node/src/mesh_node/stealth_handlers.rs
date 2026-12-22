@@ -425,7 +425,7 @@ impl NodeState {
             .stealth_log
             .online_compaction_targets(min_file_bytes);
         let dir_path = self.config.cfg.data_dir.join(STEALTH_DIRECTORY_FILE);
-        let directory_snapshot = xcr_durable_fs::open_regular_nofollow(&dir_path)
+        let directory_target = xcr_durable_fs::open_regular_nofollow(&dir_path)
             .and_then(|f| f.metadata().map(|m| m.len()))
             .ok()
             .and_then(|dir_len| {
@@ -433,18 +433,28 @@ impl NodeState {
                     .saturating_mul(STEALTH_META_ADDRESS_BYTES as u64);
                 (dir_len >= min_file_bytes && dir_len > live_dir_bytes.saturating_mul(2)).then(
                     || {
-                        xcr_state::disk_formats::encode_stealth_directory(
-                            &self.durability.stealth_directory,
+                        (
+                            dir_len,
+                            xcr_state::disk_formats::encode_stealth_directory(
+                                &self.durability.stealth_directory,
+                            ),
                         )
                     },
                 )
             });
-        if memos_snap.is_none() && v3_snap.is_none() && directory_snapshot.is_none() {
+        if memos_snap.is_none() && v3_snap.is_none() && directory_target.is_none() {
             return;
         }
-        let memos_target =
-            memos_snap.map(|len| (len, self.durability.stealth_log.memos_index_cap()));
-        let v3_target = v3_snap.map(|len| (len, self.durability.stealth_log.v3_meta_index_cap()));
+        let memos_target = memos_snap.map(|len| stealth_store::StealthSidecarCompactTarget {
+            snapshot_len: len,
+            index_cap: self.durability.stealth_log.memos_index_cap(),
+            pruned_at_schedule: self.durability.stealth_log.memos_pruned_since_compact(),
+        });
+        let v3_target = v3_snap.map(|len| stealth_store::StealthSidecarCompactTarget {
+            snapshot_len: len,
+            index_cap: self.durability.stealth_log.v3_meta_index_cap(),
+            pruned_at_schedule: self.durability.stealth_log.v3_meta_pruned_since_compact(),
+        });
         // `BTreeMap` iterates in strictly sorted `Address` order so `binary_search` works in
         // `O(log N)` on the background thread with zero sort or `HashSet` overhead.
         let live_addrs_sorted: Vec<Address> = self
@@ -458,7 +468,7 @@ impl NodeState {
             self.config.cfg.data_dir.clone(),
             memos_target,
             v3_target,
-            directory_snapshot,
+            directory_target,
             live_addrs_sorted,
         );
     }

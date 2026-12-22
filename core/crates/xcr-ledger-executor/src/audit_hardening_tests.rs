@@ -1462,8 +1462,10 @@ fn bi_h07_live_swap_holder_consent_and_replace_escape_key_wire_end_to_end() {
 ///    metadata from RAM;
 /// 3. `compact_checkpoint_streaming()` is 100% strictly root-preserving even when a closed
 ///    contract still holds an unrefunded state bond;
-/// 4. Standalone `prune_closed_contracts_with_bond_refunds` works cleanly and WAL replay from
-///    disk reproduces bit-identical balances, stubs, and `state_merkle_root()`.
+/// 4. Standalone `prune_closed_contracts_with_bond_refunds` fails closed with `InvalidInput`
+///    inside an open WAL group (`begin_group()`) or atomic stage (`RC-CORE-2A-01`), works cleanly
+///    outside a group/stage, and WAL replay from disk reproduces bit-identical balances, stubs,
+///    and `state_merkle_root()`.
 #[test]
 fn da_p4_high02_prune_closed_contracts_emits_conserved_wal_bond_refunds_and_matches_protocol() {
     use std::collections::BTreeSet;
@@ -1863,6 +1865,43 @@ fn da_p4_high02_prune_closed_contracts_emits_conserved_wal_bond_refunds_and_matc
             },
         ])
         .unwrap();
+
+    // `RC-CORE-2A-01`: calling standalone `prune_closed_contracts_with_bond_refunds` inside an
+    // open WAL group (`begin_group()`) or open atomic stage (`execute_atomic_operation`) MUST
+    // fail closed with `InvalidInput` and leave state, bonds, and closed contracts untouched.
+    let root_before_refusal = reopened.state_merkle_root();
+    let records_before_refusal = reopened.record_count();
+    reopened.begin_group();
+    let open_group_err = reopened
+        .prune_closed_contracts_with_bond_refunds(now_unix, grace)
+        .unwrap_err();
+    assert_eq!(open_group_err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(reopened.state_bonds_total_bits, bond_extra);
+    assert!(reopened.script_vaults.contains_key(&v_extra));
+    assert_eq!(
+        reopened.accounts[&alice.address()].state.balance,
+        alice_minus_extra
+    );
+    assert_eq!(reopened.state_merkle_root(), root_before_refusal);
+    assert_eq!(reopened.record_count(), records_before_refusal);
+    reopened.rollback_group();
+    assert_eq!(reopened.state_merkle_root(), root_before_refusal);
+
+    let open_stage_err = reopened
+        .execute_atomic_operation(|staged| {
+            staged.prune_closed_contracts_with_bond_refunds(now_unix, grace)
+        })
+        .unwrap_err();
+    assert_eq!(open_stage_err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(reopened.state_bonds_total_bits, bond_extra);
+    assert!(reopened.script_vaults.contains_key(&v_extra));
+    assert_eq!(
+        reopened.accounts[&alice.address()].state.balance,
+        alice_minus_extra
+    );
+    assert_eq!(reopened.state_merkle_root(), root_before_refusal);
+    assert_eq!(reopened.record_count(), records_before_refusal);
+
     let (standalone_evicted, standalone_refunded) = reopened
         .prune_closed_contracts_with_bond_refunds(now_unix, grace)
         .unwrap();

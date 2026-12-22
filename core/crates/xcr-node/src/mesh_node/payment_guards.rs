@@ -459,6 +459,14 @@ impl PaymentGuards {
     }
 
     #[cfg(test)]
+    pub(crate) fn locked_slot_meta_for_test(
+        &self,
+        slot: &(Address, u64),
+    ) -> Option<LockedSlotMeta> {
+        self.locked_slot_hashes.get(slot).copied()
+    }
+
+    #[cfg(test)]
     pub(crate) fn is_journal_dirty(&self) -> bool {
         self.journal_dirty
     }
@@ -501,11 +509,12 @@ impl PaymentGuards {
         }
     }
 
-    fn insert_locked_in_memory(
+    fn insert_locked_in_memory_inner(
         &mut self,
         slot: (Address, u64),
         payment: LockedPayment,
         signer_pk: Option<PublicKey>,
+        enforce_cap: bool,
     ) -> bool {
         if self.locked.contains_key(&slot) || self.locked_slot_hashes.contains_key(&slot) {
             return false;
@@ -515,8 +524,19 @@ impl PaymentGuards {
         self.locked.insert(slot, payment);
         self.locked_order.push_back(slot);
         self.inserts_since_tidy = self.inserts_since_tidy.saturating_add(1);
-        self.enforce_locked_payload_cap();
+        if enforce_cap {
+            self.enforce_locked_payload_cap();
+        }
         true
+    }
+
+    fn insert_locked_in_memory(
+        &mut self,
+        slot: (Address, u64),
+        payment: LockedPayment,
+        signer_pk: Option<PublicKey>,
+    ) -> bool {
+        self.insert_locked_in_memory_inner(slot, payment, signer_pk, true)
     }
 
     /// Whether `prune_payment_guards` needs to rewrite `payment_guards.bin` (`DA-C3 F-02`).
@@ -666,14 +686,18 @@ impl PaymentGuards {
                     let Some(slot) = payment.slot() else {
                         break;
                     };
-                    guards.insert_locked_in_memory(slot, payment, None);
+                    // [RC-CORE-2B-04]: Defer `enforce_locked_payload_cap()` until
+                    // `restore_payment_guards()` backfills `signer_pk` and runs initial
+                    // supersession pruning across ALL decoded payloads (`payment_guards.bin` is
+                    // already size-capped at `MAX_PAYMENT_GUARDS_FILE_BYTES`).
+                    guards.insert_locked_in_memory_inner(slot, payment, None, false);
                 }
             }
         }
         guards.inserts_since_tidy = 0;
         let minimal_entries =
             1 + guards.frozen.len() + guards.frozen_stealth.len() + guards.locked.len();
-        if total_entries > minimal_entries {
+        if total_entries > minimal_entries || guards.locked.len() > guards.max_locked_payloads() {
             guards.journal_dirty = true;
         }
         Some(guards)
@@ -714,8 +738,27 @@ impl PaymentGuards {
                         ),
                     )
                 })?;
+                // [RC-CORE-2B-04]: Merge missing `signer_pk`, `min_stealth_amount`, and
+                // `expires_epoch` from `payment_guard_slots.bin` into existing entries loaded from
+                // an older pre-rewrite `payment_guards.bin` after a mid-rewrite crash.
                 for (slot, val) in extra {
-                    guards.locked_slot_hashes.entry(slot).or_insert(val);
+                    guards
+                        .locked_slot_hashes
+                        .entry(slot)
+                        .and_modify(|existing| {
+                            if existing.tx_id == val.tx_id {
+                                if existing.signer_pk.is_none() {
+                                    existing.signer_pk = val.signer_pk;
+                                }
+                                if existing.min_stealth_amount.is_none() {
+                                    existing.min_stealth_amount = val.min_stealth_amount;
+                                }
+                                if existing.expires_epoch.is_none() {
+                                    existing.expires_epoch = val.expires_epoch;
+                                }
+                            }
+                        })
+                        .or_insert(val);
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -1170,6 +1213,12 @@ impl NodeState {
                 .entry(*slot)
                 .or_insert(meta.tx_id);
         }
+        // [RC-CORE-2B-04]: Prune applied/superseded payloads BEFORE enforcing the payload cap so
+        // pre-restart rotated/applied full payloads are dropped first, then evict any excess
+        // surviving payloads (now carrying backfilled `signer_pk` in `locked_slot_hashes`), and
+        // persist once via `prune_payment_guards()`.
+        let _ = self.forget_applied_payment_votes();
+        self.settlement.payment_guards.enforce_locked_payload_cap();
         self.prune_payment_guards();
     }
 

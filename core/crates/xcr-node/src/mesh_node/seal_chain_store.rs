@@ -129,6 +129,34 @@ const MAX_SINGLE_BUNDLE_FILE_BYTES: u64 = 64 * 1024;
 /// committee roots across restarts (`DA-C3 F-05`).
 pub(super) const TRUSTED_RPO_ROOTS_FILE: &str = "trusted_rpo_roots.bin";
 
+fn collect_link_bundle_addrs(
+    link: &SealLink,
+    pending_ho: Option<&HandoverCertificate>,
+    out: &mut BTreeSet<Address>,
+) {
+    for (addr, _, _) in &link.next_committee {
+        out.insert(*addr);
+    }
+    match &link.proof {
+        SealProof::Certified(cert) => {
+            for p in &cert.precommits {
+                out.insert(p.validator);
+            }
+        }
+        SealProof::Handover(ho) => {
+            for s in &ho.signatures {
+                out.insert(s.validator);
+            }
+        }
+        SealProof::Genesis(_) => {}
+    }
+    if let Some(ho) = pending_ho {
+        for s in &ho.signatures {
+            out.insert(s.validator);
+        }
+    }
+}
+
 fn bundle_archive_path(seg_dir: &Path, addr: &Address) -> PathBuf {
     let bytes = addr.as_bytes();
     let bucket = format!("{:02x}", bytes[0]);
@@ -1067,30 +1095,14 @@ impl SealChainStore {
         &self,
         links: impl IntoIterator<Item = &'a SealLink>,
     ) -> BTreeMap<Address, HybridKeyBundle> {
-        let mut out = BTreeMap::new();
-        let mut fetch = |addr: Address| {
-            if !out.contains_key(&addr)
-                && let Some(b) = self.get_bundle(&addr)
-            {
-                out.insert(addr, b);
-            }
-        };
+        let mut addrs = BTreeSet::new();
         for link in links {
-            for (addr, _, _) in &link.next_committee {
-                fetch(*addr);
-            }
-            match &link.proof {
-                SealProof::Certified(cert) => {
-                    for p in &cert.precommits {
-                        fetch(p.validator);
-                    }
-                }
-                SealProof::Handover(ho) => {
-                    for s in &ho.signatures {
-                        fetch(s.validator);
-                    }
-                }
-                SealProof::Genesis(_) => {}
+            collect_link_bundle_addrs(link, None, &mut addrs);
+        }
+        let mut out = BTreeMap::new();
+        for addr in addrs {
+            if let Some(b) = self.get_bundle(&addr) {
+                out.insert(addr, b);
             }
         }
         out
@@ -1910,31 +1922,18 @@ impl SealChainStore {
     fn collect_referenced_bundle_addresses(&self) -> BTreeSet<Address> {
         let mut referenced = BTreeSet::new();
         if let Some(g) = &self.genesis_link {
-            for (addr, _, _) in &g.next_committee {
-                referenced.insert(*addr);
-            }
+            collect_link_bundle_addrs(g, None, &mut referenced);
         }
         for link in self.hot_links.values() {
-            for (addr, _, _) in &link.next_committee {
-                referenced.insert(*addr);
-            }
+            collect_link_bundle_addrs(link, None, &mut referenced);
         }
         for (prev, anchor) in &self.preserved_release_anchors {
-            for (addr, _, _) in &prev.next_committee {
-                referenced.insert(*addr);
-            }
-            for (addr, _, _) in &anchor.next_committee {
-                referenced.insert(*addr);
-            }
+            collect_link_bundle_addrs(prev, None, &mut referenced);
+            collect_link_bundle_addrs(anchor, None, &mut referenced);
         }
         for ep in self.retained_epochs() {
-            if self.hot_links.contains_key(&ep) || (ep == 0 && self.genesis_link.is_some()) {
-                continue;
-            }
-            if let Some((link, _)) = self.load_record_from_seg(ep) {
-                for (addr, _, _) in &link.next_committee {
-                    referenced.insert(*addr);
-                }
+            if let Some((link, pending_ho)) = self.load_record_from_seg(ep) {
+                collect_link_bundle_addrs(&link, pending_ho.as_ref(), &mut referenced);
             }
         }
         referenced
