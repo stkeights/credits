@@ -1,14 +1,14 @@
 # xcr-console
 
-Unified 40-FPS, zero-dependency Rust terminal user interface (TUI) for Credits (`XCR`) on Windows and Linux — combining the **Wallet** and **Compute / Node** *(shown as `Miner & Node` in the tab bar)* in a single tabbed console application.
+Unified 40-FPS, zero-dependency Rust terminal user interface (TUI) for Credits (`XCR`) on Windows, Linux, and macOS (with prebuilt `linux-x86_64`, `linux-aarch64`, `macos-arm64`, and `windows-x86_64` release archives) — combining the **Wallet** and **Compute / Node** *(shown as `Miner & Node` in the tab bar)* in a single tabbed console application.
 
 ## Highlights
 
 - **Single Unified App (`xcr-console`):** Combines **Wallet** and **Compute / Node** (`Miner & Node` tab) into one executable with instant `[Tab]` (or `[` / `]`) tab switching — mirroring Credits Desktop. Closing the window leaves your background compute node running and earning XCR.
 - **Always-Live by Default:** Continuous 40-FPS real-time interface (`25 ms` frame budget) with live network telemetry, wallet balance & sparkline history, node log tailing, and the Credits websites' vertical `∀` + mathematical glyph rain backdrop.
-- **Native OS Event Engine (Zero Subprocesses):** Direct Win32 Console & Process APIs (`ReadConsoleInputW`, `GetConsoleScreenBufferInfo`, `OpenProcess`) on Windows and POSIX `termios` / `poll` / `ioctl` on Linux — no `powershell.exe`, `tasklist.exe`, or `stty` calls, and no third-party crates.
+- **Native OS Event Engine:** Direct Win32 Console & Process APIs (`ReadConsoleInputW`, `GetConsoleScreenBufferInfo`, `OpenProcess`) on Windows and POSIX `termios` / `poll` / `ioctl` / `sigaction` / `kill` on Linux and macOS — zero-subprocess PID inspection on Windows and Linux (`/proc`), with a `/bin/ps` fallback on macOS/BSD, no `powershell.exe`, `tasklist.exe`, or `stty` calls, and no third-party crates.
 - **Double-Buffered Cell Diffing:** Emits ANSI TrueColor updates only for cells that changed since the previous frame inside synchronized-output blocks (`?2026h` / `?2026l`).
-- **Full Headless Server & P2P Self-Update Parity:** Includes 1:1 `xcr-headless-node` hooks (`peer`, `daemon`, `genesis-status`, `compact-wal`, `repair-wal`, `self-check`, `release-suite`, `constitution-report`, `shadow-replay`, `gpu-worker`, and boot-rollback watchdog), so a single binary can run under `systemd` on cloud seed droplets AND open the live TUI over SSH.
+- **Full Headless Server & P2P Self-Update Parity:** Includes 1:1 `xcr-headless-node` hooks (`peer`, `daemon`, `genesis-status`, `compact-wal`, `repair-wal`, `self-check`, `release-suite`, `constitution-report`, `shadow-replay`, `gpu-worker`, and boot-rollback watchdog), so a single binary can run under `systemd` on headless Linux servers / VPS nodes (joining the zero-seed BitTorrent Mainline DHT + LAN mesh, with optional `--seed` / `XCR_SEED_PEERS` overrides) AND open the live TUI over SSH.
 
 ## Usage
 
@@ -24,8 +24,9 @@ xcr-console status                 Print "running pid=N" or "stopped"
 xcr-console address                Print the wallet's receive address
 xcr-console balance                Print the wallet's balance
 
-# Cloud / systemd server & maintenance (drop-in for retired xcr-headless-node)
-xcr-console peer --testnet --bind 0.0.0.0:9501 --data-dir /root/testnet-peer
+# Headless server / systemd & maintenance (drop-in for retired xcr-headless-node; binds dual-stack [::]:9501 by default)
+xcr-console peer --testnet --bind [::]:9501 --data-dir /root/testnet-peer --mainnet-data-dir /root/mainnet-peer
+xcr-console network testnet-pinned Opt out of automatic 2027-01-01 Mainnet cutover (or --stay-on-testnet / XCR_PIN_TESTNET=1)
 xcr-console genesis-status         Show Mainnet Fair-Launch Genesis Gate & Bitcoin checkpoint status
 xcr-console compact-wal            Losslessly compact credit.wal into one verified checkpoint
 xcr-console repair-wal             Cut a mid-file damaged WAL at the damage
@@ -33,9 +34,9 @@ xcr-console self-check             Verify cryptographic & runtime self-checks
 xcr-console release-suite          Recompute pinned wire messages, WAL records & fee splits
 ```
 
-*(Note on `genesis-status`: Mainnet Fair-Launch Genesis is `2027-01-01T00:00:00Z` (`MAINNET_GENESIS_UNIX = 1_798_761_600`, chain ID `xcr-mainnet-2027`); see [RELEASE_AND_OPERATIONS.md](https://github.com/xcr-org/.github/blob/main/docs/RELEASE_AND_OPERATIONS.md) §5.)*
+*(Note on `genesis-status` & automatic Mainnet cutover: Mainnet Fair-Launch Genesis is `2027-01-01T00:00:00Z` (`MAINNET_GENESIS_UNIX = 1_798_761_600`, chain ID `xcr-mainnet-2027`); see [RELEASE_AND_OPERATIONS.md](https://github.com/xcr-org/.github/blob/main/docs/RELEASE_AND_OPERATIONS.md) §5. Nodes default to binding dual-stack `[::]:9501` and automatically cut over from Testnet to Mainnet at `2027-01-01T00:00:00Z` (using `--mainnet-data-dir` when specified for headless `peer` runs). To opt out and stay on Testnet, pass `--stay-on-testnet`, run `xcr-console network testnet-pinned`, or set `XCR_PIN_TESTNET=1`. Select or override the active network with `CREDITS_NETWORK=mainnet|testnet|devnet`.)*
 
-Data lives under `CREDITS_HOME` when set (with optional `CREDITS_NODE_DIR` override), otherwise `%LOCALAPPDATA%\Credits` on Windows and `$XDG_DATA_HOME/credits` or `~/.local/share/credits` on Linux — safely validating and auto-attaching to `/root/mainnet-peer` (Mainnet), `/root/testnet-peer` (practice network), or `/var/lib/credits/node` on Linux servers when present and ownership/permission checks pass.
+Data lives under `CREDITS_HOME` when set (with optional `CREDITS_NODE_DIR` override), otherwise `%LOCALAPPDATA%\Credits` on Windows and `$XDG_DATA_HOME/credits` or `~/.local/share/credits` on Linux and macOS, with per-network node directories `node-{testnet,mainnet,devnet}` (`node-testnet`, `node-mainnet`, `node-devnet`) — safely validating and auto-attaching to `/root/mainnet-peer` (Mainnet), `/root/testnet-peer` (practice network), or `/var/lib/credits/node` on Linux servers when present and ownership/permission checks pass.
 
 ## Workspace layout
 
@@ -56,10 +57,10 @@ How the split workspaces (`xcr-console` → `xcr-core` → `xcr-protocol`) depen
 
 ## Build and install from source
 
-Requires Rust 1.88+ (`rust-toolchain.toml` pins `1.100.0`).
+Requires Rust 1.100.0+ (pinned in `rust-toolchain.toml` and enforced by `xcr-protocol`'s `rust-version = "1.100.0"`).
 
 ```bash
-# Linux (builds release binary and installs to ~/.local/bin/xcr-console)
+# Linux / macOS (builds release binary and installs to ~/.local/bin/xcr-console; prebuilt macos-arm64 archives are also published on GitHub Releases)
 git clone https://github.com/xcr-org/xcr-console.git
 cd xcr-console
 sh install.sh

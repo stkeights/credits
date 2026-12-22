@@ -16,16 +16,16 @@ Before editing any file in `xcr-console` (human contributors and AI coding agent
 
 ## How changes are made
 
-[docs/GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md) is the full process, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how `crates/`, `core/`, and `protocol/` fit together.
+[docs/GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md) is the full process, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how `xcr-console` (`crates/`), `xcr-core`, and `xcr-protocol` fit together.
 
 - **Tier 1 (TUI screens, rendering, local wallet UX)** requires no improvement proposal and no release keys.
-- **Tier 2 / Tier 3 (node runtime in `core/` or consensus rules in `protocol/`)** follows [docs/UPGRADES.md](https://github.com/xcr-org/.github/blob/main/docs/UPGRADES.md) §10 and requires consensus review for rules-layer changes.
+- **Tier 2 / Tier 3 (node runtime in `xcr-core` or consensus rules in `xcr-protocol`)** follows [docs/UPGRADES.md](https://github.com/xcr-org/.github/blob/main/docs/UPGRADES.md) §10 and requires consensus review for rules-layer changes.
 - **Work in a fork and open a pull request against `main`.** Sign every commit (`git config commit.gpgsign true`). Pull requests are rebased or squashed; there are no merge commits.
 - **Review.** Pull requests require green CI, two maintainer approvals, and code-owner review ([.github/CODEOWNERS](.github/CODEOWNERS)) — especially for `xcr-console-sys` (`unsafe` OS bindings), `xcr-console-wallet`, and the install scripts.
 
 ## Commits made with an AI agent
 
-Commits made with an AI agent name the human maintainer as author and credit the agent with a `Co-Authored-By:` trailer. CI fails if any commit is authored by an agent identity.
+Commits made with an AI agent name the human maintainer as author and credit the agent with a `Co-Authored-By:` trailer. Human-author-only commits are mandatory contributor policy enforced in `xcr-protocol`/`xcr-core` CI and during `xcr-console` PR review (not a standalone job in `xcr-console`'s `ci.yml`).
 
 ## Licence of your contribution
 
@@ -33,11 +33,11 @@ By opening a pull request or otherwise contributing, you agree that your contrib
 
 ## File header
 
-Every source file starts with the 33-line, 100-column Credits banner carrying `SPDX-License-Identifier: Apache-2.0` and the copyright line, followed by one blank line.
+Every Rust source file (`.rs`) starts with `// SPDX-License-Identifier: Apache-2.0` on line 1, shell and PowerShell scripts carry `# SPDX-License-Identifier: Apache-2.0`, and `deny.toml` carries the 33-line, 100-column Credits Apache-2.0 banner.
 
 ## Before you open a pull request
 
-Run the same checks that CI runs ([docs/testing.md](docs/testing.md)), with a stable Rust toolchain (1.88 or later; `rust-toolchain.toml` pins `1.100.0`):
+Run the same checks that CI runs ([docs/testing.md](docs/testing.md)), with the pinned stable Rust toolchain (`1.100.0` in `rust-toolchain.toml`, required by `xcr-protocol`'s `rust-version = "1.100.0"`):
 
 ```sh
 # 1. Confirm Cargo.lock has zero third-party crates and passes deny.toml
@@ -46,8 +46,8 @@ cargo deny check
 
 # 2. Check formatting, Clippy, and all console tests
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
 
 `unsafe_code` is forbidden across `xcr-console-render`, `xcr-console-node`, `xcr-console-wallet`, `xcr-console-ui`, and `xcr-console`; only `xcr-console-sys` may call Win32/POSIX terminal and process FFI behind a safe Rust interface.

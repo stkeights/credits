@@ -12,10 +12,10 @@
 ## 1. Zero-Duplication Delegation & Headless Upgrade-ABI Parity
 
 1. **Delegate All Headless & Upgrade-ABI Hooks:**
-   - `--self-check`, `--constitution-report`, `--shadow-replay`, `release-suite`, `compact-wal`, `repair-wal`, `genesis-status`, and `gpu-worker` MUST delegate 100% through `xcr-node`, `xcr-self-update`, `xcr_wire_protocol::update_abi`, and `xcr_state::disk_formats`.
+   - `--self-check`, `--constitution-report`, `--shadow-replay`, `--release-suite` / `release-suite`, `compact-wal`, `repair-wal`, `genesis-status`, and `gpu-worker` MUST delegate 100% through `xcr-node`, `xcr-self-update`, `xcr-wal-store`, `xcr-gpu-sys::worker`, `xcr-consensus`, `xcr_wire_protocol::update_abi`, and `xcr_state::disk_formats`.
    - NEVER manually parse `XCRWAL02` frames in `xcr-console-node` (e.g., `readiness.rs`), and NEVER break stdout schemas or flags expected by already-deployed binaries (`[UPGRADE-ABI-FROZEN]`).
 2. **Delegate All Wallet, Custody & Protocol Logic:**
-   - All keystore (`XCRENC06`), watch-descriptor (`xcrwatch1:` / `XCRWCH01`), stealth cursor (`XCRSCUR1`), pairing (`xcrpair1:`), handle TOFU, and payment codecs MUST delegate to `xcr-wallet`, `xcr-sdk`, and `xcr-protocol`.
+   - All keystore (`XCRENC06`), watch-descriptor (`xcrwatch1:` / `XCRWCH01`), stealth cursor (`XCRSCUR1`), pairing (`xcrpair2:` / `xcrpaired2:`; legacy V1 `xcrpair1:` / `xcrpaired1:` rejected), handle TOFU, and payment codecs MUST delegate to `xcr-wallet`, `xcr-sdk`, and `xcr-protocol`.
    - Mainnet launches at `2027-01-01T00:00:00Z` (`MAINNET_GENESIS_UNIX = 1_798_761_600`) with **all Genesis features enabled**. Ensure Send, Receive, Balance, Stealth V3, shielded pool, key rotation (persisting explicit rotated `account_address`), TOFU handle key-change approval UX, and OpenCL GPU worker support (on both Linux and Windows) work end-to-end without stubbing or de-scoping.
 
 ---

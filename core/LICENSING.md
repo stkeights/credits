@@ -20,9 +20,15 @@ Everything in this repository (`xcr-org/xcr-console`) is free and open-source so
 
 ## Third-party code
 
-This repository compiles with **zero third-party Rust crates**. `Cargo.lock` contains only the 6
-`xcr-console-*` workspace crates together with the 14 rules crates in `protocol/`
-([`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol)) and the 17 runtime/wallet
-crates in `core/` ([`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)), all licensed under
-`Apache-2.0`. `unsafe` code is forbidden in 5 of the 6 console crates and isolated solely to
-`xcr-console-sys` (Win32 console/process FFI and POSIX `termios`/`poll`/`ioctl`/`kill`).
+This repository compiles with **zero third-party Rust crates**. `Cargo.lock` contains **33 packages
+total**, all licensed under `Apache-2.0`:
+
+- **6 console workspace crates:** `xcr-console-sys`, `xcr-console-render`, `xcr-console-node`,
+  `xcr-console-wallet`, `xcr-console-ui`, and `xcr-console`.
+- **14 pinned rules crates** from [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol).
+- **13 pinned runtime/wallet crates** from [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)
+  (out of 18 workspace crates in `xcr-core`).
+
+`unsafe_code = "forbid"` is enforced in 5 of the 6 console crates and isolated solely to
+`xcr-console-sys` (Win32 `kernel32`/`user32` console/process/clipboard FFI and POSIX
+`termios`/`poll`/`ioctl`/`sigaction`/`kill`).

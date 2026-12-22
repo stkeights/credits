@@ -19,6 +19,7 @@ xcr-console/
 ├── Cargo.toml                              6-crate console workspace (zero crates.io deps)
 ├── deny.toml                               cargo-deny supply-chain enforcement
 ├── contrib/repro/xcr-core.rev              pinned 40-hex xcr-core commit SHA
+├── contrib/repro/xcr-protocol.rev          pinned 40-hex xcr-protocol commit SHA
 ├── crates/                                 layer 5, six crates
 │   ├── xcr-console-sys/                    OS terminal/process FFI edge (ONLY crate allowing unsafe)
 │   ├── xcr-console-render/                 palette, ∀ rain backdrop, Canvas, differential ScreenPainter
@@ -37,11 +38,11 @@ Dependencies flow strictly downward: `xcr-console` → `xcr-core` → `xcr-proto
 `xcr-console` → `{xcr-console-ui, xcr-console-wallet, xcr-console-node, xcr-console-render, xcr-console-sys}`.
 
 - `unsafe_code = "forbid"` is set at the workspace level and enforced in 5 of 6 crates.
-- `xcr-console-sys` is the **only** crate in `xcr-console` allowed to contain `unsafe` (Win32 `kernel32` console/process FFI and POSIX `termios`/`poll`/`kill`).
+- `xcr-console-sys` is the **only** crate in `xcr-console` allowed to contain `unsafe` (Win32 `kernel32`/`user32` console/process/clipboard FFI and POSIX `termios`/`poll`/`ioctl`/`sigaction`/`kill`).
 - `[profile.release]` enables `overflow-checks = true`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, and `strip = "symbols"`.
 - All consensus formulas, wire codecs, `XCRWAL02` frame decoders, `XCRSCUR1`/`XCRSEED1`/`XCRWCH01` formats, update-ABI CLI flags, and `unix_o_nofollow()` flags are delegated directly to `xcr-protocol` and `xcr-core` — never duplicated in `xcr-console`.
 
 ## 3. What GitHub Runs
 
-- `.github/workflows/ci.yml`: runs on pushes and pull requests (`ubuntu-22.04`, `windows-latest`, `macos-15`) — toolchain alignment, `contrib/repro/xcr-core.rev` validation, public-IPv4 check, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, and `cargo-deny` (`supply-chain` job).
-- `.github/workflows/build.yml`: runs on `v*` release tags and manual dispatch — verifies Mainnet readiness gates, builds deterministic Linux (`x86_64`, `aarch64`), macOS (`arm64`), and Windows (`x86_64`) archives, runs `self-check` / `release-suite` / `genesis-status`, generates `SHA256SUMS` and `credits-archives.manifest.unsigned`, and attests build provenance.
+- `.github/workflows/ci.yml`: runs on pushes (`main`, `release/**`), pull requests, and `workflow_dispatch` across `ubuntu-22.04`, `windows-latest`, and `macos-15` — verifies `rust-toolchain.toml` alignment with `RUST_TOOLCHAIN = 1.100.0`, `contrib/repro/{xcr-core,xcr-protocol}.rev` == `Cargo.lock`, public-IPv4 check, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`, `cargo test --workspace --locked --offline`, `cargo-deny` (`supply-chain` job), and `mainnet-readiness-advisory` running `xcr-claims report --require-launch`.
+- `.github/workflows/build.yml`: runs on strictly lowercase-only `refs/tags/v*` release tags and `workflow_dispatch` — verifies `contrib/repro/{xcr-core,xcr-protocol}.rev` == `Cargo.lock`, runs the Mainnet readiness gate (`release_wire/authority.rs` + `btc_genesis.rs` + ignored `xcr-core` readiness tests + `xcr-claims report --require-launch`, failing closed on non-testnet `v*` tags), builds deterministic Linux (`x86_64`, `aarch64`), macOS (`arm64`), and Windows (`x86_64`) archives with a bit-for-bit `linux-x86_64` reproducible double-build check, runs `self-check` / `release-suite` / `genesis-status`, signs `xcr-console.exe` in an isolated `sign-windows` Azure Artifact Signing job (failing closed on Mainnet tags), generates `xcr-console-<tag>-SHA256SUMS.txt` and `credits-archives.manifest.unsigned`, and attests build provenance.
