@@ -5363,3 +5363,225 @@ fn rc_core_4f_01_v3_compaction_caps_per_address_candidates_and_prevents_startup_
     }
     let _ = fs::remove_dir_all(&dir_radix);
 }
+
+/// Proves `RC-CORE-5F-01`, `RC-CORE-5F-02`, and `RC-CORE-5F-03`:
+/// 1. (`5F-01` & `5F-02`): When `live_records <= index_cap` (`overflowed_index == false`, e.g.,
+///    production `index_cap = 512_000`) and a live address accumulates `> 2 * 4` (`9`) distinct V3
+///    candidates (with `max_hot = 5` so Pass 1 evicts `K0..K3` out of `hot_map` leaving purged
+///    `K4..K8`), startup MUST still compact (`compacted == true`), trim disk & `disk_index` to
+///    `K0..K3`, AND rebuild `hot_map` so it holds ONLY the surviving first-wins `K0..K3` (zero
+///    purged `K4..K8` entries!), and Startup #2 returns `compacted == false`.
+/// 2. (`5F-03`): During `finalize_compacted_v3_meta_with_tail_merge` (tested for BOTH
+///    `prefix_overflowed == false` AND `prefix_overflowed == true`), prefix + concurrent tail
+///    records enforce the exact `MAX_STEALTH_CANDIDATES_PER_UTXO` (`4`) per-address cap across:
+///    - an address `A` already at `4` keys in prefix (all extra tail keys rejected),
+///    - an address `C` with `2` keys in prefix + `1` duplicate + `5` new tail keys (only first `2`
+///      new keys accepted -> total `4`, duplicate does NOT consume a slot!),
+///    - a brand-new tail address `B` with `7` new tail keys (only first `4` accepted).
+#[test]
+fn rc_core_5f_v3_under_index_cap_compaction_hot_map_rebuild_and_tail_merge_cap() {
+    let cap_per_utxo = xcr_state::disk_formats::MAX_STEALTH_CANDIDATES_PER_UTXO;
+    assert_eq!(cap_per_utxo, 4);
+
+    // --- Part 1 (`RC-CORE-5F-01` & `RC-CORE-5F-02`): under `index_cap` (`overflowed_index == false`) ---
+    let dir1 = fc3_dir("rc5f01_02_under_cap");
+    fs::create_dir_all(&dir1).unwrap();
+    let addr_a = Address::from_bytes([0x51; 32]);
+    let mut live1 = BTreeSet::new();
+    live1.insert(addr_a);
+    for k in 0..9u8 {
+        let key = Hash32::from_bytes([0x60 + k; 32]);
+        stealth_store::append_stealth_v3_meta(
+            &dir1,
+            &addr_a,
+            &key,
+            &[0x10 + k; 16],
+            &[0x20 + k; 32],
+        );
+    }
+    // `index_cap = 512_000 >> 9` so `overflowed_index == false`, and `max_hot = 5` so Pass 1
+    // populates `hot_map = {K4..K8}` and evicts `K0..K3`!
+    let ((hot1, order1, idx1), compacted1) =
+        stealth_store::load_stealth_v3_meta_bounded_with_index_cap_report(
+            &dir1,
+            5,
+            512_000,
+            Some((live1.len() as u64) * (cap_per_utxo as u64)),
+            |a| live1.contains(a),
+        );
+    assert!(
+        compacted1,
+        "RC-CORE-5F-01: V3 candidate flood (9 > 2*4) under index_cap (512_000) MUST trigger startup compaction"
+    );
+    assert_eq!(idx1.len(), cap_per_utxo);
+    assert_eq!(
+        hot1.len(),
+        cap_per_utxo,
+        "RC-CORE-5F-02: hot_map MUST be rebuilt post-compaction even when !overflowed_index"
+    );
+    assert_eq!(order1.len(), cap_per_utxo);
+    for k in 0..9u8 {
+        let ek = (addr_a, Hash32::from_bytes([0x60 + k; 32]));
+        if usize::from(k) < cap_per_utxo {
+            assert_eq!(
+                hot1.get(&ek),
+                Some(&([0x10 + k; 16], vec![0x20 + k; 32])),
+                "RC-CORE-5F-02: surviving first-wins key {k} MUST be present in rebuilt hot_map"
+            );
+            assert!(idx1.contains_key(&ek));
+        } else {
+            assert!(
+                !hot1.contains_key(&ek),
+                "RC-CORE-5F-02: purged excess candidate key {k} MUST NOT linger in hot_map"
+            );
+            assert!(!idx1.contains_key(&ek));
+        }
+    }
+    let (_, compacted2) = stealth_store::load_stealth_v3_meta_bounded_with_index_cap_report(
+        &dir1,
+        5,
+        512_000,
+        Some((live1.len() as u64) * (cap_per_utxo as u64)),
+        |a| live1.contains(a),
+    );
+    assert!(
+        !compacted2,
+        "RC-CORE-5F-01: Startup #2 after under-cap compaction MUST NOT thrash"
+    );
+    let _ = fs::remove_dir_all(&dir1);
+
+    // --- Part 2 (`RC-CORE-5F-03`): prefix + tail merge enforces per-address cap across ALL branches ---
+    for &(index_cap, want_overflow, label) in &[
+        (64usize, false, "no_prefix_overflow"),
+        (7usize, false, "mid_tail_evict_no_overflow"),
+        (6usize, false, "exact_fit_no_overflow"),
+        (3usize, true, "with_prefix_overflow"),
+    ] {
+        let dir2 = fc3_dir(&format!("rc5f03_tail_cap_{label}"));
+        fs::create_dir_all(&dir2).unwrap();
+
+        let addr_full = Address::from_bytes([0x91; 32]);
+        let addr_part = Address::from_bytes([0x92; 32]);
+        let addr_new = Address::from_bytes([0x93; 32]);
+        let mut live2 = BTreeSet::new();
+        live2.insert(addr_full);
+        live2.insert(addr_part);
+
+        // Prefix: `addr_full` gets 4 keys (at cap); `addr_part` gets 2 keys (2 slots left).
+        for k in 0..4u8 {
+            stealth_store::append_stealth_v3_meta(
+                &dir2,
+                &addr_full,
+                &Hash32::from_bytes([0x10 + k; 32]),
+                &[0x10 + k; 16],
+                &[0x10 + k; 20],
+            );
+        }
+        for k in 0..2u8 {
+            stealth_store::append_stealth_v3_meta(
+                &dir2,
+                &addr_part,
+                &Hash32::from_bytes([0x20 + k; 32]),
+                &[0x20 + k; 16],
+                &[0x20 + k; 20],
+            );
+        }
+        let snap_v = fs::metadata(dir2.join(stealth_store::STEALTH_V3_META_FILE))
+            .unwrap()
+            .len();
+        let pre = stealth_store::compact_stealth_v3_meta_prefix_to_tmp(
+            &dir2,
+            snap_v,
+            index_cap,
+            3,
+            |a| live2.contains(a),
+        )
+        .expect("prefix compact");
+        assert_eq!(pre.prefix_overflowed, want_overflow);
+
+        // Concurrent tail appends while background compaction ran:
+        // - `addr_full`: 6 excess new keys (ALL 6 must be rejected!)
+        // - `addr_part`: 1 duplicate of K0 (must NOT consume a slot!) + 5 new keys K2..K6 (only K2, K3 accepted!)
+        // - `addr_new`: 7 brand-new keys K0..K6 (only K0..K3 accepted!)
+        live2.insert(addr_new);
+        for k in 4..10u8 {
+            stealth_store::append_stealth_v3_meta(
+                &dir2,
+                &addr_full,
+                &Hash32::from_bytes([0x10 + k; 32]),
+                &[0xee; 16],
+                &[0xee; 20],
+            );
+        }
+        stealth_store::append_stealth_v3_meta(
+            &dir2,
+            &addr_part,
+            &Hash32::from_bytes([0x20; 32]),
+            &[0xff; 16],
+            b"DUP-PART-K0-POISON!!",
+        );
+        for k in 2..7u8 {
+            stealth_store::append_stealth_v3_meta(
+                &dir2,
+                &addr_part,
+                &Hash32::from_bytes([0x20 + k; 32]),
+                &[0x20 + k; 16],
+                &[0x20 + k; 20],
+            );
+        }
+        for k in 0..7u8 {
+            stealth_store::append_stealth_v3_meta(
+                &dir2,
+                &addr_new,
+                &Hash32::from_bytes([0x30 + k; 32]),
+                &[0x30 + k; 16],
+                &[0x30 + k; 20],
+            );
+        }
+
+        let _ = stealth_store::finalize_compacted_v3_meta_with_tail_merge(
+            &dir2,
+            pre.tmp_path,
+            snap_v,
+            pre.write_offset,
+            pre.index,
+            index_cap,
+            pre.prefix_overflowed,
+            |a| live2.contains(a),
+        )
+        .expect("finalize tail merge");
+
+        let final_v = stealth_store::load_stealth_v3_meta(&dir2);
+        assert_eq!(
+            final_v.len(),
+            3 * cap_per_utxo,
+            "RC-CORE-5F-03 ({label}): finalized file must hold exact 4 entries per address (12 total)"
+        );
+        for k in 0..10u8 {
+            assert_eq!(
+                final_v.contains_key(&(addr_full, Hash32::from_bytes([0x10 + k; 32]))),
+                k < 4,
+                "RC-CORE-5F-03 ({label}): addr_full key {k}"
+            );
+        }
+        for k in 0..7u8 {
+            let ek = (addr_part, Hash32::from_bytes([0x20 + k; 32]));
+            assert_eq!(
+                final_v.contains_key(&ek),
+                k < 4,
+                "RC-CORE-5F-03 ({label}): addr_part key {k}"
+            );
+            if k == 0 {
+                assert_eq!(final_v.get(&ek), Some(&([0x20; 16], vec![0x20; 20])));
+            }
+        }
+        for k in 0..7u8 {
+            assert_eq!(
+                final_v.contains_key(&(addr_new, Hash32::from_bytes([0x30 + k; 32]))),
+                k < 4,
+                "RC-CORE-5F-03 ({label}): addr_new key {k}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir2);
+    }
+}

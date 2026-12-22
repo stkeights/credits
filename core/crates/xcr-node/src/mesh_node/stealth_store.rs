@@ -2629,9 +2629,12 @@ pub(super) fn load_stealth_v3_meta_bounded_with_index_cap_report(
         let _ = f.set_len(clean_len);
         let _ = f.sync_data();
     }
+    // [RC-CORE-5F-01]: Check `max_live_unique` unconditionally (even when `!overflowed_index`),
+    // because `disk_index` is keyed by `(Address, Hash32)` and a candidate flood up to
+    // `MAX_STEALTH_V3_META_DISK_INDEX` (`512,000`) can sit entirely below `index_cap` while
+    // exceeding `2 * live_utxos * MAX_STEALTH_CANDIDATES_PER_UTXO`.
     let mut needs_compact = clean_len > live_bytes.saturating_mul(2)
-        || (overflowed_index
-            && max_live_unique.is_some_and(|m| live_records > m.saturating_mul(2)));
+        || max_live_unique.is_some_and(|m| live_records > m.saturating_mul(2));
     let mut hot_repaired = false;
     if !needs_compact && overflowed_index && !hot_offsets.is_empty() {
         hot_repaired = true;
@@ -2646,36 +2649,38 @@ pub(super) fn load_stealth_v3_meta_bounded_with_index_cap_report(
     {
         compacted = true;
         disk_index = refreshed_index;
-        if overflowed_index {
-            hot_map.clear();
-            hot_order.clear();
-            if let Ok(cf) = xcr_durable_fs::open_regular_nofollow(&path) {
-                let mut cr = BufReader::new(cf);
-                let mut chdr = [0u8; STEALTH_V3_META_HEADER_BYTES];
-                while cr.read_exact(&mut chdr).is_ok() {
-                    let out_len = u16::from_le_bytes([chdr[80], chdr[81]]) as usize;
-                    if out_len > xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES {
-                        break;
-                    }
-                    let mut out_ct = vec![0u8; out_len];
-                    if cr.read_exact(&mut out_ct).is_err() {
-                        break;
-                    }
-                    let mut ab = [0u8; 32];
-                    ab.copy_from_slice(&chdr[..32]);
-                    let mut kb = [0u8; 32];
-                    kb.copy_from_slice(&chdr[32..64]);
-                    let mut jt = [0u8; 16];
-                    jt.copy_from_slice(&chdr[64..80]);
-                    let entry_key = (Address::from_bytes(ab), Hash32::from_bytes(kb));
-                    if hot_map.len() >= cap
-                        && let Some(evict) = hot_order.pop_front()
-                    {
-                        hot_map.remove(&evict);
-                    }
-                    hot_map.insert(entry_key, (jt, out_ct));
-                    hot_order.push_back(entry_key);
+        // [RC-CORE-5F-02]: Always rebuild `hot_map` / `hot_order` from the freshly compacted file
+        // (even when `!overflowed_index`), because V3 compaction enforces the per-address
+        // `MAX_STEALTH_CANDIDATES_PER_UTXO` cap and can evict excess candidates that Pass 1
+        // inserted into `hot_map`.
+        hot_map.clear();
+        hot_order.clear();
+        if let Ok(cf) = xcr_durable_fs::open_regular_nofollow(&path) {
+            let mut cr = BufReader::new(cf);
+            let mut chdr = [0u8; STEALTH_V3_META_HEADER_BYTES];
+            while cr.read_exact(&mut chdr).is_ok() {
+                let out_len = u16::from_le_bytes([chdr[80], chdr[81]]) as usize;
+                if out_len > xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES {
+                    break;
                 }
+                let mut out_ct = vec![0u8; out_len];
+                if cr.read_exact(&mut out_ct).is_err() {
+                    break;
+                }
+                let mut ab = [0u8; 32];
+                ab.copy_from_slice(&chdr[..32]);
+                let mut kb = [0u8; 32];
+                kb.copy_from_slice(&chdr[32..64]);
+                let mut jt = [0u8; 16];
+                jt.copy_from_slice(&chdr[64..80]);
+                let entry_key = (Address::from_bytes(ab), Hash32::from_bytes(kb));
+                if hot_map.len() >= cap
+                    && let Some(evict) = hot_order.pop_front()
+                {
+                    hot_map.remove(&evict);
+                }
+                hot_map.insert(entry_key, (jt, out_ct));
+                hot_order.push_back(entry_key);
             }
         }
     } else if needs_compact && overflowed_index && !hot_repaired && !hot_offsets.is_empty() {
@@ -2896,18 +2901,19 @@ pub(super) fn finalize_compacted_v3_meta_with_tail_merge(
             ));
         }
         if current_len > snapshot_len {
-            // [RC-CORE-2B-03]: When the compacted prefix overflowed `index_cap` (or `new_index`
-            // is at cap), collect the small set of live candidate tail keys not already in
-            // `new_index` and stream-scan `tmp_path` once (O(|candidate_tail_keys|) RAM) to find
-            // any key that already has a first-wins record in `tmp_path`.
+            // [RC-CORE-2B-03] & [RC-CORE-5F-03]: Pre-scan live tail records in `O(|tail|)` RAM
+            // to collect `candidate_tail_addrs` (for exact prefix + tail
+            // `MAX_STEALTH_CANDIDATES_PER_UTXO` capping) and `candidate_tail_keys` (for first-wins
+            // prefix deduplication when `prefix_overflowed || new_index.len() >= cap`).
             let mut already_in_prefix: BTreeSet<(Address, Hash32)> = BTreeSet::new();
-            if prefix_overflowed || new_index.len() >= cap {
+            let mut per_addr_counts: BTreeMap<Address, u8> = BTreeMap::new();
+            let mut candidate_tail_addrs: BTreeSet<Address> = BTreeSet::new();
+            let mut candidate_tail_keys: BTreeSet<(Address, Hash32)> = BTreeSet::new();
+            {
                 src.seek(SeekFrom::Start(snapshot_len))?;
                 let mut cand_reader = BufReader::new(&mut src);
-                let mut candidate_tail_keys: BTreeSet<(Address, Hash32)> = BTreeSet::new();
                 let mut scan_off = snapshot_len;
                 let mut hdr = [0u8; STEALTH_V3_META_HEADER_BYTES];
-                let mut skip_buf = Vec::new();
                 loop {
                     if scan_off.saturating_add(STEALTH_V3_META_HEADER_BYTES as u64) > current_len {
                         break;
@@ -2922,8 +2928,7 @@ pub(super) fn finalize_compacted_v3_meta_with_tail_merge(
                     {
                         break;
                     }
-                    skip_buf.resize(out_len, 0);
-                    if cand_reader.read_exact(&mut skip_buf).is_err() {
+                    if cand_reader.seek_relative(out_len as i64).is_err() {
                         break;
                     }
                     scan_off = scan_off.saturating_add(rec_len);
@@ -2932,16 +2937,22 @@ pub(super) fn finalize_compacted_v3_meta_with_tail_merge(
                     let mut kb = [0u8; 32];
                     kb.copy_from_slice(&hdr[32..64]);
                     let addr = Address::from_bytes(ab);
-                    let entry_key = (addr, Hash32::from_bytes(kb));
-                    if is_live(&addr) && !new_index.contains_key(&entry_key) {
-                        candidate_tail_keys.insert(entry_key);
+                    if is_live(&addr) {
+                        candidate_tail_addrs.insert(addr);
+                        let entry_key = (addr, Hash32::from_bytes(kb));
+                        if !new_index.contains_key(&entry_key) {
+                            candidate_tail_keys.insert(entry_key);
+                        }
                     }
                 }
-                if !candidate_tail_keys.is_empty() {
+            }
+            if !candidate_tail_addrs.is_empty() {
+                if prefix_overflowed || new_index.len() >= cap {
                     let tmp_read = xcr_durable_fs::open_regular_nofollow(&tmp_path)?;
                     let tmp_len = tmp_read.metadata()?.len().min(write_offset);
                     let mut tmp_reader = BufReader::new(tmp_read);
                     let mut tmp_off = 0u64;
+                    let mut hdr = [0u8; STEALTH_V3_META_HEADER_BYTES];
                     while tmp_off.saturating_add(STEALTH_V3_META_HEADER_BYTES as u64) <= tmp_len {
                         if tmp_reader.read_exact(&mut hdr).is_err() {
                             break;
@@ -2953,21 +2964,36 @@ pub(super) fn finalize_compacted_v3_meta_with_tail_merge(
                         {
                             break;
                         }
-                        skip_buf.resize(out_len, 0);
-                        if tmp_reader.read_exact(&mut skip_buf).is_err() {
+                        if tmp_reader.seek_relative(out_len as i64).is_err() {
                             break;
                         }
                         tmp_off = tmp_off.saturating_add(rec_len);
                         let mut ab = [0u8; 32];
                         ab.copy_from_slice(&hdr[..32]);
-                        let mut kb = [0u8; 32];
-                        kb.copy_from_slice(&hdr[32..64]);
-                        let entry_key = (Address::from_bytes(ab), Hash32::from_bytes(kb));
-                        if candidate_tail_keys.contains(&entry_key) {
-                            already_in_prefix.insert(entry_key);
-                            if already_in_prefix.len() == candidate_tail_keys.len() {
-                                break;
+                        let addr = Address::from_bytes(ab);
+                        if candidate_tail_addrs.contains(&addr) {
+                            let count = per_addr_counts.entry(addr).or_insert(0);
+                            *count = count.saturating_add(1);
+                            let mut kb = [0u8; 32];
+                            kb.copy_from_slice(&hdr[32..64]);
+                            let entry_key = (addr, Hash32::from_bytes(kb));
+                            if candidate_tail_keys.contains(&entry_key) {
+                                already_in_prefix.insert(entry_key);
                             }
+                        }
+                    }
+                } else {
+                    // `!prefix_overflowed && new_index.len() < cap`: `new_index` holds 100% of
+                    // live prefix records, so seed `per_addr_counts` BEFORE the tail loop mutates
+                    // `new_index` via FIFO eviction.
+                    for &addr in &candidate_tail_addrs {
+                        let existing = new_index
+                            .range((addr, Hash32::ZERO)..=(addr, Hash32::from_bytes([0xff; 32])))
+                            .count()
+                            .min(MAX_STEALTH_CANDIDATES_PER_UTXO)
+                            as u8;
+                        if existing > 0 {
+                            per_addr_counts.insert(addr, existing);
                         }
                     }
                 }
@@ -3017,10 +3043,14 @@ pub(super) fn finalize_compacted_v3_meta_with_tail_merge(
                     || new_index.contains_key(&entry_key)
                     || already_in_prefix.contains(&entry_key)
                     || seen_in_tail.contains(&entry_key)
+                    || usize::from(per_addr_counts.get(&addr).copied().unwrap_or(0))
+                        >= MAX_STEALTH_CANDIDATES_PER_UTXO
                 {
                     continue;
                 }
                 seen_in_tail.insert(entry_key);
+                let count = per_addr_counts.entry(addr).or_insert(0);
+                *count = count.saturating_add(1);
                 let rec_offset = write_offset;
                 writer.write_all(&hdr)?;
                 writer.write_all(&out_buf)?;
