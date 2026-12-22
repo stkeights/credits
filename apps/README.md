@@ -17,7 +17,7 @@ xcr-mobile/
 
 ## Build
 
-You need Rust 1.88 or later.
+You need Rust 1.100.0 or later.
 
 ```sh
 # Shared engine
@@ -43,7 +43,7 @@ cargo test --workspace
 cargo deny check advisories bans sources
 ```
 
-`.github/workflows/` runs shared, Android and iOS jobs (manual `workflow_dispatch` while Actions minutes are conserved).
+`.github/workflows/` (`ci-shared.yml`, `ci-android.yml`, `ci-ios.yml`) runs shared, Android and iOS jobs on `push` (`main`, `release/**`), `pull_request`, and `workflow_dispatch`.
 
 ## Documentation
 
