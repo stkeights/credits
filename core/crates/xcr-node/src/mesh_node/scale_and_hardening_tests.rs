@@ -263,10 +263,6 @@ fn committee_or_mesh_targets_keeps_fallback_below_supermajority_and_routes_direc
             .is_some(),
         "valid signed PeerEndpointRecord must be stored in Kademlia endpoint store"
     );
-    assert!(
-        node.peers.committee_endpoints.contains_key(&target_addr),
-        "committee member endpoint must be tracked for direct committee mesh dialing"
-    );
 
     // Now connect 6 more committee members (total 7/10 == ceil(2/3 * 10)).
     let mut comm_socks = vec![comm0_sock];

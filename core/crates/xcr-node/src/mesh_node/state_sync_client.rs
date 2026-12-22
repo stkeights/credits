@@ -1019,9 +1019,10 @@ impl InFlightWanSync {
                 return SyncProgress::OverLimit;
             }
         }
-        // Immediate per-page Merkle inclusion verification (`C-25`): whenever a peer attaches a
-        // `SnapshotPageProof` (or a manifest root/table is pinned), verify `verify_page_with_proof`
-        // BEFORE buffering or absorbing ANY item into RAM or staging SSTs!
+        // Immediate per-page Merkle inclusion verification (`C-25`, `DA-C3 F-10`): whenever a
+        // manifest root is already pinned, REQUIRE a valid trailing `SnapshotPageProof` on EVERY
+        // page (rejecting proof-omitting malicious mirrors immediately with `OverLimit` before
+        // absorbing ANY item into RAM or staging SSTs!).
         if let Some((manifest_root, proof)) = attached_proof {
             if proof.page_count != self.total_pages || proof.page_index != page {
                 return SyncProgress::OverLimit;
@@ -1038,6 +1039,8 @@ impl InFlightWanSync {
             if !self.verify_page_with_proof(page, &items, &proof) {
                 return SyncProgress::OverLimit;
             }
+        } else if self.page_manifest_root.is_some() {
+            return SyncProgress::OverLimit;
         }
         if let Some(manifest) = &self.page_manifest
             && !manifest.verify_page(page, &items)

@@ -791,16 +791,30 @@ pub fn wal_lock_path(wal_path: &Path) -> PathBuf {
 /// exclusive OS file lock (`13 H-02`). Returns `io::ErrorKind::WouldBlock` when another live
 /// writer or maintenance tool already holds the lock.
 pub(crate) fn open_and_lock_exclusively(lock_path: &Path) -> io::Result<File> {
-    if let Ok(meta) = fs::symlink_metadata(lock_path)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "refusing to acquire WAL lock on non-regular/symlink path {}",
-                lock_path.display()
-            ),
-        ));
+    match xcr_durable_fs::is_symlink_or_reparse(lock_path) {
+        Ok(true) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to acquire WAL lock on symbolic link or reparse point {}",
+                    lock_path.display()
+                ),
+            ));
+        }
+        Ok(false) => {
+            let meta = fs::symlink_metadata(lock_path)?;
+            if !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to acquire WAL lock on non-regular path {}",
+                        lock_path.display()
+                    ),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
@@ -821,9 +835,7 @@ pub(crate) fn open_and_lock_exclusively(lock_path: &Path) -> io::Result<File> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000): refuse following symlinks/junctions.
-        opts.custom_flags(0x0020_0000);
+        xcr_durable_fs::open_options_nofollow(&mut opts);
     }
     let lock_file = opts.open(lock_path)?;
     let opened = lock_file.metadata()?;
@@ -835,6 +847,20 @@ pub(crate) fn open_and_lock_exclusively(lock_path: &Path) -> io::Result<File> {
                 lock_path.display()
             ),
         ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if (opened.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "WAL lock path {} is a Windows reparse point",
+                    lock_path.display()
+                ),
+            ));
+        }
     }
     #[cfg(unix)]
     {
@@ -891,24 +917,7 @@ pub(crate) fn wal_backup_path(wal_path: &Path) -> PathBuf {
 /// `wal_path` is intact (`13 H-06`).
 pub(crate) fn recover_wal_backup_if_missing(wal_path: &Path) -> io::Result<()> {
     let bak = wal_backup_path(wal_path);
-    let bak_len = match fs::symlink_metadata(&bak) {
-        Ok(meta) if meta.file_type().is_file() => meta.len(),
-        Ok(_) => return Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let wal_len = match fs::symlink_metadata(wal_path) {
-        Ok(meta) if meta.file_type().is_file() => Some(meta.len()),
-        Ok(_) => return Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
-    if wal_len.is_none_or(|len| len == 0) && bak_len >= WAL_MAGIC.len() as u64 {
-        xcr_durable_fs::rename_durably(&bak, wal_path)?;
-    } else if wal_len.is_some_and(|len| len >= WAL_MAGIC.len() as u64) {
-        let _ = fs::remove_file(&bak);
-        let _ = xcr_durable_fs::sync_parent_dir(wal_path);
-    }
+    let _ = xcr_durable_fs::recover_backup_if_missing(wal_path, &bak, WAL_MAGIC.len() as u64)?;
     Ok(())
 }
 
@@ -1406,16 +1415,11 @@ impl PersistentLedger {
         // `13 H-06`: Restore `<wal_path>.bak` if a Windows mid-swap crash left `wal_path` absent.
         recover_wal_backup_if_missing(&wal_path)?;
 
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&wal_path)?;
+        let mut file = xcr_durable_fs::open_or_create_rw_nofollow(&wal_path)?;
 
         // A seal's records are one group. Finish or roll back a group a crash left half written
         // before any frame of it is replayed.
-        if group_pending_path(&wal_path).exists() {
+        if fs::symlink_metadata(group_pending_path(&wal_path)).is_ok() {
             recover_pending_group(&wal_path, &mut file)?;
         }
 
@@ -1478,7 +1482,7 @@ impl PersistentLedger {
             Err(e) => return Err(e),
         }
 
-        let mut file = OpenOptions::new().read(true).write(true).open(&wal_path)?;
+        let mut file = xcr_durable_fs::open_rw_nofollow(&wal_path)?;
         let file_len = file.metadata()?.len();
         let unrecoverable_parity = parity_err
             .as_ref()
@@ -3418,11 +3422,14 @@ fn unlink_pending_durably(pending: &Path, wal_path: &Path) -> io::Result<()> {
 /// backwards-supported.
 fn recover_pending_group(wal_path: &Path, file: &mut File) -> io::Result<()> {
     let pending = group_pending_path(wal_path);
-    let raw = match fs::read(&pending) {
-        Ok(raw) => raw,
+    let mut pending_file = match xcr_durable_fs::open_regular_nofollow(&pending) {
+        Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
+    let mut raw = Vec::new();
+    pending_file.read_to_end(&mut raw)?;
+    drop(pending_file);
     let wal_len = file.metadata()?.len();
 
     if raw.starts_with(&WAL_PENDING_V2_MAGIC) {

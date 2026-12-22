@@ -273,7 +273,7 @@ pub fn write_wal_parity_sidecar_v3(wal_path: &Path) -> io::Result<()> {
 }
 
 fn write_wal_parity_sidecar_inner(wal_path: &Path, force_v3: bool) -> io::Result<()> {
-    let mut wal_file = File::open(wal_path)?;
+    let mut wal_file = xcr_durable_fs::open_regular_nofollow(wal_path)?;
     let total_len = wal_file.metadata()?.len();
     let wal_digest = stream_file_sha256(&mut wal_file, total_len)?;
 
@@ -369,14 +369,14 @@ fn write_wal_parity_sidecar_inner(wal_path: &Path, force_v3: bool) -> io::Result
 /// sidecars. Returns the number of healed sectors.
 pub fn verify_and_heal_wal_file(wal_path: &Path) -> io::Result<usize> {
     let sidecar = parity_sidecar_path(wal_path);
-    let mut sidecar_file = match File::open(&sidecar) {
+    let mut sidecar_file = match xcr_durable_fs::open_regular_nofollow(&sidecar) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
     };
     let header = read_and_verify_parity_header(&mut sidecar_file)?;
 
-    let mut wal_file = File::open(wal_path)?;
+    let mut wal_file = xcr_durable_fs::open_regular_nofollow(wal_path)?;
     let wal_len = wal_file.metadata()?.len();
     if wal_len != header.wal_len {
         return Ok(0);

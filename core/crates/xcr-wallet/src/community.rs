@@ -52,6 +52,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::path::Path;
 
 use crate::node_rpc::rpc_call;
 use xcr_consensus::{NetworkProfile, RuleSchedule};
@@ -682,14 +683,42 @@ impl HeldStatus {
     }
 }
 
-/// Parses a held payment's recipient: a full payable address (`address:…` or 64 hex), which may
-/// not be registered yet, or an @handle / short address of a registered one.
+/// Parses a held payment's recipient: a full payable address (`address:…`), which may
+/// not be registered yet, or a registered `@handle.xcr`.
 pub fn held_payment_recipient(text: &str, node_addr: SocketAddr) -> io::Result<Address> {
     let t = text.trim();
     if let Some(addr) = xcr_crypto::parse_payable_address(t) {
         return Ok(addr);
     }
     cli_resolve_account_address(t, node_addr)
+}
+
+/// Seed-scoped variant of [`held_payment_recipient`] isolating duress decoy `.handlepins` TOFU
+/// storage from the primary wallet (`DA-C4-04`).
+pub fn held_payment_recipient_for_seed(
+    seed: &[u8; 32],
+    wallet_path: Option<&Path>,
+    text: &str,
+    node_addr: SocketAddr,
+) -> io::Result<Address> {
+    let t = text.trim();
+    if let Some(addr) = xcr_crypto::parse_payable_address(t) {
+        return Ok(addr);
+    }
+    cli_resolve_account_address_for_seed(seed, wallet_path, t, node_addr)
+}
+
+/// Wallet-scoped variant of [`held_payment_recipient`] (`DA-C4-04`).
+pub fn held_payment_recipient_for_wallet(
+    wallet_path: Option<&Path>,
+    text: &str,
+    node_addr: SocketAddr,
+) -> io::Result<Address> {
+    let t = text.trim();
+    if let Some(addr) = xcr_crypto::parse_payable_address(t) {
+        return Ok(addr);
+    }
+    crate::transfers::cli_resolve_account_address_for_wallet(wallet_path, t, node_addr)
 }
 
 /// Holds `amount` for `recipient` until they claim it; refundable by the sender after

@@ -37,11 +37,15 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use xcr_crypto::custody_codecs::sidecars::{
+    AccountBindingRecord, decode_account_binding, encode_account_binding,
+};
 use xcr_crypto::domain_hash;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, EpochId, Hash32};
+use xcr_sdk::terminal_sanitize::sanitize_terminal_text;
 use xcr_sdk::{WatchOnlyDescriptor, WatchedStealthReceipt};
 use xcr_state::{StateLeaf, verify_account_inclusion_proof};
 
@@ -76,21 +80,140 @@ pub struct WatchAuditReport {
     pub stealth_outputs: Vec<WatchedStealthReceipt>,
 }
 
+/// Companion `XCRABND1` sidecar (`<watch_file>.account`) storing the explicit persistent
+/// canonical `account_address` when a watch-only file tracks a rotated account (`DA-C4-06`,
+/// matching `xcr-console`'s `<wallet>.watch.account`).
+pub fn watch_rotated_account_path(watch_file: &Path) -> PathBuf {
+    let mut os = watch_file.as_os_str().to_owned();
+    os.push(".account");
+    PathBuf::from(os)
+}
+
+/// Parses a `xcrwatch1:<hex>` URI with optional `?account=address:...` rotated-account query
+/// parameter (`DA-C4-06`, matching `xcr-console` parity), returning
+/// `(descriptor_with_effective_address, rotated_account_override)`.
+pub fn parse_watch_descriptor_uri(
+    descriptor_uri: &str,
+) -> io::Result<(WatchOnlyDescriptor, Option<Address>)> {
+    let trimmed = descriptor_uri.trim();
+    let (base_uri, query_opt) = match trimmed.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (trimmed, None),
+    };
+    let mut desc = WatchOnlyDescriptor::decode_uri(base_uri)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    if let Some(ref handle) = desc.handle_hint
+        && sanitize_terminal_text(handle) != *handle
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "watch-only descriptor handle contains unsafe control or BiDi characters",
+        ));
+    }
+    let mut rotated_override = None;
+    if let Some(query) = query_opt {
+        if sanitize_terminal_text(query) != query {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "watch-only descriptor query contains unsafe control or BiDi characters",
+            ));
+        }
+        let raw_account = query.strip_prefix("account=").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported watch-only descriptor query parameter (expected ?account=address:...)",
+            )
+        })?;
+        if raw_account.contains('&') || raw_account.contains('?') || raw_account.contains('#') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "watch-only descriptor query must contain only a single account parameter",
+            ));
+        }
+        let rotated_addr = xcr_crypto::parse_payable_address(raw_account).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid rotated account address in watch-only descriptor query",
+            )
+        })?;
+        if rotated_addr == Address::default() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rotated account address in watch-only descriptor cannot be all-zero",
+            ));
+        }
+        if rotated_addr != desc.account_address {
+            desc.account_address = rotated_addr;
+            rotated_override = Some(rotated_addr);
+        }
+    }
+    Ok((desc, rotated_override))
+}
+
+/// Loads `watch_file` (`XCRWCH01`) plus any persisted `<watch_file>.account` (`XCRABND1`) rotated
+/// account binding sidecar (`DA-C4-06`), failing closed on corruption or permission errors.
+pub fn load_watch_descriptor_with_rotated_account(
+    watch_file: &Path,
+) -> io::Result<(WatchOnlyDescriptor, Option<Address>)> {
+    let mut desc = WatchOnlyDescriptor::load_watch_file(watch_file)?;
+    let rotated_path = watch_rotated_account_path(watch_file);
+    let mut rotated_override = None;
+    match xcr_secrets::owner_only::read_owner_only_file(&rotated_path) {
+        Ok(raw) => {
+            let rec = decode_account_binding(&raw).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "watch-only rotated account binding (.watch.account) is corrupt",
+                )
+            })?;
+            if rec.account_address == Address::default() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "watch-only rotated account binding (.watch.account) has all-zero address",
+                ));
+            }
+            if rec.account_address != desc.account_address {
+                rotated_override = Some(rec.account_address);
+                desc.account_address = rec.account_address;
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok((desc, rotated_override))
+}
+
 /// Exports a non-spending `xcrwatch1:...` descriptor URI for `wallet_path` on the active CLI
 /// network, optionally embedding a trimmed lowercase `@name.xcr` handle hint (honoring any
-/// persisted rotated account binding, `C-30b`).
+/// persisted rotated account binding by emitting `?account=address:...` with the active rotated
+/// public key when `active_addr != active_pubkey.to_address()`, `C-30b`, `DA-C4-06`).
 pub fn cli_export_watch_descriptor(
     wallet_path: &WalletFile,
     handle_hint: Option<&str>,
 ) -> io::Result<String> {
     let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
-    let (active_addr, _, _) = crate::key_change::active_account_for_wallet(
+    let (active_addr, active_kp, _) = crate::key_change::active_account_for_wallet(
         (!role.is_decoy()).then_some(wallet_path.path()),
         seed.as_bytes(),
     );
-    let mut desc = WatchOnlyDescriptor::from_master_seed(seed.as_bytes(), handle_hint);
-    desc.account_address = active_addr;
-    Ok(desc.encode_uri())
+    let base_from_seed = WatchOnlyDescriptor::from_master_seed(seed.as_bytes(), handle_hint);
+    let active_pk = active_kp.public_key();
+    let pk_genesis_addr = active_pk.to_address();
+    let base_desc = WatchOnlyDescriptor {
+        account_address: pk_genesis_addr,
+        account_pubkey: active_pk,
+        stealth_view_key: base_from_seed.stealth_view_key,
+        handle_hint: base_from_seed.handle_hint,
+    };
+    let base_uri = base_desc.encode_uri();
+    if pk_genesis_addr == active_addr {
+        Ok(base_uri)
+    } else {
+        Ok(format!(
+            "{base_uri}?account={}",
+            xcr_crypto::format_payable_address(&active_addr)
+        ))
+    }
 }
 
 /// In-memory seed variant of [`cli_export_watch_descriptor`].
@@ -98,15 +221,41 @@ pub fn cli_export_watch_descriptor_with_seed(seed: &[u8; 32], handle_hint: Optio
     WatchOnlyDescriptor::from_master_seed(seed, handle_hint).encode_uri()
 }
 
-/// Validates a `xcrwatch1:...` descriptor URI and persists it to `watch_file` (`XCRWCH01` header)
-/// with owner-only file permissions.
+/// Validates a `xcrwatch1:...` descriptor URI (including optional `?account=address:...` for
+/// rotated accounts, `DA-C4-06`) and persists it to `watch_file` (`XCRWCH01` header) plus
+/// `<watch_file>.account` (`XCRABND1`) when rotated, with owner-only file permissions.
 pub fn cli_import_watch_descriptor(
     watch_file: &Path,
     descriptor_uri: &str,
 ) -> io::Result<WatchOnlyDescriptor> {
-    let desc = WatchOnlyDescriptor::decode_uri(descriptor_uri)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    desc.save_watch_file(watch_file)?;
+    let (desc, rotated_override) = parse_watch_descriptor_uri(descriptor_uri)?;
+    let mut base_desc = desc.clone();
+    base_desc.account_address = desc.account_pubkey.to_address();
+    base_desc.save_watch_file(watch_file)?;
+    let rotated_path = watch_rotated_account_path(watch_file);
+    if let Some(rotated_addr) = rotated_override {
+        let rec = AccountBindingRecord {
+            account_address: rotated_addr,
+            active_scheme: desc.account_pubkey.scheme,
+            generation: 1,
+        };
+        let encoded = encode_account_binding(&rec).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "unsupported rotated watch-only account scheme {:?}",
+                    desc.account_pubkey.scheme
+                ),
+            )
+        })?;
+        xcr_secrets::owner_only::write_owner_only_file(&rotated_path, &encoded)?;
+    } else {
+        match std::fs::remove_file(&rotated_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
     Ok(desc)
 }
 
@@ -146,6 +295,7 @@ fn derive_watch_pin_key(desc: &WatchOnlyDescriptor) -> xcr_crypto::ZeroizingSeed
     xcr_crypto::ZeroizingSeed::new(key)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_remote_watch_balance_against_root(
     watch_file: &Path,
     desc: &WatchOnlyDescriptor,
@@ -154,15 +304,42 @@ fn verify_remote_watch_balance_against_root(
     state_root: Hash32,
     max_supply: Amount,
     expected_key_record_commitment: Option<Hash32>,
+    persist_root_pin: bool,
+) -> io::Result<(Amount, u64)> {
+    verify_remote_watch_balance_against_root_for_pin_peer(
+        watch_file,
+        desc,
+        node_addr,
+        node_addr,
+        epoch,
+        state_root,
+        max_supply,
+        expected_key_record_commitment,
+        persist_root_pin,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_remote_watch_balance_against_root_for_pin_peer(
+    watch_file: &Path,
+    desc: &WatchOnlyDescriptor,
+    node_addr: SocketAddr,
+    pin_peer: SocketAddr,
+    epoch: EpochId,
+    state_root: Hash32,
+    max_supply: Amount,
+    expected_key_record_commitment: Option<Hash32>,
+    persist_root_pin: bool,
 ) -> io::Result<(Amount, u64)> {
     let pin_key = derive_watch_pin_key(desc);
     // Read-only monotonic check BEFORE proof verification so a rogue node sending
-    // `EpochId(u64::MAX)` with a forged proof can never brick `<watch>.rootpin` (`16 H-01`).
+    // `EpochId(u64::MAX)` with a forged proof can never brick `<watch>.rootpin` (`16 H-01`,
+    // `IFR-05`).
     check_monotonic_root_pin(
         watch_file,
         pin_key.as_bytes(),
         cli_network(),
-        node_addr,
+        pin_peer,
         epoch,
         state_root,
     )?;
@@ -232,16 +409,136 @@ fn verify_remote_watch_balance_against_root(
             "SECURITY ALERT: remote node returned forged Account balance failing Merkle proof!",
         ));
     }
-    // Persist the monotonic root pin ONLY AFTER Merkle proof verification succeeds (`16 H-01`).
-    enforce_monotonic_root_pin(
+    // `IFR-05` / `DA-C4-06`: NEVER persist `<watch>.rootpin` from uncertified `GetStatus` calls.
+    // Only cryptographically certified Suite-`0x04` checkpoints pass `persist_root_pin == true`.
+    if persist_root_pin {
+        enforce_monotonic_root_pin(
+            watch_file,
+            pin_key.as_bytes(),
+            cli_network(),
+            pin_peer,
+            epoch,
+            state_root,
+        )?;
+    }
+    Ok((balance, nonce))
+}
+
+fn verify_remote_watch_balance_with_light_client(
+    watch_file: &Path,
+    desc: &WatchOnlyDescriptor,
+    node_addr: SocketAddr,
+    light_client: &xcr_sdk::MobileLightClient,
+    expected_key_record_commitment: Option<Hash32>,
+    persist_root_pin: bool,
+) -> io::Result<(Amount, u64, Amount)> {
+    verify_remote_watch_balance_with_light_client_for_pin_peer(
+        watch_file,
+        desc,
+        node_addr,
+        node_addr,
+        light_client,
+        expected_key_record_commitment,
+        persist_root_pin,
+    )
+}
+
+fn verify_remote_watch_balance_with_light_client_for_pin_peer(
+    watch_file: &Path,
+    desc: &WatchOnlyDescriptor,
+    node_addr: SocketAddr,
+    pin_peer: SocketAddr,
+    light_client: &xcr_sdk::MobileLightClient,
+    expected_key_record_commitment: Option<Hash32>,
+    persist_root_pin: bool,
+) -> io::Result<(Amount, u64, Amount)> {
+    let epoch = light_client.latest_epoch;
+    let state_root = light_client.latest_state_root;
+    if state_root == Hash32::ZERO {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SECURITY ALERT: refusing certified watch audit against all-zero MobileLightClient state_root",
+        ));
+    }
+    let pin_key = derive_watch_pin_key(desc);
+    check_monotonic_root_pin(
         watch_file,
         pin_key.as_bytes(),
         cli_network(),
-        node_addr,
+        pin_peer,
         epoch,
         state_root,
     )?;
-    Ok((balance, nonce))
+
+    let resp = rpc_call(
+        node_addr,
+        &NodeRpcRequest::GetLightAccountProof {
+            address: desc.account_address,
+        },
+        DEFAULT_RPC_TIMEOUT,
+    )?;
+    let NodeRpcResponse::LightAccountProof {
+        found: true,
+        authenticated_root,
+        balance,
+        nonce,
+        daily_limit,
+        daily_spent,
+        current_day,
+        key_record_commitment,
+        public_key,
+        last_touched_epoch,
+        inclusion_proof_bytes,
+    } = resp
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SECURITY ALERT: remote node reported registered Account without a valid LightAccountProof",
+        ));
+    };
+    if authenticated_root != state_root {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "SECURITY ALERT: remote LightAccountProof root {authenticated_root} != certified root {state_root}"
+            ),
+        ));
+    }
+    if let Some(expected_kr) = expected_key_record_commitment
+        && key_record_commitment != expected_kr
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SECURITY ALERT: remote LightAccountProof key_record_commitment does not match authenticated rotated KeyRecord!",
+        ));
+    }
+    let leaf = StateLeaf {
+        address: desc.account_address,
+        public_key,
+        balance,
+        nonce,
+        daily_limit,
+        daily_spent,
+        current_day,
+        last_touched_epoch,
+        key_record_commitment,
+    };
+    // `DA-C4-01`: Extract and verify Merkle-committed `circulating_supply_bits` from the
+    // verified `RadixAccountProof` (`XRP3`) bounded by `emission_ceiling_at(epoch)`.
+    let committed_supply = light_client
+        .verify_account_inclusion_and_supply(&inclusion_proof_bytes, &leaf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("SECURITY ALERT: {e}")))?;
+    if persist_root_pin {
+        enforce_monotonic_root_pin(
+            watch_file,
+            pin_key.as_bytes(),
+            cli_network(),
+            pin_peer,
+            epoch,
+            state_root,
+        )?;
+    }
+    Ok((balance, nonce, committed_supply))
 }
 
 fn verify_remote_watch_balance(
@@ -259,8 +556,59 @@ fn verify_remote_watch_balance(
         state_root,
         max_supply,
         expected_key_record_commitment,
+        false,
     )?;
     Ok((bal, nonce, max_supply))
+}
+
+fn authenticate_rotated_watch_account(
+    desc: &mut WatchOnlyDescriptor,
+    rotated_account: Option<Address>,
+    node_addr: SocketAddr,
+) -> io::Result<Option<Hash32>> {
+    let Some(rotated_addr) = rotated_account else {
+        return Ok(None);
+    };
+    if rotated_addr == desc.account_pubkey.to_address() && desc.account_address == rotated_addr {
+        return Ok(None);
+    }
+    if rotated_addr == Address::default() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "rotated watch-only account address cannot be all-zero",
+        ));
+    }
+    match rpc_call(
+        node_addr,
+        &NodeRpcRequest::GetKeyRecord {
+            account: rotated_addr,
+        },
+        DEFAULT_RPC_TIMEOUT,
+    )? {
+        NodeRpcResponse::KeyRecordInfo {
+            account,
+            record: Some(rec),
+        } if account == rotated_addr && rec.active_pubkey == desc.account_pubkey => {
+            desc.account_address = rotated_addr;
+            Ok(Some(xcr_contracts::key_rotation::key_record_commitment(
+                &rotated_addr,
+                Some(&rec),
+            )))
+        }
+        NodeRpcResponse::KeyRecordInfo { .. } => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SECURITY ALERT: rotated watch-only account binding could not be verified on-chain (missing or mismatched KeyRecord active public key).",
+        )),
+        NodeRpcResponse::Error(msg) => Err(io::Error::other(format!(
+            "SECURITY ALERT: rotated watch-only account binding could not be verified on-chain: {msg}"
+        ))),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "SECURITY ALERT: rotated watch-only account binding could not be verified on-chain (unexpected RPC reply: {other:?})."
+            ),
+        )),
+    }
 }
 
 /// Streams stealth announcements page-by-page (`O(1)` RAM, zero 16.77M truncation; `[S5-E3]`)
@@ -310,11 +658,25 @@ pub fn cli_watch_audit_report(
     cli_watch_audit_report_with_options(watch_file, node_addr, &StealthScanOptions::default())
 }
 
-/// Quorum-certified variant of [`cli_watch_audit_report_with_options`] (`16 H-01`): syncs
-/// `light_client` via Suite `0x04` recursive checkpoint before verifying the watched account's
-/// Merkle inclusion proof against the certified state root.
+/// Quorum-certified variant of [`cli_watch_audit_report_with_options`] (`16 H-01`, `DA-C4-01`,
+/// `DA-C4-06`): syncs `light_client` via Suite `0x04` recursive checkpoint, honors any persisted
+/// `.watch.account` rotated account binding, extracts Merkle-committed `circulating_supply_bits`
+/// from `RadixAccountProof` (`XRP3`) bounded by `emission_ceiling_at(epoch)`, and persists
+/// `<watch>.rootpin` ONLY AFTER cryptographic verification succeeds.
 pub fn cli_watch_audit_report_certified(
     watch_file: &Path,
+    node_addr: SocketAddr,
+    light_client: &mut xcr_sdk::MobileLightClient,
+    options: &StealthScanOptions,
+) -> io::Result<WatchAuditReport> {
+    cli_watch_audit_report_certified_for_account(watch_file, None, node_addr, light_client, options)
+}
+
+/// Quorum-certified watch-only audit with explicit optional `rotated_account` override
+/// (`DA-C4-01`, `DA-C4-06`).
+pub fn cli_watch_audit_report_certified_for_account(
+    watch_file: &Path,
+    rotated_account: Option<Address>,
     node_addr: SocketAddr,
     light_client: &mut xcr_sdk::MobileLightClient,
     options: &StealthScanOptions,
@@ -333,16 +695,20 @@ pub fn cli_watch_audit_report_certified(
                 && light_client.latest_state_root != Hash32::ZERO => {}
         Err(e) => return Err(e),
     }
-    let desc = WatchOnlyDescriptor::load_watch_file(watch_file)?;
-    let (account_balance, account_nonce) = verify_remote_watch_balance_against_root(
-        watch_file,
-        &desc,
-        node_addr,
-        light_client.latest_epoch,
-        light_client.latest_state_root,
-        light_client.circulating_supply,
-        None,
-    )?;
+    let (mut desc, persisted_rotated) = load_watch_descriptor_with_rotated_account(watch_file)?;
+    let effective_rotated = rotated_account.or(persisted_rotated);
+    let expected_key_record_commitment =
+        authenticate_rotated_watch_account(&mut desc, effective_rotated, node_addr)?;
+    let (account_balance, account_nonce, committed_supply) =
+        verify_remote_watch_balance_with_light_client(
+            watch_file,
+            &desc,
+            node_addr,
+            light_client,
+            expected_key_record_commitment,
+            true,
+        )?;
+    light_client.circulating_supply = committed_supply;
     let stealth_outputs = scan_watched_stealth_outputs_streaming(&desc, node_addr, options, true)?;
     let mut unspent_stealth_balance = Amount::ZERO;
     for item in &stealth_outputs {
@@ -355,7 +721,7 @@ pub fn cli_watch_audit_report_certified(
                 )
             })?;
     }
-    if unspent_stealth_balance > light_client.circulating_supply {
+    if unspent_stealth_balance > committed_supply {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "SECURITY ALERT: remote stealth hints exceed certified circulating_supply",
@@ -387,68 +753,25 @@ pub fn cli_watch_audit_report_with_options(
 }
 
 /// [`cli_watch_audit_report_with_options`] with optional explicit cross-wallet rotated
-/// `rotated_account` (`MD-18`, `RC1-H1`, `RC2-H1a`, `RC2-H1b`).
+/// `rotated_account` (`MD-18`, `RC1-H1`, `RC2-H1a`, `RC2-H1b`, `DA-C4-06`).
 ///
-/// When `rotated_account == Some(acct)` and `acct != desc.account_address`, authenticates the
-/// rotated binding live via `GetKeyRecord(acct)` (requiring `rec.active_pubkey ==
-/// desc.account_pubkey`), skips querying the unregistered dummy pubkey-derived address, and on
+/// Honors both an explicit `rotated_account` and any persisted `<watch_file>.account` binding,
+/// authenticates the rotated binding live via `GetKeyRecord(acct)` (requiring `rec.active_pubkey
+/// == desc.account_pubkey`), skips querying the unregistered dummy pubkey-derived address, and on
 /// remote nodes cryptographically binds `key_record_commitment(&acct, Some(&rec))`,
 /// `authenticated_root == status.state_root`, `balance <= circulating_supply`, Merkle inclusion
-/// proof, and monotonic `<watch>.rootpin` verification directly to `acct`.
+/// proof, and read-only monotonic `<watch>.rootpin` verification directly to `acct` without ever
+/// mutating `<watch>.rootpin` from uncertified `GetStatus` replies (`IFR-05`).
 pub fn cli_watch_audit_report_for_account_with_options(
     watch_file: &Path,
     rotated_account: Option<Address>,
     node_addr: SocketAddr,
     options: &StealthScanOptions,
 ) -> io::Result<WatchAuditReport> {
-    let mut desc = WatchOnlyDescriptor::load_watch_file(watch_file)?;
-    let mut expected_key_record_commitment: Option<Hash32> = None;
-    if let Some(rotated_addr) = rotated_account
-        && rotated_addr != desc.account_address
-    {
-        if rotated_addr == Address::default() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "rotated watch-only account address cannot be all-zero",
-            ));
-        }
-        match rpc_call(
-            node_addr,
-            &NodeRpcRequest::GetKeyRecord {
-                account: rotated_addr,
-            },
-            DEFAULT_RPC_TIMEOUT,
-        )? {
-            NodeRpcResponse::KeyRecordInfo {
-                account,
-                record: Some(rec),
-            } if account == rotated_addr && rec.active_pubkey == desc.account_pubkey => {
-                expected_key_record_commitment = Some(
-                    xcr_contracts::key_rotation::key_record_commitment(&rotated_addr, Some(&rec)),
-                );
-                desc.account_address = rotated_addr;
-            }
-            NodeRpcResponse::KeyRecordInfo { .. } => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "SECURITY ALERT: rotated watch-only account binding could not be verified on-chain (missing or mismatched KeyRecord active public key).",
-                ));
-            }
-            NodeRpcResponse::Error(msg) => {
-                return Err(io::Error::other(format!(
-                    "SECURITY ALERT: rotated watch-only account binding could not be verified on-chain: {msg}"
-                )));
-            }
-            other => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "SECURITY ALERT: rotated watch-only account binding could not be verified on-chain (unexpected RPC reply: {other:?})."
-                    ),
-                ));
-            }
-        }
-    }
+    let (mut desc, persisted_rotated) = load_watch_descriptor_with_rotated_account(watch_file)?;
+    let effective_rotated = rotated_account.or(persisted_rotated);
+    let expected_key_record_commitment =
+        authenticate_rotated_watch_account(&mut desc, effective_rotated, node_addr)?;
 
     let (account_found, mut account_balance, mut account_nonce) = match rpc_call(
         node_addr,
@@ -1002,6 +1325,484 @@ mod tests {
         assert_eq!(bal, real_bal);
         assert_eq!(nonce, 5);
         assert_eq!(max_sup, supply);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn da_c4_06_rotated_watch_uri_account_persistence_and_certified_xrp3_audit() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        use std::time::Duration;
+        use xcr_crypto::SignatureScheme;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+        use xcr_primitives::{AccountState, DEFAULT_ACCOUNT_DAILY_LIMIT};
+        use xcr_sdk::{RotatedAccountBinding, account_keypair_for_scheme};
+        use xcr_state::{LedgerState, WalRecord};
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_da_c4_06_tg07_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Create rotated SLH-DSA-256s wallet and export `xcrwatch1:...?account=address:...` URI:
+        let wallet_path = dir.join("treasury.wallet");
+        let wf = WalletFile::new(&wallet_path);
+        let master_seed = [0x71u8; 32];
+        crate::wallet_file::save_wallet_seed(&wf, &master_seed).unwrap();
+        let net_seed = crate::wallet_file::cli_keys_seed(&master_seed);
+        let canonical_addr = xcr_sdk::account_keypair(&net_seed).address();
+        let slh_kp = account_keypair_for_scheme(&net_seed, SignatureScheme::SlhDsa256s).unwrap();
+        let slh_pk = slh_kp.public_key();
+        assert_ne!(slh_pk.to_address(), canonical_addr);
+        crate::key_change::save_rotated_account_binding(
+            &wallet_path,
+            &RotatedAccountBinding {
+                account_address: canonical_addr,
+                active_scheme: SignatureScheme::SlhDsa256s,
+                generation: 2,
+            },
+        )
+        .unwrap();
+
+        let uri = cli_export_watch_descriptor(&wf, Some("@treasury.xcr")).unwrap();
+        assert!(
+            uri.contains("?account=address:"),
+            "rotated wallet export must emit ?account=address:... URI, got: {uri}"
+        );
+
+        // Reject unsafe BiDi/control query parameters and unknown query keys:
+        assert!(parse_watch_descriptor_uri(&format!("{uri}\u{202E}")).is_err());
+        let base_only = uri.split('?').next().unwrap();
+        assert!(parse_watch_descriptor_uri(&format!("{base_only}?foo=bar")).is_err());
+
+        // 2. Import persists both `<watch>` and `<watch>.account` (`XCRABND1`):
+        let watch_file = dir.join("treasury.watch");
+        let imported = cli_import_watch_descriptor(&watch_file, &uri).unwrap();
+        assert_eq!(imported.account_address, canonical_addr);
+        assert_eq!(imported.account_pubkey, slh_pk);
+        assert!(watch_rotated_account_path(&watch_file).exists());
+
+        let (reloaded, persisted_override) =
+            load_watch_descriptor_with_rotated_account(&watch_file).unwrap();
+        assert_eq!(reloaded.account_address, canonical_addr);
+        assert_eq!(persisted_override, Some(canonical_addr));
+
+        // 3. Build real `LedgerState` with rotated KeyRecord and real `XRP3` proof:
+        let epoch = EpochId(20);
+        let supply = Amount::from_credits(1_200).unwrap();
+        let real_bal = Amount::from_credits(650).unwrap();
+        let key_rec = xcr_contracts::key_rotation::KeyRecord {
+            generation: 2,
+            active_pubkey: slh_pk,
+            escape_root: None,
+            escape_signed_only: false,
+        };
+        let mut ledger = LedgerState::default();
+        ledger.latest_epoch = epoch;
+        ledger.circulating_supply = supply;
+        ledger.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: canonical_addr,
+                public_key: slh_pk,
+                state: AccountState::new(real_bal, DEFAULT_ACCOUNT_DAILY_LIMIT),
+            },
+            true,
+        );
+        ledger.apply_in_memory(
+            WalRecord::SetKeyRecord {
+                tx_id: None,
+                address: canonical_addr,
+                record: key_rec,
+                fee_burned: Amount::ZERO,
+                account_updates: Vec::new(),
+            },
+            true,
+        );
+        let good_root = ledger.state_merkle_root();
+        let (good_leaf, good_proof) = ledger.prove_account(&canonical_addr).expect("XRP3 proof");
+        let good_wire = good_proof.to_bytes();
+
+        let mut tampered_proof = good_proof.clone();
+        tampered_proof.circulating_supply_bits = supply.bits() + 99;
+        let tampered_wire = tampered_proof.to_bytes();
+
+        // mode 0 = tampered XRP3 supply, mode 1 = valid XRP3 supply
+        let mode = Arc::new(AtomicU8::new(0));
+        let mode_bg = Arc::clone(&mode);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let mut ep = DatagramEndpoint::bind_loopback(0xc594, Duration::from_millis(50)).unwrap();
+        let node_addr = ep.local_addr();
+        let server = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let cur = mode_bg.load(Ordering::SeqCst);
+                let resp = match req {
+                    NodeRpcRequest::GetRecursiveCheckpoint { .. } => {
+                        NodeRpcResponse::RecursiveCheckpoint {
+                            found: false,
+                            proof_suite_id: 0,
+                            from_epoch: 0,
+                            to_epoch: 0,
+                            state_root: Hash32::ZERO,
+                            committee_root: Hash32::ZERO,
+                            checkpoint_bytes: Vec::new(),
+                        }
+                    }
+                    NodeRpcRequest::GetKeyRecord { account } => {
+                        assert_eq!(account, canonical_addr);
+                        NodeRpcResponse::KeyRecordInfo {
+                            account,
+                            record: Some(key_rec),
+                        }
+                    }
+                    NodeRpcRequest::GetLightAccountProof { address } => {
+                        assert_eq!(address, canonical_addr);
+                        NodeRpcResponse::LightAccountProof {
+                            found: true,
+                            authenticated_root: good_root,
+                            balance: good_leaf.balance,
+                            nonce: good_leaf.nonce,
+                            daily_limit: good_leaf.daily_limit,
+                            daily_spent: good_leaf.daily_spent,
+                            current_day: good_leaf.current_day,
+                            key_record_commitment: good_leaf.key_record_commitment,
+                            public_key: good_leaf.public_key,
+                            last_touched_epoch: good_leaf.last_touched_epoch,
+                            inclusion_proof_bytes: if cur == 0 {
+                                tampered_wire.clone()
+                            } else {
+                                good_wire.clone()
+                            },
+                        }
+                    }
+                    NodeRpcRequest::GetStealthHeadersSince { .. } => {
+                        NodeRpcResponse::StealthHeadersSince {
+                            headers: Vec::new(),
+                            next_seq: 0,
+                            total_seq: 0,
+                            has_more: false,
+                        }
+                    }
+                    NodeRpcRequest::GetStealthOutputsSince { .. } => {
+                        NodeRpcResponse::StealthOutputs {
+                            outputs: Vec::new(),
+                        }
+                    }
+                    other => panic!("unexpected RPC in da_c4_06 test: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let pin_path = crate::node_rpc::root_pin_path(&watch_file);
+
+        // Mode 0: tampered XRP3 circulating_supply_bits fails closed and writes no pin:
+        mode.store(0, Ordering::SeqCst);
+        let mut lc_bad = xcr_sdk::MobileLightClient::from_recursive_checkpoint_anchor(
+            epoch,
+            good_root,
+            Hash32::from_bytes([0x66; 32]),
+            1,
+        )
+        .unwrap();
+        let err = cli_watch_audit_report_certified(
+            &watch_file,
+            node_addr,
+            &mut lc_bad,
+            &StealthScanOptions::default(),
+        )
+        .expect_err("tampered XRP3 watch audit must fail closed");
+        assert!(err.to_string().contains("RadixAccountProof"), "err={err}");
+        assert!(!pin_path.exists());
+
+        // Mode 1: valid XRP3 certified audit verifies rotated account, commits supply, and pins root:
+        mode.store(1, Ordering::SeqCst);
+        let mut lc_ok = xcr_sdk::MobileLightClient::from_recursive_checkpoint_anchor(
+            epoch,
+            good_root,
+            Hash32::from_bytes([0x66; 32]),
+            1,
+        )
+        .unwrap();
+        let report = cli_watch_audit_report_certified(
+            &watch_file,
+            node_addr,
+            &mut lc_ok,
+            &StealthScanOptions::default(),
+        )
+        .expect("certified rotated watch audit with valid XRP3 must succeed");
+        assert_eq!(report.account_address, canonical_addr);
+        assert_eq!(report.account_balance, real_bal);
+        assert!(report.account_balance_proved);
+        assert_eq!(lc_ok.circulating_supply, supply);
+        // Loopback nodes intentionally skip `<watch>.rootpin`; verify WAN peer pinning persists
+        // cleanly for the certified rotated descriptor:
+        let wan_peer: SocketAddr = "203.0.113.10:9400".parse().unwrap();
+        let (wan_bal, _, wan_sup) = verify_remote_watch_balance_with_light_client_for_pin_peer(
+            &watch_file,
+            &reloaded,
+            node_addr,
+            wan_peer,
+            &lc_ok,
+            Some(good_leaf.key_record_commitment),
+            true,
+        )
+        .unwrap();
+        assert_eq!(wan_bal, real_bal);
+        assert_eq!(wan_sup, supply);
+        assert!(pin_path.exists());
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c5_tg3_uncertified_watch_get_status_never_persists_root_pin_while_certified_does() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+        use xcr_primitives::{AccountState, DEFAULT_ACCOUNT_DAILY_LIMIT};
+        use xcr_state::{LedgerState, WalRecord};
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_c5_tg3_rootpin_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let watch_file = dir.join("ifr05.watch");
+        let seed = [0x82u8; 32];
+        let desc = WatchOnlyDescriptor::from_master_seed(&seed, None);
+        desc.save_watch_file(&watch_file).unwrap();
+        let pin_path = crate::node_rpc::root_pin_path(&watch_file);
+
+        let cert_epoch = EpochId(20);
+        let supply = Amount::from_credits(1_000).unwrap();
+        let bal = Amount::from_credits(300).unwrap();
+
+        let mut ledger = LedgerState::default();
+        ledger.latest_epoch = cert_epoch;
+        ledger.circulating_supply = supply;
+        ledger.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: desc.account_address,
+                public_key: desc.account_pubkey,
+                state: AccountState::new(bal, DEFAULT_ACCOUNT_DAILY_LIMIT),
+            },
+            true,
+        );
+        let cert_root = ledger.state_merkle_root();
+        let (cert_leaf, cert_proof) = ledger.prove_account(&desc.account_address).unwrap();
+        let cert_wire = cert_proof.to_bytes();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let mut ep = DatagramEndpoint::bind_loopback(0xc595, Duration::from_millis(50)).unwrap();
+        let node_addr = ep.local_addr();
+        let server = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
+                        // Adversarial uncertified node claims EpochId(u64::MAX)!
+                        epoch: EpochId(u64::MAX),
+                        state_root: cert_root,
+                        circulating_supply: supply,
+                        total_burned: Amount::ZERO,
+                        finalized_tx_count: 1,
+                        validator_address: desc.account_address,
+                    },
+                    NodeRpcRequest::GetRecursiveCheckpoint { .. } => {
+                        NodeRpcResponse::RecursiveCheckpoint {
+                            found: false,
+                            proof_suite_id: 0,
+                            from_epoch: 0,
+                            to_epoch: 0,
+                            state_root: Hash32::ZERO,
+                            committee_root: Hash32::ZERO,
+                            checkpoint_bytes: Vec::new(),
+                        }
+                    }
+                    NodeRpcRequest::GetLightAccountProof { address } => {
+                        assert_eq!(address, desc.account_address);
+                        NodeRpcResponse::LightAccountProof {
+                            found: true,
+                            authenticated_root: cert_root,
+                            balance: cert_leaf.balance,
+                            nonce: cert_leaf.nonce,
+                            daily_limit: cert_leaf.daily_limit,
+                            daily_spent: cert_leaf.daily_spent,
+                            current_day: cert_leaf.current_day,
+                            key_record_commitment: cert_leaf.key_record_commitment,
+                            public_key: cert_leaf.public_key,
+                            last_touched_epoch: cert_leaf.last_touched_epoch,
+                            inclusion_proof_bytes: cert_wire.clone(),
+                        }
+                    }
+                    NodeRpcRequest::GetStealthHeadersSince { .. } => {
+                        NodeRpcResponse::StealthHeadersSince {
+                            headers: Vec::new(),
+                            next_seq: 0,
+                            total_seq: 0,
+                            has_more: false,
+                        }
+                    }
+                    NodeRpcRequest::GetStealthOutputsSince { .. } => {
+                        NodeRpcResponse::StealthOutputs {
+                            outputs: Vec::new(),
+                        }
+                    }
+                    other => panic!("unexpected RPC in c5_tg3 test: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let wan_peer: SocketAddr = "203.0.113.20:9400".parse().unwrap();
+
+        // 1. Uncertified `GetStatus(EpochId(u64::MAX))` with `persist_root_pin = false` against a
+        //    WAN peer MUST NEVER create `<watch>.rootpin` (`IFR-05`):
+        let (v_bal, _) = verify_remote_watch_balance_against_root_for_pin_peer(
+            &watch_file,
+            &desc,
+            node_addr,
+            wan_peer,
+            EpochId(u64::MAX),
+            cert_root,
+            supply,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(v_bal, bal);
+        assert!(
+            !pin_path.exists(),
+            "IFR-05: uncertified GetStatus must NEVER create <watch>.rootpin"
+        );
+
+        // 2. Certified Suite-0x04 verification (`persist_root_pin = true`) against WAN peer DOES
+        //    create `<watch>.rootpin` at `EpochId(20)`:
+        let mut lc_cert = xcr_sdk::MobileLightClient::from_recursive_checkpoint_anchor(
+            cert_epoch,
+            cert_root,
+            Hash32::from_bytes([0x44; 32]),
+            1,
+        )
+        .unwrap();
+        let (c_bal, _, c_sup) = verify_remote_watch_balance_with_light_client_for_pin_peer(
+            &watch_file,
+            &desc,
+            node_addr,
+            wan_peer,
+            &lc_cert,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(c_bal, bal);
+        assert_eq!(c_sup, supply);
+        assert!(
+            pin_path.exists(),
+            "certified Suite-0x04 audit must persist <watch>.rootpin"
+        );
+        let pin_bytes_after_cert = fs::read(&pin_path).unwrap();
+
+        // Also verify full public `cli_watch_audit_report_certified` succeeds cleanly:
+        let report = cli_watch_audit_report_certified(
+            &watch_file,
+            node_addr,
+            &mut lc_cert,
+            &StealthScanOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.account_balance, bal);
+        assert_eq!(lc_cert.circulating_supply, supply);
+
+        // 3. Subsequent uncertified `GetStatus(EpochId(u64::MAX))` (`persist_root_pin = false`)
+        //    against WAN peer MUST NOT mutate `<watch>.rootpin`:
+        let _ = verify_remote_watch_balance_against_root_for_pin_peer(
+            &watch_file,
+            &desc,
+            node_addr,
+            wan_peer,
+            EpochId(u64::MAX),
+            cert_root,
+            supply,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(&pin_path).unwrap(),
+            pin_bytes_after_cert,
+            "IFR-05: uncertified GetStatus must NEVER mutate an existing <watch>.rootpin"
+        );
+
+        // 4. Certified rollback (`epoch 19 < 20`) and same-epoch equivocation (`root != pinned`)
+        //    against WAN peer MUST be rejected by the persisted `<watch>.rootpin`!
+        let lc_rollback = xcr_sdk::MobileLightClient::from_recursive_checkpoint_anchor(
+            EpochId(19),
+            cert_root,
+            Hash32::from_bytes([0x44; 32]),
+            1,
+        )
+        .unwrap();
+        assert!(
+            verify_remote_watch_balance_with_light_client_for_pin_peer(
+                &watch_file,
+                &desc,
+                node_addr,
+                wan_peer,
+                &lc_rollback,
+                None,
+                true,
+            )
+            .is_err(),
+            "certified watch audit must reject epoch rollback below pinned root"
+        );
+
+        let lc_equiv = xcr_sdk::MobileLightClient::from_recursive_checkpoint_anchor(
+            cert_epoch,
+            Hash32::from_bytes([0xEE; 32]),
+            Hash32::from_bytes([0x44; 32]),
+            1,
+        )
+        .unwrap();
+        assert!(
+            verify_remote_watch_balance_with_light_client_for_pin_peer(
+                &watch_file,
+                &desc,
+                node_addr,
+                wan_peer,
+                &lc_equiv,
+                None,
+                true,
+            )
+            .is_err(),
+            "certified watch audit must reject same-epoch state_root equivocation"
+        );
 
         stop.store(true, Ordering::Relaxed);
         let _ = server.join();

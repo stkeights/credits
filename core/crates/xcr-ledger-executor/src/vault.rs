@@ -102,6 +102,32 @@ pub fn execute_vault_rpc(
     if !is_vault_request(req) {
         return Ok(None);
     }
+    if ledger.has_cold_evicted_accounts() {
+        let mut cold = Vec::new();
+        match req {
+            NodeRpcRequest::VaultDeposit(w) if !ledger.accounts.contains_key(&w.owner) => {
+                cold.push(w.owner);
+            }
+            NodeRpcRequest::VaultEmergencyCancel(w) if !ledger.accounts.contains_key(&w.owner) => {
+                cold.push(w.owner);
+            }
+            NodeRpcRequest::VaultQueueWithdrawal(w) => {
+                if !ledger.accounts.contains_key(&w.owner) {
+                    cold.push(w.owner);
+                }
+                if !ledger.accounts.contains_key(&w.destination) {
+                    cold.push(w.destination);
+                }
+            }
+            NodeRpcRequest::GetVaultState { owner } if !ledger.accounts.contains_key(owner) => {
+                cold.push(*owner);
+            }
+            _ => {}
+        }
+        if !cold.is_empty() {
+            ledger.promote_cold_accounts(&cold)?;
+        }
+    }
     let mut out = crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
         let ctx = xcr_state_transition::Ctx::new(rules, now_unix);
         let Some(outcome) = xcr_state_transition::inheritance::execute_at_epoch(
@@ -129,19 +155,28 @@ pub fn settle_matured_vault_withdrawals(
     ledger: &mut PersistentLedger,
     now_ms: u64,
 ) -> io::Result<usize> {
-    // `CR-17`: Promote cold-evicted vault owners with matured queued withdrawals BEFORE
-    // `settle_matured` checks `ledger.accounts`.
+    // `CR-17` + `DA-C3 F-01E`: Promote every cold-evicted vault owner AND every matured
+    // withdrawal `w.destination` BEFORE `settle_matured` checks `ledger.accounts`, so funds
+    // credited to a cold-evicted destination are never bounced back to the vault or diverged.
     if ledger.has_cold_evicted_accounts() {
-        let cold_owners: Vec<Address> = ledger
-            .vaults
-            .iter()
-            .filter(|(owner, v)| {
-                !ledger.accounts.contains_key(owner)
-                    && v.pending.iter().any(|w| w.unlock_at_ms <= now_ms)
-            })
-            .map(|(&owner, _)| owner)
-            .collect();
-        ledger.promote_cold_accounts(&cold_owners)?;
+        let mut cold_addrs: Vec<Address> = Vec::new();
+        for (&owner, v) in &ledger.vaults {
+            let mut has_matured = false;
+            for w in &v.pending {
+                if w.unlock_at_ms <= now_ms {
+                    has_matured = true;
+                    if !ledger.accounts.contains_key(&w.destination) {
+                        cold_addrs.push(w.destination);
+                    }
+                }
+            }
+            if has_matured && !ledger.accounts.contains_key(&owner) {
+                cold_addrs.push(owner);
+            }
+        }
+        if !cold_addrs.is_empty() {
+            ledger.promote_cold_accounts(&cold_addrs)?;
+        }
     }
     let (records, released) = xcr_state_transition::vault::settle_matured(ledger, now_ms);
     ledger.append_batch(records)?;

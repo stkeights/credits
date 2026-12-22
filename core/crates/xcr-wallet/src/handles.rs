@@ -50,7 +50,7 @@ use xcr_contracts::handles::{
 use xcr_contracts::keys::sign_self_contained;
 use xcr_crypto::{Keypair, StealthMetaAddress};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{format_xcr_handle, normalize_xcr_handle};
 
 fn launch_dutch_epochs_for_active_network() -> u64 {
@@ -472,6 +472,19 @@ pub fn handle_pins_anchor_for_role(wallet_path: &Path, role: xcr_sdk::SlotRole) 
     }
 }
 
+/// Returns an isolated scratch handle-pin anchor inside `std::env::temp_dir()` for standalone
+/// session/limited-key spends that do not unlock a wallet file, preventing cross-wallet TOFU
+/// leakage (`DA-C4-04`).
+pub(crate) fn session_handle_pins_anchor(session_id: &Hash32) -> PathBuf {
+    let tag = xcr_crypto::domain_hash("XCR.WALLET.DECOY_HANDLE_PINS_ANCHOR.V1", &[&session_id.0]);
+    let short_hash = xcr_sdk::hex_encode(&tag.0[..12]);
+    let dir = std::env::temp_dir().join(format!("xcr-session-{short_hash}"));
+    if !dir.exists() {
+        let _ = xcr_sdk::owner_only::create_owner_only_dir(&dir);
+    }
+    dir.join("session")
+}
+
 fn open_handle_pins_store(wallet_path: &Path) -> io::Result<xcr_sdk::SegmentedOwnerOnlyStore> {
     let cfg = xcr_sdk::SegmentedStoreConfig {
         domain: HANDLE_PINS_SEG_DOMAIN.to_owned(),
@@ -763,10 +776,11 @@ fn seed_handle_pin_wallets()
     SEED_HANDLE_PIN_WALLETS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-/// Associates a non-decoy wallet file's `seed` with its on-disk `<wallet>.handlepins` store so
-/// seed-only helpers (`safe_send`, `merchant`, `batch_fast_pay`, etc.) persist TOFU pins across
-/// process restarts (`16 H-02`).
-pub(crate) fn register_handle_pin_wallet(seed: &[u8; 32], wallet_path: PathBuf) {
+/// Associates a wallet file's `seed` with its role-scoped `<wallet>.handlepins` store
+/// (pass [`handle_pins_anchor_for_role`] so duress decoy sessions stay isolated in `temp_dir()`)
+/// so seed-only helpers (`safe_send`, `merchant`, `batch_fast_pay`, etc.) persist TOFU pins
+/// across process restarts (`16 H-02`, `DA-C4-04`).
+pub fn register_handle_pin_wallet(seed: &[u8; 32], wallet_path: PathBuf) {
     let (wallet_addr, _) = crate::helpers::active_account_for_seed(seed);
     if let Ok(mut map) = seed_handle_pin_wallets().lock() {
         map.insert(wallet_addr, wallet_path);

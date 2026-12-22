@@ -44,7 +44,7 @@
 //! keeps a copy of the damaged file and only then cuts the log at the damage
 //! ([`cut_wal_at_damage`]).
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -653,7 +653,7 @@ pub fn cut_wal_at_damage(wal_path: &Path) -> io::Result<Option<WalDamageCut>> {
         Err(e) => return Err(e),
     };
 
-    let mut file = OpenOptions::new().read(true).write(true).open(wal_path)?;
+    let mut file = xcr_durable_fs::open_rw_nofollow(wal_path)?;
     let file_len = file.metadata()?.len();
     let walk = walk_wal(&file, file_len, |_| Ok(()))?;
     let damage = if let Some(d) = walk.damage {

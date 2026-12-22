@@ -84,9 +84,10 @@ impl NodeState {
                 .consensus
                 .validator_bundles
                 .get(&member)
-                .or_else(|| self.durability.seal_chain.bundles.get(&member))
+                .cloned()
+                .or_else(|| self.durability.seal_chain.get_bundle(&member))
             {
-                committee.attach_key_bundle(bundle);
+                committee.attach_key_bundle(&bundle);
             }
         }
         committee

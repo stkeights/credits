@@ -53,8 +53,6 @@ use xcr_sdk::merchant_checkout::{FeeCoverRequest, LocalCurrencyInvoice, PayButto
 use xcr_sdk::presigned_transfers::SignedPresignedTransfer;
 use xcr_sdk::{LimitedKeyGrant, PresignedTransfer, hex_decode, hex_encode, url_decode, url_encode};
 
-use crate::cli_resolve_account_address;
-
 const RPC_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// How long a limited key may stay valid: one hour up to a year.

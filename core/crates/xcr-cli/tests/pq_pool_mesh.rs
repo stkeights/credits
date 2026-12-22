@@ -297,11 +297,7 @@ fn quantum_safe_pool_across_a_mesh() {
 
     // Other contract state too: Alice locks an HTLC for Bob on Peer 1.
     let (_, hashlock) = cli_generate_htlc_secret([0x33; 32]);
-    let bob_hex: String = bob_account
-        .as_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let bob_hex = xcr_crypto::format_payable_address(&bob_account);
     let expiry = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

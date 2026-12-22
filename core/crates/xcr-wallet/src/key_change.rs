@@ -392,6 +392,80 @@ pub fn cli_key_record(account: &Address, node: SocketAddr) -> io::Result<Option<
     }
 }
 
+/// Single-account [`xcr_sdk::key_rotation::AccountKeys`] adapter backed by a live `GetKeyRecord`
+/// lookup or local authenticated active keypair (`DA-C4-05`).
+#[derive(Clone, Debug)]
+pub struct SingleAccountKeys {
+    pub account: Address,
+    pub record: Option<KeyRecord>,
+}
+
+impl xcr_sdk::key_rotation::AccountKeys for SingleAccountKeys {
+    fn key_record(&self, account: &Address) -> Option<KeyRecord> {
+        (*account == self.account).then_some(self.record).flatten()
+    }
+}
+
+/// Multi-account [`xcr_sdk::key_rotation::AccountKeys`] map for verifying batches of offers,
+/// grants, or relay codes across multiple rotated accounts (`DA-C4-05`).
+#[derive(Clone, Debug, Default)]
+pub struct MapAccountKeys {
+    pub records: std::collections::BTreeMap<Address, KeyRecord>,
+}
+
+impl xcr_sdk::key_rotation::AccountKeys for MapAccountKeys {
+    fn key_record(&self, account: &Address) -> Option<KeyRecord> {
+        self.records.get(account).copied()
+    }
+}
+
+/// Fetches the live on-chain [`KeyRecord`] for `account` via `GetKeyRecord` and returns a
+/// [`SingleAccountKeys`] adapter implementing [`xcr_sdk::key_rotation::AccountKeys`] so rotated
+/// `HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`, `SlhDsa256s`, and `HybridMultisig`
+/// signatures verify cleanly across wallet flows (`DA-C4-05`).
+pub fn rpc_account_keys_for(
+    node_addr: SocketAddr,
+    account: Address,
+) -> io::Result<SingleAccountKeys> {
+    let record = cli_key_record(&account, node_addr)?;
+    Ok(SingleAccountKeys { account, record })
+}
+
+/// Builds a local [`SingleAccountKeys`] adapter for a wallet's own active rotated
+/// `(account, active_pubkey)` so offline sidecar reads and self-signed records verify cleanly
+/// without an extra RPC round-trip (`DA-C4-05`).
+pub(crate) fn local_account_keys_for(
+    account: Address,
+    active_pubkey: xcr_crypto::PublicKey,
+) -> SingleAccountKeys {
+    let record = (active_pubkey.to_address() != account).then_some(KeyRecord {
+        generation: 1,
+        active_pubkey,
+        escape_root: None,
+        escape_signed_only: false,
+    });
+    SingleAccountKeys { account, record }
+}
+
+/// Peeks `(account, pubkey)` from standard `[id: 32][account: 32][scheme: 1][root: 32]` wire
+/// headers shared by `LimitedKeyGrant`, `DigitalCheque`, `MeteredCheque`, and `AtomicSwapOffer`
+/// so callers only issue `GetKeyRecord` when `pubkey.to_address() != account` (`DA-C4-05`).
+pub(crate) fn peek_account_and_pubkey(raw: &[u8]) -> Option<(Address, xcr_crypto::PublicKey)> {
+    if raw.len() < 97 {
+        return None;
+    }
+    let account = Address::from_bytes(raw[32..64].try_into().ok()?);
+    let scheme = SignatureScheme::from_u8(raw[64])?;
+    let merkle_root = Hash32::from_bytes(raw[65..97].try_into().ok()?);
+    Some((
+        account,
+        xcr_crypto::PublicKey {
+            scheme,
+            merkle_root,
+        },
+    ))
+}
+
 fn node_epoch(node: SocketAddr) -> io::Result<EpochId> {
     match rpc_call(node, &NodeRpcRequest::GetStatus, DEFAULT_RPC_TIMEOUT)? {
         NodeRpcResponse::Status { epoch, .. } => Ok(epoch),

@@ -303,7 +303,7 @@ pub(super) fn build_mesh_node_state_with_options(
     if let Ok(cur_exe) = std::env::current_exe() {
         let _ = crate::self_update::recover_interrupted_swap(&cfg.data_dir, &cur_exe);
     }
-    check_data_folder_network(&cfg.data_dir, cfg.network)?;
+    check_data_folder_network_with_pins(&cfg.data_dir, cfg.network, &operational_pins)?;
     let (identity, node_seed) = load_or_create_node_identity_with_seed(&cfg.data_dir)?;
     let (agile_identity, prefer_handshake_v4) = agile_identity_for_seed(node_seed, &identity);
     let checkpoint_rpo_seed = derive_checkpoint_rpo_seed(&node_seed);
@@ -433,7 +433,8 @@ pub(super) fn build_mesh_node_state_with_options(
         );
     }
 
-    let dht = KademliaRoutingTable::new(local_address);
+    let require_public_ips = cfg.network != NetworkProfile::LocalDevnet;
+    let dht = KademliaRoutingTable::new(local_address).with_require_public_ips(require_public_ips);
     let nat_detector = NatDetector::new(actual_bind);
     let mut pending_handshakes: BTreeMap<SocketAddr, (InitiatorHandshake, Instant)> =
         BTreeMap::new();
@@ -743,9 +744,10 @@ pub(super) fn build_mesh_node_state_with_options(
                 for member in certified.members_missing_key_bundles() {
                     if let Some(bundle) = validator_bundles
                         .get(&member)
-                        .or_else(|| seal_chain.bundles.get(&member))
+                        .cloned()
+                        .or_else(|| seal_chain.get_bundle(&member))
                     {
-                        certified.attach_key_bundle(bundle);
+                        certified.attach_key_bundle(&bundle);
                     }
                 }
                 committee = Some(certified);
@@ -978,6 +980,8 @@ pub(super) fn build_mesh_node_state_with_options(
     omr_seed_in[..32].copy_from_slice(local_address.as_bytes());
     omr_seed_in[32..].copy_from_slice(&xcr_crypto::os_random_32());
     let omr_node_seed = xcr_crypto::sha3_256(&omr_seed_in);
+    let trusted_rpo_committee_roots =
+        durability_engine::load_trusted_rpo_roots(seal_chain.seg_dir());
     let mut node = NodeState {
         config: NodeRuntimeConfig {
             cfg,
@@ -1026,7 +1030,8 @@ pub(super) fn build_mesh_node_state_with_options(
             last_wal_flush,
             pending_durable_receipts: Vec::new(),
             recursive_checkpoint_prover,
-            trusted_rpo_committee_roots: BTreeMap::new(),
+            trusted_rpo_committee_roots,
+            pending_wal_compaction: false,
         },
         peers: PeerFabric {
             actual_bind,
@@ -1041,6 +1046,7 @@ pub(super) fn build_mesh_node_state_with_options(
             inbound_handshakes,
             pending_handshakes,
             pending_handshakes_v4,
+            v4_responder_auth_cache: BTreeMap::new(),
             v4_validator_addrs: BTreeMap::new(),
             peer_alt_sockets: BTreeMap::new(),
             verified_v4_bindings: BTreeMap::new(),
@@ -1049,16 +1055,17 @@ pub(super) fn build_mesh_node_state_with_options(
             peers_seen,
             dht,
             kademlia_driver: {
-                let mut driver = xcr_p2p::KademliaQueryDriver::new(Some(local_address));
+                let mut driver = xcr_p2p::KademliaQueryDriver::new(Some(local_address))
+                    .with_require_public_ips(require_public_ips);
                 driver.set_current_epoch(active_epoch);
                 driver
             },
             endpoint_store: {
-                let mut store = xcr_p2p::PeerEndpointStore::new();
+                let mut store =
+                    xcr_p2p::PeerEndpointStore::new().with_require_public_ips(require_public_ips);
                 store.set_current_epoch(active_epoch);
                 store
             },
-            committee_endpoints: BTreeMap::new(),
             endpoint_publish_seq: 0,
             last_endpoint_publish: None,
             last_kademlia_prune: None,

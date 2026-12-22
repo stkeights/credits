@@ -313,9 +313,9 @@ pub use lanes::{
 pub use light_client::{
     LightClientCheckpointError, LightClientError, LightClientVerifier, MobileLightClient,
     PROOF_SUITE_RECURSIVE_STARK, RECURSIVE_LC_CHECKPOINT_MAGIC_V2, RECURSIVE_LC_INNER_PARAMS,
-    RECURSIVE_LC_OUTER_PARAMS, RecursiveLightClientCheckpoint, RecursiveLightClientVerifier,
-    VerifiedEpochCheckpoint, VerifiedEpochCheckpointStatement, verify_epoch_checkpoint_chain,
-    verify_verified_epoch_checkpoint,
+    RECURSIVE_LC_OUTER_PARAMS, RadixAccountProof, RecursiveLightClientCheckpoint,
+    RecursiveLightClientVerifier, VerifiedEpochCheckpoint, VerifiedEpochCheckpointStatement,
+    verify_epoch_checkpoint_chain, verify_verified_epoch_checkpoint,
 };
 pub use metered_cheques::{
     MeterReading, MeteredCash, MeteredCheque, MeteredChequeError, check_metered_cancel,

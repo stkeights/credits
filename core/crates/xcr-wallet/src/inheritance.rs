@@ -268,7 +268,10 @@ pub fn build_legacy_policy_from_specs(
     Ok(policy)
 }
 
-/// Saves or clears (`policy == None`) the owner's Heartbeat Legacy Split plan on-chain.
+/// Saves or clears (`policy == None`) the owner's Heartbeat Legacy Split plan on-chain,
+/// automatically sizing `fee` up to the protocol-canonical weight-scaled minimum so both hybrid
+/// and rotated `SLH-DSA-256s` inheritance plans never fail with `fee below weight-scaled network
+/// minimum`.
 pub fn set_legacy_policy_with_seed(
     seed: &[u8; 32],
     policy: Option<LegacySplitPolicy>,
@@ -278,29 +281,24 @@ pub fn set_legacy_policy_with_seed(
     let (owner, mut kp, _) = crate::key_change::resolve_active_account_for_seed(seed);
     let clear = policy.is_none();
     let salt = os_random_16();
-    let tx_id = legacy_set_policy_digest(
-        &crate::cli_chain(),
-        &owner,
-        clear,
-        policy.as_ref(),
-        fee,
-        &salt,
-    );
-    let sig = sign_legacy_owner(&mut kp, &tx_id);
-    rpc_call(
-        node,
-        &NodeRpcRequest::SetLegacySplitPolicy(LegacySetPolicyWire {
+    let owner_pubkey = kp.public_key();
+    let chain = crate::cli_chain();
+    let (req, _) = crate::helpers::build_weight_fee_request(MIN_BASE_FEE_BITS, fee, |eff_fee| {
+        let tx_id =
+            legacy_set_policy_digest(&chain, &owner, clear, policy.as_ref(), eff_fee, &salt);
+        let sig = sign_legacy_owner(&mut kp, &tx_id);
+        Ok::<_, io::Error>(NodeRpcRequest::SetLegacySplitPolicy(LegacySetPolicyWire {
             tx_id,
             owner,
-            owner_pubkey: kp.public_key(),
+            owner_pubkey,
             clear,
-            policy,
-            fee,
+            policy: policy.clone(),
+            fee: eff_fee,
             salt,
             sig,
-        }),
-        RPC_TIMEOUT,
-    )
+        }))
+    })?;
+    rpc_call(node, &req, RPC_TIMEOUT)
 }
 
 /// The node's current epoch, which signed Legacy requests name.

@@ -149,9 +149,11 @@ fn try_cli(wallet: &Path, node: SocketAddr, args: &[&str]) -> (bool, String, Str
     )
 }
 
-/// Proves CLAIM-SAFE-04b: on a running devnet node, `key-change` and `escape-key-register` are
-/// refused with the message that key rotation is not switched on, the account keeps its key and
-/// its balance, and `key-record` reports a key that never changed.
+/// Proves CLAIM-SAFE-04b + write-before-sign FORS PoP slot-0 anti-reuse guard on a running devnet
+/// node: `LocalDevnet` launches with `KeyRotationRules::OFF`, so `key-change` and
+/// `escape-key-register` are refused by the node while accounts keep their keys and balances; and
+/// attempting a second `escape-key-register` on the same wallet refuses locally without reusing
+/// FORS PoP slot 0.
 #[test]
 fn the_wallet_builds_a_key_change_and_a_devnet_node_refuses_it_until_switched_on() {
     if let Ok(dir) = env::var(CHILD_DAEMON_ENV) {
@@ -171,16 +173,19 @@ fn the_wallet_builds_a_key_change_and_a_devnet_node_refuses_it_until_switched_on
         (path, address)
     };
     let (old_w, account) = wallet("old");
+    let (old_w2, account2) = wallet("old2");
     let (new_w, _) = wallet("new");
     let before = account_status(account, node);
+    let before2 = account_status(account2, node);
 
     let new_arg = new_w.to_string_lossy().into_owned();
-    for args in [
-        vec!["key-change", "--new-wallet", new_arg.as_str()],
-        vec!["escape-key-register", "--escape-only"],
-        vec!["escape-key-register"],
+    for (w, args) in [
+        (&old_w, vec!["key-change", "--new-wallet", new_arg.as_str()]),
+        (&old_w, vec!["escape-key-register", "--escape-only"]),
+        // Distinct wallet for the second `escape-key-register` so FORS PoP slot 0 is never reused.
+        (&old_w2, vec!["escape-key-register"]),
     ] {
-        let (ok, stdout, stderr) = try_cli(&old_w, node, &args);
+        let (ok, stdout, stderr) = try_cli(w, node, &args);
         assert!(!ok, "xcr-cli {args:?} must be refused, but said:\n{stdout}");
         assert!(
             stderr.contains(
@@ -189,7 +194,20 @@ fn the_wallet_builds_a_key_change_and_a_devnet_node_refuses_it_until_switched_on
             "xcr-cli {args:?}: {stderr}"
         );
     }
+    // Calling `escape-key-register` a second time on `old_w` MUST refuse locally via the
+    // write-before-sign FORS PoP slot-0 anti-reuse guard (never reusing a one-time FORS slot!).
+    let (ok, stdout, stderr) = try_cli(&old_w, node, &["escape-key-register"]);
+    assert!(
+        !ok,
+        "second escape-key-register on same wallet must refuse FORS slot-0 reuse:\n{stdout}"
+    );
+    assert!(
+        !stderr.is_empty(),
+        "expected FORS anti-reuse refusal on stderr"
+    );
+
     assert_eq!(account_status(account, node), before);
+    assert_eq!(account_status(account2, node), before2);
 
     let (ok, stdout, stderr) = try_cli(&old_w, node, &["key-record"]);
     assert!(ok, "{stderr}");

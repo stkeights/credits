@@ -49,11 +49,14 @@
 //!    retire historical handover segments behind them.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use xcr_durable_fs::{replace_file_durably, sync_parent_dir};
+use xcr_durable_fs::{
+    is_symlink_or_reparse, open_or_create_rw_nofollow, open_regular_nofollow, open_rw_nofollow,
+    read_regular_nofollow, replace_file_durably, sync_parent_dir,
+};
 use xcr_state::disk_formats::{
     DiskFormatError, SEAL_INDEX_ENTRY_BYTES, SEAL_INDEX_OP_REMOVE, SEAL_INDEX_OP_TRUNCATE_FROM,
     SEAL_INDEX_OP_UPSERT, SEAL_SEGMENT_RECORD_CHECKSUM_BYTES, SEAL_SEGMENT_RECORD_HEADER_BYTES,
@@ -80,6 +83,36 @@ pub const MAX_RECURSIVE_ANCHORS: usize = 64;
 /// envelope framing overhead).
 const MAX_RECURSIVE_ANCHORS_FILE_BYTES: u64 =
     (MAX_RECURSIVE_ANCHORS as u64) * (MAX_RECURSIVE_ANCHOR_BYTES as u64 + 256) + 1024;
+/// Maximum trailing zero-filled tail scanned in `seal_chain.idx` (`4 MiB`, `DA-C1-3`) so
+/// pre-allocated OS zero blocks at EOF truncate cleanly without unbounded disk scans.
+const MAX_INDEX_ZERO_TAIL_SCAN_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Streams `[from_offset..file_len)` in `64 KiB` chunks and returns `Ok(true)` iff every
+/// remaining byte is `0` and the tail is within [`MAX_INDEX_ZERO_TAIL_SCAN_BYTES`].
+fn remaining_bytes_are_all_zero(
+    file: &mut File,
+    from_offset: u64,
+    file_len: u64,
+) -> io::Result<bool> {
+    let mut remaining = file_len.saturating_sub(from_offset);
+    if remaining == 0 {
+        return Ok(true);
+    }
+    if remaining > MAX_INDEX_ZERO_TAIL_SCAN_BYTES {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(from_offset))?;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        file.read_exact(&mut buf[..want])?;
+        if buf[..want].iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+        remaining -= want as u64;
+    }
+    Ok(true)
+}
 
 #[inline]
 fn disk_format_err(err: DiskFormatError) -> io::Error {
@@ -179,7 +212,7 @@ fn read_verified_record_at(
     let frame_len = SEAL_SEGMENT_RECORD_HEADER_BYTES
         + entry.payload_len as usize
         + SEAL_SEGMENT_RECORD_CHECKSUM_BYTES;
-    let mut f = File::open(segment_path(dir, entry.segment_id))?;
+    let mut f = open_regular_nofollow(&segment_path(dir, entry.segment_id))?;
     f.seek(SeekFrom::Start(entry.offset))?;
     let mut frame = vec![0u8; frame_len];
     f.read_exact(&mut frame)?;
@@ -222,10 +255,11 @@ fn validate_segment_file(
     required_end: u64,
     sync_on_write: bool,
 ) -> io::Result<u64> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(is_active)
-        .open(seg_path)?;
+    let mut file = if is_active {
+        open_rw_nofollow(seg_path)?
+    } else {
+        open_regular_nofollow(seg_path)?
+    };
     let seg_len = file.metadata()?.len();
     if seg_len < required_end {
         return Err(io::Error::new(
@@ -263,7 +297,12 @@ fn validate_segment_file(
         let payload_len = u32::from_le_bytes([hdr[14], hdr[15], hdr[16], hdr[17]]) as usize;
         let len_ok = payload_len <= MAX_SEAL_CHAIN_RECORD_BYTES;
         if !magic_ok || !kind_ok || !len_ok {
-            if is_active && off >= required_end && hdr.iter().all(|&b| b == 0) {
+            // `DA-C1-3`: Every byte at `off >= required_end` in the active segment is strictly
+            // unindexed / uncommitted (no entry in `seal_chain.idx` references `>= required_end`).
+            // Truncate ANY torn uncommitted `XSCL` header (partial magic, torn kind, torn length,
+            // or zero-filled page) cleanly while keeping finalized segments and indexed offsets
+            // strictly fail-closed.
+            if is_active && off >= required_end {
                 truncate_to = Some(off);
                 break;
             }
@@ -276,12 +315,20 @@ fn validate_segment_file(
         }
 
         let Some(frame_len_u64) = min_frame.checked_add(payload_len as u64) else {
+            if is_active && off >= required_end {
+                truncate_to = Some(off);
+                break;
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("XSCL frame length overflow at seg-{seg_id:06}.bin offset {off}"),
             ));
         };
         let Some(frame_end) = off.checked_add(frame_len_u64) else {
+            if is_active && off >= required_end {
+                truncate_to = Some(off);
+                break;
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("XSCL frame offset overflow at seg-{seg_id:06}.bin offset {off}"),
@@ -307,12 +354,12 @@ fn validate_segment_file(
         file.read_exact(&mut frame_buf[SEAL_SEGMENT_RECORD_HEADER_BYTES..])?;
 
         if let Err(err) = decode_seal_segment_record_frame(&frame_buf) {
-            // `HI-18`: On multi-sector NVMe power loss, later sectors (including trailing checksum
-            // bytes) can reach media out of order while earlier payload sectors remain torn.
-            // Truncate ANY checksum-failing unindexed frame strictly at EOF of the active segment
-            // (`is_active && off >= required_end && frame_end == seg_len`), while keeping all
-            // mid-file or indexed corruption strictly fail-closed.
-            if is_active && off >= required_end && frame_end == seg_len {
+            // `HI-18` + `DA-C1-3`: On multi-sector NVMe power loss, later sectors (including
+            // trailing checksum bytes or pre-allocated zero pages) can reach media out of order.
+            // Truncate any checksum-failing unindexed frame strictly past `required_end` in the
+            // active segment (`is_active && off >= required_end`), while keeping all indexed
+            // records and finalized segments strictly fail-closed.
+            if is_active && off >= required_end {
                 truncate_to = Some(off);
                 break;
             }
@@ -348,16 +395,27 @@ impl SegmentedSealChainLog {
     /// truncating valid chain history.
     pub fn open(dir: impl AsRef<Path>, config: SegmentedSealChainConfig) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
+        if matches!(is_symlink_or_reparse(&dir), Ok(true)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to open SegmentedSealChainLog through symbolic link or reparse point",
+            ));
+        }
         fs::create_dir_all(&dir)?;
 
         let idx_path = index_path(&dir);
-        let idx_existed = idx_path.exists();
-        let mut index_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&idx_path)?;
+        let idx_existed = match is_symlink_or_reparse(&idx_path) {
+            Ok(true) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to open seal_chain.idx through symbolic link or reparse point",
+                ));
+            }
+            Ok(false) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        let mut index_file = open_or_create_rw_nofollow(&idx_path)?;
 
         let mut index: BTreeMap<u64, SealChainIndexEntry> = BTreeMap::new();
         let mut max_seg_id: u32 = 0;
@@ -418,12 +476,17 @@ impl SegmentedSealChainLog {
                         }
                     },
                     None => {
-                        // `HI-18`: Recover from out-of-order NVMe torn writes where non-zero
-                        // checksum bytes reached media before earlier payload bytes by truncating
-                        // a single checksum-failing trailing entry strictly at EOF
-                        // (`entry_end == idx_len`). Any mid-file corruption (`entry_end < idx_len`)
-                        // MUST fail closed rather than silently truncating valid chain history.
-                        if entry_end == idx_len {
+                        // `HI-18` + `DA-C1-3`: Recover cleanly from:
+                        // 1. A single checksum-failing torn trailing entry strictly at EOF
+                        //    (`entry_end == idx_len`), OR
+                        // 2. A multi-entry zero-filled EOF tail (or single torn entry immediately
+                        //    preceding all-zero pre-allocated pages up to EOF, verified byte-for-
+                        //    byte via streaming `remaining_bytes_are_all_zero`).
+                        // Any mid-file corruption (where non-zero bytes follow `entry_end`) MUST
+                        // fail closed rather than silently truncating valid chain history.
+                        if entry_end == idx_len
+                            || remaining_bytes_are_all_zero(&mut index_file, entry_end, idx_len)?
+                        {
                             truncate_zero_tail = true;
                             break;
                         }
@@ -495,13 +558,18 @@ impl SegmentedSealChainLog {
         }
 
         let active_seg_path = segment_path(&dir, max_seg_id);
-        let seg_existed = active_seg_path.exists();
-        let mut active_segment_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&active_seg_path)?;
+        let seg_existed = match is_symlink_or_reparse(&active_seg_path) {
+            Ok(true) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to open active seal chain segment through symbolic link or reparse point",
+                ));
+            }
+            Ok(false) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        let mut active_segment_file = open_or_create_rw_nofollow(&active_seg_path)?;
         let active_segment_bytes = active_segment_file.metadata()?.len();
         active_segment_file.seek(SeekFrom::End(0))?;
         if !seg_existed {
@@ -509,30 +577,21 @@ impl SegmentedSealChainLog {
         }
 
         let anchors_file = anchors_path(&dir);
-        let recursive_anchors = match fs::metadata(&anchors_file) {
-            Ok(meta) => {
-                if meta.len() > MAX_RECURSIVE_ANCHORS_FILE_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "recursive checkpoint anchor file exceeds maximum bound ({} > {MAX_RECURSIVE_ANCHORS_FILE_BYTES} bytes)",
-                            meta.len()
-                        ),
-                    ));
+        let recursive_anchors =
+            match read_regular_nofollow(&anchors_file, MAX_RECURSIVE_ANCHORS_FILE_BYTES) {
+                Ok(bytes) => {
+                    let mut decoded =
+                        decode_recursive_anchors_proto(&bytes).map_err(disk_format_err)?;
+                    if decoded.len() > MAX_RECURSIVE_ANCHORS {
+                        decoded.sort_by_key(|a| (a.to_epoch, a.from_epoch));
+                        let excess = decoded.len() - MAX_RECURSIVE_ANCHORS;
+                        decoded.drain(..excess);
+                    }
+                    decoded
                 }
-                let bytes = fs::read(&anchors_file)?;
-                let mut decoded =
-                    decode_recursive_anchors_proto(&bytes).map_err(disk_format_err)?;
-                if decoded.len() > MAX_RECURSIVE_ANCHORS {
-                    decoded.sort_by_key(|a| (a.to_epoch, a.from_epoch));
-                    let excess = decoded.len() - MAX_RECURSIVE_ANCHORS;
-                    decoded.drain(..excess);
-                }
-                decoded
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
-        };
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e),
+            };
 
         Ok(Self {
             dir,
@@ -559,12 +618,7 @@ impl SegmentedSealChainLog {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("seal chain segment ID overflow"))?;
         let next_path = segment_path(&self.dir, next_id);
-        let next_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&next_path)?;
+        let next_file = open_or_create_rw_nofollow(&next_path)?;
         if self.config.sync_on_write {
             next_file.sync_data()?;
         }
@@ -948,13 +1002,11 @@ impl SegmentedSealChainLog {
 
         // Replace `seal_chain.idx` safely on Windows by temporarily closing our handle.
         let idx_path = index_path(&self.dir);
-        let dummy = OpenOptions::new()
-            .read(true)
-            .open(segment_path(&self.dir, self.active_segment_id))?;
+        let dummy = open_regular_nofollow(&segment_path(&self.dir, self.active_segment_id))?;
         let old_handle = std::mem::replace(&mut self.index_file, dummy);
         drop(old_handle);
         let replace_res = replace_file_durably(&idx_path, &raw_idx);
-        let mut reopened = OpenOptions::new().read(true).write(true).open(&idx_path)?;
+        let mut reopened = open_rw_nofollow(&idx_path)?;
         reopened.seek(SeekFrom::End(0))?;
         self.index_file = reopened;
         replace_res?;
@@ -1510,5 +1562,135 @@ mod tests {
         let err = SegmentedSealChainLog::open(&dir.0, cfg).err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read(&idx_file).unwrap().len(), idx_mid_corrupt.len());
+    }
+
+    /// Regression (`DA-C1-3`): active-segment torn uncommitted `XSCL` headers (bad magic, invalid
+    /// kind, oversized length) and multi-entry zero-filled `seal_chain.idx` tails truncate cleanly
+    /// at EOF, while finalized-segment corruption and mid-file index corruption still fail closed.
+    #[test]
+    fn da_c1_3_recovers_torn_active_xscl_header_and_multi_entry_zero_index_tail() {
+        let dir = TempDir::new("da_c1_3_torn_hdr_zero_idx");
+        let cfg = SegmentedSealChainConfig {
+            max_segment_bytes: 64 * 1024,
+            max_cached_entries: 16,
+            sync_on_write: false,
+        };
+        let active_id;
+        {
+            let mut log = SegmentedSealChainLog::open(&dir.0, cfg).unwrap();
+            for ep in 0..6u64 {
+                log.append_record(
+                    ep,
+                    SealChainRecordKind::CertifiedLink,
+                    0,
+                    format!("sealed-epoch-{ep}").as_bytes(),
+                )
+                .unwrap();
+            }
+            active_id = log.stats().active_segment_id;
+        }
+
+        let active_seg = segment_path(&dir.0, active_id);
+        let clean_seg = fs::read(&active_seg).unwrap();
+        let idx_file = index_path(&dir.0);
+        let clean_idx = fs::read(&idx_file).unwrap();
+
+        // 1. Torn uncommitted `XSCL` header (bad magic, >= 18 bytes) past `required_end` in active segment.
+        let mut seg_bad_magic = clean_seg.clone();
+        seg_bad_magic.extend_from_slice(
+            b"XS\x00\x00\xDE\xAD\xBE\xEF\x01\x02\x03\x04\xFF\x00\xFF\xFF\xFF\xFF\xAA\xBB",
+        );
+        fs::write(&active_seg, &seg_bad_magic).unwrap();
+        {
+            let mut reopened = SegmentedSealChainLog::open(&dir.0, cfg).unwrap();
+            assert_eq!(reopened.len(), 6);
+            assert_eq!(
+                reopened.get_record(5).unwrap().unwrap().payload,
+                b"sealed-epoch-5"
+            );
+        }
+        assert_eq!(fs::read(&active_seg).unwrap(), clean_seg);
+
+        // 2. Torn uncommitted `XSCL` header with valid magic but invalid kind / oversized payload_len.
+        let mut seg_bad_kind = clean_seg.clone();
+        let mut torn_hdr = [0u8; SEAL_SEGMENT_RECORD_HEADER_BYTES];
+        torn_hdr[0..4].copy_from_slice(&SEAL_SEGMENT_RECORD_MAGIC);
+        torn_hdr[12] = 0xFE; // invalid kind
+        torn_hdr[14..18].copy_from_slice(&u32::MAX.to_le_bytes()); // oversized length
+        seg_bad_kind.extend_from_slice(&torn_hdr);
+        seg_bad_kind.extend_from_slice(&[0u8; 64]);
+        fs::write(&active_seg, &seg_bad_kind).unwrap();
+        {
+            let reopened = SegmentedSealChainLog::open(&dir.0, cfg).unwrap();
+            assert_eq!(reopened.len(), 6);
+        }
+        assert_eq!(fs::read(&active_seg).unwrap(), clean_seg);
+
+        // 3. Multi-entry zero-filled EOF tail (`[0u8; 4096]` = 128 x 32 B entries) in `seal_chain.idx`.
+        let mut idx_zero_page = clean_idx.clone();
+        idx_zero_page.extend_from_slice(&[0u8; 4096]);
+        fs::write(&idx_file, &idx_zero_page).unwrap();
+        {
+            let mut reopened = SegmentedSealChainLog::open(&dir.0, cfg).unwrap();
+            assert_eq!(reopened.len(), 6);
+            assert_eq!(
+                reopened.get_record(5).unwrap().unwrap().payload,
+                b"sealed-epoch-5"
+            );
+        }
+        assert_eq!(fs::read(&idx_file).unwrap(), clean_idx);
+
+        // 4. Single torn partial entry inside a pre-allocated zero page (`16 torn B + 4080 zero B`) at EOF.
+        let mut idx_torn_plus_zeros = clean_idx.clone();
+        idx_torn_plus_zeros.extend_from_slice(&[0x5A; 16]);
+        idx_torn_plus_zeros.extend_from_slice(&[0u8; 4080]);
+        fs::write(&idx_file, &idx_torn_plus_zeros).unwrap();
+        {
+            let reopened = SegmentedSealChainLog::open(&dir.0, cfg).unwrap();
+            assert_eq!(reopened.len(), 6);
+        }
+        assert_eq!(fs::read(&idx_file).unwrap(), clean_idx);
+
+        // 5. Mid-file zeroed entry followed by intact later entries MUST STILL fail closed!
+        let mut idx_zero_mid = clean_idx.clone();
+        let entry1_start = SEAL_INDEX_MAGIC.len() + SEAL_INDEX_ENTRY_BYTES;
+        idx_zero_mid[entry1_start..entry1_start + SEAL_INDEX_ENTRY_BYTES].fill(0);
+        fs::write(&idx_file, &idx_zero_mid).unwrap();
+        let err = SegmentedSealChainLog::open(&dir.0, cfg).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&idx_file).unwrap(), idx_zero_mid);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn da_c1_5_segmented_seal_chain_refuses_windows_ntfs_junction() {
+        let dir = TempDir::new("da_c1_5_seal_chain_junction");
+        let real_dir = dir.0.join("real_chain");
+        let junction = dir.0.join("junction_chain");
+        let cfg = SegmentedSealChainConfig {
+            max_segment_bytes: 64 * 1024,
+            max_cached_entries: 16,
+            sync_on_write: false,
+        };
+        {
+            let mut log = SegmentedSealChainLog::open(&real_dir, cfg).unwrap();
+            log.append_record(0, SealChainRecordKind::GenesisLink, 0, b"gen")
+                .unwrap();
+        }
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &real_dir.to_string_lossy(),
+            ])
+            .status()
+            .expect("invoke cmd /C mklink /J");
+        assert!(status.success(), "mklink /J failed: {status}");
+
+        let err = SegmentedSealChainLog::open(&junction, cfg).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let _ = fs::remove_dir(&junction);
     }
 }

@@ -117,6 +117,22 @@ pub(super) fn apply_finalized_tx_to_wal(
 /// Batched group-commit twin of [`apply_finalized_tx_to_wal`] routed strictly through mandatory
 /// §3.4 Driver #5 [`xcr_state_transition::tx_driver::apply_certified_fast_pay_into_wal`] (`CR-18`,
 /// `HI-25`, `[S3-05]`): appends fast-pay records into the WAL group-commit buffer so the main
+/// Promotes any cold-evicted sender account referenced by a fast-path transfer back into hot RAM
+/// so admission, vote verification, and commit application never reject cold accounts as unknown
+/// (`DA-C3 F-01B`).
+pub(super) fn promote_fast_pay_sender_if_needed(
+    ledger: &mut PersistentLedger,
+    tx: &Transaction,
+) -> io::Result<bool> {
+    match &tx.kind {
+        TransactionKind::FastTransfer { from, .. }
+        | TransactionKind::BatchFastTransfer { from, .. } => {
+            ledger.promote_cold_account_if_needed(from)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// event loop amortizes 1 `fsync` per 25 ms / 256-record batch while `pending_durable_receipts`
 /// holds client finality replies until `flush_pending_group_commit()` confirms durability.
 pub(super) fn apply_finalized_tx_to_wal_buffered(
@@ -127,6 +143,7 @@ pub(super) fn apply_finalized_tx_to_wal_buffered(
     ledger: &mut PersistentLedger,
     locks: &mut BTreeMap<(Address, u64), Hash32>,
 ) -> io::Result<bool> {
+    let _ = promote_fast_pay_sender_if_needed(ledger, tx)?;
     let res = ledger.with_engine_and_buffered_sink(|engine, sink| {
         apply_certified_fast_pay_into_wal(
             engine,
@@ -145,10 +162,13 @@ pub(super) fn apply_finalized_tx_to_wal_buffered(
     }
 }
 
-/// Cheap `O(1)` main-loop state validation for fast transfers (`HI-25`): when a `FastTransfer`
-/// carries an `innocence_nullifier`, validates cheap structural/replay fields on the main loop
-/// WITHOUT running synchronous `verify_clean_origin` STARK verification (which is offloaded to
-/// `CryptoVerifyPool` alongside PQ signature and Bulletproof verification!).
+/// Cheap `O(1)` main-loop state validation for fast transfers (`HI-25`, `DA-C3 F-12`): when a
+/// `FastTransfer` carries an `innocence_nullifier`, validates cheap structural/replay fields on
+/// the main loop WITHOUT running synchronous `verify_clean_origin` STARK verification (offloaded
+/// to `CryptoVerifyPool`) and delegates directly to
+/// [`xcr_state_transition::fast_pay::validate_fast_transfer_state_with_innocence_mode`] with
+/// `verify_innocence = false` so `non_equivocation_locks` and `finalized_txs` check the real
+/// unmodified `tx.id`!
 #[allow(clippy::too_many_arguments)]
 pub(super) fn validate_fast_transfer_state_cheap(
     chain: &ChainDomain,
@@ -189,18 +209,9 @@ pub(super) fn validate_fast_transfer_state_cheap(
         {
             return Err(PaymentRejection::InvalidInnocenceProof);
         }
-        let mut stripped = tx.clone();
-        if let TransactionKind::FastTransfer {
-            ref mut innocence_nullifier,
-            ..
-        } = stripped.kind
-        {
-            *innocence_nullifier = None;
-        }
-        stripped.id = tx_signing_digest(chain, &stripped.kind);
-        return validate_fast_transfer_state(
+        return xcr_state_transition::fast_pay::validate_fast_transfer_state_with_innocence_mode(
             chain,
-            &stripped,
+            tx,
             value_commitment,
             bulletproof_672,
             ledger,
@@ -211,9 +222,10 @@ pub(super) fn validate_fast_transfer_state_cheap(
             day,
             frozen_accounts,
             frozen_stealth,
+            false,
         );
     }
-    validate_fast_transfer_state(
+    xcr_state_transition::fast_pay::validate_fast_transfer_state_with_innocence_mode(
         chain,
         tx,
         value_commitment,
@@ -226,6 +238,7 @@ pub(super) fn validate_fast_transfer_state_cheap(
         day,
         frozen_accounts,
         frozen_stealth,
+        true,
     )
 }
 
@@ -241,6 +254,9 @@ impl NodeState {
         bp_preverified: bool,
         sign_vote: impl FnOnce(&Hash32) -> V,
     ) -> Result<PersistedFastPayVote<V>, FastPayVoteError<io::Error>> {
+        // [DA-C3 F-01B]: Promote cold-evicted sender account before fast-pay vote admission.
+        let _ = promote_fast_pay_sender_if_needed(&mut self.durability.ledger, tx)
+            .map_err(FastPayVoteError::Sink)?;
         let min_fee_bits = self.fast_pay_min_fee_bits();
         let day = xcr_state_transition::day_index(self.consensus.seal.last_seal_time_unix);
         let frozen_accounts = self
@@ -365,6 +381,9 @@ impl NodeState {
                 );
                 return Ok(Flow::Continue);
             }
+            // [DA-C3 F-01B]: Promote cold-evicted sender account before cheap state validation
+            // and `SenderKey::of` so cold accounts can submit fast-pay without unknown-sender errors.
+            let _ = promote_fast_pay_sender_if_needed(&mut self.durability.ledger, &tx)?;
             let min_fee_bits = self.fast_pay_min_fee_bits();
             if let Err(reason) = validate_fast_transfer_state_cheap(
                 &self.config.chain,

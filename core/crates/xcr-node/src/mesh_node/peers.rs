@@ -324,6 +324,27 @@ pub(super) fn initiate_handshake(
 /// Maximum invalid full-size Flight-4 `ResponderAuth` recovery retries permitted per peer
 /// before dropping an outbound V4 handshake (`RB3-MED-02`).
 pub(super) const MAX_V4_INVALID_AUTH_RETRIES: u8 = 8;
+/// Interval between retransmissions of an unanswered V4 handshake flight (`Init` or fragmented
+/// ~30 KiB `SLH-DSA-256s` `InitiatorAuth`) under UDP packet loss (`C3`).
+pub(super) const V4_FLIGHT_RESEND_INTERVAL: Duration = Duration::from_millis(1_500);
+/// Maximum retransmissions of an unanswered V4 handshake flight within the handshake TTL (`C3`).
+pub(super) const MAX_V4_FLIGHT_RESENDS: u8 = 6;
+/// Minimum interval between cached Flight-4 (`ResponderAuth`) resends for duplicate Flight-3
+/// retransmissions under packet loss (`C3`).
+pub(super) const V4_RESPONDER_AUTH_RESEND_INTERVAL: Duration = Duration::from_millis(1_000);
+/// Maximum cached responder Flight-4 entries kept for duplicate Flight-3 recovery under loss.
+pub(super) const MAX_V4_RESPONDER_AUTH_CACHE: usize = 64;
+
+/// Cached responder Flight-4 (`ResponderAuth`) entry allowing `O(1)` recovery (zero re-signing,
+/// zero crypto, bounded anti-amplification) when a fragmented ~30 KiB `SLH-DSA-256s` Flight-4
+/// drops a datagram under WAN loss and the initiator retransmits its identical Flight-3 (`C3`).
+pub(super) struct CachedV4ResponderAuth {
+    pub(super) auth_digest: Hash32,
+    pub(super) reply_payload: Vec<u8>,
+    pub(super) created_at: Instant,
+    pub(super) last_sent: Instant,
+    pub(super) resends: u8,
+}
 
 /// Minimum valid `HandshakeAuthV4::ciphertext` byte length for the negotiated V4 suite, matching
 /// `xcr-p2p`'s inbound Flight-3 anti-DoS pre-check (`RB3-MED-02`). Rejects 100% of single-UDP-packet
@@ -348,6 +369,11 @@ pub(super) struct PendingHandshakeV4 {
     pub(super) ephemeral_pub: [u8; 32],
     pub(super) invalid_auth_attempts: u8,
     pub(super) started: Instant,
+    /// Wire-encoded latest outbound V4 flight (`Init` before Flight 2, `InitiatorAuth` after
+    /// Flight 2) cached for bounded retransmission under fragmented `SLH-DSA-256s` UDP loss (`C3`).
+    pub(super) last_flight_payload: Vec<u8>,
+    pub(super) last_sent: Instant,
+    pub(super) resends: u8,
 }
 
 /// Initiates an outbound suite-agile Handshake V4 (`SLH-DSA-256s` / `HybridMlDsa87` / `Hybrid65` +
@@ -414,6 +440,12 @@ pub(super) fn initiate_handshake_v4_with_retries(
         return Ok(());
     };
     let ephemeral_pub = init_msg.ephemeral_pub;
+    let payload = xcr_p2p::HandshakePacketV4::Init {
+        cookie,
+        init: init_msg,
+    }
+    .encode();
+    let now = Instant::now();
     pending_v4.insert(
         target_addr,
         PendingHandshakeV4 {
@@ -421,14 +453,12 @@ pub(super) fn initiate_handshake_v4_with_retries(
             chosen_suite: None,
             ephemeral_pub,
             invalid_auth_attempts,
-            started: Instant::now(),
+            started: now,
+            last_flight_payload: payload.clone(),
+            last_sent: now,
+            resends: 0,
         },
     );
-    let payload = xcr_p2p::HandshakePacketV4::Init {
-        cookie,
-        init: init_msg,
-    }
-    .encode();
     endpoint.send_1rtt_raw(target_addr, ChannelTag::P2pHandshake, &payload)?;
     Ok(())
 }

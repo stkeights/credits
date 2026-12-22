@@ -148,6 +148,7 @@ pub(crate) fn verify_seal_shares_with_bounded_decay(
 /// [`verify_seal_shares_with_bounded_decay`] bound to the canonical previous finalized
 /// `expected_prev_state_root` (`C-01`) and epoch [`xcr_ponc::ZkFoldBatchProof`]s so forged ZK fold
 /// proofs over dummy `prev_state_root` hashes are rejected at the node layer.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_seal_shares_with_zk_proofs_bound(
     rules: &RuleSchedule,
@@ -160,7 +161,7 @@ pub(crate) fn verify_seal_shares_with_zk_proofs_bound(
     max_silent_intervals: u64,
     zk_batch_proofs: &[xcr_ponc::ZkFoldBatchProof],
 ) -> io::Result<VerifiedSeal> {
-    xcr_epoch_kernel::seal::verify_seal_shares_with_zk_proofs_bound(
+    verify_seal_shares_with_zk_proofs_bound_and_eligible_relays(
         rules,
         sealing_epoch,
         epoch_seed,
@@ -170,6 +171,36 @@ pub(crate) fn verify_seal_shares_with_zk_proofs_bound(
         sealed_shares,
         max_silent_intervals,
         zk_batch_proofs,
+        None,
+    )
+}
+
+/// [`verify_seal_shares_with_zk_proofs_bound`] additionally passing consensus-eligible `EdgeRelay`
+/// addresses (`current_committee` members and their settled reward keys, `DA-P3-1`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_seal_shares_with_zk_proofs_bound_and_eligible_relays(
+    rules: &RuleSchedule,
+    sealing_epoch: EpochId,
+    epoch_seed: &Hash32,
+    prev_difficulty_q8: Option<u32>,
+    expected_prev_state_root: Option<Hash32>,
+    last_seal_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    sealed_shares: &[(ComputeShare, PublicKey, PublicKey)],
+    max_silent_intervals: u64,
+    zk_batch_proofs: &[xcr_ponc::ZkFoldBatchProof],
+    eligible_edge_relays: Option<&BTreeSet<Address>>,
+) -> io::Result<VerifiedSeal> {
+    xcr_epoch_kernel::seal::verify_seal_shares_with_zk_proofs_bound_and_eligible_relays(
+        rules,
+        sealing_epoch,
+        epoch_seed,
+        prev_difficulty_q8,
+        expected_prev_state_root,
+        last_seal_shares,
+        sealed_shares,
+        max_silent_intervals,
+        zk_batch_proofs,
+        eligible_edge_relays,
     )
     .map_err(|rejected| io::Error::new(io::ErrorKind::InvalidData, rejected.0))
 }

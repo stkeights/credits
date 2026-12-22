@@ -41,7 +41,7 @@
 //!   layout must stay backwards-readable so existing node logs replay cleanly across upgrades.
 
 use std::convert::Infallible;
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
@@ -56,64 +56,9 @@ pub use xcr_state::wal_header::*;
 const WAL_STREAM_VERIFY_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Opens `path` read-only without following symbolic links or Windows reparse points, refusing
-/// non-regular files and Unix TOCTOU symlink swaps.
+/// non-regular files and Unix TOCTOU symlink swaps (`DA-C1-5`).
 fn open_wal_read_nofollow(path: &Path) -> io::Result<File> {
-    let pre_meta = fs::symlink_metadata(path)?;
-    if pre_meta.file_type().is_symlink() || !pre_meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "refusing to verify WAL through symbolic link or non-regular file {}",
-                path.display()
-            ),
-        ));
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut flags = 0i32;
-        if let Some(nofollow) = xcr_secrets::owner_only::unix_o_nofollow() {
-            flags |= nofollow;
-        }
-        if let Some(nonblock) = xcr_secrets::owner_only::unix_o_nonblock() {
-            flags |= nonblock;
-        }
-        if flags != 0 {
-            opts.custom_flags(flags);
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000): refuse following symlinks/junctions.
-        opts.custom_flags(0x0020_0000);
-    }
-    let file = opts.open(path)?;
-    let opened = file.metadata()?;
-    if !opened.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("WAL path {} is not a regular file", path.display()),
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let seen = fs::symlink_metadata(path)?;
-        if seen.file_type().is_symlink() || (opened.dev(), opened.ino()) != (seen.dev(), seen.ino())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "WAL path {} changed or became a symlink while opening",
-                    path.display()
-                ),
-            ));
-        }
-    }
-    Ok(file)
+    xcr_durable_fs::open_regular_nofollow(path)
 }
 
 fn map_wal_stream_error(path: &Path, err: WalStreamError<Infallible>) -> io::Error {
@@ -249,6 +194,7 @@ impl WalFrame for WalRecord {
 mod tests {
     use super::*;
     use crate::ledger::PersistentLedger;
+    use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use xcr_crypto::{Keypair, SignatureScheme};

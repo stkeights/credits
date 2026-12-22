@@ -86,7 +86,8 @@ impl NodeState {
                 let expected_prev_root = self.expected_zk_prev_state_root();
                 let zk_proofs =
                     self.epoch_zk_batch_proofs(epoch, &self.consensus.active_epoch_seed);
-                let Ok(verified) = verify_seal_shares_with_zk_proofs_bound(
+                let eligible_relays = self.eligible_edge_relays_for_epoch(epoch);
+                let Ok(verified) = verify_seal_shares_with_zk_proofs_bound_and_eligible_relays(
                     &self.config.rules,
                     epoch,
                     &self.consensus.active_epoch_seed,
@@ -96,6 +97,7 @@ impl NodeState {
                     &shares,
                     max_silence,
                     &zk_proofs,
+                    eligible_relays.as_ref(),
                 ) else {
                     return Vec::new();
                 };
@@ -133,7 +135,10 @@ impl NodeState {
                             releases: list.releases.clone(),
                         };
                         self.broadcast_to_committee(None, &pool_msg);
-                        self.settlement.pool_book.keep_list(list);
+                        let protected = self.active_seal_pool_list_digests();
+                        self.settlement
+                            .pool_book
+                            .keep_list_protecting(list, &protected);
                     }
                 }
                 let relay_ctx = self.build_relay_seal_context(epoch, &verified, &reserves);

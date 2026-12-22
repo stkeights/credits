@@ -9,16 +9,25 @@
 //! hops time out.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use xcr_primitives::{Address, EpochId};
 use xcr_wire_protocol::p2p::{P2pMessage, PeerEndpointRecord};
 
 use crate::kademlia_table::{
-    KademliaRoutingTable, PeerDescriptor, SubnetBucket, is_routable_dht_ip, subnet_bucket,
-    xor_distance,
+    KademliaRoutingTable, PeerDescriptor, SubnetBucket, is_public_ip, is_routable_dht_ip,
+    subnet_bucket, xor_distance,
 };
+
+#[inline]
+fn is_allowed_dht_ip(ip: &IpAddr, require_public_ips: bool) -> bool {
+    if require_public_ips {
+        is_public_ip(ip) && is_routable_dht_ip(ip)
+    } else {
+        is_routable_dht_ip(ip)
+    }
+}
 
 /// Parallel concurrency factor (`alpha = 3`) for iterative Kademlia lookups (`[S3-09]`).
 pub const KADEMLIA_ALPHA: usize = 3;
@@ -67,6 +76,7 @@ pub struct PeerEndpointStore {
     max_records: usize,
     ttl: Duration,
     current_epoch: Option<EpochId>,
+    require_public_ips: bool,
 }
 
 impl Default for PeerEndpointStore {
@@ -88,7 +98,40 @@ impl PeerEndpointStore {
             max_records: max_records.max(1),
             ttl: ttl.max(Duration::from_secs(1)),
             current_epoch: None,
+            require_public_ips: false,
         }
+    }
+
+    /// Configures whether stored [`PeerEndpointRecord`] direct addresses must be globally
+    /// routable public unicast IPs (`true` for Mainnet/Testnet, `false` for LocalDevnet/tests,
+    /// `DA-C2-02`).
+    #[must_use]
+    pub fn with_require_public_ips(mut self, require: bool) -> Self {
+        self.set_require_public_ips(require);
+        self
+    }
+
+    /// Enables or disables public-IP enforcement on stored [`PeerEndpointRecord`] direct
+    /// addresses, pruning any already-stored records containing non-public direct addresses when
+    /// enabled (`DA-C2-02`).
+    pub fn set_require_public_ips(&mut self, require: bool) {
+        self.require_public_ips = require;
+        if require {
+            self.records.retain(|_, entry| {
+                entry
+                    .record
+                    .direct_addrs
+                    .iter()
+                    .all(|a| is_allowed_dht_ip(&a.ip(), true))
+            });
+        }
+    }
+
+    /// Returns `true` when non-public direct addresses are rejected (`DA-C2-02`).
+    #[inline]
+    #[must_use]
+    pub const fn require_public_ips(&self) -> bool {
+        self.require_public_ips
     }
 
     /// Sets the local node's current consensus epoch and prunes any stored endpoint records that
@@ -180,8 +223,11 @@ impl PeerEndpointStore {
 
     /// Validates that `record` carries at least one routable direct address (non-zero port,
     /// routable DHT IP, canonicalized in place) OR at least one non-self relay peer, and zero
-    /// malformed/unroutable direct addresses (`LO-08`).
-    pub(crate) fn has_valid_routable_endpoints(record: &mut PeerEndpointRecord) -> bool {
+    /// malformed/unroutable direct addresses (`LO-08`, `DA-C2-02`).
+    pub(crate) fn has_valid_routable_endpoints(
+        record: &mut PeerEndpointRecord,
+        require_public_ips: bool,
+    ) -> bool {
         if record.direct_addrs.is_empty() && record.relay_peers.is_empty() {
             return false;
         }
@@ -190,7 +236,7 @@ impl PeerEndpointStore {
         }
         for addr in &mut record.direct_addrs {
             *addr = crate::canonical_peer_addr(*addr);
-            if addr.port() == 0 || !is_routable_dht_ip(&addr.ip()) {
+            if addr.port() == 0 || !is_allowed_dht_ip(&addr.ip(), require_public_ips) {
                 return false;
             }
         }
@@ -210,7 +256,7 @@ impl PeerEndpointStore {
         {
             return false;
         }
-        if !Self::has_valid_routable_endpoints(&mut record) {
+        if !Self::has_valid_routable_endpoints(&mut record, self.require_public_ips) {
             return false;
         }
         let mut record_subnets: BTreeSet<SubnetBucket> = BTreeSet::new();
@@ -441,11 +487,16 @@ struct ActiveQuery {
 }
 
 impl ActiveQuery {
-    fn absorb_peers(&mut self, peers: Vec<PeerDescriptor>, local_address: Option<Address>) {
+    fn absorb_peers(
+        &mut self,
+        peers: Vec<PeerDescriptor>,
+        local_address: Option<Address>,
+        require_public_ips: bool,
+    ) {
         for mut peer in peers {
             peer.socket_addr = crate::canonical_peer_addr(peer.socket_addr);
             if peer.socket_addr.port() == 0
-                || !is_routable_dht_ip(&peer.socket_addr.ip())
+                || !is_allowed_dht_ip(&peer.socket_addr.ip(), require_public_ips)
                 || local_address == Some(peer.address)
             {
                 continue;
@@ -580,6 +631,7 @@ pub struct KademliaQueryDriver {
     hop_timeout: Duration,
     query_timeout: Duration,
     current_epoch: Option<EpochId>,
+    require_public_ips: bool,
 }
 
 impl Default for KademliaQueryDriver {
@@ -601,7 +653,31 @@ impl KademliaQueryDriver {
             hop_timeout: KADEMLIA_HOP_TIMEOUT,
             query_timeout: KADEMLIA_QUERY_TIMEOUT,
             current_epoch: None,
+            require_public_ips: false,
         }
+    }
+
+    /// Configures whether iterative Kademlia peer candidates and resolved [`PeerEndpointRecord`]
+    /// direct addresses must be globally routable public unicast IPs (`true` for Mainnet/Testnet,
+    /// `false` for LocalDevnet/tests, `DA-C2-02`).
+    #[must_use]
+    pub fn with_require_public_ips(mut self, require: bool) -> Self {
+        self.require_public_ips = require;
+        self
+    }
+
+    /// Enables or disables public-IP enforcement on iterative Kademlia query candidates and
+    /// resolved [`PeerEndpointRecord`] direct addresses (`DA-C2-02`).
+    pub fn set_require_public_ips(&mut self, require: bool) {
+        self.require_public_ips = require;
+    }
+
+    /// Returns `true` when non-public peer candidates and endpoint records are rejected
+    /// (`DA-C2-02`).
+    #[inline]
+    #[must_use]
+    pub const fn require_public_ips(&self) -> bool {
+        self.require_public_ips
     }
 
     /// Configures the local consensus epoch used to enforce [`PeerEndpointRecord`] freshness
@@ -666,7 +742,7 @@ impl KademliaQueryDriver {
             started_at: now,
             candidates: BTreeMap::new(),
         };
-        query.absorb_peers(seeds, self.local_address);
+        query.absorb_peers(seeds, self.local_address, self.require_public_ips);
         let outbound = query.dispatch_next(now);
         if !outbound.is_empty() {
             self.active.insert(query_id, query);
@@ -718,7 +794,7 @@ impl KademliaQueryDriver {
             return (Vec::new(), None);
         }
         cand.state = CandidateState::Responded;
-        query.absorb_peers(returned_peers, self.local_address);
+        query.absorb_peers(returned_peers, self.local_address, self.require_public_ips);
         let outbound = query.dispatch_next(now);
         if outbound.is_empty() && query.is_converged() {
             let done = self
@@ -758,10 +834,11 @@ impl KademliaQueryDriver {
         }
         cand.state = CandidateState::Responded;
         let current_epoch = self.current_epoch;
+        let require_public_ips = self.require_public_ips;
         if let Some(mut rec) = record
             && rec.address == query.target
             && current_epoch.is_none_or(|cur| PeerEndpointStore::epoch_is_fresh(rec.epoch, cur))
-            && PeerEndpointStore::has_valid_routable_endpoints(&mut rec)
+            && PeerEndpointStore::has_valid_routable_endpoints(&mut rec, require_public_ips)
             && rec.verify()
         {
             let done = self
@@ -771,7 +848,7 @@ impl KademliaQueryDriver {
                 .build_result(Some(rec));
             return (Vec::new(), Some(done));
         }
-        query.absorb_peers(closer_peers, self.local_address);
+        query.absorb_peers(closer_peers, self.local_address, self.require_public_ips);
         let outbound = query.dispatch_next(now);
         if outbound.is_empty() && query.is_converged() {
             let done = self
@@ -1442,5 +1519,269 @@ mod tests {
         let res = done3.expect("valid routable record must complete LookupPeerEndpoint");
         assert_eq!(res.endpoint_record, Some(valid_rec));
         assert_eq!(driver.active_query_count(), 0);
+    }
+
+    #[test]
+    fn da_c2_02_require_public_ips_rejects_metadata_cgnat_benchmarking_lan_and_loopback() {
+        let t0 = Instant::now();
+        let blocked_ips = [
+            "169.254.169.254",
+            "169.254.0.1",
+            "::ffff:169.254.169.254",
+            "fd00:ec2::254",
+            "fe80::1",
+            "fec0::1",
+            "100.64.0.1",
+            "198.18.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "127.0.0.1",
+            "::1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "2001:db8::1",
+            "0.0.0.0",
+            "224.0.0.1",
+        ];
+
+        // 1. `PeerEndpointStore` with `require_public_ips == true` rejects ALL non-public IPs
+        //    and accepts genuine public IPv4/IPv6 records.
+        let mut store = PeerEndpointStore::new().with_require_public_ips(true);
+        assert!(store.require_public_ips());
+        for (idx, ip_s) in blocked_ips.iter().enumerate() {
+            let mut seed = [0x21; 32];
+            seed[0] = idx as u8;
+            let addr = SocketAddr::new(ip_s.parse().unwrap(), 9501);
+            let rec = make_signed_record(
+                seed,
+                SignatureScheme::HybridSchnorr25519MlDsa65,
+                10,
+                1,
+                addr,
+            );
+            assert!(
+                !store.put(rec, t0),
+                "PeerEndpointStore(require_public_ips=true) must reject {ip_s}"
+            );
+        }
+        assert!(store.is_empty());
+
+        let pub_v4 = make_signed_record(
+            [0xaa; 32],
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+            10,
+            1,
+            "8.8.8.8:9501".parse().unwrap(),
+        );
+        let pub_v6 = make_signed_record(
+            [0xbb; 32],
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+            10,
+            1,
+            "[2001:4860:4860::8888]:9501".parse().unwrap(),
+        );
+        assert!(store.put(pub_v4.clone(), t0));
+        assert!(store.put(pub_v6.clone(), t0));
+        assert_eq!(store.len(), 2);
+
+        // 2. Enabling `set_require_public_ips(true)` on a store that previously held a private
+        //    devnet record immediately prunes the non-public entry while keeping public ones.
+        let mut dev_store = PeerEndpointStore::new();
+        let loopback_rec = make_signed_record(
+            [0xcc; 32],
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+            10,
+            1,
+            "127.0.0.1:9501".parse().unwrap(),
+        );
+        assert!(dev_store.put(loopback_rec.clone(), t0));
+        assert!(dev_store.put(pub_v4.clone(), t0));
+        assert_eq!(dev_store.len(), 2);
+        dev_store.set_require_public_ips(true);
+        assert!(dev_store.get(&loopback_rec.address, t0).is_none());
+        assert_eq!(dev_store.get(&pub_v4.address, t0), Some(&pub_v4));
+
+        // 3. `KademliaQueryDriver` with `require_public_ips == true` rejects non-public seeds,
+        //    referrals, AND endpoint records while resolving genuine public records cleanly!
+        let mut driver = KademliaQueryDriver::new(None);
+        driver.set_require_public_ips(true);
+        assert!(driver.require_public_ips());
+
+        let bad_seeds: Vec<PeerDescriptor> = blocked_ips
+            .iter()
+            .enumerate()
+            .map(|(i, ip_s)| {
+                let mut id = [0u8; 32];
+                id[0] = 0x70;
+                id[31] = i as u8 + 1;
+                PeerDescriptor::new(
+                    Address::from_bytes(id),
+                    [i as u8; 32],
+                    SocketAddr::new(ip_s.parse().unwrap(), 9501),
+                )
+            })
+            .collect();
+        let (_, rpcs_bad) = driver.start_find_node(pub_v4.address, bad_seeds.clone(), t0);
+        assert!(
+            rpcs_bad.is_empty(),
+            "KademliaQueryDriver(require_public_ips=true) must drop all non-public seed peers"
+        );
+        assert_eq!(driver.active_query_count(), 0);
+
+        let public_seed = PeerDescriptor::new(
+            Address::from_bytes([0x61; 32]),
+            [0x61; 32],
+            "1.1.1.1:9501".parse().unwrap(),
+        );
+        let public_holder = PeerDescriptor::new(
+            Address::from_bytes([0x62; 32]),
+            [0x62; 32],
+            "44.10.1.5:9501".parse().unwrap(),
+        );
+        let (qid, init_rpcs) =
+            driver.start_lookup_endpoint(pub_v4.address, vec![public_seed.clone()], t0);
+        assert_eq!(init_rpcs.len(), 1);
+
+        // Responder offers a signed record pointing to cloud metadata `169.254.169.254` PLUS
+        // non-public referrals AND one valid public referral (`public_holder`).
+        // The metadata record and non-public referrals MUST be ignored, advancing to `public_holder`!
+        let imds_rec = make_signed_record(
+            [0xaa; 32],
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+            10,
+            2,
+            "169.254.169.254:80".parse().unwrap(),
+        );
+        let mut mixed_referrals = bad_seeds;
+        mixed_referrals.push(public_holder.clone());
+        let (hop2, done1) = driver.on_endpoint_record_reply(
+            qid,
+            public_seed.address,
+            Some(imds_rec),
+            mixed_referrals,
+            t0 + Duration::from_millis(10),
+        );
+        assert!(
+            done1.is_none(),
+            "cloud metadata endpoint record must be ignored by KademliaQueryDriver"
+        );
+        assert_eq!(hop2.len(), 1);
+        assert_eq!(hop2[0].to_peer.address, public_holder.address);
+
+        let (_, done2) = driver.on_endpoint_record_reply(
+            qid,
+            public_holder.address,
+            Some(pub_v4.clone()),
+            Vec::new(),
+            t0 + Duration::from_millis(20),
+        );
+        assert_eq!(done2.unwrap().endpoint_record, Some(pub_v4));
+    }
+
+    #[test]
+    fn da_c2_tg4_peer_endpoint_store_multi_slash24_sybil_eviction() {
+        let mut store = PeerEndpointStore::with_limits(40, Duration::from_secs(600))
+            .with_require_public_ips(true);
+        let t0 = Instant::now();
+
+        // 1. Admit 8 honest direct validator records across distinct public `/24`s first.
+        let mut honest_addrs = Vec::new();
+        for i in 0..8u8 {
+            let mut seed = [0x10; 32];
+            seed[0] = i;
+            let rec = make_signed_record(
+                seed,
+                SignatureScheme::HybridSchnorr25519MlDsa65,
+                10,
+                1,
+                SocketAddr::from(([44, 10, i + 1, 1], 9501)),
+            );
+            honest_addrs.push(rec.address);
+            assert!(store.put(rec, t0 + Duration::from_secs(u64::from(i))));
+        }
+
+        // 2. Admit 10 relay-only records (cap = 40 / 4 = 10) at later timestamps.
+        let mut relay_addrs = Vec::new();
+        for i in 0..10u8 {
+            let mut seed = [0x30; 32];
+            seed[0] = i;
+            let mut kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, seed);
+            let mut relay_id = [0u8; 32];
+            relay_id[0] = 0x90;
+            relay_id[1] = i;
+            let mut rec = PeerEndpointRecord {
+                address: kp.address(),
+                epoch: EpochId(10),
+                seq: 1,
+                nat_kind: 3,
+                direct_addrs: Vec::new(),
+                relay_peers: vec![Address::from_bytes(relay_id)],
+                public_key: kp.public_key(),
+                signature: Vec::new(),
+            };
+            assert!(rec.sign(&mut kp));
+            relay_addrs.push(rec.address);
+            assert!(store.put_from(
+                rec,
+                Some(SocketAddr::from(([44, 11, i + 1, 1], 9501))),
+                t0 + Duration::from_secs(10 + u64::from(i)),
+            ));
+        }
+        assert_eq!(store.len(), 18);
+
+        // 3. Single-`/24` Sybil flood (`44.20.1.0/24`, 30 distinct keys) MUST cap strictly at
+        //    `MAX_ENDPOINT_RECORDS_PER_SUBNET` (`16`).
+        let mut accepted_single_24 = 0usize;
+        for i in 0..30u8 {
+            let mut seed = [0x50; 32];
+            seed[0] = i;
+            let rec = make_signed_record(
+                seed,
+                SignatureScheme::HybridSchnorr25519MlDsa65,
+                10,
+                1,
+                SocketAddr::from(([44, 20, 1, i + 1], 9501)),
+            );
+            if store.put(rec, t0 + Duration::from_secs(30 + u64::from(i))) {
+                accepted_single_24 += 1;
+            }
+        }
+        assert_eq!(accepted_single_24, MAX_ENDPOINT_RECORDS_PER_SUBNET);
+        assert_eq!(store.len(), 34);
+
+        // 4. Multi-`/24` direct Sybil flood across 16 additional distinct `/24`s (`44.21.<k>.1`):
+        //    - Store stays strictly capped at `max_records` (40);
+        //    - All 10 relay-only records are evicted FIRST before ANY direct honest record is touched!
+        for i in 0..16u8 {
+            let mut seed = [0x60; 32];
+            seed[0] = i;
+            let rec = make_signed_record(
+                seed,
+                SignatureScheme::HybridSchnorr25519MlDsa65,
+                10,
+                1,
+                SocketAddr::from(([44, 21, i + 1, 1], 9501)),
+            );
+            assert!(store.put(rec, t0 + Duration::from_secs(100 + u64::from(i))));
+            assert!(store.len() <= 40);
+        }
+        assert_eq!(store.len(), 40);
+        for relay_addr in &relay_addrs {
+            assert!(
+                store
+                    .get(relay_addr, t0 + Duration::from_secs(120))
+                    .is_none(),
+                "relay-only records must be evicted before direct validator records"
+            );
+        }
+        for honest_addr in &honest_addrs {
+            assert!(
+                store
+                    .get(honest_addr, t0 + Duration::from_secs(120))
+                    .is_some(),
+                "honest direct validator record must survive while relay-only slots absorb eviction"
+            );
+        }
     }
 }

@@ -343,6 +343,12 @@ pub struct NodeSwarmUpdater {
     /// Latest epoch at which a valid custodian-signed manifest or policy rotation was observed
     /// (`SR-13` 5-year custodian-extinction sunset).
     pub(super) last_custodian_activity_epoch: u64,
+    /// Highest build number ever accepted with valid keyholder signatures (`DA-C2-01`),
+    /// preventing replayed older manifests from resetting the inactivity sunset timer.
+    pub(super) highest_keyholder_build: u64,
+    /// Irreversible epoch at which custodian inactivity sunset permanently retired keyholder
+    /// override (`DA-C2-01`). Once set, governance can NEVER revert back to `Keyholders`.
+    pub(super) custodian_sunset_epoch: Option<u64>,
     /// Verified manifests keyed by `build_number`.
     pub(super) manifests: BTreeMap<u64, NodeReleaseManifest>,
     /// Epoch when each `build_number` was first observed by this node.
@@ -471,6 +477,8 @@ impl NodeSwarmUpdater {
             persisted_signal_counts: BTreeMap::new(),
             backed_since: BTreeMap::new(),
             last_custodian_activity_epoch: 0,
+            highest_keyholder_build: 0,
+            custodian_sunset_epoch: None,
             manifests: BTreeMap::new(),
             first_seen_epoch: BTreeMap::new(),
             epochs_sealed_since_seen: BTreeMap::new(),
@@ -696,6 +704,9 @@ impl NodeSwarmUpdater {
             } else {
                 prune_cached_binaries_in_dir(&dir);
             }
+            if manifest.has_keyholder_signatures() {
+                self.highest_keyholder_build = self.highest_keyholder_build.max(b);
+            }
             self.manifests.insert(b, manifest);
         }
         self.enforce_cached_build_cap();
@@ -723,6 +734,9 @@ impl NodeSwarmUpdater {
         self.note_seal_for_health();
         for count in self.epochs_sealed_since_seen.values_mut() {
             *count = count.saturating_add(1);
+        }
+        if let Err(err) = self.latch_custodian_sunset(epoch) {
+            eprintln!("[self-update] warning: failed persisting custodian sunset state: {err}");
         }
         self.observe_sealed_compute(epoch, shares, ledger_retired_at);
     }
@@ -877,6 +891,11 @@ impl NodeSwarmUpdater {
         if self.refuses_releases {
             return Err(REFUSING_RELEASES.to_owned());
         }
+        if let Err(err) = self.latch_custodian_sunset(active_epoch) {
+            return Err(format!(
+                "failed persisting custodian sunset state at epoch {active_epoch}: {err}"
+            ));
+        }
         let Some(manifest) = NodeReleaseManifest::from_manifest_text(manifest_text) else {
             return Err("malformed NodeReleaseManifest".to_owned());
         };
@@ -909,6 +928,11 @@ impl NodeSwarmUpdater {
         if self.refuses_releases {
             return Err(REFUSING_RELEASES.to_owned());
         }
+        if let Err(err) = self.latch_custodian_sunset(active_epoch) {
+            return Err(format!(
+                "failed persisting custodian sunset state at epoch {active_epoch}: {err}"
+            ));
+        }
         let build = manifest.build_number;
         let rolled_back = self.rolled_back_builds().contains(&build);
         if rolled_back {
@@ -932,7 +956,11 @@ impl NodeSwarmUpdater {
                 format!("failed persisting first_seen_epoch for build {build}: {err}")
             })?;
         }
-        if manifest.has_keyholder_signatures()
+        if self.effective_release_phase(active_epoch) == ReleaseAuthorityPhase::Keyholders
+            && is_new
+            && build > self.current_build
+            && build > self.highest_keyholder_build
+            && manifest.has_keyholder_signatures()
             && xcr_release::verify_release_authority_at_epoch(
                 active_epoch,
                 &manifest,
@@ -940,7 +968,7 @@ impl NodeSwarmUpdater {
                 ReleaseAuthorityPhase::Keyholders,
                 None,
             )
-            && let Err(err) = self.note_custodian_activity(active_epoch)
+            && let Err(err) = self.note_keyholder_manifest_activity(build, active_epoch)
         {
             return Err(format!(
                 "failed persisting custodian activity epoch for build {build}: {err}"

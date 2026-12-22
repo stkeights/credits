@@ -501,7 +501,7 @@ fn a_copilot_cancel_refunds_only_the_sender_and_cannot_be_replayed() {
         &addr(&ALICE),
     );
     assert!(l.spent_nullifiers.contains(&signed_id) && l.spent_nullifiers.contains(&cancel_id));
-    assert!(l.finalized_txs.contains(&cancel_id));
+    assert!(l.is_tx_finalized(&cancel_id));
     assert_eq!(
         settle_due_cancellable_sends(&mut l, &rules(), T0 + 99_999).unwrap(),
         0

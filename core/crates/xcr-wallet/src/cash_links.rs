@@ -399,7 +399,14 @@ pub fn cash_link_claim_with_seed(
             ));
         };
         if link.expiry_unix == 0 || link.expiry_unix <= now_unix {
-            return Err(CashLinkClaimError::TakenBack);
+            return Err(match cash_link_state(link, Some(pin), node_addr) {
+                Ok(CashLinkState::NotFound) => CashLinkClaimError::NotFound,
+                Ok(CashLinkState::Claimed) => CashLinkClaimError::AlreadyClaimed,
+                Ok(CashLinkState::TakenBack) | Ok(CashLinkState::Funded) => {
+                    CashLinkClaimError::TakenBack
+                }
+                Err(e) => CashLinkClaimError::Node(e.to_string()),
+            });
         }
         if candidate_sweep_expiry > max_allowed_expiry {
             return Err(CashLinkClaimError::Node(

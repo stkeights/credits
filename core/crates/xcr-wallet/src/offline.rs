@@ -83,9 +83,7 @@ use xcr_sdk::offline_allowance::{
 };
 #[cfg(test)]
 use xcr_sdk::offline_allowance::{sign_allowance_open, sign_offline_payment};
-use xcr_sdk::{
-    PaymentRequestUri, hex_decode_array, hex_encode, parallel_lane_pay_digest, verify_lane_sig,
-};
+use xcr_sdk::{PaymentRequestUri, hex_decode_array, hex_encode, parallel_lane_pay_digest};
 
 /// Prefix of a relayed payment's code, delegated to `xcr-protocol`'s canonical
 /// [`xcr_contracts::gateway_interop::RELAY_ENVELOPE_PREFIX`] (`BI-M02`).

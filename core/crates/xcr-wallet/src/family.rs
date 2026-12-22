@@ -55,9 +55,11 @@ use std::time::Duration;
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{FamilyAccountWire, LimitedKeyAdjustWire, NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS};
+#[cfg(test)]
+use xcr_sdk::family_accounts::issue_family_grant;
 use xcr_sdk::family_accounts::{
-    ChildKey, FamilyAsk, FamilyJoinCode, MAX_FAMILY_NAME_BYTES, clip_name, issue_family_grant,
-    key_fingerprint, sign_family_spend,
+    ChildKey, FamilyAsk, FamilyJoinCode, MAX_FAMILY_NAME_BYTES, clip_name,
+    issue_family_grant_for_account, key_fingerprint, sign_family_spend,
 };
 use xcr_sdk::{LimitedKeyGrant, hex_decode, hex_encode, url_decode, url_encode};
 
@@ -247,20 +249,44 @@ struct FamilyBook {
     my_account: Option<LimitedKeyGrant>,
 }
 
-fn read_book(path: &Path) -> FamilyBook {
+fn read_book_with_keys(
+    path: &Path,
+    local_keys: &dyn xcr_sdk::key_rotation::AccountKeys,
+    node_opt: Option<std::net::SocketAddr>,
+) -> FamilyBook {
     let mut book = FamilyBook::default();
     let Ok(text) = fs::read_to_string(path) else {
         return book;
     };
-    let grant = |h: &str| {
-        LimitedKeyGrant::from_bytes(&crate::cli_chain(), &hex_decode(h.trim())?)
-            .map(|g| g.public_grant())
+    let chain = crate::cli_chain();
+    let mut remote_keys = crate::key_change::MapAccountKeys::default();
+    let mut fetched_owners: std::collections::BTreeSet<Address> = std::collections::BTreeSet::new();
+    let mut parse_grant = |h: &str| -> Option<LimitedKeyGrant> {
+        let raw = hex_decode(h.trim())?;
+        if let Some(g) = LimitedKeyGrant::from_bytes_in(local_keys, &chain, &raw) {
+            return Some(g.public_grant());
+        }
+        if let Some((owner, owner_pk)) = crate::key_change::peek_account_and_pubkey(&raw)
+            && owner_pk.to_address() != owner
+            && let Some(node) = node_opt
+        {
+            if fetched_owners.insert(owner)
+                && let Ok(Some(rec)) = crate::key_change::cli_key_record(&owner, node)
+            {
+                remote_keys.records.insert(owner, rec);
+            }
+            if let Some(g) = LimitedKeyGrant::from_bytes_in(&remote_keys, &chain, &raw) {
+                return Some(g.public_grant());
+            }
+        }
+        None
     };
     for line in text.lines() {
         let parts: Vec<&str> = line.split('\t').collect();
         match parts.as_slice() {
             ["child", name, addr, g] => {
-                if let (Some(a), Some(g)) = (xcr_sdk::hex_decode_array::<32>(addr), grant(g)) {
+                if let (Some(a), Some(g)) = (xcr_sdk::hex_decode_array::<32>(addr), parse_grant(g))
+                {
                     book.children
                         .retain(|(_, _, c)| c.session_id != g.session_id);
                     book.children
@@ -278,7 +304,7 @@ fn read_book(path: &Path) -> FamilyBook {
                 }
             }
             ["mypocket", g] => {
-                if let Some(g) = grant(g) {
+                if let Some(g) = parse_grant(g) {
                     book.my_account = Some(g);
                 }
             }
@@ -286,6 +312,17 @@ fn read_book(path: &Path) -> FamilyBook {
         }
     }
     book
+}
+
+fn read_book_for_seed(ctx: &PaymentsCtx<'_>, path: &Path, seed: &[u8; 32]) -> FamilyBook {
+    let (me, kp) = crate::helpers::active_account_for_seed(seed);
+    let local_keys = crate::key_change::local_account_keys_for(me, kp.public_key());
+    read_book_with_keys(path, &local_keys, Some(ctx.node))
+}
+
+#[cfg(test)]
+fn read_book(path: &Path) -> FamilyBook {
+    read_book_with_keys(path, &xcr_sdk::key_rotation::NotRotated, None)
 }
 
 fn append_line(path: &Path, line: &str) -> Result<(), String> {
@@ -341,14 +378,15 @@ pub fn run(
     let path = family_file(ctx.dir, &me, ctx.network);
     let res = match action {
         FamilyAction::Refresh => Ok(String::new()),
-        FamilyAction::MakeJoinCode { name } => make_join_code(&path, &name),
-        FamilyAction::ImportAccount { code } => import_account(&path, &seed, &code),
+        FamilyAction::MakeJoinCode { name } => make_join_code(ctx, &path, &seed, &name),
+        FamilyAction::ImportAccount { code } => import_account(ctx, &path, &seed, &code),
         FamilyAction::Pay { to, amount } => pay(ctx, &path, &seed, &to, amount),
-        FamilyAction::MakeAsk { to, amount, note } => make_ask(&path, &seed, &to, amount, &note)
-            .map(|code| {
+        FamilyAction::MakeAsk { to, amount, note } => {
+            make_ask(ctx, &path, &seed, &to, amount, &note).map(|code| {
                 view.ask_code = code;
                 String::from("Request ready. Share it with your parent to approve.")
-            }),
+            })
+        }
         FamilyAction::DismissAsk => {
             view.ask_code.clear();
             Ok(String::new())
@@ -386,7 +424,7 @@ pub fn run(
         } => change(ctx, &path, &seed, &session_id, cap, expiry_unix),
         FamilyAction::End { session_id } => end(ctx, &path, &seed, &session_id),
         FamilyAction::OpenAsk { code } => {
-            view.opened_ask = Some(open_ask(&path, &code)?);
+            view.opened_ask = Some(open_ask(ctx, &path, &seed, &code)?);
             Ok(String::new())
         }
         FamilyAction::ApproveAsk { code } => {
@@ -463,7 +501,7 @@ fn refresh(
     me: &Address,
     view: &mut FamilyView,
 ) {
-    let book = read_book(path);
+    let book = read_book_for_seed(ctx, path, seed);
     view.children = book
         .children
         .iter()
@@ -499,8 +537,13 @@ fn refresh(
     });
 }
 
-fn make_join_code(path: &Path, name: &str) -> Result<String, String> {
-    let book = read_book(path);
+fn make_join_code(
+    ctx: &PaymentsCtx<'_>,
+    path: &Path,
+    seed: &[u8; 32],
+    name: &str,
+) -> Result<String, String> {
+    let book = read_book_for_seed(ctx, path, seed);
     let name = clip_name(name, MAX_FAMILY_NAME_BYTES);
     if name.is_empty() {
         return Err("Enter your name, so your parent knows it's you.".into());
@@ -525,11 +568,15 @@ fn make_join_code(path: &Path, name: &str) -> Result<String, String> {
     ))
 }
 
-fn import_account(path: &Path, seed: &[u8; 32], code: &str) -> Result<String, String> {
-    let grant = LimitedKeyGrant::from_uri(&crate::cli_chain(), code).ok_or_else(|| {
-        String::from("That isn't a Family Pocket from a parent (xcrlimitkey1_…).")
-    })?;
-    let book = read_book(path);
+fn import_account(
+    ctx: &PaymentsCtx<'_>,
+    path: &Path,
+    seed: &[u8; 32],
+    code: &str,
+) -> Result<String, String> {
+    let grant = crate::session_keys::parse_limited_key_uri_for_node(code, ctx.node)
+        .map_err(|_| String::from("That isn't a Family Pocket from a parent (xcrlimitkey1_…)."))?;
+    let book = read_book_for_seed(ctx, path, seed);
     let (_, key) = book
         .my_key
         .ok_or_else(|| String::from("Make a join code on this device first."))?;
@@ -547,8 +594,12 @@ fn import_account(path: &Path, seed: &[u8; 32], code: &str) -> Result<String, St
     ))
 }
 
-fn my_account(path: &Path, seed: &[u8; 32]) -> Result<(ChildKey, LimitedKeyGrant), String> {
-    let book = read_book(path);
+fn my_account(
+    ctx: &PaymentsCtx<'_>,
+    path: &Path,
+    seed: &[u8; 32],
+) -> Result<(ChildKey, LimitedKeyGrant), String> {
+    let book = read_book_for_seed(ctx, path, seed);
     match (book.my_key, book.my_account) {
         (Some((_, key)), Some(g)) if key.public_key(seed) == g.session_pubkey => Ok((key, g)),
         _ => Err("This wallet has no Family Pocket yet.".into()),
@@ -562,7 +613,7 @@ fn pay(
     to: &str,
     amount: Amount,
 ) -> Result<String, String> {
-    let (key, grant) = my_account(path, seed)?;
+    let (key, grant) = my_account(ctx, path, seed)?;
     if amount.is_zero() {
         return Err("Enter an amount.".into());
     }
@@ -624,13 +675,14 @@ fn pay(
 }
 
 fn make_ask(
+    ctx: &PaymentsCtx<'_>,
     path: &Path,
     seed: &[u8; 32],
     to: &str,
     amount: Amount,
     note: &str,
 ) -> Result<String, String> {
-    let (key, grant) = my_account(path, seed)?;
+    let (key, grant) = my_account(ctx, path, seed)?;
     let parsed = xcr_sdk::parse_recipient(to).map_err(|e| e.to_string())?;
     let salt = xcr_sdk::random_salt16("XCR.FAMILY.ASK_SALT.V1");
     FamilyAsk::sign(
@@ -677,25 +729,16 @@ fn set_up(
     let entropy = xcr_crypto::os_random_32();
     let chain = crate::cli_chain();
     let expiry_unix = ctx.now_unix.saturating_add(valid_for_secs);
-    let mut grant = issue_family_grant(&chain, seed, &join.child_key, cap, expiry_unix, entropy)
-        .map_err(String::from)?;
-    let me_pk = me_kp.public_key();
-    if me != grant.owner || me_pk != grant.owner_pubkey {
-        grant.owner = me;
-        grant.owner_pubkey = me_pk;
-        grant.session_id = LimitedKeyGrant::compute_id(
-            &chain,
-            &grant.owner,
-            &grant.owner_pubkey,
-            &grant.session_pubkey,
-            cap,
-            None,
-            expiry_unix,
-            &grant.salt,
-        );
-        grant.owner_signature_bytes =
-            xcr_sdk::sign_self_contained(&mut me_kp, grant.session_id.as_bytes());
-    }
+    let grant = issue_family_grant_for_account(
+        &chain,
+        me,
+        &mut me_kp,
+        &join.child_key,
+        cap,
+        expiry_unix,
+        entropy,
+    )
+    .map_err(String::from)?;
     append_line(
         path,
         &format!(
@@ -708,8 +751,13 @@ fn set_up(
     Ok((name, grant.to_uri()))
 }
 
-fn child_grant(path: &Path, session_id: &Hash32) -> Result<(String, LimitedKeyGrant), String> {
-    read_book(path)
+fn child_grant(
+    ctx: &PaymentsCtx<'_>,
+    path: &Path,
+    seed: &[u8; 32],
+    session_id: &Hash32,
+) -> Result<(String, LimitedKeyGrant), String> {
+    read_book_for_seed(ctx, path, seed)
         .children
         .into_iter()
         .find(|(_, _, g)| g.session_id == *session_id)
@@ -725,7 +773,7 @@ fn change(
     cap: Amount,
     expiry_unix: u64,
 ) -> Result<String, String> {
-    let (name, grant) = child_grant(path, session_id)?;
+    let (name, grant) = child_grant(ctx, path, seed, session_id)?;
     if cap.is_zero() {
         return Err("A cap of zero? End the pocket instead.".into());
     }
@@ -777,36 +825,24 @@ fn end(
     seed: &[u8; 32],
     session_id: &Hash32,
 ) -> Result<String, String> {
-    let (name, grant) = child_grant(path, session_id)?;
+    let (name, grant) = child_grant(ctx, path, seed, session_id)?;
     let (_, mut kp) = crate::helpers::active_account_for_seed(seed);
-    let actor_pubkey = kp.public_key();
-    let digest = xcr_sdk::session_keys::limited_key_revoke_digest(&crate::cli_chain(), session_id);
-    let actor_signature_bytes = xcr_sdk::sign_self_contained(&mut kp, digest.as_bytes());
-    receipt(rpc_call(
-        ctx.node,
-        &NodeRpcRequest::ExecuteLimitedKey {
-            is_revoke: true,
-            grant_bytes: grant.to_bytes(),
-            session_id: *session_id,
-            spend_id: Hash32::ZERO,
-            recipient: Address::default(),
-            amount: Amount::ZERO,
-            fee: Amount::from_bits(MIN_BASE_FEE_BITS),
-            spend_salt: [0; 16],
-            actor_pubkey,
-            actor_signature_bytes,
-            sponsor: None,
-        },
-        RPC_TIMEOUT,
-    ))
-    .map(|_| format!("{name}'s Family Pocket has ended. Nothing more can be spent from it."))
+    let req =
+        crate::session_keys::build_limited_key_revoke_request(&crate::cli_chain(), &grant, &mut kp);
+    receipt(rpc_call(ctx.node, &req, RPC_TIMEOUT))
+        .map(|_| format!("{name}'s Family Pocket has ended. Nothing more can be spent from it."))
 }
 
-fn read_ask(path: &Path, code: &str) -> Result<(FamilyAsk, String, bool), String> {
+fn read_ask(
+    ctx: &PaymentsCtx<'_>,
+    path: &Path,
+    seed: &[u8; 32],
+    code: &str,
+) -> Result<(FamilyAsk, String, bool), String> {
     let ask = FamilyAsk::parse(code).ok_or_else(|| {
         String::from("That isn't a request from a Family Pocket (xcrfamilyask1_…).")
     })?;
-    let book = read_book(path);
+    let book = read_book_for_seed(ctx, path, seed);
     let (name, _, grant) = book
         .children
         .iter()
@@ -821,8 +857,13 @@ fn read_ask(path: &Path, code: &str) -> Result<(FamilyAsk, String, bool), String
     Ok((ask, name.clone(), paid))
 }
 
-fn open_ask(path: &Path, code: &str) -> Result<OpenedAsk, String> {
-    let (ask, child_name, already_paid) = read_ask(path, code)?;
+fn open_ask(
+    ctx: &PaymentsCtx<'_>,
+    path: &Path,
+    seed: &[u8; 32],
+    code: &str,
+) -> Result<OpenedAsk, String> {
+    let (ask, child_name, already_paid) = read_ask(ctx, path, seed, code)?;
     Ok(OpenedAsk {
         code: code.trim().to_owned(),
         child_name,
@@ -839,7 +880,7 @@ fn approve_ask(
     seed: &[u8; 32],
     code: &str,
 ) -> Result<String, String> {
-    let (ask, name, paid) = read_ask(path, code)?;
+    let (ask, name, paid) = read_ask(ctx, path, seed, code)?;
     if paid {
         return Err("You've already paid this request.".into());
     }
@@ -849,7 +890,7 @@ fn approve_ask(
     let account = query_account(ctx, &ask.session_id).ok_or_else(|| {
         String::from("Couldn't reach the network to check this Family Pocket. Try again.")
     })?;
-    let (_, grant) = child_grant(path, &ask.session_id)?;
+    let (_, grant) = child_grant(ctx, path, seed, &ask.session_id)?;
     let expiry_unix = account.limits.map_or(grant.expiry_unix, |(_, e, _)| e);
     if account.revoked {
         return Err(format!(

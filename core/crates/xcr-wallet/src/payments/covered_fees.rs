@@ -39,6 +39,42 @@ use super::*;
 /// How long the wallet waits for a shop to answer a covered-fee request.
 pub(super) const COVER_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 
+fn covered_fee_weight_cap(
+    owner_scheme: xcr_crypto::SignatureScheme,
+    sponsor_scheme: xcr_crypto::SignatureScheme,
+) -> Amount {
+    let owner_sig_len = crate::presigned::expected_self_contained_sig_len(owner_scheme);
+    let sponsor_sig_len = crate::presigned::expected_self_contained_sig_len(sponsor_scheme);
+    // Conservative public LimitedKeyGrant payload: 164-byte header + owner_sig_len.
+    let probe_grant_len = 164usize.saturating_add(owner_sig_len);
+    let probe_req = NodeRpcRequest::ExecuteLimitedKey {
+        is_revoke: false,
+        grant_bytes: vec![0u8; probe_grant_len],
+        session_id: Hash32::ZERO,
+        spend_id: Hash32::ZERO,
+        recipient: Address::default(),
+        amount: Amount::from_bits(1),
+        fee: Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS),
+        spend_salt: [0u8; 16],
+        actor_pubkey: xcr_crypto::PublicKey {
+            scheme: xcr_crypto::SignatureScheme::AccountSchnorr25519,
+            merkle_root: Hash32::ZERO,
+        },
+        actor_signature_bytes: vec![0u8; 65],
+        sponsor: Some((
+            Address::default(),
+            xcr_crypto::PublicKey {
+                scheme: sponsor_scheme,
+                merkle_root: Hash32::ZERO,
+            },
+            vec![0u8; sponsor_sig_len],
+        )),
+    };
+    crate::helpers::weight_scaled_fee(xcr_primitives::MIN_BASE_FEE_BITS, &probe_req).max(
+        Amount::from_bits(xcr_sdk::merchant_checkout::DEFAULT_FEE_COVER_CAP_BITS),
+    )
+}
+
 pub(super) fn build_fee_cover_request(
     ctx: &PaymentsCtx<'_>,
     seed: &[u8; 32],
@@ -52,23 +88,31 @@ pub(super) fn build_fee_cover_request(
     let recipient =
         crate::transfers::cli_resolve_account_address_for_seed(seed, None, to, ctx.node)
             .map_err(|_| {
-            format!(
-                "Couldn't find `{}` on the network. A covered-fee payment goes to a public address (address:…) or an @handle.",
-                to.trim()
-            )
-        })?;
+                format!(
+                    "Couldn't find `{}` on the network. A covered-fee payment goes to a public address (address:…) or an @handle.",
+                    to.trim()
+                )
+            })?;
     crate::recipient_shield::gate(
         seed,
         &crate::recipient_shield::ShieldTo::both(to, recipient),
         amount,
     )
     .map_err(|e| e.to_string())?;
+    let (owner, mut owner_kp) = crate::helpers::active_account_for_seed(seed);
+    let sponsor_scheme = crate::key_change::cli_key_record(&recipient, ctx.node)
+        .ok()
+        .flatten()
+        .map_or(xcr_sdk::ACCOUNT_SCHEME, |r| r.active_pubkey.scheme);
+    let fee_cap = covered_fee_weight_cap(owner_kp.public_key().scheme, sponsor_scheme);
     let mut entropy = xcr_crypto::os_random_32();
-    let res = FeeCoverRequest::build(
+    let res = FeeCoverRequest::build_for_account(
         &crate::cli_chain(),
-        seed,
+        owner,
+        &mut owner_kp,
         recipient,
         amount,
+        fee_cap,
         invoice,
         ctx.now_unix,
         entropy,
@@ -129,13 +173,42 @@ pub fn read_covered_link_with_policy(
     })
 }
 
-/// Reads someone's covered-fee request and checks it, for the review screen.
+/// Reads someone's covered-fee request and checks it, for the review screen (unrotated payers).
 pub fn read_fee_cover_code(code: &str, now_unix: u64) -> Result<FeeCoverRequest, String> {
     let req = FeeCoverRequest::from_code(&crate::cli_chain(), code)
         .ok_or_else(|| String::from("That isn't a covered-fee request (xcrfeecover1_…)."))?;
     req.check(&crate::cli_chain(), now_unix)
         .map_err(|e| format!("Can't cover this request: {e}."))?;
     Ok(req)
+}
+
+/// Reads and verifies someone's covered-fee request against `node`, supporting rotated PQ payers
+/// via `GetKeyRecord` (`DA-C4-05`).
+pub fn read_fee_cover_code_for_node(
+    code: &str,
+    now_unix: u64,
+    node: SocketAddr,
+) -> Result<FeeCoverRequest, String> {
+    let chain = crate::cli_chain();
+    if let Some(req) = FeeCoverRequest::from_code(&chain, code) {
+        req.check(&chain, now_unix)
+            .map_err(|e| format!("Can't cover this request: {e}."))?;
+        return Ok(req);
+    }
+    if let Some((payer, payer_pk)) = FeeCoverRequest::peek_payer_and_pubkey_from_code(code)
+        && payer_pk.to_address() != payer
+    {
+        let keys = crate::key_change::rpc_account_keys_for(node, payer)
+            .map_err(|e| format!("Couldn't check the payer's active key ({e})."))?;
+        let req = FeeCoverRequest::from_code_in(&keys, &chain, code)
+            .ok_or_else(|| String::from("That isn't a covered-fee request (xcrfeecover1_…)."))?;
+        req.check_in(&keys, &chain, now_unix)
+            .map_err(|e| format!("Can't cover this request: {e}."))?;
+        return Ok(req);
+    }
+    Err(String::from(
+        "That isn't a covered-fee request (xcrfeecover1_…).",
+    ))
 }
 
 pub(super) fn pay_with_covered_fee(
@@ -177,20 +250,28 @@ pub(super) fn pay_with_covered_fee(
 
 /// Covers the fee of `req` from `coverer_seed`'s wallet and submits it. Used by the apps (a
 /// friend covering someone's fee) and by the gateway (a shop covering its customers').
+/// Supports both unrotated and rotated PQ payers and sponsors (`DA-C4-05`).
 pub fn cover_fee_with_seed(
     coverer_seed: &[u8; 32],
     req: &FeeCoverRequest,
     now_unix: u64,
     node: SocketAddr,
 ) -> Result<String, String> {
-    req.check(&crate::cli_chain(), now_unix)
-        .map_err(|e| format!("Can't cover this request: {e}."))?;
-    let spend_id = req.spend_id(&crate::cli_chain());
+    let chain = crate::cli_chain();
+    if req.grant.owner_pubkey.to_address() == req.payer() {
+        req.check(&chain, now_unix)
+            .map_err(|e| format!("Can't cover this request: {e}."))?;
+    } else {
+        let keys = crate::key_change::rpc_account_keys_for(node, req.payer())
+            .map_err(|e| format!("Couldn't check the payer's active key ({e})."))?;
+        req.check_in(&keys, &chain, now_unix)
+            .map_err(|e| format!("Can't cover this request: {e}."))?;
+    }
+    let spend_id = req.spend_id(&chain);
     let grant_bytes = req.grant.to_bytes();
     let fee = req.fee_cap;
     let (sp_addr, mut sp_kp) = crate::helpers::active_account_for_seed(coverer_seed);
-    let sp_digest =
-        xcr_sdk::fee_sponsorship::covered_fee_digest(&crate::cli_chain(), &spend_id, fee);
+    let sp_digest = xcr_sdk::fee_sponsorship::covered_fee_digest(&chain, &spend_id, fee);
     let sp_sig = xcr_sdk::sign_self_contained(&mut sp_kp, sp_digest.as_bytes());
     let sponsor = (sp_addr, sp_kp.public_key(), sp_sig);
     let rpc_req = NodeRpcRequest::ExecuteLimitedKey {

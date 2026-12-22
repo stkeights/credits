@@ -41,7 +41,6 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use std::{io, thread};
 
-use crate::handshake::HANDSHAKE_V4_TAG_INIT;
 use crate::kademlia_table::{SubnetBucket, subnet_bucket};
 use crate::transport::fragments::{
     FRAG_AUTH_MAGIC, FRAG_MAGIC, FragmentCookies, FragmentHeader, MAX_DATAGRAM_BYTES,
@@ -65,9 +64,6 @@ use xcr_wire_protocol::transport_frame::{
     FLAG_DATAGRAM_1RTT, compute_frag_mac, datagrams_on_wire, derive_xqf3_directional_keys,
     derive_xqf3_key, packet_channel, xq02_packet_len,
 };
-
-/// V3 `P2pHandshakePacket::Init` wire tag (`8`) carrying an 8-byte return-routability cookie.
-const HANDSHAKE_V3_TAG_INIT: u8 = 8;
 
 /// Computes the 64-bit keyed session authentication tag placed into `XQ02.connection_id` for
 /// established peer session traffic (`C-C09`). Uses `count = 0` in `compute_frag_mac` so its
@@ -152,19 +148,21 @@ fn verify_xq02_aead_payload(datagram: &[u8], aead: &PeerAeadRxAuth) -> bool {
     )
 }
 
-/// Extracts the 8-byte return-routability cookie from a V3 (`tag = 8`) or V4 (`tag = 16`)
-/// `P2pHandshake` `Init` packet, if present.
+/// Extracts the 8-byte return-routability cookie from a canonical V3 or V4 `P2pHandshake` `Init`
+/// packet, if present (`DA-C2-03`).
 fn extract_handshake_init_cookie(datagram: &[u8]) -> Option<[u8; 8]> {
     let pkt = Xq02Header::decode(datagram)?;
     if pkt.frame.channel != ChannelTag::P2pHandshake {
         return None;
     }
-    let payload = &pkt.frame.payload;
-    let &tag = payload.first()?;
-    if (tag == HANDSHAKE_V3_TAG_INIT || tag == HANDSHAKE_V4_TAG_INIT) && payload.len() > 9 {
-        payload[1..9].try_into().ok()
-    } else {
-        None
+    match xcr_wire_protocol::p2p::NegotiatedHandshakePacket::decode(&pkt.frame.payload)? {
+        xcr_wire_protocol::p2p::NegotiatedHandshakePacket::V3(
+            xcr_wire_protocol::p2p::P2pHandshakePacket::Init { cookie, .. },
+        )
+        | xcr_wire_protocol::p2p::NegotiatedHandshakePacket::V4(
+            xcr_wire_protocol::p2p::HandshakePacketV4::Init { cookie, .. },
+        ) => Some(cookie),
+        _ => None,
     }
 }
 

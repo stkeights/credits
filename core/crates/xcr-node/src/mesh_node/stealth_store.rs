@@ -39,7 +39,7 @@
 //!   `stealth_memos.bin`, and `stealth_directory.bin` binary codecs delegate to
 //!   `xcr_state::disk_formats`; this module retains file I/O, compaction triggers, and RPC paging.
 
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom};
 
 use super::*;
 pub(super) use xcr_state::disk_formats::{
@@ -48,8 +48,7 @@ pub(super) use xcr_state::disk_formats::{
 };
 use xcr_state::disk_formats::{
     STEALTH_MEMO_HEADER_BYTES, STEALTH_MEMOS_FILE, STEALTH_V3_META_HEADER_BYTES,
-    decode_stealth_directory, encode_stealth_directory, encode_stealth_memo_record_into,
-    encode_stealth_memos_map, encode_stealth_v3_meta_map, encode_stealth_v3_meta_record_into,
+    encode_stealth_directory, encode_stealth_memo_record_into, encode_stealth_v3_meta_record_into,
 };
 
 /// Fixed-stride 16-byte compact stealth scan header index (`stealth_headers.idx`, `[S2-CRIT-2]`,
@@ -69,9 +68,43 @@ pub(super) const MAX_STEALTH_V3_META_ENTRIES: usize =
 /// entries ≈ ~20 MiB worst-case), giving `O(1)` disk-seek lookups and zero-I/O `O(1)` negative
 /// rejection for unannounced stealth UTXOs (`RB3-HIGH-03`).
 const MAX_STEALTH_ADDR_INDEX: usize = 512_000;
+/// Maximum `(one_time_address -> byte_offset)` memo disk-offset index entries retained in RAM
+/// (`DA-C3 F-06`).
+pub(super) const MAX_STEALTH_MEMOS_DISK_INDEX: usize = 512_000;
+/// Maximum `((one_time_address, candidate_key) -> byte_offset)` V3 metadata disk-offset index
+/// entries retained in RAM (`DA-C3 F-06`).
+pub(super) const MAX_STEALTH_V3_META_DISK_INDEX: usize = 512_000;
+/// Minimum sidecar file size before periodic online compaction rewrites a bloated stealth sidecar
+/// (`DA-C3 F-06`).
+pub(super) const STEALTH_ONLINE_COMPACT_MIN_BYTES: u64 = 64 * 1024;
 /// Hard cap on disk fallback seeks performed during a single `GetStealthOutputs*` RPC request so
 /// an attacker cannot stall the main event loop (`RB3-HIGH-03`).
 pub(super) const MAX_STEALTH_DISK_LOOKUPS_PER_RPC: usize = 64;
+
+/// Opens or creates a regular stealth data file without following symlinks or Windows NTFS
+/// reparse points (`DA-C1-5`), seeking to the end for appending and returning `(file, end_offset)`.
+fn open_append_nofollow(path: &Path) -> io::Result<(fs::File, u64)> {
+    let mut f = xcr_durable_fs::open_or_create_rw_nofollow(path)?;
+    let offset = f.seek(SeekFrom::End(0))?;
+    Ok((f, offset))
+}
+
+/// Refuses to target a symbolic link or Windows NTFS reparse point before an atomic replace
+/// (`DA-C1-5`).
+fn reject_symlink_or_reparse_target(path: &Path) -> io::Result<()> {
+    match xcr_durable_fs::is_symlink_or_reparse(path) {
+        Ok(true) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to follow stealth symlink or reparse point at {}",
+                path.display()
+            ),
+        )),
+        Ok(false) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
 
 /// Extra candidate announcements (`#2..=#4`) per `one_time_address`: `(announcement, encrypted_memo)`.
 pub(super) type StealthExtraCandidates = BTreeMap<Address, Vec<(StealthAnnouncement, Vec<u8>)>>;
@@ -125,17 +158,16 @@ fn decode_compact_header(
 /// the exact number of clean `STEALTH_RECORD_BYTES` records on disk.
 pub(super) fn truncate_torn_stealth_outputs_tail(data_dir: &Path) -> io::Result<u64> {
     let path = data_dir.join(STEALTH_OUTPUTS_FILE);
-    let meta = match fs::metadata(&path) {
-        Ok(m) => m,
+    let raw_len = match xcr_durable_fs::open_regular_nofollow(&path) {
+        Ok(f) => f.metadata()?.len(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
     };
-    let raw_len = meta.len();
     let rec_len = STEALTH_RECORD_BYTES as u64;
     let records = raw_len / rec_len;
     let clean_len = records * rec_len;
     if clean_len < raw_len {
-        let f = fs::OpenOptions::new().write(true).open(&path)?;
+        let f = xcr_durable_fs::open_rw_nofollow(&path)?;
         f.set_len(clean_len)?;
         f.sync_data()?;
     }
@@ -151,15 +183,16 @@ pub(super) fn sync_stealth_header_index_with_outputs(
     let output_records = truncate_torn_stealth_outputs_tail(data_dir)?;
     let idx_path = data_dir.join(STEALTH_HEADERS_INDEX_FILE);
     let idx_rec_len = STEALTH_HEADER_INDEX_BYTES as u64;
-    let mut idx_records = match fs::metadata(&idx_path) {
-        Ok(m) => {
-            let raw_len = m.len();
+    let mut idx_records = match xcr_durable_fs::open_regular_nofollow(&idx_path) {
+        Ok(f) => {
+            let raw_len = f.metadata()?.len();
+            drop(f);
             let recs = raw_len / idx_rec_len;
             let clean_len = recs * idx_rec_len;
             if clean_len < raw_len {
-                let f = fs::OpenOptions::new().write(true).open(&idx_path)?;
-                f.set_len(clean_len)?;
-                f.sync_data()?;
+                let wf = xcr_durable_fs::open_rw_nofollow(&idx_path)?;
+                wf.set_len(clean_len)?;
+                wf.sync_data()?;
             }
             recs
         }
@@ -168,7 +201,7 @@ pub(super) fn sync_stealth_header_index_with_outputs(
     };
 
     if idx_records > output_records {
-        let f = fs::OpenOptions::new().write(true).open(&idx_path)?;
+        let f = xcr_durable_fs::open_rw_nofollow(&idx_path)?;
         f.set_len(output_records * idx_rec_len)?;
         f.sync_data()?;
         return Ok(output_records);
@@ -179,16 +212,9 @@ pub(super) fn sync_stealth_header_index_with_outputs(
 
     // Stream missing tail from `stealth_outputs_v2.bin` into `stealth_headers.idx` in 256-record
     // chunks (O(1) RAM regardless of whether the file holds 100 or 1,000,000,000 records).
-    let mut out_file = fs::File::open(data_dir.join(STEALTH_OUTPUTS_FILE))?;
+    let mut out_file = xcr_durable_fs::open_regular_nofollow(&data_dir.join(STEALTH_OUTPUTS_FILE))?;
     out_file.seek(SeekFrom::Start(idx_records * STEALTH_RECORD_BYTES as u64))?;
-    let mut idx_opts = fs::OpenOptions::new();
-    idx_opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        idx_opts.mode(0o600);
-    }
-    let mut idx_file = idx_opts.open(&idx_path)?;
+    let (mut idx_file, _) = open_append_nofollow(&idx_path)?;
     const BATCH_RECS: usize = 256;
     let mut read_buf = vec![0u8; BATCH_RECS * STEALTH_RECORD_BYTES];
     let mut idx_buf = Vec::with_capacity(BATCH_RECS * STEALTH_HEADER_INDEX_BYTES);
@@ -220,7 +246,8 @@ pub(super) fn sync_stealth_header_index_with_outputs(
 /// Disk-indexed stealth announcement log (`stealth_outputs_v2.bin` + 16-byte `stealth_headers.idx`)
 /// supporting billions of stealth outputs over 1,000 years with `O(1)` seek, `O(log N)` birthday
 /// epoch lookup, `O(1)` indexed address lookup (zero linear disk scans on unannounced UTXOs,
-/// `RB3-HIGH-03`), and zero `32,768` blackout cap (`[S2-CRIT-2]`, `[HIGH-3]`, `[S5-E3]`).
+/// `RB3-HIGH-03`), bounded sidecar disk-offset indices (`DA-C3 F-06`), and zero `32,768` blackout
+/// cap (`[S2-CRIT-2]`, `[HIGH-3]`, `[S5-E3]`).
 #[derive(Clone, Debug)]
 pub(super) struct StealthIndexedLog {
     data_dir: PathBuf,
@@ -232,13 +259,21 @@ pub(super) struct StealthIndexedLog {
     addr_index_order: VecDeque<Address>,
     /// Number of sequential `stealth_outputs_v2.bin` records already absorbed into `addr_index`.
     indexed_up_to_seq: u64,
-    /// First-wins disk byte offset index into `stealth_memos.bin` for live unspent stealth UTXOs,
-    /// enabling `O(1)` disk fallback past `MAX_HOT_STEALTH_CACHE` (`RB1-H4`).
+    /// Bounded first-wins disk byte offset index into `stealth_memos.bin` for live unspent stealth
+    /// UTXOs, enabling `O(1)` disk fallback past `MAX_HOT_STEALTH_CACHE` (`RB1-H4`, `DA-C3 F-06`).
     memos_index: BTreeMap<Address, u64>,
-    /// First-wins disk byte offset index into `stealth_v3_meta.bin` for live unspent V3 stealth
-    /// candidates, enforcing `NODE-H3` write-once across FIFO evictions and enabling `O(1)` disk
-    /// fallback (`RB1-H4`, `HI-27`).
+    memos_index_order: VecDeque<Address>,
+    memos_index_cap: usize,
+    memos_bytes_at_last_compact: u64,
+    memos_pruned_since_compact: u64,
+    /// Bounded first-wins disk byte offset index into `stealth_v3_meta.bin` for live unspent V3
+    /// stealth candidates, enforcing `NODE-H3` write-once across FIFO evictions and enabling `O(1)`
+    /// disk fallback (`RB1-H4`, `HI-27`, `DA-C3 F-06`).
     v3_meta_index: BTreeMap<(Address, Hash32), u64>,
+    v3_meta_index_order: VecDeque<(Address, Hash32)>,
+    v3_meta_index_cap: usize,
+    v3_meta_bytes_at_last_compact: u64,
+    v3_meta_pruned_since_compact: u64,
     #[cfg(test)]
     pub(super) disk_lookup_count: Arc<AtomicUsize>,
 }
@@ -247,6 +282,12 @@ impl StealthIndexedLog {
     pub(super) fn open(data_dir: &Path, active_epoch: EpochId) -> io::Result<Self> {
         let epoch_hint = active_epoch.0.min(u64::from(u32::MAX)) as u32;
         let total_seq = sync_stealth_header_index_with_outputs(data_dir, epoch_hint)?;
+        let memos_len = xcr_durable_fs::open_regular_nofollow(&data_dir.join(STEALTH_MEMOS_FILE))
+            .and_then(|f| f.metadata().map(|m| m.len()))
+            .unwrap_or(0);
+        let v3_len = xcr_durable_fs::open_regular_nofollow(&data_dir.join(STEALTH_V3_META_FILE))
+            .and_then(|f| f.metadata().map(|m| m.len()))
+            .unwrap_or(0);
         let mut log = Self {
             data_dir: data_dir.to_path_buf(),
             total_seq,
@@ -254,7 +295,15 @@ impl StealthIndexedLog {
             addr_index_order: VecDeque::new(),
             indexed_up_to_seq: 0,
             memos_index: BTreeMap::new(),
+            memos_index_order: VecDeque::new(),
+            memos_index_cap: MAX_STEALTH_MEMOS_DISK_INDEX,
+            memos_bytes_at_last_compact: memos_len,
+            memos_pruned_since_compact: 0,
             v3_meta_index: BTreeMap::new(),
+            v3_meta_index_order: VecDeque::new(),
+            v3_meta_index_cap: MAX_STEALTH_V3_META_DISK_INDEX,
+            v3_meta_bytes_at_last_compact: v3_len,
+            v3_meta_pruned_since_compact: 0,
             #[cfg(test)]
             disk_lookup_count: Arc::new(AtomicUsize::new(0)),
         };
@@ -267,18 +316,89 @@ impl StealthIndexedLog {
         memos_index: BTreeMap<Address, u64>,
         v3_meta_index: BTreeMap<(Address, Hash32), u64>,
     ) {
-        self.memos_index = memos_index;
-        self.v3_meta_index = v3_meta_index;
+        self.set_memos_disk_index(memos_index);
+        self.set_v3_meta_disk_index(v3_meta_index);
+    }
+
+    pub(super) fn set_memos_disk_index(&mut self, memos_index: BTreeMap<Address, u64>) {
+        self.memos_index.clear();
+        self.memos_index_order.clear();
+        let mut ordered: Vec<(u64, Address)> =
+            memos_index.into_iter().map(|(a, off)| (off, a)).collect();
+        ordered.sort_unstable_by_key(|(off, _)| *off);
+        for (off, addr) in ordered {
+            self.record_memo_offset(addr, off);
+        }
+    }
+
+    pub(super) fn set_v3_meta_disk_index(
+        &mut self,
+        v3_meta_index: BTreeMap<(Address, Hash32), u64>,
+    ) {
+        self.v3_meta_index.clear();
+        self.v3_meta_index_order.clear();
+        let mut ordered: Vec<(u64, (Address, Hash32))> =
+            v3_meta_index.into_iter().map(|(k, off)| (off, k)).collect();
+        ordered.sort_unstable_by_key(|(off, _)| *off);
+        for (off, key) in ordered {
+            self.record_v3_meta_offset(key, off);
+        }
     }
 
     pub(super) fn record_memo_offset(&mut self, addr: Address, offset: u64) {
-        // First-wins immutability (`RB1-H4`).
-        self.memos_index.entry(addr).or_insert(offset);
+        // First-wins immutability (`RB1-H4`) with bounded FIFO RAM cap (`DA-C3 F-06`).
+        if self.memos_index.contains_key(&addr) {
+            return;
+        }
+        if self.memos_index_order.len()
+            > self.memos_index.len().saturating_mul(2).saturating_add(64)
+        {
+            let live = &self.memos_index;
+            self.memos_index_order.retain(|a| live.contains_key(a));
+        }
+        let cap = self.memos_index_cap.max(1);
+        while self.memos_index.len() >= cap {
+            let evict = self
+                .memos_index_order
+                .pop_front()
+                .or_else(|| self.memos_index.keys().next().copied());
+            let Some(oldest) = evict else {
+                break;
+            };
+            self.memos_index.remove(&oldest);
+        }
+        self.memos_index.insert(addr, offset);
+        self.memos_index_order.push_back(addr);
     }
 
     pub(super) fn record_v3_meta_offset(&mut self, key: (Address, Hash32), offset: u64) {
-        // NODE-H3 first-wins immutability (`RB1-H4`).
-        self.v3_meta_index.entry(key).or_insert(offset);
+        // NODE-H3 first-wins immutability (`RB1-H4`) with bounded FIFO RAM cap (`DA-C3 F-06`).
+        if self.v3_meta_index.contains_key(&key) {
+            return;
+        }
+        if self.v3_meta_index_order.len()
+            > self
+                .v3_meta_index
+                .len()
+                .saturating_mul(2)
+                .saturating_add(64)
+        {
+            let live = &self.v3_meta_index;
+            self.v3_meta_index_order.retain(|k| live.contains_key(k));
+        }
+        let cap = self.v3_meta_index_cap.max(1);
+        while self.v3_meta_index.len() >= cap {
+            let evict = self
+                .v3_meta_index_order
+                .pop_front()
+                .or_else(|| self.v3_meta_index.keys().next().copied());
+            let Some(oldest) = evict else {
+                break;
+            };
+            self.v3_meta_index.remove(&oldest);
+        }
+        self.v3_meta_index.insert(key, offset);
+        self.v3_meta_index_order.push_back(key);
     }
 
     pub(super) fn contains_memo_on_disk(&self, addr: &Address) -> bool {
@@ -290,21 +410,133 @@ impl StealthIndexedLog {
     }
 
     pub(super) fn remove_spent_sidecar_indices(&mut self, addr: &Address) {
-        self.memos_index.remove(addr);
+        if self.memos_index.remove(addr).is_some() {
+            self.memos_pruned_since_compact = self.memos_pruned_since_compact.saturating_add(1);
+        }
+        let before_v3 = self.v3_meta_index.len();
         self.v3_meta_index.retain(|(a, _), _| a != addr);
+        let removed_v3 = before_v3.saturating_sub(self.v3_meta_index.len()) as u64;
+        if removed_v3 > 0 {
+            self.v3_meta_pruned_since_compact =
+                self.v3_meta_pruned_since_compact.saturating_add(removed_v3);
+        }
+        let live_memos = &self.memos_index;
+        self.memos_index_order
+            .retain(|a| live_memos.contains_key(a));
+        let live_v3 = &self.v3_meta_index;
+        self.v3_meta_index_order.retain(|k| live_v3.contains_key(k));
     }
 
     pub(super) fn retain_live_sidecar_indices(
         &mut self,
         mut is_live: impl FnMut(&Address) -> bool,
     ) {
+        let before_memos = self.memos_index.len();
+        let before_v3 = self.v3_meta_index.len();
         self.memos_index.retain(|addr, _| is_live(addr));
         self.v3_meta_index.retain(|(addr, _), _| is_live(addr));
+        let removed_memos = before_memos.saturating_sub(self.memos_index.len()) as u64;
+        let removed_v3 = before_v3.saturating_sub(self.v3_meta_index.len()) as u64;
+        self.memos_pruned_since_compact = self
+            .memos_pruned_since_compact
+            .saturating_add(removed_memos);
+        self.v3_meta_pruned_since_compact =
+            self.v3_meta_pruned_since_compact.saturating_add(removed_v3);
+        let live_memos = &self.memos_index;
+        self.memos_index_order
+            .retain(|a| live_memos.contains_key(a));
+        let live_v3 = &self.v3_meta_index;
+        self.v3_meta_index_order.retain(|k| live_v3.contains_key(k));
+    }
+
+    /// Online streaming compaction for `stealth_memos.bin` and `stealth_v3_meta.bin` (`DA-C3 F-06`):
+    /// rewrites either sidecar directly from disk when its size exceeds `min_file_bytes` and either
+    /// doubled since last compaction or experienced significant spent-entry churn, preserving ALL
+    /// live first-wins records (both hot and evicted-beyond-hot) and refreshing disk indices.
+    pub(super) fn maybe_compact_sidecars_online(
+        &mut self,
+        min_file_bytes: u64,
+        mut is_live: impl FnMut(&Address) -> bool,
+    ) {
+        let memos_path = self.data_dir.join(STEALTH_MEMOS_FILE);
+        if let Ok(memos_len) = xcr_durable_fs::open_regular_nofollow(&memos_path)
+            .and_then(|f| f.metadata().map(|m| m.len()))
+        {
+            let growth_trigger = memos_len >= min_file_bytes
+                && memos_len > self.memos_bytes_at_last_compact.saturating_mul(2);
+            let churn_trigger = memos_len >= min_file_bytes
+                && self.memos_pruned_since_compact > 0
+                && self.memos_pruned_since_compact >= (self.memos_index.len() as u64).max(1);
+            if (growth_trigger || churn_trigger)
+                && let Ok((refreshed, new_bytes)) = compact_stealth_memos_streaming(
+                    &self.data_dir,
+                    self.memos_index_cap,
+                    &mut is_live,
+                )
+            {
+                self.set_memos_disk_index(refreshed);
+                self.memos_bytes_at_last_compact = new_bytes;
+                self.memos_pruned_since_compact = 0;
+            }
+        }
+
+        let v3_path = self.data_dir.join(STEALTH_V3_META_FILE);
+        if let Ok(v3_len) = xcr_durable_fs::open_regular_nofollow(&v3_path)
+            .and_then(|f| f.metadata().map(|m| m.len()))
+        {
+            let growth_trigger = v3_len >= min_file_bytes
+                && v3_len > self.v3_meta_bytes_at_last_compact.saturating_mul(2);
+            let churn_trigger = v3_len >= min_file_bytes
+                && self.v3_meta_pruned_since_compact > 0
+                && self.v3_meta_pruned_since_compact >= (self.v3_meta_index.len() as u64).max(1);
+            if (growth_trigger || churn_trigger)
+                && let Ok((refreshed, new_bytes)) = compact_stealth_v3_meta_streaming(
+                    &self.data_dir,
+                    self.v3_meta_index_cap,
+                    &mut is_live,
+                )
+            {
+                self.set_v3_meta_disk_index(refreshed);
+                self.v3_meta_bytes_at_last_compact = new_bytes;
+                self.v3_meta_pruned_since_compact = 0;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn memos_disk_index_len(&self) -> usize {
+        self.memos_index.len()
     }
 
     #[cfg(test)]
     pub(super) fn v3_meta_disk_index_len(&self) -> usize {
         self.v3_meta_index.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_sidecar_disk_index_caps_for_test(&mut self, memos_cap: usize, v3_cap: usize) {
+        self.memos_index_cap = memos_cap.max(1);
+        self.v3_meta_index_cap = v3_cap.max(1);
+        while self.memos_index.len() > self.memos_index_cap {
+            let evict = self
+                .memos_index_order
+                .pop_front()
+                .or_else(|| self.memos_index.keys().next().copied());
+            let Some(oldest) = evict else {
+                break;
+            };
+            self.memos_index.remove(&oldest);
+        }
+        while self.v3_meta_index.len() > self.v3_meta_index_cap {
+            let evict = self
+                .v3_meta_index_order
+                .pop_front()
+                .or_else(|| self.v3_meta_index.keys().next().copied());
+            let Some(oldest) = evict else {
+                break;
+            };
+            self.v3_meta_index.remove(&oldest);
+        }
     }
 
     /// `O(1)` indexed disk fallback lookup for a live unspent stealth memo evicted from RAM (`RB1-H4`).
@@ -346,7 +578,7 @@ impl StealthIndexedLog {
             return Ok(());
         }
         let path = self.data_dir.join(STEALTH_OUTPUTS_FILE);
-        let mut f = match fs::File::open(&path) {
+        let mut f = match xcr_durable_fs::open_regular_nofollow(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.indexed_up_to_seq = self.total_seq;
@@ -431,14 +663,7 @@ impl StealthIndexedLog {
             short_digest: [one_time_address.0[0], one_time_address.0[1]],
         };
         let idx_path = self.data_dir.join(STEALTH_HEADERS_INDEX_FILE);
-        let mut opts = fs::OpenOptions::new();
-        opts.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut idx_file = opts.open(&idx_path)?;
+        let (mut idx_file, _) = open_append_nofollow(&idx_path)?;
         idx_file.write_all(&encode_compact_header(&hdr))?;
         self.total_seq = seq.saturating_add(1);
         self.insert_addr_index(*one_time_address, seq);
@@ -463,7 +688,8 @@ impl StealthIndexedLog {
             return Ok((Vec::new(), total, total, false));
         }
 
-        let mut f = fs::File::open(self.data_dir.join(STEALTH_HEADERS_INDEX_FILE))?;
+        let mut f =
+            xcr_durable_fs::open_regular_nofollow(&self.data_dir.join(STEALTH_HEADERS_INDEX_FILE))?;
         let mut start_seq = since_seq;
         if let Some(b_epoch) = birthday_epoch
             && start_seq == 0
@@ -510,7 +736,7 @@ impl StealthIndexedLog {
         seq: u64,
     ) -> io::Result<Option<StealthAnnouncementRecord>> {
         let path = self.data_dir.join(STEALTH_OUTPUTS_FILE);
-        let mut f = match fs::File::open(&path) {
+        let mut f = match xcr_durable_fs::open_regular_nofollow(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
@@ -809,7 +1035,7 @@ pub(super) fn load_stealth_announcements_hot_filtered(
         return (map, extras);
     }
     let path = data_dir.join(STEALTH_OUTPUTS_FILE);
-    let Ok(mut f) = fs::File::open(&path) else {
+    let Ok(mut f) = xcr_durable_fs::open_regular_nofollow(&path) else {
         return (map, extras);
     };
     const CHUNK_RECS: usize = 256;
@@ -870,31 +1096,65 @@ pub(super) fn load_stealth_announcements_hot_filtered(
     (map, extras)
 }
 
+/// Streams `stealth_directory.bin` in fixed `STEALTH_META_ADDRESS_BYTES` chunks via `BufReader`
+/// without loading the entire file into RAM (`DA-C3 F-06`), rejecting symlinks/NTFS reparse
+/// points (`DA-C1-5`), truncating any torn tail, and compacting if bloated past 2x live entries.
 pub(crate) fn load_stealth_directory(data_dir: &Path) -> BTreeMap<Hash32, Vec<u8>> {
     let path = data_dir.join(STEALTH_DIRECTORY_FILE);
-    let Ok(raw) = fs::read(&path) else {
+    let Ok(file) = xcr_durable_fs::open_regular_nofollow(&path) else {
         return BTreeMap::new();
     };
-    let (map, clean_len) = decode_stealth_directory(&raw);
-    if clean_len < raw.len()
-        && let Ok(f) = fs::OpenOptions::new().write(true).open(&path)
-    {
-        let _ = f.set_len(clean_len as u64);
-        let _ = f.sync_all();
+    let file_len = file.metadata().map_or(0, |m| m.len());
+    let rec_len = STEALTH_META_ADDRESS_BYTES as u64;
+    let clean_records = file_len / rec_len;
+    let clean_len = clean_records.saturating_mul(rec_len);
+    let mut reader = BufReader::new(file);
+    let mut map: BTreeMap<Hash32, Vec<u8>> = BTreeMap::new();
+    let mut rec = [0u8; STEALTH_META_ADDRESS_BYTES];
+    let mut read_clean = 0u64;
+    for _ in 0..clean_records {
+        if reader.read_exact(&mut rec).is_err() {
+            break;
+        }
+        read_clean = read_clean.saturating_add(rec_len);
+        if StealthMetaAddress::from_bytes(&rec).is_some() {
+            let id = stealth_address_id(&rec);
+            if !map.contains_key(&id)
+                && map.len() >= MAX_STEALTH_DIRECTORY
+                && let Some(evict) = map.keys().next().copied()
+            {
+                map.remove(&evict);
+            }
+            map.insert(id, rec.to_vec());
+        }
     }
-    // H-6: Compact on load if evicted/duplicate records bloated the file past 2x live entries.
-    let live_bytes = map.len().saturating_mul(STEALTH_META_ADDRESS_BYTES);
-    if clean_len > live_bytes.saturating_mul(2) {
+    drop(reader);
+
+    let effective_clean = read_clean.min(clean_len);
+    if effective_clean < file_len
+        && let Ok(f) = xcr_durable_fs::open_rw_nofollow(&path)
+    {
+        let _ = f.set_len(effective_clean);
+        let _ = f.sync_data();
+    }
+    // H-6 / DA-C3 F-06: Compact on load if evicted/duplicate records bloated the file past 2x live.
+    let live_bytes = (map.len() as u64).saturating_mul(rec_len);
+    if effective_clean > live_bytes.saturating_mul(2) {
         compact_stealth_directory(data_dir, &map);
     }
     map
 }
 
 /// Rewrites `stealth_directory.bin` atomically via `replace_file_durably` with only live entries
-/// (`H-6`), reclaiming space left by evictions or duplicate records.
+/// (`H-6`), reclaiming space left by evictions or duplicate records while rejecting symlinks/reparse
+/// points (`DA-C1-5`).
 pub(crate) fn compact_stealth_directory(data_dir: &Path, directory: &BTreeMap<Hash32, Vec<u8>>) {
+    let path = data_dir.join(STEALTH_DIRECTORY_FILE);
+    if reject_symlink_or_reparse_target(&path).is_err() {
+        return;
+    }
     let buf = encode_stealth_directory(directory);
-    let _ = xcr_durable_fs::replace_file_durably(&data_dir.join(STEALTH_DIRECTORY_FILE), &buf);
+    let _ = xcr_durable_fs::replace_file_durably(&path, &buf);
 }
 
 /// Stores a published stealth address under its id if it parses (with a valid ML-KEM key).
@@ -933,7 +1193,7 @@ pub(crate) fn accept_stealth_address_ordered(
     directory.insert(id, meta_bytes.to_vec());
     order.push_back(id);
     let path = data_dir.join(STEALTH_DIRECTORY_FILE);
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok((mut f, _)) = open_append_nofollow(&path) {
         let _ = f.write_all(meta_bytes);
     }
     Some((id, true))
@@ -941,7 +1201,7 @@ pub(crate) fn accept_stealth_address_ordered(
 
 /// Flushes pending writes on `stealth_outputs_v2.bin`, `stealth_headers.idx`, `stealth_memos.bin`,
 /// `stealth_v3_meta.bin`, and `stealth_directory.bin`, propagating every durability / `sync_data`
-/// error fail-closed (`NODE-03`, `NODE-17`, `[HIGH-3]`, `RB3-HIGH-01`).
+/// error fail-closed (`NODE-03`, `NODE-17`, `[HIGH-3]`, `RB3-HIGH-01`, `DA-C1-5`).
 pub(super) fn sync_stealth_files(data_dir: &Path) -> io::Result<()> {
     xcr_ledger_executor::sync_stealth_announcements_file(data_dir)?;
     for name in [
@@ -950,7 +1210,7 @@ pub(super) fn sync_stealth_files(data_dir: &Path) -> io::Result<()> {
         STEALTH_MEMOS_FILE,
         STEALTH_V3_META_FILE,
     ] {
-        match fs::OpenOptions::new().write(true).open(data_dir.join(name)) {
+        match xcr_durable_fs::open_rw_nofollow(&data_dir.join(name)) {
             Ok(f) => f.sync_data()?,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
@@ -959,13 +1219,14 @@ pub(super) fn sync_stealth_files(data_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Reads one stealth memo record from `stealth_memos.bin` at exact byte `offset` (`RB1-H4`).
+/// Reads one stealth memo record from `stealth_memos.bin` at exact byte `offset` (`RB1-H4`,
+/// `DA-C1-5`).
 pub(super) fn read_stealth_memo_at_offset(
     data_dir: &Path,
     offset: u64,
     expected_addr: &Address,
 ) -> Option<Vec<u8>> {
-    let mut f = fs::File::open(data_dir.join(STEALTH_MEMOS_FILE)).ok()?;
+    let mut f = xcr_durable_fs::open_regular_nofollow(&data_dir.join(STEALTH_MEMOS_FILE)).ok()?;
     f.seek(SeekFrom::Start(offset)).ok()?;
     let mut hdr = [0u8; STEALTH_MEMO_HEADER_BYTES];
     f.read_exact(&mut hdr).ok()?;
@@ -984,13 +1245,13 @@ pub(super) fn read_stealth_memo_at_offset(
 }
 
 /// Reads one V3 stealth metadata record (`janus_tag`, `out_ciphertext`) from `stealth_v3_meta.bin`
-/// at exact byte `offset` (`RB1-H4`, `HI-27`).
+/// at exact byte `offset` (`RB1-H4`, `HI-27`, `DA-C1-5`).
 pub(super) fn read_stealth_v3_meta_at_offset(
     data_dir: &Path,
     offset: u64,
     expected_key: &(Address, Hash32),
 ) -> Option<([u8; 16], Vec<u8>)> {
-    let mut f = fs::File::open(data_dir.join(STEALTH_V3_META_FILE)).ok()?;
+    let mut f = xcr_durable_fs::open_regular_nofollow(&data_dir.join(STEALTH_V3_META_FILE)).ok()?;
     f.seek(SeekFrom::Start(offset)).ok()?;
     let mut hdr = [0u8; STEALTH_V3_META_HEADER_BYTES];
     f.read_exact(&mut hdr).ok()?;
@@ -1028,16 +1289,125 @@ pub(super) type BoundedStealthV3MetaLoad = (
     BTreeMap<(Address, Hash32), u64>,
 );
 
-/// Streams `stealth_memos.bin` in bounded RAM (`O(max_hot)` hot entries + compact byte-offset
-/// disk index), truncates any torn trailing record (`[HIGH-3]`), and enforces **first-wins**
-/// immutability (`RB1-H4`, `HI-27`) so appended duplicates never overwrite existing memos.
+/// Stream-compacts `stealth_memos.bin` directly from disk into a sibling temp file, preserving
+/// ALL live first-wins records (both hot AND evicted-beyond-hot) without requiring them to fit in
+/// `hot_map`, atomically swapping via `rename_durably`, and returning `(bounded_disk_index, new_bytes)`
+/// (`DA-C3 F-06`, `DA-C1-5`).
+pub(super) fn compact_stealth_memos_streaming(
+    data_dir: &Path,
+    max_disk_index: usize,
+    mut keep_addr: impl FnMut(&Address) -> bool,
+) -> io::Result<(BTreeMap<Address, u64>, u64)> {
+    let path = data_dir.join(STEALTH_MEMOS_FILE);
+    reject_symlink_or_reparse_target(&path)?;
+    let src = xcr_durable_fs::open_regular_nofollow(&path)?;
+    let file_len = src.metadata()?.len();
+    let mut reader = BufReader::new(src);
+    let (tmp_file, tmp_path) = xcr_durable_fs::open_unique_sibling_tmp(&path)?;
+    let mut writer = BufWriter::new(tmp_file);
+
+    let index_cap = max_disk_index.max(1);
+    let mut new_index: BTreeMap<Address, u64> = BTreeMap::new();
+    let mut new_order: VecDeque<Address> = VecDeque::new();
+    let mut seen_live: std::collections::HashSet<Address> = std::collections::HashSet::new();
+    let mut read_offset = 0u64;
+    let mut write_offset = 0u64;
+    let mut hdr = [0u8; STEALTH_MEMO_HEADER_BYTES];
+    let mut memo_buf: Vec<u8> = Vec::new();
+
+    let copy_res: io::Result<()> = (|| {
+        loop {
+            if read_offset.saturating_add(STEALTH_MEMO_HEADER_BYTES as u64) > file_len {
+                break;
+            }
+            if reader.read_exact(&mut hdr).is_err() {
+                break;
+            }
+            let len = hdr[32] as usize;
+            let rec_len = (STEALTH_MEMO_HEADER_BYTES + len) as u64;
+            if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
+                || read_offset.saturating_add(rec_len) > file_len
+            {
+                break;
+            }
+            memo_buf.resize(len, 0);
+            if reader.read_exact(&mut memo_buf).is_err() {
+                break;
+            }
+            read_offset = read_offset.saturating_add(rec_len);
+
+            let mut addr_bytes = [0u8; 32];
+            addr_bytes.copy_from_slice(&hdr[..32]);
+            let addr = Address::from_bytes(addr_bytes);
+            if !keep_addr(&addr) || !seen_live.insert(addr) {
+                continue;
+            }
+            let rec_offset = write_offset;
+            writer.write_all(&hdr)?;
+            writer.write_all(&memo_buf)?;
+            write_offset = write_offset.saturating_add(rec_len);
+            if new_index.len() >= index_cap
+                && let Some(evict) = new_order.pop_front()
+            {
+                new_index.remove(&evict);
+            }
+            new_index.insert(addr, rec_offset);
+            new_order.push_back(addr);
+        }
+        writer.flush()?;
+        Ok(())
+    })();
+    drop(reader);
+    if let Err(err) = copy_res {
+        drop(writer);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    let tmp_file = match writer.into_inner() {
+        Ok(f) => f,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into_error());
+        }
+    };
+    if let Err(err) = tmp_file.sync_data() {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(tmp_file);
+    if let Err(err) = xcr_durable_fs::rename_durably(&tmp_path, &path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok((new_index, write_offset))
+}
+
+/// Streams `stealth_memos.bin` in bounded RAM (`O(max_hot)` hot entries + bounded disk-offset
+/// index), truncates any torn trailing record (`[HIGH-3]`), enforces **first-wins** immutability
+/// (`RB1-H4`, `HI-27`), rejects symlinks/reparse points (`DA-C1-5`), and stream-compacts directly
+/// from disk even when `live > max_hot` (`DA-C3 F-06`).
 pub(super) fn load_stealth_memos_bounded(
     data_dir: &Path,
     max_hot: usize,
+    keep_addr: impl FnMut(&Address) -> bool,
+) -> BoundedStealthMemosLoad {
+    load_stealth_memos_bounded_with_index_cap(
+        data_dir,
+        max_hot,
+        MAX_STEALTH_MEMOS_DISK_INDEX,
+        keep_addr,
+    )
+}
+
+pub(super) fn load_stealth_memos_bounded_with_index_cap(
+    data_dir: &Path,
+    max_hot: usize,
+    max_disk_index: usize,
     mut keep_addr: impl FnMut(&Address) -> bool,
 ) -> BoundedStealthMemosLoad {
     let path = data_dir.join(STEALTH_MEMOS_FILE);
-    let Ok(file) = fs::File::open(&path) else {
+    let Ok(file) = xcr_durable_fs::open_regular_nofollow(&path) else {
         return (BTreeMap::new(), VecDeque::new(), BTreeMap::new());
     };
     let file_len = file.metadata().map_or(0, |m| m.len());
@@ -1045,9 +1415,13 @@ pub(super) fn load_stealth_memos_bounded(
     let mut hot_map: BTreeMap<Address, Vec<u8>> = BTreeMap::new();
     let mut hot_order: VecDeque<Address> = VecDeque::new();
     let mut disk_index: BTreeMap<Address, u64> = BTreeMap::new();
+    let mut disk_index_order: VecDeque<Address> = VecDeque::new();
+    let mut seen_live: std::collections::HashSet<Address> = std::collections::HashSet::new();
     let mut offset = 0u64;
     let mut clean_len = 0u64;
+    let mut live_bytes = 0u64;
     let cap = max_hot.max(1);
+    let index_cap = max_disk_index.max(1);
 
     let mut hdr = [0u8; STEALTH_MEMO_HEADER_BYTES];
     loop {
@@ -1076,11 +1450,18 @@ pub(super) fn load_stealth_memos_bounded(
         addr_bytes.copy_from_slice(&hdr[..32]);
         let addr = Address::from_bytes(addr_bytes);
         // First-wins replay (`RB1-H4`, `RB3-H2`): check `keep_addr` first so historical spent
-        // outputs consume zero RAM, then enforce first-wins via `disk_index.contains_key`.
-        if !keep_addr(&addr) || disk_index.contains_key(&addr) {
+        // outputs consume zero RAM, then enforce first-wins via `seen_live`.
+        if !keep_addr(&addr) || !seen_live.insert(addr) {
             continue;
         }
+        live_bytes = live_bytes.saturating_add(rec_len);
+        if disk_index.len() >= index_cap
+            && let Some(evict) = disk_index_order.pop_front()
+        {
+            disk_index.remove(&evict);
+        }
         disk_index.insert(addr, rec_offset);
+        disk_index_order.push_back(addr);
         if hot_map.len() >= cap
             && let Some(evict) = hot_order.pop_front()
         {
@@ -1089,31 +1470,22 @@ pub(super) fn load_stealth_memos_bounded(
         hot_map.insert(addr, memo);
         hot_order.push_back(addr);
     }
+    drop(reader);
 
     if clean_len < file_len
-        && let Ok(f) = fs::OpenOptions::new().write(true).open(&path)
+        && let Ok(f) = xcr_durable_fs::open_rw_nofollow(&path)
     {
         let _ = f.set_len(clean_len);
         let _ = f.sync_data();
     }
-    // Compact ONLY when every live record fits inside `hot_map` (never discard disk-only live
-    // records evicted past `max_hot`)!
-    if disk_index.len() == hot_map.len() && !hot_map.is_empty() {
-        let live_bytes: u64 = hot_map
-            .values()
-            .map(|v| (STEALTH_MEMO_HEADER_BYTES + v.len()) as u64)
-            .sum();
-        if clean_len > live_bytes.saturating_mul(2) {
-            compact_stealth_memos(data_dir, &hot_map);
-            // Refresh byte offsets after atomic rewrite.
-            let mut new_offset = 0u64;
-            disk_index.clear();
-            for (&addr, memo) in &hot_map {
-                disk_index.insert(addr, new_offset);
-                new_offset =
-                    new_offset.saturating_add((STEALTH_MEMO_HEADER_BYTES + memo.len()) as u64);
-            }
-        }
+    // [DA-C3 F-06]: Stream-compact directly from disk whenever bloated past 2x live bytes,
+    // preserving ALL live records even when `live_count > max_hot` (fixes `disk_index.len() ==
+    // hot_map.len()` compaction deadlock).
+    if clean_len > live_bytes.saturating_mul(2)
+        && let Ok((refreshed_index, _)) =
+            compact_stealth_memos_streaming(data_dir, index_cap, &mut keep_addr)
+    {
+        disk_index = refreshed_index;
     }
     (hot_map, hot_order, disk_index)
 }
@@ -1123,14 +1495,9 @@ pub(super) fn load_stealth_memos(data_dir: &Path) -> BTreeMap<Address, Vec<u8>> 
     load_stealth_memos_bounded(data_dir, MAX_HOT_STEALTH_CACHE, |_| true).0
 }
 
-fn compact_stealth_memos(data_dir: &Path, memos: &BTreeMap<Address, Vec<u8>>) {
-    let out = encode_stealth_memos_map(memos);
-    let _ = xcr_durable_fs::replace_file_durably(&data_dir.join(STEALTH_MEMOS_FILE), &out);
-}
-
 /// Appends a single framed stealth memo record (`32 B addr || 1 B len || memo`) without rewriting
-/// the entire file synchronously (`H-6`), returning its byte offset for `StealthIndexedLog`'s
-/// disk fallback index (`RB1-H4`).
+/// the entire file synchronously (`H-6`, `DA-C1-5`), returning its byte offset for
+/// `StealthIndexedLog`'s disk fallback index (`RB1-H4`).
 pub(super) fn append_stealth_memo_indexed(
     data_dir: &Path,
     one_time_address: &Address,
@@ -1141,15 +1508,7 @@ pub(super) fn append_stealth_memo_indexed(
         return None;
     }
     let path = data_dir.join(STEALTH_MEMOS_FILE);
-    let mut opts = fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&path).ok()?;
-    let offset = f.metadata().ok()?.len();
+    let (mut f, offset) = open_append_nofollow(&path).ok()?;
     f.write_all(&rec).ok()?;
     Some(offset)
 }
@@ -1163,17 +1522,132 @@ pub(super) fn append_stealth_memo(
     let _ = append_stealth_memo_indexed(data_dir, one_time_address, encrypted_memo);
 }
 
-/// Streams `stealth_v3_meta.bin` in bounded RAM (`O(max_hot)` hot entries + compact byte-offset
-/// disk index), truncates any torn trailing record (`[HIGH-3]`), and enforces **first-wins**
-/// (`NODE-H3`, `RB1-H4`, `HI-27`) so an attacker can NEVER overwrite an evicted live unspent V3
-/// entry by appending a forged duplicate!
+/// Compacted V3 metadata disk index `(bounded_disk_index, compacted_file_bytes)`.
+pub(super) type CompactedV3MetaIndex = (BTreeMap<(Address, Hash32), u64>, u64);
+
+/// Stream-compacts `stealth_v3_meta.bin` directly from disk into a sibling temp file, preserving
+/// ALL live first-wins V3 metadata records (both hot AND evicted-beyond-hot) without requiring them
+/// to fit in `hot_map`, atomically swapping via `rename_durably`, and returning
+/// `(bounded_disk_index, new_bytes)` (`DA-C3 F-06`, `DA-C1-5`).
+pub(super) fn compact_stealth_v3_meta_streaming(
+    data_dir: &Path,
+    max_disk_index: usize,
+    mut keep_addr: impl FnMut(&Address) -> bool,
+) -> io::Result<CompactedV3MetaIndex> {
+    let path = data_dir.join(STEALTH_V3_META_FILE);
+    reject_symlink_or_reparse_target(&path)?;
+    let src = xcr_durable_fs::open_regular_nofollow(&path)?;
+    let file_len = src.metadata()?.len();
+    let mut reader = BufReader::new(src);
+    let (tmp_file, tmp_path) = xcr_durable_fs::open_unique_sibling_tmp(&path)?;
+    let mut writer = BufWriter::new(tmp_file);
+
+    let index_cap = max_disk_index.max(1);
+    let mut new_index: BTreeMap<(Address, Hash32), u64> = BTreeMap::new();
+    let mut new_order: VecDeque<(Address, Hash32)> = VecDeque::new();
+    let mut seen_live: std::collections::HashSet<(Address, Hash32)> =
+        std::collections::HashSet::new();
+    let mut read_offset = 0u64;
+    let mut write_offset = 0u64;
+    let mut hdr = [0u8; STEALTH_V3_META_HEADER_BYTES];
+    let mut out_buf: Vec<u8> = Vec::new();
+
+    let copy_res: io::Result<()> = (|| {
+        loop {
+            if read_offset.saturating_add(STEALTH_V3_META_HEADER_BYTES as u64) > file_len {
+                break;
+            }
+            if reader.read_exact(&mut hdr).is_err() {
+                break;
+            }
+            let out_len = u16::from_le_bytes([hdr[80], hdr[81]]) as usize;
+            let rec_len = (STEALTH_V3_META_HEADER_BYTES + out_len) as u64;
+            if out_len > xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES
+                || read_offset.saturating_add(rec_len) > file_len
+            {
+                break;
+            }
+            out_buf.resize(out_len, 0);
+            if reader.read_exact(&mut out_buf).is_err() {
+                break;
+            }
+            read_offset = read_offset.saturating_add(rec_len);
+
+            let mut addr_bytes = [0u8; 32];
+            addr_bytes.copy_from_slice(&hdr[..32]);
+            let mut key_bytes = [0u8; 32];
+            key_bytes.copy_from_slice(&hdr[32..64]);
+            let addr = Address::from_bytes(addr_bytes);
+            let entry_key = (addr, Hash32::from_bytes(key_bytes));
+            if !keep_addr(&addr) || !seen_live.insert(entry_key) {
+                continue;
+            }
+            let rec_offset = write_offset;
+            writer.write_all(&hdr)?;
+            writer.write_all(&out_buf)?;
+            write_offset = write_offset.saturating_add(rec_len);
+            if new_index.len() >= index_cap
+                && let Some(evict) = new_order.pop_front()
+            {
+                new_index.remove(&evict);
+            }
+            new_index.insert(entry_key, rec_offset);
+            new_order.push_back(entry_key);
+        }
+        writer.flush()?;
+        Ok(())
+    })();
+    drop(reader);
+    if let Err(err) = copy_res {
+        drop(writer);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    let tmp_file = match writer.into_inner() {
+        Ok(f) => f,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into_error());
+        }
+    };
+    if let Err(err) = tmp_file.sync_data() {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(tmp_file);
+    if let Err(err) = xcr_durable_fs::rename_durably(&tmp_path, &path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok((new_index, write_offset))
+}
+
+/// Streams `stealth_v3_meta.bin` in bounded RAM (`O(max_hot)` hot entries + bounded disk-offset
+/// index), truncates any torn trailing record (`[HIGH-3]`), enforces **first-wins** (`NODE-H3`,
+/// `RB1-H4`, `HI-27`), rejects symlinks/reparse points (`DA-C1-5`), and stream-compacts directly
+/// from disk even when `live > max_hot` (`DA-C3 F-06`).
 pub(super) fn load_stealth_v3_meta_bounded(
     data_dir: &Path,
     max_hot: usize,
+    keep_addr: impl FnMut(&Address) -> bool,
+) -> BoundedStealthV3MetaLoad {
+    load_stealth_v3_meta_bounded_with_index_cap(
+        data_dir,
+        max_hot,
+        MAX_STEALTH_V3_META_DISK_INDEX,
+        keep_addr,
+    )
+}
+
+pub(super) fn load_stealth_v3_meta_bounded_with_index_cap(
+    data_dir: &Path,
+    max_hot: usize,
+    max_disk_index: usize,
     mut keep_addr: impl FnMut(&Address) -> bool,
 ) -> BoundedStealthV3MetaLoad {
     let path = data_dir.join(STEALTH_V3_META_FILE);
-    let Ok(file) = fs::File::open(&path) else {
+    let Ok(file) = xcr_durable_fs::open_regular_nofollow(&path) else {
         return (StealthV3Meta::new(), VecDeque::new(), BTreeMap::new());
     };
     let file_len = file.metadata().map_or(0, |m| m.len());
@@ -1181,9 +1655,14 @@ pub(super) fn load_stealth_v3_meta_bounded(
     let mut hot_map: StealthV3Meta = StealthV3Meta::new();
     let mut hot_order: VecDeque<(Address, Hash32)> = VecDeque::new();
     let mut disk_index: BTreeMap<(Address, Hash32), u64> = BTreeMap::new();
+    let mut disk_index_order: VecDeque<(Address, Hash32)> = VecDeque::new();
+    let mut seen_live: std::collections::HashSet<(Address, Hash32)> =
+        std::collections::HashSet::new();
     let mut offset = 0u64;
     let mut clean_len = 0u64;
+    let mut live_bytes = 0u64;
     let cap = max_hot.max(1);
+    let index_cap = max_disk_index.max(1);
 
     let mut hdr = [0u8; STEALTH_V3_META_HEADER_BYTES];
     loop {
@@ -1218,11 +1697,18 @@ pub(super) fn load_stealth_v3_meta_bounded(
         let addr = Address::from_bytes(addr_bytes);
         let entry_key = (addr, Hash32::from_bytes(key_bytes));
         // NODE-H3 first-wins replay (`RB1-H4`, `RB3-H2`): check `keep_addr` first so historical
-        // spent outputs consume zero RAM, then enforce first-wins via `disk_index.contains_key`.
-        if !keep_addr(&addr) || disk_index.contains_key(&entry_key) {
+        // spent outputs consume zero RAM, then enforce first-wins via `seen_live`.
+        if !keep_addr(&addr) || !seen_live.insert(entry_key) {
             continue;
         }
+        live_bytes = live_bytes.saturating_add(rec_len);
+        if disk_index.len() >= index_cap
+            && let Some(evict) = disk_index_order.pop_front()
+        {
+            disk_index.remove(&evict);
+        }
         disk_index.insert(entry_key, rec_offset);
+        disk_index_order.push_back(entry_key);
         if hot_map.len() >= cap
             && let Some(evict) = hot_order.pop_front()
         {
@@ -1231,30 +1717,22 @@ pub(super) fn load_stealth_v3_meta_bounded(
         hot_map.insert(entry_key, (janus_tag, out_ct));
         hot_order.push_back(entry_key);
     }
+    drop(reader);
 
     if clean_len < file_len
-        && let Ok(f) = fs::OpenOptions::new().write(true).open(&path)
+        && let Ok(f) = xcr_durable_fs::open_rw_nofollow(&path)
     {
         let _ = f.set_len(clean_len);
         let _ = f.sync_data();
     }
-    // Compact ONLY when every live record fits inside `hot_map` (never discard disk-only live
-    // records evicted past `max_hot`)!
-    if disk_index.len() == hot_map.len() && !hot_map.is_empty() {
-        let live_bytes: u64 = hot_map
-            .values()
-            .map(|(_, ct)| (STEALTH_V3_META_HEADER_BYTES + ct.len()) as u64)
-            .sum();
-        if clean_len > live_bytes.saturating_mul(2) {
-            compact_stealth_v3_meta(data_dir, &hot_map);
-            let mut new_offset = 0u64;
-            disk_index.clear();
-            for (&entry_key, (_, ct)) in &hot_map {
-                disk_index.insert(entry_key, new_offset);
-                new_offset =
-                    new_offset.saturating_add((STEALTH_V3_META_HEADER_BYTES + ct.len()) as u64);
-            }
-        }
+    // [DA-C3 F-06]: Stream-compact directly from disk whenever bloated past 2x live bytes,
+    // preserving ALL live records even when `live_count > max_hot` (fixes `disk_index.len() ==
+    // hot_map.len()` compaction deadlock).
+    if clean_len > live_bytes.saturating_mul(2)
+        && let Ok((refreshed_index, _)) =
+            compact_stealth_v3_meta_streaming(data_dir, index_cap, &mut keep_addr)
+    {
+        disk_index = refreshed_index;
     }
     (hot_map, hot_order, disk_index)
 }
@@ -1264,13 +1742,8 @@ pub(super) fn load_stealth_v3_meta(data_dir: &Path) -> StealthV3Meta {
     load_stealth_v3_meta_bounded(data_dir, MAX_STEALTH_V3_META_ENTRIES, |_| true).0
 }
 
-fn compact_stealth_v3_meta(data_dir: &Path, meta: &StealthV3Meta) {
-    let out = encode_stealth_v3_meta_map(meta);
-    let _ = xcr_durable_fs::replace_file_durably(&data_dir.join(STEALTH_V3_META_FILE), &out);
-}
-
-/// Appends one framed V3 metadata record to `stealth_v3_meta.bin` and returns its byte offset
-/// for `StealthIndexedLog`'s first-wins disk index (`RB1-H4`, `HI-27`).
+/// Appends one framed V3 metadata record to `stealth_v3_meta.bin` (`DA-C1-5`) and returns its byte
+/// offset for `StealthIndexedLog`'s first-wins disk index (`RB1-H4`, `HI-27`).
 pub(super) fn append_stealth_v3_meta_indexed(
     data_dir: &Path,
     one_time_address: &Address,
@@ -1291,15 +1764,7 @@ pub(super) fn append_stealth_v3_meta_indexed(
         return None;
     }
     let path = data_dir.join(STEALTH_V3_META_FILE);
-    let mut opts = fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&path).ok()?;
-    let offset = f.metadata().ok()?.len();
+    let (mut f, offset) = open_append_nofollow(&path).ok()?;
     f.write_all(&rec).ok()?;
     Some(offset)
 }

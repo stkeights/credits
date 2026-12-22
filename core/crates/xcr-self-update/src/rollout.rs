@@ -105,7 +105,7 @@ impl NodeSwarmUpdater {
             network: self.safeguards.network,
             current_epoch: EpochId(active_epoch),
             authority: self.chain.head(),
-            phase: self.phase,
+            phase: self.protocol_install_phase(active_epoch),
             handover_rules: self.handover_rules,
             compute_window: &self.compute_window,
             signals: &self.signals,

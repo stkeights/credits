@@ -383,30 +383,27 @@ impl<'a> SealCommitTx<'a> {
         // Flush any buffered fast-pay group-commit WAL records before opening the seal group so
         // pre-seal fast-pay finality and seal settlement stay strictly ordered (`[S3-05]`).
         let _ = node.durability.ledger.flush_pending_group_commit()?;
-        // [EX-05] / [RB2-E1]: Promote ALL cold-evicted accounts touched by seal sweeps, miner /
-        // relay rewards, and deterministic epoch dormancy archival BEFORE opening the atomic seal
-        // WAL commit group so `EpochSealCommitPlan::commit_into` matches full-RAM nodes bit-for-bit!
+        // [EX-05] / [RB2-E1] / [DA-C3 F-01A]: Promote cold-evicted accounts touched by seal
+        // reserves, contract sweeps, and miner/relay rewards BEFORE opening the WAL group so
+        // `ApplyPoolSpends` and `RunContractOps` observe hot state; dormancy archival cold-account
+        // promotion runs AFTER `RunContractOps` and `extra_wal_records` inside
+        // `consensus_coordinator::apply_verified_seal` right before `EpochSealCommitPlan::commit_into`!
         let reserved = xcr_epoch_kernel::seal_apply_plan::reserved_accounts_from_reserves(reserves);
         let reward_and_relay_addrs = consensus_coordinator::collect_seal_reward_and_relay_addrs(
             &node.durability.ledger,
             shares,
             relay_ctx,
         );
-        let next_epoch = EpochId(seal_epoch.0.saturating_add(1));
-        let sealing_rules = *node.config.rules.rules_at(seal_epoch);
-        // [RB3-M1]: Mirror `EpochSealCommitPlan::hygiene_excluded_accounts` strictly
-        // (`reserved` + `reward_and_relay_addrs`, NEVER `comm.members()`), so a cold-evicted
-        // carried-over committee member is promoted and archived identically to full-RAM nodes!
-        let mut archival_excluded = reserved.clone();
-        archival_excluded.extend(reward_and_relay_addrs.iter().copied());
-        let _ = xcr_ledger_executor::hygiene::promote_cold_accounts_for_seal_execution(
-            &mut node.durability.ledger,
-            &reserved,
-            &reward_and_relay_addrs,
-            next_epoch,
-            &sealing_rules.state_hygiene,
-            &archival_excluded,
-        )?;
+        if node.durability.ledger.has_cold_evicted_accounts() {
+            let _ = xcr_ledger_executor::hygiene::promote_cold_accounts_for_seal_sweeps(
+                &mut node.durability.ledger,
+                &reserved,
+            )?;
+            let _ = node
+                .durability
+                .ledger
+                .promote_cold_accounts_if_needed(&reward_and_relay_addrs)?;
+        }
         node.settlement.pending_seal_sidecars.clear();
         let rollback = node.consensus.snapshot_seal_rollback(
             &node.config.rules,
@@ -793,7 +790,7 @@ impl NodeState {
             reserves,
             settled_fees,
             shares,
-        );
+        )?;
         self.durability
             .seal_chain
             .note_commitment(&self.config.cfg.data_dir, commitment);
@@ -802,10 +799,17 @@ impl NodeState {
         self.durability
             .seal_chain
             .note_sealed_state_root(epoch, next_state_root);
-        // [Item 9] / [CR-13] / [RB1-E1]: Record sealed transition descriptor with
-        // `committee_quorum: None` (NEVER synthesizing fake single-node RPO-XMSS validator keys!).
-        // Background proving runs ONLY when genuine `>= 2/3` multi-validator committee RPO-XMSS
-        // votes matching a consensus-committed RPO-256 committee root are supplied.
+        // [DA-C3 F-05]: Register any consensus-committed `XCRR` RPO-256 committee root carried in
+        // this certified seal's header extensions so verified Suite-0x04 checkpoints and
+        // `compact_behind_recursive_anchor` are live in production!
+        if let Some(sealed_link) = self.durability.seal_chain.get(epoch) {
+            self.durability
+                .register_trusted_rpo_root_from_seal_link(&sealed_link);
+        }
+        // [Item 9] / [CR-13] / [RB1-E1] / [DA-C3 F-05]: Record sealed transition descriptor with
+        // `committee_quorum: None` until genuine `>= 2/3` multi-validator RPO-XMSS quorum votes
+        // matching `trusted_rpo_committee_roots[epoch]` are attached via
+        // `attach_committee_rpo_quorum_for_transition`.
         self.durability
             .recursive_checkpoint_prover
             .record_sealed_transition(
@@ -821,6 +825,7 @@ impl NodeState {
                 },
                 false,
             );
+        self.durability.drain_ready_recursive_checkpoints();
         // [HIGH-2] / [Item 11]: Persist `epoch_state.bin` synchronously through the serialized
         // `EpochStateWriter::flush_sync` channel so async flushes never race with seal commits.
         let epoch_snap = EpochStateSnapshot::capture(
@@ -835,15 +840,22 @@ impl NodeState {
             eprintln!("[seal] could not durably flush epoch_state.bin: {e}");
         }
         // Now safely run zero-reload streaming WAL compaction if due (`[CRIT-4]`, `[S2-CRIT-1]`,
-        // `[C-26b]`): NEVER silently drop compaction errors!
-        if needs_wal_compaction
-            && let Err(e) = self.durability.ledger.compact_checkpoint_streaming()
-        {
-            eprintln!(
-                "[seal] streaming WAL compaction failed after epoch {}: {e}",
-                epoch.0
-            );
-            return Err(e);
+        // `[C-26b]`): NEVER silently drop compaction errors! Defer while a `--shadow-replay`
+        // trial is actively tailing `credit.wal` so compaction cannot erase this epoch's
+        // `OpenSeal` frame before the shadow child polls it (which otherwise rejects valid builds
+        // at every 50th epoch with "skipped the seal of epoch 50") or race Windows atomic swap.
+        if needs_wal_compaction {
+            self.durability.pending_wal_compaction = true;
+        }
+        if self.durability.pending_wal_compaction && !self.updater.swarm_updater.shadow_running() {
+            if let Err(e) = self.durability.ledger.compact_checkpoint_streaming() {
+                eprintln!(
+                    "[seal] streaming WAL compaction failed after epoch {}: {e}",
+                    epoch.0
+                );
+                return Err(e);
+            }
+            self.durability.pending_wal_compaction = false;
         }
         // [C-C01]: Unpromoted cold-account eviction is intentionally disabled (`cold_eviction_enabled
         // == false` on `PersistentLedger`), guaranteeing zero consensus state-root fork at 250,001+

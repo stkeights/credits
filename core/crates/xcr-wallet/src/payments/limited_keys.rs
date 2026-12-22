@@ -45,16 +45,26 @@ pub fn issued_keys_path(dir: &Path, owner: &Address, network: &str) -> PathBuf {
 /// Reads the issued-key list (`<label>\t<public grant hex>` per line) from an owner-only file.
 /// Unreadable lines are skipped, so one bad line never hides the rest.
 pub fn read_issued_keys(path: &Path) -> Vec<(String, LimitedKeyGrant)> {
+    read_issued_keys_in(path, &xcr_sdk::key_rotation::NotRotated)
+}
+
+/// [`read_issued_keys`] verifying grant signatures against `keys` so rotated PQ owner grants
+/// (`SLH-DSA-256s`, `HybridMlDsa87`, `SlhDsa`, `HybridMultisig`) load cleanly (`DA-C4-05`).
+pub fn read_issued_keys_in(
+    path: &Path,
+    keys: &dyn xcr_sdk::key_rotation::AccountKeys,
+) -> Vec<(String, LimitedKeyGrant)> {
     let Ok(raw) = xcr_sdk::owner_only::read_owner_only_file(path) else {
         return Vec::new();
     };
     let Ok(text) = String::from_utf8(raw) else {
         return Vec::new();
     };
+    let chain = crate::cli_chain();
     text.lines()
         .filter_map(|l| {
             let (label, hex) = l.split_once('\t')?;
-            let grant = LimitedKeyGrant::from_bytes(&crate::cli_chain(), &hex_decode(hex.trim())?)?;
+            let grant = LimitedKeyGrant::from_bytes_in(keys, &chain, &hex_decode(hex.trim())?)?;
             Some((url_decode(label), grant.public_grant()))
         })
         .collect()
@@ -97,9 +107,10 @@ pub(super) fn load_issued_keys(
     seed: &[u8; 32],
     ask_network: bool,
 ) -> Vec<IssuedKey> {
-    let (owner, _, _) = crate::key_change::resolve_active_account_for_seed(seed);
+    let (owner, kp) = crate::helpers::active_account_for_seed(seed);
+    let local_keys = crate::key_change::local_account_keys_for(owner, kp.public_key());
     let mut keys: Vec<IssuedKey> =
-        read_issued_keys(&issued_keys_path(ctx.dir, &owner, ctx.network))
+        read_issued_keys_in(&issued_keys_path(ctx.dir, &owner, ctx.network), &local_keys)
             .into_iter()
             .filter(|(_, g)| g.owner == owner)
             .map(|(label, g)| IssuedKey {
@@ -181,10 +192,12 @@ pub(super) fn issue_limited_key(
     );
     crate::recipient_shield::gate(seed.as_bytes(), &shield_to, max_spend)
         .map_err(|e| e.to_string())?;
+    let (owner, mut owner_kp) = crate::helpers::active_account_for_seed(seed.as_bytes());
     let mut entropy = xcr_crypto::os_random_32();
-    let grant_res = LimitedKeyGrant::issue(
+    let grant_res = LimitedKeyGrant::issue_for_account(
         &crate::cli_chain(),
-        seed.as_bytes(),
+        owner,
+        &mut owner_kp,
         max_spend,
         allowed,
         ctx.now_unix.saturating_add(valid_for_secs),
@@ -192,7 +205,6 @@ pub(super) fn issue_limited_key(
     );
     xcr_sdk::zeroize_bytes(&mut entropy);
     let grant = grant_res.map_err(str::to_owned)?;
-    let owner = grant.owner;
     append_issued_key(
         &issued_keys_path(ctx.dir, &owner, ctx.network),
         label,
@@ -217,32 +229,17 @@ pub(super) fn revoke_limited_key(
 ) -> Result<String, String> {
     let seed = need_seed(ctx)?;
     let (owner, mut kp) = crate::helpers::active_account_for_seed(seed.as_bytes());
-    let Some((label, grant)) = read_issued_keys(&issued_keys_path(ctx.dir, &owner, ctx.network))
-        .into_iter()
-        .find(|(_, g)| g.session_id == session_id)
+    let local_keys = crate::key_change::local_account_keys_for(owner, kp.public_key());
+    let Some((label, grant)) =
+        read_issued_keys_in(&issued_keys_path(ctx.dir, &owner, ctx.network), &local_keys)
+            .into_iter()
+            .find(|(_, g)| g.session_id == session_id)
     else {
         return Err("This wallet didn't issue that key.".into());
     };
-    let actor_pubkey = kp.public_key();
-    let digest = xcr_sdk::session_keys::limited_key_revoke_digest(&crate::cli_chain(), &session_id);
-    let actor_signature_bytes = xcr_sdk::sign_self_contained(&mut kp, digest.as_bytes());
-    let res = rpc_call(
-        ctx.node,
-        &NodeRpcRequest::ExecuteLimitedKey {
-            is_revoke: true,
-            grant_bytes: grant.to_bytes(),
-            session_id,
-            spend_id: Hash32::ZERO,
-            recipient: Address::default(),
-            amount: Amount::ZERO,
-            fee: Amount::from_bits(xcr_primitives::MIN_BASE_FEE_BITS),
-            spend_salt: [0u8; 16],
-            actor_pubkey,
-            actor_signature_bytes,
-            sponsor: None,
-        },
-        RPC_TIMEOUT,
-    );
+    let req =
+        crate::session_keys::build_limited_key_revoke_request(&crate::cli_chain(), &grant, &mut kp);
+    let res = rpc_call(ctx.node, &req, RPC_TIMEOUT);
     receipt(res)?;
     if view
         .new_limited_key

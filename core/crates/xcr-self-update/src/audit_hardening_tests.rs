@@ -4731,3 +4731,289 @@ fn rb1_h1_partial_and_forged_proof_rotations_never_panic_or_reset_chain_on_resta
     let _ = fs::remove_dir_all(&dir_a);
     let _ = fs::remove_dir_all(&dir_b);
 }
+
+/// Regression test (`DA-C2 TG-5`): tampered Merkle chunk proofs (bit-flipped chunk payload,
+/// bit-flipped sibling proof hash, truncated/extra proof sibling, and cross-chunk proof swap) MUST
+/// be rejected on BOTH `ingest_p2p_chunk_from` AND `ingest_rpc_seed_chunk`, penalizing the bad P2P
+/// peer without corrupting the active download so genuine chunks subsequently complete cleanly.
+#[test]
+fn da_c2_tg5_tampered_merkle_chunk_proofs_rejected_on_p2p_and_rpc_without_corrupting_download() {
+    let dir = scratch("da_c2_tg5_merkle_chunk_reject");
+    let p0 = policy(2, &[1, 2, 3]);
+    let root = ReleaseAuthority::threshold(classical(9), &p0).unwrap();
+    let target = PlatformTarget::current().unwrap_or(PlatformTarget::LinuxX86_64);
+    let target_str = target.as_str().to_owned();
+    let next_build = xcr_primitives::BUILD_NUMBER + 91;
+
+    // Build a multi-chunk payload (3 full 32 KiB chunks + partial tail = 4 chunks, Merkle depth 2).
+    let payload: Vec<u8> = (0..(NODE_RELEASE_CHUNK_BYTES * 3 + 1_337))
+        .map(|i| ((i * 37 + 11) & 0xff) as u8)
+        .collect();
+    let art = NodeBinaryArtifact::from_binary(target, &payload, None).unwrap();
+    let tree = BinaryChunkTree::build(&payload).unwrap();
+    assert_eq!(tree.total_chunks(), 4);
+
+    let (mut m, _) = NodeReleaseManifest::sign(
+        &[9; 32],
+        format!("0.9.{next_build}.0"),
+        next_build,
+        1,
+        1,
+        None,
+        0,
+        "tg5-merkle-test",
+        vec![art],
+    )
+    .unwrap();
+    let digest = m.authority_signing_digest();
+    let shares: Vec<_> = [1u8, 2]
+        .iter()
+        .map(|s| p0.sign_share(&mut member(*s), digest.as_bytes()).unwrap())
+        .collect();
+    let sig = p0.combine(&shares, digest.as_bytes()).unwrap();
+    assert!(m.attach_authority_signature(&root, &sig));
+    let manifest_text = m.to_manifest_text();
+
+    let chunk_slice = |idx: u32| -> Vec<u8> {
+        let start = idx as usize * NODE_RELEASE_CHUNK_BYTES;
+        let end = ((idx as usize + 1) * NODE_RELEASE_CHUNK_BYTES).min(payload.len());
+        payload[start..end].to_vec()
+    };
+
+    // --- Part 1: P2P swarm chunk ingestion (`ingest_p2p_chunk_from`) ---
+    let mut p2p_node = NodeSwarmUpdater::open(
+        dir.join("p2p"),
+        Address([0x71; 32]),
+        AutoUpdateMode::StageOnly,
+        root,
+    );
+    assert_eq!(p2p_node.ingest_manifest(&manifest_text, 10), Ok(true));
+    assert!(p2p_node.active_download.is_some());
+
+    let bad_peer: SocketAddr = "198.51.100.55:9501".parse().unwrap();
+    let good_peer: SocketAddr = "198.51.100.56:9501".parse().unwrap();
+    let c0_bytes = chunk_slice(0);
+    let c0_proof = tree.prove(0).unwrap();
+    let c1_proof = tree.prove(1).unwrap();
+    assert!(!c0_proof.is_empty());
+
+    // (a) Bit-flipped chunk payload byte with valid proof -> rejected!
+    let mut bad_payload = c0_bytes.clone();
+    bad_payload[17] ^= 0x80;
+    assert!(
+        p2p_node
+            .ingest_p2p_chunk_from(
+                Some(bad_peer),
+                next_build,
+                &target_str,
+                0,
+                4,
+                bad_payload,
+                c0_proof.clone(),
+            )
+            .is_err()
+    );
+
+    // (b) Bit-flipped Merkle sibling hash with valid chunk bytes -> rejected!
+    let mut bad_proof = c0_proof.clone();
+    bad_proof[0].0[0] ^= 0x01;
+    assert!(
+        p2p_node
+            .ingest_p2p_chunk_from(
+                Some(bad_peer),
+                next_build,
+                &target_str,
+                0,
+                4,
+                c0_bytes.clone(),
+                bad_proof,
+            )
+            .is_err()
+    );
+
+    // (c) Truncated proof -> rejected!
+    let mut short_proof = c0_proof.clone();
+    short_proof.pop();
+    assert!(
+        p2p_node
+            .ingest_p2p_chunk_from(
+                Some(bad_peer),
+                next_build,
+                &target_str,
+                0,
+                4,
+                c0_bytes.clone(),
+                short_proof,
+            )
+            .is_err()
+    );
+
+    // (d) Cross-chunk proof swap (chunk 0 bytes paired with chunk 1's proof) -> rejected!
+    assert!(
+        p2p_node
+            .ingest_p2p_chunk_from(
+                Some(bad_peer),
+                next_build,
+                &target_str,
+                0,
+                4,
+                c0_bytes.clone(),
+                c1_proof.clone(),
+            )
+            .is_err()
+    );
+
+    // Bad peer must now be penalized while all 4 chunks remain cleanly downloadable from good_peer.
+    let dl = p2p_node.active_download.as_ref().unwrap();
+    assert!(
+        dl.peer_penalties.contains_key(&bad_peer),
+        "bad chunk peer must be penalized"
+    );
+    assert!(dl.relay_chunks.is_empty());
+
+    // Deliver genuine chunks 0..4 from good_peer -> assembly completes cleanly!
+    for idx in 0..4u32 {
+        let done = p2p_node
+            .ingest_p2p_chunk_from(
+                Some(good_peer),
+                next_build,
+                &target_str,
+                idx,
+                4,
+                chunk_slice(idx),
+                tree.prove(idx).unwrap(),
+            )
+            .expect("genuine P2P chunk must verify");
+        assert_eq!(done, idx == 3);
+    }
+    assert!(p2p_node.active_download.is_none());
+
+    // --- Part 2: Operator/CI RPC chunk ingestion (`ingest_rpc_seed_chunk`) ---
+    let mut rpc_node = NodeSwarmUpdater::open(
+        dir.join("rpc"),
+        Address([0x72; 32]),
+        AutoUpdateMode::Off,
+        root,
+    );
+    let mut bad_rpc_proof = c0_proof.clone();
+    bad_rpc_proof[0].0[31] ^= 0xff;
+    let bad_wire = SeedNodeReleaseChunkWire {
+        manifest_text: manifest_text.clone(),
+        target: target_str.clone(),
+        chunk_index: 0,
+        total_chunks: 4,
+        chunk_bytes: c0_bytes,
+        merkle_proof: bad_rpc_proof,
+    };
+    let err = rpc_node
+        .ingest_rpc_seed_chunk(&bad_wire, 10)
+        .expect_err("tampered RPC chunk Merkle proof must be rejected");
+    assert!(err.contains("Merkle proof verification failed"), "{err}");
+
+    // Genuine chunks 0..4 over RPC seed and finalize cleanly afterwards!
+    for idx in 0..4u32 {
+        let wire = SeedNodeReleaseChunkWire {
+            manifest_text: if idx == 0 {
+                manifest_text.clone()
+            } else {
+                String::new()
+            },
+            target: target_str.clone(),
+            chunk_index: idx,
+            total_chunks: 4,
+            chunk_bytes: chunk_slice(idx),
+            merkle_proof: tree.prove(idx).unwrap(),
+        };
+        let (_, complete, _) = rpc_node
+            .ingest_rpc_seed_chunk(&wire, 10)
+            .expect("genuine RPC chunk must verify");
+        assert_eq!(complete, idx == 3);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression test (`DA-C2 TG-5`): exercises real atomic executable swap
+/// (`install_staged_executable_for_test`), mid-swap crash rollback, fail-closed refusal on a
+/// tampered `.prev` backup hash, and crash-loop rollback with durable build quarantine in
+/// `rolled_back.txt` + `rejected.txt`.
+#[test]
+fn da_c2_tg5_mid_swap_crash_tampered_prev_refusal_and_quarantine_rollback() {
+    let dir = scratch("da_c2_tg5_mid_swap_rollback");
+    let old_bytes = b"STABLE-BUILD-100-IMAGE".to_vec();
+    let new_bytes = b"CRASHING-BUILD-101-IMAGE".to_vec();
+    let target_build = xcr_primitives::BUILD_NUMBER + 92;
+
+    // 1. Perform a real atomic staged executable swap and verify `.prev`, hash, and armed guard.
+    let s1 = dir.join("real_swap_and_crash_loop");
+    fs::create_dir_all(&s1).unwrap();
+    let exe1 = s1.join("xcr-console.exe");
+    fs::write(&exe1, &old_bytes).unwrap();
+
+    let installed =
+        binary_swap::install_staged_executable_for_test(&exe1, &new_bytes, &s1, target_build)
+            .expect("atomic staged swap must succeed");
+    assert_eq!(installed, exe1);
+    assert_eq!(fs::read(&exe1).unwrap(), new_bytes);
+    assert_eq!(
+        fs::read(s1.join("xcr-console.exe.prev")).unwrap(),
+        old_bytes
+    );
+    assert!(s1.join(PREV_IMAGE_HASH_FILE).exists());
+    let guard_txt = fs::read_to_string(s1.join(BOOT_GUARD_FILE)).unwrap();
+    assert!(guard_txt.contains("state=armed"), "{guard_txt}");
+    assert!(
+        guard_txt.contains(&format!("target_build={target_build}")),
+        "{guard_txt}"
+    );
+
+    // 2. Crash-loop rollback: 2 failed startups trigger rollback on the 3rd boot, restoring
+    //    `old_bytes` AND durably quarantining `target_build` in `releases/rolled_back.txt` and
+    //    `releases/build-<N>/rejected.txt` before clearing `update_boot_guard.txt`.
+    assert_eq!(rollback_unhealthy_boot_path(&s1, &exe1).unwrap(), None);
+    assert_eq!(rollback_unhealthy_boot_path(&s1, &exe1).unwrap(), None);
+    let restored = rollback_unhealthy_boot_path(&s1, &exe1)
+        .unwrap()
+        .expect("3rd startup after 2 crashes must roll back to previous binary");
+    assert_eq!(restored, exe1);
+    assert_eq!(fs::read(&exe1).unwrap(), old_bytes);
+    assert!(!s1.join(BOOT_GUARD_FILE).exists());
+
+    let rolled_back_txt = fs::read_to_string(s1.join("releases").join("rolled_back.txt")).unwrap();
+    assert!(
+        rolled_back_txt.contains(&target_build.to_string()),
+        "rolled_back.txt must quarantine crashing build {target_build}: {rolled_back_txt}"
+    );
+    assert!(
+        s1.join("releases")
+            .join(format!("build-{target_build}"))
+            .join("rejected.txt")
+            .exists(),
+        "build rejected.txt marker must be persisted on crash rollback"
+    );
+
+    // 3. Mid-swap crash with TAMPERED `.prev` backup: `recover_interrupted_swap` /
+    //    `rollback_unhealthy_boot_path` MUST fail closed with InvalidData rather than restoring
+    //    unverified bytes over `cur_exe`!
+    let s2 = dir.join("tampered_prev_mid_swap");
+    fs::create_dir_all(&s2).unwrap();
+    let exe2 = s2.join("xcr-console.exe");
+    let prev2 = s2.join("xcr-console.exe.prev");
+    binary_swap::store_prev_image_hash(&s2, &old_bytes).unwrap();
+    fs::write(&prev2, b"TAMPERED-EVIL-PREV-BYTES").unwrap();
+    fs::write(
+        s2.join(BOOT_GUARD_FILE),
+        format!("target_build={target_build}\nattempts=0\nstate=swapping\n"),
+    )
+    .unwrap();
+    assert!(!exe2.exists());
+    let err = rollback_unhealthy_boot_path(&s2, &exe2)
+        .expect_err("tampered .prev backup during mid-swap recovery MUST fail closed");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        !exe2.exists(),
+        "tampered .prev bytes must never be written to cur_exe"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -147,7 +147,7 @@ fn now() -> u64 {
 }
 
 fn hex(a: &Address) -> String {
-    xcr_primitives::Hash32(a.0).to_hex()
+    xcr_crypto::format_payable_address(a)
 }
 
 #[test]

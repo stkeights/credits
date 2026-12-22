@@ -48,7 +48,8 @@
 //! A shop's payment link says it covers the fee with a `cover=` parameter naming where the
 //! wallet posts the request: `xcr:<shop address>?amount=4.95&memo=Coffee&cover=http://shop/api/cover-fee`.
 
-use xcr_crypto::{Signature, domain_hash};
+use xcr_contracts::key_rotation::{AccountKeys, NotRotated};
+use xcr_crypto::{Keypair, PublicKey, Signature, SignatureScheme, domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32, MIN_BASE_FEE_BITS};
 
 use crate::hex::{hex_decode, hex_encode};
@@ -117,6 +118,36 @@ impl FeeCoverRequest {
         now_unix: u64,
         entropy: [u8; 32],
     ) -> Result<Self, &'static str> {
+        let mut owner_kp = crate::wallet_keys::account_keypair(owner_seed);
+        let owner = owner_kp.address();
+        Self::build_for_account(
+            chain,
+            owner,
+            &mut owner_kp,
+            recipient,
+            amount,
+            fee_cap,
+            invoice,
+            now_unix,
+            entropy,
+        )
+    }
+
+    /// Signs a covered-fee payment for an explicit canonical `owner` and active signing keypair
+    /// `owner_kp` (supporting rotated `SLH-DSA-256s` `0x07`, `HybridMlDsa87`, `SlhDsa`, and
+    /// Genesis `Hybrid65` accounts with an explicit weight-scaled `fee_cap`; `DA-C4-05`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_for_account(
+        chain: &ChainDomain,
+        owner: Address,
+        owner_kp: &mut Keypair,
+        recipient: Address,
+        amount: Amount,
+        fee_cap: Amount,
+        invoice: &str,
+        now_unix: u64,
+        entropy: [u8; 32],
+    ) -> Result<Self, &'static str> {
         if amount.is_zero() {
             return Err("enter an amount");
         }
@@ -124,9 +155,10 @@ impl FeeCoverRequest {
         if invoice.len() > MAX_FEE_COVER_INVOICE_BYTES {
             return Err("invoice reference is too long");
         }
-        let grant = LimitedKeyGrant::issue(
+        let grant = LimitedKeyGrant::issue_for_account(
             chain,
-            owner_seed,
+            owner,
+            owner_kp,
             amount,
             Some(recipient),
             now_unix.saturating_add(FEE_COVER_WINDOW_SECS),
@@ -168,7 +200,19 @@ impl FeeCoverRequest {
     /// limit is exactly this payment to exactly this recipient (so nothing else can be drawn
     /// from it), it hasn't expired, and the payment is signed by its key.
     pub fn check(&self, chain: &ChainDomain, now_unix: u64) -> Result<(), &'static str> {
-        if !self.grant.verify_grant(chain) {
+        self.check_in(&NotRotated, chain, now_unix)
+    }
+
+    /// [`Self::check`], verifying the payer's grant signature against ledger `keys` (supporting
+    /// rotated `SLH-DSA-256s`, `HybridMlDsa87`, `SlhDsa`, and `HybridMultisig` accounts;
+    /// `DA-C4-05`).
+    pub fn check_in(
+        &self,
+        keys: &dyn AccountKeys,
+        chain: &ChainDomain,
+        now_unix: u64,
+    ) -> Result<(), &'static str> {
+        if !self.grant.verify_grant_in(keys, chain) {
             return Err("the payment's key isn't signed by the payer");
         }
         if self.grant.allowed_recipient != Some(self.recipient) {
@@ -194,6 +238,33 @@ impl FeeCoverRequest {
         Ok(())
     }
 
+    /// Peeks the `(payer, payer_pubkey)` header from raw [`Self::to_bytes`] without running full
+    /// signature verification so a wallet or gateway can fetch `GetKeyRecord(payer)` when the
+    /// payer's account has rotated (`DA-C4-05`).
+    pub fn peek_payer_and_pubkey_from_bytes(raw: &[u8]) -> Option<(Address, PublicKey)> {
+        let glen = u32::from_le_bytes(raw.get(0..4)?.try_into().ok()?) as usize;
+        if !(97..=LimitedKeyGrant::MAX_RAW_LEN).contains(&glen) {
+            return None;
+        }
+        let grant_raw = raw.get(4..4usize.checked_add(glen)?)?;
+        let payer = Address::from_bytes(grant_raw[32..64].try_into().ok()?);
+        let scheme = SignatureScheme::from_u8(grant_raw[64])?;
+        let merkle_root = Hash32::from_bytes(grant_raw[65..97].try_into().ok()?);
+        Some((
+            payer,
+            PublicKey {
+                scheme,
+                merkle_root,
+            },
+        ))
+    }
+
+    /// Peeks `(payer, payer_pubkey)` from an `xcrfeecover1_…` code (`DA-C4-05`).
+    pub fn peek_payer_and_pubkey_from_code(code: &str) -> Option<(Address, PublicKey)> {
+        let raw = hex_decode(code.trim().strip_prefix(Self::PREFIX)?)?;
+        Self::peek_payer_and_pubkey_from_bytes(&raw)
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let g = self.grant.public_grant().to_bytes();
         let mut out = Vec::with_capacity(g.len() + 160);
@@ -211,6 +282,11 @@ impl FeeCoverRequest {
     }
 
     pub fn from_bytes(chain: &ChainDomain, raw: &[u8]) -> Option<Self> {
+        Self::from_bytes_in(&NotRotated, chain, raw)
+    }
+
+    /// [`Self::from_bytes`], verifying the payer's grant against ledger `keys` (`DA-C4-05`).
+    pub fn from_bytes_in(keys: &dyn AccountKeys, chain: &ChainDomain, raw: &[u8]) -> Option<Self> {
         let mut pos = 0usize;
         let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
             let s = raw.get(*pos..pos.checked_add(n)?)?;
@@ -221,7 +297,7 @@ impl FeeCoverRequest {
         if glen > LimitedKeyGrant::MAX_RAW_LEN {
             return None;
         }
-        let grant = LimitedKeyGrant::from_bytes(chain, take(&mut pos, glen)?)?;
+        let grant = LimitedKeyGrant::from_bytes_in(keys, chain, take(&mut pos, glen)?)?;
         if grant.session_secret.is_some() {
             return None;
         }
@@ -255,7 +331,16 @@ impl FeeCoverRequest {
     }
 
     pub fn from_code(chain: &ChainDomain, code: &str) -> Option<Self> {
-        Self::from_bytes(chain, &hex_decode(code.trim().strip_prefix(Self::PREFIX)?)?)
+        Self::from_code_in(&NotRotated, chain, code)
+    }
+
+    /// [`Self::from_code`], verifying the payer's grant against ledger `keys` (`DA-C4-05`).
+    pub fn from_code_in(keys: &dyn AccountKeys, chain: &ChainDomain, code: &str) -> Option<Self> {
+        Self::from_bytes_in(
+            keys,
+            chain,
+            &hex_decode(code.trim().strip_prefix(Self::PREFIX)?)?,
+        )
     }
 }
 

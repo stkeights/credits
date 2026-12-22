@@ -57,6 +57,7 @@ use std::time::{Duration, Instant};
 use crate::kademlia_table::{SubnetBucket, subnet_bucket};
 
 pub use xcr_wire_protocol::MAX_FRAGMENTED_PACKET_BYTES;
+pub use xcr_wire_protocol::transport_frame::MAX_FRAGMENTED_XQ02_PACKET_BYTES;
 pub(crate) use xcr_wire_protocol::transport_frame::{
     FRAG_AUTH_MAGIC, FRAG_MAGIC, FragReplayWindow, FragmentCookies, FragmentHeader,
     MAX_PENDING_PER_PEER, fragment_message_id, is_unicast_peer, verify_authenticated_fragment,

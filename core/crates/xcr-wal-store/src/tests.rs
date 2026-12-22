@@ -1457,7 +1457,8 @@ fn compact_checkpoint_preserves_exact_finalized_txs_with_3000_extra_nullifiers()
     }
     ledger.flush_wal().unwrap();
 
-    assert_eq!(ledger.finalized_txs.len(), 6);
+    assert_eq!(ledger.finalized_txs.len(), 5);
+    assert!(ledger.is_tx_finalized(&handle_tx));
     assert_eq!(ledger.spent_nullifiers.len(), 3_006);
 
     let before_txs = ledger.finalized_txs.clone();

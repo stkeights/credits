@@ -39,7 +39,8 @@
 //! - `[SAFE-LOCAL]`: Offline adversarial decoder & property fuzzing harness only; safe to extend
 //!   locally without affecting Mainnet consensus, wire protocols, or stored custody files.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::time::{Duration, Instant};
 
 use xcr_codec::wire::WireError;
@@ -71,38 +72,81 @@ use xcr_crypto::keystore_codec::{
     MAX_KDF_MEM_KIB, PAIRED_ARGON2_WALLET_MAGIC, open_any_wallet, parse_keystore_header,
     seal_paired_wallet_with_entropy, seal_plain_wallet,
 };
+use xcr_crypto::omr::{
+    DetectionKey, MAX_PAYLOAD_BYTES as OMR_MAX_PAYLOAD_BYTES, OMR_COMPRESSED_DK_MAGIC,
+    OMR_TAG_BYTES, OMR_TAG_KEM_CT_BYTES, OmrClue, OmrDigest, OmrItem, OmrParams, OmrPayloadTag,
+    PvwClueKey, generate_clue_from_seed, keygen_from_seed as omr_keygen_from_seed,
+};
 use xcr_crypto::zeroize::ZeroizingSeed;
 use xcr_crypto::{
     Argon2Params, Keypair, PublicKey, SLH_DSA_256S_WIRE_SIG_BYTES, Signature, SignatureScheme,
     StealthClaim, StealthKeypair, StealthKeypairV4, StealthMetaAddress, StealthOutput,
     derive_stealth_output_with_memo_key, sign_agile_envelope, verify_agile_signature,
-    verify_stealth_claim,
+    verify_stealth_claim, x25519_basepoint,
 };
 use xcr_p2p::{
     ChannelTag, DatagramEndpoint, NodeRpcRequest, NodeRpcResponse, P2pMessage, PeerEndpointRecord,
     RadioReassembler, SwarmBitfieldWire, TransportLocator, WireFrame, Xq02Header,
     fragment_for_radio,
 };
-use xcr_ponc::ZkFoldBatchProof;
+use xcr_ponc::{ComputeShare, WorkProof, ZkFoldBatchProof};
 use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
 use xcr_stark::Fp;
 use xcr_stark_circuits::association_set_air::{CleanOriginWitness, clean_leaf};
 use xcr_stark_circuits::holder_signal::{
     HolderChoice, HolderSignalProof, SpentKeyGaps, prove_holder_signal, verify_holder_signal,
 };
-use xcr_stark_circuits::pool::{NoteTree, SpendingKey, create_note};
+use xcr_stark_circuits::pool::{
+    BackupNoteTree384, MAX_NOTE_TREE_DEPTH, NoteTree, SpendingKey, create_note,
+};
 use xcr_stark_circuits::pool_air::SpendInput;
 use xcr_stark_circuits::pool_tx::{PoolTx, build_pool_tx_in_era};
 use xcr_stark_circuits::pq_reserves::{
     PqSolvencyProofV3, build_pq_customer_tree_v3, prove_solvency_v3, verify_solvency_v3,
 };
+use xcr_state::disk_formats::{decode_wal_record_frame, encode_wal_record_frame_into};
+use xcr_state::{
+    BACKUP_NOTE_ERA_DEPTH, BACKUP_NOTE_TREE_384_DEPTH, BackupNoteFrontier384, LedgerState,
+    LedgerUndoLog, MAX_PQ_POOL_FROZEN_ROWS, TAG_APPEND_PQ_POOL_FAST_FROZEN,
+    TAG_COMPACT_RETIRED_ERA, TAG_SET_PQ_POOL_BACKUP_FRONTIER_384, WalRecord,
+};
+use xcr_wire_protocol::alt_wire::{
+    ALT_LINK_MAGIC, AltLinkEnvelope, AltMessageClass, DEFAULT_DTN_TTL_SECS, DTN_BUNDLE_MAGIC,
+    DTN_MTU, DtnBundle, KISS_FEND, KISS_FESC, KissDecoder, LOOPBACK_CLASS_BRIDGE,
+    LOOPBACK_LINK_MAGIC, LORA_MTU, LocalityBridgeCommit, LoopbackEndpoint, LoopbackMessage,
+    MAX_ALT_ENVELOPE_PAYLOAD, MAX_DTN_ENDPOINT_LEN, MAX_KISS_DECODED_BYTES, MAX_LOOPBACK_PAYLOAD,
+    MultiTransportPeerRecord, RADIO_FRAG_MAGIC, decode_bridge_commit, decode_overlay_bridge_packet,
+    decode_radio_fragment, encode_bridge_commit, encode_overlay_bridge_packet,
+    encode_radio_fragment, kiss_decode_frame, kiss_encode,
+};
 use xcr_wire_protocol::cold_sign_wire::SponsoredFeeVoucherWire;
-use xcr_wire_protocol::p2p::MAX_SWARM_BITFIELD_CHUNKS;
+use xcr_wire_protocol::discovery_wire::{
+    DHT_ROUTERS_MAGIC, HOLE_PUNCH_PLAN_MAGIC, HOLE_PUNCH_PROBE_MAGIC, HolePunchPlan,
+    LAN_RENDEZVOUS_MAGIC, LanRendezvousFrame, MAX_BENCODE_DEPTH, MAX_BENCODE_ITEMS,
+    MAX_DHT_ROUTERS_FILE_BYTES, MAX_KRPC_PACKET_BYTES, MAX_PERSISTED_DHT_ROUTERS,
+    MAX_SIGNED_LAN_BEACON_BYTES, MainlineDhtNode, MainlineDhtNode6, SIGNED_LAN_BEACON_MAGIC,
+    SIGNED_LAN_BEACON_MAX_SKEW_SECS, SignedLanRendezvousFrame, decode_dht_routers,
+    decode_dht_routers_allow_loopback, decode_krpc_peers_and_nodes,
+    decode_krpc_peers_and_nodes_allow_loopback, derive_hole_punch_nonce, encode_announce_peer,
+    encode_dht_routers, encode_find_node, encode_get_peers, encode_get_peers_bep32,
+    encode_get_peers_response, encode_get_peers_response_dual, encode_get_peers_response_v6,
+    try_encode_dht_routers,
+};
+use xcr_wire_protocol::p2p::{
+    CONVERGENCE_WITNESSES_MAGIC, DEFAULT_CONVERGENCE_WITNESS_WINDOW_EPOCHS,
+    MAX_SNAPSHOT_PAGE_PROOF_DEPTH, MAX_SWARM_BITFIELD_CHUNKS, MAX_SYNC_CONTRACT_RECORD_BYTES,
+    SealReserves, SyncEpochWorkWitness, SyncItem, decode_convergence_witnesses,
+    encode_convergence_witnesses,
+};
 use xcr_wire_protocol::release_wire::{
     CompactSealedComputeWindow, EpochReleaseWorkTally, MAX_COMPACT_COMPUTE_WINDOW_BYTES,
     ReleaseHandoverRules,
 };
-use xcr_wire_protocol::rpc::MAX_POOL_WITNESS_POSITIONS;
+use xcr_wire_protocol::rpc::{
+    MAX_POOL_WITNESS_POSITIONS, OMR_DIGEST_REPLY_MAGIC, POOL_NOTE_OMR_ITEM_MAGIC,
+    decode_omr_digest_reply, decode_pool_note_omr_item, encode_omr_digest_reply,
+    encode_pool_note_omr_item,
+};
 use xcr_wire_protocol::transport_frame::{
     FRAG_CHUNK_BYTES, FragReplayWindow, FragmentCookies, PreauthByteCount, PreauthSend,
     derive_xqf3_directional_keys, encode_xqf2_fragment, encode_xqf3_fragment, fragment_packet,
@@ -217,8 +261,25 @@ pub fn run_protocol_hardening_fuzz_campaigns(seed: u64, iterations: usize) -> us
     exercised += fuzz_dtn_offline_voucher_hostile_inputs(&mut rng);
     exercised += fuzz_batch_auction_u128_max_overflow_and_determinism(&mut rng);
     exercised += run_phase51_offline_fuzz_campaigns(&mut rng);
+    exercised += run_da_c5_tg2_hostile_codec_fuzz_campaigns(&mut rng);
 
     exercised
+}
+
+/// Runs all 4 `DA-C5-TG2` structured hostile-byte & mutation fuzz campaigns covering:
+/// 1. OMR (`XOMRK2` compressed detection key + `XOMI` pool note item + `XCROMR01` digest reply),
+/// 2. `SyncItem` tags `21`–`22` (`SnapshotPageProof`, `EpochWorkWitness`) + `XCRCWW01`,
+/// 3. `discovery_wire` (BEP-5/32 KRPC, `XCL1`, `XCL2`, `XCHP`/`XCPP`, `XDR1`) + `alt_wire`
+///    (`XAL1`, `XRF1`, KISS, `XDTN`, `XLB1`),
+/// 4. `WalRecord::CompactRetiredEra`, `WalRecord::AppendPqPoolFastFrozen`, and
+///    `BackupNoteTree384` / `BackupNoteFrontier384` codecs.
+pub fn run_da_c5_tg2_hostile_codec_fuzz_campaigns(rng: &mut DeterministicRng) -> usize {
+    let mut ops = 0usize;
+    ops += fuzz_omr_compressed_dk_and_xomi_codecs(rng);
+    ops += fuzz_sync_item_tags_21_22_and_xcrcww01(rng);
+    ops += fuzz_discovery_wire_and_alt_wire_codecs(rng);
+    ops += fuzz_wal_era_compaction_fast_frozen_and_backup_tree384(rng);
+    ops
 }
 
 /// Runs all 6 Phase 5.1 offline fuzz campaigns (`CredScript`, `Stealth*`, `Keystore` &
@@ -1461,7 +1522,8 @@ pub fn fuzz_fragment_reassembler_state_machine(rng: &mut DeterministicRng) -> us
     );
 
     // Pure wire-layer replay window, preauth cap, oversized packet cap, and RadioReassembler checks.
-    let over_cap = vec![0u8; xcr_wire_protocol::MAX_FRAGMENTED_PACKET_BYTES + 1];
+    let over_cap =
+        vec![0u8; xcr_wire_protocol::transport_frame::MAX_FRAGMENTED_XQ02_PACKET_BYTES + 1];
     assert!(fragment_packet(1, FragmentCookies::default(), &over_cap).is_err());
     assert!(fragment_packet_authenticated(1, &tx_key, &over_cap).is_err());
     let mut replay = FragReplayWindow::default();
@@ -1763,6 +1825,1245 @@ pub fn fuzz_inspect_result_c17_and_error_clamped(rng: &mut DeterministicRng) -> 
     ops
 }
 
+/// Runs structured truncation, trailing-byte, sliding length-bomb (`u16::MAX` / `u32::MAX` /
+/// `u64::MAX`), single-bit-flip, and magic-prefixed random hostile-byte mutations against a
+/// decoder, asserting total panic freedom.
+fn mutate_with_length_bombs<T>(
+    rng: &mut DeterministicRng,
+    valid: &[u8],
+    magic_prefix: &[u8],
+    random_rounds: usize,
+    mut decode: impl FnMut(&[u8]) -> Option<T>,
+) -> usize {
+    let mut ops = 0usize;
+
+    // 1. Prefix truncations across structural header & body offsets.
+    for cut in [
+        0usize,
+        1,
+        2,
+        4,
+        6,
+        8,
+        12,
+        16,
+        32,
+        valid.len() / 4,
+        valid.len() / 2,
+        valid.len().saturating_sub(1),
+    ] {
+        if cut < valid.len() {
+            let _ = decode(&valid[..cut]);
+            ops += 1;
+        }
+    }
+
+    // 2. Trailing garbage extensions.
+    for tail in [[0xAAu8].as_slice(), [0x00, 0xFF].as_slice()] {
+        let mut extended = Vec::with_capacity(valid.len() + tail.len());
+        extended.extend_from_slice(valid);
+        extended.extend_from_slice(tail);
+        let _ = decode(&extended);
+        ops += 1;
+    }
+
+    // 3. Sliding header length-bombs (`u16::MAX`, `u32::MAX`, `u64::MAX`, `0x7FFF_FFFF`).
+    let scan_end = valid.len().min(96);
+    for off in (magic_prefix.len()..scan_end).step_by(2) {
+        if off + 2 <= valid.len() {
+            let mut bomb = valid.to_vec();
+            bomb[off..off + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+            let _ = decode(&bomb);
+            ops += 1;
+        }
+        if off + 4 <= valid.len() {
+            for val in [u32::MAX, 0x7FFF_FFFFu32, 0u32] {
+                let mut bomb = valid.to_vec();
+                bomb[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                let _ = decode(&bomb);
+                ops += 1;
+            }
+        }
+        if off + 8 <= valid.len() && off % 4 == 0 {
+            let mut bomb = valid.to_vec();
+            bomb[off..off + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            let _ = decode(&bomb);
+            ops += 1;
+        }
+    }
+
+    // 4. Deterministic single-bit flips spanning header, middle, and tail.
+    if !valid.is_empty() {
+        let flips = valid.len().min(64);
+        for i in 0..flips {
+            let pos = if i < 16 {
+                i % valid.len()
+            } else if i < 24 {
+                valid.len() - 1 - ((i - 16) % valid.len())
+            } else {
+                (rng.next_u64() as usize) % valid.len()
+            };
+            let mut mutated = valid.to_vec();
+            mutated[pos] ^= 1u8 << ((rng.next_u64() as u8) & 7);
+            let _ = decode(&mutated);
+            ops += 1;
+        }
+    }
+
+    // 5. Magic-prefixed length-bomb & random hostile byte streams so decoders run past magic check.
+    let mut ff_bomb = Vec::with_capacity(magic_prefix.len() + 128);
+    ff_bomb.extend_from_slice(magic_prefix);
+    ff_bomb.extend_from_slice(&[0xFFu8; 128]);
+    let _ = decode(&ff_bomb);
+    ops += 1;
+
+    for i in 0..random_rounds {
+        let max_len = match i % 4 {
+            0 => 32,
+            1 => 128,
+            2 => 512,
+            _ => 2_048,
+        };
+        let tail = rng.random_vec(max_len);
+        let mut buf = Vec::with_capacity(magic_prefix.len() + tail.len());
+        buf.extend_from_slice(magic_prefix);
+        buf.extend_from_slice(&tail);
+        let _ = decode(&buf);
+        ops += 1;
+    }
+
+    ops
+}
+
+/// `DA-C5-TG2` target #1: structured hostile-byte, downgrade, length-bomb, and bit-flip fuzzing of
+/// OMR codecs (`XOMRK2` compressed `DetectionKey`, `PvwClueKey`, `OmrClue`, `OmrDigest`, `XOMI`
+/// pool note OMR item envelope, and `XCROMR01` OMR digest reply).
+pub fn fuzz_omr_compressed_dk_and_xomi_codecs(rng: &mut DeterministicRng) -> usize {
+    let mut ops = 0usize;
+
+    // 1. Real `TEST_FAST` OMR keypair -> `XOMRK2` PRG-compressed `DetectionKey` + `PvwClueKey` + `OmrClue`.
+    let (_sk, clue_key, dk) =
+        omr_keygen_from_seed(OmrParams::TEST_FAST, [0x51; 32]).expect("TEST_FAST OMR keygen");
+    let dk_comp = dk
+        .to_compressed_bytes()
+        .expect("compress TEST_FAST DetectionKey");
+    assert_eq!(&dk_comp[..6], &OMR_COMPRESSED_DK_MAGIC);
+    // Production decoder MUST reject toy parameter downgrade (`TEST_FAST`).
+    assert!(
+        DetectionKey::from_compressed_bytes(&dk_comp).is_err(),
+        "default XOMRK2 decoder must reject TEST_FAST parameter downgrade"
+    );
+    let dk_restored =
+        DetectionKey::from_compressed_bytes_for_params(&dk_comp, &OmrParams::TEST_FAST)
+            .expect("pinned TEST_FAST XOMRK2 round-trip");
+    assert_eq!(dk_restored.params, OmrParams::TEST_FAST);
+    assert_eq!(dk_restored.dk.len(), dk.dk.len());
+
+    // Uncompressed `DetectionKey` also rejects toy downgrade under default decoder and round-trips pinned.
+    let dk_raw = dk.to_bytes();
+    assert!(DetectionKey::from_bytes(&dk_raw).is_err());
+    let dk_raw_back = DetectionKey::from_bytes_for_params(&dk_raw, &OmrParams::TEST_FAST)
+        .expect("pinned uncompressed DetectionKey round-trip");
+    assert!(
+        dk_raw_back.to_compressed_bytes().is_err(),
+        "uncompressed DetectionKey clears a_seed and must refuse re-compression"
+    );
+    ops += 4;
+
+    // Fast pre-length-check DoS resistance on truncated / length-bombed `PRODUCTION` `XOMRK2` headers:
+    // MUST fail immediately without allocating 112+ MiB or constructing `N = 16384` NTT tables!
+    let prod_params = OmrParams::PRODUCTION;
+    let mut prod_xomrk2_hdr = Vec::with_capacity(128);
+    prod_xomrk2_hdr.extend_from_slice(&OMR_COMPRESSED_DK_MAGIC);
+    prod_xomrk2_hdr.push(3u8); // WIRE_VERSION
+    prod_xomrk2_hdr.push(2u8); // TAG_DETECTION_KEY
+    prod_xomrk2_hdr.extend_from_slice(&(prod_params.bfv.n as u32).to_le_bytes());
+    prod_xomrk2_hdr.extend_from_slice(&prod_params.bfv.t.to_le_bytes());
+    prod_xomrk2_hdr.push(prod_params.bfv.moduli.len() as u8);
+    for &m in prod_params.bfv.moduli {
+        prod_xomrk2_hdr.extend_from_slice(&m.to_le_bytes());
+    }
+    prod_xomrk2_hdr.extend_from_slice(&[0xFFu8; 64]);
+    assert!(DetectionKey::from_compressed_bytes(&prod_xomrk2_hdr).is_err());
+    ops += 1;
+
+    // Truncations, length bombs, and magic-prefixed random hostile streams on `XOMRK2`:
+    for cut in [
+        0usize,
+        1,
+        5,
+        6,
+        12,
+        32,
+        64,
+        dk_comp.len() / 2,
+        dk_comp.len() - 1,
+    ] {
+        assert!(DetectionKey::from_compressed_bytes(&dk_comp[..cut]).is_err());
+        assert!(
+            DetectionKey::from_compressed_bytes_for_params(&dk_comp[..cut], &OmrParams::TEST_FAST)
+                .is_err()
+        );
+        ops += 2;
+    }
+    let mut dk_extended = dk_comp.clone();
+    dk_extended.push(0xAA);
+    assert!(
+        DetectionKey::from_compressed_bytes_for_params(&dk_extended, &OmrParams::TEST_FAST)
+            .is_err()
+    );
+    ops += 1;
+
+    // Header + body single-bit flips on `dk_comp` (bounded count so debug runtime stays fast).
+    for off in [
+        0usize,
+        5,
+        6,
+        7,
+        8,
+        12,
+        16,
+        24,
+        32,
+        48,
+        64,
+        dk_comp.len() - 1,
+    ] {
+        let mut flipped = dk_comp.clone();
+        flipped[off] ^= 0x01;
+        let _ = DetectionKey::from_compressed_bytes(&flipped);
+        let _ = DetectionKey::from_compressed_bytes_for_params(&flipped, &OmrParams::TEST_FAST);
+        ops += 2;
+    }
+    for _ in 0..96 {
+        let mut hostile = OMR_COMPRESSED_DK_MAGIC.to_vec();
+        hostile.extend_from_slice(&rng.random_vec(512));
+        let _ = DetectionKey::from_compressed_bytes(&hostile);
+        let _ = DetectionKey::from_compressed_bytes_for_params(&hostile, &OmrParams::TEST_FAST);
+        let _ = DetectionKey::from_bytes(&hostile);
+        let _ = OmrDigest::from_bytes(&hostile);
+        let _ = OmrDigest::from_bytes_for_params(&hostile, &OmrParams::TEST_FAST);
+        ops += 5;
+    }
+
+    // 2. `PvwClueKey` + `OmrClue` round-trip, downgrade rejection, and hostile mutation sweeps.
+    let ck_bytes = clue_key.to_bytes();
+    assert!(PvwClueKey::from_bytes(&ck_bytes).is_err());
+    assert_eq!(
+        PvwClueKey::from_bytes_for_params(&ck_bytes, &OmrParams::TEST_FAST).unwrap(),
+        clue_key
+    );
+    ops += mutate_with_length_bombs(rng, &ck_bytes, &ck_bytes[..4], 64, |b| {
+        let _ = PvwClueKey::from_bytes(b);
+        PvwClueKey::from_bytes_for_params(b, &OmrParams::TEST_FAST).ok()
+    });
+
+    let test_clue = generate_clue_from_seed(&clue_key, [0x77; 32]).expect("TEST_FAST clue");
+    let test_clue_bytes = test_clue.to_bytes(&OmrParams::TEST_FAST);
+    assert!(OmrClue::from_bytes(&test_clue_bytes).is_err());
+    assert_eq!(
+        OmrClue::from_bytes_for_params(&test_clue_bytes, &OmrParams::TEST_FAST).unwrap(),
+        (OmrParams::TEST_FAST, test_clue.clone())
+    );
+    ops += mutate_with_length_bombs(rng, &test_clue_bytes, &test_clue_bytes[..4], 64, |b| {
+        let _ = OmrClue::from_bytes(b);
+        OmrClue::from_bytes_for_params(b, &OmrParams::TEST_FAST).ok()
+    });
+
+    // 3. `XOMI` shielded-pool note OMR item envelope (`xcr_wire_protocol::rpc`) under `PRODUCTION`.
+    let prod_item = OmrItem {
+        clue: OmrClue {
+            a: vec![1u16; prod_params.pvw_n],
+            b: vec![2u16; prod_params.pvw_ell],
+        },
+        payload: vec![0x5a; 48],
+        tag: OmrPayloadTag {
+            ephemeral_pk: x25519_basepoint(&[0x09; 32]),
+            kem_ct: vec![0x33; OMR_TAG_KEM_CT_BYTES],
+            mac: [0x77; OMR_TAG_BYTES],
+        },
+    };
+    let xomi_wire =
+        encode_pool_note_omr_item(&prod_params, &prod_item).expect("encode valid PRODUCTION XOMI");
+    assert_eq!(&xomi_wire[..4], &POOL_NOTE_OMR_ITEM_MAGIC);
+    let decoded_xomi = decode_pool_note_omr_item(&xomi_wire).expect("decode valid PRODUCTION XOMI");
+    assert_eq!(decoded_xomi.params, prod_params);
+    assert_eq!(decoded_xomi.item, prod_item);
+
+    // Reject toy `TEST_FAST` params, low-order X25519 ephemeral key, out-of-range clue coeff,
+    // empty/oversized payload, and malformed ML-KEM-768 ciphertext length.
+    let toy_item = OmrItem {
+        clue: test_clue,
+        payload: vec![0x11; 16],
+        tag: prod_item.tag.clone(),
+    };
+    assert!(encode_pool_note_omr_item(&OmrParams::TEST_FAST, &toy_item).is_err());
+
+    let mut bad_x25519 = prod_item.clone();
+    bad_x25519.tag.ephemeral_pk = [0u8; 32];
+    assert!(encode_pool_note_omr_item(&prod_params, &bad_x25519).is_err());
+
+    let mut bad_coeff = prod_item.clone();
+    bad_coeff.clue.a[0] = prod_params.bfv.t as u16;
+    assert!(encode_pool_note_omr_item(&prod_params, &bad_coeff).is_err());
+
+    let mut empty_payload = prod_item.clone();
+    empty_payload.payload.clear();
+    assert!(encode_pool_note_omr_item(&prod_params, &empty_payload).is_err());
+
+    let mut over_payload = prod_item.clone();
+    over_payload.payload = vec![0x22; OMR_MAX_PAYLOAD_BYTES + 1];
+    assert!(encode_pool_note_omr_item(&prod_params, &over_payload).is_err());
+
+    let mut bad_kem = prod_item;
+    bad_kem.tag.kem_ct.pop();
+    assert!(encode_pool_note_omr_item(&prod_params, &bad_kem).is_err());
+    ops += 6;
+
+    ops += mutate_with_length_bombs(rng, &xomi_wire, &POOL_NOTE_OMR_ITEM_MAGIC, 96, |b| {
+        let _ = OmrClue::from_bytes(b);
+        decode_pool_note_omr_item(b)
+    });
+
+    // 4. `XCROMR01` OMR digest reply envelope round-trip + hostile mutation sweep.
+    let digest_reply = encode_omr_digest_reply(&Hash32([0xaa; 32]), 10, 25, &[1, 2, 3, 4, 5, 6]);
+    assert_eq!(&digest_reply[..8], &OMR_DIGEST_REPLY_MAGIC);
+    assert!(decode_omr_digest_reply(&digest_reply).is_some());
+    ops += mutate_with_length_bombs(
+        rng,
+        &digest_reply,
+        &OMR_DIGEST_REPLY_MAGIC,
+        64,
+        decode_omr_digest_reply,
+    );
+
+    ops
+}
+
+/// `DA-C5-TG2` target #2: structured hostile-byte, boundary-overflow, length-bomb, and bit-flip
+/// fuzzing of `SyncItem` tags `21` (`SnapshotPageProof`), `22` (`EpochWorkWitness`), framed
+/// `SyncItem` decoding, and `XCRCWW01` convergence-witness envelopes (`xcr_wire_protocol::p2p`).
+pub fn fuzz_sync_item_tags_21_22_and_xcrcww01(rng: &mut DeterministicRng) -> usize {
+    let mut ops = 0usize;
+    let kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x21; 32]);
+    let pk = kp.public_key();
+    let sample_share = ComputeShare {
+        id: Hash32([0x41; 32]),
+        epoch: EpochId(2),
+        author: kp.address(),
+        parents: vec![Hash32([0x42; 32])],
+        work: WorkProof::CpuVm {
+            nonce: 99,
+            digest: Hash32([0x43; 32]),
+        },
+        verified_weight: 500,
+        signal_bits: 0,
+        reward: None,
+        vrf_anchor: [0x44; 32],
+        shard_id: 0,
+        extra_nonce: 7,
+        release_digest: None,
+    };
+
+    // 1. `SyncItem::SnapshotPageProof` (tag 21): empty, typical, max-depth (32), and u64 > u32::MAX.
+    let above_u32 = (u32::MAX as u64) + 100;
+    let valid_proofs = [
+        SyncItem::SnapshotPageProof {
+            snapshot_pages_root: Hash32([0x11; 32]),
+            total_pages: 1,
+            page_index: 0,
+            siblings: Vec::new(),
+        },
+        SyncItem::SnapshotPageProof {
+            snapshot_pages_root: Hash32([0x22; 32]),
+            total_pages: above_u32,
+            page_index: above_u32 - 1,
+            siblings: (0..MAX_SNAPSHOT_PAGE_PROOF_DEPTH)
+                .map(|i| Hash32([i as u8; 32]))
+                .collect(),
+        },
+    ];
+    for item in &valid_proofs {
+        let raw = item.try_encode().expect("encode valid tag 21");
+        assert_eq!(raw[0], 21);
+        let mut pos = 0usize;
+        assert_eq!(SyncItem::decode_from(&raw, &mut pos).as_ref(), Some(item));
+        assert_eq!(pos, raw.len());
+
+        let mut framed = Vec::new();
+        item.try_encode_framed(&mut framed)
+            .expect("encode framed tag 21");
+        let mut fpos = 0usize;
+        assert_eq!(
+            SyncItem::decode_framed(&framed, &mut fpos).as_ref(),
+            Some(item)
+        );
+        assert_eq!(fpos, framed.len());
+
+        ops += mutate_with_length_bombs(rng, &raw, &[21u8], 64, |b| {
+            let mut p = 0usize;
+            SyncItem::decode_from(b, &mut p)
+        });
+        ops += mutate_with_length_bombs(rng, &framed, &[0x01u8], 48, |b| {
+            let mut p = 0usize;
+            SyncItem::decode_framed(b, &mut p)
+        });
+    }
+
+    // Tag-21 boundary rejections: `page_index >= total_pages` and `siblings.len() > 32`.
+    let bad_index_item = SyncItem::SnapshotPageProof {
+        snapshot_pages_root: Hash32([0x11; 32]),
+        total_pages: 4,
+        page_index: 4,
+        siblings: vec![Hash32([0x22; 32])],
+    };
+    assert!(bad_index_item.try_encode().is_err());
+    let mut bad_idx_wire = vec![21u8];
+    bad_idx_wire.extend_from_slice(&[0x11; 32]);
+    bad_idx_wire.extend_from_slice(&4u64.to_le_bytes()); // total_pages
+    bad_idx_wire.extend_from_slice(&4u64.to_le_bytes()); // page_index == total_pages
+    bad_idx_wire.push(0); // siblings = 0
+    assert!(SyncItem::decode_from(&bad_idx_wire, &mut 0).is_none());
+
+    let bad_depth_item = SyncItem::SnapshotPageProof {
+        snapshot_pages_root: Hash32([0x11; 32]),
+        total_pages: 64,
+        page_index: 0,
+        siblings: vec![Hash32([0x33; 32]); MAX_SNAPSHOT_PAGE_PROOF_DEPTH + 1],
+    };
+    assert!(matches!(
+        bad_depth_item.try_encode(),
+        Err(WireError::LengthOverflow { .. })
+    ));
+    let mut bad_depth_wire = vec![21u8];
+    bad_depth_wire.extend_from_slice(&[0x11; 32]);
+    bad_depth_wire.extend_from_slice(&64u64.to_le_bytes());
+    bad_depth_wire.extend_from_slice(&0u64.to_le_bytes());
+    bad_depth_wire.push((MAX_SNAPSHOT_PAGE_PROOF_DEPTH + 1) as u8);
+    for _ in 0..=MAX_SNAPSHOT_PAGE_PROOF_DEPTH {
+        bad_depth_wire.extend_from_slice(&[0x33; 32]);
+    }
+    assert!(SyncItem::decode_from(&bad_depth_wire, &mut 0).is_none());
+
+    // Framed `SyncItem::decode_framed` reserved flag & oversized unrecognized body rejection.
+    let mut bad_flags = vec![0x02u8]; // non-zero reserved flag bit
+    bad_flags.extend_from_slice(&4u32.to_le_bytes());
+    bad_flags.extend_from_slice(&[250, 1, 2, 3]);
+    assert!(SyncItem::decode_framed(&bad_flags, &mut 0).is_none());
+
+    let mut huge_unrec = vec![0x00u8];
+    huge_unrec.extend_from_slice(&((MAX_SYNC_CONTRACT_RECORD_BYTES + 1) as u32).to_le_bytes());
+    huge_unrec.push(250); // unknown tag
+    assert!(SyncItem::decode_framed(&huge_unrec, &mut 0).is_none());
+    ops += 6;
+
+    // 2. `SyncItem::EpochWorkWitness` (tag 22) + `SyncEpochWorkWitness`.
+    let witness = SyncEpochWorkWitness {
+        ops: vec![Hash32([0x11; 32]), Hash32([0x12; 32])],
+        reserves: SealReserves::default(),
+        settled_fees: Amount::from_bits(2_500),
+        shares: vec![(sample_share.clone(), pk, pk)],
+        trailing_fee_ems_after_bits: Some(123_456),
+        prev_difficulty_q8: Some(512),
+        prev_seal_shares: vec![(sample_share, pk, pk)],
+        silent_intervals: 3,
+    };
+    let mut raw_wit = Vec::new();
+    witness
+        .try_encode_into(&mut raw_wit)
+        .expect("encode SyncEpochWorkWitness");
+    let mut wpos = 0usize;
+    assert_eq!(
+        SyncEpochWorkWitness::decode_from(&raw_wit, &mut wpos).as_ref(),
+        Some(&witness)
+    );
+    assert_eq!(wpos, raw_wit.len());
+    ops += mutate_with_length_bombs(rng, &raw_wit, &[], 64, |b| {
+        let mut p = 0usize;
+        SyncEpochWorkWitness::decode_from(b, &mut p)
+    });
+
+    let tag22_item = SyncItem::EpochWorkWitness {
+        epoch: EpochId(7),
+        witness: witness.clone(),
+    };
+    let tag22_raw = tag22_item.try_encode().expect("encode tag 22");
+    assert_eq!(tag22_raw[0], 22);
+    let mut pos = 0usize;
+    assert_eq!(
+        SyncItem::decode_from(&tag22_raw, &mut pos).as_ref(),
+        Some(&tag22_item)
+    );
+    assert_eq!(pos, tag22_raw.len());
+    let mut tag22_framed = Vec::new();
+    tag22_item
+        .try_encode_framed(&mut tag22_framed)
+        .expect("encode framed tag 22");
+    assert_eq!(
+        SyncItem::decode_framed(&tag22_framed, &mut 0).as_ref(),
+        Some(&tag22_item)
+    );
+    ops += mutate_with_length_bombs(rng, &tag22_raw, &[22u8], 96, |b| {
+        let mut p = 0usize;
+        SyncItem::decode_from(b, &mut p)
+    });
+
+    // 3. `XCRCWW01` convergence-witness sidecar envelope (`encode_convergence_witnesses` / `decode_convergence_witnesses`).
+    let mut wit_map = BTreeMap::new();
+    wit_map.insert(EpochId(1), witness.clone());
+    wit_map.insert(
+        EpochId(2),
+        SyncEpochWorkWitness {
+            ops: Vec::new(),
+            reserves: SealReserves::default(),
+            settled_fees: Amount::ZERO,
+            shares: Vec::new(),
+            trailing_fee_ems_after_bits: None,
+            prev_difficulty_q8: None,
+            prev_seal_shares: Vec::new(),
+            silent_intervals: 0,
+        },
+    );
+    let xcrcww01 =
+        encode_convergence_witnesses(&wit_map, DEFAULT_CONVERGENCE_WITNESS_WINDOW_EPOCHS)
+            .expect("encode valid XCRCWW01");
+    assert_eq!(&xcrcww01[..8], &CONVERGENCE_WITNESSES_MAGIC);
+    assert_eq!(
+        decode_convergence_witnesses(&xcrcww01, DEFAULT_CONVERGENCE_WITNESS_WINDOW_EPOCHS)
+            .expect("decode valid XCRCWW01"),
+        wit_map
+    );
+
+    // Reject EpochId(0), out-of-window epoch, duplicate epoch, non-tag-22 entry, and count bomb!
+    let mut bad_zero = BTreeMap::new();
+    bad_zero.insert(EpochId(0), witness.clone());
+    assert!(
+        encode_convergence_witnesses(&bad_zero, DEFAULT_CONVERGENCE_WITNESS_WINDOW_EPOCHS).is_err()
+    );
+
+    let mut bad_oob = BTreeMap::new();
+    bad_oob.insert(
+        EpochId(DEFAULT_CONVERGENCE_WITNESS_WINDOW_EPOCHS + 1),
+        witness,
+    );
+    assert!(
+        encode_convergence_witnesses(&bad_oob, DEFAULT_CONVERGENCE_WITNESS_WINDOW_EPOCHS).is_err()
+    );
+
+    // Hand-craft duplicate EpochId(7) entry inside `XCRCWW01`:
+    let mut dup_wire = Vec::new();
+    dup_wire.extend_from_slice(&CONVERGENCE_WITNESSES_MAGIC);
+    dup_wire.extend_from_slice(&2u32.to_le_bytes());
+    for _ in 0..2 {
+        dup_wire.extend_from_slice(&(tag22_raw.len() as u32).to_le_bytes());
+        dup_wire.extend_from_slice(&tag22_raw);
+    }
+    assert!(
+        decode_convergence_witnesses(&dup_wire, DEFAULT_CONVERGENCE_WITNESS_WINDOW_EPOCHS).is_err()
+    );
+
+    // Hand-craft non-tag-22 (`SnapshotPageProof` tag 21) inside `XCRCWW01`:
+    let tag21_raw = valid_proofs[0].try_encode().expect("encode tag 21");
+    let mut wrong_tag_wire = Vec::new();
+    wrong_tag_wire.extend_from_slice(&CONVERGENCE_WITNESSES_MAGIC);
+    wrong_tag_wire.extend_from_slice(&1u32.to_le_bytes());
+    wrong_tag_wire.extend_from_slice(&(tag21_raw.len() as u32).to_le_bytes());
+    wrong_tag_wire.extend_from_slice(&tag21_raw);
+    assert!(
+        decode_convergence_witnesses(&wrong_tag_wire, DEFAULT_CONVERGENCE_WITNESS_WINDOW_EPOCHS)
+            .is_err()
+    );
+
+    // Hand-craft count = u32::MAX length bomb:
+    let mut count_bomb = Vec::new();
+    count_bomb.extend_from_slice(&CONVERGENCE_WITNESSES_MAGIC);
+    count_bomb.extend_from_slice(&u32::MAX.to_le_bytes());
+    count_bomb.extend_from_slice(&[0xFF; 32]);
+    assert!(
+        decode_convergence_witnesses(&count_bomb, DEFAULT_CONVERGENCE_WITNESS_WINDOW_EPOCHS)
+            .is_err()
+    );
+    ops += 5;
+
+    ops += mutate_with_length_bombs(rng, &xcrcww01, &CONVERGENCE_WITNESSES_MAGIC, 96, |b| {
+        decode_convergence_witnesses(b, DEFAULT_CONVERGENCE_WITNESS_WINDOW_EPOCHS).ok()
+    });
+
+    ops
+}
+
+/// `DA-C5-TG2` target #3: structured hostile-byte, length-bomb, and mutation fuzzing of
+/// `discovery_wire` (BEP-5/32 KRPC, `XCL1`, `XCL2`, `XCHP`/`XCPP`, `XDR1`) and `alt_wire`
+/// (`XAL1`, `XRF1`, KISS, `XDTN`, `XLB1`).
+pub fn fuzz_discovery_wire_and_alt_wire_codecs(rng: &mut DeterministicRng) -> usize {
+    let mut ops = 0usize;
+    let chain_id = NetworkProfile::Mainnet.chain_id();
+    let pub_v4 = SocketAddrV4::new(Ipv4Addr::new(93, 184, 216, 34), 9400);
+    let pub_v6 = SocketAddrV6::new(
+        Ipv6Addr::new(0x2606, 0x2800, 0x0220, 0x0001, 0, 0, 0, 1),
+        9401,
+        0,
+        0,
+    );
+    let loop_v4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9402);
+    let priv_v4 = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 9403);
+
+    // 1. BEP-5 / BEP-32 KRPC codecs + hostile bencode depth/item/integer/bogon attacks.
+    let node_id = [0xAA; 20];
+    let info_hash = [0xBB; 20];
+    let krpc_samples = [
+        encode_get_peers(b"t1", &node_id, &info_hash),
+        encode_find_node(b"t2", &node_id, &info_hash),
+        encode_announce_peer(b"t3", &node_id, &info_hash, 9400, b"tok123", true),
+        encode_get_peers_bep32(b"t4", &node_id, &info_hash),
+        encode_get_peers_response(
+            b"t5",
+            &node_id,
+            &[pub_v4, loop_v4, priv_v4],
+            &[MainlineDhtNode {
+                node_id: [0x11; 20],
+                addr: pub_v4,
+            }],
+            b"tokv4",
+        ),
+        encode_get_peers_response_v6(
+            b"t6",
+            &node_id,
+            &[pub_v6],
+            &[MainlineDhtNode6 {
+                node_id: [0x22; 20],
+                addr: pub_v6,
+            }],
+            b"tokv6",
+        ),
+        encode_get_peers_response_dual(
+            b"t7",
+            &node_id,
+            &[pub_v4, loop_v4],
+            &[pub_v6],
+            &[MainlineDhtNode {
+                node_id: [0x11; 20],
+                addr: pub_v4,
+            }],
+            &[MainlineDhtNode6 {
+                node_id: [0x22; 20],
+                addr: pub_v6,
+            }],
+            b"tokdual",
+        ),
+    ];
+    for pkt in &krpc_samples {
+        assert!(decode_krpc_peers_and_nodes(pkt).is_some());
+        ops += mutate_with_length_bombs(rng, pkt, b"d", 32, |b| {
+            let _ = decode_krpc_peers_and_nodes_allow_loopback(b);
+            decode_krpc_peers_and_nodes(b)
+        });
+    }
+    // Verify loopback/private bogons filtered by default KRPC decoder while allow_loopback keeps loopback.
+    let v4_resp = decode_krpc_peers_and_nodes(&krpc_samples[4]).expect("decode v4 KRPC");
+    assert_eq!(v4_resp.peers, vec![SocketAddr::V4(pub_v4)]);
+    let v4_loop = decode_krpc_peers_and_nodes_allow_loopback(&krpc_samples[4])
+        .expect("decode v4 KRPC allow_loopback");
+    assert!(v4_loop.peers.contains(&SocketAddr::V4(loop_v4)));
+    assert!(!v4_loop.peers.contains(&SocketAddr::V4(priv_v4)));
+
+    // Bencode depth bomb (> MAX_BENCODE_DEPTH), item bomb (> MAX_BENCODE_ITEMS), integer anomalies,
+    // huge string length prefix, and > MAX_KRPC_PACKET_BYTES rejection.
+    let deep_list = format!(
+        "{}{}",
+        "l".repeat(MAX_BENCODE_DEPTH + 8),
+        "e".repeat(MAX_BENCODE_DEPTH + 8)
+    );
+    let deep_dict = format!(
+        "{}{}",
+        "d1:a".repeat(MAX_BENCODE_DEPTH + 8),
+        "e".repeat(MAX_BENCODE_DEPTH + 8)
+    );
+    let item_bomb = format!("l{}e", "i1e".repeat(MAX_BENCODE_ITEMS + 32));
+    let over_krpc = vec![b'd'; MAX_KRPC_PACKET_BYTES + 1];
+    for evil in [
+        deep_list.as_bytes(),
+        deep_dict.as_bytes(),
+        item_bomb.as_bytes(),
+        b"d1:ti-0e1:y1:qe",
+        b"d1:ti01e1:y1:qe",
+        b"d1:ti99999999999999999999999e1:y1:qe",
+        b"d1:t999999:abc1:y1:qe",
+        &over_krpc,
+    ] {
+        assert!(decode_krpc_peers_and_nodes(evil).is_none());
+        ops += 1;
+    }
+
+    // 2. `XCL1` LAN rendezvous frame: round-trip, wrong chain/run, and every single byte flip fails!
+    let xcl1 = LanRendezvousFrame {
+        node_address: Address::from_bytes([0x11; 32]),
+        static_x25519: x25519_basepoint(&[0x22; 32]),
+        p2p_port: 9400,
+        nonce: 0x1234_5678_9abc_def0,
+    };
+    let xcl1_wire = xcl1.encode(chain_id, 1);
+    assert_eq!(&xcl1_wire[..4], &LAN_RENDEZVOUS_MAGIC);
+    assert_eq!(
+        LanRendezvousFrame::decode(&xcl1_wire, chain_id, 1),
+        Some(xcl1)
+    );
+    assert!(LanRendezvousFrame::decode(&xcl1_wire, chain_id, 2).is_none());
+    assert!(LanRendezvousFrame::decode(&xcl1_wire, "wrong-chain", 1).is_none());
+    for byte_idx in 0..xcl1_wire.len() {
+        let mut bad = xcl1_wire;
+        bad[byte_idx] ^= 0x01;
+        assert!(
+            LanRendezvousFrame::decode(&bad, chain_id, 1).is_none(),
+            "single-byte corruption at {byte_idx} must fail XCL1 decode"
+        );
+        ops += 1;
+    }
+    ops += mutate_with_length_bombs(rng, &xcl1_wire, &LAN_RENDEZVOUS_MAGIC, 48, |b| {
+        LanRendezvousFrame::decode(b, chain_id, 1)
+    });
+
+    // 3. `XCL2` signed LAN rendezvous beacon: round-trip, skew/chain/low-order rejections, mutations.
+    let mut kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x31; 32]);
+    let now_unix = 1_798_761_650u64;
+    let xcl2 = SignedLanRendezvousFrame::sign(
+        &mut kp,
+        chain_id,
+        1,
+        x25519_basepoint(&[0x32; 32]),
+        9400,
+        now_unix,
+        42,
+    )
+    .expect("sign valid XCL2");
+    let xcl2_wire = xcl2.try_encode(chain_id, 1).expect("encode valid XCL2");
+    assert_eq!(&xcl2_wire[..4], &SIGNED_LAN_BEACON_MAGIC);
+    assert_eq!(
+        SignedLanRendezvousFrame::decode_and_verify(&xcl2_wire, chain_id, 1, now_unix),
+        Some(xcl2)
+    );
+    assert!(
+        SignedLanRendezvousFrame::decode_and_verify(
+            &xcl2_wire,
+            chain_id,
+            1,
+            now_unix + SIGNED_LAN_BEACON_MAX_SKEW_SECS + 1
+        )
+        .is_none()
+    );
+    assert!(
+        SignedLanRendezvousFrame::decode_and_verify(&xcl2_wire, chain_id, 2, now_unix).is_none()
+    );
+    let over_xcl2 = vec![0xFFu8; MAX_SIGNED_LAN_BEACON_BYTES + 1];
+    assert!(
+        SignedLanRendezvousFrame::decode_and_verify(&over_xcl2, chain_id, 1, now_unix).is_none()
+    );
+    ops += 3;
+    ops += mutate_with_length_bombs(rng, &xcl2_wire, &SIGNED_LAN_BEACON_MAGIC, 64, |b| {
+        SignedLanRendezvousFrame::decode_and_verify(b, chain_id, 1, now_unix)
+    });
+
+    // 4. `XCHP` hole-punch plan + `XCPP` 53-byte probes.
+    let peer_a = Address::from_bytes([0x41; 32]);
+    let peer_b = Address::from_bytes([0x42; 32]);
+    let hp_nonce = derive_hole_punch_nonce(&[0x43; 32], 1, &peer_a, &peer_b);
+    let plan = HolePunchPlan {
+        session_nonce: hp_nonce,
+        target_peer: peer_b,
+        target_static_x25519: x25519_basepoint(&[0x44; 32]),
+        target_external_addr: SocketAddr::V4(pub_v4),
+        probe_packets: HolePunchPlan::DEFAULT_PROBE_PACKETS,
+        retry_spacing_ms: HolePunchPlan::DEFAULT_RETRY_SPACING_MS,
+    };
+    let xchp_wire = plan.encode();
+    assert_eq!(&xchp_wire[..4], &HOLE_PUNCH_PLAN_MAGIC);
+    assert_eq!(HolePunchPlan::decode(&xchp_wire), Some(plan));
+    // Private/loopback target rejected by default `decode`, loopback accepted by `decode_allow_loopback`.
+    let mut loop_plan = plan;
+    loop_plan.target_external_addr = SocketAddr::V4(loop_v4);
+    let loop_plan_wire = loop_plan.encode();
+    assert!(HolePunchPlan::decode(&loop_plan_wire).is_none());
+    assert_eq!(
+        HolePunchPlan::decode_allow_loopback(&loop_plan_wire),
+        Some(loop_plan)
+    );
+    // Out-of-bounds `probe_packets` (0 or > MAX_PROBE_PACKETS) rejected.
+    let mut zero_probes = plan;
+    zero_probes.probe_packets = 0;
+    assert!(HolePunchPlan::decode(&zero_probes.encode()).is_none());
+    let mut too_many_probes = plan;
+    too_many_probes.probe_packets = HolePunchPlan::MAX_PROBE_PACKETS + 1;
+    assert!(HolePunchPlan::decode(&too_many_probes.encode()).is_none());
+    ops += 4;
+    ops += mutate_with_length_bombs(rng, &xchp_wire, &HOLE_PUNCH_PLAN_MAGIC, 64, |b| {
+        let _ = HolePunchPlan::decode_allow_loopback(b);
+        HolePunchPlan::decode(b)
+    });
+
+    let xcpp = plan.encode_probe_payload(&peer_a, 1);
+    assert_eq!(&xcpp[..4], &HOLE_PUNCH_PROBE_MAGIC);
+    assert!(HolePunchPlan::verify_probe_payload(&xcpp, &peer_b, None).is_none());
+    assert!(HolePunchPlan::verify_probe_payload(&xcpp, &peer_b, Some(hp_nonce ^ 1)).is_none());
+    assert_eq!(
+        HolePunchPlan::verify_probe_payload(&xcpp, &peer_b, Some(hp_nonce)),
+        Some((peer_a, hp_nonce, 1))
+    );
+    for byte_idx in 0..xcpp.len() {
+        let mut bad = xcpp;
+        bad[byte_idx] ^= 0x01;
+        assert!(
+            HolePunchPlan::verify_probe_payload(&bad, &peer_b, Some(hp_nonce)).is_none(),
+            "single-byte flip at {byte_idx} must fail XCPP probe verification"
+        );
+        ops += 1;
+    }
+    ops += mutate_with_length_bombs(rng, &xcpp, &HOLE_PUNCH_PROBE_MAGIC, 48, |b| {
+        HolePunchPlan::verify_probe_payload(b, &peer_b, Some(hp_nonce))
+    });
+
+    // 5. `XDR1` Mainline DHT router cache codec (`encode_dht_routers` / `try_encode_dht_routers` / `decode_dht_routers`).
+    let routers = [SocketAddr::V4(pub_v4), SocketAddr::V6(pub_v6)];
+    let xdr1 = try_encode_dht_routers(&routers).expect("encode valid XDR1");
+    assert_eq!(&xdr1[..4], &DHT_ROUTERS_MAGIC);
+    assert_eq!(decode_dht_routers(&xdr1).expect("decode XDR1"), routers);
+
+    let loop_xdr1 = encode_dht_routers(&[SocketAddr::V4(loop_v4), SocketAddr::V4(pub_v4)]);
+    assert!(decode_dht_routers(&loop_xdr1).is_err());
+    assert_eq!(
+        decode_dht_routers_allow_loopback(&loop_xdr1).expect("decode loopback XDR1"),
+        vec![SocketAddr::V4(loop_v4), SocketAddr::V4(pub_v4)]
+    );
+    // Reject > MAX_PERSISTED_DHT_ROUTERS, port 0, and > MAX_DHT_ROUTERS_FILE_BYTES.
+    let too_many_routers = vec![SocketAddr::V4(pub_v4); MAX_PERSISTED_DHT_ROUTERS + 1];
+    assert!(matches!(
+        try_encode_dht_routers(&too_many_routers),
+        Err(WireError::LengthOverflow { .. })
+    ));
+    assert!(try_encode_dht_routers(&[SocketAddr::V4(SocketAddrV4::new(*pub_v4.ip(), 0))]).is_err());
+    let over_xdr1 = vec![0xFFu8; MAX_DHT_ROUTERS_FILE_BYTES + 1];
+    assert!(decode_dht_routers(&over_xdr1).is_err());
+    ops += 5;
+    ops += mutate_with_length_bombs(rng, &xdr1, &DHT_ROUTERS_MAGIC, 64, |b| {
+        let _ = decode_dht_routers_allow_loopback(b);
+        decode_dht_routers(b).ok()
+    });
+
+    // 6. `alt_wire`: `XAL1`, `LocalityBridgeCommit`, `MultiTransportPeerRecord`, `XRF1`, KISS,
+    //    overlay bridge packets, `XDTN`, and `XLB1`.
+    let link_key = [0x6Au8; 32];
+    let wrong_key = [0x6Bu8; 32];
+    let commit = LocalityBridgeCommit {
+        source_zone_id: 1,
+        target_zone_id: 2,
+        source_epoch: EpochId(500),
+        burned_on_source: Amount::from_credits(10).unwrap(),
+        claimable_on_target: Amount::from_credits(10).unwrap(),
+        stark_state_root: Hash32([0x99; 32]),
+    };
+    let commit_wire = encode_bridge_commit(&commit);
+    assert_eq!(decode_bridge_commit(&commit_wire), Some(commit));
+    ops += mutate_with_length_bombs(rng, &commit_wire, &[], 32, decode_bridge_commit);
+
+    let loc_lora = TransportLocator::SubGhzLoRa {
+        freq_khz: 915_000,
+        slot: 3,
+    };
+    let loc_ble = TransportLocator::BleLocalMesh([1, 2, 3, 4, 5, 6]);
+    let loc_dtn = TransportLocator::DelayTolerantBundle {
+        endpoint_id: String::from("dtn://earth.xcr/relay"),
+        one_way_light_secs: 740,
+    };
+    let peer_rec = MultiTransportPeerRecord {
+        node_address: peer_a,
+        locators: vec![
+            TransportLocator::OverlayPubkeyRoute([0x77; 32]),
+            loc_lora.clone(),
+            loc_ble.clone(),
+            loc_dtn.clone(),
+        ],
+    };
+    let peer_rec_wire = peer_rec
+        .to_bytes()
+        .expect("encode MultiTransportPeerRecord");
+    assert_eq!(
+        MultiTransportPeerRecord::from_bytes(&peer_rec_wire),
+        Some(peer_rec)
+    );
+    ops += mutate_with_length_bombs(
+        rng,
+        &peer_rec_wire,
+        &[],
+        48,
+        MultiTransportPeerRecord::from_bytes,
+    );
+
+    let xal1_payload =
+        AltLinkEnvelope::seal_payload(&loc_dtn, &link_key, b"alt-wire-payload").unwrap();
+    let xal1_commit = AltLinkEnvelope::seal_bridge_commit(&loc_lora, &link_key, &commit).unwrap();
+    let xal1_rec =
+        AltLinkEnvelope::seal_peer_locator_record(&loc_ble, &link_key, &peer_rec_wire).unwrap();
+    for env_wire in [&xal1_payload, &xal1_commit, &xal1_rec] {
+        assert_eq!(&env_wire[..4], &ALT_LINK_MAGIC);
+        assert!(AltLinkEnvelope::open(env_wire, &link_key).is_some());
+        assert!(AltLinkEnvelope::open(env_wire, &wrong_key).is_none());
+        ops += mutate_with_length_bombs(rng, env_wire, &ALT_LINK_MAGIC, 48, |b| {
+            AltLinkEnvelope::open(b, &link_key)
+        });
+    }
+    // Oversized XAL1 payload (> MAX_ALT_ENVELOPE_PAYLOAD) and non-conserving bridge commit fail closed.
+    assert!(
+        AltLinkEnvelope::seal_payload(
+            &loc_dtn,
+            &link_key,
+            &vec![0x55; MAX_ALT_ENVELOPE_PAYLOAD + 1]
+        )
+        .is_none()
+    );
+    let mut bad_commit = commit;
+    bad_commit.claimable_on_target = Amount::from_credits(11).unwrap();
+    assert!(AltLinkEnvelope::seal_bridge_commit(&loc_lora, &link_key, &bad_commit).is_none());
+    let unchecked_bad = AltLinkEnvelope {
+        source: loc_lora.clone(),
+        class: AltMessageClass::LocalityBridgeCommit,
+        payload: encode_bridge_commit(&bad_commit).to_vec(),
+    }
+    .seal_unchecked_commit(&link_key)
+    .expect("seal unchecked bad commit");
+    assert!(AltLinkEnvelope::open(&unchecked_bad, &link_key).is_none());
+
+    // `XRF1` radio fragments, KISS streaming decoder, and overlay bridge packets.
+    let xrf1 = encode_radio_fragment(0x1122_3344_5566_7788, 0, 3, &[0xAB; 64]);
+    assert_eq!(&xrf1[..4], &RADIO_FRAG_MAGIC);
+    assert!(decode_radio_fragment(&xrf1).is_some());
+    ops += mutate_with_length_bombs(rng, &xrf1, &RADIO_FRAG_MAGIC, 48, decode_radio_fragment);
+
+    let kiss_valid = kiss_encode(&xal1_commit);
+    assert_eq!(
+        kiss_decode_frame(&kiss_valid).as_deref(),
+        Some(xal1_commit.as_slice())
+    );
+    let mut kiss_dec = KissDecoder::default();
+    let hostile_kiss = [
+        vec![KISS_FEND, 0x00, KISS_FESC, 0x99, KISS_FEND], // invalid escape
+        {
+            let mut v = vec![KISS_FEND, 0x00];
+            v.resize(MAX_KISS_DECODED_BYTES + 64, 0x41);
+            v.push(KISS_FEND);
+            v
+        },
+        rng.random_vec(1_024),
+    ];
+    for stream in &hostile_kiss {
+        let _ = kiss_dec.feed(stream);
+        let _ = kiss_decode_frame(stream);
+        ops += 2;
+    }
+
+    let ov_pkt = encode_overlay_bridge_packet(&[0x11; 32], &[0x22; 32], &xal1_payload)
+        .expect("encode overlay bridge packet");
+    assert!(decode_overlay_bridge_packet(&ov_pkt).is_some());
+    ops += mutate_with_length_bombs(rng, &ov_pkt, &[], 48, |b| {
+        decode_overlay_bridge_packet(b).map(|_| ())
+    });
+
+    // `XDTN` v1 bundle: round-trip, tampered bundle_id, endpoint overflow, > DTN_MTU, length bombs.
+    let dtn = DtnBundle::new(
+        String::from("dtn://earth.xcr/relay"),
+        String::from("dtn://mars.xcr/relay"),
+        1_800_000_000,
+        DEFAULT_DTN_TTL_SECS,
+        740,
+        xal1_commit.clone(),
+    )
+    .expect("construct valid XDTN bundle");
+    let xdtn_wire = dtn.encode().expect("encode valid XDTN");
+    assert_eq!(&xdtn_wire[..4], &DTN_BUNDLE_MAGIC);
+    assert_eq!(DtnBundle::decode(&xdtn_wire), Some(dtn));
+    assert!(
+        DtnBundle::new(
+            "a".repeat(MAX_DTN_ENDPOINT_LEN + 1),
+            String::from("dtn://mars.xcr/relay"),
+            1_800_000_000,
+            DEFAULT_DTN_TTL_SECS,
+            740,
+            xal1_commit,
+        )
+        .is_none()
+    );
+    assert!(
+        DtnBundle::new(
+            String::from("dtn://earth.xcr/relay"),
+            String::from("dtn://mars.xcr/relay"),
+            1_800_000_000,
+            DEFAULT_DTN_TTL_SECS,
+            740,
+            vec![0x33; DTN_MTU + 1],
+        )
+        .is_none()
+    );
+    ops += mutate_with_length_bombs(rng, &xdtn_wire, &DTN_BUNDLE_MAGIC, 64, DtnBundle::decode);
+
+    // `XLB1` loopback link endpoint: payload + bridge round-trips, wrong key/kind, oversized, mutations.
+    let ep_a = LoopbackEndpoint::open(loc_ble, link_key).expect("open BLE loopback A");
+    let ep_b = LoopbackEndpoint::open(TransportLocator::BleLocalMesh([1, 2, 3, 4, 5, 7]), link_key)
+        .expect("open BLE loopback B");
+    let ep_other_kind = LoopbackEndpoint::open(loc_lora, link_key).expect("open LoRa loopback");
+    let ep_wrong_key = LoopbackEndpoint::open(
+        TransportLocator::BleLocalMesh([1, 2, 3, 4, 5, 7]),
+        wrong_key,
+    )
+    .expect("open wrong-key loopback");
+
+    let xlb_pay = ep_a
+        .seal_payload(b"loopback-msg")
+        .expect("seal XLB1 payload");
+    let xlb_bridge = ep_a.seal_bridge(&commit).expect("seal XLB1 bridge");
+    assert_eq!(&xlb_pay[..4], &LOOPBACK_LINK_MAGIC);
+    assert_eq!(
+        ep_b.open_frame(&xlb_pay),
+        Some(LoopbackMessage::Payload(b"loopback-msg".to_vec()))
+    );
+    assert_eq!(
+        ep_b.open_frame(&xlb_bridge),
+        Some(LoopbackMessage::Bridge(commit))
+    );
+    assert!(ep_other_kind.open_frame(&xlb_pay).is_none());
+    assert!(ep_wrong_key.open_frame(&xlb_pay).is_none());
+    assert!(
+        ep_a.seal_payload(&vec![0x77; MAX_LOOPBACK_PAYLOAD + 1])
+            .is_none()
+    );
+    let raw_bad_bridge = ep_a
+        .seal_frame(LOOPBACK_CLASS_BRIDGE, &encode_bridge_commit(&bad_commit))
+        .expect("seal bad bridge frame");
+    assert!(ep_b.open_frame(&raw_bad_bridge).is_none());
+    let _ = LORA_MTU;
+    ops += 5;
+
+    for frame in [&xlb_pay, &xlb_bridge] {
+        ops +=
+            mutate_with_length_bombs(rng, frame, &LOOPBACK_LINK_MAGIC, 48, |b| ep_b.open_frame(b));
+    }
+
+    ops
+}
+
+/// `DA-C5-TG2` target #4: structured hostile-byte, boundary-overflow, length-bomb, and
+/// differential fuzzing of `WalRecord::CompactRetiredEra`, `WalRecord::AppendPqPoolFastFrozen`,
+/// `WalRecord::SetPqPoolBackupFrontier384`, `BackupNoteFrontier384`, and `BackupNoteTree384`.
+pub fn fuzz_wal_era_compaction_fast_frozen_and_backup_tree384(rng: &mut DeterministicRng) -> usize {
+    let mut ops = 0usize;
+
+    // 1. `WalRecord::CompactRetiredEra` (`TAG_COMPACT_RETIRED_ERA = 98`):
+    //    boundary eras (`0`, `1`, `u32::MAX - 1`, `u32::MAX`), framed WAL round-trips, mutations,
+    //    plus in-memory `LedgerState` / `LedgerUndoLog` stability.
+    for era in [0u32, 1, 42, u32::MAX - 1, u32::MAX] {
+        let rec = WalRecord::CompactRetiredEra { era };
+        let tagged = rec.try_to_tagged_bytes().expect("encode CompactRetiredEra");
+        assert_eq!(tagged[0], TAG_COMPACT_RETIRED_ERA);
+        assert_eq!(WalRecord::from_tagged_bytes(&tagged).as_ref(), Some(&rec));
+
+        let mut frame = Vec::new();
+        encode_wal_record_frame_into(&rec, u64::from(era), &mut frame)
+            .expect("encode CompactRetiredEra WAL frame");
+        let mut fpos = 0usize;
+        let (_seq, decoded_rec) =
+            decode_wal_record_frame(&frame, &mut fpos).expect("decode CompactRetiredEra WAL frame");
+        assert_eq!(decoded_rec, rec);
+        assert_eq!(fpos, frame.len());
+
+        let mut st = LedgerState::new();
+        let pre_root = st.compute_state_merkle_root();
+        let mut undo = LedgerUndoLog::begin(&st);
+        undo.apply_in_memory(&mut st, rec.clone(), true);
+        undo.rollback(&mut st);
+        assert_eq!(st.compute_state_merkle_root(), pre_root);
+
+        ops += mutate_with_length_bombs(
+            rng,
+            &tagged,
+            &[TAG_COMPACT_RETIRED_ERA],
+            32,
+            WalRecord::from_tagged_bytes,
+        );
+        ops += mutate_with_length_bombs(rng, &frame, &[], 24, |b| {
+            let mut p = 0usize;
+            decode_wal_record_frame(b, &mut p).ok()
+        });
+    }
+
+    // 2. `WalRecord::AppendPqPoolFastFrozen` (`TAG_APPEND_PQ_POOL_FAST_FROZEN = 100`):
+    //    empty, small, multi-row round-trips, > MAX_PQ_POOL_FROZEN_ROWS overflow, and mutations.
+    for count in [0usize, 1, 4, 16] {
+        let frozen: Vec<(Hash32, EpochId, Hash32)> = (0..count)
+            .map(|i| {
+                let b = (i as u8).wrapping_add(1);
+                (
+                    Hash32([b; 32]),
+                    EpochId(100 + i as u64),
+                    Hash32([b ^ 0x55; 32]),
+                )
+            })
+            .collect();
+        let rec = WalRecord::AppendPqPoolFastFrozen { frozen };
+        let tagged = rec
+            .try_to_tagged_bytes()
+            .expect("encode AppendPqPoolFastFrozen");
+        assert_eq!(tagged[0], TAG_APPEND_PQ_POOL_FAST_FROZEN);
+        assert_eq!(WalRecord::from_tagged_bytes(&tagged).as_ref(), Some(&rec));
+
+        let mut frame = Vec::new();
+        encode_wal_record_frame_into(&rec, count as u64, &mut frame)
+            .expect("encode AppendPqPoolFastFrozen WAL frame");
+        assert_eq!(
+            decode_wal_record_frame(&frame, &mut 0)
+                .expect("decode WAL frame")
+                .1,
+            rec
+        );
+
+        ops += mutate_with_length_bombs(
+            rng,
+            &tagged,
+            &[TAG_APPEND_PQ_POOL_FAST_FROZEN],
+            48,
+            WalRecord::from_tagged_bytes,
+        );
+    }
+
+    // Boundary overflow: `MAX_PQ_POOL_FROZEN_ROWS + 1` rejected by encoder AND wire length bombs.
+    let too_many_frozen = WalRecord::AppendPqPoolFastFrozen {
+        frozen: vec![
+            (Hash32([0x11; 32]), EpochId(1), Hash32([0x22; 32]));
+            MAX_PQ_POOL_FROZEN_ROWS + 1
+        ],
+    };
+    assert!(matches!(
+        too_many_frozen.try_to_tagged_bytes(),
+        Err(WireError::LengthOverflow { .. })
+    ));
+    for evil_count in [(MAX_PQ_POOL_FROZEN_ROWS + 1) as u32, u32::MAX] {
+        let mut bomb = vec![TAG_APPEND_PQ_POOL_FAST_FROZEN];
+        bomb.extend_from_slice(&evil_count.to_le_bytes());
+        bomb.extend_from_slice(&[0xAB; 144]);
+        assert!(WalRecord::from_tagged_bytes(&bomb).is_none());
+        ops += 1;
+    }
+
+    // 3. `BackupNoteTree384` + `BackupNoteFrontier384` differential parity + `SetPqPoolBackupFrontier384`.
+    assert!(BackupNoteTree384::try_with_depth(0).is_none());
+    assert!(BackupNoteTree384::try_with_depth(MAX_NOTE_TREE_DEPTH + 1).is_none());
+
+    let mut era_tree = BackupNoteTree384::per_era();
+    let mut era_frontier = BackupNoteFrontier384::default();
+    let mut wide_tree = BackupNoteTree384::with_depth(BACKUP_NOTE_TREE_384_DEPTH);
+    let mut wide_frontier = BackupNoteFrontier384::default();
+    assert_eq!(era_frontier.era_root(), era_tree.root());
+    assert_eq!(wide_frontier.root(), wide_tree.root());
+
+    for i in 0..24u64 {
+        let mut cm = [0u8; 48];
+        rng.fill_bytes(&mut cm);
+        let tree_era_pos = era_tree
+            .append(cm)
+            .expect("append to BackupNoteTree384::per_era");
+        let (f_era_pos, f_era_root, rolled) = era_frontier
+            .append_for_era(cm)
+            .expect("append to BackupNoteFrontier384::append_for_era");
+        assert_eq!(tree_era_pos, i);
+        assert_eq!(f_era_pos, i);
+        assert!(rolled.is_none());
+        assert_eq!(f_era_root, era_tree.root());
+        assert_eq!(
+            era_tree.path(i).expect("valid per-era path").len(),
+            BACKUP_NOTE_ERA_DEPTH
+        );
+
+        let tree_wide_pos = wide_tree
+            .append(cm)
+            .expect("append to depth-48 BackupNoteTree384");
+        let f_wide_pos = wide_frontier
+            .append(cm)
+            .expect("append to depth-48 BackupNoteFrontier384");
+        assert_eq!(tree_wide_pos, i);
+        assert_eq!(f_wide_pos, i);
+        assert_eq!(wide_frontier.root(), wide_tree.root());
+        ops += 2;
+    }
+    assert!(era_tree.path(24).is_none());
+    assert!(era_tree.path(u64::MAX).is_none());
+
+    // Encode valid `WalRecord::SetPqPoolBackupFrontier384` samples & fuzz with hostile mutations.
+    for frontier in [
+        BackupNoteFrontier384::default(),
+        era_frontier,
+        wide_frontier,
+    ] {
+        let rec = WalRecord::SetPqPoolBackupFrontier384 { frontier };
+        let tagged = rec
+            .try_to_tagged_bytes()
+            .expect("encode SetPqPoolBackupFrontier384");
+        assert_eq!(tagged[0], TAG_SET_PQ_POOL_BACKUP_FRONTIER_384);
+        assert_eq!(WalRecord::from_tagged_bytes(&tagged).as_ref(), Some(&rec));
+        ops += mutate_with_length_bombs(
+            rng,
+            &tagged,
+            &[TAG_SET_PQ_POOL_BACKUP_FRONTIER_384],
+            48,
+            WalRecord::from_tagged_bytes,
+        );
+    }
+
+    // Structurally corrupt `BackupNoteFrontier384` encodings MUST fail closed cleanly!
+    let corrupt_frontiers = [
+        // leaves_count >= 2^48
+        BackupNoteFrontier384 {
+            leaves_count: 1u64 << BACKUP_NOTE_TREE_384_DEPTH,
+            filled_subtrees: Vec::new(),
+        },
+        // leaves_count = 3 (bits 0, 1) but missing level 1
+        BackupNoteFrontier384 {
+            leaves_count: 3,
+            filled_subtrees: vec![(0, [0x11; 48])],
+        },
+        // unsorted / duplicate levels
+        BackupNoteFrontier384 {
+            leaves_count: 3,
+            filled_subtrees: vec![(1, [0x11; 48]), (0, [0x22; 48])],
+        },
+        // level >= 48
+        BackupNoteFrontier384 {
+            leaves_count: 1,
+            filled_subtrees: vec![(BACKUP_NOTE_TREE_384_DEPTH as u8, [0x33; 48])],
+        },
+    ];
+    for mut bad_f in corrupt_frontiers {
+        assert!(!bad_f.is_valid());
+        assert!(bad_f.append([0x44; 48]).is_err());
+        assert!(bad_f.append_for_era([0x44; 48]).is_err());
+        let bad_rec = WalRecord::SetPqPoolBackupFrontier384 { frontier: bad_f };
+        assert!(bad_rec.try_to_tagged_bytes().is_err());
+        ops += 1;
+    }
+
+    // Wire-crafted hostile `SetPqPoolBackupFrontier384` count bombs (`count = 49`, `count = 255`, `leaves_count = u64::MAX`).
+    for (leaves, count) in [
+        (u64::MAX, 48u8),
+        (1u64 << BACKUP_NOTE_TREE_384_DEPTH, 0u8),
+        (5u64, 49u8),
+        (5u64, 255u8),
+    ] {
+        let mut evil = vec![TAG_SET_PQ_POOL_BACKUP_FRONTIER_384];
+        evil.extend_from_slice(&leaves.to_le_bytes());
+        evil.push(count);
+        evil.extend_from_slice(&[0x55; 98]);
+        assert!(WalRecord::from_tagged_bytes(&evil).is_none());
+        ops += 1;
+    }
+
+    ops
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1820,5 +3121,33 @@ mod tests {
         let mut rng = DeterministicRng::new(0x5106_c170_1a5c_0006);
         let ops = fuzz_inspect_result_c17_and_error_clamped(&mut rng);
         assert!(ops >= 70);
+    }
+
+    #[test]
+    fn da_c5_tg2_omr_xomrk2_and_xomi_hostile_fuzz() {
+        let mut rng = DeterministicRng::new(0xc572_0001_0a4b_0001);
+        let ops = fuzz_omr_compressed_dk_and_xomi_codecs(&mut rng);
+        assert!(ops >= 600);
+    }
+
+    #[test]
+    fn da_c5_tg2_sync_item_tags_21_22_and_xcrcww01_hostile_fuzz() {
+        let mut rng = DeterministicRng::new(0xc572_0002_2122_0002);
+        let ops = fuzz_sync_item_tags_21_22_and_xcrcww01(&mut rng);
+        assert!(ops >= 600);
+    }
+
+    #[test]
+    fn da_c5_tg2_discovery_wire_and_alt_wire_hostile_fuzz() {
+        let mut rng = DeterministicRng::new(0xc572_0003_d15c_0003);
+        let ops = fuzz_discovery_wire_and_alt_wire_codecs(&mut rng);
+        assert!(ops >= 1_500);
+    }
+
+    #[test]
+    fn da_c5_tg2_wal_era_compaction_fast_frozen_and_backup_tree384_fuzz() {
+        let mut rng = DeterministicRng::new(0xc572_0004_ba38_0004);
+        let ops = fuzz_wal_era_compaction_fast_frozen_and_backup_tree384(&mut rng);
+        assert!(ops >= 800);
     }
 }

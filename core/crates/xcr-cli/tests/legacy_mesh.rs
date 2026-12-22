@@ -309,7 +309,7 @@ fn zero_server_mesh_safety_vault_wots_cancel_and_multi_recipient_legacy_splits_w
     let q_amt = Amount::from_credits(3).unwrap();
     let q_resp = cli_vault_withdraw(
         &WalletFile::new(&owner_wallet),
-        Some(&thief_addr.to_string()),
+        Some(&xcr_crypto::format_payable_address(&thief_addr)),
         q_amt,
         peer_a.addr,
     )
@@ -377,7 +377,7 @@ fn zero_server_mesh_safety_vault_wots_cancel_and_multi_recipient_legacy_splits_w
             personal_note: "Build the workshop we talked about.".to_owned(),
         },
         LegacyRecipientSpec {
-            recipient: charity_addr.to_string(),
+            recipient: xcr_crypto::format_payable_address(&charity_addr),
             share_bps: 2_000,
             personal_note: String::new(),
         },

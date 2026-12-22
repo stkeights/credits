@@ -662,6 +662,16 @@ impl NodeState {
         self.updater
             .swarm_updater
             .drive_safeguards(self.consensus.active_epoch.0, &wal_path);
+        if self.durability.pending_wal_compaction && !self.updater.swarm_updater.shadow_running() {
+            if let Err(e) = self.durability.ledger.compact_checkpoint_streaming() {
+                eprintln!(
+                    "[seal] deferred streaming WAL compaction failed at epoch {}: {e}",
+                    self.consensus.active_epoch.0
+                );
+                return Err(e);
+            }
+            self.durability.pending_wal_compaction = false;
+        }
         let peer_hellos: Vec<(u16, u16, u64)> = self
             .peers
             .sessions
@@ -808,16 +818,47 @@ impl NodeState {
                 );
             }
         }
-        // [S4-06]: Persist ready Suite-0x04 recursive checkpoint anchors and compact historical
-        // seal links strictly behind verified anchors.
+        // [S4-06] / [DA-C3 F-05]: Persist ready Suite-0x04 recursive checkpoint anchors and
+        // compact historical seal links strictly behind verified anchors. If historical links
+        // remain compactable behind a consensus-committed `trusted_rpo_committee_roots` entry that
+        // is not yet anchored locally, request the verified Suite-0x04 checkpoint from a connected
+        // peer so long-lived nodes compact cleanly in production.
         self.durability.drain_ready_recursive_checkpoints();
+        if let Some((&rpo_ep, _)) = self
+            .durability
+            .trusted_rpo_committee_roots
+            .iter()
+            .next_back()
+            && self
+                .durability
+                .seal_chain
+                .find_recursive_checkpoint_anchor(rpo_ep.0, None)
+                .is_none()
+            && self
+                .durability
+                .seal_chain
+                .has_compactable_links_before(rpo_ep.0.saturating_add(1), true)
+            && let Some(&peer) = self.peers.sessions.keys().next()
+            && let Ok(payload) = (NodeRpcRequest::GetRecursiveCheckpoint {
+                from_epoch: rpo_ep.0,
+                to_epoch: None,
+            })
+            .try_encode()
+        {
+            let _ = self
+                .peers
+                .endpoint
+                .send_1rtt_raw(peer, ChannelTag::ClientRpcRequest, &payload);
+        }
         // [S4-08]: Refresh estimated live network scale for swarm HTTPS wave staggering.
         let estimated_nodes = self.estimate_network_nodes();
         self.updater
             .swarm_updater
             .set_estimated_network_nodes(estimated_nodes);
-        // [S1-04] / [S4-10]: Prune spent stealth memos & V3 metadata from RAM.
+        // [S1-04] / [S4-10] / [DA-C3 F-06]: Prune spent stealth memos & V3 metadata from RAM
+        // and stream-compact bloated stealth sidecar/directory files online.
         self.prune_spent_stealth_sidecars();
+        self.maybe_compact_stealth_sidecars_online();
     }
 
     /// Pays out what has fallen due by `time_unix` in canonical [`xcr_epoch_kernel::DUE_CONTRACT_SWEEP_ORDER`]:
@@ -934,6 +975,31 @@ impl NodeState {
                 false
             }
         });
+        self.peers.v4_responder_auth_cache.retain(|_, cached| {
+            now_dial.saturating_duration_since(cached.created_at)
+                < xcr_p2p::INBOUND_HANDSHAKE_TTL_SLH_DSA
+        });
+        // Retransmit unanswered V4 flights (`Init` or fragmented ~30 KiB `SLH-DSA-256s`
+        // `InitiatorAuth`) at bounded intervals under UDP packet loss (`C3`) so a single dropped
+        // fragment never stalls for the full 15s handshake TTL.
+        let mut v4_resends: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
+        for (&addr, pending) in &mut self.peers.pending_handshakes_v4 {
+            if !pending.last_flight_payload.is_empty()
+                && pending.resends < peers::MAX_V4_FLIGHT_RESENDS
+                && now_dial.saturating_duration_since(pending.last_sent)
+                    >= peers::V4_FLIGHT_RESEND_INTERVAL
+            {
+                pending.last_sent = now_dial;
+                pending.resends = pending.resends.saturating_add(1);
+                v4_resends.push((addr, pending.last_flight_payload.clone()));
+            }
+        }
+        for (addr, payload) in v4_resends {
+            let _ = self
+                .peers
+                .endpoint
+                .send_1rtt_raw(addr, ChannelTag::P2pHandshake, &payload);
+        }
         // H-4: Cookie requests only count as a dial failure once they actually time out without a
         // cookie reply (never double-counted on the initial send).
         let sessions = &self.peers.sessions;
@@ -1163,15 +1229,26 @@ impl NodeState {
                         page: 0,
                     },
                 );
-            } else if self.config.boot_instant.elapsed() >= Duration::from_millis(1_500)
-                && self.peers.wan_sync.peer.is_none()
-            {
-                // Every peer was tried, and none answered with a snapshot (at start-up, before
-                // Epoch 0 is sealed, none has one). Those peers are no worse for it: left set
-                // aside, none of them could bring this node back for two minutes if it then
-                // found itself behind them, or on another Epoch 0 seal than theirs.
-                self.peers.awaiting_initial_sync = false;
-                self.peers.failed_sync_peers.clear();
+            } else {
+                let initial_sync_grace = if self.identity.agile_identity.scheme()
+                    == SignatureScheme::SlhDsa256s
+                    && !self.config.cfg.seed_peers.is_empty()
+                    && !self.peers.sessions.values().any(|p| p.hello.is_some())
+                {
+                    xcr_p2p::INBOUND_HANDSHAKE_TTL_SLH_DSA
+                } else {
+                    Duration::from_millis(1_500)
+                };
+                if self.config.boot_instant.elapsed() >= initial_sync_grace
+                    && self.peers.wan_sync.peer.is_none()
+                {
+                    // Every peer was tried, and none answered with a snapshot (at start-up, before
+                    // Epoch 0 is sealed, none has one). Those peers are no worse for it: left set
+                    // aside, none of them could bring this node back for two minutes if it then
+                    // found itself behind them, or on another Epoch 0 seal than theirs.
+                    self.peers.awaiting_initial_sync = false;
+                    self.peers.failed_sync_peers.clear();
+                }
             }
         }
         if self.peers.wan_sync.peer.is_some() {

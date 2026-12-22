@@ -106,7 +106,7 @@ fn build_signed_bp_tx_to_meta(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Bulletproof prove failed"))?;
     let bp_bytes = bp_proof.to_bytes();
 
-    let commitment_hash = domain_hash("XCR.CLI.COMMIT_TAG.V1", &[&v_commit.to_bytes()]);
+    let commitment_hash = xcr_sdk::fast_transfer_commit_tag(&v_commit.to_bytes());
     let kind = TransactionKind::FastTransfer {
         from,
         to_stealth: stealth_out.one_time_address,

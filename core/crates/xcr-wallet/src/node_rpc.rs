@@ -829,9 +829,83 @@ pub fn cli_verify_light_balance_against_root(
     verify_light_account_for_address(address, node_addr, Some(expected_state_root))
 }
 
-/// Verifies the wallet's `Account` Merkle `StateInclusionProof` directly against a quorum-certified
-/// [`xcr_sdk::MobileLightClient`] header root and circulating supply bound, persisting the
-/// monotonic `<wallet>.rootpin` ONLY AFTER cryptographic proof verification succeeds (`16 H-01`).
+type VerifiedLightAccount = (Address, Amount, u64, usize, Hash32);
+
+fn verify_light_account_with_light_client(
+    address: Address,
+    node_addr: SocketAddr,
+    light_client: &xcr_sdk::MobileLightClient,
+) -> io::Result<(VerifiedLightAccount, Amount)> {
+    let certified_root = light_client.latest_state_root;
+    if certified_root == Hash32::ZERO {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "refusing to verify LightAccountProof against all-zero MobileLightClient state root",
+        ));
+    }
+    let resp = rpc_call(
+        node_addr,
+        &NodeRpcRequest::GetLightAccountProof { address },
+        DEFAULT_RPC_TIMEOUT,
+    )?;
+    let NodeRpcResponse::LightAccountProof {
+        found: true,
+        authenticated_root,
+        balance,
+        nonce,
+        daily_limit,
+        daily_spent,
+        current_day,
+        key_record_commitment,
+        public_key,
+        last_touched_epoch,
+        inclusion_proof_bytes,
+    } = resp
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "account not present in node's AuthenticatedStateTree",
+        ));
+    };
+    if authenticated_root != certified_root {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "SECURITY ALERT: untrusted RPC returned authenticated_root {authenticated_root}, expected certified root {certified_root}!"
+            ),
+        ));
+    }
+    let leaf = StateLeaf {
+        address,
+        public_key,
+        balance,
+        nonce,
+        daily_limit,
+        daily_spent,
+        current_day,
+        last_touched_epoch,
+        key_record_commitment,
+    };
+    let committed_supply = light_client
+        .verify_account_inclusion_and_supply(&inclusion_proof_bytes, &leaf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("SECURITY ALERT: {e}")))?;
+    Ok((
+        (
+            address,
+            balance,
+            nonce,
+            inclusion_proof_bytes.len(),
+            authenticated_root,
+        ),
+        committed_supply,
+    ))
+}
+
+/// Verifies the wallet's `Account` Merkle proof directly against a quorum-certified
+/// [`xcr_sdk::MobileLightClient`] root, extracting and verifying the Merkle-committed
+/// `circulating_supply_bits` from [`xcr_sdk::RadixAccountProof`] (`XRP3`) bounded by
+/// `emission_ceiling_at(epoch)` (`DA-C4-01`), and persisting the monotonic `<wallet>.rootpin`
+/// ONLY AFTER cryptographic proof verification succeeds (`16 H-01`).
 pub fn cli_verify_light_balance_with_light_client(
     wallet_path: &WalletFile,
     node_addr: SocketAddr,
@@ -866,13 +940,8 @@ pub fn cli_verify_light_balance_with_light_client(
         certified_epoch,
         certified_root,
     )?;
-    let verified = verify_light_account_for_address(address, node_addr, Some(certified_root))?;
-    if verified.1 > light_client.circulating_supply {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "SECURITY ALERT: LightAccountProof balance exceeds certified MobileLightClient circulating_supply!",
-        ));
-    }
+    let (verified, _committed_supply) =
+        verify_light_account_with_light_client(address, node_addr, light_client)?;
     enforce_monotonic_root_pin_at(
         &pin_path,
         master.as_bytes(),
@@ -884,10 +953,13 @@ pub fn cli_verify_light_balance_with_light_client(
     Ok(verified)
 }
 
-/// Trustless end-to-end light balance verification (`16 H-01`): advances `light_client` via a
-/// quorum-certified Suite `0x04` recursive checkpoint from `node_addr`, verifies the Merkle
-/// `StateInclusionProof` against the certified `light_client.latest_state_root`, and persists
-/// `<wallet>.rootpin` ONLY AFTER both the recursive checkpoint and Merkle proof succeed.
+/// Trustless end-to-end light balance verification (`16 H-01`, `DA-C4-01`): advances
+/// `light_client` via a quorum-certified Suite `0x04` recursive checkpoint from `node_addr`,
+/// verifies the Merkle `RadixAccountProof` (`XRP3`) and its Merkle-committed
+/// `circulating_supply_bits` (bounded by `emission_ceiling_at(epoch)`) against the certified
+/// `light_client.latest_state_root`, updates `light_client.circulating_supply` to that proven
+/// supply, and persists `<wallet>.rootpin` ONLY AFTER both the recursive checkpoint and Merkle
+/// proof succeed.
 pub fn cli_verify_light_balance_certified(
     wallet_path: &WalletFile,
     node_addr: SocketAddr,
@@ -912,7 +984,40 @@ pub fn cli_verify_light_balance_certified(
         }
         Err(e) => return Err(e),
     }
-    cli_verify_light_balance_with_light_client(wallet_path, node_addr, light_client)
+    let (master, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (address, _, _) = crate::key_change::active_account_for_wallet(
+        (!role.is_decoy()).then_some(wallet_path.path()),
+        master.as_bytes(),
+    );
+    let pin_path = root_pin_path_for_role(wallet_path.path(), master.as_bytes(), role);
+    let certified_epoch = light_client.latest_epoch;
+    let certified_root = light_client.latest_state_root;
+    if certified_root == Hash32::ZERO {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "refusing to verify LightAccountProof against all-zero MobileLightClient state root",
+        ));
+    }
+    check_monotonic_root_pin_at(
+        &pin_path,
+        master.as_bytes(),
+        network,
+        node_addr,
+        certified_epoch,
+        certified_root,
+    )?;
+    let (verified, committed_supply) =
+        verify_light_account_with_light_client(address, node_addr, light_client)?;
+    light_client.circulating_supply = committed_supply;
+    enforce_monotonic_root_pin_at(
+        &pin_path,
+        master.as_bytes(),
+        network,
+        node_addr,
+        certified_epoch,
+        certified_root,
+    )?;
+    Ok(verified)
 }
 
 /// Queries and cryptographically verifies a `<256-byte` Merkle `StateInclusionProof`
@@ -2176,6 +2281,224 @@ mod tests {
         assert_eq!(st.delivered_count, 5);
 
         xcr_sdk::set_explicit_admin_cookie_path(None);
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn da_c4_tg01_certified_light_balance_verifies_xrp3_supply_and_rejects_tampering() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        use std::thread;
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+        use xcr_primitives::{AccountState, DEFAULT_ACCOUNT_DAILY_LIMIT};
+        use xcr_state::{LedgerState, WalRecord};
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_da_c4_tg01_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wallet = WalletFile::new(dir.join("certified.wallet"));
+        crate::wallet_file::save_wallet_seed(&wallet, &[0x3Au8; 32]).unwrap();
+        let net_seed = load_wallet_seed(&wallet).unwrap();
+        let kp = xcr_sdk::account_keypair(&net_seed);
+        let addr = kp.address();
+        let epoch = EpochId(15);
+        let real_supply = Amount::from_credits(1_000).unwrap();
+        let bal = Amount::from_credits(420).unwrap();
+
+        let mut ledger = LedgerState::default();
+        ledger.latest_epoch = epoch;
+        ledger.circulating_supply = real_supply;
+        ledger.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: addr,
+                public_key: kp.public_key(),
+                state: AccountState::new(bal, DEFAULT_ACCOUNT_DAILY_LIMIT),
+            },
+            true,
+        );
+        let good_root = ledger.state_merkle_root();
+        let (good_leaf, good_proof) = ledger.prove_account(&addr).expect("XRP3 proof");
+        let good_wire = good_proof.to_bytes();
+
+        let mut tampered_proof = good_proof.clone();
+        tampered_proof.circulating_supply_bits = real_supply.bits() + 7;
+        let tampered_wire = tampered_proof.to_bytes();
+
+        let legacy_tree = AuthenticatedStateTree::build(vec![good_leaf]);
+        let legacy_root = legacy_tree.root();
+        let (_, legacy_branch) = legacy_tree.prove(&addr).unwrap();
+        let legacy_wire = legacy_branch.to_bytes();
+
+        let over_ceiling = xcr_sdk::MobileLightClient::emission_ceiling_at(epoch)
+            .checked_add(Amount::from_bits(1))
+            .unwrap();
+        let mut over_ledger = LedgerState::default();
+        over_ledger.latest_epoch = epoch;
+        over_ledger.circulating_supply = over_ceiling;
+        over_ledger.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: addr,
+                public_key: kp.public_key(),
+                state: AccountState::new(bal, DEFAULT_ACCOUNT_DAILY_LIMIT),
+            },
+            true,
+        );
+        let over_root = over_ledger.state_merkle_root();
+        let (over_leaf, over_proof) = over_ledger.prove_account(&addr).unwrap();
+        let over_wire = over_proof.to_bytes();
+
+        // mode 0 = tampered XRP3 circulating_supply_bits
+        // mode 1 = legacy XSP2 proof without committed supply
+        // mode 2 = over-emission-ceiling self-consistent XRP3
+        // mode 3 = real Merkle-committed XRP3 proof
+        let mode = Arc::new(AtomicU8::new(0));
+        let mode_bg = Arc::clone(&mode);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let mut ep = DatagramEndpoint::bind_loopback(0xc593, Duration::from_millis(50)).unwrap();
+        let node_addr = ep.local_addr();
+        let srv = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let cur = mode_bg.load(Ordering::SeqCst);
+                let resp = match req {
+                    NodeRpcRequest::GetRecursiveCheckpoint { .. } => {
+                        NodeRpcResponse::RecursiveCheckpoint {
+                            found: false,
+                            proof_suite_id: 0,
+                            from_epoch: 0,
+                            to_epoch: 0,
+                            state_root: Hash32::ZERO,
+                            committee_root: Hash32::ZERO,
+                            checkpoint_bytes: Vec::new(),
+                        }
+                    }
+                    NodeRpcRequest::GetLightAccountProof { address } => {
+                        assert_eq!(address, addr);
+                        let (root, leaf, wire) = match cur {
+                            0 => (good_root, good_leaf, tampered_wire.clone()),
+                            1 => (legacy_root, good_leaf, legacy_wire.clone()),
+                            2 => (over_root, over_leaf, over_wire.clone()),
+                            _ => (good_root, good_leaf, good_wire.clone()),
+                        };
+                        NodeRpcResponse::LightAccountProof {
+                            found: true,
+                            authenticated_root: root,
+                            balance: leaf.balance,
+                            nonce: leaf.nonce,
+                            daily_limit: leaf.daily_limit,
+                            daily_spent: leaf.daily_spent,
+                            current_day: leaf.current_day,
+                            key_record_commitment: leaf.key_record_commitment,
+                            public_key: leaf.public_key,
+                            last_touched_epoch: leaf.last_touched_epoch,
+                            inclusion_proof_bytes: wire,
+                        }
+                    }
+                    other => panic!("unexpected RPC in da_c4_tg01 test: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let pin_path = root_pin_path(wallet.path());
+
+        // 0. Tampered circulating_supply_bits in XRP3 MUST fail closed & NOT create rootpin:
+        mode.store(0, Ordering::SeqCst);
+        let mut lc_tampered = xcr_sdk::MobileLightClient::from_recursive_checkpoint_anchor(
+            epoch,
+            good_root,
+            Hash32::from_bytes([0x88; 32]),
+            1,
+        )
+        .unwrap();
+        let err_tamper = cli_verify_light_balance_certified(&wallet, node_addr, &mut lc_tampered)
+            .expect_err("tampered XRP3 circulating_supply_bits must be rejected");
+        assert!(
+            err_tamper.to_string().contains("RadixAccountProof"),
+            "err_tamper={err_tamper}"
+        );
+        assert_eq!(lc_tampered.circulating_supply, Amount::ZERO);
+        assert!(!pin_path.exists());
+
+        // 1. Legacy XSP2 proof without committed supply MUST fail on Suite-0x04 client:
+        mode.store(1, Ordering::SeqCst);
+        let mut lc_legacy = xcr_sdk::MobileLightClient::from_recursive_checkpoint_anchor(
+            epoch,
+            legacy_root,
+            Hash32::from_bytes([0x88; 32]),
+            1,
+        )
+        .unwrap();
+        let err_legacy = cli_verify_light_balance_certified(&wallet, node_addr, &mut lc_legacy)
+            .expect_err("legacy XSP2 proof without XRP3 supply must be rejected");
+        assert!(
+            err_legacy.to_string().contains("XRP3"),
+            "err_legacy={err_legacy}"
+        );
+        assert!(!pin_path.exists());
+
+        // 2. Over-ceiling XRP3 circulating_supply MUST fail closed:
+        mode.store(2, Ordering::SeqCst);
+        let mut lc_over = xcr_sdk::MobileLightClient::from_recursive_checkpoint_anchor(
+            epoch,
+            over_root,
+            Hash32::from_bytes([0x88; 32]),
+            1,
+        )
+        .unwrap();
+        let err_over = cli_verify_light_balance_certified(&wallet, node_addr, &mut lc_over)
+            .expect_err("over-ceiling XRP3 supply must be rejected");
+        assert!(
+            err_over.to_string().contains("emission_ceiling_at"),
+            "err_over={err_over}"
+        );
+        assert!(!pin_path.exists());
+
+        // 3. Valid Merkle-committed XRP3 succeeds, sets circulating_supply, and pins root:
+        mode.store(3, Ordering::SeqCst);
+        let mut lc_good = xcr_sdk::MobileLightClient::from_recursive_checkpoint_anchor(
+            epoch,
+            good_root,
+            Hash32::from_bytes([0x88; 32]),
+            1,
+        )
+        .unwrap();
+        let (v_addr, v_bal, v_nonce, _, v_root) =
+            cli_verify_light_balance_certified(&wallet, node_addr, &mut lc_good)
+                .expect("valid Merkle-committed XRP3 proof must verify");
+        assert_eq!(v_addr, addr);
+        assert_eq!(v_bal, bal);
+        assert_eq!(v_nonce, 0);
+        assert_eq!(v_root, good_root);
+        assert_eq!(lc_good.circulating_supply, real_supply);
+        // Loopback nodes intentionally skip `<wallet>.rootpin` so ephemeral local dev nodes can
+        // restart; verify WAN peer pinning persists and enforces monotonicity on the same wallet:
+        assert!(!pin_path.exists());
+        let wan_peer: SocketAddr = "203.0.113.42:9400".parse().unwrap();
+        enforce_monotonic_root_pin_at(
+            &pin_path,
+            &net_seed,
+            cli_network(),
+            wan_peer,
+            epoch,
+            good_root,
+        )
+        .unwrap();
+        assert!(pin_path.exists(), "certified WAN peer must persist rootpin");
+
         stop.store(true, Ordering::Relaxed);
         srv.join().unwrap();
         let _ = fs::remove_dir_all(&dir);

@@ -1274,6 +1274,9 @@ fn c3_v4_simultaneous_open_tie_breaker_picks_single_initiator() {
             ephemeral_pub: [0xff; 32],
             invalid_auth_attempts: 0,
             started: now,
+            last_flight_payload: Vec::new(),
+            last_sent: now,
+            resends: 0,
         },
     );
     loser_node

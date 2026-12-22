@@ -149,9 +149,10 @@ pub(super) fn resolve_committee_from_state<'a>(
         if let Some(bundle) = consensus
             .validator_bundles
             .get(&member)
-            .or_else(|| seal_chain.bundles.get(&member))
+            .cloned()
+            .or_else(|| seal_chain.get_bundle(&member))
         {
-            comm.attach_key_bundle(bundle);
+            comm.attach_key_bundle(&bundle);
         }
     }
     Some(std::borrow::Cow::Owned(comm))

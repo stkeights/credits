@@ -43,7 +43,7 @@ use xcr_cli::cosigner_cancel::{
     watched_sender,
 };
 use xcr_cli::recipient_shield::{
-    ShieldedOutcome, add_ward, clear_co_pilot, cli_co_pilot_path_for, keep_shield, load_book,
+    ShieldedOutcome, add_ward, clear_co_pilot, cli_co_pilot_path_for_role, keep_shield, load_book,
     register_shield_store, request_undo, set_co_pilot, set_shield, shield_route_with_window, sync,
     trust_recipient, undo_code_for, undo_with_code, untrust_recipient, watched_sends,
 };
@@ -61,7 +61,11 @@ fn open(opts: &CliOpts) -> (UnlockedWalletHandle, PathBuf) {
     let unlocked = opts
         .unlock_wallet()
         .unwrap_or_else(|e| fail(&format!("could not open the wallet: {e}")));
-    let path = cli_co_pilot_path_for(&opts.wallet_path, unlocked.network_seed());
+    let path = cli_co_pilot_path_for_role(
+        opts.wallet_path.path(),
+        unlocked.network_seed(),
+        unlocked.role(),
+    );
     (unlocked, path)
 }
 
@@ -142,13 +146,10 @@ pub(crate) fn rerouted_by_shield_with_seed(
     amount: Amount,
     at_least_secs: u64,
 ) -> bool {
-    // If this unlocked slot (including a decoy slot whose user explicitly ran `shield-set`)
-    // already owns a readable co-pilot book on disk, ensure its own store is registered without
-    // ever creating a file or reading another slot's book.
-    let path = cli_co_pilot_path_for(&opts.wallet_path, seed);
-    if path.is_file() && load_book(&path, seed).is_ok() {
-        register_shield_store(seed, path);
-    }
+    // Register the role-strict co-pilot store (`DA-C4-03`): decoy sessions ALWAYS point to their
+    // isolated temp scratch path and NEVER trial-decrypt or overwrite `<wallet>.copilot`.
+    let path = cli_co_pilot_path_for_role(opts.wallet_path.path(), seed, role);
+    register_shield_store(seed, path);
     match opts.call_with_failover(|peer| {
         shield_route_with_window(seed, recipient, amount, at_least_secs, peer)
     }) {

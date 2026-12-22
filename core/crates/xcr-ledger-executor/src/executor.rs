@@ -56,7 +56,7 @@ use xcr_contracts::consensus_tx::ConsensusTx;
 use xcr_contracts::cross_shard::{CrossShardReceipt, CrossShardReceiptProof};
 use xcr_contracts::extension_rollup::{ExtensionDaCommitment, ExtensionRegistryEntry};
 use xcr_contracts::htlc::BtcSpvClaimWitness;
-use xcr_contracts::key_rotation::{MultisigEscapePolicy, MultisigEscapeShare};
+use xcr_contracts::key_rotation::MultisigEscapePolicy;
 pub use xcr_contracts::order_book::{
     batch_auction_commit_id, batch_auction_reveal_nullifier,
     decode_batch_auction_order_wire as decode_batch_auction_order,
@@ -66,16 +66,17 @@ pub use xcr_contracts::restricted_keys::{
     agent_quota_policy_epoch_salt, decode_salted_agent_quota_policy,
     encode_salted_agent_quota_policy,
 };
-use xcr_crypto::{
-    ForsFewTimePublicKey, ForsFewTimeSignature, HybridKeyBundle, MAX_MULTISIG_MEMBERS, Signature,
-};
+use xcr_crypto::{HybridKeyBundle, Signature};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, ShardId};
-use xcr_state::archival::{ArchiveInclusionProof, ArchivedAccountLeaf, MAX_ARCHIVE_PROOF_DEPTH};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, ShardId, TransactionKind};
+use xcr_state::archival::ArchivedAccountLeaf;
+pub use xcr_state_transition::consensus_dispatch::{
+    decode_archive_inclusion_proof, decode_da_2d_cell_samples, decode_multisig_escape_shares,
+    encode_archive_inclusion_proof, encode_da_2d_cell_samples, encode_multisig_escape_shares,
+};
 use xcr_state_transition::htlc::BTC_SPV_MIN_POW_ZERO_BITS;
 use xcr_wal_store::PersistentLedger;
 use xcr_wire_protocol::rpc::{BATCH_AUCTION_ORDER_WIRE_BYTES, MAX_BATCH_AUCTION_ORDERS_PER_RPC};
-use xcr_wire_protocol::shred::{Da2DCellSample, MAX_SHRED_PAYLOAD_BYTES};
 
 use crate::StealthAnnouncement;
 
@@ -84,10 +85,6 @@ const MAX_ENVELOPE_DEPTH: usize = 4;
 /// Maximum recursion depth for cold-account promotion across nested `SubmitConsensusTx` /
 /// `SubmitAtomicOpBundle` envelopes (`RB4-LOW-01`).
 const MAX_COLD_PROMOTE_RECURSION_DEPTH: u8 = 4;
-/// Maximum number of 2D Cauchy RS DA cell samples decoded from one `SubmitExtensionBatchWithDa`.
-const MAX_DA_SAMPLES_PER_RPC: usize = 128;
-/// Maximum Merkle proof depth for a 2D DA cell sample (`2^16` cells per axis).
-const MAX_DA_SAMPLE_PROOF_DEPTH: usize = 16;
 
 /// Result returned by [`LedgerExecutor::execute_rpc_at`] and
 /// [`LedgerExecutor::execute_rpc_at_with_env`].
@@ -1584,6 +1581,16 @@ pub(crate) fn promote_cold_accounts_for_rpc(
     }
     let mut addrs: Vec<Address> = Vec::new();
     collect_cold_accounts_for_rpc(chain, ledger, req, 0, &mut addrs);
+    // Include canonical genesis owners whenever an active rotated pubkey address was collected.
+    let base_len = addrs.len();
+    for i in 0..base_len {
+        let addr = addrs[i];
+        if let Some(owners) = ledger.active_pubkey_to_account.get(&addr) {
+            for &owner in owners {
+                addrs.push(owner);
+            }
+        }
+    }
     let mut promoted = Vec::new();
     for addr in addrs {
         if ledger.promote_cold_account_if_needed(&addr)? {
@@ -1593,8 +1600,20 @@ pub(crate) fn promote_cold_accounts_for_rpc(
     Ok(promoted)
 }
 
-/// Collects all resting open-orderbook makers for `asset_id` (and its base asset when `asset_id`
-/// names a derived fee-tier pool) using `open_order_index` in `O(log N + K)` (`CR-17`).
+#[inline]
+fn collect_bond_owner(
+    state: &xcr_state::LedgerState,
+    object_id: &Hash32,
+    addrs: &mut Vec<Address>,
+) {
+    if let Some((bond_owner, _)) = state.locked_state_bond_with_owner(object_id) {
+        addrs.push(bond_owner);
+    }
+}
+
+/// Collects all resting open-orderbook makers (and their locked state-bond owners) for `asset_id`
+/// (and its base asset when `asset_id` names a derived fee-tier pool) using `open_order_index` in
+/// `O(log N + K)` (`CR-17`, `DA-C1-1`).
 fn collect_resting_order_makers(
     state: &xcr_state::LedgerState,
     asset_id: &Hash32,
@@ -1625,12 +1644,14 @@ fn collect_resting_order_makers(
                     && ord.remaining_units > 0
                 {
                     addrs.push(ord.maker);
+                    collect_bond_owner(state, &order_id, addrs);
                 }
             }
         } else {
             for ord in state.book_orders.values() {
                 if ord.asset_id == target && !ord.closed && ord.remaining_units > 0 {
                     addrs.push(ord.maker);
+                    collect_bond_owner(state, &ord.order_id, addrs);
                 }
             }
         }
@@ -1704,6 +1725,41 @@ fn collect_cold_accounts_for_rpc(
         | NodeRpcRequest::ListMilestonePledges { address }
         | NodeRpcRequest::GetCancellableSends { address }
         | NodeRpcRequest::GetRecurringMandates { address } => addrs.push(*address),
+        NodeRpcRequest::GetTokenBalances { owner: Some(owner) }
+        | NodeRpcRequest::GetDeedsAndEndorsements {
+            owner_or_subject: Some(owner),
+            ..
+        }
+        | NodeRpcRequest::GetFeeMarket4D {
+            account: Some(owner),
+            ..
+        }
+        | NodeRpcRequest::GetFinalizedLegacyByOwner { owner, .. } => addrs.push(*owner),
+        NodeRpcRequest::GetMilestonePledge {
+            group_pledge_id,
+            backer,
+        } => {
+            if let Some(b) = backer {
+                addrs.push(*b);
+            }
+            collect_group_or_milestone_pledge_accounts(state, group_pledge_id, addrs);
+        }
+        NodeRpcRequest::SubmitBulletproofFastPay { tx, .. } => match &tx.kind {
+            TransactionKind::FastTransfer { from, .. }
+            | TransactionKind::BatchFastTransfer { from, .. } => addrs.push(*from),
+            TransactionKind::VaultQueueWithdrawal {
+                vault_owner,
+                destination,
+                ..
+            } => {
+                addrs.push(*vault_owner);
+                addrs.push(*destination);
+            }
+            TransactionKind::VaultEmergencyCancel { vault_owner, .. } => {
+                addrs.push(*vault_owner);
+            }
+            TransactionKind::DirectStealthTransfer { .. } => {}
+        },
         NodeRpcRequest::SponsoredRegisterAccount {
             address,
             sponsor_voucher_bytes,
@@ -1714,6 +1770,7 @@ fn collect_cold_accounts_for_rpc(
                 sponsor_voucher_bytes,
             ) {
                 addrs.push(v.sponsor);
+                addrs.push(v.beneficiary);
             }
         }
         NodeRpcRequest::ClaimStealthUtxo {
@@ -1763,6 +1820,7 @@ fn collect_cold_accounts_for_rpc(
                 addrs.push(h.sender);
                 addrs.push(h.recipient);
             }
+            collect_bond_owner(state, escrow_id, addrs);
         }
         NodeRpcRequest::OpenPayChannel { payer, payee, .. }
         | NodeRpcRequest::CreateRecurringMandate { payer, payee, .. } => {
@@ -1776,6 +1834,7 @@ fn collect_cold_accounts_for_rpc(
                 addrs.push(ch.payer);
                 addrs.push(ch.payee);
             }
+            collect_bond_owner(state, channel_id, addrs);
         }
         NodeRpcRequest::PullRecurringMandate {
             mandate_id, payee, ..
@@ -1785,6 +1844,7 @@ fn collect_cold_accounts_for_rpc(
                 addrs.push(m.payer);
                 addrs.push(m.payee);
             }
+            collect_bond_owner(state, mandate_id, addrs);
         }
         NodeRpcRequest::UndoOrCancelRecurringMandate {
             mandate_id, payer, ..
@@ -1794,6 +1854,7 @@ fn collect_cold_accounts_for_rpc(
                 addrs.push(m.payer);
                 addrs.push(m.payee);
             }
+            collect_bond_owner(state, mandate_id, addrs);
         }
         NodeRpcRequest::ConvertingPayment {
             payer,
@@ -1850,6 +1911,7 @@ fn collect_cold_accounts_for_rpc(
                 addrs.push(s.sender);
                 addrs.push(s.recipient);
             }
+            collect_bond_owner(state, send_id, addrs);
         }
         NodeRpcRequest::ClaimOrReclaimHeldPayment {
             claim_id, actor, ..
@@ -1859,6 +1921,7 @@ fn collect_cold_accounts_for_rpc(
                 addrs.push(hp.sender);
                 addrs.push(hp.recipient);
             }
+            collect_bond_owner(state, claim_id, addrs);
         }
         NodeRpcRequest::LockScriptVault { depositor, .. } => addrs.push(*depositor),
         NodeRpcRequest::SpendScriptVault {
@@ -1867,6 +1930,7 @@ fn collect_cold_accounts_for_rpc(
             if let Some(v) = state.script_vaults.get(vault_id) {
                 addrs.push(v.depositor);
             }
+            collect_bond_owner(state, vault_id, addrs);
             for (addr, _) in payouts {
                 addrs.push(*addr);
             }
@@ -1875,10 +1939,12 @@ fn collect_cold_accounts_for_rpc(
         NodeRpcRequest::ExecuteLimitedKey {
             grant_bytes,
             recipient,
+            actor_pubkey,
             sponsor,
             ..
         } => {
             addrs.push(*recipient);
+            addrs.push(actor_pubkey.to_address());
             if let Some(grant) = xcr_contracts::session_keys::LimitedKeyGrant::from_bytes_in(
                 state,
                 chain,
@@ -1925,12 +1991,22 @@ fn collect_cold_accounts_for_rpc(
         } => {
             addrs.push(*backer);
             collect_group_or_milestone_pledge_accounts(state, group_pledge_id, addrs);
+            collect_bond_owner(state, group_pledge_id, addrs);
         }
         NodeRpcRequest::FinalizeGroupPledge { group_pledge_id } => {
             collect_group_or_milestone_pledge_accounts(state, group_pledge_id, addrs);
+            collect_bond_owner(state, group_pledge_id, addrs);
         }
-        NodeRpcRequest::CreateDrop { creator, .. }
-        | NodeRpcRequest::ReclaimDrop { creator, .. } => addrs.push(*creator),
+        NodeRpcRequest::CreateDrop { creator, .. } => addrs.push(*creator),
+        NodeRpcRequest::ReclaimDrop {
+            drop_id, creator, ..
+        } => {
+            addrs.push(*creator);
+            if let Some(d) = state.drops.get(drop_id) {
+                addrs.push(d.creator);
+            }
+            collect_bond_owner(state, drop_id, addrs);
+        }
         NodeRpcRequest::ClaimDrop {
             drop_id, claimant, ..
         } => {
@@ -1938,6 +2014,7 @@ fn collect_cold_accounts_for_rpc(
             if let Some(d) = state.drops.get(drop_id) {
                 addrs.push(d.creator);
             }
+            collect_bond_owner(state, drop_id, addrs);
         }
         NodeRpcRequest::PlaceOrder {
             maker, asset_id, ..
@@ -1945,18 +2022,29 @@ fn collect_cold_accounts_for_rpc(
             addrs.push(*maker);
             collect_resting_order_makers(state, asset_id, addrs);
         }
-        NodeRpcRequest::CancelOrder { maker, .. } => {
+        NodeRpcRequest::CancelOrder {
+            order_id, maker, ..
+        } => {
             addrs.push(*maker);
+            if let Some(o) = state.book_orders.get(order_id) {
+                addrs.push(o.maker);
+            }
+            collect_bond_owner(state, order_id, addrs);
         }
         NodeRpcRequest::RegisterOrTransferHandle {
+            normalized_name,
             actor,
             target_owner,
             ..
         } => {
             addrs.push(*actor);
             addrs.push(*target_owner);
+            if let Some(h) = state.handles.get(normalized_name) {
+                addrs.push(h.owner);
+            }
         }
         NodeRpcRequest::SponsoredRegisterOrTransferHandle {
+            normalized_name,
             actor,
             target_owner,
             sponsor_voucher_bytes,
@@ -1964,17 +2052,27 @@ fn collect_cold_accounts_for_rpc(
         } => {
             addrs.push(*actor);
             addrs.push(*target_owner);
+            if let Some(h) = state.handles.get(normalized_name) {
+                addrs.push(h.owner);
+            }
             if let Some(v) = xcr_wire_protocol::cold_sign_wire::SponsoredFeeVoucherWire::decode(
                 sponsor_voucher_bytes,
             ) {
                 addrs.push(v.sponsor);
+                addrs.push(v.beneficiary);
             }
         }
         NodeRpcRequest::IssueOrTransferDeed {
-            actor, recipient, ..
+            deed_id,
+            actor,
+            recipient,
+            ..
         } => {
             addrs.push(*actor);
             addrs.push(*recipient);
+            if let Some(d) = state.deeds.get(deed_id) {
+                addrs.push(d.owner);
+            }
         }
         NodeRpcRequest::IssueOrRevokeEndorsement {
             endorser, subject, ..
@@ -1982,9 +2080,42 @@ fn collect_cold_accounts_for_rpc(
             addrs.push(*endorser);
             addrs.push(*subject);
         }
-        NodeRpcRequest::PollAction { actor, .. } => addrs.push(*actor),
+        NodeRpcRequest::PollAction {
+            kind,
+            actor,
+            target_id,
+            ..
+        } => {
+            addrs.push(*actor);
+            if *kind == 1 {
+                addrs.push(Address::from_bytes(target_id.0));
+            }
+        }
+        NodeRpcRequest::GetPollSummary => {
+            for poll in state.polls.values().rev().take(16) {
+                for &(voter, _) in &poll.votes {
+                    addrs.push(voter);
+                }
+            }
+            addrs.extend(
+                state
+                    .poll_delegations
+                    .keys()
+                    .take(xcr_state_transition::MAX_READ_PAGE_ITEMS * 16)
+                    .copied(),
+            );
+        }
+        NodeRpcRequest::ReleaseHandle {
+            normalized_name,
+            owner,
+            ..
+        } => {
+            addrs.push(*owner);
+            if let Some(h) = state.handles.get(normalized_name) {
+                addrs.push(h.owner);
+            }
+        }
         NodeRpcRequest::SetDepositFilter { owner, .. }
-        | NodeRpcRequest::ReleaseHandle { owner, .. }
         | NodeRpcRequest::BindTradeKey { owner, .. }
         | NodeRpcRequest::OpenOfflineAllowance { owner, .. }
         | NodeRpcRequest::RegisterCopilot { owner, .. }
@@ -1999,12 +2130,17 @@ fn collect_cold_accounts_for_rpc(
         NodeRpcRequest::BindOrUseRestrictedKey {
             is_execute,
             owner,
+            actor_pubkey,
             target_id,
             ..
         } => {
             addrs.push(*owner);
+            addrs.push(actor_pubkey.to_address());
             if *is_execute {
                 collect_resting_order_makers(state, target_id, addrs);
+                if let Some(o) = state.book_orders.get(target_id) {
+                    addrs.push(o.maker);
+                }
             }
         }
         NodeRpcRequest::ExecuteAgentQuotaSpend {
@@ -2020,6 +2156,7 @@ fn collect_cold_accounts_for_rpc(
                     addrs.push(c.recipient);
                 }
             }
+            collect_bond_owner(state, allowance_id, addrs);
         }
         NodeRpcRequest::ClaimOfflinePayment {
             payment_bytes,
@@ -2104,13 +2241,31 @@ fn collect_cold_accounts_for_rpc(
             if let Some(o) = state.swap_offers.get(offer_id) {
                 addrs.push(o.maker_address);
             }
+            collect_bond_owner(state, offer_id, addrs);
         }
-        NodeRpcRequest::CancelSwapOffer { maker, .. } => addrs.push(*maker),
+        NodeRpcRequest::CancelSwapOffer {
+            offer_id, maker, ..
+        } => {
+            addrs.push(*maker);
+            if let Some(o) = state.swap_offers.get(offer_id) {
+                addrs.push(o.maker_address);
+            }
+            collect_bond_owner(state, offer_id, addrs);
+        }
         NodeRpcRequest::VaultDeposit(w) => addrs.push(w.owner),
-        NodeRpcRequest::VaultQueueWithdrawal(w) => addrs.push(w.owner),
+        NodeRpcRequest::VaultQueueWithdrawal(w) => {
+            addrs.push(w.owner);
+            addrs.push(w.destination);
+        }
         NodeRpcRequest::VaultEmergencyCancel(w) => addrs.push(w.owner),
         NodeRpcRequest::SetLegacySplitPolicy(w) => {
             addrs.push(w.owner);
+            if let Some(pol) = &w.policy {
+                addrs.push(pol.owner);
+                for alloc in &pol.allocations {
+                    addrs.push(alloc.destination);
+                }
+            }
         }
         NodeRpcRequest::ProofOfLife(w) => addrs.push(w.owner),
         NodeRpcRequest::CancelLegacyClaim(w) => addrs.push(w.owner),
@@ -2134,6 +2289,27 @@ fn collect_cold_accounts_for_rpc(
         // `LedgerState::accounts` entry (`RB4-LOW-01`).
         NodeRpcRequest::SubmitHolderSignal { .. } => {}
         NodeRpcRequest::SubmitEmergencyPoolExit { recipient, .. } => addrs.push(*recipient),
+        NodeRpcRequest::SubmitEraMigrationRevival {
+            revival_proof_bytes,
+            ..
+        } => {
+            if let Some((deceased, _, _, _)) =
+                xcr_state_transition::pq_pool::decode_legacy_sweep_era_revival_payload(
+                    revival_proof_bytes,
+                )
+            {
+                addrs.push(deceased);
+                if let Some(policy) = state
+                    .legacy_states
+                    .get(&deceased)
+                    .and_then(|st| st.policy.as_ref())
+                {
+                    for alloc in &policy.allocations {
+                        addrs.push(alloc.destination);
+                    }
+                }
+            }
+        }
         NodeRpcRequest::PqPoolTransact { tx_bytes } => {
             if let Some(tx) = xcr_stark_circuits::pool_tx::PoolTx::from_bytes(tx_bytes) {
                 if let Some(dep) = tx.deposit {
@@ -2143,9 +2319,21 @@ fn collect_cold_accounts_for_rpc(
                     addrs.push(wd.to);
                 }
                 if let Some(ls) = tx.legacy_sweep {
-                    addrs.push(Address::from_bytes(xcr_stark_circuits::pool::digest_bytes(
-                        &ls.owner,
-                    )));
+                    // `DA-C1-1`: Promote the deceased owner's canonical account address
+                    // (`ls.account`, NOT the RPO spending-key digest `ls.owner`) AND every
+                    // allocation destination in their finalized `LegacySplitPolicy` so direct
+                    // heir credits never silently diverge into stealth outputs on cold nodes.
+                    addrs.push(ls.account);
+                    if let Some(policy) = state
+                        .legacy_states
+                        .get(&ls.account)
+                        .and_then(|st| st.policy.as_ref())
+                    {
+                        addrs.push(policy.owner);
+                        for alloc in &policy.allocations {
+                            addrs.push(alloc.destination);
+                        }
+                    }
                 }
             }
         }
@@ -2239,6 +2427,21 @@ fn collect_cold_accounts_for_rpc(
                 {
                     addrs.push(recipient);
                 }
+                if let Some(al) = &tx.access_list {
+                    for k in &al.read_keys {
+                        addrs.push(Address::from_bytes(k.0));
+                    }
+                    for k in &al.write_keys {
+                        addrs.push(Address::from_bytes(k.0));
+                    }
+                }
+                if let Some(outer_payer) =
+                    xcr_state_transition::consensus_dispatch::consensus_tx_outer_payer(
+                        chain, &tx, state,
+                    )
+                {
+                    addrs.push(outer_payer);
+                }
                 if tx.opcode == xcr_contracts::consensus_tx::opcodes::OP_VERIFY_EXTENSION_BATCH {
                     if let Some((sub, _)) =
                         crate::extension_rollup::decode_extension_batch_payload(&tx.payload)
@@ -2279,223 +2482,4 @@ fn collect_cold_accounts_for_rpc(
         }
         _ => {}
     }
-}
-
-/// Encodes a [`ArchiveInclusionProof`] canonically for
-/// [`NodeRpcRequest::ReviveArchivedAccount`] (`tag 119`):
-/// `leaf_index (u64 LE) || depth (u8, <= MAX_ARCHIVE_PROOF_DEPTH) || depth * Hash32`.
-#[must_use]
-pub fn encode_archive_inclusion_proof(proof: &ArchiveInclusionProof) -> Option<Vec<u8>> {
-    if proof.siblings.len() > MAX_ARCHIVE_PROOF_DEPTH {
-        return None;
-    }
-    let mut out = Vec::with_capacity(9 + proof.siblings.len() * 32);
-    out.extend_from_slice(&proof.leaf_index.to_le_bytes());
-    out.push(proof.siblings.len() as u8);
-    for sib in &proof.siblings {
-        out.extend_from_slice(sib.as_bytes());
-    }
-    Some(out)
-}
-
-/// Decodes a canonical [`ArchiveInclusionProof`] produced by [`encode_archive_inclusion_proof`],
-/// enforcing [`MAX_ARCHIVE_PROOF_DEPTH`] and rejecting trailing bytes.
-#[must_use]
-pub fn decode_archive_inclusion_proof(bytes: &[u8]) -> Option<ArchiveInclusionProof> {
-    if bytes.len() < 9 {
-        return None;
-    }
-    let leaf_index = u64::from_le_bytes(bytes.get(0..8)?.try_into().ok()?);
-    let depth = usize::from(*bytes.get(8)?);
-    if depth > MAX_ARCHIVE_PROOF_DEPTH {
-        return None;
-    }
-    let expected_len = 9usize.checked_add(depth.checked_mul(32)?)?;
-    if bytes.len() != expected_len {
-        return None;
-    }
-    let mut siblings = Vec::with_capacity(depth);
-    for i in 0..depth {
-        let start = 9 + i * 32;
-        let h: [u8; 32] = bytes.get(start..start + 32)?.try_into().ok()?;
-        siblings.push(Hash32::from_bytes(h));
-    }
-    Some(ArchiveInclusionProof {
-        leaf_index,
-        siblings,
-    })
-}
-
-/// Encodes a non-empty slice of [`MultisigEscapeShare`]s canonically for
-/// [`NodeRpcRequest::RotateMultisigWithEscape`] (`tag 114`).
-#[must_use]
-pub fn encode_multisig_escape_shares(shares: &[MultisigEscapeShare]) -> Option<Vec<u8>> {
-    if shares.is_empty() || shares.len() > MAX_MULTISIG_MEMBERS {
-        return None;
-    }
-    let mut out = Vec::new();
-    out.push(shares.len() as u8);
-    for share in shares {
-        match share {
-            MultisigEscapeShare::Fors {
-                index,
-                escape_pubkey,
-                escape_sig,
-            } => {
-                let sig_bytes = escape_sig.to_bytes();
-                let sig_len = u32::try_from(sig_bytes.len()).ok()?;
-                out.push(1u8);
-                out.push(*index);
-                out.extend_from_slice(escape_pubkey.root.as_bytes());
-                out.extend_from_slice(&sig_len.to_le_bytes());
-                out.extend_from_slice(&sig_bytes);
-            }
-            MultisigEscapeShare::SlhDsa { index, signature } => {
-                let sig_bytes = signature.to_bytes();
-                let sig_len = u32::try_from(sig_bytes.len()).ok()?;
-                out.push(2u8);
-                out.push(*index);
-                out.extend_from_slice(&sig_len.to_le_bytes());
-                out.extend_from_slice(&sig_bytes);
-            }
-        }
-    }
-    Some(out)
-}
-
-/// Decodes a canonical [`MultisigEscapeShare`] list produced by [`encode_multisig_escape_shares`],
-/// rejecting unknown tags, oversized lists, malformed signatures, and trailing bytes.
-#[must_use]
-pub fn decode_multisig_escape_shares(bytes: &[u8]) -> Option<Vec<MultisigEscapeShare>> {
-    let mut pos = 0usize;
-    let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
-        let end = pos.checked_add(n)?;
-        let slice = bytes.get(*pos..end)?;
-        *pos = end;
-        Some(slice)
-    };
-    let count = usize::from(*take(&mut pos, 1)?.first()?);
-    if count == 0 || count > MAX_MULTISIG_MEMBERS {
-        return None;
-    }
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let tag = *take(&mut pos, 1)?.first()?;
-        let index = *take(&mut pos, 1)?.first()?;
-        match tag {
-            1 => {
-                let root = Hash32::from_bytes(take(&mut pos, 32)?.try_into().ok()?);
-                let sig_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
-                let sig_bytes = take(&mut pos, sig_len)?;
-                let escape_sig = ForsFewTimeSignature::from_bytes(sig_bytes)?;
-                out.push(MultisigEscapeShare::Fors {
-                    index,
-                    escape_pubkey: ForsFewTimePublicKey { root },
-                    escape_sig,
-                });
-            }
-            2 => {
-                let sig_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
-                let sig_bytes = take(&mut pos, sig_len)?;
-                let signature = Signature::from_bytes(sig_bytes)?;
-                out.push(MultisigEscapeShare::SlhDsa { index, signature });
-            }
-            _ => return None,
-        }
-    }
-    (pos == bytes.len()).then_some(out)
-}
-
-/// Encodes a slice of 2D Cauchy RS [`Da2DCellSample`]s canonically for
-/// [`NodeRpcRequest::SubmitExtensionBatchWithDa`] (`tag 117`).
-#[must_use]
-pub fn encode_da_2d_cell_samples(samples: &[Da2DCellSample]) -> Option<Vec<u8>> {
-    if samples.len() > MAX_DA_SAMPLES_PER_RPC {
-        return None;
-    }
-    let mut out = Vec::new();
-    out.extend_from_slice(&(samples.len() as u16).to_le_bytes());
-    let push_proof = |proof: &[[u8; 32]], out: &mut Vec<u8>| -> Option<()> {
-        if proof.len() > MAX_DA_SAMPLE_PROOF_DEPTH {
-            return None;
-        }
-        out.push(proof.len() as u8);
-        for node in proof {
-            out.extend_from_slice(node);
-        }
-        Some(())
-    };
-    for s in samples {
-        if s.cell.is_empty() || s.cell.len() > MAX_SHRED_PAYLOAD_BYTES {
-            return None;
-        }
-        out.extend_from_slice(&s.row.to_le_bytes());
-        out.extend_from_slice(&s.col.to_le_bytes());
-        out.extend_from_slice(&(u32::try_from(s.cell.len()).ok()?).to_le_bytes());
-        out.extend_from_slice(&s.cell);
-        push_proof(&s.row_proof, &mut out)?;
-        push_proof(&s.col_proof, &mut out)?;
-        out.extend_from_slice(&s.row_root);
-        out.extend_from_slice(&s.col_root);
-        push_proof(&s.row_roots_proof, &mut out)?;
-        push_proof(&s.col_roots_proof, &mut out)?;
-    }
-    Some(out)
-}
-
-/// Decodes a canonical [`Da2DCellSample`] list produced by [`encode_da_2d_cell_samples`],
-/// enforcing per-sample bounds and rejecting trailing bytes.
-#[must_use]
-pub fn decode_da_2d_cell_samples(bytes: &[u8]) -> Option<Vec<Da2DCellSample>> {
-    let mut pos = 0usize;
-    let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
-        let end = pos.checked_add(n)?;
-        let slice = bytes.get(*pos..end)?;
-        *pos = end;
-        Some(slice)
-    };
-    let take_proof = |pos: &mut usize| -> Option<Vec<[u8; 32]>> {
-        let depth = usize::from(*take(pos, 1)?.first()?);
-        if depth > MAX_DA_SAMPLE_PROOF_DEPTH {
-            return None;
-        }
-        let mut nodes = Vec::with_capacity(depth);
-        for _ in 0..depth {
-            let h: [u8; 32] = take(pos, 32)?.try_into().ok()?;
-            nodes.push(h);
-        }
-        Some(nodes)
-    };
-    let count = usize::from(u16::from_le_bytes(take(&mut pos, 2)?.try_into().ok()?));
-    if count > MAX_DA_SAMPLES_PER_RPC {
-        return None;
-    }
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let row = u16::from_le_bytes(take(&mut pos, 2)?.try_into().ok()?);
-        let col = u16::from_le_bytes(take(&mut pos, 2)?.try_into().ok()?);
-        let cell_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
-        if cell_len == 0 || cell_len > MAX_SHRED_PAYLOAD_BYTES {
-            return None;
-        }
-        let cell = take(&mut pos, cell_len)?.to_vec();
-        let row_proof = take_proof(&mut pos)?;
-        let col_proof = take_proof(&mut pos)?;
-        let row_root: [u8; 32] = take(&mut pos, 32)?.try_into().ok()?;
-        let col_root: [u8; 32] = take(&mut pos, 32)?.try_into().ok()?;
-        let row_roots_proof = take_proof(&mut pos)?;
-        let col_roots_proof = take_proof(&mut pos)?;
-        out.push(Da2DCellSample {
-            row,
-            col,
-            cell,
-            row_proof,
-            col_proof,
-            row_root,
-            col_root,
-            row_roots_proof,
-            col_roots_proof,
-        });
-    }
-    (pos == bytes.len()).then_some(out)
 }

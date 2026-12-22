@@ -794,3 +794,759 @@ fn wallet_vault_untrusted_bytes_rejects_dos_and_wipe_all_sidecars_is_exhaustive(
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn da_c4_02_tg03_weight_scaled_revocation_fees_hybrid_and_rotated_slh_dsa_256s() {
+    use xcr_wallet::family::{FamilyAction, FamilyView};
+    use xcr_wallet::payments::{PaymentsAction, PaymentsCtx, PaymentsView};
+
+    let dir = fresh_temp_dir("da_c4_02_tg03");
+    let now_unix = 1_850_000_000u64;
+
+    // 1. Direct `build_limited_key_revoke_request` for BOTH Hybrid65 and rotated SLH-DSA-256s:
+    let hybrid_seed = [0x21u8; 32];
+    let mut hybrid_kp = xcr_sdk::account_keypair(&hybrid_seed);
+    let hybrid_owner = hybrid_kp.address();
+    let hybrid_grant = xcr_sdk::LimitedKeyGrant::issue_for_account(
+        &xcr_wallet::cli_chain(),
+        hybrid_owner,
+        &mut hybrid_kp,
+        Amount::from_credits(50).unwrap(),
+        None,
+        now_unix + 86_400,
+        [0x11; 32],
+    )
+    .unwrap();
+    let hybrid_req = xcr_wallet::build_limited_key_revoke_request(
+        &xcr_wallet::cli_chain(),
+        &hybrid_grant,
+        &mut hybrid_kp,
+    );
+    let hybrid_min = weight_scaled_fee(&hybrid_req, MIN_BASE_FEE_BITS);
+    if let NodeRpcRequest::ExecuteLimitedKey {
+        is_revoke,
+        fee,
+        actor_pubkey,
+        ..
+    } = &hybrid_req
+    {
+        assert!(*is_revoke);
+        assert_eq!(*actor_pubkey, hybrid_kp.public_key());
+        assert!(
+            *fee >= hybrid_min,
+            "hybrid revoke fee {} < weight_scaled_fee {}",
+            fee.bits(),
+            hybrid_min.bits()
+        );
+    } else {
+        panic!("expected ExecuteLimitedKey");
+    }
+
+    let slh_seed = [0x22u8; 32];
+    let slh_owner = xcr_sdk::account_keypair(&slh_seed).address();
+    let mut slh_kp = account_keypair_for_scheme(&slh_seed, SignatureScheme::SlhDsa256s).unwrap();
+    let slh_grant = xcr_sdk::LimitedKeyGrant::issue_for_account(
+        &xcr_wallet::cli_chain(),
+        slh_owner,
+        &mut slh_kp,
+        Amount::from_credits(50).unwrap(),
+        None,
+        now_unix + 86_400,
+        [0x12; 32],
+    )
+    .unwrap();
+    let slh_req = xcr_wallet::build_limited_key_revoke_request(
+        &xcr_wallet::cli_chain(),
+        &slh_grant,
+        &mut slh_kp,
+    );
+    let slh_min = weight_scaled_fee(&slh_req, MIN_BASE_FEE_BITS);
+    assert!(
+        slh_min > hybrid_min,
+        "rotated SLH-DSA-256s revocation must require higher weight-scaled fee"
+    );
+    if let NodeRpcRequest::ExecuteLimitedKey {
+        is_revoke,
+        fee,
+        actor_pubkey,
+        actor_signature_bytes,
+        ..
+    } = &slh_req
+    {
+        assert!(*is_revoke);
+        assert_eq!(*actor_pubkey, slh_kp.public_key());
+        assert!(actor_signature_bytes.len() > 20_000);
+        assert!(
+            *fee >= slh_min,
+            "SLH-DSA-256s revoke fee {} < weight_scaled_fee {}",
+            fee.bits(),
+            slh_min.bits()
+        );
+    } else {
+        panic!("expected ExecuteLimitedKey");
+    }
+
+    // 2. End-to-end `payments::limited_keys` (`RevokeLimitedKey`) + `family::end` (`FamilyAction::End`)
+    //    on a rotated SLH-DSA-256s wallet over loopback mock RPC asserting `fee >= weight_scaled_fee`:
+    let wallet_path = dir.join("revoker.wallet");
+    let wf = WalletFile::new(&wallet_path);
+    save_wallet_seed(&wf, &[0x23u8; 32]).unwrap();
+    let net_seed = xcr_wallet::load_wallet_seed(&wf).unwrap();
+    let canonical_owner = xcr_sdk::account_keypair(&net_seed).address();
+    let active_slh_kp = account_keypair_for_scheme(&net_seed, SignatureScheme::SlhDsa256s).unwrap();
+    let active_slh_pk = active_slh_kp.public_key();
+    let key_rec = xcr_contracts::key_rotation::KeyRecord {
+        generation: 1,
+        active_pubkey: active_slh_pk,
+        escape_root: None,
+        escape_signed_only: false,
+    };
+    save_rotated_account_binding(
+        &wallet_path,
+        &RotatedAccountBinding {
+            account_address: canonical_owner,
+            active_scheme: SignatureScheme::SlhDsa256s,
+            generation: 1,
+        },
+    )
+    .unwrap();
+    // Re-load wallet so `active_account_for_seed` picks up the newly saved binding.
+    let net_seed = xcr_wallet::load_wallet_seed(&wf).unwrap();
+
+    let mut ep = DatagramEndpoint::bind_loopback(0xc813, Duration::from_millis(50)).unwrap();
+    let node_addr = ep.local_addr();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let revokes_seen = Arc::new(AtomicUsize::new(0));
+    let revokes_bg = Arc::clone(&revokes_seen);
+    let srv = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok((src, pkt)) = ep.recv_packet() else {
+                continue;
+            };
+            let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                continue;
+            };
+            let resp = match &req {
+                NodeRpcRequest::GetKeyRecord { account } => NodeRpcResponse::KeyRecordInfo {
+                    account: *account,
+                    record: (*account == canonical_owner).then_some(key_rec),
+                },
+                NodeRpcRequest::GetLimitedKeyStates { session_ids } => {
+                    NodeRpcResponse::LimitedKeyStates {
+                        states: session_ids
+                            .iter()
+                            .copied()
+                            .map(|id| (id, Amount::ZERO, false))
+                            .collect(),
+                    }
+                }
+                NodeRpcRequest::GetFamilyAccount { session_id } => {
+                    NodeRpcResponse::FamilyAccountRecord(xcr_p2p::FamilyAccountWire {
+                        session_id: *session_id,
+                        spent: Amount::ZERO,
+                        revoked: false,
+                        limits: None,
+                        recent: Vec::new(),
+                    })
+                }
+                NodeRpcRequest::ExecuteLimitedKey {
+                    is_revoke: true,
+                    session_id,
+                    fee,
+                    actor_pubkey,
+                    actor_signature_bytes,
+                    ..
+                } => {
+                    assert_eq!(*actor_pubkey, active_slh_pk);
+                    assert!(actor_signature_bytes.len() > 20_000);
+                    let min_needed = weight_scaled_fee(&req, MIN_BASE_FEE_BITS);
+                    assert!(
+                        *fee >= min_needed,
+                        "revoke RPC fee {} < weight_scaled_fee {}",
+                        fee.bits(),
+                        min_needed.bits()
+                    );
+                    revokes_bg.fetch_add(1, Ordering::Relaxed);
+                    NodeRpcResponse::ContractReceipt {
+                        accepted: true,
+                        contract_id: *session_id,
+                        amount: Amount::ZERO,
+                        new_state_root: Hash32::ZERO,
+                        message: "revoked".into(),
+                    }
+                }
+                other => panic!("unexpected RPC in da_c4_02_tg03 test: {other:?}"),
+            };
+            let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+        }
+    });
+
+    let ctx = PaymentsCtx {
+        seed: Some(net_seed),
+        node: node_addr,
+        dir: &dir,
+        network: "practice",
+        now_unix,
+    };
+
+    // 2a. `payments/limited_keys`: issue + revoke rotated SLH-DSA-256s limited key
+    let mut pview = PaymentsView::default();
+    xcr_wallet::payments::run(
+        PaymentsAction::IssueLimitedKey {
+            label: "Coffee".into(),
+            max_spend: Amount::from_credits(10).unwrap(),
+            recipient: String::new(),
+            valid_for_secs: 86_400,
+        },
+        &ctx,
+        &mut pview,
+    )
+    .expect("issue limited key must succeed");
+    let sid = pview.limited_keys[0].session_id;
+    xcr_wallet::payments::run(
+        PaymentsAction::RevokeLimitedKey { session_id: sid },
+        &ctx,
+        &mut pview,
+    )
+    .expect("revoke limited key must succeed with weight-scaled fee");
+
+    // 2b. `family`: set up + end rotated SLH-DSA-256s Family Pocket
+    let child_seed = [0x24u8; 32];
+    let child_ctx = PaymentsCtx {
+        seed: Some(child_seed),
+        ..ctx
+    };
+    let mut child_view = FamilyView::default();
+    xcr_wallet::family::run(
+        FamilyAction::MakeJoinCode { name: "Kid".into() },
+        &child_ctx,
+        &mut child_view,
+    )
+    .expect("make join code must succeed");
+    let join_code = child_view.join_code.as_ref().unwrap().code.clone();
+
+    let mut parent_view = FamilyView::default();
+    xcr_wallet::family::run(
+        FamilyAction::SetUp {
+            code: join_code,
+            name: "Kid".into(),
+            cap: Amount::from_credits(25).unwrap(),
+            valid_for_secs: 86_400 * 7,
+        },
+        &ctx,
+        &mut parent_view,
+    )
+    .expect("family setup must succeed");
+    let fam_sid = parent_view.children[0].session_id;
+    xcr_wallet::family::run(
+        FamilyAction::End {
+            session_id: fam_sid,
+        },
+        &ctx,
+        &mut parent_view,
+    )
+    .expect("family end must succeed with weight-scaled fee");
+
+    stop.store(true, Ordering::Relaxed);
+    srv.join().unwrap();
+    assert_eq!(revokes_seen.load(Ordering::Relaxed), 2);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn da_c4_03_and_04_duress_decoy_copilot_and_handle_pins_strict_isolation() {
+    let dir = fresh_temp_dir("da_c4_03_04_isolation");
+    let wallet_path = dir.join("paired.wallet");
+    let primary_pw = "real-owner-passphrase-123";
+    let decoy_pin = "11223344";
+
+    save_wallet_seed(&WalletFile::new(&wallet_path), &[0x31u8; 32]).unwrap();
+    cli_encrypt_wallet_file(&WalletFile::new(&wallet_path), primary_pw).unwrap();
+    let _decoy_master = set_duress_pin(&wallet_path, primary_pw, decoy_pin, None).unwrap();
+
+    let primary_wf =
+        WalletFile::with_passphrase(&wallet_path, ZeroizingPassphrase::from(primary_pw));
+    let decoy_wf = WalletFile::with_passphrase(&wallet_path, ZeroizingPassphrase::from(decoy_pin));
+    let primary_copilot = xcr_wallet::recipient_shield::cli_co_pilot_path(&wallet_path);
+    let primary_pins = xcr_wallet::handles::handle_pins_path(&wallet_path);
+
+    // 1. Unlock as DECOY BEFORE primary has created `<wallet>.copilot` (`DA-C4-03`):
+    let (decoy_seed, decoy_role) =
+        xcr_wallet::load_wallet_seed_with_role_zeroizing(&decoy_wf).unwrap();
+    assert!(decoy_role.is_decoy());
+    let decoy_copilot_role = xcr_wallet::recipient_shield::cli_co_pilot_path_for_role(
+        &wallet_path,
+        decoy_seed.as_bytes(),
+        decoy_role,
+    );
+    let decoy_copilot_compat =
+        xcr_wallet::recipient_shield::cli_co_pilot_path_for(&wallet_path, decoy_seed.as_bytes());
+    assert_ne!(decoy_copilot_role, primary_copilot);
+    assert_eq!(decoy_copilot_compat, decoy_copilot_role);
+
+    // Writing decoy co-pilot settings MUST NOT create or touch `<wallet>.copilot`!
+    xcr_wallet::recipient_shield::set_shield(
+        &decoy_copilot_compat,
+        decoy_seed.as_bytes(),
+        xcr_sdk::recipient_shield::ShieldPolicy {
+            enabled: true,
+            threshold: Amount::from_credits(5).unwrap(),
+            window_secs: 3_600,
+        },
+    )
+    .unwrap();
+    assert!(
+        !primary_copilot.exists(),
+        "DA-C4-03: decoy session MUST NOT create primary <wallet>.copilot"
+    );
+
+    // 2. Now create real primary `<wallet>.copilot`, re-edit decoy book, verify primary untouched:
+    let (primary_seed, primary_role) =
+        xcr_wallet::load_wallet_seed_with_role_zeroizing(&primary_wf).unwrap();
+    assert!(!primary_role.is_decoy());
+    let primary_copilot_role = xcr_wallet::recipient_shield::cli_co_pilot_path_for_role(
+        &wallet_path,
+        primary_seed.as_bytes(),
+        primary_role,
+    );
+    assert_eq!(primary_copilot_role, primary_copilot);
+    xcr_wallet::recipient_shield::set_shield(
+        &primary_copilot_role,
+        primary_seed.as_bytes(),
+        xcr_sdk::recipient_shield::ShieldPolicy {
+            enabled: true,
+            threshold: Amount::from_credits(100).unwrap(),
+            window_secs: 14_400,
+        },
+    )
+    .unwrap();
+    let primary_copilot_bytes = fs::read(&primary_copilot).unwrap();
+
+    xcr_wallet::recipient_shield::trust_recipient(
+        &decoy_copilot_role,
+        decoy_seed.as_bytes(),
+        "DecoyFriend",
+        &xcr_crypto::format_payable_address(&Address::from_bytes([0x99; 32])),
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(&primary_copilot).unwrap(),
+        primary_copilot_bytes,
+        "DA-C4-03: decoy co-pilot writes must never alter primary <wallet>.copilot"
+    );
+
+    // 3. Handle-pin TOFU isolation (`DA-C4-04`): decoy resolving `@bob.xcr` via scoped helpers
+    //    must NEVER write or poison primary `<wallet>.handlepins`!
+    let evil_bob = Address::from_bytes([0xEE; 32]);
+    let real_bob = Address::from_bytes([0xBB; 32]);
+    let serve_real = Arc::new(AtomicBool::new(false));
+    let serve_real_bg = Arc::clone(&serve_real);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let mut ep = DatagramEndpoint::bind_loopback(0xc814, Duration::from_millis(50)).unwrap();
+    let node_addr = ep.local_addr();
+    let bob_stealth_uri = xcr_sdk::stealth_keypair(&[0xBB; 32])
+        .meta_address()
+        .to_uri();
+    let srv = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok((src, pkt)) = ep.recv_packet() else {
+                continue;
+            };
+            let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                continue;
+            };
+            let resp = match req {
+                NodeRpcRequest::ResolveHandle { name } => NodeRpcResponse::HandleResolution {
+                    found: true,
+                    normalized_name: xcr_sdk::normalize_xcr_handle(&name).unwrap_or(name),
+                    owner: if serve_real_bg.load(Ordering::SeqCst) {
+                        real_bob
+                    } else {
+                        evil_bob
+                    },
+                    stealth_uri: bob_stealth_uri.clone(),
+                    owner_since_epoch: 1,
+                },
+                other => panic!("unexpected RPC in da_c4_04 test: {other:?}"),
+            };
+            let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+        }
+    });
+
+    let has_primary_handlepins_files = || {
+        fs::read_dir(&dir).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("handlepins")
+        })
+    };
+    let resolved_decoy = xcr_wallet::cli_resolve_account_address_for_seed(
+        decoy_seed.as_bytes(),
+        None,
+        "@bob.xcr",
+        node_addr,
+    )
+    .unwrap();
+    assert_eq!(resolved_decoy, evil_bob);
+    assert!(
+        !primary_pins.exists() && !has_primary_handlepins_files(),
+        "DA-C4-04: decoy handle resolution must NEVER create primary <wallet>.handlepins"
+    );
+
+    // Primary session later resolves `@bob.xcr` cleanly to `real_bob` without TOFU poisoning,
+    // persists its own handle-pin store, and subsequently blocks a key-substitution spoof!
+    serve_real.store(true, Ordering::SeqCst);
+    let resolved_primary = xcr_wallet::cli_resolve_account_address_for_seed(
+        primary_seed.as_bytes(),
+        None,
+        "@bob.xcr",
+        node_addr,
+    )
+    .unwrap();
+    assert_eq!(resolved_primary, real_bob);
+    assert!(
+        primary_pins.exists() || has_primary_handlepins_files(),
+        "primary handle resolution must persist primary handle-pin store"
+    );
+    serve_real.store(false, Ordering::SeqCst);
+    assert!(
+        xcr_wallet::cli_resolve_account_address_for_seed(
+            primary_seed.as_bytes(),
+            None,
+            "@bob.xcr",
+            node_addr,
+        )
+        .is_err(),
+        "primary handle-pin store must block subsequent handle key substitution"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    srv.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn da_c4_05_all_ten_rotated_slh_dsa_256s_wallet_flows_verify_end_to_end() {
+    use xcr_wallet::payments::{PaymentsAction, PaymentsCtx, PaymentsView};
+
+    let dir = fresh_temp_dir("da_c4_05_ten_flows");
+    let now_unix = 1_860_000_000u64;
+    let chain = xcr_wallet::cli_chain();
+
+    // Rotated SLH-DSA-256s owner wallet (Alice) + unrotated counterparty (Bob):
+    let alice_path = dir.join("alice.wallet");
+    let alice_wf = WalletFile::new(&alice_path);
+    save_wallet_seed(&alice_wf, &[0x41u8; 32]).unwrap();
+    let alice_seed_initial = xcr_wallet::load_wallet_seed(&alice_wf).unwrap();
+    let alice_addr = xcr_sdk::account_keypair(&alice_seed_initial).address();
+    let mut alice_slh_kp =
+        account_keypair_for_scheme(&alice_seed_initial, SignatureScheme::SlhDsa256s).unwrap();
+    let alice_slh_pk = alice_slh_kp.public_key();
+    let alice_key_rec = xcr_contracts::key_rotation::KeyRecord {
+        generation: 2,
+        active_pubkey: alice_slh_pk,
+        escape_root: None,
+        escape_signed_only: false,
+    };
+    save_rotated_account_binding(
+        &alice_path,
+        &RotatedAccountBinding {
+            account_address: alice_addr,
+            active_scheme: SignatureScheme::SlhDsa256s,
+            generation: 2,
+        },
+    )
+    .unwrap();
+    let alice_seed = xcr_wallet::load_wallet_seed(&alice_wf).unwrap();
+
+    let bob_path = dir.join("bob.wallet");
+    let bob_wf = WalletFile::new(&bob_path);
+    save_wallet_seed(&bob_wf, &[0x42u8; 32]).unwrap();
+    let bob_seed = xcr_wallet::load_wallet_seed(&bob_wf).unwrap();
+    let bob_kp = xcr_sdk::account_keypair(&bob_seed);
+    let bob_addr = bob_kp.address();
+    let alice_payable = xcr_crypto::format_payable_address(&alice_addr);
+    let bob_payable = xcr_crypto::format_payable_address(&bob_addr);
+
+    let hl = Hash32::from_bytes([0x71; 32]);
+    let offer_id = xcr_sdk::AtomicSwapOffer::compute_id(
+        &chain,
+        &alice_addr,
+        &alice_slh_pk,
+        Amount::from_credits(5).unwrap(),
+        "BTC",
+        "0.001",
+        &hl,
+        3_600,
+        now_unix + 7_200,
+    );
+    let offer_sig = xcr_sdk::sign_self_contained(&mut alice_slh_kp, offer_id.as_bytes());
+    let offer = xcr_sdk::AtomicSwapOffer {
+        offer_id,
+        maker_address: alice_addr,
+        maker_pubkey: alice_slh_pk,
+        xcr_amount: Amount::from_credits(5).unwrap(),
+        counter_asset: "BTC".into(),
+        counter_amount: "0.001".into(),
+        hashlock: hl,
+        timelock_secs: 3_600,
+        expiry_unix: now_unix + 7_200,
+        signature_bytes: offer_sig,
+    };
+    let offer_bytes_bg = offer.to_bytes();
+
+    let mut ep = DatagramEndpoint::bind_loopback(0xc815, Duration::from_millis(50)).unwrap();
+    let node_addr = ep.local_addr();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    let srv = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok((src, pkt)) = ep.recv_packet() else {
+                continue;
+            };
+            let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                continue;
+            };
+            let resp = match req {
+                NodeRpcRequest::GetKeyRecord { account } => NodeRpcResponse::KeyRecordInfo {
+                    account,
+                    record: (account == alice_addr).then_some(alice_key_rec),
+                },
+                NodeRpcRequest::GetDeedsAndEndorsements { .. } => {
+                    NodeRpcResponse::LaneAndDeedSnapshot {
+                        next_lane_seq: 0,
+                        deeds: Vec::new(),
+                        endorsements: Vec::new(),
+                    }
+                }
+                NodeRpcRequest::GetSwapOffers => NodeRpcResponse::SwapOfferList {
+                    offers: vec![offer_bytes_bg.clone()],
+                },
+                NodeRpcRequest::CashOrCancelCheck {
+                    check_id,
+                    actual_amount,
+                    ..
+                }
+                | NodeRpcRequest::CashOrCancelMeteredCheck {
+                    check_id,
+                    actual_amount,
+                    ..
+                } => NodeRpcResponse::ContractReceipt {
+                    accepted: true,
+                    contract_id: check_id,
+                    amount: actual_amount,
+                    new_state_root: Hash32::ZERO,
+                    message: "cashed".into(),
+                },
+                NodeRpcRequest::CancelCancellableSend { send_id, .. } => {
+                    NodeRpcResponse::ContractReceipt {
+                        accepted: true,
+                        contract_id: send_id,
+                        amount: Amount::ZERO,
+                        new_state_root: Hash32::ZERO,
+                        message: "cancelled".into(),
+                    }
+                }
+                other => panic!("unexpected RPC in da_c4_05 test: {other:?}"),
+            };
+            let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+        }
+    });
+
+    // Flow 1 (`session_keys`): issue + parse rotated SLH-DSA-256s limited key URI via `GetKeyRecord`
+    let (_, sess_uri) = xcr_wallet::cli_issue_limited_key(
+        &alice_wf,
+        Amount::from_credits(20).unwrap(),
+        None,
+        now_unix + 86_400,
+        [0x51; 32],
+        node_addr,
+    )
+    .unwrap();
+    let parsed_sess = xcr_wallet::parse_limited_key_uri_for_node(&sess_uri, node_addr).unwrap();
+    assert_eq!(parsed_sess.owner, alice_addr);
+    assert_eq!(parsed_sess.owner_pubkey, alice_slh_pk);
+
+    // Flow 2 (`payments/limited_keys`) & Flow 3 (`family`) are additionally verified in `da_c4_02_tg03`
+    // above; verify `read_issued_keys_in` accepts rotated SLH-DSA-256s grants from disk here too:
+    let alice_ctx = PaymentsCtx {
+        seed: Some(alice_seed),
+        node: node_addr,
+        dir: &dir,
+        network: "practice",
+        now_unix,
+    };
+    let alice_keys = xcr_wallet::rpc_account_keys_for(node_addr, alice_addr).unwrap();
+    let issued_path = xcr_wallet::payments::issued_keys_path(&dir, &alice_addr, "practice");
+    let issued_line = format!(
+        "App\t{}\n",
+        xcr_sdk::hex_encode(&parsed_sess.public_grant().to_bytes())
+    );
+    xcr_sdk::owner_only::write_owner_only_file(&issued_path, issued_line.as_bytes()).unwrap();
+    let loaded_keys = xcr_wallet::payments::read_issued_keys_in(&issued_path, &alice_keys);
+    assert_eq!(loaded_keys.len(), 1);
+    assert_eq!(loaded_keys[0].1.owner, alice_addr);
+
+    // Flow 4 (`merchant_checkout` / `covered_fees`): rotated FeeCoverRequest with weight-scaled fee_cap
+    let mut pview = PaymentsView::default();
+    xcr_wallet::payments::run(
+        PaymentsAction::MakeFeeCoverRequest {
+            to: bob_payable.clone(),
+            amount: Amount::from_credits(3).unwrap(),
+        },
+        &alice_ctx,
+        &mut pview,
+    )
+    .expect("rotated MakeFeeCoverRequest must succeed");
+    let cover_code = pview.fee_cover_request.clone();
+    let parsed_cover =
+        xcr_wallet::payments::read_fee_cover_code_for_node(&cover_code, now_unix, node_addr)
+            .expect("rotated SLH-DSA-256s FeeCoverRequest must verify via GetKeyRecord");
+    assert_eq!(parsed_cover.grant.owner, alice_addr);
+    assert!(
+        parsed_cover.fee_cap.bits() > xcr_sdk::merchant_checkout::DEFAULT_FEE_COVER_CAP_BITS,
+        "rotated SLH-DSA-256s FeeCoverRequest must carry weight-scaled fee_cap, got {}",
+        parsed_cover.fee_cap.bits()
+    );
+
+    // Flow 5 (`payments/presigned`): prepare with weight-scaled fee + sign + verify rotated SLH-DSA-256s
+    xcr_wallet::payments::run(
+        PaymentsAction::PreparePresigned {
+            from: alice_payable.clone(),
+            to: bob_payable.clone(),
+            amount: Amount::from_credits(4).unwrap(),
+        },
+        &alice_ctx,
+        &mut pview,
+    )
+    .expect("rotated PreparePresigned must succeed");
+    let unsigned_uri = pview.presigned_unsigned.clone();
+    xcr_wallet::payments::run(
+        PaymentsAction::SignPresigned {
+            unsigned: unsigned_uri,
+        },
+        &alice_ctx,
+        &mut pview,
+    )
+    .expect("rotated SignPresigned must succeed");
+    let signed_uri = pview.presigned_signed.clone();
+    let parsed_pre = xcr_wallet::payments::read_presigned_signed_for_node(&signed_uri, node_addr)
+        .expect("rotated SLH-DSA-256s SignedPresignedTransfer must verify via GetKeyRecord");
+    assert_eq!(parsed_pre.transfer.sender, alice_addr);
+    assert_eq!(parsed_pre.pubkey, alice_slh_pk);
+    assert!(parsed_pre.sig.len() > 20_000);
+
+    // Flow 6 (`cheques`): rotated SLH-DSA-256s cheque issued by Alice and cashed by Bob
+    let (_, check_uri) = xcr_wallet::cli_check_issue(
+        &alice_wf,
+        &bob_payable,
+        Amount::from_credits(8).unwrap(),
+        now_unix + 86_400,
+        [0x61; 16],
+        node_addr,
+    )
+    .unwrap();
+    let cash_resp = xcr_wallet::cli_check_cash(
+        &bob_wf,
+        &check_uri,
+        Amount::from_credits(5).unwrap(),
+        node_addr,
+    )
+    .expect("rotated SLH-DSA-256s cheque must cash cleanly");
+    assert!(matches!(
+        cash_resp,
+        NodeRpcResponse::ContractReceipt { accepted: true, .. }
+    ));
+
+    // Flow 7 (`metered_cheques`): rotated SLH-DSA-256s metered cheque + reading + cash + error wording
+    let (_, meter_uri) = xcr_wallet::cli_metered_check_issue(
+        &alice_wf,
+        &bob_payable,
+        Amount::from_credits(10).unwrap(),
+        now_unix + 86_400,
+        node_addr,
+    )
+    .unwrap();
+    let (reading, _) = xcr_wallet::cli_metered_check_reading(
+        &alice_wf,
+        &meter_uri,
+        Amount::from_credits(4).unwrap(),
+    )
+    .unwrap();
+    // Over-reading cash error must clearly report "above the latest meter reading" (`metered_checks_daemon:300`)
+    let over_err = xcr_wallet::cli_metered_check_cash(
+        &bob_wf,
+        &meter_uri,
+        &reading.to_uri(),
+        Some(Amount::from_credits(6).unwrap()),
+        node_addr,
+    )
+    .unwrap_err();
+    assert!(
+        over_err
+            .to_string()
+            .contains("above the latest meter reading"),
+        "over_err={over_err}"
+    );
+    let mcash_resp = xcr_wallet::cli_metered_check_cash(
+        &bob_wf,
+        &meter_uri,
+        &reading.to_uri(),
+        Some(Amount::from_credits(4).unwrap()),
+        node_addr,
+    )
+    .expect("rotated SLH-DSA-256s metered cheque must cash cleanly");
+    assert!(matches!(
+        mcash_resp,
+        NodeRpcResponse::ContractReceipt { accepted: true, .. }
+    ));
+
+    // Flow 8 (`atomic_swaps` / `htlc`): rotated SLH-DSA-256s maker swap offer lists cleanly via RPC
+    let listed_offers = xcr_wallet::cli_list_swap_offers(node_addr)
+        .expect("rotated SLH-DSA-256s swap offer must verify via GetKeyRecord");
+    assert_eq!(listed_offers.len(), 1);
+    assert_eq!(listed_offers[0].maker_address, alice_addr);
+
+    // Flow 9 (`offline/relay`): rotated SLH-DSA-256s `ParallelLanePay` relay code verifies via node
+    let lane_fee = Amount::from_credits(1).unwrap();
+    let lane_digest = xcr_sdk::parallel_lane_pay_digest(
+        &chain,
+        &alice_addr,
+        &bob_addr,
+        1,
+        0,
+        Amount::from_credits(2).unwrap(),
+        lane_fee,
+    );
+    let lane_sig = xcr_sdk::sign_self_contained(&mut alice_slh_kp, lane_digest.as_bytes());
+    let lane_req = NodeRpcRequest::ParallelLanePay {
+        tx_id: lane_digest,
+        sender: alice_addr,
+        sender_pubkey: alice_slh_pk,
+        lane_id: 1,
+        lane_seq: 0,
+        recipient: bob_addr,
+        amount: Amount::from_credits(2).unwrap(),
+        fee: lane_fee,
+        signature_bytes: lane_sig,
+    };
+    let rcode = xcr_wallet::offline::relay_code(&lane_req);
+    let parsed_relay = xcr_wallet::offline::read_relay_code_for_node(&rcode, node_addr)
+        .expect("rotated SLH-DSA-256s ParallelLanePay relay code must verify via GetKeyRecord");
+    assert_eq!(parsed_relay.from, alice_addr);
+
+    // Flow 10 (`recipient_shield::UndoCode`): rotated SLH-DSA-256s undo code verifies & cancels
+    let send_id = Hash32::from_bytes([0x81; 32]);
+    let undo_text = xcr_wallet::recipient_shield::undo_code_for(&alice_seed, &send_id);
+    let undo_msg = xcr_wallet::recipient_shield::undo_with_code(&undo_text, node_addr)
+        .expect("rotated SLH-DSA-256s UndoCode must verify via GetKeyRecord and cancel");
+    assert!(!undo_msg.is_empty());
+
+    stop.store(true, Ordering::Relaxed);
+    srv.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}

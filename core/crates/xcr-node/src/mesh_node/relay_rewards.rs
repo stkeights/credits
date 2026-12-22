@@ -438,6 +438,16 @@ impl RelayBook {
         &self.bundles_by_root
     }
 
+    #[cfg(test)]
+    pub(super) fn insert_bundle_for_test(
+        &mut self,
+        relay: Address,
+        root: Hash32,
+        receipts: Vec<SignedRelayReceipt>,
+    ) {
+        self.bundles_by_root.insert((relay, root), receipts);
+    }
+
     /// Collects all verified receipts required by `commitments` (`(relay_node, packets, root)`).
     /// Returns `None` if any commitment's verified bundle is not currently held locally.
     pub(super) fn collect_receipts_for_commitments(
@@ -539,7 +549,7 @@ impl NodeState {
                 return Some(b.clone());
             }
         }
-        self.durability.seal_chain.bundles.get(receiver).cloned()
+        self.durability.seal_chain.get_bundle(receiver)
     }
 
     /// Collects ONLY the receiver `HybridKeyBundle`s referenced by `receipts` (avoiding `O(|all
@@ -1054,7 +1064,9 @@ impl NodeState {
     }
 
     /// Prepares the relay portion of a newly proposed seal:
-    /// 1. Filters out any `EdgeRelay` share whose verified bundle is not held locally.
+    /// 1. Filters out any `EdgeRelay` share whose verified bundle is not held locally OR whose
+    ///    author is not consensus-eligible (`DA-P3-1`: active committee / `eligible_relays` or
+    ///    backed by a `CpuVm`/`RecursiveZkState` share author/reward in `shares`).
     /// 2. Computes `SealRelayRef` (`receipt_bundle_digest`, `confirm_ms`, `relay_count`).
     /// 3. Remembers and broadcasts the included `RelayReceiptBundle`s so peers have them ready.
     pub(super) fn prepare_seal_relay_ref(
@@ -1066,9 +1078,24 @@ impl NodeState {
         self.consensus
             .relay_book
             .restore_relay_share_meta(&self.consensus.share_dag, &mut self.consensus.share_meta);
+        let mut eligible_relays = self
+            .eligible_edge_relays_for_epoch(epoch)
+            .unwrap_or_default();
+        for (sh, _, _) in shares.iter() {
+            if matches!(
+                sh.work,
+                WorkProof::CpuVm { .. } | WorkProof::RecursiveZkState { .. }
+            ) {
+                eligible_relays.insert(sh.author);
+                if let Some(rew_addr) = sh.reward {
+                    eligible_relays.insert(rew_addr);
+                }
+            }
+        }
         shares.retain(|(sh, _, _)| match sh.work {
             WorkProof::EdgeRelay { receipt_root, .. } => {
                 receipt_root != Hash32::ZERO
+                    && eligible_relays.contains(&sh.author)
                     && self
                         .consensus
                         .relay_book

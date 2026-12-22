@@ -57,13 +57,11 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use xcr_crypto::{
-    AgilePeerIdentity, AuthenticatedAgilePeer, AuthenticatedPeer, HandshakeAuth,
-    HandshakeAuthError, HandshakeAuthV4, HandshakeInit, HandshakeInitV4, HandshakeResp,
-    HandshakeRespV4, PeerIdentity, ResponderHandshake, ResponderHandshakeV4, SessionCipher,
+    AgilePeerIdentity, AuthenticatedAgilePeer, AuthenticatedPeer, HandshakeAuth, HandshakeAuthV4,
+    HandshakeInit, HandshakeInitV4, HandshakeResp, HandshakeRespV4, PeerIdentity,
+    ResponderHandshake, ResponderHandshakeV4, SessionCipher,
 };
 use xcr_primitives::Hash32;
-use xcr_secrets::Zeroizing;
-use xcr_wire_protocol::p2p::P2pHandshakePacket;
 use xcr_wire_protocol::transport_frame::{
     handshake_source_bucket, inbound_handshake_init_id, inbound_handshake_v4_id,
 };
@@ -74,6 +72,10 @@ pub use xcr_crypto::{
     DEFAULT_V4_SUPPORTED_SUITES, HANDSHAKE_VERSION_V4, InitiatorHandshakeV4, KemSuiteId,
     SUITE_V4_MLKEM768_HYBRID65, SUITE_V4_MLKEM768_SLHDSA256S, SUITE_V4_MLKEM1024_HYBRID87,
     SUITE_V4_MLKEM1024_SLHDSA256S, VersionedKemEnvelope,
+};
+pub use xcr_wire_protocol::p2p::{
+    HANDSHAKE_V4_TAG_INIT, HANDSHAKE_V4_TAG_INITIATOR_AUTH, HANDSHAKE_V4_TAG_RESP,
+    HANDSHAKE_V4_TAG_RESPONDER_AUTH, HandshakePacketV4, NegotiatedHandshakePacket,
 };
 
 /// Most inbound handshakes waiting for their flight 3 at once (about 1.3 KB each).
@@ -88,10 +90,6 @@ pub const INBOUND_HANDSHAKE_TTL: Duration = Duration::from_secs(3);
 /// Extended TTL (`15s`) for V4 inbound handshakes negotiating `SLH-DSA-256s` (`~30 KiB`
 /// signatures / multi-datagram WAN Flight 3, `S7`) so slow CPUs and WAN jitter never time out.
 pub const INBOUND_HANDSHAKE_TTL_SLH_DSA: Duration = Duration::from_secs(15);
-/// Maximum invalid full-size V4 Flight 3 (`NotForThisHandshake`) attempts tolerated per pending
-/// handshake entry before excess forged attempts are dropped immediately in `O(1)` without
-/// re-running X25519 + ML-KEM encapsulation (`RB2-H04`).
-pub const MAX_V4_INVALID_AUTH_ATTEMPTS: u8 = 4;
 
 /// Returns the suite-aware inbound handshake TTL (`15s` for `SLH-DSA-256s` V4 suites, `3s` for
 /// fast Hybrid ML-DSA-65/87 suites, `S7`).
@@ -109,98 +107,13 @@ pub const fn inbound_handshake_ttl_for_v4_suite(chosen_suite: u8) -> Duration {
 /// Minimum valid `HandshakeAuthV4::ciphertext` byte length for each negotiated V4 suite.
 ///
 /// Rejects undersized single-datagram UDP spoofs (e.g. 156-byte forged `InitiatorAuth` packets)
-/// in `O(1)` before consuming `PendingV4::state` or re-running ML-KEM-1024 encapsulation.
+/// in `O(1)` before AEAD decryption or key-confirmation checks.
 const fn min_v4_auth_ciphertext_len(chosen_suite: u8) -> usize {
     match chosen_suite {
         SUITE_V4_MLKEM768_SLHDSA256S | SUITE_V4_MLKEM1024_SLHDSA256S => 29_900,
         SUITE_V4_MLKEM1024_HYBRID87 => 7_000,
         SUITE_V4_MLKEM768_HYBRID65 => 5_000,
         _ => 5_000,
-    }
-}
-
-/// Wire tags for additive Handshake V4 flights (`16..=19`, strictly disjoint from V3 tags
-/// `3, 5, 6, 7, 8` and retired tags `1, 2, 4`, `[E-04]`).
-pub const HANDSHAKE_V4_TAG_INIT: u8 = 16;
-pub const HANDSHAKE_V4_TAG_RESP: u8 = 17;
-pub const HANDSHAKE_V4_TAG_INITIATOR_AUTH: u8 = 18;
-pub const HANDSHAKE_V4_TAG_RESPONDER_AUTH: u8 = 19;
-
-/// Unencrypted outer Handshake V4 packets (`SLH-DSA-256s` `0x07` + versioned KEMs `ML-KEM-768` /
-/// `ML-KEM-1024`, `[E-04]`), carried on `ChannelTag::P2pHandshake` alongside V3 during negotiation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HandshakePacketV4 {
-    Init {
-        cookie: [u8; 8],
-        init: HandshakeInitV4,
-    },
-    Resp(HandshakeRespV4),
-    InitiatorAuth(HandshakeAuthV4),
-    ResponderAuth(HandshakeAuthV4),
-}
-
-impl HandshakePacketV4 {
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        let (tag, raw) = match self {
-            Self::Init { cookie, init } => (
-                HANDSHAKE_V4_TAG_INIT,
-                [&cookie[..], &init.to_bytes()].concat(),
-            ),
-            Self::Resp(resp) => (HANDSHAKE_V4_TAG_RESP, resp.to_bytes()),
-            Self::InitiatorAuth(auth) => (HANDSHAKE_V4_TAG_INITIATOR_AUTH, auth.to_bytes()),
-            Self::ResponderAuth(auth) => (HANDSHAKE_V4_TAG_RESPONDER_AUTH, auth.to_bytes()),
-        };
-        let mut out = Vec::with_capacity(1 + raw.len());
-        out.push(tag);
-        out.extend_from_slice(&raw);
-        out
-    }
-
-    #[must_use]
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let &tag = bytes.first()?;
-        let body = &bytes[1..];
-        match tag {
-            HANDSHAKE_V4_TAG_INIT if body.len() > 8 => Some(Self::Init {
-                cookie: body[..8].try_into().ok()?,
-                init: HandshakeInitV4::from_bytes(&body[8..])?,
-            }),
-            HANDSHAKE_V4_TAG_RESP => Some(Self::Resp(HandshakeRespV4::from_bytes(body)?)),
-            HANDSHAKE_V4_TAG_INITIATOR_AUTH => {
-                Some(Self::InitiatorAuth(HandshakeAuthV4::from_bytes(body)?))
-            }
-            HANDSHAKE_V4_TAG_RESPONDER_AUTH => {
-                Some(Self::ResponderAuth(HandshakeAuthV4::from_bytes(body)?))
-            }
-            _ => None,
-        }
-    }
-}
-
-/// Unified handshake packet supporting backwards-compatible V3 and post-lattice agile V4
-/// (`SLH-DSA-256s` + versioned KEMs) on the same `ChannelTag::P2pHandshake` wire channel (`[E-04]`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NegotiatedHandshakePacket {
-    V3(P2pHandshakePacket),
-    V4(HandshakePacketV4),
-}
-
-impl NegotiatedHandshakePacket {
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        match self {
-            Self::V3(pkt) => pkt.encode(),
-            Self::V4(pkt) => pkt.encode(),
-        }
-    }
-
-    #[must_use]
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if let Some(v3) = P2pHandshakePacket::decode(bytes) {
-            return Some(Self::V3(v3));
-        }
-        HandshakePacketV4::decode(bytes).map(Self::V4)
     }
 }
 
@@ -213,13 +126,10 @@ struct Pending {
 }
 
 struct PendingV4 {
-    state: Option<ResponderHandshakeV4>,
-    init: HandshakeInitV4,
-    ephemeral_entropy: Zeroizing<[u8; 32]>,
+    state: ResponderHandshakeV4,
     init_id: Hash32,
     resp: HandshakeRespV4,
     started: Instant,
-    invalid_auth_attempts: u8,
 }
 
 impl PendingV4 {
@@ -235,7 +145,6 @@ pub struct InboundHandshakes {
     network_id: Hash32,
     pending: HashMap<SocketAddr, Pending>,
     pending_v4: HashMap<SocketAddr, PendingV4>,
-    v4_reencap_count: u64,
 }
 
 impl InboundHandshakes {
@@ -246,13 +155,7 @@ impl InboundHandshakes {
             network_id,
             pending: HashMap::new(),
             pending_v4: HashMap::new(),
-            v4_reencap_count: 0,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn v4_reencap_count(&self) -> u64 {
-        self.v4_reencap_count
     }
 
     /// The network this node hands out and accepts handshakes for.
@@ -459,35 +362,25 @@ impl InboundHandshakes {
         self.pending_v4.insert(
             src,
             PendingV4 {
-                state: Some(state),
-                init: init.clone(),
-                ephemeral_entropy: Zeroizing::new(*ephemeral_entropy),
+                state,
                 init_id,
                 resp: resp.clone(),
                 started: now,
-                invalid_auth_attempts: 0,
             },
         );
         Some(resp)
     }
 
-    /// V4 Flight 3 from `src` (`[E-04]`): verifies AEAD key confirmation + agile PQ identity proof
-    /// (including `SLH-DSA-256s` `0x07`), returning `(SessionCipher, HandshakeAuthV4,
-    /// AuthenticatedAgilePeer)`.
+    /// V4 Flight 3 from `src` (`[E-04]`, `DA-C2-04`): verifies AEAD key confirmation via
+    /// non-consuming [`ResponderHandshakeV4::confirms`] BEFORE consuming `pending.state` and
+    /// verifying the initiator's agile PQ identity proof (including `SLH-DSA-256s` `0x07`),
+    /// returning `(SessionCipher, HandshakeAuthV4, AuthenticatedAgilePeer)`.
     ///
-    /// A forged, stale, or mismatched Flight 3 (`HandshakeAuthError::NotForThisHandshake`)
-    /// leaves the pending V4 handshake untouched in `self.pending_v4` so an off-path single-packet
-    /// spoof can never abort an honest initiator's V4 handshake; only a confirmed-key bad identity
-    /// proof (`BadProof`) or a completed handshake removes the entry.
-    ///
-    /// Anti-DoS (`RB2-H04`):
-    /// 1. Rejects any undersized/oversized `auth.ciphertext` for the negotiated suite in `O(1)`
-    ///    BEFORE consuming `pending.state` or counting against `invalid_auth_attempts`, so
-    ///    156-byte single-datagram UDP spoofs NEVER trigger X25519/ML-KEM-1024 re-encapsulation
-    ///    and NEVER consume `pending.state`.
-    /// 2. Caps full-size invalid `NotForThisHandshake` attempts per `pending_v4` entry at
-    ///    [`MAX_V4_INVALID_AUTH_ATTEMPTS`] (`4`), dropping excess forged full-size attempts in
-    ///    `O(1)` without re-encapsulating.
+    /// A forged, stale, undersized, or mismatched Flight 3 leaves `self.pending_v4` untouched
+    /// without re-running KEM encapsulation and without any lockout counter, so spoofed `AuthV4`
+    /// packets can NEVER destroy a live responder handshake state and legitimate retries under
+    /// packet loss always succeed; only a confirmed-key bad identity proof or a completed
+    /// handshake removes the entry.
     pub fn on_auth_v4(
         &mut self,
         local: &AgilePeerIdentity,
@@ -500,50 +393,20 @@ impl InboundHandshakes {
             self.pending_v4.remove(&src);
             return None;
         }
-        let state = {
-            let pending = self.pending_v4.get_mut(&src)?;
+        {
+            let pending = self.pending_v4.get(&src)?;
             let min_ct_len = min_v4_auth_ciphertext_len(pending.resp.chosen_suite);
             if auth.ciphertext.len() < min_ct_len
                 || auth.ciphertext.len() > HandshakeAuthV4::MAX_WIRE_LEN
             {
                 return None;
             }
-            if pending.invalid_auth_attempts >= MAX_V4_INVALID_AUTH_ATTEMPTS {
+            if !pending.state.confirms(auth) {
                 return None;
             }
-            match pending.state.take() {
-                Some(s) => s,
-                None => {
-                    self.v4_reencap_count = self.v4_reencap_count.saturating_add(1);
-                    let (rebuilt, resp_check) = ResponderHandshakeV4::accept_with_entropy(
-                        local,
-                        &self.network_id,
-                        &pending.init,
-                        &pending.ephemeral_entropy,
-                    )?;
-                    if resp_check != pending.resp {
-                        return None;
-                    }
-                    rebuilt
-                }
-            }
-        };
-        match state.finish(local, auth) {
-            Ok(done) => {
-                self.pending_v4.remove(&src);
-                Some(done)
-            }
-            Err(HandshakeAuthError::NotForThisHandshake) => {
-                if let Some(pending) = self.pending_v4.get_mut(&src) {
-                    pending.invalid_auth_attempts = pending.invalid_auth_attempts.saturating_add(1);
-                }
-                None
-            }
-            Err(HandshakeAuthError::BadProof) => {
-                self.pending_v4.remove(&src);
-                None
-            }
         }
+        let pending = self.pending_v4.remove(&src)?;
+        pending.state.finish(local, auth).ok()
     }
 
     fn make_room_v4(&mut self, src: SocketAddr) {
@@ -1331,10 +1194,8 @@ mod tests {
             .on_init_v4(&bob, alice_addr, &a_init, &[0x52; 32], now)
             .unwrap();
         let a_flight3 = a_state.answer(&alice, &a_resp).unwrap();
-        assert_eq!(inbound.v4_reencap_count(), 0);
 
-        // 2. Flood 50 forged 156-byte UDP `InitiatorAuth` packets (137-byte ciphertext + 19-byte
-        //    framing = 156 bytes on the wire) against Alice's pending_v4 entry.
+        // 2. Flood 50 forged 156-byte UDP `InitiatorAuth` packets against Alice's pending_v4 entry.
         for i in 0..50u8 {
             let forged_156 = HandshakeAuthV4 {
                 ciphertext: vec![i.wrapping_mul(17); 137],
@@ -1347,19 +1208,13 @@ mod tests {
                     .is_none()
             );
         }
-        assert_eq!(
-            inbound.v4_reencap_count(),
-            0,
-            "50 forged 156-byte V4 Flight 3 packets MUST trigger ZERO ML-KEM re-encapsulations"
-        );
         assert!(inbound.contains_v4(&alice_addr, now));
 
-        // 3. Honest Flight 3 STILL succeeds cleanly with ZERO re-encapsulations!
+        // 3. Honest Flight 3 STILL succeeds cleanly!
         let (mut bob_cipher, a_flight4, seen_alice) = inbound
             .on_auth_v4(&bob, alice_addr, &a_flight3, now)
             .expect("honest V4 Flight 3 must succeed after 50 forged 156-byte spoofs");
         assert_eq!(seen_alice.address(), alice.address());
-        assert_eq!(inbound.v4_reencap_count(), 0);
         let (mut alice_cipher, seen_bob) = a_state.finish(&alice, &a_flight4).unwrap();
         assert_eq!(seen_bob.address(), bob.address());
         assert_eq!(
@@ -1367,9 +1222,10 @@ mod tests {
             b"rb2-h04-ok"
         );
 
-        // 4. Even 50 forged FULL-SIZE (~30 KiB) `InitiatorAuth` packets against one pending_v4
-        //    entry MUST hit `MAX_V4_INVALID_AUTH_ATTEMPTS` and stop re-encapsulating in O(1)!
-        let (_, p2_init) = InitiatorHandshakeV4::start_with_entropy(
+        // 4. `DA-C2-04`: Even 50 forged FULL-SIZE (~30 KiB) `InitiatorAuth` packets against one
+        //    pending_v4 entry use non-consuming `state.confirms(auth)` with ZERO lockout and ZERO
+        //    re-encapsulation — so the honest peer's real Flight 3 STILL completes cleanly!
+        let (mut p2_state, p2_init) = InitiatorHandshakeV4::start_with_entropy(
             &alice,
             &net_id,
             KemSuiteId::X25519MlKem1024Shake256,
@@ -1377,9 +1233,10 @@ mod tests {
             &[0x61; 32],
         )
         .unwrap();
-        let _ = inbound
+        let p2_resp = inbound
             .on_init_v4(&bob, peer2_addr, &p2_init, &[0x62; 32], now)
             .unwrap();
+        let p2_flight3 = p2_state.answer(&alice, &p2_resp).unwrap();
         let mut forged_full = a_flight3;
         for i in 0..50u8 {
             forged_full.tag[0] ^= i.wrapping_add(1);
@@ -1388,12 +1245,21 @@ mod tests {
                     .on_auth_v4(&bob, peer2_addr, &forged_full, now)
                     .is_none()
             );
+            assert!(
+                inbound.contains_v4(&peer2_addr, now),
+                "forged full-size AuthV4 #{i} must never destroy or lock out pending_v4"
+            );
         }
-        assert!(
-            inbound.v4_reencap_count() < u64::from(MAX_V4_INVALID_AUTH_ATTEMPTS),
-            "full-size forged flood must cap ML-KEM re-encapsulations at < MAX_V4_INVALID_AUTH_ATTEMPTS ({}), got {}",
-            MAX_V4_INVALID_AUTH_ATTEMPTS,
-            inbound.v4_reencap_count()
+        let (mut p2_bob_cipher, p2_flight4, seen_p2) = inbound
+            .on_auth_v4(&bob, peer2_addr, &p2_flight3, now)
+            .expect("legitimate V4 Flight 3 must still complete after 50 forged full-size spoofs");
+        assert_eq!(seen_p2.address(), alice.address());
+        let (mut p2_alice_cipher, _) = p2_state.finish(&alice, &p2_flight4).unwrap();
+        assert_eq!(
+            p2_bob_cipher
+                .open(&p2_alice_cipher.seal(b"da-c2-04-no-lockout"))
+                .unwrap(),
+            b"da-c2-04-no-lockout"
         );
     }
 
@@ -1544,6 +1410,301 @@ mod tests {
         assert!(
             inbound.contains(&honest_addr, t0 + Duration::from_millis(100)),
             "honest peer in distinct subnet must survive single-subnet V3 handshake flood"
+        );
+    }
+
+    #[test]
+    fn da_c2_tg3_v4_hostile_decode_never_panics() {
+        use crate::wire_test_kit::{XorShift, assert_never_panics, hostile_variants, length_bombs};
+        use xcr_crypto::{AgilePeerIdentity, SignatureScheme};
+
+        let mut rng = XorShift::new(0xdac2_0003);
+        let alice = AgilePeerIdentity::from_seed_with_scheme(
+            [0xa8; 32],
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+        )
+        .unwrap();
+        let bob = AgilePeerIdentity::from_seed_with_scheme(
+            [0xb8; 32],
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+        )
+        .unwrap();
+        let (mut st, init) = InitiatorHandshakeV4::start_with_entropy(
+            &alice,
+            &net(),
+            KemSuiteId::X25519MlKem768,
+            DEFAULT_V4_SUPPORTED_SUITES,
+            &[0x19; 32],
+        )
+        .unwrap();
+        let (resp_state, resp) =
+            ResponderHandshakeV4::accept_with_entropy(&bob, &net(), &init, &[0x29; 32]).unwrap();
+        let auth_i = st.answer(&alice, &resp).unwrap();
+        let (_, auth_r, _) = resp_state.finish(&bob, &auth_i).unwrap();
+
+        let flights = [
+            HandshakePacketV4::Init {
+                cookie: [0xc1; 8],
+                init,
+            },
+            HandshakePacketV4::Resp(resp),
+            HandshakePacketV4::InitiatorAuth(auth_i),
+            HandshakePacketV4::ResponderAuth(auth_r),
+        ];
+        for flight in &flights {
+            let valid = flight.encode();
+            assert_eq!(HandshakePacketV4::decode(&valid).as_ref(), Some(flight));
+            assert_eq!(
+                NegotiatedHandshakePacket::decode(&valid),
+                Some(NegotiatedHandshakePacket::V4(flight.clone()))
+            );
+            let inputs: Vec<Vec<u8>> = hostile_variants(&mut rng, &valid, 1_500)
+                .chain(length_bombs(&valid))
+                .collect();
+            assert_never_panics(
+                "HandshakePacketV4",
+                inputs.clone(),
+                HandshakePacketV4::decode,
+            );
+            assert_never_panics(
+                "NegotiatedHandshakePacket",
+                inputs,
+                NegotiatedHandshakePacket::decode,
+            );
+        }
+        // Retired V1 / uncookied tags never decode as V4 or NegotiatedHandshakePacket.
+        for tag in P2pHandshakePacket::RETIRED_TAGS {
+            assert!(NegotiatedHandshakePacket::decode(&[tag, 0, 1, 2, 3, 4]).is_none());
+        }
+    }
+
+    #[test]
+    fn da_c2_tg3_v4_downgrade_tamper_rejected() {
+        use xcr_crypto::{AgilePeerIdentity, SignatureScheme};
+
+        let net_id = net();
+        let alice = AgilePeerIdentity::from_seed_with_scheme(
+            [0xa9; 32],
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+        )
+        .unwrap();
+        let bob = AgilePeerIdentity::from_seed_with_scheme(
+            [0xb9; 32],
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+        )
+        .unwrap();
+        let alice_addr = addr(40, 9501);
+        let now = Instant::now();
+        let mut inbound = InboundHandshakes::new(net_id);
+
+        // Alice offers full `DEFAULT_V4_SUPPORTED_SUITES`.
+        let (mut init_state, mut tampered_init) = InitiatorHandshakeV4::start_with_entropy(
+            &alice,
+            &net_id,
+            KemSuiteId::X25519MlKem768,
+            DEFAULT_V4_SUPPORTED_SUITES,
+            &[0x31; 32],
+        )
+        .unwrap();
+
+        // MITM alters `supported_suites` bitmask on the wire before Bob receives Flight 1!
+        let orig_suites = tampered_init.supported_suites;
+        tampered_init.supported_suites = orig_suites | DEFAULT_V4_SUPPORTED_SUITES;
+        if tampered_init.supported_suites == orig_suites {
+            tampered_init.supported_suites ^= 1u16 << 15;
+        }
+        assert_ne!(tampered_init.supported_suites, orig_suites);
+        let bob_resp = inbound
+            .on_init_v4(&bob, alice_addr, &tampered_init, &[0x32; 32], now)
+            .expect("responder accepts downgraded syntax");
+
+        // Alice answers Bob's Flight 2 using her REAL (un-tampered) transcript, so Bob's
+        // transcript diverges -> `on_auth_v4` MUST reject the downgrade tamper!
+        let alice_auth = init_state.answer(&alice, &bob_resp).unwrap();
+        assert!(
+            inbound
+                .on_auth_v4(&bob, alice_addr, &alice_auth, now)
+                .is_none(),
+            "V4 suite-bitmask downgrade tamper MUST fail transcript confirmation"
+        );
+
+        // Also test MITM tampering `chosen_suite` in Flight 2 (`Resp`) on the wire:
+        let (mut init_state2, init2) = InitiatorHandshakeV4::start_with_entropy(
+            &alice,
+            &net_id,
+            KemSuiteId::X25519MlKem768,
+            DEFAULT_V4_SUPPORTED_SUITES,
+            &[0x33; 32],
+        )
+        .unwrap();
+        let mut bob_resp2 = inbound
+            .on_init_v4(&bob, addr(41, 9501), &init2, &[0x34; 32], now)
+            .unwrap();
+        bob_resp2.chosen_suite = SUITE_V4_MLKEM1024_HYBRID87;
+        // Initiator rejects mismatched/unsupported suite OR responder rejects mismatched transcript.
+        if let Some(auth2) = init_state2.answer(&alice, &bob_resp2) {
+            assert!(
+                inbound
+                    .on_auth_v4(&bob, addr(41, 9501), &auth2, now)
+                    .is_none(),
+                "tampered Resp.chosen_suite MUST never complete V4 handshake"
+            );
+        }
+    }
+
+    #[test]
+    fn da_c2_tg3_make_room_v4_flood_enforces_ip_subnet_and_global_caps() {
+        use xcr_crypto::{AgilePeerIdentity, SignatureScheme};
+
+        let net_id = net();
+        let bob = AgilePeerIdentity::from_seed_with_scheme(
+            [0xc0; 32],
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+        )
+        .unwrap();
+        let honest = AgilePeerIdentity::from_seed_with_scheme(
+            [0xc1; 32],
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+        )
+        .unwrap();
+        let (_, init) = InitiatorHandshakeV4::start_with_entropy(
+            &honest,
+            &net_id,
+            KemSuiteId::X25519MlKem768,
+            DEFAULT_V4_SUPPORTED_SUITES,
+            &[0x11; 32],
+        )
+        .unwrap();
+        let t0 = Instant::now();
+
+        // 1. Per-IP cap (`MAX_INBOUND_HANDSHAKES_PER_IP = 8`) evicts oldest ports from same IP.
+        let mut inbound = InboundHandshakes::new(net_id);
+        for port in 0..20u16 {
+            let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(44, 10, 1, 5)), 10_000 + port);
+            let ts = t0 + Duration::from_millis(u64::from(port));
+            assert!(
+                inbound
+                    .on_init_v4(&bob, src, &init, &[port as u8; 32], ts)
+                    .is_some()
+            );
+            assert!(inbound.len_v4() <= MAX_INBOUND_HANDSHAKES_PER_IP);
+        }
+        assert_eq!(inbound.len_v4(), MAX_INBOUND_HANDSHAKES_PER_IP);
+        assert!(!inbound.contains_v4(
+            &SocketAddr::new(IpAddr::V4(Ipv4Addr::new(44, 10, 1, 5)), 10_000),
+            t0 + Duration::from_millis(20)
+        ));
+
+        // 2. Per-`/24` subnet cap (`MAX_INBOUND_HANDSHAKES_PER_SUBNET = 16`) spares honest peer
+        //    in a distinct `/24`.
+        let mut inbound = InboundHandshakes::new(net_id);
+        let honest_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(44, 20, 200, 1)), 9501);
+        assert!(
+            inbound
+                .on_init_v4(&bob, honest_addr, &init, &[0xaa; 32], t0)
+                .is_some()
+        );
+        for host in 1..=(MAX_INBOUND_HANDSHAKES_PER_SUBNET as u8 + 16) {
+            let attacker = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(44, 20, 100, host)), 9501);
+            let ts = t0 + Duration::from_millis(u64::from(host));
+            assert!(
+                inbound
+                    .on_init_v4(&bob, attacker, &init, &[host; 32], ts)
+                    .is_some()
+            );
+        }
+        let in_attacker_sub = inbound
+            .pending_v4
+            .keys()
+            .filter(|a| subnet_bucket(&a.ip()) == SubnetBucket::V4Slash24([44, 20, 100]))
+            .count();
+        assert_eq!(in_attacker_sub, MAX_INBOUND_HANDSHAKES_PER_SUBNET);
+        assert!(inbound.contains_v4(&honest_addr, t0 + Duration::from_millis(100)));
+
+        // 3. Global cap (`MAX_INBOUND_HANDSHAKES = 1,024`) across distinct `/24`s never overflows.
+        let mut inbound = InboundHandshakes::new(net_id);
+        for i in 0..(MAX_INBOUND_HANDSHAKES as u32 + 64) {
+            let src = SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(
+                    45,
+                    ((i >> 8) & 0xff) as u8,
+                    (i & 0xff) as u8,
+                    1,
+                )),
+                9501,
+            );
+            let ts = t0 + Duration::from_micros(u64::from(i));
+            assert!(
+                inbound
+                    .on_init_v4(&bob, src, &init, &[i as u8; 32], ts)
+                    .is_some()
+            );
+            assert!(inbound.len_v4() <= MAX_INBOUND_HANDSHAKES);
+        }
+        assert_eq!(inbound.len_v4(), MAX_INBOUND_HANDSHAKES);
+    }
+
+    #[test]
+    fn da_c2_tg3_spoofed_auth_v4_flood_never_breaks_legitimate_completion() {
+        use xcr_crypto::{AgilePeerIdentity, SignatureScheme};
+
+        let net_id = net();
+        let alice = AgilePeerIdentity::from_seed_with_scheme(
+            [0xd5; 32],
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+        )
+        .unwrap();
+        let bob = AgilePeerIdentity::from_seed_with_scheme(
+            [0xd6; 32],
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+        )
+        .unwrap();
+        let alice_addr = addr(45, 9501);
+        let now = Instant::now();
+        let mut inbound = InboundHandshakes::new(net_id);
+
+        let (mut a_state, a_init) = InitiatorHandshakeV4::start_with_entropy(
+            &alice,
+            &net_id,
+            KemSuiteId::X25519MlKem768,
+            DEFAULT_V4_SUPPORTED_SUITES,
+            &[0x81; 32],
+        )
+        .unwrap();
+        let a_resp = inbound
+            .on_init_v4(&bob, alice_addr, &a_init, &[0x82; 32], now)
+            .unwrap();
+        let a_flight3 = a_state.answer(&alice, &a_resp).unwrap();
+
+        // Interleave 20 undersized spoofs + 20 full-size wrong-tag/wrong-ct spoofs.
+        for i in 0..20u8 {
+            let short = HandshakeAuthV4 {
+                ciphertext: vec![i; 128],
+                tag: [i; 16],
+            };
+            assert!(inbound.on_auth_v4(&bob, alice_addr, &short, now).is_none());
+            let mut full_bad = a_flight3.clone();
+            full_bad.ciphertext[i as usize] ^= 0xff;
+            assert!(
+                inbound
+                    .on_auth_v4(&bob, alice_addr, &full_bad, now)
+                    .is_none()
+            );
+            assert!(inbound.contains_v4(&alice_addr, now));
+        }
+
+        // Legitimate Flight 3 still completes cleanly and derives matching AEAD session ciphers.
+        let (mut bob_cipher, flight4, seen_alice) = inbound
+            .on_auth_v4(&bob, alice_addr, &a_flight3, now)
+            .expect("legitimate V4 Flight 3 must succeed after spoofed AuthV4 flood");
+        assert_eq!(seen_alice.address(), alice.address());
+        let (mut alice_cipher, seen_bob) = a_state.finish(&alice, &flight4).unwrap();
+        assert_eq!(seen_bob.address(), bob.address());
+        assert_eq!(
+            bob_cipher
+                .open(&alice_cipher.seal(b"legitimate-v4-complete"))
+                .unwrap(),
+            b"legitimate-v4-complete"
         );
     }
 }

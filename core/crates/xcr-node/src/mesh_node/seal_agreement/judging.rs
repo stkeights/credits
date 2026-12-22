@@ -194,6 +194,8 @@ pub(super) fn judge_proposed_seal(
     expected_prev_state_root: Option<Hash32>,
     expected_tx_batch_root: Option<Hash32>,
     excluded_validators: Option<&BTreeSet<Address>>,
+    current_committee: Option<&QuorumCommittee>,
+    eligible_edge_relays: Option<&BTreeSet<Address>>,
 ) -> SealJudgeOutcome {
     let settled = known.settled();
     let view = ValidatorView {
@@ -229,6 +231,8 @@ pub(super) fn judge_proposed_seal(
         expected_prev_state_root,
         expected_tx_batch_root,
         excluded_validators,
+        current_committee,
+        eligible_edge_relays,
     };
     judge_proposed_seal_step(&input)
 }

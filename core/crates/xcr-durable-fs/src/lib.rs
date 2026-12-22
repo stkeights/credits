@@ -216,7 +216,7 @@ const WIN_FILE_GENERIC_READ: u32 = 0x0012_0089;
 #[cfg(windows)]
 const WIN_FILE_GENERIC_WRITE: u32 = 0x0012_0116;
 
-fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+fn metadata_is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -230,9 +230,41 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     false
 }
 
+/// Returns `Ok(true)` if `path` itself (inspected via `symlink_metadata`, without following links)
+/// is a symbolic link or a Windows NTFS reparse point (junction, mount point, or symlink), and
+/// `Ok(false)` for regular files and normal directories (`DA-C1-5`).
+///
+/// Returns `Err(io::ErrorKind::NotFound)` if `path` does not exist.
+pub fn is_symlink_or_reparse(path: &Path) -> io::Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    Ok(metadata_is_symlink_or_reparse(&meta))
+}
+
+/// Configures `opts` with platform no-follow open flags (`O_NOFOLLOW` on Unix via
+/// [`unix_o_nofollow`]; `FILE_FLAG_OPEN_REPARSE_POINT` on Windows, `DA-C1-5`).
+///
+/// Because `OpenOptionsExt::custom_flags` replaces any previously configured custom flags on
+/// `opts`, invoke this helper instead of setting separate `custom_flags`, and verify the opened
+/// handle is a regular non-reparse file.
+pub fn open_options_nofollow(opts: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(nofollow) = unix_o_nofollow() {
+            opts.custom_flags(nofollow);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    opts
+}
+
 fn ensure_opened_regular_file(file: &fs::File, context: &str) -> io::Result<()> {
     let meta = file.metadata()?;
-    if is_symlink_or_reparse(&meta) {
+    if metadata_is_symlink_or_reparse(&meta) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{context} opened handle is a symbolic link or reparse point"),
@@ -247,6 +279,192 @@ fn ensure_opened_regular_file(file: &fs::File, context: &str) -> io::Result<()> 
     Ok(())
 }
 
+#[cfg(unix)]
+fn verify_unix_same_inode(path: &Path, file: &fs::File, context: &str) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let opened = file.metadata()?;
+    let seen = fs::symlink_metadata(path)?;
+    if metadata_is_symlink_or_reparse(&seen)
+        || !seen.is_file()
+        || (opened.dev(), opened.ino()) != (seen.dev(), seen.ino())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{context} path changed or became a symbolic link while opening"),
+        ));
+    }
+    Ok(())
+}
+
+fn reject_existing_symlink_or_non_regular(
+    path: &Path,
+    allow_missing: bool,
+    context: &str,
+) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if metadata_is_symlink_or_reparse(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{context}: refusing to follow symbolic link or reparse point"),
+                ));
+            }
+            if meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{context}: path is a directory, not a regular file"),
+                ));
+            }
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{context}: path is not a regular file"),
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if allow_missing && e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Opens an existing regular file at `path` read-only without following symbolic links or
+/// Windows NTFS reparse points (`DA-C1-5`).
+///
+/// Verifies `!is_symlink_or_reparse && is_file()` both before opening (`symlink_metadata`) and
+/// directly on the opened OS file handle (plus `(dev, ino)` parity on Unix).
+pub fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
+    reject_existing_symlink_or_non_regular(path, false, "open_regular_nofollow")?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    open_options_nofollow(&mut opts);
+    let file = opts.open(path)?;
+    ensure_opened_regular_file(&file, "open_regular_nofollow")?;
+    #[cfg(unix)]
+    verify_unix_same_inode(path, &file, "open_regular_nofollow")?;
+    Ok(file)
+}
+
+/// Opens an existing regular file at `path` for reading and writing without truncating and
+/// without following symbolic links or Windows NTFS reparse points (`DA-C1-5`).
+pub fn open_rw_nofollow(path: &Path) -> io::Result<fs::File> {
+    reject_existing_symlink_or_non_regular(path, false, "open_rw_nofollow")?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).truncate(false);
+    open_options_nofollow(&mut opts);
+    let file = opts.open(path)?;
+    ensure_opened_regular_file(&file, "open_rw_nofollow")?;
+    #[cfg(unix)]
+    verify_unix_same_inode(path, &file, "open_rw_nofollow")?;
+    Ok(file)
+}
+
+/// Opens or creates a regular file at `path` for reading and writing (`create(true)`,
+/// `truncate(false)`, Unix mode `0o600`) without following symbolic links or Windows NTFS
+/// reparse points (`DA-C1-5`).
+pub fn open_or_create_rw_nofollow(path: &Path) -> io::Result<fs::File> {
+    reject_existing_symlink_or_non_regular(path, true, "open_or_create_rw_nofollow")?;
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    open_options_nofollow(&mut opts);
+    let file = opts.open(path)?;
+    ensure_opened_regular_file(&file, "open_or_create_rw_nofollow")?;
+    #[cfg(unix)]
+    verify_unix_same_inode(path, &file, "open_or_create_rw_nofollow")?;
+    Ok(file)
+}
+
+/// Reads an entire existing regular file at `path` without following symbolic links or Windows
+/// NTFS reparse points, failing closed with [`io::ErrorKind::InvalidData`] if the file exceeds
+/// `max_bytes` (`DA-C1-5`).
+pub fn read_regular_nofollow(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = open_regular_nofollow(path)?;
+    let len = file.metadata()?.len();
+    if len > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file {} exceeds maximum size ({len} > {max_bytes} bytes)",
+                path.display()
+            ),
+        ));
+    }
+    let cap = usize::try_from(len).unwrap_or(0).min(1024 * 1024);
+    let mut out = Vec::with_capacity(cap);
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit).read_to_end(&mut out)?;
+    if (out.len() as u64) > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "file {} grew past maximum size ({max_bytes} bytes) while reading",
+                path.display()
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+/// Restores `backup` -> `target` if a Windows mid-swap crash left `target` missing or
+/// zero-length while `backup` holds at least `min_valid_len` bytes, or removes a stale `backup`
+/// once `target` already holds at least `min_valid_len` bytes (`13 H-06`, `DA-C1-5`, `DA-C1 TG-4`).
+///
+/// Refuses symbolic links and Windows NTFS reparse points at either `backup` or `target`.
+/// Returns `Ok(true)` if `backup` was restored into `target`, and `Ok(false)` otherwise.
+pub fn recover_backup_if_missing(
+    target: &Path,
+    backup: &Path,
+    min_valid_len: u64,
+) -> io::Result<bool> {
+    let bak_len = match fs::symlink_metadata(backup) {
+        Ok(meta) => {
+            if metadata_is_symlink_or_reparse(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to recover backup through symbolic link or reparse point",
+                ));
+            }
+            if !meta.is_file() {
+                return Ok(false);
+            }
+            meta.len()
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let target_len = match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if metadata_is_symlink_or_reparse(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to recover backup onto symbolic link or reparse point",
+                ));
+            }
+            if !meta.is_file() {
+                return Ok(false);
+            }
+            Some(meta.len())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if target_len.is_none_or(|len| len == 0) && bak_len >= min_valid_len {
+        rename_durably(backup, target)?;
+        return Ok(true);
+    }
+    if target_len.is_some_and(|len| len >= min_valid_len) {
+        let _ = fs::remove_file(backup);
+        let _ = sync_parent_dir(target);
+    }
+    Ok(false)
+}
+
 /// Strictly `fsync`s (`File::sync_all`) an open file handle to stable media without swallowing any
 /// OS error.
 pub fn sync_file_strict(file: &fs::File) -> io::Result<()> {
@@ -257,7 +475,7 @@ pub fn sync_file_strict(file: &fs::File) -> io::Result<()> {
 /// symlinks and non-regular files and propagating every OS flush error.
 pub fn sync_path_strict(path: &Path) -> io::Result<()> {
     let seen = fs::symlink_metadata(path)?;
-    if is_symlink_or_reparse(&seen) {
+    if metadata_is_symlink_or_reparse(&seen) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "refusing to sync through symbolic link",
@@ -303,7 +521,7 @@ pub fn sync_path_strict(path: &Path) -> io::Result<()> {
 pub fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if is_symlink_or_reparse(&meta) {
+            if metadata_is_symlink_or_reparse(&meta) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "refusing to write through symbolic link",
@@ -358,7 +576,7 @@ pub fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub fn append_synced_write_through(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let existed = match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if is_symlink_or_reparse(&meta) {
+            if metadata_is_symlink_or_reparse(&meta) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "refusing to append through symbolic link",
@@ -1412,6 +1630,248 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), b"short");
         append_synced_write_through(&file, b"-tail").unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"short-tail");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nofollow_helpers_read_write_regular_files_and_reject_dirs_and_oversized_reads_da_c1_5() {
+        use std::io::Read;
+
+        let dir = scratch("nofollow_regular_da_c1_5");
+        let file = dir.join("state.wal");
+        assert_eq!(
+            is_symlink_or_reparse(&file).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!is_symlink_or_reparse(&dir).unwrap());
+
+        // `open_or_create_rw_nofollow` creates regular file, writes without truncating on reopen.
+        {
+            let mut f = open_or_create_rw_nofollow(&file).unwrap();
+            f.write_all(b"XCRWAL02-payload").unwrap();
+            f.sync_all().unwrap();
+        }
+        assert!(!is_symlink_or_reparse(&file).unwrap());
+
+        // `open_regular_nofollow` and `read_regular_nofollow` read regular files cleanly.
+        {
+            let mut f = open_regular_nofollow(&file).unwrap();
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf).unwrap();
+            assert_eq!(buf, b"XCRWAL02-payload");
+        }
+        assert_eq!(
+            read_regular_nofollow(&file, 64).unwrap(),
+            b"XCRWAL02-payload"
+        );
+        assert_eq!(
+            read_regular_nofollow(&file, 4).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // `open_rw_nofollow` opens existing regular file read+write without truncating.
+        {
+            let mut f = open_rw_nofollow(&file).unwrap();
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf).unwrap();
+            assert_eq!(buf, b"XCRWAL02-payload");
+            f.write_all(b"-more").unwrap();
+            f.sync_all().unwrap();
+        }
+        assert_eq!(
+            read_regular_nofollow(&file, 64).unwrap(),
+            b"XCRWAL02-payload-more"
+        );
+
+        // Directories are rejected across all three nofollow helpers.
+        assert_eq!(
+            open_regular_nofollow(&dir).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            open_rw_nofollow(&dir).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            open_or_create_rw_nofollow(&dir).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nofollow_helpers_refuse_unix_symlinks_da_c1_5() {
+        let dir = scratch("nofollow_unix_symlink_da_c1_5");
+        let real = dir.join("real.wal");
+        let link = dir.join("link.wal");
+        let broken = dir.join("broken.wal");
+        fs::write(&real, b"real-wal-bytes").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::os::unix::fs::symlink(dir.join("nonexistent"), &broken).unwrap();
+
+        assert!(is_symlink_or_reparse(&link).unwrap());
+        assert!(is_symlink_or_reparse(&broken).unwrap());
+        assert_eq!(
+            open_regular_nofollow(&link).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            open_rw_nofollow(&link).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            open_or_create_rw_nofollow(&link).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            open_or_create_rw_nofollow(&broken).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            read_regular_nofollow(&link, 1024).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(fs::read(&real).unwrap(), b"real-wal-bytes");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nofollow_helpers_refuse_windows_ntfs_junction_da_c1_5() {
+        let dir = scratch("nofollow_win_junction_da_c1_5");
+        let real_dir = dir.join("real_target");
+        let junction = dir.join("ntfs_junction");
+        fs::create_dir(&real_dir).unwrap();
+        fs::write(real_dir.join("secret.txt"), b"do-not-follow").unwrap();
+
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &real_dir.to_string_lossy(),
+            ])
+            .status()
+            .expect("invoke cmd /C mklink /J");
+        assert!(status.success(), "mklink /J failed: {status}");
+
+        assert!(
+            is_symlink_or_reparse(&junction).unwrap(),
+            "NTFS junction must be detected as a reparse point"
+        );
+        assert!(
+            !is_symlink_or_reparse(&real_dir).unwrap(),
+            "normal directory must not be flagged as a reparse point"
+        );
+        assert_eq!(
+            open_regular_nofollow(&junction).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            open_rw_nofollow(&junction).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            open_or_create_rw_nofollow(&junction).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            read_regular_nofollow(&junction, 1024).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // `recover_backup_if_missing` also refuses a junction at either `backup` or `target`.
+        let regular_target = dir.join("credit.wal");
+        assert_eq!(
+            recover_backup_if_missing(&regular_target, &junction, 8)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let valid_bak = dir.join("credit.wal.bak");
+        fs::write(&valid_bak, b"XCRWAL02-backup").unwrap();
+        assert_eq!(
+            recover_backup_if_missing(&junction, &valid_bak, 8)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        // Remove junction entry cleanly before deleting `dir`.
+        let _ = fs::remove_dir(&junction);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn windows_mid_swap_bak_crash_recovery_matrix_da_c1_tg4() {
+        let dir = scratch("mid_swap_bak_matrix_tg4");
+        let target = dir.join("credit.wal");
+        let bak = dir.join("credit.wal.bak");
+        let min_magic_len = 8u64;
+
+        // Case 1: Crash BEFORE moving target -> .bak (target intact, no .bak, leftover .tmp).
+        fs::write(&target, b"XCRWAL02-old-v1").unwrap();
+        let stale_tmp = unique_sibling_tmp_path(&target);
+        fs::write(&stale_tmp, b"XCRWAL02-half-new").unwrap();
+        assert!(!recover_backup_if_missing(&target, &bak, min_magic_len).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"XCRWAL02-old-v1");
+        let _ = fs::remove_file(&stale_tmp);
+
+        // Case 2: Crash AFTER moving target -> .bak and BEFORE moving tmp -> target
+        // (`target` absent, `.bak` holds valid old WAL -> MUST restore `.bak -> target`).
+        fs::rename(&target, &bak).unwrap();
+        assert!(!target.exists() && bak.exists());
+        assert!(recover_backup_if_missing(&target, &bak, min_magic_len).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"XCRWAL02-old-v1");
+        assert!(!bak.exists());
+
+        // Case 3: Crash leaving a 0-byte `target` while `.bak` holds valid old WAL
+        // (-> MUST restore `.bak -> target` instead of booting empty Genesis).
+        fs::rename(&target, &bak).unwrap();
+        fs::write(&target, b"").unwrap();
+        assert_eq!(fs::metadata(&target).unwrap().len(), 0);
+        assert!(recover_backup_if_missing(&target, &bak, min_magic_len).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"XCRWAL02-old-v1");
+        assert!(!bak.exists());
+
+        // Case 4: Crash AFTER moving tmp -> target and BEFORE unlinking `.bak`
+        // (both valid -> MUST keep new `target` and remove stale `.bak`).
+        fs::write(&bak, b"XCRWAL02-old-v1").unwrap();
+        fs::write(&target, b"XCRWAL02-new-v2-committed").unwrap();
+        assert!(!recover_backup_if_missing(&target, &bak, min_magic_len).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"XCRWAL02-new-v2-committed");
+        assert!(!bak.exists());
+
+        // Case 5: Read-only 0-byte `target` with valid `.bak` -> restores cleanly on Windows/Unix.
+        fs::write(&bak, b"XCRWAL02-readonly-bak").unwrap();
+        fs::write(&target, b"").unwrap();
+        let mut perms = fs::metadata(&target).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&target, perms).unwrap();
+        assert!(recover_backup_if_missing(&target, &bak, min_magic_len).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"XCRWAL02-readonly-bak");
+        assert!(!bak.exists());
+
+        // Case 6: Truncated/corrupt `.bak` (< min_valid_len) while `target` is absent
+        // (-> MUST NOT restore invalid short `.bak` over `target`).
+        fs::remove_file(&target).unwrap();
+        fs::write(&bak, b"XCR").unwrap();
+        assert!(!recover_backup_if_missing(&target, &bak, min_magic_len).unwrap());
+        assert!(!target.exists());
+        assert!(bak.exists());
+
+        // Case 7: Non-empty truncated `target` (< min_valid_len) with valid `.bak`
+        // (-> MUST NOT silently clobber non-empty target bytes).
+        fs::write(&bak, b"XCRWAL02-valid-bak").unwrap();
+        fs::write(&target, b"XCR!").unwrap();
+        assert!(!recover_backup_if_missing(&target, &bak, min_magic_len).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"XCR!");
+        assert!(bak.exists());
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }

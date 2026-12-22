@@ -150,7 +150,7 @@ pub(super) fn forward_outbox(s: &mut Session<'_>) -> bool {
             continue;
         }
         seen.push(o.tx_id);
-        let Ok(r) = read_relay_code(&o.code) else {
+        let Ok(r) = read_relay_code_for_node(&o.code, node) else {
             continue;
         };
         // Someone may have passed it on already: then it is never sent again.

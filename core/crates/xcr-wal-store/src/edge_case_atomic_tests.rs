@@ -690,3 +690,52 @@ fn m04_wal_follower_enforces_legacy_supply_floor() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn da_c1_5_persistent_ledger_and_cut_wal_refuse_unix_symlinks() {
+    let (dir, wal) = temp_wal("da_c1_5_wal_symlink");
+    let target = dir.join("real.wal");
+    {
+        let mut ledger = PersistentLedger::open(&target).unwrap();
+        let kp = Keypair::from_seed(SignatureScheme::AccountSchnorr25519, [0xd1; 32]);
+        ledger
+            .append(upsert(kp.address(), kp.public_key(), 10))
+            .unwrap();
+    }
+    std::os::unix::fs::symlink(&target, &wal).unwrap();
+
+    let err = PersistentLedger::open(&wal).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    let cut_err = cut_wal_at_damage(&wal).err().unwrap();
+    assert_eq!(cut_err.kind(), io::ErrorKind::InvalidInput);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn da_c1_5_persistent_ledger_and_cut_wal_refuse_windows_ntfs_junction() {
+    let (dir, wal) = temp_wal("da_c1_5_wal_win_junction");
+    let target_dir = dir.join("real_target_dir");
+    fs::create_dir_all(&target_dir).unwrap();
+    let status = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &wal.to_string_lossy(),
+            &target_dir.to_string_lossy(),
+        ])
+        .status()
+        .expect("invoke cmd /C mklink /J");
+    assert!(status.success(), "mklink /J failed: {status}");
+
+    let err = PersistentLedger::open(&wal).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    let cut_err = cut_wal_at_damage(&wal).err().unwrap();
+    assert_eq!(cut_err.kind(), io::ErrorKind::InvalidInput);
+
+    let _ = fs::remove_dir(&wal);
+    let _ = fs::remove_dir_all(&dir);
+}

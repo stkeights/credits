@@ -441,8 +441,10 @@ impl NodeState {
         Ok(Flow::Continue)
     }
 
-    /// This member's vote for `spend`, if it may give one: recorded on disk, signed for the
-    /// active epoch's committee, and sent to `reply_to` (or counted here).
+    /// This member's vote for `spend`, if it may give one: served in `O(1)` from the per-epoch
+    /// signed-vote cache on duplicates (`DA-C3 F-03`, zero STARK re-verify / zero `fsync` / zero
+    /// ML-DSA-65 re-sign), otherwise recorded on disk, signed for the active epoch's committee,
+    /// cached, and sent to `reply_to` (under response-byte budget) or counted here.
     pub(super) fn vote_pool_spend(
         &mut self,
         reply_to: Option<SocketAddr>,
@@ -459,6 +461,51 @@ impl NodeState {
             return Ok(Flow::Continue);
         };
         if committee.get_member(&self.identity.local_address).is_none() {
+            return Ok(Flow::Continue);
+        }
+        // [DA-C3 F-03]: Fast `O(1)` reply from this validator's cached signed vote for
+        // `(epoch, spend.id)` — ZERO `fsync`, ZERO ML-DSA-65 re-signing!
+        if let Some((digest, proof, signature)) = self
+            .settlement
+            .pool_book
+            .cached_signed_vote(epoch, &spend.id)
+            .cloned()
+        {
+            match reply_to {
+                Some(peer) => {
+                    let reply = P2pMessage::QuorumVoteReply {
+                        request_id,
+                        tx_id: digest,
+                        validator: self.identity.local_address,
+                        epoch,
+                        proof,
+                        vote_signature: signature,
+                    };
+                    if self.peers.p2p_request_budget.allow_response_bytes(
+                        peer,
+                        reply.encoded_size_hint(),
+                        false,
+                        Instant::now(),
+                    ) {
+                        let _ = send_encrypted(
+                            &mut self.peers.endpoint,
+                            &mut self.peers.sessions,
+                            peer,
+                            &reply,
+                        );
+                    }
+                }
+                None => self.record_pool_vote(
+                    request_id,
+                    digest,
+                    BatchVote {
+                        validator: self.identity.local_address,
+                        proof,
+                        signature,
+                    },
+                    epoch,
+                ),
+            }
             return Ok(Flow::Continue);
         }
         let min_fee_bits = self.pool_min_fee();
@@ -494,21 +541,34 @@ impl NodeState {
         let Some((proof, signature)) = persisted.into_signed_vote() else {
             return Ok(Flow::Continue);
         };
+        self.settlement.pool_book.cache_signed_vote(
+            epoch,
+            spend.id,
+            (digest, proof.clone(), signature.clone()),
+        );
         match reply_to {
             Some(peer) => {
-                let _ = send_encrypted(
-                    &mut self.peers.endpoint,
-                    &mut self.peers.sessions,
+                let reply = P2pMessage::QuorumVoteReply {
+                    request_id,
+                    tx_id: digest,
+                    validator: self.identity.local_address,
+                    epoch,
+                    proof,
+                    vote_signature: signature,
+                };
+                if self.peers.p2p_request_budget.allow_response_bytes(
                     peer,
-                    &P2pMessage::QuorumVoteReply {
-                        request_id,
-                        tx_id: digest,
-                        validator: self.identity.local_address,
-                        epoch,
-                        proof,
-                        vote_signature: signature,
-                    },
-                );
+                    reply.encoded_size_hint(),
+                    false,
+                    Instant::now(),
+                ) {
+                    let _ = send_encrypted(
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
+                        peer,
+                        &reply,
+                    );
+                }
             }
             None => self.record_pool_vote(
                 request_id,
@@ -605,15 +665,53 @@ impl NodeState {
         else {
             unreachable!("dispatched by message type")
         };
+        let now = Instant::now();
+        // [DA-C3 F-03]: Enforce per-peer request budget BEFORE decoding or STARK/vote work.
         if self.consensus.standby_locked
             || !self.fast_pool_spends()
             || self.is_pool_source_quarantined(src)
+            || !self.peers.p2p_request_budget.allow_request(src, now)
         {
             return Ok(Flow::Continue);
         }
         let Some(spend) = PoolSpend::decode(&self.config.chain, &tx_bytes) else {
             return Ok(Flow::Continue);
         };
+        // [DA-C3 F-03]: If we already signed & cached a vote for `(active_epoch, spend.id)`, reply
+        // directly in `O(1)` (respecting `allow_response_bytes`) with ZERO STARK re-verify, ZERO
+        // `fsync`, and ZERO ML-DSA-65 re-sign!
+        let epoch = self.consensus.active_epoch;
+        if let Some((digest, proof, signature)) = self
+            .settlement
+            .pool_book
+            .cached_signed_vote(epoch, &spend.id)
+            .cloned()
+        {
+            if request_id != 0 {
+                let reply = P2pMessage::QuorumVoteReply {
+                    request_id,
+                    tx_id: digest,
+                    validator: self.identity.local_address,
+                    epoch,
+                    proof,
+                    vote_signature: signature,
+                };
+                if self.peers.p2p_request_budget.allow_response_bytes(
+                    src,
+                    reply.encoded_size_hint(),
+                    false,
+                    now,
+                ) {
+                    let _ = send_encrypted(
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
+                        src,
+                        &reply,
+                    );
+                }
+            }
+            return Ok(Flow::Continue);
+        }
         if !self.settlement.pool_book.held.contains_key(&spend.id) {
             if let Some(inflight) = self.settlement.in_flight_pool_spends.get_mut(&spend.id) {
                 if inflight.p2p_waiters.len() < 16
@@ -743,7 +841,19 @@ impl NodeState {
         Ok(Flow::Continue)
     }
 
-    /// A seal's pool-spend list.
+    /// Collects all pool-spend list digests referenced by active seal bodies (or deferred
+    /// proposals) so FIFO eviction never drops a list required by a live seal (`DA-C3 F-04`).
+    pub(super) fn active_seal_pool_list_digests(&self) -> BTreeSet<Hash32> {
+        self.consensus
+            .seal
+            .round
+            .as_ref()
+            .map_or_else(BTreeSet::new, |state| state.active_pool_list_digests())
+    }
+
+    /// A seal's pool-spend list (`DA-C3 F-04`): rate-limited, restricted to active committee
+    /// members or digests explicitly referenced by active seal bodies, and stored using FIFO
+    /// eviction that protects all digests referenced by active `state.bodies`.
     pub(super) fn on_seal_pool_spends(
         &mut self,
         src: SocketAddr,
@@ -752,8 +862,39 @@ impl NodeState {
         let P2pMessage::SealPoolSpends { spends, releases } = msg else {
             unreachable!("dispatched by message type")
         };
+        let now = Instant::now();
+        if self.consensus.standby_locked
+            || !self.fast_pool_spends()
+            || !self.peers.p2p_request_budget.allow_request(src, now)
+        {
+            return Ok(Flow::Continue);
+        }
         let list = SealPoolSpendList { spends, releases };
-        if self.fast_pool_spends() && self.settlement.pool_book.keep_list(list.clone()) {
+        if !list.is_well_formed() || list.is_empty() {
+            return Ok(Flow::Continue);
+        }
+        let digest = list.digest();
+        let protected = self.active_seal_pool_list_digests();
+        let referenced_by_seal = protected.contains(&digest);
+        let from_committee = self
+            .consensus
+            .committee
+            .as_ref()
+            .filter(|c| c.epoch == self.consensus.active_epoch)
+            .is_some_and(|c| {
+                self.peers
+                    .sessions
+                    .get(&src)
+                    .is_some_and(|p| self.session_matches_committee(&src, &p.address, c))
+            });
+        if !from_committee && !referenced_by_seal {
+            return Ok(Flow::Continue);
+        }
+        if self
+            .settlement
+            .pool_book
+            .keep_list_protecting(list.clone(), &protected)
+        {
             let missing = self.settlement.pool_book.missing(&list);
             self.request_pool_spends(&missing, Some(src));
         }

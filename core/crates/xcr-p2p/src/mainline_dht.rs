@@ -45,22 +45,24 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::discovery::decode_krpc_peers_and_nodes;
 use xcr_consensus::NetworkProfile;
-use xcr_wire_protocol::discovery_wire::{encode_announce_peer, xor_distance};
-use xcr_wire_protocol::peer::{
-    decode_socket_addr, decode_socket_addr_allow_loopback, encode_socket_addr,
+use xcr_wire_protocol::discovery_wire::{
+    MAX_DHT_ROUTERS_FILE_BYTES, encode_announce_peer, xor_distance,
 };
 
 pub use xcr_wire_protocol::discovery_wire::{
     BOOTSTRAP_QUERY_SHARDS, DEFAULT_TARGET_SHARD_ANNOUNCERS, DHT_DYADIC_TIERS,
-    DHT_MIDNIGHT_LOOKAHEAD_SECS, DHT_SHARD_COUNT_MAINNET, DHT_SHARD_COUNT_TESTNET,
-    DHT_SHARD_DOMAIN, DHT_SHARD_EPOCH_SECS, DHT_TARGET_ANNOUNCERS_PER_SHARD, DhtBootstrapShardPlan,
-    MANDATORY_BOOTSTRAP_SHARD, MAX_DHT_SHARDS, MAX_TARGET_SHARD_ANNOUNCERS,
+    DHT_MIDNIGHT_LOOKAHEAD_SECS, DHT_ROUTERS_FILE, DHT_SHARD_COUNT_MAINNET,
+    DHT_SHARD_COUNT_TESTNET, DHT_SHARD_DOMAIN, DHT_SHARD_EPOCH_SECS,
+    DHT_TARGET_ANNOUNCERS_PER_SHARD, DhtBootstrapShardPlan, MANDATORY_BOOTSTRAP_SHARD,
+    MAX_DHT_SHARDS, MAX_PERSISTED_DHT_ROUTERS, MAX_TARGET_SHARD_ANNOUNCERS,
     MIN_ADAPTIVE_DHT_SHARDS, MIN_TARGET_SHARD_ANNOUNCERS, active_dht_utc_days,
-    adaptive_dht_shard_count, dht_shard_count, dyadic_cold_bootstrap_query_plan,
-    dyadic_dht_infohash, dyadic_shard_for_node, dyadic_tier_shard_count, encode_get_peers_bep32,
+    adaptive_dht_shard_count, decode_dht_routers, decode_dht_routers_allow_loopback,
+    dht_shard_count, dyadic_cold_bootstrap_query_plan, dyadic_dht_infohash, dyadic_shard_for_node,
+    dyadic_tier_shard_count, encode_dht_routers, encode_get_peers_bep32,
     encode_get_peers_response_dual, network_dht_infohash, network_dht_shard_infohash,
     network_dht_shard_infohash_for_count, select_adaptive_bootstrap_shard_plan,
     select_bootstrap_shard_plan, should_announce_dyadic_tier, should_announce_to_dht,
+    try_encode_dht_routers,
 };
 
 use crate::kademlia_table::{SubnetBucket, is_public_ip, is_routable_dht_ip, subnet_bucket};
@@ -100,16 +102,6 @@ pub const MAX_DISCOVERED_PEERS: usize = 64;
 pub const MAX_DISCOVERED_PER_SUBNET: usize = 2;
 /// Per-packet socket read timeout during the iterative walk.
 const SOCKET_READ_POLL: Duration = Duration::from_millis(80);
-/// Default persistent filename for cached responsive BitTorrent DHT routers (`[S3-01]`).
-pub const DHT_ROUTERS_FILE: &str = "dht_routers.bin";
-/// Maximum responsive DHT router contacts persisted in [`DHT_ROUTERS_FILE`].
-pub const MAX_PERSISTED_DHT_ROUTERS: usize = 256;
-/// Hard byte cap when reading [`DHT_ROUTERS_FILE`] from disk (`256 * 19 + 15 = 4,879 B`).
-const MAX_DHT_ROUTERS_FILE_BYTES: u64 = 16 * 1024;
-
-const DHT_ROUTERS_MAGIC: [u8; 4] = *b"XDR1";
-const DHT_ROUTERS_VERSION: u8 = 1;
-const DHT_ROUTERS_CHECKSUM_DOMAIN: &str = "XCR.MAINLINE_DHT.ROUTER_CACHE.V1";
 
 type DhtTxId = [u8; 4];
 
@@ -197,7 +189,8 @@ impl DhtDiscoveryConfig {
 }
 
 /// Persists up to [`MAX_PERSISTED_DHT_ROUTERS`] (`256`) responsive DHT router endpoints atomically
-/// to `path` (`dht_routers.bin`) with an integrity checksum (`[S3-01]`).
+/// to `path` (`dht_routers.bin`) using the canonical
+/// [`xcr_wire_protocol::discovery_wire::encode_dht_routers`] codec (`[S3-01]`, `DA-C2-03`).
 pub fn save_dht_routers(path: &Path, routers: &[SocketAddr]) -> io::Result<usize> {
     let mut clean: Vec<SocketAddr> =
         Vec::with_capacity(routers.len().min(MAX_PERSISTED_DHT_ROUTERS));
@@ -212,16 +205,7 @@ pub fn save_dht_routers(path: &Path, routers: &[SocketAddr]) -> io::Result<usize
         clean.push(addr);
     }
 
-    let mut body = Vec::with_capacity(7 + clean.len() * 19 + 8);
-    body.extend_from_slice(&DHT_ROUTERS_MAGIC);
-    body.push(DHT_ROUTERS_VERSION);
-    body.extend_from_slice(&(clean.len() as u16).to_le_bytes());
-    for addr in &clean {
-        encode_socket_addr(addr, &mut body);
-    }
-    let checksum = xcr_crypto::domain_hash(DHT_ROUTERS_CHECKSUM_DOMAIN, &[&body]).0;
-    body.extend_from_slice(&checksum[..8]);
-
+    let body = encode_dht_routers(&clean);
     xcr_secrets::write_owner_only_file(path, &body)?;
     Ok(clean.len())
 }
@@ -229,52 +213,25 @@ pub fn save_dht_routers(path: &Path, routers: &[SocketAddr]) -> io::Result<usize
 /// Loads up to [`MAX_PERSISTED_DHT_ROUTERS`] (`256`) previously persisted DHT router endpoints
 /// from `path` (`dht_routers.bin`) using owner-only no-follow file reads
 /// ([`xcr_secrets::read_owner_only_file_capped`], enforcing `O_NOFOLLOW`/`FILE_FLAG_OPEN_REPARSE_POINT`
-/// and owner-only permissions), returning an empty `Vec` on missing, symlinked, world-accessible,
-/// oversized, truncated, or corrupt files (`[S3-01]`).
+/// and owner-only permissions) and delegating wire decoding to
+/// `xcr_wire_protocol::discovery_wire::decode_dht_routers*`, returning an empty `Vec` on missing,
+/// symlinked, world-accessible, oversized, truncated, or corrupt files (`[S3-01]`, `DA-C2-03`).
 #[must_use]
 pub fn load_dht_routers(path: &Path) -> Vec<SocketAddr> {
-    let Ok(bytes) =
-        xcr_secrets::read_owner_only_file_capped(path, MAX_DHT_ROUTERS_FILE_BYTES as usize)
+    let Ok(bytes) = xcr_secrets::read_owner_only_file_capped(path, MAX_DHT_ROUTERS_FILE_BYTES)
     else {
         return Vec::new();
     };
-    decode_dht_routers_bytes(&bytes)
-}
-
-fn decode_dht_routers_bytes(bytes: &[u8]) -> Vec<SocketAddr> {
-    if bytes.len() < 7 + 8 || bytes[0..4] != DHT_ROUTERS_MAGIC || bytes[4] != DHT_ROUTERS_VERSION {
-        return Vec::new();
-    }
-    let payload_end = bytes.len() - 8;
-    let body = &bytes[..payload_end];
-    let expected = xcr_crypto::domain_hash(DHT_ROUTERS_CHECKSUM_DOMAIN, &[body]).0;
-    if !xcr_crypto::ct_eq_slice(&bytes[payload_end..], &expected[..8]) {
-        return Vec::new();
-    }
-    let count = usize::from(u16::from_le_bytes([body[5], body[6]]));
-    if count > MAX_PERSISTED_DHT_ROUTERS {
-        return Vec::new();
-    }
-    let mut pos = 7usize;
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let decoded = if cfg!(test) {
-            decode_socket_addr_allow_loopback(body, &mut pos)
-        } else {
-            decode_socket_addr(body, &mut pos)
-        };
-        let Some(raw) = decoded else {
-            return Vec::new();
-        };
-        let addr = crate::canonical_peer_addr(raw);
-        if addr.port() != 0 && is_routable_dht_ip(&addr.ip()) && !out.contains(&addr) {
-            out.push(addr);
-        }
-    }
-    if pos != payload_end {
-        return Vec::new();
-    }
-    out
+    let decoded = if cfg!(test) {
+        decode_dht_routers_allow_loopback(&bytes)
+    } else {
+        decode_dht_routers(&bytes)
+    };
+    decoded
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|addr| addr.port() != 0 && is_routable_dht_ip(&addr.ip()))
+        .collect()
 }
 
 /// Queries the public BitTorrent Mainline DHT for live Credits peers on `network` across sharded
@@ -1620,7 +1577,7 @@ mod tests {
         // Oversized file -> fails closed cleanly.
         xcr_secrets::write_owner_only_file(
             &cache_path,
-            &vec![0xaa; MAX_DHT_ROUTERS_FILE_BYTES as usize + 64],
+            &vec![0xaa; MAX_DHT_ROUTERS_FILE_BYTES + 64],
         )
         .unwrap();
         assert!(load_dht_routers(&cache_path).is_empty());

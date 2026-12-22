@@ -161,6 +161,10 @@ fn hex(a: Address) -> String {
     xcr_sdk::hex_encode(a.as_bytes())
 }
 
+fn payable(a: Address) -> String {
+    xcr_crypto::format_payable_address(&a)
+}
+
 /// Runs `xcr-cli <args> --wallet <wallet> --node <node> [--password-stdin]`, piping `password`
 /// in when there is one, and returns `(succeeded, stdout, stderr)`.
 fn run_cli(
@@ -484,7 +488,7 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
     assert!(out.contains("Courier        : filled"), "{out}");
     let (courier, held) = courier_balance(&sam.decoy_seed, node).unwrap();
     assert!(courier != vault && courier != real_address);
-    assert_eq!(held.bits(), SOS_COURIER_FLOAT.bits() - fee.bits());
+    assert_eq!(held.bits(), SOS_COURIER_FLOAT.bits() - 5 * fee.bits());
     assert_eq!(
         balance(real_address, node).bits(),
         xcr(20).bits() - SOS_COURIER_FLOAT.bits() - fee.bits()
@@ -562,7 +566,7 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
         "--amount",
         "4",
         "--to",
-        &hex(thief.address()),
+        &payable(thief.address()),
     ];
     let sam_out = sam.duress(&withdraw);
     let twin_out = twin.duress(&withdraw);
@@ -637,13 +641,18 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
         );
     }
 
-    // What the chain shows of the decoy is what it shows of the twin: the withdrawal's fee and
-    // nothing more. The two SOS payments were made by the courier.
+    // What the chain shows of the decoy is what it shows of the twin: the withdrawal's canonical
+    // weight-scaled fee (11 units for ML-DSA-65 hybrid `VaultWithdrawQueue`) and nothing more.
+    // The two SOS payments were made by the courier.
+    let vault_withdraw_fee_bits = 11 * fee.bits();
     assert_eq!(
         twin_before.bits() - balance(twin.decoy_address(), node).bits(),
-        fee.bits()
+        vault_withdraw_fee_bits
     );
-    assert_eq!(sam_before.bits() - balance(vault, node).bits(), fee.bits());
+    assert_eq!(
+        sam_before.bits() - balance(vault, node).bits(),
+        vault_withdraw_fee_bits
+    );
     assert_eq!(
         courier_before.bits() - courier_balance(&sam.decoy_seed, node).unwrap().1.bits(),
         sos_cost(2).bits()
@@ -781,7 +790,7 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
         "--amount",
         "2",
         "--to",
-        &hex(thief.address()),
+        &payable(thief.address()),
     ]);
     assert_eq!(pending_ids(&vault, node), [3, 4]);
     let out = ana.cli(&["sos-watch", "--delay-secs", "3600"]);
@@ -820,14 +829,20 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
     for (what, args) in [
         (
             "the day's free payment",
-            vec!["pay-free", "--to", &hex(thief.address()), "--amount", "1"],
+            vec![
+                "pay-free",
+                "--to",
+                &payable(thief.address()),
+                "--amount",
+                "1",
+            ],
         ),
         (
             "a cancellable send",
             vec![
                 "send-cancellable",
                 "--to",
-                &hex(thief.address()),
+                &payable(thief.address()),
                 "--amount",
                 "1",
             ],
@@ -882,11 +897,11 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
         "--amount",
         "1",
         "--to",
-        &hex(thief.address()),
+        &payable(thief.address()),
     ]);
     assert_eq!(
         twin_before.bits() - balance(twin_vault, node).bits(),
-        fee.bits() + sos_cost(1).bits()
+        vault_withdraw_fee_bits + sos_cost(1).bits()
     );
     assert_eq!(pending_ids(&twin_vault, node), [2, 3]);
     let out = ana.cli(&["sos-watch"]);
@@ -931,7 +946,7 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
     );
     assert_eq!(
         balance(real_address, node).bits() - real_before.bits(),
-        held.bits() - 2 * fee.bits()
+        held.bits() - 6 * fee.bits()
     );
     let (ok, _, why) = sam.try_as(PASSWORD, &["sos-sweep", "--duress-pin", &pin_arg]);
     assert!(!ok && why.contains("nothing worth moving"), "{why}");
@@ -993,7 +1008,7 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
         "pay",
         "--public",
         "--to",
-        &hex(dora.address()),
+        &payable(dora.address()),
         "--amount",
         "1",
     ]);
@@ -1037,7 +1052,7 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
         "pay",
         "--public",
         "--to",
-        &hex(erin.address()),
+        &payable(erin.address()),
         "--amount",
         "1",
     ]);

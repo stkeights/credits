@@ -245,6 +245,38 @@ fn wait_for_agreement(nodes: &[SocketAddr], expected_txs: u64) -> Hash32 {
     }
 }
 
+/// Waits until every node reports the same epoch, at least `min_txs` finalized payments, and the
+/// same state root (used under concurrent client load where a client UDP receipt may time out
+/// after the mesh certified and finalized the payment).
+fn wait_for_agreement_at_least(nodes: &[SocketAddr], min_txs: u64) -> Hash32 {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    loop {
+        let states: Vec<(EpochId, u64, Hash32)> = nodes
+            .iter()
+            .filter_map(|&node| match cli_get_status(node) {
+                Ok(NodeRpcResponse::Status {
+                    epoch,
+                    finalized_tx_count,
+                    state_root,
+                    ..
+                }) => Some((epoch, finalized_tx_count, state_root)),
+                _ => None,
+            })
+            .collect();
+        if states.len() == nodes.len()
+            && states.iter().all(|state| *state == states[0])
+            && states[0].1 >= min_txs
+        {
+            return states[0].2;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the nodes did not agree on >= {min_txs} payments and one state root: {states:?}"
+        );
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
 #[test]
 fn four_process_encrypted_p2p_mesh_quorum_and_late_joiner_sync() {
     // The peers here run the practice network's profile, so the CLI uses the wallets' keys
@@ -846,8 +878,9 @@ fn late_joiner_syncs_correctly_while_payments_keep_finalising() {
         "payments must keep finalising while the joiner syncs ({sent_at_join} -> {total})"
     );
 
-    // Every node, the joiner included, ends with the same transactions and state root.
-    wait_for_agreement(&[peer1.addr, peer2.addr, peer3.addr, peer4.addr], total);
+    // Every node, the joiner included, ends with the exact same finalized tx count (>= client-acked
+    // count) and identical state root.
+    wait_for_agreement_at_least(&[peer1.addr, peer2.addr, peer3.addr, peer4.addr], total);
     for w in &wallets {
         let on_p1 = cli_get_balance(&WalletFile::new(w), peer1.addr).unwrap().1;
         assert_eq!(

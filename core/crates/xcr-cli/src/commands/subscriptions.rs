@@ -41,9 +41,9 @@ use std::path::PathBuf;
 use xcr_cli::{
     DEFAULT_MANDATE_UNDO_WINDOW_SECS, cli_add_subscription, cli_cancel_recurring_mandate_with_seed,
     cli_cancel_subscription, cli_create_recurring_mandate_with_seed_and_pins,
-    cli_list_recurring_mandates, cli_list_subscriptions, cli_pull_recurring_mandate_with_seed,
-    cli_run_due_subscriptions, cli_undo_recurring_mandate_pull_with_seed,
-    handle_pins_anchor_for_role,
+    cli_list_recurring_mandates, cli_list_recurring_mandates_for_wallet, cli_list_subscriptions,
+    cli_pull_recurring_mandate_with_seed, cli_run_due_subscriptions,
+    cli_undo_recurring_mandate_pull_with_seed, handle_pins_anchor_for_role,
 };
 use xcr_crypto::domain_hash;
 use xcr_p2p::NodeRpcResponse;
@@ -636,15 +636,66 @@ fn run_mandate_cli(parsed: MandateCliCommand) -> Result<(), String> {
             print_mandate_receipt("mandate-cancel", "Mandate Cancel", "Tx ID", resp)
         }
         MandateCliAction::List { address_or_handle } => {
-            let target = match address_or_handle {
-                Some(t) => t,
+            let resp = match address_or_handle {
+                Some(t) => {
+                    if let Some(addr) = xcr_crypto::parse_payable_address(t.trim()) {
+                        let canonical = format_payable_address(&addr);
+                        call_rpc(&mut |peer| cli_list_recurring_mandates(&canonical, peer))
+                            .map_err(|e| format!("mandate-list failed: {e}"))?
+                    } else {
+                        // `DA-C4-04`: Scope `@handle.xcr` resolution to the wallet's role-isolated
+                        // `.handlepins` without interrupting read-only queries with an interactive
+                        // passphrase prompt on an un-unlocked encrypted wallet.
+                        let can_open_non_interactively = parsed.wallet_path.exists()
+                            && (parsed.password_stdin
+                                || xcr_cli::duress_pin::read_wallet_file(&parsed.wallet_path)
+                                    .ok()
+                                    .is_some_and(|mut raw| {
+                                        let enc = xcr_sdk::is_encrypted_wallet_bytes(&raw);
+                                        xcr_sdk::wipe_vec(&mut raw);
+                                        !enc
+                                    }));
+                        if can_open_non_interactively {
+                            let wallet = input
+                                .wallet(parsed.wallet_path.clone())
+                                .map_err(|e| e.to_string())?;
+                            call_rpc(&mut |peer| {
+                                cli_list_recurring_mandates_for_wallet(&wallet, &t, peer)
+                            })
+                            .map_err(|e| format!("mandate-list failed: {e}"))?
+                        } else {
+                            let pin_anchor = handle_pins_anchor_for_role(
+                                &parsed.wallet_path,
+                                xcr_sdk::SlotRole::Decoy,
+                            );
+                            let (_, resolved) = session::call_with_peer_failover(
+                                xcr_cli::cli_network(),
+                                &parsed.wallet_path,
+                                parsed.explicit_node,
+                                &parsed.node_list,
+                                |peer| {
+                                    xcr_cli::cli_resolve_account_address_for_wallet(
+                                        Some(pin_anchor.as_path()),
+                                        &t,
+                                        peer,
+                                    )
+                                },
+                            )
+                            .map_err(|e| format!("mandate-list failed: {e}"))?;
+                            let canonical = format_payable_address(&resolved);
+                            call_rpc(&mut |peer| cli_list_recurring_mandates(&canonical, peer))
+                                .map_err(|e| format!("mandate-list failed: {e}"))?
+                        }
+                    }
+                }
                 None => {
                     let unlocked = open_session_unlocked(false)?;
-                    format_payable_address(&unlocked.account_address(&parsed.wallet_path))
+                    let canonical =
+                        format_payable_address(&unlocked.account_address(&parsed.wallet_path));
+                    call_rpc(&mut |peer| cli_list_recurring_mandates(&canonical, peer))
+                        .map_err(|e| format!("mandate-list failed: {e}"))?
                 }
             };
-            let resp = call_rpc(&mut |peer| cli_list_recurring_mandates(&target, peer))
-                .map_err(|e| format!("mandate-list failed: {e}"))?;
             match resp {
                 NodeRpcResponse::RecurringMandateList { now_unix, mandates } => {
                     println!(

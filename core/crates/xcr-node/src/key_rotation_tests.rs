@@ -327,7 +327,8 @@ fn an_activated_key_change_hands_the_account_to_the_new_key_in_one_seal() {
         .unwrap();
 
     // Before the change the old key acts for the account, and the new key does not.
-    assert!(node.contract(&deposit_filter(account, &OLD, 1), &rules).0);
+    let df_req = deposit_filter(account, &OLD, 1);
+    assert!(node.contract(&df_req, &rules).0);
     assert!(!node.contract(&deposit_filter(account, &NEW, 2), &rules).0);
 
     let change = rotation(&chain, &account, 1, &OLD, &NEW);
@@ -347,11 +348,11 @@ fn an_activated_key_change_hands_the_account_to_the_new_key_in_one_seal() {
         stored_account.state.aux_commitment,
         key_record_commitment(&account, Some(&record))
     );
+    let expected_df_fee =
+        xcr_state_transition::consensus_dispatch::weight_scaled_fee(&df_req, MIN_BASE_FEE_BITS);
     let expected_rot_fee =
         xcr_state_transition::consensus_dispatch::weight_scaled_fee(&change, MIN_BASE_FEE_BITS);
-    let expected_total_fees = Amount::from_bits(MIN_BASE_FEE_BITS)
-        .checked_add(expected_rot_fee)
-        .unwrap();
+    let expected_total_fees = expected_df_fee.checked_add(expected_rot_fee).unwrap();
     assert_eq!(
         stored_account.state.balance,
         xcr(9).checked_sub(expected_total_fees).unwrap()

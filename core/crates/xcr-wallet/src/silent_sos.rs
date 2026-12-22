@@ -548,8 +548,26 @@ pub fn sweep_courier(
 ) -> Result<Amount, String> {
     let courier = sos_courier_seed(decoy_seed);
     let (_, held) = courier_balance(decoy_seed, node)?;
-    // The payment's fee, then the claim's fee, and something must be left to arrive.
-    let fees = sos_carrier_fee().bits() * 2;
+    // The payment's fee, then the canonical weight-scaled `ClaimStealthUtxoV3` fee, and something
+    // must be left to arrive.
+    let to_acct = xcr_sdk::account_keypair(to_seed);
+    let probe_claim_bytes = xcr_sdk::stealth_keypair(to_seed)
+        .sign_claim(
+            &crate::cli_chain(),
+            &Address::from_bytes([0x11; 32]),
+            &to_acct.address(),
+            &[0x22; 32],
+        )
+        .to_bytes();
+    let probe_claim_req = NodeRpcRequest::ClaimStealthUtxoV3 {
+        one_time_address: Address::from_bytes([0x11; 32]),
+        claimant_account: to_acct.address(),
+        claimant_pubkey: to_acct.public_key(),
+        claim_bytes: probe_claim_bytes,
+    };
+    let claim_fee_bits =
+        crate::helpers::weight_scaled_fee(MIN_BASE_FEE_BITS, &probe_claim_req).bits();
+    let fees = sos_carrier_fee().bits().saturating_add(claim_fee_bits);
     if held.bits() <= fees {
         return Err(String::from("The courier holds nothing worth moving."));
     }
@@ -563,9 +581,14 @@ pub fn sweep_courier(
         Ok(other) => return Err(format!("Unexpected reply from the network: {other:?}")),
         Err(e) => return Err(format!("Couldn't reach the network ({e}). Try again.")),
     }
-    cli_scan_and_claim_stealth_v2_with_seed(to_seed, node, true, None)
+    let (_, matches) = cli_scan_and_claim_stealth_v2_with_seed(to_seed, node, true, None)
         .map_err(|e| format!("Sent; your wallet will collect it on its next scan ({e})."))?;
-    Ok(Amount::from_bits(held.bits() - fees))
+    let claimed_bits: u128 = matches.iter().filter(|m| m.2).map(|m| m.1.bits()).sum();
+    Ok(Amount::from_bits(if claimed_bits > 0 {
+        claimed_bits
+    } else {
+        held.bits().saturating_sub(fees)
+    }))
 }
 
 /// The number the decoy vault will give its next withdrawal, which is where a new guardian's
@@ -880,6 +903,10 @@ pub const SOS_UNCOVERED_REQUESTS: &[(&str, &str)] = &[
     (
         "ClaimHtlcBtcSpv",
         "receives (claims an HTLC using a Bitcoin SPV proof)",
+    ),
+    (
+        "ClaimCrossShardReceipt",
+        "receives (permissionless cross-shard receipt Merkle inclusion claim; uses no wallet key)",
     ),
     (
         "RegisterMultisigEscapePolicy",

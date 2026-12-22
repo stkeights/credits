@@ -89,7 +89,10 @@ fn send_registration(
     if let CopilotChange::Set(key) = change
         && key == owner_pubkey
     {
-        return Err("You can't name yourself as your own co-pilot.".to_owned());
+        return Err(
+            "You can't name yourself as your own co-pilot (use another wallet's key, not your own)."
+                .to_owned(),
+        );
     }
     let salt = fresh_salt();
     let chain = crate::cli_chain();

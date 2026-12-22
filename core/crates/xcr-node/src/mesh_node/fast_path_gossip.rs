@@ -144,6 +144,11 @@ impl NodeState {
                     let missing_prior = match &tx.kind {
                         TransactionKind::FastTransfer { from, nonce, .. }
                         | TransactionKind::BatchFastTransfer { from, nonce, .. } => {
+                            // [DA-C3 F-01B]: Promote cold-evicted sender before inspecting local nonce.
+                            let _ = self
+                                .durability
+                                .ledger
+                                .promote_cold_account_if_needed(from)?;
                             let local_nonce = self
                                 .durability
                                 .ledger
@@ -318,7 +323,12 @@ impl NodeState {
         }
         // Pre-validate canonical transaction structure, state eligibility (non-locking), and
         // cryptographic sender signature BEFORE consuming relay slots or amplifying (`Item 12`,
-        // `RB3-MED-01`, `HI-24`).
+        // `RB3-MED-01`, `HI-24`, `DA-C3 F-01B`).
+        if let TransactionKind::FastTransfer { from, .. }
+        | TransactionKind::BatchFastTransfer { from, .. } = &tx.kind
+        {
+            let _ = self.durability.ledger.promote_cold_account_if_needed(from);
+        }
         let Some(sender) = SenderKey::of(tx, &self.durability.ledger) else {
             return;
         };

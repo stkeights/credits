@@ -91,9 +91,9 @@ use xcr_crypto::{PublicKey, SignatureScheme, ct_eq_slice};
 use xcr_primitives::{Address, Amount, Hash32};
 
 use crate::address_check::{KnownRecipient, RecipientCheck, canonical_address, check_recipient};
-use crate::cancellable_sends::{
-    DEFAULT_NEW_RECIPIENT_THRESHOLD_BITS, cancellable_send_cancel_id, sign_cancellable_send_cancel,
-};
+#[cfg(test)]
+use crate::cancellable_sends::sign_cancellable_send_cancel;
+use crate::cancellable_sends::{DEFAULT_NEW_RECIPIENT_THRESHOLD_BITS, cancellable_send_cancel_id};
 use crate::hex::{hex_decode, hex_decode_array, hex_encode};
 use crate::multipart_qr::{b64url_decode, b64url_encode};
 

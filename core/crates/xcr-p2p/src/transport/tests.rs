@@ -108,9 +108,17 @@ fn small_packets_are_not_fragmented_and_oversized_ones_are_refused() {
         fragment_packet(
             1,
             FragmentCookies::default(),
-            &vec![0u8; MAX_FRAGMENTED_PACKET_BYTES + 1]
+            &vec![0u8; MAX_FRAGMENTED_XQ02_PACKET_BYTES + 1]
         )
         .is_err()
+    );
+    assert!(
+        fragment_packet(
+            1,
+            FragmentCookies::default(),
+            &vec![0u8; MAX_FRAGMENTED_XQ02_PACKET_BYTES]
+        )
+        .is_ok()
     );
     assert!(
         fragment_packet(
@@ -466,7 +474,7 @@ fn hostile_datagrams_never_panic() {
         );
         assert!(
             out.as_ref()
-                .is_none_or(|p| p.len() <= MAX_FRAGMENTED_PACKET_BYTES)
+                .is_none_or(|p| p.len() <= MAX_FRAGMENTED_XQ02_PACKET_BYTES)
         );
         out
     });

@@ -45,9 +45,41 @@ use xcr_sdk::cheques::{DigitalCheque, check_cancel_digest, check_cash_digest};
 
 use crate::handles::handle_pins_anchor_for_role;
 use crate::helpers::{active_account_for_role, decode_hex32_cli};
+use crate::key_change::{peek_account_and_pubkey, rpc_account_keys_for};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::transfers::cli_resolve_account_address_for_wallet;
 use crate::wallet_file::load_wallet_seed_with_role_zeroizing;
+
+fn parse_digital_cheque_uri_for_node(
+    uri: &str,
+    node_addr: SocketAddr,
+) -> io::Result<DigitalCheque> {
+    let chain = crate::cli_chain();
+    if let Some(chk) = DigitalCheque::from_uri(&chain, uri) {
+        return Ok(chk);
+    }
+    let hex_part = uri
+        .trim()
+        .strip_prefix(DigitalCheque::PREFIX)
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid xcrcheck1_ check URI")
+        })?;
+    let raw = xcr_sdk::hex_decode(hex_part).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "invalid xcrcheck1_ check URI")
+    })?;
+    if let Some((drawer, drawer_pk)) = peek_account_and_pubkey(&raw)
+        && drawer_pk.to_address() != drawer
+    {
+        let keys = rpc_account_keys_for(node_addr, drawer)?;
+        if let Some(chk) = DigitalCheque::from_bytes_in(&keys, &chain, &raw) {
+            return Ok(chk);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "invalid xcrcheck1_ check URI",
+    ))
+}
 
 pub fn cli_check_issue(
     wallet_path: &WalletFile,
@@ -87,9 +119,7 @@ pub fn cli_check_cash(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let (seed, role) = load_wallet_seed_with_role_zeroizing(payee_wallet)?;
-    let chk = DigitalCheque::from_uri(&crate::cli_chain(), check_uri).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "invalid xcrcheck1_ check URI")
-    })?;
+    let chk = parse_digital_cheque_uri_for_node(check_uri, node_addr)?;
     if actual_amount.is_zero() || actual_amount > chk.max_amount {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -120,9 +150,7 @@ pub fn cli_check_cancel(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let (seed, role) = load_wallet_seed_with_role_zeroizing(drawer_wallet)?;
-    let chk = DigitalCheque::from_uri(&crate::cli_chain(), check_uri).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "invalid xcrcheck1_ check URI")
-    })?;
+    let chk = parse_digital_cheque_uri_for_node(check_uri, node_addr)?;
     let (_, mut kp) = active_account_for_role(drawer_wallet.path(), seed.as_bytes(), role);
     let actor_pubkey = kp.public_key();
     let digest = check_cancel_digest(&crate::cli_chain(), &chk.check_id);

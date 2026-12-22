@@ -185,6 +185,17 @@ pub(super) struct BftDagCoordinator {
     last_requested: BTreeMap<(EpochId, u64, Hash32), Instant>,
 }
 
+/// Outcome of ingesting a candidate [`DagVertex`] into [`BftDagCoordinator`], distinguishing
+/// valid out-of-order orphans and duplicates from genuinely forged/invalid frames (`DA-C3 F-11`)
+/// so honest validators experiencing network jitter are never penalized as misbehaving peers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VertexIngestOutcome {
+    Admitted,
+    Orphaned,
+    Ignored,
+    Invalid,
+}
+
 impl BftDagCoordinator {
     /// Opens the coordinator for `active_epoch`, restoring `dag_votes.bin` if it matches
     /// `active_epoch` (and failing closed if `dag_votes.bin` is corrupt).
@@ -340,15 +351,44 @@ impl BftDagCoordinator {
         epoch_seed: Hash32,
         vertex: DagVertex,
     ) -> (bool, Vec<CommittedDagWave>, Vec<CertifiedDagBatch>) {
+        let (outcome, committed, certified) =
+            self.ingest_vertex_and_linearize_checked(chain, committee, bundles, epoch_seed, vertex);
+        (
+            outcome == VertexIngestOutcome::Admitted,
+            committed,
+            certified,
+        )
+    }
+
+    fn ingest_vertex_and_linearize_checked(
+        &mut self,
+        chain: ChainDomain,
+        committee: &QuorumCommittee,
+        bundles: &BTreeMap<Address, HybridKeyBundle>,
+        epoch_seed: Hash32,
+        vertex: DagVertex,
+    ) -> (
+        VertexIngestOutcome,
+        Vec<CommittedDagWave>,
+        Vec<CertifiedDagBatch>,
+    ) {
         if vertex.epoch != self.epoch || vertex.round >= MAX_DAG_ROUNDS_PER_EPOCH {
-            return (false, Vec::new(), Vec::new());
+            return (VertexIngestOutcome::Ignored, Vec::new(), Vec::new());
         }
-        if self.seen_vertices.contains(&vertex.id) {
-            return (false, Vec::new(), Vec::new());
+        if self.seen_vertices.contains(&vertex.id) || self.orphan_vertices.contains_key(&vertex.id)
+        {
+            return (VertexIngestOutcome::Ignored, Vec::new(), Vec::new());
         }
         let engine = self.ensure_engine(chain, committee, bundles);
+        if engine
+            .committee()
+            .members_missing_key_bundles()
+            .contains(&vertex.author)
+        {
+            return (VertexIngestOutcome::Ignored, Vec::new(), Vec::new());
+        }
         if !vertex.verify(&chain, engine.committee()) {
-            return (false, Vec::new(), Vec::new());
+            return (VertexIngestOutcome::Invalid, Vec::new(), Vec::new());
         }
         let vid = vertex.id;
         let vround = vertex.round;
@@ -365,14 +405,19 @@ impl BftDagCoordinator {
                 if evict_round < vround {
                     self.orphan_vertices.remove(&evict_id);
                 } else {
-                    return (false, Vec::new(), Vec::new());
+                    return (VertexIngestOutcome::Ignored, Vec::new(), Vec::new());
                 }
             }
             self.orphan_vertices.insert(vid, vertex);
-            return (false, Vec::new(), Vec::new());
+            return (VertexIngestOutcome::Orphaned, Vec::new(), Vec::new());
         }
         if !engine.insert_vertex(vertex) {
-            return (false, Vec::new(), Vec::new());
+            let outcome = if engine.vertex(&vid).is_some() {
+                VertexIngestOutcome::Ignored
+            } else {
+                VertexIngestOutcome::Invalid
+            };
+            return (outcome, Vec::new(), Vec::new());
         }
         if self.seen_vertices.len() < MAX_SEEN_VERTICES {
             self.seen_vertices.insert(vid);
@@ -449,7 +494,11 @@ impl BftDagCoordinator {
             }
         }
 
-        (true, newly_committed, newly_certified)
+        (
+            VertexIngestOutcome::Admitted,
+            newly_committed,
+            newly_certified,
+        )
     }
 
     /// Computes the next `(round, parents)` this validator may author right now, if any.
@@ -1004,7 +1053,9 @@ impl NodeState {
         self.handle_assembled_dag_certs(committee, to_broadcast_commits);
     }
 
-    /// Handles an incoming [`P2pMessage::BftDagVertex`].
+    /// Handles an incoming [`P2pMessage::BftDagVertex`] (`DA-C3 F-11`): enforces per-peer request
+    /// rate limits, verifies author committee membership BEFORE heavy PQ verification, and
+    /// penalizes forged/non-committee frames via `record_peer_misbehavior`.
     pub(super) fn on_bft_dag_vertex(
         &mut self,
         src: SocketAddr,
@@ -1013,10 +1064,12 @@ impl NodeState {
         let P2pMessage::BftDagVertex { vertex } = msg else {
             unreachable!("dispatched by message type")
         };
+        let now = Instant::now();
         if self.consensus.standby_locked
             || self.peers.wan_sync.peer.is_some()
             || !self.bft_dag_active()
             || vertex.epoch != self.consensus.active_epoch
+            || !self.peers.p2p_request_budget.allow_request(src, now)
         {
             return Ok(Flow::Continue);
         }
@@ -1029,46 +1082,67 @@ impl NodeState {
         else {
             return Ok(Flow::Continue);
         };
+        // [DA-C3 F-11]: Check committee membership BEFORE heavy PQ signature verification.
+        if committee.get_member(&vertex.author).is_none() {
+            self.record_peer_misbehavior(src, 2);
+            return Ok(Flow::Continue);
+        }
         let bundles = self.receiver_bundles_for_committee_missing(&committee);
-        let (admitted, committed, certified) = self.consensus.bft_dag.ingest_vertex_and_linearize(
-            self.config.chain,
-            &committee,
-            &bundles,
-            self.consensus.active_epoch_seed,
-            vertex.clone(),
-        );
-        if admitted {
-            self.request_missing_ops(&vertex.shared_tx_ids, Some(src));
-            if !self
-                .consensus
-                .bft_dag
-                .certified_waves
-                .contains_key(&(vertex.round / 3))
-            {
-                let targets =
-                    self.dag_relay_targets(&committee, src, Some(vertex.author), DAG_RELAY_FANOUT);
-                if !targets.is_empty() {
-                    let relay_msg = P2pMessage::BftDagVertex { vertex };
-                    for peer in targets {
-                        let _ = send_encrypted(
-                            &mut self.peers.endpoint,
-                            &mut self.peers.sessions,
-                            peer,
-                            &relay_msg,
-                        );
+        let (outcome, committed, certified) =
+            self.consensus.bft_dag.ingest_vertex_and_linearize_checked(
+                self.config.chain,
+                &committee,
+                &bundles,
+                self.consensus.active_epoch_seed,
+                vertex.clone(),
+            );
+        match outcome {
+            VertexIngestOutcome::Invalid => {
+                self.record_peer_misbehavior(src, 2);
+                return Ok(Flow::Continue);
+            }
+            VertexIngestOutcome::Orphaned | VertexIngestOutcome::Ignored => {
+                return Ok(Flow::Continue);
+            }
+            VertexIngestOutcome::Admitted => {
+                self.request_missing_ops(&vertex.shared_tx_ids, Some(src));
+                if !self
+                    .consensus
+                    .bft_dag
+                    .certified_waves
+                    .contains_key(&(vertex.round / 3))
+                {
+                    let targets = self.dag_relay_targets(
+                        &committee,
+                        src,
+                        Some(vertex.author),
+                        DAG_RELAY_FANOUT,
+                    );
+                    if !targets.is_empty() {
+                        let relay_msg = P2pMessage::BftDagVertex { vertex };
+                        for peer in targets {
+                            let _ = send_encrypted(
+                                &mut self.peers.endpoint,
+                                &mut self.peers.sessions,
+                                peer,
+                                &relay_msg,
+                            );
+                        }
                     }
                 }
-            }
-            self.handle_assembled_dag_certs(&committee, certified);
-            if committee.get_member(&self.identity.local_address).is_some() {
-                self.process_newly_committed_dag_waves(&committee, committed);
-                self.drive_bft_dag();
+                self.handle_assembled_dag_certs(&committee, certified);
+                if committee.get_member(&self.identity.local_address).is_some() {
+                    self.process_newly_committed_dag_waves(&committee, committed);
+                    self.drive_bft_dag();
+                }
             }
         }
         Ok(Flow::Continue)
     }
 
-    /// Handles an incoming [`P2pMessage::BftDagOrderVote`].
+    /// Handles an incoming [`P2pMessage::BftDagOrderVote`] (`DA-C3 F-11`): enforces per-peer
+    /// request rate limits, verifies signer committee membership BEFORE heavy PQ verification,
+    /// and penalizes forged/non-committee frames via `record_peer_misbehavior`.
     pub(super) fn on_bft_dag_order_vote(
         &mut self,
         src: SocketAddr,
@@ -1077,10 +1151,12 @@ impl NodeState {
         let P2pMessage::BftDagOrderVote { vote } = msg else {
             unreachable!("dispatched by message type")
         };
+        let now = Instant::now();
         if self.consensus.standby_locked
             || self.peers.wan_sync.peer.is_some()
             || !self.bft_dag_active()
             || vote.epoch != self.consensus.active_epoch
+            || !self.peers.p2p_request_budget.allow_request(src, now)
         {
             return Ok(Flow::Continue);
         }
@@ -1093,16 +1169,39 @@ impl NodeState {
         else {
             return Ok(Flow::Continue);
         };
+        // [DA-C3 F-11]: Check committee membership BEFORE heavy PQ signature verification.
+        if committee.get_member(&vote.validator).is_none() {
+            self.record_peer_misbehavior(src, 2);
+            return Ok(Flow::Continue);
+        }
         for member in committee.members_missing_key_bundles() {
             if let Some(b) = self.consensus.validator_bundles.get(&member) {
                 committee.attach_key_bundle(b);
+            } else if let Some(b) = self.durability.seal_chain.get_bundle(&member) {
+                committee.attach_key_bundle(&b);
             }
         }
+        if committee
+            .members_missing_key_bundles()
+            .contains(&vote.validator)
+        {
+            return Ok(Flow::Continue);
+        }
+        let vote_key = (vote.wave, vote.anchor_id, vote.batch_digest);
+        let bucket_full = !self
+            .consensus
+            .bft_dag
+            .pending_order_votes
+            .contains_key(&vote_key)
+            && self.consensus.bft_dag.pending_order_votes.len() >= MAX_VOTE_BUCKETS;
         let Some((newly_added, maybe_cert)) =
             self.consensus
                 .bft_dag
                 .ingest_order_vote(&self.config.chain, &committee, vote.clone())
         else {
+            if vote.wave < MAX_DAG_WAVES_PER_EPOCH && !bucket_full {
+                self.record_peer_misbehavior(src, 2);
+            }
             return Ok(Flow::Continue);
         };
         if newly_added && maybe_cert.is_none() {
@@ -1126,9 +1225,11 @@ impl NodeState {
         Ok(Flow::Continue)
     }
 
-    /// Handles an incoming [`P2pMessage::BftDagOrderCommit`].
+    /// Handles an incoming [`P2pMessage::BftDagOrderCommit`] (`DA-C3 F-11`).
     /// Accepted even after `seal_voting_started` so lagging validators can fetch and verify
-    /// certified waves referenced by a `SealProposal`.
+    /// certified waves referenced by a `SealProposal`. Enforces per-peer request rate limits,
+    /// verifies all signers belong to `committee` and reach quorum weight BEFORE heavy PQ
+    /// verification, and penalizes forged commits via `record_peer_misbehavior`.
     pub(super) fn on_bft_dag_order_commit(
         &mut self,
         src: SocketAddr,
@@ -1137,6 +1238,7 @@ impl NodeState {
         let P2pMessage::BftDagOrderCommit { cert, ordered_ops } = msg else {
             unreachable!("dispatched by message type")
         };
+        let now = Instant::now();
         if self.consensus.standby_locked
             || self.peers.wan_sync.peer.is_some()
             || !self
@@ -1145,6 +1247,15 @@ impl NodeState {
                 .rules_at(cert.epoch)
                 .certified_bft_dag_ordering
             || cert.epoch != self.consensus.active_epoch
+            || !self.peers.p2p_request_budget.allow_request(src, now)
+        {
+            return Ok(Flow::Continue);
+        }
+        if self
+            .consensus
+            .bft_dag
+            .certified_waves
+            .contains_key(&cert.wave)
         {
             return Ok(Flow::Continue);
         }
@@ -1157,10 +1268,38 @@ impl NodeState {
         else {
             return Ok(Flow::Continue);
         };
+        // [DA-C3 F-11]: Verify committee membership & threshold weight of all claimed signers
+        // BEFORE running heavy PQ signature verification on `cert.votes`.
+        let mut seen_signers = BTreeSet::new();
+        let mut claimed_weight: u128 = 0;
+        let mut all_members = !cert.votes.is_empty();
+        for (signer, _) in &cert.votes {
+            let Some(member) = committee.get_member(signer) else {
+                all_members = false;
+                break;
+            };
+            if seen_signers.insert(*signer) {
+                claimed_weight = claimed_weight.saturating_add(u128::from(member.weight));
+            }
+        }
+        if !all_members || claimed_weight < u128::from(committee.quorum_threshold()) {
+            self.record_peer_misbehavior(src, 2);
+            return Ok(Flow::Continue);
+        }
         for member in committee.members_missing_key_bundles() {
             if let Some(b) = self.consensus.validator_bundles.get(&member) {
                 committee.attach_key_bundle(b);
+            } else if let Some(b) = self.durability.seal_chain.get_bundle(&member) {
+                committee.attach_key_bundle(&b);
             }
+        }
+        let missing_bundles = committee.members_missing_key_bundles();
+        if cert
+            .votes
+            .iter()
+            .any(|(signer, _)| missing_bundles.contains(signer))
+        {
+            return Ok(Flow::Continue);
         }
         if self.consensus.bft_dag.record_certified_wave(
             &self.config.chain,
@@ -1181,6 +1320,8 @@ impl NodeState {
                     );
                 }
             }
+        } else {
+            self.record_peer_misbehavior(src, 2);
         }
         Ok(Flow::Continue)
     }

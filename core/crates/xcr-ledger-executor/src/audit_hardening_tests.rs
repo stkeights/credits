@@ -1447,3 +1447,257 @@ fn bi_h07_live_swap_holder_consent_and_replace_escape_key_wire_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Regression (`DA-P4-HIGH-02`): verifies that closed-contract pruning via
+/// `PersistentLedger::prune_closed_contracts_with_bond_refunds` and `run_post_seal_hygiene`
+/// emits durable WAL bond-refund records (`SetStateBondLockWithOwner { locked_bond_bits: 0 }` +
+/// `UpsertAccount` / `ArchiveRecord::Snapshot`), conserves total supply bit-for-bit, handles
+/// multiple closed contracts per owner + cold-evicted owners + archived stubs, matches
+/// `xcr_state_transition::fee_market::prune_closed_contracts_with_bond_refunds` bit-for-bit,
+/// and replays identically after reopening `credit.wal` from disk!
+#[test]
+fn da_p4_high02_prune_closed_contracts_emits_conserved_wal_bond_refunds_and_matches_protocol() {
+    use std::collections::BTreeSet;
+    use xcr_primitives::{Address, EpochId};
+    use xcr_wal_store::disk_state_store::DiskStateStoreConfig;
+    use xcr_wal_store::{ArchiveRecord, ArchivedAccountStub, LedgerState};
+
+    let dir = scratch_dir("da_p4_high02_bond_refund_prune");
+    let wal_path = dir.join("credit.wal");
+    let mut ledger = PersistentLedger::open_with_disk_state(
+        &wal_path,
+        dir.join("cold_kv"),
+        DiskStateStoreConfig {
+            memtable_flush_bytes: 1024,
+            max_sstables: 4,
+            sync_on_write: false,
+        },
+    )
+    .unwrap();
+    ledger.set_cold_eviction_enabled(true);
+
+    let alice = xcr_contracts::keys::account_keypair(&[0xc1; 32]);
+    let bob = xcr_contracts::keys::account_keypair(&[0xc2; 32]);
+    let charlie_addr = Address::from_bytes([0xc3; 32]);
+
+    let bond_a1 = 2_000_000u128;
+    let bond_a2 = 1_500_000u128;
+    let bond_bob = 3_000_000u128;
+    let bond_charlie = 500_000u128;
+    let total_bonds = bond_a1 + bond_a2 + bond_bob + bond_charlie;
+
+    let alice_start = Amount::from_credits(50).unwrap();
+    let bob_start = Amount::from_credits(40).unwrap();
+    let charlie_archived_start = 10_000_000u128;
+
+    let v_a1 = Hash32([0xd1; 32]);
+    let v_a2 = Hash32([0xd2; 32]);
+    let v_bob = Hash32([0xd3; 32]);
+    let v_charlie = Hash32([0xd4; 32]);
+
+    let setup_records = vec![
+        WalRecord::RecordEpochSettlement {
+            epoch: EpochId(1),
+            minted_emission: Amount::from_credits(100).unwrap(),
+            worker_fees: Amount::ZERO,
+            burned_fees: Amount::ZERO,
+            payouts: Vec::new(),
+        },
+        WalRecord::UpsertAccount {
+            address: alice.address(),
+            public_key: alice.public_key(),
+            state: AccountState::new(
+                alice_start
+                    .checked_sub(Amount::from_bits(bond_a1 + bond_a2))
+                    .unwrap(),
+                Amount::from_credits(100).unwrap(),
+            ),
+        },
+        WalRecord::UpsertAccount {
+            address: bob.address(),
+            public_key: bob.public_key(),
+            state: AccountState::new(
+                bob_start.checked_sub(Amount::from_bits(bond_bob)).unwrap(),
+                Amount::from_credits(100).unwrap(),
+            ),
+        },
+        WalRecord::Archive(ArchiveRecord::Snapshot {
+            roots: Vec::new(),
+            stubs: vec![(
+                charlie_addr,
+                ArchivedAccountStub {
+                    nonce_floor: 1,
+                    outstanding: 1,
+                    archived_bits: charlie_archived_start,
+                },
+            )],
+        }),
+        // Two spent ScriptVaults bonded by Alice (verifies cumulative same-owner refunds in one batch!).
+        WalRecord::UpsertScriptVault {
+            vault: xcr_state::StoredScriptVault {
+                vault_id: v_a1,
+                depositor: alice.address(),
+                script_hash: Hash32([0x01; 32]),
+                amount: Amount::ZERO,
+                spent: true,
+            },
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        },
+        WalRecord::SetStateBondLockWithOwner {
+            object_id: v_a1,
+            owner: alice.address(),
+            locked_bond_bits: bond_a1,
+        },
+        WalRecord::UpsertScriptVault {
+            vault: xcr_state::StoredScriptVault {
+                vault_id: v_a2,
+                depositor: alice.address(),
+                script_hash: Hash32([0x02; 32]),
+                amount: Amount::ZERO,
+                spent: true,
+            },
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        },
+        WalRecord::SetStateBondLockWithOwner {
+            object_id: v_a2,
+            owner: alice.address(),
+            locked_bond_bits: bond_a2,
+        },
+        // One cancelled CancellableSend bonded by Bob (remains in RAM until pruned).
+        WalRecord::UpsertCancellableSend {
+            tx_id: v_bob,
+            send: xcr_state::StoredCancellableSend {
+                send_id: v_bob,
+                sender: bob.address(),
+                recipient: alice.address(),
+                amount: Amount::ZERO,
+                cancel_until_unix: 100,
+                status: xcr_state::CANCELLABLE_CANCELLED,
+                copilot_at_creation: None,
+            },
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        },
+        WalRecord::SetStateBondLockWithOwner {
+            object_id: v_bob,
+            owner: bob.address(),
+            locked_bond_bits: bond_bob,
+        },
+        // One spent ScriptVault bonded by archived-stub Charlie.
+        WalRecord::UpsertScriptVault {
+            vault: xcr_state::StoredScriptVault {
+                vault_id: v_charlie,
+                depositor: charlie_addr,
+                script_hash: Hash32([0x04; 32]),
+                amount: Amount::ZERO,
+                spent: true,
+            },
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        },
+        WalRecord::SetStateBondLockWithOwner {
+            object_id: v_charlie,
+            owner: charlie_addr,
+            locked_bond_bits: bond_charlie,
+        },
+    ];
+
+    // Mirror exact pre-prune state in a pure `LedgerState` for protocol parity comparison!
+    let mut proto_state = LedgerState::new();
+    for rec in &setup_records {
+        proto_state.apply_in_memory(rec.clone(), true);
+    }
+    ledger.append_batch(setup_records).unwrap();
+    assert_eq!(ledger.state_merkle_root(), proto_state.state_merkle_root());
+    assert_eq!(ledger.state_bonds_total_bits, total_bonds);
+
+    let conserved_before = ledger.accounts_total_bits
+        + ledger.locked_contracts_total_bits
+        + ledger.archived_stubs[&charlie_addr].archived_bits;
+    let records_before = ledger.record_count();
+
+    let now_unix = 2_000_000_000u64;
+    let grace = xcr_wal_store::HTLC_PREIMAGE_GRACE_SECS;
+
+    // Run canonical protocol in-memory `prune_closed_contracts_with_bond_refunds` on `proto_state`.
+    let (proto_evicted, proto_refunded) =
+        xcr_state_transition::fee_market::prune_closed_contracts_with_bond_refunds(
+            &mut proto_state,
+            now_unix,
+            grace,
+        );
+    assert_eq!(proto_evicted, 4);
+    assert_eq!(proto_refunded, total_bonds);
+
+    // Run post-seal hygiene (`DA-P4-HIGH-02` wired via `prune_closed_contracts_with_bond_refunds`)
+    // on `ledger` (with `persist_wal_compaction: false` first to prove WAL records were emitted!).
+    let cfg = crate::hygiene::PostSealHygieneConfig {
+        persist_wal_compaction: false,
+        htlc_preimage_grace_secs: grace,
+        ..crate::hygiene::PostSealHygieneConfig::default()
+    };
+    let report = crate::hygiene::run_post_seal_hygiene_consensus(
+        &mut ledger,
+        EpochId(2),
+        now_unix,
+        &cfg,
+        &crate::hygiene::ConsensusExcludedAccounts::from_consensus_inputs(
+            BTreeSet::new(),
+            BTreeSet::new(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(report.closed_contracts_pruned, 4);
+    assert!(
+        ledger.record_count() >= records_before + 8,
+        "4 bond refunds must emit 8 WAL records (SetStateBondLockWithOwner + credit each)"
+    );
+    assert_eq!(ledger.state_bonds_total_bits, 0);
+    assert_eq!(ledger.locked_contracts_total_bits, 0);
+    assert_eq!(ledger.accounts[&alice.address()].state.balance, alice_start);
+    assert_eq!(ledger.accounts[&bob.address()].state.balance, bob_start);
+    assert_eq!(
+        ledger.archived_stubs[&charlie_addr].archived_bits,
+        charlie_archived_start + bond_charlie
+    );
+
+    let conserved_after = ledger.accounts_total_bits
+        + ledger.locked_contracts_total_bits
+        + ledger.archived_stubs[&charlie_addr].archived_bits;
+    assert_eq!(
+        conserved_after, conserved_before,
+        "DA-P4-HIGH-02: bond refunds on pruning must conserve total supply bit-for-bit"
+    );
+    assert_eq!(
+        ledger.state_merkle_root(),
+        proto_state.state_merkle_root(),
+        "DA-P4-HIGH-02: WAL-persisted pruning bond refunds must match protocol state_merkle_root() bit-for-bit"
+    );
+
+    let expected_root = ledger.state_merkle_root();
+    drop(ledger);
+
+    // Reopen `credit.wal` from disk: emitted WAL bond-refund records MUST replay bit-for-bit!
+    let reopened = PersistentLedger::open(&wal_path).unwrap();
+    assert_eq!(reopened.state_bonds_total_bits, 0);
+    assert_eq!(reopened.locked_contracts_total_bits, 0);
+    assert_eq!(
+        reopened.accounts[&alice.address()].state.balance,
+        alice_start
+    );
+    assert_eq!(reopened.accounts[&bob.address()].state.balance, bob_start);
+    assert_eq!(
+        reopened.archived_stubs[&charlie_addr].archived_bits,
+        charlie_archived_start + bond_charlie
+    );
+    assert_eq!(
+        reopened.state_merkle_root(),
+        expected_root,
+        "replaying emitted WAL bond refund records must reproduce bit-identical state_merkle_root()"
+    );
+
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}

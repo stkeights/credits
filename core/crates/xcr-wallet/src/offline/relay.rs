@@ -65,11 +65,21 @@ pub fn relay_code(req: &NodeRpcRequest) -> String {
 /// offline (`xcroffline1_…`). Only complete, correctly signed payments are accepted, so a relay
 /// never forwards anything it can't stand behind, and can't change what it forwards.
 pub fn read_relay_code(code: &str) -> Result<RelayRequest, String> {
+    read_relay_code_in(&xcr_sdk::key_rotation::NotRotated, code)
+}
+
+/// [`read_relay_code`] verifying sender and recipient signatures/keys against ledger `keys`
+/// (supporting rotated `SLH-DSA-256s`, `HybridMlDsa87`, `SlhDsa`, and `HybridMultisig` accounts;
+/// `DA-C4-05`).
+pub fn read_relay_code_in(
+    keys: &dyn xcr_sdk::key_rotation::AccountKeys,
+    code: &str,
+) -> Result<RelayRequest, String> {
     let t = code.trim();
     if t.starts_with(OFFLINE_PAYMENT_PREFIX) {
         let p = OfflinePayment::from_text(t)
             .ok_or_else(|| String::from("That offline payment is incomplete or damaged."))?;
-        return relay_offline_payment(&p, None);
+        return relay_offline_payment_in(keys, &p, None);
     }
     let body = t.strip_prefix(RELAY_PREFIX).ok_or_else(|| {
         String::from("That isn't a payment to pass on (xcrrelay1_… or xcroffline1_…).")
@@ -99,7 +109,14 @@ pub fn read_relay_code(code: &str) -> Result<RelayRequest, String> {
                 *amount,
                 *fee,
             );
-            if expected != *tx_id || !verify_lane_sig(sender_pubkey, sender, tx_id, signature_bytes)
+            if expected != *tx_id
+                || !xcr_sdk::lanes::verify_lane_sig_in(
+                    keys,
+                    sender_pubkey,
+                    sender,
+                    tx_id,
+                    signature_bytes,
+                )
             {
                 return Err("That payment's signature doesn't check out.".into());
             }
@@ -124,20 +141,83 @@ pub fn read_relay_code(code: &str) -> Result<RelayRequest, String> {
         } => {
             let p = OfflinePayment::decode(payment_bytes)
                 .ok_or_else(|| String::from("That offline payment is incomplete or damaged."))?;
-            relay_offline_payment(&p, *recipient_pubkey)
+            relay_offline_payment_in(keys, &p, *recipient_pubkey)
         }
         _ => Err("That code isn't a payment this app passes on.".into()),
     }
 }
 
-pub(super) fn relay_offline_payment(
+/// Reads and verifies a relay or offline payment code against `node`, fetching `GetKeyRecord`
+/// whenever the sender or recipient has rotated their account key (`DA-C4-05`).
+pub fn read_relay_code_for_node(code: &str, node: SocketAddr) -> Result<RelayRequest, String> {
+    if let Ok(req) = read_relay_code(code) {
+        return Ok(req);
+    }
+    let t = code.trim();
+    let mut accounts_to_fetch: Vec<Address> = Vec::new();
+    if t.starts_with(OFFLINE_PAYMENT_PREFIX) {
+        if let Some(p) = OfflinePayment::from_text(t)
+            && p.terms.owner_pubkey.to_address() != p.terms.owner
+        {
+            accounts_to_fetch.push(p.terms.owner);
+        }
+    } else if let Some(body) = t.strip_prefix(RELAY_PREFIX)
+        && let Some(bytes) = b64url_decode(body)
+        && let Some(req) = NodeRpcRequest::decode(&bytes)
+    {
+        match req {
+            NodeRpcRequest::ParallelLanePay {
+                sender,
+                sender_pubkey,
+                ..
+            } => {
+                if sender_pubkey.to_address() != sender {
+                    accounts_to_fetch.push(sender);
+                }
+            }
+            NodeRpcRequest::ClaimOfflinePayment {
+                payment_bytes,
+                recipient_pubkey,
+            } => {
+                if let Some(p) = OfflinePayment::decode(&payment_bytes) {
+                    if p.terms.owner_pubkey.to_address() != p.terms.owner {
+                        accounts_to_fetch.push(p.terms.owner);
+                    }
+                    if recipient_pubkey.is_some_and(|pk| pk.to_address() != p.recipient) {
+                        accounts_to_fetch.push(p.recipient);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if accounts_to_fetch.is_empty() {
+        return read_relay_code(code);
+    }
+    let mut keys = crate::key_change::MapAccountKeys::default();
+    for acct in accounts_to_fetch {
+        if let Ok(Some(rec)) = crate::key_change::cli_key_record(&acct, node) {
+            keys.records.insert(acct, rec);
+        }
+    }
+    read_relay_code_in(&keys, code)
+}
+
+pub(super) fn relay_offline_payment_in(
+    keys: &dyn xcr_sdk::key_rotation::AccountKeys,
     p: &OfflinePayment,
     recipient_pubkey: Option<PublicKey>,
 ) -> Result<RelayRequest, String> {
-    if !p.verify_signature(&crate::cli_chain()) || !p.is_within_allowance() {
+    if !p.verify_signature_in(keys, &crate::cli_chain()) || !p.is_within_allowance() {
         return Err("That offline payment's signature doesn't check out.".into());
     }
-    if recipient_pubkey.is_some_and(|pk| pk.to_address() != p.recipient) {
+    if let Some(pk) = recipient_pubkey
+        && !xcr_sdk::key_rotation::authorised_spend_key(
+            &p.recipient,
+            keys.key_record(&p.recipient).as_ref(),
+            &pk,
+        )
+    {
         return Err("That code names the wrong recipient key.".into());
     }
     Ok(RelayRequest {
@@ -483,7 +563,7 @@ pub(super) fn keep_code(
 /// Passes someone's code on. If the network can't take it now, this phone keeps it and passes
 /// it on by itself once it's online ([`OfflineAction::Refresh`]).
 pub(super) fn pass_on(s: &mut Session<'_>, code: &str) -> Result<String, String> {
-    let r = read_relay_code(code)?;
+    let r = read_relay_code_for_node(code, s.ctx.node)?;
     let outcome = submit_relay(s.ctx.node, &r, RPC_TIMEOUT);
     let now = s.ctx.now_unix;
     // Kept so the list shows what happened (and it's sent again later if it must be), unless
@@ -647,7 +727,7 @@ pub(super) fn send_now(s: &mut Session<'_>, tx_id: &Hash32) -> Result<String, St
         "cancelled" => return Err("It was cancelled, so it can never settle.".into()),
         _ => {}
     }
-    let r = read_relay_code(&o.code)?;
+    let r = read_relay_code_for_node(&o.code, node)?;
     o.status = "waiting".into();
     o.tries = 0;
     let outcome = submit_relay(node, &r, RPC_TIMEOUT);
@@ -723,7 +803,7 @@ pub(super) fn cancel_relayed(s: &mut Session<'_>, tx_id: &Hash32) -> Result<Stri
                 .into(),
         );
     }
-    let already_settled = read_relay_code(&o.code)
+    let already_settled = read_relay_code_for_node(&o.code, node)
         .ok()
         .and_then(|r| relay_state_io(node, &r, QUICK_TIMEOUT).ok())
         == Some(RelayState::Settled)
@@ -778,7 +858,7 @@ pub(super) fn cancel_relayed(s: &mut Session<'_>, tx_id: &Hash32) -> Result<Stri
             ))
         }
         Ok(NodeRpcResponse::ContractReceipt { .. }) => {
-            let settled_now = read_relay_code(&o.code)
+            let settled_now = read_relay_code_for_node(&o.code, node)
                 .ok()
                 .and_then(|r| relay_state_io(node, &r, QUICK_TIMEOUT).ok())
                 == Some(RelayState::Settled)

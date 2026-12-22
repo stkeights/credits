@@ -110,9 +110,13 @@ pub fn cli_send_to_recipient_with_seed(
     // rather than route around the recipient's own choice.
     if matches!(recipient, Recipient::Handle(_) | Recipient::Account(_)) {
         let (me, _) = crate::helpers::active_account_for_seed(seed);
-        if let Some(why) =
-            deposit_filter::check_before_paying(&me, recipient.as_str(), amount, node_addr)
-        {
+        if let Some(why) = deposit_filter::check_before_paying_for_seed(
+            seed,
+            &me,
+            recipient.as_str(),
+            amount,
+            node_addr,
+        ) {
             return Err(SafeSendError::Rejected(why));
         }
     }

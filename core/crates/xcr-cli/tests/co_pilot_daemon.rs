@@ -367,9 +367,10 @@ fn the_same_through_the_xcr_cli_binary(dir: &Path, node: SocketAddr, carol_w: &P
     let out = cli(carol_w, node, &["copilot-undo", "--code", &code_path]);
     assert!(out.contains("already cancelled"), "{out}");
     assert_eq!(balance(erin, node), before.checked_add(xcr(6)).unwrap());
-    // Erin is out 1 XCR to Frank, fees and note carriers, and nothing else.
+    // Erin is out 1 XCR to Frank, weight-scaled contract fees, and `NOTE_CARRIER_BITS` note
+    // carriers (each covering `ClaimStealthUtxoV3`'s 5-unit claim fee), and nothing else.
     assert_eq!(balance(frank, node), f0.checked_add(xcr(1)).unwrap());
-    assert!(e0.bits() - balance(erin, node).bits() < xcr(1).bits() + 40 * MIN_BASE_FEE_BITS);
+    assert!(e0.bits() - balance(erin, node).bits() < xcr(1).bits() + 64 * MIN_BASE_FEE_BITS);
 }
 
 #[test]

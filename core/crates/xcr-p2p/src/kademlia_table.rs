@@ -147,6 +147,7 @@ pub struct KademliaRoutingTable {
     /// 256-bit occupancy bitmap (`word = bucket / 64`, `bit = bucket % 64`) enabling `O(K log K)`
     /// XOR-nearest bucket traversal in [`Self::closest_peers`] without scanning empty buckets.
     non_empty_buckets: [u64; 4],
+    require_public_ips: bool,
 }
 
 /// Maximum public peers sharing the same IPv4 `/24` or IPv6 `/56` subnet in a single Kademlia bucket.
@@ -158,7 +159,43 @@ impl KademliaRoutingTable {
             local_address,
             buckets: vec![Vec::new(); 256],
             non_empty_buckets: [0u64; 4],
+            require_public_ips: false,
         }
+    }
+
+    /// Configures whether routing-table contacts must carry globally routable public unicast IPs
+    /// (`true` for Mainnet/Testnet, `false` for LocalDevnet/tests, `DA-C2-02`).
+    #[must_use]
+    pub fn with_require_public_ips(mut self, require: bool) -> Self {
+        self.set_require_public_ips(require);
+        self
+    }
+
+    /// Enables or disables public-IP enforcement on routing-table contacts, pruning any existing
+    /// non-public contacts when enabled (`DA-C2-02`).
+    pub fn set_require_public_ips(&mut self, require: bool) {
+        self.require_public_ips = require;
+        if require {
+            for idx in 0..256 {
+                let bucket = &mut self.buckets[idx];
+                if !bucket.is_empty() {
+                    bucket.retain(|e| {
+                        let ip = e.peer.socket_addr.ip();
+                        is_public_ip(&ip) && is_routable_dht_ip(&ip)
+                    });
+                    if bucket.is_empty() {
+                        self.set_bucket_occupied(idx, false);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when non-public IP addresses are rejected by this routing table (`DA-C2-02`).
+    #[inline]
+    #[must_use]
+    pub const fn require_public_ips(&self) -> bool {
+        self.require_public_ips
     }
 
     #[inline]
@@ -197,13 +234,16 @@ impl KademliaRoutingTable {
     /// Deterministic-clock version of [`Self::upsert_peer`] for liveness eviction and tests (`H-1`).
     pub fn upsert_peer_at(&mut self, mut peer: PeerDescriptor, now: Instant) -> bool {
         peer.socket_addr = crate::transport::canonical_peer_addr(peer.socket_addr);
-        if peer.socket_addr.port() == 0 || !is_routable_dht_ip(&peer.socket_addr.ip()) {
+        let peer_ip = peer.socket_addr.ip();
+        if peer.socket_addr.port() == 0
+            || !is_routable_dht_ip(&peer_ip)
+            || (self.require_public_ips && !is_public_ip(&peer_ip))
+        {
             return false;
         }
         let Some(idx) = bucket_index(&self.local_address, &peer.address) else {
             return false; // Ignore self
         };
-        let peer_ip = peer.socket_addr.ip();
         let peer_subnet = subnet_bucket(&peer_ip);
         let enforce_subnet_cap = peer_subnet != SubnetBucket::Loopback;
 
@@ -613,11 +653,17 @@ pub fn network_range(ip: &IpAddr) -> [u8; 5] {
     }
 }
 
-/// Rejects unspecified (`0.0.0.0/8`, `::`), broadcast, multicast, Class E (`240.0.0.0/4`),
-/// 6to4 (`2002::/16`), Teredo (`2001:0000::/32`), NAT64 (`64:ff9b::/96`), and RFC 6666 discard
-/// (`100::/64`) addresses from Kademlia routing (`NODE-15`), while still allowing loopback and
-/// private LAN addresses for local multi-node meshes.
+/// Validates whether `ip` is eligible for Kademlia/DHT routing (`NODE-15`, `DA-C2-02`):
+/// delegates to canonical [`xcr_wire_protocol::discovery_wire::is_routable_dht_ip`] and
+/// unconditionally rejects cloud-metadata / link-local (`169.254.0.0/16`, `fe80::/10`),
+/// deprecated IPv6 site-local (`fec0::/10`), AWS IMDSv2 IPv6 (`fd00:ec2::/32`), CGNAT
+/// (`100.64.0.0/10`), and benchmarking (`198.18.0.0/15`), while still allowing loopback and
+/// private LAN addresses for local multi-node devnet meshes. For public Mainnet/Testnet
+/// enforcement, pair with [`is_public_ip`] (or enable `require_public_ips`).
 pub fn is_routable_dht_ip(ip: &IpAddr) -> bool {
+    if !xcr_wire_protocol::discovery_wire::is_routable_dht_ip(ip) {
+        return false;
+    }
     let ip = match *ip {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => IpAddr::V4(v4),
@@ -628,25 +674,17 @@ pub fn is_routable_dht_ip(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let o = v4.octets();
-            !v4.is_unspecified()
-                && !v4.is_broadcast()
-                && !v4.is_multicast()
-                && o[0] != 0
-                && o[0] < 240
+            let is_cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+            let is_benchmarking = o[0] == 198 && (o[1] & 0xfe) == 18;
+            !v4.is_link_local() && !is_cgnat && !is_benchmarking
         }
         IpAddr::V6(v6) => {
             let segs = v6.segments();
             let first = segs[0];
-            let is_teredo = first == 0x2001 && segs[1] == 0x0000;
-            let is_6to4 = first == 0x2002;
-            let is_nat64 = first == 0x0064 && segs[1] == 0xff9b;
-            let is_discard = first == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
-            !v6.is_unspecified()
-                && !v6.is_multicast()
-                && !is_teredo
-                && !is_6to4
-                && !is_nat64
-                && !is_discard
+            let is_link_local = (first & 0xffc0) == 0xfe80;
+            let is_site_local = (first & 0xffc0) == 0xfec0;
+            let is_aws_imds_v6 = first == 0xfd00 && segs[1] == 0x0ec2;
+            !is_link_local && !is_site_local && !is_aws_imds_v6
         }
     }
 }
@@ -1051,5 +1089,84 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn da_c2_02_routable_dht_ip_and_public_table_reject_metadata_cgnat_benchmarking_and_local_ips()
+    {
+        for always_blocked in [
+            "169.254.169.254",
+            "169.254.0.1",
+            "::ffff:169.254.169.254",
+            "fd00:ec2::254",
+            "fe80::1",
+            "fec0::1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "::ffff:100.64.0.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "::ffff:198.18.0.1",
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+            "ff02::1",
+        ] {
+            let ip: IpAddr = always_blocked.parse().unwrap();
+            assert!(
+                !is_routable_dht_ip(&ip),
+                "{always_blocked} must be unconditionally rejected by is_routable_dht_ip"
+            );
+            assert!(
+                !is_public_ip(&ip),
+                "{always_blocked} must be rejected by is_public_ip"
+            );
+        }
+
+        let local = Address::from_bytes([0x00; 32]);
+        let mut public_table = KademliaRoutingTable::new(local).with_require_public_ips(true);
+        assert!(public_table.require_public_ips());
+        for (idx, blocked_str) in [
+            "169.254.169.254",
+            "fd00:ec2::254",
+            "fe80::1",
+            "fec0::1",
+            "100.64.0.1",
+            "198.18.0.1",
+            "10.0.0.1",
+            "127.0.0.1",
+            "::1",
+            "192.168.1.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "2001:db8::1",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut id = [0u8; 32];
+            id[0] = 0x80;
+            id[31] = idx as u8 + 1;
+            let sock = SocketAddr::new(blocked_str.parse().unwrap(), 9501);
+            assert!(
+                !public_table.upsert_peer(PeerDescriptor::new(
+                    Address::from_bytes(id),
+                    [idx as u8; 32],
+                    sock
+                )),
+                "public routing table must reject {blocked_str}"
+            );
+        }
+        assert_eq!(public_table.peer_count(), 0);
+
+        let mut pub_id = [0u8; 32];
+        pub_id[0] = 0x80;
+        pub_id[31] = 0xaa;
+        assert!(public_table.upsert_peer(PeerDescriptor::new(
+            Address::from_bytes(pub_id),
+            [0xaa; 32],
+            "8.8.8.8:9501".parse().unwrap(),
+        )));
+        assert_eq!(public_table.peer_count(), 1);
     }
 }

@@ -190,7 +190,7 @@ fn together_features_on_a_real_daemon() {
     let book = community_book_path(&dir, &alice, "practice");
 
     // --- Group pledge that reaches its goal: everything goes to the beneficiary. ---
-    let bob_hex = xcr_sdk::hex_encode(bob.as_bytes());
+    let bob_hex = xcr_crypto::format_payable_address(&bob);
     let (roof, resp) = group_pledge_create_with_seed(
         &alice_seed,
         &bob_hex,

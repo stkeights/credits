@@ -334,6 +334,9 @@ impl CommitTracker {
                 let sender = *from;
                 let tx_nonce = *nonce;
 
+                // [DA-C3 F-01B]: Promote cold-evicted sender account before checking nonce so
+                // cold-evicted accounts apply certified fast-pay commits cleanly.
+                let _ = ledger.promote_cold_account_if_needed(&sender)?;
                 let local_nonce = ledger.accounts.get(&sender).map(|sp| sp.state.nonce);
                 if local_nonce.is_some_and(|cur| cur > tx_nonce) {
                     // A payment with this number was applied already.
@@ -392,6 +395,11 @@ impl CommitTracker {
         unsettled_fee_bits: &mut i128,
         rules: &RuleSchedule,
     ) -> io::Result<()> {
+        let senders: BTreeSet<Address> = self.deferred.keys().map(|&(sender, _)| sender).collect();
+        // [DA-C3 F-01B]: Promote cold-evicted deferred senders before checking/draining nonces.
+        for &sender in &senders {
+            let _ = ledger.promote_cold_account_if_needed(&sender)?;
+        }
         // A payment whose number the Account has passed can never apply: another payment with
         // that number was certified and applied, which only a dishonest committee allows.
         self.deferred.retain(|(sender, nonce), _| {
@@ -400,7 +408,6 @@ impl CommitTracker {
                 .get(sender)
                 .is_none_or(|sp| sp.state.nonce <= *nonce)
         });
-        let senders: BTreeSet<Address> = self.deferred.keys().map(|&(sender, _)| sender).collect();
         for sender in senders {
             self.drain_deferred_for_sender(sender, ledger, locks, unsettled_fee_bits, rules)?;
         }
@@ -479,6 +486,8 @@ impl CommitTracker {
         unsettled_fee_bits: &mut i128,
         rules: &RuleSchedule,
     ) -> io::Result<()> {
+        // [DA-C3 F-01B]: Ensure cold-evicted sender account is resident before draining deferred commits.
+        let _ = ledger.promote_cold_account_if_needed(&sender)?;
         while let Some(expected_nonce) = ledger.accounts.get(&sender).map(|sp| sp.state.nonce) {
             let key = (sender, expected_nonce);
             let Some(queued) = self.deferred.get(&key) else {

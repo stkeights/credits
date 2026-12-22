@@ -432,15 +432,32 @@ impl NodeState {
             }
             self.send_hello(addr);
         }
+        let effective_hello_deadline = if self.identity.prefer_handshake_v4 {
+            HELLO_DEADLINE
+                .max(xcr_p2p::INBOUND_HANDSHAKE_TTL_SLH_DSA.saturating_add(Duration::from_secs(5)))
+        } else {
+            HELLO_DEADLINE
+        };
         let silent: Vec<SocketAddr> = self
             .peers
             .sessions
             .iter()
-            .filter(|(_, p)| p.hello.is_none() && p.since.elapsed() > HELLO_DEADLINE)
+            .filter(|(_, p)| p.hello.is_none() && p.since.elapsed() > effective_hello_deadline)
             .map(|(a, _)| *a)
             .collect();
         for addr in silent {
+            let was_v4_flight4_pending = self
+                .peers
+                .v4_responder_auth_cache
+                .remove(&xcr_p2p::canonical_peer_addr(addr))
+                .is_some();
             self.remove_peer_session(addr);
+            if was_v4_flight4_pending {
+                // Inbound V4 session whose fragmented ~30 KiB `ResponderAuth` (Flight 4) never
+                // completed under packet loss: drop the half-open session without poisoning
+                // `hello_backoff` for 10 minutes (`C3`).
+                continue;
+            }
             const MAX_HELLO_BACKOFF: usize = 4_096;
             if !self.peers.hello_backoff.contains_key(&addr)
                 && self.peers.hello_backoff.len() >= MAX_HELLO_BACKOFF

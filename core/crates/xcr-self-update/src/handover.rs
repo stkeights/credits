@@ -296,17 +296,55 @@ impl NodeSwarmUpdater {
             .unwrap_or(0)
             .max(self.last_custodian_activity_epoch)
             .max(phase_epoch)
+            .max(self.custodian_sunset_epoch.unwrap_or(0))
     }
 
-    /// Who may publish releases now (persisted phase prior to inactivity sunset evaluation).
+    /// Who may publish releases now (persisted phase, irreversibly retired once either the
+    /// ledger handover OR custodian inactivity sunset latches, `DA-C2-01`).
     pub const fn release_phase(&self) -> ReleaseAuthorityPhase {
-        self.phase
+        match (self.phase, self.custodian_sunset_epoch) {
+            (
+                ReleaseAuthorityPhase::Network {
+                    keys_retired_at_epoch,
+                },
+                Some(sunset_epoch),
+            ) => ReleaseAuthorityPhase::Network {
+                keys_retired_at_epoch: if keys_retired_at_epoch < sunset_epoch {
+                    keys_retired_at_epoch
+                } else {
+                    sunset_epoch
+                },
+            },
+            (ReleaseAuthorityPhase::Keyholders, Some(sunset_epoch)) => {
+                ReleaseAuthorityPhase::Network {
+                    keys_retired_at_epoch: sunset_epoch,
+                }
+            }
+            (phase, None) => phase,
+        }
     }
 
     /// Effective release authority phase at `current_epoch`, automatically enforcing
     /// [`xcr_release::CUSTODIAN_INACTIVITY_SUNSET_EPOCHS`] (`5 years`) into keyholder-free Phase 2
-    /// if all custodians disappear (`[S3-03]`).
+    /// if all custodians disappear (`[S3-03]`, `DA-C2-01`). Once custodian inactivity sunset has
+    /// latched, NEVER reverts back to `Keyholders`.
     pub const fn effective_release_phase(&self, current_epoch: u64) -> ReleaseAuthorityPhase {
+        if let Some(sunset_epoch) = self.custodian_sunset_epoch {
+            return match self.phase {
+                ReleaseAuthorityPhase::Network {
+                    keys_retired_at_epoch,
+                } => ReleaseAuthorityPhase::Network {
+                    keys_retired_at_epoch: if keys_retired_at_epoch < sunset_epoch {
+                        keys_retired_at_epoch
+                    } else {
+                        sunset_epoch
+                    },
+                },
+                ReleaseAuthorityPhase::Keyholders => ReleaseAuthorityPhase::Network {
+                    keys_retired_at_epoch: sunset_epoch,
+                },
+            };
+        }
         effective_release_phase(
             self.phase,
             current_epoch,
@@ -314,9 +352,43 @@ impl NodeSwarmUpdater {
         )
     }
 
+    /// Phase passed into `xcr-protocol`'s `ReleaseInstallContext`:
+    /// - When `custodian_sunset_epoch` is set and `epoch` is at or past
+    ///   `last_custodian_activity_epoch + CUSTODIAN_INACTIVITY_SUNSET_EPOCHS`, passing
+    ///   `self.phase` lets `verify_release_installable` report
+    ///   `custodian_inactivity_sunset_triggered = true` and disable unanimous emergency grace.
+    /// - If a caller queries an earlier `epoch` after sunset already latched, passing
+    ///   `self.effective_release_phase(epoch)` (`Network`) guarantees keyholder governance can
+    ///   NEVER revive even under clock regression (`DA-C2-01`).
+    pub(super) const fn protocol_install_phase(&self, epoch: u64) -> ReleaseAuthorityPhase {
+        match self.custodian_sunset_epoch {
+            Some(_) => {
+                if epoch.saturating_sub(self.last_custodian_activity_epoch)
+                    >= xcr_release::CUSTODIAN_INACTIVITY_SUNSET_EPOCHS
+                {
+                    self.phase
+                } else {
+                    self.effective_release_phase(epoch)
+                }
+            }
+            None => self.phase,
+        }
+    }
+
     /// Latest epoch at which the active keyholder authority signed a release or policy rotation.
     pub const fn last_custodian_activity_epoch(&self) -> u64 {
         self.last_custodian_activity_epoch
+    }
+
+    /// Highest build number ever accepted with valid keyholder signatures (`DA-C2-01`).
+    pub const fn highest_keyholder_build(&self) -> u64 {
+        self.highest_keyholder_build
+    }
+
+    /// Irreversible epoch at which custodian inactivity sunset permanently retired keyholder
+    /// override, if triggered (`DA-C2-01`).
+    pub const fn custodian_sunset_epoch(&self) -> Option<u64> {
+        self.custodian_sunset_epoch
     }
 
     /// Scalable per-epoch aggregated PoNC-work release window (`< 2 MiB` even at 1B miners, `[S3-04]`).
@@ -1045,6 +1117,9 @@ impl NodeSwarmUpdater {
     ) -> &ReleaseAuthority {
         let dir = self.releases_dir();
         let current_epoch = self.current_authority_eval_epoch();
+        if let Err(err) = self.latch_custodian_sunset(current_epoch) {
+            eprintln!("[self-update] warning: failed persisting custodian sunset state: {err}");
+        }
         let chain_path = dir.join(AUTHORITY_CHAIN_FILE);
         if crate::binary_swap::ensure_not_symlink(&chain_path).is_ok()
             && let Ok(text) = fs::read_to_string(&chain_path)
@@ -1145,15 +1220,16 @@ impl NodeSwarmUpdater {
             })?;
             let chain_path = dir.join(AUTHORITY_CHAIN_FILE);
             let prev_chain_text = self.chain.to_checkpointed_text();
+            let bounded_accepted_epoch = accepted_epoch.min(active_epoch);
             persist_rotation_acceptance_epoch(
                 &dir.join(AUTHORITY_CHAIN_EPOCHS_FILE),
                 rot_digest,
-                accepted_epoch,
+                bounded_accepted_epoch,
             )
             .map_err(|err| format!("failed to persist rotation acceptance epoch: {err}"))?;
             durable_write(&chain_path, &staged.to_checkpointed_text())
                 .map_err(|err| format!("failed to persist release authority chain: {err}"))?;
-            if let Err(err) = self.note_custodian_activity(active_epoch) {
+            if let Err(err) = self.note_custodian_activity(bounded_accepted_epoch) {
                 let _ = durable_write(&chain_path, &prev_chain_text);
                 return Err(format!(
                     "failed to persist custodian activity epoch for policy rotation: {err}"
@@ -1250,7 +1326,37 @@ impl NodeSwarmUpdater {
         Ok(added)
     }
 
+    /// Irreversibly latches `custodian_sunset_epoch` once `active_epoch` reaches
+    /// `last_custodian_activity_epoch + CUSTODIAN_INACTIVITY_SUNSET_EPOCHS` while in `Keyholders`
+    /// phase, persisting it durably to `handover.txt` (`DA-C2-01`).
+    pub(super) fn latch_custodian_sunset(&mut self, active_epoch: u64) -> io::Result<bool> {
+        if self.custodian_sunset_epoch.is_some() {
+            return Ok(true);
+        }
+        if self.phase != ReleaseAuthorityPhase::Keyholders {
+            return Ok(false);
+        }
+        if let ReleaseAuthorityPhase::Network {
+            keys_retired_at_epoch,
+        } = effective_release_phase(self.phase, active_epoch, self.last_custodian_activity_epoch)
+        {
+            self.custodian_sunset_epoch = Some(keys_retired_at_epoch);
+            if let Err(err) = self.save_handover_state() {
+                self.custodian_sunset_epoch = None;
+                return Err(err);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub(super) fn note_custodian_activity(&mut self, epoch: u64) -> io::Result<()> {
+        // `DA-C2-01`: Once governance has exited `Keyholders` (via ledger handover OR custodian
+        // inactivity sunset), custodian activity can NEVER advance or revive keyholder authority.
+        if self.effective_release_phase(epoch) != ReleaseAuthorityPhase::Keyholders {
+            let _ = self.latch_custodian_sunset(epoch);
+            return Ok(());
+        }
         if epoch > self.last_custodian_activity_epoch {
             let prev = self.last_custodian_activity_epoch;
             self.last_custodian_activity_epoch = epoch;
@@ -1262,12 +1368,45 @@ impl NodeSwarmUpdater {
         Ok(())
     }
 
+    /// Records monotonic custodian activity from a newly seen, strictly newer keyholder-signed
+    /// manifest (`build > current_build && build > highest_keyholder_build`) while governance is
+    /// still in `Keyholders` phase, persisting both `highest_keyholder_build` and
+    /// `last_custodian_activity_epoch` atomically to `handover.txt` (`DA-C2-01`).
+    pub(super) fn note_keyholder_manifest_activity(
+        &mut self,
+        build: u64,
+        epoch: u64,
+    ) -> io::Result<()> {
+        if self.effective_release_phase(epoch) != ReleaseAuthorityPhase::Keyholders {
+            let _ = self.latch_custodian_sunset(epoch);
+            return Ok(());
+        }
+        let prev_build = self.highest_keyholder_build;
+        let prev_epoch = self.last_custodian_activity_epoch;
+        let mut changed = false;
+        if build > self.highest_keyholder_build {
+            self.highest_keyholder_build = build;
+            changed = true;
+        }
+        if epoch > self.last_custodian_activity_epoch {
+            self.last_custodian_activity_epoch = epoch;
+            changed = true;
+        }
+        if changed && let Err(err) = self.save_handover_state() {
+            self.highest_keyholder_build = prev_build;
+            self.last_custodian_activity_epoch = prev_epoch;
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Whether `manifest` is authorized for ingestion/staging at `epoch` AND conforms to the
     /// **Frozen Mainnet Protocol Invariant** (`check_frozen_mainnet_release`) on Mainnet.
     ///
     /// Accepts:
-    /// 1. A manifest carrying valid keyholder signatures under the active (non-sunset) release
-    ///    authority (including agile `SLH-DSA-256s` and threshold multisig policies); OR
+    /// 1. While in `ReleaseAuthorityPhase::Keyholders` (strictly pre-handover and pre-sunset,
+    ///    `DA-C2-01`), a manifest carrying valid keyholder signatures under the active (non-sunset)
+    ///    release authority (including agile `SLH-DSA-256s` and threshold multisig policies); OR
     /// 2. In keyholder-free Phase 2 (`ReleaseAuthorityPhase::Network`, or once
     ///    [`xcr_release::CUSTODIAN_INACTIVITY_SUNSET_EPOCHS`] automatically sunsets silent
     ///    custodians, `[S3-03]`), ANY structurally valid manifest (including
@@ -1283,9 +1422,10 @@ impl NodeSwarmUpdater {
         {
             return false;
         }
+        let effective = self.effective_release_phase(epoch);
         let authority = self.chain.head();
-        let keyholder_ok = (self.safeguards.network != NetworkProfile::Mainnet
-            || authority.is_mainnet_ready())
+        let keyholder_ok = effective == ReleaseAuthorityPhase::Keyholders
+            && (self.safeguards.network != NetworkProfile::Mainnet || authority.is_mainnet_ready())
             && manifest.has_keyholder_signatures()
             && manifest.verify_signatures(authority)
             && verify_release_authority_at_epoch(
@@ -1298,25 +1438,25 @@ impl NodeSwarmUpdater {
         if keyholder_ok {
             return true;
         }
-        let effective = self.effective_release_phase(epoch);
         matches!(effective, ReleaseAuthorityPhase::Network { .. })
             && self.build_backed(&manifest.reproducible_build_hash())
     }
 
     /// Initializes a verified [`SwarmChunkAssembler`] for `manifest` and `target`: uses
     /// [`SwarmChunkAssembler::from_node_manifest`] for keyholder-signed manifests (including
-    /// `SLH-DSA-256s` and threshold policies) and falls back to
+    /// `SLH-DSA-256s` and threshold policies) while in `Keyholders` phase and falls back to
     /// [`SwarmChunkAssembler::from_installable_node_manifest`] for keyholder-free Phase-2
     /// `NodeReleaseManifest::unsigned(...)` releases backed by `>= 85%` sealed PoNC compute
-    /// (`[S3-03]`).
+    /// (`[S3-03]`, `DA-C2-01`).
     pub(super) fn new_chunk_assembler_for(
         &self,
         manifest: &NodeReleaseManifest,
         target: PlatformTarget,
         active_epoch: u64,
     ) -> Result<SwarmChunkAssembler, ChunkAssemblyError> {
-        if let Ok(asm) =
-            SwarmChunkAssembler::from_node_manifest(manifest, self.chain.head(), target)
+        if self.effective_release_phase(active_epoch) == ReleaseAuthorityPhase::Keyholders
+            && let Ok(asm) =
+                SwarmChunkAssembler::from_node_manifest(manifest, self.chain.head(), target)
         {
             return Ok(asm);
         }
@@ -1330,7 +1470,7 @@ impl NodeSwarmUpdater {
             network: self.safeguards.network,
             current_epoch: EpochId(active_epoch),
             authority: self.chain.head(),
-            phase: self.phase,
+            phase: self.protocol_install_phase(active_epoch),
             handover_rules: staging_rules,
             compute_window: &self.compute_window,
             signals: &self.signals,
@@ -1366,7 +1506,7 @@ impl NodeSwarmUpdater {
             network: self.safeguards.network,
             current_epoch: EpochId(epoch),
             authority: self.chain.head(),
-            phase: self.phase,
+            phase: self.protocol_install_phase(epoch),
             handover_rules: self.handover_rules,
             compute_window: &self.compute_window,
             signals: &self.signals,
@@ -1377,7 +1517,25 @@ impl NodeSwarmUpdater {
             last_authority_activity_epoch: Some(EpochId(self.last_custodian_activity_epoch)),
             compact_compute_window: self.compact_window_for_install(&build_hash),
         };
-        verify_release_installable(manifest, &ctx)
+        let mut verdict = verify_release_installable(manifest, &ctx)?;
+        if self.custodian_sunset_epoch.is_some() && !verdict.custodian_inactivity_sunset_triggered {
+            if verdict.emergency_unanimous_grace {
+                let Some(since) = ctx.backed_since_epoch else {
+                    return Err(ReleaseInstallRefused::GracePeriodNotElapsed);
+                };
+                let Some(ready_epoch) = since.0.checked_add(self.handover_rules.grace_epochs)
+                else {
+                    return Err(ReleaseInstallRefused::GracePeriodNotElapsed);
+                };
+                if epoch < ready_epoch {
+                    return Err(ReleaseInstallRefused::GracePeriodNotElapsed);
+                }
+                verdict.emergency_unanimous_grace = false;
+                verdict.required_grace_epochs = self.handover_rules.grace_epochs;
+            }
+            verdict.custodian_inactivity_sunset_triggered = true;
+        }
+        Ok(verdict)
     }
 
     /// Boolean convenience wrapper around [`Self::check_release_installable`].
@@ -1450,6 +1608,9 @@ impl NodeSwarmUpdater {
         merge_offchain_signals: bool,
     ) -> bool {
         let epoch = tally.epoch;
+        if let Err(err) = self.latch_custodian_sunset(epoch) {
+            eprintln!("[self-update] warning: failed persisting custodian sunset state: {err}");
+        }
         if let Some((legacy_ep, prev_compact)) = self.compact_before_last_legacy.take()
             && legacy_ep == epoch
         {
@@ -1672,10 +1833,19 @@ impl NodeSwarmUpdater {
         {
             text.push_str(&format!("keys_retired_at_epoch={keys_retired_at_epoch}\n"));
         }
+        if let Some(sunset_epoch) = self.custodian_sunset_epoch {
+            text.push_str(&format!("custodian_sunset_epoch={sunset_epoch}\n"));
+        }
         if self.last_custodian_activity_epoch > 0 {
             text.push_str(&format!(
                 "last_custodian_activity_epoch={}\n",
                 self.last_custodian_activity_epoch
+            ));
+        }
+        if self.highest_keyholder_build > 0 {
+            text.push_str(&format!(
+                "highest_keyholder_build={}\n",
+                self.highest_keyholder_build
             ));
         }
         for (b, since) in &self.backed_since {
@@ -1714,6 +1884,8 @@ impl NodeSwarmUpdater {
         let dir = self.releases_dir();
         self.backed_since.clear();
         self.last_custodian_activity_epoch = 0;
+        self.highest_keyholder_build = 0;
+        self.custodian_sunset_epoch = None;
 
         let handover_path = dir.join(HANDOVER_FILE);
         if crate::binary_swap::ensure_not_symlink(&handover_path).is_ok()
@@ -1727,10 +1899,23 @@ impl NodeSwarmUpdater {
                     self.phase = ReleaseAuthorityPhase::Network {
                         keys_retired_at_epoch: v.trim().parse().unwrap_or(0),
                     };
+                } else if let Some(v) = line.strip_prefix("custodian_sunset_epoch=") {
+                    saw_phase_marker = true;
+                    // A damaged sunset epoch still latches sunset irreversibly (fail-closed,
+                    // never back to `Keyholders`, `DA-C2-01`).
+                    let ep = v.trim().parse::<u64>().unwrap_or(0);
+                    self.custodian_sunset_epoch = Some(match self.custodian_sunset_epoch {
+                        Some(prev) => prev.min(ep),
+                        None => ep,
+                    });
                 } else if let Some(v) = line.strip_prefix("last_custodian_activity_epoch=") {
                     if let Ok(ep) = v.trim().parse::<u64>() {
                         self.last_custodian_activity_epoch =
                             self.last_custodian_activity_epoch.max(ep);
+                    }
+                } else if let Some(v) = line.strip_prefix("highest_keyholder_build=") {
+                    if let Ok(b) = v.trim().parse::<u64>() {
+                        self.highest_keyholder_build = self.highest_keyholder_build.max(b);
                     }
                 } else if let Some((b, since)) =
                     line.strip_prefix("backed=").and_then(|v| v.split_once(' '))
@@ -1741,11 +1926,14 @@ impl NodeSwarmUpdater {
                 }
             }
             if self.phase == ReleaseAuthorityPhase::Keyholders
+                && self.custodian_sunset_epoch.is_none()
                 && !saw_phase_marker
                 && !text.trim().is_empty()
                 && !text.lines().all(|l| {
                     l.trim().is_empty()
                         || l.starts_with("last_custodian_activity_epoch=")
+                        || l.starts_with("highest_keyholder_build=")
+                        || l.starts_with("custodian_sunset_epoch=")
                         || l.starts_with("backed=")
                 })
             {
@@ -1792,6 +1980,9 @@ impl NodeSwarmUpdater {
         self.prune_stale_backed_since(!(legacy_mismatch || compact_mismatch));
 
         let current_epoch = self.current_authority_eval_epoch();
+        if let Err(err) = self.latch_custodian_sunset(current_epoch) {
+            eprintln!("[self-update] warning: failed persisting custodian sunset state: {err}");
+        }
 
         let chain_path = dir.join(AUTHORITY_CHAIN_FILE);
         if crate::binary_swap::ensure_not_symlink(&chain_path).is_ok()
@@ -1945,29 +2136,52 @@ fn rebuild_persisted_authority_chain(
     let Some(first) = segments.next() else {
         return ReleaseAuthorityChain::new(root);
     };
-    if ReleaseAuthorityCheckpoint::from_text(first).is_some() {
+    if let Some(ck) = ReleaseAuthorityCheckpoint::from_text(first) {
+        // Post-sunset rotations no longer advance `last_custodian_activity_epoch` (`DA-C2-01`),
+        // so incorporate the highest locally accepted rotation epoch recorded for rotations
+        // actually present in this persisted chain (never lowering `eval_epoch` below
+        // `current_epoch`, preserving `P-C05` and `RB2-H02`).
+        let mut chain_eval_epoch = current_epoch;
+        for rot in &ck.proof_rotations {
+            if let Some(&ep) = accepted_epochs.get(&rot.signing_digest()) {
+                chain_eval_epoch = chain_eval_epoch.max(ep);
+            }
+        }
+        for seg in segments.take(MAX_RELEASE_POLICY_CHAIN) {
+            if let Some(rot) = ReleasePolicyRotation::from_text(seg)
+                && let Some(&ep) = accepted_epochs.get(&rot.signing_digest())
+            {
+                chain_eval_epoch = chain_eval_epoch.max(ep);
+            }
+        }
         return ReleaseAuthorityChain::from_stored_text_with_anchor(
             root,
             text,
-            EpochId(current_epoch),
+            EpochId(chain_eval_epoch),
             pre_sunset_anchor,
         );
     }
 
     let stored = ReleaseAuthorityChain::parse_stored(text);
+    let mut chain_eval_epoch = current_epoch;
+    for rot in &stored {
+        if let Some(&ep) = accepted_epochs.get(&rot.signing_digest()) {
+            chain_eval_epoch = chain_eval_epoch.max(ep);
+        }
+    }
     // `RB2-H02`: Once `current_epoch >= FOUNDER_RELEASE_KEY_SUNSET_EPOCHS`, NEVER let
     // unauthenticated local `authority_chain_epochs.txt` downgrade `eval_epoch` below
-    // `current_epoch`. Always evaluate at `current_epoch` so EVERY founder-signed rotation
-    // (including legacy `rotation_epoch: None`) without a BFT-certified `PreSunsetAnchor` fails
-    // closed!
-    if current_epoch >= xcr_release::FOUNDER_RELEASE_KEY_SUNSET_EPOCHS
+    // `current_epoch`. Always evaluate at `chain_eval_epoch >= current_epoch` so EVERY
+    // founder-signed rotation (including legacy `rotation_epoch: None`) without a BFT-certified
+    // `PreSunsetAnchor` fails closed!
+    if chain_eval_epoch >= xcr_release::FOUNDER_RELEASE_KEY_SUNSET_EPOCHS
         || pre_sunset_anchor.is_some()
         || stored.iter().all(|r| r.rotation_epoch.is_some())
     {
         return ReleaseAuthorityChain::rebuild_at_epoch_with_anchor(
             root,
             stored,
-            EpochId(current_epoch),
+            EpochId(chain_eval_epoch),
             pre_sunset_anchor,
         );
     }

@@ -130,6 +130,11 @@ pub(crate) struct ContractOps {
 }
 
 impl ContractOps {
+    /// Whether `id` is already held and eligible for sealing in this node's mempool.
+    pub(super) fn is_held_eligible(&self, id: &Hash32) -> bool {
+        self.held.get(id).is_some_and(|op| op.eligible)
+    }
+
     /// The operations of a node whose data directory is `data_dir`, with the receipts it kept
     /// before it last stopped: a client that sent an operation before a restart still gets
     /// its result.

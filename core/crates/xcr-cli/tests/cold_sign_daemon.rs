@@ -48,9 +48,10 @@ use std::process::{Child, Command, Stdio};
 use xcr_cli::WalletFile;
 use xcr_cli::{
     ColdTransferBundle, cli_cold_broadcast, cli_cold_claim_broadcast, cli_cold_claim_prepare,
-    cli_cold_prepare, cli_cold_review, cli_cold_sign_offline, cli_export_view_key,
-    cli_export_watch_pubkey_hex, cli_get_balance, cli_init_wallet, cli_keys_seed,
-    cli_send_bulletproof_payment_with_memo, cli_shutdown_daemon, cli_stealth_address,
+    cli_cold_prepare, cli_cold_review, cli_cold_sign_offline,
+    cli_cold_sign_offline_allow_unchecked, cli_export_view_key, cli_export_watch_pubkey_hex,
+    cli_get_balance, cli_init_wallet, cli_keys_seed, cli_send_bulletproof_payment_with_memo,
+    cli_shutdown_daemon, cli_stealth_address,
 };
 use xcr_node::run_node_daemon;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
@@ -251,11 +252,20 @@ fn cold_signed_transfers_cross_the_air_gap_as_qr_parts_and_finalize() {
     let retired = format!("xcrsigned1_{}", hex_encode(&raw));
     let err = refusal(cli_cold_broadcast(&bundle, &retired, node));
     assert!(err.contains("no longer accepted"), "{err}");
-    // A reply this wallet made for a different transfer (an old-style request, which still
-    // signs, with the recipient not checked).
+    // A reply this wallet made for a different transfer: `16 H-03` refuses legacy unchecked
+    // `xcrunsigned1_` requests by default in `cli_cold_sign_offline`, while explicit opt-in
+    // `cli_cold_sign_offline_allow_unchecked` signs with the recipient-not-checked warning.
     let mut other = out.unsigned().unwrap().clone();
     other.amount = xcr(19);
-    let other_reply = cli_cold_sign_offline(&WalletFile::new(&cold_w), &other.to_uri()).unwrap();
+    let default_unchecked_err =
+        cli_cold_sign_offline(&WalletFile::new(&cold_w), &other.to_uri()).unwrap_err();
+    assert_eq!(
+        default_unchecked_err.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "16 H-03: default cli_cold_sign_offline must refuse legacy unchecked xcrunsigned1_: {default_unchecked_err}"
+    );
+    let other_reply =
+        cli_cold_sign_offline_allow_unchecked(&WalletFile::new(&cold_w), &other.to_uri()).unwrap();
     assert_eq!(other_reply.review.warning(), Some(RECIPIENT_NOT_CHECKED));
     let err = refusal(cli_cold_broadcast(&bundle, &other_reply.reply, node));
     assert!(err.contains("different transfer"), "{err}");

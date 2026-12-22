@@ -903,6 +903,9 @@ impl NodeState {
                     pending.chosen_suite = Some(resp_msg.chosen_suite);
                     pending.started = now;
                     let payload = xcr_p2p::HandshakePacketV4::InitiatorAuth(auth).encode();
+                    pending.last_flight_payload = payload.clone();
+                    pending.last_sent = now;
+                    pending.resends = 0;
                     let _ =
                         self.peers
                             .endpoint
@@ -911,6 +914,11 @@ impl NodeState {
             }
             // Flight 3 (inbound responder): verify initiator's `HandshakeAuthV4` and admit session.
             xcr_p2p::HandshakePacketV4::InitiatorAuth(auth) => {
+                let canon_src = xcr_p2p::canonical_peer_addr(src);
+                let mut auth_hash_in = Vec::with_capacity(auth.ciphertext.len() + 16);
+                auth_hash_in.extend_from_slice(&auth.ciphertext);
+                auth_hash_in.extend_from_slice(&auth.tag);
+                let auth_digest = Hash32(xcr_crypto::sha3_256(&auth_hash_in));
                 if let Some((cipher, reply, remote)) = self.peers.inbound_handshakes.on_auth_v4(
                     &self.identity.agile_identity,
                     src,
@@ -920,7 +928,6 @@ impl NodeState {
                     let remote_addr = remote.address();
                     if remote_addr != self.identity.local_address && remote_addr != local_agile_addr
                     {
-                        let canon_src = xcr_p2p::canonical_peer_addr(src);
                         self.peers.pending_handshakes.remove(&src);
                         self.peers.pending_handshakes_v4.remove(&canon_src);
                         if let Some(val_addr) =
@@ -956,6 +963,28 @@ impl NodeState {
                             self.peers.bundle_sent_to.remove(&src);
                             let reply_payload =
                                 xcr_p2p::HandshakePacketV4::ResponderAuth(reply).encode();
+                            if !self.peers.v4_responder_auth_cache.contains_key(&canon_src)
+                                && self.peers.v4_responder_auth_cache.len()
+                                    >= peers::MAX_V4_RESPONDER_AUTH_CACHE
+                                && let Some(oldest) = self
+                                    .peers
+                                    .v4_responder_auth_cache
+                                    .iter()
+                                    .min_by_key(|(_, e)| e.created_at)
+                                    .map(|(&k, _)| k)
+                            {
+                                self.peers.v4_responder_auth_cache.remove(&oldest);
+                            }
+                            self.peers.v4_responder_auth_cache.insert(
+                                canon_src,
+                                peers::CachedV4ResponderAuth {
+                                    auth_digest,
+                                    reply_payload: reply_payload.clone(),
+                                    created_at: now,
+                                    last_sent: now,
+                                    resends: 0,
+                                },
+                            );
                             let _ = self.peers.endpoint.send_1rtt_raw(
                                 src,
                                 ChannelTag::P2pHandshake,
@@ -968,6 +997,22 @@ impl NodeState {
                             self.peers.v4_validator_addrs.remove(&canon_src);
                         }
                     }
+                } else if let Some(cached) = self.peers.v4_responder_auth_cache.get_mut(&canon_src)
+                    && cached.auth_digest == auth_digest
+                    && now.saturating_duration_since(cached.created_at)
+                        < xcr_p2p::INBOUND_HANDSHAKE_TTL_SLH_DSA
+                    && cached.resends < peers::MAX_V4_FLIGHT_RESENDS
+                    && now.saturating_duration_since(cached.last_sent)
+                        >= peers::V4_RESPONDER_AUTH_RESEND_INTERVAL
+                {
+                    cached.last_sent = now;
+                    cached.resends = cached.resends.saturating_add(1);
+                    let reply_payload = cached.reply_payload.clone();
+                    let _ = self.peers.endpoint.send_1rtt_raw(
+                        src,
+                        ChannelTag::P2pHandshake,
+                        &reply_payload,
+                    );
                 }
             }
             // Flight 4 (outbound initiator): pre-validate `ResponderAuth` suite length, readiness,
@@ -1231,6 +1276,9 @@ impl NodeState {
         }
         self.peers.hello_backoff.remove(&src);
         self.peers.dial_failures.remove(&src);
+        self.peers
+            .v4_responder_auth_cache
+            .remove(&xcr_p2p::canonical_peer_addr(src));
         self.send_hello(src);
         self.flush_pending_dial_rpcs(src);
         if needs_intro {
@@ -1755,9 +1803,6 @@ impl NodeState {
                 .as_ref()
                 .is_some_and(|c| c.get_member(&target_addr).is_some())
             {
-                self.peers
-                    .committee_endpoints
-                    .insert(target_addr, record.clone());
                 self.dial_committee_endpoint_record(&record);
             }
         }
@@ -1847,9 +1892,6 @@ impl NodeState {
                 .as_ref()
                 .is_some_and(|c| c.get_member(&rec.address).is_some())
             {
-                self.peers
-                    .committee_endpoints
-                    .insert(rec.address, rec.clone());
                 self.dial_committee_endpoint_record(&rec);
             }
         }
@@ -2045,8 +2087,12 @@ impl NodeState {
     }
 
     /// Checks whether a Kademlia-suggested `candidate` from `src` is safe to admit and dial
-    /// without SSRF into loopback/private/link-local addresses (`HI-21`).
-    fn is_kademlia_peer_ssrf_safe(&self, src: SocketAddr, candidate: SocketAddr) -> bool {
+    /// without SSRF into loopback/private/link-local addresses (`HI-21`, `DA-C2-02`).
+    pub(super) fn is_kademlia_peer_ssrf_safe(
+        &self,
+        src: SocketAddr,
+        candidate: SocketAddr,
+    ) -> bool {
         let canon = xcr_p2p::canonical_peer_addr(candidate);
         if canon == self.peers.actual_bind || !self.peers.endpoint.can_dial(&canon) {
             return false;
@@ -2059,10 +2105,11 @@ impl NodeState {
         if self.config.cfg.network == NetworkProfile::LocalDevnet {
             return true;
         }
-        (!canon.ip().is_loopback() || src.ip().is_loopback())
-            && (xcr_p2p::kademlia_table::is_routable_dht_ip(&canon.ip())
-                || (!xcr_p2p::is_public_ip(&self.peers.actual_bind.ip())
-                    && !xcr_p2p::is_public_ip(&src.ip())))
+        // [DA-C2-02]: On Mainnet/TestnetBeta, NEVER bypass public-IP enforcement when
+        // `actual_bind` is a wildcard (`0.0.0.0` / `::`) or private interface! Strictly require
+        // a publicly routable IP.
+        xcr_p2p::is_public_ip(&canon.ip())
+            && xcr_p2p::kademlia_table::is_routable_dht_ip(&canon.ip())
     }
 
     fn consider_kademlia_peer_candidate(
@@ -2120,7 +2167,7 @@ impl NodeState {
         }
     }
 
-    fn dispatch_kademlia_rpcs(&mut self, rpcs: Vec<xcr_p2p::OutboundKademliaRpc>) {
+    pub(super) fn dispatch_kademlia_rpcs(&mut self, rpcs: Vec<xcr_p2p::OutboundKademliaRpc>) {
         const MAX_PENDING_DIAL_RPCS: usize = 64;
         const MAX_PENDING_KAD_DIALS: usize = 16;
         const PENDING_DIAL_RPC_TTL: Duration = Duration::from_secs(15);
@@ -2145,17 +2192,21 @@ impl NodeState {
                     &rpc.message,
                 );
             } else {
-                // [HI-21]: Enforce strict SSRF, subnet-admission, ban-table, dial-failure backoff,
-                // and bounded pending-dial caps on EVERY hop-2+ on-demand Kademlia dial!
+                // [HI-21] / [DA-C2-02] / [DA-C3 F-13]: Enforce strict public-IP SSRF checks (with
+                // NO wildcard `0.0.0.0` / `::` bypass on Mainnet/Testnet), subnet-admission,
+                // ban-table, exponential dial-failure backoff (`now - last_try < 2^fails`), and
+                // bounded pending-dial caps on EVERY hop-2+ on-demand Kademlia dial!
                 let ssrf_safe = self.config.cfg.network == NetworkProfile::LocalDevnet
-                    || (!sock.ip().is_loopback()
-                        && (xcr_p2p::is_public_ip(&sock.ip())
-                            || !xcr_p2p::is_public_ip(&self.peers.actual_bind.ip())));
-                let dial_backed_off = self
-                    .peers
-                    .dial_failures
-                    .get(&sock)
-                    .is_some_and(|&(_count, next_allowed)| now < next_allowed);
+                    || (xcr_p2p::is_public_ip(&sock.ip())
+                        && xcr_p2p::kademlia_table::is_routable_dht_ip(&sock.ip()));
+                let dial_backed_off =
+                    self.peers
+                        .dial_failures
+                        .get(&sock)
+                        .is_some_and(|&(fails, last_try)| {
+                            let backoff = Duration::from_secs(1u64 << fails.min(5));
+                            now.saturating_duration_since(last_try) < backoff
+                        });
                 let pending_dials = self.peers.cookie_requested_at.len()
                     + self.peers.pending_handshakes.len()
                     + self.peers.pending_handshakes_v4.len();
@@ -2310,10 +2361,12 @@ impl NodeState {
             return;
         }
         let now_dial = Instant::now();
+        let require_public_ips = self.config.cfg.network != NetworkProfile::LocalDevnet;
         for &raw_addr in &record.direct_addrs {
             let addr = xcr_p2p::canonical_peer_addr(raw_addr);
             if addr == self.peers.actual_bind
                 || !self.peers.endpoint.can_dial(&addr)
+                || (require_public_ips && !xcr_p2p::is_public_ip(&addr.ip()))
                 || self.is_suppressed_alt_socket(&addr, now_dial)
             {
                 continue;
@@ -2369,9 +2422,6 @@ impl NodeState {
                     .as_ref()
                     .is_some_and(|c| c.get_member(&rec.address).is_some())
                 {
-                    self.peers
-                        .committee_endpoints
-                        .insert(rec.address, rec.clone());
                     self.dial_committee_endpoint_record(&rec);
                 }
             }
@@ -2540,7 +2590,6 @@ impl NodeState {
                 .unwrap_or_default();
             for member in missing_members {
                 if let Some(rec) = self.peers.endpoint_store.get(&member, now).cloned() {
-                    self.peers.committee_endpoints.insert(member, rec.clone());
                     self.dial_committee_endpoint_record(&rec);
                     continue;
                 }

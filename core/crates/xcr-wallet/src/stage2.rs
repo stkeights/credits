@@ -32,8 +32,8 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Stage-2, extension-rollup, & `RootOnly` archival revival wallet builders (`tags 103..=114`,
-//! `tags 116..=117`, `tag 119`, plus bounded `CredScript` Stage-2 covenants).
+//! Stage-2, extension-rollup, cross-shard receipt, & `RootOnly` archival revival wallet builders
+//! (`tags 103..=117`, `tag 119`, plus bounded `CredScript` Stage-2 covenants).
 //!
 //! Every signing builder in this module:
 //! - Accepts an explicit [`ChainDomain`] and active post-quantum [`ActiveAccount`] (honoring
@@ -51,6 +51,9 @@ use xcr_contracts::amm_pools::{PoolCurve, pool_liquidity_with_curve_digest_u128}
 use xcr_contracts::bundles::{AtomicBundleOp, AtomicOpBundle};
 use xcr_contracts::cheques::DtnOfflineVoucher;
 use xcr_contracts::credscript::{CredOp, CredScript, ScriptCost, analyze_script};
+pub use xcr_contracts::cross_shard::{
+    CrossShardReceipt, CrossShardReceiptProof, verify_cross_shard_receipt_proof,
+};
 use xcr_contracts::extension_rollup::{
     ExtensionBatchSubmission, ExtensionDaCommitment, ExtensionRegistryEntry,
     PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, PROOF_SUITE_RECURSIVE_STARK,
@@ -76,10 +79,7 @@ pub use xcr_contracts::restricted_keys::{
     agent_quota_policy_epoch_salt, decode_salted_agent_quota_policy,
     encode_salted_agent_quota_policy,
 };
-use xcr_crypto::{
-    ForsFewTimePublicKey, ForsFewTimeSignature, KeyRotationCert, Keypair, MAX_MULTISIG_MEMBERS,
-    MultisigPolicy, PublicKey, Signature,
-};
+use xcr_crypto::{KeyRotationCert, Keypair, MAX_MULTISIG_MEMBERS, MultisigPolicy, PublicKey};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, MIN_BASE_FEE_BITS};
 use xcr_state::archival::{
@@ -87,6 +87,10 @@ use xcr_state::archival::{
     archival_revival_signing_digest,
 };
 use xcr_state_transition::amm_pools::stableswap_swap_digest;
+use xcr_state_transition::consensus_dispatch::{
+    decode_da_2d_cell_samples, decode_multisig_escape_shares, encode_da_2d_cell_samples,
+    encode_multisig_escape_shares,
+};
 use xcr_state_transition::extension_rollup::{
     EXTENSION_AUTH_PROOF_MAGIC, decode_authenticated_extension_proof,
     encode_authenticated_extension_proof, encode_extension_batch_payload,
@@ -104,15 +108,22 @@ use xcr_wire_protocol::rpc::{
     MAX_EXTENSION_REGISTRY_ENTRY_WIRE_BYTES, MAX_MULTISIG_ESCAPE_POLICY_WIRE_BYTES,
     MAX_MULTISIG_ESCAPE_SHARES_WIRE_BYTES,
 };
-use xcr_wire_protocol::shred::{Da2DCellSample, MAX_DA_2D_K, MAX_SHRED_PAYLOAD_BYTES};
+use xcr_wire_protocol::shred::{Da2DCellSample, MAX_DA_2D_K};
 
 use crate::helpers::build_weight_fee_request;
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
-use crate::vault_session::ActiveAccount;
+use crate::vault_session::{ActiveAccount, WalletContext};
 use crate::wallet_file::{WalletFile, load_wallet_seed_with_role_zeroizing};
 
 fn invalid_input(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
+
+fn wallet_context_for_node(
+    wallet_path: &WalletFile,
+    node_addr: SocketAddr,
+) -> io::Result<WalletContext> {
+    WalletContext::unlock_endpoint(wallet_path, crate::cli_network(), node_addr)
 }
 
 fn active_account_from_wallet(wallet_path: &WalletFile) -> io::Result<ActiveAccount> {
@@ -219,7 +230,7 @@ pub fn build_revive_archived_account_request(
 }
 
 /// Builds, signs, and submits a `RootOnly` dormant account revival (`ReviveArchivedAccount`,
-/// tag `119`) for `wallet_path`.
+/// tag `119`) for `wallet_path` via [`WalletContext`] (`DA-C4-08`).
 pub fn cli_revive_archived_account(
     wallet_path: &WalletFile,
     archive_root: Hash32,
@@ -228,16 +239,17 @@ pub fn cli_revive_archived_account(
     fee: Amount,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let mut account = active_account_from_wallet(wallet_path)?;
+    let mut ctx = wallet_context_for_node(wallet_path, node_addr)?;
+    let chain = ctx.chain_domain();
     let req = build_revive_archived_account_request(
-        &crate::cli_chain(),
-        &mut account,
+        &chain,
+        &mut ctx.active_account,
         archive_root,
         leaf,
         inclusion_proof,
         fee,
     )?;
-    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
+    ctx.rpc_call(&req)
 }
 
 // ============================================================================================== //
@@ -316,7 +328,7 @@ pub fn build_pool_liquidity_with_curve_request(
 }
 
 /// Submits a curve-aware AMM liquidity add/remove (`PoolLiquidityWithCurve`, tag `103`) with full
-/// `u128` LP share / asset-unit precision (`RA2-CRIT-04`).
+/// `u128` LP share / asset-unit precision (`RA2-CRIT-04`) via [`WalletContext`] (`DA-C4-08`).
 #[allow(clippy::too_many_arguments)]
 pub fn cli_pool_liquidity_with_curve(
     wallet_path: &WalletFile,
@@ -329,10 +341,11 @@ pub fn cli_pool_liquidity_with_curve(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let mut account = active_account_from_wallet(wallet_path)?;
+    let mut ctx = wallet_context_for_node(wallet_path, node_addr)?;
+    let chain = ctx.chain_domain();
     let req = build_pool_liquidity_with_curve_request(
-        &crate::cli_chain(),
-        &mut account,
+        &chain,
+        &mut ctx.active_account,
         is_remove,
         asset_id,
         xcr_amount,
@@ -342,7 +355,7 @@ pub fn cli_pool_liquidity_with_curve(
         fee,
         salt,
     )?;
-    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
+    ctx.rpc_call(&req)
 }
 
 /// Builds and signs a direct [`NodeRpcRequest::SwapStableSwap`] (`tag 104`) using `account` and
@@ -393,7 +406,7 @@ pub fn build_swap_stableswap_request(
     Ok(req)
 }
 
-/// Submits a signed `SwapStableSwap` (`tag 104`).
+/// Submits a signed `SwapStableSwap` (`tag 104`) via [`WalletContext`] (`DA-C4-08`).
 #[allow(clippy::too_many_arguments)]
 pub fn cli_swap_stableswap(
     wallet_path: &WalletFile,
@@ -405,10 +418,11 @@ pub fn cli_swap_stableswap(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let mut account = active_account_from_wallet(wallet_path)?;
+    let mut ctx = wallet_context_for_node(wallet_path, node_addr)?;
+    let chain = ctx.chain_domain();
     let req = build_swap_stableswap_request(
-        &crate::cli_chain(),
-        &mut account,
+        &chain,
+        &mut ctx.active_account,
         pool_key,
         is_buy_asset,
         amount_in,
@@ -417,7 +431,7 @@ pub fn cli_swap_stableswap(
         fee,
         salt,
     )?;
-    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
+    ctx.rpc_call(&req)
 }
 
 // ============================================================================================== //
@@ -466,29 +480,41 @@ pub fn build_batch_auction_commit_request(
             .max(base_fee_bits.max(MIN_BASE_FEE_BITS)),
     );
     let mut final_commit_id = Hash32::ZERO;
-    let (request, _) =
-        build_weight_fee_request(base_fee_bits.max(MIN_BASE_FEE_BITS), min_bond, |bond_fee| {
-            let commit_id = batch_auction_commit_id(
-                chain,
-                &owner,
-                &asset_id,
-                commit_wave,
-                &ciphertext_hash,
-                bond_fee,
-            );
-            let signature_bytes = account.sign_digest(&commit_id);
-            final_commit_id = commit_id;
-            Ok::<_, io::Error>(NodeRpcRequest::SubmitBatchAuctionCommit {
-                commit_id,
-                owner,
-                owner_pubkey,
-                asset_id,
-                commit_wave,
-                ciphertext_hash,
-                bond_fee,
-                signature_bytes,
-            })
-        })?;
+    let base_floor = base_fee_bits.max(MIN_BASE_FEE_BITS);
+    let mut bond_fee = min_bond;
+    let mut build_for = |bond_fee: Amount| -> NodeRpcRequest {
+        let commit_id = batch_auction_commit_id(
+            chain,
+            &owner,
+            &asset_id,
+            commit_wave,
+            &ciphertext_hash,
+            bond_fee,
+        );
+        let signature_bytes = account.sign_digest(&commit_id);
+        final_commit_id = commit_id;
+        NodeRpcRequest::SubmitBatchAuctionCommit {
+            commit_id,
+            owner,
+            owner_pubkey,
+            asset_id,
+            commit_wave,
+            ciphertext_hash,
+            bond_fee,
+            signature_bytes,
+        }
+    };
+    let mut request = build_for(bond_fee);
+    for _ in 0..3 {
+        let proto_fee = crate::helpers::weight_scaled_fee(base_floor, &request);
+        let required_min =
+            Amount::from_bits(MIN_COMMIT_REVEAL_BOND_BITS.max(proto_fee.bits().saturating_add(1)));
+        if bond_fee >= required_min {
+            break;
+        }
+        bond_fee = required_min;
+        request = build_for(bond_fee);
+    }
     Ok(BuiltBatchAuctionCommit {
         commit_id: final_commit_id,
         order_bytes,
@@ -497,7 +523,8 @@ pub fn build_batch_auction_commit_request(
     })
 }
 
-/// Submits a sealed commit-reveal batch-auction order commit (`tag 105`).
+/// Submits a sealed commit-reveal batch-auction order commit (`tag 105`) via [`WalletContext`]
+/// (`DA-C4-08`).
 pub fn cli_submit_batch_auction_commit(
     wallet_path: &WalletFile,
     asset_id: Hash32,
@@ -507,10 +534,11 @@ pub fn cli_submit_batch_auction_commit(
     bond_fee: Amount,
     node_addr: SocketAddr,
 ) -> io::Result<(BuiltBatchAuctionCommit, NodeRpcResponse)> {
-    let mut account = active_account_from_wallet(wallet_path)?;
+    let mut ctx = wallet_context_for_node(wallet_path, node_addr)?;
+    let chain = ctx.chain_domain();
     let built = build_batch_auction_commit_request(
-        &crate::cli_chain(),
-        &mut account,
+        &chain,
+        &mut ctx.active_account,
         asset_id,
         commit_wave,
         order,
@@ -518,7 +546,7 @@ pub fn cli_submit_batch_auction_commit(
         MIN_BASE_FEE_BITS,
         bond_fee,
     )?;
-    let resp = rpc_call(node_addr, &built.request, DEFAULT_RPC_TIMEOUT)?;
+    let resp = ctx.rpc_call(&built.request)?;
     Ok((built, resp))
 }
 
@@ -706,7 +734,8 @@ pub fn build_atomic_op_bundle_request(
     })
 }
 
-/// Submits a signed [`AtomicOpBundle`] (`tag 108`) for `wallet_path`.
+/// Submits a signed [`AtomicOpBundle`] (`tag 108`) for `wallet_path` via [`WalletContext`]
+/// (`DA-C4-08`).
 pub fn cli_submit_atomic_op_bundle(
     wallet_path: &WalletFile,
     nonce: u64,
@@ -715,16 +744,17 @@ pub fn cli_submit_atomic_op_bundle(
     ops: Vec<AtomicBundleOp>,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let mut account = active_account_from_wallet(wallet_path)?;
+    let mut ctx = wallet_context_for_node(wallet_path, node_addr)?;
+    let chain = ctx.chain_domain();
     let req = build_atomic_op_bundle_request(
-        &crate::cli_chain(),
-        &mut account,
+        &chain,
+        &mut ctx.active_account,
         nonce,
         expiry_epoch,
         max_fee_bits,
         ops,
     )?;
-    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
+    ctx.rpc_call(&req)
 }
 
 // ============================================================================================== //
@@ -1083,8 +1113,9 @@ pub fn cli_claim_htlc_btc_spv(
 // ============================================================================================== //
 
 /// Encodes a non-empty slice of [`MultisigEscapeShare`]s in the canonical wire layout accepted by
-/// `NodeRpcRequest::RotateMultisigWithEscape` (`tag 114`), sorting by signer `index` and rejecting
-/// duplicates.
+/// `NodeRpcRequest::RotateMultisigWithEscape` (`tag 114`), sorting by signer `index`, rejecting
+/// duplicates, and delegating canonical wire serialization 100% to `xcr-protocol`
+/// (`xcr_state_transition::consensus_dispatch::encode_multisig_escape_shares`, `DA-C1-4`).
 pub fn encode_multisig_escape_shares_wire(shares: &[MultisigEscapeShare]) -> io::Result<Vec<u8>> {
     if shares.is_empty() || shares.len() > MAX_MULTISIG_MEMBERS {
         return Err(invalid_input(format!(
@@ -1094,8 +1125,6 @@ pub fn encode_multisig_escape_shares_wire(shares: &[MultisigEscapeShare]) -> io:
     let mut sorted = shares.to_vec();
     sorted.sort_by_key(MultisigEscapeShare::index);
     let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    out.push(sorted.len() as u8);
     for share in &sorted {
         if !seen.insert(share.index()) {
             return Err(invalid_input(format!(
@@ -1103,32 +1132,9 @@ pub fn encode_multisig_escape_shares_wire(shares: &[MultisigEscapeShare]) -> io:
                 share.index()
             )));
         }
-        match share {
-            MultisigEscapeShare::Fors {
-                index,
-                escape_pubkey,
-                escape_sig,
-            } => {
-                let sig_bytes = escape_sig.to_bytes();
-                let sig_len = u32::try_from(sig_bytes.len())
-                    .map_err(|_| invalid_input("FORS escape signature length overflow"))?;
-                out.push(1u8);
-                out.push(*index);
-                out.extend_from_slice(escape_pubkey.root.as_bytes());
-                out.extend_from_slice(&sig_len.to_le_bytes());
-                out.extend_from_slice(&sig_bytes);
-            }
-            MultisigEscapeShare::SlhDsa { index, signature } => {
-                let sig_bytes = signature.to_bytes();
-                let sig_len = u32::try_from(sig_bytes.len())
-                    .map_err(|_| invalid_input("SLH-DSA escape signature length overflow"))?;
-                out.push(2u8);
-                out.push(*index);
-                out.extend_from_slice(&sig_len.to_le_bytes());
-                out.extend_from_slice(&sig_bytes);
-            }
-        }
     }
+    let out = encode_multisig_escape_shares(&sorted)
+        .ok_or_else(|| invalid_input("failed to encode multisig escape shares"))?;
     if out.len() > MAX_MULTISIG_ESCAPE_SHARES_WIRE_BYTES {
         return Err(invalid_input(
             "multisig escape shares exceed wire byte limit",
@@ -1137,49 +1143,14 @@ pub fn encode_multisig_escape_shares_wire(shares: &[MultisigEscapeShare]) -> io:
     Ok(out)
 }
 
-/// Decodes a canonical wire-encoded [`MultisigEscapeShare`] list.
+/// Decodes a canonical wire-encoded [`MultisigEscapeShare`] list via `xcr-protocol`
+/// (`xcr_state_transition::consensus_dispatch::decode_multisig_escape_shares`, `DA-C1-4`).
 #[must_use]
 pub fn decode_multisig_escape_shares_wire(bytes: &[u8]) -> Option<Vec<MultisigEscapeShare>> {
     if bytes.is_empty() || bytes.len() > MAX_MULTISIG_ESCAPE_SHARES_WIRE_BYTES {
         return None;
     }
-    let mut pos = 0usize;
-    let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
-        let end = pos.checked_add(n)?;
-        let slice = bytes.get(*pos..end)?;
-        *pos = end;
-        Some(slice)
-    };
-    let count = usize::from(*take(&mut pos, 1)?.first()?);
-    if count == 0 || count > MAX_MULTISIG_MEMBERS {
-        return None;
-    }
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let tag = *take(&mut pos, 1)?.first()?;
-        let index = *take(&mut pos, 1)?.first()?;
-        match tag {
-            1 => {
-                let root = Hash32::from_bytes(take(&mut pos, 32)?.try_into().ok()?);
-                let sig_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
-                let sig_bytes = take(&mut pos, sig_len)?;
-                let escape_sig = ForsFewTimeSignature::from_bytes(sig_bytes)?;
-                out.push(MultisigEscapeShare::Fors {
-                    index,
-                    escape_pubkey: ForsFewTimePublicKey { root },
-                    escape_sig,
-                });
-            }
-            2 => {
-                let sig_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
-                let sig_bytes = take(&mut pos, sig_len)?;
-                let signature = Signature::from_bytes(sig_bytes)?;
-                out.push(MultisigEscapeShare::SlhDsa { index, signature });
-            }
-            _ => return None,
-        }
-    }
-    (pos == bytes.len()).then_some(out)
+    decode_multisig_escape_shares(bytes)
 }
 
 /// Builds and signs a [`NodeRpcRequest::RegisterMultisigEscapePolicy`] (`tag 113`) authorized by
@@ -1519,7 +1490,8 @@ pub const MAX_EXTENSION_DA_SAMPLES_PER_RPC: usize = 128;
 pub const MAX_EXTENSION_DA_SAMPLE_PROOF_DEPTH: usize = 16;
 
 /// Encodes a slice of 2D Cauchy RS [`Da2DCellSample`]s into the canonical wire layout expected by
-/// `NodeRpcRequest::SubmitExtensionBatchWithDa` (`tag 117`).
+/// `NodeRpcRequest::SubmitExtensionBatchWithDa` (`tag 117`), delegating 100% to `xcr-protocol`
+/// (`xcr_state_transition::consensus_dispatch::encode_da_2d_cell_samples`, `DA-C1-4`).
 pub fn encode_da_2d_cell_samples_wire(samples: &[Da2DCellSample]) -> io::Result<Vec<u8>> {
     if samples.len() > MAX_EXTENSION_DA_SAMPLES_PER_RPC {
         return Err(invalid_input(format!(
@@ -1527,40 +1499,9 @@ pub fn encode_da_2d_cell_samples_wire(samples: &[Da2DCellSample]) -> io::Result<
             samples.len()
         )));
     }
-    let mut out = Vec::new();
-    out.extend_from_slice(&(samples.len() as u16).to_le_bytes());
-    let push_proof = |proof: &[[u8; 32]], out: &mut Vec<u8>| -> io::Result<()> {
-        if proof.len() > MAX_EXTENSION_DA_SAMPLE_PROOF_DEPTH {
-            return Err(invalid_input(format!(
-                "DA sample proof depth {} exceeds MAX_EXTENSION_DA_SAMPLE_PROOF_DEPTH ({MAX_EXTENSION_DA_SAMPLE_PROOF_DEPTH})",
-                proof.len()
-            )));
-        }
-        out.push(proof.len() as u8);
-        for node in proof {
-            out.extend_from_slice(node);
-        }
-        Ok(())
-    };
-    for s in samples {
-        if s.cell.is_empty() || s.cell.len() > MAX_SHRED_PAYLOAD_BYTES {
-            return Err(invalid_input(
-                "DA cell payload must be non-empty and <= MAX_SHRED_PAYLOAD_BYTES",
-            ));
-        }
-        let cell_len = u32::try_from(s.cell.len())
-            .map_err(|_| invalid_input("DA cell payload exceeds u32"))?;
-        out.extend_from_slice(&s.row.to_le_bytes());
-        out.extend_from_slice(&s.col.to_le_bytes());
-        out.extend_from_slice(&cell_len.to_le_bytes());
-        out.extend_from_slice(&s.cell);
-        push_proof(&s.row_proof, &mut out)?;
-        push_proof(&s.col_proof, &mut out)?;
-        out.extend_from_slice(&s.row_root);
-        out.extend_from_slice(&s.col_root);
-        push_proof(&s.row_roots_proof, &mut out)?;
-        push_proof(&s.col_roots_proof, &mut out)?;
-    }
+    let out = encode_da_2d_cell_samples(samples).ok_or_else(|| {
+        invalid_input("DA cell sample payload or Merkle proof depth exceeds protocol limits")
+    })?;
     if out.len() > MAX_EXTENSION_DA_SAMPLES_WIRE_BYTES {
         return Err(invalid_input(format!(
             "encoded DA samples ({} B) exceed MAX_EXTENSION_DA_SAMPLES_WIRE_BYTES ({MAX_EXTENSION_DA_SAMPLES_WIRE_BYTES})",
@@ -1570,64 +1511,100 @@ pub fn encode_da_2d_cell_samples_wire(samples: &[Da2DCellSample]) -> io::Result<
     Ok(out)
 }
 
-/// Decodes a canonical [`Da2DCellSample`] list produced by [`encode_da_2d_cell_samples_wire`],
-/// rejecting truncated, over-cap, or trailing-byte inputs.
+/// Decodes a canonical [`Da2DCellSample`] list produced by [`encode_da_2d_cell_samples_wire`] via
+/// `xcr-protocol` (`xcr_state_transition::consensus_dispatch::decode_da_2d_cell_samples`,
+/// `DA-C1-4`).
 #[must_use]
 pub fn decode_da_2d_cell_samples_wire(bytes: &[u8]) -> Option<Vec<Da2DCellSample>> {
     if bytes.len() > MAX_EXTENSION_DA_SAMPLES_WIRE_BYTES {
         return None;
     }
-    let mut pos = 0usize;
-    let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
-        let end = pos.checked_add(n)?;
-        let slice = bytes.get(*pos..end)?;
-        *pos = end;
-        Some(slice)
-    };
-    let take_proof = |pos: &mut usize| -> Option<Vec<[u8; 32]>> {
-        let depth = usize::from(*take(pos, 1)?.first()?);
-        if depth > MAX_EXTENSION_DA_SAMPLE_PROOF_DEPTH {
-            return None;
-        }
-        let mut nodes = Vec::with_capacity(depth);
-        for _ in 0..depth {
-            let h: [u8; 32] = take(pos, 32)?.try_into().ok()?;
-            nodes.push(h);
-        }
-        Some(nodes)
-    };
-    let count = usize::from(u16::from_le_bytes(take(&mut pos, 2)?.try_into().ok()?));
-    if count > MAX_EXTENSION_DA_SAMPLES_PER_RPC {
-        return None;
+    decode_da_2d_cell_samples(bytes)
+}
+
+// ============================================================================================== //
+// 10. Cross-Shard Receipt Claims (`ClaimCrossShardReceipt`, tag 115; `DA-C4-09`)                 //
+// ============================================================================================== //
+
+/// Builds and locally verifies a [`NodeRpcRequest::ClaimCrossShardReceipt`] (`tag 115`,
+/// `DA-C4-09`), checking non-zero `expected_source_outbound_root`, non-zero `receipt.sender`,
+/// `receipt.dest_shard == dest_shard`, and Merkle inclusion via
+/// [`verify_cross_shard_receipt_proof`] before encoding canonical bytes.
+pub fn build_claim_cross_shard_receipt_request(
+    dest_shard: u16,
+    receipt: &CrossShardReceipt,
+    proof: &CrossShardReceiptProof,
+    expected_source_outbound_root: Hash32,
+) -> io::Result<NodeRpcRequest> {
+    if expected_source_outbound_root == Hash32::ZERO {
+        return Err(invalid_input(
+            "expected_source_outbound_root must be non-zero",
+        ));
     }
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let row = u16::from_le_bytes(take(&mut pos, 2)?.try_into().ok()?);
-        let col = u16::from_le_bytes(take(&mut pos, 2)?.try_into().ok()?);
-        let cell_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().ok()?) as usize;
-        if cell_len == 0 || cell_len > MAX_SHRED_PAYLOAD_BYTES {
-            return None;
-        }
-        let cell = take(&mut pos, cell_len)?.to_vec();
-        let row_proof = take_proof(&mut pos)?;
-        let col_proof = take_proof(&mut pos)?;
-        let row_root: [u8; 32] = take(&mut pos, 32)?.try_into().ok()?;
-        let col_root: [u8; 32] = take(&mut pos, 32)?.try_into().ok()?;
-        let row_roots_proof = take_proof(&mut pos)?;
-        let col_roots_proof = take_proof(&mut pos)?;
-        out.push(Da2DCellSample {
-            row,
-            col,
-            cell,
-            row_proof,
-            col_proof,
-            row_root,
-            col_root,
-            row_roots_proof,
-            col_roots_proof,
-        });
+    if receipt.sender == Address::default() {
+        return Err(invalid_input("cross-shard receipt sender must be non-zero"));
     }
-    (pos == bytes.len()).then_some(out)
+    if receipt.dest_shard != dest_shard {
+        return Err(invalid_input(format!(
+            "cross-shard receipt dest_shard ({}) does not match target dest_shard ({dest_shard})",
+            receipt.dest_shard
+        )));
+    }
+    if !verify_cross_shard_receipt_proof(receipt, proof, &expected_source_outbound_root) {
+        return Err(invalid_input(
+            "cross-shard receipt failed local Merkle inclusion proof against expected_source_outbound_root",
+        ));
+    }
+    let proof_bytes = proof.encode().ok_or_else(|| {
+        invalid_input("cross-shard receipt proof depth exceeds MAX_RECEIPT_PROOF_DEPTH")
+    })?;
+    Ok(NodeRpcRequest::ClaimCrossShardReceipt {
+        dest_shard,
+        receipt_bytes: receipt.encode(),
+        proof_bytes,
+        expected_source_outbound_root,
+    })
+}
+
+/// Verifies and submits a [`NodeRpcRequest::ClaimCrossShardReceipt`] (`tag 115`, `DA-C4-09`) to
+/// `node_addr`.
+pub fn cli_claim_cross_shard_receipt(
+    dest_shard: u16,
+    receipt: &CrossShardReceipt,
+    proof: &CrossShardReceiptProof,
+    expected_source_outbound_root: Hash32,
+    node_addr: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let req = build_claim_cross_shard_receipt_request(
+        dest_shard,
+        receipt,
+        proof,
+        expected_source_outbound_root,
+    )?;
+    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
+}
+
+/// Decodes raw canonical `(receipt_bytes, proof_bytes)`, verifies Merkle inclusion against
+/// `expected_source_outbound_root`, and submits [`NodeRpcRequest::ClaimCrossShardReceipt`]
+/// (`tag 115`, `DA-C4-09`) to `node_addr`.
+pub fn cli_claim_cross_shard_receipt_bytes(
+    dest_shard: u16,
+    receipt_bytes: &[u8],
+    proof_bytes: &[u8],
+    expected_source_outbound_root: Hash32,
+    node_addr: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let receipt = CrossShardReceipt::decode(receipt_bytes)
+        .ok_or_else(|| invalid_input("malformed canonical CrossShardReceipt bytes"))?;
+    let proof = CrossShardReceiptProof::decode(proof_bytes)
+        .ok_or_else(|| invalid_input("malformed canonical CrossShardReceiptProof bytes"))?;
+    cli_claim_cross_shard_receipt(
+        dest_shard,
+        &receipt,
+        &proof,
+        expected_source_outbound_root,
+        node_addr,
+    )
 }
 
 /// Builds and signs a [`NodeRpcRequest::RegisterExtensionRollup`] (`tag 116`, `LO-13`) with
@@ -3044,5 +3021,135 @@ mod tests {
             );
         };
         assert!(matches!(batch_ch.reply, Reply::Receipt { .. }));
+    }
+
+    #[test]
+    fn da_c4_09_claim_cross_shard_receipt_and_canonical_codec_parity() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use xcr_contracts::cross_shard::{
+            build_cross_shard_receipt_proof, compute_outbound_receipts_root,
+        };
+        use xcr_p2p::{ChannelTag, DatagramEndpoint};
+
+        let r0 = CrossShardReceipt {
+            source_shard: 1,
+            dest_shard: 2,
+            source_epoch: 55,
+            sequence: 0,
+            sender: Address::from_bytes([0x11; 32]),
+            recipient: Address::from_bytes([0x22; 32]),
+            asset_id: Hash32::ZERO,
+            amount: Amount::from_credits(12).unwrap(),
+            payload_hash: Hash32([0x33; 32]),
+        };
+        let r1 = CrossShardReceipt {
+            sequence: 1,
+            amount: Amount::from_credits(4).unwrap(),
+            ..r0
+        };
+        let receipts = [r0, r1];
+        let outbound_root = compute_outbound_receipts_root(&receipts).unwrap();
+        let proof = build_cross_shard_receipt_proof(&receipts, 0).unwrap();
+
+        // Fail-closed local checks before RPC submission:
+        assert!(
+            build_claim_cross_shard_receipt_request(2, &r0, &proof, Hash32::ZERO).is_err(),
+            "zero outbound root must fail closed"
+        );
+        assert!(
+            build_claim_cross_shard_receipt_request(3, &r0, &proof, outbound_root).is_err(),
+            "mismatched dest_shard must fail closed"
+        );
+        let mut tampered_r = r0;
+        tampered_r.amount = Amount::from_credits(999).unwrap();
+        assert!(
+            build_claim_cross_shard_receipt_request(2, &tampered_r, &proof, outbound_root).is_err(),
+            "forged receipt failing Merkle proof must fail closed"
+        );
+
+        // Valid request + live RPC round-trip via `cli_claim_cross_shard_receipt_bytes` (`tag 115`):
+        let req = build_claim_cross_shard_receipt_request(2, &r0, &proof, outbound_root).unwrap();
+        assert!(matches!(
+            req,
+            NodeRpcRequest::ClaimCrossShardReceipt {
+                dest_shard: 2,
+                expected_source_outbound_root,
+                ..
+            } if expected_source_outbound_root == outbound_root
+        ));
+
+        let mut ep = DatagramEndpoint::bind_loopback(0xc596, Duration::from_millis(50)).unwrap();
+        let node_addr = ep.local_addr();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let expected_id = r0.receipt_id();
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(req) = NodeRpcRequest::decode(&pkt.frame.payload) else {
+                    continue;
+                };
+                let resp = match req {
+                    NodeRpcRequest::ClaimCrossShardReceipt {
+                        dest_shard,
+                        receipt_bytes,
+                        proof_bytes,
+                        expected_source_outbound_root,
+                    } => {
+                        assert_eq!(dest_shard, 2);
+                        assert_eq!(expected_source_outbound_root, outbound_root);
+                        let dec_r = CrossShardReceipt::decode(&receipt_bytes).unwrap();
+                        let dec_p = CrossShardReceiptProof::decode(&proof_bytes).unwrap();
+                        assert!(verify_cross_shard_receipt_proof(
+                            &dec_r,
+                            &dec_p,
+                            &expected_source_outbound_root
+                        ));
+                        NodeRpcResponse::ContractReceipt {
+                            accepted: true,
+                            contract_id: dec_r.receipt_id(),
+                            amount: dec_r.amount,
+                            new_state_root: Hash32::ZERO,
+                            message: "claimed".into(),
+                        }
+                    }
+                    other => panic!("unexpected RPC in da_c4_09 test: {other:?}"),
+                };
+                let _ = ep.send_1rtt_raw(src, ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let resp = cli_claim_cross_shard_receipt_bytes(
+            2,
+            &r0.encode(),
+            &proof.encode().unwrap(),
+            outbound_root,
+            node_addr,
+        )
+        .unwrap();
+        assert!(matches!(
+            resp,
+            NodeRpcResponse::ContractReceipt {
+                accepted: true,
+                contract_id,
+                ..
+            } if contract_id == expected_id
+        ));
+
+        // `DA-C1-4`: verify canonical codec delegation matches `xcr-protocol` byte-for-byte:
+        let matrix =
+            xcr_wire_protocol::shred::Da2DMatrix::encode(b"da-c1-4-parity", 2, 16).unwrap();
+        let samples = vec![matrix.sample(0, 0).unwrap(), matrix.sample(1, 1).unwrap()];
+        assert_eq!(
+            encode_da_2d_cell_samples_wire(&samples).unwrap(),
+            encode_da_2d_cell_samples(&samples).unwrap()
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
     }
 }

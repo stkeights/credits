@@ -302,9 +302,9 @@ impl NodeState {
                     let chain_ok = seal_chain.stream_chain_for(at, |link| {
                         for (address, _, _) in &link.next_committee {
                             if emitted.insert(*address)
-                                && let Some(bundle) = seal_chain.bundles.get(address)
+                                && let Some(bundle) = seal_chain.get_bundle(address)
                             {
-                                writer.push(&SyncItem::ValidatorKeyBundle(bundle.clone()))?;
+                                writer.push(&SyncItem::ValidatorKeyBundle(bundle))?;
                             }
                         }
                         writer.push(&seal_chain_store::link_item(link))?;
@@ -341,9 +341,9 @@ impl NodeState {
                 let _ = seal_chain.stream_chain_for(at, |link| {
                     for (address, _, _) in &link.next_committee {
                         if emitted.insert(*address)
-                            && let Some(bundle) = seal_chain.bundles.get(address)
+                            && let Some(bundle) = seal_chain.get_bundle(address)
                         {
-                            all.push(SyncItem::ValidatorKeyBundle(bundle.clone()));
+                            all.push(SyncItem::ValidatorKeyBundle(bundle));
                         }
                     }
                     all.push(seal_chain_store::link_item(link));
@@ -589,7 +589,7 @@ impl NodeState {
         reserves: &SealReserves,
         settled_fees: Amount,
         shares: &[(ComputeShare, PublicKey, PublicKey)],
-    ) -> StateCommitment {
+    ) -> io::Result<StateCommitment> {
         let body = SyncItem::SealBody {
             epoch,
             ops: ops.to_vec(),
@@ -597,7 +597,9 @@ impl NodeState {
             settled_fees,
             shares: shares.to_vec(),
         };
-        // Digest first without materializing O(|nullifiers|+|txs|) SyncItems.
+        // [DA-C3 F-01C]: Stream merged hot RAM + cold-evicted disk accounts when digesting so
+        // `attested_snapshot_commitment` matches `stream_seal_snapshot_to_disk` and full-RAM nodes
+        // bit-for-bit without materializing O(|nullifiers|+|txs|) SyncItems.
         let width = ledger_commitment.digest_width();
         let items_digest = digest_seal_snapshot_for_width(
             width,
@@ -608,7 +610,7 @@ impl NodeState {
             time_unix,
             &self.durability.ledger,
             &body,
-        );
+        )?;
         let commitment = attested_snapshot_commitment(&ledger_commitment, &items_digest);
 
         // Stream directly to an immutable `XCRSNP01` disk snapshot in `O(48 KiB)` RAM (`[S2-EXIST-4]`,
@@ -632,7 +634,7 @@ impl NodeState {
                     "[node] streaming disk snapshot for epoch {} failed ({e}); falling back to CoW snapshot",
                     epoch.0
                 );
-                build_seal_snapshot(
+                try_build_seal_snapshot(
                     epoch,
                     commitment,
                     self.consensus.active_epoch,
@@ -642,7 +644,7 @@ impl NodeState {
                     time_unix,
                     &self.durability.ledger,
                     body,
-                )
+                )?
             }
         };
         let wrote_disk_snp = pinned_snap.disk_handle.is_some();
@@ -693,7 +695,7 @@ impl NodeState {
                 .seal_snapshot_writer
                 .save(pinned, &self.durability.seal_snapshots);
         }
-        commitment
+        Ok(commitment)
     }
 
     pub(super) fn on_sync_chunk_response(
@@ -806,6 +808,43 @@ impl NodeState {
                                 &P2pMessage::SyncChunkRequest {
                                     snapshot_id: self.peers.wan_sync.snapshot_id,
                                     page,
+                                },
+                            );
+                        }
+                        return Ok(Flow::Continue);
+                    }
+                    let primary_peer = self.peers.wan_sync.peer;
+                    let mirror_contribs = self.peers.wan_sync.mirror_contributors();
+                    if !mirror_contribs.is_empty() {
+                        // [DA-C3 F-10]: When mirrors contributed pages before `OverLimit`
+                        // (e.g. final-page manifest failure or mirror-filled buffer), quarantine
+                        // ONLY the mirrors and immediately retry solo on primary without banning
+                        // the honest primary peer!
+                        eprintln!(
+                            "[sync] multi-peer sync hit OverLimit with {} mirror contributor(s); quarantining mirrors and retrying solo on primary",
+                            mirror_contribs.len()
+                        );
+                        self.peers.wan_sync.cleanup_staged_ssts();
+                        for mirror in mirror_contribs {
+                            self.record_peer_misbehavior(mirror, 2);
+                            self.record_failed_sync_peer(mirror, now_page);
+                        }
+                        self.peers.wan_sync = InFlightWanSync::default();
+                        if let Some(primary) = primary_peer
+                            && self
+                                .peers
+                                .sessions
+                                .get(&primary)
+                                .is_some_and(|p| p.hello.is_some())
+                        {
+                            self.peers.wan_sync.begin_with_mirror_mode(primary, true);
+                            let _ = send_encrypted(
+                                &mut self.peers.endpoint,
+                                &mut self.peers.sessions,
+                                primary,
+                                &P2pMessage::SyncChunkRequest {
+                                    snapshot_id: 0,
+                                    page: 0,
                                 },
                             );
                         }
@@ -1191,7 +1230,10 @@ impl NodeState {
             if let Some(unlock_unix) = self.consensus.btc_genesis_unlock_unix {
                 proto_chain = proto_chain.with_btc_genesis_unlock_unix(unlock_unix);
             }
-            let mut merged_bundles = self.durability.seal_chain.bundles.clone();
+            let mut merged_bundles = self
+                .durability
+                .seal_chain
+                .bundles_for_links(local_links.iter().chain(sync.links.iter()));
             for (addr, b) in &self.consensus.validator_bundles {
                 merged_bundles.entry(*addr).or_insert_with(|| b.clone());
             }
@@ -1845,6 +1887,14 @@ impl NodeState {
         self.durability
             .seal_chain
             .note_sealed_state_root(body_epoch, staged_state_root);
+        // [DA-C3 F-05]: Register any consensus-committed `XCRR` RPO-256 committee roots carried
+        // in newly adopted certified/handover links.
+        for ep in self.durability.seal_chain.retained_epochs() {
+            if let Some(adopted_link) = self.durability.seal_chain.get(EpochId(ep)) {
+                self.durability
+                    .register_trusted_rpo_root_from_seal_link(&adopted_link);
+            }
+        }
         for (ep, witness) in adopted_work_witnesses {
             if ep < at.next_epoch {
                 self.durability

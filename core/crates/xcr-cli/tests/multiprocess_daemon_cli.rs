@@ -322,10 +322,10 @@ fn multiprocess_daemon_cli_bulletproof_pay_and_wal_restart() {
                 .unwrap();
         assert!(carol_matches.is_empty());
 
-        // Bob scans & claims via Curve25519 Schnorr spend-key proof into Bob's Account:
+        // Bob scans & claims via unlinkable PQ-bound `ClaimStealthUtxoV3` (5-unit weight-scaled fee):
         let expected_bob_claimed = Amount::from_credits(3)
             .unwrap()
-            .checked_sub(Amount::from_bits(MIN_BASE_FEE_BITS))
+            .checked_sub(Amount::from_bits(5 * MIN_BASE_FEE_BITS))
             .unwrap();
         let (_, bob_claimed) =
             cli_scan_and_claim_stealth(&WalletFile::new(&bob_wallet), node_addr_2, true).unwrap();

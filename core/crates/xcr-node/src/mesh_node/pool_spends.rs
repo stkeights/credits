@@ -80,6 +80,13 @@ const MAX_KEPT_STATUS: usize = 16_384;
 const MAX_KEPT_OUTPUTS: usize = 4_096;
 /// Most seal pool-spend lists a node keeps for the active epoch.
 const MAX_KEPT_LISTS: usize = 16;
+/// Most cached signed validator pool-spend votes retained per epoch for `O(1)` replay answers
+/// (`DA-C3 F-03`).
+const MAX_CACHED_POOL_VOTES: usize = 4_096;
+
+/// Cached validator vote payload `(vote_digest, batch_proof, ml_dsa_signature)` served in `O(1)`
+/// on duplicate/replayed `PoolSpendVoteRequest`s (`DA-C3 F-03`).
+pub(crate) type CachedPoolVote = (Hash32, xcr_consensus::InclusionProof, Vec<u8>);
 
 /// The note-tree root as the ledger holds it now.
 #[cfg(test)]
@@ -137,6 +144,14 @@ pub(crate) struct PoolSpendBook {
     status_order: VecDeque<Hash32>,
     /// Seal pool-spend lists by digest.
     pub(crate) lists: BTreeMap<Hash32, SealPoolSpendList>,
+    /// FIFO arrival order for `lists` so active seal bodies are never evicted by lexicographic
+    /// `pop_first()` flooding (`DA-C3 F-04`).
+    list_order: VecDeque<Hash32>,
+    /// Bounded per-epoch cache of this validator's signed pool-spend votes keyed by
+    /// `(epoch, spend_id)` so duplicate/replayed vote requests reply in `O(1)` with ZERO STARK
+    /// re-verification, ZERO `fsync`, and ZERO ML-DSA-65 re-signing (`DA-C3 F-03`).
+    pub(crate) cached_signed_votes: BTreeMap<(EpochId, Hash32), CachedPoolVote>,
+    cached_vote_order: VecDeque<(EpochId, Hash32)>,
     /// The encrypted outputs of recently settled spends, so a recipient that asks after the
     /// seal still learns what it was paid.
     pub(crate) settled_outputs: BTreeMap<Hash32, Vec<Vec<u8>>>,
@@ -281,9 +296,53 @@ impl PoolSpendBook {
         true
     }
 
-    /// Records what a seal did to a spend, replacing what was known before.
+    /// Returns this validator's already-signed cached pool-spend vote for `(epoch, spend_id)` in
+    /// `O(1)` (`DA-C3 F-03`).
+    pub(crate) fn cached_signed_vote(
+        &self,
+        epoch: EpochId,
+        spend_id: &Hash32,
+    ) -> Option<&CachedPoolVote> {
+        self.cached_signed_votes.get(&(epoch, *spend_id))
+    }
+
+    /// Caches this validator's signed vote for `(epoch, spend_id)` under a strict FIFO cap
+    /// (`MAX_CACHED_POOL_VOTES`), clearing stale entries from earlier epochs (`DA-C3 F-03`).
+    pub(crate) fn cache_signed_vote(
+        &mut self,
+        epoch: EpochId,
+        spend_id: Hash32,
+        vote: CachedPoolVote,
+    ) {
+        if self
+            .cached_vote_order
+            .front()
+            .is_some_and(|&(cached_ep, _)| cached_ep != epoch)
+        {
+            self.cached_signed_votes.retain(|&(ep, _), _| ep == epoch);
+            self.cached_vote_order.retain(|&(ep, _)| ep == epoch);
+        }
+        let key = (epoch, spend_id);
+        if self.cached_signed_votes.contains_key(&key) {
+            return;
+        }
+        while self.cached_signed_votes.len() >= MAX_CACHED_POOL_VOTES {
+            let Some(old) = self.cached_vote_order.pop_front() else {
+                break;
+            };
+            self.cached_signed_votes.remove(&old);
+        }
+        self.cached_signed_votes.insert(key, vote);
+        self.cached_vote_order.push_back(key);
+    }
+
+    /// Records what a seal did to a spend, replacing what was known before without pushing
+    /// duplicate entries into `status_order` (`DA-C3 F-13`).
     pub(crate) fn note_status_now(&mut self, id: Hash32, state: u8, epoch: u64) {
-        self.status.remove(&id);
+        if let Some(existing) = self.status.get_mut(&id) {
+            *existing = (state, epoch);
+            return;
+        }
         self.note_status(id, state, epoch);
     }
 
@@ -298,8 +357,13 @@ impl PoolSpendBook {
         }
     }
 
-    /// Keeps a seal's pool-spend list. `false` if it is malformed or kept already.
-    pub(crate) fn keep_list(&mut self, list: SealPoolSpendList) -> bool {
+    /// Keeps a seal's pool-spend list using FIFO eviction (`VecDeque`) that strictly protects
+    /// digests referenced by active `state.bodies` (`DA-C3 F-04`).
+    pub(crate) fn keep_list_protecting(
+        &mut self,
+        list: SealPoolSpendList,
+        protected_digests: &BTreeSet<Hash32>,
+    ) -> bool {
         if !list.is_well_formed() || list.is_empty() {
             return false;
         }
@@ -308,9 +372,24 @@ impl PoolSpendBook {
             return false;
         }
         while self.lists.len() >= MAX_KEPT_LISTS {
-            self.lists.pop_first();
+            let victim_pos = self
+                .list_order
+                .iter()
+                .position(|d| !protected_digests.contains(d));
+            let Some(pos) = victim_pos else {
+                // Every held slot is pinned by an active seal body: allow inserting only if
+                // `digest` itself is referenced by an active seal body; refuse unsolicited spam!
+                if !protected_digests.contains(&digest) {
+                    return false;
+                }
+                break;
+            };
+            if let Some(old) = self.list_order.remove(pos) {
+                self.lists.remove(&old);
+            }
         }
         self.lists.insert(digest, list);
+        self.list_order.push_back(digest);
         true
     }
 
@@ -405,6 +484,9 @@ impl PoolSpendBook {
         let held = &self.held;
         self.certs.retain(|id, _| held.contains_key(id));
         self.lists.clear();
+        self.list_order.clear();
+        self.cached_signed_votes.clear();
+        self.cached_vote_order.clear();
     }
 }
 
@@ -423,6 +505,21 @@ pub(crate) fn apply_seal_pool_spends(
     unsettled_fee_bits: &mut i128,
     rules: &ProtocolRules,
 ) -> io::Result<PoolSpendOutcomes> {
+    // [DA-C3 F-01D]: Promote every cold-evicted withdrawal destination (and legacy sweep target)
+    // referenced by `list` BEFORE invoking `apply_sealed_pool_spends_into_wal` so withdrawals into
+    // cold-evicted accounts credit their existing balance cleanly instead of failing or diverging.
+    if ledger.has_cold_evicted_accounts() {
+        for id in list.spends.iter().chain(&list.releases) {
+            if let Some(spend) = lookup(id) {
+                if let Some(w) = &spend.tx.withdrawal {
+                    let _ = ledger.promote_cold_account_if_needed(&w.to)?;
+                }
+                if let Some(ls) = &spend.tx.legacy_sweep {
+                    let _ = ledger.promote_cold_account_if_needed(&ls.account)?;
+                }
+            }
+        }
+    }
     crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
         let res = ledger.with_engine_and_sink(|engine, sink| {
             xcr_state_transition::tx_driver::apply_sealed_pool_spends_into_wal(

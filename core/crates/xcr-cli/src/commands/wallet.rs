@@ -37,18 +37,25 @@
 use std::path::{Path, PathBuf};
 use std::process;
 
+use xcr_cli::stealth::StealthScanOptions;
 use xcr_cli::{
     CompletedWalletPairingKind, cli_approve_device_pairing, cli_approve_device_pairing_full_seed,
     cli_combine_shamir_backup, cli_complete_device_pairing_into_wallet_verified,
     cli_decrypt_wallet_file, cli_encrypt_wallet_file, cli_export_watch_descriptor,
     cli_import_watch_descriptor, cli_init_wallet, cli_recover_from_century_backup,
     cli_recover_from_words, cli_send_compact_fast_payment_for_binding, cli_split_shamir_backup,
-    cli_watch_audit_report, cli_watch_export_tax_csv, prove_address_for_active_account,
+    cli_watch_audit_report_certified_for_account, cli_watch_audit_report_for_account_with_options,
+    format_watch_audit_tax_csv, load_watch_descriptor_with_rotated_account,
+    parse_watch_descriptor_uri, prove_address_for_active_account, watch_rotated_account_path,
 };
 use xcr_crypto::domain_hash;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Amount, MIN_BASE_FEE_BITS};
+use xcr_primitives::{Address, Amount, EpochId, Hash32, MIN_BASE_FEE_BITS};
 use xcr_sdk::{DevicePairingReceiver, ZeroizingSeed};
+
+use crate::commands::node::{
+    LightSyncAnchor, format_light_sync_anchor_text, parse_light_sync_anchor_text,
+};
 
 use crate::passphrase_input::{PassphraseInput, ZeroizingString};
 use crate::session;
@@ -751,6 +758,81 @@ pub(crate) fn main_command(args: &[String]) -> Option<i32> {
     Some(res)
 }
 
+struct WatchCertifiedOpts {
+    enabled: bool,
+    checkpoint_file: Option<PathBuf>,
+    committee_root: Option<Hash32>,
+    state_root: Option<Hash32>,
+    from_epoch: Option<u64>,
+    min_quorum: u128,
+}
+
+impl Default for WatchCertifiedOpts {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            checkpoint_file: None,
+            committee_root: None,
+            state_root: None,
+            from_epoch: None,
+            min_quorum: 1,
+        }
+    }
+}
+
+fn build_watch_light_client(
+    cert: &WatchCertifiedOpts,
+) -> Result<(xcr_sdk::MobileLightClient, u128), String> {
+    let file_anchor = if let Some(ref cp_path) = cert.checkpoint_file
+        && cp_path.exists()
+    {
+        let text = std::fs::read_to_string(cp_path)
+            .map_err(|e| format!("failed reading checkpoint file {}: {e}", cp_path.display()))?;
+        Some(parse_light_sync_anchor_text(&text)?)
+    } else {
+        None
+    };
+
+    let min_quorum = if cert.min_quorum > 1 {
+        cert.min_quorum
+    } else {
+        file_anchor.map_or(cert.min_quorum, |a| a.min_quorum)
+    }
+    .max(1);
+
+    let committee_override = cert
+        .committee_root
+        .or_else(|| file_anchor.map(|a| a.committee_root));
+    let state_override = cert
+        .state_root
+        .or_else(|| file_anchor.map(|a| a.state_root));
+    let from_epoch = cert
+        .from_epoch
+        .or_else(|| file_anchor.map(|a| a.epoch))
+        .unwrap_or(0);
+
+    let client = if let Some(committee_root) = committee_override {
+        xcr_sdk::MobileLightClient::from_recursive_checkpoint_anchor(
+            EpochId(from_epoch),
+            state_override.unwrap_or(Hash32::ZERO),
+            committee_root,
+            min_quorum,
+        )
+        .map_err(|e| format!("invalid certified watch anchor: {e:?}"))?
+    } else {
+        let mut client = xcr_sdk::MobileLightClient::for_network(xcr_cli::cli_network(), None)
+            .map_err(|e| format!("failed to initialize MobileLightClient: {e:?}"))?;
+        if from_epoch > 0 || state_override.is_some() {
+            return Err(String::from(
+                "--from-epoch / --state-root requires --committee-root <64-hex> or --checkpoint-file <PATH>",
+            ));
+        }
+        client.latest_epoch = EpochId(from_epoch);
+        client
+    };
+    Ok((client, min_quorum))
+}
+
 fn run_watch_cli(cmd: &str, tail: &[String]) -> Result<(), String> {
     let mut explicit_node: Option<std::net::SocketAddr> = None;
     let mut node_list: Vec<std::net::SocketAddr> = Vec::new();
@@ -758,6 +840,8 @@ fn run_watch_cli(cmd: &str, tail: &[String]) -> Result<(), String> {
     let mut handle_hint: Option<String> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut viewing_uri: Option<String> = None;
+    let mut rotated_account: Option<Address> = None;
+    let mut certified = WatchCertifiedOpts::default();
     let mut password_stdin = false;
     let mut positionals: Vec<String> = Vec::new();
 
@@ -778,8 +862,13 @@ fn run_watch_cli(cmd: &str, tail: &[String]) -> Result<(), String> {
                 password_stdin = true;
                 i += 1;
             }
+            "--certified" => {
+                certified.enabled = true;
+                i += 1;
+            }
             flag @ ("--node" | "--nodes" | "--wallet" | "--handle" | "--out" | "--viewing-key"
-            | "--code") => {
+            | "--code" | "--account" | "--address" | "--checkpoint-file"
+            | "--committee-root" | "--state-root" | "--from-epoch" | "--min-quorum") => {
                 let val = tail
                     .get(i + 1)
                     .ok_or_else(|| format!("{flag} requires a value"))?;
@@ -802,6 +891,50 @@ fn run_watch_cli(cmd: &str, tail: &[String]) -> Result<(), String> {
                     "--handle" => handle_hint = Some(val.clone()),
                     "--out" => out_path = Some(PathBuf::from(val)),
                     "--viewing-key" | "--code" => viewing_uri = Some(val.clone()),
+                    "--account" | "--address" => {
+                        let parsed = xcr_crypto::parse_payable_address(val.trim()).ok_or_else(
+                            || {
+                                format!(
+                                    "invalid {flag} address `{}` (expected checksummed `address:...`)",
+                                    clean_term(val)
+                                )
+                            },
+                        )?;
+                        if parsed == Address::default() {
+                            return Err(format!("{flag} address cannot be all-zero"));
+                        }
+                        rotated_account = Some(parsed);
+                    }
+                    "--checkpoint-file" => {
+                        certified.enabled = true;
+                        certified.checkpoint_file = Some(PathBuf::from(val));
+                    }
+                    "--committee-root" => {
+                        certified.enabled = true;
+                        let bytes = xcr_sdk::hex_decode_array::<32>(val.trim())
+                            .ok_or_else(|| String::from("--committee-root must be 64 hex chars"))?;
+                        certified.committee_root = Some(Hash32::from_bytes(bytes));
+                    }
+                    "--state-root" => {
+                        certified.enabled = true;
+                        let bytes = xcr_sdk::hex_decode_array::<32>(val.trim())
+                            .ok_or_else(|| String::from("--state-root must be 64 hex chars"))?;
+                        certified.state_root = Some(Hash32::from_bytes(bytes));
+                    }
+                    "--from-epoch" => {
+                        certified.enabled = true;
+                        certified.from_epoch =
+                            Some(val.trim().parse::<u64>().map_err(|_| {
+                                String::from("--from-epoch must be a whole number")
+                            })?);
+                    }
+                    "--min-quorum" => {
+                        certified.enabled = true;
+                        certified.min_quorum = val
+                            .trim()
+                            .parse::<u128>()
+                            .map_err(|_| String::from("--min-quorum must be a whole number"))?;
+                    }
                     _ => unreachable!(),
                 }
                 i += 2;
@@ -831,14 +964,22 @@ fn run_watch_cli(cmd: &str, tail: &[String]) -> Result<(), String> {
                 .or_else(|| positionals.first().map(String::as_str));
             let uri = cli_export_watch_descriptor(&wallet, hint)
                 .map_err(|e| format!("export-watch-key failed: {e}"))?;
-            let desc = xcr_sdk::WatchOnlyDescriptor::decode_uri(&uri)
+            // `DA-C4-06`: Parse both unrotated `xcrwatch1:<hex>` and rotated
+            // `xcrwatch1:<hex>?account=address:...` descriptors via `parse_watch_descriptor_uri`.
+            let (desc, rotated_override) = parse_watch_descriptor_uri(&uri)
                 .map_err(|e| format!("export-watch-key internal check failed: {e}"))?;
             if let Some(ref save_to) = out_path {
-                desc.save_watch_file(save_to)
+                let _ = cli_import_watch_descriptor(save_to, &uri)
                     .map_err(|e| format!("failed to write {}: {e}", save_to.display()))?;
                 println!("Saved Watch File   : {}", save_to.display());
+                if rotated_override.is_some() {
+                    println!(
+                        "Rotated Account    : {}",
+                        watch_rotated_account_path(save_to).display()
+                    );
+                }
             }
-            print_exported_watch_descriptor(&desc, &uri);
+            print_exported_watch_descriptor(&desc, &uri, rotated_override);
             Ok(())
         }
         "import-watch-key" => {
@@ -857,9 +998,11 @@ fn run_watch_cli(cmd: &str, tail: &[String]) -> Result<(), String> {
                 .or(viewing_uri)
                 .map(ZeroizingString::new);
             let resolved_uri = resolve_watch_import_uri(raw_opt, &input)?;
-            let desc = cli_import_watch_descriptor(&watch_file, resolved_uri.as_str())
+            let _ = cli_import_watch_descriptor(&watch_file, resolved_uri.as_str())
                 .map_err(|e| format!("import-watch-key failed: {e}"))?;
-            print_imported_watch_descriptor(&watch_file, &desc);
+            let (desc, rotated_override) = load_watch_descriptor_with_rotated_account(&watch_file)
+                .map_err(|e| format!("import-watch-key verification failed: {e}"))?;
+            print_imported_watch_descriptor(&watch_file, &desc, rotated_override);
             Ok(())
         }
         "watch-balance" => {
@@ -868,15 +1011,70 @@ fn run_watch_cli(cmd: &str, tail: &[String]) -> Result<(), String> {
                 .map(PathBuf::from)
                 .or(out_path)
                 .unwrap_or(wallet_path);
-            let (_peer, report) = session::call_with_peer_failover(
-                xcr_cli::cli_network(),
-                &watch_file,
-                explicit_node,
-                &node_list,
-                |peer| cli_watch_audit_report(&watch_file, peer),
-            )
-            .map_err(|e| format!("watch-balance failed: {e}"))?;
-            print_watch_audit_report(&watch_file, &report);
+            let (_desc, persisted_rotated) =
+                load_watch_descriptor_with_rotated_account(&watch_file)
+                    .map_err(|e| format!("watch-balance failed: {e}"))?;
+            let effective_rotated = rotated_account.or(persisted_rotated);
+            let scan_opts = StealthScanOptions::default();
+            let report = if certified.enabled {
+                let (mut client, min_quorum) = build_watch_light_client(&certified)?;
+                let (_peer, report) = session::call_with_peer_failover(
+                    xcr_cli::cli_network(),
+                    &watch_file,
+                    explicit_node,
+                    &node_list,
+                    |peer| {
+                        cli_watch_audit_report_certified_for_account(
+                            &watch_file,
+                            effective_rotated,
+                            peer,
+                            &mut client,
+                            &scan_opts,
+                        )
+                    },
+                )
+                .map_err(|e| format!("watch-balance --certified failed: {e}"))?;
+                if let Some(ref cp_path) = certified.checkpoint_file
+                    && client.latest_state_root != Hash32::ZERO
+                    && let Some(committee_root) = client.expected_committee_root
+                {
+                    let updated = LightSyncAnchor {
+                        epoch: client.latest_epoch.0,
+                        state_root: client.latest_state_root,
+                        committee_root,
+                        min_quorum,
+                    };
+                    xcr_secrets::write_owner_only_file(
+                        cp_path,
+                        format_light_sync_anchor_text(&updated).as_bytes(),
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "watch-balance --certified failed writing {}: {e}",
+                            cp_path.display()
+                        )
+                    })?;
+                }
+                report
+            } else {
+                let (_peer, report) = session::call_with_peer_failover(
+                    xcr_cli::cli_network(),
+                    &watch_file,
+                    explicit_node,
+                    &node_list,
+                    |peer| {
+                        cli_watch_audit_report_for_account_with_options(
+                            &watch_file,
+                            effective_rotated,
+                            peer,
+                            &scan_opts,
+                        )
+                    },
+                )
+                .map_err(|e| format!("watch-balance failed: {e}"))?;
+                report
+            };
+            print_watch_audit_report(&watch_file, &report, effective_rotated, certified.enabled);
             Ok(())
         }
         "watch-tax-export" => {
@@ -891,14 +1089,55 @@ fn run_watch_cli(cmd: &str, tail: &[String]) -> Result<(), String> {
                 .ok_or_else(|| {
                     String::from("usage: xcr-cli watch-tax-export <watch_file> <out.csv>")
                 })?;
-            let (_peer, rows) = session::call_with_peer_failover(
-                xcr_cli::cli_network(),
-                &watch_file,
-                explicit_node,
-                &node_list,
-                |peer| cli_watch_export_tax_csv(&watch_file, &csv_path, peer),
-            )
-            .map_err(|e| format!("watch-tax-export failed: {e}"))?;
+            let (_desc, persisted_rotated) =
+                load_watch_descriptor_with_rotated_account(&watch_file)
+                    .map_err(|e| format!("watch-tax-export failed: {e}"))?;
+            let effective_rotated = rotated_account.or(persisted_rotated);
+            let scan_opts = StealthScanOptions::default();
+            let report = if certified.enabled {
+                let (mut client, _) = build_watch_light_client(&certified)?;
+                let (_peer, report) = session::call_with_peer_failover(
+                    xcr_cli::cli_network(),
+                    &watch_file,
+                    explicit_node,
+                    &node_list,
+                    |peer| {
+                        cli_watch_audit_report_certified_for_account(
+                            &watch_file,
+                            effective_rotated,
+                            peer,
+                            &mut client,
+                            &scan_opts,
+                        )
+                    },
+                )
+                .map_err(|e| format!("watch-tax-export --certified failed: {e}"))?;
+                report
+            } else {
+                let (_peer, report) = session::call_with_peer_failover(
+                    xcr_cli::cli_network(),
+                    &watch_file,
+                    explicit_node,
+                    &node_list,
+                    |peer| {
+                        cli_watch_audit_report_for_account_with_options(
+                            &watch_file,
+                            effective_rotated,
+                            peer,
+                            &scan_opts,
+                        )
+                    },
+                )
+                .map_err(|e| format!("watch-tax-export failed: {e}"))?;
+                report
+            };
+            let (csv, rows) = format_watch_audit_tax_csv(&report);
+            xcr_secrets::write_owner_only_file(&csv_path, csv.as_bytes()).map_err(|e| {
+                format!(
+                    "watch-tax-export failed writing {}: {e}",
+                    csv_path.display()
+                )
+            })?;
             println!(
                 "Exported {rows} watch-only treasury audit row(s) -> {}",
                 csv_path.display()
@@ -909,8 +1148,18 @@ fn run_watch_cli(cmd: &str, tail: &[String]) -> Result<(), String> {
     }
 }
 
-fn print_exported_watch_descriptor(desc: &xcr_sdk::WatchOnlyDescriptor, uri: &str) {
+fn print_exported_watch_descriptor(
+    desc: &xcr_sdk::WatchOnlyDescriptor,
+    uri: &str,
+    rotated_override: Option<Address>,
+) {
     println!("Account Address    : {}", desc.account_address);
+    if rotated_override.is_some() {
+        println!(
+            "Active Key Scheme  : {} (rotated account binding)",
+            session::scheme_display_name(desc.account_pubkey.scheme)
+        );
+    }
     println!("Stealth Short Code : {}", desc.stealth_short_code());
     println!(
         "Handle Hint        : {}",
@@ -925,8 +1174,18 @@ fn print_exported_watch_descriptor(desc: &xcr_sdk::WatchOnlyDescriptor, uri: &st
     );
 }
 
-fn print_imported_watch_descriptor(watch_file: &Path, desc: &xcr_sdk::WatchOnlyDescriptor) {
+fn print_imported_watch_descriptor(
+    watch_file: &Path,
+    desc: &xcr_sdk::WatchOnlyDescriptor,
+    rotated_override: Option<Address>,
+) {
     println!("Saved Watch File   : {}", watch_file.display());
+    if rotated_override.is_some() {
+        println!(
+            "Rotated Binding    : {}",
+            watch_rotated_account_path(watch_file).display()
+        );
+    }
     println!("Account Address    : {}", desc.account_address);
     println!("Stealth Short Code : {}", desc.stealth_short_code());
     println!(
@@ -938,22 +1197,44 @@ fn print_imported_watch_descriptor(watch_file: &Path, desc: &xcr_sdk::WatchOnlyD
     );
 }
 
-fn print_watch_audit_report(watch_file: &Path, report: &xcr_cli::WatchAuditReport) {
+fn print_watch_audit_report(
+    watch_file: &Path,
+    report: &xcr_cli::WatchAuditReport,
+    rotated_override: Option<Address>,
+    certified: bool,
+) {
     println!("Watch File         : {}", watch_file.display());
+    if rotated_override.is_some() {
+        let sidecar = watch_rotated_account_path(watch_file);
+        if sidecar.exists() {
+            println!("Rotated Binding    : {}", sidecar.display());
+        } else {
+            println!("Rotated Binding    : explicit --account override");
+        }
+    }
+    if certified {
+        println!("Verification Mode  : Suite 0x04 certified recursive checkpoint");
+    }
     println!("Account Address    : {}", report.account_address);
     println!("Stealth Short Code : {}", report.stealth_short_code);
     if let Some(ref h) = report.handle_hint {
         println!("Handle Hint        : {}", clean_term(h));
     }
     println!(
-        "Account Balance    : {} (nonce {})",
+        "Account Balance    : {} (nonce {}, proved={})",
         report.account_balance.format_symbolic(),
-        report.account_nonce
+        report.account_nonce,
+        report.account_balance_proved
     );
     println!(
-        "Unspent Stealth    : {} ({} output(s))",
+        "Unspent Stealth    : {} ({} output(s), proved={})",
         report.unspent_stealth_balance.format_symbolic(),
-        report.stealth_outputs.len()
+        report.stealth_outputs.len(),
+        report.stealth_outputs_proved
+    );
+    println!(
+        "Proved Total       : {}",
+        report.proved_total_balance.format_symbolic()
     );
     println!(
         "Total Balance      : {}",
@@ -980,14 +1261,14 @@ pub(crate) fn cmd_export_watch_key(opts: &CliOpts) {
     let hint = (!opts.handle_arg.trim().is_empty()).then_some(opts.handle_arg.as_str());
     match cli_export_watch_descriptor(&opts.wallet_path, hint) {
         Ok(uri) => {
-            let desc = xcr_sdk::WatchOnlyDescriptor::decode_uri(&uri)
+            let (desc, rotated_override) = parse_watch_descriptor_uri(&uri)
                 .unwrap_or_else(|e| fail(&format!("export-watch-key failed: {e}")));
             if let Some(ref save_to) = opts.out_path
-                && let Err(e) = desc.save_watch_file(save_to)
+                && let Err(e) = cli_import_watch_descriptor(save_to, &uri)
             {
                 fail(&format!("export-watch-key failed: {e}"));
             }
-            print_exported_watch_descriptor(&desc, &uri);
+            print_exported_watch_descriptor(&desc, &uri, rotated_override);
         }
         Err(e) => fail(&format!("export-watch-key failed: {e}")),
     }
@@ -1009,7 +1290,11 @@ pub(crate) fn cmd_import_watch_key(opts: &CliOpts) {
         fail("pass the `xcrwatch1:...` descriptor URI");
     };
     match cli_import_watch_descriptor(watch_file, uri) {
-        Ok(desc) => print_imported_watch_descriptor(watch_file, &desc),
+        Ok(_) => {
+            let (desc, rotated) = load_watch_descriptor_with_rotated_account(watch_file)
+                .unwrap_or_else(|e| fail(&format!("import-watch-key failed: {e}")));
+            print_imported_watch_descriptor(watch_file, &desc, rotated);
+        }
         Err(e) => fail(&format!("import-watch-key failed: {e}")),
     }
 }
@@ -1021,8 +1306,18 @@ pub(crate) fn cmd_watch_balance(opts: &CliOpts) {
         .out_path
         .as_deref()
         .unwrap_or_else(|| opts.wallet_path.path());
-    match opts.call_rpc(|peer| cli_watch_audit_report(watch_file, peer)) {
-        Ok(report) => print_watch_audit_report(watch_file, &report),
+    let (_, persisted_rotated) = load_watch_descriptor_with_rotated_account(watch_file)
+        .unwrap_or_else(|e| fail(&format!("watch-balance failed: {e}")));
+    let scan_opts = StealthScanOptions::default();
+    match opts.call_rpc(|peer| {
+        cli_watch_audit_report_for_account_with_options(
+            watch_file,
+            persisted_rotated,
+            peer,
+            &scan_opts,
+        )
+    }) {
+        Ok(report) => print_watch_audit_report(watch_file, &report, persisted_rotated, false),
         Err(e) => fail(&format!("watch-balance failed: {e}")),
     }
 }
@@ -1035,11 +1330,28 @@ pub(crate) fn cmd_watch_tax_export(opts: &CliOpts) {
             "usage: xcr-cli watch-tax-export <watch_file> <out.csv> (or --wallet <watch_file> --out <out.csv>)",
         );
     };
-    match opts.call_rpc(|peer| cli_watch_export_tax_csv(opts.wallet_path.path(), csv_path, peer)) {
-        Ok(rows) => println!(
-            "Exported {rows} watch-only treasury audit row(s) -> {}",
-            csv_path.display()
-        ),
+    let (_, persisted_rotated) =
+        load_watch_descriptor_with_rotated_account(opts.wallet_path.path())
+            .unwrap_or_else(|e| fail(&format!("watch-tax-export failed: {e}")));
+    let scan_opts = StealthScanOptions::default();
+    match opts.call_rpc(|peer| {
+        cli_watch_audit_report_for_account_with_options(
+            opts.wallet_path.path(),
+            persisted_rotated,
+            peer,
+            &scan_opts,
+        )
+    }) {
+        Ok(report) => {
+            let (csv, rows) = format_watch_audit_tax_csv(&report);
+            if let Err(e) = xcr_secrets::write_owner_only_file(csv_path, csv.as_bytes()) {
+                fail(&format!("watch-tax-export failed: {e}"));
+            }
+            println!(
+                "Exported {rows} watch-only treasury audit row(s) -> {}",
+                csv_path.display()
+            );
+        }
         Err(e) => fail(&format!("watch-tax-export failed: {e}")),
     }
 }
@@ -1804,6 +2116,108 @@ mod tests {
             .unwrap()
             .as_str(),
             "xcrwatch1:fromfile"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn da_c4_06_rotated_watch_export_import_roundtrip_and_certified_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_da_c4_06_watch_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        xcr_secrets::create_owner_only_dir(&dir).unwrap();
+
+        let wallet_path = dir.join("rotated.wallet");
+        let seed = xcr_sdk::new_master_seed();
+        let wf = xcr_cli::WalletFile::new(&wallet_path);
+        xcr_cli::save_wallet_seed(&wf, &seed).unwrap();
+
+        // Persist a rotated `SLH-DSA-256s` `.accountbinding` for the active network.
+        let rotated_acct = Address::from_bytes([0x7E; 32]);
+        let rec = xcr_crypto::custody_codecs::sidecars::AccountBindingRecord {
+            account_address: rotated_acct,
+            active_scheme: xcr_crypto::SignatureScheme::SlhDsa256s,
+            generation: 3,
+        };
+        let encoded = xcr_crypto::custody_codecs::sidecars::encode_account_binding(&rec).unwrap();
+        let binding_path =
+            xcr_cli::SidecarKind::AccountBinding.path_for(&wallet_path, xcr_cli::cli_network());
+        xcr_secrets::write_owner_only_file(&binding_path, &encoded).unwrap();
+
+        // 1. `export-watch-key --out <watch_file>` succeeds for rotated accounts (`?account=address:...`)
+        //    and persists BOTH `<watch_file>` and `<watch_file>.account`!
+        let exported_watch = dir.join("exported.watch");
+        run_watch_cli(
+            "export-watch-key",
+            &[
+                "--wallet".to_owned(),
+                wallet_path.to_string_lossy().into_owned(),
+                "--out".to_owned(),
+                exported_watch.to_string_lossy().into_owned(),
+            ],
+        )
+        .expect("export-watch-key must handle rotated ?account=address:... URI");
+        assert!(exported_watch.is_file());
+        assert!(
+            watch_rotated_account_path(&exported_watch).is_file(),
+            "DA-C4-06: export-watch-key --out must persist .watch.account sidecar for rotated wallet"
+        );
+        let (loaded_desc, loaded_rotated) =
+            load_watch_descriptor_with_rotated_account(&exported_watch).unwrap();
+        assert_eq!(loaded_desc.account_address, rotated_acct);
+        assert_eq!(loaded_rotated, Some(rotated_acct));
+        assert_eq!(
+            loaded_desc.account_pubkey.scheme,
+            xcr_crypto::SignatureScheme::SlhDsa256s
+        );
+
+        // 2. Round-trip via `@<uri_file>` into `import-watch-key` preserves `.watch.account`!
+        let uri = cli_export_watch_descriptor(&wf, None).unwrap();
+        assert!(uri.contains("?account=address:"), "{uri}");
+        let uri_file = dir.join("rotated.uri");
+        xcr_secrets::write_owner_only_file(&uri_file, uri.as_bytes()).unwrap();
+        let imported_watch = dir.join("imported.watch");
+        run_watch_cli(
+            "import-watch-key",
+            &[
+                imported_watch.to_string_lossy().into_owned(),
+                format!("@{}", uri_file.display()),
+            ],
+        )
+        .expect("import-watch-key must accept rotated ?account=address:... URI via @file");
+        let (imp_desc, imp_rotated) =
+            load_watch_descriptor_with_rotated_account(&imported_watch).unwrap();
+        assert_eq!(imp_desc.account_address, rotated_acct);
+        assert_eq!(imp_rotated, Some(rotated_acct));
+
+        // 3. Invalid `--account` and `--committee-root` on `watch-balance --certified` fail closed!
+        assert!(
+            run_watch_cli(
+                "watch-balance",
+                &[
+                    imported_watch.to_string_lossy().into_owned(),
+                    "--certified".to_owned(),
+                    "--account".to_owned(),
+                    "not-an-address".to_owned(),
+                ],
+            )
+            .is_err()
+        );
+        assert!(
+            run_watch_cli(
+                "watch-balance",
+                &[
+                    imported_watch.to_string_lossy().into_owned(),
+                    "--certified".to_owned(),
+                    "--committee-root".to_owned(),
+                    "deadbeef".to_owned(),
+                ],
+            )
+            .is_err()
         );
 
         let _ = std::fs::remove_dir_all(&dir);

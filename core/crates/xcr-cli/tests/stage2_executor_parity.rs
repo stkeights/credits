@@ -396,6 +396,10 @@ fn stage2_commit_reveal_live_parity() {
         node,
     )
     .unwrap();
+    let bond_fee = match built_commit.request {
+        NodeRpcRequest::SubmitBatchAuctionCommit { bond_fee, .. } => bond_fee,
+        ref other => panic!("unexpected commit request variant: {other:?}"),
+    };
     let locked_bond = match commit_resp {
         NodeRpcResponse::ContractReceipt {
             accepted: true,
@@ -409,9 +413,19 @@ fn stage2_commit_reveal_live_parity() {
         }
         other => panic!("batch-auction commit rejected by hardened executor: {other:?}"),
     };
+    // Protocol `CR-02` (`orders.rs:514-530`): deducts non-refundable weight-scaled `protocol_fee`
+    // from `bond_fee` and locks/refunds `bond_fee - protocol_fee`.
+    let protocol_fee = bond_fee
+        .checked_sub(locked_bond)
+        .expect("bond_fee must strictly cover locked_bond + protocol_fee");
+    assert!(
+        !protocol_fee.is_zero(),
+        "non-refundable weight-scaled protocol_fee must be > 0"
+    );
+    let alice_bal_after_commit = xcr_balance(&alice_wf, node);
     assert_eq!(
-        xcr_balance(&alice_wf, node),
-        alice_bal_before_commit.checked_sub(locked_bond).unwrap()
+        alice_bal_after_commit,
+        alice_bal_before_commit.checked_sub(bond_fee).unwrap()
     );
 
     let auction_id = Hash32([0xE2; 32]);
@@ -445,7 +459,10 @@ fn stage2_commit_reveal_live_parity() {
         }
         other => panic!("batch-auction reveal rejected by hardened executor: {other:?}"),
     }
-    assert_eq!(xcr_balance(&alice_wf, node), alice_bal_before_commit);
+    assert_eq!(
+        xcr_balance(&alice_wf, node),
+        alice_bal_before_commit.checked_sub(protocol_fee).unwrap()
+    );
 
     daemon.shutdown();
     let _ = fs::remove_dir_all(&dir);

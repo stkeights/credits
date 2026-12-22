@@ -43,6 +43,7 @@
 //! - `dtn-voucher <sign|claim>` (tag 111)
 //! - `htlc-claim-spv` (`ClaimHtlcBtcSpv`, tag 112)
 //! - `multisig-escape <register|rotate>` (tags 113–114)
+//! - `claim-cross-shard-receipt` (`ClaimCrossShardReceipt`, tag 115)
 //! - `register-extension-rollup` (`RegisterExtensionRollup`, tag 116)
 //! - `submit-extension-batch-da` (`SubmitExtensionBatchWithDa`, tag 117)
 //! - `fee-market-4d` (`GetFeeMarket4D`, tag 118)
@@ -58,17 +59,17 @@ use std::time::Duration;
 
 use xcr_cli::ShieldedPoolEngine;
 use xcr_cli::stage2::{
-    SignedBatchAuctionOrder, cli_claim_dtn_offline_voucher, cli_claim_htlc_btc_spv,
-    cli_clear_batch_auction, cli_execute_agent_quota_spend, cli_pool_liquidity_with_curve,
-    cli_register_extension_rollup, cli_register_multisig_escape_policy_with_pops,
-    cli_reveal_batch_auction_order, cli_revive_archived_account, cli_revoke_agent_quota_policy,
-    cli_rotate_multisig_with_escape, cli_sign_batch_auction_order, cli_sign_dtn_offline_voucher,
-    cli_submit_atomic_op_bundle, cli_submit_batch_auction_commit,
-    cli_submit_extension_batch_with_da, cli_swap_stableswap, cli_upsert_agent_quota_policy,
-    decode_archive_inclusion_proof_wire, decode_batch_auction_order_wire,
-    decode_da_2d_cell_samples_wire, decode_multisig_escape_shares_wire,
-    decode_signed_batch_auction_order, encode_signed_batch_auction_order,
-    random_nonzero_agent_quota_salt,
+    SignedBatchAuctionOrder, cli_claim_cross_shard_receipt_bytes, cli_claim_dtn_offline_voucher,
+    cli_claim_htlc_btc_spv, cli_clear_batch_auction, cli_execute_agent_quota_spend,
+    cli_pool_liquidity_with_curve, cli_register_extension_rollup,
+    cli_register_multisig_escape_policy_with_pops, cli_reveal_batch_auction_order,
+    cli_revive_archived_account, cli_revoke_agent_quota_policy, cli_rotate_multisig_with_escape,
+    cli_sign_batch_auction_order, cli_sign_dtn_offline_voucher, cli_submit_atomic_op_bundle,
+    cli_submit_batch_auction_commit, cli_submit_extension_batch_with_da, cli_swap_stableswap,
+    cli_upsert_agent_quota_policy, decode_archive_inclusion_proof_wire,
+    decode_batch_auction_order_wire, decode_da_2d_cell_samples_wire,
+    decode_multisig_escape_shares_wire, decode_signed_batch_auction_order,
+    encode_signed_batch_auction_order, random_nonzero_agent_quota_salt,
 };
 use xcr_contracts::amm_pools::{MAX_STABLESWAP_AMP, MIN_STABLESWAP_AMP, PoolCurve};
 use xcr_contracts::bundles::{AtomicBundleOp, MAX_ATOMIC_BUNDLE_OPS, OP_ATOMIC_BUNDLE};
@@ -101,7 +102,7 @@ use crate::session::{
 };
 use crate::{clean_term, clean_term_multiline};
 
-const STAGE2_COMMANDS: [&str; 14] = [
+const STAGE2_COMMANDS: [&str; 15] = [
     "revive-account",
     "stableswap-pool",
     "pool-liquidity-curve",
@@ -112,6 +113,7 @@ const STAGE2_COMMANDS: [&str; 14] = [
     "dtn-voucher",
     "htlc-claim-spv",
     "multisig-escape",
+    "claim-cross-shard-receipt",
     "register-extension-rollup",
     "submit-extension-batch-da",
     "fee-market-4d",
@@ -299,6 +301,12 @@ pub(crate) enum Stage2Action {
         scheme: SignatureScheme,
         escape_policy: BytesSource,
         escape_shares: BytesSource,
+    },
+    ClaimCrossShardReceipt {
+        dest_shard: u16,
+        receipt: BytesSource,
+        proof: BytesSource,
+        source_root: Hash32,
     },
     FeeMarket4D {
         account: Option<Address>,
@@ -659,6 +667,7 @@ impl Stage2CliArgs {
             "dtn-voucher" => parse_dtn_voucher(tail),
             "htlc-claim-spv" => parse_htlc_claim_spv(tail),
             "multisig-escape" => parse_multisig_escape(tail),
+            "claim-cross-shard-receipt" => parse_claim_cross_shard_receipt(tail),
             "register-extension-rollup" => parse_register_extension_rollup(tail),
             "submit-extension-batch-da" => parse_submit_extension_batch_with_da(tail),
             "fee-market-4d" => parse_fee_market_4d(tail),
@@ -667,6 +676,124 @@ impl Stage2CliArgs {
         };
         Some(res)
     }
+}
+
+fn parse_claim_cross_shard_receipt(tail: &[String]) -> Result<Stage2CliArgs, String> {
+    let mut common = CommonStage2Opts::default();
+    let mut dest_shard: Option<u16> = None;
+    let mut receipt: Option<BytesSource> = None;
+    let mut proof: Option<BytesSource> = None;
+    let mut source_root: Option<Hash32> = None;
+
+    let mut i = 0;
+    while i < tail.len() {
+        if is_help_flag(&tail[i]) {
+            return Ok(Stage2CliArgs {
+                common,
+                action: Stage2Action::Help("claim-cross-shard-receipt"),
+            });
+        }
+        if let Some(adv) = consume_common_flag(tail, i, &mut common)? {
+            i += adv;
+            continue;
+        }
+        match tail[i].as_str() {
+            "--dest-shard" => {
+                dest_shard = Some(parse_strict_num(
+                    "--dest-shard",
+                    req_val(tail, i, "--dest-shard")?,
+                )?);
+                i += 2;
+            }
+            "--receipt-hex" => {
+                if receipt.is_some() {
+                    return Err(String::from(
+                        "pass either `--receipt-hex` or `--receipt-file`, not both",
+                    ));
+                }
+                receipt = Some(BytesSource::Hex(parse_strict_hex_bytes(
+                    "--receipt-hex",
+                    req_val(tail, i, "--receipt-hex")?,
+                )?));
+                i += 2;
+            }
+            "--receipt-file" => {
+                if receipt.is_some() {
+                    return Err(String::from(
+                        "pass either `--receipt-hex` or `--receipt-file`, not both",
+                    ));
+                }
+                receipt = Some(BytesSource::File(PathBuf::from(req_val(
+                    tail,
+                    i,
+                    "--receipt-file",
+                )?)));
+                i += 2;
+            }
+            "--proof-hex" => {
+                if proof.is_some() {
+                    return Err(String::from(
+                        "pass either `--proof-hex` or `--proof-file`, not both",
+                    ));
+                }
+                proof = Some(BytesSource::Hex(parse_strict_hex_bytes(
+                    "--proof-hex",
+                    req_val(tail, i, "--proof-hex")?,
+                )?));
+                i += 2;
+            }
+            "--proof-file" => {
+                if proof.is_some() {
+                    return Err(String::from(
+                        "pass either `--proof-hex` or `--proof-file`, not both",
+                    ));
+                }
+                proof = Some(BytesSource::File(PathBuf::from(req_val(
+                    tail,
+                    i,
+                    "--proof-file",
+                )?)));
+                i += 2;
+            }
+            "--source-root" => {
+                let root =
+                    parse_strict_hash32("--source-root", req_val(tail, i, "--source-root")?)?;
+                if root == Hash32::ZERO {
+                    return Err(String::from("--source-root must be non-zero"));
+                }
+                source_root = Some(root);
+                i += 2;
+            }
+            other => {
+                return Err(format!(
+                    "unknown claim-cross-shard-receipt option `{}`",
+                    clean_term(other)
+                ));
+            }
+        }
+    }
+
+    Ok(Stage2CliArgs {
+        common,
+        action: Stage2Action::ClaimCrossShardReceipt {
+            dest_shard: dest_shard.ok_or_else(|| {
+                String::from("claim-cross-shard-receipt requires `--dest-shard <u16>`")
+            })?,
+            receipt: receipt.ok_or_else(|| {
+                String::from(
+                    "claim-cross-shard-receipt requires `--receipt-hex <HEX>` or `--receipt-file <PATH>`",
+                )
+            })?,
+            proof: proof.ok_or_else(|| {
+                String::from(
+                    "claim-cross-shard-receipt requires `--proof-hex <HEX>` or `--proof-file <PATH>`",
+                )
+            })?,
+            source_root: source_root.ok_or_else(|| {
+                String::from("claim-cross-shard-receipt requires `--source-root <64-hex>`")
+            })?,
+        },
+    })
 }
 
 fn parse_revive_account(tail: &[String]) -> Result<Stage2CliArgs, String> {
@@ -2903,6 +3030,9 @@ fn print_stage2_usage(topic: &str) {
         "multisig-escape" => eprintln!(
             "Usage:\n  xcr-cli multisig-escape register --policy <xcrmsig1_...> --signer-wallets <p1,p2,...> (--escape-policy-hex <HEX> | --escape-policy-file <PATH>) [--fee-bits <N>]\n  xcr-cli multisig-escape rotate --account <ADDR> --previous-pubkey <66-hex> --generation <N> --effective-epoch <N> (--escape-policy-hex <HEX> | --escape-policy-file <PATH>) (--escape-shares-hex <HEX> | --escape-shares-file <PATH>) [--scheme <NAME>] [--wallet <PATH>]"
         ),
+        "claim-cross-shard-receipt" => eprintln!(
+            "Usage: xcr-cli claim-cross-shard-receipt --dest-shard <u16> (--receipt-hex <HEX> | --receipt-file <PATH>) (--proof-hex <HEX> | --proof-file <PATH>) --source-root <64-hex> [--node <ADDR>]"
+        ),
         "register-extension-rollup" => eprintln!(
             "Usage:\n  xcr-cli register-extension-rollup --extension-id <64-hex> --state-root <64-hex> [--verifier-suite <0x02|goldilocks|0x04|recursive>] [--bond <XCR>|--bond-bits <N>] [--fee-bits <N>] [--wallet <PATH>]\n  xcr-cli register-extension-rollup (--entry-hex <HEX> | --entry-file <PATH>) [--fee-bits <N>] [--wallet <PATH>]"
         ),
@@ -3566,6 +3696,25 @@ fn execute_stage2_cli(parsed: Stage2CliArgs) -> Result<(), String> {
             );
             let resp = call_rpc(&mut |peer| engine.revive_retired_era_note(&req, peer))?;
             print_contract_receipt("Legacy Era Revival", resp)
+        }
+        Stage2Action::ClaimCrossShardReceipt {
+            dest_shard,
+            receipt,
+            proof,
+            source_root,
+        } => {
+            let receipt_bytes = receipt.load("--receipt")?;
+            let proof_bytes = proof.load("--proof")?;
+            let resp = call_rpc(&mut |peer| {
+                cli_claim_cross_shard_receipt_bytes(
+                    dest_shard,
+                    &receipt_bytes,
+                    &proof_bytes,
+                    source_root,
+                    peer,
+                )
+            })?;
+            print_contract_receipt("Cross-Shard Receipt", resp)
         }
         Stage2Action::RegisterExtensionRollup { entry_input, fee } => {
             let wallet = open_wallet()?;
@@ -4700,5 +4849,125 @@ mod tests {
         );
         assert!(parse_extension_withdrawal(&format!("{addr64}:xcr:0")).is_err());
         assert!(parse_extension_withdrawal("bad-withdrawal").is_err());
+    }
+
+    #[test]
+    fn da_c4_09_claim_cross_shard_receipt_parser_validates_and_rejects_malformed_inputs() {
+        let root64 = "22".repeat(32);
+        let zero64 = "00".repeat(32);
+
+        let parsed = Stage2CliArgs::parse(&vec_args(&[
+            "claim-cross-shard-receipt",
+            "--dest-shard",
+            "3",
+            "--receipt-hex",
+            "aabbcc",
+            "--proof-hex",
+            "ddeeff",
+            "--source-root",
+            &root64,
+            "--node",
+            "127.0.0.1:9400",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            parsed.common.explicit_node,
+            Some("127.0.0.1:9400".parse().unwrap())
+        );
+        assert_eq!(
+            parsed.action,
+            Stage2Action::ClaimCrossShardReceipt {
+                dest_shard: 3,
+                receipt: BytesSource::Hex(vec![0xaa, 0xbb, 0xcc]),
+                proof: BytesSource::Hex(vec![0xdd, 0xee, 0xff]),
+                source_root: Hash32::from_bytes([0x22; 32]),
+            }
+        );
+
+        let file_parsed = Stage2CliArgs::parse(&vec_args(&[
+            "claim-cross-shard-receipt",
+            "--dest-shard",
+            "1",
+            "--receipt-file",
+            "rcpt.bin",
+            "--proof-file",
+            "proof.bin",
+            "--source-root",
+            &root64,
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            file_parsed.action,
+            Stage2Action::ClaimCrossShardReceipt {
+                dest_shard: 1,
+                receipt: BytesSource::File(_),
+                proof: BytesSource::File(_),
+                ..
+            }
+        ));
+
+        // Help returns Ok(Help).
+        assert_eq!(
+            Stage2CliArgs::parse(&vec_args(&["claim-cross-shard-receipt", "--help"]))
+                .unwrap()
+                .unwrap()
+                .action,
+            Stage2Action::Help("claim-cross-shard-receipt")
+        );
+
+        // Adversarial: zero source root, missing dest-shard, duplicate receipt sources, bad u16.
+        for bad in [
+            vec![
+                "claim-cross-shard-receipt",
+                "--dest-shard",
+                "1",
+                "--receipt-hex",
+                "aa",
+                "--proof-hex",
+                "bb",
+                "--source-root",
+                &zero64,
+            ],
+            vec![
+                "claim-cross-shard-receipt",
+                "--receipt-hex",
+                "aa",
+                "--proof-hex",
+                "bb",
+                "--source-root",
+                &root64,
+            ],
+            vec![
+                "claim-cross-shard-receipt",
+                "--dest-shard",
+                "70000",
+                "--receipt-hex",
+                "aa",
+                "--proof-hex",
+                "bb",
+                "--source-root",
+                &root64,
+            ],
+            vec![
+                "claim-cross-shard-receipt",
+                "--dest-shard",
+                "1",
+                "--receipt-hex",
+                "aa",
+                "--receipt-file",
+                "x",
+                "--proof-hex",
+                "bb",
+                "--source-root",
+                &root64,
+            ],
+        ] {
+            assert!(
+                Stage2CliArgs::parse(&vec_args(&bad)).unwrap().is_err(),
+                "expected fail-closed error for {bad:?}"
+            );
+        }
     }
 }

@@ -222,6 +222,27 @@ pub(in crate::mesh_node) struct SealRound {
     deferred_proposals: BTreeMap<u32, (SocketAddr, P2pMessage)>,
 }
 
+impl SealRound {
+    /// Returns every pool-spend list digest currently referenced by active verified seal bodies
+    /// or deferred proposals in this round (`DA-C3 F-04`).
+    pub(in crate::mesh_node) fn active_pool_list_digests(&self) -> BTreeSet<Hash32> {
+        let mut protected = BTreeSet::new();
+        for body in self.bodies.values() {
+            if let Some(r) = body.reserves.pool {
+                protected.insert(r.digest);
+            }
+        }
+        for (_, msg) in self.deferred_proposals.values() {
+            if let P2pMessage::SealProposal { reserves, .. } = msg
+                && let Some(r) = reserves.pool
+            {
+                protected.insert(r.digest);
+            }
+        }
+        protected
+    }
+}
+
 /// A seal this node applied, kept for peers that missed it.
 struct DecidedSeal {
     epoch: EpochId,
@@ -264,9 +285,25 @@ pub(crate) struct SealAgreement {
     /// Cooldown timestamp for periodic catch-up sync retries while `state_diverged` is active.
     last_divergence_sync_try: Option<Instant>,
     last_reply: BTreeMap<SocketAddr, Instant>,
+    /// Monotonic instant when Epoch 0 first reached `min_quorum_peers` settled authors so
+    /// `rank > 0` founders always observe the full `genesis_turn_delay_secs(rank)` spacing even
+    /// after slow startup handshakes (e.g. `SLH-DSA-256s` V4, `C3`).
+    pub(super) genesis_quorum_ready_at: Option<Instant>,
 }
 
 impl SealAgreement {
+    #[cfg(test)]
+    pub(super) fn refresh_known_work_for_test(
+        &mut self,
+        epoch: EpochId,
+        dag: &EpochShareDag,
+        meta: &BTreeMap<Address, (PublicKey, PublicKey)>,
+        now: Instant,
+        grace: Duration,
+    ) {
+        self.known_work.refresh(epoch, dag, meta, now, grace);
+    }
+
     pub(crate) fn new(last_seal_time_unix: u64) -> Self {
         Self {
             round: None,
@@ -280,6 +317,7 @@ impl SealAgreement {
             state_diverged: None,
             last_divergence_sync_try: None,
             last_reply: BTreeMap::new(),
+            genesis_quorum_ready_at: None,
         }
     }
 
@@ -293,6 +331,7 @@ impl SealAgreement {
         self.proven_behind = None;
         self.state_diverged = None;
         self.last_divergence_sync_try = None;
+        self.genesis_quorum_ready_at = None;
     }
 
     fn remember(&mut self, seal: DecidedSeal) {

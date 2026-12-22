@@ -101,7 +101,6 @@ impl NodeState {
             .max(Duration::from_secs(2));
         let now = Instant::now();
         if self.consensus.share_meta.len() < needed
-            || !self.genesis_seal_turn()
             || !(self.runs_alone()
                 || self.consensus.seal.known_work.all_settled_or_expired(
                     needed,
@@ -112,6 +111,29 @@ impl NodeState {
             || self.peers.wan_sync.peer.is_some()
         {
             return Ok(());
+        }
+        // Record when Epoch 0 first reached `needed` settled authors so `rank > 0` founders
+        // always observe the full `genesis_turn_delay_secs(rank)` turn spacing AFTER quorum
+        // settles, preventing simultaneous dual Epoch 0 seals when startup handshakes (such as
+        // `SLH-DSA-256s` V4) take longer than `genesis_turn_delay_secs(1)` (`C3`).
+        let quorum_ready_at = *self
+            .consensus
+            .seal
+            .genesis_quorum_ready_at
+            .get_or_insert(now);
+        if !self.genesis_seal_turn() {
+            return Ok(());
+        }
+        if !self.runs_alone()
+            && let Some(rank) =
+                genesis_seal_rank(&self.identity.local_address, &self.consensus.share_meta)
+            && rank > 0
+        {
+            let turn_wait =
+                Duration::from_secs(xcr_epoch_kernel::seal::genesis_turn_delay_secs(rank));
+            if now.saturating_duration_since(quorum_ready_at) < turn_wait {
+                return Ok(());
+            }
         }
         let shares = select_seal_shares(&self.consensus.share_dag, &self.consensus.share_meta);
         let expected_prev_root = self.expected_zk_prev_state_root();
@@ -145,9 +167,10 @@ impl NodeState {
             shares: shares.clone(),
         };
         self.apply_genesis_seal(time_unix, &shares, &verified, message.clone())?;
-        broadcast_encrypted(
+        broadcast_reliable(
             &mut self.peers.endpoint,
             &mut self.peers.sessions,
+            &mut self.peers.gossip_outbox,
             None,
             &message,
         );
@@ -268,9 +291,10 @@ impl NodeState {
             shares: shares.clone(),
         };
         self.apply_genesis_seal(time_unix, &shares, &verified, message.clone())?;
-        broadcast_encrypted(
+        broadcast_reliable(
             &mut self.peers.endpoint,
             &mut self.peers.sessions,
+            &mut self.peers.gossip_outbox,
             Some(src),
             &message,
         );
@@ -313,10 +337,11 @@ impl NodeState {
                 .consensus
                 .validator_bundles
                 .get(&member)
-                .or_else(|| self.durability.seal_chain.bundles.get(&member))
-                .or_else(|| extra.get(&member))
+                .cloned()
+                .or_else(|| self.durability.seal_chain.get_bundle(&member))
+                .or_else(|| extra.get(&member).cloned())
             {
-                committee.attach_key_bundle(bundle);
+                committee.attach_key_bundle(&bundle);
             }
         }
         Some(committee)

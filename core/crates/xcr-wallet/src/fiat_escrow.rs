@@ -50,7 +50,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::atomic_swaps::{
     AtomicSwapSnapshot, HtlcView, OFFER_LIFETIME_SECS, Rpc, map_wire_htlcs,
-    partition_raw_swap_offers,
+    partition_raw_swap_offers_via_rpc,
 };
 use crate::cli_post_swap_offer_with_seed;
 use crate::node_rpc::rpc_call;
@@ -765,7 +765,7 @@ impl SwapBoard {
     pub fn fetch(owner: Address, rpc: &mut Rpc<'_>) -> Self {
         let offers = match rpc(&NodeRpcRequest::GetSwapOffers) {
             Ok(NodeRpcResponse::SwapOfferList { offers }) => {
-                Some(partition_raw_swap_offers(offers))
+                Some(partition_raw_swap_offers_via_rpc(offers, rpc))
             }
             _ => None,
         };

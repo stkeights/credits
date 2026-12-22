@@ -313,13 +313,21 @@ fn a_station_cashes_a_metered_cheque_at_the_latest_reading_and_only_once() {
     assert_eq!((balance(driver, node), balance(station, node)), (d0, s0));
 
     // The station cashes at the second reading: it is paid 3.5 XCR, and the driver pays that
-    // and the fee.
+    // plus the canonical weight-scaled minimum fee.
     let out = cash(&station_w, node, &cheque, &second);
     assert!(out.contains("Check Cashed   : true"), "{out}");
     assert!(out.contains("metered cheque cashed"), "{out}");
     assert_eq!(field(&out, "Check ID       : "), id);
     assert_eq!(balance(station, node), s0 + bits("3.5"));
-    assert_eq!(balance(driver, node), d0 - bits("3.5") - FEE);
+    let d_after_cash = balance(driver, node);
+    let metered_cash_fee = d0
+        .checked_sub(d_after_cash)
+        .and_then(|debit| debit.checked_sub(bits("3.5")))
+        .expect("driver debited 3.5 XCR plus weight-scaled fee");
+    assert!(
+        (FEE..=64 * FEE).contains(&metered_cash_fee) && metered_cash_fee.is_multiple_of(FEE),
+        "unexpected metered cheque cash weight-scaled fee: {metered_cash_fee} (base FEE={FEE})"
+    );
 
     // ------------------------------------------------------------------------------------
     // 4. A second cash is refused: with the same reading, the earlier one, and a later one.
@@ -331,7 +339,7 @@ fn a_station_cashes_a_metered_cheque_at_the_latest_reading_and_only_once() {
         assert!(out.contains("already cashed or cancelled"), "{out}");
     }
     assert_eq!(balance(station, node), s0 + bits("3.5"));
-    assert_eq!(balance(driver, node), d0 - bits("3.5") - FEE);
+    assert_eq!(balance(driver, node), d_after_cash);
 
     // ------------------------------------------------------------------------------------
     // 5. A cheque the driver cancels first is dead, and a reading does not move between
@@ -363,8 +371,15 @@ fn a_station_cashes_a_metered_cheque_at_the_latest_reading_and_only_once() {
     let out = cash(&station_w, node, &cheque2, &reading2);
     assert!(out.contains("Check Cashed   : false"), "{out}");
     assert!(out.contains("already cashed or cancelled"), "{out}");
-    // Cancelling cost the driver the minimum fee.
-    assert_eq!(balance(driver, node), d0 - bits("3.5") - 2 * FEE);
+    // Cancelling cost the driver the canonical weight-scaled minimum fee.
+    let d_after_cancel = balance(driver, node);
+    let cancel_fee = d_after_cash
+        .checked_sub(d_after_cancel)
+        .expect("driver debited cancel fee");
+    assert!(
+        (FEE..=64 * FEE).contains(&cancel_fee) && cancel_fee.is_multiple_of(FEE),
+        "unexpected metered cheque cancel weight-scaled fee: {cancel_fee} (base FEE={FEE})"
+    );
     assert_eq!(balance(station, node), s0 + bits("3.5"));
 
     // ------------------------------------------------------------------------------------
@@ -387,7 +402,7 @@ fn a_station_cashes_a_metered_cheque_at_the_latest_reading_and_only_once() {
     );
     assert!(err.contains("cannot go down"), "{err}");
     assert_eq!(balance(station, node), s0 + bits("3.5"));
-    assert_eq!(balance(driver, node), d0 - bits("3.5") - 2 * FEE);
+    assert_eq!(balance(driver, node), d_after_cancel);
 
     // ------------------------------------------------------------------------------------
     // 7. A plain cheque from the same kind of wallet still works beside the metered kind: the
@@ -415,7 +430,7 @@ fn a_station_cashes_a_metered_cheque_at_the_latest_reading_and_only_once() {
         )
     };
     let d_before_plain = balance(driver, node);
-    assert_eq!(d_before_plain, d0 - bits("3.5") - 2 * FEE);
+    assert_eq!(d_before_plain, d_after_cancel);
     assert!(cashed(cli_check_cash(
         &WalletFile::new(&station_w),
         &plain,

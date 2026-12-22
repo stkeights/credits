@@ -161,9 +161,13 @@ pub fn pay_with_receipt(
         .map(|k| resolve_meta_for_seed(seed, &k, node))
         .transpose()?;
     let (payee_meta, account) = if link.public_account {
-        if let Some(why) =
-            crate::deposit_filter::check_before_paying(&me, &link.recipient, amount, node)
-        {
+        if let Some(why) = crate::deposit_filter::check_before_paying_for_seed(
+            seed,
+            &me,
+            &link.recipient,
+            amount,
+            node,
+        ) {
             return Err(why);
         }
         let account = crate::transfers::cli_resolve_account_address_for_seed(

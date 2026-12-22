@@ -236,8 +236,10 @@ impl SealSnapshot {
 /// Snapshots kept: the one the latest certificate attests, and the one the next will.
 pub(super) const SEAL_SNAPSHOTS_KEPT: usize = 2;
 
-/// Digests a sealed catch-up snapshot at `width` without allocating SyncItems for every nullifier / tx.
-/// Item order matches [`build_seal_snapshot`].
+/// Digests a sealed catch-up snapshot at `width` without allocating SyncItems for every nullifier / tx,
+/// streaming merged hot RAM + cold-evicted disk accounts in strictly ascending canonical `Address`
+/// order via [`xcr_epoch_kernel::snapshot_commitment::try_digest_seal_snapshot_for_width_with_accounts`]
+/// (`DA-C3 F-01C`). Item order matches [`try_build_seal_snapshot`] and [`stream_seal_snapshot_to_disk`].
 #[allow(clippy::too_many_arguments)]
 pub(super) fn digest_seal_snapshot_for_width(
     width: DigestWidth,
@@ -248,10 +250,10 @@ pub(super) fn digest_seal_snapshot_for_width(
     seal_time_unix: u64,
     ledger: &PersistentLedger,
     body: &SyncItem,
-) -> SnapshotItemsDigest {
+) -> io::Result<SnapshotItemsDigest> {
     let anchor = snapshot_contract_anchor(ledger);
     let contract_records = ledger.contract_snapshot_records(anchor);
-    xcr_epoch_kernel::snapshot_commitment::digest_seal_snapshot_for_width(
+    xcr_epoch_kernel::snapshot_commitment::try_digest_seal_snapshot_for_width_with_accounts(
         width,
         active_epoch,
         active_epoch_seed,
@@ -261,10 +263,16 @@ pub(super) fn digest_seal_snapshot_for_width(
         ledger,
         body,
         &contract_records,
+        |visit| {
+            ledger
+                .for_each_account_hot_and_cold(|addr, sp| visit(addr, sp))
+                .map(|_| ())
+        },
     )
 }
 
-/// Digests a sealed catch-up snapshot at 256-bit V1 width (used by legacy/V1 tests).
+/// Digests a sealed catch-up snapshot at 256-bit V1 width (used by legacy/V1 tests), streaming
+/// merged hot + cold accounts (`DA-C3 F-01C`).
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn digest_seal_snapshot(
@@ -276,9 +284,8 @@ pub(super) fn digest_seal_snapshot(
     ledger: &PersistentLedger,
     body: &SyncItem,
 ) -> Hash32 {
-    let anchor = snapshot_contract_anchor(ledger);
-    let contract_records = ledger.contract_snapshot_records(anchor);
-    xcr_epoch_kernel::snapshot_commitment::digest_seal_snapshot(
+    match digest_seal_snapshot_for_width(
+        DigestWidth::Bits256,
         active_epoch,
         active_epoch_seed,
         endurance_pool,
@@ -286,8 +293,27 @@ pub(super) fn digest_seal_snapshot(
         seal_time_unix,
         ledger,
         body,
-        &contract_records,
-    )
+    ) {
+        Ok(SnapshotItemsDigest::Bits256(h)) => h,
+        Ok(other) => other.prefix_hash32(),
+        Err(err) => {
+            let anchor = snapshot_contract_anchor(ledger);
+            let contract_records = ledger.contract_snapshot_records(anchor);
+            eprintln!(
+                "[snapshot] hot+cold account stream error during digest_seal_snapshot: {err}"
+            );
+            xcr_epoch_kernel::snapshot_commitment::digest_seal_snapshot(
+                active_epoch,
+                active_epoch_seed,
+                endurance_pool,
+                unsettled_fee_bits,
+                seal_time_unix,
+                ledger,
+                body,
+                &contract_records,
+            )
+        }
+    }
 }
 
 /// How long a catch-up snapshot stays pinned after its last page was requested.
@@ -405,9 +431,11 @@ impl<K: PartialEq, V> SyncSnapshotCache<K, V> {
     }
 }
 
-/// Builds a catch-up [`SealSnapshot`] body using CoW-frozen nullifier / tx sets.
+/// Builds a catch-up [`SealSnapshot`] body using CoW-frozen nullifier / tx sets and merging
+/// hot RAM + cold-evicted disk accounts cleanly in canonical ascending `Address` order
+/// (`DA-C3 F-01C`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_seal_snapshot(
+pub(super) fn try_build_seal_snapshot(
     epoch: EpochId,
     commitment: StateCommitment,
     active_epoch: EpochId,
@@ -417,7 +445,7 @@ pub(super) fn build_seal_snapshot(
     seal_time_unix: u64,
     ledger: &PersistentLedger,
     body: SyncItem,
-) -> SealSnapshot {
+) -> io::Result<SealSnapshot> {
     let mut head = Vec::with_capacity(2 + ledger.accounts.len() + ledger.stealth_utxos.len() + 8);
     head.push(SyncItem::Header {
         active_epoch,
@@ -430,13 +458,14 @@ pub(super) fn build_seal_snapshot(
         seal_time_unix,
     });
     head.push(body);
-    for (&address, sp) in &ledger.accounts {
+    ledger.for_each_account_hot_and_cold(|address, sp| {
         head.push(SyncItem::Account {
             address,
             public_key: sp.public_key,
             state: sp.state.clone(),
         });
-    }
+        Ok(())
+    })?;
     for (&address, bundle) in &ledger.key_bundles {
         head.push(SyncItem::KeyBundle {
             address,
@@ -459,7 +488,7 @@ pub(super) fn build_seal_snapshot(
         mid.push(SyncItem::MinerBalance { address, amount });
     }
 
-    SealSnapshot {
+    Ok(SealSnapshot {
         epoch,
         root: commitment_root_prefix(&commitment),
         commitment,
@@ -469,7 +498,35 @@ pub(super) fn build_seal_snapshot(
         finalized_txs,
         materialized: Arc::new(std::sync::OnceLock::new()),
         disk_handle: None,
-    }
+    })
+}
+
+/// Test convenience wrapper around [`try_build_seal_snapshot`].
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_seal_snapshot(
+    epoch: EpochId,
+    commitment: StateCommitment,
+    active_epoch: EpochId,
+    active_epoch_seed: Hash32,
+    endurance_pool: &SecurityEndurancePool,
+    unsettled_fee_bits: i128,
+    seal_time_unix: u64,
+    ledger: &PersistentLedger,
+    body: SyncItem,
+) -> SealSnapshot {
+    try_build_seal_snapshot(
+        epoch,
+        commitment,
+        active_epoch,
+        active_epoch_seed,
+        endurance_pool,
+        unsettled_fee_bits,
+        seal_time_unix,
+        ledger,
+        body,
+    )
+    .expect("build_seal_snapshot merges hot and cold accounts cleanly")
 }
 
 /// Streams wire-encoded [`SyncItem`] pages directly into an immutable `XCRSNP01` disk snapshot
@@ -618,63 +675,16 @@ pub(super) fn stream_seal_snapshot_to_disk(
         seal_time_unix,
     })?;
     writer.push(body)?;
-    // Merge hot RAM accounts with any cold-evicted accounts in `DiskStateStore` in canonical
-    // ascending `Address` order so the streamed snapshot matches `digest_seal_snapshot_for_width`.
-    if ledger.has_cold_evicted_accounts()
-        && let Some(store) = ledger.disk_state_store()
-    {
-        let mut hot_iter = ledger.accounts.iter().peekable();
-        let mut emit_account = |address: Address, stored: &StoredAccount| -> io::Result<()> {
-            writer.push(&SyncItem::Account {
-                address,
-                public_key: stored.public_key,
-                state: stored.state.clone(),
-            })
-        };
-        store.for_each_range(
-            Some(xcr_wal_store::COLD_ACCOUNT_PREFIX),
-            Some(b"acct;"),
-            |_k, val| {
-                if let Some(WalRecord::UpsertAccount {
-                    address,
-                    public_key,
-                    state,
-                }) = WalRecord::decode(xcr_wal_store::TAG_UPSERT_ACCOUNT, val)
-                {
-                    while let Some(&(&hot_addr, hot_stored)) = hot_iter.peek() {
-                        if hot_addr < address {
-                            emit_account(hot_addr, hot_stored)?;
-                            hot_iter.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    if hot_iter
-                        .peek()
-                        .is_some_and(|&(&hot_addr, _)| hot_addr == address)
-                    {
-                        if let Some((&hot_addr, hot_stored)) = hot_iter.next() {
-                            emit_account(hot_addr, hot_stored)?;
-                        }
-                    } else {
-                        emit_account(address, &StoredAccount { public_key, state })?;
-                    }
-                }
-                Ok(true)
-            },
-        )?;
-        for (&hot_addr, hot_stored) in hot_iter {
-            emit_account(hot_addr, hot_stored)?;
-        }
-    } else {
-        for (&address, sp) in &ledger.accounts {
-            writer.push(&SyncItem::Account {
-                address,
-                public_key: sp.public_key,
-                state: sp.state.clone(),
-            })?;
-        }
-    }
+    // [DA-C3 F-01C]: Merge hot RAM accounts with any cold-evicted accounts in `DiskStateStore`
+    // using the exact same canonical `PersistentLedger::for_each_account_hot_and_cold` stream as
+    // `digest_seal_snapshot_for_width` and `try_build_seal_snapshot`.
+    ledger.for_each_account_hot_and_cold(|address, stored| {
+        writer.push(&SyncItem::Account {
+            address,
+            public_key: stored.public_key,
+            state: stored.state.clone(),
+        })
+    })?;
     for (&address, bundle) in &ledger.key_bundles {
         writer.push(&SyncItem::KeyBundle {
             address,

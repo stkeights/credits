@@ -331,6 +331,110 @@ pub fn execute_era_migration_revival(
     )
 }
 
+/// Promotes every transparent account touched by a decoded [`xcr_stark_circuits::pool_tx::PoolTx`]
+/// (deposit sender, withdrawal recipient, legacy-sweep owner account + every `LegacySplitPolicy`
+/// allocation destination, plus any rotated-key canonical owners) from cold disk state BEFORE
+/// `xcr_state_transition::pq_pool` evaluates the transaction (`DA-C1-1`).
+fn promote_cold_accounts_for_pool_tx(
+    ledger: &mut PersistentLedger,
+    tx: &xcr_stark_circuits::pool_tx::PoolTx,
+) -> io::Result<()> {
+    if !ledger.has_cold_evicted_accounts() {
+        return Ok(());
+    }
+    let mut addrs: Vec<Address> = Vec::new();
+    if let Some(dep) = &tx.deposit {
+        addrs.push(dep.from);
+    }
+    if let Some(wd) = &tx.withdrawal {
+        addrs.push(wd.to);
+    }
+    if let Some(ls) = &tx.legacy_sweep {
+        addrs.push(ls.account);
+        if let Some(policy) = ledger
+            .legacy_states
+            .get(&ls.account)
+            .and_then(|st| st.policy.as_ref())
+        {
+            addrs.push(policy.owner);
+            for alloc in &policy.allocations {
+                addrs.push(alloc.destination);
+            }
+        }
+    }
+    promote_cold_addrs_with_rotations(ledger, addrs)
+}
+
+/// Promotes every transparent account touched by a PQ-pool [`NodeRpcRequest`] (`PqPoolTransact`,
+/// `SubmitEmergencyPoolExit`, `SubmitEraMigrationRevival`) from cold disk state BEFORE
+/// `xcr_state_transition::pq_pool` runs (`DA-C1-1`).
+fn promote_cold_accounts_for_pq_pool_rpc(
+    ledger: &mut PersistentLedger,
+    req: &NodeRpcRequest,
+) -> io::Result<()> {
+    if !ledger.has_cold_evicted_accounts() {
+        return Ok(());
+    }
+    match req {
+        NodeRpcRequest::PqPoolTransact { tx_bytes } => {
+            if let Some(tx) = xcr_stark_circuits::pool_tx::PoolTx::from_bytes(tx_bytes) {
+                promote_cold_accounts_for_pool_tx(ledger, &tx)?;
+            }
+        }
+        NodeRpcRequest::SubmitEmergencyPoolExit { recipient, .. } => {
+            promote_cold_addrs_with_rotations(ledger, vec![*recipient])?;
+        }
+        NodeRpcRequest::SubmitEraMigrationRevival {
+            revival_proof_bytes,
+            ..
+        } => {
+            if let Some((deceased, _, _, _)) =
+                xcr_state_transition::pq_pool::decode_legacy_sweep_era_revival_payload(
+                    revival_proof_bytes,
+                )
+            {
+                let mut addrs = vec![deceased];
+                if let Some(policy) = ledger
+                    .legacy_states
+                    .get(&deceased)
+                    .and_then(|st| st.policy.as_ref())
+                {
+                    addrs.push(policy.owner);
+                    for alloc in &policy.allocations {
+                        addrs.push(alloc.destination);
+                    }
+                }
+                promote_cold_addrs_with_rotations(ledger, addrs)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn promote_cold_addrs_with_rotations(
+    ledger: &mut PersistentLedger,
+    mut addrs: Vec<Address>,
+) -> io::Result<()> {
+    let base_len = addrs.len();
+    for i in 0..base_len {
+        let addr = addrs[i];
+        if let Some(owners) = ledger.active_pubkey_to_account.get(&addr) {
+            for &owner in owners {
+                addrs.push(owner);
+            }
+        }
+    }
+    let cold: Vec<Address> = addrs
+        .into_iter()
+        .filter(|addr| !ledger.accounts.contains_key(addr))
+        .collect();
+    if !cold.is_empty() {
+        ledger.promote_cold_accounts(&cold)?;
+    }
+    Ok(())
+}
+
 /// Executes [`NodeRpcRequest::SubmitEmergencyPoolExit`] (`[E-06]`) under release-enforced
 /// bit-for-bit monetary conservation, optionally overriding the Suite-`0x03` `StarkParams` (pass
 /// `None` for canonical production verification).
@@ -347,6 +451,7 @@ pub fn execute_emergency_pool_exit(
     {
         return Err(corrupt(CorruptFrontier));
     }
+    promote_cold_accounts_for_pq_pool_rpc(ledger, req)?;
     if params.is_none() {
         return crate::contracts::execute_contract_op_conserving(
             chain,
@@ -444,6 +549,10 @@ pub fn execute_pq_pool_rpc_full(
         _ => {}
     }
 
+    // `DA-C1-1`: Promote every cold-evicted account touched by this PQ-pool RPC BEFORE running
+    // `xcr-state-transition` so direct callers (not only `LedgerExecutor`) match full-RAM bit-for-bit.
+    promote_cold_accounts_for_pq_pool_rpc(ledger, req)?;
+
     let records_before = ledger.record_count();
     let mut out = crate::conserving(ledger, unsettled_fee_bits, |ledger, unsettled_fee_bits| {
         execute_pq_pool_rpc_full_unchecked(
@@ -460,13 +569,6 @@ pub fn execute_pq_pool_rpc_full(
     if let Some((ref mut resp, mutated, ref delta)) = out {
         crate::refresh_receipt_state_root(resp, mutated, ledger);
         if mutated && !ledger.engine().has_open_stage() {
-            if !ledger.engine().has_open_group() && ledger.pq_pool_total_notes > 0 {
-                let active_era = ledger.pq_pool_active_era;
-                let era_base = global_position(active_era, 0);
-                let active_count =
-                    (1u64 << TREE_DEPTH).min(ledger.pq_pool_total_notes.saturating_sub(era_base));
-                let _ = ledger.sync_pool_merkle_mmr(active_era, active_count, rpo_merge_bytes);
-            }
             delta.apply_to_map(stealth_announcements);
             if ledger.record_count() > records_before
                 && !ledger.engine().has_open_group()
@@ -474,6 +576,14 @@ pub fn execute_pq_pool_rpc_full(
                 && !delta.added.is_empty()
             {
                 crate::append_stealth_announcements_batch(dir, &delta.added)?;
+            }
+            if !ledger.engine().has_open_group() && ledger.pq_pool_total_notes > 0 {
+                let active_era = ledger.pq_pool_active_era;
+                let era_base = global_position(active_era, 0);
+                let active_count =
+                    (1u64 << TREE_DEPTH).min(ledger.pq_pool_total_notes.saturating_sub(era_base));
+                // `DA-C1-6`: Propagate MMR witness index I/O errors instead of silently dropping them.
+                let _ = ledger.sync_pool_merkle_mmr(active_era, active_count, rpo_merge_bytes)?;
             }
         }
     }
@@ -536,6 +646,9 @@ pub fn apply_decoded_pool_tx(
     roots: RootCheck<'_>,
     proof_verified: bool,
 ) -> io::Result<PoolRpcOutcome> {
+    // `DA-C1-1`: Promote every cold-evicted account touched by `tx` BEFORE `transact_decoded`.
+    promote_cold_accounts_for_pool_tx(ledger, tx)?;
+
     let records_before = ledger.record_count();
     let ctx = xcr_state_transition::Ctx::new(rules, 0);
     let t = xcr_state_transition::pq_pool::transact_decoded(
@@ -550,13 +663,6 @@ pub fn apply_decoded_pool_tx(
     let (resp, mutated, delta) =
         commit_pool_outcome_staged(t.outcome, t.estate, ledger, unsettled_fee_bits)?;
     if mutated && !ledger.engine().has_open_stage() {
-        if !ledger.engine().has_open_group() && ledger.pq_pool_total_notes > 0 {
-            let active_era = ledger.pq_pool_active_era;
-            let era_base = global_position(active_era, 0);
-            let active_count =
-                (1u64 << TREE_DEPTH).min(ledger.pq_pool_total_notes.saturating_sub(era_base));
-            let _ = ledger.sync_pool_merkle_mmr(active_era, active_count, rpo_merge_bytes);
-        }
         delta.apply_to_map(stealth_announcements);
         if ledger.record_count() > records_before
             && !ledger.engine().has_open_group()
@@ -564,6 +670,14 @@ pub fn apply_decoded_pool_tx(
             && !delta.added.is_empty()
         {
             crate::append_stealth_announcements_batch(dir, &delta.added)?;
+        }
+        if !ledger.engine().has_open_group() && ledger.pq_pool_total_notes > 0 {
+            let active_era = ledger.pq_pool_active_era;
+            let era_base = global_position(active_era, 0);
+            let active_count =
+                (1u64 << TREE_DEPTH).min(ledger.pq_pool_total_notes.saturating_sub(era_base));
+            // `DA-C1-6`: Propagate MMR witness index I/O errors instead of silently dropping them.
+            let _ = ledger.sync_pool_merkle_mmr(active_era, active_count, rpo_merge_bytes)?;
         }
     }
     Ok((resp, mutated, delta.added))
@@ -1669,6 +1783,442 @@ mod tests {
         assert_witnesses_valid(&reopened2, root_3, &[cm0, cm1_real, cm2_real]);
 
         drop(reopened2);
+        let _ = std::fs::remove_dir_all(&dir_to_clean);
+    }
+
+    /// Regression (`DA-C1-1`): compares full-RAM execution vs cold-evicted-to-disk execution across
+    /// (1) PQ pool deposit from a cold-evicted sender (`execute_pq_pool_rpc_full`),
+    /// (2) PQ pool withdrawal to a cold-evicted recipient (`apply_decoded_pool_tx`), and
+    /// (3) Branch-B `PoolTx::legacy_sweep` with cold-evicted direct `LegacySplitPolicy` heirs
+    ///     (`LedgerExecutor::execute_rpc_at`), asserting bit-identical `state_merkle_root()` and
+    ///     exact account balances!
+    #[test]
+    fn da_c1_1_cold_evicted_vs_full_ram_pq_pool_deposit_withdrawal_and_legacy_sweep_parity() {
+        use std::collections::BTreeSet;
+        use xcr_consensus::NetworkProfile;
+        use xcr_primitives::{EpochId, LegacyAllocation, LegacySplitPolicy};
+        use xcr_stark_circuits::pool::{
+            compute_legacy_pool_commitment, legacy_auth_key, nullifier_key_commitment, owner_of,
+            spend_auth_key,
+        };
+        use xcr_stark_circuits::pool_air::LegacySweepInput;
+        use xcr_stark_circuits::pool_tx::{Withdrawal, build_legacy_sweep_pool_tx};
+        use xcr_wal_store::StoredLegacyState;
+        use xcr_wal_store::disk_state_store::DiskStateStoreConfig;
+
+        let chain = crate::test_chain();
+        let rules = pool_rules();
+        let dir_ram =
+            std::env::temp_dir().join(format!("xcr_pq_pool_da_c1_1_ram_{}", std::process::id()));
+        let dir_cold =
+            std::env::temp_dir().join(format!("xcr_pq_pool_da_c1_1_cold_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_ram);
+        let _ = std::fs::remove_dir_all(&dir_cold);
+        std::fs::create_dir_all(&dir_ram).unwrap();
+        std::fs::create_dir_all(&dir_cold).unwrap();
+
+        let mut ram_ledger = PersistentLedger::open(dir_ram.join("credit.wal")).unwrap();
+        let mut cold_ledger = PersistentLedger::open_with_disk_state(
+            dir_cold.join("credit.wal"),
+            dir_cold.join("cold_kv"),
+            DiskStateStoreConfig {
+                memtable_flush_bytes: 1024,
+                max_sstables: 4,
+                sync_on_write: false,
+            },
+        )
+        .unwrap();
+        cold_ledger.set_cold_eviction_enabled(true);
+
+        let mut alice_kp =
+            Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x41; 32]);
+        let bob_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x42; 32]);
+        let heir_a_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x43; 32]);
+        let heir_b_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x44; 32]);
+        let alice_sk = SpendingKey::from_seed(&[0x45; 32]);
+
+        let seed_records = vec![
+            WalRecord::RecordEpochSettlement {
+                epoch: EpochId(1),
+                minted_emission: Amount::from_credits(400).unwrap(),
+                worker_fees: Amount::ZERO,
+                burned_fees: Amount::ZERO,
+                payouts: Vec::new(),
+            },
+            WalRecord::UpsertAccount {
+                address: alice_kp.address(),
+                public_key: alice_kp.public_key(),
+                state: AccountState::new(
+                    Amount::from_credits(100).unwrap(),
+                    Amount::from_credits(100).unwrap(),
+                ),
+            },
+            WalRecord::UpsertAccount {
+                address: bob_kp.address(),
+                public_key: bob_kp.public_key(),
+                state: AccountState::new(
+                    Amount::from_credits(100).unwrap(),
+                    Amount::from_credits(100).unwrap(),
+                ),
+            },
+            WalRecord::UpsertAccount {
+                address: heir_a_kp.address(),
+                public_key: heir_a_kp.public_key(),
+                state: AccountState::new(
+                    Amount::from_credits(100).unwrap(),
+                    Amount::from_credits(100).unwrap(),
+                ),
+            },
+            WalRecord::UpsertAccount {
+                address: heir_b_kp.address(),
+                public_key: heir_b_kp.public_key(),
+                state: AccountState::new(
+                    Amount::from_credits(100).unwrap(),
+                    Amount::from_credits(100).unwrap(),
+                ),
+            },
+        ];
+        ram_ledger.append_batch(seed_records.clone()).unwrap();
+        cold_ledger.append_batch(seed_records).unwrap();
+        assert_eq!(
+            ram_ledger.state_merkle_root(),
+            cold_ledger.state_merkle_root()
+        );
+
+        // 1. Evict ALL 4 accounts to cold disk, then execute a PQ pool deposit from cold-evicted
+        //    `alice` directly through `execute_pq_pool_rpc_full`!
+        let evicted = cold_ledger
+            .evict_cold_accounts_keeping_hot(0, &BTreeSet::new())
+            .unwrap();
+        assert_eq!(evicted, 4);
+        assert!(!cold_ledger.accounts.contains_key(&alice_kp.address()));
+
+        let mut tree = NoteTree::new();
+        let dep_amount = 2_000u64;
+        let out_note_1 = create_note(&alice_sk.address(), 1_000, b"", &[0x51; 32]).unwrap();
+        let out_note_2 = create_note(
+            &alice_sk.address(),
+            dep_amount - 1_000 - FEE,
+            b"",
+            &[0x52; 32],
+        )
+        .unwrap();
+        let mut dep_tx = build_pool_tx(
+            &chain,
+            tree.root(),
+            &[],
+            &[out_note_1.clone(), out_note_2.clone()],
+            FEE,
+            Some(Deposit {
+                from: alice_kp.address(),
+                amount: dep_amount,
+                public_key: alice_kp.public_key(),
+                signature: Vec::new(),
+            }),
+            None,
+            [0x53; 32],
+        )
+        .unwrap();
+        dep_tx.deposit.as_mut().unwrap().signature = alice_kp
+            .sign_publishing_key_bundle(dep_tx.tx_id(&chain).as_bytes())
+            .unwrap()
+            .to_bytes();
+
+        let dep_req = NodeRpcRequest::PqPoolTransact {
+            tx_bytes: dep_tx.to_bytes(),
+        };
+        let mut ram_fees = 0i128;
+        let mut cold_fees = 0i128;
+        let mut ram_anns = BTreeMap::new();
+        let mut cold_anns = BTreeMap::new();
+        let (ram_resp, ram_mut, _) = execute_pq_pool_rpc_full(
+            &chain,
+            &dep_req,
+            &mut ram_ledger,
+            &mut ram_anns,
+            None,
+            &mut ram_fees,
+            &rules,
+        )
+        .unwrap()
+        .unwrap();
+        let (cold_resp, cold_mut, _) = execute_pq_pool_rpc_full(
+            &chain,
+            &dep_req,
+            &mut cold_ledger,
+            &mut cold_anns,
+            None,
+            &mut cold_fees,
+            &rules,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            ram_mut && cold_mut,
+            "deposit must succeed on both RAM and cold"
+        );
+        assert_eq!(ram_resp, cold_resp);
+        assert_eq!(
+            ram_ledger.state_merkle_root(),
+            cold_ledger.state_merkle_root(),
+            "DA-C1-1: PQ pool deposit from cold-evicted account must match full-RAM bit-for-bit"
+        );
+        let pos0 = tree.append(dep_tx.outputs[0].cm).unwrap() as u32;
+        let pos1 = tree.append(dep_tx.outputs[1].cm).unwrap() as u32;
+
+        // 2. Evict `bob` to cold disk, then execute a PQ pool withdrawal to cold-evicted `bob`
+        //    directly through `apply_decoded_pool_tx`!
+        let _ = cold_ledger
+            .evict_cold_accounts_keeping_hot(0, &BTreeSet::new())
+            .unwrap();
+        assert!(!cold_ledger.accounts.contains_key(&bob_kp.address()));
+
+        let decrypted_0 = alice_sk
+            .incoming_viewing_key()
+            .decrypt(&dep_tx.outputs[0])
+            .unwrap();
+        let withdraw_amt = 600u64;
+        let change_note = create_note(
+            &alice_sk.address(),
+            decrypted_0.value - withdraw_amt - FEE,
+            b"",
+            &[0x54; 32],
+        )
+        .unwrap();
+        let wd_tx = build_pool_tx(
+            &chain,
+            tree.root(),
+            &[SpendInput {
+                note: decrypted_0,
+                position: pos0,
+                path: tree.path(u64::from(pos0)).unwrap(),
+                ask: alice_sk.ask,
+                nk: alice_sk.nk,
+            }],
+            &[change_note],
+            FEE,
+            None,
+            Some(Withdrawal {
+                to: bob_kp.address(),
+                amount: withdraw_amt,
+            }),
+            [0x55; 32],
+        )
+        .unwrap();
+
+        let (ram_wd_resp, ram_wd_mut, _) =
+            crate::conserving(&mut ram_ledger, &mut ram_fees, |l, fees| {
+                apply_decoded_pool_tx(
+                    &chain,
+                    &wd_tx,
+                    l,
+                    &mut ram_anns,
+                    None,
+                    fees,
+                    &rules,
+                    RootCheck::AnyKnown,
+                    false,
+                )
+            })
+            .unwrap();
+        let (cold_wd_resp, cold_wd_mut, _) =
+            crate::conserving(&mut cold_ledger, &mut cold_fees, |l, fees| {
+                apply_decoded_pool_tx(
+                    &chain,
+                    &wd_tx,
+                    l,
+                    &mut cold_anns,
+                    None,
+                    fees,
+                    &rules,
+                    RootCheck::AnyKnown,
+                    false,
+                )
+            })
+            .unwrap();
+        assert!(ram_wd_mut && cold_wd_mut);
+        assert_eq!(ram_wd_resp, cold_wd_resp);
+        assert_eq!(
+            cold_ledger.accounts[&bob_kp.address()].state.balance,
+            ram_ledger.accounts[&bob_kp.address()].state.balance
+        );
+        assert_eq!(
+            ram_ledger.state_merkle_root(),
+            cold_ledger.state_merkle_root(),
+            "DA-C1-1: PQ pool withdrawal to cold-evicted recipient must match full-RAM bit-for-bit"
+        );
+        let _ = tree.append(wd_tx.outputs[0].cm).unwrap();
+
+        // 3. Configure a finalized `LegacySplitPolicy` for `alice` paying 60% -> `heir_a`,
+        //    40% -> `heir_b`, evict `heir_a` & `heir_b` to cold disk, and execute a Branch-B
+        //    `PoolTx::legacy_sweep` through `LedgerExecutor::execute_rpc_at`!
+        let ak = spend_auth_key(&alice_sk.ask);
+        let nkc = nullifier_key_commitment(&alice_sk.nk);
+        let owner_digest = owner_of(&ak, &nkc);
+        let lk = legacy_auth_key(&alice_sk.lsk);
+        let pool_owner_commitment = compute_legacy_pool_commitment(&owner_digest, &lk);
+        let policy = LegacySplitPolicy {
+            version: 1,
+            owner: alice_kp.address(),
+            inactivity_epochs: 10,
+            grace_epochs: 5,
+            allocations: vec![
+                LegacyAllocation {
+                    destination: heir_a_kp.address(),
+                    share_bps: 6_000,
+                    ephemeral_pub: [0u8; 32],
+                    view_tag: 0,
+                    kem_alg: 0,
+                    kem_ciphertext: Vec::new(),
+                    sealed_note: [0u8; 540],
+                },
+                LegacyAllocation {
+                    destination: heir_b_kp.address(),
+                    share_bps: 4_000,
+                    ephemeral_pub: [0u8; 32],
+                    view_tag: 0,
+                    kem_alg: 0,
+                    kem_ciphertext: Vec::new(),
+                    sealed_note: [0u8; 540],
+                },
+            ],
+            pool_owner_commitment,
+            deeds_recipient_index: 0,
+        };
+        let mut finalized_legacy = StoredLegacyState::new(Some(policy), 1);
+        finalized_legacy.finalized_epoch = Some(20);
+        let legacy_rec = WalRecord::UpsertLegacyState {
+            owner: alice_kp.address(),
+            state: finalized_legacy,
+        };
+        ram_ledger.append(legacy_rec.clone()).unwrap();
+        cold_ledger.append(legacy_rec).unwrap();
+
+        let _ = cold_ledger
+            .evict_cold_accounts_keeping_hot(0, &BTreeSet::new())
+            .unwrap();
+        assert!(
+            !cold_ledger.accounts.contains_key(&heir_a_kp.address())
+                && !cold_ledger.accounts.contains_key(&heir_b_kp.address()),
+            "both direct legacy heirs must be cold-evicted before running legacy sweep"
+        );
+
+        let decrypted_1 = alice_sk
+            .incoming_viewing_key()
+            .decrypt(&dep_tx.outputs[1])
+            .unwrap();
+        let sweep_net = decrypted_1.value - FEE;
+        let dummy_out = create_note(&alice_sk.address(), 0, b"", &[0x56; 32]).unwrap();
+        let sweep_tx = build_legacy_sweep_pool_tx(
+            &chain,
+            tree.root(),
+            alice_kp.address(),
+            &[LegacySweepInput {
+                note: decrypted_1,
+                position: pos1,
+                path: tree.path(u64::from(pos1)).unwrap(),
+                ak,
+                nk: alice_sk.nk,
+                lsk: alice_sk.lsk,
+            }],
+            dummy_out,
+            FEE,
+            [0x57; 32],
+        )
+        .unwrap();
+
+        let exec = crate::LedgerExecutor::new(chain, NetworkProfile::LocalDevnet);
+        let sweep_req = NodeRpcRequest::PqPoolTransact {
+            tx_bytes: sweep_tx.to_bytes(),
+        };
+        let ram_out = exec
+            .execute_rpc_at(&mut ram_ledger, &sweep_req, EpochId(25), 1_000, &rules)
+            .unwrap();
+        let cold_out = exec
+            .execute_rpc_at(&mut cold_ledger, &sweep_req, EpochId(25), 1_000, &rules)
+            .unwrap();
+        assert!(ram_out.mutated && cold_out.mutated);
+        assert_eq!(ram_out.response, cold_out.response);
+        assert_eq!(
+            ram_ledger.state_merkle_root(),
+            cold_ledger.state_merkle_root(),
+            "DA-C1-1: Branch-B legacy sweep into cold-evicted heirs must match full-RAM bit-for-bit"
+        );
+        let expected_heir_a = Amount::from_credits(100)
+            .unwrap()
+            .checked_add(Amount::from_bits(u128::from(sweep_net) * 6_000 / 10_000))
+            .unwrap();
+        let expected_heir_b = Amount::from_credits(100)
+            .unwrap()
+            .checked_add(Amount::from_bits(
+                u128::from(sweep_net) - (u128::from(sweep_net) * 6_000 / 10_000),
+            ))
+            .unwrap();
+        assert_eq!(
+            cold_ledger.accounts[&heir_a_kp.address()].state.balance,
+            expected_heir_a
+        );
+        assert_eq!(
+            cold_ledger.accounts[&heir_b_kp.address()].state.balance,
+            expected_heir_b
+        );
+        assert!(
+            cold_ledger.stealth_utxos.is_empty(),
+            "cold-evicted direct heirs must be credited directly, never diverged to stealth UTXOs"
+        );
+
+        drop(ram_ledger);
+        drop(cold_ledger);
+        let _ = std::fs::remove_dir_all(&dir_ram);
+        let _ = std::fs::remove_dir_all(&dir_cold);
+    }
+
+    /// Regression (`DA-C1-6`): `execute_pq_pool_rpc_full` and `apply_decoded_pool_tx` MUST
+    /// propagate `sync_pool_merkle_mmr` errors instead of silently swallowing them with `let _ =`.
+    #[test]
+    fn da_c1_6_pq_pool_propagates_mmr_sync_errors() {
+        let mut w = world("da_c1_6_mmr_err");
+        let chain = crate::test_chain();
+        let mmr_e0 = w._dir.join("credit.wal.pool_mmr.e0");
+        // Block `.pool_mmr.e0` with a directory so `sync_pool_merkle_mmr` fails cleanly.
+        std::fs::create_dir(&mmr_e0).unwrap();
+
+        let tx = deposit_tx(&mut w, &chain, 1_000, 0x61);
+        let req = NodeRpcRequest::PqPoolTransact {
+            tx_bytes: tx.to_bytes(),
+        };
+        let mut anns = BTreeMap::new();
+        let err = execute_pq_pool_rpc_full(
+            &chain,
+            &req,
+            &mut w.ledger,
+            &mut anns,
+            None,
+            &mut w.fees,
+            &pool_rules(),
+        )
+        .expect_err("DA-C1-6: sync_pool_merkle_mmr I/O failure must propagate, not be dropped");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Also test `apply_decoded_pool_tx` directly (outside an open WAL stage so it executes
+        // its own post-commit `sync_pool_merkle_mmr` call and propagates the I/O failure).
+        let tx2 = deposit_tx(&mut w, &chain, 1_000, 0x62);
+        let err2 = apply_decoded_pool_tx(
+            &chain,
+            &tx2,
+            &mut w.ledger,
+            &mut anns,
+            None,
+            &mut w.fees,
+            &pool_rules(),
+            RootCheck::AnyKnown,
+            false,
+        )
+        .expect_err("DA-C1-6: apply_decoded_pool_tx must propagate sync_pool_merkle_mmr error");
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidInput);
+
+        let dir_to_clean = w._dir.clone();
+        drop(w);
         let _ = std::fs::remove_dir_all(&dir_to_clean);
     }
 }

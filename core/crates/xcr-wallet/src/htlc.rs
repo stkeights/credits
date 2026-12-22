@@ -282,10 +282,13 @@ pub fn cli_list_swap_offers(node_addr: SocketAddr) -> io::Result<Vec<AtomicSwapO
         &NodeRpcRequest::GetSwapOffers,
         DEFAULT_RPC_TIMEOUT,
     )? {
-        NodeRpcResponse::SwapOfferList { offers } => Ok(offers
-            .into_iter()
-            .filter_map(|raw| AtomicSwapOffer::from_bytes(&crate::cli_chain(), &raw))
-            .collect()),
+        NodeRpcResponse::SwapOfferList { offers } => {
+            let mut rpc = |req: &NodeRpcRequest| rpc_call(node_addr, req, DEFAULT_RPC_TIMEOUT);
+            let (mut crypto, fiat) =
+                crate::atomic_swaps::partition_raw_swap_offers_via_rpc(offers, &mut rpc);
+            crypto.extend(fiat);
+            Ok(crypto)
+        }
         other => Err(io::Error::other(format!(
             "unexpected SwapOffer reply: {other:?}"
         ))),

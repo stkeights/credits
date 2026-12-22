@@ -207,11 +207,7 @@ fn two_conflicting_operations_sent_to_two_nodes_end_the_same_way_everywhere() {
     // Two locks of two thirds of Alice's money each: she can afford either, never both.
     let each = Amount::from_bits(start / 3 * 2);
     let (bob_account, _) = cli_get_balance(&WalletFile::new(&bob), p1.addr).unwrap();
-    let bob_hex: String = bob_account
-        .as_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let bob_hex = xcr_crypto::format_payable_address(&bob_account);
     let (_, hashlock) = cli_generate_htlc_secret([7; 32]);
     let expiry = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -390,27 +390,20 @@ impl ConsensusCoordinator {
         let next_epoch = EpochId(exec.sealing_epoch.0.saturating_add(1));
         let r_sealing = *rules.rules_at(exec.sealing_epoch);
         let reserved = seal_apply_plan::reserved_accounts_from_reserves(exec.reserves);
-        // [RB2-E1]: When called outside `SealCommitTx` (no open WAL group), also ensure all
-        // cold-evicted sweep, reward, relay, and dormancy-archival accounts are promoted before
-        // planning legacy/handle sweeps and executing `EpochSealCommitPlan::commit_into`.
-        if !ledger.engine().has_open_group() && ledger.has_cold_evicted_accounts() {
-            let reward_and_relay_addrs =
+        let reward_and_relay_addrs = if ledger.has_cold_evicted_accounts() {
+            let addrs =
                 collect_seal_reward_and_relay_addrs(ledger, exec.sealed_shares, exec.relay_context);
-            // [RB3-M1]: Mirror `EpochSealCommitPlan::hygiene_excluded_accounts` strictly
-            // (`reserved` + `reward_and_relay_addrs`, NEVER `self.committee.members()`), so a
-            // cold-evicted carried-over committee member is promoted and archived identically to
-            // full-RAM nodes!
-            let mut archival_excluded = reserved.clone();
-            archival_excluded.extend(reward_and_relay_addrs.iter().copied());
-            let _ = xcr_ledger_executor::hygiene::promote_cold_accounts_for_seal_execution(
-                ledger,
-                &reserved,
-                &reward_and_relay_addrs,
-                next_epoch,
-                &r_sealing.state_hygiene,
-                &archival_excluded,
+            // [DA-C3 F-01A]: Promote sweep and reward accounts unconditionally (even inside
+            // `SealCommitTx`'s open WAL group, where `RunContractOps` may have created/mutated
+            // contracts or handles) BEFORE planning `legacy_out` and `handle_sweep`.
+            let _ = xcr_ledger_executor::hygiene::promote_cold_accounts_for_seal_sweeps(
+                ledger, &reserved,
             )?;
-        }
+            let _ = ledger.promote_cold_accounts_if_needed(&addrs)?;
+            addrs
+        } else {
+            Vec::new()
+        };
 
         let legacy_out = xcr_state_transition::legacy_distribution::advance_legacy_policies_records(
             &rules.network().chain_domain(),
@@ -434,6 +427,33 @@ impl ConsensusCoordinator {
         );
         extra_wal_records.extend(legacy_out.records);
         extra_wal_records.extend(handle_sweep.records);
+
+        // [DA-C3 F-01A] / [RB2-E1] / [RB3-M1]: Run full cold-account promotion (including
+        // `extra_wal_records` targets and post-op dormancy archival promotion) unconditionally
+        // AFTER `RunContractOps` and `extra_wal_records` right before `plan.commit_into`, mirroring
+        // `EpochSealCommitPlan::hygiene_excluded_accounts` strictly so cold-evicted nodes match
+        // full-RAM nodes bit-for-bit!
+        if ledger.has_cold_evicted_accounts() {
+            let _ = ledger.promote_cold_accounts_for_records(&extra_wal_records)?;
+            let mut archival_excluded = reserved.clone();
+            archival_excluded.extend(reward_and_relay_addrs.iter().copied());
+            for rec in &extra_wal_records {
+                for (addr, _) in rec.account_updates() {
+                    archival_excluded.insert(*addr);
+                }
+                if let xcr_state::WalRecord::UpsertAccount { address, .. } = rec {
+                    archival_excluded.insert(*address);
+                }
+            }
+            let _ = xcr_ledger_executor::hygiene::promote_cold_accounts_for_seal_execution(
+                ledger,
+                &reserved,
+                &reward_and_relay_addrs,
+                next_epoch,
+                &r_sealing.state_hygiene,
+                &archival_excluded,
+            )?;
+        }
 
         let seal_pool_anchor = match xcr_state_transition::pool_spends::current_note_root(ledger) {
             Some(anchor) => Some(anchor),

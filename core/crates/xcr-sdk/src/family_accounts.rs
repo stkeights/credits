@@ -170,11 +170,13 @@ pub fn clip_name(name: &str, max: usize) -> String {
     out
 }
 
-/// The parent signs a limited key for the child's key: any recipient, up to `cap` in total
-/// (fees included), until `expiry_unix`. The returned grant holds no secret.
-pub fn issue_family_grant(
+/// The parent signs a limited key for the child's key using an explicit canonical `owner` and
+/// active signing keypair `owner_kp` (supporting rotated `SLH-DSA-256s`, `HybridMlDsa87`,
+/// `SlhDsa`, and Genesis `Hybrid65` parent accounts; `DA-C4-05`).
+pub fn issue_family_grant_for_account(
     chain: &ChainDomain,
-    parent_seed: &[u8; 32],
+    owner: Address,
+    owner_kp: &mut Keypair,
     child_key: &PublicKey,
     cap: Amount,
     expiry_unix: u64,
@@ -183,8 +185,6 @@ pub fn issue_family_grant(
     if cap.is_zero() {
         return Err("the cap must be more than zero");
     }
-    let mut owner_kp = crate::wallet_keys::account_keypair(parent_seed);
-    let owner = owner_kp.address();
     let owner_pubkey = owner_kp.public_key();
     let salt = derive_family_grant_salt(&entropy);
     let session_id = LimitedKeyGrant::compute_id(
@@ -197,7 +197,7 @@ pub fn issue_family_grant(
         expiry_unix,
         &salt,
     );
-    let owner_signature_bytes = sign_self_contained(&mut owner_kp, session_id.as_bytes());
+    let owner_signature_bytes = sign_self_contained(owner_kp, session_id.as_bytes());
     Ok(LimitedKeyGrant {
         session_id,
         owner,
@@ -214,6 +214,29 @@ pub fn issue_family_grant(
         allowed_recipients: None,
         p256_webauthn_pk: None,
     })
+}
+
+/// The parent signs a limited key for the child's key: any recipient, up to `cap` in total
+/// (fees included), until `expiry_unix`. The returned grant holds no secret.
+pub fn issue_family_grant(
+    chain: &ChainDomain,
+    parent_seed: &[u8; 32],
+    child_key: &PublicKey,
+    cap: Amount,
+    expiry_unix: u64,
+    entropy: [u8; 32],
+) -> Result<LimitedKeyGrant, &'static str> {
+    let mut owner_kp = crate::wallet_keys::account_keypair(parent_seed);
+    let owner = owner_kp.address();
+    issue_family_grant_for_account(
+        chain,
+        owner,
+        &mut owner_kp,
+        child_key,
+        cap,
+        expiry_unix,
+        entropy,
+    )
 }
 
 /// The child signs a payment from the Family Account. Returns `(spend_id, signature)` for

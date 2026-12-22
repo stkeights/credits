@@ -398,6 +398,37 @@ impl NodeState {
             .retain_live_sidecar_indices(|addr| utxos.get(addr).is_some_and(|amt| !amt.is_zero()));
     }
 
+    /// Periodic online compaction for `stealth_memos.bin`, `stealth_v3_meta.bin`, and
+    /// `stealth_directory.bin` (`DA-C3 F-06`): reclaims spent/evicted/duplicate space on disk
+    /// without restarting the node and without discarding live entries evicted past `max_hot`.
+    pub(super) fn maybe_compact_stealth_sidecars_online(&mut self) {
+        self.maybe_compact_stealth_sidecars_with_min_bytes(
+            stealth_store::STEALTH_ONLINE_COMPACT_MIN_BYTES,
+        );
+    }
+
+    pub(super) fn maybe_compact_stealth_sidecars_with_min_bytes(&mut self, min_file_bytes: u64) {
+        let utxos = &self.durability.ledger.stealth_utxos;
+        self.durability
+            .stealth_log
+            .maybe_compact_sidecars_online(min_file_bytes, |addr| {
+                utxos.get(addr).is_some_and(|amt| !amt.is_zero())
+            });
+        let dir_path = self.config.cfg.data_dir.join(STEALTH_DIRECTORY_FILE);
+        if let Ok(dir_len) = xcr_durable_fs::open_regular_nofollow(&dir_path)
+            .and_then(|f| f.metadata().map(|m| m.len()))
+        {
+            let live_dir_bytes = (self.durability.stealth_directory.len() as u64)
+                .saturating_mul(STEALTH_META_ADDRESS_BYTES as u64);
+            if dir_len >= min_file_bytes && dir_len > live_dir_bytes.saturating_mul(2) {
+                compact_stealth_directory(
+                    &self.config.cfg.data_dir,
+                    &self.durability.stealth_directory,
+                );
+            }
+        }
+    }
+
     /// Promotes any short-TTL pending P2P gossip announcements whose `one_time_address` has now
     /// landed on-chain (`NODE-03`), preserving V3 `janus_tag` + `out_ciphertext` metadata (`C-10`).
     pub(super) fn promote_pending_stealth_gossip(&mut self) {
@@ -1009,22 +1040,45 @@ impl NodeState {
         }
     }
 
-    /// Rejects unencrypted external `ClientRpcResponse::StealthAddressLookup` replies (`M-3`):
-    /// peers with an established Noise session MUST reply encrypted over `P2pEncryptedMesh`.
+    /// Handles peer `ClientRpcResponse` frames:
+    /// - Rejects unencrypted external `StealthAddressLookup` replies (`M-3`): peers with an
+    ///   established Noise session MUST reply encrypted over `P2pEncryptedMesh`.
+    /// - Accepts rate-limited `RecursiveCheckpoint` replies (`DA-C3 F-05`) and cryptographically
+    ///   verifies the Suite-`0x04` STARK proof against locally-trusted consensus-committed
+    ///   `trusted_rpo_committee_roots` before storing or compacting `seal_chain`.
     pub(super) fn on_peer_rpc_response(
         &mut self,
         src: SocketAddr,
         frame: WireFrame,
     ) -> io::Result<Flow> {
-        if !self.admin_received_on_loopback(src) || self.peers.sessions.contains_key(&src) {
-            return Ok(Flow::Continue);
-        }
-        let Some(NodeRpcResponse::StealthAddressLookup { id, meta_bytes }) =
-            NodeRpcResponse::decode(&frame.payload)
-        else {
+        let Some(resp) = NodeRpcResponse::decode(&frame.payload) else {
             return Ok(Flow::Continue);
         };
-        self.ingest_peer_stealth_address_lookup(id, meta_bytes);
+        match resp {
+            NodeRpcResponse::StealthAddressLookup { id, meta_bytes } => {
+                if !self.admin_received_on_loopback(src) || self.peers.sessions.contains_key(&src) {
+                    return Ok(Flow::Continue);
+                }
+                self.ingest_peer_stealth_address_lookup(id, meta_bytes);
+            }
+            NodeRpcResponse::RecursiveCheckpoint {
+                found: true,
+                checkpoint_bytes,
+                ..
+            } if !checkpoint_bytes.is_empty()
+                && checkpoint_bytes.len() <= xcr_p2p::rpc::MAX_RECURSIVE_CHECKPOINT_BYTES
+                && !self.durability.trusted_rpo_committee_roots.is_empty()
+                && self
+                    .peers
+                    .p2p_request_budget
+                    .allow_request(src, Instant::now()) =>
+            {
+                let _ = self
+                    .durability
+                    .ingest_verified_recursive_checkpoint(checkpoint_bytes);
+            }
+            _ => {}
+        }
         Ok(Flow::Continue)
     }
 

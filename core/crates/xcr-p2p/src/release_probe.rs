@@ -62,9 +62,10 @@ use crate::partition_mode::{PartitionModeController, SettlementConnectivityMode}
 use crate::peer_locator::{MultiTransportPeerRecord, TransportLocator};
 
 use crate::transport::{
-    FragmentCookies, FragmentHeader, MAX_DATAGRAM_BYTES, MAX_FRAGMENTED_PACKET_BYTES, Xq02Header,
-    canonical_peer_addr, compute_addr_cookie, decode_cookie_reply, decode_cookie_request,
-    encode_cookie_reply, encode_cookie_request, fragment_packet, wire_peer_addr,
+    FragmentCookies, FragmentHeader, MAX_DATAGRAM_BYTES, MAX_FRAGMENTED_XQ02_PACKET_BYTES,
+    Xq02Header, canonical_peer_addr, compute_addr_cookie, decode_cookie_reply,
+    decode_cookie_request, encode_cookie_reply, encode_cookie_request, fragment_packet,
+    wire_peer_addr,
 };
 use crate::wallet_peers::{PeerBook, PeerSource};
 use crate::{ChannelTag, WireFrame};
@@ -968,12 +969,12 @@ fn packets_and_fragments() -> Result<(), String> {
                 FragmentHeader::parse(&bad).is_none()
             },
     )?;
-    let limit = vec![1u8; MAX_FRAGMENTED_PACKET_BYTES];
+    let limit = vec![1u8; MAX_FRAGMENTED_XQ02_PACKET_BYTES];
     decision(
         "xcr-p2p.fragment a packet at the fragment limit was refused",
         fragment_packet(1, FragmentCookies::default(), &limit).is_ok(),
     )?;
-    let past = vec![1u8; MAX_FRAGMENTED_PACKET_BYTES + 1];
+    let past = vec![1u8; MAX_FRAGMENTED_XQ02_PACKET_BYTES + 1];
     decision(
         "xcr-p2p.fragment a packet past the fragment limit was accepted",
         fragment_packet(1, FragmentCookies::default(), &past).is_err(),

@@ -48,7 +48,7 @@
 use core::ops::{Deref, DerefMut};
 
 use xcr_consensus::{NetworkProfile, QuorumCommittee};
-use xcr_primitives::{ChainDomain, EpochId, Hash32};
+use xcr_primitives::{Amount, ChainDomain, EpochId, Hash32};
 use xcr_state::{EpochStateHeader, StateInclusionProof, StateLeaf, SuccinctEpochProof};
 
 pub use xcr_epoch_kernel::{LightClientError, LightClientVerifier};
@@ -60,8 +60,9 @@ pub use xcr_stark::{
 pub use xcr_state::light_client::{
     LightClientCheckpointError, LightClientVerifier as RecursiveLightClientVerifier,
     PROOF_SUITE_RECURSIVE_STARK, RECURSIVE_LC_CHECKPOINT_MAGIC_V2, RECURSIVE_LC_INNER_PARAMS,
-    RECURSIVE_LC_OUTER_PARAMS, RecursiveLightClientCheckpoint, verify_account_inclusion_proof,
-    verify_recursive_light_client_header_transition, verify_recursive_light_client_transition,
+    RECURSIVE_LC_OUTER_PARAMS, RadixAccountProof, RecursiveLightClientCheckpoint,
+    verify_account_inclusion_proof, verify_recursive_light_client_header_transition,
+    verify_recursive_light_client_transition,
 };
 
 /// Ultra-lightweight client verifier (~200 bytes in memory) suitable for phones, NFC cards, and
@@ -418,8 +419,20 @@ impl MobileLightClient {
         self.inner.latest_state_root = state_root;
         self.inner.expected_committee_root = Some(committee_root);
         self.inner.latest_header_hash = seal_id;
+        // Suite `0x04` recursive checkpoints commit `(epoch, state_root, committee_root)` rather
+        // than a plaintext `circulating_supply` field. Reset any prior sequential header supply so
+        // callers always extract the Merkle-committed `circulating_supply_bits` from a verified
+        // `RadixAccountProof` (`XRP3`) bounded by [`Self::emission_ceiling_at`] (`DA-C4-01`).
+        self.inner.circulating_supply = Amount::ZERO;
         self.inner.verified_headers_bytes =
             self.inner.verified_headers_bytes.saturating_add(wire_bytes);
+    }
+
+    /// Constitutional cumulative issuance ceiling through `epoch` in exact closed form
+    /// (`xcr_epoch_kernel::money::issuance_cap`, `DA-C4-01`).
+    #[inline]
+    pub fn emission_ceiling_at(epoch: EpochId) -> Amount {
+        Amount::from_bits(xcr_epoch_kernel::money::issuance_cap(epoch))
     }
 
     /// Cryptographically verifies a wallet's `balance` and `nonce` against `self.latest_state_root`.
@@ -435,6 +448,79 @@ impl MobileLightClient {
     /// or `StateInclusionProof`) against `self.latest_state_root`.
     pub fn verify_account_inclusion_bytes(&self, proof_bytes: &[u8], leaf: &StateLeaf) -> bool {
         verify_account_inclusion_proof(proof_bytes, leaf, &self.inner.latest_state_root)
+    }
+
+    /// Cryptographically verifies serialized account inclusion proof bytes against
+    /// `self.latest_state_root` and returns the Merkle-committed `circulating_supply` bound
+    /// (`DA-C4-01`).
+    ///
+    /// - For consensus-bound [`RadixAccountProof`] (`XRP3`): verifies inclusion under
+    ///   `XCR.STORAGE.STATE_ROOT.V3` against `self.latest_state_root`, requires
+    ///   `proof.latest_epoch == self.latest_epoch.0`, checks overflow-free
+    ///   `circulating_supply_bits + total_burned_bits <= emission_ceiling_at(self.latest_epoch)`,
+    ///   requires exact agreement when a sequential header already certified a non-zero
+    ///   `self.circulating_supply`, and enforces `leaf.balance <= supply`.
+    /// - For legacy `StateInclusionProof` (which does not commit `circulating_supply_bits`):
+    ///   accepted ONLY when sequential [`Self::verify_and_advance`] already certified a non-zero
+    ///   `self.circulating_supply <= emission_ceiling_at(self.latest_epoch)` (never accepts an
+    ///   uncertified or zero supply for Suite-`0x04` recursive checkpoints).
+    pub fn verify_account_inclusion_and_supply(
+        &self,
+        proof_bytes: &[u8],
+        leaf: &StateLeaf,
+    ) -> Result<Amount, &'static str> {
+        if self.inner.latest_state_root == Hash32::ZERO {
+            return Err("light client state_root is uninitialized (all-zero)");
+        }
+        let ceiling_bits = Self::emission_ceiling_at(self.inner.latest_epoch).bits();
+        if let Some(radix) = RadixAccountProof::from_bytes(proof_bytes) {
+            if !radix.verify(leaf, &self.inner.latest_state_root) {
+                return Err(
+                    "forged account or circulating_supply failing RadixAccountProof (XRP3) Merkle verification",
+                );
+            }
+            if radix.latest_epoch != self.inner.latest_epoch.0 {
+                return Err(
+                    "RadixAccountProof (XRP3) epoch disagrees with certified light-client epoch",
+                );
+            }
+            let total_issued = radix
+                .circulating_supply_bits
+                .checked_add(radix.total_burned_bits)
+                .ok_or("RadixAccountProof (XRP3) circulating_supply + total_burned overflow")?;
+            if total_issued > ceiling_bits {
+                return Err(
+                    "RadixAccountProof (XRP3) committed supply exceeds constitutional emission_ceiling_at(epoch)",
+                );
+            }
+            let supply = Amount::from_bits(radix.circulating_supply_bits);
+            if !self.inner.circulating_supply.is_zero() && supply != self.inner.circulating_supply {
+                return Err(
+                    "RadixAccountProof (XRP3) circulating_supply disagrees with certified header supply",
+                );
+            }
+            if leaf.balance > supply {
+                return Err(
+                    "LightAccountProof balance exceeds Merkle-committed circulating_supply",
+                );
+            }
+            return Ok(supply);
+        }
+        if self.inner.circulating_supply.is_zero() {
+            return Err(
+                "Suite-0x04 certified verification requires a Merkle-committed RadixAccountProof (XRP3) supplying circulating_supply_bits",
+            );
+        }
+        if self.inner.circulating_supply.bits() > ceiling_bits {
+            return Err("certified header circulating_supply exceeds emission_ceiling_at(epoch)");
+        }
+        if !verify_account_inclusion_proof(proof_bytes, leaf, &self.inner.latest_state_root) {
+            return Err("forged account balance failing StateInclusionProof Merkle verification");
+        }
+        if leaf.balance > self.inner.circulating_supply {
+            return Err("LightAccountProof balance exceeds certified circulating_supply");
+        }
+        Ok(self.inner.circulating_supply)
     }
 }
 
@@ -1068,5 +1154,118 @@ mod tests {
         assert_eq!(chain_mobile.latest_epoch, EpochId(525_600_000));
         assert_eq!(chain_mobile.latest_state_root, state_root_1000);
         assert!(chain_mobile.verify_my_account(&alice_leaf, &alice_proof));
+    }
+
+    #[test]
+    fn da_c4_tg01_xrp3_committed_supply_verification_and_tamper_rejection() {
+        use xcr_primitives::{AccountState, DEFAULT_ACCOUNT_DAILY_LIMIT};
+        use xcr_state::{LedgerState, WalRecord};
+
+        let alice_kp = crate::wallet_keys::account_keypair(&[0x51; 32]);
+        let alice = alice_kp.address();
+        let epoch = EpochId(10); // emission_ceiling_at(10) = 1,100 XCR
+        let real_supply = Amount::from_credits(500).unwrap();
+        let alice_bal = Amount::from_credits(250).unwrap();
+
+        let mut ledger = LedgerState::default();
+        ledger.latest_epoch = epoch;
+        ledger.circulating_supply = real_supply;
+        ledger.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: alice,
+                public_key: alice_kp.public_key(),
+                state: AccountState::new(alice_bal, DEFAULT_ACCOUNT_DAILY_LIMIT),
+            },
+            true,
+        );
+        let root = ledger.state_merkle_root();
+        let (leaf, radix_proof) = ledger.prove_account(&alice).expect("XRP3 proof");
+        let wire = radix_proof.to_bytes();
+
+        // Suite-0x04 anchored MobileLightClient starts with `circulating_supply == 0`:
+        let client = MobileLightClient::from_recursive_checkpoint_anchor(
+            epoch,
+            root,
+            Hash32::from_bytes([0x99; 32]),
+            1,
+        )
+        .expect("anchored client");
+        assert_eq!(client.circulating_supply, Amount::ZERO);
+
+        // 1. Real Merkle-committed XRP3 proof verifies and extracts exact committed supply:
+        let committed = client
+            .verify_account_inclusion_and_supply(&wire, &leaf)
+            .expect("valid XRP3 proof must verify against Suite-0x04 root");
+        assert_eq!(committed, real_supply);
+
+        // 2. Tampering `circulating_supply_bits` in the XRP3 wire payload MUST be rejected:
+        let mut tampered = radix_proof.clone();
+        tampered.circulating_supply_bits = real_supply.bits() + 1;
+        let err = client
+            .verify_account_inclusion_and_supply(&tampered.to_bytes(), &leaf)
+            .unwrap_err();
+        assert!(err.contains("RadixAccountProof"), "err={err}");
+
+        // 3. Epoch mismatch between XRP3 and certified light client MUST be rejected:
+        let wrong_epoch_client = MobileLightClient::from_recursive_checkpoint_anchor(
+            EpochId(11),
+            root,
+            Hash32::from_bytes([0x99; 32]),
+            1,
+        )
+        .unwrap();
+        let err_ep = wrong_epoch_client
+            .verify_account_inclusion_and_supply(&wire, &leaf)
+            .unwrap_err();
+        assert!(err_ep.contains("epoch"), "err_ep={err_ep}");
+
+        // 4. Legacy StateInclusionProof (XSP2) without committed supply MUST be rejected on a
+        //    Suite-0x04 client where `circulating_supply == 0`:
+        let legacy_tree = AuthenticatedStateTree::build(vec![leaf]);
+        let (_, legacy_branch) = legacy_tree.prove(&alice).unwrap();
+        let legacy_client = MobileLightClient::from_recursive_checkpoint_anchor(
+            epoch,
+            legacy_tree.root(),
+            Hash32::from_bytes([0x99; 32]),
+            1,
+        )
+        .unwrap();
+        let err_legacy = legacy_client
+            .verify_account_inclusion_and_supply(&legacy_branch.to_bytes(), &leaf)
+            .unwrap_err();
+        assert!(err_legacy.contains("XRP3"), "err_legacy={err_legacy}");
+
+        // 5. Even a self-consistent XRP3 state root committing `circulating_supply` ABOVE
+        //    `emission_ceiling_at(epoch)` MUST be rejected:
+        let over_ceiling = MobileLightClient::emission_ceiling_at(epoch)
+            .checked_add(Amount::from_bits(1))
+            .unwrap();
+        let mut inflated = LedgerState::default();
+        inflated.latest_epoch = epoch;
+        inflated.circulating_supply = over_ceiling;
+        inflated.apply_in_memory(
+            WalRecord::UpsertAccount {
+                address: alice,
+                public_key: alice_kp.public_key(),
+                state: AccountState::new(alice_bal, DEFAULT_ACCOUNT_DAILY_LIMIT),
+            },
+            true,
+        );
+        let inflated_root = inflated.state_merkle_root();
+        let (inflated_leaf, inflated_proof) = inflated.prove_account(&alice).unwrap();
+        let inflated_client = MobileLightClient::from_recursive_checkpoint_anchor(
+            epoch,
+            inflated_root,
+            Hash32::from_bytes([0x99; 32]),
+            1,
+        )
+        .unwrap();
+        let err_ceil = inflated_client
+            .verify_account_inclusion_and_supply(&inflated_proof.to_bytes(), &inflated_leaf)
+            .unwrap_err();
+        assert!(
+            err_ceil.contains("emission_ceiling_at"),
+            "err_ceil={err_ceil}"
+        );
     }
 }

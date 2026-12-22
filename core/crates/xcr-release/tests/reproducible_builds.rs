@@ -424,3 +424,180 @@ fn the_publishing_script_checks_the_builders_before_it_signs() {
     assert!(checker.contains("MIN=$(( (listed + 1) / 2 ))"));
     assert!(checker.contains("--ignore-dissent"));
 }
+
+/// Regression test (`DA-C2 TG-6`): a 2-vs-2 split among 4 listed builders (`K(4) = 2`) MUST be
+/// rejected by default (never silently accepting either half of a tie), remains rejected when
+/// only one dissenter is ignored, and passes only when both dissenters are explicitly excluded.
+#[test]
+fn two_vs_two_builder_split_is_rejected() {
+    let Some(f) = Fixture::new("split-2v2") else {
+        return;
+    };
+    let sums_a = f.release();
+    let sums_b = sums_a.replacen(&sums_a[..1], if &sums_a[..1] == "0" { "1" } else { "0" }, 1);
+    f.builder("alice", &sums_a, true);
+    f.builder("bob", &sums_a, true);
+    f.builder("carol", &sums_b, true);
+    f.builder("dave", &sums_b, true);
+
+    // Auto quorum K(4) = 2 and explicit --min 2 MUST BOTH reject a 2-vs-2 split.
+    let (ok, out) = f.check_auto();
+    assert!(!ok, "2-vs-2 builder split must fail closed:\n{out}");
+    assert!(out.contains("don't agree"), "{out}");
+
+    let (ok, out) = f.check(2);
+    assert!(!ok, "2-vs-2 builder split with --min 2 must fail:\n{out}");
+    assert!(out.contains("don't agree"), "{out}");
+
+    // Excluding only one dissenter still leaves a live disagreement.
+    let (ok, out) = f.check_args(&["--ignore-dissent", "carol"]);
+    assert!(!ok, "ignoring only one of two dissenters must fail:\n{out}");
+    assert!(out.contains("don't agree (dave)"), "{out}");
+
+    // Excluding both dissenters explicitly unblocks the remaining 2 agreeing builders.
+    let (ok, out) = f.check_args(&["--ignore-dissent", "carol", "--ignore-dissent", "dave"]);
+    assert!(
+        ok,
+        "explicitly ignoring both dissenters must allow the remaining 2-of-4 quorum:\n{out}"
+    );
+    assert!(out.contains("2 of 4 listed builder(s) agree"), "{out}");
+}
+
+/// Regression test (`DA-C2 TG-6`): duplicate entries for the same builder principal in
+/// `allowed_signers` MUST NOT inflate the listed builder count / auto-quorum threshold and MUST
+/// NEVER allow one builder to count multiple times toward quorum.
+#[test]
+fn duplicate_allowed_signers_entries_do_not_inflate_quorum_or_double_count() {
+    let Some(f) = Fixture::new("dup-signers") else {
+        return;
+    };
+    let sums = f.release();
+    f.builder("alice", &sums, true);
+
+    // Repeat `alice`'s allowed_signers line 3 more times alongside 1 distinct offline builder `bob`.
+    // Unique listed builders = 2 -> auto quorum K(2) = 1 (NOT 5 -> K(5) = 3!).
+    let signers_path = f.path("allowed_signers");
+    let alice_line = std::fs::read_to_string(&signers_path).unwrap();
+    let mut dup_signers = String::new();
+    for _ in 0..4 {
+        dup_signers.push_str(&alice_line);
+    }
+    dup_signers.push_str(
+        "bob_offline namespaces=\"xcr-build\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH3mWjp3tEx/8bUvEgdIcP7j0P2qbYDrSRWZiFT9hjvM\n",
+    );
+    std::fs::write(&signers_path, &dup_signers).unwrap();
+
+    // Auto quorum sees 2 unique builders (K(2) = 1) and passes with alice's single attestation.
+    let (ok, out) = f.check_auto();
+    assert!(
+        ok,
+        "duplicate allowed_signers lines for alice must not inflate listed count past 2:\n{out}"
+    );
+    assert!(out.contains("1 of 2 listed builder(s) agree"), "{out}");
+
+    // Requiring --min 2 MUST still fail because alice only counts ONCE regardless of duplicate lines!
+    let (ok, out) = f.check(2);
+    assert!(
+        !ok,
+        "duplicate allowed_signers lines must never let one builder satisfy --min 2:\n{out}"
+    );
+    assert!(out.contains("1 valid build(s)"), "{out}");
+}
+
+/// Regression test (`DA-C5-02`): `check-builds.sh --product console` verifies Linux/macOS
+/// `.tar.gz` archives byte-for-byte, safely extracts `xcr-console-windows-x86_64.zip` and strips
+/// Authenticode from `xcr-console.exe`, and rejects path-traversal (`..`), absolute paths, and
+/// symlinks inside the Windows zip.
+#[test]
+fn console_product_verifies_archives_strips_windows_zip_authenticode_and_rejects_unsafe_zips() {
+    let Some(f) = Fixture::new("console-zip") else {
+        return;
+    };
+    let linux_x86 = b"console linux x86_64 archive".to_vec();
+    let linux_arm = b"console linux aarch64 archive".to_vec();
+    let macos_arm = b"console macos arm64 archive".to_vec();
+    let console_exe = built_exe(7);
+    let sums = format!(
+        "{}  xcr-console-linux-x86_64.tar.gz\n{}  xcr-console-linux-aarch64.tar.gz\n{}  xcr-console-macos-arm64.tar.gz\n{}  windows-x86_64/xcr-console.exe\n",
+        sha256_hex(&linux_x86),
+        sha256_hex(&linux_arm),
+        sha256_hex(&macos_arm),
+        sha256_hex(&console_exe),
+    );
+    f.write("release/xcr-console-linux-x86_64.tar.gz", &linux_x86);
+    f.write("release/xcr-console-linux-aarch64.tar.gz", &linux_arm);
+    f.write("release/xcr-console-macos-arm64.tar.gz", &macos_arm);
+
+    let signed_exe_path = f.path("pack/xcr-console.exe");
+    f.write("pack/xcr-console.exe", &signed(&console_exe));
+    let zip_path = f.path("release/xcr-console-windows-x86_64.zip");
+    let (ok, out) = run(Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            "import sys, zipfile; zf = zipfile.ZipFile(sys.argv[1], 'w'); zinfo = zipfile.ZipInfo('xcr-console.exe'); zinfo.external_attr = 0o100755 << 16; zf.writestr(zinfo, open(sys.argv[2], 'rb').read()); zf.close()",
+        ])
+        .arg(&zip_path)
+        .arg(&signed_exe_path));
+    assert!(ok, "{out}");
+
+    f.builder("alice", &sums, true);
+    let (ok, out) = f.check_args(&["--product", "console"]);
+    assert!(ok, "valid console release must pass:\n{out}");
+    assert!(
+        out.contains("xcr-console.exe = windows-x86_64/xcr-console.exe"),
+        "{out}"
+    );
+
+    // Tampering 1 byte of the PE body inside xcr-console-windows-x86_64.zip must fail.
+    let mut bad_exe = signed(&console_exe);
+    bad_exe[0x300] ^= 0xff;
+    f.write("pack/bad-xcr-console.exe", &bad_exe);
+    let (ok, out) = run(Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            "import sys, zipfile; zf = zipfile.ZipFile(sys.argv[1], 'w'); zinfo = zipfile.ZipInfo('xcr-console.exe'); zinfo.external_attr = 0o100755 << 16; zf.writestr(zinfo, open(sys.argv[2], 'rb').read()); zf.close()",
+        ])
+        .arg(&zip_path)
+        .arg(f.path("pack/bad-xcr-console.exe")));
+    assert!(ok, "{out}");
+    let (ok, out) = f.check_args(&["--product", "console"]);
+    assert!(!ok, "tampered xcr-console.exe in zip must fail:\n{out}");
+    assert!(
+        out.contains("xcr-console.exe is not the reproduced build"),
+        "{out}"
+    );
+
+    // Path traversal (`../evil.txt`), absolute path (`/tmp/evil.txt`), and symlink entries inside
+    // xcr-console-windows-x86_64.zip must all be rejected before extraction.
+    for (label, script) in [
+        (
+            "traversal",
+            "import sys, zipfile; zf = zipfile.ZipFile(sys.argv[1], 'w'); zf.writestr('../evil.txt', b'pwn'); zf.writestr('xcr-console.exe', open(sys.argv[2], 'rb').read()); zf.close()",
+        ),
+        (
+            "absolute",
+            "import sys, zipfile; zf = zipfile.ZipFile(sys.argv[1], 'w'); zf.writestr('/tmp/evil.txt', b'pwn'); zf.writestr('xcr-console.exe', open(sys.argv[2], 'rb').read()); zf.close()",
+        ),
+        (
+            "symlink",
+            "import sys, zipfile; zf = zipfile.ZipFile(sys.argv[1], 'w'); zinfo = zipfile.ZipInfo('xcr-console.exe'); zinfo.external_attr = 0o120777 << 16; zf.writestr(zinfo, b'/etc/passwd'); zf.close()",
+        ),
+    ] {
+        let (ok, out) = run(Command::new("python3")
+            .args(["-I", "-c", script])
+            .arg(&zip_path)
+            .arg(&signed_exe_path));
+        assert!(ok, "{label}: {out}");
+        let (ok, out) = f.check_args(&["--product", "console"]);
+        assert!(
+            !ok,
+            "malicious console zip ({label}) must fail closed:\n{out}"
+        );
+        assert!(
+            out.contains("failed safe extraction"),
+            "{label}: expected safe extraction failure, got:\n{out}"
+        );
+    }
+}

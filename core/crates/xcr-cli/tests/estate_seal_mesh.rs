@@ -266,7 +266,7 @@ fn set_plan(
             personal_note: "All my love forever.".to_owned(),
         },
         LegacyRecipientSpec {
-            recipient: charity.to_string(),
+            recipient: xcr_crypto::format_payable_address(&charity),
             share_bps: 4_000,
             personal_note: String::new(),
         },
@@ -330,9 +330,15 @@ fn guardian_cards_carry_an_estate_from_split_to_pool_sweep() {
     let shielded = cli_pool_scan(&WalletFile::new(&owner_wallet), node)
         .unwrap()
         .unspent_value();
-    assert_eq!(
-        shielded,
-        Amount::from_credits(4).unwrap().bits() - 2 * fee.bits()
+    let shield_fees = Amount::from_credits(4)
+        .unwrap()
+        .bits()
+        .checked_sub(shielded)
+        .expect("shielded value must not exceed deposited credits");
+    assert!(
+        shield_fees >= 2 * fee.bits() && shield_fees < Amount::from_credits(1).unwrap().bits(),
+        "two weight-scaled shield fees expected >= {} bits, got {shield_fees}",
+        2 * fee.bits()
     );
 
     // The owner saves the plan and splits the estate into 2-of-3 guardian cards, one file each.
@@ -434,8 +440,27 @@ fn guardian_cards_carry_an_estate_from_split_to_pool_sweep() {
     );
     assert!(last.contains("The deeds are with Mr Hale."), "{last}");
     assert!(last.contains("Pool Sweep #1"), "{last}");
-    // Two notes go in one sweep, which pays its own fee out of them.
-    let swept = Amount::from_bits(shielded - fee.bits());
+    // Two notes go in one sweep, which pays its own weight-scaled fee out of them.
+    let swept_line = last
+        .lines()
+        .find_map(|l| l.strip_prefix("Swept From Pool :"))
+        .unwrap_or_else(|| panic!("missing `Swept From Pool :` line in:\n{last}"))
+        .trim();
+    let swept_decimal = swept_line
+        .trim_start_matches('∀')
+        .trim()
+        .trim_end_matches("XCR")
+        .trim();
+    let swept = xcr_sdk::parse_decimal_xcr(swept_decimal)
+        .unwrap_or_else(|| panic!("could not parse swept amount `{swept_line}`"));
+    let sweep_fee = shielded
+        .checked_sub(swept.bits())
+        .expect("swept amount must not exceed shielded notes");
+    assert!(
+        sweep_fee >= fee.bits() && sweep_fee < Amount::from_credits(1).unwrap().bits(),
+        "weight-scaled legacy sweep fee expected >= {} bits, got {sweep_fee}",
+        fee.bits()
+    );
     assert!(
         last.contains(&format!("Swept From Pool : {}", swept.format_symbolic())),
         "{last}"
@@ -496,10 +521,10 @@ fn guardian_cards_carry_an_estate_from_split_to_pool_sweep() {
     assert_eq!(gifts[0].deceased_owner, owner_addr);
     assert_eq!(gifts[0].personal_note, "All my love forever.");
     assert!(gifts[0].claimed);
-    // One stealth claim collects both waves and pays the base fee.
+    // One unlinkable `ClaimStealthUtxoV3` collects both waves and pays its 5-unit weight-scaled fee.
     assert_eq!(
         gifts[0].claimed_amount.bits(),
-        public[0] + pool[0] - fee.bits()
+        public[0] + pool[0] - 5 * fee.bits()
     );
 
     peer_b.shutdown();
@@ -544,9 +569,15 @@ fn guardian_cards_cannot_sweep_or_claim_before_the_plan_finalizes() {
     let shielded = cli_pool_scan(&WalletFile::new(&owner_wallet), node)
         .unwrap()
         .unspent_value();
-    assert_eq!(
-        shielded,
-        Amount::from_credits(4).unwrap().bits() - fee.bits()
+    let shield_fee = Amount::from_credits(4)
+        .unwrap()
+        .bits()
+        .checked_sub(shielded)
+        .expect("shielded value must not exceed deposited credits");
+    assert!(
+        shield_fee >= fee.bits() && shield_fee < Amount::from_credits(1).unwrap().bits(),
+        "weight-scaled shield fee expected >= {} bits, got {shield_fee}",
+        fee.bits()
     );
 
     // A living owner: the inactivity window is far away.

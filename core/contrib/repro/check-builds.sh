@@ -110,7 +110,7 @@ fi
 [ -d "$ATT/$TAG" ] || die "no builder has published a build of $TAG yet ($ATT/$TAG is missing)"
 [ -s "$SIGNERS" ] || die "$SIGNERS lists no builders"
 
-listed="$(awk '/^[[:space:]]*[^#[:space:]]/ { n++ } END { print n + 0 }' "$SIGNERS")"
+listed="$(awk '/^[[:space:]]*[^#[:space:]]/ { seen[$1] = 1 } END { n = 0; for (k in seen) n++; print n }' "$SIGNERS")"
 [ "$listed" -ge 1 ] || die "$SIGNERS lists no builders"
 if [ -z "$MIN" ]; then
     MIN=$(( (listed + 1) / 2 ))
@@ -184,16 +184,99 @@ check() { # <file> <path in SHA256SUMS> <plain|strip>
     echo "    $(basename "$1") = $2"
 }
 if [ "$PRODUCT" = console ]; then
-    for archive in xcr-console-linux-x86_64.tar.gz xcr-console-linux-aarch64.tar.gz xcr-console-windows-x86_64.zip; do
+    for archive in xcr-console-linux-x86_64.tar.gz xcr-console-linux-aarch64.tar.gz; do
         f="$FILES/$archive"
-        [ -f "$f" ] || die "the console release has no $archive"
+        [ -f "$f" ] && [ ! -L "$f" ] || die "the console release has no regular $archive"
         check "$f" "$archive" plain
     done
     if [ -f "$FILES/xcr-console-macos-arm64.tar.gz" ] || [ -n "$(expected "xcr-console-macos-arm64.tar.gz")" ]; then
         f="$FILES/xcr-console-macos-arm64.tar.gz"
-        [ -f "$f" ] || die "SHA256SUMS lists xcr-console-macos-arm64.tar.gz but the console release lacks it"
+        [ -f "$f" ] && [ ! -L "$f" ] || die "SHA256SUMS lists xcr-console-macos-arm64.tar.gz but the console release lacks it"
         check "$f" "xcr-console-macos-arm64.tar.gz" plain
     fi
+    f="$FILES/xcr-console-windows-x86_64.zip"
+    [ -f "$f" ] && [ ! -L "$f" ] || die "the console release has no regular xcr-console-windows-x86_64.zip"
+    mkdir -p "$WORK/win-console"
+    python3 -I - "$f" "$WORK/win-console" <<'PY' || die "the console Windows zip archive failed safe extraction"
+import ntpath
+import os
+import posixpath
+import stat
+import sys
+import zipfile
+
+zip_path, dest_dir = sys.argv[1], os.path.realpath(sys.argv[2])
+max_total_bytes = 256 * 1024 * 1024
+total_written = 0
+seen_paths = set()
+
+with zipfile.ZipFile(zip_path, "r") as zf:
+    infos = zf.infolist()
+    if not infos:
+        sys.exit("empty zip archive")
+    for info in infos:
+        raw = info.filename
+        if not raw or "\x00" in raw or "\\" in raw:
+            sys.exit(f"unsafe zip path: {raw!r}")
+        if raw.startswith("/") or posixpath.isabs(raw) or ntpath.isabs(raw):
+            sys.exit(f"absolute zip path rejected: {raw!r}")
+        drive, _ = ntpath.splitdrive(raw)
+        if drive:
+            sys.exit(f"drive-qualified zip path rejected: {raw!r}")
+        parts = raw.split("/")
+        if any(part == ".." for part in parts):
+            sys.exit(f"path traversal entry rejected: {raw!r}")
+        unix_mode = (info.external_attr >> 16) & 0o170000
+        if stat.S_ISLNK(unix_mode):
+            sys.exit(f"symlink entry rejected: {raw!r}")
+        if unix_mode != 0 and not (stat.S_ISREG(unix_mode) or stat.S_ISDIR(unix_mode)):
+            sys.exit(f"special file entry rejected: {raw!r}")
+        norm = posixpath.normpath(raw)
+        if norm in ("", ".", "..") or norm.startswith("../") or norm.startswith("/"):
+            sys.exit(f"unsafe normalized zip path rejected: {raw!r}")
+        if norm in seen_paths:
+            sys.exit(f"duplicate zip entry rejected: {raw!r}")
+        seen_paths.add(norm)
+        if info.is_dir():
+            target = os.path.realpath(os.path.join(dest_dir, *norm.split("/")))
+            if target != dest_dir and not target.startswith(dest_dir + os.sep):
+                sys.exit(f"zip directory escapes target root: {raw!r}")
+            os.makedirs(target, exist_ok=True)
+            continue
+        if info.file_size > max_total_bytes:
+            sys.exit(f"zip entry exceeds size cap: {raw!r}")
+        target_parts = norm.split("/")
+        parent = (
+            os.path.realpath(os.path.join(dest_dir, *target_parts[:-1]))
+            if len(target_parts) > 1
+            else dest_dir
+        )
+        if parent != dest_dir and not parent.startswith(dest_dir + os.sep):
+            sys.exit(f"zip parent escapes target root: {raw!r}")
+        os.makedirs(parent, exist_ok=True)
+        target = os.path.join(parent, target_parts[-1])
+        if os.path.realpath(target) != target or not target.startswith(dest_dir + os.sep):
+            sys.exit(f"zip file escapes target root: {raw!r}")
+        with zf.open(info, "r") as src, open(target, "wb") as dst:
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                total_written += len(chunk)
+                if total_written > max_total_bytes:
+                    sys.exit("zip decompressed size exceeds cap")
+                dst.write(chunk)
+PY
+    exe="$WORK/win-console/xcr-console.exe"
+    [ -f "$exe" ] && [ ! -L "$exe" ] || die "the console Windows archive has no regular xcr-console.exe"
+    if [ -n "$(expected "windows-x86_64/xcr-console.exe")" ]; then
+        console_win_key="windows-x86_64/xcr-console.exe"
+    elif [ -n "$(expected "xcr-console.exe")" ]; then
+        console_win_key="xcr-console.exe"
+    else
+        console_win_key="windows-x86_64/xcr-console.exe"
+    fi
+    check "$exe" "$console_win_key" strip
 else
     for arch in x86_64 aarch64; do
         f="$FILES/xcr-release-verify-linux-$arch"

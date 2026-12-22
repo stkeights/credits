@@ -72,7 +72,8 @@ use xcr_crypto::omr::{
     PvwClueKey, RecoveredMessage,
 };
 #[cfg(test)]
-use xcr_crypto::wallet_derivation::seal_pool_scan_cache;
+#[cfg(test)]
+use xcr_crypto::wallet_derivation::try_seal_pool_scan_cache;
 pub use xcr_crypto::wallet_derivation::{
     POOL_FVK_PREFIX as FVK_PREFIX, POOL_IVK_PREFIX as IVK_PREFIX, POOL_KEYS_TAG,
 };
@@ -112,7 +113,7 @@ use xcr_stark_circuits::pool::{
 use xcr_stark_circuits::pool_air::{
     EraMigrationRevivalProof, EraMigrationRevivalStatement, EraMigrationRevivalWitness,
     GlobalSpendInput, LegacySweepInput, NullifierGapWitness, SpendInput, compute_revival_nullifier,
-    prove_era_migration_revival,
+    prove_era_migration_revival_pq128,
 };
 use xcr_stark_circuits::pool_tx::{
     Deposit, PoolTx, Withdrawal, address_from_uri, address_to_uri,
@@ -1419,9 +1420,15 @@ impl ScanCache {
         xcr_crypto::os_random_fill(&mut nonce);
         let mut body = self.encode();
         let mut ivk_bytes = ivk.to_bytes();
-        let file = seal_pool_scan_cache(&ivk_bytes, &nonce, &body);
+        let file_opt = try_seal_pool_scan_cache(&ivk_bytes, &nonce, &body);
         xcr_sdk::wipe_bytes(&mut ivk_bytes);
         xcr_sdk::wipe_vec(&mut body);
+        let file = file_opt.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "failed to seal legacy pool scan cache envelope",
+            )
+        })?;
         xcr_sdk::owner_only::write_owner_only_file(path, &file)
     }
 }
@@ -3279,43 +3286,61 @@ pub fn cli_submit_omr_hint_chunked_with_transport(
     let expected_total_chunks = frames.len() as u16;
     let mut last_ack: Option<OmrChunkedHintSubmission> = None;
     for frame in &frames {
-        match omr_transport_call(transport, frame)? {
-            NodeRpcResponse::OmrHintChunkAck {
-                hint_id: resp_id,
-                accepted,
-                complete,
-                received_chunks,
-                total_chunks,
-                message,
-            } if resp_id == hint_id => {
-                if !accepted {
-                    return Err(bad(format!("SubmitOmrHintChunk refused: {message}")));
+        let started = Instant::now();
+        loop {
+            match omr_transport_call(transport, frame)? {
+                NodeRpcResponse::OmrHintChunkAck {
+                    hint_id: resp_id,
+                    accepted: false,
+                    message,
+                    ..
+                } if resp_id == hint_id
+                    && message.contains("validation already in progress")
+                    && started.elapsed() < POOL_RPC_TIMEOUT =>
+                {
+                    // Final-chunk `XOMRK2` decompression/validation runs asynchronously on
+                    // `BackgroundOmrWorker` (`RB1-C1`). Wait briefly for the worker to finish
+                    // and register `hint_id` before re-polling for completion.
+                    std::thread::sleep(Duration::from_millis(150));
                 }
-                if total_chunks != expected_total_chunks {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "OmrHintChunkAck total_chunks {total_chunks} disagrees with {expected_total_chunks}"
-                        ),
-                    ));
-                }
-                last_ack = Some(OmrChunkedHintSubmission {
+                NodeRpcResponse::OmrHintChunkAck {
                     hint_id: resp_id,
                     accepted,
                     complete,
                     received_chunks,
                     total_chunks,
-                    total_bytes,
                     message,
-                });
-            }
-            NodeRpcResponse::Error(msg) => {
-                return Err(bad(format!("SubmitOmrHintChunk refused: {msg}")));
-            }
-            other => {
-                return Err(bad(format!(
-                    "unexpected SubmitOmrHintChunk reply: {other:?}"
-                )));
+                } if resp_id == hint_id => {
+                    if !accepted {
+                        return Err(bad(format!("SubmitOmrHintChunk refused: {message}")));
+                    }
+                    if total_chunks != expected_total_chunks {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "OmrHintChunkAck total_chunks {total_chunks} disagrees with {expected_total_chunks}"
+                            ),
+                        ));
+                    }
+                    last_ack = Some(OmrChunkedHintSubmission {
+                        hint_id: resp_id,
+                        accepted,
+                        complete,
+                        received_chunks,
+                        total_chunks,
+                        total_bytes,
+                        message,
+                    });
+                    break;
+                }
+                NodeRpcResponse::Error(msg) => {
+                    return Err(bad(format!("SubmitOmrHintChunk refused: {msg}")));
+                }
+                other => {
+                    return Err(bad(format!(
+                        "unexpected SubmitOmrHintChunk reply: {other:?}"
+                    )));
+                }
             }
         }
     }
@@ -5122,7 +5147,7 @@ pub fn build_era_migration_revival_request(
         gap_witness: req.gap_witness.clone(),
         new_note,
     };
-    let proof = prove_era_migration_revival(
+    let proof = prove_era_migration_revival_pq128(
         &statement,
         &witness,
         entropy("XCR.WALLET.POOL.ERA_REVIVAL.PROVE.V1"),
@@ -5226,11 +5251,6 @@ pub fn build_emergency_pool_exit_request_with_params(
     if req.note_value == 0 || req.note_value > MAX_NOTE_VALUE {
         return Err(bad("emergency exit note_value out of range"));
     }
-    let amount_bits = u128::from(req.note_value)
-        .checked_sub(req.fee.bits())
-        .filter(|&v| v > 0)
-        .ok_or_else(|| bad("emergency exit note_value must strictly exceed fee"))?;
-    let amount = Amount::from_bits(amount_bits);
 
     let (ask_m31, default_nk_m31) = derive_emergency_m31_keys(wallet_seed);
     let (nk_m31, rpo_ask_for_mode_b) = match &req.opening {
@@ -5266,77 +5286,99 @@ pub fn build_emergency_pool_exit_request_with_params(
     let exit_nullifier_m31 =
         m31_exit_nullifier(&nk_m31, req.global_position, req.note_value, &req.asset_id);
     let nullifier = Hash32(m31_digest_to_bytes(&exit_nullifier_m31));
-    let nonce = entropy("XCR.WALLET.POOL.EMERGENCY_EXIT.NONCE.V1");
-    let tx_id = domain_hash(
-        "XCR.WALLET.POOL.EMERGENCY_EXIT.TXID.V1",
-        &[
-            &era.to_le_bytes(),
-            &req.global_position.to_le_bytes(),
-            nullifier.as_bytes(),
-            req.recipient.as_bytes(),
-            &amount.bits().to_le_bytes(),
-            &req.fee.bits().to_le_bytes(),
-            &nonce,
-        ],
-    );
-    let binding = xcr_stark_circuits::emergency_exit_binding(
-        chain,
-        &tx_id,
-        era,
-        req.global_position,
-        &nullifier,
-        &req.recipient,
-        amount,
-        req.fee,
-    );
-    let mut statement = EmergencyExitStatement {
-        sunset: req.sunset,
-        global_position: req.global_position,
-        value: req.note_value,
-        asset_id: req.asset_id,
-        recipient: req.recipient,
-        owner_m31,
-        exit_nullifier_m31,
-        opening: req.opening.clone(),
-        binding,
-    };
-    if let Some(ask_rpo) = rpo_ask_for_mode_b {
-        let ask_auth_proof = prove_rpo_sunset_ask_auth(
-            &ask_rpo,
+
+    // Consensus (`DA-P4-MED-03`) permits zero-fee sunset exits (`fee == 0`), while any paid
+    // emergency exit MUST meet `weight_scaled_fee(MIN_BASE_FEE_BITS, &rpc)`. Iterate up to 3
+    // times so paid exits always satisfy exact encoded wire-byte weight scaling.
+    let mut effective_fee = req.fee;
+    for _ in 0..3 {
+        let amount_bits = u128::from(req.note_value)
+            .checked_sub(effective_fee.bits())
+            .filter(|&v| v > 0)
+            .ok_or_else(|| bad("emergency exit note_value must strictly exceed fee"))?;
+        let amount = Amount::from_bits(amount_bits);
+        let nonce = entropy("XCR.WALLET.POOL.EMERGENCY_EXIT.NONCE.V1");
+        let tx_id = domain_hash(
+            "XCR.WALLET.POOL.EMERGENCY_EXIT.TXID.V1",
+            &[
+                &era.to_le_bytes(),
+                &req.global_position.to_le_bytes(),
+                nullifier.as_bytes(),
+                req.recipient.as_bytes(),
+                &amount.bits().to_le_bytes(),
+                &effective_fee.bits().to_le_bytes(),
+                &nonce,
+            ],
+        );
+        let binding = xcr_stark_circuits::emergency_exit_binding(
+            chain,
+            &tx_id,
+            era,
+            req.global_position,
+            &nullifier,
+            &req.recipient,
+            amount,
+            effective_fee,
+        );
+        let mut statement = EmergencyExitStatement {
+            sunset: req.sunset,
+            global_position: req.global_position,
+            value: req.note_value,
+            asset_id: req.asset_id,
+            recipient: req.recipient,
+            owner_m31,
+            exit_nullifier_m31,
+            opening: req.opening.clone(),
+            binding,
+        };
+        if let Some(ask_rpo) = rpo_ask_for_mode_b {
+            let ask_auth_proof = prove_rpo_sunset_ask_auth(
+                &ask_rpo,
+                &statement,
+                params,
+                entropy("XCR.WALLET.POOL.EMERGENCY_EXIT.PROVE.V1"),
+            )
+            .map_err(|e| bad(format!("Mode-B RPO ask_auth_proof failed: {e}")))?;
+            if let EmergencyExitOpening::TransparentRpoSunsetOpening {
+                ask_auth_proof: ref mut slot,
+                ..
+            } = statement.opening
+            {
+                *slot = ask_auth_proof;
+            }
+        }
+        let witness = EmergencyExitWitness { ask_m31, nk_m31 };
+        let proof = prove_emergency_exit_with_params(
             &statement,
+            &witness,
             params,
             entropy("XCR.WALLET.POOL.EMERGENCY_EXIT.PROVE.V1"),
         )
-        .map_err(|e| bad(format!("Mode-B RPO ask_auth_proof failed: {e}")))?;
-        if let EmergencyExitOpening::TransparentRpoSunsetOpening {
-            ask_auth_proof: ref mut slot,
-            ..
-        } = statement.opening
-        {
-            *slot = ask_auth_proof;
+        .map_err(|e| bad(format!("Suite 0x03 emergency exit proof failed: {e}")))?;
+        let exit_proof_bytes = encode_emergency_exit_payload(&statement, &proof)?;
+        let rpc = NodeRpcRequest::SubmitEmergencyPoolExit {
+            tx_id,
+            proof_suite_id: xcr_stark::PROOF_SUITE_BACKUP_M31_SHAKE256_V1,
+            era,
+            note_position: req.global_position,
+            nullifier,
+            recipient: req.recipient,
+            amount,
+            fee: effective_fee,
+            exit_proof_bytes,
+        };
+        if effective_fee.is_zero() {
+            return Ok((rpc, statement, proof));
         }
+        let min_needed = crate::helpers::weight_scaled_fee(xcr_primitives::MIN_BASE_FEE_BITS, &rpc);
+        if effective_fee >= min_needed {
+            return Ok((rpc, statement, proof));
+        }
+        effective_fee = min_needed;
     }
-    let witness = EmergencyExitWitness { ask_m31, nk_m31 };
-    let proof = prove_emergency_exit_with_params(
-        &statement,
-        &witness,
-        params,
-        entropy("XCR.WALLET.POOL.EMERGENCY_EXIT.PROVE.V1"),
-    )
-    .map_err(|e| bad(format!("Suite 0x03 emergency exit proof failed: {e}")))?;
-    let exit_proof_bytes = encode_emergency_exit_payload(&statement, &proof)?;
-    let rpc = NodeRpcRequest::SubmitEmergencyPoolExit {
-        tx_id,
-        proof_suite_id: xcr_stark::PROOF_SUITE_BACKUP_M31_SHAKE256_V1,
-        era,
-        note_position: req.global_position,
-        nullifier,
-        recipient: req.recipient,
-        amount,
-        fee: req.fee,
-        exit_proof_bytes,
-    };
-    Ok((rpc, statement, proof))
+    Err(bad(
+        "emergency pool exit fee did not converge to weight-scaled minimum",
+    ))
 }
 
 /// Builds, proves (under Suite `0x03`), and submits an emergency shielded-pool exit
@@ -6054,12 +6096,13 @@ mod scan_cache_tests {
         let owner_m31 = m31_owner_commitment(&ask_m31, &nk_m31);
         let backup_salt = [0x88; 32];
         let mut btree = BackupNoteTree384::with_depth(8);
-        let bcm = backup_note_commitment(&owner_m31, 40_000, &backup_salt, &Hash32::ZERO);
+        let note_value = 500_000_000_000u64;
+        let bcm = backup_note_commitment(&owner_m31, note_value, &backup_salt, &Hash32::ZERO);
         let bpos = btree.append(bcm).unwrap();
         let sunset = TurnstileSunsetCondition {
             trigger: SunsetTrigger::UserSuite03Exit,
             sunset_epoch: 1_000_000,
-            frozen_pool_balance: 100_000,
+            frozen_pool_balance: 1_000_000_000_000,
             frozen_total_notes: 10,
             frozen_rpo_era: 0,
             frozen_rpo_root: era0_tree.root(),
@@ -6068,7 +6111,7 @@ mod scan_cache_tests {
         let exit_req = EmergencyPoolExitRequest {
             sunset,
             global_position: bpos,
-            note_value: 40_000,
+            note_value,
             asset_id: Hash32::ZERO,
             recipient: Address([0xee; 32]),
             fee: Amount::from_bits(500),
@@ -6081,6 +6124,8 @@ mod scan_cache_tests {
             build_emergency_pool_exit_request(&chain, &seed, &exit_req).unwrap();
         verify_emergency_exit(&exit_stmt, &exit_proof)
             .expect("wallet Suite 0x03 EmergencyExitProof must verify");
+        let min_exit_fee =
+            crate::helpers::weight_scaled_fee(xcr_primitives::MIN_BASE_FEE_BITS, &exit_rpc);
         assert!(matches!(
             exit_rpc,
             NodeRpcRequest::SubmitEmergencyPoolExit {
@@ -6089,8 +6134,8 @@ mod scan_cache_tests {
                 fee,
                 ..
             } if proof_suite_id == xcr_stark::PROOF_SUITE_BACKUP_M31_SHAKE256_V1
-                && amount == Amount::from_bits(39_500)
-                && fee == Amount::from_bits(500)
+                && fee >= min_exit_fee
+                && amount.bits() + fee.bits() == u128::from(note_value)
         ));
 
         // 3. OMR `SubmitOmrHint` (tag 251) + `FetchOmrDigest` (tag 252) RPC round-trip (`C-C10`):
@@ -6837,7 +6882,7 @@ mod disclosure_tests {
         let wallet_seed = [0x6Au8; 32];
         let sk = pool_spending_key(&wallet_seed);
         let addr = sk.tagged_address();
-        let note_value = 50_000u64;
+        let note_value = 500_000_000_000u64;
         let fee = Amount::from_bits(500);
         let (note, _enc) = create_note(&addr, note_value, b"sunset", &[0x7Bu8; 32]).unwrap();
         let cm = note.commitment();
@@ -6854,7 +6899,7 @@ mod disclosure_tests {
         let sunset = TurnstileSunsetCondition {
             trigger: SunsetTrigger::CryptographicSunset,
             sunset_epoch: 100,
-            frozen_pool_balance: 1_000_000,
+            frozen_pool_balance: 1_000_000_000_000,
             frozen_total_notes: 1,
             frozen_rpo_era: 0,
             frozen_rpo_root: root,
@@ -6886,7 +6931,7 @@ mod disclosure_tests {
 
         // Set up on-chain LedgerState with active consensus sunset & registered recipient.
         let mut state = LedgerState::default();
-        state.pq_pool_balance = Amount::from_bits(1_000_000);
+        state.pq_pool_balance = Amount::from_bits(1_000_000_000_000);
         state.pq_pool_total_notes = 1;
         state.pq_pool_active_era = 0;
         let root_anchor = xcr_state::pq_pool_era_anchor_key(0, &Hash32(digest_bytes(&root)));
@@ -6896,7 +6941,7 @@ mod disclosure_tests {
                 sunset: PoolSunsetState {
                     activated_epoch: EpochId(100),
                     frozen_rpo_era: 0,
-                    frozen_pool_balance_bits: 1_000_000,
+                    frozen_pool_balance_bits: 1_000_000_000_000,
                     reason_code: SunsetTrigger::CryptographicSunset as u8,
                 },
             },

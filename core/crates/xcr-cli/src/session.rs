@@ -95,8 +95,9 @@ pub(crate) fn scoped_handle_pins_anchor_for_role(
 
 /// Resolves an optional target account address (`address:…`, 64-hex, or `@handle.xcr`) for
 /// read/query commands (`copilot-status`, `deposit-filter-show`, `legacy-sweep-pool`, `RB2-H5`,
-/// `HI-30`), isolating Decoy sessions strictly into `temp_dir()` scratch storage and never
-/// touching primary `.handlepins` or `.aliases`.
+/// `HI-30`), isolating Decoy sessions strictly into `temp_dir()` scratch storage, never touching
+/// primary `.handlepins` or `.aliases`, and never prompting interactively for an encrypted
+/// wallet's passphrase during a read-only query.
 pub(crate) fn resolve_scoped_query_account_address(
     opts: &crate::CliOpts,
     spec: &str,
@@ -106,11 +107,7 @@ pub(crate) fn resolve_scoped_query_account_address(
     if let Some(addr) = xcr_crypto::parse_payable_address(trimmed) {
         return Ok(addr);
     }
-    let unlocked = opts
-        .wallet_path
-        .exists()
-        .then(|| opts.unlock_wallet().ok())
-        .flatten();
+    let unlocked = opts.wallet_session.try_unlock_without_prompt();
     let pin_anchor = scoped_handle_pins_anchor_for_role(
         opts.wallet_path.path(),
         unlocked.as_ref().map(UnlockedWalletHandle::role),
@@ -477,10 +474,11 @@ impl UnlockedWalletHandle {
     }
 
     /// Returns the [`xcr_cli::SeedCheck`] computed during the single unlock without running
-    /// Argon2id a second time (`[S5-H5]`).
-    pub(crate) fn seed_check(&self) -> xcr_cli::SeedCheck {
+    /// Argon2id a second time (`[S5-H5]`), honoring rotated `<wallet>.accountbinding` unless
+    /// opened in a `SlotRole::Decoy` session.
+    pub(crate) fn seed_check(&self, wallet_path: &Path) -> xcr_cli::SeedCheck {
         xcr_cli::SeedCheck {
-            address: xcr_sdk::account_keypair(self.network_seed()).address(),
+            address: self.account_address(wallet_path),
             current: self.0.is_current_seed,
             file_leaks_seed: self.0.file_leaks_seed,
         }
@@ -521,9 +519,38 @@ impl CliWalletSession {
         self.unlock_count.load(Ordering::SeqCst)
     }
 
-    /// Unlocks the wallet at most ONCE into zeroizing memory, registers recipient-shield and
-    /// silent-SOS hooks (matching `load_wallet_seed_with_role_zeroizing`), and returns a shared
-    /// [`UnlockedWalletHandle`].
+    /// Returns an unlocked handle without EVER prompting on an interactive terminal:
+    /// - Returns the cached handle if already unlocked.
+    /// - Unlocks if an explicit passphrase was attached (`--password-stdin` / `with_passphrase`)
+    ///   or if the wallet file on disk is plaintext (`!is_encrypted_wallet_bytes`).
+    /// - Returns `None` if the wallet file is missing or encrypted without a supplied passphrase,
+    ///   so read-only queries never interrupt users with unexpected passphrase prompts.
+    pub(crate) fn try_unlock_without_prompt(&self) -> Option<UnlockedWalletHandle> {
+        {
+            let guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.as_ref() {
+                return Some(UnlockedWalletHandle(Arc::clone(existing)));
+            }
+        }
+        if !self.wallet.path().exists() {
+            return None;
+        }
+        if self.wallet.new_file_passphrase().is_some() {
+            return self.unlock().ok();
+        }
+        let raw = ZeroizingBytes::from_vec(
+            xcr_cli::duress_pin::read_wallet_file(self.wallet.path()).ok()?,
+        );
+        if xcr_sdk::is_encrypted_wallet_bytes(raw.as_slice()) {
+            return None;
+        }
+        drop(raw);
+        self.unlock().ok()
+    }
+
+    /// Unlocks the wallet at most ONCE into zeroizing memory, registers role-strict
+    /// recipient-shield, `.handlepins`, and silent-SOS hooks (matching
+    /// `load_wallet_seed_with_role_zeroizing`), and returns a shared [`UnlockedWalletHandle`].
     pub(crate) fn unlock(&self) -> io::Result<UnlockedWalletHandle> {
         let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.as_ref() {
@@ -542,14 +569,22 @@ impl CliWalletSession {
         let file_leaks_seed = xcr_sdk::keystore_leaks_seed(raw.as_slice(), master_seed.as_bytes());
         drop(raw);
 
-        if !role.is_decoy() {
-            xcr_cli::recipient_shield::register_shield_store(
+        // `DA-C4-03` & `DA-C4-04`: Register role-strict `.copilot` and `.handlepins` stores for
+        // BOTH primary and decoy sessions so decoy unlocks NEVER read, trial-decrypt, or poison
+        // the real wallet's `.copilot` or `.handlepins` sidecars.
+        xcr_cli::recipient_shield::register_shield_store(
+            network_seed.as_bytes(),
+            xcr_cli::recipient_shield::cli_co_pilot_path_for_role(
+                self.wallet.path(),
                 network_seed.as_bytes(),
-                xcr_cli::recipient_shield::cli_co_pilot_path_for(
-                    self.wallet.path(),
-                    network_seed.as_bytes(),
-                ),
-            );
+                role,
+            ),
+        );
+        xcr_cli::handles::register_handle_pin_wallet(
+            network_seed.as_bytes(),
+            xcr_cli::handles::handle_pins_anchor_for_role(self.wallet.path(), role),
+        );
+        if !role.is_decoy() {
             xcr_cli::key_change::register_active_account_wallet_for_network(
                 network_seed.as_bytes(),
                 self.wallet.path().to_path_buf(),
@@ -575,7 +610,7 @@ impl CliWalletSession {
 
     /// Computes [`xcr_cli::SeedCheck`] using the cached single-unlock session (`[S5-H5]`).
     pub(crate) fn seed_check(&self) -> io::Result<xcr_cli::SeedCheck> {
-        Ok(self.unlock()?.seed_check())
+        Ok(self.unlock()?.seed_check(self.wallet.path()))
     }
 }
 
@@ -883,6 +918,103 @@ mod tests {
         }
 
         if let Some(p) = decoy.parent() {
+            let _ = fs::remove_dir_all(p);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_seed_check_honors_rotated_binding_and_read_only_never_prompts() {
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_session_polish_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        xcr_secrets::create_owner_only_dir(&dir).unwrap();
+        let wallet_path = dir.join("owner.wallet");
+
+        // Build dual-slot wallet with primary passphrase + decoy PIN.
+        let primary_seed = xcr_sdk::new_master_seed();
+        let primary_wf = WalletFile::with_passphrase(
+            &wallet_path,
+            ZeroizingPassphrase::from("primary-pass-polish"),
+        );
+        xcr_cli::save_wallet_seed(&primary_wf, &primary_seed).unwrap();
+        let decoy_master = xcr_cli::duress_pin::set_duress_pin(
+            &wallet_path,
+            "primary-pass-polish",
+            "87654321",
+            None,
+        )
+        .unwrap();
+
+        // Write a rotated canonical account binding beside `owner.wallet`.
+        let rotated_acct = Address::from_bytes([0x5A; 32]);
+        let rec = xcr_crypto::custody_codecs::sidecars::AccountBindingRecord {
+            account_address: rotated_acct,
+            active_scheme: SignatureScheme::SlhDsa256s,
+            generation: 2,
+        };
+        let encoded = xcr_crypto::custody_codecs::sidecars::encode_account_binding(&rec).unwrap();
+        let binding_path =
+            xcr_cli::SidecarKind::AccountBinding.path_for(&wallet_path, xcr_cli::cli_network());
+        xcr_secrets::write_owner_only_file(&binding_path, &encoded).unwrap();
+
+        // 1. Primary `seed_check()` honors the rotated canonical account address.
+        let primary_sess = CliWalletSession::new(primary_wf);
+        let primary_chk = primary_sess.seed_check().unwrap();
+        assert_eq!(primary_chk.address, rotated_acct);
+
+        // 2. Decoy `seed_check()` stays strictly isolated to the unrotated decoy address and
+        //    registers role-strict isolated `.copilot` path (never `<wallet>.copilot`).
+        let decoy_wf =
+            WalletFile::with_passphrase(&wallet_path, ZeroizingPassphrase::from("87654321"));
+        let decoy_sess = CliWalletSession::new(decoy_wf);
+        let decoy_handle = decoy_sess.unlock().unwrap();
+        let decoy_net =
+            xcr_sdk::wallet_keys::network_seed_zeroizing(&decoy_master, xcr_cli::cli_network());
+        let expected_decoy_addr = xcr_sdk::account_keypair(decoy_net.as_bytes()).address();
+        let decoy_chk = decoy_sess.seed_check().unwrap();
+        assert_eq!(decoy_chk.address, expected_decoy_addr);
+        assert_ne!(decoy_chk.address, rotated_acct);
+        let registered_copilot =
+            xcr_cli::recipient_shield::shield_store(decoy_handle.network_seed()).unwrap();
+        assert!(
+            !registered_copilot.starts_with(&dir),
+            "DA-C4-03: decoy shield store must stay isolated outside wallet_dir, got {registered_copilot:?}"
+        );
+
+        // 3. `try_unlock_without_prompt()` on an interactive `WalletFile::asking` encrypted wallet
+        //    returns `None` with ZERO terminal prompt invocations!
+        let prompt_calls = Arc::new(AtomicUsize::new(0));
+        let prompt_counter = Arc::clone(&prompt_calls);
+        let asking_wf = WalletFile::asking(
+            &wallet_path,
+            Arc::new(move |_| {
+                prompt_counter.fetch_add(1, Ordering::SeqCst);
+                Ok(ZeroizingPassphrase::from("primary-pass-polish"))
+            }),
+        );
+        let asking_sess = CliWalletSession::new(asking_wf);
+        assert!(asking_sess.try_unlock_without_prompt().is_none());
+        assert_eq!(
+            prompt_calls.load(Ordering::SeqCst),
+            0,
+            "read-only query must NEVER prompt for passphrase on an un-unlocked encrypted wallet"
+        );
+        // Once explicitly unlocked, `try_unlock_without_prompt()` returns the cached handle with
+        // zero extra prompts.
+        assert!(asking_sess.unlock().is_ok());
+        assert_eq!(prompt_calls.load(Ordering::SeqCst), 1);
+        assert!(asking_sess.try_unlock_without_prompt().is_some());
+        assert_eq!(prompt_calls.load(Ordering::SeqCst), 1);
+
+        let decoy_pin_anchor = xcr_cli::handle_pins_anchor_for_role(&wallet_path, SlotRole::Decoy);
+        if let Some(p) = decoy_pin_anchor.parent() {
+            let _ = fs::remove_dir_all(p);
+        }
+        if let Some(p) = registered_copilot.parent() {
             let _ = fs::remove_dir_all(p);
         }
         let _ = fs::remove_dir_all(&dir);

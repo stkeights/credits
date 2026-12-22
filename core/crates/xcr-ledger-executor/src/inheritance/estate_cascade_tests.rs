@@ -168,7 +168,12 @@ impl Estate {
 
     /// The heir claims their stealth output into an Account of their own, through the node's
     /// handler, at a seal that reserved what the output holds.
-    fn stealth_claim(&mut self, heir: &StealthKeypair, idx: usize, account_seed: u8) -> bool {
+    fn stealth_claim_with_fee(
+        &mut self,
+        heir: &StealthKeypair,
+        idx: usize,
+        account_seed: u8,
+    ) -> (bool, Amount) {
         let (dest, stealth_tweak) = self.stealth_dest(heir, idx);
         let claimant = Keypair::from_seed(
             SignatureScheme::HybridSchnorr25519MlDsa65,
@@ -189,6 +194,9 @@ impl Estate {
                 )
                 .to_bytes(),
         };
+        let rules = crate::test_genesis_rules();
+        let expected_fee =
+            xcr_state_transition::weight_min_fee(&req, &xcr_state_transition::Ctx::new(&rules, 0));
         let mut reserved = BTreeMap::from([(dest, self.utxo(&dest))]);
         let mut fees = 0i128;
         let (_, mutated, _) = crate::account_ops::execute_account_rpc(
@@ -197,14 +205,18 @@ impl Estate {
             &mut self.ledger,
             &mut self.anns,
             &mut fees,
-            &crate::test_genesis_rules(),
+            &rules,
             NetworkProfile::LocalDevnet,
             Some(&mut reserved),
             0,
         )
         .unwrap()
         .unwrap();
-        mutated
+        (mutated, expected_fee)
+    }
+
+    fn stealth_claim(&mut self, heir: &StealthKeypair, idx: usize, account_seed: u8) -> bool {
+        self.stealth_claim_with_fee(heir, idx, account_seed).0
     }
 
     /// The charity claims a held payment through the node's handler.
@@ -364,15 +376,15 @@ fn unclaimed_estate_shares_go_to_the_heirs_who_claimed_when_the_window_closes() 
     // The friend's keys, if found, still take what the stranger sent, under the claim's own
     // nullifier.
     let friend = e.friend.clone();
-    assert!(e.stealth_claim(&friend, 1, 0x92));
+    let (claimed, claim_fee) = e.stealth_claim_with_fee(&friend, 1, 0x92);
+    assert!(claimed);
+    assert!(claim_fee >= Amount::from_bits(MIN_BASE_FEE_BITS));
     assert!(e.utxo(&friend_dest).is_zero());
     let friend_account =
         Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x92; 32]).address();
     assert_eq!(
         e.ledger.accounts[&friend_account].state.balance,
-        credits(5)
-            .checked_sub(Amount::from_bits(MIN_BASE_FEE_BITS))
-            .unwrap()
+        credits(5).checked_sub(claim_fee).unwrap()
     );
 
     // The escrow survives a restart: release the exclusive WAL lock without running `Estate::drop`.

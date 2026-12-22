@@ -53,10 +53,25 @@ pub struct UndoCode {
 impl UndoCode {
     pub const PREFIX: &'static str = xcr_crypto::COPILOT_UNDO_PREFIX;
 
-    /// The owner signs the cancel of `send_id`.
+    /// The owner signs the cancel of `send_id` using their genesis account key.
     pub fn sign(chain: &ChainDomain, owner_seed: &[u8; 32], send_id: &Hash32) -> Self {
-        let (sender, sender_pubkey, _, sig) =
-            sign_cancellable_send_cancel(chain, owner_seed, send_id);
+        let mut kp = crate::wallet_keys::account_keypair(owner_seed);
+        let sender = kp.address();
+        Self::sign_with_keypair(chain, sender, &mut kp, send_id)
+    }
+
+    /// The owner signs the cancel of `send_id` using an explicit canonical `sender` address and
+    /// active signing keypair `kp` (supporting rotated `SLH-DSA-256s`, `HybridMlDsa87`, `SlhDsa`,
+    /// and Genesis `Hybrid65` accounts; `DA-C4-05`).
+    pub fn sign_with_keypair(
+        chain: &ChainDomain,
+        sender: Address,
+        kp: &mut xcr_crypto::Keypair,
+        send_id: &Hash32,
+    ) -> Self {
+        let digest = cancellable_send_cancel_id(chain, send_id, &sender);
+        let sender_pubkey = kp.public_key();
+        let sig = crate::wallet_keys::sign_self_contained(kp, digest.as_bytes());
         Self {
             send_id: *send_id,
             sender,
@@ -65,10 +80,22 @@ impl UndoCode {
         }
     }
 
-    /// True if the code is the sender's own signature over the cancel of `send_id`: what a node
-    /// checks before it cancels.
+    /// True if the code is the sender's own signature over the cancel of `send_id` (stateless,
+    /// unrotated accounts).
     pub fn verify(&self, chain: &ChainDomain) -> bool {
-        crate::verify_gift_or_burn_sig(
+        self.verify_in(&xcr_contracts::key_rotation::NotRotated, chain)
+    }
+
+    /// [`Self::verify`], checking the sender's active key against ledger `keys` (supporting
+    /// rotated `SLH-DSA-256s`, `HybridMlDsa87`, `SlhDsa`, and `HybridMultisig` accounts;
+    /// `DA-C4-05`).
+    pub fn verify_in(
+        &self,
+        keys: &dyn xcr_contracts::key_rotation::AccountKeys,
+        chain: &ChainDomain,
+    ) -> bool {
+        xcr_contracts::held_payments::verify_gift_or_burn_sig_in(
+            keys,
             &self.sender_pubkey,
             &self.sender,
             &cancellable_send_cancel_id(chain, &self.send_id, &self.sender),

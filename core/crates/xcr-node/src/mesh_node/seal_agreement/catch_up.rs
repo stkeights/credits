@@ -204,8 +204,8 @@ impl NodeState {
                         .consensus
                         .validator_bundles
                         .get(&addr)
-                        .or_else(|| self.durability.seal_chain.bundles.get(&addr))
                         .cloned()
+                        .or_else(|| self.durability.seal_chain.get_bundle(&addr))
                     {
                         let msg = P2pMessage::ValidatorKeyBundle { bundle };
                         if !self.peers.p2p_request_budget.allow_response_bytes(
@@ -502,9 +502,22 @@ impl NodeState {
             }
             return Ok(Flow::Continue);
         };
-        let mut bundles = self.durability.seal_chain.bundles.clone();
+        let mut bundles = self
+            .durability
+            .seal_chain
+            .bundles_for_links(std::iter::once(&link));
         for (address, bundle) in &self.consensus.validator_bundles {
             bundles.entry(*address).or_insert_with(|| bundle.clone());
+        }
+        // Also ensure tip's committee members' bundles are included for verifying `link`.
+        if let Some(committee) = tip.committee.as_ref() {
+            for m in committee.members() {
+                if !bundles.contains_key(&m.address)
+                    && let Some(b) = self.durability.seal_chain.get_bundle(&m.address)
+                {
+                    bundles.insert(m.address, b);
+                }
+            }
         }
         let expected_pin = self
             .config

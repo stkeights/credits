@@ -251,6 +251,7 @@ pub fn run_all_decoder_fuzz_campaigns(seed: u64, iterations: usize) -> usize {
     fuzz_wal_and_raid6_ecc_mutations(&mut rng);
     fuzz_btc_genesis_and_stark_headers(&mut rng);
     let _ = hostile_codecs::run_phase51_offline_fuzz_campaigns(&mut rng);
+    let _ = hostile_codecs::run_da_c5_tg2_hostile_codec_fuzz_campaigns(&mut rng);
 
     exercised
 }
@@ -835,10 +836,13 @@ pub fn run_byzantine_adversary_simulation() -> ByzantineAuditReport {
 
 mod hostile_codecs;
 pub use hostile_codecs::{
-    fuzz_credscript_hostile_and_duplicate_threshold_keys, fuzz_fragment_reassembler_state_machine,
-    fuzz_inspect_result_c17_and_error_clamped, fuzz_keystore_and_custody_codecs,
+    fuzz_credscript_hostile_and_duplicate_threshold_keys, fuzz_discovery_wire_and_alt_wire_codecs,
+    fuzz_fragment_reassembler_state_machine, fuzz_inspect_result_c17_and_error_clamped,
+    fuzz_keystore_and_custody_codecs, fuzz_omr_compressed_dk_and_xomi_codecs,
     fuzz_stark_valid_proof_mutations_reject_in_verify, fuzz_stealth_v3_and_v4_codecs,
-    run_phase51_offline_fuzz_campaigns, run_protocol_hardening_fuzz_campaigns,
+    fuzz_sync_item_tags_21_22_and_xcrcww01, fuzz_wal_era_compaction_fast_frozen_and_backup_tree384,
+    run_da_c5_tg2_hostile_codec_fuzz_campaigns, run_phase51_offline_fuzz_campaigns,
+    run_protocol_hardening_fuzz_campaigns,
 };
 
 mod release_probe;
@@ -852,6 +856,13 @@ mod tests {
     fn fuzz_all_wire_crypto_and_zk_decoders_zero_panics() {
         let count = run_all_decoder_fuzz_campaigns(0xc0ff_ee20_2611_2701, 2_500);
         assert_eq!(count, 2_500);
+    }
+
+    #[test]
+    fn fuzz_da_c5_tg2_omr_sync_discovery_alt_and_wal_codecs_zero_panics() {
+        let mut rng = DeterministicRng::new(0xda0c_5792_2026_1221);
+        let ops = run_da_c5_tg2_hostile_codec_fuzz_campaigns(&mut rng);
+        assert!(ops >= 3_500);
     }
 
     #[test]

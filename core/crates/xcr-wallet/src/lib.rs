@@ -181,11 +181,12 @@ pub use inheritance::{
 };
 pub use invoices::*;
 pub use key_change::{
-    account_binding_path_for_network, active_account_for_wallet,
+    MapAccountKeys, SingleAccountKeys, account_binding_path_for_network, active_account_for_wallet,
     active_account_for_wallet_on_network, cli_active_account_address, cli_replace_escape_key,
     cli_replace_escape_key_shake256, cli_replace_escape_key_with_suite,
     load_any_rotated_account_binding_for_network, register_active_account_wallet,
     register_active_account_wallet_for_network, resolve_active_account_for_seed,
+    rpc_account_keys_for,
 };
 pub use lanes::*;
 pub use metered_cheques::*;

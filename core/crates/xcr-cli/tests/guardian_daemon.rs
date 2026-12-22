@@ -159,7 +159,8 @@ fn restored_wallet_registers_a_fresh_guardian_key_and_signs_again() {
     let (laptop, restored) = (dir.join("laptop"), dir.join("restored-phone"));
     let t = now();
 
-    // The laptop registers the account's first guardian key: in force at once.
+    // 1. Legacy 1,024-leaf WOTS+ path (`GuardianAction::RegisterLegacyWots`): in force at once
+    //    with `signatures_left == 1_024`, refuses signing on a restored device without counter.
     let mut lv = GuardianView::default();
     xcr_cli::guardian::run(
         GuardianAction::Refresh,
@@ -169,7 +170,7 @@ fn restored_wallet_registers_a_fresh_guardian_key_and_signs_again() {
     .unwrap();
     assert_eq!(lv.status, GuardianStatus::NoneRegistered);
     xcr_cli::guardian::run(
-        GuardianAction::RegisterFresh,
+        GuardianAction::RegisterLegacyWots,
         &ctx(seed, node, &laptop, t),
         &mut lv,
     )
@@ -229,9 +230,10 @@ fn restored_wallet_registers_a_fresh_guardian_key_and_signs_again() {
         "{forged:?}"
     );
 
-    // The phone registers a fresh key with the account key. It waits a day; the laptop sees a
-    // key it didn't make waiting, and its own key still signs meanwhile.
-    xcr_cli::guardian::run(GuardianAction::RegisterFresh, &phone, &mut rv).unwrap();
+    // 2. The phone registers a fresh per-device WOTS+ guardian (`GuardianAction::RegisterLegacyWots`)
+    //    signed by the account key. It waits a day; the laptop sees a key it didn't make waiting
+    //    (`WaitingFromElsewhere`), and its own Gen-1 WOTS+ key still signs meanwhile.
+    xcr_cli::guardian::run(GuardianAction::RegisterLegacyWots, &phone, &mut rv).unwrap();
     let GuardianStatus::WaitingForThisDevice {
         generation: 2,
         active_from_unix,
@@ -259,25 +261,103 @@ fn restored_wallet_registers_a_fresh_guardian_key_and_signs_again() {
         &old
     ));
 
-    // A day later the phone's key is in force and signs; the laptop's no longer counts.
+    // A day later the phone's Gen-2 WOTS+ key is in force and signs; the laptop's retired Gen-1
+    // WOTS+ key no longer counts.
     let later = active_from_unix + 1;
     let phone_later = ctx(seed, node, &restored, later);
     xcr_cli::guardian::run(GuardianAction::Refresh, &phone_later, &mut rv).unwrap();
     assert!(matches!(
         rv.status,
-        GuardianStatus::Ready { generation: 2, .. }
+        GuardianStatus::Ready {
+            generation: 2,
+            signatures_left: 1_024,
+        }
     ));
-    let new = authorize_vault_recovery(&phone_later, b"recover vault #4").unwrap();
+    let gen2_sig = authorize_vault_recovery(&phone_later, b"recover vault #4").unwrap();
     assert!(verify_guardian_authorization(
         &record,
         later,
         b"recover vault #4",
-        &new
+        &gen2_sig
     ));
     assert!(!verify_guardian_authorization(
         &record,
         later,
         b"recover vault #3",
         &old
+    ));
+
+    // 3. Default stateless PQ `SLH-DSA-256s` guardian (`C-30a`, unlimited `signatures_left ==
+    //    u32::MAX`) + proactive zero-gap rotation at live wall-clock `t`: because stateless PQ
+    //    guardian keys are derived deterministically from the wallet seed, BOTH devices recognize
+    //    Gen 1 (`Ready`) and Gen 2 (`WaitingForThisDevice` during the 24h overlap, then `Ready`)!
+    let seed2_raw = [0xC5; 32];
+    let _ = cli_init_wallet(&WalletFile::new(dir.join("w2.wallet")), seed2_raw, node).unwrap();
+    let seed2 = xcr_cli::cli_keys_seed(&seed2_raw);
+    let (laptop2, phone2) = (dir.join("laptop2"), dir.join("phone2"));
+    let t2 = now();
+    let mut pv2 = GuardianView::default();
+    let mut lv2 = GuardianView::default();
+    let phone2_ctx = ctx(seed2, node, &phone2, t2);
+    xcr_cli::guardian::run(GuardianAction::RegisterFresh, &phone2_ctx, &mut pv2).unwrap();
+    assert!(matches!(
+        pv2.status,
+        GuardianStatus::Ready {
+            generation: 1,
+            signatures_left: u32::MAX,
+        }
+    ));
+    let slh_gen1_record = pv2.record.unwrap();
+    let slh_gen1_sig = authorize_vault_recovery(&phone2_ctx, b"recover vault #5").unwrap();
+    assert!(verify_guardian_authorization(
+        &slh_gen1_record,
+        t2,
+        b"recover vault #5",
+        &slh_gen1_sig
+    ));
+
+    // Proactive zero-gap rotation while `Ready`: Gen 2 waits 24h on BOTH devices while Gen 1
+    // continues signing seamlessly during the overlap window!
+    xcr_cli::guardian::run(GuardianAction::RotateProactive, &phone2_ctx, &mut pv2).unwrap();
+    let GuardianStatus::WaitingForThisDevice {
+        generation: 2,
+        active_from_unix: slh_active_from,
+    } = pv2.status
+    else {
+        panic!("{:?}", pv2.status)
+    };
+    xcr_cli::guardian::run(
+        GuardianAction::Refresh,
+        &ctx(seed2, node, &laptop2, t2),
+        &mut lv2,
+    )
+    .unwrap();
+    assert!(matches!(
+        lv2.status,
+        GuardianStatus::WaitingForThisDevice { generation: 2, .. }
+    ));
+    let slh_gen2_record = pv2.record.unwrap();
+    let after_slh = slh_active_from + 1;
+    let phone2_after = ctx(seed2, node, &phone2, after_slh);
+    xcr_cli::guardian::run(GuardianAction::Refresh, &phone2_after, &mut pv2).unwrap();
+    assert!(matches!(
+        pv2.status,
+        GuardianStatus::Ready {
+            generation: 2,
+            signatures_left: u32::MAX,
+        }
+    ));
+    let slh_gen2_sig = authorize_vault_recovery(&phone2_after, b"recover vault #6").unwrap();
+    assert!(verify_guardian_authorization(
+        &slh_gen2_record,
+        after_slh,
+        b"recover vault #6",
+        &slh_gen2_sig
+    ));
+    assert!(!verify_guardian_authorization(
+        &slh_gen2_record,
+        after_slh,
+        b"recover vault #5",
+        &slh_gen1_sig
     ));
 }

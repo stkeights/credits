@@ -1084,11 +1084,11 @@ pub(crate) fn send_compact_fast_payment_for_binding_inner(
     Ok(resp)
 }
 
-/// Resolves a full `Address`: `address:…` text, raw 64-hex, or a registered `@handle.xcr`
+/// Resolves a full `Address`: checksummed `address:…` text or a registered `@handle.xcr`
 /// protected by Trust-On-First-Use (`TOFU`) handle key pinning (`16 H-02`).
 ///
-/// Refuses ambiguous short hex prefixes (never delegates address resolution to untrusted remote
-/// `InspectQuery` prefix lookups).
+/// Refuses unchecksummed raw 64-hex and ambiguous short hex prefixes (never delegates address
+/// resolution to untrusted remote `InspectQuery` prefix lookups).
 pub fn cli_resolve_account_address(addr_str: &str, node_addr: SocketAddr) -> io::Result<Address> {
     cli_resolve_account_address_inner(None, None, addr_str, node_addr)
 }
@@ -1123,7 +1123,7 @@ fn cli_resolve_account_address_inner(
     if xcr_crypto::is_node_address_text(trimmed) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "that identifies a node, so it can't be paid. Pay an address:… string (or raw 64 hex)",
+            "that identifies a node, so it can't be paid. Pay a checksummed address:… string or @handle.xcr",
         ));
     }
     if let Some(addr) = xcr_crypto::parse_payable_address(trimmed) {
@@ -1189,7 +1189,7 @@ fn cli_resolve_account_address_inner(
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "could not resolve full account address `{trimmed}` (use full `address:…`, 64-hex, or `@handle.xcr`; ambiguous short hex prefixes are refused)"
+            "could not resolve full account address `{trimmed}` (use checksummed `address:…` or `@handle.xcr`; unchecksummed raw hex and ambiguous short prefixes are refused)"
         ),
     ))
 }

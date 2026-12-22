@@ -62,7 +62,10 @@ use xcr_sdk::cancellable_sends::{
 use xcr_sdk::{EncryptedActivityLog, hex_decode_array, hex_encode};
 
 use crate::DEFAULT_RPC_TIMEOUT;
-use crate::community::{held_payment_recipient, is_on_chain};
+use crate::community::{
+    held_payment_recipient, held_payment_recipient_for_seed, held_payment_recipient_for_wallet,
+    is_on_chain,
+};
 use crate::helpers::{active_account_for_seed, build_weight_fee_request};
 
 pub use xcr_sdk::cancellable_sends::{
@@ -101,8 +104,8 @@ pub fn parse_window(text: &str) -> Option<u64> {
     n.checked_mul(mult).filter(|&s| s > 0)
 }
 
-/// Resolves who a cancellable send goes to: a public payable address (`address:…` or 64 hex) or an @handle.
-/// A private `address/private:` address can't take one: the network must know who it settles to.
+/// Resolves who a cancellable send goes to: a public payable address (`address:…`) or an @handle.
+/// A private `address/private:` address can't take one: the network has to know who it settles to.
 pub fn cancellable_recipient(text: &str, node_addr: SocketAddr) -> io::Result<Address> {
     let t = text.trim();
     if t.starts_with("address/private:") || t.starts_with("xcrsid") {
@@ -111,6 +114,37 @@ pub fn cancellable_recipient(text: &str, node_addr: SocketAddr) -> io::Result<Ad
         ));
     }
     held_payment_recipient(t, node_addr)
+}
+
+/// Seed-scoped variant of [`cancellable_recipient`] enforcing role-isolated `.handlepins` TOFU
+/// storage (`DA-C4-04`).
+pub fn cancellable_recipient_for_seed(
+    seed: &[u8; 32],
+    text: &str,
+    node_addr: SocketAddr,
+) -> io::Result<Address> {
+    let t = text.trim();
+    if t.starts_with("address/private:") || t.starts_with("xcrsid") {
+        return Err(invalid(
+            "A cancellable send needs the recipient's public address or @handle, not a private address: the network has to know who it settles to.",
+        ));
+    }
+    held_payment_recipient_for_seed(seed, None, t, node_addr)
+}
+
+/// Wallet-scoped variant of [`cancellable_recipient`] (`DA-C4-04`).
+pub fn cancellable_recipient_for_wallet(
+    wallet_path: Option<&Path>,
+    text: &str,
+    node_addr: SocketAddr,
+) -> io::Result<Address> {
+    let t = text.trim();
+    if t.starts_with("address/private:") || t.starts_with("xcrsid") {
+        return Err(invalid(
+            "A cancellable send needs the recipient's public address or @handle, not a private address: the network has to know who it settles to.",
+        ));
+    }
+    held_payment_recipient_for_wallet(wallet_path, t, node_addr)
 }
 
 /// Signs and submits a send of `amount` to `recipient` that this wallet can cancel for

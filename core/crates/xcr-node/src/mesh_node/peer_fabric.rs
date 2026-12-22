@@ -55,7 +55,9 @@ use super::anchors::AnchorSet;
 use super::client_rpc::send_rpc_reply_limited;
 use super::dandelion_relay;
 use super::gossip_outbox::GossipOutbox;
-use super::peers::{EstablishedPeer, PeerAdmissionTable, PendingHandshakeV4};
+use super::peers::{
+    CachedV4ResponderAuth, EstablishedPeer, PeerAdmissionTable, PendingHandshakeV4,
+};
 use super::rate_limits::{P2pRequestBudget, RpcRateLimiter};
 use super::state_sync_client::InFlightWanSync;
 
@@ -98,6 +100,11 @@ pub(super) struct PeerFabric {
     /// Outbound agile Handshake V4 (`SLH-DSA-256s` / `ML-KEM-1024` / `ML-KEM-768`) handshakes in
     /// flight (`Item 10`, `RB3-MED-02`).
     pub(super) pending_handshakes_v4: BTreeMap<SocketAddr, PendingHandshakeV4>,
+    /// Bounded cache (`<= MAX_V4_RESPONDER_AUTH_CACHE`) of recently emitted V4 Flight-4
+    /// `ResponderAuth` payloads keyed by canonical peer socket so duplicate Flight-3
+    /// retransmissions under packet loss recover in `O(1)` without re-signing or 600s blacklists
+    /// (`C3`).
+    pub(super) v4_responder_auth_cache: BTreeMap<SocketAddr, CachedV4ResponderAuth>,
     /// Verified committee/validator address bound to an established Handshake V4 session whose
     /// transport identity uses an agile post-lattice key (`SLH-DSA-256s` / `HybridMlDsa87`,
     /// `RB3-MED-02`), preserving committee eviction protection and priority queueing.
@@ -116,7 +123,6 @@ pub(super) struct PeerFabric {
     pub(super) dht: KademliaRoutingTable,
     pub(super) kademlia_driver: xcr_p2p::KademliaQueryDriver,
     pub(super) endpoint_store: xcr_p2p::PeerEndpointStore,
-    pub(super) committee_endpoints: BTreeMap<Address, xcr_p2p::PeerEndpointRecord>,
     pub(super) endpoint_publish_seq: u64,
     pub(super) last_endpoint_publish: Option<Instant>,
     pub(super) last_kademlia_prune: Option<Instant>,

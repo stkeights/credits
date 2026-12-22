@@ -395,10 +395,9 @@ pub(crate) fn cmd_escape_policy_plan(opts: &CliOpts) {
 
     let account = if !opts.address_arg.trim().is_empty() {
         let role = opts
-            .wallet_path
-            .exists()
-            .then(|| opts.unlock_wallet().ok().map(|u| u.role()))
-            .flatten();
+            .wallet_session
+            .try_unlock_without_prompt()
+            .map(|u| u.role());
         let pin_anchor = key_change_handle_pins_anchor(opts.wallet_path.path(), role);
         opts.call_rpc(|peer| {
             xcr_cli::cli_resolve_account_address_for_wallet(
@@ -472,13 +471,14 @@ pub(crate) fn cmd_key_record(opts: &CliOpts) {
             Some(unlocked.role()),
         )
     } else {
-        // `HI-30`: Unlock BEFORE resolving `--address` so `@handle.xcr` resolution routes through
-        // `handle_pins_anchor_for_role` and never touches primary `.handlepins` under duress.
+        // `HI-30`: Reuse any non-prompting/cached unlock role BEFORE resolving `--address` so
+        // `@handle.xcr` resolution routes through `handle_pins_anchor_for_role` (failing closed
+        // into isolated scratch storage for un-unlocked encrypted wallets or Decoy sessions, and
+        // never interrupting read-only `key-record --address @handle` with a passphrase prompt).
         let role = opts
-            .wallet_path
-            .exists()
-            .then(|| opts.unlock_wallet().ok().map(|u| u.role()))
-            .flatten();
+            .wallet_session
+            .try_unlock_without_prompt()
+            .map(|u| u.role());
         let pin_anchor = key_change_handle_pins_anchor(opts.wallet_path.path(), role);
         let acct = opts
             .call_rpc(|peer| {

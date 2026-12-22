@@ -141,6 +141,12 @@ impl NodeState {
                 self.consensus.active_epoch,
                 &self.consensus.active_epoch_seed,
             );
+            let current_committee = self
+                .consensus
+                .committee
+                .as_ref()
+                .filter(|c| c.epoch == self.consensus.active_epoch);
+            let eligible_relays = self.eligible_edge_relays_for_epoch(self.consensus.active_epoch);
             let outcome = judge_proposed_seal(
                 &self.config.rules,
                 self.consensus.active_epoch,
@@ -167,6 +173,8 @@ impl NodeState {
                 expected_prev_root,
                 None,
                 None,
+                current_committee,
+                eligible_relays.as_ref(),
             );
             let judged = outcome.verdict;
             let relay_commitments = body.verified.dag.edge_relay_commitments();
@@ -372,7 +380,13 @@ impl NodeState {
         let defer_for_round =
             (!state.started || proposal.round > state.engine.round()) && !decided_on_it;
         let id = proposal.seal_id;
-        let needs_body = !state.bodies.contains_key(&id) && !state.rejected.contains(&id);
+        // [DA-C3 F-09]: Ignore `state.rejected` when determining `needs_body` — ONLY an already-
+        // verified body in `state.bodies` satisfies `!needs_body`. If a proposal's `seal_id` was
+        // previously rejected, never defer or relay unverified incoming wire fields!
+        if state.rejected.contains(&id) {
+            return Ok(Flow::Continue);
+        }
+        let needs_body = !state.bodies.contains_key(&id);
         if needs_body && !defer_for_round {
             // One seal per round is examined, plus whichever seal the committee has decided
             // on. A second, different seal from a round's proposer is only evidence against it.
@@ -546,49 +560,47 @@ impl NodeState {
                 );
             }
         } else if defer_for_round {
+            // [DA-C3 F-09]: Reconstruct the deferred proposal strictly from the locally verified
+            // `state.bodies[&id].message()`, NEVER trusting unverified incoming wire fields!
             if let Some(state) = self.consensus.seal.round.as_mut()
                 && state.deferred_proposals.len()
                     <= xcr_consensus::MAX_PROPOSAL_ROUNDS_AHEAD as usize + 1
+                && let Some(body) = state.bodies.get(&id)
             {
-                state.deferred_proposals.entry(proposal.round).or_insert((
-                    src,
-                    P2pMessage::SealProposal {
-                        proposal,
-                        time_unix,
-                        settled_fees,
-                        shares,
-                        ops,
-                        reserves,
-                        next_epoch_seed,
-                        next_committee_root,
-                        endurance_after,
-                    },
-                ));
+                let mut verified_msg = body.message();
+                if let P2pMessage::SealProposal {
+                    proposal: ref mut p,
+                    ..
+                } = verified_msg
+                {
+                    *p = proposal.clone();
+                }
+                state
+                    .deferred_proposals
+                    .entry(proposal.round)
+                    .or_insert((src, verified_msg));
             }
             return Ok(Flow::Continue);
         }
-        let relay = self
-            .consensus
-            .seal
-            .round
-            .as_mut()
-            .is_some_and(|state| state.relayed.insert((proposal.round, id)))
-            && !decided_on_it;
-        if relay {
-            self.relay_seal(
-                Some(src),
-                &P2pMessage::SealProposal {
-                    proposal: proposal.clone(),
-                    time_unix,
-                    settled_fees,
-                    shares,
-                    ops,
-                    reserves,
-                    next_epoch_seed,
-                    next_committee_root,
-                    endurance_after,
-                },
-            );
+        // [DA-C3 F-09]: Relay strictly from verified `state.bodies[&id].message()` (with this
+        // round's verified `proposal` header), NEVER relaying raw unverified incoming fields!
+        let verified_relay_msg = self.consensus.seal.round.as_mut().and_then(|state| {
+            let body = state.bodies.get(&id)?;
+            if decided_on_it || !state.relayed.insert((proposal.round, id)) {
+                return None;
+            }
+            let mut msg = body.message();
+            if let P2pMessage::SealProposal {
+                proposal: ref mut p,
+                ..
+            } = msg
+            {
+                *p = proposal.clone();
+            }
+            Some(msg)
+        });
+        if let Some(relay_msg) = verified_relay_msg {
+            self.relay_seal(Some(src), &relay_msg);
         }
         if decided_on_it {
             if let Some(certificate) = self

@@ -778,7 +778,13 @@ impl NodeState {
             );
             return Ok(Flow::Continue);
         }
-        if !self.admin_received_on_loopback(src)
+        let already_held = req
+            .try_encode()
+            .ok()
+            .map(|enc| xcr_p2p::contract_op_id(&enc))
+            .is_some_and(|id| self.settlement.contract_ops.is_held_eligible(&id));
+        if !already_held
+            && !self.admin_received_on_loopback(src)
             && !account_registration_allowed(src.ip(), Instant::now())
         {
             let _ = self.send_rpc_reply_budgeted(

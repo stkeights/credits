@@ -61,7 +61,7 @@
 
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,7 +71,10 @@ use xcr_crypto::{
     DISK_STATE_RANGE_EMPTY_DOMAIN, DISK_STATE_RANGE_LEAF_DOMAIN, DISK_STATE_RANGE_NODE_DOMAIN,
     Sha3_256, domain_hash,
 };
-use xcr_durable_fs::{open_unique_sibling_tmp, rename_durably, replace_file_durably, sync_dir};
+use xcr_durable_fs::{
+    is_symlink_or_reparse, open_or_create_rw_nofollow, open_regular_nofollow, open_rw_nofollow,
+    open_unique_sibling_tmp, read_regular_nofollow, rename_durably, replace_file_durably, sync_dir,
+};
 use xcr_primitives::Hash32;
 use xcr_state::disk_formats::{
     DiskFormatError, KV_MANIFEST_FILE_NAME, KV_MAX_TAIL_SCAN_BYTES,
@@ -378,10 +381,10 @@ impl TempStagingDiskStateStore {
     pub fn open(dir: impl AsRef<Path>, config: DiskStateStoreConfig) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         if let Ok(meta) = fs::symlink_metadata(&dir) {
-            if meta.file_type().is_symlink() {
+            if matches!(is_symlink_or_reparse(&dir), Ok(true)) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "refusing to open staging DiskStateStore inside symbolic link",
+                    "refusing to open staging DiskStateStore inside symbolic link or reparse point",
                 ));
             }
             if meta.is_dir() {
@@ -498,7 +501,7 @@ impl OpenFileLru {
             }
         }
         // Open outside the cache lock so slow filesystem metadata lookups never stall cache hits.
-        let opened = File::open(path)?;
+        let opened = open_regular_nofollow(path)?;
         let handle = Arc::new(Mutex::new(opened));
         let mut guard = cache.lock().map_err(|_| lock_poisoned())?;
         if let Some(old_ts) = guard.entries.get(&cache_key).map(|(_, ts)| *ts) {
@@ -747,7 +750,7 @@ fn acquire_state_lock(dir: &Path) -> io::Result<File> {
 
 fn manifest_matches_on_disk(dir: &Path, expected: &KvManifest) -> bool {
     let path = manifest_path(dir);
-    let Ok(raw) = fs::read(&path) else {
+    let Ok(raw) = read_regular_nofollow(&path, MAX_MANIFEST_FILE_BYTES) else {
         return false;
     };
     let Ok(decoded) = KvManifest::decode(&raw) else {
@@ -880,83 +883,8 @@ fn has_valid_frame_after(file: &mut File, start_offset: u64, file_len: u64) -> i
     Ok(kv_wal_has_valid_frame_in_tail(&buf))
 }
 
-fn open_wal_options_no_follow(create: bool) -> OpenOptions {
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true);
-    if create {
-        // `LO-06`: Never set `.truncate(true)` here — verify regular non-symlink handle metadata
-        // first, then call `file.set_len(0)?` explicitly on the verified open handle.
-        opts.create(true).truncate(false);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        if create {
-            opts.mode(0o600);
-        }
-        if let Some(nofollow) = xcr_secrets::owner_only::unix_o_nofollow() {
-            opts.custom_flags(nofollow);
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000): refuse following symlinks/junctions.
-        opts.custom_flags(0x0020_0000);
-    }
-    opts
-}
-
-fn verify_regular_non_symlink_handle(path: &Path, file: &File) -> io::Result<()> {
-    let opened = file.metadata()?;
-    if opened.file_type().is_symlink() || !opened.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "refusing to write WAL through symbolic link or non-regular file",
-        ));
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        if (opened.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "refusing to write WAL through Windows reparse point",
-            ));
-        }
-    }
-    let seen = fs::symlink_metadata(path)?;
-    if seen.file_type().is_symlink() || !seen.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "refusing to write WAL through symbolic link",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "WAL path changed while opening",
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn create_fresh_wal(path: &Path) -> io::Result<File> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && (meta.file_type().is_symlink() || !meta.is_file())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "refusing to write WAL through symbolic link or non-regular file",
-        ));
-    }
-    let mut file = open_wal_options_no_follow(true).open(path)?;
-    verify_regular_non_symlink_handle(path, &file)?;
+    let mut file = open_or_create_rw_nofollow(path)?;
     // `LO-06`: Truncate ONLY AFTER verifying the open handle is a regular non-symlink file.
     file.set_len(0)?;
     file.seek(SeekFrom::Start(0))?;
@@ -975,19 +903,21 @@ fn open_and_replay_wal(
     memtable: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     memtable_bytes: &mut usize,
 ) -> io::Result<(File, u64)> {
-    if !path.exists() {
-        let file = create_fresh_wal(path)?;
-        return Ok((file, KV_WAL_MAGIC.len() as u64));
+    match is_symlink_or_reparse(path) {
+        Ok(true) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to open WAL through symbolic link or reparse point",
+            ));
+        }
+        Ok(false) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let file = create_fresh_wal(path)?;
+            return Ok((file, KV_WAL_MAGIC.len() as u64));
+        }
+        Err(e) => return Err(e),
     }
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "refusing to open WAL through symbolic link",
-        ));
-    }
-    let mut file = open_wal_options_no_follow(false).open(path)?;
+    let mut file = open_rw_nofollow(path)?;
     let file_len = file.metadata()?.len();
     if file_len < KV_WAL_MAGIC.len() as u64 {
         return Err(invalid_data("WAL file shorter than header magic"));
@@ -1030,7 +960,14 @@ fn open_and_replay_wal(
         file.read_exact(&mut payload)?;
         let expected = kv_wal_frame_checksum(payload_len, &payload);
         if hdr[4..KV_WAL_FRAME_HEADER_BYTES] != expected {
-            if frame_end < file_len {
+            // `DA-C1-2`: Before failing closed on a bad checksum when `frame_end < file_len`
+            // (for example, a pre-allocated `[0u8; 4096]` zero page or a torn EOF frame > 36 B
+            // where `payload_len` decoded smaller than the remaining bytes), verify whether any
+            // valid checksummed WAL frame follows `offset`. If none follows within the bounded
+            // torn-tail scan window, truncate the uncommitted EOF tail cleanly; if a valid frame
+            // DOES follow (mid-log corruption) or the tail exceeds `KV_MAX_TAIL_SCAN_BYTES`,
+            // fail closed.
+            if frame_end < file_len && has_valid_frame_after(&mut file, offset, file_len)? {
                 return Err(invalid_data(format!(
                     "corrupt mid-file WAL frame checksum at offset {offset}"
                 )));
@@ -1928,7 +1865,7 @@ impl SstTable {
     }
 
     fn open_inner(path: PathBuf, id: u64, verify_full_file: bool) -> io::Result<Self> {
-        let mut file = File::open(&path)?;
+        let mut file = open_regular_nofollow(&path)?;
         let file_bytes = file.metadata()?.len();
         if file_bytes < 48 {
             return Err(invalid_data(format!(
@@ -1984,7 +1921,7 @@ impl SstTable {
     /// Stream-verifies the full-file SHA3-256 checksum of this SSTable using a transient file
     /// handle so scrubbing never evicts hot working-set FDs from [`OpenFileLru`] (`S3-09`).
     fn verify_full_file_checksum(&self) -> io::Result<()> {
-        let mut file = File::open(&self.path)?;
+        let mut file = open_regular_nofollow(&self.path)?;
         let actual_len = file.metadata()?.len();
         if actual_len != self.file_bytes {
             return Err(invalid_data(format!(
@@ -2921,29 +2858,41 @@ impl DiskStateStore {
         cache_config: DiskStateStoreCacheConfig,
     ) -> io::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
+        if matches!(is_symlink_or_reparse(&dir), Ok(true)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to open DiskStateStore through symbolic link or reparse point",
+            ));
+        }
         fs::create_dir_all(&dir)?;
         let dir_lock = acquire_state_lock(&dir)?;
         let leveled = leveled.normalized();
         let cache_config = cache_config.normalized();
 
         let mpath = manifest_path(&dir);
-        let manifest = if mpath.exists() {
-            let mlen = fs::metadata(&mpath)?.len();
-            if mlen > MAX_MANIFEST_FILE_BYTES {
-                return Err(invalid_data("MANIFEST file exceeds maximum size"));
+        let manifest = match is_symlink_or_reparse(&mpath) {
+            Ok(true) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to open MANIFEST through symbolic link or reparse point",
+                ));
             }
-            let raw = fs::read(&mpath)?;
-            KvManifest::decode(&raw).map_err(disk_format_err)?
-        } else {
-            let initial = KvManifest {
-                wal_seq: 1,
-                next_sst_id: 1,
-                sst_ids: Vec::new(),
-            };
-            let _wal = create_fresh_wal(&wal_path(&dir, initial.wal_seq))?;
-            write_manifest_atomic(&initial, &dir)?;
-            sync_dir(&dir)?;
-            initial
+            Ok(false) => {
+                let raw = read_regular_nofollow(&mpath, MAX_MANIFEST_FILE_BYTES)?;
+                KvManifest::decode(&raw).map_err(disk_format_err)?
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let initial = KvManifest {
+                    wal_seq: 1,
+                    next_sst_id: 1,
+                    sst_ids: Vec::new(),
+                };
+                let _wal = create_fresh_wal(&wal_path(&dir, initial.wal_seq))?;
+                write_manifest_atomic(&initial, &dir)?;
+                sync_dir(&dir)?;
+                initial
+            }
+            Err(e) => return Err(e),
         };
 
         let mut sstables = Vec::with_capacity(manifest.sst_ids.len());
@@ -5678,5 +5627,112 @@ mod tests {
             create_fresh_wal(&dir_as_wal).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    /// Regression (`DA-C1-2`): `DiskStateStore::open_and_replay_wal` cleanly truncates zero-filled
+    /// pre-allocated EOF pages (`[0u8; 4096]`) and partial torn frames `> 36 B` at EOF, while
+    /// failing closed on mid-log corruption whenever any valid frame follows.
+    #[test]
+    fn da_c1_2_wal_recovers_zero_page_and_torn_tail_over_36b_and_rejects_mid_log_corruption() {
+        let dir = TempDir::new("da_c1_2_zero_page_wal");
+        let cfg = DiskStateStoreConfig {
+            memtable_flush_bytes: 1024 * 1024,
+            max_sstables: 4,
+            sync_on_write: false,
+        };
+        {
+            let store = DiskStateStore::open(dir.path(), cfg).unwrap();
+            store.try_put(b"k1".to_vec(), b"v1".to_vec()).unwrap();
+            store.try_put(b"k2".to_vec(), b"v2".to_vec()).unwrap();
+        }
+        let wal = wal_path(dir.path(), 1);
+        let clean_bytes = fs::read(&wal).unwrap();
+
+        // 1. Append a pre-allocated `[0u8; 4096]` zero page (> 36 B!) at EOF -> MUST recover cleanly!
+        let mut with_zeros = clean_bytes.clone();
+        with_zeros.extend_from_slice(&[0u8; 4096]);
+        fs::write(&wal, &with_zeros).unwrap();
+        {
+            let reopened = DiskStateStore::open(dir.path(), cfg).unwrap();
+            assert_eq!(reopened.try_get(b"k1").unwrap(), Some(b"v1".to_vec()));
+            assert_eq!(reopened.try_get(b"k2").unwrap(), Some(b"v2".to_vec()));
+        }
+        assert_eq!(fs::read(&wal).unwrap(), clean_bytes);
+
+        // 2. Append a partial torn frame > 36 B where the first 4 bytes decode as a small
+        //    `payload_len` (12 B) followed by 128 torn bytes so `frame_end < file_len` -> MUST
+        //    check `has_valid_frame_after` and cleanly truncate the uncommitted EOF tail!
+        let mut with_torn_gt36 = clean_bytes.clone();
+        with_torn_gt36.extend_from_slice(&12u32.to_le_bytes());
+        with_torn_gt36.extend_from_slice(&[0xAB; 128]);
+        fs::write(&wal, &with_torn_gt36).unwrap();
+        {
+            let reopened = DiskStateStore::open(dir.path(), cfg).unwrap();
+            assert_eq!(reopened.try_get(b"k1").unwrap(), Some(b"v1".to_vec()));
+            assert_eq!(reopened.try_get(b"k2").unwrap(), Some(b"v2".to_vec()));
+        }
+        assert_eq!(fs::read(&wal).unwrap(), clean_bytes);
+
+        // 3. Mid-log corruption: flip a checksum byte in frame #1 while frame #2 remains intact
+        //    after it -> MUST fail closed and leave the file untouched!
+        let mut mid_corrupt = clean_bytes.clone();
+        mid_corrupt[KV_WAL_MAGIC.len() + 6] ^= 0xFF;
+        fs::write(&wal, &mid_corrupt).unwrap();
+        let err = DiskStateStore::open(dir.path(), cfg).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&wal).unwrap(), mid_corrupt);
+
+        // 4. Mid-log zero page followed by a valid frame #2 -> MUST fail closed!
+        let frame1_len = u32::from_le_bytes([
+            clean_bytes[KV_WAL_MAGIC.len()],
+            clean_bytes[KV_WAL_MAGIC.len() + 1],
+            clean_bytes[KV_WAL_MAGIC.len() + 2],
+            clean_bytes[KV_WAL_MAGIC.len() + 3],
+        ]) as usize;
+        let frame2_start = KV_WAL_MAGIC.len() + KV_WAL_FRAME_HEADER_BYTES + frame1_len;
+        let mut zero_between = clean_bytes[..frame2_start].to_vec();
+        zero_between.extend_from_slice(&[0u8; 4096]);
+        zero_between.extend_from_slice(&clean_bytes[frame2_start..]);
+        fs::write(&wal, &zero_between).unwrap();
+        let err2 = DiskStateStore::open(dir.path(), cfg).err().unwrap();
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&wal).unwrap(), zero_between);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn da_c1_5_disk_state_store_refuses_windows_ntfs_junction() {
+        let dir = TempDir::new("da_c1_5_win_junction");
+        let real_store = dir.path().join("real_store");
+        let junction = dir.path().join("junction_store");
+        let cfg = DiskStateStoreConfig {
+            memtable_flush_bytes: 4096,
+            max_sstables: 4,
+            sync_on_write: false,
+        };
+        {
+            let store = DiskStateStore::open(&real_store, cfg).unwrap();
+            store.try_put(b"a".to_vec(), b"b".to_vec()).unwrap();
+        }
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &real_store.to_string_lossy(),
+            ])
+            .status()
+            .expect("invoke cmd /C mklink /J");
+        assert!(status.success(), "mklink /J failed: {status}");
+
+        let err = DiskStateStore::open(&junction, cfg).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let staging_err = TempStagingDiskStateStore::open(&junction, cfg)
+            .err()
+            .unwrap();
+        assert_eq!(staging_err.kind(), io::ErrorKind::InvalidInput);
+
+        let _ = fs::remove_dir(&junction);
     }
 }

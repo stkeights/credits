@@ -54,7 +54,9 @@ use xcr_sdk::deposit_filter::deposit_filter_digest;
 
 use crate::helpers::active_account_for_seed;
 use crate::wallet_file::{WalletFile, load_wallet_seed_zeroizing};
-use crate::{DEFAULT_RPC_TIMEOUT, cli_resolve_account_address};
+use crate::{
+    DEFAULT_RPC_TIMEOUT, cli_resolve_account_address, cli_resolve_account_address_for_seed,
+};
 
 /// The most senders an allowlist holds.
 pub const MAX_ALLOWLIST: usize = 16;
@@ -168,6 +170,29 @@ pub fn check_before_paying(
     node: SocketAddr,
 ) -> Option<String> {
     let to = cli_resolve_account_address(recipient, node).ok()?;
+    check_before_paying_resolved(sender, recipient, to, amount, node)
+}
+
+/// Seed-scoped variant of [`check_before_paying`] isolating duress decoy `.handlepins` TOFU
+/// storage from the primary wallet (`DA-C4-04`).
+pub fn check_before_paying_for_seed(
+    seed: &[u8; 32],
+    sender: &Address,
+    recipient: &str,
+    amount: Amount,
+    node: SocketAddr,
+) -> Option<String> {
+    let to = cli_resolve_account_address_for_seed(seed, None, recipient, node).ok()?;
+    check_before_paying_resolved(sender, recipient, to, amount, node)
+}
+
+fn check_before_paying_resolved(
+    sender: &Address,
+    recipient: &str,
+    to: Address,
+    amount: Amount,
+    node: SocketAddr,
+) -> Option<String> {
     if to == *sender {
         return None;
     }
@@ -198,7 +223,9 @@ pub fn set_deposit_filter_with_seed(
     }
     let mut resolved = Vec::with_capacity(items.len());
     for item in items {
-        resolved.push(cli_resolve_account_address(item, node)?);
+        resolved.push(cli_resolve_account_address_for_seed(
+            seed, None, item, node,
+        )?);
     }
     let (owner, mut kp) = active_account_for_seed(seed);
     let owner_pubkey = kp.public_key();

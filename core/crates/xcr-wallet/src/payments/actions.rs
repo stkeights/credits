@@ -266,9 +266,7 @@ pub fn run(
         }
         PaymentsAction::CoverFee { code } => {
             let seed = need_seed(ctx)?;
-            let req = FeeCoverRequest::from_code(&crate::cli_chain(), &code).ok_or_else(|| {
-                String::from("That isn't a covered-fee request (xcrfeecover1_…).")
-            })?;
+            let req = read_fee_cover_code_for_node(&code, ctx.now_unix, ctx.node)?;
             cover_fee_with_seed(seed.as_bytes(), &req, ctx.now_unix, ctx.node)
         }
         PaymentsAction::PreparePresigned { from, to, amount } => {

@@ -40,6 +40,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 
+use crate::handles::handle_pins_anchor_for_role;
 use crate::helpers::{active_account_for_seed, build_weight_fee_request, decode_hex32_cli};
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
@@ -96,11 +97,16 @@ fn resolve_mandate_account_address(
             "recurring mandates require a public Account address (address:...) or @handle.xcr, not a private stealth address",
         ));
     }
-    match seed {
-        Some(seed_bytes) => {
-            cli_resolve_account_address_for_seed(seed_bytes, handle_pins_anchor, trimmed, node_addr)
+    match (seed, handle_pins_anchor) {
+        (Some(seed_bytes), anchor) => {
+            cli_resolve_account_address_for_seed(seed_bytes, anchor, trimmed, node_addr)
         }
-        None => cli_resolve_account_address(trimmed, node_addr),
+        (None, Some(anchor)) => crate::transfers::cli_resolve_account_address_for_wallet(
+            Some(anchor),
+            trimmed,
+            node_addr,
+        ),
+        (None, None) => cli_resolve_account_address(trimmed, node_addr),
     }
 }
 
@@ -451,13 +457,35 @@ pub fn cli_cancel_recurring_mandate_with_seed(
     rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
 }
 
-/// Lists recurring mandates where `address_or_handle` (`address:...`, raw 64-hex, or `@handle.xcr`)
+/// Lists recurring mandates where `address_or_handle` (`address:...` or `@handle.xcr`)
 /// is either the payer or the payee (`IFR-18`).
 pub fn cli_list_recurring_mandates(
     address_or_handle: &str,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let address = resolve_mandate_account_address(None, None, address_or_handle, node_addr)?;
+    rpc_call(
+        node_addr,
+        &NodeRpcRequest::GetRecurringMandates { address },
+        DEFAULT_RPC_TIMEOUT,
+    )
+}
+
+/// Wallet-scoped variant of [`cli_list_recurring_mandates`] enforcing role-isolated
+/// `<wallet>.handlepins` TOFU storage for duress decoy sessions (`DA-C4-04`).
+pub fn cli_list_recurring_mandates_for_wallet(
+    wallet_path: &WalletFile,
+    address_or_handle: &str,
+    node_addr: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let anchor = handle_pins_anchor_for_role(wallet_path.path(), role);
+    let address = resolve_mandate_account_address(
+        Some(seed.as_bytes()),
+        Some(anchor.as_path()),
+        address_or_handle,
+        node_addr,
+    )?;
     rpc_call(
         node_addr,
         &NodeRpcRequest::GetRecurringMandates { address },

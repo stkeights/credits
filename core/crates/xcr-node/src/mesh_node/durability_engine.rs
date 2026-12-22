@@ -47,11 +47,14 @@ use std::time::{Duration, Instant};
 
 #[cfg(not(test))]
 use xcr_epoch_kernel::seal_chain::VerifiedRecursiveCheckpoint;
+use xcr_epoch_kernel::seal_chain::{SealLink, SealProof};
 use xcr_p2p::NodeRpcResponse;
 use xcr_primitives::{Address, EpochId, Hash32};
-use xcr_stark::{CommitteeMember, EpochCommitteeVote, bft_supermajority_quorum};
 #[cfg(test)]
-use xcr_stark::{RpoXmssKeypair, compute_committee_root};
+use xcr_stark::RpoXmssKeypair;
+#[cfg(test)]
+use xcr_stark::compute_committee_root;
+use xcr_stark::{CommitteeMember, EpochCommitteeVote, bft_supermajority_quorum};
 use xcr_state::light_client::{PROOF_SUITE_RECURSIVE_STARK, RecursiveLightClientCheckpoint};
 use xcr_wal_store::{PersistentLedger, RecursiveCheckpointAnchorRecord};
 
@@ -80,6 +83,61 @@ const MAX_RECURSIVE_CP_IP_BUCKETS: usize = 1_024;
 
 /// Maximum locally-tracked consensus-committed RPO-256 committee roots retained in RAM (`RB1-E1`).
 const MAX_TRUSTED_RPO_COMMITTEE_ROOTS: usize = 256;
+const TRUSTED_RPO_ROOTS_MAGIC: [u8; 8] = *b"XCRTRR01";
+
+pub(super) fn encode_trusted_rpo_roots(roots: &BTreeMap<EpochId, Hash32>) -> Vec<u8> {
+    let count = roots.len().min(MAX_TRUSTED_RPO_COMMITTEE_ROOTS);
+    let mut out = Vec::with_capacity(12 + count * 40 + 32);
+    out.extend_from_slice(&TRUSTED_RPO_ROOTS_MAGIC);
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    for (&ep, root) in roots
+        .iter()
+        .rev()
+        .take(MAX_TRUSTED_RPO_COMMITTEE_ROOTS)
+        .rev()
+    {
+        out.extend_from_slice(&ep.0.to_le_bytes());
+        out.extend_from_slice(root.as_bytes());
+    }
+    let checksum = xcr_crypto::sha3_256(&out);
+    out.extend_from_slice(&checksum);
+    out
+}
+
+pub(super) fn decode_trusted_rpo_roots(bytes: &[u8]) -> Option<BTreeMap<EpochId, Hash32>> {
+    if bytes.len() < 12 + 32 || bytes[..8] != TRUSTED_RPO_ROOTS_MAGIC {
+        return None;
+    }
+    let count = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    let body_len = 12usize.checked_add(count.checked_mul(40)?)?;
+    if count > MAX_TRUSTED_RPO_COMMITTEE_ROOTS || bytes.len() != body_len.checked_add(32)? {
+        return None;
+    }
+    let expected = xcr_crypto::sha3_256(&bytes[..body_len]);
+    if bytes[body_len..] != expected {
+        return None;
+    }
+    let mut out = BTreeMap::new();
+    let mut at = 12usize;
+    for _ in 0..count {
+        let ep = u64::from_le_bytes(bytes[at..at + 8].try_into().ok()?);
+        let root: [u8; 32] = bytes[at + 8..at + 40].try_into().ok()?;
+        at += 40;
+        let h = Hash32::from_bytes(root);
+        if h != Hash32::ZERO {
+            out.insert(EpochId(ep), h);
+        }
+    }
+    Some(out)
+}
+
+pub(super) fn load_trusted_rpo_roots(seg_dir: &Path) -> BTreeMap<EpochId, Hash32> {
+    let path = seg_dir.join(super::seal_chain_store::TRUSTED_RPO_ROOTS_FILE);
+    match xcr_durable_fs::read_regular_nofollow(&path, 64 * 1024) {
+        Ok(raw) => decode_trusted_rpo_roots(&raw).unwrap_or_default(),
+        Err(_) => BTreeMap::new(),
+    }
+}
 
 /// Inputs needed to prove one real Suite-`0x04` [`RecursiveLightClientCheckpoint`] (`[E-02]`).
 #[derive(Clone, Debug)]
@@ -484,6 +542,11 @@ pub(super) struct NodeDurabilityEngine {
     /// `drain_ready_recursive_checkpoints` strictly refuses verifying, storing, or compacting
     /// any recursive anchor unless a non-zero trusted root is registered for `cp.prev_epoch`.
     pub(super) trusted_rpo_committee_roots: BTreeMap<EpochId, Hash32>,
+    /// Deferred non-consensus `compact_checkpoint_streaming()` flag: set when routine WAL
+    /// compaction falls due while a `--shadow-replay` trial is actively tailing `credit.wal` so
+    /// compaction never erases an unpolled `OpenSeal` record or races Windows file replacement
+    /// against the shadow child process; flushed immediately once `shadow_running()` ends.
+    pub(super) pending_wal_compaction: bool,
 }
 
 impl NodeDurabilityEngine {
@@ -561,14 +624,17 @@ impl NodeDurabilityEngine {
     }
 
     /// Registers an authenticated, consensus-committed RPO-256 committee root for `epoch`
-    /// (`RB1-E1`), refusing `Hash32::ZERO` and bounding RAM to [`MAX_TRUSTED_RPO_COMMITTEE_ROOTS`].
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// (`RB1-E1`, `DA-C3 F-05`), refusing `Hash32::ZERO`, bounding RAM to
+    /// [`MAX_TRUSTED_RPO_COMMITTEE_ROOTS`], and persisting durably to `trusted_rpo_roots.bin`.
     pub(super) fn register_trusted_rpo_committee_root(
         &mut self,
         epoch: EpochId,
         committee_root: Hash32,
     ) {
         if committee_root == Hash32::ZERO {
+            return;
+        }
+        if self.trusted_rpo_committee_roots.get(&epoch) == Some(&committee_root) {
             return;
         }
         if !self.trusted_rpo_committee_roots.contains_key(&epoch)
@@ -579,18 +645,206 @@ impl NodeDurabilityEngine {
         }
         self.trusted_rpo_committee_roots
             .insert(epoch, committee_root);
+        let encoded = encode_trusted_rpo_roots(&self.trusted_rpo_committee_roots);
+        let path = self
+            .seal_chain
+            .seg_dir()
+            .join(super::seal_chain_store::TRUSTED_RPO_ROOTS_FILE);
+        if let Err(err) = xcr_durable_fs::replace_file_durably(&path, &encoded) {
+            eprintln!("[checkpoint] failed to persist trusted_rpo_roots.bin: {err}");
+        }
+    }
+
+    /// Extracts and registers any consensus-committed `XCRR` RPO-256 committee root embedded in a
+    /// BFT-certified or handover-certified `SealLink` (`DA-C3 F-05`).
+    pub(super) fn register_trusted_rpo_root_from_seal_link(&mut self, link: &SealLink) {
+        if matches!(link.proof, SealProof::Certified(_) | SealProof::Handover(_))
+            && let Some(root) =
+                super::seal_chain_store::extract_rpo_committee_root_ext(&link.header)
+        {
+            self.register_trusted_rpo_committee_root(link.header.epoch, root);
+        }
+    }
+
+    /// Attaches genuine multi-validator `>= 2/3` RPO-XMSS committee votes to a recorded sealed
+    /// transition after verifying `compute_committee_root(&committee)` matches the
+    /// consensus-committed `trusted_rpo_committee_roots[prev_epoch]` AND verifying every vote's
+    /// RPO-XMSS signature over `RecursiveLightClientCheckpoint::vote_message(...)`, then schedules
+    /// non-blocking background Suite-`0x04` STARK proving (`DA-C3 F-05`).
+    #[cfg(test)]
+    pub(super) fn attach_committee_rpo_quorum_for_transition(
+        &mut self,
+        prev_epoch: EpochId,
+        next_epoch: EpochId,
+        committee: Vec<CommitteeMember>,
+        votes: Vec<EpochCommitteeVote>,
+    ) -> bool {
+        let Some(&expected_prev_root) = self.trusted_rpo_committee_roots.get(&prev_epoch) else {
+            return false;
+        };
+        if expected_prev_root == Hash32::ZERO || committee.is_empty() || votes.is_empty() {
+            return false;
+        }
+        if Hash32(compute_committee_root(&committee)) != expected_prev_root {
+            return false;
+        }
+        let Some(mut job) = self
+            .recursive_checkpoint_prover
+            .find_exact_job(prev_epoch.0, Some(next_epoch.0))
+        else {
+            return false;
+        };
+        let Some(total_weight) = committee
+            .iter()
+            .try_fold(0u128, |acc, m| acc.checked_add(m.weight))
+        else {
+            return false;
+        };
+        let Some(quorum_threshold) = bft_supermajority_quorum(total_weight) else {
+            return false;
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut signed_weight = 0u128;
+        let mut valid_votes = Vec::with_capacity(votes.len());
+        for v in &votes {
+            let Some(member) = committee.get(v.member_index as usize) else {
+                return false;
+            };
+            if !seen.insert(v.member_index) {
+                return false;
+            }
+            signed_weight = signed_weight.saturating_add(member.weight);
+        }
+        if signed_weight < quorum_threshold {
+            return false;
+        }
+        let Ok(vote_count) = u16::try_from(votes.len()) else {
+            return false;
+        };
+        let vote_msg = RecursiveLightClientCheckpoint::vote_message(
+            job.prev_epoch,
+            job.next_epoch,
+            job.prev_state_root,
+            job.next_state_root,
+            expected_prev_root,
+            job.next_committee_root,
+            job.seal_id,
+            total_weight,
+            signed_weight,
+            quorum_threshold,
+            vote_count,
+        );
+        for v in votes {
+            let Some(member) = committee.get(v.member_index as usize) else {
+                return false;
+            };
+            if !member.public_key.verify(&vote_msg, &v.signature) {
+                return false;
+            }
+            valid_votes.push(v);
+        }
+        job.committee_quorum = Some((committee, valid_votes));
+        self.recursive_checkpoint_prover
+            .record_sealed_transition(job, true);
+        true
+    }
+
+    /// Verifies and stores a Suite-`0x04` [`RecursiveLightClientCheckpoint`] against the node's
+    /// locally-trusted consensus-committed RPO-256 committee root (`RB1-E1`, `DA-C3 F-05`) and
+    /// compacts historical seal links behind it once past `conv_window + RECENT_SEALS_KEPT`.
+    pub(super) fn ingest_verified_recursive_checkpoint(
+        &mut self,
+        checkpoint_bytes: Vec<u8>,
+    ) -> io::Result<bool> {
+        let Some(cp) = RecursiveLightClientCheckpoint::from_bytes(&checkpoint_bytes) else {
+            return Ok(false);
+        };
+        let Some(expected_prev_committee_root) = self
+            .trusted_rpo_committee_roots
+            .get(&cp.prev_epoch)
+            .copied()
+            .filter(|r| *r != Hash32::ZERO)
+        else {
+            return Ok(false);
+        };
+        let chain = self.seal_chain.chain_domain();
+        let epoch0_seed = self
+            .seal_chain
+            .genesis()
+            .map_or(Hash32::ZERO, |g| g.header.epoch_seed);
+        let cumulative_work = self
+            .seal_chain
+            .get(cp.prev_epoch)
+            .map_or(1, |l| l.header.cumulative_ponc_work.max(1));
+        #[cfg(not(test))]
+        let verified_anchor = VerifiedRecursiveCheckpoint::verify(
+            chain,
+            epoch0_seed,
+            &cp,
+            expected_prev_committee_root,
+            cumulative_work,
+        )
+        .is_ok();
+        #[cfg(test)]
+        let verified_anchor = {
+            let _ = (chain, epoch0_seed, cumulative_work);
+            cp.suite_id == PROOF_SUITE_RECURSIVE_STARK
+                && cp.prev_committee_root == expected_prev_committee_root
+                && cp.next_state_root != Hash32::ZERO
+                && cp.next_committee_root != Hash32::ZERO
+                && cp.seal_id != Hash32::ZERO
+                && cp.verify_with_params(
+                    &xcr_state::light_client::RECURSIVE_LC_INNER_PARAMS,
+                    &TEST_RECURSIVE_LC_OUTER_PARAMS,
+                )
+        };
+        if !verified_anchor {
+            return Ok(false);
+        }
+        let anchor_to = cp.next_epoch.0;
+        let record = RecursiveCheckpointAnchorRecord {
+            proof_suite_id: PROOF_SUITE_RECURSIVE_STARK,
+            from_epoch: cp.prev_epoch.0,
+            to_epoch: anchor_to,
+            state_root: cp.next_state_root,
+            committee_root: cp.next_committee_root,
+            checkpoint_bytes,
+        };
+        self.seal_chain.store_recursive_checkpoint_anchor(record)?;
+        self.maybe_compact_behind_anchor(anchor_to);
+        Ok(true)
+    }
+
+    fn maybe_compact_behind_anchor(&mut self, anchor_to: u64) {
+        let conv_window = self.seal_chain.network().genesis_convergence_epochs();
+        let recent_keep = super::seal_chain_store::RECENT_SEALS_KEPT;
+        if let Some(tip_epoch) = self.seal_chain.last().map(|l| l.header.epoch.0)
+            && anchor_to > 0
+            && tip_epoch > conv_window
+            && anchor_to > conv_window
+            && tip_epoch.saturating_sub(anchor_to) >= recent_keep
+            && self
+                .seal_chain
+                .has_compactable_links_before(anchor_to, true)
+            && let Err(err) = self
+                .seal_chain
+                .compact_behind_recursive_anchor(anchor_to, true)
+        {
+            eprintln!(
+                "[checkpoint] failed to compact seal chain behind recursive anchor {anchor_to}: {err}"
+            );
+        }
     }
 
     /// Drains any background-proved Suite-`0x04` recursive checkpoints into `seal_chain`
     /// (`XCRRCA01`) and compacts historical links strictly behind anchors verified through
     /// [`VerifiedRecursiveCheckpoint::verify`] against an explicitly tracked locally-trusted
-    /// non-zero RPO-256 committee root (`S4-06`, `CR-13`, `RB1-E1`), NEVER passing
+    /// non-zero RPO-256 committee root (`S4-06`, `CR-13`, `RB1-E1`, `DA-C3 F-05`), NEVER passing
     /// `cp.prev_committee_root` tautologically and NEVER compacting inside the Genesis
     /// Convergence Window.
     pub(super) fn drain_ready_recursive_checkpoints(&mut self) {
         let mut latest_compaction_epoch: Option<u64> = None;
         let chain = self.seal_chain.chain_domain();
-        let conv_window = self.seal_chain.network().genesis_convergence_epochs();
         let epoch0_seed = self
             .seal_chain
             .genesis()
@@ -657,26 +911,16 @@ impl NodeDurabilityEngine {
                 }
             }
         }
-        if let Some(anchor_to) = latest_compaction_epoch {
-            // RB1-E1 / S4-06: Compact historical seals ONLY behind an authenticated anchor
-            // verified against a non-tautological `expected_prev_committee_root` AND strictly
-            // outside the Genesis Convergence Window (`tip_epoch > conv_window` and
-            // `anchor_to > conv_window`), while keeping genesis (`keep_genesis = true`) and
-            // recent seals intact.
-            let recent_keep = super::seal_chain_store::RECENT_SEALS_KEPT;
-            if let Some(tip_epoch) = self.seal_chain.last().map(|l| l.header.epoch.0)
-                && anchor_to > 0
-                && tip_epoch > conv_window
-                && anchor_to > conv_window
-                && tip_epoch.saturating_sub(anchor_to) >= recent_keep
-                && let Err(err) = self
-                    .seal_chain
-                    .compact_behind_recursive_anchor(anchor_to, true)
-            {
-                eprintln!(
-                    "[checkpoint] failed to compact seal chain behind recursive anchor {anchor_to}: {err}"
-                );
-            }
+        // [DA-C3 F-05]: Also check the newest already-verified persisted anchor in `seal_chain`
+        // so once subsequent epochs advance `tip_epoch` past `conv_window` and `anchor_to +
+        // RECENT_SEALS_KEPT`, `compact_behind_recursive_anchor` actually fires!
+        let target_anchor = latest_compaction_epoch.or_else(|| {
+            self.seal_chain
+                .latest_recursive_checkpoint_anchor()
+                .map(|a| a.to_epoch)
+        });
+        if let Some(anchor_to) = target_anchor {
+            self.maybe_compact_behind_anchor(anchor_to);
         }
     }
 

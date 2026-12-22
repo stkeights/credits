@@ -135,6 +135,7 @@ mod tests {
             "dtn-voucher",
             "htlc-claim-spv",
             "multisig-escape",
+            "claim-cross-shard-receipt",
             "fee-market-4d",
             "legacy-revive",
             "register-extension-rollup",

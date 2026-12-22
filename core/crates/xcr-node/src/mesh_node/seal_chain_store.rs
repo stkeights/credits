@@ -112,9 +112,101 @@ pub(super) const RECENT_SEALS_KEPT: u64 = 3;
 /// `genesis_link`, and older checkpoints are read directly from [`SegmentedSealChainLog`] in `O(1)`).
 const HOT_SEAL_LINKS_KEPT: usize = 64;
 
-/// Maximum number of hybrid validator key bundles kept in `SealChainStore::bundles` so Year-1,000
-/// RAM stays strictly bounded while covering all active & recent committees.
+/// Maximum number of hybrid validator key bundles kept hot in `SealChainStore::bundles` RAM
+/// (`DA-C3 F-05`); historical checkpoint validator bundles evicted past this cap remain
+/// immediately retrievable in `O(1)` from `validator_bundles/` on disk without exclusive lock
+/// contention.
 const MAX_STORED_VALIDATOR_BUNDLES: usize = 4_096;
+
+/// Subdirectory inside `seal_chain_seg/` holding the lock-free 256-bucket sharded validator
+/// bundle archive (`validator_bundles/<aa>/<hex>.bin`, `DA-C3 F-05`) so 1,000 years of historical
+/// checkpoint validator bundles never pin unbounded RAM, never do `O(years)` disk seeks, and
+/// allow concurrent read-only `SealChainStore::open` checks.
+const VALIDATOR_BUNDLES_ARCHIVE_DIR: &str = "validator_bundles";
+const MAX_SINGLE_BUNDLE_FILE_BYTES: u64 = 64 * 1024;
+
+/// Durable bounded sidecar inside `seal_chain_seg/` persisting consensus-committed RPO-256
+/// committee roots across restarts (`DA-C3 F-05`).
+pub(super) const TRUSTED_RPO_ROOTS_FILE: &str = "trusted_rpo_roots.bin";
+
+fn bundle_archive_path(seg_dir: &Path, addr: &Address) -> PathBuf {
+    let bytes = addr.as_bytes();
+    let bucket = format!("{:02x}", bytes[0]);
+    let mut name = String::with_capacity(68);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut name, "{b:02x}");
+    }
+    name.push_str(".bin");
+    seg_dir
+        .join(VALIDATOR_BUNDLES_ARCHIVE_DIR)
+        .join(bucket)
+        .join(name)
+}
+
+fn persist_single_bundle_to_archive(
+    seg_dir: &Path,
+    addr: &Address,
+    bundle: &HybridKeyBundle,
+) -> io::Result<()> {
+    let path = bundle_archive_path(seg_dir, addr);
+    if matches!(xcr_durable_fs::is_symlink_or_reparse(&path), Ok(true)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to follow symlink in validator_bundles archive",
+        ));
+    }
+    if path.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let encoded = encode_single_bundle(bundle)?;
+    xcr_durable_fs::replace_file_durably(&path, &encoded)
+}
+
+fn read_single_bundle_from_archive(seg_dir: &Path, addr: &Address) -> Option<HybridKeyBundle> {
+    let path = bundle_archive_path(seg_dir, addr);
+    let raw = xcr_durable_fs::read_regular_nofollow(&path, MAX_SINGLE_BUNDLE_FILE_BYTES).ok()?;
+    let bundle = decode_single_bundle(&raw)?;
+    (bundle_address(&bundle) == *addr).then_some(bundle)
+}
+
+fn encode_single_bundle(bundle: &HybridKeyBundle) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(2_048);
+    SyncItem::ValidatorKeyBundle(bundle.clone())
+        .try_encode_into(&mut buf)
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("encode validator bundle: {e:?}"),
+            )
+        })?;
+    Ok(buf)
+}
+
+fn decode_single_bundle(bytes: &[u8]) -> Option<HybridKeyBundle> {
+    let mut at = 0usize;
+    let SyncItem::ValidatorKeyBundle(bundle) = SyncItem::decode_from(bytes, &mut at)? else {
+        return None;
+    };
+    (at == bytes.len()).then_some(bundle)
+}
+
+/// Extracts a consensus-committed non-zero 32-byte RPO-256 committee root from
+/// `header.extensions` using the canonical structured TLV walker in `xcr-wire-protocol`
+/// (`DA-C3 F-05`).
+pub(super) fn extract_rpo_committee_root_ext(header: &SealHeader) -> Option<Hash32> {
+    xcr_wire_protocol::p2p::extract_rpo_committee_root_ext(header)
+}
+
+/// Encodes a canonical 40-byte structured TLV `XCRR` extension entry for `SealHeader.extensions`
+/// via `xcr-wire-protocol` (`DA-C3 F-05`).
+#[cfg(test)]
+pub(super) fn encode_rpo_committee_root_ext(root: Hash32) -> [u8; 40] {
+    xcr_wire_protocol::p2p::encode_rpo_committee_root_ext_tlv(root)
+}
 
 /// One paginated range slice decoded directly from [`SegmentedSealChainLog`] without cloning the
 /// entire seal chain (`[S2-EXIST-5]`).
@@ -142,8 +234,14 @@ pub(super) struct SealChainStore {
     /// Checkpoint epochs that have a recorded handover (either embedded in `SealProof::Handover`
     /// or attached as a pending handover while within `RECENT_SEALS_KEPT`).
     handover_epochs: BTreeSet<u64>,
-    /// Hybrid validator key bundles for active/recent committees.
+    /// Bounded hot RAM cache of hybrid validator key bundles (`<= max_hot_bundles`, `DA-C3 F-05`).
+    /// Evicted historical checkpoint bundles remain permanently indexed on disk in
+    /// `validator_bundles/<aa>/<hex>.bin` and are retrieved via [`Self::get_bundle`].
     pub(super) bundles: BTreeMap<Address, HybridKeyBundle>,
+    /// FIFO arrival order for bounding hot RAM `bundles`.
+    bundles_order: VecDeque<Address>,
+    /// Strictly enforced RAM cap on `bundles` (defaults to [`MAX_STORED_VALIDATOR_BUNDLES`]).
+    max_hot_bundles: usize,
     /// The commitment this node attested for the state it held right after the last seal.
     last_commitment: xcr_primitives::StateCommitment,
     /// Verified [`EpochWorkWitness`] entries retained for certified epochs inside the Genesis
@@ -609,6 +707,13 @@ impl SealChainStore {
             ssr_dirty = true;
         }
 
+        // Seed sharded `validator_bundles/` archive with any loaded/migrated bundles so historical
+        // lookups always work even after hot RAM eviction (`DA-C3 F-05`).
+        for (addr, bundle) in &bundles {
+            persist_single_bundle_to_archive(&seg_dir, addr, bundle)?;
+        }
+        let bundles_order: VecDeque<Address> = bundles.keys().copied().collect();
+
         let mut store = Self {
             seg_dir,
             chain,
@@ -618,11 +723,14 @@ impl SealChainStore {
             hot_links,
             handover_epochs,
             bundles,
+            bundles_order,
+            max_hot_bundles: MAX_STORED_VALIDATOR_BUNDLES,
             last_commitment: xcr_primitives::StateCommitment::v1(Hash32::ZERO),
             convergence_witnesses,
             preserved_release_anchors,
             sealed_state_roots,
         };
+        store.bound_validator_bundles();
         if conv_dirty {
             store.persist_convergence_witnesses();
         }
@@ -753,11 +861,10 @@ impl SealChainStore {
         let mut committee = prev_link.elected_committee();
         for member in committee.members_missing_key_bundles() {
             if let Some(bundle) = self
-                .bundles
-                .get(&member)
-                .or_else(|| extra_bundles.get(&member))
+                .get_bundle(&member)
+                .or_else(|| extra_bundles.get(&member).cloned())
             {
-                committee.attach_key_bundle(bundle);
+                committee.attach_key_bundle(&bundle);
             }
         }
         committee
@@ -889,6 +996,104 @@ impl SealChainStore {
             };
             self.hot_links.remove(&oldest);
         }
+    }
+
+    /// Returns `seg_dir` for companion durability sidecars (`trusted_rpo_roots.bin`).
+    pub(super) fn seg_dir(&self) -> &Path {
+        &self.seg_dir
+    }
+
+    /// Looks up a validator's [`HybridKeyBundle`] in `O(1)` hot RAM first, falling back to `O(1)`
+    /// sharded file lookup in `validator_bundles/<aa>/<hex>.bin` on disk so historical checkpoint
+    /// bundles evicted past `MAX_STORED_VALIDATOR_BUNDLES` remain permanently readable (`DA-C3 F-05`).
+    pub(super) fn get_bundle(&self, address: &Address) -> Option<HybridKeyBundle> {
+        if let Some(bundle) = self.bundles.get(address) {
+            return Some(bundle.clone());
+        }
+        read_single_bundle_from_archive(&self.seg_dir, address)
+    }
+
+    /// Collects all [`HybridKeyBundle`]s referenced by `links` (checking hot RAM first, then
+    /// `validator_bundles_db` on disk) without cloning unbounded bundle maps (`DA-C3 F-05`).
+    pub(super) fn bundles_for_links<'a>(
+        &self,
+        links: impl IntoIterator<Item = &'a SealLink>,
+    ) -> BTreeMap<Address, HybridKeyBundle> {
+        let mut out = BTreeMap::new();
+        let mut fetch = |addr: Address| {
+            if !out.contains_key(&addr)
+                && let Some(b) = self.get_bundle(&addr)
+            {
+                out.insert(addr, b);
+            }
+        };
+        for link in links {
+            for (addr, _, _) in &link.next_committee {
+                fetch(*addr);
+            }
+            match &link.proof {
+                SealProof::Certified(cert) => {
+                    for p in &cert.precommits {
+                        fetch(p.validator);
+                    }
+                }
+                SealProof::Handover(ho) => {
+                    for s in &ho.signatures {
+                        fetch(s.validator);
+                    }
+                }
+                SealProof::Genesis(_) => {}
+            }
+        }
+        out
+    }
+
+    /// Persists a batch of newly seen validator bundles to `validator_bundles/` on disk and
+    /// caches them in the bounded hot `self.bundles` window (`DA-C3 F-05`).
+    fn store_bundles_batch(&mut self, incoming: &[(Address, HybridKeyBundle)]) -> io::Result<bool> {
+        if incoming.is_empty() {
+            return Ok(false);
+        }
+        let mut changed = false;
+        for (address, bundle) in incoming {
+            if !self.bundles.contains_key(address) {
+                persist_single_bundle_to_archive(&self.seg_dir, address, bundle)?;
+                self.bundles.insert(*address, bundle.clone());
+                self.bundles_order.push_back(*address);
+                changed = true;
+            }
+        }
+        Ok(changed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_max_hot_bundles_for_test(&mut self, cap: usize) {
+        self.max_hot_bundles = cap.max(1);
+        self.bound_validator_bundles();
+    }
+
+    /// Returns `true` iff any retained epoch strictly between `0` (when `keep_genesis`) and
+    /// `anchor_to_epoch` can be compacted out of `seg_log` (`DA-C3 F-05`).
+    pub(super) fn has_compactable_links_before(
+        &self,
+        anchor_to_epoch: u64,
+        keep_genesis: bool,
+    ) -> bool {
+        self.retained_epochs()
+            .into_iter()
+            .any(|ep| ep < anchor_to_epoch && !(keep_genesis && ep == 0))
+    }
+
+    #[cfg(test)]
+    pub(super) fn store_bundles_for_test(
+        &mut self,
+        incoming: &[(Address, HybridKeyBundle)],
+    ) -> io::Result<()> {
+        if self.store_bundles_batch(incoming)? {
+            self.bound_validator_bundles();
+            self.persist_bundles()?;
+        }
+        Ok(())
     }
 
     pub(super) fn persist_bundles(&self) -> io::Result<()> {
@@ -1277,7 +1482,7 @@ impl SealChainStore {
             guard.append_record(epoch, kind, flags, &payload)?;
         }
 
-        let mut bundles_changed = false;
+        let mut to_store: Vec<(Address, HybridKeyBundle)> = Vec::new();
         // [RB5-HIGH-02]: Preserve any `XCRP`/`XCRC` certified release authority anchor AND capture
         // all certifying `prev.next_committee` validator bundles BEFORE `bound_validator_bundles()`
         // runs so Year-10+ validator churn can never evict the certifying committee's bundles!
@@ -1289,8 +1494,7 @@ impl SealChainStore {
                 if !self.bundles.contains_key(address)
                     && let Some(bundle) = validator_bundles.get(address)
                 {
-                    self.bundles.insert(*address, bundle.clone());
-                    bundles_changed = true;
+                    to_store.push((*address, bundle.clone()));
                 }
             }
             self.preserve_release_authority_anchor(prev, link.clone());
@@ -1299,10 +1503,10 @@ impl SealChainStore {
             if !self.bundles.contains_key(address)
                 && let Some(bundle) = validator_bundles.get(address)
             {
-                self.bundles.insert(*address, bundle.clone());
-                bundles_changed = true;
+                to_store.push((*address, bundle.clone()));
             }
         }
+        let bundles_changed = self.store_bundles_batch(&to_store)?;
         if bundles_changed {
             self.bound_validator_bundles();
             // [HI-29]: Propagate `persist_bundles()` errors instead of discarding them!
@@ -1501,51 +1705,58 @@ impl SealChainStore {
         }
     }
 
+    /// Strictly bounds hot RAM `self.bundles` to `<= self.max_hot_bundles` in
+    /// `O(|hot_links| + |preserved_release_anchors|)` with **ZERO** `O(years)` disk seeks across
+    /// historical checkpoints (`DA-C3 F-05`). Evicted historical checkpoint validator bundles
+    /// remain durably indexed on disk in `validator_bundles_db` and served in `O(1)` by
+    /// [`Self::get_bundle`].
     pub(super) fn bound_validator_bundles(&mut self) {
-        if self.bundles.len() <= MAX_STORED_VALIDATOR_BUNDLES {
+        let cap = self.max_hot_bundles.max(1);
+        if self.bundles.len() <= cap {
             return;
         }
-        let mut keep: BTreeSet<Address> = BTreeSet::new();
+        let mut pinned: BTreeSet<Address> = BTreeSet::new();
         if let Some(g) = &self.genesis_link {
             for (addr, _, _) in &g.next_committee {
-                keep.insert(*addr);
+                pinned.insert(*addr);
             }
         }
         for link in self.hot_links.values() {
             for (addr, _, _) in &link.next_committee {
-                keep.insert(*addr);
+                pinned.insert(*addr);
             }
         }
-        // [S4-06]: NEVER evict validator `HybridKeyBundle`s referenced by ANY retained
-        // `HandoverCertificate` or checkpoint link on disk (prevents the Day 64-195 sync brick!).
-        let interval = self.interval();
-        let mut checkpoint_epochs: BTreeSet<u64> = self.handover_epochs.clone();
-        for ep in self.retained_epochs() {
-            if ep == 0 || is_checkpoint(self.network, EpochId(ep)) {
-                checkpoint_epochs.insert(ep);
-            }
-        }
-        let extra_prevs: Vec<u64> = checkpoint_epochs
-            .iter()
-            .filter_map(|&cp| cp.checked_sub(interval))
-            .collect();
-        checkpoint_epochs.extend(extra_prevs);
-        for ep in checkpoint_epochs {
-            if let Some(link) = self.get(EpochId(ep)) {
-                for (addr, _, _) in &link.next_committee {
-                    keep.insert(*addr);
-                }
-            }
-        }
-        // [RB5-HIGH-02]: Pin all certifying committee members for preserved Year-10+ release
-        // authority anchors so validator churn beyond `MAX_STORED_VALIDATOR_BUNDLES` never evicts
-        // their hybrid bundles.
+        // [RB5-HIGH-02]: Keep certifying committee members for preserved Year-10+ release
+        // authority anchors pinned hot in RAM (and also backed on disk in `bundles_db`).
         for (prev, _) in &self.preserved_release_anchors {
             for (addr, _, _) in &prev.next_committee {
-                keep.insert(*addr);
+                pinned.insert(*addr);
             }
         }
-        self.bundles.retain(|addr, _| keep.contains(addr));
+        while self.bundles.len() > cap {
+            let victim_pos = self
+                .bundles_order
+                .iter()
+                .position(|addr| !pinned.contains(addr));
+            let victim = if let Some(pos) = victim_pos {
+                self.bundles_order.remove(pos)
+            } else {
+                self.bundles
+                    .keys()
+                    .copied()
+                    .find(|addr| !pinned.contains(addr))
+            };
+            let Some(addr) = victim else {
+                break;
+            };
+            self.bundles.remove(&addr);
+        }
+        if self.bundles.is_empty() {
+            self.bundles_order.clear();
+        } else if self.bundles_order.len() > self.bundles.len().saturating_mul(2) {
+            let live = &self.bundles;
+            self.bundles_order.retain(|addr| live.contains_key(addr));
+        }
     }
 
     /// Keeps `bundle` if it belongs to a member of a hot/recent committee in the chain whose key
@@ -1568,7 +1779,10 @@ impl SealChainStore {
         if !in_recent {
             return;
         }
-        self.bundles.insert(address, bundle.clone());
+        if let Err(err) = self.store_bundles_batch(&[(address, bundle.clone())]) {
+            eprintln!("[seal_chain] failed to store learned validator bundle: {err}");
+            return;
+        }
         self.bound_validator_bundles();
         if let Err(err) = self.persist_bundles() {
             eprintln!("[seal_chain] failed to persist learned validator bundle: {err}");
@@ -1577,7 +1791,6 @@ impl SealChainStore {
 
     /// Durably stores a verified Suite-`0x04` recursive light-client checkpoint anchor
     /// (`[S2-EXIST-5]`, `[S5-E6]`).
-    #[allow(dead_code)]
     pub(super) fn store_recursive_checkpoint_anchor(
         &self,
         anchor: RecursiveCheckpointAnchorRecord,
@@ -1590,7 +1803,6 @@ impl SealChainStore {
     }
 
     /// Returns the highest-epoch verified Suite-`0x04` recursive checkpoint anchor stored.
-    #[allow(dead_code)]
     pub(super) fn latest_recursive_checkpoint_anchor(
         &self,
     ) -> Option<RecursiveCheckpointAnchorRecord> {
@@ -1613,7 +1825,6 @@ impl SealChainStore {
 
     /// Compacts historical seal/handover entries strictly behind a verified Suite-`0x04`
     /// recursive checkpoint anchor so Year-1,000 chain sync stays `< 1 MB` (`[S2-EXIST-5]`).
-    #[allow(dead_code)]
     pub(super) fn compact_behind_recursive_anchor(
         &mut self,
         anchor_to_epoch: u64,
@@ -1633,6 +1844,7 @@ impl SealChainStore {
         if !keep_genesis && anchor_to_epoch > 0 {
             self.genesis_link = None;
         }
+        self.bound_validator_bundles();
         Ok(removed)
     }
 
@@ -1674,11 +1886,9 @@ impl SealChainStore {
             self.hot_links.insert(epoch, link);
         }
         self.trim_hot_links();
-        for (address, bundle) in bundles {
-            self.bundles
-                .entry(*address)
-                .or_insert_with(|| bundle.clone());
-        }
+        let incoming: Vec<(Address, HybridKeyBundle)> =
+            bundles.iter().map(|(&addr, b)| (addr, b.clone())).collect();
+        self.store_bundles_batch(&incoming)?;
         // [RB3-HIGH-05] / [RB5-HIGH-02]: Preserve any `XCRP`/`XCRC` certified release authority
         // anchor links adopted via sync BEFORE `bound_validator_bundles()` and `prune()` run so
         // their certifying committee bundles are pinned and never evicted!

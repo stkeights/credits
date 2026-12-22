@@ -74,13 +74,14 @@ use xcr_sdk::recipient_shield::{
 use xcr_sdk::{EncryptedActivityLog, hex_encode};
 
 use crate::cancellable::{
-    cancel_send_with_seed, cancellable_recipient, list_pending, receipt_message,
+    cancel_send_with_seed, cancellable_recipient_for_seed, list_pending, receipt_message,
     send_cancellable_with_seed, send_outcome,
 };
 use crate::node_rpc::{DEFAULT_RPC_TIMEOUT, rpc_call};
 use crate::safe_send::{SafeSendError, SafeSendOutcome, cli_send_to_recipient_with_seed};
 use crate::transfers::{
-    cli_resolve_account_address, lookup_onchain_handle, send_bulletproof_payment_with_memo_inner,
+    cli_resolve_account_address_for_seed, lookup_onchain_handle,
+    send_bulletproof_payment_with_memo_inner,
 };
 use crate::wallet_file::{cli_network, cli_sidecar_path};
 
@@ -88,10 +89,11 @@ use crate::wallet_file::{cli_network, cli_sidecar_path};
 pub const CO_PILOT_SIDECAR: &str = "copilot";
 
 /// What a note or a request to undo carries besides its memo. The network only keeps a memo
-/// next to a funded private output, and collecting an output costs the base fee, so the carrier
+/// next to a funded private output, and collecting an unlinkable PQ-bound `ClaimStealthUtxoV3`
+/// output costs its canonical 5-unit weight-scaled fee (`5 * MIN_BASE_FEE_BITS`), so the carrier
 /// is one bit more than that: the receiver's wallet can collect it, which clears the note off
 /// the network.
-pub const NOTE_CARRIER_BITS: u128 = MIN_BASE_FEE_BITS + 1;
+pub const NOTE_CARRIER_BITS: u128 = 5 * MIN_BASE_FEE_BITS + 1;
 
 fn now_unix() -> u64 {
     SystemTime::now()
@@ -142,14 +144,34 @@ pub fn cli_co_pilot_path(wallet_path: &Path) -> PathBuf {
 /// The sidecar extension of the second book beside a wallet file that holds two wallets.
 pub const CO_PILOT_SECOND_SIDECAR: &str = "copilot2";
 
+/// Role-strict co-pilot book path for `(wallet_path, seed, role)` (`DA-C4-03`).
+///
+/// - Primary sessions (`SlotRole::Alone` / `SlotRole::Guarded`) ALWAYS use `<wallet>.copilot`.
+/// - Duress decoy sessions (`SlotRole::Decoy`) ALWAYS use the isolated temp scratch path
+///   (`decoy_isolated_sidecar_path`) and NEVER trial-decrypt, read, or overwrite the real wallet's
+///   `<wallet>.copilot` sidecar even when the real wallet has not configured a co-pilot yet!
+pub fn cli_co_pilot_path_for_role(
+    wallet_path: &Path,
+    seed: &[u8; 32],
+    role: xcr_sdk::SlotRole,
+) -> PathBuf {
+    if role.is_decoy() {
+        crate::wallet_file::decoy_isolated_sidecar_path(wallet_path, seed, CO_PILOT_SIDECAR)
+    } else {
+        cli_co_pilot_path(wallet_path)
+    }
+}
+
 /// The book of the wallet with `seed` that the file at `wallet_path` opens to.
 ///
-/// A wallet file with a duress PIN opens to two wallets, the owner's and the decoy, and each
-/// keeps its own book: neither can read the other's. When a paired wallet file already has a
-/// co-pilot book owned by the primary slot, the secondary slot's book is isolated in a
-/// slot-fingerprinted temp scratch folder (`crate::wallet_file::decoy_isolated_sidecar_path`)
-/// so NO telltale `.copilot2` file is ever written next to the real wallet file (`H-04`).
+/// Prefer [`cli_co_pilot_path_for_role`] whenever the unlocked [`xcr_sdk::SlotRole`] is known
+/// (`DA-C4-03`). If `seed` was already unlocked via `load_wallet_seed_with_role_zeroizing` (which
+/// registers the role-strict path via [`register_shield_store`]), returns that exact isolated
+/// path without ever touching or trial-decrypting `<wallet>.copilot` for decoy sessions.
 pub fn cli_co_pilot_path_for(wallet_path: &Path, seed: &[u8; 32]) -> PathBuf {
+    if let Some(registered) = shield_store(seed) {
+        return registered;
+    }
     let first = cli_co_pilot_path(wallet_path);
     let holds_two =
         std::fs::read(wallet_path).is_ok_and(|raw| xcr_sdk::is_paired_wallet_bytes(&raw));
@@ -458,7 +480,7 @@ pub fn shield_route_with_window(
     let resolved = if is_private {
         None
     } else {
-        cli_resolve_account_address(text, node_addr).ok()
+        cli_resolve_account_address_for_seed(seed, None, text, node_addr).ok()
     };
     let to = ShieldTo {
         text: Some(text),
@@ -477,7 +499,7 @@ pub fn shield_route_with_window(
     };
     let address = match resolved {
         Some(a) => a,
-        None => cancellable_recipient(text, node_addr).map_err(|e| {
+        None => cancellable_recipient_for_seed(seed, text, node_addr).map_err(|e| {
             refused(format!(
                 "Your new-recipient shield stopped this payment: {}. It has to leave as a cancellable send, and this recipient can't take one: {e}",
                 reason.explain()
@@ -682,16 +704,28 @@ pub fn notify_co_pilot(
 }
 
 /// The owner's signed cancel of `send_id` (`xcrundo1_…`): whoever holds it can undo that one
-/// send while its window is open, and nothing else.
+/// send while its window is open, and nothing else (honoring rotated PQ accounts; `DA-C4-05`).
 pub fn undo_code_for(seed: &[u8; 32], send_id: &Hash32) -> String {
-    UndoCode::sign(&crate::cli_chain(), seed, send_id).to_code()
+    let (sender, mut kp) = crate::helpers::active_account_for_seed(seed);
+    UndoCode::sign_with_keypair(&crate::cli_chain(), sender, &mut kp, send_id).to_code()
 }
 
-/// Hands an undo code to the network. Needs no key: the code is the owner's own signature.
+/// Hands an undo code to the network. Needs no key: the code is the owner's own signature
+/// (verifying both unrotated and rotated PQ accounts via `GetKeyRecord`; `DA-C4-05`).
 pub fn undo_with_code(code: &str, node_addr: SocketAddr) -> Result<String, String> {
     let code = UndoCode::parse(code)
         .ok_or_else(|| String::from("That isn't an undo code (xcrundo1_…)."))?;
-    if !code.verify(&crate::cli_chain()) {
+    let chain = crate::cli_chain();
+    let sig_ok = if code.verify(&chain) {
+        true
+    } else if code.sender_pubkey.to_address() != code.sender {
+        let keys = crate::key_change::rpc_account_keys_for(node_addr, code.sender)
+            .map_err(|e| format!("Couldn't check the account's active key ({e})."))?;
+        code.verify_in(&keys, &chain)
+    } else {
+        false
+    };
+    if !sig_ok {
         return Err(
             "That undo code wasn't signed by the wallet it names. It can't undo anything.".into(),
         );
@@ -951,7 +985,7 @@ pub fn add_ward(
     private_address: &str,
     node_addr: SocketAddr,
 ) -> io::Result<Address> {
-    let address = cli_resolve_account_address(who, node_addr)?;
+    let address = cli_resolve_account_address_for_seed(seed, None, who, node_addr)?;
     let private = if private_address.trim().is_empty() {
         who
     } else {
@@ -1211,5 +1245,28 @@ mod tests {
             "save failure must propagate from remember_paid"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn note_carrier_bits_matches_canonical_stealth_claim_v3_weight_fee() {
+        let seed = [0x42; 32];
+        let sk = xcr_sdk::stealth_keypair(&seed);
+        let acct = xcr_sdk::account_keypair(&seed);
+        let claim_bytes = sk
+            .sign_claim(
+                &crate::cli_chain(),
+                &Address::from_bytes([0x11; 32]),
+                &acct.address(),
+                &[0x22; 32],
+            )
+            .to_bytes();
+        let probe = xcr_p2p::NodeRpcRequest::ClaimStealthUtxoV3 {
+            one_time_address: Address::from_bytes([0x11; 32]),
+            claimant_account: acct.address(),
+            claimant_pubkey: acct.public_key(),
+            claim_bytes,
+        };
+        let min_claim_fee = crate::helpers::weight_scaled_fee(MIN_BASE_FEE_BITS, &probe).bits();
+        assert_eq!(NOTE_CARRIER_BITS, min_claim_fee + 1);
     }
 }

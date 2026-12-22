@@ -126,7 +126,7 @@ fn addr(seed: &[u8; 32]) -> Address {
 }
 
 fn hex(a: Address) -> String {
-    xcr_primitives::hex_encode(a.as_bytes())
+    xcr_crypto::format_payable_address(&a)
 }
 
 /// The receipt's message if accepted; panics otherwise.

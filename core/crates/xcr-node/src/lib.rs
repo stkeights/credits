@@ -327,6 +327,12 @@ pub fn handle_inspect_query(
                 .finalized_txs
                 .range(Hash32::from_bytes(low)..=Hash32::from_bytes(high))
                 .next()
+                .or_else(|| {
+                    ledger
+                        .spent_nullifiers
+                        .range(Hash32::from_bytes(low)..=Hash32::from_bytes(high))
+                        .next()
+                })
         {
             return bare_inspect_result(ledger, 2, tx_id.to_hex(), active_epoch);
         }
@@ -396,5 +402,54 @@ mod tests {
             assert_eq!(capped_starting_grant(net, huge), cap);
             assert_eq!(capped_starting_grant(net, small), small);
         }
+    }
+
+    #[test]
+    fn handle_inspect_query_resolves_contract_spent_nullifiers_after_da_p3_3() {
+        let dir =
+            std::env::temp_dir().join(format!("xcr_node_inspect_nullifier_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wal_path = dir.join("credit.wal");
+        let mut ledger = PersistentLedger::open(&wal_path).unwrap();
+        let contract_tx = Hash32([0xA5; 32]);
+        ledger
+            .append(xcr_wal_store::WalRecord::RecordSpentNullifiers {
+                nullifiers: vec![contract_tx],
+            })
+            .unwrap();
+        assert!(
+            !ledger.finalized_txs.contains(&contract_tx),
+            "DA-P3-3 keeps contract nullifiers out of finalized_txs"
+        );
+        assert!(ledger.is_tx_finalized(&contract_tx));
+
+        let resp = handle_inspect_query(&ledger, EpochId(1), &contract_tx.to_hex());
+        assert!(
+            matches!(
+                resp,
+                NodeRpcResponse::InspectResult {
+                    kind: 2,
+                    ref target_hex,
+                    ..
+                } if target_hex.eq_ignore_ascii_case(&contract_tx.to_hex())
+            ),
+            "InspectQuery must resolve contract spent_nullifiers as kind=2: {resp:?}"
+        );
+        let prefix_resp = handle_inspect_query(&ledger, EpochId(1), &contract_tx.to_hex()[..16]);
+        assert!(
+            matches!(
+                prefix_resp,
+                NodeRpcResponse::InspectResult {
+                    kind: 2,
+                    ref target_hex,
+                    ..
+                } if target_hex.eq_ignore_ascii_case(&contract_tx.to_hex())
+            ),
+            "InspectQuery 16-hex prefix must resolve contract spent_nullifiers: {prefix_resp:?}"
+        );
+
+        drop(ledger);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

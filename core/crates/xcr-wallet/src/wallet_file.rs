@@ -695,7 +695,7 @@ pub fn load_wallet_seed_with_role_zeroizing<W: WalletSource + ?Sized>(
     if !role.is_decoy() {
         crate::recipient_shield::register_shield_store(
             seed.as_bytes(),
-            crate::recipient_shield::cli_co_pilot_path_for(path, seed.as_bytes()),
+            crate::recipient_shield::cli_co_pilot_path_for_role(path, seed.as_bytes(), role),
         );
         crate::handles::register_handle_pin_wallet(seed.as_bytes(), path.to_path_buf());
         crate::key_change::register_active_account_wallet_for_network(
@@ -704,6 +704,10 @@ pub fn load_wallet_seed_with_role_zeroizing<W: WalletSource + ?Sized>(
             network,
         );
     } else {
+        crate::recipient_shield::register_shield_store(
+            seed.as_bytes(),
+            crate::recipient_shield::cli_co_pilot_path_for_role(path, seed.as_bytes(), role),
+        );
         crate::handles::register_handle_pin_wallet(
             seed.as_bytes(),
             crate::handles::decoy_handle_pins_anchor(path),

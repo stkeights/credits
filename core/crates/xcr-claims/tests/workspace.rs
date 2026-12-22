@@ -543,6 +543,15 @@ fn find_public_ipv4_literals(src: &str) -> Vec<(usize, String)> {
 fn no_hardcoded_public_ipv4_addresses_in_production_code() {
     let mut files = Vec::new();
     collect_rs_src_files(&root().join("crates"), &mut files);
+    let proto_root =
+        xcr_claims::pinned_protocol_root(&root()).expect("pinned xcr-protocol root must exist");
+    let proto_crates = proto_root.join("crates");
+    assert!(
+        proto_crates.is_dir(),
+        "pinned xcr-protocol crates/ directory must exist at {}",
+        proto_crates.display()
+    );
+    collect_rs_src_files(&proto_crates, &mut files);
     if let Some(parent) = root().parent() {
         for repo in [
             "xcr-protocol",
@@ -557,6 +566,9 @@ fn no_hardcoded_public_ipv4_addresses_in_production_code() {
             "xcr-ui",
         ] {
             let repo_root = parent.join(repo);
+            if repo_root == proto_root {
+                continue;
+            }
             let crates_dir = repo_root.join("crates");
             if crates_dir.is_dir() {
                 collect_rs_src_files(&crates_dir, &mut files);
@@ -1995,8 +2007,8 @@ fn regression_guard_iron_protocol_boundary_in_xcr_core() {
     // Documented local non-interop disk-cache magics allowed strictly in their owning files:
     // - `XCRPNCM1` / `XCRPMMR1`: local rebuildable pool note & MMR caches (`pool_merkle_index.rs`)
     // - `XCRSSR01`: local rebuildable sealed-state-root index (`seal_chain_store.rs`)
-    // - `XDR1`: local non-interop BitTorrent Mainline DHT router contact cache (`mainline_dht.rs`,
-    //   operational mutable discovery config prohibited inside read-only `xcr-protocol`)
+    // - `XCRTRR01`: local rebuildable trusted RPO-256 committee roots cache (`durability_engine.rs`)
+    // - `XCRPGSL1`: local anti-equivocation slot-hash sidecar (`payment_guards.rs`)
     // - `XCRSST01` / `XCRSST02`: local LSM SSTable format (`disk_state_store.rs`, imported from
     //   `xcr_state::disk_formats`)
     const ALLOWED_LOCAL_CACHE_MAGICS: &[(&str, &str)] = &[
@@ -2006,7 +2018,14 @@ fn regression_guard_iron_protocol_boundary_in_xcr_core() {
             "XCRSSR01",
             "crates/xcr-node/src/mesh_node/seal_chain_store.rs",
         ),
-        ("XDR1", "crates/xcr-p2p/src/mainline_dht.rs"),
+        (
+            "XCRTRR01",
+            "crates/xcr-node/src/mesh_node/durability_engine.rs",
+        ),
+        (
+            "XCRPGSL1",
+            "crates/xcr-node/src/mesh_node/payment_guards.rs",
+        ),
         ("XCRSST01", "crates/xcr-wal-store/src/disk_state_store.rs"),
         ("XCRSST02", "crates/xcr-wal-store/src/disk_state_store.rs"),
     ];
@@ -2107,6 +2126,8 @@ fn regression_guard_iron_protocol_boundary_in_xcr_core() {
         "XBN2",
         "XCRP",
         "XCRC",
+        "XCRR",
+        "XDR1",
         "XSCL",
     ];
 
@@ -2527,29 +2548,29 @@ fn regression_guard_c_c01_c_c03_c_c06_consensus_invariants() {
             && !is_query_body.contains("SubmitEmergencyPoolExit"),
         "C-C06 / S7: `contract_routing.rs::is_contract_query` must delegate directly to `xcr_state_transition::epoch_ordering::is_contract_query(req)` and never classify `SubmitEraMigrationRevival` or `SubmitEmergencyPoolExit` as read-only queries"
     );
+    let proto_root =
+        xcr_claims::pinned_protocol_root(&root()).expect("pinned xcr-protocol root must exist");
     let epoch_ordering_path =
-        root().join("../xcr-protocol/crates/contracts/xcr-state-transition/src/epoch_ordering.rs");
-    if epoch_ordering_path.exists() {
-        let epoch_ordering = read_text(&epoch_ordering_path);
-        let proto_req = compact_ws(&extract_fn_body(
-            &epoch_ordering,
-            "pub fn is_contract_request(",
-        ));
-        let proto_query = compact_ws(&extract_fn_body(
-            &epoch_ordering,
-            "pub fn is_contract_query(",
-        ));
-        assert!(
-            proto_req.contains("NodeRpcRequest::SubmitEraMigrationRevival")
-                && proto_req.contains("NodeRpcRequest::SubmitEmergencyPoolExit"),
-            "C-C06: `xcr_state_transition::epoch_ordering::is_contract_request` must classify both `SubmitEraMigrationRevival` and `SubmitEmergencyPoolExit` as consensus contract requests"
-        );
-        assert!(
-            !proto_query.contains("SubmitEraMigrationRevival")
-                && !proto_query.contains("SubmitEmergencyPoolExit"),
-            "C-C06: `xcr_state_transition::epoch_ordering::is_contract_query` must NOT classify `SubmitEraMigrationRevival` or `SubmitEmergencyPoolExit` as read-only queries"
-        );
-    }
+        proto_root.join("crates/contracts/xcr-state-transition/src/epoch_ordering.rs");
+    let epoch_ordering = read_text(&epoch_ordering_path);
+    let proto_req = compact_ws(&extract_fn_body(
+        &epoch_ordering,
+        "pub fn is_contract_request(",
+    ));
+    let proto_query = compact_ws(&extract_fn_body(
+        &epoch_ordering,
+        "pub fn is_contract_query(",
+    ));
+    assert!(
+        proto_req.contains("NodeRpcRequest::SubmitEraMigrationRevival")
+            && proto_req.contains("NodeRpcRequest::SubmitEmergencyPoolExit"),
+        "C-C06: `xcr_state_transition::epoch_ordering::is_contract_request` must classify both `SubmitEraMigrationRevival` and `SubmitEmergencyPoolExit` as consensus contract requests"
+    );
+    assert!(
+        !proto_query.contains("SubmitEraMigrationRevival")
+            && !proto_query.contains("SubmitEmergencyPoolExit"),
+        "C-C06: `xcr_state_transition::epoch_ordering::is_contract_query` must NOT classify `SubmitEraMigrationRevival` or `SubmitEmergencyPoolExit` as read-only queries"
+    );
 }
 
 /// Permanent §3.4 Driver #5 Production-Wiring Guard (`CR-18`):

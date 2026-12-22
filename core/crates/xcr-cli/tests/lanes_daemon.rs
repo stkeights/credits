@@ -237,7 +237,7 @@ fn lanes_on_a_real_daemon() {
 
     let alice = wallet(&dir, "alice", node);
     let bob = wallet(&dir, "bob", node);
-    let bob_hex = bob.address.to_string();
+    let bob_hex = xcr_crypto::format_payable_address(&bob.address);
     // --- 1. A payment with an earliest time: refused early, settled later. ---
     let (a0, b0) = (balance(&alice, node), balance(&bob, node));
     let not_before = now() + 6;

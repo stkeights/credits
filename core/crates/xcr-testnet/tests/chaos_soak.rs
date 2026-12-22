@@ -86,8 +86,8 @@ fn chaos_launch_soak_survives_loss_partition_sigkill_and_conserves_supply() {
         report.final_epoch
     );
     assert_eq!(
-        report.finalized_tx_count, 5,
-        "expected 5 finalized transactions (2 miner-to-user funding transfers + 3 chaos 1-RTT payments)"
+        report.finalized_tx_count, 3,
+        "expected 3 finalized 1-RTT chaos payments in finalized_txs (the 2 FreeDailyTransfer miner-to-user funding transfers are tracked in spent_nullifiers without duplicating into finalized_txs per DA-P3-3)"
     );
     assert_ne!(
         report.final_state_root,

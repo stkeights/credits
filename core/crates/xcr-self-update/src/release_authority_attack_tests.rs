@@ -205,16 +205,37 @@ fn a_single_founder_key_sunsets_and_the_policy_it_handed_to_outlives_it() {
         founder,
     );
 
+    // Keep the founder periodically active during the first 10 years so the 5-year custodian
+    // inactivity sunset does not trigger before the 10-year single-founder key sunset.
+    for (idx, active_ep) in [(1u64, 2_000_000u64), (2u64, 4_000_000u64)] {
+        let (keepalive, _) = NodeReleaseManifest::sign(
+            &[0x40; 32],
+            format!("0.9.{idx}.0"),
+            build(idx),
+            1,
+            1,
+            None,
+            0,
+            "",
+            vec![NodeBinaryArtifact::from_binary(other_target(), &[idx as u8; 100], None).unwrap()],
+        )
+        .unwrap();
+        assert_eq!(
+            node.ingest_release_document(&keepalive.to_manifest_text(), active_ep),
+            Ok(true)
+        );
+    }
+
     let (m1, _) = NodeReleaseManifest::sign(
         &[0x40; 32],
-        "0.9.1.0",
-        build(1),
+        "0.9.3.0",
+        build(3),
         1,
         1,
         None,
         0,
         "",
-        vec![NodeBinaryArtifact::from_binary(other_target(), &[1; 100], None).unwrap()],
+        vec![NodeBinaryArtifact::from_binary(other_target(), &[3; 100], None).unwrap()],
     )
     .unwrap();
     let text = m1.to_manifest_text();
@@ -239,7 +260,7 @@ fn a_single_founder_key_sunsets_and_the_policy_it_handed_to_outlives_it() {
         Ok(true)
     );
 
-    let m2 = policy_signed(unsigned_manifest(8, build(2)), 8, &p1, &[1, 3]).unwrap();
+    let m2 = policy_signed(unsigned_manifest(8, build(4)), 8, &p1, &[1, 3]).unwrap();
     assert_eq!(
         node.ingest_release_document(&m2.to_manifest_text(), sunset + 1_000_000),
         Ok(true)
@@ -398,7 +419,9 @@ fn keys_send_the_update_and_a_concentrated_window_cannot_veto_it() {
     let (path, applied) = node.ready_to_apply(1_500, &schedule, &[]).unwrap();
     assert_eq!((path, applied.build_number), (staged_bin.clone(), build(1)));
 
-    // The ledger records the Phase 2 thresholds. The keys still decide when an update is sent.
+    // The ledger records the Phase 2 thresholds, permanently retiring keyholder-only override
+    // (`DA-C2-01`). Neither keyholder-signed nor unsigned releases without >= 85% compute backing
+    // are accepted in Phase 2.
     node.on_epoch_sealed(11, &shares, Some(11));
     assert_eq!(
         node.release_phase(),
@@ -407,9 +430,9 @@ fn keys_send_the_update_and_a_concentrated_window_cannot_veto_it() {
         }
     );
     let keyed2 = policy_signed(unsigned_manifest(9, build(2)), 9, &p0, &[1, 3]).unwrap();
-    assert_eq!(
-        node.ingest_release_document(&keyed2.to_manifest_text(), 11),
-        Ok(true)
+    assert!(
+        node.ingest_release_document(&keyed2.to_manifest_text(), 11)
+            .is_err()
     );
     let unsigned = unsigned_manifest(0x77, build(3));
     assert!(
@@ -538,11 +561,13 @@ fn the_handover_comes_from_the_ledger_even_for_a_node_that_joined_from_a_snapsho
             keys_retired_at_epoch: 5_000
         }
     );
+    // Once the ledger retired the keys into Phase 2, neither keyholder-signed nor unsigned
+    // manifests without >=85% compute backing may be authorized (`DA-C2-01`).
     let keyed = policy_signed(unsigned_manifest(9, build(1)), 9, &p0, &[1, 2]).unwrap();
     let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
-    assert_eq!(
-        node.ingest_release_document(&keyed.to_manifest_text(), 5_001),
-        Ok(true)
+    assert!(
+        node.ingest_release_document(&keyed.to_manifest_text(), 5_001)
+            .is_err()
     );
     assert!(node.ready_to_apply(5_001, &schedule, &[]).is_none());
     let unsigned = unsigned_manifest(0x77, build(2));
@@ -683,5 +708,300 @@ fn custodian_inactivity_sunset_requires_five_years_and_supermajority() {
         node.ingest_release_document(&unbacked.to_manifest_text(), at_sunset)
             .is_err()
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression test (`DA-C2-01` / `DA-C2 TG-1`): replaying old or previously seen keyholder
+/// manifests (`!is_new`, `build <= current_build`, or `build <= highest_keyholder_build`) MUST
+/// NEVER reset `last_custodian_activity_epoch` — both in memory and across restarts even if old
+/// build directories were pruned on disk.
+#[test]
+fn da_c2_01_old_manifest_replay_cannot_reset_custodian_sunset_timer_across_restart() {
+    let dir = temp_dir("da_c2_01_replay_sunset");
+    let p0 = policy(2, &[1, 2, 3]);
+    let root = ReleaseAuthority::threshold(classical(9), &p0).unwrap();
+    let sunset = xcr_release::CUSTODIAN_INACTIVITY_SUNSET_EPOCHS;
+
+    let mut node =
+        NodeSwarmUpdater::open(dir.clone(), Address([1; 32]), AutoUpdateMode::Eager, root);
+
+    // 1. Keyholder signs and publishes build(5) at epoch 100 -> sets both
+    //    `last_custodian_activity_epoch = 100` and `highest_keyholder_build = build(5)`.
+    let m5 = policy_signed(unsigned_manifest(9, build(5)), 9, &p0, &[1, 2]).unwrap();
+    assert_eq!(
+        node.ingest_release_document(&m5.to_manifest_text(), 100),
+        Ok(true)
+    );
+    assert_eq!(node.last_custodian_activity_epoch(), 100);
+    assert_eq!(node.highest_keyholder_build(), build(5));
+
+    let handover_txt = fs::read_to_string(dir.join("releases").join("handover.txt")).unwrap();
+    assert!(
+        handover_txt.contains(&format!("highest_keyholder_build={}", build(5))),
+        "handover.txt must persist highest_keyholder_build: {handover_txt}"
+    );
+
+    // 2. Just before sunset (`100 + sunset - 10`), an attacker attempts 3 replay attacks:
+    //    (a) re-gossiping already-seen build(5) (`is_new == false`);
+    //    (b) replaying a never-seen-before OLDER keyholder manifest build(3) < highest_keyholder_build;
+    //    (c) replaying a manifest for `current_build` (`build <= current_build`).
+    //    NONE of them may advance `last_custodian_activity_epoch`!
+    let near_sunset = 100 + sunset - 10;
+    assert_eq!(
+        node.ingest_release_document(&m5.to_manifest_text(), near_sunset),
+        Ok(false)
+    );
+    assert_eq!(node.last_custodian_activity_epoch(), 100);
+
+    let m3 = policy_signed(unsigned_manifest(9, build(3)), 9, &p0, &[1, 2]).unwrap();
+    assert_eq!(
+        node.ingest_release_document(&m3.to_manifest_text(), near_sunset),
+        Ok(true)
+    );
+    assert_eq!(
+        node.last_custodian_activity_epoch(),
+        100,
+        "older build(3) < highest_keyholder_build must NOT reset custodian inactivity timer"
+    );
+    assert_eq!(node.highest_keyholder_build(), build(5));
+
+    let m_cur = policy_signed(
+        unsigned_manifest(9, xcr_primitives::BUILD_NUMBER),
+        9,
+        &p0,
+        &[1, 2],
+    )
+    .unwrap();
+    assert_eq!(
+        node.ingest_release_document(&m_cur.to_manifest_text(), near_sunset),
+        Ok(true)
+    );
+    assert_eq!(
+        node.last_custodian_activity_epoch(),
+        100,
+        "manifest with build <= current_build must NOT reset custodian inactivity timer"
+    );
+
+    // 3. Restart node AND delete cached `releases/build-*` directories so replayed build(5) and
+    //    build(4) look `is_new == true` on disk — persisted `highest_keyholder_build` in
+    //    `handover.txt` MUST still block timer reset!
+    drop(node);
+    let _ = fs::remove_dir_all(dir.join("releases").join(format!("build-{}", build(5))));
+    let _ = fs::remove_dir_all(dir.join("releases").join(format!("build-{}", build(3))));
+    let mut reloaded =
+        NodeSwarmUpdater::open(dir.clone(), Address([1; 32]), AutoUpdateMode::Eager, root);
+    assert_eq!(reloaded.last_custodian_activity_epoch(), 100);
+    assert_eq!(reloaded.highest_keyholder_build(), build(5));
+
+    let m4 = policy_signed(unsigned_manifest(9, build(4)), 9, &p0, &[1, 2]).unwrap();
+    assert_eq!(
+        reloaded.ingest_release_document(&m5.to_manifest_text(), near_sunset + 5),
+        Ok(true)
+    );
+    assert_eq!(
+        reloaded.ingest_release_document(&m4.to_manifest_text(), near_sunset + 5),
+        Ok(true)
+    );
+    assert_eq!(
+        reloaded.last_custodian_activity_epoch(),
+        100,
+        "persisted highest_keyholder_build must block timer reset after restart"
+    );
+
+    // 4. At `100 + sunset`, sunset fires right on schedule!
+    assert!(matches!(
+        reloaded.effective_release_phase(100 + sunset),
+        ReleaseAuthorityPhase::Network { .. }
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression test (`DA-C2-01` / `DA-C2 TG-1`): once custodian inactivity sunset latches:
+/// - `custodian_sunset_epoch` is irreversibly persisted in `handover.txt`;
+/// - post-sunset custodians CANNOT authorize unbacked releases (`release_authorized` strictly
+///   gates `keyholder_ok` on `Keyholders` phase);
+/// - post-sunset rotations or regressed epochs NEVER revert phase back to `Keyholders`, including
+///   across restarts (`handover.txt` reload);
+/// - backward-compatible reader still loads legacy `handover.txt` files cleanly.
+#[test]
+fn da_c2_01_post_sunset_custodian_cannot_authorize_or_revert_phase_across_restart() {
+    let dir = temp_dir("da_c2_01_post_sunset");
+    let p0 = policy(2, &[1, 2, 3]);
+    let root = ReleaseAuthority::threshold(classical(9), &p0).unwrap();
+    let sunset = xcr_release::CUSTODIAN_INACTIVITY_SUNSET_EPOCHS;
+
+    // Backward-compatible legacy `handover.txt` (no `highest_keyholder_build=` or
+    // `custodian_sunset_epoch=` keys) loads cleanly in `Keyholders` phase.
+    fs::create_dir_all(dir.join("releases")).unwrap();
+    fs::write(
+        dir.join("releases").join("handover.txt"),
+        "last_custodian_activity_epoch=50\n",
+    )
+    .unwrap();
+    let mut node =
+        NodeSwarmUpdater::open(dir.clone(), Address([2; 32]), AutoUpdateMode::Eager, root);
+    assert_eq!(node.release_phase(), ReleaseAuthorityPhase::Keyholders);
+    assert_eq!(node.last_custodian_activity_epoch(), 50);
+    assert_eq!(node.highest_keyholder_build(), 0);
+    assert_eq!(node.custodian_sunset_epoch(), None);
+
+    // Reach sunset at `50 + sunset` via epoch seal -> irreversibly latches `custodian_sunset_epoch`.
+    let at_sunset = 50 + sunset;
+    node.on_epoch_sealed(at_sunset, &[(Address([7; 32]), 10)], None);
+    assert_eq!(node.custodian_sunset_epoch(), Some(at_sunset));
+    assert_eq!(
+        node.release_phase(),
+        ReleaseAuthorityPhase::Network {
+            keys_retired_at_epoch: at_sunset
+        }
+    );
+    let handover_txt = fs::read_to_string(dir.join("releases").join("handover.txt")).unwrap();
+    assert!(
+        handover_txt.contains(&format!("custodian_sunset_epoch={at_sunset}")),
+        "handover.txt must persist irreversible custodian_sunset_epoch: {handover_txt}"
+    );
+
+    // Post-sunset custodian signs a brand-new manifest `build(10)` (not backed by 85% compute):
+    // MUST be strictly refused by BOTH `release_authorized` and `ingest_release_document`!
+    let post_sunset_keyed =
+        policy_signed(unsigned_manifest(9, build(10)), 9, &p0, &[1, 2]).unwrap();
+    assert!(
+        !node.release_authorized(&post_sunset_keyed, at_sunset),
+        "post-sunset keyholder override MUST be refused"
+    );
+    assert!(
+        node.ingest_release_document(&post_sunset_keyed.to_manifest_text(), at_sunset)
+            .is_err(),
+        "post-sunset unbacked keyholder manifest must fail ingestion"
+    );
+    assert_eq!(node.last_custodian_activity_epoch(), 50);
+
+    // Even querying at a regressed/earlier epoch (`epoch = 60 < at_sunset`) MUST NEVER revert to
+    // `Keyholders` or authorize the keyholder manifest!
+    assert_eq!(
+        node.effective_release_phase(60),
+        ReleaseAuthorityPhase::Network {
+            keys_retired_at_epoch: at_sunset
+        }
+    );
+    assert!(!node.release_authorized(&post_sunset_keyed, 60));
+
+    // A valid post-sunset policy rotation MUST NOT advance `last_custodian_activity_epoch` or
+    // revive `Keyholders` phase!
+    let p1 = policy(2, &[1, 2, 4]);
+    let rot = ReleasePolicyRotation::draft_at_epoch(
+        root,
+        classical(10),
+        p1,
+        "post-sunset rotation attempt",
+        at_sunset + 10,
+    )
+    .unwrap();
+    let rot_txt = rotation_signed_by(rot, &p0, vec![member(1), member(2), member(3)]);
+    assert_eq!(
+        node.ingest_policy_rotation(&rot_txt, at_sunset + 10),
+        Ok(true)
+    );
+    assert_eq!(
+        node.last_custodian_activity_epoch(),
+        50,
+        "post-sunset rotation must NOT advance last_custodian_activity_epoch"
+    );
+    assert_eq!(node.custodian_sunset_epoch(), Some(at_sunset));
+    assert!(matches!(
+        node.release_phase(),
+        ReleaseAuthorityPhase::Network { .. }
+    ));
+
+    // Restart node from disk: `custodian_sunset_epoch` reloads from `handover.txt` and remains
+    // irreversibly retired even if queried at epoch 0 or epoch 60!
+    drop(node);
+    let mut reloaded =
+        NodeSwarmUpdater::open(dir.clone(), Address([2; 32]), AutoUpdateMode::Eager, root);
+    assert_eq!(reloaded.custodian_sunset_epoch(), Some(at_sunset));
+    assert_eq!(
+        reloaded.release_phase(),
+        ReleaseAuthorityPhase::Network {
+            keys_retired_at_epoch: at_sunset
+        }
+    );
+    assert_eq!(
+        reloaded.effective_release_phase(0),
+        ReleaseAuthorityPhase::Network {
+            keys_retired_at_epoch: at_sunset
+        }
+    );
+    assert!(!reloaded.release_authorized(&post_sunset_keyed, 60));
+    assert!(!reloaded.release_authorized(&post_sunset_keyed, at_sunset + 100));
+    assert!(
+        reloaded
+            .ingest_release_document(&post_sunset_keyed.to_manifest_text(), at_sunset + 100)
+            .is_err()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regression test (`DA-C2-01` / `DA-C2 TG-1`): syncing a historical Year-1 `ReleasePolicyRotation`
+/// (`rotation_epoch = Some(year_1)`) on a node at Year 4 (`active_epoch = year_4`) MUST record
+/// `accepted_epoch.min(active_epoch) == year_1` (NOT `year_4`), so the 5-year custodian inactivity
+/// timer still expires on schedule at Year 6 instead of drifting to Year 9.
+#[test]
+fn da_c2_01_year1_policy_rotation_sync_bounds_custodian_activity_to_accepted_epoch() {
+    let dir = temp_dir("da_c2_01_year1_rotation_sync");
+    let founder_seed = [0x61; 32];
+    let founder = ReleaseAuthority::single_signer(&founder_seed);
+    let p1 = policy(2, &[1, 2, 3]);
+    let sunset = xcr_release::CUSTODIAN_INACTIVITY_SUNSET_EPOCHS;
+    let year_1: u64 = 525_600;
+    let year_4: u64 = year_1 * 4;
+
+    let mut rot_y1 = ReleasePolicyRotation::draft_at_epoch(
+        founder,
+        classical(12),
+        p1.clone(),
+        "Year-1 handover founder -> M1",
+        year_1,
+    )
+    .unwrap();
+    assert!(rot_y1.sign_as_single_signer(&founder_seed));
+
+    // A fresh node syncing the Year-1 rotation at Year 4 (`year_4 < sunset`) MUST credit
+    // `last_custodian_activity_epoch == year_1`, NOT `year_4`!
+    let mut node = NodeSwarmUpdater::open(
+        dir.clone(),
+        Address([3; 32]),
+        AutoUpdateMode::Eager,
+        founder,
+    );
+    assert_eq!(
+        node.ingest_policy_rotation(&rot_y1.to_text(), year_4),
+        Ok(true)
+    );
+    assert_eq!(
+        node.last_custodian_activity_epoch(),
+        year_1,
+        "Year-1 policy rotation synced at Year 4 must record accepted_epoch.min(active_epoch) == year_1"
+    );
+
+    // One epoch before Year 6 (`year_1 + sunset - 1`): still Keyholders.
+    assert_eq!(
+        node.effective_release_phase(year_1 + sunset - 1),
+        ReleaseAuthorityPhase::Keyholders
+    );
+    // At Year 6 (`year_1 + sunset`): custodian sunsets on time (would have drifted to Year 9 if
+    // `active_epoch = year_4` had been recorded!).
+    assert_eq!(
+        node.effective_release_phase(year_1 + sunset),
+        ReleaseAuthorityPhase::Network {
+            keys_retired_at_epoch: year_1 + sunset
+        }
+    );
+
+    // Post-sunset manifest from `p1` at Year 6 is strictly refused without 85% compute backing.
+    let m_late = policy_signed(unsigned_manifest(12, build(7)), 12, &p1, &[1, 2]).unwrap();
+    assert!(!node.release_authorized(&m_late, year_1 + sunset));
+
     let _ = fs::remove_dir_all(&dir);
 }

@@ -616,11 +616,41 @@ impl NodeState {
         }
     }
 
-    /// Attempts to satisfy `verify_seal_shares_with_zk_proofs_bound` in `O(|shares|)` microseconds
-    /// without re-executing 2-MiB PoNC VMs when every share is already verified in
-    /// `self.consensus.share_dag` + `self.consensus.verified_shares_cache` (and none requires ZK
-    /// fold batch binding), or when this exact `(epoch, shares_digest)` was already verified across
-    /// any BFT round (`[S3-02]`, `[C-01]`, `[C-02]`, `[MD-16]`, `[DM-B3]`).
+    /// Consensus-deterministic eligible `EdgeRelay` addresses for `sealing_epoch` (`DA-P3-1`):
+    /// active `current_committee` member addresses plus their reward addresses from the previous
+    /// seal (`last_seal_shares`), shared identically across proposer, share verifier, and judge.
+    pub(super) fn eligible_edge_relays_for_epoch(
+        &self,
+        epoch: EpochId,
+    ) -> Option<BTreeSet<Address>> {
+        let mut set = BTreeSet::new();
+        if let Some(comm) = self
+            .consensus
+            .committee
+            .as_ref()
+            .filter(|c| c.epoch == epoch)
+        {
+            for m in comm.members() {
+                set.insert(m.address);
+            }
+            for (sh, _, _) in &self.consensus.last_seal_shares {
+                if comm.get_member(&sh.author).is_some()
+                    && let Some(rew_addr) = sh.reward
+                {
+                    set.insert(rew_addr);
+                }
+            }
+        }
+        (!set.is_empty()).then_some(set)
+    }
+
+    /// Attempts to satisfy `verify_seal_shares_with_zk_proofs_bound_and_eligible_relays` in
+    /// `O(|shares|)` microseconds without re-executing 2-MiB PoNC VMs when every share is already
+    /// verified in `self.consensus.share_dag` + `self.consensus.verified_shares_cache` (and none
+    /// requires ZK fold batch binding or `EdgeRelay` eligibility verification), or when this exact
+    /// canonical serialized `(epoch, seed, prev_root, eligible_relays, shares)` tuple was already
+    /// verified across any BFT round (`[S3-02]`, `[C-01]`, `[C-02]`, `[MD-16]`, `[DM-B3]`,
+    /// `DA-P3-1`, `DA-C3 F-08`).
     pub(super) fn verify_seal_shares_cached(
         &mut self,
         sealing_epoch: EpochId,
@@ -632,18 +662,53 @@ impl NodeState {
         let expected_prev_root = self.expected_zk_prev_state_root();
         let zk_proofs =
             self.epoch_zk_batch_proofs(sealing_epoch, &self.consensus.active_epoch_seed);
-        let mut id_bytes = Vec::with_capacity(shares.len() * 96 + zk_proofs.len() * 32 + 56);
+        let eligible_relays = self.eligible_edge_relays_for_epoch(sealing_epoch);
+        // [DA-C3 F-08]: Bind the cache key to `active_epoch_seed`, exact `Option` discriminants
+        // for `prev_q8` & `expected_prev_state_root`, `eligible_relays`, `zk_proofs`, AND the full
+        // canonical wire serialization of every `(sh, val_pk, rew_pk)` so mutated share fields or
+        // key schemes can NEVER collide with a cached entry!
+        let mut id_bytes = Vec::with_capacity(shares.len() * 256 + zk_proofs.len() * 32 + 128);
         id_bytes.extend_from_slice(&sealing_epoch.0.to_le_bytes());
+        id_bytes.extend_from_slice(self.consensus.active_epoch_seed.as_bytes());
         id_bytes.extend_from_slice(&max_silence.to_le_bytes());
-        id_bytes.extend_from_slice(&prev_q8.unwrap_or(0).to_le_bytes());
-        id_bytes.extend_from_slice(expected_prev_root.unwrap_or(Hash32::ZERO).as_bytes());
+        match prev_q8 {
+            Some(q8) => {
+                id_bytes.push(1);
+                id_bytes.extend_from_slice(&q8.to_le_bytes());
+            }
+            None => id_bytes.push(0),
+        }
+        match expected_prev_root {
+            Some(root) => {
+                id_bytes.push(1);
+                id_bytes.extend_from_slice(root.as_bytes());
+            }
+            None => id_bytes.push(0),
+        }
+        match &eligible_relays {
+            Some(relays) => {
+                id_bytes.push(1);
+                id_bytes.extend_from_slice(&(relays.len() as u64).to_le_bytes());
+                for addr in relays {
+                    id_bytes.extend_from_slice(addr.as_bytes());
+                }
+            }
+            None => id_bytes.push(0),
+        }
+        id_bytes.extend_from_slice(&(zk_proofs.len() as u64).to_le_bytes());
         for bp in &zk_proofs {
             id_bytes.extend_from_slice(bp.transcript_digest().as_bytes());
         }
+        id_bytes.extend_from_slice(&(shares.len() as u64).to_le_bytes());
         for (sh, val_pk, rew_pk) in shares {
-            id_bytes.extend_from_slice(sh.id.as_bytes());
-            id_bytes.extend_from_slice(val_pk.merkle_root.as_bytes());
-            id_bytes.extend_from_slice(rew_pk.merkle_root.as_bytes());
+            let encoded = P2pMessage::GossipShare {
+                share: sh.clone(),
+                author_pubkey: *val_pk,
+                reward_pubkey: *rew_pk,
+            }
+            .encode();
+            id_bytes.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
+            id_bytes.extend_from_slice(&encoded);
         }
         let shares_digest = domain_hash("XCR.SEAL.SHARES_CACHE_KEY.V1", &[&id_bytes]);
         // [DM-B3] / [MD-16]: Key cache by `(sealing_epoch, Hash32::ZERO, shares_digest)` so
@@ -660,7 +725,11 @@ impl NodeState {
         let has_zk_share = shares
             .iter()
             .any(|(sh, _, _)| matches!(sh.work, WorkProof::RecursiveZkState { .. }));
+        let has_edge_relay = shares
+            .iter()
+            .any(|(sh, _, _)| matches!(sh.work, WorkProof::EdgeRelay { .. }));
         if !has_zk_share
+            && !has_edge_relay
             && zk_proofs.is_empty()
             && sealing_epoch == self.consensus.active_epoch
             && !shares.is_empty()
@@ -773,7 +842,7 @@ impl NodeState {
             }
         }
 
-        let verified = verify_seal_shares_with_zk_proofs_bound(
+        let verified = verify_seal_shares_with_zk_proofs_bound_and_eligible_relays(
             &self.config.rules,
             sealing_epoch,
             &self.consensus.active_epoch_seed,
@@ -783,6 +852,7 @@ impl NodeState {
             shares,
             max_silence,
             &zk_proofs,
+            eligible_relays.as_ref(),
         )?;
         for (sh, val_pk, rew_pk) in shares {
             self.record_verified_share(
@@ -919,25 +989,20 @@ impl NodeState {
     }
 
     /// Local proposed `seal_time_unix` kept strictly monotonic above `consensus_clock.current_mtp_unix`
-    /// (`>= current_mtp_unix + 1`, `SR-21`) and blackout-recovery aware (`CR-03`) via
-    /// [`xcr_epoch_kernel::seal::propose_seal_time_with_blackout_recovery`].
+    /// (`>= current_mtp_unix + 1`, `SR-21`), committee-median aligned (`CLAIM-SAFE-10b`), and
+    /// Dead-Man prolonged-blackout recovery aware (`DA-P3-2`, `CR-03`) via
+    /// [`xcr_epoch_kernel::seal::propose_seal_time_with_median_and_blackout_recovery`].
     pub(super) fn next_proposed_seal_time(&self) -> u64 {
         let cap = self
             .seal_time_cap_epoch()
             .map(seal_agreement::epoch_interval_ms);
-        if self
+        let prev_cert_mtp_unix = self
             .config
             .rules
             .rules_at(self.consensus.active_epoch)
             .median_seal_clock
-            && let Some(mtp) = self.consensus.seal.prev_cert_mtp_unix
-        {
-            return xcr_epoch_kernel::seal::propose_seal_time_with_blackout_recovery(
-                mtp,
-                self.consensus.seal.last_seal_time_unix,
-                cap,
-            );
-        }
+            .then_some(self.consensus.seal.prev_cert_mtp_unix)
+            .flatten();
         let now = current_unix_secs();
         let effective_now = if self.consensus.consensus_clock.current_mtp_unix > 0 {
             let mtp_floor = self
@@ -956,9 +1021,10 @@ impl NodeState {
         } else {
             now
         };
-        xcr_epoch_kernel::seal::propose_seal_time_with_blackout_recovery(
+        xcr_epoch_kernel::seal::propose_seal_time_with_median_and_blackout_recovery(
             effective_now,
             self.consensus.seal.last_seal_time_unix,
+            prev_cert_mtp_unix,
             cap,
         )
     }
@@ -994,6 +1060,8 @@ mod edge_case_snapshot_tests;
 mod epoch_state_tests;
 #[cfg(test)]
 mod fb4_node_remediation_tests;
+#[cfg(test)]
+mod fc3_audit_remediation_tests;
 #[cfg(test)]
 mod fee_conservation_tests;
 #[cfg(test)]

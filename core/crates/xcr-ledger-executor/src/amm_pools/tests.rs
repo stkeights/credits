@@ -490,7 +490,7 @@ fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpo
         1,
         0,
         0,
-        Amount::ZERO,
+        fee,
         [18u8; 16],
     );
     let (ex_resp, exm) = execute_pools_rpc(
@@ -505,7 +505,7 @@ fn all_five_features_preserve_exact_supply_prune_cleanly_and_survive_wal_checkpo
             vote_choice_or_side: 1,
             units: 0,
             price_bits: 0,
-            fee: Amount::ZERO,
+            fee,
             salt: [18u8; 16],
             signature_bytes: ex_sig,
         },

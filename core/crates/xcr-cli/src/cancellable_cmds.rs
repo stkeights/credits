@@ -37,8 +37,8 @@
 use std::path::{Path, PathBuf};
 
 use xcr_cli::cancellable::{
-    CancellableBook, cancel_send_with_seed, cancellable_recipient, list_pending, receipt_message,
-    send_cancellable_with_seed, send_outcome, window_label,
+    CancellableBook, cancel_send_with_seed, cancellable_recipient_for_seed, list_pending,
+    receipt_message, send_cancellable_with_seed, send_outcome, window_label,
 };
 use xcr_cli::community::parse_id;
 use xcr_primitives::Amount;
@@ -65,7 +65,7 @@ pub(crate) fn cmd_send_cancellable(opts: &CliOpts) {
         Amount::from_chips(opts.chips).unwrap_or_else(|| fail("amount overflow"))
     });
     let (_peer, recipient) = opts
-        .call_with_failover(|peer| cancellable_recipient(&opts.recipient, peer))
+        .call_with_failover(|peer| cancellable_recipient_for_seed(seed, &opts.recipient, peer))
         .unwrap_or_else(|e| fail(&e.to_string()));
     // With the new-recipient shield on, a payment it wants cancellable goes through it: the
     // shield's window applies and the co-pilot is told.

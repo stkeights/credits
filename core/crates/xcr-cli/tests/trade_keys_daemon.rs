@@ -305,7 +305,7 @@ fn trade_keys_on_a_real_daemon() {
     // What a thief holding the key would try: sell Alice's GOLD for one bit a unit, buy it
     // far above its price, or place an order bigger than she allows.
     let a3 = balance(&alice, node);
-    let alice_hex = alice.address.to_string();
+    let alice_hex = xcr_crypto::format_payable_address(&alice.address);
     let trade = |is_sell: bool, units: u64, price: u128, s: u8| {
         cli_restricted_key_trade(
             &WalletFile::new(&key.path),

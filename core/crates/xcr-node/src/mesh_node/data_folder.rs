@@ -40,8 +40,11 @@ use super::*;
 /// belongs to ([`NetworkProfile::run`]).
 pub const NETWORK_FILE: &str = "network.txt";
 
-pub(super) fn network_file_line(network: NetworkProfile) -> String {
-    format!("{} run {}", network.chain_id(), network.run())
+pub(super) fn network_file_line_with_pins(
+    network: NetworkProfile,
+    pins: &MainnetOperationalPins,
+) -> String {
+    format!("{} run {}", network.chain_id(), pins.network_run(network))
 }
 
 /// Refuses a data folder whose chain belongs to another network, or to an earlier run of the
@@ -49,8 +52,22 @@ pub(super) fn network_file_line(network: NetworkProfile) -> String {
 /// earlier run would follow a chain nobody else has. A new or empty folder is marked as this
 /// network's; so is a mainnet or devnet folder from before the mark existed.
 pub fn check_data_folder_network(data_dir: &Path, network: NetworkProfile) -> io::Result<()> {
+    check_data_folder_network_with_pins(
+        data_dir,
+        network,
+        &MainnetOperationalPins::compiled_default(),
+    )
+}
+
+/// Like [`check_data_folder_network`], resolving the active practice-network run number from
+/// `pins.network_run(network)` (`DA-C3 F-14`).
+pub fn check_data_folder_network_with_pins(
+    data_dir: &Path,
+    network: NetworkProfile,
+    pins: &MainnetOperationalPins,
+) -> io::Result<()> {
     let path = data_dir.join(NETWORK_FILE);
-    let expected = network_file_line(network);
+    let expected = network_file_line_with_pins(network, pins);
     match fs::read_to_string(&path) {
         Ok(found) if found.trim() == expected => Ok(()),
         Ok(found) => Err(io::Error::new(
@@ -69,7 +86,7 @@ pub fn check_data_folder_network(data_dir: &Path, network: NetworkProfile) -> io
                     format!(
                         "{} holds the chain of an earlier run of the practice network, which has started again from epoch 0 (run {}). Move it aside (or choose another --data-dir) and start again",
                         data_dir.display(),
-                        network.run()
+                        pins.network_run(network)
                     ),
                 ));
             }

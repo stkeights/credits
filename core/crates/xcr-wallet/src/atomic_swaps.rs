@@ -377,13 +377,59 @@ pub fn create_and_persist_swap_secret_with_expectation(
     Ok(rec)
 }
 
-/// Verifies raw offers and splits them into `(cross_chain, fiat)`.
+/// Verifies raw offers and splits them into `(cross_chain, fiat)` (unrotated makers).
 pub fn partition_raw_swap_offers(
     offers: Vec<Vec<u8>>,
 ) -> (Vec<AtomicSwapOffer>, Vec<AtomicSwapOffer>) {
+    partition_raw_swap_offers_in(&xcr_sdk::key_rotation::NotRotated, offers)
+}
+
+/// Verifies raw offers against ledger `keys` and splits them into `(cross_chain, fiat)`
+/// (`DA-C4-05`).
+pub fn partition_raw_swap_offers_in(
+    keys: &dyn xcr_sdk::key_rotation::AccountKeys,
+    offers: Vec<Vec<u8>>,
+) -> (Vec<AtomicSwapOffer>, Vec<AtomicSwapOffer>) {
+    let chain = crate::cli_chain();
     offers
         .iter()
-        .filter_map(|raw| AtomicSwapOffer::from_bytes(&crate::cli_chain(), raw))
+        .filter_map(|raw| AtomicSwapOffer::from_bytes_in(keys, &chain, raw))
+        .partition(|off| !off.counter_asset.starts_with(FIAT_OFFER_PREFIX))
+}
+
+/// Verifies raw swap offers over `rpc`, transparently fetching `GetKeyRecord` once per rotated
+/// maker account so rotated `SLH-DSA-256s` / `HybridMlDsa87` / `HybridMultisig` offers never
+/// disappear from swap boards or `cli_list_swap_offers` (`DA-C4-05`).
+pub fn partition_raw_swap_offers_via_rpc(
+    offers: Vec<Vec<u8>>,
+    rpc: &mut Rpc<'_>,
+) -> (Vec<AtomicSwapOffer>, Vec<AtomicSwapOffer>) {
+    let chain = crate::cli_chain();
+    let mut fetched = std::collections::BTreeSet::new();
+    let mut keys = crate::key_change::MapAccountKeys::default();
+    let mut verified = Vec::with_capacity(offers.len());
+    for raw in &offers {
+        if let Some(offer) = AtomicSwapOffer::from_bytes(&chain, raw) {
+            verified.push(offer);
+            continue;
+        }
+        if let Some((maker, maker_pk)) = crate::key_change::peek_account_and_pubkey(raw)
+            && maker_pk.to_address() != maker
+        {
+            if fetched.insert(maker)
+                && let Ok(NodeRpcResponse::KeyRecordInfo {
+                    record: Some(rec), ..
+                }) = rpc(&NodeRpcRequest::GetKeyRecord { account: maker })
+            {
+                keys.records.insert(maker, rec);
+            }
+            if let Some(offer) = AtomicSwapOffer::from_bytes_in(&keys, &chain, raw) {
+                verified.push(offer);
+            }
+        }
+    }
+    verified
+        .into_iter()
         .partition(|off| !off.counter_asset.starts_with(FIAT_OFFER_PREFIX))
 }
 

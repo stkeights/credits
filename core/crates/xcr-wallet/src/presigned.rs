@@ -50,7 +50,7 @@ use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
 use crate::transfers::cli_resolve_account_address_for_wallet;
 use crate::wallet_file::load_wallet_seed_with_role_zeroizing;
 
-fn expected_self_contained_sig_len(scheme: SignatureScheme) -> usize {
+pub(crate) fn expected_self_contained_sig_len(scheme: SignatureScheme) -> usize {
     match scheme {
         SignatureScheme::HybridSchnorr25519MlDsa65 => xcr_crypto::HYBRID_SIGNATURE_WITH_KEY_BYTES,
         SignatureScheme::HybridMlDsa87 => xcr_crypto::HYBRID87_SIGNATURE_WITH_KEY_BYTES,
@@ -60,7 +60,7 @@ fn expected_self_contained_sig_len(scheme: SignatureScheme) -> usize {
     }
 }
 
-fn presigned_weight_fee(
+pub(crate) fn presigned_weight_fee(
     sender: Address,
     sender_pubkey: PublicKey,
     recipient: Address,
