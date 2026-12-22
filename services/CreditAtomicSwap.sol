@@ -421,6 +421,9 @@ contract CreditAtomicSwap {
     function _tryPay(address token, address to, uint256 value) private returns (bool) {
         if (gasleft() < MIN_PUSH_GAS_LEFT) revert InsufficientGas();
         if (token == address(0)) {
+            // `to` is strictly `e.recipient` (after SHA-256 preimage verification) or
+            // `e.depositor` (after expiry), and `e.status` is already closed under `nonReentrant`.
+            // slither-disable-next-line arbitrary-send-eth
             (bool ethOk, ) = to.call{gas: MAX_PUSH_GAS, value: value}("");
             return ethOk;
         }
@@ -429,8 +432,8 @@ contract CreditAtomicSwap {
         if (!beforeOk) return false;
         if (gasleft() < MIN_PUSH_GAS_LEFT) revert InsufficientGas();
 
-        bool ok;
-        bool returnedTrueOrNothing;
+        bool ok = false;
+        bool returnedTrueOrNothing = false;
         uint256 pushGas = MAX_PUSH_GAS;
         assembly {
             let ptr := mload(0x40)
@@ -456,6 +459,9 @@ contract CreditAtomicSwap {
 
     function _pay(address token, address to, uint256 value) private {
         if (token == address(0)) {
+            // `value` is strictly `claimableTokens[address(0)][msg.sender]`, zeroed before this
+            // call under `nonReentrant`; `msg.sender` redirects only their own fallback balance.
+            // slither-disable-next-line arbitrary-send-eth
             (bool ok, ) = to.call{value: value}("");
             if (!ok) revert TransferFailed();
         } else {
@@ -467,6 +473,8 @@ contract CreditAtomicSwap {
         address token,
         address account
     ) private view returns (bool ok, uint256 bal) {
+        ok = false;
+        bal = 0;
         uint256 balGas = BALANCE_OF_GAS;
         assembly {
             let ptr := mload(0x40)
@@ -481,35 +489,60 @@ contract CreditAtomicSwap {
         }
     }
 
-    function _balanceOf(address token, address account) private view returns (uint256) {
-        (bool ok, bytes memory ret) = token.staticcall(
-            abi.encodeWithSelector(0x70a08231, account)
-        );
-        if (!ok || ret.length < 32) revert TransferFailed();
-        return abi.decode(ret, (uint256));
+    function _balanceOf(address token, address account) private view returns (uint256 bal) {
+        bool ok = false;
+        bal = 0;
+        assembly {
+            let ptr := mload(0x40)
+            mstore(ptr, shl(224, 0x70a08231))
+            mstore(add(ptr, 4), and(account, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(0x00, 0)
+            let callOk := staticcall(gas(), token, ptr, 36, 0x00, 32)
+            if and(callOk, iszero(lt(returndatasize(), 32))) {
+                ok := 1
+                bal := mload(0x00)
+            }
+        }
+        if (!ok) revert TransferFailed();
     }
 
     /// @dev `transfer` and `transferFrom` must not revert, and must return either nothing (USDT)
-    ///      or a 32-byte `true`. A token address with no code is refused at lock time, since a
-    ///      call to it would "succeed" with no return data.
+    ///      or a 32-byte `true`. Both copy at most 32 bytes of returndata into scratch space so
+    ///      malicious ERC-20 tokens cannot trigger a return-data memory-expansion bomb during
+    ///      `withdrawClaimable` or `lockErc20`. A token address with no code is refused at lock
+    ///      time and here, since a call to an EOA would "succeed" with no return data.
     function _safeTransfer(address token, address to, uint256 value) private {
         if (token.code.length == 0) revert TransferFailed();
-        (bool ok, bytes memory ret) = token.call(
-            abi.encodeWithSelector(0xa9059cbb, to, value)
-        );
-        if (!ok || !_returnedTrueOrNothing(ret)) revert TransferFailed();
+        bool ok = false;
+        bool returnedTrueOrNothing = false;
+        assembly {
+            let ptr := mload(0x40)
+            mstore(ptr, shl(224, 0xa9059cbb))
+            mstore(add(ptr, 4), and(to, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(ptr, 36), value)
+            mstore(0x00, 0)
+            ok := call(gas(), token, 0, ptr, 68, 0x00, 32)
+            let rsize := returndatasize()
+            returnedTrueOrNothing := or(iszero(rsize), and(eq(rsize, 32), eq(mload(0x00), 1)))
+        }
+        if (!ok || !returnedTrueOrNothing) revert TransferFailed();
     }
 
     function _safeTransferFrom(address token, address from, address to, uint256 value) private {
-        (bool ok, bytes memory ret) = token.call(
-            abi.encodeWithSelector(0x23b872dd, from, to, value)
-        );
-        if (!ok || !_returnedTrueOrNothing(ret)) revert TransferFailed();
-    }
-
-    function _returnedTrueOrNothing(bytes memory ret) private pure returns (bool) {
-        if (ret.length == 0) return true;
-        if (ret.length != 32) return false;
-        return abi.decode(ret, (uint256)) == 1;
+        if (token.code.length == 0) revert TransferFailed();
+        bool ok = false;
+        bool returnedTrueOrNothing = false;
+        assembly {
+            let ptr := mload(0x40)
+            mstore(ptr, shl(224, 0x23b872dd))
+            mstore(add(ptr, 4), and(from, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(ptr, 36), and(to, 0xffffffffffffffffffffffffffffffffffffffff))
+            mstore(add(ptr, 68), value)
+            mstore(0x00, 0)
+            ok := call(gas(), token, 0, ptr, 100, 0x00, 32)
+            let rsize := returndatasize()
+            returnedTrueOrNothing := or(iszero(rsize), and(eq(rsize, 32), eq(mload(0x00), 1)))
+        }
+        if (!ok || !returnedTrueOrNothing) revert TransferFailed();
     }
 }

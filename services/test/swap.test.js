@@ -45,7 +45,7 @@ import { fileURLToPath } from 'node:url';
 import solc from 'solc';
 import { createVM } from '@ethereumjs/vm';
 import { createBlock } from '@ethereumjs/block';
-import { Common, Hardfork, Mainnet } from '@ethereumjs/common';
+import { Common, Hardfork, Mainnet, createCustomCommon } from '@ethereumjs/common';
 import { bytesToHex, createAddressFromString, hexToBytes } from '@ethereumjs/util';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -109,10 +109,15 @@ const START = 1_800_000_000n;
 const MIN = 3600n;
 const MAX = 30n * 24n * 3600n;
 
-async function chain() {
-  const vm = await createVM({ common });
+async function chain(chainId = 1n) {
+  const chainCommon =
+    chainId === 1n
+      ? common
+      : createCustomCommon({ chainId: Number(chainId) }, Mainnet, { hardfork: Hardfork.Cancun });
+  const vm = await createVM({ common: chainCommon });
   let now = START;
-  const block = () => createBlock({ header: { timestamp: now, number: 1n, gasLimit: 30_000_000n } }, { common });
+  const block = () =>
+    createBlock({ header: { timestamp: now, number: 1n, gasLimit: 30_000_000n } }, { common: chainCommon });
   const eoa = (n) => createAddressFromString('0x' + n.toString(16).padStart(40, '0'));
   async function send(from, to, data, value = 0n, gasLimit = 10_000_000n) {
     const r = await vm.evm.runCall({
@@ -131,6 +136,8 @@ async function chain() {
       logs: r.execResult.logs || [],
       created: r.createdAddress,
       revertId: err ? hex(r.execResult.returnValue.slice(0, 4)) : null,
+      errorType: err ? err.error : null,
+      gasUsed: r.execResult.executionGasUsed,
     };
   }
   async function deploy(file, name, ctorTypes = [], ctorValues = []) {
@@ -141,7 +148,7 @@ async function chain() {
   }
   const balance = async (a) => ((await vm.stateManager.getAccount(a)) || { balance: 0n }).balance;
   return {
-    vm, send, deploy, eoa, balance,
+    vm, send, deploy, eoa, balance, chainId,
     setTime: (t) => { now = t; },
     now: () => now,
   };
@@ -724,4 +731,608 @@ test('uint64 expiries past Year 2106 (> 2^32) and Year 3027 lock, claim, and ref
     assert.equal(await tokenBalance(c, tok, alice), 3000n);
     assert.equal(await tokenBalance(c, tok, swap), 0n);
   }
+});
+
+test('cross-chain block.chainid separates escrowIds across Ethereum (1), Arbitrum (42161), and Base (8453)', async () => {
+  const chains = [
+    { name: 'ethereum', chainId: 1n },
+    { name: 'arbitrum', chainId: 42161n },
+    { name: 'base', chainId: 8453n },
+  ];
+
+  const preimage = secret(0xf1);
+  const hashlock = hashlockOf(preimage);
+  const expiry = START + 2n * 3600n;
+  const s = salt(99);
+  const ethAmount = 12_345n;
+  const tokAmount = 54_321n;
+
+  const expectedEscrowId = (chainId, swapAddr, depositor, recipient, tokAddr, amount) =>
+    hex(
+      keccak_256(
+        hexToBytes(
+          '0x' +
+            encode(
+              ['uint256', 'address', 'address', 'address', 'address', 'uint256', 'bytes32', 'uint64', 'bytes32'],
+              [chainId, swapAddr, depositor, recipient, tokAddr, amount, hashlock, expiry, s],
+            ),
+        ),
+      ),
+    );
+
+  const deployed = [];
+  for (const cfg of chains) {
+    const c = await chain(cfg.chainId);
+    const swap = await c.deploy('CreditAtomicSwap.sol', 'CreditAtomicSwap');
+    const tok = await token(c, 0);
+    const alice = c.eoa(0xa11ce);
+    const bob = c.eoa(0xb0b);
+    await fundAndApprove(c, tok, alice, swap, tokAmount);
+
+    const ethRes = await c.send(
+      alice,
+      swap,
+      call(LOCK_ETH, ['address', 'bytes32', 'uint64', 'bytes32', 'string'], [bob, hashlock, expiry, s, 'xchain.xcr']),
+      ethAmount,
+    );
+    assert.ok(ethRes.ok, `${cfg.name} lockEth`);
+    const ethId = b32(ethRes.ret);
+    assert.equal(
+      hex(ethId),
+      expectedEscrowId(cfg.chainId, swap, alice, bob, c.eoa(0), ethAmount),
+      `${cfg.name} ETH escrowId matches block.chainid domain separation`,
+    );
+
+    const tokRes = await c.send(
+      alice,
+      swap,
+      call(
+        LOCK_ERC20,
+        ['address', 'uint256', 'address', 'bytes32', 'uint64', 'bytes32', 'string'],
+        [tok, tokAmount, bob, hashlock, expiry, s, 'xchain.xcr'],
+      ),
+    );
+    assert.ok(tokRes.ok, `${cfg.name} lockErc20`);
+    const tokId = b32(tokRes.ret);
+    assert.equal(
+      hex(tokId),
+      expectedEscrowId(cfg.chainId, swap, alice, bob, tok, tokAmount),
+      `${cfg.name} ERC-20 escrowId matches block.chainid domain separation`,
+    );
+
+    deployed.push({ ...cfg, c, swap, tok, alice, bob, ethId, tokId });
+  }
+
+  // Deterministic deployment from the same deployer/nonce yields identical contract addresses on all chains.
+  assert.equal(deployed[0].swap.toString(), deployed[1].swap.toString());
+  assert.equal(deployed[0].swap.toString(), deployed[2].swap.toString());
+  assert.equal(deployed[0].tok.toString(), deployed[1].tok.toString());
+  assert.equal(deployed[0].tok.toString(), deployed[2].tok.toString());
+
+  // Despite identical contract addresses and identical parameters, all escrowIds are pairwise distinct.
+  assert.equal(new Set(deployed.map((d) => hex(d.ethId))).size, chains.length);
+  assert.equal(new Set(deployed.map((d) => hex(d.tokId))).size, chains.length);
+
+  // Replaying Ethereum's escrowIds on Arbitrum or Base reverts with EscrowNotOpen.
+  const ethChain = deployed[0];
+  for (const other of deployed.slice(1)) {
+    assert.equal(
+      (await other.c.send(other.bob, other.swap, call(CLAIM, ['bytes32', 'bytes32'], [ethChain.ethId, preimage]))).revertId,
+      errorId('EscrowNotOpen'),
+      `ETH escrowId from chain 1 cannot replay claim on ${other.name}`,
+    );
+    assert.equal(
+      (await other.c.send(other.bob, other.swap, call(CLAIM, ['bytes32', 'bytes32'], [ethChain.tokId, preimage]))).revertId,
+      errorId('EscrowNotOpen'),
+      `ERC-20 escrowId from chain 1 cannot replay claim on ${other.name}`,
+    );
+  }
+
+  // Claiming on Ethereum settles chain 1 while Arbitrum and Base remain OPEN.
+  assert.ok((await ethChain.c.send(ethChain.bob, ethChain.swap, call(CLAIM, ['bytes32', 'bytes32'], [ethChain.ethId, preimage]))).ok);
+  assert.ok((await ethChain.c.send(ethChain.bob, ethChain.swap, call(CLAIM, ['bytes32', 'bytes32'], [ethChain.tokId, preimage]))).ok);
+  for (const other of deployed.slice(1)) {
+    assert.equal(await escrowStatus(other.c, other.swap, other.ethId), OPEN);
+    assert.equal(await escrowStatus(other.c, other.swap, other.tokId), OPEN);
+
+    // After expiry, Ethereum's escrowId still cannot replay refund on Arbitrum or Base,
+    // while each chain's own escrowId refunds cleanly.
+    other.c.setTime(expiry);
+    assert.equal(
+      (await other.c.send(other.alice, other.swap, call(REFUND, ['bytes32'], [ethChain.ethId]))).revertId,
+      errorId('EscrowNotOpen'),
+    );
+    assert.ok((await other.c.send(other.alice, other.swap, call(REFUND, ['bytes32'], [other.ethId]))).ok);
+    assert.ok((await other.c.send(other.alice, other.swap, call(REFUND, ['bytes32'], [other.tokId]))).ok);
+    assert.equal(await other.c.balance(other.swap), 0n);
+    assert.equal(await tokenBalance(other.c, other.tok, other.swap), 0n);
+  }
+});
+
+test('withdrawClaimable (_safeTransfer) and lockErc20 (_safeTransferFrom) resist return-data and revert-data bombs while preserving USDT compatibility', async () => {
+  for (const mode of [0, 1]) {
+    const { c, swap, alice, bob } = await setup();
+    const bombDest = c.eoa(0xb001);
+    const revertBombDest = c.eoa(0xb002);
+    const badBoolDest = c.eoa(0xb003);
+    const safeDest = c.eoa(0xb004);
+    const tok = await token(c, mode);
+    await fundAndApprove(c, tok, alice, swap, 4000n);
+
+    // Lock and force settlement into claimableTokens via blacklist.
+    const p = secret(0xf4 + mode);
+    const id = b32((await lockToken(c, swap, tok, alice, bob, p, START + 3600n, 2000n)).ret);
+    assert.ok((await c.send(alice, tok, call('setBlockedRevert(address,bool)', ['address', 'bool'], [bob, true]))).ok);
+    assert.ok((await c.send(bob, swap, call(CLAIM, ['bytes32', 'bytes32'], [id, p]))).ok);
+    assert.equal(
+      u256(await view(c, swap, 'claimableTokens(address,address)', ['address', 'address'], [tok, bob])),
+      2000n,
+    );
+
+    // Return-data bombs (up to 10,000 words = 320 KB) under a 450k gas cap:
+    // the token spends ~225k gas emitting 320 KB; unbounded returndata copying in CreditAtomicSwap
+    // would OOG with empty revert data, whereas bounded 32-byte assembly cleanly reverts TransferFailed().
+    for (const words of [2n, 4000n, 10_000n]) {
+      assert.ok((await c.send(alice, tok, call('setBombTransferWords(address,uint256)', ['address', 'uint256'], [bombDest, words]))).ok);
+      const res = await c.send(
+        bob,
+        swap,
+        call('withdrawClaimable(address,address)', ['address', 'address'], [tok, bombDest]),
+        0n,
+        450_000n,
+      );
+      assert.equal(res.revertId, errorId('TransferFailed'), `mode=${mode} return-bomb ${words} words reverts cleanly`);
+      assert.notEqual(res.errorType, 'out of gas', `mode=${mode} return-bomb ${words} words must not OOG`);
+      assert.equal(
+        u256(await view(c, swap, 'claimableTokens(address,address)', ['address', 'address'], [tok, bob])),
+        2000n,
+      );
+    }
+
+    // Revert-data bombs (up to 10,000 words = 320 KB) under the same 450k gas cap also revert cleanly.
+    for (const words of [4000n, 10_000n]) {
+      assert.ok((await c.send(alice, tok, call('setBombRevertWords(address,uint256)', ['address', 'uint256'], [revertBombDest, words]))).ok);
+      const res = await c.send(
+        bob,
+        swap,
+        call('withdrawClaimable(address,address)', ['address', 'address'], [tok, revertBombDest]),
+        0n,
+        450_000n,
+      );
+      assert.equal(res.revertId, errorId('TransferFailed'), `mode=${mode} revert-bomb ${words} words reverts cleanly`);
+      assert.notEqual(res.errorType, 'out of gas', `mode=${mode} revert-bomb ${words} words must not OOG`);
+    }
+
+    // Non-canonical 32-byte boolean word (e.g. 2) is rejected.
+    assert.ok((await c.send(alice, tok, call('setBadReturnWord(address,uint256)', ['address', 'uint256'], [badBoolDest, 2n]))).ok);
+    const badBoolRes = await c.send(
+      bob,
+      swap,
+      call('withdrawClaimable(address,address)', ['address', 'address'], [tok, badBoolDest]),
+    );
+    assert.equal(badBoolRes.revertId, errorId('TransferFailed'));
+
+    // Withdrawing to an unblocked destination succeeds for both standard (true) and USDT (void) tokens.
+    const okPull = await c.send(
+      bob,
+      swap,
+      call('withdrawClaimable(address,address)', ['address', 'address'], [tok, safeDest]),
+    );
+    assert.ok(okPull.ok, `mode=${mode} unblocked withdrawClaimable succeeds`);
+    assert.equal(await tokenBalance(c, tok, safeDest), 2000n);
+    assert.equal(
+      u256(await view(c, swap, 'claimableTokens(address,address)', ['address', 'address'], [tok, bob])),
+      0n,
+    );
+
+    // lockErc20 (_safeTransferFrom) also resists a 10,000-word return-data bomb on transferFrom -> swap.
+    assert.ok((await c.send(alice, tok, call('setBombTransferWords(address,uint256)', ['address', 'uint256'], [swap, 10_000n]))).ok);
+    const bombLock = await c.send(
+      alice,
+      swap,
+      call(
+        LOCK_ERC20,
+        ['address', 'uint256', 'address', 'bytes32', 'uint64', 'bytes32', 'string'],
+        [tok, 1000n, safeDest, hashlockOf(secret(0xf9)), START + 3600n, salt(200 + mode), ''],
+      ),
+      0n,
+      450_000n,
+    );
+    assert.equal(bombLock.revertId, errorId('TransferFailed'));
+    assert.notEqual(bombLock.errorType, 'out of gas');
+  }
+});
+
+test('randomized stateful invariant suite (160 steps) preserves ETH/ERC-20 solvency and prevents double settlement', async () => {
+  // Deterministic Mulberry32 PRNG for reproducible CI execution.
+  let rngState = 0x20270101;
+  const nextU32 = () => {
+    rngState = (rngState + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(rngState ^ (rngState >>> 15), 1 | rngState);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return (t ^ (t >>> 14)) >>> 0;
+  };
+  const randInt = (n) => nextU32() % n;
+  const randBigInt = (min, max) => min + (BigInt(nextU32()) % (max - min + 1n));
+
+  const c = await chain(1n);
+  const swap = await c.deploy('CreditAtomicSwap.sol', 'CreditAtomicSwap');
+  const tokStd = await token(c, 0);
+  const tokUsdt = await token(c, 1);
+  const rejecter = await c.deploy('test/SwapTestTokens.sol', 'RejectEth', ['bool'], [false]);
+
+  const ethAddr = c.eoa(0);
+  const eoaActors = [c.eoa(0xa11ce), c.eoa(0xb0b), c.eoa(0xca201), c.eoa(0xdafe)];
+  const allActors = [...eoaActors, rejecter];
+  const assets = [ethAddr, tokStd, tokUsdt];
+  const keyOf = (a) => a.toString().toLowerCase();
+
+  // Reference model
+  const openEscrows = [];
+  const settledEscrows = [];
+  const modelClaimable = new Map(
+    assets.map((asset) => [keyOf(asset), new Map(allActors.map((actor) => [keyOf(actor), 0n]))]),
+  );
+  // Track per-token actor block modes: 0=ok, 1=blockedRevert, 2=blockedFalse, 3=bombTransfer, 4=bombRevert
+  const tokenBlockMode = new Map([
+    [keyOf(tokStd), new Map(allActors.map((a) => [keyOf(a), 0]))],
+    [keyOf(tokUsdt), new Map(allActors.map((a) => [keyOf(a), 0]))],
+  ]);
+
+  let saltCounter = 1;
+  const stats = {
+    ethLocks: 0,
+    erc20Locks: 0,
+    claims: 0,
+    refunds: 0,
+    fallbackCredits: 0,
+    withdrawals: 0,
+    doubleSettlementReverts: 0,
+  };
+
+  const makeBytes32 = (seedVal) => {
+    const outBytes = new Uint8Array(32);
+    let v = BigInt(seedVal);
+    for (let i = 31; i >= 0; --i) {
+      outBytes[i] = Number(v & 0xffn);
+      v >>= 8n;
+    }
+    return outBytes;
+  };
+
+  async function assertInvariants(step) {
+    let sumOpenEth = 0n;
+    let sumOpenStd = 0n;
+    let sumOpenUsdt = 0n;
+
+    for (const e of openEscrows) {
+      assert.equal(await escrowStatus(c, swap, e.id), OPEN, `step ${step}: tracked open escrow status`);
+      if (keyOf(e.asset) === keyOf(ethAddr)) sumOpenEth += e.amount;
+      else if (keyOf(e.asset) === keyOf(tokStd)) sumOpenStd += e.amount;
+      else sumOpenUsdt += e.amount;
+    }
+
+    let sumClaimableEth = 0n;
+    let sumClaimableStd = 0n;
+    let sumClaimableUsdt = 0n;
+
+    for (const asset of assets) {
+      const aKey = keyOf(asset);
+      for (const actor of allActors) {
+        const expected = modelClaimable.get(aKey).get(keyOf(actor));
+        const actual = u256(
+          await view(c, swap, 'claimableTokens(address,address)', ['address', 'address'], [asset, actor]),
+        );
+        assert.equal(actual, expected, `step ${step}: claimableTokens(${aKey}, ${keyOf(actor)})`);
+        if (aKey === keyOf(ethAddr)) sumClaimableEth += actual;
+        else if (aKey === keyOf(tokStd)) sumClaimableStd += actual;
+        else sumClaimableUsdt += actual;
+      }
+    }
+
+    assert.equal(
+      await c.balance(swap),
+      sumOpenEth + sumClaimableEth,
+      `step ${step}: ETH solvency conservation violated`,
+    );
+    assert.equal(
+      await tokenBalance(c, tokStd, swap),
+      sumOpenStd + sumClaimableStd,
+      `step ${step}: std ERC-20 solvency conservation violated`,
+    );
+    assert.equal(
+      await tokenBalance(c, tokUsdt, swap),
+      sumOpenUsdt + sumClaimableUsdt,
+      `step ${step}: USDT ERC-20 solvency conservation violated`,
+    );
+  }
+
+  const TOTAL_STEPS = 160;
+  for (let step = 0; step < TOTAL_STEPS; ++step) {
+    // Weighted action selector ensuring rich coverage of locks, settlements, fallbacks, pulls, and replays.
+    const r = randInt(100);
+
+    if (r < 22 || (openEscrows.length === 0 && r < 60)) {
+      // Action 1: lockEth (EOA or RejectEth depositor, EOA or RejectEth recipient)
+      const depositor = allActors[randInt(allActors.length)];
+      const recipient = allActors[randInt(allActors.length)];
+      const amount = randBigInt(1n, 50_000n);
+      const duration = randBigInt(MIN, MAX);
+      const expiry = c.now() + duration;
+      const preimage = makeBytes32(0x100000 + saltCounter);
+      const s = makeBytes32(0x200000 + saltCounter++);
+
+      let res;
+      if (keyOf(depositor) === keyOf(rejecter)) {
+        res = await c.send(
+          eoaActors[0],
+          rejecter,
+          call(
+            'lockEth(address,address,bytes32,uint64,bytes32)',
+            ['address', 'address', 'bytes32', 'uint64', 'bytes32'],
+            [swap, recipient, hashlockOf(preimage), expiry, s],
+          ),
+          amount,
+        );
+      } else {
+        res = await c.send(
+          depositor,
+          swap,
+          call(LOCK_ETH, ['address', 'bytes32', 'uint64', 'bytes32', 'string'], [recipient, hashlockOf(preimage), expiry, s, '']),
+          amount,
+        );
+      }
+      assert.ok(res.ok, `step ${step}: lockEth`);
+      openEscrows.push({
+        id: b32(res.ret),
+        asset: ethAddr,
+        depositor,
+        recipient,
+        amount,
+        preimage,
+        expiry,
+      });
+      stats.ethLocks += 1;
+    } else if (r < 44) {
+      // Action 2: lockErc20 (std or USDT)
+      const tok = randInt(2) === 0 ? tokStd : tokUsdt;
+      const depositor = eoaActors[randInt(eoaActors.length)];
+      const recipient = allActors[randInt(allActors.length)];
+      const amount = randBigInt(1n, 50_000n);
+      const duration = randBigInt(MIN, MAX);
+      const expiry = c.now() + duration;
+      const preimage = makeBytes32(0x300000 + saltCounter);
+      const s = makeBytes32(0x400000 + saltCounter++);
+
+      await fundAndApprove(c, tok, depositor, swap, amount);
+      const res = await c.send(
+        depositor,
+        swap,
+        call(
+          LOCK_ERC20,
+          ['address', 'uint256', 'address', 'bytes32', 'uint64', 'bytes32', 'string'],
+          [tok, amount, recipient, hashlockOf(preimage), expiry, s, ''],
+        ),
+      );
+      const depBlock = tokenBlockMode.get(keyOf(tok)).get(keyOf(depositor));
+      if (depBlock === 1 || depBlock === 2) {
+        assert.equal(res.revertId, errorId('TransferFailed'), `step ${step}: blocked depositor lockErc20 reverts`);
+      } else {
+        assert.ok(res.ok, `step ${step}: lockErc20`);
+        openEscrows.push({
+          id: b32(res.ret),
+          asset: tok,
+          depositor,
+          recipient,
+          amount,
+          preimage,
+          expiry,
+        });
+        stats.erc20Locks += 1;
+      }
+    } else if (r < 54) {
+      // Action 3: toggle token block / return-bomb mode on an actor
+      const tok = randInt(2) === 0 ? tokStd : tokUsdt;
+      const actor = allActors[randInt(allActors.length)];
+      const mode = randInt(5); // 0=clear, 1=blockedRevert, 2=blockedFalse, 3=bombTransfer, 4=bombRevert
+      const admin = eoaActors[0];
+      assert.ok((await c.send(admin, tok, call('setBlockedRevert(address,bool)', ['address', 'bool'], [actor, mode === 1]))).ok);
+      assert.ok((await c.send(admin, tok, call('setBlockedFalse(address,bool)', ['address', 'bool'], [actor, mode === 2]))).ok);
+      assert.ok((await c.send(admin, tok, call('setBombTransferWords(address,uint256)', ['address', 'uint256'], [actor, mode === 3 ? 64n : 0n]))).ok);
+      assert.ok((await c.send(admin, tok, call('setBombRevertWords(address,uint256)', ['address', 'uint256'], [actor, mode === 4 ? 64n : 0n]))).ok);
+      tokenBlockMode.get(keyOf(tok)).set(keyOf(actor), mode);
+    } else if (r < 64) {
+      // Action 4: advance time (sometimes crossing expiries)
+      const delta = randBigInt(600n, 10n * 24n * 3600n);
+      c.setTime(c.now() + delta);
+    } else if (r < 76 && openEscrows.length > 0) {
+      // Action 5: claim an open escrow (testing wrong preimage / expired / valid push or fallback)
+      const idx = randInt(openEscrows.length);
+      const e = openEscrows[idx];
+      const caller = eoaActors[randInt(eoaActors.length)];
+      if (c.now() >= e.expiry) {
+        const res = await c.send(caller, swap, call(CLAIM, ['bytes32', 'bytes32'], [e.id, e.preimage]));
+        assert.equal(res.revertId, errorId('EscrowExpired'), `step ${step}: expired claim reverts`);
+      } else {
+        // Occasionally probe wrong preimage first
+        if (randInt(3) === 0) {
+          const badP = new Uint8Array(e.preimage);
+          badP[0] ^= 0xff;
+          const badRes = await c.send(caller, swap, call(CLAIM, ['bytes32', 'bytes32'], [e.id, badP]));
+          assert.equal(badRes.revertId, errorId('InvalidSha256Preimage'));
+        }
+        const res = await c.send(caller, swap, call(CLAIM, ['bytes32', 'bytes32'], [e.id, e.preimage]));
+        assert.ok(res.ok, `step ${step}: valid claim succeeds`);
+        assert.equal(await escrowStatus(c, swap, e.id), CLAIMED);
+        openEscrows.splice(idx, 1);
+        settledEscrows.push({ id: e.id, preimage: e.preimage, status: CLAIMED });
+        stats.claims += 1;
+
+        const expectFallback =
+          keyOf(e.asset) === keyOf(ethAddr)
+            ? keyOf(e.recipient) === keyOf(rejecter)
+            : tokenBlockMode.get(keyOf(e.asset)).get(keyOf(e.recipient)) !== 0;
+        if (expectFallback) {
+          const m = modelClaimable.get(keyOf(e.asset));
+          m.set(keyOf(e.recipient), m.get(keyOf(e.recipient)) + e.amount);
+          stats.fallbackCredits += 1;
+        }
+      }
+    } else if (r < 86 && openEscrows.length > 0) {
+      // Action 6: refund an open escrow
+      const idx = randInt(openEscrows.length);
+      const e = openEscrows[idx];
+      const caller = eoaActors[randInt(eoaActors.length)];
+      if (c.now() < e.expiry) {
+        const res = await c.send(caller, swap, call(REFUND, ['bytes32'], [e.id]));
+        assert.equal(res.revertId, errorId('EscrowNotYetExpired'), `step ${step}: early refund reverts`);
+      } else {
+        const res = await c.send(caller, swap, call(REFUND, ['bytes32'], [e.id]));
+        assert.ok(res.ok, `step ${step}: expired refund succeeds`);
+        assert.equal(await escrowStatus(c, swap, e.id), REFUNDED);
+        openEscrows.splice(idx, 1);
+        settledEscrows.push({ id: e.id, preimage: e.preimage, status: REFUNDED });
+        stats.refunds += 1;
+
+        const expectFallback =
+          keyOf(e.asset) === keyOf(ethAddr)
+            ? keyOf(e.depositor) === keyOf(rejecter)
+            : tokenBlockMode.get(keyOf(e.asset)).get(keyOf(e.depositor)) !== 0;
+        if (expectFallback) {
+          const m = modelClaimable.get(keyOf(e.asset));
+          m.set(keyOf(e.depositor), m.get(keyOf(e.depositor)) + e.amount);
+          stats.fallbackCredits += 1;
+        }
+      }
+    } else if (r < 94) {
+      // Action 7: withdrawClaimable for a positive balance if any exists
+      const positive = [];
+      for (const asset of assets) {
+        for (const actor of allActors) {
+          const bal = modelClaimable.get(keyOf(asset)).get(keyOf(actor));
+          if (bal > 0n) positive.push({ asset, actor, bal });
+        }
+      }
+      if (positive.length > 0) {
+        const pick = positive[randInt(positive.length)];
+        const dest = eoaActors[randInt(eoaActors.length)];
+        let res;
+        let expectFail = false;
+
+        if (keyOf(pick.actor) === keyOf(rejecter) && keyOf(pick.asset) === keyOf(ethAddr)) {
+          res = await c.send(
+            eoaActors[0],
+            rejecter,
+            call('pullEth(address,address)', ['address', 'address'], [swap, dest]),
+          );
+        } else {
+          const selfPull = randInt(2) === 0;
+          const targetDest = selfPull ? pick.actor : dest;
+          expectFail =
+            keyOf(pick.asset) === keyOf(ethAddr)
+              ? keyOf(targetDest) === keyOf(rejecter)
+              : tokenBlockMode.get(keyOf(pick.asset)).get(keyOf(targetDest)) !== 0;
+          res = await c.send(
+            pick.actor,
+            swap,
+            selfPull
+              ? call('withdrawClaimable(address)', ['address'], [pick.asset])
+              : call('withdrawClaimable(address,address)', ['address', 'address'], [pick.asset, dest]),
+          );
+        }
+
+        if (expectFail) {
+          assert.equal(res.revertId, errorId('TransferFailed'), `step ${step}: blocked withdrawClaimable reverts cleanly`);
+        } else {
+          assert.ok(res.ok, `step ${step}: unblocked withdrawClaimable succeeds`);
+          modelClaimable.get(keyOf(pick.asset)).set(keyOf(pick.actor), 0n);
+          stats.withdrawals += 1;
+        }
+      }
+    } else if (settledEscrows.length > 0) {
+      // Action 8: adversarial double-claim and double-refund attempts on already-settled escrows
+      const sEsc = settledEscrows[randInt(settledEscrows.length)];
+      const caller = eoaActors[randInt(eoaActors.length)];
+      const dblClaim = await c.send(caller, swap, call(CLAIM, ['bytes32', 'bytes32'], [sEsc.id, sEsc.preimage]));
+      assert.equal(dblClaim.revertId, errorId('EscrowNotOpen'), `step ${step}: double-claim must revert EscrowNotOpen`);
+      const dblRefund = await c.send(caller, swap, call(REFUND, ['bytes32'], [sEsc.id]));
+      assert.equal(dblRefund.revertId, errorId('EscrowNotOpen'), `step ${step}: double-refund must revert EscrowNotOpen`);
+      assert.equal(await escrowStatus(c, swap, sEsc.id), sEsc.status);
+      stats.doubleSettlementReverts += 2;
+    }
+
+    await assertInvariants(step);
+  }
+
+  // Final sweep: attempt double-claim and double-refund on every settled escrow.
+  for (const sEsc of settledEscrows) {
+    assert.equal(
+      (await c.send(eoaActors[0], swap, call(CLAIM, ['bytes32', 'bytes32'], [sEsc.id, sEsc.preimage]))).revertId,
+      errorId('EscrowNotOpen'),
+    );
+    assert.equal(
+      (await c.send(eoaActors[0], swap, call(REFUND, ['bytes32'], [sEsc.id]))).revertId,
+      errorId('EscrowNotOpen'),
+    );
+    stats.doubleSettlementReverts += 2;
+  }
+  await assertInvariants('final');
+
+  assert.ok(stats.ethLocks >= 10, `expected >= 10 ETH locks, got ${stats.ethLocks}`);
+  assert.ok(stats.erc20Locks >= 10, `expected >= 10 ERC-20 locks, got ${stats.erc20Locks}`);
+  assert.ok(stats.claims >= 3, `expected >= 3 claims, got ${stats.claims}`);
+  assert.ok(stats.refunds >= 3, `expected >= 3 refunds, got ${stats.refunds}`);
+  assert.ok(stats.fallbackCredits >= 1, `expected >= 1 fallback credit, got ${stats.fallbackCredits}`);
+  assert.ok(stats.withdrawals >= 1, `expected >= 1 withdrawClaimable pull, got ${stats.withdrawals}`);
+  assert.ok(stats.doubleSettlementReverts >= 10, `expected >= 10 double-settlement checks, got ${stats.doubleSettlementReverts}`);
+});
+
+test('Foundry fuzz/invariant sources compile cleanly with solc 0.8.38 and CreditAtomicSwap bytecode is deterministic', () => {
+  const lf = (p) => readFileSync(here(p), 'utf8').replace(/\r\n/g, '\n');
+
+  const compileStandalone = () =>
+    JSON.parse(
+      solc.compile(
+        JSON.stringify({
+          language: 'Solidity',
+          sources: { 'CreditAtomicSwap.sol': { content: lf('../CreditAtomicSwap.sol') } },
+          settings: {
+            evmVersion: EVM_VERSION,
+            optimizer: { enabled: true, runs: 200 },
+            outputSelection: { '*': { '*': ['evm.bytecode.object', 'evm.deployedBytecode.object'] } },
+          },
+        }),
+      ),
+    );
+
+  const run1 = compileStandalone();
+  const run2 = compileStandalone();
+  assert.deepEqual((run1.errors || []).map((e) => e.formattedMessage), []);
+  assert.deepEqual((run2.errors || []).map((e) => e.formattedMessage), []);
+  const c1 = run1.contracts['CreditAtomicSwap.sol'].CreditAtomicSwap.evm;
+  const c2 = run2.contracts['CreditAtomicSwap.sol'].CreditAtomicSwap.evm;
+  assert.equal(c1.bytecode.object, c2.bytecode.object, 'creation bytecode must be deterministic');
+  assert.equal(c1.deployedBytecode.object, c2.deployedBytecode.object, 'deployed bytecode must be deterministic');
+
+  const foundryCompile = JSON.parse(
+    solc.compile(
+      JSON.stringify({
+        language: 'Solidity',
+        sources: {
+          'CreditAtomicSwap.sol': { content: lf('../CreditAtomicSwap.sol') },
+          'test/SwapTestTokens.sol': { content: lf('./SwapTestTokens.sol') },
+          'test/foundry/CreditAtomicSwap.t.sol': { content: lf('./foundry/CreditAtomicSwap.t.sol') },
+          'test/foundry/CreditAtomicSwap.invariant.t.sol': {
+            content: lf('./foundry/CreditAtomicSwap.invariant.t.sol'),
+          },
+        },
+        settings: {
+          evmVersion: EVM_VERSION,
+          optimizer: { enabled: true, runs: 200 },
+          outputSelection: { '*': { '*': ['evm.bytecode.object'] } },
+        },
+      }),
+    ),
+  );
+  assert.deepEqual((foundryCompile.errors || []).map((e) => e.formattedMessage), []);
 });

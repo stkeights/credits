@@ -1,7 +1,10 @@
-# Node.js / Solidity tooling
+# Node.js / Solidity / Foundry tooling
 node_modules/
 artifacts/
 cache/
+cache_forge/
+out/
+broadcast/
 
 # OS & Editors
 .DS_Store

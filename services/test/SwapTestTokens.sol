@@ -63,6 +63,8 @@ contract TestToken {
     mapping(address => bool) public blockedRevert;
     mapping(address => bool) public blockedFalse;
     mapping(address => uint256) public bombTransferWords;
+    mapping(address => uint256) public bombRevertWords;
+    mapping(address => uint256) public badReturnWord;
 
     error AccountBlacklisted();
 
@@ -95,6 +97,14 @@ contract TestToken {
         bombTransferWords[who] = words;
     }
 
+    function setBombRevertWords(address who, uint256 words) external {
+        bombRevertWords[who] = words;
+    }
+
+    function setBadReturnWord(address who, uint256 word) external {
+        badReturnWord[who] = word;
+    }
+
     function transfer(address to, uint256 value) external {
         _move(msg.sender, to, value);
     }
@@ -106,11 +116,25 @@ contract TestToken {
 
     function _move(address from, address to, uint256 value) private {
         if (blockedRevert[from] || blockedRevert[to]) revert AccountBlacklisted();
+        uint256 revertBomb = bombRevertWords[to];
+        if (revertBomb > 0) {
+            assembly {
+                mstore(0, 0xdead)
+                revert(0, mul(revertBomb, 32))
+            }
+        }
         uint256 bombWords = bombTransferWords[to];
         if (bombWords > 0) {
             assembly {
                 mstore(0, 1)
                 return(0, mul(bombWords, 32))
+            }
+        }
+        uint256 badWord = badReturnWord[to];
+        if (badWord != 0) {
+            assembly {
+                mstore(0, badWord)
+                return(0, 32)
             }
         }
         if (mode == 2 || blockedFalse[from] || blockedFalse[to]) {
