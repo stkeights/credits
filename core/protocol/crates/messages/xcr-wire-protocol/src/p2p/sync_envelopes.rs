@@ -48,7 +48,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use xcr_codec::wire::WireError;
-use xcr_primitives::EpochId;
+use xcr_primitives::{EpochId, Hash32};
 
 use super::{SealHeader, SyncEpochWorkWitness, SyncItem};
 use crate::release_wire::{CHECKPOINT_SEAL_EXT_MAGIC, PRE_SUNSET_ROTATION_EXT_MAGIC};
@@ -71,6 +71,71 @@ pub const MAX_CONVERGENCE_WITNESSES_FILE_BYTES: usize = 32 * 1024 * 1024;
 /// Default Genesis Convergence Window epoch span (`60` epochs on Mainnet).
 pub const DEFAULT_CONVERGENCE_WITNESS_WINDOW_EPOCHS: u64 =
     xcr_consensus::MAINNET_GENESIS_CONVERGENCE_EPOCHS;
+
+/// Consensus-committed 4-byte structured TLV tag in [`SealHeader::extensions`] carrying a
+/// non-zero 32-byte RPO-256 committee root (`[b"XCRR"][32u32 LE][root: 32 B]`, `DA-C3 F-05`)
+/// for Suite-`0x04` recursive light-client checkpoint verification.
+pub const RPO_COMMITTEE_ROOT_EXT_MAGIC: [u8; 4] = *b"XCRR";
+
+/// Encodes a canonical 40-byte structured TLV `SealHeader::extensions` entry carrying an RPO-256
+/// committee root (`[b"XCRR"][32u32 LE][root: 32 B]`).
+#[must_use]
+pub fn encode_rpo_committee_root_ext_tlv(root: Hash32) -> [u8; 40] {
+    let mut out = [0u8; 40];
+    out[..4].copy_from_slice(&RPO_COMMITTEE_ROOT_EXT_MAGIC);
+    out[4..8].copy_from_slice(&32u32.to_le_bytes());
+    out[8..40].copy_from_slice(root.as_bytes());
+    out
+}
+
+/// Extracts a consensus-committed non-zero 32-byte RPO-256 committee root from
+/// [`SealHeader::extensions`] using the canonical structured record walker (rejecting truncated
+/// streams, trailing garbage, smuggled bytes inside another TLV's payload, zero roots, or
+/// conflicting duplicate `XCRR` entries).
+#[must_use]
+pub fn extract_rpo_committee_root_ext(header: &SealHeader) -> Option<Hash32> {
+    let ext = &header.extensions;
+    let mut pos = 0usize;
+    let mut found: Option<Hash32> = None;
+    while pos < ext.len() {
+        let tag_end = pos.checked_add(4)?;
+        let tag = ext.get(pos..tag_end)?;
+        if tag == PRE_SUNSET_ROTATION_EXT_MAGIC || tag == CHECKPOINT_SEAL_EXT_MAGIC {
+            let next = pos.checked_add(36)?;
+            if next > ext.len() {
+                return None;
+            }
+            pos = next;
+        } else {
+            let len_end = tag_end.checked_add(4)?;
+            let len_arr: [u8; 4] = ext.get(tag_end..len_end)?.try_into().ok()?;
+            let val_len = u32::from_le_bytes(len_arr) as usize;
+            let next = len_end.checked_add(val_len)?;
+            if next > ext.len() {
+                return None;
+            }
+            if tag == RPO_COMMITTEE_ROOT_EXT_MAGIC {
+                if val_len != 32 {
+                    return None;
+                }
+                let root_bytes: [u8; 32] = ext.get(len_end..next)?.try_into().ok()?;
+                let root = Hash32::from_bytes(root_bytes);
+                if root == Hash32::ZERO {
+                    return None;
+                }
+                if let Some(prev) = found {
+                    if prev != root {
+                        return None;
+                    }
+                } else {
+                    found = Some(root);
+                }
+            }
+            pos = next;
+        }
+    }
+    found
+}
 
 /// Returns the [`SealHeader`] of a seal-link [`SyncItem`] (`GenesisSealLink`, `SealLink`, or
 /// `HandoverSealLink`), or `None` for any other variant.
@@ -620,8 +685,76 @@ mod tests {
             xcrp[..35].to_vec()
         )));
 
-        let mut trailing = xcrp;
+        let mut trailing = xcrp.clone();
         trailing.push(0x99);
         assert!(!sync_item_has_release_authority_ext(&with_ext(trailing)));
+
+        // 5. Structured `XCRR` TLV (`encode_rpo_committee_root_ext_tlv` / `extract_rpo_committee_root_ext`):
+        //    coexists cleanly with `XCRP`/`XCRC`, rejects zero root, smuggling, truncation, and conflicts.
+        let rpo_root = Hash32([0x5a; 32]);
+        let xcrr = encode_rpo_committee_root_ext_tlv(rpo_root);
+        let mk_hdr = |extensions: Vec<u8>| SealHeader {
+            version: 2,
+            shard_id: 0,
+            epoch: EpochId(100),
+            time_unix: 1_800_000_000,
+            epoch_seed: Hash32::ZERO,
+            prev_seal_id: Hash32::ZERO,
+            body_digest: Hash32::ZERO,
+            state_root: Hash32::ZERO,
+            next_committee_root: Hash32::ZERO,
+            next_epoch_seed: Hash32::ZERO,
+            endurance_after: xcr_primitives::Amount::ZERO,
+            payout_root: Hash32::ZERO,
+            relay_context_digest: Hash32::ZERO,
+            cumulative_ponc_work: 0,
+            chain_domain_hash: Hash32::ZERO,
+            extensions,
+        };
+        assert_eq!(
+            extract_rpo_committee_root_ext(&mk_hdr(xcrr.to_vec())),
+            Some(rpo_root)
+        );
+        // Coexistence with XCRP in either order: BOTH extractors succeed!
+        let mut xcrr_then_xcrp = xcrr.to_vec();
+        xcrr_then_xcrp.extend_from_slice(&xcrp);
+        assert_eq!(
+            extract_rpo_committee_root_ext(&mk_hdr(xcrr_then_xcrp.clone())),
+            Some(rpo_root)
+        );
+        assert!(sync_item_has_release_authority_ext(&with_ext(
+            xcrr_then_xcrp
+        )));
+        let mut xcrp_then_xcrr = xcrp;
+        xcrp_then_xcrr.extend_from_slice(&xcrr);
+        assert_eq!(
+            extract_rpo_committee_root_ext(&mk_hdr(xcrp_then_xcrr.clone())),
+            Some(rpo_root)
+        );
+        assert!(sync_item_has_release_authority_ext(&with_ext(
+            xcrp_then_xcrr
+        )));
+        // Zero root rejected.
+        assert_eq!(
+            extract_rpo_committee_root_ext(&mk_hdr(
+                encode_rpo_committee_root_ext_tlv(Hash32::ZERO).to_vec()
+            )),
+            None
+        );
+        // Smuggled inside another TLV's payload rejected.
+        let mut smuggled_xcrr = Vec::new();
+        smuggled_xcrr.extend_from_slice(b"XFUT");
+        smuggled_xcrr.extend_from_slice(&40u32.to_le_bytes());
+        smuggled_xcrr.extend_from_slice(&xcrr);
+        assert_eq!(extract_rpo_committee_root_ext(&mk_hdr(smuggled_xcrr)), None);
+        // Conflicting duplicate XCRR entries rejected.
+        let mut conflicting = xcrr.to_vec();
+        conflicting.extend_from_slice(&encode_rpo_committee_root_ext_tlv(Hash32([0x6b; 32])));
+        assert_eq!(extract_rpo_committee_root_ext(&mk_hdr(conflicting)), None);
+        // Unframed legacy 36-byte `XCRR || root` rejected (must be structured 40-byte TLV).
+        let mut unframed = Vec::new();
+        unframed.extend_from_slice(&RPO_COMMITTEE_ROOT_EXT_MAGIC);
+        unframed.extend_from_slice(rpo_root.as_bytes());
+        assert_eq!(extract_rpo_committee_root_ext(&mk_hdr(unframed)), None);
     }
 }
