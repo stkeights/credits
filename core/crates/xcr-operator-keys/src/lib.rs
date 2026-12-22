@@ -5,6 +5,27 @@
 //!
 //! `launch-key` prints the launch key. `enroll-key` prints the public key Sam gives
 //! someone while they make their own key. `authentication-key` makes that key.
+//!
+//! # Examples
+//!
+//! Validate a remembered phrase before key stretching:
+//!
+//! ```
+//! let normalized = xcr_operator_keys::accepted_phrase("  correct   horse battery staple ")
+//!     .expect("valid four-word phrase");
+//! assert_eq!(normalized.as_str(), "correct horse battery staple");
+//! assert!(xcr_operator_keys::accepted_phrase("password").is_err());
+//! ```
+//!
+//! Compute the FIPS 180-4 SHA-512 pre-hash fed into Argon2id:
+//!
+//! ```
+//! let digest = xcr_operator_keys::phrase_digest("correct horse battery staple");
+//! assert_eq!(digest.len(), 64);
+//! ```
+
+#![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 mod derive;
 mod files;
@@ -13,6 +34,12 @@ mod prompt;
 mod sha512;
 mod ssh_ed25519;
 
+pub use crate::derive::{
+    PHRASE_KDF, derive_authentication, derive_authentication_with, derive_classical,
+    derive_classical_with, derive_enroll, derive_enroll_with, phrase_digest,
+};
+pub use crate::phrase::accepted_phrase;
+
 use std::env;
 use std::io::{self, Write};
 use std::process;
@@ -20,8 +47,6 @@ use std::process;
 use xcr_release::{
     OFFICIAL_RELEASE_AUTHORITY_KEY_HEX, OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX, ReleaseAuthority,
 };
-
-use crate::derive::{derive_authentication, derive_classical, derive_enroll};
 
 /// The classical (64-hex) launch key already pinned. A keyholder's command refuses this value.
 const LAUNCH_CLASSICAL_KEY: &str = OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX;
@@ -45,6 +70,13 @@ struct Opts {
     password_stdin: bool,
 }
 
+/// CLI entrypoint for both `xcr-operator-keys` and the `xcr-keys` compatibility binary.
+///
+/// # Examples
+///
+/// ```no_run
+/// xcr_operator_keys::cli_main();
+/// ```
 pub fn cli_main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
@@ -157,7 +189,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Opts, String> {
             })?;
             Command::AuthenticationKey { public_key }
         }
-        _ => unreachable!(),
+        _ => return Err(format!("unknown command {name}\n{}", usage())),
     };
     Ok(Opts {
         command,
@@ -197,14 +229,17 @@ fn canonical_public_key_against(
 }
 
 fn decode_public_key(hex: &str) -> io::Result<[u8; 33]> {
+    const BAD_KEY: &str = "the public key from enroll-key is 66 hex characters and starts with 04.";
+    if !hex.is_ascii() || hex.len() != 66 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, BAD_KEY));
+    }
     let mut out = [0u8; 33];
     for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the public key from enroll-key is 66 hex characters and starts with 04.",
-            )
-        })?;
+        let pair = hex
+            .get(i * 2..i * 2 + 2)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, BAD_KEY))?;
+        *byte = u8::from_str_radix(pair, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, BAD_KEY))?;
     }
     Ok(out)
 }
@@ -368,5 +403,22 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn decode_public_key_rejects_short_long_and_multibyte_utf8_without_panicking() {
+        let valid = format!("04{}", "ab".repeat(32));
+        let bytes = decode_public_key(&valid).unwrap();
+        assert_eq!(bytes[0], 0x04);
+        assert_eq!(bytes[32], 0xab);
+
+        assert!(decode_public_key("").is_err());
+        assert!(decode_public_key("04ab").is_err());
+        assert!(decode_public_key(&"04".repeat(34)).is_err());
+        // 22 three-byte UTF-8 characters = 66 bytes total, non-ASCII: must return Err, never panic.
+        let multibyte_66 = "€".repeat(22);
+        assert_eq!(multibyte_66.len(), 66);
+        assert!(decode_public_key(&multibyte_66).is_err());
+        assert!(decode_public_key(&format!("04{}", "zz".repeat(32))).is_err());
     }
 }

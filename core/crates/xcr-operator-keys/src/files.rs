@@ -28,6 +28,18 @@ pub fn write_node_identity(path: &Path, seed: &[u8; 32]) -> io::Result<()> {
     write_new(path, encode_node_key_bytes(seed))
 }
 
+/// Flushes parent directory metadata on Unix so a newly published `hard_link` or `create_new`
+/// entry survives sudden power loss.
+#[cfg(unix)]
+fn sync_parent_dir(dir: &Path) -> io::Result<()> {
+    fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// Atomically creates `path` with owner-only permissions and never overwrites an existing file
 /// or follows a symlink (eliminating the check-then-write TOCTOU window).
 fn write_new(path: &Path, mut buf: [u8; SEED_FILE_LEN]) -> io::Result<()> {
@@ -64,7 +76,7 @@ fn write_new(path: &Path, mut buf: [u8; SEED_FILE_LEN]) -> io::Result<()> {
         match fs::hard_link(&tmp, path) {
             Ok(()) => {
                 let _ = fs::remove_file(&tmp);
-                Ok(())
+                sync_parent_dir(dir)
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 let _ = fs::remove_file(&tmp);
@@ -93,7 +105,8 @@ fn write_new(path: &Path, mut buf: [u8; SEED_FILE_LEN]) -> io::Result<()> {
                     let _ = fs::remove_file(path);
                     return Err(err);
                 }
-                Ok(())
+                drop(direct);
+                sync_parent_dir(dir)
             }
         }
     })();

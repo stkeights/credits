@@ -60,6 +60,12 @@ Authentication key : <66 hex characters starting with 04>
 
 They send that line back. It is the authentication key that goes into the release key. Typing their phrase again rebuilds it. Nothing is written to a file.
 
+## Security & Audit Posture
+
+- **Zero third-party dependencies:** `xcr-keys` has zero `crates.io` dependencies (enforced in CI by `cargo deny check` and a `Cargo.lock` source gate) and enforces `#![forbid(unsafe_code)]` across its library and CLI binaries.
+- **First-party zero-dependency cryptography:** Key derivation and signing primitives (SHA-512, Argon2id, Ed25519, Curve25519, and post-quantum release authority keys) are implemented in Credits' first-party zero-dependency `xcr-protocol` / `xcr-crypto` crates. Formal third-party cryptographic and implementation security audits are scheduled prior to Mainnet Genesis (`2027-01-01T00:00:00Z`).
+- **Reporting vulnerabilities (`SECURITY.md`):** Do not open public issues for security vulnerabilities. Report vulnerabilities privately via [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new) following the Credits `SECURITY.md` disclosure policy in `xcr-org/xcr-core`.
+
 ## Licence
 
 Source code is licensed under [`Apache-2.0`](LICENSE) (see [`LICENSING.md`](LICENSING.md)). Use of the **Credits** and **XCR** names and the `∀` mark is governed by [`TRADEMARK.md`](TRADEMARK.md).
