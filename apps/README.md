@@ -13,7 +13,7 @@ The phone wallet engine and the Android / iOS shells live in [`xcr-org/xcr-mobil
 
 ## Build and test
 
-You need Rust 1.88 or later. On Linux, also install the GUI headers that CI installs: `pkg-config libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev`.
+You need Rust 1.100.0 or later (see `rust-toolchain.toml`). On Linux, also install the GUI headers that CI installs: `pkg-config libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev`.
 
 ```bash
 cargo fmt --all -- --check
@@ -67,8 +67,11 @@ cargo run -p xcr-ui --example gallery
 | :--- | :--- |
 | [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) | Sealed consensus, cryptography, zero-knowledge, STARK, PoNC and wire-protocol rules crates |
 | [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) | Runtime node library (`xcr-node`), command-line wallet (`xcr-cli`), wallet SDK (`xcr-sdk`), release verifier (`xcr-release`) and protocol specifications |
-| [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway) | Self-hosted merchant gateway (`xcr-gateway`): checkout and `HTTP 402` payment endpoints, browser wallet, explorer snapshotter and the EVM atomic-swap contract |
-| [`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console) | Unified zero-third-party-dependency 60-FPS terminal wallet, miner and server node (`xcr-console`), with `install.sh` and `install.ps1` installers |
+| [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway) | Self-hosted headless merchant gateway (`xcr-gateway`): checkout, `HTTP 402` payment and reverse-proxy endpoints, metered streams, `/mcp` agent allowances and keyless transaction relay |
+| [`xcr-org/xcr-web-wallet`](https://github.com/xcr-org/xcr-web-wallet) | Loopback browser wallet UI (`xcr-web-wallet`), `<xcr-micropass>` popup and standalone practice-chain sandbox |
+| [`xcr-org/xcr-explorer`](https://github.com/xcr-org/xcr-explorer) | Keyless read-only public network explorer and `--snapshot` emitter (`xcr-explorer`) |
+| [`xcr-org/xcr-evm-swaps`](https://github.com/xcr-org/xcr-evm-swaps) | Ownerless Solidity SHA-256 HTLC atomic-swap contract (`CreditAtomicSwap.sol`) |
+| [`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console) | Unified zero-third-party-dependency 40-FPS terminal wallet, miner and server node (`xcr-console`), with `install.sh` and `install.ps1` installers |
 | [`xcr-org/xcr-keys`](https://github.com/xcr-org/xcr-keys) | Phrase-stretched launch and keyholder ceremony tool (`xcr-keys`) |
 | [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) (this repository) | Shared design system (`xcr-ui`) and Bitcoin/Litecoin library (`xcr-multichain`) |
 | [`xcr-org/xcr-mobile`](https://github.com/xcr-org/xcr-mobile) | Shared phone engine (`xcr-mobile`) plus Android and iOS platform workspaces |
