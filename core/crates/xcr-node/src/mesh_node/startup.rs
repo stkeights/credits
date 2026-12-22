@@ -361,14 +361,29 @@ pub(super) fn build_mesh_node_state_with_options(
         load_stealth_announcements_hot_filtered(&cfg.data_dir, |addr| {
             ledger.stealth_utxos.get(addr).is_some_and(|a| !a.is_zero())
         });
+    let live_stealth_utxos = ledger
+        .stealth_utxos
+        .values()
+        .filter(|a| !a.is_zero())
+        .count() as u64;
     let (mut stealth_memos, stealth_memos_order, stealth_memos_disk_index) =
-        load_stealth_memos_bounded(&cfg.data_dir, MAX_HOT_STEALTH_CACHE, |addr| {
-            ledger.stealth_utxos.get(addr).is_some_and(|a| !a.is_zero())
-        });
+        load_stealth_memos_bounded_with_live_cap(
+            &cfg.data_dir,
+            MAX_HOT_STEALTH_CACHE,
+            Some(live_stealth_utxos),
+            |addr| ledger.stealth_utxos.get(addr).is_some_and(|a| !a.is_zero()),
+        );
     let (mut stealth_v3_meta, stealth_v3_meta_order, stealth_v3_meta_disk_index) =
-        load_stealth_v3_meta_bounded(&cfg.data_dir, MAX_STEALTH_V3_META_ENTRIES, |addr| {
-            ledger.stealth_utxos.get(addr).is_some_and(|a| !a.is_zero())
-        });
+        load_stealth_v3_meta_bounded_with_live_cap(
+            &cfg.data_dir,
+            MAX_STEALTH_V3_META_ENTRIES,
+            Some(
+                live_stealth_utxos.saturating_mul(
+                    xcr_state::disk_formats::MAX_STEALTH_CANDIDATES_PER_UTXO as u64,
+                ),
+            ),
+            |addr| ledger.stealth_utxos.get(addr).is_some_and(|a| !a.is_zero()),
+        );
     prune_spent_stealth_entries(&ledger, &mut stealth_announcements, &mut stealth_memos);
     let stealth_hot_order: VecDeque<Address> = stealth_announcements.keys().copied().collect();
     stealth_extra_candidates

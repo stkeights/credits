@@ -1796,37 +1796,110 @@ pub(super) fn compact_stealth_memos_streaming(
     )
 }
 
+/// Scans `0..clean_len` of `stealth_memos.bin` in `O(1)` extra RAM (`seek_relative` skips
+/// non-matching payloads) to verify that no key currently in `hot_map` appeared at an earlier byte
+/// offset (`RC-CORE-3F-02`). Whenever an earlier first-wins occurrence is found, `hot_map` and
+/// `hot_offsets` are immediately repaired to that first-wins payload so even if compaction fails
+/// (e.g. disk full), in-memory lookups uphold strict first-wins immutability.
+fn repair_hot_stealth_memos_first_wins(
+    path: &Path,
+    clean_len: u64,
+    hot_map: &mut BTreeMap<Address, Vec<u8>>,
+    hot_offsets: &mut BTreeMap<Address, u64>,
+) -> bool {
+    let Ok(file) = xcr_durable_fs::open_regular_nofollow(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    let mut scan_off = 0u64;
+    let mut hdr = [0u8; STEALTH_MEMO_HEADER_BYTES];
+    let mut found_dup = false;
+    while scan_off.saturating_add(STEALTH_MEMO_HEADER_BYTES as u64) <= clean_len {
+        if reader.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let len = hdr[32] as usize;
+        let rec_len = (STEALTH_MEMO_HEADER_BYTES + len) as u64;
+        if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
+            || scan_off.saturating_add(rec_len) > clean_len
+        {
+            break;
+        }
+        let rec_offset = scan_off;
+        scan_off = scan_off.saturating_add(rec_len);
+        let mut ab = [0u8; 32];
+        ab.copy_from_slice(&hdr[..32]);
+        let addr = Address::from_bytes(ab);
+        if hot_offsets
+            .get(&addr)
+            .is_some_and(|&hot_off| rec_offset < hot_off)
+        {
+            let mut memo = vec![0u8; len];
+            if reader.read_exact(&mut memo).is_err() {
+                break;
+            }
+            hot_map.insert(addr, memo);
+            hot_offsets.insert(addr, rec_offset);
+            found_dup = true;
+        } else if reader.seek_relative(len as i64).is_err() {
+            break;
+        }
+    }
+    found_dup
+}
+
 /// Streams `stealth_memos.bin` in strictly bounded RAM (`O(max_hot + max_disk_index)`, ZERO
-/// unbounded `seen_live` `HashSet`, `RC-CORE-2-06`, `RC-CORE-2B-06`), truncates any torn trailing
-/// record (`[HIGH-3]`), enforces **first-wins** immutability (`RB1-H4`, `HI-27`), rejects
-/// symlinks/reparse points (`DA-C1-5`), and stream-compacts directly from disk ONLY when actual
-/// bloat exists (`clean_len > live_bytes * 2`) rather than thrashing unconditionally past `512k`.
+/// unbounded `seen_live` `HashSet`, `RC-CORE-2-06`, `RC-CORE-2B-06`, `RC-CORE-3F-02`), truncates
+/// any torn trailing record (`[HIGH-3]`), enforces **first-wins** immutability (`RB1-H4`, `HI-27`),
+/// rejects symlinks/reparse points (`DA-C1-5`), and stream-compacts directly from disk ONLY when
+/// genuine bloat or live duplicate poisoning past `index_cap` exists rather than thrashing
+/// unconditionally past `512k`.
 pub(super) fn load_stealth_memos_bounded(
     data_dir: &Path,
     max_hot: usize,
     keep_addr: impl FnMut(&Address) -> bool,
 ) -> BoundedStealthMemosLoad {
-    load_stealth_memos_bounded_with_index_cap(
+    load_stealth_memos_bounded_with_live_cap(data_dir, max_hot, None, keep_addr)
+}
+
+pub(super) fn load_stealth_memos_bounded_with_live_cap(
+    data_dir: &Path,
+    max_hot: usize,
+    max_live_unique: Option<u64>,
+    keep_addr: impl FnMut(&Address) -> bool,
+) -> BoundedStealthMemosLoad {
+    load_stealth_memos_bounded_with_index_cap_report(
         data_dir,
         max_hot,
         MAX_STEALTH_MEMOS_DISK_INDEX,
+        max_live_unique,
         keep_addr,
     )
+    .0
 }
 
+#[cfg(test)]
 pub(super) fn load_stealth_memos_bounded_with_index_cap(
     data_dir: &Path,
     max_hot: usize,
     max_disk_index: usize,
     keep_addr: impl FnMut(&Address) -> bool,
 ) -> BoundedStealthMemosLoad {
-    load_stealth_memos_bounded_with_index_cap_report(data_dir, max_hot, max_disk_index, keep_addr).0
+    load_stealth_memos_bounded_with_index_cap_report(
+        data_dir,
+        max_hot,
+        max_disk_index,
+        None,
+        keep_addr,
+    )
+    .0
 }
 
 pub(super) fn load_stealth_memos_bounded_with_index_cap_report(
     data_dir: &Path,
     max_hot: usize,
     max_disk_index: usize,
+    max_live_unique: Option<u64>,
     mut keep_addr: impl FnMut(&Address) -> bool,
 ) -> (BoundedStealthMemosLoad, bool) {
     let path = data_dir.join(STEALTH_MEMOS_FILE);
@@ -1837,10 +1910,12 @@ pub(super) fn load_stealth_memos_bounded_with_index_cap_report(
     let mut reader = BufReader::new(file);
     let mut hot_map: BTreeMap<Address, Vec<u8>> = BTreeMap::new();
     let mut hot_order: VecDeque<Address> = VecDeque::new();
+    let mut hot_offsets: BTreeMap<Address, u64> = BTreeMap::new();
     let mut disk_index: BTreeMap<Address, u64> = BTreeMap::new();
     let mut offset = 0u64;
     let mut clean_len = 0u64;
     let mut live_bytes = 0u64;
+    let mut live_records = 0u64;
     let mut overflowed_index = false;
     let cap = max_hot.max(1);
     let index_cap = max_disk_index.max(1);
@@ -1871,13 +1946,15 @@ pub(super) fn load_stealth_memos_bounded_with_index_cap_report(
         let mut addr_bytes = [0u8; 32];
         addr_bytes.copy_from_slice(&hdr[..32]);
         let addr = Address::from_bytes(addr_bytes);
-        // First-wins replay (`RB1-H4`, `RC-CORE-2-06`, `RC-CORE-2B-06`): keep accumulating
-        // `live_bytes` and bounded `hot_map` entries even past `index_cap`, and trigger startup
-        // compaction ONLY when genuine bloat exists (`clean_len > live_bytes * 2`).
+        // First-wins replay (`RB1-H4`, `RC-CORE-2-06`, `RC-CORE-2B-06`, `RC-CORE-3F-02`): keep
+        // accumulating `live_bytes`, `live_records`, and bounded `hot_map` entries even past
+        // `index_cap`, verifying `hot_offsets` first-wins integrity and cyclic bloat before
+        // deciding whether startup compaction is required.
         if !keep_addr(&addr) || disk_index.contains_key(&addr) || hot_map.contains_key(&addr) {
             continue;
         }
         live_bytes = live_bytes.saturating_add(rec_len);
+        live_records = live_records.saturating_add(1);
         if disk_index.len() < index_cap {
             disk_index.insert(addr, rec_offset);
         } else {
@@ -1887,8 +1964,10 @@ pub(super) fn load_stealth_memos_bounded_with_index_cap_report(
             && let Some(evict) = hot_order.pop_front()
         {
             hot_map.remove(&evict);
+            hot_offsets.remove(&evict);
         }
         hot_map.insert(addr, memo);
+        hot_offsets.insert(addr, rec_offset);
         hot_order.push_back(addr);
     }
     drop(reader);
@@ -1899,8 +1978,18 @@ pub(super) fn load_stealth_memos_bounded_with_index_cap_report(
         let _ = f.set_len(clean_len);
         let _ = f.sync_data();
     }
+    let mut needs_compact = clean_len > live_bytes.saturating_mul(2)
+        || (overflowed_index
+            && max_live_unique.is_some_and(|m| live_records > m.saturating_mul(2)));
+    let mut hot_repaired = false;
+    if !needs_compact && overflowed_index && !hot_offsets.is_empty() {
+        hot_repaired = true;
+        if repair_hot_stealth_memos_first_wins(&path, clean_len, &mut hot_map, &mut hot_offsets) {
+            needs_compact = true;
+        }
+    }
     let mut compacted = false;
-    if clean_len > live_bytes.saturating_mul(2)
+    if needs_compact
         && let Ok((refreshed_index, _)) =
             compact_stealth_memos_streaming(data_dir, index_cap, &mut keep_addr)
     {
@@ -1936,6 +2025,9 @@ pub(super) fn load_stealth_memos_bounded_with_index_cap_report(
                 }
             }
         }
+    } else if needs_compact && overflowed_index && !hot_repaired && !hot_offsets.is_empty() {
+        let _ =
+            repair_hot_stealth_memos_first_wins(&path, clean_len, &mut hot_map, &mut hot_offsets);
     }
     ((hot_map, hot_order, disk_index), compacted)
 }
@@ -2353,38 +2445,97 @@ pub(super) fn compact_stealth_v3_meta_streaming(
     )
 }
 
+/// Scans `0..clean_len` of `stealth_v3_meta.bin` in `O(1)` extra RAM (`seek_relative` skips
+/// non-matching payloads) to verify that no key currently in `hot_map` appeared at an earlier byte
+/// offset (`RC-CORE-3F-02`). Whenever an earlier first-wins occurrence is found, `hot_map` and
+/// `hot_offsets` are immediately repaired to that first-wins payload so even if compaction fails
+/// (e.g. disk full), in-memory lookups uphold strict first-wins immutability.
+fn repair_hot_stealth_v3_meta_first_wins(
+    path: &Path,
+    clean_len: u64,
+    hot_map: &mut StealthV3Meta,
+    hot_offsets: &mut BTreeMap<(Address, Hash32), u64>,
+) -> bool {
+    let Ok(file) = xcr_durable_fs::open_regular_nofollow(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    let mut scan_off = 0u64;
+    let mut hdr = [0u8; STEALTH_V3_META_HEADER_BYTES];
+    let mut found_dup = false;
+    while scan_off.saturating_add(STEALTH_V3_META_HEADER_BYTES as u64) <= clean_len {
+        if reader.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let out_len = u16::from_le_bytes([hdr[80], hdr[81]]) as usize;
+        let rec_len = (STEALTH_V3_META_HEADER_BYTES + out_len) as u64;
+        if out_len > xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES
+            || scan_off.saturating_add(rec_len) > clean_len
+        {
+            break;
+        }
+        let rec_offset = scan_off;
+        scan_off = scan_off.saturating_add(rec_len);
+        let mut ab = [0u8; 32];
+        ab.copy_from_slice(&hdr[..32]);
+        let mut kb = [0u8; 32];
+        kb.copy_from_slice(&hdr[32..64]);
+        let entry_key = (Address::from_bytes(ab), Hash32::from_bytes(kb));
+        if hot_offsets
+            .get(&entry_key)
+            .is_some_and(|&hot_off| rec_offset < hot_off)
+        {
+            let mut out_ct = vec![0u8; out_len];
+            if reader.read_exact(&mut out_ct).is_err() {
+                break;
+            }
+            let mut jt = [0u8; 16];
+            jt.copy_from_slice(&hdr[64..80]);
+            hot_map.insert(entry_key, (jt, out_ct));
+            hot_offsets.insert(entry_key, rec_offset);
+            found_dup = true;
+        } else if reader.seek_relative(out_len as i64).is_err() {
+            break;
+        }
+    }
+    found_dup
+}
+
 /// Streams `stealth_v3_meta.bin` in strictly bounded RAM (`O(max_hot + max_disk_index)`, ZERO
-/// unbounded `seen_live` `HashSet`, `RC-CORE-2-06`, `RC-CORE-2B-06`), truncates any torn trailing
-/// record (`[HIGH-3]`), enforces **first-wins** (`NODE-H3`, `RB1-H4`, `HI-27`), rejects
-/// symlinks/reparse points (`DA-C1-5`), and stream-compacts directly from disk ONLY when actual
-/// bloat exists (`clean_len > live_bytes * 2`) rather than thrashing unconditionally past `512k`.
+/// unbounded `seen_live` `HashSet`, `RC-CORE-2-06`, `RC-CORE-2B-06`, `RC-CORE-3F-02`), truncates
+/// any torn trailing record (`[HIGH-3]`), enforces **first-wins** (`NODE-H3`, `RB1-H4`, `HI-27`),
+/// rejects symlinks/reparse points (`DA-C1-5`), and stream-compacts directly from disk ONLY when
+/// genuine bloat or live duplicate poisoning past `index_cap` exists rather than thrashing
+/// unconditionally past `512k`.
 pub(super) fn load_stealth_v3_meta_bounded(
     data_dir: &Path,
     max_hot: usize,
     keep_addr: impl FnMut(&Address) -> bool,
 ) -> BoundedStealthV3MetaLoad {
-    load_stealth_v3_meta_bounded_with_index_cap(
+    load_stealth_v3_meta_bounded_with_live_cap(data_dir, max_hot, None, keep_addr)
+}
+
+pub(super) fn load_stealth_v3_meta_bounded_with_live_cap(
+    data_dir: &Path,
+    max_hot: usize,
+    max_live_unique: Option<u64>,
+    keep_addr: impl FnMut(&Address) -> bool,
+) -> BoundedStealthV3MetaLoad {
+    load_stealth_v3_meta_bounded_with_index_cap_report(
         data_dir,
         max_hot,
         MAX_STEALTH_V3_META_DISK_INDEX,
+        max_live_unique,
         keep_addr,
     )
-}
-
-pub(super) fn load_stealth_v3_meta_bounded_with_index_cap(
-    data_dir: &Path,
-    max_hot: usize,
-    max_disk_index: usize,
-    keep_addr: impl FnMut(&Address) -> bool,
-) -> BoundedStealthV3MetaLoad {
-    load_stealth_v3_meta_bounded_with_index_cap_report(data_dir, max_hot, max_disk_index, keep_addr)
-        .0
+    .0
 }
 
 pub(super) fn load_stealth_v3_meta_bounded_with_index_cap_report(
     data_dir: &Path,
     max_hot: usize,
     max_disk_index: usize,
+    max_live_unique: Option<u64>,
     mut keep_addr: impl FnMut(&Address) -> bool,
 ) -> (BoundedStealthV3MetaLoad, bool) {
     let path = data_dir.join(STEALTH_V3_META_FILE);
@@ -2398,10 +2549,12 @@ pub(super) fn load_stealth_v3_meta_bounded_with_index_cap_report(
     let mut reader = BufReader::new(file);
     let mut hot_map: StealthV3Meta = StealthV3Meta::new();
     let mut hot_order: VecDeque<(Address, Hash32)> = VecDeque::new();
+    let mut hot_offsets: BTreeMap<(Address, Hash32), u64> = BTreeMap::new();
     let mut disk_index: BTreeMap<(Address, Hash32), u64> = BTreeMap::new();
     let mut offset = 0u64;
     let mut clean_len = 0u64;
     let mut live_bytes = 0u64;
+    let mut live_records = 0u64;
     let mut overflowed_index = false;
     let cap = max_hot.max(1);
     let index_cap = max_disk_index.max(1);
@@ -2438,9 +2591,10 @@ pub(super) fn load_stealth_v3_meta_bounded_with_index_cap_report(
 
         let addr = Address::from_bytes(addr_bytes);
         let entry_key = (addr, Hash32::from_bytes(key_bytes));
-        // NODE-H3 first-wins replay (`RB1-H4`, `RC-CORE-2-06`, `RC-CORE-2B-06`): keep accumulating
-        // `live_bytes` and bounded `hot_map` entries even past `index_cap`, and trigger startup
-        // compaction ONLY when genuine bloat exists (`clean_len > live_bytes * 2`).
+        // NODE-H3 first-wins replay (`RB1-H4`, `RC-CORE-2-06`, `RC-CORE-2B-06`, `RC-CORE-3F-02`):
+        // keep accumulating `live_bytes`, `live_records`, and bounded `hot_map` entries even past
+        // `index_cap`, verifying `hot_offsets` first-wins integrity and cyclic bloat before
+        // deciding whether startup compaction is required.
         if !keep_addr(&addr)
             || disk_index.contains_key(&entry_key)
             || hot_map.contains_key(&entry_key)
@@ -2448,6 +2602,7 @@ pub(super) fn load_stealth_v3_meta_bounded_with_index_cap_report(
             continue;
         }
         live_bytes = live_bytes.saturating_add(rec_len);
+        live_records = live_records.saturating_add(1);
         if disk_index.len() < index_cap {
             disk_index.insert(entry_key, rec_offset);
         } else {
@@ -2457,8 +2612,10 @@ pub(super) fn load_stealth_v3_meta_bounded_with_index_cap_report(
             && let Some(evict) = hot_order.pop_front()
         {
             hot_map.remove(&evict);
+            hot_offsets.remove(&evict);
         }
         hot_map.insert(entry_key, (janus_tag, out_ct));
+        hot_offsets.insert(entry_key, rec_offset);
         hot_order.push_back(entry_key);
     }
     drop(reader);
@@ -2469,8 +2626,18 @@ pub(super) fn load_stealth_v3_meta_bounded_with_index_cap_report(
         let _ = f.set_len(clean_len);
         let _ = f.sync_data();
     }
+    let mut needs_compact = clean_len > live_bytes.saturating_mul(2)
+        || (overflowed_index
+            && max_live_unique.is_some_and(|m| live_records > m.saturating_mul(2)));
+    let mut hot_repaired = false;
+    if !needs_compact && overflowed_index && !hot_offsets.is_empty() {
+        hot_repaired = true;
+        if repair_hot_stealth_v3_meta_first_wins(&path, clean_len, &mut hot_map, &mut hot_offsets) {
+            needs_compact = true;
+        }
+    }
     let mut compacted = false;
-    if clean_len > live_bytes.saturating_mul(2)
+    if needs_compact
         && let Ok((refreshed_index, _)) =
             compact_stealth_v3_meta_streaming(data_dir, index_cap, &mut keep_addr)
     {
@@ -2508,6 +2675,9 @@ pub(super) fn load_stealth_v3_meta_bounded_with_index_cap_report(
                 }
             }
         }
+    } else if needs_compact && overflowed_index && !hot_repaired && !hot_offsets.is_empty() {
+        let _ =
+            repair_hot_stealth_v3_meta_first_wins(&path, clean_len, &mut hot_map, &mut hot_offsets);
     }
     ((hot_map, hot_order, disk_index), compacted)
 }
@@ -2667,6 +2837,11 @@ pub(super) fn finalize_compacted_memos_with_tail_merge(
                     && let Some(evict) = new_order.pop_front()
                 {
                     new_index.remove(&evict);
+                    // [RC-CORE-3F-01]: Keep any prefix key evicted mid-tail-merge recorded so a
+                    // later duplicate in the same tail cannot bypass first-wins immutability.
+                    if !seen_in_tail.contains(&evict) {
+                        already_in_prefix.insert(evict);
+                    }
                 }
                 new_index.insert(addr, rec_offset);
                 new_order.push_back(addr);
@@ -2851,6 +3026,11 @@ pub(super) fn finalize_compacted_v3_meta_with_tail_merge(
                     && let Some(evict) = new_order.pop_front()
                 {
                     new_index.remove(&evict);
+                    // [RC-CORE-3F-01]: Keep any prefix key evicted mid-tail-merge recorded so a
+                    // later duplicate in the same tail cannot bypass first-wins immutability.
+                    if !seen_in_tail.contains(&evict) {
+                        already_in_prefix.insert(evict);
+                    }
                 }
                 new_index.insert(entry_key, rec_offset);
                 new_order.push_back(entry_key);

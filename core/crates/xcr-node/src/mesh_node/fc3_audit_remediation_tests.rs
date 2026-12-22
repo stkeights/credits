@@ -4785,13 +4785,21 @@ fn rc_core_2b_06_no_startup_compaction_thrash_past_index_cap_unless_bloated() {
     let compact_v3_bytes = fs::read(&v3_path).unwrap();
 
     let ((hot_m, _, idx_m), compacted_m) =
-        stealth_store::load_stealth_memos_bounded_with_index_cap_report(&dir, 5, 10, |a| {
-            live_addrs.contains(a)
-        });
+        stealth_store::load_stealth_memos_bounded_with_index_cap_report(
+            &dir,
+            5,
+            10,
+            Some(live_addrs.len() as u64),
+            |a| live_addrs.contains(a),
+        );
     let ((hot_v, _, idx_v), compacted_v) =
-        stealth_store::load_stealth_v3_meta_bounded_with_index_cap_report(&dir, 5, 10, |a| {
-            live_addrs.contains(a)
-        });
+        stealth_store::load_stealth_v3_meta_bounded_with_index_cap_report(
+            &dir,
+            5,
+            10,
+            Some((live_addrs.len() as u64) * 4),
+            |a| live_addrs.contains(a),
+        );
     assert!(
         !compacted_m,
         "RC-CORE-2B-06: compact stealth_memos.bin with >index_cap live entries MUST NOT trigger startup compaction"
@@ -4818,13 +4826,21 @@ fn rc_core_2b_06_no_startup_compaction_thrash_past_index_cap_unless_bloated() {
     assert!(fs::metadata(&v3_path).unwrap().len() as usize > compact_v3_bytes.len() * 2);
 
     let ((hot_m2, _, idx_m2), compacted_m2) =
-        stealth_store::load_stealth_memos_bounded_with_index_cap_report(&dir, 5, 10, |a| {
-            live_addrs.contains(a)
-        });
+        stealth_store::load_stealth_memos_bounded_with_index_cap_report(
+            &dir,
+            5,
+            10,
+            Some(live_addrs.len() as u64),
+            |a| live_addrs.contains(a),
+        );
     let ((hot_v2, _, idx_v2), compacted_v2) =
-        stealth_store::load_stealth_v3_meta_bounded_with_index_cap_report(&dir, 5, 10, |a| {
-            live_addrs.contains(a)
-        });
+        stealth_store::load_stealth_v3_meta_bounded_with_index_cap_report(
+            &dir,
+            5,
+            10,
+            Some((live_addrs.len() as u64) * 4),
+            |a| live_addrs.contains(a),
+        );
     assert!(
         compacted_m2,
         "RC-CORE-2B-06: bloated stealth_memos.bin (>2x dead bytes) MUST trigger startup compaction"
@@ -4847,15 +4863,370 @@ fn rc_core_2b_06_no_startup_compaction_thrash_past_index_cap_unless_bloated() {
     );
 
     // Subsequent startup on the freshly compacted >index_cap files MUST NOT compact again!
-    let (_, compacted_m3) =
-        stealth_store::load_stealth_memos_bounded_with_index_cap_report(&dir, 5, 10, |a| {
-            live_addrs.contains(a)
-        });
-    let (_, compacted_v3) =
-        stealth_store::load_stealth_v3_meta_bounded_with_index_cap_report(&dir, 5, 10, |a| {
-            live_addrs.contains(a)
-        });
+    let (_, compacted_m3) = stealth_store::load_stealth_memos_bounded_with_index_cap_report(
+        &dir,
+        5,
+        10,
+        Some(live_addrs.len() as u64),
+        |a| live_addrs.contains(a),
+    );
+    let (_, compacted_v3) = stealth_store::load_stealth_v3_meta_bounded_with_index_cap_report(
+        &dir,
+        5,
+        10,
+        Some((live_addrs.len() as u64) * 4),
+        |a| live_addrs.contains(a),
+    );
     assert!(!compacted_m3 && !compacted_v3);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Proves `RC-CORE-3F-01`:
+/// During `finalize_compacted_*_with_tail_merge`, if a prefix key `P_0` that was STILL in
+/// `new_index` at the start of tail merge (both when `prefix_overflowed == false` AND when
+/// `prefix_overflowed == true`) gets FIFO-evicted mid-tail-merge by earlier new tail keys and THEN
+/// receives a poisoned duplicate `M_2` later in the SAME tail, first-wins immutability MUST hold:
+/// zero duplicate records on disk and `P_0` preserves `M_1` / `(J_1, O_1)` verbatim!
+#[test]
+fn rc_core_3f_01_mid_tail_evicted_prefix_key_blocks_same_tail_duplicate() {
+    use std::io::Read as _;
+    for &(prefix_count, label) in &[(3u8, "no_prefix_overflow"), (6u8, "with_prefix_overflow")] {
+        let dir = fc3_dir(&format!("rc3f01_{label}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let index_cap = 4usize;
+        let mut live_addrs = BTreeSet::new();
+        let mut prefix_keys = Vec::new();
+        for i in 0..prefix_count {
+            let addr = Address::from_bytes([0x10 + i; 32]);
+            let key = Hash32::from_bytes([0x20 + i; 32]);
+            let m1 = vec![0x30 + i; 18];
+            let j1 = [0x40 + i; 16];
+            let o1 = vec![0x50 + i; 24];
+            live_addrs.insert(addr);
+            stealth_store::append_stealth_memo(&dir, &addr, &m1);
+            stealth_store::append_stealth_v3_meta(&dir, &addr, &key, &j1, &o1);
+            prefix_keys.push((addr, key, m1, j1, o1));
+        }
+
+        let snap_m = fs::metadata(dir.join("stealth_memos.bin")).unwrap().len();
+        let snap_v = fs::metadata(dir.join(stealth_store::STEALTH_V3_META_FILE))
+            .unwrap()
+            .len();
+        let pre_m =
+            stealth_store::compact_stealth_memos_prefix_to_tmp(&dir, snap_m, index_cap, 3, |a| {
+                live_addrs.contains(a)
+            })
+            .expect("prefix memos");
+        let pre_v =
+            stealth_store::compact_stealth_v3_meta_prefix_to_tmp(&dir, snap_v, index_cap, 3, |a| {
+                live_addrs.contains(a)
+            })
+            .expect("prefix v3");
+        assert_eq!(pre_m.prefix_overflowed, prefix_count as usize > index_cap);
+        assert_eq!(pre_v.prefix_overflowed, prefix_count as usize > index_cap);
+
+        // Pick the OLDEST key STILL present in BOTH `pre_m.index` and `pre_v.index` (so it is the
+        // VERY FIRST prefix key FIFO-evicted when tail appends push `new_index` past `index_cap`).
+        let (target_p, target_pk, m1, j1, o1) = prefix_keys
+            .iter()
+            .filter(|(a, k, _, _, _)| {
+                pre_m.index.contains_key(a) && pre_v.index.contains_key(&(*a, *k))
+            })
+            .min_by_key(|(a, _, _, _, _)| pre_m.index[a])
+            .cloned()
+            .expect("target prefix key in pre_m.index");
+
+        // Append `index_cap` brand-new live tail keys so `target_p` is GUARANTEED to be evicted
+        // mid-tail-merge, THEN append a poisoned duplicate for `target_p` in the SAME tail!
+        for t in 0..index_cap as u8 {
+            let ta = Address::from_bytes([0xd0 + t; 32]);
+            let tk = Hash32::from_bytes([0xe0 + t; 32]);
+            live_addrs.insert(ta);
+            stealth_store::append_stealth_memo(&dir, &ta, &[0x90 + t; 16]);
+            stealth_store::append_stealth_v3_meta(&dir, &ta, &tk, &[0x91 + t; 16], &[0x92 + t; 20]);
+        }
+        stealth_store::append_stealth_memo(&dir, &target_p, b"MID-TAIL-POISON-M2");
+        stealth_store::append_stealth_v3_meta(
+            &dir,
+            &target_p,
+            &target_pk,
+            &[0xff; 16],
+            b"MID-TAIL-POISON-V3",
+        );
+
+        let (merged_m, _) = stealth_store::finalize_compacted_memos_with_tail_merge(
+            &dir,
+            pre_m.tmp_path,
+            snap_m,
+            pre_m.write_offset,
+            pre_m.index,
+            index_cap,
+            pre_m.prefix_overflowed,
+            |a| live_addrs.contains(a),
+        )
+        .expect("finalize memos");
+        let (merged_v, _) = stealth_store::finalize_compacted_v3_meta_with_tail_merge(
+            &dir,
+            pre_v.tmp_path,
+            snap_v,
+            pre_v.write_offset,
+            pre_v.index,
+            index_cap,
+            pre_v.prefix_overflowed,
+            |a| live_addrs.contains(a),
+        )
+        .expect("finalize v3");
+
+        let expected_total = prefix_count as usize + index_cap;
+        let mut memo_records: BTreeMap<Address, Vec<Vec<u8>>> = BTreeMap::new();
+        let mut mf = fs::File::open(dir.join("stealth_memos.bin")).unwrap();
+        let mut mhdr = [0u8; xcr_state::disk_formats::STEALTH_MEMO_HEADER_BYTES];
+        while mf.read_exact(&mut mhdr).is_ok() {
+            let len = mhdr[32] as usize;
+            let mut body = vec![0u8; len];
+            mf.read_exact(&mut body).unwrap();
+            let mut ab = [0u8; 32];
+            ab.copy_from_slice(&mhdr[..32]);
+            memo_records
+                .entry(Address::from_bytes(ab))
+                .or_default()
+                .push(body);
+        }
+        assert_eq!(memo_records.len(), expected_total);
+        assert_eq!(
+            memo_records.get(&target_p),
+            Some(&vec![m1]),
+            "RC-CORE-3F-01 ({label}): mid-tail evicted prefix memo key MUST keep M_1 with ZERO duplicate M_2"
+        );
+        assert!(!merged_m.contains_key(&target_p));
+
+        type V3Map = BTreeMap<(Address, Hash32), Vec<([u8; 16], Vec<u8>)>>;
+        let mut v3_records: V3Map = BTreeMap::new();
+        let mut vf = fs::File::open(dir.join(stealth_store::STEALTH_V3_META_FILE)).unwrap();
+        let mut vhdr = [0u8; xcr_state::disk_formats::STEALTH_V3_META_HEADER_BYTES];
+        while vf.read_exact(&mut vhdr).is_ok() {
+            let out_len = u16::from_le_bytes([vhdr[80], vhdr[81]]) as usize;
+            let mut out_ct = vec![0u8; out_len];
+            vf.read_exact(&mut out_ct).unwrap();
+            let mut ab = [0u8; 32];
+            ab.copy_from_slice(&vhdr[..32]);
+            let mut kb = [0u8; 32];
+            kb.copy_from_slice(&vhdr[32..64]);
+            let mut jt = [0u8; 16];
+            jt.copy_from_slice(&vhdr[64..80]);
+            v3_records
+                .entry((Address::from_bytes(ab), Hash32::from_bytes(kb)))
+                .or_default()
+                .push((jt, out_ct));
+        }
+        assert_eq!(v3_records.len(), expected_total);
+        assert_eq!(
+            v3_records.get(&(target_p, target_pk)),
+            Some(&vec![(j1, o1)]),
+            "RC-CORE-3F-01 ({label}): mid-tail evicted prefix V3 key MUST keep (J_1, O_1) with ZERO duplicate"
+        );
+        assert!(!merged_v.contains_key(&(target_p, target_pk)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Proves `RC-CORE-3F-02`:
+/// 1. A SINGLE poisoned live duplicate past `index_cap + max_hot` (zero dead records, `< 2x` file
+///    size) MUST be detected by `repair_hot_stealth_*_first_wins`, trigger startup compaction
+///    (`compacted == true`), and serve the genuine first-wins `M_1` / `(J_1, O_1)` (NOT poisoned
+///    `M_2` / `(J_2, O_2)`).
+/// 2. Cyclic live duplicate bloat past `index_cap + max_hot` (even when `max_hot` clean non-dup
+///    records sit at the very end to flush duplicates out of `hot_map`) MUST trigger startup
+///    compaction via `max_live_unique` (`compacted == true`), reclaim disk space down to unique
+///    first-wins bytes, and stop compacting on the next restart (`compacted == false`).
+#[test]
+fn rc_core_3f_02_startup_detects_poisoned_hot_duplicate_and_cyclic_live_bloat_past_index_cap() {
+    // --- Case 1: Single poisoned live duplicate past `index_cap + max_hot` ---
+    let dir1 = fc3_dir("rc3f02_single_poison");
+    fs::create_dir_all(&dir1).unwrap();
+    let index_cap = 10usize;
+    let max_hot = 5usize;
+    let mut live_addrs = BTreeSet::new();
+    let mut entries = Vec::new();
+    for i in 0..20u8 {
+        let addr = Address::from_bytes([0x10 + i; 32]);
+        let key = Hash32::from_bytes([0x30 + i; 32]);
+        let m1 = vec![0x50 + i; 24];
+        let j1 = [0x60 + i; 16];
+        let o1 = vec![0x70 + i; 32];
+        live_addrs.insert(addr);
+        stealth_store::append_stealth_memo(&dir1, &addr, &m1);
+        stealth_store::append_stealth_v3_meta(&dir1, &addr, &key, &j1, &o1);
+        entries.push((addr, key, m1, j1, o1));
+    }
+    let clean_m_len = fs::metadata(dir1.join("stealth_memos.bin")).unwrap().len();
+    let clean_v_len = fs::metadata(dir1.join(stealth_store::STEALTH_V3_META_FILE))
+        .unwrap()
+        .len();
+
+    // Key 11 is strictly past `index_cap` (10) AND evicted from `hot_map` (last 5 are 15..19).
+    let (victim_addr, victim_key, victim_m1, victim_j1, victim_o1) = entries[11].clone();
+    stealth_store::append_stealth_memo(&dir1, &victim_addr, b"POISON-M2-PAST-CAP!!!!!!");
+    stealth_store::append_stealth_v3_meta(
+        &dir1,
+        &victim_addr,
+        &victim_key,
+        &[0xff; 16],
+        b"POISON-V3-PAST-CAP-PAYLOAD!!!!!!",
+    );
+
+    let ((hot_m, _, _), compacted_m) =
+        stealth_store::load_stealth_memos_bounded_with_index_cap_report(
+            &dir1,
+            max_hot,
+            index_cap,
+            Some(live_addrs.len() as u64),
+            |a| live_addrs.contains(a),
+        );
+    let ((hot_v, _, _), compacted_v) =
+        stealth_store::load_stealth_v3_meta_bounded_with_index_cap_report(
+            &dir1,
+            max_hot,
+            index_cap,
+            Some((live_addrs.len() as u64) * 4),
+            |a| live_addrs.contains(a),
+        );
+    assert!(
+        compacted_m,
+        "RC-CORE-3F-02 Case 1: single poisoned live memo duplicate past index_cap+max_hot MUST trigger compaction"
+    );
+    assert!(
+        compacted_v,
+        "RC-CORE-3F-02 Case 1: single poisoned live V3 duplicate past index_cap+max_hot MUST trigger compaction"
+    );
+    assert_eq!(
+        fs::metadata(dir1.join("stealth_memos.bin")).unwrap().len(),
+        clean_m_len,
+        "RC-CORE-3F-02 Case 1: poisoned memo duplicate must be stripped from disk"
+    );
+    assert_eq!(
+        fs::metadata(dir1.join(stealth_store::STEALTH_V3_META_FILE))
+            .unwrap()
+            .len(),
+        clean_v_len,
+        "RC-CORE-3F-02 Case 1: poisoned V3 duplicate must be stripped from disk"
+    );
+    // Neither hot_map nor disk can hold the poisoned M_2 / (J_2, O_2)!
+    assert_ne!(
+        hot_m.get(&victim_addr).map(Vec::as_slice),
+        Some(&b"POISON-M2-PAST-CAP!!!!!!"[..])
+    );
+    assert_ne!(
+        hot_v.get(&(victim_addr, victim_key)).map(|(j, _)| *j),
+        Some([0xff; 16])
+    );
+    let all_m = stealth_store::load_stealth_memos(&dir1);
+    let all_v = stealth_store::load_stealth_v3_meta(&dir1);
+    assert_eq!(all_m.get(&victim_addr), Some(&victim_m1));
+    assert_eq!(
+        all_v.get(&(victim_addr, victim_key)),
+        Some(&(victim_j1, victim_o1))
+    );
+    let _ = fs::remove_dir_all(&dir1);
+
+    // --- Case 2: Cyclic live duplicate bloat with clean tail evicting duplicates from hot_map ---
+    let dir2 = fc3_dir("rc3f02_cyclic_bloat");
+    fs::create_dir_all(&dir2).unwrap();
+    let mut live2 = BTreeSet::new();
+    let mut base2 = Vec::new();
+    for i in 0..20u8 {
+        let addr = Address::from_bytes([0x80 + i; 32]);
+        let key = Hash32::from_bytes([0xa0 + i; 32]);
+        let m1 = vec![0x11 + i; 24];
+        let j1 = [0x22 + i; 16];
+        let o1 = vec![0x33 + i; 32];
+        live2.insert(addr);
+        stealth_store::append_stealth_memo(&dir2, &addr, &m1);
+        stealth_store::append_stealth_v3_meta(&dir2, &addr, &key, &j1, &o1);
+        base2.push((addr, key, m1, j1, o1));
+    }
+    // Repeat keys 10..20 (10 keys > max_hot=5, all past index_cap=10) 20 times so
+    // `live_records = 20 + 200 + 5 = 225 > (25 * MAX_STEALTH_CANDIDATES_PER_UTXO) * 2 = 200`!
+    for _ in 0..20 {
+        for (addr, key, _, _, _) in &base2[10..20] {
+            stealth_store::append_stealth_memo(&dir2, addr, &[0xee; 24]);
+            stealth_store::append_stealth_v3_meta(&dir2, addr, key, &[0xee; 16], &[0xee; 32]);
+        }
+    }
+    // Append `max_hot` (5) brand-new clean keys at the end so `hot_map` contains ZERO duplicates!
+    for i in 20..25u8 {
+        let addr = Address::from_bytes([0x80 + i; 32]);
+        let key = Hash32::from_bytes([0xa0 + i; 32]);
+        live2.insert(addr);
+        stealth_store::append_stealth_memo(&dir2, &addr, &[0x44 + i; 24]);
+        stealth_store::append_stealth_v3_meta(&dir2, &addr, &key, &[0x55 + i; 16], &[0x66 + i; 32]);
+    }
+    let bloated_m_len = fs::metadata(dir2.join("stealth_memos.bin")).unwrap().len();
+    let bloated_v_len = fs::metadata(dir2.join(stealth_store::STEALTH_V3_META_FILE))
+        .unwrap()
+        .len();
+    let v3_live_cap =
+        (live2.len() as u64) * (xcr_state::disk_formats::MAX_STEALTH_CANDIDATES_PER_UTXO as u64);
+
+    let (_, compacted_m_cyc) = stealth_store::load_stealth_memos_bounded_with_index_cap_report(
+        &dir2,
+        max_hot,
+        index_cap,
+        Some(live2.len() as u64),
+        |a| live2.contains(a),
+    );
+    let (_, compacted_v_cyc) = stealth_store::load_stealth_v3_meta_bounded_with_index_cap_report(
+        &dir2,
+        max_hot,
+        index_cap,
+        Some(v3_live_cap),
+        |a| live2.contains(a),
+    );
+    assert!(
+        compacted_m_cyc,
+        "RC-CORE-3F-02 Case 2: cyclic live memo duplicate bloat MUST trigger startup compaction"
+    );
+    assert!(
+        compacted_v_cyc,
+        "RC-CORE-3F-02 Case 2: cyclic live V3 duplicate bloat MUST trigger startup compaction"
+    );
+    let after_m_len = fs::metadata(dir2.join("stealth_memos.bin")).unwrap().len();
+    let after_v_len = fs::metadata(dir2.join(stealth_store::STEALTH_V3_META_FILE))
+        .unwrap()
+        .len();
+    assert!(
+        after_m_len < bloated_m_len / 3,
+        "RC-CORE-3F-02 Case 2: cyclic memo bloat must reclaim disk (before={bloated_m_len}, after={after_m_len})"
+    );
+    assert!(
+        after_v_len < bloated_v_len / 3,
+        "RC-CORE-3F-02 Case 2: cyclic V3 bloat must reclaim disk (before={bloated_v_len}, after={after_v_len})"
+    );
+    // Next startup on the compacted 25-entry files MUST NOT compact again!
+    let (_, compacted_m_next) = stealth_store::load_stealth_memos_bounded_with_index_cap_report(
+        &dir2,
+        max_hot,
+        index_cap,
+        Some(live2.len() as u64),
+        |a| live2.contains(a),
+    );
+    let (_, compacted_v_next) = stealth_store::load_stealth_v3_meta_bounded_with_index_cap_report(
+        &dir2,
+        max_hot,
+        index_cap,
+        Some(v3_live_cap),
+        |a| live2.contains(a),
+    );
+    assert!(!compacted_m_next && !compacted_v_next);
+    // Original first-wins payloads for keys 10..20 survived intact!
+    let final_m = stealth_store::load_stealth_memos(&dir2);
+    let final_v = stealth_store::load_stealth_v3_meta(&dir2);
+    for (addr, key, m1, j1, o1) in &base2[10..20] {
+        assert_eq!(final_m.get(addr), Some(m1));
+        assert_eq!(final_v.get(&(*addr, *key)), Some(&(*j1, o1.clone())));
+    }
+    let _ = fs::remove_dir_all(&dir2);
 }
