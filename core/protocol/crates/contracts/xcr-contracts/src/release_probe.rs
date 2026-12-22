@@ -1564,14 +1564,9 @@ fn offline(c: &ChainDomain, w: &Who) -> Result<String, String> {
         "no_conflict",
         !slices_conflict((1, bits(0), one()), (2, one().saturating_add(one()), one())),
     )?;
-    let (terms, sig) = sign_allowance_open(
-        c,
-        &ALICE,
-        Amount::from_credits(10).unwrap(),
-        NOW + 86_400,
-        bits(1_000),
-        SALT,
-    );
+    let ten_credits =
+        Amount::from_credits(10).ok_or_else(|| format!("contracts.{m} ten_credits_overflow"))?;
+    let (terms, sig) = sign_allowance_open(c, &ALICE, ten_credits, NOW + 86_400, bits(1_000), SALT);
     ensure(m, "open_verify", verify_allowance_open(c, &terms, &sig))?;
     ensure(
         m,
@@ -1648,15 +1643,19 @@ fn onchain_names(c: &ChainDomain, w: &Who) -> Result<String, String> {
         normalize_xcr_handle("address1").is_none(),
     )?;
     ensure(m, "normalize_node", normalize_xcr_handle("node9").is_none())?;
+    let one_credit =
+        Amount::from_credits(1).ok_or_else(|| format!("contracts.{m} one_credit_overflow"))?;
+    let ten_chips =
+        Amount::from_chips(10).ok_or_else(|| format!("contracts.{m} ten_chips_overflow"))?;
     ensure(
         m,
         "fee_short",
-        registration_fee_for_handle("ali") == Amount::from_credits(1).unwrap(),
+        registration_fee_for_handle("ali") == one_credit,
     )?;
     ensure(
         m,
         "fee_long",
-        registration_fee_for_handle("alice") == Amount::from_chips(10).unwrap(),
+        registration_fee_for_handle("alice") == ten_chips,
     )?;
     sign_handle_register(c, &ALICE, "ab", "")
         .err()

@@ -123,6 +123,8 @@ impl SpentKeyGaps {
         keys.dedup();
         let mut tree = NoteTree::with_depth(GAP_TREE_DEPTH);
         for w in keys.windows(2) {
+            #[allow(clippy::expect_used)]
+            // INVARIANT: GAP_TREE_DEPTH (48) capacity (2^48) far exceeds any in-memory gap vector.
             tree.append(gap_leaf(w[0], w[1]))
                 .expect("spent-key gap tree depth 48 capacity");
         }
@@ -202,13 +204,16 @@ impl SpentKeyGaps {
 }
 
 /// A holder's choice on a proposal.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HolderChoice {
     /// Refuse the change.
-    No,
+    No = 0,
     /// Accept the change.
-    Yes,
+    Yes = 1,
 }
+
+const _: () = assert!(core::mem::size_of::<HolderChoice>() == 1);
 
 impl HolderChoice {
     /// The byte the proof binds.
@@ -530,6 +535,7 @@ mod tests {
     use crate::pool::{SpendingKey, create_note, nullifier};
 
     /// Holder signals of every snapshot-tree depth have at least 100 bits of proven soundness.
+    #[cfg(feature = "release-suite")]
     #[test]
     fn every_holder_signal_depth_has_100_proven_bits() {
         let st = HolderSignalStatement {

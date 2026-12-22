@@ -252,7 +252,8 @@ fn bulletproof_line() -> Result<String, String> {
         &[(a[0], g), (a[1], g), (b[0], h), (b[1], h), (ip, u)],
     );
     let seed = [9u8; 32];
-    let ipa = InnerProductProof::prove(vec![g, g], vec![h, h], &u, a.clone(), b.clone(), seed);
+    let ipa = InnerProductProof::prove(vec![g, g], vec![h, h], &u, a.clone(), b.clone(), seed)
+        .ok_or_else(|| "zk.bulletproof an inner-product proof was not produced".to_owned())?;
     if !ipa.verify(&[g, g], &[h, h], &u, &p, seed) {
         return Err("zk.bulletproof an inner-product proof was refused".into());
     }
@@ -272,7 +273,8 @@ fn bulletproof_line() -> Result<String, String> {
         vec![Scalar::from_u64(4)],
         vec![Scalar::from_u64(6)],
         [1u8; 32],
-    );
+    )
+    .ok_or_else(|| "zk.bulletproof a one-element inner product was not produced".to_owned())?;
     let p1 = EdwardsPoint::vartime_multiscalar_mul_with_tables(
         &[],
         &[

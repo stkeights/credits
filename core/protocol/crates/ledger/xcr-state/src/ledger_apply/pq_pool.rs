@@ -59,6 +59,8 @@ use crate::state_leaves::{
 /// so consensus RAM stays bounded at 1M/1B users.
 pub const MAX_RECENT_PQ_POOL_ROOTS: usize = 4_096;
 
+const _: () = assert!(MAX_RECENT_PQ_POOL_ROOTS > 0);
+
 /// Maximum number of encrypted shielded-pool note ciphertexts retained in hot
 /// [`LedgerState::pq_pool_notes`] sliding DA cache (`[E-05]`). Consensus tracks the authoritative
 /// global count in [`LedgerState::pq_pool_total_notes`] and active era in
@@ -230,12 +232,13 @@ impl CleanNoteFrontier {
 
     fn append(&mut self, leaf: Digest) -> Option<u32> {
         let pos = u32::try_from(self.len).ok()?;
+        let next_len = self.len.checked_add(1)?;
         let mut node = leaf;
         let mut idx = self.len;
         for filled in &mut self.filled {
             if idx & 1 == 0 {
                 *filled = node;
-                self.len += 1;
+                self.len = next_len;
                 return Some(pos);
             }
             node = rpo::merge(filled, &node);
@@ -243,7 +246,7 @@ impl CleanNoteFrontier {
         }
         self.filled = [[Fp::ZERO; 4]; 32];
         self.filled[0] = node;
-        self.len += 1;
+        self.len = next_len;
         Some(pos)
     }
 
@@ -503,6 +506,7 @@ impl LedgerState {
 
     /// Applies [`crate::WalRecord::SetPqPoolCleanFrontier`] (`CR-05`), validating that `frontier`
     /// is either empty or a canonical depth-32 encoded `NoteFrontier` and updating `state_tree`.
+    #[must_use]
     pub fn apply_set_pq_pool_clean_frontier(
         &mut self,
         frontier: Vec<u8>,
@@ -795,7 +799,12 @@ impl LedgerState {
     /// Like [`Self::record_era_nullifier`], with explicit `update_acc` control (does not touch
     /// `epoch_mutated_keys` directly so `apply_record_in_memory` tracking / undo stays exact).
     /// Returns `true` iff `nf` was newly inserted into `spent_nullifiers`.
-    pub fn record_era_nullifier_mem(&mut self, era: u32, nf: Hash32, update_acc: bool) -> bool {
+    pub(crate) fn record_era_nullifier_mem(
+        &mut self,
+        era: u32,
+        nf: Hash32,
+        update_acc: bool,
+    ) -> bool {
         if self.retired_era_archives.contains_key(&era) {
             return false;
         }
@@ -830,7 +839,7 @@ impl LedgerState {
 
     /// Like [`Self::mark_era_retired`], with explicit `update_acc` control. Returns `true` iff
     /// `era` was newly marked retired.
-    pub fn mark_era_retired_mem(
+    pub(crate) fn mark_era_retired_mem(
         &mut self,
         era: u32,
         retired_at_epoch: u64,
@@ -911,6 +920,7 @@ impl LedgerState {
     /// Fails closed (returns `false`) if `era` is already compacted, not marked retired in
     /// [`Self::pq_pool_era_retired_at`], missing a non-zero [`Self::retired_era_note_roots`]
     /// entry, or missing raw RPO nullifiers required for exact gap-root derivation.
+    #[must_use]
     pub fn apply_compact_retired_era(&mut self, era: u32, update_acc: bool) -> bool {
         if self.retired_era_archives.contains_key(&era) {
             return false;
@@ -1632,7 +1642,10 @@ impl LedgerState {
         }
         self.pq_pool_notes.push(note);
         if self.pq_pool_notes.len() > MAX_HOT_POOL_NOTE_CIPHERTEXTS {
-            let excess = self.pq_pool_notes.len() - MAX_HOT_POOL_NOTE_CIPHERTEXTS;
+            let excess = self
+                .pq_pool_notes
+                .len()
+                .saturating_sub(MAX_HOT_POOL_NOTE_CIPHERTEXTS);
             self.pq_pool_notes.drain(..excess);
             self.pq_pool_notes_window_start = self
                 .pq_pool_notes_window_start
@@ -2019,14 +2032,17 @@ impl LedgerState {
             self.pq_pool_frontier = frontier;
         }
 
-        if freeze_prefix_eras && roots.len() > 1 {
+        if freeze_prefix_eras
+            && let Some((&last_root, frozen_prefix)) = roots.split_last()
+            && !frozen_prefix.is_empty()
+        {
             // In `UpsertPqPool`, any roots before the last are frozen completed Era roots; the
             // final root becomes the active intra-epoch live root (`S3-08`), promoted into the
             // `4,096`-epoch seal anchor ring at epoch seal.
-            let last_idx = roots.len() - 1;
             let active_epoch = self.seal_clock.map_or(self.latest_epoch.0, |c| c.epoch.0);
-            for (era_offset, &r) in roots[..last_idx].iter().enumerate() {
-                let retired_era = pre_notes_active_era.saturating_add(era_offset as u32);
+            for (era_offset, &r) in frozen_prefix.iter().enumerate() {
+                let retired_era = pre_notes_active_era
+                    .saturating_add(u32::try_from(era_offset).unwrap_or(u32::MAX));
                 self.record_pq_pool_frozen_era_root(r, update_acc);
                 let _ = self.mark_era_retired_mem(retired_era, active_epoch, update_acc);
                 // `RA2-HIGH-01`: Only Era 0 uses raw RPO `Digest` directly as its anchor key;
@@ -2036,18 +2052,18 @@ impl LedgerState {
                     self.record_retired_era_note_root_mem(0, r.0, update_acc);
                 }
             }
-            self.record_pq_pool_live_root(roots[last_idx], update_acc);
+            self.record_pq_pool_live_root(last_root, update_acc);
         } else if freeze_prefix_eras
             && roots.len() == 1
             && self.pq_pool_active_era > pre_notes_active_era
             && self.pq_pool_total_notes
                 == u64::from(self.pq_pool_active_era).saturating_mul(PQ_POOL_ERA_CAPACITY)
+            && let Some(completed_era) = self.pq_pool_active_era.checked_sub(1)
+            && let Some(&r) = roots.first()
         {
             // Exact boundary note (`2^32`-th note): `roots[0]` is the completed frozen era's
             // anchor key (`completed_era = active_era - 1`). Record its raw RPO root directly
             // ONLY for Era 0 (`RA2-HIGH-01`); Era >= 1 supplies raw RPO via `SetPqPoolMeta`.
-            let completed_era = self.pq_pool_active_era - 1;
-            let r = roots[0];
             self.record_pq_pool_frozen_era_root(r, update_acc);
             if completed_era == 0 && r != Hash32::ZERO {
                 self.record_retired_era_note_root_mem(0, r.0, update_acc);

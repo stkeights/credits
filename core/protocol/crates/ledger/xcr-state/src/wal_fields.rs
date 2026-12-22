@@ -54,7 +54,7 @@ use crate::wal_record::MAX_WAL_COLLECTION_ITEMS;
 pub const ANY: usize = usize::MAX;
 
 /// A codec whose values all take the same number of bytes.
-pub trait Fixed {
+pub(crate) trait Fixed {
     const BYTES: usize;
 }
 
@@ -132,7 +132,7 @@ impl<T, C: Codec<T> + Fixed> Codec<Vec<T>> for Many<C> {
         Some(items)
     }
     fn len(&self, value: &Vec<T>) -> usize {
-        encoded_var_count_len(value.len()) + value.len() * C::BYTES
+        encoded_var_count_len(value.len()).saturating_add(value.len().saturating_mul(C::BYTES))
     }
     fn min_encoded_bytes(&self) -> usize {
         1
@@ -232,15 +232,9 @@ macro_rules! counted_list {
                 Some(items)
             }
             fn len(&self, value: &Vec<T>) -> usize {
-                let max = self.effective_max();
-                assert!(
-                    value.len() <= max,
-                    "{} length {} exceeds maximum {}",
-                    stringify!($name),
-                    value.len(),
-                    max
-                );
-                size_of::<$int>() + value.iter().map(|v| self.1.len(v)).sum::<usize>()
+                value
+                    .iter()
+                    .fold(size_of::<$int>(), |acc, v| acc.saturating_add(self.1.len(v)))
             }
             fn min_encoded_bytes(&self) -> usize {
                 size_of::<$int>()

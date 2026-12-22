@@ -325,22 +325,25 @@ pub fn scan_finalized_legacy_allocation(
     Some((alloc.destination, alloc.share_bps, stealth_tweak, note))
 }
 pub fn policy_commitment_hash(policy: &LegacySplitPolicy) -> Hash32 {
-    let mut raw = Vec::with_capacity(65 + policy.allocations.len() * 621);
+    let alloc_count = u8::try_from(policy.allocations.len()).unwrap_or(u8::MAX);
+    let mut raw =
+        Vec::with_capacity(65usize.saturating_add(usize::from(alloc_count).saturating_mul(621)));
     raw.push(policy.version);
     raw.extend_from_slice(policy.owner.as_bytes());
     raw.extend_from_slice(&policy.inactivity_epochs.to_le_bytes());
     raw.extend_from_slice(&policy.grace_epochs.to_le_bytes());
     raw.push(policy.deeds_recipient_index);
     raw.extend_from_slice(policy.pool_owner_commitment.as_bytes());
-    raw.push(policy.allocations.len() as u8);
-    for a in &policy.allocations {
+    raw.push(alloc_count);
+    for a in policy.allocations.iter().take(usize::from(alloc_count)) {
         raw.extend_from_slice(a.destination.as_bytes());
         raw.extend_from_slice(&a.share_bps.to_le_bytes());
         raw.push(a.kem_alg);
         raw.extend_from_slice(&a.ephemeral_pub);
         raw.push(a.view_tag);
-        raw.extend_from_slice(&(a.kem_ciphertext.len() as u32).to_le_bytes());
-        raw.extend_from_slice(&a.kem_ciphertext);
+        let kem_len = u32::try_from(a.kem_ciphertext.len()).unwrap_or(u32::MAX);
+        raw.extend_from_slice(&kem_len.to_le_bytes());
+        raw.extend_from_slice(&a.kem_ciphertext[..kem_len as usize]);
         raw.extend_from_slice(&a.sealed_note);
     }
     domain_hash("XCR.LEGACY.POLICY_HASH.V2", &[&raw])

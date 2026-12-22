@@ -48,6 +48,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 use xcr_crypto::{PublicKey, Signature, chain_domain_hash, domain_hash};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
@@ -150,6 +151,7 @@ impl PayChanVoucher {
     }
 
     /// Instant off-chain merchant/API verification (`~45 µs`): checks signature, cap, and monotonicity.
+    #[must_use]
     pub fn verify_offchain(
         &self,
         chain: &ChainDomain,
@@ -168,6 +170,7 @@ impl PayChanVoucher {
     }
 
     /// Verifies the payer's signature against `payer_pubkey`.
+    #[must_use]
     pub fn verify_signature(&self, chain: &ChainDomain, payer_pubkey: &PublicKey) -> bool {
         let Some(sig) = Signature::from_bytes(&self.signature_bytes) else {
             return false;
@@ -263,6 +266,7 @@ impl SubBitPayChanVoucher {
         Amount::from_bits(bits)
     }
 
+    #[must_use]
     pub fn verify_offchain(
         &self,
         chain: &ChainDomain,
@@ -282,6 +286,7 @@ impl SubBitPayChanVoucher {
     }
 
     /// Verifies the payer's signature against `payer_pubkey`.
+    #[must_use]
     pub fn verify_signature(&self, chain: &ChainDomain, payer_pubkey: &PublicKey) -> bool {
         let Some(sig) = Signature::from_bytes(&self.signature) else {
             return false;
@@ -407,6 +412,7 @@ pub fn sign_paychan_reclaim(
 }
 
 /// Checks a reclaim against the payer key the channel stores.
+#[must_use]
 pub fn verify_paychan_reclaim(
     chain: &ChainDomain,
     channel_id: &Hash32,
@@ -509,11 +515,32 @@ pub const MAX_CHANNEL_BATCH_VOUCHERS: usize = 1_024;
 
 /// Single off-chain streaming micropayment voucher compressed into one L1 settlement delta
 /// (`Stage-2 #17`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct StreamingMicroVoucher {
     pub seq: u64,
     pub cumulative_paid: Amount,
     pub hash_chain_preimage: Option<[u8; 32]>,
+}
+
+impl fmt::Debug for StreamingMicroVoucher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamingMicroVoucher")
+            .field("seq", &self.seq)
+            .field("cumulative_paid", &self.cumulative_paid)
+            .field(
+                "hash_chain_preimage",
+                &self.hash_chain_preimage.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl Drop for StreamingMicroVoucher {
+    fn drop(&mut self) {
+        if let Some(ref mut preimage) = self.hash_chain_preimage {
+            xcr_crypto::zeroize_bytes(preimage);
+        }
+    }
 }
 
 /// Collapsed L1 settlement delta produced by [`verify_and_compress_voucher_batch`].
@@ -630,9 +657,10 @@ pub fn verify_and_compress_voucher_batch_from(
     let settlement_delta = final_cumulative_paid
         .checked_sub(already_settled)
         .ok_or("settlement delta underflow")?;
+    let voucher_count = u16::try_from(vouchers.len()).map_err(|_| "voucher batch exceeds u16")?;
     Ok(CompressedChannelSettlement {
         channel_id: *channel_id,
-        voucher_count: vouchers.len() as u16,
+        voucher_count,
         first_seq: vouchers[0].seq,
         final_seq: prev_seq,
         final_cumulative_paid,
@@ -1178,5 +1206,17 @@ mod tests {
             },
         ];
         assert!(verify_and_compress_voucher_batch(&channel_id, None, &non_mono).is_err());
+    }
+
+    #[test]
+    fn streaming_micro_voucher_debug_redacts_hash_chain_preimage() {
+        let v = StreamingMicroVoucher {
+            seq: 1,
+            cumulative_paid: Amount::from_bits(100),
+            hash_chain_preimage: Some([0xEF; 32]),
+        };
+        let dbg = alloc::format!("{v:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("239, 239, 239"));
     }
 }

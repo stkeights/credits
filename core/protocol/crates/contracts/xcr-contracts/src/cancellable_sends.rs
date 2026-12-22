@@ -222,17 +222,20 @@ pub fn time_left_label(secs: u64) -> String {
 }
 
 /// Where a cancellable send stands, as a wallet shows it.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CancellableStatus {
     /// Inside the window: the sender can still cancel.
-    Cancellable,
+    Cancellable = 0,
     /// The window has ended; the payment settles within the grace period.
-    Settling,
+    Settling = 1,
     /// Final: the recipient has it.
-    Settled,
+    Settled = 2,
     /// The sender cancelled; the money went back to them.
-    Cancelled,
+    Cancelled = 3,
 }
+
+const _: () = assert!(core::mem::size_of::<CancellableStatus>() == 1);
 
 impl CancellableStatus {
     /// The status at `now_unix` of a send the node still lists as pending.

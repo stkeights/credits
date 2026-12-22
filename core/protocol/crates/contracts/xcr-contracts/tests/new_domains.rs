@@ -41,6 +41,8 @@
 //! test reads every crate's sources and fails if one of the domains below appears in code more
 //! than once, or anywhere outside `xcr-contracts`.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

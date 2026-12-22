@@ -141,7 +141,15 @@ mod wal_frame;
 pub use kv_store::*;
 pub use node_envelopes::*;
 pub use raid6::*;
-pub use wal_frame::*;
+pub(crate) use wal_frame::decode_raw_wal_frame;
+#[cfg(test)]
+pub(crate) use wal_frame::encode_raw_wal_frame_into;
+pub use wal_frame::{
+    PendingWalGroupV2, WAL_FRAME_CHECKSUM_LEN, WAL_FRAME_HEADER_LEN, WAL_FRAME_OVERHEAD,
+    WAL_PENDING_V2_HEADER_LEN, WAL_PENDING_V2_MAC_LEN, WAL_PENDING_V2_MAGIC, WalFrameError,
+    decode_pending_wal_group_v2, decode_wal_record_frame, encode_pending_wal_group_v2,
+    encode_wal_record_frame_into, wal_is_intact_xcrwal,
+};
 
 // ============================================================================================== //
 // Unit tests
@@ -599,12 +607,36 @@ mod tests {
         let mut v3_map = StealthV3MetaMap::new();
         v3_map.insert((addr, key), ([0x77; 16], vec![1, 2, 3, 4]));
         let v3_wire = encode_stealth_v3_meta_map(&v3_map);
-        assert_eq!(decode_stealth_v3_meta_bytes(&v3_wire), v3_map);
+        assert_eq!(decode_stealth_v3_meta_bytes(&v3_wire).unwrap(), v3_map);
+        // Trailing partial bytes rejected by strict decoder; recover stops cleanly before tail.
+        let mut v3_torn = v3_wire.clone();
+        v3_torn.extend_from_slice(&[0xAA, 0xBB]);
+        assert!(decode_stealth_v3_meta_bytes(&v3_torn).is_err());
+        assert_eq!(
+            decode_stealth_v3_meta_bytes_recover(&v3_torn),
+            (v3_map.clone(), v3_wire.len())
+        );
 
         let mut memos = BTreeMap::new();
         memos.insert(addr, vec![0xAA; 20]);
         let memo_wire = encode_stealth_memos_map(&memos);
-        assert_eq!(decode_stealth_memos_bytes(&memo_wire), memos);
+        assert_eq!(decode_stealth_memos_bytes(&memo_wire).unwrap(), memos);
+        let mut memo_torn = memo_wire.clone();
+        memo_torn.push(0xCC);
+        assert!(decode_stealth_memos_bytes(&memo_torn).is_err());
+        assert_eq!(
+            decode_stealth_memos_bytes_recover(&memo_torn),
+            (memos.clone(), memo_wire.len())
+        );
+
+        // stealth_directory strict vs crash-recovery trailing-byte checks
+        let mut dir_corrupt = vec![0xFFu8; xcr_crypto::STEALTH_META_ADDRESS_BYTES];
+        assert!(decode_stealth_directory(&dir_corrupt).is_err());
+        dir_corrupt.push(0x01);
+        assert!(decode_stealth_directory(&dir_corrupt).is_err());
+        let (rec_dir, clean_len) = decode_stealth_directory_recover(&dir_corrupt);
+        assert!(rec_dir.is_empty());
+        assert_eq!(clean_len, xcr_crypto::STEALTH_META_ADDRESS_BYTES);
 
         // 4.6 payment_guards.bin (XCRPGRD1)
         let mut frozen = BTreeSet::new();
@@ -859,7 +891,8 @@ mod tests {
         let mut zero_memo = Vec::new();
         zero_memo.extend_from_slice(addr1.as_bytes());
         zero_memo.extend_from_slice(&0u16.to_le_bytes());
-        assert!(decode_stealth_memos_bytes(&zero_memo).is_empty());
+        assert!(decode_stealth_memos_bytes(&zero_memo).is_err());
+        assert_eq!(decode_stealth_memos_bytes_recover(&zero_memo).0.len(), 0);
     }
 
     #[test]
@@ -1080,6 +1113,16 @@ mod tests {
             decode_validator_bundles_envelope(&scb).unwrap(),
             (5, &b"bundle-payload-bytes"[..])
         );
+        // Empty valid envelope (count = 0, empty body) passes; trailing bytes or impossible count fail.
+        let empty_scb = encode_validator_bundles_envelope(0, b"");
+        assert_eq!(
+            decode_validator_bundles_envelope(&empty_scb).unwrap(),
+            (0, &b""[..])
+        );
+        let trailing_zero = encode_validator_bundles_envelope(0, b"trailing");
+        assert!(decode_validator_bundles_envelope(&trailing_zero).is_err());
+        let impossible_count = encode_validator_bundles_envelope(10, b"short");
+        assert!(decode_validator_bundles_envelope(&impossible_count).is_err());
         scb[12] ^= 0x01;
         assert!(decode_validator_bundles_envelope(&scb).is_err());
     }

@@ -180,7 +180,7 @@ pub fn rpo_zk_tx_batch_root(
     {
         return None;
     }
-    let count = tx_digests.len() as u32;
+    let count = u32::try_from(tx_digests.len()).ok()?;
     let ctx = zk_fold_epoch_ctx(epoch, epoch_seed, count);
     let mut tx_acc = zk_fold_tx_init(&ctx, count);
     let tx_step_dom = Fp::new(DOMAIN_ZK_FOLD_TX_STEP);
@@ -210,7 +210,7 @@ pub fn rpo_zk_fold_final_state(
     {
         return None;
     }
-    let count = tx_digests.len() as u32;
+    let count = u32::try_from(tx_digests.len()).ok()?;
     let ctx = zk_fold_epoch_ctx(epoch, epoch_seed, count);
     let mut state = zk_fold_state_init(prev_state_root, &ctx);
     let state_step_dom = Fp::new(DOMAIN_ZK_FOLD_STATE_STEP);
@@ -462,6 +462,8 @@ impl ZkFoldBatchAir {
         Some((statement, cols))
     }
 }
+
+impl xcr_stark::__sealed::Sealed for ZkFoldBatchAir {}
 
 impl Air for ZkFoldBatchAir {
     fn id(&self) -> &'static str {
@@ -877,6 +879,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "release-suite")]
     #[test]
     fn zk_fold_batch_stark_meets_proven_soundness_up_to_max_steps() {
         let epoch_seed = Hash32([0x11; 32]);

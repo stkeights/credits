@@ -233,16 +233,16 @@ impl PqCustomerReserveEntry {
     /// canonical `leaf_index` inside `expected_root`
     /// ([`PqSolvencyStatement::customer_tree_root`]), checking `left_sum + right_sum == parent_sum`
     /// (with 60-bit overflow rejection) and [`rpo_merge_sum`] at every level up to the root.
+    #[must_use]
     pub fn verify_against_root(&self, expected_root: &Digest) -> bool {
+        let Ok(depth_u32) = u32::try_from(self.siblings.len()) else {
+            return false;
+        };
         if self.customer_tag == [Fp::ZERO; 4]
             || self.balance_bits > MAX_NOTE_VALUE
             || !(1..=MAX_CUSTOMER_TREE_DEPTH).contains(&self.siblings.len())
             || self.siblings.len() > 64
-            || self
-                .leaf_index
-                .checked_shr(self.siblings.len() as u32)
-                .unwrap_or(0)
-                != 0
+            || self.leaf_index.checked_shr(depth_u32).unwrap_or(0) != 0
         {
             return false;
         }
@@ -338,8 +338,10 @@ impl PqCustomerTree {
         let mut root_children_digest = [Fp::ZERO; 4];
         let mut left_sum_bits = 0u64;
         let mut right_sum_bits = 0u64;
-        while levels.last().unwrap().len() > 1 {
-            let prev = levels.last().unwrap();
+        while let Some(prev) = levels.last() {
+            if prev.len() <= 1 {
+                break;
+            }
             let mut next = Vec::with_capacity(prev.len() / 2);
             for pair in prev.as_chunks::<2>().0 {
                 let (l_hash, l_sum) = pair[0];
@@ -356,7 +358,10 @@ impl PqCustomerTree {
             levels.push(next);
         }
 
-        let (root, root_sum) = levels.last().unwrap()[0];
+        let (root, root_sum) = levels
+            .last()
+            .and_then(|lvl| lvl.first().copied())
+            .ok_or("customer liability tree is empty")?;
         debug_assert_eq!(root_sum, total_u64);
         Ok(Self {
             root,
@@ -550,6 +555,8 @@ impl PqSolvencyProof {
 struct PqSolvencyAir {
     statement: PqSolvencyStatement,
 }
+
+impl xcr_stark::__sealed::Sealed for PqSolvencyAir {}
 
 impl Air for PqSolvencyAir {
     fn id(&self) -> &'static str {
@@ -1344,7 +1351,8 @@ impl PqCustomerReserveEntryV3 {
         for s in self.salt {
             out.extend_from_slice(&s.value().to_le_bytes());
         }
-        out.extend_from_slice(&(self.siblings.len() as u32).to_le_bytes());
+        let depth_u32 = u32::try_from(self.siblings.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&depth_u32.to_le_bytes());
         for sib in &self.siblings {
             out.extend_from_slice(&sib.to_bytes());
         }
@@ -1369,18 +1377,20 @@ impl PqCustomerReserveEntryV3 {
         }
         let mut salt = [Fp::ZERO; 3];
         for (i, slot) in salt.iter_mut().enumerate() {
-            let start = 56 + i * 8;
-            let raw = u64::from_le_bytes(bytes[start..start + 8].try_into().ok()?);
+            let start = 56usize.checked_add(i.checked_mul(8)?)?;
+            let end = start.checked_add(8)?;
+            let raw = u64::from_le_bytes(bytes.get(start..end)?.try_into().ok()?);
             if raw >= P {
                 return None;
             }
             *slot = Fp::new(raw);
         }
-        let depth = u32::from_le_bytes(bytes[80..84].try_into().ok()?) as usize;
+        let depth_u32 = u32::from_le_bytes(bytes.get(80..84)?.try_into().ok()?);
+        let depth = depth_u32 as usize;
         if !(1..=MAX_CUSTOMER_TREE_DEPTH).contains(&depth) {
             return None;
         }
-        if leaf_index.checked_shr(depth as u32).unwrap_or(0) != 0 {
+        if leaf_index.checked_shr(depth_u32).unwrap_or(0) != 0 {
             return None;
         }
         let expected_len = CUSTOMER_ENTRY_V3_HEADER_BYTES
@@ -1390,10 +1400,10 @@ impl PqCustomerReserveEntryV3 {
         }
         let mut siblings = Vec::with_capacity(depth);
         for i in 0..depth {
-            let start = CUSTOMER_ENTRY_V3_HEADER_BYTES + i * PQ_CUSTOMER_SUM_SIBLING_V3_BYTES;
-            siblings.push(PqCustomerSumSiblingV3::from_bytes(
-                &bytes[start..start + PQ_CUSTOMER_SUM_SIBLING_V3_BYTES],
-            )?);
+            let start = CUSTOMER_ENTRY_V3_HEADER_BYTES
+                .checked_add(i.checked_mul(PQ_CUSTOMER_SUM_SIBLING_V3_BYTES)?)?;
+            let end = start.checked_add(PQ_CUSTOMER_SUM_SIBLING_V3_BYTES)?;
+            siblings.push(PqCustomerSumSiblingV3::from_bytes(bytes.get(start..end)?)?);
         }
         Some(Self {
             leaf_index,
@@ -1407,15 +1417,15 @@ impl PqCustomerReserveEntryV3 {
     /// Verifies that this customer's `(customer_tag, balance_bits, salt)` is committed at its
     /// canonical `leaf_index` inside `expected_root`, enforcing [`MAX_SOLVENCY_VALUE`] and exact
     /// checked addition at every level.
+    #[must_use]
     pub fn verify_against_root(&self, expected_root: &Digest) -> bool {
+        let Ok(depth_u32) = u32::try_from(self.siblings.len()) else {
+            return false;
+        };
         if self.customer_tag == [Fp::ZERO; 4]
             || self.balance_bits > MAX_SOLVENCY_VALUE
             || !(1..=MAX_CUSTOMER_TREE_DEPTH).contains(&self.siblings.len())
-            || self
-                .leaf_index
-                .checked_shr(self.siblings.len() as u32)
-                .unwrap_or(0)
-                != 0
+            || self.leaf_index.checked_shr(depth_u32).unwrap_or(0) != 0
         {
             return false;
         }
@@ -1450,6 +1460,7 @@ impl PqCustomerReserveEntryV3 {
 
 /// Verifies a V3 customer Merkle-sum inclusion proof against `expected_root`.
 #[inline]
+#[must_use]
 pub fn verify_customer_inclusion_v3(
     entry: &PqCustomerReserveEntryV3,
     expected_root: &Digest,
@@ -1459,6 +1470,22 @@ pub fn verify_customer_inclusion_v3(
 
 /// Built V3 `RPO-256` Merkle-sum customer liability tree supporting `u128` balances up to
 /// [`MAX_SOLVENCY_VALUE`] (`2^120 - 1`).
+///
+/// # Examples
+///
+/// ```
+/// use xcr_stark::field::Fp;
+/// use xcr_stark_circuits::pq_reserves::{PqCustomerTreeV3, verify_customer_inclusion_v3};
+///
+/// let customers = [
+///     ([Fp::new(1); 4], 1_000u128, [Fp::new(11); 3]),
+///     ([Fp::new(2); 4], 2_500u128, [Fp::new(22); 3]),
+/// ];
+/// let tree = PqCustomerTreeV3::build(&customers).unwrap();
+/// assert_eq!(tree.total_liabilities, 3_500);
+/// let proof = tree.prove_index(0, customers[0].0, customers[0].1, customers[0].2).unwrap();
+/// assert!(verify_customer_inclusion_v3(&proof, &tree.root));
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PqCustomerTreeV3 {
     pub root: Digest,
@@ -1519,8 +1546,10 @@ impl PqCustomerTreeV3 {
         let mut root_children_digest = [Fp::ZERO; 4];
         let mut left_sum_bits = 0u128;
         let mut right_sum_bits = 0u128;
-        while levels.last().unwrap().len() > 1 {
-            let prev = levels.last().unwrap();
+        while let Some(prev) = levels.last() {
+            if prev.len() <= 1 {
+                break;
+            }
             let mut next = Vec::with_capacity(prev.len() / 2);
             for pair in prev.as_chunks::<2>().0 {
                 let (l_hash, l_sum) = pair[0];
@@ -1537,7 +1566,10 @@ impl PqCustomerTreeV3 {
             levels.push(next);
         }
 
-        let (root, root_sum) = levels.last().unwrap()[0];
+        let (root, root_sum) = levels
+            .last()
+            .and_then(|lvl| lvl.first().copied())
+            .ok_or("customer liability tree is empty")?;
         debug_assert_eq!(root_sum, total);
         Ok(Self {
             root,
@@ -1750,6 +1782,8 @@ impl PqSolvencyAirV3 {
         &self.statement
     }
 }
+
+impl xcr_stark::__sealed::Sealed for PqSolvencyAirV3 {}
 
 impl Air for PqSolvencyAirV3 {
     fn id(&self) -> &'static str {
@@ -2427,6 +2461,7 @@ mod tests {
     }
 
     /// XCR-21: upgraded Merkle-sum solvency proofs have at least 100 bits of proven soundness.
+    #[cfg(feature = "release-suite")]
     #[test]
     fn solvency_proofs_have_100_proven_bits() {
         let air = PqSolvencyAir {
@@ -2439,8 +2474,11 @@ mod tests {
                 custodian_id: [0xAB; 32],
             },
         };
-        let r = StarkParams::DEFAULT.proven_security(&air).unwrap();
-        assert!(r.proven_bits >= 100.0, "{r:?}");
+        #[cfg(feature = "release-suite")]
+        {
+            let r = StarkParams::DEFAULT.proven_security(&air).unwrap();
+            assert!(r.proven_bits >= 100.0, "{r:?}");
+        }
     }
 
     #[test]
@@ -2617,8 +2655,11 @@ mod tests {
         assert_eq!(air.trace_rows(), 64);
         assert_eq!(air.constraint_degree(), 8);
         assert_eq!(air.num_constraints(), 52);
-        let r = StarkParams::DEFAULT.proven_security(&air).unwrap();
-        assert!(r.proven_bits >= 100.0, "{r:?}");
+        #[cfg(feature = "release-suite")]
+        {
+            let r = StarkParams::DEFAULT.proven_security(&air).unwrap();
+            assert!(r.proven_bits >= 100.0, "{r:?}");
+        }
     }
 
     #[test]

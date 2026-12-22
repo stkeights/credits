@@ -94,6 +94,16 @@ pub fn hex_encode_percent_upper(out: &mut String, byte: u8) {
 }
 
 /// Encodes `bytes` as a lowercase hex `String` in a single allocation.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_codec::hex::{hex_decode, hex_encode};
+///
+/// let encoded = hex_encode(&[0xde, 0xad, 0xbe, 0xef]);
+/// assert_eq!(encoded, "deadbeef");
+/// assert_eq!(hex_decode(&encoded), Some(vec![0xde, 0xad, 0xbe, 0xef]));
+/// ```
 #[inline]
 pub fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));

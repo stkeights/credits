@@ -689,13 +689,16 @@ pub const OFFLINE_ENVELOPE_PREFIX: &str = "xcroffline1_";
 pub const MAX_RELAY_BATCH_ITEMS: usize = 4;
 
 /// Discriminant for a relay desk wire envelope.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelayEnvelopeKind {
     /// `xcrrelay1_<b64url>`
-    Relay,
+    Relay = 0,
     /// `xcroffline1_<b64url>`
-    Offline,
+    Offline = 1,
 }
+
+const _: () = assert!(core::mem::size_of::<RelayEnvelopeKind>() == 1);
 
 impl RelayEnvelopeKind {
     /// Canonical string prefix for this envelope kind.

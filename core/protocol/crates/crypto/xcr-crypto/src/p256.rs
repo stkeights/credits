@@ -44,11 +44,11 @@
 //! [`core::hint::black_box`]. Jacobian projective point addition and scalar multiplication are
 //! complete and branch-free.
 //!
-//! By default, [`verify_low_s`], [`verify_prehash_low_s`], [`verify_webauthn_digest`], and
-//! [`verify_webauthn_p256`] enforce **low-S normalization** (`1 <= s <= (n - 1) / 2`) to eliminate
-//! ECDSA signature malleability. Callers accepting raw ASN.1 DER signatures from WebAuthn browsers
-//! should decode with [`der_to_raw_rs`] and normalize with [`normalize_low_s`] (or call
-//! [`verify_raw`] / [`verify_prehash_raw`] explicitly where required).
+//! All public verification entrypoints ([`verify_low_s`], [`verify_prehash_low_s`], and
+//! [`verify_webauthn_p256_strict`]) enforce **low-S normalization** (`1 <= s <= (n - 1) / 2`) to
+//! eliminate ECDSA signature malleability. Callers accepting raw ASN.1 DER signatures from
+//! WebAuthn browsers should decode with [`der_to_raw_rs`] and normalize with [`normalize_low_s`]
+//! before passing the 64-byte `(r, s)` signature to [`verify_webauthn_p256_strict`].
 
 #![forbid(unsafe_code)]
 
@@ -75,6 +75,13 @@ pub const WEBAUTHN_FLAG_UP: u8 = 0x01;
 
 /// WebAuthn `authenticatorData` User Verified (UV) flag bit (`flags & 0x04`).
 pub const WEBAUTHN_FLAG_UV: u8 = 0x04;
+
+const _: () = {
+    assert!(P256_SIGNATURE_BYTES == 64);
+    assert!(P256_COMPRESSED_PK_BYTES == 33);
+    assert!(P256_UNCOMPRESSED_PK_BYTES == 65);
+    assert!(WEBAUTHN_MIN_AUTH_DATA_BYTES == 37);
+};
 
 /// P-256 field prime `p = 2^256 - 2^224 + 2^192 + 2^96 - 1` (little-endian limbs).
 const P_MOD: [u64; 4] = [
@@ -771,10 +778,12 @@ fn verify_prehash_inner(
     ct_eq_slice(&rx_mod_n.to_be_bytes(), &r.to_be_bytes())
 }
 
-/// Verifies a P-256 ECDSA signature over `SHA-256(msg)` allowing both low-S and high-S scalars.
+/// Verifies a P-256 ECDSA signature over `SHA-256(msg)` allowing both low-S and high-S scalars
+/// (unit-test helper only; production callers must use [`verify_low_s`]).
+#[cfg(test)]
 #[inline]
 #[must_use]
-pub fn verify_raw(pk_sec1: &[u8], msg: &[u8], sig_rs: &[u8; P256_SIGNATURE_BYTES]) -> bool {
+fn verify_raw(pk_sec1: &[u8], msg: &[u8], sig_rs: &[u8; P256_SIGNATURE_BYTES]) -> bool {
     let digest = sha256(msg);
     verify_prehash_inner(pk_sec1, &digest, sig_rs, false)
 }
@@ -787,10 +796,12 @@ pub fn verify_low_s(pk_sec1: &[u8], msg: &[u8], sig_rs: &[u8; P256_SIGNATURE_BYT
     verify_prehash_inner(pk_sec1, &digest, sig_rs, true)
 }
 
-/// Verifies a P-256 ECDSA signature over a precomputed 32-byte digest allowing high-S scalars.
+/// Verifies a P-256 ECDSA signature over a precomputed 32-byte digest allowing high-S scalars
+/// (unit-test helper only; production callers must use [`verify_prehash_low_s`]).
+#[cfg(test)]
 #[inline]
 #[must_use]
-pub fn verify_prehash_raw(
+fn verify_prehash_raw(
     pk_sec1: &[u8],
     digest: &[u8; 32],
     sig_rs: &[u8; P256_SIGNATURE_BYTES],
@@ -867,15 +878,10 @@ fn parse_der_uint_32(input: &[u8]) -> Option<([u8; 32], &[u8])> {
     Some((out, &input[2 + len..]))
 }
 
-/// Verifies a WebAuthn P-256 assertion given a precomputed `client_data_hash =
-/// SHA-256(clientDataJSON)`.
-///
-/// # Security Warning (`M-05`)
-/// This low-level primitive checks only `authenticator_data.len() >= 37`, the User Present (`UP`)
-/// bit, and the low-S ECDSA signature. It does **NOT** validate `rpIdHash`, `"type"`, `"origin"`,
-/// `"challenge"`, or `UV`. Production authenticators MUST call [`verify_webauthn_p256_strict`].
+/// Internal low-level WebAuthn digest verifier invoked only after [`verify_webauthn_p256_strict`]
+/// has validated `rpIdHash`, `UP`/`UV`, `"type"`, `"origin"`, `"crossOrigin"`, and `"challenge"`.
 #[must_use]
-pub fn verify_webauthn_digest(
+fn verify_webauthn_digest(
     pk_sec1: &[u8],
     authenticator_data: &[u8],
     client_data_hash: &[u8; 32],
@@ -894,15 +900,11 @@ pub fn verify_webauthn_digest(
     verify_prehash_inner(pk_sec1, &digest, sig_rs, true)
 }
 
-/// Verifies a WebAuthn P-256 assertion against raw `client_data_json` and `expected_challenge`.
-///
-/// # Security Warning (`M-05`)
-/// This helper checks only `UP` and `"challenge"` — it does **NOT** enforce `rpIdHash`,
-/// `"type": "webauthn.get"`, `"origin"`, `"crossOrigin"`, or `UV`. Production callers MUST use
-/// [`verify_webauthn_p256_strict`] to prevent cross-RP, cross-origin, and ceremony-confusion
-/// (`webauthn.create` vs `webauthn.get`) replays.
+/// Legacy test-only WebAuthn verifier (non-strict; production callers MUST use
+/// [`verify_webauthn_p256_strict`]).
+#[cfg(test)]
 #[must_use]
-pub fn verify_webauthn_p256(
+fn verify_webauthn_p256(
     pk_sec1: &[u8],
     authenticator_data: &[u8],
     client_data_json: &[u8],
@@ -936,6 +938,31 @@ pub fn verify_webauthn_p256(
 /// - `"crossOrigin"` absent or explicitly `false` (rejects cross-origin iframe assertions),
 /// - canonical low-S P-256 ECDSA verification over
 ///   `SHA-256(authenticator_data || SHA-256(client_data_json))`.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_crypto::{p256_public_key_from_secret, sha256, verify_webauthn_p256_strict};
+///
+/// let pk = p256_public_key_from_secret(&[1u8; 32]).expect("valid scalar");
+/// let rp_hash = sha256(b"wallet.credits.example");
+/// let mut auth_data = [0u8; 37];
+/// auth_data[..32].copy_from_slice(&rp_hash);
+/// auth_data[32] = 0x05; // UP | UV
+/// let client_data = br#"{"type":"webauthn.create","challenge":"AAEC","origin":"https://wallet.credits.example"}"#;
+///
+/// // Ceremony confusion (`webauthn.create` instead of `webauthn.get`) is rejected immediately.
+/// assert!(!verify_webauthn_p256_strict(
+///     &pk,
+///     &auth_data,
+///     client_data,
+///     &[0, 1, 2],
+///     &rp_hash,
+///     b"https://wallet.credits.example",
+///     true,
+///     &[1u8; 64],
+/// ));
+/// ```
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn verify_webauthn_p256_strict(

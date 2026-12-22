@@ -99,7 +99,11 @@ pub fn cash_or_cancel(
         actor_sig,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let id = *check_id;
     if state.spent_nullifiers.contains(&id) {

@@ -33,6 +33,7 @@
 // ============================================================================================== //
 
 #![cfg_attr(not(test), allow(dead_code))]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Shared by the wire-format tests of RPC and P2P messages, and by the robustness tests that
 //! feed every decoder of bytes from the network hostile input.

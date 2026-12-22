@@ -49,7 +49,7 @@
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 
-use xcr_primitives::{EpochId, Hash32};
+use xcr_primitives::{EpochId, Hash32, U256};
 
 /// Supermajority PoNC Share-DAG compute threshold required for lock-in (`85.00% = 8,500 bps`).
 pub const SUPERMAJORITY_COMPUTE_BPS: u64 = 8_500;
@@ -117,6 +117,16 @@ pub struct UpgradeProposal {
 
 /// Overflow-safe exact `floor(yes * 10_000 / total)` in basis points (`0..=10_000`).
 /// Never overflows or panics even when `yes` and `total` approach `u128::MAX`.
+/// Overflow-free `floor(yes * 10_000 / total)` in basis points (`0..=10_000`).
+///
+/// ```
+/// use xcr_consensus::compute_bps_u128;
+///
+/// assert_eq!(compute_bps_u128(85, 100), 8_500);
+/// assert_eq!(compute_bps_u128(u128::MAX / 2, u128::MAX), 4_999);
+/// assert_eq!(compute_bps_u128(10, 0), 0);
+/// ```
+#[must_use]
 pub const fn compute_bps_u128(yes: u128, total: u128) -> u64 {
     if total == 0 || yes == 0 {
         return 0;
@@ -128,29 +138,19 @@ pub const fn compute_bps_u128(yes: u128, total: u128) -> u64 {
         return (num / total) as u64;
     }
     // Exact 144-bit wide comparison: find largest `b` in `0..=10_000` with `b * total <= yes * 10_000`.
-    let (y_hi, y_lo) = mul_u128_u16(yes, 10_000);
+    let y = U256::mul_u128_u16(yes, 10_000);
     let mut lo: u16 = 0;
     let mut hi: u16 = 10_000;
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
-        let (t_hi, t_lo) = mul_u128_u16(total, mid);
-        if t_hi < y_hi || (t_hi == y_hi && t_lo <= y_lo) {
+        let t = U256::mul_u128_u16(total, mid);
+        if t.hi < y.hi || (t.hi == y.hi && t.lo <= y.lo) {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
     lo as u64
-}
-
-#[inline]
-const fn mul_u128_u16(x: u128, m: u16) -> (u128, u128) {
-    let m = m as u128;
-    let lo_prod = (x & 0xffff_ffff_ffff_ffff) * m;
-    let hi_prod = (x >> 64) * m + (lo_prod >> 64);
-    let hi = hi_prod >> 64;
-    let lo = (hi_prod << 64) | (lo_prod & 0xffff_ffff_ffff_ffff);
-    (hi, lo)
 }
 
 impl UpgradeProposal {

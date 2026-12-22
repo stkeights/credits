@@ -41,7 +41,18 @@ use crate::keccak::{Sha3_384, Sha3_512, Shake256, ShakeReader};
 use crate::sha256::Sha256;
 
 /// Domain-separated length-prefixed SHA-256 helper preventing cross-protocol hash collisions.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_crypto::domain_hash;
+///
+/// let a = domain_hash("XCR.ADDRESS.TEXT.V1", &[b"ab", b"c"]);
+/// let b = domain_hash("XCR.ADDRESS.TEXT.V1", &[b"a", b"bc"]);
+/// assert_ne!(a, b, "length-prefixed parts are injective");
+/// ```
 #[inline]
+#[must_use]
 pub fn domain_hash(domain: &str, parts: &[&[u8]]) -> Hash32 {
     let mut hasher = Sha256::new();
     hasher.update(&(domain.len() as u32).to_le_bytes());

@@ -78,6 +78,15 @@ impl ShardConfig {
     }
 
     /// Maps any 256-bit `Address` to its owning `shard_id` (`0..shard_count`) in `O(1)`.
+    ///
+    /// ```
+    /// use xcr_consensus::ShardConfig;
+    /// use xcr_primitives::Address;
+    ///
+    /// let cfg = ShardConfig::new(2).expect("4 shards");
+    /// assert_eq!(cfg.shard_count(), 4);
+    /// assert_eq!(cfg.shard_for_address(&Address::from_bytes([0b1100_0000; 32])), 3);
+    /// ```
     #[inline]
     pub const fn shard_for_address(&self, addr: &Address) -> ShardId {
         if self.prefix_bits == 0 {
@@ -287,7 +296,7 @@ pub struct ShardSplitController {
     pub high_load_streak: u64,
     pub low_load_streak: u64,
     pub required_sustained_epochs: u64,
-    pub min_validators_per_shard: usize,
+    pub min_validators_per_shard: u32,
 }
 
 impl ShardSplitController {
@@ -306,15 +315,15 @@ impl ShardSplitController {
             } else {
                 required_sustained_epochs
             },
-            min_validators_per_shard: MIN_SAFE_VALIDATORS_PER_SHARD,
+            min_validators_per_shard: MIN_SAFE_VALIDATORS_PER_SHARD as u32,
         }
     }
 
     /// Configures the minimum safe validator density per shard (clamped to at least
     /// [`MIN_SAFE_VALIDATORS_PER_SHARD`] unless an explicit non-zero test floor is supplied).
-    pub const fn with_min_validators_per_shard(mut self, min_validators_per_shard: usize) -> Self {
+    pub const fn with_min_validators_per_shard(mut self, min_validators_per_shard: u32) -> Self {
         self.min_validators_per_shard = if min_validators_per_shard == 0 {
-            MIN_SAFE_VALIDATORS_PER_SHARD
+            MIN_SAFE_VALIDATORS_PER_SHARD as u32
         } else {
             min_validators_per_shard
         };
@@ -327,13 +336,21 @@ impl ShardSplitController {
     /// - Splits (`1 -> 2 -> ... -> 65_536`) after `required_sustained_epochs` of `> 75%` load.
     /// - Merges (`65_536 -> ... -> 2 -> 1`) after `required_sustained_epochs` of `< 25%` load.
     /// - Holds steady inside the `[25%, 75%]` hysteresis deadband.
+    ///
+    /// ```
+    /// use xcr_consensus::ShardSplitController;
+    ///
+    /// let mut ctrl = ShardSplitController::new(0, 2);
+    /// assert_eq!(ctrl.observe_epoch(8_000, 10_000, 256).shard_count(), 1);
+    /// assert_eq!(ctrl.observe_epoch(8_000, 10_000, 256).shard_count(), 2);
+    /// ```
     pub fn observe_epoch(
         &mut self,
         used_txs: u64,
         total_capacity_txs: u64,
         active_validators: usize,
     ) -> ShardConfig {
-        let min_val = self.min_validators_per_shard.max(1);
+        let min_val = (self.min_validators_per_shard.max(1)) as usize;
         let cur = self.config.shard_count();
         if cur > 1 {
             let max_safe = floor_pow2(active_validators / min_val);
@@ -410,7 +427,7 @@ impl ShardSplitController {
 /// staying capped at 200 TPS globally.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScaledLaneCapacities {
-    pub shard_count: usize,
+    pub shard_count: u32,
     pub per_shard_seal_lane: u32,
     pub per_shard_shielded_lane: u32,
     pub per_shard_fast_path_lane: u32,
@@ -445,7 +462,7 @@ pub const fn scaled_lane_capacities(
     shielded_lane_capacity: u32,
     fast_path_lane_capacity: u32,
 ) -> ScaledLaneCapacities {
-    let shards = cfg.shard_count();
+    let shards = cfg.shard_count() as u32;
     let s = shards as u64;
     ScaledLaneCapacities {
         shard_count: shards,
@@ -623,12 +640,39 @@ pub struct ShardedFastPathCluster {
 }
 
 impl ShardedFastPathCluster {
-    pub fn new(config: ShardConfig, committees: Vec<QuorumCommittee>, chain: ChainDomain) -> Self {
-        assert_eq!(committees.len(), config.shard_count());
+    /// Fallible constructor returning `None` when `committees.len() != config.shard_count()`.
+    #[must_use]
+    pub fn try_new(
+        config: ShardConfig,
+        committees: Vec<QuorumCommittee>,
+        chain: ChainDomain,
+    ) -> Option<Self> {
+        if committees.len() != config.shard_count() {
+            return None;
+        }
         let shards = committees
             .into_iter()
             .map(|committee| FastPathEngine::new(committee, chain))
             .collect();
+        Some(Self { config, shards })
+    }
+
+    /// Constructs a sharded cluster without panicking: prefers [`Self::try_new`] when validating
+    /// untrusted inputs. If `committees.len() != config.shard_count()`, extra committees are
+    /// truncated and missing shards receive empty committees so shard indexing is always in bounds.
+    pub fn new(config: ShardConfig, committees: Vec<QuorumCommittee>, chain: ChainDomain) -> Self {
+        let shard_count = config.shard_count();
+        let mut shards: Vec<FastPathEngine> = committees
+            .into_iter()
+            .take(shard_count)
+            .map(|committee| FastPathEngine::new(committee, chain))
+            .collect();
+        while shards.len() < shard_count {
+            shards.push(FastPathEngine::new(
+                QuorumCommittee::new(EpochId(0), Vec::new()),
+                chain,
+            ));
+        }
         Self { config, shards }
     }
 
@@ -636,13 +680,32 @@ impl ShardedFastPathCluster {
     pub fn register_account(&mut self, pubkey: PublicKey, state: AccountState) -> (u16, Address) {
         let addr = pubkey.to_address();
         let shard_id = self.config.shard_for_address(&addr);
-        self.shards[shard_id as usize].register_account(pubkey, state);
+        if let Some(engine) = self.shards.get_mut(shard_id as usize) {
+            engine.register_account(pubkey, state);
+        }
         (shard_id, addr)
     }
 
     pub fn account_state(&self, addr: &Address) -> Option<&AccountState> {
         let shard_id = self.config.shard_for_address(addr);
-        self.shards[shard_id as usize].account_state(addr)
+        self.shards
+            .get(shard_id as usize)
+            .and_then(|engine| engine.account_state(addr))
+    }
+
+    /// Fallible variant of [`Self::execute_parallel_wave`] returning `None` if
+    /// `shard_signers.len() != self.config.shard_count()`.
+    #[must_use]
+    pub fn try_execute_parallel_wave(
+        &mut self,
+        transactions: &[Transaction],
+        shard_signers: &mut [Vec<(Address, Keypair)>],
+        day_index: u64,
+    ) -> Option<WaveExecutionSummary> {
+        if shard_signers.len() != self.config.shard_count() {
+            return None;
+        }
+        Some(self.execute_parallel_wave(transactions, shard_signers, day_index))
     }
 
     /// Routes an arbitrary batch of single-owner `FastTransfer` transactions to their home shards
@@ -656,8 +719,7 @@ impl ShardedFastPathCluster {
         shard_signers: &mut [Vec<(Address, Keypair)>],
         day_index: u64,
     ) -> WaveExecutionSummary {
-        let shard_count = self.config.shard_count();
-        assert_eq!(shard_signers.len(), shard_count);
+        let shard_count = self.shards.len();
 
         let mut buckets: Vec<Vec<&Transaction>> = vec![Vec::new(); shard_count];
         for tx in transactions {
@@ -675,31 +737,25 @@ impl ShardedFastPathCluster {
                     self.config.shard_for_address(vault_owner)
                 }
             };
-            buckets[shard_id as usize].push(tx);
+            if let Some(bucket) = buckets.get_mut(shard_id as usize) {
+                bucket.push(tx);
+            }
         }
 
-        type ShardWorkerOutput = (
-            Vec<Result<FinalityCertificate, ConsensusError>>,
-            ShardSettlementRoot,
-        );
-        let mut ordered_results: Vec<Option<ShardWorkerOutput>> =
-            (0..shard_count).map(|_| None).collect();
-        let mut active_shards = Vec::with_capacity(shard_count);
+        let mut certificates = Vec::with_capacity(transactions.len());
+        let mut shard_roots = Vec::with_capacity(shard_count);
+        let mut signers_iter = shard_signers.iter_mut();
+        let mut empty_signers: Vec<(Address, Keypair)> = Vec::new();
 
-        for (shard_idx, ((engine, signers), shard_txs)) in self
-            .shards
-            .iter_mut()
-            .zip(shard_signers.iter_mut())
-            .zip(buckets)
-            .enumerate()
-        {
-            if shard_txs.is_empty() {
-                let shard_id = shard_idx as u16;
+        for (shard_idx, (engine, shard_txs)) in self.shards.iter_mut().zip(buckets).enumerate() {
+            let shard_id = u16::try_from(shard_idx).unwrap_or(u16::MAX);
+            let signers = signers_iter.next().unwrap_or(&mut empty_signers);
+            let (res_list, root) = if shard_txs.is_empty() {
                 let shard_tx_root = domain_hash(
                     "XCR.SHARD.TX_ROOT.V1",
                     &[&shard_id.to_le_bytes(), &0u32.to_le_bytes(), &[]],
                 );
-                ordered_results[shard_idx] = Some((
+                (
                     Vec::new(),
                     ShardSettlementRoot {
                         shard_id,
@@ -707,27 +763,10 @@ impl ShardedFastPathCluster {
                         collected_fees: engine.collected_epoch_fees,
                         shard_tx_root,
                     },
-                ));
+                )
             } else {
-                active_shards.push((shard_idx, engine, signers, shard_txs));
-            }
-        }
-
-        for (shard_idx, engine, signers, shard_txs) in active_shards {
-            ordered_results[shard_idx] = Some(settle_shard_batch(
-                shard_idx as u16,
-                engine,
-                signers,
-                shard_txs,
-                day_index,
-            ));
-        }
-
-        let mut certificates = Vec::with_capacity(transactions.len());
-        let mut shard_roots = Vec::with_capacity(shard_count);
-        for (shard_idx, slot) in ordered_results.into_iter().enumerate() {
-            let (res_list, root) = slot.expect("every shard initialized");
-            let shard_id = shard_idx as u16;
+                settle_shard_batch(shard_id, engine, signers, shard_txs, day_index)
+            };
             for r in res_list {
                 certificates.push((shard_id, r));
             }
@@ -754,13 +793,13 @@ fn settle_shard_batch(
     ShardSettlementRoot,
 ) {
     let mut results = Vec::with_capacity(shard_txs.len());
-    let mut settled_hashes = Vec::with_capacity(shard_txs.len() * 32);
+    let mut settled_hashes = Vec::with_capacity(shard_txs.len().saturating_mul(32));
     let mut settled_tx_count = 0u32;
 
     for tx in shard_txs {
         let res = engine.execute_1rtt_transfer(tx, signers, day_index);
         if let Ok(cert) = &res {
-            settled_tx_count += 1;
+            settled_tx_count = settled_tx_count.saturating_add(1);
             settled_hashes.extend_from_slice(cert.tx_id.as_bytes());
         }
         results.push(res);
@@ -804,20 +843,22 @@ pub fn compute_shard_merkle_root(roots: &[ShardSettlementRoot]) -> Hash32 {
         .collect();
     while layer.len() > 1 {
         let mut next = Vec::with_capacity(layer.len().div_ceil(2));
-        for pair in layer.chunks(2) {
-            match pair {
-                [left, right] => next.push(domain_hash(
+        let mut idx = 0usize;
+        while idx < layer.len() {
+            if idx + 1 < layer.len() {
+                next.push(domain_hash(
                     "XCR.SHARD.NODE.V1",
-                    &[left.as_bytes(), right.as_bytes()],
-                )),
+                    &[layer[idx].as_bytes(), layer[idx + 1].as_bytes()],
+                ));
+            } else {
                 // Promote unpaired trailing node instead of duplicating (avoids CVE-2012-2459).
-                [only] => next.push(*only),
-                _ => unreachable!(),
+                next.push(layer[idx]);
             }
+            idx += 2;
         }
         layer = next;
     }
-    layer[0]
+    layer.into_iter().next().unwrap_or(Hash32::ZERO)
 }
 
 /// Per-shard, per-asset conservation accounting vector (`S-01`).
@@ -1188,7 +1229,10 @@ mod tests {
     fn shard_split_controller_hysteresis_merge_and_min_validators_per_shard_enforcement() {
         let mut ctrl = ShardSplitController::new(2, 3); // 4 shards, 3 sustained epochs, min 64/shard
         assert_eq!(ctrl.config.shard_count(), 4);
-        assert_eq!(ctrl.min_validators_per_shard, MIN_SAFE_VALIDATORS_PER_SHARD);
+        assert_eq!(
+            ctrl.min_validators_per_shard,
+            MIN_SAFE_VALIDATORS_PER_SHARD as u32
+        );
 
         // 1. Load inside [25%, 75%] hysteresis deadband NEVER splits or merges.
         for used in [2_500u64, 5_000, 7_500] {

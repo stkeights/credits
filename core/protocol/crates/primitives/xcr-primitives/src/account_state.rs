@@ -142,7 +142,9 @@ pub const fn max_rescue_fee_bits_for_lane(lane_base_fee_bits: u128) -> u128 {
 /// held payment or drop, a cashed cheque, or a miner's reward Account. It is the same for every
 /// such Account, so whoever sends the credit has no say in it. An owner who wants another limit
 /// opens the Account first with a registration signed by its own key (`RegisterAccount`).
-pub const DEFAULT_ACCOUNT_DAILY_LIMIT: Amount = Amount::from_credits(250).unwrap();
+pub const DEFAULT_ACCOUNT_DAILY_LIMIT: Amount = Amount::from_bits(250 * BITS_PER_CREDIT);
+
+const _: () = assert!(250u128.checked_mul(BITS_PER_CREDIT).is_some());
 
 /// Instant-tap `Spending Account`, signed with an edwards25519 Schnorr key
 /// (`SignatureScheme::AccountSchnorr25519`) and bounded by a daily limit.

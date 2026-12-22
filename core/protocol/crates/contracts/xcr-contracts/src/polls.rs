@@ -247,6 +247,7 @@ pub fn sign_poll_vote(
 ///
 /// Stateless: valid if the account has not rotated its key. A node checks through the
 /// ledger with [`verify_gov_sig_in`] (`docs/KEY_ROTATION_PLAN.md` §4, problem 1).
+#[must_use]
 pub fn verify_gov_sig(
     pubkey: &PublicKey,
     actor: &Address,
@@ -264,6 +265,7 @@ pub fn verify_gov_sig(
 
 /// [`verify_gov_sig`] as the ledger `keys` says: `pubkey` must be the key that may act for
 /// `actor` now ([`crate::key_rotation::authorised_spend_key`]).
+#[must_use]
 pub fn verify_gov_sig_in(
     keys: &dyn crate::key_rotation::AccountKeys,
     pubkey: &PublicKey,

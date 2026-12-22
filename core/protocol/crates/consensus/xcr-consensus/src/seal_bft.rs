@@ -124,12 +124,13 @@ impl SealVoteKind {
 }
 
 /// Where an engine is within its current round.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SealStep {
-    Propose,
-    Prevote,
-    Precommit,
-    Decided,
+    Propose = 0,
+    Prevote = 1,
+    Precommit = 2,
+    Decided = 3,
 }
 
 /// The message a proposer signs: bound to the network and its genesis, the epoch, the round,
@@ -268,6 +269,7 @@ pub fn seal_vote_signing_bytes(
 /// Checks `signature` over raw `message` bytes (32B, 48B, or 64B digest) against committee member
 /// `validator` and returns the member's weight. Hybrid members verify through the committee's key
 /// bundle registry, optionally reusing a [`xcr_crypto::PreparedKeyCache`].
+#[must_use]
 pub(crate) fn verify_member_signature_bytes_cached(
     committee: &QuorumCommittee,
     validator: &Address,
@@ -306,7 +308,10 @@ pub(crate) fn verify_member_signature_bytes_cached(
         SignatureScheme::SlhDsa | SignatureScheme::SlhDsa256s => {
             member.public_key.verify(message, &sig)
         }
-        _ => member.public_key.verify(message, &sig),
+        SignatureScheme::AccountSchnorr25519
+        | SignatureScheme::Ed25519
+        | SignatureScheme::WotsPlusMerkle
+        | SignatureScheme::HybridMultisig => member.public_key.verify(message, &sig),
     };
     valid.then_some(member.weight)
 }
@@ -314,6 +319,7 @@ pub(crate) fn verify_member_signature_bytes_cached(
 /// Checks `signature` over raw `message` bytes (32B, 48B, or 64B digest) against committee member
 /// `validator` and returns the member's weight. Hybrid members verify through the committee's key
 /// bundle registry.
+#[must_use]
 pub(crate) fn verify_member_signature_bytes(
     committee: &QuorumCommittee,
     validator: &Address,
@@ -325,6 +331,7 @@ pub(crate) fn verify_member_signature_bytes(
 
 /// Checks `signature` over `message` against committee member `validator` using an optional
 /// [`xcr_crypto::PreparedKeyCache`], returning the member's weight.
+#[must_use]
 pub(crate) fn verify_member_signature_cached(
     committee: &QuorumCommittee,
     validator: &Address,
@@ -337,6 +344,7 @@ pub(crate) fn verify_member_signature_cached(
 
 /// Checks `signature` over `message` against committee member `validator` and returns the
 /// member's weight. Hybrid members verify through the committee's key bundle registry.
+#[must_use]
 pub(crate) fn verify_member_signature(
     committee: &QuorumCommittee,
     validator: &Address,

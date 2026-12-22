@@ -54,7 +54,11 @@ pub use xcr_csprng::OS_RNG_CONTRACT;
 /// aborting is safer than issuing guessable keys.
 pub fn os_random_fill(buf: &mut [u8]) {
     if let Err(e) = xcr_csprng::fill_bytes(buf) {
-        panic!("operating-system CSPRNG unavailable, refusing to generate weak secrets: {e}");
+        #[allow(clippy::panic)]
+        // FAIL-CLOSED: OS CSPRNG failure must abort rather than emit guessable secrets.
+        {
+            panic!("operating-system CSPRNG unavailable, refusing to generate weak secrets: {e}");
+        }
     }
 }
 

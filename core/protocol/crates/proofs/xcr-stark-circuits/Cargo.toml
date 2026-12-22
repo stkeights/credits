@@ -11,7 +11,7 @@ description = "Application STARK circuits for Credits (XCR): quantum-safe shield
 [features]
 default = ["std"]
 std = ["xcr-primitives/std", "xcr-crypto/std", "xcr-stark/std"]
-release-suite = []
+release-suite = ["xcr-stark/release-suite"]
 
 [dependencies]
 xcr-primitives = { path = "../../primitives/xcr-primitives", default-features = false }

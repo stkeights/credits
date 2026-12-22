@@ -56,12 +56,15 @@ pub const WAL_FRAME_CHECKSUM_LEN: usize = 16;
 /// Fixed per-frame framing overhead (`13B header + 16B checksum = 29B`).
 pub const WAL_FRAME_OVERHEAD: usize = WAL_FRAME_HEADER_LEN + WAL_FRAME_CHECKSUM_LEN;
 
+const _: () = assert!(WAL_FRAME_HEADER_LEN == 13);
+
 /// Borrowed raw `XCRWAL02` frame verified by [`decode_raw_wal_frame`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DecodedRawWalFrame<'a> {
+pub(crate) struct DecodedRawWalFrame<'a> {
     pub seq: u64,
     pub tag: u8,
     pub payload: &'a [u8],
+    #[allow(dead_code)]
     pub checksum: [u8; WAL_FRAME_CHECKSUM_LEN],
 }
 
@@ -121,7 +124,8 @@ impl core::error::Error for WalFrameError {}
 
 /// Appends one raw `XCRWAL02` frame (`seq[8] || len[4] || tag[1] || payload || checksum[16]`) to
 /// `buf`, rejecting payloads larger than [`MAX_WAL_PAYLOAD_LEN`].
-pub fn encode_raw_wal_frame_into(
+#[cfg(test)]
+pub(crate) fn encode_raw_wal_frame_into(
     seq: u64,
     tag: u8,
     payload: &[u8],
@@ -132,9 +136,12 @@ pub fn encode_raw_wal_frame_into(
             "WAL frame payload exceeds MAX_WAL_PAYLOAD_LEN",
         ));
     }
-    buf.reserve(WAL_FRAME_OVERHEAD + payload.len());
+    let payload_len = u32::try_from(payload.len()).map_err(|_| {
+        DiskFormatError::InvalidInput("WAL frame payload exceeds MAX_WAL_PAYLOAD_LEN")
+    })?;
+    buf.reserve(WAL_FRAME_OVERHEAD.saturating_add(payload.len()));
     buf.extend_from_slice(&seq.to_le_bytes());
-    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&payload_len.to_le_bytes());
     buf.push(tag);
     buf.extend_from_slice(payload);
     let checksum = record_checksum_16(seq, tag, payload);
@@ -148,6 +155,23 @@ pub fn encode_raw_wal_frame_into(
 /// restored to its prior length) unless the record validates, fits within
 /// [`MAX_WAL_PAYLOAD_LEN`], and round-trips back to an equal [`WalRecord`]. Never panics on
 /// malformed or oversized record fields (`FB1-wal-store`).
+///
+/// # Examples
+///
+/// ```
+/// use xcr_primitives::EpochId;
+/// use xcr_state::disk_formats::{decode_wal_record_frame, encode_wal_record_frame_into};
+/// use xcr_state::WalRecord;
+///
+/// let rec = WalRecord::OpenSeal { epoch: EpochId(1), time_unix: 1_800_000_000 };
+/// let mut buf = Vec::new();
+/// encode_wal_record_frame_into(&rec, 1, &mut buf).unwrap();
+/// let mut pos = 0;
+/// let (seq, decoded) = decode_wal_record_frame(&buf, &mut pos).unwrap();
+/// assert_eq!(seq, 1);
+/// assert_eq!(decoded, rec);
+/// assert_eq!(pos, buf.len());
+/// ```
 pub fn encode_wal_record_frame_into(
     rec: &WalRecord,
     seq: u64,
@@ -176,9 +200,27 @@ pub fn encode_wal_record_frame_into(
         buf.truncate(frame_start);
         return Err(DiskFormatError::InvalidInput(why));
     }
-    let payload_len = (buf.len() - payload_start) as u32;
-    buf[frame_start + 8..frame_start + 12].copy_from_slice(&payload_len.to_le_bytes());
-    buf[frame_start + 12] = tag;
+    let payload_len = u32::try_from(buf.len().saturating_sub(payload_start)).map_err(|_| {
+        buf.truncate(frame_start);
+        DiskFormatError::InvalidInput("its payload is larger than a WAL record may be")
+    })?;
+    let len_start = frame_start
+        .checked_add(8)
+        .ok_or(DiskFormatError::InvalidInput("WAL frame offset overflow"))?;
+    let tag_pos = frame_start
+        .checked_add(12)
+        .ok_or(DiskFormatError::InvalidInput("WAL frame offset overflow"))?;
+    let Some(len_slot) = buf.get_mut(len_start..tag_pos) else {
+        buf.truncate(frame_start);
+        return Err(DiskFormatError::InvalidInput("WAL frame header missing"));
+    };
+    len_slot.copy_from_slice(&payload_len.to_le_bytes());
+    if let Some(tag_slot) = buf.get_mut(tag_pos) {
+        *tag_slot = tag;
+    } else {
+        buf.truncate(frame_start);
+        return Err(DiskFormatError::InvalidInput("WAL frame header missing"));
+    }
     let checksum = record_checksum_16(seq, tag, &buf[payload_start..]);
     buf.extend_from_slice(&checksum);
     Ok(())
@@ -186,7 +228,7 @@ pub fn encode_wal_record_frame_into(
 
 /// Decodes and MAC-verifies one raw `XCRWAL02` frame starting at `*pos`, advancing `*pos` only on
 /// success.
-pub fn decode_raw_wal_frame<'a>(
+pub(crate) fn decode_raw_wal_frame<'a>(
     bytes: &'a [u8],
     pos: &mut usize,
 ) -> Result<DecodedRawWalFrame<'a>, WalFrameError> {
@@ -194,23 +236,17 @@ pub fn decode_raw_wal_frame<'a>(
     if bytes.len().saturating_sub(start) < WAL_FRAME_OVERHEAD {
         return Err(WalFrameError::Truncated);
     }
+    let Some(hdr_end) = start.checked_add(WAL_FRAME_HEADER_LEN) else {
+        return Err(WalFrameError::Truncated);
+    };
+    let Some(hdr) = bytes.get(start..hdr_end) else {
+        return Err(WalFrameError::Truncated);
+    };
     let seq = u64::from_le_bytes([
-        bytes[start],
-        bytes[start + 1],
-        bytes[start + 2],
-        bytes[start + 3],
-        bytes[start + 4],
-        bytes[start + 5],
-        bytes[start + 6],
-        bytes[start + 7],
+        hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7],
     ]);
-    let payload_len = u32::from_le_bytes([
-        bytes[start + 8],
-        bytes[start + 9],
-        bytes[start + 10],
-        bytes[start + 11],
-    ]) as usize;
-    let tag = bytes[start + 12];
+    let payload_len = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+    let tag = hdr[12];
     if payload_len > MAX_WAL_PAYLOAD_LEN {
         return Err(WalFrameError::PayloadTooLarge {
             seq,
@@ -218,20 +254,19 @@ pub fn decode_raw_wal_frame<'a>(
             payload_len,
         });
     }
-    let Some(frame_len) = WAL_FRAME_OVERHEAD.checked_add(payload_len) else {
+    let Some(payload_end) = hdr_end.checked_add(payload_len) else {
         return Err(WalFrameError::Truncated);
     };
-    let Some(end) = start.checked_add(frame_len) else {
+    let Some(end) = payload_end.checked_add(WAL_FRAME_CHECKSUM_LEN) else {
         return Err(WalFrameError::Truncated);
     };
-    if end > bytes.len() {
+    let (Some(payload), Some(check_slice)) =
+        (bytes.get(hdr_end..payload_end), bytes.get(payload_end..end))
+    else {
         return Err(WalFrameError::Truncated);
-    }
-    let payload_start = start + WAL_FRAME_HEADER_LEN;
-    let payload_end = payload_start + payload_len;
-    let payload = &bytes[payload_start..payload_end];
+    };
     let mut checksum = [0u8; WAL_FRAME_CHECKSUM_LEN];
-    checksum.copy_from_slice(&bytes[payload_end..end]);
+    checksum.copy_from_slice(check_slice);
     if checksum != record_checksum_16(seq, tag, payload) {
         return Err(WalFrameError::ChecksumMismatch { seq, tag });
     }
@@ -308,6 +343,8 @@ pub const WAL_PENDING_V2_MAGIC: [u8; 8] = *b"XCRPND02";
 /// Fixed header length of `XCRPND02`:
 /// `magic(8) + len_before(8) + pre_tail_len(1) + pre_tail(16) + group_len(8) = 41` bytes.
 pub const WAL_PENDING_V2_HEADER_LEN: usize = 8 + 8 + 1 + 16 + 8;
+
+const _: () = assert!(WAL_PENDING_V2_HEADER_LEN == 41);
 /// Trailing SHA-256 authenticator length covering the `XCRPND02` header and group payload.
 pub const WAL_PENDING_V2_MAC_LEN: usize = 32;
 

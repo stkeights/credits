@@ -277,7 +277,12 @@ impl FastPathEngine {
         // Every counted vote is a real batch-of-one signature, verified against the committee
         // entry (`docs/QUANTUM_READINESS.md` §3.3). One-time (WOTS+) keys never sign per-transaction
         // votes: every vote would burn one of their limited one-time keys.
-        let batch = VoteBatch::new(vec![tx.id]).expect("a batch of one transaction");
+        let Some(batch) = VoteBatch::new(vec![tx.id]) else {
+            return Err(ConsensusError::InsufficientQuorumWeight {
+                collected: 0,
+                required: self.committee.quorum_threshold(),
+            });
+        };
         let mut votes = Vec::new();
         let mut signed_weight = 0u64;
         for (val_addr, val_kp) in validator_signers.iter_mut() {

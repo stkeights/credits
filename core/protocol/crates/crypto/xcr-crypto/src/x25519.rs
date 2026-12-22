@@ -101,7 +101,9 @@ pub(crate) fn sel25519(p: &mut Fe25519, q: &mut Fe25519, b: u64) {
 
 #[inline]
 pub(crate) fn load_u64_le(slice: &[u8]) -> u64 {
-    u64::from_le_bytes(slice[..8].try_into().unwrap())
+    u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ])
 }
 
 pub(crate) fn unpack25519(n: &[u8; 32]) -> Fe25519 {

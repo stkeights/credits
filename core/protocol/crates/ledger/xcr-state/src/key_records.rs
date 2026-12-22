@@ -209,7 +209,12 @@ impl LedgerState {
     /// - A key bundle that is not the active key's is dropped, so the new key can publish its
     ///   own (`docs/KEY_ROTATION_PLAN.md` §4, problem 5).
     /// - Every `@name.xcr` handle the account owns names the active key from now on.
-    pub fn apply_key_record_mem(&mut self, address: Address, record: KeyRecord, update_acc: bool) {
+    pub(crate) fn apply_key_record_mem(
+        &mut self,
+        address: Address,
+        record: KeyRecord,
+        update_acc: bool,
+    ) {
         let old_rec = self.key_records.insert(address, record);
         self.adjust_active_pubkey_index(address, old_rec.as_ref(), Some(&record));
         if update_acc {

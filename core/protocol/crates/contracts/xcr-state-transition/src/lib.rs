@@ -158,6 +158,19 @@ pub const MAX_READ_PAGE_ITEMS: usize = 64;
 /// Canonical minimum execution fee floor (in bits) for already-sealed operations and safety-lane
 /// preflights under `rules`: `1` bit while [`ProtocolRules::elastic_fee_rooms`] is active,
 /// otherwise `rules.min_base_fee_bits`.
+///
+/// # Examples
+/// ```
+/// use xcr_consensus::{NetworkProfile, RuleSchedule};
+/// use xcr_primitives::EpochId;
+/// use xcr_state_transition::{Ctx, sealed_min_fee_bits};
+///
+/// let schedule = RuleSchedule::for_network(NetworkProfile::Mainnet);
+/// let rules = schedule.rules_at(EpochId(0));
+/// assert_eq!(sealed_min_fee_bits(rules), 1);
+/// let ctx = Ctx::new(rules, 1_798_761_600);
+/// assert_eq!(ctx.min_fee.bits(), rules.min_base_fee_bits);
+/// ```
 #[inline]
 pub const fn sealed_min_fee_bits(rules: &ProtocolRules) -> u128 {
     if rules.elastic_fee_rooms {

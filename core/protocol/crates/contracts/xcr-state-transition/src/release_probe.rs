@@ -126,7 +126,7 @@ struct World {
 }
 
 fn one() -> Amount {
-    Amount::from_credits(1).unwrap()
+    Amount::from_bits(xcr_primitives::BITS_PER_CREDIT)
 }
 
 fn chip() -> Amount {
@@ -453,7 +453,11 @@ fn account(w: &World) -> Result<String, String> {
             .ok_or_else(|| format!("ops.{m} stealth_derive"))?;
     let one_time = derived.one_time_address;
     let mut stealth_state = LedgerState::new();
-    stealth_state.add_stealth_utxo_mem(one_time, Amount::from_credits(2).unwrap(), true);
+    stealth_state.add_stealth_utxo_mem(
+        one_time,
+        Amount::from_bits(2 * xcr_primitives::BITS_PER_CREDIT),
+        true,
+    );
     let claimant = account_keypair(&BOB);
     let claimant_account = claimant.address();
     let claim = NodeRpcRequest::ClaimStealthUtxo {
@@ -2094,11 +2098,14 @@ fn script_ops(w: &mut World) -> Result<String, String> {
     let out = script_vaults::lock(&w.chain, &req, &w.state, &w.ctx);
     check(m, "lock_accept", &out, true)?;
     keep(&mut w.state, out);
+    let spend_payout = chip()
+        .checked_sub(w.ctx.min_fee)
+        .ok_or_else(|| format!("ops.{m} chip_below_min_fee"))?;
     let spend = NodeRpcRequest::SpendScriptVault {
         vault_id,
         script_bytes: script.to_bytes(),
         witness_bytes: encode_witness_stack(&[]),
-        payouts: vec![(w.bob, chip().checked_sub(w.ctx.min_fee).unwrap())],
+        payouts: vec![(w.bob, spend_payout)],
     };
     let out = script_vaults::spend(&w.chain, &spend, &w.state, &w.ctx);
     check(m, "spend_accept", &out, true)?;

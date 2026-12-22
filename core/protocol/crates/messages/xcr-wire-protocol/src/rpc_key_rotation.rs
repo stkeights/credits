@@ -312,9 +312,11 @@ impl Codec<Vec<u8>> for ForsReplacementSig {
             let new_pop = s.bytes(FORS_VERSIONED_SIGNATURE_BYTES);
             let mut out = Vec::with_capacity(MAX_ESCAPE_REPLACEMENT_SIG_BYTES);
             out.extend_from_slice(&ESCAPE_REPLACE_POP_MAGIC);
-            out.extend_from_slice(&(old_sig.len() as u32).to_le_bytes());
+            let old_len = u32::try_from(old_sig.len()).unwrap_or(u32::MAX);
+            out.extend_from_slice(&old_len.to_le_bytes());
             out.extend_from_slice(&old_sig);
-            out.extend_from_slice(&(new_pop.len() as u32).to_le_bytes());
+            let new_len = u32::try_from(new_pop.len()).unwrap_or(u32::MAX);
+            out.extend_from_slice(&new_len.to_le_bytes());
             out.extend_from_slice(&new_pop);
             out
         } else {

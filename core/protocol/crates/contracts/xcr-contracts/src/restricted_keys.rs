@@ -186,14 +186,20 @@ impl AgentQuotaPolicy {
     /// `scheme(1) || key_root(32) || max_bits_per_epoch(16) || max_bits_per_tx(16) || revoked(1) || allowlist_len(1) || allowlist(32 * len) || has_expiry(1) [|| expiry_epoch(8)]`.
     pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
         self.validate()?;
+        let allowlist_len = u8::try_from(self.allowed_recipients.len())
+            .map_err(|_| "AgentQuotaPolicy allowlist exceeds u8")?;
         let expiry_len = if self.expiry_epoch.is_some() { 9 } else { 1 };
-        let mut out = Vec::with_capacity(67 + self.allowed_recipients.len() * 32 + expiry_len);
+        let mut out = Vec::with_capacity(
+            67usize
+                .saturating_add(self.allowed_recipients.len().saturating_mul(32))
+                .saturating_add(expiry_len),
+        );
         out.push(self.agent_key.scheme as u8);
         out.extend_from_slice(self.agent_key.merkle_root.as_bytes());
         out.extend_from_slice(&self.max_bits_per_epoch.to_le_bytes());
         out.extend_from_slice(&self.max_bits_per_tx.to_le_bytes());
         out.push(u8::from(self.revoked_by_owner));
-        out.push(self.allowed_recipients.len() as u8);
+        out.push(allowlist_len);
         for addr in &self.allowed_recipients {
             out.extend_from_slice(addr.as_bytes());
         }
@@ -395,6 +401,7 @@ pub fn restricted_key_use_digest(
     )
 }
 
+#[must_use]
 pub fn verify_restricted_key_sig(
     pubkey: &PublicKey,
     digest: &Hash32,

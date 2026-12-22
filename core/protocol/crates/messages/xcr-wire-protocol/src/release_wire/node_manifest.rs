@@ -114,13 +114,16 @@ pub const REPRODUCIBLE_BUILD_SUPERMAJORITY_BPS: u64 = 8_500;
 
 /// Canonical OS + CPU target labels for prebuilt `xcr-console` node binaries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
 pub enum PlatformTarget {
-    LinuxX86_64,
-    LinuxAarch64,
-    WindowsX86_64,
-    MacosArm64,
-    MacosX86_64,
+    LinuxX86_64 = 0,
+    LinuxAarch64 = 1,
+    WindowsX86_64 = 2,
+    MacosArm64 = 3,
+    MacosX86_64 = 4,
 }
+
+const _: () = assert!(core::mem::size_of::<PlatformTarget>() == 1);
 
 impl PlatformTarget {
     pub const ALL: [Self; 5] = [
@@ -185,12 +188,14 @@ impl BinaryChunkTree {
         let leaves: Vec<Hash32> = binary_bytes
             .chunks(NODE_RELEASE_CHUNK_BYTES)
             .enumerate()
-            .map(|(idx, slice)| chunk_leaf_hash(idx as u32, slice))
+            .map(|(idx, slice)| chunk_leaf_hash(u32::try_from(idx).unwrap_or(u32::MAX), slice))
             .collect();
-        let total_chunks = leaves.len() as u32;
+        let total_chunks = u32::try_from(leaves.len()).ok()?;
         let mut levels = vec![leaves];
-        while levels.last().unwrap().len() > 1 {
-            let cur = levels.last().unwrap();
+        while let Some(cur) = levels.last() {
+            if cur.len() <= 1 {
+                break;
+            }
             let mut next = Vec::with_capacity(cur.len().div_ceil(2));
             for pair in cur.chunks(2) {
                 let left = pair[0];
@@ -199,7 +204,7 @@ impl BinaryChunkTree {
             }
             levels.push(next);
         }
-        let root = levels.last().unwrap()[0];
+        let root = levels.last().and_then(|l| l.first().copied())?;
         Some(Self {
             levels,
             total_chunks,
@@ -248,6 +253,7 @@ fn chunk_parent_hash(left: &Hash32, right: &Hash32) -> Hash32 {
 }
 
 /// Verifies a single `32 KiB` (or final tail) chunk against the signed `expected_root`.
+#[must_use]
 pub fn verify_binary_chunk(
     chunk_index: u32,
     total_chunks: u32,
@@ -329,6 +335,7 @@ impl NodeBinaryArtifact {
         }
     }
 
+    #[must_use]
     pub fn verify_complete_binary(&self, binary_bytes: &[u8]) -> bool {
         if binary_bytes.len() as u64 != self.byte_len {
             return false;
@@ -346,11 +353,14 @@ impl NodeBinaryArtifact {
 
 /// Which rollout cohort a node belongs to for a given `build_number`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum CanaryWave {
-    CanaryOnePercent,
-    EarlyNinePercent,
-    MainRollingWave,
+    CanaryOnePercent = 0,
+    EarlyNinePercent = 1,
+    MainRollingWave = 2,
 }
+
+const _: () = assert!(core::mem::size_of::<CanaryWave>() == 1);
 
 /// Signed multi-platform release manifest gossiped across the `xcr-console` P2P mesh.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -381,7 +391,8 @@ impl NodeReleaseManifest {
     fn canonical_body_bytes(&self) -> Vec<u8> {
         let mut raw =
             Vec::with_capacity(256usize.saturating_add(self.artifacts.len().saturating_mul(128)));
-        raw.extend_from_slice(&(self.version.len() as u32).to_le_bytes());
+        let ver_len = u32::try_from(self.version.len()).unwrap_or(u32::MAX);
+        raw.extend_from_slice(&ver_len.to_le_bytes());
         raw.extend_from_slice(self.version.as_bytes());
         raw.extend_from_slice(&self.build_number.to_le_bytes());
         raw.extend_from_slice(&self.protocol_version.to_le_bytes());
@@ -394,18 +405,22 @@ impl NodeReleaseManifest {
             None => raw.push(0),
         }
         raw.extend_from_slice(&self.rollout_window_epochs.to_le_bytes());
-        raw.extend_from_slice(&(self.notes.len() as u32).to_le_bytes());
+        let notes_len = u32::try_from(self.notes.len()).unwrap_or(u32::MAX);
+        raw.extend_from_slice(&notes_len.to_le_bytes());
         raw.extend_from_slice(self.notes.as_bytes());
-        raw.extend_from_slice(&(self.artifacts.len() as u32).to_le_bytes());
+        let art_len = u32::try_from(self.artifacts.len()).unwrap_or(u32::MAX);
+        raw.extend_from_slice(&art_len.to_le_bytes());
         for (target, art) in &self.artifacts {
             let t_bytes = target.as_str().as_bytes();
-            raw.extend_from_slice(&(t_bytes.len() as u32).to_le_bytes());
+            let t_len = u32::try_from(t_bytes.len()).unwrap_or(u32::MAX);
+            raw.extend_from_slice(&t_len.to_le_bytes());
             raw.extend_from_slice(t_bytes);
             raw.extend_from_slice(&art.byte_len.to_le_bytes());
             raw.extend_from_slice(&art.sha256);
             raw.extend_from_slice(art.chunk_merkle_root.as_bytes());
             let url_s = art.https_url.as_deref().unwrap_or("");
-            raw.extend_from_slice(&(url_s.len() as u32).to_le_bytes());
+            let url_len = u32::try_from(url_s.len()).unwrap_or(u32::MAX);
+            raw.extend_from_slice(&url_len.to_le_bytes());
             raw.extend_from_slice(url_s.as_bytes());
         }
         raw
@@ -660,6 +675,7 @@ impl NodeReleaseManifest {
             && authority.verify_quantum_safe_at(digest, ms_bytes, member_count)
     }
 
+    #[must_use]
     pub fn verify_signatures(&self, authority: &ReleaseAuthority) -> bool {
         if !self.verify_base_signatures(authority) {
             return false;
@@ -681,6 +697,7 @@ impl NodeReleaseManifest {
         }
     }
 
+    #[must_use]
     pub fn verify_unanimous_threshold_signatures(&self, authority: &ReleaseAuthority) -> bool {
         if !authority.is_threshold() || !self.verify_base_signatures(authority) {
             return false;
@@ -1125,6 +1142,7 @@ impl ComputeAttestedRelease {
         })
     }
 
+    #[must_use]
     pub fn verify_compute_supermajority(
         &self,
         eligible_weights: &BTreeMap<Address, u64>,
@@ -1394,7 +1412,8 @@ pub fn verify_release_installable(
                 let triggered = matches!(resolved, ReleaseAuthorityPhase::Network { .. });
                 (resolved, triggered)
             }
-            _ => (ctx.phase, false),
+            (ReleaseAuthorityPhase::Keyholders, None)
+            | (ReleaseAuthorityPhase::Network { .. }, _) => (ctx.phase, false),
         };
     let keyholder_free_phase2 = matches!(effective_phase, ReleaseAuthorityPhase::Network { .. });
 
@@ -1501,6 +1520,7 @@ pub fn verify_release_installable(
 /// In Phase 2 (`ReleaseAuthorityPhase::Network`), keyholder signatures are **not** required
 /// (`[S3-03]`): a structurally valid reproducible build backed by `>= 85%` sealed compute passes
 /// even if all custodians are extinct.
+#[must_use]
 pub fn verify_release_authority_at_epoch(
     current_epoch: u64,
     manifest: &NodeReleaseManifest,
@@ -1522,6 +1542,7 @@ pub fn verify_release_authority_at_epoch(
 /// Like [`verify_release_authority_at_epoch`], also enforcing [`CUSTODIAN_INACTIVITY_SUNSET_EPOCHS`]
 /// when `last_authority_activity_epoch` is supplied and accepting a [`CompactSealedComputeWindow`]
 /// (`[S3-03]`, `[S3-04]`).
+#[must_use]
 pub fn verify_release_authority_at_epoch_with_sunset(
     current_epoch: u64,
     last_authority_activity_epoch: Option<u64>,

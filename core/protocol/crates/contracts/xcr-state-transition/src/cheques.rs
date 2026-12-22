@@ -74,7 +74,11 @@ pub fn cash_or_cancel(
         actor_signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if state.spent_nullifiers.contains(check_id) {
         // Not accepted, and not prefixed "rejected:" either.
@@ -235,7 +239,11 @@ pub fn cash_or_cancel(
 /// `GetCheckStatus`: whether a check is open, cashed or cancelled.
 pub fn status(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
     let NodeRpcRequest::GetCheckStatus { check_id } = req else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     Outcome::Answer(NodeRpcResponse::CheckStatus {
         check_id: *check_id,

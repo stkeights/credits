@@ -67,7 +67,11 @@ pub fn execute(
         NodeRpcRequest::GetFamilyAccount { session_id } => {
             Outcome::Answer(family_account_record(state, session_id))
         }
-        _ => unreachable!("dispatched by request type"),
+        _ => reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        ),
     }
 }
 

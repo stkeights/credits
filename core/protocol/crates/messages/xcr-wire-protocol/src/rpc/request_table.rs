@@ -66,7 +66,7 @@ use super::wire::{
     MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_NULLIFIER_QUERY, MAX_PQ_POOL_TX_BYTES,
     MAX_SCRIPT_VAULT_WITNESS_BYTES, MAX_SPONSOR_VOUCHER_BYTES, MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ,
     MAX_STEALTH_CLAIM_V3_BYTES, MAX_STEALTH_MEMO_V3_BYTES, MAX_STEALTH_OUTPUT_V3_BYTES,
-    OMR_WIRE_CHUNK_BYTES,
+    OMR_WIRE_CHUNK_BYTES, RPC_REQUEST_TAG_EXTENDED, decode_extended_rpc_request_tag,
 };
 use xcr_codec::wire::WireError;
 use xcr_codec::wire_table;
@@ -673,6 +673,72 @@ wire_table! {
     },
 }
 
+const SPECIAL_REQUEST_TAGS: [u8; 2] = [4, 193];
+
+const _: () = {
+    let mut i = 0;
+    while i < TAGS.len() {
+        let tag = TAGS[i].0;
+        assert!(
+            tag != RPC_REQUEST_TAG_EXTENDED,
+            "RPC_REQUEST_TAG_EXTENDED (0xFF) is permanently reserved and cannot be assigned"
+        );
+        let mut j = i + 1;
+        while j < TAGS.len() {
+            assert!(TAGS[j].0 != tag, "duplicate active NodeRpcRequest tag");
+            j += 1;
+        }
+        let mut s = 0;
+        while s < SPECIAL_REQUEST_TAGS.len() {
+            assert!(
+                SPECIAL_REQUEST_TAGS[s] != tag,
+                "active table tag overlaps special NodeRpcRequest tag"
+            );
+            s += 1;
+        }
+        let mut r = 0;
+        while r < super::RETIRED_REQUEST_TAGS.len() {
+            assert!(
+                super::RETIRED_REQUEST_TAGS[r] != tag,
+                "active NodeRpcRequest tag overlaps RETIRED_REQUEST_TAGS"
+            );
+            r += 1;
+        }
+        i += 1;
+    }
+    let mut s = 0;
+    while s < SPECIAL_REQUEST_TAGS.len() {
+        let tag = SPECIAL_REQUEST_TAGS[s];
+        assert!(tag != RPC_REQUEST_TAG_EXTENDED);
+        let mut r = 0;
+        while r < super::RETIRED_REQUEST_TAGS.len() {
+            assert!(
+                super::RETIRED_REQUEST_TAGS[r] != tag,
+                "special NodeRpcRequest tag overlaps RETIRED_REQUEST_TAGS"
+            );
+            r += 1;
+        }
+        s += 1;
+    }
+    let mut r = 0;
+    while r < super::RETIRED_REQUEST_TAGS.len() {
+        assert!(
+            super::RETIRED_REQUEST_TAGS[r] != RPC_REQUEST_TAG_EXTENDED,
+            "RETIRED_REQUEST_TAGS must not use RPC_REQUEST_TAG_EXTENDED (0xFF)"
+        );
+        r += 1;
+    }
+};
+
+/// Dispatches a decoded `[0xFF][ext_tag: u16 LE][payload...]` extended RPC request.
+///
+/// No extended tags are assigned yet; all unknown extended tags cleanly return `None` without
+/// attempting to parse `payload` under any 1-byte tag.
+#[inline]
+fn decode_extended_request(_ext_tag: u16, _payload: &[u8]) -> Option<NodeRpcRequest> {
+    None
+}
+
 impl NodeRpcRequest {
     /// Encoded length: exact for table messages, an estimate for the hand-written ones.
     pub fn encoded_size_hint(&self) -> usize {
@@ -696,6 +762,17 @@ impl NodeRpcRequest {
 
     /// Fallible wire encoder returning [`WireError`] instead of panicking when any field
     /// violates its wire bounds.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xcr_wire_protocol::rpc::{NodeRpcRequest, RPC_REQUEST_TAG_EXTENDED};
+    ///
+    /// let wire = NodeRpcRequest::GetStatus.try_encode().unwrap();
+    /// assert_eq!(wire, vec![1]);
+    /// assert_eq!(NodeRpcRequest::decode(&wire), Some(NodeRpcRequest::GetStatus));
+    /// assert_eq!(NodeRpcRequest::decode(&[RPC_REQUEST_TAG_EXTENDED, 0x01, 0x00]), None);
+    /// ```
     pub fn try_encode(&self) -> Result<Vec<u8>, WireError> {
         let mut out = Vec::new();
         self.try_encode_into(&mut out)?;
@@ -720,6 +797,10 @@ impl NodeRpcRequest {
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.first().copied() == Some(RPC_REQUEST_TAG_EXTENDED) {
+            let (ext_tag, payload) = decode_extended_rpc_request_tag(bytes)?;
+            return decode_extended_request(ext_tag, payload);
+        }
         decode(bytes)
     }
 }

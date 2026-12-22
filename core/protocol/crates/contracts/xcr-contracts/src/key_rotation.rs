@@ -145,6 +145,7 @@ pub fn may_act(keys: &dyn AccountKeys, account: &Address, presented_pubkey: &Pub
 
 /// [`verify_account_sig`] with the record `keys` holds for `account`. Every node-side check of
 /// an account's own signature goes through this or [`may_act`].
+#[must_use]
 pub fn verify_account_sig_in(
     keys: &dyn AccountKeys,
     account: &Address,
@@ -181,6 +182,7 @@ pub fn authorised_spend_key(
 /// Checks a signature the way handlers check an account's own signature, but through
 /// [`authorised_spend_key`]: `pubkey` may act for `account` and `sig` is its signature over
 /// `digest`.
+#[must_use]
 pub fn verify_account_sig(
     account: &Address,
     key_record: Option<&KeyRecord>,
@@ -195,6 +197,7 @@ pub fn verify_account_sig(
 /// Suite-agile post-quantum account signature check accepting all stateless PQ schemes
 /// (`HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`, `SlhDsa256s` `0x07`, and
 /// `HybridMultisig` with agile members) through [`authorised_spend_key`] (`[E-04]`).
+#[must_use]
 pub fn verify_agile_account_sig(
     account: &Address,
     key_record: Option<&KeyRecord>,
@@ -207,6 +210,7 @@ pub fn verify_agile_account_sig(
 }
 
 /// [`verify_agile_account_sig`] against the ledger `keys`.
+#[must_use]
 pub fn verify_agile_account_sig_in(
     keys: &dyn AccountKeys,
     account: &Address,
@@ -847,12 +851,14 @@ impl MultisigEscapePolicy {
 
     /// Canonical encoding: `account (32) || threshold (1) || escape_signed_only (1) || n (1) || n * (tag (1) || root (32))`.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(35 + self.escape_keys.len() * 33);
+        let count = u8::try_from(self.escape_keys.len()).unwrap_or(u8::MAX);
+        let mut out =
+            Vec::with_capacity(35usize.saturating_add(usize::from(count).saturating_mul(33)));
         out.extend_from_slice(self.account.as_bytes());
         out.push(self.escape_threshold);
         out.push(u8::from(self.escape_signed_only));
-        out.push(self.escape_keys.len() as u8);
-        for k in &self.escape_keys {
+        out.push(count);
+        for k in self.escape_keys.iter().take(usize::from(count)) {
             out.push(k.tag());
             out.extend_from_slice(k.root().as_bytes());
         }
@@ -902,6 +908,7 @@ impl MultisigEscapePolicy {
     /// Verifies exactly `escape_threshold` strictly ascending distinct hash-based escape shares
     /// over `digest` (supporting FORS V1 SHA-256, FORS V2 SHAKE256, SLH-DSA-128s/f, and NIST
     /// Level-5 `SLH-DSA-256s` `0x07`).
+    #[must_use]
     pub fn verify_escape_shares(&self, digest: &Hash32, shares: &[MultisigEscapeShare]) -> bool {
         if shares.len() != usize::from(self.escape_threshold) {
             return false;
@@ -1094,6 +1101,7 @@ impl MultisigEscapePolicy {
     /// Rejects missing FORS members, non-canonical or duplicate `member_index`, PoP attached to a
     /// non-FORS (`SlhDsaKey` / `SlhDsa256sKey`) member, wrong FORS hash suite, or invalid signature.
     /// Policies with zero FORS members succeed iff `pops.is_empty()`.
+    #[must_use]
     pub fn verify_fors_member_pops(
         &self,
         chain: &ChainDomain,
@@ -1175,8 +1183,9 @@ pub fn encode_multisig_escape_pop_bundle(pops: &[MultisigEscapeMemberPop]) -> Op
         }
         total = total.checked_add(5)?.checked_add(len)?;
     }
+    let count = u8::try_from(pops.len()).ok()?;
     let mut out = Vec::with_capacity(total);
-    out.push(pops.len() as u8);
+    out.push(count);
     for pop in pops {
         out.push(pop.member_index);
         let sig_len = u32::try_from(pop.pop_sig_bytes.len()).ok()?;

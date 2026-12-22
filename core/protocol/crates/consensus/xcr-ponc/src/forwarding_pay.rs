@@ -309,6 +309,7 @@ impl SignedRelayReceipt {
     /// Verifies that this receipt is bound to `(expected_chain, expected_epoch)`, is not a
     /// self-receipt, matches `receiver_bundle`'s canonical hybrid address, and carries a valid
     /// hybrid (`Schnorr25519 + ML-DSA-65`) signature over [`Self::signing_message`].
+    #[must_use]
     pub fn verify_with_bundle(
         &self,
         expected_chain: &ChainDomain,
@@ -325,6 +326,7 @@ impl SignedRelayReceipt {
 
     /// Same as [`Self::verify_with_bundle`], reusing a shared [`PreparedKeyCache`] so callers do
     /// not repeatedly expand the receiver's ML-DSA-65 public key.
+    #[must_use]
     pub fn verify_with_cache(
         &self,
         expected_chain: &ChainDomain,
@@ -345,6 +347,7 @@ impl SignedRelayReceipt {
     /// canonical address, and carries a valid post-quantum signature (`HybridSchnorr25519MlDsa65`,
     /// `HybridMlDsa87`, `SLH-DSA-128s`, or `SLH-DSA-256s` `0x07`) over [`Self::signing_message`]
     /// (`[E-04]`).
+    #[must_use]
     pub fn verify_with_public_key(
         &self,
         expected_chain: &ChainDomain,
@@ -368,8 +371,11 @@ impl SignedRelayReceipt {
             return false;
         };
         let msg = self.signing_message();
-        match (receiver_pk.scheme, &sig) {
-            (SignatureScheme::HybridSchnorr25519MlDsa65, Signature::Hybrid { .. }) => {
+        match receiver_pk.scheme {
+            SignatureScheme::HybridSchnorr25519MlDsa65 => {
+                if !matches!(sig, Signature::Hybrid { .. }) {
+                    return false;
+                }
                 if let Some(bundle) = receiver_bundle {
                     if bundle.commitment() != receiver_pk.merkle_root {
                         return false;
@@ -382,17 +388,23 @@ impl SignedRelayReceipt {
                     receiver_pk.verify(msg.as_bytes(), &sig)
                 }
             }
-            (SignatureScheme::HybridMlDsa87, Signature::Hybrid87 { .. }) => {
+            SignatureScheme::HybridMlDsa87 => {
+                if !matches!(sig, Signature::Hybrid87 { .. }) {
+                    return false;
+                }
                 if let Some(b87) = receiver_bundle87 {
                     receiver_pk.verify_with_key_bundle87(msg.as_bytes(), &sig, b87, cache)
                 } else {
                     receiver_pk.verify(msg.as_bytes(), &sig)
                 }
             }
-            (SignatureScheme::SlhDsa | SignatureScheme::SlhDsa256s, Signature::SlhDsa(_)) => {
-                receiver_pk.verify(msg.as_bytes(), &sig)
+            SignatureScheme::SlhDsa | SignatureScheme::SlhDsa256s => {
+                matches!(sig, Signature::SlhDsa(_)) && receiver_pk.verify(msg.as_bytes(), &sig)
             }
-            _ => false,
+            SignatureScheme::AccountSchnorr25519
+            | SignatureScheme::Ed25519
+            | SignatureScheme::WotsPlusMerkle
+            | SignatureScheme::HybridMultisig => false,
         }
     }
 
@@ -514,6 +526,7 @@ pub fn prove_receipt_inclusion(
 }
 
 /// Verifies that `receipt` belongs to the committed receipt root `root` for `(epoch, relay_node)`.
+#[must_use]
 pub fn verify_receipt_inclusion(
     epoch: EpochId,
     relay_node: Address,
@@ -537,6 +550,7 @@ pub fn verify_receipt_inclusion(
 
 /// Verifies that a **committed subset** of receipts all lie under `root` for `(epoch, relay_node)`
 /// without requiring every receipt in a peer's local mempool to match `root`.
+#[must_use]
 pub fn verify_committed_receipt_subset(
     epoch: EpochId,
     relay_node: Address,

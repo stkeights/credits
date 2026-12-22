@@ -1393,7 +1393,7 @@ fn validate_era_migration_revival(
         fee,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return Ok(Err("unexpected request variant"));
     };
     if state.is_pq_pool_sunset() {
         return Ok(Err("shielded pool is sunset; use SubmitEmergencyPoolExit"));
@@ -1588,7 +1588,11 @@ pub fn submit_era_migration_revival(
     ctx: &Ctx,
 ) -> Result<Outcome, CorruptFrontier> {
     let NodeRpcRequest::SubmitEraMigrationRevival { tx_id, .. } = req else {
-        unreachable!("dispatched by request type")
+        return Ok(crate::reject(
+            state,
+            Hash32::ZERO,
+            "unexpected request variant",
+        ));
     };
     let tx_nullifier = DomainNullifier::era_migration_revival(chain, tx_id).as_hash();
     if state.spent_nullifiers.contains(&tx_nullifier) {
@@ -2107,7 +2111,7 @@ fn validate_emergency_pool_exit(
         exit_proof_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return Ok(Err("unexpected request variant"));
     };
     // `P-C03`: Emergency exits are strictly gated on on-chain consensus-activated sunset state.
     let Some(sunset_state) = state.pq_pool_sunset else {
@@ -2337,7 +2341,11 @@ pub fn submit_emergency_pool_exit_with_params(
     params: Option<&StarkParams>,
 ) -> Result<Outcome, CorruptFrontier> {
     let NodeRpcRequest::SubmitEmergencyPoolExit { tx_id, fee, .. } = req else {
-        unreachable!("dispatched by request type")
+        return Ok(crate::reject(
+            state,
+            Hash32::ZERO,
+            "unexpected request variant",
+        ));
     };
     let tx_nullifier = DomainNullifier::emergency_pool_exit(chain, tx_id).as_hash();
     if state.spent_nullifiers.contains(&tx_nullifier) {

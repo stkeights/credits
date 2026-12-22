@@ -259,11 +259,9 @@ fn record_decisions() -> Result<(), String> {
         WalRecord::from_tagged_bytes(&at.to_tagged_bytes()) == Some(at),
     )?;
     let mut past = vec![TAG_RECORD_SPENT_NULLIFIERS];
-    past.extend_from_slice(
-        &u32::try_from(MAX_NULLIFIERS_PER_RECORD + 1)
-            .unwrap()
-            .to_le_bytes(),
-    );
+    let over_max = u32::try_from(MAX_NULLIFIERS_PER_RECORD + 1)
+        .map_err(|_| "MAX_NULLIFIERS_PER_RECORD + 1 overflowed u32".to_owned())?;
+    past.extend_from_slice(&over_max.to_le_bytes());
     check(
         "accepted one nullifier past the maximum",
         WalRecord::from_tagged_bytes(&past).is_none(),
@@ -722,6 +720,11 @@ fn light_line() -> Result<String, String> {
     let prev_supply = Amount::from_bits(100);
     let minted = Amount::from_bits(5);
     let burned = Amount::from_bits(2);
+    let clone_signer = || {
+        signer
+            .try_clone()
+            .ok_or_else(|| "zk.light failed to clone validator signer".to_owned())
+    };
     let prev_seal = Hash32([0x77; 32]);
     if SuccinctEpochProof::prove_epoch_transition(
         &prev_seal,
@@ -731,7 +734,7 @@ fn light_line() -> Result<String, String> {
         Amount::ZERO,
         Scalar::from_u64(2),
         &header,
-        &mut [(signer.address(), signer.try_clone().unwrap())],
+        &mut [(signer.address(), clone_signer()?)],
     )
     .is_some()
     {
@@ -745,7 +748,7 @@ fn light_line() -> Result<String, String> {
         Amount::from_bits(2),
         Scalar::from_u64(2),
         &header,
-        &mut [(signer.address(), signer.try_clone().unwrap())],
+        &mut [(signer.address(), clone_signer()?)],
     )
     .is_some()
     {
@@ -761,7 +764,7 @@ fn light_line() -> Result<String, String> {
         burned,
         Scalar::from_u64(2),
         &mismatch,
-        &mut [(signer.address(), signer.try_clone().unwrap())],
+        &mut [(signer.address(), clone_signer()?)],
     )
     .is_some()
     {
@@ -775,7 +778,7 @@ fn light_line() -> Result<String, String> {
         burned,
         Scalar::from_u64(2),
         &header,
-        &mut [(signer.address(), signer.try_clone().unwrap())],
+        &mut [(signer.address(), clone_signer()?)],
     )
     .ok_or_else(|| "zk.light a matching transition was not produced".to_owned())?;
     let directory = [(signer.address(), signer.public_key(), 5u64)];

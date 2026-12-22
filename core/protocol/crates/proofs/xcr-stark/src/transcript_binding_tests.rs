@@ -72,6 +72,8 @@ fn statement(circuit_id: &'static str, public: &'static [u8]) -> Statement {
     }
 }
 
+impl crate::__sealed::Sealed for Statement {}
+
 impl Air for Statement {
     fn id(&self) -> &'static str {
         self.circuit_id

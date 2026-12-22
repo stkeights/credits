@@ -114,6 +114,7 @@ impl KeyRotationCert {
     /// authorisation by either `current_pubkey` or `registered_escape_root`.
     ///
     /// Delegates to [`Self::verify_with_stored_bundle`] with `stored_bundle = None`.
+    #[must_use]
     pub fn verify(
         &self,
         chain: &ChainDomain,
@@ -136,6 +137,7 @@ impl KeyRotationCert {
     /// For rotations from [`crate::SignatureScheme::HybridMlDsa87`] (using a stored
     /// [`HybridKeyBundle87`]) or [`crate::SignatureScheme::SlhDsa`], use
     /// [`Self::verify_with_stored_bundle_any`].
+    #[must_use]
     pub fn verify_with_stored_bundle(
         &self,
         chain: &ChainDomain,
@@ -162,6 +164,7 @@ impl KeyRotationCert {
     /// `HybridMultisig`, `SlhDsa`), and under [`RotationAuth::PostLatticeEscape`] explicitly
     /// accepts post-lattice hash-based targets ([`crate::SignatureScheme::is_post_lattice_safe`])
     /// so accounts can rotate off lattices.
+    #[must_use]
     pub fn verify_with_stored_bundle_any(
         &self,
         chain: &ChainDomain,

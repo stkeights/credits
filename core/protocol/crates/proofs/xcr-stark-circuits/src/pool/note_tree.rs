@@ -114,6 +114,19 @@ pub fn anchor_key(era: u32, root: &Digest) -> xcr_primitives::Hash32 {
 /// `TREE_DEPTH`, and roots and paths are free. It used to rebuild every level for each root or
 /// path, 246 ms at 10,000 notes, several times per spend
 /// (`docs/CODE_EFFICIENCY_AND_QUALITY.md` §4.3).
+///
+/// # Examples
+///
+/// ```
+/// use xcr_stark::field::Fp;
+/// use xcr_stark_circuits::pool::{NoteTree, root_from_path};
+///
+/// let mut tree = NoteTree::try_with_depth(4).unwrap();
+/// let cm = [Fp::new(1), Fp::new(2), Fp::new(3), Fp::new(4)];
+/// let pos = tree.append(cm).unwrap();
+/// let path = tree.path(pos).unwrap();
+/// assert_eq!(root_from_path(&cm, pos as u32, &path), tree.root());
+/// ```
 #[derive(Clone)]
 pub struct NoteTree {
     depth: usize,
@@ -151,6 +164,8 @@ impl NoteTree {
     /// # Panics
     /// Panics if `depth == 0` or `depth > MAX_NOTE_TREE_DEPTH`.
     pub fn with_depth(depth: usize) -> Self {
+        #[allow(clippy::expect_used)]
+        // FAIL-CLOSED: infallible-signature public API; fallible callers use try_with_depth.
         Self::try_with_depth(depth).expect("note tree depth must be in 1..=MAX_NOTE_TREE_DEPTH")
     }
 

@@ -202,10 +202,19 @@ pub(crate) fn execute_ponc_vm_core_ext(
         ),
     };
 
-    let mut s0 = u64::from_le_bytes(init.0[0..8].try_into().unwrap());
-    let mut s1 = u64::from_le_bytes(init.0[8..16].try_into().unwrap()) | 1;
-    let mut s2 = u64::from_le_bytes(init.0[16..24].try_into().unwrap());
-    let mut s3 = u64::from_le_bytes(init.0[24..32].try_into().unwrap()) | 1;
+    #[inline]
+    fn read_le_u64_8(bytes: &[u8], offset: usize) -> u64 {
+        let mut buf = [0u8; 8];
+        if let Some(chunk) = bytes.get(offset..offset.saturating_add(8)) {
+            buf.copy_from_slice(chunk);
+        }
+        u64::from_le_bytes(buf)
+    }
+
+    let mut s0 = read_le_u64_8(&init.0, 0);
+    let mut s1 = read_le_u64_8(&init.0, 8) | 1;
+    let mut s2 = read_le_u64_8(&init.0, 16);
+    let mut s3 = read_le_u64_8(&init.0, 24) | 1;
 
     // Fill memory-hard scratchpad with non-linear ARX + multiply expansion.
     for slot in pad.iter_mut() {
@@ -586,7 +595,16 @@ pub fn compute_epoch_cache(epoch_seed: &Hash32, cache_items: usize) -> Vec<[u8; 
     // One RandMemoHash mixing pass so streaming cache items without holding the cache requires
     // repeated recomputation.
     for i in 0..n {
-        let v = (u64::from_le_bytes(cache[i][0..8].try_into().unwrap()) % (n as u64)) as usize;
+        let v = (u64::from_le_bytes([
+            cache[i][0],
+            cache[i][1],
+            cache[i][2],
+            cache[i][3],
+            cache[i][4],
+            cache[i][5],
+            cache[i][6],
+            cache[i][7],
+        ]) % (n as u64)) as usize;
         let prev = cache[(i + n - 1) % n];
         let ref_item = cache[v];
         let mut xored = [0u8; 64];
@@ -612,7 +630,12 @@ pub fn compute_dataset_item(cache: &[[u8; 64]], idx: usize) -> [u8; 64] {
     let mut mix = blake2b_512(&seed_in);
 
     for r in 0..CPU_VM_V2_ITEM_PARENTS {
-        let word = u64::from_le_bytes(mix[(r * 8)..(r * 8 + 8)].try_into().unwrap());
+        let off = r * 8;
+        let mut word_bytes = [0u8; 8];
+        if let Some(chunk) = mix.get(off..off + 8) {
+            word_bytes.copy_from_slice(chunk);
+        }
+        let word = u64::from_le_bytes(word_bytes);
         let parent_idx = (word % (n as u64)) as usize;
         let parent = &cache[parent_idx];
         for j in 0..64 {
@@ -649,7 +672,11 @@ where
 
     for k in 0..profile.accesses {
         let lane = (k % 8) * 8;
-        let word = u64::from_le_bytes(mix[lane..lane + 8].try_into().unwrap());
+        let mut word_bytes = [0u8; 8];
+        if let Some(chunk) = mix.get(lane..lane + 8) {
+            word_bytes.copy_from_slice(chunk);
+        }
+        let word = u64::from_le_bytes(word_bytes);
         let idx = (word % (ds_len as u64)) as usize;
         let item = fetch_item(idx);
         for j in 0..64 {
@@ -738,6 +765,7 @@ pub fn hash_v2_full(
 /// Verifies a `CpuVm v2` digest in light mode without materializing the full dataset.
 /// Returns `false` if `cache.len() != profile.cache_items`, `profile.dataset_items == 0`, or the
 /// computed digest differs.
+#[must_use]
 pub fn verify_light(
     cache: &[[u8; 64]],
     profile: &CpuVmProfile,

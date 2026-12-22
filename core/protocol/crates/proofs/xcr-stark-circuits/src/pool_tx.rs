@@ -205,6 +205,7 @@ impl PoolTxEnvelope {
 
     /// Structural shape check (action count in `{2, 4, 8, 16}`, supported proof suite, and
     /// `era <= MAX_NOTE_ERA`).
+    #[must_use]
     pub fn validate_shape(&self) -> bool {
         Self::is_valid_action_count(self.actions.len())
             && Self::is_supported_proof_suite(self.proof.suite_id)
@@ -238,6 +239,58 @@ fn empty_stark_proof() -> StarkProof {
     }
 }
 
+/// Structural error returned by [`PoolTx::try_encode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolTxEncodeError {
+    /// Note-tree era exceeds [`MAX_NOTE_ERA`].
+    EraOutOfRange,
+    /// Transaction carries both `withdrawal` and `legacy_sweep`, which are mutually exclusive.
+    DualWithdrawalAndLegacySweep,
+    /// `nullifiers.len()` exceeds [`MAX_INPUTS`].
+    InvalidInputCount,
+    /// `outputs.len()` is `0` or exceeds [`MAX_OUTPUTS`].
+    InvalidOutputCount,
+    /// `legacy_sweep` violates its invariants (`amount == 0`, deposit present, non-native asset,
+    /// `outputs.len() != 1`, or `nullifiers.is_empty()`).
+    InvalidLegacySweep,
+    /// `proof_suite_id` is not an active shielded-pool proof suite (`0x01` or `0x02`).
+    UnsupportedProofSuite,
+    /// `proof_suite_id == 0x02` requires `proof_384.is_some()`.
+    MissingProof384,
+    /// An output encrypted note failed structural or canonical X25519 checks.
+    MalformedNote,
+    /// Deposit signature exceeds `MAX_MULTISIG_SIGNATURE_BYTES` or `u32::MAX`.
+    OversizedDepositSignature,
+    /// Proof byte length exceeds `u32::MAX`.
+    OversizedProof,
+    /// Final encoded transaction exceeds `MAX_POOL_TX_BYTES` (`0x01`) or
+    /// `MAX_POOL_TX_BYTES_PQ128` (`0x02`).
+    OversizedTransaction,
+}
+
+impl core::fmt::Display for PoolTxEncodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let msg = match self {
+            Self::EraOutOfRange => "PoolTx era exceeds MAX_NOTE_ERA",
+            Self::DualWithdrawalAndLegacySweep => {
+                "PoolTx cannot encode both withdrawal and legacy_sweep simultaneously"
+            }
+            Self::InvalidInputCount => "PoolTx input count exceeds MAX_INPUTS",
+            Self::InvalidOutputCount => "PoolTx output count must be in 1..=MAX_OUTPUTS",
+            Self::InvalidLegacySweep => "PoolTx legacy_sweep violates structural invariants",
+            Self::UnsupportedProofSuite => "PoolTx proof_suite_id is not supported",
+            Self::MissingProof384 => "PoolTx suite 0x02 requires proof_384",
+            Self::MalformedNote => "PoolTx contains a malformed encrypted output note",
+            Self::OversizedDepositSignature => "PoolTx deposit signature exceeds size cap",
+            Self::OversizedProof => "PoolTx proof exceeds u32 length cap",
+            Self::OversizedTransaction => "PoolTx encoded size exceeds wire limit",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl core::error::Error for PoolTxEncodeError {}
+
 /// V1 (`ephemeral_x25519: None`):
 /// `cm (32) ‖ view_tag (1) ‖ kem_ciphertext (1088) ‖ payload_len (2) ‖ payload ‖ mac (32)`.
 ///
@@ -247,7 +300,7 @@ fn encode_note(n: &EncryptedNote, out: &mut Vec<u8>) {
     out.extend_from_slice(&digest_bytes(&n.cm));
     out.push(n.view_tag);
     out.extend_from_slice(&n.kem_ciphertext);
-    let mut raw_len = n.payload.len() as u16;
+    let mut raw_len = u16::try_from(n.payload.len()).unwrap_or(u16::MAX);
     if n.ephemeral_x25519.is_some() {
         raw_len |= NOTE_FLAG_X25519_VIEW_TAG;
     }
@@ -264,7 +317,7 @@ fn encode_note(n: &EncryptedNote, out: &mut Vec<u8>) {
     if has_v3 {
         out.push(u8::from(n.pq_view_tag));
         out.extend_from_slice(&n.scan_hint);
-        let out_len = n.out_ciphertext.len() as u16;
+        let out_len = u16::try_from(n.out_ciphertext.len()).unwrap_or(u16::MAX);
         out.extend_from_slice(&out_len.to_le_bytes());
         out.extend_from_slice(&n.out_ciphertext);
     }
@@ -490,21 +543,29 @@ impl PoolTx {
         })
     }
 
-    /// The transaction's identity on the network `chain`: its statement (including the binding).
-    /// Deposits sign it.
-    pub fn tx_id(&self, chain: &ChainDomain) -> Hash32 {
+    fn tx_id_transcript_bytes(&self) -> Vec<u8> {
         let mut b = Vec::new();
         b.extend_from_slice(&digest_bytes(&self.root));
-        for d in self
-            .nullifiers
-            .iter()
-            .chain(self.outputs.iter().map(|o| &o.cm))
-        {
+        let nf_len = u32::try_from(self.nullifiers.len()).unwrap_or(u32::MAX);
+        b.extend_from_slice(&nf_len.to_le_bytes());
+        for d in &self.nullifiers {
             b.extend_from_slice(&digest_bytes(d));
+        }
+        let out_len = u32::try_from(self.outputs.len()).unwrap_or(u32::MAX);
+        b.extend_from_slice(&out_len.to_le_bytes());
+        for o in &self.outputs {
+            b.extend_from_slice(&digest_bytes(&o.cm));
         }
         if self.era != 0 {
             b.extend_from_slice(&self.era.to_le_bytes());
         }
+        b
+    }
+
+    /// The transaction's identity on the network `chain`: its statement (including the binding).
+    /// Deposits sign it.
+    pub fn tx_id(&self, chain: &ChainDomain) -> Hash32 {
+        let b = self.tx_id_transcript_bytes();
         let binding = self.binding(chain);
         if self.asset_id.0 != NATIVE_ASSET_ID {
             let shard_bytes = self.pool_shard_id.to_le_bytes();
@@ -582,25 +643,25 @@ impl PoolTx {
         }
     }
 
-    /// Fallible wire encoder mirroring [`PoolTx::from_bytes`] structural guards: validates
-    /// `era <= MAX_NOTE_ERA`, `proof_suite_id` in `{0x01, 0x02}` (with `proof_384.is_some()` for
-    /// `0x02`), `nullifiers.len() <= MAX_INPUTS`, `1 <= outputs.len() <= MAX_OUTPUTS`, every
-    /// output note's exact field lengths & canonical X25519 key, deposit signature length,
-    /// `legacy_sweep` invariants, proof length, and final encoded byte cap (`MAX_POOL_TX_BYTES`
-    /// for suite `0x01` / `MAX_POOL_TX_BYTES_PQ128` for suite `0x02`) without silent truncation
-    /// or panics.
-    pub fn try_to_bytes(&self) -> Option<Vec<u8>> {
+    /// Fallible canonical wire encoder mirroring [`PoolTx::from_bytes`] structural guards:
+    /// validates `era <= MAX_NOTE_ERA`, mutual exclusion of `withdrawal` and `legacy_sweep`,
+    /// `proof_suite_id` in `{0x01, 0x02}` (with `proof_384.is_some()` for `0x02`),
+    /// `nullifiers.len() <= MAX_INPUTS`, `1 <= outputs.len() <= MAX_OUTPUTS`, every output note's
+    /// exact field lengths & canonical X25519 key, deposit signature length, `legacy_sweep`
+    /// invariants, proof length, and final encoded byte cap (`MAX_POOL_TX_BYTES` for suite `0x01`
+    /// / `MAX_POOL_TX_BYTES_PQ128` for suite `0x02`) without silent truncation or panics.
+    pub fn try_encode(&self) -> Result<Vec<u8>, PoolTxEncodeError> {
         if self.era > MAX_NOTE_ERA {
-            return None;
+            return Err(PoolTxEncodeError::EraOutOfRange);
         }
         if self.withdrawal.is_some() && self.legacy_sweep.is_some() {
-            return None;
+            return Err(PoolTxEncodeError::DualWithdrawalAndLegacySweep);
         }
-        if self.nullifiers.len() > MAX_INPUTS
-            || self.outputs.is_empty()
-            || self.outputs.len() > MAX_OUTPUTS
-        {
-            return None;
+        if self.nullifiers.len() > MAX_INPUTS {
+            return Err(PoolTxEncodeError::InvalidInputCount);
+        }
+        if self.outputs.is_empty() || self.outputs.len() > MAX_OUTPUTS {
+            return Err(PoolTxEncodeError::InvalidOutputCount);
         }
         if let Some(ls) = &self.legacy_sweep
             && (ls.amount == 0
@@ -609,33 +670,41 @@ impl PoolTx {
                 || self.nullifiers.is_empty()
                 || self.asset_id.0 != NATIVE_ASSET_ID)
         {
-            return None;
+            return Err(PoolTxEncodeError::InvalidLegacySweep);
         }
         let (proof, max_bytes) = match self.proof_suite_id {
             PROOF_SUITE_GOLDILOCKS_SHA256_V1 => (self.proof.to_bytes(), MAX_POOL_TX_BYTES),
             PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 => {
-                let p384 = self.proof_384.as_ref()?;
+                let p384 = self
+                    .proof_384
+                    .as_ref()
+                    .ok_or(PoolTxEncodeError::MissingProof384)?;
                 (p384.to_bytes(), MAX_POOL_TX_BYTES_PQ128)
             }
-            _ => return None,
+            _ => return Err(PoolTxEncodeError::UnsupportedProofSuite),
         };
         let mut out = Vec::new();
         out.extend_from_slice(&digest_bytes(&self.root));
-        out.push(u8::try_from(self.nullifiers.len()).ok()?);
+        let nf_len = u8::try_from(self.nullifiers.len())
+            .map_err(|_| PoolTxEncodeError::InvalidInputCount)?;
+        out.push(nf_len);
         for n in &self.nullifiers {
             out.extend_from_slice(&digest_bytes(n));
         }
-        out.push(u8::try_from(self.outputs.len()).ok()?);
+        let out_len =
+            u8::try_from(self.outputs.len()).map_err(|_| PoolTxEncodeError::InvalidOutputCount)?;
+        out.push(out_len);
         for n in &self.outputs {
-            try_encode_note(n, &mut out)?;
+            try_encode_note(n, &mut out).ok_or(PoolTxEncodeError::MalformedNote)?;
         }
         out.extend_from_slice(&self.fee.to_le_bytes());
         match &self.deposit {
             Some(d) => {
                 if d.signature.len() > xcr_crypto::MAX_MULTISIG_SIGNATURE_BYTES {
-                    return None;
+                    return Err(PoolTxEncodeError::OversizedDepositSignature);
                 }
-                let sig_len = u32::try_from(d.signature.len()).ok()?;
+                let sig_len = u32::try_from(d.signature.len())
+                    .map_err(|_| PoolTxEncodeError::OversizedDepositSignature)?;
                 out.push(1);
                 out.extend_from_slice(d.from.as_bytes());
                 out.extend_from_slice(&d.amount.to_le_bytes());
@@ -660,9 +729,10 @@ impl PoolTx {
                 out.extend_from_slice(&digest_bytes(&ls.lk));
                 out.extend_from_slice(&ls.amount.to_le_bytes());
             }
-            (Some(_), Some(_)) => return None,
+            (Some(_), Some(_)) => return Err(PoolTxEncodeError::DualWithdrawalAndLegacySweep),
         }
-        let proof_len = u32::try_from(proof.len()).ok()?;
+        let proof_len =
+            u32::try_from(proof.len()).map_err(|_| PoolTxEncodeError::OversizedProof)?;
         out.extend_from_slice(&proof_len.to_le_bytes());
         out.extend_from_slice(&proof);
         if self.asset_id.0 != NATIVE_ASSET_ID {
@@ -681,19 +751,30 @@ impl PoolTx {
             out.extend_from_slice(&self.era.to_le_bytes());
         }
         if out.len() > max_bytes {
-            return None;
+            return Err(PoolTxEncodeError::OversizedTransaction);
         }
-        Some(out)
+        Ok(out)
     }
 
+    /// Convenience wrapper over [`PoolTx::try_encode`] returning `Option<Vec<u8>>`.
+    pub fn try_to_bytes(&self) -> Option<Vec<u8>> {
+        self.try_encode().ok()
+    }
+
+    /// Encodes the transaction to wire bytes without panicking.
+    ///
+    /// Prefer [`PoolTx::try_encode`] / [`PoolTx::try_to_bytes`] on untrusted or unvalidated
+    /// instances. If both `withdrawal` and `legacy_sweep` are set, this writes reserved tag
+    /// `0xFF`, which [`PoolTx::from_bytes`] unconditionally rejects (never panicking and never
+    /// silently dropping `legacy_sweep`).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&digest_bytes(&self.root));
-        out.push(self.nullifiers.len() as u8);
+        out.push(u8::try_from(self.nullifiers.len()).unwrap_or(u8::MAX));
         self.nullifiers
             .iter()
             .for_each(|n| out.extend_from_slice(&digest_bytes(n)));
-        out.push(self.outputs.len() as u8);
+        out.push(u8::try_from(self.outputs.len()).unwrap_or(u8::MAX));
         self.outputs.iter().for_each(|n| encode_note(n, &mut out));
         out.extend_from_slice(&self.fee.to_le_bytes());
         match &self.deposit {
@@ -703,7 +784,8 @@ impl PoolTx {
                 out.extend_from_slice(&d.amount.to_le_bytes());
                 out.push(d.public_key.scheme as u8);
                 out.extend_from_slice(d.public_key.merkle_root.as_bytes());
-                out.extend_from_slice(&(d.signature.len() as u32).to_le_bytes());
+                let sig_len = u32::try_from(d.signature.len()).unwrap_or(u32::MAX);
+                out.extend_from_slice(&sig_len.to_le_bytes());
                 out.extend_from_slice(&d.signature);
             }
             None => out.push(0),
@@ -723,14 +805,16 @@ impl PoolTx {
                 out.extend_from_slice(&ls.amount.to_le_bytes());
             }
             (Some(_), Some(_)) => {
-                panic!("PoolTx cannot encode both withdrawal and legacy_sweep simultaneously");
+                // Reserved invalid discriminant rejected fail-closed by `PoolTx::from_bytes`.
+                out.push(0xFF);
             }
         }
         let proof = match (self.proof_suite_id, &self.proof_384) {
             (PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, Some(p384)) => p384.to_bytes(),
             _ => self.proof.to_bytes(),
         };
-        out.extend_from_slice(&(proof.len() as u32).to_le_bytes());
+        let proof_len = u32::try_from(proof.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&proof_len.to_le_bytes());
         out.extend_from_slice(&proof);
         if self.asset_id.0 != NATIVE_ASSET_ID {
             out.extend_from_slice(&self.era.to_le_bytes());
@@ -918,6 +1002,8 @@ fn binding_of(
     asset_id: Hash32,
 ) -> [u8; 32] {
     let mut b = Vec::new();
+    let out_len = u32::try_from(outputs.len()).unwrap_or(u32::MAX);
+    b.extend_from_slice(&out_len.to_le_bytes());
     outputs.iter().for_each(|n| encode_note(n, &mut b));
     b.extend_from_slice(&fee.to_le_bytes());
     if let Some(d) = deposit {
@@ -929,18 +1015,29 @@ fn binding_of(
     } else {
         b.push(0);
     }
-    if let Some(w) = withdrawal {
-        b.push(1);
-        b.extend_from_slice(w.to.as_bytes());
-        b.extend_from_slice(&w.amount.to_le_bytes());
-    } else if let Some(ls) = legacy_sweep {
-        b.push(2);
-        b.extend_from_slice(ls.account.as_bytes());
-        b.extend_from_slice(&digest_bytes(&ls.owner));
-        b.extend_from_slice(&digest_bytes(&ls.lk));
-        b.extend_from_slice(&ls.amount.to_le_bytes());
-    } else {
-        b.push(0);
+    match (withdrawal, legacy_sweep) {
+        (None, None) => b.push(0),
+        (Some(w), None) => {
+            b.push(1);
+            b.extend_from_slice(w.to.as_bytes());
+            b.extend_from_slice(&w.amount.to_le_bytes());
+        }
+        (None, Some(ls)) => {
+            b.push(2);
+            b.extend_from_slice(ls.account.as_bytes());
+            b.extend_from_slice(&digest_bytes(&ls.owner));
+            b.extend_from_slice(&digest_bytes(&ls.lk));
+            b.extend_from_slice(&ls.amount.to_le_bytes());
+        }
+        (Some(w), Some(ls)) => {
+            b.push(3);
+            b.extend_from_slice(w.to.as_bytes());
+            b.extend_from_slice(&w.amount.to_le_bytes());
+            b.extend_from_slice(ls.account.as_bytes());
+            b.extend_from_slice(&digest_bytes(&ls.owner));
+            b.extend_from_slice(&digest_bytes(&ls.lk));
+            b.extend_from_slice(&ls.amount.to_le_bytes());
+        }
     }
     if asset_id.0 != NATIVE_ASSET_ID {
         let shard_bytes = pool_shard_id.to_le_bytes();
@@ -1427,6 +1524,19 @@ pub fn build_legacy_sweep_pool_tx_pq128_in_era(
 /// Printed prefix for a shielded receiving address (`address/shielded:`).
 pub const SHIELDED_ADDRESS_PREFIX: &str = "address/shielded:";
 
+/// Encodes a [`crate::pool::ShieldedAddress`] into its canonical `address/shielded:` URI.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_stark_circuits::pool::SpendingKey;
+/// use xcr_stark_circuits::pool_tx::{address_from_uri, address_to_uri};
+///
+/// let sk = SpendingKey::from_seed(&[0x11; 32]);
+/// let addr = sk.tagged_address();
+/// let uri = address_to_uri(&addr);
+/// assert_eq!(address_from_uri(&uri), Some(addr));
+/// ```
 pub fn address_to_uri(a: &crate::pool::ShieldedAddress) -> String {
     let owner_bytes = digest_bytes(&a.owner);
     let scan_len = if a.scan_pub.is_some() { 32 } else { 0 };
@@ -1548,8 +1658,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "both withdrawal and legacy_sweep")]
-    fn to_bytes_panics_instead_of_silently_truncating_dual_optional() {
+    fn try_encode_and_to_bytes_reject_dual_withdrawal_and_legacy_sweep_without_panicking() {
         let mut tx = sample_tx();
         tx.withdrawal = Some(Withdrawal {
             to: Address::from_bytes([1; 32]),
@@ -1561,7 +1670,78 @@ mod tests {
             lk: [Fp::ONE; 4],
             amount: 5,
         });
-        let _ = tx.to_bytes();
+        assert_eq!(
+            tx.try_encode(),
+            Err(PoolTxEncodeError::DualWithdrawalAndLegacySweep)
+        );
+        assert!(tx.try_to_bytes().is_none());
+        // `to_bytes` must NOT panic and must fail closed on `from_bytes` (tag 0xFF rejected).
+        let wire = tx.to_bytes();
+        assert!(PoolTx::from_bytes(&wire).is_none());
+    }
+
+    #[test]
+    fn tx_id_and_binding_transcript_framing_separates_1nf_2out_from_2nf_1out() {
+        let chain = ChainDomain::new("xcr-pool-framing-test", Hash32([0x9a; 32]));
+        let bob = SpendingKey::from_seed(&[0x23; 32]);
+        let (_, mut o1) = create_note(&bob.address(), 10, b"a", &[0x24; 32]).unwrap();
+        let (_, mut o2) = create_note(&bob.address(), 20, b"b", &[0x25; 32]).unwrap();
+
+        let d0 = [Fp::new(101), Fp::new(102), Fp::new(103), Fp::new(104)];
+        let d1 = [Fp::new(201), Fp::new(202), Fp::new(203), Fp::new(204)];
+        let d2 = [Fp::new(301), Fp::new(302), Fp::new(303), Fp::new(304)];
+        o1.cm = d1;
+        o2.cm = d2;
+
+        // Transaction A: 1 nullifier [d0], 2 outputs with commitments [d1, d2].
+        let mut tx_1_2 = sample_tx();
+        tx_1_2.nullifiers = vec![d0];
+        tx_1_2.outputs = vec![o1.clone(), o2.clone()];
+
+        // Transaction B: 2 nullifiers [d0, d1], 1 output with commitment [d2].
+        // Concatenated digest list `[d0, d1, d2]` is IDENTICAL without length framing!
+        let mut tx_2_1 = sample_tx();
+        tx_2_1.nullifiers = vec![d0, d1];
+        tx_2_1.outputs = vec![o2.clone()];
+
+        let tr_a = tx_1_2.tx_id_transcript_bytes();
+        let tr_b = tx_2_1.tx_id_transcript_bytes();
+        assert_ne!(tr_a, tr_b);
+        // Verify explicit u32 LE length prefixes immediately after the 32-byte root:
+        assert_eq!(&tr_a[32..36], &1u32.to_le_bytes());
+        assert_eq!(&tr_a[68..72], &2u32.to_le_bytes());
+        assert_eq!(&tr_b[32..36], &2u32.to_le_bytes());
+        assert_eq!(&tr_b[100..104], &1u32.to_le_bytes());
+
+        assert_ne!(tx_1_2.tx_id(&chain), tx_2_1.tx_id(&chain));
+        assert_ne!(tx_1_2.binding(&chain), tx_2_1.binding(&chain));
+
+        // Even with identical output commitment lists, distinct `outputs.len()` in `binding_of`
+        // produces distinct bindings.
+        assert_ne!(
+            binding_of(
+                &chain,
+                core::slice::from_ref(&o2),
+                1,
+                None,
+                None,
+                None,
+                0,
+                PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+                Hash32::ZERO,
+            ),
+            binding_of(
+                &chain,
+                &[o2.clone(), o2],
+                1,
+                None,
+                None,
+                None,
+                0,
+                PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+                Hash32::ZERO,
+            ),
+        );
     }
 
     #[test]

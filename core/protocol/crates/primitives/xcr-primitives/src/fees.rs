@@ -38,56 +38,21 @@ use super::*;
 
 #[inline]
 const fn mul_div_small(value: u128, num: u64, denom: u64) -> u128 {
+    if denom == 0 || value == 0 || num == 0 {
+        return 0;
+    }
     let n = num as u128;
     let d = denom as u128;
-    (value / d) * n + ((value % d) * n) / d
-}
-
-#[inline]
-const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
-    let mask = 0xffff_ffff_ffff_ffffu128;
-    let a_lo = a & mask;
-    let a_hi = a >> 64;
-    let b_lo = b & mask;
-    let b_hi = b >> 64;
-
-    let ll = a_lo * b_lo;
-    let lh = a_lo * b_hi;
-    let hl = a_hi * b_lo;
-    let hh = a_hi * b_hi;
-
-    let (mid, carry1) = lh.overflowing_add(hl);
-    let (lo, carry2) = ll.overflowing_add(mid << 64);
-    let hi = hh + (mid >> 64) + ((carry1 as u128) << 64) + (carry2 as u128);
-    (hi, lo)
+    (value / d)
+        .saturating_mul(n)
+        .saturating_add(((value % d).saturating_mul(n)) / d)
 }
 
 /// Exact `floor(a * b / c)` for `c > 0` without intermediate `u128` overflow (saturates to
 /// `u128::MAX` if the true quotient exceeds `u128::MAX`).
+#[inline]
 const fn mul_div_floor(a: u128, b: u128, c: u128) -> u128 {
-    if let Some(prod) = a.checked_mul(b) {
-        return prod / c;
-    }
-    let (hi, lo) = mul_u128_wide(a, b);
-    if hi >= c {
-        return u128::MAX;
-    }
-    let mut rem = hi;
-    let mut q = 0u128;
-    let mut i = 128u32;
-    while i > 0 {
-        i -= 1;
-        let bit = (lo >> i) & 1;
-        let overflow = rem >> 127;
-        let next_rem = (rem << 1) | bit;
-        if overflow != 0 || next_rem >= c {
-            rem = next_rem.wrapping_sub(c);
-            q |= 1u128 << i;
-        } else {
-            rem = next_rem;
-        }
-    }
-    q
+    U256::mul_div_floor_saturating(a, b, c)
 }
 
 #[inline]
@@ -117,6 +82,21 @@ impl FeeSplit {
     /// (under 2 bits) goes to the burn — except that whenever `fee > 0` and the floored worker
     /// share would be `0` (i.e. `fee == 1 bit`), the split awards `worker = 1`, `endurance = 0`,
     /// `burned = fee - 1` so workers never receive zero reward on a paid transaction.
+    ///
+    /// ```
+    /// use xcr_primitives::{Amount, FeeSplit, MIN_BASE_FEE_BITS};
+    ///
+    /// let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
+    /// let split = FeeSplit::compute(fee);
+    /// assert_eq!(
+    ///     split.worker_reward.bits() + split.endurance_deposit.bits() + split.burned.bits(),
+    ///     fee.bits()
+    /// );
+    /// assert_eq!(split.worker_reward.bits(), 7_000_000);
+    /// assert_eq!(split.endurance_deposit.bits(), 1_500_000);
+    /// assert_eq!(split.burned.bits(), 1_500_000);
+    /// ```
+    #[must_use]
     pub const fn compute(fee: Amount) -> Self {
         let bits = fee.bits();
         if bits == 0 {
@@ -133,7 +113,9 @@ impl FeeSplit {
             worker_bits = 1;
             endurance_bits = 0;
         }
-        let burned_bits = bits - worker_bits - endurance_bits;
+        let burned_bits = bits
+            .saturating_sub(worker_bits)
+            .saturating_sub(endurance_bits);
         Self {
             total: fee,
             worker_reward: Amount::from_bits(worker_bits),
@@ -147,6 +129,7 @@ impl FeeSplit {
     /// which divides it with [`Self::settle_unburned`] and burns nothing more.
     ///
     /// Uses saturating addition so arbitrary manually constructed `FeeSplit` values cannot panic.
+    #[must_use]
     pub const fn unburned(&self) -> Amount {
         self.worker_reward.saturating_add(self.endurance_deposit)
     }
@@ -156,6 +139,7 @@ impl FeeSplit {
     /// share down. Nothing is burned (each fee's burn was taken when it was charged), and
     /// `worker_reward + endurance_deposit == unburned` to the bit, so a seal pays out exactly
     /// what the fees it settles left unburned.
+    #[must_use]
     pub const fn settle_unburned(unburned: Amount) -> Self {
         let bits = unburned.bits();
         if bits == 1 {
@@ -174,7 +158,7 @@ impl FeeSplit {
         Self {
             total: unburned,
             worker_reward: Amount::from_bits(worker_bits),
-            endurance_deposit: Amount::from_bits(bits - worker_bits),
+            endurance_deposit: Amount::from_bits(bits.saturating_sub(worker_bits)),
             burned: Amount::ZERO,
         }
     }
@@ -184,12 +168,13 @@ impl FeeSplit {
     /// the whole fee waits for the seal ([`Self::unburned`] is all of it), which splits the fees
     /// it settles with [`Self::compute_with_legacy_supply_floor`]. The worker part shown is the `70%`
     /// the seal pays; the rest is the endurance and burn shares, which the seal divides.
+    #[must_use]
     pub const fn charged_for_seal(fee: Amount) -> Self {
         let worker_bits = Self::compute(fee).worker_reward.bits();
         Self {
             total: fee,
             worker_reward: Amount::from_bits(worker_bits),
-            endurance_deposit: Amount::from_bits(fee.bits() - worker_bits),
+            endurance_deposit: Amount::from_bits(fee.bits().saturating_sub(worker_bits)),
             burned: Amount::ZERO,
         }
     }
@@ -198,6 +183,7 @@ impl FeeSplit {
     /// anti-self-spam validator haircut intact (`worker_reward == 70%`), while routing the `15%`
     /// burn portion into `SecurityEndurancePool` whenever `circulating_supply < supply_floor` so
     /// high global velocity + natural century key loss can never contract supply toward zero.
+    #[must_use]
     pub const fn compute_with_legacy_supply_floor(
         fee: Amount,
         circulating_supply: Amount,
@@ -209,7 +195,9 @@ impl FeeSplit {
                 total: fee,
                 worker_reward: base.worker_reward,
                 endurance_deposit: Amount::from_bits(
-                    base.endurance_deposit.bits() + base.burned.bits(),
+                    base.endurance_deposit
+                        .bits()
+                        .saturating_add(base.burned.bits()),
                 ),
                 burned: Amount::ZERO,
             }
@@ -229,6 +217,7 @@ impl FeeSplit {
     ///   `SecurityEndurancePool` so existing tail issuance replaces dead/archived coins.
     /// - Above the line (`live_supply_bits > trailing_fee_ems_bits`), the remainder `B - O` burns in
     ///   proportion to `(S_live - L) / S_live`; whatever does not burn goes to the pool.
+    #[must_use]
     pub const fn compute_with_supply_line(
         fee: Amount,
         emission: Amount,
@@ -249,7 +238,7 @@ impl FeeSplit {
         {
             let max_relief = mul_div_floor(
                 offset,
-                trailing_fee_ems_bits - live_supply_bits,
+                trailing_fee_ems_bits.saturating_sub(live_supply_bits),
                 trailing_fee_ems_bits,
             );
             let relief = if max_relief < unreplenished_archived_bits {
@@ -258,26 +247,28 @@ impl FeeSplit {
                 unreplenished_archived_bits
             };
             let relief = if relief < offset { relief } else { offset };
-            (offset - relief, relief)
+            (offset.saturating_sub(relief), relief)
         } else if live_supply_bits == 0 || live_supply_bits <= trailing_fee_ems_bits {
             (offset, 0)
         } else {
-            let rem = nominal_burn - offset;
+            let rem = nominal_burn.saturating_sub(offset);
             let extra = mul_div_floor(
                 rem,
-                live_supply_bits - trailing_fee_ems_bits,
+                live_supply_bits.saturating_sub(trailing_fee_ems_bits),
                 live_supply_bits,
             );
             let extra = if extra > rem { rem } else { extra };
-            (offset + extra, 0)
+            (offset.saturating_add(extra), 0)
         };
-        let pooled_from_burn = nominal_burn - burned_bits;
+        let pooled_from_burn = nominal_burn.saturating_sub(burned_bits);
         (
             Self {
                 total: fee,
                 worker_reward: base.worker_reward,
                 endurance_deposit: Amount::from_bits(
-                    base.endurance_deposit.bits() + pooled_from_burn,
+                    base.endurance_deposit
+                        .bits()
+                        .saturating_add(pooled_from_burn),
                 ),
                 burned: Amount::from_bits(burned_bits),
             },
@@ -292,8 +283,10 @@ pub const FEE_EMS_TIME_CONSTANT_EPOCHS: u128 = ENDURANCE_DECAY_TIME_CONSTANT_EPO
 /// Updates the ledger's 1-year exponential moving sum of settled fees (`A' = A - floor(A/Y) + U`,
 /// `docs/SUPPLY_MANAGEMENT.md` §2).
 #[inline]
+#[must_use]
 pub const fn next_trailing_fee_ems_bits(trailing_fee_ems_bits: u128, settled_fees: Amount) -> u128 {
-    (trailing_fee_ems_bits - (trailing_fee_ems_bits / FEE_EMS_TIME_CONSTANT_EPOCHS))
+    trailing_fee_ems_bits
+        .saturating_sub(trailing_fee_ems_bits / FEE_EMS_TIME_CONSTANT_EPOCHS)
         .saturating_add(settled_fees.bits())
 }
 
@@ -344,7 +337,7 @@ impl SecurityEndurancePool {
         let base_divisor = ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS as u128;
         let normal_drip = bal / base_divisor;
         let divisor = if incoming_deposit.bits().saturating_mul(2) < normal_drip {
-            base_divisor * 3
+            base_divisor.saturating_mul(3)
         } else {
             base_divisor
         };
@@ -427,7 +420,15 @@ impl DynamicFeeController {
     /// Congestion up-step that cannot stick at the quiet floor and is hard-clamped at
     /// [`MAX_DYNAMIC_BASE_FEE_BITS`] (or `min_fee_bits` if configured higher):
     /// `min(cap, max(min_fee + 1, ⌈fee·9/8⌉))`.
+    ///
+    /// ```
+    /// use xcr_primitives::{DynamicFeeController, MAX_DYNAMIC_BASE_FEE_BITS};
+    ///
+    /// assert_eq!(DynamicFeeController::step_up_escape(1, 1), 2);
+    /// assert_eq!(DynamicFeeController::step_up_escape(MAX_DYNAMIC_BASE_FEE_BITS, 1), MAX_DYNAMIC_BASE_FEE_BITS);
+    /// ```
     #[inline]
+    #[must_use]
     pub const fn step_up_escape(fee_bits: u128, min_fee_bits: u128) -> u128 {
         let cap = if min_fee_bits > MAX_DYNAMIC_BASE_FEE_BITS {
             min_fee_bits
@@ -570,7 +571,8 @@ impl LaneFeeMarket {
             if cap == 0 {
                 0
             } else {
-                ((count.min(cap) as u128 * 10_000) / cap as u128) as u32
+                let raw = (count.min(cap) as u128).saturating_mul(10_000) / (cap as u128);
+                u32::try_from(raw).unwrap_or(10_000)
             }
         };
         self.fast_pay

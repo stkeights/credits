@@ -120,8 +120,13 @@ impl ExtensionRegistryEntry {
     /// Encodes `self` into canonical bytes.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(Self::ENCODED_LEN);
-        self.encode_into(&mut out)
-            .expect("fixed-size ExtensionRegistryEntry always encodes");
+        Hash.put(&self.extension_id, &mut out);
+        U8.put(&self.verifier_suite_id, &mut out);
+        Hash.put(&self.state_root, &mut out);
+        U64.put(&self.batch_nonce, &mut out);
+        Addr.put(&self.owner, &mut out);
+        Amt.put(&self.bond, &mut out);
+        Flag.put(&self.paused, &mut out);
         out
     }
 
@@ -181,6 +186,7 @@ impl ExtensionBatchSubmission {
 
 /// Hard-turnstile conservation check: `withdrawal_sum` must never exceed `locked`.
 #[inline]
+#[must_use]
 pub const fn check_turnstile_conservation(locked: Amount, withdrawal_sum: Amount) -> bool {
     withdrawal_sum.bits() <= locked.bits()
 }
@@ -204,8 +210,9 @@ pub fn extension_batch_digest(
     chain: &ChainDomain,
     submission: &ExtensionBatchSubmission,
 ) -> Hash32 {
-    let mut flat = Vec::with_capacity(submission.withdrawals.len() * (32 + 32 + 16));
-    for (recipient, asset_id, amount) in &submission.withdrawals {
+    let w_count = u32::try_from(submission.withdrawals.len()).unwrap_or(u32::MAX);
+    let mut flat = Vec::with_capacity((w_count as usize).saturating_mul(32 + 32 + 16));
+    for (recipient, asset_id, amount) in submission.withdrawals.iter().take(w_count as usize) {
         flat.extend_from_slice(recipient.as_bytes());
         flat.extend_from_slice(asset_id.as_bytes());
         flat.extend_from_slice(&amount.bits().to_le_bytes());
@@ -219,7 +226,7 @@ pub fn extension_batch_digest(
             submission.prev_state_root.as_bytes(),
             submission.new_state_root.as_bytes(),
             &[submission.proof_suite_id],
-            &(submission.withdrawals.len() as u32).to_le_bytes(),
+            &w_count.to_le_bytes(),
             &flat,
         ],
     )
@@ -283,10 +290,11 @@ impl ExtensionDaCommitment {
     }
 
     /// Encodes `self` into canonical bytes (`ENCODED_LEN = 34`).
+    #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(Self::ENCODED_LEN);
-        self.encode_into(&mut out)
-            .expect("fixed-size ExtensionDaCommitment always encodes");
+        out.extend_from_slice(self.blob_commitment.as_bytes());
+        out.extend_from_slice(&self.shred_count.to_le_bytes());
         out
     }
 
@@ -318,8 +326,9 @@ pub fn extension_batch_digest_with_da(
     submission: &ExtensionBatchSubmission,
     da: &ExtensionDaCommitment,
 ) -> Hash32 {
-    let mut flat = Vec::with_capacity(submission.withdrawals.len() * (32 + 32 + 16));
-    for (recipient, asset_id, amount) in &submission.withdrawals {
+    let w_count = u32::try_from(submission.withdrawals.len()).unwrap_or(u32::MAX);
+    let mut flat = Vec::with_capacity((w_count as usize).saturating_mul(32 + 32 + 16));
+    for (recipient, asset_id, amount) in submission.withdrawals.iter().take(w_count as usize) {
         flat.extend_from_slice(recipient.as_bytes());
         flat.extend_from_slice(asset_id.as_bytes());
         flat.extend_from_slice(&amount.bits().to_le_bytes());
@@ -333,7 +342,7 @@ pub fn extension_batch_digest_with_da(
             submission.prev_state_root.as_bytes(),
             submission.new_state_root.as_bytes(),
             &[submission.proof_suite_id],
-            &(submission.withdrawals.len() as u32).to_le_bytes(),
+            &w_count.to_le_bytes(),
             &flat,
             da.blob_commitment.as_bytes(),
             &da.shred_count.to_le_bytes(),

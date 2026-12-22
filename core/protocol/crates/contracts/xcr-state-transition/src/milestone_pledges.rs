@@ -118,7 +118,11 @@ pub fn create(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let id = *group_pledge_id;
     if state.milestone_pledges.contains_key(&id) {
@@ -227,7 +231,11 @@ pub fn join(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if state.spent_nullifiers.contains(pledge_id) {
         return refused(state, *pledge_id, *amount, "pledge already recorded");
@@ -306,7 +314,11 @@ pub fn join(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
 /// pledge settles by itself at each seal ([`settle`]).
 pub fn finalize(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
     let NodeRpcRequest::FinalizeGroupPledge { group_pledge_id } = req else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     reject(
         state,
@@ -329,7 +341,11 @@ pub fn veto(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let id = *veto_id;
     // Each signed veto or withdrawal counts once, also after the pledge has been cleared away.
@@ -454,7 +470,11 @@ pub fn status(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
         backer,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     Outcome::Answer(milestone_pledge_status(
         state,
@@ -546,7 +566,11 @@ fn milestone_pledge_status(
 /// open and funded ones first, at most [`MAX_MILESTONE_PLEDGE_LIST`].
 pub fn list(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
     let NodeRpcRequest::ListMilestonePledges { address } = req else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let cap = MAX_MILESTONE_PLEDGE_LIST.min(MAX_READ_PAGE_ITEMS);
     let mut found: Vec<(Hash32, String, u8, u8)> = Vec::with_capacity(cap);

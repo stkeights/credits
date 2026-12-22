@@ -33,6 +33,7 @@
 // ============================================================================================== //
 
 #![forbid(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Leapfrog `C-06`: deterministic discrete-event fault-injection simulator driving `21` virtual
 //! `BftDagEngine` nodes (`15` honest + `f = 6` Byzantine equivocators) through random message

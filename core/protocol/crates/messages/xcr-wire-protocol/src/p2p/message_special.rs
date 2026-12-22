@@ -130,11 +130,13 @@ pub(super) fn encode_special(message: &P2pMessage, out: &mut Vec<u8>) {
         }
         P2pMessage::SealPoolSpends { spends, releases } => {
             out.push(SEAL_POOL_SPENDS_TAG);
-            U32.put(&(spends.len() as u32), out);
+            let spends_len = u32::try_from(spends.len()).unwrap_or(u32::MAX);
+            U32.put(&spends_len, out);
             for id in spends {
                 Hash.put(id, out);
             }
-            U32.put(&(releases.len() as u32), out);
+            let releases_len = u32::try_from(releases.len()).unwrap_or(u32::MAX);
+            U32.put(&releases_len, out);
             for id in releases {
                 Hash.put(id, out);
             }

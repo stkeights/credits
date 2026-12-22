@@ -56,7 +56,7 @@ impl LedgerState {
 
     /// Takes `address` out of hot `accounts`, keeping the totals and (with `update_acc`) the
     /// state tree in step. Only archiving removes an account (`archive_plan` / `archive_accounts_root_only`).
-    pub fn remove_account_mem(
+    pub(crate) fn remove_account_mem(
         &mut self,
         address: &Address,
         update_acc: bool,
@@ -171,7 +171,7 @@ impl LedgerState {
         }
     }
 
-    pub fn remove_stealth_utxo_mem(&mut self, addr: &Address, update_acc: bool) {
+    pub(crate) fn remove_stealth_utxo_mem(&mut self, addr: &Address, update_acc: bool) {
         if let Some(old_amt) = self.stealth_utxos.remove(addr) {
             self.stealth_utxos_total_bits =
                 self.stealth_utxos_total_bits.saturating_sub(old_amt.bits());
@@ -250,7 +250,7 @@ impl LedgerState {
             }
         }
         if enforce_burn && !self.apply_burn(active_epoch, fee_burned) {
-            unreachable!("burn preconditions were verified before mutation");
+            return false;
         }
         self.insert_nullifier_mem(claim_nullifier, update_acc);
         // A claim runs only at a seal, so it shows its claimant alive at the seal's epoch.

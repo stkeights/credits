@@ -116,7 +116,7 @@ impl LedgerState {
     }
 
     /// Records a trade-only key's band and usage, and the key itself as bound in that role.
-    pub fn apply_trade_key_mem(&mut self, key: StoredTradeKey, update_acc: bool) {
+    pub(crate) fn apply_trade_key_mem(&mut self, key: StoredTradeKey, update_acc: bool) {
         let owner = key.owner;
         let pk = key.proxy_pubkey;
         let delegate = pk.to_address();
@@ -143,7 +143,12 @@ impl LedgerState {
     }
 
     /// Forgets the band of a key that was revoked or bound to another role.
-    pub fn remove_trade_key_mem(&mut self, owner: &Address, delegate: &Address, update_acc: bool) {
+    pub(crate) fn remove_trade_key_mem(
+        &mut self,
+        owner: &Address,
+        delegate: &Address,
+        update_acc: bool,
+    ) {
         if let Some(old) = self.trade_keys.remove(&(*owner, *delegate))
             && update_acc
         {

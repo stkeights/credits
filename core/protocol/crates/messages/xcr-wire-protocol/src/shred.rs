@@ -141,8 +141,10 @@ pub fn shred_node_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 /// Builds all levels of the canonical binary SHA-256 Merkle tree over `leaves` (`!leaves.is_empty()`).
 fn build_merkle_levels(leaves: Vec<[u8; 32]>) -> Vec<Vec<[u8; 32]>> {
     let mut levels = vec![leaves];
-    while levels.last().expect("non-empty levels").len() > 1 {
-        let cur = levels.last().expect("non-empty levels");
+    while let Some(cur) = levels.last() {
+        if cur.len() <= 1 {
+            break;
+        }
         let mut next = Vec::with_capacity(cur.len().div_ceil(2));
         for pair in cur.chunks(2) {
             let left = &pair[0];
@@ -152,6 +154,11 @@ fn build_merkle_levels(leaves: Vec<[u8; 32]>) -> Vec<Vec<[u8; 32]>> {
         levels.push(next);
     }
     levels
+}
+
+#[inline]
+fn merkle_levels_root(levels: &[Vec<[u8; 32]>]) -> Option<[u8; 32]> {
+    levels.last().and_then(|l| l.first().copied())
 }
 
 fn merkle_proof_for(levels: &[Vec<[u8; 32]>], leaf_index: usize) -> Vec<[u8; 32]> {
@@ -340,22 +347,25 @@ impl Shred {
         if proof_end.checked_add(4)? > bytes.len() {
             return None;
         }
-        let (proof_chunks, proof_rem) = bytes[pos..proof_end].as_chunks::<32>();
+        let proof_slice = bytes.get(pos..proof_end)?;
+        let (proof_chunks, proof_rem) = proof_slice.as_chunks::<32>();
         if !proof_rem.is_empty() {
             return None;
         }
         let merkle_proof = proof_chunks.to_vec();
         pos = proof_end;
-        let payload_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
-        pos += 4;
+        let len_end = pos.checked_add(4)?;
+        let payload_len = u32::from_le_bytes(bytes.get(pos..len_end)?.try_into().ok()?) as usize;
+        pos = len_end;
         let expected_payload_len = expected_shard_len(total_len as usize, usize::from(k));
+        let payload_end = pos.checked_add(payload_len)?;
         if payload_len > MAX_SHRED_PAYLOAD_BYTES
             || payload_len != expected_payload_len
-            || bytes.len().saturating_sub(pos) != payload_len
+            || payload_end != bytes.len()
         {
             return None;
         }
-        let payload = bytes[pos..pos + payload_len].to_vec();
+        let payload = bytes.get(pos..payload_end)?.to_vec();
         Some(Self {
             index,
             k,
@@ -369,6 +379,7 @@ impl Shred {
 
     /// Verifies this shred's Merkle proof against `expected_root`.
     #[inline]
+    #[must_use]
     pub fn verify(&self, expected_root: &[u8; 32]) -> bool {
         verify_shred(self, expected_root)
     }
@@ -376,6 +387,7 @@ impl Shred {
 
 /// Verifies a single [`Shred`]'s structural invariants and Merkle inclusion proof against the
 /// batch's `expected_root`.
+#[must_use]
 pub fn verify_shred(shred: &Shred, expected_root: &[u8; 32]) -> bool {
     let k = usize::from(shred.k);
     let m = usize::from(shred.m);
@@ -535,6 +547,19 @@ fn encode_raw_shards(data: &[u8], k: usize, m: usize) -> Option<Vec<Vec<u8>>> {
 /// Returns `None` if `k == 0`, `k + m > MAX_TOTAL_SHREDS` (255), `data.len() > u32::MAX`, or
 /// `shard_len > MAX_SHRED_PAYLOAD_BYTES`. When `data` is empty, returns `k + m` authenticated
 /// empty-payload shreds.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_wire_protocol::shred::{Shred, encode, reconstruct};
+///
+/// let shreds = encode(b"credits-erasure-coded-payload", 2, 1).unwrap();
+/// let root = shreds[0].merkle_root;
+/// let wire = shreds[2].try_encode().unwrap();
+/// let parity = Shred::decode(&wire).unwrap();
+/// assert!(parity.verify(&root));
+/// assert_eq!(reconstruct(&[shreds[0].clone(), parity], &root).unwrap(), b"credits-erasure-coded-payload");
+/// ```
 pub fn encode(data: &[u8], k: usize, m: usize) -> Option<Vec<Shred>> {
     let total_len = u32::try_from(data.len()).ok()?;
     let raw_shards = encode_raw_shards(data, k, m)?;
@@ -546,7 +571,7 @@ pub fn encode(data: &[u8], k: usize, m: usize) -> Option<Vec<Shred>> {
         .map(|(idx, shard)| shred_leaf_hash(idx as u8, k_u8, m_u8, total_len, shard))
         .collect();
     let levels = build_merkle_levels(leaves);
-    let merkle_root = levels.last().expect("non-empty levels")[0];
+    let merkle_root = merkle_levels_root(&levels)?;
 
     let shreds = raw_shards
         .into_iter()
@@ -698,7 +723,7 @@ pub fn reconstruct(shreds: &[Shred], expected_root: &[u8; 32]) -> Option<Vec<u8>
         .enumerate()
         .map(|(idx, shard)| shred_leaf_hash(idx as u8, k_u8, m_u8, total_len_u32, shard))
         .collect();
-    let recomputed_root = build_merkle_levels(leaves).last().expect("non-empty")[0];
+    let recomputed_root = merkle_levels_root(&build_merkle_levels(leaves))?;
     ct_eq_slice(&recomputed_root, expected_root).then_some(out)
 }
 
@@ -815,8 +840,10 @@ pub fn da2d_commitment(
 
 fn build_da2d_merkle_levels(leaves: Vec<[u8; 32]>) -> Vec<Vec<[u8; 32]>> {
     let mut levels = vec![leaves];
-    while levels.last().expect("non-empty levels").len() > 1 {
-        let cur = levels.last().expect("non-empty levels");
+    while let Some(cur) = levels.last() {
+        if cur.len() <= 1 {
+            break;
+        }
         let mut next = Vec::with_capacity(cur.len().div_ceil(2));
         for pair in cur.chunks(2) {
             let left = &pair[0];
@@ -891,12 +918,8 @@ pub fn compute_da2d_commitment(
     if row_roots.len() != n || col_roots.len() != n {
         return None;
     }
-    let rr_root = da2d_row_roots_levels(k, row_roots)
-        .last()
-        .expect("non-empty levels")[0];
-    let cr_root = da2d_col_roots_levels(k, col_roots)
-        .last()
-        .expect("non-empty levels")[0];
+    let rr_root = merkle_levels_root(&da2d_row_roots_levels(k, row_roots))?;
+    let cr_root = merkle_levels_root(&da2d_col_roots_levels(k, col_roots))?;
     Some(da2d_commitment(k, &rr_root, &cr_root))
 }
 
@@ -1030,6 +1053,7 @@ pub struct Da2DCellSample {
 impl Da2DCellSample {
     /// Verifies this cell sample in `O(log k)` against the matrix `commitment` and dimension `k`.
     #[inline]
+    #[must_use]
     pub fn verify(&self, commitment: &[u8; 32], k: usize) -> bool {
         verify_2d_da_cell_sample(commitment, k, self)
     }
@@ -1037,6 +1061,7 @@ impl Da2DCellSample {
 
 /// Verifies a single [`Da2DCellSample`] in `O(log k)` against the matrix `commitment` and
 /// systematic dimension `k`, without downloading the full blob or root vectors.
+#[must_use]
 pub fn verify_2d_da_cell_sample(commitment: &[u8; 32], k: usize, sample: &Da2DCellSample) -> bool {
     if k == 0 || k > MAX_DA_2D_K {
         return false;
@@ -1135,21 +1160,20 @@ impl Da2DMatrix {
                 .map(|(c, cell)| da2d_row_leaf_hash(k, r as u16, c as u16, cell))
                 .collect();
             let levels = build_da2d_merkle_levels(leaves);
-            row_roots.push(levels.last().expect("non-empty levels")[0]);
+            row_roots.push(merkle_levels_root(&levels)?);
         }
 
         // 4. Domain-separated SHA-256 Merkle root for each column (`XCR.DA2D.COL_LEAF.V1`).
-        let col_roots: Vec<[u8; 32]> = (0..n)
-            .map(|c| {
-                let leaves: Vec<[u8; 32]> = cells
-                    .iter()
-                    .enumerate()
-                    .map(|(r, row)| da2d_col_leaf_hash(k, r as u16, c as u16, &row[c]))
-                    .collect();
-                let levels = build_da2d_merkle_levels(leaves);
-                levels.last().expect("non-empty levels")[0]
-            })
-            .collect();
+        let mut col_roots = Vec::with_capacity(n);
+        for c in 0..n {
+            let leaves: Vec<[u8; 32]> = cells
+                .iter()
+                .enumerate()
+                .map(|(r, row)| da2d_col_leaf_hash(k, r as u16, c as u16, &row[c]))
+                .collect();
+            let levels = build_da2d_merkle_levels(leaves);
+            col_roots.push(merkle_levels_root(&levels)?);
+        }
 
         // 5. Commit to `(k, MerkleRoot(row_roots), MerkleRoot(col_roots))`.
         let commitment = compute_da2d_commitment(k, &row_roots, &col_roots)?;
@@ -1319,9 +1343,7 @@ impl Da2DMatrix {
             .enumerate()
             .map(|(c, cell)| da2d_row_leaf_hash(k, row as u16, c as u16, cell))
             .collect();
-        let recomputed_root = build_da2d_merkle_levels(leaves)
-            .last()
-            .expect("non-empty levels")[0];
+        let recomputed_root = merkle_levels_root(&build_da2d_merkle_levels(leaves))?;
         ct_eq_slice(&recomputed_root, &expected_row_root).then_some(full_row)
     }
 
@@ -1382,9 +1404,7 @@ impl Da2DMatrix {
             .enumerate()
             .map(|(r, cell)| da2d_col_leaf_hash(k, r as u16, col as u16, cell))
             .collect();
-        let recomputed_root = build_da2d_merkle_levels(leaves)
-            .last()
-            .expect("non-empty levels")[0];
+        let recomputed_root = merkle_levels_root(&build_da2d_merkle_levels(leaves))?;
         ct_eq_slice(&recomputed_root, &expected_col_root).then_some(full_col)
     }
 
@@ -1460,9 +1480,7 @@ impl Da2DMatrix {
                             .enumerate()
                             .map(|(c, cell)| da2d_row_leaf_hash(k, r as u16, c as u16, cell))
                             .collect();
-                        let computed_rr = build_da2d_merkle_levels(leaves)
-                            .last()
-                            .expect("non-empty levels")[0];
+                        let computed_rr = merkle_levels_root(&build_da2d_merkle_levels(leaves))?;
                         if !ct_eq_slice(&computed_rr, &expected_rr) {
                             return None;
                         }
@@ -1493,9 +1511,7 @@ impl Da2DMatrix {
                             .enumerate()
                             .map(|(r, cell)| da2d_col_leaf_hash(k, r as u16, c as u16, cell))
                             .collect();
-                        let computed_cr = build_da2d_merkle_levels(leaves)
-                            .last()
-                            .expect("non-empty levels")[0];
+                        let computed_cr = merkle_levels_root(&build_da2d_merkle_levels(leaves))?;
                         if !ct_eq_slice(&computed_cr, &expected_cr) {
                             return None;
                         }

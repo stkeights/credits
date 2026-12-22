@@ -336,14 +336,11 @@ impl U256 {
     }
 }
 
-/// Exact `u128 * u128 -> (hi, lo)` widening multiplication (zero unsafe, zero floating point).
-///
-/// Prefer [`U256::mul_u128`], which names `hi` and `lo` explicitly and eliminates `(hi, lo)`
-/// tuple-unpacking inversions.
+/// Exact `u128 * u128 -> U256 { hi, lo }` widening multiplication (zero unsafe, zero floating point).
 #[inline]
-pub const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
-    let p = U256::mul_u128(a, b);
-    (p.hi, p.lo)
+#[must_use]
+pub const fn mul_u128_wide(a: u128, b: u128) -> U256 {
+    U256::mul_u128(a, b)
 }
 
 /// Exact `floor(((hi << 128) | lo) / denom)`, returning `None` if `denom == 0` or `hi >= denom`.
@@ -617,25 +614,30 @@ pub fn stableswap_invariant_d(x: u128, y: u128, amp: u64) -> Option<u128> {
     if x == 0 || y == 0 {
         return None;
     }
-    let ux = U384::from_u128(x);
-    let uy = U384::from_u128(y);
-    let sum = ux.checked_add(uy)?;
+    let (lo, hi) = if x <= y { (x, y) } else { (y, x) };
+    let ulo = U384::from_u128(lo);
+    let uhi = U384::from_u128(hi);
+    let sum = ulo.checked_add(uhi)?;
     let ann = 4u64.checked_mul(amp)?;
     let ann_s = sum.checked_mul_u64(ann)?;
-    let two_x = ux.checked_mul_u64(2)?;
-    let two_y = uy.checked_mul_u64(2)?;
+    let two_lo = ulo.checked_mul_u64(2)?;
+    let two_hi = uhi.checked_mul_u64(2)?;
 
     // Tight upper bound `D <= min(S, (4 * ann * x * y * S)^(1/3))` ensures convergence in <= 15
     // iterations (bounded to 64) even for extreme reserve ratios up to `u128::MAX`.
-    let bits_bound = (64 - ann.leading_zeros()) + ux.bit_len() + uy.bit_len() + sum.bit_len() + 2;
+    let bits_bound = (64 - ann.leading_zeros()) + ulo.bit_len() + uhi.bit_len() + sum.bit_len() + 2;
     let mut d = match U384::one_shl(bits_bound.div_ceil(3)) {
         Some(cap) if cap < sum => cap,
         _ => sum,
     };
 
     for _ in 0..STABLESWAP_MAX_NEWTON_ITERS {
-        let d_p1 = U384::mul_div_floor(d, d, two_x)?;
-        let d_p = U384::mul_div_floor(d_p1, d, two_y)?;
+        // Divide by `2 * min(x, y)` before `2 * max(x, y)` so extreme reserve skew (`x >> y`)
+        // never truncates `d^2 / (2 * hi)` and amplifies rounding error by `d / (2 * lo)` (which
+        // can trap Newton-Raphson in a non-converging cycle and lock the pool), and so
+        // `stableswap_invariant_d(x, y, amp) == stableswap_invariant_d(y, x, amp)` identically.
+        let d_p1 = U384::mul_div_floor(d, d, two_lo)?;
+        let d_p = U384::mul_div_floor(d_p1, d, two_hi)?;
         let two_dp = d_p.checked_mul_u64(2)?;
         let three_dp = d_p.checked_mul_u64(3)?;
         let num_factor = ann_s.checked_add(two_dp)?;
@@ -997,6 +999,7 @@ pub fn sign_pool_liquidity(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[must_use]
 pub fn verify_pool_sig(
     pubkey: &PublicKey,
     actor: &Address,
@@ -1014,6 +1017,7 @@ pub fn verify_pool_sig(
 
 /// [`verify_pool_sig`] as the ledger `keys` says: `pubkey` must be the key that may act for
 /// `actor` now ([`crate::key_rotation::authorised_spend_key`]).
+#[must_use]
 pub fn verify_pool_sig_in(
     keys: &dyn crate::key_rotation::AccountKeys,
     pubkey: &PublicKey,
@@ -1263,7 +1267,7 @@ mod tests {
         let r_tok: u128 = 4_000_000_000_000_000_000; // 4 * 10^18
         let k0 = U256::mul_u128(r_xcr, r_tok);
         assert!(k0.hi >= 1, "product must exceed 2^128");
-        assert_eq!((k0.hi, k0.lo), mul_u128_wide(r_xcr, r_tok));
+        assert_eq!(k0, mul_u128_wide(r_xcr, r_tok));
 
         let dx = 10_000_000_000_000_000u128; // 10,000 XCR
         let dy = pool_swap_out(r_xcr, r_tok, dx).unwrap();
@@ -1545,5 +1549,50 @@ mod tests {
                 &other_salt,
             )
         );
+    }
+
+    #[test]
+    fn stableswap_invariant_d_converges_and_is_symmetric_under_extreme_skew() {
+        // Kani reproducer: swapping 50_000 into a (100, 100) pool with amp=1, fee_bps=5 leaves
+        // reserves (50_100, 2); dividing by `2 * min(x, y)` first avoids truncation-error
+        // amplification that previously trapped Newton-Raphson in a 3-cycle and locked the pool.
+        let d_before = stableswap_invariant_d(100, 100, 1).expect("initial D");
+        let dy = stableswap_swap_out(100, 100, 50_000, 1, 5).expect("skewed swap succeeds");
+        let post_x = 100u128 + 50_000;
+        let post_y = 100u128 - dy;
+        // Exact analytical root of `4*(50_100 + 2) + D = 4*D + D^3 / (4*50_100*2)` is
+        // `D = 4221.792...`, so `floor(D) == 4_221` (`f(4221) < 0 < f(4222)`).
+        assert_eq!(stableswap_invariant_d(50_100, 2, 1), Some(4_221));
+        assert!(4_221u128.pow(3) + 3 * 4_221 * 400_800 < 200_408 * 400_800);
+        assert!(4_222u128.pow(3) + 3 * 4_222 * 400_800 > 200_408 * 400_800);
+        let d_after = stableswap_invariant_d(post_x, post_y, 1).expect("post-swap D converges");
+        assert!(d_after >= d_before, "D must not decrease after swap");
+        // Subsequent swap in the opposite direction must also succeed (pool is never locked).
+        let back = stableswap_swap_out(post_y, post_x, 100, 1, 5)
+            .expect("reverse swap after skew must succeed");
+        assert!(back > 0);
+
+        // Exact symmetry across reserve pairs and amplification factors.
+        let cases = [
+            (50_100u128, 2u128, 1u64),
+            (50_100, 2, 100),
+            (1_000_000_000, 1, 1),
+            (1_000_000_000, 1, 500),
+            (10_000_000_000_000, 3, 10_000),
+            (u128::MAX / 4, 1, 1),
+            (u128::MAX / 4, 7, 100),
+        ];
+        for (x, y, amp) in cases {
+            let d_xy = stableswap_invariant_d(x, y, amp);
+            let d_yx = stableswap_invariant_d(y, x, amp);
+            assert!(
+                d_xy.is_some(),
+                "stableswap_invariant_d({x}, {y}, {amp}) must converge"
+            );
+            assert_eq!(
+                d_xy, d_yx,
+                "stableswap_invariant_d must be symmetric for ({x}, {y}, {amp})"
+            );
+        }
     }
 }

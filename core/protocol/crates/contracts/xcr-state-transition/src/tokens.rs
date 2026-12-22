@@ -68,7 +68,11 @@ pub fn issue(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if state.tokens.contains_key(asset_id) {
         return unchanged(state, *asset_id, Amount::ZERO, "token already issued");
@@ -130,7 +134,11 @@ pub fn send(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if state.spent_nullifiers.contains(xfer_id) {
         // Not accepted, and not prefixed "rejected:" either.
@@ -290,7 +298,11 @@ pub fn balances_page(
 /// assets first when `owner` is specified (`SR-11`).
 pub fn balances(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
     let NodeRpcRequest::GetTokenBalances { owner } = req else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let assets = balances_page(state, *owner, None, MAX_TOKEN_PORTFOLIO_PAGE);
     Outcome::Answer(NodeRpcResponse::AssetPortfolio { assets })

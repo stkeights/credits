@@ -34,6 +34,8 @@
 
 //! Freeze pins: domain inventory uniqueness + reserved successors unused + V1 envelope wrap.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};

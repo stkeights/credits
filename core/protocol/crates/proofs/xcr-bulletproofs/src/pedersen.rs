@@ -38,6 +38,18 @@ use xcr_crypto::{EdwardsPoint, Scalar, domain_hash};
 use xcr_primitives::{Amount, Hash32};
 
 /// Blinded confidential note commitment hiding an `Amount` on-chain.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_bulletproofs::BlindedCommitment;
+/// use xcr_primitives::Amount;
+///
+/// let blind = [0x42u8; 32];
+/// let commit = BlindedCommitment::commit(Amount::from_bits(1_000), &blind);
+/// assert!(commit.verify_opening(Amount::from_bits(1_000), &blind));
+/// assert!(!commit.verify_opening(Amount::from_bits(999), &blind));
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlindedCommitment(pub Hash32);
 
@@ -49,6 +61,7 @@ impl BlindedCommitment {
         ))
     }
 
+    #[must_use]
     pub fn verify_opening(&self, amount: Amount, blinding_factor: &[u8; 32]) -> bool {
         Self::commit(amount, blinding_factor) == *self
     }
@@ -74,6 +87,19 @@ pub(crate) const fn scalar_from_u128(v: u128) -> Scalar {
 /// Computationally binding ONLY under classical Curve25519 ECDLP. **MUST NOT** be activated for
 /// post-quantum L1 Mainnet value conservation (use hash-based STARK commitments such as
 /// [`BlindedCommitment`] or RPO-256 note commitments instead).
+///
+/// # Examples
+///
+/// ```
+/// use xcr_bulletproofs::PedersenCommitment;
+/// use xcr_crypto::Scalar;
+/// use xcr_primitives::Amount;
+///
+/// let c = PedersenCommitment::commit(Amount::from_bits(500), Scalar::from_u64(7));
+/// let bytes = c.to_bytes();
+/// assert_eq!(PedersenCommitment::from_bytes(&bytes), Some(c));
+/// assert!(c.is_torsion_free());
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PedersenCommitment(pub EdwardsPoint);
 

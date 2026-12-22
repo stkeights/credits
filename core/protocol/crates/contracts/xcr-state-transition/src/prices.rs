@@ -87,7 +87,11 @@ pub fn pools_and_prices(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
 /// `now_unix` (`C-20`).
 pub fn pools_and_prices_at(req: &NodeRpcRequest, state: &LedgerState, now_unix: u64) -> Outcome {
     let NodeRpcRequest::GetPoolsAndPrices = req else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     {
         let pools = state
@@ -179,7 +183,11 @@ pub fn submit_report(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     {
         if state.spent_nullifiers.contains(tx_id) {
@@ -428,7 +436,11 @@ pub fn local_currency_payment(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if state.spent_nullifiers.contains(tx_id) {
         return unchanged(state, *tx_id, *max_xcr_spend, "fiat payment settled");

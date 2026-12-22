@@ -67,6 +67,26 @@ const SIGMA: [[usize; 16]; 12] = [
 /// Longest BLAKE2b digest, in bytes.
 pub const BLAKE2B_MAX_OUT: usize = 64;
 
+/// Errors returned by fallible BLAKE2b constructors and finalizers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blake2bError {
+    /// Requested digest length is outside `1..=64` bytes.
+    InvalidOutputLength,
+    /// Destination buffer length does not match the configured digest length.
+    OutputLengthMismatch,
+}
+
+impl core::fmt::Display for Blake2bError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidOutputLength => "BLAKE2b digest length must be 1..=64 bytes",
+            Self::OutputLengthMismatch => "BLAKE2b output buffer length mismatch",
+        })
+    }
+}
+
+impl core::error::Error for Blake2bError {}
+
 #[inline(always)]
 fn g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
     v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
@@ -90,28 +110,38 @@ pub struct Blake2b {
 }
 
 impl Blake2b {
-    /// A hasher with an `out_len`-byte digest. Panics unless `1 <= out_len <= 64`.
-    pub fn new(out_len: usize) -> Self {
-        assert!(
-            (1..=BLAKE2B_MAX_OUT).contains(&out_len),
-            "BLAKE2b digest length must be 1..=64"
-        );
+    /// Fallible constructor returning [`Blake2bError::InvalidOutputLength`] unless
+    /// `1 <= out_len <= 64`.
+    pub fn try_new(out_len: usize) -> Result<Self, Blake2bError> {
+        if !(1..=BLAKE2B_MAX_OUT).contains(&out_len) {
+            return Err(Blake2bError::InvalidOutputLength);
+        }
         let mut h = IV;
         // Parameter block: digest length, key length 0, fanout 1, depth 1.
         h[0] ^= 0x0101_0000 ^ out_len as u64;
-        Self {
+        Ok(Self {
             h,
             t: 0,
             buf: [0; 128],
             buf_len: 0,
             out_len,
-        }
+        })
+    }
+
+    /// A hasher with an `out_len`-byte digest.
+    ///
+    /// # Panics
+    /// Panics unless `1 <= out_len <= 64`. Prefer [`Self::try_new`] when `out_len` is dynamic.
+    pub fn new(out_len: usize) -> Self {
+        #[allow(clippy::expect_used)]
+        // FAIL-CLOSED: infallible-signature public API; fallible callers use try_new.
+        Self::try_new(out_len).expect("BLAKE2b digest length must be 1..=64")
     }
 
     fn compress(&mut self, block: &[u8; 128], last: bool) {
         let mut m = [0u64; 16];
-        for (i, w) in m.iter_mut().enumerate() {
-            *w = u64::from_le_bytes(block[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
+        for (w, chunk) in m.iter_mut().zip(block.as_chunks::<8>().0.iter()) {
+            *w = u64::from_le_bytes(*chunk);
         }
         let mut v = [0u64; 16];
         v[..8].copy_from_slice(&self.h);
@@ -157,9 +187,13 @@ impl Blake2b {
         }
     }
 
-    /// Writes the digest into `out`, which must be exactly the length given to [`Self::new`].
-    pub fn finalize_into(mut self, out: &mut [u8]) {
-        assert_eq!(out.len(), self.out_len, "BLAKE2b output length mismatch");
+    /// Fallible finalizer writing the digest into `out`, returning
+    /// [`Blake2bError::OutputLengthMismatch`] if `out.len()` does not match the length configured
+    /// at construction.
+    pub fn try_finalize_into(mut self, out: &mut [u8]) -> Result<(), Blake2bError> {
+        if out.len() != self.out_len {
+            return Err(Blake2bError::OutputLengthMismatch);
+        }
         self.t += self.buf_len as u128;
         self.buf[self.buf_len..].fill(0);
         let mut block = self.buf;
@@ -171,6 +205,18 @@ impl Blake2b {
         }
         out.copy_from_slice(&full[..self.out_len]);
         crate::zeroize_bytes(&mut full);
+        Ok(())
+    }
+
+    /// Writes the digest into `out`, which must be exactly the length given to [`Self::new`].
+    ///
+    /// # Panics
+    /// Panics if `out.len() != self.out_len`. Prefer [`Self::try_finalize_into`].
+    pub fn finalize_into(self, out: &mut [u8]) {
+        #[allow(clippy::expect_used)]
+        // FAIL-CLOSED: infallible-signature public API; fallible callers use try_finalize_into.
+        self.try_finalize_into(out)
+            .expect("BLAKE2b output length mismatch");
     }
 }
 
@@ -183,19 +229,46 @@ impl Drop for Blake2b {
     }
 }
 
-/// One-shot unkeyed BLAKE2b of the concatenation of `parts`, `out.len()` bytes long (1..=64).
-pub fn blake2b_into(parts: &[&[u8]], out: &mut [u8]) {
-    let mut h = Blake2b::new(out.len());
+/// Fallible one-shot unkeyed BLAKE2b of the concatenation of `parts` into `out` (`1..=64` bytes).
+pub fn try_blake2b_into(parts: &[&[u8]], out: &mut [u8]) -> Result<(), Blake2bError> {
+    let mut h = Blake2b::try_new(out.len())?;
     for p in parts {
         h.update(p);
     }
-    h.finalize_into(out);
+    h.try_finalize_into(out)
+}
+
+/// One-shot unkeyed BLAKE2b of the concatenation of `parts`, `out.len()` bytes long (1..=64).
+///
+/// # Panics
+/// Panics unless `1 <= out.len() <= 64`. Prefer [`try_blake2b_into`] for dynamic lengths.
+pub fn blake2b_into(parts: &[&[u8]], out: &mut [u8]) {
+    #[allow(clippy::expect_used)]
+    // FAIL-CLOSED: infallible-signature public API; fallible callers use try_blake2b_into.
+    try_blake2b_into(parts, out).expect("BLAKE2b digest length must be 1..=64");
 }
 
 /// One-shot unkeyed 64-byte BLAKE2b-512.
 pub fn blake2b_512(data: &[u8]) -> [u8; 64] {
     let mut out = [0u8; 64];
-    blake2b_into(&[data], &mut out);
+    let mut h = Blake2b {
+        h: [
+            IV[0] ^ 0x0101_0000 ^ 64,
+            IV[1],
+            IV[2],
+            IV[3],
+            IV[4],
+            IV[5],
+            IV[6],
+            IV[7],
+        ],
+        t: 0,
+        buf: [0; 128],
+        buf_len: 0,
+        out_len: 64,
+    };
+    h.update(data);
+    let _ = h.try_finalize_into(&mut out);
     out
 }
 
@@ -254,4 +327,31 @@ mod tests {
 
     const PY_128: &str = "2d9e329f42afa3601d646692b81c13e87fcaff5bf15972e9813d7373cb6d181f\
                           9599f4d513d4af4fd6ebd37497aceb29aba5ee23ed764d8510b552bd088814fb";
+
+    #[test]
+    fn fallible_blake2b_rejects_invalid_lengths_without_panicking() {
+        assert_eq!(
+            Blake2b::try_new(0).err(),
+            Some(Blake2bError::InvalidOutputLength)
+        );
+        assert_eq!(
+            Blake2b::try_new(65).err(),
+            Some(Blake2bError::InvalidOutputLength)
+        );
+        assert_eq!(
+            try_blake2b_into(&[b"abc"], &mut []),
+            Err(Blake2bError::InvalidOutputLength)
+        );
+        let mut too_big = [0u8; 65];
+        assert_eq!(
+            try_blake2b_into(&[b"abc"], &mut too_big),
+            Err(Blake2bError::InvalidOutputLength)
+        );
+        let h = Blake2b::try_new(32).unwrap();
+        let mut wrong = [0u8; 16];
+        assert_eq!(
+            h.try_finalize_into(&mut wrong),
+            Err(Blake2bError::OutputLengthMismatch)
+        );
+    }
 }

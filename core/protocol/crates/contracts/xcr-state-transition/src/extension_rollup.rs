@@ -287,6 +287,7 @@ pub fn prove_extension_stark_proof_384(
 /// binding `extension_vk_digest` (`extension_id`) into the verified statement root, enforcing
 /// contiguous intermediate statement chaining for suite `0x04`, and verifying recursive proofs with
 /// [`StarkParams::RECURSION_INNER`] + pinned outer suite `0x02` (`C-13`).
+#[must_use]
 pub fn verify_extension_stark_proof(
     suite_id: u8,
     extension_vk_digest: &Hash32,
@@ -990,6 +991,7 @@ pub fn submit_extension_batch_authenticated(
 /// - `da` must be valid and non-empty.
 /// - `1 <= matrix_k <= MAX_DA_2D_K` and `usize::from(da.shred_count) == 4 * matrix_k * matrix_k`.
 /// - Every provided sample must pass `O(log k)` verification against `da.blob_commitment`.
+#[must_use]
 pub fn verify_extension_da_samples(
     da: &ExtensionDaCommitment,
     matrix_k: usize,
@@ -1323,9 +1325,13 @@ where
                 "extension withdrawal exceeds locked turnstile balance",
             );
         }
-        let new_locked = locked
-            .checked_sub(*sum)
-            .expect("checked by check_turnstile_conservation");
+        let Some(new_locked) = locked.checked_sub(*sum) else {
+            return reject(
+                state,
+                submission.extension_id,
+                "extension withdrawal exceeds locked turnstile balance",
+            );
+        };
         locked_updates.push((*asset_id, new_locked));
     }
 

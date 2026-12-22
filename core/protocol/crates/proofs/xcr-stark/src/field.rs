@@ -53,6 +53,17 @@ pub const GENERATOR: Fp = Fp(7);
 pub const TWO_ADICITY: u32 = 32;
 
 /// An element of the Goldilocks field, always stored in canonical form (`< p`).
+///
+/// # Examples
+///
+/// ```
+/// use xcr_stark::field::{FieldElement, Fp, P};
+///
+/// let a = Fp::new(7);
+/// assert_eq!(a * a.inverse(), Fp::ONE);
+/// assert_eq!(Fp::from_canonical(P), None);
+/// assert_eq!(Fp::from_canonical(P - 1), Some(Fp::new(P - 1)));
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Fp(u64);
 
@@ -141,6 +152,16 @@ impl Fp {
         self.pow(P - 2)
     }
 
+    /// A primitive `2^log_n`-th root of unity (`O(1)` lookup in [`TWO_ADIC_ROOTS`]), returning
+    /// `None` if `log_n > TWO_ADICITY`.
+    #[inline]
+    pub const fn try_two_adic_root(log_n: u32) -> Option<Self> {
+        if log_n > TWO_ADICITY {
+            return None;
+        }
+        Some(TWO_ADIC_ROOTS[log_n as usize])
+    }
+
     /// A primitive `2^log_n`-th root of unity (`O(1)` lookup in [`TWO_ADIC_ROOTS`]).
     #[inline]
     pub const fn two_adic_root(log_n: u32) -> Self {
@@ -211,10 +232,17 @@ impl MulAssign for Fp {
     }
 }
 
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::Fp {}
+    impl Sealed for super::Fp3 {}
+}
+
 /// Arithmetic shared by the base field and the extension, so AIR constraints are written once
 /// and evaluated by the prover over `Fp` and by the verifier over [`Fp3`].
 pub trait FieldElement:
-    Copy
+    sealed::Sealed
+    + Copy
     + Clone
     + Send
     + Sync

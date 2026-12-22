@@ -100,11 +100,13 @@ impl HandoverVote {
 
     /// The signer's weight if it is a member of `committee`, the committee the seal of
     /// `from_epoch` elected, and signed this vote.
+    #[must_use]
     pub fn verify(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> Option<u64> {
         self.verify_cached(chain, committee, None)
     }
 
     /// [`Self::verify`] with an optional [`xcr_crypto::PreparedKeyCache`].
+    #[must_use]
     pub fn verify_cached(
         &self,
         chain: &ChainDomain,
@@ -126,6 +128,7 @@ impl HandoverVote {
     }
 
     /// [`Self::verify`] additionally enforcing `to_epoch - from_epoch == checkpoint_interval`.
+    #[must_use]
     pub fn verify_with_interval(
         &self,
         chain: &ChainDomain,
@@ -140,16 +143,38 @@ impl HandoverVote {
         self.verify(chain, committee)
     }
 
-    /// `from epoch (8) ‖ from seal id (32) ‖ to epoch (8) ‖ to seal id (32) ‖ validator (32) ‖
-    /// signature length (2) ‖ signature`.
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    /// Checked wire encoder returning `Err` if `to_epoch <= from_epoch` or `signature` violates
+    /// [`MAX_SEAL_SIGNATURE_BYTES`] / `u16::MAX`.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        if self.to_epoch <= self.from_epoch {
+            return Err("HandoverVote to_epoch must exceed from_epoch");
+        }
+        if self.signature.is_empty() || self.signature.len() > MAX_SEAL_SIGNATURE_BYTES {
+            return Err("HandoverVote signature length out of bounds");
+        }
+        let sig_len =
+            u16::try_from(self.signature.len()).map_err(|_| "HandoverVote signature > u16::MAX")?;
         out.extend_from_slice(&self.from_epoch.0.to_le_bytes());
         out.extend_from_slice(self.from_seal_id.as_bytes());
         out.extend_from_slice(&self.to_epoch.0.to_le_bytes());
         out.extend_from_slice(self.to_seal_id.as_bytes());
         out.extend_from_slice(self.validator.as_bytes());
-        out.extend_from_slice(&(self.signature.len() as u16).to_le_bytes());
+        out.extend_from_slice(&sig_len.to_le_bytes());
         out.extend_from_slice(&self.signature);
+        Ok(())
+    }
+
+    /// `from epoch (8) ‖ from seal id (32) ‖ to epoch (8) ‖ to seal id (32) ‖ validator (32) ‖
+    /// signature length (2) ‖ signature`. Prefer [`Self::try_encode_into`] for untrusted inputs.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let sig_len = u16::try_from(self.signature.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&self.from_epoch.0.to_le_bytes());
+        out.extend_from_slice(self.from_seal_id.as_bytes());
+        out.extend_from_slice(&self.to_epoch.0.to_le_bytes());
+        out.extend_from_slice(self.to_seal_id.as_bytes());
+        out.extend_from_slice(self.validator.as_bytes());
+        out.extend_from_slice(&sig_len.to_le_bytes());
+        out.extend_from_slice(&self.signature[..usize::from(sig_len)]);
     }
 
     pub fn encoded_len(&self) -> usize {
@@ -250,11 +275,13 @@ impl HandoverCertificate {
     /// `true` if `committee` is the committee the seal of `from_epoch` elected, every signature
     /// comes from a distinct member of it and verifies, and the signers' weight reaches
     /// [`QuorumCommittee::quorum_threshold`].
+    #[must_use]
     pub fn verify(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> bool {
         self.verify_cached(chain, committee, None)
     }
 
     /// [`Self::verify`] with an optional [`xcr_crypto::PreparedKeyCache`].
+    #[must_use]
     pub fn verify_cached(
         &self,
         chain: &ChainDomain,
@@ -296,6 +323,7 @@ impl HandoverCertificate {
     }
 
     /// [`Self::verify`] additionally enforcing `to_epoch - from_epoch == checkpoint_interval`.
+    #[must_use]
     pub fn verify_with_interval(
         &self,
         chain: &ChainDomain,
@@ -339,18 +367,54 @@ impl HandoverCertificate {
         signers
     }
 
-    /// `from epoch (8) ‖ from seal id (32) ‖ to epoch (8) ‖ to seal id (32) ‖ count (2) ‖
-    /// signatures`, each `validator (32) ‖ signature length (2) ‖ signature`.
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    /// Checked wire encoder returning `Err` if epoch ordering, signature count, or any signature
+    /// length violates protocol bounds. Rolls back `out` on error.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        if self.to_epoch <= self.from_epoch {
+            return Err("HandoverCertificate to_epoch must exceed from_epoch");
+        }
+        if self.signatures.is_empty() || self.signatures.len() > crate::COMMITTEE_DECODE_BOUND {
+            return Err("HandoverCertificate signature count out of bounds");
+        }
+        let count = u16::try_from(self.signatures.len())
+            .map_err(|_| "HandoverCertificate signatures > u16::MAX")?;
+        let start = out.len();
         out.extend_from_slice(&self.from_epoch.0.to_le_bytes());
         out.extend_from_slice(self.from_seal_id.as_bytes());
         out.extend_from_slice(&self.to_epoch.0.to_le_bytes());
         out.extend_from_slice(self.to_seal_id.as_bytes());
-        out.extend_from_slice(&(self.signatures.len() as u16).to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
         for signed in &self.signatures {
+            if signed.signature.is_empty() || signed.signature.len() > MAX_SEAL_SIGNATURE_BYTES {
+                out.truncate(start);
+                return Err("HandoverSignature length out of bounds");
+            }
+            let Ok(sig_len) = u16::try_from(signed.signature.len()) else {
+                out.truncate(start);
+                return Err("HandoverSignature > u16::MAX");
+            };
             out.extend_from_slice(signed.validator.as_bytes());
-            out.extend_from_slice(&(signed.signature.len() as u16).to_le_bytes());
+            out.extend_from_slice(&sig_len.to_le_bytes());
             out.extend_from_slice(&signed.signature);
+        }
+        Ok(())
+    }
+
+    /// `from epoch (8) ‖ from seal id (32) ‖ to epoch (8) ‖ to seal id (32) ‖ count (2) ‖
+    /// signatures`, each `validator (32) ‖ signature length (2) ‖ signature`. Prefer
+    /// [`Self::try_encode_into`] for untrusted inputs.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let count = u16::try_from(self.signatures.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&self.from_epoch.0.to_le_bytes());
+        out.extend_from_slice(self.from_seal_id.as_bytes());
+        out.extend_from_slice(&self.to_epoch.0.to_le_bytes());
+        out.extend_from_slice(self.to_seal_id.as_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        for signed in self.signatures.iter().take(usize::from(count)) {
+            let sig_len = u16::try_from(signed.signature.len()).unwrap_or(u16::MAX);
+            out.extend_from_slice(signed.validator.as_bytes());
+            out.extend_from_slice(&sig_len.to_le_bytes());
+            out.extend_from_slice(&signed.signature[..usize::from(sig_len)]);
         }
     }
 

@@ -466,6 +466,18 @@ impl EraPoolIndex {
 /// (`clean_leaf(cm, position)`), as a depth-48 (or era-scoped depth-32) RPO Merkle tree
 /// ([`CLEAN_SET_DEPTH`] / [`TREE_DEPTH`]), with every root the publisher has published across
 /// active and rotated clean-set eras. A proof against any of those roots counts.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_stark::field::Fp;
+/// use xcr_stark_circuits::association_set_proof::CleanSet;
+///
+/// let cm = [Fp::new(10), Fp::new(20), Fp::new(30), Fp::new(40)];
+/// let set = CleanSet::from_notes(&[(cm, 0)]);
+/// assert!(set.contains(&cm, 0));
+/// assert!(!set.contains(&cm, 1));
+/// ```
 #[derive(Clone)]
 pub struct CleanSet {
     /// Current clean-set rotation era (`0..=MAX_NOTE_ERA`).
@@ -1620,11 +1632,12 @@ impl PoolInnocence {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&MAGIC);
-        out.push(self.proofs.len() as u8);
+        out.push(u8::try_from(self.proofs.len()).unwrap_or(u8::MAX));
         for (st, pf) in &self.proofs {
             let pf = pf.to_bytes();
+            let pf_len = u32::try_from(pf.len()).unwrap_or(u32::MAX);
             out.extend_from_slice(&st.to_bytes());
-            out.extend_from_slice(&(pf.len() as u32).to_le_bytes());
+            out.extend_from_slice(&pf_len.to_le_bytes());
             out.extend_from_slice(&pf);
         }
         out
@@ -1705,9 +1718,10 @@ impl InnocentPayment {
     /// Canonical `XPP1` binary encoding matching `xcr-wallet` bit-for-bit.
     pub fn to_bytes(&self) -> Vec<u8> {
         let tx = self.tx.to_bytes();
+        let tx_len = u32::try_from(tx.len()).unwrap_or(u32::MAX);
         let mut out = Vec::with_capacity(INNOCENT_PAYMENT_MAGIC.len() + 4 + tx.len() + 256);
         out.extend_from_slice(&INNOCENT_PAYMENT_MAGIC);
-        out.extend_from_slice(&(tx.len() as u32).to_le_bytes());
+        out.extend_from_slice(&tx_len.to_le_bytes());
         out.extend_from_slice(&tx);
         out.extend_from_slice(&self.poi.to_bytes());
         out

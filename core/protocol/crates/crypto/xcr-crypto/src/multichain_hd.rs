@@ -172,21 +172,23 @@ impl core::error::Error for MultichainHdError {}
 
 /// Network class for external chains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
 pub enum MultichainNetwork {
-    Mainnet,
-    Practice,
+    Mainnet = 0,
+    Practice = 1,
 }
 
 /// Supported external chains derived from a Credits master seed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
 pub enum MultichainId {
-    Bitcoin,
-    Litecoin,
-    Ethereum,
-    Base,
-    Arbitrum,
-    Solana,
-    Xrpl,
+    Bitcoin = 0,
+    Litecoin = 1,
+    Ethereum = 2,
+    Base = 3,
+    Arbitrum = 4,
+    Solana = 5,
+    Xrpl = 6,
 }
 
 impl MultichainId {
@@ -203,10 +205,17 @@ impl MultichainId {
 
 /// Receive or change branch of a BIP-84 UTXO account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
 pub enum UtxoBranch {
     Receive = 0,
     Change = 1,
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<MultichainNetwork>() == 1);
+    assert!(core::mem::size_of::<MultichainId>() == 1);
+    assert!(core::mem::size_of::<UtxoBranch>() == 1);
+};
 
 /// Per-chain address & export parameters for Bitcoin and Litecoin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -601,11 +610,12 @@ mod secp256k1 {
     }
 
     fn limbs_from_be_bytes(bytes: &[u8; 32]) -> Fe {
+        let (w, _) = bytes.as_chunks::<8>();
         [
-            u64::from_be_bytes(bytes[24..32].try_into().expect("8")),
-            u64::from_be_bytes(bytes[16..24].try_into().expect("8")),
-            u64::from_be_bytes(bytes[8..16].try_into().expect("8")),
-            u64::from_be_bytes(bytes[0..8].try_into().expect("8")),
+            u64::from_be_bytes(w[3]),
+            u64::from_be_bytes(w[2]),
+            u64::from_be_bytes(w[1]),
+            u64::from_be_bytes(w[0]),
         ]
     }
 
@@ -1208,6 +1218,8 @@ impl Ed25519Node {
 
 /// Native SegWit (P2WPKH) Bech32 address for a compressed secp256k1 public key.
 pub fn p2wpkh_address(params: &UtxoChainParams, compressed_pubkey: &[u8; 33]) -> String {
+    #[allow(clippy::expect_used)]
+    // INVARIANT: 20-byte witness v0 program and valid UtxoChainParams HRP always encode.
     bech32_encode_segwit(params.bech32_hrp, 0, &hash160(compressed_pubkey))
         .expect("20-byte witness v0 program is always valid")
 }
@@ -1425,8 +1437,10 @@ impl ExternalKeys {
             zeroize_bytes(s);
         }
         let root = root?;
-        let btc_path = utxo_account_path(MultichainId::Bitcoin, network).expect("UTXO chain");
-        let ltc_path = utxo_account_path(MultichainId::Litecoin, network).expect("UTXO chain");
+        let btc_path = utxo_account_path(MultichainId::Bitcoin, network)
+            .ok_or(MultichainHdError::InvalidKey)?;
+        let ltc_path = utxo_account_path(MultichainId::Litecoin, network)
+            .ok_or(MultichainHdError::InvalidKey)?;
         let xrpl_node = ed.derive(&XRPL_PATH)?;
         let mut xrpl_seed = [0u8; 16];
         xrpl_seed.copy_from_slice(&xrpl_node.secret()[..16]);
@@ -1533,9 +1547,12 @@ impl ExternalKeys {
     /// Primary receive address for `chain` (first receive address for UTXO chains).
     pub fn address(&self, chain: MultichainId) -> String {
         match chain {
-            MultichainId::Bitcoin | MultichainId::Litecoin => self
-                .utxo_address(chain, UtxoBranch::Receive, 0)
-                .expect("UTXO chain"),
+            MultichainId::Bitcoin | MultichainId::Litecoin => {
+                #[allow(clippy::expect_used)]
+                // INVARIANT: Bitcoin and Litecoin are UTXO chains with valid receive/0 derivation.
+                self.utxo_address(chain, UtxoBranch::Receive, 0)
+                    .expect("UTXO chain")
+            }
             MultichainId::Ethereum | MultichainId::Base | MultichainId::Arbitrum => {
                 evm_address_to_checksum(&self.evm_address())
             }
@@ -1548,7 +1565,11 @@ impl ExternalKeys {
     pub fn export(&self, chain: MultichainId) -> KeyExport {
         match chain {
             MultichainId::Bitcoin | MultichainId::Litecoin => {
+                #[allow(clippy::expect_used)]
+                // INVARIANT: Bitcoin and Litecoin are UTXO chains with valid receive/0 derivation.
                 let (account, params) = self.utxo_account(chain).expect("UTXO chain");
+                #[allow(clippy::expect_used)]
+                // INVARIANT: Bitcoin and Litecoin are UTXO chains with valid receive/0 derivation.
                 let first = self
                     .utxo_key(chain, UtxoBranch::Receive, 0)
                     .expect("UTXO chain");

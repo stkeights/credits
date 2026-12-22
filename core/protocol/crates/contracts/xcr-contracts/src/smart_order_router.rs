@@ -139,12 +139,15 @@ pub struct BookLevel {
     pub escrowed_xcr_bits: u128,
 }
 
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwapVenue {
-    LiquidityPool,
-    LimitOrderbook,
-    NoLiquidity,
+    LiquidityPool = 0,
+    LimitOrderbook = 1,
+    NoLiquidity = 2,
 }
+
+const _: () = assert!(core::mem::size_of::<SwapVenue>() == 1);
 
 /// What a best-price swap would return, as quoted before signing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

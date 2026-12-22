@@ -208,9 +208,10 @@ fn amounts() -> Result<(), String> {
             return fail("format_display did not use the display parts");
         }
     }
+    let one_credit = Amount::from_credits(1).ok_or("from_credits(1) overflowed")?;
     if Amount::from_bits(1).to_decimal_string() != "0.000000000001"
         || Amount::ZERO.to_decimal_string() != "0.000000000000"
-        || Amount::from_credits(1).unwrap().to_decimal_string() != "1.000000000000"
+        || one_credit.to_decimal_string() != "1.000000000000"
     {
         return fail("the exact decimal form rounded or dropped a digit");
     }
@@ -219,7 +220,7 @@ fn amounts() -> Result<(), String> {
     {
         return fail("Display grouped or trimmed an amount");
     }
-    if Amount::from_credits(1).unwrap().format_symbolic() != "∀ 1.000000000000 XCR"
+    if one_credit.format_symbolic() != "∀ 1.000000000000 XCR"
         || Amount::ZERO.format_symbolic() != "∀ 0.000000000000 XCR"
     {
         return fail("the symbolic form changed");

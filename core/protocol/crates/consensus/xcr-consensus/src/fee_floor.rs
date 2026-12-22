@@ -99,23 +99,25 @@ impl FeeVector4D {
         if used_u == target_u {
             return if fee < floor { floor } else { fee };
         }
-        let denom = target_u * Self::ELASTICITY_DENOMINATOR;
+        let denom = target_u.saturating_mul(Self::ELASTICITY_DENOMINATOR);
         if used_u > target_u {
-            let raw_excess = used_u - target_u;
+            let raw_excess = used_u.saturating_sub(target_u);
             let excess = if raw_excess > target_u {
                 target_u
             } else {
                 raw_excess
             };
-            let delta = (fee / denom).saturating_mul(excess)
-                + ((fee % denom).saturating_mul(excess)) / denom;
+            let delta = (fee / denom)
+                .saturating_mul(excess)
+                .saturating_add(((fee % denom).saturating_mul(excess)) / denom);
             let delta = if delta == 0 { 1 } else { delta };
             let next = fee.saturating_add(delta);
             if next < floor { floor } else { next }
         } else {
-            let deficit = target_u - used_u;
-            let delta = (fee / denom).saturating_mul(deficit)
-                + ((fee % denom).saturating_mul(deficit)) / denom;
+            let deficit = target_u.saturating_sub(used_u);
+            let delta = (fee / denom)
+                .saturating_mul(deficit)
+                .saturating_add(((fee % denom).saturating_mul(deficit)) / denom);
             // DA-P3-8: Step down by at least 1 bit whenever `fee > floor` so low fees (< 8 bits)
             // decay cleanly to `floor` instead of stalling forever under integer floor division.
             let delta = if delta == 0 && fee > floor { 1 } else { delta };
@@ -355,9 +357,9 @@ impl MultidimensionalFeeMarket {
         if used_u == target_u {
             return if price < floor { floor } else { price };
         }
-        let denom = target_u * Self::ELASTICITY_DENOMINATOR;
+        let denom = target_u.saturating_mul(Self::ELASTICITY_DENOMINATOR);
         if used_u > target_u {
-            let raw_excess = used_u - target_u;
+            let raw_excess = used_u.saturating_sub(target_u);
             let excess = if raw_excess > target_u {
                 target_u
             } else {

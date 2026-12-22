@@ -71,6 +71,8 @@ pub enum ChannelTag {
     P2pEncryptedMesh = 9,
 }
 
+const _: () = assert!(core::mem::size_of::<ChannelTag>() == 1);
+
 impl ChannelTag {
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -90,6 +92,19 @@ impl ChannelTag {
 
 /// Checksummed / integrity-checked binary wire packet (`XCR1` + version + channel + length +
 /// payload + 8-byte SHA-256 checksum; transport authentication is provided at the Noise/QUIC layer).
+///
+/// # Examples
+///
+/// ```
+/// use xcr_wire_protocol::{ChannelTag, WireFrame};
+///
+/// let frame = WireFrame {
+///     channel: ChannelTag::ClientRpcRequest,
+///     payload: b"ping".to_vec(),
+/// };
+/// let wire = frame.try_encode().unwrap();
+/// assert_eq!(WireFrame::decode(&wire), Some(frame));
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WireFrame {
     pub channel: ChannelTag,
@@ -212,8 +227,10 @@ impl RelayReceipt {
         packet_hashes: &[Hash32],
     ) -> Hash32 {
         const DOMAIN: &str = "XCR.NET.RELAY_RECEIPT.V2";
+        const _: () = assert!(DOMAIN.len() <= u32::MAX as usize);
         let mut hasher = Sha256::new();
-        hasher.update(&(DOMAIN.len() as u32).to_le_bytes());
+        let domain_len = u32::try_from(DOMAIN.len()).unwrap_or(u32::MAX);
+        hasher.update(&domain_len.to_le_bytes());
         hasher.update(DOMAIN.as_bytes());
         // 2 ChainDomain parts + 3 payload parts (`epoch`, `relay_node`, `concat(packet_hashes)`).
         hasher.update(&5u32.to_le_bytes());

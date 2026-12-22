@@ -42,6 +42,17 @@
 ///
 /// Each byte pair and the running accumulator pass through `core::hint::black_box` inside the loop
 /// so LLVM cannot hoist an early-exit branch or replace the loop with a short-circuiting `memcmp`.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_crypto::ct_eq_slice;
+///
+/// assert!(ct_eq_slice(b"auth-tag-01", b"auth-tag-01"));
+/// assert!(!ct_eq_slice(b"auth-tag-01", b"auth-tag-02"));
+/// assert!(!ct_eq_slice(b"short", b"longer"));
+/// ```
+#[must_use]
 pub fn ct_eq_slice(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;

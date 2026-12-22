@@ -73,6 +73,17 @@ pub use confidential_balance::ConfidentialTransferProof;
 pub use iso20022_receipt::{EncryptedIso20022Receipt, ISO20022_PADDING_BUCKET_BYTES, Iso20022Memo};
 pub use pedersen::{BlindedCommitment, PedersenCommitment};
 
+/// Canonical serialized byte length of a 64-bit [`BulletproofRange64`] (`672` bytes).
+pub const BULLETPROOF_64_BYTES: usize = BulletproofRange64::SERIALIZED_SIZE_64BIT;
+
+/// Canonical serialized byte length of a compressed Curve25519 [`PedersenCommitment`] (`32` bytes).
+pub const PEDERSEN_COMMITMENT_BYTES: usize = 32;
+
+const _: () = {
+    assert!(BULLETPROOF_64_BYTES == 672);
+    assert!(PEDERSEN_COMMITMENT_BYTES == 32);
+};
+
 /// Explicit compile-time marker (`[M-04]`): Curve25519 Pedersen commitments and Bulletproofs /
 /// Borromean range proofs are **classical-only** (computational binding breaks under Shor's
 /// algorithm on Curve25519 ECDLP) and MUST NOT be activated on post-quantum Layer-1 consensus.
@@ -174,6 +185,18 @@ pub fn assert_not_mainnet_l1(
 
 /// Runtime domain fence (`[M-04]`): rejects any Mainnet / PQ-L1 / consensus / empty domain string
 /// so Pedersen commitments can never be silently activated on post-quantum L1.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_bulletproofs::{PedersenDomainError, verify_rejects_pq_l1_domain};
+///
+/// assert_eq!(
+///     verify_rejects_pq_l1_domain("xcr-mainnet-2027"),
+///     Err(PedersenDomainError::ProhibitedPqL1Domain),
+/// );
+/// assert_eq!(verify_rejects_pq_l1_domain("xcr.classical.ui.receipt.v1"), Ok(()));
+/// ```
 pub fn verify_rejects_pq_l1_domain(domain: &str) -> Result<(), PedersenDomainError> {
     if is_prohibited_pq_l1_domain(domain) {
         return Err(PedersenDomainError::ProhibitedPqL1Domain);

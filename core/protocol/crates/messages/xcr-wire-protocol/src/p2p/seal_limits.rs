@@ -183,12 +183,14 @@ impl SealPoolSpendList {
         for id in &self.releases {
             releases.extend_from_slice(id.as_bytes());
         }
+        let spend_count = u32::try_from(self.spends.len()).unwrap_or(u32::MAX);
+        let release_count = u32::try_from(self.releases.len()).unwrap_or(u32::MAX);
         xcr_crypto::domain_hash(
             "XCR.MESH.SEAL_POOL_SPENDS.V1",
             &[
-                &(self.spends.len() as u32).to_le_bytes(),
+                &spend_count.to_le_bytes(),
                 &spends,
-                &(self.releases.len() as u32).to_le_bytes(),
+                &release_count.to_le_bytes(),
                 &releases,
             ],
         )
@@ -196,10 +198,15 @@ impl SealPoolSpendList {
 
     /// How the seal's reserves name this list: `None` for an empty list.
     pub fn reference(&self) -> Option<SealPoolListRef> {
-        (!self.is_empty()).then(|| SealPoolListRef {
+        if self.is_empty() {
+            return None;
+        }
+        let spends = u32::try_from(self.spends.len()).ok()?;
+        let releases = u32::try_from(self.releases.len()).ok()?;
+        Some(SealPoolListRef {
             digest: self.digest(),
-            spends: self.spends.len() as u32,
-            releases: self.releases.len() as u32,
+            spends,
+            releases,
         })
     }
 
@@ -298,7 +305,52 @@ impl SealReserves {
                 });
             }
         }
-        self.encode_into(out);
+        let pin_count = u32::try_from(self.account_nonce_pins.len()).map_err(|_| {
+            WireError::LengthOverflow {
+                len: self.account_nonce_pins.len(),
+                max: MAX_SEAL_RESERVED_ACCOUNTS,
+            }
+        })?;
+        let stealth_count =
+            u32::try_from(self.stealth.len()).map_err(|_| WireError::LengthOverflow {
+                len: self.stealth.len(),
+                max: MAX_SEAL_RESERVED_STEALTH,
+            })?;
+        let mut flags = 0u32;
+        if self.pool.is_some() {
+            flags |= POOL_LIST_FLAG;
+        }
+        if self.relay.is_some() {
+            flags |= RELAY_BUNDLE_FLAG;
+        }
+        if self.dag_batches.is_some() {
+            flags |= DAG_BATCH_FLAG;
+        }
+        out.extend_from_slice(&(pin_count | flags).to_le_bytes());
+        for (address, payments_made) in &self.account_nonce_pins {
+            out.extend_from_slice(address.as_bytes());
+            out.extend_from_slice(&payments_made.to_le_bytes());
+        }
+        out.extend_from_slice(&stealth_count.to_le_bytes());
+        for (address, amount) in &self.stealth {
+            out.extend_from_slice(address.as_bytes());
+            out.extend_from_slice(&amount.bits().to_le_bytes());
+        }
+        if let Some(pool) = &self.pool {
+            out.extend_from_slice(pool.digest.as_bytes());
+            out.extend_from_slice(&pool.spends.to_le_bytes());
+            out.extend_from_slice(&pool.releases.to_le_bytes());
+        }
+        if let Some(relay) = &self.relay {
+            out.extend_from_slice(relay.receipt_bundle_digest.as_bytes());
+            out.extend_from_slice(&relay.confirm_ms.to_le_bytes());
+            out.extend_from_slice(&relay.relay_count.to_le_bytes());
+        }
+        if let Some(dag) = &self.dag_batches {
+            out.extend_from_slice(dag.digest.as_bytes());
+            out.extend_from_slice(&dag.wave_count.to_le_bytes());
+            out.extend_from_slice(&dag.op_count.to_le_bytes());
+        }
         Ok(())
     }
 
@@ -313,12 +365,15 @@ impl SealReserves {
         if self.dag_batches.is_some() {
             flags |= DAG_BATCH_FLAG;
         }
-        out.extend_from_slice(&(self.account_nonce_pins.len() as u32 | flags).to_le_bytes());
+        let pin_count =
+            u32::try_from(self.account_nonce_pins.len()).unwrap_or(!RESERVES_FLAGS_MASK);
+        out.extend_from_slice(&(pin_count | flags).to_le_bytes());
         for (address, payments_made) in &self.account_nonce_pins {
             out.extend_from_slice(address.as_bytes());
             out.extend_from_slice(&payments_made.to_le_bytes());
         }
-        out.extend_from_slice(&(self.stealth.len() as u32).to_le_bytes());
+        let stealth_count = u32::try_from(self.stealth.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&stealth_count.to_le_bytes());
         for (address, amount) in &self.stealth {
             out.extend_from_slice(address.as_bytes());
             out.extend_from_slice(&amount.bits().to_le_bytes());

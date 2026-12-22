@@ -46,6 +46,8 @@
 //! - Session-cipher wrong-key, truncated, replay, and deterministic seal replay
 //! - Fail-closed decode for hybrid signatures and ML-KEM key lengths
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
 use xcr_crypto::{
     EdwardsPoint, HybridKeyBundle, Keypair, ML_DSA_65, ML_KEM_512, ML_KEM_768, ML_KEM_1024, Scalar,

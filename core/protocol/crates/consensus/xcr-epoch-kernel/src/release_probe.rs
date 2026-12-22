@@ -594,12 +594,17 @@ fn share_lines() -> Result<String, String> {
     if choose_authors(&room) != BTreeSet::from([heavy, light]) {
         return fail("kernel.shares a seal that had room left an author out");
     }
-    room.get_mut(&heavy).unwrap().count = MAX_EPOCH_SEAL_SHARES + 1;
+    room.get_mut(&heavy)
+        .ok_or_else(|| "missing heavy author".to_owned())?
+        .count = MAX_EPOCH_SEAL_SHARES + 1;
     if choose_authors(&room) != BTreeSet::from([light]) {
         return fail("kernel.shares an author over the share cap was still taken");
     }
-    room.get_mut(&heavy).unwrap().count = 1;
-    room.get_mut(&heavy).unwrap().bytes = MAX_SEAL_SHARES_WIRE_BYTES + 1;
+    let heavy_entry = room
+        .get_mut(&heavy)
+        .ok_or_else(|| "missing heavy author".to_owned())?;
+    heavy_entry.count = 1;
+    heavy_entry.bytes = MAX_SEAL_SHARES_WIRE_BYTES + 1;
     if choose_authors(&room) != BTreeSet::from([light]) {
         return fail("kernel.shares an author over the byte cap was still taken");
     }
@@ -621,7 +626,10 @@ fn share_lines() -> Result<String, String> {
     if omission_is_justified(&included, &light, omitted) {
         return fail("kernel.shares leaving an author out was allowed while the seal had room");
     }
-    included.get_mut(&heavy).unwrap().count = MAX_EPOCH_SEAL_SHARES;
+    included
+        .get_mut(&heavy)
+        .ok_or_else(|| "missing included heavy author".to_owned())?
+        .count = MAX_EPOCH_SEAL_SHARES;
     if !omission_is_justified(&included, &light, omitted) {
         return fail("kernel.shares leaving an author out was refused when the seal was full");
     }

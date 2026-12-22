@@ -268,7 +268,9 @@ pub fn quote_request_with_fee_market(
         deleted_objects.push((id, locked));
     }
     let wire_bytes = req.encoded_size_hint() as u64;
-    let net_state_delta = (created_objects.len() as i64) - (deleted_objects.len() as i64);
+    let created_count = i64::try_from(created_objects.len()).unwrap_or(i64::MAX);
+    let deleted_count = i64::try_from(deleted_objects.len()).unwrap_or(i64::MAX);
+    let net_state_delta = created_count.saturating_sub(deleted_count);
     let usage =
         TxResourceUsage::for_verify_class(wire_bytes, verify_class, extra_cu, net_state_delta)
             .with_locked_bond_bits(exact_locked_sum);
@@ -420,7 +422,92 @@ pub fn execute_with_fee_market(
             } => {
                 already_released.push(*object_id);
             }
-            _ => {}
+            WalRecord::PublishKeyBundle { .. }
+            | WalRecord::RecordFastFinality { .. }
+            | WalRecord::OpenSeal { .. }
+            | WalRecord::RecordSealCompute { .. }
+            | WalRecord::RestoreReleaseHandover { .. }
+            | WalRecord::SetPqPoolFastState { .. }
+            | WalRecord::SetSignalTally { .. }
+            | WalRecord::SetHolderTally { .. }
+            | WalRecord::SetTrailingFeeEms { .. }
+            | WalRecord::RecordEpochSettlement { .. }
+            | WalRecord::UpsertVault { .. }
+            | WalRecord::ClaimStealthUtxo { .. }
+            | WalRecord::KeepStealthRemainder { .. }
+            | WalRecord::UpsertHtlc { .. }
+            | WalRecord::UpsertPayChan { .. }
+            | WalRecord::SettleCheck { .. }
+            | WalRecord::UpsertScriptVault { .. }
+            | WalRecord::UpsertSessionState { .. }
+            | WalRecord::UpsertToken { .. }
+            | WalRecord::UpsertGroupPledge { .. }
+            | WalRecord::UpsertOrderBook { .. }
+            | WalRecord::UpsertHandle { .. }
+            | WalRecord::ReleaseHandle { .. }
+            | WalRecord::UpsertLaneOrBundle { .. }
+            | WalRecord::UpsertDeedOrEndorsement { .. }
+            | WalRecord::UpsertGovOrShield { .. }
+            | WalRecord::UpsertLiquidityPool { .. }
+            | WalRecord::UpsertPriceOrFreeTransfer { .. }
+            | WalRecord::UpsertHeldFundsOrBurn { .. }
+            | WalRecord::UpsertRestrictedKey { .. }
+            | WalRecord::UpsertTradeKey { .. }
+            | WalRecord::UpsertPqPool { .. }
+            | WalRecord::RecordSpentNullifiers { .. }
+            | WalRecord::UpsertOfflineAllowance { .. }
+            | WalRecord::UpsertGuardianKey { .. }
+            | WalRecord::UpsertLimitedKeyLimits { .. }
+            | WalRecord::LimitedKeySpendNote(_)
+            | WalRecord::UpsertCancellableSend { .. }
+            | WalRecord::UpsertCopilot { .. }
+            | WalRecord::UpsertMilestonePledge { .. }
+            | WalRecord::UpsertLegacyState { .. }
+            | WalRecord::UpsertEstateEscrow { .. }
+            | WalRecord::SetKeyRecord { .. }
+            | WalRecord::UpsertVaultState { .. }
+            | WalRecord::Archive(
+                ArchiveRecord::Archive { .. }
+                | ArchiveRecord::Revive { .. }
+                | ArchiveRecord::StateSnapshot { .. },
+            )
+            | WalRecord::UpsertRecurringMandate { .. }
+            | WalRecord::SetWorkRate { .. }
+            | WalRecord::SetForwardingPhi { .. }
+            | WalRecord::SnapshotPqPool { .. }
+            | WalRecord::RecordPayoutRoot { .. }
+            | WalRecord::RecordArchivedBatchRoot { .. }
+            | WalRecord::RecordExtensionEntry { .. }
+            | WalRecord::RecordHolderTallyRoot { .. }
+            | WalRecord::UpsertSwapOffer { .. }
+            | WalRecord::RemoveSwapOffer { .. }
+            | WalRecord::SetExtensionLocked { .. }
+            | WalRecord::SetPqPoolMeta { .. }
+            | WalRecord::UpsertLiquidityPoolV2 { .. }
+            | WalRecord::SetStateBondLock { .. }
+            | WalRecord::SetCompactedLegacies { .. }
+            | WalRecord::SetEpochDifficulty { .. }
+            | WalRecord::SetLaneFeeMarket { .. }
+            | WalRecord::RestoreFinalizedTxOrder { .. }
+            | WalRecord::RecordPqPoolEraNullifiers { .. }
+            | WalRecord::SetDustSweptDripped { .. }
+            | WalRecord::SetPqPoolSunset { .. }
+            | WalRecord::SetPqPoolBackupFrontier384 { .. }
+            | WalRecord::SetRevivedAccountNonces { .. }
+            | WalRecord::ArchiveRootOnly { .. }
+            | WalRecord::ReviveRootOnly { .. }
+            | WalRecord::SetStateBondLockWithOwner { .. }
+            | WalRecord::UpsertAgentQuotaPolicy { .. }
+            | WalRecord::RecordAgentQuotaSpend { .. }
+            | WalRecord::SetHolderProposalSnapshot { .. }
+            | WalRecord::SetCrossShardLocked { .. }
+            | WalRecord::RecordHolderSignal { .. }
+            | WalRecord::SetPqPoolLiveRoot { .. }
+            | WalRecord::CompactSettledLegacy { .. }
+            | WalRecord::PruneFreeTransfersBeforeDay { .. }
+            | WalRecord::CompactRetiredEra { .. }
+            | WalRecord::SetPqPoolCleanFrontier { .. }
+            | WalRecord::AppendPqPoolFastFrozen { .. } => {}
         }
     }
     let post_payer_bal = post_balances

@@ -110,7 +110,11 @@ pub fn open(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if state.offline_allowances.contains_key(allowance_id)
         || state.spent_nullifiers.contains(allowance_id)
@@ -211,7 +215,11 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
         recipient_pubkey,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let Some(p) = OfflinePayment::decode(payment_bytes) else {
         return reject(state, Hash32::ZERO, "malformed offline payment");
@@ -430,7 +438,11 @@ pub fn share_remaining(remaining: Amount, held: &[Amount]) -> (Vec<Amount>, Amou
 /// then returns the rest to the owner.
 pub fn close(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     let NodeRpcRequest::CloseOfflineAllowance { allowance_id } = req else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let Some(mut a) = state.offline_allowances.get(allowance_id).cloned() else {
         return reject(state, *allowance_id, "offline allowance not found");

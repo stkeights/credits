@@ -98,12 +98,30 @@ pub struct InclusionProof {
 }
 
 impl InclusionProof {
-    /// `leaf_count (4) ‖ index (4) ‖ sibling count (1) ‖ siblings`.
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    /// Checked encoder returning `Err` if `siblings.len() > MAX_PROOF_DEPTH`.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        if self.siblings.len() > MAX_PROOF_DEPTH {
+            return Err("InclusionProof siblings exceed MAX_PROOF_DEPTH");
+        }
+        let sib_count =
+            u8::try_from(self.siblings.len()).map_err(|_| "InclusionProof siblings > u8::MAX")?;
         out.extend_from_slice(&self.leaf_count.to_le_bytes());
         out.extend_from_slice(&self.index.to_le_bytes());
-        out.push(self.siblings.len() as u8);
+        out.push(sib_count);
         for s in &self.siblings {
+            out.extend_from_slice(s.as_bytes());
+        }
+        Ok(())
+    }
+
+    /// `leaf_count (4) ‖ index (4) ‖ sibling count (1) ‖ siblings`. Prefer
+    /// [`Self::try_encode_into`] for untrusted inputs.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let sib_count = u8::try_from(self.siblings.len()).unwrap_or(u8::MAX);
+        out.extend_from_slice(&self.leaf_count.to_le_bytes());
+        out.extend_from_slice(&self.index.to_le_bytes());
+        out.push(sib_count);
+        for s in self.siblings.iter().take(usize::from(sib_count)) {
             out.extend_from_slice(s.as_bytes());
         }
     }
@@ -175,24 +193,38 @@ pub struct VoteBatch {
 
 impl VoteBatch {
     /// Builds a batch over `tx_ids` (1 to [`MAX_VOTE_BATCH`] ids, duplicates removed by caller).
+    ///
+    /// ```
+    /// use xcr_consensus::VoteBatch;
+    /// use xcr_primitives::Hash32;
+    ///
+    /// let tx0 = Hash32::from_bytes([0x01; 32]);
+    /// let tx1 = Hash32::from_bytes([0x02; 32]);
+    /// let batch = VoteBatch::new(vec![tx0, tx1]).expect("valid batch");
+    /// let proof = batch.proof(1).expect("proof for index 1");
+    /// assert_eq!(proof.root_for(&tx1), Some(batch.root()));
+    /// ```
     pub fn new(tx_ids: Vec<Hash32>) -> Option<Self> {
         if tx_ids.is_empty() || tx_ids.len() > MAX_VOTE_BATCH {
             return None;
         }
+        let leaf_count = u32::try_from(tx_ids.len()).ok()?;
         let mut levels = vec![tx_ids.iter().map(leaf).collect::<Vec<_>>()];
         while levels.last()?.len() > 1 {
             let prev = levels.last()?;
-            let next = prev
-                .chunks(2)
-                .map(|pair| match pair {
-                    [l, r] => node(l, r),
-                    [only] => *only,
-                    _ => unreachable!(),
-                })
-                .collect();
+            let mut next = Vec::with_capacity(prev.len().div_ceil(2));
+            let mut idx = 0usize;
+            while idx < prev.len() {
+                if idx + 1 < prev.len() {
+                    next.push(node(&prev[idx], &prev[idx + 1]));
+                } else {
+                    next.push(prev[idx]);
+                }
+                idx += 2;
+            }
             levels.push(next);
         }
-        let root = seal_root(tx_ids.len() as u32, &levels.last()?[0]);
+        let root = seal_root(leaf_count, levels.last()?.first()?);
         Some(Self {
             tx_ids,
             levels,
@@ -225,8 +257,8 @@ impl VoteBatch {
             idx /= 2;
         }
         Some(InclusionProof {
-            leaf_count: self.tx_ids.len() as u32,
-            index: index as u32,
+            leaf_count: u32::try_from(self.tx_ids.len()).ok()?,
+            index: u32::try_from(index).ok()?,
             siblings,
         })
     }
@@ -295,6 +327,7 @@ pub struct BatchVote {
 impl BatchVote {
     /// Verifies this vote for `tx_id` against `committee` and returns the validator's weight.
     /// Signatures already in `cache` are not checked again.
+    #[must_use]
     pub fn verify(
         &self,
         chain: &ChainDomain,
@@ -341,7 +374,10 @@ impl BatchVote {
             SignatureScheme::SlhDsa | SignatureScheme::SlhDsa256s => {
                 member.public_key.verify(msg.as_bytes(), &sig)
             }
-            _ => member.public_key.verify(msg.as_bytes(), &sig),
+            SignatureScheme::AccountSchnorr25519
+            | SignatureScheme::Ed25519
+            | SignatureScheme::WotsPlusMerkle
+            | SignatureScheme::HybridMultisig => member.public_key.verify(msg.as_bytes(), &sig),
         };
         if !valid {
             return None;
@@ -386,6 +422,7 @@ impl QuorumCertificate {
     /// `true` if the votes come from distinct members of `committee` (which must be the
     /// certificate's epoch), all verify for `tx_id`, and their weight reaches the quorum
     /// threshold.
+    #[must_use]
     pub fn verify(
         &self,
         chain: &ChainDomain,
@@ -410,16 +447,50 @@ impl QuorumCertificate {
         weight >= u128::from(committee.quorum_threshold())
     }
 
-    /// `epoch (8) ‖ count (2) ‖ votes`, each `validator (32) ‖ leaf_count (4) ‖ index (4) ‖
-    /// sibling count (1) ‖ siblings ‖ signature length (2) ‖ signature`.
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    /// Checked encoder returning `Err` if vote count, sibling count, or signature length violates
+    /// protocol bounds. Rolls back `out` on error.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        if self.votes.len() > MAX_CERTIFICATE_VOTES {
+            return Err("QuorumCertificate vote count exceeds MAX_CERTIFICATE_VOTES");
+        }
+        let vote_count =
+            u16::try_from(self.votes.len()).map_err(|_| "QuorumCertificate votes > u16::MAX")?;
+        let start = out.len();
         out.extend_from_slice(&self.epoch.0.to_le_bytes());
-        out.extend_from_slice(&(self.votes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&vote_count.to_le_bytes());
         for v in &self.votes {
+            if v.signature.len() > MAX_VOTE_SIGNATURE_BYTES {
+                out.truncate(start);
+                return Err("BatchVote signature exceeds MAX_VOTE_SIGNATURE_BYTES");
+            }
+            let Ok(sig_len) = u16::try_from(v.signature.len()) else {
+                out.truncate(start);
+                return Err("BatchVote signature > u16::MAX");
+            };
+            out.extend_from_slice(v.validator.as_bytes());
+            if let Err(err) = v.proof.try_encode_into(out) {
+                out.truncate(start);
+                return Err(err);
+            }
+            out.extend_from_slice(&sig_len.to_le_bytes());
+            out.extend_from_slice(&v.signature);
+        }
+        Ok(())
+    }
+
+    /// `epoch (8) ‖ count (2) ‖ votes`, each `validator (32) ‖ leaf_count (4) ‖ index (4) ‖
+    /// sibling count (1) ‖ siblings ‖ signature length (2) ‖ signature`. Prefer
+    /// [`Self::try_encode_into`] for untrusted inputs.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let vote_count = u16::try_from(self.votes.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&self.epoch.0.to_le_bytes());
+        out.extend_from_slice(&vote_count.to_le_bytes());
+        for v in self.votes.iter().take(usize::from(vote_count)) {
+            let sig_len = u16::try_from(v.signature.len()).unwrap_or(u16::MAX);
             out.extend_from_slice(v.validator.as_bytes());
             v.proof.encode_into(out);
-            out.extend_from_slice(&(v.signature.len() as u16).to_le_bytes());
-            out.extend_from_slice(&v.signature);
+            out.extend_from_slice(&sig_len.to_le_bytes());
+            out.extend_from_slice(&v.signature[..usize::from(sig_len)]);
         }
     }
 

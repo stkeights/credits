@@ -171,6 +171,7 @@ pub fn sign_escape_root_register_with_pop(
 
 /// Verifies a FORS proof-of-possession signature over [`escape_root_pop_digest`] for `escape_root`
 /// (supporting both V1 SHA-256 and V2 SHAKE256 FORS suites, `08 HIGH-07`).
+#[must_use]
 pub fn verify_escape_root_pop(
     chain: &ChainDomain,
     account: &Address,

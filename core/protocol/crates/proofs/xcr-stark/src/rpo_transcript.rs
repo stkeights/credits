@@ -131,7 +131,7 @@ impl RpoTranscript {
     }
 
     /// Squeezes a single base-field element directly from the sponge rate (no rejection sampling).
-    pub fn draw_fp(&mut self) -> Fp {
+    pub(crate) fn draw_fp(&mut self) -> Fp {
         if self.squeeze_pos >= RATE_WIDTH {
             rpo::permute(&mut self.state);
             self.squeeze_pos = 0;
@@ -142,12 +142,12 @@ impl RpoTranscript {
     }
 
     /// Squeezes a cubic extension element (3 consecutive base-field elements).
-    pub fn draw_fp3(&mut self) -> Fp3 {
+    pub(crate) fn draw_fp3(&mut self) -> Fp3 {
         Fp3::new(self.draw_fp(), self.draw_fp(), self.draw_fp())
     }
 
     /// Extracts the low `log2(bound)` bits of a squeezed base-field element (`bound` power of two).
-    pub fn draw_index(&mut self, bound: usize) -> usize {
+    pub(crate) fn draw_index(&mut self, bound: usize) -> usize {
         debug_assert!(bound.is_power_of_two());
         (self.draw_fp().value() as usize) & (bound - 1)
     }
@@ -185,6 +185,7 @@ impl RpoTranscript {
     }
 
     /// Checks a proof-of-work nonce and absorbs it as a single field element.
+    #[must_use]
     pub fn check_pow(&mut self, nonce: u64, bits: u32) -> bool {
         let ok = self.pow_ok(nonce, bits);
         if let Some(nonce_fp) = Fp::from_canonical(nonce) {

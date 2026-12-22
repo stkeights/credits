@@ -989,7 +989,8 @@ impl CompactSealedComputeWindow {
         out.extend_from_slice(&self.window_epochs.to_le_bytes());
         out.extend_from_slice(&self.first_epoch.unwrap_or(0).to_le_bytes());
         out.extend_from_slice(&self.last_epoch.unwrap_or(0).to_le_bytes());
-        out.extend_from_slice(&(self.buckets.len() as u16).to_le_bytes());
+        let bucket_count = u16::try_from(self.buckets.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&bucket_count.to_le_bytes());
         for (&idx, bucket) in &self.buckets {
             out.extend_from_slice(&idx.to_le_bytes());
             out.extend_from_slice(&bucket.epoch.to_le_bytes());
@@ -1008,7 +1009,8 @@ impl CompactSealedComputeWindow {
         }
         if !self.author_buckets.is_empty() {
             out.extend_from_slice(&COMPACT_COMPUTE_WINDOW_AUTHOR_MAGIC);
-            out.extend_from_slice(&(self.author_buckets.len() as u16).to_le_bytes());
+            let ab_count = u16::try_from(self.author_buckets.len()).unwrap_or(u16::MAX);
+            out.extend_from_slice(&ab_count.to_le_bytes());
             for (&idx, ab) in &self.author_buckets {
                 out.extend_from_slice(&idx.to_le_bytes());
                 out.extend_from_slice(&ab.total_work.to_le_bytes());
@@ -1736,6 +1738,7 @@ impl ReleaseBuildSignal {
         )
     }
 
+    #[must_use]
     pub fn verify(&self) -> bool {
         is_agile_pq_scheme(self.signer.scheme)
             && is_valid_self_contained_agile_sig_bytes(&self.signature)

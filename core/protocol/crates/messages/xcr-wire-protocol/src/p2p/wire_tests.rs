@@ -215,9 +215,19 @@ fn every_message_round_trips_and_survives_corruption() {
                 let again = accepted.encode_unchecked();
                 assert_eq!(
                     P2pMessage::decode(&again),
-                    Some(accepted),
+                    Some(accepted.clone()),
                     "unstable: {name}"
                 );
+                // Canonical non-malleability (`encode(decode(m)) == m`), exempting ONLY
+                // forward-compatible `P2pMessage::Hello` which ignores trailing future fields.
+                let is_hello_forward_compat =
+                    matches!(accepted, P2pMessage::Hello { .. }) && m.len() > again.len();
+                if !is_hello_forward_compat {
+                    assert_eq!(
+                        again, m,
+                        "non-canonical / malleable P2pMessage decode for {name}"
+                    );
+                }
             }
             probed += 1;
         }
@@ -250,6 +260,11 @@ fn every_sync_item_round_trips_and_survives_corruption() {
                     SyncItem::decode_framed(&again, &mut 0),
                     Some(accepted),
                     "unstable: {name}"
+                );
+                assert_eq!(
+                    again,
+                    &m[..pos],
+                    "non-canonical / malleable SyncItem decode for {name}"
                 );
             }
             probed += 1;

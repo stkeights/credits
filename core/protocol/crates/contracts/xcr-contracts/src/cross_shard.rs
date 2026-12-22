@@ -134,8 +134,15 @@ impl CrossShardReceipt {
     /// Encodes `self` into canonical bytes (`ENCODED_LEN = 164`).
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(Self::ENCODED_LEN);
-        self.encode_into(&mut out)
-            .expect("fixed-size CrossShardReceipt always encodes");
+        U16.put(&self.source_shard, &mut out);
+        U16.put(&self.dest_shard, &mut out);
+        U64.put(&self.source_epoch, &mut out);
+        U64.put(&self.sequence, &mut out);
+        Addr.put(&self.sender, &mut out);
+        Addr.put(&self.recipient, &mut out);
+        Hash.put(&self.asset_id, &mut out);
+        Amt.put(&self.amount, &mut out);
+        Hash.put(&self.payload_hash, &mut out);
         out
     }
 
@@ -206,9 +213,11 @@ impl CrossShardReceiptProof {
         if self.siblings.len() > MAX_RECEIPT_PROOF_DEPTH {
             return None;
         }
-        let mut out = Vec::with_capacity(5 + self.siblings.len() * 32);
+        let depth = u8::try_from(self.siblings.len()).ok()?;
+        let mut out =
+            Vec::with_capacity(5usize.saturating_add(self.siblings.len().saturating_mul(32)));
         out.extend_from_slice(&self.leaf_index.to_le_bytes());
-        out.push(self.siblings.len() as u8);
+        out.push(depth);
         for s in &self.siblings {
             out.extend_from_slice(s.as_bytes());
         }
@@ -359,6 +368,7 @@ pub fn build_cross_shard_receipt_proof(
 /// Verifies a [`CrossShardReceiptProof`] demonstrating that `receipt` is included in
 /// `expected_root`. Rejects proofs exceeding [`MAX_RECEIPT_PROOF_DEPTH`] or carrying out-of-range
 /// `leaf_index` bits.
+#[must_use]
 pub fn verify_cross_shard_receipt_proof(
     receipt: &CrossShardReceipt,
     proof: &CrossShardReceiptProof,

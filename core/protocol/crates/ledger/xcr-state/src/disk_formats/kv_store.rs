@@ -394,14 +394,14 @@ fn decode_kv_record_cursor(cursor: &mut SliceCursor<'_>) -> Result<KvEntry, Disk
 
 /// Decodes one KV `Put`/`Delete` record starting at `*pos`, advancing `*pos` on success.
 pub fn decode_kv_record(bytes: &[u8], pos: &mut usize) -> Result<KvEntry, DiskFormatError> {
-    if *pos > bytes.len() {
-        return Err(DiskFormatError::InvalidData(
-            "unexpected end of encoded buffer",
-        ));
-    }
-    let mut cursor = SliceCursor::new(&bytes[*pos..]);
+    let slice = bytes.get(*pos..).ok_or(DiskFormatError::InvalidData(
+        "unexpected end of encoded buffer",
+    ))?;
+    let mut cursor = SliceCursor::new(slice);
     let entry = decode_kv_record_cursor(&mut cursor)?;
-    *pos += cursor.pos;
+    *pos = pos
+        .checked_add(cursor.pos)
+        .ok_or(DiskFormatError::InvalidData("KV record offset overflow"))?;
     Ok(entry)
 }
 
@@ -445,28 +445,27 @@ pub fn decode_kv_wal_payload(payload: &[u8]) -> Result<Vec<KvEntry>, DiskFormatE
 /// frame begins inside the slice, distinguishing mid-file `payload_len` corruption from a genuine
 /// truncated tail.
 pub fn kv_wal_has_valid_frame_in_tail(tail_after_first_byte: &[u8]) -> bool {
-    if tail_after_first_byte.len() < KV_WAL_FRAME_HEADER_BYTES {
+    let Some(last_start) = tail_after_first_byte
+        .len()
+        .checked_sub(KV_WAL_FRAME_HEADER_BYTES)
+    else {
         return false;
-    }
-    let last_start = tail_after_first_byte.len() - KV_WAL_FRAME_HEADER_BYTES;
+    };
     for i in 0..=last_start {
-        let payload_len = u32::from_le_bytes([
-            tail_after_first_byte[i],
-            tail_after_first_byte[i + 1],
-            tail_after_first_byte[i + 2],
-            tail_after_first_byte[i + 3],
-        ]);
-        let Some(end) = i
-            .checked_add(KV_WAL_FRAME_HEADER_BYTES)
-            .and_then(|v| v.checked_add(payload_len as usize))
-        else {
+        let Some(hdr_end) = i.checked_add(KV_WAL_FRAME_HEADER_BYTES) else {
+            break;
+        };
+        let Some(hdr) = tail_after_first_byte.get(i..hdr_end) else {
+            break;
+        };
+        let payload_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let Some(end) = hdr_end.checked_add(payload_len as usize) else {
             continue;
         };
-        if end > tail_after_first_byte.len() {
+        let Some(payload) = tail_after_first_byte.get(hdr_end..end) else {
             continue;
-        }
-        let stored_checksum = &tail_after_first_byte[i + 4..i + KV_WAL_FRAME_HEADER_BYTES];
-        let payload = &tail_after_first_byte[i + KV_WAL_FRAME_HEADER_BYTES..end];
+        };
+        let stored_checksum = &hdr[4..KV_WAL_FRAME_HEADER_BYTES];
         if stored_checksum == kv_wal_frame_checksum(payload_len, payload) {
             return true;
         }
@@ -496,20 +495,22 @@ pub fn replay_kv_wal_bytes(
     let mut offset = KV_WAL_MAGIC.len();
     let mut truncated = false;
     while offset < raw.len() {
-        if raw.len() - offset < KV_WAL_FRAME_HEADER_BYTES {
+        let Some(hdr_end) = offset.checked_add(KV_WAL_FRAME_HEADER_BYTES) else {
             truncated = true;
             break;
-        }
-        let hdr = &raw[offset..offset + KV_WAL_FRAME_HEADER_BYTES];
+        };
+        let Some(hdr) = raw.get(offset..hdr_end) else {
+            truncated = true;
+            break;
+        };
         let payload_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-        let frame_end = offset
-            .checked_add(KV_WAL_FRAME_HEADER_BYTES)
-            .and_then(|v| v.checked_add(payload_len as usize));
+        let frame_end = hdr_end.checked_add(payload_len as usize);
         let Some(frame_end) = frame_end.filter(|&end| end <= raw.len()) else {
-            let remaining = (raw.len() - offset) as u64;
+            let remaining = raw.len().saturating_sub(offset) as u64;
             if remaining > 1
                 && remaining <= KV_MAX_TAIL_SCAN_BYTES
-                && kv_wal_has_valid_frame_in_tail(&raw[offset + 1..])
+                && let Some(tail) = offset.checked_add(1).and_then(|s| raw.get(s..))
+                && kv_wal_has_valid_frame_in_tail(tail)
             {
                 return Err(DiskFormatError::InvalidData(
                     "corrupt mid-file WAL frame length",
@@ -518,7 +519,10 @@ pub fn replay_kv_wal_bytes(
             truncated = true;
             break;
         };
-        let payload = &raw[offset + KV_WAL_FRAME_HEADER_BYTES..frame_end];
+        let Some(payload) = raw.get(hdr_end..frame_end) else {
+            truncated = true;
+            break;
+        };
         let expected = kv_wal_frame_checksum(payload_len, payload);
         if hdr[4..KV_WAL_FRAME_HEADER_BYTES] != expected {
             if frame_end < raw.len() {

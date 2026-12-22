@@ -35,6 +35,8 @@
 //! Tests for [`crate::seal_chain`]: a node that catches up adopts a peer's chain and ledger only
 //! when certified seals prove them (audit finding XCR-04).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::collections::BTreeMap;
 
 use xcr_consensus::{

@@ -62,11 +62,13 @@ impl SealProposal {
     }
 
     /// `true` if the proposer is a member of `committee` and signed this proposal.
+    #[must_use]
     pub fn verify_signature(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> bool {
         self.verify_signature_cached(chain, committee, None)
     }
 
     /// [`Self::verify_signature`] with an optional [`xcr_crypto::PreparedKeyCache`].
+    #[must_use]
     pub fn verify_signature_cached(
         &self,
         chain: &ChainDomain,
@@ -84,17 +86,38 @@ impl SealProposal {
             .is_some()
     }
 
-    /// `epoch (8) ‖ round (4) ‖ has valid round (1) ‖ valid round (4) ‖ seal id (32) ‖
-    /// proposer (32) ‖ signature length (2) ‖ signature`.
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    /// Checked wire encoder returning `Err` if `signature` violates [`MAX_SEAL_SIGNATURE_BYTES`]
+    /// or overflows `u16`.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        if self.signature.is_empty() || self.signature.len() > MAX_SEAL_SIGNATURE_BYTES {
+            return Err("SealProposal signature length out of bounds");
+        }
+        let sig_len =
+            u16::try_from(self.signature.len()).map_err(|_| "SealProposal signature > u16::MAX")?;
         out.extend_from_slice(&self.epoch.0.to_le_bytes());
         out.extend_from_slice(&self.round.to_le_bytes());
         out.push(u8::from(self.valid_round.is_some()));
         out.extend_from_slice(&self.valid_round.unwrap_or(0).to_le_bytes());
         out.extend_from_slice(self.seal_id.as_bytes());
         out.extend_from_slice(self.proposer.as_bytes());
-        out.extend_from_slice(&(self.signature.len() as u16).to_le_bytes());
+        out.extend_from_slice(&sig_len.to_le_bytes());
         out.extend_from_slice(&self.signature);
+        Ok(())
+    }
+
+    /// `epoch (8) ‖ round (4) ‖ has valid round (1) ‖ valid round (4) ‖ seal id (32) ‖
+    /// proposer (32) ‖ signature length (2) ‖ signature`. Prefer [`Self::try_encode_into`] for
+    /// untrusted inputs.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let sig_len = u16::try_from(self.signature.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&self.epoch.0.to_le_bytes());
+        out.extend_from_slice(&self.round.to_le_bytes());
+        out.push(u8::from(self.valid_round.is_some()));
+        out.extend_from_slice(&self.valid_round.unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(self.seal_id.as_bytes());
+        out.extend_from_slice(self.proposer.as_bytes());
+        out.extend_from_slice(&sig_len.to_le_bytes());
+        out.extend_from_slice(&self.signature[..usize::from(sig_len)]);
     }
 
     pub fn encoded_len(&self) -> usize {
@@ -181,11 +204,13 @@ impl SealVote {
     }
 
     /// The validator's weight if it is a member of `committee` and signed this vote.
+    #[must_use]
     pub fn verify(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> Option<u64> {
         self.verify_cached(chain, committee, None)
     }
 
     /// [`Self::verify`] with an optional [`xcr_crypto::PreparedKeyCache`].
+    #[must_use]
     pub fn verify_cached(
         &self,
         chain: &ChainDomain,
@@ -207,18 +232,50 @@ impl SealVote {
         )
     }
 
-    /// Plain V1 wire layout (byte-identical when `reported_unix` and `wide_state_commitment` are `None`):
-    /// `epoch (8) ‖ round (4) ‖ kind (1) ‖ has seal id (1) ‖ seal id (32) ‖ state root (32) ‖
-    /// validator (32) ‖ signature length (2) ‖ signature`.
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    /// Checked V1 wire encoder returning `Err` if `signature` violates [`MAX_SEAL_SIGNATURE_BYTES`]
+    /// or overflows `u16`.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        if self.signature.is_empty() || self.signature.len() > MAX_SEAL_SIGNATURE_BYTES {
+            return Err("SealVote signature length out of bounds");
+        }
+        let sig_len =
+            u16::try_from(self.signature.len()).map_err(|_| "SealVote signature > u16::MAX")?;
         out.extend_from_slice(&self.epoch.0.to_le_bytes());
         out.extend_from_slice(&self.round.to_le_bytes());
         out.push(self.kind as u8);
         encode_optional_id(self.seal_id.as_ref(), out);
         out.extend_from_slice(self.state_root.as_bytes());
         out.extend_from_slice(self.validator.as_bytes());
-        out.extend_from_slice(&(self.signature.len() as u16).to_le_bytes());
+        out.extend_from_slice(&sig_len.to_le_bytes());
         out.extend_from_slice(&self.signature);
+        Ok(())
+    }
+
+    /// Checked extended V2 wire encoder returning `Err` on invalid signature length or forbidden
+    /// `V1_256` wide commitment tag.
+    pub fn try_encode_extended_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        if matches!(self.wide_state_commitment, Some(StateCommitment::V1_256(_))) {
+            return Err("SealVote wide_state_commitment cannot use V1_256 tag");
+        }
+        self.try_encode_into(out)?;
+        encode_ext_tail(self.reported_unix, self.wide_state_commitment, out);
+        Ok(())
+    }
+
+    /// Plain V1 wire layout (byte-identical when `reported_unix` and `wide_state_commitment` are `None`):
+    /// `epoch (8) ‖ round (4) ‖ kind (1) ‖ has seal id (1) ‖ seal id (32) ‖ state root (32) ‖
+    /// validator (32) ‖ signature length (2) ‖ signature`. Prefer [`Self::try_encode_into`] for
+    /// untrusted inputs.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let sig_len = u16::try_from(self.signature.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&self.epoch.0.to_le_bytes());
+        out.extend_from_slice(&self.round.to_le_bytes());
+        out.push(self.kind as u8);
+        encode_optional_id(self.seal_id.as_ref(), out);
+        out.extend_from_slice(self.state_root.as_bytes());
+        out.extend_from_slice(self.validator.as_bytes());
+        out.extend_from_slice(&sig_len.to_le_bytes());
+        out.extend_from_slice(&self.signature[..usize::from(sig_len)]);
     }
 
     pub fn encoded_len(&self) -> usize {
@@ -308,11 +365,13 @@ impl SealCertificate {
     /// committee of the certificate's epoch), every signature verifies (under V2 when both
     /// optional extensions are `None`, or under [`VOTE_TAG_V3`] otherwise), and the signers'
     /// weight reaches [`QuorumCommittee::quorum_threshold`].
+    #[must_use]
     pub fn verify(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> bool {
         self.verify_cached(chain, committee, None)
     }
 
     /// [`Self::verify`] with an optional [`xcr_crypto::PreparedKeyCache`].
+    #[must_use]
     pub fn verify_cached(
         &self,
         chain: &ChainDomain,
@@ -362,6 +421,7 @@ impl SealCertificate {
 
     /// [`Self::verify`] together with protocol-rule policy checks for median-clock samples
     /// and state-commitment digest width (policy is checked *before* ML-DSA-65 verification).
+    #[must_use]
     pub fn verify_with_policy(
         &self,
         chain: &ChainDomain,
@@ -501,16 +561,52 @@ impl SealCertificate {
     /// `ext_flags` is a bitmask: `0x00` = neither (byte-identical to V1), `0x01` = `reported_unix`
     /// follows, `0x02` = `wide_state_commitment` (`V2_384` tag 2 or `V3_512` tag 3) follows,
     /// `0x03` = both follow in order. Any bit `> 0x03` or `V1_256` tag is rejected on decode.
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    /// Checked encoder returning `Err` if precommit count, any signature length, or any wide
+    /// commitment tag violates protocol bounds. Rolls back `out` on error.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        if self.precommits.is_empty() || self.precommits.len() > crate::COMMITTEE_DECODE_BOUND {
+            return Err("SealCertificate precommit count out of bounds");
+        }
+        let count = u16::try_from(self.precommits.len())
+            .map_err(|_| "SealCertificate precommits > u16::MAX")?;
+        let start = out.len();
         out.extend_from_slice(&self.epoch.0.to_le_bytes());
         out.extend_from_slice(&self.round.to_le_bytes());
         out.extend_from_slice(self.seal_id.as_bytes());
-        out.extend_from_slice(&(self.precommits.len() as u16).to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
         for p in &self.precommits {
+            if p.signature.is_empty()
+                || p.signature.len() > MAX_SEAL_SIGNATURE_BYTES
+                || matches!(p.wide_state_commitment, Some(StateCommitment::V1_256(_)))
+            {
+                out.truncate(start);
+                return Err("SealPrecommit violates bounds or commitment tag");
+            }
+            let Ok(sig_len) = u16::try_from(p.signature.len()) else {
+                out.truncate(start);
+                return Err("SealPrecommit signature > u16::MAX");
+            };
             out.extend_from_slice(p.validator.as_bytes());
             out.extend_from_slice(p.state_root.as_bytes());
-            out.extend_from_slice(&(p.signature.len() as u16).to_le_bytes());
+            out.extend_from_slice(&sig_len.to_le_bytes());
             out.extend_from_slice(&p.signature);
+            encode_ext_tail(p.reported_unix, p.wide_state_commitment, out);
+        }
+        Ok(())
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let count = u16::try_from(self.precommits.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&self.epoch.0.to_le_bytes());
+        out.extend_from_slice(&self.round.to_le_bytes());
+        out.extend_from_slice(self.seal_id.as_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        for p in self.precommits.iter().take(usize::from(count)) {
+            let sig_len = u16::try_from(p.signature.len()).unwrap_or(u16::MAX);
+            out.extend_from_slice(p.validator.as_bytes());
+            out.extend_from_slice(p.state_root.as_bytes());
+            out.extend_from_slice(&sig_len.to_le_bytes());
+            out.extend_from_slice(&p.signature[..usize::from(sig_len)]);
             encode_ext_tail(p.reported_unix, p.wide_state_commitment, out);
         }
     }
@@ -586,10 +682,12 @@ pub struct PolkaCertificate {
 }
 
 impl PolkaCertificate {
+    #[must_use]
     pub fn verify(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> bool {
         self.verify_cached(chain, committee, None)
     }
 
+    #[must_use]
     pub fn verify_cached(
         &self,
         chain: &ChainDomain,
@@ -634,16 +732,52 @@ impl PolkaCertificate {
         weight >= u128::from(committee.quorum_threshold())
     }
 
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    /// Checked encoder returning `Err` if prevote count, any signature length, or any wide
+    /// commitment tag violates protocol bounds. Rolls back `out` on error.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        if self.prevotes.is_empty() || self.prevotes.len() > crate::COMMITTEE_DECODE_BOUND {
+            return Err("PolkaCertificate prevote count out of bounds");
+        }
+        let count = u16::try_from(self.prevotes.len())
+            .map_err(|_| "PolkaCertificate prevotes > u16::MAX")?;
+        let start = out.len();
         out.extend_from_slice(&self.epoch.0.to_le_bytes());
         out.extend_from_slice(&self.round.to_le_bytes());
         out.extend_from_slice(self.seal_id.as_bytes());
-        out.extend_from_slice(&(self.prevotes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
         for p in &self.prevotes {
+            if p.signature.is_empty()
+                || p.signature.len() > MAX_SEAL_SIGNATURE_BYTES
+                || matches!(p.wide_state_commitment, Some(StateCommitment::V1_256(_)))
+            {
+                out.truncate(start);
+                return Err("SealPolkaVote violates bounds or commitment tag");
+            }
+            let Ok(sig_len) = u16::try_from(p.signature.len()) else {
+                out.truncate(start);
+                return Err("SealPolkaVote signature > u16::MAX");
+            };
             out.extend_from_slice(p.validator.as_bytes());
             out.extend_from_slice(p.state_root.as_bytes());
-            out.extend_from_slice(&(p.signature.len() as u16).to_le_bytes());
+            out.extend_from_slice(&sig_len.to_le_bytes());
             out.extend_from_slice(&p.signature);
+            encode_ext_tail(p.reported_unix, p.wide_state_commitment, out);
+        }
+        Ok(())
+    }
+
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let count = u16::try_from(self.prevotes.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&self.epoch.0.to_le_bytes());
+        out.extend_from_slice(&self.round.to_le_bytes());
+        out.extend_from_slice(self.seal_id.as_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        for p in self.prevotes.iter().take(usize::from(count)) {
+            let sig_len = u16::try_from(p.signature.len()).unwrap_or(u16::MAX);
+            out.extend_from_slice(p.validator.as_bytes());
+            out.extend_from_slice(p.state_root.as_bytes());
+            out.extend_from_slice(&sig_len.to_le_bytes());
+            out.extend_from_slice(&p.signature[..usize::from(sig_len)]);
             encode_ext_tail(p.reported_unix, p.wide_state_commitment, out);
         }
     }
@@ -712,6 +846,7 @@ pub enum SealEquivocation {
 
 impl SealEquivocation {
     /// The faulty member, if both messages verify against `committee` and really conflict.
+    #[must_use]
     pub fn verify(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> Option<Address> {
         match self {
             Self::Proposal { first, second } => {

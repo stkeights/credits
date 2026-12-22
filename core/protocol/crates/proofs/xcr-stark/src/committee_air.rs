@@ -265,10 +265,27 @@ pub struct CommitteeQuorumChunkProof {
 }
 
 impl CommitteeQuorumChunkProof {
+    /// Fallibly serializes canonically into bytes, returning `None` if `proof_bytes.len()`
+    /// exceeds `u32::MAX`.
+    #[must_use]
+    pub fn try_to_bytes(&self) -> Option<Vec<u8>> {
+        let len = u32::try_from(self.proof_bytes.len()).ok()?;
+        let cap = COMMITTEE_QUORUM_CHUNK_STATEMENT_BYTES
+            .checked_add(1)?
+            .checked_add(4)?
+            .checked_add(self.proof_bytes.len())?;
+        let mut out = Vec::with_capacity(cap);
+        out.extend_from_slice(&self.statement.to_bytes());
+        out.push(self.outer_suite);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&self.proof_bytes);
+        Some(out)
+    }
+
     /// Serializes canonically into bytes.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let len = u32::try_from(self.proof_bytes.len()).expect("layer-0 proof fits in u32");
+        let len = u32::try_from(self.proof_bytes.len()).unwrap_or(u32::MAX);
         let mut out = Vec::with_capacity(
             COMMITTEE_QUORUM_CHUNK_STATEMENT_BYTES + 1 + 4 + self.proof_bytes.len(),
         );
@@ -983,6 +1000,8 @@ impl CommitteeQuorumLayer0Air {
     }
 }
 
+impl crate::__sealed::Sealed for CommitteeQuorumLayer0Air {}
+
 impl Air for CommitteeQuorumLayer0Air {
     fn id(&self) -> &'static str {
         COMMITTEE_L0_AIR_ID
@@ -1652,7 +1671,11 @@ pub fn prove_committee_quorum_chunk(
         PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 => {
             prove_384(&air, &trace, outer_params, seed)?.to_bytes()
         }
-        _ => unreachable!(),
+        _ => {
+            return Err(StarkError::InvalidParams(
+                "outer_suite must be 0x01 (SHA-256) or 0x02 (SHA3-384)",
+            ));
+        }
     };
     Ok(CommitteeQuorumChunkProof {
         statement: *statement,

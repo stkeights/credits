@@ -109,7 +109,11 @@ pub fn create(
         sig,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let now_unix = ctx.now_unix;
     let id = *send_id;
@@ -218,7 +222,11 @@ pub fn cancel(
         sig,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let cancel_id = cancellable_send_cancel_id(chain, send_id, sender);
     if state.spent_nullifiers.contains(&cancel_id) {

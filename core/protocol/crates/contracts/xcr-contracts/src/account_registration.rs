@@ -90,6 +90,7 @@ pub fn sign_account_registration_with_key(
 }
 
 /// Whether `signature` is `public_key`'s registration of its own Account at `address`.
+#[must_use]
 pub fn verify_account_registration(
     chain: &ChainDomain,
     address: &Address,

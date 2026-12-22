@@ -1203,6 +1203,7 @@ impl LedgerState {
     /// Applies `account_updates` and `fee_burned` atomically: checks [`Self::can_burn`] BEFORE
     /// mutating any account balance whenever supply tracking or a supply floor is active
     /// (`06 HIGH-05`), returning `false` with zero mutations if the burn would fail.
+    #[must_use]
     pub fn apply_account_and_burn_updates_checked(
         &mut self,
         account_updates: Vec<(Address, Amount)>,
@@ -1242,10 +1243,7 @@ impl LedgerState {
                 }
             }
         }
-        if enforce_burn && !self.apply_burn(active_epoch, fee_burned) {
-            unreachable!("burn preconditions were verified before mutation");
-        }
-        true
+        !enforce_burn || self.apply_burn(active_epoch, fee_burned)
     }
 }
 

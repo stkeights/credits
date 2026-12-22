@@ -121,7 +121,13 @@ pub fn lane_pay(
             not_before_unix: Some(*not_before_unix),
             signature_bytes,
         },
-        _ => unreachable!("dispatched by request type"),
+        _ => {
+            return reject(
+                state,
+                xcr_primitives::Hash32::ZERO,
+                "unexpected request variant",
+            );
+        }
     };
     settle_lane_pay(chain, req, &pay, state, ctx)
 }

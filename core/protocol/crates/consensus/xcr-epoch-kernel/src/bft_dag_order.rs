@@ -129,6 +129,19 @@ pub fn flatten_certified_ops(
 /// 3. Every op in the first `min(runnable_certified_ops.len(), MAX_SEAL_OPS)` runnable certified
 ///    ops (in canonical `certified_ops` order) MUST appear in `proposed_ops`, regardless of whether
 ///    uncertified ops pad `proposed_ops` up to `MAX_SEAL_OPS` (`[C-06]` anti-censorship property).
+///
+/// ```
+/// use std::collections::BTreeSet;
+/// use xcr_epoch_kernel::verify_certified_op_order;
+/// use xcr_primitives::Hash32;
+///
+/// let a = Hash32::from_bytes([0x01; 32]);
+/// let b = Hash32::from_bytes([0x02; 32]);
+/// let runnable: BTreeSet<Hash32> = [a, b].into_iter().collect();
+/// assert!(verify_certified_op_order(&[a, b], &[a, b], &runnable));
+/// assert!(!verify_certified_op_order(&[b, a], &[a, b], &runnable));
+/// ```
+#[must_use]
 pub fn verify_certified_op_order(
     proposed_ops: &[Hash32],
     certified_ops: &[Hash32],
@@ -202,6 +215,7 @@ pub fn verify_certified_op_order(
 
 /// Verifies a single certified BFT DAG wave batch against `expected_epoch`, `chain`, and
 /// `committee`: enforces wave/op bounds, `batch_digest` binding, and quorum signature threshold.
+#[must_use]
 pub fn verify_certified_wave(
     expected_epoch: EpochId,
     chain: &ChainDomain,
@@ -223,6 +237,7 @@ pub fn verify_certified_wave(
 }
 
 /// Checks whether a claimed [`SealDagOrderRef`] satisfies canonical protocol bounds.
+#[must_use]
 pub const fn is_valid_dag_order_ref_bounds(claimed_ref: &SealDagOrderRef) -> bool {
     claimed_ref.wave_count > 0
         && (claimed_ref.wave_count as u64) <= MAX_DAG_WAVES_PER_EPOCH
@@ -254,6 +269,7 @@ pub enum DagOrderRefCheck {
 }
 
 /// Pure validation of `reserves.dag_batches` against `certified_waves` for `epoch`.
+#[must_use]
 pub fn check_seal_dag_order_ref(
     dag_ordering_active: bool,
     epoch: EpochId,
@@ -299,6 +315,7 @@ pub fn check_seal_dag_order_ref(
 ///
 /// Returns `None` when valid, `Some(Verdict::AwaitingOps)` when waiting on waves or op bodies, or
 /// `Some(Verdict::Invalid)` on any ordering/omission/commitment violation.
+#[must_use]
 pub fn judge_seal_dag_order_pure(
     dag_ordering_active: bool,
     epoch: EpochId,

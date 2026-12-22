@@ -224,6 +224,50 @@ wire_table! {
     26 | 44 | 62 => [Hello, GenesisSeal, SealPoolSpends] via super::message_special,
 }
 
+const SPECIAL_P2P_TAGS: [u8; 3] = [26, 44, 62];
+
+const _: () = {
+    let mut i = 0;
+    while i < TAGS.len() {
+        let tag = TAGS[i].0;
+        let mut j = i + 1;
+        while j < TAGS.len() {
+            assert!(TAGS[j].0 != tag, "duplicate active P2pMessage tag");
+            j += 1;
+        }
+        let mut s = 0;
+        while s < SPECIAL_P2P_TAGS.len() {
+            assert!(
+                SPECIAL_P2P_TAGS[s] != tag,
+                "active table tag overlaps special P2pMessage tag"
+            );
+            s += 1;
+        }
+        let mut r = 0;
+        while r < RETIRED_P2P_TAGS.len() {
+            assert!(
+                RETIRED_P2P_TAGS[r] != tag,
+                "active P2pMessage tag overlaps RETIRED_P2P_TAGS"
+            );
+            r += 1;
+        }
+        i += 1;
+    }
+    let mut s = 0;
+    while s < SPECIAL_P2P_TAGS.len() {
+        let tag = SPECIAL_P2P_TAGS[s];
+        let mut r = 0;
+        while r < RETIRED_P2P_TAGS.len() {
+            assert!(
+                RETIRED_P2P_TAGS[r] != tag,
+                "special P2pMessage tag overlaps RETIRED_P2P_TAGS"
+            );
+            r += 1;
+        }
+        s += 1;
+    }
+};
+
 impl P2pMessage {
     /// Wraps `vote` as V1 [`Self::SealVote`] (tag 41) when both optional extensions are `None`,
     /// or [`Self::SealVoteV2`] (tag 67) when `reported_unix` or `wide_state_commitment` is `Some`.
@@ -268,6 +312,17 @@ impl P2pMessage {
 
     /// Fallible wire encoder returning [`WireError`] instead of panicking when any field
     /// violates its wire bounds.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xcr_primitives::Address;
+    /// use xcr_wire_protocol::p2p::P2pMessage;
+    ///
+    /// let msg = P2pMessage::DiscoverPing { target: Address::from_bytes([0x11; 32]) };
+    /// let wire = msg.try_encode().unwrap();
+    /// assert_eq!(P2pMessage::decode(&wire), Some(msg));
+    /// ```
     pub fn try_encode(&self) -> Result<Vec<u8>, WireError> {
         try_encode(self)
     }

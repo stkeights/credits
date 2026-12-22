@@ -527,8 +527,16 @@ impl Neg for QM31 {
 
 /// Trait shared across [`M31`], [`CM31`], and [`QM31`] so [`M31Air`] constraints evaluate
 /// uniformly over base, domain, and quartic extension elements.
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::M31 {}
+    impl Sealed for super::CM31 {}
+    impl Sealed for super::QM31 {}
+}
+
 pub trait M31FieldElement:
-    Copy
+    sealed::Sealed
+    + Copy
     + Clone
     + Debug
     + PartialEq
@@ -835,9 +843,11 @@ fn eval_qm31(coeffs: &[QM31], x: QM31) -> QM31 {
 #[must_use]
 pub fn shake256_384(tag: &str, parts: &[&[u8]]) -> DigestShake384 {
     let mut s = Shake256::new();
-    s.update(&(tag.len() as u32).to_le_bytes());
+    let tag_len = u32::try_from(tag.len()).unwrap_or(u32::MAX);
+    let parts_len = u32::try_from(parts.len()).unwrap_or(u32::MAX);
+    s.update(&tag_len.to_le_bytes());
     s.update(tag.as_bytes());
-    s.update(&(parts.len() as u32).to_le_bytes());
+    s.update(&parts_len.to_le_bytes());
     for part in parts {
         s.update(&(part.len() as u64).to_le_bytes());
         s.update(part);
@@ -861,14 +871,17 @@ pub struct Shake256MerkleTree {
 }
 
 impl Shake256MerkleTree {
-    pub fn new(leaves: Vec<DigestShake384>) -> Self {
-        assert!(
-            leaves.len().is_power_of_two(),
-            "SHAKE256 Merkle leaf count must be a power of two"
-        );
+    /// Fallibly builds a `SHAKE256-384` Merkle tree, returning `None` if `leaves.len()` is not
+    /// a power of two.
+    pub fn try_new(leaves: Vec<DigestShake384>) -> Option<Self> {
+        if !leaves.len().is_power_of_two() {
+            return None;
+        }
         let mut layers = vec![leaves];
-        while layers.last().expect("non-empty").len() > 1 {
-            let prev = layers.last().expect("non-empty");
+        while let Some(prev) = layers.last() {
+            if prev.len() <= 1 {
+                break;
+            }
             let next = prev
                 .as_chunks::<2>()
                 .0
@@ -877,11 +890,20 @@ impl Shake256MerkleTree {
                 .collect();
             layers.push(next);
         }
-        Self { layers }
+        Some(Self { layers })
+    }
+
+    pub fn new(leaves: Vec<DigestShake384>) -> Self {
+        #[allow(clippy::expect_used)]
+        // FAIL-CLOSED: infallible-signature public API; fallible callers use try_new.
+        Self::try_new(leaves).expect("SHAKE256 Merkle leaf count must be a power of two")
     }
 
     pub fn root(&self) -> DigestShake384 {
-        self.layers.last().expect("non-empty")[0]
+        self.layers
+            .last()
+            .and_then(|l| l.first().copied())
+            .unwrap_or([0u8; 48])
     }
 
     /// Deduplicated batch authentication path for sorted, distinct leaf indices.
@@ -907,16 +929,19 @@ impl Shake256MerkleTree {
     }
 
     /// Verifies a deduplicated batch authentication path against `root`.
+    #[must_use]
     pub fn verify_batch(
         root: &DigestShake384,
         depth: usize,
         leaves: &[(usize, &[u8])],
         proof: &[DigestShake384],
     ) -> bool {
+        let Some(&(last_idx, _)) = leaves.last() else {
+            return false;
+        };
         if depth >= usize::BITS as usize
-            || leaves.is_empty()
             || !leaves.windows(2).all(|w| w[0].0 < w[1].0)
-            || leaves.last().expect("non-empty").0 >> depth != 0
+            || last_idx >> depth != 0
         {
             return false;
         }
@@ -981,7 +1006,7 @@ impl Shake256Transcript {
         block
     }
 
-    pub fn draw_m31(&mut self) -> M31 {
+    pub(crate) fn draw_m31(&mut self) -> M31 {
         loop {
             let block = self.squeeze();
             for chunk in block.as_chunks::<4>().0 {
@@ -993,7 +1018,7 @@ impl Shake256Transcript {
         }
     }
 
-    pub fn draw_qm31(&mut self) -> QM31 {
+    pub(crate) fn draw_qm31(&mut self) -> QM31 {
         QM31::from_m31_array([
             self.draw_m31(),
             self.draw_m31(),
@@ -1002,15 +1027,19 @@ impl Shake256Transcript {
         ])
     }
 
-    pub fn draw_index(&mut self, bound: usize) -> usize {
+    pub(crate) fn draw_index(&mut self, bound: usize) -> usize {
         debug_assert!(bound.is_power_of_two());
         let block = self.squeeze();
-        (u64::from_le_bytes(block[..8].try_into().expect("8 bytes")) as usize) & (bound - 1)
+        (u64::from_le_bytes([
+            block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
+        ]) as usize)
+            & (bound - 1)
     }
 
     fn pow_ok(&self, nonce: u64, bits: u32) -> bool {
         let h = shake256_384(TR_POW_TAG, &[&self.state, &nonce.to_le_bytes()]);
-        let lead = u64::from_be_bytes(h[..8].try_into().expect("8 bytes")).leading_zeros();
+        let lead =
+            u64::from_be_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]).leading_zeros();
         lead >= bits
     }
 
@@ -1020,6 +1049,7 @@ impl Shake256Transcript {
         nonce
     }
 
+    #[must_use]
     pub fn check_pow(&mut self, nonce: u64, bits: u32) -> bool {
         let ok = self.pow_ok(nonce, bits);
         self.absorb(&nonce.to_le_bytes());
@@ -1037,7 +1067,7 @@ impl M31MaskPrf {
         loop {
             let h = shake256_384(RNG_TAG, &[&self.seed, &self.counter.to_le_bytes()]);
             self.counter += 1;
-            let v = u32::from_le_bytes(h[..4].try_into().expect("4 bytes")) & P_M31;
+            let v = u32::from_le_bytes([h[0], h[1], h[2], h[3]]) & P_M31;
             if v < P_M31 {
                 return M31(v);
             }
@@ -1142,7 +1172,7 @@ pub struct M31BoundaryConstraint {
 }
 
 /// Algebraic Intermediate Representation over the Mersenne-31 field ([`M31`]).
-pub trait M31Air: Sync {
+pub trait M31Air: crate::__sealed::Sealed + Sync {
     fn id(&self) -> &'static str;
     fn width(&self) -> usize;
     fn trace_rows(&self) -> usize;
@@ -1417,7 +1447,8 @@ impl StarkProofM31 {
         out.extend_from_slice(&self.pow_nonce.to_le_bytes());
         write_opening(&self.trace, &mut out);
         write_opening(&self.composition, &mut out);
-        out.extend_from_slice(&(self.fri.len() as u32).to_le_bytes());
+        let fri_len = u32::try_from(self.fri.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&fri_len.to_le_bytes());
         for o in &self.fri {
             write_opening(o, &mut out);
         }
@@ -1479,14 +1510,16 @@ impl StarkProofM31 {
 }
 
 fn write_elem_vec<E: M31FieldElement>(v: &[E], out: &mut Vec<u8>) {
-    out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+    let len = u32::try_from(v.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_le_bytes());
     for &e in v {
         e.write_bytes(out);
     }
 }
 
 fn write_digest_vec(v: &[DigestShake384], out: &mut Vec<u8>) {
-    out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+    let len = u32::try_from(v.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_le_bytes());
     for d in v {
         out.extend_from_slice(d);
     }
@@ -2237,8 +2270,26 @@ fn verify_m31_inner<A: M31Air>(
     };
 
     for (pos, &idx) in base_indices.iter().enumerate() {
-        let t_pair = &proof.trace.values[pos * trace_stride..(pos + 1) * trace_stride];
-        let c_pair = &proof.composition.values[pos * comp_stride..(pos + 1) * comp_stride];
+        let t_start = pos
+            .checked_mul(trace_stride)
+            .ok_or(VerifyError::Malformed)?;
+        let t_end = t_start
+            .checked_add(trace_stride)
+            .ok_or(VerifyError::Malformed)?;
+        let t_pair = proof
+            .trace
+            .values
+            .get(t_start..t_end)
+            .ok_or(VerifyError::Malformed)?;
+        let c_start = pos.checked_mul(comp_stride).ok_or(VerifyError::Malformed)?;
+        let c_end = c_start
+            .checked_add(comp_stride)
+            .ok_or(VerifyError::Malformed)?;
+        let c_pair = proof
+            .composition
+            .values
+            .get(c_start..c_end)
+            .ok_or(VerifyError::Malformed)?;
         let x_lo = lay.offset * lay.w.pow_const(idx as u64);
         let x_hi = -x_lo;
 
@@ -2270,13 +2321,26 @@ fn verify_m31_inner<A: M31Air>(
 
         for layer_idx in 0..lay.fri_layers {
             cur_domain_half /= 2;
+            if cur_domain_half == 0 {
+                return Err(VerifyError::Malformed);
+            }
             let pair_idx = cur_idx % cur_domain_half;
             let is_hi = cur_idx >= cur_domain_half;
-            let open_pos = fri_layer_indices[layer_idx]
+            let open_pos = fri_layer_indices
+                .get(layer_idx)
+                .ok_or(VerifyError::Malformed)?
                 .binary_search(&pair_idx)
                 .map_err(|_| VerifyError::Malformed)?;
-            let v_lo = proof.fri[layer_idx].values[2 * open_pos];
-            let v_hi = proof.fri[layer_idx].values[2 * open_pos + 1];
+            let pair_base = 2usize.checked_mul(open_pos).ok_or(VerifyError::Malformed)?;
+            let fri_vals = &proof
+                .fri
+                .get(layer_idx)
+                .ok_or(VerifyError::Malformed)?
+                .values;
+            let v_lo = *fri_vals.get(pair_base).ok_or(VerifyError::Malformed)?;
+            let v_hi = *fri_vals
+                .get(pair_base.checked_add(1).ok_or(VerifyError::Malformed)?)
+                .ok_or(VerifyError::Malformed)?;
             let expected = if is_hi { v_hi } else { v_lo };
             if folded != expected {
                 return Err(VerifyError::FriMismatch);
@@ -2307,6 +2371,8 @@ mod tests {
         rows: usize,
         end_val: M31,
     }
+
+    impl crate::__sealed::Sealed for M31FibAir {}
 
     impl M31Air for M31FibAir {
         fn id(&self) -> &'static str {
@@ -2535,6 +2601,8 @@ mod tests {
     struct SqrtNegOneAir {
         rows: usize,
     }
+
+    impl crate::__sealed::Sealed for SqrtNegOneAir {}
 
     impl M31Air for SqrtNegOneAir {
         fn id(&self) -> &'static str {

@@ -72,11 +72,12 @@ pub const MAINNET_GENESIS_CONVERGENCE_EPOCHS: u64 = 60;
 pub const TESTNET_GENESIS_CONVERGENCE_EPOCHS: u64 = 10;
 
 /// Domain-separated network profiles isolating Testnet/Devnet test coins from Mainnet `XCR`.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetworkProfile {
-    Mainnet,
-    TestnetBeta,
-    LocalDevnet,
+    Mainnet = 0,
+    TestnetBeta = 1,
+    LocalDevnet = 2,
 }
 
 impl NetworkProfile {
@@ -393,6 +394,7 @@ impl VerifiableGenesisBeacon {
     }
 
     /// Audits that a network state satisfies the Constitutional Zero-Premine Fair Launch invariant.
+    #[must_use]
     pub fn verify_zero_premine(&self, phase: &MonetaryPhase) -> bool {
         if self.external_randomness_hex.trim().is_empty() || self.public_headline.trim().is_empty()
         {
@@ -421,7 +423,7 @@ const DEVNET_REHEARSAL_HEADER_RULES: BitcoinHeaderRules = BitcoinHeaderRules {
 fn compute_devnet_rehearsal_materials() -> (BitcoinCheckpoint, BitcoinGenesisChainProof) {
     let g = DEVNET_REHEARSAL_GENESIS_UNIX;
     let t = |offset: i64| (g as i64 + offset) as u32;
-    let checkpoint = BitcoinCheckpoint::mine_for_test(
+    let checkpoint = BitcoinCheckpoint::mine_rehearsal_internal(
         480 * crate::BITCOIN_RETARGET_INTERVAL + 500,
         t(-86_400),
         t(-86_400 - 500 * 600),
@@ -433,9 +435,10 @@ fn compute_devnet_rehearsal_materials() -> (BitcoinCheckpoint, BitcoinGenesisCha
     for i in 0..GENESIS_CROSSING_CONFIRMATIONS as i64 {
         times.push(t(600 + 600 * i));
     }
-    let proof = BitcoinGenesisChainProof::mine_for_test(
+    let proof = BitcoinGenesisChainProof::mine_onto_rehearsal_internal(
         &checkpoint,
         &DEVNET_REHEARSAL_HEADER_RULES,
+        &[],
         &times,
         0xD2,
     );

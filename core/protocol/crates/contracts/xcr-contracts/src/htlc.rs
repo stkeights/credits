@@ -47,6 +47,7 @@ pub fn generate_htlc_secret(entropy: &[u8; 32]) -> ([u8; 32], Hash32) {
 
 /// Verifies `SHA-256(preimage) == hashlock` (compatible with Bitcoin `OP_SHA256` & Lightning HTLCs).
 #[inline]
+#[must_use]
 pub fn verify_htlc_preimage(preimage: &[u8; 32], hashlock: &Hash32) -> bool {
     Hash32(sha256(preimage)) == *hashlock
 }
@@ -386,19 +387,22 @@ pub fn verify_btc_spv_header_chain(
     let tip = &headers[headers.len() - 1];
     let tip_block_time_unix = btc_ntime_to_unix_u64(btc_header_ntime(tip), reference_unix_u64);
 
+    let confirmations =
+        u16::try_from(headers.len()).map_err(|_| BtcSpvError::HeaderChainTooLong)?;
     Ok(VerifiedBtcHeaderChain {
         tx_block_hash_le,
         tx_block_merkle_root_le,
         tx_block_time_unix,
         tip_block_hash_le: prev_hash_le,
         tip_block_time_unix,
-        confirmations: headers.len() as u16,
+        confirmations,
     })
 }
 
 /// Verifies a pure double-SHA-256 Bitcoin Merkle inclusion proof against `block_merkle_root`,
 /// rejecting zero txids, oversized branches, out-of-range `tx_index` bits, and CVE-2012-2459
 /// duplicate right-child malleability.
+#[must_use]
 pub fn verify_btc_merkle_branch(
     txid_le: &[u8; 32],
     tx_index: u32,
@@ -469,19 +473,21 @@ impl BtcSpvClaimWitness {
         {
             return None;
         }
+        let branch_len = u8::try_from(self.merkle_branch.len()).ok()?;
+        let header_count = u16::try_from(self.header_chain.len()).ok()?;
         let total = Self::HEADER_LEN
-            + self.merkle_branch.len() * 32
-            + 2
-            + self.header_chain.len() * BTC_HEADER_BYTES;
+            .checked_add(self.merkle_branch.len().checked_mul(32)?)?
+            .checked_add(2)?
+            .checked_add(self.header_chain.len().checked_mul(BTC_HEADER_BYTES)?)?;
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(&self.expected_btc_txid_le);
         out.extend_from_slice(&self.expected_min_confirmations.to_le_bytes());
         out.extend_from_slice(&self.tx_index.to_le_bytes());
-        out.push(self.merkle_branch.len() as u8);
+        out.push(branch_len);
         for node in &self.merkle_branch {
             out.extend_from_slice(node);
         }
-        out.extend_from_slice(&(self.header_chain.len() as u16).to_le_bytes());
+        out.extend_from_slice(&header_count.to_le_bytes());
         for header in &self.header_chain {
             out.extend_from_slice(header);
         }
@@ -642,6 +648,7 @@ impl BtcSpvClaimWitness {
 ///
 /// For test/devnet PoW rules or anchor/expiry binding, use [`BtcSpvClaimWitness::verify_with_rules`]
 /// or [`BtcSpvClaimWitness::verify_before_expiry`].
+#[must_use]
 pub fn verify_btc_spv_witness(witness: &BtcSpvClaimWitness, block_merkle_root: &[u8; 32]) -> bool {
     witness
         .verify_mainnet(None, 0)
@@ -650,6 +657,7 @@ pub fn verify_btc_spv_witness(witness: &BtcSpvClaimWitness, block_merkle_root: &
 
 /// Verifies both Bitcoin Mainnet PoW header-chain SPV inclusion and that `observed_confirmations`
 /// meets `witness.expected_min_confirmations`.
+#[must_use]
 pub fn verify_btc_spv_witness_with_confirmations(
     witness: &BtcSpvClaimWitness,
     block_merkle_root: &[u8; 32],

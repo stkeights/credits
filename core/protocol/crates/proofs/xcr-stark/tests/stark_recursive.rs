@@ -35,6 +35,8 @@
 //! End-to-end tests for suite `0x05` (RPO-256 STARK proving) and suite `0x04` (recursive STARK
 //! aggregation of multiple `RpoStatementAir` proofs).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::time::Instant;
 
 use xcr_stark::field::P;
@@ -126,11 +128,14 @@ fn suite_05_rpo256_round_trip_soundness_and_tamper() {
     let (trace, stmt) = make_statement(42, 4);
     let air = RpoStatementAir { statement: stmt };
     let params = StarkParams::RECURSION_INNER;
-    let report = params
-        .proven_security_with_mode(&air, DigestMode::Rpo256)
-        .unwrap();
-    assert!(report.proven_bits > 85.0, "{report:?}");
-    assert!((report.quantum_proven_bits - (256.0 / 3.0)).abs() < 1e-6);
+    #[cfg(feature = "release-suite")]
+    {
+        let report = params
+            .proven_security_with_mode(&air, DigestMode::Rpo256)
+            .unwrap();
+        assert!(report.proven_bits > 85.0, "{report:?}");
+        assert!((report.quantum_proven_bits - (256.0 / 3.0)).abs() < 1e-6);
+    }
 
     let t0 = Instant::now();
     let proof = prove_rpo(&air, &trace, &params, [0x11; 32]).unwrap();

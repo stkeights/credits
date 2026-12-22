@@ -48,13 +48,14 @@ use super::fields::{
 };
 use super::offline_wire::{Allowance, MAX_OFFLINE_ALLOWANCE_QUERY};
 use super::wire::{
-    MAX_CANCELLABLE_SENDS_REPLY, MAX_COMPACT_HEADERS_PER_REPLY, MAX_LIMITED_KEY_QUERY,
-    MAX_LOCALITY_STATUS_MESSAGE_BYTES, MAX_MILESTONE_PLEDGE_LIST, MAX_OMR_DIGEST_CHUNKED_BYTES,
-    MAX_OMR_DIGEST_CHUNKS, MAX_OMR_HINT_CHUNKS, MAX_POOL_WITNESS_DEPTH, MAX_POOL_WITNESS_POSITIONS,
-    MAX_PQ_NOTE_WIRE_BYTES, MAX_PQ_NULLIFIER_QUERY, MAX_RECURSIVE_CHECKPOINT_BYTES,
-    MAX_STATE_COMMITMENT_WIRE_BYTES, MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ,
-    MAX_STEALTH_HEADERS_PER_PAGE, MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE,
-    MAX_TRANSPORT_LOCATOR_RECORD_BYTES, MAX_TRANSPORT_LOCATORS_REPLY, OMR_WIRE_CHUNK_BYTES,
+    INSPECT_RESULT_MAX_PROOF_BYTES, MAX_CANCELLABLE_SENDS_REPLY, MAX_COMPACT_HEADERS_PER_REPLY,
+    MAX_LIMITED_KEY_QUERY, MAX_LOCALITY_STATUS_MESSAGE_BYTES, MAX_MILESTONE_PLEDGE_LIST,
+    MAX_OMR_DIGEST_CHUNKED_BYTES, MAX_OMR_DIGEST_CHUNKS, MAX_OMR_HINT_CHUNKS,
+    MAX_POOL_WITNESS_DEPTH, MAX_POOL_WITNESS_POSITIONS, MAX_PQ_NOTE_WIRE_BYTES,
+    MAX_PQ_NULLIFIER_QUERY, MAX_RECURSIVE_CHECKPOINT_BYTES, MAX_STATE_COMMITMENT_WIRE_BYTES,
+    MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ, MAX_STEALTH_HEADERS_PER_PAGE,
+    MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE, MAX_TRANSPORT_LOCATOR_RECORD_BYTES,
+    MAX_TRANSPORT_LOCATORS_REPLY, OMR_WIRE_CHUNK_BYTES,
 };
 use xcr_codec::wire::WireError;
 use xcr_codec::wire_table;
@@ -106,7 +107,7 @@ wire_table! {
         kind: U8, target_hex: Str(160), address: Addr, balance: Amt, nonce: U64,
         daily_limit: Amt, daily_spent: Amt, current_day: U64, key_record_commitment: Hash,
         public_key: Pubkey, last_touched_epoch: Epoch, epoch: Epoch, authenticated_root: Hash,
-        inclusion_proof_bytes: Bytes(9_216),
+        inclusion_proof_bytes: Bytes(INSPECT_RESULT_MAX_PROOF_BYTES),
     },
     14 => ContractReceipt {
         accepted: Flag, contract_id: Hash, amount: Amt, new_state_root: Hash, message: Str(256),
@@ -407,6 +408,50 @@ fn omr_digest_chunk_rule(
         && chunk_is_empty)
         || (total_chunks > 0 && chunk_index < total_chunks && total_bytes > 0 && !chunk_is_empty)
 }
+
+const SPECIAL_RESPONSE_TAGS: [u8; 2] = [11, 100];
+
+const _: () = {
+    let mut i = 0;
+    while i < TAGS.len() {
+        let tag = TAGS[i].0;
+        let mut j = i + 1;
+        while j < TAGS.len() {
+            assert!(TAGS[j].0 != tag, "duplicate active NodeRpcResponse tag");
+            j += 1;
+        }
+        let mut s = 0;
+        while s < SPECIAL_RESPONSE_TAGS.len() {
+            assert!(
+                SPECIAL_RESPONSE_TAGS[s] != tag,
+                "active table tag overlaps special NodeRpcResponse tag"
+            );
+            s += 1;
+        }
+        let mut r = 0;
+        while r < super::RETIRED_RESPONSE_TAGS.len() {
+            assert!(
+                super::RETIRED_RESPONSE_TAGS[r] != tag,
+                "active NodeRpcResponse tag overlaps RETIRED_RESPONSE_TAGS"
+            );
+            r += 1;
+        }
+        i += 1;
+    }
+    let mut s = 0;
+    while s < SPECIAL_RESPONSE_TAGS.len() {
+        let tag = SPECIAL_RESPONSE_TAGS[s];
+        let mut r = 0;
+        while r < super::RETIRED_RESPONSE_TAGS.len() {
+            assert!(
+                super::RETIRED_RESPONSE_TAGS[r] != tag,
+                "special NodeRpcResponse tag overlaps RETIRED_RESPONSE_TAGS"
+            );
+            r += 1;
+        }
+        s += 1;
+    }
+};
 
 impl NodeRpcResponse {
     /// Encoded length: exact for table messages, an estimate for the hand-written ones.

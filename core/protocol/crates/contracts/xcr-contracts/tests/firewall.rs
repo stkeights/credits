@@ -40,6 +40,8 @@
 //! crate-relative allowlist, verifies zero third-party shipped dependencies across the entire
 //! workspace, audits `build.rs` scripts, and checks exact allowed dependency graphs.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};

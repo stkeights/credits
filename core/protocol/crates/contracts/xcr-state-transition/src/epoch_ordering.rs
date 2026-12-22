@@ -72,6 +72,10 @@ pub const SAFETY_SEAL_SLOTS: usize = 64;
 /// spare seal capacity once waiting unrelated markets are placed.
 pub const MAX_SINGLE_POOL_SEAL_SLOTS: usize = 32;
 
+const _: () = assert!(MAX_SEAL_OPS <= MAX_SEAL_RESERVED_ACCOUNTS + MAX_SEAL_RESERVED_STEALTH);
+const _: () = assert!(SAFETY_SEAL_SLOTS <= MAX_SEAL_OPS);
+const _: () = assert!(MAX_SINGLE_POOL_SEAL_SLOTS <= MAX_SEAL_OPS);
+
 /// Domain-separation tag for epoch-seeded intra-pool DEX trade ordering (`SR-18`).
 pub const DEX_EPOCH_ORDER_DOMAIN: &str = "XCR.DEX.EPOCH_ORDER.V1";
 
@@ -1089,6 +1093,7 @@ fn select_runnable_seal_ops(
 /// required spenders of `ops` (`NODE-01`, `NODE-02`), threading a caller-owned mutable context `ctx`
 /// so node callers whose dry-run temporarily borrows `&mut self` (e.g. `PersistentLedger` spend
 /// guards) incur zero borrow conflicts or extra allocations.
+#[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn verify_canonical_seal_reserves_with_ctx<C>(
     ctx: &mut C,
@@ -1180,6 +1185,7 @@ pub fn verify_canonical_seal_reserves_with_ctx<C>(
 /// Verifies that a proposed seal's `reserves` contains **only** Accounts and stealth UTXOs
 /// genuinely spent by `ops` (or due estates at `active_epoch + 1`) and omits **none** of the
 /// required spenders of `ops` (`NODE-01`, `NODE-02`).
+#[must_use]
 pub fn verify_canonical_seal_reserves(
     chain: &ChainDomain,
     state: &LedgerState,

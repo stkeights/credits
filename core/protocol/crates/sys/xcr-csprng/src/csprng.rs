@@ -50,6 +50,15 @@ use std::io;
 /// the same crate; no weaker fallback if the OS generator fails.
 pub const OS_RNG_CONTRACT: &str = "xcr_csprng_only_no_weaker_fallback";
 
+/// Maximum single-call byte length guaranteed by POSIX/BSD/Apple `getentropy(2)`.
+const GETENTROPY_MAX_CHUNK: usize = 256;
+
+const _: () = {
+    assert!(!OS_RNG_CONTRACT.is_empty());
+    assert!(GETENTROPY_MAX_CHUNK == 256);
+    assert!(core::mem::size_of::<usize>() >= core::mem::size_of::<u32>());
+};
+
 /// Error returned when the operating-system CSPRNG cannot supply entropy.
 #[derive(Debug)]
 pub enum CsprngError {
@@ -137,11 +146,34 @@ where
 ///
 /// On `wasm32`, non-empty calls return `Err(CsprngError::UnsupportedTarget)` without falling
 /// back to weak entropy; WASM hosts must supply `crypto.getRandomValues` (or `wasi:random`).
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(feature = "std")]
+/// # {
+/// let mut nonce = [0u8; 24];
+/// xcr_csprng::fill_bytes(&mut nonce).expect("OS CSPRNG available");
+/// assert_ne!(nonce, [0u8; 24]);
+/// # }
+/// ```
 pub fn fill_bytes(buf: &mut [u8]) -> Result<(), CsprngError> {
     fill_bytes_with(buf, imp::fill)
 }
 
 /// Returns 32 bytes from the operating system's CSPRNG.
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(feature = "std")]
+/// # {
+/// let seed_a = xcr_csprng::random_32().expect("OS CSPRNG available");
+/// let seed_b = xcr_csprng::random_32().expect("OS CSPRNG available");
+/// assert_ne!(seed_a, [0u8; 32]);
+/// assert_ne!(seed_a, seed_b);
+/// # }
+/// ```
 pub fn random_32() -> Result<[u8; 32], CsprngError> {
     let mut out = [0u8; 32];
     fill_bytes(&mut out)?;
@@ -263,7 +295,7 @@ mod imp {
     }
 
     pub(super) fn fill(buf: &mut [u8]) -> Result<(), CsprngError> {
-        for chunk in buf.chunks_mut(256) {
+        for chunk in buf.chunks_mut(super::GETENTROPY_MAX_CHUNK) {
             // SAFETY: `chunk` is a valid, writable, exclusively borrowed slice of at most 256 bytes,
             // which is the POSIX/BSD/Apple maximum accepted by `getentropy(2)`.
             let rc = unsafe { getentropy(chunk.as_mut_ptr().cast(), chunk.len()) };

@@ -36,6 +36,8 @@
 //! verifies for the payment it was made for, and the bytes a recipient receives carry no Merkle
 //! path, leaf or note commitment.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use xcr_primitives::{ChainDomain, Hash32};
 use xcr_stark::Fp;
 use xcr_stark_circuits::association_set_air::clean_leaf;

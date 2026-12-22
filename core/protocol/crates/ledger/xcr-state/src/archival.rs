@@ -204,15 +204,18 @@ pub fn verify_revival_authorization(
 }
 
 /// Cold-archival storage mode (`T-02`).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ArchiveMode {
     /// Evicts dormant accounts with `0 B` hot stub per account, recording only the 32-byte batch
     /// root ([`ArchivedBatchRoot`]) and sweeping sub-fee dust to `dust_swept_bits`.
     #[default]
-    RootOnly,
+    RootOnly = 0,
     /// Legacy mode keeping a per-address [`ArchivedAccountStub`] carrying `nonce_floor`.
-    WithStub,
+    WithStub = 1,
 }
+
+const _: () = assert!(core::mem::size_of::<ArchiveMode>() == 1);
 
 /// Summary of one root-only cold-archive batch stored in [`LedgerState::archived_batch_roots`]
 /// (`T-02`). Only one 32-byte root entry is kept per batch, regardless of how many accounts were
@@ -383,6 +386,7 @@ pub struct ArchiveInclusionProof {
 pub const MAX_ARCHIVE_PROOF_DEPTH: usize = 60;
 
 impl ArchiveInclusionProof {
+    #[must_use]
     pub fn verify(&self, leaf: &ArchivedAccountLeaf, expected_archive_root: &Hash32) -> bool {
         if self.siblings.len() > MAX_ARCHIVE_PROOF_DEPTH
             || self.leaf_index >= (1u64 << self.siblings.len())
@@ -434,8 +438,9 @@ impl DormantArchiveTree {
         lvl0.resize(padded, empty);
 
         let mut levels = vec![lvl0];
-        while levels.last().unwrap().len() > 1 {
-            let prev = levels.last().unwrap();
+        while let Some(prev) = levels.last()
+            && prev.len() > 1
+        {
             let mut next = Vec::with_capacity(prev.len() / 2);
             for pair in prev.as_chunks::<2>().0 {
                 next.push(domain_hash(
@@ -450,7 +455,10 @@ impl DormantArchiveTree {
 
     #[inline]
     pub fn root(&self) -> Hash32 {
-        self.levels.last().unwrap()[0]
+        self.levels
+            .last()
+            .and_then(|top| top.first().copied())
+            .unwrap_or(Hash32::ZERO)
     }
 
     pub fn prove(&self, address: &Address) -> Option<(ArchivedAccountLeaf, ArchiveInclusionProof)> {
@@ -863,7 +871,11 @@ impl LedgerState {
     }
 
     /// Applies a logged [`ArchivedBatchRoot`] (root-only archival, `T-02`).
-    pub fn apply_archived_batch_root_mem(&mut self, batch: ArchivedBatchRoot, update_tree: bool) {
+    pub(crate) fn apply_archived_batch_root_mem(
+        &mut self,
+        batch: ArchivedBatchRoot,
+        update_tree: bool,
+    ) {
         let new_opt = (batch.leaf_count > 0).then_some(batch);
         let old = match new_opt {
             Some(b) => self.archived_batch_roots.insert(b.root, b),
@@ -916,7 +928,7 @@ impl LedgerState {
 
     /// Sets or removes a per-account `(revival_epoch, nonce_floor)` entry in
     /// [`Self::revived_account_nonces`], keeping `state_tree` strictly synchronized.
-    pub fn set_revived_account_nonce_mem(
+    pub(crate) fn set_revived_account_nonce_mem(
         &mut self,
         address: Address,
         entry: Option<(EpochId, u64)>,
@@ -1507,7 +1519,7 @@ impl LedgerState {
 
     /// Applies a logged archive change to memory. Everything it needs was checked before the
     /// record was written, so replay only repeats it.
-    pub fn apply_archive_mem(&mut self, record: ArchiveRecord, update_tree: bool) {
+    pub(crate) fn apply_archive_mem(&mut self, record: ArchiveRecord, update_tree: bool) {
         match record {
             ArchiveRecord::Archive {
                 archive_root,
@@ -2750,6 +2762,7 @@ impl EpochNullifierArchive {
         Some((pos as u64, siblings))
     }
 
+    #[must_use]
     pub fn verify_membership(
         nullifier: &Hash32,
         leaf_index: u64,

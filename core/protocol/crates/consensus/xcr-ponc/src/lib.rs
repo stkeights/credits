@@ -98,6 +98,15 @@ pub const INITIAL_EPOCH_EMISSION_BITS: u128 = 100 * BITS_PER_CREDIT;
 /// fee burns.
 pub const TAIL_EPOCH_EMISSION_BITS: u128 = 5 * BITS_PER_CREDIT;
 
+const _: () = {
+    assert!(INITIAL_EPOCH_EMISSION_BITS >= TAIL_EPOCH_EMISSION_BITS);
+    assert!(TAIL_EPOCH_EMISSION_BITS > 0);
+    assert!(EDGE_RELAY_DAG_QUOTA_BPS + MIN_CPU_DAG_RESERVE_BPS <= 10_000);
+    assert!(MAX_ZK_DAG_QUOTA_BPS + MIN_CPU_DAG_RESERVE_BPS == 10_000);
+    assert!(MAX_POUSW_EMISSION_BONUS_BPS <= 2_000);
+    assert!(MAX_PHYSICAL_WORK_ZERO_BITS == 108);
+};
+
 #[cfg(any(test, feature = "release-suite"))]
 mod release_probe;
 

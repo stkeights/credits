@@ -77,7 +77,11 @@ pub fn create(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if state.group_pledges.contains_key(group_pledge_id) {
         return unchanged(
@@ -177,7 +181,11 @@ pub fn join(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if state.spent_nullifiers.contains(pledge_id) {
         // Not accepted, and not prefixed "rejected:" either.
@@ -263,7 +271,11 @@ pub fn join(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
 /// every backer in full.
 pub fn finalize(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     let NodeRpcRequest::FinalizeGroupPledge { group_pledge_id } = req else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let Some(camp) = state.group_pledges.get(group_pledge_id) else {
         return reject(state, *group_pledge_id, "group pledge not found");

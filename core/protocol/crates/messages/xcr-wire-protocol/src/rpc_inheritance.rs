@@ -194,9 +194,9 @@ impl Codec<LegacyAllocation> for Allocation {
         U8.put(&value.kem_alg, out);
         Raw.put(&value.ephemeral_pub, out);
         U8.put(&value.view_tag, out);
-        let len = value.kem_ciphertext.len().min(u32::MAX as usize);
-        out.extend_from_slice(&(len as u32).to_le_bytes());
-        out.extend_from_slice(&value.kem_ciphertext[..len]);
+        let len = u32::try_from(value.kem_ciphertext.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&value.kem_ciphertext[..len as usize]);
         Raw.put(&value.sealed_note, out);
     }
     fn try_put(&self, value: &LegacyAllocation, out: &mut Vec<u8>) -> Result<(), WireError> {
@@ -316,7 +316,7 @@ impl Codec<LegacySplitPolicy> for Policy {
         U64.put(&value.grace_epochs, out);
         U8.put(&value.deeds_recipient_index, out);
         Hash.put(&value.pool_owner_commitment, out);
-        let count = value.allocations.len().min(usize::from(u8::MAX)) as u8;
+        let count = u8::try_from(value.allocations.len()).unwrap_or(u8::MAX);
         U8.put(&count, out);
         for alloc in value.allocations.iter().take(usize::from(count)) {
             Allocation.put(alloc, out);

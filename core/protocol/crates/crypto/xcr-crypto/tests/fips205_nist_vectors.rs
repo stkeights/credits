@@ -46,13 +46,19 @@
 //! Unsupported parameter sets (SHA2 and 192/256-bit variants) and HashSLH-DSA (`preHash`) groups
 //! are skipped, counted, and reported — never silently ignored.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::fs;
 use std::path::PathBuf;
 
+use xcr_crypto::slh_dsa::{
+    slh_256s_keygen_internal, slh_256s_sign_internal, slh_256s_verify_internal,
+    slh_keygen_internal, slh_sign_internal, slh_verify_internal,
+};
 use xcr_crypto::{
-    SLH_DSA_SHAKE_128F, SLH_DSA_SHAKE_128S, SLH_DSA_SHAKE_256S, SlhDsa256sSecretKey, SlhDsaParams,
-    SlhDsaSecretKey, slh_256s_keygen_internal, slh_keygen_internal, slh_sign_internal,
-    slh_verify_internal, verify_slh_dsa,
+    SLH_DSA_256S_ACCOUNT_CONTEXT, SLH_DSA_SHAKE_128F, SLH_DSA_SHAKE_128S, SLH_DSA_SHAKE_256S,
+    SLH_DSA_SHAKE_256S_SIG_BYTES, SlhDsa256sPublicKey, SlhDsa256sSecretKey, SlhDsaError,
+    SlhDsaParams, SlhDsaSecretKey, verify_slh_dsa, verify_slh_dsa_256s, verify_slh_dsa_any,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -502,5 +508,170 @@ fn slh_dsa_signature_verification() {
     println!(
         "SLH-DSA sigVer vectors passed: {checked} ({accepted} valid, {} rejected; skipped {skipped_params} unsupported parameter-set cases, {skipped_prehash} HashSLH-DSA cases)",
         checked - accepted
+    );
+}
+
+/// Comprehensive FIPS 205 `SLH-DSA-SHAKE-256s` (`n = 32`, NIST Category 5, `29,792`-byte
+/// signature) Algorithm 19/20 (`internal`) and Algorithm 22/24 (`pure` with context) deterministic
+/// KAT, hedged signing, and adversarial tamper/malformed-signature verification suite seeded
+/// directly from the official NIST ACVP `SLH-DSA-SHAKE-256s` `keyGen` test vectors.
+#[test]
+fn slh_dsa_256s_siggen_sigver_deterministic_and_adversarial_vectors() {
+    let doc = load("SLH-DSA-keyGen-FIPS205-internalProjection.json");
+    let mut keys_256s: Vec<([u8; 128], [u8; 64])> = Vec::new();
+    for group in doc.arr("testGroups") {
+        if group.str("parameterSet") != "SLH-DSA-SHAKE-256s" {
+            continue;
+        }
+        for case in group.arr("tests") {
+            let sk: [u8; 128] = case.hex("sk").try_into().expect("128-byte 256s sk");
+            let pk: [u8; 64] = case.hex("pk").try_into().expect("64-byte 256s pk");
+            keys_256s.push((sk, pk));
+        }
+    }
+    assert!(
+        keys_256s.len() >= 2,
+        "expected >= 2 official NIST ACVP SLH-DSA-SHAKE-256s keyGen cases"
+    );
+
+    let (sk0, pk0) = keys_256s[0];
+    let (_sk1, pk1) = keys_256s[1];
+    let wrapped_sk = SlhDsa256sSecretKey::from_bytes(sk0);
+    let wrapped_pk = SlhDsa256sPublicKey::from_bytes(pk0);
+    assert_eq!(wrapped_sk.public_key(), wrapped_pk);
+
+    // 1. Algorithm 19/20 (Internal) deterministic & hedged round-trip + determinism pin:
+    let msg = b"FIPS-205-SLH-DSA-SHAKE-256s-ACVP-KAT";
+    let int_det_a = slh_256s_sign_internal(msg, &sk0, None);
+    let int_det_b = slh_256s_sign_internal(msg, &sk0, None);
+    assert_eq!(int_det_a.len(), SLH_DSA_SHAKE_256S_SIG_BYTES);
+    assert_eq!(
+        int_det_a, int_det_b,
+        "Algorithm 19 deterministic signing must be bit-identical"
+    );
+    assert!(slh_256s_verify_internal(msg, &int_det_a, &pk0));
+    // Internal signature MUST NOT verify under Pure interface (missing `0x00 || len(ctx) || ctx`).
+    assert!(!verify_slh_dsa_256s(&pk0, msg, b"", &int_det_a));
+
+    // Hedged internal signing produces a distinct valid signature:
+    let opt_rand = [0xA5u8; 32];
+    let int_hedged = slh_256s_sign_internal(msg, &sk0, Some(opt_rand));
+    assert_eq!(int_hedged.len(), SLH_DSA_SHAKE_256S_SIG_BYTES);
+    assert_ne!(int_hedged, int_det_a);
+    assert!(slh_256s_verify_internal(msg, &int_hedged, &pk0));
+
+    // 2. Algorithm 22/24 (Pure mode) across empty, account-context, and max 255-byte context:
+    let max_ctx = [0x42u8; 255];
+    type PureCase<'a> = (&'a [u8], &'a [u8], Option<[u8; 32]>);
+    let pure_cases: &[PureCase<'_>] = &[
+        (b"", b"", None),
+        (msg, SLH_DSA_256S_ACCOUNT_CONTEXT, None),
+        (msg, &max_ctx, Some([0x3Cu8; 32])),
+    ];
+    let mut pure_sig_main = Vec::new();
+    for (idx, &(m, ctx, rand)) in pure_cases.iter().enumerate() {
+        let sig = wrapped_sk
+            .sign(m, ctx, rand)
+            .expect("valid pure SLH-DSA-256s sign");
+        assert_eq!(sig.len(), SLH_DSA_SHAKE_256S_SIG_BYTES);
+        assert!(verify_slh_dsa_256s(&pk0, m, ctx, &sig));
+        assert!(wrapped_pk.verify(m, ctx, &sig));
+        assert!(verify_slh_dsa_any(SLH_DSA_SHAKE_256S, &pk0, m, ctx, &sig));
+        // Pure signature MUST NOT verify under raw internal interface on `m` alone:
+        assert!(!slh_256s_verify_internal(m, &sig, &pk0));
+        // Wrong context and swapped ACVP public key MUST fail:
+        assert!(!verify_slh_dsa_256s(&pk0, m, b"wrong-ctx", &sig));
+        assert!(!verify_slh_dsa_256s(&pk1, m, ctx, &sig));
+        if idx == 1 {
+            pure_sig_main = sig;
+        }
+    }
+
+    // Over-long context (256 bytes) rejected on both sign and verify:
+    let too_long_ctx = [0x55u8; 256];
+    assert_eq!(
+        wrapped_sk.sign(msg, &too_long_ctx, None),
+        Err(SlhDsaError::ContextTooLong)
+    );
+    assert!(!verify_slh_dsa_256s(
+        &pk0,
+        msg,
+        &too_long_ctx,
+        &pure_sig_main
+    ));
+    assert!(!verify_slh_dsa_any(
+        SLH_DSA_SHAKE_256S,
+        &pk0,
+        msg,
+        &too_long_ctx,
+        &pure_sig_main
+    ));
+
+    // 3. Adversarial structural tamper matrix across R (0..32), SIG_FORS (32..10_592),
+    //    and SIG_HT (10_592..29_792) + length/key mismatches:
+    const FORS_START: usize = 32;
+    const HT_START: usize = 32 + 22 * (1 + 14) * 32; // 10,592
+    let tamper_offsets = [
+        0usize,
+        15,
+        31,
+        FORS_START,
+        FORS_START + 512,
+        HT_START - 1,
+        HT_START,
+        20_000,
+        SLH_DSA_SHAKE_256S_SIG_BYTES - 1,
+    ];
+    for &off in &tamper_offsets {
+        let mut bad = pure_sig_main.clone();
+        bad[off] ^= 0x01;
+        assert!(
+            !verify_slh_dsa_256s(&pk0, msg, SLH_DSA_256S_ACCOUNT_CONTEXT, &bad),
+            "tampered 256s signature at offset {off} must be rejected"
+        );
+    }
+    // Truncated, extended, empty, wrong-message, and wrong-pk-length rejections:
+    assert!(!verify_slh_dsa_256s(
+        &pk0,
+        msg,
+        SLH_DSA_256S_ACCOUNT_CONTEXT,
+        &pure_sig_main[..SLH_DSA_SHAKE_256S_SIG_BYTES - 1]
+    ));
+    let mut extended = pure_sig_main.clone();
+    extended.push(0x00);
+    assert!(!verify_slh_dsa_256s(
+        &pk0,
+        msg,
+        SLH_DSA_256S_ACCOUNT_CONTEXT,
+        &extended
+    ));
+    assert!(!verify_slh_dsa_256s(
+        &pk0,
+        msg,
+        SLH_DSA_256S_ACCOUNT_CONTEXT,
+        &[]
+    ));
+    assert!(!verify_slh_dsa_256s(
+        &pk0,
+        b"different-message",
+        SLH_DSA_256S_ACCOUNT_CONTEXT,
+        &pure_sig_main
+    ));
+    assert!(!verify_slh_dsa_any(
+        SLH_DSA_SHAKE_256S,
+        &pk0[..32],
+        msg,
+        SLH_DSA_256S_ACCOUNT_CONTEXT,
+        &pure_sig_main
+    ));
+    // Passing SHAKE-256s to n=16 SlhDsaSecretKey::try_from_bytes fails closed without panicking:
+    assert_eq!(
+        SlhDsaSecretKey::try_from_bytes(SLH_DSA_SHAKE_256S, [0u8; 64]).err(),
+        Some(SlhDsaError::InvalidParamSet)
+    );
+    let wrong_param_sk = SlhDsaSecretKey::from_bytes(SLH_DSA_SHAKE_256S, [0u8; 64]);
+    assert_eq!(
+        wrong_param_sk.sign(msg, b"", None),
+        Err(SlhDsaError::InvalidParamSet)
     );
 }

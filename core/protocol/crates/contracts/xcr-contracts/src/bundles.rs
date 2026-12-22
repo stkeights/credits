@@ -142,16 +142,28 @@ impl AtomicOpBundle {
     /// `sender(32) || nonce(8) || expiry_epoch(8) || max_fee_bits(16) || ops_len(1) || [opcode(2) || payload_len(4) || payload]*`.
     pub fn encode(&self) -> Result<Vec<u8>, AtomicBundleError> {
         self.validate()?;
-        let payload_total: usize = self.ops.iter().map(|o| 6 + o.payload.len()).sum();
-        let mut out = Vec::with_capacity(65 + payload_total);
+        let ops_len = u8::try_from(self.ops.len()).map_err(|_| AtomicBundleError::TooManyOps {
+            count: self.ops.len(),
+            max: MAX_ATOMIC_BUNDLE_OPS,
+        })?;
+        let payload_total: usize = self.ops.iter().fold(0usize, |acc, o| {
+            acc.saturating_add(6usize.saturating_add(o.payload.len()))
+        });
+        let mut out = Vec::with_capacity(65usize.saturating_add(payload_total));
         out.extend_from_slice(self.sender.as_bytes());
         out.extend_from_slice(&self.nonce.to_le_bytes());
         out.extend_from_slice(&self.expiry_epoch.to_le_bytes());
         out.extend_from_slice(&self.max_fee_bits.to_le_bytes());
-        out.push(self.ops.len() as u8);
+        out.push(ops_len);
         for op in &self.ops {
+            let plen = u32::try_from(op.payload.len()).map_err(|_| {
+                AtomicBundleError::PayloadTooLarge {
+                    len: op.payload.len(),
+                    max: MAX_ATOMIC_BUNDLE_OP_PAYLOAD_BYTES,
+                }
+            })?;
             out.extend_from_slice(&op.opcode.to_le_bytes());
-            out.extend_from_slice(&(op.payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&plen.to_le_bytes());
             out.extend_from_slice(&op.payload);
         }
         Ok(out)
@@ -248,13 +260,21 @@ impl AtomicOpBundle {
     /// Canonical chain-domain signing digest committing to every header field and length-delimited
     /// inner operation.
     pub fn signing_digest(&self, chain: &ChainDomain) -> Hash32 {
-        let payload_total: usize = self.ops.iter().map(|o| 6 + o.payload.len()).sum();
-        let mut flat_ops = Vec::with_capacity(4 + payload_total);
-        flat_ops.extend_from_slice(&(self.ops.len() as u32).to_le_bytes());
-        for op in &self.ops {
+        let ops_len = u32::try_from(self.ops.len()).unwrap_or(u32::MAX);
+        let payload_total: usize = self
+            .ops
+            .iter()
+            .take(ops_len as usize)
+            .fold(0usize, |acc, o| {
+                acc.saturating_add(6usize.saturating_add(o.payload.len()))
+            });
+        let mut flat_ops = Vec::with_capacity(4usize.saturating_add(payload_total));
+        flat_ops.extend_from_slice(&ops_len.to_le_bytes());
+        for op in self.ops.iter().take(ops_len as usize) {
+            let plen = u32::try_from(op.payload.len()).unwrap_or(u32::MAX);
             flat_ops.extend_from_slice(&op.opcode.to_le_bytes());
-            flat_ops.extend_from_slice(&(op.payload.len() as u32).to_le_bytes());
-            flat_ops.extend_from_slice(&op.payload);
+            flat_ops.extend_from_slice(&plen.to_le_bytes());
+            flat_ops.extend_from_slice(&op.payload[..plen as usize]);
         }
         chain_domain_hash(
             "XCR.ATOMIC_BUNDLE.V1",
@@ -282,6 +302,7 @@ impl AtomicOpBundle {
     /// Verifies `sig_bytes` over `self.signing_digest(chain)` against the ledger's
     /// [`crate::key_rotation::AccountKeys`] view (accepting `SLH-DSA-256s`, `SlhDsa`,
     /// `HybridMlDsa87`, `HybridSchnorr25519MlDsa65`, and `HybridMultisig`).
+    #[must_use]
     pub fn verify_sig_in(
         &self,
         keys: &dyn crate::key_rotation::AccountKeys,
@@ -482,9 +503,10 @@ impl BundleOpV2 {
 /// Encodes `1..=16` [`BundleOpV2`] operations canonically (byte-identical to [`encode_bundle_ops`]
 /// when all prices fit in `u64`).
 pub fn encode_bundle_ops_v2(ops: &[BundleOpV2]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + ops.len() * 56);
-    out.push(ops.len() as u8);
-    for op in ops {
+    let count = u8::try_from(ops.len()).unwrap_or(u8::MAX);
+    let mut out = Vec::with_capacity(1usize.saturating_add(usize::from(count).saturating_mul(56)));
+    out.push(count);
+    for op in ops.iter().take(usize::from(count)) {
         op.encode_into(&mut out);
     }
     out
@@ -654,9 +676,10 @@ impl BundleOp {
 }
 
 pub fn encode_bundle_ops(ops: &[BundleOp]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + ops.len() * 48);
-    out.push(ops.len() as u8);
-    for op in ops {
+    let count = u8::try_from(ops.len()).unwrap_or(u8::MAX);
+    let mut out = Vec::with_capacity(1usize.saturating_add(usize::from(count).saturating_mul(48)));
+    out.push(count);
+    for op in ops.iter().take(usize::from(count)) {
         op.encode_into(&mut out);
     }
     out
@@ -698,6 +721,7 @@ pub fn bundle_digest(
 
 /// Returns `true` if the bundle deadline has not expired at `now_unix`.
 #[inline]
+#[must_use]
 pub const fn check_bundle_deadline(deadline_unix: u64, now_unix: u64) -> bool {
     now_unix <= deadline_unix
 }
@@ -714,9 +738,11 @@ pub fn bundle_digest_v2(
     fee: Amount,
     salt: &[u8; 16],
 ) -> Hash32 {
-    let mut guards = Vec::with_capacity(4 + min_asset_out.len() * 40);
-    guards.extend_from_slice(&(min_asset_out.len() as u32).to_le_bytes());
-    for (asset_id, min_units) in min_asset_out {
+    let guard_count = u32::try_from(min_asset_out.len()).unwrap_or(u32::MAX);
+    let mut guards =
+        Vec::with_capacity(4usize.saturating_add((guard_count as usize).saturating_mul(40)));
+    guards.extend_from_slice(&guard_count.to_le_bytes());
+    for (asset_id, min_units) in min_asset_out.iter().take(guard_count as usize) {
         guards.extend_from_slice(asset_id.as_bytes());
         guards.extend_from_slice(&min_units.to_le_bytes());
     }
@@ -766,6 +792,7 @@ pub fn sign_bundle(
 ///
 /// Stateless: valid if the account has not rotated its key. A node checks through the
 /// ledger with [`verify_bundle_sig_in`] (`docs/KEY_ROTATION_PLAN.md` §4, problem 1).
+#[must_use]
 pub fn verify_bundle_sig(
     pubkey: &PublicKey,
     sender: &Address,
@@ -783,6 +810,7 @@ pub fn verify_bundle_sig(
 
 /// [`verify_bundle_sig`] as the ledger `keys` says: `pubkey` must be the key that may act for
 /// `sender` now ([`crate::key_rotation::authorised_spend_key`]).
+#[must_use]
 pub fn verify_bundle_sig_in(
     keys: &dyn crate::key_rotation::AccountKeys,
     pubkey: &PublicKey,

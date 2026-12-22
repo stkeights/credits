@@ -43,6 +43,8 @@
 //! - `encapsulationKeyCheck` / `decapsulationKeyCheck`: the FIPS 203 §7.2/§7.3 input checks must
 //!   accept and reject exactly as NIST expects.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::fs;
 use std::path::PathBuf;
 

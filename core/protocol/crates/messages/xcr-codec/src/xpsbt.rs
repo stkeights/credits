@@ -62,6 +62,9 @@ pub const XPSBT_MAGIC: [u8; 5] = *b"XPSBT";
 /// Supported XPSBT format version 1.
 pub const XPSBT_VERSION_V1: u8 = 1;
 
+const _: () = assert!(XPSBT_MAGIC.len() == 5);
+const _: () = assert!(XPSBT_VERSION_V1 == 1);
+
 /// Well-known tag: unsigned transaction payload.
 pub const TAG_UNSIGNED_TX: u16 = 0x0001;
 /// Well-known tag: partial signature entry.
@@ -97,6 +100,22 @@ pub struct XpsbtEntry {
 }
 
 /// Canonical binary TLV container for partially signed XCR transactions.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_codec::xpsbt::{TAG_SHARD_HINT, TAG_UNSIGNED_TX, XPSBT_VERSION_V1, Xpsbt, XpsbtEntry};
+///
+/// let psbt = Xpsbt {
+///     version: XPSBT_VERSION_V1,
+///     entries: vec![
+///         XpsbtEntry { tag: TAG_UNSIGNED_TX, key: vec![], value: vec![1, 2, 3] },
+///         XpsbtEntry { tag: TAG_SHARD_HINT, key: vec![], value: vec![0, 0] },
+///     ],
+/// };
+/// let wire = psbt.encode().unwrap();
+/// assert_eq!(Xpsbt::decode(&wire, 16).unwrap(), psbt);
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Xpsbt {
     /// Container format version (currently [`XPSBT_VERSION_V1`]).

@@ -278,7 +278,8 @@ pub(super) fn encode_share(share: &ComputeShare, out: &mut Vec<u8>) {
     out.extend_from_slice(&share.shard_id.to_le_bytes());
     out.extend_from_slice(share.author.as_bytes());
     out.extend_from_slice(&share.vrf_anchor);
-    out.extend_from_slice(&(share.parents.len() as u32).to_le_bytes());
+    let parents_len = u32::try_from(share.parents.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&parents_len.to_le_bytes());
     for p in &share.parents {
         out.extend_from_slice(p.as_bytes());
     }
@@ -497,8 +498,12 @@ pub(crate) fn try_encode_fast_tx_head(
             out.extend_from_slice(&fee.bits().to_le_bytes());
             out.extend_from_slice(&nonce.to_le_bytes());
             out.extend_from_slice(&hash_d);
+            let out_count = u8::try_from(outputs.len()).map_err(|_| WireError::LengthOverflow {
+                len: outputs.len(),
+                max: MAX_BATCH_FAST_OUTPUTS,
+            })?;
             out.push(2);
-            out.push(outputs.len() as u8);
+            out.push(out_count);
             for o in outputs.iter().skip(1) {
                 out.extend_from_slice(o.to_stealth.as_bytes());
                 out.push(o.stealth_view_tag);
@@ -524,10 +529,14 @@ pub(crate) fn try_encode_fast_tx_head(
                     max: MAX_DIRECT_STEALTH_OUTPUTS,
                 });
             }
+            let out_count = u8::try_from(outputs.len()).map_err(|_| WireError::LengthOverflow {
+                len: outputs.len(),
+                max: MAX_DIRECT_STEALTH_OUTPUTS,
+            })?;
             out.extend_from_slice(id.as_bytes());
             out.extend_from_slice(input_one_time_address.as_bytes());
             out.extend_from_slice(spend_pub);
-            out.push(outputs.len() as u8);
+            out.push(out_count);
             out.extend_from_slice(&input_amount.bits().to_le_bytes());
             out.extend_from_slice(&fee.bits().to_le_bytes());
             out.extend_from_slice(&expires_epoch.0.to_le_bytes());

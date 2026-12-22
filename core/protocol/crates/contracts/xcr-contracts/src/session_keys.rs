@@ -43,8 +43,8 @@ use core::fmt;
 use xcr_codec::wire::WireError;
 use xcr_crypto::{
     Keypair, P256_SIGNATURE_BYTES, PublicKey, SigSuiteId, Signature, SignatureScheme,
-    chain_domain_hash, domain_hash, validate_p256_public_key, verify_p256_prehash_low_s,
-    verify_webauthn_p256,
+    chain_domain_hash, domain_hash, sha256, validate_p256_public_key, verify_p256_prehash_low_s,
+    verify_webauthn_p256_strict, zeroize_bytes,
 };
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
@@ -71,6 +71,21 @@ pub const SESSION_P256_MODE_WEBAUTHN: u8 = 0x02;
 pub const MAX_SESSION_WEBAUTHN_AUTH_DATA: usize = 1_024;
 /// Maximum `client_data_json` length in a WebAuthn session assertion.
 pub const MAX_SESSION_WEBAUTHN_CLIENT_JSON: usize = 2_048;
+/// Canonical Credits WebAuthn Relying Party ID enforced by
+/// [`LimitedKeyGrant::verify_session_spend_signature`] for [`SESSION_P256_MODE_WEBAUTHN`]
+/// assertions (`P0-1`).
+pub const CREDITS_WEBAUTHN_RP_ID: &str = "xcr-credits.com";
+/// Canonical Credits WebAuthn origin enforced by
+/// [`LimitedKeyGrant::verify_session_spend_signature`] for [`SESSION_P256_MODE_WEBAUTHN`]
+/// assertions (`P0-1`).
+pub const CREDITS_WEBAUTHN_ORIGIN: &str = "https://xcr-credits.com";
+
+/// Returns `SHA-256(CREDITS_WEBAUTHN_RP_ID)` used for strict WebAuthn `rpIdHash` verification.
+#[inline]
+#[must_use]
+pub fn credits_webauthn_rp_id_hash() -> [u8; 32] {
+    sha256(CREDITS_WEBAUTHN_RP_ID.as_bytes())
+}
 
 /// Why a delegated spend violates a [`LimitedKeyGrant`] V3 policy (`08 HIGH-10`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,21 +162,57 @@ pub fn encode_webauthn_session_sig(
             max: MAX_SESSION_WEBAUTHN_CLIENT_JSON,
         });
     }
+    let auth_len_u16 =
+        u16::try_from(authenticator_data.len()).map_err(|_| WireError::LengthOverflow {
+            len: authenticator_data.len(),
+            max: MAX_SESSION_WEBAUTHN_AUTH_DATA,
+        })?;
+    let json_len_u16 =
+        u16::try_from(client_data_json.len()).map_err(|_| WireError::LengthOverflow {
+            len: client_data_json.len(),
+            max: MAX_SESSION_WEBAUTHN_CLIENT_JSON,
+        })?;
     let mut out = Vec::with_capacity(
-        2 + 2 + authenticator_data.len() + 2 + client_data_json.len() + P256_SIGNATURE_BYTES,
+        2usize
+            .saturating_add(2)
+            .saturating_add(authenticator_data.len())
+            .saturating_add(2)
+            .saturating_add(client_data_json.len())
+            .saturating_add(P256_SIGNATURE_BYTES),
     );
     out.push(SESSION_P256_SUITE as u8);
     out.push(SESSION_P256_MODE_WEBAUTHN);
-    out.extend_from_slice(&(authenticator_data.len() as u16).to_le_bytes());
+    out.extend_from_slice(&auth_len_u16.to_le_bytes());
     out.extend_from_slice(authenticator_data);
-    out.extend_from_slice(&(client_data_json.len() as u16).to_le_bytes());
+    out.extend_from_slice(&json_len_u16.to_le_bytes());
     out.extend_from_slice(client_data_json);
     out.extend_from_slice(sig_rs);
     Ok(out)
 }
 
 /// Owner-signed delegation grant bundled with the ephemeral `session_secret` (`xcrlimitkey1_<hex>`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// # Examples
+///
+/// ```
+/// use xcr_contracts::session_keys::LimitedKeyGrant;
+/// use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
+///
+/// let chain = ChainDomain::new("xcr-doc-test", Hash32([0x11; 32]));
+/// let merchant = Address::from_bytes([0x22; 32]);
+/// let grant = LimitedKeyGrant::issue(
+///     &chain,
+///     &[0x33; 32],
+///     Amount::from_bits(1_000_000),
+///     Some(merchant),
+///     2_000_000_000,
+///     [0x44; 32],
+/// )
+/// .unwrap();
+/// assert!(grant.verify_grant(&chain));
+/// assert!(grant.public_grant().session_secret.is_none());
+/// ```
+#[derive(Clone, PartialEq, Eq)]
 pub struct LimitedKeyGrant {
     pub session_id: Hash32,
     pub owner: Address,
@@ -183,6 +234,38 @@ pub struct LimitedKeyGrant {
     /// Optional P-256 / WebAuthn public key (compressed 33B or uncompressed 65B,
     /// `SigSuiteId::P256WebAuthnSession`, session-only, `U-02`).
     pub p256_webauthn_pk: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for LimitedKeyGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LimitedKeyGrant")
+            .field("session_id", &self.session_id)
+            .field("owner", &self.owner)
+            .field("owner_pubkey", &self.owner_pubkey)
+            .field("session_pubkey", &self.session_pubkey)
+            .field("max_spend", &self.max_spend)
+            .field("allowed_recipient", &self.allowed_recipient)
+            .field("expiry_unix", &self.expiry_unix)
+            .field("salt", &self.salt)
+            .field("owner_signature_bytes", &self.owner_signature_bytes)
+            .field(
+                "session_secret",
+                &self.session_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("allowed_opcodes", &self.allowed_opcodes)
+            .field("per_asset_caps", &self.per_asset_caps)
+            .field("allowed_recipients", &self.allowed_recipients)
+            .field("p256_webauthn_pk", &self.p256_webauthn_pk)
+            .finish()
+    }
+}
+
+impl Drop for LimitedKeyGrant {
+    fn drop(&mut self) {
+        if let Some(ref mut sk) = self.session_secret {
+            zeroize_bytes(sk);
+        }
+    }
 }
 
 impl LimitedKeyGrant {
@@ -520,6 +603,7 @@ impl LimitedKeyGrant {
     }
 
     /// Returns `true` when `p256_webauthn_pk`, if present, is a valid SEC1 P-256 public key.
+    #[must_use]
     pub fn has_valid_session_p256_pk(&self) -> bool {
         match &self.p256_webauthn_pk {
             None => true,
@@ -576,19 +660,42 @@ impl LimitedKeyGrant {
         Ok(())
     }
 
-    /// Verifies the delegated spend signature over `spend_id` (`08 HIGH-10`):
+    /// Verifies the delegated spend signature over `spend_id` (`08 HIGH-10`, `P0-1`):
     ///
     /// - When `p256_webauthn_pk` is `None`, requires `actor_pubkey == self.session_pubkey` and a
     ///   valid signature from `session_pubkey`.
     /// - When `p256_webauthn_pk` is `Some(p256_pk)`, **mandatorily** verifies a
     ///   [`SESSION_P256_SUITE`] (`0x06`) low-S ECDSA P-256 prehash signature (`mode 0x01`) or
-    ///   WebAuthn assertion (`mode 0x02`, binding `challenge = spend_id`) against `p256_pk`,
+    ///   strict W3C WebAuthn §7.2 assertion (`mode 0x02`, enforcing
+    ///   [`CREDITS_WEBAUTHN_RP_ID`], [`CREDITS_WEBAUTHN_ORIGIN`], `"type": "webauthn.get"`,
+    ///   `!crossOrigin`, `UP | UV`, and `challenge = spend_id`) against `p256_pk`,
     ///   refusing plain Schnorr bypasses.
     pub fn verify_session_spend_signature(
         &self,
         spend_id: &Hash32,
         actor_pubkey: &PublicKey,
         actor_signature_bytes: &[u8],
+    ) -> Result<(), LimitedKeyPolicyError> {
+        let expected_rp_id_hash = credits_webauthn_rp_id_hash();
+        self.verify_session_spend_signature_with_webauthn_policy(
+            spend_id,
+            actor_pubkey,
+            actor_signature_bytes,
+            &expected_rp_id_hash,
+            CREDITS_WEBAUTHN_ORIGIN.as_bytes(),
+        )
+    }
+
+    /// Like [`Self::verify_session_spend_signature`], binding WebAuthn assertions
+    /// (`mode 0x02`) strictly to `(expected_rp_id_hash, expected_origin)` with `require_uv = true`
+    /// via [`verify_webauthn_p256_strict`] (`P0-1`).
+    pub fn verify_session_spend_signature_with_webauthn_policy(
+        &self,
+        spend_id: &Hash32,
+        actor_pubkey: &PublicKey,
+        actor_signature_bytes: &[u8],
+        expected_rp_id_hash: &[u8; 32],
+        expected_origin: &[u8],
     ) -> Result<(), LimitedKeyPolicyError> {
         if let Some(p256_pk) = &self.p256_webauthn_pk {
             if !validate_p256_public_key(p256_pk) {
@@ -618,20 +725,28 @@ impl LimitedKeyGrant {
                 SESSION_P256_MODE_WEBAUTHN => {
                     let mut pos = 2usize;
                     let parse_ok = (|| -> Option<bool> {
+                        let auth_len_end = pos.checked_add(2)?;
                         let auth_len = u16::from_le_bytes(
-                            actor_signature_bytes.get(pos..pos + 2)?.try_into().ok()?,
+                            actor_signature_bytes
+                                .get(pos..auth_len_end)?
+                                .try_into()
+                                .ok()?,
                         ) as usize;
-                        pos += 2;
+                        pos = auth_len_end;
                         if auth_len > MAX_SESSION_WEBAUTHN_AUTH_DATA {
                             return None;
                         }
                         let auth_end = pos.checked_add(auth_len)?;
                         let auth_data = actor_signature_bytes.get(pos..auth_end)?;
                         pos = auth_end;
+                        let json_len_end = pos.checked_add(2)?;
                         let json_len = u16::from_le_bytes(
-                            actor_signature_bytes.get(pos..pos + 2)?.try_into().ok()?,
+                            actor_signature_bytes
+                                .get(pos..json_len_end)?
+                                .try_into()
+                                .ok()?,
                         ) as usize;
-                        pos += 2;
+                        pos = json_len_end;
                         if json_len > MAX_SESSION_WEBAUTHN_CLIENT_JSON {
                             return None;
                         }
@@ -644,11 +759,14 @@ impl LimitedKeyGrant {
                         }
                         let sig_rs: &[u8; P256_SIGNATURE_BYTES] =
                             actor_signature_bytes.get(pos..sig_end)?.try_into().ok()?;
-                        Some(verify_webauthn_p256(
+                        Some(verify_webauthn_p256_strict(
                             p256_pk,
                             auth_data,
                             client_data_json,
                             spend_id.as_bytes(),
+                            expected_rp_id_hash,
+                            expected_origin,
+                            true,
                             sig_rs,
                         ))
                     })();
@@ -689,11 +807,13 @@ impl LimitedKeyGrant {
     ///
     /// Stateless: valid if the account has not rotated its key (`docs/KEY_ROTATION_PLAN.md` §4,
     /// problem 1). A node checks through the ledger with the `_in` form.
+    #[must_use]
     pub fn verify_grant(&self, chain: &ChainDomain) -> bool {
         self.verify_grant_in(&crate::key_rotation::NotRotated, chain)
     }
 
     /// The same check as the ledger `keys` says: the key must be the one that may act for the account now.
+    #[must_use]
     pub fn verify_grant_in(
         &self,
         keys: &dyn crate::key_rotation::AccountKeys,
@@ -824,8 +944,9 @@ impl LimitedKeyGrant {
         out.extend_from_slice(&self.expiry_unix.to_le_bytes());
         out.extend_from_slice(&self.salt);
         // Length-prefixed: 65 bytes for Schnorr owners, up to 5,359 for hybrid owners.
-        out.extend_from_slice(&(self.owner_signature_bytes.len() as u16).to_le_bytes());
-        out.extend_from_slice(&self.owner_signature_bytes);
+        let sig_len = u16::try_from(self.owner_signature_bytes.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&sig_len.to_le_bytes());
+        out.extend_from_slice(&self.owner_signature_bytes[..usize::from(sig_len)]);
         match self.session_secret {
             Some(sk) => {
                 out.push(1);
@@ -839,12 +960,14 @@ impl LimitedKeyGrant {
             || self.p256_webauthn_pk.is_some();
         if has_ext {
             out.push(1);
-            out.push(self.allowed_opcodes.len() as u8);
-            for op in &self.allowed_opcodes {
+            let n_ops = u8::try_from(self.allowed_opcodes.len()).unwrap_or(u8::MAX);
+            out.push(n_ops);
+            for op in self.allowed_opcodes.iter().take(usize::from(n_ops)) {
                 out.extend_from_slice(&op.to_le_bytes());
             }
-            out.push(self.per_asset_caps.len() as u8);
-            for (aid, cap) in &self.per_asset_caps {
+            let n_caps = u8::try_from(self.per_asset_caps.len()).unwrap_or(u8::MAX);
+            out.push(n_caps);
+            for (aid, cap) in self.per_asset_caps.iter().take(usize::from(n_caps)) {
                 out.extend_from_slice(aid.as_bytes());
                 out.extend_from_slice(&cap.bits().to_le_bytes());
             }
@@ -852,8 +975,9 @@ impl LimitedKeyGrant {
                 None => out.push(0),
                 Some(list) => {
                     out.push(1);
-                    out.push(list.len() as u8);
-                    for addr in list {
+                    let n_rcpts = u8::try_from(list.len()).unwrap_or(u8::MAX);
+                    out.push(n_rcpts);
+                    for addr in list.iter().take(usize::from(n_rcpts)) {
                         out.extend_from_slice(addr.as_bytes());
                     }
                 }
@@ -862,8 +986,9 @@ impl LimitedKeyGrant {
                 None => out.push(0),
                 Some(pk) => {
                     out.push(1);
-                    out.push(pk.len() as u8);
-                    out.extend_from_slice(pk);
+                    let pk_len = u8::try_from(pk.len()).unwrap_or(u8::MAX);
+                    out.push(pk_len);
+                    out.extend_from_slice(&pk[..usize::from(pk_len)]);
                 }
             }
         }
@@ -892,34 +1017,31 @@ impl LimitedKeyGrant {
         let s_scheme = SignatureScheme::from_u8(raw[97])?;
         let s_root = Hash32::from_bytes(raw[98..130].try_into().ok()?);
         let max_spend = Amount::from_bits(u128::from_le_bytes(raw[130..146].try_into().ok()?));
+        let take_n = |pos: &mut usize, len: usize| -> Option<&[u8]> {
+            let end = pos.checked_add(len)?;
+            let slice = raw.get(*pos..end)?;
+            *pos = end;
+            Some(slice)
+        };
         let mut pos = 146usize;
-        let has_rcpt = *raw.get(pos)?;
-        pos += 1;
+        let has_rcpt = *take_n(&mut pos, 1)?.first()?;
         let allowed_recipient = if has_rcpt == 1 {
-            let a = Address::from_bytes(raw.get(pos..pos + 32)?.try_into().ok()?);
-            pos += 32;
-            Some(a)
+            Some(Address::from_bytes(take_n(&mut pos, 32)?.try_into().ok()?))
         } else if has_rcpt == 0 {
             None
         } else {
             return None;
         };
-        let expiry_unix = u64::from_le_bytes(raw.get(pos..pos + 8)?.try_into().ok()?);
-        pos += 8;
-        let salt: [u8; 16] = raw.get(pos..pos + 16)?.try_into().ok()?;
-        pos += 16;
-        let sig_len = u16::from_le_bytes(raw.get(pos..pos + 2)?.try_into().ok()?) as usize;
-        pos += 2;
+        let expiry_unix = u64::from_le_bytes(take_n(&mut pos, 8)?.try_into().ok()?);
+        let salt: [u8; 16] = take_n(&mut pos, 16)?.try_into().ok()?;
+        let sig_len = u16::from_le_bytes(take_n(&mut pos, 2)?.try_into().ok()?) as usize;
         if sig_len > crate::wire::MAX_ACCOUNT_SIG_BYTES {
             return None;
         }
-        let owner_signature_bytes = raw.get(pos..pos + sig_len)?.to_vec();
-        pos += sig_len;
-        let has_sk = *raw.get(pos)?;
-        pos += 1;
+        let owner_signature_bytes = take_n(&mut pos, sig_len)?.to_vec();
+        let has_sk = *take_n(&mut pos, 1)?.first()?;
         let session_secret = if has_sk == 1 {
-            let sk: [u8; 32] = raw.get(pos..pos + 32)?.try_into().ok()?;
-            pos += 32;
+            let sk: [u8; 32] = take_n(&mut pos, 32)?.try_into().ok()?;
             Some(sk)
         } else if has_sk == 0 {
             None
@@ -931,67 +1053,54 @@ impl LimitedKeyGrant {
         let mut allowed_recipients = None;
         let mut p256_webauthn_pk = None;
         if pos < raw.len() {
-            let ext_flag = *raw.get(pos)?;
-            pos += 1;
+            let ext_flag = *take_n(&mut pos, 1)?.first()?;
             if ext_flag != 1 {
                 return None;
             }
-            let n_ops = *raw.get(pos)? as usize;
-            pos += 1;
+            let n_ops = *take_n(&mut pos, 1)?.first()? as usize;
             if n_ops > MAX_SESSION_OPCODES {
                 return None;
             }
             allowed_opcodes.reserve(n_ops);
             for _ in 0..n_ops {
-                let op = u16::from_le_bytes(raw.get(pos..pos + 2)?.try_into().ok()?);
-                pos += 2;
+                let op = u16::from_le_bytes(take_n(&mut pos, 2)?.try_into().ok()?);
                 allowed_opcodes.push(op);
             }
-            let n_caps = *raw.get(pos)? as usize;
-            pos += 1;
+            let n_caps = *take_n(&mut pos, 1)?.first()? as usize;
             if n_caps > MAX_SESSION_ASSET_CAPS {
                 return None;
             }
             per_asset_caps.reserve(n_caps);
             for _ in 0..n_caps {
-                let aid = Hash32::from_bytes(raw.get(pos..pos + 32)?.try_into().ok()?);
-                pos += 32;
-                let cap = Amount::from_bits(u128::from_le_bytes(
-                    raw.get(pos..pos + 16)?.try_into().ok()?,
-                ));
-                pos += 16;
+                let aid = Hash32::from_bytes(take_n(&mut pos, 32)?.try_into().ok()?);
+                let cap =
+                    Amount::from_bits(u128::from_le_bytes(take_n(&mut pos, 16)?.try_into().ok()?));
                 per_asset_caps.push((aid, cap));
             }
-            match *raw.get(pos)? {
-                0 => pos += 1,
+            match *take_n(&mut pos, 1)?.first()? {
+                0 => {}
                 1 => {
-                    pos += 1;
-                    let n_rcpts = *raw.get(pos)? as usize;
-                    pos += 1;
+                    let n_rcpts = *take_n(&mut pos, 1)?.first()? as usize;
                     if n_rcpts > MAX_SESSION_RECIPIENTS {
                         return None;
                     }
                     let mut list = Vec::with_capacity(n_rcpts);
                     for _ in 0..n_rcpts {
-                        let a = Address::from_bytes(raw.get(pos..pos + 32)?.try_into().ok()?);
-                        pos += 32;
+                        let a = Address::from_bytes(take_n(&mut pos, 32)?.try_into().ok()?);
                         list.push(a);
                     }
                     allowed_recipients = Some(list);
                 }
                 _ => return None,
             }
-            match *raw.get(pos)? {
-                0 => pos += 1,
+            match *take_n(&mut pos, 1)?.first()? {
+                0 => {}
                 1 => {
-                    pos += 1;
-                    let pk_len = *raw.get(pos)? as usize;
-                    pos += 1;
+                    let pk_len = *take_n(&mut pos, 1)?.first()? as usize;
                     if pk_len == 0 || pk_len > MAX_SESSION_P256_PK_BYTES {
                         return None;
                     }
-                    let pk = raw.get(pos..pos + pk_len)?.to_vec();
-                    pos += pk_len;
+                    let pk = take_n(&mut pos, pk_len)?.to_vec();
                     p256_webauthn_pk = Some(pk);
                 }
                 _ => return None,
@@ -1194,6 +1303,7 @@ pub fn sign_limited_key_adjust(
 ///
 /// Stateless: valid if the account has not rotated its key (`docs/KEY_ROTATION_PLAN.md` §4,
 /// problem 1). A node checks through the ledger with the `_in` form.
+#[must_use]
 pub fn verify_limited_key_adjust_sig(
     grant: &LimitedKeyGrant,
     owner_pubkey: &PublicKey,
@@ -1210,6 +1320,7 @@ pub fn verify_limited_key_adjust_sig(
 }
 
 /// The same check as the ledger `keys` says: the key must be the one that may act for the account now.
+#[must_use]
 pub fn verify_limited_key_adjust_sig_in(
     keys: &dyn crate::key_rotation::AccountKeys,
     grant: &LimitedKeyGrant,
@@ -1508,5 +1619,241 @@ mod tests {
         )
         .unwrap();
         assert!(v3_grant.verify_grant_in(&view, &crate::TEST_CHAIN));
+    }
+
+    #[test]
+    fn p0_1_webauthn_strict_rejects_cross_rp_cross_origin_ceremony_and_missing_uv() {
+        use crate::consensus_tx::opcodes::OP_SESSION_KEYS;
+        use xcr_crypto::{WEBAUTHN_FLAG_UP, WEBAUTHN_FLAG_UV, normalize_low_s};
+
+        // P-256 group order `n` (little-endian limbs) for deterministic test signing with `k = 1`.
+        const N_MOD: [u64; 4] = [
+            0xF3B9_CAC2_FC63_2551,
+            0xBCE6_FAAD_A717_9E84,
+            0xFFFF_FFFF_FFFF_FFFF,
+            0xFFFF_FFFF_0000_0000,
+        ];
+        fn be_to_limbs(b: &[u8; 32]) -> [u64; 4] {
+            [
+                u64::from_be_bytes(b[24..32].try_into().unwrap()),
+                u64::from_be_bytes(b[16..24].try_into().unwrap()),
+                u64::from_be_bytes(b[8..16].try_into().unwrap()),
+                u64::from_be_bytes(b[0..8].try_into().unwrap()),
+            ]
+        }
+        fn limbs_to_be(a: [u64; 4]) -> [u8; 32] {
+            let mut out = [0u8; 32];
+            out[0..8].copy_from_slice(&a[3].to_be_bytes());
+            out[8..16].copy_from_slice(&a[2].to_be_bytes());
+            out[16..24].copy_from_slice(&a[1].to_be_bytes());
+            out[24..32].copy_from_slice(&a[0].to_be_bytes());
+            out
+        }
+        fn sbb4(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], u64) {
+            let (d0, b0) = a[0].overflowing_sub(b[0]);
+            let (t1, b1a) = a[1].overflowing_sub(b[1]);
+            let (d1, b1b) = t1.overflowing_sub(b0 as u64);
+            let br1 = (b1a as u64) + (b1b as u64);
+            let (t2, b2a) = a[2].overflowing_sub(b[2]);
+            let (d2, b2b) = t2.overflowing_sub(br1);
+            let br2 = (b2a as u64) + (b2b as u64);
+            let (t3, b3a) = a[3].overflowing_sub(b[3]);
+            let (d3, b3b) = t3.overflowing_sub(br2);
+            ([d0, d1, d2, d3], (b3a as u64) + (b3b as u64))
+        }
+        fn add_mod_n(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+            let (s0, c0) = a[0].overflowing_add(b[0]);
+            let (t1, c1a) = a[1].overflowing_add(b[1]);
+            let (s1, c1b) = t1.overflowing_add(c0 as u64);
+            let c1 = (c1a as u64) + (c1b as u64);
+            let (t2, c2a) = a[2].overflowing_add(b[2]);
+            let (s2, c2b) = t2.overflowing_add(c1);
+            let c2 = (c2a as u64) + (c2b as u64);
+            let (t3, c3a) = a[3].overflowing_add(b[3]);
+            let (s3, c3b) = t3.overflowing_add(c2);
+            let carry = (c3a as u64) + (c3b as u64);
+            let sum = [s0, s1, s2, s3];
+            let (sub, borrow) = sbb4(sum, N_MOD);
+            if carry != 0 || borrow == 0 { sub } else { sum }
+        }
+        fn mod_n(a: [u64; 4]) -> [u64; 4] {
+            let (sub, borrow) = sbb4(a, N_MOD);
+            if borrow == 0 { sub } else { a }
+        }
+        fn base64url_nopad(input: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+            let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
+            let mut i = 0;
+            while i + 3 <= input.len() {
+                let n = ((input[i] as u32) << 16)
+                    | ((input[i + 1] as u32) << 8)
+                    | (input[i + 2] as u32);
+                out.push(TABLE[((n >> 18) & 0x3f) as usize]);
+                out.push(TABLE[((n >> 12) & 0x3f) as usize]);
+                out.push(TABLE[((n >> 6) & 0x3f) as usize]);
+                out.push(TABLE[(n & 0x3f) as usize]);
+                i += 3;
+            }
+            let rem = input.len() - i;
+            if rem == 1 {
+                let n = (input[i] as u32) << 16;
+                out.push(TABLE[((n >> 18) & 0x3f) as usize]);
+                out.push(TABLE[((n >> 12) & 0x3f) as usize]);
+            } else if rem == 2 {
+                let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+                out.push(TABLE[((n >> 18) & 0x3f) as usize]);
+                out.push(TABLE[((n >> 12) & 0x3f) as usize]);
+                out.push(TABLE[((n >> 6) & 0x3f) as usize]);
+            }
+            String::from_utf8(out).unwrap()
+        }
+        // Test-only ECDSA P-256 signing using secret key `sk = 7` and nonce `k = 1` (R = G).
+        let mut sk_bytes = [0u8; 32];
+        sk_bytes[31] = 7;
+        let pk_sec1 = xcr_crypto::p256_public_key_from_secret(&sk_bytes).unwrap();
+        let mut k1_bytes = [0u8; 32];
+        k1_bytes[31] = 1;
+        let g_sec1 = xcr_crypto::p256_public_key_from_secret(&k1_bytes).unwrap();
+        let rx: [u8; 32] = g_sec1[1..33].try_into().unwrap();
+        let r_limbs = mod_n(be_to_limbs(&rx));
+
+        let sign_webauthn = |auth_data: &[u8], client_data_json: &[u8]| -> Vec<u8> {
+            let cdh = sha256(client_data_json);
+            let mut msg = Vec::with_capacity(auth_data.len() + 32);
+            msg.extend_from_slice(auth_data);
+            msg.extend_from_slice(&cdh);
+            let digest = sha256(&msg);
+            let z = mod_n(be_to_limbs(&digest));
+            // s = k^-1 * (z + 7 * r) mod n = z + 7 * r mod n (since k = 1).
+            let mut s = z;
+            for _ in 0..7 {
+                s = add_mod_n(s, r_limbs);
+            }
+            let mut raw_sig = [0u8; P256_SIGNATURE_BYTES];
+            raw_sig[..32].copy_from_slice(&limbs_to_be(r_limbs));
+            raw_sig[32..].copy_from_slice(&limbs_to_be(s));
+            let low_s = normalize_low_s(&raw_sig).unwrap();
+            encode_webauthn_session_sig(auth_data, client_data_json, &low_s).unwrap()
+        };
+
+        let alice = [0x41; 32];
+        let merchant = Address::from_bytes([0x11; 32]);
+        let grant = LimitedKeyGrant::issue_with_policy(
+            &crate::TEST_CHAIN,
+            &alice,
+            Amount::from_credits(5).unwrap(),
+            Some(merchant),
+            1_900_000_000,
+            [0x55; 32],
+            alloc::vec![OP_SESSION_KEYS],
+            alloc::vec![],
+            None,
+            Some(pk_sec1.to_vec()),
+        )
+        .unwrap();
+        let spend_id = limited_key_spend_digest(
+            &crate::TEST_CHAIN,
+            &grant.session_id,
+            &merchant,
+            Amount::from_bits(1_000),
+            Amount::from_bits(500),
+            &[0x99; 16],
+        );
+        let chal_b64 = base64url_nopad(spend_id.as_bytes());
+
+        let make_auth = |rp_id: &str, flags: u8| -> [u8; 37] {
+            let mut ad = [0u8; 37];
+            ad[..32].copy_from_slice(&sha256(rp_id.as_bytes()));
+            ad[32] = flags;
+            ad[33..37].copy_from_slice(&1u32.to_be_bytes());
+            ad
+        };
+
+        // 1. Valid strict WebAuthn assertion (matching RP ID, origin, webauthn.get, !crossOrigin, UP|UV) PASSES.
+        let valid_auth = make_auth(CREDITS_WEBAUTHN_RP_ID, WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV);
+        let valid_json = format!(
+            "{{\"type\":\"webauthn.get\",\"challenge\":\"{chal_b64}\",\"origin\":\"{CREDITS_WEBAUTHN_ORIGIN}\",\"crossOrigin\":false}}"
+        );
+        let valid_sig = sign_webauthn(&valid_auth, valid_json.as_bytes());
+        assert_eq!(
+            grant.verify_session_spend_signature(&spend_id, &grant.session_pubkey, &valid_sig),
+            Ok(())
+        );
+
+        // 2. Cross-RP (`wrong rpIdHash`) with valid P-256 signature -> REJECTED!
+        let cross_rp_auth = make_auth("evil.example", WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV);
+        let cross_rp_sig = sign_webauthn(&cross_rp_auth, valid_json.as_bytes());
+        assert_eq!(
+            grant.verify_session_spend_signature(&spend_id, &grant.session_pubkey, &cross_rp_sig),
+            Err(LimitedKeyPolicyError::BadSessionSignature)
+        );
+
+        // 3a. Cross-origin (`crossOrigin: true`) with valid P-256 signature -> REJECTED!
+        let cross_origin_true_json = format!(
+            "{{\"type\":\"webauthn.get\",\"challenge\":\"{chal_b64}\",\"origin\":\"{CREDITS_WEBAUTHN_ORIGIN}\",\"crossOrigin\":true}}"
+        );
+        let cross_origin_true_sig = sign_webauthn(&valid_auth, cross_origin_true_json.as_bytes());
+        assert_eq!(
+            grant.verify_session_spend_signature(
+                &spend_id,
+                &grant.session_pubkey,
+                &cross_origin_true_sig
+            ),
+            Err(LimitedKeyPolicyError::BadSessionSignature)
+        );
+
+        // 3b. Wrong origin (`https://phishing.example`) with valid P-256 signature -> REJECTED!
+        let wrong_origin_json = format!(
+            "{{\"type\":\"webauthn.get\",\"challenge\":\"{chal_b64}\",\"origin\":\"https://phishing.example\",\"crossOrigin\":false}}"
+        );
+        let wrong_origin_sig = sign_webauthn(&valid_auth, wrong_origin_json.as_bytes());
+        assert_eq!(
+            grant.verify_session_spend_signature(
+                &spend_id,
+                &grant.session_pubkey,
+                &wrong_origin_sig
+            ),
+            Err(LimitedKeyPolicyError::BadSessionSignature)
+        );
+
+        // 4. Ceremony confusion (`"type": "webauthn.create"`) with valid P-256 signature -> REJECTED!
+        let create_ceremony_json = format!(
+            "{{\"type\":\"webauthn.create\",\"challenge\":\"{chal_b64}\",\"origin\":\"{CREDITS_WEBAUTHN_ORIGIN}\",\"crossOrigin\":false}}"
+        );
+        let create_ceremony_sig = sign_webauthn(&valid_auth, create_ceremony_json.as_bytes());
+        assert_eq!(
+            grant.verify_session_spend_signature(
+                &spend_id,
+                &grant.session_pubkey,
+                &create_ceremony_sig
+            ),
+            Err(LimitedKeyPolicyError::BadSessionSignature)
+        );
+
+        // 5. Missing UV flag (`WEBAUTHN_FLAG_UP` only) with valid P-256 signature -> REJECTED!
+        let no_uv_auth = make_auth(CREDITS_WEBAUTHN_RP_ID, WEBAUTHN_FLAG_UP);
+        let no_uv_sig = sign_webauthn(&no_uv_auth, valid_json.as_bytes());
+        assert_eq!(
+            grant.verify_session_spend_signature(&spend_id, &grant.session_pubkey, &no_uv_sig),
+            Err(LimitedKeyPolicyError::BadSessionSignature)
+        );
+    }
+
+    #[test]
+    fn limited_key_grant_debug_redacts_session_secret() {
+        let mut grant = LimitedKeyGrant::issue(
+            &crate::TEST_CHAIN,
+            &[0x41; 32],
+            Amount::from_credits(1).unwrap(),
+            None,
+            1_900_000_000,
+            [0x22; 32],
+        )
+        .unwrap();
+        grant.session_secret = Some([0xDE; 32]);
+        let dbg = format!("{grant:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("222, 222, 222"));
     }
 }

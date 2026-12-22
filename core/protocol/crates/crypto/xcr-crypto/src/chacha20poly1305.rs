@@ -32,12 +32,29 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! ChaCha20-Poly1305 authenticated encryption (RFC 8439), in safe Rust.
+//! ChaCha20-Poly1305 (RFC 8439) and XChaCha20-Poly1305 (`draft-irtf-cfrg-xchacha`) authenticated
+//! encryption, in safe Rust.
 //!
-//! Used by the P2P session cipher. With 256-bit keys it keeps 128-bit security against a
-//! quantum attacker (Grover's algorithm halves symmetric key strength), and it runs about
-//! ten times faster than the SHA-256 keystream it replaced
-//! (`docs/CODE_EFFICIENCY_AND_QUALITY.md` §4.1). Checked against the RFC 8439 test vectors.
+//! Used by the P2P session cipher and wallet/custody envelopes. With 256-bit keys it keeps
+//! 128-bit security against a quantum attacker (Grover's algorithm halves symmetric key strength),
+//! and XChaCha20-Poly1305 extends the nonce to 192 bits (24 bytes) via HChaCha20 subkey derivation
+//! so random OS nonces are safe from birthday collisions even across billions of encryptions.
+//! Checked against the RFC 8439 and `draft-irtf-cfrg-xchacha` (§2.2.1 & §A.3.1) test vectors.
+
+/// Standard IETF RFC 8439 ChaCha20-Poly1305 nonce length in bytes (`96` bits).
+pub const CHACHA20_NONCE_LEN: usize = 12;
+
+/// Extended `draft-irtf-cfrg-xchacha` XChaCha20-Poly1305 nonce length in bytes (`192` bits).
+pub const XCHACHA20_NONCE_LEN: usize = 24;
+
+/// Poly1305 authentication tag length in bytes (`128` bits).
+pub const POLY1305_TAG_LEN: usize = 16;
+
+const _: () = {
+    assert!(CHACHA20_NONCE_LEN == 12);
+    assert!(XCHACHA20_NONCE_LEN == 24);
+    assert!(POLY1305_TAG_LEN == 16);
+};
 
 const SIGMA: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
 
@@ -88,17 +105,25 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     out
 }
 
-/// Validates that encrypting `len` bytes starting at `counter` will not overflow the RFC 8439
-/// 32-bit ChaCha20 block counter.
+/// Returns `true` iff encrypting `len` bytes starting at `counter` fits within the RFC 8439
+/// 32-bit ChaCha20 block counter without wrapping.
 ///
 /// Computed in `u64` so 32-bit targets (`wasm32` / `i686`, where `usize::MAX == u32::MAX`)
 /// cannot overflow `(u32::MAX - counter) as usize + 1` when `counter == 0` (`H-02`).
 #[inline]
-pub(crate) fn check_chacha20_counter(counter: u32, len: usize) {
+#[must_use]
+pub(crate) const fn chacha20_counter_fits(counter: u32, len: usize) -> bool {
     let blocks = len.div_ceil(64) as u64;
-    let remaining_blocks = u64::from(u32::MAX - counter) + 1;
+    let remaining_blocks = (u32::MAX - counter) as u64 + 1;
+    blocks <= remaining_blocks
+}
+
+/// Validates that encrypting `len` bytes starting at `counter` will not overflow the RFC 8439
+/// 32-bit ChaCha20 block counter.
+#[inline]
+pub(crate) fn check_chacha20_counter(counter: u32, len: usize) {
     assert!(
-        blocks <= remaining_blocks,
+        chacha20_counter_fits(counter, len),
         "ChaCha20 block counter overflow"
     );
 }
@@ -116,11 +141,56 @@ pub(crate) fn chacha20_xor_scalar(key: &[u8; 32], counter: u32, nonce: &[u8; 12]
     }
 }
 
+/// Fallible ChaCha20 XOR: returns `false` without mutating `data` if `data.len()` starting at
+/// `counter` would overflow the 32-bit ChaCha20 block counter.
+#[inline]
+#[must_use]
+pub fn try_chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) -> bool {
+    if !chacha20_counter_fits(counter, data.len()) {
+        return false;
+    }
+    crate::backend::active_crypto_backend().chacha20_xor(key, counter, nonce, data);
+    true
+}
+
 /// XORs `data` in place with the ChaCha20 keystream starting at block `counter` (§2.4),
 /// dispatching through [`crate::backend::active_crypto_backend`].
 #[inline]
 pub fn chacha20_xor(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
     crate::backend::active_crypto_backend().chacha20_xor(key, counter, nonce, data);
+}
+
+/// HChaCha20 subkey derivation function (`draft-irtf-cfrg-xchacha` §2.2).
+///
+/// Runs 20 ChaCha rounds over `(SIGMA, key, nonce)` without adding back the initial state and
+/// outputs the first and last 128-bit rows (`state[0..4] || state[12..16]`) as a 32-byte subkey.
+#[must_use]
+pub fn hchacha20(key: &[u8; 32], nonce: &[u8; 16]) -> [u8; 32] {
+    let mut s = [0u32; 16];
+    s[..4].copy_from_slice(&SIGMA);
+    for i in 0..8 {
+        s[4 + i] = le32(&key[i * 4..]);
+    }
+    for i in 0..4 {
+        s[12 + i] = le32(&nonce[i * 4..]);
+    }
+    for _ in 0..10 {
+        quarter_round(&mut s, 0, 4, 8, 12);
+        quarter_round(&mut s, 1, 5, 9, 13);
+        quarter_round(&mut s, 2, 6, 10, 14);
+        quarter_round(&mut s, 3, 7, 11, 15);
+        quarter_round(&mut s, 0, 5, 10, 15);
+        quarter_round(&mut s, 1, 6, 11, 12);
+        quarter_round(&mut s, 2, 7, 8, 13);
+        quarter_round(&mut s, 3, 4, 9, 14);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&s[i].to_le_bytes());
+        out[16 + i * 4..16 + i * 4 + 4].copy_from_slice(&s[12 + i].to_le_bytes());
+    }
+    crate::zeroize_slice(&mut s);
+    out
 }
 
 /// Poly1305 (§2.5) with 26-bit limbs, as in the well-known "donna" implementation.
@@ -289,14 +359,47 @@ fn aead_tag(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> 
     p.finish()
 }
 
-/// Encrypts `plaintext` in place and returns the 16-byte tag (AEAD_CHACHA20_POLY1305, §2.8).
+/// Fallible RFC 8439 ChaCha20-Poly1305 encryption in place, returning `None` without mutating
+/// `data` if `data.len()` exceeds the 32-bit block counter ceiling (`256 GiB - 64 B`).
+#[must_use]
+pub fn try_seal_in_place(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    data: &mut [u8],
+) -> Option<[u8; 16]> {
+    if !try_chacha20_xor(key, 1, nonce, data) {
+        return None;
+    }
+    Some(aead_tag(key, nonce, aad, data))
+}
+
+/// Encrypts `data` in place and returns the 16-byte tag (`AEAD_CHACHA20_POLY1305`, RFC 8439 §2.8).
+///
+/// # Examples
+///
+/// ```
+/// use xcr_crypto::chacha20poly1305::{open_in_place, seal_in_place};
+///
+/// let key = [0x42u8; 32];
+/// let nonce = [0x07u8; 12];
+/// let aad = b"header";
+/// let mut buf = b"hello credits".to_vec();
+///
+/// let tag = seal_in_place(&key, &nonce, aad, &mut buf);
+/// assert_ne!(&buf[..], b"hello credits");
+/// assert!(open_in_place(&key, &nonce, aad, &mut buf, &tag));
+/// assert_eq!(&buf[..], b"hello credits");
+/// ```
 pub fn seal_in_place(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], data: &mut [u8]) -> [u8; 16] {
     chacha20_xor(key, 1, nonce, data);
     aead_tag(key, nonce, aad, data)
 }
 
-/// Checks `tag` and, only if it matches, decrypts `data` in place. Returns `false` (and
-/// leaves `data` unchanged) if the tag is wrong.
+/// Checks `tag` and, only if it matches and `data.len()` fits the 32-bit ChaCha20 block counter,
+/// decrypts `data` in place. Returns `false` (leaving `data` unchanged) on tag mismatch or
+/// counter overflow.
+#[must_use]
 pub fn open_in_place(
     key: &[u8; 32],
     nonce: &[u8; 12],
@@ -304,12 +407,90 @@ pub fn open_in_place(
     data: &mut [u8],
     tag: &[u8; 16],
 ) -> bool {
+    if !chacha20_counter_fits(1, data.len()) {
+        return false;
+    }
     let expected = aead_tag(key, nonce, aad, data);
     if !crate::ct_eq_slice(&expected, tag) {
         return false;
     }
     chacha20_xor(key, 1, nonce, data);
     true
+}
+
+#[inline]
+fn xchacha20_subkey_and_nonce(key: &[u8; 32], nonce: &[u8; 24]) -> ([u8; 32], [u8; 12]) {
+    let hnonce: [u8; 16] = [
+        nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7], nonce[8],
+        nonce[9], nonce[10], nonce[11], nonce[12], nonce[13], nonce[14], nonce[15],
+    ];
+    let subkey = hchacha20(key, &hnonce);
+    let chacha_nonce: [u8; 12] = [
+        0, 0, 0, 0, nonce[16], nonce[17], nonce[18], nonce[19], nonce[20], nonce[21], nonce[22],
+        nonce[23],
+    ];
+    (subkey, chacha_nonce)
+}
+
+/// Fallible `XChaCha20-Poly1305` (`draft-irtf-cfrg-xchacha` §2.3) encryption in place with a
+/// 24-byte nonce, returning `None` without mutating `data` on block-counter overflow.
+#[must_use]
+pub fn try_xchacha20_seal_in_place(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    data: &mut [u8],
+) -> Option<[u8; 16]> {
+    let (mut subkey, chacha_nonce) = xchacha20_subkey_and_nonce(key, nonce);
+    let tag = try_seal_in_place(&subkey, &chacha_nonce, aad, data);
+    crate::zeroize_bytes(&mut subkey);
+    tag
+}
+
+/// Encrypts `data` in place with `XChaCha20-Poly1305` (`draft-irtf-cfrg-xchacha` §2.3, 192-bit
+/// nonce) and returns the 16-byte Poly1305 tag.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_crypto::chacha20poly1305::{xchacha20_open_in_place, xchacha20_seal_in_place};
+///
+/// let key = [0x11u8; 32];
+/// let nonce = [0x22u8; 24];
+/// let aad = b"XCRWFL02";
+/// let mut buf = b"wallet sidecar".to_vec();
+///
+/// let tag = xchacha20_seal_in_place(&key, &nonce, aad, &mut buf);
+/// assert!(xchacha20_open_in_place(&key, &nonce, aad, &mut buf, &tag));
+/// assert_eq!(&buf[..], b"wallet sidecar");
+/// ```
+pub fn xchacha20_seal_in_place(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    data: &mut [u8],
+) -> [u8; 16] {
+    let (mut subkey, chacha_nonce) = xchacha20_subkey_and_nonce(key, nonce);
+    let tag = seal_in_place(&subkey, &chacha_nonce, aad, data);
+    crate::zeroize_bytes(&mut subkey);
+    tag
+}
+
+/// Authenticates `tag` and, only if it matches, decrypts `data` in place with
+/// `XChaCha20-Poly1305` (`draft-irtf-cfrg-xchacha` §2.3, 192-bit nonce). Returns `false`
+/// (leaving `data` unchanged) on tag mismatch or block-counter overflow.
+#[must_use]
+pub fn xchacha20_open_in_place(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    data: &mut [u8],
+    tag: &[u8; 16],
+) -> bool {
+    let (mut subkey, chacha_nonce) = xchacha20_subkey_and_nonce(key, nonce);
+    let ok = open_in_place(&subkey, &chacha_nonce, aad, data, tag);
+    crate::zeroize_bytes(&mut subkey);
+    ok
 }
 
 #[cfg(test)]
@@ -581,5 +762,88 @@ mod tests {
     #[should_panic(expected = "ChaCha20 block counter overflow")]
     fn chacha20_counter_overflow_at_u32_max_plus_one_block_panics() {
         check_chacha20_counter(u32::MAX, 65);
+    }
+
+    #[test]
+    fn fallible_chacha20_counter_check_rejects_overflow_without_panicking() {
+        assert!(chacha20_counter_fits(u32::MAX, 64));
+        assert!(!chacha20_counter_fits(u32::MAX, 65));
+        let key = [0x11u8; 32];
+        let nonce = [0x22u8; 12];
+        let mut buf = [0x5Au8; 65];
+        assert!(!try_chacha20_xor(&key, u32::MAX, &nonce, &mut buf));
+        assert_eq!(buf, [0x5Au8; 65], "overflow must leave data untouched");
+    }
+
+    #[test]
+    fn draft_irtf_cfrg_xchacha_2_2_1_hchacha20() {
+        let key = arr::<32>("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        let nonce = arr::<16>("000000090000004a0000000031415927");
+        assert_eq!(
+            hchacha20(&key, &nonce).to_vec(),
+            hex("82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc")
+        );
+    }
+
+    #[test]
+    fn draft_irtf_cfrg_xchacha_a_3_1_xchacha20_poly1305() {
+        let key = arr::<32>("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+        let nonce = arr::<24>("404142434445464748494a4b4c4d4e4f5051525354555657");
+        let aad = hex("50515253c0c1c2c3c4c5c6c7");
+        let mut data = SUNSCREEN.to_vec();
+        let tag = xchacha20_seal_in_place(&key, &nonce, &aad, &mut data);
+        assert_eq!(
+            data,
+            hex(
+                "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb\
+                 731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b452\
+                 2f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff9\
+                 21f9664c97637da9768812f615c68b13b52e"
+            )
+        );
+        assert_eq!(tag.to_vec(), hex("c0875924c1c7987947deafd8780acf49"));
+
+        let sealed = data.clone();
+        // Tampering any ciphertext byte, AAD byte, nonce byte, or tag byte is rejected cleanly.
+        let mut bad_ct = sealed.clone();
+        bad_ct[0] ^= 1;
+        assert!(!xchacha20_open_in_place(
+            &key,
+            &nonce,
+            &aad,
+            &mut bad_ct,
+            &tag
+        ));
+        let mut bad_nonce = nonce;
+        bad_nonce[23] ^= 1;
+        let mut untouched = sealed.clone();
+        assert!(!xchacha20_open_in_place(
+            &key,
+            &bad_nonce,
+            &aad,
+            &mut untouched,
+            &tag
+        ));
+        assert_eq!(untouched, sealed);
+        let mut bad_tag = tag;
+        bad_tag[0] ^= 1;
+        assert!(!xchacha20_open_in_place(
+            &key,
+            &nonce,
+            &aad,
+            &mut untouched,
+            &bad_tag
+        ));
+        assert_eq!(untouched, sealed);
+
+        // Genuine decryption recovers exact plaintext.
+        assert!(xchacha20_open_in_place(&key, &nonce, &aad, &mut data, &tag));
+        assert_eq!(data, SUNSCREEN);
+
+        // Fallible API agrees bit-for-bit.
+        let mut data2 = SUNSCREEN.to_vec();
+        let tag2 = try_xchacha20_seal_in_place(&key, &nonce, &aad, &mut data2).unwrap();
+        assert_eq!(data2, sealed);
+        assert_eq!(tag2, tag);
     }
 }

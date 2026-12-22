@@ -106,7 +106,7 @@ pub use pool_air::{
     verify_era_migration_revival_pq128,
 };
 pub use pool_tx::{
-    MAX_INPUTS, MAX_OUTPUTS, build_pool_tx_global, build_pool_tx_pq128_asset,
+    MAX_INPUTS, MAX_OUTPUTS, PoolTxEncodeError, build_pool_tx_global, build_pool_tx_pq128_asset,
     build_pool_tx_pq128_asset_in_era, build_pool_tx_pq128_global, try_encode_note, try_note_bytes,
 };
 pub use pq_reserves::{

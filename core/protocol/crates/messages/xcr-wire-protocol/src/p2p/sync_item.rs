@@ -229,10 +229,28 @@ pub(super) const SYNC_ITEM_CRITICAL: u8 = 0x01;
 impl SyncItem {
     /// Whether an importing node must understand this item to have correct state. Every item
     /// this release defines is; a later release may add optional ones.
+    #[must_use]
     pub fn is_critical(&self) -> bool {
         match self {
             Self::Unrecognized { critical, .. } => *critical,
-            _ => true,
+            Self::Header { .. }
+            | Self::CommitteeMember { .. }
+            | Self::ActiveShare { .. }
+            | Self::Account { .. }
+            | Self::StealthUtxo { .. }
+            | Self::SpentNullifier(_)
+            | Self::FinalizedTx(_)
+            | Self::KeyBundle { .. }
+            | Self::ValidatorKeyBundle(_)
+            | Self::ContractRecord(_)
+            | Self::MinerBalance { .. }
+            | Self::GenesisSealLink { .. }
+            | Self::SealLink { .. }
+            | Self::SealBody { .. }
+            | Self::HandoverSealLink { .. }
+            | Self::StealthOutputV3 { .. }
+            | Self::SnapshotPageProof { .. }
+            | Self::EpochWorkWitness { .. } => true,
         }
     }
 
@@ -272,18 +290,24 @@ impl SyncItem {
     /// Writes the item as a sync-page frame: `flags | len u32 | item`. The frame lets a
     /// release that doesn't know the item's tag step over it (`docs/UPGRADES.md`).
     pub fn encode_framed(&self, out: &mut Vec<u8>) {
+        if self.try_encode_framed(out).is_ok() {
+            return;
+        }
         out.push(if self.is_critical() {
             SYNC_ITEM_CRITICAL
         } else {
             0
         });
-        out.extend_from_slice(&(self.encoded_len() as u32).to_le_bytes());
+        let len = u32::try_from(self.encoded_len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&len.to_le_bytes());
         self.encode_into(out);
     }
 
-    /// Reads one sync-page frame. Rejects non-zero reserved flag bits and caps unrecognized items
-    /// at [`MAX_SYNC_CONTRACT_RECORD_BYTES`]. An unknown tag becomes [`SyncItem::Unrecognized`];
-    /// a known tag that doesn't decode to exactly the frame's length is corrupt (`None`).
+    /// Reads one sync-page frame. Rejects non-zero reserved flag bits, mismatched criticality
+    /// flags on known items, and oversized unrecognized items (`> MAX_SYNC_CONTRACT_RECORD_BYTES`).
+    /// An unknown tag becomes [`SyncItem::Unrecognized`]; a known tag that doesn't decode to
+    /// exactly the frame's length or disagrees with its canonical criticality flag is corrupt
+    /// (`None`).
     pub fn decode_framed(bytes: &[u8], pos: &mut usize) -> Option<Self> {
         let flags = *bytes.get(*pos)?;
         if flags & !SYNC_ITEM_CRITICAL != 0 {
@@ -305,7 +329,12 @@ impl SyncItem {
         }
         let mut inner = 0usize;
         let item = Self::decode_from(body, &mut inner)?;
-        (inner == body.len()).then_some(item)
+        let expected_flags = if item.is_critical() {
+            SYNC_ITEM_CRITICAL
+        } else {
+            0
+        };
+        (inner == body.len() && flags == expected_flags).then_some(item)
     }
 }
 

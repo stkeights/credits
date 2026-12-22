@@ -106,7 +106,11 @@ pub use backend::{
     BackendParityError, CryptoBackend, ScalarBackend, active_crypto_backend,
     register_crypto_backend, register_verified_crypto_backend, verify_backend_bit_exact,
 };
-pub use blake2b::{Blake2b, blake2b_512, blake2b_into};
+pub use blake2b::{Blake2b, Blake2bError, blake2b_512, blake2b_into, try_blake2b_into};
+pub use chacha20poly1305::{
+    CHACHA20_NONCE_LEN, POLY1305_TAG_LEN, XCHACHA20_NONCE_LEN, hchacha20, xchacha20_open_in_place,
+    xchacha20_seal_in_place,
+};
 pub use constant_time::ct_eq_slice;
 pub use custody_codecs::sidecars::{
     COPILOT_UNDO_PREFIX, DEX_BATCH_AUCTION_CLEAR_DOMAIN, DISK_STATE_RANGE_EMPTY_DOMAIN,
@@ -193,8 +197,7 @@ pub use keystore_codec::{
     is_encrypted_wallet_bytes, is_hardened_wallet_bytes, is_legacy_paired_wallet_bytes,
     is_one_slot_wallet_bytes, is_paired_wallet_bytes, is_wallet_file_bytes, keystore_header,
     keystore_needs_upgrade, legacy_slot_range, newer_wallet_format, open_any_wallet,
-    open_keystore_slot, open_legacy_slot, open_legacy_xcrenc01, open_legacy_xcrenc03,
-    open_paired_wallet, open_slot, open_wallet_bytes, parse_keystore_header,
+    open_keystore_slot, open_paired_wallet, open_slot, open_wallet_bytes, parse_keystore_header,
     parse_keystore_header_with_limits, seal_keystore_slot_with_salt, seal_legacy_slot_with_entropy,
     seal_legacy_xcrenc01, seal_legacy_xcrenc03, seal_one_slot_wallet_with_salt,
     seal_paired_wallet_with_decoy_entropy, seal_paired_wallet_with_entropy, seal_plain_wallet,
@@ -219,14 +222,15 @@ pub use p256::{
     WEBAUTHN_FLAG_UP, WEBAUTHN_FLAG_UV, WEBAUTHN_MIN_AUTH_DATA_BYTES, der_to_raw_rs,
     normalize_low_s, p256_public_key_from_secret, validate_public_key as validate_p256_public_key,
     verify_low_s as verify_p256_low_s, verify_prehash_low_s as verify_p256_prehash_low_s,
-    verify_prehash_raw as verify_p256_prehash_raw, verify_raw as verify_p256_raw,
-    verify_webauthn_digest, verify_webauthn_p256, verify_webauthn_p256_strict,
+    verify_webauthn_p256_strict,
 };
 pub use prepared_cache::{DEFAULT_PREPARED_KEY_CACHE_CAPACITY, PreparedKeyCache};
 pub use schnorr25519::{schnorr_sign, schnorr_sign_hedged, schnorr_verify};
 pub use session_cipher::{MAX_SESSION_PACKET_BYTES, SessionCipher};
 pub use sha256::{
-    SHA256_IV, Sha256, Sha512, hmac_sha512, sha256, sha256_compress_words, sha512, sha512_half,
+    HKDF_SHA256_MAX_OUTPUT_BYTES, HMAC_SHA256_BLOCK_BYTES, HMAC_SHA256_OUTPUT_BYTES, SHA256_IV,
+    Sha256, Sha512, hkdf_expand_sha256, hkdf_extract_sha256, hmac_sha256, hmac_sha512, sha256,
+    sha256_compress_words, sha512, sha512_half,
 };
 pub use signing_keys::{
     AgileSigError, AgileStoredKey, Keypair, MAX_AGILE_SIG_BYTES, PublicKey,
@@ -241,40 +245,38 @@ pub use slh_dsa::{
     SLH_DSA_SHAKE_128S, SLH_DSA_SHAKE_128S_SIG_BYTES, SLH_DSA_SHAKE_256S,
     SLH_DSA_SHAKE_256S_SIG_BYTES, SLH_DSA_SK_BYTES, SlhDsa256sPublicKey, SlhDsa256sSecretKey,
     SlhDsaError, SlhDsaParamSet, SlhDsaParams, SlhDsaPublicKey, SlhDsaSecretKey,
-    slh_256s_keygen_internal, slh_256s_sign_internal, slh_256s_verify_internal,
-    slh_keygen_internal, slh_sign_internal, slh_verify_internal, verify as verify_slh_dsa,
-    verify_256s as verify_slh_dsa_256s, verify_any as verify_slh_dsa_any,
+    verify as verify_slh_dsa, verify_256s as verify_slh_dsa_256s, verify_any as verify_slh_dsa_any,
 };
 pub use stealth::{
-    MAX_SEALED_STEALTH_MEMO_BYTES, MAX_STEALTH_CLAIM_BYTES, MAX_STEALTH_MEMO_BYTES,
-    MAX_STEALTH_OUT_CIPHERTEXT_BYTES, STEALTH_KEM_CT_BYTES, STEALTH_KEM_EK_BYTES,
-    STEALTH_MEMO_NONCE_LEN, STEALTH_META_ADDRESS_BYTES, STEALTH_OUTPUT_MIN_BYTES,
-    STEALTH_OUTPUT_V4_VERSION, STEALTH_POST_LATTICE_CLAIM_BYTES, STEALTH_UNLINKABLE_CLAIM_BYTES,
-    STEALTH_URI_MAX_LEN, STEALTH_V4_DIVERSIFY_DOMAIN, STEALTH_VIEW_KEY_BYTES, StealthClaim,
-    StealthClaimMode, StealthKeypair, StealthKeypairV4, StealthMetaAddress, StealthMetaAddressV4,
-    StealthOutput, StealthOutputV4, StealthViewKey, StealthViewKeyV4, compute_view_tag,
-    compute_view_tag_v2, decrypt_stealth_memo, derive_stealth_memo_key_v3_from_kem,
-    derive_stealth_output, derive_stealth_output_v4, derive_stealth_output_with_memo_key,
-    derive_stealth_output_with_ovk, is_valid_stealth_announcement,
-    is_valid_versioned_stealth_announcement, matches_view_tag, matches_view_tag_v2,
-    one_time_address_for, open_legacy_stealth_memo_v1, open_outgoing_receipt, open_stealth_memo,
-    parse_stealth_short_code, seal_outgoing_receipt, seal_stealth_memo, stealth_address_id,
-    stealth_v3_one_time_address, stealth_v4_one_time_address_for, stealth_v4_spend_auth_commit,
-    verify_stealth_claim,
+    MAX_SEALED_STEALTH_MEMO_BYTES, MAX_SEALED_STEALTH_MEMO_V2_BYTES, MAX_STEALTH_CLAIM_BYTES,
+    MAX_STEALTH_MEMO_BYTES, MAX_STEALTH_OUT_CIPHERTEXT_BYTES, STEALTH_KEM_CT_BYTES,
+    STEALTH_KEM_EK_BYTES, STEALTH_MEMO_NONCE_LEN, STEALTH_MEMO_V2_MAGIC, STEALTH_MEMO_V2_NONCE_LEN,
+    STEALTH_META_ADDRESS_BYTES, STEALTH_OUTPUT_MIN_BYTES, STEALTH_OUTPUT_V4_VERSION,
+    STEALTH_POST_LATTICE_CLAIM_BYTES, STEALTH_UNLINKABLE_CLAIM_BYTES, STEALTH_URI_MAX_LEN,
+    STEALTH_V4_DIVERSIFY_DOMAIN, STEALTH_VIEW_KEY_BYTES, StealthClaim, StealthClaimMode,
+    StealthKeypair, StealthKeypairV4, StealthMetaAddress, StealthMetaAddressV4, StealthOutput,
+    StealthOutputV4, StealthViewKey, StealthViewKeyV4, compute_view_tag, compute_view_tag_v2,
+    derive_stealth_memo_key_v3_from_kem, derive_stealth_output, derive_stealth_output_v4,
+    derive_stealth_output_with_memo_key, derive_stealth_output_with_ovk,
+    is_valid_stealth_announcement, is_valid_versioned_stealth_announcement, matches_view_tag,
+    matches_view_tag_v2, one_time_address_for, open_legacy_stealth_memo_v1, open_outgoing_receipt,
+    open_stealth_memo, open_stealth_memo_v2, parse_stealth_short_code, seal_outgoing_receipt,
+    seal_stealth_memo, seal_stealth_memo_v2, stealth_address_id, stealth_v3_one_time_address,
+    stealth_v4_one_time_address_for, stealth_v4_spend_auth_commit, verify_stealth_claim,
 };
 pub use wallet_derivation::{
     DurableWotsLeafSink, GUARDIAN_STATELESS_HYBRID87_TAG, GUARDIAN_STATELESS_SLH_DSA_256S_TAG,
     GUARDIAN_STATELESS_SLH_DSA_TAG, HYBRID87_ACCOUNT_KEY_TAG, MAX_POOL_VIEWING_KEY_URI_LEN,
-    ReservedWotsLeaf, SLH_DSA_256S_ACCOUNT_KEY_TAG, SLH_DSA_ACCOUNT_KEY_TAG,
-    STATELESS_GUARDIAN_KEY_MAGIC, STEALTH_V4_KEY_TAG, WotsLeafError, WotsLeafGuard,
-    account_keypair_for_scheme, hybrid87_account_keypair, hybrid87_account_secret,
-    slh_dsa_256s_account_keypair, slh_dsa_256s_account_secret, slh_dsa_account_keypair,
-    slh_dsa_account_secret, stateless_guardian_hybrid87_keypair,
+    POOL_SCAN_CACHE_MAGIC_V2, ReservedWotsLeaf, SLH_DSA_256S_ACCOUNT_KEY_TAG,
+    SLH_DSA_ACCOUNT_KEY_TAG, STATELESS_GUARDIAN_KEY_MAGIC, STEALTH_V4_KEY_TAG, WotsLeafError,
+    WotsLeafGuard, account_keypair_for_scheme, hybrid87_account_keypair, hybrid87_account_secret,
+    seal_pool_scan_cache_v2, slh_dsa_256s_account_keypair, slh_dsa_256s_account_secret,
+    slh_dsa_account_keypair, slh_dsa_account_secret, stateless_guardian_hybrid87_keypair,
     stateless_guardian_hybrid87_seed_zeroizing, stateless_guardian_keypair_for_scheme,
     stateless_guardian_seed_for_scheme, stateless_guardian_slh_dsa_256s_keypair,
     stateless_guardian_slh_dsa_256s_seed_zeroizing, stateless_guardian_slh_dsa_keypair,
     stateless_guardian_slh_dsa_seed_zeroizing, stealth_keypair_v4, stealth_keypair_v4_with_kem,
-    stealth_v4_seed, stealth_view_key_v4, try_seal_pool_scan_cache,
+    stealth_v4_seed, stealth_view_key_v4, try_seal_pool_scan_cache, try_seal_pool_scan_cache_v2,
 };
 pub use wots::{
     wots_shake256_chain_advance, wots_shake256_message_digits, wots_shake256_one_time_keygen,

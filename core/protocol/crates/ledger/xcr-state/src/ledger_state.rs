@@ -941,7 +941,7 @@ impl LedgerState {
     /// Records or releases an owner-bound state-rent bond lock for `object_id`, committing both
     /// [`Self::state_bond_locks`] and [`Self::state_bond_lock_owners`] into `state_tree`. Passing
     /// `locked_bond_bits == 0` releases both the bond and its owner binding.
-    pub fn set_state_bond_lock_with_owner_mem(
+    pub(crate) fn set_state_bond_lock_with_owner_mem(
         &mut self,
         object_id: Hash32,
         owner: Address,
@@ -1053,7 +1053,7 @@ impl LedgerState {
     /// Sets [`Self::dust_swept_dripped_bits`] to `dripped_bits`, clamping to
     /// `<= self.dust_swept_bits` (`RA2-MED-03`) and updating `state_tree` when `update_acc` is
     /// true (`P-C10`).
-    pub fn set_dust_swept_dripped_mem(&mut self, dripped_bits: u128, update_acc: bool) {
+    pub(crate) fn set_dust_swept_dripped_mem(&mut self, dripped_bits: u128, update_acc: bool) {
         let clamped = dripped_bits.min(self.dust_swept_bits);
         let prev = self.dust_swept_dripped_bits;
         self.dust_swept_dripped_bits = clamped;
@@ -1116,7 +1116,11 @@ impl LedgerState {
 
     /// Activates or updates [`Self::pq_pool_sunset`] (`P-C03`), updating `state_tree` when
     /// `update_acc` is true.
-    pub fn activate_pq_pool_sunset_mem(&mut self, sunset: PoolSunsetState, update_acc: bool) {
+    pub(crate) fn activate_pq_pool_sunset_mem(
+        &mut self,
+        sunset: PoolSunsetState,
+        update_acc: bool,
+    ) {
         let next = Some(sunset);
         if update_acc && self.pq_pool_sunset != next {
             let old_h = self.pq_pool_sunset_leaf();
@@ -1170,7 +1174,7 @@ impl LedgerState {
 
     /// Inserts, updates, or revokes a persisted [`AgentQuotaPolicy`] for `owner`, enforcing
     /// `policy.validate()` and [`MAX_AGENT_POLICIES_PER_ACCOUNT`] for new bindings.
-    pub fn upsert_agent_quota_policy_mem(
+    pub(crate) fn upsert_agent_quota_policy_mem(
         &mut self,
         owner: Address,
         policy: AgentQuotaPolicy,
@@ -1202,7 +1206,7 @@ impl LedgerState {
 
     /// Sets the cumulative per-epoch spend for `(owner, agent)` at `epoch` (`epoch_spent_bits == 0`
     /// clears the entry), updating `state_tree` when `update_acc` is true.
-    pub fn record_agent_quota_spend_mem(
+    pub(crate) fn record_agent_quota_spend_mem(
         &mut self,
         owner: Address,
         agent: Address,
@@ -1401,6 +1405,7 @@ impl LedgerState {
     /// Inserts or updates a cross-chain atomic swap offer (bounded to [`MAX_SWAP_OFFERS`]),
     /// updating `locked_contracts_total_bits` and `state_tree`. Returns `false` if inserting a new
     /// offer would exceed capacity.
+    #[must_use]
     pub fn apply_upsert_swap_offer_mem(
         &mut self,
         offer: AtomicSwapOffer,
@@ -1429,7 +1434,7 @@ impl LedgerState {
 
     /// Removes an active cross-chain atomic swap offer by `offer_id`, updating
     /// `locked_contracts_total_bits` and `state_tree`.
-    pub fn apply_remove_swap_offer_mem(&mut self, offer_id: &Hash32, update_acc: bool) {
+    pub(crate) fn apply_remove_swap_offer_mem(&mut self, offer_id: &Hash32, update_acc: bool) {
         let old = self.swap_offers.remove(offer_id);
         if let Some(prev) = old.as_ref() {
             self.adjust_swap_offer_protection(Some(prev), None);
@@ -1505,7 +1510,7 @@ impl LedgerState {
 
     /// Records or updates the frozen [`HolderProposalSnapshot`] for upgrade proposal `version`
     /// (`RA3-CRIT-03`), updating `state_tree` when `update_acc` is true.
-    pub fn set_holder_proposal_snapshot_mem(
+    pub(crate) fn set_holder_proposal_snapshot_mem(
         &mut self,
         version: u16,
         snapshot: HolderProposalSnapshot,
@@ -1549,7 +1554,7 @@ impl LedgerState {
     /// `(source_shard, dest_shard, asset_id)` (`RA3-CRIT-05`), updating `state_tree` and folding
     /// native XCR (`asset_id == Hash32::ZERO`) into [`Self::locked_contracts_total_bits`]. Passing
     /// `locked_bits == 0` removes the entry cleanly.
-    pub fn set_cross_shard_locked_mem(
+    pub(crate) fn set_cross_shard_locked_mem(
         &mut self,
         source_shard: u32,
         dest_shard: u32,

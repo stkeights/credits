@@ -481,6 +481,8 @@ impl BackupNoteTree384 {
     }
 
     pub fn with_depth(depth: usize) -> Self {
+        #[allow(clippy::expect_used)]
+        // FAIL-CLOSED: infallible-signature public API; fallible callers use try_with_depth.
         Self::try_with_depth(depth).expect("backup tree depth must be in 1..=MAX_NOTE_TREE_DEPTH")
     }
 
@@ -572,6 +574,7 @@ impl BackupNoteTree384 {
 // ============================================================================================== //
 
 /// Deterministic condition authorizing an L1 emergency shielded-pool exit.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SunsetTrigger {
     /// Cryptographic sunset epoch reached (e.g., Goldilocks/RPO-256 retirement).
@@ -581,6 +584,8 @@ pub enum SunsetTrigger {
     /// Turnstile emergency freeze triggered by consensus circuit-breaker.
     EmergencyTurnstileFreeze = 3,
 }
+
+const _: () = assert!(core::mem::size_of::<SunsetTrigger>() == 1);
 
 impl SunsetTrigger {
     #[inline]
@@ -658,6 +663,7 @@ pub struct EmergencyExitStatement {
 
 impl EmergencyExitStatement {
     /// Checks non-STARK structural, turnstile-cap, and Merkle-root inclusion invariants.
+    #[must_use]
     pub fn verify_opening(&self) -> bool {
         if self.value == 0
             || self.value > MAX_NOTE_VALUE
@@ -972,6 +978,8 @@ impl EmergencyExitM31Air {
     }
 }
 
+impl xcr_stark::__sealed::Sealed for EmergencyExitM31Air {}
+
 impl M31Air for EmergencyExitM31Air {
     fn id(&self) -> &'static str {
         EMERGENCY_EXIT_M31_AIR_ID
@@ -1125,6 +1133,8 @@ impl RpoSunsetAskAuthAir {
         cols
     }
 }
+
+impl xcr_stark::__sealed::Sealed for RpoSunsetAskAuthAir {}
 
 impl Air for RpoSunsetAskAuthAir {
     fn id(&self) -> &'static str {

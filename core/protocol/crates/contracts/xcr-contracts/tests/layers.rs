@@ -38,6 +38,8 @@
 //! The node and the wallets stay in `xcr-core` and call these crates. They are not members here.
 //! Every crate in this workspace must be listed; a new crate fails this test until it is.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

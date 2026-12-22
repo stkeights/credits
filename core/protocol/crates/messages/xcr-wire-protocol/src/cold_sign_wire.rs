@@ -285,12 +285,31 @@ impl UnsignedColdTransfer {
 }
 
 /// Checked cold transfer request wire payload (`xcrunsigned2_<base64url>`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ColdTransferRequest {
     pub transfer: UnsignedColdTransfer,
     pub recipient: StealthMetaAddress,
     pub entropy: [u8; 32],
     pub memo: String,
+}
+
+impl fmt::Debug for ColdTransferRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ColdTransferRequest")
+            .field("transfer", &self.transfer)
+            .field("recipient", &self.recipient)
+            .field("entropy", &"[REDACTED]")
+            .field("memo", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for ColdTransferRequest {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.entropy);
+        let mut memo_bytes = core::mem::take(&mut self.memo).into_bytes();
+        zeroize_vec(&mut memo_bytes);
+    }
 }
 
 impl ColdTransferRequest {
@@ -597,7 +616,7 @@ impl ColdClaimRequest {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut raw = Vec::with_capacity(33 + CLAIM_BYTES * self.claims.len());
         raw.extend_from_slice(self.claimant.as_bytes());
-        raw.push(self.claims.len() as u8);
+        raw.push(u8::try_from(self.claims.len()).unwrap_or(u8::MAX));
         for c in &self.claims {
             raw.extend_from_slice(c.one_time_address.as_bytes());
             raw.extend_from_slice(&c.stealth_tweak);
@@ -697,7 +716,7 @@ impl SignedColdClaims {
         let mut raw =
             Vec::with_capacity(33 + self.signatures.len() * STEALTH_UNLINKABLE_CLAIM_BYTES);
         raw.extend_from_slice(self.request_id.as_bytes());
-        raw.push(self.signatures.len() as u8);
+        raw.push(u8::try_from(self.signatures.len()).unwrap_or(u8::MAX));
         for s in &self.signatures {
             raw.extend_from_slice(s);
         }
@@ -1214,7 +1233,7 @@ fn push_str8(out: &mut Vec<u8>, s: &str) {
         end -= 1;
     }
     let b = &s.as_bytes()[..end];
-    out.push(b.len() as u8);
+    out.push(u8::try_from(b.len()).unwrap_or(u8::MAX));
     out.extend_from_slice(b);
 }
 
@@ -1234,7 +1253,7 @@ impl<'a> ReservesReader<'a> {
         Ok(s)
     }
     fn array<const N: usize>(&mut self) -> Result<[u8; N], ReservesWireError> {
-        Ok(self.take(N)?.try_into().expect("length checked"))
+        self.take(N)?.try_into().map_err(|_| ReservesWireError)
     }
     fn u8(&mut self) -> Result<u8, ReservesWireError> {
         Ok(self.take(1)?[0])
@@ -1806,5 +1825,30 @@ mod tests {
         let last = bad_sig.signature_bytes.len() - 1;
         bad_sig.signature_bytes[last] ^= 0x01;
         assert!(!bad_sig.verify(&chain, now_unix));
+    }
+
+    #[test]
+    fn cold_transfer_request_redacts_debug_and_zeroizes_on_drop() {
+        let recipient = xcr_crypto::StealthKeypair::from_seed(&[0x33; 32]).meta_address();
+        let req = ColdTransferRequest {
+            transfer: UnsignedColdTransfer {
+                from: Address::from_bytes([0x11; 32]),
+                to_stealth: Address::from_bytes([0x22; 32]),
+                stealth_view_tag: 0x42,
+                amount: Amount::from_credits(5).unwrap(),
+                fee: Amount::from_bits(1_000),
+                nonce: 7,
+                value_commitment: [0x55; 32],
+            },
+            recipient,
+            entropy: [0xAB; 32],
+            memo: "top-secret-payroll-memo-999".to_owned(),
+        };
+        let dbg = format!("{req:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("top-secret-payroll-memo-999"));
+        assert!(!dbg.contains("171, 171, 171"));
+        // Drop executes zeroize path cleanly without panicking.
+        drop(req);
     }
 }

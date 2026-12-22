@@ -154,10 +154,13 @@ impl IpSubnetBucket {
 
 /// Direction of a peer session admission request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum PeerDirection {
-    Inbound,
-    Outbound,
+    Inbound = 0,
+    Outbound = 1,
 }
+
+const _: () = assert!(core::mem::size_of::<PeerDirection>() == 1);
 
 /// Configuration caps and thresholds enforced by [`PeerAdmissionTable`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -870,7 +873,21 @@ impl SessionRekeyPolicy {
 /// Pure Sans-I/O monotonic send-nonce allocator, 1,024-packet sliding receive replay window,
 /// proactive jittered soft-rekey scheduler (`S4-03`), mandatory hard rekey gate, and session idle
 /// timeout guard.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// # Examples
+///
+/// ```
+/// use xcr_wire_protocol::session_machine::{SessionNonceGuard, SessionRekeyPolicy};
+///
+/// let mut guard = SessionNonceGuard::new(SessionRekeyPolicy::default(), 1_000);
+/// let n1 = guard.next_send_nonce(1_010).unwrap();
+/// let n2 = guard.next_send_nonce(1_020).unwrap();
+/// assert_eq!((n1, n2), (1, 2));
+/// assert!(guard.check_rx_nonce(1).is_ok());
+/// guard.accept_rx_nonce(1, 1_030).unwrap();
+/// assert!(guard.check_rx_nonce(1).is_err());
+/// ```
+#[derive(Debug, PartialEq, Eq)]
 pub struct SessionNonceGuard {
     policy: SessionRekeyPolicy,
     soft_rekey_age_ms: u64,

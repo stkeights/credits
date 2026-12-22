@@ -48,7 +48,9 @@ use core::fmt;
 use xcr_codec::hex::{hex_decode, hex_decode_array, hex_encode};
 use xcr_primitives::{Address, Hash32};
 
-use crate::chacha20poly1305::{open_in_place, seal_in_place};
+use crate::chacha20poly1305::{
+    open_in_place, seal_in_place, xchacha20_open_in_place, xchacha20_seal_in_place,
+};
 use crate::constant_time::ct_eq_slice;
 use crate::domain_hash::{domain_hash, domain_hash_shake256_256};
 use crate::hybrid_handshake::KemSuiteId;
@@ -104,10 +106,14 @@ pub const WOTS_LEAF_FILE_MAGIC: &str = "XCR_WOTS_NEXT_LEAF_V1";
 
 /// Domain tag for the wallet's shielded-pool spending key seed.
 pub const POOL_KEYS_TAG: &str = "XCR.WALLET.POOL_KEYS.V1";
-/// Domain tag for the shielded-pool encrypted scan cache key.
+/// Domain tag for the shielded-pool encrypted scan cache key (V1 ChaCha20-Poly1305).
 pub const POOL_SCAN_CACHE_TAG: &str = "XCR.WALLET.POOL_SCAN_CACHE.V1";
-/// Magic bytes (and AEAD AAD) of the encrypted shielded-pool scan cache (`XCRPSC01`).
+/// Domain tag for the shielded-pool encrypted scan cache key (V2 XChaCha20-Poly1305).
+pub const POOL_SCAN_CACHE_TAG_V2: &str = "XCR.WALLET.POOL_SCAN_CACHE.V2";
+/// Magic bytes (and AEAD AAD) of the encrypted shielded-pool scan cache (`XCRPSC01`, 12B nonce).
 pub const POOL_SCAN_CACHE_MAGIC: [u8; 8] = *b"XCRPSC01";
+/// Magic bytes (and AEAD AAD) of the V2 XChaCha20-Poly1305 scan cache (`XCRPSC02`, 24B nonce).
+pub const POOL_SCAN_CACHE_MAGIC_V2: [u8; 8] = *b"XCRPSC02";
 /// URI prefix for an exported shielded-pool incoming viewing key.
 pub const POOL_IVK_PREFIX: &str = "xcrivk1_";
 /// URI prefix for an exported shielded-pool full viewing key.
@@ -237,7 +243,10 @@ pub fn account_keypair_for_scheme(
         SignatureScheme::SlhDsa256s => Some(slh_dsa_256s_account_keypair(wallet_seed)),
         SignatureScheme::HybridMlDsa87 => Some(hybrid87_account_keypair(wallet_seed)),
         SignatureScheme::SlhDsa => Some(slh_dsa_account_keypair(wallet_seed)),
-        _ => None,
+        SignatureScheme::AccountSchnorr25519
+        | SignatureScheme::Ed25519
+        | SignatureScheme::WotsPlusMerkle
+        | SignatureScheme::HybridMultisig => None,
     }
 }
 
@@ -511,7 +520,10 @@ pub fn stateless_guardian_seed_for_scheme(
             owner,
             generation,
         )),
-        _ => None,
+        SignatureScheme::AccountSchnorr25519
+        | SignatureScheme::Ed25519
+        | SignatureScheme::WotsPlusMerkle
+        | SignatureScheme::HybridMultisig => None,
     }
 }
 
@@ -529,11 +541,30 @@ pub fn stateless_guardian_keypair_for_scheme(
 }
 
 /// Pure parsed contents of a `guardian-key.txt` (`XCR_GUARDIAN_KEY_V1`) record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// Wipes `device_entropy` on drop, redacts `device_entropy` in [`fmt::Debug`], and intentionally
+/// omits `Copy` and `Clone` so device entropy is not silently duplicated across memory.
+#[derive(PartialEq, Eq)]
 pub struct GuardianKeyRecord {
     pub generation: u32,
     pub device_entropy: [u8; 32],
     pub root: Hash32,
+}
+
+impl fmt::Debug for GuardianKeyRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuardianKeyRecord")
+            .field("generation", &self.generation)
+            .field("device_entropy", &"[REDACTED]")
+            .field("root", &self.root)
+            .finish()
+    }
+}
+
+impl Drop for GuardianKeyRecord {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.device_entropy);
+    }
 }
 
 /// Errors returned when parsing or formatting `XCR_GUARDIAN_KEY_V1` or `XCR_WOTS_NEXT_LEAF_V1` records.
@@ -657,6 +688,7 @@ pub trait DurableWotsLeafSink {
 
 /// Sealed, non-`Copy` capability token proving a WOTS+ one-time leaf index has already been
 /// durably advanced in persistent storage before signing.
+#[must_use = "ReservedWotsLeaf represents a durably spent one-time WOTS+ leaf; consume it via into_index() or Keypair::sign_with_reserved_leaf()"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct ReservedWotsLeaf {
     key_root: Hash32,
@@ -953,6 +985,47 @@ pub fn parse_pool_viewing_key_uri(uri: &str) -> Option<PoolViewingKeyBytes> {
     (!bytes.is_empty()).then_some(PoolViewingKeyBytes::Incoming(bytes))
 }
 
+/// Derives the 32-byte symmetric encryption key for the V2 XChaCha20-Poly1305 shielded-pool scan
+/// cache (`XCR.WALLET.POOL_SCAN_CACHE.V2`) from the incoming viewing key bytes.
+#[must_use]
+pub fn pool_scan_cache_key_v2(ivk_bytes: &[u8]) -> ZeroizingSeed {
+    let mut derived = domain_hash(POOL_SCAN_CACHE_TAG_V2, &[ivk_bytes]).0;
+    let key = ZeroizingSeed::new(derived);
+    zeroize_bytes(&mut derived);
+    key
+}
+
+/// Fallible, nonce-misuse-resistant V2 (`XCRPSC02`, 24-byte XChaCha20-Poly1305 nonce) pool scan
+/// cache sealer rejecting empty `ivk_bytes` and all-zero 24-byte nonces.
+///
+/// Wire layout: `XCRPSC02 (8B) || nonce (24B) || ciphertext || poly1305_tag (16B)` with AAD =
+/// `XCRPSC02`.
+pub fn try_seal_pool_scan_cache_v2(
+    ivk_bytes: &[u8],
+    nonce: &[u8; 24],
+    plaintext: &[u8],
+) -> Option<Vec<u8>> {
+    if ivk_bytes.is_empty() || ct_eq_slice(nonce, &[0u8; 24]) {
+        return None;
+    }
+    let mut body = plaintext.to_vec();
+    let key = pool_scan_cache_key_v2(ivk_bytes);
+    let tag = xchacha20_seal_in_place(key.as_bytes(), nonce, &POOL_SCAN_CACHE_MAGIC_V2, &mut body);
+    let mut out = Vec::with_capacity(8 + 24 + body.len() + 16);
+    out.extend_from_slice(&POOL_SCAN_CACHE_MAGIC_V2);
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&tag);
+    zeroize_vec(&mut body);
+    Some(out)
+}
+
+/// Seals a shielded-pool scan cache payload under V2 `XCRPSC02` XChaCha20-Poly1305 with a
+/// caller-supplied 24-byte `nonce`. Returns empty `Vec` on empty `ivk_bytes` or all-zero nonce.
+pub fn seal_pool_scan_cache_v2(ivk_bytes: &[u8], nonce: &[u8; 24], plaintext: &[u8]) -> Vec<u8> {
+    try_seal_pool_scan_cache_v2(ivk_bytes, nonce, plaintext).unwrap_or_default()
+}
+
 /// Fallible, hardened variant of [`seal_pool_scan_cache`] that rejects empty `ivk_bytes` and
 /// all-zero nonces (`ID-12`).
 ///
@@ -986,10 +1059,34 @@ pub fn seal_pool_scan_cache(ivk_bytes: &[u8], nonce: &[u8; 12], plaintext: &[u8]
     try_seal_pool_scan_cache(ivk_bytes, nonce, plaintext).unwrap_or_default()
 }
 
-/// Opens a sealed shielded-pool scan cache (`XCRPSC01`) under `ivk_bytes`, rejecting empty keys
-/// and all-zero nonces.
+/// Opens a sealed shielded-pool scan cache (`XCRPSC02` XChaCha20-Poly1305 or backward-compatible
+/// `XCRPSC01` ChaCha20-Poly1305) under `ivk_bytes`, rejecting empty keys and all-zero nonces.
 pub fn open_pool_scan_cache(ivk_bytes: &[u8], raw: &[u8]) -> Option<Vec<u8>> {
-    if ivk_bytes.is_empty() || raw.len() < 8 + 12 + 16 || raw[..8] != POOL_SCAN_CACHE_MAGIC {
+    if ivk_bytes.is_empty() {
+        return None;
+    }
+    if raw.len() >= 8 + 24 + 16 && raw[..8] == POOL_SCAN_CACHE_MAGIC_V2 {
+        let nonce: [u8; 24] = raw[8..32].try_into().ok()?;
+        if ct_eq_slice(&nonce, &[0u8; 24]) {
+            return None;
+        }
+        let tag: [u8; 16] = raw[raw.len() - 16..].try_into().ok()?;
+        let mut body = raw[32..raw.len() - 16].to_vec();
+        let key = pool_scan_cache_key_v2(ivk_bytes);
+        let ok = xchacha20_open_in_place(
+            key.as_bytes(),
+            &nonce,
+            &POOL_SCAN_CACHE_MAGIC_V2,
+            &mut body,
+            &tag,
+        );
+        if !ok {
+            zeroize_vec(&mut body);
+            return None;
+        }
+        return Some(body);
+    }
+    if raw.len() < 8 + 12 + 16 || raw[..8] != POOL_SCAN_CACHE_MAGIC {
         return None;
     }
     let nonce: [u8; 12] = raw[8..20].try_into().ok()?;
@@ -1100,12 +1197,29 @@ mod tests {
             device_entropy: ent,
             root: kp.public_key().merkle_root,
         };
+        let dbg = format!("{rec:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("51")); // 0x33 = 51 decimal must never leak into Debug
         let text = format_guardian_key_record(&rec);
         assert_eq!(parse_guardian_key_record(text.as_bytes()), Ok(rec));
         assert_eq!(
             parse_guardian_key_record(b"XCR_GUARDIAN_KEY_V2 1 a b\n"),
             Err(CustodyRecordError::NewerVersion(2))
         );
+
+        // XChaCha20-Poly1305 V2 (`XCRPSC02`) pool scan cache round-trips and rejects zero nonce:
+        let ivk = [0x99u8; 32];
+        assert!(try_seal_pool_scan_cache_v2(&ivk, &[0u8; 24], b"scan-state").is_none());
+        assert!(try_seal_pool_scan_cache_v2(&[], &[1u8; 24], b"scan-state").is_none());
+        let sealed_v2 = try_seal_pool_scan_cache_v2(&ivk, &[0x24u8; 24], b"scan-state-v2").unwrap();
+        assert_eq!(&sealed_v2[..8], &POOL_SCAN_CACHE_MAGIC_V2);
+        assert_eq!(
+            open_pool_scan_cache(&ivk, &sealed_v2).as_deref(),
+            Some(&b"scan-state-v2"[..])
+        );
+        let mut tampered = sealed_v2.clone();
+        tampered[35] ^= 1;
+        assert!(open_pool_scan_cache(&ivk, &tampered).is_none());
     }
 
     #[test]
@@ -1527,5 +1641,28 @@ mod tests {
         zero_sealed.extend_from_slice(&forged_body);
         zero_sealed.extend_from_slice(&forged_tag);
         assert!(open_pool_scan_cache(&ivk, &zero_sealed).is_none());
+
+        // Verify `Keypair::sign_with_reserved_leaf` consumes `ReservedWotsLeaf` linearly,
+        // enforces key-root binding, and verifies the resulting WOTS+ signature.
+        let mut wots_kp = Keypair::from_seed(SignatureScheme::WotsPlusMerkle, [0x71; 32]);
+        let root = wots_kp.public_key().merkle_root;
+        let mut guard = WotsLeafGuard::new_for_key(root, 0);
+        let mut sink = RecordingSink {
+            writes: Vec::new(),
+            fail_next: false,
+        };
+        let leaf0 = guard.reserve_leaf(&mut sink).unwrap();
+        let sig0 = wots_kp
+            .sign_with_reserved_leaf(b"linear-wots-msg", leaf0)
+            .expect("valid reserved leaf signs cleanly");
+        assert!(wots_kp.public_key().verify(b"linear-wots-msg", &sig0));
+        // Wrong key root is refused cleanly:
+        let mut other_guard = WotsLeafGuard::new_for_key(Hash32::from_bytes([0xee; 32]), 1);
+        let wrong_leaf = other_guard.reserve_leaf(&mut sink).unwrap();
+        assert!(
+            wots_kp
+                .sign_with_reserved_leaf(b"wrong-root", wrong_leaf)
+                .is_err()
+        );
     }
 }

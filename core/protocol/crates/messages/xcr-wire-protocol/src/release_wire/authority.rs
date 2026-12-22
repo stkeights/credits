@@ -208,10 +208,25 @@ pub struct ReleaseAuthority {
 }
 
 impl ReleaseAuthority {
-    /// `None` unless `classical_pubkey` is a valid curve point and `quantum_safe_key` is a hybrid
-    /// key or a multisig of hybrid keys.
+    /// `None` unless `classical_pubkey` is a canonical prime-order Edwards25519 point (rejecting
+    /// the identity point and all 8-torsion / mixed-torsion points) and `quantum_safe_key` is a
+    /// hybrid key or a multisig of hybrid keys.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xcr_crypto::{EdwardsPoint, Keypair, SignatureScheme};
+    /// use xcr_wire_protocol::release_wire::ReleaseAuthority;
+    ///
+    /// let pq = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x11; 32]).public_key();
+    /// assert!(ReleaseAuthority::new(EdwardsPoint::identity().to_bytes(), pq).is_none());
+    /// assert!(ReleaseAuthority::new(EdwardsPoint::basepoint_b().to_bytes(), pq).is_some());
+    /// ```
+    #[must_use]
     pub fn new(classical_pubkey: [u8; 32], quantum_safe_key: PublicKey) -> Option<Self> {
-        (EdwardsPoint::from_bytes(&classical_pubkey).is_some()
+        (EdwardsPoint::from_bytes(&classical_pubkey)
+            .filter(EdwardsPoint::is_prime_order)
+            .is_some()
             && quantum_safe_key.scheme.is_quantum_safe_account())
         .then_some(Self {
             classical_pubkey,
@@ -227,8 +242,12 @@ impl ReleaseAuthority {
         ) {
             return authority;
         }
+        #[allow(clippy::expect_used)]
+        // INVARIANT: OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX is a compiled-in 64-hex constant.
         let classical_pubkey = hex_decode_array::<32>(OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX)
             .expect("the launch key is 64 hex");
+        #[allow(clippy::expect_used)]
+        // INVARIANT: OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX is a valid prime-order Edwards point.
         Self::new(
             classical_pubkey,
             PublicKey {
@@ -337,10 +356,12 @@ impl ReleaseAuthority {
         hex_encode(&raw)
     }
 
+    #[must_use]
     pub fn verify_classical(&self, message: &[u8], sig64: &[u8; 64]) -> bool {
         schnorr_verify(&self.classical_pubkey, message, sig64)
     }
 
+    #[must_use]
     pub fn verify_quantum_safe(&self, message: &[u8], signature: &[u8]) -> bool {
         if signature.len() > MAX_RELEASE_MULTISIG_SIG_BYTES
             || signature.first() != Some(&(self.quantum_safe_key.scheme as u8))
@@ -371,6 +392,7 @@ impl ReleaseAuthority {
 
     /// Like [`Self::verify_quantum_safe`], but for threshold policies requires **exact**
     /// `required_shares` sorted, distinct valid member shares.
+    #[must_use]
     pub fn verify_quantum_safe_at(
         &self,
         message: &[u8],
@@ -624,6 +646,7 @@ impl ReleasePolicyRotation {
         }
     }
 
+    #[must_use]
     pub fn verify(&self) -> bool {
         if self.checked_next_authority().is_none() {
             return false;
@@ -890,13 +913,17 @@ impl PreSunsetAnchor {
 
     /// Computes the canonical V6 seal header id (`"XCR.MESH.SEAL.V6"`) matching
     /// `xcr_epoch_kernel::seal::seal_header_id`.
+    #[must_use]
     pub fn seal_header_id(chain: &ChainDomain, header: &SealHeader) -> Hash32 {
         let mut bytes = Vec::with_capacity(header.encoded_len());
-        header.encode_into(&mut bytes);
+        if header.try_encode_into(&mut bytes).is_err() {
+            return Hash32::ZERO;
+        }
         chain_domain_hash("XCR.MESH.SEAL.V6", chain, &[&bytes])
     }
 
     /// Computes this anchor's canonical V6 seal id on `chain`.
+    #[must_use]
     pub fn seal_id(&self, chain: &ChainDomain) -> Hash32 {
         Self::seal_header_id(chain, &self.header)
     }
@@ -904,6 +931,7 @@ impl PreSunsetAnchor {
     /// Verifies that this anchor's `header` was sealed strictly before
     /// [`FOUNDER_RELEASE_KEY_SUNSET_EPOCHS`], is at or after `rotation.rotation_epoch`, commits to
     /// `rotation.signing_digest()`, and carries a valid BFT [`SealCertificate`] under `committee`.
+    #[must_use]
     pub fn verify_for_rotation(
         &self,
         chain: &ChainDomain,
@@ -930,6 +958,7 @@ impl PreSunsetAnchor {
 
     /// Verifies that this anchor's pre-sunset `header` commits to `rotation` and matches an
     /// already-verified finalized on-chain `trusted_seal_id`.
+    #[must_use]
     pub fn verify_against_trusted_seal(
         &self,
         chain: &ChainDomain,
@@ -1683,7 +1712,7 @@ impl ReleaseAuthorityChain {
     }
 
     pub fn head(&self) -> &ReleaseAuthority {
-        self.authorities.last().expect("the chain holds its root")
+        self.authorities.last().unwrap_or(&self.root)
     }
 
     pub fn rotations(&self) -> &[ReleasePolicyRotation] {

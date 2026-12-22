@@ -114,6 +114,8 @@ pub fn try_clean_leaf_in_era(cm: &Digest, era: u32, index: u32) -> Option<Digest
 ///
 /// Panics if `era > MAX_NOTE_ERA`; use [`try_clean_leaf_in_era`] on untrusted inputs.
 pub fn clean_leaf_in_era(cm: &Digest, era: u32, index: u32) -> Digest {
+    #[allow(clippy::expect_used)]
+    // FAIL-CLOSED: infallible-signature public API; fallible callers use try_clean_leaf_in_era.
     try_clean_leaf_in_era(cm, era, index).expect("note era exceeds MAX_NOTE_ERA")
 }
 
@@ -600,6 +602,8 @@ impl CleanOriginAir {
 fn konst<E: FieldElement>(v: u64) -> E {
     E::from(Fp::new(v))
 }
+
+impl xcr_stark::__sealed::Sealed for CleanOriginAir {}
 
 impl Air for CleanOriginAir {
     fn id(&self) -> &'static str {
@@ -1309,6 +1313,7 @@ mod tests {
 
     /// XCR-21: clean-origin proofs of every association-tree depth have at least 100 bits of
     /// proven soundness under the consensus parameters.
+    #[cfg(feature = "release-suite")]
     #[test]
     fn every_clean_origin_depth_has_100_proven_bits() {
         let st = CleanOriginStatement {

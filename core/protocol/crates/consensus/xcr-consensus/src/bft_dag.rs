@@ -80,12 +80,13 @@ pub const MIN_COMMIT_REVEAL_BOND_BITS: u128 = 10_000_000_000;
 pub const COMMIT_REVEAL_DOMAIN: &str = "XCR.BFTDAG.COMMIT_REVEAL.V1";
 
 /// Two-tier BFT DAG finality classification (`C-01`).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FinalityTier {
     /// 1-RTT optimistic finality: `>= floor(5W/6) + 1` weighted distinct round `r+1` implicit votes.
-    OptimisticFinal,
+    OptimisticFinal = 0,
     /// 3-round hard BFT finality: `>= floor(2W/3) + 1` weighted distinct round `r+2` certificates.
-    HardFinal,
+    HardFinal = 1,
 }
 
 /// Authenticated BFT DAG vertex for multi-party `Vault` & Phase-2 Reserve state (~450 ms, 3 rounds).
@@ -240,11 +241,13 @@ impl DagVertex {
 
     /// Verifies structural bounds, canonical `id`, committee membership, and cryptographic
     /// signature authenticity against `(expected_chain, committee)`.
+    #[must_use]
     pub fn verify(&self, expected_chain: &ChainDomain, committee: &QuorumCommittee) -> bool {
         self.verify_cached(expected_chain, committee, None)
     }
 
     /// [`Self::verify`] with an optional [`xcr_crypto::PreparedKeyCache`].
+    #[must_use]
     pub fn verify_cached(
         &self,
         expected_chain: &ChainDomain,
@@ -1068,7 +1071,9 @@ pub fn wave_leader(committee: &QuorumCommittee, epoch_seed: Hash32, wave: u64) -
         DAG_BATCH_DOMAIN,
         &[b"leader", &epoch_seed.0, &wave.to_le_bytes()],
     );
-    let draw = u128::from_le_bytes(h.as_bytes()[..16].try_into().expect("16 bytes"));
+    let mut draw_bytes = [0u8; 16];
+    draw_bytes.copy_from_slice(&h.as_bytes()[..16]);
+    let draw = u128::from_le_bytes(draw_bytes);
     let mut target = draw % total;
     for m in members {
         let w = u128::from(m.weight);
@@ -1091,13 +1096,14 @@ pub fn compute_batch_digest(
     for op in ordered_ops {
         ops_bytes.extend_from_slice(op.as_bytes());
     }
+    let op_count = u32::try_from(ordered_ops.len()).unwrap_or(u32::MAX);
     domain_hash(
         DAG_BATCH_DOMAIN,
         &[
             &epoch.0.to_le_bytes(),
             &wave.to_le_bytes(),
             anchor_id.as_bytes(),
-            &(ordered_ops.len() as u32).to_le_bytes(),
+            &op_count.to_le_bytes(),
             &ops_bytes,
         ],
     )
@@ -1171,6 +1177,7 @@ impl DagOrderVote {
     }
 
     /// Returns the validator's voting weight if it is a member of `committee` and signed this vote.
+    #[must_use]
     pub fn verify(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> Option<u64> {
         if committee.epoch != self.epoch {
             return None;
@@ -1183,16 +1190,36 @@ impl DagOrderVote {
         )
     }
 
-    /// Deterministic wire layout: `epoch (8) ‖ wave (8) ‖ anchor_id (32) ‖ batch_digest (32) ‖
-    /// validator (32) ‖ sig_len (2) ‖ signature`.
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    /// Checked deterministic wire encoder returning `Err` if `signature` is empty, exceeds
+    /// [`crate::MAX_SEAL_SIGNATURE_BYTES`], or overflows `u16`.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        if self.signature.is_empty() || self.signature.len() > crate::MAX_SEAL_SIGNATURE_BYTES {
+            return Err("DagOrderVote signature length out of bounds");
+        }
+        let sig_len =
+            u16::try_from(self.signature.len()).map_err(|_| "DagOrderVote signature > u16::MAX")?;
         out.extend_from_slice(&self.epoch.0.to_le_bytes());
         out.extend_from_slice(&self.wave.to_le_bytes());
         out.extend_from_slice(self.anchor_id.as_bytes());
         out.extend_from_slice(self.batch_digest.as_bytes());
         out.extend_from_slice(self.validator.as_bytes());
-        out.extend_from_slice(&(self.signature.len() as u16).to_le_bytes());
+        out.extend_from_slice(&sig_len.to_le_bytes());
         out.extend_from_slice(&self.signature);
+        Ok(())
+    }
+
+    /// Deterministic wire layout: `epoch (8) ‖ wave (8) ‖ anchor_id (32) ‖ batch_digest (32) ‖
+    /// validator (32) ‖ sig_len (2) ‖ signature`. Prefer [`Self::try_encode_into`] for untrusted
+    /// inputs.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let sig_len = u16::try_from(self.signature.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&self.epoch.0.to_le_bytes());
+        out.extend_from_slice(&self.wave.to_le_bytes());
+        out.extend_from_slice(self.anchor_id.as_bytes());
+        out.extend_from_slice(self.batch_digest.as_bytes());
+        out.extend_from_slice(self.validator.as_bytes());
+        out.extend_from_slice(&sig_len.to_le_bytes());
+        out.extend_from_slice(&self.signature[..usize::from(sig_len)]);
     }
 
     pub fn encoded_len(&self) -> usize {
@@ -1214,6 +1241,12 @@ impl DagOrderVote {
             validator,
             signature,
         })
+    }
+
+    pub fn try_to_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.try_encode_into(&mut out)?;
+        Ok(out)
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -1283,6 +1316,7 @@ impl DagOrderCertificate {
     /// `true` iff every signature comes from a distinct member of `committee` (matching
     /// `self.epoch`), verifies cryptographically (including hybrid key bundles), and the total
     /// verified weight reaches [`QuorumCommittee::quorum_threshold`].
+    #[must_use]
     pub fn verify(&self, chain: &ChainDomain, committee: &QuorumCommittee) -> bool {
         if committee.epoch != self.epoch
             || self.votes.is_empty()
@@ -1311,18 +1345,55 @@ impl DagOrderCertificate {
         weight >= u128::from(committee.quorum_threshold())
     }
 
-    /// Deterministic wire layout: `epoch (8) ‖ wave (8) ‖ anchor_id (32) ‖ batch_digest (32) ‖
-    /// vote_count (2) ‖ votes`, each `validator (32) ‖ sig_len (2) ‖ signature`.
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    /// Checked deterministic wire encoder returning `Err` if vote count or any signature violates
+    /// protocol bounds. Rolls back `out` on error.
+    pub fn try_encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        if self.votes.is_empty() || self.votes.len() > crate::COMMITTEE_DECODE_BOUND {
+            return Err("DagOrderCertificate vote count out of bounds");
+        }
+        let vote_count =
+            u16::try_from(self.votes.len()).map_err(|_| "DagOrderCertificate votes > u16::MAX")?;
+        for (_, sig) in &self.votes {
+            if sig.is_empty() || sig.len() > crate::MAX_SEAL_SIGNATURE_BYTES {
+                return Err("DagOrderCertificate signature length out of bounds");
+            }
+            if u16::try_from(sig.len()).is_err() {
+                return Err("DagOrderCertificate signature > u16::MAX");
+            }
+        }
+        let start = out.len();
         out.extend_from_slice(&self.epoch.0.to_le_bytes());
         out.extend_from_slice(&self.wave.to_le_bytes());
         out.extend_from_slice(self.anchor_id.as_bytes());
         out.extend_from_slice(self.batch_digest.as_bytes());
-        out.extend_from_slice(&(self.votes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&vote_count.to_le_bytes());
         for (validator, sig) in &self.votes {
+            let Ok(sig_len) = u16::try_from(sig.len()) else {
+                out.truncate(start);
+                return Err("DagOrderCertificate signature > u16::MAX");
+            };
             out.extend_from_slice(validator.as_bytes());
-            out.extend_from_slice(&(sig.len() as u16).to_le_bytes());
+            out.extend_from_slice(&sig_len.to_le_bytes());
             out.extend_from_slice(sig);
+        }
+        Ok(())
+    }
+
+    /// Deterministic wire layout: `epoch (8) ‖ wave (8) ‖ anchor_id (32) ‖ batch_digest (32) ‖
+    /// vote_count (2) ‖ votes`, each `validator (32) ‖ sig_len (2) ‖ signature`. Prefer
+    /// [`Self::try_encode_into`] for untrusted inputs.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let vote_count = u16::try_from(self.votes.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&self.epoch.0.to_le_bytes());
+        out.extend_from_slice(&self.wave.to_le_bytes());
+        out.extend_from_slice(self.anchor_id.as_bytes());
+        out.extend_from_slice(self.batch_digest.as_bytes());
+        out.extend_from_slice(&vote_count.to_le_bytes());
+        for (validator, sig) in self.votes.iter().take(usize::from(vote_count)) {
+            let sig_len = u16::try_from(sig.len()).unwrap_or(u16::MAX);
+            out.extend_from_slice(validator.as_bytes());
+            out.extend_from_slice(&sig_len.to_le_bytes());
+            out.extend_from_slice(&sig[..usize::from(sig_len)]);
         }
     }
 
@@ -1360,6 +1431,12 @@ impl DagOrderCertificate {
             batch_digest,
             votes,
         })
+    }
+
+    pub fn try_to_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.try_encode_into(&mut out)?;
+        Ok(out)
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -1445,12 +1522,16 @@ impl DagSafetyState {
         );
         out.push(DAG_SAFETY_VERSION_V2);
         out.extend_from_slice(&self.epoch.0.to_le_bytes());
-        out.extend_from_slice(&(kept_authored as u32).to_le_bytes());
+        out.extend_from_slice(
+            &u32::try_from(kept_authored)
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
         for (&round, vertex_id) in self.authored_rounds.iter().skip(skip_authored) {
             out.extend_from_slice(&round.to_le_bytes());
             out.extend_from_slice(vertex_id.as_bytes());
         }
-        out.extend_from_slice(&(kept_votes as u32).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(kept_votes).unwrap_or(u32::MAX).to_le_bytes());
         for (&wave, (anchor_id, batch_digest)) in self.order_votes.iter().skip(skip_votes) {
             out.extend_from_slice(&wave.to_le_bytes());
             out.extend_from_slice(anchor_id.as_bytes());

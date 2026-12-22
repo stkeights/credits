@@ -135,10 +135,11 @@ pub(crate) fn bit_at(key: &Hash32, bit_idx: u8) -> bool {
 /// Returns the smallest MSB-first bit index (`0..=255`) at which `a` and `b` differ, or `None` if `a == b`.
 #[inline]
 fn first_diff_bit(a: &Hash32, b: &Hash32) -> Option<u8> {
-    for word_idx in 0..4usize {
-        let off = word_idx * 8;
-        let wa = u64::from_be_bytes(a.0[off..off + 8].try_into().unwrap());
-        let wb = u64::from_be_bytes(b.0[off..off + 8].try_into().unwrap());
+    let (a_chunks, _) = a.0.as_chunks::<8>();
+    let (b_chunks, _) = b.0.as_chunks::<8>();
+    for (word_idx, (ac, bc)) in a_chunks.iter().zip(b_chunks.iter()).enumerate() {
+        let wa = u64::from_be_bytes(*ac);
+        let wb = u64::from_be_bytes(*bc);
         let xor = wa ^ wb;
         if xor != 0 {
             return Some((word_idx as u8) * 64 + (xor.leading_zeros() as u8));
@@ -165,6 +166,7 @@ pub struct RadixInclusionProof {
 impl RadixInclusionProof {
     /// Verifies that `key` is a member of the [`RadixMerkleSet`] with root `expected_root`
     /// and that all branch split bits are strictly increasing along the root-to-leaf path.
+    #[must_use]
     pub fn verify(&self, key: &Hash32, expected_root: &Hash32) -> bool {
         if *expected_root == Hash32::ZERO {
             return false;
@@ -210,6 +212,7 @@ pub struct RadixNonMembershipProof {
 
 impl RadixNonMembershipProof {
     /// Verifies that `key` is **absent** from the [`RadixMerkleSet`] with root `expected_root`.
+    #[must_use]
     pub fn verify(&self, key: &Hash32, expected_root: &Hash32) -> bool {
         let Some(witness) = &self.witness_key else {
             return *expected_root == Hash32::ZERO && self.steps.is_empty();
@@ -251,6 +254,7 @@ pub enum StateProof {
 
 impl StateProof {
     /// Verifies this proof for `key` against `expected_root`.
+    #[must_use]
     pub fn verify(&self, key: &Hash32, expected_root: &Hash32) -> bool {
         match self {
             Self::Membership(p) => p.verify(key, expected_root),
@@ -270,6 +274,20 @@ pub(crate) enum RadixUndoOp {
 ///
 /// Both `nodes` and `free_list` are held behind an [`Arc`] so [`Clone`] and [`Self::clear`] are
 /// strictly `O(1)` without triggering a deep copy of a shared arena.
+///
+/// # Examples
+/// ```
+/// use xcr_primitives::Hash32;
+/// use xcr_state::RadixMerkleSet;
+///
+/// let mut set = RadixMerkleSet::new();
+/// let k1 = Hash32([0x11; 32]);
+/// let k2 = Hash32([0x22; 32]);
+/// assert!(set.try_insert(k1).expect("insert k1"));
+/// assert!(set.try_insert(k2).expect("insert k2"));
+/// let proof = set.prove(&k1).expect("proof for k1");
+/// assert!(proof.verify(&k1, &set.root()));
+/// ```
 #[derive(Clone, Debug)]
 pub struct RadixMerkleSet {
     nodes: Arc<Vec<Node>>,
@@ -443,7 +461,7 @@ impl RadixMerkleSet {
     /// Fallible variant of [`Self::insert`] returning [`RadixArenaOverflow`] if the `u64` node
     /// arena cannot allocate another node.
     pub fn try_insert(&mut self, key: Hash32) -> Result<bool, RadixArenaOverflow> {
-        let Some(mut cur) = self.root_idx else {
+        let Some(root_idx) = self.root_idx else {
             let leaf_id = self.alloc_node(Node {
                 hash: smt_leaf_hash(&key),
                 kind: NodeKind::Leaf { key },
@@ -460,6 +478,7 @@ impl RadixMerkleSet {
         };
 
         // Pass 1: Walk down to the representative leaf along `key`'s directional bits.
+        let mut cur = root_idx;
         let rep_key = loop {
             match self.nodes[to_slot(cur)].kind {
                 NodeKind::Leaf { key: k } => break k,
@@ -492,7 +511,7 @@ impl RadixMerkleSet {
 
         // Pass 2: Walk down while branch `bit_idx < crit_bit` to locate the unique insertion point.
         let mut ancestors: Vec<(NodeIdx, bool)> = Vec::with_capacity(32);
-        let mut target = self.root_idx.expect("checked non-empty");
+        let mut target = root_idx;
         while let NodeKind::Branch {
             bit_idx,
             left,
@@ -556,10 +575,10 @@ impl RadixMerkleSet {
     }
 
     /// Inserts `key` into the set in `O(log N)`, updating internal branch hashes along the path.
-    /// Returns `true` if `key` was newly inserted, or `false` if it was already present.
+    /// Returns `true` if `key` was newly inserted, or `false` if it was already present or the
+    /// `u64` node arena reached capacity (prefer [`Self::try_insert`] to distinguish overflow).
     pub fn insert(&mut self, key: Hash32) -> bool {
-        self.try_insert(key)
-            .expect("RadixMerkleSet node arena overflow")
+        self.try_insert(key).unwrap_or(false)
     }
 
     /// Removes `key` from the set in `O(log N)`, collapsing its parent branch and updating hashes.
@@ -612,7 +631,7 @@ impl RadixMerkleSet {
                     right
                 }
             }
-            NodeKind::Leaf { .. } => unreachable!("ancestor must be a branch"),
+            NodeKind::Leaf { .. } => return false,
         };
         self.free_node(parent_id);
 
@@ -800,7 +819,7 @@ impl RadixMerkleSet {
                     left,
                     right,
                 } => (bit_idx, left, right),
-                NodeKind::Leaf { .. } => unreachable!("ancestor must be a branch"),
+                NodeKind::Leaf { .. } => continue,
             };
             let lh = self.nodes[to_slot(left)].hash;
             let rh = self.nodes[to_slot(right)].hash;
@@ -870,10 +889,11 @@ pub(crate) fn bit_at_384(key: &Digest384, bit_idx: u16) -> bool {
 /// Returns the smallest MSB-first bit index (`0..=383`) where `a` and `b` differ, or `None` if equal.
 #[inline]
 fn first_diff_bit_384(a: &Digest384, b: &Digest384) -> Option<u16> {
-    for word_idx in 0..6usize {
-        let off = word_idx * 8;
-        let wa = u64::from_be_bytes(a[off..off + 8].try_into().unwrap());
-        let wb = u64::from_be_bytes(b[off..off + 8].try_into().unwrap());
+    let (a_chunks, _) = a.as_chunks::<8>();
+    let (b_chunks, _) = b.as_chunks::<8>();
+    for (word_idx, (ac, bc)) in a_chunks.iter().zip(b_chunks.iter()).enumerate() {
+        let wa = u64::from_be_bytes(*ac);
+        let wb = u64::from_be_bytes(*bc);
         let xor = wa ^ wb;
         if xor != 0 {
             return Some((word_idx as u16) * 64 + (xor.leading_zeros() as u16));
@@ -899,6 +919,7 @@ pub struct RadixInclusionProof384 {
 impl RadixInclusionProof384 {
     /// Verifies that 48-byte `key` is a member of the [`RadixMerkleSet384`] with `expected_root`
     /// and that split bit indices (`0..=383`) are strictly increasing along root-to-leaf paths.
+    #[must_use]
     pub fn verify(&self, key: &Digest384, expected_root: &Digest384) -> bool {
         if *expected_root == ZERO_DIGEST_384 {
             return false;
@@ -1068,7 +1089,7 @@ impl RadixMerkleSet384 {
 
     /// Inserts native 48-byte `key` in `O(log N)`. Returns `true` if newly inserted.
     pub fn try_insert(&mut self, key: Digest384) -> Result<bool, RadixArenaOverflow> {
-        let Some(mut cur) = self.root_idx else {
+        let Some(root_idx) = self.root_idx else {
             let id = self.alloc(Node384 {
                 hash: smt384_leaf_hash(&key),
                 kind: NodeKind384::Leaf { key },
@@ -1077,6 +1098,7 @@ impl RadixMerkleSet384 {
             self.len = 1;
             return Ok(true);
         };
+        let mut cur = root_idx;
         let rep = loop {
             match self.nodes[to_slot(cur)].kind {
                 NodeKind384::Leaf { key: k } => break k,
@@ -1109,7 +1131,7 @@ impl RadixMerkleSet384 {
             }
         }
         let mut ancestors = Vec::with_capacity(48);
-        let mut target = self.root_idx.expect("non-empty");
+        let mut target = root_idx;
         while let NodeKind384::Branch {
             bit_idx,
             left,
@@ -1153,10 +1175,10 @@ impl RadixMerkleSet384 {
         Ok(true)
     }
 
-    /// Inserts native 48-byte `key` in `O(log N)`, returning `true` if newly inserted.
+    /// Inserts native 48-byte `key` in `O(log N)`, returning `true` if newly inserted (or `false`
+    /// if already present or the `u64` node arena reached capacity).
     pub fn insert(&mut self, key: Digest384) -> bool {
-        self.try_insert(key)
-            .expect("RadixMerkleSet384 node arena overflow")
+        self.try_insert(key).unwrap_or(false)
     }
 
     /// Removes 48-byte `key` from the set in `O(log N)`, collapsing its parent branch and updating
@@ -1200,7 +1222,7 @@ impl RadixMerkleSet384 {
                     right
                 }
             }
-            NodeKind384::Leaf { .. } => unreachable!("ancestor must be a branch"),
+            NodeKind384::Leaf { .. } => return false,
         };
         self.free_node(parent_id);
 
@@ -1269,7 +1291,7 @@ impl RadixMerkleSet384 {
                     left,
                     right,
                 } => (bit_idx, left, right),
-                NodeKind384::Leaf { .. } => unreachable!("ancestor must be a branch"),
+                NodeKind384::Leaf { .. } => continue,
             };
             let lh = self.nodes[to_slot(left)].hash;
             let rh = self.nodes[to_slot(right)].hash;
@@ -1352,6 +1374,7 @@ pub struct NmtNamespaceProof {
 impl NmtNamespaceProof {
     /// Verifies both **inclusion** (every leaf in `self.leaves` is committed at `[start..end)`
     /// under `expected_root`) and **completeness** (no other leaf in the tree has `namespace_id`).
+    #[must_use]
     pub fn verify(&self, namespace_id: u32, expected_root: &NmtNode) -> bool {
         if self.total_leaves == 0 {
             return self.start == 0

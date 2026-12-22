@@ -132,6 +132,7 @@ pub fn sign_endorsement_revoke(
 ///
 /// Stateless: valid if the account has not rotated its key. A node checks through the
 /// ledger with [`verify_endorsement_sig_in`] (`docs/KEY_ROTATION_PLAN.md` §4, problem 1).
+#[must_use]
 pub fn verify_endorsement_sig(
     pubkey: &PublicKey,
     actor: &Address,
@@ -149,6 +150,7 @@ pub fn verify_endorsement_sig(
 
 /// [`verify_endorsement_sig`] as the ledger `keys` says: `pubkey` must be the key that may act for
 /// `actor` now ([`crate::key_rotation::authorised_spend_key`]).
+#[must_use]
 pub fn verify_endorsement_sig_in(
     keys: &dyn crate::key_rotation::AccountKeys,
     pubkey: &PublicKey,
@@ -249,6 +251,7 @@ impl EndorsementVerdict {
 
 /// Checks `proof` against the endorsement's on-chain `claim_commitment`, `expiry_unix` (0 means
 /// no end date) and `revoked` flag.
+#[must_use]
 pub fn check_endorsement_proof(
     proof: &EndorsementProof,
     claim_commitment: &Hash32,

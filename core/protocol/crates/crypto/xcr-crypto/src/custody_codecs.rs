@@ -82,6 +82,11 @@ fn is_zero_nonce(nonce: &[u8; 12]) -> bool {
     ct_eq_slice(nonce, &[0u8; 12])
 }
 
+#[inline]
+fn is_zero_nonce_24(nonce: &[u8; 24]) -> bool {
+    ct_eq_slice(nonce, &[0u8; 24])
+}
+
 fn extract_self_contained_pubkey(sig: &Signature) -> Option<PublicKey> {
     match sig {
         Signature::Hybrid {
@@ -104,7 +109,76 @@ fn extract_self_contained_pubkey(sig: &Signature) -> Option<PublicKey> {
             let pk = SlhDsa256sPublicKey::from_bytes(pk_bytes);
             Some(PublicKey::from_slh_dsa_256s(&pk))
         }
-        _ => None,
+        Signature::Hybrid {
+            key_bundle: None, ..
+        }
+        | Signature::Hybrid87 {
+            key_bundle: None, ..
+        }
+        | Signature::SlhDsa(_)
+        | Signature::FastSchnorr { .. }
+        | Signature::PqWots { .. }
+        | Signature::Multisig { .. } => None,
+    }
+}
+
+/// Seals a generic wallet-private file under `XCRWFL02` XChaCha20-Poly1305 using a fresh 24-byte
+/// OS CSPRNG nonce.
+pub fn seal_wallet_file_v2(seed: &[u8; 32], purpose: &str, plain: &[u8]) -> Vec<u8> {
+    let mut nonce = [0u8; 24];
+    loop {
+        os_random_fill(&mut nonce);
+        if let Some(out) = try_seal_wallet_file_v2(seed, purpose, plain, nonce) {
+            return out;
+        }
+    }
+}
+
+/// Seals a `<wallet>.rootpin` payload under `XCRRPIN2` XChaCha20-Poly1305 using a fresh 24-byte
+/// OS CSPRNG nonce.
+pub fn seal_root_pin_envelope_v2(master_seed: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
+    let mut nonce = [0u8; 24];
+    loop {
+        os_random_fill(&mut nonce);
+        if let Some(out) = try_seal_root_pin_envelope_v2(master_seed, plaintext, nonce) {
+            return out;
+        }
+    }
+}
+
+/// Seals a wallet activity log payload under `XCRHIST3` XChaCha20-Poly1305 using a fresh 24-byte
+/// OS CSPRNG nonce.
+pub fn seal_history_v3(master_seed: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
+    let mut nonce = [0u8; 24];
+    loop {
+        os_random_fill(&mut nonce);
+        if let Some(out) = try_seal_history_v3(master_seed, plaintext, nonce) {
+            return out;
+        }
+    }
+}
+
+/// Seals a recurring-subscriptions store under `XCRSUBS3` XChaCha20-Poly1305 using a fresh
+/// 24-byte OS CSPRNG nonce.
+pub fn seal_subscriptions_v3(master_seed: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
+    let mut nonce = [0u8; 24];
+    loop {
+        os_random_fill(&mut nonce);
+        if let Some(out) = try_seal_subscriptions_v3(master_seed, plaintext, nonce) {
+            return out;
+        }
+    }
+}
+
+/// Seals a recipient-shield / copilot book under `XCRCOPL3` XChaCha20-Poly1305 using a fresh
+/// 24-byte OS CSPRNG nonce.
+pub fn seal_copilot_book_v3(master_seed: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
+    let mut nonce = [0u8; 24];
+    loop {
+        os_random_fill(&mut nonce);
+        if let Some(out) = try_seal_copilot_book_v3(master_seed, plaintext, nonce) {
+            return out;
+        }
     }
 }
 
@@ -273,6 +347,49 @@ mod tests {
             Some(&b"receipt"[..])
         );
         assert!(open_wallet_file(&seed, "xcr.other.v1", &wf).is_none());
+
+        // 4. Nonce-misuse-resistant XChaCha20-Poly1305 24-byte-nonce V2/V3 envelopes open
+        //    seamlessly through the same backward-compatible `open_*` decoders and reject zero nonces.
+        assert!(try_seal_wallet_file_v2(&seed, "xcr.receipts.v1", b"r2", [0u8; 24]).is_none());
+        let wf2 = seal_wallet_file_v2(&seed, "xcr.receipts.v1", b"receipt-v2");
+        assert_eq!(&wf2[..8], &WALLET_FILE_MAGIC_V2);
+        assert_eq!(
+            open_wallet_file(&seed, "xcr.receipts.v1", &wf2).as_deref(),
+            Some(&b"receipt-v2"[..])
+        );
+        assert!(open_wallet_file(&seed, "xcr.other.v1", &wf2).is_none());
+
+        assert!(try_seal_root_pin_envelope_v2(&seed, b"pin-v2", [0u8; 24]).is_none());
+        let rpin2 = seal_root_pin_envelope_v2(&seed, b"pin-v2");
+        assert_eq!(&rpin2[..8], &ROOT_PIN_MAGIC_V2);
+        assert_eq!(
+            open_root_pin_envelope(&seed, &rpin2).as_deref(),
+            Some(&b"pin-v2"[..])
+        );
+
+        assert!(try_seal_history_v3(&seed, b"hist-v3", [0u8; 24]).is_none());
+        let hist3 = seal_history_v3(&seed, b"hist-v3");
+        assert_eq!(&hist3[..8], &HISTORY_MAGIC_V3);
+        assert_eq!(
+            open_history_envelope(&seed, &hist3).as_deref(),
+            Some(&b"hist-v3"[..])
+        );
+
+        assert!(try_seal_subscriptions_v3(&seed, pt, [0u8; 24]).is_none());
+        let s3 = seal_subscriptions_v3(&seed, pt);
+        assert_eq!(&s3[..8], &SUBS_MAGIC_V3);
+        assert_eq!(
+            open_subscriptions_envelope(&seed, &s3).as_deref(),
+            Some(&pt[..])
+        );
+
+        assert!(try_seal_copilot_book_v3(&seed, b"cop-v3", [0u8; 24]).is_none());
+        let cop3 = seal_copilot_book_v3(&seed, b"cop-v3");
+        assert_eq!(&cop3[..8], &COPILOT_BOOK_MAGIC_V3);
+        assert_eq!(
+            open_copilot_book_envelope(&seed, &cop3).as_deref(),
+            Some(&b"cop-v3"[..])
+        );
     }
 
     #[test]
@@ -638,6 +755,28 @@ mod tests {
         assert_eq!(
             open_sos_pack_text(&guardian, &pack_txt).as_deref(),
             Some(&b"cancel-tickets"[..])
+        );
+        // XChaCha20-Poly1305 24-byte-nonce V2 Silent SOS envelopes open through the same decoders:
+        let kit_v2 = try_seal_sos_kit_bytes_v2(&sos_seed, b"sos-guardians-v2", [0x66; 32]).unwrap();
+        assert_eq!(kit_v2.len(), SOS_KIT_FILE_LEN);
+        assert_eq!(
+            open_sos_kit_bytes(&sos_seed, &kit_v2).as_deref(),
+            Some(&b"sos-guardians-v2"[..])
+        );
+        assert!(try_seal_sos_guardian_book_bytes_v2(&sos_seed, b"wards-v2", [0u8; 24]).is_none());
+        let gb_v2 = seal_sos_guardian_book_bytes_v2(&sos_seed, b"wards-v2", [0x67; 32]);
+        assert_eq!(&gb_v2[..8], &SOS_GUARD_BOOK_MAGIC_V2);
+        assert_eq!(
+            open_sos_guardian_book_bytes(&sos_seed, &gb_v2).as_deref(),
+            Some(&b"wards-v2"[..])
+        );
+        let pack_v2 =
+            seal_sos_pack_text_v2(&guardian.meta_address(), b"cancel-tickets-v2", [0x68; 32])
+                .unwrap();
+        assert!(pack_v2.starts_with(SOS_PACK_PREFIX_V2));
+        assert_eq!(
+            open_sos_pack_text(&guardian, &pack_v2).as_deref(),
+            Some(&b"cancel-tickets-v2"[..])
         );
         assert_ne!(derive_sos_courier_seed(&sos_seed).as_bytes(), &sos_seed);
         assert_ne!(sos_vault_tag(&Address::from_bytes([1; 32])), [0u8; 6]);

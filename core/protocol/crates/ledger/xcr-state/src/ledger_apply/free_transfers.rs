@@ -67,6 +67,7 @@ impl LedgerState {
     /// [`MAX_FREE_TRANSFERS_PRUNE_PER_SEAL`] oldest entries in `free_transfers_used_today` with
     /// `day < min_keep_day` and removing their `free_transfer_slot_leaf_hash` from `state_tree`
     /// when `update_acc` is true (`EX-05`, `DA-P4-HIGH-05`).
+    #[must_use]
     pub fn apply_prune_free_transfers_before_day(
         &mut self,
         min_keep_day: u64,

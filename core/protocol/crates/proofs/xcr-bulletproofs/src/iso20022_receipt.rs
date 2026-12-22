@@ -109,6 +109,25 @@ impl Iso20022Memo {
 /// End-to-end encrypted ISO-20022 commercial receipt authenticated with RFC 8439
 /// ChaCha20-Poly1305, fixed-256-byte bucket padding, and caller-supplied AAD binding
 /// (e.g. `tx_id || epoch || commitment`).
+///
+/// # Examples
+///
+/// ```
+/// use xcr_bulletproofs::{EncryptedIso20022Receipt, Iso20022Memo};
+/// use xcr_primitives::Amount;
+///
+/// let memo = Iso20022Memo {
+///     message_id: "PACS-2027-0001".to_owned(),
+///     purpose_code: *b"GDDS",
+///     jurisdiction: "AU".to_owned(),
+///     invoice_ref: "INV-42".to_owned(),
+///     tax_amount: Amount::from_bits(100),
+/// };
+/// let key = [0x55u8; 32];
+/// let receipt = EncryptedIso20022Receipt::encrypt(&memo, &key, [0x11; 16], b"tx:1").unwrap();
+/// assert_eq!(receipt.decrypt(&key, b"tx:1"), Some(memo));
+/// assert!(receipt.decrypt(&[0x66; 32], b"tx:1").is_none());
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncryptedIso20022Receipt {
     pub nonce: [u8; 16],
@@ -145,9 +164,13 @@ impl EncryptedIso20022Receipt {
             xcr_crypto::zeroize_vec(&mut plain);
             return None;
         }
+        let Ok(plain_len_u16) = u16::try_from(plain.len()) else {
+            xcr_crypto::zeroize_vec(&mut plain);
+            return None;
+        };
         let bucket = padded_bucket_len(plain.len());
         let mut buf = vec![0u8; bucket];
-        buf[..2].copy_from_slice(&(plain.len() as u16).to_le_bytes());
+        buf[..2].copy_from_slice(&plain_len_u16.to_le_bytes());
         buf[2..2 + plain.len()].copy_from_slice(&plain);
         xcr_crypto::zeroize_vec(&mut plain);
 
@@ -215,7 +238,8 @@ impl EncryptedIso20022Receipt {
 }
 
 fn push_lp_str(buf: &mut Vec<u8>, s: &str) {
-    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    let len = u32::try_from(s.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_le_bytes());
     buf.extend_from_slice(s.as_bytes());
 }
 

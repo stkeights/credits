@@ -83,7 +83,11 @@ pub fn place(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if state.spent_nullifiers.contains(order_id) || state.book_orders.contains_key(order_id) {
         return unchanged(state, *order_id, Amount::ZERO, "order already recorded");
@@ -277,7 +281,11 @@ fn cancel_inner(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let Some(existing) = state.book_orders.get(order_id).cloned() else {
         return reject(state, *order_id, "order not found");
@@ -364,7 +372,11 @@ fn cancel_inner(
 /// `GetOrderBook`: up to 32 open orders, of one asset or of all.
 pub fn book(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
     let NodeRpcRequest::GetOrderBook { asset_id } = req else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let orders = state
         .book_orders
@@ -712,6 +724,7 @@ pub fn batch_auction_order_digest(
 
 /// Verifies a [`SignedBatchAuctionOrder`]'s owner authorization, agile signature, and minimum
 /// fee floor (`order.fee_bits >= ctx.min_fee.bits()`, `A3-HIGH-11`).
+#[must_use]
 pub fn verify_signed_batch_auction_order(
     chain: &ChainDomain,
     asset_id: &Hash32,

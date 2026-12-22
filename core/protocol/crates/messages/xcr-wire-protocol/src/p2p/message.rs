@@ -736,6 +736,7 @@ impl PeerEndpointRecord {
 
     /// Verifies that `public_key` derives `address`, structural bounds hold, and `signature`
     /// cryptographically authenticates [`Self::signing_digest`].
+    #[must_use]
     pub fn verify(&self) -> bool {
         if self.nat_kind > 3
             || self.direct_addrs.len() > MAX_PEER_ENDPOINT_DIRECT_ADDRS

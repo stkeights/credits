@@ -2040,4 +2040,47 @@ mod wave_b2_rpc_hardening_tests {
         assert!(over_aggregate.try_encode().is_err());
         assert_eq!(NodeRpcRequest::decode(&over_aggregate.encode()), None);
     }
+
+    #[test]
+    fn rpc_request_tag_0xff_extended_escape_reservation_and_clean_rejection() {
+        assert_eq!(RPC_REQUEST_TAG_EXTENDED, 0xFF);
+        assert!(!RETIRED_REQUEST_TAGS.contains(&RPC_REQUEST_TAG_EXTENDED));
+
+        // Helper parses valid `0xFF || u16_le || payload` and rejects short or non-0xFF slices.
+        assert_eq!(decode_extended_rpc_request_tag(&[]), None);
+        assert_eq!(decode_extended_rpc_request_tag(&[0xFF]), None);
+        assert_eq!(decode_extended_rpc_request_tag(&[0xFF, 0x01]), None);
+        assert_eq!(decode_extended_rpc_request_tag(&[0x01, 0x00, 0x00]), None);
+        assert_eq!(
+            decode_extended_rpc_request_tag(&[0xFF, 0x34, 0x12, 0xAA, 0xBB]),
+            Some((0x1234, &[0xAA, 0xBB][..]))
+        );
+
+        // `NodeRpcRequest::decode` rejects truncated and unknown extended tags cleanly without
+        // misparsing the trailing bytes as a 1-byte tag (e.g. `0x01` = `GetStatus`).
+        for wire in [
+            vec![RPC_REQUEST_TAG_EXTENDED],
+            vec![RPC_REQUEST_TAG_EXTENDED, 0x01],
+            vec![RPC_REQUEST_TAG_EXTENDED, 0x00, 0x00],
+            vec![RPC_REQUEST_TAG_EXTENDED, 0x01, 0x00],
+            vec![RPC_REQUEST_TAG_EXTENDED, 0x01, 0x00, 0x01],
+            vec![RPC_REQUEST_TAG_EXTENDED, 0xFF, 0xFF, 0xDE, 0xAD],
+        ] {
+            assert_eq!(NodeRpcRequest::decode(&wire), None, "accepted {wire:02x?}");
+
+            // Wrapped inside `WithCookie` (`tag 175`) and `WithAdminToken` (`tag 193`), an
+            // unknown extended tag must also cleanly decode to `None`.
+            let mut with_cookie = vec![175u8];
+            with_cookie.extend_from_slice(&[0x11; 8]);
+            with_cookie.extend_from_slice(&(wire.len() as u32).to_le_bytes());
+            with_cookie.extend_from_slice(&wire);
+            assert_eq!(NodeRpcRequest::decode(&with_cookie), None);
+
+            let mut with_admin = vec![193u8];
+            with_admin.extend_from_slice(&[0x22; 32]);
+            with_admin.extend_from_slice(&(wire.len() as u32).to_le_bytes());
+            with_admin.extend_from_slice(&wire);
+            assert_eq!(NodeRpcRequest::decode(&with_admin), None);
+        }
+    }
 }

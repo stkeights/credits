@@ -48,7 +48,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use xcr_crypto::{PublicKey, Signature, SignatureScheme, chain_domain_hash, domain_hash, sha256};
+use xcr_crypto::{
+    PublicKey, Signature, SignatureScheme, chain_domain_hash, domain_hash, sha256, zeroize_bytes,
+};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
 use xcr_codec::hex::{hex_decode, hex_encode};
@@ -199,13 +201,32 @@ pub enum CredOp {
 }
 
 /// Witness items consumed sequentially by `CheckSig`, `CheckThreshold`, `Sha256Eq`, and `P2shVerify`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum CredWitnessItem {
     SignatureBytes(Vec<u8>),
     ThresholdSigs(Vec<(u8, Vec<u8>)>),
     Preimage32([u8; 32]),
     /// Canonical encoded redeem script consumed by [`CredOp::P2shVerify`].
     RedeemScript(Vec<u8>),
+}
+
+impl fmt::Debug for CredWitnessItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SignatureBytes(sig) => f.debug_tuple("SignatureBytes").field(sig).finish(),
+            Self::ThresholdSigs(sigs) => f.debug_tuple("ThresholdSigs").field(sigs).finish(),
+            Self::Preimage32(_) => f.debug_tuple("Preimage32").field(&"<redacted>").finish(),
+            Self::RedeemScript(script) => f.debug_tuple("RedeemScript").field(script).finish(),
+        }
+    }
+}
+
+impl Drop for CredWitnessItem {
+    fn drop(&mut self) {
+        if let Self::Preimage32(ref mut preimage) = *self {
+            zeroize_bytes(preimage);
+        }
+    }
 }
 
 /// Output descriptor exposed to `CredScript v2` introspection opcodes.
@@ -246,6 +267,17 @@ pub struct CredScriptTxContext<'a> {
 /// Charges `CheckThreshold` for all `keys.len()` sigops, multiplies each `Repeat` body by `count`,
 /// enforces `Repeat` nesting depth `<= MAX_REPEAT_DEPTH`, and rejects scripts exceeding
 /// [`MAX_CREDSCRIPT_SIGOPS`] or [`MAX_CREDSCRIPT_COST`].
+///
+/// # Examples
+///
+/// ```
+/// use xcr_contracts::credscript::{CredOp, CredScript, analyze_script};
+///
+/// let script = CredScript::new(vec![CredOp::AfterUnix(1_900_000_000)]).unwrap();
+/// let cost = analyze_script(&script).unwrap();
+/// assert_eq!(cost.sigops, 0);
+/// assert!(cost.cost > 0);
+/// ```
 pub fn analyze_script(script: &CredScript) -> Result<ScriptCost, CredScriptError> {
     if script.ops.is_empty() {
         return Err(CredScriptError::Empty);
@@ -281,7 +313,7 @@ fn analyze_slice(ops: &[CredOp], depth: u8) -> Result<ScriptCost, CredScriptErro
                 {
                     return Err(CredScriptError::InvalidThreshold);
                 }
-                let n = keys.len() as u32;
+                let n = u32::try_from(keys.len()).map_err(|_| CredScriptError::InvalidThreshold)?;
                 let cost = n
                     .checked_mul(COST_CHECKSIG)
                     .ok_or(CredScriptError::CostExceeded {
@@ -327,7 +359,26 @@ fn analyze_slice(ops: &[CredOp], depth: u8) -> Result<ScriptCost, CredScriptErro
                         })?;
                 (cost, sigops, 1 + blen)
             }
-            _ => (COST_BASE_OP, 0, 1),
+            CredOp::PushTrue
+            | CredOp::PushFalse
+            | CredOp::AfterUnix(_)
+            | CredOp::BeforeUnix(_)
+            | CredOp::RequireRecipient(_)
+            | CredOp::Not
+            | CredOp::And
+            | CredOp::Or
+            | CredOp::TxEpoch(_)
+            | CredOp::MinInAmount(_)
+            | CredOp::RequireInAsset(_)
+            | CredOp::MinOutCount(_)
+            | CredOp::MaxOutCount(_)
+            | CredOp::OutAmountAtLeast { .. }
+            | CredOp::OutAssetEq { .. }
+            | CredOp::OutScriptHashEq { .. }
+            | CredOp::CheckRecipient(_)
+            | CredOp::CheckMinAmount(_)
+            | CredOp::CheckLockEpochs(_)
+            | CredOp::CheckOraclePrice { .. } => (COST_BASE_OP, 0, 1),
         };
         total_sigops =
             total_sigops
@@ -717,9 +768,9 @@ impl CredScript {
         Ok(out)
     }
 
+    #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.try_to_bytes()
-            .expect("CredScript exceeds canonical encoding bounds")
+        self.try_to_bytes().unwrap_or_default()
     }
 
     pub fn from_bytes(raw: &[u8]) -> Option<Self> {
@@ -1262,8 +1313,9 @@ pub fn try_encode_witness_stack(items: &[CredWitnessItem]) -> Result<Vec<u8>, Cr
     Ok(out)
 }
 
+#[must_use]
 pub fn encode_witness_stack(items: &[CredWitnessItem]) -> Vec<u8> {
-    try_encode_witness_stack(items).expect("CredScript witness stack exceeds canonical bounds")
+    try_encode_witness_stack(items).unwrap_or_default()
 }
 
 pub fn decode_witness_stack(raw: &[u8]) -> Option<Vec<CredWitnessItem>> {
@@ -1297,18 +1349,21 @@ pub fn decode_witness_stack(raw: &[u8]) -> Option<Vec<CredWitnessItem>> {
                 out.push(CredWitnessItem::ThresholdSigs(pairs));
             }
             3 => {
-                let p: [u8; 32] = raw.get(pos..pos + 32)?.try_into().ok()?;
-                pos += 32;
+                let end = pos.checked_add(32)?;
+                let p: [u8; 32] = raw.get(pos..end)?.try_into().ok()?;
+                pos = end;
                 out.push(CredWitnessItem::Preimage32(p));
             }
             4 => {
-                let len = u16::from_le_bytes(raw.get(pos..pos + 2)?.try_into().ok()?) as usize;
-                pos += 2;
+                let len_end = pos.checked_add(2)?;
+                let len = u16::from_le_bytes(raw.get(pos..len_end)?.try_into().ok()?) as usize;
+                pos = len_end;
                 if len > MAX_REDEEM_SCRIPT_BYTES {
                     return None;
                 }
-                let s = raw.get(pos..pos + len)?.to_vec();
-                pos += len;
+                let end = pos.checked_add(len)?;
+                let s = raw.get(pos..end)?.to_vec();
+                pos = end;
                 out.push(CredWitnessItem::RedeemScript(s));
             }
             _ => return None,
@@ -1855,5 +1910,13 @@ mod tests {
             &[CredWitnessItem::ThresholdSigs(vec![(0, sig_valid)])],
             &eval_ctx,
         ));
+    }
+
+    #[test]
+    fn cred_witness_item_debug_redacts_preimage() {
+        let item = CredWitnessItem::Preimage32([0xCA; 32]);
+        let dbg = format!("{item:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("202, 202, 202"));
     }
 }

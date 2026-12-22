@@ -45,6 +45,14 @@ use core::sync::atomic::{Ordering, compiler_fence};
 
 /// Overwrites every byte of `buf` with zero using volatile writes, then a `SeqCst` compiler
 /// fence, so the wipe cannot be optimised away or moved after the memory is freed or reused.
+///
+/// # Examples
+///
+/// ```
+/// let mut secret = [0xAAu8; 32];
+/// xcr_csprng::zeroize_bytes(&mut secret);
+/// assert_eq!(secret, [0u8; 32]);
+/// ```
 #[allow(unsafe_code)]
 pub fn zeroize_bytes(buf: &mut [u8]) {
     for byte in buf.iter_mut() {
@@ -177,7 +185,26 @@ impl Zeroize for String {
 ///
 /// Intentionally does not implement `Clone`, `Copy`, or `Display` so secret material is not
 /// silently duplicated or logged.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_csprng::{Zeroize, Zeroizing};
+///
+/// let mut secret = Zeroizing::new([0x5Au8; 32]);
+/// assert_eq!(format!("{secret:?}"), "[REDACTED]");
+/// assert_eq!(secret[0], 0x5A);
+/// secret.zeroize();
+/// assert_eq!(*secret, [0u8; 32]);
+/// ```
+#[repr(transparent)]
 pub struct Zeroizing<T: Zeroize>(T);
+
+const _: () = {
+    assert!(core::mem::size_of::<Zeroizing<[u8; 32]>>() == 32);
+    assert!(core::mem::size_of::<Zeroizing<[u8; 64]>>() == 64);
+    assert!(core::mem::align_of::<Zeroizing<[u8; 32]>>() == 1);
+};
 
 impl<T: Zeroize> Zeroizing<T> {
     /// Wraps `value` so it is zeroized automatically on drop.

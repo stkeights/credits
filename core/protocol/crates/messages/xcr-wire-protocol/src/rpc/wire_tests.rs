@@ -74,6 +74,7 @@ fn check<T: Debug + PartialEq>(
     encode: impl Fn(&T) -> Vec<u8>,
     decode: impl Fn(&[u8]) -> Option<T>,
     size: Option<&dyn Fn(&T) -> usize>,
+    is_forward_compat: impl Fn(&T, &[u8], &[u8]) -> bool,
 ) -> usize {
     let mut probed = 0;
     for sample in &samples {
@@ -89,6 +90,12 @@ fn check<T: Debug + PartialEq>(
         for m in mutations(&bytes) {
             if let Some(accepted) = decode(&m) {
                 let again = encode(&accepted);
+                if !is_forward_compat(&accepted, &m, &again) {
+                    assert_eq!(
+                        again, m,
+                        "non-canonical / malleable RPC decode for {accepted:?}"
+                    );
+                }
                 assert_eq!(decode(&again), Some(accepted), "unstable decode");
             }
             probed += 1;
@@ -176,6 +183,7 @@ fn every_request_round_trips_and_survives_corruption() {
             NodeRpcRequest::encode,
             NodeRpcRequest::decode,
             Some(&request_table::size_hint),
+            |_, _, _| false,
         );
     }
     let special = special_requests();
@@ -185,6 +193,7 @@ fn every_request_round_trips_and_survives_corruption() {
         NodeRpcRequest::encode,
         NodeRpcRequest::decode,
         None,
+        |_, _, _| false,
     );
     println!("{messages} request samples, {compared} corrupted inputs probed");
     assert_eq!(request_table::TAGS.len(), 169);
@@ -192,6 +201,16 @@ fn every_request_round_trips_and_survives_corruption() {
 
 #[test]
 fn every_response_round_trips_and_survives_corruption() {
+    let is_legacy_telemetry = |resp: &NodeRpcResponse, raw: &[u8], canonical: &[u8]| {
+        matches!(
+            resp,
+            NodeRpcResponse::NetworkTelemetry {
+                connected_peers,
+                peers_seen_24h,
+                ..
+            } if connected_peers == peers_seen_24h && raw.len() + 4 == canonical.len()
+        )
+    };
     let (mut messages, mut compared) = (0, 0);
     for mode in MODES {
         let samples = response_table::samples(mode);
@@ -201,6 +220,7 @@ fn every_response_round_trips_and_survives_corruption() {
             NodeRpcResponse::encode,
             NodeRpcResponse::decode,
             Some(&response_table::size_hint),
+            is_legacy_telemetry,
         );
     }
     let special = special_responses();
@@ -210,6 +230,7 @@ fn every_response_round_trips_and_survives_corruption() {
         NodeRpcResponse::encode,
         NodeRpcResponse::decode,
         None,
+        is_legacy_telemetry,
     );
     println!("{messages} response samples, {compared} corrupted inputs probed");
 

@@ -316,7 +316,8 @@ impl DesktopUpdateManifest {
                 Some((u, h)) => {
                     let mut v = Vec::with_capacity(37usize.saturating_add(u.len()));
                     v.push(1u8);
-                    v.extend_from_slice(&(u.len() as u32).to_le_bytes());
+                    let len = u32::try_from(u.len()).unwrap_or(u32::MAX);
+                    v.extend_from_slice(&len.to_le_bytes());
                     v.extend_from_slice(u.as_bytes());
                     v.extend_from_slice(h);
                     v
@@ -393,6 +394,7 @@ impl DesktopUpdateManifest {
         }
     }
 
+    #[must_use]
     pub fn verify_downloaded_binary_for_os_arch(
         &self,
         os: &str,
@@ -416,6 +418,8 @@ impl DesktopUpdateManifest {
     pub fn attach_v3_hybrid(&mut self, hybrid_seed: &[u8; 32]) -> [u8; 32] {
         let (mut kp, commitment) = derive_hybrid_release_keypair(hybrid_seed);
         let digest_v3 = self.effective_digest_v3(&commitment);
+        #[allow(clippy::expect_used)]
+        // INVARIANT: derive_hybrid_release_keypair returns a HybridSchnorr25519MlDsa65 keypair.
         let sig = kp
             .sign_publishing_key_bundle(digest_v3.as_bytes())
             .expect("hybrid release keypair publishes bundle");
@@ -428,6 +432,8 @@ impl DesktopUpdateManifest {
     pub fn attach_v3_slh_dsa_256s(&mut self, seed: &[u8; 32]) -> [u8; 32] {
         let (mut kp, commitment) = derive_slh_dsa_256s_release_keypair(seed);
         let digest_v3 = self.effective_digest_v3(&commitment);
+        #[allow(clippy::expect_used)]
+        // INVARIANT: derive_slh_dsa_256s_release_keypair returns a stateless SLH-DSA-256s keypair.
         let sig = sign_agile_envelope(&mut kp, digest_v3.as_bytes())
             .expect("SLH-DSA-256s release keypair signs envelope");
         self.hybrid_commitment_v3 = Some(commitment);
@@ -493,6 +499,7 @@ impl DesktopUpdateManifest {
         }
     }
 
+    #[must_use]
     pub fn verify(&self, authority: &ReleaseAuthority) -> bool {
         !self.version.is_empty()
             && !self.version.chars().any(char::is_control)
@@ -507,6 +514,7 @@ impl DesktopUpdateManifest {
             && self.verify_authority_signature(authority)
     }
 
+    #[must_use]
     pub fn verify_downloaded_binary(
         &self,
         authority: &ReleaseAuthority,
@@ -521,8 +529,9 @@ impl DesktopUpdateManifest {
 
     pub fn to_manifest_text(&self) -> String {
         let sha_hex = Hash32(self.windows_x86_64_sha256).to_hex();
-        let sig_lo = Hash32::from_bytes(self.schnorr_sig[..32].try_into().unwrap()).to_hex();
-        let sig_hi = Hash32::from_bytes(self.schnorr_sig[32..].try_into().unwrap()).to_hex();
+        let (sig_halves, _) = self.schnorr_sig.as_chunks::<32>();
+        let sig_lo = Hash32::from_bytes(sig_halves[0]).to_hex();
+        let sig_hi = Hash32::from_bytes(sig_halves[1]).to_hex();
         let clean_notes = sanitize_manifest_notes(&self.notes);
         let mut text = format!(
             "format={UPDATE_MANIFEST_FORMAT}\nversion={}\nbuild_number={}\nwindows_x86_64_url={}\nwindows_x86_64_sha256={sha_hex}\nwindows_x86_64_sig={sig_lo}{sig_hi}\nnotes={clean_notes}\n",

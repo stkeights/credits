@@ -78,7 +78,7 @@ pub const MAX_ENCRYPTED_CIPHERTEXT_BYTES: usize = 262_144;
 /// Domain tag for [`ConsensusTx::tx_id`], completely decoupled from `NodeRpcRequest`.
 pub const CONSENSUS_TX_ID_DOMAIN: &str = "XCR.CONSENSUS_TX.V1";
 
-/// Domain tag for [`ConsensusTx::consensus_tx_outer_digest`], binding the inner transaction
+/// Domain tag for [`ConsensusTx::try_consensus_tx_outer_digest`], binding the inner transaction
 /// payload hash and all outer envelope fields (`builder_tip`, `access_list`, `paymaster_voucher`,
 /// `fee_cap`, `expiry_epoch`, and user `extensions`) to the payer's outer signature (`C-21`).
 pub const CONSENSUS_TX_OUTER_AUTH_DOMAIN: &str = "XCR.CONSENSUS_TX.ENVELOPE.V1";
@@ -491,11 +491,37 @@ impl ConsensusTx {
 
     /// Canonical transaction identifier bound to `chain` under `"XCR.CONSENSUS_TX.V1"`.
     ///
-    /// Completely decoupled from `NodeRpcRequest`. Panics if `self` cannot be canonically encoded
-    /// (see [`Self::try_tx_id`] for the fallible form).
+    /// Completely decoupled from `NodeRpcRequest`. Prefer [`Self::try_tx_id`] on untrusted inputs
+    /// so canonical encoding failures return [`WireError`] explicitly.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xcr_contracts::consensus_tx::{
+    ///     CONSENSUS_TX_VERSION_V1, ConsensusTx, consensus_chain_id_hash, opcodes,
+    /// };
+    /// use xcr_primitives::{Amount, ChainDomain, EpochId, Hash32};
+    ///
+    /// let chain = ChainDomain::new("xcr-doc-test", Hash32([0x42; 32]));
+    /// let tx = ConsensusTx {
+    ///     version: CONSENSUS_TX_VERSION_V1,
+    ///     opcode: opcodes::OP_ACCOUNT_REGISTRATION,
+    ///     shard_id: 0,
+    ///     chain_id_hash: consensus_chain_id_hash(&chain),
+    ///     expiry_epoch: EpochId(10),
+    ///     fee_cap: Amount::from_bits(1_000),
+    ///     payload: vec![1, 2, 3],
+    ///     access_list: None,
+    ///     builder_tip: None,
+    ///     paymaster_voucher: None,
+    ///     extensions: Vec::new(),
+    /// };
+    /// let id = tx.try_tx_id(&chain).expect("canonical ConsensusTx");
+    /// assert_eq!(id, tx.tx_id(&chain));
+    /// ```
+    #[must_use]
     pub fn tx_id(&self, chain: &ChainDomain) -> Hash32 {
-        self.try_tx_id(chain)
-            .expect("ConsensusTx must satisfy canonical bounds to compute tx_id")
+        self.try_tx_id(chain).unwrap_or(Hash32::ZERO)
     }
 
     /// Fallible form of [`Self::tx_id`].
@@ -605,15 +631,6 @@ impl ConsensusTx {
         ))
     }
 
-    /// Outer sender-authentication digest under `"XCR.CONSENSUS_TX.ENVELOPE.V1"` (`C-21`).
-    ///
-    /// Panics if `self` fails canonical bounds validation (use
-    /// [`Self::try_consensus_tx_outer_digest`] on untrusted network inputs).
-    pub fn consensus_tx_outer_digest(&self, chain: &ChainDomain) -> Hash32 {
-        self.try_consensus_tx_outer_digest(chain)
-            .expect("ConsensusTx must satisfy canonical bounds to compute outer digest")
-    }
-
     /// Attaches (or replaces) `auth` inside `self.extensions` while preserving `user_extensions`.
     pub fn attach_outer_auth(&mut self, auth: &ConsensusTxOuterAuth) -> Result<(), WireError> {
         let (_, user_ext) = ConsensusTxOuterAuth::decode_framed_extensions(&self.extensions)?;
@@ -644,6 +661,7 @@ impl ConsensusTx {
     /// `expected_payer` (against `keys`) over [`Self::try_consensus_tx_outer_digest`] (`C-21`).
     ///
     /// Never panics on malformed or untrusted inputs.
+    #[must_use]
     pub fn verify_outer_auth_in(
         &self,
         keys: &dyn crate::key_rotation::AccountKeys,

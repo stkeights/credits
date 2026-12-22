@@ -118,8 +118,9 @@ fn build_state_diff_levels(sorted_keys: &[Hash32]) -> Vec<Vec<Hash32>> {
         lvl0.resize(padded, state_diff_empty_hash());
     }
     let mut levels = vec![lvl0];
-    while levels.last().unwrap().len() > 1 {
-        let prev = levels.last().unwrap();
+    while let Some(prev) = levels.last()
+        && prev.len() > 1
+    {
         let mut next = Vec::with_capacity(prev.len() / 2);
         for pair in prev.as_chunks::<2>().0 {
             next.push(state_diff_node_hash(&pair[0], &pair[1]));
@@ -133,6 +134,7 @@ fn build_state_diff_levels(sorted_keys: &[Hash32]) -> Vec<Vec<Hash32>> {
 /// against an epoch state-diff Merkle root (`Upgrade #13b`).
 ///
 /// Each proof step is `(sibling_hash, sibling_is_left)`.
+#[must_use]
 pub fn verify_state_diff_inclusion(root: &Hash32, key: &Hash32, proof: &[(Hash32, bool)]) -> bool {
     if *root == Hash32::ZERO || proof.len() > MAX_STATE_DIFF_PROOF_DEPTH {
         return false;
@@ -223,8 +225,9 @@ impl LedgerState {
         let mut insert_record_384 =
             |tree: &mut RadixMerkleSet384, domain: &str, rec: crate::WalRecord| {
                 wal_buf.clear();
-                let tag = rec.encode_payload_into(&mut wal_buf);
-                tree.insert(domain_hash_shake256_384(domain, &[&[tag], &wal_buf]));
+                if let Ok(tag) = rec.try_encode_payload_into(&mut wal_buf) {
+                    tree.insert(domain_hash_shake256_384(domain, &[&[tag], &wal_buf]));
+                }
             };
 
         for (addr, sp) in &self.accounts {
@@ -1201,6 +1204,7 @@ impl LedgerState {
 
     /// Constant-time check that [`Self::state_commitment_true_384`] matches `expected`
     /// (`Upgrade #14b`).
+    #[must_use]
     pub fn verify_true_384_commitment(&self, expected: &[u8; 48]) -> bool {
         let actual = self.state_commitment_true_384();
         let mut diff = 0u8;
@@ -1218,7 +1222,10 @@ impl LedgerState {
         }
         let keys: Vec<Hash32> = self.epoch_mutated_keys.iter().copied().collect();
         let levels = build_state_diff_levels(&keys);
-        levels.last().unwrap()[0]
+        levels
+            .last()
+            .and_then(|top| top.first().copied())
+            .unwrap_or(Hash32::ZERO)
     }
 
     /// Computes the deterministic sorted Merkle root over [`Self::epoch_mutated_keys`], stores it

@@ -87,7 +87,11 @@ pub fn create(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
 
     if state.spent_nullifiers.contains(mandate_id) {
@@ -207,7 +211,11 @@ pub fn pull(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
 
     if state.spent_nullifiers.contains(pull_id) {
@@ -394,7 +402,11 @@ pub fn undo_or_cancel(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
 
     if state.spent_nullifiers.contains(tx_id) {
@@ -536,7 +548,11 @@ pub fn undo_or_cancel(
 /// Answers [`NodeRpcRequest::GetRecurringMandates`].
 pub fn list(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     let NodeRpcRequest::GetRecurringMandates { address } = req else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let cap = MAX_RECURRING_MANDATES_REPLY.min(MAX_READ_PAGE_ITEMS);
     let mut matched: Vec<&StoredRecurringMandate> = Vec::with_capacity(cap);

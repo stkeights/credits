@@ -66,6 +66,11 @@ pub const DEFAULT_MAX_LEN: usize = PQ_MAX_LEN;
 /// Maximum human-readable part length permitted by BIP-350.
 pub const MAX_HRP_LEN: usize = 83;
 
+const _: () = assert!(BECH32M_CONST == 0x2bc8_30a3);
+const _: () = assert!(STANDARD_MAX_LEN == 90);
+const _: () = assert!(PQ_MAX_LEN == 8192);
+const _: () = assert!(MAX_HRP_LEN == 83);
+
 const CHECKSUM_LEN: usize = 6;
 const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const GENERATORS: [u32; 5] = [
@@ -313,6 +318,17 @@ pub fn encode_bech32m_with_max_len(
 
 /// Encodes `hrp` and 8-bit `data` bytes into canonical lowercase Bech32m, allowing up to
 /// [`DEFAULT_MAX_LEN`] (8192) characters.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_codec::bech32m::{decode_bech32m, encode_bech32m};
+///
+/// let encoded = encode_bech32m("xcr", b"hello").unwrap();
+/// let (hrp, data) = decode_bech32m(&encoded).unwrap();
+/// assert_eq!(hrp, "xcr");
+/// assert_eq!(data, b"hello");
+/// ```
 pub fn encode_bech32m(hrp: &str, data: &[u8]) -> Result<String, Bech32Error> {
     encode_bech32m_with_max_len(hrp, data, DEFAULT_MAX_LEN)
 }

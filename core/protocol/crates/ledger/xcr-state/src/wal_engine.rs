@@ -544,9 +544,11 @@ impl WalFrameStreamVerifier {
             if slice.len() < WAL_FRAME_HEADER_LEN {
                 break;
             }
-            let seq_hdr = u64::from_le_bytes(slice[0..8].try_into().expect("8 bytes"));
+            let seq_hdr = u64::from_le_bytes([
+                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            ]);
             let payload_len =
-                u32::from_le_bytes(slice[8..12].try_into().expect("4 bytes")) as usize;
+                u32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]) as usize;
             let tag_hdr = slice[12];
             if payload_len > MAX_WAL_PAYLOAD_LEN {
                 return Err(WalStreamError::PayloadTooLarge {

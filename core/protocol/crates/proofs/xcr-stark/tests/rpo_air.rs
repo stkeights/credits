@@ -35,6 +35,8 @@
 //! STARK proofs of RPO hash chains: the permutation circuit matches the reference hash, honest
 //! proofs verify, and the secrets don't appear in the proof.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use xcr_stark::rpo::{self, Digest};
 use xcr_stark::rpo_air::{RpoChainAir, rpo_chain_trace};
 use xcr_stark::{Fp, StarkError, StarkParams, StarkProof, prove, verify};

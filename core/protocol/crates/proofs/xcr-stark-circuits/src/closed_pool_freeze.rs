@@ -84,9 +84,16 @@ pub fn pin_vector() -> Vec<(&'static str, u64)> {
         ("signal_nf_domain", SIGNAL_NF_DOMAIN),
         ("era0_pos0", global_position(0, 0)),
         ("era1_pos0", global_position(1, 0)),
-        ("nf_domain_era0", nullifier_domain(0).expect("era0").value()),
+        (
+            "nf_domain_era0",
+            #[allow(clippy::expect_used)]
+            // INVARIANT: era 0 position 0 is a compile-time valid nullifier domain.
+            nullifier_domain(0).expect("era0").value(),
+        ),
         (
             "nf_domain_era1",
+            #[allow(clippy::expect_used)]
+            // INVARIANT: era 1 position 0 is a compile-time valid nullifier domain.
             nullifier_domain(global_position(1, 0))
                 .expect("era1")
                 .value(),

@@ -268,20 +268,24 @@ impl StateInclusionProof {
     /// `32`) [`StateInclusionProof`].
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() >= STATE_INCLUSION_PROOF_V2_HEADER_LEN
-            && bytes[0..4] == STATE_INCLUSION_PROOF_V2_MAGIC
-            && u16::from_le_bytes(bytes[6..8].try_into().ok()?) == STATE_INCLUSION_PROOF_V2_SENTINEL
+            && bytes.get(0..4) == Some(STATE_INCLUSION_PROOF_V2_MAGIC.as_slice())
+            && u16::from_le_bytes(bytes.get(6..8)?.try_into().ok()?)
+                == STATE_INCLUSION_PROOF_V2_SENTINEL
         {
-            let depth = usize::from(u16::from_le_bytes(bytes[4..6].try_into().ok()?));
-            if depth > MAX_STATE_TREE_DEPTH
-                || bytes.len() != STATE_INCLUSION_PROOF_V2_HEADER_LEN + depth * 32
-            {
+            let depth = usize::from(u16::from_le_bytes(bytes.get(4..6)?.try_into().ok()?));
+            let expected_len = depth
+                .checked_mul(32)
+                .and_then(|n| STATE_INCLUSION_PROOF_V2_HEADER_LEN.checked_add(n))?;
+            if depth > MAX_STATE_TREE_DEPTH || bytes.len() != expected_len {
                 return None;
             }
-            let leaf_index = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+            let leaf_index = u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?);
             let mut siblings = Vec::with_capacity(depth);
-            for i in 0..depth {
-                let off = STATE_INCLUSION_PROOF_V2_HEADER_LEN + i * 32;
-                siblings.push(Hash32::from_bytes(bytes[off..off + 32].try_into().ok()?));
+            let mut off = STATE_INCLUSION_PROOF_V2_HEADER_LEN;
+            for _ in 0..depth {
+                let end = off.checked_add(32)?;
+                siblings.push(Hash32::from_bytes(bytes.get(off..end)?.try_into().ok()?));
+                off = end;
             }
             return Some(Self {
                 leaf_index,
@@ -291,15 +295,18 @@ impl StateInclusionProof {
         if bytes.len() < 8 {
             return None;
         }
-        let leaf_index = u64::from(u32::from_le_bytes(bytes[0..4].try_into().ok()?));
-        let depth = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
-        if depth > LEGACY_STATE_TREE_DEPTH || bytes.len() != 8 + depth * 32 {
+        let leaf_index = u64::from(u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?));
+        let depth = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+        let expected_len = depth.checked_mul(32).and_then(|n| 8usize.checked_add(n))?;
+        if depth > LEGACY_STATE_TREE_DEPTH || bytes.len() != expected_len {
             return None;
         }
         let mut siblings = Vec::with_capacity(depth);
-        for i in 0..depth {
-            let off = 8 + i * 32;
-            siblings.push(Hash32::from_bytes(bytes[off..off + 32].try_into().ok()?));
+        let mut off = 8usize;
+        for _ in 0..depth {
+            let end = off.checked_add(32)?;
+            siblings.push(Hash32::from_bytes(bytes.get(off..end)?.try_into().ok()?));
+            off = end;
         }
         Some(Self {
             leaf_index,
@@ -308,6 +315,7 @@ impl StateInclusionProof {
     }
 
     /// Verifies `leaf` against a quorum-certified `expected_state_root` in microseconds.
+    #[must_use]
     pub fn verify(&self, leaf: &StateLeaf, expected_state_root: &Hash32) -> bool {
         if self.siblings.len() > MAX_STATE_TREE_DEPTH
             || self
@@ -381,27 +389,35 @@ impl RadixAccountProof {
     /// Decodes a canonical [`RadixAccountProof`], returning `None` on wrong magic, invalid length,
     /// `count > 256`, or trailing bytes.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < RADIX_ACCOUNT_PROOF_HEADER_LEN || bytes[0..4] != RADIX_ACCOUNT_PROOF_MAGIC
+        if bytes.len() < RADIX_ACCOUNT_PROOF_HEADER_LEN
+            || bytes.get(0..4) != Some(RADIX_ACCOUNT_PROOF_MAGIC.as_slice())
         {
             return None;
         }
-        let count = u16::from_le_bytes(bytes[4..6].try_into().ok()?) as usize;
-        let sentinel = u16::from_le_bytes(bytes[6..8].try_into().ok()?);
+        let count = usize::from(u16::from_le_bytes(bytes.get(4..6)?.try_into().ok()?));
+        let sentinel = u16::from_le_bytes(bytes.get(6..8)?.try_into().ok()?);
+        let expected_len = count
+            .checked_mul(33)
+            .and_then(|n| RADIX_ACCOUNT_PROOF_HEADER_LEN.checked_add(n))?;
         if sentinel != RADIX_ACCOUNT_PROOF_SENTINEL
             || count > MAX_RADIX_PROOF_STEPS
-            || bytes.len() != RADIX_ACCOUNT_PROOF_HEADER_LEN + count * 33
+            || bytes.len() != expected_len
         {
             return None;
         }
-        let latest_epoch = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
-        let circulating_supply_bits = u128::from_le_bytes(bytes[16..32].try_into().ok()?);
-        let total_burned_bits = u128::from_le_bytes(bytes[32..48].try_into().ok()?);
+        let latest_epoch = u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?);
+        let circulating_supply_bits = u128::from_le_bytes(bytes.get(16..32)?.try_into().ok()?);
+        let total_burned_bits = u128::from_le_bytes(bytes.get(32..48)?.try_into().ok()?);
         let mut steps = Vec::with_capacity(count);
-        for i in 0..count {
-            let off = RADIX_ACCOUNT_PROOF_HEADER_LEN + i * 33;
-            let bit_idx = bytes[off];
-            let sibling_hash = Hash32::from_bytes(bytes[off + 1..off + 33].try_into().ok()?);
+        let mut off = RADIX_ACCOUNT_PROOF_HEADER_LEN;
+        for _ in 0..count {
+            let bit_idx = *bytes.get(off)?;
+            let hash_start = off.checked_add(1)?;
+            let hash_end = hash_start.checked_add(32)?;
+            let sibling_hash =
+                Hash32::from_bytes(bytes.get(hash_start..hash_end)?.try_into().ok()?);
             steps.push((bit_idx, sibling_hash));
+            off = hash_end;
         }
         Some(Self {
             latest_epoch,
@@ -413,6 +429,7 @@ impl RadixAccountProof {
 
     /// Verifies that `leaf` is committed inside the consensus [`crate::LedgerState::state_merkle_root`]
     /// `expected_state_root`.
+    #[must_use]
     pub fn verify(&self, leaf: &StateLeaf, expected_state_root: &Hash32) -> bool {
         if *expected_state_root == Hash32::ZERO || self.steps.len() > MAX_RADIX_PROOF_STEPS {
             return false;
@@ -460,6 +477,7 @@ impl RadixAccountProof {
 /// Verifies serialized account inclusion proof bytes — either a consensus-bound
 /// [`RadixAccountProof`] (`XRP3`) against [`crate::LedgerState::state_merkle_root`] or a
 /// V1/V2 (`XSP2`) [`StateInclusionProof`] against an [`AuthenticatedStateTree`] root (`S1-08`).
+#[must_use]
 pub fn verify_account_inclusion_proof(
     proof_bytes: &[u8],
     leaf: &StateLeaf,
@@ -478,6 +496,32 @@ pub fn verify_account_inclusion_proof(
 ///
 /// Backed by a flat 1-indexed binary heap (`nodes[1]` = root) and precomputed empty subtree
 /// hashes so sparse padding subtrees never recompute `domain_hash`.
+///
+/// # Examples
+/// ```
+/// use xcr_crypto::{PublicKey, SignatureScheme};
+/// use xcr_primitives::{Address, Amount, EpochId, Hash32};
+/// use xcr_state::light_client::{AuthenticatedStateTree, StateLeaf};
+///
+/// let alice = Address::from_bytes([0x11; 32]);
+/// let leaf = StateLeaf {
+///     address: alice,
+///     public_key: PublicKey {
+///         scheme: SignatureScheme::Ed25519,
+///         merkle_root: Hash32([0x22; 32]),
+///     },
+///     balance: Amount::from_bits(1_000),
+///     nonce: 1,
+///     daily_limit: Amount::ZERO,
+///     daily_spent: Amount::ZERO,
+///     current_day: 0,
+///     last_touched_epoch: EpochId(1),
+///     key_record_commitment: Hash32::ZERO,
+/// };
+/// let tree = AuthenticatedStateTree::build(vec![leaf]);
+/// let (proved_leaf, proof) = tree.prove(&alice).expect("leaf present");
+/// assert!(proof.verify(&proved_leaf, &tree.root()));
+/// ```
 #[derive(Clone, Debug)]
 pub struct AuthenticatedStateTree {
     sorted_leaves: Vec<StateLeaf>,
@@ -744,6 +788,7 @@ impl SuccinctEpochProof {
     /// Verifies inductive hash-chain continuity, supply conservation, post-quantum
     /// `supply_commitment_hash`, optional legacy Pedersen commitment linkage, and
     /// `>= quorum_threshold` validator signatures using `BTreeSet`/`BTreeMap` with early exit.
+    #[must_use]
     pub fn verify_transition(
         &self,
         prev_chain_seal: &Hash32,
@@ -767,6 +812,7 @@ impl SuccinctEpochProof {
     /// Full linkage-checked epoch transition verification enforcing `prev_header` linkage
     /// (`prev_header_hash`, `prev_state_root`, `epoch + 1`, `next_committee_root`),
     /// `prev_total_burned + burned_delta == header.total_burned`, and `prev_supply_commit`.
+    #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn verify_transition_linked(
         &self,
@@ -985,17 +1031,19 @@ impl SuccinctEpochProof {
         let mut pos = Self::FIXED_PREFIX_LEN;
         let mut quorum_signatures = Vec::with_capacity(count);
         for _ in 0..count {
-            let addr_bytes: [u8; 32] = bytes.get(pos..pos.checked_add(32)?)?.try_into().ok()?;
-            pos += 32;
-            let sig_len =
-                u32::from_le_bytes(bytes.get(pos..pos.checked_add(4)?)?.try_into().ok()?) as usize;
-            pos += 4;
+            let addr_end = pos.checked_add(32)?;
+            let addr_bytes: [u8; 32] = bytes.get(pos..addr_end)?.try_into().ok()?;
+            pos = addr_end;
+            let len_end = pos.checked_add(4)?;
+            let sig_len = u32::from_le_bytes(bytes.get(pos..len_end)?.try_into().ok()?) as usize;
+            pos = len_end;
             let max_sig = MAX_AGILE_SIG_BYTES.max(xcr_crypto::MAX_MULTISIG_SIGNATURE_BYTES);
             if sig_len > max_sig {
                 return None;
             }
-            let sig = bytes.get(pos..pos.checked_add(sig_len)?)?.to_vec();
-            pos += sig_len;
+            let sig_end = pos.checked_add(sig_len)?;
+            let sig = bytes.get(pos..sig_end)?.to_vec();
+            pos = sig_end;
             quorum_signatures.push((Address::from_bytes(addr_bytes), sig));
         }
         (pos == bytes.len()).then_some(Self {
@@ -1087,13 +1135,14 @@ impl SnapshotManifest {
             return None;
         }
         let mut pos = 62usize;
-        let needed = b_count.checked_mul(32)?;
-        if bytes.len().checked_sub(pos)? < needed + 5 {
+        let needed = b_count.checked_mul(32)?.checked_add(5)?;
+        if bytes.len().checked_sub(pos)? < needed {
             return None;
         }
         let mut chunk_boundaries = Vec::with_capacity(b_count.min(1024));
         for _ in 0..b_count {
-            let boundary = Hash32::from_bytes(bytes[pos..pos + 32].try_into().ok()?);
+            let end = pos.checked_add(32)?;
+            let boundary = Hash32::from_bytes(bytes.get(pos..end)?.try_into().ok()?);
             if chunk_boundaries
                 .last()
                 .is_some_and(|prev: &Hash32| boundary.as_bytes() <= prev.as_bytes())
@@ -1101,22 +1150,24 @@ impl SnapshotManifest {
                 return None;
             }
             chunk_boundaries.push(boundary);
-            pos += 32;
+            pos = end;
         }
-        let cert_suite_id = bytes[pos];
+        let cert_suite_id = *bytes.get(pos)?;
         if !matches!(
             cert_suite_id,
             PROOF_SUITE_QUORUM_SIGS | PROOF_SUITE_RECURSIVE_STARK
         ) {
             return None;
         }
-        pos += 1;
-        let cert_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
-        pos += 4;
-        if cert_len > MAX_CERT_BYTES || bytes.len() != pos.checked_add(cert_len)? {
+        pos = pos.checked_add(1)?;
+        let len_end = pos.checked_add(4)?;
+        let cert_len = u32::from_le_bytes(bytes.get(pos..len_end)?.try_into().ok()?) as usize;
+        pos = len_end;
+        let cert_end = pos.checked_add(cert_len)?;
+        if cert_len > MAX_CERT_BYTES || bytes.len() != cert_end {
             return None;
         }
-        let cert_bytes = bytes[pos..pos + cert_len].to_vec();
+        let cert_bytes = bytes.get(pos..cert_end)?.to_vec();
         Some(Self {
             epoch,
             shard_id,
@@ -1415,6 +1466,7 @@ impl RecursiveLightClientCheckpoint {
     /// Verifies this checkpoint under [`RECURSIVE_LC_INNER_PARAMS`] and
     /// [`RECURSIVE_LC_OUTER_PARAMS`].
     #[inline]
+    #[must_use]
     pub fn verify(&self) -> bool {
         verify_recursive_light_client_transition(self)
     }
@@ -1422,6 +1474,7 @@ impl RecursiveLightClientCheckpoint {
     /// Verifies this checkpoint under explicit STARK parameters (enforcing `xcr_stark` security
     /// floors on both parameter sets and Layer-0 committee-quorum STARK version 2).
     #[inline]
+    #[must_use]
     pub fn verify_with_params(
         &self,
         inner_params: &StarkParams,
@@ -1463,6 +1516,7 @@ impl RecursiveLightClientCheckpoint {
 
 /// Verifies a hardened suite-`0x04` (`PROOF_SUITE_RECURSIVE_STARK`) light-client epoch transition
 /// checkpoint under [`RECURSIVE_LC_INNER_PARAMS`] and [`RECURSIVE_LC_OUTER_PARAMS`].
+#[must_use]
 pub fn verify_recursive_light_client_transition(
     checkpoint: &RecursiveLightClientCheckpoint,
 ) -> bool {
@@ -1482,6 +1536,7 @@ pub fn verify_recursive_light_client_transition(
 /// 3. Verifies the Layer-0 committee-quorum STARK via [`verify_verified_epoch_checkpoint`],
 ///    confirming `>= quorum_threshold` distinct `RpoXmss` validator signatures against
 ///    `prev_committee_root` and enforcing `xcr_stark` security floors.
+#[must_use]
 pub fn verify_recursive_light_client_transition_with_params(
     checkpoint: &RecursiveLightClientCheckpoint,
     inner_params: &StarkParams,
@@ -1516,6 +1571,7 @@ pub fn verify_recursive_light_client_transition_with_params(
 /// [`EpochStateHeader`]s and the active `prev_committee` (`CommitteeMember` slice), binding
 /// header epochs, state roots, committee root handoff, `seal_id = next_header.header_hash()`,
 /// and `quorum_threshold` inside the verified committee-quorum STARK (`[E-02]`).
+#[must_use]
 pub fn verify_recursive_light_client_header_transition(
     prev_header: &EpochStateHeader,
     next_header: &EpochStateHeader,
@@ -1535,6 +1591,7 @@ pub fn verify_recursive_light_client_header_transition(
 }
 
 /// Like [`verify_recursive_light_client_header_transition`] with explicit STARK parameters.
+#[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn verify_recursive_light_client_header_transition_with_params(
     prev_header: &EpochStateHeader,
@@ -1801,6 +1858,7 @@ impl LightClientVerifier {
     /// Verifies an account inclusion proof (`RadixAccountProof` or `StateInclusionProof`) against
     /// this light client's currently trusted `trusted_state_root`.
     #[inline]
+    #[must_use]
     pub fn verify_account_inclusion(&self, proof_bytes: &[u8], leaf: &StateLeaf) -> bool {
         verify_account_inclusion_proof(proof_bytes, leaf, &self.trusted_state_root)
     }

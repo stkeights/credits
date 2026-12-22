@@ -118,6 +118,8 @@ impl SpendAir {
     }
 }
 
+impl xcr_stark::__sealed::Sealed for SpendAir {}
+
 impl Air for SpendAir {
     fn id(&self) -> &'static str {
         crate::closed_pool_freeze::POOL_SPEND_AIR_ID

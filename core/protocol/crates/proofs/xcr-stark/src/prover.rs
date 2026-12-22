@@ -72,7 +72,9 @@ impl ZkMaskPrf {
                 &[&self.seed, &self.counter.to_le_bytes()],
             );
             self.counter += 1;
-            let v = u64::from_le_bytes(h.0[..8].try_into().unwrap());
+            let v = u64::from_le_bytes([
+                h.0[0], h.0[1], h.0[2], h.0[3], h.0[4], h.0[5], h.0[6], h.0[7],
+            ]);
             if v < P {
                 return Fp::new(v);
             }
@@ -193,11 +195,8 @@ fn commit_rows<E: FieldElement + Default, M: DigestTree>(
     (tree, leaves)
 }
 
-fn decode_row<E: FieldElement>(bytes: &[u8]) -> Vec<E> {
-    bytes
-        .chunks_exact(E::BYTES)
-        .map(|c| E::read_bytes(c).unwrap())
-        .collect()
+fn decode_row<E: FieldElement>(bytes: &[u8]) -> Option<Vec<E>> {
+    bytes.chunks_exact(E::BYTES).map(E::read_bytes).collect()
 }
 
 /// Proves that `trace` (one `Vec` per column, each `air.trace_rows()` long) satisfies `air`.
@@ -351,7 +350,8 @@ fn prove_with_backend<A: Air, B: Air, M: DigestTree, T: FiatShamirTranscript>(
     let (trace_tree, trace_leaves) = commit_rows::<Fp, M>(&trace_lde, lde);
     let trace_root = trace_tree.root();
     let mut tr = lay.init_transcript::<_, T>(air, params);
-    M::absorb_digest(&trace_root, &mut tr);
+    M::absorb_digest(&trace_root, &mut tr)
+        .map_err(|_| StarkError::InvalidTrace("non-canonical trace root"))?;
 
     // 2. Composition polynomial: random combination of constraint and boundary quotients.
     let alphas: Vec<Fp3> = (0..lay.num_constraints).map(|_| tr.draw_fp3()).collect();
@@ -470,7 +470,8 @@ fn prove_with_backend<A: Air, B: Air, M: DigestTree, T: FiatShamirTranscript>(
     let comp_lde = ZeroizeMatrix(par_map(&comp_polys, |c| coset_evaluate(c, lay.offset, lde)));
     let (comp_tree, comp_leaves) = commit_rows::<Fp3, M>(&comp_lde, lde);
     let comp_root = comp_tree.root();
-    M::absorb_digest(&comp_root, &mut tr);
+    M::absorb_digest(&comp_root, &mut tr)
+        .map_err(|_| StarkError::InvalidTrace("non-canonical composition root"))?;
 
     // 4. Out-of-domain evaluations.
     let z = loop {
@@ -576,7 +577,8 @@ fn prove_with_backend<A: Air, B: Air, M: DigestTree, T: FiatShamirTranscript>(
                     .collect()
             }));
             let root = tree.root();
-            M::absorb_digest(&root, &mut tr);
+            M::absorb_digest(&root, &mut tr)
+                .map_err(|_| StarkError::InvalidTrace("non-canonical FRI root"))?;
             fri_roots.push(root);
             fri_layers.push((tree, layer.clone()));
         }
@@ -601,18 +603,24 @@ fn prove_with_backend<A: Air, B: Air, M: DigestTree, T: FiatShamirTranscript>(
         .map(|(_, l)| l.len() / lay.fri_arity)
         .collect();
     let leaves = query_leaves(&positions, &layer_leaves);
+    let mut trace_vals = Vec::with_capacity(leaves[0].len() * 2 * lay.width);
+    for &p in &leaves[0] {
+        let row = decode_row::<Fp>(&trace_leaves[p])
+            .ok_or(StarkError::InvalidTrace("non-canonical trace leaf"))?;
+        trace_vals.extend(row);
+    }
     let trace_open = RawOpening {
-        values: leaves[0]
-            .iter()
-            .flat_map(|&p| decode_row::<Fp>(&trace_leaves[p]))
-            .collect(),
+        values: trace_vals,
         proof: trace_tree.prove_batch(&leaves[0]),
     };
+    let mut comp_vals = Vec::with_capacity(leaves[0].len() * 2 * (lay.chunks + 1));
+    for &p in &leaves[0] {
+        let row = decode_row::<Fp3>(&comp_leaves[p])
+            .ok_or(StarkError::InvalidTrace("non-canonical composition leaf"))?;
+        comp_vals.extend(row);
+    }
     let comp_open = RawOpening {
-        values: leaves[0]
-            .iter()
-            .flat_map(|&p| decode_row::<Fp3>(&comp_leaves[p]))
-            .collect(),
+        values: comp_vals,
         proof: comp_tree.prove_batch(&leaves[0]),
     };
     let fri_open = fri_layers
@@ -651,6 +659,8 @@ mod tests {
         output: Fp,
         lax: bool,
     }
+
+    impl crate::__sealed::Sealed for Fib {}
 
     impl Air for Fib {
         fn id(&self) -> &'static str {

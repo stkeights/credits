@@ -75,7 +75,7 @@ pub mod transport_frame;
 pub mod update_abi;
 pub mod update_machine;
 #[doc(hidden)]
-#[cfg(any(test, feature = "std"))]
+#[cfg(any(test, feature = "release-suite"))]
 pub mod wire_test_kit;
 
 #[cfg(feature = "release-suite")]
@@ -106,6 +106,8 @@ pub use rpc::{
 
 /// Largest single UDP datagram payload carried without fragmentation (IPv6-safe MTU awareness).
 pub const MAX_SINGLE_UDP_DATAGRAM_BYTES: usize = 1_200;
+
+const _: () = assert!(MAX_SINGLE_UDP_DATAGRAM_BYTES == 1_200);
 
 /// Largest packet that may be sent at all (fragmented when above one datagram). Sized at 4 MiB so
 /// full 64-validator `SLH-DSA-SHAKE-256s` (`29,857 B`) `SealCertificate`s (`2.36 MiB`),

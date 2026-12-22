@@ -134,6 +134,7 @@ pub fn combine_vrf_reveals(reveals: &[[u8; 32]]) -> [u8; 32] {
 /// Verifies a [`VdfSeedProof`] against its public inputs and intermediate segment checkpoints.
 /// Rejects `proof.iterations == 0` (skipped delay) and `proof.iterations > MAX_SEED_VDF_ITERATIONS`
 /// (unbounded CPU DoS, `HIGH-05`).
+#[must_use]
 pub fn verify_ungrindable_epoch_seed(
     prev_seed: &Hash32,
     quorum_cert_digest: &Hash32,
@@ -175,6 +176,7 @@ pub fn verify_ungrindable_epoch_seed(
 
 /// Verifies a [`VdfSeedProof`] and enforces `proof.iterations == expected_iterations` (rejecting
 /// `expected_iterations == 0` or `expected_iterations > MAX_SEED_VDF_ITERATIONS`, `HIGH-05`).
+#[must_use]
 pub fn verify_ungrindable_epoch_seed_exact(
     prev_seed: &Hash32,
     quorum_cert_digest: &Hash32,

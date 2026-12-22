@@ -221,6 +221,8 @@ impl PreparedKeyCache {
     /// Returns the cached [`PreparedMlDsaPublicKey`] for `bundle`, or prepares and inserts it
     /// outside the mutex lock on a miss.
     pub fn get_or_prepare(&self, bundle: &HybridKeyBundle) -> Arc<PreparedMlDsaPublicKey> {
+        #[allow(clippy::expect_used)]
+        // INVARIANT: HybridKeyBundle validates ML-DSA-65 public key length on construction.
         self.get_or_prepare_raw(bundle.commitment().0, ML_DSA_65, bundle.ml_dsa_public_key())
             .expect("HybridKeyBundle enforces ML-DSA-65 public key length")
     }
@@ -228,13 +230,15 @@ impl PreparedKeyCache {
     /// Returns the cached [`PreparedMlDsaPublicKey`] for an ML-DSA-87 [`HybridKeyBundle87`],
     /// preparing and inserting it outside the mutex lock on a miss.
     pub fn get_or_prepare87(&self, bundle: &HybridKeyBundle87) -> Arc<PreparedMlDsaPublicKey> {
+        #[allow(clippy::expect_used)]
+        // INVARIANT: HybridKeyBundle87 validates ML-DSA-87 public key length on construction.
         self.get_or_prepare_raw(bundle.commitment().0, ML_DSA_87, bundle.ml_dsa_public_key())
             .expect("HybridKeyBundle87 enforces ML-DSA-87 public key length")
     }
 
     /// Looks up `key` or prepares `pk` under `params` (outside the lock on a miss). Returns `None`
     /// only if `pk.len() != params.public_key_bytes`.
-    pub fn get_or_prepare_raw(
+    pub(crate) fn get_or_prepare_raw(
         &self,
         #[allow(unused_variables)] key: [u8; 32],
         params: MlDsaParams,

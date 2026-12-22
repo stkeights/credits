@@ -145,6 +145,37 @@ pub const fn leaf_index(round: u64, step: u8) -> Option<usize> {
     Some(idx as usize)
 }
 
+/// Errors returned when signing with an [`RpoXmssKeypair`] or [`RpoXmssHypertreeKeypair`] via a
+/// write-before-sign persistence callback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RpoXmssPersistError<E> {
+    /// Underlying RPO-XMSS index or spent-leaf error (checked before persisting).
+    Xmss(RpoXmssError),
+    /// The caller's durable persistence callback failed; no signature was emitted and the leaf
+    /// secret was not exposed.
+    PersistFailed(E),
+}
+
+impl<E: fmt::Display> fmt::Display for RpoXmssPersistError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Xmss(err) => fmt::Display::fmt(err, f),
+            Self::PersistFailed(err) => {
+                write!(f, "failed to durably persist RPO-XMSS leaf state: {err}")
+            }
+        }
+    }
+}
+
+impl<E: fmt::Debug + fmt::Display> core::error::Error for RpoXmssPersistError<E> {}
+
+impl<E> From<RpoXmssError> for RpoXmssPersistError<E> {
+    #[inline]
+    fn from(err: RpoXmssError) -> Self {
+        Self::Xmss(err)
+    }
+}
+
 /// Errors returned when signing with an [`RpoXmssKeypair`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RpoXmssError {
@@ -385,7 +416,7 @@ impl RpoXmssKeypair {
         let mut levels = Vec::with_capacity(RPO_XMSS_HEIGHT + 1);
         levels.push(leaves);
         for lvl in 1..=RPO_XMSS_HEIGHT {
-            let prev = levels.last().expect("non-empty levels");
+            let prev = &levels[lvl - 1];
             let mut next = Vec::with_capacity(prev.len() / 2);
             for (j, pair) in prev.as_chunks::<2>().0.iter().enumerate() {
                 next.push(rpo::merge_in_domain(
@@ -436,6 +467,79 @@ impl RpoXmssKeypair {
     ) -> Result<RpoXmssSignature, RpoXmssError> {
         let idx = leaf_index(round, step).ok_or(RpoXmssError::IndexOutOfRange)?;
         self.sign_leaf(idx, message)
+    }
+
+    /// Write-before-sign leaf guard: verifies `index` is valid and unspent, invokes
+    /// `persist_before_sign(&public_key, index)` **before** consuming the one-time leaf or
+    /// emitting a signature, and aborts without exposing any WOTS+ material if persistence fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use xcr_stark::{RpoXmssKeypair, RpoXmssPersistError};
+    ///
+    /// let mut kp = RpoXmssKeypair::from_seed([0x42; 32]);
+    /// let mut persisted = Vec::new();
+    /// let sig = kp
+    ///     .sign_leaf_with_guard(0, b"epoch-vote", |_pk, leaf| -> Result<(), &'static str> {
+    ///         persisted.push(leaf);
+    ///         Ok(())
+    ///     })
+    ///     .unwrap();
+    /// assert_eq!(persisted, vec![0]);
+    /// assert!(kp.public_key().verify(b"epoch-vote", &sig));
+    /// assert_eq!(
+    ///     kp.sign_leaf_with_guard(1, b"blocked", |_pk, _| Err("disk full")),
+    ///     Err(RpoXmssPersistError::PersistFailed("disk full")),
+    /// );
+    /// assert!(!kp.is_spent(1));
+    /// ```
+    pub fn sign_leaf_with_guard<E, F>(
+        &mut self,
+        index: usize,
+        message: &[u8],
+        persist_before_sign: F,
+    ) -> Result<RpoXmssSignature, RpoXmssPersistError<E>>
+    where
+        F: FnOnce(&RpoXmssPublicKey, usize) -> Result<(), E>,
+    {
+        if index >= RPO_XMSS_MAX_LEAVES {
+            return Err(RpoXmssPersistError::Xmss(RpoXmssError::IndexOutOfRange));
+        }
+        if self.spent[index] {
+            return Err(RpoXmssPersistError::Xmss(RpoXmssError::LeafAlreadySpent(
+                index,
+            )));
+        }
+        persist_before_sign(&self.public_key, index).map_err(RpoXmssPersistError::PersistFailed)?;
+        self.sign_leaf(index, message)
+            .map_err(RpoXmssPersistError::Xmss)
+    }
+
+    /// Write-before-sign variant of [`Self::sign_for_slot`] that persists the resolved leaf index
+    /// via `persist_before_sign` before computing or emitting any WOTS+ signature.
+    pub fn sign_for_slot_with_guard<E, F>(
+        &mut self,
+        round: u64,
+        step: u8,
+        message: &[u8],
+        persist_before_sign: F,
+    ) -> Result<RpoXmssSignature, RpoXmssPersistError<E>>
+    where
+        F: FnOnce(&RpoXmssPublicKey, usize) -> Result<(), E>,
+    {
+        let idx = leaf_index(round, step)
+            .ok_or(RpoXmssPersistError::Xmss(RpoXmssError::IndexOutOfRange))?;
+        self.sign_leaf_with_guard(idx, message, persist_before_sign)
+    }
+
+    /// Marks every leaf strictly below `next_unused_leaf` as spent and immediately zeroizes their
+    /// secrets (for crash-recovery restoration from a durable leaf watermark).
+    pub fn burn_leaves_below(&mut self, next_unused_leaf: usize) {
+        let cap = next_unused_leaf.min(RPO_XMSS_MAX_LEAVES);
+        for idx in 0..cap {
+            self.burn_leaf(idx);
+        }
     }
 
     /// Signs `message` using one-time leaf `index`, immediately marking it spent and zeroizing its
@@ -658,6 +762,8 @@ impl RpoXmssHypertreeKeypair {
         let active_subtree = RpoXmssKeypair::from_seed(sub0_seed);
         zeroize_bytes(&mut sub0_seed);
         let cert0 = hypertree_subtree_cert_msg(0, &active_subtree.public_key());
+        #[allow(clippy::expect_used)]
+        // INVARIANT: freshly constructed top tree always has unused leaf 0.
         let active_top_sig = top
             .sign_leaf(0, &cert0)
             .expect("top leaf 0 is fresh on keygen");
@@ -692,6 +798,93 @@ impl RpoXmssHypertreeKeypair {
     ) -> Result<RpoXmssHypertreeSignature, RpoXmssError> {
         let idx = hypertree_leaf_index(round, step).ok_or(RpoXmssError::IndexOutOfRange)?;
         self.sign_leaf(idx, message)
+    }
+
+    /// Write-before-sign leaf guard for the 2-layer hypertree: validates `index` is within
+    /// `self.next_leaf..RPO_XMSS_HYPERTREE_MAX_LEAVES` and invokes
+    /// `persist_before_sign(&public_key, index)` **before** rolling subtrees, zeroizing secrets,
+    /// or emitting any WOTS+ signature.
+    pub fn sign_leaf_with_guard<E, F>(
+        &mut self,
+        index: u32,
+        message: &[u8],
+        persist_before_sign: F,
+    ) -> Result<RpoXmssHypertreeSignature, RpoXmssPersistError<E>>
+    where
+        F: FnOnce(&RpoXmssHypertreePublicKey, u32) -> Result<(), E>,
+    {
+        if index >= RPO_XMSS_HYPERTREE_MAX_LEAVES {
+            return Err(RpoXmssPersistError::Xmss(RpoXmssError::IndexOutOfRange));
+        }
+        if index < self.next_leaf {
+            return Err(RpoXmssPersistError::Xmss(RpoXmssError::LeafAlreadySpent(
+                index as usize,
+            )));
+        }
+        let pk = self.public_key();
+        persist_before_sign(&pk, index).map_err(RpoXmssPersistError::PersistFailed)?;
+        self.sign_leaf(index, message)
+            .map_err(RpoXmssPersistError::Xmss)
+    }
+
+    /// Write-before-sign variant of [`Self::sign_for_slot`] for the 2-layer hypertree.
+    pub fn sign_for_slot_with_guard<E, F>(
+        &mut self,
+        round: u64,
+        step: u8,
+        message: &[u8],
+        persist_before_sign: F,
+    ) -> Result<RpoXmssHypertreeSignature, RpoXmssPersistError<E>>
+    where
+        F: FnOnce(&RpoXmssHypertreePublicKey, u32) -> Result<(), E>,
+    {
+        let idx = hypertree_leaf_index(round, step)
+            .ok_or(RpoXmssPersistError::Xmss(RpoXmssError::IndexOutOfRange))?;
+        self.sign_leaf_with_guard(idx, message, persist_before_sign)
+    }
+
+    /// Advances the hypertree watermark to `next_unused_leaf` (`<= RPO_XMSS_HYPERTREE_MAX_LEAVES`),
+    /// burning and zeroizing every skipped subtree seed and leaf secret below `next_unused_leaf`
+    /// so crash recovery can restore a persisted durable watermark without reusing any leaf.
+    pub fn advance_to_persisted_leaf(&mut self, next_unused_leaf: u32) -> Result<(), RpoXmssError> {
+        if next_unused_leaf > RPO_XMSS_HYPERTREE_MAX_LEAVES {
+            return Err(RpoXmssError::IndexOutOfRange);
+        }
+        if next_unused_leaf <= self.next_leaf {
+            return Ok(());
+        }
+        if next_unused_leaf == RPO_XMSS_HYPERTREE_MAX_LEAVES {
+            for sub in (usize::from(self.active_subtree_idx) + 1)..RPO_XMSS_MAX_LEAVES {
+                zeroize_bytes(&mut self.subtree_seeds[sub]);
+                self.top.burn_leaf(sub);
+            }
+            self.active_subtree.burn_leaves_below(RPO_XMSS_MAX_LEAVES);
+            self.next_leaf = RPO_XMSS_HYPERTREE_MAX_LEAVES;
+            return Ok(());
+        }
+        let target_sub = (next_unused_leaf >> RPO_XMSS_HEIGHT) as u16;
+        let bot_idx = (next_unused_leaf & ((RPO_XMSS_MAX_LEAVES as u32) - 1)) as usize;
+        if target_sub != self.active_subtree_idx {
+            for skipped in (usize::from(self.active_subtree_idx) + 1)..usize::from(target_sub) {
+                zeroize_bytes(&mut self.subtree_seeds[skipped]);
+                self.top.burn_leaf(skipped);
+            }
+            self.active_subtree.burn_leaves_below(RPO_XMSS_MAX_LEAVES);
+            let mut sub_seed = self.subtree_seeds[usize::from(target_sub)];
+            zeroize_bytes(&mut self.subtree_seeds[usize::from(target_sub)]);
+            let next_sub = RpoXmssKeypair::from_seed(sub_seed);
+            zeroize_bytes(&mut sub_seed);
+            let cert = hypertree_subtree_cert_msg(target_sub, &next_sub.public_key());
+            let top_sig = self.top.sign_leaf(usize::from(target_sub), &cert)?;
+            self.active_subtree_idx = target_sub;
+            self.active_subtree = next_sub;
+            self.active_top_sig = top_sig;
+            self.active_subtree.burn_leaves_below(bot_idx);
+        } else {
+            self.active_subtree.burn_leaves_below(bot_idx);
+        }
+        self.next_leaf = next_unused_leaf;
+        Ok(())
     }
 
     /// Signs `message` at strictly non-decreasing global leaf `index` in `0..1_048_576`, lazily
@@ -754,9 +947,11 @@ fn hypertree_subtree_cert_msg(subtree_idx: u16, subtree_root: &RpoXmssPublicKey)
 
 fn shake256_32(tag: &str, parts: &[&[u8]]) -> [u8; 32] {
     let mut s = Shake256::new();
-    s.update(&(tag.len() as u32).to_le_bytes());
+    let tag_len = u32::try_from(tag.len()).unwrap_or(u32::MAX);
+    let parts_len = u32::try_from(parts.len()).unwrap_or(u32::MAX);
+    s.update(&tag_len.to_le_bytes());
     s.update(tag.as_bytes());
-    s.update(&(parts.len() as u32).to_le_bytes());
+    s.update(&parts_len.to_le_bytes());
     for part in parts {
         s.update(&(part.len() as u64).to_le_bytes());
         s.update(part);
@@ -1177,5 +1372,54 @@ mod tests {
         // Future subtree 501 remains intact and usable:
         assert_ne!(ht.subtree_seeds[501], [0u8; 32]);
         assert!(!ht.top.is_spent(501));
+    }
+
+    #[test]
+    fn write_before_sign_guard_and_recovery_watermark_prevent_leaf_reuse() {
+        let mut kp = RpoXmssKeypair::from_seed([0x61; 32]);
+        let mut journal: Vec<(RpoXmssPublicKey, usize)> = Vec::new();
+        assert_eq!(
+            kp.sign_leaf_with_guard(0, b"fail-first", |_, _| Err("io-error")),
+            Err(RpoXmssPersistError::PersistFailed("io-error"))
+        );
+        assert!(!kp.is_spent(0));
+        let sig0 = kp
+            .sign_leaf_with_guard(0, b"persisted", |pk, idx| -> Result<(), &'static str> {
+                journal.push((*pk, idx));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(journal, vec![(kp.public_key(), 0)]);
+        assert!(kp.public_key().verify(b"persisted", &sig0));
+        assert_eq!(
+            kp.sign_leaf_with_guard(0, b"reuse", |_, _| Ok::<(), &'static str>(())),
+            Err(RpoXmssPersistError::Xmss(RpoXmssError::LeafAlreadySpent(0)))
+        );
+
+        let mut recovered = RpoXmssKeypair::from_seed([0x61; 32]);
+        recovered.burn_leaves_below(3);
+        assert!(recovered.is_spent(0) && recovered.is_spent(1) && recovered.is_spent(2));
+        assert!(!recovered.is_spent(3));
+
+        let mut ht = RpoXmssHypertreeKeypair::from_seed([0x72; 32]);
+        assert_eq!(
+            ht.sign_for_slot_with_guard(0, 0, b"fail-ht", |_, _| Err("fsync-failed")),
+            Err(RpoXmssPersistError::PersistFailed("fsync-failed"))
+        );
+        assert_eq!(ht.remaining_leaves(), RPO_XMSS_HYPERTREE_MAX_LEAVES);
+
+        let ht_sig = ht
+            .sign_for_slot_with_guard(0, 0, b"ok-ht", |_, _| Ok::<(), &'static str>(()))
+            .unwrap();
+        assert!(ht.public_key().verify(b"ok-ht", &ht_sig));
+
+        let mut ht_rec = RpoXmssHypertreeKeypair::from_seed([0x72; 32]);
+        ht_rec.advance_to_persisted_leaf(1027).unwrap();
+        assert_eq!(
+            ht_rec.sign_leaf(1026, b"old"),
+            Err(RpoXmssError::LeafAlreadySpent(1026))
+        );
+        let sig_next = ht_rec.sign_leaf(1027, b"next").unwrap();
+        assert!(ht_rec.public_key().verify(b"next", &sig_next));
     }
 }

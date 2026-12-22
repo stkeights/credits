@@ -181,11 +181,13 @@ impl DigitalCheque {
     ///
     /// Stateless: valid if the account has not rotated its key (`docs/KEY_ROTATION_PLAN.md` §4,
     /// problem 1). A node checks through the ledger with the `_in` form.
+    #[must_use]
     pub fn verify(&self, chain: &ChainDomain) -> bool {
         self.verify_in(&crate::key_rotation::NotRotated, chain)
     }
 
     /// The same check as the ledger `keys` says: the key must be the one that may act for the account now.
+    #[must_use]
     pub fn verify_in(
         &self,
         keys: &dyn crate::key_rotation::AccountKeys,
@@ -282,6 +284,7 @@ impl DigitalCheque {
 
 /// Digest signed by `payee` when cashing `actual_amount <= check.max_amount`.
 #[inline]
+#[must_use]
 pub fn check_cash_digest(chain: &ChainDomain, check_id: &Hash32, actual_amount: Amount) -> Hash32 {
     chain_domain_hash(
         "XCR.CHECK.CASH.V2",
@@ -292,6 +295,7 @@ pub fn check_cash_digest(chain: &ChainDomain, check_id: &Hash32, actual_amount: 
 
 /// Digest signed by `payee` when cashing `actual_amount <= check.max_amount`, binding `max_fee`.
 #[inline]
+#[must_use]
 pub fn check_cash_digest_with_fee(
     chain: &ChainDomain,
     check_id: &Hash32,
@@ -311,12 +315,14 @@ pub fn check_cash_digest_with_fee(
 
 /// Digest signed by `drawer` to cancel an uncashed `check_id` on-chain in 1-RTT.
 #[inline]
+#[must_use]
 pub fn check_cancel_digest(chain: &ChainDomain, check_id: &Hash32) -> Hash32 {
     chain_domain_hash("XCR.CHECK.CANCEL.V2", chain, &[check_id.as_bytes()])
 }
 
 /// Digest signed by `drawer` to cancel `check_id`, binding `max_fee`.
 #[inline]
+#[must_use]
 pub fn check_cancel_digest_with_fee(
     chain: &ChainDomain,
     check_id: &Hash32,
@@ -619,6 +625,7 @@ impl DtnOfflineVoucher {
     /// and the suite-agile issuer signature over [`Self::signing_digest`] (`[H-06]`).
     ///
     /// Nodes checking rotated accounts must call [`Self::verify_in`].
+    #[must_use]
     pub fn verify(&self, chain: &ChainDomain) -> bool {
         self.verify_in(&crate::key_rotation::NotRotated, chain)
     }
@@ -626,6 +633,7 @@ impl DtnOfflineVoucher {
     /// Cryptographically verifies `self` against the ledger's [`crate::key_rotation::AccountKeys`]
     /// view, accepting suite-agile PQ signatures up to [`Self::MAX_SIGNATURE_BYTES`] (`36,864 B`,
     /// including `SLH-DSA-256s` `0x07`).
+    #[must_use]
     pub fn verify_in(
         &self,
         keys: &dyn crate::key_rotation::AccountKeys,
@@ -666,6 +674,7 @@ impl DtnOfflineVoucher {
     }
 
     /// Verifies epoch/hop window AND full cryptographic signature validity against `keys`.
+    #[must_use]
     pub fn verify_at_in(
         &self,
         keys: &dyn crate::key_rotation::AccountKeys,
@@ -688,8 +697,9 @@ impl DtnOfflineVoucher {
         out.extend_from_slice(&self.valid_until_epoch.to_le_bytes());
         out.push(self.max_hops);
         out.extend_from_slice(self.tie_breaker.as_bytes());
-        out.extend_from_slice(&(self.signature.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.signature);
+        let sig_len = u32::try_from(self.signature.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&sig_len.to_le_bytes());
+        out.extend_from_slice(&self.signature[..sig_len as usize]);
     }
 
     /// Checked canonical encoding returning `None` if `signature` is empty or exceeds

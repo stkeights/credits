@@ -34,6 +34,8 @@
 
 //! k-of-n hybrid multisig accounts (`docs/QUANTUM_READINESS.md` item 10, replacing FROST).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use xcr_crypto::{
     HYBRID_SIGNATURE_WITH_KEY_BYTES, Keypair, MAX_MULTISIG_MEMBERS, MAX_MULTISIG_SIGNATURE_BYTES,
     MultisigPolicy, PublicKey, Signature, SignatureScheme, verify_account_spend,

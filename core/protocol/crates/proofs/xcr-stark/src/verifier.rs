@@ -271,11 +271,11 @@ pub(crate) fn precheck_outer_proof_pow<M: DigestTree, T: FiatShamirTranscript>(
     shape.extend_from_slice(&(dims.num_constraints as u64).to_le_bytes());
     tr.absorb(&shape);
 
-    M::absorb_digest(proof.trace_root, &mut tr);
+    M::absorb_digest(proof.trace_root, &mut tr)?;
     for _ in 0..dims.num_constraints + boundaries_len {
         let _ = tr.draw_fp3();
     }
-    M::absorb_digest(proof.composition_root, &mut tr);
+    M::absorb_digest(proof.composition_root, &mut tr)?;
     let offset_lde = Fp3::from(dims.offset.pow(lde as u64));
     loop {
         let z = tr.draw_fp3();
@@ -300,7 +300,7 @@ pub(crate) fn precheck_outer_proof_pow<M: DigestTree, T: FiatShamirTranscript>(
     }
     for root in proof.fri_roots {
         let _ = tr.draw_fp3();
-        M::absorb_digest(root, &mut tr);
+        M::absorb_digest(root, &mut tr)?;
     }
     let _ = tr.draw_fp3();
     let mut rem_elems = Vec::with_capacity(proof.fri_remainder.len() * 3);
@@ -358,10 +358,10 @@ pub(crate) fn verify_inner<A: Air, M: DigestTree, T: FiatShamirTranscript>(
     }
 
     let mut tr = lay.init_transcript::<_, T>(air, params);
-    M::absorb_digest(proof.trace_root, &mut tr);
+    M::absorb_digest(proof.trace_root, &mut tr)?;
     let alphas: Vec<Fp3> = (0..lay.num_constraints).map(|_| tr.draw_fp3()).collect();
     let betas: Vec<Fp3> = (0..lay.boundaries.len()).map(|_| tr.draw_fp3()).collect();
-    M::absorb_digest(proof.composition_root, &mut tr);
+    M::absorb_digest(proof.composition_root, &mut tr)?;
     let z = loop {
         let z = tr.draw_fp3();
         if z.pow(n as u64) != Fp3::ONE && z.pow(lde as u64) != Fp3::from(lay.offset.pow(lde as u64))
@@ -393,7 +393,7 @@ pub(crate) fn verify_inner<A: Air, M: DigestTree, T: FiatShamirTranscript>(
     let mut fri_betas = Vec::with_capacity(lay.fri_layers + 1);
     for root in proof.fri_roots {
         fri_betas.push(tr.draw_fp3());
-        M::absorb_digest(root, &mut tr);
+        M::absorb_digest(root, &mut tr)?;
     }
     fri_betas.push(tr.draw_fp3());
     let mut rem_elems = Vec::with_capacity(proof.fri_remainder.len() * 3);
@@ -504,7 +504,9 @@ pub(crate) fn verify_inner<A: Air, M: DigestTree, T: FiatShamirTranscript>(
             return Err(VerifyError::BadOpening);
         }
     }
-    let find = |idx: &[usize], i: usize| idx.binary_search(&i).unwrap();
+    let find = |idx: &[usize], i: usize| -> Result<usize, VerifyError> {
+        idx.binary_search(&i).map_err(|_| VerifyError::Malformed)
+    };
 
     let deep_with_inv = |row: &[Fp], comp: &[Fp3], inv_xe_z: Fp3, inv_xe_zg: Fp3| -> Fp3 {
         let mut at_z = Fp3::ZERO;
@@ -536,37 +538,61 @@ pub(crate) fn verify_inner<A: Air, M: DigestTree, T: FiatShamirTranscript>(
     }
     let inv_deep_denoms = try_batch_inverse(&deep_denoms).ok_or(VerifyError::Malformed)?;
 
+    let trace_stride = 2usize.checked_mul(w).ok_or(VerifyError::Malformed)?;
+    let comp_stride = 2usize
+        .checked_mul(comp_width)
+        .ok_or(VerifyError::Malformed)?;
     for (q, &p) in positions.iter().enumerate() {
         // Layer 0: the DEEP polynomial at x and -x, from the trace and composition openings.
-        let i = find(&leaves[0], p);
-        let row = &proof.trace.values[i * 2 * w..(i + 1) * 2 * w];
-        let comp = &proof.composition.values[i * 2 * comp_width..(i + 1) * 2 * comp_width];
-        let x = query_xs[q];
-        let inv_base = 4 * q;
+        let i = find(leaves.first().ok_or(VerifyError::Malformed)?, p)?;
+        let row_start = i.checked_mul(trace_stride).ok_or(VerifyError::Malformed)?;
+        let row_end = row_start
+            .checked_add(trace_stride)
+            .ok_or(VerifyError::Malformed)?;
+        let row = proof
+            .trace
+            .values
+            .get(row_start..row_end)
+            .ok_or(VerifyError::Malformed)?;
+        let comp_start = i.checked_mul(comp_stride).ok_or(VerifyError::Malformed)?;
+        let comp_end = comp_start
+            .checked_add(comp_stride)
+            .ok_or(VerifyError::Malformed)?;
+        let comp = proof
+            .composition
+            .values
+            .get(comp_start..comp_end)
+            .ok_or(VerifyError::Malformed)?;
+        let x = *query_xs.get(q).ok_or(VerifyError::Malformed)?;
+        let inv_base = 4usize.checked_mul(q).ok_or(VerifyError::Malformed)?;
+        let inv_slice = inv_deep_denoms
+            .get(inv_base..inv_base.checked_add(4).ok_or(VerifyError::Malformed)?)
+            .ok_or(VerifyError::Malformed)?;
         let pair = [
-            deep_with_inv(
-                &row[..w],
-                &comp[..comp_width],
-                inv_deep_denoms[inv_base],
-                inv_deep_denoms[inv_base + 1],
-            ),
-            deep_with_inv(
-                &row[w..],
-                &comp[comp_width..],
-                inv_deep_denoms[inv_base + 2],
-                inv_deep_denoms[inv_base + 3],
-            ),
+            deep_with_inv(&row[..w], &comp[..comp_width], inv_slice[0], inv_slice[1]),
+            deep_with_inv(&row[w..], &comp[comp_width..], inv_slice[2], inv_slice[3]),
         ];
         let mut value = fri::fold_coset(&pair, x, fri_betas[0]);
         let mut layer_offset = lay.offset.square();
         let mut layer_root = lay.w.square();
         let mut pos = p;
         for k in 0..lay.fri_layers {
-            let cosets = layer_leaves[k];
+            let cosets = *layer_leaves.get(k).ok_or(VerifyError::Malformed)?;
+            if cosets == 0 {
+                return Err(VerifyError::Malformed);
+            }
             let leaf = pos % cosets;
-            let j = find(&leaves[k + 1], leaf);
-            let coset = &proof.fri[k].values[j * arity..(j + 1) * arity];
-            if coset[pos / cosets] != value {
+            let j = find(leaves.get(k + 1).ok_or(VerifyError::Malformed)?, leaf)?;
+            let coset_start = j.checked_mul(arity).ok_or(VerifyError::Malformed)?;
+            let coset_end = coset_start
+                .checked_add(arity)
+                .ok_or(VerifyError::Malformed)?;
+            let coset = proof
+                .fri
+                .get(k)
+                .and_then(|o| o.values.get(coset_start..coset_end))
+                .ok_or(VerifyError::Malformed)?;
+            if coset.get(pos / cosets).copied() != Some(value) {
                 return Err(VerifyError::FriMismatch);
             }
             let x = layer_offset * layer_root.pow(leaf as u64);

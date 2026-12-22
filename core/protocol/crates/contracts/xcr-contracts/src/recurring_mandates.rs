@@ -217,6 +217,7 @@ pub fn sign_undo_or_cancel_mandate(
 }
 
 /// Stateless signature check for a non-rotated account over `digest`.
+#[must_use]
 pub fn verify_mandate_sig(
     pubkey: &PublicKey,
     actor: &Address,
@@ -233,6 +234,7 @@ pub fn verify_mandate_sig(
 }
 
 /// Verifies `signature_bytes` over `digest` against `actor`'s active authorized spend key in `keys`.
+#[must_use]
 pub fn verify_mandate_sig_in(
     keys: &dyn crate::key_rotation::AccountKeys,
     pubkey: &PublicKey,

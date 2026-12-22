@@ -148,17 +148,21 @@ impl Codec<OfflineAllowanceWire> for Allowance {
                 max: MAX_CLAIMS_ON_WIRE,
             });
         }
+        let count = u8::try_from(value.claims.len()).map_err(|_| WireError::LengthOverflow {
+            len: value.claims.len(),
+            max: MAX_CLAIMS_ON_WIRE,
+        })?;
         let start = out.len();
-        Hash.put(&value.allowance_id, out);
+        Hash.try_put(&value.allowance_id, out)?;
         let flags =
             u8::from(value.found) | u8::from(value.double_spent) << 1 | u8::from(value.closed) << 2;
         out.push(flags);
-        Addr.put(&value.owner, out);
-        Amt.put(&value.amount, out);
-        Amt.put(&value.paid_out, out);
-        U64.put(&value.pay_until_unix, out);
-        U64.put(&value.claims_until_unix, out);
-        out.push(value.claims.len() as u8);
+        Addr.try_put(&value.owner, out)?;
+        Amt.try_put(&value.amount, out)?;
+        Amt.try_put(&value.paid_out, out)?;
+        U64.try_put(&value.pay_until_unix, out)?;
+        U64.try_put(&value.claims_until_unix, out)?;
+        out.push(count);
         for claim in &value.claims {
             if let Err(err) = Claim.try_put(claim, out) {
                 out.truncate(start);

@@ -315,11 +315,13 @@ impl LightClientVerifier {
     }
 
     /// Cryptographically verifies an account leaf against `self.latest_state_root`.
+    #[must_use]
     pub fn verify_account(&self, leaf: &StateLeaf, inclusion_proof: &StateInclusionProof) -> bool {
         inclusion_proof.verify(leaf, &self.latest_state_root)
     }
 
     /// Alias for [`Self::verify_account`] matching `MobileLightClient::verify_my_account`.
+    #[must_use]
     pub fn verify_my_account(
         &self,
         leaf: &StateLeaf,

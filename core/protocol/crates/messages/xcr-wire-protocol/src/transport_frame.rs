@@ -64,6 +64,8 @@ pub const FLAG_DATAGRAM_1RTT: u8 = 0x01;
 /// Fixed 21-byte `XQ02` header length: 4 magic + 1 packet type + 8 conn_id + 8 pkt_num.
 pub const XQ02_HEADER_LEN: usize = 21;
 
+const _: () = assert!(XQ02_HEADER_LEN == 21);
+
 /// Fixed wire framing overhead of an `XQ02` packet wrapping one `XCR1` [`WireFrame`]:
 /// `XQ02_HEADER_LEN` (`21`) + [`crate::frame::WIRE_FRAME_OVERHEAD_BYTES`] (`18`) = `39` bytes.
 pub const XQ02_WIRE_FRAME_OVERHEAD_BYTES: usize =
@@ -86,6 +88,24 @@ pub fn write_quic_header(out: &mut Vec<u8>, connection_id: u64, packet_number: u
 }
 
 /// Decoded UDP transport packet: one `XCR1` [`WireFrame`] behind the 21-byte `XQ02` header.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_wire_protocol::transport_frame::Xq02Header;
+/// use xcr_wire_protocol::{ChannelTag, WireFrame};
+///
+/// let pkt = Xq02Header {
+///     connection_id: 7,
+///     packet_number: 42,
+///     frame: WireFrame {
+///         channel: ChannelTag::P2pEncryptedMesh,
+///         payload: b"mesh".to_vec(),
+///     },
+/// };
+/// let wire = pkt.try_encode().unwrap();
+/// assert_eq!(Xq02Header::decode(&wire), Some(pkt));
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Xq02Header {
     pub connection_id: u64,
@@ -165,6 +185,9 @@ pub const FRAG_AUTH_MAGIC: [u8; 4] = *b"XQF3";
 /// 32-byte fragment header: magic (4) + cookie/mac (16) + message_id (8) + index (2) + count (2).
 pub const FRAG_HEADER_LEN: usize = 4 + 8 + 8 + 8 + 2 + 2;
 
+const _: () = assert!(FRAG_HEADER_LEN == 32);
+const _: () = assert!(MAX_DATAGRAM_BYTES == 1_200);
+
 /// Payload bytes carried by every non-final fragment datagram.
 pub const FRAG_CHUNK_BYTES: usize = MAX_DATAGRAM_BYTES - FRAG_HEADER_LEN;
 
@@ -229,6 +252,7 @@ pub fn compute_frag_mac(
 }
 
 /// Verifies the framing, bounds, and 16-byte MAC of an `XQF3` authenticated fragment datagram.
+#[must_use]
 pub fn verify_authenticated_fragment(datagram: &[u8], frag_key: &[u8; 32]) -> bool {
     let Some(parsed) = parse_fragment(datagram) else {
         return false;
@@ -345,17 +369,36 @@ pub struct FragmentCookies {
 }
 
 /// Parsed fields from an `XQF2` or `XQF3` fragment header before reassembly state is allocated.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_wire_protocol::transport_frame::{FragmentCookies, FragmentHeader, fragment_packet};
+///
+/// let cookies = FragmentCookies { echo: [1; 8], ret: [2; 8] };
+/// let frags = fragment_packet(9, cookies, &vec![0xaa; 2_500]).unwrap();
+/// let hdr = FragmentHeader::parse(&frags[0]).unwrap();
+/// assert_eq!(hdr.index, 0u16);
+/// assert_eq!(hdr.cookies, cookies);
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FragmentHeader {
     pub cookies: FragmentCookies,
-    pub index: usize,
+    pub index: u16,
 }
 
 impl FragmentHeader {
+    #[must_use]
     pub fn parse(datagram: &[u8]) -> Option<Self> {
         if datagram.len() <= FRAG_HEADER_LEN
+            || datagram.len() > MAX_DATAGRAM_BYTES
             || (datagram[0..4] != FRAG_MAGIC && datagram[0..4] != FRAG_AUTH_MAGIC)
         {
+            return None;
+        }
+        let index = u16::from_le_bytes(datagram[28..30].try_into().ok()?);
+        let count = u16::from_le_bytes(datagram[30..32].try_into().ok()?);
+        if count == 0 || index >= count {
             return None;
         }
         Some(Self {
@@ -363,7 +406,7 @@ impl FragmentHeader {
                 echo: datagram[4..12].try_into().ok()?,
                 ret: datagram[12..20].try_into().ok()?,
             },
-            index: u16::from_le_bytes(datagram[28..30].try_into().ok()?) as usize,
+            index,
         })
     }
 }
@@ -911,7 +954,7 @@ mod tests {
             assert_eq!(&frag[..4], &FRAG_MAGIC);
             let hdr = FragmentHeader::parse(frag).unwrap();
             assert_eq!(hdr.cookies, cookies);
-            assert_eq!(hdr.index, i);
+            assert_eq!(hdr.index, i as u16);
             assert_eq!(fragment_message_id(frag), Some(99));
             let parsed = parse_fragment(frag).unwrap();
             assert!(!parsed.is_authenticated);
@@ -930,6 +973,19 @@ mod tests {
             .unwrap();
             assert_eq!(reencoded, *frag);
         }
+
+        // Tamper index >= count, count == 0, and oversized datagram (> MAX_DATAGRAM_BYTES):
+        let mut zero_count = frags[0].clone();
+        zero_count[30..32].copy_from_slice(&0u16.to_le_bytes());
+        assert!(FragmentHeader::parse(&zero_count).is_none());
+
+        let mut bad_index = frags[0].clone();
+        bad_index[28..30].copy_from_slice(&3u16.to_le_bytes());
+        assert!(FragmentHeader::parse(&bad_index).is_none());
+
+        let mut oversized = frags[0].clone();
+        oversized.resize(MAX_DATAGRAM_BYTES + 1, 0xCC);
+        assert!(FragmentHeader::parse(&oversized).is_none());
 
         // XQF3 directional key derivation & MAC verification
         let secret = [0x55; 32];

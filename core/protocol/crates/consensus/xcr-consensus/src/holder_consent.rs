@@ -51,7 +51,7 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use xcr_crypto::{chain_domain_hash, domain_hash};
-use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, U256};
 
 /// How long before a signalling window opens the holder snapshot is taken (30 days).
 pub const HOLDER_SNAPSHOT_EPOCHS: u64 = 43_200;
@@ -218,35 +218,26 @@ impl HolderTally {
     }
 }
 
-/// Exact `256`-bit product `(hi, lo)` of two `u128` integers, preventing saturation bugs.
-#[inline]
-const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
-    let mask = 0xffff_ffff_ffff_ffffu128;
-    let a_lo = a & mask;
-    let a_hi = a >> 64;
-    let b_lo = b & mask;
-    let b_hi = b >> 64;
-    let ll = a_lo * b_lo;
-    let lh = a_lo * b_hi;
-    let hl = a_hi * b_lo;
-    let hh = a_hi * b_hi;
-    let (mid, carry1) = lh.overflowing_add(hl);
-    let (lo, carry2) = ll.overflowing_add(mid << 64);
-    let hi = hh + (mid >> 64) + ((carry1 as u128) << 64) + (carry2 as u128);
-    (hi, lo)
-}
-
 /// Holders refuse a change when, over its window, the snapshot pool is non-empty, the weight
 /// signalling no is more than the weight signalling yes, **and** at least [`HOLDER_REFUSAL_BPS`]
 /// of the value the pool held at the snapshot. Uses exact 256-bit comparison so large `u128`
 /// values never saturate. With an empty pool nobody can refuse.
+///
+/// ```
+/// use xcr_consensus::holders_refuse;
+///
+/// assert!(!holders_refuse(0, 999, 10_000));
+/// assert!(holders_refuse(0, 1_000, 10_000));
+/// assert!(!holders_refuse(1_000, 1_000, 10_000));
+/// ```
+#[must_use]
 pub fn holders_refuse(yes_weight: u128, no_weight: u128, pool_value_at_snapshot: u128) -> bool {
     if pool_value_at_snapshot == 0 || no_weight <= yes_weight || no_weight == 0 {
         return false;
     }
-    let lhs = mul_u128_wide(no_weight, 10_000);
-    let rhs = mul_u128_wide(pool_value_at_snapshot, HOLDER_REFUSAL_BPS);
-    lhs.0 > rhs.0 || (lhs.0 == rhs.0 && lhs.1 >= rhs.1)
+    let lhs = U256::mul_u128_wide(no_weight, 10_000);
+    let rhs = U256::mul_u128_wide(pool_value_at_snapshot, HOLDER_REFUSAL_BPS);
+    lhs >= rhs
 }
 
 /// Yes / no choice byte on the wire (matches `xcr_stark_circuits::holder_signal::HolderChoice`).

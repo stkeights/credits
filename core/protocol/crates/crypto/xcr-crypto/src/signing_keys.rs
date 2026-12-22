@@ -77,6 +77,16 @@ pub const MAX_AGILE_SIG_BYTES: usize = xcr_primitives::MAX_AGILE_SIG_BYTES;
 /// (`tag (1) || pk (64) || sig (29,792) = 29,857` bytes).
 pub const SLH_DSA_256S_WIRE_SIG_BYTES: usize = 1 + SLH_DSA_256S_SIG_WITH_PK_BYTES;
 
+const _: () = {
+    assert!(MAX_AGILE_SIG_BYTES >= SLH_DSA_256S_WIRE_SIG_BYTES);
+    assert!(MAX_AGILE_SIG_BYTES >= HYBRID87_SIGNATURE_WITH_KEY_BYTES);
+    assert!(MAX_AGILE_SIG_BYTES >= HYBRID_SIGNATURE_WITH_KEY_BYTES);
+    assert!(MAX_AGILE_SIG_BYTES >= max_signature_bytes_for_scheme(SignatureScheme::SlhDsa));
+    assert!(SLH_DSA_256S_WIRE_SIG_BYTES == 29_857);
+    assert!(core::mem::size_of::<SigSuiteId>() == 1);
+    assert!(core::mem::size_of::<SignatureScheme>() == 1);
+};
+
 /// Leapfrog `Q-01` signature suite identifiers for cryptographic agility across hybrid,
 /// hash-based, and session-scoped signature families.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -294,6 +304,7 @@ impl PublicKey {
     }
 
     /// Verifies `signature` against `message` using ONLY public key material (zero secret state).
+    #[must_use]
     pub fn verify(&self, message: &[u8], signature: &Signature) -> bool {
         match signature {
             Signature::FastSchnorr { scheme, sig64 } => {
@@ -367,7 +378,12 @@ impl PublicKey {
                 SignatureScheme::SlhDsa256s => {
                     verify_hash_signature_256s(&self.merkle_root, message, sig)
                 }
-                _ => false,
+                SignatureScheme::AccountSchnorr25519
+                | SignatureScheme::Ed25519
+                | SignatureScheme::WotsPlusMerkle
+                | SignatureScheme::HybridSchnorr25519MlDsa65
+                | SignatureScheme::HybridMultisig
+                | SignatureScheme::HybridMlDsa87 => false,
             },
         }
     }
@@ -377,6 +393,7 @@ impl PublicKey {
     /// commitment. If the signature also embeds a bundle, it must be the same one.
     ///
     /// Non-hybrid keys and signatures fall back to [`PublicKey::verify`].
+    #[must_use]
     pub fn verify_with_key_bundle(
         &self,
         message: &[u8],
@@ -398,12 +415,17 @@ impl PublicKey {
                 self.scheme == SignatureScheme::HybridSchnorr25519MlDsa65
                     && hybrid::verify_hybrid(&self.merkle_root, bundle, message, sig64, ml_dsa_sig)
             }
-            _ => self.verify(message, signature),
+            Signature::FastSchnorr { .. }
+            | Signature::PqWots { .. }
+            | Signature::Hybrid87 { .. }
+            | Signature::Multisig { .. }
+            | Signature::SlhDsa(_) => self.verify(message, signature),
         }
     }
 
     /// Like [`Self::verify_with_key_bundle`], using a bounded [`PreparedKeyCache`] to reuse
     /// pre-expanded ML-DSA-65 matrices without storing them inside `bundle`.
+    #[must_use]
     pub fn verify_with_key_bundle_cached(
         &self,
         message: &[u8],
@@ -423,6 +445,7 @@ impl PublicKey {
     ///
     /// Non-Hybrid87 keys and signatures fall back to [`PublicKey::verify`], matching
     /// [`PublicKey::verify_with_key_bundle`] parity (`ID-09`).
+    #[must_use]
     pub fn verify_with_key_bundle87(
         &self,
         message: &[u8],
@@ -452,7 +475,11 @@ impl PublicKey {
                         cache,
                     )
             }
-            _ => self.verify(message, signature),
+            Signature::FastSchnorr { .. }
+            | Signature::PqWots { .. }
+            | Signature::Hybrid { .. }
+            | Signature::Multisig { .. }
+            | Signature::SlhDsa(_) => self.verify(message, signature),
         }
     }
 
@@ -483,7 +510,26 @@ impl PublicKey {
             }
             (SignatureScheme::HybridSchnorr25519MlDsa65, Some(StoredKeyBundle::Hybrid87(_)))
             | (SignatureScheme::HybridMlDsa87, Some(StoredKeyBundle::Hybrid65(_))) => false,
-            (_, _) => self.verify(message, signature),
+            (
+                SignatureScheme::AccountSchnorr25519
+                | SignatureScheme::Ed25519
+                | SignatureScheme::WotsPlusMerkle
+                | SignatureScheme::HybridSchnorr25519MlDsa65
+                | SignatureScheme::HybridMultisig
+                | SignatureScheme::SlhDsa
+                | SignatureScheme::HybridMlDsa87
+                | SignatureScheme::SlhDsa256s,
+                None,
+            )
+            | (
+                SignatureScheme::AccountSchnorr25519
+                | SignatureScheme::Ed25519
+                | SignatureScheme::WotsPlusMerkle
+                | SignatureScheme::HybridMultisig
+                | SignatureScheme::SlhDsa
+                | SignatureScheme::SlhDsa256s,
+                Some(StoredKeyBundle::Hybrid65(_) | StoredKeyBundle::Hybrid87(_)),
+            ) => self.verify(message, signature),
         }
     }
 
@@ -644,7 +690,14 @@ impl Signature {
                 key_bundle: Some(bundle),
                 ..
             } => Some(bundle),
-            _ => None,
+            Self::Hybrid {
+                key_bundle: None, ..
+            }
+            | Self::FastSchnorr { .. }
+            | Self::PqWots { .. }
+            | Self::Hybrid87 { .. }
+            | Self::Multisig { .. }
+            | Self::SlhDsa(_) => None,
         }
     }
 
@@ -655,7 +708,14 @@ impl Signature {
                 key_bundle: Some(bundle),
                 ..
             } => Some(bundle),
-            _ => None,
+            Self::Hybrid87 {
+                key_bundle: None, ..
+            }
+            | Self::FastSchnorr { .. }
+            | Self::PqWots { .. }
+            | Self::Hybrid { .. }
+            | Self::Multisig { .. }
+            | Self::SlhDsa(_) => None,
         }
     }
 
@@ -795,6 +855,18 @@ impl Drop for KeypairInner {
 /// Intentionally does **not** implement `Clone` because [`SignatureScheme::WotsPlusMerkle`] keys
 /// are stateful (cloning would duplicate their leaf counter). Use [`Keypair::try_clone`] to clone
 /// stateless keypairs (`None` for `WotsPlusMerkle`).
+///
+/// # Examples
+///
+/// ```
+/// use xcr_crypto::{Keypair, SignatureScheme};
+///
+/// let mut kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x42u8; 32]);
+/// let msg = b"mainnet genesis";
+/// let sig = kp.sign_self_contained(msg).expect("hybrid key supports self-contained signatures");
+/// assert!(kp.public_key().verify(msg, &sig));
+/// assert!(!kp.public_key().verify(b"tampered", &sig));
+/// ```
 pub struct Keypair {
     scheme: SignatureScheme,
     inner: KeypairInner,
@@ -809,23 +881,21 @@ impl Keypair {
     pub fn from_seed(scheme: SignatureScheme, master_seed: [u8; 32]) -> Self {
         match scheme {
             SignatureScheme::HybridMultisig => {
-                panic!("a multisig account has no single key; use MultisigPolicy")
+                #[allow(clippy::panic)]
+                // FAIL-CLOSED: multisig accounts have no single secret key; callers must use MultisigPolicy.
+                {
+                    panic!("a multisig account has no single key; use MultisigPolicy")
+                }
             }
             SignatureScheme::SlhDsa => {
-                let root = MasterSeed::from_seed_slice(&master_seed)
-                    .expect("32-byte seed is valid for MasterSeed");
+                let root = MasterSeed::from_seed_32(&master_seed);
                 let seed48 = root.derive_48(0, KeyPurpose::SlhDsaEscape, 0);
                 Self::from_slh_dsa_seed(SlhDsaParams::SHAKE_128S, *seed48)
             }
             SignatureScheme::SlhDsa256s => {
-                let root = MasterSeed::from_seed_slice(&master_seed)
-                    .expect("32-byte seed is valid for MasterSeed");
-                let mut seed96 = [0u8; SLH_DSA_256S_SEED_BYTES];
-                root.derive_bytes(0, KeyPurpose::SlhDsaEscape, 0, &mut seed96)
-                    .expect("96-byte seed is valid for HKDF-SHA3-512");
-                let kp = Self::from_slh_dsa_256s_seed(seed96);
-                zeroize_bytes(&mut seed96);
-                kp
+                let root = MasterSeed::from_seed_32(&master_seed);
+                let seed96 = root.derive_96(0, KeyPurpose::SlhDsaEscape, 0);
+                Self::from_slh_dsa_256s_seed(*seed96)
             }
             SignatureScheme::HybridSchnorr25519MlDsa65 => {
                 let secret = hybrid::HybridSecret::from_seed(&master_seed);
@@ -936,7 +1006,11 @@ impl Keypair {
     pub fn slh_dsa_256s_public_key(&self) -> Option<SlhDsa256sPublicKey> {
         match &self.inner {
             KeypairInner::SlhDsa256s(secret) => Some(secret.public_key()),
-            _ => None,
+            KeypairInner::FastSchnorr { .. }
+            | KeypairInner::PqWots { .. }
+            | KeypairInner::Hybrid(_)
+            | KeypairInner::Hybrid87(_)
+            | KeypairInner::SlhDsa(_) => None,
         }
     }
 
@@ -945,8 +1019,10 @@ impl Keypair {
     pub fn try_clone(&self) -> Option<Self> {
         let inner = match &self.inner {
             KeypairInner::FastSchnorr { secret } => KeypairInner::FastSchnorr { secret: *secret },
-            KeypairInner::Hybrid(secret) => KeypairInner::Hybrid(secret.clone()),
-            KeypairInner::Hybrid87(secret) => KeypairInner::Hybrid87(secret.clone()),
+            KeypairInner::Hybrid(secret) => KeypairInner::Hybrid(Box::new(secret.clone_secret())),
+            KeypairInner::Hybrid87(secret) => {
+                KeypairInner::Hybrid87(Box::new(secret.clone_secret()))
+            }
             KeypairInner::SlhDsa(secret) => KeypairInner::SlhDsa(Box::new(
                 SlhDsaSecretKey::from_bytes(secret.params(), *secret.to_bytes()),
             )),
@@ -996,10 +1072,16 @@ impl Keypair {
                     sig64,
                 }
             }
-            KeypairInner::PqWots { .. } => panic!(
-                "WotsPlusMerkle keys are stateful one-time-signature keys: use \
-                 Keypair::sign_one_time with a durable OneTimeLeafStore"
-            ),
+            KeypairInner::PqWots { .. } => {
+                #[allow(clippy::panic)]
+                // FAIL-CLOSED: stateful WOTS+ keys must never sign via stateless sign(); callers must use sign_one_time.
+                {
+                    panic!(
+                        "WotsPlusMerkle keys are stateful one-time-signature keys: use \
+                         Keypair::sign_one_time with a durable OneTimeLeafStore"
+                    )
+                }
+            }
             KeypairInner::Hybrid(secret) => {
                 let (sig64, ml_dsa_sig) = secret.sign(message);
                 Signature::Hybrid {
@@ -1018,6 +1100,8 @@ impl Keypair {
             }
             KeypairInner::SlhDsa(secret) => {
                 let mut opt_rand = os_random_16();
+                #[allow(clippy::expect_used)]
+                // INVARIANT: SLH_DSA_ACCOUNT_CONTEXT is a constant < 255 bytes.
                 let sig = secret
                     .sign(message, SLH_DSA_ACCOUNT_CONTEXT, Some(opt_rand))
                     .expect("SLH-DSA account context fits within 255 bytes");
@@ -1026,6 +1110,8 @@ impl Keypair {
             }
             KeypairInner::SlhDsa256s(secret) => {
                 let mut opt_rand = os_random_32();
+                #[allow(clippy::expect_used)]
+                // INVARIANT: SLH_DSA_256S_ACCOUNT_CONTEXT is a constant < 255 bytes.
                 let raw_sig = secret
                     .sign(message, SLH_DSA_256S_ACCOUNT_CONTEXT, Some(opt_rand))
                     .expect("SLH-DSA-256s account context fits within 255 bytes");
@@ -1047,7 +1133,11 @@ impl Keypair {
     ) -> Option<([u8; 64], Box<[u8]>)> {
         match &self.inner {
             KeypairInner::Hybrid(secret) => Some(secret.sign_with_context(message, context)),
-            _ => None,
+            KeypairInner::FastSchnorr { .. }
+            | KeypairInner::PqWots { .. }
+            | KeypairInner::Hybrid87(_)
+            | KeypairInner::SlhDsa(_)
+            | KeypairInner::SlhDsa256s(_) => None,
         }
     }
 
@@ -1059,7 +1149,11 @@ impl Keypair {
     ) -> Option<([u8; 64], Box<[u8]>)> {
         match &self.inner {
             KeypairInner::Hybrid87(secret) => Some(secret.sign_with_context(message, context)),
-            _ => None,
+            KeypairInner::FastSchnorr { .. }
+            | KeypairInner::PqWots { .. }
+            | KeypairInner::Hybrid(_)
+            | KeypairInner::SlhDsa(_)
+            | KeypairInner::SlhDsa256s(_) => None,
         }
     }
 
@@ -1091,7 +1185,10 @@ impl Keypair {
                 out.extend_from_slice(&raw_sig);
                 Some(out)
             }
-            _ => None,
+            KeypairInner::FastSchnorr { .. }
+            | KeypairInner::PqWots { .. }
+            | KeypairInner::Hybrid(_)
+            | KeypairInner::Hybrid87(_) => None,
         }
     }
 
@@ -1127,7 +1224,11 @@ impl Keypair {
     pub(crate) fn hybrid_schnorr_secret(&self) -> Option<&Scalar> {
         match &self.inner {
             KeypairInner::Hybrid(secret) => Some(secret.schnorr_secret()),
-            _ => None,
+            KeypairInner::FastSchnorr { .. }
+            | KeypairInner::PqWots { .. }
+            | KeypairInner::Hybrid87(_)
+            | KeypairInner::SlhDsa(_)
+            | KeypairInner::SlhDsa256s(_) => None,
         }
     }
 
@@ -1136,7 +1237,11 @@ impl Keypair {
     pub fn hybrid_key_bundle(&self) -> Option<&HybridKeyBundle> {
         match &self.inner {
             KeypairInner::Hybrid(secret) => Some(secret.bundle()),
-            _ => None,
+            KeypairInner::FastSchnorr { .. }
+            | KeypairInner::PqWots { .. }
+            | KeypairInner::Hybrid87(_)
+            | KeypairInner::SlhDsa(_)
+            | KeypairInner::SlhDsa256s(_) => None,
         }
     }
 
@@ -1144,7 +1249,11 @@ impl Keypair {
     pub fn hybrid_key_bundle87(&self) -> Option<&HybridKeyBundle87> {
         match &self.inner {
             KeypairInner::Hybrid87(secret) => Some(secret.bundle()),
-            _ => None,
+            KeypairInner::FastSchnorr { .. }
+            | KeypairInner::PqWots { .. }
+            | KeypairInner::Hybrid(_)
+            | KeypairInner::SlhDsa(_)
+            | KeypairInner::SlhDsa256s(_) => None,
         }
     }
 
@@ -1169,7 +1278,10 @@ impl Keypair {
                     key_bundle: Some(Box::new(secret.bundle().clone())),
                 })
             }
-            _ => None,
+            KeypairInner::FastSchnorr { .. }
+            | KeypairInner::PqWots { .. }
+            | KeypairInner::SlhDsa(_)
+            | KeypairInner::SlhDsa256s(_) => None,
         }
     }
 
@@ -1219,6 +1331,63 @@ impl Keypair {
         let leaf_index = store
             .reserve_next_leaf(&root)
             .map_err(OneTimeSignError::StoreFailed)?;
+        if leaf_index < *next_leaf {
+            return Err(OneTimeSignError::StaleStore {
+                reserved: leaf_index,
+                already_used_below: *next_leaf,
+            });
+        }
+        if leaf_index >= WOTS_MAX_SIGNATURES {
+            *next_leaf = WOTS_MAX_SIGNATURES;
+            return Err(OneTimeSignError::Exhausted);
+        }
+        *next_leaf = leaf_index + 1;
+
+        let (chains, auth_path) = sign_wots_merkle(
+            &root,
+            pub_seed,
+            master_seed,
+            tree_nodes,
+            leaf_index,
+            message,
+        );
+        Ok(Signature::PqWots {
+            scheme: self.scheme,
+            leaf_index,
+            pub_seed: *pub_seed,
+            chains,
+            auth_path,
+        })
+    }
+
+    /// Signs `message` with a WOTS+ one-time leaf by **consuming** a sealed, non-`Copy`
+    /// [`crate::wallet_derivation::ReservedWotsLeaf`] capability token by value.
+    ///
+    /// Rejects non-WOTS keys, mismatched key roots (`reserved.key_root() != Hash32::ZERO &&
+    /// reserved.key_root() != self.public.merkle_root`), stale/already-used leaves, and exhausted
+    /// indices so each durable reservation can produce at most one WOTS+ signature.
+    pub fn sign_with_reserved_leaf(
+        &mut self,
+        message: &[u8],
+        reserved: crate::wallet_derivation::ReservedWotsLeaf,
+    ) -> Result<Signature, OneTimeSignError> {
+        let root = self.public.merkle_root;
+        let KeypairInner::PqWots {
+            master_seed,
+            pub_seed,
+            tree_nodes,
+            next_leaf,
+        } = &mut self.inner
+        else {
+            return Err(OneTimeSignError::NotStateful);
+        };
+        let bound_root = reserved.key_root();
+        if bound_root != Hash32::ZERO && bound_root != root {
+            return Err(OneTimeSignError::StoreFailed(alloc::string::String::from(
+                "reserved WOTS+ leaf key root does not match keypair",
+            )));
+        }
+        let leaf_index = reserved.into_index();
         if leaf_index < *next_leaf {
             return Err(OneTimeSignError::StaleStore {
                 reserved: leaf_index,
@@ -1383,7 +1552,11 @@ pub fn verify_agile_signature_bytes(
                         Err(AgileSigError::VerificationFailed)
                     }
                 }
-                Some(_) => Err(AgileSigError::VerificationFailed),
+                Some(
+                    AgileStoredKey::Hybrid87(_)
+                    | AgileStoredKey::SlhDsa128(_)
+                    | AgileStoredKey::SlhDsa256s(_),
+                ) => Err(AgileSigError::VerificationFailed),
                 None => {
                     if key_bundle.is_none() {
                         return Err(AgileSigError::KeyMaterialRequired);
@@ -1405,7 +1578,11 @@ pub fn verify_agile_signature_bytes(
                         Err(AgileSigError::VerificationFailed)
                     }
                 }
-                Some(_) => Err(AgileSigError::VerificationFailed),
+                Some(
+                    AgileStoredKey::Hybrid65(_)
+                    | AgileStoredKey::SlhDsa128(_)
+                    | AgileStoredKey::SlhDsa256s(_),
+                ) => Err(AgileSigError::VerificationFailed),
                 None => {
                     if key_bundle.is_none() {
                         return Err(AgileSigError::KeyMaterialRequired);
@@ -1451,7 +1628,37 @@ pub fn verify_agile_signature_bytes(
                 Err(AgileSigError::VerificationFailed)
             }
         }
-        _ => Err(AgileSigError::InvalidEncoding),
+        (
+            SignatureScheme::AccountSchnorr25519
+            | SignatureScheme::Ed25519
+            | SignatureScheme::WotsPlusMerkle
+            | SignatureScheme::HybridMultisig,
+            _,
+        )
+        | (
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+            Signature::FastSchnorr { .. }
+            | Signature::PqWots { .. }
+            | Signature::Hybrid87 { .. }
+            | Signature::Multisig { .. }
+            | Signature::SlhDsa(_),
+        )
+        | (
+            SignatureScheme::HybridMlDsa87,
+            Signature::FastSchnorr { .. }
+            | Signature::PqWots { .. }
+            | Signature::Hybrid { .. }
+            | Signature::Multisig { .. }
+            | Signature::SlhDsa(_),
+        )
+        | (
+            SignatureScheme::SlhDsa | SignatureScheme::SlhDsa256s,
+            Signature::FastSchnorr { .. }
+            | Signature::PqWots { .. }
+            | Signature::Hybrid { .. }
+            | Signature::Hybrid87 { .. }
+            | Signature::Multisig { .. },
+        ) => Err(AgileSigError::InvalidEncoding),
     }
 }
 

@@ -123,7 +123,8 @@ fn frame_decisions() -> Result<(), String> {
     check(
         "the frame length prefix is not the payload length",
         bytes.len() >= 18
-            && u32::from_le_bytes(bytes[6..10].try_into().unwrap()) == small.payload.len() as u32,
+            && u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]])
+                == small.payload.len() as u32,
     )?;
 
     let mut magic = bytes.clone();
@@ -291,7 +292,13 @@ fn rpc_decisions() -> Result<(), String> {
     )?;
     check(
         "an inspect query length is not a u32 after the tag",
-        query_bytes.len() >= 5 && u32::from_le_bytes(query_bytes[1..5].try_into().unwrap()) == 2,
+        query_bytes.len() >= 5
+            && u32::from_le_bytes([
+                query_bytes[1],
+                query_bytes[2],
+                query_bytes[3],
+                query_bytes[4],
+            ]) == 2,
     )?;
     let mut over = query_bytes.clone();
     over[1..5].copy_from_slice(&3u32.to_le_bytes());
@@ -324,7 +331,9 @@ fn rpc_decisions() -> Result<(), String> {
         query: "a".to_owned(),
     }
     .encode();
-    *bad_utf8.last_mut().unwrap() = 0xff;
+    *bad_utf8
+        .last_mut()
+        .ok_or_else(|| "InspectQuery encoding was empty".to_owned())? = 0xff;
     check(
         "accepted a query that is not utf-8",
         NodeRpcRequest::decode(&bad_utf8).is_none(),
@@ -372,7 +381,13 @@ fn rpc_decisions() -> Result<(), String> {
     )?;
     check(
         "an error length is not a u32 after the tag",
-        error_bytes.len() >= 5 && u32::from_le_bytes(error_bytes[1..5].try_into().unwrap()) == 0,
+        error_bytes.len() >= 5
+            && u32::from_le_bytes([
+                error_bytes[1],
+                error_bytes[2],
+                error_bytes[3],
+                error_bytes[4],
+            ]) == 0,
     )?;
     let mut over = error_bytes;
     over[1..5].copy_from_slice(&1u32.to_le_bytes());
@@ -786,8 +801,12 @@ fn handshake_decisions() -> Result<(), String> {
 }
 
 fn socket_decisions() -> Result<(), String> {
-    let v4: SocketAddr = "203.0.113.5:9000".parse().unwrap();
-    let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+    let v4: SocketAddr = "203.0.113.5:9000"
+        .parse()
+        .map_err(|_| "failed to parse IPv4 sample".to_owned())?;
+    let v6: SocketAddr = "[2001:db8::1]:443"
+        .parse()
+        .map_err(|_| "failed to parse IPv6 sample".to_owned())?;
     for addr in [v4, v6] {
         let mut buf = Vec::new();
         encode_socket_addr(&addr, &mut buf);

@@ -101,7 +101,11 @@ pub fn bind_trade_key(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if state.spent_nullifiers.contains(tx_id) {
         return unchanged(
@@ -219,7 +223,11 @@ pub fn bind_or_use(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     {
         if state.spent_nullifiers.contains(tx_id) {

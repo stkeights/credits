@@ -242,7 +242,7 @@ pub fn spend_trace_in_era_for_asset(
         binding,
     };
     let air = SpendAir::new(statement).ok_or(bad("unsupported shape or repeated nullifier"))?;
-    Ok(build_trace(air, inputs, outputs, &mut |_, _, _| {}))
+    build_trace(air, inputs, outputs, &mut |_, _, _| {})
 }
 
 /// The trace for `air` from a witness, without checking it (the circuit does that).
@@ -263,7 +263,7 @@ fn build_trace(
     inputs: &[SpendInput],
     outputs: &[Note],
     tamper: &mut Tamper<'_>,
-) -> (SpendAir, Vec<Vec<Fp>>) {
+) -> Result<(SpendAir, Vec<Vec<Fp>>), StarkError> {
     let rows = air.rows();
     let era = air.statement.era;
     let mut t = vec![vec![Fp::ZERO; rows]; WIDTH];
@@ -295,9 +295,9 @@ fn build_trace(
                 acc -= Fp::new(n.value);
             }
             Kind::AssetBindIn(_) | Kind::AssetBindOut(_) => {
-                let ad = air
-                    .asset_digest
-                    .expect("AssetBind only scheduled when asset_id != ZERO");
+                let ad = air.asset_digest.ok_or(StarkError::InvalidTrace(
+                    "missing asset_digest for non-native asset",
+                ))?;
                 set(&digest, &ad, 0, Fp::new(ASSET_CM_DOMAIN), false);
             }
             Kind::Ak(i) => {
@@ -392,7 +392,7 @@ fn build_trace(
         }
         prev = s;
     }
-    (air, t)
+    Ok((air, t))
 }
 
 /// Proves a spend. `seed` must be fresh secret randomness.
@@ -636,7 +636,7 @@ mod cheating {
         outputs: &[Note],
     ) -> Result<StarkProof, StarkError> {
         let air = SpendAir::new(statement).expect("well-formed statement");
-        let (air, trace) = build_trace(air, inputs, outputs, &mut |_, _, _| {});
+        let (air, trace) = build_trace(air, inputs, outputs, &mut |_, _, _| {})?;
         xcr_stark::prove(&air, &trace, &StarkParams::DEFAULT, [3; 32])
     }
 
@@ -647,7 +647,7 @@ mod cheating {
         tamper: &mut Tamper<'_>,
     ) -> Result<StarkProof, StarkError> {
         let air = SpendAir::new(statement).expect("well-formed statement");
-        let (air, trace) = build_trace(air, inputs, outputs, tamper);
+        let (air, trace) = build_trace(air, inputs, outputs, tamper)?;
         xcr_stark::prove(&air, &trace, &StarkParams::DEFAULT, [3; 32])
     }
 

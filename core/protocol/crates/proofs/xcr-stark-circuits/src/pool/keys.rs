@@ -285,6 +285,8 @@ impl SpendingKey {
     }
 
     pub fn incoming_viewing_key(&self) -> IncomingViewingKey {
+        #[allow(clippy::expect_used)]
+        // INVARIANT: SpendingKey enforces valid ML-KEM-768 decapsulation key on construction.
         IncomingViewingKey::from_parts(
             self.owner(),
             MlKemDecapsulationKey::from_bytes(self.kem_dk.as_bytes()),

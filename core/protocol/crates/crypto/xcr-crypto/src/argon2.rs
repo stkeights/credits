@@ -48,7 +48,7 @@
 //! cannot trade memory for time (or checkpoint a cheap generator, as with the earlier
 //! `XCRENC03` mixer) without paying the RFC's proven penalty.
 
-use crate::blake2b::{Blake2b, blake2b_into};
+use crate::blake2b::{Blake2b, try_blake2b_into};
 use alloc::vec::Vec;
 
 /// Argon2 version implemented (RFC 9106 §3.1: `0x13`).
@@ -71,6 +71,7 @@ type Block = [u64; QWORDS];
 
 /// Which Argon2 variant (RFC 9106 §3.1 type `y`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Argon2Variant {
     /// Data-dependent addressing throughout (`y = 0`). Test vectors only.
     D = 0,
@@ -79,6 +80,10 @@ pub enum Argon2Variant {
     /// Independent for the first half of the first pass, dependent after (`y = 2`). Use this.
     Id = 2,
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<Argon2Variant>() == 1);
+};
 
 /// Cost parameters: memory in KiB (`m`), passes (`t`) and lanes (`p`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,36 +139,38 @@ impl Argon2Params {
     }
 }
 
-/// `H'` (RFC 9106 §3.3): BLAKE2b stretched to any output length.
+/// `H'` (RFC 9106 §3.3): BLAKE2b stretched to any output length (`out.len() >= 4`).
 fn h_prime(parts: &[&[u8]], out: &mut [u8]) {
     let len = (out.len() as u32).to_le_bytes();
     if out.len() <= 64 {
-        let mut h = Blake2b::new(out.len());
-        h.update(&len);
-        for p in parts {
-            h.update(p);
+        if let Ok(mut h) = Blake2b::try_new(out.len()) {
+            h.update(&len);
+            for p in parts {
+                h.update(p);
+            }
+            let _ = h.try_finalize_into(out);
         }
-        h.finalize_into(out);
         return;
     }
     let r = out.len().div_ceil(32) - 2;
     let mut v = [0u8; 64];
-    let mut h = Blake2b::new(64);
-    h.update(&len);
-    for p in parts {
-        h.update(p);
+    if let Ok(mut h) = Blake2b::try_new(64) {
+        h.update(&len);
+        for p in parts {
+            h.update(p);
+        }
+        let _ = h.try_finalize_into(&mut v);
     }
-    h.finalize_into(&mut v);
     out[..32].copy_from_slice(&v[..32]);
     let mut prev = [0u8; 64];
     for i in 1..r {
         prev.copy_from_slice(&v);
-        blake2b_into(&[&prev], &mut v);
+        let _ = try_blake2b_into(&[&prev], &mut v);
         out[i * 32..i * 32 + 32].copy_from_slice(&v[..32]);
     }
     let tail = out.len() - 32 * r;
     prev.copy_from_slice(&v);
-    blake2b_into(&[&prev], &mut out[32 * r..32 * r + tail]);
+    let _ = try_blake2b_into(&[&prev], &mut out[32 * r..32 * r + tail]);
     crate::zeroize_bytes(&mut prev);
     crate::zeroize_bytes(&mut v);
 }
@@ -230,7 +237,8 @@ fn fill_block(x: &Block, y: &Block, out: &mut Block, xor: bool) {
 }
 
 fn block_from_bytes(bytes: &[u8; 1024]) -> Block {
-    core::array::from_fn(|k| u64::from_le_bytes(bytes[k * 8..k * 8 + 8].try_into().expect("8")))
+    let (chunks, _) = bytes.as_chunks::<8>();
+    core::array::from_fn(|k| u64::from_le_bytes(chunks[k]))
 }
 
 struct Instance {
@@ -384,7 +392,7 @@ pub fn argon2(
     // H0 (RFC 9106 §3.2).
     let le = |x: usize| (x as u32).to_le_bytes();
     let mut h0 = [0u8; 72];
-    blake2b_into(
+    let _ = try_blake2b_into(
         &[
             &lanes.to_le_bytes(),
             &le(out.len()),

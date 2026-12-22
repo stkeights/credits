@@ -191,7 +191,9 @@ fn pool() -> Result<String, String> {
         tree.is_empty() && tree.path(0).is_none(),
         "stark.pool an empty tree opened a path",
     )?;
-    let pos = tree.append(small.commitment()).unwrap();
+    let pos = tree
+        .append(small.commitment())
+        .map_err(|_| "stark.pool failed to append note commitment")?;
     let path = tree
         .path(pos)
         .ok_or("stark.pool the appended leaf had no path")?;

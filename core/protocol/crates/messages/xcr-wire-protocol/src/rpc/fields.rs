@@ -157,8 +157,12 @@ impl Codec<Vec<Vec<u8>>> for PqPoolNotesList {
                 max: max_count,
             });
         }
+        let count = u16::try_from(value.len()).map_err(|_| WireError::LengthOverflow {
+            len: value.len(),
+            max: max_count,
+        })?;
         let start = out.len();
-        U16.put(&(value.len() as u16), out);
+        U16.try_put(&count, out)?;
         let body_start = out.len();
         for note in value {
             if let Err(err) = Bytes16(MAX_PQ_NOTE_WIRE_BYTES).try_put(note, out) {
@@ -241,8 +245,12 @@ impl Codec<Vec<FinalizedLegacyEntryWire>> for FinalizedLegacyList {
                 max: max_count,
             });
         }
+        let count = u8::try_from(value.len()).map_err(|_| WireError::LengthOverflow {
+            len: value.len(),
+            max: max_count,
+        })?;
         let start = out.len();
-        U8.put(&(value.len() as u8), out);
+        U8.try_put(&count, out)?;
         let body_start = out.len();
         for entry in value {
             if let Err(err) = FinalizedEntry.try_put(entry, out) {
@@ -438,12 +446,12 @@ impl Codec<u32> for RangeU32 {
 pub(crate) struct BatchAuctionOrdersList;
 impl Codec<Vec<Vec<u8>>> for BatchAuctionOrdersList {
     fn put(&self, value: &Vec<Vec<u8>>, out: &mut Vec<u8>) {
-        let count = value.len().min(usize::from(u16::MAX)) as u16;
+        let count = u16::try_from(value.len()).unwrap_or(u16::MAX);
         U16.put(&count, out);
         for order in value.iter().take(usize::from(count)) {
-            let len = order.len().min(u32::MAX as usize);
-            U32.put(&(len as u32), out);
-            out.extend_from_slice(&order[..len]);
+            let len = u32::try_from(order.len()).unwrap_or(u32::MAX);
+            U32.put(&len, out);
+            out.extend_from_slice(&order[..len as usize]);
         }
     }
     fn try_put(&self, value: &Vec<Vec<u8>>, out: &mut Vec<u8>) -> Result<(), WireError> {
@@ -457,8 +465,12 @@ impl Codec<Vec<Vec<u8>>> for BatchAuctionOrdersList {
                 max: max_count,
             });
         }
+        let count = u16::try_from(value.len()).map_err(|_| WireError::LengthOverflow {
+            len: value.len(),
+            max: max_count,
+        })?;
         let start = out.len();
-        U16.put(&(value.len() as u16), out);
+        U16.try_put(&count, out)?;
         let body_start = out.len();
         for order in value {
             if let Err(err) =
@@ -527,9 +539,9 @@ impl Codec<Vec<Vec<u8>>> for BatchAuctionOrdersList {
 pub(crate) struct OmrDigestBytes;
 impl Codec<Vec<u8>> for OmrDigestBytes {
     fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
-        let len = value.len().min(u32::MAX as usize);
-        U32.put(&(len as u32), out);
-        out.extend_from_slice(&value[..len]);
+        let len = u32::try_from(value.len()).unwrap_or(u32::MAX);
+        U32.put(&len, out);
+        out.extend_from_slice(&value[..len as usize]);
     }
     fn try_put(&self, value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
         if value.len() > MAX_OMR_DIGEST_BYTES {

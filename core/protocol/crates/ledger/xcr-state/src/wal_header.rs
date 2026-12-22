@@ -289,8 +289,9 @@ impl WalChunkReassembler {
             .or_insert_with(|| (chunk.total_chunks, alloc::collections::BTreeMap::new()));
         entry.1.insert(chunk.chunk_index, chunk.data);
         self.buffered_bytes = next_buffered;
-        if entry.1.len() as u32 == entry.0 {
-            let (_, parts) = self.streams.remove(&chunk.stream_id).expect("present");
+        if entry.1.len() as u32 == entry.0
+            && let Some((_, parts)) = self.streams.remove(&chunk.stream_id)
+        {
             let total_len = parts
                 .values()
                 .try_fold(0usize, |acc, p| acc.checked_add(p.len()))

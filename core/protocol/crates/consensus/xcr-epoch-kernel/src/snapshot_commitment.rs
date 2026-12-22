@@ -230,21 +230,24 @@ impl SnapshotDigest {
             DigestWidth::Bits256 => {
                 let mut h = Sha256::new();
                 let domain = SNAPSHOT_ITEMS_V1_DOMAIN;
-                h.update(&(domain.len() as u32).to_le_bytes());
+                let dom_len = u32::try_from(domain.len()).unwrap_or(u32::MAX);
+                h.update(&dom_len.to_le_bytes());
                 h.update(domain.as_bytes());
                 SnapshotHasher::Sha256(h)
             }
             DigestWidth::Bits384 => {
                 let mut h = Sha3_384::new();
                 let domain = SNAPSHOT_ITEMS_V2_DOMAIN;
-                h.update(&(domain.len() as u32).to_le_bytes());
+                let dom_len = u32::try_from(domain.len()).unwrap_or(u32::MAX);
+                h.update(&dom_len.to_le_bytes());
                 h.update(domain.as_bytes());
                 SnapshotHasher::Sha3_384(h)
             }
             DigestWidth::Bits512 => {
                 let mut h = Sha3_512::new();
                 let domain = SNAPSHOT_ITEMS_V2_DOMAIN;
-                h.update(&(domain.len() as u32).to_le_bytes());
+                let dom_len = u32::try_from(domain.len()).unwrap_or(u32::MAX);
+                h.update(&dom_len.to_le_bytes());
                 h.update(domain.as_bytes());
                 SnapshotHasher::Sha3_512(h)
             }
@@ -260,16 +263,20 @@ impl SnapshotDigest {
     /// Delegates directly to [`xcr_wire_protocol::sync_machine::sync_item_covered_by_digest`] so
     /// streaming joiners, `digest_seal_snapshot_for_width`, and `WanSyncMachine` share one single
     /// source of truth and can never diverge on coverage.
+    #[must_use]
     pub fn covers(item: &SyncItem) -> bool {
         xcr_wire_protocol::sync_machine::sync_item_covered_by_digest(item)
     }
 
-    pub fn add(&mut self, item: &SyncItem) {
+    /// Checked variant of [`Self::add`] returning `Err` if `item` fails canonical wire encoding
+    /// instead of panicking.
+    pub fn try_add(&mut self, item: &SyncItem) -> Result<(), &'static str> {
         if !Self::covers(item) {
-            return;
+            return Ok(());
         }
         self.buf.clear();
-        item.encode_into(&mut self.buf);
+        item.try_encode_into(&mut self.buf)
+            .map_err(|_| "snapshot sync item failed canonical wire encoding")?;
         let len_le = (self.buf.len() as u64).to_le_bytes();
         match &mut self.hasher {
             SnapshotHasher::Sha256(h) => {
@@ -283,6 +290,31 @@ impl SnapshotDigest {
             SnapshotHasher::Sha3_512(h) => {
                 h.update(&len_le);
                 h.update(&self.buf);
+            }
+        }
+        Ok(())
+    }
+
+    /// Feeds one [`SyncItem`] into the running digest without panicking; malformed items that
+    /// fail [`SyncItem::try_encode_into`] hash a fail-closed sentinel (`u64::MAX` impossible
+    /// length prefix + error tag) so the digest can never accidentally match a valid snapshot.
+    pub fn add(&mut self, item: &SyncItem) {
+        if self.try_add(item).is_err() {
+            let sentinel_len = u64::MAX.to_le_bytes();
+            let sentinel_tag = b"XCR.SNAPSHOT.ENCODE_ERR";
+            match &mut self.hasher {
+                SnapshotHasher::Sha256(h) => {
+                    h.update(&sentinel_len);
+                    h.update(sentinel_tag);
+                }
+                SnapshotHasher::Sha3_384(h) => {
+                    h.update(&sentinel_len);
+                    h.update(sentinel_tag);
+                }
+                SnapshotHasher::Sha3_512(h) => {
+                    h.update(&sentinel_len);
+                    h.update(sentinel_tag);
+                }
             }
         }
     }
@@ -320,11 +352,12 @@ impl MultiWidthSnapshotDigest {
     pub fn new() -> Self {
         let mut sha256 = Sha256::new();
         let d1 = SNAPSHOT_ITEMS_V1_DOMAIN;
-        sha256.update(&(d1.len() as u32).to_le_bytes());
+        let d1_len = u32::try_from(d1.len()).unwrap_or(u32::MAX).to_le_bytes();
+        sha256.update(&d1_len);
         sha256.update(d1.as_bytes());
 
         let d2 = SNAPSHOT_ITEMS_V2_DOMAIN;
-        let d2_len = (d2.len() as u32).to_le_bytes();
+        let d2_len = u32::try_from(d2.len()).unwrap_or(u32::MAX).to_le_bytes();
         let mut sha384 = Sha3_384::new();
         sha384.update(&d2_len);
         sha384.update(d2.as_bytes());
@@ -341,12 +374,14 @@ impl MultiWidthSnapshotDigest {
         }
     }
 
-    pub fn add(&mut self, item: &SyncItem) {
+    /// Checked variant of [`Self::add`] returning `Err` if `item` fails canonical wire encoding.
+    pub fn try_add(&mut self, item: &SyncItem) -> Result<(), &'static str> {
         if !SnapshotDigest::covers(item) {
-            return;
+            return Ok(());
         }
         self.buf.clear();
-        item.encode_into(&mut self.buf);
+        item.try_encode_into(&mut self.buf)
+            .map_err(|_| "snapshot sync item failed canonical wire encoding")?;
         let len_le = (self.buf.len() as u64).to_le_bytes();
         self.sha256.update(&len_le);
         self.sha256.update(&self.buf);
@@ -354,6 +389,20 @@ impl MultiWidthSnapshotDigest {
         self.sha384.update(&self.buf);
         self.sha512.update(&len_le);
         self.sha512.update(&self.buf);
+        Ok(())
+    }
+
+    pub fn add(&mut self, item: &SyncItem) {
+        if self.try_add(item).is_err() {
+            let sentinel_len = u64::MAX.to_le_bytes();
+            let sentinel_tag = b"XCR.SNAPSHOT.ENCODE_ERR";
+            self.sha256.update(&sentinel_len);
+            self.sha256.update(sentinel_tag);
+            self.sha384.update(&sentinel_len);
+            self.sha384.update(sentinel_tag);
+            self.sha512.update(&sentinel_len);
+            self.sha512.update(sentinel_tag);
+        }
     }
 
     pub fn finish(self) -> (Hash32, [u8; 48], [u8; 64]) {
@@ -597,12 +646,15 @@ pub fn digest_seal_snapshot(
 // Per-page streaming snapshot commitments (`[C-25]`)
 // ============================================================================================== //
 
-/// Computes the deterministic SHA-256 commitment for one snapshot sync page (`page_index`,
-/// `items`) so catch-up clients (`WanSyncMachine` / `state_sync_client`) can verify every page
-/// immediately on arrival instead of buffering gigabytes of unverified pages (`[C-25]`).
-pub fn compute_snapshot_page_hash(page_index: u64, items: &[SyncItem]) -> Hash32 {
+/// Checked variant of [`compute_snapshot_page_hash`] returning `Err` if any `SyncItem` fails
+/// canonical wire encoding.
+pub fn try_compute_snapshot_page_hash(
+    page_index: u64,
+    items: &[SyncItem],
+) -> Result<Hash32, &'static str> {
     let mut hasher = Sha256::new();
-    hasher.update(&(SNAPSHOT_ITEMS_V1_DOMAIN.len() as u32).to_le_bytes());
+    let dom_len = u32::try_from(SNAPSHOT_ITEMS_V1_DOMAIN.len()).unwrap_or(u32::MAX);
+    hasher.update(&dom_len.to_le_bytes());
     hasher.update(SNAPSHOT_ITEMS_V1_DOMAIN.as_bytes());
     hasher.update(b"page");
     hasher.update(&page_index.to_le_bytes());
@@ -610,11 +662,29 @@ pub fn compute_snapshot_page_hash(page_index: u64, items: &[SyncItem]) -> Hash32
     let mut buf = Vec::new();
     for item in items {
         buf.clear();
-        item.encode_into(&mut buf);
+        item.try_encode_into(&mut buf)
+            .map_err(|_| "snapshot page item failed canonical wire encoding")?;
         hasher.update(&(buf.len() as u64).to_le_bytes());
         hasher.update(&buf);
     }
-    Hash32(hasher.finalize())
+    Ok(Hash32(hasher.finalize()))
+}
+
+/// Computes the deterministic SHA-256 commitment for one snapshot sync page (`page_index`,
+/// `items`) so catch-up clients (`WanSyncMachine` / `state_sync_client`) can verify every page
+/// immediately on arrival instead of buffering gigabytes of unverified pages (`[C-25]`).
+pub fn compute_snapshot_page_hash(page_index: u64, items: &[SyncItem]) -> Hash32 {
+    try_compute_snapshot_page_hash(page_index, items).unwrap_or_else(|_| {
+        let mut hasher = Sha256::new();
+        let dom_len = u32::try_from(SNAPSHOT_ITEMS_V1_DOMAIN.len()).unwrap_or(u32::MAX);
+        hasher.update(&dom_len.to_le_bytes());
+        hasher.update(SNAPSHOT_ITEMS_V1_DOMAIN.as_bytes());
+        hasher.update(b"page");
+        hasher.update(&page_index.to_le_bytes());
+        hasher.update(&u64::MAX.to_le_bytes());
+        hasher.update(b"XCR.SNAPSHOT.ENCODE_ERR");
+        Hash32(hasher.finalize())
+    })
 }
 
 #[inline]
@@ -855,9 +925,11 @@ pub fn verify_snapshot_page_proof(
 #[inline]
 fn sha3_256_domain(domain: &str, parts: &[&[u8]]) -> Hash32 {
     let mut hasher = Sha3_256::new();
-    hasher.update(&(domain.len() as u32).to_le_bytes());
+    let dom_len = u32::try_from(domain.len()).unwrap_or(u32::MAX);
+    let parts_len = u32::try_from(parts.len()).unwrap_or(u32::MAX);
+    hasher.update(&dom_len.to_le_bytes());
     hasher.update(domain.as_bytes());
-    hasher.update(&(parts.len() as u32).to_le_bytes());
+    hasher.update(&parts_len.to_le_bytes());
     for part in parts {
         hasher.update(&(part.len() as u64).to_le_bytes());
         hasher.update(part);
@@ -921,6 +993,21 @@ pub struct StateDiffInclusionProof {
 /// `XCR.STATE.DIFF_NODE.V1` / `XCR.STATE.DIFF_EMPTY.V1`).
 ///
 /// Returns [`Hash32::ZERO`] when `mutated_keys` is empty.
+///
+/// ```
+/// use xcr_epoch_kernel::{
+///     compute_state_diff_root, prove_state_diff_inclusion, verify_state_diff_inclusion,
+/// };
+/// use xcr_primitives::Hash32;
+///
+/// let k1 = Hash32::from_bytes([0x01; 32]);
+/// let k2 = Hash32::from_bytes([0x02; 32]);
+/// let root = compute_state_diff_root(&[k2, k1]);
+/// let proof = prove_state_diff_inclusion(&[k1, k2], &k1).expect("key included");
+/// assert!(verify_state_diff_inclusion(&root, &k1, &proof));
+/// assert!(!verify_state_diff_inclusion(&root, &Hash32::from_bytes([0x03; 32]), &proof));
+/// ```
+#[must_use]
 pub fn compute_state_diff_root(mutated_keys: &[Hash32]) -> Hash32 {
     if mutated_keys.is_empty() {
         return Hash32::ZERO;
@@ -969,6 +1056,7 @@ pub fn prove_state_diff_inclusion(
 
 /// Verifies a [`StateDiffInclusionProof`] proving that `key` is included in `root`, delegating
 /// directly to [`xcr_state::verify_state_diff_inclusion`] (`06 MEDIUM-07`).
+#[must_use]
 pub fn verify_state_diff_inclusion(
     root: &Hash32,
     key: &Hash32,

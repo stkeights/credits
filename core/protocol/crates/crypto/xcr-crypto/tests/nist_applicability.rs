@@ -97,6 +97,8 @@
 //!   describes entropy sources; this crate has no NIST DRBG (SP 800-90A) and therefore no
 //!   DRBG known-answer test.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::fs;
 use std::path::PathBuf;
 

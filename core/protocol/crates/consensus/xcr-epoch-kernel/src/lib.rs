@@ -128,8 +128,9 @@ pub use seal::{
     next_trailing_fee_ems_bits_no_stall, propose_seal_time_with_blackout_recovery,
     propose_seal_time_with_median_and_blackout_recovery, record_seal_signals,
     record_seal_signals_verified, seal_fee_floor_for_ops, seal_header_v2_with_relay_context,
-    seal_outcome_with_relay_context_and_exclusions, verify_seal_shares_with_eligible_relays,
-    verify_seal_shares_with_zk_proofs, verify_seal_shares_with_zk_proofs_bound,
+    seal_outcome_with_relay_context_and_exclusions, try_seal_body_digest, try_seal_header_id,
+    verify_seal_shares_with_eligible_relays, verify_seal_shares_with_zk_proofs,
+    verify_seal_shares_with_zk_proofs_bound,
     verify_seal_shares_with_zk_proofs_bound_and_eligible_relays,
     verify_seal_shares_with_zk_proofs_pinned,
     verify_seal_shares_with_zk_proofs_pinned_and_eligible_relays,
@@ -177,12 +178,25 @@ pub use snapshot_commitment::{
     compute_state_diff_root, digest_seal_snapshot, digest_seal_snapshot_for_width,
     digest_seal_snapshot_for_width_with_cold_accounts, digest_seal_snapshot_with_diff_root,
     digest_sync_items, item_link, link_item, prove_state_diff_inclusion, snapshot_contract_anchor,
-    try_attested_snapshot_commitment, try_digest_seal_snapshot_for_width_with_accounts,
-    validate_synced_account_keys, validate_synced_accounts_with_records,
-    verify_snapshot_page_proof, verify_state_diff_inclusion,
+    try_attested_snapshot_commitment, try_compute_snapshot_page_hash,
+    try_digest_seal_snapshot_for_width_with_accounts, validate_synced_account_keys,
+    validate_synced_accounts_with_records, verify_snapshot_page_proof, verify_state_diff_inclusion,
 };
 pub use vote_safety::{
     DagVoteRequest, DagVoteSafetyGuard, DurableVoteJournal, PersistedDagVertex, PersistedDagVote,
     PersistedSealProposal, PersistedSealVote, SealProposalRequest, SealVoteRequest,
     SealVoteSafetyGuard, VoteSafetyError,
+};
+
+const _: () = {
+    assert!(
+        seal_shares::EDGE_RELAY_SEAL_QUOTA_BPS + seal_shares::MIN_CPU_SEAL_RESERVE_BPS <= 10_000
+    );
+    assert!(seal_shares::MAX_ZK_SEAL_QUOTA_BPS + seal_shares::MIN_CPU_SEAL_RESERVE_BPS == 10_000);
+    assert!(seal_shares::MAX_ZK_SEAL_SHARES < xcr_wire_protocol::p2p::MAX_EPOCH_SEAL_SHARES);
+    assert!(
+        seal_shares::MIN_RESERVED_CPU_SEAL_SHARES + seal_shares::MAX_ZK_SEAL_SHARES
+            == xcr_wire_protocol::p2p::MAX_EPOCH_SEAL_SHARES
+    );
+    assert!(MAX_STATE_DIFF_PROOF_DEPTH == xcr_state::MAX_STATE_DIFF_PROOF_DEPTH);
 };

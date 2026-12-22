@@ -45,6 +45,8 @@
 //! HashML-DSA (`preHash`) groups are skipped because Credits doesn't implement pre-hashed
 //! signing. They're counted and reported, never silently ignored.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::fs;
 use std::path::PathBuf;
 

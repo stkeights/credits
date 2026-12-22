@@ -284,6 +284,7 @@ pub fn sign_price_report(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[must_use]
 pub fn verify_price_sig(
     pubkey: &PublicKey,
     actor: &Address,
@@ -301,6 +302,7 @@ pub fn verify_price_sig(
 
 /// [`verify_price_sig`] as the ledger `keys` says: `pubkey` must be the key that may act for
 /// `actor` now ([`crate::key_rotation::authorised_spend_key`]).
+#[must_use]
 pub fn verify_price_sig_in(
     keys: &dyn crate::key_rotation::AccountKeys,
     pubkey: &PublicKey,

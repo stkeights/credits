@@ -60,7 +60,11 @@ pub fn set(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx: 
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if state.spent_nullifiers.contains(tx_id) {
         return unchanged(state, *tx_id, *min_deposit, "deposit filter already set");
@@ -131,7 +135,11 @@ pub fn set(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx: 
 /// is reported as inactive, since it refuses nothing: that is how a filter is cleared.
 pub fn get(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
     let NodeRpcRequest::GetDepositFilter { owner } = req else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     Outcome::Answer(match state.deposit_filters.get(owner) {
         Some(f) => NodeRpcResponse::DepositFilterRecord {

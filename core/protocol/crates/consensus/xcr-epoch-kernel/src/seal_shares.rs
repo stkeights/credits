@@ -102,8 +102,10 @@ pub fn author_shares(
             weight: weight_of(&author),
             ..AuthorShares::default()
         });
-        per.count += 1;
-        per.bytes += seal_shares_wire_bytes(core::slice::from_ref(entry));
+        per.count = per.count.saturating_add(1);
+        per.bytes = per
+            .bytes
+            .saturating_add(seal_shares_wire_bytes(core::slice::from_ref(entry)));
     }
     out
 }
@@ -162,8 +164,8 @@ pub fn choose_authors(per_author: &BTreeMap<Address, AuthorShares>) -> BTreeSet<
             && bytes.saturating_add(per.bytes) <= compute_limit_bytes
         {
             chosen.insert(*author);
-            count += per.count;
-            bytes += per.bytes;
+            count = count.saturating_add(per.count);
+            bytes = bytes.saturating_add(per.bytes);
         }
     }
 
@@ -176,10 +178,10 @@ pub fn choose_authors(per_author: &BTreeMap<Address, AuthorShares>) -> BTreeSet<
             && relay_used_bytes.saturating_add(per.bytes) <= MAX_RESERVED_EDGE_RELAY_SEAL_BYTES
         {
             chosen.insert(*author);
-            count += per.count;
-            bytes += per.bytes;
-            relay_used_count += per.count;
-            relay_used_bytes += per.bytes;
+            count = count.saturating_add(per.count);
+            bytes = bytes.saturating_add(per.bytes);
+            relay_used_count = relay_used_count.saturating_add(per.count);
+            relay_used_bytes = relay_used_bytes.saturating_add(per.bytes);
         }
     }
 
@@ -192,8 +194,8 @@ pub fn choose_authors(per_author: &BTreeMap<Address, AuthorShares>) -> BTreeSet<
             && bytes.saturating_add(per.bytes) <= MAX_SEAL_SHARES_WIRE_BYTES
         {
             chosen.insert(*author);
-            count += per.count;
-            bytes += per.bytes;
+            count = count.saturating_add(per.count);
+            bytes = bytes.saturating_add(per.bytes);
         }
     }
     chosen
@@ -393,10 +395,10 @@ pub(crate) fn select_seal_shares_from_parts_with_verified_relays(
             && zk_used_bytes.saturating_add(add_zk_bytes) <= MAX_ZK_SEAL_BYTES
         {
             chosen.extend(closure);
-            count += add_count;
-            bytes += add_bytes;
-            zk_used_shares += add_zk_count;
-            zk_used_bytes += add_zk_bytes;
+            count = count.saturating_add(add_count);
+            bytes = bytes.saturating_add(add_bytes);
+            zk_used_shares = zk_used_shares.saturating_add(add_zk_count);
+            zk_used_bytes = zk_used_bytes.saturating_add(add_zk_bytes);
         }
     }
 
@@ -446,12 +448,12 @@ pub(crate) fn select_seal_shares_from_parts_with_verified_relays(
                 && zk_used_bytes.saturating_add(add_zk_bytes) <= MAX_ZK_SEAL_BYTES
             {
                 chosen.extend(closure);
-                count += add_count;
-                bytes += add_bytes;
-                relay_used_shares += add_count;
-                relay_used_bytes += add_bytes;
-                zk_used_shares += add_zk_count;
-                zk_used_bytes += add_zk_bytes;
+                count = count.saturating_add(add_count);
+                bytes = bytes.saturating_add(add_bytes);
+                relay_used_shares = relay_used_shares.saturating_add(add_count);
+                relay_used_bytes = relay_used_bytes.saturating_add(add_bytes);
+                zk_used_shares = zk_used_shares.saturating_add(add_zk_count);
+                zk_used_bytes = zk_used_bytes.saturating_add(add_zk_bytes);
             }
         }
 
@@ -472,10 +474,10 @@ pub(crate) fn select_seal_shares_from_parts_with_verified_relays(
                 && zk_used_bytes.saturating_add(add_zk_bytes) <= MAX_ZK_SEAL_BYTES
             {
                 chosen.extend(closure);
-                count += add_count;
-                bytes += add_bytes;
-                zk_used_shares += add_zk_count;
-                zk_used_bytes += add_zk_bytes;
+                count = count.saturating_add(add_count);
+                bytes = bytes.saturating_add(add_bytes);
+                zk_used_shares = zk_used_shares.saturating_add(add_zk_count);
+                zk_used_bytes = zk_used_bytes.saturating_add(add_zk_bytes);
             }
         }
     }
@@ -499,10 +501,10 @@ pub(crate) fn select_seal_shares_from_parts_with_verified_relays(
             && zk_used_bytes.saturating_add(add_zk_bytes) <= MAX_ZK_SEAL_BYTES
         {
             chosen.extend(closure);
-            count += add_count;
-            bytes += add_bytes;
-            zk_used_shares += add_zk_count;
-            zk_used_bytes += add_zk_bytes;
+            count = count.saturating_add(add_count);
+            bytes = bytes.saturating_add(add_bytes);
+            zk_used_shares = zk_used_shares.saturating_add(add_zk_count);
+            zk_used_bytes = zk_used_bytes.saturating_add(add_zk_bytes);
         }
     }
 
@@ -584,7 +586,7 @@ pub fn omission_is_justified_with_closure(
                 st.1 =
                     st.1.saturating_add(seal_shares_wire_bytes(core::slice::from_ref(entry)));
             }
-            _ => {}
+            WorkProof::EdgeRelay { .. } | WorkProof::EarnOnlyCpu { .. } => {}
         }
     }
     let omitted_is_zk_only = zk_share_stats.contains_key(author) && !cpu_authors.contains(author);

@@ -280,15 +280,16 @@ impl LedgerState {
             {
                 return false;
             }
-            let next_circulating = self
+            let Some(next_circulating) = self
                 .circulating_supply
                 .checked_add(minted_emission)
                 .and_then(|supply| supply.checked_sub(burned_fees))
-                .expect("settlement supply was checked");
-            let next_burned = self
-                .total_burned
-                .checked_add(burned_fees)
-                .expect("settlement burn was checked");
+            else {
+                return false;
+            };
+            let Some(next_burned) = self.total_burned.checked_add(burned_fees) else {
+                return false;
+            };
             (next_circulating, next_burned)
         } else {
             let Some(gross) = self.circulating_supply.checked_add(minted_emission) else {

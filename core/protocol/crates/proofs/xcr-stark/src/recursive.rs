@@ -178,6 +178,8 @@ pub struct RpoStatementAir {
     pub statement: RpoStatement,
 }
 
+impl crate::__sealed::Sealed for RpoStatementAir {}
+
 impl Air for RpoStatementAir {
     fn id(&self) -> &'static str {
         RPO_STMT_AIR_ID
@@ -1190,16 +1192,28 @@ fn extract_witness(
         ));
     }
 
-    let trace_entries: Vec<(usize, Vec<Fp>)> = leaves[0]
-        .iter()
-        .enumerate()
-        .map(|(i, &idx)| {
-            (
-                idx,
-                proof.trace.values[i * 2 * INNER_W..(i + 1) * 2 * INNER_W].to_vec(),
-            )
-        })
-        .collect();
+    let trace_stride = 2usize
+        .checked_mul(INNER_W)
+        .ok_or(StarkError::InvalidTrace("trace stride overflow"))?;
+    let comp_stride = 2usize
+        .checked_mul(comp_w)
+        .ok_or(StarkError::InvalidTrace("composition stride overflow"))?;
+
+    let mut trace_entries: Vec<(usize, Vec<Fp>)> = Vec::with_capacity(leaves[0].len());
+    for (i, &idx) in leaves[0].iter().enumerate() {
+        let start = i
+            .checked_mul(trace_stride)
+            .ok_or(StarkError::InvalidTrace("trace index overflow"))?;
+        let end = start
+            .checked_add(trace_stride)
+            .ok_or(StarkError::InvalidTrace("trace index overflow"))?;
+        let slice = proof
+            .trace
+            .values
+            .get(start..end)
+            .ok_or(StarkError::InvalidTrace("truncated trace opening values"))?;
+        trace_entries.push((idx, slice.to_vec()));
+    }
     let trace_exp = expand_batch_paths(
         &trace_root,
         depth0,
@@ -1208,17 +1222,24 @@ fn extract_witness(
     )
     .ok_or(StarkError::InvalidTrace("trace Merkle expansion failed"))?;
 
-    let comp_entries: Vec<(usize, Vec<Fp>)> = leaves[0]
-        .iter()
-        .enumerate()
-        .map(|(i, &idx)| {
-            let fps = proof.composition.values[i * 2 * comp_w..(i + 1) * 2 * comp_w]
-                .iter()
-                .flat_map(|e| e.0)
-                .collect();
-            (idx, fps)
-        })
-        .collect();
+    let mut comp_entries: Vec<(usize, Vec<Fp>)> = Vec::with_capacity(leaves[0].len());
+    for (i, &idx) in leaves[0].iter().enumerate() {
+        let start = i
+            .checked_mul(comp_stride)
+            .ok_or(StarkError::InvalidTrace("composition index overflow"))?;
+        let end = start
+            .checked_add(comp_stride)
+            .ok_or(StarkError::InvalidTrace("composition index overflow"))?;
+        let slice = proof
+            .composition
+            .values
+            .get(start..end)
+            .ok_or(StarkError::InvalidTrace(
+                "truncated composition opening values",
+            ))?;
+        let fps = slice.iter().flat_map(|e| e.0).collect();
+        comp_entries.push((idx, fps));
+    }
     let comp_exp = expand_batch_paths(
         &comp_root,
         depth0,
@@ -1229,17 +1250,24 @@ fn extract_witness(
 
     let mut fri_exp_all = Vec::with_capacity(lay.fri_layers);
     for (k, opening) in proof.fri.iter().enumerate() {
-        let entries: Vec<(usize, Vec<Fp>)> = leaves[k + 1]
-            .iter()
-            .enumerate()
-            .map(|(i, &idx)| {
-                let fps = opening.values[i * 2..(i + 1) * 2]
-                    .iter()
-                    .flat_map(|e| e.0)
-                    .collect();
-                (idx, fps)
-            })
-            .collect();
+        let layer_idx_list = leaves
+            .get(k + 1)
+            .ok_or(StarkError::InvalidTrace("missing FRI leaf index layer"))?;
+        let mut entries: Vec<(usize, Vec<Fp>)> = Vec::with_capacity(layer_idx_list.len());
+        for (i, &idx) in layer_idx_list.iter().enumerate() {
+            let start = i
+                .checked_mul(2)
+                .ok_or(StarkError::InvalidTrace("FRI index overflow"))?;
+            let end = start
+                .checked_add(2)
+                .ok_or(StarkError::InvalidTrace("FRI index overflow"))?;
+            let slice = opening
+                .values
+                .get(start..end)
+                .ok_or(StarkError::InvalidTrace("truncated FRI opening values"))?;
+            let fps = slice.iter().flat_map(|e| e.0).collect();
+            entries.push((idx, fps));
+        }
         let depth_k = layer_leaves[k].trailing_zeros() as usize;
         let exp = expand_batch_paths(
             &fri_roots[k],
@@ -1261,20 +1289,72 @@ fn extract_witness(
         let i0 = leaves[0]
             .binary_search(&p)
             .map_err(|_| StarkError::InvalidTrace("missing trace query leaf"))?;
-        trace_leaves.push(trace_entries[i0].1.clone());
-        trace_paths.push(trace_exp[i0].clone());
-        comp_leaves.push(proof.composition.values[i0 * 2 * comp_w..(i0 + 1) * 2 * comp_w].to_vec());
-        comp_paths.push(comp_exp[i0].clone());
+        trace_leaves.push(
+            trace_entries
+                .get(i0)
+                .ok_or(StarkError::InvalidTrace("missing trace leaf entry"))?
+                .1
+                .clone(),
+        );
+        trace_paths.push(
+            trace_exp
+                .get(i0)
+                .ok_or(StarkError::InvalidTrace("missing trace leaf path"))?
+                .clone(),
+        );
+        let c_start = i0
+            .checked_mul(comp_stride)
+            .ok_or(StarkError::InvalidTrace("composition index overflow"))?;
+        let c_end = c_start
+            .checked_add(comp_stride)
+            .ok_or(StarkError::InvalidTrace("composition index overflow"))?;
+        let comp_slice =
+            proof
+                .composition
+                .values
+                .get(c_start..c_end)
+                .ok_or(StarkError::InvalidTrace(
+                    "truncated composition opening values",
+                ))?;
+        comp_leaves.push(comp_slice.to_vec());
+        comp_paths.push(
+            comp_exp
+                .get(i0)
+                .ok_or(StarkError::InvalidTrace("missing composition path"))?
+                .clone(),
+        );
         let mut fl = Vec::with_capacity(lay.fri_layers);
         let mut fp = Vec::with_capacity(lay.fri_layers);
         let mut pos = p;
         for (k, opening) in proof.fri.iter().enumerate() {
             let leaf = pos % layer_leaves[k];
-            let ik = leaves[k + 1]
+            let ik = leaves
+                .get(k + 1)
+                .ok_or(StarkError::InvalidTrace("missing FRI leaf layer"))?
                 .binary_search(&leaf)
                 .map_err(|_| StarkError::InvalidTrace("missing FRI query leaf"))?;
-            fl.push([opening.values[ik * 2], opening.values[ik * 2 + 1]]);
-            fp.push(fri_exp_all[k][ik].clone());
+            let f0_idx = ik
+                .checked_mul(2)
+                .ok_or(StarkError::InvalidTrace("FRI leaf index overflow"))?;
+            let f1_idx = f0_idx
+                .checked_add(1)
+                .ok_or(StarkError::InvalidTrace("FRI leaf index overflow"))?;
+            let f0 = *opening
+                .values
+                .get(f0_idx)
+                .ok_or(StarkError::InvalidTrace("missing FRI leaf value 0"))?;
+            let f1 = *opening
+                .values
+                .get(f1_idx)
+                .ok_or(StarkError::InvalidTrace("missing FRI leaf value 1"))?;
+            fl.push([f0, f1]);
+            fp.push(
+                fri_exp_all
+                    .get(k)
+                    .and_then(|v| v.get(ik))
+                    .ok_or(StarkError::InvalidTrace("missing FRI expansion path"))?
+                    .clone(),
+            );
             pos = leaf;
         }
         fri_leaves.push(fl);
@@ -3070,10 +3150,13 @@ impl RecursiveVerifierAir {
 
     /// Number of rows and column index of `COL_WIT`, `COL_BUF`, `COL_BIT`, and `Reg::Z` for
     /// white-box negative soundness testing.
+    #[cfg(any(test, feature = "release-suite"))]
     pub fn trace_debug_columns() -> (usize, usize, usize, usize) {
         (COL_WIT, COL_BUF, COL_BIT, Shape::reg_col(Reg::Z))
     }
 }
+
+impl crate::__sealed::Sealed for RecursiveVerifierAir {}
 
 impl Air for RecursiveVerifierAir {
     fn id(&self) -> &'static str {
@@ -3187,8 +3270,7 @@ impl AggregatedProof {
             out.extend_from_slice(&st.to_bytes());
         }
         out.push(self.outer_suite);
-        let len = u32::try_from(self.outer_proof_bytes.len())
-            .expect("outer proof bytes length fits in u32");
+        let len = u32::try_from(self.outer_proof_bytes.len()).unwrap_or(u32::MAX);
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&self.outer_proof_bytes);
         out.extend_from_slice(&self.public_inputs_digest);
@@ -3304,9 +3386,15 @@ pub fn aggregate_rpo_proofs_with_suite(
         PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 => {
             prove_384(&rec_air, &trace, outer_params, seed)?.to_bytes()
         }
-        _ => unreachable!(),
+        _ => {
+            return Err(StarkError::InvalidParams(
+                "outer_suite must be 0x01 (SHA-256) or 0x02 (SHA3-384)",
+            ));
+        }
     };
     let inner_steps = statements[0].steps;
+    let inner_count = u16::try_from(statements.len())
+        .map_err(|_| StarkError::InvalidParams("statement count exceeds u16"))?;
     let public_inputs_digest = compute_public_inputs_digest(
         AGGREGATED_PROOF_VERSION,
         inner_steps,
@@ -3316,7 +3404,7 @@ pub fn aggregate_rpo_proofs_with_suite(
     );
     Ok(AggregatedProof {
         version: AGGREGATED_PROOF_VERSION,
-        inner_count: statements.len() as u16,
+        inner_count,
         inner_steps,
         statements: statements.to_vec(),
         outer_suite,
@@ -3743,27 +3831,22 @@ impl EpochCommitteeTransitionProof {
         out.extend_from_slice(&self.leaf_fan_in.to_le_bytes());
         out.extend_from_slice(&self.agg_fan_in.to_le_bytes());
         out.extend_from_slice(&self.votes_root);
-        let l0_count = u16::try_from(self.layer0_quorum_proofs.len())
-            .expect("layer-0 quorum chunk count fits in u16");
+        let l0_count = u16::try_from(self.layer0_quorum_proofs.len()).unwrap_or(u16::MAX);
         out.extend_from_slice(&l0_count.to_le_bytes());
         for l0 in &self.layer0_quorum_proofs {
             let encoded = l0.to_bytes();
-            let len =
-                u32::try_from(encoded.len()).expect("layer-0 quorum proof byte length fits in u32");
+            let len = u32::try_from(encoded.len()).unwrap_or(u32::MAX);
             out.extend_from_slice(&len.to_le_bytes());
             out.extend_from_slice(&encoded);
         }
-        let num_layers =
-            u8::try_from(self.layers.len()).expect("epoch committee layer count fits in u8");
+        let num_layers = u8::try_from(self.layers.len()).unwrap_or(u8::MAX);
         out.push(num_layers);
         for layer in &self.layers {
-            let count =
-                u16::try_from(layer.len()).expect("epoch committee proofs per layer fits in u16");
+            let count = u16::try_from(layer.len()).unwrap_or(u16::MAX);
             out.extend_from_slice(&count.to_le_bytes());
             for agg in layer {
                 let encoded = agg.to_bytes();
-                let len =
-                    u32::try_from(encoded.len()).expect("aggregated proof byte length fits in u32");
+                let len = u32::try_from(encoded.len()).unwrap_or(u32::MAX);
                 out.extend_from_slice(&len.to_le_bytes());
                 out.extend_from_slice(&encoded);
             }
@@ -4003,6 +4086,8 @@ pub fn try_compute_committee_root(members: &[CommitteeMember]) -> Option<([u8; 3
 /// and exact checked `total_committee_weight` (`u128`, 4 canonical `u32` limbs).
 #[must_use]
 pub fn compute_committee_root(members: &[CommitteeMember]) -> [u8; 32] {
+    #[allow(clippy::expect_used)]
+    // FAIL-CLOSED: infallible-signature public API; fallible callers use try_compute_committee_root.
     try_compute_committee_root(members)
         .expect("committee satisfies validator cap, canonical limbs, and u128 total weight")
         .0
@@ -4285,7 +4370,8 @@ pub fn prove_epoch_committee_transition_with_options(
     verified_votes.sort_unstable_by_key(|(idx, _, _)| *idx);
 
     let stmt_digest = statement.digest();
-    let committee_size = committee.len() as u16;
+    let committee_size = u16::try_from(committee.len())
+        .map_err(|_| StarkError::InvalidParams("committee size exceeds u16"))?;
     let sorted_witnesses: Vec<_> = verified_votes.iter().map(|(_, w, _)| w.clone()).collect();
     let mut current_inputs: Vec<Digest> = verified_votes.into_iter().map(|(_, _, d)| d).collect();
     let mut layer0_quorum_proofs: Vec<CommitteeQuorumChunkProof> =
@@ -4322,19 +4408,25 @@ pub fn prove_epoch_committee_transition_with_options(
                     .iter()
                     .try_fold(0u128, |acc, w| acc.checked_add(w.member.weight))
                     .ok_or(StarkError::InvalidTrace("chunk weight overflow"))?;
+                let chunk_voter_count = u16::try_from(chunk_witnesses.len())
+                    .map_err(|_| StarkError::InvalidParams("chunk voter count exceeds u16"))?;
+                let chunk_steps_u16 = u16::try_from(shape.chunk_steps)
+                    .map_err(|_| StarkError::InvalidParams("chunk steps exceed u16"))?;
+                let chunk_slot_offset = u16::try_from(slice_start)
+                    .map_err(|_| StarkError::InvalidParams("chunk slot offset exceeds u16"))?;
                 let l0_stmt = CommitteeQuorumChunkStatement {
                     committee_root: statement.committee_root,
                     committee_size,
                     total_committee_weight: statement.total_committee_weight,
                     vote_msg,
-                    chunk_voter_count: chunk_witnesses.len() as u16,
+                    chunk_voter_count,
                     first_member_index: chunk_witnesses[0].member_index,
                     last_member_index: chunk_witnesses[chunk_witnesses.len() - 1].member_index,
                     chunk_weight,
                     chunk_start_digest: start,
                     chunk_end_digest: rpo_stmt.end_digest,
-                    chunk_steps: shape.chunk_steps as u16,
-                    chunk_slot_offset: slice_start as u16,
+                    chunk_steps: chunk_steps_u16,
+                    chunk_slot_offset,
                     statement_digest: stmt_digest,
                 };
                 let l0_seed = derive_epoch_prover_seed(&seed, 3, 0, chunk_idx);
@@ -4816,7 +4908,7 @@ impl VerifiedEpochCheckpoint {
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let proof_bytes = self.transition_proof.to_bytes();
-        let len = u32::try_from(proof_bytes.len()).expect("checkpoint proof fits in u32");
+        let len = u32::try_from(proof_bytes.len()).unwrap_or(u32::MAX);
         let mut out =
             Vec::with_capacity(VERIFIED_EPOCH_CHECKPOINT_STATEMENT_BYTES + 4 + proof_bytes.len());
         out.extend_from_slice(&self.statement.to_bytes());

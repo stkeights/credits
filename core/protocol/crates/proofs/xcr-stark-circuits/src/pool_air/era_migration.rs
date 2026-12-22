@@ -203,23 +203,33 @@ impl RetiredEraNullifierSet {
         Self::with_depth(MAX_REVIVAL_GAP_DEPTH, spent)
     }
 
-    /// Builds a sorted non-membership tree with explicit Merkle `depth` in `1..=48`.
-    pub fn with_depth<'a>(depth: usize, spent: impl IntoIterator<Item = &'a Digest>) -> Self {
-        assert!(
-            (1..=MAX_REVIVAL_GAP_DEPTH).contains(&depth),
-            "revival gap tree depth must be in 1..={MAX_REVIVAL_GAP_DEPTH}"
-        );
+    /// Fallibly builds a sorted non-membership tree with explicit Merkle `depth` in `1..=48`,
+    /// returning `None` if `depth` is out of range or the gap count exceeds `2^depth`.
+    pub fn try_with_depth<'a>(
+        depth: usize,
+        spent: impl IntoIterator<Item = &'a Digest>,
+    ) -> Option<Self> {
+        if !(1..=MAX_REVIVAL_GAP_DEPTH).contains(&depth) {
+            return None;
+        }
         let mut keys: Vec<(u64, u64)> = spent.into_iter().map(revival_nullifier_key).collect();
         keys.push((0, 0));
         keys.push((P - 1, P - 1));
         keys.sort_unstable();
         keys.dedup();
-        let mut tree = NoteTree::with_depth(depth);
+        let mut tree = NoteTree::try_with_depth(depth)?;
         for w in keys.windows(2) {
-            tree.append(revival_gap_leaf(w[0], w[1]))
-                .expect("revival gap tree capacity");
+            tree.append(revival_gap_leaf(w[0], w[1])).ok()?;
         }
-        Self { keys, tree }
+        Some(Self { keys, tree })
+    }
+
+    /// Builds a sorted non-membership tree with explicit Merkle `depth` in `1..=48`.
+    pub fn with_depth<'a>(depth: usize, spent: impl IntoIterator<Item = &'a Digest>) -> Self {
+        #[allow(clippy::expect_used)]
+        // FAIL-CLOSED: infallible-signature public API; fallible callers use try_with_depth.
+        Self::try_with_depth(depth, spent)
+            .expect("revival gap tree depth must be in 1..=48 and hold all gaps")
     }
 
     /// Builds from raw 32-byte little-endian spent nullifiers as stored in ledger state.
@@ -283,6 +293,7 @@ pub struct EraMigrationRevivalStatement {
 
 impl EraMigrationRevivalStatement {
     #[inline]
+    #[must_use]
     pub fn check_invariants(&self) -> bool {
         self.retired_era <= u64::from(MAX_NOTE_ERA)
             && self.active_era <= u64::from(MAX_NOTE_ERA)
@@ -886,7 +897,9 @@ impl EraMigrationRevivalAir {
                     );
                 }
                 Kind::OldAsset | Kind::NewAsset => {
-                    let ad = self.asset_dig.expect("asset_dig present");
+                    let ad = self.asset_dig.ok_or(StarkError::InvalidTrace(
+                        "missing asset_dig for non-native asset",
+                    ))?;
                     set(&dig, &ad, 0, Fp::new(ASSET_CM_DOMAIN), false);
                 }
                 Kind::NotePath(l) => {
@@ -978,6 +991,8 @@ impl EraMigrationRevivalAir {
         Ok(t)
     }
 }
+
+impl xcr_stark::__sealed::Sealed for EraMigrationRevivalAir {}
 
 impl Air for EraMigrationRevivalAir {
     fn id(&self) -> &'static str {
@@ -1802,8 +1817,11 @@ mod tests {
         let trace = air.build_trace(&witness).unwrap();
         assert_air_satisfied(&air, &trace);
 
-        let report = StarkParams::DEFAULT.proven_security(&air).unwrap();
-        assert!(report.proven_bits >= 100.0, "{report:?}");
+        #[cfg(feature = "release-suite")]
+        {
+            let report = StarkParams::DEFAULT.proven_security(&air).unwrap();
+            assert!(report.proven_bits >= 100.0, "{report:?}");
+        }
 
         let proof = prove_era_migration_revival(&stmt, &witness, [0x77; 32]).unwrap();
         assert_eq!(verify_era_migration_revival(&stmt, &proof), Ok(()));

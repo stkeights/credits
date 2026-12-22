@@ -181,7 +181,11 @@ pub struct Unique32<C>(pub core::ops::RangeInclusive<usize>, pub C);
 impl<T: Ord + Clone, C: Codec<T>> Codec<Vec<T>> for Unique32<C> {
     fn put(&self, value: &Vec<T>, out: &mut Vec<u8>) {
         if let Err(err) = self.try_put(value, out) {
-            panic!("Unique32::put: {err}");
+            #[allow(clippy::panic)]
+            // FAIL-CLOSED: infallible-signature Codec::put aborts on bounds/uniqueness violation rather than silently corrupting wire output; fallible callers use try_put.
+            {
+                panic!("Unique32::put: {err}");
+            }
         }
     }
     fn try_put(&self, value: &Vec<T>, out: &mut Vec<u8>) -> Result<(), WireError> {
@@ -260,7 +264,11 @@ pub struct UniqueSorted32<C>(pub core::ops::RangeInclusive<usize>, pub C);
 impl<T: Ord, C: Codec<T>> Codec<Vec<T>> for UniqueSorted32<C> {
     fn put(&self, value: &Vec<T>, out: &mut Vec<u8>) {
         if let Err(err) = self.try_put(value, out) {
-            panic!("UniqueSorted32::put: {err}");
+            #[allow(clippy::panic)]
+            // FAIL-CLOSED: infallible-signature Codec::put aborts on bounds/ordering violation rather than silently corrupting wire output; fallible callers use try_put.
+            {
+                panic!("UniqueSorted32::put: {err}");
+            }
         }
     }
     fn try_put(&self, value: &Vec<T>, out: &mut Vec<u8>) -> Result<(), WireError> {

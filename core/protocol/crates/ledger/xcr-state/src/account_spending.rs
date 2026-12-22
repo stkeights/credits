@@ -257,7 +257,10 @@ impl LedgerState {
         let account = self
             .accounts
             .get_mut(address)
-            .expect("account verified by contract_debit_preview");
+            .ok_or(AccountError::InsufficientBalance {
+                available: Amount::ZERO,
+                requested: amount,
+            })?;
         let old_bal = account.state.balance;
         let old_touched = account.state.last_touched_epoch;
         let old_leaf = account_leaf_hash(address, &account.public_key, &account.state);

@@ -40,7 +40,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use xcr_crypto::HybridKeyBundle;
-use xcr_primitives::{Address, Amount, ChainDomain, EpochId, FeeSplit, Hash32};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, FeeSplit, Hash32, U256};
 
 use crate::difficulty::digest_difficulty_q8;
 use crate::forwarding_pay::{
@@ -80,51 +80,11 @@ pub const MAX_ZK_DAG_QUOTA_BPS: usize = 3_000;
 /// memory-hard `WorkProof::CpuVm` shares (`[E-01]`).
 pub const MIN_CPU_DAG_RESERVE_BPS: usize = 7_000;
 
-#[inline]
-const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
-    let mask = 0xffff_ffff_ffff_ffffu128;
-    let a_lo = a & mask;
-    let a_hi = a >> 64;
-    let b_lo = b & mask;
-    let b_hi = b >> 64;
-
-    let ll = a_lo * b_lo;
-    let lh = a_lo * b_hi;
-    let hl = a_hi * b_lo;
-    let hh = a_hi * b_hi;
-
-    let (mid, carry1) = lh.overflowing_add(hl);
-    let (lo, carry2) = ll.overflowing_add(mid << 64);
-    let hi = hh + (mid >> 64) + ((carry1 as u128) << 64) + (carry2 as u128);
-    (hi, lo)
-}
-
 /// Exact `floor(a * b / c)` for `c > 0` without intermediate `u128` overflow (saturates to
 /// `u128::MAX` if the true quotient exceeds `u128::MAX`).
+#[inline]
 pub(crate) const fn mul_div_floor_u128(a: u128, b: u128, c: u128) -> u128 {
-    if let Some(prod) = a.checked_mul(b) {
-        return prod / c;
-    }
-    let (hi, lo) = mul_u128_wide(a, b);
-    if hi >= c {
-        return u128::MAX;
-    }
-    let mut rem = hi;
-    let mut q = 0u128;
-    let mut i = 128u32;
-    while i > 0 {
-        i -= 1;
-        let bit = (lo >> i) & 1;
-        let overflow = rem >> 127;
-        let next_rem = (rem << 1) | bit;
-        if overflow != 0 || next_rem >= c {
-            rem = next_rem.wrapping_sub(c);
-            q |= 1u128 << i;
-        } else {
-            rem = next_rem;
-        }
-    }
-    q
+    U256::mul_div_floor_saturating(a, b, c)
 }
 
 /// Deterministic epoch payout summary produced directly at Layer 1 without mining pools.
@@ -2115,8 +2075,8 @@ impl EpochShareDag {
             } else {
                 mul_div_floor_u128(
                     raw_cpu_total,
-                    self.max_zk_share_bps as u128,
-                    (10_000 - self.max_zk_share_bps) as u128,
+                    u128::from(self.max_zk_share_bps),
+                    u128::from(10_000u16.saturating_sub(self.max_zk_share_bps)),
                 )
             };
             (raw_zk_total > cap).then_some(cap)

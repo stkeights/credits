@@ -386,6 +386,36 @@ pub const MAX_SPONSOR_VOUCHER_BYTES: usize = crate::cold_sign_wire::MAX_SPONSOR_
 /// Maximum UTF-8 byte length of a [`crate::rpc::NodeRpcResponse::Error`] message on the wire.
 pub const MAX_RPC_ERROR_MESSAGE_BYTES: usize = 256;
 
+/// Maximum serialized Merkle inclusion proof bytes carried inside
+/// [`crate::rpc::NodeRpcResponse::InspectResult`] (`9,216` bytes, covering the full
+/// `RadixAccountProof` maximum).
+pub const INSPECT_RESULT_MAX_PROOF_BYTES: usize = 9_216;
+
+const _: () = assert!(INSPECT_RESULT_MAX_PROOF_BYTES >= 9_216);
+
+/// Permanently reserved 1-byte escape prefix (`0xFF`) for future 2-byte little-endian extended
+/// [`crate::rpc::NodeRpcRequest`] tags (`[0xFF][ext_tag: u16 LE][payload...]`).
+///
+/// Tag `0xFF` MUST NEVER be assigned to a normal 1-byte request variant or retired tag; all
+/// existing 1-byte tags `0..=254` remain bit-for-bit unchanged.
+pub const RPC_REQUEST_TAG_EXTENDED: u8 = 0xFF;
+
+const _: () = assert!(RPC_REQUEST_TAG_EXTENDED == 0xFF);
+
+/// Parses a reserved extended-tag [`crate::rpc::NodeRpcRequest`] header
+/// (`[RPC_REQUEST_TAG_EXTENDED][ext_tag: u16 LE][payload...]`), returning
+/// `Some((ext_tag, payload))` when the prefix is `0xFF` and at least 3 bytes are present.
+#[inline]
+#[must_use]
+pub fn decode_extended_rpc_request_tag(bytes: &[u8]) -> Option<(u16, &[u8])> {
+    if bytes.first().copied() != Some(RPC_REQUEST_TAG_EXTENDED) {
+        return None;
+    }
+    let tag_bytes: [u8; 2] = bytes.get(1..3)?.try_into().ok()?;
+    let ext_tag = u16::from_le_bytes(tag_bytes);
+    Some((ext_tag, bytes.get(3..)?))
+}
+
 const _: () = assert!(MAX_HOLDER_SIGNAL_WIRE_BYTES <= crate::MAX_FRAGMENTED_PACKET_BYTES);
 
 const _: () = assert!(

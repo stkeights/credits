@@ -60,6 +60,16 @@ impl Amount {
         }
     }
 
+    /// Converts whole Credits (`1 XCR = 10^12 bits`) into an [`Amount`], returning `None` on
+    /// `u128` overflow.
+    ///
+    /// ```
+    /// use xcr_primitives::{Amount, BITS_PER_CREDIT};
+    ///
+    /// let one = Amount::from_credits(1).expect("1 XCR fits");
+    /// assert_eq!(one.bits(), BITS_PER_CREDIT);
+    /// assert!(Amount::from_credits(u128::MAX).is_none());
+    /// ```
     #[inline]
     pub const fn from_credits(credits: u128) -> Option<Self> {
         match credits.checked_mul(BITS_PER_CREDIT) {

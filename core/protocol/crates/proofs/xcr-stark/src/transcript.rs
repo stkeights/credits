@@ -68,30 +68,38 @@ impl Transcript {
     }
 
     /// A uniform base-field element (rejection sampling, so no modular bias).
-    pub fn draw_fp(&mut self) -> Fp {
+    pub(crate) fn draw_fp(&mut self) -> Fp {
         loop {
             let block = self.squeeze();
-            let v = u64::from_le_bytes(block[..8].try_into().unwrap());
+            let v = u64::from_le_bytes([
+                block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
+            ]);
             if v < P {
                 return Fp::new(v);
             }
         }
     }
 
-    pub fn draw_fp3(&mut self) -> Fp3 {
+    pub(crate) fn draw_fp3(&mut self) -> Fp3 {
         Fp3::new(self.draw_fp(), self.draw_fp(), self.draw_fp())
     }
 
     /// A uniform index below `bound` (a power of two).
-    pub fn draw_index(&mut self, bound: usize) -> usize {
+    pub(crate) fn draw_index(&mut self, bound: usize) -> usize {
         debug_assert!(bound.is_power_of_two());
         let block = self.squeeze();
-        (u64::from_le_bytes(block[..8].try_into().unwrap()) as usize) & (bound - 1)
+        (u64::from_le_bytes([
+            block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
+        ]) as usize)
+            & (bound - 1)
     }
 
     fn pow_ok(&self, nonce: u64, bits: u32) -> bool {
         let h = domain_hash("XCR.STARK.POW.V1", &[&self.state, &nonce.to_le_bytes()]);
-        let lead = u64::from_be_bytes(h.0[..8].try_into().unwrap()).leading_zeros();
+        let lead = u64::from_be_bytes([
+            h.0[0], h.0[1], h.0[2], h.0[3], h.0[4], h.0[5], h.0[6], h.0[7],
+        ])
+        .leading_zeros();
         lead >= bits
     }
 
@@ -105,6 +113,7 @@ impl Transcript {
         nonce
     }
 
+    #[must_use]
     pub fn check_pow(&mut self, nonce: u64, bits: u32) -> bool {
         let ok = self.pow_ok(nonce, bits);
         self.absorb(&nonce.to_le_bytes());
@@ -141,24 +150,29 @@ impl Transcript384 {
         block
     }
 
-    pub fn draw_fp(&mut self) -> Fp {
+    pub(crate) fn draw_fp(&mut self) -> Fp {
         loop {
             let block = self.squeeze();
-            let v = u64::from_le_bytes(block[..8].try_into().unwrap());
+            let v = u64::from_le_bytes([
+                block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
+            ]);
             if v < P {
                 return Fp::new(v);
             }
         }
     }
 
-    pub fn draw_fp3(&mut self) -> Fp3 {
+    pub(crate) fn draw_fp3(&mut self) -> Fp3 {
         Fp3::new(self.draw_fp(), self.draw_fp(), self.draw_fp())
     }
 
-    pub fn draw_index(&mut self, bound: usize) -> usize {
+    pub(crate) fn draw_index(&mut self, bound: usize) -> usize {
         debug_assert!(bound.is_power_of_two());
         let block = self.squeeze();
-        (u64::from_le_bytes(block[..8].try_into().unwrap()) as usize) & (bound - 1)
+        (u64::from_le_bytes([
+            block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
+        ]) as usize)
+            & (bound - 1)
     }
 
     fn pow_ok(&self, nonce: u64, bits: u32) -> bool {
@@ -166,7 +180,8 @@ impl Transcript384 {
             "XCR.STARK.POW.SHA3_384.V1",
             &[&self.state, &nonce.to_le_bytes()],
         );
-        let lead = u64::from_be_bytes(h[..8].try_into().unwrap()).leading_zeros();
+        let lead =
+            u64::from_be_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]).leading_zeros();
         lead >= bits
     }
 
@@ -176,6 +191,7 @@ impl Transcript384 {
         nonce
     }
 
+    #[must_use]
     pub fn check_pow(&mut self, nonce: u64, bits: u32) -> bool {
         let ok = self.pow_ok(nonce, bits);
         self.absorb(&nonce.to_le_bytes());

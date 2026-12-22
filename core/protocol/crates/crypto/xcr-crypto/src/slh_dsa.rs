@@ -156,14 +156,28 @@ pub struct SlhDsaParams {
 
 /// Enumerated FIPS 205 SLH-DSA-SHAKE parameter sets supported by `xcr-crypto`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum SlhDsaParamSet {
     /// NIST Category 1 compact signatures (`SLH-DSA-SHAKE-128s`, `n = 16`, `sig = 7,856 B`).
-    Shake128s,
+    Shake128s = 0,
     /// NIST Category 1 fast signing (`SLH-DSA-SHAKE-128f`, `n = 16`, `sig = 17,088 B`).
-    Shake128f,
+    Shake128f = 1,
     /// NIST Category 5 compact signatures (`SLH-DSA-SHAKE-256s`, `n = 32`, `sig = 29,792 B`).
-    Shake256s,
+    Shake256s = 2,
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<SlhDsaParamSet>() == 1);
+    assert!(SLH_DSA_PK_BYTES == 32);
+    assert!(SLH_DSA_SK_BYTES == 64);
+    assert!(SLH_DSA_SEED_BYTES == 48);
+    assert!(SLH_DSA_SHAKE_128S_SIG_BYTES == 7_856);
+    assert!(SLH_DSA_SHAKE_128F_SIG_BYTES == 17_088);
+    assert!(SLH_DSA_256S_PK_BYTES == 64);
+    assert!(SLH_DSA_256S_SK_BYTES == 128);
+    assert!(SLH_DSA_256S_SEED_BYTES == 96);
+    assert!(SLH_DSA_SHAKE_256S_SIG_BYTES == 29_792);
+};
 
 impl SlhDsaParamSet {
     /// Returns the validated FIPS 205 [`SlhDsaParams`] descriptor for this parameter set.
@@ -365,6 +379,8 @@ pub const SLH_DSA_SHAKE_256S: SlhDsaParams = SlhDsaParams::SHAKE_256S;
 pub enum SlhDsaError {
     /// Context string exceeds [`SLH_DSA_MAX_CONTEXT_BYTES`] (255 bytes).
     ContextTooLong,
+    /// Parameter set `n` does not match the fixed-width key type (`n = 16` vs `n = 32`).
+    InvalidParamSet,
 }
 
 impl fmt::Display for SlhDsaError {
@@ -376,6 +392,9 @@ impl fmt::Display for SlhDsaError {
                     "SLH-DSA context exceeds {SLH_DSA_MAX_CONTEXT_BYTES} bytes"
                 )
             }
+            Self::InvalidParamSet => f.write_str(
+                "SLH-DSA parameter set n does not match this key type (use SlhDsa256sSecretKey for SHAKE-256s)",
+            ),
         }
     }
 }
@@ -444,10 +463,16 @@ impl fmt::Debug for SlhDsaSecretKey {
 }
 
 impl SlhDsaSecretKey {
-    /// Generates a deterministic SLH-DSA keypair from a 48-byte seed
-    /// (`SK.seed || SK.prf || PK.seed`).
-    #[must_use]
-    pub fn keygen_from_seed(params: SlhDsaParams, mut seed: [u8; SLH_DSA_SEED_BYTES]) -> Self {
+    /// Fallible deterministic SLH-DSA (`n = 16`) key generation from a 48-byte seed, returning
+    /// [`SlhDsaError::InvalidParamSet`] if `params.n != SLH_DSA_N`.
+    pub fn try_keygen_from_seed(
+        params: SlhDsaParams,
+        mut seed: [u8; SLH_DSA_SEED_BYTES],
+    ) -> Result<Self, SlhDsaError> {
+        if params.n != SLH_DSA_N {
+            zeroize_bytes(&mut seed);
+            return Err(SlhDsaError::InvalidParamSet);
+        }
         let mut sk_seed = [0u8; SLH_DSA_N];
         let mut sk_prf = [0u8; SLH_DSA_N];
         let mut pk_seed = [0u8; SLH_DSA_N];
@@ -456,11 +481,34 @@ impl SlhDsaSecretKey {
         pk_seed.copy_from_slice(&seed[32..48]);
         zeroize_bytes(&mut seed);
 
-        let (sk, _pk) = slh_keygen_internal(params, &sk_seed, &sk_prf, &pk_seed);
+        let (sk, _pk) = try_slh_keygen_internal(params, &sk_seed, &sk_prf, &pk_seed)?;
         zeroize_bytes(&mut sk_seed);
         zeroize_bytes(&mut sk_prf);
         zeroize_bytes(&mut pk_seed);
-        Self { params, bytes: sk }
+        Ok(Self { params, bytes: sk })
+    }
+
+    /// Generates a deterministic SLH-DSA keypair from a 48-byte seed
+    /// (`SK.seed || SK.prf || PK.seed`).
+    #[must_use]
+    pub fn keygen_from_seed(params: SlhDsaParams, seed: [u8; SLH_DSA_SEED_BYTES]) -> Self {
+        #[allow(clippy::expect_used)]
+        // FAIL-CLOSED: infallible-signature public API; fallible callers use try_keygen_from_seed.
+        Self::try_keygen_from_seed(params, seed)
+            .expect("SlhDsaSecretKey requires n=16 params; use SlhDsa256sSecretKey for SHAKE-256s")
+    }
+
+    /// Fallibly wraps a raw 64-byte secret key (`SK.seed || SK.prf || PK.seed || PK.root`),
+    /// returning [`SlhDsaError::InvalidParamSet`] if `params.n != SLH_DSA_N`.
+    #[inline]
+    pub const fn try_from_bytes(
+        params: SlhDsaParams,
+        bytes: [u8; SLH_DSA_SK_BYTES],
+    ) -> Result<Self, SlhDsaError> {
+        if params.n != SLH_DSA_N {
+            return Err(SlhDsaError::InvalidParamSet);
+        }
+        Ok(Self { params, bytes })
     }
 
     /// Wraps a raw 64-byte secret key (`SK.seed || SK.prf || PK.seed || PK.root`).
@@ -508,10 +556,9 @@ impl SlhDsaSecretKey {
         if ctx.len() > SLH_DSA_MAX_CONTEXT_BYTES {
             return Err(SlhDsaError::ContextTooLong);
         }
-        assert_eq!(
-            self.params.n, SLH_DSA_N,
-            "SlhDsaSecretKey only supports n=16 params; use SlhDsa256sSecretKey for SHAKE-256s"
-        );
+        if self.params.n != SLH_DSA_N {
+            return Err(SlhDsaError::InvalidParamSet);
+        }
         let header = [0x00u8, ctx.len() as u8];
         Ok(slh_sign_internal_parts_const::<SLH_DSA_N>(
             self.params,
@@ -724,18 +771,17 @@ pub fn verify_any(params: SlhDsaParams, pk: &[u8], msg: &[u8], ctx: &[u8], sig: 
     }
 }
 
-/// FIPS 205 Algorithm 18 for `n = 16`: `slh_keygen_internal(SK.seed, SK.prf, PK.seed) -> (SK, PK)`.
-#[must_use]
-pub fn slh_keygen_internal(
+/// Fallible FIPS 205 Algorithm 18 for `n = 16`: returns [`SlhDsaError::InvalidParamSet`] if
+/// `params.n != SLH_DSA_N`.
+pub(crate) fn try_slh_keygen_internal(
     params: SlhDsaParams,
     sk_seed: &[u8; SLH_DSA_N],
     sk_prf: &[u8; SLH_DSA_N],
     pk_seed: &[u8; SLH_DSA_N],
-) -> ([u8; SLH_DSA_SK_BYTES], [u8; SLH_DSA_PK_BYTES]) {
-    assert_eq!(
-        params.n, SLH_DSA_N,
-        "slh_keygen_internal requires n=16 params; use slh_256s_keygen_internal for SHAKE-256s"
-    );
+) -> Result<([u8; SLH_DSA_SK_BYTES], [u8; SLH_DSA_PK_BYTES]), SlhDsaError> {
+    if params.n != SLH_DSA_N {
+        return Err(SlhDsaError::InvalidParamSet);
+    }
     let pk_root = slh_keygen_root::<SLH_DSA_N>(params, sk_seed, pk_seed);
 
     let mut sk = [0u8; SLH_DSA_SK_BYTES];
@@ -747,11 +793,32 @@ pub fn slh_keygen_internal(
     let mut pk = [0u8; SLH_DSA_PK_BYTES];
     pk[0..16].copy_from_slice(pk_seed);
     pk[16..32].copy_from_slice(&pk_root);
-    (sk, pk)
+    Ok((sk, pk))
+}
+
+/// FIPS 205 Algorithm 18 for `n = 16`: `slh_keygen_internal(SK.seed, SK.prf, PK.seed) -> (SK, PK)`.
+///
+/// **NIST ACVP KAT hook only:** production callers MUST use [`SlhDsaSecretKey::keygen_from_seed`].
+#[doc(hidden)]
+#[must_use]
+pub fn slh_keygen_internal(
+    params: SlhDsaParams,
+    sk_seed: &[u8; SLH_DSA_N],
+    sk_prf: &[u8; SLH_DSA_N],
+    pk_seed: &[u8; SLH_DSA_N],
+) -> ([u8; SLH_DSA_SK_BYTES], [u8; SLH_DSA_PK_BYTES]) {
+    #[allow(clippy::expect_used)]
+    // FAIL-CLOSED: NIST ACVP KAT hook; fallible callers use try_slh_keygen_internal.
+    try_slh_keygen_internal(params, sk_seed, sk_prf, pk_seed).expect(
+        "slh_keygen_internal requires n=16 params; use slh_256s_keygen_internal for SHAKE-256s",
+    )
 }
 
 /// FIPS 205 Algorithm 18 for `SLH-DSA-SHAKE-256s` (`n = 32`):
 /// `slh_256s_keygen_internal(SK.seed, SK.prf, PK.seed) -> (SK, PK)`.
+///
+/// **NIST ACVP KAT hook only:** production callers MUST use [`SlhDsa256sSecretKey::keygen_from_seed`].
+#[doc(hidden)]
 #[must_use]
 pub fn slh_256s_keygen_internal(
     sk_seed: &[u8; SLH_DSA_256S_N],
@@ -782,9 +849,30 @@ fn slh_keygen_root<const N: usize>(
     xmss_node::<N>(sk_seed, 0, params.hp as u32, pk_seed, &mut adrs)
 }
 
+/// Fallible FIPS 205 Algorithm 19 (`n = 16`): returns [`SlhDsaError::InvalidParamSet`] if
+/// `params.n != SLH_DSA_N`.
+pub(crate) fn try_slh_sign_internal(
+    params: SlhDsaParams,
+    msg: &[u8],
+    sk: &[u8; SLH_DSA_SK_BYTES],
+    addrnd: Option<[u8; SLH_DSA_N]>,
+) -> Result<Vec<u8>, SlhDsaError> {
+    if params.n != SLH_DSA_N {
+        return Err(SlhDsaError::InvalidParamSet);
+    }
+    Ok(slh_sign_internal_parts_const::<SLH_DSA_N>(
+        params,
+        &[msg],
+        sk,
+        addrnd,
+    ))
+}
+
 /// FIPS 205 Algorithm 19 (`n = 16`): `slh_sign_internal(M, SK, addrnd) -> SIG`.
 ///
-/// If `addrnd` is `None`, deterministic signing uses `opt_rand = PK.seed`.
+/// **NIST ACVP KAT hook only:** bypasses FIPS 205 pure-mode context framing. Production callers
+/// MUST use [`SlhDsaSecretKey::sign`].
+#[doc(hidden)]
 #[must_use]
 pub fn slh_sign_internal(
     params: SlhDsaParams,
@@ -792,15 +880,18 @@ pub fn slh_sign_internal(
     sk: &[u8; SLH_DSA_SK_BYTES],
     addrnd: Option<[u8; SLH_DSA_N]>,
 ) -> Vec<u8> {
-    assert_eq!(
-        params.n, SLH_DSA_N,
-        "slh_sign_internal requires n=16 params; use slh_256s_sign_internal for SHAKE-256s"
-    );
-    slh_sign_internal_parts_const::<SLH_DSA_N>(params, &[msg], sk, addrnd)
+    #[allow(clippy::expect_used)]
+    // FAIL-CLOSED: NIST ACVP KAT hook; fallible callers use try_slh_sign_internal.
+    try_slh_sign_internal(params, msg, sk, addrnd)
+        .expect("slh_sign_internal requires n=16 params; use slh_256s_sign_internal for SHAKE-256s")
 }
 
 /// FIPS 205 Algorithm 19 for `SLH-DSA-SHAKE-256s` (`n = 32`):
 /// `slh_256s_sign_internal(M, SK, addrnd) -> SIG`.
+///
+/// **NIST ACVP KAT hook only:** bypasses FIPS 205 pure-mode context framing. Production callers
+/// MUST use [`SlhDsa256sSecretKey::sign`].
+#[doc(hidden)]
 #[must_use]
 pub fn slh_256s_sign_internal(
     msg: &[u8],
@@ -869,6 +960,10 @@ fn slh_sign_internal_parts_const<const N: usize>(
 }
 
 /// FIPS 205 Algorithm 20 (`n = 16`): `slh_verify_internal(M, SIG, PK) -> bool`.
+///
+/// **NIST ACVP KAT hook only:** bypasses FIPS 205 pure-mode context framing. Production callers
+/// MUST use [`verify`] or [`verify_any`].
+#[doc(hidden)]
 #[must_use]
 pub fn slh_verify_internal(
     params: SlhDsaParams,
@@ -884,6 +979,10 @@ pub fn slh_verify_internal(
 
 /// FIPS 205 Algorithm 20 for `SLH-DSA-SHAKE-256s` (`n = 32`):
 /// `slh_256s_verify_internal(M, SIG, PK) -> bool`.
+///
+/// **NIST ACVP KAT hook only:** bypasses FIPS 205 pure-mode context framing. Production callers
+/// MUST use [`verify_256s`] or [`verify_any`].
+#[doc(hidden)]
 #[must_use]
 pub fn slh_256s_verify_internal(msg: &[u8], sig: &[u8], pk: &[u8; SLH_DSA_256S_PK_BYTES]) -> bool {
     slh_verify_internal_parts_const::<SLH_DSA_256S_N>(SlhDsaParams::SHAKE_256S, &[msg], sig, pk)

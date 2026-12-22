@@ -36,6 +36,8 @@
 //! encoding with real ML-KEM ciphertexts and hybrid claim signatures, and checks that wrong-size
 //! ciphertexts are refused.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use xcr_crypto::{
     MAX_STEALTH_OUT_CIPHERTEXT_BYTES, PublicKey, SignatureScheme, StealthKeypair,
     derive_stealth_output,
@@ -44,8 +46,11 @@ use xcr_primitives::{Address, Amount, Hash32};
 use xcr_wire_protocol::p2p::P2pMessage;
 use xcr_wire_protocol::rpc::{
     MAX_STEALTH_CLAIM_V3_BYTES, MAX_STEALTH_MEMO_V3_BYTES, MAX_STEALTH_OUTPUT_V3_BYTES,
-    MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE, NodeRpcRequest, NodeRpcResponse, StealthOutputWire,
-    clamp_stealth_outputs_since_max_items,
+    NodeRpcRequest, NodeRpcResponse,
+};
+#[cfg(feature = "release-suite")]
+use xcr_wire_protocol::rpc::{
+    MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE, StealthOutputWire, clamp_stealth_outputs_since_max_items,
 };
 
 #[allow(clippy::type_complexity)]
@@ -371,6 +376,7 @@ fn rpc_stealth_v3_round_trip_and_hostile_bounds() {
     assert_eq!(NodeRpcResponse::decode(&bad_out_ct), None);
 }
 
+#[cfg(feature = "release-suite")]
 #[test]
 fn rpc_stealth_outputs_since_round_trip_bounds_and_hostile_fuzz() {
     use xcr_wire_protocol::wire_test_kit::{

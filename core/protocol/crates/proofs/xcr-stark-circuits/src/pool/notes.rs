@@ -176,6 +176,8 @@ pub fn nullifier(cm: &Digest, nk: &[Fp; 4], position: u32) -> Digest {
 /// # Panics
 /// If `era > MAX_NOTE_ERA` (the pool never creates such an era).
 pub fn nullifier_in_era(cm: &Digest, nk: &[Fp; 4], era: u32, index: u32) -> Digest {
+    #[allow(clippy::expect_used)]
+    // FAIL-CLOSED: infallible-signature public API; fallible callers use nullifier_global.
     let domain = nullifier_domain(global_position(era, index)).expect("note era out of range");
     rpo::merge_in_domain(cm, nk, domain)
 }
@@ -195,7 +197,20 @@ pub fn nullifier_global(cm: &Digest, nk: &[Fp; 4], global_position: u64) -> Opti
 /// Phase-2 scripted spends (`[0; 32]` = standard owner-spend). `diversifier` records the 16-byte
 /// receiving address diversifier (`[0; 16]` for canonical base addresses) so spend, sweep,
 /// clean-origin, holder-signal, and viewing-key paths handle diversified notes seamlessly.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Implements redacted [`core::fmt::Debug`] (hiding blinding trapdoor `r` and plaintext `memo`)
+/// and [`Drop`] volatile zeroization of `r` and `memo`.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_stark_circuits::pool::{SpendingKey, create_note};
+///
+/// let sk = SpendingKey::from_seed(&[0x07; 32]);
+/// let (note, enc) = create_note(&sk.address(), 500, b"invoice-9", &[0x08; 32]).unwrap();
+/// assert_eq!(sk.incoming_viewing_key().decrypt(&enc), Some(note));
+/// ```
+#[derive(Clone, PartialEq, Eq)]
 pub struct Note {
     pub owner: Digest,
     pub value: u64,
@@ -204,6 +219,27 @@ pub struct Note {
     pub asset_id: [u8; 32],
     pub script_root: [u8; 32],
     pub diversifier: [u8; DIVERSIFIER_BYTES],
+}
+
+impl core::fmt::Debug for Note {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Note")
+            .field("owner", &self.owner)
+            .field("value", &self.value)
+            .field("r", &"[REDACTED]")
+            .field("memo", &"[REDACTED]")
+            .field("asset_id", &self.asset_id)
+            .field("script_root", &self.script_root)
+            .field("diversifier", &self.diversifier)
+            .finish()
+    }
+}
+
+impl Drop for Note {
+    fn drop(&mut self) {
+        xcr_crypto::zeroize_slice(&mut self.r);
+        xcr_crypto::zeroize_vec(&mut self.memo);
+    }
 }
 
 impl Note {
@@ -618,13 +654,17 @@ pub(super) fn encode_note_plaintext(note: &Note) -> Vec<u8> {
         plain[8 + i * 8..16 + i * 8].copy_from_slice(&x.value().to_le_bytes());
     }
     if note.asset_id == NATIVE_ASSET_ID {
-        plain[32..34].copy_from_slice(&(note.memo.len() as u16).to_le_bytes());
-        plain[34..34 + note.memo.len()].copy_from_slice(&note.memo);
+        let memo_len = note.memo.len().min(MAX_MEMO_BYTES);
+        let len_u16 = u16::try_from(memo_len).unwrap_or(MAX_MEMO_BYTES as u16);
+        plain[32..34].copy_from_slice(&len_u16.to_le_bytes());
+        plain[34..34 + memo_len].copy_from_slice(&note.memo[..memo_len]);
     } else {
-        let meta = (note.memo.len() as u16) | NOTE_PLAIN_FLAG_ASSET;
+        let memo_len = note.memo.len().min(MAX_ASSET_MEMO_BYTES);
+        let meta =
+            u16::try_from(memo_len).unwrap_or(MAX_ASSET_MEMO_BYTES as u16) | NOTE_PLAIN_FLAG_ASSET;
         plain[32..34].copy_from_slice(&meta.to_le_bytes());
         plain[34..66].copy_from_slice(&note.asset_id);
-        plain[66..66 + note.memo.len()].copy_from_slice(&note.memo);
+        plain[66..66 + memo_len].copy_from_slice(&note.memo[..memo_len]);
     }
     plain
 }
@@ -1093,5 +1133,23 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn note_debug_redacts_blinding_trapdoor_and_memo() {
+        let note = Note::new_asset(
+            777,
+            [Fp::new(1); 4],
+            [Fp::new(987_654_321), Fp::new(123_456_789), Fp::new(555_666)],
+            Hash32::ZERO,
+            b"super-secret-payroll-memo".to_vec(),
+        );
+        let dbg = alloc::format!("{note:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("987654321"));
+        assert!(!dbg.contains("123456789"));
+        assert!(!dbg.contains("555666"));
+        assert!(!dbg.contains("super-secret-payroll-memo"));
+        drop(note);
     }
 }

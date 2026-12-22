@@ -84,6 +84,7 @@ pub fn sign_self_contained(kp: &mut Keypair, message: &[u8]) -> Vec<u8> {
 ///
 /// Stateless: valid if the account has not rotated its key. A node checks through the
 /// ledger with [`verify_address_sig_in`] (`docs/KEY_ROTATION_PLAN.md` §4, problem 1).
+#[must_use]
 pub fn verify_address_sig(
     pubkey: &PublicKey,
     owner: &Address,
@@ -101,6 +102,7 @@ pub fn verify_address_sig(
 
 /// [`verify_address_sig`] as the ledger `keys` says: `pubkey` must be the key that may act for
 /// `owner` now ([`crate::key_rotation::authorised_spend_key`]).
+#[must_use]
 pub fn verify_address_sig_in(
     keys: &dyn crate::key_rotation::AccountKeys,
     pubkey: &PublicKey,

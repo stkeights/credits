@@ -114,8 +114,11 @@ impl TransportLocator {
                 if endpoint_id.is_empty() || endpoint_id.len() > MAX_DTN_ENDPOINT_LEN {
                     return false;
                 }
+                let Ok(ep_len) = u8::try_from(endpoint_id.len()) else {
+                    return false;
+                };
                 out.push(6);
-                out.push(endpoint_id.len() as u8);
+                out.push(ep_len);
                 out.extend_from_slice(endpoint_id.as_bytes());
                 out.extend_from_slice(&one_way_light_secs.to_le_bytes());
             }
@@ -206,9 +209,10 @@ impl MultiTransportPeerRecord {
         if self.locators.is_empty() || self.locators.len() > MAX_LOCATORS_PER_PEER {
             return None;
         }
+        let count = u8::try_from(self.locators.len()).ok()?;
         let mut out = Vec::with_capacity(33 + self.locators.len() * 20);
         out.extend_from_slice(self.node_address.as_bytes());
-        out.push(self.locators.len() as u8);
+        out.push(count);
         for loc in &self.locators {
             if !loc.encode_into(&mut out) {
                 return None;
@@ -356,6 +360,13 @@ pub const RADIO_FRAG_MAGIC: [u8; 4] = *b"XRF1";
 pub const RADIO_FRAG_HEADER_LEN: usize = 4 + 8 + 1 + 1;
 /// Hard cap on fragments per radio message.
 pub const MAX_RADIO_FRAGMENTS: usize = 32;
+/// Hard cap on the payload chunk carried inside one `XRF1` radio fragment
+/// (`MAX_KISS_DECODED_BYTES - RADIO_FRAG_HEADER_LEN = 1,486` bytes, accommodating LoRa `222 B`,
+/// BLE `244 B`, overlay `1,200 B`, and full Ethernet-MTU KISS frames).
+pub const MAX_RADIO_FRAGMENT_BYTES: usize = MAX_KISS_DECODED_BYTES - RADIO_FRAG_HEADER_LEN;
+
+const _: () = assert!(RADIO_FRAG_HEADER_LEN == 14);
+const _: () = assert!(MAX_RADIO_FRAGMENT_BYTES == 1_486);
 
 /// Binary magic for persistent Delay-Tolerant Network bundle files (`*.xdtn`).
 pub const DTN_BUNDLE_MAGIC: [u8; 4] = *b"XDTN";
@@ -483,10 +494,11 @@ pub fn encode_overlay_bridge_packet(
     if frame.is_empty() || frame.len() > OVERLAY_MTU {
         return None;
     }
+    let frame_len = u16::try_from(frame.len()).ok()?;
     let mut packet = Vec::with_capacity(OVERLAY_BRIDGE_HEADER_LEN + frame.len());
     packet.extend_from_slice(dest_pk);
     packet.extend_from_slice(src_pk);
-    packet.extend_from_slice(&(frame.len() as u16).to_le_bytes());
+    packet.extend_from_slice(&frame_len.to_le_bytes());
     packet.extend_from_slice(frame);
     Some(packet)
 }
@@ -509,6 +521,18 @@ pub fn decode_overlay_bridge_packet(raw: &[u8]) -> Option<([u8; 32], [u8; 32], &
 }
 
 /// Keyed-MAC authenticated link frame (`XAL1`) shared across Overlay, LoRa, BLE, and DTN links.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_wire_protocol::alt_wire::{AltLinkEnvelope, TransportLocator};
+///
+/// let src = TransportLocator::SubGhzLoRa { freq_khz: 915_000, slot: 1 };
+/// let key = [0x42u8; 32];
+/// let sealed = AltLinkEnvelope::seal_payload(&src, &key, b"xcr-radio").unwrap();
+/// let opened = AltLinkEnvelope::open(&sealed, &key).unwrap();
+/// assert_eq!(opened.payload, b"xcr-radio");
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AltLinkEnvelope {
     pub source: TransportLocator,
@@ -526,11 +550,10 @@ impl AltLinkEnvelope {
                 return None;
             }
         }
-        self.seal_unchecked_commit(link_key)
+        self.seal_inner(link_key)
     }
 
-    /// Seals an envelope without validating `LocalityBridgeCommit` conservation (for negative tests).
-    pub fn seal_unchecked_commit(&self, link_key: &[u8; 32]) -> Option<Vec<u8>> {
+    fn seal_inner(&self, link_key: &[u8; 32]) -> Option<Vec<u8>> {
         if !is_non_ip_locator(&self.source)
             || self.payload.is_empty()
             || self.payload.len() > MAX_ALT_ENVELOPE_PAYLOAD
@@ -549,6 +572,12 @@ impl AltLinkEnvelope {
         let mac = compute_alt_link_mac(link_key, &frame);
         frame.extend_from_slice(&mac);
         Some(frame)
+    }
+
+    /// Seals an envelope without validating `LocalityBridgeCommit` conservation (for negative tests).
+    #[cfg(any(test, feature = "release-suite"))]
+    pub fn seal_unchecked_commit(&self, link_key: &[u8; 32]) -> Option<Vec<u8>> {
+        self.seal_inner(link_key)
     }
 
     pub fn seal_payload(
@@ -692,9 +721,26 @@ pub fn encode_radio_fragment(message_id: u64, index: u8, count: u8, chunk: &[u8]
     out
 }
 
-/// Decodes and validates one `XRF1` fragment body.
+/// Decodes and validates one `XRF1` fragment body, enforcing
+/// `1..=MAX_RADIO_FRAGMENT_BYTES` on the chunk payload.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_wire_protocol::alt_wire::{decode_radio_fragment, encode_radio_fragment};
+///
+/// let wire = encode_radio_fragment(7, 0, 2, b"chunk-0");
+/// let frag = decode_radio_fragment(&wire).unwrap();
+/// assert_eq!((frag.message_id, frag.index, frag.count), (7, 0, 2));
+/// assert_eq!(frag.chunk, b"chunk-0");
+/// ```
+#[must_use]
 pub fn decode_radio_fragment(bytes: &[u8]) -> Option<RadioFragment> {
-    if bytes.len() <= RADIO_FRAG_HEADER_LEN || bytes[..4] != RADIO_FRAG_MAGIC {
+    let chunk = bytes.get(RADIO_FRAG_HEADER_LEN..)?;
+    if chunk.is_empty()
+        || chunk.len() > MAX_RADIO_FRAGMENT_BYTES
+        || bytes.get(0..4)? != RADIO_FRAG_MAGIC
+    {
         return None;
     }
     let message_id = u64::from_le_bytes(bytes.get(4..12)?.try_into().ok()?);
@@ -708,7 +754,7 @@ pub fn decode_radio_fragment(bytes: &[u8]) -> Option<RadioFragment> {
         message_id,
         index,
         count,
-        chunk: bytes[RADIO_FRAG_HEADER_LEN..].to_vec(),
+        chunk: chunk.to_vec(),
     })
 }
 
@@ -764,7 +810,8 @@ pub fn fragment_for_radio(
     let max_chunk = mtu
         .checked_sub(overhead)
         .filter(|&n| n > 0)
-        .ok_or(RadioFragmentError::MtuTooSmall)?;
+        .ok_or(RadioFragmentError::MtuTooSmall)?
+        .min(MAX_RADIO_FRAGMENT_BYTES);
     let count = frame.len().div_ceil(max_chunk);
     if count > MAX_RADIO_FRAGMENTS {
         return Err(RadioFragmentError::TooManyFragments {
@@ -1007,18 +1054,21 @@ impl DtnBundle {
             + 4
             + 4
             + self.envelope_bytes.len();
+        let src_len = u8::try_from(self.source_endpoint.len()).ok()?;
+        let dst_len = u8::try_from(self.dest_endpoint.len()).ok()?;
+        let env_len = u32::try_from(self.envelope_bytes.len()).ok()?;
         let mut out = Vec::with_capacity(cap);
         out.extend_from_slice(&DTN_BUNDLE_MAGIC);
         out.push(DTN_BUNDLE_VERSION);
         out.extend_from_slice(self.bundle_id.as_bytes());
-        out.push(self.source_endpoint.len() as u8);
+        out.push(src_len);
         out.extend_from_slice(self.source_endpoint.as_bytes());
-        out.push(self.dest_endpoint.len() as u8);
+        out.push(dst_len);
         out.extend_from_slice(self.dest_endpoint.as_bytes());
         out.extend_from_slice(&self.created_unix.to_le_bytes());
         out.extend_from_slice(&self.ttl_secs.to_le_bytes());
         out.extend_from_slice(&self.one_way_light_secs.to_le_bytes());
-        out.extend_from_slice(&(self.envelope_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&env_len.to_le_bytes());
         out.extend_from_slice(&self.envelope_bytes);
         Some(out)
     }
@@ -1451,5 +1501,21 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn decode_radio_fragment_enforces_max_chunk_bytes_cap() {
+        let exact = encode_radio_fragment(0x1234, 0, 2, &vec![0x55; MAX_RADIO_FRAGMENT_BYTES]);
+        let decoded = decode_radio_fragment(&exact).expect("exact cap must decode");
+        assert_eq!(decoded.chunk.len(), MAX_RADIO_FRAGMENT_BYTES);
+
+        let over = encode_radio_fragment(0x1234, 0, 2, &vec![0x55; MAX_RADIO_FRAGMENT_BYTES + 1]);
+        assert!(
+            decode_radio_fragment(&over).is_none(),
+            "radio fragment exceeding MAX_RADIO_FRAGMENT_BYTES must be rejected"
+        );
+
+        let empty = encode_radio_fragment(0x1234, 0, 2, &[]);
+        assert!(decode_radio_fragment(&empty).is_none());
     }
 }

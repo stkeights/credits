@@ -81,7 +81,11 @@ pub fn action(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if !ctx.polls_enabled {
         return reject(state, *tx_id, POLLS_NOT_ON_THIS_NETWORK);
@@ -248,7 +252,11 @@ pub fn action(
 /// maps keep this crate free of a randomly seeded hasher.
 pub fn summary(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     let NodeRpcRequest::GetPollSummary = req else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if !ctx.polls_enabled {
         return Outcome::Answer(NodeRpcResponse::PollSnapshot {

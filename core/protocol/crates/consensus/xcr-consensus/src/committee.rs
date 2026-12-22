@@ -235,13 +235,13 @@ struct WeightFenwick {
 impl WeightFenwick {
     fn new(weights: &[u64]) -> Self {
         let n = weights.len();
-        let mut tree = vec![0u128; n + 1];
+        let mut tree = vec![0u128; n.saturating_add(1)];
         for (i, &w) in weights.iter().enumerate() {
             let idx = i + 1;
-            tree[idx] += u128::from(w);
-            let parent = idx + idx.isolate_lowest_one();
+            tree[idx] = tree[idx].saturating_add(u128::from(w));
+            let parent = idx.saturating_add(idx.isolate_lowest_one());
             if parent <= n {
-                tree[parent] += tree[idx];
+                tree[parent] = tree[parent].saturating_add(tree[idx]);
             }
         }
         let highest_bit = if n == 0 {
@@ -253,28 +253,32 @@ impl WeightFenwick {
     }
 
     fn sub(&mut self, index: usize, delta: u128) {
-        let n = self.tree.len() - 1;
-        let mut idx = index + 1;
+        let n = self.tree.len().saturating_sub(1);
+        let mut idx = index.saturating_add(1);
         while idx <= n {
             self.tree[idx] = self.tree[idx].saturating_sub(delta);
-            idx += idx.isolate_lowest_one();
+            let step = idx.isolate_lowest_one();
+            if step == 0 {
+                break;
+            }
+            idx = idx.saturating_add(step);
         }
     }
 
     /// Returns the smallest 0-based index `i` whose prefix sum `sum(0..=i) > target`.
     fn find_by_prefix(&self, mut target: u128) -> usize {
-        let n = self.tree.len() - 1;
+        let n = self.tree.len().saturating_sub(1);
         let mut idx = 0usize;
         let mut bit = self.highest_bit;
         while bit > 0 {
-            let next = idx + bit;
+            let next = idx.saturating_add(bit);
             if next <= n && self.tree[next] <= target {
-                target -= self.tree[next];
+                target = target.saturating_sub(self.tree[next]);
                 idx = next;
             }
             bit >>= 1;
         }
-        idx.min(n - 1)
+        idx.min(n.saturating_sub(1))
     }
 }
 
@@ -305,7 +309,8 @@ fn draw_committee(
     let mut fenwick = WeightFenwick::new(&weights);
     let mut slots: Vec<Option<QuorumMember>> = candidates.into_iter().map(Some).collect();
     let mut chosen = Vec::with_capacity(max_members);
-    for round in 0..max_members as u32 {
+    let draw_rounds = u32::try_from(max_members).unwrap_or(u32::MAX);
+    for round in 0..draw_rounds {
         if remaining == 0 {
             break;
         }
@@ -317,13 +322,15 @@ fn draw_committee(
                 &round.to_le_bytes(),
             ],
         );
-        let draw = u128::from_le_bytes(h.as_bytes()[..16].try_into().expect("16 bytes"));
+        let mut draw_bytes = [0u8; 16];
+        draw_bytes.copy_from_slice(&h.as_bytes()[..16]);
+        let draw = u128::from_le_bytes(draw_bytes);
         let target = draw % remaining;
         let pick = fenwick.find_by_prefix(target);
         if let Some(member) = slots[pick].take() {
             let w = u128::from(member.weight);
             fenwick.sub(pick, w);
-            remaining -= w;
+            remaining = remaining.saturating_sub(w);
             chosen.push(member);
         }
     }
@@ -409,7 +416,7 @@ impl QuorumCommittee {
             }
         }
         let total_weight = u64::try_from(total_weight_u128).unwrap_or(u64::MAX);
-        let threshold_u128 = (total_weight_u128 * 2) / 3 + 1;
+        let threshold_u128 = (total_weight_u128.saturating_mul(2) / 3).saturating_add(1);
         let quorum_latency_ms = if members.is_empty() {
             0
         } else {
@@ -540,7 +547,7 @@ impl QuorumCommittee {
         settlement: &EpochSettlement,
         directory: &[(Address, PublicKey, u16)],
     ) -> Self {
-        let mut payout_bytes = Vec::with_capacity(settlement.payouts.len() * 40);
+        let mut payout_bytes = Vec::with_capacity(settlement.payouts.len().saturating_mul(40));
         for (addr, _, weight) in &settlement.payouts {
             payout_bytes.extend_from_slice(addr.as_bytes());
             payout_bytes.extend_from_slice(&weight.to_le_bytes());
@@ -562,7 +569,7 @@ impl QuorumCommittee {
     ) -> Self {
         let mut settlement = dag.settle_epoch(Amount::ZERO);
         settlement.payouts.retain(|(_, _, w)| *w > 0);
-        let mut payout_bytes = Vec::with_capacity(settlement.payouts.len() * 40);
+        let mut payout_bytes = Vec::with_capacity(settlement.payouts.len().saturating_mul(40));
         for (addr, _, weight) in &settlement.payouts {
             payout_bytes.extend_from_slice(addr.as_bytes());
             payout_bytes.extend_from_slice(&weight.to_le_bytes());
@@ -750,7 +757,7 @@ impl QuorumCommittee {
                     cold.push(m);
                 }
             }
-            let total_active = warm.len() + cold.len();
+            let total_active = warm.len().saturating_add(cold.len());
             if warm.len() >= cap.min(total_active) && !warm.is_empty() {
                 (warm, cold)
             } else {
@@ -762,7 +769,7 @@ impl QuorumCommittee {
             (all_candidates, Vec::new())
         };
 
-        let keep_limit = (cap * 2) / 3;
+        let keep_limit = cap.saturating_mul(2) / 3;
         let mut selected = Vec::with_capacity(cap);
         let mut challengers = pool;
         let mut non_mining_incumbent_addrs: BTreeSet<Address> = BTreeSet::new();
@@ -1032,7 +1039,7 @@ impl QuorumCommittee {
     /// Byzantine fault-tolerant quorum threshold in `u128`: `floor(2 * W / 3) + 1`.
     #[inline]
     pub const fn quorum_threshold_u128(&self) -> u128 {
-        (self.total_weight_u128 * 2) / 3 + 1
+        (self.total_weight_u128.saturating_mul(2) / 3).saturating_add(1)
     }
 
     /// Byzantine fault-tolerant quorum threshold: `floor(2 * W / 3) + 1`, computed in `u128`
@@ -1050,7 +1057,7 @@ impl QuorumCommittee {
     /// Optimistic 1-RTT fast-finality threshold in `u128` (`C-01`): `floor(5 * W / 6) + 1`.
     #[inline]
     pub const fn optimistic_quorum_threshold_u128(&self) -> u128 {
-        (self.total_weight_u128 * 5) / 6 + 1
+        (self.total_weight_u128.saturating_mul(5) / 6).saturating_add(1)
     }
 
     /// Optimistic 1-RTT fast-finality threshold (`C-01`): `floor(5 * W / 6) + 1`, computed in
@@ -1159,7 +1166,9 @@ pub fn vrf_is_selected(
         // `target_committee * weight >= 2^128` => `rhs >= 2^256 > y_top128 * total_weight`.
         return true;
     };
-    let y_top128 = u128::from_be_bytes(output[..16].try_into().expect("16 bytes"));
+    let mut top16 = [0u8; 16];
+    top16.copy_from_slice(&output[..16]);
+    let y_top128 = u128::from_be_bytes(top16);
     let mask = 0xffff_ffff_ffff_ffffu128;
     let a_lo = y_top128 & mask;
     let a_hi = y_top128 >> 64;

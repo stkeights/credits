@@ -43,11 +43,22 @@
 
 use alloc::vec::Vec;
 /// Width of a state commitment, in bits.
+///
+/// ```
+/// use xcr_primitives::{ACTIVE_DIGEST_WIDTH, DigestCommitment, DigestWidth};
+///
+/// assert_eq!(ACTIVE_DIGEST_WIDTH, DigestWidth::Bits256);
+/// assert_eq!(DigestWidth::Bits384.byte_len(), 48);
+/// let c = DigestCommitment::from_bytes(DigestWidth::Bits256, &[0xaa; 32]).unwrap();
+/// assert_eq!(c.width(), DigestWidth::Bits256);
+/// assert!(DigestCommitment::from_bytes(DigestWidth::Bits384, &[0xaa; 32]).is_none());
+/// ```
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DigestWidth {
-    Bits256,
-    Bits384,
-    Bits512,
+    Bits256 = 0,
+    Bits384 = 1,
+    Bits512 = 2,
 }
 
 /// Width in use for genesis commitments.

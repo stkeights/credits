@@ -69,7 +69,11 @@ pub fn burn_with_receipt(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     {
         if state.spent_nullifiers.contains(burn_id) {

@@ -268,14 +268,19 @@ impl core::error::Error for KeystoreError {}
 
 /// Role sealed into a wallet keystore slot (authenticated under its passphrase).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum SlotRole {
     /// Standalone wallet with random noise in the sibling slot.
-    Alone,
+    Alone = 0,
     /// Primary wallet paired with a duress decoy in the sibling slot.
-    Guarded,
+    Guarded = 1,
     /// Duress decoy opened by the duress PIN.
-    Decoy,
+    Decoy = 2,
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<SlotRole>() == 1);
+};
 
 impl SlotRole {
     pub const ALL: [Self; 3] = [Self::Alone, Self::Guarded, Self::Decoy];
@@ -343,7 +348,11 @@ impl fmt::Debug for OpenedWallet {
 pub fn newer_wallet_format(raw: &[u8]) -> Option<[u8; 8]> {
     let newer =
         PLAIN_WALLET.newer_version(raw).is_some() || SEALED_WALLET.newer_version(raw).is_some();
-    newer.then(|| raw[..8].try_into().expect("8-byte magic"))
+    if newer {
+        raw.get(..8).and_then(|s| s.try_into().ok())
+    } else {
+        None
+    }
 }
 
 /// Returns `true` if `raw` is a legacy v1 one-slot `XCRENC01` keystore.
@@ -447,7 +456,7 @@ pub fn parse_keystore_header_with_limits(
     max_work_kib_passes: u64,
 ) -> Option<([u8; KEYSTORE_HEADER_LEN], Argon2Params)> {
     let h: [u8; KEYSTORE_HEADER_LEN] = raw.get(..KEYSTORE_HEADER_LEN)?.try_into().ok()?;
-    let word = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().expect("4 bytes"));
+    let word = |i: usize| u32::from_le_bytes([h[i], h[i + 1], h[i + 2], h[i + 3]]);
     let params = Argon2Params {
         m_kib: word(8),
         t: word(12),
@@ -636,8 +645,14 @@ pub fn open_keystore_slot(
     if slot.len() != KEYSTORE_SLOT_LEN {
         return Err(KeystoreError::MalformedHeader);
     }
-    let salt: [u8; 16] = slot[..16].try_into().expect("16 bytes");
-    let tag: [u8; 16] = slot[49..].try_into().expect("16 bytes");
+    let salt: [u8; 16] = slot
+        .get(..16)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(KeystoreError::MalformedHeader)?;
+    let tag: [u8; 16] = slot
+        .get(49..65)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(KeystoreError::MalformedHeader)?;
     let mut body = [0u8; 33];
     body.copy_from_slice(&slot[16..49]);
     let mut key = derive_keystore_key(passphrase, &salt, params)?;
@@ -681,10 +696,11 @@ pub fn derive_passphrase_kek(passphrase: &str, salt: &[u8; 16]) -> [u8; 32] {
     const WORDS: usize = 8_192;
     const MASK: usize = WORDS - 1;
     let mut pad = vec![0u64; WORDS];
-    let mut s0 = u64::from_le_bytes(seed0[0..8].try_into().expect("8"));
-    let mut s1 = u64::from_le_bytes(seed0[8..16].try_into().expect("8"));
-    let mut s2 = u64::from_le_bytes(seed0[16..24].try_into().expect("8"));
-    let mut s3 = u64::from_le_bytes(seed0[24..32].try_into().expect("8"));
+    let (seed_words, _) = seed0.as_chunks::<8>();
+    let mut s0 = u64::from_le_bytes(seed_words[0]);
+    let mut s1 = u64::from_le_bytes(seed_words[1]);
+    let mut s2 = u64::from_le_bytes(seed_words[2]);
+    let mut s3 = u64::from_le_bytes(seed_words[3]);
 
     for slot in &mut pad {
         s0 = s0.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -732,10 +748,11 @@ pub fn derive_passphrase_kek_v3(passphrase: &str, salt: &[u8; 16]) -> [u8; 32] {
     .0;
 
     let mut pad = vec![0u64; HARDENED_KDF_WORDS];
-    let mut s0 = u64::from_le_bytes(seed0[0..8].try_into().expect("8"));
-    let mut s1 = u64::from_le_bytes(seed0[8..16].try_into().expect("8"));
-    let mut s2 = u64::from_le_bytes(seed0[16..24].try_into().expect("8"));
-    let mut s3 = u64::from_le_bytes(seed0[24..32].try_into().expect("8"));
+    let (seed_words, _) = seed0.as_chunks::<8>();
+    let mut s0 = u64::from_le_bytes(seed_words[0]);
+    let mut s1 = u64::from_le_bytes(seed_words[1]);
+    let mut s2 = u64::from_le_bytes(seed_words[2]);
+    let mut s3 = u64::from_le_bytes(seed_words[3]);
 
     for block in pad.as_chunks_mut::<8>().0 {
         s0 = s0.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -868,7 +885,7 @@ pub fn seal_legacy_xcrenc03(
 }
 
 /// Opens a legacy 80-byte `XCRENC01` keystore.
-pub fn open_legacy_xcrenc01(raw: &[u8], pass: &str) -> Result<ZeroizingSeed, KeystoreError> {
+pub(crate) fn open_legacy_xcrenc01(raw: &[u8], pass: &str) -> Result<ZeroizingSeed, KeystoreError> {
     if !is_one_slot_wallet_bytes(raw) {
         return Err(KeystoreError::MalformedHeader);
     }
@@ -902,7 +919,7 @@ pub fn open_legacy_xcrenc01(raw: &[u8], pass: &str) -> Result<ZeroizingSeed, Key
 }
 
 /// Opens a legacy 80-byte `XCRENC03` keystore.
-pub fn open_legacy_xcrenc03(raw: &[u8], pass: &str) -> Result<ZeroizingSeed, KeystoreError> {
+pub(crate) fn open_legacy_xcrenc03(raw: &[u8], pass: &str) -> Result<ZeroizingSeed, KeystoreError> {
     if !is_hardened_wallet_bytes(raw) {
         return Err(KeystoreError::MalformedHeader);
     }
@@ -986,7 +1003,7 @@ pub fn seal_legacy_slot_with_entropy(
 }
 
 /// Attempts to open one 72-byte legacy `XCRENC02` / `XCRENC04` slot with `passphrase`.
-pub fn open_legacy_slot(
+pub(crate) fn open_legacy_slot(
     magic: &[u8; 8],
     slot: &[u8],
     passphrase: &str,
@@ -1047,7 +1064,10 @@ pub fn open_paired_wallet(raw: &[u8], passphrase: &str) -> Result<OpenedWallet, 
             open_slot(&header, &raw[slot_range(1)], passphrase)?,
         )
     } else {
-        let magic: &[u8; 8] = raw[..8].try_into().expect("8-byte magic");
+        let magic: &[u8; 8] = raw
+            .get(..8)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(KeystoreError::MalformedHeader)?;
         (
             open_legacy_slot(magic, &raw[legacy_slot_range(0)], passphrase),
             open_legacy_slot(magic, &raw[legacy_slot_range(1)], passphrase),

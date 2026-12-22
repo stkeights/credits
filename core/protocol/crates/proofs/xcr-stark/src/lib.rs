@@ -66,8 +66,8 @@
 //!
 //! Security of the defaults ([`StarkParams::DEFAULT`]: blowup 32, 36 queries, 20 grinding bits)
 //! is stated as **proven** soundness (XCR-21): at least 109 bits for every statement the node
-//! verifies, from the Johnson-regime DEEP-ALI + FRI bound in [`soundness`] (89 bits from the
-//! queries alone, 20 from grinding). The usual *conjectured* estimate
+//! verifies, from the Johnson-regime DEEP-ALI + FRI bound in the `soundness` module (89 bits from
+//! the queries alone, 20 from grinding). The usual *conjectured* estimate
 //! `queries x log2(blowup) + grinding = 36 x 5 + 20 = 200` bits is no longer what the parameters
 //! are chosen by; the previous set (blowup 16, 27 queries) met 128 conjectured bits but only 73
 //! proven.
@@ -76,6 +76,13 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+
+#[doc(hidden)]
+pub mod __sealed {
+    /// Internal marker trait sealing [`crate::Air`] and [`crate::M31Air`] to protocol-internal
+    /// circuits (`xcr-stark` and `xcr-stark-circuits`).
+    pub trait Sealed {}
+}
 
 pub mod air;
 pub mod committee_air;
@@ -93,7 +100,7 @@ pub mod rpo_air;
 pub mod rpo_merkle;
 pub mod rpo_transcript;
 pub mod rpo_xmss;
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", any(test, feature = "release-suite")))]
 pub mod soundness;
 pub mod transcript;
 
@@ -166,8 +173,9 @@ pub use rpo_xmss::{
     RPO_XMSS_HYPERTREE_HEIGHT, RPO_XMSS_HYPERTREE_MAX_LEAVES, RPO_XMSS_HYPERTREE_SIGNATURE_BYTES,
     RPO_XMSS_MAX_LEAVES, RPO_XMSS_PUBLIC_KEY_BYTES, RPO_XMSS_SIGNATURE_BYTES,
     RPO_XMSS_STEPS_PER_ROUND, RpoXmssError, RpoXmssHypertreeKeypair, RpoXmssHypertreePublicKey,
-    RpoXmssHypertreeSignature, RpoXmssKeypair, RpoXmssPublicKey, RpoXmssSignature,
-    hypertree_leaf_index as rpo_xmss_hypertree_leaf_index, leaf_index as rpo_xmss_leaf_index,
+    RpoXmssHypertreeSignature, RpoXmssKeypair, RpoXmssPersistError, RpoXmssPublicKey,
+    RpoXmssSignature, hypertree_leaf_index as rpo_xmss_hypertree_leaf_index,
+    leaf_index as rpo_xmss_leaf_index,
 };
 pub use verifier::{
     MIN_VERIFIER_BLOWUP, MIN_VERIFIER_QUERIES, VerifyError, verify, verify_384, verify_envelope,
@@ -208,16 +216,31 @@ pub const PROOF_SUITE_GOLDILOCKS_RPO256_V1: u8 = 0x05;
 /// Commitment and Fiat-Shamir digest mode (`Sha256` = 32 B legacy/fast, `Sha3_384` = 48 B
 /// providing 128-bit post-quantum BHT collision resistance, `Rpo256` = 32 B algebraic RPO-256
 /// for recursion-friendly inner proofs).
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DigestMode {
     /// RFC 6234 SHA-256 (`32` bytes; `256 / 3 ≈ 85.33` bits quantum BHT collision resistance).
     #[default]
-    Sha256,
+    Sha256 = PROOF_SUITE_GOLDILOCKS_SHA256_V1,
     /// FIPS 202 SHA3-384 (`48` bytes; `384 / 3 = 128.0` bits quantum BHT collision resistance).
-    Sha3_384,
+    Sha3_384 = PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
     /// RPO-256 over Goldilocks (`32` bytes; `4` canonical `Fp` limbs; `256 / 3 ≈ 85.33` bits BHT).
-    Rpo256,
+    Rpo256 = PROOF_SUITE_GOLDILOCKS_RPO256_V1,
 }
+
+const _: () = {
+    assert!(PROOF_SUITE_GOLDILOCKS_SHA256_V1 != PROOF_SUITE_GOLDILOCKS_SHA3_384_V1);
+    assert!(PROOF_SUITE_GOLDILOCKS_SHA256_V1 != PROOF_SUITE_BACKUP_M31_SHAKE256_V1);
+    assert!(PROOF_SUITE_GOLDILOCKS_SHA256_V1 != PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1);
+    assert!(PROOF_SUITE_GOLDILOCKS_SHA256_V1 != PROOF_SUITE_GOLDILOCKS_RPO256_V1);
+    assert!(PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 != PROOF_SUITE_BACKUP_M31_SHAKE256_V1);
+    assert!(PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 != PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1);
+    assert!(PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 != PROOF_SUITE_GOLDILOCKS_RPO256_V1);
+    assert!(PROOF_SUITE_BACKUP_M31_SHAKE256_V1 != PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1);
+    assert!(PROOF_SUITE_BACKUP_M31_SHAKE256_V1 != PROOF_SUITE_GOLDILOCKS_RPO256_V1);
+    assert!(PROOF_SUITE_GOLDILOCKS_RECURSIVE_AGG_V1 != PROOF_SUITE_GOLDILOCKS_RPO256_V1);
+    assert!(core::mem::size_of::<DigestMode>() == 1);
+};
 
 impl DigestMode {
     /// Output width in bytes (`32` or `48`).
@@ -236,6 +259,8 @@ impl DigestMode {
     }
 
     /// Quantum BHT collision-resistance bound (`d / 3` bits).
+    /// Gated out of default production builds so consensus-critical code contains zero `f64`.
+    #[cfg(any(test, feature = "release-suite"))]
     #[inline]
     pub const fn bht_collision_bits(self) -> f64 {
         match self {
@@ -270,6 +295,17 @@ impl DigestMode {
 /// hash widths and future Phase-2 proof systems without rewriting outer transaction layouts.
 ///
 /// Wire encoding: `[suite_id: u8][payload_len: u32 LE][payload: payload_len bytes]`.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_stark::{PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, ProofEnvelope};
+///
+/// let env = ProofEnvelope::new(PROOF_SUITE_GOLDILOCKS_SHA3_384_V1, vec![1, 2, 3, 4]);
+/// let wire = env.try_encode().unwrap();
+/// assert_eq!(ProofEnvelope::decode(&wire), Some(env));
+/// assert!(ProofEnvelope::decode(&wire[..wire.len() - 1]).is_none());
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProofEnvelope {
     pub suite_id: u8,
@@ -302,9 +338,20 @@ impl ProofEnvelope {
         Self::new(PROOF_SUITE_BACKUP_M31_SHAKE256_V1, proof.to_bytes())
     }
 
+    /// Fallibly encodes the envelope as `[suite_id][payload_len_u32_le][payload]`, returning
+    /// `None` if `payload.len()` exceeds `u32::MAX`.
+    pub fn try_encode(&self) -> Option<Vec<u8>> {
+        let len = u32::try_from(self.payload.len()).ok()?;
+        let mut out = Vec::with_capacity(5usize.checked_add(self.payload.len())?);
+        out.push(self.suite_id);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&self.payload);
+        Some(out)
+    }
+
     /// Encodes the envelope as `[suite_id][payload_len_u32_le][payload]`.
     pub fn encode(&self) -> Vec<u8> {
-        let len = u32::try_from(self.payload.len()).expect("proof envelope payload fits in u32");
+        let len = u32::try_from(self.payload.len()).unwrap_or(u32::MAX);
         let mut out = Vec::with_capacity(5 + self.payload.len());
         out.push(self.suite_id);
         out.extend_from_slice(&len.to_le_bytes());
@@ -382,7 +429,7 @@ impl StarkParams {
     };
 
     /// Conjectured soundness in bits (the ethSTARK / FRI proximity-gap conjecture). Parameters
-    /// are chosen by [`StarkParams::proven_security`] instead; see [`soundness`].
+    /// are chosen by `StarkParams::proven_security` instead; see the `soundness` module.
     pub fn conjectured_security_bits(&self) -> u32 {
         self.queries as u32 * self.blowup.trailing_zeros() + self.grinding_bits
     }

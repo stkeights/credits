@@ -845,6 +845,7 @@ pub fn settled_legacy_compaction_candidates(
 /// ([`LedgerState::compact_settled_finalized_legacy`]) and already-cascaded estate escrows
 /// ([`LedgerState::prune_cascaded_estate_escrows`]) so hot RAM never grows unboundedly across
 /// 1,000 years (`S3-11`).
+#[must_use]
 pub fn apply_post_seal_legacy_and_escrow_hygiene(
     ledger: &mut LedgerState,
     reserved: &BTreeSet<Address>,

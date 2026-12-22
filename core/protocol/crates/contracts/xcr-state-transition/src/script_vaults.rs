@@ -111,7 +111,11 @@ pub fn lock(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if state.script_vaults.contains_key(vault_id) {
         return unchanged(state, *vault_id, *amount, "CredScript vault already locked");
@@ -189,7 +193,11 @@ pub fn spend_with_oracle_price(
         payouts,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     // Check vault existence BEFORE scanning `script_bytes` or deriving mediator keys.
     let Some(existing) = state.script_vaults.get(vault_id) else {

@@ -48,6 +48,9 @@ pub const TAG_INDEX: u8 = 0x00;
 /// Discriminant tag for [`AccountRef::Hash32`].
 pub const TAG_HASH32: u8 = 0x01;
 
+const _: () = assert!(TAG_INDEX == 0x00);
+const _: () = assert!(TAG_HASH32 == 0x01);
+
 /// Reference to an account by compact index or full 32-byte digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AccountRef {
@@ -62,6 +65,16 @@ pub enum AccountRef {
 /// - `0x00` followed by canonical unsigned LEB128 (`VarU64`) index (2–11 bytes).
 /// - `0x01` followed by 32 raw bytes (33 bytes).
 /// - Any tag `>= 0x02` is rejected on decode without advancing `pos`.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_codec::account_ref::{AccountRef, AccountRefCodec};
+/// use xcr_codec::wire::Codec;
+///
+/// let wire = AccountRefCodec.try_encode(&AccountRef::Index(42)).unwrap();
+/// assert_eq!(AccountRefCodec.decode_exact(&wire), Some(AccountRef::Index(42)));
+/// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AccountRefCodec;
 

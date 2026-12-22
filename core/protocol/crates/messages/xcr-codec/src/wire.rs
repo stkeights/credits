@@ -100,6 +100,27 @@ impl core::fmt::Display for WireError {
 impl core::error::Error for WireError {}
 
 /// One field layout for values of type `T`.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_codec::wire::{Bytes, Codec, U32, VarU64};
+///
+/// let encoded = VarU64.try_encode(&300u64).unwrap();
+/// assert_eq!(VarU64.decode_exact(&encoded), Some(300));
+///
+/// // Trailing bytes are rejected by `decode_exact`.
+/// let mut trailing = encoded.clone();
+/// trailing.push(0x00);
+/// assert_eq!(VarU64.decode_exact(&trailing), None);
+///
+/// // Length bounds are enforced without panicking by `try_encode`.
+/// assert!(Bytes(4).try_encode(&vec![1u8, 2, 3, 4]).is_ok());
+/// assert!(Bytes(4).try_encode(&vec![1u8; 5]).is_err());
+///
+/// let u32_bytes = U32.try_encode(&0x0102_0304u32).unwrap();
+/// assert_eq!(U32.decode_exact(&u32_bytes), Some(0x0102_0304));
+/// ```
 pub trait Codec<T> {
     fn put(&self, value: &T, out: &mut Vec<u8>);
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<T>;
@@ -132,6 +153,18 @@ pub trait Codec<T> {
         self.try_put(value, &mut out)?;
         Ok(out)
     }
+
+    /// Decodes a value that must consume `bytes` in its entirety, rejecting trailing bytes.
+    #[must_use]
+    fn decode_exact(&self, bytes: &[u8]) -> Option<T> {
+        let mut pos = 0usize;
+        let value = self.take(bytes, &mut pos)?;
+        (pos == bytes.len()).then_some(value)
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
 }
 
 /// Helper used by [`struct_codec!`](crate::struct_codec) to infer the field type `F` when
@@ -148,8 +181,10 @@ pub fn min_encoded_bytes_of<S, F, C: Codec<F>>(_field: fn(&S) -> &F, codec: &C) 
 #[doc(hidden)]
 pub struct CopyOrRef<'a, T>(pub &'a T);
 
+impl<T> sealed::Sealed for CopyOrRef<'_, T> {}
+
 #[doc(hidden)]
-pub trait IntoRuleBindingCopy<T> {
+pub trait IntoRuleBindingCopy<T>: sealed::Sealed {
     fn rule_binding(self) -> T;
 }
 
@@ -161,7 +196,7 @@ impl<T: Copy> IntoRuleBindingCopy<T> for CopyOrRef<'_, T> {
 }
 
 #[doc(hidden)]
-pub trait IntoRuleBindingRef<'a, T> {
+pub trait IntoRuleBindingRef<'a, T>: sealed::Sealed {
     fn rule_binding(&self) -> &'a T;
 }
 
@@ -171,6 +206,12 @@ impl<'a, T> IntoRuleBindingRef<'a, T> for CopyOrRef<'a, T> {
         self.0
     }
 }
+
+const _: () = assert!(core::mem::size_of::<u8>() == 1);
+const _: () = assert!(core::mem::size_of::<u16>() == 2);
+const _: () = assert!(core::mem::size_of::<u32>() == 4);
+const _: () = assert!(core::mem::size_of::<u64>() == 8);
+const _: () = assert!(core::mem::size_of::<u128>() == 16);
 
 /// Reads exactly `N` bytes.
 pub fn take_n<const N: usize>(bytes: &[u8], pos: &mut usize) -> Option<[u8; N]> {
@@ -407,7 +448,11 @@ pub struct Bytes(pub usize);
 impl Codec<Vec<u8>> for Bytes {
     fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
         if let Err(err) = self.try_put(value, out) {
-            panic!("Bytes::put: {err}");
+            #[allow(clippy::panic)]
+            // FAIL-CLOSED: infallible-signature Codec::put aborts on bounds violation rather than truncating; fallible callers use try_put.
+            {
+                panic!("Bytes::put: {err}");
+            }
         }
     }
     fn try_put(&self, value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
@@ -443,7 +488,11 @@ pub struct NonEmptyBytes(pub usize);
 impl Codec<Vec<u8>> for NonEmptyBytes {
     fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
         if let Err(err) = self.try_put(value, out) {
-            panic!("NonEmptyBytes::put: {err}");
+            #[allow(clippy::panic)]
+            // FAIL-CLOSED: infallible-signature Codec::put aborts on bounds violation rather than truncating; fallible callers use try_put.
+            {
+                panic!("NonEmptyBytes::put: {err}");
+            }
         }
     }
     fn try_put(&self, value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
@@ -472,7 +521,11 @@ pub struct ExactBytes(pub usize);
 impl Codec<Vec<u8>> for ExactBytes {
     fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
         if let Err(err) = self.try_put(value, out) {
-            panic!("ExactBytes::put: {err}");
+            #[allow(clippy::panic)]
+            // FAIL-CLOSED: infallible-signature Codec::put aborts on bounds violation rather than truncating; fallible callers use try_put.
+            {
+                panic!("ExactBytes::put: {err}");
+            }
         }
     }
     fn try_put(&self, value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
@@ -503,7 +556,11 @@ pub struct Bytes16(pub usize);
 impl Codec<Vec<u8>> for Bytes16 {
     fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
         if let Err(err) = self.try_put(value, out) {
-            panic!("Bytes16::put: {err}");
+            #[allow(clippy::panic)]
+            // FAIL-CLOSED: infallible-signature Codec::put aborts on bounds violation rather than truncating; fallible callers use try_put.
+            {
+                panic!("Bytes16::put: {err}");
+            }
         }
     }
     fn try_put(&self, value: &Vec<u8>, out: &mut Vec<u8>) -> Result<(), WireError> {
@@ -548,7 +605,11 @@ pub struct Str(pub usize);
 impl Codec<String> for Str {
     fn put(&self, value: &String, out: &mut Vec<u8>) {
         if let Err(err) = self.try_put(value, out) {
-            panic!("Str::put: {err}");
+            #[allow(clippy::panic)]
+            // FAIL-CLOSED: infallible-signature Codec::put aborts on bounds violation rather than truncating; fallible callers use try_put.
+            {
+                panic!("Str::put: {err}");
+            }
         }
     }
     fn try_put(&self, value: &String, out: &mut Vec<u8>) -> Result<(), WireError> {
@@ -1346,5 +1407,31 @@ mod hardening_tests {
                 data: vec![9, 8],
             })
         );
+    }
+
+    #[test]
+    fn decode_exact_accepts_exact_and_rejects_trailing_or_truncated() {
+        let v_bytes = VarU64.try_encode(&16_384u64).unwrap();
+        assert_eq!(VarU64.decode_exact(&v_bytes), Some(16_384));
+        let mut trailing = v_bytes.clone();
+        trailing.push(0x00);
+        assert_eq!(VarU64.decode_exact(&trailing), None);
+        assert_eq!(VarU64.decode_exact(&v_bytes[..v_bytes.len() - 1]), None);
+
+        let b_bytes = Bytes(16).try_encode(&vec![0xaa, 0xbb, 0xcc]).unwrap();
+        assert_eq!(
+            Bytes(16).decode_exact(&b_bytes),
+            Some(vec![0xaa, 0xbb, 0xcc])
+        );
+        let mut b_trailing = b_bytes.clone();
+        b_trailing.push(0xff);
+        assert_eq!(Bytes(16).decode_exact(&b_trailing), None);
+
+        let list_codec = UniqueSorted32(1..=4, U16);
+        let l_bytes = list_codec.try_encode(&vec![2u16, 7, 11]).unwrap();
+        assert_eq!(list_codec.decode_exact(&l_bytes), Some(vec![2, 7, 11]));
+        let mut l_trailing = l_bytes;
+        l_trailing.push(0);
+        assert_eq!(list_codec.decode_exact(&l_trailing), None);
     }
 }

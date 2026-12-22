@@ -57,7 +57,11 @@ pub fn list(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
         lane_id,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let next_lane_seq = owner_or_subject
         .and_then(|o| state.lane_nonces.get(&(o, *lane_id)).copied())
@@ -107,7 +111,11 @@ pub fn list(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
 /// you or an endorsement someone shows you.
 pub fn lookup(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
     let NodeRpcRequest::LookupDeedOrEndorsement { id } = req else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     Outcome::Answer(lookup_deed_or_endorsement(state, id))
 }
@@ -174,7 +182,11 @@ pub fn issue_or_transfer_deed(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if state.spent_nullifiers.contains(tx_id) {
         return unchanged(state, *deed_id, Amount::ZERO, "deed op already finalized");

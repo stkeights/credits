@@ -416,7 +416,87 @@ fn collect_post_exec_state(
                     }
                 }
             }
-            _ => {}
+            WalRecord::PublishKeyBundle { .. }
+            | WalRecord::RecordFastFinality { .. }
+            | WalRecord::OpenSeal { .. }
+            | WalRecord::RecordSealCompute { .. }
+            | WalRecord::RestoreReleaseHandover { .. }
+            | WalRecord::SetPqPoolFastState { .. }
+            | WalRecord::SetSignalTally { .. }
+            | WalRecord::SetHolderTally { .. }
+            | WalRecord::SetTrailingFeeEms { .. }
+            | WalRecord::RecordEpochSettlement { .. }
+            | WalRecord::UpsertVault { .. }
+            | WalRecord::ClaimStealthUtxo { .. }
+            | WalRecord::KeepStealthRemainder { .. }
+            | WalRecord::UpsertHtlc { .. }
+            | WalRecord::UpsertPayChan { .. }
+            | WalRecord::SettleCheck {
+                auto_onboard_account: None,
+                ..
+            }
+            | WalRecord::UpsertScriptVault { .. }
+            | WalRecord::UpsertSessionState { .. }
+            | WalRecord::UpsertGroupPledge { .. }
+            | WalRecord::UpsertHandle { .. }
+            | WalRecord::ReleaseHandle { .. }
+            | WalRecord::UpsertDeedOrEndorsement { .. }
+            | WalRecord::UpsertGovOrShield { .. }
+            | WalRecord::UpsertPriceOrFreeTransfer { .. }
+            | WalRecord::UpsertPqPool { .. }
+            | WalRecord::RecordSpentNullifiers { .. }
+            | WalRecord::UpsertOfflineAllowance { .. }
+            | WalRecord::UpsertGuardianKey { .. }
+            | WalRecord::UpsertLimitedKeyLimits { .. }
+            | WalRecord::LimitedKeySpendNote(_)
+            | WalRecord::UpsertCancellableSend { .. }
+            | WalRecord::UpsertCopilot { .. }
+            | WalRecord::UpsertMilestonePledge { .. }
+            | WalRecord::UpsertLegacyState { .. }
+            | WalRecord::UpsertEstateEscrow { .. }
+            | WalRecord::SetKeyRecord { .. }
+            | WalRecord::UpsertVaultState { .. }
+            | WalRecord::Archive(
+                ArchiveRecord::Archive { .. }
+                | ArchiveRecord::Revive { .. }
+                | ArchiveRecord::StateSnapshot { .. },
+            )
+            | WalRecord::UpsertRecurringMandate { .. }
+            | WalRecord::SetWorkRate { .. }
+            | WalRecord::SetForwardingPhi { .. }
+            | WalRecord::SnapshotPqPool { .. }
+            | WalRecord::RecordPayoutRoot { .. }
+            | WalRecord::RecordArchivedBatchRoot { .. }
+            | WalRecord::RecordExtensionEntry { .. }
+            | WalRecord::RecordHolderTallyRoot { .. }
+            | WalRecord::UpsertSwapOffer { .. }
+            | WalRecord::RemoveSwapOffer { .. }
+            | WalRecord::SetExtensionLocked { .. }
+            | WalRecord::SetPqPoolMeta { .. }
+            | WalRecord::SetStateBondLock { .. }
+            | WalRecord::SetCompactedLegacies { .. }
+            | WalRecord::SetEpochDifficulty { .. }
+            | WalRecord::SetLaneFeeMarket { .. }
+            | WalRecord::RestoreFinalizedTxOrder { .. }
+            | WalRecord::RecordPqPoolEraNullifiers { .. }
+            | WalRecord::SetDustSweptDripped { .. }
+            | WalRecord::SetPqPoolSunset { .. }
+            | WalRecord::SetPqPoolBackupFrontier384 { .. }
+            | WalRecord::SetRevivedAccountNonces { .. }
+            | WalRecord::ArchiveRootOnly { .. }
+            | WalRecord::ReviveRootOnly { .. }
+            | WalRecord::SetStateBondLockWithOwner { .. }
+            | WalRecord::UpsertAgentQuotaPolicy { .. }
+            | WalRecord::RecordAgentQuotaSpend { .. }
+            | WalRecord::SetHolderProposalSnapshot { .. }
+            | WalRecord::SetCrossShardLocked { .. }
+            | WalRecord::RecordHolderSignal { .. }
+            | WalRecord::SetPqPoolLiveRoot { .. }
+            | WalRecord::CompactSettledLegacy { .. }
+            | WalRecord::PruneFreeTransfersBeforeDay { .. }
+            | WalRecord::CompactRetiredEra { .. }
+            | WalRecord::SetPqPoolCleanFrontier { .. }
+            | WalRecord::AppendPqPoolFastFrozen { .. } => {}
         }
     }
     (accounts, stubs, assets)
@@ -586,7 +666,60 @@ fn wal_record_account_updates_mut(rec: &mut WalRecord) -> Option<&mut Vec<(Addre
         | WalRecord::RecordAgentQuotaSpend {
             account_updates, ..
         } => Some(account_updates),
-        _ => None,
+        WalRecord::PublishKeyBundle { .. }
+        | WalRecord::UpsertAccount { .. }
+        | WalRecord::RecordFastFinality { .. }
+        | WalRecord::OpenSeal { .. }
+        | WalRecord::RecordSealCompute { .. }
+        | WalRecord::RestoreReleaseHandover { .. }
+        | WalRecord::SetPqPoolFastState { .. }
+        | WalRecord::SetSignalTally { .. }
+        | WalRecord::SetHolderTally { .. }
+        | WalRecord::SetTrailingFeeEms { .. }
+        | WalRecord::RecordEpochSettlement { .. }
+        | WalRecord::UpsertVault { .. }
+        | WalRecord::ClaimStealthUtxo { .. }
+        | WalRecord::KeepStealthRemainder { .. }
+        | WalRecord::RecordSpentNullifiers { .. }
+        | WalRecord::UpsertGuardianKey { .. }
+        | WalRecord::UpsertLimitedKeyLimits { .. }
+        | WalRecord::LimitedKeySpendNote(_)
+        | WalRecord::UpsertLegacyState { .. }
+        | WalRecord::UpsertEstateEscrow { .. }
+        | WalRecord::Archive(_)
+        | WalRecord::SetWorkRate { .. }
+        | WalRecord::SetForwardingPhi { .. }
+        | WalRecord::SnapshotPqPool { .. }
+        | WalRecord::RecordPayoutRoot { .. }
+        | WalRecord::RecordArchivedBatchRoot { .. }
+        | WalRecord::RecordExtensionEntry { .. }
+        | WalRecord::RecordHolderTallyRoot { .. }
+        | WalRecord::UpsertSwapOffer { .. }
+        | WalRecord::RemoveSwapOffer { .. }
+        | WalRecord::SetExtensionLocked { .. }
+        | WalRecord::SetPqPoolMeta { .. }
+        | WalRecord::SetStateBondLock { .. }
+        | WalRecord::SetCompactedLegacies { .. }
+        | WalRecord::SetEpochDifficulty { .. }
+        | WalRecord::SetLaneFeeMarket { .. }
+        | WalRecord::RestoreFinalizedTxOrder { .. }
+        | WalRecord::RecordPqPoolEraNullifiers { .. }
+        | WalRecord::SetDustSweptDripped { .. }
+        | WalRecord::SetPqPoolSunset { .. }
+        | WalRecord::SetPqPoolBackupFrontier384 { .. }
+        | WalRecord::SetRevivedAccountNonces { .. }
+        | WalRecord::ArchiveRootOnly { .. }
+        | WalRecord::ReviveRootOnly { .. }
+        | WalRecord::SetStateBondLockWithOwner { .. }
+        | WalRecord::SetHolderProposalSnapshot { .. }
+        | WalRecord::SetCrossShardLocked { .. }
+        | WalRecord::RecordHolderSignal { .. }
+        | WalRecord::SetPqPoolLiveRoot { .. }
+        | WalRecord::CompactSettledLegacy { .. }
+        | WalRecord::PruneFreeTransfersBeforeDay { .. }
+        | WalRecord::CompactRetiredEra { .. }
+        | WalRecord::SetPqPoolCleanFrontier { .. }
+        | WalRecord::AppendPqPoolFastFrozen { .. } => None,
     }
 }
 
@@ -637,12 +770,16 @@ fn rewrite_sponsored_inner_wal_records(
         if let Some(idx) = sponsor_idx {
             let inner_sp = updates[idx].1;
             if inner_sp >= cur_inner_sponsor {
-                let delta = inner_sp.checked_sub(cur_inner_sponsor).unwrap();
+                let delta = inner_sp
+                    .checked_sub(cur_inner_sponsor)
+                    .ok_or("paymaster sponsor delta underflow")?;
                 cur_true_sponsor = cur_true_sponsor
                     .checked_add(delta)
                     .ok_or("paymaster sponsor balance overflow")?;
             } else {
-                let delta = cur_inner_sponsor.checked_sub(inner_sp).unwrap();
+                let delta = cur_inner_sponsor
+                    .checked_sub(inner_sp)
+                    .ok_or("paymaster sponsor delta underflow")?;
                 cur_true_sponsor = cur_true_sponsor
                     .checked_sub(delta)
                     .ok_or("insufficient paymaster balance for fee and tip")?;
@@ -655,16 +792,23 @@ fn rewrite_sponsored_inner_wal_records(
         if let Some(p_idx) = updates.iter().position(|(a, _)| *a == payer) {
             let inner_next_payer = updates[p_idx].1;
             if inner_next_payer < cur_inner_payer {
-                let inner_debit = cur_inner_payer.bits() - inner_next_payer.bits();
+                let inner_debit = cur_inner_payer
+                    .bits()
+                    .checked_sub(inner_next_payer.bits())
+                    .ok_or("sponsored payer debit underflow")?;
                 shifted_here = inner_debit.min(fee_remaining_bits);
-                let principal_debit = inner_debit - shifted_here;
+                let principal_debit = inner_debit
+                    .checked_sub(shifted_here)
+                    .ok_or("sponsored payer principal underflow")?;
                 let next_true_payer = cur_true_payer
                     .checked_sub(Amount::from_bits(principal_debit))
                     .ok_or("sponsored payer principal exceeds true XCR balance")?;
                 cur_true_sponsor = cur_true_sponsor
                     .checked_sub(Amount::from_bits(shifted_here))
                     .ok_or("insufficient paymaster balance for fee and tip")?;
-                fee_remaining_bits -= shifted_here;
+                fee_remaining_bits = fee_remaining_bits
+                    .checked_sub(shifted_here)
+                    .ok_or("paymaster remaining fee underflow")?;
                 if next_true_payer == cur_true_payer {
                     // `payer`'s true balance did not change in this record (e.g. 0-XCR SendToken):
                     // drop `(payer, ..)` entirely so WAL replay never touches `payer.daily_spent`!
@@ -674,7 +818,10 @@ fn rewrite_sponsored_inner_wal_records(
                     cur_true_payer = next_true_payer;
                 }
             } else {
-                let credit = inner_next_payer.bits() - cur_inner_payer.bits();
+                let credit = inner_next_payer
+                    .bits()
+                    .checked_sub(cur_inner_payer.bits())
+                    .ok_or("sponsored payer credit underflow")?;
                 let next_true_payer = cur_true_payer
                     .checked_add(Amount::from_bits(credit))
                     .ok_or("payer balance overflow")?;
@@ -1746,9 +1893,11 @@ pub fn encode_archive_inclusion_proof(proof: &ArchiveInclusionProof) -> Option<V
     if proof.siblings.len() > MAX_ARCHIVE_PROOF_DEPTH {
         return None;
     }
-    let mut out = Vec::with_capacity(9 + proof.siblings.len() * 32);
+    let depth = u8::try_from(proof.siblings.len()).ok()?;
+    let mut out =
+        Vec::with_capacity(9usize.saturating_add(proof.siblings.len().saturating_mul(32)));
     out.extend_from_slice(&proof.leaf_index.to_le_bytes());
-    out.push(proof.siblings.len() as u8);
+    out.push(depth);
     for sib in &proof.siblings {
         out.extend_from_slice(sib.as_bytes());
     }
@@ -1772,10 +1921,12 @@ pub fn decode_archive_inclusion_proof(bytes: &[u8]) -> Option<ArchiveInclusionPr
         return None;
     }
     let mut siblings = Vec::with_capacity(depth);
-    for i in 0..depth {
-        let start = 9 + i * 32;
-        let h: [u8; 32] = bytes.get(start..start + 32)?.try_into().ok()?;
+    let mut start = 9usize;
+    for _ in 0..depth {
+        let end = start.checked_add(32)?;
+        let h: [u8; 32] = bytes.get(start..end)?.try_into().ok()?;
         siblings.push(Hash32::from_bytes(h));
+        start = end;
     }
     Some(ArchiveInclusionProof {
         leaf_index,
@@ -1790,8 +1941,9 @@ pub fn encode_multisig_escape_shares(shares: &[MultisigEscapeShare]) -> Option<V
     if shares.is_empty() || shares.len() > MAX_MULTISIG_MEMBERS {
         return None;
     }
+    let count = u8::try_from(shares.len()).ok()?;
     let mut out = Vec::new();
-    out.push(shares.len() as u8);
+    out.push(count);
     for share in shares {
         match share {
             MultisigEscapeShare::Fors {
@@ -2006,7 +2158,7 @@ pub fn execute_revive_archived_account_request(
         fee,
     } = req
     else {
-        unreachable!("dispatched by request type");
+        return reject(state, Hash32::ZERO, "unexpected request variant");
     };
     if !fee.is_zero() {
         return reject(state, *tx_id, "ReviveArchivedAccount requires fee == 0");

@@ -115,7 +115,11 @@ pub fn lock(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if state.htlcs.contains_key(escrow_id) {
         return unchanged(
@@ -203,7 +207,11 @@ pub fn claim(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
         preimage,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let Some(existing) = state.htlcs.get(escrow_id) else {
         return reject(state, *escrow_id, "HTLC escrow_id not found");
@@ -547,7 +555,11 @@ fn settle_verified_htlc_claim(
 /// `RefundHtlc`: returns an open HTLC to its sender once it has expired.
 pub fn refund(req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     let NodeRpcRequest::RefundHtlc { escrow_id } = req else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let Some(existing) = state.htlcs.get(escrow_id) else {
         return reject(state, *escrow_id, "HTLC escrow_id not found");

@@ -62,23 +62,26 @@ pub struct ConfidentialTransferProof {
 fn ct_io_transcript_digest(
     inputs: &[PedersenCommitment],
     outputs: &[(PedersenCommitment, RangeProof64)],
-) -> [u8; 32] {
-    let mut pts = Vec::with_capacity(inputs.len() + outputs.len());
+) -> Option<[u8; 32]> {
+    let inputs_len = u32::try_from(inputs.len()).ok()?;
+    let outputs_len = u32::try_from(outputs.len()).ok()?;
+    let mut pts = Vec::with_capacity(inputs.len().checked_add(outputs.len())?);
     pts.extend(inputs.iter().map(|c| c.0));
     pts.extend(outputs.iter().map(|(c, _)| c.0));
     let compressed = EdwardsPoint::batch_to_bytes(&pts);
     let (in_bytes, out_bytes) = compressed.split_at(inputs.len());
 
     let mut buf = Vec::with_capacity(8 + compressed.len() * 32 + outputs.len() * 133);
-    buf.extend_from_slice(&(inputs.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&inputs_len.to_le_bytes());
     for b in in_bytes {
         buf.extend_from_slice(b);
     }
-    buf.extend_from_slice(&(outputs.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&outputs_len.to_le_bytes());
     for (c_bytes, (_, rp)) in out_bytes.iter().zip(outputs.iter()) {
+        let bits_len = u32::try_from(rp.bits.len()).ok()?;
         buf.extend_from_slice(c_bytes);
         buf.push(rp.bit_width);
-        buf.extend_from_slice(&(rp.bits.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&bits_len.to_le_bytes());
         for bp in &rp.bits {
             buf.extend_from_slice(&bp.bit_commitment);
             buf.extend_from_slice(&bp.e0.0);
@@ -86,7 +89,7 @@ fn ct_io_transcript_digest(
             buf.extend_from_slice(&bp.s1.0);
         }
     }
-    domain_hash("XCR.ZK.CT_IO_TRANSCRIPT.V1", &[&buf]).0
+    Some(domain_hash("XCR.ZK.CT_IO_TRANSCRIPT.V1", &[&buf]).0)
 }
 
 impl ConfidentialTransferProof {
@@ -158,15 +161,18 @@ impl ConfidentialTransferProof {
         let mut ctx_buf = ZeroizeBuf(Vec::with_capacity(
             4 + in_compressed.len() * 32 + 4 + outputs.len() * 17 + 16,
         ));
-        ctx_buf
-            .0
-            .extend_from_slice(&(input_commits.len() as u32).to_le_bytes());
+        let (Ok(in_len_u32), Ok(out_len_u32)) = (
+            u32::try_from(input_commits.len()),
+            u32::try_from(outputs.len()),
+        ) else {
+            xcr_crypto::zeroize_bytes(&mut in_blind_sum.0);
+            return None;
+        };
+        ctx_buf.0.extend_from_slice(&in_len_u32.to_le_bytes());
         for b in &in_compressed {
             ctx_buf.0.extend_from_slice(b);
         }
-        ctx_buf
-            .0
-            .extend_from_slice(&(outputs.len() as u32).to_le_bytes());
+        ctx_buf.0.extend_from_slice(&out_len_u32.to_le_bytes());
         for &(out_amt, out_bw) in outputs {
             ctx_buf.0.extend_from_slice(&out_amt.bits().to_le_bytes());
             ctx_buf.0.push(out_bw);
@@ -242,7 +248,11 @@ impl ConfidentialTransferProof {
         xcr_crypto::zeroize_bytes(&mut out_blind_sum.0);
         let excess_pt = EdwardsPoint::mul_pedersen_h_ct(&r_excess);
 
-        let io_digest = ct_io_transcript_digest(&input_commits, &output_bundles);
+        let Some(io_digest) = ct_io_transcript_digest(&input_commits, &output_bundles) else {
+            xcr_crypto::zeroize_bytes(&mut r_excess.0);
+            zeroize_vec_scalars(&mut out_blinds);
+            return None;
+        };
         let mut k = Scalar::hash_from_parts(
             "XCR.ZK.CT_EXCESS_NONCE.V1",
             &[
@@ -284,6 +294,7 @@ impl ConfidentialTransferProof {
 
     /// Public validator verification: checks every output's zero-knowledge range proof AND
     /// verifies homomorphic balance conservation `sum(C_in) - sum(C_out) - fee*B == r_excess*H`.
+    #[must_use]
     pub fn verify(&self) -> bool {
         if self.inputs.is_empty() || self.outputs.is_empty() {
             return false;
@@ -317,7 +328,9 @@ impl ConfidentialTransferProof {
         let Some(r_pt) = EdwardsPoint::from_bytes_torsion_free(&self.excess_nonce_point) else {
             return false;
         };
-        let io_digest = ct_io_transcript_digest(&self.inputs, &self.outputs);
+        let Some(io_digest) = ct_io_transcript_digest(&self.inputs, &self.outputs) else {
+            return false;
+        };
         let e = Scalar::hash_from_parts(
             "XCR.ZK.CT_EXCESS_CHAL.V1",
             &[
@@ -360,6 +373,7 @@ impl ConfidentialTransferProof {
     /// Fail-closed boolean verification under a caller-supplied domain string (`[M-04]`):
     /// always returns `false` on any Mainnet / PQ-L1 / consensus domain, even for a mathematically
     /// valid Curve25519 proof.
+    #[must_use]
     pub fn verify_rejects_pq_l1_domain(&self, domain: &str) -> bool {
         self.verify_in_domain(domain).unwrap_or(false)
     }

@@ -174,6 +174,8 @@ impl IncomingViewingKey {
         }
         let owner_d = diversify_owner(&self.owner, diversifier);
         let (_, kem_dk_d) = derive_diversified_kem_keypair(&self.kem_dk, diversifier);
+        #[allow(clippy::expect_used)]
+        // INVARIANT: derive_diversified_kem_keypair always produces a valid ML-KEM-768 dk.
         Self::from_parts(owner_d, kem_dk_d)
             .expect("derived diversified ML-KEM-768 decapsulation key is always valid")
     }

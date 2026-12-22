@@ -71,6 +71,7 @@ pub fn apply_partition_heal(
 /// Applies a partition heal against `state`, emitting `UpsertOfflineAllowance` with atomic
 /// `account_updates` (and an archive stub snapshot if any recipient is archived) crediting every
 /// `(addr, amount)` in `newly_paid_claims`.
+#[must_use]
 pub fn apply_partition_heal_change(
     local: &StoredOfflineAllowance,
     remote: &StoredOfflineAllowance,

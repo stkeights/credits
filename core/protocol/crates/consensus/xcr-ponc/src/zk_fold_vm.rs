@@ -573,6 +573,7 @@ impl ZkFoldBatchProof {
     /// Cryptographically verifies the share-bound Suite-`0x02` Goldilocks + RPO-256 DEEP-ALI/FRI
     /// STARK across ALL `verified_tx_count` steps binding `(worker, signal_bits, release_digest)`
     /// without trusting any prover claim (`HI-05`, `RA2-HIGH-02`).
+    #[must_use]
     pub fn verify(&self) -> bool {
         if self.worker == Address::ZERO
             || self.proof_bytes.is_empty()
@@ -597,12 +598,14 @@ impl ZkFoldBatchProof {
 
     /// Cryptographically verifies `self` AND asserts exact binding to non-zero `expected_worker`
     /// (`HI-05`).
+    #[must_use]
     pub fn verify_for_worker(&self, expected_worker: &Address) -> bool {
         *expected_worker != Address::ZERO && self.worker == *expected_worker && self.verify()
     }
 
     /// Cryptographically verifies `self` AND asserts exact binding to `(expected_worker,
     /// expected_signal_bits, expected_release_digest)` (`HI-05`, `RA2-HIGH-02`).
+    #[must_use]
     pub fn verify_bound(
         &self,
         expected_worker: &Address,
@@ -953,6 +956,7 @@ impl ZkFoldShareProof {
     /// signal_bits, release_digest)` match (`HI-05`, `RA2-HIGH-02`), recomputes
     /// `execute_zk_fold_vm_128` == `self.proof_digest` (binding `extra_nonce`, `signal_bits`, and
     /// `release_digest`), and enforces `verified_tx_count`-scaled minimum work difficulty.
+    #[must_use]
     pub fn verify(&self, min_zk_zero_bits: u32) -> bool {
         if self.worker == Address::ZERO
             || self.batch_proof.worker != self.worker
@@ -1160,12 +1164,14 @@ impl CanonicalZkFoldVerifier {
 
     /// Verifies a [`ZkFoldBatchProof`] cryptographically without mutating verifier state.
     #[inline]
+    #[must_use]
     pub fn verify_batch_proof(proof: &ZkFoldBatchProof) -> bool {
         proof.verify()
     }
 
     /// Verifies a [`ZkFoldShareProof`] cryptographically against `min_zk_zero_bits`.
     #[inline]
+    #[must_use]
     pub fn verify_share_proof(proof: &ZkFoldShareProof, min_zk_zero_bits: u32) -> bool {
         proof.verify(min_zk_zero_bits)
     }
@@ -1697,15 +1703,36 @@ pub struct StarkJobClaim {
     pub worker: Address,
 }
 
-/// Verifier interface for `W-02` `PoUSW` (Proof-of-Useful-STARK-Work) job claims.
+mod zk_job_verifier_sealed {
+    pub trait Sealed {}
+    impl Sealed for super::DisabledZkJobVerifier {}
+}
+
+/// Sealed verifier interface for `W-02` `PoUSW` (Proof-of-Useful-STARK-Work) job claims.
 ///
+/// Sealed so external callers cannot forge or inject unvetted verifier implementations.
 /// Defaults to disabled/reject-all at genesis ([`DisabledZkJobVerifier`]) until Phase 2.
-pub trait ZkJobVerifier: Send + Sync {
+pub trait ZkJobVerifier: zk_job_verifier_sealed::Sealed + Send + Sync {
     /// Returns `true` iff `proof` cryptographically satisfies `claim`.
+    #[must_use]
     fn verify_job(&self, claim: &StarkJobClaim, proof: &[u8]) -> bool;
 }
 
 /// Default genesis `PoUSW` verifier: rejects all STARK job claims until Phase 2 activation.
+///
+/// ```
+/// use xcr_ponc::{DisabledZkJobVerifier, StarkJobClaim, ZkJobVerifier};
+/// use xcr_primitives::{Address, Hash32};
+///
+/// let claim = StarkJobClaim {
+///     job_id: Hash32::ZERO,
+///     inputs_root: Hash32::ZERO,
+///     suite_id: 2,
+///     proof_digest: Hash32::ZERO,
+///     worker: Address::ZERO,
+/// };
+/// assert!(!DisabledZkJobVerifier.verify_job(&claim, b""));
+/// ```
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DisabledZkJobVerifier;
 
@@ -1717,6 +1744,15 @@ impl ZkJobVerifier for DisabledZkJobVerifier {
 
 /// Splits an epoch subsidy into `(pousw_bonus_bits, base_ponc_bits)`, clamping `bonus_bps` to
 /// [`MAX_POUSW_EMISSION_BONUS_BPS`] (`<= 20%`) without `u128` overflow.
+///
+/// ```
+/// use xcr_ponc::{MAX_POUSW_EMISSION_BONUS_BPS, split_pousw_emission_bonus};
+///
+/// let (bonus, base) = split_pousw_emission_bonus(10_000, 9_999);
+/// assert_eq!(bonus, u128::from(MAX_POUSW_EMISSION_BONUS_BPS));
+/// assert_eq!(bonus + base, 10_000);
+/// ```
+#[must_use]
 pub const fn split_pousw_emission_bonus(subsidy_bits: u128, bonus_bps: u16) -> (u128, u128) {
     let bps = if bonus_bps > MAX_POUSW_EMISSION_BONUS_BPS {
         MAX_POUSW_EMISSION_BONUS_BPS as u128

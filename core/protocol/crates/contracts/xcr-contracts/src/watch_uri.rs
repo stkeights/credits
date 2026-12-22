@@ -311,8 +311,9 @@ impl WatchOnlyDescriptor {
         payload.extend_from_slice(&vk_bytes);
         zeroize_bytes(&mut vk_bytes);
 
-        payload.push(handle_bytes.len() as u8);
-        payload.extend_from_slice(handle_bytes);
+        let handle_len = u8::try_from(handle_bytes.len()).unwrap_or(u8::MAX);
+        payload.push(handle_len);
+        payload.extend_from_slice(&handle_bytes[..usize::from(handle_len)]);
 
         let checksum = domain_hash(WATCH_ONLY_CHECKSUM_TAG, &[&payload]).0;
         payload.extend_from_slice(&checksum[..CHECKSUM_LEN]);

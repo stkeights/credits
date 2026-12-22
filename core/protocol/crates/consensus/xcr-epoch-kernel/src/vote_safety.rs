@@ -327,11 +327,13 @@ fn encode_seal_guard_state(
     let inner = state.encode();
     let mut out =
         Vec::with_capacity(8 + 4 + inner.len() + 4 + signed_state_roots.len().saturating_mul(37));
+    let inner_len = u32::try_from(inner.len()).unwrap_or(u32::MAX);
+    let roots_len = u32::try_from(signed_state_roots.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(SEAL_VOTE_GUARD_V5_MAGIC);
-    out.extend_from_slice(&(inner.len() as u32).to_le_bytes());
-    out.extend_from_slice(&inner);
-    out.extend_from_slice(&(signed_state_roots.len() as u32).to_le_bytes());
-    for (&(round, kind), root) in signed_state_roots {
+    out.extend_from_slice(&inner_len.to_le_bytes());
+    out.extend_from_slice(&inner[..inner_len as usize]);
+    out.extend_from_slice(&roots_len.to_le_bytes());
+    for (&(round, kind), root) in signed_state_roots.iter().take(roots_len as usize) {
         out.extend_from_slice(&round.to_le_bytes());
         out.push(match kind {
             SealVoteKind::Prevote => 0,
@@ -347,7 +349,21 @@ type SignedStateRootsMap = BTreeMap<(u32, SealVoteKind), Hash32>;
 /// Pure `#![no_std]` anti-equivocation state machine enforcing Tendermint monotonic epoch/round,
 /// lock/unlock (`self.state.valid`), per-slot `state_root` binding, signed proposal durability,
 /// and write-before-sign durability over [`SealSafetyState`] (`06 HIGH-01`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Intentionally neither `Clone` nor `Copy` so in-memory anti-equivocation state can never be
+/// duplicated or bifurcated across concurrent signers.
+///
+/// ```
+/// use xcr_epoch_kernel::SealVoteSafetyGuard;
+/// use xcr_primitives::EpochId;
+///
+/// let guard = SealVoteSafetyGuard::new(EpochId(3));
+/// assert_eq!(guard.epoch(), EpochId(3));
+/// let reloaded = SealVoteSafetyGuard::from_persisted_bytes(&guard.encode_persisted_bytes())
+///     .expect("valid persisted safety guard");
+/// assert_eq!(reloaded.epoch(), EpochId(3));
+/// ```
+#[derive(Debug, PartialEq, Eq)]
 pub struct SealVoteSafetyGuard {
     state: SealSafetyState,
     signed_state_roots: SignedStateRootsMap,
@@ -963,7 +979,18 @@ impl PersistedDagVertex {
 /// Pure `#![no_std]` anti-equivocation state machine enforcing single vertex per `(epoch, round)`
 /// and single order vote per `(epoch, wave)` with write-before-sign durability over
 /// [`DagSafetyState`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Intentionally neither `Clone` nor `Copy` so in-memory anti-equivocation state can never be
+/// duplicated or bifurcated across concurrent signers.
+///
+/// ```
+/// use xcr_epoch_kernel::DagVoteSafetyGuard;
+/// use xcr_primitives::EpochId;
+///
+/// let guard = DagVoteSafetyGuard::new(EpochId(7));
+/// assert_eq!(guard.epoch(), EpochId(7));
+/// ```
+#[derive(Debug, PartialEq, Eq)]
 pub struct DagVoteSafetyGuard {
     state: DagSafetyState,
 }

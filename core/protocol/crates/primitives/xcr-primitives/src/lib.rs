@@ -144,6 +144,7 @@ mod ids;
 pub mod inheritance;
 pub mod state_commitment;
 mod transactions;
+pub mod u256;
 pub mod vault_state;
 
 pub use account_state::*;
@@ -157,7 +158,24 @@ pub use ids::*;
 pub use inheritance::*;
 pub use state_commitment::*;
 pub use transactions::*;
+pub use u256::*;
 pub use vault_state::*;
+
+const _: () = {
+    assert!(core::mem::size_of::<Hash32>() == 32);
+    assert!(core::mem::size_of::<Address>() == 32);
+    assert!(core::mem::size_of::<Amount>() == 16);
+    assert!(core::mem::size_of::<EpochId>() == 8);
+    assert!(core::mem::size_of::<ShardId>() == 2);
+    assert!(core::mem::size_of::<DigestWidth>() == 1);
+    assert!(core::mem::size_of::<U256>() == 32);
+    assert!(BITS_PER_CREDIT == 10u128.pow(AMOUNT_DECIMALS));
+    assert!(BITS_PER_CHIP * 100 == BITS_PER_CREDIT);
+    assert!(MIN_BASE_FEE_BITS > ELASTIC_FEE_FLOOR_BITS);
+    assert!(FEE_WORKER_SHARE_BPS + FEE_ENDURANCE_SHARE_BPS < 10_000);
+    assert!(ENDURANCE_DECAY_TIME_CONSTANT_EPOCHS == 525_600);
+    assert!(MAX_AGILE_SIG_BYTES >= 29_857);
+};
 
 #[cfg(test)]
 mod tests;

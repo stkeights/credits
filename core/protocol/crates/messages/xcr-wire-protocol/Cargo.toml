@@ -27,7 +27,11 @@ std = [
     "xcr-consensus/std",
 ]
 # Compiles the pinned message checks into the library so `xcr-headless-node --release-suite` can run them.
-release-suite = []
+release-suite = ["std"]
+
+[[test]]
+name = "hostile_wire_codecs"
+required-features = ["release-suite"]
 
 [lints]
 workspace = true

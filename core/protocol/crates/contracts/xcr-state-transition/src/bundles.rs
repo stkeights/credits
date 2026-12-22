@@ -71,7 +71,11 @@ pub fn bundle(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if state.spent_nullifiers.contains(batch_id) {
         return already_done(state, *batch_id, Amount::ZERO, "Bundle already finalized");

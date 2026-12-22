@@ -35,6 +35,8 @@
 //! End-to-end shielded pool: wallets send encrypted notes, spend them with a STARK, and audit
 //! with viewing keys.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use xcr_stark::Fp;
 use xcr_stark_circuits::pool::{
     FullViewingKey, IncomingViewingKey, Note, NoteTree, SpendingKey, create_note,

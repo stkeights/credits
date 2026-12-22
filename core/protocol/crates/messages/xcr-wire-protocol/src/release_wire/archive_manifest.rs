@@ -244,7 +244,9 @@ impl ReleaseArchiveManifest {
     }
 
     fn body_digest(&self) -> Hash32 {
-        let count = (self.archives.len() as u32).to_le_bytes();
+        let count = u32::try_from(self.archives.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes();
         let mut parts: Vec<&[u8]> = vec![self.tag.as_bytes(), self.channel.as_bytes(), &count];
         for a in &self.archives {
             parts.extend([a.target.as_bytes(), a.file_name.as_bytes(), &a.sha256[..]]);
@@ -279,6 +281,8 @@ impl ReleaseArchiveManifest {
         self.sign_classical(master_seed);
         let (mut keypair, commitment) = derive_hybrid_release_keypair(master_seed);
         let digest = self.digest_for_commitment(&commitment);
+        #[allow(clippy::expect_used)]
+        // INVARIANT: derive_hybrid_release_keypair returns a HybridSchnorr25519MlDsa65 keypair.
         let sig = keypair
             .sign_publishing_key_bundle(digest.as_bytes())
             .expect("hybrid release keypair publishes its bundle");
@@ -293,6 +297,8 @@ impl ReleaseArchiveManifest {
         self.sign_classical(master_seed);
         let (mut keypair, commitment) = derive_slh_dsa_256s_release_keypair(master_seed);
         let digest = self.digest_for_commitment(&commitment);
+        #[allow(clippy::expect_used)]
+        // INVARIANT: derive_slh_dsa_256s_release_keypair returns a stateless SLH-DSA-256s keypair.
         let sig = sign_agile_envelope(&mut keypair, digest.as_bytes())
             .expect("SLH-DSA-256s release keypair produces valid envelope");
         self.authority_commitment = Some(commitment);
@@ -315,6 +321,7 @@ impl ReleaseArchiveManifest {
         true
     }
 
+    #[must_use]
     pub fn verify(&self, authority: &ReleaseAuthority) -> bool {
         let (Some(classical), Some(commitment), Some(sig)) = (
             &self.classical_sig,

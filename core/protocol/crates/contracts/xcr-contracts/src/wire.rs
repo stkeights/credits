@@ -180,6 +180,8 @@ impl Codec<PublicKey> for Pubkey {
 /// `SLH-DSA-SHAKE-256s` (`0x07`), up to [`MAX_ACCOUNT_SIG_BYTES`] (`36,864` bytes, `[E-04]`).
 pub const MAX_ACCOUNT_SIG_BYTES: usize = xcr_primitives::MAX_AGILE_SIG_BYTES;
 
+const _: () = assert!(MAX_ACCOUNT_SIG_BYTES >= xcr_crypto::MAX_AGILE_SIG_BYTES);
+
 /// Maximum wire bytes for a legacy hybrid ML-DSA-65 `HybridMultisig` signature (`149,568` bytes).
 pub const MAX_MULTISIG_SIG_BYTES: usize = xcr_crypto::MAX_MULTISIG_SIGNATURE_BYTES;
 
@@ -271,6 +273,8 @@ impl Codec<Vec<u8>> for Kem {
 pub struct AgileKem;
 impl Codec<Vec<u8>> for AgileKem {
     fn put(&self, value: &Vec<u8>, out: &mut Vec<u8>) {
+        #[allow(clippy::expect_used)]
+        // FAIL-CLOSED: infallible-signature Codec::put; fallible callers use try_put.
         self.try_put(value, out).expect(
             "AgileKem ciphertext length must be ML-KEM-768 (1,088 B) or ML-KEM-1024 (1,568 B)",
         );
@@ -336,6 +340,8 @@ impl Codec<HybridKeyBundle> for Bundle {
     fn sample(&self, s: &mut Sampler) -> HybridKeyBundle {
         let mut seed = [0u8; 32];
         s.fill(&mut seed);
+        #[allow(clippy::expect_used)]
+        // INVARIANT: HybridSchnorr25519MlDsa65 keypair always has a hybrid_key_bundle.
         Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, seed)
             .hybrid_key_bundle()
             .expect("a hybrid key has a bundle")

@@ -52,6 +52,7 @@ pub const MAX_EPOCH_PHYSICAL_WORK_PER_SHARE_BITS: u32 = MAX_PHYSICAL_WORK_ZERO_B
 
 /// Memory scaling factor `max(1, floor(scratchpad_bytes / 1 MiB))` for `vm_config`.
 #[inline]
+#[must_use]
 pub const fn ponc_vm_mem_mib_factor(vm_config: &PoncVmConfig) -> u128 {
     let scratchpad_bytes = (vm_config.scratchpad_words as u128).saturating_mul(8);
     let raw_mib = scratchpad_bytes / (1024 * 1024);
@@ -68,6 +69,7 @@ pub const fn ponc_vm_mem_mib_factor(vm_config: &PoncVmConfig) -> u128 {
 /// [`physical_cpu_digest_work_u128`] so a lucky `z in 106..=108` share is never falsely rejected
 /// while forged `u128::MAX` work jumps are still unconditionally blocked.
 #[inline]
+#[must_use]
 pub const fn max_epoch_physical_work_u128(max_shares: u128, mem_mib_factor: u128) -> u128 {
     let mem = if mem_mib_factor < 1 {
         1
@@ -81,6 +83,7 @@ pub const fn max_epoch_physical_work_u128(max_shares: u128, mem_mib_factor: u128
 
 /// Convenience wrapper computing [`max_epoch_physical_work_u128`] directly from `vm_config`.
 #[inline]
+#[must_use]
 pub const fn max_epoch_physical_work_for_vm_u128(
     max_shares: u128,
     vm_config: &PoncVmConfig,
@@ -97,6 +100,7 @@ pub const fn max_epoch_physical_work_for_vm_u128(
 /// mantissa. Because this metric is invariant to the epoch's `weight_base_q8` / silence decay, a
 /// silence-decayed attacker fork with `16,384x` less physical work can never overtake honest
 /// Mainnet in fork choice.
+#[must_use]
 pub fn physical_cpu_digest_work_u128(digest: &Hash32, vm_config: &PoncVmConfig) -> u128 {
     let raw_z = digest.leading_zeros();
     let z = raw_z.min(MAX_PHYSICAL_WORK_ZERO_BITS);
@@ -105,7 +109,7 @@ pub fn physical_cpu_digest_work_u128(digest: &Hash32, vm_config: &PoncVmConfig) 
     let denom = if raw_z > MAX_PHYSICAL_WORK_ZERO_BITS {
         256u128
     } else {
-        (256 + extract_post_one_frac8(digest, raw_z)) as u128
+        256u128.saturating_add(u128::from(extract_post_one_frac8(digest, raw_z)))
     };
     let expected_hashes = ((256u128) << z) / denom;
     let mem_mib_factor = ponc_vm_mem_mib_factor(vm_config);
@@ -118,6 +122,7 @@ pub fn physical_cpu_digest_work_u128(digest: &Hash32, vm_config: &PoncVmConfig) 
 /// Strictly counts memory-hard `WorkProof::CpuVm` shares; `RecursiveZkState`, `EdgeRelay`, and
 /// retired `EarnOnlyCpu` shares contribute `0` physical PoNC fork-choice work so cheap or
 /// non-memory-hard proofs can never hijack fork choice.
+#[must_use]
 pub fn physical_share_work_u128(share: &ComputeShare, vm_config: &PoncVmConfig) -> u128 {
     match &share.work {
         WorkProof::CpuVm { digest, .. } => physical_cpu_digest_work_u128(digest, vm_config),
@@ -127,6 +132,7 @@ pub fn physical_share_work_u128(share: &ComputeShare, vm_config: &PoncVmConfig) 
     }
 }
 
+#[must_use]
 pub fn canonical_zk_share_weight(
     proof_digest: &Hash32,
     verified_tx_count: u32,
@@ -139,17 +145,18 @@ pub fn canonical_zk_share_weight(
     if z < min_zk_zero_bits {
         return 0;
     }
-    let raw_bonus_z = z - min_zk_zero_bits;
+    let raw_bonus_z = z.saturating_sub(min_zk_zero_bits);
     let bonus_z = raw_bonus_z.min(12);
     // DA-P3-7: Pin `denom = 256` above the 12-bit bonus saturation cap for strict monotonicity.
     let denom = if raw_bonus_z > 12 {
         256u128
     } else {
-        (256 + extract_post_one_frac8(proof_digest, z)) as u128
+        256u128.saturating_add(u128::from(extract_post_one_frac8(proof_digest, z)))
     };
-    let tx_factor = 150u128 + (verified_tx_count.min(10_000) as u128) * 8;
-    let numer = (tx_factor * 256u128) << bonus_z;
-    (numer / denom).max(1) as u64
+    let tx_factor =
+        150u128.saturating_add(u128::from(verified_tx_count.min(10_000)).saturating_mul(8));
+    let numer = tx_factor.saturating_mul(256u128) << bonus_z;
+    u64::try_from((numer / denom).max(1)).unwrap_or(u64::MAX)
 }
 
 /// Computes the cryptographically proven computational weight of a `CpuVm` digest admitted under
@@ -162,6 +169,7 @@ pub fn canonical_zk_share_weight(
 /// in one epoch seal (`C-4`). When silence decay admits a share with `z < base_z`, its weight
 /// scales smoothly down by `2^-(base_z - z)` (floored at `1`) instead of collapsing all below-base
 /// shares to the same `rel_z = 0` weight (`MED-06`).
+#[must_use]
 pub fn canonical_cpu_share_weight_at_q8_with_baseline(
     digest: &Hash32,
     min_difficulty_q8: u32,
@@ -173,23 +181,24 @@ pub fn canonical_cpu_share_weight_at_q8_with_baseline(
     let z = digest.leading_zeros();
     let base_z = (weight_base_q8 / DIFFICULTY_Q8_ONE_BIT).saturating_sub(10);
     if z >= base_z {
-        let raw_rel_z = z - base_z;
+        let raw_rel_z = z.saturating_sub(base_z);
         let rel_z = raw_rel_z.min(36);
         // DA-P3-7: Pin `denom = 256` above the 36-bit saturation cap for strict monotonicity.
         let denom = if raw_rel_z > 36 {
             256u128
         } else {
-            (256 + extract_post_one_frac8(digest, z)) as u128
+            256u128.saturating_add(u128::from(extract_post_one_frac8(digest, z)))
         };
         let numer = (100u128 * 256u128) << rel_z;
-        (numer / denom).max(1) as u64
+        u64::try_from((numer / denom).max(1)).unwrap_or(u64::MAX)
     } else {
-        let denom = (256 + extract_post_one_frac8(digest, z)) as u128;
-        let deficit = base_z - z;
+        let denom = 256u128.saturating_add(u128::from(extract_post_one_frac8(digest, z)));
+        let deficit = base_z.saturating_sub(z);
         if deficit >= 64 {
             1
         } else {
-            ((100u128 * 256u128) / (denom << deficit)).max(1) as u64
+            let shifted_denom = denom.checked_shl(deficit).unwrap_or(u128::MAX);
+            u64::try_from(((100u128 * 256u128) / shifted_denom).max(1)).unwrap_or(u64::MAX)
         }
     }
 }
@@ -201,6 +210,7 @@ pub fn canonical_cpu_share_weight_at_q8_with_baseline(
 ///
 /// For `min_difficulty_q8 == min_zero_bits * 256` with `min_zero_bits <= 10` and `z < 64`, this
 /// produces bit-for-bit identical weights to [`canonical_cpu_share_weight`].
+#[must_use]
 pub fn canonical_cpu_share_weight_at_q8(digest: &Hash32, min_difficulty_q8: u32) -> u64 {
     canonical_cpu_share_weight_at_q8_with_baseline(digest, min_difficulty_q8, min_difficulty_q8)
 }
@@ -210,6 +220,17 @@ pub fn canonical_cpu_share_weight_at_q8(digest: &Hash32, min_difficulty_q8: u32)
 /// Uses the exact leading-zero count `z` plus an 8-bit sub-bit mantissa (`denom in [256, 511]`)
 /// so share weight scales smoothly and strictly monotonically with hash difficulty (`E[W] ∝ Hashes`)
 /// without discrete `2x` cliff jumps, and cannot be forged without computing `execute_ponc_vm`.
+///
+/// ```
+/// use xcr_ponc::canonical_cpu_share_weight;
+/// use xcr_primitives::Hash32;
+///
+/// let weak = Hash32([0xff; 32]);
+/// let strong = Hash32([0x00; 32]);
+/// assert!(canonical_cpu_share_weight(&strong, 0) > canonical_cpu_share_weight(&weak, 0));
+/// assert_eq!(canonical_cpu_share_weight(&weak, 1), 0);
+/// ```
+#[must_use]
 pub fn canonical_cpu_share_weight(digest: &Hash32, min_zero_bits: u32) -> u64 {
     canonical_cpu_share_weight_at_q8(digest, min_zero_bits.saturating_mul(DIFFICULTY_Q8_ONE_BIT))
 }

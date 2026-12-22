@@ -36,17 +36,12 @@
 //! `XCREPST1..2`, `XCRLSS02..03`, `XCRPGRD1..2`, `XCRPSV01`, `XCRCMT01`, `XCRRCP01`,
 //! `XBN1..2`, `XCRNKEY1`, `XCRSEED1`, `XCRPOL01`, `XCRSCI01`, `XCRRCA01`, `XCRPROP1`, `XCRSCB01`).
 
-use alloc::borrow::ToOwned;
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::format;
-use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use xcr_crypto::{
-    Keypair, MAX_SEALED_STEALTH_MEMO_BYTES, MAX_STEALTH_OUT_CIPHERTEXT_BYTES, PublicKey,
-    STEALTH_META_ADDRESS_BYTES, Sha3_256, SignatureScheme, StealthMetaAddress, domain_hash,
-    sha3_256, stealth_address_id,
+    MAX_SEALED_STEALTH_MEMO_BYTES, MAX_STEALTH_OUT_CIPHERTEXT_BYTES, STEALTH_META_ADDRESS_BYTES,
+    Sha3_256, StealthMetaAddress, domain_hash, sha3_256, stealth_address_id,
 };
 use xcr_primitives::{Address, Amount, EpochId, Hash32, StateCommitment};
 
@@ -612,27 +607,87 @@ pub fn encode_stealth_v3_meta_map(meta: &StealthV3MetaMap) -> Vec<u8> {
     out
 }
 
-/// Decodes a `stealth_v3_meta.bin` buffer, stopping cleanly at any torn or out-of-bounds tail.
-pub fn decode_stealth_v3_meta_bytes(raw: &[u8]) -> StealthV3MetaMap {
+/// Strictly decodes a `stealth_v3_meta.bin` buffer, failing closed on torn headers, oversized
+/// ciphertexts, truncated payloads, or trailing garbage.
+pub fn decode_stealth_v3_meta_bytes(raw: &[u8]) -> Result<StealthV3MetaMap, DiskFormatError> {
     let mut map = StealthV3MetaMap::new();
     let mut pos = 0usize;
-    while pos + STEALTH_V3_META_HEADER_BYTES <= raw.len() {
-        let mut addr = [0u8; 32];
-        addr.copy_from_slice(&raw[pos..pos + 32]);
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&raw[pos + 32..pos + 64]);
-        let mut janus = [0u8; 16];
-        janus.copy_from_slice(&raw[pos + 64..pos + 80]);
-        let out_len = u16::from_le_bytes([raw[pos + 80], raw[pos + 81]]) as usize;
-        pos += STEALTH_V3_META_HEADER_BYTES;
-        if out_len > MAX_STEALTH_OUT_CIPHERTEXT_BYTES || pos + out_len > raw.len() {
-            break;
+    while pos < raw.len() {
+        let hdr_end =
+            pos.checked_add(STEALTH_V3_META_HEADER_BYTES)
+                .ok_or(DiskFormatError::InvalidData(
+                    "stealth_v3_meta offset overflow",
+                ))?;
+        let hdr = raw.get(pos..hdr_end).ok_or(DiskFormatError::InvalidData(
+            "stealth_v3_meta truncated record header",
+        ))?;
+        let addr: [u8; 32] = hdr[0..32]
+            .try_into()
+            .map_err(|_| DiskFormatError::InvalidData("stealth_v3_meta invalid address"))?;
+        let key: [u8; 32] = hdr[32..64]
+            .try_into()
+            .map_err(|_| DiskFormatError::InvalidData("stealth_v3_meta invalid key"))?;
+        let janus: [u8; 16] = hdr[64..80]
+            .try_into()
+            .map_err(|_| DiskFormatError::InvalidData("stealth_v3_meta invalid janus tag"))?;
+        let out_len = u16::from_le_bytes([hdr[80], hdr[81]]) as usize;
+        if out_len > MAX_STEALTH_OUT_CIPHERTEXT_BYTES {
+            return Err(DiskFormatError::InvalidData(
+                "stealth_v3_meta out_ciphertext exceeds MAX_STEALTH_OUT_CIPHERTEXT_BYTES",
+            ));
         }
-        let out_ct = raw[pos..pos + out_len].to_vec();
-        pos += out_len;
+        let ct_end = hdr_end
+            .checked_add(out_len)
+            .ok_or(DiskFormatError::InvalidData(
+                "stealth_v3_meta payload offset overflow",
+            ))?;
+        let out_ct = raw
+            .get(hdr_end..ct_end)
+            .ok_or(DiskFormatError::InvalidData(
+                "stealth_v3_meta truncated ciphertext payload",
+            ))?
+            .to_vec();
+        pos = ct_end;
         map.insert((Address::from_bytes(addr), Hash32(key)), (janus, out_ct));
     }
-    map
+    Ok(map)
+}
+
+/// Crash-recovery decoder for a `stealth_v3_meta.bin` append log, returning `(records, clean_len)`
+/// stopped cleanly before any torn or out-of-bounds tail.
+pub fn decode_stealth_v3_meta_bytes_recover(raw: &[u8]) -> (StealthV3MetaMap, usize) {
+    let mut map = StealthV3MetaMap::new();
+    let mut pos = 0usize;
+    while let Some(hdr_end) = pos.checked_add(STEALTH_V3_META_HEADER_BYTES) {
+        let Some(hdr) = raw.get(pos..hdr_end) else {
+            break;
+        };
+        let Ok(addr) = <[u8; 32]>::try_from(&hdr[0..32]) else {
+            break;
+        };
+        let Ok(key) = <[u8; 32]>::try_from(&hdr[32..64]) else {
+            break;
+        };
+        let Ok(janus) = <[u8; 16]>::try_from(&hdr[64..80]) else {
+            break;
+        };
+        let out_len = u16::from_le_bytes([hdr[80], hdr[81]]) as usize;
+        if out_len > MAX_STEALTH_OUT_CIPHERTEXT_BYTES {
+            break;
+        }
+        let Some(ct_end) = hdr_end.checked_add(out_len) else {
+            break;
+        };
+        let Some(out_ct) = raw.get(hdr_end..ct_end) else {
+            break;
+        };
+        pos = ct_end;
+        map.insert(
+            (Address::from_bytes(addr), Hash32(key)),
+            (janus, out_ct.to_vec()),
+        );
+    }
+    (map, pos)
 }
 
 /// Appends one `stealth_memos.bin` record (`32B addr || 1B len || memo`).
@@ -668,22 +723,74 @@ pub fn encode_stealth_memos_map(memos: &BTreeMap<Address, Vec<u8>>) -> Vec<u8> {
     out
 }
 
-/// Decodes a `stealth_memos.bin` buffer, stopping cleanly at any torn or out-of-bounds tail.
-pub fn decode_stealth_memos_bytes(raw: &[u8]) -> BTreeMap<Address, Vec<u8>> {
+/// Strictly decodes a `stealth_memos.bin` buffer, failing closed on zero-length memos, oversized
+/// lengths, truncated headers/payloads, or trailing garbage.
+pub fn decode_stealth_memos_bytes(
+    raw: &[u8],
+) -> Result<BTreeMap<Address, Vec<u8>>, DiskFormatError> {
     let mut map = BTreeMap::new();
     let mut pos = 0usize;
-    while pos + STEALTH_MEMO_HEADER_BYTES <= raw.len() {
-        let mut addr = [0u8; 32];
-        addr.copy_from_slice(&raw[pos..pos + 32]);
-        let len = raw[pos + 32] as usize;
-        pos += STEALTH_MEMO_HEADER_BYTES;
-        if len == 0 || len > MAX_SEALED_STEALTH_MEMO_BYTES || pos + len > raw.len() {
+    while pos < raw.len() {
+        let hdr_end =
+            pos.checked_add(STEALTH_MEMO_HEADER_BYTES)
+                .ok_or(DiskFormatError::InvalidData(
+                    "stealth_memos offset overflow",
+                ))?;
+        let hdr = raw.get(pos..hdr_end).ok_or(DiskFormatError::InvalidData(
+            "stealth_memos truncated record header",
+        ))?;
+        let addr: [u8; 32] = hdr[0..32]
+            .try_into()
+            .map_err(|_| DiskFormatError::InvalidData("stealth_memos invalid address"))?;
+        let len = usize::from(hdr[32]);
+        if len == 0 || len > MAX_SEALED_STEALTH_MEMO_BYTES {
+            return Err(DiskFormatError::InvalidData(
+                "stealth_memos length must be in 1..=MAX_SEALED_STEALTH_MEMO_BYTES",
+            ));
+        }
+        let memo_end = hdr_end
+            .checked_add(len)
+            .ok_or(DiskFormatError::InvalidData(
+                "stealth_memos payload offset overflow",
+            ))?;
+        let memo = raw
+            .get(hdr_end..memo_end)
+            .ok_or(DiskFormatError::InvalidData(
+                "stealth_memos truncated memo payload",
+            ))?
+            .to_vec();
+        pos = memo_end;
+        map.insert(Address::from_bytes(addr), memo);
+    }
+    Ok(map)
+}
+
+/// Crash-recovery decoder for a `stealth_memos.bin` append log, returning `(records, clean_len)`
+/// stopped cleanly before any torn or corrupt tail.
+pub fn decode_stealth_memos_bytes_recover(raw: &[u8]) -> (BTreeMap<Address, Vec<u8>>, usize) {
+    let mut map = BTreeMap::new();
+    let mut pos = 0usize;
+    while let Some(hdr_end) = pos.checked_add(STEALTH_MEMO_HEADER_BYTES) {
+        let Some(hdr) = raw.get(pos..hdr_end) else {
+            break;
+        };
+        let Ok(addr) = <[u8; 32]>::try_from(&hdr[0..32]) else {
+            break;
+        };
+        let len = usize::from(hdr[32]);
+        if len == 0 || len > MAX_SEALED_STEALTH_MEMO_BYTES {
             break;
         }
-        map.insert(Address::from_bytes(addr), raw[pos..pos + len].to_vec());
-        pos += len;
+        let Some(memo_end) = hdr_end.checked_add(len) else {
+            break;
+        };
+        let Some(memo) = raw.get(hdr_end..memo_end) else {
+            break;
+        };
+        pos = memo_end;
+        map.insert(Address::from_bytes(addr), memo.to_vec());
     }
-    map
+    (map, pos)
 }
 
 /// Compacts a stealth address directory into its canonical `stealth_directory.bin` byte layout.
@@ -697,21 +804,60 @@ pub fn encode_stealth_directory(directory: &BTreeMap<Hash32, Vec<u8>>) -> Vec<u8
     buf
 }
 
-/// Decodes a `stealth_directory.bin` buffer, validating each [`StealthMetaAddress`] record and
-/// returning `(directory_map, clean_len_multiple_of_record_size)`.
-pub fn decode_stealth_directory(raw: &[u8]) -> (BTreeMap<Hash32, Vec<u8>>, usize) {
+/// Strictly decodes a `stealth_directory.bin` buffer, rejecting trailing partial bytes and any
+/// malformed [`StealthMetaAddress`] record.
+pub fn decode_stealth_directory(raw: &[u8]) -> Result<BTreeMap<Hash32, Vec<u8>>, DiskFormatError> {
+    if !raw.len().is_multiple_of(STEALTH_META_ADDRESS_BYTES) {
+        return Err(DiskFormatError::InvalidData(
+            "stealth_directory.bin has trailing partial record bytes",
+        ));
+    }
+    let mut map = BTreeMap::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let end =
+            pos.checked_add(STEALTH_META_ADDRESS_BYTES)
+                .ok_or(DiskFormatError::InvalidData(
+                    "stealth_directory offset overflow",
+                ))?;
+        let rec = raw.get(pos..end).ok_or(DiskFormatError::InvalidData(
+            "stealth_directory truncated record",
+        ))?;
+        if StealthMetaAddress::from_bytes(rec).is_none() {
+            return Err(DiskFormatError::InvalidData(
+                "stealth_directory contains invalid StealthMetaAddress record",
+            ));
+        }
+        let id = stealth_address_id(rec);
+        if !map.contains_key(&id)
+            && map.len() >= MAX_STEALTH_DIRECTORY
+            && let Some(evict) = map.keys().next().copied()
+        {
+            map.remove(&evict);
+        }
+        map.insert(id, rec.to_vec());
+        pos = end;
+    }
+    Ok(map)
+}
+
+/// Crash-recovery decoder for a `stealth_directory.bin` append log, validating each
+/// [`StealthMetaAddress`] record and returning `(directory_map, clean_len_multiple_of_record_size)`.
+pub fn decode_stealth_directory_recover(raw: &[u8]) -> (BTreeMap<Hash32, Vec<u8>>, usize) {
     let mut map = BTreeMap::new();
     let clean_len = (raw.len() / STEALTH_META_ADDRESS_BYTES) * STEALTH_META_ADDRESS_BYTES;
-    for rec in raw[..clean_len].as_chunks::<STEALTH_META_ADDRESS_BYTES>().0 {
-        if StealthMetaAddress::from_bytes(rec).is_some() {
-            let id = stealth_address_id(rec);
-            if !map.contains_key(&id)
-                && map.len() >= MAX_STEALTH_DIRECTORY
-                && let Some(evict) = map.keys().next().copied()
-            {
-                map.remove(&evict);
+    if let Some(prefix) = raw.get(..clean_len) {
+        for rec in prefix.as_chunks::<STEALTH_META_ADDRESS_BYTES>().0 {
+            if StealthMetaAddress::from_bytes(rec).is_some() {
+                let id = stealth_address_id(rec);
+                if !map.contains_key(&id)
+                    && map.len() >= MAX_STEALTH_DIRECTORY
+                    && let Some(evict) = map.keys().next().copied()
+                {
+                    map.remove(&evict);
+                }
+                map.insert(id, rec.to_vec());
             }
-            map.insert(id, rec.to_vec());
         }
     }
     (map, clean_len)
@@ -1279,8 +1425,9 @@ pub fn decode_side_log_bytes<'a>(
     if bytes.get(..magic.len()) == Some(&magic[..]) {
         let mut pos = magic.len();
         kept = pos;
-        while let Some(len) = bytes
-            .get(pos..pos + 4)
+        while let Some(len) = pos
+            .checked_add(4)
+            .and_then(|end| bytes.get(pos..end))
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
             .filter(|len| *len <= SIDE_LOG_MAX_RECORD_BYTES)
         {
@@ -1429,17 +1576,25 @@ pub fn decode_bridge_nullifiers_strict(
     let mut map = BTreeMap::new();
     let mut pos = 8usize;
     for _ in 0..count {
-        let bytes: [u8; 32] = body[pos..pos + 32]
+        let next_pos =
+            pos.checked_add(BRIDGE_NULLIFIER_RECORD_LEN)
+                .ok_or(DiskFormatError::InvalidData(
+                    "dtn_bridge_nullifiers.bin offset overflow",
+                ))?;
+        let rec = body.get(pos..next_pos).ok_or(DiskFormatError::InvalidData(
+            "dtn_bridge_nullifiers.bin truncated record",
+        ))?;
+        let bytes: [u8; 32] = rec[0..32]
             .try_into()
             .map_err(|_| DiskFormatError::InvalidData("invalid bridge nullifier hash"))?;
-        let kind = body[pos + 32];
+        let kind = rec[32];
         if kind != BRIDGE_NULLIFIER_KIND_SUBMITTED && kind != BRIDGE_NULLIFIER_KIND_DELIVERED {
             return Err(DiskFormatError::InvalidData(
                 "invalid bridge nullifier kind byte",
             ));
         }
         map.insert(Hash32::from_bytes(bytes), kind);
-        pos += BRIDGE_NULLIFIER_RECORD_LEN;
+        pos = next_pos;
     }
     Ok(map)
 }
@@ -1468,21 +1623,15 @@ pub const WALLET_FILE_MAGIC: [u8; 8] = *b"XCRSEED1";
 /// Fixed 40-byte length of `XCRSEED1` wallet seed files (`magic[8] || seed[32]`).
 pub const WALLET_FILE_LEN: usize = 40;
 
-/// Filename naming the wallet new rewards should reach (`33B PublicKey` or UTF-8 `@handle.xcr`).
-pub const PAY_TO_FILE: &str = "pay_to.pub";
-/// Filename of the owner-signed reward routing policy (`XCRPOL01`).
-pub const PAY_TO_POLICY_FILE: &str = "pay_to.policy";
-/// 8-byte header magic of `pay_to.policy`.
-pub const REWARD_POLICY_MAGIC: [u8; 8] = *b"XCRPOL01";
-/// Domain-separation tag for [`SignedRewardPolicy`] signatures.
-pub const REWARD_POLICY_DOMAIN: &str = "XCR.NODE.REWARD_POLICY.V1";
-/// Maximum weighted payout destinations permitted in one [`SignedRewardPolicy`].
-pub const MAX_REWARD_POLICY_TARGETS: usize = 32;
-/// Maximum serialized signature byte length accepted in [`SignedRewardPolicy`]
-/// (`MAX_AGILE_SIG_BYTES = 36,864`, accommodating `SLH-DSA-256s` `29,857 B` signatures).
-pub const MAX_REWARD_POLICY_SIG_BYTES: usize = xcr_crypto::MAX_AGILE_SIG_BYTES;
-/// Total-weight threshold for smooth weighted round-robin scheduling in [`SignedRewardPolicy`].
-pub const MAX_SMOOTH_SCHEDULE_TOTAL_WEIGHT: u64 = 1_024;
+/// Canonical owner-authenticated reward routing policy (`XCRPOL01` / `XCR_REWARD_POLICY_V1`)
+/// and `pay_to.pub` codecs re-exported from [`xcr_contracts::reward_policy`] (`P0-6`).
+pub use xcr_contracts::reward_policy::{
+    MAX_REWARD_POLICY_SIG_BYTES, MAX_REWARD_POLICY_TARGETS, MAX_REWARD_POLICY_TEXT_BYTES,
+    MAX_SMOOTH_SCHEDULE_TOTAL_WEIGHT, PAY_TO_FILE, PAY_TO_POLICY_FILE, REWARD_POLICY_DOMAIN,
+    REWARD_POLICY_MAGIC, REWARD_POLICY_TEXT_FORMAT, RewardPolicyError, RewardTarget,
+    RewardTargetSpec, SignedRewardPolicy, pay_to_bytes, pay_to_handle_bytes, pay_to_pubkey,
+    pay_to_target, reward_policy_digest,
+};
 
 /// Encodes a 40-byte `XCRNKEY1` node identity file (`b"XCRNKEY1" || seed[32]`).
 pub fn encode_node_key_file(seed: &[u8; 32]) -> [u8; NODE_KEY_FILE_LEN] {
@@ -1494,11 +1643,11 @@ pub fn encode_node_key_file(seed: &[u8; 32]) -> [u8; NODE_KEY_FILE_LEN] {
 
 /// Decodes a 40-byte `XCRNKEY1` node identity file into its 32-byte seed.
 pub fn decode_node_key_file(raw: &[u8]) -> Option<[u8; 32]> {
-    if raw.len() != NODE_KEY_FILE_LEN || raw[..8] != NODE_KEY_MAGIC {
+    if raw.len() != NODE_KEY_FILE_LEN || raw.get(..8) != Some(&NODE_KEY_MAGIC[..]) {
         return None;
     }
     let mut seed = [0u8; 32];
-    seed.copy_from_slice(&raw[8..40]);
+    seed.copy_from_slice(raw.get(8..40)?);
     Some(seed)
 }
 
@@ -1512,408 +1661,12 @@ pub fn encode_wallet_seed_file(seed: &[u8; 32]) -> [u8; WALLET_FILE_LEN] {
 
 /// Decodes a 40-byte `XCRSEED1` plain wallet seed file into its 32-byte master seed.
 pub fn decode_wallet_seed_file(raw: &[u8]) -> Option<[u8; 32]> {
-    if raw.len() != WALLET_FILE_LEN || raw[..8] != WALLET_FILE_MAGIC {
+    if raw.len() != WALLET_FILE_LEN || raw.get(..8) != Some(&WALLET_FILE_MAGIC[..]) {
         return None;
     }
     let mut seed = [0u8; 32];
-    seed.copy_from_slice(&raw[8..40]);
+    seed.copy_from_slice(raw.get(8..40)?);
     Some(seed)
-}
-
-/// Encodes a [`PublicKey`] as 33 bytes (`scheme[1] || merkle_root[32]`) for `pay_to.pub` and
-/// `XCRPOL01`.
-pub fn pay_to_bytes(pk: &PublicKey) -> [u8; 33] {
-    let mut out = [0u8; 33];
-    out[0] = pk.scheme as u8;
-    out[1..].copy_from_slice(pk.merkle_root.as_bytes());
-    out
-}
-
-/// Decodes a 33-byte [`PublicKey`] from `pay_to.pub` or `XCRPOL01`.
-pub fn pay_to_pubkey(bytes: &[u8]) -> Option<PublicKey> {
-    if bytes.len() != 33 {
-        return None;
-    }
-    let scheme = SignatureScheme::from_u8(bytes[0])?;
-    let mut root = [0u8; 32];
-    root.copy_from_slice(&bytes[1..]);
-    Some(PublicKey {
-        scheme,
-        merkle_root: Hash32(root),
-    })
-}
-
-/// Encodes a human-readable `@handle.xcr` string in canonical UTF-8 form for `pay_to.pub`.
-pub fn pay_to_handle_bytes(raw_handle: &str) -> Option<Vec<u8>> {
-    let norm = xcr_contracts::handles::normalize_xcr_handle(raw_handle)?;
-    Some(format!("@{norm}.xcr").into_bytes())
-}
-
-/// Destination named by `pay_to.pub` or an entry in [`SignedRewardPolicy`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RewardTarget {
-    /// Direct 33-byte account public key (follows rotated active spend key in the ledger).
-    Pubkey(PublicKey),
-    /// Canonical lowercase normalized handle (`"alice"` for `@alice.xcr`).
-    Handle(String),
-}
-
-impl RewardTarget {
-    /// Builds a [`RewardTarget::Handle`] after normalizing `raw_handle`.
-    pub fn from_handle(raw_handle: &str) -> Option<Self> {
-        xcr_contracts::handles::normalize_xcr_handle(raw_handle).map(Self::Handle)
-    }
-
-    /// Returns a canonicalized clone of this target, or `None` if an embedded handle is invalid.
-    pub fn normalized(&self) -> Option<Self> {
-        match self {
-            Self::Pubkey(pk) => Some(Self::Pubkey(*pk)),
-            Self::Handle(raw) => Self::from_handle(raw),
-        }
-    }
-
-    /// Returns `true` if a handle target is already in canonical normalized form.
-    pub fn is_canonical(&self) -> bool {
-        match self {
-            Self::Pubkey(_) => true,
-            Self::Handle(h) => {
-                xcr_contracts::handles::normalize_xcr_handle(h).as_deref() == Some(h.as_str())
-            }
-        }
-    }
-}
-
-/// Parses `pay_to.pub` bytes as either a 33-byte [`PublicKey`] or a UTF-8 `@handle.xcr` target.
-pub fn pay_to_target(bytes: &[u8]) -> Option<RewardTarget> {
-    if let Some(pk) = pay_to_pubkey(bytes) {
-        return Some(RewardTarget::Pubkey(pk));
-    }
-    let text = core::str::from_utf8(bytes).ok()?;
-    RewardTarget::from_handle(text)
-}
-
-/// Weighted payout entry inside a [`SignedRewardPolicy`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RewardTargetSpec {
-    pub target: RewardTarget,
-    pub weight: u16,
-}
-
-impl RewardTargetSpec {
-    /// Creates a weighted direct-key reward destination (`weight >= 1`).
-    pub fn pubkey(pk: PublicKey, weight: u16) -> Option<Self> {
-        (weight >= 1).then_some(Self {
-            target: RewardTarget::Pubkey(pk),
-            weight,
-        })
-    }
-
-    /// Creates a weighted `@handle.xcr` reward destination (`weight >= 1`), normalizing the handle.
-    pub fn handle(raw_handle: &str, weight: u16) -> Option<Self> {
-        if weight == 0 {
-            return None;
-        }
-        Some(Self {
-            target: RewardTarget::from_handle(raw_handle)?,
-            weight,
-        })
-    }
-
-    /// Returns a normalized clone of this spec (`weight >= 1` and canonical handle).
-    pub fn normalized(&self) -> Option<Self> {
-        if self.weight == 0 {
-            return None;
-        }
-        Some(Self {
-            target: self.target.normalized()?,
-            weight: self.weight,
-        })
-    }
-}
-
-/// Computes the domain-separated signing digest (`"XCR.NODE.REWARD_POLICY.V1"`) for a reward
-/// policy.
-pub fn reward_policy_digest(
-    owner_pubkey: &PublicKey,
-    revision: u64,
-    targets: &[RewardTargetSpec],
-) -> Hash32 {
-    let mut canonical = Vec::with_capacity(64 + targets.len() * 40);
-    canonical.extend_from_slice(&pay_to_bytes(owner_pubkey));
-    canonical.extend_from_slice(&revision.to_le_bytes());
-    canonical.extend_from_slice(&(targets.len() as u32).to_le_bytes());
-    for spec in targets {
-        canonical.extend_from_slice(&spec.weight.to_le_bytes());
-        match &spec.target {
-            RewardTarget::Pubkey(pk) => {
-                canonical.push(1u8);
-                canonical.extend_from_slice(&pay_to_bytes(pk));
-            }
-            RewardTarget::Handle(norm) => {
-                canonical.push(2u8);
-                canonical.extend_from_slice(&(norm.len() as u16).to_le_bytes());
-                canonical.extend_from_slice(norm.as_bytes());
-            }
-        }
-    }
-    domain_hash(REWARD_POLICY_DOMAIN, &[&canonical])
-}
-
-/// Owner-authenticated reward routing policy persisted in `pay_to.policy` (`XCRPOL01`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SignedRewardPolicy {
-    pub owner_pubkey: PublicKey,
-    pub revision: u64,
-    pub targets: Vec<RewardTargetSpec>,
-    pub signature_bytes: Vec<u8>,
-}
-
-impl SignedRewardPolicy {
-    /// Signs a reward policy with the hybrid account keypair derived from `account_seed`.
-    pub fn sign(
-        account_seed: &[u8; 32],
-        revision: u64,
-        targets: Vec<RewardTargetSpec>,
-    ) -> Result<Self, DiskFormatError> {
-        let mut kp = xcr_contracts::keys::account_keypair(account_seed);
-        Self::sign_with_keypair(&mut kp, revision, targets)
-    }
-
-    /// Signs a reward policy using `kp`, normalizing any handle targets and rejecting empty or
-    /// zero-weight target lists.
-    pub fn sign_with_keypair(
-        kp: &mut Keypair,
-        revision: u64,
-        targets: Vec<RewardTargetSpec>,
-    ) -> Result<Self, DiskFormatError> {
-        if targets.is_empty() || targets.len() > MAX_REWARD_POLICY_TARGETS {
-            return Err(DiskFormatError::InvalidInput(
-                "reward policy must contain 1..=32 targets",
-            ));
-        }
-        let mut normalized_targets = Vec::with_capacity(targets.len());
-        for spec in &targets {
-            let Some(clean) = spec.normalized() else {
-                return Err(DiskFormatError::InvalidInput(
-                    "reward policy target has zero weight or invalid @handle.xcr",
-                ));
-            };
-            normalized_targets.push(clean);
-        }
-        let owner_pubkey = kp.public_key();
-        let digest = reward_policy_digest(&owner_pubkey, revision, &normalized_targets);
-        let signature_bytes = xcr_contracts::keys::sign_self_contained(kp, digest.as_bytes());
-        Ok(Self {
-            owner_pubkey,
-            revision,
-            targets: normalized_targets,
-            signature_bytes,
-        })
-    }
-
-    /// Verifies target invariants and the self-contained post-quantum/hybrid owner signature.
-    pub fn verify(&self) -> bool {
-        if self.targets.is_empty()
-            || self.targets.len() > MAX_REWARD_POLICY_TARGETS
-            || self.signature_bytes.is_empty()
-            || self.signature_bytes.len() > MAX_REWARD_POLICY_SIG_BYTES
-        {
-            return false;
-        }
-        if self
-            .targets
-            .iter()
-            .any(|t| t.weight == 0 || !t.target.is_canonical())
-        {
-            return false;
-        }
-        let digest = reward_policy_digest(&self.owner_pubkey, self.revision, &self.targets);
-        let owner_addr = self.owner_pubkey.to_address();
-        xcr_contracts::handles::verify_handle_sig(
-            &self.owner_pubkey,
-            &owner_addr,
-            &digest,
-            &self.signature_bytes,
-        )
-    }
-
-    /// Deterministically selects the active [`RewardTargetSpec`] for `epoch` using GCD-reduced
-    /// smooth weighted round-robin scheduling.
-    pub fn select_target(&self, epoch: EpochId) -> Option<&RewardTargetSpec> {
-        if self.targets.is_empty() || self.targets.iter().any(|t| t.weight == 0) {
-            return None;
-        }
-        if self.targets.len() == 1 {
-            return self.targets.first();
-        }
-        let mut g = u64::from(self.targets[0].weight);
-        for spec in &self.targets[1..] {
-            g = gcd_u64(g, u64::from(spec.weight));
-        }
-        let g = g.max(1);
-        let reduced: Vec<u64> = self
-            .targets
-            .iter()
-            .map(|t| (u64::from(t.weight) / g).max(1))
-            .collect();
-        let total: u64 = reduced.iter().copied().sum();
-        if total == 0 {
-            return self.targets.first();
-        }
-        let slot = epoch.0 % total;
-        if total <= MAX_SMOOTH_SCHEDULE_TOTAL_WEIGHT {
-            let n = reduced.len();
-            let mut current = vec![0i64; n];
-            let total_i64 = total as i64;
-            let mut chosen = 0usize;
-            for _ in 0..=slot {
-                let mut best_idx = 0usize;
-                for i in 0..n {
-                    current[i] += reduced[i] as i64;
-                    if current[i] > current[best_idx] {
-                        best_idx = i;
-                    }
-                }
-                current[best_idx] -= total_i64;
-                chosen = best_idx;
-            }
-            return self.targets.get(chosen);
-        }
-        let mut acc = 0u64;
-        for (idx, &w) in reduced.iter().enumerate() {
-            acc += w;
-            if slot < acc {
-                return self.targets.get(idx);
-            }
-        }
-        self.targets.last()
-    }
-
-    /// Serializes this policy into its versioned `XCRPOL01` binary envelope.
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64 + self.targets.len() * 36 + self.signature_bytes.len());
-        out.extend_from_slice(&REWARD_POLICY_MAGIC);
-        out.extend_from_slice(&pay_to_bytes(&self.owner_pubkey));
-        out.extend_from_slice(&self.revision.to_le_bytes());
-        out.extend_from_slice(&(self.targets.len() as u16).to_le_bytes());
-        for spec in &self.targets {
-            out.extend_from_slice(&spec.weight.to_le_bytes());
-            match &spec.target {
-                RewardTarget::Pubkey(pk) => {
-                    out.push(1u8);
-                    out.extend_from_slice(&pay_to_bytes(pk));
-                }
-                RewardTarget::Handle(norm) => {
-                    out.push(2u8);
-                    out.push(norm.len() as u8);
-                    out.extend_from_slice(norm.as_bytes());
-                }
-            }
-        }
-        out.extend_from_slice(&(self.signature_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.signature_bytes);
-        out
-    }
-
-    /// Decodes and cryptographically verifies an `XCRPOL01` binary policy envelope.
-    pub fn from_bytes(raw: &[u8]) -> Result<Self, DiskFormatError> {
-        let bad = DiskFormatError::InvalidData;
-        if raw.len() < 8 + 33 + 8 + 2 + 4 || raw[..8] != REWARD_POLICY_MAGIC {
-            return Err(bad("invalid pay_to.policy header"));
-        }
-        let mut pos = 8usize;
-        let owner_pubkey =
-            pay_to_pubkey(&raw[pos..pos + 33]).ok_or(bad("invalid policy owner key"))?;
-        pos += 33;
-        let revision = u64::from_le_bytes(
-            raw[pos..pos + 8]
-                .try_into()
-                .map_err(|_| bad("truncated policy revision"))?,
-        );
-        pos += 8;
-        let count = u16::from_le_bytes(
-            raw[pos..pos + 2]
-                .try_into()
-                .map_err(|_| bad("truncated policy target count"))?,
-        ) as usize;
-        pos += 2;
-        if count == 0 || count > MAX_REWARD_POLICY_TARGETS {
-            return Err(bad("invalid policy target count"));
-        }
-        let mut targets = Vec::with_capacity(count);
-        for _ in 0..count {
-            if pos + 3 > raw.len() {
-                return Err(bad("truncated policy target"));
-            }
-            let weight = u16::from_le_bytes([raw[pos], raw[pos + 1]]);
-            if weight == 0 {
-                return Err(bad("policy target weight cannot be zero"));
-            }
-            let kind = raw[pos + 2];
-            pos += 3;
-            let target = match kind {
-                1 => {
-                    if pos + 33 > raw.len() {
-                        return Err(bad("truncated policy pubkey target"));
-                    }
-                    let pk = pay_to_pubkey(&raw[pos..pos + 33])
-                        .ok_or(bad("invalid policy target pubkey"))?;
-                    pos += 33;
-                    RewardTarget::Pubkey(pk)
-                }
-                2 => {
-                    if pos >= raw.len() {
-                        return Err(bad("truncated policy handle length"));
-                    }
-                    let h_len = raw[pos] as usize;
-                    pos += 1;
-                    if pos + h_len > raw.len() {
-                        return Err(bad("truncated policy handle bytes"));
-                    }
-                    let text = core::str::from_utf8(&raw[pos..pos + h_len])
-                        .map_err(|_| bad("non-utf8 policy handle"))?;
-                    pos += h_len;
-                    if xcr_contracts::handles::normalize_xcr_handle(text).as_deref() != Some(text) {
-                        return Err(bad("non-canonical policy handle"));
-                    }
-                    RewardTarget::Handle(text.to_owned())
-                }
-                _ => return Err(bad("unknown policy target variant")),
-            };
-            targets.push(RewardTargetSpec { target, weight });
-        }
-        if pos + 4 > raw.len() {
-            return Err(bad("truncated policy signature length"));
-        }
-        let sig_len = u32::from_le_bytes(
-            raw[pos..pos + 4]
-                .try_into()
-                .map_err(|_| bad("truncated policy signature length"))?,
-        ) as usize;
-        pos += 4;
-        if sig_len == 0 || sig_len > MAX_REWARD_POLICY_SIG_BYTES || pos + sig_len != raw.len() {
-            return Err(bad("invalid policy signature length"));
-        }
-        let policy = Self {
-            owner_pubkey,
-            revision,
-            targets,
-            signature_bytes: raw[pos..].to_vec(),
-        };
-        if !policy.verify() {
-            return Err(bad("pay_to.policy signature verification failed"));
-        }
-        Ok(policy)
-    }
-}
-
-const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
 }
 
 // ---------------------------------------------------------------------------------------------- //
@@ -2290,6 +2043,8 @@ pub const PROPOSED_SEAL_MAGIC: [u8; 8] = *b"XCRPROP1";
 /// Exact encoded byte length of `proposed_seal.bin` (`8 + 8 + 4 + 32 = 52`).
 pub const PROPOSED_SEAL_LEN: usize = 52;
 
+const _: () = assert!(PROPOSED_SEAL_LEN == 52);
+
 /// Encodes a canonical 52-byte `XCRPROP1` `proposed_seal.bin` payload
 /// (`b"XCRPROP1" || epoch[8] || round[4] || seal_id[32]`).
 pub fn encode_proposed_seal(
@@ -2351,28 +2106,57 @@ pub fn encode_validator_bundles_envelope(bundle_count: u32, encoded_bundles: &[u
 
 /// Decodes and SHA3-256-verifies an `XCRSCB01` `validator_bundles.bin` envelope, returning
 /// `(bundle_count, borrowed_encoded_bundles_body)`.
+///
+/// Fails closed on truncation, checksum mismatch, bad magic, trailing payload bytes when
+/// `bundle_count == 0`, or an impossible `bundle_count` exceeding the payload byte length.
 pub fn decode_validator_bundles_envelope(bytes: &[u8]) -> Result<(u32, &[u8]), DiskFormatError> {
     if bytes.len() < VALIDATOR_BUNDLES_MIN_LEN {
         return Err(DiskFormatError::InvalidData(
             "XCRSCB01 validator bundles file truncated",
         ));
     }
-    let body_len = bytes.len() - 32;
-    if bytes[body_len..] != sha3_256(&bytes[..body_len]) {
+    let body_len = bytes
+        .len()
+        .checked_sub(32)
+        .ok_or(DiskFormatError::InvalidData(
+            "XCRSCB01 validator bundles file truncated",
+        ))?;
+    let body = bytes.get(..body_len).ok_or(DiskFormatError::InvalidData(
+        "XCRSCB01 validator bundles file truncated",
+    ))?;
+    let trailer = bytes.get(body_len..).ok_or(DiskFormatError::InvalidData(
+        "XCRSCB01 validator bundles file truncated",
+    ))?;
+    if trailer != sha3_256(body) {
         return Err(DiskFormatError::InvalidData(
             "XCRSCB01 validator bundles checksum mismatch",
         ));
     }
-    let body = &bytes[..body_len];
-    if body[..8] != VALIDATOR_BUNDLES_MAGIC {
+    if body.get(..8) != Some(&VALIDATOR_BUNDLES_MAGIC[..]) {
         return Err(DiskFormatError::InvalidData(
             "invalid XCRSCB01 validator bundles magic",
         ));
     }
     let count = u32::from_le_bytes(
-        body[8..12]
+        body.get(8..12)
+            .ok_or(DiskFormatError::InvalidData(
+                "invalid XCRSCB01 bundle count",
+            ))?
             .try_into()
             .map_err(|_| DiskFormatError::InvalidData("invalid XCRSCB01 bundle count"))?,
     );
-    Ok((count, &body[12..]))
+    let payload = body.get(12..).ok_or(DiskFormatError::InvalidData(
+        "XCRSCB01 validator bundles file truncated",
+    ))?;
+    if count == 0 && !payload.is_empty() {
+        return Err(DiskFormatError::InvalidData(
+            "XCRSCB01 validator bundles trailing bytes with zero count",
+        ));
+    }
+    if (count as usize) > payload.len() {
+        return Err(DiskFormatError::InvalidData(
+            "XCRSCB01 validator bundle count exceeds payload length",
+        ));
+    }
+    Ok((count, payload))
 }

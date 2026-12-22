@@ -700,7 +700,7 @@ impl ForsFewTimeKeypair {
             let mut levels = Vec::with_capacity(FORS_TREE_HEIGHT + 1);
             levels.push(lvl0);
             for h in 0..FORS_TREE_HEIGHT {
-                let prev = levels.last().unwrap();
+                let prev = &levels[h];
                 let mut next = Vec::with_capacity(prev.len() / 2);
                 for pair in prev.as_chunks::<2>().0 {
                     next.push(fors_branch_node(
@@ -840,16 +840,19 @@ impl ForsFewTimeKeypair {
 
 impl ForsFewTimePublicKey {
     /// Verifies a V1 (`ForsHashSuite::Sha256V1`) FORS signature.
+    #[must_use]
     pub fn verify(&self, message: &[u8], sig: &ForsFewTimeSignature) -> bool {
         self.verify_with_suite(ForsHashSuite::Sha256V1, message, sig)
     }
 
     /// Verifies a century-hardened V2 (`ForsHashSuite::Shake256V2`) FORS signature (`[E-06]`).
+    #[must_use]
     pub fn verify_shake256(&self, message: &[u8], sig: &ForsFewTimeSignature) -> bool {
         self.verify_with_suite(ForsHashSuite::Shake256V2, message, sig)
     }
 
     /// Verifies `sig` over `message` under the explicit `suite`.
+    #[must_use]
     pub fn verify_with_suite(
         &self,
         suite: ForsHashSuite,

@@ -109,7 +109,11 @@ pub fn execute(
         sponsor,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     // Check replay nullifier BEFORE verifying `LimitedKeyGrant`'s owner signature.
     if !*is_revoke && state.spent_nullifiers.contains(spend_id) {

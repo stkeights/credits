@@ -37,6 +37,8 @@
 //! unless it is canonical (below `p`), and the decoders and the verifier never panic on
 //! arbitrary bytes.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use xcr_primitives::{Address, ChainDomain, Hash32};
 use xcr_stark::field::P;
 use xcr_stark::{FieldElement, Fp, Fp3, StarkProof};

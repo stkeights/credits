@@ -242,6 +242,7 @@ mod tests {
 
     /// XCR-21: every shape of spend and legacy-sweep proof the pool accepts has at least 100
     /// bits of *proven* soundness under the consensus parameters.
+    #[cfg(feature = "release-suite")]
     #[test]
     fn every_pool_statement_shape_has_100_proven_bits() {
         let d = |t: u64| [Fp::new(t), Fp::ZERO, Fp::ZERO, Fp::ZERO];
@@ -276,6 +277,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "release-suite")]
     #[test]
     fn every_pool_statement_shape_under_pq128_sha3_384_breaks_sha256_bht_cap() {
         let d = |t: u64| [Fp::new(t), Fp::ZERO, Fp::ZERO, Fp::ZERO];

@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-//! Storage-backend abstraction ([`StateStore`], [`WriteBatch`]), retired legacy account index
+//! Storage batch types ([`BatchOp`], [`WriteBatch`]), retired legacy account index
 //! registry stub ([`AccountIndexRegistry`]), canonical [`resolve_consensus_account_ref`], and
 //! bounded LRU eviction tracking for uncommitted witness key bundles.
 //!
@@ -41,10 +41,7 @@
 //!   [`Address`] ([`AccountRef::Hash32`]). [`AccountIndexRegistry`] and [`AccountRef::Index`] are
 //!   permanently retired from consensus (`[E-03]`) so genesis replay and snapshot-synced nodes
 //!   never diverge and `LedgerState` never accumulates ~120 GB RAM per 1B accounts.
-//! - `[SAFE-LOCAL]`: `StateStore` trait, `WriteBatch`, and `KeyBundleLru` (uncommitted witness cache).
-//!
-//! Keeping the key-value storage trait inside `xcr-state` allows `xcr-core` / `xcr-storage` to
-//! plug in RocksDB, MDBX, or Carmen without altering `xcr-protocol` consensus crates.
+//! - `[SAFE-LOCAL]`: `WriteBatch` and `KeyBundleLru` (uncommitted witness cache).
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -68,7 +65,7 @@ pub enum BatchOp {
     Delete(Vec<u8>),
 }
 
-/// Ordered collection of atomic key-value mutations applied via [`StateStore::put_batch`].
+/// Ordered collection of atomic key-value mutations applied to a state backend.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriteBatch {
     ops: Vec<BatchOp>,
@@ -152,7 +149,8 @@ pub fn batch_ops_hash(ops: &[BatchOp]) -> Hash32 {
     domain_hash("XCR.STORE.BATCH_OPS.V1", &[&encoded])
 }
 
-/// Pluggable key-value persistence trait for external state backends (RocksDB, MDBX, Carmen).
+/// Pluggable key-value persistence trait for test state overlays.
+#[cfg(test)]
 pub trait StateStore {
     /// Looks up the raw bytes stored at `key`, if present.
     fn get(&self, key: &[u8]) -> Option<Vec<u8>>;
@@ -160,10 +158,12 @@ pub trait StateStore {
     fn put_batch(&mut self, ops: &[BatchOp]);
 }
 
-/// Deterministic in-memory [`StateStore`] backed by a [`BTreeMap`], for tests and light overlays.
+/// Deterministic in-memory [`StateStore`] backed by a [`BTreeMap`], for unit tests.
+#[cfg(test)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InMemoryStateStore(pub BTreeMap<Vec<u8>, Vec<u8>>);
 
+#[cfg(test)]
 impl InMemoryStateStore {
     /// Creates an empty in-memory store.
     #[inline]
@@ -172,6 +172,7 @@ impl InMemoryStateStore {
     }
 }
 
+#[cfg(test)]
 impl StateStore for InMemoryStateStore {
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
         self.0.get(key).cloned()

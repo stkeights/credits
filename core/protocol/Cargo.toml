@@ -28,6 +28,13 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+unused_must_use = "deny"
+unreachable_patterns = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
 
 # Optimize finite-field, Curve25519, and Bulletproof IPA math in dev/test builds.
 [profile.dev.package.xcr-crypto]

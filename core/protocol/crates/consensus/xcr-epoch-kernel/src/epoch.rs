@@ -256,7 +256,9 @@ pub fn derive_epoch_difficulty_q8(
         .iter()
         .filter_map(|(sh, _, _)| match &sh.work {
             WorkProof::CpuVm { digest, .. } => Some(digest_difficulty_q8(digest)),
-            _ => None,
+            WorkProof::RecursiveZkState { .. }
+            | WorkProof::EdgeRelay { .. }
+            | WorkProof::EarnOnlyCpu { .. } => None,
         })
         .collect();
     if cpu_q8s.is_empty() {

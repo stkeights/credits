@@ -187,6 +187,7 @@ impl MultisigPolicy {
     }
 
     /// Checks one share against this policy and `message`.
+    #[must_use]
     pub fn verify_share(&self, index: u8, signature: &Signature, message: &[u8]) -> bool {
         self.members
             .get(usize::from(index))
@@ -317,7 +318,41 @@ pub(crate) fn decode(body: &[u8]) -> Option<Signature> {
             (Signature::SlhDsa(raw), SignatureScheme::SlhDsa256s) => {
                 raw.len() == SLH_DSA_256S_SIG_WITH_PK_BYTES
             }
-            _ => false,
+            (
+                Signature::FastSchnorr { .. }
+                | Signature::PqWots { .. }
+                | Signature::Multisig { .. },
+                _,
+            )
+            | (
+                Signature::Hybrid { .. },
+                SignatureScheme::AccountSchnorr25519
+                | SignatureScheme::Ed25519
+                | SignatureScheme::WotsPlusMerkle
+                | SignatureScheme::HybridMultisig
+                | SignatureScheme::SlhDsa
+                | SignatureScheme::HybridMlDsa87
+                | SignatureScheme::SlhDsa256s,
+            )
+            | (
+                Signature::Hybrid87 { .. },
+                SignatureScheme::AccountSchnorr25519
+                | SignatureScheme::Ed25519
+                | SignatureScheme::WotsPlusMerkle
+                | SignatureScheme::HybridSchnorr25519MlDsa65
+                | SignatureScheme::HybridMultisig
+                | SignatureScheme::SlhDsa
+                | SignatureScheme::SlhDsa256s,
+            )
+            | (
+                Signature::SlhDsa(_),
+                SignatureScheme::AccountSchnorr25519
+                | SignatureScheme::Ed25519
+                | SignatureScheme::WotsPlusMerkle
+                | SignatureScheme::HybridSchnorr25519MlDsa65
+                | SignatureScheme::HybridMultisig
+                | SignatureScheme::HybridMlDsa87,
+            ) => false,
         };
         if !matches_member_scheme {
             return None;

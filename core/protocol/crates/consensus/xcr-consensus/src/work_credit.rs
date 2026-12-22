@@ -39,7 +39,7 @@
 //! one epoch. It is a measure. It does not move credits between people, and it does not mint
 //! a coin.
 
-use xcr_primitives::{Address, Amount, BITS_PER_CREDIT, EpochId, Hash32};
+use xcr_primitives::{Address, Amount, BITS_PER_CREDIT, EpochId, Hash32, U256};
 
 /// Fixed-point unit `1.000000`.
 pub const MICRO_SCALE: u64 = 1_000_000;
@@ -52,52 +52,11 @@ pub const MAX_WORK_PER_CREDIT_MICROS: u64 = u64::MAX / 2;
 /// un-normalized physical PoNC work never saturates `u128::MAX` or wraps (`[C-03]`).
 pub const MAX_WORK_PER_CREDIT_MICROS_U128: u128 = u128::MAX / 128;
 
-#[inline]
-const fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
-    let mask = 0xffff_ffff_ffff_ffffu128;
-    let a_lo = a & mask;
-    let a_hi = a >> 64;
-    let b_lo = b & mask;
-    let b_hi = b >> 64;
-
-    let ll = a_lo * b_lo;
-    let lh = a_lo * b_hi;
-    let hl = a_hi * b_lo;
-    let hh = a_hi * b_hi;
-
-    let (mid, carry1) = lh.overflowing_add(hl);
-    let (lo, carry2) = ll.overflowing_add(mid << 64);
-    let hi = hh + (mid >> 64) + ((carry1 as u128) << 64) + (carry2 as u128);
-    (hi, lo)
-}
-
 /// Exact `floor(a * b / c)` for `c > 0` using 256-bit intermediate product so `work * 10^18`
 /// never prematurely saturates `u128::MAX` before dividing by `distributed_xcr.bits()` (`[C-03]`).
 #[inline]
 pub(crate) const fn mul_div_floor_u128(a: u128, b: u128, c: u128) -> u128 {
-    if let Some(prod) = a.checked_mul(b) {
-        return prod / c;
-    }
-    let (hi, lo) = mul_u128_wide(a, b);
-    if hi >= c {
-        return u128::MAX;
-    }
-    let mut rem = hi;
-    let mut q = 0u128;
-    let mut i = 128u32;
-    while i > 0 {
-        i -= 1;
-        let bit = (lo >> i) & 1;
-        let overflow = rem >> 127;
-        let next_rem = (rem << 1) | bit;
-        if overflow != 0 || next_rem >= c {
-            rem = next_rem.wrapping_sub(c);
-            q |= 1u128 << i;
-        } else {
-            rem = next_rem;
-        }
-    }
-    q
+    U256::mul_div_floor_saturating(a, b, c)
 }
 
 /// Credits paid (in 12-decimal bits) and verified work units for one observation, packed as 32
@@ -306,6 +265,7 @@ pub fn compute_correlation_jail_epochs(
 /// Applies quadratic inactivity-leak weight decay (`w - floor(w * delta^2 / K)`, floored at `0`)
 /// to an offline validator once finalization stalls past [`INACTIVITY_LEAK_START_EPOCHS`], allowing
 /// online members to regain `>= 2W/3 + 1` without ever lowering the BFT quorum fraction (`C-03`).
+#[must_use]
 pub fn apply_inactivity_leak_weight(
     weight: u64,
     missed_epochs_past_start: u64,

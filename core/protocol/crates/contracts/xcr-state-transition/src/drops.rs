@@ -80,7 +80,11 @@ pub fn create(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     {
         if state.spent_nullifiers.contains(drop_id) {
@@ -163,7 +167,11 @@ pub fn claim(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
         claim_sig,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let claim_tx = drop_claim_tx_id(drop_id, claimant);
     if state.spent_nullifiers.contains(&claim_tx) {
@@ -310,7 +318,11 @@ pub fn reclaim(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let reclaim_tx = drop_reclaim_tx_id(drop_id, creator);
     if state.spent_nullifiers.contains(&reclaim_tx) {

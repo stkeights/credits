@@ -36,6 +36,8 @@
 //! miden-crypto's Rust implementation (constants, MDS, sponge rules, 19 test vectors) and its
 //! independent Python reference (its own copy of the constants, MDS row and expected digests).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use xcr_crypto::sha256;
 use xcr_stark::Fp;
 use xcr_stark::rpo::{

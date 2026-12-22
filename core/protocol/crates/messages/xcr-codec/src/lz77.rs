@@ -64,6 +64,10 @@ pub const CODEC_LZ77: u8 = 1;
 /// Maximum permitted `uncompressed_len / compressed_len` expansion ratio.
 pub const MAX_EXPANSION_RATIO: usize = 16;
 
+const _: () = assert!(CODEC_RAW == 0);
+const _: () = assert!(CODEC_LZ77 == 1);
+const _: () = assert!(MAX_EXPANSION_RATIO == 16);
+
 const WINDOW_BITS: usize = 12;
 const WINDOW_SIZE: usize = 1 << WINDOW_BITS; // 4096
 const WINDOW_MASK: usize = WINDOW_SIZE - 1;
@@ -348,6 +352,17 @@ fn check_output_bounds(
 ///
 /// Chooses [`CODEC_LZ77`] only when `try_compress` is `true`, the compressed payload is strictly
 /// smaller than `raw`, and `raw.len() <= compressed.len().saturating_mul(MAX_EXPANSION_RATIO)`.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_codec::lz77::{CODEC_LZ77, decode_framed_payload, encode_framed_payload};
+///
+/// let payload = b"credits-xcr-lz77-".repeat(12);
+/// let framed = encode_framed_payload(&payload, true);
+/// assert_eq!(framed[0], CODEC_LZ77);
+/// assert_eq!(decode_framed_payload(&framed, 4096).unwrap(), payload);
+/// ```
 pub fn encode_framed_payload(raw: &[u8], try_compress: bool) -> Vec<u8> {
     if try_compress && !raw.is_empty() {
         let compressed = compress_lz77(raw);

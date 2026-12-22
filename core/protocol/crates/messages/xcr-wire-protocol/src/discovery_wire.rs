@@ -740,7 +740,8 @@ fn encode_clean_dht_routers_bytes(clean: &[SocketAddr]) -> Vec<u8> {
     let mut body = Vec::with_capacity(7 + clean.len() * 19 + 8);
     body.extend_from_slice(&DHT_ROUTERS_MAGIC);
     body.push(DHT_ROUTERS_VERSION);
-    body.extend_from_slice(&(clean.len() as u16).to_le_bytes());
+    let count = u16::try_from(clean.len()).unwrap_or(u16::MAX);
+    body.extend_from_slice(&count.to_le_bytes());
     for addr in clean {
         encode_socket_addr(addr, &mut body);
     }
@@ -1068,9 +1069,9 @@ impl SignedLanRendezvousFrame {
         out.extend_from_slice(&self.nonce.to_le_bytes());
         out.push(self.public_key.scheme as u8);
         out.extend_from_slice(self.public_key.merkle_root.as_bytes());
-        let len = self.signature.len().min(usize::from(u16::MAX));
-        out.extend_from_slice(&(len as u16).to_le_bytes());
-        out.extend_from_slice(&self.signature[..len]);
+        let len = u16::try_from(self.signature.len()).unwrap_or(u16::MAX);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&self.signature[..usize::from(len)]);
         out
     }
 
@@ -1161,7 +1162,8 @@ pub fn derive_hole_punch_nonce(
             peer_b.as_bytes(),
         ],
     );
-    u64::from_le_bytes(nonce_hash.0[..8].try_into().expect("8-byte slice"))
+    let (words, _) = nonce_hash.0.as_chunks::<8>();
+    u64::from_le_bytes(words[0])
 }
 
 /// Coordinated 2-packet UDP hole-punch instruction (`XCHP`) and 53-byte probe (`XCPP`).
@@ -1209,14 +1211,16 @@ impl HolePunchPlan {
         let target_ok = target_external_addr.port() != 0
             && (is_public_ip(&target_external_addr.ip())
                 || (allow_loopback && target_external_addr.ip().is_loopback()));
-        if !target_ok || pos + 3 != bytes.len() {
+        let end = pos.checked_add(3)?;
+        if !target_ok || end != bytes.len() {
             return None;
         }
-        let probe_packets = bytes[pos];
+        let probe_packets = *bytes.get(pos)?;
         if probe_packets == 0 || probe_packets > Self::MAX_PROBE_PACKETS {
             return None;
         }
-        let retry_spacing_ms = u16::from_le_bytes(bytes[pos + 1..pos + 3].try_into().ok()?);
+        let spacing_start = pos.checked_add(1)?;
+        let retry_spacing_ms = u16::from_le_bytes(bytes.get(spacing_start..end)?.try_into().ok()?);
         Some(Self {
             session_nonce,
             target_peer,
@@ -1710,28 +1714,31 @@ impl<'a> BencodeVal<'a> {
 }
 
 fn parse_bencode_bytes<'a>(input: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
-    let start = *pos;
-    if start >= input.len() || !input[start].is_ascii_digit() {
+    let first = *input.get(*pos)?;
+    if !first.is_ascii_digit() {
         return None;
     }
     let mut len = 0usize;
     let mut digits = 0usize;
-    while *pos < input.len() && input[*pos].is_ascii_digit() {
-        let d = (input[*pos] - b'0') as usize;
+    while let Some(&b) = input.get(*pos) {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        let d = (b - b'0') as usize;
         if digits == 1 && len == 0 {
             return None;
         }
         len = len.checked_mul(10)?.checked_add(d)?;
-        *pos += 1;
+        *pos = pos.checked_add(1)?;
         digits += 1;
         if digits > 6 || len > MAX_KRPC_PACKET_BYTES {
             return None;
         }
     }
-    if *pos >= input.len() || input[*pos] != b':' {
+    if input.get(*pos).copied() != Some(b':') {
         return None;
     }
-    *pos += 1;
+    *pos = pos.checked_add(1)?;
     let end = pos.checked_add(len)?;
     let slice = input.get(*pos..end)?;
     *pos = end;
@@ -1744,33 +1751,37 @@ fn parse_bencode_value<'a>(
     depth: usize,
     budget: &mut usize,
 ) -> Option<BencodeVal<'a>> {
-    if depth > MAX_BENCODE_DEPTH || *budget == 0 || *pos >= input.len() {
+    if depth > MAX_BENCODE_DEPTH || *budget == 0 {
         return None;
     }
+    let tag = *input.get(*pos)?;
     *budget -= 1;
-    match input[*pos] {
+    match tag {
         b'i' => {
-            *pos += 1;
-            let neg = if *pos < input.len() && input[*pos] == b'-' {
-                *pos += 1;
+            *pos = pos.checked_add(1)?;
+            let neg = if input.get(*pos).copied() == Some(b'-') {
+                *pos = pos.checked_add(1)?;
                 true
             } else {
                 false
             };
-            if *pos >= input.len() || !input[*pos].is_ascii_digit() {
+            let first_digit = *input.get(*pos)?;
+            if !first_digit.is_ascii_digit() {
                 return None;
             }
-            let first_digit = input[*pos];
             let mut acc = 0i64;
             let mut count = 0usize;
-            while *pos < input.len() && input[*pos].is_ascii_digit() {
-                let d = i64::from(input[*pos] - b'0');
+            while let Some(&b) = input.get(*pos) {
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                let d = i64::from(b - b'0');
                 acc = if neg {
                     acc.checked_mul(10)?.checked_sub(d)?
                 } else {
                     acc.checked_mul(10)?.checked_add(d)?
                 };
-                *pos += 1;
+                *pos = pos.checked_add(1)?;
                 count += 1;
                 if count > 19 {
                     return None;
@@ -1779,28 +1790,34 @@ fn parse_bencode_value<'a>(
             if (neg && acc == 0) || (first_digit == b'0' && count > 1) {
                 return None;
             }
-            if *pos >= input.len() || input[*pos] != b'e' {
+            if input.get(*pos).copied() != Some(b'e') {
                 return None;
             }
-            *pos += 1;
+            *pos = pos.checked_add(1)?;
             Some(BencodeVal::Int(acc))
         }
         b'l' => {
-            *pos += 1;
+            *pos = pos.checked_add(1)?;
             let mut items = Vec::new();
-            while *pos < input.len() && input[*pos] != b'e' {
+            while let Some(&b) = input.get(*pos) {
+                if b == b'e' {
+                    break;
+                }
                 items.push(parse_bencode_value(input, pos, depth + 1, budget)?);
             }
-            if *pos >= input.len() || input[*pos] != b'e' {
+            if input.get(*pos).copied() != Some(b'e') {
                 return None;
             }
-            *pos += 1;
+            *pos = pos.checked_add(1)?;
             Some(BencodeVal::List(items))
         }
         b'd' => {
-            *pos += 1;
+            *pos = pos.checked_add(1)?;
             let mut entries = Vec::new();
-            while *pos < input.len() && input[*pos] != b'e' {
+            while let Some(&b) = input.get(*pos) {
+                if b == b'e' {
+                    break;
+                }
                 if *budget == 0 {
                     return None;
                 }
@@ -1809,10 +1826,10 @@ fn parse_bencode_value<'a>(
                 let val = parse_bencode_value(input, pos, depth + 1, budget)?;
                 entries.push((key, val));
             }
-            if *pos >= input.len() || input[*pos] != b'e' {
+            if input.get(*pos).copied() != Some(b'e') {
                 return None;
             }
-            *pos += 1;
+            *pos = pos.checked_add(1)?;
             Some(BencodeVal::Dict(entries))
         }
         b'0'..=b'9' => parse_bencode_bytes(input, pos).map(BencodeVal::Bytes),
@@ -2092,8 +2109,9 @@ pub fn derive_link_sketch_keys(
             &salt_nonce.to_le_bytes(),
         ],
     );
-    let k0 = u64::from_le_bytes(digest.0[0..8].try_into().expect("first 8 digest bytes"));
-    let k1 = u64::from_le_bytes(digest.0[8..16].try_into().expect("second 8 digest bytes"));
+    let (words, _) = digest.0.as_chunks::<8>();
+    let k0 = u64::from_le_bytes(words[0]);
+    let k1 = u64::from_le_bytes(words[1]);
     (k0, k1)
 }
 
@@ -2102,9 +2120,9 @@ pub fn derive_link_sketch_keys(
 #[must_use]
 pub fn derive_sketch_rotation_seed(local_peer: &Address) -> (u64, u64) {
     let seed_hash = domain_hash(SKETCH_ROTATION_DOMAIN, &[local_peer.as_bytes()]);
-    let rotation_seed = u64::from_le_bytes(seed_hash.0[0..8].try_into().expect("8-byte slice"));
-    let initial_nonce =
-        u64::from_le_bytes(seed_hash.0[8..16].try_into().expect("8-byte slice")).max(1);
+    let (words, _) = seed_hash.0.as_chunks::<8>();
+    let rotation_seed = u64::from_le_bytes(words[0]);
+    let initial_nonce = u64::from_le_bytes(words[1]).max(1);
     (rotation_seed, initial_nonce)
 }
 

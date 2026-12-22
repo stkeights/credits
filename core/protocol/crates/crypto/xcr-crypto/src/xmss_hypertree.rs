@@ -75,6 +75,7 @@ pub const XMSS_HYPERTREE_DEFAULT_MAX_LEAVES: u32 = 1 << XMSS_HYPERTREE_DEFAULT_H
 
 const XMSS_SHAKE256_MSG_DOMAIN: &str = "XCR.XMSS.SHAKE256.MSG.V2";
 const XMSS_SHAKE256_CHAIN_MSG_DOMAIN: &str = "XCR.XMSS.SHAKE256.MSG.CHAIN.V1";
+#[cfg(test)]
 const XMSS_ROLLOVER_DOMAIN: &str = "XCR.XMSS.SHAKE256.ROLLOVER.V1";
 const XMSS_ROLLOVER_CHAIN_DOMAIN: &str = "XCR.XMSS.SHAKE256.ROLLOVER.CHAIN.V1";
 
@@ -469,9 +470,11 @@ pub struct XmssRootRolloverCert {
 }
 
 impl XmssRootRolloverCert {
-    /// Deterministic SHAKE256 digest signed by `previous_pk` to certify `next_pk`.
+    /// Deterministic SHAKE256 digest signed by `previous_pk` to certify `next_pk` (test-only
+    /// non-chain-bound legacy variant; production callers MUST use [`Self::signing_digest_for_chain`]).
+    #[cfg(test)]
     #[must_use]
-    pub fn signing_digest(
+    pub(crate) fn signing_digest(
         previous_pk: &XmssHypertreePublicKey,
         next_epoch: u64,
         next_pk: &XmssHypertreePublicKey,
@@ -486,8 +489,11 @@ impl XmssRootRolloverCert {
         )
     }
 
+    /// Test-only non-chain-bound verification helper; production callers MUST use
+    /// [`Self::verify_for_chain`] so rollover certificates cannot replay across networks.
+    #[cfg(test)]
     #[must_use]
-    pub fn verify(&self) -> bool {
+    pub(crate) fn verify(&self) -> bool {
         if self.previous_pk == self.next_pk {
             return false;
         }
@@ -671,8 +677,10 @@ impl XmssHypertreeKeypair {
         self.sign_one_time(digest.as_bytes(), store)
     }
 
-    /// Signs a chained root-rollover certificate authorizing `next_pk` starting at `next_epoch`.
-    pub fn sign_root_rollover<S: OneTimeLeafStore + ?Sized>(
+    /// Signs a non-chain-bound root-rollover certificate (test-only; production callers MUST use
+    /// [`Self::sign_root_rollover_for_chain`]).
+    #[cfg(test)]
+    pub(crate) fn sign_root_rollover<S: OneTimeLeafStore + ?Sized>(
         &mut self,
         next_epoch: u64,
         next_pk: &XmssHypertreePublicKey,
@@ -745,11 +753,11 @@ impl XmssHypertreeKeypair {
             let tree_id = remaining_index >> self.params.subtree_height;
             let layer_u8 = layer_idx as u8;
 
-            let need_rebuild = !matches!(
-                self.cached_subtrees[layer_idx],
-                Some((cached_id, _, _)) if cached_id == tree_id
-            );
-            if need_rebuild {
+            let slot = &mut self.cached_subtrees[layer_idx];
+            if !matches!(slot, Some((cached_id, _, _)) if *cached_id == tree_id) {
+                *slot = None;
+            }
+            let (_, tree_nodes, sub_root) = slot.get_or_insert_with(|| {
                 let (nodes, sub_root) = build_subtree(
                     &self.master_seed,
                     &self.pub_seed,
@@ -757,11 +765,8 @@ impl XmssHypertreeKeypair {
                     layer_u8,
                     tree_id,
                 );
-                self.cached_subtrees[layer_idx] = Some((tree_id, nodes, sub_root));
-            }
-            let (_, tree_nodes, sub_root) = self.cached_subtrees[layer_idx]
-                .as_ref()
-                .expect("subtree was just cached");
+                (tree_id, nodes, sub_root)
+            });
 
             let digits = wots_shake256_message_digits(
                 &self.public.root,

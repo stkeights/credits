@@ -123,6 +123,7 @@ impl PausableModule {
     /// Applies a strict `enabled -> paused` (`true -> false`) transition for `self` on `rules`.
     /// Returns `None` if the module is already paused/off so `PauseModule` can NEVER be abused
     /// to re-enable a module or act as a no-op smuggling entry (`HIGH-03`).
+    #[must_use]
     pub const fn apply_pause(self, mut rules: ProtocolRules) -> Option<ProtocolRules> {
         match self {
             Self::ShieldedPoolDeposits => {
@@ -927,6 +928,17 @@ pub struct SignalTallyRow {
 
 impl RuleSchedule {
     /// The rule table this release defines for `network`.
+    ///
+    /// ```
+    /// use xcr_consensus::{NetworkProfile, RuleSchedule};
+    /// use xcr_primitives::EpochId;
+    ///
+    /// let mainnet = RuleSchedule::for_network(NetworkProfile::Mainnet);
+    /// assert_eq!(mainnet.check(), Ok(()));
+    /// let r0 = mainnet.rules_at(EpochId(0));
+    /// assert!(r0.recursive_zk_fold_enabled);
+    /// assert!(r0.shielded_pool_deposits);
+    /// ```
     pub fn for_network(network: NetworkProfile) -> Self {
         let table = match network {
             NetworkProfile::Mainnet => MAINNET_TABLE,
@@ -963,7 +975,7 @@ impl RuleSchedule {
                         boundaries.push(*at);
                     }
                 }
-                _ => {}
+                Activation::Genesis | Activation::PauseModule { .. } => {}
             }
         }
         boundaries.sort_unstable();
@@ -1045,7 +1057,9 @@ impl RuleSchedule {
         if self.network == NetworkProfile::Mainnet {
             return Err("test activations are refused on mainnet");
         }
-        let last = self.entries.last().expect("a schedule always has genesis");
+        let Some(last) = self.entries.last() else {
+            return Err("rule table is empty");
+        };
         if let Some(prev) = last_fixed_epoch(&self.entries)
             && epoch <= prev
         {
@@ -1069,6 +1083,7 @@ impl RuleSchedule {
 
     /// Adds a signalled test deployment (`bit < 24`) on a local devnet or testnet. Refused on
     /// mainnet (real mainnet deployments live in `MAINNET_TABLE`).
+    #[cfg(any(test, feature = "release-suite"))]
     pub fn with_local_test_signalled_activation(
         mut self,
         bit: u8,
@@ -1083,7 +1098,9 @@ impl RuleSchedule {
         if u32::from(bit) >= SIGNAL_VERSION_SHIFT || window_epochs == 0 {
             return Err("signal bit must be 0..23 and window_epochs >= 1");
         }
-        let last = self.entries.last().expect("a schedule always has genesis");
+        let Some(last) = self.entries.last() else {
+            return Err("rule table is empty");
+        };
         let mut rules = last.rules;
         rules.version = last.rules.version + 1;
         change(&mut rules);
@@ -1517,7 +1534,9 @@ impl RuleSchedule {
                     };
                     (at > epoch).then_some((e.rules.version, at))
                 }
-                _ => None,
+                Activation::Genesis | Activation::Fixed { .. } | Activation::PauseModule { .. } => {
+                    None
+                }
             })
             .collect()
     }
@@ -1725,7 +1744,7 @@ fn compute_bps_u128(yes: u128, total: u128) -> u64 {
 fn last_fixed_epoch(entries: &[RuleEntry]) -> Option<EpochId> {
     entries.iter().rev().find_map(|e| match e.activation {
         Activation::Fixed { epoch, .. } | Activation::PauseModule { epoch, .. } => Some(epoch),
-        _ => None,
+        Activation::Genesis | Activation::Signalled { .. } => None,
     })
 }
 

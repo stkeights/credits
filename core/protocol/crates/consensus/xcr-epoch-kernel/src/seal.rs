@@ -231,43 +231,73 @@ pub fn propose_seal_time_with_median_and_blackout_recovery(
     )
 }
 
-/// The contents of a seal, as its id commits to them: the contract operations in the order they
-/// run, what is reserved for them, the fees it settles, and every share exactly as it is
-/// gossiped (its work, weight and reward) with the keys named for it.
-pub fn seal_body_digest(
+/// Checked variant of [`seal_body_digest`] failing closed on any structurally invalid reserve
+/// or share wire payload instead of panicking.
+pub fn try_seal_body_digest(
     ops: &[Hash32],
     reserves: &SealReserves,
     settled_fees: Amount,
     shares: &[(ComputeShare, PublicKey, PublicKey)],
-) -> Hash32 {
+) -> Result<Hash32, &'static str> {
+    let ops_len = u32::try_from(ops.len()).map_err(|_| "seal ops count exceeds u32::MAX")?;
+    let shares_len =
+        u32::try_from(shares.len()).map_err(|_| "seal shares count exceeds u32::MAX")?;
     let mut reserved = Vec::with_capacity(reserves.encoded_len());
-    reserves.encode_into(&mut reserved);
-    let mut op_ids = Vec::with_capacity(ops.len() * 32);
+    reserves
+        .try_encode_into(&mut reserved)
+        .map_err(|_| "seal reserves failed canonical wire encoding")?;
+    let mut op_ids = Vec::with_capacity(ops.len().saturating_mul(32));
     for op in ops {
         op_ids.extend_from_slice(op.as_bytes());
     }
-    let mut share_hashes = Vec::with_capacity(shares.len() * 32);
+    let mut share_hashes = Vec::with_capacity(shares.len().saturating_mul(32));
     for (share, author_pubkey, reward_pubkey) in shares {
         let encoded = P2pMessage::GossipShare {
             share: share.clone(),
             author_pubkey: *author_pubkey,
             reward_pubkey: *reward_pubkey,
         }
-        .encode();
+        .try_encode()
+        .map_err(|_| "seal share failed canonical wire encoding")?;
         share_hashes
             .extend_from_slice(domain_hash("XCR.MESH.SEAL.SHARE.V3", &[&encoded]).as_bytes());
     }
-    domain_hash(
+    Ok(domain_hash(
         "XCR.MESH.SEAL_BODY.V1",
         &[
-            &(ops.len() as u32).to_le_bytes(),
+            &ops_len.to_le_bytes(),
             &op_ids,
             &reserved,
             &settled_fees.bits().to_le_bytes(),
-            &(shares.len() as u32).to_le_bytes(),
+            &shares_len.to_le_bytes(),
             &share_hashes,
         ],
-    )
+    ))
+}
+
+/// The contents of a seal, as its id commits to them: the contract operations in the order they
+/// run, what is reserved for them, the fees it settles, and every share exactly as it is
+/// gossiped (its work, weight and reward) with the keys named for it.
+///
+/// Delegates to [`try_seal_body_digest`] without panicking; malformed inputs fail closed to a
+/// distinct domain-separated error sentinel digest.
+pub fn seal_body_digest(
+    ops: &[Hash32],
+    reserves: &SealReserves,
+    settled_fees: Amount,
+    shares: &[(ComputeShare, PublicKey, PublicKey)],
+) -> Hash32 {
+    try_seal_body_digest(ops, reserves, settled_fees, shares).unwrap_or_else(|_| {
+        domain_hash(
+            "XCR.MESH.SEAL_BODY.V1",
+            &[
+                b"XCR.SEAL_BODY.ENCODE_ERR",
+                &(ops.len() as u64).to_le_bytes(),
+                &settled_fees.bits().to_le_bytes(),
+                &(shares.len() as u64).to_le_bytes(),
+            ],
+        )
+    })
 }
 
 /// Supply-line body digest (`XCR.MESH.SEAL_BODY.V2`, `docs/SUPPLY_MANAGEMENT.md` §2.4,
@@ -294,7 +324,16 @@ pub fn seal_body_digest_v2(
 ///   `trailing_fee_ems_bits.div_ceil(FEE_EMS_TIME_CONSTANT_EPOCHS)` (`>= 1` whenever non-zero),
 ///   so 1,000 years of idle 0-fee epochs decays smoothly to exact `0` instead of stalling
 ///   permanently at `< 525,600` bits (`< 5.26e-7 XCR`) due to integer floor truncation.
+///
+/// ```
+/// use xcr_epoch_kernel::next_trailing_fee_ems_bits_no_stall;
+/// use xcr_primitives::Amount;
+///
+/// assert_eq!(next_trailing_fee_ems_bits_no_stall(1, Amount::ZERO), 0);
+/// assert_eq!(next_trailing_fee_ems_bits_no_stall(0, Amount::from_bits(500)), 500);
+/// ```
 #[inline]
+#[must_use]
 pub const fn next_trailing_fee_ems_bits_no_stall(
     trailing_fee_ems_bits: u128,
     settled_fees: Amount,
@@ -388,6 +427,19 @@ pub fn seal_body_digest_v3(
     )
 }
 
+/// Checked variant of [`seal_header_id`] failing closed on any structurally invalid
+/// [`SealHeader`] wire payload instead of panicking.
+pub fn try_seal_header_id(
+    chain: &ChainDomain,
+    header: &SealHeader,
+) -> Result<Hash32, &'static str> {
+    let mut bytes = Vec::with_capacity(header.encoded_len());
+    header
+        .try_encode_into(&mut bytes)
+        .map_err(|_| "seal header failed canonical wire encoding")?;
+    Ok(chain_domain_hash("XCR.MESH.SEAL.V6", chain, &[&bytes]))
+}
+
 /// A seal's id: what its votes are cast on. It commits, bound to the network and its genesis,
 /// to everything in `header`: the version, shard, epoch and its seed, the seal before it, the
 /// time, chain domain commitment, state root, cumulative PoNC work, payout root, relay context
@@ -395,16 +447,25 @@ pub fn seal_body_digest_v3(
 /// and the Security Endurance Pool). Changing any of them gives a different seal, so a
 /// certificate on this id proves the whole header.
 pub fn seal_header_id(chain: &ChainDomain, header: &SealHeader) -> Hash32 {
-    let mut bytes = Vec::with_capacity(header.encoded_len());
-    header.encode_into(&mut bytes);
-    chain_domain_hash("XCR.MESH.SEAL.V6", chain, &[&bytes])
+    try_seal_header_id(chain, header).unwrap_or_else(|_| {
+        chain_domain_hash(
+            "XCR.MESH.SEAL.V6",
+            chain,
+            &[
+                b"XCR.SEAL_HEADER.ENCODE_ERR",
+                &header.epoch.0.to_le_bytes(),
+                header.body_digest.as_bytes(),
+            ],
+        )
+    })
 }
 
 /// The root of a committee: its epoch and every member's address, key and voting weight, in
 /// address order. A seal names the committee it elects by this root.
 pub fn committee_root(committee: &QuorumCommittee) -> Hash32 {
     let members = committee.members();
-    let mut bytes = Vec::with_capacity(members.len() * 73);
+    let member_count = u32::try_from(members.len()).unwrap_or(u32::MAX);
+    let mut bytes = Vec::with_capacity(members.len().saturating_mul(73));
     for m in members {
         bytes.extend_from_slice(m.address.as_bytes());
         bytes.push(m.public_key.scheme as u8);
@@ -415,7 +476,7 @@ pub fn committee_root(committee: &QuorumCommittee) -> Hash32 {
         "XCR.MESH.COMMITTEE.V1",
         &[
             &committee.epoch.0.to_le_bytes(),
-            &(members.len() as u32).to_le_bytes(),
+            &member_count.to_le_bytes(),
             &bytes,
         ],
     )
@@ -563,8 +624,10 @@ impl SupplyBeforeSeal {
 
 /// Commitment to the share ids in the order already used for seal entropy (`id` ascending).
 fn sorted_share_id_commitment(sorted_share_ids: &[Hash32]) -> Hash32 {
-    let mut bytes = Vec::with_capacity(4 + sorted_share_ids.len().saturating_mul(32));
-    bytes.extend_from_slice(&(sorted_share_ids.len() as u32).to_le_bytes());
+    let count = u32::try_from(sorted_share_ids.len()).unwrap_or(u32::MAX);
+    let mut bytes =
+        Vec::with_capacity(4usize.saturating_add(sorted_share_ids.len().saturating_mul(32)));
+    bytes.extend_from_slice(&count.to_le_bytes());
     for id in sorted_share_ids {
         bytes.extend_from_slice(id.as_bytes());
     }
@@ -1126,10 +1189,12 @@ pub fn seal_outcome_with_seed_context_and_exclusions(
         })
         .collect();
     share_entropy.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-    let mut commitment = Vec::with_capacity(44 + share_entropy.len().saturating_mul(64));
+    let entropy_count = u32::try_from(share_entropy.len()).unwrap_or(u32::MAX);
+    let mut commitment =
+        Vec::with_capacity(44usize.saturating_add(share_entropy.len().saturating_mul(64)));
     commitment.extend_from_slice(epoch_seed.as_bytes());
     commitment.extend_from_slice(&sealing_epoch.0.to_le_bytes());
-    commitment.extend_from_slice(&(share_entropy.len() as u32).to_le_bytes());
+    commitment.extend_from_slice(&entropy_count.to_le_bytes());
     for (id, pow) in &share_entropy {
         commitment.extend_from_slice(id.as_bytes());
         commitment.extend_from_slice(pow.as_bytes());
@@ -1251,24 +1316,11 @@ pub(crate) fn launch_hour_cpu_floor_weight(min_difficulty_q8: u32, weight_base_q
     }
 }
 
-/// Overflow-free `floor(a * b / d)` for positive `d`, scaling down both `a` and `d` only if
-/// `a * b` would exceed `u128::MAX`.
+/// Exact overflow-free `floor(a * b / d)` for positive `d`, delegating to canonical 256-bit
+/// [`xcr_primitives::U256::mul_div_floor_saturating`].
+#[inline]
 fn mul_div_floor_u128(a: u128, b: u128, d: u128) -> u128 {
-    if d == 0 || a == 0 || b == 0 {
-        return 0;
-    }
-    if let Some(prod) = a.checked_mul(b) {
-        return prod / d;
-    }
-    // `a` is a single share's weight (<= u64::MAX) and `d >= a`, so shifting `a` and `d` right
-    // equally until `a * b` fits in `u128` preserves exact ratio to high precision without overflow.
-    let mut num = a;
-    let mut den = d;
-    while num.checked_mul(b).is_none() && den > 1 {
-        num >>= 1;
-        den >>= 1;
-    }
-    num.saturating_mul(b) / den.max(1)
+    xcr_primitives::U256::mul_div_floor_saturating(a, b, d)
 }
 
 /// Computes bounded `(effective_weight, signal_bits)` pairs across `shares` for upgrade
@@ -1298,15 +1350,20 @@ fn bounded_share_signals<'a>(
         }
     }
 
-    let zk_bps = u128::from(r_sealing.max_zk_work_share_bps.min(10_000));
+    let zk_bps_u16 = r_sealing.max_zk_work_share_bps.min(10_000);
+    let zk_bps = u128::from(zk_bps_u16);
     let max_zk_total: u128 =
         if !r_sealing.recursive_zk_fold_enabled || zk_bps == 0 || total_cpu_weight == 0 {
             0
-        } else if zk_bps >= 10_000 {
+        } else if zk_bps_u16 >= 10_000 {
             total_zk_raw_weight
         } else {
             // Cap ZK so `zk / (cpu + zk) <= zk_bps / 10_000` => `zk <= cpu * zk_bps / (10_000 - zk_bps)`.
-            mul_div_floor_u128(total_cpu_weight, zk_bps, 10_000 - zk_bps)
+            mul_div_floor_u128(
+                total_cpu_weight,
+                zk_bps,
+                u128::from(10_000u16.saturating_sub(zk_bps_u16)),
+            )
         };
 
     shares

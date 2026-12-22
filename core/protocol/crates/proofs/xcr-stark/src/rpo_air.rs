@@ -107,6 +107,8 @@ pub struct RpoChainAir {
     pub digest: Digest,
 }
 
+impl crate::__sealed::Sealed for RpoChainAir {}
+
 impl Air for RpoChainAir {
     fn id(&self) -> &'static str {
         "xcr-stark-rpo-chain-v1"

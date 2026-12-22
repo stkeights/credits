@@ -112,6 +112,7 @@ impl Clone for PeerIdentity {
             master_seed: self.master_seed,
             static_secret: self.static_secret,
             static_pub: self.static_pub,
+            #[allow(clippy::expect_used)] // INVARIANT: PeerIdentity always constructs validator_kp as HybridSchnorr25519MlDsa65.
             validator_kp: self
                 .validator_kp
                 .try_clone()
@@ -160,6 +161,8 @@ impl PeerIdentity {
 
     /// The validator key's full public key material, which peers need to check its votes.
     pub fn validator_key_bundle(&self) -> &crate::HybridKeyBundle {
+        #[allow(clippy::expect_used)]
+        // INVARIANT: PeerIdentity always constructs validator_kp as HybridSchnorr25519MlDsa65.
         self.validator_kp
             .hybrid_key_bundle()
             .expect("validator keys are hybrid")
@@ -177,6 +180,8 @@ impl PeerIdentity {
 
     #[inline]
     pub fn validator_keypair_clone(&self) -> Keypair {
+        #[allow(clippy::expect_used)]
+        // INVARIANT: PeerIdentity always constructs validator_kp as HybridSchnorr25519MlDsa65.
         self.validator_kp
             .try_clone()
             .expect("validator keys are hybrid/stateless")
@@ -185,6 +190,8 @@ impl PeerIdentity {
     /// Signs a handshake transcript with both halves of the hybrid validator key under
     /// [`HANDSHAKE_ML_DSA_CONTEXT`], without cloning `validator_kp`.
     fn sign_transcript(&self, transcript: &Hash32) -> ([u8; 64], Box<[u8]>) {
+        #[allow(clippy::expect_used)]
+        // INVARIANT: PeerIdentity always constructs validator_kp as HybridSchnorr25519MlDsa65.
         self.validator_kp
             .sign_hybrid_with_context(transcript.as_bytes(), HANDSHAKE_ML_DSA_CONTEXT)
             .expect("validator keys are hybrid")
@@ -243,6 +250,7 @@ pub fn compute_stateless_cookie(
 }
 
 /// Constant-time check for a cookie produced by [`compute_stateless_cookie`].
+#[must_use]
 pub fn verify_stateless_cookie(
     secret: &[u8; 32],
     peer_addr: &[u8],
@@ -536,7 +544,11 @@ impl ResumptionTicket {
         buf.extend_from_slice(&state.expires_epoch.to_le_bytes());
         buf.push(state.suite);
         let aad = Self::build_aad(key_id, suite_id, kem_suite_id, &network_id, &ticket_id);
-        let mut key = domain_hash("XCR.HS.V3.TICKET.KEY", &[ticket_key, &[key_id]]).0;
+        // Derive a per-ticket AEAD subkey mixing the 128-bit random `ticket_id` into the
+        // `key_id`-scoped ticket key (128 + 96 = 224-bit effective nonce space, zero wire break).
+        let mut base_key = domain_hash("XCR.HS.V3.TICKET.KEY", &[ticket_key, &[key_id]]).0;
+        let mut key = domain_hash("XCR.CRYPTO.TICKET.SUBKEY.V1", &[&base_key, &ticket_id]).0;
+        zeroize_bytes(&mut base_key);
         let tag = crate::chacha20poly1305::seal_in_place(&key, &nonce, &aad, &mut buf);
         zeroize_bytes(&mut key);
         Self {
@@ -581,7 +593,9 @@ impl ResumptionTicket {
             &self.ticket_id,
         );
         let mut buf = self.ciphertext.clone();
-        let mut key = domain_hash("XCR.HS.V3.TICKET.KEY", &[ticket_key, &[self.key_id]]).0;
+        let mut base_key = domain_hash("XCR.HS.V3.TICKET.KEY", &[ticket_key, &[self.key_id]]).0;
+        let mut key = domain_hash("XCR.CRYPTO.TICKET.SUBKEY.V1", &[&base_key, &self.ticket_id]).0;
+        zeroize_bytes(&mut base_key);
         let ok =
             crate::chacha20poly1305::open_in_place(&key, &self.nonce, &aad, &mut buf, &self.tag);
         zeroize_bytes(&mut key);
@@ -678,6 +692,7 @@ impl TicketReplayCache {
 
     /// Records `ticket_id` and returns `true` iff it was not already present. Evicts the oldest
     /// ID when at capacity.
+    #[must_use]
     pub fn check_and_insert(&mut self, ticket_id: [u8; 16]) -> bool {
         if self.capacity == 0 || self.seen.contains(&ticket_id) {
             return false;
@@ -829,7 +844,8 @@ fn flight_aead_key_nonce(role: Role, secret: &[u8; 32], aad: &Hash32) -> ([u8; 3
     };
     let key = domain_hash(k_tag, &[secret, aad.as_bytes()]).0;
     let nonce_full = domain_hash(n_tag, &[secret, aad.as_bytes()]).0;
-    let nonce: [u8; 12] = nonce_full[..12].try_into().expect("12 bytes");
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&nonce_full[..12]);
     (key, nonce)
 }
 
@@ -1652,6 +1668,7 @@ impl Clone for AgilePeerIdentity {
             master_seed: self.master_seed,
             static_secret: self.static_secret,
             static_pub: self.static_pub,
+            #[allow(clippy::expect_used)] // INVARIANT: AgilePeerIdentity enforces stateless PQ schemes on construction.
             validator_kp: self
                 .validator_kp
                 .try_clone()
@@ -1698,6 +1715,8 @@ impl AgilePeerIdentity {
     /// Convenience constructor for a pure post-lattice `SLH-DSA-256s` (`0x07`) node identity.
     #[must_use]
     pub fn from_slh_dsa_256s_seed(master_seed: [u8; 32]) -> Self {
+        #[allow(clippy::expect_used)]
+        // INVARIANT: SignatureScheme::SlhDsa256s is always accepted by is_agile_pq_scheme.
         Self::from_seed_with_scheme(master_seed, SignatureScheme::SlhDsa256s)
             .expect("SlhDsa256s is an agile PQ scheme")
     }
@@ -1743,10 +1762,14 @@ impl AgilePeerIdentity {
     fn sign_v4_transcript(&self, transcript: &[u8; 48]) -> Vec<u8> {
         match self.scheme() {
             SignatureScheme::HybridSchnorr25519MlDsa65 => {
+                #[allow(clippy::expect_used)]
+                // INVARIANT: scheme() matched HybridSchnorr25519MlDsa65.
                 let (sig64, ml_dsa_sig) = self
                     .validator_kp
                     .sign_hybrid_with_context(transcript, HANDSHAKE_V4_AUTH_CONTEXT)
                     .expect("hybrid65 keypair");
+                #[allow(clippy::expect_used)]
+                // INVARIANT: scheme() matched HybridSchnorr25519MlDsa65.
                 let bundle = self
                     .validator_kp
                     .hybrid_key_bundle()
@@ -1760,10 +1783,12 @@ impl AgilePeerIdentity {
                 .to_bytes()
             }
             SignatureScheme::HybridMlDsa87 => {
+                #[allow(clippy::expect_used)] // INVARIANT: scheme() matched HybridMlDsa87.
                 let (sig64, ml_dsa_sig) = self
                     .validator_kp
                     .sign_hybrid87_with_context(transcript, HANDSHAKE_V4_AUTH_CONTEXT)
                     .expect("hybrid87 keypair");
+                #[allow(clippy::expect_used)] // INVARIANT: scheme() matched HybridMlDsa87.
                 let bundle = self
                     .validator_kp
                     .hybrid_key_bundle87()
@@ -1776,11 +1801,19 @@ impl AgilePeerIdentity {
                 }
                 .to_bytes()
             }
-            SignatureScheme::SlhDsa | SignatureScheme::SlhDsa256s => self
-                .validator_kp
-                .sign_slh_dsa_with_context(transcript, HANDSHAKE_V4_AUTH_CONTEXT)
-                .expect("slh-dsa keypair"),
-            _ => unreachable!("AgilePeerIdentity enforces is_agile_pq_scheme"),
+            SignatureScheme::SlhDsa | SignatureScheme::SlhDsa256s => {
+                #[allow(clippy::expect_used)]
+                // INVARIANT: scheme() matched SlhDsa / SlhDsa256s and context <= 255B.
+                self.validator_kp
+                    .sign_slh_dsa_with_context(transcript, HANDSHAKE_V4_AUTH_CONTEXT)
+                    .expect("slh-dsa keypair")
+            }
+            SignatureScheme::AccountSchnorr25519
+            | SignatureScheme::Ed25519
+            | SignatureScheme::WotsPlusMerkle
+            | SignatureScheme::HybridMultisig => {
+                unreachable!("AgilePeerIdentity enforces is_agile_pq_scheme")
+            }
         }
     }
 }
@@ -1964,7 +1997,15 @@ impl HandshakeAuthV4 {
         Some(out)
     }
 
+    /// Serializes this flight to canonical wire bytes.
+    ///
+    /// # Panics
+    /// Panics if `self.ciphertext.len() > u16::MAX`. Production encoders should prefer
+    /// [`Self::try_to_bytes`].
+    #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
+        #[allow(clippy::expect_used)]
+        // FAIL-CLOSED: infallible-signature public API; fallible callers use try_to_bytes.
         self.try_to_bytes()
             .expect("HandshakeAuthV4 ciphertext length exceeds u16::MAX")
     }
@@ -2020,7 +2061,8 @@ fn flight_aead_key_nonce_v4(role: Role, secret: &[u8; 32], aad: &[u8; 48]) -> ([
     };
     let key = domain_hash_shake256_256(k_tag, &[secret, aad]).0;
     let nonce_full = domain_hash_shake256_256(n_tag, &[secret, aad]).0;
-    let nonce: [u8; 12] = nonce_full[..12].try_into().expect("12 bytes");
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&nonce_full[..12]);
     (key, nonce)
 }
 
@@ -2232,7 +2274,43 @@ fn verify_identity_v4(
                 slh_dsa_256s_pk: Some(pk),
             })
         }
-        _ => None,
+        (
+            SignatureScheme::AccountSchnorr25519
+            | SignatureScheme::Ed25519
+            | SignatureScheme::WotsPlusMerkle
+            | SignatureScheme::HybridMultisig,
+            _,
+        )
+        | (
+            SignatureScheme::HybridSchnorr25519MlDsa65,
+            Signature::FastSchnorr { .. }
+            | Signature::PqWots { .. }
+            | Signature::Hybrid {
+                key_bundle: None, ..
+            }
+            | Signature::Hybrid87 { .. }
+            | Signature::Multisig { .. }
+            | Signature::SlhDsa(_),
+        )
+        | (
+            SignatureScheme::HybridMlDsa87,
+            Signature::FastSchnorr { .. }
+            | Signature::PqWots { .. }
+            | Signature::Hybrid { .. }
+            | Signature::Hybrid87 {
+                key_bundle: None, ..
+            }
+            | Signature::Multisig { .. }
+            | Signature::SlhDsa(_),
+        )
+        | (
+            SignatureScheme::SlhDsa | SignatureScheme::SlhDsa256s,
+            Signature::FastSchnorr { .. }
+            | Signature::PqWots { .. }
+            | Signature::Hybrid { .. }
+            | Signature::Hybrid87 { .. }
+            | Signature::Multisig { .. },
+        ) => None,
     }
 }
 
@@ -2924,6 +3002,23 @@ mod tests {
         let mut bad_kid = decoded.clone();
         bad_kid.key_id ^= 1;
         assert!(bad_kid.open(&tkey, &net(), 50).is_none());
+        let mut bad_tid = decoded.clone();
+        bad_tid.ticket_id[0] ^= 0x80;
+        assert!(bad_tid.open(&tkey, &net(), 50).is_none());
+        // Verify that the per-ticket subkey actually depends on `ticket_id` (not just AAD):
+        let base_k = domain_hash("XCR.HS.V3.TICKET.KEY", &[&tkey, &[decoded.key_id]]).0;
+        let sub_a = domain_hash(
+            "XCR.CRYPTO.TICKET.SUBKEY.V1",
+            &[&base_k, &decoded.ticket_id],
+        )
+        .0;
+        let sub_b = domain_hash(
+            "XCR.CRYPTO.TICKET.SUBKEY.V1",
+            &[&base_k, &bad_tid.ticket_id],
+        )
+        .0;
+        assert_ne!(sub_a, sub_b);
+        assert_ne!(sub_a, base_k);
         let bad_suite_state = ResumptionState {
             suite: SUITE_V4_CODEKEM_SLHDSA256S_RESERVED,
             ..rstate

@@ -196,6 +196,7 @@ pub fn sign_allowance_open(
 ///
 /// Stateless: valid if the account has not rotated its key (`docs/KEY_ROTATION_PLAN.md` §4,
 /// problem 1). A node checks through the ledger with the `_in` form.
+#[must_use]
 pub fn verify_allowance_open(
     chain: &ChainDomain,
     terms: &OfflineAllowanceTerms,
@@ -205,6 +206,7 @@ pub fn verify_allowance_open(
 }
 
 /// The same check as the ledger `keys` says: the key must be the one that may act for the account now.
+#[must_use]
 pub fn verify_allowance_open_in(
     keys: &dyn crate::key_rotation::AccountKeys,
     chain: &ChainDomain,
@@ -277,11 +279,13 @@ impl OfflinePayment {
     ///
     /// Stateless: valid if the account has not rotated its key (`docs/KEY_ROTATION_PLAN.md` §4,
     /// problem 1). A node checks through the ledger with the `_in` form.
+    #[must_use]
     pub fn verify_signature(&self, chain: &ChainDomain) -> bool {
         self.verify_signature_in(&crate::key_rotation::NotRotated, chain)
     }
 
     /// The same check as the ledger `keys` says: the key must be the one that may act for the account now.
+    #[must_use]
     pub fn verify_signature_in(
         &self,
         keys: &dyn crate::key_rotation::AccountKeys,
@@ -303,15 +307,20 @@ impl OfflinePayment {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(OfflineAllowanceTerms::ENCODED_LEN + 78 + self.sig.len());
+        let sig_len = u16::try_from(self.sig.len()).unwrap_or(u16::MAX);
+        let mut out = Vec::with_capacity(
+            OfflineAllowanceTerms::ENCODED_LEN
+                .saturating_add(78)
+                .saturating_add(usize::from(sig_len)),
+        );
         self.terms.encode_into(&mut out);
         out.extend_from_slice(&self.counter.to_le_bytes());
         out.extend_from_slice(&self.slice_start.bits().to_le_bytes());
         out.extend_from_slice(&self.amount.bits().to_le_bytes());
         out.extend_from_slice(self.recipient.as_bytes());
         out.extend_from_slice(&self.made_unix.to_le_bytes());
-        out.extend_from_slice(&(self.sig.len() as u16).to_le_bytes());
-        out.extend_from_slice(&self.sig);
+        out.extend_from_slice(&sig_len.to_le_bytes());
+        out.extend_from_slice(&self.sig[..usize::from(sig_len)]);
         out
     }
 

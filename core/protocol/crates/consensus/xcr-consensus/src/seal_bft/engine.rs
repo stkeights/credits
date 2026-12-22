@@ -565,7 +565,7 @@ impl SealEngine {
         // were sent while this validator was down.
         match self.step {
             SealStep::Propose => {
-                if self.proposer(round) == self.me.expect("validator") {
+                if self.me.is_some_and(|me| self.proposer(round) == me) {
                     let (valid_round, seal_id) =
                         if let Some(&(prev_vr, prev_id)) = self.proposed.get(&round) {
                             (prev_vr, Some(prev_id))
@@ -771,7 +771,7 @@ impl SealEngine {
             SealStep::Precommit => {
                 self.start_round(round.saturating_add(1), &mut actions);
             }
-            _ => return actions,
+            SealStep::Propose | SealStep::Prevote | SealStep::Decided => return actions,
         }
         self.evaluate(&mut actions);
         actions

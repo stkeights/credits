@@ -447,6 +447,8 @@ pub fn try_search_mark(mut base: [u8; 32]) -> Option<ZeroizingSeed> {
 /// Searches `counter = 0..2^20` under [`OPERATOR_CANDIDATE_DOMAIN`] until the candidate seed
 /// carries the current Credits seed version mark ([`is_current_seed`]).
 pub fn search_mark(base: [u8; 32]) -> ZeroizingSeed {
+    #[allow(clippy::expect_used)]
+    // FAIL-CLOSED: infallible-signature public API; fallible callers use try_search_mark.
     try_search_mark(base).expect("no version mark in 2^20 candidates")
 }
 

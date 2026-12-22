@@ -131,6 +131,7 @@ pub fn sign_guardian_cancel<S: OneTimeLeafStore>(
 ///
 /// Stateless: valid if the account has not rotated its key. A node checks
 /// through the ledger with [`verify_owner_sig_in`].
+#[must_use]
 pub fn verify_owner_sig(
     owner: &Address,
     actor_pubkey: &PublicKey,
@@ -148,6 +149,7 @@ pub fn verify_owner_sig(
 
 /// [`verify_owner_sig`] as the ledger `keys` says: takes the key that may act for `owner` now
 /// ([`crate::key_rotation::may_act`]).
+#[must_use]
 pub fn verify_owner_sig_in(
     keys: &dyn crate::key_rotation::AccountKeys,
     owner: &Address,
@@ -166,6 +168,7 @@ pub fn verify_owner_sig_in(
 ///
 /// The guardian key is separate from the account key, so key rotation does not apply.
 /// [`verify_guardian_sig_in`] is the form a node calls.
+#[must_use]
 pub fn verify_guardian_sig(
     actor_pubkey: &PublicKey,
     active_guardian_root: Option<Hash32>,
@@ -176,6 +179,7 @@ pub fn verify_guardian_sig(
 }
 
 /// [`verify_guardian_sig`] checked the same way a node checks it. Rotation does not apply.
+#[must_use]
 pub fn verify_guardian_sig_in(
     actor_pubkey: &PublicKey,
     active_guardian_root: Option<Hash32>,

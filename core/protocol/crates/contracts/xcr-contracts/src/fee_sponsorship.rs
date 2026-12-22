@@ -145,11 +145,13 @@ impl PaymasterVoucher {
     }
 
     /// Verifies `sponsor_sig` against `sponsor_pubkey` for this voucher on `chain`.
+    #[must_use]
     pub fn verify_signature(&self, chain: &ChainDomain, sponsor_pubkey: &PublicKey) -> bool {
         self.verify_signature_in(&crate::key_rotation::NotRotated, chain, sponsor_pubkey)
     }
 
     /// Verifies `sponsor_sig` against the sponsor's active key in `keys`.
+    #[must_use]
     pub fn verify_signature_in(
         &self,
         keys: &dyn crate::key_rotation::AccountKeys,

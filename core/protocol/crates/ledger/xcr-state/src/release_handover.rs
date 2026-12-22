@@ -483,7 +483,7 @@ impl LedgerState {
     }
 
     /// Applies a `RecordSealCompute` record with the Phase 2 thresholds.
-    pub fn apply_seal_compute_mem(
+    pub(crate) fn apply_seal_compute_mem(
         &mut self,
         epoch: u64,
         fee_bits: u128,
@@ -501,7 +501,7 @@ impl LedgerState {
     }
 
     /// Applies a `RestoreReleaseHandover` record.
-    pub fn apply_restore_release_handover_mem(
+    pub(crate) fn apply_restore_release_handover_mem(
         &mut self,
         summary: HandoverSummary,
         day_compute: &[(Address, u64)],

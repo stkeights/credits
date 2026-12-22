@@ -120,12 +120,6 @@ impl Sha256 {
 
         state_to_bytes(&self.state)
     }
-
-    #[inline]
-    #[allow(dead_code)]
-    fn compress_block(&mut self, block: &[u8; 64]) {
-        compress_state(&mut self.state, block);
-    }
 }
 
 impl Drop for Sha256 {
@@ -518,7 +512,106 @@ pub fn sha512_half(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// SHA-256 HMAC block size in bytes (`512` bits).
+pub const HMAC_SHA256_BLOCK_BYTES: usize = 64;
+
+/// SHA-256 / HMAC-SHA256 output length in bytes (`256` bits).
+pub const HMAC_SHA256_OUTPUT_BYTES: usize = 32;
+
+/// Maximum RFC 5869 HKDF-SHA256 output length (`255 * 32 = 8,160` bytes).
+pub const HKDF_SHA256_MAX_OUTPUT_BYTES: usize = 255 * HMAC_SHA256_OUTPUT_BYTES;
+
+fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> [u8; HMAC_SHA256_OUTPUT_BYTES] {
+    let mut key_block = [0u8; HMAC_SHA256_BLOCK_BYTES];
+    if key.len() > HMAC_SHA256_BLOCK_BYTES {
+        let mut hashed = sha256(key);
+        key_block[..HMAC_SHA256_OUTPUT_BYTES].copy_from_slice(&hashed);
+        zeroize_bytes(&mut hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; HMAC_SHA256_BLOCK_BYTES];
+    let mut opad = [0x5cu8; HMAC_SHA256_BLOCK_BYTES];
+    for i in 0..HMAC_SHA256_BLOCK_BYTES {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    for part in parts {
+        inner.update(part);
+    }
+    let mut inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_digest);
+    let out = outer.finalize();
+
+    zeroize_bytes(&mut key_block);
+    zeroize_bytes(&mut ipad);
+    zeroize_bytes(&mut opad);
+    zeroize_bytes(&mut inner_digest);
+    out
+}
+
+/// Computes RFC 2104 / RFC 4231 `HMAC-SHA256(key, data)` (64-byte block size).
+#[must_use]
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; HMAC_SHA256_OUTPUT_BYTES] {
+    hmac_sha256_parts(key, &[data])
+}
+
+/// Computes RFC 5869 `HKDF-Extract` using `HMAC-SHA256`.
+///
+/// An empty `salt` is normalized to 32 zero bytes (`HashLen`) per RFC 5869 §2.2.
+#[must_use]
+pub fn hkdf_extract_sha256(salt: &[u8], ikm: &[u8]) -> [u8; HMAC_SHA256_OUTPUT_BYTES] {
+    const ZERO_SALT: [u8; HMAC_SHA256_OUTPUT_BYTES] = [0u8; HMAC_SHA256_OUTPUT_BYTES];
+    let effective_salt = if salt.is_empty() {
+        &ZERO_SALT[..]
+    } else {
+        salt
+    };
+    hmac_sha256(effective_salt, ikm)
+}
+
+/// Computes RFC 5869 `HKDF-Expand` using `HMAC-SHA256`, filling `okm`.
+///
+/// Returns `false` if `okm.len() > HKDF_SHA256_MAX_OUTPUT_BYTES` (`8,160` bytes).
+#[must_use]
+pub fn hkdf_expand_sha256(
+    prk: &[u8; HMAC_SHA256_OUTPUT_BYTES],
+    info: &[u8],
+    okm: &mut [u8],
+) -> bool {
+    if okm.len() > HKDF_SHA256_MAX_OUTPUT_BYTES {
+        return false;
+    }
+    if okm.is_empty() {
+        return true;
+    }
+    let mut t = [0u8; HMAC_SHA256_OUTPUT_BYTES];
+    let mut t_len = 0usize;
+    let mut offset = 0usize;
+    let mut counter = 1u8;
+    while offset < okm.len() {
+        let ctr = [counter];
+        let next = hmac_sha256_parts(prk, &[&t[..t_len], info, &ctr]);
+        t.copy_from_slice(&next);
+        t_len = HMAC_SHA256_OUTPUT_BYTES;
+        let take = (okm.len() - offset).min(HMAC_SHA256_OUTPUT_BYTES);
+        okm[offset..offset + take].copy_from_slice(&t[..take]);
+        offset += take;
+        counter = counter.wrapping_add(1);
+    }
+    zeroize_bytes(&mut t);
+    true
+}
+
 /// Computes RFC 2104 / RFC 4231 `HMAC-SHA512(key, data)` (128-byte block size).
+#[must_use]
 pub fn hmac_sha512(key: &[u8], data: &[u8]) -> [u8; 64] {
     let mut key_block = [0u8; Sha512::BLOCK_BYTES];
     if key.len() > Sha512::BLOCK_BYTES {

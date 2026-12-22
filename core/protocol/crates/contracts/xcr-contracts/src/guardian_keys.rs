@@ -316,6 +316,7 @@ pub fn sign_guardian_registration_with_keypair(
 ///
 /// Stateless: valid if the account has not rotated its key (`docs/KEY_ROTATION_PLAN.md` §4,
 /// problem 1). A node checks through the ledger with the `_in` form.
+#[must_use]
 pub fn verify_guardian_registration_sig(
     owner: &Address,
     owner_pubkey: &PublicKey,
@@ -332,6 +333,7 @@ pub fn verify_guardian_registration_sig(
 }
 
 /// The same check as the ledger `keys` says: the key must be the one that may act for the account now.
+#[must_use]
 pub fn verify_guardian_registration_sig_in(
     keys: &dyn crate::key_rotation::AccountKeys,
     owner: &Address,
@@ -348,6 +350,7 @@ pub fn verify_guardian_registration_sig_in(
 /// under the guardian key in force then (accepting stateful `WotsPlusMerkle` or any stateless
 /// post-quantum single-signer suite: `HybridSchnorr25519MlDsa65`, `HybridMlDsa87`, `SlhDsa`,
 /// or `SlhDsa256s` `0x07`, `docs/LONG_TERM_SUSTAINABILITY.md` #20).
+#[must_use]
 pub fn verify_guardian_authorization(
     record: &GuardianRecord,
     now_unix: u64,
@@ -368,7 +371,7 @@ pub fn verify_guardian_authorization(
                 SignatureScheme::SlhDsa
             }
         }
-        _ => return false,
+        Signature::FastSchnorr { .. } | Signature::Multisig { .. } => return false,
     };
     PublicKey {
         scheme,

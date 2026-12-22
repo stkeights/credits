@@ -64,6 +64,8 @@ struct Fib {
     lax: bool,
 }
 
+impl xcr_stark::__sealed::Sealed for Fib {}
+
 impl Air for Fib {
     fn id(&self) -> &'static str {
         "xcr-stark-test-fib-384"
@@ -131,6 +133,8 @@ struct Cube {
     input: Fp,
     output: Fp,
 }
+
+impl xcr_stark::__sealed::Sealed for Cube {}
 
 impl Air for Cube {
     fn id(&self) -> &'static str {
@@ -543,10 +547,13 @@ fn suite_384_security_floors_and_pq_128() {
 
     // Full StarkParams::PQ_128 round-trip under suite 0x02.
     let pq = StarkParams::PQ_128;
-    let report = pq
-        .proven_security_with_mode(&air, DigestMode::Sha3_384)
-        .unwrap();
-    assert!(report.quantum_proven_bits > 100.0, "{report:?}");
+    #[cfg(feature = "release-suite")]
+    {
+        let report = pq
+            .proven_security_with_mode(&air, DigestMode::Sha3_384)
+            .unwrap();
+        assert!(report.quantum_proven_bits > 100.0, "{report:?}");
+    }
     let proof_pq = prove_384(&air, &trace, &pq, [0x55; 32]).unwrap();
     assert_eq!(verify_384(&air, &proof_pq, &pq), Ok(()));
     let env_pq = ProofEnvelope::from_stark_proof_384(&proof_pq);

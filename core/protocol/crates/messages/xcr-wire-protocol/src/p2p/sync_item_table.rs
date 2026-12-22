@@ -158,6 +158,21 @@ pub(super) mod unrecognized {
     }
 }
 
+const _: () = {
+    let mut i = 0;
+    while i < TAGS.len() {
+        let tag = TAGS[i].0;
+        assert!(tag != 0, "tag 0 is reserved for Unrecognized");
+        assert!(tag != 15, "tag 15 (EpochProof) is permanently retired");
+        let mut j = i + 1;
+        while j < TAGS.len() {
+            assert!(TAGS[j].0 != tag, "duplicate active SyncItem tag");
+            j += 1;
+        }
+        i += 1;
+    }
+};
+
 /// Whether this release reads items with tag `tag`. A frame starting with one of these that
 /// fails to decode is corrupt, not new.
 pub(super) fn is_known_tag(tag: u8) -> bool {

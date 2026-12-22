@@ -604,7 +604,7 @@ impl LedgerState {
     /// certified epoch, or the epoch of the seal an operation ran in), and cancels a claim in
     /// its grace window that this spend shows should not have started
     /// ([`StoredLegacyState::record_activity`]).
-    pub fn touch_legacy_activity_mem(
+    pub(crate) fn touch_legacy_activity_mem(
         &mut self,
         owner: &Address,
         cur_epoch: u64,
@@ -981,7 +981,7 @@ impl LedgerState {
     /// entry with `pool_owner_commitment != Hash32::ZERO`, `EX-02`) and removes the named eligible
     /// cascaded `estate_escrows`, keeping `state_tree` and secondary indices synchronized
     /// (`EX-05`, [`WalRecord::CompactSettledLegacy`]).
-    pub fn apply_compact_settled_legacy_mem(
+    pub(crate) fn apply_compact_settled_legacy_mem(
         &mut self,
         owners: &[Address],
         pruned_cascaded_escrows: &[Address],
@@ -1016,7 +1016,7 @@ impl LedgerState {
     /// `max_prune_escrows` already-cascaded estate escrows during an epoch seal at `seal_epoch`
     /// (`S3-11`). Invoked when applying [`WalRecord::RecordEpochSettlement`] so live execution
     /// and WAL replay always produce bit-identical `state_merkle_root()`.
-    pub fn apply_seal_legacy_and_escrow_hygiene_mem(
+    pub(crate) fn apply_seal_legacy_and_escrow_hygiene_mem(
         &mut self,
         seal_epoch: EpochId,
         max_compact: usize,
@@ -1052,7 +1052,7 @@ impl LedgerState {
 
     /// Applies [`WalRecord::SetCompactedLegacies`] restoring the compacted settled-legacy rolling
     /// root and count (`[C-06]`).
-    pub fn apply_set_compacted_legacies_mem(
+    pub(crate) fn apply_set_compacted_legacies_mem(
         &mut self,
         compacted_root: Hash32,
         compacted_count: u64,
@@ -1353,6 +1353,8 @@ impl Codec<CascadingEstateEscrow> for EstateEscrow {
         let count = heirs.len().max(1);
         let mut shares = vec![LEGACY_BPS_TOTAL / count as u16; count];
         shares[0] += LEGACY_BPS_TOTAL % count as u16;
+        #[allow(clippy::expect_used)]
+        // INVARIANT: sample shares sum to LEGACY_BPS_TOTAL and claim_window >= 1.
         let mut escrow = CascadingEstateEscrow::new(U64.sample(s), U64.sample(s).max(1), shares)
             .expect("sampled shares add up");
         for (i, h) in heirs.iter().enumerate() {
@@ -1383,7 +1385,7 @@ pub fn estate_escrow_leaf_hash(owner: &Address, escrow: &CascadingEstateEscrow) 
 
 impl LedgerState {
     /// Applies an estate escrow update in memory, keeping the state tree and due index in step.
-    pub fn apply_estate_escrow_mem(
+    pub(crate) fn apply_estate_escrow_mem(
         &mut self,
         owner: Address,
         escrow: CascadingEstateEscrow,

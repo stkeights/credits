@@ -280,6 +280,8 @@ impl BearerVoucher {
     pub fn derive_claim_material(&self) -> (StealthOutput, [u8; 32], [u8; 32], StealthKeypair) {
         let kp = StealthKeypair::from_seed(&self.secret);
         let mut eph_seed = self.ephemeral_seed();
+        #[allow(clippy::expect_used)]
+        // INVARIANT: seed-derived StealthMetaAddress always has a valid ML-KEM-768 encapsulation key.
         let (out, stealth_tweak) = derive_stealth_output(&kp.meta_address(), &eph_seed)
             .expect("a meta-address derived from a seed has a valid ML-KEM key");
         zeroize_bytes(&mut eph_seed);
@@ -293,6 +295,8 @@ impl BearerVoucher {
     pub fn claim_memo_key(&self) -> [u8; 32] {
         let kp = StealthKeypair::from_seed(&self.secret);
         let mut eph_seed = self.ephemeral_seed();
+        #[allow(clippy::expect_used)]
+        // INVARIANT: seed-derived StealthMetaAddress always has a valid ML-KEM-768 encapsulation key.
         let memo_key = derive_stealth_output_with_memo_key(&kp.meta_address(), &eph_seed)
             .expect("a meta-address derived from a seed has a valid ML-KEM key")
             .2;

@@ -326,7 +326,11 @@ pub fn holder_signal_fee_digest(
 /// when no immutable on-chain `HolderProposalSnapshot` exists for `signal.version`.
 pub fn submit_holder_signal(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
     let NodeRpcRequest::SubmitHolderSignal { signal_bytes } = req else {
-        unreachable!("dispatched by request type");
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     submit_holder_signal_inner(
         signal_bytes,
@@ -348,7 +352,11 @@ pub fn submit_holder_signal_in_ctx(
     ctx: &Ctx,
 ) -> Outcome {
     let NodeRpcRequest::SubmitHolderSignal { signal_bytes } = req else {
-        unreachable!("dispatched by request type");
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let min_value = MIN_HOLDER_SIGNAL_NOTE_VALUE_BITS.max(ctx.min_fee.bits());
     submit_holder_signal_inner(signal_bytes, state, None, None, None, None, min_value)
@@ -737,7 +745,11 @@ fn submit_holder_signal_inner(
 /// tally and refusal predicate for `proposal_id`.
 pub fn get_holder_tally(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
     let NodeRpcRequest::GetHolderTally { proposal_id } = req else {
-        unreachable!("dispatched by request type");
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let direct_version = if proposal_id.0[2..].iter().all(|&b| b == 0) {
         let v = u16::from_le_bytes([proposal_id.0[0], proposal_id.0[1]]);

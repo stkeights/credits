@@ -44,14 +44,16 @@ use alloc::vec::Vec;
 use xcr_codec::hex::hex_decode;
 use xcr_primitives::{Address, EpochId, Hash32};
 
-use crate::chacha20poly1305::{open_in_place, seal_in_place};
+use crate::chacha20poly1305::{
+    open_in_place, seal_in_place, xchacha20_open_in_place, xchacha20_seal_in_place,
+};
 use crate::constant_time::ct_eq_slice;
 use crate::domain_hash::domain_hash;
 use crate::signing_keys::{MAX_AGILE_SIG_BYTES, PublicKey, SignatureScheme, is_agile_pq_scheme};
 use crate::stealth::{STEALTH_KEM_CT_BYTES, is_valid_stealth_announcement};
 use crate::zeroize::{zeroize_bytes, zeroize_vec};
 
-use super::is_zero_nonce;
+use super::{is_zero_nonce, is_zero_nonce_24};
 
 pub(super) fn seal_magic_aead(
     magic: &[u8; 8],
@@ -95,6 +97,56 @@ pub(super) fn open_magic_aead(
     let mut key = domain_hash(key_domain, &[master_seed]).0;
     let mut buf = raw[20..ct_end].to_vec();
     let ok = open_in_place(&key, &nonce, magic, &mut buf, &tag);
+    zeroize_bytes(&mut key);
+    if !ok {
+        zeroize_vec(&mut buf);
+        return None;
+    }
+    Some(buf)
+}
+
+pub(super) fn seal_magic_xchacha_aead(
+    magic: &[u8; 8],
+    key_domain: &str,
+    master_seed: &[u8; 32],
+    plaintext: &[u8],
+    nonce: [u8; 24],
+) -> Option<Vec<u8>> {
+    if is_zero_nonce_24(&nonce) {
+        return None;
+    }
+    let mut pt = plaintext.to_vec();
+    let mut key = domain_hash(key_domain, &[master_seed]).0;
+    let tag = xchacha20_seal_in_place(&key, &nonce, magic, &mut pt);
+    zeroize_bytes(&mut key);
+
+    let mut out = Vec::with_capacity(8 + 24 + pt.len() + 16);
+    out.extend_from_slice(magic);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&pt);
+    out.extend_from_slice(&tag);
+    zeroize_vec(&mut pt);
+    Some(out)
+}
+
+pub(super) fn open_magic_xchacha_aead(
+    magic: &[u8; 8],
+    key_domain: &str,
+    master_seed: &[u8; 32],
+    raw: &[u8],
+) -> Option<Vec<u8>> {
+    if raw.len() < 8 + 24 + 16 || &raw[..8] != magic {
+        return None;
+    }
+    let nonce: [u8; 24] = raw[8..32].try_into().ok()?;
+    if is_zero_nonce_24(&nonce) {
+        return None;
+    }
+    let ct_end = raw.len() - 16;
+    let tag: [u8; 16] = raw[ct_end..].try_into().ok()?;
+    let mut key = domain_hash(key_domain, &[master_seed]).0;
+    let mut buf = raw[32..ct_end].to_vec();
+    let ok = xchacha20_open_in_place(&key, &nonce, magic, &mut buf, &tag);
     zeroize_bytes(&mut key);
     if !ok {
         zeroize_vec(&mut buf);
@@ -149,6 +201,37 @@ fn open_legacy_stream_envelope(
 /// Domain tag for purpose-scoped wallet-private ChaCha20-Poly1305 file encryption (receipt books,
 /// travel-rule profiles, group-tab books).
 pub const WALLET_FILE_KEY_DOMAIN: &str = "XCR.WALLET_FILE.KEY.V1";
+/// Magic header for V2 XChaCha20-Poly1305 (24-byte nonce) wallet-private files (`XCRWFL02`).
+pub const WALLET_FILE_MAGIC_V2: [u8; 8] = *b"XCRWFL02";
+/// Domain tag for V2 XChaCha20-Poly1305 wallet-private file encryption.
+pub const WALLET_FILE_KEY_DOMAIN_V2: &str = "XCR.WALLET_FILE.KEY.V2";
+
+/// Encrypts `plain` for `seed` under `purpose` using XChaCha20-Poly1305 with a 24-byte non-zero
+/// `nonce` (`XCRWFL02 || nonce(24) || ct || tag(16)`, AAD = `XCRWFL02 || purpose`).
+pub fn try_seal_wallet_file_v2(
+    seed: &[u8; 32],
+    purpose: &str,
+    plain: &[u8],
+    nonce: [u8; 24],
+) -> Option<Vec<u8>> {
+    if is_zero_nonce_24(&nonce) {
+        return None;
+    }
+    let mut aad = Vec::with_capacity(8 + purpose.len());
+    aad.extend_from_slice(&WALLET_FILE_MAGIC_V2);
+    aad.extend_from_slice(purpose.as_bytes());
+    let mut key = domain_hash(WALLET_FILE_KEY_DOMAIN_V2, &[seed, purpose.as_bytes()]).0;
+    let mut body = plain.to_vec();
+    let tag = xchacha20_seal_in_place(&key, &nonce, &aad, &mut body);
+    zeroize_bytes(&mut key);
+    let mut out = Vec::with_capacity(8 + 24 + body.len() + 16);
+    out.extend_from_slice(&WALLET_FILE_MAGIC_V2);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&tag);
+    zeroize_vec(&mut body);
+    Some(out)
+}
 
 /// Encrypts `plain` for `seed` under `purpose` using `nonce` (`12` non-zero CSPRNG bytes).
 ///
@@ -179,7 +262,7 @@ pub fn try_seal_wallet_file(
 /// matching `xcr_sdk::payment_receipts::seal_for_wallet` bit-for-bit.
 ///
 /// Rejects an all-zero nonce prefix (returning an empty `Vec`, which [`open_wallet_file`] refuses);
-/// prefer [`try_seal_wallet_file`] for explicit fallible handling.
+/// prefer [`try_seal_wallet_file_v2`] or [`try_seal_wallet_file`] for explicit fallible handling.
 pub fn seal_wallet_file_with_entropy(
     seed: &[u8; 32],
     purpose: &str,
@@ -191,9 +274,27 @@ pub fn seal_wallet_file_with_entropy(
     try_seal_wallet_file(seed, purpose, plain, nonce).unwrap_or_default()
 }
 
-/// Opens a file sealed with [`try_seal_wallet_file`] or [`seal_wallet_file_with_entropy`],
-/// rejecting truncated inputs, tampered tags, and all-zero nonces.
+/// Opens a wallet-private file sealed with V2 [`try_seal_wallet_file_v2`] (`XCRWFL02`, 24-byte
+/// XChaCha20-Poly1305) or V1 [`try_seal_wallet_file`] / [`seal_wallet_file_with_entropy`] (12-byte
+/// ChaCha20-Poly1305), rejecting truncated inputs, tampered tags, and all-zero nonces.
 pub fn open_wallet_file(seed: &[u8; 32], purpose: &str, sealed: &[u8]) -> Option<Vec<u8>> {
+    if sealed.len() >= 8 + 24 + 16 && sealed[..8] == WALLET_FILE_MAGIC_V2 {
+        let nonce: [u8; 24] = sealed[8..32].try_into().ok()?;
+        if !is_zero_nonce_24(&nonce) {
+            let tag: [u8; 16] = sealed[sealed.len() - 16..].try_into().ok()?;
+            let mut aad = Vec::with_capacity(8 + purpose.len());
+            aad.extend_from_slice(&WALLET_FILE_MAGIC_V2);
+            aad.extend_from_slice(purpose.as_bytes());
+            let mut key = domain_hash(WALLET_FILE_KEY_DOMAIN_V2, &[seed, purpose.as_bytes()]).0;
+            let mut body = sealed[32..sealed.len() - 16].to_vec();
+            let ok = xchacha20_open_in_place(&key, &nonce, &aad, &mut body, &tag);
+            zeroize_bytes(&mut key);
+            if ok {
+                return Some(body);
+            }
+            zeroize_vec(&mut body);
+        }
+    }
     if sealed.len() < 28 {
         return None;
     }
@@ -218,10 +319,29 @@ pub fn open_wallet_file(seed: &[u8; 32], purpose: &str, sealed: &[u8]) -> Option
 //    PQ Scan Cache, Heartbeats, Stealth Records, Account Binding, Pending Stealth, Segmented     //
 // ============================================================================================== //
 
-/// Magic header for `<wallet>.rootpin` monotonic root-pin sidecar (`XCRRPIN1`).
+/// Magic header for `<wallet>.rootpin` monotonic root-pin sidecar (`XCRRPIN1`, ChaCha20-Poly1305).
 pub const ROOT_PIN_MAGIC: [u8; 8] = *b"XCRRPIN1";
-/// AEAD key domain for `<wallet>.rootpin`.
+/// AEAD key domain for `<wallet>.rootpin` V1.
 pub const ROOT_PIN_KEY_DOMAIN: &str = "XCR.WALLET.ROOTPIN_KEY.V1";
+/// Magic header for `<wallet>.rootpin` V2 XChaCha20-Poly1305 sidecar (`XCRRPIN2`, 24-byte nonce).
+pub const ROOT_PIN_MAGIC_V2: [u8; 8] = *b"XCRRPIN2";
+/// AEAD key domain for `<wallet>.rootpin` V2 XChaCha20-Poly1305.
+pub const ROOT_PIN_KEY_DOMAIN_V2: &str = "XCR.WALLET.ROOTPIN_KEY.V2";
+
+/// Seals a `<wallet>.rootpin` payload under V2 XChaCha20-Poly1305 (`XCRRPIN2 || nonce(24) || ct || tag(16)`).
+pub fn try_seal_root_pin_envelope_v2(
+    master_seed: &[u8; 32],
+    plaintext: &[u8],
+    nonce: [u8; 24],
+) -> Option<Vec<u8>> {
+    seal_magic_xchacha_aead(
+        &ROOT_PIN_MAGIC_V2,
+        ROOT_PIN_KEY_DOMAIN_V2,
+        master_seed,
+        plaintext,
+        nonce,
+    )
+}
 
 /// Seals a `<wallet>.rootpin` payload (`XCRRPIN1 || nonce(12) || ct || tag(16)`).
 pub fn try_seal_root_pin_envelope(
@@ -238,19 +358,42 @@ pub fn try_seal_root_pin_envelope(
     )
 }
 
-/// Opens a `<wallet>.rootpin` envelope sealed by [`try_seal_root_pin_envelope`].
+/// Opens a `<wallet>.rootpin` envelope sealed by [`try_seal_root_pin_envelope_v2`] (`XCRRPIN2`)
+/// or [`try_seal_root_pin_envelope`] (`XCRRPIN1`).
 pub fn open_root_pin_envelope(master_seed: &[u8; 32], raw: &[u8]) -> Option<Vec<u8>> {
-    open_magic_aead(&ROOT_PIN_MAGIC, ROOT_PIN_KEY_DOMAIN, master_seed, raw)
+    if raw.starts_with(&ROOT_PIN_MAGIC_V2) {
+        open_magic_xchacha_aead(&ROOT_PIN_MAGIC_V2, ROOT_PIN_KEY_DOMAIN_V2, master_seed, raw)
+    } else {
+        open_magic_aead(&ROOT_PIN_MAGIC, ROOT_PIN_KEY_DOMAIN, master_seed, raw)
+    }
 }
 
 /// Legacy stream-cipher activity log magic (`XCRHIST1`, read-only migration).
 pub const HISTORY_MAGIC_V1: [u8; 8] = *b"XCRHIST1";
-/// Current ChaCha20-Poly1305 AEAD activity log magic (`XCRHIST2`).
+/// ChaCha20-Poly1305 AEAD activity log magic (`XCRHIST2`, 12-byte nonce).
 pub const HISTORY_MAGIC_V2: [u8; 8] = *b"XCRHIST2";
+/// XChaCha20-Poly1305 AEAD activity log magic (`XCRHIST3`, 24-byte nonce).
+pub const HISTORY_MAGIC_V3: [u8; 8] = *b"XCRHIST3";
 pub const HISTORY_KEY_DOMAIN_V1: &str = "XCR.WALLET.HISTORY_KEY.V1";
 pub const HISTORY_KS_DOMAIN_V1: &str = "XCR.WALLET.HISTORY_KS.V1";
 pub const HISTORY_MAC_DOMAIN_V1: &str = "XCR.WALLET.HISTORY_MAC.V1";
 pub const HISTORY_KEY_DOMAIN_V2: &str = "XCR.WALLET.HISTORY_KEY.V2";
+pub const HISTORY_KEY_DOMAIN_V3: &str = "XCR.WALLET.HISTORY_KEY.V3";
+
+/// Seals a wallet activity log payload under `XCRHIST3` XChaCha20-Poly1305 AEAD (24-byte nonce).
+pub fn try_seal_history_v3(
+    master_seed: &[u8; 32],
+    plaintext: &[u8],
+    nonce: [u8; 24],
+) -> Option<Vec<u8>> {
+    seal_magic_xchacha_aead(
+        &HISTORY_MAGIC_V3,
+        HISTORY_KEY_DOMAIN_V3,
+        master_seed,
+        plaintext,
+        nonce,
+    )
+}
 
 /// Seals a wallet activity log payload under `XCRHIST2` ChaCha20-Poly1305 AEAD.
 pub fn try_seal_history_v2(
@@ -267,9 +410,12 @@ pub fn try_seal_history_v2(
     )
 }
 
-/// Opens a wallet activity log payload (`XCRHIST2` AEAD or legacy read-only `XCRHIST1`).
+/// Opens a wallet activity log payload (`XCRHIST3` XChaCha20-Poly1305, `XCRHIST2`
+/// ChaCha20-Poly1305, or legacy read-only `XCRHIST1`).
 pub fn open_history_envelope(master_seed: &[u8; 32], raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.starts_with(&HISTORY_MAGIC_V2) {
+    if raw.starts_with(&HISTORY_MAGIC_V3) {
+        open_magic_xchacha_aead(&HISTORY_MAGIC_V3, HISTORY_KEY_DOMAIN_V3, master_seed, raw)
+    } else if raw.starts_with(&HISTORY_MAGIC_V2) {
         open_magic_aead(&HISTORY_MAGIC_V2, HISTORY_KEY_DOMAIN_V2, master_seed, raw)
     } else if raw.starts_with(&HISTORY_MAGIC_V1) {
         open_legacy_stream_envelope(
@@ -290,11 +436,30 @@ pub fn open_history_envelope(master_seed: &[u8; 32], raw: &[u8]) -> Option<Vec<u
 pub const SUBS_MAGIC_V1: [u8; 8] = *b"XCRSUBS1";
 /// Hardened ChaCha20-Poly1305 AEAD subscription store magic (`XCRSUBS2`, fixes `H-11`).
 pub const SUBS_MAGIC_V2: [u8; 8] = *b"XCRSUBS2";
+/// Nonce-misuse-resistant XChaCha20-Poly1305 AEAD subscription store magic (`XCRSUBS3`, 24-byte nonce).
+pub const SUBS_MAGIC_V3: [u8; 8] = *b"XCRSUBS3";
 pub const SUBS_KEY_DOMAIN_V1: &str = "XCR.WALLET.SUBS_KEY.V1";
 pub const SUBS_KS_DOMAIN_V1: &str = "XCR.WALLET.SUBS_KS.V1";
 pub const SUBS_MAC_DOMAIN_V1: &str = "XCR.WALLET.SUBS_MAC.V1";
 /// AEAD key domain for `XCRSUBS2` ChaCha20-Poly1305 subscription stores (`H-11`).
 pub const SUBS_KEY_DOMAIN_V2: &str = "XCR.WALLET.SUBS_KEY.V2";
+/// AEAD key domain for `XCRSUBS3` XChaCha20-Poly1305 subscription stores.
+pub const SUBS_KEY_DOMAIN_V3: &str = "XCR.WALLET.SUBS_KEY.V3";
+
+/// Seals a recurring-subscriptions store under `XCRSUBS3` XChaCha20-Poly1305 AEAD (24-byte nonce).
+pub fn try_seal_subscriptions_v3(
+    master_seed: &[u8; 32],
+    plaintext: &[u8],
+    nonce: [u8; 24],
+) -> Option<Vec<u8>> {
+    seal_magic_xchacha_aead(
+        &SUBS_MAGIC_V3,
+        SUBS_KEY_DOMAIN_V3,
+        master_seed,
+        plaintext,
+        nonce,
+    )
+}
 
 /// Seals a recurring-subscriptions store under `XCRSUBS2` ChaCha20-Poly1305 AEAD (`H-11` fix:
 /// replaces legacy timestamp-nonce `XCRSUBS1` XOR stream cipher with authenticated ChaCha20-Poly1305
@@ -313,9 +478,12 @@ pub fn try_seal_subscriptions_v2(
     )
 }
 
-/// Opens a recurring-subscriptions store (`XCRSUBS2` AEAD or legacy read-only `XCRSUBS1`).
+/// Opens a recurring-subscriptions store (`XCRSUBS3` XChaCha20-Poly1305, `XCRSUBS2`
+/// ChaCha20-Poly1305, or legacy read-only `XCRSUBS1`).
 pub fn open_subscriptions_envelope(master_seed: &[u8; 32], raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.starts_with(&SUBS_MAGIC_V2) {
+    if raw.starts_with(&SUBS_MAGIC_V3) {
+        open_magic_xchacha_aead(&SUBS_MAGIC_V3, SUBS_KEY_DOMAIN_V3, master_seed, raw)
+    } else if raw.starts_with(&SUBS_MAGIC_V2) {
         open_magic_aead(&SUBS_MAGIC_V2, SUBS_KEY_DOMAIN_V2, master_seed, raw)
     } else if raw.starts_with(&SUBS_MAGIC_V1) {
         open_legacy_stream_envelope(
@@ -336,12 +504,30 @@ pub fn open_subscriptions_envelope(master_seed: &[u8; 32], raw: &[u8]) -> Option
 pub const COPILOT_BOOK_MAGIC_V1: [u8; 8] = *b"XCRCOPL1";
 /// Hardened ChaCha20-Poly1305 AEAD recipient-shield/copilot book magic (`XCRCOPL2`).
 pub const COPILOT_BOOK_MAGIC_V2: [u8; 8] = *b"XCRCOPL2";
+/// Nonce-misuse-resistant XChaCha20-Poly1305 AEAD recipient-shield/copilot book magic (`XCRCOPL3`).
+pub const COPILOT_BOOK_MAGIC_V3: [u8; 8] = *b"XCRCOPL3";
 pub const COPILOT_BOOK_KEY_DOMAIN_V1: &str = "XCR.COPILOT.BOOK_KEY.V1";
 pub const COPILOT_BOOK_STREAM_DOMAIN_V1: &str = "XCR.COPILOT.BOOK_STREAM.V1";
 pub const COPILOT_BOOK_MAC_DOMAIN_V1: &str = "XCR.COPILOT.BOOK_MAC.V1";
 pub const COPILOT_BOOK_KEY_DOMAIN_V2: &str = "XCR.COPILOT.BOOK_KEY.V2";
+pub const COPILOT_BOOK_KEY_DOMAIN_V3: &str = "XCR.COPILOT.BOOK_KEY.V3";
 pub const COPILOT_UNDO_SECRET_DOMAIN: &str = "XCR.COPILOT.UNDO_SECRET.V1";
 pub const COPILOT_UNDO_TOKEN_DOMAIN: &str = "XCR.COPILOT.UNDO_TOKEN.V1";
+
+/// Seals a recipient-shield / copilot book under `XCRCOPL3` XChaCha20-Poly1305 AEAD (24-byte nonce).
+pub fn try_seal_copilot_book_v3(
+    master_seed: &[u8; 32],
+    plaintext: &[u8],
+    nonce: [u8; 24],
+) -> Option<Vec<u8>> {
+    seal_magic_xchacha_aead(
+        &COPILOT_BOOK_MAGIC_V3,
+        COPILOT_BOOK_KEY_DOMAIN_V3,
+        master_seed,
+        plaintext,
+        nonce,
+    )
+}
 
 /// Seals a recipient-shield / copilot book under `XCRCOPL2` ChaCha20-Poly1305 AEAD.
 pub fn try_seal_copilot_book_v2(
@@ -358,9 +544,17 @@ pub fn try_seal_copilot_book_v2(
     )
 }
 
-/// Opens a recipient-shield / copilot book (`XCRCOPL2` AEAD or legacy read-only `XCRCOPL1`).
+/// Opens a recipient-shield / copilot book (`XCRCOPL3` XChaCha20-Poly1305, `XCRCOPL2`
+/// ChaCha20-Poly1305, or legacy read-only `XCRCOPL1`).
 pub fn open_copilot_book_envelope(master_seed: &[u8; 32], raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.starts_with(&COPILOT_BOOK_MAGIC_V2) {
+    if raw.starts_with(&COPILOT_BOOK_MAGIC_V3) {
+        open_magic_xchacha_aead(
+            &COPILOT_BOOK_MAGIC_V3,
+            COPILOT_BOOK_KEY_DOMAIN_V3,
+            master_seed,
+            raw,
+        )
+    } else if raw.starts_with(&COPILOT_BOOK_MAGIC_V2) {
         open_magic_aead(
             &COPILOT_BOOK_MAGIC_V2,
             COPILOT_BOOK_KEY_DOMAIN_V2,

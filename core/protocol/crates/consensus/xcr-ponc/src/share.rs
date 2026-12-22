@@ -772,6 +772,7 @@ impl ComputeShare {
 
     /// Cryptographically verifies `self`'s canonical ID and PoNC / ZK-fold work digest against
     /// `epoch_seed` and `cfg`, including `extra_nonce` and `release_digest` (`EX-03`).
+    #[must_use]
     pub fn verify_work(&self, epoch_seed: &Hash32, cfg: &PoncVmConfig) -> bool {
         if !self.has_canonical_id() {
             return false;

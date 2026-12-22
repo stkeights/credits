@@ -74,7 +74,11 @@ pub fn register_or_transfer(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if state.spent_nullifiers.contains(tx_id) {
         return unchanged(
@@ -194,7 +198,11 @@ pub fn release(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if state.spent_nullifiers.contains(tx_id) {
         return unchanged(
@@ -277,7 +285,11 @@ pub fn execute_sponsored_register_handle(
         sponsor_voucher_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if state.spent_nullifiers.contains(tx_id) {
         return unchanged(
@@ -403,7 +415,11 @@ pub fn execute_sponsored_register_handle(
 /// `ResolveHandle`: who holds a handle, if anyone.
 pub fn resolve(req: &NodeRpcRequest, state: &LedgerState) -> Outcome {
     let NodeRpcRequest::ResolveHandle { name } = req else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let Some(clean) = normalize_xcr_handle(name) else {
         return Outcome::Answer(NodeRpcResponse::HandleResolution {

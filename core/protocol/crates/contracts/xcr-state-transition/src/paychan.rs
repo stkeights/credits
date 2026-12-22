@@ -60,6 +60,7 @@ use crate::{
 /// Returns whether an eltoo monotonic channel state replacement (`old_seq -> new_seq`) is valid
 /// (`E-05`).
 #[inline]
+#[must_use]
 pub const fn validate_eltoo_replacement(old_seq: u64, new_seq: u64) -> bool {
     is_valid_eltoo_replacement(old_seq, new_seq)
 }
@@ -79,7 +80,11 @@ pub fn open(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if state.pay_channels.contains_key(channel_id) {
         return unchanged(state, *channel_id, *deposit, "PayChan already open");
@@ -212,7 +217,11 @@ pub fn close(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx
         voucher_signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let Some(ch) = state.pay_channels.get(channel_id) else {
         return reject(state, *channel_id, "PayChan not found");
@@ -251,7 +260,11 @@ pub fn reclaim(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let Some(ch) = state.pay_channels.get(channel_id) else {
         return reject(state, *channel_id, "PayChan not found");
@@ -301,7 +314,11 @@ pub fn close_sub_bit(
         voucher_sig,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let Some(ch) = state.pay_channels.get(channel_id) else {
         return reject(state, *channel_id, "PayChan not found");

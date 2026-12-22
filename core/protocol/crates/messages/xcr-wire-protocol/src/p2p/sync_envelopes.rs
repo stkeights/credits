@@ -145,7 +145,22 @@ pub fn sync_item_seal_header(item: &SyncItem) -> Option<&SealHeader> {
         SyncItem::GenesisSealLink { header, .. }
         | SyncItem::SealLink { header, .. }
         | SyncItem::HandoverSealLink { header, .. } => Some(header),
-        _ => None,
+        SyncItem::Header { .. }
+        | SyncItem::CommitteeMember { .. }
+        | SyncItem::ActiveShare { .. }
+        | SyncItem::Account { .. }
+        | SyncItem::StealthUtxo { .. }
+        | SyncItem::SpentNullifier(_)
+        | SyncItem::FinalizedTx(_)
+        | SyncItem::KeyBundle { .. }
+        | SyncItem::ValidatorKeyBundle(_)
+        | SyncItem::ContractRecord(_)
+        | SyncItem::MinerBalance { .. }
+        | SyncItem::SealBody { .. }
+        | SyncItem::StealthOutputV3 { .. }
+        | SyncItem::SnapshotPageProof { .. }
+        | SyncItem::EpochWorkWitness { .. }
+        | SyncItem::Unrecognized { .. } => None,
     }
 }
 

@@ -262,9 +262,10 @@ fn quote_multi_tier_pools(
                         xcr_contracts::amm_pools::mul_div_floor_u128(dx_total, weights[idx], 16)
                             .unwrap_or(0);
                     alloc[idx] = share;
-                    assigned += share;
+                    assigned = assigned.saturating_add(share);
                 }
-                alloc[max_w_idx] += dx_total - assigned;
+                alloc[max_w_idx] =
+                    alloc[max_w_idx].saturating_add(dx_total.saturating_sub(assigned));
                 consider_split(&active, is_buy_asset, dx_total, &alloc, &mut best);
             }
         }
@@ -290,11 +291,11 @@ fn quote_multi_tier_pools(
                 }
             }
             if let Some((idx, _, new_dy)) = best_pool {
-                greedy[idx] += delta;
+                greedy[idx] = greedy[idx].saturating_add(delta);
                 cur_out[idx] = new_dy;
             } else {
                 let fallback = (0..n).max_by_key(|&idx| greedy[idx]).unwrap_or(0);
-                greedy[fallback] += delta;
+                greedy[fallback] = greedy[fallback].saturating_add(delta);
                 cur_out[fallback] = eval_pool_leg(
                     &active[fallback].1,
                     active[fallback].0,
@@ -324,8 +325,14 @@ fn quote_multi_tier_pools(
                                 continue;
                             }
                             let mut cand = base;
-                            cand[from] -= step_size;
-                            cand[to] += step_size;
+                            let Some(dec) = cand[from].checked_sub(step_size) else {
+                                continue;
+                            };
+                            let Some(inc) = cand[to].checked_add(step_size) else {
+                                continue;
+                            };
+                            cand[from] = dec;
+                            cand[to] = inc;
                             consider_split(&active, is_buy_asset, dx_total, &cand, &mut best);
                         }
                     }
@@ -341,11 +348,11 @@ fn quote_multi_tier_pools(
 }
 
 fn format_pool_route_label(legs: &[PoolSplitLeg]) -> String {
-    if legs.len() == 1 {
-        if legs[0].fee_bps == POOL_FEE_TIER_STANDARD_BPS {
+    if let [only] = legs {
+        if only.fee_bps == POOL_FEE_TIER_STANDARD_BPS {
             "pool".to_owned()
         } else {
-            format!("pool ({}bps tier)", legs[0].fee_bps)
+            format!("pool ({}bps tier)", only.fee_bps)
         }
     } else {
         let tiers: Vec<String> = legs.iter().map(|l| format!("{}bps", l.fee_bps)).collect();
@@ -369,7 +376,7 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return reject(state, Hash32::ZERO, "unexpected request variant");
     };
     {
         if state.spent_nullifiers.contains(tx_id) {
@@ -385,15 +392,17 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
             *fee,
             salt,
         );
+        let Some(token_info) = state.tokens.get(asset_id) else {
+            return reject(state, *tx_id, "invalid BestPriceSwap signature");
+        };
         if expected != *tx_id
             || require_weight_fee(req, *fee, ctx).is_err()
             || *amount_in_bits_or_units == 0
             || !verify_pool_sig_in(state, trader_pubkey, trader, tx_id, signature_bytes)
-            || !state.tokens.contains_key(asset_id)
         {
             return reject(state, *tx_id, "invalid BestPriceSwap signature");
         }
-        let ticker = state.tokens[asset_id].ticker.clone();
+        let ticker = token_info.ticker.clone();
         let Some(trader_xcr) = state.accounts.get(trader).map(|p| p.state.balance) else {
             return reject(state, *tx_id, "trader Pocket not found");
         };
@@ -595,10 +604,10 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
             if amm_out_bits >= ob_effective
                 && amm_out_bits > 0
                 && amm_out_bits >= min_out
-                && !amm_legs.is_empty()
+                && let Some(first_leg) = amm_legs.first()
             {
                 if let Some(leg0_net_debit) = fee
-                    .checked_sub(Amount::from_bits(amm_legs[0].dy))
+                    .checked_sub(Amount::from_bits(first_leg.dy))
                     .filter(|d| !d.is_zero())
                     && let Err(err) = state.contract_debit_preview(trader, leg0_net_debit)
                 {
@@ -635,7 +644,10 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                     let Ok(dx_u64) = u64::try_from(leg.dx) else {
                         return reject(state, *tx_id, "token leg overflow");
                     };
-                    running_units -= dx_u64;
+                    let Some(next_units) = running_units.checked_sub(dx_u64) else {
+                        return reject(state, *tx_id, "insufficient asset units");
+                    };
+                    running_units = next_units;
                     let fee_burned = if leg_idx == 0 {
                         fs.burned
                     } else {
@@ -683,7 +695,10 @@ pub fn swap(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx:
                     return reject(state, *tx_id, &err.to_string());
                 }
                 let mut a_map: BTreeMap<(Address, Hash32), u64> = BTreeMap::new();
-                a_map.insert((*trader, *asset_id), trader_units - dx_units);
+                let Some(rem_units) = trader_units.checked_sub(dx_units) else {
+                    return reject(state, *tx_id, "insufficient asset units");
+                };
+                a_map.insert((*trader, *asset_id), rem_units);
                 for (maker, gain_u) in ob_maker_assets {
                     let base = a_map
                         .get(&(maker, *asset_id))

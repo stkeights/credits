@@ -78,7 +78,11 @@ pub fn swap_htlc_escrow_id(chain: &ChainDomain, offer_id: &Hash32, taker: &Addre
 /// `MAX_SWAP_OFFERS` for free.
 pub fn post(chain: &ChainDomain, req: &NodeRpcRequest, state: &LedgerState, ctx: &Ctx) -> Outcome {
     let NodeRpcRequest::PostSwapOffer { offer_bytes } = req else {
-        unreachable!("dispatched by request type");
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if offer_bytes.len() > AtomicSwapOffer::MAX_RAW_LEN {
         return reject(
@@ -256,7 +260,11 @@ pub fn accept_rpc(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type");
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if require_weight_fee(req, *fee, ctx).is_err() {
         return reject(state, *offer_id, "fee below weight-scaled minimum");
@@ -291,7 +299,11 @@ pub fn cancel_rpc(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type");
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     if require_weight_fee(req, *fee, ctx).is_err() {
         return reject(state, *offer_id, "fee below weight-scaled minimum");

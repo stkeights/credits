@@ -149,6 +149,7 @@ pub fn sign_free_transfer(
 ///
 /// Stateless: valid if the account has not rotated its key. A node checks through the
 /// ledger with [`verify_free_transfer_sig_in`] (`docs/KEY_ROTATION_PLAN.md` §4, problem 1).
+#[must_use]
 pub fn verify_free_transfer_sig(
     pubkey: &PublicKey,
     sender: &Address,
@@ -166,6 +167,7 @@ pub fn verify_free_transfer_sig(
 
 /// [`verify_free_transfer_sig`] as the ledger `keys` says: `pubkey` must be the key that may act for
 /// `sender` now ([`crate::key_rotation::authorised_spend_key`]).
+#[must_use]
 pub fn verify_free_transfer_sig_in(
     keys: &dyn crate::key_rotation::AccountKeys,
     pubkey: &PublicKey,

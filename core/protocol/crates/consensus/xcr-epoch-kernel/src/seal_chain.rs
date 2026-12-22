@@ -461,6 +461,7 @@ fn attach_bundles(committee: &mut QuorumCommittee, bundles: &BTreeMap<Address, H
 /// The legacy `SR-20` prolonged-silence quorum step-down has been removed: this function **always**
 /// enforces the strict Byzantine quorum `floor(2 * W / 3) + 1`, matching
 /// [`SealCertificate::verify`], regardless of `_silent_intervals` or `_verified_cpu_shares`.
+#[must_use]
 pub fn verify_certificate_after_silence(
     chain: &ChainDomain,
     committee: &QuorumCommittee,
@@ -479,6 +480,7 @@ pub fn verify_certificate_after_silence(
 
 /// [`verify_certificate_after_silence`] enforcing `median_seal_clock` and `state_commitment_width`
 /// policy on every precommit.
+#[must_use]
 pub fn verify_certificate_after_silence_with_policy(
     chain: &ChainDomain,
     committee: &QuorumCommittee,

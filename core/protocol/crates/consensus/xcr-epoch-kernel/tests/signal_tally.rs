@@ -35,6 +35,8 @@
 //! The upgrade-signalling tally every node keeps from its applied seals: compute left running an
 //! old release counts for less in the denominator, so it cannot veto an upgrade for ever.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use xcr_consensus::{
     NetworkProfile, RuleSchedule, SIGNAL_VERSION_SHIFT, SignalledDeploymentStatus,
 };

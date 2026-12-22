@@ -186,7 +186,7 @@ impl RangeProof64 {
             let idx_byte = [i as u8];
             let mut dom_first = *b"XCR.ZK.AOS_E1.V1";
             dom_first[12] ^= bit; // '1' when bit==0, '0' when bit==1
-            let dom_str = core::str::from_utf8(&dom_first).unwrap();
+            let dom_str = core::str::from_utf8(&dom_first).ok()?;
             let e_first =
                 Scalar::hash_from_parts(dom_str, &[&total_bytes, &idx_byte, ci_bytes, k_bytes]);
             e_firsts[i] = e_first;
@@ -206,7 +206,7 @@ impl RangeProof64 {
             let idx_byte = [i as u8];
             let mut dom_second = *b"XCR.ZK.AOS_E0.V1";
             dom_second[12] ^= bit; // '0' when bit==0, '1' when bit==1
-            let dom_str = core::str::from_utf8(&dom_second).unwrap();
+            let dom_str = core::str::from_utf8(&dom_second).ok()?;
             let e_second = Scalar::hash_from_parts(
                 dom_str,
                 &[&total_bytes, &idx_byte, ci_bytes, second_bytes],
@@ -236,6 +236,7 @@ impl RangeProof64 {
     }
 
     /// Verifies both bit-wise AOS zero-knowledge proofs AND homomorphic reconstruction of `commitment`.
+    #[must_use]
     pub fn verify(&self, commitment: &PedersenCommitment) -> bool {
         let width = self.bit_width as usize;
         if !(1..=64).contains(&self.bit_width) || self.bits.len() != width {
@@ -333,6 +334,7 @@ impl RangeProof64 {
 
     /// Fail-closed boolean verification under a domain string (`[M-04]`): returns `false` on any
     /// Mainnet / PQ-L1 / consensus domain.
+    #[must_use]
     pub fn verify_rejects_pq_l1_domain(
         &self,
         commitment: &PedersenCommitment,

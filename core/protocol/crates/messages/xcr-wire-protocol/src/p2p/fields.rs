@@ -150,7 +150,8 @@ impl Codec<PeerDescriptor> for Peer {
 pub(super) struct PacketBounded<C>(pub C, pub usize);
 impl<T, C: Codec<T>> Codec<Vec<T>> for PacketBounded<C> {
     fn put(&self, value: &Vec<T>, out: &mut Vec<u8>) {
-        U32.put(&(value.len() as u32), out);
+        let count = u32::try_from(value.len()).unwrap_or(u32::MAX);
+        U32.put(&count, out);
         for item in value {
             self.0.put(item, out);
         }
@@ -163,8 +164,12 @@ impl<T, C: Codec<T>> Codec<Vec<T>> for PacketBounded<C> {
                 max,
             });
         }
+        let count = u32::try_from(value.len()).map_err(|_| WireError::LengthOverflow {
+            len: value.len(),
+            max,
+        })?;
         let start = out.len();
-        U32.put(&(value.len() as u32), out);
+        U32.try_put(&count, out)?;
         for item in value {
             if let Err(err) = self.0.try_put(item, out) {
                 out.truncate(start);
@@ -351,7 +356,8 @@ pub(super) const SHARE_AND_KEYS: (Share, Pubkey, Pubkey) = (Share, Pubkey, Pubke
 pub(super) struct SealShares;
 impl Codec<Vec<(ComputeShare, PublicKey, PublicKey)>> for SealShares {
     fn put(&self, value: &Vec<(ComputeShare, PublicKey, PublicKey)>, out: &mut Vec<u8>) {
-        U32.put(&(value.len() as u32), out);
+        let count = u32::try_from(value.len()).unwrap_or(u32::MAX);
+        U32.put(&count, out);
         for share in value {
             SHARE_AND_KEYS.put(share, out);
         }
@@ -367,8 +373,12 @@ impl Codec<Vec<(ComputeShare, PublicKey, PublicKey)>> for SealShares {
                 max: MAX_EPOCH_SEAL_SHARES,
             });
         }
+        let count = u32::try_from(value.len()).map_err(|_| WireError::LengthOverflow {
+            len: value.len(),
+            max: MAX_EPOCH_SEAL_SHARES,
+        })?;
         let start = out.len();
-        U32.put(&(value.len() as u32), out);
+        U32.try_put(&count, out)?;
         let body_start = out.len();
         for share in value {
             if let Err(err) = SHARE_AND_KEYS.try_put(share, out) {
@@ -773,7 +783,8 @@ fn sample_bounded_framed_items(
 pub(super) struct SyncPageItems;
 impl Codec<Vec<SyncItem>> for SyncPageItems {
     fn put(&self, value: &Vec<SyncItem>, out: &mut Vec<u8>) {
-        U32.put(&(value.len() as u32), out);
+        let count = u32::try_from(value.len()).unwrap_or(u32::MAX);
+        U32.put(&count, out);
         for item in value {
             FramedItem.put(item, out);
         }
@@ -785,8 +796,12 @@ impl Codec<Vec<SyncItem>> for SyncPageItems {
                 max: MAX_SYNC_PAGE_ITEMS,
             });
         }
+        let count = u32::try_from(value.len()).map_err(|_| WireError::LengthOverflow {
+            len: value.len(),
+            max: MAX_SYNC_PAGE_ITEMS,
+        })?;
         let start = out.len();
-        U32.put(&(value.len() as u32), out);
+        U32.try_put(&count, out)?;
         let body_start = out.len();
         for item in value {
             if let Err(err) = FramedItem.try_put(item, out) {
@@ -844,7 +859,8 @@ impl Codec<Vec<SyncItem>> for SyncPageItems {
 pub(super) struct SyncRangeItems;
 impl Codec<Vec<SyncItem>> for SyncRangeItems {
     fn put(&self, value: &Vec<SyncItem>, out: &mut Vec<u8>) {
-        U32.put(&(value.len() as u32), out);
+        let count = u32::try_from(value.len()).unwrap_or(u32::MAX);
+        U32.put(&count, out);
         for item in value {
             FramedItem.put(item, out);
         }
@@ -856,8 +872,12 @@ impl Codec<Vec<SyncItem>> for SyncRangeItems {
                 max: MAX_SYNC_RANGE_ITEMS,
             });
         }
+        let count = u32::try_from(value.len()).map_err(|_| WireError::LengthOverflow {
+            len: value.len(),
+            max: MAX_SYNC_RANGE_ITEMS,
+        })?;
         let start = out.len();
-        U32.put(&(value.len() as u32), out);
+        U32.try_put(&count, out)?;
         let body_start = out.len();
         for item in value {
             if let Err(err) = FramedItem.try_put(item, out) {
@@ -1011,13 +1031,15 @@ impl Codec<EncryptedEnvelope> for EncryptedEnvelopeCodec {
             return Err(WireError::InvalidDiscriminant(value.mode));
         }
         let start = out.len();
-        U8.put(&value.mode, out);
-        Hash.put(&value.commit_hash, out);
-        if let Err(err) = Bytes(MAX_ENCRYPTED_CIPHERTEXT_BYTES).try_put(&value.ciphertext, out) {
+        if let Err(err) = U8
+            .try_put(&value.mode, out)
+            .and_then(|()| Hash.try_put(&value.commit_hash, out))
+            .and_then(|()| Bytes(MAX_ENCRYPTED_CIPHERTEXT_BYTES).try_put(&value.ciphertext, out))
+            .and_then(|()| VarU128.try_put(&value.bond_fee.bits(), out))
+        {
             out.truncate(start);
             return Err(err);
         }
-        VarU128.put(&value.bond_fee.bits(), out);
         Ok(())
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<EncryptedEnvelope> {
@@ -1408,8 +1430,7 @@ impl Codec<ChainDomain> for ChainDomainCodec {
             return Err(WireError::InvalidDiscriminant(Self::CUSTOM_TAG));
         }
         out.push(tag);
-        Hash.put(&value.genesis_hash, out);
-        Ok(())
+        Hash.try_put(&value.genesis_hash, out)
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<ChainDomain> {
         let tag = U8.take(bytes, pos)?;
@@ -1454,14 +1475,17 @@ impl Codec<SignedRelayReceipt> for RelayReceiptCodec {
     }
     fn try_put(&self, value: &SignedRelayReceipt, out: &mut Vec<u8>) -> Result<(), WireError> {
         let start = out.len();
-        if let Err(err) = ChainDomainCodec.try_put(&value.chain, out).and_then(|()| {
-            Epoch.put(&value.epoch, out);
-            Addr.put(&value.relay_node, out);
-            Addr.put(&value.receiver_node, out);
-            U8.put(&value.traffic_kind.as_u8(), out);
-            Hash.put(&value.packet_digest, out);
-            NonEmptyBytes(xcr_crypto::MAX_AGILE_SIG_BYTES).try_put(&value.signature, out)
-        }) {
+        if let Err(err) = ChainDomainCodec
+            .try_put(&value.chain, out)
+            .and_then(|()| Epoch.try_put(&value.epoch, out))
+            .and_then(|()| Addr.try_put(&value.relay_node, out))
+            .and_then(|()| Addr.try_put(&value.receiver_node, out))
+            .and_then(|()| U8.try_put(&value.traffic_kind.as_u8(), out))
+            .and_then(|()| Hash.try_put(&value.packet_digest, out))
+            .and_then(|()| {
+                NonEmptyBytes(xcr_crypto::MAX_AGILE_SIG_BYTES).try_put(&value.signature, out)
+            })
+        {
             out.truncate(start);
             return Err(err);
         }
@@ -1501,7 +1525,8 @@ impl Codec<SignedRelayReceipt> for RelayReceiptCodec {
             epoch: Epoch.sample(s),
             relay_node: Addr.sample(s),
             receiver_node: Addr.sample(s),
-            traffic_kind: RelayTrafficKind::from_u8(kind_u8).expect("1..=4"),
+            traffic_kind: RelayTrafficKind::from_u8(kind_u8)
+                .unwrap_or(RelayTrafficKind::FastPayment),
             packet_digest: Hash.sample(s),
             signature: sample_seal_signature(s),
         }
@@ -1546,18 +1571,21 @@ impl Codec<DagVertex> for DagVertexCodec {
     }
     fn try_put(&self, value: &DagVertex, out: &mut Vec<u8>) -> Result<(), WireError> {
         let start = out.len();
-        Hash.put(&value.id, out);
         let sig_bytes = value.signature.to_bytes();
-        if let Err(err) = ChainDomainCodec.try_put(&value.chain, out).and_then(|()| {
-            Epoch.put(&value.epoch, out);
-            U64.put(&value.round, out);
-            Addr.put(&value.author, out);
-            Pubkey.put(&value.public_key, out);
-            Unique32(0..=MAX_DAG_VERTEX_PARENTS, Hash).try_put(&value.parents, out)?;
-            Unique32(0..=MAX_DAG_VERTEX_SHARED_TXS, Hash).try_put(&value.shared_tx_ids, out)?;
-            U64.put(&value.timestamp_ms, out);
-            NonEmptyBytes(xcr_crypto::MAX_AGILE_SIG_BYTES).try_put(&sig_bytes, out)
-        }) {
+        if let Err(err) = Hash
+            .try_put(&value.id, out)
+            .and_then(|()| ChainDomainCodec.try_put(&value.chain, out))
+            .and_then(|()| Epoch.try_put(&value.epoch, out))
+            .and_then(|()| U64.try_put(&value.round, out))
+            .and_then(|()| Addr.try_put(&value.author, out))
+            .and_then(|()| Pubkey.try_put(&value.public_key, out))
+            .and_then(|()| Unique32(0..=MAX_DAG_VERTEX_PARENTS, Hash).try_put(&value.parents, out))
+            .and_then(|()| {
+                Unique32(0..=MAX_DAG_VERTEX_SHARED_TXS, Hash).try_put(&value.shared_tx_ids, out)
+            })
+            .and_then(|()| U64.try_put(&value.timestamp_ms, out))
+            .and_then(|()| NonEmptyBytes(xcr_crypto::MAX_AGILE_SIG_BYTES).try_put(&sig_bytes, out))
+        {
             out.truncate(start);
             return Err(err);
         }
@@ -1715,18 +1743,16 @@ impl Codec<SyncEpochWorkWitness> for EpochWorkWitnessCodec {
         if let Err(err) = Unique32(0..=MAX_SEAL_OPS, Hash)
             .try_put(&value.ops, out)
             .and_then(|()| Reserves.try_put(&value.reserves, out))
-            .and_then(|()| {
-                Amt.put(&value.settled_fees, out);
-                SealShares.try_put(&value.shares, out)
-            })
+            .and_then(|()| Amt.try_put(&value.settled_fees, out))
+            .and_then(|()| SealShares.try_put(&value.shares, out))
             .and_then(|()| Opt(U128).try_put(&value.trailing_fee_ems_after_bits, out))
             .and_then(|()| Opt(U32).try_put(&value.prev_difficulty_q8, out))
             .and_then(|()| SealShares.try_put(&value.prev_seal_shares, out))
+            .and_then(|()| U64.try_put(&value.silent_intervals, out))
         {
             out.truncate(start);
             return Err(err);
         }
-        U64.put(&value.silent_intervals, out);
         Ok(())
     }
     fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<SyncEpochWorkWitness> {
@@ -1791,11 +1817,13 @@ impl Codec<ZkFoldBatchProof> for ZkFoldBatchProofCodec {
         Hash.put(&value.tx_batch_root, out);
         Hash.put(&value.new_state_root, out);
         U32.put(&value.verified_tx_count, out);
-        U32.put(&(value.step_commitments.len() as u32), out);
+        let step_count = u32::try_from(value.step_commitments.len()).unwrap_or(u32::MAX);
+        U32.put(&step_count, out);
         for cm in &value.step_commitments {
             Hash.put(cm, out);
         }
-        U32.put(&(value.proof_bytes.len() as u32), out);
+        let proof_len = u32::try_from(value.proof_bytes.len()).unwrap_or(u32::MAX);
+        U32.put(&proof_len, out);
         out.extend_from_slice(&value.proof_bytes);
     }
     fn try_put(&self, value: &ZkFoldBatchProof, out: &mut Vec<u8>) -> Result<(), WireError> {
@@ -1863,17 +1891,20 @@ impl Codec<PeerEndpointRecord> for PeerEndpointRecordCodec {
             return Err(WireError::InvalidDiscriminant(value.nat_kind));
         }
         let start = out.len();
-        Addr.put(&value.address, out);
-        Epoch.put(&value.epoch, out);
-        U64.put(&value.seq, out);
-        U8.put(&value.nat_kind, out);
-        if let Err(err) = List8(0..=MAX_PEER_ENDPOINT_DIRECT_ADDRS, SockAddr)
-            .try_put(&value.direct_addrs, out)
+        if let Err(err) = Addr
+            .try_put(&value.address, out)
+            .and_then(|()| Epoch.try_put(&value.epoch, out))
+            .and_then(|()| U64.try_put(&value.seq, out))
+            .and_then(|()| U8.try_put(&value.nat_kind, out))
+            .and_then(|()| {
+                List8(0..=MAX_PEER_ENDPOINT_DIRECT_ADDRS, SockAddr)
+                    .try_put(&value.direct_addrs, out)
+            })
             .and_then(|()| {
                 List8(0..=MAX_PEER_ENDPOINT_RELAYS, Addr).try_put(&value.relay_peers, out)
             })
+            .and_then(|()| Pubkey.try_put(&value.public_key, out))
             .and_then(|()| {
-                Pubkey.put(&value.public_key, out);
                 NonEmptyBytes(xcr_crypto::MAX_AGILE_SIG_BYTES).try_put(&value.signature, out)
             })
         {
@@ -1947,11 +1978,12 @@ impl Codec<SwarmBitfieldWire> for SwarmBitfieldCodec {
             });
         }
         let start = out.len();
-        U64.put(&value.build_number, out);
-        if let Err(err) = NonEmptyStr(32).try_put(&value.target, out).and_then(|()| {
-            U32.put(&value.total_chunks, out);
-            Bytes(MAX_SWARM_BITFIELD_BYTES).try_put(&value.bitfield, out)
-        }) {
+        if let Err(err) = U64
+            .try_put(&value.build_number, out)
+            .and_then(|()| NonEmptyStr(32).try_put(&value.target, out))
+            .and_then(|()| U32.try_put(&value.total_chunks, out))
+            .and_then(|()| Bytes(MAX_SWARM_BITFIELD_BYTES).try_put(&value.bitfield, out))
+        {
             out.truncate(start);
             return Err(err);
         }

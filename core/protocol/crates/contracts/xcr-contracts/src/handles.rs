@@ -78,11 +78,12 @@ pub fn format_xcr_handle(normalized: &str) -> String {
 }
 
 /// Anti-squatting registration fee (`1.00 XCR` for scarce 3-4 char names; `0.10 XCR` for 5+ chars).
-pub fn registration_fee_for_handle(normalized: &str) -> Amount {
+#[must_use]
+pub const fn registration_fee_for_handle(normalized: &str) -> Amount {
     if normalized.len() <= 4 {
-        Amount::from_credits(1).unwrap()
+        Amount::from_bits(xcr_primitives::BITS_PER_CREDIT)
     } else {
-        Amount::from_chips(10).unwrap()
+        Amount::from_bits(10 * xcr_primitives::BITS_PER_CHIP)
     }
 }
 
@@ -151,6 +152,7 @@ pub fn handle_registration_fee_bits_at(
 /// Validates and normalizes a hierarchical sub-handle `label.parent.xcr` (e.g. `pay.alice.xcr`,
 /// `U-03`). `parent` must be a valid canonical handle (`3..=24` chars) and `label` must be
 /// `1..=24` chars (`a-z`, `0-9`, `_`, `-`, with no leading or trailing `'-'`).
+#[must_use]
 pub fn validate_sub_handle(parent: &str, label: &str) -> Option<String> {
     let norm_parent = normalize_xcr_handle(parent)?;
     let norm_label = label.trim().to_ascii_lowercase();
@@ -386,6 +388,7 @@ pub fn sign_handle_transfer(
 ///
 /// Stateless: valid if the account has not rotated its key. A node checks through the
 /// ledger with [`verify_handle_sig_in`] (`docs/KEY_ROTATION_PLAN.md` §4, problem 1).
+#[must_use]
 pub fn verify_handle_sig(
     pubkey: &PublicKey,
     owner: &Address,
@@ -403,6 +406,7 @@ pub fn verify_handle_sig(
 
 /// [`verify_handle_sig`] as the ledger `keys` says: `pubkey` must be the key that may act for
 /// `owner` now ([`crate::key_rotation::authorised_spend_key`]).
+#[must_use]
 pub fn verify_handle_sig_in(
     keys: &dyn crate::key_rotation::AccountKeys,
     pubkey: &PublicKey,

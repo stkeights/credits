@@ -50,6 +50,8 @@ struct Fib {
     lax: bool,
 }
 
+impl xcr_stark::__sealed::Sealed for Fib {}
+
 impl Air for Fib {
     fn id(&self) -> &'static str {
         "xcr-stark-test-fib"
@@ -119,6 +121,8 @@ struct Cube {
 
 const ROUND: [u64; 8] = [3, 1, 4, 1, 5, 9, 2, 6];
 
+impl xcr_stark::__sealed::Sealed for Cube {}
+
 impl Air for Cube {
     fn id(&self) -> &'static str {
         "xcr-stark-test-cube"
@@ -174,6 +178,7 @@ fn cube_trace(rows: usize, input: Fp) -> Vec<Fp> {
 
 /// XCR-21: the consensus parameters give at least 100 bits of *proven* soundness (Johnson
 /// regime, `xcr_stark::soundness`), not only conjectured bits; the previous set did not.
+#[cfg(feature = "release-suite")]
 #[test]
 fn default_parameters_have_100_proven_bits() {
     assert_eq!(PARAMS.conjectured_security_bits(), 36 * 5 + 20);

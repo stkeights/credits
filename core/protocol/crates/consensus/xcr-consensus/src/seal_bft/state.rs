@@ -234,7 +234,7 @@ impl SealSafetyState {
         out.push(v_flag);
         out.extend_from_slice(&v_round.to_le_bytes());
         out.extend_from_slice(v_id.as_bytes());
-        out.extend_from_slice(&(kept as u32).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(kept).unwrap_or(u32::MAX).to_le_bytes());
         for (&(round, kind), id) in self.signed.iter().skip(skip) {
             out.extend_from_slice(&round.to_le_bytes());
             out.push(kind as u8);
@@ -246,7 +246,7 @@ impl SealSafetyState {
                 .unwrap_or((None, None));
             encode_ext_tail(reported_unix, wide_state_commitment, &mut out);
         }
-        out.extend_from_slice(&(prop_kept as u32).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(prop_kept).unwrap_or(u32::MAX).to_le_bytes());
         for (&round, &(valid_round, seal_id)) in self.proposed.iter().skip(prop_skip) {
             out.extend_from_slice(&round.to_le_bytes());
             out.push(u8::from(valid_round.is_some()));

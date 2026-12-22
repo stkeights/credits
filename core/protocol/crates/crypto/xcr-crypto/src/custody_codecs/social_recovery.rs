@@ -48,7 +48,9 @@ use xcr_codec::base64url::{b64url_decode, b64url_encode};
 use xcr_codec::hex::{hex_decode, hex_encode};
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32};
 
-use crate::chacha20poly1305::{open_in_place, seal_in_place};
+use crate::chacha20poly1305::{
+    open_in_place, seal_in_place, xchacha20_open_in_place, xchacha20_seal_in_place,
+};
 use crate::domain_hash::{chain_domain_hash, domain_hash};
 use crate::signing_keys::{Keypair, MAX_AGILE_SIG_BYTES, PublicKey, Signature, SignatureScheme};
 use crate::stealth::{
@@ -57,7 +59,7 @@ use crate::stealth::{
 };
 use crate::zeroize::{ZeroizingSeed, zeroize_bytes, zeroize_vec};
 
-use super::{extract_self_contained_pubkey, is_zero_nonce};
+use super::{extract_self_contained_pubkey, is_zero_nonce, is_zero_nonce_24};
 
 // ============================================================================================== //
 // 5. Family Accounts (`xcrfamilyjoin1_`, `xcrfamilyask1_`, `XCR.FAMILY.*`)                       //
@@ -133,22 +135,34 @@ pub fn family_ask_digest(
 // ============================================================================================== //
 
 pub const SOS_PACK_PREFIX: &str = "xcrsos1_";
+/// Prefix for V2 XChaCha20-Poly1305 (24-byte nonce) Silent SOS guardian packs (`xcrsos2_`).
+pub const SOS_PACK_PREFIX_V2: &str = "xcrsos2_";
+/// Magic header for V2 XChaCha20-Poly1305 (24-byte nonce) Silent SOS guardian books (`XCRSGB02`).
+pub const SOS_GUARD_BOOK_MAGIC_V2: [u8; 8] = *b"XCRSGB02";
 pub const SOS_KIT_FILE_LEN: usize = 8_192;
-/// Hard ceiling on decoded raw `xcrsos1_` guardian pack bytes (`64 KiB`).
+/// Hard ceiling on decoded raw `xcrsos1_` / `xcrsos2_` guardian pack bytes (`64 KiB`).
 pub const MAX_SOS_PACK_RAW_BYTES: usize = 64 * 1024;
-/// Hard ceiling on the base64url body length of `xcrsos1_<code>` enforced BEFORE calling
-/// `b64url_decode` to prevent OOM on untrusted inputs.
+/// Hard ceiling on the base64url body length of `xcrsos1_<code>` / `xcrsos2_<code>` enforced
+/// BEFORE calling `b64url_decode` to prevent OOM on untrusted inputs.
 pub const MAX_SOS_PACK_TEXT_BODY_LEN: usize = MAX_SOS_PACK_RAW_BYTES.div_ceil(3) * 4 + 1_024;
 pub const SOS_KIT_AAD: &[u8] = b"XCR.SOS.KIT.V1";
+pub const SOS_KIT_AAD_V2: &[u8] = b"XCR.SOS.KIT.V2";
 pub const SOS_PACK_AAD: &[u8] = b"XCR.SOS.PACK.V1";
+pub const SOS_PACK_AAD_V2: &[u8] = b"XCR.SOS.PACK.V2";
 pub const SOS_GUARD_BOOK_AAD: &[u8] = b"XCR.SOS.GUARD_BOOK.V1";
+pub const SOS_GUARD_BOOK_AAD_V2: &[u8] = b"XCR.SOS.GUARD_BOOK.V2";
 pub const SOS_KIT_KEY_DOMAIN: &str = "XCR.SOS.KIT_KEY.V1";
+pub const SOS_KIT_KEY_DOMAIN_V2: &str = "XCR.SOS.KIT_KEY.V2";
 pub const SOS_KIT_FILL_DOMAIN: &str = "XCR.SOS.KIT_FILL.V1";
 pub const SOS_KIT_NONCE_DOMAIN: &str = "XCR.SOS.KIT_NONCE.V1";
+pub const SOS_KIT_NONCE_DOMAIN_V2: &str = "XCR.SOS.KIT_NONCE.V2";
 pub const SOS_PACK_EPHEMERAL_DOMAIN: &str = "XCR.SOS.PACK_EPHEMERAL.V1";
 pub const SOS_PACK_KEY_DOMAIN: &str = "XCR.SOS.PACK_KEY.V1";
+pub const SOS_PACK_KEY_DOMAIN_V2: &str = "XCR.SOS.PACK_KEY.V2";
 pub const SOS_PACK_NONCE_DOMAIN: &str = "XCR.SOS.PACK_NONCE.V1";
+pub const SOS_PACK_NONCE_DOMAIN_V2: &str = "XCR.SOS.PACK_NONCE.V2";
 pub const SOS_GUARD_BOOK_KEY_DOMAIN: &str = "XCR.SOS.GUARD_BOOK_KEY.V1";
+pub const SOS_GUARD_BOOK_KEY_DOMAIN_V2: &str = "XCR.SOS.GUARD_BOOK_KEY.V2";
 pub const SOS_JUDGED_NOTE_DOMAIN: &str = "XCR.SOS.JUDGED_NOTE.V1";
 pub const SOS_COURIER_SEED_DOMAIN: &str = "XCR.SOS.COURIER_SEED.V1";
 pub const SOS_VAULT_TAG_DOMAIN: &str = "XCR.SOS.VAULT_TAG.V1";
@@ -188,6 +202,46 @@ pub fn sos_judged_note_fingerprint(memo: &str) -> [u8; 16] {
     out
 }
 
+/// Seals an SOS kit payload into a fixed-size [`SOS_KIT_FILE_LEN`]-byte deniable
+/// XChaCha20-Poly1305 (24-byte nonce) AEAD blob indistinguishable from uniform random cover bytes
+/// without `seed`.
+pub fn try_seal_sos_kit_bytes_v2(
+    seed: &[u8; 32],
+    plain: &[u8],
+    entropy: [u8; 32],
+) -> Option<Vec<u8>> {
+    const KIT_BODY_LEN_V2: usize = SOS_KIT_FILE_LEN - 40;
+    if plain.len() + 4 > KIT_BODY_LEN_V2 {
+        return None;
+    }
+    let mut nonce_src = domain_hash(SOS_KIT_NONCE_DOMAIN_V2, &[&entropy]).0;
+    let nonce: [u8; 24] = nonce_src[..24].try_into().ok()?;
+    zeroize_bytes(&mut nonce_src);
+    if is_zero_nonce_24(&nonce) {
+        return None;
+    }
+    let mut body = Vec::with_capacity(KIT_BODY_LEN_V2);
+    body.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+    body.extend_from_slice(plain);
+    let mut block = 0u32;
+    while body.len() < KIT_BODY_LEN_V2 {
+        let mut fill = domain_hash(SOS_KIT_FILL_DOMAIN, &[&entropy, &block.to_le_bytes()]).0;
+        let need = (KIT_BODY_LEN_V2 - body.len()).min(fill.len());
+        body.extend_from_slice(&fill[..need]);
+        zeroize_bytes(&mut fill);
+        block += 1;
+    }
+    let mut key = domain_hash(SOS_KIT_KEY_DOMAIN_V2, &[seed]).0;
+    let tag = xchacha20_seal_in_place(&key, &nonce, SOS_KIT_AAD_V2, &mut body);
+    zeroize_bytes(&mut key);
+    let mut out = Vec::with_capacity(SOS_KIT_FILE_LEN);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&tag);
+    zeroize_vec(&mut body);
+    Some(out)
+}
+
 /// Seals an SOS kit payload into a fixed-size [`SOS_KIT_FILE_LEN`]-byte deniable AEAD blob
 /// indistinguishable from uniform random cover bytes without `seed`.
 pub fn try_seal_sos_kit_bytes(seed: &[u8; 32], plain: &[u8], entropy: [u8; 32]) -> Option<Vec<u8>> {
@@ -223,18 +277,40 @@ pub fn try_seal_sos_kit_bytes(seed: &[u8; 32], plain: &[u8], entropy: [u8; 32]) 
     Some(out)
 }
 
-/// Opens a fixed-size [`SOS_KIT_FILE_LEN`]-byte SOS kit blob, returning the unpadded inner bytes.
-/// Rejects all-zero nonces and invalid lengths.
+/// Opens a fixed-size [`SOS_KIT_FILE_LEN`]-byte SOS kit blob (V2 XChaCha20-Poly1305 or V1
+/// ChaCha20-Poly1305), returning the unpadded inner bytes. Rejects all-zero nonces and invalid lengths.
 pub fn open_sos_kit_bytes(seed: &[u8; 32], raw: &[u8]) -> Option<Vec<u8>> {
+    const KIT_BODY_LEN_V2: usize = SOS_KIT_FILE_LEN - 40;
     const KIT_BODY_LEN: usize = SOS_KIT_FILE_LEN - 28;
     if raw.len() != SOS_KIT_FILE_LEN {
         return None;
     }
+    let tag: [u8; 16] = raw[SOS_KIT_FILE_LEN - 16..].try_into().ok()?;
+
+    // Try V2 (24-byte XChaCha20-Poly1305) first while preserving full uniform-random deniability.
+    let nonce_v2: [u8; 24] = raw[..24].try_into().ok()?;
+    if !is_zero_nonce_24(&nonce_v2) {
+        let mut body_v2 = raw[24..SOS_KIT_FILE_LEN - 16].to_vec();
+        let mut key_v2 = domain_hash(SOS_KIT_KEY_DOMAIN_V2, &[seed]).0;
+        let ok_v2 = xchacha20_open_in_place(&key_v2, &nonce_v2, SOS_KIT_AAD_V2, &mut body_v2, &tag);
+        zeroize_bytes(&mut key_v2);
+        if ok_v2 {
+            let plain_len = u32::from_le_bytes(body_v2.get(..4)?.try_into().ok()?) as usize;
+            if plain_len + 4 > KIT_BODY_LEN_V2 {
+                zeroize_vec(&mut body_v2);
+                return None;
+            }
+            let plain = body_v2[4..4 + plain_len].to_vec();
+            zeroize_vec(&mut body_v2);
+            return Some(plain);
+        }
+        zeroize_vec(&mut body_v2);
+    }
+
     let nonce: [u8; 12] = raw[..12].try_into().ok()?;
     if is_zero_nonce(&nonce) {
         return None;
     }
-    let tag: [u8; 16] = raw[SOS_KIT_FILE_LEN - 16..].try_into().ok()?;
     let mut body = raw[12..SOS_KIT_FILE_LEN - 16].to_vec();
     let mut key = domain_hash(SOS_KIT_KEY_DOMAIN, &[seed]).0;
     let ok = open_in_place(&key, &nonce, SOS_KIT_AAD, &mut body, &tag);
@@ -251,6 +327,41 @@ pub fn open_sos_kit_bytes(seed: &[u8; 32], raw: &[u8]) -> Option<Vec<u8>> {
     let plain = body[4..4 + plain_len].to_vec();
     zeroize_vec(&mut body);
     Some(plain)
+}
+
+/// Seals a guardian book plaintext under V2 `XCRSGB02` XChaCha20-Poly1305 (24-byte nonce),
+/// rejecting an all-zero nonce.
+pub fn try_seal_sos_guardian_book_bytes_v2(
+    seed: &[u8; 32],
+    plain: &[u8],
+    nonce: [u8; 24],
+) -> Option<Vec<u8>> {
+    if is_zero_nonce_24(&nonce) {
+        return None;
+    }
+    let mut key = domain_hash(SOS_GUARD_BOOK_KEY_DOMAIN_V2, &[seed]).0;
+    let mut body = plain.to_vec();
+    let tag = xchacha20_seal_in_place(&key, &nonce, SOS_GUARD_BOOK_AAD_V2, &mut body);
+    zeroize_bytes(&mut key);
+    let mut out = Vec::with_capacity(8 + 24 + body.len() + 16);
+    out.extend_from_slice(&SOS_GUARD_BOOK_MAGIC_V2);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&tag);
+    zeroize_vec(&mut body);
+    Some(out)
+}
+
+/// Seals a guardian book plaintext under V2 `XCRSGB02` XChaCha20-Poly1305 using `entropy[..24]`
+/// as the 24-byte nonce. Returns empty `Vec` on all-zero nonce prefix.
+pub fn seal_sos_guardian_book_bytes_v2(
+    seed: &[u8; 32],
+    plain: &[u8],
+    entropy: [u8; 32],
+) -> Vec<u8> {
+    let mut nonce = [0u8; 24];
+    nonce.copy_from_slice(&entropy[..24]);
+    try_seal_sos_guardian_book_bytes_v2(seed, plain, nonce).unwrap_or_default()
 }
 
 /// Fallible, hardened variant of [`seal_sos_guardian_book_bytes`] rejecting an all-zero nonce.
@@ -277,16 +388,32 @@ pub fn try_seal_sos_guardian_book_bytes(
 /// Seals a guardian book plaintext under `XCR.SOS.GUARD_BOOK_KEY.V1` / `XCR.SOS.GUARD_BOOK.V1`.
 ///
 /// Rejects an all-zero nonce prefix (returning an empty `Vec`, which
-/// [`open_sos_guardian_book_bytes`] refuses); prefer [`try_seal_sos_guardian_book_bytes`].
+/// [`open_sos_guardian_book_bytes`] refuses); prefer [`try_seal_sos_guardian_book_bytes_v2`] or
+/// [`try_seal_sos_guardian_book_bytes`].
 pub fn seal_sos_guardian_book_bytes(seed: &[u8; 32], plain: &[u8], entropy: [u8; 32]) -> Vec<u8> {
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&entropy[..12]);
     try_seal_sos_guardian_book_bytes(seed, plain, nonce).unwrap_or_default()
 }
 
-/// Opens a guardian book sealed by [`seal_sos_guardian_book_bytes`] or
-/// [`try_seal_sos_guardian_book_bytes`], rejecting all-zero nonces.
+/// Opens a guardian book sealed by V2 [`try_seal_sos_guardian_book_bytes_v2`] (`XCRSGB02`, 24-byte
+/// XChaCha20-Poly1305) or V1 [`seal_sos_guardian_book_bytes`] (12-byte ChaCha20-Poly1305),
+/// rejecting all-zero nonces.
 pub fn open_sos_guardian_book_bytes(seed: &[u8; 32], sealed: &[u8]) -> Option<Vec<u8>> {
+    if sealed.len() >= 8 + 24 + 16 && sealed[..8] == SOS_GUARD_BOOK_MAGIC_V2 {
+        let nonce: [u8; 24] = sealed[8..32].try_into().ok()?;
+        if !is_zero_nonce_24(&nonce) {
+            let tag: [u8; 16] = sealed[sealed.len() - 16..].try_into().ok()?;
+            let mut key = domain_hash(SOS_GUARD_BOOK_KEY_DOMAIN_V2, &[seed]).0;
+            let mut body = sealed[32..sealed.len() - 16].to_vec();
+            let ok = xchacha20_open_in_place(&key, &nonce, SOS_GUARD_BOOK_AAD_V2, &mut body, &tag);
+            zeroize_bytes(&mut key);
+            if ok {
+                return Some(body);
+            }
+            zeroize_vec(&mut body);
+        }
+    }
     if sealed.len() < 28 {
         return None;
     }
@@ -304,6 +431,52 @@ pub fn open_sos_guardian_book_bytes(seed: &[u8; 32], sealed: &[u8]) -> Option<Ve
         return None;
     }
     Some(body)
+}
+
+/// Seals a V2 XChaCha20-Poly1305 (24-byte nonce) SOS guardian pack plaintext to a guardian's
+/// [`StealthMetaAddress`] (`xcrsos2_...`).
+pub fn seal_sos_pack_text_v2(
+    to: &StealthMetaAddress,
+    plain_pack: &[u8],
+    entropy: [u8; 32],
+) -> Option<String> {
+    let mut nonce_src = domain_hash(SOS_PACK_NONCE_DOMAIN_V2, &[&entropy]).0;
+    let nonce: [u8; 24] = nonce_src[..24].try_into().ok()?;
+    zeroize_bytes(&mut nonce_src);
+    if is_zero_nonce_24(&nonce) {
+        return None;
+    }
+    let mut eph = domain_hash(SOS_PACK_EPHEMERAL_DOMAIN, &[&entropy]).0;
+    let derived = derive_stealth_output_with_memo_key(to, &eph);
+    zeroize_bytes(&mut eph);
+    let (output, mut shared, mut memo_key) = derived?;
+    zeroize_bytes(&mut shared);
+    let mut key = domain_hash(SOS_PACK_KEY_DOMAIN_V2, &[&memo_key]).0;
+    zeroize_bytes(&mut memo_key);
+    let mut body = plain_pack.to_vec();
+    let tag = xchacha20_seal_in_place(&key, &nonce, SOS_PACK_AAD_V2, &mut body);
+    zeroize_bytes(&mut key);
+
+    let out_ct_len = u16::try_from(output.out_ciphertext.len()).ok()?;
+    let raw_len =
+        32 + 1 + 16 + 32 + STEALTH_KEM_CT_BYTES + 2 + output.out_ciphertext.len() + 40 + body.len();
+    if raw_len > MAX_SOS_PACK_RAW_BYTES {
+        zeroize_vec(&mut body);
+        return None;
+    }
+    let mut raw = Vec::with_capacity(raw_len);
+    raw.extend_from_slice(&output.ephemeral_pub);
+    raw.push(output.view_tag);
+    raw.extend_from_slice(&output.janus_tag);
+    raw.extend_from_slice(output.one_time_address.as_bytes());
+    raw.extend_from_slice(&output.kem_ciphertext);
+    raw.extend_from_slice(&out_ct_len.to_le_bytes());
+    raw.extend_from_slice(&output.out_ciphertext);
+    raw.extend_from_slice(&nonce);
+    raw.extend_from_slice(&body);
+    raw.extend_from_slice(&tag);
+    zeroize_vec(&mut body);
+    Some(format!("{SOS_PACK_PREFIX_V2}{}", b64url_encode(&raw)))
 }
 
 /// Seals an SOS guardian pack plaintext to a guardian's [`StealthMetaAddress`] (`xcrsos1_...`).
@@ -351,12 +524,19 @@ pub fn seal_sos_pack_text(
     Some(format!("{SOS_PACK_PREFIX}{}", b64url_encode(&raw)))
 }
 
-/// Opens an `xcrsos1_...` SOS guardian pack sealed by [`seal_sos_pack_text`].
+/// Opens an `xcrsos2_...` (V2 XChaCha20-Poly1305) or `xcrsos1_...` (V1 ChaCha20-Poly1305) SOS
+/// guardian pack.
 ///
 /// Enforces [`MAX_SOS_PACK_TEXT_BODY_LEN`] BEFORE invoking `b64url_decode` and rejects all-zero
 /// nonces.
 pub fn open_sos_pack_text(guardian: &StealthKeypair, code: &str) -> Option<Vec<u8>> {
-    let text = code.trim().strip_prefix(SOS_PACK_PREFIX)?;
+    let trimmed = code.trim();
+    let (is_v2, text) = if let Some(t) = trimmed.strip_prefix(SOS_PACK_PREFIX_V2) {
+        (true, t)
+    } else {
+        let t = trimmed.strip_prefix(SOS_PACK_PREFIX)?;
+        (false, t)
+    };
     if text.len() > MAX_SOS_PACK_TEXT_BODY_LEN {
         return None;
     }
@@ -391,6 +571,30 @@ pub fn open_sos_pack_text(guardian: &StealthKeypair, code: &str) -> Option<Vec<u
         kem_ciphertext,
         out_ciphertext,
     };
+    if is_v2 {
+        let nonce: [u8; 24] = take(&raw, &mut pos, 24)?.try_into().ok()?;
+        if is_zero_nonce_24(&nonce) {
+            return None;
+        }
+        let rest = raw.get(pos..)?;
+        if rest.len() < 16 {
+            return None;
+        }
+        let (ct, tag_slice) = rest.split_at(rest.len() - 16);
+        let tag: [u8; 16] = tag_slice.try_into().ok()?;
+        let (mut shared, mut memo_key) = guardian.scan_and_open_with_memo_key(&head)?;
+        zeroize_bytes(&mut shared);
+        let mut key = domain_hash(SOS_PACK_KEY_DOMAIN_V2, &[&memo_key]).0;
+        zeroize_bytes(&mut memo_key);
+        let mut body = ct.to_vec();
+        let ok = xchacha20_open_in_place(&key, &nonce, SOS_PACK_AAD_V2, &mut body, &tag);
+        zeroize_bytes(&mut key);
+        if !ok {
+            zeroize_vec(&mut body);
+            return None;
+        }
+        return Some(body);
+    }
     let nonce: [u8; 12] = take(&raw, &mut pos, 12)?.try_into().ok()?;
     if is_zero_nonce(&nonce) {
         return None;

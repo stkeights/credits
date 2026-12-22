@@ -153,6 +153,8 @@ impl HybridKeyBundle {
     /// bundle. Prefer [`PreparedKeyCache::get_or_prepare`] for bounded reuse.
     #[inline]
     pub fn prepare_ml_dsa_key(&self) -> PreparedMlDsaPublicKey {
+        #[allow(clippy::expect_used)]
+        // INVARIANT: HybridKeyBundle validates ML-DSA-65 public key length on construction.
         ML_DSA_65
             .prepare_public_key(&self.ml_dsa_pk)
             .expect("HybridKeyBundle enforces ML-DSA-65 public key length")
@@ -192,12 +194,24 @@ impl fmt::Debug for HybridKeyBundle {
 }
 
 /// Secret half of a hybrid account key. Both halves are zeroized on drop.
-#[derive(Clone)]
+///
+/// Intentionally omits public `Clone` (`clone_secret` is crate-private for `Keypair::try_clone`).
 pub(crate) struct HybridSecret {
     schnorr_secret: Scalar,
     ml_dsa_sk: MlDsaSecretKey,
     bundle: HybridKeyBundle,
     commitment: Hash32,
+}
+
+impl HybridSecret {
+    pub(crate) fn clone_secret(&self) -> Self {
+        Self {
+            schnorr_secret: self.schnorr_secret,
+            ml_dsa_sk: self.ml_dsa_sk.clone_secret(),
+            bundle: self.bundle.clone(),
+            commitment: self.commitment,
+        }
+    }
 }
 
 impl Drop for HybridSecret {
@@ -221,6 +235,8 @@ impl HybridSecret {
         let mut xi = domain_hash(ML_DSA_XI_TAG, &[master_seed]).0;
         let (ml_dsa_pk, ml_dsa_sk) = ML_DSA_65.keygen_internal(&xi);
         crate::zeroize_slice(&mut xi[..]);
+        #[allow(clippy::expect_used)]
+        // INVARIANT: keygen_internal produces exact ML-DSA-65 key length and prime-order Schnorr pk.
         let bundle = HybridKeyBundle::from_parts(schnorr_pk, &ml_dsa_pk)
             .expect("freshly generated hybrid key bundle is well-formed");
         let commitment = bundle.commitment();
@@ -302,6 +318,8 @@ impl HybridSecret {
             &[&self.ml_dsa_sk.as_bytes()[..64], &ml_bound, ml_dsa_os_rnd],
         )
         .0;
+        #[allow(clippy::expect_used)]
+        // INVARIANT: self.ml_dsa_sk is exact ML-DSA-65 length and internal callers pass constant <=255B contexts.
         let ml_dsa_sig = ML_DSA_65
             .sign(
                 self.ml_dsa_sk.as_bytes(),
@@ -379,6 +397,7 @@ pub(crate) fn verify_hybrid_with_context(
 /// Verifies a [`crate::Signature::Hybrid`] against `bundle` using a shared bounded
 /// [`PreparedKeyCache`] so repeated checks avoid recomputing the ~37 KB ML-DSA-65 NTT matrix
 /// without retaining it inside `bundle`.
+#[must_use]
 pub fn verify_hybrid_with_cache(
     bundle: &HybridKeyBundle,
     message: &[u8],
@@ -508,12 +527,24 @@ impl HybridKeyBundle87 {
 }
 
 /// Secret half of a `HybridMlDsa87` account key (`Q-01` `0x02`). Zeroized on drop.
-#[derive(Clone)]
+///
+/// Intentionally omits public `Clone` (`clone_secret` is crate-private for `Keypair::try_clone`).
 pub(crate) struct HybridSecret87 {
     schnorr_secret: Scalar,
     ml_dsa_sk: MlDsaSecretKey,
     bundle: HybridKeyBundle87,
     commitment: Hash32,
+}
+
+impl HybridSecret87 {
+    pub(crate) fn clone_secret(&self) -> Self {
+        Self {
+            schnorr_secret: self.schnorr_secret,
+            ml_dsa_sk: self.ml_dsa_sk.clone_secret(),
+            bundle: self.bundle.clone(),
+            commitment: self.commitment,
+        }
+    }
 }
 
 impl Drop for HybridSecret87 {
@@ -536,6 +567,8 @@ impl HybridSecret87 {
         .0;
         let (ml_dsa_pk, ml_dsa_sk) = ML_DSA_87.keygen_internal(&xi);
         crate::zeroize_slice(&mut xi[..]);
+        #[allow(clippy::expect_used)]
+        // INVARIANT: keygen_internal produces exact ML-DSA-87 key length and prime-order Schnorr pk.
         let bundle = HybridKeyBundle87::from_parts(schnorr_pk, &ml_dsa_pk)
             .expect("freshly generated hybrid-87 key bundle is well-formed");
         let commitment = bundle.commitment();
@@ -581,6 +614,8 @@ impl HybridSecret87 {
             &[&self.ml_dsa_sk.as_bytes()[..64], &ml_bound, &raw_os],
         )
         .0;
+        #[allow(clippy::expect_used)]
+        // INVARIANT: self.ml_dsa_sk is exact ML-DSA-87 length and internal callers pass constant <=255B contexts.
         let ml_dsa_sig = ML_DSA_87
             .sign(
                 self.ml_dsa_sk.as_bytes(),
@@ -717,7 +752,11 @@ pub fn verify_account_spend<'s>(
                     Err(SpendSignatureError::Invalid)
                 }
             }
-            _ => Err(SpendSignatureError::Invalid),
+            crate::Signature::FastSchnorr { .. }
+            | crate::Signature::PqWots { .. }
+            | crate::Signature::Hybrid87 { .. }
+            | crate::Signature::Multisig { .. }
+            | crate::Signature::SlhDsa(_) => Err(SpendSignatureError::Invalid),
         },
     }
 }

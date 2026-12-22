@@ -133,7 +133,11 @@ pub fn create(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     {
         if state.spent_nullifiers.contains(claim_id) {
@@ -210,7 +214,11 @@ pub fn claim_or_reclaim(
         signature_bytes,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     {
         let sweep_tx = held_payment_claim_digest(chain, claim_id, actor);

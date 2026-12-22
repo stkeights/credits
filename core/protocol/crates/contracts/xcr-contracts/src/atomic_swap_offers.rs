@@ -190,11 +190,13 @@ impl AtomicSwapOffer {
     ///
     /// Stateless: valid if the account has not rotated its key (`docs/KEY_ROTATION_PLAN.md` §4,
     /// problem 1). A node checks through the ledger with the `_in` form.
+    #[must_use]
     pub fn verify(&self, chain: &ChainDomain) -> bool {
         self.verify_in(&crate::key_rotation::NotRotated, chain)
     }
 
     /// The same check as the ledger `keys` says: the key must be the one that may act for the account now.
+    #[must_use]
     pub fn verify_in(
         &self,
         keys: &dyn crate::key_rotation::AccountKeys,
@@ -236,10 +238,12 @@ impl AtomicSwapOffer {
         out.push(self.maker_pubkey.scheme as u8);
         out.extend_from_slice(self.maker_pubkey.merkle_root.as_bytes());
         out.extend_from_slice(&self.xcr_amount.bits().to_le_bytes());
-        out.push(self.counter_asset.len() as u8);
-        out.extend_from_slice(self.counter_asset.as_bytes());
-        out.push(self.counter_amount.len() as u8);
-        out.extend_from_slice(self.counter_amount.as_bytes());
+        let asset_len = u8::try_from(self.counter_asset.len()).unwrap_or(u8::MAX);
+        out.push(asset_len);
+        out.extend_from_slice(&self.counter_asset.as_bytes()[..usize::from(asset_len)]);
+        let amount_len = u8::try_from(self.counter_amount.len()).unwrap_or(u8::MAX);
+        out.push(amount_len);
+        out.extend_from_slice(&self.counter_amount.as_bytes()[..usize::from(amount_len)]);
         out.extend_from_slice(self.hashlock.as_bytes());
         out.extend_from_slice(&self.timelock_secs.to_le_bytes());
         out.extend_from_slice(&self.expiry_unix.to_le_bytes());

@@ -101,9 +101,9 @@ pub(crate) fn encode_response(resp: &NodeRpcResponse, out: &mut Vec<u8>) {
         }
         NodeRpcResponse::Peers { peers } => {
             out.push(PEERS_TAG);
-            let n = peers.len().min(MAX_PEERS_IN_REPLY);
-            U16.put(&(n as u16), out);
-            for peer in &peers[..n] {
+            let n = u16::try_from(peers.len().min(MAX_PEERS_IN_REPLY)).unwrap_or(u16::MAX);
+            U16.put(&n, out);
+            for peer in &peers[..usize::from(n)] {
                 crate::peer::encode_socket_addr(peer, out);
             }
         }

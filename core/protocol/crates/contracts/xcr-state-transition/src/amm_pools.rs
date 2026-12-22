@@ -211,7 +211,7 @@ fn pool_liquidity_inner(
                 Some((*curve_kind, *stableswap_amp)),
             )
         }
-        _ => unreachable!("dispatched by request type"),
+        _ => return reject(state, Hash32::ZERO, "unexpected request variant"),
     };
     {
         if state.spent_nullifiers.contains(tx_id) {

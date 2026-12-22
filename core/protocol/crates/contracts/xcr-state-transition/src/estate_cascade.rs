@@ -566,7 +566,76 @@ impl<'a> EstateOverlay<'a> {
                     self.spent_nullifiers.insert(nf);
                 }
             }
-            _ => {}
+            WalRecord::PublishKeyBundle { .. }
+            | WalRecord::OpenSeal { .. }
+            | WalRecord::RecordSealCompute { .. }
+            | WalRecord::RestoreReleaseHandover { .. }
+            | WalRecord::SetPqPoolFastState { .. }
+            | WalRecord::SetSignalTally { .. }
+            | WalRecord::SetHolderTally { .. }
+            | WalRecord::SetTrailingFeeEms { .. }
+            | WalRecord::RecordEpochSettlement { .. }
+            | WalRecord::UpsertVault { .. }
+            | WalRecord::UpsertHtlc { .. }
+            | WalRecord::UpsertPayChan { .. }
+            | WalRecord::SettleCheck { .. }
+            | WalRecord::UpsertScriptVault { .. }
+            | WalRecord::UpsertSessionState { .. }
+            | WalRecord::UpsertGroupPledge { .. }
+            | WalRecord::UpsertOrderBook { .. }
+            | WalRecord::UpsertHandle { .. }
+            | WalRecord::ReleaseHandle { .. }
+            | WalRecord::UpsertLaneOrBundle { .. }
+            | WalRecord::UpsertGovOrShield { .. }
+            | WalRecord::UpsertLiquidityPool { .. }
+            | WalRecord::UpsertRestrictedKey { .. }
+            | WalRecord::UpsertTradeKey { .. }
+            | WalRecord::UpsertOfflineAllowance { .. }
+            | WalRecord::UpsertGuardianKey { .. }
+            | WalRecord::UpsertLimitedKeyLimits { .. }
+            | WalRecord::LimitedKeySpendNote(_)
+            | WalRecord::UpsertCancellableSend { .. }
+            | WalRecord::UpsertCopilot { .. }
+            | WalRecord::UpsertMilestonePledge { .. }
+            | WalRecord::SetKeyRecord { .. }
+            | WalRecord::Archive(_)
+            | WalRecord::UpsertRecurringMandate { .. }
+            | WalRecord::SetWorkRate { .. }
+            | WalRecord::SetForwardingPhi { .. }
+            | WalRecord::SnapshotPqPool { .. }
+            | WalRecord::RecordPayoutRoot { .. }
+            | WalRecord::RecordArchivedBatchRoot { .. }
+            | WalRecord::RecordExtensionEntry { .. }
+            | WalRecord::RecordHolderTallyRoot { .. }
+            | WalRecord::UpsertSwapOffer { .. }
+            | WalRecord::RemoveSwapOffer { .. }
+            | WalRecord::SetExtensionLocked { .. }
+            | WalRecord::SetPqPoolMeta { .. }
+            | WalRecord::UpsertLiquidityPoolV2 { .. }
+            | WalRecord::SetStateBondLock { .. }
+            | WalRecord::SetCompactedLegacies { .. }
+            | WalRecord::SetEpochDifficulty { .. }
+            | WalRecord::SetLaneFeeMarket { .. }
+            | WalRecord::RestoreFinalizedTxOrder { .. }
+            | WalRecord::RecordPqPoolEraNullifiers { .. }
+            | WalRecord::SetDustSweptDripped { .. }
+            | WalRecord::SetPqPoolSunset { .. }
+            | WalRecord::SetPqPoolBackupFrontier384 { .. }
+            | WalRecord::SetRevivedAccountNonces { .. }
+            | WalRecord::ArchiveRootOnly { .. }
+            | WalRecord::ReviveRootOnly { .. }
+            | WalRecord::SetStateBondLockWithOwner { .. }
+            | WalRecord::UpsertAgentQuotaPolicy { .. }
+            | WalRecord::RecordAgentQuotaSpend { .. }
+            | WalRecord::SetHolderProposalSnapshot { .. }
+            | WalRecord::SetCrossShardLocked { .. }
+            | WalRecord::RecordHolderSignal { .. }
+            | WalRecord::SetPqPoolLiveRoot { .. }
+            | WalRecord::CompactSettledLegacy { .. }
+            | WalRecord::PruneFreeTransfersBeforeDay { .. }
+            | WalRecord::CompactRetiredEra { .. }
+            | WalRecord::SetPqPoolCleanFrontier { .. }
+            | WalRecord::AppendPqPoolFastFrozen { .. } => {}
         }
     }
 }

@@ -183,8 +183,7 @@ impl StarkParams {
         let batched =
             (2 * width + chunks) as f64 + 1.0 + fri_layers as f64 * (self.fri_arity as f64 - 1.0);
 
-        let mut best: Option<SoundnessReport> = None;
-        for m in 3u32..=64 {
+        let eval = |m: u32| {
             let mf = f64::from(m);
             let list = mf / rho;
             let alpha = rho.sqrt() * (1.0 + 1.0 / (2.0 * mf));
@@ -202,7 +201,7 @@ impl StarkParams {
             let quantum_proven_bits =
                 log2_sum(&[ali_bits, deep_bits, commit_bits, quantum_query_bits])
                     .min(mode.bht_collision_bits());
-            let r = SoundnessReport {
+            SoundnessReport {
                 m,
                 ali_bits,
                 deep_bits,
@@ -211,12 +210,16 @@ impl StarkParams {
                 query_bits_without_grinding,
                 proven_bits,
                 quantum_proven_bits,
-            };
-            if best.is_none_or(|b| r.proven_bits > b.proven_bits) {
-                best = Some(r);
+            }
+        };
+        let mut best = eval(3);
+        for m in 4u32..=64 {
+            let r = eval(m);
+            if r.proven_bits > best.proven_bits {
+                best = r;
             }
         }
-        best.expect("m ranges over a non-empty set")
+        best
     }
 }
 

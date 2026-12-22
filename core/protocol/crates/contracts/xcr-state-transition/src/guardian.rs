@@ -79,7 +79,7 @@ pub fn execute(
         NodeRpcRequest::GetGuardianKey { owner } => {
             Outcome::Answer(guardian_key_record(state, owner))
         }
-        _ => unreachable!("dispatched by request type"),
+        _ => reject(state, Hash32::ZERO, "unexpected request variant"),
     }
 }
 

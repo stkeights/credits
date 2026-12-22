@@ -371,7 +371,13 @@ const fn hex_constant<const N: usize>(hex: &str) -> [u8; N] {
             b'0'..=b'9' => c - b'0',
             b'a'..=b'f' => c - b'a' + 10,
             b'A'..=b'F' => c - b'A' + 10,
-            _ => panic!("a pinned Bitcoin constant must be hexadecimal"),
+            _ => {
+                #[allow(clippy::panic)]
+                // COMPILE-TIME: const fn validates pinned Bitcoin hex constants at build time.
+                {
+                    panic!("a pinned Bitcoin constant must be hexadecimal")
+                }
+            }
         }
     }
     let hex = hex.as_bytes();
@@ -500,8 +506,9 @@ impl BitcoinCheckpoint {
         Ok(())
     }
 
-    /// Test helper: mines a checkpoint header with the given time and target.
-    pub fn mine_for_test(
+    /// Internal deterministic checkpoint builder shared by `devnet_rehearsal_materials` and
+    /// test-only [`Self::mine_for_test`].
+    pub(crate) fn mine_rehearsal_internal(
         height: u32,
         time: u32,
         period_start_time: u32,
@@ -511,15 +518,32 @@ impl BitcoinCheckpoint {
     ) -> Self {
         Self {
             height,
-            header: mine_bitcoin_header_for_test([tag; 32], time, bits, min_zero_bits, tag),
+            header: mine_bitcoin_header_with_merkle_internal(
+                [tag; 32],
+                [tag; 32],
+                time,
+                bits,
+                min_zero_bits,
+            ),
             period_start_time,
         }
     }
+
+    /// Test helper: mines a checkpoint header with the given time and target.
+    #[cfg(any(test, feature = "release-suite"))]
+    pub fn mine_for_test(
+        height: u32,
+        time: u32,
+        period_start_time: u32,
+        bits: u32,
+        min_zero_bits: u32,
+        tag: u8,
+    ) -> Self {
+        Self::mine_rehearsal_internal(height, time, period_start_time, bits, min_zero_bits, tag)
+    }
 }
 
-/// Test helper: mines one header on top of `prev_internal` with an explicit 32-byte
-/// `merkle_root` at `header[36..68]` at exactly `bits`. Only practical for easy targets.
-pub fn mine_bitcoin_header_with_merkle_for_test(
+fn mine_bitcoin_header_with_merkle_internal(
     prev_internal: [u8; 32],
     merkle_root: [u8; 32],
     time: u32,
@@ -538,11 +562,25 @@ pub fn mine_bitcoin_header_with_merkle_for_test(
             return hdr;
         }
     }
-    unreachable!("test Bitcoin header PoW always converges for easy targets")
+    unreachable!("rehearsal/test Bitcoin header PoW always converges for easy targets")
+}
+
+/// Test helper: mines one header on top of `prev_internal` with an explicit 32-byte
+/// `merkle_root` at `header[36..68]` at exactly `bits`. Only practical for easy targets.
+#[cfg(any(test, feature = "release-suite"))]
+pub fn mine_bitcoin_header_with_merkle_for_test(
+    prev_internal: [u8; 32],
+    merkle_root: [u8; 32],
+    time: u32,
+    bits: u32,
+    min_zero_bits: u32,
+) -> [u8; 80] {
+    mine_bitcoin_header_with_merkle_internal(prev_internal, merkle_root, time, bits, min_zero_bits)
 }
 
 /// Test helper: mines one header on top of `prev_internal` at exactly `bits`. Only practical for
 /// easy targets (a few leading zero bits).
+#[cfg(any(test, feature = "release-suite"))]
 pub fn mine_bitcoin_header_for_test(
     prev_internal: [u8; 32],
     time: u32,
@@ -550,7 +588,7 @@ pub fn mine_bitcoin_header_for_test(
     min_zero_bits: u32,
     tag: u8,
 ) -> [u8; 80] {
-    mine_bitcoin_header_with_merkle_for_test(prev_internal, [tag; 32], time, bits, min_zero_bits)
+    mine_bitcoin_header_with_merkle_internal(prev_internal, [tag; 32], time, bits, min_zero_bits)
 }
 
 /// Where a header chain stands after some headers: what the next header must link to and which
@@ -677,6 +715,7 @@ fn bitcoin_sha256d_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 /// - Once an even trailing node is odd-duplicated (`!is_right && sibling == current`), enforces
 ///   that every higher level remains on the rightmost edge of the tree (blocking duplicate pairs
 ///   forged in the interior of a block).
+#[must_use]
 pub fn verify_btc_merkle_inclusion(
     txid_le: &[u8; 32],
     branch: &[[u8; 32]],
@@ -948,20 +987,9 @@ impl BitcoinGenesisChainProof {
         }
     }
 
-    /// Test helper: mines one header per entry of `block_times` on top of `checkpoint`.
-    pub fn mine_for_test(
-        checkpoint: &BitcoinCheckpoint,
-        rules: &BitcoinHeaderRules,
-        block_times: &[u32],
-        tag: u8,
-    ) -> Self {
-        Self::mine_onto_for_test(checkpoint, rules, &[], block_times, tag)
-    }
-
-    /// Test helper: keeps `prefix` (headers already mined on `checkpoint`) and mines one more
-    /// header per entry of `block_times` on top of it, each at the target Bitcoin's rule
-    /// requires. A different `tag` gives different blocks, which is how tests build forks.
-    pub fn mine_onto_for_test(
+    /// Internal deterministic chain builder shared by `devnet_rehearsal_materials` and
+    /// test-only [`Self::mine_for_test`] / [`Self::mine_onto_for_test`].
+    pub(crate) fn mine_onto_rehearsal_internal(
         checkpoint: &BitcoinCheckpoint,
         rules: &BitcoinHeaderRules,
         prefix: &[[u8; 80]],
@@ -971,25 +999,52 @@ impl BitcoinGenesisChainProof {
         let mut cursor = ChainCursor::at(checkpoint);
         let mut headers = prefix.to_vec();
         for hdr in prefix {
-            cursor
-                .advance(hdr, bitcoin_sha256d(hdr))
-                .expect("test chain height fits");
+            if cursor.advance(hdr, bitcoin_sha256d(hdr)).is_err() {
+                break;
+            }
         }
         for &time in block_times {
-            let bits = cursor.next_bits(rules).expect("test retarget computes");
-            let hdr = mine_bitcoin_header_for_test(
+            let Ok(bits) = cursor.next_bits(rules) else {
+                break;
+            };
+            let hdr = mine_bitcoin_header_with_merkle_internal(
                 cursor.internal_hash,
+                [tag; 32],
                 time,
                 bits,
                 rules.min_zero_bits,
-                tag,
             );
-            cursor
-                .advance(&hdr, bitcoin_sha256d(&hdr))
-                .expect("test chain height fits");
+            if cursor.advance(&hdr, bitcoin_sha256d(&hdr)).is_err() {
+                break;
+            }
             headers.push(hdr);
         }
         Self { headers }
+    }
+
+    /// Test helper: mines one header per entry of `block_times` on top of `checkpoint`.
+    #[cfg(any(test, feature = "release-suite"))]
+    pub fn mine_for_test(
+        checkpoint: &BitcoinCheckpoint,
+        rules: &BitcoinHeaderRules,
+        block_times: &[u32],
+        tag: u8,
+    ) -> Self {
+        Self::mine_onto_rehearsal_internal(checkpoint, rules, &[], block_times, tag)
+    }
+
+    /// Test helper: keeps `prefix` (headers already mined on `checkpoint`) and mines one more
+    /// header per entry of `block_times` on top of it, each at the target Bitcoin's rule
+    /// requires. A different `tag` gives different blocks, which is how tests build forks.
+    #[cfg(any(test, feature = "release-suite"))]
+    pub fn mine_onto_for_test(
+        checkpoint: &BitcoinCheckpoint,
+        rules: &BitcoinHeaderRules,
+        prefix: &[[u8; 80]],
+        block_times: &[u32],
+        tag: u8,
+    ) -> Self {
+        Self::mine_onto_rehearsal_internal(checkpoint, rules, prefix, block_times, tag)
     }
 }
 

@@ -290,8 +290,9 @@ impl SealEngine {
         if rounds.contains(&round) {
             return true;
         }
-        if rounds.len() >= MAX_FUTURE_VOTE_ROUNDS_PER_VALIDATOR {
-            let oldest = *rounds.iter().next().expect("non-empty");
+        if rounds.len() >= MAX_FUTURE_VOTE_ROUNDS_PER_VALIDATOR
+            && let Some(&oldest) = rounds.iter().next()
+        {
             if round < oldest {
                 return false;
             }

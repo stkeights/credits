@@ -40,6 +40,8 @@
 //! once through the streaming API with the input split at an uneven point. These tests do
 //! **not** claim NIST CAVP certification.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::fs;
 use std::path::PathBuf;
 

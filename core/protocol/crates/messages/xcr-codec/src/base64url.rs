@@ -44,6 +44,15 @@ use alloc::vec::Vec;
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 /// Url-safe base64 without padding (RFC 4648 §5).
+///
+/// # Examples
+///
+/// ```
+/// use xcr_codec::base64url::{b64url_decode, b64url_encode};
+///
+/// let encoded = b64url_encode(b"credits-xcr");
+/// assert_eq!(b64url_decode(&encoded), Some(b"credits-xcr".to_vec()));
+/// ```
 pub fn b64url_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {

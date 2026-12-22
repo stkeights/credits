@@ -96,18 +96,27 @@ const SNAPSHOT_MANIFEST_V1_DOMAIN: &str = "XCR.SYNC.SNAPSHOT_MANIFEST.V1";
 /// extensions.
 #[must_use]
 pub fn sync_item_covered_by_digest(item: &SyncItem) -> bool {
-    !matches!(
-        item,
+    match item {
+        SyncItem::Header { .. }
+        | SyncItem::CommitteeMember { .. }
+        | SyncItem::ActiveShare { .. }
+        | SyncItem::Account { .. }
+        | SyncItem::StealthUtxo { .. }
+        | SyncItem::SpentNullifier(_)
+        | SyncItem::FinalizedTx(_)
+        | SyncItem::ContractRecord(_)
+        | SyncItem::MinerBalance { .. }
+        | SyncItem::SealBody { .. } => true,
         SyncItem::KeyBundle { .. }
-            | SyncItem::ValidatorKeyBundle(_)
-            | SyncItem::StealthOutputV3 { .. }
-            | SyncItem::GenesisSealLink { .. }
-            | SyncItem::SealLink { .. }
-            | SyncItem::HandoverSealLink { .. }
-            | SyncItem::SnapshotPageProof { .. }
-            | SyncItem::EpochWorkWitness { .. }
-            | SyncItem::Unrecognized { .. }
-    )
+        | SyncItem::ValidatorKeyBundle(_)
+        | SyncItem::StealthOutputV3 { .. }
+        | SyncItem::GenesisSealLink { .. }
+        | SyncItem::SealLink { .. }
+        | SyncItem::HandoverSealLink { .. }
+        | SyncItem::SnapshotPageProof { .. }
+        | SyncItem::EpochWorkWitness { .. }
+        | SyncItem::Unrecognized { .. } => false,
+    }
 }
 
 /// Computes the canonical `XCR.NODE.SNAPSHOT_ITEMS.V1` digest over `items` in stream order.
@@ -177,7 +186,8 @@ pub fn paginate_mtu_sync_items(
 #[must_use]
 pub fn sync_page_leaf_digest(page_index: u64, items: &[SyncItem]) -> Hash32 {
     let mut hasher = Sha256::new();
-    hasher.update(&(SNAPSHOT_MANIFEST_V1_DOMAIN.len() as u32).to_le_bytes());
+    let domain_len = u32::try_from(SNAPSHOT_MANIFEST_V1_DOMAIN.len()).unwrap_or(u32::MAX);
+    hasher.update(&domain_len.to_le_bytes());
     hasher.update(SNAPSHOT_MANIFEST_V1_DOMAIN.as_bytes());
     hasher.update(b"page-leaf\0");
     hasher.update(&page_index.to_le_bytes());
@@ -185,7 +195,9 @@ pub fn sync_page_leaf_digest(page_index: u64, items: &[SyncItem]) -> Hash32 {
     let mut scratch = Vec::new();
     for item in items {
         scratch.clear();
-        item.encode_into(&mut scratch);
+        if item.try_encode_into(&mut scratch).is_err() {
+            return Hash32::ZERO;
+        }
         hasher.update(&(scratch.len() as u64).to_le_bytes());
         hasher.update(&scratch);
     }
@@ -283,31 +295,40 @@ pub fn compute_snapshot_pages_root(pages: &[&[SyncItem]]) -> Hash32 {
 struct StreamingSyncDigest {
     hasher: Sha256,
     scratch: Vec<u8>,
+    encode_failed: bool,
 }
 
 impl StreamingSyncDigest {
     fn new() -> Self {
         let mut hasher = Sha256::new();
-        hasher.update(&(SNAPSHOT_ITEMS_V1_DOMAIN.len() as u32).to_le_bytes());
+        let domain_len = u32::try_from(SNAPSHOT_ITEMS_V1_DOMAIN.len()).unwrap_or(u32::MAX);
+        hasher.update(&domain_len.to_le_bytes());
         hasher.update(SNAPSHOT_ITEMS_V1_DOMAIN.as_bytes());
         Self {
             hasher,
             scratch: Vec::new(),
+            encode_failed: false,
         }
     }
 
     fn add(&mut self, item: &SyncItem) {
-        if !sync_item_covered_by_digest(item) {
+        if self.encode_failed || !sync_item_covered_by_digest(item) {
             return;
         }
         self.scratch.clear();
-        item.encode_into(&mut self.scratch);
+        if item.try_encode_into(&mut self.scratch).is_err() {
+            self.encode_failed = true;
+            return;
+        }
         let len_le = (self.scratch.len() as u64).to_le_bytes();
         self.hasher.update(&len_le);
         self.hasher.update(&self.scratch);
     }
 
     fn finish(self) -> Hash32 {
+        if self.encode_failed {
+            return Hash32::ZERO;
+        }
         Hash32(self.hasher.finalize())
     }
 }
@@ -739,7 +760,26 @@ impl WanSyncMachine {
                 {
                     self.observed_target_state_root = Some(header.state_root);
                 }
-                _ => {}
+                SyncItem::GenesisSealLink { .. }
+                | SyncItem::SealLink { .. }
+                | SyncItem::HandoverSealLink { .. }
+                | SyncItem::CommitteeMember { .. }
+                | SyncItem::ActiveShare { .. }
+                | SyncItem::Account { .. }
+                | SyncItem::StealthUtxo { .. }
+                | SyncItem::SpentNullifier(_)
+                | SyncItem::FinalizedTx(_)
+                | SyncItem::KeyBundle { .. }
+                | SyncItem::ValidatorKeyBundle(_)
+                | SyncItem::ContractRecord(_)
+                | SyncItem::MinerBalance { .. }
+                | SyncItem::SealBody { .. }
+                | SyncItem::StealthOutputV3 { .. }
+                | SyncItem::SnapshotPageProof { .. }
+                | SyncItem::EpochWorkWitness { .. }
+                | SyncItem::Unrecognized {
+                    critical: false, ..
+                } => {}
             }
         }
 

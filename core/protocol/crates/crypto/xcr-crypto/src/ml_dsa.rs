@@ -309,7 +309,9 @@ impl Drop for SecretPoly {
 }
 
 /// Encoded ML-DSA secret key, wiped from memory when dropped.
-#[derive(Clone)]
+///
+/// Intentionally does **not** implement `Clone` or `Copy` publicly so secret key material is not
+/// silently duplicated outside audited internal `Keypair::try_clone` paths.
 pub struct MlDsaSecretKey(Vec<u8>);
 
 impl MlDsaSecretKey {
@@ -320,7 +322,24 @@ impl MlDsaSecretKey {
     pub fn from_bytes(bytes: &[u8]) -> Self {
         Self(bytes.to_vec())
     }
+
+    /// Audited crate-internal clone for stateless `Keypair::try_clone` only.
+    pub(crate) fn clone_secret(&self) -> Self {
+        Self(self.0.clone())
+    }
 }
+
+const _: () = {
+    assert!(ML_DSA_44.public_key_bytes == 1_312);
+    assert!(ML_DSA_44.secret_key_bytes == 2_560);
+    assert!(ML_DSA_44.signature_bytes == 2_420);
+    assert!(ML_DSA_65.public_key_bytes == 1_952);
+    assert!(ML_DSA_65.secret_key_bytes == 4_032);
+    assert!(ML_DSA_65.signature_bytes == 3_309);
+    assert!(ML_DSA_87.public_key_bytes == 2_592);
+    assert!(ML_DSA_87.secret_key_bytes == 4_896);
+    assert!(ML_DSA_87.signature_bytes == 4_627);
+};
 
 impl Drop for MlDsaSecretKey {
     fn drop(&mut self) {
@@ -365,21 +384,9 @@ impl PreparedMlDsaPublicKey {
 
     /// `ML-DSA.Verify(pk, M, σ, ctx)` (Algorithm 3) using this pre-expanded public key.
     #[inline]
+    #[must_use]
     pub fn verify(&self, message: &[u8], context: &[u8], sig: &[u8]) -> bool {
         self.params.verify_prepared(self, message, context, sig)
-    }
-
-    /// `ML-DSA.Verify_internal(pk, M', σ)` (Algorithm 8) using this pre-expanded public key.
-    #[inline]
-    pub fn verify_internal(&self, message_prime: &[u8], sig: &[u8]) -> bool {
-        self.params
-            .verify_internal_prepared(self, message_prime, sig)
-    }
-
-    /// Algorithm 8 starting from an externally computed `μ = H(tr || M', 64)`.
-    #[inline]
-    pub fn verify_mu(&self, mu: &[u8; 64], sig: &[u8]) -> bool {
-        self.params.verify_mu_prepared(self, mu, sig)
     }
 }
 
@@ -916,8 +923,10 @@ impl MlDsaParams {
     }
 
     /// `ML-DSA.Sign_internal(sk, M', rnd)` (Algorithm 7) on a pre-formatted message `M'`.
-    /// `rnd` is 32 fresh random bytes (hedged signing), or all zeros for the deterministic
-    /// variant.
+    ///
+    /// **NIST ACVP KAT / differential-test hook only:** bypasses FIPS 204 domain-separation
+    /// context framing (`0x00 || len(ctx) || ctx`). Production callers MUST use [`Self::sign`].
+    #[doc(hidden)]
     pub fn sign_internal(
         &self,
         sk: &[u8],
@@ -934,6 +943,9 @@ impl MlDsaParams {
 
     /// Algorithm 7 starting from an externally computed message representative
     /// `μ = H(tr || M', 64)`.
+    ///
+    /// **NIST ACVP KAT hook only:** production callers MUST use [`Self::sign`].
+    #[doc(hidden)]
     pub fn sign_mu(&self, sk: &[u8], mu: &[u8; 64], rnd: &[u8; 32]) -> Result<Vec<u8>, MlDsaError> {
         if sk.len() != self.secret_key_bytes {
             return Err(MlDsaError::InvalidSecretKeyLength);
@@ -1040,6 +1052,11 @@ impl MlDsaParams {
     }
 
     /// `ML-DSA.Verify_internal(pk, M', σ)` (Algorithm 8) on a pre-formatted message `M'`.
+    ///
+    /// **NIST ACVP KAT hook only:** bypasses FIPS 204 context framing. Production callers MUST use
+    /// [`Self::verify`] or [`Self::verify_prepared`].
+    #[doc(hidden)]
+    #[must_use]
     pub fn verify_internal(&self, pk: &[u8], message_prime: &[u8], sig: &[u8]) -> bool {
         if pk.len() != self.public_key_bytes {
             return false;
@@ -1052,6 +1069,11 @@ impl MlDsaParams {
     }
 
     /// Algorithm 8 with an externally computed message representative `μ`.
+    ///
+    /// **NIST ACVP KAT hook only:** production callers MUST use [`Self::verify`] or
+    /// [`Self::verify_prepared`].
+    #[doc(hidden)]
+    #[must_use]
     pub fn verify_mu(&self, pk: &[u8], mu: &[u8; 64], sig: &[u8]) -> bool {
         if pk.len() != self.public_key_bytes || sig.len() != self.signature_bytes {
             return false;
@@ -1110,23 +1132,9 @@ impl MlDsaParams {
         })
     }
 
-    /// `ML-DSA.Verify_internal(pk, M', σ)` (Algorithm 8) using a [`PreparedMlDsaPublicKey`].
-    pub fn verify_internal_prepared(
-        &self,
-        prepared: &PreparedMlDsaPublicKey,
-        message_prime: &[u8],
-        sig: &[u8],
-    ) -> bool {
-        if &prepared.params != self {
-            return false;
-        }
-        let mut mu = [0u8; 64];
-        shake256_into(&[&prepared.tr, message_prime], &mut mu);
-        self.verify_mu_prepared(prepared, &mu, sig)
-    }
-
     /// Algorithm 8 starting from `μ` using a [`PreparedMlDsaPublicKey`].
-    pub fn verify_mu_prepared(
+    #[must_use]
+    pub(crate) fn verify_mu_prepared(
         &self,
         prepared: &PreparedMlDsaPublicKey,
         mu: &[u8; 64],
@@ -1163,6 +1171,7 @@ impl MlDsaParams {
     }
 
     /// `ML-DSA.Verify(pk, M, σ, ctx)` (Algorithm 3) using a [`PreparedMlDsaPublicKey`].
+    #[must_use]
     pub fn verify_prepared(
         &self,
         prepared: &PreparedMlDsaPublicKey,
@@ -1208,6 +1217,7 @@ impl MlDsaParams {
     }
 
     /// `ML-DSA.Verify(pk, M, σ, ctx)` (Algorithm 3).
+    #[must_use]
     pub fn verify(&self, pk: &[u8], message: &[u8], context: &[u8], sig: &[u8]) -> bool {
         if context.len() > 255 || pk.len() != self.public_key_bytes {
             return false;

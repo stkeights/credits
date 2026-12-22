@@ -173,7 +173,8 @@ impl SenderKey {
                     bundle: None,
                 })
             }
-            _ => None,
+            TransactionKind::VaultQueueWithdrawal { .. }
+            | TransactionKind::VaultEmergencyCancel { .. } => None,
         }
     }
 }
@@ -188,7 +189,8 @@ pub fn fast_path_slot(tx: &Transaction) -> Option<(Address, u64)> {
             input_one_time_address,
             ..
         } => Some((*input_one_time_address, 0)),
-        _ => None,
+        TransactionKind::VaultQueueWithdrawal { .. }
+        | TransactionKind::VaultEmergencyCancel { .. } => None,
     }
 }
 
@@ -203,7 +205,8 @@ pub fn tx_funds_stealth_output(tx: &Transaction, target: &Address) -> bool {
         | TransactionKind::DirectStealthTransfer { outputs, .. } => outputs
             .iter()
             .any(|o| o.to_stealth == *target && !o.amount.is_zero()),
-        _ => false,
+        TransactionKind::VaultQueueWithdrawal { .. }
+        | TransactionKind::VaultEmergencyCancel { .. } => false,
     }
 }
 
@@ -736,7 +739,8 @@ pub fn validate_fast_transfer_state_with_innocence_mode(
             min_fee_bits,
             frozen_stealth,
         ),
-        _ => Err(PaymentRejection::NotFastTransfer),
+        TransactionKind::VaultQueueWithdrawal { .. }
+        | TransactionKind::VaultEmergencyCancel { .. } => Err(PaymentRejection::NotFastTransfer),
     }
 }
 
@@ -755,6 +759,7 @@ pub struct FastTransferRecords {
 /// (`FastTransfer`, `BatchFastTransfer`, or `DirectStealthTransfer`) without touching disk.
 ///
 /// Returns `None` if `tx` is already finalized, expired at `epoch`, or cannot apply against `state`.
+#[must_use]
 pub fn apply_fast_transfer_records(
     tx: &Transaction,
     epoch: EpochId,
@@ -947,6 +952,18 @@ impl ReserveCheck {
 }
 
 /// Compares what `reserves` says a seal's operations start from with what `state` holds.
+///
+/// # Examples
+/// ```
+/// use xcr_state::LedgerState;
+/// use xcr_state_transition::fast_pay::check_reserves;
+/// use xcr_wire_protocol::p2p::SealReserves;
+///
+/// let state = LedgerState::new();
+/// let check = check_reserves(&SealReserves::default(), &state);
+/// assert!(check.ready());
+/// ```
+#[must_use]
 pub fn check_reserves(reserves: &SealReserves, state: &LedgerState) -> ReserveCheck {
     let mut check = ReserveCheck::default();
     for &(account, payments_made) in &reserves.account_nonce_pins {

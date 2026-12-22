@@ -376,11 +376,13 @@ impl Writer {
         self.0.extend_from_slice(h.as_bytes());
     }
     fn hashes(&mut self, hs: &[Hash32]) {
-        self.0.extend_from_slice(&(hs.len() as u32).to_le_bytes());
+        let len = u32::try_from(hs.len()).unwrap_or(u32::MAX);
+        self.0.extend_from_slice(&len.to_le_bytes());
         hs.iter().for_each(|h| self.hash(h));
     }
     fn elems<E: FieldElement>(&mut self, es: &[E]) {
-        self.0.extend_from_slice(&(es.len() as u32).to_le_bytes());
+        let len = u32::try_from(es.len()).unwrap_or(u32::MAX);
+        self.0.extend_from_slice(&len.to_le_bytes());
         es.iter().for_each(|e| e.write_bytes(&mut self.0));
     }
     fn opening<E: FieldElement>(&mut self, o: &Opening<E>) {
@@ -391,7 +393,8 @@ impl Writer {
         self.0.extend_from_slice(h);
     }
     fn hashes384(&mut self, hs: &[Digest384]) {
-        self.0.extend_from_slice(&(hs.len() as u32).to_le_bytes());
+        let len = u32::try_from(hs.len()).unwrap_or(u32::MAX);
+        self.0.extend_from_slice(&len.to_le_bytes());
         hs.iter().for_each(|h| self.hash384(h));
     }
     fn opening384<E: FieldElement>(&mut self, o: &Opening384<E>) {
@@ -402,7 +405,8 @@ impl Writer {
         self.0.extend_from_slice(h);
     }
     fn hashes_rpo(&mut self, hs: &[DigestRpo]) {
-        self.0.extend_from_slice(&(hs.len() as u32).to_le_bytes());
+        let len = u32::try_from(hs.len()).unwrap_or(u32::MAX);
+        self.0.extend_from_slice(&len.to_le_bytes());
         hs.iter().for_each(|h| self.hash_rpo(h));
     }
     fn opening_rpo<E: FieldElement>(&mut self, o: &OpeningRpo<E>) {
@@ -494,7 +498,7 @@ impl StarkProof {
         w.0.extend_from_slice(&self.pow_nonce.to_le_bytes());
         w.opening(&self.trace);
         w.opening(&self.composition);
-        w.0.push(self.fri.len() as u8);
+        w.0.push(u8::try_from(self.fri.len()).unwrap_or(u8::MAX));
         self.fri.iter().for_each(|o| w.opening(o));
         w.0
     }
@@ -548,7 +552,7 @@ impl StarkProof384 {
         w.0.extend_from_slice(&self.pow_nonce.to_le_bytes());
         w.opening384(&self.trace);
         w.opening384(&self.composition);
-        w.0.push(self.fri.len() as u8);
+        w.0.push(u8::try_from(self.fri.len()).unwrap_or(u8::MAX));
         self.fri.iter().for_each(|o| w.opening384(o));
         w.0
     }
@@ -603,7 +607,7 @@ impl StarkProofRpo {
         w.0.extend_from_slice(&self.pow_nonce.to_le_bytes());
         w.opening_rpo(&self.trace);
         w.opening_rpo(&self.composition);
-        w.0.push(self.fri.len() as u8);
+        w.0.push(u8::try_from(self.fri.len()).unwrap_or(u8::MAX));
         self.fri.iter().for_each(|o| w.opening_rpo(o));
         w.0
     }

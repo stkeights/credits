@@ -91,6 +91,7 @@ pub fn schnorr_sign_hedged(
 /// Because `B` and `pk` both have prime order `l`, `s * B - e * pk == R` implies `l * R == O`,
 /// so rejecting `R == identity()` guarantees `R` has exact prime order `l` without a redundant
 /// scalar multiplication by `l`.
+#[must_use]
 pub fn schnorr_verify(pub_bytes: &[u8; 32], message: &[u8], sig64: &[u8; 64]) -> bool {
     let Some(pk) = EdwardsPoint::from_bytes(pub_bytes) else {
         return false;

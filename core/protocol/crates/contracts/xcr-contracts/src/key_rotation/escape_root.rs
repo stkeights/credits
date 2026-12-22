@@ -145,6 +145,7 @@ pub fn sign_escape_root_pop_durable<S: DurableForsSink>(
 ///
 /// Accepts both V1 `FORS-SHA256-32x8` (9,248 B) and V2 `FORS-SHAKE256-32x8` (9,249 B versioned)
 /// signatures; never panics on untrusted bytes.
+#[must_use]
 pub fn verify_escape_root_pop(
     chain: &ChainDomain,
     account: &Address,
@@ -165,6 +166,7 @@ pub fn verify_escape_root_pop(
 /// Like [`verify_escape_root_pop`], additionally requiring that the FORS signature's wire suite
 /// matches `expected_suite` (so a SHA-256 V1 PoP cannot satisfy a `ForsShake256Root` member or
 /// vice versa).
+#[must_use]
 pub fn verify_escape_root_pop_for_suite(
     chain: &ChainDomain,
     account: &Address,
@@ -427,6 +429,8 @@ pub fn sign_escape_root_replace(
         fee,
         escape_sig_slot,
     );
+    #[allow(clippy::expect_used)]
+    // INVARIANT: freshly derived FORS escape keypair always has full remaining signature budget.
     let sig = old
         .sign(tx_id.as_bytes())
         .expect("fresh escape keypair has remaining FORS budget");

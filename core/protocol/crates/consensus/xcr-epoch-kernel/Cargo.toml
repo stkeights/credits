@@ -18,7 +18,7 @@ std = [
     "xcr-state/std",
     "xcr-wire-protocol/std",
 ]
-release-suite = []
+release-suite = ["xcr-consensus/release-suite"]
 
 [dependencies]
 xcr-primitives = { path = "../../primitives/xcr-primitives", default-features = false }
@@ -29,6 +29,7 @@ xcr-state = { path = "../../ledger/xcr-state", default-features = false }
 xcr-wire-protocol = { path = "../../messages/xcr-wire-protocol", default-features = false }
 
 [dev-dependencies]
+xcr-consensus = { path = "../xcr-consensus", default-features = false, features = ["release-suite"] }
 xcr-stark = { path = "../../proofs/xcr-stark", default-features = false }
 
 [lints]

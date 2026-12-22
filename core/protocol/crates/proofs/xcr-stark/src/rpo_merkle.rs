@@ -117,31 +117,47 @@ pub struct RpoMerkleTree {
 }
 
 impl RpoMerkleTree {
-    /// Builds a tree from a power-of-two number of leaf digests.
-    pub fn new(leaves: Vec<Digest>) -> Self {
-        assert!(
-            leaves.len().is_power_of_two(),
-            "leaf count must be a power of two"
-        );
+    /// Fallibly builds a tree from a power-of-two number of leaf digests.
+    pub fn try_new(leaves: Vec<Digest>) -> Option<Self> {
+        if !leaves.len().is_power_of_two() {
+            return None;
+        }
         let mut layers = vec![leaves];
-        while layers.last().unwrap().len() > 1 {
-            let prev = layers.last().unwrap();
-            let next = prev.chunks(2).map(|p| hash_node(&p[0], &p[1])).collect();
+        while let Some(prev) = layers.last() {
+            if prev.len() <= 1 {
+                break;
+            }
+            let next = prev
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| hash_node(&p[0], &p[1]))
+                .collect();
             layers.push(next);
         }
-        Self { layers }
+        Some(Self { layers })
+    }
+
+    /// Builds a tree from a power-of-two number of leaf digests.
+    pub fn new(leaves: Vec<Digest>) -> Self {
+        #[allow(clippy::expect_used)]
+        // FAIL-CLOSED: infallible-signature public API; fallible callers use try_new.
+        Self::try_new(leaves).expect("leaf count must be a power of two")
     }
 
     /// Returns the tree depth (`log2(num_leaves)`).
     #[inline]
     pub fn depth(&self) -> usize {
-        self.layers.len() - 1
+        self.layers.len().saturating_sub(1)
     }
 
     /// Returns the root digest.
     #[inline]
     pub fn root(&self) -> Digest {
-        self.layers.last().unwrap()[0]
+        self.layers
+            .last()
+            .and_then(|l| l.first().copied())
+            .unwrap_or([Fp::ZERO; 4])
     }
 
     /// Returns the unbatched authentication path of fixed length `depth` for `index`.
@@ -178,6 +194,7 @@ impl RpoMerkleTree {
 }
 
 /// Verifies an unbatched RPO-256 Merkle authentication path of fixed length `path.len()`.
+#[must_use]
 pub fn verify_path(root: &Digest, mut index: usize, leaf: &[Fp], path: &[Digest]) -> bool {
     if path.len() >= usize::BITS as usize || index >> path.len() != 0 {
         return false;
@@ -196,6 +213,7 @@ pub fn verify_path(root: &Digest, mut index: usize, leaf: &[Fp], path: &[Digest]
 
 /// Verifies a batched RPO-256 Merkle proof where `leaves` are `(index, canonical Fp bytes)`
 /// sorted by strictly increasing index.
+#[must_use]
 pub fn verify_batch(
     root: &DigestRpo,
     depth: usize,
@@ -205,10 +223,12 @@ pub fn verify_batch(
     let Some(root_d) = digest_from_bytes(root) else {
         return false;
     };
+    let Some(&(last_idx, _)) = leaves.last() else {
+        return false;
+    };
     if depth >= usize::BITS as usize
-        || leaves.is_empty()
         || !leaves.windows(2).all(|w| w[0].0 < w[1].0)
-        || leaves.last().unwrap().0 >> depth != 0
+        || last_idx >> depth != 0
     {
         return false;
     }
@@ -258,10 +278,10 @@ pub fn expand_batch_paths(
     leaves: &[(usize, Vec<Fp>)],
     proof: &[Digest],
 ) -> Option<Vec<Vec<Digest>>> {
+    let (last_idx, _) = leaves.last()?;
     if depth >= usize::BITS as usize
-        || leaves.is_empty()
         || !leaves.windows(2).all(|w| w[0].0 < w[1].0)
-        || leaves.last().unwrap().0 >> depth != 0
+        || last_idx >> depth != 0
     {
         return None;
     }
@@ -324,6 +344,8 @@ impl DigestTree for RpoMerkleTree {
 
     #[inline]
     fn hash_leaf(bytes: &[u8]) -> Self::Digest {
+        #[allow(clippy::expect_used)]
+        // INVARIANT: DigestTree::hash_leaf requires canonical Fp limbs; untrusted callers use hash_leaf_bytes.
         let d = hash_leaf_bytes(bytes).expect("RPO Merkle leaf bytes must be canonical Fp limbs");
         digest_to_bytes(&d)
     }
@@ -331,7 +353,11 @@ impl DigestTree for RpoMerkleTree {
     fn new(leaves: Vec<Self::Digest>) -> Self {
         let decoded: Vec<Digest> = leaves
             .iter()
-            .map(|b| digest_from_bytes(b).expect("RPO Merkle leaf digest must be canonical"))
+            .map(|b| {
+                #[allow(clippy::expect_used)]
+                // INVARIANT: DigestTree::new requires canonical RPO leaf digests.
+                digest_from_bytes(b).expect("RPO Merkle leaf digest must be canonical")
+            })
             .collect();
         Self::new(decoded)
     }
@@ -346,9 +372,13 @@ impl DigestTree for RpoMerkleTree {
         digest.as_slice()
     }
 
-    fn absorb_digest<T: FiatShamirTranscript>(digest: &Self::Digest, transcript: &mut T) {
-        let d = digest_from_bytes(digest).expect("RPO Merkle digest must be canonical");
+    fn absorb_digest<T: FiatShamirTranscript>(
+        digest: &Self::Digest,
+        transcript: &mut T,
+    ) -> Result<(), crate::VerifyError> {
+        let d = digest_from_bytes(digest).ok_or(crate::VerifyError::Malformed)?;
         transcript.absorb_elements(&d);
+        Ok(())
     }
 
     fn prove_batch(&self, indices: &[usize]) -> Vec<Self::Digest> {

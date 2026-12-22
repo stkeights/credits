@@ -329,6 +329,15 @@ impl MasterSeed {
         Self(Zeroizing::new(bytes))
     }
 
+    /// Constructs a [`MasterSeed`] from a fixed 32-byte seed via `HKDF-Extract-SHA3-512`.
+    #[must_use]
+    pub(crate) fn from_seed_32(seed: &[u8; 32]) -> Self {
+        Self(Zeroizing::new(hkdf_extract_sha3_512(
+            HD_MASTER32_DOMAIN,
+            seed,
+        )))
+    }
+
     /// Constructs a [`MasterSeed`] from either a 32-byte or 64-byte seed slice.
     ///
     /// A 32-byte seed is expanded into 64 bytes via `HKDF-Extract-SHA3-512` under a dedicated
@@ -412,6 +421,20 @@ impl MasterSeed {
     #[must_use]
     pub fn derive_48(&self, account: u32, purpose: KeyPurpose, index: u32) -> Zeroizing<[u8; 48]> {
         let mut out = Zeroizing::new([0u8; 48]);
+        let _ = self.derive_bytes(account, purpose, index, &mut out[..]);
+        out
+    }
+
+    /// Derives a 96-byte child seed for `(account', purpose, index')` (e.g., FIPS 205
+    /// `SLH-DSA-SHAKE-256s` `SK.seed || SK.prf || PK.seed`).
+    #[must_use]
+    pub(crate) fn derive_96(
+        &self,
+        account: u32,
+        purpose: KeyPurpose,
+        index: u32,
+    ) -> Zeroizing<[u8; 96]> {
+        let mut out = Zeroizing::new([0u8; 96]);
         let _ = self.derive_bytes(account, purpose, index, &mut out[..]);
         out
     }

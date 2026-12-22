@@ -144,8 +144,13 @@ impl SessionCipher {
     }
 
     /// Fallible version of [`Self::seal`]: returns `None` once the 64-bit transmit nonce space is
-    /// exhausted so a nonce is never wrapped back to 0 or reused under any session key.
+    /// exhausted or if `plaintext.len() > MAX_SESSION_PACKET_BYTES - 24`, so a nonce is never
+    /// wrapped back to 0 or reused under any session key and oversized frames are rejected cleanly.
+    #[must_use]
     pub fn try_seal(&mut self, plaintext: &[u8]) -> Option<Vec<u8>> {
+        if plaintext.len() > MAX_SESSION_PACKET_BYTES - 24 {
+            return None;
+        }
         let nonce = self.next_tx_nonce;
         if nonce == 0 {
             return None;
@@ -160,12 +165,12 @@ impl SessionCipher {
         let mut out = Vec::with_capacity(24 + plaintext.len());
         out.extend_from_slice(&nonce.to_le_bytes());
         out.extend_from_slice(plaintext);
-        let tag = crate::chacha20poly1305::seal_in_place(
+        let tag = crate::chacha20poly1305::try_seal_in_place(
             &self.tx_key,
             &aead_nonce(nonce),
             self.session_id.as_bytes(),
             &mut out[8..],
-        );
+        )?;
         out.extend_from_slice(&tag);
         Some(out)
     }
@@ -176,11 +181,14 @@ impl SessionCipher {
     /// between sessions.
     ///
     /// # Panics
-    /// Panics if the 64-bit transmit nonce space (`2^64 - 1` packets) is exhausted, refusing to
-    /// wrap and reuse nonces. Callers that prefer fallible handling may use [`Self::try_seal`].
+    /// Panics if the 64-bit transmit nonce space (`2^64 - 1` packets) is exhausted or if
+    /// `plaintext.len() > MAX_SESSION_PACKET_BYTES - 24`. Production callers should prefer the
+    /// fallible [`Self::try_seal`] entrypoint.
+    #[must_use]
     pub fn seal(&mut self, plaintext: &[u8]) -> Vec<u8> {
+        #[allow(clippy::expect_used)] // FAIL-CLOSED: infallible-signature public API; fallible callers use try_seal.
         self.try_seal(plaintext)
-            .expect("SessionCipher tx nonce space exhausted; re-handshake required")
+            .expect("SessionCipher tx nonce space exhausted or packet exceeds 16 MiB; re-handshake required")
     }
 
     /// Authenticates, checks the 1,024-packet anti-replay window, ratchets across `REKEY_INTERVAL`

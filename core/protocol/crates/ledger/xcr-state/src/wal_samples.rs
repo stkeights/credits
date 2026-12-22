@@ -37,6 +37,8 @@
 //! are also built with each part on its own. Nothing here is random: a seed gives the same
 //! record on every run.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use xcr_contracts::wire::{SampleMode, Sampler};
 use xcr_crypto::{PublicKey, SignatureScheme};
 use xcr_primitives::{AccountState, Address, Amount, EpochId, Hash32};

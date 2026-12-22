@@ -73,11 +73,12 @@ pub use btc_genesis::{
     MAINNET_CHECKPOINT_MIN_LEAD_SECS, MAX_BTC_MERKLE_DEPTH, MAX_GENESIS_CHAIN_HEADERS,
     MIN_GENESIS_CHAIN_HEADERS, bitcoin_block_hash_from_hex, bitcoin_header_bits,
     bitcoin_header_time, bitcoin_next_work_required, bitcoin_sha256d, compact_from_bitcoin_target,
-    expand_bitcoin_compact_target, min_genesis_seal_time_unix, mine_bitcoin_header_for_test,
-    mine_bitcoin_header_with_merkle_for_test, verify_bitcoin_header_pow,
+    expand_bitcoin_compact_target, min_genesis_seal_time_unix, verify_bitcoin_header_pow,
     verify_btc_merkle_inclusion, verify_btc_tx_inclusion, verify_mainnet_genesis_chain,
     verify_mainnet_genesis_chain_with_crossing,
 };
+#[cfg(any(test, feature = "release-suite"))]
+pub use btc_genesis::{mine_bitcoin_header_for_test, mine_bitcoin_header_with_merkle_for_test};
 pub use seal_bft::{
     HandoverCertificate, HandoverSignature, HandoverVote, MAX_PROPOSAL_ROUNDS_AHEAD,
     MAX_SEAL_SIGNATURE_BYTES, PolkaCertificate, SealAction, SealCertificate, SealEngine,
@@ -192,3 +193,18 @@ pub use release_probe::release_probe;
 mod robustness_tests;
 #[cfg(test)]
 mod tests;
+
+const _: () = {
+    assert!(MAINNET_GENESIS_UNIX == 1_798_761_600);
+    assert!(core::mem::size_of::<FinalityTier>() == 1);
+    assert!(core::mem::size_of::<NetworkProfile>() == 1);
+    assert!(core::mem::size_of::<SealStep>() == 1);
+    assert!(core::mem::size_of::<SealVoteKind>() == 1);
+    assert!(MAX_SEAL_SIGNATURE_BYTES >= xcr_primitives::MAX_AGILE_SIG_BYTES);
+    assert!(MAX_VOTE_SIGNATURE_BYTES >= xcr_primitives::MAX_AGILE_SIG_BYTES);
+    assert!(DEFAULT_COMMITTEE_MEMBERS <= MAX_COMMITTEE_MEMBERS);
+    assert!(MAX_COMMITTEE_MEMBERS <= COMMITTEE_DECODE_BOUND);
+    assert!(SHARD_AUTO_MERGE_UTILIZATION_BPS < SHARD_AUTO_SPLIT_UTILIZATION_BPS);
+    assert!(MAX_SHARD_COUNT == 65_536);
+    assert!(BOOTSTRAP_SUNSET_EPOCHS <= MAX_BOOTSTRAP_SUNSET_EPOCHS);
+};

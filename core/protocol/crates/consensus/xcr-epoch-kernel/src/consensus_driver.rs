@@ -51,7 +51,7 @@ use xcr_consensus::{
     NetworkProfile, QuorumCommittee, RuleSchedule, SignalledDeploymentStatus, is_core_module,
     mainnet_recursive_zk_class_is_capped, seed_delay_digests_match_pins,
 };
-use xcr_crypto::{PublicKey, Sha3_256};
+use xcr_crypto::{PublicKey, domain_hash};
 use xcr_ponc::{ComputeShare, SignedRelayReceipt, ZkFoldBatchProof};
 use xcr_primitives::{Address, Amount, EpochId, Hash32, SecurityEndurancePool};
 use xcr_state::{
@@ -1064,20 +1064,23 @@ pub fn verify_protocol_constitution_and_pins(
     verify_pool_turnstile_guards()?;
     let guard_lines = pool_turnstile_guard_lines();
 
-    // 4. Compute deterministic SHA3-256 constitution digest over challenge + all lines.
+    // 4. Compute domain-separated, length-prefixed constitution digest over challenge + all lines.
     let total_lines = report_lines.len().saturating_add(guard_lines.len());
-    let mut hasher = Sha3_256::new();
-    hasher.update(challenge.as_bytes());
-    hasher.update(&(total_lines as u64).to_le_bytes());
+    let total_lines_le = (total_lines as u64).to_le_bytes();
+    let report_len_le = (report_lines.len() as u64).to_le_bytes();
+    let guard_len_le = (guard_lines.len() as u64).to_le_bytes();
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(4usize.saturating_add(total_lines));
+    parts.push(challenge.as_bytes());
+    parts.push(&total_lines_le);
+    parts.push(&report_len_le);
     for line in &report_lines {
-        hasher.update(&(line.len() as u32).to_le_bytes());
-        hasher.update(line.as_bytes());
+        parts.push(line.as_bytes());
     }
+    parts.push(&guard_len_le);
     for line in &guard_lines {
-        hasher.update(&(line.len() as u32).to_le_bytes());
-        hasher.update(line.as_bytes());
+        parts.push(line.as_bytes());
     }
-    let constitution_digest = Hash32::from_bytes(hasher.finalize());
+    let constitution_digest = domain_hash("XCR.KERNEL.AUDIT_CHALLENGE.V1", &parts);
 
     Ok(ProtocolAuditReport {
         report_line_count: total_lines,

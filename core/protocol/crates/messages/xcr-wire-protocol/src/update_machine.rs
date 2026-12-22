@@ -322,7 +322,7 @@ impl SwarmChunkAssembler {
             Ok(ChunkIngestStatus::Complete)
         } else {
             Ok(ChunkIngestStatus::Accepted {
-                received: self.verified_chunks.len() as u32,
+                received: u32::try_from(self.verified_chunks.len()).unwrap_or(u32::MAX),
                 total: self.total_chunks,
             })
         }
@@ -355,7 +355,7 @@ impl SwarmChunkAssembler {
     /// Number of verified chunks collected so far.
     #[must_use]
     pub fn received_chunks(&self) -> u32 {
-        self.verified_chunks.len() as u32
+        u32::try_from(self.verified_chunks.len()).unwrap_or(u32::MAX)
     }
 
     /// Target label (`linux-x86_64`, `windows-x86_64`, etc.).
@@ -381,7 +381,7 @@ impl SwarmChunkAssembler {
     pub fn assemble_verified(&self) -> Result<Vec<u8>, ChunkAssemblyError> {
         if !self.is_complete() {
             return Err(ChunkAssemblyError::Incomplete {
-                missing: self.missing.len() as u32,
+                missing: u32::try_from(self.missing.len()).unwrap_or(u32::MAX),
             });
         }
         let expected_usize = usize::try_from(self.expected_byte_len)
@@ -1088,7 +1088,7 @@ impl core::error::Error for SwapAuthorizationError {}
 /// All fields are strictly private; [`authorize_binary_swap`] is the sole constructor in the
 /// entire crate, making it structurally impossible to forge a swap authorization without passing
 /// every gate.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct MaySwapBinary {
     build_number: u64,
     reproducible_build_hash: Hash32,

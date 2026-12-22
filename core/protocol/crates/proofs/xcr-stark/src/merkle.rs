@@ -61,8 +61,12 @@ pub(crate) trait DigestTree {
     fn new(leaves: Vec<Self::Digest>) -> Self;
     fn root(&self) -> Self::Digest;
     fn root_bytes(digest: &Self::Digest) -> &[u8];
-    fn absorb_digest<T: FiatShamirTranscript>(digest: &Self::Digest, transcript: &mut T) {
+    fn absorb_digest<T: FiatShamirTranscript>(
+        digest: &Self::Digest,
+        transcript: &mut T,
+    ) -> Result<(), crate::VerifyError> {
         transcript.absorb(Self::root_bytes(digest));
+        Ok(())
     }
     fn prove_batch(&self, indices: &[usize]) -> Vec<Self::Digest>;
     fn verify_batch(
@@ -160,28 +164,56 @@ fn hash_node(left: &Hash32, right: &Hash32) -> Hash32 {
 }
 
 /// A complete binary tree over a power-of-two number of leaves.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_stark::merkle::{MerkleTree, hash_leaf, verify_path};
+///
+/// let leaves: Vec<&[u8]> = vec![b"a", b"b", b"c", b"d"];
+/// let tree = MerkleTree::new(leaves.iter().map(|l| hash_leaf(l)).collect());
+/// let path = tree.prove(2);
+/// assert!(verify_path(&tree.root(), 2, b"c", &path));
+/// assert!(!verify_path(&tree.root(), 1, b"c", &path));
+/// ```
 pub struct MerkleTree {
     /// `layers[0]` holds the leaf hashes, the last layer the root.
     layers: Vec<Vec<Hash32>>,
 }
 
 impl MerkleTree {
-    pub fn new(leaves: Vec<Hash32>) -> Self {
-        assert!(
-            leaves.len().is_power_of_two(),
-            "leaf count must be a power of two"
-        );
+    /// Fallibly builds a complete binary tree, returning `None` if `leaves.len()` is not a power of two.
+    pub fn try_new(leaves: Vec<Hash32>) -> Option<Self> {
+        if !leaves.len().is_power_of_two() {
+            return None;
+        }
         let mut layers = vec![leaves];
-        while layers.last().unwrap().len() > 1 {
-            let prev = layers.last().unwrap();
-            let next = prev.chunks(2).map(|p| hash_node(&p[0], &p[1])).collect();
+        while let Some(prev) = layers.last() {
+            if prev.len() <= 1 {
+                break;
+            }
+            let next = prev
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| hash_node(&p[0], &p[1]))
+                .collect();
             layers.push(next);
         }
-        Self { layers }
+        Some(Self { layers })
+    }
+
+    pub fn new(leaves: Vec<Hash32>) -> Self {
+        #[allow(clippy::expect_used)]
+        // FAIL-CLOSED: infallible-signature public API; fallible callers use try_new.
+        Self::try_new(leaves).expect("leaf count must be a power of two")
     }
 
     pub fn root(&self) -> Hash32 {
-        self.layers.last().unwrap()[0]
+        self.layers
+            .last()
+            .and_then(|l| l.first().copied())
+            .unwrap_or(Hash32::ZERO)
     }
 
     /// The sibling hashes from leaf `index` up to (not including) the root.
@@ -220,16 +252,19 @@ impl MerkleTree {
 
 /// Checks a [`MerkleTree::prove_batch`] proof: `leaves` are `(index, leaf bytes)` sorted by
 /// distinct index, in a tree of the given depth.
+#[must_use]
 pub fn verify_batch(
     root: &Hash32,
     depth: usize,
     leaves: &[(usize, &[u8])],
     proof: &[Hash32],
 ) -> bool {
+    let Some(&(last_idx, _)) = leaves.last() else {
+        return false;
+    };
     if depth >= usize::BITS as usize
-        || leaves.is_empty()
         || !leaves.windows(2).all(|w| w[0].0 < w[1].0)
-        || leaves.last().unwrap().0 >> depth != 0
+        || last_idx >> depth != 0
     {
         return false;
     }
@@ -266,6 +301,7 @@ pub fn verify_batch(
 }
 
 /// Checks that `leaf_bytes` is leaf `index` of a tree of depth `path.len()` with this root.
+#[must_use]
 pub fn verify_path(root: &Hash32, mut index: usize, leaf_bytes: &[u8], path: &[Hash32]) -> bool {
     if path.len() >= usize::BITS as usize || index >> path.len() != 0 {
         return false;
@@ -298,25 +334,39 @@ pub struct MerkleTree384 {
 }
 
 impl MerkleTree384 {
-    pub fn new(leaves: Vec<Digest384>) -> Self {
-        assert!(
-            leaves.len().is_power_of_two(),
-            "leaf count must be a power of two"
-        );
+    /// Fallibly builds a complete SHA3-384 Merkle tree, returning `None` if `leaves.len()` is
+    /// not a power of two.
+    pub fn try_new(leaves: Vec<Digest384>) -> Option<Self> {
+        if !leaves.len().is_power_of_two() {
+            return None;
+        }
         let mut layers = vec![leaves];
-        while layers.last().unwrap().len() > 1 {
-            let prev = layers.last().unwrap();
+        while let Some(prev) = layers.last() {
+            if prev.len() <= 1 {
+                break;
+            }
             let next = prev
-                .chunks(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|p| hash_node_384(&p[0], &p[1]))
                 .collect();
             layers.push(next);
         }
-        Self { layers }
+        Some(Self { layers })
+    }
+
+    pub fn new(leaves: Vec<Digest384>) -> Self {
+        #[allow(clippy::expect_used)]
+        // FAIL-CLOSED: infallible-signature public API; fallible callers use try_new.
+        Self::try_new(leaves).expect("leaf count must be a power of two")
     }
 
     pub fn root(&self) -> Digest384 {
-        self.layers.last().unwrap()[0]
+        self.layers
+            .last()
+            .and_then(|l| l.first().copied())
+            .unwrap_or([0u8; 48])
     }
 
     pub fn prove(&self, mut index: usize) -> Vec<Digest384> {
@@ -351,16 +401,19 @@ impl MerkleTree384 {
 }
 
 /// Checks a [`MerkleTree384::prove_batch`] proof.
+#[must_use]
 pub fn verify_batch_384(
     root: &Digest384,
     depth: usize,
     leaves: &[(usize, &[u8])],
     proof: &[Digest384],
 ) -> bool {
+    let Some(&(last_idx, _)) = leaves.last() else {
+        return false;
+    };
     if depth >= usize::BITS as usize
-        || leaves.is_empty()
         || !leaves.windows(2).all(|w| w[0].0 < w[1].0)
-        || leaves.last().unwrap().0 >> depth != 0
+        || last_idx >> depth != 0
     {
         return false;
     }
@@ -398,6 +451,7 @@ pub fn verify_batch_384(
 }
 
 /// Checks that `leaf_bytes` is leaf `index` of a SHA3-384 Merkle tree of depth `path.len()`.
+#[must_use]
 pub fn verify_path_384(
     root: &Digest384,
     mut index: usize,

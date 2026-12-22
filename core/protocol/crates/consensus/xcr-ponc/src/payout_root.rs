@@ -143,12 +143,14 @@ impl PayoutMerkleRoot {
 
     /// Verifies that `(address, amount)` is included in this payout root.
     #[inline]
+    #[must_use]
     pub fn verify(&self, address: &Address, amount: Amount, proof: &PayoutInclusionProof) -> bool {
         proof.leaf_count == self.leaf_count && verify_payout(&self.root, address, amount, proof)
     }
 
     /// Verifies inclusion AND that the payout has vested at `current_epoch`.
     #[inline]
+    #[must_use]
     pub fn verify_at(
         &self,
         current_epoch: EpochId,
@@ -321,6 +323,20 @@ pub fn prove_payout(
 }
 
 /// Verifies a [`PayoutInclusionProof`] proving `(address, amount)` belongs to `root`.
+///
+/// ```
+/// use xcr_ponc::{compute_payout_merkle_root, prove_payout, verify_payout};
+/// use xcr_primitives::{Address, Amount};
+///
+/// let alice = Address::from_bytes([0x11; 32]);
+/// let bob = Address::from_bytes([0x22; 32]);
+/// let payouts = [(alice, Amount::from_bits(700)), (bob, Amount::from_bits(300))];
+/// let root = compute_payout_merkle_root(&payouts);
+/// let proof = prove_payout(&payouts, &alice).expect("alice included");
+/// assert!(verify_payout(&root, &alice, Amount::from_bits(700), &proof));
+/// assert!(!verify_payout(&root, &alice, Amount::from_bits(701), &proof));
+/// ```
+#[must_use]
 pub fn verify_payout(
     root: &Hash32,
     address: &Address,

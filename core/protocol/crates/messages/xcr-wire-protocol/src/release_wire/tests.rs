@@ -2710,3 +2710,60 @@ fn cr07_release_authority_checkpoint_preserves_fifo_eviction_order_across_reload
         ck_4097_online.checkpoint_digest()
     );
 }
+
+#[test]
+fn release_authority_new_rejects_identity_and_torsion_points() {
+    use xcr_crypto::{EdwardsPoint, Keypair, Scalar, SignatureScheme, sha256};
+
+    let pq_key =
+        Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x44; 32]).public_key();
+
+    // 1. Identity point (order 1) MUST be rejected.
+    let identity = EdwardsPoint::identity();
+    assert!(ReleaseAuthority::new(identity.to_bytes(), pq_key).is_none());
+
+    // 2. Order-2 torsion point `(0, -1)` (`y = p - 1 = 2^255 - 20`):
+    let mut t2_bytes = [0xffu8; 32];
+    t2_bytes[0] = 0xec;
+    t2_bytes[31] = 0x7f;
+    let t2 = EdwardsPoint::from_bytes(&t2_bytes).expect("order-2 torsion point");
+    assert!(t2.is_small_order());
+    assert!(ReleaseAuthority::new(t2.to_bytes(), pq_key).is_none());
+
+    // 3. Order-4 torsion point `(sqrt(-1), 0)` (`y = 0`):
+    let t4 = EdwardsPoint::from_bytes(&[0u8; 32]).expect("order-4 torsion point");
+    assert!(t4.is_small_order());
+    assert!(ReleaseAuthority::new(t4.to_bytes(), pq_key).is_none());
+
+    // 4. Order-8 torsion point found via `[l]P`:
+    let order_l_minus_1 = Scalar::from_canonical_bytes(&[
+        0xec, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde,
+        0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x10,
+    ])
+    .expect("l - 1 is canonical");
+    let t8 = (0u64..10_000)
+        .find_map(|ctr| {
+            let raw = sha256(&ctr.to_le_bytes());
+            let p = EdwardsPoint::from_bytes(&raw)?;
+            let proj = order_l_minus_1 * &p + p;
+            (proj.is_small_order() && proj != identity && proj != t2 && proj != t4 && proj != -t4)
+                .then_some(proj)
+        })
+        .expect("find order-8 torsion point");
+    assert!(ReleaseAuthority::new(t8.to_bytes(), pq_key).is_none());
+
+    // 5. Mixed prime-order + torsion points `B + T` MUST be rejected.
+    let base = EdwardsPoint::basepoint_b();
+    for torsion in [t2, t4, t8] {
+        let mixed = base + torsion;
+        assert!(ReleaseAuthority::new(mixed.to_bytes(), pq_key).is_none());
+    }
+
+    // 6. Genuine prime-order points and official launch key MUST be accepted.
+    assert!(ReleaseAuthority::new(base.to_bytes(), pq_key).is_some());
+    let official = ReleaseAuthority::official();
+    assert!(
+        ReleaseAuthority::new(*official.classical_pubkey(), *official.quantum_safe_key()).is_some()
+    );
+}

@@ -40,6 +40,8 @@
 //! Every vector is checked twice: once through the one-shot function, and once through the
 //! streaming API with the input (and, for SHAKE, the output) split at an uneven point.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::fs;
 use std::path::PathBuf;
 

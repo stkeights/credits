@@ -165,6 +165,8 @@ impl LegacySweepAir {
     }
 }
 
+impl xcr_stark::__sealed::Sealed for LegacySweepAir {}
+
 impl Air for LegacySweepAir {
     fn id(&self) -> &'static str {
         crate::closed_pool_freeze::POOL_LEGACY_SWEEP_AIR_ID
@@ -379,7 +381,10 @@ impl Air for LegacySweepAir {
 
     fn public_inputs(&self) -> Vec<u8> {
         let s = &self.statement;
-        let mut v = vec![s.nullifiers.len() as u8, s.commitments.len() as u8];
+        let mut v = vec![
+            u8::try_from(s.nullifiers.len()).unwrap_or(u8::MAX),
+            u8::try_from(s.commitments.len()).unwrap_or(u8::MAX),
+        ];
         v.extend_from_slice(&digest_bytes(&s.root));
         v.extend_from_slice(&digest_bytes(&s.owner));
         v.extend_from_slice(&digest_bytes(&s.lk));

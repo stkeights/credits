@@ -115,8 +115,25 @@ impl core::fmt::Display for MlKemError {
 impl core::error::Error for MlKemError {}
 
 /// An ML-KEM decapsulation key, wiped on drop.
+///
+/// `Clone` is retained because `xcr_stark_circuits::pool::IncomingViewingKey` derives `Clone` to
+/// hand viewing keys to parallel note-scanning workers; every cloned instance independently wipes
+/// its secret buffer on drop.
 #[derive(Clone)]
 pub struct MlKemDecapsulationKey(Vec<u8>);
+
+const _: () = {
+    assert!(ML_KEM_SHARED_SECRET_BYTES == 32);
+    assert!(ML_KEM_512.encapsulation_key_bytes == 800);
+    assert!(ML_KEM_512.decapsulation_key_bytes == 1_632);
+    assert!(ML_KEM_512.ciphertext_bytes == 768);
+    assert!(ML_KEM_768.encapsulation_key_bytes == 1_184);
+    assert!(ML_KEM_768.decapsulation_key_bytes == 2_400);
+    assert!(ML_KEM_768.ciphertext_bytes == 1_088);
+    assert!(ML_KEM_1024.encapsulation_key_bytes == 1_568);
+    assert!(ML_KEM_1024.decapsulation_key_bytes == 3_168);
+    assert!(ML_KEM_1024.ciphertext_bytes == 1_568);
+};
 
 impl MlKemDecapsulationKey {
     pub fn as_bytes(&self) -> &[u8] {
@@ -255,6 +272,9 @@ impl Drop for SecretSeed32 {
 /// Pre-expanded ML-KEM decapsulation key caching `s_hat`, `t_hat`, the transposed NTT matrix
 /// `Â^T`, `H(ek)`, and implicit-rejection secret `z` (wiped on drop), avoiding `Sha3_256(ek)`
 /// and `k × k` `Shake128` matrix sampling on every decapsulation (~65% faster stealth scanning).
+///
+/// `Clone` is retained for `StealthKeypair::clone` and `xcr_stark_circuits::pool::IncomingViewingKey`;
+/// every cloned instance independently zeroizes `s_hat` and `z` on drop.
 #[derive(Clone)]
 pub struct PreparedMlKemDecapsKey {
     params: MlKemParams,
@@ -657,6 +677,7 @@ impl MlKemParams {
     }
 
     /// FIPS 203 §7.2 input check: right length, and every coefficient already reduced mod q.
+    #[must_use]
     pub fn check_encapsulation_key(&self, ek: &[u8]) -> bool {
         if ek.len() != self.encapsulation_key_bytes {
             return false;
@@ -669,6 +690,7 @@ impl MlKemParams {
     }
 
     /// FIPS 203 §7.3 input check: right length and the embedded `H(ek)` matches.
+    #[must_use]
     pub fn check_decapsulation_key(&self, dk: &[u8]) -> bool {
         if dk.len() != self.decapsulation_key_bytes {
             return false;

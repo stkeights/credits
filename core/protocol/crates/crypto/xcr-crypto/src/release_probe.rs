@@ -588,7 +588,9 @@ fn aead_line() -> Result<String, String> {
         return Err("crypto.aead an empty packet or nonce zero was accepted".into());
     }
     let mut flipped = packet.clone();
-    *flipped.last_mut().unwrap() ^= 1;
+    *flipped
+        .last_mut()
+        .ok_or_else(|| "crypto.aead sealed packet was empty".to_owned())? ^= 1;
     if recv.open(&flipped).is_some() {
         return Err("crypto.aead a flipped session tag was accepted".into());
     }
@@ -1248,7 +1250,9 @@ fn stealth_line() -> Result<String, String> {
         return Err("crypto.stealth a blank memo sealed bytes, or a short blob opened".into());
     }
     let mut flipped_memo = sealed.clone();
-    *flipped_memo.last_mut().unwrap() ^= 1;
+    *flipped_memo
+        .last_mut()
+        .ok_or_else(|| "crypto.stealth sealed memo was empty".to_owned())? ^= 1;
     if crate::open_stealth_memo(&memo_key, &flipped_memo).is_some()
         || crate::open_stealth_memo(&stealth_tweak, &sealed).is_some()
     {
@@ -1270,9 +1274,9 @@ fn stealth_line() -> Result<String, String> {
     {
         return Err("crypto.stealth the legacy memo opener disagreed".into());
     }
-    if crate::decrypt_stealth_memo(&memo_key, &sealed).as_deref() != Some("rent")
-        || crate::decrypt_stealth_memo(&memo_key, &legacy).as_deref() != Some("old")
-        || crate::decrypt_stealth_memo(&stealth_tweak, &sealed).is_some()
+    if crate::stealth::decrypt_stealth_memo(&memo_key, &sealed).as_deref() != Some("rent")
+        || crate::stealth::decrypt_stealth_memo(&memo_key, &legacy).as_deref() != Some("old")
+        || crate::stealth::decrypt_stealth_memo(&stealth_tweak, &sealed).is_some()
     {
         return Err("crypto.stealth the transitional memo opener disagreed".into());
     }

@@ -92,7 +92,11 @@ pub fn register(
         sig,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let id = *tx_id;
     if state.spent_nullifiers.contains(&id) {
@@ -163,7 +167,11 @@ pub fn cancel(
         sig,
     } = req
     else {
-        unreachable!("dispatched by request type")
+        return crate::reject(
+            state,
+            xcr_primitives::Hash32::ZERO,
+            "unexpected request variant",
+        );
     };
     let cancel_id = copilot_cancel_digest(chain, send_id, sender, &copilot_pubkey.to_address());
     if state.spent_nullifiers.contains(&cancel_id) {

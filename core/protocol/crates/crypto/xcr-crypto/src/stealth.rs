@@ -584,6 +584,7 @@ impl Clone for StealthKeypair {
             scan_secret: self.scan_secret,
             prepared_kem_dk: self.prepared_kem_dk.clone(),
             spend_seed: self.spend_seed,
+            #[allow(clippy::expect_used)] // INVARIANT: StealthKeypair always constructs spend_kp as HybridSchnorr25519MlDsa65.
             spend_kp: self
                 .spend_kp
                 .try_clone()
@@ -743,6 +744,7 @@ fn scan_key_material(seed: &[u8; 32]) -> ([u8; 32], [u8; 32], [u8; 32]) {
 fn spend_pubs_for_seed(seed: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
     let mut spend_seed = domain_hash("XCR.STEALTH.SPEND_SEED.V2", &[seed]).0;
     let kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, spend_seed);
+    #[allow(clippy::expect_used)] // INVARIANT: kp was constructed as HybridSchnorr25519MlDsa65.
     let schnorr_pk = *kp
         .hybrid_key_bundle()
         .expect("stealth spend keys are hybrid")
@@ -870,6 +872,8 @@ impl StealthViewKey {
         spend_pub: [u8; 32],
     ) -> Self {
         let (scan_kem_ek, scan_kem_dk) = ML_KEM_768.keygen_internal(&kem_d, &kem_z);
+        #[allow(clippy::expect_used)]
+        // INVARIANT: keygen_internal always returns a well-formed ML-KEM-768 decapsulation key.
         let prepared_kem_dk = ML_KEM_768
             .prepare_decapsulation_key(&scan_kem_dk)
             .expect("valid ML-KEM-768 decapsulation key");
@@ -997,12 +1001,16 @@ impl StealthKeypair {
         let (scan_kem_ek, scan_kem_dk) = ML_KEM_768.keygen_internal(&kem_d, &kem_z);
         crate::zeroize_bytes(&mut kem_d);
         crate::zeroize_bytes(&mut kem_z);
+        #[allow(clippy::expect_used)]
+        // INVARIANT: keygen_internal always returns a well-formed ML-KEM-768 decapsulation key.
         let prepared_kem_dk = ML_KEM_768
             .prepare_decapsulation_key(&scan_kem_dk)
             .expect("valid ML-KEM-768 decapsulation key");
         drop(scan_kem_dk);
         let spend_seed = domain_hash("XCR.STEALTH.SPEND_SEED.V2", &[seed]).0;
         let spend_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, spend_seed);
+        #[allow(clippy::expect_used)]
+        // INVARIANT: spend_kp was constructed as HybridSchnorr25519MlDsa65.
         let spend_schnorr_pk = *spend_kp
             .hybrid_key_bundle()
             .expect("stealth spend keys are hybrid")
@@ -1144,6 +1152,8 @@ impl StealthKeypair {
         shared_secret: &[u8; 32],
     ) -> StealthClaim {
         let mut tweak = stealth_tweak_scalar(shared_secret);
+        #[allow(clippy::expect_used)]
+        // INVARIANT: StealthKeypair::spend_kp is always HybridSchnorr25519MlDsa65.
         let mut spend_sk = *self
             .spend_kp
             .hybrid_schnorr_secret()
@@ -1194,6 +1204,8 @@ impl StealthKeypair {
         zeroize_bytes(&mut tweak.0);
         let (mut pq_seed, pq_wots_pub_seed, pq_wots_root) = stealth_pq_wots_params(shared_secret);
         let msg = claim_message(chain, one_time_address, claimant_account);
+        #[allow(clippy::expect_used)]
+        // INVARIANT: StealthKeypair::spend_kp is always HybridSchnorr25519MlDsa65.
         let hybrid_signature = self
             .spend_kp
             .sign_hybrid_publishing(msg.as_bytes())
@@ -1220,6 +1232,7 @@ impl StealthKeypair {
 }
 
 /// Verifies a V3/V4 [`StealthClaim`] sweeping `one_time_address` into `claimant_account`.
+#[must_use]
 pub fn verify_stealth_claim(
     chain: &ChainDomain,
     ot_address: &Address,
@@ -1689,6 +1702,8 @@ fn stealth_v4_diversified_spend_tweak(
     let mut tweak = Scalar::from_bytes_mod_order_wide(&wide64);
     zeroize_bytes(&mut wide64);
 
+    #[allow(clippy::expect_used)]
+    // INVARIANT: StealthMetaAddressV4 validates spend_schnorr_pk is a prime-order EdwardsPoint on construction.
     let spend_pt = EdwardsPoint::from_bytes(base_spend_schnorr_pk)
         .expect("stealth V4 spend_schnorr_pk is a valid prime-order point");
     let mut pt_d = spend_pt + EdwardsPoint::mul_basepoint_ct(&tweak);
@@ -1732,12 +1747,16 @@ fn derive_diversified_v4_meta(
         KemSuiteId::X25519MlKem768 => {
             let (ek768_d, dk768_d) = ML_KEM_768.keygen_internal(&mat.kem768_d, &mat.kem768_z);
             drop(dk768_d);
+            #[allow(clippy::expect_used)]
+            // INVARIANT: ML_KEM_768.keygen_internal produces exact ML-KEM-768 ek length.
             VersionedKemEnvelope::new_encapsulation_key(KemSuiteId::X25519MlKem768, ek768_d)
                 .expect("valid diversified ML-KEM-768 encapsulation key")
         }
         KemSuiteId::X25519MlKem1024Shake256 => {
             let (ek1024_d, dk1024_d) = ML_KEM_1024.keygen_internal(&mat.kem1024_d, &mat.kem1024_z);
             drop(dk1024_d);
+            #[allow(clippy::expect_used)]
+            // INVARIANT: ML_KEM_1024.keygen_internal produces exact ML-KEM-1024 ek length.
             VersionedKemEnvelope::new_encapsulation_key(
                 KemSuiteId::X25519MlKem1024Shake256,
                 ek1024_d,
@@ -1784,12 +1803,16 @@ fn derive_diversified_v4_view_parts(
     let scan_pub_d = x25519_basepoint(&scan_secret_d);
 
     let (ek768_d, dk768_d) = ML_KEM_768.keygen_internal(&mat.kem768_d, &mat.kem768_z);
+    #[allow(clippy::expect_used)]
+    // INVARIANT: ML_KEM_768.keygen_internal produces a valid decapsulation key.
     let prepared_kem_768_dk_d = ML_KEM_768
         .prepare_decapsulation_key(&dk768_d)
         .expect("valid diversified ML-KEM-768 decapsulation key");
     drop(dk768_d);
 
     let (ek1024_d, dk1024_d) = ML_KEM_1024.keygen_internal(&mat.kem1024_d, &mat.kem1024_z);
+    #[allow(clippy::expect_used)]
+    // INVARIANT: ML_KEM_1024.keygen_internal produces a valid decapsulation key.
     let prepared_kem_1024_dk_d = ML_KEM_1024
         .prepare_decapsulation_key(&dk1024_d)
         .expect("valid diversified ML-KEM-1024 decapsulation key");
@@ -1798,14 +1821,20 @@ fn derive_diversified_v4_view_parts(
 
     let scan_kem_ek_d = match base_meta.scan_kem_ek.suite {
         KemSuiteId::X25519MlKem768 => {
+            #[allow(clippy::expect_used)]
+            // INVARIANT: ML_KEM_768.keygen_internal produces exact ML-KEM-768 ek length.
             VersionedKemEnvelope::new_encapsulation_key(KemSuiteId::X25519MlKem768, ek768_d)
                 .expect("valid diversified ML-KEM-768 encapsulation key")
         }
-        KemSuiteId::X25519MlKem1024Shake256 => VersionedKemEnvelope::new_encapsulation_key(
-            KemSuiteId::X25519MlKem1024Shake256,
-            ek1024_d,
-        )
-        .expect("valid diversified ML-KEM-1024 encapsulation key"),
+        KemSuiteId::X25519MlKem1024Shake256 => {
+            #[allow(clippy::expect_used)]
+            // INVARIANT: ML_KEM_1024.keygen_internal produces exact ML-KEM-1024 ek length.
+            VersionedKemEnvelope::new_encapsulation_key(
+                KemSuiteId::X25519MlKem1024Shake256,
+                ek1024_d,
+            )
+            .expect("valid diversified ML-KEM-1024 encapsulation key")
+        }
         KemSuiteId::ReservedCodeBasedHqc256McEliece => {
             unreachable!("StealthMetaAddressV4 only permits active KEM suites")
         }
@@ -2174,10 +2203,12 @@ impl Clone for StealthKeypairV4 {
             prepared_kem_1024_dk: self.prepared_kem_1024_dk.clone(),
             spend_seed: self.spend_seed,
             spend_auth_secret: self.spend_auth_secret,
+            #[allow(clippy::expect_used)] // INVARIANT: StealthKeypairV4::spend_kp is always HybridSchnorr25519MlDsa65.
             spend_kp: self
                 .spend_kp
                 .try_clone()
                 .expect("stealth spend key is stateless"),
+            #[allow(clippy::expect_used)] // INVARIANT: StealthKeypairV4::pq_spend_kp is always SlhDsa256s.
             pq_spend_kp: self
                 .pq_spend_kp
                 .try_clone()
@@ -2199,6 +2230,7 @@ impl StealthKeypairV4 {
     /// Builds a V4 stealth keypair defaulting to `KemSuiteId::X25519MlKem1024Shake256` (`0x03`).
     #[must_use]
     pub fn from_seed(seed: &[u8; 32]) -> Self {
+        #[allow(clippy::expect_used)] // INVARIANT: X25519MlKem1024Shake256 is an active KEM suite.
         Self::from_seed_with_kem_suite(seed, KemSuiteId::X25519MlKem1024Shake256)
             .expect("ML-KEM-1024 is an active KEM suite")
     }
@@ -2214,6 +2246,8 @@ impl StealthKeypairV4 {
         let (ek768, dk768) = ML_KEM_768.keygen_internal(&kem768_d, &kem768_z);
         zeroize_bytes(&mut kem768_d);
         zeroize_bytes(&mut kem768_z);
+        #[allow(clippy::expect_used)]
+        // INVARIANT: ML_KEM_768.keygen_internal produces a valid decapsulation key.
         let prepared_kem_768_dk = ML_KEM_768
             .prepare_decapsulation_key(&dk768)
             .expect("valid ML-KEM-768 decapsulation key");
@@ -2223,6 +2257,8 @@ impl StealthKeypairV4 {
         let (ek1024, dk1024) = ML_KEM_1024.keygen_internal(&kem1024_d, &kem1024_z);
         zeroize_bytes(&mut kem1024_d);
         zeroize_bytes(&mut kem1024_z);
+        #[allow(clippy::expect_used)]
+        // INVARIANT: ML_KEM_1024.keygen_internal produces a valid decapsulation key.
         let prepared_kem_1024_dk = ML_KEM_1024
             .prepare_decapsulation_key(&dk1024)
             .expect("valid ML-KEM-1024 decapsulation key");
@@ -2231,6 +2267,8 @@ impl StealthKeypairV4 {
         let spend_seed = domain_hash("XCR.STEALTH.SPEND_SEED.V2", &[seed]).0;
         let spend_auth_secret = stealth_v4_spend_auth_secret(&spend_seed);
         let spend_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, spend_seed);
+        #[allow(clippy::expect_used)]
+        // INVARIANT: spend_kp was constructed as HybridSchnorr25519MlDsa65.
         let spend_schnorr_pk = *spend_kp
             .hybrid_key_bundle()
             .expect("stealth spend keys are hybrid")
@@ -2354,6 +2392,8 @@ impl StealthKeypairV4 {
         );
 
         let mut tweak = stealth_v4_tweak_scalar(kem_shared_secret);
+        #[allow(clippy::expect_used)]
+        // INVARIANT: StealthKeypairV4::spend_kp is always HybridSchnorr25519MlDsa65.
         let mut spend_sk = *self
             .spend_kp
             .hybrid_schnorr_secret()
@@ -2465,6 +2505,8 @@ impl StealthKeypairV4 {
             diversifier,
         );
         let mut tweak = stealth_v4_tweak_scalar(kem_shared_secret);
+        #[allow(clippy::expect_used)]
+        // INVARIANT: StealthKeypairV4::spend_kp is always HybridSchnorr25519MlDsa65.
         let mut spend_sk = *self
             .spend_kp
             .hybrid_schnorr_secret()
@@ -2790,7 +2832,8 @@ pub fn seal_outgoing_receipt(
 ) -> Vec<u8> {
     let mut key = domain_hash("XCR.STEALTH.OVK.V3", &[ovk, ot_address.as_bytes()]).0;
     let nonce_full = domain_hash("XCR.STEALTH.OVK_NONCE.V3", &[ovk, ephemeral_pub]).0;
-    let nonce: [u8; 12] = nonce_full[..12].try_into().expect("12 bytes");
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&nonce_full[..12]);
     let mut out = Vec::with_capacity(plaintext.len() + 16);
     out.extend_from_slice(plaintext);
     let tag = crate::chacha20poly1305::seal_in_place(&key, &nonce, ot_address.as_bytes(), &mut out);
@@ -2813,7 +2856,8 @@ pub fn open_outgoing_receipt(
     let tag: [u8; 16] = tag_bytes.try_into().ok()?;
     let mut key = domain_hash("XCR.STEALTH.OVK.V3", &[ovk, ot_address.as_bytes()]).0;
     let nonce_full = domain_hash("XCR.STEALTH.OVK_NONCE.V3", &[ovk, ephemeral_pub]).0;
-    let nonce: [u8; 12] = nonce_full[..12].try_into().expect("12 bytes");
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&nonce_full[..12]);
     let mut pt = ct.to_vec();
     let ok =
         crate::chacha20poly1305::open_in_place(&key, &nonce, ot_address.as_bytes(), &mut pt, &tag);
@@ -2931,11 +2975,100 @@ pub const MAX_STEALTH_MEMO_BYTES: usize = 64;
 /// ChaCha20-Poly1305 nonce stored at the front of a memo sealed by [`seal_stealth_memo`].
 pub const STEALTH_MEMO_NONCE_LEN: usize = 12;
 
+/// 4-byte magic prefix tagging V2 XChaCha20-Poly1305 (24-byte nonce) stealth memos (`XSM2`).
+pub const STEALTH_MEMO_V2_MAGIC: [u8; 4] = *b"XSM2";
+
+/// XChaCha20-Poly1305 nonce length stored inside a memo sealed by [`seal_stealth_memo_v2`].
+pub const STEALTH_MEMO_V2_NONCE_LEN: usize = 24;
+
 const STEALTH_MEMO_TAG_LEN: usize = 16;
 
-/// Largest sealed memo on the wire: nonce, ciphertext, and tag.
+/// Largest V1 (12-byte nonce) sealed memo on the wire: nonce, ciphertext, and tag.
 pub const MAX_SEALED_STEALTH_MEMO_BYTES: usize =
     STEALTH_MEMO_NONCE_LEN + MAX_STEALTH_MEMO_BYTES + STEALTH_MEMO_TAG_LEN;
+
+/// Largest V2 (24-byte XChaCha20-Poly1305 nonce) sealed memo on the wire:
+/// `XSM2 (4B) || nonce (24B) || ciphertext (<= 64B) || tag (16B) = 108 B`.
+pub const MAX_SEALED_STEALTH_MEMO_V2_BYTES: usize = STEALTH_MEMO_V2_MAGIC.len()
+    + STEALTH_MEMO_V2_NONCE_LEN
+    + MAX_STEALTH_MEMO_BYTES
+    + STEALTH_MEMO_TAG_LEN;
+
+/// Seals a short invoice/receipt memo (`<= 64` UTF-8 bytes after trimming, cut at a character
+/// boundary) using nonce-misuse-resistant **XChaCha20-Poly1305** with a fresh 24-byte OS CSPRNG
+/// nonce (`XSM2 || nonce(24) || ct || tag(16)`).
+///
+/// Opens transparently via both [`open_stealth_memo_v2`] and [`open_stealth_memo`].
+pub fn seal_stealth_memo_v2(memo_key: &[u8; 32], memo: &str) -> Vec<u8> {
+    let plain = trimmed_stealth_memo(memo);
+    if plain.is_empty() {
+        return Vec::new();
+    }
+    let mut nonce = [0u8; STEALTH_MEMO_V2_NONCE_LEN];
+    while ct_eq_slice(&nonce, &[0u8; STEALTH_MEMO_V2_NONCE_LEN]) {
+        crate::os_random_fill(&mut nonce);
+    }
+    let mut body = plain.to_vec();
+    let mut key = stealth_memo_v2_aead_key(memo_key);
+    let tag = crate::chacha20poly1305::xchacha20_seal_in_place(
+        &key,
+        &nonce,
+        STEALTH_MEMO_V2_AAD,
+        &mut body,
+    );
+    crate::zeroize_bytes(&mut key);
+    let mut sealed = Vec::with_capacity(
+        STEALTH_MEMO_V2_MAGIC.len() + STEALTH_MEMO_V2_NONCE_LEN + body.len() + STEALTH_MEMO_TAG_LEN,
+    );
+    sealed.extend_from_slice(&STEALTH_MEMO_V2_MAGIC);
+    sealed.extend_from_slice(&nonce);
+    sealed.extend_from_slice(&body);
+    sealed.extend_from_slice(&tag);
+    crate::zeroize_vec(&mut body);
+    sealed
+}
+
+/// Opens a V2 XChaCha20-Poly1305 stealth memo sealed by [`seal_stealth_memo_v2`].
+///
+/// Rejects wrong magic, all-zero 24-byte nonces, tampered tags, invalid lengths, and non-UTF-8
+/// plaintexts.
+pub fn open_stealth_memo_v2(memo_key: &[u8; 32], sealed: &[u8]) -> Option<String> {
+    let hdr_len = STEALTH_MEMO_V2_MAGIC.len() + STEALTH_MEMO_V2_NONCE_LEN;
+    let min_len = hdr_len + 1 + STEALTH_MEMO_TAG_LEN;
+    if !(min_len..=MAX_SEALED_STEALTH_MEMO_V2_BYTES).contains(&sealed.len())
+        || sealed[..4] != STEALTH_MEMO_V2_MAGIC
+    {
+        return None;
+    }
+    let nonce: [u8; STEALTH_MEMO_V2_NONCE_LEN] = sealed[4..hdr_len].try_into().ok()?;
+    if ct_eq_slice(&nonce, &[0u8; STEALTH_MEMO_V2_NONCE_LEN]) {
+        return None;
+    }
+    let tag_start = sealed.len() - STEALTH_MEMO_TAG_LEN;
+    let tag: [u8; 16] = sealed[tag_start..].try_into().ok()?;
+    let mut pt = sealed[hdr_len..tag_start].to_vec();
+    let mut key = stealth_memo_v2_aead_key(memo_key);
+    let ok = crate::chacha20poly1305::xchacha20_open_in_place(
+        &key,
+        &nonce,
+        STEALTH_MEMO_V2_AAD,
+        &mut pt,
+        &tag,
+    );
+    crate::zeroize_bytes(&mut key);
+    if !ok {
+        crate::zeroize_vec(&mut pt);
+        return None;
+    }
+    match String::from_utf8(pt) {
+        Ok(text) => Some(text),
+        Err(e) => {
+            let mut bytes = e.into_bytes();
+            crate::zeroize_vec(&mut bytes);
+            None
+        }
+    }
+}
 
 /// Seals a short invoice/receipt memo (`<= 64` UTF-8 bytes after trimming, cut at a character
 /// boundary) for one stealth output: ChaCha20-Poly1305 under a key derived from that output's
@@ -2943,7 +3076,8 @@ pub const MAX_SEALED_STEALTH_MEMO_BYTES: usize =
 /// recipient publishes when claiming. A fresh 12-byte nonce from the operating system is written
 /// in front of the ciphertext and 16-byte tag. The result is empty when `memo` is blank. The same
 /// `memo_key` may seal more than one memo; the nonce is what keeps those seals from reusing a
-/// keystream. [`open_stealth_memo`] reads that stored nonce.
+/// keystream. [`open_stealth_memo`] reads that stored nonce (and also opens V2
+/// [`seal_stealth_memo_v2`] XChaCha20-Poly1305 memos).
 pub fn seal_stealth_memo(memo_key: &[u8; 32], memo: &str) -> Vec<u8> {
     let plain = trimmed_stealth_memo(memo);
     if plain.is_empty() {
@@ -2960,12 +3094,18 @@ pub fn seal_stealth_memo(memo_key: &[u8; 32], memo: &str) -> Vec<u8> {
     sealed
 }
 
-/// Opens a memo sealed by [`seal_stealth_memo`] with the output's `memo_key`.
+/// Opens a memo sealed by V2 [`seal_stealth_memo_v2`] (XChaCha20-Poly1305, 24-byte nonce) or V1
+/// [`seal_stealth_memo`] (ChaCha20-Poly1305, 12-byte nonce) with the output's `memo_key`.
 ///
-/// Requires an explicit non-zero 12-byte nonce prefix followed by ChaCha20-Poly1305 ciphertext
-/// and 16-byte tag (`ID-12`: legacy un-nonced / all-zero-nonce memos are rejected on V3/V4 outputs).
+/// Requires an explicit non-zero nonce prefix followed by AEAD ciphertext and 16-byte tag
+/// (`ID-12`: legacy un-nonced / all-zero-nonce memos are rejected on V3/V4 outputs).
 /// Returns `None` if malformed, tampered, zero-nonced, or not valid UTF-8.
 pub fn open_stealth_memo(memo_key: &[u8; 32], sealed: &[u8]) -> Option<String> {
+    if sealed.starts_with(&STEALTH_MEMO_V2_MAGIC)
+        && let Some(text) = open_stealth_memo_v2(memo_key, sealed)
+    {
+        return Some(text);
+    }
     let new_min = STEALTH_MEMO_NONCE_LEN + 1 + STEALTH_MEMO_TAG_LEN;
     let new_max = STEALTH_MEMO_NONCE_LEN + MAX_STEALTH_MEMO_BYTES + STEALTH_MEMO_TAG_LEN;
     if !(new_min..=new_max).contains(&sealed.len()) {
@@ -3048,9 +3188,14 @@ fn seal_stealth_memo_legacy_zero_nonce(memo_key: &[u8; 32], memo: &str) -> Vec<u
 }
 
 const STEALTH_MEMO_AAD: &[u8] = b"XCR.STEALTH.MEMO.V3";
+const STEALTH_MEMO_V2_AAD: &[u8] = b"XCR.STEALTH.MEMO.V4";
 
 fn stealth_memo_aead_key(memo_key: &[u8; 32]) -> [u8; 32] {
     domain_hash("XCR.STEALTH.MEMO_AEAD.V3", &[memo_key]).0
+}
+
+fn stealth_memo_v2_aead_key(memo_key: &[u8; 32]) -> [u8; 32] {
+    domain_hash("XCR.STEALTH.MEMO_AEAD.V4", &[memo_key]).0
 }
 
 /// LEGACY, read-only: opens a memo written by the retired SHA-256 keystream cipher
@@ -3087,11 +3232,11 @@ pub fn open_legacy_stealth_memo_v1(key: &[u8; 32], sealed: &[u8]) -> Option<Stri
     }
 }
 
-/// Transitional decoder: [`open_stealth_memo`], then [`open_legacy_stealth_memo_v1`] under the
-/// same key. Nothing in this workspace calls it; it stays only until the gateway's stealth scan
-/// moves to those two. New code calls them explicitly, and with the output's `memo_key` only.
-#[doc(hidden)]
-pub fn decrypt_stealth_memo(key: &[u8; 32], sealed: &[u8]) -> Option<String> {
+/// Internal transitional test/probe decoder: [`open_stealth_memo`], then
+/// [`open_legacy_stealth_memo_v1`] under the same key. Production callers call those two
+/// explicitly with the output's `memo_key` only.
+#[cfg(any(test, feature = "release-suite"))]
+pub(crate) fn decrypt_stealth_memo(key: &[u8; 32], sealed: &[u8]) -> Option<String> {
     open_stealth_memo(key, sealed).or_else(|| open_legacy_stealth_memo_v1(key, sealed))
 }
 
@@ -3142,6 +3287,25 @@ mod memo_tests {
             open_stealth_memo(&scan_memo_key, &sealed).as_deref(),
             Some("rent for March")
         );
+        // V2 XChaCha20-Poly1305 (24-byte nonce) stealth memo round-trips through `open_stealth_memo`:
+        let sealed_v2 = seal_stealth_memo_v2(&memo_key, "  rent for April  ");
+        assert_eq!(&sealed_v2[..4], &STEALTH_MEMO_V2_MAGIC);
+        assert_eq!(
+            sealed_v2.len(),
+            4 + STEALTH_MEMO_V2_NONCE_LEN + "rent for April".len() + 16
+        );
+        assert_eq!(
+            open_stealth_memo(&scan_memo_key, &sealed_v2).as_deref(),
+            Some("rent for April")
+        );
+        assert_eq!(
+            open_stealth_memo_v2(&scan_memo_key, &sealed_v2).as_deref(),
+            Some("rent for April")
+        );
+        assert_eq!(open_stealth_memo_v2(&stealth_tweak, &sealed_v2), None);
+        let mut tampered_v2 = sealed_v2.clone();
+        tampered_v2[30] ^= 0x80;
+        assert_eq!(open_stealth_memo(&scan_memo_key, &tampered_v2), None);
         // The claim witness that goes on chain opens nothing.
         assert_eq!(open_stealth_memo(&stealth_tweak, &sealed), None);
         assert_eq!(open_legacy_stealth_memo_v1(&stealth_tweak, &sealed), None);

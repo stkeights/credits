@@ -127,7 +127,7 @@ impl StoredRecurringMandate {
 
 impl LedgerState {
     /// Updates a mandate in memory, maintaining `locked_contracts_total_bits` and `state_tree`.
-    pub fn apply_recurring_mandate_mem(
+    pub(crate) fn apply_recurring_mandate_mem(
         &mut self,
         mandate: StoredRecurringMandate,
         update_acc: bool,

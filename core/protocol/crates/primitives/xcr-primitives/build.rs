@@ -247,9 +247,11 @@ fn resolve_build_number(repo_root: &Path) -> u64 {
         .unwrap_or(1)
 }
 
-fn main() {
+fn main() -> Result<(), String> {
     println!("cargo:rerun-if-env-changed=XCR_CORE_ROOT");
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let manifest_dir = PathBuf::from(
+        env::var("CARGO_MANIFEST_DIR").map_err(|e| format!("missing CARGO_MANIFEST_DIR: {e}"))?,
+    );
     // A node built from xcr-core sets XCR_CORE_ROOT, so the semver and build number stay that
     // repository's even after xcr-protocol is frozen read-only. Built on its own, this crate uses
     // the repository it lives in.
@@ -277,9 +279,11 @@ fn main() {
     println!("cargo:rustc-env=XCR_COMPUTED_GIT_SHA={short_sha}");
     println!("cargo:rustc-env=XCR_FULL_VERSION={full_version}");
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let out_dir = PathBuf::from(env::var("OUT_DIR").map_err(|e| format!("missing OUT_DIR: {e}"))?);
     let generated = format!(
         "/// Monotonic sequential build counter embedded from workspace `BUILD_NUMBER`.\npub const BUILD_NUMBER: u64 = {build_num};\n"
     );
-    fs::write(out_dir.join("version_meta.rs"), generated).expect("write version_meta.rs");
+    fs::write(out_dir.join("version_meta.rs"), generated)
+        .map_err(|e| format!("failed to write version_meta.rs: {e}"))?;
+    Ok(())
 }

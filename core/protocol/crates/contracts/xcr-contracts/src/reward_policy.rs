@@ -232,11 +232,13 @@ pub fn reward_policy_digest(
     revision: u64,
     targets: &[RewardTargetSpec],
 ) -> Hash32 {
-    let mut canonical = Vec::with_capacity(64 + targets.len() * 40);
+    let mut canonical =
+        Vec::with_capacity(64usize.saturating_add(targets.len().saturating_mul(40)));
     canonical.extend_from_slice(&pay_to_bytes(owner_pubkey));
     canonical.extend_from_slice(&revision.to_le_bytes());
-    canonical.extend_from_slice(&(targets.len() as u32).to_le_bytes());
-    for spec in targets {
+    let target_count = u32::try_from(targets.len()).unwrap_or(u32::MAX);
+    canonical.extend_from_slice(&target_count.to_le_bytes());
+    for spec in targets.iter().take(target_count as usize) {
         canonical.extend_from_slice(&spec.weight.to_le_bytes());
         match &spec.target {
             RewardTarget::Pubkey(pk) => {
@@ -245,8 +247,9 @@ pub fn reward_policy_digest(
             }
             RewardTarget::Handle(norm) => {
                 canonical.push(2u8);
-                canonical.extend_from_slice(&(norm.len() as u16).to_le_bytes());
-                canonical.extend_from_slice(norm.as_bytes());
+                let h_len = u16::try_from(norm.len()).unwrap_or(u16::MAX);
+                canonical.extend_from_slice(&h_len.to_le_bytes());
+                canonical.extend_from_slice(&norm.as_bytes()[..usize::from(h_len)]);
             }
         }
     }
@@ -255,6 +258,27 @@ pub fn reward_policy_digest(
 
 /// Owner-authenticated reward routing policy persisted in `pay_to.policy` (`XCRPOL01`) or
 /// exchanged as `XCR_REWARD_POLICY_V1` text.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_contracts::keys::account_keypair;
+/// use xcr_contracts::reward_policy::{RewardTargetSpec, SignedRewardPolicy};
+/// use xcr_primitives::EpochId;
+///
+/// let owner_seed = [0x11; 32];
+/// let target_pk = account_keypair(&[0x22; 32]).public_key();
+/// let policy = SignedRewardPolicy::sign(
+///     &owner_seed,
+///     1,
+///     vec![RewardTargetSpec::pubkey(target_pk, 1).unwrap()],
+/// )
+/// .unwrap();
+/// assert!(policy.verify());
+/// let decoded = SignedRewardPolicy::from_bytes(&policy.to_bytes()).unwrap();
+/// assert_eq!(decoded, policy);
+/// assert!(decoded.select_target(EpochId(0)).is_some());
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedRewardPolicy {
     pub owner_pubkey: PublicKey,
@@ -353,7 +377,7 @@ impl SignedRewardPolicy {
             .iter()
             .map(|t| (u64::from(t.weight) / g).max(1))
             .collect();
-        let total: u64 = reduced.iter().copied().sum();
+        let total: u64 = reduced.iter().copied().try_fold(0u64, u64::checked_add)?;
         if total == 0 {
             return self.targets.first();
         }
@@ -361,24 +385,25 @@ impl SignedRewardPolicy {
         if total <= MAX_SMOOTH_SCHEDULE_TOTAL_WEIGHT {
             let n = reduced.len();
             let mut current = vec![0i64; n];
-            let total_i64 = total as i64;
+            let total_i64 = i64::try_from(total).ok()?;
             let mut chosen = 0usize;
             for _ in 0..=slot {
                 let mut best_idx = 0usize;
                 for i in 0..n {
-                    current[i] += reduced[i] as i64;
+                    let step = i64::try_from(reduced[i]).ok()?;
+                    current[i] = current[i].saturating_add(step);
                     if current[i] > current[best_idx] {
                         best_idx = i;
                     }
                 }
-                current[best_idx] -= total_i64;
+                current[best_idx] = current[best_idx].saturating_sub(total_i64);
                 chosen = best_idx;
             }
             return self.targets.get(chosen);
         }
         let mut acc = 0u64;
         for (idx, &w) in reduced.iter().enumerate() {
-            acc += w;
+            acc = acc.saturating_add(w);
             if slot < acc {
                 return self.targets.get(idx);
             }
@@ -389,11 +414,15 @@ impl SignedRewardPolicy {
     /// Serializes this policy into its versioned `XCRPOL01` binary envelope.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64 + self.targets.len() * 36 + self.signature_bytes.len());
+        let mut out = Vec::with_capacity(
+            64usize
+                .saturating_add(self.targets.len().saturating_mul(36))
+                .saturating_add(self.signature_bytes.len()),
+        );
         out.extend_from_slice(&REWARD_POLICY_MAGIC);
         out.extend_from_slice(&pay_to_bytes(&self.owner_pubkey));
         out.extend_from_slice(&self.revision.to_le_bytes());
-        let count = self.targets.len().min(usize::from(u16::MAX)) as u16;
+        let count = u16::try_from(self.targets.len()).unwrap_or(u16::MAX);
         out.extend_from_slice(&count.to_le_bytes());
         for spec in self.targets.iter().take(usize::from(count)) {
             out.extend_from_slice(&spec.weight.to_le_bytes());
@@ -404,13 +433,13 @@ impl SignedRewardPolicy {
                 }
                 RewardTarget::Handle(norm) => {
                     out.push(2u8);
-                    let h_len = norm.len().min(usize::from(u8::MAX)) as u8;
+                    let h_len = u8::try_from(norm.len()).unwrap_or(u8::MAX);
                     out.push(h_len);
                     out.extend_from_slice(&norm.as_bytes()[..usize::from(h_len)]);
                 }
             }
         }
-        let sig_len = self.signature_bytes.len().min(u32::MAX as usize) as u32;
+        let sig_len = u32::try_from(self.signature_bytes.len()).unwrap_or(u32::MAX);
         out.extend_from_slice(&sig_len.to_le_bytes());
         out.extend_from_slice(&self.signature_bytes[..sig_len as usize]);
         out
@@ -419,25 +448,32 @@ impl SignedRewardPolicy {
     /// Decodes and cryptographically verifies an `XCRPOL01` binary policy envelope.
     pub fn from_bytes(raw: &[u8]) -> Result<Self, RewardPolicyError> {
         let bad = RewardPolicyError::InvalidData;
-        if raw.len() < 8 + 33 + 8 + 2 + 4 || raw[..8] != REWARD_POLICY_MAGIC {
+        if raw.len() < 8 + 33 + 8 + 2 + 4 || raw.get(..8) != Some(&REWARD_POLICY_MAGIC[..]) {
             return Err(bad("invalid pay_to.policy header"));
         }
         let mut pos = 8usize;
-        let owner_pubkey =
-            pay_to_pubkey(&raw[pos..pos + 33]).ok_or(bad("invalid policy owner key"))?;
-        pos += 33;
+        let owner_end = pos.checked_add(33).ok_or(bad("policy offset overflow"))?;
+        let owner_pubkey = raw
+            .get(pos..owner_end)
+            .and_then(pay_to_pubkey)
+            .ok_or(bad("invalid policy owner key"))?;
+        pos = owner_end;
+        let rev_end = pos.checked_add(8).ok_or(bad("policy offset overflow"))?;
         let revision = u64::from_le_bytes(
-            raw[pos..pos + 8]
+            raw.get(pos..rev_end)
+                .ok_or(bad("truncated policy revision"))?
                 .try_into()
                 .map_err(|_| bad("truncated policy revision"))?,
         );
-        pos += 8;
+        pos = rev_end;
+        let count_end = pos.checked_add(2).ok_or(bad("policy offset overflow"))?;
         let count = u16::from_le_bytes(
-            raw[pos..pos + 2]
+            raw.get(pos..count_end)
+                .ok_or(bad("truncated policy target count"))?
                 .try_into()
                 .map_err(|_| bad("truncated policy target count"))?,
         ) as usize;
-        pos += 2;
+        pos = count_end;
         if count == 0 || count > MAX_REWARD_POLICY_TARGETS {
             return Err(bad("invalid policy target count"));
         }
@@ -446,41 +482,42 @@ impl SignedRewardPolicy {
             let hdr_end = pos
                 .checked_add(3)
                 .ok_or(bad("policy target offset overflow"))?;
-            if hdr_end > raw.len() {
-                return Err(bad("truncated policy target"));
-            }
-            let weight = u16::from_le_bytes([raw[pos], raw[pos + 1]]);
+            let hdr = raw
+                .get(pos..hdr_end)
+                .ok_or(bad("truncated policy target"))?;
+            let weight = u16::from_le_bytes([hdr[0], hdr[1]]);
             if weight == 0 {
                 return Err(bad("policy target weight cannot be zero"));
             }
-            let kind = raw[pos + 2];
+            let kind = hdr[2];
             pos = hdr_end;
             let target = match kind {
                 1 => {
                     let end = pos
                         .checked_add(33)
                         .ok_or(bad("policy pubkey offset overflow"))?;
-                    if end > raw.len() {
-                        return Err(bad("truncated policy pubkey target"));
-                    }
-                    let pk =
-                        pay_to_pubkey(&raw[pos..end]).ok_or(bad("invalid policy target pubkey"))?;
+                    let pk = raw
+                        .get(pos..end)
+                        .ok_or(bad("truncated policy pubkey target"))
+                        .and_then(|s| {
+                            pay_to_pubkey(s).ok_or(bad("invalid policy target pubkey"))
+                        })?;
                     pos = end;
                     RewardTarget::Pubkey(pk)
                 }
                 2 => {
-                    if pos >= raw.len() {
-                        return Err(bad("truncated policy handle length"));
-                    }
-                    let h_len = raw[pos] as usize;
-                    pos += 1;
+                    let h_len =
+                        *raw.get(pos).ok_or(bad("truncated policy handle length"))? as usize;
+                    pos = pos
+                        .checked_add(1)
+                        .ok_or(bad("policy handle offset overflow"))?;
                     let end = pos
                         .checked_add(h_len)
                         .ok_or(bad("policy handle offset overflow"))?;
-                    if end > raw.len() {
-                        return Err(bad("truncated policy handle bytes"));
-                    }
-                    let text = core::str::from_utf8(&raw[pos..end])
+                    let handle_slice = raw
+                        .get(pos..end)
+                        .ok_or(bad("truncated policy handle bytes"))?;
+                    let text = core::str::from_utf8(handle_slice)
                         .map_err(|_| bad("non-utf8 policy handle"))?;
                     pos = end;
                     if crate::handles::normalize_xcr_handle(text).as_deref() != Some(text) {
@@ -495,11 +532,9 @@ impl SignedRewardPolicy {
         let sig_len_end = pos
             .checked_add(4)
             .ok_or(bad("policy signature length offset overflow"))?;
-        if sig_len_end > raw.len() {
-            return Err(bad("truncated policy signature length"));
-        }
         let sig_len = u32::from_le_bytes(
-            raw[pos..sig_len_end]
+            raw.get(pos..sig_len_end)
+                .ok_or(bad("truncated policy signature length"))?
                 .try_into()
                 .map_err(|_| bad("truncated policy signature length"))?,
         ) as usize;
@@ -510,11 +545,14 @@ impl SignedRewardPolicy {
         if sig_len == 0 || sig_len > MAX_REWARD_POLICY_SIG_BYTES || sig_end != raw.len() {
             return Err(bad("invalid policy signature length"));
         }
+        let sig_slice = raw
+            .get(pos..sig_end)
+            .ok_or(bad("invalid policy signature length"))?;
         let policy = Self {
             owner_pubkey,
             revision,
             targets,
-            signature_bytes: raw[pos..].to_vec(),
+            signature_bytes: sig_slice.to_vec(),
         };
         if !policy.verify() {
             return Err(bad("pay_to.policy signature verification failed"));
@@ -526,7 +564,9 @@ impl SignedRewardPolicy {
     #[must_use]
     pub fn to_text(&self) -> String {
         let mut out = String::with_capacity(
-            256 + self.targets.len() * 80 + self.signature_bytes.len().saturating_mul(2),
+            256usize
+                .saturating_add(self.targets.len().saturating_mul(80))
+                .saturating_add(self.signature_bytes.len().saturating_mul(2)),
         );
         out.push_str(&format!("format={REWARD_POLICY_TEXT_FORMAT}\n"));
         out.push_str(&format!(

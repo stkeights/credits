@@ -1861,6 +1861,8 @@ impl BfvContext {
         b: &BfvCiphertext,
         rlk: &RelinearizationKey,
     ) -> BfvCiphertext {
+        #[allow(clippy::expect_used)]
+        // FAIL-CLOSED: infallible-signature public API; fallible callers use try_mul_ct.
         self.try_mul_ct(a, b, rlk)
             .expect("mul_ct requires matching ciphertext and relinearization key dimensions")
     }
@@ -3345,22 +3347,22 @@ fn eval_poly_paterson_stockmeyer(
     rlk: &RelinearizationKey,
     ct_y: &BfvCiphertext,
     coeffs: &[u64],
-) -> BfvCiphertext {
+) -> Result<BfvCiphertext, OmrError> {
     let mut len = coeffs.len();
     while len > 1 && coeffs[len - 1] == 0 {
         len -= 1;
     }
     let coeffs = &coeffs[..len];
     if coeffs.is_empty() || (len == 1 && coeffs[0] == 0) {
-        return BfvCiphertext::zero(ctx.params.n, ctx.params.moduli.len());
+        return Ok(BfvCiphertext::zero(ctx.params.n, ctx.params.moduli.len()));
     }
     if len == 1 {
-        return ctx.trivial_scalar(coeffs[0]);
+        return Ok(ctx.trivial_scalar(coeffs[0]));
     }
     if len == 2 {
         let mut out = ctx.mul_plain_scalar(ct_y, coeffs[1]);
         out = ctx.add_plain_scalar(&out, coeffs[0]);
-        return out;
+        return Ok(out);
     }
 
     // Choose power-of-two baby-step size `b ≈ sqrt(len)`.
@@ -3369,29 +3371,26 @@ fn eval_poly_paterson_stockmeyer(
         b *= 2;
     }
 
-    // Baby steps `baby[j] = y^j` for `j = 1..=b` in a balanced depth tree.
-    let mut baby: Vec<Option<BfvCiphertext>> = vec![None; b + 1];
-    baby[1] = Some(ct_y.clone());
+    // Baby steps `baby[j] = y^j` for `j = 1..=b` in a balanced depth tree (`baby[0]` unused).
+    let mut baby: Vec<BfvCiphertext> = Vec::with_capacity(b + 1);
+    baby.push(BfvCiphertext::zero(ctx.params.n, ctx.params.moduli.len()));
+    baby.push(ct_y.clone());
     for j in 2..=b {
         let left = j / 2;
         let right = j - left;
-        let prod = ctx.mul_ct(
-            baby[left].as_ref().expect("baby step populated"),
-            baby[right].as_ref().expect("baby step populated"),
-            rlk,
-        );
-        baby[j] = Some(prod);
+        let prod = ctx.try_mul_ct(&baby[left], &baby[right], rlk)?;
+        baby.push(prod);
     }
 
     // Giant powers `giant[r] = y^{2^r * b}` while `2^r * b < len`.
     let mut giant = Vec::new();
-    let mut cur = baby[b].clone().expect("baby[b] populated");
+    let mut cur = baby[b].clone();
     let mut stride = b;
     while stride < len {
         giant.push((stride, cur.clone()));
         stride <<= 1;
         if stride < len {
-            cur = ctx.mul_ct(&cur, &cur, rlk);
+            cur = ctx.try_mul_ct(&cur, &cur, rlk)?;
         }
     }
 
@@ -3401,17 +3400,17 @@ fn eval_poly_paterson_stockmeyer(
 fn ps_recurse(
     ctx: &BfvContext,
     rlk: &RelinearizationKey,
-    baby: &[Option<BfvCiphertext>],
+    baby: &[BfvCiphertext],
     giant: &[(usize, BfvCiphertext)],
     coeffs: &[u64],
     b: usize,
-) -> BfvCiphertext {
+) -> Result<BfvCiphertext, OmrError> {
     let mut len = coeffs.len();
     while len > 0 && coeffs[len - 1] == 0 {
         len -= 1;
     }
     if len == 0 {
-        return BfvCiphertext::zero(ctx.params.n, ctx.params.moduli.len());
+        return Ok(BfvCiphertext::zero(ctx.params.n, ctx.params.moduli.len()));
     }
     let coeffs = &coeffs[..len];
     if len <= b {
@@ -3420,30 +3419,29 @@ fn ps_recurse(
             if c == 0 {
                 continue;
             }
-            let term = ctx.mul_plain_scalar(baby[j].as_ref().expect("baby step populated"), c);
+            let term = ctx.mul_plain_scalar(&baby[j], c);
             ctx.add_assign(&mut acc, &term);
         }
-        return acc;
+        return Ok(acc);
     }
 
     // Largest `s = 2^r * b < len`.
-    let (s, ys) = giant
-        .iter()
-        .rev()
-        .find(|&&(stride, _)| stride < len)
-        .expect("giant power covers len");
-    let s = *s;
+    let Some(&(s, ref ys)) = giant.iter().rev().find(|&&(stride, _)| stride < len) else {
+        return Err(OmrError::DimensionMismatch(
+            "paterson-stockmeyer giant stride",
+        ));
+    };
     let lo = &coeffs[..s];
     let hi = &coeffs[s..];
 
     let hi_term = if hi.len() == 1 {
         ctx.mul_plain_scalar(ys, hi[0])
     } else {
-        let hi_val = ps_recurse(ctx, rlk, baby, giant, hi, b);
-        ctx.mul_ct(ys, &hi_val, rlk)
+        let hi_val = ps_recurse(ctx, rlk, baby, giant, hi, b)?;
+        ctx.try_mul_ct(ys, &hi_val, rlk)?
     };
-    let lo_val = ps_recurse(ctx, rlk, baby, giant, lo, b);
-    ctx.add(&lo_val, &hi_term)
+    let lo_val = ps_recurse(ctx, rlk, baby, giant, lo, b)?;
+    Ok(ctx.add(&lo_val, &hi_term))
 }
 
 /// Validates every structural and RNS dimension invariant of a [`DetectionKey`] before FHE ops.
@@ -3511,7 +3509,7 @@ fn eval_clue_indicator(
         let dot = ctx.galois_trace(&dot_packed, &dk.galois_keys)?;
         let diff = ctx.sub_from_plain_scalar(clue.b[j] as u64, &dot);
         let y = ctx.try_mul_ct(&diff, &diff, &dk.rlk)?;
-        let p_val = eval_poly_paterson_stockmeyer(ctx, &dk.rlk, &y, even_poly);
+        let p_val = eval_poly_paterson_stockmeyer(ctx, &dk.rlk, &y, even_poly)?;
         lane_bits.push(p_val);
     }
 
@@ -3528,7 +3526,9 @@ fn eval_clue_indicator(
         }
         lane_bits = next;
     }
-    Ok(lane_bits.pop().expect("ell >= 1"))
+    lane_bits
+        .pop()
+        .ok_or(OmrError::DimensionMismatch("pvw_ell must be >= 1"))
 }
 
 // ============================================================================================== //
@@ -4649,7 +4649,7 @@ mod tests {
 
             let ct_x = ctx.encrypt_scalar_from_seed(&pk, x, [x as u8; 32]);
             let ct_y = ctx.mul_ct(&ct_x, &ct_x, &rlk);
-            let ct_p = eval_poly_paterson_stockmeyer(&ctx, &rlk, &ct_y, &poly);
+            let ct_p = eval_poly_paterson_stockmeyer(&ctx, &rlk, &ct_y, &poly).unwrap();
             assert_eq!(
                 ctx.decrypt_scalar(&sk, &ct_p),
                 expected,
@@ -5634,7 +5634,7 @@ mod tests {
 
         let even_poly = range_indicator_even_poly(t, prod.r_max);
         let y = ctx.try_mul_ct(&diff, &diff, &rlk).unwrap();
-        let lane_bit = eval_poly_paterson_stockmeyer(&ctx, &rlk, &y, &even_poly);
+        let lane_bit = eval_poly_paterson_stockmeyer(&ctx, &rlk, &y, &even_poly).unwrap();
         assert_eq!(ctx.decrypt_scalar(&bfv_sk, &lane_bit), 1);
 
         // Depth-11 (`PRODUCTION`, `ell = 8`: 3 product-tree levels) and Depth-12

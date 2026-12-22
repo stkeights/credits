@@ -255,16 +255,21 @@ impl InnerProductProof {
     /// Recursive `O(log2 n)` prover for `P = <a, G> + <b, H> + <a, b> * U` accelerated via Straus MSM.
     ///
     /// Absorbs `(n, transcript_seed, P, U, G, H)` into the Fiat-Shamir transcript prior to round 0.
+    /// Returns `None` if `a.len()` is not a non-zero power of two or any vector length mismatches.
     pub fn prove(
         g: Vec<EdwardsPoint>,
         h: Vec<EdwardsPoint>,
         u_pt: &EdwardsPoint,
-        a: Vec<Scalar>,
-        b: Vec<Scalar>,
+        mut a: Vec<Scalar>,
+        mut b: Vec<Scalar>,
         transcript_seed: [u8; 32],
-    ) -> Self {
+    ) -> Option<Self> {
         let n = a.len();
-        assert!(n.is_power_of_two() && g.len() == n && h.len() == n && b.len() == n);
+        if !n.is_power_of_two() || g.len() != n || h.len() != n || b.len() != n {
+            zeroize_scalars(&mut a);
+            zeroize_scalars(&mut b);
+            return None;
+        }
 
         let mut ab = inner_product(&a, &b);
         let mut p_terms = Vec::with_capacity(2 * n + 1);
@@ -293,9 +298,13 @@ impl InnerProductProof {
         mut a: Vec<Scalar>,
         mut b: Vec<Scalar>,
         mut transcript_seed: [u8; 32],
-    ) -> Self {
+    ) -> Option<Self> {
         let mut n = a.len();
-        assert!(n.is_power_of_two() && g.len() == n && h.len() == n && b.len() == n);
+        if !n.is_power_of_two() || g.len() != n || h.len() != n || b.len() != n {
+            zeroize_scalars(&mut a);
+            zeroize_scalars(&mut b);
+            return None;
+        }
 
         let rounds = n.trailing_zeros() as usize;
         let mut l_vec = Vec::with_capacity(rounds);
@@ -347,7 +356,11 @@ impl InnerProductProof {
                 u_chal = Scalar::from_u64(1);
             }
             transcript_seed = u_chal.0;
-            let u_inv = u_chal.invert().expect("non-zero Fiat-Shamir challenge");
+            let Some(u_inv) = u_chal.invert() else {
+                zeroize_scalars(&mut a);
+                zeroize_scalars(&mut b);
+                return None;
+            };
 
             let mut next_a = Vec::with_capacity(half);
             let mut next_b = Vec::with_capacity(half);
@@ -380,15 +393,16 @@ impl InnerProductProof {
         let final_b = b[0];
         zeroize_scalars(&mut a);
         zeroize_scalars(&mut b);
-        Self {
+        Some(Self {
             l_vec,
             r_vec,
             a: final_a,
             b: final_b,
-        }
+        })
     }
 
     /// Standalone verifier checking `P + sum(u_j^2 L_j + u_j^-2 R_j) == a*G_final + b*H_final + (a*b)*U`.
+    #[must_use]
     pub fn verify(
         &self,
         g: &[EdwardsPoint],
@@ -557,7 +571,14 @@ fn prove_ipa_deferred(
     y_inv: Scalar,
     l_eval: &[Scalar],
     r_eval: &[Scalar],
-) -> InnerProductProof {
+) -> Option<InnerProductProof> {
+    if !bit_width.is_power_of_two()
+        || bit_width > MAX_BP_BITS
+        || l_eval.len() < bit_width
+        || r_eval.len() < bit_width
+    {
+        return None;
+    }
     let rounds = bit_width.trailing_zeros() as usize;
     let mut l_vec = Vec::with_capacity(rounds);
     let mut r_vec = Vec::with_capacity(rounds);
@@ -628,7 +649,11 @@ fn prove_ipa_deferred(
             u_chal = one;
         }
         transcript_seed = u_chal.0;
-        let u_inv = u_chal.invert().expect("non-zero Fiat-Shamir challenge");
+        let Some(u_inv) = u_chal.invert() else {
+            zeroize_scalars(&mut a);
+            zeroize_scalars(&mut b);
+            return None;
+        };
 
         for i in 0..half {
             let al = a[i];
@@ -660,12 +685,12 @@ fn prove_ipa_deferred(
     let final_b = b[0];
     zeroize_scalars(&mut a);
     zeroize_scalars(&mut b);
-    InnerProductProof {
+    Some(InnerProductProof {
         l_vec,
         r_vec,
         a: final_a,
         b: final_b,
-    }
+    })
 }
 
 /// Logarithmic **Bulletproofs Range Proof** (`672 bytes` for `bit_width = 64`).
@@ -675,6 +700,25 @@ fn prove_ipa_deferred(
 /// Computationally binding ONLY under classical Curve25519 ECDLP. **FORBIDDEN** on post-quantum
 /// Layer-1 Mainnet consensus. Use [`Self::verify_in_domain`], [`Self::verify_for_chain`], or
 /// [`Self::verify_rejects_pq_l1_domain`] to enforce the runtime L1 domain fence.
+///
+/// # Examples
+///
+/// ```
+/// use xcr_bulletproofs::{BULLETPROOF_64_BYTES, BulletproofRange64};
+/// use xcr_crypto::Scalar;
+/// use xcr_primitives::Amount;
+///
+/// let (commit, proof) =
+///     BulletproofRange64::prove(Amount::from_bits(42_000), Scalar::from_u64(9), 64, &[0x11; 32])
+///         .unwrap();
+/// let wire = proof.to_bytes();
+/// assert_eq!(wire.len(), BULLETPROOF_64_BYTES);
+/// let decoded = BulletproofRange64::from_bytes(&wire, 64).unwrap();
+/// assert_eq!(
+///     decoded.verify_in_domain(&commit, 64, "xcr.classical.ui.receipt.v1"),
+///     Ok(true),
+/// );
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BulletproofRange64 {
     pub a_commit: [u8; 32],
@@ -880,7 +924,7 @@ impl BulletproofRange64 {
             w_chal = one;
         }
 
-        let y_inv = y.invert().expect("non-zero y");
+        let y_inv = y.invert()?;
         let ipa = prove_ipa_deferred(
             #[cfg(feature = "std")]
             gens,
@@ -891,7 +935,7 @@ impl BulletproofRange64 {
             y_inv,
             &secrets.l_eval[..bit_width],
             &secrets.r_eval[..bit_width],
-        );
+        )?;
         drop(secrets);
 
         Some((
@@ -911,6 +955,7 @@ impl BulletproofRange64 {
 
     /// Single-MSM Bulletproof verifier (`Bünz et al. Section 3.1/4.2`) using cached generator tables,
     /// stack buffers, single Montgomery batch inversion, and zero-inversion complement weights (`s_i^-1 == s_{(n-1)^i}`).
+    #[must_use]
     pub fn verify(&self, v_commit: &PedersenCommitment, bit_width: usize) -> bool {
         if !bit_width.is_power_of_two() || !(8..=MAX_BP_BITS).contains(&bit_width) {
             return false;
@@ -1110,6 +1155,7 @@ impl BulletproofRange64 {
     /// Randomized Multi-Proof Batch Verifier (`Bünz et al. Section 4.3`):
     /// Collapses `M` independent Bulletproofs into a **single** 131-generator fixed MSM + shared 256-doubling pass
     /// and a **single** Montgomery `Scalar::batch_invert` across all `M * (1 + log2(n))` challenges!
+    #[must_use]
     pub fn verify_batch(
         items: &[(&PedersenCommitment, &Self)],
         bit_width: usize,
@@ -1162,13 +1208,12 @@ impl BulletproofRange64 {
         // digest so per-proof weights `z_k` (`alpha_k`, `beta_k`) bind every proof element.
         let mut v_bytes_list = Vec::with_capacity(items.len());
         let mut proof_digests = Vec::with_capacity(items.len());
+        let Ok(items_len_u32) = u32::try_from(items.len()) else {
+            return false;
+        };
         let mut batch_digest = domain_hash(
             "XCR.BP.BATCH_INIT.V2",
-            &[
-                batch_entropy,
-                &width_byte,
-                &(items.len() as u32).to_le_bytes(),
-            ],
+            &[batch_entropy, &width_byte, &items_len_u32.to_le_bytes()],
         )
         .0;
         for (idx, &(v_commit, proof)) in items.iter().enumerate() {
@@ -1440,30 +1485,31 @@ impl BulletproofRange64 {
             return None;
         }
         let mut pos = 0usize;
-        let mut next32 = || -> [u8; 32] {
-            let arr: [u8; 32] = bytes[pos..pos + 32].try_into().unwrap();
-            pos += 32;
-            arr
+        let mut next32 = || -> Option<[u8; 32]> {
+            let end = pos.checked_add(32)?;
+            let arr: [u8; 32] = bytes.get(pos..end)?.try_into().ok()?;
+            pos = end;
+            Some(arr)
         };
 
-        let a_commit = next32();
-        let s_commit = next32();
-        let t1_commit = next32();
-        let t2_commit = next32();
-        let tau_x = Scalar::from_canonical_bytes(&next32())?;
-        let mu = Scalar::from_canonical_bytes(&next32())?;
-        let t_hat = Scalar::from_canonical_bytes(&next32())?;
+        let a_commit = next32()?;
+        let s_commit = next32()?;
+        let t1_commit = next32()?;
+        let t2_commit = next32()?;
+        let tau_x = Scalar::from_canonical_bytes(&next32()?)?;
+        let mu = Scalar::from_canonical_bytes(&next32()?)?;
+        let t_hat = Scalar::from_canonical_bytes(&next32()?)?;
 
         let mut l_vec = Vec::with_capacity(rounds);
         for _ in 0..rounds {
-            l_vec.push(next32());
+            l_vec.push(next32()?);
         }
         let mut r_vec = Vec::with_capacity(rounds);
         for _ in 0..rounds {
-            r_vec.push(next32());
+            r_vec.push(next32()?);
         }
-        let a = Scalar::from_canonical_bytes(&next32())?;
-        let b = Scalar::from_canonical_bytes(&next32())?;
+        let a = Scalar::from_canonical_bytes(&next32()?)?;
+        let b = Scalar::from_canonical_bytes(&next32()?)?;
 
         Some(Self {
             a_commit,
@@ -1503,6 +1549,7 @@ impl BulletproofRange64 {
 
     /// Fail-closed boolean verification under a caller-supplied domain string (`[M-04]`):
     /// always returns `false` on any Mainnet / PQ-L1 / consensus domain.
+    #[must_use]
     pub fn verify_rejects_pq_l1_domain(
         &self,
         v_commit: &PedersenCommitment,
@@ -1789,7 +1836,8 @@ mod tests {
             l_eval,
             r_eval,
             w_chal.0,
-        );
+        )
+        .expect("reference IPA proof");
         let bp = BulletproofRange64 {
             a_commit,
             s_commit,
@@ -1869,8 +1917,44 @@ mod tests {
             a_vec,
             b_vec,
             [0x19; 32],
-        );
+        )
+        .expect("valid IPA proof");
         assert!(ipa_pf.verify(&gens.g_vec[..4], &h_slice, &u_pt, &p_pt, [0x19; 32]));
+
+        // Non-power-of-two / mismatched / empty IPA prover inputs return None without panicking:
+        assert!(
+            InnerProductProof::prove(
+                Vec::new(),
+                Vec::new(),
+                &u_pt,
+                Vec::new(),
+                Vec::new(),
+                [0; 32]
+            )
+            .is_none()
+        );
+        assert!(
+            InnerProductProof::prove(
+                gens.g_vec[..3].to_vec(),
+                h_slice[..3].to_vec(),
+                &u_pt,
+                vec![Scalar::from_u64(1); 3],
+                vec![Scalar::from_u64(2); 3],
+                [0; 32],
+            )
+            .is_none()
+        );
+        assert!(
+            InnerProductProof::prove(
+                gens.g_vec[..4].to_vec(),
+                h_slice[..2].to_vec(),
+                &u_pt,
+                vec![Scalar::from_u64(1); 4],
+                vec![Scalar::from_u64(2); 4],
+                [0; 32],
+            )
+            .is_none()
+        );
 
         // Wrong commitment (`+1 bit`) must be rejected by both polynomial and IPA checks:
         let tampered_commit =
@@ -2054,7 +2138,8 @@ mod tests {
                 y.invert().unwrap(),
                 &l_eval,
                 &r_eval,
-            );
+            )
+            .unwrap();
             forged_opt = Some(BulletproofRange64 {
                 a_commit,
                 s_commit,
@@ -2383,7 +2468,8 @@ mod tests {
             honest_p = honest_p + (a_vec[i] * &g[i]) + (b_vec[i] * &h[i]);
         }
         let honest_pf =
-            InnerProductProof::prove(g.clone(), h.clone(), &u_pt, a_vec, b_vec, static_seed);
+            InnerProductProof::prove(g.clone(), h.clone(), &u_pt, a_vec, b_vec, static_seed)
+                .unwrap();
         assert!(honest_pf.verify(&g, &h, &u_pt, &honest_p, static_seed));
 
         // Swapping generator order or perturbing U must fail even if P is recomputed accordingly:
