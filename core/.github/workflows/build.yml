@@ -196,11 +196,9 @@ jobs:
         run: |
           set -euo pipefail
           IS_MAINNET_TAG=0
-          shopt -s nocasematch
           if [[ "${GITHUB_REF:-}" == refs/tags/v* ]] && ! [[ "${GITHUB_REF_NAME:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-testnet([.-][0-9A-Za-z]+)?$ ]]; then
             IS_MAINNET_TAG=1
           fi
-          shopt -u nocasematch
           echo "Release ref=${GITHUB_REF:-<none>} is_mainnet_release_tag=${IS_MAINNET_TAG}"
 
           GATE_DIR="${RUNNER_TEMP}/mainnet-readiness-gate"
@@ -244,7 +242,7 @@ jobs:
           from pathlib import Path
 
           proto = Path(sys.argv[1])
-          wire = (proto / "crates/messages/xcr-wire-protocol/src/release_wire.rs").read_text(encoding="utf-8")
+          wire = (proto / "crates/messages/xcr-wire-protocol/src/release_wire/authority.rs").read_text(encoding="utf-8")
           btc = (proto / "crates/consensus/xcr-consensus/src/btc_genesis.rs").read_text(encoding="utf-8")
 
           errors = []
@@ -673,11 +671,9 @@ jobs:
           mkdir -p bin
           cp unsigned/xcr-console.exe bin/xcr-console.exe
           IS_TESTNET_OR_DISPATCH=0
-          shopt -s nocasematch
           if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] || [[ "${GITHUB_REF_NAME:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-testnet([.-][0-9A-Za-z]+)?$ ]]; then
             IS_TESTNET_OR_DISPATCH=1
           fi
-          shopt -u nocasematch
           if [ -n "$ACCOUNT" ]; then
             echo "sign=true" >> "$GITHUB_OUTPUT"
           elif [ "$IS_TESTNET_OR_DISPATCH" -eq 1 ]; then
@@ -776,13 +772,11 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          shopt -s nocasematch
           if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-testnet([.-][0-9A-Za-z]+)?$ ]]; then
             channel="testnet"
           else
             channel="mainnet"
           fi
-          shopt -u nocasematch
 
           cd dist
           for f in \

@@ -36,21 +36,21 @@ xcr-console-wallet = { path = "crates/xcr-console-wallet" }
 xcr-console-ui = { path = "crates/xcr-console-ui" }
 
 # Protocol and core crates live in the canonical xcr-protocol and xcr-core repositories.
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
-xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
-xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
-xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
-xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "e718278ab7ec546d856034662a823fb676477622" }
-xcr-crypto-simd = { git = "https://github.com/xcr-org/xcr-core.git", rev = "7462c5429197c0bba08f112042b4f8eb0e80cf09" }
-xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "7462c5429197c0bba08f112042b4f8eb0e80cf09" }
-xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "7462c5429197c0bba08f112042b4f8eb0e80cf09" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "7462c5429197c0bba08f112042b4f8eb0e80cf09" }
-xcr-wal-store = { git = "https://github.com/xcr-org/xcr-core.git", rev = "7462c5429197c0bba08f112042b4f8eb0e80cf09" }
-xcr-gpu-sys = { git = "https://github.com/xcr-org/xcr-core.git", rev = "7462c5429197c0bba08f112042b4f8eb0e80cf09" }
-xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "7462c5429197c0bba08f112042b4f8eb0e80cf09" }
-xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", rev = "7462c5429197c0bba08f112042b4f8eb0e80cf09" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "ca8af31caf827826f6ca217a0fb33560e6c1d6ff" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "ca8af31caf827826f6ca217a0fb33560e6c1d6ff" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "ca8af31caf827826f6ca217a0fb33560e6c1d6ff" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "ca8af31caf827826f6ca217a0fb33560e6c1d6ff" }
+xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "ca8af31caf827826f6ca217a0fb33560e6c1d6ff" }
+xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "ca8af31caf827826f6ca217a0fb33560e6c1d6ff" }
+xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "ca8af31caf827826f6ca217a0fb33560e6c1d6ff" }
+xcr-crypto-simd = { git = "https://github.com/xcr-org/xcr-core.git", rev = "82c89f39541244c67618d46b26b41f93b31b4d47" }
+xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "82c89f39541244c67618d46b26b41f93b31b4d47" }
+xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "82c89f39541244c67618d46b26b41f93b31b4d47" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "82c89f39541244c67618d46b26b41f93b31b4d47" }
+xcr-wal-store = { git = "https://github.com/xcr-org/xcr-core.git", rev = "82c89f39541244c67618d46b26b41f93b31b4d47" }
+xcr-gpu-sys = { git = "https://github.com/xcr-org/xcr-core.git", rev = "82c89f39541244c67618d46b26b41f93b31b4d47" }
+xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "82c89f39541244c67618d46b26b41f93b31b4d47" }
+xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", rev = "82c89f39541244c67618d46b26b41f93b31b4d47" }
 
 # Optimize finite-field, Curve25519, ML-DSA/ML-KEM, and Bulletproof math in dev/test builds
 # so cryptographic stack frames stay compact and unit tests finish in seconds.
