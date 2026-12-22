@@ -49,6 +49,23 @@
 //! - [`gallery`]: every component on one page; `tests/snapshots/gallery_*.png` are its renders
 //!   and `cargo run -p xcr-ui --example gallery` opens it.
 //!
+//! # Examples
+//!
+//! Build a [`Theme`] from light/dark tokens, split an address into visual groups, and strip
+//! BiDi/zero-width spoofing characters from untrusted display text:
+//!
+//! ```
+//! use xcr_ui::{Density, Palette, Theme, address_chunks, sanitize_display};
+//!
+//! let theme = Theme::new(Palette::light(), Density::Desktop);
+//! assert!(!theme.density.is_touch());
+//! assert_eq!(
+//!     address_chunks("address:abcd1234ef56"),
+//!     ("address:", vec!["abcd", "1234", "ef56"])
+//! );
+//! assert_eq!(sanitize_display("Alice\u{202E}\u{200B}Bob"), "AliceBob");
+//! ```
+//!
 //! # Post-Launch Change Impact: `[SAFE-LOCAL]`
 //!
 //! Pure egui design system (tokens, typography, icons, components, brand drawing); no consensus,

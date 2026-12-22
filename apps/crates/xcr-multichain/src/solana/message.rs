@@ -55,6 +55,7 @@ pub const MAX_TRANSACTION_SIZE: usize = 1232;
 pub type Blockhash = [u8; 32];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TxError {
     /// More than 256 accounts; instructions refer to accounts by one byte.
     TooManyAccounts,
@@ -128,21 +129,31 @@ impl Message {
             return Err(TxError::TooManyAccounts);
         }
 
-        let index = |key: &Pubkey| {
-            account_keys
+        let index = |key: &Pubkey| -> Result<u8, TxError> {
+            let pos = account_keys
                 .iter()
                 .position(|k| k == key)
-                .expect("every account was collected above") as u8
+                .ok_or(TxError::TooManyAccounts)?;
+            u8::try_from(pos).map_err(|_| TxError::TooManyAccounts)
         };
-        let instructions: Vec<CompiledInstruction> = instructions
-            .iter()
-            .map(|ix| CompiledInstruction {
-                program_index: index(&ix.program_id),
-                account_indexes: ix.accounts.iter().map(|m| index(&m.pubkey)).collect(),
+        let mut compiled = Vec::with_capacity(instructions.len());
+        for ix in instructions {
+            let program_index = index(&ix.program_id)?;
+            let mut account_indexes = Vec::with_capacity(ix.accounts.len());
+            for meta in &ix.accounts {
+                account_indexes.push(index(&meta.pubkey)?);
+            }
+            compiled.push(CompiledInstruction {
+                program_index,
+                account_indexes,
                 data: ix.data.clone(),
-            })
-            .collect();
+            });
+        }
+        let instructions = compiled;
 
+        if u16::try_from(instructions.len()).is_err() {
+            return Err(TxError::TooLarge);
+        }
         for ix in &instructions {
             if u16::try_from(ix.account_indexes.len()).is_err()
                 || ix.data.len() > MAX_TRANSACTION_SIZE
@@ -165,35 +176,41 @@ impl Message {
         &self.account_keys[..self.num_required_signatures as usize]
     }
 
-    /// The bytes that are signed.
-    pub fn serialize(&self) -> Vec<u8> {
+    /// The bytes that are signed, failing with [`TxError::TooLarge`] if any vector length
+    /// exceeds Solana's `u16` compact-array bound.
+    pub fn try_serialize(&self) -> Result<Vec<u8>, TxError> {
         let mut out = vec![
             self.num_required_signatures,
             self.num_readonly_signed,
             self.num_readonly_unsigned,
         ];
-        push_compact_u16(&mut out, self.account_keys.len());
+        push_compact_u16(&mut out, self.account_keys.len())?;
         for key in &self.account_keys {
             out.extend_from_slice(key);
         }
         out.extend_from_slice(&self.recent_blockhash);
-        push_compact_u16(&mut out, self.instructions.len());
+        push_compact_u16(&mut out, self.instructions.len())?;
         for ix in &self.instructions {
             out.push(ix.program_index);
-            push_compact_u16(&mut out, ix.account_indexes.len());
+            push_compact_u16(&mut out, ix.account_indexes.len())?;
             out.extend_from_slice(&ix.account_indexes);
-            push_compact_u16(&mut out, ix.data.len());
+            push_compact_u16(&mut out, ix.data.len())?;
             out.extend_from_slice(&ix.data);
         }
-        out
+        Ok(out)
+    }
+
+    /// The bytes that are signed.
+    pub fn serialize(&self) -> Vec<u8> {
+        self.try_serialize().unwrap_or_default()
     }
 
     /// Signs with `keys`, which must include a key for every required signer; order does not
     /// matter and extra keys are ignored.
     pub fn sign(&self, keys: &[&SigningKey]) -> Result<SignedTransaction, TxError> {
-        let message = self.serialize();
+        let message = self.try_serialize()?;
         let mut bytes = Vec::with_capacity(1 + 64 * self.signers().len() + message.len());
-        push_compact_u16(&mut bytes, self.signers().len());
+        push_compact_u16(&mut bytes, self.signers().len())?;
         let mut first = [0u8; 64];
         for (i, signer) in self.signers().iter().enumerate() {
             let key = keys
@@ -240,14 +257,14 @@ impl SignedTransaction {
 
 /// Solana's variable-length count: seven bits a byte, low bits first, high bit set on every
 /// byte but the last.
-fn push_compact_u16(out: &mut Vec<u8>, len: usize) {
-    let mut rem = u16::try_from(len).expect("compact-u16 count exceeds u16::MAX");
+fn push_compact_u16(out: &mut Vec<u8>, len: usize) -> Result<(), TxError> {
+    let mut rem = u16::try_from(len).map_err(|_| TxError::TooLarge)?;
     loop {
         let byte = (rem & 0x7f) as u8;
         rem >>= 7;
         if rem == 0 {
             out.push(byte);
-            return;
+            return Ok(());
         }
         out.push(byte | 0x80);
     }
@@ -260,7 +277,7 @@ mod tests {
 
     fn compact(len: usize) -> Vec<u8> {
         let mut out = Vec::new();
-        push_compact_u16(&mut out, len);
+        push_compact_u16(&mut out, len).unwrap();
         out
     }
 
@@ -274,6 +291,11 @@ mod tests {
         assert_eq!(compact(0x100), [0x80, 0x02]);
         assert_eq!(compact(0x7fff), [0xff, 0xff, 0x01]);
         assert_eq!(compact(0xffff), [0xff, 0xff, 0x03]);
+        let mut out = Vec::new();
+        assert_eq!(
+            push_compact_u16(&mut out, usize::from(u16::MAX) + 1),
+            Err(TxError::TooLarge)
+        );
     }
 
     #[test]

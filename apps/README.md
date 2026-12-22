@@ -18,13 +18,20 @@ You need Rust 1.100.0 or later (see `rust-toolchain.toml`). On Linux, also insta
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features
+cargo test --workspace --all-features
 
-# Check dependencies for known vulnerabilities, banned crates and unknown sources (deny.toml)
-cargo deny check advisories bans sources
+# Check dependencies for known vulnerabilities, banned crates, licences and unknown sources (deny.toml)
+cargo deny check advisories bans licenses sources
 ```
 
-`.github/workflows/ci.yml` runs these checks on Linux, Windows and macOS.
+`.github/workflows/ci.yml` runs these checks on Linux, Windows and macOS, alongside a weekly scheduled CVE sweep and an informational `cargo-geiger` unsafe census.
+
+## Security & audit posture
+
+- **Memory safety & panic hygiene:** Both `xcr-ui` and `xcr-multichain` enforce `#![forbid(unsafe_code)]`, `overflow-checks = true` in release profiles, and workspace-wide Clippy `unwrap_used` / `expect_used` / `panic` denial in production code.
+- **Single TLS provider:** `xcr-multichain` configures `ureq` with `rustls-no-provider` + `rustls` (`ring`) and Mozilla roots, banning duplicate C/asm TLS stacks (`aws-lc-rs`, `aws-lc-sys`, `openssl`, `native-tls`) in `deny.toml`.
+- **Audit status:** No independent third-party security audit of `xcr-ui` or `xcr-multichain` has been completed prior to Mainnet launch; automated verification suites and CI supply-chain checks must not be treated as a completed third-party audit. See the canonical [Credits Security Guide (`SECURITY.md`)](https://github.com/xcr-org/.github/blob/main/docs/SECURITY.md) for the full threat model, zeroization limits, and disclosure policy.
 
 ## Use
 

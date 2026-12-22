@@ -41,6 +41,7 @@ use crate::{Icon, IconStyle, Palette, TextRole, Tone, Weight, lerp, radius, spac
 
 /// What sits at the start of a row.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Avatar {
     /// An icon on a soft tile of its tone.
     Icon(Icon, Tone),
@@ -349,6 +350,7 @@ impl<'a> ListRow<'a> {
 
 /// What an activity row is about; sets its icon and tone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ActivityKind {
     Received,
     Sent,

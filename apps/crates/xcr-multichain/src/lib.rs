@@ -35,6 +35,29 @@
 //! Self-custody keys, addresses and transaction signing for Bitcoin and Litecoin, derived on
 //! the device from a Credits wallet's master seed. Staging chain engines (`evm`, `solana`,
 //! `xrpl`) live behind Cargo feature gates and are not compiled into shipping builds.
+//!
+//! # Examples
+//!
+//! Format and parse external-asset units, and validate endpoint URLs before any HTTP call:
+//!
+//! ```
+//! use xcr_multichain::{format_units, parse_units};
+//! use xcr_multichain::net::transport::url_is_allowed;
+//! use xcr_multichain::scan::{Scanned, classify};
+//! use xcr_multichain::Network;
+//!
+//! assert_eq!(parse_units("0.015", 8), Some(1_500_000));
+//! assert_eq!(format_units(1_500_000, 8), "0.015");
+//! assert!(url_is_allowed("https://mempool.space/api"));
+//! assert!(!url_is_allowed("http://169.254.169.254/latest/meta-data/"));
+//!
+//! match classify("bitcoin:bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4?amount=0.1", Network::Mainnet) {
+//!     Scanned::Payment(req) => assert_eq!(req.amount, Some(10_000_000)),
+//!     other => panic!("expected Bitcoin payment request, got {other:?}"),
+//! }
+//! ```
+
+#![forbid(unsafe_code)]
 
 pub mod asset;
 pub mod base58;

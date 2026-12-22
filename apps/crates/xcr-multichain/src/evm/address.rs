@@ -41,6 +41,7 @@ use crate::hex;
 pub type Address = [u8; 20];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AddressError {
     /// Not `0x` followed by 40 hex digits.
     Malformed,

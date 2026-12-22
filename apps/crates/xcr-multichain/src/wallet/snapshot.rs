@@ -71,6 +71,7 @@ pub struct UtxoAccount {
 
 /// How far to look for a Bitcoin or Litecoin account's addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ScanDepth {
     /// Up to twenty unused addresses past the last used one, on both branches: finds
     /// everything, including coins received through another wallet using the same keys. For
@@ -170,7 +171,7 @@ pub(crate) fn refresh_with_cancel(
         ChainId::Ethereum | ChainId::Base | ChainId::Arbitrum => {
             let chain_id = chain
                 .evm_chain_id(ctx.network)
-                .expect("an EVM chain has a chain id");
+                .ok_or_else(|| NetError::BadReply("missing EVM chain id".into()))?;
             let client = EvmClient {
                 transport: ctx.transport,
                 urls: ctx.urls(chain),
@@ -183,7 +184,7 @@ pub(crate) fn refresh_with_cancel(
                 let contract = token
                     .token_id(ctx.network)
                     .and_then(|id| evm::address::parse(id).ok())
-                    .expect("registry contracts are valid");
+                    .ok_or_else(|| NetError::BadReply("invalid token contract".into()))?;
                 snapshot
                     .balances
                     .push((token, client.token_balance(&contract, &me)?));
@@ -204,7 +205,7 @@ pub(crate) fn refresh_with_cancel(
                 let mint = token
                     .token_id(ctx.network)
                     .and_then(solana::address::parse)
-                    .expect("registry mints are valid");
+                    .ok_or_else(|| NetError::BadReply("invalid token mint".into()))?;
                 let account = associated_token_address(&me, &mint)
                     .ok_or_else(|| NetError::BadReply("no token account address".into()))?
                     .0;

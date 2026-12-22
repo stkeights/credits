@@ -108,9 +108,9 @@ impl EvmClient<'_> {
         if word[..16].iter().any(|&b| b != 0) {
             return Err(NetError::BadReply("balance out of range".into()));
         }
-        Ok(u128::from_be_bytes(
-            word[16..].try_into().expect("16 bytes"),
-        ))
+        let mut lo = [0u8; 16];
+        lo.copy_from_slice(&word[16..]);
+        Ok(u128::from_be_bytes(lo))
     }
 
     /// The token contract's own EIP-712 domain separator, to compare before signing a gasless
@@ -195,7 +195,8 @@ impl EvmClient<'_> {
             "method": "eth_sendRawTransaction",
             "params": [format!("0x{}", hex::encode(raw))],
         });
-        let body = serde_json::to_vec(&payload).expect("JSON values always serialise");
+        let body = serde_json::to_vec(&payload)
+            .map_err(|e| NetError::BadReply(format!("encode request: {e}")))?;
         super::jsonrpc::with_fallback(&self.urls, |url| {
             let reply_bytes = self.transport.post(url, "application/json", &body)?;
             let mut value: Value = serde_json::from_slice(&reply_bytes)

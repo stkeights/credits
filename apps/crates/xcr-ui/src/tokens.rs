@@ -522,6 +522,7 @@ impl Palette {
 
 /// The meaning of a status colour. Status always pairs colour with an icon and a word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Tone {
     Neutral,
     Info,
@@ -603,6 +604,7 @@ pub mod motion {
 /// Phone or desktop metrics. Components take a `Density` because §4 and §6 give different
 /// heights for a thumb and a pointer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Density {
     /// Touch (phone): 48 pt targets, Title 2 screen titles, 24 px icons.
     #[default]

@@ -488,6 +488,10 @@ fn is_unsafe_display_char(c: char) -> bool {
 
 /// Strips BiDi overrides (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+061C`, `U+200E..=U+200F`),
 /// zero-width/invisible formatting characters, and control characters from UI text.
+///
+/// ```
+/// assert_eq!(xcr_ui::sanitize_display("pay\u{202E}\u{200B}\x07now"), "paynow");
+/// ```
 pub fn sanitize_display(text: &str) -> String {
     text.chars()
         .filter(|&c| !is_unsafe_display_char(c))

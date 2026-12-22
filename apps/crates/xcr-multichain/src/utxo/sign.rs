@@ -45,6 +45,7 @@ use crate::hash::{hash160, sha256d};
 pub const SIGHASH_ALL: u8 = 0x01;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SignError {
     /// No such input.
     InputOutOfRange,

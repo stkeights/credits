@@ -46,12 +46,14 @@
 /// Which set of networks the wallet is on. Follows the Credits network in use: mainnet with
 /// Credits mainnet, public test networks with the practice network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum Network {
     Mainnet,
     Practice,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum ChainId {
     Bitcoin,
     Litecoin,
@@ -193,6 +195,7 @@ impl ChainId {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum ExternalAsset {
     Btc,
     Ltc,

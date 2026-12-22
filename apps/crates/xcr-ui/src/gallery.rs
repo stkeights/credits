@@ -74,6 +74,7 @@ impl Default for GalleryState {
 
 /// Which part of the gallery to draw. The phone page is long, so its snapshots come in halves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Part {
     #[default]
     All,

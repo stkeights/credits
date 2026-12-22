@@ -73,6 +73,7 @@ pub const MAX_ENTRIES: usize = 100_000;
 const MAX_TEXT: usize = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum EntryKind {
     Sent,
     Received,
@@ -163,6 +164,7 @@ pub struct LedgerEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LedgerError {
     /// The file is not a history file, is damaged, or belongs to another wallet.
     Unreadable,

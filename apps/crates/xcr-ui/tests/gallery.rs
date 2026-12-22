@@ -62,6 +62,7 @@ fn harness(density: Density, dark: bool, part: Part, render: bool) -> Harness<'s
     let (width, ppp) = match density {
         Density::Phone | Density::Touch => (390.0, 1.5),
         Density::Desktop | Density::Comfortable | Density::Compact => (1180.0, 1.0),
+        _ => (1180.0, 1.0),
     };
     let mut builder = Harness::builder()
         .with_size(Vec2::new(width, 4000.0))

@@ -47,6 +47,8 @@
 //! by independent reference libraries, not by this crate: bip_utils (BIP-32, BIP-84, BIP-44,
 //! SLIP-0010, Base58) and xrpl-py (the XRP Ledger family seed and account).
 
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 #[cfg(any(feature = "solana", feature = "xrpl"))]
 use xcr_multichain::hd::SLIP10_ED25519_HMAC_KEY;
 use xcr_multichain::hd::{BIP32_HMAC_KEY, h};

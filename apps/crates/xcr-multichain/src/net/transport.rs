@@ -41,6 +41,7 @@ use std::time::Duration;
 pub const MAX_BODY_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NetError {
     /// The address is not `https://`, or is plain `http://` to somewhere other than this
     /// device or the local network.
@@ -89,6 +90,15 @@ pub trait Transport: Send + Sync {
 /// public host (never `localhost`, private/link-local/loopback IPs, IPv4-mapped IPv6, or `@`
 /// userinfo); plain HTTP is allowed only to `localhost` or private LAN addresses (excluding
 /// `169.254.0.0/16` and `fe80::/10` link-local metadata endpoints) for a home node.
+///
+/// ```
+/// use xcr_multichain::net::transport::url_is_allowed;
+///
+/// assert!(url_is_allowed("https://mempool.space/api"));
+/// assert!(url_is_allowed("http://127.0.0.1:8332"));
+/// assert!(!url_is_allowed("http://mempool.space/api"));
+/// assert!(!url_is_allowed("https://169.254.169.254/latest/meta-data/"));
+/// ```
 pub fn url_is_allowed(url: &str) -> bool {
     if url.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'\\') {
         return false;
@@ -196,14 +206,26 @@ fn is_non_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
         || (ip.segments()[0] & 0xfe00) == 0xfc00
 }
 
-/// HTTPS through rustls, trusting the Mozilla root certificates.
+/// HTTPS through rustls with the `ring` crypto provider, trusting the Mozilla root certificates.
 pub struct HttpsTransport {
     agent: ureq::Agent,
 }
 
 impl HttpsTransport {
     pub fn new() -> Self {
+        // `rustls 0.23.48` marks the `ring` provider deprecated due to lack of PQ key exchange;
+        // this HTTPS transport only queries public external-chain RPC/Esplora/price endpoints and
+        // never carries wallet keys, and using `ring` eliminates the dual C/asm `aws-lc-sys`+`cmake`
+        // TLS stack.
+        #[allow(deprecated)]
+        let crypto = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let tls_config = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::Rustls)
+            .root_certs(ureq::tls::RootCerts::WebPki)
+            .unversioned_rustls_crypto_provider(crypto)
+            .build();
         let config = ureq::Agent::config_builder()
+            .tls_config(tls_config)
             .timeout_global(Some(Duration::from_secs(20)))
             .timeout_connect(Some(Duration::from_secs(8)))
             // Statuses are handled here, so a 429 can carry its Retry-After.
@@ -335,5 +357,17 @@ mod tests {
             t.post("http://example.com/", "text/plain", b"x"),
             Err(NetError::InsecureUrl)
         );
+    }
+
+    #[test]
+    fn ring_crypto_provider_builds_tls_client_config() {
+        #[allow(deprecated)]
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("ring provider supports TLS 1.2 and TLS 1.3")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        assert!(cfg.enable_sni);
     }
 }

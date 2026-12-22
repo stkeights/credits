@@ -46,6 +46,7 @@ pub const FAMILY_ICONS_FILL: &str = "phosphor-fill";
 
 /// Outline or filled. Phosphor uses the same codepoint for both; the font differs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum IconStyle {
     /// Everywhere by default.
     #[default]
@@ -70,6 +71,7 @@ macro_rules! icons {
     ($($(#[$doc:meta])* $variant:ident => $glyph:ident, $label:literal;)*) => {
         /// An icon from the Credits set.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
         pub enum Icon {
             $($(#[$doc])* $variant,)*
         }

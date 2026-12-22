@@ -111,6 +111,7 @@ impl<'a> Card<'a> {
 
 /// Which way a [`StatTile`]'s change went. The words say it too; colour is never alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Trend {
     Up,
     Down,

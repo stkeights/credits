@@ -137,6 +137,7 @@ pub const GAP_LIMIT: u32 = multichain_hd::GAP_LIMIT;
 
 /// Which side of a Bitcoin or Litecoin account an address is on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub enum Branch {
     /// Addresses given out to be paid.
     Receive = 0,

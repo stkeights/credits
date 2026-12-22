@@ -94,6 +94,38 @@ fn convert_bits(data: &[u8], from: u32, to: u32, pad: bool) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Encodes a 20-byte SegWit version 0 (P2WPKH) witness program as a Bech32 address.
+///
+/// A 20-byte program divides into 32 exact 5-bit groups with no padding, so encoding is
+/// infallible for every valid HRP.
+pub fn encode_segwit_v0_20(hrp: &str, program: &[u8; 20]) -> String {
+    let mut data = [0u8; 33];
+    data[0] = 0; // witness version 0
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut idx = 1;
+    for &byte in program {
+        acc = (acc << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            data[idx] = ((acc >> bits) & 31) as u8;
+            idx += 1;
+        }
+    }
+    let pm = polymod(hrp_expand(hrp).chain(data.iter().copied()).chain([0u8; 6])) ^ BECH32_CONST;
+    let mut out = String::with_capacity(hrp.len() + 1 + data.len() + 6);
+    out.push_str(hrp);
+    out.push('1');
+    for d in data {
+        out.push(CHARSET[d as usize] as char);
+    }
+    for i in 0..6 {
+        out.push(CHARSET[((pm >> (5 * (5 - i))) & 31) as usize] as char);
+    }
+    out
+}
+
 /// Encodes a witness program as an address: Bech32 for version 0, Bech32m for 1 to 16.
 pub fn encode_segwit(hrp: &str, version: u8, program: &[u8]) -> Option<String> {
     if !valid_program(version, program) {

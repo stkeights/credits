@@ -82,6 +82,7 @@ pub struct QuoteView {
 }
 
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub enum QuoteState {
     #[default]
     None,

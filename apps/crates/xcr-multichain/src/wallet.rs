@@ -77,6 +77,7 @@ impl Ctx<'_> {
 
 /// How much to send, in the asset's smallest units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Amount {
     Exact(u128),
     /// Everything that can be sent after the fee and any balance the chain makes an account
@@ -86,6 +87,7 @@ pub enum Amount {
 
 /// How soon the payment should confirm, where the chain lets the sender choose.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Speed {
     Slow,
     #[default]
@@ -124,6 +126,7 @@ impl SendRequest {
 
 /// Why a payment cannot be made, in terms the send screen can show.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SendError {
     /// The wallet does not hold this asset on this network.
     Unsupported,
@@ -263,6 +266,7 @@ pub struct Sent {
 
 /// What became of a broadcast payment.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Outcome {
     Pending,
     Confirmed,

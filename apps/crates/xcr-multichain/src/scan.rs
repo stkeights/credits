@@ -53,6 +53,7 @@ use crate::xrpl;
 
 /// What a scanned or pasted text is.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Scanned {
     /// A Credits address, handle, payment link or voucher: hand the text to the Credits flow
     /// unchanged.
@@ -176,7 +177,9 @@ fn is_bolt11(text: &str) -> bool {
 }
 
 fn utxo_link(chain: ChainId, text: &str, network: Network) -> Scanned {
-    let params = UtxoParams::for_chain(chain, network).expect("a UTXO chain");
+    let Some(params) = UtxoParams::for_chain(chain, network) else {
+        return unsupported_chain();
+    };
     match parse_bip21(&params, text) {
         Ok(uri) => match uri.address {
             Some(address) => Scanned::Payment(PaymentRequest {
@@ -358,7 +361,10 @@ fn solana_link(rest: &str, network: Network) -> Scanned {
         }
     }
     if let Some(text) = amount_text {
-        let decimals = request.asset.expect("set above").decimals();
+        let Some(asset) = request.asset else {
+            return Scanned::Unsupported("This payment link is damaged.".into());
+        };
+        let decimals = asset.decimals();
         match parse_units(&text, decimals) {
             Some(units) => request.amount = Some(units),
             None => {
@@ -466,7 +472,9 @@ fn bare_address(text: &str, network: Network) -> Scanned {
         };
     }
     for chain in [ChainId::Bitcoin, ChainId::Litecoin] {
-        let params = UtxoParams::for_chain(chain, network).expect("a UTXO chain");
+        let Some(params) = UtxoParams::for_chain(chain, network) else {
+            continue;
+        };
         // Bitcoin's and Litecoin's test networks share legacy address prefixes, so a bare
         // legacy test address is ambiguous; Bitcoin, first in the list, is assumed there.
         if utxo_address::script_for_address(&params, text).is_some() {

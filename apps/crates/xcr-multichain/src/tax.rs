@@ -42,6 +42,7 @@ use crate::ledger::LedgerEntry;
 
 /// The local clock a tax period and the local-date column are reckoned in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TaxClock {
     Utc,
     /// New South Wales, Victoria, Tasmania and the ACT: UTC+10, +11 in summer.
@@ -120,6 +121,7 @@ impl TaxClock {
 
 /// Which entries an export covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TaxPeriod {
     All,
     /// 1 January to 31 December of this year.

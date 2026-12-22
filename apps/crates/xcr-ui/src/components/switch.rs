@@ -194,7 +194,6 @@ impl<'a> Switch<'a> {
         let pal = &theme.pal;
         let title = self.label;
         let detail = self.detail;
-        let mut resp = None;
         let switch_reserve = if theme.phone() { 64.0 } else { 56.0 };
         ui.horizontal(|ui| {
             let text_w = (ui.available_width() - switch_reserve).max(80.0);
@@ -232,9 +231,10 @@ impl<'a> Switch<'a> {
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = space::XS;
-                resp = Some(self.show(ui, theme));
-            });
-        });
-        resp.expect("switch rendered")
+                self.show(ui, theme)
+            })
+            .inner
+        })
+        .inner
     }
 }

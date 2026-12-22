@@ -9,6 +9,12 @@ description = "Builds Credits Inter: Inter with its tabular figures (`tnum`) mad
 # Its own workspace: a one-off build tool, not part of the Credits build.
 [workspace]
 
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+overflow-checks = true
+
 [dependencies]
 read-fonts = "0.47"
 write-fonts = "0.56"

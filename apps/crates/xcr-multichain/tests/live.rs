@@ -99,7 +99,6 @@ fn every_default_server_answers_a_balance_read() {
                                     Err(e) => format!(" (single request: {e:?})"),
                                 }
                             }
-                            #[cfg(any(feature = "evm", feature = "solana", feature = "xrpl"))]
                             _ => String::new(),
                         };
                         println!("FAIL  {network:?} {chain:?} {url}: {e:?}{alive}");

@@ -77,6 +77,7 @@ pub struct SignedPayment {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BuildError {
     NoInputs,
     /// The selection's inputs do not add up to amount + change + fee.
@@ -193,6 +194,7 @@ pub fn build_and_sign(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BumpError {
     /// The new fee would not be enough for nodes to accept the replacement. It must be at
     /// least `minimum_fee`: the old fee plus the relay cost of the new transaction.

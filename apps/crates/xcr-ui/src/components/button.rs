@@ -44,6 +44,7 @@ use crate::{Icon, IconStyle, TextRole, Weight, lerp, motion, radius};
 
 /// How much a button asks for attention. One primary per screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ButtonKind {
     /// Filled with `primary`: the one main action.
     Primary,

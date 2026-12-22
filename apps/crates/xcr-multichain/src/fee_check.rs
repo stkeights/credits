@@ -37,6 +37,7 @@
 
 /// How a fee compares with the payment it carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FeeLevel {
     /// At most 1% of the payment.
     Fair,

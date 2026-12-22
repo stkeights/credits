@@ -51,6 +51,7 @@ const DEVNET_GENESIS: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
 
 /// What became of a submitted transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TxOutcome {
     /// Not seen, or seen but not yet confirmed by a supermajority.
     Pending,

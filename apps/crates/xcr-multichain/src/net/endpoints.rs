@@ -87,6 +87,7 @@ pub fn defaults(chain: ChainId, network: Network) -> &'static [&'static str] {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EndpointError {
     /// Not `https://`, and not plain HTTP to this device or the local network.
     Insecure,

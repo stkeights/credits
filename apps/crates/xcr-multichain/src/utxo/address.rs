@@ -44,8 +44,7 @@ use crate::hash::hash160;
 
 /// The native-SegWit (P2WPKH) address of a compressed public key.
 pub fn p2wpkh_address(params: &UtxoParams, public_key: &[u8; 33]) -> String {
-    bech32::encode_segwit(params.bech32_hrp, 0, &hash160(public_key))
-        .expect("a 20-byte version 0 program is always valid")
+    bech32::encode_segwit_v0_20(params.bech32_hrp, &hash160(public_key))
 }
 
 /// The output script that pays a P2WPKH key hash: `OP_0 <20 bytes>`.

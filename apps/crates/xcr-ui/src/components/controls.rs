@@ -369,36 +369,39 @@ impl<'a> TextField<'a> {
         };
         let pad = if theme.phone() { 12.0 } else { 9.0 };
         let has_error = self.error.is_some();
-        let mut resp = None;
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = space::XS - 2.0;
             let label_resp = field_label(ui, pal, self.label);
-            let frame_resp = field_frame(pal, focused, has_error)
-                .show(ui, |ui| {
-                    let mut edit = TextEdit::singleline(self.value)
-                        .id(id)
-                        .frame(false)
-                        .font(font)
-                        .text_color(pal.text)
-                        .margin(Margin::symmetric(space::SM as i8, pad as i8))
-                        .desired_width(f32::INFINITY)
-                        .password(self.password);
-                    if let Some(h) = self.hint {
-                        edit = edit.hint_text(RichText::new(h).color(pal.text_faint));
-                    }
-                    let r = ui.add(edit).labelled_by(label_resp.id);
-                    resp = Some(r);
-                })
-                .response;
+            let frame_inner = field_frame(pal, focused, has_error).show(ui, |ui| {
+                let mut edit = TextEdit::singleline(self.value)
+                    .id(id)
+                    .frame(false)
+                    .font(font)
+                    .text_color(pal.text)
+                    .margin(Margin::symmetric(space::SM as i8, pad as i8))
+                    .desired_width(f32::INFINITY)
+                    .password(self.password);
+                if let Some(h) = self.hint {
+                    edit = edit.hint_text(RichText::new(h).color(pal.text_faint));
+                }
+                ui.add(edit).labelled_by(label_resp.id)
+            });
+            let r = frame_inner.inner;
             // WCAG 2.4.7: a focused error field must show BOTH its error border and a visible
             // 2 px outer focus ring.
-            let is_focused = focused || resp.as_ref().is_some_and(Response::has_focus);
+            let is_focused = focused || r.has_focus();
             if is_focused && has_error {
-                focus_ring(ui.painter(), pal, frame_resp.rect, radius::CONTROL);
+                focus_ring(
+                    ui.painter(),
+                    pal,
+                    frame_inner.response.rect,
+                    radius::CONTROL,
+                );
             }
             field_note(ui, pal, self.helper, self.error);
-        });
-        resp.expect("text edit shown")
+            r
+        })
+        .inner
     }
 }
 
@@ -491,74 +494,87 @@ impl<'a> AmountInput<'a> {
         let has_error = self.error.is_some();
         let mut max_clicked = false;
         let mut switch_clicked = false;
-        let mut resp = None;
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = space::XS - 2.0;
-            let label_resp = field_label(ui, pal, self.label);
-            let frame_resp = field_frame(pal, focused, has_error)
-                .inner_margin(Margin::symmetric(space::MD as i8, space::SM as i8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        let unit = line(
-                            ui,
-                            self.unit,
-                            TextRole::Title2.font_weighted(Weight::Medium),
-                            pal.text_muted,
-                            f32::INFINITY,
-                        );
-                        let edit_w = (ui.available_width() - unit.size().x - space::SM).max(40.0);
+        let response = ui
+            .vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = space::XS - 2.0;
+                let label_resp = field_label(ui, pal, self.label);
+                let frame_inner = field_frame(pal, focused, has_error)
+                    .inner_margin(Margin::symmetric(space::MD as i8, space::SM as i8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         let r = ui
-                            .add(
-                                TextEdit::singleline(self.value)
-                                    .id(id)
-                                    .frame(false)
-                                    .font(font)
-                                    .text_color(pal.text)
-                                    .margin(Margin::ZERO)
-                                    .desired_width(edit_w)
-                                    .hint_text(RichText::new("0.00").color(pal.text_faint)),
-                            )
-                            .labelled_by(label_resp.id);
-                        if r.changed() {
-                            keep_number(self.value);
+                            .horizontal(|ui| {
+                                let unit = line(
+                                    ui,
+                                    self.unit,
+                                    TextRole::Title2.font_weighted(Weight::Medium),
+                                    pal.text_muted,
+                                    f32::INFINITY,
+                                );
+                                let edit_w =
+                                    (ui.available_width() - unit.size().x - space::SM).max(40.0);
+                                let r = ui
+                                    .add(
+                                        TextEdit::singleline(self.value)
+                                            .id(id)
+                                            .frame(false)
+                                            .font(font)
+                                            .text_color(pal.text)
+                                            .margin(Margin::ZERO)
+                                            .desired_width(edit_w)
+                                            .hint_text(RichText::new("0.00").color(pal.text_faint)),
+                                    )
+                                    .labelled_by(label_resp.id);
+                                if r.changed() {
+                                    keep_number(self.value);
+                                }
+                                let (ur, _) = ui.allocate_exact_size(unit.size(), Sense::hover());
+                                ui.painter().galley(ur.min, unit, pal.text_muted);
+                                r
+                            })
+                            .inner;
+                        if self.converted.is_some() || self.switch_to.is_some() || self.max {
+                            ui.horizontal(|ui| {
+                                if let Some(c) = self.converted {
+                                    ui.label(TextRole::Subhead.text(c).color(pal.text_muted));
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = space::XS;
+                                        if self.max {
+                                            max_clicked =
+                                                chip_button(ui, theme, None, "Max").clicked();
+                                        }
+                                        if let Some(to) = self.switch_to {
+                                            switch_clicked =
+                                                chip_button(ui, theme, Some(Icon::Swap), to)
+                                                    .clicked();
+                                        }
+                                    },
+                                );
+                            });
                         }
-                        let (ur, _) = ui.allocate_exact_size(unit.size(), Sense::hover());
-                        ui.painter().galley(ur.min, unit, pal.text_muted);
-                        resp = Some(r);
+                        r
                     });
-                    if self.converted.is_some() || self.switch_to.is_some() || self.max {
-                        ui.horizontal(|ui| {
-                            if let Some(c) = self.converted {
-                                ui.label(TextRole::Subhead.text(c).color(pal.text_muted));
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = space::XS;
-                                    if self.max {
-                                        max_clicked = chip_button(ui, theme, None, "Max").clicked();
-                                    }
-                                    if let Some(to) = self.switch_to {
-                                        switch_clicked =
-                                            chip_button(ui, theme, Some(Icon::Swap), to).clicked();
-                                    }
-                                },
-                            );
-                        });
-                    }
-                })
-                .response;
-            // WCAG 2.4.7: a focused error field must show BOTH its error border and a visible
-            // 2 px outer focus ring.
-            let is_focused = focused || resp.as_ref().is_some_and(Response::has_focus);
-            if is_focused && has_error {
-                focus_ring(ui.painter(), pal, frame_resp.rect, radius::CONTROL);
-            }
-            field_note(ui, pal, self.available, self.error);
-        });
+                let r = frame_inner.inner;
+                // WCAG 2.4.7: a focused error field must show BOTH its error border and a visible
+                // 2 px outer focus ring.
+                let is_focused = focused || r.has_focus();
+                if is_focused && has_error {
+                    focus_ring(
+                        ui.painter(),
+                        pal,
+                        frame_inner.response.rect,
+                        radius::CONTROL,
+                    );
+                }
+                field_note(ui, pal, self.available, self.error);
+                r
+            })
+            .inner;
         AmountInputResponse {
-            response: resp.expect("amount edit shown"),
+            response,
             max_clicked,
             switch_clicked,
         }

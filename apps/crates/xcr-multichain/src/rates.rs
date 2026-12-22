@@ -63,6 +63,7 @@ pub fn currency_for_region(region: &str) -> &'static str {
 
 /// Where prices come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RateSource {
     /// Coinbase's public exchange-rate API.
     Coinbase,

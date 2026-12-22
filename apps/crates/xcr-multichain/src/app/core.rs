@@ -39,7 +39,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use zeroize::Zeroizing;
 
@@ -62,6 +62,11 @@ use crate::wallet::{
 };
 
 pub(crate) type Repaint = Arc<dyn Fn() + Send + Sync>;
+
+/// Acquires `mutex` without panicking if another thread panicked while holding it.
+pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// What the engine's handle and its thread share.
 pub(crate) struct Shared {
@@ -289,9 +294,9 @@ impl Core {
         if let Some(s) = self.session.take() {
             s.cancel.store(true, Ordering::SeqCst);
         }
-        *self.shared.keys.lock().unwrap() = None;
-        *self.shared.ledger.lock().unwrap() = Ledger::default();
-        *self.shared.view.lock().unwrap() = Arc::new(View::default());
+        *lock_unpoisoned(&self.shared.keys) = None;
+        *lock_unpoisoned(&self.shared.ledger) = Ledger::default();
+        *lock_unpoisoned(&self.shared.view) = Arc::new(View::default());
     }
 
     fn unlock(
@@ -307,7 +312,7 @@ impl Core {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        *self.shared.cancel.lock().unwrap() = Arc::clone(&cancel);
+        *lock_unpoisoned(&self.shared.cancel) = Arc::clone(&cancel);
         if lock_epoch != self.shared.lock_epoch.load(Ordering::SeqCst) {
             cancel.store(true, Ordering::SeqCst);
             return;
@@ -356,8 +361,8 @@ impl Core {
             self.lock();
             return;
         }
-        *self.shared.keys.lock().unwrap() = Some(Arc::clone(&keys));
-        *self.shared.ledger.lock().unwrap() = ledger;
+        *lock_unpoisoned(&self.shared.keys) = Some(Arc::clone(&keys));
+        *lock_unpoisoned(&self.shared.ledger) = ledger;
         self.session = Some(Session {
             keys,
             master_seed,
@@ -480,11 +485,7 @@ impl Core {
                 };
                 let p = s.saved.pending.remove(i);
                 let chain = p.asset.chain();
-                self.shared
-                    .ledger
-                    .lock()
-                    .unwrap()
-                    .remove_sent(chain.slug(), &p.tx_id);
+                lock_unpoisoned(&self.shared.ledger).remove_sent(chain.slug(), &p.tx_id);
                 // Whatever the chain shows next is taken as it is, with nothing counted as
                 // arriving: the payment may or may not have gone through.
                 s.saved.baselines.remove(&chain);
@@ -512,11 +513,7 @@ impl Core {
         if s.history_blocked {
             return;
         }
-        let failed = self
-            .shared
-            .ledger
-            .lock()
-            .unwrap()
+        let failed = lock_unpoisoned(&self.shared.ledger)
             .save(&store::history_path(&s.dir, s.network), &s.master_seed)
             .is_err();
         if failed {
@@ -700,11 +697,7 @@ impl Core {
                         confirmed: false,
                         at_unix: now,
                     };
-                    self.shared
-                        .ledger
-                        .lock()
-                        .unwrap()
-                        .mark_failed(chain.slug(), &p.tx_id);
+                    lock_unpoisoned(&self.shared.ledger).mark_failed(chain.slug(), &p.tx_id);
                     notices.push((
                         format!(
                             "Your payment of {what} failed on the network ({why}). Nothing \
@@ -715,11 +708,7 @@ impl Core {
                     changed = true;
                 }
                 Ok(Outcome::Pending) if p.give_up_unix != 0 && now > p.give_up_unix => {
-                    self.shared
-                        .ledger
-                        .lock()
-                        .unwrap()
-                        .remove_sent(chain.slug(), &p.tx_id);
+                    lock_unpoisoned(&self.shared.ledger).remove_sent(chain.slug(), &p.tx_id);
                     notices.push((
                         format!(
                             "Your payment of {what} did not reach the network. Nothing was \
@@ -877,7 +866,7 @@ impl Core {
             },
         );
         if !entries.is_empty() {
-            let mut ledger = self.shared.ledger.lock().unwrap();
+            let mut ledger = lock_unpoisoned(&self.shared.ledger);
             for e in entries {
                 let _ = ledger.push(e);
             }
@@ -1102,7 +1091,7 @@ impl Core {
             self.fresh_rate(quote.fee_asset, now).as_ref(),
             &memo,
         );
-        let _ = self.shared.ledger.lock().unwrap().push(entry);
+        let _ = lock_unpoisoned(&self.shared.ledger).push(entry);
         // The payment is on record before anything else happens, so closing the app now
         // cannot lose it.
         self.save_history();
@@ -1203,12 +1192,12 @@ impl Core {
                     quote: s.quote_state.clone(),
                     pending,
                     notice: self.notice.clone(),
-                    history_len: self.shared.ledger.lock().unwrap().entries().len(),
+                    history_len: lock_unpoisoned(&self.shared.ledger).entries().len(),
                 }
             }
         };
         {
-            let mut slot = self.shared.view.lock().unwrap();
+            let mut slot = lock_unpoisoned(&self.shared.view);
             if self.is_cancelled() {
                 return;
             }

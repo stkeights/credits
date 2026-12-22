@@ -104,11 +104,17 @@ impl Field {
     }
 
     pub fn signing_public_key(key: &[u8; 33]) -> Self {
-        Self::blob(3, key).expect("33 bytes fit")
+        let mut value = Vec::with_capacity(1 + key.len());
+        value.push(key.len() as u8);
+        value.extend_from_slice(key);
+        Self::new(T_BLOB, 3, value)
     }
 
     pub fn transaction_signature(signature: &[u8; 64]) -> Self {
-        Self::blob(4, signature).expect("64 bytes fit")
+        let mut value = Vec::with_capacity(1 + signature.len());
+        value.push(signature.len() as u8);
+        value.extend_from_slice(signature);
+        Self::new(T_BLOB, 4, value)
     }
 
     pub fn account(account: &AccountId) -> Self {
@@ -144,7 +150,8 @@ impl Field {
     }
 
     fn account_id(field_code: u8, account: &AccountId) -> Self {
-        let mut value = length_prefix(account.len()).expect("20 bytes fit");
+        let mut value = Vec::with_capacity(1 + account.len());
+        value.push(account.len() as u8);
         value.extend_from_slice(account);
         Self::new(T_ACCOUNT, field_code, value)
     }

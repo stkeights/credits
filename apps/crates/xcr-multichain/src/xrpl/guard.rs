@@ -53,6 +53,7 @@ pub fn spendable_drops(balance: u64, owner_count: u32, reserve_base: u64, reserv
 
 /// Why a payment must not be sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SendBlock {
     /// The destination (usually an exchange) refuses payments without a destination tag.
     /// Sending without one can leave the money uncredited.
@@ -100,6 +101,7 @@ pub struct Destination {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DestinationError {
     /// Neither a classic address nor an X-address.
     Malformed,

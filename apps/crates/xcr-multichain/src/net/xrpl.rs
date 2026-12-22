@@ -65,6 +65,7 @@ pub struct LedgerState {
 
 /// What became of a submitted payment.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TxOutcome {
     /// Not in a validated ledger yet.
     Pending,
@@ -84,7 +85,7 @@ impl XrplClient<'_> {
     /// `"status": "error"` becomes [`NetError::Rpc`] carrying rippled's error name.
     fn rpc(&self, method: &str, params: Value) -> Result<Value, NetError> {
         let body = serde_json::to_vec(&json!({ "method": method, "params": [params] }))
-            .expect("JSON values always serialise");
+            .map_err(|e| NetError::BadReply(format!("encode request: {e}")))?;
         with_fallback(&self.urls, |url| {
             let reply = self.transport.post(url, "application/json", &body)?;
             let mut value: Value = serde_json::from_slice(&reply)

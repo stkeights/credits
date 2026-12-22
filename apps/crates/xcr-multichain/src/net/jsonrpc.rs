@@ -48,7 +48,8 @@ pub fn call(
     params: Value,
 ) -> Result<Value, NetError> {
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-    let body = serde_json::to_vec(&body).expect("JSON values always serialise");
+    let body = serde_json::to_vec(&body)
+        .map_err(|e| NetError::BadReply(format!("encode request: {e}")))?;
     with_fallback(urls, |url| {
         let reply = transport.post(url, "application/json", &body)?;
         parse_reply(&reply)

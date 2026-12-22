@@ -233,7 +233,9 @@ fn base_l1_fee(client: &EvmClient<'_>, tx: &Eip1559Tx) -> Result<u128, SendError
     if word[..16].iter().any(|&b| b != 0) {
         return Err(NetError::BadReply("fee out of range".into()).into());
     }
-    let l1 = u128::from_be_bytes(word[16..].try_into().expect("16 bytes"));
+    let mut lo = [0u8; 16];
+    lo.copy_from_slice(&word[16..]);
+    let l1 = u128::from_be_bytes(lo);
     if l1 > MAX_BASE_L1_FEE_WEI {
         return Err(NetError::BadReply("fee out of range".into()).into());
     }

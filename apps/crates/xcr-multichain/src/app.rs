@@ -53,7 +53,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zeroize::Zeroizing;
 
-use self::core::{Core, Msg, Shared};
+use self::core::{Core, Msg, Shared, lock_unpoisoned};
 use crate::asset::{ChainId, Network};
 use crate::keys::KeyExport;
 use crate::ledger::Ledger;
@@ -68,6 +68,7 @@ pub use view::{
 
 /// What the app can ask the engine to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Action {
     /// Turns other chains on or off. Off stops every request.
     SetEnabled(bool),
@@ -141,7 +142,7 @@ impl Engine {
     /// An engine that only shows `view`: no thread, no network. For screenshots and demos.
     pub fn showing(view: View) -> Self {
         let shared = Arc::new(Shared::default());
-        *shared.view.lock().unwrap() = Arc::new(view);
+        *lock_unpoisoned(&shared.view) = Arc::new(view);
         let (tx, _) = mpsc::channel();
         Self {
             shared,
@@ -171,14 +172,10 @@ impl Engine {
         // Cancel any in-flight worker scan and reset all shared state at once,
         // not when the worker thread gets around to processing `Msg::Lock`.
         self.shared.lock_epoch.fetch_add(1, Ordering::SeqCst);
-        self.shared
-            .cancel
-            .lock()
-            .unwrap()
-            .store(true, Ordering::SeqCst);
-        *self.shared.keys.lock().unwrap() = None;
-        *self.shared.ledger.lock().unwrap() = Ledger::default();
-        *self.shared.view.lock().unwrap() = Arc::new(View::default());
+        lock_unpoisoned(&self.shared.cancel).store(true, Ordering::SeqCst);
+        *lock_unpoisoned(&self.shared.keys) = None;
+        *lock_unpoisoned(&self.shared.ledger) = Ledger::default();
+        *lock_unpoisoned(&self.shared.view) = Arc::new(View::default());
         (self.repaint)();
         let _ = self.tx.send(Msg::Lock);
     }
@@ -193,13 +190,13 @@ impl Engine {
     }
 
     pub fn view(&self) -> Arc<View> {
-        Arc::clone(&self.shared.view.lock().unwrap())
+        Arc::clone(&lock_unpoisoned(&self.shared.view))
     }
 
     /// `chain`'s secret in the form its own wallets import. `None` while locked. Show it only
     /// after the owner has confirmed with their passcode.
     pub fn export_keys(&self, chain: ChainId) -> Option<KeyExport> {
-        let keys = self.shared.keys.lock().unwrap().clone()?;
+        let keys = lock_unpoisoned(&self.shared.keys).clone()?;
         Some(keys.export(chain))
     }
 
@@ -207,7 +204,11 @@ impl Engine {
     /// rows it has. Built on the device; nothing is sent anywhere.
     pub fn tax_csv(&self, period: TaxPeriod) -> (String, usize) {
         let clock = self.view().tax_clock;
-        let csv = tax_csv(self.shared.ledger.lock().unwrap().entries(), period, clock);
+        let csv = tax_csv(
+            lock_unpoisoned(&self.shared.ledger).entries(),
+            period,
+            clock,
+        );
         let rows = csv.lines().count().saturating_sub(1);
         (csv, rows)
     }

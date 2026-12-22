@@ -69,6 +69,7 @@ pub struct SignedTx {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SignError {
     /// The private key is not a valid secp256k1 key.
     InvalidKey,

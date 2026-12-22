@@ -68,6 +68,7 @@ pub struct Utxo {
 
 /// How much to send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SendAmount {
     /// Exactly this many smallest units reach the recipient; the fee is on top.
     Exact(u64),
@@ -106,6 +107,7 @@ pub struct Selection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SelectError {
     /// Nothing spendable at this fee rate.
     NothingToSpend,

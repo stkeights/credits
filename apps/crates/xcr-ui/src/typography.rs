@@ -46,6 +46,7 @@ pub const FAMILY_SEMIBOLD: &str = "credits-semibold";
 
 /// A font weight the apps embed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Weight {
     /// 400: body text and inputs.
     Regular,
@@ -69,6 +70,7 @@ impl Weight {
 /// A role in the type scale. Sizes are points; egui's zoom factor applies the system text
 /// size on top.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum TextRole {
     /// 40 / 44, SemiBold: the portfolio balance.
     Display,
