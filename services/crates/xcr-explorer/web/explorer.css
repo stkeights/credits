@@ -1,0 +1,111 @@
+/* ============================================================================================== */
+/*                          ..::-----::..                                                         */
+/*                    ..::--=============--::..                     CREDITS (XCR)                 */
+/*              ..::--=========================--::..               ----------------------------- */
+/*        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  */
+/*  ..::--==================-------------==================--::..                                 */
+/* :==================-------------------------==================:  INTEGRITY                     */
+/* :==============---------------------------------==============:  INNOVATION                    */
+/* :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           */
+/* :=========--------###---------------------###--------=========:                                */
+/* :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      */
+/* :=========--------#####-----------------#####--------=========:  Apache-2.0                    */
+/* :=================#####=================#####=================:  Copyright (c) 2026 Credits    */
+/* :---------======###############################======---------:                                */
+/* :---------======###############################======---------:  ----------------------------- */
+/* :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci */
+/* :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy */
+/*  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe */
+/*  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs */
+/*  :----------=============######+######=============----------:   xgdo xgfu                     */
+/*   :----------=============###########=============----------:    ----------------------------- */
+/*    :----------=============#########=============----------:                                   */
+/*     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  */
+/*      :-----------============#####============-----------:                                     */
+/*        :-----------===========###===========-----------:                                       */
+/*         :------------==========#==========------------:                                        */
+/*           :-------------===============-------------:                                          */
+/*             ::---------------=====---------------::                                            */
+/*                ::-------------------------------::                                             */
+/*                   ::-------------------------::                                                */
+/*                       :::---------------:::                                                    */
+/*                            :::::::::::                                                         */
+/* ============================================================================================== */
+
+:root {
+  --bg: #071324;
+  --panel: #0d1d36;
+  --border: #1e385c;
+  --text: #eaf2fb;
+  --muted: #9eb4cf;
+  --accent: #4aa8de;
+  --green: #34d399;
+  --amber: #fbbf24;
+  --red: #f87171;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  background: radial-gradient(circle at top, #0d2342 0%, var(--bg) 60%);
+  color: var(--text);
+  font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  min-height: 100vh;
+  padding: 28px 18px 56px;
+}
+.wrap { max-width: 1100px; margin: 0 auto; }
+header {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+  gap: 14px; margin-bottom: 20px; padding-bottom: 18px; border-bottom: 1px solid var(--border);
+}
+.brand h1 { font-size: 1.55rem; letter-spacing: -0.02em; }
+.brand p { color: var(--muted); font-size: 0.9rem; margin-top: 4px; }
+.pill {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 7px 14px; border-radius: 999px; font-size: 0.82rem; font-weight: 600;
+  background: rgba(52, 211, 153, 0.12); color: var(--green); border: 1px solid rgba(52, 211, 153, 0.35);
+}
+.pill-healthy { color: var(--green); }
+.pill-syncing { color: var(--amber); }
+.pill-offline { color: var(--red); }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; }
+.search-bar {
+  display: flex; gap: 10px; margin-bottom: 20px;
+  background: rgba(13, 29, 54, 0.92); border: 1px solid var(--border); border-radius: 12px; padding: 12px;
+}
+.search-bar input {
+  flex: 1; background: #06101f; border: 1px solid var(--border); color: var(--text);
+  padding: 10px 14px; border-radius: 8px; font-size: 0.9rem;
+}
+.search-bar button {
+  background: var(--accent); color: #06121f; border: none; border-radius: 8px;
+  padding: 10px 18px; font-weight: 700; cursor: pointer;
+}
+.grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+  gap: 14px; margin-bottom: 22px;
+}
+.card {
+  background: rgba(13, 29, 54, 0.88); border: 1px solid var(--border);
+  border-radius: 14px; padding: 18px;
+}
+.card .label { color: var(--muted); font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.06em; }
+.card .value { font-size: 1.38rem; font-weight: 700; margin-top: 8px; font-variant-numeric: tabular-nums; }
+.card .sub { color: var(--muted); font-size: 0.78rem; margin-top: 6px; }
+.section {
+  background: rgba(13, 29, 54, 0.88); border: 1px solid var(--border);
+  border-radius: 14px; padding: 20px; margin-bottom: 20px; overflow-x: auto;
+}
+.section h2 { font-size: 1.05rem; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.84rem; word-break: break-all; }
+.ok { color: var(--green); font-weight: 600; }
+.bad { color: var(--red); font-weight: 600; }
+.muted { color: var(--muted); }
+.accent { color: var(--accent); }
+.meta-text { color: var(--muted); font-size: 0.78rem; }
+.desc-text { color: var(--muted); font-size: 0.88rem; }
+.banner-mb { margin-bottom: 6px; }
+.detail-mt { color: var(--muted); margin-top: 4px; }
+.hidden { display: none; }
+pre {
+  background: #06101f; border: 1px solid var(--border); border-radius: 10px;
+  padding: 14px; color: var(--accent); overflow-x: auto; margin-top: 10px;
+}

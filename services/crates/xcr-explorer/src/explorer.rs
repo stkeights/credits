@@ -774,10 +774,44 @@ pub fn serve_explorer_for_network(
     serve_explorer_with_peers(listener, peers, network)
 }
 
+/// Maximum age (seconds) before a cached explorer snapshot is considered critically stale on
+/// `GET /healthz` (`300s` = 5 epochs).
+const HEALTHZ_STALE_AFTER_SECS: u64 = 300;
+
 struct CachedExplorerSnapshot {
     fetched_at: Instant,
     json: String,
     quorum: Option<(Hash32, usize)>,
+}
+
+fn build_healthz_response(
+    cached_snapshot: Option<&CachedExplorerSnapshot>,
+    peers_configured: usize,
+) -> (&'static str, String) {
+    match cached_snapshot {
+        None => (
+            "503 Service Unavailable",
+            format!(
+                r#"{{"ok":false,"snapshot_age_secs":null,"stale":true,"peers_configured":{peers_configured}}}"#
+            ),
+        ),
+        Some(snap) => {
+            let age_secs = snap.fetched_at.elapsed().as_secs();
+            let stale = age_secs > HEALTHZ_STALE_AFTER_SECS;
+            let ok = !stale;
+            let status = if ok {
+                "200 OK"
+            } else {
+                "503 Service Unavailable"
+            };
+            (
+                status,
+                format!(
+                    r#"{{"ok":{ok},"snapshot_age_secs":{age_secs},"stale":{stale},"peers_configured":{peers_configured}}}"#
+                ),
+            )
+        }
+    }
 }
 
 /// Runs the public read-only HTTP Explorer on `listener` for `network` with explicit per-peer
@@ -807,6 +841,16 @@ pub fn serve_explorer_with_peers(
                 "200 OK",
                 "text/html; charset=utf-8",
                 Cow::Borrowed(EXPLORER_HTML),
+            ),
+            ("GET", "/explorer.css") => (
+                "200 OK",
+                "text/css; charset=utf-8",
+                Cow::Borrowed(EXPLORER_CSS),
+            ),
+            ("GET", "/explorer.js") => (
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                Cow::Borrowed(EXPLORER_JS),
             ),
             ("GET", "/api/explorer") => {
                 let fresh = if let Some(ref snap) = cached_snapshot
@@ -893,18 +937,17 @@ pub fn serve_explorer_with_peers(
                     .find(|p| p.trusted_seed)
                     .or_else(|| peers.first())
                     .map(|p| p.addr)
-                    .unwrap_or_else(|| "127.0.0.1:9501".parse().unwrap());
+                    .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 9501)));
                 (
                     "200 OK",
                     "application/json; charset=utf-8",
                     Cow::Owned(handle_jsonrpc_post_readonly(http_body, primary_ep)),
                 )
             }
-            ("GET", "/healthz") => (
-                "200 OK",
-                "application/json",
-                Cow::Borrowed(r#"{"ok":true}"#),
-            ),
+            ("GET", "/healthz") => {
+                let (st, json) = build_healthz_response(cached_snapshot.as_ref(), peers.len());
+                (st, "application/json", Cow::Owned(json))
+            }
             _ => (
                 "404 Not Found",
                 "application/json",
@@ -921,7 +964,10 @@ pub fn serve_explorer_with_peers(
     }
 }
 
-const EXPLORER_SECURITY_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nReferrer-Policy: no-referrer\r\n";
+const EXPLORER_SECURITY_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nReferrer-Policy: no-referrer\r\n";
+
+const EXPLORER_CSS: &str = include_str!("../web/explorer.css");
+const EXPLORER_JS: &str = include_str!("../web/explorer.js");
 
 const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
@@ -929,75 +975,7 @@ const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Credits (∀ / XCR) — Public Network Explorer</title>
-<style>
-  :root {
-    --bg: #071324;
-    --panel: #0d1d36;
-    --border: #1e385c;
-    --text: #eaf2fb;
-    --muted: #9eb4cf;
-    --accent: #4aa8de;
-    --green: #34d399;
-    --amber: #fbbf24;
-    --red: #f87171;
-  }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body {
-    background: radial-gradient(circle at top, #0d2342 0%, var(--bg) 60%);
-    color: var(--text);
-    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-    min-height: 100vh;
-    padding: 28px 18px 56px;
-  }
-  .wrap { max-width: 1100px; margin: 0 auto; }
-  header {
-    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-    gap: 14px; margin-bottom: 20px; padding-bottom: 18px; border-bottom: 1px solid var(--border);
-  }
-  .brand h1 { font-size: 1.55rem; letter-spacing: -0.02em; }
-  .brand p { color: var(--muted); font-size: 0.9rem; margin-top: 4px; }
-  .pill {
-    display: inline-flex; align-items: center; gap: 8px;
-    padding: 7px 14px; border-radius: 999px; font-size: 0.82rem; font-weight: 600;
-    background: rgba(52, 211, 153, 0.12); color: var(--green); border: 1px solid rgba(52, 211, 153, 0.35);
-  }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; }
-  .search-bar {
-    display: flex; gap: 10px; margin-bottom: 20px;
-    background: rgba(13, 29, 54, 0.92); border: 1px solid var(--border); border-radius: 12px; padding: 12px;
-  }
-  .search-bar input {
-    flex: 1; background: #06101f; border: 1px solid var(--border); color: var(--text);
-    padding: 10px 14px; border-radius: 8px; font-size: 0.9rem;
-  }
-  .search-bar button {
-    background: var(--accent); color: #06121f; border: none; border-radius: 8px;
-    padding: 10px 18px; font-weight: 700; cursor: pointer;
-  }
-  .grid {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
-    gap: 14px; margin-bottom: 22px;
-  }
-  .card {
-    background: rgba(13, 29, 54, 0.88); border: 1px solid var(--border);
-    border-radius: 14px; padding: 18px;
-  }
-  .card .label { color: var(--muted); font-size: 0.76rem; text-transform: uppercase; letter-spacing: 0.06em; }
-  .card .value { font-size: 1.38rem; font-weight: 700; margin-top: 8px; font-variant-numeric: tabular-nums; }
-  .card .sub { color: var(--muted); font-size: 0.78rem; margin-top: 6px; }
-  .section {
-    background: rgba(13, 29, 54, 0.88); border: 1px solid var(--border);
-    border-radius: 14px; padding: 20px; margin-bottom: 20px; overflow-x: auto;
-  }
-  .section h2 { font-size: 1.05rem; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.84rem; word-break: break-all; }
-  .ok { color: var(--green); font-weight: 600; }
-  .bad { color: var(--red); font-weight: 600; }
-  pre {
-    background: #06101f; border: 1px solid var(--border); border-radius: 10px;
-    padding: 14px; color: var(--accent); overflow-x: auto; margin-top: 10px;
-  }
-</style>
+<link rel="stylesheet" href="/explorer.css">
 </head>
 <body>
 <div class="wrap">
@@ -1010,10 +988,10 @@ const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
   </header>
 
   <div class="search-bar">
-    <input id="qInput" class="mono" placeholder="Verify any Pocket (`address:…`) or Transaction ID (`<256B` Merkle Inclusion Proof)..." onkeydown="if(event.key==='Enter')runInspect()" />
-    <button onclick="runInspect()">Verify Proof</button>
+    <input id="qInput" class="mono" placeholder="Verify any Pocket (`address:…`) or Transaction ID (`<256B` Merkle Inclusion Proof)..." />
+    <button id="inspectBtn" type="button">Verify Proof</button>
   </div>
-  <div id="inspectBox" class="section" style="display:none"></div>
+  <div id="inspectBox" class="section hidden"></div>
 
   <div class="grid">
     <div class="card">
@@ -1041,102 +1019,19 @@ const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
   <div class="section">
     <h2>
       <span>Canonical 256-Bit Ledger State Root</span>
-      <span class="mono" style="color:var(--muted);font-size:0.78rem" id="m-genesis">Mainnet Gate: 2027-01-01T00:00:00Z</span>
+      <span class="mono meta-text" id="m-genesis">Mainnet Gate: 2027-01-01T00:00:00Z</span>
     </h2>
-    <p class="mono" id="m-root" style="color:var(--accent)">—</p>
+    <p class="mono accent" id="m-root">—</p>
   </div>
 
   <div class="section">
     <h2>Run a Node</h2>
-    <p id="run-node-desc" style="color:var(--muted);font-size:0.88rem">Join this network as a sovereign node in one command:</p>
+    <p id="run-node-desc" class="desc-text">Join this network as a sovereign node in one command:</p>
     <pre id="run-node-cmd" class="mono">xcr-console peer --testnet --bind 0.0.0.0:9501 --data-dir ./my-testnet-node</pre>
   </div>
 </div>
 
-<script>
-function escapeHtml(s) {
-  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
-function formatUintDecimal(strVal, fallbackNum) {
-  const raw = typeof strVal === 'string' && /^\d+$/.test(strVal)
-    ? strVal
-    : String(fallbackNum ?? 0);
-  return raw.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-}
-function fmtCountdown(sec, genesisUtc) {
-  const n = Number(sec || 0);
-  const utc = genesisUtc || 'live';
-  if (n <= 0) return `Mainnet Genesis Active (${utc})`;
-  const d = Math.floor(n / 86400);
-  const h = Math.floor((n % 86400) / 3600);
-  const m = Math.floor((n % 3600) / 60);
-  return `Mainnet Genesis Standby: ${d}d ${h}h ${m}m (${utc})`;
-}
-function runNodeCommandFor(net) {
-  if (net === 'xcr-mainnet-2027') return 'xcr-console peer --mainnet --bind 0.0.0.0:9500 --data-dir ./my-mainnet-node';
-  if (net === 'xcr-devnet-local') return 'xcr-console daemon --bind 127.0.0.1:9500 --data-dir ./my-devnet-node';
-  return 'xcr-console peer --testnet --bind 0.0.0.0:9501 --data-dir ./my-testnet-node';
-}
-async function runInspect() {
-  const q = document.getElementById('qInput').value.trim();
-  if (!q) return;
-  const box = document.getElementById('inspectBox');
-  box.style.display = 'block';
-  box.innerHTML = '<span style="color:var(--muted)">Verifying cryptographic Merkle proof against the ledger…</span>';
-  const r = await fetch(`/api/inspect?q=${encodeURIComponent(q)}`).then(x => x.json());
-  if (!r.found) {
-    box.innerHTML = `<span class="bad">Not Found:</span> <span style="color:var(--muted)">${escapeHtml(r.error)}</span>`;
-  } else if (r.type === 'account') {
-    const ok = r.merkle_verified === true;
-    const banner = ok
-      ? '<div class="ok" style="margin-bottom:6px">✓ Account Verified in Canonical Ledger State Root</div>'
-      : '<div class="bad" style="margin-bottom:6px">✗ Merkle Proof Verification Failed (Root Mismatch or Invalid Proof)</div>';
-    box.innerHTML = `
-      ${banner}
-      <div>Pocket Address: <strong class="mono">${escapeHtml(r.target)}</strong> · Balance: <strong>${escapeHtml(r.balance)}</strong> · Nonce: <strong>${escapeHtml(r.nonce_str ?? r.nonce)}</strong></div>
-      <div class="mono" style="color:var(--muted);margin-top:4px">Merkle Inclusion Verified: ${escapeHtml(r.merkle_verified)} (${escapeHtml(r.proof_bytes)} bytes · Root ${escapeHtml(r.authenticated_root)})</div>
-    `;
-  } else {
-    const ok = r.root_verified === true;
-    const banner = ok
-      ? '<div class="ok" style="margin-bottom:6px">✓ Finalized Transaction Confirmed</div>'
-      : '<div class="bad" style="margin-bottom:6px">✗ Unverified Transaction Reply (Canonical State Root Not Verified)</div>';
-    box.innerHTML = `
-      ${banner}
-      <div class="mono">Tx ID: <strong>${escapeHtml(r.target)}</strong></div>
-      <div class="mono" style="color:var(--muted);margin-top:4px">Epoch ${escapeHtml(r.epoch)} · Root Verified: ${escapeHtml(r.root_verified)} · State Root: ${escapeHtml(r.state_root)}</div>
-    `;
-  }
-}
-async function refresh() {
-  try {
-    const r = await fetch('/api/explorer', { cache: 'no-store' });
-    const d = await r.json();
-    document.getElementById('m-epoch').textContent = d.network_online ? d.epoch : '—';
-    document.getElementById('m-supply').textContent = d.network_online ? d.circulating_supply : '—';
-    document.getElementById('m-burned').textContent = d.network_online ? d.total_burned : '—';
-    document.getElementById('m-txs').textContent = d.network_online ? formatUintDecimal(d.finalized_tx_count_str, d.finalized_tx_count) : '—';
-    document.getElementById('m-root').textContent = d.canonical_state_root || '—';
-    document.getElementById('m-genesis').textContent = fmtCountdown(d.seconds_to_mainnet_genesis, d.mainnet_genesis_utc);
-    document.getElementById('run-node-cmd').textContent = runNodeCommandFor(d.network);
-
-    const pill = document.getElementById('health-pill');
-    const htxt = document.getElementById('health-text');
-    if (d.network_online && d.consensus_synced) {
-      pill.style.color = 'var(--green)';
-      htxt.textContent = 'Network Healthy · Confirming Payments';
-    } else if (d.network_online) {
-      pill.style.color = 'var(--amber)';
-      htxt.textContent = 'Network Online · Syncing Epoch';
-    } else {
-      pill.style.color = 'var(--red)';
-      htxt.textContent = 'Network Offline';
-    }
-  } catch (_) {}
-}
-refresh();
-setInterval(refresh, 3000);
-</script>
+<script src="/explorer.js" defer></script>
 </body>
 </html>
 "#;
@@ -1158,12 +1053,67 @@ mod tests {
             let _ = serve_explorer(listener, seeds);
         });
 
-        let (code_html, html) = http_request(addr, "GET", "/").unwrap();
+        // Before any snapshot has been fetched, GET /healthz reports 503 with stale:true.
+        let (hz_pre_code, hz_pre_body) = http_request(addr, "GET", "/healthz").unwrap();
+        assert_eq!(hz_pre_code, 503, "{hz_pre_body}");
+        assert!(hz_pre_body.contains(r#""ok":false"#), "{hz_pre_body}");
+        assert!(
+            hz_pre_body.contains(r#""snapshot_age_secs":null"#),
+            "{hz_pre_body}"
+        );
+        assert!(hz_pre_body.contains(r#""stale":true"#), "{hz_pre_body}");
+        assert!(
+            hz_pre_body.contains(r#""peers_configured":1"#),
+            "{hz_pre_body}"
+        );
+
+        let (code_html, html_hdrs, html) =
+            xcr_http_kit::http_exchange(addr, "GET", "/", "", b"").unwrap();
         assert_eq!(code_html, 200);
+        let html_hdrs_lc = html_hdrs.to_ascii_lowercase();
+        assert!(
+            html_hdrs_lc.contains("content-security-policy:"),
+            "{html_hdrs}"
+        );
+        assert!(html_hdrs_lc.contains("default-src 'self'"), "{html_hdrs}");
+        assert!(html_hdrs_lc.contains("script-src 'self'"), "{html_hdrs}");
+        assert!(html_hdrs_lc.contains("style-src 'self'"), "{html_hdrs}");
+        assert!(
+            !html_hdrs_lc.contains("'unsafe-inline'"),
+            "explorer CSP must not contain 'unsafe-inline': {html_hdrs}"
+        );
         assert!(html.contains("Public Network Explorer"));
-        assert!(html.contains("function escapeHtml("));
-        assert!(!html.contains("${r.error}"));
+        assert!(html.contains(r#"<script src="/explorer.js" defer></script>"#));
+        assert!(html.contains(r#"<link rel="stylesheet" href="/explorer.css">"#));
+        assert!(!html.contains("<script>"));
+        assert!(!html.contains("<style>"));
+        assert!(!html.contains("onclick="));
+        assert!(!html.contains("onkeydown="));
+        assert!(!html.contains("style=\""));
         assert!(!html.contains("Active Mesh Computers"));
+
+        // External /explorer.js and /explorer.css serve cleanly under the strict CSP.
+        let (code_exp_js, exp_js_hdrs, exp_js) =
+            xcr_http_kit::http_exchange(addr, "GET", "/explorer.js", "", b"").unwrap();
+        assert_eq!(code_exp_js, 200);
+        assert!(
+            exp_js_hdrs
+                .to_ascii_lowercase()
+                .contains("application/javascript"),
+            "{exp_js_hdrs}"
+        );
+        assert!(exp_js.contains("function escapeHtml("));
+        assert!(exp_js.contains("addEventListener('click'"));
+        assert!(!exp_js.contains("${r.error}"));
+
+        let (code_exp_css, exp_css_hdrs, exp_css) =
+            xcr_http_kit::http_exchange(addr, "GET", "/explorer.css", "", b"").unwrap();
+        assert_eq!(code_exp_css, 200);
+        assert!(
+            exp_css_hdrs.to_ascii_lowercase().contains("text/css"),
+            "{exp_css_hdrs}"
+        );
+        assert!(exp_css.contains(".search-bar"));
 
         let (code_api, json) = http_request(addr, "GET", "/api/explorer").unwrap();
         assert_eq!(code_api, 200);
@@ -1174,6 +1124,16 @@ mod tests {
         assert!(json.contains(r#""network_online":false"#));
         assert!(!json.contains(r#""validators""#));
         assert!(!json.contains(r#""nodes_online_now""#));
+
+        // Once /api/explorer has populated a fresh snapshot, GET /healthz returns 200 OK.
+        let (hz_post_code, hz_post_body) = http_request(addr, "GET", "/healthz").unwrap();
+        assert_eq!(hz_post_code, 200, "{hz_post_body}");
+        assert!(hz_post_body.contains(r#""ok":true"#), "{hz_post_body}");
+        assert!(hz_post_body.contains(r#""stale":false"#), "{hz_post_body}");
+        assert!(
+            hz_post_body.contains(r#""peers_configured":1"#),
+            "{hz_post_body}"
+        );
 
         // Dead checkout embed and hardcoded @treasury.xcr pay-button routes are removed (C-3).
         let (code_btn, _) = http_request(addr, "GET", "/api/pay-button?amount=500").unwrap();
@@ -1644,14 +1604,16 @@ mod tests {
 
     #[test]
     fn explorer_html_checks_root_verified_uses_xcr_console_and_preserves_u64_precision() {
-        assert!(EXPLORER_HTML.contains("r.root_verified === true"));
-        assert!(EXPLORER_HTML.contains("Unverified Transaction Reply"));
+        assert!(EXPLORER_JS.contains("r.root_verified === true"));
+        assert!(EXPLORER_JS.contains("Unverified Transaction Reply"));
         assert!(EXPLORER_HTML.contains("xcr-console peer"));
-        assert!(EXPLORER_HTML.contains("xcr-console daemon"));
+        assert!(EXPLORER_JS.contains("xcr-console peer"));
+        assert!(EXPLORER_JS.contains("xcr-console daemon"));
         assert!(!EXPLORER_HTML.contains("xcr-node"));
-        assert!(EXPLORER_HTML.contains("formatUintDecimal(d.finalized_tx_count_str"));
-        assert!(EXPLORER_HTML.contains("r.nonce_str ?? r.nonce"));
-        assert!(!EXPLORER_HTML.contains("Number(d.finalized_tx_count"));
+        assert!(!EXPLORER_JS.contains("xcr-node"));
+        assert!(EXPLORER_JS.contains("formatUintDecimal(d.finalized_tx_count_str"));
+        assert!(EXPLORER_JS.contains("r.nonce_str ?? r.nonce"));
+        assert!(!EXPLORER_JS.contains("Number(d.finalized_tx_count"));
 
         let huge = NodeSample {
             endpoint: "203.0.113.7:9501".parse().unwrap(),
@@ -1672,5 +1634,47 @@ mod tests {
             json.contains(r#""finalized_tx_count_str":"18446744073709551615""#),
             "{json}"
         );
+    }
+
+    #[test]
+    fn healthz_reports_missing_fresh_and_critically_stale_snapshots() {
+        let (st_missing, body_missing) = build_healthz_response(None, 3);
+        assert_eq!(st_missing, "503 Service Unavailable");
+        assert_eq!(
+            body_missing,
+            r#"{"ok":false,"snapshot_age_secs":null,"stale":true,"peers_configured":3}"#
+        );
+
+        let fresh = CachedExplorerSnapshot {
+            fetched_at: Instant::now(),
+            json: String::new(),
+            quorum: None,
+        };
+        let (st_fresh, body_fresh) = build_healthz_response(Some(&fresh), 4);
+        assert_eq!(st_fresh, "200 OK");
+        assert!(body_fresh.contains(r#""ok":true"#), "{body_fresh}");
+        assert!(body_fresh.contains(r#""stale":false"#), "{body_fresh}");
+        assert!(
+            body_fresh.contains(r#""peers_configured":4"#),
+            "{body_fresh}"
+        );
+
+        if let Some(old_instant) =
+            Instant::now().checked_sub(Duration::from_secs(HEALTHZ_STALE_AFTER_SECS + 10))
+        {
+            let stale = CachedExplorerSnapshot {
+                fetched_at: old_instant,
+                json: String::new(),
+                quorum: None,
+            };
+            let (st_stale, body_stale) = build_healthz_response(Some(&stale), 2);
+            assert_eq!(st_stale, "503 Service Unavailable");
+            assert!(body_stale.contains(r#""ok":false"#), "{body_stale}");
+            assert!(body_stale.contains(r#""stale":true"#), "{body_stale}");
+            assert!(
+                body_stale.contains(r#""peers_configured":2"#),
+                "{body_stale}"
+            );
+        }
     }
 }

@@ -13,7 +13,13 @@ Keyless read-only public network explorer and validator state snapshotter for **
 
 | Crate | Modules | Responsibility |
 | --- | --- | --- |
-| `crates/xcr-explorer` | `src/lib.rs`, `src/explorer.rs`, `src/main.rs` | Read-only UDP validator prober, Merkle inclusion verifier, HTTP explorer dashboard, JSON-RPC read proxy (`/rpc`), and `--snapshot` emitter |
+| `crates/xcr-explorer` | `src/lib.rs`, `src/explorer.rs`, `src/main.rs`, `web/explorer.css`, `web/explorer.js` | Read-only UDP validator prober, Merkle inclusion verifier, HTTP explorer dashboard, JSON-RPC read proxy (`/rpc`), and `--snapshot` emitter |
+
+## Security & Audit Posture
+
+- **Zero third-party dependencies & hand-rolled cryptography:** `xcr-explorer` and its pinned `xcr-org` dependencies contain **zero** `crates.io` crates (`Cargo.lock` is verified in CI by `cargo deny check`). All cryptographic primitives (BLAKE2s/SHAKE256, Merkle state inclusion verification, Curve25519, ML-KEM-768, ML-DSA-65, SLH-DSA-256s, Bulletproofs, and STARKs) are first-party hand-rolled Rust implementations in `xcr-protocol`.
+- **Keyless & strict CSP posture:** `xcr-explorer` holds zero keys or wallet dependencies, serves its dashboard script and stylesheet as separate `'self'` resources (`/explorer.js`, `/explorer.css`) under a strict zero-`'unsafe-inline'` Content-Security-Policy (`default-src 'self'; script-src 'self'; style-src 'self'`), and reports live snapshot freshness on `GET /healthz`.
+- **Pre-mainnet audit status:** Prior to Mainnet genesis (`2027-01-01T00:00:00Z`), the workspace undergoes continuous internal security hardening, differential testing, and fuzzing, but has **not yet completed an independent third-party cryptographic audit**.
 
 ## Build
 
@@ -52,13 +58,14 @@ xcr-explorer --testnet --snapshot ./explorer-status.json
 
 | Method & Path | Description |
 | --- | --- |
-| `GET /`, `GET /index.html` | Self-contained HTML/CSS/JS public network explorer dashboard |
+| `GET /`, `GET /index.html` | Self-contained HTML public network explorer dashboard (strict zero-`'unsafe-inline'` CSP) |
+| `GET /explorer.js`, `GET /explorer.css` | Embedded static explorer client script and stylesheet (`'self'` CSP resources) |
 | `GET /api/explorer` | Aggregate network telemetry JSON (cached for 2 seconds) |
 | `GET /api/inspect?q=…` | Account (`StateInclusionProof` verified) or transaction confirmation lookup |
 | `GET /api/qr.svg?data=…` | Zero-dependency SVG QR code renderer |
 | `GET /api/checkout-status` | Read-only balance/transaction settlement status check |
 | `POST /rpc` | Stateless read-only JSON-RPC 2.0 proxy to the primary validator endpoint |
-| `GET /healthz` | Liveness probe (`{"ok":true}`) |
+| `GET /healthz` | Snapshot freshness probe (`snapshot_age_secs`, `stale`, `peers_configured`; `200` when fresh, `503` when missing or critically stale) |
 
 ## Related repositories
 

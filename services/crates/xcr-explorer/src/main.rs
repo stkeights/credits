@@ -3,6 +3,8 @@
 
 //! Standalone keyless CLI entrypoint for `xcr-explorer`.
 
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
@@ -169,7 +171,11 @@ fn main() {
         eprintln!("failed to bind --http {bind}: {e}");
         process::exit(1);
     });
-    let browser_url = browser_url_for(listener.local_addr().unwrap());
+    let local_addr = listener.local_addr().unwrap_or_else(|e| {
+        eprintln!("failed to read bound address for --http {bind}: {e}");
+        process::exit(1);
+    });
+    let browser_url = browser_url_for(local_addr);
 
     println!("==========================================================================");
     println!(
