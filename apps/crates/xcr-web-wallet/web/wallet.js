@@ -32,7 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
-    const CSRF = "__XCR_CSRF_TOKEN__";
+    const CSRF = (document.querySelector('meta[name="xcr-csrf"]')?.getAttribute('content') || '');
     const BITS_PER_XCR = 1_000_000_000_000n;
     const MAX_U128 = (1n << 128n) - 1n;
     let posWatchTimer = null;
@@ -99,13 +99,19 @@
       }
     }
 
+    function setTone(el, tone) {
+      if (!el) return;
+      el.classList.remove('text-green', 'text-gold', 'text-danger', 'text-muted');
+      if (tone) el.classList.add(tone);
+    }
+
     function showToast(msg) {
       const t = document.getElementById('toast');
       t.textContent = msg;
-      t.style.display = 'block';
+      t.classList.add('show');
       if (toastTimer) clearTimeout(toastTimer);
       toastTimer = setTimeout(() => {
-        t.style.display = 'none';
+        t.classList.remove('show');
         toastTimer = null;
       }, 5500);
     }
@@ -120,16 +126,16 @@
       if (r.locked) {
         walletEncryptedAndUnlocked = false;
         lp.textContent = '🔒 Locked (encrypted)';
-        lp.style.color = 'var(--gold)';
+        setTone(lp, 'text-gold');
       } else {
         walletEncryptedAndUnlocked = !!r.encrypted_on_disk;
         lp.textContent = r.encrypted_on_disk ? '🔓 Encrypted & Unlocked' : '🔓 Unlocked';
-        lp.style.color = 'var(--green)';
+        setTone(lp, 'text-green');
       }
       const curRow = document.getElementById('walletCurPassRow');
-      if (curRow) curRow.style.display = walletEncryptedAndUnlocked ? 'flex' : 'none';
+      if (curRow) curRow.classList.toggle('hidden', !walletEncryptedAndUnlocked);
       const faucetBtn = document.getElementById('faucetBtn');
-      if (faucetBtn) faucetBtn.style.display = (r.network === 'mainnet') ? 'none' : '';
+      if (faucetBtn) faucetBtn.classList.toggle('hidden', r.network === 'mainnet');
       const vaultAmtEl = document.getElementById('vaultAmt');
       const vaultBtnEl = document.getElementById('vaultQueueBtn');
       const vaultNoteEl = document.getElementById('vaultNote');
@@ -150,12 +156,26 @@
       document.getElementById('vaultBal').textContent = r.vault_balance;
 
       const box = document.getElementById('vaultPending');
-      box.innerHTML = '';
+      box.textContent = '';
       (r.vault_pending || []).forEach(w => {
         const div = document.createElement('div');
         div.className = 'receipt';
-        div.innerHTML = `<div class="row"><span>#${esc(w.id)}: <b>${esc(w.amount)}</b></span>
-          <button class="warn" style="padding:4px 8px;font-size:11px;" onclick="cancelVault(${Number(w.id)})">Cancel</button></div>`;
+        const row = document.createElement('div');
+        row.className = 'row';
+        const label = document.createElement('span');
+        label.appendChild(document.createTextNode(`#${w.id}: `));
+        const amt = document.createElement('b');
+        amt.textContent = String(w.amount ?? '');
+        label.appendChild(amt);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'warn btn-sm';
+        btn.textContent = 'Cancel';
+        const wid = Number(w.id);
+        btn.addEventListener('click', () => cancelVault(wid));
+        row.appendChild(label);
+        row.appendChild(btn);
+        div.appendChild(row);
         box.appendChild(div);
       });
 
@@ -164,36 +184,61 @@
       if (hist.entries && hist.entries.length > 0) {
         hbox.innerHTML = hist.entries.slice().reverse().map(e => `
           <div class="receipt">
-            <div class="row"><strong style="color:${String(e.kind).includes('in') || e.kind === 'received' ? 'var(--green)' : 'var(--gold)'}">${esc(String(e.kind).toUpperCase())}</strong><span class="mono">${esc(e.amount)}</span></div>
+            <div class="row"><strong class="${String(e.kind).includes('in') || e.kind === 'received' ? 'text-green' : 'text-gold'}">${esc(String(e.kind).toUpperCase())}</strong><span class="mono">${esc(e.amount)}</span></div>
             ${e.memo ? `<div>Memo: <b>${esc(e.memo)}</b></div>` : ''}
-            <div class="mono" style="color:var(--muted)">${esc(e.reference)}</div>
+            <div class="mono text-muted">${esc(e.reference)}</div>
           </div>
         `).join('');
       } else {
-        hbox.innerHTML = `<span style="color:var(--muted);font-size:12px;">${r.locked ? 'Unlock wallet to view activity.' : 'No activity recorded yet.'}</span>`;
+        hbox.innerHTML = `<span class="text-muted fs-12">${r.locked ? 'Unlock wallet to view activity.' : 'No activity recorded yet.'}</span>`;
       }
 
       const cRes = await apiGet('/api/contacts');
       const cBox = document.getElementById('contactPills');
-      cBox.innerHTML = '';
+      cBox.textContent = '';
       (cRes.contacts || []).forEach(c => {
         const span = document.createElement('span');
         span.className = 'chip-btn';
         span.textContent = `@${c.alias}`;
-        span.onclick = () => { document.getElementById('payTo').value = `@${c.alias}`; };
+        span.addEventListener('click', () => { document.getElementById('payTo').value = `@${c.alias}`; });
         cBox.appendChild(span);
       });
 
       const sRes = await apiGet('/api/subs');
       const sBox = document.getElementById('subsList');
-      sBox.innerHTML = (sRes.mandates || []).map(m => `
-        <div class="receipt">
-          <div class="row"><span><b>#${esc(m.id)} ${esc(m.label)}</b> (${esc(m.amount)})</span>
-            ${m.active ? `<button class="warn" style="padding:3px 8px;font-size:11px;" onclick="cancelSub(${Number(m.id)})">Cancel</button>` : '<span style="color:var(--muted)">Cancelled</span>'}
-          </div>
-          <div class="mono" style="color:var(--muted)">Cycles paid: ${esc(m.cycles)} · To: ${esc(m.recipient)}</div>
-        </div>
-      `).join('');
+      sBox.textContent = '';
+      (sRes.mandates || []).forEach(m => {
+        const card = document.createElement('div');
+        card.className = 'receipt';
+        const row = document.createElement('div');
+        row.className = 'row';
+        const title = document.createElement('span');
+        const strong = document.createElement('b');
+        strong.textContent = `#${m.id} ${m.label}`;
+        title.appendChild(strong);
+        title.appendChild(document.createTextNode(` (${m.amount})`));
+        row.appendChild(title);
+        if (m.active) {
+          const cancelBtn = document.createElement('button');
+          cancelBtn.type = 'button';
+          cancelBtn.className = 'warn btn-xs';
+          cancelBtn.textContent = 'Cancel';
+          const sid = Number(m.id);
+          cancelBtn.addEventListener('click', () => cancelSub(sid));
+          row.appendChild(cancelBtn);
+        } else {
+          const status = document.createElement('span');
+          status.className = 'text-muted';
+          status.textContent = 'Cancelled';
+          row.appendChild(status);
+        }
+        const meta = document.createElement('div');
+        meta.className = 'mono text-muted';
+        meta.textContent = `Cycles paid: ${m.cycles} · To: ${m.recipient}`;
+        card.appendChild(row);
+        card.appendChild(meta);
+        sBox.appendChild(card);
+      });
     }
 
     function parseXcrUriIntoFields(raw) {
@@ -248,10 +293,10 @@
       const video = document.getElementById('qrVideo');
       if (video) {
         video.srcObject = null;
-        video.style.display = 'none';
+        video.classList.add('hidden');
       }
       const stopBtn = document.getElementById('stopCamBtn');
-      if (stopBtn) stopBtn.style.display = 'none';
+      if (stopBtn) stopBtn.classList.add('hidden');
     }
 
     async function startCameraScan() {
@@ -264,9 +309,9 @@
       try {
         qrScanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
         video.srcObject = qrScanStream;
-        video.style.display = 'block';
+        video.classList.remove('hidden');
         const stopBtn = document.getElementById('stopCamBtn');
-        if (stopBtn) stopBtn.style.display = 'inline-block';
+        if (stopBtn) stopBtn.classList.remove('hidden');
         await video.play();
         const detector = new BarcodeDetector({ formats: ['qr_code'] });
         qrScanTimer = setInterval(async () => {
@@ -292,7 +337,7 @@
         const cur = curEl ? curEl.value : '';
         if (!cur) {
           const out = document.getElementById('lightOut');
-          out.style.color = 'var(--gold)';
+          setTone(out, 'text-gold');
           out.textContent = 'Enter your current passphrase in the masked field below to rotate passphrases.';
           if (curEl) curEl.focus();
           return;
@@ -303,7 +348,7 @@
       pwEl.value = '';
       if (curEl) curEl.value = '';
       const out = document.getElementById('lightOut');
-      out.style.color = r.ok ? 'var(--green)' : 'var(--danger)';
+      setTone(out, r.ok ? 'text-green' : 'text-danger');
       out.textContent = r.message || (r.ok ? '✓ Keystore ready' : r.error);
       await refresh();
     }
@@ -323,11 +368,11 @@
       const vImg = document.getElementById('vouchQrImg');
       if (vImg) vImg.removeAttribute('src');
       const vOut = document.getElementById('vouchOut');
-      if (vOut) vOut.style.display = 'none';
+      if (vOut) vOut.classList.add('hidden');
       const rList = document.getElementById('receiptList');
       if (rList) rList.textContent = '';
       const out = document.getElementById('lightOut');
-      out.style.color = 'var(--gold)';
+      setTone(out, 'text-gold');
       out.textContent = '🔒 Master seed scrubbed from RAM';
       await refresh();
     }
@@ -337,7 +382,7 @@
       const uri = encodeURIComponent(document.getElementById('payTo').value);
       const r = await apiPost(`/api/contacts/add?alias=${alias}&uri=${uri}`);
       const out = document.getElementById('lightOut');
-      out.style.color = r.saved ? 'var(--green)' : 'var(--danger)';
+      setTone(out, r.saved ? 'text-green' : 'text-danger');
       out.textContent = r.saved ? `✓ Saved contact @${r.alias}` : `Error: ${r.error}`;
       document.getElementById('newAlias').value = '';
       await refresh();
@@ -351,17 +396,17 @@
       const box = document.getElementById('posResult');
       if (res.accepted) {
         const warnHtml = res.announce_ok === false
-          ? `<div style="color:var(--gold);font-weight:700;">⚠ Stealth announcement warning: ${esc(res.announce_warning || 'announcement failed — recipient may not auto-detect output')}</div>`
+          ? `<div class="text-gold fw-700">⚠ Stealth announcement warning: ${esc(res.announce_warning || 'announcement failed — recipient may not auto-detect output')}</div>`
           : '';
         box.innerHTML = `
-          <div style="color:var(--green);font-weight:700;">✓ 1-RTT FINALIZED (${esc(res.latency_ms ?? res.estimated_latency_ms ?? 0)} ms | ${esc(res.bulletproof_bytes)}B Bulletproof)</div>
+          <div class="text-green fw-700">✓ 1-RTT FINALIZED (${esc(res.latency_ms ?? res.estimated_latency_ms ?? 0)} ms | ${esc(res.bulletproof_bytes)}B Bulletproof)</div>
           <div class="mono">Tx: ${esc(String(res.tx_id).slice(0, 24))}...</div>
           <div>Fee: <b>${esc(res.fee_worker)}</b> worker + <b>${esc(res.fee_endurance)}</b> endurance + <b>${esc(res.fee_burned)}</b> burned</div>
           <div>Encrypted Memo: <b>${esc(res.decrypted_invoice)}</b></div>
           ${warnHtml}
         `;
       } else {
-        box.innerHTML = `<div style="color:var(--danger);font-weight:700;">Rejected: ${esc(res.error)}</div>`;
+        box.innerHTML = `<div class="text-danger fw-700">Rejected: ${esc(res.error)}</div>`;
       }
       await refresh();
     }
@@ -376,13 +421,13 @@
       const wantReceipt = document.getElementById('regReceipt').checked ? '&receipt=1' : '';
       const r = await apiGet(`/api/invoice-uri?amount=${amt}&invoice=${encodeURIComponent(inv)}&memo=${memo}${wantReceipt}`);
       if (!r._ok || !r.uri) {
-        document.getElementById('regStatus').innerHTML = `<div style="color:var(--danger);font-weight:700;">Error: ${esc(r.error || 'Could not open checkout invoice')}</div>`;
+        document.getElementById('regStatus').innerHTML = `<div class="text-danger fw-700">Error: ${esc(r.error || 'Could not open checkout invoice')}</div>`;
         return;
       }
       document.getElementById('regQrImg').src = `/api/qr.svg?data=${encodeURIComponent(r.uri)}`;
       document.getElementById('regUriText').textContent = r.uri.slice(0, 52) + '…';
-      document.getElementById('regQrWrap').style.display = 'block';
-      document.getElementById('regStatus').innerHTML = `<span style="color:var(--gold)">Watching 1-byte view tags for <b>${esc(inv)}</b> (${esc(rawAmt)} XCR)...</span>`;
+      document.getElementById('regQrWrap').classList.remove('hidden');
+      document.getElementById('regStatus').innerHTML = `<span class="text-gold">Watching 1-byte view tags for <b>${esc(inv)}</b> (${esc(rawAmt)} XCR)...</span>`;
       if (posWatchTimer) clearInterval(posWatchTimer);
       posWatchTimer = setInterval(async () => {
         await apiPost('/api/scan-stealth');
@@ -407,7 +452,7 @@
         if (st.receipt) {
           // Travel-rule details are in the receipt book (/api/receipts), not in the public poll.
           const extra = st.refundable ? ' · refundable privately' : '';
-          document.getElementById('regStatus').insertAdjacentHTML('beforeend', `<div class="mono" style="color:var(--green)">Receipt received${extra}</div>`);
+          document.getElementById('regStatus').insertAdjacentHTML('beforeend', `<div class="mono text-green">Receipt received${extra}</div>`);
           return;
         }
         await new Promise(r => setTimeout(r, 1500));
@@ -421,7 +466,7 @@
       if (!r._ok || !r.receipts || r.receipts.length === 0) {
         loadedReceipts = [];
         const span = document.createElement('span');
-        span.style.color = 'var(--muted)';
+        span.className = 'text-muted';
         span.textContent = r.locked ? 'Unlock the wallet to see receipts.' : (r.error || 'No receipts yet.');
         box.appendChild(span);
         return;
@@ -429,9 +474,7 @@
       loadedReceipts = r.receipts;
       loadedReceipts.forEach(x => {
         const card = document.createElement('div');
-        card.className = 'receipt';
-        card.style.display = 'grid';
-        card.style.gap = '4px';
+        card.className = 'receipt grid-gap-4';
 
         const top = document.createElement('div');
         const b = document.createElement('b');
@@ -439,43 +482,43 @@
         top.appendChild(b);
         top.appendChild(document.createTextNode(' ' + (x.invoice || '') + ' '));
         const meta = document.createElement('span');
-        meta.style.color = 'var(--muted)';
+        meta.className = 'text-muted';
         meta.textContent = `${x.received} · from ${x.payer}${x.confirmed ? ' · confirmed on chain' : ' · match it to your deposit'}`;
         top.appendChild(meta);
         card.appendChild(top);
 
         if (x.travel_rule) {
           const tr = document.createElement('div');
-          tr.className = 'mono';
-          tr.style.fontSize = '12px';
+          tr.className = 'mono fs-12';
           tr.textContent = `Travel rule: ${x.travel_rule} `;
           const copyBtn = document.createElement('button');
+          copyBtn.type = 'button';
           copyBtn.className = 'sec';
           copyBtn.textContent = 'Copy IVMS101';
-          copyBtn.onclick = () => copyIvms(x);
+          copyBtn.addEventListener('click', () => copyIvms(x));
           tr.appendChild(copyBtn);
           card.appendChild(tr);
         }
 
         if (x.refundable) {
           const rRow = document.createElement('div');
-          rRow.style.display = 'flex';
-          rRow.style.gap = '6px';
+          rRow.className = 'flex-row';
           const amtInput = document.createElement('input');
           amtInput.type = 'text';
           amtInput.placeholder = `Refund XCR (paid ${x.amount})`;
           amtInput.autocomplete = 'off';
           amtInput.spellcheck = false;
-          amtInput.style.flex = '1';
+          amtInput.className = 'flex-1';
           const refBtn = document.createElement('button');
+          refBtn.type = 'button';
           refBtn.textContent = 'Refund privately';
-          refBtn.onclick = () => refundReceipt(x, amtInput.value.trim());
+          refBtn.addEventListener('click', () => refundReceipt(x, amtInput.value.trim()));
           rRow.appendChild(amtInput);
           rRow.appendChild(refBtn);
           card.appendChild(rRow);
         } else {
           const noRef = document.createElement('span');
-          noRef.style.color = 'var(--muted)';
+          noRef.className = 'text-muted';
           noRef.textContent = x.refunded_any ? ('Refunded ' + x.refunded) : 'No return address';
           card.appendChild(noRef);
         }
@@ -551,15 +594,15 @@
           }
         } catch (_) {}
         document.getElementById('vouchUriBox').value = res.uri;
-        document.getElementById('vouchOut').style.display = 'block';
+        document.getElementById('vouchOut').classList.remove('hidden');
         const warn = res.announce_ok === false
           ? ` ⚠ ${res.announce_warning || 'stealth announce warning'}`
           : '';
-        statusEl.style.color = res.announce_ok === false ? 'var(--gold)' : 'var(--green)';
+        setTone(statusEl, res.announce_ok === false ? 'text-gold' : 'text-green');
         statusEl.textContent = `✓ Locked voucher (${res.latency_ms} ms — copy link/QR now; secret is not stored in History)${warn}`;
         await refresh();
       } else {
-        statusEl.style.color = 'var(--danger)';
+        setTone(statusEl, 'text-danger');
         statusEl.textContent = `Error: ${res.error}`;
       }
     }
@@ -571,11 +614,11 @@
       const statusEl = document.getElementById('vouchStatus');
       if (res.accepted) {
         inputEl.value = '';
-        statusEl.style.color = 'var(--green)';
+        setTone(statusEl, 'text-green');
         statusEl.textContent = `✓ Redeemed +${res.amount} into Pocket!`;
         await refresh();
       } else {
-        statusEl.style.color = 'var(--danger)';
+        setTone(statusEl, 'text-danger');
         statusEl.textContent = `Claim failed: ${res.error}`;
       }
     }
@@ -609,10 +652,10 @@
       const res = await apiGet('/api/light-verify');
       const out = document.getElementById('lightOut');
       if (res._ok && res.verified === true) {
-        out.style.color = 'var(--green)';
+        setTone(out, 'text-green');
         out.textContent = `✓ Merkle verified (${res.proof_bytes}B, root ${String(res.root || '').slice(0, 14)}...)`;
       } else {
-        out.style.color = 'var(--danger)';
+        setTone(out, 'text-danger');
         out.textContent = `✗ Merkle verification FAILED (${res.error || res.root || 'proof unverified'})`;
       }
     }
@@ -621,11 +664,11 @@
       const res = await apiPost('/api/scan-stealth');
       const out = document.getElementById('lightOut');
       if (!res._ok) {
-        out.style.color = 'var(--danger)';
+        setTone(out, 'text-danger');
         out.textContent = `Error: ${res.error}`;
         return;
       }
-      out.style.color = 'var(--green)';
+      setTone(out, 'text-green');
       const m = (res.memos && res.memos.length) ? ` [${res.memos.join(', ')}]` : '';
       out.textContent = `✓ Scanned ${res.scanned} -> Claimed ${res.claimed} (${res.amount})${m}`;
       await refresh();
@@ -929,7 +972,7 @@
         line.textContent = `${s.ceiling} at once · ${s.monthly} a month · ${s.spent_this_month} spent, ${s.left_this_month} left this month`;
         div.appendChild(name);
         div.appendChild(line);
-        div.onclick = () => { document.getElementById('mpOrigin').value = s.origin; };
+        div.addEventListener('click', () => { document.getElementById('mpOrigin').value = s.origin; });
         box.appendChild(div);
       });
     }
@@ -973,12 +1016,14 @@
         const line = document.createElement('div');
         line.textContent = `The agent asks to pay ${a.amount} (${a.what}) to ${a.recipient} for ${a.resource}`;
         const yes = document.createElement('button');
+        yes.type = 'button';
         yes.textContent = 'Approve';
-        yes.onclick = () => answerAgent(a.id, 'approve');
+        yes.addEventListener('click', () => answerAgent(a.id, 'approve'));
         const no = document.createElement('button');
+        no.type = 'button';
         no.className = 'sec';
         no.textContent = 'Decline';
-        no.onclick = () => answerAgent(a.id, 'decline');
+        no.addEventListener('click', () => answerAgent(a.id, 'decline'));
         div.appendChild(line);
         div.appendChild(yes);
         div.appendChild(no);
@@ -1026,6 +1071,71 @@
       if (stealthPollTimer) clearInterval(stealthPollTimer);
       if (toastTimer) clearTimeout(toastTimer);
       stopCameraScan();
+    });
+
+    const ACTIONS = {
+      encryptOrUnlock,
+      lockWallet,
+      verifyLight,
+      scanStealth,
+      claimFaucet,
+      applyScannedUri,
+      startCameraScan,
+      stopCameraScan,
+      saveContact,
+      tapPay,
+      createPosQr,
+      mintVoucher,
+      redeemVoucher,
+      revealBackup,
+      restoreBackup,
+      queueVault,
+      addSub,
+      runSubs,
+      sendBatch,
+      splitShamir,
+      combineShamir,
+      coldSignUi,
+      signMultisig,
+      lockHtlcSwap,
+      openChan,
+      tickChan,
+      closeChan,
+      issueCheck,
+      cashCheck,
+      cancelCheck,
+      issueLimitedKey,
+      issueToken,
+      runSupplyCheck,
+      testJsonRpc,
+      lookupOnchainHandle,
+      loadOrderBook,
+      loadPolls,
+      loadDeeds,
+      loadPoolsAndPrices,
+      previewPayButton,
+      loadReceipts,
+      makeDepositLink,
+      publishReserves,
+      saveMicropassSite,
+      loadMicropassSites,
+      saveAgentPolicy,
+      toggleAgentPause,
+    };
+
+    document.addEventListener('click', (event) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const selectEl = target.closest('[data-select-on-click]');
+      if (selectEl && typeof selectEl.select === 'function') {
+        selectEl.select();
+      }
+      const actionEl = target.closest('[data-action]');
+      if (!actionEl) return;
+      const action = actionEl.getAttribute('data-action');
+      if (action && Object.prototype.hasOwnProperty.call(ACTIONS, action)) {
+        ACTIONS[action]();
+      }
     });
 
     refresh();

@@ -46,6 +46,8 @@
 //! The first tests need no node (the gateway points at a closed port); the last runs a real
 //! daemon, a shop's gateway and a visitor's gateway, and checks the money.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -251,7 +253,7 @@ fn token_in(page: &str, marker: &str) -> String {
 fn wallet_token(addr: SocketAddr) -> String {
     token_in(
         &send(addr, "GET", "/", &same_origin(addr), "").body,
-        "const CSRF = \"",
+        r#"name="xcr-csrf" content=""#,
     )
 }
 

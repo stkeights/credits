@@ -74,7 +74,7 @@ impl LiveWalletGateway {
                     nonce,
                     daily_limit,
                 }) => (balance, nonce, daily_limit),
-                _ => (Amount::ZERO, 0, Amount::from_credits(250).unwrap()),
+                _ => (Amount::ZERO, 0, xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT),
             },
             _ => (Amount::ZERO, 0, Amount::ZERO),
         };

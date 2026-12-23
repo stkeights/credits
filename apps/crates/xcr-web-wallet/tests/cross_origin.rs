@@ -48,6 +48,8 @@
 //!
 //! No node runs: the gateway points at a closed local port. Nothing tested here needs the node.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
@@ -274,7 +276,8 @@ fn from_wallet_page(addr: SocketAddr) -> String {
 fn session_token(addr: SocketAddr) -> String {
     let page = send(addr, "GET", "/", &from_wallet_page(addr), "");
     assert_eq!(page.code, 200);
-    let start = page.body.find("const CSRF = \"").unwrap() + "const CSRF = \"".len();
+    let marker = r#"name="xcr-csrf" content=""#;
+    let start = page.body.find(marker).unwrap() + marker.len();
     page.body[start..start + 32].to_owned()
 }
 
@@ -462,7 +465,7 @@ fn only_the_operator_gets_the_wallet_page_or_its_token() {
             let r = send(addr, "GET", path, &headers, "");
             assert_eq!(r.code, 401, "{path} with {headers:?}: {}", r.body);
             assert!(
-                !r.body.contains("const CSRF"),
+                !r.body.contains("xcr-csrf") && !r.body.contains("const CSRF"),
                 "{path}: the page's token leaked"
             );
         }
@@ -495,7 +498,7 @@ fn only_the_operator_gets_the_wallet_page_or_its_token() {
     );
     let login = send(addr, "GET", "/login", &opened, "");
     assert_eq!(login.code, 200, "{}", login.body);
-    assert!(!login.body.contains(&token) && !login.body.contains("const CSRF"));
+    assert!(!login.body.contains(&token) && !login.body.contains("xcr-csrf"));
     assert!(
         login.head.contains("frame-ancestors 'none'"),
         "{}",
@@ -507,7 +510,7 @@ fn only_the_operator_gets_the_wallet_page_or_its_token() {
     // The token, by a program; the session cookie the right token buys, by the browser.
     let page = send(addr, "GET", "/", &as_operator(addr), "");
     assert_eq!(page.code, 200);
-    assert!(page.body.contains("const CSRF"));
+    assert!(page.body.contains(r#"name="xcr-csrf" content=""#));
     let r = send(
         addr,
         "POST",
@@ -529,7 +532,7 @@ fn only_the_operator_gets_the_wallet_page_or_its_token() {
     assert!(!set_cookie.contains(&token), "the cookie is not the token");
     let page = send(addr, "GET", "/", &from_wallet_page(addr), "");
     assert_eq!(page.code, 200);
-    assert!(page.body.contains("const CSRF"));
+    assert!(page.body.contains(r#"name="xcr-csrf" content=""#));
     let r = send(addr, "GET", "/api/state", &from_wallet_page(addr), "");
     assert_eq!(r.code, 200, "{}", r.body);
 
@@ -682,7 +685,7 @@ fn a_reverse_proxy_in_front_of_the_public_listener_cannot_reach_the_wallet() {
         );
         assert_eq!(r.code, 403, "{proxy_header}: {}", r.body);
         assert!(r.body.contains("proxy"), "{}", r.body);
-        assert!(!r.body.contains("const CSRF"));
+        assert!(!r.body.contains("xcr-csrf"));
     }
     stop(wallet, dir);
 }

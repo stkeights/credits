@@ -3,6 +3,8 @@
 
 //! Loopback browser wallet & standalone practice-chain CLI entrypoint (`xcr-web-wallet`).
 
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
@@ -345,7 +347,7 @@ fn main() {
         let w_path = wallet_path.unwrap_or_else(|| PathBuf::from("./credit.wallet"));
         xcr_wallet::set_cli_network(network);
         let target_node = live_node_addr.unwrap_or_else(|| match network {
-            xcr_consensus::NetworkProfile::LocalDevnet => "127.0.0.1:9500".parse().unwrap(),
+            xcr_consensus::NetworkProfile::LocalDevnet => SocketAddr::from(([127, 0, 0, 1], 9500)),
             _ => xcr_wallet::cli_wallet_node(&w_path),
         });
         println!("==========================================================================");

@@ -4,10 +4,15 @@
 
 Loopback-only, zero-CDN HTML/CSS/JS **Browser Wallet UI**, `<xcr-micropass>` visitor wallet popup, and standalone practice-chain sandbox for **Credits (`XCR`)**.
 
-- **Loopback-only isolation:** The browser wallet listener (`--wallet-http 127.0.0.1:PORT` or `[::1]:PORT`) refuses non-loopback addresses and DNS hostnames at bind time, enforces strict `Origin` / `Sec-Fetch-Site` / DNS-rebinding / reverse-proxy checks (`xcr-http-kit::http_guard`), and requires a fresh owner-only operator token (`0600` / Windows protected DACL) or one-time 60-second login launcher (`--open`) at every startup.
+- **Loopback-only isolation:** The browser wallet listener (`--wallet-http 127.0.0.1:PORT` or `[::1]:PORT`) refuses non-loopback addresses and DNS hostnames at bind time, enforces strict `Origin` / `Sec-Fetch-Site` / DNS-rebinding / reverse-proxy checks (`xcr-http-kit::http_guard`), serves wallet assets (`/wallet.css`, `/wallet.js`) under a zero-`'unsafe-inline'` Content-Security-Policy (`script-src 'self'; style-src 'self'`) with zero inline event handlers, exposes an unauthenticated liveness endpoint (`GET /healthz` returning `200 OK {"ok":true}`), and requires a fresh owner-only operator token (`0600` / Windows protected DACL) or one-time 60-second login launcher (`--open`) at every startup.
 - **Two-slot memory-hard keystore:** Supports `XCRENC06` Argon2id + ChaCha20-Poly1305 two-slot wallet files (preserving paired duress slots on passphrase rotation), unified loopback brute-force rate limiting, Shamir secret sharing, and 24-word recovery.
 - **`<xcr-micropass>` visitor wallet (`/micropass`):** Lets third-party websites open a cross-origin-isolated confirmation popup so visitors can pay `HTTP 402` challenges from per-origin monthly envelope budgets without logins, cookies, or accounts.
 - **Full payment instruments & standalone sandbox:** Supports private Bulletproof transfers, stealth sweeps, bearer cash vouchers, negotiable digital cheques (`live_wallet/cheques.rs`), HTLC atomic swaps, payment channels, recurring subscriptions, cold/multisig signing, MCP AI-agent budgets (`/mcp`), and an in-process standalone practice chain when started with no network flag.
+
+## Security & Audit Posture
+
+- **Zero third-party dependencies & hand-rolled cryptography:** `xcr-web-wallet` and its pinned `xcr-org` dependencies contain **zero** `crates.io` crates (`Cargo.lock` is verified in CI by `cargo deny check`). All cryptographic primitives (Argon2id, ChaCha20-Poly1305, BLAKE2s/SHAKE256, X25519, Ed25519/Schnorr, ML-KEM-768, ML-DSA-65, SLH-DSA-256s, WOTS+/FORS, Bulletproofs, and STARKs) are first-party hand-rolled Rust implementations in `xcr-protocol`.
+- **Pre-mainnet audit status:** Prior to Mainnet genesis (`2027-01-01T00:00:00Z`), the workspace undergoes continuous internal security hardening, differential testing, fuzzing, and cross-origin browser verification, but has **not yet completed an independent third-party cryptographic audit**. Treat pre-audit software accordingly and avoid custodying funds you cannot afford to lose until independent external audit reports are published.
 
 ## Crate layout
 

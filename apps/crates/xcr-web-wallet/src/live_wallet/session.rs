@@ -257,7 +257,7 @@ impl LiveWalletGateway {
         {
             // Practice-network auto-faucet: signed by the Account's own key for this network,
             // never attempted on Mainnet.
-            let grant_from_miner = Amount::from_credits(20).unwrap();
+            let grant_from_miner = Amount::from_bits(20 * xcr_primitives::BITS_PER_CREDIT);
             let daily_limit = DEFAULT_ACCOUNT_DAILY_LIMIT;
             let (address, public_key, signature) = xcr_sdk::sign_account_registration(
                 &seed.chain_domain(),

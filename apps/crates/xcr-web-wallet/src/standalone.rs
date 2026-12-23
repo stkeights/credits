@@ -124,6 +124,31 @@ pub fn serve_gateway_with_token(
         let full_target = parts.next().unwrap_or("/");
         let (path, query) = full_target.split_once('?').unwrap_or((full_target, ""));
 
+        if method == "GET" && path == "/healthz" {
+            if surface == crate::server::Surface::Wallet
+                && let Some(why) = http_guard::refuse_wallet_request_from(
+                    &req_text,
+                    Some(peer_addr.ip().to_canonical()),
+                )
+            {
+                let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
+                conn.respond(
+                    "403 Forbidden",
+                    "application/json",
+                    crate::ui::WALLET_STRICT_HEADERS,
+                    body.as_bytes(),
+                );
+                continue;
+            }
+            let hdrs = if surface == crate::server::Surface::Wallet {
+                crate::ui::WALLET_STRICT_HEADERS
+            } else {
+                http_guard::response_headers(surface, Endpoint::Shop { cors: false })
+            };
+            conn.respond("200 OK", "application/json", hdrs, br#"{"ok":true}"#);
+            continue;
+        }
+
         let kind = match http_guard::admit(surface, method, path, &req_text, peer_addr.ip()) {
             Ok(kind) => kind,
             Err((status, why)) => {
@@ -131,14 +156,17 @@ pub fn serve_gateway_with_token(
                 conn.respond(
                     status,
                     "application/json",
-                    http_guard::response_headers(surface, Endpoint::Wallet),
+                    crate::ui::WALLET_STRICT_HEADERS,
                     body.as_bytes(),
                 );
                 continue;
             }
         };
         // On the wallet listener, only the operator (`crate::operator`).
-        let extra_hdrs = http_guard::response_headers(surface, kind);
+        let extra_hdrs = match kind {
+            Endpoint::Wallet => crate::ui::WALLET_STRICT_HEADERS,
+            _ => http_guard::response_headers(surface, kind),
+        };
         let Some(operator_bearer) = crate::operator::admit_operator(
             &mut gate, surface, method, path, &req_text, &mut conn, extra_hdrs,
         ) else {
@@ -165,6 +193,16 @@ pub fn serve_gateway_with_token(
                 "200 OK",
                 "text/html; charset=utf-8",
                 Cow::Borrowed(&rendered_wallet_html),
+            ),
+            ("GET", "/wallet.css") => (
+                "200 OK",
+                "text/css; charset=utf-8",
+                Cow::Borrowed(crate::ui::WALLET_CSS),
+            ),
+            ("GET", "/wallet.js") => (
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                Cow::Borrowed(crate::ui::WALLET_JS),
             ),
             ("GET", "/embed/xcr-checkout.js") => (
                 "200 OK",
@@ -452,18 +490,44 @@ mod tests {
             crate::operator::operator_request(addr, &token, method, target, "", b"").unwrap()
         };
 
+        // Unauthenticated GET /healthz returns 200 OK {"ok":true} on both listeners.
+        let (hz_pub_code, hz_pub_body) = http_request(public_addr, "GET", "/healthz").unwrap();
+        assert_eq!((hz_pub_code, hz_pub_body.as_str()), (200, r#"{"ok":true}"#));
+        let (hz_wal_code, hz_wal_body) = http_request(addr, "GET", "/healthz").unwrap();
+        assert_eq!((hz_wal_code, hz_wal_body.as_str()), (200, r#"{"ok":true}"#));
+
         // Another program on this computer gets neither the page nor its CSRF token, nor any of
         // the wallet's routes, read-only or not.
-        for target in ["/", "/api/state", "/api/history", "/api/light-verify"] {
+        for target in [
+            "/",
+            "/wallet.js",
+            "/wallet.css",
+            "/api/state",
+            "/api/history",
+            "/api/light-verify",
+        ] {
             let (code, body) = http_request(addr, "GET", target).unwrap();
             assert_eq!(code, 401, "{target}: {body}");
-            assert!(!body.contains("const CSRF"), "{target}");
+            assert!(!body.contains("xcr-csrf"), "{target}");
         }
-        let (code_ui, html) = op("GET", "/");
+        let (code_ui, ui_hdrs, html) = crate::http_exchange(
+            addr,
+            "GET",
+            "/",
+            &format!("Authorization: Bearer {}\r\n", token.as_str()),
+            b"",
+        )
+        .unwrap();
         assert_eq!(code_ui, 200);
+        assert!(ui_hdrs.contains("script-src 'self'"), "{ui_hdrs}");
+        assert!(ui_hdrs.contains("style-src 'self'"), "{ui_hdrs}");
+        assert!(!ui_hdrs.contains("'unsafe-inline'"), "{ui_hdrs}");
         assert!(html.contains("Credits (∀ / XCR) Wallet"));
-        let tok_idx = html.find("const CSRF = \"").unwrap() + "const CSRF = \"".len();
+        let marker = r#"name="xcr-csrf" content=""#;
+        let tok_idx = html.find(marker).unwrap() + marker.len();
         let csrf = &html[tok_idx..tok_idx + 32];
+        assert_eq!(op("GET", "/wallet.js").0, 200);
+        assert_eq!(op("GET", "/wallet.css").0, 200);
 
         let (code_st, st_json) = op("GET", "/api/state");
         assert_eq!(code_st, 200);

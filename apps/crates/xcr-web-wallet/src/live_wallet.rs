@@ -136,6 +136,17 @@ impl Drop for LiveWalletGateway {
     fn drop(&mut self) {
         let secret = std::mem::take(&mut self.webhook_secret);
         zeroize_string(secret);
+        let csrf = std::mem::take(&mut self.csrf_token);
+        zeroize_string(csrf);
+        let html = std::mem::take(&mut self.rendered_wallet_html);
+        zeroize_string(html);
+    }
+}
+
+fn gateway_response_headers(surface: crate::server::Surface, kind: Endpoint) -> &'static str {
+    match kind {
+        Endpoint::Wallet => crate::ui::WALLET_STRICT_HEADERS,
+        _ => http_guard::response_headers(surface, kind),
     }
 }
 
@@ -375,6 +386,34 @@ pub fn serve_live_wallet_gateway_with_options(
         let full_target = parts.next().unwrap_or("/");
         let (path, query) = full_target.split_once('?').unwrap_or((full_target, ""));
 
+        // Unauthenticated lightweight health probe on both surfaces. On the loopback wallet
+        // listener, cross-site / DNS-rebound / proxy requests are still refused so other websites
+        // cannot fingerprint a local wallet.
+        if method == "GET" && path == "/healthz" {
+            if surface == crate::server::Surface::Wallet
+                && let Some(why) = http_guard::refuse_wallet_request_from(
+                    &req_text,
+                    Some(peer_addr.ip().to_canonical()),
+                )
+            {
+                let body = format!(r#"{{"accepted":false,"error":"{why}"}}"#);
+                conn.respond(
+                    "403 Forbidden",
+                    "application/json",
+                    crate::ui::WALLET_STRICT_HEADERS,
+                    body.as_bytes(),
+                );
+                continue;
+            }
+            let hdrs = if surface == crate::server::Surface::Wallet {
+                crate::ui::WALLET_STRICT_HEADERS
+            } else {
+                http_guard::response_headers(surface, Endpoint::Shop { cors: false })
+            };
+            conn.respond("200 OK", "application/json", hdrs, br#"{"ok":true}"#);
+            continue;
+        }
+
         // Which routes exist depends on the listener the request came in by: the public one
         // has only the shop's (`http_guard::admit`).
         let kind = match http_guard::admit(surface, method, path, &req_text, peer_addr.ip()) {
@@ -384,25 +423,20 @@ pub fn serve_live_wallet_gateway_with_options(
                 conn.respond(
                     status,
                     "application/json",
-                    http_guard::response_headers(surface, Endpoint::Wallet),
+                    crate::ui::WALLET_STRICT_HEADERS,
                     body.as_bytes(),
                 );
                 continue;
             }
         };
         // On the wallet listener, only the operator (`crate::operator`).
+        let base_hdrs = gateway_response_headers(surface, kind);
         let Some(operator_bearer) = crate::operator::admit_operator(
-            &mut gate,
-            surface,
-            method,
-            path,
-            &req_text,
-            &mut conn,
-            http_guard::response_headers(surface, kind),
+            &mut gate, surface, method, path, &req_text, &mut conn, base_hdrs,
         ) else {
             continue;
         };
-        let mut extra_hdrs = Cow::Borrowed(http_guard::response_headers(surface, kind));
+        let mut extra_hdrs = Cow::Borrowed(base_hdrs);
         // Relaying signed payments spends nothing of this gateway's, so anyone may post: the
         // relay routes are public endpoints (`http_guard::endpoint`), passed by the check above.
         if path.starts_with("/api/relay") {
@@ -459,6 +493,16 @@ pub fn serve_live_wallet_gateway_with_options(
                 "200 OK",
                 "text/html; charset=utf-8",
                 Cow::Borrowed(&rendered_wallet_html),
+            ),
+            ("GET", "/wallet.css") => (
+                "200 OK",
+                "text/css; charset=utf-8",
+                Cow::Borrowed(crate::ui::WALLET_CSS),
+            ),
+            ("GET", "/wallet.js") => (
+                "200 OK",
+                "application/javascript; charset=utf-8",
+                Cow::Borrowed(crate::ui::WALLET_JS),
             ),
             ("GET", "/embed/xcr-checkout.js") => (
                 "200 OK",
@@ -1140,7 +1184,7 @@ pub fn serve_live_wallet_gateway_with_options(
                     Cow::Borrowed(WALLET_LOCKED_JSON),
                 ),
                 Some(account_addr) => {
-                    if surface == crate::server::Surface::Public
+                    if surface != crate::server::Surface::Wallet
                         && query_param(query, "to").is_some()
                     {
                         (
@@ -1152,14 +1196,12 @@ pub fn serve_live_wallet_gateway_with_options(
                         )
                     } else {
                         let to = match surface {
-                            crate::server::Surface::Public => {
-                                xcr_crypto::format_payable_address(&account_addr)
-                            }
                             crate::server::Surface::Wallet => query_param(query, "to")
                                 .map(percent_decode)
                                 .unwrap_or_else(|| {
                                     xcr_crypto::format_payable_address(&account_addr)
                                 }),
+                            _ => xcr_crypto::format_payable_address(&account_addr),
                         };
                         let amount = query_param(query, "amount")
                             .map(percent_decode)
@@ -1554,11 +1596,17 @@ pub fn serve_live_wallet_gateway_with_options(
                         .unwrap_or(0);
                     match crate::agent_pay::Http402Credential::parse_header(auth) {
                         Some(cred) => {
-                            let mac_check = gw
-                                .http402_gate
-                                .as_ref()
-                                .unwrap()
-                                .check_credential_mac(&cred, &resource, min_price, now);
+                            let Some(mac_check) = gw.http402_gate.as_ref().map(|gate| {
+                                gate.check_credential_mac(&cred, &resource, min_price, now)
+                            }) else {
+                                conn.respond(
+                                    "503 Service Unavailable",
+                                    "application/json",
+                                    &extra_hdrs,
+                                    WALLET_LOCKED_JSON.as_bytes(),
+                                );
+                                continue;
+                            };
                             match mac_check {
                                 Err(e) => (
                                     "402 Payment Required",
@@ -1576,13 +1624,24 @@ pub fn serve_live_wallet_gateway_with_options(
                                         let _ = gw.sweep_gateway_stealth_outputs(can_force);
                                     }
                                     let gross_settled = gw.index.paid_towards(&cred.challenge_id);
-                                    match gw.http402_gate.as_mut().unwrap().verify_and_redeem(
-                                        &cred,
-                                        &resource,
-                                        min_price,
-                                        gross_settled,
-                                        now,
-                                    ) {
+                                    let Some(redeem_res) = gw.http402_gate.as_mut().map(|gate| {
+                                        gate.verify_and_redeem(
+                                            &cred,
+                                            &resource,
+                                            min_price,
+                                            gross_settled,
+                                            now,
+                                        )
+                                    }) else {
+                                        conn.respond(
+                                            "503 Service Unavailable",
+                                            "application/json",
+                                            &extra_hdrs,
+                                            WALLET_LOCKED_JSON.as_bytes(),
+                                        );
+                                        continue;
+                                    };
+                                    match redeem_res {
                                         Ok(()) => (
                                             "200 OK",
                                             "application/json",
@@ -1883,12 +1942,12 @@ mod tests {
     #[test]
     fn public_pay_button_rejects_to_override_and_ui_scripts_are_sound() {
         assert!(
-            !crate::ui::WALLET_AND_POS_HTML.contains(": CSRF_TOKEN")
-                && !crate::ui::WALLET_AND_POS_HTML.contains("(CSRF_TOKEN"),
+            !crate::ui::WALLET_JS.contains(": CSRF_TOKEN")
+                && !crate::ui::WALLET_JS.contains("(CSRF_TOKEN"),
             "wallet.js must not reference undefined CSRF_TOKEN"
         );
         assert!(
-            crate::ui::WALLET_AND_POS_HTML.contains("/api/htlc/lock?to="),
+            crate::ui::WALLET_JS.contains("/api/htlc/lock?to="),
             "wallet.js lockHtlcSwap must pass to="
         );
 
@@ -2070,10 +2129,63 @@ mod tests {
         assert_eq!(root_code, 200);
         let hdrs_lc = root_hdrs.to_ascii_lowercase();
         assert!(hdrs_lc.contains("content-security-policy:"), "{root_hdrs}");
+        assert!(hdrs_lc.contains("script-src 'self'"), "{root_hdrs}");
+        assert!(hdrs_lc.contains("style-src 'self'"), "{root_hdrs}");
+        assert!(
+            !hdrs_lc.contains("'unsafe-inline'"),
+            "wallet CSP must not allow unsafe-inline: {root_hdrs}"
+        );
         assert!(hdrs_lc.contains("x-frame-options: deny"), "{root_hdrs}");
 
+        // External /wallet.js and /wallet.css serve cleanly for authenticated wallet sessions
+        // and stay hidden (404) on the public surface.
+        let (js_code, _, js_body) = crate::http_exchange(
+            owner,
+            "GET",
+            "/wallet.js",
+            &format!("Cookie: {cookie_kv}\r\n"),
+            b"",
+        )
+        .unwrap();
+        assert_eq!(js_code, 200);
+        assert!(js_body.contains("document.addEventListener('click'"));
+        let (css_code, _, css_body) = crate::http_exchange(
+            owner,
+            "GET",
+            "/wallet.css",
+            &format!("Cookie: {cookie_kv}\r\n"),
+            b"",
+        )
+        .unwrap();
+        assert_eq!(css_code, 200);
+        assert!(css_body.contains(".credchip"));
+        assert_eq!(
+            crate::http_request(public, "GET", "/wallet.js").unwrap().0,
+            404
+        );
+        assert_eq!(
+            crate::http_request(public, "GET", "/wallet.css").unwrap().0,
+            404
+        );
+
+        // Unauthenticated GET /healthz returns 200 {"ok":true} on both surfaces, while still
+        // rejecting cross-site browser probes on the loopback wallet listener.
+        let (pub_hz, pub_hz_body) = crate::http_request(public, "GET", "/healthz").unwrap();
+        assert_eq!((pub_hz, pub_hz_body.as_str()), (200, r#"{"ok":true}"#));
+        let (own_hz, own_hz_body) = crate::http_request(owner, "GET", "/healthz").unwrap();
+        assert_eq!((own_hz, own_hz_body.as_str()), (200, r#"{"ok":true}"#));
+        let (evil_hz, _, _) = crate::http_exchange(
+            owner,
+            "GET",
+            "/healthz",
+            "Origin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\n",
+            b"",
+        )
+        .unwrap();
+        assert_eq!(evil_hz, 403);
+
         let csrf = root_body
-            .split("const CSRF = \"")
+            .split(r#"name="xcr-csrf" content=""#)
             .nth(1)
             .and_then(|s| s.split('"').next())
             .expect("extract CSRF token from wallet HTML");

@@ -63,6 +63,26 @@ pub(super) struct MicropassSession {
     pending: VecDeque<(String, MicropassRequest)>,
 }
 
+impl std::fmt::Debug for MicropassSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MicropassSession")
+            .field("token", &"<redacted>")
+            .field("page", &"<redacted>")
+            .field("pending_len", &self.pending.len())
+            .finish()
+    }
+}
+
+impl Drop for MicropassSession {
+    fn drop(&mut self) {
+        let mut token_bytes = std::mem::take(&mut self.token).into_bytes();
+        xcr_crypto::zeroize_bytes(&mut token_bytes);
+        let mut page_bytes = std::mem::take(&mut self.page).into_bytes();
+        xcr_crypto::zeroize_bytes(&mut page_bytes);
+        self.clear_pending();
+    }
+}
+
 impl MicropassSession {
     pub(super) fn new() -> Self {
         let token = Hash32(domain_hash("XCR.GW.MICROPASS_TOKEN.V1", &[&os_random_32()]).0).to_hex()
@@ -76,7 +96,10 @@ impl MicropassSession {
     }
 
     pub(super) fn clear_pending(&mut self) {
-        self.pending.clear();
+        for (id, _) in self.pending.drain(..) {
+            let mut id_bytes = id.into_bytes();
+            xcr_crypto::zeroize_bytes(&mut id_bytes);
+        }
     }
 }
 
@@ -151,6 +174,7 @@ impl LiveWalletGateway {
                     json_escape(&budget),
                 )
             }
+            _ => refused("Unsupported micropass payment decision."),
         }
     }
 
@@ -379,5 +403,26 @@ impl LiveWalletGateway {
             })
             .collect();
         format!(r#"{{"locked":false,"sites":[{}]}}"#, items.join(","))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn micropass_session_debug_redacts_token_and_page_and_drop_zeroizes() {
+        let mut session = MicropassSession::new();
+        let token_copy = session.token.clone();
+        assert_eq!(token_copy.len(), 32);
+        assert!(session.page.contains(&token_copy));
+
+        let dbg = format!("{session:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(!dbg.contains(&token_copy), "Debug leaked token: {dbg}");
+        assert!(!dbg.contains("<!doctype"), "Debug leaked page HTML: {dbg}");
+
+        session.clear_pending();
+        drop(session);
     }
 }

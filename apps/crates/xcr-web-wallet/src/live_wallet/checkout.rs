@@ -138,6 +138,10 @@ impl LiveWalletGateway {
                 }
                 Ok((named, amount))
             }
+            _ => Err((
+                "403 Forbidden",
+                error_json("unsigned invoice registration is only permitted on the wallet surface"),
+            )),
         }
     }
 
