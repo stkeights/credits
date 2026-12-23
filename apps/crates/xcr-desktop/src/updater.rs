@@ -261,6 +261,7 @@ impl UpdatePackage {
 }
 
 /// Why an update was refused. Every refusal leaves the installed app exactly as it was.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdateRefusal {
     /// The manifest lacks a valid classical or quantum-safe signature under the release authority.

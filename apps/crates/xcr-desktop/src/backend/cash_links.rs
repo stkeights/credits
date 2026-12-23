@@ -152,6 +152,19 @@ impl fmt::Debug for NewCashLink {
     }
 }
 
+impl Drop for NewCashLink {
+    fn drop(&mut self) {
+        let mut url = std::mem::take(&mut self.url).into_bytes();
+        xcr_crypto::zeroize_vec(&mut url);
+        let mut text = std::mem::take(&mut self.text).into_bytes();
+        xcr_crypto::zeroize_vec(&mut text);
+        if let Some(pin) = self.pin.take() {
+            let mut pin_bytes = pin.into_bytes();
+            xcr_crypto::zeroize_vec(&mut pin_bytes);
+        }
+    }
+}
+
 /// Everything the Cash links screen shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CashLinksView {
@@ -274,7 +287,7 @@ impl Worker<'_> {
                     kdf_rounds: CASH_LINK_DEFAULT_KDF_ROUNDS,
                 };
                 match cash_link_create_with_seed(&seed, amount, terms, ep) {
-                    Ok(made) => {
+                    Ok(mut made) => {
                         CommunityBook::remember_held(&self.cash_link_book(), &seed, &made.record);
                         self.record(
                             &seed,
@@ -296,8 +309,8 @@ impl Worker<'_> {
                         mutate(self.state(), |s| {
                             s.cash_links.latest = Some(NewCashLink {
                                 claim_id: made.record.claim_id,
-                                url: made.url,
-                                text: made.text,
+                                url: std::mem::take(&mut made.url),
+                                text: std::mem::take(&mut made.text),
                                 pin,
                                 gift: made.gift,
                                 total_cost: made.total_cost,

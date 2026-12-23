@@ -55,9 +55,10 @@ pub(super) fn pin_hash(pin: &str) -> [u8; 32] {
 /// The master seed of the decoy that `pin` opens in `app_dir`'s decoy session, if `pin` is the
 /// duress PIN set in it.
 pub(crate) fn session_decoy(app_dir: &Path, pin: &str) -> Option<[u8; 32]> {
+    let want = pin_hash(pin);
     with_session_pin(app_dir, |held| {
         held.as_ref()
-            .filter(|d| d.pin == pin_hash(pin))
+            .filter(|d| xcr_crypto::ct_eq_slice(&d.pin, &want))
             .map(|d| *d.master.as_bytes())
     })
     .flatten()
@@ -125,7 +126,7 @@ pub(super) fn remove_pin(password: &str, ctx: &SafetyCtx<'_>) {
 fn open_own(raw: &[u8], session: &[u8; 32], password: &str) -> Result<OpenedWallet, String> {
     let opened =
         open_paired_wallet(raw, password).map_err(|_| DuressError::WrongPassword.to_string())?;
-    if opened.seed.as_bytes() != session {
+    if !xcr_crypto::ct_eq_slice(opened.seed.as_bytes(), session) {
         return Err(DuressError::WrongPassword.to_string());
     }
     Ok(opened)
@@ -150,11 +151,11 @@ fn pretend_duress(
     if pin.chars().count() < MIN_DURESS_PIN_LEN {
         return Err(DuressError::PinTooShort.to_string());
     }
-    if pin == password {
+    if xcr_crypto::ct_eq_slice(&pin_hash(pin), &pin_hash(password)) {
         return Err(DuressError::PinIsPassword.to_string());
     }
     let opened = open_own(&raw, session, password)?;
-    if opened.seed.as_bytes() == &decoy {
+    if xcr_crypto::ct_eq_slice(opened.seed.as_bytes(), &decoy) {
         return Err(DuressError::SameWallet.to_string());
     }
     // Core seals both slots here; this seals them too and keeps neither.

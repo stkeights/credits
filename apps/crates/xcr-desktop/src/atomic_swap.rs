@@ -144,12 +144,12 @@ const SECP256K1_P_PLUS_1_DIV_4: [u64; 4] = [
 /// `2^256 mod p = 2^32 + 977`.
 const SECP256K1_RED_C: u128 = 0x1_0000_03d1;
 
-fn fp_from_be_bytes(bytes: &[u8; 32]) -> [u64; 4] {
+fn fp_from_be_bytes(b: &[u8; 32]) -> [u64; 4] {
     [
-        u64::from_be_bytes(bytes[24..32].try_into().unwrap()),
-        u64::from_be_bytes(bytes[16..24].try_into().unwrap()),
-        u64::from_be_bytes(bytes[8..16].try_into().unwrap()),
-        u64::from_be_bytes(bytes[0..8].try_into().unwrap()),
+        u64::from_be_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]),
+        u64::from_be_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+        u64::from_be_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+        u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
     ]
 }
 

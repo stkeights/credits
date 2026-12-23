@@ -58,7 +58,7 @@ use xcr_wallet::duress_pin::write_wallet_file;
 
 use super::command::UserCommand;
 use super::dispatch::CommandCtx;
-use super::snapshot::{mutate_state, set_toast};
+use super::snapshot::{lock_unpoisoned, mutate_state, set_toast};
 
 /// Shortest password the app accepts when one is added or changed. Length is what makes a
 /// password hard to guess (NIST SP 800-63B): no rules about symbols or digits, and pasting from
@@ -66,6 +66,7 @@ use super::snapshot::{mutate_state, set_toast};
 pub const MIN_PASSWORD_LEN: usize = 8;
 
 /// Why a password couldn't be added or changed, in the words the person sees.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasswordRefusal {
     TooShort,
@@ -104,7 +105,7 @@ pub(super) fn resealed(
     }
     // A wallet without a password: seal it, as setup does with one.
     if raw.len() == 40 && raw[..8] == PLAIN_WALLET_MAGIC {
-        if &raw[8..] != session {
+        if !xcr_crypto::ct_eq_slice(&raw[8..], session) {
             return Err(PasswordRefusal::NoWallet);
         }
         return seal_paired_wallet(session, new)
@@ -130,10 +131,12 @@ pub(super) fn resealed(
     // duress PIN, and the real wallet's password is refused, just as the real wallet refuses
     // its duress PIN.
     let opened = open_paired_wallet(raw, current).map_err(|_| PasswordRefusal::WrongCurrent)?;
-    if opened.seed.as_bytes() != session {
+    if !xcr_crypto::ct_eq_slice(opened.seed.as_bytes(), session) {
         return Err(PasswordRefusal::WrongCurrent);
     }
-    if new == current {
+    let h_new = xcr_crypto::domain_hash("XCR.DESKTOP.PASSWORD_EQ.V1", &[new.as_bytes()]).0;
+    let h_cur = xcr_crypto::domain_hash("XCR.DESKTOP.PASSWORD_EQ.V1", &[current.as_bytes()]).0;
+    if xcr_crypto::ct_eq_slice(&h_new, &h_cur) {
         return Err(PasswordRefusal::SameAsNow);
     }
     let mine = opened.slot.unwrap_or(0);
@@ -146,7 +149,9 @@ pub(super) fn resealed(
         reseal_slot(raw, mine, session, new, opened.role).map_err(|_| PasswordRefusal::NotSaved)?;
     // Only what opens with the new password is saved.
     match open_paired_wallet(&file, new) {
-        Ok(o) if o.seed.as_bytes() == session && o.slot == Some(mine) => Ok(file.to_vec()),
+        Ok(o) if xcr_crypto::ct_eq_slice(o.seed.as_bytes(), session) && o.slot == Some(mine) => {
+            Ok(file.to_vec())
+        }
         _ => Err(PasswordRefusal::NotSaved),
     }
 }
@@ -157,19 +162,16 @@ pub(super) fn handle_change_password(cmd: UserCommand, ctx: &CommandCtx<'_>) {
     let UserCommand::ChangeWalletPassword { current, new } = cmd else {
         unreachable!("dispatched by command")
     };
-    let Some(session) = ctx
-        .unlocked_seed
-        .lock()
-        .unwrap()
+    let Some(session) = lock_unpoisoned(ctx.unlocked_seed)
         .as_ref()
-        .map(|s| *s.master())
+        .map(|s| xcr_sdk::ZeroizingSeed::new(*s.master()))
     else {
         return;
     };
     let had_one = mutate_state(ctx.state, |st| st.encrypted_on_disk);
     let res = fs::read(ctx.wallet_file)
         .map_err(|_| PasswordRefusal::NoWallet)
-        .and_then(|raw| resealed(&raw, &session, current.as_deref(), &new))
+        .and_then(|raw| resealed(&raw, session.as_bytes(), current.as_deref(), &new))
         .and_then(|file| {
             write_wallet_file(ctx.wallet_file, &file).map_err(|_| PasswordRefusal::NotSaved)
         });

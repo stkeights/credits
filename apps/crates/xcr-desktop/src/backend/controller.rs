@@ -36,8 +36,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
 use xcr_node::{register_gpu_zk_prover, set_gpu_zk_boost_enabled, set_ponc_miner_threads};
@@ -61,16 +61,36 @@ use super::session::{
     apply_cached_identity, apply_derived_identity, derive_identity_from_seed_for_wallet,
     read_identity_cache,
 };
-use super::snapshot::{ActiveNetworkMode, SharedUiState, UiSnapshot, mutate_state, read_state};
+use super::snapshot::{
+    ActiveNetworkMode, SharedUiState, UiSnapshot, lock_unpoisoned, mutate_state, read_state,
+};
 use super::updates::run_background_update_cycle;
 use super::wallet_move_ops::note_seed_check;
 use super::{UnlockedSeed, wallet_route};
+
+/// Maximum time `shutdown_and_join()` waits for the command processor thread to flush
+/// embedded nodes via `ShutdownDaemon` and exit before returning so app exit never hangs.
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Signals `worker_done` whenever the command processor thread exits (normal shutdown or panic).
+struct SignalWorkerDone(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for SignalWorkerDone {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut done = lock_unpoisoned(lock);
+        *done = true;
+        cvar.notify_all();
+    }
+}
 
 pub struct DesktopController {
     pub app_dir: PathBuf,
     pub state: SharedUiState,
     pub cmd_tx: mpsc::Sender<UserCommand>,
     unlocked_seed: Arc<Mutex<Option<UnlockedSeed>>>,
+    worker_handle: Mutex<Option<thread::JoinHandle<()>>>,
+    worker_done: Arc<(Mutex<bool>, Condvar)>,
 }
 
 pub fn default_app_data_dir() -> PathBuf {
@@ -114,6 +134,8 @@ impl DesktopController {
             state,
             cmd_tx,
             unlocked_seed,
+            worker_handle: Mutex::new(None),
+            worker_done: Arc::new((Mutex::new(false), Condvar::new())),
         };
         controller.start_workers(egui_ctx, cmd_rx, initial_earning, initial_mainnet);
         controller
@@ -172,8 +194,10 @@ impl DesktopController {
             let t_port_c = Arc::clone(&testnet_port);
             let m_port_c = Arc::clone(&mainnet_port);
             let ctx_c = egui_ctx.clone();
+            let done_c = Arc::clone(&self.worker_done);
 
-            thread::spawn(move || {
+            let handle = thread::spawn(move || {
+                let _signal_done = SignalWorkerDone(done_c);
                 super::external::sync(&app_dir_c, &state_c, &seed_c);
                 // A wallet opened at start (one without a password) is shown to core as any
                 // unlock is.
@@ -207,6 +231,7 @@ impl DesktopController {
                     }
                 }
             });
+            *lock_unpoisoned(&self.worker_handle) = Some(handle);
         }
 
         // Background cryptographically verified auto-update checker (5s after launch + every 30m):
@@ -275,13 +300,43 @@ impl DesktopController {
         }
     }
 
+    /// Sends [`UserCommand::ShutdownAll`] and waits (up to [`SHUTDOWN_JOIN_TIMEOUT`]) for the
+    /// command processor thread to flush embedded nodes via `ShutdownDaemon` and exit.
+    /// Idempotent: calling it from both `eframe::App::on_exit` and `Drop` joins at most once.
+    pub fn shutdown_and_join(&self) {
+        let Some(handle) = lock_unpoisoned(&self.worker_handle).take() else {
+            return;
+        };
+        let _ = self.cmd_tx.send(UserCommand::ShutdownAll);
+        let (lock, cvar) = &*self.worker_done;
+        let deadline = Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+        let mut done = lock_unpoisoned(lock);
+        while !*done {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (guard, timeout) = cvar
+                .wait_timeout(done, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            done = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+        let finished = *done || handle.is_finished();
+        drop(done);
+        if finished {
+            let _ = handle.join();
+        }
+    }
+
     /// Signs an `xcrown1_` address ownership proof for `challenge`, or `None` while locked.
     pub fn prove_ownership_if_unlocked(
         &self,
         challenge: &str,
     ) -> Option<Result<String, xcr_sdk::OwnershipError>> {
         let chain = read_state(&self.state).active_mode.chain_domain();
-        let guard = self.unlocked_seed.lock().unwrap();
+        let guard = lock_unpoisoned(&self.unlocked_seed);
         Some(xcr_sdk::prove_account_ownership(
             &chain,
             guard.as_ref()?.as_bytes(),
@@ -291,7 +346,7 @@ impl DesktopController {
 
     pub fn export_mnemonic_if_unlocked(&self) -> Option<(String, String)> {
         let seed_bytes = {
-            let guard = self.unlocked_seed.lock().unwrap();
+            let guard = lock_unpoisoned(&self.unlocked_seed);
             // The recovery words are the master seed's: they restore the wallet on every network.
             ZeroizingSeed::new(*guard.as_ref()?.master())
         };
@@ -307,7 +362,7 @@ impl DesktopController {
     /// The same secret as the recovery words, as the 11 rows of a metal plate
     /// (`xcr_sdk::format_century_backup_plate`), while unlocked. Never saved.
     pub fn export_plate_if_unlocked(&self) -> Option<String> {
-        let guard = self.unlocked_seed.lock().unwrap();
+        let guard = lock_unpoisoned(&self.unlocked_seed);
         Some(xcr_sdk::format_century_backup_plate(
             guard.as_ref()?.master(),
         ))
@@ -317,7 +372,7 @@ impl DesktopController {
     /// (works for both the main wallet and a duress PIN decoy session without modifying disk).
     pub fn verify_passphrase_if_unlocked(&self, password: &str) -> bool {
         let current_master = {
-            let guard = self.unlocked_seed.lock().unwrap();
+            let guard = lock_unpoisoned(&self.unlocked_seed);
             let Some(seed) = guard.as_ref() else {
                 return false;
             };
@@ -328,9 +383,15 @@ impl DesktopController {
             return false;
         };
         if let Ok(opened) = xcr_sdk::open_any_wallet(&raw, Some(password)) {
-            return opened.seed.as_bytes() == current_master.as_bytes();
+            return xcr_crypto::ct_eq_slice(opened.seed.as_bytes(), current_master.as_bytes());
         }
         false
+    }
+}
+
+impl Drop for DesktopController {
+    fn drop(&mut self) {
+        self.shutdown_and_join();
     }
 }
 
@@ -445,7 +506,7 @@ fn bootstrap_wallet(
                 init_st.atomic_swaps.local_secrets =
                     super::swap_ops::load_scoped_swap_state(&data_dir, acct_addr, mode);
                 init_st.p2p_fiat.escrows = load_fiat_escrows(&data_dir);
-                *unlocked_seed.lock().unwrap() = Some(UnlockedSeed::new(seed, mode.network()));
+                *lock_unpoisoned(unlocked_seed) = Some(UnlockedSeed::new(seed, mode.network()));
             }
             Err(_) => {
                 init_st.locked = true;
@@ -465,4 +526,50 @@ fn bootstrap_wallet(
     let state: SharedUiState = Arc::new(Mutex::new(Arc::new(init_st)));
 
     (state, initial_earning, initial_mainnet)
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn shutdown_and_join_waits_for_worker_and_is_idempotent() {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<UserCommand>();
+        let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_c = Arc::clone(&worker_done);
+        let saw_shutdown = Arc::new(AtomicBool::new(false));
+        let saw_c = Arc::clone(&saw_shutdown);
+
+        let handle = thread::spawn(move || {
+            let _signal_done = SignalWorkerDone(done_c);
+            while let Ok(cmd) = cmd_rx.recv() {
+                if matches!(cmd, UserCommand::ShutdownAll) {
+                    // Simulate node WAL flush before exiting.
+                    thread::sleep(Duration::from_millis(40));
+                    saw_c.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+        });
+
+        let ctrl = DesktopController {
+            app_dir: PathBuf::new(),
+            state: Arc::new(Mutex::new(Arc::new(UiSnapshot::default()))),
+            cmd_tx,
+            unlocked_seed: Arc::new(Mutex::new(None)),
+            worker_handle: Mutex::new(Some(handle)),
+            worker_done,
+        };
+
+        ctrl.shutdown_and_join();
+        assert!(
+            saw_shutdown.load(Ordering::SeqCst),
+            "shutdown_and_join must wait for worker ShutdownAll completion"
+        );
+        // Second call (and subsequent Drop) must be a clean no-op.
+        ctrl.shutdown_and_join();
+        drop(ctrl);
+    }
 }

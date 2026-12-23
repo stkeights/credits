@@ -263,6 +263,10 @@ impl Worker<'_> {
                 self.fail(m);
                 false
             }
+            Err(e) => {
+                self.fail(e.to_string());
+                false
+            }
         }
     }
 

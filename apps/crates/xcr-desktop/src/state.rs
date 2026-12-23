@@ -90,7 +90,7 @@ impl LegacyUiState {
 
 /// Ephemeral in-memory state for Shamir `k`-of-`n` Guardian Share generation and reconstruction.
 /// Cleared immediately whenever the wallet locks or switches sessions.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ShamirUiState {
     /// Generated `(share_index, xcrshare1_uri, printable_guardian_card)` tuples.
     pub generated_shares: Vec<(u8, String, String)>,
@@ -98,6 +98,41 @@ pub struct ShamirUiState {
     pub total_shares: u8,
     /// `(reconstructed_short_address, mnemonic_24_words)` after combining `k` shares.
     pub reconstructed: Option<(String, String)>,
+}
+
+impl std::fmt::Debug for ShamirUiState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShamirUiState")
+            .field(
+                "generated_shares",
+                &format_args!("[{} redacted]", self.generated_shares.len()),
+            )
+            .field("threshold", &self.threshold)
+            .field("total_shares", &self.total_shares)
+            .field(
+                "reconstructed",
+                &self
+                    .reconstructed
+                    .as_ref()
+                    .map(|(addr, _)| (addr.as_str(), "<redacted>")),
+            )
+            .finish()
+    }
+}
+
+impl Drop for ShamirUiState {
+    fn drop(&mut self) {
+        for (_, uri, card) in &mut self.generated_shares {
+            let mut u = std::mem::take(uri).into_bytes();
+            xcr_crypto::zeroize_vec(&mut u);
+            let mut c = std::mem::take(card).into_bytes();
+            xcr_crypto::zeroize_vec(&mut c);
+        }
+        if let Some((_, words)) = &mut self.reconstructed {
+            let mut w = std::mem::take(words).into_bytes();
+            xcr_crypto::zeroize_vec(&mut w);
+        }
+    }
 }
 
 /// Maps an on-chain [`VaultInfoWire`] response into [`VaultState`].
@@ -392,5 +427,27 @@ mod tests {
         // Once finalized, live veto banner no longer shows:
         st.owner_status.as_mut().unwrap().finalized_epoch = Some(568_825);
         assert_eq!(st.pending_claim_epoch(), None);
+    }
+
+    #[test]
+    fn shamir_ui_state_debug_redacts_shares_and_mnemonic() {
+        let st = ShamirUiState {
+            generated_shares: vec![(
+                1,
+                String::from("xcrshare1_supersecretsharepayload"),
+                String::from("CARD-SECRET-PAYLOAD-1234"),
+            )],
+            threshold: 2,
+            total_shares: 3,
+            reconstructed: Some((
+                String::from("deadbeef"),
+                String::from("abandon ability able secretmnemonicphrase"),
+            )),
+        };
+        let dbg = format!("{st:?}");
+        assert!(dbg.contains("redacted"), "{dbg}");
+        assert!(!dbg.contains("supersecretsharepayload"), "{dbg}");
+        assert!(!dbg.contains("CARD-SECRET-PAYLOAD-1234"), "{dbg}");
+        assert!(!dbg.contains("secretmnemonicphrase"), "{dbg}");
     }
 }

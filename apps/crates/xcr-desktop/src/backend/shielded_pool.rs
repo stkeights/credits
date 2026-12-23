@@ -76,7 +76,7 @@ pub enum ShieldedPoolCommand {
 }
 
 /// Snapshot of the wallet's shielded pool state shown in the UI.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ShieldedPoolView {
     pub loaded: bool,
     pub shielded_balance: Amount,
@@ -87,6 +87,37 @@ pub struct ShieldedPoolView {
     pub last_innocent_payment_hex: Option<String>,
     pub last_innocent_status: Option<String>,
     pub last_error: Option<String>,
+}
+
+impl std::fmt::Debug for ShieldedPoolView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShieldedPoolView")
+            .field("loaded", &self.loaded)
+            .field("shielded_balance", &self.shielded_balance)
+            .field("note_count", &self.note_count)
+            .field("shielded_address_uri", &self.shielded_address_uri)
+            .field("ivk_uri", &"<redacted>")
+            .field("fvk_uri", &"<redacted>")
+            .field(
+                "last_innocent_payment_hex",
+                &self
+                    .last_innocent_payment_hex
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
+            .field("last_innocent_status", &self.last_innocent_status)
+            .field("last_error", &self.last_error)
+            .finish()
+    }
+}
+
+impl Drop for ShieldedPoolView {
+    fn drop(&mut self) {
+        let mut ivk = std::mem::take(&mut self.ivk_uri).into_bytes();
+        xcr_crypto::zeroize_vec(&mut ivk);
+        let mut fvk = std::mem::take(&mut self.fvk_uri).into_bytes();
+        xcr_crypto::zeroize_vec(&mut fvk);
+    }
 }
 
 fn cache_path_for(worker: &Worker<'_>) -> PathBuf {
@@ -397,5 +428,30 @@ impl Worker<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn shielded_pool_view_debug_redacts_viewing_keys() {
+        let view = ShieldedPoolView {
+            loaded: true,
+            shielded_balance: Amount::from_bits(42),
+            note_count: 1,
+            shielded_address_uri: String::from("address/shielded:publicaddr"),
+            ivk_uri: String::from("xcrivk1_secretincomingviewkey"),
+            fvk_uri: String::from("xcrfvk1_secretfullviewkey"),
+            last_innocent_payment_hex: Some(String::from("deadbeefsecretproof")),
+            last_innocent_status: None,
+            last_error: None,
+        };
+        let dbg = format!("{view:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(!dbg.contains("secretincomingviewkey"), "{dbg}");
+        assert!(!dbg.contains("secretfullviewkey"), "{dbg}");
+        assert!(!dbg.contains("deadbeefsecretproof"), "{dbg}");
     }
 }

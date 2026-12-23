@@ -41,11 +41,10 @@ pub mod phrase;
 pub mod plate;
 pub mod search;
 
-/// Overwrites a `String`'s heap buffer with zeros in safe Rust before dropping it.
+/// Overwrites a `String`'s heap buffer with zeros using volatile writes before dropping it.
 pub fn scrub(s: &mut String) {
     let mut bytes = std::mem::take(s).into_bytes();
-    bytes.fill(0);
-    std::hint::black_box(&bytes);
+    xcr_crypto::zeroize_vec(&mut bytes);
 }
 
 #[cfg(test)]

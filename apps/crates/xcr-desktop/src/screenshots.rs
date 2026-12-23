@@ -250,7 +250,9 @@ pub fn sample(dark: bool) -> UiSnapshot {
             shielded_address_uri: String::from("address/shielded:9f3a7c2e1122334455667788"),
             ivk_uri: String::from("xcrivk1_sampleivk0000111122223333"),
             fvk_uri: String::from("xcrfvk1_samplefvk0000111122223333"),
-            ..Default::default()
+            last_innocent_payment_hex: None,
+            last_innocent_status: None,
+            last_error: None,
         },
         key_rotation: crate::backend::key_rotation::KeyRotationView {
             loaded: true,

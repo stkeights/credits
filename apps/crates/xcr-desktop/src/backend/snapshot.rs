@@ -35,7 +35,7 @@
 //! What the UI reads: [`UiSnapshot`], the shared state that holds it, and the enums it is built from.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Instant;
 
@@ -168,7 +168,7 @@ impl CpuPowerMode {
 
 /// Moving to a new wallet, for a wallet whose seed an earlier build made guessable
 /// (`xcr_sdk::is_current_seed`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub enum WalletMove {
     #[default]
     Idle,
@@ -178,6 +178,30 @@ pub enum WalletMove {
     Moving,
     /// Done: `moved` went to the new wallet, which is now the wallet in use.
     Done { moved: Amount },
+}
+
+impl std::fmt::Debug for WalletMove {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Idle => f.write_str("Idle"),
+            Self::Ready { new_short, .. } => f
+                .debug_struct("Ready")
+                .field("words", &"<redacted>")
+                .field("new_short", new_short)
+                .finish(),
+            Self::Moving => f.write_str("Moving"),
+            Self::Done { moved } => f.debug_struct("Done").field("moved", moved).finish(),
+        }
+    }
+}
+
+impl Drop for WalletMove {
+    fn drop(&mut self) {
+        if let Self::Ready { words, .. } = self {
+            let mut bytes = std::mem::take(words).into_bytes();
+            xcr_crypto::zeroize_vec(&mut bytes);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -472,9 +496,15 @@ pub(crate) fn pass_for_view(address: Address, mode: ActiveNetworkMode) -> ViewPa
     ViewPass(())
 }
 
+/// Acquires `m`, recovering cleanly if another thread panicked while holding the lock.
+#[inline]
+pub(crate) fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[inline]
 pub(crate) fn mutate_state<R>(state: &SharedUiState, f: impl FnOnce(&mut UiSnapshot) -> R) -> R {
-    let mut guard = state.lock().unwrap();
+    let mut guard = lock_unpoisoned(state);
     if let Some((address, mode)) = PASS_VIEW.get()
         && (guard.account_address != address || guard.active_mode != mode)
     {
@@ -486,7 +516,7 @@ pub(crate) fn mutate_state<R>(state: &SharedUiState, f: impl FnOnce(&mut UiSnaps
 
 #[inline]
 pub(crate) fn read_state(state: &SharedUiState) -> Arc<UiSnapshot> {
-    Arc::clone(&state.lock().unwrap())
+    Arc::clone(&lock_unpoisoned(state))
 }
 
 pub(crate) fn mode_net_tag(mode: ActiveNetworkMode) -> &'static str {
@@ -529,3 +559,21 @@ pub(crate) fn set_toast(st: &mut UiSnapshot, msg: impl Into<String>, ok: bool) {
 // ---------------------------------------------------------------------------------------------
 // Tax records: the wallet's encrypted history, kept in step with its balance (xcr_sdk::AccountBook)
 // ---------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn wallet_move_ready_debug_redacts_words() {
+        let mv = WalletMove::Ready {
+            words: String::from("abandon ability able secretphraseword"),
+            new_short: String::from("abcd1234"),
+        };
+        let dbg = format!("{mv:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(dbg.contains("abcd1234"), "{dbg}");
+        assert!(!dbg.contains("secretphraseword"), "leaked words: {dbg}");
+        assert!(!dbg.contains("abandon"), "leaked words: {dbg}");
+    }
+}

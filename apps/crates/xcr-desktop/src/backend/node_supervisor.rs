@@ -45,6 +45,7 @@ use xcr_crypto::PublicKey;
 use xcr_node::{MeshPeerConfig, run_mesh_peer_with_reward_pubkey};
 
 use super::dispatch::CommandCtx;
+use super::snapshot::lock_unpoisoned;
 use super::wallet_route;
 
 /// A node that runs: its port, the wallet that started it and the key it earns for (that
@@ -63,12 +64,12 @@ static RUNNING: Mutex<[Option<RunningNode>; 2]> = Mutex::new([None, None]);
 
 /// The wallet each network's node was started for (practice, mainnet), while it runs.
 pub(super) fn running_rewards() -> [Option<PublicKey>; 2] {
-    RUNNING.lock().unwrap().map(|n| n.map(|r| r.wallet))
+    lock_unpoisoned(&RUNNING).map(|n| n.map(|r| r.wallet))
 }
 
 /// `is_mainnet`'s node, while it runs.
 pub(super) fn running_node(is_mainnet: bool) -> Option<RunningNode> {
-    RUNNING.lock().unwrap()[usize::from(is_mainnet)]
+    lock_unpoisoned(&RUNNING)[usize::from(is_mainnet)]
 }
 
 /// How long to wait for a stopped node to let go of its folder and port.
@@ -84,9 +85,7 @@ pub(super) fn wait_for_node_to_end(port: u16) {
 
 /// True while a node thread started on `port` has not ended.
 pub(super) fn node_alive(port: u16) -> bool {
-    RUNNING
-        .lock()
-        .unwrap()
+    lock_unpoisoned(&RUNNING)
         .iter()
         .flatten()
         .any(|r| r.port == port)
@@ -106,7 +105,7 @@ pub(super) fn ensure_node_running(
         return;
     };
     {
-        let guard = port_slot.lock().unwrap();
+        let guard = lock_unpoisoned(port_slot);
         if guard.is_some() {
             return;
         }
@@ -115,9 +114,9 @@ pub(super) fn ensure_node_running(
     let port = super::home_node::port_to_start(app_dir, is_mainnet);
     // A new node starts behind: wallet requests stay on the fallback until it has caught up.
     wallet_route::forget_port(port);
-    *port_slot.lock().unwrap() = Some(port);
+    *lock_unpoisoned(port_slot) = Some(port);
     let net = usize::from(is_mainnet);
-    RUNNING.lock().unwrap()[net] = Some(RunningNode {
+    lock_unpoisoned(&RUNNING)[net] = Some(RunningNode {
         port,
         wallet: reward_pubkey,
         earns_for,
@@ -150,13 +149,13 @@ pub(super) fn ensure_node_running(
     let slot_clone = Arc::clone(port_slot);
     thread::spawn(move || {
         let _ = run_mesh_peer_with_reward_pubkey(cfg, Some(earns_for));
-        let mut slot = slot_clone.lock().unwrap();
+        let mut slot = lock_unpoisoned(&slot_clone);
         // A restart may already have put a new node in the slot: only clear our own.
         if *slot == Some(port) {
             *slot = None;
         }
         drop(slot);
-        let mut running = RUNNING.lock().unwrap();
+        let mut running = lock_unpoisoned(&RUNNING);
         if running[net].is_some_and(|r| r.port == port) {
             running[net] = None;
         }
@@ -166,7 +165,7 @@ pub(super) fn ensure_node_running(
 }
 
 pub(super) fn stop_node_if_running(port_slot: &Arc<Mutex<Option<u16>>>) {
-    let maybe_port = *port_slot.lock().unwrap();
+    let maybe_port = *lock_unpoisoned(port_slot);
     if let Some(port) = maybe_port {
         wallet_route::forget_port(port);
         let local_ep = SocketAddr::from(([127, 0, 0, 1], port));
@@ -175,12 +174,12 @@ pub(super) fn stop_node_if_running(port_slot: &Arc<Mutex<Option<u16>>>) {
         // avoiding port/DB-lock races if another node starts immediately afterwards.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
-            if *port_slot.lock().unwrap() != Some(port) {
+            if *lock_unpoisoned(port_slot) != Some(port) {
                 return;
             }
             thread::sleep(std::time::Duration::from_millis(50));
         }
-        let mut slot = port_slot.lock().unwrap();
+        let mut slot = lock_unpoisoned(port_slot);
         if *slot == Some(port) {
             *slot = None;
         }

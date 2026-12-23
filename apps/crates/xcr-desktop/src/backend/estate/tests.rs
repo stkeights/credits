@@ -168,3 +168,30 @@ fn card_errors_are_plain() {
         assert!(!said.contains('\u{2014}'), "{said}");
     }
 }
+
+#[test]
+fn estate_types_debug_redact_secrets() {
+    let opened = super::OpenedEstate {
+        owner: xcr_primitives::Address::from_bytes([0x44; 32]),
+        letter: String::from("Confidential heir instructions in safe"),
+    };
+    let dbg_opened = format!("{opened:?}");
+    assert!(dbg_opened.contains("<redacted>"), "{dbg_opened}");
+    assert!(
+        !dbg_opened.contains("Confidential heir instructions"),
+        "{dbg_opened}"
+    );
+
+    let card = super::MadeCard {
+        index: 1,
+        total: 3,
+        threshold: 2,
+        estate_id: String::from("abcd1234"),
+        printable: String::from("xcrestate1_secretcardpayload"),
+        parts: vec![String::from("xcrqr1_secretpartpayload")],
+    };
+    let dbg_card = format!("{card:?}");
+    assert!(dbg_card.contains("<redacted>"), "{dbg_card}");
+    assert!(!dbg_card.contains("secretcardpayload"), "{dbg_card}");
+    assert!(!dbg_card.contains("secretpartpayload"), "{dbg_card}");
+}

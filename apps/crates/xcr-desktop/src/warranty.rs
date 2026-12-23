@@ -184,6 +184,7 @@ pub struct WarrantyCard {
 }
 
 /// Why a text isn't a card this app can read.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CardError {
     NotACard,

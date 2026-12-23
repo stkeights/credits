@@ -50,7 +50,7 @@ use super::command::UserCommand;
 use super::dispatch::CommandCtx;
 use super::fallback_rpc_endpoint;
 use super::rpc_pool::PollerRpcPool;
-use super::snapshot::{SharedUiState, mutate_state, read_state, set_toast};
+use super::snapshot::{SharedUiState, lock_unpoisoned, mutate_state, read_state, set_toast};
 use super::trade_words::{
     cancel_refused, order_cancelled, order_placed, order_refused, swap_done_words, swap_refused,
 };
@@ -73,9 +73,7 @@ pub(super) fn handle_execute_best_price_swap(cmd: UserCommand, ctx: &CommandCtx<
         unreachable!("dispatched by command")
     };
     {
-        let Some(seed) = unlocked_seed
-            .lock()
-            .unwrap()
+        let Some(seed) = lock_unpoisoned(unlocked_seed)
             .as_ref()
             .map(|z| *z.as_bytes())
         else {
@@ -147,9 +145,7 @@ pub(super) fn handle_place_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         unreachable!("dispatched by command")
     };
     {
-        let Some(seed) = unlocked_seed
-            .lock()
-            .unwrap()
+        let Some(seed) = lock_unpoisoned(unlocked_seed)
             .as_ref()
             .map(|z| *z.as_bytes())
         else {
@@ -226,9 +222,7 @@ pub(super) fn handle_cancel_limit_order(cmd: UserCommand, ctx: &CommandCtx<'_>) 
         unreachable!("dispatched by command")
     };
     {
-        let Some(seed) = unlocked_seed
-            .lock()
-            .unwrap()
+        let Some(seed) = lock_unpoisoned(unlocked_seed)
             .as_ref()
             .map(|z| *z.as_bytes())
         else {
@@ -277,9 +271,7 @@ pub(super) fn handle_modify_pool_liquidity(cmd: UserCommand, ctx: &CommandCtx<'_
         unreachable!("dispatched by command")
     };
     {
-        let Some(seed) = unlocked_seed
-            .lock()
-            .unwrap()
+        let Some(seed) = lock_unpoisoned(unlocked_seed)
             .as_ref()
             .map(|z| *z.as_bytes())
         else {
@@ -369,9 +361,7 @@ pub(super) fn handle_launch_asset_and_optional_pool(cmd: UserCommand, ctx: &Comm
         unreachable!("dispatched by command")
     };
     {
-        let Some(seed) = unlocked_seed
-            .lock()
-            .unwrap()
+        let Some(seed) = lock_unpoisoned(unlocked_seed)
             .as_ref()
             .map(|z| *z.as_bytes())
         else {

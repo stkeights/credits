@@ -149,6 +149,7 @@ impl ExternalUi {
                 true
             }
             Scanned::Unknown => false,
+            _ => false,
         }
     }
 
@@ -551,6 +552,7 @@ fn receive(ui: &mut egui::Ui, cx: &Cx, st: &mut ExternalUi, view: &View, asset: 
                     "A fresh address is shown after each payment arrives, for privacy. Earlier ones keep working.",
                 );
             }
+            _ => {}
         }
     });
 }
@@ -681,6 +683,7 @@ fn send(ui: &mut egui::Ui, cx: &Cx, st: &mut ExternalUi, view: &View, asset: Ext
                 }
                 QuoteState::Ready(q) if q.quote.asset == asset => checked(ui, cx, st, view, q),
                 QuoteState::Ready(_) => {}
+                _ => {}
             }
         },
     );

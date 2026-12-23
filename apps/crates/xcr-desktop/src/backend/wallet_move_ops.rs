@@ -51,7 +51,7 @@ use super::history::record_in_book;
 use super::node_supervisor::{ensure_node_running, stop_node_if_running};
 use super::session::{apply_derived_identity, derive_identity_from_seed};
 use super::snapshot::{
-    ActiveNetworkMode, UiSnapshot, WalletMove, mutate_state, read_state, set_toast,
+    ActiveNetworkMode, UiSnapshot, WalletMove, lock_unpoisoned, mutate_state, read_state, set_toast,
 };
 
 /// Records whether the wallet's seed is current, for code that runs while the wallet is locked.
@@ -63,7 +63,7 @@ static PENDING_MOVE: Mutex<Option<ZeroizingSeed>> = Mutex::new(None);
 
 /// Clears any staged wallet-move seed held in memory (called on wallet lock).
 pub(super) fn clear_pending_move() {
-    *PENDING_MOVE.lock().unwrap() = None;
+    *lock_unpoisoned(&PENDING_MOVE) = None;
 }
 
 /// Writes down whether `seed` (the wallet at `addr`) is current, and returns `true` if it was
@@ -115,7 +115,10 @@ pub(super) fn handle_prepare_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
     };
     {
         // The master seed: it's what the wallet files hold.
-        let Some(old) = unlocked_seed.lock().unwrap().as_ref().map(|z| *z.master()) else {
+        let Some(old) = lock_unpoisoned(unlocked_seed)
+            .as_ref()
+            .map(|z| ZeroizingSeed::new(*z.master()))
+        else {
             mutate_state(state, |st| {
                 set_toast(st, "Unlock your wallet first.", false)
             });
@@ -131,7 +134,7 @@ pub(super) fn handle_prepare_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
         let opens = fs::read(wallet_file)
             .ok()
             .and_then(|raw| open_wallet_bytes(&raw, pw).ok())
-            .is_some_and(|s| *s.as_bytes() == old);
+            .is_some_and(|s| xcr_crypto::ct_eq_slice(s.as_bytes(), old.as_bytes()));
         if !opens {
             mutate_state(state, |st| {
                 set_toast(st, "That password doesn't open this wallet.", false);
@@ -145,7 +148,7 @@ pub(super) fn handle_prepare_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
             .ok()
             .and_then(|raw| open_wallet_bytes(&raw, pw).ok())
             .map(|s| *s.as_bytes())
-            .filter(|s| xcr_sdk::is_current_seed(s) && *s != old);
+            .filter(|s| xcr_sdk::is_current_seed(s) && !xcr_crypto::ct_eq_slice(s, old.as_bytes()));
         let new_seed = if let Some(s) = reused {
             s
         } else {
@@ -180,7 +183,7 @@ pub(super) fn handle_prepare_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
         ))
         .address()
         .short_hex();
-        *PENDING_MOVE.lock().unwrap() = Some(ZeroizingSeed::new(new_seed));
+        *lock_unpoisoned(&PENDING_MOVE) = Some(ZeroizingSeed::new(new_seed));
         mutate_state(state, |st| {
             st.wallet_move = WalletMove::Ready { words, new_short };
         });
@@ -208,9 +211,7 @@ pub(super) fn handle_confirm_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
         unreachable!("dispatched by command")
     };
     {
-        let Some(old) = unlocked_seed
-            .lock()
-            .unwrap()
+        let Some(old) = lock_unpoisoned(unlocked_seed)
             .as_ref()
             .map(|z| *z.as_bytes())
         else {
@@ -219,14 +220,17 @@ pub(super) fn handle_confirm_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
             });
             return;
         };
-        let pending = PENDING_MOVE.lock().unwrap().as_ref().map(|z| *z.as_bytes());
+        let pending = lock_unpoisoned(&PENDING_MOVE)
+            .as_ref()
+            .map(|z| *z.as_bytes());
         let snap = read_state(state);
-        let (Some(new_seed), WalletMove::Ready { words, new_short }) =
-            (pending, snap.wallet_move.clone())
+        let (Some(new_seed), WalletMove::Ready { new_short, .. }) = (pending, &snap.wallet_move)
         else {
             mutate_state(state, |st| st.wallet_move = WalletMove::Idle);
             return;
         };
+        let new_short = new_short.clone();
+        let ready_backup = snap.wallet_move.clone();
         if let Some(why) = wallet_move_blocker(&snap) {
             mutate_state(state, |st| set_toast(st, why, false));
             return;
@@ -243,7 +247,7 @@ pub(super) fn handle_confirm_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
             Ok(m) => m,
             Err(e) => {
                 mutate_state(state, |st| {
-                    st.wallet_move = WalletMove::Ready { words, new_short };
+                    st.wallet_move = ready_backup;
                     set_toast(
                         st,
                         format!(
@@ -276,7 +280,7 @@ pub(super) fn handle_confirm_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
         });
         if let Err(e) = switched {
             mutate_state(state, |st| {
-                st.wallet_move = WalletMove::Ready { words, new_short };
+                st.wallet_move = ready_backup;
                 set_toast(
                     st,
                     format!(
@@ -287,13 +291,13 @@ pub(super) fn handle_confirm_wallet_move(cmd: UserCommand, ctx: &CommandCtx<'_>)
             });
             return;
         }
-        *PENDING_MOVE.lock().unwrap() = None;
+        *lock_unpoisoned(&PENDING_MOVE) = None;
         let derived = derive_identity_from_seed(&new_seed, snap.active_mode);
         let _ = fs::write(pubkey_cache_file, &derived.pubkey_cache_hex);
         note_seed_check(app_dir, &new_seed, derived.mainnet_pubkey.to_address());
         let (new_practice, new_mainnet) = (derived.practice_pubkey, derived.mainnet_pubkey);
         let keys = ZeroizingSeed::new(*derived.keys_seed.as_bytes());
-        *unlocked_seed.lock().unwrap() = Some(UnlockedSeed::new(
+        *lock_unpoisoned(unlocked_seed) = Some(UnlockedSeed::new(
             ZeroizingSeed::new(new_seed),
             snap.active_mode.network(),
         ));

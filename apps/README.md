@@ -134,8 +134,8 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# Check dependencies for known vulnerabilities, banned crates and unknown sources (deny.toml)
-cargo deny check advisories bans sources
+# Check dependencies for known vulnerabilities, banned crates, licences and unknown sources (deny.toml)
+cargo deny check advisories bans licenses sources
 ```
 
 `.github/workflows/ci.yml` runs these checks on Linux, Windows and macOS.
@@ -152,10 +152,11 @@ cargo deny check advisories bans sources
 - **Secrets in memory:** seeds and recovery-phrase buffers are held in `ZeroizingSeed` and wiped when dropped.
 - **Embedded node:** the app stops its background node with the node's authenticated local shutdown request (`xcr_wallet::cli_shutdown_daemon`).
 - **Network transport:** downloads made through the system `curl` (updates, and the Bitcoin and Litecoin checks for atomic swaps) are restricted to HTTPS with TLS 1.2 or later. Other assets uses `rustls`. `deny.toml` bans OpenSSL from the dependency tree.
+- **Audit posture & cryptography disclosure:** Credits Desktop has **not yet undergone an independent third-party security audit**; all core Credits cryptography (`xcr-crypto`, `xcr-bulletproofs`, `xcr-stark`, `xcr-ponc`) is hand-rolled, zero-third-party-dependency safe Rust verified against RFC/NIST CAVP test vectors and internal verification suites. Do not treat pre-audit builds as audited software, and report any security issue privately through [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new).
 
 ## Release
 
-Release binaries are built in the locked reproducible environment (`contrib/repro/`), never ad-hoc on a developer machine, and the signing keys are never in CI. Today `.github/workflows/ci.yml` runs workspace verification, `cargo-deny`, and `scripts/test-install-desktop.sh`; dedicated `.github/workflows/release.yml` and `.github/workflows/reproducible.yml` pipelines will be enabled before the first post-launch `desktop-X.Y.N` release is cut.
+Release binaries are built in the locked reproducible environment (`contrib/repro/`, embedding dependency SBOMs via `cargo-auditable` for signed release executables), never ad-hoc on a developer machine, and the signing keys are never in CI. Today `.github/workflows/ci.yml` runs workspace verification, `cargo-deny`, and `scripts/test-install-desktop.sh`; dedicated `.github/workflows/release.yml` and `.github/workflows/reproducible.yml` pipelines will be enabled before the first post-launch `desktop-X.Y.N` release is cut.
 
 1. Run `scripts\publish-desktop-release.ps1 -BumpBuild`. It adds one to `BUILD_NUMBER` and prints the next commands. Commit the change, push `main`, then push the tag `desktop-<major>.<minor>.<BUILD_NUMBER>`.
 2. The release build checks that the tag matches `Cargo.toml` and `BUILD_NUMBER`, that the build number is higher than every published release, and that the app pins the real release keys. It builds the Windows and Linux binaries and `xcr-cli` from the tagged commit in the locked environment of `contrib/repro/`, so anyone can rebuild the same bytes ([docs/REPRODUCIBLE_BUILDS.md](docs/REPRODUCIBLE_BUILDS.md)), puts `xcr-cli` inside each executable (and checks that each one installs it), checks that signing added nothing but a signature, signs the Windows executable with the project's Authenticode certificate in Azure Artifact Signing, attests every file's build provenance, and stages a **draft** GitHub Release with them, `SHA256SUMS.txt` and the two installers fixed to that tag. Until signing is set up (`xcr-org/.github` [`docs/RELEASE_AND_OPERATIONS.md`](https://github.com/xcr-org/.github/blob/main/docs/RELEASE_AND_OPERATIONS.md), *Windows code signing*), the Windows executable is staged unsigned with a warning.

@@ -55,6 +55,7 @@ pub struct LockCode {
 }
 
 /// Why a code was refused.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodeError {
     NotACode,

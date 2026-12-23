@@ -100,7 +100,7 @@ mod screenshots;
 
 use std::time::Duration;
 
-use backend::{DesktopController, UserCommand};
+use backend::DesktopController;
 use eframe::egui::{self, Vec2};
 use shell::{DesktopUi, Host};
 use theme_qr::{apply_credits_theme_with, build_app_icon, install_fonts};
@@ -117,7 +117,7 @@ struct CreditsDesktopApp {
 impl CreditsDesktopApp {
     fn new(cc: &eframe::CreationContext<'_>, links: links::Inbox) -> Self {
         let ctrl = DesktopController::start(cc.egui_ctx.clone());
-        let snap = std::sync::Arc::clone(&ctrl.state.lock().unwrap());
+        let snap = backend::read_state(&ctrl.state);
         let os_dark = cc
             .egui_ctx
             .system_theme()
@@ -148,7 +148,7 @@ impl CreditsDesktopApp {
 impl eframe::App for CreditsDesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_secs(1));
-        let snap = std::sync::Arc::clone(&self.ctrl.state.lock().unwrap());
+        let snap = backend::read_state(&self.ctrl.state);
         let os_dark = ctx
             .system_theme()
             .map_or(snap.dark_mode, |t| t == egui::Theme::Dark);
@@ -174,7 +174,7 @@ impl eframe::App for CreditsDesktopApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let _ = self.ctrl.cmd_tx.send(UserCommand::ShutdownAll);
+        self.ctrl.shutdown_and_join();
     }
 }
 

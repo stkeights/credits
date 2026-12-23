@@ -58,7 +58,7 @@ use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{htlc_lock_signing_digest, random_salt16};
 use xcr_wallet::atomic_swaps::{self, HtlcView, map_wire_htlcs};
 
-use super::snapshot::ActiveNetworkMode;
+use super::snapshot::{ActiveNetworkMode, lock_unpoisoned};
 use super::worker::{Worker, fee, network_error, now_secs};
 use super::{SharedUiState, UiSnapshot, UserCommand, mutate_state, read_state};
 use crate::lightning::{
@@ -71,7 +71,7 @@ mod maker;
 const MIN_GAP: Duration = Duration::from_secs(60);
 
 /// What the Lightning card and the poller ask for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum LightningCommand {
     /// Reads the open wallet's list into the snapshot (a new wallet or network).
     Load,
@@ -94,6 +94,41 @@ pub enum LightningCommand {
     TakeBackDue,
     /// Takes a finished lock, or one the network never saw, off this computer's list.
     Forget(Hash32),
+}
+
+impl std::fmt::Debug for LightningCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Load => f.write_str("Load"),
+            Self::Lock {
+                invoice,
+                maker,
+                xcr,
+            } => f
+                .debug_struct("Lock")
+                .field("invoice", invoice)
+                .field("maker", maker)
+                .field("xcr", xcr)
+                .finish(),
+            Self::Check { code } => f.debug_struct("Check").field("code", code).finish(),
+            Self::Claim { escrow_id, .. } => f
+                .debug_struct("Claim")
+                .field("id", escrow_id)
+                .field("preimage", &"<redacted>")
+                .finish(),
+            Self::TakeBack(id) => f.debug_tuple("TakeBack").field(id).finish(),
+            Self::TakeBackDue => f.write_str("TakeBackDue"),
+            Self::Forget(id) => f.debug_tuple("Forget").field(id).finish(),
+        }
+    }
+}
+
+impl Drop for LightningCommand {
+    fn drop(&mut self) {
+        if let Self::Claim { preimage, .. } = self {
+            xcr_crypto::zeroize_bytes(preimage);
+        }
+    }
 }
 
 /// The words after a lock: what happened, what happens next and when.
@@ -139,7 +174,7 @@ impl Trigger {
 /// needs, so its file is only ever written there.
 pub(crate) fn tick(state: &SharedUiState, cmd_tx: &Sender<UserCommand>) {
     static TRIGGER: Mutex<Option<Trigger>> = Mutex::new(None);
-    let mut t = TRIGGER.lock().unwrap();
+    let mut t = lock_unpoisoned(&TRIGGER);
     if let Some(c) = t
         .get_or_insert_with(Trigger::default)
         .tick(&read_state(state), now_secs())
@@ -171,20 +206,20 @@ impl Worker<'_> {
             self.seed()
         };
         let Some(seed) = seed else { return };
-        match cmd {
+        match &cmd {
             LightningCommand::Load => self.load_lightning(&seed),
             LightningCommand::Lock {
                 invoice,
                 maker,
                 xcr,
-            } => self.lock_for_invoice(&seed, &invoice, maker, xcr),
-            LightningCommand::Check { code } => self.check_code(&seed, &code),
+            } => self.lock_for_invoice(&seed, invoice, *maker, *xcr),
+            LightningCommand::Check { code } => self.check_code(&seed, code),
             LightningCommand::Claim {
                 escrow_id,
                 preimage,
-            } => self.claim_with_proof(&seed, escrow_id, preimage),
+            } => self.claim_with_proof(&seed, *escrow_id, *preimage),
             LightningCommand::TakeBack(id) => {
-                match receipt(atomic_swaps::refund_htlc(id, self.endpoint())) {
+                match receipt(atomic_swaps::refund_htlc(*id, self.endpoint())) {
                     Ok(_) => {
                         let _ = self.fresh_htlcs();
                         self.ok("Taken back. The XCR is in your wallet again.");
@@ -194,6 +229,7 @@ impl Worker<'_> {
             }
             LightningCommand::TakeBackDue => self.take_back_due(&seed),
             LightningCommand::Forget(id) => {
+                let id = *id;
                 if self.update_lightning(&seed, |items| items.retain(|i| i.escrow_id != id)) {
                     self.ok("Removed from this computer's list. Nothing on the network changed.");
                 }
@@ -368,5 +404,21 @@ impl Worker<'_> {
                 self.fail(format!("Couldn't lock it: {e}"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn lightning_claim_debug_redacts_preimage() {
+        let cmd = LightningCommand::Claim {
+            escrow_id: Hash32([0x11; 32]),
+            preimage: [0xA5; 32],
+        };
+        let dbg = format!("{cmd:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(!dbg.contains("165"), "leaked preimage byte: {dbg}");
     }
 }
