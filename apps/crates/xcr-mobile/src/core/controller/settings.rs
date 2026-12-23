@@ -102,7 +102,7 @@ impl Worker {
             safety::reset_network_scoped_state(&self.paths, st, n, switched.as_ref());
         });
         if let Some(s) = switched {
-            self.publish_stealth_address(*s.as_bytes());
+            self.publish_stealth_address(ZeroizingSeed::new(*s.as_bytes()));
             self.load_lightning(s.as_bytes());
         }
         self.save_settings();

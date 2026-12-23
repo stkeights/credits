@@ -115,12 +115,52 @@ pub struct MadeCard {
     pub parts: Vec<String>,
 }
 
+impl fmt::Debug for MadeCard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MadeCard")
+            .field("index", &self.index)
+            .field("total", &self.total)
+            .field("threshold", &self.threshold)
+            .field("estate_id", &self.estate_id)
+            .field("printable", &"<redacted>")
+            .field("parts", &format_args!("[{} redacted]", self.parts.len()))
+            .finish()
+    }
+}
+
+impl Drop for MadeCard {
+    fn drop(&mut self) {
+        let mut p = std::mem::take(&mut self.printable).into_bytes();
+        xcr_crypto::zeroize_vec(&mut p);
+        for part in &mut self.parts {
+            let mut bytes = std::mem::take(part).into_bytes();
+            xcr_crypto::zeroize_vec(&mut bytes);
+        }
+    }
+}
+
 /// The estate the heir's cards open.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OpenedEstate {
     pub owner: Address,
     /// The owner's letter to the heirs: their own words, shown as plain text.
     pub letter: String,
+}
+
+impl fmt::Debug for OpenedEstate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenedEstate")
+            .field("owner", &self.owner)
+            .field("letter", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for OpenedEstate {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.letter).into_bytes();
+        xcr_crypto::zeroize_vec(&mut bytes);
+    }
 }
 
 /// The snapshot's view of the estate seal.
@@ -140,6 +180,13 @@ pub struct EstateView {
     pub stage: Option<EstateStage>,
     /// Heir: what the last claim did, in plain words.
     pub claimed: Option<String>,
+}
+
+impl Drop for EstateView {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.loose_parts).into_bytes();
+        xcr_crypto::zeroize_vec(&mut bytes);
+    }
 }
 
 impl fmt::Debug for EstateView {
@@ -367,5 +414,37 @@ impl Worker {
             }
             Err(e) => self.fail(network_error(&e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn estate_types_debug_redact_secrets() {
+        let opened = OpenedEstate {
+            owner: Address::from_bytes([0x55; 32]),
+            letter: String::from("Confidential mobile heir letter text"),
+        };
+        let dbg_opened = format!("{opened:?}");
+        assert!(dbg_opened.contains("<redacted>"), "{dbg_opened}");
+        assert!(
+            !dbg_opened.contains("Confidential mobile heir letter"),
+            "{dbg_opened}"
+        );
+
+        let card = MadeCard {
+            index: 1,
+            total: 3,
+            threshold: 2,
+            estate_id: String::from("1234abcd"),
+            printable: String::from("xcrestate1_secretmobilecard"),
+            parts: vec![String::from("xcrqr1_secretmobilepart")],
+        };
+        let dbg_card = format!("{card:?}");
+        assert!(dbg_card.contains("<redacted>"), "{dbg_card}");
+        assert!(!dbg_card.contains("secretmobilecard"), "{dbg_card}");
+        assert!(!dbg_card.contains("secretmobilepart"), "{dbg_card}");
     }
 }

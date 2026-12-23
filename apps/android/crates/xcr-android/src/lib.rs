@@ -44,6 +44,9 @@
 //! - **NDK Camera2 QR Scanner (`android_camera.rs`):** `libcamera2ndk` + `AImageReader` greyscale
 //!   frames into `xcr-mobile`'s pure-Rust `rqrr` scanner, with JNI `CAMERA` permission polling.
 
+#![deny(unsafe_op_in_unsafe_fn)]
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(target_os = "android")]

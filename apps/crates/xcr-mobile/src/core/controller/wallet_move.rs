@@ -80,7 +80,7 @@ impl Worker {
             );
         }
         match self.open_with_passcode(passcode) {
-            Ok(s) if *s.as_bytes() == old => {}
+            Ok(s) if xcr_crypto::ct_eq_slice(s.as_bytes(), &old) => {}
             Ok(_) | Err(_) => return self.fail("Wrong passcode."),
         }
         let key = match device_key(self.store()) {
@@ -94,13 +94,17 @@ impl Worker {
         let reused = fs::read(self.pending_move_path())
             .ok()
             .and_then(|raw| open_wallet_bytes(&raw, Some(&pass)).ok())
-            .map(|s| *s.as_bytes())
-            .filter(|s| xcr_sdk::is_current_seed(s) && *s != old);
+            .filter(|s| {
+                xcr_sdk::is_current_seed(s.as_bytes())
+                    && !xcr_crypto::ct_eq_slice(s.as_bytes(), &old)
+            });
         let new_seed = if let Some(s) = reused {
             s
         } else {
-            let s = xcr_sdk::new_master_seed();
-            let file = match xcr_sdk::seal_paired_wallet(&s, &pass) {
+            let mut raw = xcr_sdk::new_master_seed();
+            let s = ZeroizingSeed::new(raw);
+            xcr_crypto::zeroize_bytes(&mut raw);
+            let file = match xcr_sdk::seal_paired_wallet(s.as_bytes(), &pass) {
                 Ok(b) => b,
                 Err(e) => return self.fail(format!("Couldn't encrypt the new wallet: {e}")),
             };
@@ -111,13 +115,16 @@ impl Worker {
             }
             s
         };
-        let words = encode_mnemonic_24(&new_seed);
+        let words = encode_mnemonic_24(new_seed.as_bytes());
         let network = read(&self.state).network.profile();
-        let new_short = xcr_sdk::account_keypair(&xcr_sdk::network_seed(&new_seed, network))
-            .address()
-            .short_hex();
-        *PENDING_MOVE.lock().unwrap() = Some(PendingMove {
-            seed: ZeroizingSeed::new(new_seed),
+        let new_short =
+            xcr_sdk::account_keypair(&xcr_sdk::network_seed(new_seed.as_bytes(), network))
+                .address()
+                .short_hex();
+        *PENDING_MOVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PendingMove {
+            seed: new_seed,
             device_bound,
         });
         mutate(&self.state, |st| {
@@ -129,7 +136,9 @@ impl Worker {
     /// beside it, so anything that later arrives at the old address can still be recovered.
     pub(super) fn confirm_wallet_move(&self) {
         if self.decoy_open() {
-            *PENDING_MOVE.lock().unwrap() = None;
+            *PENDING_MOVE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
             mutate(&self.state, |st| st.wallet_move = WalletMove::Idle);
             return self.fail("Couldn't switch wallets in this session.");
         }
@@ -137,30 +146,29 @@ impl Worker {
         let st = read(&self.state);
         let pending = PENDING_MOVE
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map(|p| (*p.seed.as_bytes(), p.device_bound));
-        let (Some((new_seed, bound)), WalletMove::Ready { words, new_short }) =
-            (pending, st.wallet_move.clone())
+            .map(|p| (ZeroizingSeed::new(*p.seed.as_bytes()), p.device_bound));
+        let (Some((new_seed, bound)), WalletMove::Ready { new_short, .. }) =
+            (pending, &st.wallet_move)
         else {
             mutate(&self.state, |st| st.wallet_move = WalletMove::Idle);
             return;
         };
+        let new_short = new_short.clone();
+        let ready_backup = st.wallet_move.clone();
         mutate(&self.state, |st| st.wallet_move = WalletMove::Moving);
         self.repaint();
         let back_to_ready = |msg: String| {
             mutate(&self.state, |st| {
-                st.wallet_move = WalletMove::Ready {
-                    words: words.clone(),
-                    new_short: new_short.clone(),
-                };
+                st.wallet_move = ready_backup.clone();
             });
             self.fail(msg);
         };
         // Both wallets' keys on the network in use: `old` is already the unlocked wallet's.
         let moved = match cli_move_to_new_wallet_with_seeds(
             &old,
-            &xcr_sdk::network_seed(&new_seed, st.network.profile()),
+            &xcr_sdk::network_seed(new_seed.as_bytes(), st.network.profile()),
             st.available(),
             self.endpoint(),
         ) {
@@ -173,6 +181,9 @@ impl Worker {
             }
             Err(SafeSendError::Rejected(m)) => {
                 return back_to_ready(format!("{m}. Nothing was moved; try again."));
+            }
+            Err(other) => {
+                return back_to_ready(format!("{other}. Nothing was moved; try again."));
             }
         };
         if !moved.is_zero() {
@@ -201,7 +212,9 @@ impl Worker {
                 "Your money was sent to the new wallet, but switching failed ({e}). Try again."
             ));
         }
-        *PENDING_MOVE.lock().unwrap() = None;
+        *PENDING_MOVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // A biometric copy of the old seed must never unlock the new wallet.
         if let Some(store) = self.store() {
             store.remove(BIOMETRIC_SEED);
@@ -215,7 +228,7 @@ impl Worker {
             st.wallet_move = WalletMove::Done { moved };
         });
         self.save_settings();
-        self.unlocked(ZeroizingSeed::new(new_seed));
+        self.unlocked(new_seed);
         self.ok("You're now using your new wallet.");
     }
 

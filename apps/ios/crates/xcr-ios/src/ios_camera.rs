@@ -204,8 +204,9 @@ impl ReadLock {
     /// `pb` must be a live `CVPixelBuffer` for as long as the lock exists.
     #[allow(unsafe_code)]
     unsafe fn new(pb: *mut c_void) -> Option<Self> {
-        // kCVReturnSuccess is 0; on any other result the buffer was not locked.
-        (unsafe { CVPixelBufferLockBaseAddress(pb, READ_ONLY) } == 0).then_some(Self(pb))
+        // SAFETY: Caller guarantees `pb` is a live `CVPixelBuffer`; kCVReturnSuccess is 0.
+        let status = unsafe { CVPixelBufferLockBaseAddress(pb, READ_ONLY) };
+        (status == 0).then_some(Self(pb))
     }
 }
 
@@ -229,6 +230,8 @@ unsafe fn y_plane(sample: *mut c_void) -> Option<GrayFrame> {
     if sample.is_null() {
         return None;
     }
+    // SAFETY: Caller guarantees `sample` is a valid `CMSampleBuffer` for this call; every
+    // CoreMedia/CoreVideo pointer and plane span is validated before reading pixels.
     unsafe {
         let pb = CMSampleBufferGetImageBuffer(sample);
         if pb.is_null() || CVPixelBufferIsPlanar(pb) == 0 || CVPixelBufferGetPlaneCount(pb) == 0 {
@@ -278,6 +281,7 @@ fn class(name: &str) -> Result<&'static AnyClass, String> {
 unsafe fn camera_permission(media: &NSString, stop: &mpsc::Receiver<()>) -> Result<bool, String> {
     let device_cls = class("AVCaptureDevice")?;
     // 0 not asked yet, 1 restricted, 2 denied, 3 allowed.
+    // SAFETY: `device_cls` is `AVCaptureDevice` and `media` is a valid `NSString` media type.
     let status: isize = unsafe { msg_send![device_cls, authorizationStatusForMediaType: media] };
     match status {
         3 => return Ok(true),
@@ -291,6 +295,8 @@ unsafe fn camera_permission(media: &NSString, stop: &mpsc::Receiver<()>) -> Resu
             let _ = tx.send(granted.as_bool());
         }
     });
+    // SAFETY: `requestAccessForMediaType:completionHandler:` retains the `RcBlock` until
+    // Apple's permission dialog invokes it; `device_cls` and `media` are valid Objective-C objects.
     unsafe {
         let _: () =
             msg_send![device_cls, requestAccessForMediaType: media, completionHandler: &*block];
@@ -311,10 +317,13 @@ unsafe fn camera_permission(media: &NSString, stop: &mpsc::Receiver<()>) -> Resu
 #[allow(unsafe_code)]
 unsafe fn run(events: &CameraEvents, stop: &mpsc::Receiver<()>) -> Result<(), String> {
     let media = NSString::from_str("vide"); // AVMediaTypeVideo
+    // SAFETY: `media` is a valid `NSString` (`AVMediaTypeVideo`) and `stop` outlives the call.
     if !unsafe { camera_permission(&media, stop) }? {
         return Ok(());
     }
     let start_err = || String::from("Couldn't start the camera. Try again.");
+    // SAFETY: All AVFoundation objects are created, started, stopped, and detached from the
+    // delegate on this dedicated scan thread inside an active `autoreleasepool`.
     unsafe {
         let device: Option<Retained<AnyObject>> =
             msg_send_id![class("AVCaptureDevice")?, defaultDeviceWithMediaType: &*media];

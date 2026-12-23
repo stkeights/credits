@@ -13,11 +13,14 @@ default-members = [
 [workspace.package]
 version = "0.5.6"
 edition = "2024"
+rust-version = "1.100.0"
 license = "Apache-2.0"
 repository = "https://github.com/xcr-org/xcr-mobile"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+unused_must_use = "deny"
+unreachable_patterns = "deny"
 
 # Optimize finite-field, Curve25519, ML-DSA/ML-KEM, and Bulletproof math in dev/test builds
 # so cryptographic stack frames stay compact inside 1 MiB Windows test threads.

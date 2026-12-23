@@ -60,6 +60,10 @@ cargo deny check advisories bans sources
 | [`xcr-org/xcr-mobile`](https://github.com/xcr-org/xcr-mobile) (this repository) | Shared phone engine + Android + iOS |
 | [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop) | Credits Desktop |
 
+## Security & audit posture
+
+Credits Mobile has **not yet undergone an independent third-party security audit**. All core Credits cryptography (`xcr-crypto`, `xcr-bulletproofs`, `xcr-stark`, `xcr-ponc`) is hand-rolled, zero-third-party-dependency safe Rust verified against RFC/NIST CAVP test vectors and internal verification suites. Do not treat pre-audit builds as audited software, and report security issues privately through [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new).
+
 ## Contributing
 
 Pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) and [governance](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md). Report security issues privately through [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new).

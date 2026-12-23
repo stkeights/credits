@@ -75,6 +75,7 @@ pub const MAX_NOTE_CHARS: usize = 64;
 
 /// Why a link was not opened. Each one is a plain sentence for the person holding the phone,
 /// and none repeats the link's own text.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkError {
     /// A cash link: never opened from a tag or a link.

@@ -44,6 +44,9 @@
 //! - **AVFoundation QR Scanner (`ios_camera.rs`):** 4:2:0 luma frames streamed into `xcr-mobile`'s
 //!   pure-Rust `rqrr` scanner.
 
+#![deny(unsafe_op_in_unsafe_fn)]
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 #[cfg(target_os = "ios")]
 mod ios;
 #[cfg(target_os = "ios")]

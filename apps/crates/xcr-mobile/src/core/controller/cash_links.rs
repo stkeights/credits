@@ -301,7 +301,7 @@ impl Worker {
                     kdf_rounds: CASH_LINK_DEFAULT_KDF_ROUNDS,
                 };
                 match cash_link_create_with_seed(&seed, amount, terms, ep) {
-                    Ok(made) => {
+                    Ok(mut made) => {
                         CommunityBook::remember_held(&self.cash_link_book(), &seed, &made.record);
                         self.books.current(&self.paths.data(), &self.state, |b| {
                             b.record(
@@ -325,8 +325,8 @@ impl Worker {
                         mutate(&self.state, |s| {
                             s.cash_links.latest = Some(NewCashLink {
                                 claim_id: made.record.claim_id,
-                                url: made.url,
-                                text: made.text,
+                                url: std::mem::take(&mut made.url),
+                                text: std::mem::take(&mut made.text),
                                 pin,
                                 gift: made.gift,
                                 total_cost: made.total_cost,

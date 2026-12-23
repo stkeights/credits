@@ -89,6 +89,10 @@ impl Worker {
                 self.fail(m);
                 false
             }
+            Err(other) => {
+                self.fail(other.to_string());
+                false
+            }
         }
     }
 

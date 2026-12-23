@@ -36,10 +36,11 @@
 //! Keychain.
 
 use std::ffi::{CStr, c_char};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Once};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -103,12 +104,51 @@ const CLIPBOARD_SECS: f64 = 60.0;
 /// `UIPasteboard.string` reads and writes.
 const PLAIN_TEXT_UTI: &str = "public.utf8-plain-text";
 
+/// Minimal `log::Log` backend for iOS forwarding `error!`, `warn!`, and `info!` to `stderr`
+/// (captured by Xcode console and device logs) so runtime diagnostics are never silently dropped.
+struct IosLogger;
+
+impl log::Log for IosLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Info
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            let mut err = std::io::stderr().lock();
+            let _ = writeln!(
+                err,
+                "[credits {} {}] {}",
+                record.level(),
+                record.target(),
+                record.args()
+            );
+        }
+    }
+
+    fn flush(&self) {
+        let _ = std::io::stderr().flush();
+    }
+}
+
+static IOS_LOGGER: IosLogger = IosLogger;
+static IOS_LOGGER_INIT: Once = Once::new();
+
+fn init_ios_logger() {
+    IOS_LOGGER_INIT.call_once(|| {
+        if log::set_logger(&IOS_LOGGER).is_ok() {
+            log::set_max_level(log::LevelFilter::Info);
+        }
+    });
+}
+
 struct Ios;
 
 /// Marks `dir` as excluded from iCloud / iTunes backups (`NSURLIsExcludedFromBackupKey = true`)
 /// and hardware-encrypted while the iPhone is locked (`NSFileProtectionComplete`), so `wallet.dat`
 /// and swap secrets never leave the device in backups or remain readable while locked.
 fn protect_data_dir(dir: &Path) {
+    init_ios_logger();
     let _ = std::fs::create_dir_all(dir);
     let ns_path = NSString::from_str(&dir.to_string_lossy());
     let yes: Retained<AnyObject> = Retained::into_super(Retained::into_super(
@@ -323,6 +363,9 @@ fn keyboard_overlap_from_notification(notif: NonNull<NSNotification>) -> f32 {
     let Some(mtm) = MainThreadMarker::new() else {
         return 0.0;
     };
+    // SAFETY: `notif` is a live `NSNotification` delivered by `NSNotificationCenter` on the main
+    // thread (`mtm`), and all selectors (`userInfo`, `objectForKey:`, `CGRectValue`, `bounds`)
+    // match UIKit's documented keyboard frame notification schema; null pointers are checked.
     unsafe {
         let user_info: *mut AnyObject = msg_send![notif.as_ref(), userInfo];
         if user_info.is_null() {
@@ -348,6 +391,8 @@ fn keyboard_overlap_from_notification(notif: NonNull<NSNotification>) -> f32 {
 /// `UIApplicationDidFinishLaunchingNotification.userInfo` and forwards it to `xcr_mobile::open_link`.
 #[allow(unsafe_code)]
 fn forward_launch_url_from_notification(notif: NonNull<NSNotification>) {
+    // SAFETY: `notif` is a live `NSNotification` from `NSNotificationCenter`; all Objective-C
+    // message sends match Foundation/UIKit signatures and every returned pointer is null-checked.
     unsafe {
         let user_info: *mut AnyObject = msg_send![notif.as_ref(), userInfo];
         if user_info.is_null() {
@@ -386,6 +431,8 @@ fn play_ios_haptic(haptic: Haptic) {
     if MainThreadMarker::new().is_none() {
         return;
     }
+    // SAFETY: UIKit feedback generators are instantiated and triggered on the main thread
+    // (verified by `MainThreadMarker::new()`), null-checked, and balanced with `release`.
     unsafe {
         match haptic {
             Haptic::Selection => {
@@ -422,6 +469,8 @@ fn query_dynamic_type_scale() -> f32 {
     if MainThreadMarker::new().is_none() {
         return 1.0;
     }
+    // SAFETY: `UIApplication.sharedApplication.preferredContentSizeCategory` is read on the
+    // UIKit main thread (verified by `MainThreadMarker::new()`) with null checks on every step.
     unsafe {
         let Some(app_cls) = AnyClass::get("UIApplication") else {
             return 1.0;
@@ -457,6 +506,8 @@ fn apply_ios_status_bar_style(dark_bg: bool) {
     }
     // UIUserInterfaceStyleLight = 1, UIUserInterfaceStyleDark = 2.
     let style: isize = if dark_bg { 2 } else { 1 };
+    // SAFETY: `UIApplication.sharedApplication.windows` and each window's `rootViewController`
+    // are accessed on the UIKit main thread (verified above) with bounds and null checks.
     unsafe {
         let Some(app_cls) = AnyClass::get("UIApplication") else {
             return;
@@ -484,6 +535,8 @@ fn apply_ios_status_bar_style(dark_bg: bool) {
 /// Queries the device's local UTC offset in seconds via `NSTimeZone.localTimeZone.secondsFromGMT`.
 #[allow(unsafe_code)]
 fn query_ios_utc_offset_secs() -> Option<i32> {
+    // SAFETY: `NSTimeZone.localTimeZone` is thread-safe in Foundation; returned pointer is
+    // null-checked before querying `secondsFromGMT`.
     unsafe {
         let tz_cls = class!(NSTimeZone);
         let tz: *mut AnyObject = msg_send![tz_cls, localTimeZone];
@@ -516,6 +569,7 @@ pub fn is_screen_captured() -> bool {
 }
 
 pub fn start() {
+    init_ios_logger();
     let event_loop = EventLoop::<Wake>::with_user_event()
         .build()
         .expect("create event loop");

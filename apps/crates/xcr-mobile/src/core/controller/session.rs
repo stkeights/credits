@@ -70,12 +70,18 @@ impl Worker {
     pub(super) fn unlock_with_biometric(&self) {
         let Some(store) = self.store() else { return };
         match store.get(BIOMETRIC_SEED, "Unlock your Credits wallet") {
-            Ok(Some(b)) if b.len() == 32 => {
+            Ok(Some(mut b)) if b.len() == 32 => {
                 let mut s = [0u8; 32];
                 s.copy_from_slice(&b);
-                self.unlocked(ZeroizingSeed::new(s));
+                xcr_crypto::zeroize_vec(&mut b);
+                let seed = ZeroizingSeed::new(s);
+                xcr_crypto::zeroize_bytes(&mut s);
+                self.unlocked(seed);
             }
-            Ok(_) => {
+            Ok(mut maybe_b) => {
+                if let Some(ref mut b) = maybe_b {
+                    xcr_crypto::zeroize_vec(b);
+                }
                 // The OS drops the item when enrolled biometrics change.
                 self.set_biometric_unlock(false);
                 let kind = read(&self.state)
@@ -188,26 +194,26 @@ impl Worker {
         self.load_swaps_and_fiat();
         self.load_home_node();
         self.load_lightning(s.as_bytes());
-        self.publish_stealth_address(*s.as_bytes());
+        self.publish_stealth_address(ZeroizingSeed::new(*s.as_bytes()));
         *self.seed.lock().unwrap() = Some(s);
         let _ = self.poke.send(());
     }
 
     /// Publishes the wallet's stealth address to the node in the background, so the receive
     /// screen can show its short code (`xcrsid1_`): a small QR code any phone reads instantly.
-    pub(super) fn publish_stealth_address(&self, seed: [u8; 32]) {
+    pub(super) fn publish_stealth_address(&self, seed: ZeroizingSeed) {
         let ep = self.endpoint();
         let state = Arc::clone(&self.state);
         let poke = self.poke.clone();
-        thread::spawn(
-            move || match xcr_wallet::cli_publish_stealth_address_with_seed(&seed, ep) {
+        thread::spawn(move || {
+            match xcr_wallet::cli_publish_stealth_address_with_seed(seed.as_bytes(), ep) {
                 Ok(code) => {
                     mutate(&state, |st| st.stealth_code = code);
                     let _ = poke.send(());
                 }
                 Err(e) => log::warn!("couldn't publish stealth address: {e}"),
-            },
-        );
+            }
+        });
     }
 
     pub(super) fn set_biometric_unlock(&self, on: bool) {
@@ -225,19 +231,21 @@ impl Worker {
             return self.fail("A wallet already exists on this device.");
         }
         let restoring = words.is_some_and(|w| !w.trim().is_empty());
-        let seed = match words.filter(|w| !w.trim().is_empty()) {
+        let mut seed_raw = match words.filter(|w| !w.trim().is_empty()) {
             Some(w) => match decode_mnemonic_24(w) {
                 Ok(s) => s,
                 Err(e) => return self.fail(format!("Recovery phrase: {e}")),
             },
             None => xcr_sdk::new_master_seed(),
         };
+        let seed = ZeroizingSeed::new(seed_raw);
+        xcr_crypto::zeroize_bytes(&mut seed_raw);
         let key = match device_key(self.store()) {
             Ok(k) => k,
             Err(e) => return self.fail(format!("Couldn't use this phone's secure storage: {e}")),
         };
         let pass = wallet_passphrase(passcode, key.as_deref());
-        let file = match xcr_sdk::seal_paired_wallet(&seed, &pass) {
+        let file = match xcr_sdk::seal_paired_wallet(seed.as_bytes(), &pass) {
             Ok(b) => b,
             Err(e) => return self.fail(format!("Couldn't encrypt wallet: {e}")),
         };
@@ -252,10 +260,10 @@ impl Worker {
         }
 
         let unlocked_network = read(&self.state).network.profile();
-        let unlocked = UnlockedSeed::new(ZeroizingSeed::new(seed), unlocked_network);
-        let keys = *unlocked.as_bytes();
+        let unlocked = UnlockedSeed::new(seed, unlocked_network);
+        let keys = ZeroizingSeed::new(*unlocked.as_bytes());
         xcr_wallet::key_change::register_active_account_wallet_for_network(
-            &keys,
+            keys.as_bytes(),
             self.paths.wallet(),
             unlocked_network,
         );
@@ -268,15 +276,15 @@ impl Worker {
             apply_identity(st, &unlocked);
             st.network
         });
-        self.load_notebook(&keys, xcr_sdk::SlotRole::Alone);
-        self.load_lightning(&keys);
+        self.load_notebook(keys.as_bytes(), xcr_sdk::SlotRole::Alone);
+        self.load_lightning(keys.as_bytes());
         *self.seed.lock().unwrap() = Some(unlocked);
         self.save_settings();
 
         // On the practice network, register the account so new users get starter coins to try
         // sending and trading with, as the desktop onboarding does.
         if network == Network::Testnet {
-            self.request_practice_coins(&keys, false);
+            self.request_practice_coins(keys.as_bytes(), false);
         }
         let _ = self.poke.send(());
     }

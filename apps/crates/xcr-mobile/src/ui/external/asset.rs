@@ -329,6 +329,7 @@ fn send(
             review(ui, pal, snap, ctrl, st, view, q);
         }
         QuoteState::Ready(_) => {}
+        _ => {}
     }
 }
 

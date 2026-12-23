@@ -2,6 +2,7 @@
 name = "xcr-ios"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
@@ -11,6 +12,8 @@ description = "Credits for iPhone & iPad (iOS) — UIKit entry point, Keychain +
 # Security.framework Keychain, LocalAuthentication, and AVFoundation camera); everything else denies it.
 [lints.rust]
 unsafe_code = "deny"
+unused_must_use = "deny"
+unreachable_patterns = "deny"
 
 [lib]
 name = "xcr_ios"
@@ -22,7 +25,7 @@ path = "src/main.rs"
 
 [dependencies]
 xcr-mobile = { path = "../../../crates/xcr-mobile" }
-xcr-ui = { git = "https://github.com/xcr-org/xcr-ui.git", rev = "3e170d6556e24d7daee68963c658ea651dea6882" }
+xcr-ui = { git = "https://github.com/xcr-org/xcr-ui.git", rev = "ded06c33facba562c4eb9d6c9d5b6c8e4de05af6" }
 log = "0.4"
 
 [target.'cfg(target_os = "ios")'.dependencies]

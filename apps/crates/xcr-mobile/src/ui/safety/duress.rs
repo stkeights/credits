@@ -123,9 +123,9 @@ pub(super) fn duress(
                 format!("Use a PIN of {MIN_DURESS_PIN_LEN}+ characters"),
                 false,
             )
-        } else if st.pin != st.pin_again {
+        } else if !crate::core::controller::safety::ct_eq_secret_text(&st.pin, &st.pin_again) {
             ("The PINs don't match".to_owned(), false)
-        } else if st.pin == st.passcode {
+        } else if crate::core::controller::safety::ct_eq_secret_text(&st.pin, &st.passcode) {
             ("Use a PIN that isn't your passcode".to_owned(), false)
         } else if snap.busy.is_some() {
             ("Please wait…".to_owned(), false)

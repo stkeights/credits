@@ -70,6 +70,7 @@ pub struct HomeCode {
 }
 
 /// Why a code was refused, in words for the person.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CodeError {
     /// Not a code from "Use this computer from your phone" at all.

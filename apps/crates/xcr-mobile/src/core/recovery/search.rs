@@ -49,7 +49,7 @@ use super::phrase::{WORDS, checksum_fits, pack, put, word};
 pub const MOST_SHOWN: usize = 32;
 
 /// One phrase that fits.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Candidate {
     /// All 24 words.
     pub words: String,
@@ -61,6 +61,18 @@ pub struct Candidate {
     /// Its public address (`address:…`) on `network`.
     pub address: String,
     pub network: NetworkProfile,
+}
+
+impl std::fmt::Debug for Candidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Candidate")
+            .field("words", &"<redacted>")
+            .field("filled", &format_args!("[{} redacted]", self.filled.len()))
+            .field("recent", &self.recent)
+            .field("address", &self.address)
+            .field("network", &self.network)
+            .finish()
+    }
 }
 
 impl Drop for Candidate {
@@ -394,4 +406,24 @@ fn run(
         s.compared.store(n as u64 + 1, Ordering::Relaxed);
     }
     Outcome::NoAddressMatch(ranked.len())
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn candidate_debug_redacts_words() {
+        let c = Candidate {
+            words: String::from("abandon ability able secretmobilecandidate"),
+            filled: vec![(0, "abandon")],
+            recent: true,
+            address: String::from("address:0000"),
+            network: NetworkProfile::TestnetBeta,
+        };
+        let dbg = format!("{c:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(!dbg.contains("secretmobilecandidate"), "{dbg}");
+        assert!(!dbg.contains("abandon"), "{dbg}");
+    }
 }

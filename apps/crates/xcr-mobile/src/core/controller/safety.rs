@@ -63,6 +63,7 @@ mod vault;
 /// The snapshot's view of the open wallet: network-scoped state, notebook, decoy session.
 mod view;
 
+pub(crate) use duress::ct_eq_secret_text;
 pub(super) use vault::poll_legacy_status;
 pub use vault::vault_state_from_wire;
 pub(crate) use vault::{paid_out, record_paid_out};

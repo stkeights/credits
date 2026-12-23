@@ -257,6 +257,7 @@ fn tax(ui: &mut Ui, pal: &Palette, ctrl: &Controller, st: &mut State, view: &Vie
             TaxClock::SouthAustralia => "Adelaide",
             TaxClock::NorthernTerritory => "Darwin",
             TaxClock::WesternAustralia => "Perth",
+            other => other.label(),
         };
         if let Some(i) = widgets::chip_picker(ui, pal, "ext_clock", short, &labels) {
             engine.act(Action::SetTaxClock(TaxClock::ALL[i]));

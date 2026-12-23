@@ -152,6 +152,7 @@ impl State {
                 true
             }
             Scanned::Credits(_) | Scanned::Unknown => false,
+            _ => false,
         }
     }
 

@@ -224,7 +224,10 @@ impl Worker {
         let path = self.paths.wallet();
         let pass = self.sealing_pass(passcode).map_err(|_| refused())?;
         // A decoy added before the wallet was bound to this phone opens with the PIN alone.
-        let pins = [self.sealing_pass(pin).ok(), Some(pin.to_owned())];
+        let pins = [
+            self.sealing_pass(pin).ok(),
+            Some(crate::core::secure::ZeroizingString::new(pin.to_owned())),
+        ];
         pins.into_iter()
             .flatten()
             .find_map(|p| decoy_seed_for_setup(&path, Some(&pass), &p).ok())
@@ -259,14 +262,17 @@ impl Worker {
         let refused = || SOS_SETUP_REFUSED.to_owned();
         let raw = std::fs::read(self.paths.wallet()).map_err(|_| refused())?;
         let session = self.master_seed().ok_or_else(refused)?;
-        let pins = [self.sealing_pass(pin).ok(), Some(pin.to_owned())];
+        let pins = [
+            self.sealing_pass(pin).ok(),
+            Some(crate::core::secure::ZeroizingString::new(pin.to_owned())),
+        ];
         for p in pins.into_iter().flatten() {
             // As core: the wallet's own slot with the passcode, then the decoy's with the PIN.
             let Ok(mine) = self.open_with_role(passcode) else {
                 continue;
             };
             let _ = xcr_sdk::open_paired_wallet(&raw, &p);
-            if *mine.seed.as_bytes() == session
+            if xcr_crypto::ct_eq_slice(mine.seed.as_bytes(), &session)
                 && let Some(decoy) = super::duress::session_decoy(pin)
             {
                 return Ok(xcr_wallet::cli_keys_seed(&decoy));

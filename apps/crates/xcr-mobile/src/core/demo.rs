@@ -947,13 +947,16 @@ fn demo_estate(owner: Address) -> crate::core::controller::safety::estate::Estat
         .collect();
     EstateView {
         made,
+        cards: Vec::new(),
+        loose_parts: String::new(),
+        partial: None,
         opened: Some(OpenedEstate {
             owner,
             letter: "The papers are in the blue folder. Call Mr Hale first.".into(),
         }),
         // What an heir sees before the plan is final: the network tells them no more.
         stage: Some(xcr_wallet::estate_seal::EstateStage::NotFinalized),
-        ..EstateView::default()
+        claimed: None,
     }
 }
 

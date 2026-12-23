@@ -288,6 +288,8 @@ impl Session {
         let reader = ImageReader::new(WIDTH, HEIGHT, ImageFormat::YUV_420_888, 3)
             .map_err(|e| format!("Couldn't start the camera ({e})."))?;
         let mut s = Self {
+            // SAFETY: `ACameraManager_create` takes no arguments and returns an owned manager
+            // pointer (or null, checked immediately below); `Drop` frees it via `ACameraManager_delete`.
             manager: unsafe { ffi::ACameraManager_create() },
             device: ptr::null_mut(),
             container: ptr::null_mut(),
@@ -303,6 +305,7 @@ impl Session {
         if s.manager.is_null() {
             return Err("Couldn't start the camera (no camera service).".into());
         }
+        // SAFETY: `s.manager` is non-null and live until `Session::drop`.
         let (id, rotation) = unsafe { back_camera(s.manager) }?;
 
         // Frames: copy the Y plane of the newest image and hand it to the scanner.
@@ -354,6 +357,8 @@ impl Session {
             onDisconnected: Some(on_disconnected),
             onError: Some(on_error),
         };
+        // SAFETY: `s.manager`, `id`, `window`, and the boxed callback contexts remain live for
+        // the lifetime of `Session`; every NDK handle created here is freed in reverse order by `Drop`.
         unsafe {
             ok(
                 ffi::ACameraManager_openCamera(
@@ -436,6 +441,7 @@ unsafe fn back_camera(
 ) -> Result<(std::ffi::CString, u16), String> {
     let mut list: *mut ffi::ACameraIdList = ptr::null_mut();
     ok(
+        // SAFETY: Caller guarantees `manager` is a live `ACameraManager`; `list` is freed below.
         unsafe { ffi::ACameraManager_getCameraIdList(manager, &mut list) },
         "list",
     )?;
@@ -505,11 +511,11 @@ unsafe fn back_camera(
 #[allow(unsafe_code)]
 impl Drop for Session {
     fn drop(&mut self) {
+        let mut graceful = true;
         // SAFETY: close the NDK capture session and camera device *before* dropping `ImageReader`
         // or the callback `Box`es. If `ACameraCaptureSession_close` ever times out waiting for
         // `onClosed`, `retire_callback_boxes` leaks `_context` and `closed_tx` via `mem::forget`
         // so a wedged Binder/HAL thread can never dereference freed memory.
-        let mut graceful = true;
         unsafe {
             if !self.session.is_null() {
                 ffi::ACameraCaptureSession_stopRepeating(self.session);

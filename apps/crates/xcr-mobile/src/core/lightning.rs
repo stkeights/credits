@@ -127,6 +127,7 @@ impl Invoice {
 }
 
 /// Why an invoice can't be paid this way, in words for the person.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InvoiceError {
     /// Not a Lightning invoice at all.

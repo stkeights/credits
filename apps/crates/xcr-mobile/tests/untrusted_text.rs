@@ -824,6 +824,7 @@ fn the_other_chain_router_survives_hostile_text_and_never_guesses() {
                     );
                 }
                 Scanned::Lightning(_) | Scanned::Unsupported(_) | Scanned::Unknown => {}
+                _ => {}
             }
         });
     }

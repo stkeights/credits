@@ -44,7 +44,7 @@ use super::Worker;
 use super::shared::{fee, mutate, network_error, read, receipt};
 
 /// Snapshot view of the wallet's private pool balance, viewing keys, and clean-funds proofs.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct PrivatePoolView {
     pub synced: bool,
     pub balance: Amount,
@@ -59,6 +59,30 @@ pub struct PrivatePoolView {
     pub last_proof_hex: String,
     /// Summary of the most recently verified & accepted incoming clean-funds payment.
     pub last_accepted_summary: Option<String>,
+}
+
+impl std::fmt::Debug for PrivatePoolView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrivatePoolView")
+            .field("synced", &self.synced)
+            .field("balance", &self.balance)
+            .field("note_count", &self.note_count)
+            .field("private_address", &self.private_address)
+            .field("fvk_uri", &"<redacted>")
+            .field("ivk_uri", &"<redacted>")
+            .field("last_proof_hex", &"<redacted>")
+            .field("last_accepted_summary", &self.last_accepted_summary)
+            .finish()
+    }
+}
+
+impl Drop for PrivatePoolView {
+    fn drop(&mut self) {
+        let mut fvk = std::mem::take(&mut self.fvk_uri).into_bytes();
+        xcr_crypto::zeroize_vec(&mut fvk);
+        let mut ivk = std::mem::take(&mut self.ivk_uri).into_bytes();
+        xcr_crypto::zeroize_vec(&mut ivk);
+    }
 }
 
 /// Commands for the private balance screen. Every value-moving command is opened through the
@@ -316,5 +340,29 @@ impl Worker {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn private_pool_view_debug_redacts_viewing_keys() {
+        let view = PrivatePoolView {
+            synced: true,
+            balance: Amount::from_bits(100),
+            note_count: 2,
+            private_address: String::from("address/shielded:pubaddr"),
+            fvk_uri: String::from("xcrfvk1_secretmobilefvk"),
+            ivk_uri: String::from("xcrivk1_secretmobileivk"),
+            last_proof_hex: String::from("deadbeefsecretproof"),
+            last_accepted_summary: None,
+        };
+        let dbg = format!("{view:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(!dbg.contains("secretmobilefvk"), "{dbg}");
+        assert!(!dbg.contains("secretmobileivk"), "{dbg}");
+        assert!(!dbg.contains("deadbeefsecretproof"), "{dbg}");
     }
 }

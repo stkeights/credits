@@ -68,7 +68,7 @@ pub struct LegacyView {
 }
 
 /// Result of reconstructing a master seed from `k` Shamir Guardian Shares in Safeguards.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ShamirCombineOutcome {
     /// True when the combined secret matches the currently unlocked wallet's master seed.
     pub matches_current_wallet: bool,
@@ -78,13 +78,46 @@ pub struct ShamirCombineOutcome {
     pub recovery_words: String,
 }
 
+impl std::fmt::Debug for ShamirCombineOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShamirCombineOutcome")
+            .field("matches_current_wallet", &self.matches_current_wallet)
+            .field("recovered_short_address", &self.recovered_short_address)
+            .field("recovery_words", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for ShamirCombineOutcome {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.recovery_words).into_bytes();
+        xcr_crypto::zeroize_vec(&mut bytes);
+    }
+}
+
 /// Shamir `k`-of-`n` Guardian Share backup state for the Safeguards screen.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ShamirView {
     /// Newly split Guardian Shares for the unlocked wallet (cleared on lock or network switch).
     pub shares: Vec<ShamirShare>,
     /// Outcome of the latest `combine_secret_shamir` check (cleared on lock or network switch).
     pub combined: Option<ShamirCombineOutcome>,
+}
+
+impl std::fmt::Debug for ShamirView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShamirView")
+            .field("shares", &format_args!("[{} redacted]", self.shares.len()))
+            .field("combined", &self.combined)
+            .finish()
+    }
+}
+
+impl Drop for ShamirView {
+    fn drop(&mut self) {
+        self.shares.clear();
+        self.combined = None;
+    }
 }
 
 /// One line in the activity feed.
@@ -98,7 +131,7 @@ pub struct Activity {
 
 /// Moving to a new wallet, for a wallet whose seed an earlier build made guessable
 /// (`xcr_sdk::is_current_seed`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub enum WalletMove {
     #[default]
     Idle,
@@ -108,6 +141,30 @@ pub enum WalletMove {
     Moving,
     /// Done: `moved` went to the new wallet, which is now the wallet in use.
     Done { moved: Amount },
+}
+
+impl std::fmt::Debug for WalletMove {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Idle => f.write_str("Idle"),
+            Self::Ready { new_short, .. } => f
+                .debug_struct("Ready")
+                .field("words", &"<redacted>")
+                .field("new_short", new_short)
+                .finish(),
+            Self::Moving => f.write_str("Moving"),
+            Self::Done { moved } => f.debug_struct("Done").field("moved", moved).finish(),
+        }
+    }
+}
+
+impl Drop for WalletMove {
+    fn drop(&mut self) {
+        if let Self::Ready { words, .. } = self {
+            let mut bytes = std::mem::take(words).into_bytes();
+            xcr_crypto::zeroize_vec(&mut bytes);
+        }
+    }
 }
 
 /// Everything the UI needs to draw a frame. The controller swaps in a new `Arc<Snapshot>` when
@@ -388,5 +445,47 @@ impl Appearance {
             "dark" => Self::Dark,
             _ => Self::System,
         }
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn shamir_and_wallet_move_debug_redact_secrets() {
+        let outcome = ShamirCombineOutcome {
+            matches_current_wallet: true,
+            recovered_short_address: String::from("abcd1234"),
+            recovery_words: String::from("abandon ability able secretshamirwords"),
+        };
+        let dbg_outcome = format!("{outcome:?}");
+        assert!(dbg_outcome.contains("<redacted>"), "{dbg_outcome}");
+        assert!(!dbg_outcome.contains("secretshamirwords"), "{dbg_outcome}");
+
+        let view = ShamirView {
+            shares: vec![ShamirShare {
+                threshold: 2,
+                total_shares: 3,
+                index: 1,
+                set_id: [0x11, 0x22, 0x33, 0x44],
+                y: [0xA5; 32],
+                mac_share: Some([0xB6; 4]),
+            }],
+            combined: Some(outcome),
+        };
+        let dbg_view = format!("{view:?}");
+        assert!(dbg_view.contains("redacted"), "{dbg_view}");
+        assert!(!dbg_view.contains("165"), "{dbg_view}");
+        assert!(!dbg_view.contains("secretshamirwords"), "{dbg_view}");
+
+        let mv = WalletMove::Ready {
+            words: String::from("abandon ability able secretmovewords"),
+            new_short: String::from("deadbeef"),
+        };
+        let dbg_mv = format!("{mv:?}");
+        assert!(dbg_mv.contains("<redacted>"), "{dbg_mv}");
+        assert!(dbg_mv.contains("deadbeef"), "{dbg_mv}");
+        assert!(!dbg_mv.contains("secretmovewords"), "{dbg_mv}");
     }
 }
