@@ -53,7 +53,7 @@ use super::wire::{
     MAX_OMR_DIGEST_CHUNKED_BYTES, MAX_OMR_DIGEST_CHUNKS, MAX_OMR_HINT_CHUNKS,
     MAX_POOL_WITNESS_DEPTH, MAX_POOL_WITNESS_POSITIONS, MAX_PQ_NOTE_WIRE_BYTES,
     MAX_PQ_NULLIFIER_QUERY, MAX_RECURSIVE_CHECKPOINT_BYTES, MAX_STATE_COMMITMENT_WIRE_BYTES,
-    MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ, MAX_STEALTH_HEADERS_PER_PAGE,
+    MAX_STEALTH_ANNOUNCEMENTS_BY_SEQ, MAX_STEALTH_HEADERS_PER_PAGE, MAX_STEALTH_MEMO_V3_BYTES,
     MAX_STEALTH_OUTPUTS_SINCE_PER_PAGE, MAX_TRANSPORT_LOCATOR_RECORD_BYTES,
     MAX_TRANSPORT_LOCATORS_REPLY, OMR_WIRE_CHUNK_BYTES,
 };
@@ -102,7 +102,7 @@ wire_table! {
         accepted: Flag, claimed_amount: Amt, fee_burned: Amt, new_account_balance: Amt,
         new_state_root: Hash, message: Str(256),
     },
-    12 => StealthOutputsV2 { outputs: List32(0..=64, (Addr, Amt, Raw, U8, Bytes(92), AgileKem)) },
+    12 => StealthOutputsV2 { outputs: List32(0..=64, (Addr, Amt, Raw, U8, Bytes(MAX_STEALTH_MEMO_V3_BYTES), AgileKem)) },
     13 => InspectResult {
         kind: U8, target_hex: Str(160), address: Addr, balance: Amt, nonce: U64,
         daily_limit: Amt, daily_spent: Amt, current_day: U64, key_record_commitment: Hash,
@@ -232,7 +232,7 @@ wire_table! {
     147 => StealthOutputsV3 {
         outputs: List32(
             0..=64,
-            (Addr, Amt, Raw, U8, Bytes(92), AgileKem, Raw, Bytes(MAX_STEALTH_OUT_CIPHERTEXT_BYTES)),
+            (Addr, Amt, Raw, U8, Bytes(MAX_STEALTH_MEMO_V3_BYTES), AgileKem, Raw, Bytes(MAX_STEALTH_OUT_CIPHERTEXT_BYTES)),
         ),
     },
     148 => PqPoolCompactHeaders {
@@ -248,7 +248,7 @@ wire_table! {
                 Amt,
                 Raw,
                 U8,
-                Bytes(92),
+                Bytes(MAX_STEALTH_MEMO_V3_BYTES),
                 AgileKem,
                 Raw,
                 Bytes(MAX_STEALTH_OUT_CIPHERTEXT_BYTES),
@@ -285,7 +285,7 @@ wire_table! {
                     Amt,
                     Raw,
                     U8,
-                    Bytes(92),
+                    Bytes(MAX_STEALTH_MEMO_V3_BYTES),
                     AgileKem,
                     Raw,
                     Bytes(MAX_STEALTH_OUT_CIPHERTEXT_BYTES),

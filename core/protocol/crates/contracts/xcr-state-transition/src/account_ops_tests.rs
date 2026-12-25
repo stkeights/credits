@@ -262,7 +262,7 @@ fn stealth_v3_announce_and_claim_dispatch_and_hostile_inputs() {
         },
         NodeRpcRequest::AnnounceStealthOutputV3 {
             output_bytes: derived.to_bytes(),
-            encrypted_memo: vec![0; xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES + 1],
+            encrypted_memo: vec![0; xcr_crypto::MAX_SEALED_STEALTH_MEMO_V2_BYTES + 1],
         },
     ] {
         assert!(matches!(

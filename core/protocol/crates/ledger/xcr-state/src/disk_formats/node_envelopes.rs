@@ -40,7 +40,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use xcr_crypto::{
-    MAX_SEALED_STEALTH_MEMO_BYTES, MAX_STEALTH_OUT_CIPHERTEXT_BYTES, STEALTH_META_ADDRESS_BYTES,
+    MAX_SEALED_STEALTH_MEMO_V2_BYTES, MAX_STEALTH_OUT_CIPHERTEXT_BYTES, STEALTH_META_ADDRESS_BYTES,
     Sha3_256, StealthMetaAddress, domain_hash, sha3_256, stealth_address_id,
 };
 use xcr_primitives::{Address, Amount, EpochId, Hash32, StateCommitment};
@@ -696,9 +696,9 @@ pub fn encode_stealth_memo_record_into(
     encrypted_memo: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<(), DiskFormatError> {
-    if encrypted_memo.is_empty() || encrypted_memo.len() > MAX_SEALED_STEALTH_MEMO_BYTES {
+    if encrypted_memo.is_empty() || encrypted_memo.len() > MAX_SEALED_STEALTH_MEMO_V2_BYTES {
         return Err(DiskFormatError::InvalidInput(
-            "stealth memo must be 1..=MAX_SEALED_STEALTH_MEMO_BYTES bytes",
+            "stealth memo must be 1..=MAX_SEALED_STEALTH_MEMO_V2_BYTES bytes",
         ));
     }
     out.reserve(STEALTH_MEMO_HEADER_BYTES + encrypted_memo.len());
@@ -716,7 +716,7 @@ pub fn encode_stealth_memos_map(memos: &BTreeMap<Address, Vec<u8>>) -> Vec<u8> {
         .sum();
     let mut out = Vec::with_capacity(total);
     for (addr, memo) in memos {
-        if !memo.is_empty() && memo.len() <= MAX_SEALED_STEALTH_MEMO_BYTES {
+        if !memo.is_empty() && memo.len() <= MAX_SEALED_STEALTH_MEMO_V2_BYTES {
             let _ = encode_stealth_memo_record_into(addr, memo, &mut out);
         }
     }
@@ -743,9 +743,9 @@ pub fn decode_stealth_memos_bytes(
             .try_into()
             .map_err(|_| DiskFormatError::InvalidData("stealth_memos invalid address"))?;
         let len = usize::from(hdr[32]);
-        if len == 0 || len > MAX_SEALED_STEALTH_MEMO_BYTES {
+        if len == 0 || len > MAX_SEALED_STEALTH_MEMO_V2_BYTES {
             return Err(DiskFormatError::InvalidData(
-                "stealth_memos length must be in 1..=MAX_SEALED_STEALTH_MEMO_BYTES",
+                "stealth_memos length must be in 1..=MAX_SEALED_STEALTH_MEMO_V2_BYTES",
             ));
         }
         let memo_end = hdr_end
@@ -778,7 +778,7 @@ pub fn decode_stealth_memos_bytes_recover(raw: &[u8]) -> (BTreeMap<Address, Vec<
             break;
         };
         let len = usize::from(hdr[32]);
-        if len == 0 || len > MAX_SEALED_STEALTH_MEMO_BYTES {
+        if len == 0 || len > MAX_SEALED_STEALTH_MEMO_V2_BYTES {
             break;
         }
         let Some(memo_end) = hdr_end.checked_add(len) else {

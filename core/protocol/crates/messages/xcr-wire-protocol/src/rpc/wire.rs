@@ -103,8 +103,10 @@ pub const MAX_STEALTH_OUTPUT_V3_BYTES: usize = 1
     + 2
     + xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES
     + 32;
-/// Largest optional sealed memo carried in [`crate::rpc::NodeRpcRequest::AnnounceStealthOutputV3`].
-pub const MAX_STEALTH_MEMO_V3_BYTES: usize = xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES;
+/// Largest optional sealed memo carried in [`crate::rpc::NodeRpcRequest::AnnounceStealthOutputV3`]
+/// and V2/V3 stealth announcements (accommodating V2 24-byte nonce XChaCha20-Poly1305 memos up to
+/// `108` bytes as well as V1 `<= 92`-byte memos).
+pub const MAX_STEALTH_MEMO_V3_BYTES: usize = xcr_crypto::MAX_SEALED_STEALTH_MEMO_V2_BYTES;
 /// Largest canonical V3 [`xcr_crypto::StealthClaim`] encoding (unlinkable or agile PQ mode, `[E-04]`).
 pub const MAX_STEALTH_CLAIM_V3_BYTES: usize = 1 + 96 + MAX_AGILE_SIG_BYTES;
 /// Most 35-byte compact shielded scan headers returned in one
@@ -121,7 +123,7 @@ const MAX_STEALTH_OUTPUT_WIRE_ITEM_BYTES: usize = 32
     + 16
     + 32
     + 1
-    + (4 + 92)
+    + (4 + MAX_STEALTH_MEMO_V3_BYTES)
     + (4 + xcr_crypto::ML_KEM_1024.ciphertext_bytes)
     + 16
     + (4 + xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES);

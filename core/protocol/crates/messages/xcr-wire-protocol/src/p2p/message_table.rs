@@ -93,7 +93,7 @@ wire_table! {
         one_time_address: Addr, ephemeral_pub: Raw, view_tag: U8, kem_ciphertext: Kem,
     },
     19 => GossipStealthOutputV2 {
-        one_time_address: Addr, ephemeral_pub: Raw, view_tag: U8, encrypted_memo: Bytes(92),
+        one_time_address: Addr, ephemeral_pub: Raw, view_tag: U8, encrypted_memo: Bytes(crate::rpc::MAX_STEALTH_MEMO_V3_BYTES),
         kem_ciphertext: Kem,
     },
     21 => ValidatorKeyBundle { bundle: Bundle },

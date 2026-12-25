@@ -118,7 +118,7 @@ wire_table! {
     },
     11 => GetNetworkTelemetry,
     12 => AnnounceStealthOutputV2 {
-        one_time_address: Addr, ephemeral_pub: Raw, view_tag: U8, encrypted_memo: Bytes(92),
+        one_time_address: Addr, ephemeral_pub: Raw, view_tag: U8, encrypted_memo: Bytes(MAX_STEALTH_MEMO_V3_BYTES),
         kem_ciphertext: Kem,
     },
     13 => GetStealthOutputsV2,

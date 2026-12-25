@@ -315,7 +315,7 @@ fn rpc_stealth_v3_round_trip_and_hostile_bounds() {
         Amount::from_bits(42_000_000_000_000),
         out.ephemeral_pub,
         out.view_tag,
-        vec![0x3C; 92],
+        vec![0x3C; MAX_STEALTH_MEMO_V3_BYTES],
         out.kem_ciphertext.clone(),
         out.janus_tag,
         vec![0x7E; 64],
@@ -342,15 +342,15 @@ fn rpc_stealth_v3_round_trip_and_hostile_bounds() {
     }
     assert_eq!(NodeRpcResponse::decode(&too_many), None);
 
-    // Hostile: oversized encrypted_memo (93 > 92) on tag 147.
+    // Hostile: oversized encrypted_memo (MAX_STEALTH_MEMO_V3_BYTES + 1) on tag 147.
     let mut bad_v3_memo = vec![147u8];
     bad_v3_memo.extend_from_slice(&1u32.to_le_bytes());
     bad_v3_memo.extend_from_slice(out.one_time_address.as_bytes());
     bad_v3_memo.extend_from_slice(&1u128.to_le_bytes());
     bad_v3_memo.extend_from_slice(&out.ephemeral_pub);
     bad_v3_memo.push(out.view_tag);
-    bad_v3_memo.extend_from_slice(&93u32.to_le_bytes());
-    bad_v3_memo.extend(std::iter::repeat_n(1u8, 93));
+    bad_v3_memo.extend_from_slice(&((MAX_STEALTH_MEMO_V3_BYTES + 1) as u32).to_le_bytes());
+    bad_v3_memo.extend(std::iter::repeat_n(1u8, MAX_STEALTH_MEMO_V3_BYTES + 1));
     bad_v3_memo.extend_from_slice(&(out.kem_ciphertext.len() as u32).to_le_bytes());
     bad_v3_memo.extend_from_slice(&out.kem_ciphertext);
     bad_v3_memo.extend_from_slice(&out.janus_tag);
@@ -475,7 +475,7 @@ fn rpc_stealth_outputs_since_round_trip_bounds_and_hostile_fuzz() {
         Amount::from_bits(7_777_000_000_000),
         out.ephemeral_pub,
         out.view_tag,
-        vec![0x3C; 92],
+        vec![0x3C; MAX_STEALTH_MEMO_V3_BYTES],
         out.kem_ciphertext.clone(),
         out.janus_tag,
         vec![0x7E; 64],

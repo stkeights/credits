@@ -59,7 +59,7 @@ use alloc::vec::Vec;
 use xcr_consensus::NetworkProfile;
 use xcr_contracts::key_rotation::may_act;
 use xcr_crypto::{
-    MAX_SEALED_STEALTH_MEMO_BYTES, StealthClaim, StealthOutput, chain_domain_hash, domain_hash,
+    MAX_SEALED_STEALTH_MEMO_V2_BYTES, StealthClaim, StealthOutput, chain_domain_hash, domain_hash,
     verify_stealth_claim,
 };
 use xcr_primitives::{
@@ -369,7 +369,7 @@ pub fn announce_stealth_v3(req: &NodeRpcRequest) -> Outcome {
     else {
         return error("not a V3 stealth announcement");
     };
-    if encrypted_memo.len() > MAX_SEALED_STEALTH_MEMO_BYTES {
+    if encrypted_memo.len() > MAX_SEALED_STEALTH_MEMO_V2_BYTES {
         return error("rejected: stealth memo exceeds maximum length");
     }
     if StealthOutput::from_bytes(output_bytes).is_none() {
