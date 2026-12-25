@@ -58,6 +58,10 @@ pub const MAX_SESSION_ASSET_CAPS: usize = 32;
 pub const MAX_SESSION_RECIPIENTS: usize = 32;
 /// Maximum encoded length of [`LimitedKeyGrant::p256_webauthn_pk`] (uncompressed SEC1 P-256 = 65B).
 pub const MAX_SESSION_P256_PK_BYTES: usize = 65;
+/// Maximum ASCII byte length of [`LimitedKeyGrant::webauthn_rp_id`].
+pub const MAX_SESSION_WEBAUTHN_RP_ID_BYTES: usize = 128;
+/// Maximum ASCII byte length of [`LimitedKeyGrant::webauthn_origin`].
+pub const MAX_SESSION_WEBAUTHN_ORIGIN_BYTES: usize = 256;
 
 /// Signature suite identifier reserved for hardware-enclave P-256/WebAuthn session keys (`U-02`).
 pub const SESSION_P256_SUITE: SigSuiteId = SigSuiteId::P256WebAuthnSession;
@@ -85,6 +89,84 @@ pub const CREDITS_WEBAUTHN_ORIGIN: &str = "https://xcr-credits.com";
 #[must_use]
 pub fn credits_webauthn_rp_id_hash() -> [u8; 32] {
     sha256(CREDITS_WEBAUTHN_RP_ID.as_bytes())
+}
+
+/// Validates a custom WebAuthn Relying Party ID (non-empty lowercase ASCII domain or loopback
+/// literal, max [`MAX_SESSION_WEBAUTHN_RP_ID_BYTES`] bytes).
+#[must_use]
+pub fn is_valid_webauthn_rp_id(rp_id: &str) -> bool {
+    if rp_id.is_empty() || rp_id.len() > MAX_SESSION_WEBAUTHN_RP_ID_BYTES || !rp_id.is_ascii() {
+        return false;
+    }
+    if rp_id.starts_with('.') || rp_id.ends_with('.') {
+        return false;
+    }
+    for label in rp_id.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if !label
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_port_str(port: &str) -> bool {
+    if port.is_empty() || port.len() > 5 || port.starts_with('0') {
+        return false;
+    }
+    port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+/// Validates a custom WebAuthn origin (`https://<host>[:<port>]`, `http://localhost[:<port>]`,
+/// `http://127.0.0.1[:<port>]`, or `android:apk-key-hash:<base64url>`, max
+/// [`MAX_SESSION_WEBAUTHN_ORIGIN_BYTES`] visible ASCII bytes).
+#[must_use]
+pub fn is_valid_webauthn_origin(origin: &str) -> bool {
+    if origin.is_empty()
+        || origin.len() > MAX_SESSION_WEBAUTHN_ORIGIN_BYTES
+        || !origin.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return false;
+    }
+    if let Some(rest) = origin.strip_prefix("https://") {
+        if rest.is_empty()
+            || rest
+                .bytes()
+                .any(|b| matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'))
+        {
+            return false;
+        }
+        let host = if let Some((h, port)) = rest.rsplit_once(':') {
+            if !is_valid_port_str(port) {
+                return false;
+            }
+            h
+        } else {
+            rest
+        };
+        return is_valid_webauthn_rp_id(host);
+    }
+    if let Some(rest) = origin.strip_prefix("http://localhost") {
+        return rest.is_empty() || rest.strip_prefix(':').is_some_and(is_valid_port_str);
+    }
+    if let Some(rest) = origin.strip_prefix("http://127.0.0.1") {
+        return rest.is_empty() || rest.strip_prefix(':').is_some_and(is_valid_port_str);
+    }
+    if let Some(hash) = origin.strip_prefix("android:apk-key-hash:") {
+        return !hash.is_empty()
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='));
+    }
+    false
 }
 
 /// Why a delegated spend violates a [`LimitedKeyGrant`] V3 policy (`08 HIGH-10`).
@@ -234,6 +316,14 @@ pub struct LimitedKeyGrant {
     /// Optional P-256 / WebAuthn public key (compressed 33B or uncompressed 65B,
     /// `SigSuiteId::P256WebAuthnSession`, session-only, `U-02`).
     pub p256_webauthn_pk: Option<Vec<u8>>,
+    /// Optional custom WebAuthn Relying Party ID (max 128 ASCII bytes); empty defaults to
+    /// [`CREDITS_WEBAUTHN_RP_ID`]. Must be empty when `p256_webauthn_pk` is `None` or when
+    /// `mode != SESSION_P256_MODE_WEBAUTHN`.
+    pub webauthn_rp_id: String,
+    /// Optional custom WebAuthn origin (max 256 ASCII bytes); empty defaults to
+    /// [`CREDITS_WEBAUTHN_ORIGIN`]. Must be empty when `p256_webauthn_pk` is `None` or when
+    /// `mode != SESSION_P256_MODE_WEBAUTHN`.
+    pub webauthn_origin: String,
 }
 
 impl fmt::Debug for LimitedKeyGrant {
@@ -256,6 +346,8 @@ impl fmt::Debug for LimitedKeyGrant {
             .field("per_asset_caps", &self.per_asset_caps)
             .field("allowed_recipients", &self.allowed_recipients)
             .field("p256_webauthn_pk", &self.p256_webauthn_pk)
+            .field("webauthn_rp_id", &self.webauthn_rp_id)
+            .field("webauthn_origin", &self.webauthn_origin)
             .finish()
     }
 }
@@ -290,7 +382,11 @@ impl LimitedKeyGrant {
         + 2
         + MAX_SESSION_RECIPIENTS * 32
         + 2
-        + MAX_SESSION_P256_PK_BYTES;
+        + MAX_SESSION_P256_PK_BYTES
+        + 1
+        + MAX_SESSION_WEBAUTHN_RP_ID_BYTES
+        + 2
+        + MAX_SESSION_WEBAUTHN_ORIGIN_BYTES;
 
     #[allow(clippy::too_many_arguments)]
     pub fn compute_id(
@@ -325,7 +421,8 @@ impl LimitedKeyGrant {
         )
     }
 
-    /// Domain-separated grant id committing to all extended `U-02`/`U-04` policy fields.
+    /// Domain-separated grant id committing to all extended `U-02`/`U-04` policy fields,
+    /// including optional custom WebAuthn RP ID and origin.
     #[allow(clippy::too_many_arguments)]
     pub fn compute_id_with_policy(
         chain: &ChainDomain,
@@ -340,6 +437,8 @@ impl LimitedKeyGrant {
         per_asset_caps: &[(Hash32, Amount)],
         allowed_recipients: Option<&[Address]>,
         p256_webauthn_pk: Option<&[u8]>,
+        webauthn_rp_id: &str,
+        webauthn_origin: &str,
     ) -> Hash32 {
         let mut rcpt_buf = [0u8; 33];
         if let Some(r) = allowed_recipient {
@@ -384,6 +483,8 @@ impl LimitedKeyGrant {
                 &list_buf,
                 &has_pk,
                 pk_slice,
+                webauthn_rp_id.as_bytes(),
+                webauthn_origin.as_bytes(),
             ],
         )
     }
@@ -443,6 +544,8 @@ impl LimitedKeyGrant {
             per_asset_caps: Vec::new(),
             allowed_recipients: None,
             p256_webauthn_pk: None,
+            webauthn_rp_id: String::new(),
+            webauthn_origin: String::new(),
         })
     }
 
@@ -469,10 +572,11 @@ impl LimitedKeyGrant {
     }
 
     /// Mints and owner-signs a V3 `LimitedKeyGrant` committing cryptographically to extended
-    /// `allowed_opcodes`, `per_asset_caps`, `allowed_recipients`, and optional `p256_webauthn_pk`
-    /// using an explicit `(owner, owner_kp)` pair for rotated accounts (`S1-09`).
+    /// `allowed_opcodes`, `per_asset_caps`, `allowed_recipients`, optional `p256_webauthn_pk`,
+    /// and optional custom `webauthn_rp_id` / `webauthn_origin` using an explicit
+    /// `(owner, owner_kp)` pair for rotated accounts (`S1-09`, `AUD-03`).
     #[allow(clippy::too_many_arguments)]
-    pub fn issue_with_policy_for_account(
+    pub fn issue_with_webauthn_policy_for_account(
         chain: &ChainDomain,
         owner: Address,
         owner_kp: &mut Keypair,
@@ -484,6 +588,8 @@ impl LimitedKeyGrant {
         per_asset_caps: Vec<(Hash32, Amount)>,
         allowed_recipients: Option<Vec<Address>>,
         p256_webauthn_pk: Option<Vec<u8>>,
+        webauthn_rp_id: String,
+        webauthn_origin: String,
     ) -> Result<Self, &'static str> {
         if max_spend.is_zero() {
             return Err("limited key max_spend must be > 0");
@@ -502,12 +608,23 @@ impl LimitedKeyGrant {
                 return Err("duplicate asset in per_asset_caps");
             }
         }
-        if let Some(ref pk) = p256_webauthn_pk
-            && (pk.is_empty()
+        if let Some(ref pk) = p256_webauthn_pk {
+            if pk.is_empty()
                 || pk.len() > MAX_SESSION_P256_PK_BYTES
-                || !validate_p256_public_key(pk))
-        {
-            return Err("invalid P-256 WebAuthn session public key");
+                || !validate_p256_public_key(pk)
+            {
+                return Err("invalid P-256 WebAuthn session public key");
+            }
+            if !webauthn_rp_id.is_empty() && !is_valid_webauthn_rp_id(&webauthn_rp_id) {
+                return Err("invalid WebAuthn RP ID");
+            }
+            if !webauthn_origin.is_empty() && !is_valid_webauthn_origin(&webauthn_origin) {
+                return Err("invalid WebAuthn origin");
+            }
+        } else if !webauthn_rp_id.is_empty() || !webauthn_origin.is_empty() {
+            return Err(
+                "webauthn_rp_id and webauthn_origin must be empty without p256_webauthn_pk",
+            );
         }
         let owner_pubkey = owner_kp.public_key();
 
@@ -522,7 +639,9 @@ impl LimitedKeyGrant {
         let has_ext = !allowed_opcodes.is_empty()
             || !per_asset_caps.is_empty()
             || allowed_recipients.is_some()
-            || p256_webauthn_pk.is_some();
+            || p256_webauthn_pk.is_some()
+            || !webauthn_rp_id.is_empty()
+            || !webauthn_origin.is_empty();
         let session_id = if has_ext {
             Self::compute_id_with_policy(
                 chain,
@@ -537,6 +656,8 @@ impl LimitedKeyGrant {
                 &per_asset_caps,
                 allowed_recipients.as_deref(),
                 p256_webauthn_pk.as_deref(),
+                &webauthn_rp_id,
+                &webauthn_origin,
             )
         } else {
             Self::compute_id(
@@ -567,7 +688,79 @@ impl LimitedKeyGrant {
             per_asset_caps,
             allowed_recipients,
             p256_webauthn_pk,
+            webauthn_rp_id,
+            webauthn_origin,
         })
+    }
+
+    /// Mints and owner-signs a V3 `LimitedKeyGrant` committing cryptographically to extended
+    /// `allowed_opcodes`, `per_asset_caps`, `allowed_recipients`, and optional `p256_webauthn_pk`
+    /// using an explicit `(owner, owner_kp)` pair for rotated accounts (`S1-09`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_with_policy_for_account(
+        chain: &ChainDomain,
+        owner: Address,
+        owner_kp: &mut Keypair,
+        max_spend: Amount,
+        allowed_recipient: Option<Address>,
+        expiry_unix: u64,
+        entropy: [u8; 32],
+        allowed_opcodes: Vec<u16>,
+        per_asset_caps: Vec<(Hash32, Amount)>,
+        allowed_recipients: Option<Vec<Address>>,
+        p256_webauthn_pk: Option<Vec<u8>>,
+    ) -> Result<Self, &'static str> {
+        Self::issue_with_webauthn_policy_for_account(
+            chain,
+            owner,
+            owner_kp,
+            max_spend,
+            allowed_recipient,
+            expiry_unix,
+            entropy,
+            allowed_opcodes,
+            per_asset_caps,
+            allowed_recipients,
+            p256_webauthn_pk,
+            String::new(),
+            String::new(),
+        )
+    }
+
+    /// Mints and owner-signs a V3 `LimitedKeyGrant` committing cryptographically to extended
+    /// policy fields including custom WebAuthn RP ID and origin.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_with_webauthn_policy(
+        chain: &ChainDomain,
+        owner_master_seed: &[u8; 32],
+        max_spend: Amount,
+        allowed_recipient: Option<Address>,
+        expiry_unix: u64,
+        entropy: [u8; 32],
+        allowed_opcodes: Vec<u16>,
+        per_asset_caps: Vec<(Hash32, Amount)>,
+        allowed_recipients: Option<Vec<Address>>,
+        p256_webauthn_pk: Option<Vec<u8>>,
+        webauthn_rp_id: String,
+        webauthn_origin: String,
+    ) -> Result<Self, &'static str> {
+        let mut owner_kp = crate::keys::account_keypair(owner_master_seed);
+        let owner = owner_kp.address();
+        Self::issue_with_webauthn_policy_for_account(
+            chain,
+            owner,
+            &mut owner_kp,
+            max_spend,
+            allowed_recipient,
+            expiry_unix,
+            entropy,
+            allowed_opcodes,
+            per_asset_caps,
+            allowed_recipients,
+            p256_webauthn_pk,
+            webauthn_rp_id,
+            webauthn_origin,
+        )
     }
 
     /// Mints and owner-signs a V3 `LimitedKeyGrant` committing cryptographically to extended
@@ -600,6 +793,41 @@ impl LimitedKeyGrant {
             allowed_recipients,
             p256_webauthn_pk,
         )
+    }
+
+    /// Returns the effective WebAuthn Relying Party ID, defaulting empty to
+    /// [`CREDITS_WEBAUTHN_RP_ID`].
+    #[inline]
+    #[must_use]
+    pub fn effective_webauthn_rp_id(&self) -> &str {
+        if self.webauthn_rp_id.is_empty() {
+            CREDITS_WEBAUTHN_RP_ID
+        } else {
+            &self.webauthn_rp_id
+        }
+    }
+
+    /// Returns the effective WebAuthn origin, defaulting empty to [`CREDITS_WEBAUTHN_ORIGIN`].
+    #[inline]
+    #[must_use]
+    pub fn effective_webauthn_origin(&self) -> &str {
+        if self.webauthn_origin.is_empty() {
+            CREDITS_WEBAUTHN_ORIGIN
+        } else {
+            &self.webauthn_origin
+        }
+    }
+
+    /// Returns `true` iff `webauthn_rp_id` and `webauthn_origin` satisfy structural and
+    /// policy bounds (both empty when `p256_webauthn_pk` is `None`; otherwise each is empty or
+    /// valid per [`is_valid_webauthn_rp_id`] / [`is_valid_webauthn_origin`]).
+    #[must_use]
+    pub fn has_valid_webauthn_policy(&self) -> bool {
+        if self.p256_webauthn_pk.is_none() {
+            return self.webauthn_rp_id.is_empty() && self.webauthn_origin.is_empty();
+        }
+        (self.webauthn_rp_id.is_empty() || is_valid_webauthn_rp_id(&self.webauthn_rp_id))
+            && (self.webauthn_origin.is_empty() || is_valid_webauthn_origin(&self.webauthn_origin))
     }
 
     /// Returns `true` when `p256_webauthn_pk`, if present, is a valid SEC1 P-256 public key.
@@ -676,19 +904,18 @@ impl LimitedKeyGrant {
         actor_pubkey: &PublicKey,
         actor_signature_bytes: &[u8],
     ) -> Result<(), LimitedKeyPolicyError> {
-        let expected_rp_id_hash = credits_webauthn_rp_id_hash();
-        self.verify_session_spend_signature_with_webauthn_policy(
+        let expected_rp_id_hash = sha256(self.effective_webauthn_rp_id().as_bytes());
+        self.verify_session_spend_signature_with_policy(
             spend_id,
             actor_pubkey,
             actor_signature_bytes,
             &expected_rp_id_hash,
-            CREDITS_WEBAUTHN_ORIGIN.as_bytes(),
+            self.effective_webauthn_origin().as_bytes(),
         )
     }
 
-    /// Like [`Self::verify_session_spend_signature`], binding WebAuthn assertions
-    /// (`mode 0x02`) strictly to `(expected_rp_id_hash, expected_origin)` with `require_uv = true`
-    /// via [`verify_webauthn_p256_strict`] (`P0-1`).
+    /// Alias for [`Self::verify_session_spend_signature_with_policy`].
+    #[inline]
     pub fn verify_session_spend_signature_with_webauthn_policy(
         &self,
         spend_id: &Hash32,
@@ -697,6 +924,30 @@ impl LimitedKeyGrant {
         expected_rp_id_hash: &[u8; 32],
         expected_origin: &[u8],
     ) -> Result<(), LimitedKeyPolicyError> {
+        self.verify_session_spend_signature_with_policy(
+            spend_id,
+            actor_pubkey,
+            actor_signature_bytes,
+            expected_rp_id_hash,
+            expected_origin,
+        )
+    }
+
+    /// Like [`Self::verify_session_spend_signature`], binding WebAuthn assertions
+    /// (`mode 0x02`) strictly to `(expected_rp_id_hash, expected_origin)` with `require_uv = true`
+    /// via [`verify_webauthn_p256_strict`] (`P0-1`, `AUD-03`), and requiring `webauthn_rp_id` and
+    /// `webauthn_origin` to be empty whenever `mode != SESSION_P256_MODE_WEBAUTHN`.
+    pub fn verify_session_spend_signature_with_policy(
+        &self,
+        spend_id: &Hash32,
+        actor_pubkey: &PublicKey,
+        actor_signature_bytes: &[u8],
+        expected_rp_id_hash: &[u8; 32],
+        expected_origin: &[u8],
+    ) -> Result<(), LimitedKeyPolicyError> {
+        if !self.has_valid_webauthn_policy() {
+            return Err(LimitedKeyPolicyError::BadSessionSignature);
+        }
         if let Some(p256_pk) = &self.p256_webauthn_pk {
             if !validate_p256_public_key(p256_pk) {
                 return Err(LimitedKeyPolicyError::InvalidP256WebAuthnKey);
@@ -710,6 +961,11 @@ impl LimitedKeyGrant {
             let Some(&mode) = actor_signature_bytes.get(1) else {
                 return Err(LimitedKeyPolicyError::BadSessionSignature);
             };
+            if mode != SESSION_P256_MODE_WEBAUTHN
+                && (!self.webauthn_rp_id.is_empty() || !self.webauthn_origin.is_empty())
+            {
+                return Err(LimitedKeyPolicyError::BadSessionSignature);
+            }
             let ok = match mode {
                 SESSION_P256_MODE_RAW_PREHASH => {
                     if actor_signature_bytes.len() != 2 + P256_SIGNATURE_BYTES {
@@ -832,6 +1088,7 @@ impl LimitedKeyGrant {
                 .as_ref()
                 .is_some_and(|pk| pk.is_empty() || pk.len() > MAX_SESSION_P256_PK_BYTES)
             || !self.has_valid_session_p256_pk()
+            || !self.has_valid_webauthn_policy()
             || !crate::key_rotation::may_act(keys, &self.owner, &self.owner_pubkey)
         {
             return false;
@@ -846,6 +1103,8 @@ impl LimitedKeyGrant {
             && self.per_asset_caps.is_empty()
             && self.allowed_recipients.is_none()
             && self.p256_webauthn_pk.is_none()
+            && self.webauthn_rp_id.is_empty()
+            && self.webauthn_origin.is_empty()
         {
             Self::compute_id(
                 chain,
@@ -871,6 +1130,8 @@ impl LimitedKeyGrant {
                 &self.per_asset_caps,
                 self.allowed_recipients.as_deref(),
                 self.p256_webauthn_pk.as_deref(),
+                &self.webauthn_rp_id,
+                &self.webauthn_origin,
             )
         };
         if expected != self.session_id {
@@ -922,6 +1183,21 @@ impl LimitedKeyGrant {
                 });
             }
         }
+        if self.webauthn_rp_id.len() > MAX_SESSION_WEBAUTHN_RP_ID_BYTES {
+            return Err(WireError::LengthOverflow {
+                len: self.webauthn_rp_id.len(),
+                max: MAX_SESSION_WEBAUTHN_RP_ID_BYTES,
+            });
+        }
+        if self.webauthn_origin.len() > MAX_SESSION_WEBAUTHN_ORIGIN_BYTES {
+            return Err(WireError::LengthOverflow {
+                len: self.webauthn_origin.len(),
+                max: MAX_SESSION_WEBAUTHN_ORIGIN_BYTES,
+            });
+        }
+        if !self.has_valid_webauthn_policy() {
+            return Err(WireError::InvalidStructure);
+        }
         Ok(self.to_bytes())
     }
 
@@ -957,7 +1233,9 @@ impl LimitedKeyGrant {
         let has_ext = !self.allowed_opcodes.is_empty()
             || !self.per_asset_caps.is_empty()
             || self.allowed_recipients.is_some()
-            || self.p256_webauthn_pk.is_some();
+            || self.p256_webauthn_pk.is_some()
+            || !self.webauthn_rp_id.is_empty()
+            || !self.webauthn_origin.is_empty();
         if has_ext {
             out.push(1);
             let n_ops = u8::try_from(self.allowed_opcodes.len()).unwrap_or(u8::MAX);
@@ -991,6 +1269,17 @@ impl LimitedKeyGrant {
                     out.extend_from_slice(&pk[..usize::from(pk_len)]);
                 }
             }
+            let rp_bytes = self.webauthn_rp_id.as_bytes();
+            let rp_len = u8::try_from(rp_bytes.len().min(MAX_SESSION_WEBAUTHN_RP_ID_BYTES))
+                .unwrap_or(u8::MAX);
+            out.push(rp_len);
+            out.extend_from_slice(&rp_bytes[..usize::from(rp_len)]);
+            let origin_bytes = self.webauthn_origin.as_bytes();
+            let origin_len =
+                u16::try_from(origin_bytes.len().min(MAX_SESSION_WEBAUTHN_ORIGIN_BYTES))
+                    .unwrap_or(u16::MAX);
+            out.extend_from_slice(&origin_len.to_le_bytes());
+            out.extend_from_slice(&origin_bytes[..usize::from(origin_len)]);
         }
         out
     }
@@ -1052,6 +1341,8 @@ impl LimitedKeyGrant {
         let mut per_asset_caps = Vec::new();
         let mut allowed_recipients = None;
         let mut p256_webauthn_pk = None;
+        let mut webauthn_rp_id = String::new();
+        let mut webauthn_origin = String::new();
         if pos < raw.len() {
             let ext_flag = *take_n(&mut pos, 1)?.first()?;
             if ext_flag != 1 {
@@ -1105,10 +1396,32 @@ impl LimitedKeyGrant {
                 }
                 _ => return None,
             }
+            let rp_len = *take_n(&mut pos, 1)?.first()? as usize;
+            if rp_len > MAX_SESSION_WEBAUTHN_RP_ID_BYTES {
+                return None;
+            }
+            let rp_bytes = take_n(&mut pos, rp_len)?;
+            if !rp_bytes.is_ascii() {
+                return None;
+            }
+            webauthn_rp_id = core::str::from_utf8(rp_bytes).ok()?.into();
+
+            let origin_len = u16::from_le_bytes(take_n(&mut pos, 2)?.try_into().ok()?) as usize;
+            if origin_len > MAX_SESSION_WEBAUTHN_ORIGIN_BYTES {
+                return None;
+            }
+            let origin_bytes = take_n(&mut pos, origin_len)?;
+            if !origin_bytes.is_ascii() {
+                return None;
+            }
+            webauthn_origin = core::str::from_utf8(origin_bytes).ok()?.into();
+
             if allowed_opcodes.is_empty()
                 && per_asset_caps.is_empty()
                 && allowed_recipients.is_none()
                 && p256_webauthn_pk.is_none()
+                && webauthn_rp_id.is_empty()
+                && webauthn_origin.is_empty()
             {
                 return None;
             }
@@ -1137,6 +1450,8 @@ impl LimitedKeyGrant {
             per_asset_caps,
             allowed_recipients,
             p256_webauthn_pk,
+            webauthn_rp_id,
+            webauthn_origin,
         };
         g.verify_grant_in(keys, chain).then_some(g)
     }
@@ -1837,6 +2152,101 @@ mod tests {
         assert_eq!(
             grant.verify_session_spend_signature(&spend_id, &grant.session_pubkey, &no_uv_sig),
             Err(LimitedKeyPolicyError::BadSessionSignature)
+        );
+
+        // 6. Custom WebAuthn RP ID + origin (localhost / 127.0.0.1 / https / android) round-trips,
+        //    verifies WebAuthn assertions, and rejects raw prehash mode bypasses (`AUD-03`).
+        for (rp_id, custom_origin) in [
+            ("wallet.example.org", "https://wallet.example.org:8443"),
+            ("localhost", "http://localhost:3000"),
+            ("127.0.0.1", "http://127.0.0.1:8080"),
+            (
+                "wallet.example.org",
+                "android:apk-key-hash:abcDEF0123456789-_",
+            ),
+        ] {
+            let custom_grant = LimitedKeyGrant::issue_with_webauthn_policy(
+                &crate::TEST_CHAIN,
+                &alice,
+                Amount::from_credits(5).unwrap(),
+                Some(merchant),
+                1_900_000_000,
+                [0x56; 32],
+                alloc::vec![OP_SESSION_KEYS],
+                alloc::vec![],
+                None,
+                Some(pk_sec1.to_vec()),
+                rp_id.into(),
+                custom_origin.into(),
+            )
+            .unwrap();
+            let decoded = LimitedKeyGrant::from_bytes(
+                &crate::TEST_CHAIN,
+                &custom_grant.try_to_bytes().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(decoded, custom_grant);
+            assert_eq!(decoded.effective_webauthn_rp_id(), rp_id);
+            assert_eq!(decoded.effective_webauthn_origin(), custom_origin);
+
+            let custom_spend_id = limited_key_spend_digest(
+                &crate::TEST_CHAIN,
+                &decoded.session_id,
+                &merchant,
+                Amount::from_bits(1_000),
+                Amount::from_bits(500),
+                &[0x9a; 16],
+            );
+            let custom_chal_b64 = base64url_nopad(custom_spend_id.as_bytes());
+            let custom_auth = make_auth(rp_id, WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV);
+            let custom_json = format!(
+                "{{\"type\":\"webauthn.get\",\"challenge\":\"{custom_chal_b64}\",\"origin\":\"{custom_origin}\",\"crossOrigin\":false}}"
+            );
+            let custom_sig = sign_webauthn(&custom_auth, custom_json.as_bytes());
+            assert_eq!(
+                decoded.verify_session_spend_signature(
+                    &custom_spend_id,
+                    &decoded.session_pubkey,
+                    &custom_sig
+                ),
+                Ok(())
+            );
+            // Raw prehash mode (`mode != SESSION_P256_MODE_WEBAUTHN`) MUST be refused when
+            // custom WebAuthn RP ID / origin are set!
+            let raw_sig = encode_p256_session_sig(&[1u8; P256_SIGNATURE_BYTES]);
+            assert_eq!(
+                decoded.verify_session_spend_signature(
+                    &custom_spend_id,
+                    &decoded.session_pubkey,
+                    &raw_sig
+                ),
+                Err(LimitedKeyPolicyError::BadSessionSignature)
+            );
+        }
+
+        // Invalid custom RP IDs / origins and non-P256 grants with WebAuthn policy are rejected.
+        assert!(!is_valid_webauthn_rp_id(""));
+        assert!(!is_valid_webauthn_rp_id("BadCase.com"));
+        assert!(!is_valid_webauthn_rp_id("evil.com/path"));
+        assert!(!is_valid_webauthn_origin("http://evil.example"));
+        assert!(!is_valid_webauthn_origin("http://localhost.evil.example"));
+        assert!(!is_valid_webauthn_origin("https://xcr-credits.com/path"));
+        assert!(
+            LimitedKeyGrant::issue_with_webauthn_policy(
+                &crate::TEST_CHAIN,
+                &alice,
+                Amount::from_credits(5).unwrap(),
+                Some(merchant),
+                1_900_000_000,
+                [0x57; 32],
+                alloc::vec![OP_SESSION_KEYS],
+                alloc::vec![],
+                None,
+                None,
+                "xcr-credits.com".into(),
+                "https://xcr-credits.com".into(),
+            )
+            .is_err()
         );
     }
 

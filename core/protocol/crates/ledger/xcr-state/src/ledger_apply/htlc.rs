@@ -159,7 +159,7 @@ impl LedgerState {
             self.state_tree.replace(old_h.as_ref(), new_h);
         }
         self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
-        self.record_finalized_tx(eid);
+        self.record_finalized_tx_mem(eid, update_acc);
         applied_balance_updates
     }
 }

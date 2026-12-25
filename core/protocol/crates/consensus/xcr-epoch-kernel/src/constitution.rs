@@ -759,7 +759,14 @@ pub fn check_successor_report(
     if own.get(..2) != theirs.get(..2) {
         return Err(ConstitutionViolation::NotAnAnswer);
     }
-    let their_facts: BTreeMap<String, &String> = theirs.iter().map(|l| (line_key(l), l)).collect();
+    // `R-10`: Reject duplicate `line_key` facts in candidate reports instead of silently taking
+    // last-wins via `BTreeMap::collect()`.
+    let mut their_facts: BTreeMap<String, &String> = BTreeMap::new();
+    for line in theirs {
+        if their_facts.insert(line_key(line), line).is_some() {
+            return Err(ConstitutionViolation::NotAnAnswer);
+        }
+    }
     let name = network_name(network);
     let run_key = format!("network_run {name}");
     let restarts = network == NetworkProfile::TestnetBeta

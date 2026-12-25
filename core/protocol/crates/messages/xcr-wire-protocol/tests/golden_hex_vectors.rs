@@ -35,7 +35,7 @@
 //! Frozen canonical hex golden vectors (decode(encode(x)) == x AND
 //! encode(decode(hex)) == hex) covering non-table wire codecs in xcr-wire-protocol:
 //! WireFrame (XCR1), Xq02Header (XQ02), XQF2/XQF3/XQC1/XQR1, XCRR TLV,
-//! XCRRAA01, XCRCWW01, lt_wire (XAL1/XRF1/XDTN/XLB1), discovery_wire
+//! XCRRAA01, XCRCWW01, alt_wire (XAL1/XRF1/XDTN/XLB1), discovery_wire
 //! (XCL1/XCL2/XDR1), cold_sign_wire (SponsoredFeeVoucherWire), and shred (Shred).
 
 #![cfg(feature = "std")]

@@ -1240,12 +1240,24 @@ fn prepare_clean_origin(
     Ok((statement, air, depth))
 }
 
-/// Generates a 100% hash/STARK zero-knowledge `CleanOriginProof` (suite `0x01`,
-/// `StarkParams::DEFAULT`) attesting that `(ask, nk, value, rcv, diversifier, position,
+/// Generates a PQ-128 (suite `0x02`, SHA3-384, `StarkParams::PQ_128`) zero-knowledge
+/// `CleanOriginProof` (`Z-02`) attesting that `(ask, nk, value, rcv, diversifier, position,
 /// merkle_siblings)` opens a clean note inside `association_root`, that the same note's pool
 /// spend nullifier (at `pool_position`) is the statement's `spend_nullifier`, and
 /// deterministically binds `exclusion_nullifier` to `(cm, nk, tx_binding)`.
 pub fn prove_clean_origin(
+    association_root: Digest,
+    witness: &CleanOriginWitness,
+    tx_binding: [u8; 32],
+    seed: [u8; 32],
+) -> Result<(CleanOriginStatement, CleanOriginProof), StarkError> {
+    prove_clean_origin_pq128(association_root, witness, tx_binding, seed)
+}
+
+/// Legacy Suite `0x01` (SHA-256, `StarkParams::DEFAULT`) `CleanOriginProof` generator retained
+/// strictly for non-Mainnet / rejection regression tests (`Z-02`).
+#[cfg(any(test, feature = "release-suite"))]
+pub fn prove_clean_origin_suite_v1_for_test(
     association_root: Digest,
     witness: &CleanOriginWitness,
     tx_binding: [u8; 32],
@@ -1276,9 +1288,18 @@ pub fn prove_clean_origin_pq128(
     ))
 }
 
-/// Verifies a post-quantum `CleanOriginProof` against `statement`, dispatching suite `0x01`
-/// (`StarkParams::DEFAULT`) and PQ-128 suite `0x02` (`StarkParams::PQ_128`).
+/// Verifies a post-quantum `CleanOriginProof` against `statement`, enforcing PQ-128 suite `0x02`
+/// (`StarkParams::PQ_128`) and rejecting legacy suite `0x01` downgrades (`Z-02`).
 pub fn verify_clean_origin(
+    statement: &CleanOriginStatement,
+    proof: &CleanOriginProof,
+) -> Result<(), VerifyError> {
+    verify_clean_origin_pq128(statement, proof)
+}
+
+/// Legacy suite-permissive verifier accepting suite `0x01` or `0x02`, retained for non-Mainnet /
+/// explicit-policy callers (`Z-02`).
+pub fn verify_clean_origin_permissive(
     statement: &CleanOriginStatement,
     proof: &CleanOriginProof,
 ) -> Result<(), VerifyError> {
@@ -1739,8 +1760,13 @@ mod tests {
         assert!(CleanOriginProof::from_bytes(&bad_suite).is_none());
 
         // Suite 0x01 proof fails suite-pinned PQ-128 verification:
-        let (st_01, pf_01) = prove_clean_origin(root, &witness, [0xab; 32], [0xce; 32]).unwrap();
-        assert_eq!(verify_clean_origin(&st_01, &pf_01), Ok(()));
+        let (st_01, pf_01) =
+            prove_clean_origin_suite_v1_for_test(root, &witness, [0xab; 32], [0xce; 32]).unwrap();
+        assert_eq!(verify_clean_origin_permissive(&st_01, &pf_01), Ok(()));
+        assert_eq!(
+            verify_clean_origin(&st_01, &pf_01),
+            Err(VerifyError::BadStatement)
+        );
         assert_eq!(
             verify_clean_origin_pq128(&st_01, &pf_01),
             Err(VerifyError::BadStatement)

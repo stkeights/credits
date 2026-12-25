@@ -106,6 +106,8 @@ pub enum Argon2Error {
     SaltTooShort,
     /// The tag is shorter than 4 bytes.
     OutputTooShort,
+    /// Internal BLAKE2b output length rejected during `H0` / `H'` hashing.
+    InvalidOutputLen,
 }
 
 impl core::fmt::Display for Argon2Error {
@@ -116,6 +118,7 @@ impl core::fmt::Display for Argon2Error {
             Self::Memory => "Argon2 memory must be at least 8 KiB per lane and at most 2 GiB",
             Self::SaltTooShort => "Argon2 salt must be at least 8 bytes",
             Self::OutputTooShort => "Argon2 tag must be at least 4 bytes",
+            Self::InvalidOutputLen => "Argon2 BLAKE2b output length is invalid",
         })
     }
 }
@@ -140,39 +143,47 @@ impl Argon2Params {
 }
 
 /// `H'` (RFC 9106 §3.3): BLAKE2b stretched to any output length (`out.len() >= 4`).
-fn h_prime(parts: &[&[u8]], out: &mut [u8]) {
+fn h_prime(out: &mut [u8], input: &[&[u8]]) -> Result<(), Argon2Error> {
+    if out.len() < 4 || u32::try_from(out.len()).is_err() {
+        return Err(Argon2Error::InvalidOutputLen);
+    }
     let len = (out.len() as u32).to_le_bytes();
     if out.len() <= 64 {
-        if let Ok(mut h) = Blake2b::try_new(out.len()) {
-            h.update(&len);
-            for p in parts {
-                h.update(p);
-            }
-            let _ = h.try_finalize_into(out);
+        let mut h = Blake2b::try_new(out.len()).map_err(|_| Argon2Error::InvalidOutputLen)?;
+        h.update(&len);
+        for p in input {
+            h.update(p);
         }
-        return;
+        h.try_finalize_into(out)
+            .map_err(|_| Argon2Error::InvalidOutputLen)?;
+        return Ok(());
     }
     let r = out.len().div_ceil(32) - 2;
     let mut v = [0u8; 64];
-    if let Ok(mut h) = Blake2b::try_new(64) {
+    let mut prev = [0u8; 64];
+    let res = (|| -> Result<(), Argon2Error> {
+        let mut h = Blake2b::try_new(64).map_err(|_| Argon2Error::InvalidOutputLen)?;
         h.update(&len);
-        for p in parts {
+        for p in input {
             h.update(p);
         }
-        let _ = h.try_finalize_into(&mut v);
-    }
-    out[..32].copy_from_slice(&v[..32]);
-    let mut prev = [0u8; 64];
-    for i in 1..r {
+        h.try_finalize_into(&mut v)
+            .map_err(|_| Argon2Error::InvalidOutputLen)?;
+        out[..32].copy_from_slice(&v[..32]);
+        for i in 1..r {
+            prev.copy_from_slice(&v);
+            try_blake2b_into(&[&prev], &mut v).map_err(|_| Argon2Error::InvalidOutputLen)?;
+            out[i * 32..i * 32 + 32].copy_from_slice(&v[..32]);
+        }
+        let tail = out.len() - 32 * r;
         prev.copy_from_slice(&v);
-        let _ = try_blake2b_into(&[&prev], &mut v);
-        out[i * 32..i * 32 + 32].copy_from_slice(&v[..32]);
-    }
-    let tail = out.len() - 32 * r;
-    prev.copy_from_slice(&v);
-    let _ = try_blake2b_into(&[&prev], &mut out[32 * r..32 * r + tail]);
+        try_blake2b_into(&[&prev], &mut out[32 * r..32 * r + tail])
+            .map_err(|_| Argon2Error::InvalidOutputLen)?;
+        Ok(())
+    })();
     crate::zeroize_bytes(&mut prev);
     crate::zeroize_bytes(&mut v);
+    res
 }
 
 #[inline(always)]
@@ -392,7 +403,7 @@ pub fn argon2(
     // H0 (RFC 9106 §3.2).
     let le = |x: usize| (x as u32).to_le_bytes();
     let mut h0 = [0u8; 72];
-    let _ = try_blake2b_into(
+    if try_blake2b_into(
         &[
             &lanes.to_le_bytes(),
             &le(out.len()),
@@ -410,7 +421,12 @@ pub fn argon2(
             ad,
         ],
         &mut h0[..64],
-    );
+    )
+    .is_err()
+    {
+        crate::zeroize_bytes(&mut h0);
+        return Err(Argon2Error::InvalidOutputLen);
+    }
 
     let mut inst = Instance {
         memory,
@@ -421,13 +437,25 @@ pub fn argon2(
         variant,
     };
     let mut bytes = [0u8; 1024];
-    for l in 0..lanes {
+    let mut init_err = None;
+    'init: for l in 0..lanes {
         for j in 0..2u32 {
-            h_prime(&[&h0[..64], &j.to_le_bytes(), &l.to_le_bytes()], &mut bytes);
+            if let Err(err) = h_prime(&mut bytes, &[&h0[..64], &j.to_le_bytes(), &l.to_le_bytes()])
+            {
+                init_err = Some(err);
+                break 'init;
+            }
             inst.memory[(l * lane_length + j) as usize] = block_from_bytes(&bytes);
         }
     }
     crate::zeroize_bytes(&mut h0);
+    if let Some(err) = init_err {
+        crate::zeroize_bytes(&mut bytes);
+        for b in inst.memory.iter_mut() {
+            crate::zeroize_slice(b);
+        }
+        return Err(err);
+    }
 
     for pass in 0..params.t {
         for slice in 0..SYNC_POINTS {
@@ -447,13 +475,13 @@ pub fn argon2(
     for (k, w) in c.iter().enumerate() {
         bytes[k * 8..k * 8 + 8].copy_from_slice(&w.to_le_bytes());
     }
-    h_prime(&[&bytes], out);
+    let res = h_prime(out, &[&bytes]);
     crate::zeroize_bytes(&mut bytes);
     for b in inst.memory.iter_mut() {
         crate::zeroize_slice(b);
     }
     crate::zeroize_slice(&mut c);
-    Ok(())
+    res
 }
 
 /// Argon2id (RFC 9106) of `password` and `salt` with no secret or associated data, `N` bytes long.
@@ -644,6 +672,20 @@ mod tests {
             })
             .validate(),
             Err(Argon2Error::Lanes)
+        );
+    }
+
+    #[test]
+    fn h_prime_fails_closed_on_invalid_output_length() {
+        let mut empty = [];
+        assert_eq!(
+            h_prime(&mut empty, &[b"abc"]),
+            Err(Argon2Error::InvalidOutputLen)
+        );
+        let mut too_short = [0u8; 3];
+        assert_eq!(
+            h_prime(&mut too_short, &[b"abc"]),
+            Err(Argon2Error::InvalidOutputLen)
         );
     }
 }

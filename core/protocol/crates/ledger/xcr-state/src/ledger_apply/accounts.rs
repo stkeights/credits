@@ -139,15 +139,16 @@ impl LedgerState {
         }
     }
 
-    pub fn add_stealth_utxo_mem(&mut self, addr: Address, delta: Amount, update_acc: bool) {
+    #[must_use]
+    pub fn add_stealth_utxo_mem(&mut self, addr: Address, delta: Amount, update_acc: bool) -> bool {
         if delta.is_zero() {
-            return;
+            return true;
         }
         match self.stealth_utxos.entry(addr) {
             Entry::Occupied(mut occ) => {
                 let old_amt = *occ.get();
                 let Some(new_amt) = old_amt.checked_add(delta) else {
-                    return;
+                    return false;
                 };
                 *occ.get_mut() = new_amt;
                 self.stealth_utxos_total_bits = self
@@ -159,14 +160,16 @@ impl LedgerState {
                     let new_h = (!new_amt.is_zero()).then(|| utxo_leaf_hash(&addr, new_amt));
                     self.state_tree.replace(old_h.as_ref(), new_h);
                 }
+                true
             }
             Entry::Vacant(vac) => {
                 vac.insert(delta);
                 self.stealth_utxos_total_bits =
                     self.stealth_utxos_total_bits.saturating_add(delta.bits());
                 if update_acc {
-                    self.state_tree.insert(utxo_leaf_hash(&addr, delta));
+                    let _ = self.state_tree.try_insert(utxo_leaf_hash(&addr, delta));
                 }
+                true
             }
         }
     }
@@ -197,13 +200,14 @@ impl LedgerState {
         }
     }
 
+    #[must_use]
     pub(super) fn apply_keep_stealth_remainder(
         &mut self,
         one_time_address: Address,
         amount: Amount,
         update_acc: bool,
-    ) {
-        self.add_stealth_utxo_mem(one_time_address, amount, update_acc);
+    ) -> bool {
+        self.add_stealth_utxo_mem(one_time_address, amount, update_acc)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -257,7 +261,7 @@ impl LedgerState {
         if let Some(clock) = self.seal_clock {
             self.touch_legacy_activity_mem(&claimant_account, clock.epoch.0, update_acc);
         }
-        self.record_finalized_tx(tx_id);
+        self.record_finalized_tx_mem(tx_id, update_acc);
         true
     }
 

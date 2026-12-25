@@ -793,7 +793,9 @@ fn open_output(
         zeroize_bytes(&mut ss);
         return None;
     }
-    let Some(spend_pt) = EdwardsPoint::from_bytes(&meta.spend_schnorr_pk) else {
+    let Some(spend_pt) =
+        EdwardsPoint::from_bytes(&meta.spend_schnorr_pk).filter(EdwardsPoint::is_prime_order)
+    else {
         zeroize_bytes(&mut ss);
         return None;
     };
@@ -2622,7 +2624,9 @@ fn open_output_v4(
         zeroize_bytes(&mut kem_ss);
         return None;
     }
-    let Some(spend_pt) = EdwardsPoint::from_bytes(&meta.spend_schnorr_pk) else {
+    let Some(spend_pt) =
+        EdwardsPoint::from_bytes(&meta.spend_schnorr_pk).filter(EdwardsPoint::is_prime_order)
+    else {
         zeroize_bytes(&mut kem_ss);
         return None;
     };

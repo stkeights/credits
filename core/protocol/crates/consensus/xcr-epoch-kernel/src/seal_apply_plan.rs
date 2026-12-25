@@ -106,6 +106,12 @@ pub enum SealApplyPlanError {
     /// (`>= 16_384`, `version & 0xC000 != 0`, `LO-03`), which cannot be encoded losslessly inside
     /// `WalRecord::SetHolderTally`.
     InvalidHolderTallyVersion(u16),
+    /// Crediting epoch endurance inflows or swept dust overflowed the Security Endurance Pool
+    /// (`E-03`: fail closed rather than silently saturating at `u128::MAX`).
+    EndurancePoolOverflow,
+    /// Post-Epoch-0 certified seal under `median_seal_clock` lacked a quorum of valid committee
+    /// clock samples (`C-03`: fail closed rather than dropping MTP anchoring).
+    MissingCertifiedClockSamples,
 }
 
 impl fmt::Display for SealApplyPlanError {
@@ -119,6 +125,12 @@ impl fmt::Display for SealApplyPlanError {
             Self::InvalidHolderTallyVersion(version) => write!(
                 f,
                 "holder tally protocol version {version} collides with reserved tag bits (0xC000)"
+            ),
+            Self::EndurancePoolOverflow => {
+                f.write_str("security endurance pool deposit overflowed u128::MAX")
+            }
+            Self::MissingCertifiedClockSamples => f.write_str(
+                "post-Epoch-0 certified seal missing committee clock samples under median_seal_clock",
             ),
         }
     }
@@ -517,6 +529,9 @@ pub fn build_seal_wal_records_with_lane_counts(
     outcome: &SealOutcome,
     sealed_lane_counts: (usize, usize, usize),
 ) -> Result<Vec<WalRecord>, SealApplyPlanError> {
+    if outcome.endurance_overflowed {
+        return Err(SealApplyPlanError::EndurancePoolOverflow);
+    }
     check_settlement_mint(
         rules.network(),
         issued_before_seal(ledger),
@@ -937,6 +952,39 @@ pub fn advance_consensus_clock(
     }
 
     prev_cert_mtp
+}
+
+/// Strict post-Epoch-0 median-clock advancement (`C-03`): when `require_median_clock` is true
+/// and `epoch.0 > 0` with a [`SealProof::Certified`], refuses to apply the seal unless
+/// committee-weighted median clock advancement succeeds (never silently falling back to raw
+/// `seal_time_unix` with `prev_cert_mtp = None`).
+pub fn try_advance_consensus_clock_strict(
+    clock: &mut ConsensusClock,
+    epoch: EpochId,
+    seal_time_unix: u64,
+    proof: &SealProof,
+    sealing_committee: Option<&QuorumCommittee>,
+    epoch_interval_ms: u64,
+    require_median_clock: bool,
+) -> Result<Option<u64>, &'static str> {
+    let mut trial = *clock;
+    let mtp = advance_consensus_clock(
+        &mut trial,
+        epoch,
+        seal_time_unix,
+        proof,
+        sealing_committee,
+        epoch_interval_ms,
+    );
+    if require_median_clock
+        && epoch.0 > 0
+        && matches!(proof, SealProof::Certified(_))
+        && mtp.is_none()
+    {
+        return Err("certified post-genesis seal missing quorum median clock samples (C-03)");
+    }
+    *clock = trial;
+    Ok(mtp)
 }
 
 /// Reconstructs [`ConsensusClock`] and the latest certified median-time-past

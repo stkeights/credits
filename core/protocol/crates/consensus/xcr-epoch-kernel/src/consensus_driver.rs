@@ -62,22 +62,24 @@ use xcr_state::{
 };
 use xcr_wire_protocol::p2p::{MAX_SEAL_RESERVED_ACCOUNTS, MAX_SEAL_RESERVED_STEALTH, SealReserves};
 
-use crate::bft_dag_order::{DagOrderRefCheck, check_seal_dag_order_ref, verify_certified_op_order};
+use crate::bft_dag_order::{
+    DagOrderRefCheck, check_seal_dag_order_ref_with_voted_waves, verify_certified_op_order,
+};
 use crate::constitution::{
     NETWORKS, check_successor_report, money_report, pool_turnstile_guard_lines,
     verify_pool_turnstile_guards,
 };
 use crate::money::check_settlement_mint;
-use crate::relay_bundle::judge_seal_relay_commitments;
+use crate::relay_bundle::judge_seal_relay_commitments_with_observed_latency;
 use crate::seal::{
     RelaySealContext, SealOutcome, SealToJudge, ValidatorView, Verdict, VerifiedSeal,
     judge_seal_with_ops_and_unsettled_fees, seal_outcome_with_relay_context_and_exclusions,
     verify_seal_shares_with_zk_proofs_pinned_and_eligible_relays,
 };
 use crate::seal_apply_plan::{
-    SealApplyPlanError, advance_consensus_clock, build_epoch_archival_plan,
-    build_seal_wal_records_with_lane_counts, issued_before_seal, proven_miners_for_seal,
-    reserved_accounts_from_reserves, supply_before_seal,
+    SealApplyPlanError, build_epoch_archival_plan, build_seal_wal_records_with_lane_counts,
+    issued_before_seal, proven_miners_for_seal, reserved_accounts_from_reserves,
+    supply_before_seal, try_advance_consensus_clock_strict,
 };
 use crate::seal_chain::SealProof;
 use crate::seal_shares::author_shares;
@@ -144,6 +146,13 @@ pub struct ProposedSealJudgeInput<'a> {
     /// alongside `current_committee` members and verified `CpuVm`/`RecursiveZkState` authors and
     /// reward addresses (`DA-P3-1`).
     pub eligible_edge_relays: Option<&'a BTreeSet<Address>>,
+    /// BFT DAG wave IDs this validator has already signed order votes for in `sealing_epoch`
+    /// (from its durable `DagVoteSafetyGuard`). A seal omitting any of them is refused with
+    /// `AwaitingOps` until synced (`C-04`). `None` disables the check (non-validators).
+    pub voted_wave_ids: Option<&'a BTreeSet<u64>>,
+    /// Validator's locally observed epoch confirmation latency in milliseconds; when `Some`, the
+    /// proposer's `reserves.relay.confirm_ms` must lie within a `4x` band of it (`E-01`).
+    pub local_observed_confirm_ms: Option<u64>,
 }
 
 /// Pure verdict and mandatory payment-guard freeze sets returned by [`judge_proposed_seal_step`].
@@ -270,11 +279,12 @@ pub fn judge_proposed_seal_step(input: &ProposedSealJudgeInput<'_>) -> SealJudge
 
     // 3. Check BFT DAG order reference and certified op ordering.
     let r_sealing = input.rules.rules_at(input.sealing_epoch);
-    match check_seal_dag_order_ref(
+    match check_seal_dag_order_ref_with_voted_waves(
         r_sealing.certified_bft_dag_ordering,
         input.sealing_epoch,
         input.reserves,
         input.certified_waves,
+        input.voted_wave_ids,
     ) {
         DagOrderRefCheck::ValidNoWaves => {}
         DagOrderRefCheck::AwaitingWaves(_) => return reject_seal(Verdict::AwaitingOps),
@@ -294,12 +304,13 @@ pub fn judge_proposed_seal_step(input: &ProposedSealJudgeInput<'_>) -> SealJudge
     // 4. Check EdgeRelay commitments and receipt bundle availability.
     let edge_relay_active = r_sealing.edge_relay_rewards && xcr_ponc::edge_relay_accepted();
     let commitments = verified.dag.edge_relay_commitments();
-    if let Some(relay_verdict) = judge_seal_relay_commitments(
+    if let Some(relay_verdict) = judge_seal_relay_commitments_with_observed_latency(
         edge_relay_active,
         input.sealing_epoch,
         &commitments,
         input.reserves,
         input.relay_bundles_by_root,
+        input.local_observed_confirm_ms,
     ) {
         return reject_seal(relay_verdict);
     }
@@ -584,7 +595,27 @@ impl<'a> EpochSealCommitPlan<'a> {
             input.excluded_validators,
         );
 
-        // 3. Enforce money-rule supply-conservation invariant before staging or writing WAL records.
+        // 3. Enforce endurance non-overflow (`E-03`) and money-rule supply-conservation invariant
+        //    before staging or writing WAL records.
+        if outcome.endurance_overflowed {
+            return Err(SealApplyStepError::Plan(
+                SealApplyPlanError::EndurancePoolOverflow,
+            ));
+        }
+        // 3a. `C-03`: Pre-compute the committee-weighted median clock advancement BEFORE any WAL
+        //     write, failing closed when a post-Epoch-0 certified seal under `median_seal_clock`
+        //     lacks valid committee clock samples (never silently falling back to raw time).
+        let mut new_clock = input.clock_before;
+        let prev_cert_mtp_unix = try_advance_consensus_clock_strict(
+            &mut new_clock,
+            input.sealing_epoch,
+            input.seal_time_unix,
+            input.proof,
+            input.current_committee,
+            input.epoch_interval_ms,
+            rules.rules_at(input.sealing_epoch).median_seal_clock,
+        )
+        .map_err(|_| SealApplyStepError::Plan(SealApplyPlanError::MissingCertifiedClockSamples))?;
         check_settlement_mint(
             rules.network(),
             issued_before_seal(engine),
@@ -899,16 +930,7 @@ impl<'a> EpochSealCommitPlan<'a> {
         // inside `WalRecord::RecordEpochSettlement` so live execution and WAL replay produce
         // bit-identical `state_merkle_root()` and `attested_snapshot_root`.
 
-        // 6. Advance the consensus MTP clock.
-        let mut new_clock = input.clock_before;
-        let prev_cert_mtp_unix = advance_consensus_clock(
-            &mut new_clock,
-            input.sealing_epoch,
-            input.seal_time_unix,
-            input.proof,
-            input.current_committee,
-            input.epoch_interval_ms,
-        );
+        // 6. The consensus MTP clock advancement was computed (fail-closed) in step 3a.
 
         // 7. Return deterministic post-seal output.
         let new_state_root = engine.state().state_merkle_root();
@@ -1305,6 +1327,8 @@ mod tests {
             excluded_validators: None,
             current_committee: None,
             eligible_edge_relays: None,
+            voted_wave_ids: None,
+            local_observed_confirm_ms: None,
         });
         assert_eq!(ok_outcome.verdict, Verdict::Valid);
         assert!(ok_outcome.is_valid());
@@ -1343,6 +1367,8 @@ mod tests {
             excluded_validators: None,
             current_committee: None,
             eligible_edge_relays: None,
+            voted_wave_ids: None,
+            local_observed_confirm_ms: None,
         });
         assert_eq!(bad_shares.verdict, Verdict::Invalid);
         assert!(bad_shares.required_frozen_accounts.is_empty());
@@ -1373,6 +1399,8 @@ mod tests {
             excluded_validators: None,
             current_committee: None,
             eligible_edge_relays: None,
+            voted_wave_ids: None,
+            local_observed_confirm_ms: None,
         });
         assert_eq!(bad_clock.verdict, Verdict::Invalid);
 
@@ -1410,6 +1438,8 @@ mod tests {
             excluded_validators: None,
             current_committee: None,
             eligible_edge_relays: None,
+            voted_wave_ids: None,
+            local_observed_confirm_ms: None,
         });
         assert_eq!(bad_dag.verdict, Verdict::Invalid);
 
@@ -1440,6 +1470,8 @@ mod tests {
             excluded_validators: None,
             current_committee: None,
             eligible_edge_relays: None,
+            voted_wave_ids: None,
+            local_observed_confirm_ms: None,
         });
         assert_eq!(awaiting_relay.verdict, Verdict::AwaitingOps);
 
@@ -1476,6 +1508,8 @@ mod tests {
             excluded_validators: None,
             current_committee: None,
             eligible_edge_relays: None,
+            voted_wave_ids: None,
+            local_observed_confirm_ms: None,
         });
         assert_eq!(bad_relay.verdict, Verdict::Invalid);
 
@@ -1506,6 +1540,8 @@ mod tests {
             excluded_validators: None,
             current_committee: None,
             eligible_edge_relays: None,
+            voted_wave_ids: None,
+            local_observed_confirm_ms: None,
         });
         assert_eq!(conflict_acct.verdict, Verdict::AwaitingReserves);
         assert!(conflict_acct.required_frozen_accounts.is_empty());
@@ -1537,6 +1573,8 @@ mod tests {
             excluded_validators: None,
             current_committee: None,
             eligible_edge_relays: None,
+            voted_wave_ids: None,
+            local_observed_confirm_ms: None,
         });
         assert_eq!(conflict_stealth.verdict, Verdict::AwaitingReserves);
     }
@@ -2194,8 +2232,8 @@ mod tests {
             engine.state().state_merkle_root()
         );
         assert_eq!(
-            replay.engine.state().build_state_tree_384().root(),
-            engine.state().build_state_tree_384().root()
+            replay.engine.state().build_state_tree_384().unwrap().root(),
+            engine.state().build_state_tree_384().unwrap().root()
         );
     }
 
@@ -2318,7 +2356,7 @@ mod tests {
             .unwrap();
 
         let pre_seal_root = engine.state().state_merkle_root();
-        let pre_seal_root_384 = engine.state().build_state_tree_384().root();
+        let pre_seal_root_384 = engine.state().build_state_tree_384().unwrap().root();
 
         let reserves = SealReserves::default();
         let seal_input = VerifiedSealApplyInput {
@@ -2353,7 +2391,7 @@ mod tests {
         ));
         assert_eq!(engine.state().state_merkle_root(), pre_seal_root);
         assert_eq!(
-            engine.state().build_state_tree_384().root(),
+            engine.state().build_state_tree_384().unwrap().root(),
             pre_seal_root_384
         );
         assert!(engine.state().legacy_states.contains_key(&settled_owner));
@@ -2428,8 +2466,13 @@ mod tests {
             out.new_state_root
         );
         assert_eq!(
-            replayed.engine.state().build_state_tree_384().root(),
-            engine.state().build_state_tree_384().root()
+            replayed
+                .engine
+                .state()
+                .build_state_tree_384()
+                .unwrap()
+                .root(),
+            engine.state().build_state_tree_384().unwrap().root()
         );
         assert!(
             !replayed
@@ -2609,6 +2652,8 @@ mod tests {
             excluded_validators: None,
             current_committee: None,
             eligible_edge_relays: None,
+            voted_wave_ids: None,
+            local_observed_confirm_ms: None,
         });
         assert_eq!(ok.verdict, Verdict::Valid);
 
@@ -2638,6 +2683,8 @@ mod tests {
             excluded_validators: None,
             current_committee: None,
             eligible_edge_relays: None,
+            voted_wave_ids: None,
+            local_observed_confirm_ms: None,
         });
         assert_eq!(missing.verdict, Verdict::Invalid);
 
@@ -2667,6 +2714,8 @@ mod tests {
             excluded_validators: None,
             current_committee: None,
             eligible_edge_relays: None,
+            voted_wave_ids: None,
+            local_observed_confirm_ms: None,
         });
         assert_eq!(plagiarized.verdict, Verdict::Invalid);
 
@@ -2696,6 +2745,8 @@ mod tests {
             excluded_validators: None,
             current_committee: None,
             eligible_edge_relays: None,
+            voted_wave_ids: None,
+            local_observed_confirm_ms: None,
         });
         assert_eq!(wrong_tx_root.verdict, Verdict::Invalid);
     }
@@ -3747,6 +3798,8 @@ mod tests {
             excluded_validators: None,
             current_committee: None,
             eligible_edge_relays: None,
+            voted_wave_ids: None,
+            local_observed_confirm_ms: None,
         });
         assert_eq!(rejected_without_committee.verdict, Verdict::Invalid);
 
@@ -3775,6 +3828,8 @@ mod tests {
             excluded_validators: None,
             current_committee: Some(&committee),
             eligible_edge_relays: None,
+            voted_wave_ids: None,
+            local_observed_confirm_ms: None,
         });
         assert_eq!(accepted_with_committee.verdict, Verdict::Valid);
 
@@ -3893,6 +3948,8 @@ mod tests {
             excluded_validators: None,
             current_committee: None,
             eligible_edge_relays: None,
+            voted_wave_ids: None,
+            local_observed_confirm_ms: None,
         });
         assert_eq!(outcome_1b.verdict, Verdict::Valid);
 
@@ -3977,6 +4034,8 @@ mod tests {
             excluded_validators: None,
             current_committee: Some(&committee),
             eligible_edge_relays: None,
+            voted_wave_ids: None,
+            local_observed_confirm_ms: None,
         });
         assert_eq!(rejected_forged.verdict, Verdict::Invalid);
     }

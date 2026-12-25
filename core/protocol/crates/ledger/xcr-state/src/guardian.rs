@@ -90,7 +90,7 @@ impl LedgerState {
                         .replace(old_leaf.as_ref(), Some(guardian_leaf_hash(&key)));
                 }
                 self.insert_nullifier_mem(tx_id, update_acc);
-                self.record_finalized_tx(tx_id);
+                self.record_finalized_tx_mem(tx_id, update_acc);
             }
             _ => unreachable!("not a guardian record"),
         }
@@ -99,7 +99,7 @@ impl LedgerState {
     /// Adds the guardian key records to a full recomputation of the state root.
     pub fn add_guardian_leaves(&self, tree: &mut RadixMerkleSet) {
         for g in self.guardian_keys.values() {
-            tree.insert(guardian_leaf_hash(g));
+            let _ = tree.try_insert(guardian_leaf_hash(g));
         }
     }
 

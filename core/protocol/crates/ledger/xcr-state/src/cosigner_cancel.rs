@@ -158,7 +158,7 @@ impl LedgerState {
     /// Adds every co-pilot record to a state tree being rebuilt.
     pub fn add_copilot_leaves(&self, tree: &mut RadixMerkleSet) {
         for c in self.cancel_copilots.values() {
-            tree.insert(copilot_leaf_hash(c));
+            let _ = tree.try_insert(copilot_leaf_hash(c));
         }
     }
 

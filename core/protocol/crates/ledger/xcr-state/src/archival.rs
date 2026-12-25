@@ -569,7 +569,7 @@ fn archive_root_leaf_hash(root: &Hash32, outstanding: u32) -> Hash32 {
     )
 }
 
-fn dust_swept_leaf_hash(bits: u128) -> Hash32 {
+pub(crate) fn dust_swept_leaf_hash(bits: u128) -> Hash32 {
     domain_hash("XCR.STATE.DUST_SWEPT.V1", &[&bits.to_le_bytes()])
 }
 
@@ -1058,7 +1058,10 @@ impl LedgerState {
                 continue;
             }
             let seq = self.next_archive_seq;
-            self.next_archive_seq = self.next_archive_seq.saturating_add(1);
+            let Some(next_seq) = self.next_archive_seq.checked_add(1) else {
+                return Err("archive sequence counter overflow");
+            };
+            self.next_archive_seq = next_seq;
             total_archived_bits = total_archived_bits.saturating_add(old.state.balance.bits());
             leaves.push(ArchivedAccountLeaf {
                 address: addr,
@@ -1148,7 +1151,10 @@ impl LedgerState {
             }
             let effective_nonce_floor = state.nonce.max(self.archived_nonce_floor(&addr));
             let seq = next_seq;
-            next_seq = next_seq.saturating_add(1);
+            let Some(incremented_seq) = next_seq.checked_add(1) else {
+                return Err("archive sequence counter overflow");
+            };
+            next_seq = incremented_seq;
             leaves.push(ArchivedAccountLeaf {
                 address: addr,
                 public_key: *public_key,
@@ -1346,6 +1352,7 @@ impl LedgerState {
         Ok(WalRecord::ReviveRootOnly {
             archive_root,
             leaf: *leaf,
+            proof: proof.clone(),
         })
     }
 
@@ -1410,29 +1417,41 @@ impl LedgerState {
         }
         let wal_rec =
             self.revive_archived_account_root_only_record(archive_root, leaf, proof, key_bundle)?;
-        self.apply_revive_root_only_mem(archive_root, *leaf, update_tree);
+        if !self.apply_revive_root_only_mem(archive_root, *leaf, proof, update_tree) {
+            return Err(RevivalError::InvalidMerkleProof);
+        }
         if let Some(b) = key_bundle {
             self.cache_key_bundle(leaf.address, b.clone());
         }
         Ok(wal_rec)
     }
 
-    /// Applies a validated [`WalRecord::ReviveRootOnly`] mutation to memory deterministically.
+    /// Applies a validated [`WalRecord::ReviveRootOnly`] mutation to memory deterministically,
+    /// re-verifying the leaf address binding, batch epoch, and Merkle inclusion proof on replay
+    /// (`B-12`) and returning `false` on any failure (`B-10`).
+    #[must_use]
     pub(crate) fn apply_revive_root_only_mem(
         &mut self,
         archive_root: Hash32,
         leaf: ArchivedAccountLeaf,
+        proof: &ArchiveInclusionProof,
         update_tree: bool,
-    ) {
+    ) -> bool {
+        if leaf.public_key.to_address() != leaf.address {
+            return false;
+        }
         let nullifier = leaf.revival_nullifier(&archive_root);
         if self.spent_nullifiers.contains(&nullifier) {
-            return;
+            return false;
         }
         let Some(mut batch) = self.archived_batch_roots.get(&archive_root).copied() else {
-            return;
+            return false;
         };
+        if leaf.archived_at_epoch != batch.epoch || !proof.verify(&leaf, &archive_root) {
+            return false;
+        }
         if batch.leaf_count == 0 || batch.total_archived_bits < leaf.balance.bits() {
-            return;
+            return false;
         }
         let record = self.key_records.get(&leaf.address);
         let revived_key = record.map_or(leaf.public_key, |r| r.active_pubkey);
@@ -1443,7 +1462,7 @@ impl LedgerState {
         let (public_key, state) = match self.accounts.get(&leaf.address) {
             Some(sp) => {
                 let Some(balance) = sp.state.balance.checked_add(leaf.balance) else {
-                    return;
+                    return false;
                 };
                 (
                     sp.public_key,
@@ -1491,6 +1510,7 @@ impl LedgerState {
         self.apply_archived_batch_root_mem(batch, update_tree);
         self.decrement_unreplenished_archived_bits(leaf.balance.bits(), update_tree);
         self.insert_nullifier_mem(nullifier, update_tree);
+        true
     }
 
     /// Revives an account directly from a root-only [`ArchivedBatchRoot`] (no hot stub required),
@@ -1547,8 +1567,11 @@ impl LedgerState {
                 }
                 if archived > 0 {
                     let prev_seq = self.next_archive_seq;
-                    self.next_archive_seq =
-                        self.next_archive_seq.saturating_add(u64::from(archived));
+                    let Some(next_seq) = self.next_archive_seq.checked_add(u64::from(archived))
+                    else {
+                        return;
+                    };
+                    self.next_archive_seq = next_seq;
                     if update_tree && self.next_archive_seq != prev_seq {
                         let old_leaf = (prev_seq > 0)
                             .then(|| crate::state_leaves::archive_seq_leaf_hash(prev_seq));
@@ -1776,60 +1799,59 @@ impl LedgerState {
     /// accounts hold in total.
     pub fn add_archive_leaves(&self, tree: &mut RadixMerkleSet) -> u128 {
         for (root, &outstanding) in &self.archive_roots {
-            tree.insert(archive_root_leaf_hash(root, outstanding));
+            let _ = tree.try_insert(archive_root_leaf_hash(root, outstanding));
         }
         let mut bits = 0u128;
         for (addr, stub) in &self.archived_stubs {
-            tree.insert(stub_leaf_hash(addr, stub));
+            let _ = tree.try_insert(stub_leaf_hash(addr, stub));
             bits = bits.saturating_add(stub.archived_bits);
         }
         for batch in self.archived_batch_roots.values() {
             if batch.leaf_count > 0 {
-                tree.insert(batch.leaf_hash());
+                let _ = tree.try_insert(batch.leaf_hash());
                 bits = bits.saturating_add(batch.total_archived_bits);
             }
         }
         if self.dust_swept_bits > 0 {
-            tree.insert(dust_swept_leaf_hash(self.dust_swept_bits));
+            let _ = tree.try_insert(dust_swept_leaf_hash(self.dust_swept_bits));
         }
         if self.dust_swept_dripped_bits > 0 {
-            tree.insert(crate::state_leaves::dust_swept_dripped_leaf_hash(
+            let _ = tree.try_insert(crate::state_leaves::dust_swept_dripped_leaf_hash(
                 self.dust_swept_dripped_bits,
             ));
         }
         if self.next_archive_seq > 0 {
-            tree.insert(crate::state_leaves::archive_seq_leaf_hash(
+            let _ = tree.try_insert(crate::state_leaves::archive_seq_leaf_hash(
                 self.next_archive_seq,
             ));
         }
         if self.root_only_min_post_archive_nonce > 0 || self.root_only_archive_epoch_waterline.0 > 0
         {
-            tree.insert(root_only_waterline_leaf_hash(
+            let _ = tree.try_insert(root_only_waterline_leaf_hash(
                 self.root_only_min_post_archive_nonce,
                 self.root_only_archive_epoch_waterline,
             ));
         }
         for (addr, &(revival_epoch, nonce_floor)) in &self.revived_account_nonces {
-            tree.insert(crate::state_leaves::revived_account_nonce_leaf_hash(
+            let _ = tree.try_insert(crate::state_leaves::revived_account_nonce_leaf_hash(
                 addr,
                 revival_epoch,
                 nonce_floor,
             ));
         }
         for (&era, &retired_at) in &self.pq_pool_era_retired_at {
-            tree.insert(crate::state_leaves::pq_pool_era_retired_at_leaf_hash(
+            let _ = tree.try_insert(crate::state_leaves::pq_pool_era_retired_at_leaf_hash(
                 era, retired_at,
             ));
         }
         for rec in self.retired_era_archives.values() {
-            tree.insert(rec.leaf_hash());
+            let _ = tree.try_insert(rec.leaf_hash());
         }
         for (&era, backup_root) in &self.retired_era_backup_roots_384 {
             if *backup_root != [0u8; 48] {
-                tree.insert(crate::state_leaves::retired_era_backup_root_384_leaf_hash(
-                    era,
-                    backup_root,
-                ));
+                let _ = tree.try_insert(
+                    crate::state_leaves::retired_era_backup_root_384_leaf_hash(era, backup_root),
+                );
             }
         }
         bits
@@ -2565,10 +2587,25 @@ impl LedgerState {
     /// rather than lexicographically lowest hashes. Any entries inserted directly into
     /// `finalized_txs` without updating `finalized_tx_order` are evicted last as a fallback.
     pub fn prune_superseded_fast_tx_ids(&mut self, max_recent: usize) -> usize {
+        self.prune_superseded_fast_tx_ids_mem(max_recent, true)
+    }
+
+    /// Like [`Self::prune_superseded_fast_tx_ids`], optionally updating `state_tree` for removed
+    /// `(epoch, tx_id)` entries in `finalized_tx_order` (`S-01`).
+    pub(crate) fn prune_superseded_fast_tx_ids_mem(
+        &mut self,
+        max_recent: usize,
+        update_acc: bool,
+    ) -> usize {
         let (ordered_victims, fallback) = self.preview_prune_superseded_fast_tx_ids(max_recent);
         let mut evicted_count = 0usize;
         for (ep, tx_id) in ordered_victims {
-            self.finalized_tx_order.remove(&(ep, tx_id));
+            if self.finalized_tx_order.remove(&(ep, tx_id)) && update_acc {
+                self.state_tree
+                    .remove(&crate::state_leaves::finalized_tx_order_leaf_hash(
+                        ep, &tx_id,
+                    ));
+            }
             if self.finalized_txs.remove(&tx_id) {
                 evicted_count += 1;
             }

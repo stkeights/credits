@@ -146,10 +146,15 @@ impl fmt::Display for ConstitutionReportError {
 
 impl core::error::Error for ConstitutionReportError {}
 
-/// Enforces the **Frozen Mainnet Protocol Invariant** on a candidate `--constitution-report`:
-/// on [`NetworkProfile::Mainnet`], the candidate's `rules mainnet` / `rule mainnet ...` lines
-/// MUST match the running node's canonical Mainnet report identically (no added or mutated rule
-/// entries and no `PauseModule` entries).
+/// Enforces the **Frozen Mainnet Protocol Invariant** (`H-01`, `H-07`, `H-08`, `H-13`, `C-02`)
+/// on a candidate `--constitution-report`:
+/// - On [`NetworkProfile::Mainnet`], `PauseModule` and `Fixed` activations are unconditionally
+///   forbidden, and all existing Mainnet rule entries (`0..own_entries`) MUST match `own` verbatim.
+/// - A candidate MAY append new `signalled` entries ONLY when each appended entry is a strict
+///   monotonic **cryptographic-defense ratchet** over the previous entry: `version = prev + 1`,
+///   at least one of `state_commitment_width` (`Bits256 -> Bits384 -> Bits512`),
+///   `key_rotation.escape_signed_only` (`false -> true`), or `pq_pool_sunset_active`
+///   (`false -> true`) ratcheting upward (never downward), and EVERY other field identical.
 pub fn check_frozen_mainnet_constitution_report(
     own: &[String],
     theirs: &[String],
@@ -170,7 +175,7 @@ pub fn check_frozen_mainnet_constitution_report(
         .filter(is_mainnet_rule)
         .map(String::as_str)
         .collect();
-    if own_rules.is_empty() || their_rules != own_rules {
+    if own_rules.is_empty() || their_rules.is_empty() {
         return Err(
             "frozen mainnet protocol: candidate release adds or mutates Mainnet RuleSchedule or pause entries"
                 .to_owned(),
@@ -184,6 +189,175 @@ pub fn check_frozen_mainnet_constitution_report(
             "frozen mainnet protocol: candidate release contains a Mainnet PauseModule entry"
                 .to_owned(),
         );
+    }
+    if their_rules == own_rules {
+        return Ok(());
+    }
+    // Parse structured `rules mainnet entries=<N>` + `rule mainnet <idx> <field>=<val>` maps to
+    // allow ONLY monotonic cryptographic-defense ratchets while rejecting any other mutation.
+    #[allow(clippy::type_complexity)]
+    fn parse_entries<'a>(
+        lines: &[&'a str],
+    ) -> Option<(
+        usize,
+        alloc::collections::BTreeMap<usize, alloc::collections::BTreeMap<&'a str, &'a str>>,
+    )> {
+        let mut declared: Option<usize> = None;
+        let mut by_idx: alloc::collections::BTreeMap<
+            usize,
+            alloc::collections::BTreeMap<&str, &str>,
+        > = alloc::collections::BTreeMap::new();
+        for &line in lines {
+            if let Some(rest) = line.strip_prefix("rules mainnet entries=") {
+                if declared.is_some() {
+                    return None;
+                }
+                declared = rest.parse::<usize>().ok();
+            } else {
+                let rest = line.strip_prefix("rule mainnet ")?;
+                let mut parts = rest.splitn(2, ' ');
+                let idx = parts.next()?.parse::<usize>().ok()?;
+                let kv = parts.next()?;
+                let (k, v) = kv.split_once('=')?;
+                if by_idx.entry(idx).or_default().insert(k, v).is_some() {
+                    return None;
+                }
+            }
+        }
+        let n = declared?;
+        if n == 0 || by_idx.len() != n {
+            return None;
+        }
+        for i in 0..n {
+            if !by_idx.contains_key(&i) {
+                return None;
+            }
+        }
+        Some((n, by_idx))
+    }
+    let Some((own_n, own_map)) = parse_entries(&own_rules) else {
+        return Err(
+            "frozen mainnet protocol: candidate release adds or mutates Mainnet RuleSchedule or pause entries"
+                .to_owned(),
+        );
+    };
+    let Some((their_n, their_map)) = parse_entries(&their_rules) else {
+        return Err(
+            "frozen mainnet protocol: candidate release adds or mutates Mainnet RuleSchedule or pause entries"
+                .to_owned(),
+        );
+    };
+    if their_n < own_n {
+        return Err(
+            "frozen mainnet protocol: candidate release drops Mainnet RuleSchedule entries"
+                .to_owned(),
+        );
+    }
+    // All existing entries `0..own_n` must match verbatim.
+    for i in 0..own_n {
+        if own_map.get(&i) != their_map.get(&i) {
+            return Err(
+                "frozen mainnet protocol: candidate release adds or mutates Mainnet RuleSchedule or pause entries"
+                    .to_owned(),
+            );
+        }
+    }
+    let width_rank = |w: &str| -> Option<u8> {
+        match w {
+            "Bits256" => Some(0),
+            "Bits384" => Some(1),
+            "Bits512" => Some(2),
+            _ => None,
+        }
+    };
+    // Every appended entry `i >= own_n` must be a strict monotonic crypto-defense ratchet.
+    for i in own_n..their_n {
+        let Some(prev) = their_map.get(&(i - 1)) else {
+            return Err("frozen mainnet protocol: missing prior Mainnet rule entry".to_owned());
+        };
+        let Some(next) = their_map.get(&i) else {
+            return Err("frozen mainnet protocol: missing candidate Mainnet rule entry".to_owned());
+        };
+        if next.get("activation.kind").copied() != Some("signalled") {
+            return Err(
+                "frozen mainnet protocol: appended Mainnet rule must use Signalled activation"
+                    .to_owned(),
+            );
+        }
+        let prev_v: u32 = prev
+            .get("version")
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| "frozen mainnet protocol: invalid version".to_owned())?;
+        let next_v: u32 = next
+            .get("version")
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| "frozen mainnet protocol: invalid version".to_owned())?;
+        if next_v != prev_v.saturating_add(1) {
+            return Err(
+                "frozen mainnet protocol: crypto-defense ratchet must increment version by +1"
+                    .to_owned(),
+            );
+        }
+        let prev_w = prev
+            .get("state_commitment_width")
+            .copied()
+            .and_then(width_rank);
+        let next_w = next
+            .get("state_commitment_width")
+            .copied()
+            .and_then(width_rank);
+        let (Some(pw), Some(nw)) = (prev_w, next_w) else {
+            return Err("frozen mainnet protocol: invalid state_commitment_width".to_owned());
+        };
+        let prev_esc = prev.get("key_rotation.escape_signed_only").copied();
+        let next_esc = next.get("key_rotation.escape_signed_only").copied();
+        let prev_sun = prev.get("pq_pool_sunset_active").copied();
+        let next_sun = next.get("pq_pool_sunset_active").copied();
+        let esc_ok = matches!(
+            (prev_esc, next_esc),
+            (Some("false"), Some("false" | "true")) | (Some("true"), Some("true"))
+        );
+        let sun_ok = matches!(
+            (prev_sun, next_sun),
+            (Some("false"), Some("false" | "true")) | (Some("true"), Some("true"))
+        );
+        if nw < pw || !esc_ok || !sun_ok {
+            return Err(
+                "frozen mainnet protocol: cryptographic-defense ratchet may only strengthen monotonically"
+                    .to_owned(),
+            );
+        }
+        let ratcheted = nw > pw || prev_esc != next_esc || prev_sun != next_sun;
+        if !ratcheted {
+            return Err(
+                "frozen mainnet protocol: appended Mainnet rule has no cryptographic-defense ratchet"
+                    .to_owned(),
+            );
+        }
+        // Every non-activation, non-ratchet field in `prev` and `next` MUST match identically.
+        let is_ratchet_or_act = |k: &str| {
+            k.starts_with("activation.")
+                || k == "version"
+                || k == "state_commitment_width"
+                || k == "key_rotation.escape_signed_only"
+                || k == "pq_pool_sunset_active"
+        };
+        for (&k, &v) in prev {
+            if !is_ratchet_or_act(k) && next.get(k).copied() != Some(v) {
+                return Err(
+                    "frozen mainnet protocol: candidate release mutates frozen Mainnet rule field"
+                        .to_owned(),
+                );
+            }
+        }
+        for (&k, &v) in next {
+            if !is_ratchet_or_act(k) && prev.get(k).copied() != Some(v) {
+                return Err(
+                    "frozen mainnet protocol: candidate release adds or mutates frozen Mainnet rule field"
+                        .to_owned(),
+                );
+            }
+        }
     }
     Ok(())
 }

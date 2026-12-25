@@ -470,8 +470,23 @@ pub fn create_note(
 }
 
 /// Creates a note of `value` carrying `asset_id` (`Hash32::ZERO` = native `XCR`) for `to` and
-/// encrypts it (V2 cheap-KEX view tag when `to.scan_pub` is `Some`).
+/// encrypts it using **V3 PQ-hardened view tags** (`pq_view_tag = true`, deriving the view tag
+/// from hybrid `x25519_ss || kem_ss` or ML-KEM-768 alone so a quantum X25519 break cannot cluster
+/// a wallet's notes, `B-02`).
 pub fn create_note_with_asset(
+    to: &ShieldedAddress,
+    value: u64,
+    asset_id: Hash32,
+    memo: &[u8],
+    entropy: &[u8; 32],
+) -> Option<(Note, EncryptedNote)> {
+    create_note_v3_with_asset(to, value, asset_id, memo, entropy, [0u8; 4], Vec::new())
+}
+
+/// Legacy V2 classical-X25519 view-tag note creator retained strictly for backward-compatibility
+/// decode tests (`B-02`). Production wallets MUST use [`create_note`] / [`create_note_v3`].
+#[cfg(test)]
+pub(crate) fn create_note_v2_legacy_for_test(
     to: &ShieldedAddress,
     value: u64,
     asset_id: Hash32,
@@ -704,6 +719,7 @@ fn create_note_with_view_tag(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn encrypt_note_inner(
     to: &ShieldedAddress,
@@ -875,7 +891,8 @@ mod tests {
         let address = bob.address();
         let entropy = [0x44; 32];
         let custom_tag = 0x5Au8;
-        let (plain, genesis) = create_note(&address, 9, b"scan", &entropy).unwrap();
+        let (plain, genesis) =
+            create_note_with_view_tag(&address, 9, b"scan", &entropy, 0).unwrap();
         let (plain_tagged, tagged) =
             create_note_with_view_tag(&address, 9, b"scan", &entropy, custom_tag).unwrap();
         assert_eq!(plain, plain_tagged);
@@ -906,8 +923,14 @@ mod tests {
         let bob_untagged = bob.address();
         let entropy = [0x66; 32];
 
-        let (v2_note, v2_enc) =
-            create_note(&bob_tagged, 12_345, b"hybrid-secret", &entropy).expect("v2 tagged note");
+        let (v2_note, v2_enc) = create_note_v2_legacy_for_test(
+            &bob_tagged,
+            12_345,
+            Hash32(NATIVE_ASSET_ID),
+            b"hybrid-secret",
+            &entropy,
+        )
+        .expect("v2 tagged note");
         let (v3_note, v3_enc) = create_note_v3(
             &bob_tagged,
             12_345,
@@ -1006,8 +1029,14 @@ mod tests {
 
         // V2 tagged note (both base and diversified addresses) produces an exact 35-byte header.
         let shard_hint = 0x03A7u16;
-        let (bob_note, bob_enc) =
-            create_note(&bob.tagged_address(), 42_000, b"mobile", &[0x03; 32]).unwrap();
+        let (bob_note, bob_enc) = create_note_v2_legacy_for_test(
+            &bob.tagged_address(),
+            42_000,
+            Hash32(NATIVE_ASSET_ID),
+            b"mobile",
+            &[0x03; 32],
+        )
+        .unwrap();
         let hdr = bob_enc
             .compact_header(shard_hint)
             .expect("v2 tagged note has compact header");
@@ -1043,8 +1072,14 @@ mod tests {
         assert_eq!(bob_ivk.decrypt(&bob_enc), Some(bob_note));
 
         let div = [0x5Au8; 16];
-        let (div_note, div_enc) =
-            create_note(&bob.diversified_address(div), 999, b"div", &[0x04; 32]).unwrap();
+        let (div_note, div_enc) = create_note_v2_legacy_for_test(
+            &bob.diversified_address(div),
+            999,
+            Hash32(NATIVE_ASSET_ID),
+            b"div",
+            &[0x04; 32],
+        )
+        .unwrap();
         let div_hdr = div_enc.compact_header(42).expect("diversified compact hdr");
         assert!(bob_ivk.matches_compact_header_diversified(&div_hdr, &div));
         assert!(!bob_ivk.matches_compact_header(&div_hdr));
@@ -1055,8 +1090,14 @@ mod tests {
         let mut alice_hits = 0usize;
         for i in 0u32..1_024 {
             let entropy = domain_hash("XCR.TEST.COMPACT_HDR.ENTROPY", &[&i.to_le_bytes()]).0;
-            let (_, enc) =
-                create_note(&bob.tagged_address(), u64::from(i + 1), b"", &entropy).unwrap();
+            let (_, enc) = create_note_v2_legacy_for_test(
+                &bob.tagged_address(),
+                u64::from(i + 1),
+                Hash32(NATIVE_ASSET_ID),
+                b"",
+                &entropy,
+            )
+            .unwrap();
             let h = enc.compact_header((i % 1024) as u16).unwrap();
             let round = CompactNoteHeader::from_bytes(&h.to_bytes()).unwrap();
             if bob_ivk.matches_compact_header(&round) {

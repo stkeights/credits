@@ -145,7 +145,7 @@ impl PeerIdentity {
     }
 
     #[inline]
-    pub const fn master_seed(&self) -> &[u8; 32] {
+    pub(crate) const fn master_seed(&self) -> &[u8; 32] {
         &self.master_seed
     }
 
@@ -1185,6 +1185,9 @@ impl InitiatorHandshake {
             &plain.key_bundle,
         );
         let transcript = signed_transcript(&signed, &plain);
+        if !is_canonical_high_order_x25519_point(&plain.static_pub) {
+            return Err(HandshakeAuthError::BadProof);
+        }
         let mut static_dh = [
             x25519(&self.eph_secret, &plain.static_pub),
             x25519(&local.static_secret, &awaiting.responder_ephemeral),
@@ -1733,7 +1736,7 @@ impl AgilePeerIdentity {
     }
 
     #[inline]
-    pub const fn master_seed(&self) -> &[u8; 32] {
+    pub(crate) const fn master_seed(&self) -> &[u8; 32] {
         &self.master_seed
     }
 
@@ -2515,6 +2518,9 @@ impl InitiatorHandshakeV4 {
             &plain.validator_pubkey,
         );
         let transcript = signed_transcript_v4(&signed, &plain);
+        if !is_canonical_high_order_x25519_point(&plain.static_pub) {
+            return Err(HandshakeAuthError::BadProof);
+        }
         let mut static_dh = [
             x25519(&self.eph_secret, &plain.static_pub),
             x25519(&local.static_secret, &awaiting.responder_ephemeral),

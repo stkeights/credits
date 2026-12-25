@@ -41,7 +41,7 @@
 
 use xcr_primitives::{Address, ChainDomain, Hash32};
 use xcr_stark::field::P;
-use xcr_stark::{FieldElement, Fp, Fp3, StarkProof};
+use xcr_stark::{FieldElement, Fp, Fp3, StarkProof, StarkProof384};
 use xcr_stark_circuits::pool::{NoteTree, SpendingKey, create_note, digest_from_bytes};
 use xcr_stark_circuits::pool_air::{LegacySweepInput, SpendInput};
 use xcr_stark_circuits::pool_tx::{
@@ -87,13 +87,13 @@ fn transfer() -> PoolTx {
     tx
 }
 
-/// Where each part of an encoded proof starts, from the decoded proof's shape.
-fn trace_values_offset(p: &StarkProof) -> usize {
+/// Where each part of an encoded PQ-128 (suite 0x02) proof starts, from the decoded proof's shape.
+fn trace_values_offset_384(p: &StarkProof384) -> usize {
     let ood = p.ood_trace.len() + p.ood_trace_next.len() + p.ood_composition.len();
-    64 + 3 * 4
+    96 + 3 * 4
         + ood * Fp3::BYTES
         + 4
-        + 32 * p.fri_roots.len()
+        + 48 * p.fri_roots.len()
         + 4
         + p.fri_remainder.len() * Fp3::BYTES
         + 8
@@ -239,10 +239,14 @@ fn every_public_field_of_a_legacy_sweep_is_bound_to_its_proof() {
 fn every_flipped_byte_of_an_encoded_pool_transaction_is_caught() {
     let tx = transfer();
     let bytes = tx.to_bytes();
-    let proof_len = tx.proof.to_bytes().len();
-    let header = bytes.len() - proof_len;
+    let proof_len = tx.proof_384.as_ref().unwrap().to_bytes().len();
+    let trailer_len = 8; // era(4) + V3(1) + shard(2) + suite(1)
+    let header = bytes.len() - proof_len - trailer_len;
     let mut checked = 0;
-    let positions = (0..header).chain((header..bytes.len()).step_by(proof_len / 150));
+    let step = (proof_len / 150).max(1);
+    let positions = (0..header)
+        .chain((header..header + proof_len).step_by(step))
+        .chain(header + proof_len..bytes.len());
     for pos in positions {
         let mut bad = bytes.clone();
         bad[pos] ^= 1 << (pos % 8);
@@ -314,26 +318,27 @@ fn non_canonical_field_elements_are_refused_everywhere() {
     set(&mut b, 24, P);
     assert!(note_from_bytes(&b).is_none());
 
-    // Inside the proof: an out-of-domain value (Fp3, each limb) and an opened trace value (Fp).
-    let proof = tx.proof.to_bytes();
-    assert!(StarkProof::from_bytes(&proof).is_some());
+    // Inside the PQ-128 proof: an out-of-domain value (Fp3, each limb) and an opened trace value (Fp).
+    let p384 = tx.proof_384.as_ref().unwrap();
+    let proof = p384.to_bytes();
+    assert!(StarkProof384::from_bytes(&proof).is_some());
     for limb in 0..3 {
         let mut b = proof.clone();
-        set(&mut b, 64 + 4 + 8 * limb, P);
-        assert!(StarkProof::from_bytes(&b).is_none(), "ood limb {limb}");
+        set(&mut b, 96 + 4 + 8 * limb, P);
+        assert!(StarkProof384::from_bytes(&b).is_none(), "ood limb {limb}");
     }
-    let at = trace_values_offset(&tx.proof);
+    let at = trace_values_offset_384(p384);
     assert_eq!(
         &proof[at..at + 8],
-        &tx.proof.trace.values[0].value().to_le_bytes()
+        &p384.trace.values[0].value().to_le_bytes()
     );
     let mut b = proof.clone();
     set(&mut b, at, P);
-    assert!(StarkProof::from_bytes(&b).is_none(), "trace value");
-    let last = proof.len() - 32 * tx.proof.fri.last().unwrap().proof.len() - 4 - Fp3::BYTES;
+    assert!(StarkProof384::from_bytes(&b).is_none(), "trace value");
+    let last = proof.len() - 48 * p384.fri.last().unwrap().proof.len() - 4 - Fp3::BYTES;
     let mut b = proof;
     set(&mut b, last + 16, u64::MAX);
-    assert!(StarkProof::from_bytes(&b).is_none(), "last FRI value");
+    assert!(StarkProof384::from_bytes(&b).is_none(), "last FRI value");
 }
 
 /// Truncated, extended and random inputs never make a decoder or the verifier panic, and a
@@ -348,10 +353,10 @@ fn decoders_and_verifier_never_panic_on_arbitrary_bytes() {
     let mut longer = bytes.clone();
     longer.push(0);
     assert!(PoolTx::from_bytes(&longer).is_none());
-    let proof = tx.proof.to_bytes();
+    let proof = tx.proof_384.as_ref().unwrap().to_bytes();
     for cut in (0..proof.len()).step_by(13) {
         assert!(
-            StarkProof::from_bytes(&proof[..cut]).is_none(),
+            StarkProof384::from_bytes(&proof[..cut]).is_none(),
             "cut at {cut}"
         );
     }
@@ -362,6 +367,7 @@ fn decoders_and_verifier_never_panic_on_arbitrary_bytes() {
         let junk: Vec<u8> = (0..len).map(|_| xorshift(&mut state) as u8).collect();
         let _ = PoolTx::from_bytes(&junk);
         let _ = StarkProof::from_bytes(&junk);
+        let _ = StarkProof384::from_bytes(&junk);
         let _ = note_from_bytes(&junk);
         let _ = digest_from_bytes(&junk);
     }
@@ -369,9 +375,12 @@ fn decoders_and_verifier_never_panic_on_arbitrary_bytes() {
     let mut huge = vec![0u8; 64];
     huge.extend_from_slice(&u32::MAX.to_le_bytes());
     assert!(StarkProof::from_bytes(&huge).is_none());
+    let mut huge384 = vec![0u8; 96];
+    huge384.extend_from_slice(&u32::MAX.to_le_bytes());
+    assert!(StarkProof384::from_bytes(&huge384).is_none());
 
     // Proofs whose every part has one element too few or too many.
-    type Reshape = fn(&mut StarkProof);
+    type Reshape = fn(&mut StarkProof384);
     let shapes: Vec<(&str, Reshape)> = vec![
         ("ood_trace -1", |p| {
             let _ = p.ood_trace.pop();
@@ -387,7 +396,7 @@ fn decoders_and_verifier_never_panic_on_arbitrary_bytes() {
         ("trace values -1", |p| {
             let _ = p.trace.values.pop();
         }),
-        ("trace proof +1", |p| p.trace.proof.push(Default::default())),
+        ("trace proof +1", |p| p.trace.proof.push([0u8; 48])),
         ("composition values +1", |p| {
             p.composition.values.push(Fp3::ZERO)
         }),
@@ -405,7 +414,7 @@ fn decoders_and_verifier_never_panic_on_arbitrary_bytes() {
             let _ = p.fri.last_mut().unwrap().proof.pop();
         }),
         ("everything emptied", |p| {
-            *p = StarkProof {
+            *p = StarkProof384 {
                 trace_root: p.trace_root,
                 composition_root: p.composition_root,
                 ood_trace: Vec::new(),
@@ -422,9 +431,10 @@ fn decoders_and_verifier_never_panic_on_arbitrary_bytes() {
     ];
     for (name, f) in shapes {
         let mut bad = tx.clone();
-        f(&mut bad.proof);
-        let round_tripped = StarkProof::from_bytes(&bad.proof.to_bytes()).unwrap();
-        assert_eq!(round_tripped, bad.proof, "{name}");
+        f(bad.proof_384.as_mut().unwrap());
+        let p = bad.proof_384.as_ref().unwrap();
+        let round_tripped = StarkProof384::from_bytes(&p.to_bytes()).unwrap();
+        assert_eq!(&round_tripped, p, "{name}");
         assert!(bad.verify_proof(&CHAIN).is_err(), "{name}");
     }
 
@@ -439,9 +449,9 @@ fn decoders_and_verifier_never_panic_on_arbitrary_bytes() {
         if b == proof {
             continue;
         }
-        if let Some(p) = StarkProof::from_bytes(&b) {
+        if let Some(p) = StarkProof384::from_bytes(&b) {
             let mut t = tx.clone();
-            t.proof = p;
+            t.proof_384 = Some(p);
             assert!(t.verify_proof(&CHAIN).is_err());
             decoded += 1;
         }

@@ -276,6 +276,28 @@ pub fn check_seal_dag_order_ref(
     reserves: &SealReserves,
     certified_waves: &BTreeMap<u64, (DagOrderCertificate, Vec<Hash32>)>,
 ) -> DagOrderRefCheck {
+    check_seal_dag_order_ref_with_voted_waves(
+        dag_ordering_active,
+        epoch,
+        reserves,
+        certified_waves,
+        None,
+    )
+}
+
+/// Like [`check_seal_dag_order_ref`], additionally enforcing (`C-04`) that if this validator
+/// already persisted a `DagOrderVote` for any wave in `voted_wave_ids` during `epoch`, a seal
+/// omitting `reserves.dag_batches` or carrying fewer waves than `voted_wave_ids.len()` MUST NOT
+/// return `ValidNoWaves` (returns `MissingCommitment` / `MismatchNeedsSync` so the validator
+/// refuses omission until the certified wave is included or resolved).
+#[must_use]
+pub fn check_seal_dag_order_ref_with_voted_waves(
+    dag_ordering_active: bool,
+    epoch: EpochId,
+    reserves: &SealReserves,
+    certified_waves: &BTreeMap<u64, (DagOrderCertificate, Vec<Hash32>)>,
+    voted_wave_ids: Option<&alloc::collections::BTreeSet<u64>>,
+) -> DagOrderRefCheck {
     if !dag_ordering_active {
         return if reserves.dag_batches.is_some() {
             DagOrderRefCheck::Invalid
@@ -284,11 +306,17 @@ pub fn check_seal_dag_order_ref(
         };
     }
 
+    let voted_non_empty = voted_wave_ids.is_some_and(|s| !s.is_empty());
     let local_ref = compute_dag_order_ref(epoch, certified_waves);
 
     if let Some(claimed_ref) = reserves.dag_batches {
         if !is_valid_dag_order_ref_bounds(&claimed_ref) {
             return DagOrderRefCheck::Invalid;
+        }
+        if let Some(voted) = voted_wave_ids
+            && (claimed_ref.wave_count as usize) < voted.len()
+        {
+            return DagOrderRefCheck::MismatchNeedsSync(claimed_ref);
         }
         if local_ref != Some(claimed_ref) {
             let local_waves = local_ref.map_or(0, |r| r.wave_count);
@@ -297,6 +325,8 @@ pub fn check_seal_dag_order_ref(
             }
             return DagOrderRefCheck::MismatchNeedsSync(claimed_ref);
         }
+    } else if voted_non_empty {
+        return DagOrderRefCheck::MissingCommitment;
     }
 
     let certified_ops = flatten_certified_ops(certified_waves);

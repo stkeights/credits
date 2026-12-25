@@ -550,8 +550,14 @@ fn merkle_decisions() -> Result<(), String> {
         "two different keys had one leaf hash",
         leaf != smt_leaf_hash(&other),
     )?;
-    check("the first insert was not new", tree.insert(key))?;
-    check("inserting the same key again was new", !tree.insert(key))?;
+    check(
+        "the first insert was not new",
+        tree.try_insert(key).unwrap_or(false),
+    )?;
+    check(
+        "inserting the same key again was new",
+        !tree.try_insert(key).unwrap_or(true),
+    )?;
     check(
         "one leaf was not the leaf hash",
         tree.root() == leaf && tree.len() == 1,
@@ -573,11 +579,11 @@ fn merkle_decisions() -> Result<(), String> {
     let mut reverse = RadixMerkleSet::new();
     check(
         "inserting the first of two keys failed",
-        forward.insert(key) && forward.insert(other),
+        forward.try_insert(key).unwrap_or(false) && forward.try_insert(other).unwrap_or(false),
     )?;
     check(
         "inserting the same two keys in reverse failed",
-        reverse.insert(other) && reverse.insert(key),
+        reverse.try_insert(other).unwrap_or(false) && reverse.try_insert(key).unwrap_or(false),
     )?;
     check(
         "insertion order changed the root",

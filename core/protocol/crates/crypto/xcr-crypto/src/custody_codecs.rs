@@ -535,6 +535,27 @@ mod tests {
         );
         assert!(decode_segment_frame(&frame_aead, Some(&key), domain, 5, 4096).is_none());
 
+        // V2 XChaCha20-Poly1305 record frame rejects zero nonce and round-trips cleanly.
+        assert!(
+            try_encode_segment_frame_v2(Some(&key), domain, 4, 100, b"secret-v2", Some([0u8; 24]))
+                .is_none()
+        );
+        let nonce_v2 = derive_segment_record_nonce_v2(&key, domain, 4, 100, &[0x5au8; 32]);
+        let frame_v2 =
+            try_encode_segment_frame_v2(Some(&key), domain, 4, 100, b"secret-v2", Some(nonce_v2))
+                .unwrap();
+        assert_eq!(frame_v2[12], RECORD_FRAME_V2);
+        assert_eq!(
+            decode_segment_frame(&frame_v2, Some(&key), domain, 4, 4096),
+            Some(SegmentFrameRecord {
+                seq: 100,
+                segment_id: 4,
+                payload: b"secret-v2".to_vec(),
+            })
+        );
+        assert!(decode_segment_frame(&frame_v2, Some(&key), domain, 5, 4096).is_none());
+        assert!(decode_segment_frame(&frame_v2, None, domain, 4, 4096).is_none());
+
         let frame_plain =
             try_encode_segment_frame(None, domain, 4, 101, b"plain-rec", None).unwrap();
         assert_eq!(

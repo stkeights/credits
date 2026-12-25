@@ -447,7 +447,23 @@ struct_codec! {
 mod tests {
     use super::*;
     use alloc::vec;
-    use xcr_crypto::{ForsFewTimeKeypair, Keypair, SignatureScheme};
+    use xcr_crypto::{
+        DurableForsSink, ForsFewTimeKeypair, ForsLeafGuard, Keypair, SignatureScheme,
+    };
+
+    struct MemForsSink;
+    impl DurableForsSink for MemForsSink {
+        type Error = ();
+        fn persist_used_signatures_bytes(
+            &mut self,
+            _key_root: Hash32,
+            _slot_index: u32,
+            _new_used_count: u32,
+            _persisted_bytes: &[u8],
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
 
     #[test]
     fn key_rotation_wire_decodes_v2_shake256_fors_and_try_put_rejects_invalid() {
@@ -455,7 +471,11 @@ mod tests {
         let mut new_kp = Keypair::from_seed(SignatureScheme::SlhDsa256s, [0x22; 32]);
         let mut fors_v2 = ForsFewTimeKeypair::from_seed_shake256([0x33; 32]);
         let root = fors_v2.public_key().root;
-        let fors_sig = fors_v2.sign(b"rotate-v2-test").unwrap();
+        let mut guard = ForsLeafGuard::new_for_key(root, 0);
+        let mut sink = MemForsSink;
+        let fors_sig = fors_v2
+            .sign_durable(b"rotate-v2-test", &mut guard, &mut sink)
+            .unwrap();
         let v2_bytes = fors_sig.to_versioned_bytes(ForsHashSuite::Shake256V2);
         assert_eq!(v2_bytes.len(), FORS_VERSIONED_SIGNATURE_BYTES);
 

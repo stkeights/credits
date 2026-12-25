@@ -421,7 +421,10 @@ fn credscript(w: &Who) -> Result<String, String> {
     ensure(
         m,
         "bytes_accept",
-        CredScript::from_bytes(&yes.to_bytes()).is_some(),
+        yes.try_to_bytes()
+            .ok()
+            .and_then(|b| CredScript::from_bytes(&b))
+            .is_some(),
     )?;
     ensure(m, "uri_refuse", CredScript::from_uri("nope").is_none())?;
     ensure(
@@ -430,7 +433,8 @@ fn credscript(w: &Who) -> Result<String, String> {
         CredScript::from_uri(&yes.to_uri()).is_some(),
     )?;
     let witness = vec![CredWitnessItem::Preimage32(pre)];
-    let packed = encode_witness_stack(&witness);
+    let packed = try_encode_witness_stack(&witness)
+        .map_err(|e| format!("contracts.{m} witness encode: {e}"))?;
     ensure(
         m,
         "witness_accept",

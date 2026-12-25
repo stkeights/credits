@@ -73,9 +73,9 @@ mod seal_chain_tests;
 
 pub use bft_dag_order::{
     BFT_DAG_ORDER_DOMAIN, DagOrderRefCheck, MAX_DAG_ROUNDS_PER_EPOCH, MAX_DAG_WAVES_PER_EPOCH,
-    check_seal_dag_order_ref, compute_dag_order_ref, flatten_certified_ops,
-    is_valid_dag_order_ref_bounds, judge_seal_dag_order_pure, verify_certified_op_order,
-    verify_certified_wave,
+    check_seal_dag_order_ref, check_seal_dag_order_ref_with_voted_waves, compute_dag_order_ref,
+    flatten_certified_ops, is_valid_dag_order_ref_bounds, judge_seal_dag_order_pure,
+    verify_certified_op_order, verify_certified_wave,
 };
 pub use consensus_driver::{
     ConsensusLaneCounts, EpochSealCommitPlan, ProposedSealJudgeInput, ProtocolAuditReport,
@@ -114,7 +114,8 @@ pub use relay_bundle::{
     MAX_LOCAL_RELAY_BUNDLE_RECEIPTS, MAX_LOCAL_RELAY_BUNDLE_WIRE_BYTES, RelayBundleVerifyError,
     SEAL_RELAY_BUNDLE_DOMAIN, SEAL_VOTE_RELAY_DOMAIN, build_relay_seal_context,
     build_relay_seal_context_with_packets, build_seal_relay_ref, collect_receipts_for_commitments,
-    compute_seal_relay_bundle_digest, judge_seal_relay_commitments, median_confirm_ms,
+    compute_seal_relay_bundle_digest, judge_seal_relay_commitments,
+    judge_seal_relay_commitments_with_observed_latency, median_confirm_ms,
     min_distinct_relay_peers, relay_packet_digest, seal_vote_relay_digest,
     seal_vote_relay_digest_parts, select_publishable_bundle, verify_relay_receipt_bundle,
     verify_relay_receipt_bundle_with_keys,
@@ -123,14 +124,14 @@ pub use relay_bundle::{
 pub use release_probe::release_probe;
 pub use seal::{
     GENESIS_TURN_STAGGER_MAX_SLOTS, GENESIS_TURN_STAGGER_SECS, KNOWN_WORK_GRACE_MAX_SECS,
-    MAX_BLACKOUT_RECOVERY_SKEW_SECS, SealHeaderContext, genesis_turn_delay_secs,
-    judge_seal_with_ops_and_unsettled_fees, known_work_grace_ms,
+    MAX_BLACKOUT_RECOVERY_SKEW_SECS, SealHeaderContext, canonical_epoch_tx_batch_root,
+    genesis_turn_delay_secs, judge_seal_with_ops_and_unsettled_fees, known_work_grace_ms,
     next_trailing_fee_ems_bits_no_stall, propose_seal_time_with_blackout_recovery,
     propose_seal_time_with_median_and_blackout_recovery, record_seal_signals,
     record_seal_signals_verified, seal_fee_floor_for_ops, seal_header_v2_with_relay_context,
-    seal_outcome_with_relay_context_and_exclusions, try_seal_body_digest, try_seal_header_id,
-    verify_seal_shares_with_eligible_relays, verify_seal_shares_with_zk_proofs,
-    verify_seal_shares_with_zk_proofs_bound,
+    seal_outcome_with_relay_context_and_exclusions, try_seal_body_digest, try_seal_body_digest_v2,
+    try_seal_body_digest_v3, try_seal_header_id, verify_seal_shares_with_eligible_relays,
+    verify_seal_shares_with_zk_proofs, verify_seal_shares_with_zk_proofs_bound,
     verify_seal_shares_with_zk_proofs_bound_and_eligible_relays,
     verify_seal_shares_with_zk_proofs_pinned,
     verify_seal_shares_with_zk_proofs_pinned_and_eligible_relays,
@@ -153,6 +154,7 @@ pub use seal_apply_plan::{
     proven_miners_for_seal, reconstruct_consensus_clock, reserved_accounts_from_reserves,
     reward_upserts, seal_compute_by_author, settled_legacy_compaction_candidates,
     signal_tally_record, supply_before_seal, supply_before_seal_with_dust_dripped,
+    try_advance_consensus_clock_strict,
 };
 pub use seal_chain::{
     EpochWorkWitness, GENESIS_CONVERGENCE_EPOCHS, MAX_RECURSIVE_CHECKPOINT_CUMULATIVE_WORK_U128,

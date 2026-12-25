@@ -273,7 +273,12 @@ impl DesktopUpdateManifest {
             &windows_x86_64_sha256,
             &notes,
         );
-        let schnorr_sig = schnorr_sign(&secret, &pub_bytes, digest.as_bytes());
+        let aux_v1 = domain_hash(
+            "XCR.RELEASE.CLASSICAL_HEDGE.V1",
+            &[secret.as_bytes(), digest.as_bytes()],
+        );
+        let schnorr_sig =
+            xcr_crypto::schnorr_sign_hedged(&secret, &pub_bytes, digest.as_bytes(), &aux_v1.0);
         let digest_v2 = Self::signing_digest_v2(
             &version,
             build_number,
@@ -282,7 +287,12 @@ impl DesktopUpdateManifest {
             &notes,
             protocol,
         );
-        let schnorr_sig_v2 = schnorr_sign(&secret, &pub_bytes, digest_v2.as_bytes());
+        let aux_v2 = domain_hash(
+            "XCR.RELEASE.CLASSICAL_HEDGE.V1",
+            &[secret.as_bytes(), digest_v2.as_bytes()],
+        );
+        let schnorr_sig_v2 =
+            xcr_crypto::schnorr_sign_hedged(&secret, &pub_bytes, digest_v2.as_bytes(), &aux_v2.0);
         (
             Self {
                 version,
@@ -466,6 +476,70 @@ impl DesktopUpdateManifest {
                 .into_iter()
                 .flatten()
                 .all(|(u, _)| u.starts_with("https://"))
+    }
+
+    /// Verifies that `url` is a clean `https://` URL without control chars, whitespace, or `@`
+    /// userinfo smuggling, and whose ASCII-lowercased host (without port) matches an entry in
+    /// `allowed_hosts` (`X-09`). Host lists live in caller repos so `xcr-protocol` stays free of
+    /// mutable post-launch operational DNS lists.
+    #[must_use]
+    pub fn is_allowed_artifact_url(url: &str, allowed_hosts: &[&str]) -> bool {
+        let Some(rest) = url.strip_prefix("https://") else {
+            return false;
+        };
+        if rest.is_empty()
+            || url
+                .chars()
+                .any(|c| c.is_control() || c.is_ascii_whitespace())
+        {
+            return false;
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return false;
+        }
+        let host = if authority.starts_with('[') {
+            return false;
+        } else {
+            authority.split(':').next().unwrap_or("")
+        };
+        if host.is_empty() {
+            return false;
+        }
+        allowed_hosts
+            .iter()
+            .any(|allowed| host.eq_ignore_ascii_case(allowed))
+    }
+
+    /// Like [`Self::verify`], additionally enforcing that every artifact URL belongs to
+    /// `allowed_hosts` (`X-09`).
+    #[must_use]
+    pub fn verify_with_allowed_hosts(
+        &self,
+        authority: &ReleaseAuthority,
+        allowed_hosts: &[&str],
+    ) -> bool {
+        self.verify(authority)
+            && Self::is_allowed_artifact_url(&self.windows_x86_64_url, allowed_hosts)
+            && [&self.macos_aarch64, &self.macos_x86_64, &self.linux_x86_64]
+                .into_iter()
+                .flatten()
+                .all(|(u, _)| Self::is_allowed_artifact_url(u, allowed_hosts))
+    }
+
+    /// Like [`Self::verify_downloaded_binary_for_os_arch`], additionally enforcing that all
+    /// manifest artifact URLs match `allowed_hosts` (`X-09`).
+    #[must_use]
+    pub fn verify_downloaded_binary_for_os_arch_with_allowed_hosts(
+        &self,
+        os: &str,
+        arch: &str,
+        authority: &ReleaseAuthority,
+        allowed_hosts: &[&str],
+        downloaded_bytes: &[u8],
+    ) -> bool {
+        self.verify_with_allowed_hosts(authority, allowed_hosts)
+            && self.verify_downloaded_binary_for_os_arch(os, arch, authority, downloaded_bytes)
     }
 
     fn verify_authority_signature(&self, authority: &ReleaseAuthority) -> bool {

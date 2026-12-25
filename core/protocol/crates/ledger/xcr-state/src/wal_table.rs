@@ -48,7 +48,7 @@ use xcr_contracts::wire::{
     Addr, Amt, Bundle, Epoch, Flag01, Hash, List32, Opt, Pubkey, Raw, U8, U16, U32, U64, U128,
 };
 
-use crate::archival::wire::{ArchivePayload, Leaf};
+use crate::archival::wire::{ArchivePayload, InclusionProof, Leaf};
 use crate::archival::{MAX_ARCHIVE_BATCH, TAG_ARCHIVE};
 use crate::cancellable_sends::CancellableSend;
 use crate::cosigner_cancel::{Copilot, TAG_UPSERT_COPILOT};
@@ -311,6 +311,7 @@ payload_table! {
     TAG_REVIVE_ROOT_ONLY => ReviveRootOnly {
         archive_root: Hash,
         leaf: Leaf,
+        proof: InclusionProof,
     },
     TAG_SET_STATE_BOND_LOCK_WITH_OWNER => SetStateBondLockWithOwner {
         object_id: Hash,

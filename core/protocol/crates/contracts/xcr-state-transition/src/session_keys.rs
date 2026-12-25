@@ -241,9 +241,15 @@ pub fn execute(
     if let Err(err) = grant.check_v3_policy(recipient, OP_SESSION_KEYS, &Hash32::ZERO, new_cum) {
         return reject(state, *spend_id, &err.to_string());
     }
-    if let Err(err) =
-        grant.verify_session_spend_signature(&expected_spend, actor_pubkey, actor_signature_bytes)
-    {
+    let expected_rp_id_hash = xcr_crypto::sha256(grant.effective_webauthn_rp_id().as_bytes());
+    let expected_origin = grant.effective_webauthn_origin().as_bytes();
+    if let Err(err) = grant.verify_session_spend_signature_with_policy(
+        &expected_spend,
+        actor_pubkey,
+        actor_signature_bytes,
+        &expected_rp_id_hash,
+        expected_origin,
+    ) {
         return reject(state, *spend_id, &err.to_string());
     }
     if !state.accounts.contains_key(recipient) && !state.is_archived(recipient) {

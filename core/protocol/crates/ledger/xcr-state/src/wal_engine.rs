@@ -126,6 +126,8 @@ pub enum WalEngineError<E = Infallible> {
     FrameEncodeFailed,
     /// WAL sequence counter reached `u64::MAX` (`S3-14`: fail closed instead of saturating).
     SequenceOverflow,
+    /// A WAL record failed in-memory state application (`B-10`: fail closed rather than dropping).
+    ApplyRefused,
     /// The underlying [`WalByteSink`] failed to persist or sync WAL bytes.
     Sink(E),
 }
@@ -147,6 +149,7 @@ impl<E> WalEngineError<E> {
             Self::NoStageOpen => WalEngineError::NoStageOpen,
             Self::FrameEncodeFailed => WalEngineError::FrameEncodeFailed,
             Self::SequenceOverflow => WalEngineError::SequenceOverflow,
+            Self::ApplyRefused => WalEngineError::ApplyRefused,
             Self::Sink(e) => WalEngineError::Sink(f(e)),
         }
     }
@@ -190,6 +193,9 @@ impl<E: fmt::Display> fmt::Display for WalEngineError<E> {
             Self::FrameEncodeFailed => f.write_str("WAL record frame encoding failed"),
             Self::SequenceOverflow => {
                 f.write_str("WAL sequence counter overflow (u64::MAX exhausted)")
+            }
+            Self::ApplyRefused => {
+                f.write_str("WAL record refused during in-memory state application")
             }
             Self::Sink(e) => write!(f, "WAL sink error: {e}"),
         }
@@ -246,6 +252,8 @@ pub enum WalReplayError {
         seq: u64,
         reason: String,
     },
+    /// A replayed record was refused during in-memory application (`B-10`: fail closed).
+    ApplyRefused { offset: usize, seq: u64, tag: u8 },
 }
 
 impl fmt::Display for WalReplayError {
@@ -300,6 +308,10 @@ impl fmt::Display for WalReplayError {
             } => write!(
                 f,
                 "WAL record seq {seq} at offset {offset} refused by epoch settlement rules: {reason}"
+            ),
+            Self::ApplyRefused { offset, seq, tag } => write!(
+                f,
+                "WAL record seq {seq} (tag {tag}) at offset {offset} refused during state application"
             ),
         }
     }
@@ -959,7 +971,13 @@ impl WalEngine {
                     };
 
                     if matches!(record, WalRecord::SnapshotPqPool { .. }) {
-                        state.apply_snapshot_record(record, false);
+                        if !state.apply_snapshot_record(record, false) {
+                            return Err(WalReplayError::ApplyRefused {
+                                offset,
+                                seq: raw.seq,
+                                tag: raw.tag,
+                            });
+                        }
                     } else {
                         if let Err(e) = state.check_pq_pool_record(&record) {
                             if let Some(pe) = parity_err
@@ -988,7 +1006,18 @@ impl WalEngine {
                                 reason: format!("{e}"),
                             });
                         }
-                        state.apply_in_memory(record, false);
+                        if !state.apply_in_memory_checked(record, false) {
+                            if let Some(pe) = parity_err
+                                && is_unrecoverable_parity_error(&pe)
+                            {
+                                return Err(WalReplayError::UnrecoverableParity(pe));
+                            }
+                            return Err(WalReplayError::ApplyRefused {
+                                offset,
+                                seq: raw.seq,
+                                tag: raw.tag,
+                            });
+                        }
                     }
 
                     expected_seq = raw.seq.saturating_add(1);
@@ -1282,7 +1311,10 @@ impl WalEngine {
                 validation_res = Err(err);
                 break;
             }
-            validation_undo.apply_in_memory(&mut self.state, rec.clone(), false);
+            if !validation_undo.apply_in_memory_checked(&mut self.state, rec.clone(), false) {
+                validation_res = Err(WalEngineError::ApplyRefused);
+                break;
+            }
         }
 
         // Always restore live state bit-for-bit before inspecting `validation_res` or mutating

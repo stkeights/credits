@@ -128,6 +128,14 @@ pub enum TransactionKind {
 /// Default transaction envelope version (`1`).
 pub const TX_VERSION_V1: u16 = 1;
 
+/// Canonical 4-byte prefix inside [`Transaction::extensions`] carrying a mandatory
+/// little-endian `u64` `expires_epoch` for ordinary [`TransactionKind::FastTransfer`] (`Z-10` /
+/// `IFR-12`). Layout: `[b'X', b'C', b'R', b'E', expires_epoch_u64_le (8 bytes), ...trailing]`.
+pub const TX_EXT_EXPIRES_EPOCH_MAGIC: [u8; 4] = *b"XCRE";
+
+/// Byte length of the canonical `XCRE` expiry header (`4 + 8 = 12` bytes).
+pub const TX_EXT_EXPIRES_EPOCH_LEN: usize = 12;
+
 /// Signed Layer-1 Credits transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transaction {
@@ -181,14 +189,58 @@ impl Transaction {
         }
     }
 
-    /// Returns the mandatory expiry epoch for V1 expiring fast-path variants, or `None` for
-    /// non-expiring variants.
+    /// Attaches or replaces the canonical `XCRE` expiry header in [`Self::extensions`] while
+    /// preserving any trailing payload (such as a `PoolInnocence` proof) (`Z-10` / `IFR-12`).
+    #[must_use]
+    pub fn with_expires_epoch(mut self, expires_epoch: EpochId) -> Self {
+        let trailing = self.extensions_without_expiry().to_vec();
+        let mut next = Vec::with_capacity(TX_EXT_EXPIRES_EPOCH_LEN + trailing.len());
+        next.extend_from_slice(&TX_EXT_EXPIRES_EPOCH_MAGIC);
+        next.extend_from_slice(&expires_epoch.0.to_le_bytes());
+        next.extend_from_slice(&trailing);
+        self.extensions = next;
+        self
+    }
+
+    /// Parses the canonical `XCRE` expiry epoch prefix from [`Self::extensions`], if present.
+    #[must_use]
+    pub const fn fast_transfer_expires_epoch(&self) -> Option<EpochId> {
+        let ext = self.extensions.as_slice();
+        if ext.len() >= TX_EXT_EXPIRES_EPOCH_LEN
+            && ext[0] == TX_EXT_EXPIRES_EPOCH_MAGIC[0]
+            && ext[1] == TX_EXT_EXPIRES_EPOCH_MAGIC[1]
+            && ext[2] == TX_EXT_EXPIRES_EPOCH_MAGIC[2]
+            && ext[3] == TX_EXT_EXPIRES_EPOCH_MAGIC[3]
+        {
+            let raw = u64::from_le_bytes([
+                ext[4], ext[5], ext[6], ext[7], ext[8], ext[9], ext[10], ext[11],
+            ]);
+            Some(EpochId(raw))
+        } else {
+            None
+        }
+    }
+
+    /// Returns [`Self::extensions`] with any leading `XCRE` expiry header stripped so callers
+    /// decoding trailing extension payloads (e.g., `PoolInnocence`) compose cleanly with `Z-10`.
+    #[must_use]
+    pub fn extensions_without_expiry(&self) -> &[u8] {
+        if self.fast_transfer_expires_epoch().is_some() {
+            &self.extensions[TX_EXT_EXPIRES_EPOCH_LEN..]
+        } else {
+            &self.extensions
+        }
+    }
+
+    /// Returns the mandatory expiry epoch for V1 expiring fast-path variants (including
+    /// [`TransactionKind::FastTransfer`] carrying the canonical `XCRE` extension header, `Z-10`),
+    /// or `None` when absent.
     pub const fn expires_epoch(&self) -> Option<EpochId> {
         match &self.kind {
             TransactionKind::BatchFastTransfer { expires_epoch, .. }
             | TransactionKind::DirectStealthTransfer { expires_epoch, .. } => Some(*expires_epoch),
-            TransactionKind::FastTransfer { .. }
-            | TransactionKind::VaultQueueWithdrawal { .. }
+            TransactionKind::FastTransfer { .. } => self.fast_transfer_expires_epoch(),
+            TransactionKind::VaultQueueWithdrawal { .. }
             | TransactionKind::VaultEmergencyCancel { .. } => None,
         }
     }

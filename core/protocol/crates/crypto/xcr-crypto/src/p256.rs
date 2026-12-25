@@ -1184,8 +1184,50 @@ fn skip_json_value(bytes: &[u8], i: usize, depth: usize) -> Option<usize> {
     }
 }
 
+/// Unescapes RFC 8259 slash/quote/backslash escapes (`\/`, `\\`, `\"`, and `\u002f`/`\u002F`)
+/// inside a validated raw JSON string body for WebAuthn `clientDataJSON` field comparison.
+/// Rejects arbitrary other escape sequences so security-critical fields fail closed.
+fn unescape_json_string_for_compare(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\\' {
+            let &esc = raw.get(i + 1)?;
+            match esc {
+                b'/' => {
+                    out.push(b'/');
+                    i += 2;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                }
+                b'u' => {
+                    let hex = raw.get(i + 2..i + 6)?;
+                    if hex.eq_ignore_ascii_case(b"002f") {
+                        out.push(b'/');
+                        i += 6;
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
 /// Returns `true` iff `json` is a strictly valid RFC 8259 UTF-8 JSON object containing a **unique**
-/// top-level string member `key` whose exact raw unescaped value equals `expected`.
+/// top-level string member `key` whose unescaped value (handling `\/`, `\\`, `\"`, `\u002f`, and
+/// `\u002F`) equals `expected`.
 ///
 /// Scans the entire root object through the closing `}` and trailing whitespace to `json.len()`,
 /// rejecting duplicate target keys, `\u` escapes in top-level keys, invalid escape sequences,
@@ -1224,7 +1266,10 @@ fn json_top_level_string_eq(json: &[u8], key: &[u8], expected: &[u8]) -> bool {
             let Some((val, after_val)) = scan_json_string(json, i) else {
                 return false;
             };
-            if !ct_eq_slice(val, expected) {
+            let Some(unescaped) = unescape_json_string_for_compare(val) else {
+                return false;
+            };
+            if !ct_eq_slice(&unescaped, expected) {
                 return false;
             }
             matched = true;
@@ -1803,5 +1848,76 @@ mod tests {
                 "non-DER input {der:02x?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn webauthn_rfc8259_slash_escaped_origins_match_cleanly() {
+        let sk = from_hex_32("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721");
+        let pk = p256_public_key_from_secret(&sk).unwrap();
+        let challenge = b"xcr-aud03-slash-escape-challenge";
+        let b64 = String::from_utf8(base64url_encode_nopad(challenge)).unwrap();
+
+        let cases = [
+            (
+                "xcr-credits.com",
+                b"https://xcr-credits.com".as_slice(),
+                r"https:\/\/xcr-credits.com",
+            ),
+            (
+                "xcr-credits.com",
+                b"https://xcr-credits.com".as_slice(),
+                r"https:\u002f\u002Fxcr-credits.com",
+            ),
+            (
+                "127.0.0.1",
+                b"http://127.0.0.1:8080".as_slice(),
+                r"http:\/\/127.0.0.1:8080",
+            ),
+        ];
+
+        for (rp_id, expected_origin, escaped_origin) in cases {
+            let rp_hash = sha256(rp_id.as_bytes());
+            let mut auth_data = [0u8; 37];
+            auth_data[..32].copy_from_slice(&rp_hash);
+            auth_data[32] = WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV;
+            auth_data[33..37].copy_from_slice(&7u32.to_be_bytes());
+
+            let client_data_json = format!(
+                "{{\"type\":\"webauthn.get\",\"origin\":\"{escaped_origin}\",\"challenge\":\"{b64}\",\"crossOrigin\":false}}"
+            );
+            let cdh = sha256(client_data_json.as_bytes());
+            let mut signed = Vec::from(auth_data);
+            signed.extend_from_slice(&cdh);
+            let (_, raw_sig) = p256_sign_deterministic(&sk, &signed);
+            let low_sig = normalize_low_s(&raw_sig).unwrap();
+
+            assert!(
+                verify_webauthn_p256_strict(
+                    &pk,
+                    &auth_data,
+                    client_data_json.as_bytes(),
+                    challenge,
+                    &rp_hash,
+                    expected_origin,
+                    true,
+                    &low_sig,
+                ),
+                "escaped origin {escaped_origin} must match {:?}",
+                core::str::from_utf8(expected_origin)
+            );
+        }
+
+        // Backslash and quote unescaping also work for string comparison.
+        assert!(json_top_level_string_eq(
+            br#"{"k":"a\\b\"c\/d\u002fe\u002Ff"}"#,
+            b"k",
+            br#"a\b"c/d/e/f"#,
+        ));
+        // Unsupported unicode escapes in target field remain rejected.
+        assert!(!json_top_level_string_eq(
+            br#"{"origin":"https:\u002f\u002fxcr-\u0063redits.com"}"#,
+            b"origin",
+            b"https://xcr-credits.com",
+        ));
     }
 }

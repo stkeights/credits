@@ -95,8 +95,9 @@ pub fn decode_hex_exact(hex: &str, exact_bytes: usize) -> Option<Vec<u8>> {
 pub const OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX: &str =
     "595bf972fe2a4284ec08efe0715245a8d94ad00857c6e0cb352937ba4508cff9";
 
-/// The quantum-safe half of the same `xcr-operator-keys launch-key` line (66 hex). Empty
-/// until that half is copied here. A later `k`-of-`n` release key starts with `05`.
+/// The quantum-safe release authority commitment (`66` hex chars = scheme byte + 32-byte root).
+/// Empty until the Mainnet 3-of-5 `HybridMultisig` (`05…`) key ceremony (`docs/KEY_CEREMONY.md`)
+/// is completed and pasted here before the Mainnet launch tag.
 pub const OFFICIAL_RELEASE_AUTHORITY_KEY_HEX: &str = "";
 
 /// Most signatures a `k`-of-`n` release policy may require.
@@ -340,6 +341,13 @@ impl ReleaseAuthority {
     #[inline]
     pub fn is_mainnet_ready(&self) -> bool {
         self.is_pinned()
+    }
+
+    /// Returns `true` iff this authority is both pinned AND a `HybridMultisig` (`05…`) ceremony
+    /// threshold policy, matching the canonical Mainnet 3-of-5 launch ceremony policy (`L-08`).
+    #[inline]
+    pub fn is_mainnet_ceremony_ready(&self) -> bool {
+        self.is_pinned() && self.is_threshold()
     }
 
     pub fn classical_pubkey_hex(&self) -> String {
@@ -911,15 +919,27 @@ impl PreSunsetAnchor {
         })
     }
 
+    /// Fallible canonical V6 seal header id (`"XCR.MESH.SEAL.V6"`) matching
+    /// `xcr_epoch_kernel::seal::try_seal_header_id`, failing closed on encoding overflow.
+    pub fn try_seal_header_id(
+        chain: &ChainDomain,
+        header: &SealHeader,
+    ) -> Result<Hash32, xcr_codec::wire::WireError> {
+        let mut bytes = Vec::with_capacity(header.encoded_len());
+        header.try_encode_into(&mut bytes)?;
+        Ok(chain_domain_hash("XCR.MESH.SEAL.V6", chain, &[&bytes]))
+    }
+
     /// Computes the canonical V6 seal header id (`"XCR.MESH.SEAL.V6"`) matching
     /// `xcr_epoch_kernel::seal::seal_header_id`.
     #[must_use]
     pub fn seal_header_id(chain: &ChainDomain, header: &SealHeader) -> Hash32 {
-        let mut bytes = Vec::with_capacity(header.encoded_len());
-        if header.try_encode_into(&mut bytes).is_err() {
-            return Hash32::ZERO;
-        }
-        chain_domain_hash("XCR.MESH.SEAL.V6", chain, &[&bytes])
+        Self::try_seal_header_id(chain, header).unwrap_or(Hash32::ZERO)
+    }
+
+    /// Fallible canonical V6 seal id for this anchor on `chain`.
+    pub fn try_seal_id(&self, chain: &ChainDomain) -> Result<Hash32, xcr_codec::wire::WireError> {
+        Self::try_seal_header_id(chain, &self.header)
     }
 
     /// Computes this anchor's canonical V6 seal id on `chain`.
@@ -950,7 +970,9 @@ impl PreSunsetAnchor {
         if !Self::header_commits_rotation(&self.header, &rot_digest) {
             return false;
         }
-        let seal_id = self.seal_id(chain);
+        let Ok(seal_id) = self.try_seal_id(chain) else {
+            return false;
+        };
         self.certificate.epoch == self.header.epoch
             && self.certificate.seal_id == seal_id
             && self.certificate.verify(chain, committee)
@@ -977,7 +999,10 @@ impl PreSunsetAnchor {
         if !Self::header_commits_rotation(&self.header, &rot_digest) {
             return false;
         }
-        ct_eq_slice(self.seal_id(chain).as_bytes(), trusted_seal_id.as_bytes())
+        let Ok(seal_id) = self.try_seal_id(chain) else {
+            return false;
+        };
+        ct_eq_slice(seal_id.as_bytes(), trusted_seal_id.as_bytes())
     }
 }
 
@@ -1273,7 +1298,9 @@ impl ReleaseAuthorityCheckpoint {
         if !Self::header_commits_checkpoint(seal_header, &digest) {
             return Err(RotationRefused::UnverifiedCheckpoint);
         }
-        let seal_id = PreSunsetAnchor::seal_header_id(chain, seal_header);
+        let Ok(seal_id) = PreSunsetAnchor::try_seal_header_id(chain, seal_header) else {
+            return Err(RotationRefused::UnverifiedCheckpoint);
+        };
         if self.anchor_seal_hash != Some(seal_id)
             || seal_cert.epoch != seal_header.epoch
             || seal_cert.seal_id != seal_id

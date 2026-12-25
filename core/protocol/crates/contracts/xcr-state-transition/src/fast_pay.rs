@@ -46,7 +46,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use xcr_consensus::{
-    plain_wire_value_commitment, plaintext_fast_transfer_commitment, tx_signing_digest,
+    NetworkProfile, plain_wire_value_commitment, plaintext_fast_transfer_commitment,
+    tx_signing_digest_for_tx,
 };
 use xcr_crypto::{
     HybridKeyBundle, PublicKey, Signature, SignatureScheme, SpendSignatureError, StealthClaim,
@@ -347,7 +348,8 @@ pub fn plaintext_commitment_verdict(
 /// - `PqHybridWithSpendKey`: requires exact `claim.spend_pub == declared_spend_pub`.
 /// - `PostLatticeSpendBound`: requires `declared_spend_pub` to be all-zero (unlinkable) or equal
 ///   to `claim.pq_spend_root`.
-/// - `Unlinkable`: publishes no static spend key.
+/// - `Unlinkable`: publishes no static spend key, so `declared_spend_pub` MUST be all-zero
+///   (`Z-03`: never leak a linkable static key alongside an unlinkable claim).
 #[inline]
 pub(crate) fn stealth_claim_matches_spend_pub(
     claim: &StealthClaim,
@@ -358,16 +360,18 @@ pub(crate) fn stealth_claim_matches_spend_pub(
         StealthClaim::PostLatticeSpendBound { pq_spend_root, .. } => {
             *declared_spend_pub == [0u8; 32] || pq_spend_root == declared_spend_pub
         }
-        StealthClaim::Unlinkable { .. } => true,
+        StealthClaim::Unlinkable { .. } => *declared_spend_pub == [0u8; 32],
     }
 }
 
 /// Verifies a `FastTransfer`'s optional `innocence_nullifier` (`C-16`):
 /// 1. Rejects `Hash32::ZERO` (never emit an empty nullifier).
 /// 2. Checks replay against the domain-namespaced ledger key `fast_nullifier_key(nf)`.
-/// 3. Requires `tx.extensions` to decode as a single-proof [`PoolInnocence`] whose statement
-///    binds `exclusion_nullifier == nf` and `tx_binding == tx.id`, and passes STARK verification
-///    via [`verify_clean_origin`].
+/// 3. Requires `tx.extensions` (after any `XCRE` expiry header, `Z-10`) to decode as a
+///    single-proof [`PoolInnocence`] whose statement binds `exclusion_nullifier == nf` and
+///    `tx_binding == tx.id`, whose `association_root` equals the ledger's consensus
+///    clean-origin frontier root (`Z-01`: never a self-made association set), and passes PQ-128
+///    suite `0x02` STARK verification via [`verify_clean_origin`] (`Z-02`).
 fn verify_fast_transfer_innocence(
     tx: &Transaction,
     nf: &Hash32,
@@ -379,7 +383,13 @@ fn verify_fast_transfer_innocence(
     if state.spent_nullifiers.contains(&fast_nullifier_key(nf)) {
         return Err(PaymentRejection::Duplicate);
     }
-    let Some(poi) = PoolInnocence::from_bytes(&tx.extensions) else {
+    let Some(trusted_root) = state
+        .pq_pool_clean_frontier_root()
+        .filter(|r| *r != [0u8; 32])
+    else {
+        return Err(PaymentRejection::InvalidInnocenceProof);
+    };
+    let Some(poi) = PoolInnocence::from_bytes(tx.extensions_without_expiry()) else {
         return Err(PaymentRejection::InvalidInnocenceProof);
     };
     if poi.proofs.len() != 1 {
@@ -388,6 +398,7 @@ fn verify_fast_transfer_innocence(
     let (st, pf) = &poi.proofs[0];
     if digest_bytes(&st.exclusion_nullifier) != *nf.as_bytes()
         || st.tx_binding != *tx.id.as_bytes()
+        || digest_bytes(&st.association_root) != trusted_root
         || verify_clean_origin(st, pf).is_err()
     {
         return Err(PaymentRejection::InvalidInnocenceProof);
@@ -413,7 +424,7 @@ pub fn check_fast_transfer_signature(
         let Some(claim) = StealthClaim::from_bytes(&tx.signature_bytes) else {
             return Err(PaymentRejection::MalformedSignature);
         };
-        let digest = tx_signing_digest(chain, &tx.kind);
+        let digest = tx_signing_digest_for_tx(chain, tx);
         if tx.id != digest
             || !sender.public_key.scheme.is_quantum_safe_account()
             || sender.public_key.merkle_root != Hash32(*spend_pub)
@@ -426,7 +437,7 @@ pub fn check_fast_transfer_signature(
     }
     let sig =
         Signature::from_bytes(&tx.signature_bytes).ok_or(PaymentRejection::MalformedSignature)?;
-    let digest = tx_signing_digest(chain, &tx.kind);
+    let digest = tx_signing_digest_for_tx(chain, tx);
     if tx.id != digest {
         return Err(PaymentRejection::InvalidSignature);
     }
@@ -553,7 +564,7 @@ fn validate_direct_stealth_transfer_body(
     if next_stealth_claim_nullifier(state, input_one_time_address).is_none() {
         return Err(PaymentRejection::Duplicate);
     }
-    if tx.id != tx_signing_digest(chain, &tx.kind) {
+    if tx.id != tx_signing_digest_for_tx(chain, tx) {
         return Err(PaymentRejection::InvalidSignature);
     }
     if record_lock {
@@ -638,6 +649,14 @@ pub fn validate_fast_transfer_state_with_innocence_mode(
             if amount.is_zero() || amount.checked_add(*fee).is_none() {
                 return Err(PaymentRejection::AmountOverflow);
             }
+            // `Z-10` / `IFR-12`: Every Mainnet `FastTransfer` MUST carry a signed `XCRE` expiry.
+            if *chain == NetworkProfile::Mainnet.chain_domain()
+                && tx.fast_transfer_expires_epoch().is_none()
+            {
+                return Err(PaymentRejection::Expired(
+                    "Mainnet FastTransfer requires a signed XCRE expires_epoch",
+                ));
+            }
             if verify_innocence && let Some(nf) = innocence_nullifier {
                 verify_fast_transfer_innocence(tx, nf, state)?;
             }
@@ -668,7 +687,7 @@ pub fn validate_fast_transfer_state_with_innocence_mode(
                 .accounts
                 .get(from)
                 .ok_or(PaymentRejection::UnknownSender)?;
-            if tx.id != tx_signing_digest(chain, &tx.kind) {
+            if tx.id != tx_signing_digest_for_tx(chain, tx) {
                 return Err(PaymentRejection::InvalidSignature);
             }
             let mut dry_run = stored.state.clone();
@@ -713,7 +732,7 @@ pub fn validate_fast_transfer_state_with_innocence_mode(
                 .accounts
                 .get(from)
                 .ok_or(PaymentRejection::UnknownSender)?;
-            if tx.id != tx_signing_digest(chain, &tx.kind) {
+            if tx.id != tx_signing_digest_for_tx(chain, tx) {
                 return Err(PaymentRejection::InvalidSignature);
             }
             let mut dry_run = stored.state.clone();
@@ -1193,6 +1212,7 @@ mod tests {
     use alloc::string::ToString;
     use alloc::vec;
     use xcr_consensus::NetworkProfile;
+    use xcr_consensus::tx_signing_digest;
     use xcr_crypto::{Keypair, StealthKeypair, derive_stealth_output};
     use xcr_primitives::{
         AccountState, DEFAULT_ACCOUNT_DAILY_LIMIT, MIN_BASE_FEE_BITS, StealthTransferOutput,
@@ -1372,7 +1392,7 @@ mod tests {
         let kind = TransactionKind::DirectStealthTransfer {
             input_one_time_address: input_addr,
             input_amount,
-            spend_pub: skp.meta_address().spend_pub,
+            spend_pub: [0u8; 32],
             stealth_tweak: tweak,
             outputs: vec![StealthTransferOutput {
                 to_stealth: Address::from_bytes([0x66; 32]),

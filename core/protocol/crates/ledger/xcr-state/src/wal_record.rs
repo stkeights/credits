@@ -721,13 +721,15 @@ pub enum WalRecord {
         evict_key_bundles: bool,
         addresses: Vec<Address>,
     },
-    /// Atomically revives an account from a `RootOnly` [`ArchivedBatchRoot`], restoring its
+    /// Atomically revives an account from a `RootOnly` [`ArchivedBatchRoot`], verifying its
+    /// [`crate::archival::ArchiveInclusionProof`] directly on WAL replay (`B-12`), restoring its
     /// balance and per-account nonce floor, decrementing `archived_batch_roots` and
     /// `unreplenished_archived_bits`, and burning its one-time revival nullifier
     /// (`TAG_REVIVE_ROOT_ONLY = 88`).
     ReviveRootOnly {
         archive_root: Hash32,
         leaf: ArchivedAccountLeaf,
+        proof: crate::archival::ArchiveInclusionProof,
     },
     /// Records or releases an owner-bound exact state-rent bond lock for `object_id`
     /// (`locked_bond_bits = 0` releases both lock and owner binding,

@@ -377,17 +377,18 @@ fn diversified_shielded_addresses_are_unlinkable_spendable_sweepable_clean_and_s
 
     let bob_ivk = bob.incoming_viewing_key();
     let bob_fvk = bob.full_viewing_key();
-    // Compact header scan with diversified viewing key matches d1, NOT base or d2:
-    let header = CompactNoteHeader {
+    // V3 PQ-hardened notes omit classical X25519-only compact headers so a quantum X25519 break
+    // cannot cluster diversified notes by view tag alone:
+    assert!(enc_d1.pq_view_tag);
+    assert!(enc_d1.ephemeral_x25519.is_some());
+    assert_eq!(enc_d1.compact_header(0), None);
+    let _ = CompactNoteHeader {
         view_tag: enc_d1.view_tag,
         eph_pk: enc_d1
             .ephemeral_x25519
             .expect("diversified note has eph_pk"),
         shard_hint: 0,
     };
-    assert!(bob_ivk.matches_compact_header_diversified(&header, &d1));
-    assert!(!bob_ivk.matches_compact_header(&header));
-    assert!(!bob_ivk.matches_compact_header_diversified(&header, &d2));
 
     // Decrypt succeeds ONLY with d1, populating `note.diversifier = d1`:
     assert_eq!(bob_ivk.decrypt(&enc_d1), None);
@@ -532,7 +533,11 @@ fn diversified_shielded_addresses_are_unlinkable_spendable_sweepable_clean_and_s
             .expect("diversified note proves CleanOrigin suite 0x02");
     assert_eq!(verify_clean_origin(&co_st_pq, &co_pf_pq), Ok(()));
     assert_eq!(verify_clean_origin_pq128(&co_st_pq, &co_pf_pq), Ok(()));
-    assert!(verify_clean_origin_pq128(&co_st, &co_pf).is_err());
+    assert_eq!(verify_clean_origin_pq128(&co_st, &co_pf), Ok(()));
+    let mut co_downgraded = co_pf;
+    co_downgraded.stark_proof_384 = None;
+    assert!(verify_clean_origin(&co_st, &co_downgraded).is_err());
+    assert!(verify_clean_origin_pq128(&co_st, &co_downgraded).is_err());
 
     // 6. HolderSignal (suites 0x01 & 0x02) for diversified note:
     let spent = SpentKeyGaps::from_pool_nullifiers(core::iter::empty());

@@ -514,9 +514,44 @@ impl CredScript {
         }
     }
 
+    /// Ready-made **2-of-3 Commercial Escrow Vault with timeout refund** (`B-22`): any two of
+    /// (`buyer`, `seller`, `arbiter`) can release at any time (mediated dispute resolution), OR the
+    /// `refund_to` party alone may reclaim once `now_unix >= refund_after_unix` so funds can never
+    /// be stranded by an unresponsive counterparty or arbiter.
+    ///
+    /// Witness layout: `[threshold shares (3 slots, empty for absent signers)..., SignatureBytes(refund_to_or_empty)]`.
+    pub fn two_of_three_escrow_with_timeout(
+        buyer: PublicKey,
+        seller: PublicKey,
+        arbiter: PublicKey,
+        refund_to: PublicKey,
+        refund_after_unix: u64,
+    ) -> Self {
+        Self {
+            ops: vec![
+                CredOp::CheckThreshold {
+                    k: 2,
+                    keys: vec![buyer, seller, arbiter],
+                },
+                CredOp::CheckSig(refund_to),
+                CredOp::AfterUnix(refund_after_unix),
+                CredOp::And,
+                CredOp::Or,
+            ],
+        }
+    }
+
+    /// Fallible canonical 32-byte `Pay-to-Script-Hash` (`P2SH`) commitment failing closed on
+    /// encoding overflow.
+    pub fn try_script_hash(&self) -> Result<Hash32, CredScriptError> {
+        let encoded = self.try_to_bytes()?;
+        Ok(domain_hash("XCR.CREDSCRIPT.HASH.V1", &[&encoded]))
+    }
+
     /// Canonical 32-byte `Pay-to-Script-Hash` (`P2SH`) commitment hiding the script until spent.
     pub fn script_hash(&self) -> Hash32 {
-        domain_hash("XCR.CREDSCRIPT.HASH.V1", &[&self.to_bytes()])
+        let encoded = self.try_to_bytes().unwrap_or_default();
+        domain_hash("XCR.CREDSCRIPT.HASH.V1", &[&encoded])
     }
 
     /// Deterministically evaluates `self` in bounded time using [`analyze_script`] AOT checks.
@@ -768,6 +803,7 @@ impl CredScript {
         Ok(out)
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         self.try_to_bytes().unwrap_or_default()
@@ -945,8 +981,20 @@ impl CredScript {
         (pos == raw.len()).then_some(Self { ops })
     }
 
+    pub fn try_to_uri(&self) -> Result<String, CredScriptError> {
+        Ok(format!(
+            "{}{}",
+            Self::PREFIX,
+            hex_encode(&self.try_to_bytes()?)
+        ))
+    }
+
     pub fn to_uri(&self) -> String {
-        format!("{}{}", Self::PREFIX, hex_encode(&self.to_bytes()))
+        format!(
+            "{}{}",
+            Self::PREFIX,
+            hex_encode(&self.try_to_bytes().unwrap_or_default())
+        )
     }
 
     pub fn from_uri(uri: &str) -> Option<Self> {
@@ -1313,6 +1361,7 @@ pub fn try_encode_witness_stack(items: &[CredWitnessItem]) -> Result<Vec<u8>, Cr
     Ok(out)
 }
 
+#[cfg(test)]
 #[must_use]
 pub fn encode_witness_stack(items: &[CredWitnessItem]) -> Vec<u8> {
     try_encode_witness_stack(items).unwrap_or_default()

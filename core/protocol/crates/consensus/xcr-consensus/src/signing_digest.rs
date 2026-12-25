@@ -37,6 +37,22 @@
 use super::*;
 use alloc::vec::Vec;
 
+/// The digest a whole [`xcr_primitives::Transaction`] signs (`Z-10`): identical to
+/// [`tx_signing_digest`] except that a `FastTransfer` carrying the canonical `XCRE` expiry
+/// header additionally commits its `expires_epoch` under `"XCR.TX.FAST_TRANSFER.EXPIRING.V1"`,
+/// so the expiry can never be stripped, extended, or tampered with in flight.
+pub fn tx_signing_digest_for_tx(chain: &ChainDomain, tx: &xcr_primitives::Transaction) -> Hash32 {
+    let base = tx_signing_digest(chain, &tx.kind);
+    match (&tx.kind, tx.fast_transfer_expires_epoch()) {
+        (TransactionKind::FastTransfer { .. }, Some(expires_epoch)) => chain_domain_hash(
+            "XCR.TX.FAST_TRANSFER.EXPIRING.V1",
+            chain,
+            &[base.as_bytes(), &expires_epoch.0.to_le_bytes()],
+        ),
+        _ => base,
+    }
+}
+
 /// The digest a Layer-1 transaction's sender signs, which is also its id. It commits to the
 /// network and its genesis (`chain`), so a payment signed for the practice network, or for an
 /// earlier run of it, can never be replayed on mainnet or on a later run. There is no digest

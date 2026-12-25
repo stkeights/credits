@@ -827,6 +827,7 @@ impl ForsFewTimeKeypair {
     ///
     /// Production callers MUST use [`Self::sign_with_reserved_slot`] / [`Self::sign_durable`]
     /// backed by a durable [`ForsLeafGuard`] so signature counts persist across restarts (`ID-06`).
+    #[cfg(any(test, feature = "release-suite"))]
     pub fn sign(&mut self, message: &[u8]) -> Result<ForsFewTimeSignature, ForsError> {
         if self.used_signatures >= MAX_FORS_ESCAPE_SIGNATURES {
             return Err(ForsError::Exhausted {

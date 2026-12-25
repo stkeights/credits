@@ -49,7 +49,9 @@ use xcr_contracts::burn_receipts::sign_burn_receipt_with_fee;
 use xcr_contracts::cancellable_sends::sign_cancellable_send;
 use xcr_contracts::cheques::{DigitalCheque, sign_check_cash};
 use xcr_contracts::cosigner_cancel::{CopilotChange, sign_copilot_register};
-use xcr_contracts::credscript::{CredOp, CredScript, encode_witness_stack, sign_script_vault_lock};
+use xcr_contracts::credscript::{
+    CredOp, CredScript, sign_script_vault_lock, try_encode_witness_stack,
+};
 use xcr_contracts::deeds::sign_deed_issue;
 use xcr_contracts::deposit_filter::sign_deposit_filter;
 use xcr_contracts::drops::sign_drop_create;
@@ -453,18 +455,21 @@ fn account(w: &World) -> Result<String, String> {
             .ok_or_else(|| format!("ops.{m} stealth_derive"))?;
     let one_time = derived.one_time_address;
     let mut stealth_state = LedgerState::new();
-    stealth_state.add_stealth_utxo_mem(
+    if !stealth_state.add_stealth_utxo_mem(
         one_time,
         Amount::from_bits(2 * xcr_primitives::BITS_PER_CREDIT),
         true,
-    );
+    ) {
+        return Err(format!("ops.{m} stealth_seed"));
+    }
     let claimant = account_keypair(&BOB);
     let claimant_account = claimant.address();
+    let _ = spend_pub;
     let claim = NodeRpcRequest::ClaimStealthUtxo {
         one_time_address: one_time,
         claimant_account,
         claimant_pubkey: claimant.public_key(),
-        spend_pub,
+        spend_pub: [0u8; 32],
         stealth_tweak,
         claim_signature: stealth
             .sign_claim(&chain, &one_time, &claimant_account, &stealth_tweak)
@@ -2103,8 +2108,11 @@ fn script_ops(w: &mut World) -> Result<String, String> {
         .ok_or_else(|| format!("ops.{m} chip_below_min_fee"))?;
     let spend = NodeRpcRequest::SpendScriptVault {
         vault_id,
-        script_bytes: script.to_bytes(),
-        witness_bytes: encode_witness_stack(&[]),
+        script_bytes: script
+            .try_to_bytes()
+            .map_err(|e| format!("ops.{m} script encode: {e}"))?,
+        witness_bytes: try_encode_witness_stack(&[])
+            .map_err(|e| format!("ops.{m} witness encode: {e}"))?,
         payouts: vec![(w.bob, spend_payout)],
     };
     let out = script_vaults::spend(&w.chain, &spend, &w.state, &w.ctx);

@@ -65,7 +65,7 @@ use xcr_contracts::consensus_tx::{
     BuilderTip, CONSENSUS_TX_VERSION_V1, ConsensusTx, consensus_chain_id_hash, opcodes,
 };
 use xcr_contracts::credscript::{
-    CredOp, CredScript, CredWitnessItem, encode_witness_stack, sign_script_vault_lock,
+    CredOp, CredScript, CredWitnessItem, sign_script_vault_lock, try_encode_witness_stack,
 };
 use xcr_contracts::cross_shard::{
     CrossShardReceipt, build_cross_shard_receipt_proof, compute_outbound_receipts_root,
@@ -496,8 +496,8 @@ fn credscript_covenants_evaluate_all_stage2_opcodes_and_reject_violations() {
      -> Outcome {
         let req = NodeRpcRequest::SpendScriptVault {
             vault_id: vid,
-            script_bytes: script.to_bytes(),
-            witness_bytes: encode_witness_stack(witness),
+            script_bytes: script.try_to_bytes().unwrap(),
+            witness_bytes: try_encode_witness_stack(witness).unwrap(),
             payouts,
         };
         crate::execute(&chain, &req, state, &ctx).unwrap()

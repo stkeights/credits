@@ -1037,7 +1037,7 @@ impl LedgerState {
 
     pub fn add_legacy_leaves(&self, tree: &mut RadixMerkleSet) {
         for (owner, state) in &self.legacy_states {
-            tree.insert(legacy_leaf_hash(owner, state));
+            let _ = tree.try_insert(legacy_leaf_hash(owner, state));
         }
     }
 
@@ -1406,7 +1406,7 @@ impl LedgerState {
 
     pub fn add_estate_escrow_leaves(&self, tree: &mut RadixMerkleSet) {
         for (owner, escrow) in &self.estate_escrows {
-            tree.insert(estate_escrow_leaf_hash(owner, escrow));
+            let _ = tree.try_insert(estate_escrow_leaf_hash(owner, escrow));
         }
     }
 

@@ -36,7 +36,17 @@
 
 use alloc::vec::Vec;
 use xcr_crypto::{PublicKey, domain_hash, domain_hash_shake256_384};
-use xcr_primitives::{Address, Amount, Hash32, VaultState};
+use xcr_primitives::{Address, Amount, EpochId, Hash32, VaultState};
+
+/// Canonical state-tree leaf committing one `(epoch, tx_id)` entry in
+/// [`crate::LedgerState::finalized_tx_order`] (`S-01`).
+#[inline]
+pub fn finalized_tx_order_leaf_hash(epoch: EpochId, tx_id: &Hash32) -> Hash32 {
+    domain_hash(
+        "XCR.STATE.FINALIZED_TX_ORDER.V1",
+        &[&epoch.0.to_le_bytes(), tx_id.as_bytes()],
+    )
+}
 
 use crate::records::{
     BackupNoteFrontier384, HolderProposalSnapshot, PoolSunsetState, StoredDeed,

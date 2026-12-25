@@ -228,12 +228,14 @@ impl IncomingViewingKey {
         expected_owner: &Digest,
         diversifier: [u8; DIVERSIFIER_BYTES],
     ) -> (Option<Note>, bool) {
+        if let Some(eph_pub) = &out.ephemeral_x25519
+            && !xcr_crypto::is_canonical_high_order_x25519_point(eph_pub)
+        {
+            return (None, false);
+        }
         if !out.pq_view_tag
             && let Some(eph_pub) = &out.ephemeral_x25519
         {
-            if !xcr_crypto::is_canonical_high_order_x25519_point(eph_pub) {
-                return (None, false);
-            }
             let mut x_ss = xcr_crypto::x25519(&self.scan_sk, eph_pub);
             let is_zero = ct_eq_slice(&x_ss, &[0u8; 32]);
             let tag_matches = cheap_kex_view_tag(&x_ss, eph_pub, &out.cm) == out.view_tag;

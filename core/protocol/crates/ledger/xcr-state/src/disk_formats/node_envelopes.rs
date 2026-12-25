@@ -1599,6 +1599,125 @@ pub fn decode_bridge_nullifiers_strict(
     Ok(map)
 }
 
+/// Magic header for epoch-timestamped rolling/prunable DTN bridge nullifiers (`H-30`).
+pub const BRIDGE_NULLIFIER_STORE_MAGIC_V3: [u8; 4] = *b"XBN3";
+/// Fixed V3 record byte length (`32B nullifier || 1B kind || 8B recorded_epoch`).
+pub const BRIDGE_NULLIFIER_RECORD_LEN_V3: usize = 41;
+/// Default retention window (`30 days = 43,200` 1-minute epochs) before old DTN bridge nullifiers
+/// become eligible for rolling eviction so a node never hard-bricks after 16,384 commits (`H-30`).
+pub const BRIDGE_NULLIFIER_RETENTION_EPOCHS: u64 = 43_200;
+
+/// Encodes the epoch-timestamped DTN locality-bridge nullifier map in authenticated `XBN3` format
+/// (`b"XBN3" || count[4] || [hash32 || kind || recorded_epoch_u64]* || mac[32]`, `H-30`).
+pub fn encode_bridge_nullifiers_v3(map: &BTreeMap<Hash32, (u8, u64)>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + map.len() * BRIDGE_NULLIFIER_RECORD_LEN_V3 + 32);
+    out.extend_from_slice(&BRIDGE_NULLIFIER_STORE_MAGIC_V3);
+    out.extend_from_slice(&(map.len() as u32).to_le_bytes());
+    for (hash, &(kind, recorded_epoch)) in map {
+        out.extend_from_slice(hash.as_bytes());
+        out.push(kind);
+        out.extend_from_slice(&recorded_epoch.to_le_bytes());
+    }
+    let mac = domain_hash(BRIDGE_NULLIFIER_MAC_DOMAIN, &[&out]);
+    out.extend_from_slice(mac.as_bytes());
+    out
+}
+
+/// Strictly decodes and MAC-verifies a `dtn_bridge_nullifiers.bin` buffer in `XBN3` (or upgrades
+/// clean legacy `XBN2`/`XBN1` records with `recorded_epoch = 0`, `H-30`), failing closed on any
+/// MAC mismatch, bad magic, count overflow, length mismatch, or unknown `kind` byte.
+pub fn decode_bridge_nullifiers_v3_strict(
+    raw: &[u8],
+) -> Result<BTreeMap<Hash32, (u8, u64)>, DiskFormatError> {
+    if !raw.starts_with(&BRIDGE_NULLIFIER_STORE_MAGIC_V3) {
+        let legacy = decode_bridge_nullifiers_strict(raw)?;
+        return Ok(legacy.into_iter().map(|(h, k)| (h, (k, 0u64))).collect());
+    }
+    let Some(body_len) = raw.len().checked_sub(32) else {
+        return Err(DiskFormatError::InvalidData(
+            "dtn_bridge_nullifiers.bin XBN3 truncated",
+        ));
+    };
+    let (body, mac) = raw.split_at(body_len);
+    if domain_hash(BRIDGE_NULLIFIER_MAC_DOMAIN, &[body]).as_bytes() != mac {
+        return Err(DiskFormatError::InvalidData(
+            "dtn_bridge_nullifiers.bin XBN3 MAC mismatch",
+        ));
+    }
+    if body.len() < 8 {
+        return Err(DiskFormatError::InvalidData(
+            "dtn_bridge_nullifiers.bin XBN3 header truncated",
+        ));
+    }
+    let count = u32::from_le_bytes([body[4], body[5], body[6], body[7]]) as usize;
+    let Some(expected_len) = count
+        .checked_mul(BRIDGE_NULLIFIER_RECORD_LEN_V3)
+        .and_then(|n| n.checked_add(8))
+    else {
+        return Err(DiskFormatError::InvalidData(
+            "dtn_bridge_nullifiers.bin XBN3 length overflow",
+        ));
+    };
+    if count > MAX_BRIDGE_NULLIFIERS || body.len() != expected_len {
+        return Err(DiskFormatError::InvalidData(
+            "dtn_bridge_nullifiers.bin XBN3 count or length mismatch",
+        ));
+    }
+    let mut map = BTreeMap::new();
+    let mut pos = 8usize;
+    for _ in 0..count {
+        let next_pos =
+            pos.checked_add(BRIDGE_NULLIFIER_RECORD_LEN_V3)
+                .ok_or(DiskFormatError::InvalidData(
+                    "dtn_bridge_nullifiers.bin XBN3 offset overflow",
+                ))?;
+        let rec = body.get(pos..next_pos).ok_or(DiskFormatError::InvalidData(
+            "dtn_bridge_nullifiers.bin XBN3 truncated record",
+        ))?;
+        let bytes: [u8; 32] = rec[0..32]
+            .try_into()
+            .map_err(|_| DiskFormatError::InvalidData("invalid bridge nullifier hash"))?;
+        let kind = rec[32];
+        if kind != BRIDGE_NULLIFIER_KIND_SUBMITTED && kind != BRIDGE_NULLIFIER_KIND_DELIVERED {
+            return Err(DiskFormatError::InvalidData(
+                "invalid bridge nullifier kind byte",
+            ));
+        }
+        let recorded_epoch = u64::from_le_bytes(
+            rec[33..41]
+                .try_into()
+                .map_err(|_| DiskFormatError::InvalidData("invalid bridge nullifier epoch"))?,
+        );
+        map.insert(Hash32::from_bytes(bytes), (kind, recorded_epoch));
+        pos = next_pos;
+    }
+    Ok(map)
+}
+
+/// Inserts a DTN bridge nullifier at `current_epoch`, first pruning entries older than
+/// `current_epoch.saturating_sub(retention_epochs)` and, if still at `MAX_BRIDGE_NULLIFIERS`,
+/// deterministically evicting the oldest `(recorded_epoch, hash)` entry so long-lived nodes never
+/// permanently brick DTN commits (`H-30`).
+pub fn prune_and_insert_bridge_nullifier(
+    map: &mut BTreeMap<Hash32, (u8, u64)>,
+    hash: Hash32,
+    kind: u8,
+    current_epoch: u64,
+    retention_epochs: u64,
+) {
+    let cutoff = current_epoch.saturating_sub(retention_epochs);
+    if cutoff > 0 {
+        map.retain(|_, &mut (_, ep)| ep >= cutoff);
+    }
+    while !map.contains_key(&hash) && map.len() >= MAX_BRIDGE_NULLIFIERS {
+        let Some((&oldest_hash, _)) = map.iter().min_by_key(|(h, v)| (v.1, **h)) else {
+            break;
+        };
+        map.remove(&oldest_hash);
+    }
+    map.insert(hash, (kind, current_epoch));
+}
+
 /// Decodes a `dtn_bridge_nullifiers.bin` (`XBN2` or clean legacy `XBN1`) buffer, returning `None`
 /// on any MAC mismatch, bad magic, out-of-range count, length mismatch, or unknown `kind` byte.
 pub fn decode_bridge_nullifiers(raw: &[u8]) -> Option<BTreeMap<Hash32, u8>> {

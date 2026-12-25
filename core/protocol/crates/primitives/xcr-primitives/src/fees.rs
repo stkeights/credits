@@ -465,7 +465,8 @@ impl DynamicFeeController {
 /// 3. `shielded_pool`: STARK shielded-pool spends (`target = 1,536/epoch`, `cap = 3,072`).
 ///
 /// Spamming one room raises only that room's base fee while leaving the other two at micro-fees,
-/// and quiet eras step down smoothly to `1 bit` (`10^-6 XCR`) when `elastic` is enabled.
+/// and quiet eras step down smoothly to [`crate::ELASTIC_FEE_FLOOR_BITS`]
+/// (`1_000_000` bits = `10^-6 XCR`) when `elastic` is enabled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaneFeeMarket {
     pub fast_pay: DynamicFeeController,

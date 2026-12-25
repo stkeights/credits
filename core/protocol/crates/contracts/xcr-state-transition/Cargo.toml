@@ -20,7 +20,7 @@ std = [
     "xcr-stark/std",
     "xcr-stark-circuits/std",
 ]
-release-suite = []
+release-suite = ["xcr-contracts/release-suite", "xcr-crypto/release-suite"]
 
 [dependencies]
 xcr-primitives = { path = "../../primitives/xcr-primitives", default-features = false }
@@ -31,6 +31,10 @@ xcr-wire-protocol = { path = "../../messages/xcr-wire-protocol", default-feature
 xcr-state = { path = "../../ledger/xcr-state", default-features = false }
 xcr-stark = { path = "../../proofs/xcr-stark", default-features = false }
 xcr-stark-circuits = { path = "../../proofs/xcr-stark-circuits", default-features = false }
+
+[dev-dependencies]
+xcr-contracts = { path = "../../contracts/xcr-contracts", default-features = false, features = ["release-suite"] }
+xcr-crypto = { path = "../../crypto/xcr-crypto", default-features = false, features = ["release-suite"] }
 
 [lints]
 workspace = true

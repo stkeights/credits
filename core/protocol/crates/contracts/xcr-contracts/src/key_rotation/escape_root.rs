@@ -411,6 +411,8 @@ pub fn escape_root_replace_digest(
 
 /// Signs replacing this wallet's escape root with `new_escape`'s root. Returns
 /// `(account, old_escape_pubkey, new_root, tx_id, escape_sig_bytes, slot)`.
+/// Volatile FORS counter: tests and release suite only (`K-02`).
+#[cfg(any(test, feature = "release-suite"))]
 pub fn sign_escape_root_replace(
     chain: &ChainDomain,
     master_seed: &[u8; 32],

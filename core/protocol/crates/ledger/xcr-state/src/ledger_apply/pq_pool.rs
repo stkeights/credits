@@ -767,8 +767,9 @@ impl LedgerState {
             .or_default()
             .insert(raw_nf);
         if self.pq_pool_raw_nullifiers.insert(raw_nf) && update_acc {
-            self.state_tree
-                .insert(pq_pool_raw_nullifier_leaf_hash(&raw_nf));
+            let _ = self
+                .state_tree
+                .try_insert(pq_pool_raw_nullifier_leaf_hash(&raw_nf));
         }
         let key = pq_nullifier_key(&raw_nf);
         self.record_era_nullifier_mem(era, key, update_acc);
@@ -815,12 +816,13 @@ impl LedgerState {
             .insert(nf)
             && update_acc
         {
-            self.state_tree
-                .insert(pq_pool_era_nullifier_leaf_hash(era, &nf));
+            let _ = self
+                .state_tree
+                .try_insert(pq_pool_era_nullifier_leaf_hash(era, &nf));
         }
         if self.spent_nullifiers.insert(nf) {
             if update_acc {
-                self.state_tree.insert(null_leaf_hash(&nf));
+                let _ = self.state_tree.try_insert(null_leaf_hash(&nf));
             }
             return true;
         }
@@ -852,8 +854,9 @@ impl LedgerState {
         }
         self.pq_pool_era_retired_at.insert(era, retired_at_epoch);
         if update_acc {
-            self.state_tree
-                .insert(pq_pool_era_retired_at_leaf_hash(era, retired_at_epoch));
+            let _ = self
+                .state_tree
+                .try_insert(pq_pool_era_retired_at_leaf_hash(era, retired_at_epoch));
         }
         true
     }
@@ -1100,7 +1103,7 @@ impl LedgerState {
         let rec_leaf = record.leaf_hash();
         self.retired_era_archives.insert(era, record);
         if update_acc {
-            self.state_tree.insert(rec_leaf);
+            let _ = self.state_tree.try_insert(rec_leaf);
             if record_epoch_mutated {
                 self.epoch_mutated_keys.insert(rec_leaf);
             }
@@ -1219,7 +1222,7 @@ impl LedgerState {
         self.revival_nullifiers.insert(revival_nullifier);
         if update_acc {
             let nf_leaf = revival_nullifier_leaf_hash(&revival_nullifier);
-            self.state_tree.insert(nf_leaf);
+            let _ = self.state_tree.try_insert(nf_leaf);
             self.epoch_mutated_keys.insert(nf_leaf);
         }
 
@@ -1362,7 +1365,7 @@ impl LedgerState {
         self.revival_nullifiers.insert(exit_nullifier);
         if update_acc {
             let nf_leaf = revival_nullifier_leaf_hash(&exit_nullifier);
-            self.state_tree.insert(nf_leaf);
+            let _ = self.state_tree.try_insert(nf_leaf);
             self.epoch_mutated_keys.insert(nf_leaf);
         }
 
@@ -1431,7 +1434,9 @@ impl LedgerState {
         }
         for nf in revival_nullifiers {
             if self.revival_nullifiers.insert(nf.0) && update_acc {
-                self.state_tree.insert(revival_nullifier_leaf_hash(&nf.0));
+                let _ = self
+                    .state_tree
+                    .try_insert(revival_nullifier_leaf_hash(&nf.0));
             }
         }
     }
@@ -1673,21 +1678,26 @@ impl LedgerState {
                         self.state_tree.remove(&pq_recent_root_head_leaf_hash(root));
                         self.state_tree
                             .remove(&pq_recent_root_edge_leaf_hash(root, &n));
-                        self.state_tree.insert(pq_recent_root_head_leaf_hash(&n));
+                        let _ = self
+                            .state_tree
+                            .try_insert(pq_recent_root_head_leaf_hash(&n));
                     }
                     (Some(p), None) => {
                         self.state_tree
                             .remove(&pq_recent_root_edge_leaf_hash(&p, root));
                         self.state_tree.remove(&pq_recent_root_tail_leaf_hash(root));
-                        self.state_tree.insert(pq_recent_root_tail_leaf_hash(&p));
+                        let _ = self
+                            .state_tree
+                            .try_insert(pq_recent_root_tail_leaf_hash(&p));
                     }
                     (Some(p), Some(n)) => {
                         self.state_tree
                             .remove(&pq_recent_root_edge_leaf_hash(&p, root));
                         self.state_tree
                             .remove(&pq_recent_root_edge_leaf_hash(root, &n));
-                        self.state_tree
-                            .insert(pq_recent_root_edge_leaf_hash(&p, &n));
+                        let _ = self
+                            .state_tree
+                            .try_insert(pq_recent_root_edge_leaf_hash(&p, &n));
                     }
                 }
             }
@@ -1708,15 +1718,16 @@ impl LedgerState {
         }
         if newly_frozen {
             if update_acc {
-                self.state_tree
-                    .insert(pq_pool_frozen_era_root_leaf_hash(&root));
+                let _ = self
+                    .state_tree
+                    .try_insert(pq_pool_frozen_era_root_leaf_hash(&root));
             }
             if !newly_inserted {
                 self.remove_from_recent_pq_pool_roots(&root, update_acc);
             }
         }
         if newly_inserted && update_acc {
-            self.state_tree.insert(pq_root_leaf_hash(&root));
+            let _ = self.state_tree.try_insert(pq_root_leaf_hash(&root));
         }
     }
 
@@ -1730,13 +1741,13 @@ impl LedgerState {
     pub fn record_pq_pool_live_root(&mut self, root: Hash32, update_acc: bool) {
         if self.pq_pool_frozen_era_roots.contains(&root) {
             if self.pq_pool_roots.insert(root) && update_acc {
-                self.state_tree.insert(pq_root_leaf_hash(&root));
+                let _ = self.state_tree.try_insert(pq_root_leaf_hash(&root));
             }
             return;
         }
         if self.pq_pool_live_root == Some(root) {
             if self.pq_pool_roots.insert(root) && update_acc {
-                self.state_tree.insert(pq_root_leaf_hash(&root));
+                let _ = self.state_tree.try_insert(pq_root_leaf_hash(&root));
             }
             return;
         }
@@ -1755,10 +1766,12 @@ impl LedgerState {
             }
         }
         if update_acc {
-            self.state_tree.insert(pq_pool_live_root_leaf_hash(&root));
+            let _ = self
+                .state_tree
+                .try_insert(pq_pool_live_root_leaf_hash(&root));
         }
         if self.pq_pool_roots.insert(root) && update_acc {
-            self.state_tree.insert(pq_root_leaf_hash(&root));
+            let _ = self.state_tree.try_insert(pq_root_leaf_hash(&root));
         }
     }
 
@@ -1786,13 +1799,13 @@ impl LedgerState {
     pub fn record_pq_pool_root(&mut self, root: Hash32, update_acc: bool) {
         if self.pq_pool_frozen_era_roots.contains(&root) {
             if self.pq_pool_roots.insert(root) && update_acc {
-                self.state_tree.insert(pq_root_leaf_hash(&root));
+                let _ = self.state_tree.try_insert(pq_root_leaf_hash(&root));
             }
             return;
         }
         if self.pq_pool_recent_roots.contains(&root) {
             if self.pq_pool_roots.insert(root) && update_acc {
-                self.state_tree.insert(pq_root_leaf_hash(&root));
+                let _ = self.state_tree.try_insert(pq_root_leaf_hash(&root));
             }
             return;
         }
@@ -1801,19 +1814,26 @@ impl LedgerState {
         self.pq_pool_recent_roots.push_back(root);
         if update_acc {
             if newly_inserted {
-                self.state_tree.insert(pq_root_leaf_hash(&root));
+                let _ = self.state_tree.try_insert(pq_root_leaf_hash(&root));
             }
             match prev_tail {
                 None => {
-                    self.state_tree.insert(pq_recent_root_head_leaf_hash(&root));
-                    self.state_tree.insert(pq_recent_root_tail_leaf_hash(&root));
+                    let _ = self
+                        .state_tree
+                        .try_insert(pq_recent_root_head_leaf_hash(&root));
+                    let _ = self
+                        .state_tree
+                        .try_insert(pq_recent_root_tail_leaf_hash(&root));
                 }
                 Some(prev) => {
                     self.state_tree
                         .remove(&pq_recent_root_tail_leaf_hash(&prev));
-                    self.state_tree
-                        .insert(pq_recent_root_edge_leaf_hash(&prev, &root));
-                    self.state_tree.insert(pq_recent_root_tail_leaf_hash(&root));
+                    let _ = self
+                        .state_tree
+                        .try_insert(pq_recent_root_edge_leaf_hash(&prev, &root));
+                    let _ = self
+                        .state_tree
+                        .try_insert(pq_recent_root_tail_leaf_hash(&root));
                 }
             }
         }
@@ -1826,7 +1846,9 @@ impl LedgerState {
                         Some(next) => {
                             self.state_tree
                                 .remove(&pq_recent_root_edge_leaf_hash(&evicted, &next));
-                            self.state_tree.insert(pq_recent_root_head_leaf_hash(&next));
+                            let _ = self
+                                .state_tree
+                                .try_insert(pq_recent_root_head_leaf_hash(&next));
                         }
                         None => {
                             self.state_tree
@@ -1937,7 +1959,7 @@ impl LedgerState {
         );
         self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.insert_nullifier_mem(tx_id, update_acc);
-        self.record_finalized_tx(tx_id);
+        self.record_finalized_tx_mem(tx_id, update_acc);
         true
     }
 

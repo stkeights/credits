@@ -678,12 +678,12 @@ pub fn prove_zk_fold_batch_bound(
     let envelope = prove_envelope(
         &air,
         &trace,
-        &StarkParams::DEFAULT,
+        &StarkParams::PQ_128,
         seed,
         DigestMode::Sha3_384,
     )
     .ok()?;
-    let encoded = envelope.encode();
+    let encoded = envelope.try_encode()?;
     if encoded.len() > MAX_ZK_FOLD_STARK_PROOF_BYTES {
         return None;
     }
@@ -693,7 +693,7 @@ pub fn prove_zk_fold_batch_bound(
 /// Fully share-bound verifier companion to [`prove_zk_fold_batch_bound`], enforcing exact
 /// `(worker, signal_bits, release_digest)` transcript binding under [`ZK_FOLD_WORKER_DOMAIN`],
 /// non-zero inputs, `1 <= verified_tx_count <= MAX_ZK_FOLD_STARK_STEPS`, proof byte cap,
-/// Suite `0x02` ([`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`]), and [`StarkParams::DEFAULT`].
+/// Suite `0x02` ([`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`]), and [`StarkParams::PQ_128`] (`Z-06`).
 #[must_use]
 pub fn verify_zk_fold_batch_bound(
     statement: &ZkFoldBatchStatement,
@@ -715,7 +715,7 @@ pub fn verify_zk_fold_batch_bound(
     verify_envelope_with_expected_suite(
         &air,
         &envelope,
-        &StarkParams::DEFAULT,
+        &StarkParams::PQ_128,
         PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
     )
     .is_ok()

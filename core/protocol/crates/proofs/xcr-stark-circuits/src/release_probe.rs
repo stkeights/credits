@@ -254,8 +254,8 @@ fn pool() -> Result<String, String> {
         "stark.pool the view tag was not stable, or ignored its input",
     )?;
     yes(
-        enc.view_tag == 0,
-        "stark.pool create_note filled the reserved cheap-KEX view_tag before activation",
+        enc.pq_view_tag && enc.ephemeral_x25519.is_none(),
+        "stark.pool create_note did not emit V3 PQ view_tag on untagged address",
     )?;
     let _ = enc;
     Ok("stark.pool note=max_accept note=over_refuse decrypt=both_sides tree=accept tampered=refuse era=boundary view_tag=reserved".to_owned())
@@ -348,7 +348,7 @@ fn bare_tx(outputs: Vec<EncryptedNote>, fee: u64) -> PoolTx {
         root: [Fp::ZERO; 4],
         era: 0,
         pool_shard_id: 0,
-        proof_suite_id: xcr_stark::PROOF_SUITE_GOLDILOCKS_SHA256_V1,
+        proof_suite_id: xcr_stark::PROOF_SUITE_GOLDILOCKS_SHA3_384_V1,
         asset_id: Hash32::ZERO,
         nullifiers: Vec::new(),
         outputs,
@@ -357,7 +357,23 @@ fn bare_tx(outputs: Vec<EncryptedNote>, fee: u64) -> PoolTx {
         withdrawal: None,
         legacy_sweep: None,
         proof: empty_proof(),
-        proof_384: None,
+        proof_384: Some(empty_proof_384()),
+    }
+}
+
+fn empty_proof_384() -> xcr_stark::StarkProof384 {
+    xcr_stark::StarkProof384 {
+        trace_root: [0u8; 48],
+        composition_root: [0u8; 48],
+        ood_trace: Vec::new(),
+        ood_trace_next: Vec::new(),
+        ood_composition: Vec::new(),
+        fri_roots: Vec::new(),
+        fri_remainder: Vec::new(),
+        pow_nonce: 0,
+        trace: Default::default(),
+        composition: Default::default(),
+        fri: Vec::new(),
     }
 }
 
@@ -532,10 +548,19 @@ fn holder_and_clean() -> Result<String, String> {
         "stark.clean_origin depth 0 was not a bad statement",
     )?;
     yes(
-        matches!(
-            verify_clean_origin(&clean, &CleanOriginProof::new_sha256(1, empty_proof())),
-            Err(VerifyError::Malformed)
-        ),
+        verify_clean_origin(&clean, &CleanOriginProof::new_sha256(1, empty_proof()))
+            == Err(VerifyError::BadStatement)
+            && matches!(
+                verify_clean_origin(
+                    &clean,
+                    &CleanOriginProof {
+                        tree_depth: 1,
+                        stark_proof: empty_proof(),
+                        stark_proof_384: Some(empty_proof_384()),
+                    },
+                ),
+                Err(VerifyError::Malformed)
+            ),
         "stark.clean_origin an empty proof at depth 1 was not malformed",
     )?;
     yes(

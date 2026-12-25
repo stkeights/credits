@@ -108,7 +108,8 @@ pub use backend::{
 };
 pub use blake2b::{Blake2b, Blake2bError, blake2b_512, blake2b_into, try_blake2b_into};
 pub use chacha20poly1305::{
-    CHACHA20_NONCE_LEN, POLY1305_TAG_LEN, XCHACHA20_NONCE_LEN, hchacha20, xchacha20_open_in_place,
+    CHACHA20_NONCE_LEN, POLY1305_TAG_LEN, XCHACHA20_NONCE_LEN, hchacha20, try_chacha20_xor,
+    try_seal_in_place, try_xchacha20_seal_in_place, xchacha20_open_in_place,
     xchacha20_seal_in_place,
 };
 pub use constant_time::ct_eq_slice;
@@ -289,6 +290,7 @@ pub use wots_merkle::{
 };
 pub use x25519::{
     X25519_LOW_ORDER_POINTS, is_canonical_high_order_x25519_point, x25519, x25519_basepoint,
+    x25519_checked,
 };
 pub use xmss_hypertree::{
     EphemeralHypertreeLeafStore, XMSS_BFT_STEPS_PER_ROUND, XMSS_HYPERTREE_DEFAULT_HEIGHT,

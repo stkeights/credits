@@ -119,14 +119,22 @@ pub fn sync_item_covered_by_digest(item: &SyncItem) -> bool {
     }
 }
 
+/// Fallible `XCR.NODE.SNAPSHOT_ITEMS.V1` digest over `items` in stream order, failing closed if
+/// any item fails canonical wire encoding.
+pub fn try_compute_sync_items_digest(
+    items: &[SyncItem],
+) -> Result<Hash32, xcr_codec::wire::WireError> {
+    let mut acc = StreamingSyncDigest::new();
+    for item in items {
+        acc.try_add(item)?;
+    }
+    acc.try_finish()
+}
+
 /// Computes the canonical `XCR.NODE.SNAPSHOT_ITEMS.V1` digest over `items` in stream order.
 #[must_use]
 pub fn compute_sync_items_digest(items: &[SyncItem]) -> Hash32 {
-    let mut acc = StreamingSyncDigest::new();
-    for item in items {
-        acc.add(item);
-    }
-    acc.finish()
+    try_compute_sync_items_digest(items).unwrap_or(Hash32::ZERO)
 }
 
 /// Computes the canonical V1 attested snapshot root over `(ledger_root, items_digest)`.
@@ -181,10 +189,12 @@ pub fn paginate_mtu_sync_items(
     paginate_sync_items(items, max_chunk_bytes.clamp(1, MAX_SYNC_PAGE_BYTES))
 }
 
-/// Computes the canonical leaf digest for snapshot page `page_index` (`u64`, `S4-05`), committing
-/// to the page index and every item in stream order under `XCR.SYNC.SNAPSHOT_MANIFEST.V1`.
-#[must_use]
-pub fn sync_page_leaf_digest(page_index: u64, items: &[SyncItem]) -> Hash32 {
+/// Fallible canonical leaf digest for snapshot page `page_index` (`u64`, `S4-05`), failing closed
+/// if any item fails canonical wire encoding instead of colliding at [`Hash32::ZERO`].
+pub fn try_sync_page_leaf_digest(
+    page_index: u64,
+    items: &[SyncItem],
+) -> Result<Hash32, xcr_codec::wire::WireError> {
     let mut hasher = Sha256::new();
     let domain_len = u32::try_from(SNAPSHOT_MANIFEST_V1_DOMAIN.len()).unwrap_or(u32::MAX);
     hasher.update(&domain_len.to_le_bytes());
@@ -195,13 +205,18 @@ pub fn sync_page_leaf_digest(page_index: u64, items: &[SyncItem]) -> Hash32 {
     let mut scratch = Vec::new();
     for item in items {
         scratch.clear();
-        if item.try_encode_into(&mut scratch).is_err() {
-            return Hash32::ZERO;
-        }
+        item.try_encode_into(&mut scratch)?;
         hasher.update(&(scratch.len() as u64).to_le_bytes());
         hasher.update(&scratch);
     }
-    Hash32(hasher.finalize())
+    Ok(Hash32(hasher.finalize()))
+}
+
+/// Computes the canonical leaf digest for snapshot page `page_index` (`u64`, `S4-05`), committing
+/// to the page index and every item in stream order under `XCR.SYNC.SNAPSHOT_MANIFEST.V1`.
+#[must_use]
+pub fn sync_page_leaf_digest(page_index: u64, items: &[SyncItem]) -> Hash32 {
+    try_sync_page_leaf_digest(page_index, items).unwrap_or(Hash32::ZERO)
 }
 
 fn sync_page_merkle_node(left: &Hash32, right: &Hash32) -> Hash32 {
@@ -259,6 +274,17 @@ impl StreamingPageMerkleAccumulator {
         self.count = self.count.saturating_add(1);
     }
 
+    /// Fallibly pushes one page's items directly via [`try_sync_page_leaf_digest`].
+    pub fn try_push_page(
+        &mut self,
+        page_index: u64,
+        items: &[SyncItem],
+    ) -> Result<(), xcr_codec::wire::WireError> {
+        let leaf = try_sync_page_leaf_digest(page_index, items)?;
+        self.push_page_leaf(leaf);
+        Ok(())
+    }
+
     /// Pushes one page's items directly via [`sync_page_leaf_digest`].
     pub fn push_page(&mut self, page_index: u64, items: &[SyncItem]) {
         self.push_page_leaf(sync_page_leaf_digest(page_index, items));
@@ -281,6 +307,17 @@ impl StreamingPageMerkleAccumulator {
     }
 }
 
+/// Fallibly computes the canonical `snapshot_pages_root: Hash32` across ordered `pages` (`S4-05`).
+pub fn try_compute_snapshot_pages_root(
+    pages: &[&[SyncItem]],
+) -> Result<Hash32, xcr_codec::wire::WireError> {
+    let mut acc = StreamingPageMerkleAccumulator::new();
+    for (idx, page) in pages.iter().enumerate() {
+        acc.try_push_page(idx as u64, page)?;
+    }
+    Ok(acc.root())
+}
+
 /// Computes the canonical `snapshot_pages_root: Hash32` across ordered `pages` (`S4-05`).
 #[must_use]
 pub fn compute_snapshot_pages_root(pages: &[&[SyncItem]]) -> Hash32 {
@@ -295,7 +332,7 @@ pub fn compute_snapshot_pages_root(pages: &[&[SyncItem]]) -> Hash32 {
 struct StreamingSyncDigest {
     hasher: Sha256,
     scratch: Vec<u8>,
-    encode_failed: bool,
+    encode_err: Option<xcr_codec::wire::WireError>,
 }
 
 impl StreamingSyncDigest {
@@ -307,29 +344,33 @@ impl StreamingSyncDigest {
         Self {
             hasher,
             scratch: Vec::new(),
-            encode_failed: false,
+            encode_err: None,
         }
     }
 
-    fn add(&mut self, item: &SyncItem) {
-        if self.encode_failed || !sync_item_covered_by_digest(item) {
-            return;
+    fn try_add(&mut self, item: &SyncItem) -> Result<(), xcr_codec::wire::WireError> {
+        if let Some(err) = self.encode_err {
+            return Err(err);
+        }
+        if !sync_item_covered_by_digest(item) {
+            return Ok(());
         }
         self.scratch.clear();
-        if item.try_encode_into(&mut self.scratch).is_err() {
-            self.encode_failed = true;
-            return;
+        if let Err(err) = item.try_encode_into(&mut self.scratch) {
+            self.encode_err = Some(err);
+            return Err(err);
         }
         let len_le = (self.scratch.len() as u64).to_le_bytes();
         self.hasher.update(&len_le);
         self.hasher.update(&self.scratch);
+        Ok(())
     }
 
-    fn finish(self) -> Hash32 {
-        if self.encode_failed {
-            return Hash32::ZERO;
+    fn try_finish(self) -> Result<Hash32, xcr_codec::wire::WireError> {
+        if let Some(err) = self.encode_err {
+            return Err(err);
         }
-        Hash32(self.hasher.finalize())
+        Ok(Hash32(self.hasher.finalize()))
     }
 }
 
@@ -643,10 +684,14 @@ impl WanSyncMachine {
             Err(abort) => return Some(abort),
         };
 
-        self.pages_merkle.push_page(page, &items);
+        if self.pages_merkle.try_push_page(page, &items).is_err() {
+            return Some(self.abort(SyncAbortReason::InvalidSnapshotHeader));
+        }
         self.snapshot_pages_root = self.pages_merkle.root();
         for item in items {
-            self.digest.add(&item);
+            if self.digest.try_add(&item).is_err() {
+                return Some(self.abort(SyncAbortReason::InvalidSnapshotHeader));
+            }
             self.received_items.push(item);
         }
         self.advance_after_chunk(target, total_pages, chunk_bytes, now_ms)
@@ -669,10 +714,14 @@ impl WanSyncMachine {
             Err(abort) => return Some(abort),
         };
 
-        self.pages_merkle.push_page(page, items);
+        if self.pages_merkle.try_push_page(page, items).is_err() {
+            return Some(self.abort(SyncAbortReason::InvalidSnapshotHeader));
+        }
         self.snapshot_pages_root = self.pages_merkle.root();
         for item in items {
-            self.digest.add(item);
+            if self.digest.try_add(item).is_err() {
+                return Some(self.abort(SyncAbortReason::InvalidSnapshotHeader));
+            }
         }
         self.advance_after_chunk(target, total_pages, chunk_bytes, now_ms)
     }
@@ -850,7 +899,11 @@ impl WanSyncMachine {
                 got: got_root,
             });
         }
-        let finished = core::mem::replace(&mut self.digest, StreamingSyncDigest::new()).finish();
+        let Ok(finished) =
+            core::mem::replace(&mut self.digest, StreamingSyncDigest::new()).try_finish()
+        else {
+            return self.abort(SyncAbortReason::InvalidSnapshotHeader);
+        };
         if !ct_eq_slice(finished.as_bytes(), target.expected_items_digest.as_bytes()) {
             return self.abort(SyncAbortReason::ItemsDigestMismatch {
                 expected: target.expected_items_digest,

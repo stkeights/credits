@@ -94,6 +94,13 @@ impl LedgerState {
         if !fee_burned.is_zero() && !self.can_burn(epoch, fee_burned) {
             return false;
         }
+        // `S-06`: Verify recipient stealth UTXO addition cannot overflow BEFORE mutating sender.
+        if !stealth_amount.is_zero()
+            && let Some(existing) = self.stealth_utxos.get(&recipient_stealth)
+            && existing.checked_add(stealth_amount).is_none()
+        {
+            return false;
+        }
         if let Some(sp) = self.accounts.get_mut(&sender) {
             let old_bal = sp.state.balance;
             let old_touched = sp.state.last_touched_epoch;
@@ -123,8 +130,10 @@ impl LedgerState {
                 self.refresh_finalized_legacy_indices(sender);
             }
         }
-        if !stealth_amount.is_zero() {
-            self.add_stealth_utxo_mem(recipient_stealth, stealth_amount, update_acc);
+        if !stealth_amount.is_zero()
+            && !self.add_stealth_utxo_mem(recipient_stealth, stealth_amount, update_acc)
+        {
+            return false;
         }
         if !fee_burned.is_zero() && !self.apply_burn(epoch, fee_burned) {
             unreachable!("burn preconditions were verified before mutation");
@@ -147,7 +156,7 @@ impl LedgerState {
             // reached: nodes apply a payment at different moments.
             self.touch_legacy_activity_mem(&sender, epoch.0, update_acc);
         }
-        self.record_finalized_tx_at(tx_id, epoch);
+        self.record_finalized_tx_at_mem(tx_id, epoch, update_acc);
         true
     }
 
@@ -344,7 +353,31 @@ impl LedgerState {
                 .saturating_add(1)
                 .is_multiple_of(crate::archival::DAILY_ARCHIVAL_INTERVAL)
             {
-                let _ = self.prune_superseded_fast_tx_ids(crate::archival::MAX_RECENT_FAST_TX_IDS);
+                let _ = self.prune_superseded_fast_tx_ids_mem(
+                    crate::archival::MAX_RECENT_FAST_TX_IDS,
+                    update_acc,
+                );
+                // `H-09`: Deterministic bounded daily pruning of inactive dust `miner_balances`
+                // whenever `miner_balances` exceeds `MAX_HOT_MINER_BALANCES`, routing swept dust
+                // into `dust_swept_bits` (which drips into the Security Endurance Pool) with zero
+                // supply loss.
+                let (_, swept_miner_bits) = self.prune_inactive_miner_balances(
+                    Self::MAX_HOT_MINER_BALANCES,
+                    Amount::from_bits(crate::archival::DUST_ACCOUNT_THRESHOLD_BITS),
+                    Self::MAX_DAILY_MINER_PRUNE,
+                    update_acc,
+                );
+                if swept_miner_bits > 0 {
+                    let prev_dust = self.dust_swept_bits;
+                    self.dust_swept_bits = prev_dust.saturating_add(swept_miner_bits);
+                    if update_acc && self.dust_swept_bits != prev_dust {
+                        let old_leaf = (prev_dust > 0)
+                            .then(|| crate::archival::dust_swept_leaf_hash(prev_dust));
+                        let new_leaf =
+                            Some(crate::archival::dust_swept_leaf_hash(self.dust_swept_bits));
+                        self.state_tree.replace(old_leaf.as_ref(), new_leaf);
+                    }
+                }
             }
         }
         true
@@ -522,10 +555,23 @@ impl LedgerState {
         self.lane_fee_market = next;
     }
 
-    pub(super) fn apply_restore_finalized_tx_order(&mut self, entries: Vec<(EpochId, Hash32)>) {
+    pub(super) fn apply_restore_finalized_tx_order(
+        &mut self,
+        entries: Vec<(EpochId, Hash32)>,
+        update_acc: bool,
+    ) {
         for (epoch, tx_id) in entries {
+            if tx_id == crate::snapshot::SNAPSHOT_NO_ANCHOR_TX_ID {
+                continue;
+            }
             self.finalized_txs.insert(tx_id);
-            self.finalized_tx_order.insert((epoch, tx_id));
+            if self.finalized_tx_order.insert((epoch, tx_id)) && update_acc {
+                let _ =
+                    self.state_tree
+                        .try_insert(crate::state_leaves::finalized_tx_order_leaf_hash(
+                            epoch, &tx_id,
+                        ));
+            }
         }
     }
 }

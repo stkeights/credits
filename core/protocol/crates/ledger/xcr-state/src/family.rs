@@ -113,7 +113,7 @@ impl LedgerState {
                         .replace(old_leaf.as_ref(), Some(limits_leaf_hash(&limits)));
                 }
                 self.insert_nullifier_mem(tx_id, update_acc);
-                self.record_finalized_tx(tx_id);
+                self.record_finalized_tx_mem(tx_id, update_acc);
             }
             WalRecord::LimitedKeySpendNote(s) => {
                 let notes = self.limited_key_spends.entry(s.session_id).or_default();
@@ -130,7 +130,7 @@ impl LedgerState {
     /// Adds the limited-key cap records to a full recomputation of the state root.
     pub fn add_family_leaves(&self, tree: &mut RadixMerkleSet) {
         for l in self.limited_key_limits.values() {
-            tree.insert(limits_leaf_hash(l));
+            let _ = tree.try_insert(limits_leaf_hash(l));
         }
     }
 

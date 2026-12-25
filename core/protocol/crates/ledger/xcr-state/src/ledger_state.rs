@@ -797,24 +797,47 @@ impl LedgerState {
     /// duplicate into `finalized_txs` / `finalized_tx_order` (`DA-P3-3`).
     #[inline]
     pub fn record_finalized_tx(&mut self, tx_id: Hash32) {
-        if self.spent_nullifiers.contains(&tx_id) {
-            return;
-        }
+        self.record_finalized_tx_mem(tx_id, true);
+    }
+
+    /// Records `tx_id` as finalized at the current epoch, updating `state_tree` iff `update_acc`
+    /// is true (`S-01` / undo-safe dry-run validation).
+    #[inline]
+    pub(crate) fn record_finalized_tx_mem(&mut self, tx_id: Hash32, update_acc: bool) {
         let epoch = self.seal_clock.map_or(self.latest_epoch, |c| c.epoch);
-        if self.finalized_txs.insert(tx_id) {
-            self.finalized_tx_order.insert((epoch, tx_id));
-        }
+        self.record_finalized_tx_at_mem(tx_id, epoch, update_acc);
     }
 
     /// Records `tx_id` as finalized at an explicit `epoch` (skipping entries already covered by
     /// [`Self::spent_nullifiers`], `DA-P3-3`).
     #[inline]
     pub fn record_finalized_tx_at(&mut self, tx_id: Hash32, epoch: EpochId) {
-        if self.spent_nullifiers.contains(&tx_id) {
+        self.record_finalized_tx_at_mem(tx_id, epoch, true);
+    }
+
+    /// Records `tx_id` as finalized at `epoch`, committing `(epoch, tx_id)` into `state_tree`
+    /// when `update_acc` is true (`S-01`). Skips [`crate::snapshot::SNAPSHOT_NO_ANCHOR_TX_ID`].
+    #[inline]
+    pub(crate) fn record_finalized_tx_at_mem(
+        &mut self,
+        tx_id: Hash32,
+        epoch: EpochId,
+        update_acc: bool,
+    ) {
+        if tx_id == crate::snapshot::SNAPSHOT_NO_ANCHOR_TX_ID
+            || self.spent_nullifiers.contains(&tx_id)
+        {
             return;
         }
-        if self.finalized_txs.insert(tx_id) {
-            self.finalized_tx_order.insert((epoch, tx_id));
+        if self.finalized_txs.insert(tx_id)
+            && self.finalized_tx_order.insert((epoch, tx_id))
+            && update_acc
+        {
+            let _ = self
+                .state_tree
+                .try_insert(crate::state_leaves::finalized_tx_order_leaf_hash(
+                    epoch, &tx_id,
+                ));
         }
     }
 
@@ -823,6 +846,15 @@ impl LedgerState {
     /// 1,000 years while preserving consensus replay protection (`spent_nullifiers`, account
     /// nonces, and the active epoch TTL window, `[C-06]` / `[S2-HIGH-1]`).
     pub fn prune_finalized_txs_before(&mut self, cutoff_epoch: EpochId) -> usize {
+        self.prune_finalized_txs_before_mem(cutoff_epoch, true)
+    }
+
+    /// Like [`Self::prune_finalized_txs_before`], keeping `state_tree` synchronized (`S-01`).
+    pub(crate) fn prune_finalized_txs_before_mem(
+        &mut self,
+        cutoff_epoch: EpochId,
+        update_acc: bool,
+    ) -> usize {
         let expired: Vec<(EpochId, Hash32)> = self
             .finalized_tx_order
             .iter()
@@ -831,7 +863,12 @@ impl LedgerState {
             .collect();
         let mut pruned = 0usize;
         for (ep, tx_id) in expired {
-            self.finalized_tx_order.remove(&(ep, tx_id));
+            if self.finalized_tx_order.remove(&(ep, tx_id)) && update_acc {
+                self.state_tree
+                    .remove(&crate::state_leaves::finalized_tx_order_leaf_hash(
+                        ep, &tx_id,
+                    ));
+            }
             if !self.spent_nullifiers.contains(&tx_id) && self.finalized_txs.remove(&tx_id) {
                 pruned += 1;
             }
@@ -1299,7 +1336,37 @@ impl LedgerState {
         before - self.miner_balances.len()
     }
 
-    /// Bounded RAM-capping eviction for [`Self::miner_balances`] (`S2-3.1`): when
+    /// Default hot cap for `miner_balances` before daily bounded inactive-dust pruning runs (`H-09`).
+    pub const MAX_HOT_MINER_BALANCES: usize = 65_536;
+    /// Maximum inactive dust miner balances swept per daily epoch cadence (`H-09`).
+    pub const MAX_DAILY_MINER_PRUNE: usize = 4_096;
+
+    /// Read-only deterministic preview of the exact victims [`Self::prune_inactive_miner_balances`]
+    /// will evict, used by [`crate::LedgerUndoLog`] for exact `O(k)` rollback (`H-09`).
+    pub fn preview_prune_inactive_miner_balances(
+        &self,
+        max_retained: usize,
+        dust_threshold: Amount,
+        max_evict_per_call: usize,
+    ) -> Vec<(Address, Amount)> {
+        if max_evict_per_call == 0 || self.miner_balances.len() <= max_retained {
+            return Vec::new();
+        }
+        let target = (self.miner_balances.len() - max_retained).min(max_evict_per_call);
+        let scan_cap = target.saturating_mul(8).max(1_024);
+        let mut victims = Vec::with_capacity(target);
+        for (&addr, &amt) in self.miner_balances.iter().take(scan_cap) {
+            if amt.is_zero() || (amt < dust_threshold && !self.accounts.contains_key(&addr)) {
+                victims.push((addr, amt));
+                if victims.len() >= target {
+                    break;
+                }
+            }
+        }
+        victims
+    }
+
+    /// Bounded RAM-capping eviction for [`Self::miner_balances`] (`S2-3.1`, `H-09`): when
     /// `miner_balances.len() > max_retained`, evicts at most `max_evict_per_call` inactive
     /// entries whose balance is zero or strictly below `dust_threshold` and absent from hot
     /// `accounts` (bounded scan of at most `max_evict_per_call * 8` entries per seal so a 60s
@@ -1312,19 +1379,13 @@ impl LedgerState {
         max_evict_per_call: usize,
         update_acc: bool,
     ) -> (usize, u128) {
-        if max_evict_per_call == 0 || self.miner_balances.len() <= max_retained {
+        let victims = self.preview_prune_inactive_miner_balances(
+            max_retained,
+            dust_threshold,
+            max_evict_per_call,
+        );
+        if victims.is_empty() {
             return (0, 0);
-        }
-        let target = (self.miner_balances.len() - max_retained).min(max_evict_per_call);
-        let scan_cap = target.saturating_mul(8).max(1_024);
-        let mut victims = Vec::with_capacity(target);
-        for (&addr, &amt) in self.miner_balances.iter().take(scan_cap) {
-            if amt.is_zero() || (amt < dust_threshold && !self.accounts.contains_key(&addr)) {
-                victims.push((addr, amt));
-                if victims.len() >= target {
-                    break;
-                }
-            }
         }
         let mut swept_bits = 0u128;
         for (addr, amt) in &victims {

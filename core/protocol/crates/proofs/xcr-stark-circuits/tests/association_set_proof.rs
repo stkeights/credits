@@ -665,8 +665,9 @@ fn pool_innocence_pq128_roundtrips_and_rejects_suite_downgrade() {
         Ok(())
     );
 
-    // Suite 0x01 PoI on the PQ-128 tx MUST be rejected by suite-pinned `verify_pool_innocence_pq128`:
-    let poi_sha256 = prove_pool_innocence(
+    // `prove_pool_innocence` defaults to PQ-128 suite 0x02 (`Z-02`), and any suite 0x01
+    // downgrade MUST be rejected by both `verify_pool_innocence` and `verify_pool_innocence_pq128`:
+    let poi_default = prove_pool_innocence(
         &CHAIN,
         &tx_pq128,
         std::slice::from_ref(&inp),
@@ -675,8 +676,15 @@ fn pool_innocence_pq128_roundtrips_and_rejects_suite_downgrade() {
         [0xe7; 32],
     )
     .unwrap();
-    assert!(verify_pool_innocence(&CHAIN, &tx_pq128, &poi_sha256, clean.roots()).is_ok());
-    assert!(verify_pool_innocence_pq128(&CHAIN, &tx_pq128, &poi_sha256, clean.roots()).is_err());
+    assert!(verify_pool_innocence(&CHAIN, &tx_pq128, &poi_default, clean.roots()).is_ok());
+    assert!(verify_pool_innocence_pq128(&CHAIN, &tx_pq128, &poi_default, clean.roots()).is_ok());
+
+    let mut poi_downgraded = poi_default;
+    poi_downgraded.proofs[0].1.stark_proof_384 = None;
+    assert!(verify_pool_innocence(&CHAIN, &tx_pq128, &poi_downgraded, clean.roots()).is_err());
+    assert!(
+        verify_pool_innocence_pq128(&CHAIN, &tx_pq128, &poi_downgraded, clean.roots()).is_err()
+    );
 }
 
 #[test]

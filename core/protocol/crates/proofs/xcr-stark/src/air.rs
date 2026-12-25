@@ -67,6 +67,17 @@ pub trait Air: crate::__sealed::Sealed + Sync {
         Vec::new()
     }
 
+    /// Zero-allocation upper bound / exact length of the longest periodic column returned by
+    /// [`Self::periodic_columns`], allowing the verifier to check Proof-of-Work before allocating
+    /// periodic column buffers (`Z-05`).
+    fn longest_periodic_column_len(&self) -> usize {
+        self.periodic_columns()
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Writes each constraint's value for one step into `out` (zero when satisfied).
     fn evaluate<E: FieldElement>(&self, current: &[E], next: &[E], periodic: &[E], out: &mut [E]);
 

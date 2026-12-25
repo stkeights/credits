@@ -343,7 +343,7 @@ pub fn spend_with_oracle_price(
 mod state_07_tests {
     use super::*;
     use xcr_consensus::{NetworkProfile, RuleSchedule};
-    use xcr_contracts::credscript::{CredOp, encode_witness_stack, sign_script_vault_lock};
+    use xcr_contracts::credscript::{CredOp, sign_script_vault_lock, try_encode_witness_stack};
     use xcr_contracts::keys::account_keypair;
     use xcr_primitives::{AccountState, EpochId};
 
@@ -400,8 +400,8 @@ mod state_07_tests {
         // Attempt to siphon 9.999999 XCR to attacker while paying 1 bit to bob as payouts[0]:
         let siphon_req = NodeRpcRequest::SpendScriptVault {
             vault_id,
-            script_bytes: script.to_bytes(),
-            witness_bytes: encode_witness_stack(&[]),
+            script_bytes: script.try_to_bytes().unwrap(),
+            witness_bytes: try_encode_witness_stack(&[]).unwrap(),
             payouts: vec![
                 (bob.address(), Amount::from_bits(1)),
                 (
@@ -423,8 +423,8 @@ mod state_07_tests {
         // Paying all minus `ctx.min_fee` to bob succeeds.
         let valid_req = NodeRpcRequest::SpendScriptVault {
             vault_id,
-            script_bytes: script.to_bytes(),
-            witness_bytes: encode_witness_stack(&[]),
+            script_bytes: script.try_to_bytes().unwrap(),
+            witness_bytes: try_encode_witness_stack(&[]).unwrap(),
             payouts: vec![(bob.address(), amt.checked_sub(ctx.min_fee).unwrap())],
         };
         assert!(matches!(
@@ -489,10 +489,11 @@ mod state_07_tests {
         let flat_sig = xcr_contracts::keys::sign_self_contained(&mut alice, flat_digest.as_bytes());
         let flat_req = NodeRpcRequest::SpendScriptVault {
             vault_id,
-            script_bytes: script.to_bytes(),
-            witness_bytes: encode_witness_stack(&[
+            script_bytes: script.try_to_bytes().unwrap(),
+            witness_bytes: try_encode_witness_stack(&[
                 xcr_contracts::credscript::CredWitnessItem::SignatureBytes(flat_sig),
-            ]),
+            ])
+            .unwrap(),
             payouts: flat_payouts,
         };
         let req_weight_fee = crate::weight_min_fee(&flat_req, &ctx);
@@ -521,10 +522,11 @@ mod state_07_tests {
             xcr_contracts::keys::sign_self_contained(&mut alice, weighted_digest.as_bytes());
         let weighted_req = NodeRpcRequest::SpendScriptVault {
             vault_id,
-            script_bytes: script.to_bytes(),
-            witness_bytes: encode_witness_stack(&[
+            script_bytes: script.try_to_bytes().unwrap(),
+            witness_bytes: try_encode_witness_stack(&[
                 xcr_contracts::credscript::CredWitnessItem::SignatureBytes(weighted_sig),
-            ]),
+            ])
+            .unwrap(),
             payouts: weighted_payouts,
         };
         assert!(matches!(
@@ -615,8 +617,8 @@ mod state_07_tests {
         }
         let spend_req = NodeRpcRequest::SpendScriptVault {
             vault_id,
-            script_bytes: script.to_bytes(),
-            witness_bytes: encode_witness_stack(&[]),
+            script_bytes: script.try_to_bytes().unwrap(),
+            witness_bytes: try_encode_witness_stack(&[]).unwrap(),
             payouts: vec![(
                 bob.address(),
                 amt.checked_sub(crate::test_fee(&ctx)).unwrap(),

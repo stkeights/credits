@@ -206,7 +206,7 @@ impl LedgerState {
         let mut locked = 0u128;
         for p in self.milestone_pledges.values().filter(|p| p.is_live()) {
             locked = locked.saturating_add(p.held_bits());
-            tree.insert(leaf_hash(p));
+            let _ = tree.try_insert(leaf_hash(p));
         }
         locked
     }

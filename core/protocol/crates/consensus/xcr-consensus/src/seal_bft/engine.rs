@@ -202,6 +202,21 @@ impl SealEngine {
         })
     }
 
+    /// Constructs a [`SealEngine`] with safe network-derived defaults (`C-05`): on
+    /// [`crate::NetworkProfile::Mainnet`], `require_clock_samples` defaults to `true` even if the
+    /// caller omits `.with_clock_policy(...)`.
+    pub fn new_for_network(
+        network: crate::NetworkProfile,
+        chain: ChainDomain,
+        committee: QuorumCommittee,
+        proposer_seed: &Hash32,
+        me: Option<Address>,
+        timeouts: SealTimeouts,
+    ) -> Option<Self> {
+        let engine = Self::new(chain, committee, proposer_seed, me, timeouts)?;
+        Some(engine.with_clock_policy(network == crate::NetworkProfile::Mainnet))
+    }
+
     #[inline]
     pub const fn epoch(&self) -> EpochId {
         self.committee.epoch

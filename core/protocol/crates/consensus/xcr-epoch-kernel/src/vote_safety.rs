@@ -751,12 +751,20 @@ impl SealVoteSafetyGuard {
                     reason: "conflicting seal_id already signed for (round, kind)",
                 });
             }
-            if let Some(&existing_state_root) = self.signed_state_roots.get(&key)
-                && existing_state_root != request.state_root
-            {
-                return Err(VoteSafetyError::Equivocation {
-                    reason: "conflicting state_root already signed for (round, kind)",
-                });
+            match self.signed_state_roots.get(&key) {
+                Some(&existing_state_root) if existing_state_root != request.state_root => {
+                    return Err(VoteSafetyError::Equivocation {
+                        reason: "conflicting state_root already signed for (round, kind)",
+                    });
+                }
+                None => {
+                    // `C-01`: Legacy V1–V4 journals omitted `state_root` bindings; fail closed
+                    // rather than permitting a potentially conflicting `state_root` re-sign.
+                    return Err(VoteSafetyError::Equivocation {
+                        reason: "persisted vote slot missing state_root binding; refusing re-sign",
+                    });
+                }
+                Some(_) => {}
             }
             if let Some((existing_unix, existing_wide)) =
                 self.state.signed_vote_metadata(request.round, request.kind)

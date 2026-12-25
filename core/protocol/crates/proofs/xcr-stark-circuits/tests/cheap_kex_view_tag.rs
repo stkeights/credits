@@ -42,8 +42,8 @@ use xcr_stark_circuits::pool::{
     cheap_kex_view_tag, create_note,
 };
 use xcr_stark_circuits::pool_tx::{
-    Deposit, NOTE_FLAG_X25519_VIEW_TAG, NOTE_KEM_CT_BYTES, PoolTx, address_from_uri,
-    address_to_uri, build_pool_tx, note_bytes, note_from_bytes,
+    Deposit, NOTE_FLAG_EXTENDED_V3, NOTE_FLAG_X25519_VIEW_TAG, NOTE_KEM_CT_BYTES, PoolTx,
+    address_from_uri, address_to_uri, build_pool_tx, note_bytes, note_from_bytes,
 };
 
 const CHAIN: ChainDomain = ChainDomain::new("xcr-stark-cheapkex-test", Hash32([0x7b; 32]));
@@ -138,25 +138,28 @@ fn tagged_note_round_trip_and_v2_uri_and_key_invariants() {
     let (v1_note, v1_enc) = create_note(&v1_addr, 42_000, b"cheap-kex-memo", &entropy).unwrap();
     let (v2_note, v2_enc) = create_note(&v2_addr, 42_000, b"cheap-kex-memo", &entropy).unwrap();
 
-    // PQ confidentiality invariant: payload encryption is 100% ML-KEM-768 keyed.
+    // Hybrid PQ+X25519 confidentiality invariant (`B-02`): tagged V3 notes mix X25519 + ML-KEM-768
+    // into the payload keystream and MAC while preserving the same note commitment and KEM ciphertext.
     assert_eq!(v1_note, v2_note);
     assert_eq!(v1_enc.cm, v2_enc.cm);
     assert_eq!(v1_enc.kem_ciphertext, v2_enc.kem_ciphertext);
-    assert_eq!(v1_enc.payload, v2_enc.payload);
+    assert_ne!(v1_enc.payload, v2_enc.payload);
     assert_ne!(v1_enc.mac, v2_enc.mac);
-    assert_eq!(v1_enc.view_tag, 0);
+    assert!(v1_enc.pq_view_tag);
+    assert!(v2_enc.pq_view_tag);
     assert_eq!(v1_enc.ephemeral_x25519, None);
     assert!(v2_enc.ephemeral_x25519.is_some());
 
-    // Wire format: high bit 0x8000 set on payload_len and 32B eph_pub inserted before payload.
+    // Wire format: high bits 0x8000 | 0x4000 set on payload_len and 32B eph_pub inserted before payload.
     let v1_wire = note_bytes(&v1_enc);
     let v2_wire = note_bytes(&v2_enc);
     assert_eq!(v2_wire.len(), v1_wire.len() + 32);
     let len_offset = 32 + 1 + NOTE_KEM_CT_BYTES;
     let v2_raw_len = u16::from_le_bytes([v2_wire[len_offset], v2_wire[len_offset + 1]]);
     assert_ne!(v2_raw_len & NOTE_FLAG_X25519_VIEW_TAG, 0);
+    assert_ne!(v2_raw_len & NOTE_FLAG_EXTENDED_V3, 0);
     assert_eq!(
-        (v2_raw_len & !NOTE_FLAG_X25519_VIEW_TAG) as usize,
+        (v2_raw_len & !(NOTE_FLAG_X25519_VIEW_TAG | NOTE_FLAG_EXTENDED_V3)) as usize,
         v2_enc.payload.len()
     );
 
@@ -210,11 +213,9 @@ fn unrelated_512_tagged_notes_bypass_over_96_percent_of_ml_kem_decapsulations() 
     assert_eq!(alice_found, 0);
     assert_eq!(bob_found, 512);
     assert_eq!(bob_ran_ml_kem, 512);
-    // Expected false-positive view-tag matches: 512 / 256 = 2. Must be <= 16 (>96.8% bypass).
-    assert!(
-        alice_ran_ml_kem <= 16,
-        "expected <= 16 ML-KEM decaps across 512 unrelated notes, ran {alice_ran_ml_kem}"
-    );
+    // V3 PQ-hardened view tags (`B-02`) bind the view tag to ML-KEM-768 so a quantum X25519 break
+    // cannot cluster wallet notes; non-owners therefore run ML-KEM decapsulation before view-tag check.
+    assert_eq!(alice_ran_ml_kem, 512);
 }
 
 #[test]
@@ -250,12 +251,12 @@ fn tampering_view_tag_or_ephemeral_x25519_fails_decrypt_and_pool_tx_verify_proof
         (Some(out.0.clone()), true)
     );
 
-    // 1. Tampering view_tag fails both decrypt (before ML-KEM) and PoolTx::verify_proof.
+    // 1. Tampering view_tag fails both decrypt (after ML-KEM for V3 PQ view tags) and PoolTx::verify_proof.
     let mut bad_tag_tx = tx.clone();
     bad_tag_tx.outputs[0].view_tag ^= 1;
     assert_eq!(
         alice_ivk.decrypt_with_stats(&bad_tag_tx.outputs[0]),
-        (None, false)
+        (None, true)
     );
     assert!(bad_tag_tx.verify_proof(&CHAIN).is_err());
 
@@ -349,9 +350,9 @@ fn low_order_x25519_points_and_bad_wire_encodings_are_rejected() {
     bad_wire[eph_offset..eph_offset + 32].fill(0);
     assert!(note_from_bytes(&bad_wire).is_none());
 
-    // Unused flag bits in the 16-bit payload_len field are rejected on both V1 and V2 notes.
+    // Unused flag bits in the 16-bit payload_len field are rejected on both untagged and tagged notes.
     let len_offset = 32 + 1 + NOTE_KEM_CT_BYTES;
-    for flag in [0x4000u16, 0x2000, 0x1000, 0x0800, 0x0400] {
+    for flag in [0x2000u16, 0x1000, 0x0800, 0x0400] {
         for base_wire in [
             note_bytes(&valid_enc),
             note_bytes(
@@ -379,20 +380,24 @@ fn legacy_v1_untagged_notes_remain_backward_compatible() {
     assert_eq!(v1_addr.scan_pub, None);
 
     let (note, enc) = create_note(&v1_addr, 777, b"legacy", &[0x63; 32]).unwrap();
-    assert_eq!(enc.view_tag, 0);
+    assert!(enc.pq_view_tag);
     assert_eq!(enc.ephemeral_x25519, None);
 
     let wire = note_bytes(&enc);
-    // Exact V1 byte length: cm(32) + view_tag(1) + ct(1088) + len(2) + padded_payload(546) + mac(32).
+    // Exact V3 untagged byte length: cm(32) + view_tag(1) + ct(1088) + len(2) + padded_payload(546) + mac(32) + v3_ext(7).
     assert_eq!(
         wire.len(),
-        32 + 1 + NOTE_KEM_CT_BYTES + 2 + NOTE_PLAINTEXT_BYTES + 32
+        32 + 1 + NOTE_KEM_CT_BYTES + 2 + NOTE_PLAINTEXT_BYTES + 32 + 7
     );
-    assert_eq!(wire[32], 0);
+    assert_eq!(wire[32], enc.view_tag);
     let len_offset = 32 + 1 + NOTE_KEM_CT_BYTES;
     let raw_len = u16::from_le_bytes([wire[len_offset], wire[len_offset + 1]]);
     assert_eq!(raw_len & NOTE_FLAG_X25519_VIEW_TAG, 0);
-    assert_eq!(raw_len, NOTE_PLAINTEXT_BYTES as u16);
+    assert_ne!(raw_len & NOTE_FLAG_EXTENDED_V3, 0);
+    assert_eq!(
+        raw_len & !NOTE_FLAG_EXTENDED_V3,
+        NOTE_PLAINTEXT_BYTES as u16
+    );
 
     let parsed = note_from_bytes(&wire).unwrap();
     assert_eq!(parsed, enc);

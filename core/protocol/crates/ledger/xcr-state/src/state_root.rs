@@ -36,13 +36,15 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt;
 
+use xcr_codec::wire::WireError;
 use xcr_crypto::{domain_hash, domain_hash_384, domain_hash_512, domain_hash_shake256_384};
 use xcr_primitives::{DigestWidth, Hash32, StateCommitment};
 
 use crate::cancellable_sends;
 use crate::ledger_state::LedgerState;
-use crate::radix_merkle::{RadixMerkleSet, RadixMerkleSet384};
+use crate::radix_merkle::{RadixArenaOverflow, RadixMerkleSet, RadixMerkleSet384};
 use crate::state_leaves::{
     account_leaf_hash, account_leaf_hash_384, agent_quota_policy_leaf_hash,
     agent_quota_spend_leaf_hash, amm_lp_leaf_hash, amm_pool_leaf_hash, asset_bal_leaf_hash,
@@ -62,6 +64,39 @@ use crate::state_leaves::{
     state_bond_lock_owner_leaf_hash, swap_offer_leaf_hash, token_leaf_hash, utxo_leaf_hash,
     vault_leaf_hash, vault_locked_bits,
 };
+
+/// Error returned when materializing a native 384-bit [`RadixMerkleSet384`] state tree fails
+/// closed due to canonical WAL record encoding failure or arena overflow (`AUD-05`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateTree384Error {
+    RecordEncode(WireError),
+    ArenaOverflow(RadixArenaOverflow),
+}
+
+impl fmt::Display for StateTree384Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RecordEncode(err) => write!(f, "384-bit state leaf record encode failed: {err}"),
+            Self::ArenaOverflow(err) => write!(f, "384-bit state tree arena overflow: {err}"),
+        }
+    }
+}
+
+impl core::error::Error for StateTree384Error {}
+
+impl From<WireError> for StateTree384Error {
+    #[inline]
+    fn from(err: WireError) -> Self {
+        Self::RecordEncode(err)
+    }
+}
+
+impl From<RadixArenaOverflow> for StateTree384Error {
+    #[inline]
+    fn from(err: RadixArenaOverflow) -> Self {
+        Self::ArenaOverflow(err)
+    }
+}
 
 /// Inputs that uniquely determine the `O(1)` incremental state root and wide commitments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,24 +215,77 @@ impl LedgerState {
         self.compute_state_merkle_root()
     }
 
-    /// Computes a deterministic `O(1)` state commitment at the requested [`DigestWidth`].
+    /// Fallible deterministic state commitment at the requested [`DigestWidth`], failing closed
+    /// on any 384-bit leaf encoding or arena overflow error (`AUD-05`).
+    #[inline]
+    pub fn try_state_commitment(
+        &self,
+        width: DigestWidth,
+    ) -> Result<StateCommitment, StateTree384Error> {
+        match width {
+            DigestWidth::Bits256 => Ok(StateCommitment::V1_256(self.compute_state_merkle_root())),
+            DigestWidth::Bits384 => Ok(StateCommitment::V2_384(
+                self.try_state_commitment_true_384()?,
+            )),
+            DigestWidth::Bits512 => Ok(StateCommitment::V3_512(
+                self.try_compute_true_wide_state_commitment_512()?,
+            )),
+        }
+    }
+
+    /// Computes a deterministic state commitment at the requested [`DigestWidth`].
     ///
-    /// Neither 384-bit nor 512-bit scans all ledger collections on seal: both hash the
-    /// incrementally maintained 256-bit `state_tree.root()` together with `(latest_epoch,
-    /// circulating_supply, total_burned)` under `"XCR.STORAGE.STATE_ROOT.V5"`. Because the inner
-    /// tree is 256-bit, `V5` is a domain-extended 256-bit commitment; callers needing a genuine
-    /// 384-bit inner tree root should use [`Self::compute_true_wide_state_commitment_384`].
+    /// - `Bits256`: canonical `O(1)` 256-bit [`Self::state_merkle_root`].
+    /// - `Bits384` (`H-02`/`H-03`): genuine native 384-bit (`SHA3-384` / `SHAKE256-384`)
+    ///   [`RadixMerkleSet384`] commitment via [`Self::state_commitment_true_384`] with zero
+    ///   256-bit inner-tree bottleneck.
+    /// - `Bits512` (`H-02`/`H-03`): genuine wide `SHA3-512` commitment derived directly from the
+    ///   native 384-bit [`RadixMerkleSet384`] root via
+    ///   [`Self::compute_true_wide_state_commitment_512`].
     #[inline]
     pub fn state_commitment(&self, width: DigestWidth) -> StateCommitment {
         match width {
             DigestWidth::Bits256 => StateCommitment::V1_256(self.compute_state_merkle_root()),
-            DigestWidth::Bits384 => {
-                StateCommitment::V2_384(self.compute_wide_state_commitment_384())
-            }
+            DigestWidth::Bits384 => StateCommitment::V2_384(self.state_commitment_true_384()),
             DigestWidth::Bits512 => {
-                StateCommitment::V3_512(self.compute_wide_state_commitment_512())
+                StateCommitment::V3_512(self.compute_true_wide_state_commitment_512())
             }
         }
+    }
+
+    /// Fallibly computes a genuine 512-bit (`SHA3-512`) state commitment derived from this
+    /// ledger's native 384-bit [`RadixMerkleSet384`] root (`H-02`/`H-03`, `AUD-05`).
+    pub fn try_compute_true_wide_state_commitment_512(
+        &self,
+    ) -> Result<[u8; 64], StateTree384Error> {
+        let tree_384 = self.try_build_state_tree_384()?;
+        let root_384 = tree_384.root();
+        Ok(domain_hash_512(
+            WIDE_STATE_ROOT_DOMAIN,
+            &[
+                &self.latest_epoch.0.to_le_bytes(),
+                &self.circulating_supply.bits().to_le_bytes(),
+                &self.total_burned.bits().to_le_bytes(),
+                &root_384[..],
+            ],
+        ))
+    }
+
+    /// Computes a genuine 512-bit (`SHA3-512`) state commitment derived from this ledger's native
+    /// 384-bit [`RadixMerkleSet384`] root (zero 256-bit inner-tree bottleneck, `H-02`/`H-03`).
+    pub fn compute_true_wide_state_commitment_512(&self) -> [u8; 64] {
+        self.try_compute_true_wide_state_commitment_512()
+            .unwrap_or_else(|_| {
+                domain_hash_512(
+                    WIDE_STATE_ROOT_DOMAIN,
+                    &[
+                        b"state384-build-err",
+                        &self.latest_epoch.0.to_le_bytes(),
+                        &self.circulating_supply.bits().to_le_bytes(),
+                        &self.total_burned.bits().to_le_bytes(),
+                    ],
+                )
+            })
     }
 
     /// Computes a genuine 384-bit (`SHA3-384`) state commitment using an externally maintained
@@ -217,28 +305,39 @@ impl LedgerState {
     }
 
     /// Materializes a native 384-bit (`SHAKE256-384`) [`RadixMerkleSet384`] directly from raw
-    /// ledger records (`[E-06]`): every 48-byte leaf key is derived via `domain_hash_shake256_384`
-    /// directly over canonical raw record fields with ZERO 256-bit SHA-256 leaf hashing.
-    pub fn build_state_tree_384(&self) -> RadixMerkleSet384 {
+    /// ledger records (`[E-06]`, `AUD-05`): fails closed on any canonical record encode or arena
+    /// overflow error instead of silently dropping leaves.
+    pub fn build_state_tree_384(&self) -> Result<RadixMerkleSet384, StateTree384Error> {
+        self.try_build_state_tree_384()
+    }
+
+    /// Materializes a native 384-bit (`SHAKE256-384`) [`RadixMerkleSet384`] directly from raw
+    /// ledger records (`[E-06]`, `AUD-05`): every 48-byte leaf key is derived via
+    /// `domain_hash_shake256_384` directly over canonical raw record fields with ZERO 256-bit
+    /// SHA-256 leaf hashing, failing closed on any `try_encode_payload_into` or
+    /// `RadixMerkleSet384::try_insert` failure.
+    pub fn try_build_state_tree_384(&self) -> Result<RadixMerkleSet384, StateTree384Error> {
         let mut tree = RadixMerkleSet384::with_capacity(self.state_tree.len().max(16));
         let mut wal_buf = Vec::new();
-        let mut insert_record_384 =
-            |tree: &mut RadixMerkleSet384, domain: &str, rec: crate::WalRecord| {
-                wal_buf.clear();
-                if let Ok(tag) = rec.try_encode_payload_into(&mut wal_buf) {
-                    tree.insert(domain_hash_shake256_384(domain, &[&[tag], &wal_buf]));
-                }
-            };
+        let mut insert_record_384 = |tree: &mut RadixMerkleSet384,
+                                     domain: &str,
+                                     rec: crate::WalRecord|
+         -> Result<(), StateTree384Error> {
+            wal_buf.clear();
+            let tag = rec.try_encode_payload_into(&mut wal_buf)?;
+            tree.try_insert(domain_hash_shake256_384(domain, &[&[tag], &wal_buf]))?;
+            Ok(())
+        };
 
         for (addr, sp) in &self.accounts {
-            tree.insert(account_leaf_hash_384(addr, &sp.public_key, &sp.state));
+            tree.try_insert(account_leaf_hash_384(addr, &sp.public_key, &sp.state))?;
         }
         for (addr, rec) in &self.key_records {
             let (has_escape, escape) = match rec.escape_root {
                 Some(r) => (1u8, r),
                 None => (0u8, Hash32::ZERO),
             };
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.KEY_RECORD.V1",
                 &[
                     addr.as_bytes(),
@@ -249,37 +348,37 @@ impl LedgerState {
                     escape.as_bytes(),
                     &[u8::from(rec.escape_signed_only)],
                 ],
-            ));
+            ))?;
         }
         for (addr, &amt) in &self.miner_balances {
             if !amt.is_zero() {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.MINER_BAL.V1",
                     &[addr.as_bytes(), &amt.bits().to_le_bytes()],
-                ));
+                ))?;
             }
         }
         for (&(snd, day), &used) in &self.free_transfers_used_today {
             if used > 0 {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.FREE_SLOT.V1",
                     &[snd.as_bytes(), &day.to_le_bytes(), &[used]],
-                ));
+                ))?;
             }
         }
         for (addr, &amt) in &self.stealth_utxos {
             if !amt.is_zero() {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.UTXO.V1",
                     &[addr.as_bytes(), &amt.bits().to_le_bytes()],
-                ));
+                ))?;
             }
         }
         for nf in &self.spent_nullifiers {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.NULLIFIER.V1",
                 &[nf.as_bytes()],
-            ));
+            ))?;
         }
         for (&owner, vault) in &self.vaults {
             insert_record_384(
@@ -292,11 +391,11 @@ impl LedgerState {
                     account_updates: Vec::new(),
                     fee_burned: xcr_primitives::Amount::ZERO,
                 },
-            );
+            )?;
         }
         for htlc in self.htlcs.values() {
             if htlc.status == 0 {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.HTLC.V1",
                     &[
                         htlc.escrow_id.as_bytes(),
@@ -306,12 +405,12 @@ impl LedgerState {
                         htlc.hashlock.as_bytes(),
                         &htlc.expiry_unix.to_le_bytes(),
                     ],
-                ));
+                ))?;
             }
         }
         for ch in self.pay_channels.values() {
             if !ch.closed {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.PAYCHAN.V1",
                     &[
                         ch.channel_id.as_bytes(),
@@ -323,12 +422,12 @@ impl LedgerState {
                         &ch.expiry_unix.to_le_bytes(),
                         &ch.settled_amount.bits().to_le_bytes(),
                     ],
-                ));
+                ))?;
             }
         }
         for sv in self.script_vaults.values() {
             if !sv.spent {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.SCRIPT_VAULT.V1",
                     &[
                         sv.vault_id.as_bytes(),
@@ -336,21 +435,21 @@ impl LedgerState {
                         &sv.amount.bits().to_le_bytes(),
                         sv.script_hash.as_bytes(),
                     ],
-                ));
+                ))?;
             }
         }
         for st in self.session_states.values() {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.SESSION.V1",
                 &[
                     st.session_id.as_bytes(),
                     &st.cumulative_spent.bits().to_le_bytes(),
                     &[u8::from(st.revoked)],
                 ],
-            ));
+            ))?;
         }
         for tok in self.tokens.values() {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.TOKEN_DEF.V1",
                 &[
                     tok.asset_id.as_bytes(),
@@ -359,14 +458,14 @@ impl LedgerState {
                     &tok.total_supply.to_le_bytes(),
                     &[tok.decimals],
                 ],
-            ));
+            ))?;
         }
         for (&(owner, aid), &units) in &self.asset_balances {
             if units > 0 {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.TOKEN_BAL.V1",
                     &[owner.as_bytes(), aid.as_bytes(), &units.to_le_bytes()],
-                ));
+                ))?;
             }
         }
         for gp in self.group_pledges.values() {
@@ -380,12 +479,12 @@ impl LedgerState {
                         account_updates: Vec::new(),
                         fee_burned: xcr_primitives::Amount::ZERO,
                     },
-                );
+                )?;
             }
         }
         for o in self.book_orders.values() {
             if !o.closed && o.remaining_units > 0 {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.ORDER.V1",
                     &[
                         o.order_id.as_bytes(),
@@ -397,17 +496,17 @@ impl LedgerState {
                         &o.price_bits_per_unit.to_le_bytes(),
                         &o.escrowed_xcr.bits().to_le_bytes(),
                     ],
-                ));
+                ))?;
             }
         }
         if self.max_order_seq > 0 {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.MAX_ORDER_SEQ.V1",
                 &[&self.max_order_seq.to_le_bytes()],
-            ));
+            ))?;
         }
         for h in self.handles.values() {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.HANDLE.V1",
                 &[
                     h.name.as_bytes(),
@@ -417,16 +516,16 @@ impl LedgerState {
                     h.stealth_uri.as_bytes(),
                     &h.owner_since_epoch.to_le_bytes(),
                 ],
-            ));
+            ))?;
         }
         for (&(owner, lane), &seq) in &self.lane_nonces {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.LANE.V1",
                 &[owner.as_bytes(), &lane.to_le_bytes(), &seq.to_le_bytes()],
-            ));
+            ))?;
         }
         for d in self.deeds.values() {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.DEED.V1",
                 &[
                     d.deed_id.as_bytes(),
@@ -436,10 +535,10 @@ impl LedgerState {
                     d.title.as_bytes(),
                     d.content_hash.as_bytes(),
                 ],
-            ));
+            ))?;
         }
         for e in self.endorsements.values() {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.ENDORSEMENT.V1",
                 &[
                     e.endorsement_id.as_bytes(),
@@ -450,7 +549,7 @@ impl LedgerState {
                     &e.expiry_unix.to_le_bytes(),
                     &[u8::from(e.revoked)],
                 ],
-            ));
+            ))?;
         }
         for p in self.polls.values() {
             let mut votes_buf = Vec::with_capacity(p.votes.len() * 33);
@@ -458,7 +557,7 @@ impl LedgerState {
                 votes_buf.extend_from_slice(v.as_bytes());
                 votes_buf.push(*c);
             }
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.POLL.V1",
                 &[
                     p.poll_id.as_bytes(),
@@ -469,20 +568,20 @@ impl LedgerState {
                     &p.deadline_unix.to_le_bytes(),
                     &votes_buf,
                 ],
-            ));
+            ))?;
         }
         for (del, delegate) in &self.poll_delegations {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.POLL_DELEGATE.V1",
                 &[del.as_bytes(), delegate.as_bytes()],
-            ));
+            ))?;
         }
         for sh in self.deposit_filters.values() {
             let mut allow_buf = Vec::with_capacity(sh.allowlist.len() * 32);
             for a in &sh.allowlist {
                 allow_buf.extend_from_slice(a.as_bytes());
             }
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.SHIELD.V1",
                 &[
                     sh.owner.as_bytes(),
@@ -490,10 +589,10 @@ impl LedgerState {
                     &[u8::from(sh.strict_allowlist_only)],
                     &allow_buf,
                 ],
-            ));
+            ))?;
         }
         if self.has_pq_pool_meta() {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.PQ_POOL_META.V1",
                 &[
                     &self.pq_pool_total_notes.to_le_bytes(),
@@ -501,7 +600,7 @@ impl LedgerState {
                     self.pq_pool_note_acc.as_bytes(),
                     &self.pq_pool_backup_root_384,
                 ],
-            ));
+            ))?;
         }
         if !self.pq_pool_backup_frontier_384.is_empty() {
             let mut subtrees =
@@ -510,25 +609,25 @@ impl LedgerState {
                 subtrees.push(*level);
                 subtrees.extend_from_slice(hash);
             }
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.PQ_BACKUP_FRONTIER_384.V1",
                 &[
                     &self.pq_pool_backup_frontier_384.leaves_count.to_le_bytes(),
                     &(self.pq_pool_backup_frontier_384.filled_subtrees.len() as u32).to_le_bytes(),
                     &subtrees,
                 ],
-            ));
+            ))?;
         }
         for (&era, backup_root_384) in &self.retired_era_backup_roots_384 {
             if *backup_root_384 != [0u8; 48] {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.PQ_BACKUP_FRONTIER_384.V1",
                     &[b"RETIRED_ERA", &era.to_le_bytes(), backup_root_384],
-                ));
+                ))?;
             }
         }
         if let Some(sunset) = &self.pq_pool_sunset {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.POOL_SUNSET.V1",
                 &[
                     &sunset.frozen_rpo_era.to_le_bytes(),
@@ -536,109 +635,109 @@ impl LedgerState {
                     &sunset.frozen_pool_balance_bits.to_le_bytes(),
                     &[sunset.reason_code],
                 ],
-            ));
+            ))?;
         }
         for root in &self.pq_pool_roots {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.PQ_ROOT.V1",
                 &[root.as_bytes()],
-            ));
+            ))?;
         }
         if let Some(live) = &self.pq_pool_live_root {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE.PQ_POOL_LIVE_ROOT.V1",
                 &[live.as_bytes()],
-            ));
+            ))?;
         }
         for frozen in &self.pq_pool_frozen_era_roots {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE.PQ_POOL_FROZEN_ERA_ROOT.V1",
                 &[frozen.as_bytes()],
-            ));
+            ))?;
         }
         if let Some(first) = self.pq_pool_recent_roots.front() {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.PQ_RECENT_HEAD.V1",
                 &[first.as_bytes()],
-            ));
+            ))?;
         }
         for i in 0..self.pq_pool_recent_roots.len().saturating_sub(1) {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.PQ_RECENT_EDGE.V1",
                 &[
                     self.pq_pool_recent_roots[i].as_bytes(),
                     self.pq_pool_recent_roots[i + 1].as_bytes(),
                 ],
-            ));
+            ))?;
         }
         if let Some(last) = self.pq_pool_recent_roots.back() {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.PQ_RECENT_TAIL.V1",
                 &[last.as_bytes()],
-            ));
+            ))?;
         }
         if !self.pq_pool_frontier.is_empty() {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.PQ_FRONTIER.V1",
                 &[&self.pq_pool_frontier],
-            ));
+            ))?;
         }
         if !self.pq_pool_clean_frontier.is_empty() {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE.PQ_POOL_CLEAN_FRONTIER.V1",
                 &[&self.pq_pool_clean_frontier],
-            ));
+            ))?;
         }
         if !self.pq_pool_fast.is_empty() {
             insert_record_384(
                 &mut tree,
                 "XCR.STATE384.PQ_FAST.V1",
                 self.pq_pool_fast.to_record(),
-            );
+            )?;
         }
         if !self.pq_pool_balance.is_zero() {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.PQ_BAL.V1",
                 &[&self.pq_pool_balance.bits().to_le_bytes()],
-            ));
+            ))?;
         }
         for (&era, note_root) in &self.retired_era_note_roots {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.RETIRED_ERA_NOTE_ROOT.V1",
                 &[&era.to_le_bytes(), note_root],
-            ));
+            ))?;
         }
         for (&era, nf_root) in &self.retired_era_nullifier_roots {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.RETIRED_ERA_NF_ROOT.V1",
                 &[&era.to_le_bytes(), nf_root],
-            ));
+            ))?;
         }
         for nf in &self.revival_nullifiers {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.REVIVAL_NF.V1",
                 &[nf],
-            ));
+            ))?;
         }
         for (&era, nfs) in &self.pq_pool_era_nullifiers {
             for nf in nfs {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.PQ_ERA_NF.V1",
                     &[&era.to_le_bytes(), nf.as_bytes()],
-                ));
+                ))?;
             }
         }
         for raw_nf in &self.pq_pool_raw_nullifiers {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.PQ_RAW_NF.V1",
                 &[raw_nf],
-            ));
+            ))?;
         }
         for (&era, &retired_at) in &self.pq_pool_era_retired_at {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.PQ_ERA_RETIRED_AT.V1",
                 &[&era.to_le_bytes(), &retired_at.to_le_bytes()],
-            ));
+            ))?;
         }
         if !self.signal_tally.is_empty() {
             let mut rows = self.signal_tally.rows.clone();
@@ -654,7 +753,7 @@ impl LedgerState {
                 body.push(u8::from(failed.is_some()));
             }
             let last = self.signal_tally.last_epoch.map_or(0, |epoch| epoch.0);
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.SIGNAL_TALLY.V1",
                 &[
                     &last.to_le_bytes(),
@@ -662,7 +761,7 @@ impl LedgerState {
                     &(rows.len() as u64).to_le_bytes(),
                     &body,
                 ],
-            ));
+            ))?;
         }
         if !self.holder_tally.is_empty() {
             let mut rows = self.holder_tally.rows.clone();
@@ -680,17 +779,17 @@ impl LedgerState {
                 body.extend_from_slice(&version.to_le_bytes());
                 body.extend_from_slice(nf.as_bytes());
             }
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.HOLDER_TALLY.V1",
                 &[
                     &(rows.len() as u64).to_le_bytes(),
                     &(nullifiers.len() as u64).to_le_bytes(),
                     &body,
                 ],
-            ));
+            ))?;
         }
         for (&version, snap) in &self.holder_proposal_snapshots {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.HOLDER_TALLY.V1",
                 &[
                     b"HOLDER_SNAPSHOT",
@@ -700,44 +799,44 @@ impl LedgerState {
                     &snap.pool_value_at_snapshot.to_le_bytes(),
                     &snap.snapshot_epoch.0.to_le_bytes(),
                 ],
-            ));
+            ))?;
         }
         if self.trailing_fee_ems_bits != 0 || self.unreplenished_archived_bits != 0 {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.FEE_YEAR.V1",
                 &[
                     &self.trailing_fee_ems_bits.to_le_bytes(),
                     &self.unreplenished_archived_bits.to_le_bytes(),
                 ],
-            ));
+            ))?;
         }
         if self.work_per_credit_micros_ema != 0
             || self.last_epoch_verified_work != 0
             || self.last_epoch_distributed_bits != 0
         {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.WORK_RATE.V1",
                 &[
                     &self.work_per_credit_micros_ema.to_le_bytes(),
                     &self.last_epoch_verified_work.to_le_bytes(),
                     &self.last_epoch_distributed_bits.to_le_bytes(),
                 ],
-            ));
+            ))?;
         }
         if let Some(phi) = &self.forwarding_phi_bytes {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.FORWARDING_PHI.V1",
                 &[phi],
-            ));
+            ))?;
         }
         if self.last_epoch_difficulty_q8 > 0 {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.EPOCH_DIFFICULTY.V1",
                 &[&self.last_epoch_difficulty_q8.to_le_bytes()],
-            ));
+            ))?;
         }
         if let Some(m) = &self.lane_fee_market {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.LANE_FEE_MARKET.V1",
                 &[
                     &m.fast_pay_base_fee_bits.to_le_bytes(),
@@ -750,7 +849,7 @@ impl LedgerState {
                     &m.seal_lane_capacity.to_le_bytes(),
                     &m.shielded_lane_capacity.to_le_bytes(),
                 ],
-            ));
+            ))?;
         }
         for pool in self.liquidity_pools.values() {
             if pool.total_lp_shares > 0 || !pool.reserve_xcr.is_zero() || pool.reserve_asset > 0 {
@@ -758,7 +857,7 @@ impl LedgerState {
                     xcr_contracts::amm_pools::PoolCurve::ConstantProduct => (0u8, 0u64),
                     xcr_contracts::amm_pools::PoolCurve::StableSwap { amp } => (1u8, amp),
                 };
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.LIQUIDITY_POOL.V1",
                     &[
                         pool.asset_id.as_bytes(),
@@ -770,20 +869,20 @@ impl LedgerState {
                         &[ctag],
                         &camp.to_le_bytes(),
                     ],
-                ));
+                ))?;
             }
         }
         for (&(owner, aid), &shares) in &self.amm_lp_shares {
             if shares > 0 {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.POOL_LP.V1",
                     &[owner.as_bytes(), aid.as_bytes(), &shares.to_le_bytes()],
-                ));
+                ))?;
             }
         }
         for (feed, reps) in &self.price_feeds {
             for (&rep, &(price, ts)) in reps {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.PRICE_FEED.V1",
                     &[
                         feed.as_bytes(),
@@ -791,12 +890,12 @@ impl LedgerState {
                         &price.to_le_bytes(),
                         &ts.to_le_bytes(),
                     ],
-                ));
+                ))?;
             }
         }
         for cl in self.held_payments.values() {
             if !cl.closed {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.HELD_PAYMENT.V1",
                     &[
                         cl.claim_id.as_bytes(),
@@ -805,7 +904,7 @@ impl LedgerState {
                         &cl.amount.bits().to_le_bytes(),
                         &cl.expiry_unix.to_le_bytes(),
                     ],
-                ));
+                ))?;
             }
         }
         for rp in self.drops.values() {
@@ -814,7 +913,7 @@ impl LedgerState {
                 for a in &rp.claimants {
                     claimants.extend_from_slice(a.as_bytes());
                 }
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.DROP.V1",
                     &[
                         rp.drop_id.as_bytes(),
@@ -825,12 +924,12 @@ impl LedgerState {
                         &rp.expiry_unix.to_le_bytes(),
                         &claimants,
                     ],
-                ));
+                ))?;
             }
         }
         for (&(owner, del), &(pk, role, bind_id)) in &self.role_proxies {
             if role > 0 {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.RESTRICTED_KEY.V1",
                     &[
                         owner.as_bytes(),
@@ -840,7 +939,7 @@ impl LedgerState {
                         &[role],
                         bind_id.as_bytes(),
                     ],
-                ));
+                ))?;
             }
         }
         for tk in self.trade_keys.values() {
@@ -855,7 +954,7 @@ impl LedgerState {
                     account_updates: Vec::new(),
                     fee_burned: xcr_primitives::Amount::ZERO,
                 },
-            );
+            )?;
         }
         for oa in self.offline_allowances.values() {
             if !oa.closed {
@@ -869,11 +968,11 @@ impl LedgerState {
                         account_updates: Vec::new(),
                         fee_burned: xcr_primitives::Amount::ZERO,
                     },
-                );
+                )?;
             }
         }
         for gk in self.guardian_keys.values() {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.GUARDIAN.V1",
                 &[
                     gk.owner.as_bytes(),
@@ -882,10 +981,10 @@ impl LedgerState {
                     &gk.active_from_unix.to_le_bytes(),
                     gk.previous_root.as_bytes(),
                 ],
-            ));
+            ))?;
         }
         for lim in self.limited_key_limits.values() {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.LIMITED_KEY.V1",
                 &[
                     lim.session_id.as_bytes(),
@@ -893,7 +992,7 @@ impl LedgerState {
                     &lim.expiry_unix.to_le_bytes(),
                     &lim.version.to_le_bytes(),
                 ],
-            ));
+            ))?;
         }
         for (&owner, state) in &self.legacy_states {
             insert_record_384(
@@ -903,16 +1002,16 @@ impl LedgerState {
                     owner,
                     state: state.clone(),
                 },
-            );
+            )?;
         }
         if self.compacted_legacy_count > 0 {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.COMPACTED_LEGACY.V1",
                 &[
                     self.compacted_legacy_root.as_bytes(),
                     &self.compacted_legacy_count.to_le_bytes(),
                 ],
-            ));
+            ))?;
         }
         for (&owner, escrow) in &self.estate_escrows {
             insert_record_384(
@@ -922,7 +1021,7 @@ impl LedgerState {
                     owner,
                     escrow: escrow.clone(),
                 },
-            );
+            )?;
         }
         for cs in self.cancellable_sends.values() {
             if cs.is_pending() {
@@ -935,7 +1034,7 @@ impl LedgerState {
                         account_updates: Vec::new(),
                         fee_burned: xcr_primitives::Amount::ZERO,
                     },
-                );
+                )?;
             }
         }
         for cop in self.cancel_copilots.values() {
@@ -949,7 +1048,7 @@ impl LedgerState {
                         account_updates: Vec::new(),
                         fee_burned: xcr_primitives::Amount::ZERO,
                     },
-                );
+                )?;
             }
         }
         for mp in self.milestone_pledges.values() {
@@ -963,7 +1062,7 @@ impl LedgerState {
                         account_updates: Vec::new(),
                         fee_burned: xcr_primitives::Amount::ZERO,
                     },
-                );
+                )?;
             }
         }
         for rm in self.recurring_mandates.values() {
@@ -977,11 +1076,11 @@ impl LedgerState {
                         account_updates: Vec::new(),
                         fee_burned: xcr_primitives::Amount::ZERO,
                     },
-                );
+                )?;
             }
         }
         for entry in self.extensions.values() {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.EXTENSION.V1",
                 &[
                     entry.extension_id.as_bytes(),
@@ -992,10 +1091,10 @@ impl LedgerState {
                     &entry.bond.bits().to_le_bytes(),
                     &[u8::from(entry.paused)],
                 ],
-            ));
+            ))?;
         }
         for offer in self.swap_offers.values() {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.SWAP_OFFER.V1",
                 &[
                     offer.offer_id.as_bytes(),
@@ -1010,23 +1109,23 @@ impl LedgerState {
                     &offer.expiry_unix.to_le_bytes(),
                     &offer.signature_bytes,
                 ],
-            ));
+            ))?;
         }
         for (&(ext_id, asset_id), &amt) in &self.extension_locked {
             if !amt.is_zero() {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.EXTENSION_LOCKED.V1",
                     &[
                         ext_id.as_bytes(),
                         asset_id.as_bytes(),
                         &amt.bits().to_le_bytes(),
                     ],
-                ));
+                ))?;
             }
         }
         for (&(src_shard, dst_shard, asset_id), &locked_bits) in &self.cross_shard_locked {
             if locked_bits > 0 {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.EXTENSION_LOCKED.V1",
                     &[
                         b"CROSS_SHARD_LOCKED",
@@ -1035,23 +1134,23 @@ impl LedgerState {
                         asset_id.as_bytes(),
                         &locked_bits.to_le_bytes(),
                     ],
-                ));
+                ))?;
             }
         }
         for (&obj_id, &locked_bits) in &self.state_bond_locks {
             if locked_bits > 0 {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.BOND_LOCK.V1",
                     &[obj_id.as_bytes(), &locked_bits.to_le_bytes()],
-                ));
+                ))?;
             }
         }
         for (&obj_id, &owner) in &self.state_bond_lock_owners {
             if self.state_bond_locks.get(&obj_id).copied().unwrap_or(0) > 0 {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.BOND_LOCK_OWNER.V1",
                     &[obj_id.as_bytes(), owner.as_bytes()],
-                ));
+                ))?;
             }
         }
         for (&(owner, _), policy) in &self.agent_quota_policies {
@@ -1063,7 +1162,7 @@ impl LedgerState {
                 Some(ep) => (1u8, ep),
                 None => (0u8, 0u64),
             };
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.AGENT_QUOTA_POLICY.V1",
                 &[
                     owner.as_bytes(),
@@ -1077,11 +1176,11 @@ impl LedgerState {
                     &[has_expiry],
                     &expiry_val.to_le_bytes(),
                 ],
-            ));
+            ))?;
         }
         for (&(owner, agent), &(epoch, spent_bits)) in &self.agent_quota_epoch_spends {
             if spent_bits > 0 {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.AGENT_QUOTA_SPEND.V1",
                     &[
                         owner.as_bytes(),
@@ -1089,17 +1188,17 @@ impl LedgerState {
                         &epoch.0.to_le_bytes(),
                         &spent_bits.to_le_bytes(),
                     ],
-                ));
+                ))?;
             }
         }
         for (root, &outstanding) in &self.archive_roots {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.ARCHIVE_ROOT.V1",
                 &[root.as_bytes(), &outstanding.to_le_bytes()],
-            ));
+            ))?;
         }
         for (addr, stub) in &self.archived_stubs {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.ARCHIVE_STUB.V1",
                 &[
                     addr.as_bytes(),
@@ -1107,11 +1206,11 @@ impl LedgerState {
                     &stub.outstanding.to_le_bytes(),
                     &stub.archived_bits.to_le_bytes(),
                 ],
-            ));
+            ))?;
         }
         for batch in self.archived_batch_roots.values() {
             if batch.leaf_count > 0 {
-                tree.insert(domain_hash_shake256_384(
+                tree.try_insert(domain_hash_shake256_384(
                     "XCR.STATE384.ARCHIVE_BATCH.V1",
                     &[
                         &batch.epoch.0.to_le_bytes(),
@@ -1119,49 +1218,49 @@ impl LedgerState {
                         &batch.leaf_count.to_le_bytes(),
                         &batch.total_archived_bits.to_le_bytes(),
                     ],
-                ));
+                ))?;
             }
         }
         for (addr, &(revival_epoch, nonce_floor)) in &self.revived_account_nonces {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.REVIVED_ACCOUNT_NONCE.V1",
                 &[
                     addr.as_bytes(),
                     &revival_epoch.0.to_le_bytes(),
                     &nonce_floor.to_le_bytes(),
                 ],
-            ));
+            ))?;
         }
         if self.root_only_min_post_archive_nonce > 0 || self.root_only_archive_epoch_waterline.0 > 0
         {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.ARCHIVE_ROOT_ONLY_WATERLINE.V1",
                 &[
                     &self.root_only_min_post_archive_nonce.to_le_bytes(),
                     &self.root_only_archive_epoch_waterline.0.to_le_bytes(),
                 ],
-            ));
+            ))?;
         }
         if self.dust_swept_bits > 0 {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.DUST_SWEPT.V1",
                 &[&self.dust_swept_bits.to_le_bytes()],
-            ));
+            ))?;
         }
         if self.dust_swept_dripped_bits > 0 {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.DUST_SWEPT_DRIPPED.V1",
                 &[&self.dust_swept_dripped_bits.to_le_bytes()],
-            ));
+            ))?;
         }
         if self.next_archive_seq > 0 {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.ARCHIVE_SEQ.V1",
                 &[&self.next_archive_seq.to_le_bytes()],
-            ));
+            ))?;
         }
         for rec in self.retired_era_archives.values() {
-            tree.insert(domain_hash_shake256_384(
+            tree.try_insert(domain_hash_shake256_384(
                 "XCR.STATE384.RETIRED_ERA.V1",
                 &[
                     &rec.era.to_le_bytes(),
@@ -1171,7 +1270,7 @@ impl LedgerState {
                     &rec.evicted_nullifier_count.to_le_bytes(),
                     &rec.retired_backup_root_384,
                 ],
-            ));
+            ))?;
         }
         if self.release_handover.summary != crate::release_handover::HandoverSummary::default()
             || !self.release_handover.day_compute.is_empty()
@@ -1189,24 +1288,48 @@ impl LedgerState {
                     summary: self.release_handover.summary.clone(),
                     day_compute,
                 },
-            );
+            )?;
         }
-        tree
+        for &(epoch, tx_id) in &self.finalized_tx_order {
+            tree.try_insert(domain_hash_shake256_384(
+                "XCR.STATE384.FINALIZED_TX_ORDER.V1",
+                &[&epoch.0.to_le_bytes(), tx_id.as_bytes()],
+            ))?;
+        }
+        Ok(tree)
+    }
+
+    /// Fallibly computes the genuine 384-bit (`SHA3-384`) Merkle state commitment over all live
+    /// state leaves via [`RadixMerkleSet384`] (`Upgrade #14b`, `AUD-05`).
+    pub fn try_state_commitment_true_384(&self) -> Result<[u8; 48], StateTree384Error> {
+        let tree_384 = self.try_build_state_tree_384()?;
+        Ok(self.compute_true_wide_state_commitment_384(&tree_384))
     }
 
     /// Computes the genuine 384-bit (`SHA3-384`) Merkle state commitment over all live state
     /// leaves via [`RadixMerkleSet384`] (`Upgrade #14b`, distinct from the domain-extended
     /// 256-bit commitment returned by [`Self::compute_wide_state_commitment_384`]).
     pub fn state_commitment_true_384(&self) -> [u8; 48] {
-        let tree_384 = self.build_state_tree_384();
-        self.compute_true_wide_state_commitment_384(&tree_384)
+        self.try_state_commitment_true_384().unwrap_or_else(|_| {
+            domain_hash_384(
+                WIDE_STATE_ROOT_DOMAIN,
+                &[
+                    b"state384-build-err",
+                    &self.latest_epoch.0.to_le_bytes(),
+                    &self.circulating_supply.bits().to_le_bytes(),
+                    &self.total_burned.bits().to_le_bytes(),
+                ],
+            )
+        })
     }
 
-    /// Constant-time check that [`Self::state_commitment_true_384`] matches `expected`
-    /// (`Upgrade #14b`).
+    /// Constant-time check that [`Self::try_state_commitment_true_384`] matches `expected`
+    /// (`Upgrade #14b`, fails closed on any tree construction error).
     #[must_use]
     pub fn verify_true_384_commitment(&self, expected: &[u8; 48]) -> bool {
-        let actual = self.state_commitment_true_384();
+        let Ok(actual) = self.try_state_commitment_true_384() else {
+            return false;
+        };
         let mut diff = 0u8;
         for (a, b) in actual.iter().zip(expected.iter()) {
             diff |= a ^ b;
@@ -1404,63 +1527,63 @@ impl LedgerState {
 
         for (addr, sp) in &self.accounts {
             accounts_bits = accounts_bits.saturating_add(sp.state.balance.bits());
-            tree.insert(account_leaf_hash(addr, &sp.public_key, &sp.state));
+            let _ = tree.try_insert(account_leaf_hash(addr, &sp.public_key, &sp.state));
         }
         for (addr, rec) in &self.key_records {
-            tree.insert(key_record_leaf_hash(addr, rec));
+            let _ = tree.try_insert(key_record_leaf_hash(addr, rec));
         }
         for (addr, &amt) in &self.miner_balances {
             if !amt.is_zero() {
                 miner_bits = miner_bits.saturating_add(amt.bits());
-                tree.insert(miner_balance_leaf_hash(addr, amt));
+                let _ = tree.try_insert(miner_balance_leaf_hash(addr, amt));
             }
         }
         for (&(snd, day), &used) in &self.free_transfers_used_today {
             if used > 0 {
-                tree.insert(free_transfer_slot_leaf_hash(&snd, day, used));
+                let _ = tree.try_insert(free_transfer_slot_leaf_hash(&snd, day, used));
             }
         }
         for (addr, &amt) in &self.stealth_utxos {
             stealth_bits = stealth_bits.saturating_add(amt.bits());
             if !amt.is_zero() {
-                tree.insert(utxo_leaf_hash(addr, amt));
+                let _ = tree.try_insert(utxo_leaf_hash(addr, amt));
             }
         }
         for nullifier in &self.spent_nullifiers {
-            tree.insert(null_leaf_hash(nullifier));
+            let _ = tree.try_insert(null_leaf_hash(nullifier));
         }
         for (owner, vault) in &self.vaults {
             locked_bits = locked_bits.saturating_add(vault_locked_bits(vault));
-            tree.insert(vault_leaf_hash(owner, vault));
+            let _ = tree.try_insert(vault_leaf_hash(owner, vault));
         }
         for htlc in self.htlcs.values() {
             if htlc.status == 0 {
                 locked_bits = locked_bits.saturating_add(htlc.amount.bits());
-                tree.insert(htlc_leaf_hash(htlc));
+                let _ = tree.try_insert(htlc_leaf_hash(htlc));
             }
         }
         for ch in self.pay_channels.values() {
             if !ch.closed {
                 locked_bits = locked_bits.saturating_add(ch.deposit.bits());
-                tree.insert(paychan_leaf_hash(ch));
+                let _ = tree.try_insert(paychan_leaf_hash(ch));
             }
         }
         for sv in self.script_vaults.values() {
             if !sv.spent {
                 open_sv_count = open_sv_count.saturating_add(1);
                 locked_bits = locked_bits.saturating_add(sv.amount.bits());
-                tree.insert(script_vault_leaf_hash(sv));
+                let _ = tree.try_insert(script_vault_leaf_hash(sv));
             }
         }
         for st in self.session_states.values() {
-            tree.insert(session_state_leaf_hash(st));
+            let _ = tree.try_insert(session_state_leaf_hash(st));
         }
         for tok in self.tokens.values() {
-            tree.insert(token_leaf_hash(tok));
+            let _ = tree.try_insert(token_leaf_hash(tok));
         }
         for (&(owner, aid), &units) in &self.asset_balances {
             if units > 0 {
-                tree.insert(asset_bal_leaf_hash(&owner, &aid, units));
+                let _ = tree.try_insert(asset_bal_leaf_hash(&owner, &aid, units));
             }
         }
         for c in self.group_pledges.values() {
@@ -1470,7 +1593,7 @@ impl LedgerState {
                     .iter()
                     .fold(0u128, |acc, (_, a)| acc.saturating_add(a.bits()));
                 locked_bits = locked_bits.saturating_add(pledged_u128);
-                tree.insert(group_pledge_leaf_hash(c));
+                let _ = tree.try_insert(group_pledge_leaf_hash(c));
             }
         }
         for o in self.book_orders.values() {
@@ -1479,7 +1602,7 @@ impl LedgerState {
             }
             if !o.closed && o.remaining_units > 0 {
                 locked_bits = locked_bits.saturating_add(o.escrowed_xcr.bits());
-                tree.insert(order_leaf_hash(o));
+                let _ = tree.try_insert(order_leaf_hash(o));
             } else if !o.closed {
                 debug_assert!(
                     o.escrowed_xcr.is_zero(),
@@ -1488,31 +1611,31 @@ impl LedgerState {
             }
         }
         if max_order_seq > 0 {
-            tree.insert(max_order_seq_leaf_hash(max_order_seq));
+            let _ = tree.try_insert(max_order_seq_leaf_hash(max_order_seq));
         }
         for h in self.handles.values() {
-            tree.insert(handle_leaf_hash(h));
+            let _ = tree.try_insert(handle_leaf_hash(h));
         }
         for (&(owner, lane), &seq) in &self.lane_nonces {
-            tree.insert(lane_leaf_hash(&owner, lane, seq));
+            let _ = tree.try_insert(lane_leaf_hash(&owner, lane, seq));
         }
         for art in self.deeds.values() {
-            tree.insert(deed_leaf_hash(art));
+            let _ = tree.try_insert(deed_leaf_hash(art));
         }
         for att in self.endorsements.values() {
-            tree.insert(endorsement_leaf_hash(att));
+            let _ = tree.try_insert(endorsement_leaf_hash(att));
         }
         for prop in self.polls.values() {
-            tree.insert(poll_leaf_hash(prop));
+            let _ = tree.try_insert(poll_leaf_hash(prop));
         }
         for (del, delegate) in &self.poll_delegations {
-            tree.insert(delegate_leaf_hash(del, delegate));
+            let _ = tree.try_insert(delegate_leaf_hash(del, delegate));
         }
         for sh in self.deposit_filters.values() {
-            tree.insert(shield_leaf_hash(sh));
+            let _ = tree.try_insert(shield_leaf_hash(sh));
         }
         if self.has_pq_pool_meta() {
-            tree.insert(pq_pool_meta_leaf_hash(
+            let _ = tree.try_insert(pq_pool_meta_leaf_hash(
                 self.pq_pool_total_notes,
                 self.pq_pool_active_era,
                 &self.pq_pool_note_acc,
@@ -1520,107 +1643,107 @@ impl LedgerState {
             ));
         }
         if !self.pq_pool_backup_frontier_384.is_empty() {
-            tree.insert(self.pq_pool_backup_frontier_384.leaf_hash());
+            let _ = tree.try_insert(self.pq_pool_backup_frontier_384.leaf_hash());
         }
         if let Some(h) = self.pq_pool_sunset_leaf() {
-            tree.insert(h);
+            let _ = tree.try_insert(h);
         }
         for (&era, note_root) in &self.retired_era_note_roots {
-            tree.insert(retired_era_note_root_leaf_hash(era, note_root));
+            let _ = tree.try_insert(retired_era_note_root_leaf_hash(era, note_root));
         }
         for (&era, nf_root) in &self.retired_era_nullifier_roots {
-            tree.insert(retired_era_nullifier_root_leaf_hash(era, nf_root));
+            let _ = tree.try_insert(retired_era_nullifier_root_leaf_hash(era, nf_root));
         }
         for nf in &self.revival_nullifiers {
-            tree.insert(revival_nullifier_leaf_hash(nf));
+            let _ = tree.try_insert(revival_nullifier_leaf_hash(nf));
         }
         for (&era, nfs) in &self.pq_pool_era_nullifiers {
             for nf in nfs {
-                tree.insert(pq_pool_era_nullifier_leaf_hash(era, nf));
+                let _ = tree.try_insert(pq_pool_era_nullifier_leaf_hash(era, nf));
             }
         }
         for raw_nf in &self.pq_pool_raw_nullifiers {
-            tree.insert(pq_pool_raw_nullifier_leaf_hash(raw_nf));
+            let _ = tree.try_insert(pq_pool_raw_nullifier_leaf_hash(raw_nf));
         }
         for root in &self.pq_pool_roots {
-            tree.insert(pq_root_leaf_hash(root));
+            let _ = tree.try_insert(pq_root_leaf_hash(root));
         }
         if let Some(live) = &self.pq_pool_live_root {
-            tree.insert(pq_pool_live_root_leaf_hash(live));
+            let _ = tree.try_insert(pq_pool_live_root_leaf_hash(live));
         }
         for frozen in &self.pq_pool_frozen_era_roots {
-            tree.insert(pq_pool_frozen_era_root_leaf_hash(frozen));
+            let _ = tree.try_insert(pq_pool_frozen_era_root_leaf_hash(frozen));
         }
         if let Some(first) = self.pq_pool_recent_roots.front() {
-            tree.insert(pq_recent_root_head_leaf_hash(first));
+            let _ = tree.try_insert(pq_recent_root_head_leaf_hash(first));
         }
         for i in 0..self.pq_pool_recent_roots.len().saturating_sub(1) {
-            tree.insert(pq_recent_root_edge_leaf_hash(
+            let _ = tree.try_insert(pq_recent_root_edge_leaf_hash(
                 &self.pq_pool_recent_roots[i],
                 &self.pq_pool_recent_roots[i + 1],
             ));
         }
         if let Some(last) = self.pq_pool_recent_roots.back() {
-            tree.insert(pq_recent_root_tail_leaf_hash(last));
+            let _ = tree.try_insert(pq_recent_root_tail_leaf_hash(last));
         }
         if !self.pq_pool_frontier.is_empty() {
-            tree.insert(pq_frontier_leaf_hash(&self.pq_pool_frontier));
+            let _ = tree.try_insert(pq_frontier_leaf_hash(&self.pq_pool_frontier));
         }
         if !self.pq_pool_clean_frontier.is_empty() {
-            tree.insert(pq_pool_clean_frontier_leaf_hash(
+            let _ = tree.try_insert(pq_pool_clean_frontier_leaf_hash(
                 &self.pq_pool_clean_frontier,
             ));
         }
         if !self.pq_pool_fast.is_empty() {
-            tree.insert(self.pq_pool_fast.leaf_hash());
+            let _ = tree.try_insert(self.pq_pool_fast.leaf_hash());
         }
         if !self.signal_tally.is_empty() {
-            tree.insert(self.signal_tally.leaf_hash());
+            let _ = tree.try_insert(self.signal_tally.leaf_hash());
         }
         if !self.holder_tally.is_empty() {
-            tree.insert(self.holder_tally.leaf_hash());
+            let _ = tree.try_insert(self.holder_tally.leaf_hash());
         }
         for (&version, snap) in &self.holder_proposal_snapshots {
-            tree.insert(holder_proposal_snapshot_leaf_hash(version, snap));
+            let _ = tree.try_insert(holder_proposal_snapshot_leaf_hash(version, snap));
         }
         if let Some(h) = self.fee_year_leaf() {
-            tree.insert(h);
+            let _ = tree.try_insert(h);
         }
         if let Some(h) = self.work_rate_leaf() {
-            tree.insert(h);
+            let _ = tree.try_insert(h);
         }
         if let Some(h) = self.forwarding_phi_leaf() {
-            tree.insert(h);
+            let _ = tree.try_insert(h);
         }
         if let Some(h) = self.epoch_difficulty_leaf() {
-            tree.insert(h);
+            let _ = tree.try_insert(h);
         }
         if let Some(h) = self.lane_fee_market_leaf() {
-            tree.insert(h);
+            let _ = tree.try_insert(h);
         }
         if !self.pq_pool_balance.is_zero() {
-            tree.insert(pq_bal_leaf_hash(self.pq_pool_balance));
+            let _ = tree.try_insert(pq_bal_leaf_hash(self.pq_pool_balance));
         }
         for pool in self.liquidity_pools.values() {
             locked_bits = locked_bits.saturating_add(pool.reserve_xcr.bits());
             if pool.total_lp_shares > 0 || !pool.reserve_xcr.is_zero() || pool.reserve_asset > 0 {
-                tree.insert(amm_pool_leaf_hash(pool));
+                let _ = tree.try_insert(amm_pool_leaf_hash(pool));
             }
         }
         for (&(owner, aid), &shares) in &self.amm_lp_shares {
             if shares > 0 {
-                tree.insert(amm_lp_leaf_hash(&owner, &aid, shares));
+                let _ = tree.try_insert(amm_lp_leaf_hash(&owner, &aid, shares));
             }
         }
         for (feed, reps) in &self.price_feeds {
             for (&rep, &(price, ts)) in reps {
-                tree.insert(price_feed_leaf_hash(feed, &rep, price, ts));
+                let _ = tree.try_insert(price_feed_leaf_hash(feed, &rep, price, ts));
             }
         }
         for cl in self.held_payments.values() {
             if !cl.closed {
                 locked_bits = locked_bits.saturating_add(cl.amount.bits());
-                tree.insert(held_payment_leaf_hash(cl));
+                let _ = tree.try_insert(held_payment_leaf_hash(cl));
             }
         }
         for rp in self.drops.values() {
@@ -1630,12 +1753,13 @@ impl LedgerState {
                         .bits()
                         .saturating_mul(u128::from(rp.remaining_claims)),
                 );
-                tree.insert(drop_leaf_hash(rp));
+                let _ = tree.try_insert(drop_leaf_hash(rp));
             }
         }
         for (&(owner, del), &(pk, role, bind_id)) in &self.role_proxies {
             if role > 0 {
-                tree.insert(restricted_key_leaf_hash(&owner, &del, &pk, role, &bind_id));
+                let _ =
+                    tree.try_insert(restricted_key_leaf_hash(&owner, &del, &pk, role, &bind_id));
             }
         }
         self.add_trade_key_leaves(&mut tree);
@@ -1644,7 +1768,7 @@ impl LedgerState {
         self.add_family_leaves(&mut tree);
         self.add_legacy_leaves(&mut tree);
         if self.compacted_legacy_count > 0 {
-            tree.insert(compacted_legacy_leaf_hash(
+            let _ = tree.try_insert(compacted_legacy_leaf_hash(
                 &self.compacted_legacy_root,
                 self.compacted_legacy_count,
             ));
@@ -1659,18 +1783,18 @@ impl LedgerState {
         locked_bits = locked_bits.saturating_add(self.recurring_mandates_into_tree(&mut tree));
         for entry in self.extensions.values() {
             locked_bits = locked_bits.saturating_add(entry.bond.bits());
-            tree.insert(extension_leaf_hash(entry));
+            let _ = tree.try_insert(extension_leaf_hash(entry));
         }
         for offer in self.swap_offers.values() {
             locked_bits = locked_bits.saturating_add(offer.xcr_amount.bits());
-            tree.insert(swap_offer_leaf_hash(offer));
+            let _ = tree.try_insert(swap_offer_leaf_hash(offer));
         }
         for (&(ext_id, asset_id), &amt) in &self.extension_locked {
             if !amt.is_zero() {
                 if asset_id == Hash32::ZERO {
                     locked_bits = locked_bits.saturating_add(amt.bits());
                 }
-                tree.insert(extension_locked_leaf_hash(&ext_id, &asset_id, amt));
+                let _ = tree.try_insert(extension_locked_leaf_hash(&ext_id, &asset_id, amt));
             }
         }
         for (&(src_shard, dst_shard, asset_id), &bits) in &self.cross_shard_locked {
@@ -1678,7 +1802,7 @@ impl LedgerState {
                 if asset_id == Hash32::ZERO {
                     locked_bits = locked_bits.saturating_add(bits);
                 }
-                tree.insert(cross_shard_locked_leaf_hash(
+                let _ = tree.try_insert(cross_shard_locked_leaf_hash(
                     src_shard, dst_shard, &asset_id, bits,
                 ));
             }
@@ -1687,23 +1811,28 @@ impl LedgerState {
             if bond_bits > 0 {
                 state_bonds_bits = state_bonds_bits.saturating_add(bond_bits);
                 locked_bits = locked_bits.saturating_add(bond_bits);
-                tree.insert(state_bond_lock_leaf_hash(&obj_id, bond_bits));
+                let _ = tree.try_insert(state_bond_lock_leaf_hash(&obj_id, bond_bits));
             }
         }
         for (&obj_id, &owner) in &self.state_bond_lock_owners {
             if self.state_bond_locks.get(&obj_id).copied().unwrap_or(0) > 0 {
-                tree.insert(state_bond_lock_owner_leaf_hash(&obj_id, &owner));
+                let _ = tree.try_insert(state_bond_lock_owner_leaf_hash(&obj_id, &owner));
             }
         }
         for (&(owner, _), policy) in &self.agent_quota_policies {
-            tree.insert(agent_quota_policy_leaf_hash(&owner, policy));
+            let _ = tree.try_insert(agent_quota_policy_leaf_hash(&owner, policy));
         }
         for (&(owner, agent), &(epoch, spent_bits)) in &self.agent_quota_epoch_spends {
             if spent_bits > 0 {
-                tree.insert(agent_quota_spend_leaf_hash(
+                let _ = tree.try_insert(agent_quota_spend_leaf_hash(
                     &owner, &agent, epoch, spent_bits,
                 ));
             }
+        }
+        for &(epoch, tx_id) in &self.finalized_tx_order {
+            let _ = tree.try_insert(crate::state_leaves::finalized_tx_order_leaf_hash(
+                epoch, &tx_id,
+            ));
         }
         self.archived_total_bits = self.add_archive_leaves(&mut tree);
         self.release_handover.add_leaves(&mut tree);
@@ -2042,14 +2171,14 @@ mod wide_commitment_and_wal_tests {
             assert_eq!(next_256, StateCommitment::V1_256(st.state_merkle_root()));
             assert_ne!(next_384, prev_384, "V2_384 did not change after mutation");
             assert_ne!(next_512, prev_512, "V3_512 did not change after mutation");
-            // Cached result must match uncached direct computation.
+            // Native 384-bit and 512-bit commitments must match direct native tree computation.
             assert_eq!(
                 next_384,
-                StateCommitment::V2_384(st.compute_wide_state_commitment_384())
+                StateCommitment::V2_384(st.state_commitment_true_384())
             );
             assert_eq!(
                 next_512,
-                StateCommitment::V3_512(st.compute_wide_state_commitment_512())
+                StateCommitment::V3_512(st.compute_true_wide_state_commitment_512())
             );
         };
 

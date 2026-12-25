@@ -37,7 +37,9 @@
 //! vault out (twice to one Account on one update), and a spent vault cannot be locked again.
 
 use xcr_consensus::{NetworkProfile, RuleSchedule};
-use xcr_contracts::credscript::{CredOp, CredScript, encode_witness_stack, sign_script_vault_lock};
+use xcr_contracts::credscript::{
+    CredOp, CredScript, sign_script_vault_lock, try_encode_witness_stack,
+};
 use xcr_contracts::keys::account_keypair;
 use xcr_primitives::{AccountState, Amount, ChainDomain, EpochId};
 use xcr_state::{LedgerState, WalRecord};
@@ -156,8 +158,8 @@ fn a_spent_vault_pays_out_once_and_cannot_be_locked_again() {
         .unwrap();
     let spend = NodeRpcRequest::SpendScriptVault {
         vault_id,
-        script_bytes: always_true().to_bytes(),
-        witness_bytes: encode_witness_stack(&[]),
+        script_bytes: always_true().try_to_bytes().unwrap(),
+        witness_bytes: try_encode_witness_stack(&[]).unwrap(),
         payouts: vec![(heir, half), (heir, rest)],
     };
     let before = state.total_live_accounted_bits();

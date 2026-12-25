@@ -87,7 +87,7 @@ impl LedgerState {
         if closing {
             self.insert_nullifier_mem(cid, update_acc);
         }
-        self.record_finalized_tx(cid);
+        self.record_finalized_tx_mem(cid, update_acc);
         true
     }
 }

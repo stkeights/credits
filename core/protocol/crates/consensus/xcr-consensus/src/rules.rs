@@ -253,12 +253,11 @@ pub const MAINNET_GENESIS_CPU_ZERO_BITS: u32 = 13;
 pub struct ProtocolRules {
     /// Protocol version: `1` at genesis, `+1` for each later entry in a network's table.
     pub version: u16,
-    /// Smallest fee, in bits, any transaction or contract call may pay.
+    /// Smallest fee, in bits, any transaction or contract call may pay when `elastic_fee_rooms`
+    /// is disabled.
     ///
-    /// **Intentional vs room 1-bit floor:** genesis `10` (`MIN_BASE_FEE_BITS`) is the sticky
-    /// instant/committee premium and stays signalable. Elastic rooms may fall to `1 bit` in quiet
-    /// eras (`elastic_fee_rooms`); that dust floor is not a bug and must not be “harmonised” up
-    /// to 10 (freeze SHOULD S2 / issuance S2).
+    /// When `elastic_fee_rooms` is enabled (Mainnet Genesis), all three dynamic congestion lanes
+    /// floor at `xcr_primitives::ELASTIC_FEE_FLOOR_BITS` (`1_000_000 bits = 10^-6 XCR`).
     pub min_base_fee_bits: u128,
     /// Largest committee that votes on finality in one epoch.
     pub max_committee_members: usize,
@@ -269,7 +268,9 @@ pub struct ProtocolRules {
     /// Accounts must use a quantum-safe (hybrid) spend key to register or be gossiped.
     pub hybrid_accounts_only: bool,
     /// Advisory polls (polls, votes, delegation) are accepted. They change no rule. Mainnet
-    /// never has it: its rules change only through compute-signalled upgrades.
+    /// never has it: Mainnet's monetary/fee/quorum/Genesis-feature rules are permanently frozen
+    /// at Epoch 0 (`check_frozen_mainnet_constitution_report`), permitting only narrowly-scoped
+    /// monotonic cryptographic-defense ratchets via compute + holder signalled upgrades.
     pub polls_enabled: bool,
     /// Largest offline allowance, in bits: money an account locks so that only payments signed
     /// offline can spend it (`docs/OFFLINE.md`). `0` turns offline allowances off. It caps what
@@ -348,13 +349,10 @@ pub struct ProtocolRules {
     /// when `S_live < L` and rationing the Security Endurance Pool over `3Y` during droughts.
     pub supply_line: bool,
     /// Three orthogonal congestion fee rooms (`fast_pay`, `contract_seal`, `shielded_pool`) that
-    /// step independently by `+/-12.5%` and reach `1 bit` (`10^-6 XCR`) in quiet eras
-    /// (`docs/SELF_REGULATION.md` `SR-06`).
+    /// step independently by `+/-12.5%` and floor at `ELASTIC_FEE_FLOOR_BITS` (`1_000_000 bits`
+    /// = `10^-6 XCR`) in quiet eras (`docs/SELF_REGULATION.md` `SR-06`).
     pub elastic_fee_rooms: bool,
-    /// Cap for ordered epoch-sealed contract operations per seal (default `256`). Signalable so
-    /// capacity can resize without rewriting fee code; genesis pins the launch default.
-    /// Intentional vs room quiet floor `1 bit` and [`Self::min_base_fee_bits`] (`10`): rooms may
-    /// fall to dust while the instant/committee path stays at the sticky 10-bit premium.
+    /// Cap for ordered epoch-sealed contract operations per seal (default `256`).
     pub seal_lane_capacity: u32,
     /// Cap for shielded-pool spends per seal (default `3_072`).
     pub shielded_lane_capacity: u32,
@@ -542,10 +540,10 @@ impl KeyRotationRules {
 }
 
 /// What a node answers, and a wallet says, when a shielded-pool deposit is refused because
-/// [`ProtocolRules::shielded_pool_deposits`] is off.
-pub const SHIELDED_DEPOSITS_CLOSED: &str = "shielded deposits open after the external audit of \
-     the shielded pool's proof system; until then this network accepts no deposits into the \
-     pool (spending and withdrawing notes that exist still work)";
+/// [`ProtocolRules::shielded_pool_deposits`] is disabled on a non-Mainnet test network (Mainnet
+/// ships with `shielded_pool_deposits = true` at Genesis).
+pub const SHIELDED_DEPOSITS_CLOSED: &str = "shielded deposits are disabled by this network's current protocol rules (spending and \
+     withdrawing notes that exist still work)";
 
 /// The heirs' claim window Mainnet launches with: two years of one-minute epochs, the same
 /// value as `xcr_state::DEFAULT_HEIR_CLAIM_WINDOW_EPOCHS`.
@@ -1661,7 +1659,7 @@ impl RuleSchedule {
                 Activation::Fixed { epoch, .. } => {
                     if self.network == NetworkProfile::Mainnet {
                         return Err(
-                            "Activation::Fixed is forbidden on Mainnet; use Signalled or pre-sunset PauseModule",
+                            "Activation::Fixed is forbidden on Mainnet; only precommitted crypto-defense Signalled ratchets are allowed",
                         );
                     }
                     if prev_fixed.is_some_and(|p| epoch <= p) {
@@ -1673,6 +1671,11 @@ impl RuleSchedule {
                 Activation::PauseModule {
                     epoch, module_id, ..
                 } => {
+                    if self.network == NetworkProfile::Mainnet {
+                        return Err(
+                            "Activation::PauseModule is forbidden on Mainnet (`C-02` / Frozen Mainnet Genesis Feature Invariant)",
+                        );
+                    }
                     if epoch.0 > BOOTSTRAP_SUNSET_EPOCHS {
                         return Err(
                             "PauseModule is only valid at or before BOOTSTRAP_SUNSET_EPOCHS",
@@ -2318,8 +2321,28 @@ mod tests {
 
     #[test]
     fn high03_pause_module_guards_all_fields_binds_module_id_and_ignores_failed_signalled() {
-        // 1. Valid PauseModule on Mainnet transitions ONLY the named peripheral toggle true -> false.
-        let mut valid_sched = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        // `C-02`: Mainnet unconditionally forbids `Activation::PauseModule` (all Genesis features
+        // stay enabled on Mainnet).
+        let mut mainnet_paused = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let mut mp = *mainnet_paused.rules_at(EpochId(0));
+        mp.version = 2;
+        mp.edge_relay_rewards = false;
+        mainnet_paused.entries.push(RuleEntry {
+            activation: Activation::PauseModule {
+                epoch: EpochId(100),
+                module_id: PausableModule::EdgeRelayRewards.module_id(),
+                reason: "forbidden on mainnet",
+            },
+            rules: mp,
+        });
+        assert!(
+            mainnet_paused.check().is_err(),
+            "C-02: Mainnet RuleSchedule::check must reject Activation::PauseModule"
+        );
+
+        // 1. Valid PauseModule on LocalDevnet transitions ONLY the named peripheral toggle true -> false.
+        let mut valid_sched = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        valid_sched.entries[0].rules.edge_relay_rewards = true;
         let mut paused = *valid_sched.rules_at(EpochId(0));
         paused.version = 2;
         paused.edge_relay_rewards = false;
@@ -2343,13 +2366,14 @@ mod tests {
         // 2. Sneaking ANY other field change (e.g. min_cpu_zero_bits, hybrid_accounts_only,
         //    seal_time_cap, or a different peripheral toggle) MUST fail `check()`!
         for mutate in [
-            |r: &mut ProtocolRules| r.min_cpu_zero_bits = 1,
-            |r: &mut ProtocolRules| r.hybrid_accounts_only = false,
-            |r: &mut ProtocolRules| r.seal_time_cap = false,
-            |r: &mut ProtocolRules| r.median_seal_clock = false,
-            |r: &mut ProtocolRules| r.reward_bound_shares = false,
-            |r: &mut ProtocolRules| r.shielded_pool_deposits = false, // wrong toggle for module 17!
-            |r: &mut ProtocolRules| r.seal_lane_capacity = 999_999,
+            |r: &mut ProtocolRules| r.min_cpu_zero_bits = r.min_cpu_zero_bits.wrapping_add(1),
+            |r: &mut ProtocolRules| r.hybrid_accounts_only = !r.hybrid_accounts_only,
+            |r: &mut ProtocolRules| r.seal_time_cap = !r.seal_time_cap,
+            |r: &mut ProtocolRules| r.median_seal_clock = !r.median_seal_clock,
+            |r: &mut ProtocolRules| r.reward_bound_shares = !r.reward_bound_shares,
+            // Wrong toggle for module 17!
+            |r: &mut ProtocolRules| r.shielded_pool_deposits = !r.shielded_pool_deposits,
+            |r: &mut ProtocolRules| r.seal_lane_capacity = r.seal_lane_capacity.wrapping_add(1),
         ] {
             let mut tampered = valid_sched.clone();
             mutate(&mut tampered.entries[1].rules);
@@ -2391,7 +2415,8 @@ mod tests {
         assert!(double_pause.check().is_err());
 
         // 4. PauseModule after a FAILED Signalled entry MUST NOT inherit the failed Signalled fields!
-        let mut with_failed_sig = RuleSchedule::for_network(NetworkProfile::Mainnet);
+        let mut with_failed_sig = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+        with_failed_sig.entries[0].rules.edge_relay_rewards = true;
         let base = *with_failed_sig.rules_at(EpochId(0));
         let mut sig_rules = base;
         sig_rules.version = 2;

@@ -577,6 +577,7 @@ impl RadixMerkleSet {
     /// Inserts `key` into the set in `O(log N)`, updating internal branch hashes along the path.
     /// Returns `true` if `key` was newly inserted, or `false` if it was already present or the
     /// `u64` node arena reached capacity (prefer [`Self::try_insert`] to distinguish overflow).
+    #[cfg(test)]
     pub fn insert(&mut self, key: Hash32) -> bool {
         self.try_insert(key).unwrap_or(false)
     }
@@ -651,21 +652,33 @@ impl RadixMerkleSet {
         true
     }
 
-    /// Atomically replaces an optional old leaf digest with an optional new leaf digest,
-    /// short-circuiting in `O(1)` (zero hashes) when `old_key == new_key`.
+    /// Fallible variant of [`Self::replace`] returning [`RadixArenaOverflow`] if insertion
+    /// exceeds the node arena capacity.
     #[inline]
-    pub fn replace(&mut self, old_key: Option<&Hash32>, new_key: Option<Hash32>) {
+    pub fn try_replace(
+        &mut self,
+        old_key: Option<&Hash32>,
+        new_key: Option<Hash32>,
+    ) -> Result<(), RadixArenaOverflow> {
         match (old_key, new_key) {
-            (Some(old), Some(new)) if *old == new => {}
+            (Some(old), Some(new)) if *old == new => Ok(()),
             (old, new) => {
                 if let Some(o) = old {
                     self.remove(o);
                 }
                 if let Some(n) = new {
-                    self.insert(n);
+                    self.try_insert(n)?;
                 }
+                Ok(())
             }
         }
+    }
+
+    /// Atomically replaces an optional old leaf digest with an optional new leaf digest,
+    /// short-circuiting in `O(1)` (zero hashes) when `old_key == new_key`.
+    #[inline]
+    pub fn replace(&mut self, old_key: Option<&Hash32>, new_key: Option<Hash32>) {
+        let _ = self.try_replace(old_key, new_key);
     }
 
     /// Generates a compact `O(log N)` [`RadixInclusionProof`] for `key`, if present.
@@ -1177,6 +1190,7 @@ impl RadixMerkleSet384 {
 
     /// Inserts native 48-byte `key` in `O(log N)`, returning `true` if newly inserted (or `false`
     /// if already present or the `u64` node arena reached capacity).
+    #[cfg(test)]
     pub fn insert(&mut self, key: Digest384) -> bool {
         self.try_insert(key).unwrap_or(false)
     }
@@ -1235,21 +1249,33 @@ impl RadixMerkleSet384 {
         true
     }
 
-    /// Replaces an optional old 48-byte leaf key with an optional new 48-byte leaf key,
-    /// short-circuiting in `O(1)` (zero hashes) when `old_key == new_key`.
+    /// Fallible variant of [`Self::replace`] returning [`RadixArenaOverflow`] if insertion
+    /// exceeds the node arena capacity.
     #[inline]
-    pub fn replace(&mut self, old_key: Option<&Digest384>, new_key: Option<Digest384>) {
+    pub fn try_replace(
+        &mut self,
+        old_key: Option<&Digest384>,
+        new_key: Option<Digest384>,
+    ) -> Result<(), RadixArenaOverflow> {
         match (old_key, new_key) {
-            (Some(old), Some(new)) if *old == new => {}
+            (Some(old), Some(new)) if *old == new => Ok(()),
             (old, new) => {
                 if let Some(o) = old {
                     self.remove(o);
                 }
                 if let Some(n) = new {
-                    self.insert(n);
+                    self.try_insert(n)?;
                 }
+                Ok(())
             }
         }
+    }
+
+    /// Replaces an optional old 48-byte leaf key with an optional new 48-byte leaf key,
+    /// short-circuiting in `O(1)` (zero hashes) when `old_key == new_key`.
+    #[inline]
+    pub fn replace(&mut self, old_key: Option<&Digest384>, new_key: Option<Digest384>) {
+        let _ = self.try_replace(old_key, new_key);
     }
 
     fn alloc(&mut self, node: Node384) -> Result<NodeIdx, RadixArenaOverflow> {

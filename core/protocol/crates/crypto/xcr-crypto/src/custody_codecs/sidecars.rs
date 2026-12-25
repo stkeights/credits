@@ -994,18 +994,28 @@ pub const SEGMENT_PLAIN_TAG_DOMAIN: &str = "XCR.SEGSTORE.PLAIN.V1";
 /// Domain tag authenticating `XCRSIX01` segment index sidecars.
 pub const SEGMENT_INDEX_TAG_DOMAIN: &str = "XCR.SEGSTORE.IDX.V1";
 
+/// Domain tag deriving hedged 24-byte XChaCha20-Poly1305 nonces for V2 `XCRSEG01` record frames.
+pub const SEGMENT_RECORD_NONCE_V2_DOMAIN: &str = "XCR.ENC_SEG_LOG.NONCE.V2";
+
 /// Fixed byte length of an `XCRSEG01` segment header (`44` bytes).
 pub const SEGMENT_HEADER_LEN: usize = 8 + 8 + 8 + 1 + 3 + 16;
-/// Fixed byte length of an `XCRSEG01` record frame header (`28` bytes).
+/// Fixed byte length of a V1 `XCRSEG01` record frame header (`28` bytes: 12B ChaCha20 nonce).
 pub const SEGMENT_FRAME_HEADER_LEN: usize = 4 + 8 + 1 + 3 + 12;
+/// Fixed byte length of a V2 `XCRSEG01` record frame header (`40` bytes: 24B XChaCha20 nonce).
+pub const SEGMENT_FRAME_V2_HEADER_LEN: usize = 4 + 8 + 1 + 3 + 24;
 /// Fixed byte length of an `XCRSEG01` record frame trailer (`20` bytes: 16B tag + 4B frame_len).
 pub const SEGMENT_FRAME_TRAILER_LEN: usize = 16 + 4;
-/// Total per-record framing overhead (`48` bytes).
+/// Total per-record framing overhead for V1 frames (`48` bytes).
 pub const SEGMENT_FRAME_OVERHEAD: usize = SEGMENT_FRAME_HEADER_LEN + SEGMENT_FRAME_TRAILER_LEN;
+/// Total per-record framing overhead for V2 frames (`60` bytes).
+pub const SEGMENT_FRAME_V2_OVERHEAD: usize =
+    SEGMENT_FRAME_V2_HEADER_LEN + SEGMENT_FRAME_TRAILER_LEN;
 /// Frame/header flag for unencrypted authenticated records.
 pub const SEGMENT_FLAG_PLAIN: u8 = 0x00;
-/// Frame/header flag for ChaCha20-Poly1305 AEAD-encrypted records.
+/// Frame/header flag for V1 ChaCha20-Poly1305 AEAD-encrypted records (12B nonce).
 pub const SEGMENT_FLAG_AEAD: u8 = 0x01;
+/// Frame flag for V2 XChaCha20-Poly1305 AEAD-encrypted records (24B hedged nonce).
+pub const RECORD_FRAME_V2: u8 = 0x02;
 /// Hard ceiling on segment metadata entries inside one `XCRSIX01` index (`256 Ki` entries = 8 MiB).
 pub const MAX_SEGMENT_INDEX_ENTRIES: usize = 262_144;
 
@@ -1219,8 +1229,81 @@ pub fn try_encode_segment_frame(
     Some(frame)
 }
 
-/// Decodes and verifies one `XCRSEG01` record frame, rejecting tampered MACs/tags, oversized
-/// payloads, mismatched flags, and all-zero AEAD nonces.
+/// Derives a hedged 24-byte XChaCha20-Poly1305 nonce for a V2 `XCRSEG01` record frame from
+/// fresh OS entropy plus `(key, domain, segment_id, record_seq)` under
+/// [`SEGMENT_RECORD_NONCE_V2_DOMAIN`] (`"XCR.ENC_SEG_LOG.NONCE.V2"`, `AUD-02`).
+#[must_use]
+pub fn derive_segment_record_nonce_v2(
+    key: &[u8; 32],
+    domain: &str,
+    segment_id: u64,
+    record_seq: u64,
+    os_entropy: &[u8; 32],
+) -> [u8; 24] {
+    let mut digest = domain_hash(
+        SEGMENT_RECORD_NONCE_V2_DOMAIN,
+        &[
+            os_entropy,
+            key,
+            domain.as_bytes(),
+            &segment_id.to_le_bytes(),
+            &record_seq.to_le_bytes(),
+        ],
+    )
+    .0;
+    let mut nonce = [0u8; 24];
+    nonce.copy_from_slice(&digest[..24]);
+    zeroize_bytes(&mut digest);
+    if is_zero_nonce_24(&nonce) {
+        nonce[0] = 1;
+    }
+    nonce
+}
+
+/// Encodes one V2 `XCRSEG01` record frame (`RECORD_FRAME_V2` with 24-byte XChaCha20-Poly1305
+/// nonce when `key.is_some()`, requiring a non-zero 24-byte `aead_nonce`; `SEGMENT_FLAG_PLAIN`
+/// when `key.is_none()`).
+#[must_use]
+pub fn try_encode_segment_frame_v2(
+    key: Option<&[u8; 32]>,
+    domain: &str,
+    segment_id: u64,
+    record_seq: u64,
+    payload: &[u8],
+    aead_nonce: Option<[u8; 24]>,
+) -> Option<Vec<u8>> {
+    let Some(k) = key else {
+        return try_encode_segment_frame(None, domain, segment_id, record_seq, payload, None);
+    };
+    let nonce = aead_nonce?;
+    if is_zero_nonce_24(&nonce) {
+        return None;
+    }
+    let payload_len = u32::try_from(payload.len()).ok()?;
+    let frame_len_usize = SEGMENT_FRAME_V2_OVERHEAD.checked_add(payload.len())?;
+    let frame_len = u32::try_from(frame_len_usize).ok()?;
+    let flags = RECORD_FRAME_V2;
+
+    let mut body = payload.to_vec();
+    let aad = build_segment_frame_aad(domain, segment_id, record_seq, flags, payload_len);
+    let auth_tag = xchacha20_seal_in_place(k, &nonce, &aad, &mut body);
+
+    let mut frame = Vec::with_capacity(frame_len_usize);
+    frame.extend_from_slice(&payload_len.to_le_bytes());
+    frame.extend_from_slice(&record_seq.to_le_bytes());
+    frame.push(flags);
+    frame.extend_from_slice(&[0u8; 3]);
+    frame.extend_from_slice(&nonce);
+    frame.extend_from_slice(&body);
+    frame.extend_from_slice(&auth_tag);
+    frame.extend_from_slice(&frame_len.to_le_bytes());
+    zeroize_vec(&mut body);
+    Some(frame)
+}
+
+/// Decodes and verifies one V1 (`SEGMENT_FLAG_PLAIN` / `SEGMENT_FLAG_AEAD`) or V2
+/// (`RECORD_FRAME_V2`) `XCRSEG01` record frame, rejecting tampered MACs/tags, oversized payloads,
+/// mismatched flags, and all-zero AEAD nonces.
 #[must_use]
 pub fn decode_segment_frame(
     frame_bytes: &[u8],
@@ -1236,56 +1319,105 @@ pub fn decode_segment_frame(
     if payload_len > max_record_bytes {
         return None;
     }
-    let expected_frame_len = SEGMENT_FRAME_OVERHEAD.checked_add(payload_len)?;
-    if frame_bytes.len() != expected_frame_len {
-        return None;
-    }
     let record_seq = u64::from_le_bytes(frame_bytes[4..12].try_into().ok()?);
     let flags = frame_bytes[12];
     if frame_bytes[13..16] != [0, 0, 0] {
         return None;
     }
-    let expected_flags = if key.is_some() {
-        SEGMENT_FLAG_AEAD
-    } else {
-        SEGMENT_FLAG_PLAIN
-    };
-    if flags != expected_flags {
-        return None;
-    }
-    let nonce: [u8; 12] = frame_bytes[16..28].try_into().ok()?;
-    if key.is_some() && is_zero_nonce(&nonce) {
-        return None;
-    }
-    let body_end = SEGMENT_FRAME_HEADER_LEN + payload_len;
-    let tag_end = body_end + 16;
-    let tag: [u8; 16] = frame_bytes[body_end..tag_end].try_into().ok()?;
-    let trailer_len =
-        u32::from_le_bytes(frame_bytes[tag_end..tag_end + 4].try_into().ok()?) as usize;
-    if trailer_len != expected_frame_len {
-        return None;
-    }
 
-    let mut payload = frame_bytes[SEGMENT_FRAME_HEADER_LEN..body_end].to_vec();
-    if let Some(k) = key {
-        let aad =
-            build_segment_frame_aad(domain, segment_id, record_seq, flags, payload_len as u32);
-        if !open_in_place(k, &nonce, &aad, &mut payload, &tag) {
-            zeroize_vec(&mut payload);
-            return None;
+    match (key, flags) {
+        (Some(k), RECORD_FRAME_V2) => {
+            let expected_frame_len = SEGMENT_FRAME_V2_OVERHEAD.checked_add(payload_len)?;
+            if frame_bytes.len() != expected_frame_len {
+                return None;
+            }
+            let nonce: [u8; 24] = frame_bytes[16..40].try_into().ok()?;
+            if is_zero_nonce_24(&nonce) {
+                return None;
+            }
+            let body_end = SEGMENT_FRAME_V2_HEADER_LEN + payload_len;
+            let tag_end = body_end + 16;
+            let tag: [u8; 16] = frame_bytes[body_end..tag_end].try_into().ok()?;
+            let trailer_len =
+                u32::from_le_bytes(frame_bytes[tag_end..tag_end + 4].try_into().ok()?) as usize;
+            if trailer_len != expected_frame_len {
+                return None;
+            }
+            let mut payload = frame_bytes[SEGMENT_FRAME_V2_HEADER_LEN..body_end].to_vec();
+            let aad =
+                build_segment_frame_aad(domain, segment_id, record_seq, flags, payload_len as u32);
+            if !xchacha20_open_in_place(k, &nonce, &aad, &mut payload, &tag) {
+                zeroize_vec(&mut payload);
+                return None;
+            }
+            Some(SegmentFrameRecord {
+                seq: record_seq,
+                segment_id,
+                payload,
+            })
         }
-    } else {
-        let expected_tag =
-            segment_plain_frame_tag(domain, segment_id, record_seq, payload_len as u32, &payload);
-        if !ct_eq_slice(&tag, &expected_tag) {
-            return None;
+        (Some(k), SEGMENT_FLAG_AEAD) => {
+            let expected_frame_len = SEGMENT_FRAME_OVERHEAD.checked_add(payload_len)?;
+            if frame_bytes.len() != expected_frame_len {
+                return None;
+            }
+            let nonce: [u8; 12] = frame_bytes[16..28].try_into().ok()?;
+            if is_zero_nonce(&nonce) {
+                return None;
+            }
+            let body_end = SEGMENT_FRAME_HEADER_LEN + payload_len;
+            let tag_end = body_end + 16;
+            let tag: [u8; 16] = frame_bytes[body_end..tag_end].try_into().ok()?;
+            let trailer_len =
+                u32::from_le_bytes(frame_bytes[tag_end..tag_end + 4].try_into().ok()?) as usize;
+            if trailer_len != expected_frame_len {
+                return None;
+            }
+            let mut payload = frame_bytes[SEGMENT_FRAME_HEADER_LEN..body_end].to_vec();
+            let aad =
+                build_segment_frame_aad(domain, segment_id, record_seq, flags, payload_len as u32);
+            if !open_in_place(k, &nonce, &aad, &mut payload, &tag) {
+                zeroize_vec(&mut payload);
+                return None;
+            }
+            Some(SegmentFrameRecord {
+                seq: record_seq,
+                segment_id,
+                payload,
+            })
         }
+        (None, SEGMENT_FLAG_PLAIN) => {
+            let expected_frame_len = SEGMENT_FRAME_OVERHEAD.checked_add(payload_len)?;
+            if frame_bytes.len() != expected_frame_len {
+                return None;
+            }
+            let body_end = SEGMENT_FRAME_HEADER_LEN + payload_len;
+            let tag_end = body_end + 16;
+            let tag: [u8; 16] = frame_bytes[body_end..tag_end].try_into().ok()?;
+            let trailer_len =
+                u32::from_le_bytes(frame_bytes[tag_end..tag_end + 4].try_into().ok()?) as usize;
+            if trailer_len != expected_frame_len {
+                return None;
+            }
+            let payload = frame_bytes[SEGMENT_FRAME_HEADER_LEN..body_end].to_vec();
+            let expected_tag = segment_plain_frame_tag(
+                domain,
+                segment_id,
+                record_seq,
+                payload_len as u32,
+                &payload,
+            );
+            if !ct_eq_slice(&tag, &expected_tag) {
+                return None;
+            }
+            Some(SegmentFrameRecord {
+                seq: record_seq,
+                segment_id,
+                payload,
+            })
+        }
+        _ => None,
     }
-    Some(SegmentFrameRecord {
-        seq: record_seq,
-        segment_id,
-        payload,
-    })
 }
 
 fn segment_index_tag(key: Option<&[u8; 32]>, domain: &str, body: &[u8]) -> [u8; 16] {

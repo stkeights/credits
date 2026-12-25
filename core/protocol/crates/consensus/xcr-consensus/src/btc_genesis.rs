@@ -1135,9 +1135,10 @@ mod tests {
         let Some(checkpoint) = MAINNET_BTC_GENESIS_CHECKPOINT else {
             panic!(
                 "MAINNET_BTC_GENESIS_CHECKPOINT is not pinned: this build can never unlock Mainnet \
-                 Epoch 0. Pin a Bitcoin block 24 to 48 hours older than {} in \
-                 crates/consensus/xcr-consensus/src/btc_genesis.rs before the final readiness release \
-                 (docs/RELEASE_AND_OPERATIONS.md, \"Pinning the Bitcoin genesis checkpoint\").",
+                 Epoch 0. Pin a Bitcoin block between 12 and 72 hours (recommended 24 to 48 hours) \
+                 older than {} in crates/consensus/xcr-consensus/src/btc_genesis.rs before the \
+                 final readiness release (docs/RELEASE_AND_OPERATIONS.md, \"Pinning the Bitcoin \
+                 genesis checkpoint\").",
                 crate::MAINNET_GENESIS_ISO8601
             );
         };

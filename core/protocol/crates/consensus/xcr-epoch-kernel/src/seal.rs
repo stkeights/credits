@@ -300,6 +300,22 @@ pub fn seal_body_digest(
     })
 }
 
+/// Fallible supply-line body digest (`XCR.MESH.SEAL_BODY.V2`), failing closed if any reserve or
+/// share fails canonical wire encoding.
+pub fn try_seal_body_digest_v2(
+    ops: &[Hash32],
+    reserves: &SealReserves,
+    settled_fees: Amount,
+    shares: &[(ComputeShare, PublicKey, PublicKey)],
+    trailing_fee_ems_after_bits: u128,
+) -> Result<Hash32, &'static str> {
+    let v1 = try_seal_body_digest(ops, reserves, settled_fees, shares)?;
+    Ok(domain_hash(
+        "XCR.MESH.SEAL_BODY.V2",
+        &[v1.as_bytes(), &trailing_fee_ems_after_bits.to_le_bytes()],
+    ))
+}
+
 /// Supply-line body digest (`XCR.MESH.SEAL_BODY.V2`, `docs/SUPPLY_MANAGEMENT.md` §2.4,
 /// `docs/SELF_REGULATION.md` `SR-01`), committing to `trailing_fee_ems_after_bits` without altering
 /// `SealHeader::ENCODED_LEN`.
@@ -392,6 +408,40 @@ pub fn seal_chain_domain_hash(chain: &ChainDomain) -> Hash32 {
     chain_domain_hash("XCR.MESH.CHAIN_DOMAIN.V1", chain, &[])
 }
 
+/// Fallible V3 seal body digest (`XCR.MESH.SEAL_BODY.V3`), failing closed if any reserve or share
+/// fails canonical wire encoding.
+#[allow(clippy::too_many_arguments)]
+pub fn try_seal_body_digest_v3(
+    ops: &[Hash32],
+    reserves: &SealReserves,
+    settled_fees: Amount,
+    shares: &[(ComputeShare, PublicKey, PublicKey)],
+    trailing_fee_ems_after_bits: Option<u128>,
+    relay_context_digest: Hash32,
+    payout_root: Hash32,
+    cumulative_ponc_work: u128,
+    shard_id: ShardId,
+    chain_domain_commitment: Hash32,
+    state_root: Hash32,
+) -> Result<Hash32, &'static str> {
+    let base = match trailing_fee_ems_after_bits {
+        Some(after) => try_seal_body_digest_v2(ops, reserves, settled_fees, shares, after)?,
+        None => try_seal_body_digest(ops, reserves, settled_fees, shares)?,
+    };
+    Ok(domain_hash(
+        "XCR.MESH.SEAL_BODY.V3",
+        &[
+            base.as_bytes(),
+            relay_context_digest.as_bytes(),
+            payout_root.as_bytes(),
+            &cumulative_ponc_work.to_le_bytes(),
+            &shard_id.to_le_bytes(),
+            chain_domain_commitment.as_bytes(),
+            state_root.as_bytes(),
+        ],
+    ))
+}
+
 /// V3 seal body digest (`XCR.MESH.SEAL_BODY.V3`), extending `V1`/`V2` by committing to
 /// `relay_context_digest`, `payout_root`, `cumulative_ponc_work`, `shard_id`,
 /// `chain_domain_hash`, and `state_root`.
@@ -424,6 +474,25 @@ pub fn seal_body_digest_v3(
             chain_domain_commitment.as_bytes(),
             state_root.as_bytes(),
         ],
+    )
+}
+
+/// Canonical consensus-deterministic `tx_batch_root` every `RecursiveZkState` /
+/// [`xcr_ponc::ZkFoldBatchProof`] for `sealing_epoch` MUST commit to (`B-04` / `B-05`).
+///
+/// It is anchored to `last_seal_id` (the id of the seal that opened `sealing_epoch`), which every
+/// honest node holds identically and which is unpredictable before that seal is certified, so a
+/// fold can neither be precomputed against a dummy digest nor diverge between validators.
+#[must_use]
+pub fn canonical_epoch_tx_batch_root(
+    chain: &ChainDomain,
+    last_seal_id: &Hash32,
+    sealing_epoch: EpochId,
+) -> Hash32 {
+    chain_domain_hash(
+        "XCR.EPOCH.TX_BATCH_ROOT.V1",
+        chain,
+        &[last_seal_id.as_bytes(), &sealing_epoch.0.to_le_bytes()],
     )
 }
 
@@ -519,6 +588,8 @@ pub struct SealOutcome {
     pub dust_swept_deposited_bits: u128,
     /// Cumulative `dust_swept_bits` accounted into the Security Endurance Pool after this seal (`[M-01]`).
     pub dust_swept_dripped_after_bits: u128,
+    /// `true` iff depositing epoch endurance inflows or swept dust overflowed `u128::MAX` (`E-03`).
+    pub endurance_overflowed: bool,
 }
 
 /// The money supply as a seal finds it, before its own operations run: what circulates (the
@@ -1074,10 +1145,12 @@ pub fn seal_outcome_with_seed_context_and_exclusions(
     } else {
         (verified.dag.settle_epoch_with_split(split, drip), 0)
     };
+    let mut endurance_overflowed = false;
     if endurance_after
         .deposit(settlement.endurance_deposited)
         .is_err()
     {
+        endurance_overflowed = true;
         endurance_after.balance = Amount::from_bits(u128::MAX);
     }
     // [M-01] Drip any pending `dust_swept_bits` cleanly into the Security Endurance Pool
@@ -1088,6 +1161,7 @@ pub fn seal_outcome_with_seed_context_and_exclusions(
             .deposit(Amount::from_bits(dust_swept_deposited_bits))
             .is_err()
     {
+        endurance_overflowed = true;
         endurance_after.balance = Amount::from_bits(u128::MAX);
     }
     let dust_swept_dripped_after_bits = supply
@@ -1244,8 +1318,9 @@ pub fn seal_outcome_with_seed_context_and_exclusions(
             .filter(|&it| it > 0)
             .map(|it| it.min(xcr_consensus::MAX_SEED_VDF_ITERATIONS))
             .unwrap_or_else(|| {
-                xcr_consensus::sequential_seed_delay::seed_vdf_iterations_for_network(
+                xcr_consensus::sequential_seed_delay::seed_vdf_iterations_for_epoch(
                     rules.network(),
+                    verified.dag.min_difficulty_q8,
                 )
             });
         let proof = xcr_consensus::sequential_seed_delay::prove_ungrindable_epoch_seed(
@@ -1255,6 +1330,10 @@ pub fn seal_outcome_with_seed_context_and_exclusions(
             &sorted_share_root,
             expected_iterations,
         );
+        #[allow(clippy::expect_used)]
+        // INVARIANT (`B-19`): `proof` was just produced with exact `expected_iterations` and
+        // MUST verify via `derive_epoch_seed_with_delay_proof_exact`; never fall back to an
+        // unverified output seed.
         derive_epoch_seed_with_delay_proof_exact(
             rules.network(),
             next_epoch,
@@ -1267,7 +1346,7 @@ pub fn seal_outcome_with_seed_context_and_exclusions(
             }),
             expected_iterations,
         )
-        .unwrap_or_else(|| derive_epoch_seed(rules.network(), next_epoch, &proof.output_seed))
+        .expect("freshly proved VDF seed proof must satisfy exact verification")
     } else {
         derive_epoch_seed(rules.network(), next_epoch, &qc_binding)
     };
@@ -1291,6 +1370,7 @@ pub fn seal_outcome_with_seed_context_and_exclusions(
         relay_payout_total_bits,
         dust_swept_deposited_bits,
         dust_swept_dripped_after_bits,
+        endurance_overflowed,
     }
 }
 
@@ -1787,41 +1867,46 @@ pub fn verify_seal_shares_with_zk_proofs_pinned_and_eligible_relays(
     zk_batch_proofs: &[xcr_ponc::ZkFoldBatchProof],
     eligible_edge_relays: Option<&BTreeSet<Address>>,
 ) -> Result<VerifiedSeal, SealRejected> {
-    let verifier: Option<alloc::sync::Arc<dyn xcr_ponc::ZkStateVerifier>> =
-        if zk_batch_proofs.is_empty() {
-            None
-        } else {
-            let mut canonical = xcr_ponc::CanonicalZkFoldVerifier::new();
-            canonical.expected_epoch = Some(sealing_epoch);
-            for bp in zk_batch_proofs {
-                if bp.epoch != sealing_epoch
-                    || bp.epoch_seed != *epoch_seed
-                    || bp.tx_batch_root == Hash32::ZERO
-                    || bp.prev_state_root == Hash32::ZERO
-                {
-                    return Err(SealRejected("a seal's ZK batch proof is invalid"));
-                }
-                if let Some(expected_prev) = expected_prev_state_root
-                    && expected_prev != Hash32::ZERO
-                    && bp.prev_state_root != expected_prev
-                {
-                    return Err(SealRejected(
-                        "a seal's ZK batch proof prev_state_root does not match ledger state",
-                    ));
-                }
-                if let Some(expected_tx_root) = expected_tx_batch_root
-                    && bp.tx_batch_root != *expected_tx_root
-                {
+    let verifier: Option<alloc::sync::Arc<dyn xcr_ponc::ZkStateVerifier>> = if zk_batch_proofs
+        .is_empty()
+    {
+        None
+    } else {
+        let mut canonical = xcr_ponc::CanonicalZkFoldVerifier::new();
+        canonical.expected_epoch = Some(sealing_epoch);
+        for bp in zk_batch_proofs {
+            if bp.epoch != sealing_epoch
+                || bp.epoch_seed != *epoch_seed
+                || bp.tx_batch_root == Hash32::ZERO
+                || bp.prev_state_root == Hash32::ZERO
+            {
+                return Err(SealRejected("a seal's ZK batch proof is invalid"));
+            }
+            if let Some(expected_prev) = expected_prev_state_root
+                && expected_prev != Hash32::ZERO
+                && bp.prev_state_root != expected_prev
+            {
+                return Err(SealRejected(
+                    "a seal's ZK batch proof prev_state_root does not match ledger state",
+                ));
+            }
+            if let Some(expected_tx_root) = expected_tx_batch_root {
+                if bp.tx_batch_root != *expected_tx_root {
                     return Err(SealRejected(
                         "a seal's ZK batch proof tx_batch_root does not match epoch tx batch root",
                     ));
                 }
-                if !bp.verify() || !canonical.register_verified_batch_proof(bp.clone()) {
-                    return Err(SealRejected("a seal's ZK batch proof is invalid"));
-                }
+            } else if rules.network() == NetworkProfile::Mainnet {
+                return Err(SealRejected(
+                    "Mainnet ZK batch proof requires pinned expected_tx_batch_root (B-04)",
+                ));
             }
-            Some(alloc::sync::Arc::new(canonical))
-        };
+            if !bp.verify() || !canonical.register_verified_batch_proof(bp.clone()) {
+                return Err(SealRejected("a seal's ZK batch proof is invalid"));
+            }
+        }
+        Some(alloc::sync::Arc::new(canonical))
+    };
     verify_seal_shares_with_zk_verifier_and_eligible_relays(
         rules,
         sealing_epoch,
@@ -2300,15 +2385,18 @@ pub enum Verdict {
 }
 
 /// Derives the canonical `(ops_requiring_fee, matured_fee_floor_bits)` fee-starvation guard
-/// inputs (`CONS-11`) from the count of sealed contract operations `ops_len` and the validator's
-/// `unsettled_fee_bits`.
+/// inputs (`CONS-11` / `B-09`) from the count of sealed contract operations `ops_len` and the
+/// validator's `unsettled_fee_bits`.
 ///
-/// Whenever `unsettled_fee_bits > 0`, at least `1` bit of fees must settle and every sealed
-/// contract operation requires a non-zero settled fee; when `unsettled_fee_bits <= 0` (e.g., an
-/// epoch whose operations only used free daily transfers), both values are `0`.
+/// Whenever `unsettled_fee_bits > 0`, requires at least `90%` of `unsettled_fee_bits` (minimum
+/// `1` bit) so a proposer cannot withhold fees by settling `1` bit out of a large accrued total
+/// while tolerating minor late-gossip variance; when `unsettled_fee_bits <= 0`, both values are `0`.
 pub const fn seal_fee_floor_for_ops(ops_len: usize, unsettled_fee_bits: i128) -> (usize, u128) {
     if unsettled_fee_bits > 0 {
-        (ops_len, 1)
+        let seen = unsettled_fee_bits as u128;
+        let ninety_pct = seen.saturating_mul(9) / 10;
+        let floor = if ninety_pct > 1 { ninety_pct } else { 1 };
+        (ops_len, floor)
     } else {
         (0, 0)
     }
@@ -4708,8 +4796,9 @@ mod tests {
         meta.insert(kp.address(), (kp.public_key(), kp.public_key()));
         let authors = author_shares(&shares, |a| verified.author_weight(a));
 
-        assert_eq!(seal_fee_floor_for_ops(3, 500), (3, 1));
-        assert_eq!(seal_fee_floor_for_ops(0, 500), (0, 1));
+        assert_eq!(seal_fee_floor_for_ops(3, 500), (3, 450));
+        assert_eq!(seal_fee_floor_for_ops(0, 500), (0, 450));
+        assert_eq!(seal_fee_floor_for_ops(3, 1), (3, 1));
         assert_eq!(seal_fee_floor_for_ops(3, 0), (0, 0));
         assert_eq!(seal_fee_floor_for_ops(3, -10), (0, 0));
 
@@ -4742,7 +4831,21 @@ mod tests {
             judge_seal_with_ops_and_unsettled_fees(
                 &SealToJudge {
                     time_unix: 1_000,
-                    settled_fees: Amount::from_bits(1),
+                    settled_fees: Amount::from_bits(449),
+                    verified: &verified,
+                    authors: &authors,
+                },
+                true,
+                &view_with_fees,
+                2,
+            ),
+            Verdict::Invalid
+        );
+        assert_eq!(
+            judge_seal_with_ops_and_unsettled_fees(
+                &SealToJudge {
+                    time_unix: 1_000,
+                    settled_fees: Amount::from_bits(450),
                     verified: &verified,
                     authors: &authors,
                 },
@@ -7319,5 +7422,24 @@ mod tests {
         assert!(exit_out.trailing_fee_ems_after_bits > 0);
         assert!(exit_out.settlement.endurance_deposited.bits() * 2 >= expected_1y_drip);
         assert!(exit_out.settlement.endurance_drip.bits() >= BITS_PER_CREDIT / 2);
+    }
+}
+
+#[cfg(test)]
+mod canonical_tx_batch_root_tests {
+    use super::*;
+
+    #[test]
+    fn b04_canonical_epoch_tx_batch_root_is_deterministic_and_binds_seal_epoch_and_chain() {
+        let main = NetworkProfile::Mainnet.chain_domain();
+        let test = NetworkProfile::TestnetBeta.chain_domain();
+        let seal_a = Hash32([0xA1; 32]);
+        let seal_b = Hash32([0xB2; 32]);
+        let r = canonical_epoch_tx_batch_root(&main, &seal_a, EpochId(7));
+        assert_eq!(r, canonical_epoch_tx_batch_root(&main, &seal_a, EpochId(7)));
+        assert_ne!(r, Hash32::ZERO);
+        assert_ne!(r, canonical_epoch_tx_batch_root(&main, &seal_b, EpochId(7)));
+        assert_ne!(r, canonical_epoch_tx_batch_root(&main, &seal_a, EpochId(8)));
+        assert_ne!(r, canonical_epoch_tx_batch_root(&test, &seal_a, EpochId(7)));
     }
 }

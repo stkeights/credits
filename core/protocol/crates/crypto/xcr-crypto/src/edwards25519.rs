@@ -50,6 +50,7 @@ use crate::x25519::{
     fe_sq, fe_sq_n, fe_sub_lazy, fe_sub_lazy4, pack25519, sel25519, unpack25519,
 };
 use crate::{Sha256, ct_eq_slice, domain_hash};
+use xcr_primitives::U256;
 
 struct CachedCurveConsts {
     d: Fe25519,
@@ -252,6 +253,12 @@ impl Eq for Scalar {}
 impl Scalar {
     pub const ZERO: Self = Self([0u8; 32]);
 
+    /// Volatile-zeroizes this scalar's raw bytes in place (`K-09`).
+    #[inline]
+    pub fn zeroize(&mut self) {
+        crate::zeroize_bytes(&mut self.0);
+    }
+
     #[inline]
     pub const fn from_u64(v: u64) -> Self {
         let mut out = [0u8; 32];
@@ -305,7 +312,7 @@ impl Scalar {
     /// Parses a canonical 32-byte little-endian encoding modulo `l`, returning `None` if `bytes >= l`.
     #[inline]
     pub fn from_canonical_bytes(bytes: &[u8; 32]) -> Option<Self> {
-        let U128Pair { hi, lo } = bytes32_to_u128_pair(bytes);
+        let U256 { hi, lo } = bytes32_to_u256(bytes);
         let (_, b1) = lo.overflowing_sub(L_LO);
         let (_, b2) = hi.overflowing_sub(L_HI.wrapping_add(b1 as u128));
         if !core::hint::black_box(b2) {
@@ -487,8 +494,8 @@ impl Add for Scalar {
 
     #[inline]
     fn add(self, rhs: Self) -> Self::Output {
-        let a = bytes32_to_u128_pair(&self.0);
-        let b = bytes32_to_u128_pair(&rhs.0);
+        let a = bytes32_to_u256(&self.0);
+        let b = bytes32_to_u256(&rhs.0);
         let (sum_lo, carry) = a.lo.overflowing_add(b.lo);
         let sum_hi = a.hi.wrapping_add(b.hi).wrapping_add(carry as u128);
 
@@ -497,7 +504,7 @@ impl Add for Scalar {
         let keep_mask = core::hint::black_box((b2 as u128).wrapping_neg());
         let final_lo = (sub_lo & !keep_mask) | (sum_lo & keep_mask);
         let final_hi = (sub_hi & !keep_mask) | (sum_hi & keep_mask);
-        Self(u128_pair_to_bytes32(U128Pair {
+        Self(u256_to_bytes32(U256 {
             hi: final_hi,
             lo: final_lo,
         }))
@@ -518,13 +525,13 @@ impl Neg for Scalar {
 
     #[inline]
     fn neg(self) -> Self::Output {
-        let U128Pair { hi, lo } = bytes32_to_u128_pair(&self.0);
+        let U256 { hi, lo } = bytes32_to_u256(&self.0);
         let (sub_lo, borrow) = L_LO.overflowing_sub(lo);
         let sub_hi = L_HI.wrapping_sub(hi).wrapping_sub(borrow as u128);
         let nz = (lo as u64) | ((lo >> 64) as u64) | (hi as u64) | ((hi >> 64) as u64);
         let is_nz = ((nz | nz.wrapping_neg()) >> 63) as u128;
         let mask = core::hint::black_box(is_nz.wrapping_neg());
-        Self(u128_pair_to_bytes32(U128Pair {
+        Self(u256_to_bytes32(U256 {
             hi: sub_hi & mask,
             lo: sub_lo & mask,
         }))
@@ -675,22 +682,14 @@ fn reduce_512_limbs_mod_l(limbs: [u128; 8]) -> [u8; 32] {
     let final_lo = (sub_lo & !keep_mask) | (lo1 & keep_mask);
     let final_hi = (sub_hi & !keep_mask) | (hi1 & keep_mask);
 
-    u128_pair_to_bytes32(U128Pair {
+    u256_to_bytes32(U256 {
         hi: final_hi,
         lo: final_lo,
     })
 }
 
-/// Named 256-bit unsigned integer pair (`hi * 2^128 + lo`), avoiding positional `(u128, u128)`
-/// tuple limb-order confusion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct U128Pair {
-    hi: u128,
-    lo: u128,
-}
-
 #[inline]
-fn bytes32_to_u128_pair(b: &[u8; 32]) -> U128Pair {
+fn bytes32_to_u256(b: &[u8; 32]) -> U256 {
     let lo = u128::from_le_bytes([
         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
         b[14], b[15],
@@ -699,11 +698,11 @@ fn bytes32_to_u128_pair(b: &[u8; 32]) -> U128Pair {
         b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23], b[24], b[25], b[26], b[27], b[28],
         b[29], b[30], b[31],
     ]);
-    U128Pair { hi, lo }
+    U256 { hi, lo }
 }
 
 #[inline]
-fn u128_pair_to_bytes32(pair: U128Pair) -> [u8; 32] {
+fn u256_to_bytes32(pair: U256) -> [u8; 32] {
     let mut out = [0u8; 32];
     out[0..16].copy_from_slice(&pair.lo.to_le_bytes());
     out[16..32].copy_from_slice(&pair.hi.to_le_bytes());
@@ -1480,7 +1479,7 @@ mod tests {
             lo = n_lo;
             hi = hi.wrapping_sub(L_HI).wrapping_sub(borrow as u128);
         }
-        u128_pair_to_bytes32(U128Pair { hi, lo })
+        u256_to_bytes32(U256 { hi, lo })
     }
 
     fn legacy_hash_from_parts(domain: &str, parts: &[&[u8]]) -> Scalar {
@@ -1616,10 +1615,10 @@ mod tests {
             );
         }
         // Check exact boundary `l - 1`, `l`, `l + 1`, `2*l - 1`, `2*l`:
-        let l_bytes = u128_pair_to_bytes32(U128Pair { hi: L_HI, lo: L_LO });
+        let l_bytes = u256_to_bytes32(U256 { hi: L_HI, lo: L_LO });
         for delta in [-2i128, -1, 0, 1, 2] {
             let mut wide = [0u8; 64];
-            let U128Pair { hi, lo } = bytes32_to_u128_pair(&l_bytes);
+            let U256 { hi, lo } = bytes32_to_u256(&l_bytes);
             let adj_lo = (lo as i128 + delta) as u128;
             wide[0..16].copy_from_slice(&adj_lo.to_le_bytes());
             wide[16..32].copy_from_slice(&hi.to_le_bytes());

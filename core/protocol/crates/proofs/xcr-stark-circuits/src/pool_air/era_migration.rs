@@ -142,6 +142,12 @@ const U32_MAX_FP: Fp = Fp::new(u32::MAX as u64);
 // ============================================================================================== //
 
 /// Extracts the 128-bit lexicographical key `(nf[0].value(), nf[1].value())` of a spend nullifier.
+///
+/// Security bound (`Z-08`): Because each pool era holds at most `2^32` notes (`PQ_POOL_ERA_CAPACITY`)
+/// and an unspent note's nullifier depends on the holder's secret `nk`, the probability that an
+/// unspent note collides on 128 bits with any spent nullifier in the same era is at most
+/// `2^32 / 2^128 = 2^-96`, and targeted blocking requires `2^64` Grover preimage queries per note
+/// (liveness only; double-spending remains protected by full 256-bit nullifier verification).
 #[inline]
 pub const fn revival_nullifier_key(nf: &Digest) -> (u64, u64) {
     (nf[0].value(), nf[1].value())
@@ -433,14 +439,20 @@ pub struct EraMigrationRevivalProof {
 }
 
 impl EraMigrationRevivalProof {
-    /// Serializes canonically as `[gap_tree_depth: u8][envelope_bytes]`.
-    #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let env = self.envelope.encode();
+    /// Fallibly serializes canonically as `[gap_tree_depth: u8][envelope_bytes]` (`P-09`),
+    /// returning `None` if the envelope length exceeds `u32::MAX`.
+    pub fn try_to_bytes(&self) -> Option<Vec<u8>> {
+        let env = self.envelope.try_encode()?;
         let mut out = Vec::with_capacity(1 + env.len());
         out.push(self.gap_tree_depth);
         out.extend_from_slice(&env);
-        out
+        Some(out)
+    }
+
+    /// Serializes canonically as `[gap_tree_depth: u8][envelope_bytes]`.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.try_to_bytes().unwrap_or_default()
     }
 
     /// Parses a canonical [`EraMigrationRevivalProof`].
@@ -1009,6 +1021,10 @@ impl Air for EraMigrationRevivalAir {
     }
     fn num_constraints(&self) -> usize {
         NUM_CONSTRAINTS
+    }
+
+    fn longest_periodic_column_len(&self) -> usize {
+        self.rows().next_power_of_two().max(CYCLE)
     }
 
     fn periodic_columns(&self) -> Vec<Vec<Fp>> {

@@ -39,22 +39,58 @@ use xcr_crypto::domain_hash;
 use xcr_primitives::{EpochId, Hash32};
 
 pub const DEFAULT_SEED_VDF_ITERATIONS: u32 = 4_096;
-/// Mainnet target sequential VDF iteration count (`Q-03` PQ beacon, `HIGH-05`).
-pub const MAINNET_SEED_VDF_ITERATIONS: u32 = 65_536;
-/// Hard upper cap on accepted VDF iteration counts in [`verify_ungrindable_epoch_seed`] so an
-/// attacker-supplied `iterations = u32::MAX` proof cannot cause multi-minute CPU DoS (`HIGH-05`).
-pub const MAX_SEED_VDF_ITERATIONS: u32 = 262_144;
-/// Nominal checkpoint count for [`MAINNET_SEED_VDF_ITERATIONS`] (16 segments of 4,096 steps).
-pub const MAINNET_SEED_VDF_CHECKPOINTS: u32 = 16;
+/// Mainnet Genesis target sequential VDF iteration count (`B-19` / `H-06`: `262,144` sequential
+/// SHA-256 steps at Genesis, scaling deterministically with measured PoNC difficulty over time).
+pub const MAINNET_SEED_VDF_ITERATIONS: u32 = 262_144;
+/// Hard upper cap on accepted VDF iteration counts in [`verify_ungrindable_epoch_seed`]
+/// (`16,777,216` = `64x` Genesis headroom across future hardware generations while blocking
+/// attacker `u32::MAX` CPU DoS, `H-06`).
+pub const MAX_SEED_VDF_ITERATIONS: u32 = 16_777_216;
+/// Nominal checkpoint count for [`MAINNET_SEED_VDF_ITERATIONS`].
+pub const MAINNET_SEED_VDF_CHECKPOINTS: u32 = 512;
 pub const SEED_VDF_CHECKPOINT_STRIDE: u32 = 512;
 
-/// Returns the canonical required sequential seed VDF iteration count for `network`:
-/// [`MAINNET_SEED_VDF_ITERATIONS`] (`65,536`) on Mainnet, [`DEFAULT_SEED_VDF_ITERATIONS`] (`4,096`)
-/// on TestnetBeta and LocalDevnet (`HIGH-05`).
+/// Returns the canonical Genesis sequential seed VDF iteration count for `network`:
+/// [`MAINNET_SEED_VDF_ITERATIONS`] (`262,144`) on Mainnet, [`DEFAULT_SEED_VDF_ITERATIONS`]
+/// (`4,096`) on TestnetBeta and LocalDevnet (`B-19` / `H-06`).
 #[inline]
 pub const fn seed_vdf_iterations_for_network(network: crate::NetworkProfile) -> u32 {
     match network {
         crate::NetworkProfile::Mainnet => MAINNET_SEED_VDF_ITERATIONS,
+        crate::NetworkProfile::TestnetBeta | crate::NetworkProfile::LocalDevnet => {
+            DEFAULT_SEED_VDF_ITERATIONS
+        }
+    }
+}
+
+/// Deterministic work-calibrated sequential VDF iteration count for an epoch given the prior
+/// sealed PoNC difficulty (`prev_difficulty_q8`, Q8 fixed-point zero bits, `H-06`).
+///
+/// On Mainnet, starts at [`MAINNET_SEED_VDF_ITERATIONS`] at Genesis difficulty (`13 << 8`) and
+/// doubles once per `+4` sustained bits of PoNC difficulty growth (capped at
+/// [`MAX_SEED_VDF_ITERATIONS`]), automatically adapting to multi-century hardware speedups
+/// without needing a post-freeze rule change. Testnet/Devnet stay at
+/// [`DEFAULT_SEED_VDF_ITERATIONS`].
+#[inline]
+#[must_use]
+pub const fn seed_vdf_iterations_for_epoch(
+    network: crate::NetworkProfile,
+    prev_difficulty_q8: u32,
+) -> u32 {
+    match network {
+        crate::NetworkProfile::Mainnet => {
+            let genesis_q8 = crate::MAINNET_GENESIS_CPU_ZERO_BITS << 8;
+            let extra_q8 = prev_difficulty_q8.saturating_sub(genesis_q8);
+            // Each +4 bits (+1024 in Q8) doubles VDF work, up to 6 doublings (64x -> 16,777,216).
+            let doublings = extra_q8 >> 10;
+            let shift = if doublings > 6 { 6 } else { doublings };
+            let scaled = MAINNET_SEED_VDF_ITERATIONS.saturating_mul(1u32 << shift);
+            if scaled > MAX_SEED_VDF_ITERATIONS {
+                MAX_SEED_VDF_ITERATIONS
+            } else {
+                scaled
+            }
+        }
         crate::NetworkProfile::TestnetBeta | crate::NetworkProfile::LocalDevnet => {
             DEFAULT_SEED_VDF_ITERATIONS
         }
@@ -360,17 +396,38 @@ mod tests {
     }
 
     #[test]
-    fn high05_mainnet_uses_65536_vdf_iterations_and_caps_cpu_dos() {
+    fn high05_b19_mainnet_uses_262144_vdf_iterations_scales_with_difficulty_and_caps_cpu_dos() {
         assert_eq!(
             seed_vdf_iterations_for_network(crate::NetworkProfile::Mainnet),
             MAINNET_SEED_VDF_ITERATIONS
         );
-        assert_eq!(MAINNET_SEED_VDF_ITERATIONS, 65_536);
+        assert_eq!(MAINNET_SEED_VDF_ITERATIONS, 262_144);
         assert_eq!(
             seed_vdf_iterations_for_network(crate::NetworkProfile::LocalDevnet),
             DEFAULT_SEED_VDF_ITERATIONS
         );
-        assert_eq!(MAX_SEED_VDF_ITERATIONS, 262_144);
+        assert_eq!(MAX_SEED_VDF_ITERATIONS, 16_777_216);
+        // `H-06`: work-calibrated iterations double per +4 bits of sustained difficulty growth.
+        let genesis_q8 = crate::MAINNET_GENESIS_CPU_ZERO_BITS << 8;
+        let mainnet = crate::NetworkProfile::Mainnet;
+        assert_eq!(seed_vdf_iterations_for_epoch(mainnet, genesis_q8), 262_144);
+        assert_eq!(seed_vdf_iterations_for_epoch(mainnet, 0), 262_144);
+        assert_eq!(
+            seed_vdf_iterations_for_epoch(mainnet, genesis_q8 + 1024),
+            524_288
+        );
+        assert_eq!(
+            seed_vdf_iterations_for_epoch(mainnet, genesis_q8 + 6 * 1024),
+            16_777_216
+        );
+        assert_eq!(
+            seed_vdf_iterations_for_epoch(mainnet, u32::MAX),
+            MAX_SEED_VDF_ITERATIONS
+        );
+        assert_eq!(
+            seed_vdf_iterations_for_epoch(crate::NetworkProfile::LocalDevnet, u32::MAX),
+            DEFAULT_SEED_VDF_ITERATIONS
+        );
 
         let prev = Hash32::from_bytes([0x51; 32]);
         let qc = Hash32::from_bytes([0x52; 32]);

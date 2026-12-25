@@ -251,7 +251,7 @@ fn legacy_sweep_branch_b_proves_without_ask_and_forbids_nonzero_change() {
 #[test]
 fn the_largest_pool_transaction_fits_the_size_limit() {
     use xcr_stark_circuits::pool::MAX_MEMO_BYTES;
-    use xcr_stark_circuits::pool_tx::MAX_POOL_TX_BYTES;
+    use xcr_stark_circuits::pool_tx::MAX_POOL_TX_BYTES_PQ128;
 
     let alice = SpendingKey::from_seed(&[1; 32]);
     let mut sender_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [3; 32]);
@@ -299,12 +299,20 @@ fn the_largest_pool_transaction_fits_the_size_limit() {
         .unwrap();
     tx.deposit.as_mut().unwrap().signature = sig.to_bytes();
     let bytes = tx.to_bytes();
+    let proof_len = tx
+        .proof_384
+        .as_ref()
+        .map_or_else(|| tx.proof.to_bytes().len(), |p| p.to_bytes().len());
     eprintln!(
         "largest pool tx: {} bytes (proof {} bytes)",
         bytes.len(),
-        tx.proof.to_bytes().len()
+        proof_len
     );
-    assert!(bytes.len() <= MAX_POOL_TX_BYTES * 9 / 10, "{}", bytes.len());
+    assert!(
+        bytes.len() <= MAX_POOL_TX_BYTES_PQ128 * 9 / 10,
+        "{}",
+        bytes.len()
+    );
     let back = PoolTx::from_bytes(&bytes).unwrap();
     assert_eq!(back.verify_proof(&CHAIN), Ok(()));
 }
@@ -462,18 +470,20 @@ fn the_same_commitment_at_the_same_index_in_two_eras_is_two_notes() {
         vec![nullifier_in_era(&cm, &alice.nk, 1, pos)]
     );
     assert_ne!(tx0.tx_id(&CHAIN), tx1.tx_id(&CHAIN));
-    // Era 0 encodes as before (no era trailer); era 1 carries it and round-trips.
+    // Era 0 encodes with V3 PQ-128 trailer (era=0); era 1 carries era=1 in the trailer and round-trips.
     let b0 = tx0.to_bytes();
     assert_eq!(PoolTx::from_bytes(&b0).unwrap().era, 0);
     let b1 = tx1.to_bytes();
     assert_eq!(PoolTx::from_bytes(&b1).unwrap(), tx1);
-    assert_eq!(b1[b1.len() - 4..], 1u32.to_le_bytes());
-    let mut zero_trailer = b1.clone();
-    let n = zero_trailer.len();
-    zero_trailer[n - 4..].fill(0);
+    assert_eq!(b1[b1.len() - 8..b1.len() - 4], 1u32.to_le_bytes());
+    let mut zero_era_trailer = b1.clone();
+    let n = zero_era_trailer.len();
+    zero_era_trailer[n - 8..n - 4].fill(0);
+    let rewritten = PoolTx::from_bytes(&zero_era_trailer).unwrap();
+    assert_eq!(rewritten.era, 0);
     assert!(
-        PoolTx::from_bytes(&zero_trailer).is_none(),
-        "one encoding per tx"
+        rewritten.verify_proof(&CHAIN).is_err(),
+        "rewriting trailer era invalidates proof"
     );
     // Each proof holds only for the era it was made for.
     assert_eq!(tx0.verify_proof(&CHAIN), Ok(()));

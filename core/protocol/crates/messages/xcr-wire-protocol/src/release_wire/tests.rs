@@ -2183,6 +2183,10 @@ fn official_release_authority_is_pinned() {
         official.is_mainnet_ready(),
         "ReleaseAuthority::from_hex(official) must report is_mainnet_ready() == true"
     );
+    assert!(
+        official.is_mainnet_ceremony_ready(),
+        "Mainnet launch policy (L-08) requires a 3-of-5 HybridMultisig (05...) ceremony authority"
+    );
 }
 
 #[test]

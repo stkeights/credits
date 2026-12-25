@@ -2724,7 +2724,7 @@ fn rp3_high01_locked_payment_superseded_preserves_key_record_locks_across_archiv
         .expect("alice is archivable");
     let ro_batch = ro_opt.expect("non-dust archived batch");
     let ro_root = ro_batch.tree.root();
-    let (ro_leaf, _ro_proof) = ro_batch.tree.prove(&alice_addr).expect("alice leaf proof");
+    let (ro_leaf, ro_proof) = ro_batch.tree.prove(&alice_addr).expect("alice leaf proof");
     state.apply_in_memory(archive_ro_rec, true);
     assert!(!state.accounts.contains_key(&alice_addr));
     assert!(!state.key_bundles.contains_key(&alice_addr));
@@ -2743,6 +2743,7 @@ fn rp3_high01_locked_payment_superseded_preserves_key_record_locks_across_archiv
         WalRecord::ReviveRootOnly {
             archive_root: ro_root,
             leaf: ro_leaf,
+            proof: ro_proof,
         },
         true,
     );

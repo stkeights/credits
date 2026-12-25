@@ -59,18 +59,22 @@ use alloc::format;
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
+#[cfg(any(test, feature = "release-suite"))]
+use xcr_contracts::key_rotation::sign_escape_root_register;
 use xcr_contracts::key_rotation::{
     KeyRecord, MAX_MULTISIG_FORS_ESCAPE_USES, MultisigEscapePolicy, MultisigEscapeShare,
     RotationLimits, authorised_spend_key, check_escape_root_registration_with_pop,
     check_escape_root_replacement_with_pop, check_key_rotation,
     check_multisig_escape_registration_with_pop_envelope, escape_root_pop_digest,
     escape_root_register_digest_for, escape_sig_use_nullifier, multisig_fors_use_nullifier,
-    next_escape_sig_nullifier, sign_escape_root_register,
+    next_escape_sig_nullifier,
 };
 use xcr_contracts::wire::MAX_MULTISIG_AGILE_SIG_BYTES;
+#[cfg(any(test, feature = "release-suite"))]
+use xcr_crypto::ForsFewTimeKeypair;
 use xcr_crypto::{
-    ForsFewTimeKeypair, ForsFewTimePublicKey, KeyRotationCert, PublicKey, RotationAuth, Signature,
-    SignatureScheme, chain_domain_hash, fors_escape_rotation_nullifier,
+    ForsFewTimePublicKey, KeyRotationCert, PublicKey, RotationAuth, Signature, SignatureScheme,
+    chain_domain_hash, fors_escape_rotation_nullifier,
 };
 use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32};
 use xcr_state::{LedgerState, WalRecord};
@@ -136,6 +140,10 @@ pub fn decode_escape_reg_sig_with_pop(raw: &[u8]) -> Option<(&[u8], &[u8])> {
 
 /// Builds a fully signed [`EscapeKeyRegistrationWire`] embedding the mandatory FORS
 /// proof-of-possession inside `sig` via [`encode_escape_reg_sig_with_pop`] (`08 HIGH-07`).
+///
+/// Uses the volatile in-memory FORS counter, so it is restricted to tests and the release suite
+/// (`K-02`); production wallets MUST use `xcr-sdk`'s durable-reservation escape signing.
+#[cfg(any(test, feature = "release-suite"))]
 pub fn sign_escape_root_register_with_pop(
     chain: &ChainDomain,
     master_seed: &[u8; 32],
@@ -411,7 +419,7 @@ pub fn rotate(
 
 /// `RegisterEscapeKey`: one `SetKeyRecord` record plus the mandatory FORS proof-of-possession
 /// marker (`08 HIGH-07`). Expects `r.sig` to carry the canonical `XCRPOP01` envelope produced by
-/// [`encode_escape_reg_sig_with_pop`] / [`sign_escape_root_register_with_pop`].
+/// [`encode_escape_reg_sig_with_pop`] (or the test-only `sign_escape_root_register_with_pop`).
 pub fn register_escape_key(
     chain: &ChainDomain,
     r: &EscapeKeyRegistrationWire,

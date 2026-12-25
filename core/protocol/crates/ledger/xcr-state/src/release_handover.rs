@@ -440,10 +440,10 @@ impl ReleaseHandoverState {
     /// Adds this state's leaves to a state tree being rebuilt.
     pub fn add_leaves(&self, tree: &mut RadixMerkleSet) {
         if let Some(leaf) = summary_leaf_hash(&self.summary) {
-            tree.insert(leaf);
+            let _ = tree.try_insert(leaf);
         }
         for (author, w) in &self.day_compute {
-            tree.insert(day_leaf_hash(author, *w));
+            let _ = tree.try_insert(day_leaf_hash(author, *w));
         }
     }
 }

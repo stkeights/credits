@@ -177,15 +177,15 @@ fn encrypted_note_reserves_view_tag_byte() {
 
     let bob = SpendingKey::from_seed(&[0x18; 32]);
     let (_note, enc) = create_note(&bob.address(), 7, b"tag", &[9; 32]).expect("note");
-    assert_eq!(
-        enc.view_tag, 0,
-        "cheap KEX not activated; reserved byte stays 0"
+    assert!(
+        enc.pq_view_tag,
+        "create_note emits V3 PQ-hardened view tag by default"
     );
     let bytes = note_bytes(&enc);
     // cm (32) ‖ view_tag (1) …
-    assert_eq!(bytes[32], 0);
+    assert_eq!(bytes[32], enc.view_tag);
     let parsed = note_from_bytes(&bytes).expect("round-trip");
-    assert_eq!(parsed.view_tag, 0);
+    assert_eq!(parsed.view_tag, enc.view_tag);
     assert_eq!(parsed, enc);
 
     let mut tagged = enc.clone();

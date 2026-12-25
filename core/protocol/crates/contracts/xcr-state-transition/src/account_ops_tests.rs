@@ -142,19 +142,18 @@ fn a_registration_signed_for_another_limit_is_refused() {
 #[test]
 fn a_claim_at_a_seal_takes_what_was_reserved_and_gives_the_rest_back() {
     let stealth = StealthKeypair::from_seed(&[0x5E; 32]);
-    let spend_pub = stealth.meta_address().spend_pub;
     let (derived, stealth_tweak) =
         xcr_crypto::derive_stealth_output(&stealth.meta_address(), &[0x07; 32]).unwrap();
     let one_time_address = derived.one_time_address;
     let claimant = account_keypair(&ALICE);
     let claimant_account = claimant.address();
     let mut state = LedgerState::new();
-    state.add_stealth_utxo_mem(one_time_address, xcr(10), true);
+    assert!(state.add_stealth_utxo_mem(one_time_address, xcr(10), true));
     let req = NodeRpcRequest::ClaimStealthUtxo {
         one_time_address,
         claimant_account,
         claimant_pubkey: claimant.public_key(),
-        spend_pub,
+        spend_pub: [0u8; 32],
         stealth_tweak,
         claim_signature: stealth
             .sign_claim(
@@ -273,7 +272,7 @@ fn stealth_v3_announce_and_claim_dispatch_and_hostile_inputs() {
     }
 
     // Fund stealth output and claim via V3 unlinkable claim (no spend_pub / stealth_tweak).
-    state.add_stealth_utxo_mem(one_time_address, xcr(5), true);
+    assert!(state.add_stealth_utxo_mem(one_time_address, xcr(5), true));
     let claim_bytes = stealth
         .sign_claim(
             &chain(),

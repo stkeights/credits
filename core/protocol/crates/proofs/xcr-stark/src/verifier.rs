@@ -345,6 +345,33 @@ pub(crate) fn verify_inner<A: Air, M: DigestTree, T: FiatShamirTranscript>(
     proof: &ProofRef<'_, M::Digest>,
     params: &StarkParams,
 ) -> Result<(), VerifyError> {
+    // `Z-05`: Check structural dimensions and Proof-of-Work grinding BEFORE calling `Layout::new`
+    // (which allocates `air.periodic_columns()`), blocking bad-PoW memory/CPU DoS.
+    let rows = air.trace_rows();
+    let width = air.width();
+    if rows < 2 || width == 0 {
+        return Err(VerifyError::BadStatement);
+    }
+    let boundaries_len = air.boundaries().len();
+    let pre_dims = LayoutDims::compute(
+        rows,
+        width,
+        air.num_constraints(),
+        air.constraint_degree(),
+        air.longest_periodic_column_len(),
+        params,
+    )
+    .map_err(|_| VerifyError::BadStatement)?;
+    let pub_inputs = air.public_inputs();
+    precheck_outer_proof_pow::<M, T>(
+        air.id(),
+        &pub_inputs,
+        &pre_dims,
+        boundaries_len,
+        proof,
+        params,
+    )?;
+
     let lay = Layout::new(air, params).map_err(|_| VerifyError::BadStatement)?;
     let (n, lde, w) = (lay.n, lay.lde, lay.width);
     let half = lde / 2;

@@ -53,6 +53,12 @@ use crate::wal_record::WalRecord;
 /// pruning from hot RAM.
 pub const CLOSED_CONTRACT_RETENTION_SECS: u64 = 30 * 86_400;
 
+/// Non-polluting sentinel `tx_id` used ONLY when snapshotting anchored contract tables on a
+/// ledger whose `spent_nullifiers` set is empty (`S-05`). Never inserted into `spent_nullifiers`
+/// or `finalized_txs`, and rejected on replay if paired with any balance update, burn, or
+/// auto-onboard.
+pub const SNAPSHOT_NO_ANCHOR_TX_ID: Hash32 = Hash32(*b"XCR.SNAPSHOT.NO_ANCHOR.SENTINEL!");
+
 /// Grace window (`1 hour`) after HTLC expiry during which settled HTLC records remain in hot RAM
 /// so counterparties can inspect revealed preimages before pruning.
 pub const HTLC_PREIMAGE_GRACE_SECS: u64 = 3_600;
@@ -310,7 +316,8 @@ impl LedgerState {
         if !self.holder_tally.is_empty() {
             emit(self.holder_tally.to_record())?;
         }
-        if let Some(anchor_tx) = anchor {
+        let anchor_tx = anchor.unwrap_or(SNAPSHOT_NO_ANCHOR_TX_ID);
+        {
             for st in self.session_states.values() {
                 emit(WalRecord::UpsertSessionState {
                     tx_id: anchor_tx,
@@ -522,7 +529,7 @@ impl LedgerState {
                 frontier: self.pq_pool_clean_frontier.clone(),
             })?;
         }
-        if let Some(anchor_tx) = anchor {
+        {
             for pool in self.liquidity_pools.values() {
                 if pool.total_lp_shares > 0 || !pool.reserve_xcr.is_zero() || pool.reserve_asset > 0
                 {
@@ -688,7 +695,7 @@ impl LedgerState {
                 })?;
             }
         }
-        if let Some(anchor_tx) = anchor {
+        {
             for &key in self.guardian_keys.values() {
                 emit(WalRecord::UpsertGuardianKey {
                     tx_id: anchor_tx,
@@ -3218,7 +3225,7 @@ mod tests {
             fresh.upsert_account_mem(addr, sp.clone(), true);
         }
         for (&addr, &amt) in &src.stealth_utxos {
-            fresh.add_stealth_utxo_mem(addr, amt, true);
+            let _ = fresh.add_stealth_utxo_mem(addr, amt, true);
         }
         for &nf in &src.spent_nullifiers {
             fresh.insert_nullifier_mem(nf, true);

@@ -60,9 +60,9 @@ use crate::pool::{
 };
 use crate::pool_air::{
     GlobalSpendInput, LegacySweepInput, LegacySweepStatement, SpendInput, SpendStatement,
-    prove_legacy_sweep_in_era, prove_legacy_sweep_pq128_in_era, prove_spend_in_era,
-    prove_spend_pq128_asset_in_era, verify_legacy_sweep, verify_legacy_sweep_pq128, verify_spend,
-    verify_spend_envelope, verify_spend_pq128,
+    prove_legacy_sweep_in_era, prove_legacy_sweep_pq128_in_era, prove_spend_pq128_asset_in_era,
+    verify_legacy_sweep, verify_legacy_sweep_pq128, verify_spend, verify_spend_envelope,
+    verify_spend_pq128,
 };
 use xcr_stark::proof::{Opening, StarkProof, StarkProof384};
 use xcr_stark::rpo::Digest;
@@ -610,11 +610,28 @@ impl PoolTx {
     ///
     /// Supports both suite `0x01` ([`PROOF_SUITE_GOLDILOCKS_SHA256_V1`], `StarkParams::DEFAULT`)
     /// and suite `0x02` ([`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`], `StarkParams::PQ_128`, 128-bit
-    /// quantum BHT collision resistance).
+    /// quantum BHT collision resistance). For Mainnet consensus enforcement use
+    /// [`Self::verify_proof_for_suite_policy`] with `allow_legacy_suite_v1 = false` (`B-01`).
     pub fn verify_proof(&self, chain: &ChainDomain) -> Result<(), VerifyError> {
+        self.verify_proof_for_suite_policy(chain, true)
+    }
+
+    /// Suite-pinned verifier requiring PQ-128 suite `0x02` ([`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`])
+    /// and rejecting legacy SHA-256 suite `0x01` downgrades (`B-01`).
+    pub fn verify_proof_pq128(&self, chain: &ChainDomain) -> Result<(), VerifyError> {
+        self.verify_proof_for_suite_policy(chain, false)
+    }
+
+    /// Verifies the proof under an explicit suite policy (`allow_legacy_suite_v1 = false` on
+    /// Mainnet rejects SHA-256 suite `0x01` and requires PQ-128 suite `0x02`, `B-01`).
+    pub fn verify_proof_for_suite_policy(
+        &self,
+        chain: &ChainDomain,
+        allow_legacy_suite_v1: bool,
+    ) -> Result<(), VerifyError> {
         match self.proof_suite_id {
             PROOF_SUITE_GOLDILOCKS_SHA256_V1 => {
-                if self.proof_384.is_some() {
+                if !allow_legacy_suite_v1 || self.proof_384.is_some() {
                     return Err(VerifyError::BadStatement);
                 }
                 if self.legacy_sweep.is_some() {
@@ -1081,9 +1098,30 @@ pub fn build_pool_tx(
 }
 
 /// [`build_pool_tx`] spending notes of note-tree era `era` (`root` is a root of that era;
-/// each input's `position` is its index within the era).
+/// each input's `position` is its index within the era). Defaults to PQ-128 suite `0x02`
+/// ([`PROOF_SUITE_GOLDILOCKS_SHA3_384_V1`], `StarkParams::PQ_128`, `B-01`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_pool_tx_in_era(
+    chain: &ChainDomain,
+    era: u32,
+    root: Digest,
+    inputs: &[SpendInput],
+    outputs: &[(Note, EncryptedNote)],
+    fee: u64,
+    deposit: Option<Deposit>,
+    withdrawal: Option<Withdrawal>,
+    seed: [u8; 32],
+) -> Result<PoolTx, StarkError> {
+    build_pool_tx_pq128_in_era(
+        chain, era, root, inputs, outputs, fee, deposit, withdrawal, seed,
+    )
+}
+
+/// Legacy Suite `0x01` (SHA-256, `StarkParams::DEFAULT`) shielded pool transaction builder
+/// retained strictly for non-Mainnet / rejection regression tests (`B-01`).
+#[cfg(any(test, feature = "release-suite"))]
+#[allow(clippy::too_many_arguments)]
+pub fn build_pool_tx_suite_v1_in_era_for_test(
     chain: &ChainDomain,
     era: u32,
     root: Digest,
@@ -1107,7 +1145,8 @@ pub fn build_pool_tx_in_era(
         PROOF_SUITE_GOLDILOCKS_SHA256_V1,
         Hash32(NATIVE_ASSET_ID),
     );
-    let (statement, proof) = prove_spend_in_era(era, root, inputs, &notes, binding, seed)?;
+    let (statement, proof) =
+        crate::pool_air::prove_spend_in_era(era, root, inputs, &notes, binding, seed)?;
     let tx = PoolTx {
         root,
         era,
@@ -1123,7 +1162,6 @@ pub fn build_pool_tx_in_era(
         proof,
         proof_384: None,
     };
-    // The proven balance must be the one the public amounts describe.
     if tx.value_balance() != Some(statement.value_balance) {
         return Err(StarkError::InvalidTrace(
             "inputs - outputs must equal withdrawal + fee - deposit",
@@ -1758,8 +1796,9 @@ mod tests {
             },
             signature: Vec::new(),
         };
-        let tx = build_pool_tx(
+        let tx = build_pool_tx_suite_v1_in_era_for_test(
             &chain,
+            0,
             crate::pool::NoteTree::new().root(),
             &[],
             &[(note, enc)],

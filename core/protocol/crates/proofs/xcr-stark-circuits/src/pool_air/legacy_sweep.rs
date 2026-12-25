@@ -184,6 +184,10 @@ impl Air for LegacySweepAir {
         26
     }
 
+    fn longest_periodic_column_len(&self) -> usize {
+        self.rows().next_power_of_two().max(CYCLE)
+    }
+
     fn periodic_columns(&self) -> Vec<Vec<Fp>> {
         let mut cols = round_periodic_columns();
         let len = self.rows().next_power_of_two();

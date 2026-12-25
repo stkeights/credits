@@ -40,8 +40,9 @@ use xcr_codec::{struct_codec, wire_table};
 use xcr_contracts::wire::{Addr, Codec, Epoch, Flag01, Hash, List32, Raw, Sampler, U32, U64, U128};
 
 use super::{
-    ArchiveRecord, ArchivedAccountLeaf, ArchivedAccountStub, EXTENDED_SNAPSHOT_CHUNK,
-    MAX_ARCHIVE_BATCH, RetiredEraRecord, SNAPSHOT_CHUNK,
+    ArchiveInclusionProof, ArchiveRecord, ArchivedAccountLeaf, ArchivedAccountStub,
+    EXTENDED_SNAPSHOT_CHUNK, MAX_ARCHIVE_BATCH, MAX_ARCHIVE_PROOF_DEPTH, RetiredEraRecord,
+    SNAPSHOT_CHUNK,
 };
 
 /// An archived account, in the bytes of [`ArchivedAccountLeaf::to_bytes`].
@@ -78,6 +79,50 @@ impl Codec<ArchivedAccountLeaf> for Leaf {
 }
 
 const LEAF_BYTES: usize = super::ARCHIVED_ACCOUNT_LEAF_BYTES;
+
+/// Merkle inclusion proof for [`crate::WalRecord::ReviveRootOnly`] (`B-12`).
+pub(crate) struct InclusionProof;
+impl Codec<ArchiveInclusionProof> for InclusionProof {
+    fn put(&self, value: &ArchiveInclusionProof, out: &mut Vec<u8>) {
+        U64.put(&value.leaf_index, out);
+        List32(0..=MAX_ARCHIVE_PROOF_DEPTH, Hash).put(&value.siblings, out);
+    }
+    fn try_put(&self, value: &ArchiveInclusionProof, out: &mut Vec<u8>) -> Result<(), WireError> {
+        let start = out.len();
+        U64.put(&value.leaf_index, out);
+        if let Err(err) = List32(0..=MAX_ARCHIVE_PROOF_DEPTH, Hash).try_put(&value.siblings, out) {
+            out.truncate(start);
+            return Err(err);
+        }
+        Ok(())
+    }
+    fn take(&self, bytes: &[u8], pos: &mut usize) -> Option<ArchiveInclusionProof> {
+        let leaf_index = U64.take(bytes, pos)?;
+        let siblings = List32(0..=MAX_ARCHIVE_PROOF_DEPTH, Hash).take(bytes, pos)?;
+        Some(ArchiveInclusionProof {
+            leaf_index,
+            siblings,
+        })
+    }
+    fn len(&self, value: &ArchiveInclusionProof) -> usize {
+        8 + List32(0..=MAX_ARCHIVE_PROOF_DEPTH, Hash).len(&value.siblings)
+    }
+    fn sample(&self, s: &mut Sampler) -> ArchiveInclusionProof {
+        let siblings = List32(0..=MAX_ARCHIVE_PROOF_DEPTH, Hash).sample(s);
+        let leaf_index = if siblings.is_empty() {
+            0
+        } else {
+            let max_mask = 1u64
+                .checked_shl(siblings.len() as u32)
+                .map_or(u64::MAX, |n| n - 1);
+            U64.sample(s) & max_mask
+        };
+        ArchiveInclusionProof {
+            leaf_index,
+            siblings,
+        }
+    }
+}
 
 struct_codec! {
     Stub for ArchivedAccountStub { nonce_floor: U64, outstanding: U32, archived_bits: U128 }

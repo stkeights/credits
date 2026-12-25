@@ -1152,6 +1152,9 @@ impl Air for RpoSunsetAskAuthAir {
     fn num_constraints(&self) -> usize {
         STATE_WIDTH
     }
+    fn longest_periodic_column_len(&self) -> usize {
+        CYCLE
+    }
     fn periodic_columns(&self) -> Vec<Vec<Fp>> {
         rpo_air::round_periodic_columns()
     }
@@ -1227,7 +1230,11 @@ pub fn prove_rpo_sunset_ask_auth(
     };
     let trace = super::ZeroizeMatrix(RpoSunsetAskAuthAir::build_trace(ask_rpo));
     let stark = prove_384(&air, &trace, params, seed)?;
-    Ok(ProofEnvelope::from_stark_proof_384(&stark).encode())
+    ProofEnvelope::from_stark_proof_384(&stark)
+        .try_encode()
+        .ok_or(StarkError::InvalidParams(
+            "ask_auth_proof envelope exceeds u32 length",
+        ))
 }
 
 /// Verifies the Mode-B `ask_auth_proof` inside [`EmergencyExitOpening::TransparentRpoSunsetOpening`].

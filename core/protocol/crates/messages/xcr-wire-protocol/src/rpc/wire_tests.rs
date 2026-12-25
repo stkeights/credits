@@ -192,7 +192,7 @@ fn every_request_round_trips_and_survives_corruption() {
         special,
         NodeRpcRequest::encode,
         NodeRpcRequest::decode,
-        None,
+        Some(&NodeRpcRequest::encoded_size_hint),
         |_, _, _| false,
     );
     println!("{messages} request samples, {compared} corrupted inputs probed");

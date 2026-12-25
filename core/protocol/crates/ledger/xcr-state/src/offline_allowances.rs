@@ -292,6 +292,7 @@ impl LedgerState {
     /// of those can still install an allowance this ledger does not have, or replace one with
     /// a body that adds claims or closes it: a snapshot is anchored to a transaction that was
     /// finalized for another reason, and that anchor must not become a second credit.
+    #[must_use]
     pub fn apply_offline_allowance(
         &mut self,
         tx_id: Hash32,
@@ -300,20 +301,21 @@ impl LedgerState {
         account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,
         update_acc: bool,
-    ) {
-        let _ = self.apply_offline_allowance_checked(
+    ) -> bool {
+        self.apply_offline_allowance_checked(
             tx_id,
             allowance,
             auto_onboard_account,
             account_updates,
             fee_burned,
             update_acc,
-        );
+        )
     }
 
     /// Like [`Self::apply_offline_allowance`], returning `true` only when the record was actually
     /// applied with its balance updates (and `false` when skipped or refused).
-    pub(crate) fn apply_offline_allowance_checked(
+    #[must_use]
+    pub fn apply_offline_allowance_checked(
         &mut self,
         tx_id: Hash32,
         allowance: StoredOfflineAllowance,
@@ -336,14 +338,14 @@ impl LedgerState {
             };
             self.store_offline_allowance(id, next, update_acc);
             self.insert_nullifier_mem(tx_id, update_acc);
-            self.record_finalized_tx(tx_id);
-            return false;
+            self.record_finalized_tx_mem(tx_id, update_acc);
+            return true;
         }
         let Some(next) = allowance_to_apply(self.offline_allowances.get(&id), allowance) else {
             // The record was seen. It must not move money, and it must not be applied
             // again after this allowance is gone.
             self.insert_nullifier_mem(tx_id, update_acc);
-            self.record_finalized_tx(tx_id);
+            self.record_finalized_tx_mem(tx_id, update_acc);
             return false;
         };
         if let Some((addr, public_key, state)) = auto_onboard_account {
@@ -352,7 +354,7 @@ impl LedgerState {
         self.store_offline_allowance(id, next, update_acc);
         self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.insert_nullifier_mem(tx_id, update_acc);
-        self.record_finalized_tx(tx_id);
+        self.record_finalized_tx_mem(tx_id, update_acc);
         true
     }
 
@@ -390,10 +392,10 @@ impl LedgerState {
         for a in self.offline_allowances.values() {
             locked = locked.saturating_add(a.locked().bits());
             if let Some(h) = a.leaf_hash() {
-                tree.insert(h);
+                let _ = tree.try_insert(h);
             }
             if let Some(pk_h) = a.owner_pubkey_leaf_hash() {
-                tree.insert(pk_h);
+                let _ = tree.try_insert(pk_h);
             }
         }
         locked
@@ -1186,7 +1188,7 @@ mod tests {
         updates: Vec<(Address, Amount)>,
         fee: u128,
     ) {
-        ledger.apply_offline_allowance(
+        let _ = ledger.apply_offline_allowance(
             Hash32::from_bytes([tag; 32]),
             allowance,
             None,
@@ -1352,7 +1354,7 @@ mod tests {
             vec![paid_claim(0x10, 1, 300), paid_claim(0x20, 2, 450)],
             false,
         );
-        ledger.apply_offline_allowance(
+        let _ = ledger.apply_offline_allowance(
             Hash32::from_bytes([2; 32]),
             open,
             Some((
@@ -1535,7 +1537,7 @@ mod tests {
             false,
         );
         replay.closed = false;
-        ledger.apply_offline_allowance(
+        let _ = ledger.apply_offline_allowance(
             tx,
             replay,
             Some((
@@ -1568,7 +1570,7 @@ mod tests {
         let mut other = replica(1_000, vec![paid_claim(0x30, 1, 10)], false);
         other.allowance_id = Hash32::from_bytes([0x88; 32]);
         ledger.record_finalized_tx(Hash32::from_bytes([9; 32]));
-        ledger.apply_offline_allowance(
+        let _ = ledger.apply_offline_allowance(
             Hash32::from_bytes([9; 32]),
             other,
             None,
@@ -1594,13 +1596,20 @@ mod tests {
         let anchor = Hash32::from_bytes([0xab; 32]);
         ledger.record_finalized_tx(anchor);
         let open = replica(1_000, Vec::new(), false);
-        ledger.apply_offline_allowance(anchor, open.clone(), None, Vec::new(), Amount::ZERO, true);
+        let _ = ledger.apply_offline_allowance(
+            anchor,
+            open.clone(),
+            None,
+            Vec::new(),
+            Amount::ZERO,
+            true,
+        );
         assert_eq!(ledger.offline_allowances[&open.allowance_id], open);
         assert!(ledger.total_burned.is_zero());
         assert_eq!(ledger.locked_contracts_total_bits, 1_000);
 
         let claimed = replica(1_000, vec![paid_claim(0x10, 1, 300)], false);
-        ledger.apply_offline_allowance(
+        let _ = ledger.apply_offline_allowance(
             anchor,
             claimed.clone(),
             None,
@@ -1616,7 +1625,8 @@ mod tests {
         // The same body again does not rewind or burn.
         let mut tweaked = claimed.clone();
         tweaked.paid_out = Amount::ZERO;
-        ledger.apply_offline_allowance(anchor, tweaked, None, Vec::new(), Amount::ZERO, true);
+        let _ =
+            ledger.apply_offline_allowance(anchor, tweaked, None, Vec::new(), Amount::ZERO, true);
         assert_eq!(ledger.offline_allowances[&open.allowance_id], claimed);
         assert_eq!(ledger.locked_contracts_total_bits, 700);
     }

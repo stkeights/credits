@@ -93,8 +93,11 @@ use crate::wal_record::WalRecord;
 
 impl LedgerState {
     pub fn insert_nullifier_mem(&mut self, n: Hash32, update_acc: bool) {
+        if n == crate::snapshot::SNAPSHOT_NO_ANCHOR_TX_ID {
+            return;
+        }
         if self.spent_nullifiers.insert(n) && update_acc {
-            self.state_tree.insert(null_leaf_hash(&n));
+            let _ = self.state_tree.try_insert(null_leaf_hash(&n));
         }
     }
 
@@ -117,6 +120,13 @@ impl LedgerState {
     }
 
     pub fn apply_in_memory(&mut self, record: WalRecord, update_acc: bool) {
+        let _ = self.apply_in_memory_checked(record, update_acc);
+    }
+
+    /// Applies `record` to memory and returns `true` iff it succeeded (`B-10`: callers on
+    /// replay, sync, and WAL validation MUST fail closed on `false`).
+    #[must_use]
+    pub fn apply_in_memory_checked(&mut self, record: WalRecord, update_acc: bool) -> bool {
         let debits = crate::account_spending::contract_debits(&self.accounts, &record);
         let applied = self.apply_record_in_memory(record, update_acc, None);
         if applied && !debits.is_empty() {
@@ -127,16 +137,18 @@ impl LedgerState {
                 self.flush_state_tree_mutations();
             }
         }
+        applied
     }
 
-    /// Like [`Self::apply_in_memory`], recording leaf keys newly added to
+    /// Like [`Self::apply_in_memory_checked`], recording leaf keys newly added to
     /// [`Self::epoch_mutated_keys`] into `newly_mutated` for `O(k)` undo rollback.
+    #[must_use]
     pub(crate) fn apply_in_memory_tracking(
         &mut self,
         record: WalRecord,
         update_acc: bool,
         newly_mutated: &mut Vec<Hash32>,
-    ) {
+    ) -> bool {
         let debits = crate::account_spending::contract_debits(&self.accounts, &record);
         let applied = self.apply_record_in_memory(record, update_acc, Some(newly_mutated));
         if applied && !debits.is_empty() {
@@ -147,6 +159,7 @@ impl LedgerState {
                 self.flush_state_tree_mutations_tracking(newly_mutated);
             }
         }
+        applied
     }
 
     /// Applies a snapshot record during explicit snapshot restoration. Unlike
@@ -175,10 +188,7 @@ impl LedgerState {
                 }
                 true
             }
-            other => {
-                self.apply_in_memory(other, update_acc);
-                true
-            }
+            other => self.apply_in_memory_checked(other, update_acc),
         }
     }
 
@@ -213,10 +223,7 @@ impl LedgerState {
                 }
                 true
             }
-            other => {
-                self.apply_in_memory_tracking(other, update_acc, newly_mutated);
-                true
-            }
+            other => self.apply_in_memory_tracking(other, update_acc, newly_mutated),
         }
     }
 
@@ -239,6 +246,52 @@ impl LedgerState {
     }
 
     fn apply_record_in_memory_inner(&mut self, record: WalRecord, update_acc: bool) -> bool {
+        // `S-05`: `SNAPSHOT_NO_ANCHOR_TX_ID` is strictly reserved for zero-value snapshot upserts
+        // when `spent_nullifiers` is empty; refuse any balance updates, burns, or onboarding under
+        // this sentinel anchor.
+        let is_snapshot_no_anchor = match &record {
+            WalRecord::UpsertSessionState { tx_id, .. }
+            | WalRecord::UpsertToken { tx_id, .. }
+            | WalRecord::UpsertGroupPledge { tx_id, .. }
+            | WalRecord::UpsertOrderBook { tx_id, .. }
+            | WalRecord::UpsertHandle { tx_id, .. }
+            | WalRecord::UpsertDeedOrEndorsement { tx_id, .. }
+            | WalRecord::UpsertGovOrShield { tx_id, .. }
+            | WalRecord::UpsertLiquidityPool { tx_id, .. }
+            | WalRecord::UpsertLiquidityPoolV2 { tx_id, .. }
+            | WalRecord::UpsertPriceOrFreeTransfer { tx_id, .. }
+            | WalRecord::UpsertHeldFundsOrBurn { tx_id, .. }
+            | WalRecord::UpsertOfflineAllowance { tx_id, .. }
+            | WalRecord::UpsertRestrictedKey { tx_id, .. }
+            | WalRecord::UpsertTradeKey { tx_id, .. }
+            | WalRecord::UpsertCancellableSend { tx_id, .. }
+            | WalRecord::UpsertCopilot { tx_id, .. }
+            | WalRecord::UpsertMilestonePledge { tx_id, .. }
+            | WalRecord::UpsertRecurringMandate { tx_id, .. }
+            | WalRecord::UpsertGuardianKey { tx_id, .. }
+            | WalRecord::UpsertLimitedKeyLimits { tx_id, .. } => {
+                *tx_id == crate::snapshot::SNAPSHOT_NO_ANCHOR_TX_ID
+            }
+            _ => false,
+        };
+        if is_snapshot_no_anchor {
+            let has_onboard = matches!(
+                &record,
+                WalRecord::UpsertHeldFundsOrBurn {
+                    auto_onboard_account: Some(_),
+                    ..
+                } | WalRecord::UpsertOfflineAllowance {
+                    auto_onboard_account: Some(_),
+                    ..
+                }
+            );
+            if has_onboard
+                || !record.account_updates().is_empty()
+                || !record.immediate_burn_amount().is_zero()
+            {
+                return false;
+            }
+        }
         // `06 HIGH-05`: enforce burn preconditions atomically BEFORE mutating any contract,
         // account, stealth UTXO, or nullifier state so `circulating_supply` can never
         // desynchronize from holder balances.
@@ -417,7 +470,7 @@ impl LedgerState {
                 true
             }
             WalRecord::RestoreFinalizedTxOrder { entries } => {
-                self.apply_restore_finalized_tx_order(entries);
+                self.apply_restore_finalized_tx_order(entries, update_acc);
                 true
             }
             WalRecord::RecordPqPoolEraNullifiers {
@@ -465,10 +518,11 @@ impl LedgerState {
                 addresses,
                 update_acc,
             ),
-            WalRecord::ReviveRootOnly { archive_root, leaf } => {
-                self.apply_revive_root_only_mem(archive_root, leaf, update_acc);
-                true
-            }
+            WalRecord::ReviveRootOnly {
+                archive_root,
+                leaf,
+                proof,
+            } => self.apply_revive_root_only_mem(archive_root, leaf, &proof, update_acc),
             WalRecord::SetStateBondLockWithOwner {
                 object_id,
                 owner,
@@ -519,7 +573,7 @@ impl LedgerState {
                 self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
                 if let Some(id) = tx_id {
                     self.insert_nullifier_mem(id, update_acc);
-                    self.record_finalized_tx(id);
+                    self.record_finalized_tx_mem(id, update_acc);
                 }
                 true
             }
@@ -547,7 +601,7 @@ impl LedgerState {
                 self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
                 if let Some(id) = tx_id {
                     self.insert_nullifier_mem(id, update_acc);
-                    self.record_finalized_tx(id);
+                    self.record_finalized_tx_mem(id, update_acc);
                 }
                 true
             }
@@ -588,10 +642,7 @@ impl LedgerState {
             WalRecord::KeepStealthRemainder {
                 one_time_address,
                 amount,
-            } => {
-                self.apply_keep_stealth_remainder(one_time_address, amount, update_acc);
-                true
-            }
+            } => self.apply_keep_stealth_remainder(one_time_address, amount, update_acc),
             WalRecord::ClaimStealthUtxo {
                 tx_id,
                 one_time_address,
@@ -753,7 +804,7 @@ impl LedgerState {
                 self.apply_endorsement(endorsement, update_acc);
                 self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
                 self.insert_nullifier_mem(tx_id, update_acc);
-                self.record_finalized_tx(tx_id);
+                self.record_finalized_tx_mem(tx_id, update_acc);
                 true
             }
             WalRecord::UpsertGovOrShield {
@@ -768,7 +819,7 @@ impl LedgerState {
                 self.apply_shield(shield, update_acc);
                 self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
                 self.insert_nullifier_mem(tx_id, update_acc);
-                self.record_finalized_tx(tx_id);
+                self.record_finalized_tx_mem(tx_id, update_acc);
                 true
             }
             WalRecord::UpsertOfflineAllowance {
@@ -991,7 +1042,7 @@ impl LedgerState {
                 self.apply_free_slot(free_slot, update_acc);
                 self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
                 self.insert_nullifier_mem(tx_id, update_acc);
-                self.record_finalized_tx(tx_id);
+                self.record_finalized_tx_mem(tx_id, update_acc);
                 true
             }
             WalRecord::UpsertHeldFundsOrBurn {
@@ -1015,7 +1066,7 @@ impl LedgerState {
                     update_acc,
                 );
                 self.insert_nullifier_mem(tx_id, update_acc);
-                self.record_finalized_tx(tx_id);
+                self.record_finalized_tx_mem(tx_id, update_acc);
                 true
             }
             WalRecord::UpsertTradeKey {
@@ -1190,7 +1241,7 @@ impl LedgerState {
         })
     }
 
-    pub fn apply_account_and_burn_updates(
+    pub(crate) fn apply_account_and_burn_updates(
         &mut self,
         account_updates: Vec<(Address, Amount)>,
         fee_burned: Amount,

@@ -138,7 +138,7 @@ pub use sequential_seed_delay::{
     MAX_SEED_VDF_ITERATIONS, SEED_VDF_CHECKPOINT_STRIDE, VdfSeedProof, combine_vrf_reveals,
     committed_seed_after_delay, committed_seed_after_delay_for_network,
     committed_seed_after_mainnet_delay, prove_ungrindable_epoch_seed,
-    seed_vdf_iterations_for_network, verify_ungrindable_epoch_seed,
+    seed_vdf_iterations_for_epoch, seed_vdf_iterations_for_network, verify_ungrindable_epoch_seed,
     verify_ungrindable_epoch_seed_exact,
 };
 pub use sharding::{

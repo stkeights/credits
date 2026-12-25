@@ -392,14 +392,44 @@ pub fn judge_seal_relay_commitments(
     reserves: &SealReserves,
     bundles_by_root: &BTreeMap<(Address, Hash32), Vec<SignedRelayReceipt>>,
 ) -> Option<Verdict> {
+    judge_seal_relay_commitments_with_observed_latency(
+        edge_relay_active,
+        epoch,
+        commitments,
+        reserves,
+        bundles_by_root,
+        None,
+    )
+}
+
+/// Like [`judge_seal_relay_commitments`], additionally binding `reserves.relay.confirm_ms`
+/// within a `4x` band of the validator's locally observed confirmation latency
+/// (`local_observed_confirm_ms`, `E-01`) so a proposer cannot unilaterally bias the forwarding
+/// thermostat with extreme `1 ms` or `TARGET_MAX_MS` values.
+pub fn judge_seal_relay_commitments_with_observed_latency(
+    edge_relay_active: bool,
+    epoch: EpochId,
+    commitments: &[(Address, u32, Hash32)],
+    reserves: &SealReserves,
+    bundles_by_root: &BTreeMap<(Address, Hash32), Vec<SignedRelayReceipt>>,
+    local_observed_confirm_ms: Option<u64>,
+) -> Option<Verdict> {
     if !edge_relay_active {
         return reserves.relay.is_some().then_some(Verdict::Invalid);
     }
     let Some(relay_ref) = reserves.relay else {
         return Some(Verdict::Invalid);
     };
-    if relay_ref.confirm_ms == 0 || relay_ref.confirm_ms > TARGET_MAX_MS {
+    let claimed_ms = relay_ref.confirm_ms;
+    if claimed_ms == 0 || claimed_ms > TARGET_MAX_MS {
         return Some(Verdict::Invalid);
+    }
+    if let Some(local_ms) = local_observed_confirm_ms.filter(|&ms| ms > 0) {
+        let min_ok = (local_ms / 4).max(1);
+        let max_ok = local_ms.saturating_mul(4).min(TARGET_MAX_MS);
+        if claimed_ms < min_ok || claimed_ms > max_ok {
+            return Some(Verdict::Invalid);
+        }
     }
     if relay_ref.relay_count as usize != commitments.len() {
         return Some(Verdict::Invalid);
@@ -418,8 +448,8 @@ pub fn judge_seal_relay_commitments(
 
 /// Pure construction of [`RelaySealContext`] for applying `epoch`'s verified seal.
 ///
-/// Returns `None` when `edge_relay_active` is false, `reserves.relay` is absent, or any committed
-/// `EdgeRelay` receipt bundle is missing from `bundles_by_root` (fail-closed, `DA-P3-4`).
+/// `valid_packet_digests` stays `None` so settlement is bit-identical on every node (see
+/// [`build_relay_seal_context_with_packets`] for the `B-08` determinism analysis).
 pub fn build_relay_seal_context(
     edge_relay_active: bool,
     chain: ChainDomain,
@@ -444,8 +474,16 @@ pub fn build_relay_seal_context(
     })
 }
 
-/// Like [`build_relay_seal_context`], attaching the epoch's set of authentic observed packet
-/// digests (`valid_packet_digests`) for [`xcr_ponc::RelayAntiCartelPolicy`] enforcement.
+/// Like [`build_relay_seal_context`], attaching an explicit **consensus-deterministic** set of
+/// authentic packet digests (`valid_packet_digests`) for [`xcr_ponc::RelayAntiCartelPolicy`]
+/// enforcement (`B-08`).
+///
+/// The set feeds epoch settlement (payout root, state root), so it MUST be derived only from data
+/// every node holds identically at seal time (never node-local gossip observations, which would
+/// fork Mainnet). Production seals therefore pass `None` and rely on the deterministic receipt
+/// defenses: receipts are signed only by verified committee receivers, bound by Merkle inclusion
+/// to each relay's committed `receipt_root`, capped per relay/peer by `RelayAntiCartelPolicy`, and
+/// paid only from the bounded `ForwardingPhi` pool.
 pub fn build_relay_seal_context_with_packets(
     edge_relay_active: bool,
     chain: ChainDomain,

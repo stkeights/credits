@@ -456,7 +456,7 @@ fn e06_native_48_byte_shake256_384_state_tree_covers_all_new_subsystems() {
 
     // Native 48-byte SHAKE256-384 leaf is directly present in `build_state_tree_384()`.
     let leaf384 = account_leaf_hash_384(&alice, &alice_pk, &alice_state);
-    let tree384 = st.build_state_tree_384();
+    let tree384 = st.build_state_tree_384().unwrap();
     assert!(tree384.contains(&leaf384));
     let proof384 = tree384.prove(&leaf384).expect("384-bit inclusion proof");
     assert!(proof384.verify(&leaf384, &tree384.root()));
@@ -1273,7 +1273,7 @@ fn fa4_p_c07_era1_rollover_retired_note_root_undo_and_fail_closed_compaction() {
     };
 
     let root_before = st.state_merkle_root();
-    let root_384_before = st.build_state_tree_384().root();
+    let root_384_before = st.build_state_tree_384().unwrap().root();
 
     let mut undo = LedgerUndoLog::begin(&st);
     undo.apply_in_memory(&mut st, rollover_rec.clone(), true);
@@ -1303,7 +1303,7 @@ fn fa4_p_c07_era1_rollover_retired_note_root_undo_and_fail_closed_compaction() {
     assert!(st.pq_pool_era_retired_at.is_empty());
     assert!(st.retired_era_note_roots.is_empty());
     assert_eq!(st.state_merkle_root(), root_before);
-    assert_eq!(st.build_state_tree_384().root(), root_384_before);
+    assert_eq!(st.build_state_tree_384().unwrap().root(), root_384_before);
 
     // Part B: Exact boundary note (`2^32 - 1` -> `2^32`, single `roots = [frozen_era_0]`):
     // `retired_era_note_roots[0]` must STILL be populated and Era 1 must NOT be retired.
@@ -1442,7 +1442,7 @@ fn fa4_p_c10_dust_swept_dripped_wal_snapshot_384_and_undo() {
     assert_eq!(st.pending_dust_swept_bits(), 750);
 
     let before_drip_root = st.state_merkle_root();
-    let before_drip_384 = st.build_state_tree_384().root();
+    let before_drip_384 = st.build_state_tree_384().unwrap().root();
 
     let drip_rec = st.dust_swept_dripped_record(500);
     assert_eq!(
@@ -1457,13 +1457,13 @@ fn fa4_p_c10_dust_swept_dripped_wal_snapshot_384_and_undo() {
     assert_eq!(st.dust_swept_dripped_bits, 500);
     assert_eq!(st.pending_dust_swept_bits(), 250);
     assert_ne!(st.state_merkle_root(), before_drip_root);
-    assert_ne!(st.build_state_tree_384().root(), before_drip_384);
+    assert_ne!(st.build_state_tree_384().unwrap().root(), before_drip_384);
 
     // Undo rollback restores both 256-bit and 384-bit state roots bit-for-bit.
     undo.rollback(&mut st);
     assert_eq!(st.dust_swept_dripped_bits, 0);
     assert_eq!(st.state_merkle_root(), before_drip_root);
-    assert_eq!(st.build_state_tree_384().root(), before_drip_384);
+    assert_eq!(st.build_state_tree_384().unwrap().root(), before_drip_384);
 
     // Apply via `record_dust_swept_dripped` and verify WAL replay + snapshot round-trip.
     st.record_dust_swept_dripped(500);
@@ -1478,16 +1478,16 @@ fn fa4_p_c10_dust_swept_dripped_wal_snapshot_384_and_undo() {
     assert_eq!(replayed.dust_swept_dripped_bits, 500);
     assert_eq!(replayed.state_merkle_root(), st.state_merkle_root());
     assert_eq!(
-        replayed.build_state_tree_384().root(),
-        st.build_state_tree_384().root()
+        replayed.build_state_tree_384().unwrap().root(),
+        st.build_state_tree_384().unwrap().root()
     );
 
     let snapped = test_snapshot_roundtrip(&st);
     assert_eq!(snapped.dust_swept_dripped_bits, 500);
     assert_eq!(snapped.state_merkle_root(), st.state_merkle_root());
     assert_eq!(
-        snapped.build_state_tree_384().root(),
-        st.build_state_tree_384().root()
+        snapped.build_state_tree_384().unwrap().root(),
+        st.build_state_tree_384().unwrap().root()
     );
 }
 
@@ -1540,7 +1540,7 @@ fn fa4_p_c03_pool_sunset_and_backup_frontier_384_parity_wal_snapshot_undo() {
     // 2. Consensus-gated `PoolSunsetState` + `SetPqPoolBackupFrontier384` WAL, snapshot, 384, undo.
     let mut live = LedgerState::new();
     let pre_root = live.state_merkle_root();
-    let pre_384 = live.build_state_tree_384().root();
+    let pre_384 = live.build_state_tree_384().unwrap().root();
 
     let frontier_rec = WalRecord::SetPqPoolBackupFrontier384 {
         frontier: st.pq_pool_backup_frontier_384.clone(),
@@ -1562,10 +1562,10 @@ fn fa4_p_c03_pool_sunset_and_backup_frontier_384_parity_wal_snapshot_undo() {
     assert_eq!(live.pq_pool_backup_tree_384_leaves_count, 33);
     assert_eq!(live.pq_pool_backup_root_384, st.pq_pool_backup_root_384);
     assert_ne!(live.state_merkle_root(), pre_root);
-    assert_ne!(live.build_state_tree_384().root(), pre_384);
+    assert_ne!(live.build_state_tree_384().unwrap().root(), pre_384);
 
     let after_root = live.state_merkle_root();
-    let after_384 = live.build_state_tree_384().root();
+    let after_384 = live.build_state_tree_384().unwrap().root();
 
     // Undo rollback restores both sunset and backup frontier cleanly.
     undo.rollback(&mut live);
@@ -1573,20 +1573,20 @@ fn fa4_p_c03_pool_sunset_and_backup_frontier_384_parity_wal_snapshot_undo() {
     assert_eq!(live.pq_pool_backup_tree_384_leaves_count, 0);
     assert_eq!(live.pq_pool_backup_root_384, [0u8; 48]);
     assert_eq!(live.state_merkle_root(), pre_root);
-    assert_eq!(live.build_state_tree_384().root(), pre_384);
+    assert_eq!(live.build_state_tree_384().unwrap().root(), pre_384);
 
     // WAL replay & snapshot round-trip produce bit-identical 256-bit and 384-bit state roots.
     let replayed = test_replay_wal(&[frontier_rec, sunset_rec]);
     assert_eq!(replayed.pq_pool_sunset, Some(sunset));
     assert_eq!(replayed.pq_pool_backup_tree_384_leaves_count, 33);
     assert_eq!(replayed.state_merkle_root(), after_root);
-    assert_eq!(replayed.build_state_tree_384().root(), after_384);
+    assert_eq!(replayed.build_state_tree_384().unwrap().root(), after_384);
 
     let snapped = test_snapshot_roundtrip(&replayed);
     assert_eq!(snapped.pq_pool_sunset, Some(sunset));
     assert_eq!(snapped.pq_pool_backup_tree_384_leaves_count, 33);
     assert_eq!(snapped.state_merkle_root(), after_root);
-    assert_eq!(snapped.build_state_tree_384().root(), after_384);
+    assert_eq!(snapped.build_state_tree_384().unwrap().root(), after_384);
 }
 
 #[test]
@@ -1607,7 +1607,7 @@ fn fa4_high_root_only_archival_revival_waterlines_protected_and_dormancy_thresho
     st.apply_in_memory(upsert_alice.clone(), true);
 
     let pre_arch_root = st.state_merkle_root();
-    let pre_arch_384 = st.build_state_tree_384().root();
+    let pre_arch_384 = st.build_state_tree_384().unwrap().root();
 
     let (arch_rec, batch_opt, dust_delta) = st
         .archive_root_only_plan(&[alice], EpochId(500), Amount::from_bits(1_000), false)
@@ -1624,7 +1624,7 @@ fn fa4_high_root_only_archival_revival_waterlines_protected_and_dormancy_thresho
     assert_eq!(st.unreplenished_archived_bits, 250_000);
     assert_eq!(st.root_only_archive_epoch_waterline, EpochId(500));
     assert_ne!(st.state_merkle_root(), pre_arch_root);
-    assert_ne!(st.build_state_tree_384().root(), pre_arch_384);
+    assert_ne!(st.build_state_tree_384().unwrap().root(), pre_arch_384);
 
     // Undo rollback of `ArchiveRootOnly` restores account, waterlines, unreplenished_archived_bits.
     arch_undo.rollback(&mut st);
@@ -1632,7 +1632,7 @@ fn fa4_high_root_only_archival_revival_waterlines_protected_and_dormancy_thresho
     assert_eq!(st.unreplenished_archived_bits, 0);
     assert_eq!(st.root_only_archive_epoch_waterline, EpochId(0));
     assert_eq!(st.state_merkle_root(), pre_arch_root);
-    assert_eq!(st.build_state_tree_384().root(), pre_arch_384);
+    assert_eq!(st.build_state_tree_384().unwrap().root(), pre_arch_384);
 
     // Re-apply archival, open epoch 600 seal, then revive via `revive_archived_account_root_only_records`.
     st.apply_in_memory(arch_rec.clone(), true);
@@ -1642,7 +1642,7 @@ fn fa4_high_root_only_archival_revival_waterlines_protected_and_dormancy_thresho
     };
     st.apply_in_memory(open_seal_600.clone(), true);
     let pre_revive_root = st.state_merkle_root();
-    let pre_revive_384 = st.build_state_tree_384().root();
+    let pre_revive_384 = st.build_state_tree_384().unwrap().root();
 
     let revive_recs = st
         .revive_archived_account_root_only_records(archive_root, &leaf, &proof, None)
@@ -1664,7 +1664,7 @@ fn fa4_high_root_only_archival_revival_waterlines_protected_and_dormancy_thresho
         Some(&(EpochId(600), 19))
     );
     let post_revive_root = st.state_merkle_root();
-    let post_revive_384 = st.build_state_tree_384().root();
+    let post_revive_384 = st.build_state_tree_384().unwrap().root();
 
     // Mutating `revived_account_nonces` MUST change BOTH 256-bit and 384-bit state roots.
     let mut bumped = st.clone();
@@ -1675,7 +1675,10 @@ fn fa4_high_root_only_archival_revival_waterlines_protected_and_dormancy_thresho
         true,
     );
     assert_ne!(bumped.state_merkle_root(), post_revive_root);
-    assert_ne!(bumped.build_state_tree_384().root(), post_revive_384);
+    assert_ne!(
+        bumped.build_state_tree_384().unwrap().root(),
+        post_revive_384
+    );
 
     // Undo rollback of `ReviveRootOnly` restores archived state bit-for-bit.
     rev_undo.rollback(&mut st);
@@ -1683,7 +1686,7 @@ fn fa4_high_root_only_archival_revival_waterlines_protected_and_dormancy_thresho
     assert_eq!(st.unreplenished_archived_bits, 250_000);
     assert!(!st.revived_account_nonces.contains_key(&alice));
     assert_eq!(st.state_merkle_root(), pre_revive_root);
-    assert_eq!(st.build_state_tree_384().root(), pre_revive_384);
+    assert_eq!(st.build_state_tree_384().unwrap().root(), pre_revive_384);
 
     // WAL replay & snapshot round-trip across full archive -> revive lifecycle.
     st.apply_in_memory(revive_recs[0].clone(), true);
@@ -1699,7 +1702,10 @@ fn fa4_high_root_only_archival_revival_waterlines_protected_and_dormancy_thresho
         st.root_only_archive_epoch_waterline
     );
     assert_eq!(replayed.state_merkle_root(), post_revive_root);
-    assert_eq!(replayed.build_state_tree_384().root(), post_revive_384);
+    assert_eq!(
+        replayed.build_state_tree_384().unwrap().root(),
+        post_revive_384
+    );
 
     let snapped = test_snapshot_roundtrip(&st);
     assert_eq!(snapped.revived_account_nonces, st.revived_account_nonces);
@@ -1708,7 +1714,10 @@ fn fa4_high_root_only_archival_revival_waterlines_protected_and_dormancy_thresho
         st.root_only_archive_epoch_waterline
     );
     assert_eq!(snapped.state_merkle_root(), post_revive_root);
-    assert_eq!(snapped.build_state_tree_384().root(), post_revive_384);
+    assert_eq!(
+        snapped.build_state_tree_384().unwrap().root(),
+        post_revive_384
+    );
 
     // Part B: `collect_protected_accounts` protects guardian, copilot, state-bond, deposit-filter,
     // and active agent-quota owners (while sparing revoked agent-quota & unprotected accounts).
@@ -1985,7 +1994,7 @@ fn fa4_high_extension_bond_state_bond_owners_and_agent_quotas_wal_snapshot_384_u
         locked_bond_bits: 12_345,
     };
     let pre_bond_root = st.state_merkle_root();
-    let pre_bond_384 = st.build_state_tree_384().root();
+    let pre_bond_384 = st.build_state_tree_384().unwrap().root();
     let mut bond_undo = LedgerUndoLog::begin(&st);
     bond_undo.apply_in_memory(&mut st, lock_a.clone(), true);
     assert_eq!(st.state_bond_lock_owner(&bond_obj), Some(owner_a));
@@ -1995,7 +2004,7 @@ fn fa4_high_extension_bond_state_bond_owners_and_agent_quotas_wal_snapshot_384_u
     );
     assert_eq!(st.locked_contracts_total_bits, 45_000 + 12_345);
     let root_owner_a = st.state_merkle_root();
-    let root384_owner_a = st.build_state_tree_384().root();
+    let root384_owner_a = st.build_state_tree_384().unwrap().root();
 
     // Changing owner changes BOTH 256-bit and 384-bit state roots.
     let mut alt = st.clone();
@@ -2008,7 +2017,7 @@ fn fa4_high_extension_bond_state_bond_owners_and_agent_quotas_wal_snapshot_384_u
         true,
     );
     assert_ne!(alt.state_merkle_root(), root_owner_a);
-    assert_ne!(alt.build_state_tree_384().root(), root384_owner_a);
+    assert_ne!(alt.build_state_tree_384().unwrap().root(), root384_owner_a);
 
     // Releasing (`locked_bond_bits == 0`) clears BOTH `state_bond_locks` and `state_bond_lock_owners`.
     alt.apply_in_memory(
@@ -2022,14 +2031,14 @@ fn fa4_high_extension_bond_state_bond_owners_and_agent_quotas_wal_snapshot_384_u
     assert_eq!(alt.locked_state_bond(&bond_obj), 0);
     assert_eq!(alt.state_bond_lock_owner(&bond_obj), None);
     assert_eq!(alt.state_merkle_root(), pre_bond_root);
-    assert_eq!(alt.build_state_tree_384().root(), pre_bond_384);
+    assert_eq!(alt.build_state_tree_384().unwrap().root(), pre_bond_384);
 
     // Rollback of `lock_a` restores pre-bond state bit-for-bit.
     bond_undo.rollback(&mut st);
     assert_eq!(st.state_bond_lock_owner(&bond_obj), None);
     assert_eq!(st.locked_contracts_total_bits, 45_000);
     assert_eq!(st.state_merkle_root(), pre_bond_root);
-    assert_eq!(st.build_state_tree_384().root(), pre_bond_384);
+    assert_eq!(st.build_state_tree_384().unwrap().root(), pre_bond_384);
     st.apply_in_memory(lock_a.clone(), true);
 
     // Part C: Persisted `AgentQuotaPolicy` + per-epoch spends (16-policy cap, epoch reset, WAL,
@@ -2063,7 +2072,7 @@ fn fa4_high_extension_bond_state_bond_owners_and_agent_quotas_wal_snapshot_384_u
     };
 
     let pre_q_root = st.state_merkle_root();
-    let pre_q_384 = st.build_state_tree_384().root();
+    let pre_q_384 = st.build_state_tree_384().unwrap().root();
     let mut q_undo = LedgerUndoLog::begin(&st);
     q_undo.apply_in_memory(&mut st, policy_rec.clone(), true);
     q_undo.apply_in_memory(&mut st, spend_rec.clone(), true);
@@ -2079,7 +2088,7 @@ fn fa4_high_extension_bond_state_bond_owners_and_agent_quotas_wal_snapshot_384_u
         0
     );
     assert_ne!(st.state_merkle_root(), pre_q_root);
-    assert_ne!(st.build_state_tree_384().root(), pre_q_384);
+    assert_ne!(st.build_state_tree_384().unwrap().root(), pre_q_384);
 
     // Undo rollback restores both maps and both state trees.
     q_undo.rollback(&mut st);
@@ -2089,7 +2098,7 @@ fn fa4_high_extension_bond_state_bond_owners_and_agent_quotas_wal_snapshot_384_u
         0
     );
     assert_eq!(st.state_merkle_root(), pre_q_root);
-    assert_eq!(st.build_state_tree_384().root(), pre_q_384);
+    assert_eq!(st.build_state_tree_384().unwrap().root(), pre_q_384);
 
     // Verify 16-policy per-account cap (`MAX_AGENT_POLICIES_PER_ACCOUNT`).
     let mut cap_st = LedgerState::new();
@@ -2122,7 +2131,7 @@ fn fa4_high_extension_bond_state_bond_owners_and_agent_quotas_wal_snapshot_384_u
     st.apply_in_memory(policy_rec.clone(), true);
     st.apply_in_memory(spend_rec.clone(), true);
     let expected_root = st.state_merkle_root();
-    let expected_384 = st.build_state_tree_384().root();
+    let expected_384 = st.build_state_tree_384().unwrap().root();
 
     let replayed = test_replay_wal(&[ext_final, lock_a, policy_rec, spend_rec]);
     assert_eq!(replayed.locked_contracts_total_bits, 45_000 + 12_345);
@@ -2136,7 +2145,10 @@ fn fa4_high_extension_bond_state_bond_owners_and_agent_quotas_wal_snapshot_384_u
         80_000
     );
     assert_eq!(replayed.state_merkle_root(), expected_root);
-    assert_eq!(replayed.build_state_tree_384().root(), expected_384);
+    assert_eq!(
+        replayed.build_state_tree_384().unwrap().root(),
+        expected_384
+    );
 
     let snapped = test_snapshot_roundtrip(&st);
     assert_eq!(snapped.locked_contracts_total_bits, 45_000 + 12_345);
@@ -2150,7 +2162,7 @@ fn fa4_high_extension_bond_state_bond_owners_and_agent_quotas_wal_snapshot_384_u
         80_000
     );
     assert_eq!(snapped.state_merkle_root(), expected_root);
-    assert_eq!(snapped.build_state_tree_384().root(), expected_384);
+    assert_eq!(snapped.build_state_tree_384().unwrap().root(), expected_384);
 }
 
 #[test]
@@ -2207,16 +2219,16 @@ fn ra3_state_foundations_holder_snapshot_cross_shard_locked_expiry_dust_and_arch
         snapshot: snap_v1,
     };
     let r0 = st.state_merkle_root();
-    let r0_384 = st.build_state_tree_384().root();
+    let r0_384 = st.build_state_tree_384().unwrap().root();
     let mut undo = LedgerUndoLog::begin(&st);
     undo.apply_in_memory(&mut st, snap_rec.clone(), true);
     assert_eq!(st.holder_proposal_snapshot(3), Some(&snap_v1));
     assert_ne!(st.state_merkle_root(), r0);
-    assert_ne!(st.build_state_tree_384().root(), r0_384);
+    assert_ne!(st.build_state_tree_384().unwrap().root(), r0_384);
     undo.rollback(&mut st);
     assert!(st.holder_proposal_snapshot(3).is_none());
     assert_eq!(st.state_merkle_root(), r0);
-    assert_eq!(st.build_state_tree_384().root(), r0_384);
+    assert_eq!(st.build_state_tree_384().unwrap().root(), r0_384);
     st.apply_in_memory(snap_rec.clone(), true);
 
     // 2. `RA3-CRIT-05`: Dedicated `cross_shard_locked` WAL (tag 93), isolated from
@@ -2235,7 +2247,7 @@ fn ra3_state_foundations_holder_snapshot_cross_shard_locked_expiry_dust_and_arch
         locked_bits: 500,
     };
     let pre_cs_root = st.state_merkle_root();
-    let pre_cs_384 = st.build_state_tree_384().root();
+    let pre_cs_384 = st.build_state_tree_384().unwrap().root();
     let mut cs_undo = LedgerUndoLog::begin(&st);
     cs_undo.apply_in_memory(&mut st, xcr_lock_rec.clone(), true);
     cs_undo.apply_in_memory(&mut st, tok_lock_rec.clone(), true);
@@ -2244,12 +2256,12 @@ fn ra3_state_foundations_holder_snapshot_cross_shard_locked_expiry_dust_and_arch
     assert_eq!(st.cross_shard_locked_bits(0, 2, &token_asset), 500);
     assert_eq!(st.locked_contracts_total_bits, 77_000);
     assert_ne!(st.state_merkle_root(), pre_cs_root);
-    assert_ne!(st.build_state_tree_384().root(), pre_cs_384);
+    assert_ne!(st.build_state_tree_384().unwrap().root(), pre_cs_384);
     cs_undo.rollback(&mut st);
     assert_eq!(st.locked_contracts_total_bits, 0);
     assert!(st.cross_shard_locked.is_empty());
     assert_eq!(st.state_merkle_root(), pre_cs_root);
-    assert_eq!(st.build_state_tree_384().root(), pre_cs_384);
+    assert_eq!(st.build_state_tree_384().unwrap().root(), pre_cs_384);
     st.apply_in_memory(xcr_lock_rec.clone(), true);
     st.apply_in_memory(tok_lock_rec.clone(), true);
 
@@ -2265,7 +2277,7 @@ fn ra3_state_foundations_holder_snapshot_cross_shard_locked_expiry_dust_and_arch
     };
     st.upsert_agent_quota_policy_mem(q_owner, pol.clone(), true);
     let r_no_exp = st.state_merkle_root();
-    let r_no_exp_384 = st.build_state_tree_384().root();
+    let r_no_exp_384 = st.build_state_tree_384().unwrap().root();
     pol.expiry_epoch = Some(999);
     let pol_rec = WalRecord::UpsertAgentQuotaPolicy {
         tx_id: None,
@@ -2276,17 +2288,20 @@ fn ra3_state_foundations_holder_snapshot_cross_shard_locked_expiry_dust_and_arch
     };
     st.apply_in_memory(pol_rec.clone(), true);
     assert_ne!(st.state_merkle_root(), r_no_exp);
-    assert_ne!(st.build_state_tree_384().root(), r_no_exp_384);
+    assert_ne!(st.build_state_tree_384().unwrap().root(), r_no_exp_384);
 
     // Verify WAL replay + snapshot round-trip + recompute match for all three.
     let expected_root = st.state_merkle_root();
-    let expected_384 = st.build_state_tree_384().root();
+    let expected_384 = st.build_state_tree_384().unwrap().root();
     let replayed = test_replay_wal(&[snap_rec, xcr_lock_rec, tok_lock_rec, pol_rec]);
     assert_eq!(replayed.state_merkle_root(), expected_root);
-    assert_eq!(replayed.build_state_tree_384().root(), expected_384);
+    assert_eq!(
+        replayed.build_state_tree_384().unwrap().root(),
+        expected_384
+    );
     let snapped = test_snapshot_roundtrip(&st);
     assert_eq!(snapped.state_merkle_root(), expected_root);
-    assert_eq!(snapped.build_state_tree_384().root(), expected_384);
+    assert_eq!(snapped.build_state_tree_384().unwrap().root(), expected_384);
     let mut recomputed = st.clone();
     recomputed.recompute_state_tree();
     assert_eq!(recomputed.state_merkle_root(), expected_root);

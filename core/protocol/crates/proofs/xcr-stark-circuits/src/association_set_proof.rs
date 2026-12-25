@@ -1874,16 +1874,16 @@ pub fn prove_pool_innocence_pq128(
 }
 
 /// The recipient's check of a Proof of Innocence for `tx` on the network `chain`, against the
-/// clean-deposit sets it accepts. Enforces `require_shared_root = true` so multi-input
-/// transactions must prove against one consistent `association_root`; use
-/// [`verify_pool_innocence_with_policy`] to override.
+/// clean-deposit sets it accepts. Enforces `require_shared_root = true` AND PQ-128 suite `0x02`
+/// (`Z-02`); use [`verify_pool_innocence_with_policy`] to override `require_shared_root` on
+/// non-Mainnet test fixtures.
 pub fn verify_pool_innocence(
     chain: &ChainDomain,
     tx: &PoolTx,
     poi: &PoolInnocence,
     accepted_roots: &[Digest],
 ) -> Result<(), InnocenceError> {
-    verify_pool_innocence_with_policy(chain, tx, poi, accepted_roots, true)
+    verify_pool_innocence_pq128(chain, tx, poi, accepted_roots)
 }
 
 /// Suite-pinned PQ-128 (`0x02`, SHA3-384) Proof of Innocence verifier: requires every
@@ -1901,7 +1901,8 @@ pub fn verify_pool_innocence_pq128(
     verify_pool_innocence_inner(chain, tx, poi, accepted_roots, true, true)
 }
 
-/// Same as [`verify_pool_innocence`], with explicit `require_shared_root` control.
+/// Same as [`verify_pool_innocence`], with explicit `require_shared_root` control (still
+/// enforcing PQ-128 suite `0x02` by default, `Z-02`).
 pub fn verify_pool_innocence_with_policy(
     chain: &ChainDomain,
     tx: &PoolTx,
@@ -1909,7 +1910,10 @@ pub fn verify_pool_innocence_with_policy(
     accepted_roots: &[Digest],
     require_shared_root: bool,
 ) -> Result<(), InnocenceError> {
-    verify_pool_innocence_inner(chain, tx, poi, accepted_roots, require_shared_root, false)
+    if tx.proof_suite_id != PROOF_SUITE_GOLDILOCKS_SHA3_384_V1 {
+        return Err(InnocenceError::SpendProof(VerifyError::BadStatement));
+    }
+    verify_pool_innocence_inner(chain, tx, poi, accepted_roots, require_shared_root, true)
 }
 
 fn verify_pool_innocence_inner(

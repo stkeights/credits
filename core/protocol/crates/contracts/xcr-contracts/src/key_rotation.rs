@@ -56,7 +56,7 @@
 
 use alloc::vec::Vec;
 use xcr_crypto::{
-    FORS_SIGNATURE_BYTES, FORS_VERSIONED_SIGNATURE_BYTES, ForsFewTimeKeypair, ForsFewTimePublicKey,
+    FORS_SIGNATURE_BYTES, FORS_VERSIONED_SIGNATURE_BYTES, ForsFewTimePublicKey,
     ForsFewTimeSignature, ForsHashSuite, KeyRotationCert, Keypair,
     MAX_MULTISIG_AGILE_SIGNATURE_BYTES, MAX_MULTISIG_MEMBERS, PublicKey, RotationAuth, Signature,
     SignatureScheme, domain_hash, domain_hash_shake256_256, fors_escape_use_nullifier,
@@ -541,6 +541,10 @@ pub fn key_rotation_digest_with_fee(
 
 /// Signs a rotation of `account` away from `previous_pubkey` under the account's escape key,
 /// for when the outgoing key can no longer be trusted to sign.
+///
+/// Uses the volatile in-memory FORS counter, so it is restricted to tests and the release suite
+/// (K-02); production wallets MUST use the durable-reservation variants in `xcr-sdk`.
+#[cfg(any(test, feature = "release-suite"))]
 pub fn sign_key_rotation_with_escape(
     chain: &ChainDomain,
     account: &Address,
@@ -615,6 +619,8 @@ pub fn sign_key_rotation_with_keypairs(
 
 /// Signs an escape rotation of `account` away from `previous_pubkey` to an explicit stateless
 /// post-quantum target keypair `incoming` (e.g., `SLH-DSA-256s` `0x07` post-lattice fallback).
+/// Volatile FORS counter: tests and release suite only (`K-02`).
+#[cfg(any(test, feature = "release-suite"))]
 pub fn sign_key_rotation_with_escape_to_keypair(
     chain: &ChainDomain,
     account: &Address,
@@ -1549,6 +1555,8 @@ pub fn check_multisig_escape_rotation(
 }
 
 mod escape_root;
+#[cfg(any(test, feature = "release-suite"))]
+pub use escape_root::sign_escape_root_replace;
 pub use escape_root::{
     ESCAPE_KEY_SHAKE256_TAG, ESCAPE_KEY_TAG, ESCAPE_ROOT_REPLACE_TAG, EscapeRootError,
     MAX_ESCAPE_SIGNATURES, SignedEscapeRootReplace, check_escape_root_registration,
@@ -1556,9 +1564,11 @@ pub use escape_root::{
     check_escape_root_replacement_with_pop, escape_keypair, escape_keypair_shake256,
     escape_root_pop_digest, escape_root_register_digest, escape_root_register_digest_for,
     escape_root_replace_digest, escape_sig_use_nullifier, sign_escape_root_pop,
-    sign_escape_root_pop_durable, sign_escape_root_register, sign_escape_root_replace,
-    sign_escape_root_replace_durable, verify_escape_root_pop, verify_escape_root_pop_for_suite,
+    sign_escape_root_pop_durable, sign_escape_root_register, sign_escape_root_replace_durable,
+    verify_escape_root_pop, verify_escape_root_pop_for_suite,
 };
+#[cfg(any(test, feature = "release-suite"))]
+use xcr_crypto::ForsFewTimeKeypair;
 
 #[cfg(test)]
 mod tests {

@@ -50,7 +50,7 @@ use core::fmt;
 use xcr_codec::hex::hex_encode;
 use xcr_consensus::{Activation, NetworkProfile, RuleEntry, RuleSchedule};
 use xcr_crypto::{
-    Keypair, PublicKey, Signature, SignatureScheme, ct_eq_slice, domain_hash, schnorr_sign, sha256,
+    Keypair, PublicKey, Signature, SignatureScheme, ct_eq_slice, domain_hash, sha256,
     sign_agile_envelope, verify_agile_signature_bytes,
 };
 use xcr_primitives::{Address, EpochId, Hash32};
@@ -598,11 +598,27 @@ impl NodeReleaseManifest {
         let (mut agile_kp, hybrid_commitment) = derive_agile_release_keypair(master_seed, scheme)?;
         manifest.hybrid_commitment = hybrid_commitment;
         let d_v1 = manifest.signing_digest();
-        manifest.schnorr_sig = schnorr_sign(&secret, &classical_pk, d_v1.as_bytes());
+        let aux = domain_hash(
+            "XCR.RELEASE.CLASSICAL_HEDGE.V1",
+            &[secret.as_bytes(), d_v1.as_bytes()],
+        );
+        manifest.schnorr_sig =
+            xcr_crypto::schnorr_sign_hedged(&secret, &classical_pk, d_v1.as_bytes(), &aux.0);
         let d_hyb = manifest.hybrid_signing_digest();
         manifest.hybrid_sig = sign_agile_envelope(&mut agile_kp, d_hyb.as_bytes()).ok()?;
         let authority = ReleaseAuthority::single_signer_with_scheme(master_seed, scheme)?;
         Some((manifest, authority))
+    }
+
+    /// Re-signs the classical Curve25519 Schnorr half using fresh caller-supplied OS entropy
+    /// (`aux_rand`) via [`xcr_crypto::schnorr_sign_hedged`] (`K-04`), resisting fault-injection
+    /// key recovery on repeated release signing.
+    pub fn sign_classical_hedged(&mut self, master_seed: &[u8; 32], aux_rand: &[u8; 32]) {
+        let (mut secret, classical_pk) = derive_release_signing_keypair(master_seed);
+        let d_v1 = self.signing_digest();
+        self.schnorr_sig =
+            xcr_crypto::schnorr_sign_hedged(&secret, &classical_pk, d_v1.as_bytes(), aux_rand);
+        secret.zeroize();
     }
 
     pub fn authority_signing_digest(&self) -> Hash32 {
@@ -1320,25 +1336,86 @@ pub const fn effective_release_phase(
     }
 }
 
-/// Verifies that a Mainnet [`RuleEntry`] table matches the canonical frozen Mainnet genesis
-/// table entry-for-entry, rejecting any added/mutated rule or [`Activation::PauseModule`] entry.
+/// Returns `true` iff transitioning from `base` to `next` on Mainnet is strictly a precommitted
+/// monotonic **cryptographic-defense ratchet** (`H-01`, `H-07`, `H-08`, `H-13`):
+/// - `next.version == base.version + 1`;
+/// - EVERY monetary, fee, quorum, and Genesis feature flag stays bit-identical to `base`;
+/// - At least one of the three emergency cryptographic-defense switches strictly ratchets upward
+///   (never downward):
+///   1. `state_commitment_width`: `Bits256 -> Bits384 -> Bits512`;
+///   2. `key_rotation.escape_signed_only`: `false -> true`;
+///   3. `pq_pool_sunset_active`: `false -> true`.
+#[must_use]
+pub fn is_allowed_mainnet_crypto_defense_ratchet(
+    base: &xcr_consensus::ProtocolRules,
+    next: &xcr_consensus::ProtocolRules,
+) -> bool {
+    let Some(expected_version) = base.version.checked_add(1) else {
+        return false;
+    };
+    if next.version != expected_version {
+        return false;
+    }
+    let width_rank = |w: xcr_primitives::DigestWidth| -> u8 {
+        match w {
+            xcr_primitives::DigestWidth::Bits256 => 0,
+            xcr_primitives::DigestWidth::Bits384 => 1,
+            xcr_primitives::DigestWidth::Bits512 => 2,
+        }
+    };
+    let width_ok =
+        width_rank(next.state_commitment_width) >= width_rank(base.state_commitment_width);
+    let escape_ok = !base.key_rotation.escape_signed_only || next.key_rotation.escape_signed_only;
+    let sunset_ok = !base.pq_pool_sunset_active || next.pq_pool_sunset_active;
+    if !(width_ok && escape_ok && sunset_ok) {
+        return false;
+    }
+    let changed = next.state_commitment_width != base.state_commitment_width
+        || next.key_rotation.escape_signed_only != base.key_rotation.escape_signed_only
+        || next.pq_pool_sunset_active != base.pq_pool_sunset_active;
+    if !changed {
+        return false;
+    }
+    let mut expected = *base;
+    expected.version = next.version;
+    expected.state_commitment_width = next.state_commitment_width;
+    expected.key_rotation.escape_signed_only = next.key_rotation.escape_signed_only;
+    expected.pq_pool_sunset_active = next.pq_pool_sunset_active;
+    *next == expected
+}
+
+/// Verifies that a Mainnet [`RuleEntry`] table preserves the canonical frozen Mainnet genesis
+/// entry verbatim and rejects any [`Activation::PauseModule`], [`Activation::Fixed`], or
+/// non-cryptographic rule mutation; only precommitted monotonic cryptographic-defense
+/// `Activation::Signalled` ratchets are permitted (`H-01`, `H-07`, `H-08`, `C-02`).
 pub fn check_frozen_mainnet_rule_entries(
     entries: &[RuleEntry],
 ) -> Result<(), ReleaseInstallRefused> {
     let canonical = RuleSchedule::for_network(NetworkProfile::Mainnet);
-    let has_pause = entries
-        .iter()
-        .any(|e| matches!(e.activation, Activation::PauseModule { .. }));
-    if has_pause || entries != canonical.entries() {
+    let Some(genesis) = canonical.entries().first() else {
         return Err(ReleaseInstallRefused::FrozenMainnetRuleScheduleMutation);
+    };
+    if entries.first() != Some(genesis) {
+        return Err(ReleaseInstallRefused::FrozenMainnetRuleScheduleMutation);
+    }
+    for pair in entries.windows(2) {
+        let prev = &pair[0];
+        let next = &pair[1];
+        if !matches!(next.activation, Activation::Signalled { .. }) {
+            return Err(ReleaseInstallRefused::FrozenMainnetRuleScheduleMutation);
+        }
+        if !is_allowed_mainnet_crypto_defense_ratchet(&prev.rules, &next.rules) {
+            return Err(ReleaseInstallRefused::FrozenMainnetRuleScheduleMutation);
+        }
     }
     Ok(())
 }
 
-/// Enforces the **Frozen Mainnet Protocol Invariant**: on [`NetworkProfile::Mainnet`], any
-/// release manifest that changes `protocol_version != current_rules.max_known_version()` or any
-/// `RuleSchedule` that adds/mutates rules or contains an [`Activation::PauseModule`] rule is
-/// rejected.
+/// Enforces the **Frozen Mainnet Protocol Invariant** (`H-01`): on [`NetworkProfile::Mainnet`],
+/// monetary, fee, quorum, and Genesis feature rules are permanently immutable and
+/// [`Activation::PauseModule`] / [`Activation::Fixed`] are unconditionally forbidden. A candidate
+/// release may advance `protocol_version` ONLY when introducing a precommitted monotonic
+/// cryptographic-defense ratchet validated by [`check_frozen_mainnet_rule_entries`].
 pub fn check_frozen_mainnet_release(
     network: NetworkProfile,
     manifest: &NodeReleaseManifest,
@@ -1359,8 +1436,16 @@ pub fn check_frozen_mainnet_release(
     check_frozen_mainnet_rule_entries(current_rules.entries())?;
     if let Some(cand) = candidate_rules {
         check_frozen_mainnet_rule_entries(cand.entries())?;
-    }
-    if manifest.protocol_version != current_rules.max_known_version() {
+        // Candidate must strictly extend `current_rules` (never drop or alter existing entries).
+        if cand.entries().len() < current_rules.entries().len()
+            || cand.entries()[..current_rules.entries().len()] != *current_rules.entries()
+        {
+            return Err(ReleaseInstallRefused::FrozenMainnetRuleScheduleMutation);
+        }
+        if manifest.protocol_version != cand.max_known_version() {
+            return Err(ReleaseInstallRefused::FrozenMainnetProtocolVersionChange);
+        }
+    } else if manifest.protocol_version != current_rules.max_known_version() {
         return Err(ReleaseInstallRefused::FrozenMainnetProtocolVersionChange);
     }
     Ok(())
@@ -1417,8 +1502,11 @@ pub fn verify_release_installable(
         };
     let keyholder_free_phase2 = matches!(effective_phase, ReleaseAuthorityPhase::Network { .. });
 
-    // Phase 1 requires a pinned Mainnet release authority; Phase 2 is strictly keyholder-free.
-    if !keyholder_free_phase2
+    // `R-07`: An unpinned Mainnet `Keyholders` placeholder MUST NEVER bypass `AuthorityNotPinned`
+    // via inactivity sunset into keyholder-free Phase 2. Genuine Phase 2 (`ctx.phase == Network`)
+    // remains keyholder-free once Mainnet has explicitly entered Phase 2.
+    let explicit_phase2 = matches!(ctx.phase, ReleaseAuthorityPhase::Network { .. });
+    if !explicit_phase2
         && ctx.network == NetworkProfile::Mainnet
         && !ctx.authority.is_mainnet_ready()
     {

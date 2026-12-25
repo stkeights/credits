@@ -847,7 +847,19 @@ pub(crate) fn close_due_estate_windows_records_in(
         escrow.close_window(epoch.0, &claimed);
         let anyone_claimed = claimed.iter().any(|&c| c);
         let mut unclaimed = Amount::ZERO;
-        if anyone_claimed {
+        // `S-12`: Prove up-front that the sum of every unclaimed share's paid bits fits in `u128`
+        // before emitting ANY take-back records, so take-back totals can never be silently clipped
+        // (fail closed: an overflowing escrow takes nothing back and pays nothing out).
+        let take_back_fits = policy
+            .allocations
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| !claimed[*idx])
+            .try_fold(0u128, |acc, (idx, _)| {
+                acc.checked_add(escrow.stealth_paid_bits.get(idx).copied().unwrap_or(0))
+            })
+            .is_some();
+        if anyone_claimed && take_back_fits {
             for (idx, alloc) in policy.allocations.iter().enumerate() {
                 if claimed[idx] {
                     continue;
@@ -860,6 +872,7 @@ pub(crate) fn close_due_estate_windows_records_in(
                     overlay,
                     &mut out,
                 );
+                // Bounded by `take_back_fits` above (`taken <= stealth_paid_bits[idx]`).
                 unclaimed = unclaimed.saturating_add(taken);
             }
         }

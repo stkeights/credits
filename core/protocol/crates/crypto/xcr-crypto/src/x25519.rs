@@ -470,6 +470,22 @@ pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
     out
 }
 
+/// Checked X25519 scalar multiplication enforcing canonical high-order Curve25519 points (`K-07`).
+///
+/// Rejects non-canonical encodings (`>= 2^255 - 19` or bit 255 set), all five low-order torsion
+/// points ([`X25519_LOW_ORDER_POINTS`]), and any all-zero shared secret output.
+#[must_use]
+pub fn x25519_checked(scalar: &[u8; 32], point: &[u8; 32]) -> Option<[u8; 32]> {
+    if !is_canonical_high_order_x25519_point(point) {
+        return None;
+    }
+    let out = x25519(scalar, point);
+    if crate::ct_eq_slice(&out, &[0u8; 32]) {
+        return None;
+    }
+    Some(out)
+}
+
 /// Canonical low-order Curve25519 (and quadratic-twist) u-coordinates `< 2^255 - 19` (`NODE-03`).
 ///
 /// Together with rejecting non-canonical encodings `>= 2^255 - 19` (including any encoding with
@@ -599,6 +615,16 @@ mod tests {
             let pk = x25519_basepoint(&[seed; 32]);
             assert!(is_canonical_high_order_x25519_point(&pk));
             assert!(!is_low_order_point(&pk));
+            assert_eq!(
+                x25519_checked(&[0x42; 32], &pk),
+                Some(x25519(&[0x42; 32], &pk))
+            );
         }
+        // `K-07`: `x25519_checked` rejects all low-order points, `u >= p`, and bit-255-set.
+        for pt in &X25519_LOW_ORDER_POINTS {
+            assert_eq!(x25519_checked(&[0x42; 32], pt), None);
+        }
+        assert_eq!(x25519_checked(&[0x42; 32], &p), None);
+        assert_eq!(x25519_checked(&[0x42; 32], &base_high_bit), None);
     }
 }

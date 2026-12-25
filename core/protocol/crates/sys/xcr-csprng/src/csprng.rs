@@ -327,8 +327,9 @@ mod imp {
     ))
 ))]
 mod imp {
-    use std::fs::File;
+    use std::fs::{self, File};
     use std::io::{self, Read};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     use std::sync::OnceLock;
 
     use super::CsprngError;
@@ -339,7 +340,22 @@ mod imp {
         if let Some(file) = URANDOM.get() {
             return Ok(file);
         }
+        let pre = fs::symlink_metadata("/dev/urandom")?;
+        if pre.file_type().is_symlink() || !pre.file_type().is_char_device() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "/dev/urandom must be a non-symlink character device",
+            ));
+        }
         let opened = File::open("/dev/urandom")?;
+        let post = opened.metadata()?;
+        if !post.file_type().is_char_device() || pre.dev() != post.dev() || pre.ino() != post.ino()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "/dev/urandom changed identity or is not a character device",
+            ));
+        }
         // If another thread initialized `URANDOM` concurrently, `set` returns `Err(opened)` and
         // immediately closes our duplicate descriptor. Transient open failures are never cached.
         let _ = URANDOM.set(opened);

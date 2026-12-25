@@ -316,13 +316,28 @@ impl LedgerUndoLog {
         record: WalRecord,
         update_acc: bool,
     ) {
+        let _ = self.apply_in_memory_checked(state, record, update_acc);
+    }
+
+    /// Records the touched pre-images of `record`, then applies `record` via
+    /// [`LedgerState::apply_in_memory_checked`], returning `false` when `record` was refused
+    /// (`B-10`).
+    #[must_use]
+    pub fn apply_in_memory_checked(
+        &mut self,
+        state: &mut LedgerState,
+        record: WalRecord,
+        update_acc: bool,
+    ) -> bool {
         self.record_preimages(state, &record, false);
         let prev_undo = update_acc.then(|| state.state_tree.set_undo_recording(true));
-        state.apply_in_memory_tracking(record, update_acc, &mut self.added_epoch_mutated_keys);
+        let applied =
+            state.apply_in_memory_tracking(record, update_acc, &mut self.added_epoch_mutated_keys);
         if let Some(prev) = prev_undo {
             state.state_tree.set_undo_recording(prev);
             self.tree_ops.extend(state.state_tree.drain_undo_ops());
         }
+        applied
     }
 
     /// Records the touched pre-images of `record`, then applies `record` via
@@ -360,7 +375,7 @@ impl LedgerUndoLog {
                     state.state_tree.remove(&key);
                 }
                 RadixUndoOp::Removed(key) => {
-                    state.state_tree.insert(key);
+                    let _ = state.state_tree.try_insert(key);
                 }
             }
         }
@@ -1377,6 +1392,15 @@ impl LedgerUndoLog {
                         }
                         for tx_id in fallback {
                             self.ops.push(UndoOp::InsertFinalizedTx(tx_id));
+                        }
+                        // `H-09`: Preview bounded inactive dust miner pruning so rollback restores
+                        // any evicted `miner_balances` entries bit-for-bit.
+                        for (addr, amt) in state.preview_prune_inactive_miner_balances(
+                            LedgerState::MAX_HOT_MINER_BALANCES,
+                            Amount::from_bits(crate::archival::DUST_ACCOUNT_THRESHOLD_BITS),
+                            LedgerState::MAX_DAILY_MINER_PRUNE,
+                        ) {
+                            self.ops.push(UndoOp::MinerBalance(addr, Some(amt)));
                         }
                     }
                 }
@@ -2428,7 +2452,9 @@ impl LedgerUndoLog {
                     }
                 }
             }
-            WalRecord::ReviveRootOnly { archive_root, leaf } => {
+            WalRecord::ReviveRootOnly {
+                archive_root, leaf, ..
+            } => {
                 self.save_account(state, leaf.address);
                 self.ops.push(UndoOp::RevivedAccountNonce(
                     leaf.address,

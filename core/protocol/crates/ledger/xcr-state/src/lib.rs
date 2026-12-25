@@ -158,7 +158,8 @@ pub use snapshot::{
 };
 pub use state_leaves::*;
 pub use state_root::{
-    MAX_STATE_DIFF_PROOF_DEPTH, compute_true_wide_state_commitment_384, verify_state_diff_inclusion,
+    MAX_STATE_DIFF_PROOF_DEPTH, StateTree384Error, compute_true_wide_state_commitment_384,
+    verify_state_diff_inclusion,
 };
 pub use store::resolve_consensus_account_ref;
 pub use trade_keys::StoredTradeKey;

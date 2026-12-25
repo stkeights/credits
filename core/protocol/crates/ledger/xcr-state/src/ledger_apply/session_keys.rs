@@ -62,7 +62,7 @@ impl LedgerState {
         }
         self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.insert_nullifier_mem(tx_id, update_acc);
-        self.record_finalized_tx(tx_id);
+        self.record_finalized_tx_mem(tx_id, update_acc);
     }
 
     pub(super) fn apply_limited_key_records(&mut self, rec: WalRecord, update_acc: bool) {

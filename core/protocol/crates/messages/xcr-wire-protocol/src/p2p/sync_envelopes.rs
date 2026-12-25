@@ -73,6 +73,128 @@ pub const DEFAULT_CONVERGENCE_WITNESS_WINDOW_EPOCHS: u64 =
     xcr_consensus::MAINNET_GENESIS_CONVERGENCE_EPOCHS;
 
 /// Consensus-committed 4-byte structured TLV tag in [`SealHeader::extensions`] carrying a
+/// non-zero 48-byte native SHA3-384 state root commitment (`[b"XCR3"][48u32 LE][root: 48 B]`,
+/// `H-02` / `H-03`) alongside the 256-bit `SealHeader::state_root`.
+pub const STATE_ROOT_384_EXT_MAGIC: [u8; 4] = *b"XCR3";
+
+/// Consensus-committed 4-byte structured TLV tag in [`SealHeader::extensions`] carrying the
+/// epoch's consensus-committed certified fast-pay count (`[b"XCRF"][4u32 LE][count: 4 B LE]`,
+/// `B-06`) so `LaneFeeMarket::fast_pay` tracks real utilization deterministically across nodes.
+pub const FAST_PAY_COUNT_EXT_MAGIC: [u8; 4] = *b"XCRF";
+
+/// Encodes a canonical 56-byte structured TLV `SealHeader::extensions` entry carrying the native
+/// 48-byte SHA3-384 state commitment (`[b"XCR3"][48u32 LE][root: 48 B]`, `H-02`/`H-03`).
+#[must_use]
+pub fn encode_state_root_384_ext_tlv(root_384: [u8; 48]) -> [u8; 56] {
+    let mut out = [0u8; 56];
+    out[..4].copy_from_slice(&STATE_ROOT_384_EXT_MAGIC);
+    out[4..8].copy_from_slice(&48u32.to_le_bytes());
+    out[8..56].copy_from_slice(&root_384);
+    out
+}
+
+/// Encodes a canonical 12-byte structured TLV `SealHeader::extensions` entry carrying the
+/// consensus-committed certified fast-pay count (`[b"XCRF"][4u32 LE][count: 4 B LE]`, `B-06`).
+#[must_use]
+pub fn encode_fast_pay_count_ext_tlv(fast_pay_count: u32) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    out[..4].copy_from_slice(&FAST_PAY_COUNT_EXT_MAGIC);
+    out[4..8].copy_from_slice(&4u32.to_le_bytes());
+    out[8..12].copy_from_slice(&fast_pay_count.to_le_bytes());
+    out
+}
+
+/// Extracts a consensus-committed non-zero 48-byte SHA3-384 state commitment (`XCR3`) from
+/// [`SealHeader::extensions`] using the canonical structured TLV walker (`H-02`/`H-03`).
+#[must_use]
+pub fn extract_state_root_384_ext(header: &SealHeader) -> Option<[u8; 48]> {
+    let ext = &header.extensions;
+    let mut pos = 0usize;
+    let mut found: Option<[u8; 48]> = None;
+    while pos < ext.len() {
+        let tag_end = pos.checked_add(4)?;
+        let tag = ext.get(pos..tag_end)?;
+        if tag == PRE_SUNSET_ROTATION_EXT_MAGIC || tag == CHECKPOINT_SEAL_EXT_MAGIC {
+            let next = pos.checked_add(36)?;
+            if next > ext.len() {
+                return None;
+            }
+            pos = next;
+        } else {
+            let len_end = tag_end.checked_add(4)?;
+            let len_arr: [u8; 4] = ext.get(tag_end..len_end)?.try_into().ok()?;
+            let val_len = u32::from_le_bytes(len_arr) as usize;
+            let next = len_end.checked_add(val_len)?;
+            if next > ext.len() {
+                return None;
+            }
+            if tag == STATE_ROOT_384_EXT_MAGIC {
+                if val_len != 48 {
+                    return None;
+                }
+                let root: [u8; 48] = ext.get(len_end..next)?.try_into().ok()?;
+                if root == [0u8; 48] {
+                    return None;
+                }
+                if let Some(prev) = found {
+                    if prev != root {
+                        return None;
+                    }
+                } else {
+                    found = Some(root);
+                }
+            }
+            pos = next;
+        }
+    }
+    found
+}
+
+/// Extracts a consensus-committed certified fast-pay count (`XCRF`) from
+/// [`SealHeader::extensions`] using the canonical structured TLV walker (`B-06`).
+#[must_use]
+pub fn extract_fast_pay_count_ext(header: &SealHeader) -> Option<u32> {
+    let ext = &header.extensions;
+    let mut pos = 0usize;
+    let mut found: Option<u32> = None;
+    while pos < ext.len() {
+        let tag_end = pos.checked_add(4)?;
+        let tag = ext.get(pos..tag_end)?;
+        if tag == PRE_SUNSET_ROTATION_EXT_MAGIC || tag == CHECKPOINT_SEAL_EXT_MAGIC {
+            let next = pos.checked_add(36)?;
+            if next > ext.len() {
+                return None;
+            }
+            pos = next;
+        } else {
+            let len_end = tag_end.checked_add(4)?;
+            let len_arr: [u8; 4] = ext.get(tag_end..len_end)?.try_into().ok()?;
+            let val_len = u32::from_le_bytes(len_arr) as usize;
+            let next = len_end.checked_add(val_len)?;
+            if next > ext.len() {
+                return None;
+            }
+            if tag == FAST_PAY_COUNT_EXT_MAGIC {
+                if val_len != 4 {
+                    return None;
+                }
+                let raw: [u8; 4] = ext.get(len_end..next)?.try_into().ok()?;
+                let count = u32::from_le_bytes(raw);
+                if let Some(prev) = found {
+                    if prev != count {
+                        return None;
+                    }
+                } else {
+                    found = Some(count);
+                }
+            }
+            pos = next;
+        }
+    }
+    found
+}
+
+/// Consensus-committed 4-byte structured TLV tag in [`SealHeader::extensions`] carrying a
 /// non-zero 32-byte RPO-256 committee root (`[b"XCRR"][32u32 LE][root: 32 B]`, `DA-C3 F-05`)
 /// for Suite-`0x04` recursive light-client checkpoint verification.
 pub const RPO_COMMITTEE_ROOT_EXT_MAGIC: [u8; 4] = *b"XCRR";

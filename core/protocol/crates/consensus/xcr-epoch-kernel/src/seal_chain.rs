@@ -75,8 +75,8 @@ use xcr_wire_protocol::p2p::{MAX_EPOCH_SEAL_SHARES, SealHeader, SealReserves};
 use crate::epoch::prolonged_silence_elapsed_intervals;
 use crate::seal::{
     RelaySealContext, SEAL_TIME_MAX_AHEAD_SECS, SealShares, SupplyBeforeSeal, committee_root,
-    seal_body_digest_v3, seal_chain_domain_hash, seal_header_id, seal_outcome,
-    seal_outcome_with_relay_context, verify_seal_shares_with_bounded_decay,
+    seal_chain_domain_hash, seal_outcome, seal_outcome_with_relay_context, try_seal_body_digest_v3,
+    try_seal_header_id, verify_seal_shares_with_bounded_decay,
     verify_seal_shares_with_zk_verifier_and_eligible_relays,
 };
 
@@ -311,9 +311,14 @@ pub struct SealLink {
 }
 
 impl SealLink {
+    /// Fallible seal id on `chain`, failing closed if `self.header` cannot be canonically encoded.
+    pub fn try_seal_id(&self, chain: &ChainDomain) -> Result<Hash32, &'static str> {
+        try_seal_header_id(chain, &self.header)
+    }
+
     /// The seal's id on `chain`.
     pub fn seal_id(&self, chain: &ChainDomain) -> Hash32 {
-        seal_header_id(chain, &self.header)
+        crate::seal::seal_header_id(chain, &self.header)
     }
 
     /// The committee this seal elects, as a [`QuorumCommittee`] (without key bundles).
@@ -784,7 +789,7 @@ pub fn check_seal_link_after_prolonged_silence_with_context(
                 "a recovery seal's endurance_after does not match its verified settlement",
             ));
         }
-        let expected_body = seal_body_digest_v3(
+        let expected_body = try_seal_body_digest_v3(
             ops,
             reserves,
             settled_fees,
@@ -798,7 +803,8 @@ pub fn check_seal_link_after_prolonged_silence_with_context(
             link.header.shard_id,
             link.header.chain_domain_hash,
             link.header.state_root,
-        );
+        )
+        .map_err(ChainRejected)?;
         if link.header.body_digest != expected_body {
             return Err(ChainRejected(
                 "a recovery seal's body digest does not match its verified shares",
@@ -946,7 +952,7 @@ fn check_seal_link_inner(
             "the committee a seal elects is not the one its header names",
         ));
     }
-    let id = link.seal_id(chain);
+    let id = link.try_seal_id(chain).map_err(ChainRejected)?;
     let prev_claimed_work = tip.claimed_header_work.max(tip.cumulative_work);
     let (next_verified_work, next_claimed_work): (u128, u128) = match (&link.proof, &tip.committee)
     {
@@ -1015,7 +1021,7 @@ fn check_seal_link_inner(
             // [C-03] Accumulate un-normalized physical PoNC expected work (NEVER divided by
             // `2^base_z`), preventing silence-decayed forks from beating honest Mainnet.
             let genesis_work = verified.dag.cumulative_physical_work_u128();
-            let expected_body = seal_body_digest_v3(
+            let expected_body = try_seal_body_digest_v3(
                 &[],
                 &SealReserves::default(),
                 Amount::ZERO,
@@ -1029,7 +1035,8 @@ fn check_seal_link_inner(
                 header.shard_id,
                 header.chain_domain_hash,
                 header.state_root,
-            );
+            )
+            .map_err(ChainRejected)?;
             if header.body_digest != expected_body {
                 return Err(ChainRejected(
                     "Epoch 0's seal is not the one its header names",
@@ -1108,7 +1115,7 @@ fn check_seal_link_inner(
                         "a certified seal's cumulative PoNC work does not match its verified shares",
                     ));
                 }
-                let expected_body = seal_body_digest_v3(
+                let expected_body = try_seal_body_digest_v3(
                     &witness.ops,
                     &witness.reserves,
                     witness.settled_fees,
@@ -1120,7 +1127,8 @@ fn check_seal_link_inner(
                     header.shard_id,
                     header.chain_domain_hash,
                     header.state_root,
-                );
+                )
+                .map_err(ChainRejected)?;
                 if header.body_digest != expected_body {
                     return Err(ChainRejected(
                         "a certified seal's body digest does not match its verified shares",
@@ -1388,7 +1396,7 @@ fn check_seal_chain_inner(
         else {
             continue;
         };
-        if links[joined].seal_id(chain) != from.seal_id {
+        if links[joined].try_seal_id(chain).map_err(ChainRejected)? != from.seal_id {
             return Err(ChainRejected(
                 "the chain forks from the seals this node has applied",
             ));
@@ -1905,7 +1913,9 @@ impl SealChain {
             ));
         }
 
-        let anchor_seal_id = anchor_link.seal_id(&self.chain);
+        let anchor_seal_id = anchor_link
+            .try_seal_id(&self.chain)
+            .map_err(ChainRejected)?;
         if anchor_seal_id != verified.anchor_seal_id {
             return Err(ChainRejected(
                 "recursive checkpoint link seal_id does not match verified checkpoint",
@@ -1915,7 +1925,8 @@ impl SealChain {
             && let Some(first) = self.links.first()
             && first.header.epoch == EpochId(0)
         {
-            self.epoch0_seal_id_cached = Some(first.seal_id(&self.chain));
+            self.epoch0_seal_id_cached =
+                Some(first.try_seal_id(&self.chain).map_err(ChainRejected)?);
         }
 
         let removed = if self.links.is_empty() {
@@ -1935,7 +1946,11 @@ impl SealChain {
         {
             // (a) Anchor matches an existing verified link in `self.links`: enforce exact
             // `seal_id` AND `cumulative_ponc_work` match before dropping older history!
-            if self.links[pos].seal_id(&self.chain) != anchor_seal_id {
+            if self.links[pos]
+                .try_seal_id(&self.chain)
+                .map_err(ChainRejected)?
+                != anchor_seal_id
+            {
                 return Err(ChainRejected(
                     "recursive checkpoint anchor forks from the local seal chain",
                 ));
@@ -2459,6 +2474,7 @@ impl SealChain {
 #[cfg(test)]
 mod prolonged_silence_chain_tests {
     use super::*;
+    use crate::seal::{seal_body_digest_v3, seal_header_id};
     use xcr_consensus::{SealPrecommit, SealVoteKind, seal_vote_signing_bytes};
     use xcr_crypto::{Keypair, SignatureScheme, domain_hash};
 

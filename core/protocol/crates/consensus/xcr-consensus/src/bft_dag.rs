@@ -1503,41 +1503,50 @@ impl DagSafetyState {
         }
     }
 
-    /// Deterministic V2 wire layout: `version (1) ‖ epoch (8) ‖ authored_count (4) ‖
-    /// [round (8) ‖ vertex_id (32)]* ‖ vote_count (4) ‖ [wave (8) ‖ anchor_id (32) ‖ batch_digest (32)]*`.
-    /// [`Self::decode`] also accepts legacy V1 records (4-byte `round`).
-    pub fn encode(&self) -> Vec<u8> {
-        let skip_authored = self
-            .authored_rounds
-            .len()
-            .saturating_sub(MAX_DAG_SAFETY_ENTRIES);
-        let kept_authored = self.authored_rounds.len() - skip_authored;
-        let skip_votes = self
-            .order_votes
-            .len()
-            .saturating_sub(MAX_DAG_SAFETY_ENTRIES);
-        let kept_votes = self.order_votes.len() - skip_votes;
+    /// Deterministic fallible V2 wire encoder failing closed if either map exceeds
+    /// [`MAX_DAG_SAFETY_ENTRIES`] instead of silently dropping historical anti-equivocation
+    /// records (`C-09`).
+    pub fn try_encode(&self) -> Result<Vec<u8>, &'static str> {
+        if self.authored_rounds.len() > MAX_DAG_SAFETY_ENTRIES
+            || self.order_votes.len() > MAX_DAG_SAFETY_ENTRIES
+        {
+            return Err("DAG safety state exceeds MAX_DAG_SAFETY_ENTRIES");
+        }
+        let authored_len =
+            u32::try_from(self.authored_rounds.len()).map_err(|_| "authored_rounds exceeds u32")?;
+        let votes_len =
+            u32::try_from(self.order_votes.len()).map_err(|_| "order_votes exceeds u32")?;
         let mut out = Vec::with_capacity(
-            1 + 8 + 4 + kept_authored.saturating_mul(40) + 4 + kept_votes.saturating_mul(72),
+            1 + 8
+                + 4
+                + self.authored_rounds.len().saturating_mul(40)
+                + 4
+                + self.order_votes.len().saturating_mul(72),
         );
         out.push(DAG_SAFETY_VERSION_V2);
         out.extend_from_slice(&self.epoch.0.to_le_bytes());
-        out.extend_from_slice(
-            &u32::try_from(kept_authored)
-                .unwrap_or(u32::MAX)
-                .to_le_bytes(),
-        );
-        for (&round, vertex_id) in self.authored_rounds.iter().skip(skip_authored) {
+        out.extend_from_slice(&authored_len.to_le_bytes());
+        for (&round, vertex_id) in &self.authored_rounds {
             out.extend_from_slice(&round.to_le_bytes());
             out.extend_from_slice(vertex_id.as_bytes());
         }
-        out.extend_from_slice(&u32::try_from(kept_votes).unwrap_or(u32::MAX).to_le_bytes());
-        for (&wave, (anchor_id, batch_digest)) in self.order_votes.iter().skip(skip_votes) {
+        out.extend_from_slice(&votes_len.to_le_bytes());
+        for (&wave, (anchor_id, batch_digest)) in &self.order_votes {
             out.extend_from_slice(&wave.to_le_bytes());
             out.extend_from_slice(anchor_id.as_bytes());
             out.extend_from_slice(batch_digest.as_bytes());
         }
-        out
+        Ok(out)
+    }
+
+    /// Deterministic V2 wire layout: `version (1) ‖ epoch (8) ‖ authored_count (4) ‖
+    /// [round (8) ‖ vertex_id (32)]* ‖ vote_count (4) ‖ [wave (8) ‖ anchor_id (32) ‖ batch_digest (32)]*`.
+    /// [`Self::decode`] also accepts legacy V1 records (4-byte `round`).
+    ///
+    /// Prefer [`Self::try_encode`] so callers explicitly fail closed if `MAX_DAG_SAFETY_ENTRIES`
+    /// is exceeded (`C-09`).
+    pub fn encode(&self) -> Vec<u8> {
+        self.try_encode().unwrap_or_default()
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {

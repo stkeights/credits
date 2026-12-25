@@ -48,7 +48,7 @@ use xcr_contracts::bundles::{
 use xcr_contracts::cheques::{DigitalCheque, DtnOfflineVoucher};
 use xcr_contracts::cosigner_cancel::{CopilotChange, parse_copilot_key_code};
 use xcr_contracts::credscript::{
-    CredOp, CredScript, CredWitnessItem, decode_witness_stack, encode_witness_stack,
+    CredOp, CredScript, CredWitnessItem, decode_witness_stack, try_encode_witness_stack,
 };
 use xcr_contracts::cross_shard::{CrossShardReceipt, CrossShardReceiptProof};
 use xcr_contracts::drops::decode_drop_uri;
@@ -202,6 +202,8 @@ fn hostile_contract_records_never_panic() {
             per_asset_caps: Vec::new(),
             allowed_recipients: None,
             p256_webauthn_pk: None,
+            webauthn_rp_id: String::new(),
+            webauthn_origin: String::new(),
         };
         never_panics("limited key", &mut rng, &grant.to_bytes(), |b: &[u8]| {
             LimitedKeyGrant::from_bytes(&CHAIN, b)
@@ -236,14 +238,15 @@ fn hostile_contract_records_never_panic() {
     never_panics(
         "CredScript",
         &mut rng,
-        &script.to_bytes(),
+        &script.try_to_bytes().unwrap(),
         CredScript::from_bytes,
     );
-    let witness = encode_witness_stack(&[
+    let witness = try_encode_witness_stack(&[
         CredWitnessItem::SignatureBytes(vec![1; 65]),
         CredWitnessItem::ThresholdSigs(vec![(0, vec![2; 65]), (2, vec![3; 65])]),
         CredWitnessItem::Preimage32([4; 32]),
-    ]);
+    ])
+    .unwrap();
     never_panics("witness stack", &mut rng, &witness, decode_witness_stack);
 
     let offer = AtomicSwapOffer {

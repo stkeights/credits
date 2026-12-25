@@ -160,7 +160,7 @@ impl LedgerState {
         for m in self.recurring_mandates.values() {
             locked = locked.saturating_add(m.locked_bits());
             if let Some(h) = m.leaf_hash() {
-                tree.insert(h);
+                let _ = tree.try_insert(h);
             }
         }
         locked

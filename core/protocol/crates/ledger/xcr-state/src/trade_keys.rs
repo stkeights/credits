@@ -159,7 +159,7 @@ impl LedgerState {
     /// Adds every trade-only key's band to a state tree being rebuilt.
     pub fn add_trade_key_leaves(&self, tree: &mut RadixMerkleSet) {
         for key in self.trade_keys.values() {
-            tree.insert(leaf_hash(key));
+            let _ = tree.try_insert(leaf_hash(key));
         }
     }
 

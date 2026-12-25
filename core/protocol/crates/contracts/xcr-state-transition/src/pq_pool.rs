@@ -892,8 +892,8 @@ pub(crate) fn transact_decoded_in(
     if tx.pool_shard_id != expected_shard_id {
         return no("pool_shard_id mismatch for this shard");
     }
-    // Deposits wait for the rule that opens them (Mainnet: after the external audit); spends
-    // and withdrawals of notes that exist are never gated.
+    // Deposits wait for the rule that opens them (`shielded_pool_deposits`, `true` at Mainnet
+    // Genesis); spends and withdrawals of notes that exist are never gated.
     if tx.deposit.is_some() && !ctx.shielded_pool_deposits {
         return no(xcr_consensus::SHIELDED_DEPOSITS_CLOSED);
     }
@@ -1090,7 +1090,12 @@ pub(crate) fn transact_decoded_in(
     }
 
     // Verify STARK proof (`SpendAir` Branch A or `LegacySweepAir` Branch B).
-    if !proof_verified && let Err(e) = tx.verify_proof(chain) {
+    if !proof_verified
+        && let Err(e) = tx.verify_proof_for_suite_policy(
+            chain,
+            crate::pool_spends::allow_legacy_pool_suite(chain),
+        )
+    {
         return no(&format!("invalid spend proof: {e}"));
     }
 
@@ -2113,12 +2118,16 @@ fn validate_emergency_pool_exit(
     else {
         return Ok(Err("unexpected request variant"));
     };
-    // `P-C03`: Emergency exits are strictly gated on on-chain consensus-activated sunset state.
-    let Some(sunset_state) = state.pq_pool_sunset else {
+    // `P-C03` / `H-08`: Under consensus-activated sunset, Mode B exits are bound to the frozen
+    // sunset snapshot. Before sunset, owner-initiated Suite-`0x03` Mode B exits are still
+    // permitted (cryptographic-defense escape hatch) but MUST pay a non-zero weight-scaled fee
+    // and may only open eras `<= pq_pool_active_era`.
+    let sunset_opt = state.pq_pool_sunset;
+    if sunset_opt.is_none() && fee.is_zero() {
         return Ok(Err(
-            "emergency pool exit requires active consensus-gated pq_pool_sunset",
+            "pre-sunset emergency pool exit requires a non-zero weight-scaled fee (pq_pool_sunset inactive)",
         ));
-    };
+    }
     if *proof_suite_id != PROOF_SUITE_BACKUP_M31_SHAKE256_V1 {
         return Ok(Err(
             "emergency pool exit requires Backup Proof Suite 0x03 (M31 + SHAKE256-384)",
@@ -2150,7 +2159,8 @@ fn validate_emergency_pool_exit(
     };
     // `RA3-HIGH-01`: Allow Mode B sunset exits across ALL eras `0..=sunset_state.frozen_rpo_era`,
     // requiring `statement.sunset.frozen_rpo_era == *era` to match the opened note's era.
-    if *era > sunset_state.frozen_rpo_era {
+    let max_era = sunset_opt.map_or(state.pq_pool_active_era, |s| s.frozen_rpo_era);
+    if *era > max_era {
         return Ok(Err(
             "emergency exit era exceeds active pq_pool_sunset.frozen_rpo_era",
         ));
@@ -2160,22 +2170,24 @@ fn validate_emergency_pool_exit(
             "emergency exit statement frozen_rpo_era does not match requested era",
         ));
     }
-    if statement.sunset.sunset_epoch != sunset_state.activated_epoch.0 {
-        return Ok(Err(
-            "emergency exit sunset_epoch does not match active pq_pool_sunset",
-        ));
-    }
-    if statement.sunset.frozen_pool_balance != sunset_state.frozen_pool_balance_bits {
-        return Ok(Err(
-            "emergency exit frozen_pool_balance does not match active pq_pool_sunset",
-        ));
-    }
-    if sunset_state.reason_code != 0
-        && SunsetTrigger::from_u8(sunset_state.reason_code) != Some(statement.sunset.trigger)
-    {
-        return Ok(Err(
-            "emergency exit trigger does not match active pq_pool_sunset reason_code",
-        ));
+    if let Some(sunset_state) = sunset_opt {
+        if statement.sunset.sunset_epoch != sunset_state.activated_epoch.0 {
+            return Ok(Err(
+                "emergency exit sunset_epoch does not match active pq_pool_sunset",
+            ));
+        }
+        if statement.sunset.frozen_pool_balance != sunset_state.frozen_pool_balance_bits {
+            return Ok(Err(
+                "emergency exit frozen_pool_balance does not match active pq_pool_sunset",
+            ));
+        }
+        if sunset_state.reason_code != 0
+            && SunsetTrigger::from_u8(sunset_state.reason_code) != Some(statement.sunset.trigger)
+        {
+            return Ok(Err(
+                "emergency exit trigger does not match active pq_pool_sunset reason_code",
+            ));
+        }
     }
     if statement.sunset.frozen_total_notes > state.pq_pool_total_notes {
         return Ok(Err(

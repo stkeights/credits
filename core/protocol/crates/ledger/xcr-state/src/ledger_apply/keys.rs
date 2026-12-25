@@ -59,7 +59,7 @@ impl LedgerState {
         self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         if let Some(tx_id) = tx_id {
             self.insert_nullifier_mem(tx_id, update_acc);
-            self.record_finalized_tx(tx_id);
+            self.record_finalized_tx_mem(tx_id, update_acc);
         }
     }
 
@@ -82,7 +82,7 @@ impl LedgerState {
         self.apply_dex_and_asset_updates(order_updates, asset_updates, update_acc);
         self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.insert_nullifier_mem(tx_id, update_acc);
-        self.record_finalized_tx(tx_id);
+        self.record_finalized_tx_mem(tx_id, update_acc);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -133,6 +133,6 @@ impl LedgerState {
         self.apply_dex_and_asset_updates(order_updates, asset_updates, update_acc);
         self.apply_account_and_burn_updates(account_updates, fee_burned, update_acc);
         self.insert_nullifier_mem(tx_id, update_acc);
-        self.record_finalized_tx(tx_id);
+        self.record_finalized_tx_mem(tx_id, update_acc);
     }
 }

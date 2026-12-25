@@ -734,6 +734,16 @@ pub(super) fn archive_root_only(m: &mut Maker) -> WalRecord {
 }
 
 pub(super) fn revive_root_only(m: &mut Maker) -> WalRecord {
+    let depth = m.pick(0, 2, crate::archival::MAX_ARCHIVE_PROOF_DEPTH);
+    let mut siblings = alloc::vec::Vec::with_capacity(depth);
+    for _ in 0..depth {
+        siblings.push(m.hash());
+    }
+    let leaf_index = if depth == 0 {
+        0
+    } else {
+        m.u64() & ((1u64 << depth.min(63)) - 1)
+    };
     WalRecord::ReviveRootOnly {
         archive_root: m.hash(),
         leaf: crate::ArchivedAccountLeaf {
@@ -745,6 +755,10 @@ pub(super) fn revive_root_only(m: &mut Maker) -> WalRecord {
             archived_at_epoch: EpochId(m.u64()),
             archive_seq: m.u64(),
             aux_commitment: xcr_primitives::Hash32::ZERO,
+        },
+        proof: crate::archival::ArchiveInclusionProof {
+            leaf_index,
+            siblings,
         },
     }
 }

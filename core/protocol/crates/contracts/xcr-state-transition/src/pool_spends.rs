@@ -197,10 +197,41 @@ fn check_spend_in(
     {
         return Err("withdrawal recipient Pocket not found");
     }
-    if verify_proof && spend.tx.verify_proof(chain).is_err() {
+    if verify_proof
+        && spend
+            .tx
+            .verify_proof_for_suite_policy(chain, allow_legacy_pool_suite(chain))
+            .is_err()
+    {
         return Err("invalid spend proof");
     }
     Ok(())
+}
+
+/// Returns `true` iff legacy SHA-256 pool proof suite `0x01` is acceptable on `chain`: never on
+/// Mainnet, which requires PQ-128 suite `0x02` for every shielded-pool proof (`B-01`).
+#[inline]
+#[must_use]
+pub fn allow_legacy_pool_suite(chain: &ChainDomain) -> bool {
+    *chain != xcr_consensus::NetworkProfile::Mainnet.chain_domain()
+}
+
+/// Effective live minimum fee (in bits, per weight unit) for shielded-pool spends (`B-07`): the
+/// stepped `shielded_pool` lane base fee floored at
+/// [`xcr_primitives::ELASTIC_FEE_FLOOR_BITS`] whenever `elastic_fee_rooms` is active, otherwise
+/// `rules.min_base_fee_bits`. Validators MUST vote and seals MUST apply against this same floor.
+#[must_use]
+pub fn effective_shielded_pool_min_fee_bits(state: &LedgerState, rules: &ProtocolRules) -> u128 {
+    if rules.elastic_fee_rooms {
+        state
+            .lane_fee_market
+            .map_or(xcr_primitives::ELASTIC_FEE_FLOOR_BITS, |m| {
+                m.shielded_pool_base_fee_bits
+            })
+            .max(xcr_primitives::ELASTIC_FEE_FLOOR_BITS)
+    } else {
+        rules.min_base_fee_bits
+    }
 }
 
 /// Pure deterministic checks on a fast pool spend against `state` and recent seal `anchors`:
@@ -512,7 +543,7 @@ pub fn apply_sealed_pool_spends_on_shard(
     rules: &ProtocolRules,
 ) -> Result<AppliedSealPoolSpends, CorruptFrontier> {
     let ctx = Ctx::for_sealed_execution(rules, 0);
-    let min_fee_bits = ctx.min_fee.bits();
+    let min_fee_bits = effective_shielded_pool_min_fee_bits(state, rules);
     let mut overlay = PqPoolOverlay::new(state);
     let mut records = Vec::new();
     let mut fees = Vec::new();
@@ -532,7 +563,12 @@ pub fn apply_sealed_pool_spends_on_shard(
             fast.frozen_candidates(nf)
                 .is_some_and(|(_, candidates)| candidates.contains(id))
         });
-        if !candidate || spend.tx.verify_proof(chain).is_err() {
+        if !candidate
+            || spend
+                .tx
+                .verify_proof_for_suite_policy(chain, allow_legacy_pool_suite(chain))
+                .is_err()
+        {
             outcomes.push((*id, POOL_SPEND_REFUSED));
             continue;
         }
@@ -957,7 +993,7 @@ mod tests {
         let chain = test_chain();
         let schedule = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
         let mut rules = *schedule.rules_at(EpochId(1));
-        rules.min_base_fee_bits = 10;
+        rules.min_base_fee_bits = xcr_primitives::ELASTIC_FEE_FLOOR_BITS * 10;
         rules.elastic_fee_rooms = true;
 
         let alice = SpendingKey::from_seed(&[0x51; 32]);
@@ -966,10 +1002,10 @@ mod tests {
 
         // Seed two independent notes in the pool so two spends in one seal both withdraw to
         // `recipient` (verifying overlay accumulates balances rather than overwriting!).
-        // Under elastic_fee_rooms = true, base_min_fee = 1 bit; weight-scaled fee is
-        // `ceil((5 + tx_len)/512) + 8` bits (~200 bits for a STARK spend), refused when
-        // elastic_fee_rooms = false (base_min_fee = 10 bits -> ~2,000 bits required).
-        let fee = pq_pool_weight_min_fee_bits(160 * 1024, 1) as u64;
+        // Under elastic_fee_rooms = true, base_min_fee = ELASTIC_FEE_FLOOR_BITS; refused when
+        // elastic_fee_rooms = false (base_min_fee = 10x ELASTIC_FEE_FLOOR_BITS).
+        let fee =
+            pq_pool_weight_min_fee_bits(160 * 1024, xcr_primitives::ELASTIC_FEE_FLOOR_BITS) as u64;
         let withdraw_amt = 200u64;
         let note_val = withdraw_amt + fee + 500;
         let (n1, e1) = create_note(&alice.address(), note_val, b"", &[0x11; 32]).unwrap();

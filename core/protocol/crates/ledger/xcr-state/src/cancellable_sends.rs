@@ -135,7 +135,7 @@ pub fn accumulate(
     let mut locked = 0u128;
     for s in sends.values().filter(|s| s.is_pending()) {
         locked = locked.saturating_add(s.amount.bits());
-        tree.insert(leaf_hash(s));
+        let _ = tree.try_insert(leaf_hash(s));
     }
     locked
 }
