@@ -142,19 +142,31 @@ impl NodeState {
             &self.consensus.beacon_file,
             beacon_note.as_bytes(),
         ) {
-            eprintln!("[GENESIS] failed to persist beacon file: {err}");
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "GENESIS",
+                &format!("failed to persist beacon file: {err}"),
+            );
         }
         if let Err(err) = xcr_durable_fs::replace_file_durably(
             &self.consensus.genesis_headers_file,
             &unlock.proof.to_bytes(),
         ) {
-            eprintln!("[GENESIS] failed to persist genesis_headers.bin: {err}");
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "GENESIS",
+                &format!("failed to persist genesis_headers.bin: {err}"),
+            );
         }
         if let Err(err) = xcr_durable_fs::replace_file_durably(
             &self.config.cfg.data_dir.join(GENESIS_UNLOCK_UNIX_FILE),
             format!("{unlock_unix}\n").as_bytes(),
         ) {
-            eprintln!("[GENESIS] failed to persist {GENESIS_UNLOCK_UNIX_FILE}: {err}");
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "GENESIS",
+                &format!("failed to persist {GENESIS_UNLOCK_UNIX_FILE}: {err}"),
+            );
         }
         println!(
             "[GENESIS] Mainnet Epoch 0 unlocked: {} (seed {})",

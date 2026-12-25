@@ -297,11 +297,8 @@ fn append(
     reference: String,
 ) -> io::Result<()> {
     let mut log = EncryptedActivityLog::load(path, seed);
-    let nonce = u64::from_le_bytes(
-        os_random_32()[..8]
-            .try_into()
-            .expect("eight of thirty-two bytes"),
-    );
+    let r = os_random_32();
+    let nonce = u64::from_le_bytes([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]]);
     log.record_now(kind, amount, reference, "");
     log.save(path, seed, nonce)
 }

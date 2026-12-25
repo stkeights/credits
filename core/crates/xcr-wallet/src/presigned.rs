@@ -297,9 +297,12 @@ pub fn cli_presigned_broadcast(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid 66-hex public key"))?;
     let scheme = SignatureScheme::from_u8(pk_raw[0])
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid key scheme"))?;
+    let root: [u8; 32] = pk_raw[1..33]
+        .try_into()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid 66-hex public key"))?;
     let sender_pubkey = PublicKey {
         scheme,
-        merkle_root: Hash32::from_bytes(pk_raw[1..33].try_into().unwrap()),
+        merkle_root: Hash32::from_bytes(root),
     };
     let signature_bytes = hex_decode(sig_hex)
         .filter(|b| !b.is_empty() && b.len() <= xcr_crypto::MAX_AGILE_SIG_BYTES)

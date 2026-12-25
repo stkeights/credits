@@ -56,7 +56,7 @@ use std::fmt;
 use xcr_bulletproofs::Iso20022Memo;
 use xcr_crypto::{
     StealthKeypair, StealthMetaAddress, StealthOutput, derive_stealth_output,
-    derive_stealth_output_with_memo_key, domain_hash, seal_stealth_memo,
+    derive_stealth_output_with_memo_key, domain_hash, seal_stealth_memo_v2,
 };
 use xcr_primitives::{Address, Amount, ChainDomain, Hash32, TransactionKind};
 
@@ -482,7 +482,7 @@ impl ReturnAddress {
         let (output, _stealth_tweak, memo_key) = derive_stealth_output_with_memo_key(own, &eph)?;
         Some(Self {
             output,
-            sealed_memo: seal_stealth_memo(&memo_key, note),
+            sealed_memo: seal_stealth_memo_v2(&memo_key, note),
         })
     }
 
@@ -494,7 +494,7 @@ impl ReturnAddress {
     fn read(r: &mut Reader<'_>) -> Result<Self, ReceiptError> {
         let output = read_output(r)?;
         let sealed_memo = r.bytes16()?;
-        if sealed_memo.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES {
+        if sealed_memo.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_V2_BYTES {
             return Err(ReceiptError::Malformed);
         }
         Ok(Self {
@@ -593,9 +593,9 @@ impl PaymentEvidence {
     pub fn tx_id(&self, chain: &ChainDomain) -> Hash32 {
         match self {
             Self::Public { tx_id, .. } => *tx_id,
-            Self::Private { .. } => {
-                xcr_consensus::tx_signing_digest(chain, &self.private_kind().expect("private"))
-            }
+            Self::Private { .. } => self.private_kind().map_or(Hash32::ZERO, |k| {
+                xcr_consensus::tx_signing_digest(chain, &k)
+            }),
         }
     }
 
@@ -909,9 +909,14 @@ pub fn with_receipt(link: &str, receipt_url: &str, key: Option<&str>, travel_rul
 /// Encrypts `plain` for this wallet only (receipt books, the saved travel-rule profile): the
 /// key comes from the seed and `purpose`, so nothing on disk is readable without the seed.
 ///
-/// Delegates directly to `xcr_crypto::custody_codecs::seal_wallet_file_with_entropy` (`BI-L02`).
+/// Delegates directly to `xcr_crypto::custody_codecs::try_seal_wallet_file_v2` (`AUD-04`).
 pub fn seal_for_wallet(seed: &[u8; 32], purpose: &str, plain: &[u8], entropy: [u8; 32]) -> Vec<u8> {
-    xcr_crypto::custody_codecs::seal_wallet_file_with_entropy(seed, purpose, plain, entropy)
+    let mut nonce = [0u8; 24];
+    nonce.copy_from_slice(&entropy[..24]);
+    let out = xcr_crypto::custody_codecs::try_seal_wallet_file_v2(seed, purpose, plain, nonce)
+        .unwrap_or_default();
+    xcr_secrets::wipe_bytes(&mut nonce);
+    out
 }
 
 /// Opens what [`seal_for_wallet`] wrote, or `None` if it isn't this wallet's or was changed.
@@ -956,7 +961,9 @@ impl<'a> Reader<'a> {
         Ok(s)
     }
     fn array<const N: usize>(&mut self) -> Result<[u8; N], ReceiptError> {
-        Ok(self.take(N)?.try_into().expect("length checked"))
+        self.take(N)?
+            .try_into()
+            .map_err(|_| ReceiptError::Malformed)
     }
     fn u8(&mut self) -> Result<u8, ReceiptError> {
         Ok(self.take(1)?[0])

@@ -218,8 +218,10 @@ impl AltTransportManager {
         // Security invariant (`C-26c`, `10 F-01`): NEVER derive overlay MAC keys from public keys
         // alone. Require an explicit non-zero 256-bit `key=<hex>` pre-shared secret.
         let Some(shared_secret) = explicit_key.filter(|k| *k != [0u8; 32]) else {
-            eprintln!(
-                "[alt-transport] refusing overlay config without explicit non-zero key=<64-hex>"
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "alt-transport",
+                "refusing overlay config without explicit non-zero key=<64-hex>",
             );
             return;
         };

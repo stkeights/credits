@@ -549,7 +549,9 @@ fn pq_pool_compact_headers_extracts_headers_filters_shard_and_round_trips_wire()
         let (_note, enc_note) =
             create_note(&recipient, 1_000 + u64::from(i), b"memo", &[0xa0 + i; 32])
                 .expect("create note");
-        let note_shard = u16::from_le_bytes([enc_note.scan_hint[0], enc_note.scan_hint[1]]);
+        let note_shard = (u16::from_le_bytes([enc_note.scan_hint[0], enc_note.scan_hint[1]])
+            & !0x8000)
+            | if enc_note.pq_view_tag { 0x8000 } else { 0 };
         let eph = enc_note.ephemeral_x25519.unwrap_or([0u8; 32]);
         expected.push((enc_note.view_tag, eph, note_shard));
         notes.push(xcr_stark_circuits::pool_tx::note_bytes(&enc_note));
@@ -579,7 +581,7 @@ fn pq_pool_compact_headers_extracts_headers_filters_shard_and_round_trips_wire()
     assert_eq!(headers, expected[1..3]);
 
     // Shard filter returns strictly matching notes.
-    let target_shard = expected[0].2;
+    let target_shard = expected[0].2 & !0x8000;
     let filtered =
         pool_spend_handlers::pq_pool_compact_headers_response(&notes, 0, Some(target_shard), 0);
     let NodeRpcResponse::PqPoolCompactHeaders {
@@ -594,7 +596,7 @@ fn pq_pool_compact_headers_extracts_headers_filters_shard_and_round_trips_wire()
     let expected_matching: Vec<_> = expected
         .iter()
         .copied()
-        .filter(|h| h.2 == target_shard)
+        .filter(|h| (h.2 & !0x8000) == target_shard)
         .collect();
     assert_eq!(f_headers, expected_matching);
 

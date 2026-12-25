@@ -40,6 +40,7 @@
 //! The fixtures are `crates/xcr-sdk/tests/vectors/wallet_files/` (see `wallet_file_formats.rs`
 //! there): one wallet file of every version ever written.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};

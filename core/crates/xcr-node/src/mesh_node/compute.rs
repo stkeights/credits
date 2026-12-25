@@ -47,7 +47,11 @@ impl NodeState {
             // Fetched from Bitcoin peers by the background thread; checked again here like a
             // proof from anywhere else (`11 HIGH-09`: never silently swallow rejection).
             if let Err(why) = self.apply_genesis_proof(&proof, None) {
-                eprintln!("[GENESIS] rejected Bitcoin genesis proof from fetcher: {why}");
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "GENESIS",
+                    &format!("rejected Bitcoin genesis proof from fetcher: {why}"),
+                );
             }
         }
 

@@ -35,6 +35,7 @@
 //! Bitcoin header-chain genesis proof and the pre-2027 mainnet standby gate,
 //! across a real multi-process mesh.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

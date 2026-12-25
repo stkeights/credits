@@ -470,7 +470,8 @@ fn map_dry_run_wal_error(
         }
         xcr_state::WalEngineError::SpendGuardBlocked(_)
         | xcr_state::WalEngineError::PreflightStop
-        | xcr_state::WalEngineError::SequenceOverflow => std::io::Error::other(err.to_string()),
+        | xcr_state::WalEngineError::SequenceOverflow
+        | xcr_state::WalEngineError::ApplyRefused => std::io::Error::other(err.to_string()),
         xcr_state::WalEngineError::Sink(never) => match never {},
     }
 }

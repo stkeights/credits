@@ -220,9 +220,13 @@ impl NodeState {
             ) {
                 Ok(p) => p,
                 Err(e) => {
-                    eprintln!(
-                        "[seal] not proposing in epoch {} round {}: could not persist proposal ({e})",
-                        epoch.0, round
+                    crate::logging::log_event(
+                        crate::logging::LogLevel::Error,
+                        "seal",
+                        &format!(
+                            "not proposing in epoch {} round {}: could not persist proposal ({e})",
+                            epoch.0, round
+                        ),
                     );
                     return Vec::new();
                 }
@@ -289,9 +293,13 @@ impl NodeState {
         }
         // Keep legacy `proposed_seal.bin` in sync beside `seal_votes.bin` V5 (`XCRSVS05`).
         if let Err(e) = persist_proposed_seal(&self.config.cfg.data_dir, epoch, round, id) {
-            eprintln!(
-                "[seal] warning: could not write auxiliary proposed_seal.bin in epoch {} round {} ({e})",
-                epoch.0, round
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "seal",
+                &format!(
+                    "warning: could not write auxiliary proposed_seal.bin in epoch {} round {} ({e})",
+                    epoch.0, round
+                ),
             );
         }
         state.relayed.insert((round, id));
@@ -326,10 +334,14 @@ impl NodeState {
         ) {
             Ok(()) => true,
             Err(e) => {
-                eprintln!(
-                    "[seal] not accepting a seal in epoch {}: the Pockets it reserves could \
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Warn,
+                    "seal",
+                    &format!(
+                        "not accepting a seal in epoch {}: the Pockets it reserves could \
                      not be saved ({e})",
-                    self.consensus.active_epoch.0
+                        self.consensus.active_epoch.0
+                    ),
                 );
                 false
             }
@@ -355,9 +367,13 @@ impl NodeState {
         if rules_now.fast_pool_spends
             && let Err(e) = self.settlement.pool_book.begin_seal(epoch)
         {
-            eprintln!(
-                "[seal] not voting in epoch {}: could not save that its vote began ({e})",
-                epoch.0
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "seal",
+                &format!(
+                    "not voting in epoch {}: could not save that its vote began ({e})",
+                    epoch.0
+                ),
             );
             return Vec::new();
         }
@@ -422,9 +438,13 @@ impl NodeState {
                     .is_none_or(|(prev_r, _)| vr >= prev_r)
                 && let Err(e) = state.vote_guard.record_valid_polka(vr, vid, &mut journal)
             {
-                eprintln!(
-                    "[seal] not voting in epoch {}: could not save valid polka ({e})",
-                    epoch.0
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "seal",
+                    &format!(
+                        "not voting in epoch {}: could not save valid polka ({e})",
+                        epoch.0
+                    ),
                 );
                 return Vec::new();
             }
@@ -448,9 +468,13 @@ impl NodeState {
             ) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!(
-                        "[seal] not voting in epoch {}: the vote could not be saved ({e})",
-                        epoch.0
+                    crate::logging::log_event(
+                        crate::logging::LogLevel::Error,
+                        "seal",
+                        &format!(
+                            "not voting in epoch {}: the vote could not be saved ({e})",
+                            epoch.0
+                        ),
                     );
                     return Vec::new();
                 }
@@ -575,11 +599,15 @@ impl NodeState {
                 // this. The node cannot run the seal on its ledger; it stays here until it
                 // syncs the state the rest of the network holds.
                 if state.complained.insert(certificate.seal_id) {
-                    eprintln!(
-                        "[seal] the seal decided for epoch {} reserves Pocket {} at an earlier \
+                    crate::logging::log_event(
+                        crate::logging::LogLevel::Warn,
+                        "seal",
+                        &format!(
+                            "the seal decided for epoch {} reserves Pocket {} at an earlier \
                          payment than this node has applied; waiting to sync",
-                        certificate.epoch.0,
-                        account.short_hex()
+                            certificate.epoch.0,
+                            account.short_hex()
+                        ),
                     );
                 }
                 held_back = true;

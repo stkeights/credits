@@ -94,7 +94,7 @@ fn params_within_dos_cap(params: Argon2Params) -> bool {
 pub fn parse_keystore_header(raw: &[u8]) -> Option<([u8; KEYSTORE_HEADER_LEN], Argon2Params)> {
     if raw.len() == KEYSTORE_HEADER_LEN {
         let h: [u8; KEYSTORE_HEADER_LEN] = raw.try_into().ok()?;
-        let word = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().expect("4 bytes"));
+        let word = |i: usize| u32::from_le_bytes([h[i], h[i + 1], h[i + 2], h[i + 3]]);
         let params = Argon2Params {
             m_kib: word(8),
             t: word(12),
@@ -234,8 +234,12 @@ pub fn open_keystore_slot(
     if slot.len() != KEYSTORE_SLOT_LEN {
         return Err(KeystoreError::MalformedHeader);
     }
-    let salt: [u8; 16] = slot[..16].try_into().expect("16 bytes");
-    let tag: [u8; 16] = slot[49..].try_into().expect("16 bytes");
+    let salt: [u8; 16] = slot[..16]
+        .try_into()
+        .map_err(|_| KeystoreError::MalformedHeader)?;
+    let tag: [u8; 16] = slot[49..]
+        .try_into()
+        .map_err(|_| KeystoreError::MalformedHeader)?;
     let mut body = [0u8; 33];
     body.copy_from_slice(&slot[16..49]);
     let mut key = derive_keystore_key(passphrase, &salt, params)?;

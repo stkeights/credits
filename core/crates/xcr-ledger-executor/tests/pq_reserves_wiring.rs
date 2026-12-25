@@ -38,6 +38,7 @@
 //! state, drains a custodian account through `xcr-ledger-executor` to confirm post-report
 //! movement detection, and asserts rejection of every forgery vector.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::collections::BTreeMap;
 
 use xcr_consensus::{NetworkProfile, ProtocolRules, RuleSchedule};

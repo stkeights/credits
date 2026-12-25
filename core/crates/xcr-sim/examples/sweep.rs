@@ -32,6 +32,8 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 //! Comparative thousand-year sweep of the money rules.
 //!
 //! Hourly steps of the same relationships the seal uses: the issuance curve, a worker / pool /

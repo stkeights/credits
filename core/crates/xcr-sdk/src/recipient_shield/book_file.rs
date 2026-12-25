@@ -260,10 +260,10 @@ impl CoPilotBook {
         saw_policy.then_some(book)
     }
 
-    /// Seals the book with a key from `seed` under `XCRCOPL2` ChaCha20-Poly1305 AEAD (`BI-H05`).
+    /// Seals the book with a key from `seed` under `XCRCOPL3` XChaCha20-Poly1305 AEAD (`AUD-04`).
     pub fn seal(&self, seed: &[u8; 32]) -> Vec<u8> {
         let mut pt = self.encode().into_bytes();
-        let out = seal_copilot_book_v2(seed, &pt);
+        let out = seal_copilot_book_v3(seed, &pt);
         xcr_secrets::wipe_vec(&mut pt);
         out
     }

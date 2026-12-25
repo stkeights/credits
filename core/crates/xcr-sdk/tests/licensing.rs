@@ -41,6 +41,7 @@
 //! - `LICENSE`, `LICENSING.md`, and `TRADEMARK.md` are present, consistent with `Apache-2.0`,
 //!   and free of stale `AGPL` references.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;

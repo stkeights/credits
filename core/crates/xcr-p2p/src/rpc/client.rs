@@ -70,9 +70,11 @@ struct JitterRng {
 impl JitterRng {
     fn new() -> Self {
         let seed = xcr_crypto::os_random_32();
-        let mut state = u64::from_le_bytes(seed[..8].try_into().expect("8 bytes"))
-            ^ u64::from_le_bytes(seed[8..16].try_into().expect("8 bytes"))
-            ^ 0x9e37_79b9_7f4a_7c15;
+        let mut state = u64::from_le_bytes([
+            seed[0], seed[1], seed[2], seed[3], seed[4], seed[5], seed[6], seed[7],
+        ]) ^ u64::from_le_bytes([
+            seed[8], seed[9], seed[10], seed[11], seed[12], seed[13], seed[14], seed[15],
+        ]) ^ 0x9e37_79b9_7f4a_7c15;
         if state == 0 {
             state = 0x2545_f491_4f6c_dd1d;
         }
@@ -707,10 +709,14 @@ impl PersistentRpcChannel {
         // socket family and `src` comparison match `DatagramEndpoint::recv_packet` (`10 F-06`).
         let node_addr = crate::canonical_peer_addr(node_addr);
         let local_bind: SocketAddr = match node_addr {
-            SocketAddr::V4(v4) if v4.ip().is_loopback() => "127.0.0.1:0".parse().unwrap(),
-            SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
-            SocketAddr::V6(v6) if v6.ip().is_loopback() => "[::1]:0".parse().unwrap(),
-            SocketAddr::V6(_) => "[::]:0".parse().unwrap(),
+            SocketAddr::V4(v4) if v4.ip().is_loopback() => {
+                SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0))
+            }
+            SocketAddr::V4(_) => SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)),
+            SocketAddr::V6(v6) if v6.ip().is_loopback() => {
+                SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0))
+            }
+            SocketAddr::V6(_) => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
         };
         let attempt_timeout = if node_addr.ip().is_loopback() {
             Duration::from_millis(600)
@@ -1138,10 +1144,14 @@ pub fn rpc_call(
         ));
     }
     let local_bind: SocketAddr = match node_addr {
-        SocketAddr::V4(v4) if v4.ip().is_loopback() => "127.0.0.1:0".parse().unwrap(),
-        SocketAddr::V4(_) => "0.0.0.0:0".parse().unwrap(),
-        SocketAddr::V6(v6) if v6.ip().is_loopback() => "[::1]:0".parse().unwrap(),
-        SocketAddr::V6(_) => "[::]:0".parse().unwrap(),
+        SocketAddr::V4(v4) if v4.ip().is_loopback() => {
+            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0))
+        }
+        SocketAddr::V4(_) => SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(v6) if v6.ip().is_loopback() => {
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0))
+        }
+        SocketAddr::V6(_) => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
     };
     let attempt_timeout = if node_addr.ip().is_loopback() {
         timeout.min(Duration::from_millis(600))

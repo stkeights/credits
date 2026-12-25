@@ -435,7 +435,11 @@ pub fn resolve_epoch_reward_pubkey(
     ) {
         Ok(pk) => pk,
         Err(e) => {
-            eprintln!("[SECURITY] refusing corrupt pay_to.policy: {e}");
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "SECURITY",
+                &format!("refusing corrupt pay_to.policy: {e}"),
+            );
             *fallback_node_pubkey
         }
     }

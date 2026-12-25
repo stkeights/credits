@@ -41,6 +41,7 @@
 //! - `RB1-CRIT-03`: `SubmitBatchAuctionCommit` (`tag 105`) canonical chain-bound `commit_id` and
 //!   `RevealBatchAuctionOrder` (`tag 106`) atomic bond refund.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

@@ -48,7 +48,7 @@ use xcr_crypto::{
     derive_stealth_output_with_memo_key, domain_hash,
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, PersistentRpcChannel, rpc_call};
-use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS, Transaction, TransactionKind};
+use xcr_primitives::{Address, Amount, EpochId, MIN_BASE_FEE_BITS, TransactionKind};
 
 use crate::{cli_get_status, cli_shutdown_daemon};
 
@@ -79,6 +79,16 @@ fn register_account_request(
     }
 }
 
+/// Signed `XCRE` expiry for benchmark `FastTransfer`s, taken from the first node (`Z-10`).
+fn bench_fast_transfer_expiry(nodes: &[SocketAddr]) -> io::Result<EpochId> {
+    let first = nodes
+        .first()
+        .copied()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no benchmark nodes given"))?;
+    xcr_wallet::cli_fast_transfer_expiry(first)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_signed_bp_tx_to_meta(
     kp: &mut Keypair,
     master_seed: &[u8; 32],
@@ -87,6 +97,7 @@ fn build_signed_bp_tx_to_meta(
     recipient_tag: &[u8],
     amount: Amount,
     fee: Amount,
+    expires_epoch: EpochId,
 ) -> io::Result<NodeRpcRequest> {
     let from = kp.address();
     let eph_seed = domain_hash(
@@ -118,10 +129,11 @@ fn build_signed_bp_tx_to_meta(
         innocence_nullifier: None,
     };
     // Hybrid accounts publish their key bundle on their first spend (nonce 0).
-    let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer(&xcr_wallet::cli_chain(), kp, &kind);
+    let tx =
+        xcr_sdk::sign_fast_transaction(&xcr_wallet::cli_chain(), kp, kind, Some(expires_epoch));
 
     Ok(NodeRpcRequest::SubmitBulletproofFastPay {
-        tx: Transaction::new(tx_id, kind, sig_bytes),
+        tx,
         value_commitment: v_commit.to_bytes(),
         bulletproof_672: bp_bytes,
     })
@@ -134,6 +146,7 @@ fn build_signed_bp_tx(
     recipient_tag: &[u8],
     amount: Amount,
     fee: Amount,
+    expires_epoch: EpochId,
 ) -> io::Result<NodeRpcRequest> {
     let recipient_seed = domain_hash("XCR.CLI.RECIPIENT.V1", &[recipient_tag]).0;
     let recipient_meta = StealthKeypair::from_seed(&recipient_seed).meta_address();
@@ -145,6 +158,7 @@ fn build_signed_bp_tx(
         recipient_tag,
         amount,
         fee,
+        expires_epoch,
     )
 }
 
@@ -179,6 +193,7 @@ fn wait_for_account_across_nodes(
 
 /// Executes a 5-stage live adversarial & double-spend security audit over UDP against `nodes`.
 pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
+    let bench_expiry = bench_fast_transfer_expiry(nodes)?;
     if nodes.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -209,18 +224,19 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
     let mut kp_b = xcr_sdk::account_keypair(&ds_master);
     let ds_addr = kp_a.address();
 
+    let amt = |credits: u128| -> io::Result<Amount> {
+        Amount::from_credits(credits)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "amount overflow"))
+    };
+
     rpc_call(
         primary,
-        &register_account_request(
-            &mut kp_a,
-            Amount::from_credits(20).unwrap(),
-            Amount::from_credits(25).unwrap(),
-        ),
+        &register_account_request(&mut kp_a, amt(20)?, amt(25)?),
         BENCH_RPC_TIMEOUT,
     )?;
     let _ = wait_for_account_across_nodes(ds_addr, nodes, Duration::from_secs(4));
 
-    let spend_amt = Amount::from_credits(5).unwrap();
+    let spend_amt = amt(5)?;
     let fee = Amount::from_bits(MIN_BASE_FEE_BITS);
     let req_a = build_signed_bp_tx(
         &mut kp_a,
@@ -229,6 +245,7 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
         b"double-spend-leg-A",
         spend_amt,
         fee,
+        bench_expiry,
     )?;
     let req_b = build_signed_bp_tx(
         &mut kp_b,
@@ -237,6 +254,7 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
         b"double-spend-leg-B",
         spend_amt,
         fee,
+        bench_expiry,
     )?;
 
     let barrier = Arc::new(Barrier::new(2));
@@ -269,7 +287,7 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
 
     thread::sleep(Duration::from_millis(1_200));
     let mut max_observed_nonce = 0u64;
-    let mut min_observed_balance = Amount::from_credits(20).unwrap();
+    let mut min_observed_balance = amt(20)?;
     for &node in nodes {
         if let Ok(NodeRpcResponse::AccountInfo {
             found: true,
@@ -285,7 +303,9 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
             min_observed_balance = min_observed_balance.min(balance);
         }
     }
-    let min_legal_balance = Amount::from_credits(15).unwrap().checked_sub(fee).unwrap();
+    let min_legal_balance = amt(15)?
+        .checked_sub(fee)
+        .ok_or_else(|| io::Error::other("fee exceeds legal balance"))?;
     let ds_defeated = !(acc_a && acc_b)
         && max_observed_nonce <= 1
         && min_observed_balance.bits() >= min_legal_balance.bits();
@@ -311,11 +331,7 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
     let tamper_addr = kp_tamper.address();
     rpc_call(
         primary,
-        &register_account_request(
-            &mut kp_tamper,
-            Amount::from_credits(20).unwrap(),
-            Amount::from_credits(25).unwrap(),
-        ),
+        &register_account_request(&mut kp_tamper, amt(20)?, amt(25)?),
         BENCH_RPC_TIMEOUT,
     )?;
     let _ = wait_for_account_across_nodes(tamper_addr, nodes, Duration::from_secs(4));
@@ -325,8 +341,9 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
         &bp_master,
         0,
         b"tampered-bp-victim",
-        Amount::from_credits(1).unwrap(),
+        amt(1)?,
         fee,
+        bench_expiry,
     )?;
     if let NodeRpcRequest::SubmitBulletproofFastPay {
         bulletproof_672, ..
@@ -365,11 +382,7 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
     let inf_addr = kp_inflate.address();
     rpc_call(
         primary,
-        &register_account_request(
-            &mut kp_inflate,
-            Amount::from_credits(20).unwrap(),
-            Amount::from_credits(25).unwrap(),
-        ),
+        &register_account_request(&mut kp_inflate, amt(20)?, amt(25)?),
         BENCH_RPC_TIMEOUT,
     )?;
     let _ = wait_for_account_across_nodes(inf_addr, nodes, Duration::from_secs(4));
@@ -379,12 +392,14 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
         &inf_master,
         0,
         b"inflate-commitment",
-        Amount::from_credits(1).unwrap(),
+        amt(1)?,
         fee,
+        bench_expiry,
     )?;
-    let inflated_amt = Amount::from_credits(999_999).unwrap();
+    let inflated_amt = amt(999_999)?;
     let (forged_vc, forged_bp) =
-        BulletproofRange64::prove(inflated_amt, Scalar::from_u64(777), 64, &[0x55; 32]).unwrap();
+        BulletproofRange64::prove(inflated_amt, Scalar::from_u64(777), 64, &[0x55; 32])
+            .ok_or_else(|| io::Error::other("Bulletproof prove failed"))?;
     if let NodeRpcRequest::SubmitBulletproofFastPay {
         value_commitment,
         bulletproof_672,
@@ -439,7 +454,7 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
         ),
         BENCH_RPC_TIMEOUT,
     )?;
-    let max_testnet_grant = Amount::from_credits(25).unwrap();
+    let max_testnet_grant = amt(25)?;
     let (grant_clamped, clamped_bal) = match ovf_resp {
         NodeRpcResponse::AccountInfo { balance, .. } => {
             (balance.bits() <= max_testnet_grant.bits(), balance)
@@ -497,11 +512,7 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
     let live_addr = kp_live.address();
     rpc_call(
         primary,
-        &register_account_request(
-            &mut kp_live,
-            Amount::from_credits(20).unwrap(),
-            Amount::from_credits(25).unwrap(),
-        ),
+        &register_account_request(&mut kp_live, amt(20)?, amt(25)?),
         BENCH_RPC_TIMEOUT,
     )?;
     let _ = wait_for_account_across_nodes(live_addr, nodes, Duration::from_secs(4));
@@ -511,8 +522,10 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
         &live_master,
         0,
         b"post-fuzz-liveness-check",
-        Amount::from_chips(50).unwrap(),
+        Amount::from_chips(50)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "amount overflow"))?,
         fee,
+        bench_expiry,
     )?;
     let live_resp = rpc_call(primary, &valid_req, BENCH_RPC_TIMEOUT)?;
     let (fuzz_survived, live_ms) = match live_resp {
@@ -552,6 +565,7 @@ pub fn run_adversarial_attack_suite(nodes: &[SocketAddr]) -> io::Result<bool> {
 /// Phase 1 pre-builds & proves `total_txs` 672B Bulletproof transactions across all CPU cores in RAM.
 /// Phase 2 pipelines them over concurrent worker threads across `nodes` with zero OS process-spawn overhead.
 pub fn run_tps_benchmark(nodes: &[SocketAddr], total_txs: usize, streams: usize) -> io::Result<()> {
+    let bench_expiry = bench_fast_transfer_expiry(nodes)?;
     if nodes.is_empty() || total_txs == 0 || streams == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -584,13 +598,11 @@ pub fn run_tps_benchmark(nodes: &[SocketAddr], total_txs: usize, streams: usize)
         let mut kp = xcr_sdk::account_keypair(&master);
         let addr = kp.address();
         let target = nodes[w % nodes.len()];
+        let grant_25 = Amount::from_credits(25)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "amount overflow"))?;
         rpc_call(
             target,
-            &register_account_request(
-                &mut kp,
-                Amount::from_credits(25).unwrap(),
-                Amount::from_credits(25).unwrap(),
-            ),
+            &register_account_request(&mut kp, grant_25, grant_25),
             BENCH_RPC_TIMEOUT,
         )?;
         wallet_seeds.push((master, xcr_sdk::account_secret(&master), addr));
@@ -660,7 +672,14 @@ pub fn run_tps_benchmark(nodes: &[SocketAddr], total_txs: usize, streams: usize)
                         break;
                     };
                     let req = match build_signed_bp_tx_to_meta(
-                        kp, &master, nonce, meta_ref, &tag_buf, amt, fee,
+                        kp,
+                        &master,
+                        nonce,
+                        meta_ref,
+                        &tag_buf,
+                        amt,
+                        fee,
+                        bench_expiry,
                     ) {
                         Ok(r) => r,
                         Err(e) => {

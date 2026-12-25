@@ -657,12 +657,17 @@ pub fn commit_liabilities(
 
     let mut entries = Vec::with_capacity(liabilities.len());
     for slot_data in real_slots {
-        let RealSlot {
+        let Some(RealSlot {
             slot,
             customer_id,
             salt,
             balance,
-        } = slot_data.expect("every input has a slot");
+        }) = slot_data
+        else {
+            return Err(ReservesError::Invalid(
+                "Missing internal liability slot.".into(),
+            ));
+        };
         let pq_entry = &pq_entries[slot];
         debug_assert_eq!(pq_entry.leaf_index, slot as u64);
         entries.push(ReservesEntry {

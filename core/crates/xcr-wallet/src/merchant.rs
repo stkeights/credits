@@ -60,10 +60,10 @@ use crate::wallet_http::{http_request, http_request_limited};
 use xcr_bulletproofs::BulletproofRange64;
 use xcr_crypto::{
     Scalar, StealthMetaAddress, StealthOutput, derive_stealth_output_with_memo_key, domain_hash,
-    seal_stealth_memo,
+    seal_stealth_memo_v2,
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS, Transaction, TransactionKind};
+use xcr_primitives::{Address, Amount, Hash32, MIN_BASE_FEE_BITS, TransactionKind};
 use xcr_sdk::http_client::{json_bool_field, json_string_field};
 use xcr_sdk::payment_receipts::{
     PaymentEvidence, PaymentReceipt, ReturnAddress, TravelRuleData, TravelRuleParty,

@@ -10,6 +10,7 @@
 //! - `IFR-14`: 1-RTT `0`-output priority nonce self-cancel (`cli_cancel_pending_nonce`) and
 //!   watch-only pre-signed `HeartbeatPing` schedule export & submission.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

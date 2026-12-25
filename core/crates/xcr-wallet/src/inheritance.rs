@@ -115,9 +115,16 @@ pub fn parse_percent_to_bps(pct_str: &str) -> Result<u16, String> {
         .map_err(|_| format!("invalid percentage `{pct_str}`"))?;
     let frac: u32 = match frac_s.len() {
         0 => 0,
-        1 => frac_s.parse::<u32>().unwrap() * 10,
-        2 => frac_s.parse::<u32>().unwrap(),
-        _ => unreachable!(),
+        1 => {
+            frac_s
+                .parse::<u32>()
+                .map_err(|_| format!("invalid percentage `{pct_str}`"))?
+                * 10
+        }
+        2 => frac_s
+            .parse::<u32>()
+            .map_err(|_| format!("invalid percentage `{pct_str}`"))?,
+        _ => return Err(format!("invalid percentage `{pct_str}`")),
     };
     let bps = whole.saturating_mul(100).saturating_add(frac);
     if !(1..=LEGACY_BPS_TOTAL as u32).contains(&bps) {

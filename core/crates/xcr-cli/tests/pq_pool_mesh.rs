@@ -37,6 +37,7 @@
 //! peers agree on the state root, and a peer that joins later catches up on the pool (and on
 //! other contract state, here an HTLC) and can spend from it.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -263,12 +264,14 @@ fn quantum_safe_pool_across_a_mesh() {
     assert!(send_fee >= FEE, "send_fee={send_fee} < {FEE}");
 
     // The same note spent again is refused by every peer, not just the one that saw it first.
+    // Give the freshly proved replay generous fee headroom so deduplicated FRI proof size
+    // variance never trips the weight-scaled fee check before the double-spend check.
     let replay = build_spend_tx(
         &alice,
         &stale,
         Some((&bob_address, credits(1), b"")),
         None,
-        Amount::from_bits(send_fee),
+        Amount::from_bits(send_fee.saturating_mul(2)),
     )
     .unwrap();
     for &p in &peers {

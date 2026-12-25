@@ -1207,8 +1207,10 @@ impl NodeState {
                 &self.config.cfg.network.genesis_hash(),
             )
         {
-            eprintln!(
-                "[upgrade] {src} is on a different network (chain id mismatch); disconnecting"
+            crate::logging::log_event(
+                crate::logging::LogLevel::Warn,
+                "upgrade",
+                &format!("{src} is on a different network (chain id mismatch); disconnecting"),
             );
             self.remove_peer_session(src);
             let now_ms = self.elapsed_boot_ms();
@@ -1370,11 +1372,15 @@ impl NodeState {
         }
         let highest = newer.iter().map(|(_, max, _)| *max).max().unwrap_or(ours);
         let newest_build = newer.iter().map(|(_, _, b)| *b).max().unwrap_or(0);
-        eprintln!(
-            "[upgrade] UPGRADE REQUIRED: {} of {} peers run protocol version {highest} (build {newest_build}); this node knows up to version {ours} (build {}). Update before the upgrade activates or this node will stop following the network. See docs/UPGRADES.md.",
-            newer.len(),
-            announced.len(),
-            xcr_primitives::BUILD_NUMBER,
+        crate::logging::log_event(
+            crate::logging::LogLevel::Error,
+            "upgrade",
+            &format!(
+                "UPGRADE REQUIRED: {} of {} peers run protocol version {highest} (build {newest_build}); this node knows up to version {ours} (build {}). Update before the upgrade activates or this node will stop following the network. See docs/UPGRADES.md.",
+                newer.len(),
+                announced.len(),
+                xcr_primitives::BUILD_NUMBER,
+            ),
         );
         self.peers.last_upgrade_warning = Some(Instant::now());
     }
@@ -1600,7 +1606,9 @@ impl NodeState {
                 "XCR.HOLE_PUNCH.SESSION_NONCE.V1",
                 &[introducer_addr.as_bytes(), &lo, &hi, &bucket.to_le_bytes()],
             );
-            let session_nonce = u64::from_le_bytes(nonce_hash.0[..8].try_into().unwrap());
+            let nh = &nonce_hash.0;
+            let session_nonce =
+                u64::from_le_bytes([nh[0], nh[1], nh[2], nh[3], nh[4], nh[5], nh[6], nh[7]]);
             let plan = HolePunchPlan {
                 session_nonce,
                 target_peer: peer.address,

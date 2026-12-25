@@ -1139,7 +1139,12 @@ pub fn cli_corroborate_handle(
             ),
         ));
     }
-    let (found, _, _, resp) = agreed.expect("agreed_count >= 2");
+    let Some((found, _, _, resp)) = agreed else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            format!("no peers answered handle corroboration for @{canon}.xcr"),
+        ));
+    };
     if !found {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,

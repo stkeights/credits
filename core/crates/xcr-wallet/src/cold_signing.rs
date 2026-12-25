@@ -48,7 +48,7 @@ use std::path::Path;
 
 use crate::node_rpc::rpc_call;
 use xcr_bulletproofs::BulletproofRange64;
-use xcr_crypto::{PublicKey, SignatureScheme, seal_stealth_memo, zeroize_bytes};
+use xcr_crypto::{PublicKey, SignatureScheme, seal_stealth_memo_v2, zeroize_bytes};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, Hash32, Transaction};
 use xcr_sdk::{
@@ -155,10 +155,8 @@ pub struct ColdTransferBundle {
 
 impl ColdTransferBundle {
     /// The transfer the offline device signs.
-    pub fn unsigned(&self) -> &UnsignedColdTransfer {
-        self.request
-            .transfer()
-            .expect("a transfer bundle holds a transfer request")
+    pub fn unsigned(&self) -> Option<&UnsignedColdTransfer> {
+        self.request.transfer()
     }
 
     /// The request as one piece of text.
@@ -180,7 +178,10 @@ impl ColdTransferBundle {
     /// (`SLH-DSA-256s` / `HybridMlDsa87`, `HI-31`). Hand the transaction it completes to
     /// [`cold_submit`].
     pub fn reply_collector(&self) -> io::Result<ColdReplyCollector> {
-        let unsigned = self.unsigned().clone();
+        let unsigned = self
+            .unsigned()
+            .ok_or_else(|| corrupt("transfer bundle does not hold a transfer request"))?
+            .clone();
         let res = if self.account_key.to_address() == unsigned.from {
             ColdReplyCollector::new(crate::cli_chain(), unsigned, self.account_key)
         } else {
@@ -372,7 +373,7 @@ pub fn cold_prepare_for_account(
         }
     };
     debug_assert_eq!(v_commit.to_bytes(), request.transfer.value_commitment);
-    let encrypted_memo = seal_stealth_memo(&output.memo_key, &request.memo);
+    let encrypted_memo = seal_stealth_memo_v2(&output.memo_key, &request.memo);
     zeroize_bytes(&mut output.memo_key);
     Ok(ColdTransferBundle {
         request: ColdSignRequest::Transfer(Box::new(request)),
@@ -749,7 +750,9 @@ pub fn cold_submit(
     tx: Transaction,
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let unsigned = bundle.unsigned();
+    let unsigned = bundle
+        .unsigned()
+        .ok_or_else(|| corrupt("transfer bundle does not hold a transfer request"))?;
     if tx.kind != unsigned.to_transaction_kind() {
         return Err(refused(ColdSignError::DifferentTransfer));
     }
@@ -911,7 +914,7 @@ mod tests {
             node_addr,
         )
         .unwrap();
-        assert_eq!(bundle.unsigned().from, canonical_addr);
+        assert_eq!(bundle.unsigned().unwrap().from, canonical_addr);
 
         // Air-gapped review + offline sign via WalletFile resolves `.accountbinding` first!
         let review = cli_cold_review(&cold_wf, &bundle.request_uri()).unwrap();

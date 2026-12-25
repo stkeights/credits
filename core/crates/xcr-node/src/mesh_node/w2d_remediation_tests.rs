@@ -2806,7 +2806,7 @@ fn rb3_h2_stealth_restart_zero_ram_for_spent_and_runtime_order_queues_shrink() {
         one_time_address: out0.one_time_address,
         claimant_account: claimant.address(),
         claimant_pubkey: claimant.public_key(),
-        spend_pub: recipient.meta_address().spend_pub,
+        spend_pub: [0u8; 32],
         stealth_tweak: tweak0,
         claim_signature: recipient
             .sign_claim(

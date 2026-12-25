@@ -148,10 +148,11 @@ impl HttpsFallbackSchedule {
                 release_digest.as_bytes(),
             ],
         );
-        let wave_slot = u32::from_le_bytes(digest.0[0..4].try_into().expect("4 bytes")) % 10_000;
-        let wave_u64 = u64::from_le_bytes(digest.0[0..8].try_into().expect("8 bytes"));
-        let jitter_a = u64::from_le_bytes(digest.0[8..16].try_into().expect("8 bytes"));
-        let jitter_b = u64::from_le_bytes(digest.0[16..24].try_into().expect("8 bytes"));
+        let d = &digest.0;
+        let wave_slot = u32::from_le_bytes([d[0], d[1], d[2], d[3]]) % 10_000;
+        let wave_u64 = u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
+        let jitter_a = u64::from_le_bytes([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]]);
+        let jitter_b = u64::from_le_bytes([d[16], d[17], d[18], d[19], d[20], d[21], d[22], d[23]]);
 
         let is_wave0 = if estimated_network_nodes == 0 {
             wave_slot < HTTPS_WAVE_CANARY_SLOT_LIMIT
@@ -247,7 +248,8 @@ impl HttpsFallbackSchedule {
                 &failure_count.to_le_bytes(),
             ],
         );
-        let jitter = u64::from_le_bytes(h.0[0..8].try_into().expect("8 bytes"))
+        let hb = &h.0;
+        let jitter = u64::from_le_bytes([hb[0], hb[1], hb[2], hb[3], hb[4], hb[5], hb[6], hb[7]])
             % (HTTPS_RETRY_JITTER_SECS + 1);
         Duration::from_secs(base.saturating_add(jitter))
     }
@@ -258,7 +260,8 @@ pub(super) fn compute_chunk_tie_key(selection_seed: &Hash32, chunk_index: u32) -
         "XCR.SWARM.RAREST_TIE.V1",
         &[selection_seed.as_bytes(), &chunk_index.to_le_bytes()],
     );
-    u64::from_le_bytes(h.0[0..8].try_into().expect("8 bytes"))
+    let hb = &h.0;
+    u64::from_le_bytes([hb[0], hb[1], hb[2], hb[3], hb[4], hb[5], hb[6], hb[7]])
 }
 
 fn build_swarm_bitfield(
@@ -391,10 +394,9 @@ impl NodeSwarmUpdater {
             self.rpc_seed_assemblers.insert(key, asm);
         }
         let is_complete = {
-            let assembler = self
-                .rpc_seed_assemblers
-                .get_mut(&key)
-                .expect("inserted above");
+            let Some(assembler) = self.rpc_seed_assemblers.get_mut(&key) else {
+                return Err("chunk assembler missing after insertion".to_owned());
+            };
             let ingest_res = assembler.ingest_chunk(
                 wire.chunk_index,
                 wire.chunk_bytes.clone(),
@@ -422,10 +424,9 @@ impl NodeSwarmUpdater {
         fs::write(&chunk_path, &wire.chunk_bytes).map_err(|e| e.to_string())?;
 
         if is_complete {
-            let completed = self
-                .rpc_seed_assemblers
-                .remove(&key)
-                .expect("checked complete");
+            let Some(completed) = self.rpc_seed_assemblers.remove(&key) else {
+                return Err("chunk assembler missing on completion".to_owned());
+            };
             let assembled = completed
                 .assemble_verified()
                 .map_err(|e| format!("assembled binary verification failed: {e}"))?;
@@ -557,7 +558,9 @@ impl NodeSwarmUpdater {
             Ok(ChunkIngestStatus::Complete) => {
                 dl.in_flight.remove(&chunk_index);
                 dl.last_progress_at = now;
-                let finished = self.active_download.take().unwrap();
+                let Some(finished) = self.active_download.take() else {
+                    return Ok(false);
+                };
                 let assembled = finished
                     .assembler
                     .assemble_verified()

@@ -32,6 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
 //! Deep multi-node live chaos soak suite (`C1`–`C6`):

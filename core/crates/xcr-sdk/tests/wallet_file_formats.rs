@@ -51,6 +51,7 @@
 //! | `xcrenc05.wallet` | `a7a5d5d` (2026-12-04) | one slot, Argon2id, cost in header |
 //! | `xcrenc06.wallet`, `-decoy` | `a7a5d5d` (2026-12-04) | two slots, Argon2id: current |
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::path::{Path, PathBuf};
 
 use xcr_sdk::key_file::{PLAIN_WALLET, SEALED_WALLET};

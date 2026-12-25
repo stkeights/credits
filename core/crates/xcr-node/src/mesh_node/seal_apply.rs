@@ -313,9 +313,13 @@ pub(crate) fn tidy_ledger_after_seal_consensus(
         && sealed_epoch.0.is_multiple_of(50)
     {
         ledger.compact_checkpoint_streaming().map_err(|e| {
-            eprintln!(
-                "[hygiene] streaming WAL compaction failed at epoch {}: {e}",
-                sealed_epoch.0
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "hygiene",
+                &format!(
+                    "streaming WAL compaction failed at epoch {}: {e}",
+                    sealed_epoch.0
+                ),
             );
             e
         })?;

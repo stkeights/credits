@@ -299,8 +299,10 @@ pub(super) fn digest_seal_snapshot(
         Err(err) => {
             let anchor = snapshot_contract_anchor(ledger);
             let contract_records = ledger.contract_snapshot_records(anchor);
-            eprintln!(
-                "[snapshot] hot+cold account stream error during digest_seal_snapshot: {err}"
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "snapshot",
+                &format!("hot+cold account stream error during digest_seal_snapshot: {err}"),
             );
             xcr_epoch_kernel::snapshot_commitment::digest_seal_snapshot(
                 active_epoch,

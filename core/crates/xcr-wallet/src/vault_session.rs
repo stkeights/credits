@@ -56,7 +56,9 @@ use xcr_crypto::{Keypair, PublicKey, SignatureScheme};
 use xcr_p2p::{
     ContractWaitPolicy, FnRpcObserver, NodeRpcRequest, NodeRpcResponse, RpcEvent, RpcTransport,
 };
-use xcr_primitives::{Address, Amount, ChainDomain, Hash32, MIN_BASE_FEE_BITS, TransactionKind};
+use xcr_primitives::{
+    Address, Amount, ChainDomain, EpochId, Hash32, MIN_BASE_FEE_BITS, Transaction, TransactionKind,
+};
 use xcr_sdk::{
     RotatedAccountBinding, SlotRole, open_untrusted_keystore_v6, open_untrusted_wallet_bytes,
 };
@@ -856,19 +858,23 @@ impl ActiveAccount {
         xcr_sdk::sign_self_contained(&mut self.keypair, message)
     }
 
-    /// Signs a 1-RTT [`TransactionKind::FastTransfer`] agilely across all stateless PQ schemes
-    /// (`Hybrid65`, `HybridMlDsa87`, `SlhDsa`, `SlhDsa256s`).
-    pub fn sign_fast_transfer(
+    /// Builds and signs a complete 1-RTT fast-path [`Transaction`] agilely across all stateless
+    /// PQ schemes (`Hybrid65`, `HybridMlDsa87`, `SlhDsa`, `SlhDsa256s`), attaching the signed
+    /// `XCRE` `expires_epoch` to a `FastTransfer` (`Z-10`).
+    pub fn sign_fast_transaction(
         &mut self,
         chain: &ChainDomain,
-        kind: &TransactionKind,
-    ) -> io::Result<(Hash32, Vec<u8>)> {
-        xcr_sdk::sign_fast_transfer_agile(chain, &mut self.keypair, kind).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("agile FastTransfer signing failed: {e:?}"),
-            )
-        })
+        kind: TransactionKind,
+        expires_epoch: Option<EpochId>,
+    ) -> io::Result<Transaction> {
+        xcr_sdk::sign_fast_transaction_agile(chain, &mut self.keypair, kind, expires_epoch).map_err(
+            |e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("agile FastTransfer signing failed: {e:?}"),
+                )
+            },
+        )
     }
 }
 

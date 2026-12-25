@@ -41,6 +41,7 @@
 //! - Suite-`0x04` `light-sync`, `set-birthday-epoch`, `stealth-address --v4`, `reannounce-stealth`,
 //!   `consolidate-pool`, and `"practice"` -> `"testnet"` normalization (`[S5-E2/E3/E6/H6/M5]`).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::fs;
 use std::io::Write;
 use std::net::{SocketAddr, UdpSocket};

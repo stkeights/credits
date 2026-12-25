@@ -41,6 +41,7 @@
 //! 3. `WalletVault::open_untrusted_bytes` DoS work-factor rejection and exhaustive
 //!    `SidecarKind::ALL` cleanup via `wipe_all_sidecars`.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;

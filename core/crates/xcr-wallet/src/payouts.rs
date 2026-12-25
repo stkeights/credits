@@ -42,11 +42,11 @@ use crate::node_rpc::PersistentRpcChannel;
 use crate::node_rpc::rpc_call;
 use xcr_bulletproofs::BulletproofRange64;
 use xcr_crypto::{
-    Scalar, derive_stealth_output_with_memo_key, domain_hash, os_random_32, seal_stealth_memo,
+    Scalar, derive_stealth_output_with_memo_key, domain_hash, os_random_32, seal_stealth_memo_v2,
     zeroize_bytes,
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS, Transaction, TransactionKind};
+use xcr_primitives::{Amount, Hash32, MIN_BASE_FEE_BITS, TransactionKind};
 use xcr_sdk::{EncryptedActivityLog, PaymentRequestUri, parse_decimal_xcr};
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
@@ -228,7 +228,7 @@ pub fn cli_send_multi_payout(
                     zeroize_bytes(&mut memo_key);
                     io::Error::other("Bulletproof prove failed")
                 })?;
-                let enc_memo = seal_stealth_memo(&memo_key, &note);
+                let enc_memo = seal_stealth_memo_v2(&memo_key, &note);
                 zeroize_bytes(&mut memo_key);
                 Ok((
                     dest,
@@ -258,6 +258,7 @@ pub fn cli_send_multi_payout(
         role,
         "stealthoutbox",
     );
+    let expires_epoch = crate::cli_fast_transfer_expiry(node_addr)?;
     let mut ch = PersistentRpcChannel::connect(node_addr)?;
     let mut receipts = Vec::with_capacity(proved.len());
     for (dest, amt, note, seq_nonce, stealth_out, vc_bytes, bp_bytes, enc_memo) in proved {
@@ -272,15 +273,19 @@ pub fn cli_send_multi_payout(
             commitment: commitment_hash,
             innocence_nullifier: None,
         };
-        let (tx_id, sig_bytes) =
-            xcr_sdk::sign_fast_transfer_agile(&crate::cli_chain(), &mut kp, &kind).map_err(
-                |e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("agile FastTransfer signing failed: {e:?}"),
-                    )
-                },
-            )?;
+        let signed_tx = xcr_sdk::sign_fast_transaction_agile(
+            &crate::cli_chain(),
+            &mut kp,
+            kind,
+            Some(expires_epoch),
+        )
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("agile FastTransfer signing failed: {e:?}"),
+            )
+        })?;
+        let tx_id = signed_tx.id;
         let output_bytes = stealth_out.to_bytes();
 
         // Durably journal the pending `AnnounceStealthOutputV3` BEFORE submitting
@@ -298,7 +303,7 @@ pub fn cli_send_multi_payout(
 
         let resp = ch.call(
             &NodeRpcRequest::SubmitBulletproofFastPay {
-                tx: Transaction::new(tx_id, kind, sig_bytes),
+                tx: signed_tx,
                 value_commitment: vc_bytes,
                 bulletproof_672: bp_bytes,
             },
@@ -451,6 +456,14 @@ mod tests {
                             message: "accepted".into(),
                         }
                     }
+                    NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
+                        epoch: xcr_primitives::EpochId(0),
+                        circulating_supply: Amount::from_credits(1_000).unwrap(),
+                        total_burned: Amount::ZERO,
+                        finalized_tx_count: 0,
+                        state_root: Hash32::ZERO,
+                        validator_address: xcr_primitives::Address::ZERO,
+                    },
                     NodeRpcRequest::AnnounceStealthOutputV3 { .. } => {
                         if allow_bg.load(Ordering::Relaxed) {
                             saw_bg.fetch_add(1, Ordering::Relaxed);

@@ -35,6 +35,7 @@
 //! Family Accounts end to end on a real daemon process.
 //! The test drives the same `xcr_cli::family` code Credits Desktop and Credits Mobile call.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

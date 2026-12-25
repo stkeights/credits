@@ -572,7 +572,7 @@ impl NodeState {
             self.durability
                 .ledger
                 .with_seal_clock(active_epoch, now_unix, |ledger| {
-                    ledger.dry_run_operation(|ledger| {
+                    ledger.try_dry_run_operation(|ledger| {
                         run_contract_request(
                             executor,
                             Some(&mut staged_crp),
@@ -587,7 +587,7 @@ impl NodeState {
                             now_unix,
                         )
                     })
-                });
+                })?;
         let mut spenders = self.durability.ledger.end_spend_guard();
         spenders.extend(explicit);
         // [RC-CORE-2-08]: `dry_run_operation` rolls back any cold promotion performed inside its
@@ -1449,8 +1449,10 @@ impl NodeState {
                             vt,
                             &kem_ct,
                         ) {
-                            eprintln!(
-                                "[stealth] failed to append sealed stealth announcement: {err}"
+                            crate::logging::log_event(
+                                crate::logging::LogLevel::Error,
+                                "stealth",
+                                &format!("failed to append sealed stealth announcement: {err}"),
                             );
                         } else {
                             self.durability.stealth_disk_dirty = true;

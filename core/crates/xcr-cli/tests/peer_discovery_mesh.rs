@@ -39,6 +39,7 @@
 //! others. Each node saves the peers it met; restarted with no seed at all, a node finds the
 //! network again from that list.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;

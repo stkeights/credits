@@ -559,6 +559,8 @@ fn limited_grant() -> xcr_contracts::session_keys::LimitedKeyGrant {
         per_asset_caps: Vec::new(),
         allowed_recipients: None,
         p256_webauthn_pk: None,
+        webauthn_rp_id: String::new(),
+        webauthn_origin: String::new(),
     }
 }
 

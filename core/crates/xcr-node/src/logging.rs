@@ -40,6 +40,7 @@
 //! untrusted peer/RPC strings cannot break log framing or forge log entries.
 
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Environment variable selecting node log output format (`"json"` or `"text"`).
@@ -83,10 +84,14 @@ pub fn parse_log_format(raw: Option<&str>) -> LogFormat {
     }
 }
 
-/// Returns the active [`LogFormat`] selected by [`LOG_FORMAT_ENV`].
+/// Returns the active [`LogFormat`] selected by [`LOG_FORMAT_ENV`], cached on first lookup in a
+/// process-wide [`OnceLock`] so hot logging paths avoid repeated environment lookups (`AUD-09`).
 pub fn active_log_format() -> LogFormat {
-    let val = std::env::var(LOG_FORMAT_ENV).ok();
-    parse_log_format(val.as_deref())
+    static CACHED: OnceLock<LogFormat> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let val = std::env::var(LOG_FORMAT_ENV).ok();
+        parse_log_format(val.as_deref())
+    })
 }
 
 /// Formats a Unix timestamp (seconds since `1970-01-01T00:00:00Z`) as an RFC 3339 UTC string

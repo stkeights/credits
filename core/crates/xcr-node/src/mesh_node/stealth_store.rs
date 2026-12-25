@@ -1334,7 +1334,7 @@ pub(super) fn read_stealth_memo_at_offset(
         return None;
     }
     let len = hdr[32] as usize;
-    if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES {
+    if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_V2_BYTES {
         return None;
     }
     let mut memo = vec![0u8; len];
@@ -1441,7 +1441,7 @@ fn try_single_pass_dedup_memos(
         }
         let len = hdr[32] as usize;
         let rec_len = (STEALTH_MEMO_HEADER_BYTES + len) as u64;
-        if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
+        if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_V2_BYTES
             || read_offset.saturating_add(rec_len) > file_len
         {
             break;
@@ -1513,7 +1513,7 @@ fn compact_memos_radix_into(
         }
         let len = hdr[32] as usize;
         let rec_len = (STEALTH_MEMO_HEADER_BYTES + len) as u64;
-        if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
+        if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_V2_BYTES
             || read_offset.saturating_add(rec_len) > file_len
         {
             break;
@@ -1811,7 +1811,7 @@ fn repair_hot_stealth_memos_first_wins(
         }
         let len = hdr[32] as usize;
         let rec_len = (STEALTH_MEMO_HEADER_BYTES + len) as u64;
-        if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
+        if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_V2_BYTES
             || scan_off.saturating_add(rec_len) > clean_len
         {
             break;
@@ -1921,7 +1921,7 @@ pub(super) fn load_stealth_memos_bounded_with_index_cap_report(
         }
         let len = hdr[32] as usize;
         let rec_len = (STEALTH_MEMO_HEADER_BYTES + len) as u64;
-        if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
+        if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_V2_BYTES
             || offset.saturating_add(rec_len) > file_len
         {
             break;
@@ -1996,7 +1996,7 @@ pub(super) fn load_stealth_memos_bounded_with_index_cap_report(
                 let mut chdr = [0u8; STEALTH_MEMO_HEADER_BYTES];
                 while cr.read_exact(&mut chdr).is_ok() {
                     let len = chdr[32] as usize;
-                    if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES {
+                    if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_V2_BYTES {
                         break;
                     }
                     let mut memo = vec![0u8; len];
@@ -2741,7 +2741,7 @@ pub(super) fn finalize_compacted_memos_with_tail_merge(
                     }
                     let len = hdr[32] as usize;
                     let rec_len = (STEALTH_MEMO_HEADER_BYTES + len) as u64;
-                    if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
+                    if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_V2_BYTES
                         || scan_off.saturating_add(rec_len) > current_len
                     {
                         break;
@@ -2769,7 +2769,7 @@ pub(super) fn finalize_compacted_memos_with_tail_merge(
                         }
                         let len = hdr[32] as usize;
                         let rec_len = (STEALTH_MEMO_HEADER_BYTES + len) as u64;
-                        if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
+                        if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_V2_BYTES
                             || tmp_off.saturating_add(rec_len) > tmp_len
                         {
                             break;
@@ -2816,7 +2816,7 @@ pub(super) fn finalize_compacted_memos_with_tail_merge(
                 }
                 let len = hdr[32] as usize;
                 let rec_len = (STEALTH_MEMO_HEADER_BYTES + len) as u64;
-                if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
+                if len > xcr_crypto::MAX_SEALED_STEALTH_MEMO_V2_BYTES
                     || read_offset.saturating_add(rec_len) > current_len
                 {
                     break;

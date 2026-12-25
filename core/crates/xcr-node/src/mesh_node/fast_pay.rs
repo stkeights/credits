@@ -1164,7 +1164,7 @@ mod tests {
         let direct_kind = TransactionKind::DirectStealthTransfer {
             input_one_time_address: bob_in_out.one_time_address,
             input_amount,
-            spend_pub: bob_spend_pub,
+            spend_pub: [0u8; 32],
             stealth_tweak: bob_tweak,
             outputs: direct_outputs,
             fee: direct_fee,

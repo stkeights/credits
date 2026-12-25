@@ -1558,7 +1558,7 @@ impl InFlightWanSync {
                             &ephemeral_x25519,
                             &kem_ciphertext,
                         )
-                        && memo_encrypted.len() <= xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
+                        && memo_encrypted.len() <= xcr_crypto::MAX_SEALED_STEALTH_MEMO_V2_BYTES
                         && out_ciphertext.len() <= xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES
                     {
                         self.total_stealth_v3_seen = self.total_stealth_v3_seen.saturating_add(1);

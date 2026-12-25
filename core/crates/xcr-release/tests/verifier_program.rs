@@ -36,6 +36,7 @@
 //! and refuses a changed archive or manifest, a manifest under another authority, and the wrong
 //! target, channel or release.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::path::PathBuf;
 use std::process::{Command, Output};
 

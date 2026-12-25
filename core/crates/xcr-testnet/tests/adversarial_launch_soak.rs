@@ -32,6 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
 //! Phase 5.2 real multi-node adversarial, chaos, compaction, stealth V3, Bitcoin `:8333` TCP

@@ -75,7 +75,8 @@ pub fn derive_slot_hole_punch_nonce(
         HOLE_PUNCH_SLOT_NONCE_DOMAIN,
         &[introducer.as_bytes(), lo, hi, &minute_slot.to_le_bytes()],
     );
-    u64::from_le_bytes(hash.0[..8].try_into().expect("8-byte slice"))
+    let h = hash.0;
+    u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]])
 }
 
 /// Returns BOTH the current and previous minute-slot nonces `[slot, slot.saturating_sub(1)]`

@@ -36,6 +36,7 @@
 //! pre-signed transfers on payment lanes and local-currency invoices. Each test drives the same
 //! `xcr_cli::payments` code Credits Desktop and Credits Mobile call.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

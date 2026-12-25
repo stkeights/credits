@@ -167,7 +167,8 @@ fn error_decisions() -> Result<(), String> {
     let before = ledger.record_count();
     let unknown = ledger
         .append(debit(missing, Hash32::from_bytes([1; 32]), 0))
-        .expect_err("a balance for a missing pocket");
+        .err()
+        .ok_or_else(|| "xcr-wal-store accepted a balance for a missing pocket".to_owned())?;
     check(
         "did not name the pocket a record tried to set",
         unknown_account(&unknown) == Some(missing) && over_daily_limit(&unknown).is_none(),
@@ -188,7 +189,8 @@ fn error_decisions() -> Result<(), String> {
     )?;
     let blocked = ledger
         .append(debit(owner, Hash32::from_bytes([2; 32]), 99))
-        .expect_err("a debit outside the allowed set");
+        .err()
+        .ok_or_else(|| "xcr-wal-store accepted a debit outside the allowed set".to_owned())?;
     check(
         "did not name a pocket it was not allowed to spend",
         undeclared_debit(&blocked) == Some(owner) && unknown_account(&blocked).is_none(),
@@ -212,7 +214,9 @@ fn error_decisions() -> Result<(), String> {
 
     let held = ledger.record_count();
     let (stopped_append, stopped) = ledger.preflight(|ledger| ledger.append(remainder(0x62)));
-    let stopped_append = stopped_append.expect_err("check-only must refuse");
+    let stopped_append = stopped_append
+        .err()
+        .ok_or_else(|| "xcr-wal-store check-only must refuse".to_owned())?;
     check(
         "a check-only append was not the check-only stop",
         stopped
@@ -226,7 +230,8 @@ fn error_decisions() -> Result<(), String> {
 
     let over = ledger
         .append(debit(owner, Hash32::from_bytes([4; 32]), 0))
-        .expect_err("a debit past the daily limit");
+        .err()
+        .ok_or_else(|| "xcr-wal-store accepted a debit past the daily limit".to_owned())?;
     check(
         "an append past the daily limit was not named as one",
         over_daily_limit(&over) == Some(owner),
@@ -241,7 +246,8 @@ fn error_decisions() -> Result<(), String> {
     )?;
     let past = ledger
         .append(debit(owner, Hash32::from_bytes([6; 32]), 89))
-        .expect_err("one bit past the limit");
+        .err()
+        .ok_or_else(|| "xcr-wal-store accepted one bit past the limit".to_owned())?;
     check(
         "one bit past the limit was not a daily-limit error",
         over_daily_limit(&past) == Some(owner) && ledger.record_count() == within + 1,
@@ -255,7 +261,10 @@ fn error_decisions() -> Result<(), String> {
         .map_err(|error| format!("xcr-wal-store: {error}"))?;
     let wrong_day = ledger
         .append(free_transfer(owner, 0))
-        .expect_err("a free transfer for the day before the seal");
+        .err()
+        .ok_or_else(|| {
+            "xcr-wal-store accepted a free transfer for the day before the seal".to_owned()
+        })?;
     check(
         "a free transfer on the wrong day was not named as one",
         free_transfer_off_seal_day(&wrong_day) == Some(owner)
@@ -354,13 +363,14 @@ fn log_decisions(dir: &Path) -> Result<(), String> {
     ] {
         let path = dir.join(name);
         fs::write(&path, bytes).map_err(|error| format!("xcr-wal-store: {error}"))?;
-        let before = fs::read(&path).unwrap();
+        let before = fs::read(&path).map_err(|error| format!("xcr-wal-store: {error}"))?;
         let error = PersistentLedger::open(&path)
             .err()
             .ok_or_else(|| "xcr-wal-store accepted a log shorter than its header".to_owned())?;
         check(
             "a short header was not invalid data, or the file was rewritten",
-            error.kind() == io::ErrorKind::InvalidData && fs::read(&path).unwrap() == before,
+            error.kind() == io::ErrorKind::InvalidData
+                && fs::read(&path).map_err(|e| format!("xcr-wal-store: {e}"))? == before,
         )?;
     }
 
@@ -372,7 +382,8 @@ fn log_decisions(dir: &Path) -> Result<(), String> {
         .ok_or_else(|| "xcr-wal-store accepted a log with the wrong magic".to_owned())?;
     check(
         "bad magic was not invalid data, or the file was rewritten",
-        error.kind() == io::ErrorKind::InvalidData && fs::read(&bad_magic).unwrap() == wrong,
+        error.kind() == io::ErrorKind::InvalidData
+            && fs::read(&bad_magic).map_err(|e| format!("xcr-wal-store: {e}"))? == wrong,
     )?;
 
     let magic_only = dir.join("magic.wal");
@@ -402,7 +413,10 @@ fn log_decisions(dir: &Path) -> Result<(), String> {
     check(
         "a torn tail was applied or was not cut back to the header",
         torn_ledger.record_count() == count
-            && fs::metadata(&torn).unwrap().len() == WAL_MAGIC.len() as u64,
+            && fs::metadata(&torn)
+                .map_err(|e| format!("xcr-wal-store: {e}"))?
+                .len()
+                == WAL_MAGIC.len() as u64,
     )?;
     drop(torn_ledger);
 
@@ -417,7 +431,10 @@ fn log_decisions(dir: &Path) -> Result<(), String> {
     check(
         "a frame with a flipped check value was kept",
         flipped_ledger.record_count() == count
-            && fs::metadata(&flipped).unwrap().len() == WAL_MAGIC.len() as u64,
+            && fs::metadata(&flipped)
+                .map_err(|e| format!("xcr-wal-store: {e}"))?
+                .len()
+                == WAL_MAGIC.len() as u64,
     )?;
     drop(flipped_ledger);
     check(
@@ -443,7 +460,10 @@ fn log_decisions(dir: &Path) -> Result<(), String> {
     check(
         "a bad payload was not invalid data, or the file was cut",
         error.kind() == io::ErrorKind::InvalidData
-            && fs::metadata(&intact).unwrap().len() == intact_len,
+            && fs::metadata(&intact)
+                .map_err(|e| format!("xcr-wal-store: {e}"))?
+                .len()
+                == intact_len,
     )?;
 
     let damaged = dir.join("middle.wal");
@@ -458,7 +478,10 @@ fn log_decisions(dir: &Path) -> Result<(), String> {
     check(
         "middle damage was not invalid data, or the file was cut",
         error.kind() == io::ErrorKind::InvalidData
-            && fs::metadata(&damaged).unwrap().len() == middle_len,
+            && fs::metadata(&damaged)
+                .map_err(|e| format!("xcr-wal-store: {e}"))?
+                .len()
+                == middle_len,
     )?;
     let cut = cut_wal_at_damage(&damaged)
         .map_err(|error| format!("xcr-wal-store: {error}"))?
@@ -534,7 +557,9 @@ fn pending_decisions(dir: &Path, fresh_count: u64, frame: &[u8]) -> Result<(), S
     let path = dir.join("pending.wal");
     let ledger =
         PersistentLedger::open(&path).map_err(|error| format!("xcr-wal-store: {error}"))?;
-    let len_before = fs::metadata(&path).unwrap().len();
+    let len_before = fs::metadata(&path)
+        .map_err(|e| format!("xcr-wal-store: {e}"))?
+        .len();
     drop(ledger);
 
     let pending = group_pending_path(&path);
@@ -611,7 +636,7 @@ fn parity_decisions(dir: &Path) -> Result<(), String> {
     check(
         "a clean file was healed",
         verify_and_heal_wal_file(&wal).map_err(|error| format!("xcr-wal-store: {error}"))? == 0
-            && fs::read(&wal).unwrap() == original,
+            && fs::read(&wal).map_err(|e| format!("xcr-wal-store: {e}"))? == original,
     )?;
 
     for sectors in [1usize, 2] {
@@ -625,7 +650,8 @@ fn parity_decisions(dir: &Path) -> Result<(), String> {
             verify_and_heal_wal_file(&wal).map_err(|error| format!("xcr-wal-store: {error}"))?;
         check(
             "a sector the parity can restore was not healed",
-            healed == sectors && fs::read(&wal).unwrap() == original,
+            healed == sectors
+                && fs::read(&wal).map_err(|e| format!("xcr-wal-store: {e}"))? == original,
         )?;
     }
 
@@ -641,7 +667,7 @@ fn parity_decisions(dir: &Path) -> Result<(), String> {
         "three bad sectors were not refused, or the file was rewritten",
         error.kind() == io::ErrorKind::InvalidData
             && error.to_string().contains("exceeds 2")
-            && fs::read(&wal).unwrap() == too_many,
+            && fs::read(&wal).map_err(|e| format!("xcr-wal-store: {e}"))? == too_many,
     )?;
     Ok(())
 }

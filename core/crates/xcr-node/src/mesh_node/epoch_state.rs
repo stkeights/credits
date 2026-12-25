@@ -202,7 +202,11 @@ impl EpochStateWriter {
                             if let Some(ack) = sync_ack {
                                 let _ = ack.send(res);
                             } else if let Err(e) = res {
-                                eprintln!("[node] could not save epoch state: {e}");
+                                crate::logging::log_event(
+                                    crate::logging::LogLevel::Error,
+                                    "node",
+                                    &format!("could not save epoch state: {e}"),
+                                );
                             }
                         }
                         EpochStateWriteCmd::FlushSync(state, ack) => {

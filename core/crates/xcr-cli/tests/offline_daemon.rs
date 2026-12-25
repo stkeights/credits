@@ -36,6 +36,7 @@
 //! Each test drives the same `xcr_cli::offline` code Credits Desktop and Credits Mobile call;
 //! "offline" phones are given a node address where nothing answers.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

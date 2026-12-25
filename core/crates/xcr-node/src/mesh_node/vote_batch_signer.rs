@@ -177,7 +177,7 @@ pub(super) fn verify_certified_commit_with_committee(
             .effective_legacy_floor_bps(),
         commit.tx.fee(),
     );
-    commit.tx.id == tx_signing_digest(chain, &commit.tx.kind)
+    commit.tx.id == xcr_consensus::tx_signing_digest_for_tx(chain, &commit.tx)
         && commit.fee_worker == fs.worker_reward
         && commit.fee_burned == fs.burned
         && commit
@@ -245,9 +245,9 @@ pub(super) fn record_vote(
         return Ok(None);
     }
 
-    let completed = pending_votes
-        .remove(&request_id)
-        .expect("pending request present");
+    let Some(completed) = pending_votes.remove(&request_id) else {
+        return Ok(None);
+    };
     let raw_ms = completed.started_at.elapsed().as_millis();
     let rtt_ms = u16::try_from(raw_ms).unwrap_or(u16::MAX).max(1);
     crate::self_update::health::note_confirmation_ms(u64::from(rtt_ms));

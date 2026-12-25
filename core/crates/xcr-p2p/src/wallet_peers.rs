@@ -654,9 +654,11 @@ pub fn shuffle_addrs(addrs: &mut [SocketAddr]) {
         return;
     }
     let seed = xcr_crypto::os_random_32();
-    let mut state = u64::from_le_bytes(seed[..8].try_into().unwrap())
-        ^ u64::from_le_bytes(seed[8..16].try_into().unwrap())
-        ^ 0x9e37_79b9_7f4a_7c15;
+    let mut state = u64::from_le_bytes([
+        seed[0], seed[1], seed[2], seed[3], seed[4], seed[5], seed[6], seed[7],
+    ]) ^ u64::from_le_bytes([
+        seed[8], seed[9], seed[10], seed[11], seed[12], seed[13], seed[14], seed[15],
+    ]) ^ 0x9e37_79b9_7f4a_7c15;
     if state == 0 {
         state = 0x2545_f491_4f6c_dd1d;
     }

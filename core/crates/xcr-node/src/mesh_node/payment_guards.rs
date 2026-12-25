@@ -634,7 +634,7 @@ impl PaymentGuards {
     }
 
     /// The whole journal for what is held now.
-    fn encode(&self) -> Vec<u8> {
+    fn encode(&self) -> io::Result<Vec<u8>> {
         let encoded_msgs: Vec<Vec<u8>> = self
             .locked
             .values()
@@ -646,7 +646,12 @@ impl PaymentGuards {
             &self.frozen_stealth,
             encoded_msgs.iter().map(Vec::as_slice),
         )
-        .expect("locked payment messages fit u32 length")
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "locked payment messages exceed u32 length",
+            )
+        })
     }
 
     /// Reads a journal. An entry cut short at the end is one whose vote was never sent (the
@@ -885,12 +890,12 @@ impl PaymentGuards {
             .map(|(&slot, &meta)| (slot, meta))
             .collect();
         if evicted_slots.is_empty() {
-            xcr_durable_fs::replace_file_durably(&path, &self.encode())?;
+            xcr_durable_fs::replace_file_durably(&path, &self.encode()?)?;
             let _ = fs::remove_file(&slots_path);
         } else {
             let encoded_slots = encode_slot_hashes_sidecar(&evicted_slots)?;
             xcr_durable_fs::replace_file_durably(&slots_path, &encoded_slots)?;
-            xcr_durable_fs::replace_file_durably(&path, &self.encode())?;
+            xcr_durable_fs::replace_file_durably(&path, &self.encode()?)?;
         }
         let mut f = xcr_durable_fs::open_or_create_rw_nofollow(&path)?;
         f.seek(SeekFrom::End(0))?;
@@ -1164,7 +1169,11 @@ impl NodeState {
             .payment_guards
             .rewrite(&self.config.cfg.data_dir)
         {
-            eprintln!("[guards] could not save this validator's payment votes ({e})");
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "guards",
+                &format!("could not save this validator's payment votes ({e})"),
+            );
         }
     }
 

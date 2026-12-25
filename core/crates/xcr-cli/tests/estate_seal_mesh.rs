@@ -42,6 +42,7 @@
 //! 2. While the owner is alive, and again during the grace window, two cards open the kit but
 //!    the chain refuses every sweep made with them.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -490,6 +491,15 @@ fn guardian_cards_carry_an_estate_from_split_to_pool_sweep() {
     let public = split_bits_by_bps(owner_public, &[6_000, 4_000]).unwrap();
     let pool = split_bits_by_bps(swept.bits(), &[6_000, 4_000]).unwrap();
     let charity_seed = load_wallet_seed(&charity_wallet).unwrap();
+    wait_until("peer_b catches up to finalized estate", 20, || {
+        scan_and_optionally_claim_finalized_legacies_with_seed(
+            &charity_seed,
+            Some(&charity_wallet),
+            false,
+            peer_b.addr,
+        )
+        .is_ok_and(|found| !found.is_empty())
+    });
     let charity_share = scan_and_optionally_claim_finalized_legacies_with_seed(
         &charity_seed,
         Some(&charity_wallet),

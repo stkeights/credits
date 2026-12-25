@@ -61,12 +61,13 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use xcr_bulletproofs::{BulletproofRange64, PedersenCommitment};
+#[cfg(test)]
+use xcr_consensus::tx_signing_digest;
 use xcr_consensus::{
     BatchVote, BitcoinGenesisChainProof, COMMITTEE_DECODE_BOUND, GENESIS_CROSSING_CONFIRMATIONS,
     InclusionProof, MAINNET_BTC_GENESIS_CHECKPOINT, MAINNET_GENESIS_ISO8601, MAINNET_GENESIS_UNIX,
     MAX_VOTE_BATCH, NetworkProfile, ProtocolRules, QuorumCertificate, QuorumCommittee,
     QuorumMember, RuleSchedule, VerifiableGenesisBeacon, VerifiedVoteCache, VoteBatch,
-    tx_signing_digest,
 };
 #[cfg(test)]
 use xcr_crypto::SessionCipher;
@@ -503,6 +504,19 @@ impl NodeState {
             let chain_root = self.durability.seal_chain.last_root();
             (chain_root != Hash32::ZERO).then_some(chain_root)
         }
+    }
+
+    /// Canonical consensus-deterministic `tx_batch_root` every ZK fold batch proof for the active
+    /// epoch must commit to (`B-04`), anchored to the id of the seal that opened the epoch.
+    pub(super) fn expected_zk_tx_batch_root(&self) -> Option<Hash32> {
+        let last_seal_id = self.durability.seal_chain.last_seal_id(&self.config.chain);
+        (last_seal_id != Hash32::ZERO).then(|| {
+            xcr_epoch_kernel::canonical_epoch_tx_batch_root(
+                &self.config.chain,
+                &last_seal_id,
+                self.consensus.active_epoch,
+            )
+        })
     }
 
     /// Returns verified [`xcr_ponc::ZkFoldBatchProof`]s cached for `(epoch, epoch_seed)`.
@@ -947,8 +961,12 @@ impl NodeState {
         ) {
             Ok(pk) => pk,
             Err(e) => {
-                eprintln!(
-                    "[SECURITY] refusing reward target reload (keeping last verified reward key): {e}"
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "SECURITY",
+                    &format!(
+                        "refusing reward target reload (keeping last verified reward key): {e}"
+                    ),
                 );
                 return false;
             }

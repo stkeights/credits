@@ -59,9 +59,20 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("report") => {
-            let text = std::fs::read_to_string(docs.join(xcr_claims::LEDGER_PATH))
-                .expect("ledger read during check");
-            let ledger = xcr_claims::parse_ledger(&text).expect("ledger parsed during check");
+            let text = match std::fs::read_to_string(docs.join(xcr_claims::LEDGER_PATH)) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("could not read claims ledger: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let ledger = match xcr_claims::parse_ledger(&text) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("could not parse claims ledger: {e:?}");
+                    return ExitCode::FAILURE;
+                }
+            };
             print!("{}", xcr_claims::readiness_report(&ledger));
             if args.iter().any(|a| a == "--require-launch")
                 && !xcr_claims::launch_blockers(&ledger).is_empty()

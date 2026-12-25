@@ -208,6 +208,7 @@ pub(crate) fn cmd_btc_htlc_script(opts: &CliOpts) {
 #[derive(Clone, Debug)]
 pub(crate) struct SwapMakerCliArgs {
     pub bind_addr: SocketAddr,
+    pub network: Option<xcr_consensus::NetworkProfile>,
     pub explicit_node: Option<SocketAddr>,
     pub node_list: Vec<SocketAddr>,
     pub wallet_path: PathBuf,
@@ -229,7 +230,8 @@ pub(crate) struct SwapMakerCliArgs {
 impl SwapMakerCliArgs {
     pub(crate) fn parse(tail: &[String]) -> Result<Self, String> {
         let defaults = SwapMakerConfig::default();
-        let mut bind_addr: SocketAddr = "127.0.0.1:9455".parse().unwrap();
+        let mut bind_addr = SocketAddr::from(([127, 0, 0, 1], 9455));
+        let mut network: Option<xcr_consensus::NetworkProfile> = None;
         let mut explicit_node: Option<SocketAddr> = None;
         let mut node_list: Vec<SocketAddr> = Vec::new();
         let mut wallet_path = PathBuf::from("./credit.wallet");
@@ -250,14 +252,23 @@ impl SwapMakerCliArgs {
         let mut i = 0usize;
         while i < tail.len() {
             match tail[i].as_str() {
-                "--testnet" | "--practice" | "--devnet" | "--mainnet" => {
+                "--testnet" | "--practice" => {
+                    network = Some(xcr_consensus::NetworkProfile::TestnetBeta);
+                    i += 1;
+                }
+                "--devnet" => {
+                    network = Some(xcr_consensus::NetworkProfile::LocalDevnet);
+                    i += 1;
+                }
+                "--mainnet" => {
+                    network = Some(xcr_consensus::NetworkProfile::Mainnet);
                     i += 1;
                 }
                 "--network" => {
                     let val = tail
                         .get(i + 1)
                         .ok_or_else(|| String::from("--network requires a value"))?;
-                    let _ = session::parse_network_name(val)?;
+                    network = Some(session::parse_network_name(val)?);
                     i += 2;
                 }
                 "--password-stdin" => {
@@ -398,6 +409,7 @@ impl SwapMakerCliArgs {
 
         Ok(Self {
             bind_addr,
+            network,
             explicit_node,
             node_list,
             wallet_path,
@@ -465,8 +477,9 @@ pub(crate) fn run_swap_maker_cli_with_shutdown(
         seed.as_bytes(),
     );
 
+    let network = parsed.network.unwrap_or_else(xcr_cli::cli_network);
     let resolved_node = session::resolve_node_addr_for_network(
-        xcr_cli::cli_network(),
+        network,
         &parsed.wallet_path,
         parsed.explicit_node,
         &parsed.node_list,
@@ -575,7 +588,7 @@ pub(crate) fn run_swap_maker_cli_with_shutdown(
         )
         .map_err(|e| e.to_string())
     } else {
-        if xcr_cli::cli_network() == xcr_consensus::NetworkProfile::Mainnet {
+        if network == xcr_consensus::NetworkProfile::Mainnet {
             done_flag.store(true, Ordering::SeqCst);
             return Err(String::from(
                 "Mainnet swap-maker requires `--lnd-rest <HOST:PORT>` with a real LND backend (LoopbackSelfCustodyLnBackend is unconditionally disallowed on Mainnet)",
@@ -590,7 +603,7 @@ pub(crate) fn run_swap_maker_cli_with_shutdown(
         let mut raw_loop_seed = domain_hash("XCR.CLI.SWAP_MAKER_LOOPBACK.V1", &[seed.as_bytes()]).0;
         let loop_seed = ZeroizingSeed::new(raw_loop_seed);
         xcr_sdk::wipe_bytes(&mut raw_loop_seed);
-        let hrp = bolt11_hrp_for_network(xcr_cli::cli_network());
+        let hrp = bolt11_hrp_for_network(network);
         let mut backend = LoopbackSelfCustodyLnBackend::with_network(*loop_seed.as_bytes(), hrp);
         println!("Lightning Backend  : LoopbackSelfCustodyLnBackend ({hrp}, --simulate-ln)");
         run_swap_maker_http_with_shutdown(
@@ -726,7 +739,6 @@ mod tests {
         assert!(!script_hex.is_empty());
 
         // Graceful shutdown of swap-maker via `--shutdown-file` on LocalDevnet:
-        xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
         let dir = std::env::temp_dir().join(format!(
             "xcr_cli_swap_shutdown_{}_{}",
             std::process::id(),
@@ -780,7 +792,6 @@ mod tests {
                 .contains("--simulate-ln")
         );
 
-        xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::Mainnet);
         let mainnet_with_sim = SwapMakerCliArgs::parse(&vec_args(&[
             "--mainnet",
             "--simulate-ln",
@@ -797,7 +808,6 @@ mod tests {
                 .unwrap_err()
                 .contains("Mainnet")
         );
-        xcr_cli::set_cli_network(xcr_consensus::NetworkProfile::LocalDevnet);
 
         // 17 M-02 regression: BOLT-11 HRP tracks active network instead of hardcoding "lnbc".
         assert_eq!(

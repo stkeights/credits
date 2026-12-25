@@ -92,9 +92,13 @@ pub(super) fn save_last_seal_shares(
     if let Err(e) =
         xcr_durable_fs::replace_file_durably(&data_dir.join(LAST_SEAL_SHARES_FILE), &out)
     {
-        eprintln!(
-            "[seal] failed to durably persist {LAST_SEAL_SHARES_FILE} for epoch {}: {e}",
-            epoch.0
+        crate::logging::log_event(
+            crate::logging::LogLevel::Error,
+            "seal",
+            &format!(
+                "failed to durably persist {LAST_SEAL_SHARES_FILE} for epoch {}: {e}",
+                epoch.0
+            ),
         );
     }
 }

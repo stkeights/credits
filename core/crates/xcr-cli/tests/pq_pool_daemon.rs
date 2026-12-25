@@ -36,6 +36,7 @@
 //! refuse a double spend, unshield, audit with viewing keys, restart (WAL replay) and keep
 //! spending.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

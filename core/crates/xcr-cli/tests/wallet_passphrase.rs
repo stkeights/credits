@@ -37,6 +37,7 @@
 //! format, a decoy kept across a password change, and `decrypt-wallet` writing a new file
 //! without touching the encrypted one. Everything here works offline.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};

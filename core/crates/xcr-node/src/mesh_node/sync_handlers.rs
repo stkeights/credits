@@ -630,9 +630,13 @@ impl NodeState {
         ) {
             Ok(handle) => SealSnapshot::from_disk_handle(epoch, commitment, handle),
             Err(e) => {
-                eprintln!(
-                    "[node] streaming disk snapshot for epoch {} failed ({e}); falling back to CoW snapshot",
-                    epoch.0
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "node",
+                    &format!(
+                        "streaming disk snapshot for epoch {} failed ({e}); falling back to CoW snapshot",
+                        epoch.0
+                    ),
                 );
                 try_build_seal_snapshot(
                     epoch,
@@ -790,8 +794,12 @@ impl NodeState {
                     if is_mirror_sender {
                         // [HI-26]: Quarantine ONLY the offending mirror peer and reassign `page`
                         // back to the honest primary peer without aborting primary `wan_sync`!
-                        eprintln!(
-                            "[sync] quarantining corrupted mirror peer {src} on page {page} without aborting primary sync"
+                        crate::logging::log_event(
+                            crate::logging::LogLevel::Error,
+                            "sync",
+                            &format!(
+                                "quarantining corrupted mirror peer {src} on page {page} without aborting primary sync"
+                            ),
                         );
                         self.peers.wan_sync.mirror_peers.remove(&src);
                         self.peers.wan_sync.page_assignee.retain(|_, p| *p != src);
@@ -820,9 +828,13 @@ impl NodeState {
                         // (e.g. final-page manifest failure or mirror-filled buffer), quarantine
                         // ONLY the mirrors and immediately retry solo on primary without banning
                         // the honest primary peer!
-                        eprintln!(
-                            "[sync] multi-peer sync hit OverLimit with {} mirror contributor(s); quarantining mirrors and retrying solo on primary",
-                            mirror_contribs.len()
+                        crate::logging::log_event(
+                            crate::logging::LogLevel::Warn,
+                            "sync",
+                            &format!(
+                                "multi-peer sync hit OverLimit with {} mirror contributor(s); quarantining mirrors and retrying solo on primary",
+                                mirror_contribs.len()
+                            ),
                         );
                         self.peers.wan_sync.cleanup_staged_ssts();
                         for mirror in mirror_contribs {
@@ -850,8 +862,12 @@ impl NodeState {
                         }
                         return Ok(Flow::Continue);
                     }
-                    eprintln!(
-                        "[sync] not adopting the state {src} sent: it is larger than this node will hold before a certificate proves it"
+                    crate::logging::log_event(
+                        crate::logging::LogLevel::Warn,
+                        "sync",
+                        &format!(
+                            "not adopting the state {src} sent: it is larger than this node will hold before a certificate proves it"
+                        ),
                     );
                     self.peers.wan_sync.cleanup_staged_ssts();
                     self.record_failed_sync_peer(src, Instant::now());
@@ -907,8 +923,12 @@ impl NodeState {
                     // against our local island tip will fail on a rival island's chain; defer
                     // final acceptance to `verify_sync_seal_chain_pre_stage` once state starts.
                     if !self.in_genesis_convergence_window() {
-                        eprintln!(
-                            "[sync] refusing uncertified sync stream from {src} during link verification: {reason}"
+                        crate::logging::log_event(
+                            crate::logging::LogLevel::Error,
+                            "sync",
+                            &format!(
+                                "refusing uncertified sync stream from {src} during link verification: {reason}"
+                            ),
                         );
                         self.record_failed_sync_peer(src, Instant::now());
                         self.peers.wan_sync = InFlightWanSync::default();
@@ -967,8 +987,12 @@ impl NodeState {
                         return Ok(Flow::Continue);
                     }
                     Err(SyncRefused::Invalid(reason)) => {
-                        eprintln!(
-                            "[sync] refusing uncertified sync stream from {src} before staging: {reason}"
+                        crate::logging::log_event(
+                            crate::logging::LogLevel::Error,
+                            "sync",
+                            &format!(
+                                "refusing uncertified sync stream from {src} before staging: {reason}"
+                            ),
                         );
                         self.record_failed_sync_peer(src, Instant::now());
                         self.peers.wan_sync = InFlightWanSync::default();
@@ -1034,7 +1058,11 @@ impl NodeState {
                     self.back_off_sync_peer(src, backoff);
                 }
                 Err(SyncRefused::Invalid(reason)) => {
-                    eprintln!("[sync] not adopting the state {src} sent: {reason}");
+                    crate::logging::log_event(
+                        crate::logging::LogLevel::Warn,
+                        "sync",
+                        &format!("not adopting the state {src} sent: {reason}"),
+                    );
                     let now = Instant::now();
                     if !mirror_contribs.is_empty() {
                         // C-25 / NODE-C3: Multi-peer mirror sync failed — quarantine ONLY the
@@ -1392,8 +1420,12 @@ impl NodeState {
         };
         if let Some(tag) = finished.unrecognized_critical_tag {
             cleanup_stage_sst(&mut finished, &stage_sst_dir);
-            eprintln!(
-                "[upgrade] UPGRADE REQUIRED: a peer sent catch-up state (sync item tag {tag}) that this release can't read, so none of it was imported. Update this node (docs/UPGRADES.md)."
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "upgrade",
+                &format!(
+                    "UPGRADE REQUIRED: a peer sent catch-up state (sync item tag {tag}) that this release can't read, so none of it was imported. Update this node (docs/UPGRADES.md)."
+                ),
             );
             return Err(SyncRefused::Invalid("state this release can't read"));
         }
@@ -1440,8 +1472,10 @@ impl NodeState {
         // `MAX_STAGED_SYNC_RECORDS` caps BEFORE rehydrating ANY `sync_stage_sst` record into RAM!
         if finished.invalid_contract_record {
             cleanup_stage_sst(&mut finished, &stage_sst_dir);
-            eprintln!(
-                "[upgrade] UPGRADE REQUIRED: a peer sent contract state this release can't read, so none of its catch-up state was imported. Update this node (docs/UPGRADES.md)."
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "upgrade",
+                "UPGRADE REQUIRED: a peer sent contract state this release can't read, so none of its catch-up state was imported. Update this node (docs/UPGRADES.md).",
             );
             return Err(SyncRefused::Invalid(
                 "contract state this release can't read",
@@ -1449,8 +1483,10 @@ impl NodeState {
         }
         let Some(mut contract_records) = parse_synced_contracts(&finished.contract_records) else {
             cleanup_stage_sst(&mut finished, &stage_sst_dir);
-            eprintln!(
-                "[upgrade] UPGRADE REQUIRED: a peer sent contract state this release can't read, so none of its catch-up state was imported. Update this node (docs/UPGRADES.md)."
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "upgrade",
+                "UPGRADE REQUIRED: a peer sent contract state this release can't read, so none of its catch-up state was imported. Update this node (docs/UPGRADES.md).",
             );
             return Err(SyncRefused::Invalid(
                 "contract state this release can't read",
@@ -1770,7 +1806,11 @@ impl NodeState {
                     )
                 }
                 Err(e) => {
-                    eprintln!("[sync] invalid synced state ({e})");
+                    crate::logging::log_event(
+                        crate::logging::LogLevel::Error,
+                        "sync",
+                        &format!("invalid synced state ({e})"),
+                    );
                     let _ = fs::remove_file(&stage_wal);
                     return Err(SyncRefused::Invalid("state that does not import"));
                 }
@@ -1879,7 +1919,11 @@ impl NodeState {
             staged_commitment,
             &attested_bundles,
         ) {
-            eprintln!("[sync] could not record the chain of seals ({e})");
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "sync",
+                &format!("could not record the chain of seals ({e})"),
+            );
             return Err(SyncRefused::NotNewer);
         }
         // [CR-13]: Record the adopted true `state_merkle_root()` for `body_epoch` so

@@ -422,8 +422,8 @@ pub struct SwapMakerConfig {
 impl Default for SwapMakerConfig {
     fn default() -> Self {
         Self {
-            max_per_swap_xcr: Amount::from_credits(500).expect("500 XCR fits u64"),
-            max_total_inventory_xcr: Amount::from_credits(5_000).expect("5_000 XCR fits u64"),
+            max_per_swap_xcr: Amount::from_credits(500).unwrap_or(Amount::ZERO),
+            max_total_inventory_xcr: Amount::from_credits(5_000).unwrap_or(Amount::ZERO),
             min_spread_bps: 50,
             sats_per_xcr: 1_000,
             htlc_timelock_secs: 2_400,

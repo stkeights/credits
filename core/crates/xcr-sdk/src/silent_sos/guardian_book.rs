@@ -277,11 +277,13 @@ impl GuardianBook {
         });
         self.forget_old(now_unix);
         // `forget_old` only drops alerts too old to be this one.
-        let index = self
+        let Some(index) = self
             .alerts
             .iter()
             .position(|a| a.owner == owner && a.message.nonce == message.nonce)
-            .expect("just added");
+        else {
+            return SosVerdict::Stale;
+        };
         SosVerdict::Accepted { index }
     }
 
@@ -407,7 +409,7 @@ impl GuardianBook {
     /// Seals the book with the guardian's `seed`. `entropy` must be fresh random bytes.
     pub fn seal(&self, seed: &[u8; 32], entropy: [u8; 32]) -> Vec<u8> {
         let mut body = self.encode();
-        let out = proto::seal_sos_guardian_book_bytes(seed, &body, entropy);
+        let out = proto::seal_sos_guardian_book_bytes_v2(seed, &body, entropy);
         xcr_secrets::wipe_vec(&mut body);
         out
     }

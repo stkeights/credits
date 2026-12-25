@@ -236,7 +236,11 @@ impl GpuWorkerProver {
             match WorkerProcess::start(program, &args, limits.start_timeout) {
                 Ok(started) => started,
                 Err(why) => {
-                    eprintln!("[PoNC-GPU] No GPU worker: {why}. CPU work only.");
+                    crate::logging::log_event(
+                        crate::logging::LogLevel::Warn,
+                        "PoNC-GPU",
+                        &format!("No GPU worker: {why}. CPU work only."),
+                    );
                     return None;
                 }
             };
@@ -277,7 +281,11 @@ impl GpuZkBatchProver for GpuWorkerProver {
         match process.search(&req, self.limits.batch_timeout) {
             Ok(found) => found,
             Err(why) => {
-                eprintln!("[PoNC-GPU] GPU worker stopped: {why}. CPU work continues.");
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Warn,
+                    "PoNC-GPU",
+                    &format!("GPU worker stopped: {why}. CPU work continues."),
+                );
                 // Dropping the process kills it.
                 slot.process = None;
                 slot.retry_at = Instant::now() + self.limits.restart_backoff;
@@ -301,7 +309,11 @@ impl GpuZkBatchProver for GpuWorkerProver {
                 true
             }
             Err(why) => {
-                eprintln!("[PoNC-GPU] GPU worker did not restart: {why}.");
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Warn,
+                    "PoNC-GPU",
+                    &format!("GPU worker did not restart: {why}."),
+                );
                 slot.retry_at = Instant::now() + self.limits.restart_backoff;
                 false
             }

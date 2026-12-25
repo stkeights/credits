@@ -75,7 +75,9 @@ pub(crate) fn compute_session_xq02_cid(
     frame_bytes: &[u8],
 ) -> u64 {
     let mac = compute_frag_mac(frag_key, packet_number, 0, 0, frame_bytes);
-    u64::from_le_bytes(mac[..8].try_into().expect("8-byte MAC prefix"))
+    u64::from_le_bytes([
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], mac[6], mac[7],
+    ])
 }
 
 #[derive(Clone)]
@@ -1162,7 +1164,7 @@ impl DatagramEndpoint {
 
     /// Binds an ephemeral local UDP port (`127.0.0.1:0`) with `read_timeout`.
     pub fn bind_loopback(connection_id: u64, read_timeout: Duration) -> io::Result<Self> {
-        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
         Self::bind(addr, connection_id, read_timeout)
     }
 
@@ -2019,16 +2021,11 @@ impl DatagramEndpoint {
             self.tx_buf[5..13].copy_from_slice(&wire_cid.to_le_bytes());
         }
 
-        let use_session_frag_auth =
-            self.tx_buf.len() > MAX_DATAGRAM_BYTES && session_tx_key.is_some();
-
-        if use_session_frag_auth {
-            let (frag_key, msg_id) = {
-                let session = self.peers.get_mut(&peer).expect("checked Some");
-                let key = session.frag_tx_key.expect("checked Some");
-                let id = session.alloc_xqf3_msg_id();
-                (key, id)
-            };
+        if self.tx_buf.len() > MAX_DATAGRAM_BYTES
+            && let Some(frag_key) = session_tx_key
+            && let Some(session) = self.peers.get_mut(&peer)
+        {
+            let msg_id = session.alloc_xqf3_msg_id();
             send_packet_authenticated_with_id(
                 &self.socket,
                 self.local_addr.is_ipv6(),

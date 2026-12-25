@@ -36,6 +36,7 @@
 //! and refunded), advisory polls, burn receipts anyone can check, and held payments (claimed by
 //! an address that wasn't registered, and taken back after expiry). Money moves in every one.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

@@ -212,7 +212,8 @@ mod tests {
     use crate::hex::{hex_decode, hex_encode};
     use std::fs;
     use xcr_crypto::{
-        derive_stealth_output_with_memo_key, domain_hash, seal_stealth_memo, verify_stealth_claim,
+        derive_stealth_output_with_memo_key, domain_hash, seal_stealth_memo_v2,
+        verify_stealth_claim,
     };
     use xcr_primitives::Amount;
 
@@ -415,14 +416,14 @@ mod tests {
         // Sender creates two payments to treasury (one with memo, one empty) and one to bystander:
         let (out1, tweak1, memo_key1) =
             derive_stealth_output_with_memo_key(&desc.stealth_meta_address(), &[0x11; 32]).unwrap();
-        let enc_memo1 = seal_stealth_memo(&memo_key1, "Q4 Audit Grant #104");
+        let enc_memo1 = seal_stealth_memo_v2(&memo_key1, "Q4 Audit Grant #104");
 
         let (out2, tweak2, _memo_key2) =
             derive_stealth_output_with_memo_key(&desc.stealth_meta_address(), &[0x22; 32]).unwrap();
 
         let (out_other, _, memo_key_other) =
             derive_stealth_output_with_memo_key(&bystander_meta, &[0x33; 32]).unwrap();
-        let enc_memo_other = seal_stealth_memo(&memo_key_other, "unrelated payment");
+        let enc_memo_other = seal_stealth_memo_v2(&memo_key_other, "unrelated payment");
 
         let announced = vec![
             (

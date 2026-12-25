@@ -44,6 +44,7 @@
 //! - `TG-06`: Live-daemon `OmrParams::PRODUCTION` chunked `SubmitOmrHintChunk` (`XOMRK2`) upload
 //!   and `FetchOmrDigestChunk` query end-to-end!
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;

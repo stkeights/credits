@@ -60,7 +60,9 @@ use xcr_contracts::bundles::{
 };
 use xcr_contracts::cheques::DtnOfflineVoucher;
 use xcr_contracts::consensus_tx::opcodes;
-use xcr_contracts::credscript::{CredOp, CredScript, encode_witness_stack, sign_script_vault_lock};
+use xcr_contracts::credscript::{
+    CredOp, CredScript, sign_script_vault_lock, try_encode_witness_stack,
+};
 use xcr_contracts::cross_shard::{
     CrossShardReceipt, build_cross_shard_receipt_proof, compute_outbound_receipts_root,
 };
@@ -856,8 +858,8 @@ fn stableswap_covenants_slh_dsa_256s_and_compaction_roundtrip() {
 
     let spend_req = NodeRpcRequest::SpendScriptVault {
         vault_id: vid,
-        script_bytes: cov_script.to_bytes(),
-        witness_bytes: encode_witness_stack(&[]),
+        script_bytes: cov_script.try_to_bytes().unwrap(),
+        witness_bytes: try_encode_witness_stack(&[]).unwrap(),
         payouts: vec![(bob.address(), full_payout)],
     };
     // Out-of-range oracle price rejected!
@@ -1959,7 +1961,9 @@ fn run_post_seal_hygiene_archives_root_only_compacts_retired_eras_and_survives_r
     );
     assert!(ledger.epoch_mutated_keys.is_empty());
     assert_ne!(report.epoch_state_diff_root, Hash32::ZERO);
-    assert_eq!(report.finalized_txs_pruned, 1);
+    // `finalized_tx_order` is consensus-committed in `state_tree` (`S-01`) and pruned during
+    // deterministic daily settlement (`DA-P3-3`), never in local post-seal hygiene (`EX-05`).
+    assert_eq!(report.finalized_txs_pruned, 0);
     assert!(report.compacted_wal_records.is_some());
     assert!(ledger.accounts.contains_key(&active_kp.address()));
 

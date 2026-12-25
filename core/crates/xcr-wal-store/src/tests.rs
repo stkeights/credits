@@ -793,8 +793,24 @@ fn closed_htlcs_book_orders_and_group_pledges_prune_with_identical_state_root() 
         })
         .unwrap();
 
-    // Add 1 settled HTLC, 1 closed DEX order, 1 open DEX order, and 1 finalized GroupPledge:
+    // Add 1 settled HTLC (opened first, then settled), 1 closed DEX order, 1 open DEX order, and 1 finalized GroupPledge:
     let h_id = Hash32::from_bytes([0x11; 32]);
+    ledger
+        .append(WalRecord::UpsertHtlc {
+            htlc: StoredHtlc {
+                escrow_id: h_id,
+                sender: addr,
+                recipient: addr,
+                amount: Amount::from_credits(5).unwrap(),
+                hashlock: Hash32::from_bytes([0x22; 32]),
+                expiry_unix: 1_000,
+                status: 0,
+                revealed_preimage: None,
+            },
+            account_updates: Vec::new(),
+            fee_burned: Amount::ZERO,
+        })
+        .unwrap();
     ledger
         .append(WalRecord::UpsertHtlc {
             htlc: StoredHtlc {

@@ -47,6 +47,7 @@
 //!    catches up via `SyncRequest`/`SyncResponse`, verifies all PoNC shares + finalized commits into
 //!    its own `credit.wal`, and reaches the **bit-identical 32-byte `state_merkle_root`** as Peers 1–3!
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

@@ -768,8 +768,10 @@ impl SealChainStore {
             Ok(raw) => match decode_sealed_state_roots(&raw) {
                 Some(loaded) => loaded,
                 None => {
-                    eprintln!(
-                        "[seal_chain] discarding corrupted/checksum-mismatched sealed_state_roots.bin"
+                    crate::logging::log_event(
+                        crate::logging::LogLevel::Error,
+                        "seal_chain",
+                        "discarding corrupted/checksum-mismatched sealed_state_roots.bin",
                     );
                     ssr_dirty = true;
                     BTreeMap::new()
@@ -842,7 +844,11 @@ impl SealChainStore {
         }
         let encoded = encode_sealed_state_roots(&self.sealed_state_roots);
         if let Err(err) = xcr_durable_fs::replace_file_durably(&path, &encoded) {
-            eprintln!("[seal_chain] failed to persist sealed_state_roots.bin: {err}");
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "seal_chain",
+                &format!("failed to persist sealed_state_roots.bin: {err}"),
+            );
         }
     }
 
@@ -1760,7 +1766,11 @@ impl SealChainStore {
         if pruned_any {
             self.bound_validator_bundles();
             if let Err(err) = self.persist_bundles() {
-                eprintln!("[seal_chain] failed to persist validator bundles after prune: {err}");
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "seal_chain",
+                    &format!("failed to persist validator bundles after prune: {err}"),
+                );
             }
         }
     }
@@ -1840,12 +1850,20 @@ impl SealChainStore {
             return;
         }
         if let Err(err) = self.store_bundles_batch(&[(address, bundle.clone())]) {
-            eprintln!("[seal_chain] failed to store learned validator bundle: {err}");
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "seal_chain",
+                &format!("failed to store learned validator bundle: {err}"),
+            );
             return;
         }
         self.bound_validator_bundles();
         if let Err(err) = self.persist_bundles() {
-            eprintln!("[seal_chain] failed to persist learned validator bundle: {err}");
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "seal_chain",
+                &format!("failed to persist learned validator bundle: {err}"),
+            );
         }
     }
 

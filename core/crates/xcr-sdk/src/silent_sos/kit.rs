@@ -169,15 +169,15 @@ impl SosKit {
         })
     }
 
-    /// Seals the kit with `seed` (the decoy wallet's) as exactly [`SOS_KIT_FILE_LEN`] bytes,
-    /// whatever it holds. `entropy` must be fresh random bytes.
-    pub fn seal(&self, seed: &[u8; 32], entropy: [u8; 32]) -> Vec<u8> {
+    /// Seals the kit with `seed` (the decoy wallet's) as exactly [`SOS_KIT_FILE_LEN`] bytes
+    /// under V2 XChaCha20-Poly1305 (`AUD-04`). `entropy` must be fresh random bytes.
+    pub fn seal(&self, seed: &[u8; 32], entropy: [u8; 32]) -> Result<Vec<u8>, SosError> {
         let mut plain = self.encode();
-        let out = proto::try_seal_sos_kit_bytes(seed, &plain, entropy)
-            .expect("SosKit with <= MAX_SOS_GUARDIANS fits inside SOS_KIT_FILE_LEN");
+        let out = proto::try_seal_sos_kit_bytes_v2(seed, &plain, entropy);
         xcr_secrets::wipe_vec(&mut plain);
+        let out = out.ok_or(SosError::Malformed)?;
         debug_assert_eq!(out.len(), SOS_KIT_FILE_LEN);
-        out
+        Ok(out)
     }
 
     /// Opens a kit file with `seed`. `None` for a wrong-sized file, random cover bytes, another

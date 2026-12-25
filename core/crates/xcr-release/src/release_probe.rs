@@ -1804,7 +1804,13 @@ fn build_files() -> Result<(), String> {
     )?;
     let mut unaligned = signed.clone();
     let entry = 0x80 + 24 + 112 + 4 * 8;
-    let offset = u32::from_le_bytes(unaligned[entry..entry + 4].try_into().unwrap());
+    let offset_bytes: [u8; 4] = unaligned
+        .get(entry..entry + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| {
+            "xcr-release.build_hash unaligned certificate entry out of bounds".to_owned()
+        })?;
+    let offset = u32::from_le_bytes(offset_bytes);
     unaligned[entry..entry + 4].copy_from_slice(&(offset | 1).to_le_bytes());
     decision(
         "xcr-release.build_hash a certificate that is not 8-byte aligned was stripped",

@@ -35,6 +35,7 @@
 //! Claims about the workspace itself: no third-party crates, how many crates there are, and which
 //! of them may use `unsafe` code, and how its files and crates are named.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::fs;
 use std::path::{Path, PathBuf};
 

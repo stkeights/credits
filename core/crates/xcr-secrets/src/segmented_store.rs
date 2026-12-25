@@ -62,10 +62,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use xcr_crypto::custody_codecs::sidecars::{
-    self as proto_sidecars, SEGMENT_FRAME_OVERHEAD, SEGMENT_HEADER_LEN, SegmentHeaderRecord,
-    SegmentIndexRecord, SegmentMetaRecord,
+    self as proto_sidecars, RECORD_FRAME_V2, SEGMENT_FRAME_OVERHEAD, SEGMENT_FRAME_V2_OVERHEAD,
+    SEGMENT_HEADER_LEN, SegmentHeaderRecord, SegmentIndexRecord, SegmentMetaRecord,
 };
-use xcr_crypto::{ct_eq_slice, domain_hash};
+use xcr_crypto::{domain_hash, os_random_32};
 
 pub use xcr_crypto::custody_codecs::sidecars::{
     DEFAULT_SEGMENTED_STORE_DOMAIN, SEGMENT_HEADER_MAGIC, SEGMENT_INDEX_MAGIC,
@@ -209,7 +209,7 @@ impl SegmentedStoreConfig {
     #[inline]
     pub fn max_record_bytes(&self) -> usize {
         self.clamped_max_segment_bytes()
-            .saturating_sub(SEGMENT_HEADER_LEN + SEGMENT_FRAME_OVERHEAD)
+            .saturating_sub(SEGMENT_HEADER_LEN + SEGMENT_FRAME_V2_OVERHEAD)
     }
 }
 
@@ -253,31 +253,6 @@ fn decode_and_verify_segment_header(
     })
 }
 
-fn derive_record_nonce(
-    key: &ZeroizingSeed,
-    domain: &str,
-    segment_id: u64,
-    record_seq: u64,
-) -> [u8; 12] {
-    let mut digest = domain_hash(
-        "XCR.ENC_SEG_LOG.NONCE.V1",
-        &[
-            key.as_bytes(),
-            domain.as_bytes(),
-            &segment_id.to_le_bytes(),
-            &record_seq.to_le_bytes(),
-        ],
-    )
-    .0;
-    let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&digest[..12]);
-    wipe_bytes(&mut digest);
-    if ct_eq_slice(&nonce, &[0u8; 12]) {
-        nonce[0] = 1;
-    }
-    nonce
-}
-
 fn encode_frame(
     key: Option<&ZeroizingSeed>,
     domain: &str,
@@ -285,24 +260,46 @@ fn encode_frame(
     record_seq: u64,
     payload: &[u8],
 ) -> io::Result<Vec<u8>> {
-    let mut nonce_opt = key.map(|k| derive_record_nonce(k, domain, segment_id, record_seq));
-    let frame = proto_sidecars::try_encode_segment_frame(
-        key.map(ZeroizingSeed::as_bytes),
-        domain,
-        segment_id,
-        record_seq,
-        payload,
-        nonce_opt,
-    );
-    if let Some(ref mut n) = nonce_opt {
-        wipe_bytes(n);
-    }
+    let frame = if let Some(k) = key {
+        let mut os_entropy = os_random_32();
+        let mut nonce = proto_sidecars::derive_segment_record_nonce_v2(
+            k.as_bytes(),
+            domain,
+            segment_id,
+            record_seq,
+            &os_entropy,
+        );
+        wipe_bytes(&mut os_entropy);
+        let out = proto_sidecars::try_encode_segment_frame_v2(
+            Some(k.as_bytes()),
+            domain,
+            segment_id,
+            record_seq,
+            payload,
+            Some(nonce),
+        );
+        wipe_bytes(&mut nonce);
+        out
+    } else {
+        proto_sidecars::try_encode_segment_frame(
+            None, domain, segment_id, record_seq, payload, None,
+        )
+    };
     frame.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "record payload exceeds u32 length or invalid AEAD frame parameters",
         )
     })
+}
+
+#[inline]
+fn frame_overhead_for_flags(flags: u8) -> usize {
+    if flags == RECORD_FRAME_V2 {
+        SEGMENT_FRAME_V2_OVERHEAD
+    } else {
+        SEGMENT_FRAME_OVERHEAD
+    }
 }
 
 fn decode_and_verify_frame(
@@ -680,35 +677,88 @@ impl SegmentedOwnerOnlyStore {
         let (mut active_seg_id, mut active_path, mut active_size, mut next_seq, mut active_file) =
             if let Some(last_meta) = manifest.segments.last().copied() {
                 let last_path = segment_path_for(&self.base_path, last_meta.segment_id);
-                let (size, seq) =
+                let (size, seq, truncated) =
                     self.inspect_active_tail_o1_locked(last_meta.segment_id, &last_path)?;
-                let mut f = open_private_file_rw(&last_path)?;
-                f.seek(SeekFrom::Start(size))?;
-                (last_meta.segment_id, last_path, size, seq, f)
+                let seq = seq.max(manifest.next_seq);
+                if truncated {
+                    let (closed_meta, closed_next, _) =
+                        self.scan_segment_full_locked(last_meta.segment_id, &last_path, false)?;
+                    let seq = seq.max(closed_next);
+                    if let Some(last) = manifest.segments.last_mut() {
+                        *last = closed_meta;
+                    }
+                    let new_seg_id = self.next_fresh_segment_id_locked(&manifest, seq)?;
+                    let new_path = segment_path_for(&self.base_path, new_seg_id);
+                    let header = encode_segment_header(
+                        self.aead_key.as_ref(),
+                        &self.config.domain,
+                        new_seg_id,
+                        seq,
+                    );
+                    write_owner_only_file(&new_path, &header)?;
+                    manifest.segments.push(SegmentMeta {
+                        segment_id: new_seg_id,
+                        first_seq: seq,
+                        record_count: 0,
+                        valid_bytes: SEGMENT_HEADER_LEN as u64,
+                    });
+                    manifest.next_seq = manifest.next_seq.max(seq);
+                    self.write_manifest_durably_locked(&manifest)?;
+                    let mut f = open_private_file_rw(&new_path)?;
+                    f.seek(SeekFrom::Start(SEGMENT_HEADER_LEN as u64))?;
+                    (new_seg_id, new_path, SEGMENT_HEADER_LEN as u64, seq, f)
+                } else {
+                    let mut f = open_private_file_rw(&last_path)?;
+                    f.seek(SeekFrom::Start(size))?;
+                    (last_meta.segment_id, last_path, size, seq, f)
+                }
             } else {
-                let seg_id = 0u64;
+                let start_seq = manifest.next_seq;
+                let max_disk_id = discover_segments(&self.base_path)?
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .max();
+                let seg_id = match max_disk_id {
+                    None if start_seq == 0 => 0u64,
+                    other => other
+                        .unwrap_or(0)
+                        .max(start_seq)
+                        .checked_add(1)
+                        .ok_or_else(|| {
+                            io::Error::other("segmented store segment_id space exhausted")
+                        })?,
+                };
                 let path = segment_path_for(&self.base_path, seg_id);
-                let header =
-                    encode_segment_header(self.aead_key.as_ref(), &self.config.domain, seg_id, 0);
+                let header = encode_segment_header(
+                    self.aead_key.as_ref(),
+                    &self.config.domain,
+                    seg_id,
+                    start_seq,
+                );
                 write_owner_only_file(&path, &header)?;
                 manifest.segments.push(SegmentMeta {
                     segment_id: seg_id,
-                    first_seq: 0,
+                    first_seq: start_seq,
                     record_count: 0,
                     valid_bytes: SEGMENT_HEADER_LEN as u64,
                 });
-                manifest.next_seq = 0;
+                manifest.next_seq = start_seq;
                 self.write_manifest_durably_locked(&manifest)?;
                 let mut f = open_private_file_rw(&path)?;
                 f.seek(SeekFrom::Start(SEGMENT_HEADER_LEN as u64))?;
-                (seg_id, path, SEGMENT_HEADER_LEN as u64, 0u64, f)
+                (seg_id, path, SEGMENT_HEADER_LEN as u64, start_seq, f)
             };
 
         let mut assigned = Vec::with_capacity(payloads.len());
         let max_seg_u64 = self.config.max_segment_bytes as u64;
+        let write_frame_overhead = if self.aead_key.is_some() {
+            SEGMENT_FRAME_V2_OVERHEAD
+        } else {
+            SEGMENT_FRAME_OVERHEAD
+        };
 
         for payload in payloads {
-            let frame_len = (SEGMENT_FRAME_OVERHEAD + payload.len()) as u64;
+            let frame_len = (write_frame_overhead + payload.len()) as u64;
             if active_size > SEGMENT_HEADER_LEN as u64
                 && active_size.saturating_add(frame_len) > max_seg_u64
             {
@@ -724,18 +774,7 @@ impl SegmentedOwnerOnlyStore {
                     *last = closed_meta;
                 }
 
-                let max_disk_id = discover_segments(&self.base_path)?
-                    .iter()
-                    .map(|(id, _)| *id)
-                    .max()
-                    .unwrap_or(active_seg_id);
-                let new_seg_id =
-                    active_seg_id
-                        .max(max_disk_id)
-                        .checked_add(1)
-                        .ok_or_else(|| {
-                            io::Error::other("segmented store segment_id space exhausted")
-                        })?;
+                let new_seg_id = self.next_fresh_segment_id_locked(&manifest, next_seq)?;
                 let new_path = segment_path_for(&self.base_path, new_seg_id);
                 let header = encode_segment_header(
                     self.aead_key.as_ref(),
@@ -754,7 +793,7 @@ impl SegmentedOwnerOnlyStore {
                     record_count: 0,
                     valid_bytes: SEGMENT_HEADER_LEN as u64,
                 });
-                manifest.next_seq = next_seq;
+                manifest.next_seq = manifest.next_seq.max(next_seq);
                 self.write_manifest_durably_locked(&manifest)?;
 
                 let mut f = open_private_file_rw(&new_path)?;
@@ -843,7 +882,7 @@ impl SegmentedOwnerOnlyStore {
         for (idx_from_start, &(seg_id, ref path)) in segments.iter().enumerate().rev() {
             let is_last = idx_from_start + 1 == segments.len();
             let valid_len = if is_last {
-                let (valid, _) = self.inspect_active_tail_o1_locked(seg_id, path)?;
+                let (valid, _, _) = self.inspect_active_tail_o1_locked(seg_id, path)?;
                 valid
             } else {
                 open_private_file_ro(path)?.metadata()?.len()
@@ -863,7 +902,7 @@ impl SegmentedOwnerOnlyStore {
                 f.read_exact(&mut len_buf)?;
                 let frame_len = u32::from_le_bytes(len_buf) as u64;
                 if frame_len < SEGMENT_FRAME_OVERHEAD as u64
-                    || frame_len > (SEGMENT_FRAME_OVERHEAD + self.max_record_bytes()) as u64
+                    || frame_len > (SEGMENT_FRAME_V2_OVERHEAD + self.max_record_bytes()) as u64
                     || pos < (SEGMENT_HEADER_LEN as u64) + frame_len
                 {
                     return Err(io::Error::new(
@@ -912,7 +951,7 @@ impl SegmentedOwnerOnlyStore {
         for (idx_from_start, &(seg_id, ref path)) in segments.iter().enumerate().rev() {
             let is_last = idx_from_start + 1 == segments.len();
             let valid_len = if is_last {
-                let (valid, _) = self.inspect_active_tail_o1_locked(seg_id, path)?;
+                let (valid, _, _) = self.inspect_active_tail_o1_locked(seg_id, path)?;
                 valid
             } else {
                 open_private_file_ro(path)?.metadata()?.len()
@@ -932,7 +971,7 @@ impl SegmentedOwnerOnlyStore {
                 f.read_exact(&mut len_buf)?;
                 let frame_len = u32::from_le_bytes(len_buf) as u64;
                 if frame_len < SEGMENT_FRAME_OVERHEAD as u64
-                    || frame_len > (SEGMENT_FRAME_OVERHEAD + self.max_record_bytes()) as u64
+                    || frame_len > (SEGMENT_FRAME_V2_OVERHEAD + self.max_record_bytes()) as u64
                     || pos < (SEGMENT_HEADER_LEN as u64) + frame_len
                 {
                     return Err(io::Error::new(
@@ -996,13 +1035,17 @@ impl SegmentedOwnerOnlyStore {
         if old_segments.is_empty() {
             return Ok(0);
         }
-        if self.load_authoritative_manifest_locked()?.is_none() {
-            let _ = self.rebuild_and_write_index_locked()?;
-        }
+        let prev_manifest = match self.load_authoritative_manifest_locked()? {
+            Some(m) => m,
+            None => self.rebuild_and_write_index_locked()?,
+        };
 
-        let prev_next_seq = self.resolve_next_seq_o1_locked()?;
+        let prev_next_seq = self
+            .resolve_next_seq_o1_locked()?
+            .max(prev_manifest.next_seq);
 
-        // Strictly non-overlapping segment IDs above every existing segment ID on disk.
+        // Strictly non-overlapping segment IDs above every live segment ID, disk segment ID, and
+        // monotonic `index.next_seq` (`AUD-02`).
         let max_live_id = old_segments.iter().map(|(id, _)| *id).max().unwrap_or(0);
         let max_disk_id = discover_segments(&self.base_path)?
             .iter()
@@ -1011,11 +1054,17 @@ impl SegmentedOwnerOnlyStore {
             .unwrap_or(0);
         let first_new_seg_id = max_live_id
             .max(max_disk_id)
+            .max(prev_next_seq)
             .checked_add(1)
             .ok_or_else(|| io::Error::other("segmented store segment_id space exhausted"))?;
         let mut cur_seg_id = first_new_seg_id;
 
         let max_seg_u64 = self.config.max_segment_bytes as u64;
+        let write_frame_overhead = if self.aead_key.is_some() {
+            SEGMENT_FRAME_V2_OVERHEAD
+        } else {
+            SEGMENT_FRAME_OVERHEAD
+        };
         let mut new_metas: Vec<SegmentMeta> = Vec::new();
         let mut new_paths: Vec<(u64, PathBuf)> = Vec::new();
         let mut kept_total = 0u64;
@@ -1053,7 +1102,7 @@ impl SegmentedOwnerOnlyStore {
                     if !keep(&rec) {
                         continue;
                     }
-                    let frame_len = (SEGMENT_FRAME_OVERHEAD + rec.payload.len()) as u64;
+                    let frame_len = (write_frame_overhead + rec.payload.len()) as u64;
                     let need_new_seg = cur_file.is_none()
                         || (cur_bytes > SEGMENT_HEADER_LEN as u64
                             && cur_bytes.saturating_add(frame_len) > max_seg_u64);
@@ -1093,7 +1142,11 @@ impl SegmentedOwnerOnlyStore {
                         rec.seq,
                         &rec.payload,
                     )?;
-                    let nf = cur_file.as_mut().expect("opened above");
+                    let Some(nf) = cur_file.as_mut() else {
+                        return Err(io::Error::other(
+                            "compaction target segment file not initialized",
+                        ));
+                    };
                     nf.write_all(&frame)?;
                     cur_bytes = cur_bytes.saturating_add(frame.len() as u64);
                     cur_records += 1;
@@ -1195,6 +1248,33 @@ impl SegmentedOwnerOnlyStore {
         Ok(kept_total)
     }
 
+    /// Derives a fresh `segment_id` strictly above `max_live_id.max(max_disk_id).max(index.next_seq)`
+    /// (`AUD-02`), guaranteeing that rollovers, compactions, and torn-tail recoveries never reuse
+    /// any previously assigned segment ID.
+    fn next_fresh_segment_id_locked(
+        &self,
+        manifest: &ParsedIndex,
+        next_seq: u64,
+    ) -> io::Result<u64> {
+        let max_live_id = manifest
+            .segments
+            .iter()
+            .map(|m| m.segment_id)
+            .max()
+            .unwrap_or(0);
+        let max_disk_id = discover_segments(&self.base_path)?
+            .iter()
+            .map(|(id, _)| *id)
+            .max()
+            .unwrap_or(0);
+        max_live_id
+            .max(max_disk_id)
+            .max(manifest.next_seq)
+            .max(next_seq)
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("segmented store segment_id space exhausted"))
+    }
+
     /// Atomically and durably commits the generation manifest (`.seg.idx`, `XCRSIX01`) via
     /// owner-only exclusive temporary write + `xcr_durable_fs::sync_file_strict` + atomic
     /// write-through replacement + parent directory sync.
@@ -1235,13 +1315,14 @@ impl SegmentedOwnerOnlyStore {
             return Ok(FrameRead::TornOrCorrupt);
         }
         f.seek(SeekFrom::Start(offset))?;
-        let mut hdr_len = [0u8; 4];
-        f.read_exact(&mut hdr_len)?;
-        let payload_len = u32::from_le_bytes(hdr_len) as usize;
+        let mut prefix = [0u8; 13];
+        f.read_exact(&mut prefix)?;
+        let payload_len = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize;
         if payload_len > self.max_record_bytes() {
             return Ok(FrameRead::TornOrCorrupt);
         }
-        let Some(frame_len) = SEGMENT_FRAME_OVERHEAD.checked_add(payload_len) else {
+        let overhead = frame_overhead_for_flags(prefix[12]);
+        let Some(frame_len) = overhead.checked_add(payload_len) else {
             return Ok(FrameRead::TornOrCorrupt);
         };
         let Some(next_offset) = offset.checked_add(frame_len as u64) else {
@@ -1251,8 +1332,8 @@ impl SegmentedOwnerOnlyStore {
             return Ok(FrameRead::TornOrCorrupt);
         }
         let mut frame_buf = vec![0u8; frame_len];
-        frame_buf[0..4].copy_from_slice(&hdr_len);
-        f.read_exact(&mut frame_buf[4..])?;
+        frame_buf[0..13].copy_from_slice(&prefix);
+        f.read_exact(&mut frame_buf[13..])?;
         match decode_and_verify_frame(
             &frame_buf,
             self.aead_key.as_ref(),
@@ -1336,13 +1417,17 @@ impl SegmentedOwnerOnlyStore {
 
     /// `O(1)` check of the active segment tail: verifies owner-only + segment header + last frame
     /// via its trailing length, falling back to full active-segment scan + truncation ONLY if the
-    /// tail is torn. Returns `(valid_bytes, next_seq)`.
-    fn inspect_active_tail_o1_locked(&self, seg_id: u64, path: &Path) -> io::Result<(u64, u64)> {
+    /// tail is torn. Returns `(valid_bytes, next_seq, truncated_torn_tail)`.
+    fn inspect_active_tail_o1_locked(
+        &self,
+        seg_id: u64,
+        path: &Path,
+    ) -> io::Result<(u64, u64, bool)> {
         let mut f = open_private_file_ro(path)?;
         let hdr = self.read_and_verify_header(&mut f, seg_id)?;
         let file_len = f.metadata()?.len();
         if file_len == SEGMENT_HEADER_LEN as u64 {
-            return Ok((file_len, hdr.first_seq));
+            return Ok((file_len, hdr.first_seq, false));
         }
         if file_len >= (SEGMENT_HEADER_LEN + SEGMENT_FRAME_OVERHEAD) as u64 {
             f.seek(SeekFrom::Start(file_len - 4))?;
@@ -1350,7 +1435,7 @@ impl SegmentedOwnerOnlyStore {
             if f.read_exact(&mut len_buf).is_ok() {
                 let frame_len = u32::from_le_bytes(len_buf) as u64;
                 if frame_len >= SEGMENT_FRAME_OVERHEAD as u64
-                    && frame_len <= (SEGMENT_FRAME_OVERHEAD + self.max_record_bytes()) as u64
+                    && frame_len <= (SEGMENT_FRAME_V2_OVERHEAD + self.max_record_bytes()) as u64
                     && file_len >= (SEGMENT_HEADER_LEN as u64) + frame_len
                 {
                     let start = file_len - frame_len;
@@ -1366,24 +1451,27 @@ impl SegmentedOwnerOnlyStore {
                         )
                         && rec.seq >= hdr.first_seq
                     {
-                        return Ok((file_len, rec.seq.saturating_add(1)));
+                        return Ok((file_len, rec.seq.saturating_add(1), false));
                     }
                 }
             }
         }
         drop(f);
         // Active segment has a torn tail: recover by scanning just this <= 4 MiB segment.
-        let (meta, next_seq, _) = self.scan_segment_full_locked(seg_id, path, true)?;
-        Ok((meta.valid_bytes, next_seq))
+        let (meta, next_seq, torn) = self.scan_segment_full_locked(seg_id, path, true)?;
+        Ok((meta.valid_bytes, next_seq, torn > 0))
     }
 
     fn resolve_next_seq_o1_locked(&self) -> io::Result<u64> {
+        let manifest_next_seq = self
+            .load_authoritative_manifest_locked()?
+            .map_or(0, |m| m.next_seq);
         let segments = self.resolve_live_segments_locked()?;
         let Some((last_id, last_path)) = segments.last() else {
-            return Ok(0);
+            return Ok(manifest_next_seq);
         };
-        let (_, next_seq) = self.inspect_active_tail_o1_locked(*last_id, last_path)?;
-        Ok(next_seq)
+        let (_, next_seq, _) = self.inspect_active_tail_o1_locked(*last_id, last_path)?;
+        Ok(next_seq.max(manifest_next_seq))
     }
 
     /// Read-only segment sequence-bounds scan (never truncates or mutates disk). Verifies the
@@ -1507,7 +1595,7 @@ impl SegmentedOwnerOnlyStore {
         let manifest_opt = self.load_authoritative_manifest_locked()?;
         let disk_segments = discover_segments(&self.base_path)?;
 
-        if let Some(manifest) = manifest_opt {
+        if let Some(mut manifest) = manifest_opt {
             // Verify EVERY segment committed in the active generation manifest BEFORE sweeping any
             // unreferenced segment files on disk.
             for meta in &manifest.segments {
@@ -1515,10 +1603,36 @@ impl SegmentedOwnerOnlyStore {
                 let mut f = open_private_file_ro(&path)?;
                 let _ = self.read_and_verify_header(&mut f, meta.segment_id)?;
             }
-            let torn = if let Some(last_meta) = manifest.segments.last() {
+            let torn = if let Some(last_meta) = manifest.segments.last().copied() {
                 let last_path = segment_path_for(&self.base_path, last_meta.segment_id);
-                let (_, _, torn) =
+                let (closed_meta, seg_next, torn) =
                     self.scan_segment_full_locked(last_meta.segment_id, &last_path, true)?;
+                if torn > 0 {
+                    // AUD-02: whenever a torn tail is truncated, force segment rollover to a fresh
+                    // segment ID and durably persist the updated manifest BEFORE any subsequent
+                    // write so a truncated segment can never receive a replacement record.
+                    let next_seq = manifest.next_seq.max(seg_next);
+                    if let Some(last) = manifest.segments.last_mut() {
+                        *last = closed_meta;
+                    }
+                    let new_seg_id = self.next_fresh_segment_id_locked(&manifest, next_seq)?;
+                    let new_path = segment_path_for(&self.base_path, new_seg_id);
+                    let header = encode_segment_header(
+                        self.aead_key.as_ref(),
+                        &self.config.domain,
+                        new_seg_id,
+                        next_seq,
+                    );
+                    write_owner_only_file(&new_path, &header)?;
+                    manifest.segments.push(SegmentMeta {
+                        segment_id: new_seg_id,
+                        first_seq: next_seq,
+                        record_count: 0,
+                        valid_bytes: SEGMENT_HEADER_LEN as u64,
+                    });
+                    manifest.next_seq = next_seq;
+                    self.write_manifest_durably_locked(&manifest)?;
+                }
                 torn
             } else {
                 0
@@ -1564,18 +1678,39 @@ impl SegmentedOwnerOnlyStore {
             }
             metas.push(meta);
         }
-        let idx = ParsedIndex {
+        let mut idx = ParsedIndex {
             next_seq,
             segments: metas,
         };
+        if last_torn > 0 {
+            // AUD-02: force rollover to a fresh segment after truncating a torn tail.
+            let new_seg_id = self.next_fresh_segment_id_locked(&idx, next_seq)?;
+            let new_path = segment_path_for(&self.base_path, new_seg_id);
+            let header = encode_segment_header(
+                self.aead_key.as_ref(),
+                &self.config.domain,
+                new_seg_id,
+                next_seq,
+            );
+            write_owner_only_file(&new_path, &header)?;
+            idx.segments.push(SegmentMeta {
+                segment_id: new_seg_id,
+                first_seq: next_seq,
+                record_count: 0,
+                valid_bytes: SEGMENT_HEADER_LEN as u64,
+            });
+        }
         self.write_manifest_durably_locked(&idx)?;
         Ok(last_torn)
     }
 
     fn rebuild_and_write_index_locked(&self) -> io::Result<ParsedIndex> {
+        let prev_next_seq = self
+            .load_authoritative_manifest_locked()?
+            .map_or(0, |m| m.next_seq);
         let segments = self.resolve_live_segments_locked()?;
         let mut metas = Vec::with_capacity(segments.len());
-        let mut next_seq = 0u64;
+        let mut next_seq = prev_next_seq;
         for (i, &(seg_id, ref path)) in segments.iter().enumerate() {
             let is_last = i + 1 == segments.len();
             let (meta, seg_next, _) = self.scan_segment_full_locked(seg_id, path, is_last)?;
@@ -1591,14 +1726,15 @@ impl SegmentedOwnerOnlyStore {
     }
 
     fn load_or_rebuild_index_locked(&self) -> io::Result<ParsedIndex> {
+        let prev_manifest = self.load_authoritative_manifest_locked()?;
         let segments = self.resolve_live_segments_locked()?;
         if segments.is_empty() {
             return Ok(ParsedIndex {
-                next_seq: 0,
+                next_seq: prev_manifest.map_or(0, |m| m.next_seq),
                 segments: Vec::new(),
             });
         }
-        if let Some(parsed) = self.load_authoritative_manifest_locked()?
+        if let Some(parsed) = prev_manifest
             && parsed.segments.len() == segments.len()
         {
             let mut exact = true;
@@ -1690,7 +1826,7 @@ impl Iterator for SegmentedRecordIter {
             }
 
             let is_last_segment = self.seg_cursor == self.segments.len();
-            let f = self.current_file.as_mut().expect("opened above");
+            let f = self.current_file.as_mut()?;
             if self
                 .current_offset
                 .saturating_add(SEGMENT_FRAME_OVERHEAD as u64)
@@ -1709,13 +1845,15 @@ impl Iterator for SegmentedRecordIter {
                 self.current_file = None;
                 return Some(Err(e));
             }
-            let mut len_buf = [0u8; 4];
-            if let Err(e) = f.read_exact(&mut len_buf) {
+            let mut prefix = [0u8; 13];
+            if let Err(e) = f.read_exact(&mut prefix) {
                 self.current_file = None;
                 return Some(Err(e));
             }
-            let payload_len = u32::from_le_bytes(len_buf) as usize;
-            let frame_len = match SEGMENT_FRAME_OVERHEAD.checked_add(payload_len) {
+            let payload_len =
+                u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize;
+            let overhead = frame_overhead_for_flags(prefix[12]);
+            let frame_len = match overhead.checked_add(payload_len) {
                 Some(n) if payload_len <= self.max_record_bytes => n,
                 _ => {
                     self.current_file = None;
@@ -1742,8 +1880,8 @@ impl Iterator for SegmentedRecordIter {
                 }
             };
             let mut frame_buf = vec![0u8; frame_len];
-            frame_buf[0..4].copy_from_slice(&len_buf);
-            if let Err(e) = f.read_exact(&mut frame_buf[4..]) {
+            frame_buf[0..13].copy_from_slice(&prefix);
+            if let Err(e) = f.read_exact(&mut frame_buf[13..]) {
                 self.current_file = None;
                 return Some(Err(e));
             }
@@ -2390,24 +2528,35 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_frames_use_deterministic_monotonic_nonces_and_read_legacy_random_frames() {
+    fn encrypted_frames_use_v2_hedged_nonces_and_read_legacy_v1_frames() {
         let key = ZeroizingSeed::new([0x7Au8; 32]);
-        let domain = "XCR.TEST.DET_NONCE.V1";
+        let domain = "XCR.TEST.HEDGED_NONCE.V2";
         let f0a = encode_frame(Some(&key), domain, 0, 0, b"payload-a").unwrap();
         let f0b = encode_frame(Some(&key), domain, 0, 0, b"payload-a").unwrap();
         let f1 = encode_frame(Some(&key), domain, 0, 1, b"payload-a").unwrap();
         let f_seg1 = encode_frame(Some(&key), domain, 1, 0, b"payload-a").unwrap();
-        assert_eq!(
-            f0a, f0b,
-            "same (key, domain, seg, seq) must be deterministic"
-        );
-        assert_ne!(f0a, f1, "distinct record_seq must derive distinct nonce");
+        assert_eq!(f0a[12], RECORD_FRAME_V2);
         assert_ne!(
-            f0a, f_seg1,
-            "distinct segment_id must derive distinct nonce"
+            f0a[16..40],
+            f0b[16..40],
+            "fresh OS entropy must produce distinct 24-byte hedged nonces even for identical tuples"
+        );
+        assert_ne!(f0a[16..40], f1[16..40]);
+        assert_ne!(f0a[16..40], f_seg1[16..40]);
+        assert_eq!(
+            decode_and_verify_frame(&f0a, Some(&key), domain, 0, 1024)
+                .unwrap()
+                .payload,
+            b"payload-a"
+        );
+        assert_eq!(
+            decode_and_verify_frame(&f0b, Some(&key), domain, 0, 1024)
+                .unwrap()
+                .payload,
+            b"payload-a"
         );
 
-        // Frames previously encoded with an arbitrary non-zero random nonce must still decode!
+        // Legacy V1 ChaCha20-Poly1305 frames must remain readable for backward compatibility.
         let legacy_nonce = [0x13u8; 12];
         let legacy_frame = proto_sidecars::try_encode_segment_frame(
             Some(key.as_bytes()),
@@ -2421,5 +2570,112 @@ mod tests {
         let decoded = decode_and_verify_frame(&legacy_frame, Some(&key), domain, 0, 1024).unwrap();
         assert_eq!(decoded.seq, 0);
         assert_eq!(decoded.payload, b"legacy-payload");
+    }
+
+    #[test]
+    fn compact_all_then_append_never_reuses_segment_or_nonce() {
+        let dir = scratch("compact_all_no_reuse");
+        let base = dir.join("wallet.log");
+        let seed = [0x51u8; 32];
+        let domain = "XCR.TEST.COMPACT_ALL.V2";
+
+        let log =
+            EncryptedSegmentedLog::open_with_segment_cap(&base, &seed, domain, 8 * 1024).unwrap();
+        for i in 0u64..10 {
+            assert_eq!(log.append(format!("before-{i}").as_bytes()).unwrap(), i);
+        }
+        let segs_before = log.store().segment_metas().unwrap();
+        let max_seg_before = segs_before.iter().map(|m| m.segment_id).max().unwrap();
+        let first_seg_bytes = fs::read(segment_path_for(&base, segs_before[0].segment_id)).unwrap();
+        let first_nonce =
+            first_seg_bytes[SEGMENT_HEADER_LEN + 16..SEGMENT_HEADER_LEN + 40].to_vec();
+
+        // Compact dropping ALL records (`compact_with_filter(|_| false)`):
+        assert_eq!(log.compact_with_filter(|_| false).unwrap(), 0);
+        assert_eq!(log.total_records().unwrap(), 0);
+        assert_eq!(log.store().next_seq().unwrap(), 10);
+
+        let metas_after_compact = log.store().segment_metas().unwrap();
+        assert_eq!(metas_after_compact.len(), 1);
+        assert!(
+            metas_after_compact[0].segment_id > max_seg_before.max(10),
+            "new segment_id ({}) must exceed max(max_live, max_disk, next_seq)",
+            metas_after_compact[0].segment_id
+        );
+
+        // Append after full compaction continues strictly at seq 10 on the fresh segment with a
+        // fresh V2 24-byte nonce:
+        let seq10 = log.append(b"after-compact-all").unwrap();
+        assert_eq!(seq10, 10);
+        let new_seg_bytes =
+            fs::read(segment_path_for(&base, metas_after_compact[0].segment_id)).unwrap();
+        let new_nonce = new_seg_bytes[SEGMENT_HEADER_LEN + 16..SEGMENT_HEADER_LEN + 40].to_vec();
+        assert_ne!(first_nonce, new_nonce);
+
+        // Re-open from disk and confirm `next_seq` and the record persist cleanly:
+        drop(log);
+        let reopened =
+            EncryptedSegmentedLog::open_with_segment_cap(&base, &seed, domain, 8 * 1024).unwrap();
+        assert_eq!(reopened.store().next_seq().unwrap(), 11);
+        let all = reopened.store().read_all().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].seq, 10);
+        assert_eq!(all[0].payload, b"after-compact-all");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn torn_tail_truncate_rolls_to_fresh_segment() {
+        let dir = scratch("torn_tail_rollover");
+        let base = dir.join("torn.log");
+        let seed = [0x63u8; 32];
+        let domain = "XCR.TEST.TORN_ROLLOVER.V2";
+
+        let log =
+            EncryptedSegmentedLog::open_with_segment_cap(&base, &seed, domain, 8 * 1024).unwrap();
+        for i in 0u64..5 {
+            assert_eq!(log.append(format!("msg-{i}").as_bytes()).unwrap(), i);
+        }
+        let segs_before = log.store().segment_metas().unwrap();
+        assert_eq!(segs_before.len(), 1);
+        let old_seg_id = segs_before[0].segment_id;
+        let old_seg_path = segment_path_for(&base, old_seg_id);
+        let good_len = fs::metadata(&old_seg_path).unwrap().len();
+        drop(log);
+
+        // Simulate a crash leaving 29 torn trailing bytes on the active segment:
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&old_seg_path)
+                .unwrap();
+            f.write_all(&[0xAB; 29]).unwrap();
+            f.sync_all().unwrap();
+        }
+        assert_eq!(fs::metadata(&old_seg_path).unwrap().len(), good_len + 29);
+
+        // Re-open truncates the 29 torn bytes AND forces rollover to a fresh segment_id:
+        let reopened =
+            EncryptedSegmentedLog::open_with_segment_cap(&base, &seed, domain, 8 * 1024).unwrap();
+        assert_eq!(fs::metadata(&old_seg_path).unwrap().len(), good_len);
+        let segs_after = reopened.store().segment_metas().unwrap();
+        assert_eq!(segs_after.len(), 2);
+        let fresh_seg_id = segs_after[1].segment_id;
+        assert!(
+            fresh_seg_id > old_seg_id.max(5),
+            "torn-tail recovery must roll over to fresh segment_id > max(old_seg_id, next_seq)"
+        );
+
+        // Next append lands in the fresh segment rather than rewriting the truncated segment:
+        let seq5 = reopened.append(b"after-torn-recovery").unwrap();
+        assert_eq!(seq5, 5);
+        assert_eq!(fs::metadata(&old_seg_path).unwrap().len(), good_len);
+        let tail = reopened.read_tail(1).unwrap();
+        assert_eq!(tail[0].seq, 5);
+        assert_eq!(tail[0].segment_id, fresh_seg_id);
+        assert_eq!(tail[0].payload, b"after-torn-recovery");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

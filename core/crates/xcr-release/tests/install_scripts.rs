@@ -35,6 +35,7 @@
 //! The install scripts pin the same release authority as the Rust code, so pinning the key in
 //! one place and not the other fails here.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::path::Path;
 
 use xcr_release::{

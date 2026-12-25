@@ -339,7 +339,7 @@ pub(super) fn pay_private(
         .ok_or("The recipient's private address has an invalid key.")?;
     xcr_sdk::wipe_bytes(&mut eph);
     xcr_sdk::wipe_bytes(&mut stealth_tweak);
-    let sealed_memo = seal_stealth_memo(&memo_key, note);
+    let sealed_memo = seal_stealth_memo_v2(&memo_key, note);
     xcr_sdk::wipe_bytes(&mut memo_key);
     let evidence = submit_private(seed, &output, sealed_memo, amount, node)?;
     crate::recipient_shield::remember_paid(seed, &shield_to).map_err(|e| e.to_string())?;
@@ -401,12 +401,18 @@ pub(super) fn submit_private(
         commitment,
         innocence_nullifier: None,
     };
-    let (id, sig) = xcr_sdk::sign_fast_transfer_agile(&crate::cli_chain(), &mut kp, &kind)
-        .map_err(|e| format!("Couldn't sign the payment: {e:?}"))?;
+    let expires_epoch = crate::cli_fast_transfer_expiry(node).map_err(|e| net_err(&e))?;
+    let signed_tx = xcr_sdk::sign_fast_transaction_agile(
+        &crate::cli_chain(),
+        &mut kp,
+        kind,
+        Some(expires_epoch),
+    )
+    .map_err(|e| format!("Couldn't sign the payment: {e:?}"))?;
     let resp = rpc_call(
         node,
         &NodeRpcRequest::SubmitBulletproofFastPay {
-            tx: Transaction::new(id, kind, sig),
+            tx: signed_tx,
             value_commitment: v_commit.to_bytes(),
             bulletproof_672: proof.to_bytes(),
         },

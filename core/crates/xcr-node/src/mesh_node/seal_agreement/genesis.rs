@@ -373,9 +373,13 @@ impl NodeState {
         }
         if self.in_genesis_convergence_window() && self.durability.seal_chain.last().is_some() {
             if self.start_catch_up_sync(src) {
-                eprintln!(
-                    "[seal] rival island seal heard during genesis convergence window (epoch {}); comparing physical PoNC work",
-                    self.consensus.active_epoch.0
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Warn,
+                    "seal",
+                    &format!(
+                        "rival island seal heard during genesis convergence window (epoch {}); comparing physical PoNC work",
+                        self.consensus.active_epoch.0
+                    ),
                 );
             }
             return;
@@ -391,8 +395,10 @@ impl NodeState {
             SealProof::Handover(handover) => handover.signers_in(&self.config.chain, &committee),
         };
         if !signers.is_empty() && self.start_catch_up_sync(src) {
-            eprintln!(
-                "[seal] members of this node's Epoch 1 committee signed seals that follow another Epoch 0; checking that chain"
+            crate::logging::log_event(
+                crate::logging::LogLevel::Warn,
+                "seal",
+                "members of this node's Epoch 1 committee signed seals that follow another Epoch 0; checking that chain",
             );
         }
     }

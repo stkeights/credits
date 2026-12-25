@@ -40,6 +40,7 @@
 //! duress PIN can show or the device holds says an SOS went out. A forged SOS, a replayed one
 //! and a stale one cancel nothing.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
@@ -68,7 +69,7 @@ use xcr_node::run_node_daemon;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_primitives::{Address, Amount, MIN_BASE_FEE_BITS};
 use xcr_sdk::silent_sos::{AlertState, SOS_FRESHNESS_SECS, SosMessage, SosReason};
-use xcr_sdk::{SOS_KIT_FILE_LEN, SOS_PACK_PREFIX};
+use xcr_sdk::{SOS_KIT_FILE_LEN, SOS_PACK_PREFIX_V2};
 
 const CHILD_DAEMON_ENV: &str = "XCR_TEST_SILENT_SOS_DAEMON_DATADIR";
 const PASSWORD: &str = "correct horse";
@@ -496,7 +497,7 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
     assert!(
         fs::read_to_string(&ana_pack)
             .unwrap()
-            .starts_with(SOS_PACK_PREFIX)
+            .starts_with(SOS_PACK_PREFIX_V2)
     );
     let ben_pack = ben.file("from_sam.txt");
     // Said outright, it is taken as given, and nothing is asked of the vault.
@@ -674,7 +675,12 @@ fn silent_sos_cancels_a_forced_withdrawal_and_leaves_no_trace() {
     // Two drills, two SOS, one ordinary: all alike.
     assert_eq!(shapes.len(), 5, "{shapes:?}");
     assert!(
-        shapes.iter().all(|s| *s == (SOS_CARRIER_AMOUNT, 92, 1_088)),
+        shapes.iter().all(|s| *s
+            == (
+                SOS_CARRIER_AMOUNT,
+                xcr_crypto::MAX_SEALED_STEALTH_MEMO_V2_BYTES,
+                1_088
+            )),
         "{shapes:?}"
     );
 

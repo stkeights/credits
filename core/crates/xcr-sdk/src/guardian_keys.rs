@@ -70,7 +70,8 @@ use std::path::{Path, PathBuf};
 
 use xcr_crypto::wallet_derivation::{
     GuardianKeyRecord, format_guardian_key_record, fresh_guardian_keypair,
-    parse_guardian_key_record, stateless_guardian_keypair_for_scheme,
+    parse_guardian_key_record, stateless_guardian_keypair, stateless_guardian_keypair_for_scheme,
+    stateless_guardian_slh_dsa_256s_keypair,
 };
 use xcr_crypto::{
     Keypair, OneTimeLeafStore, OneTimeSignError, PublicKey, Signature, SignatureScheme,
@@ -216,25 +217,23 @@ pub struct StatelessGuardianKey {
 impl StatelessGuardianKey {
     /// Derives a stateless hybrid (`HybridSchnorr25519MlDsa65`) guardian key for `generation`.
     pub fn derive(guardian_seed: &[u8; 32], owner: &Address, generation: u32) -> Self {
-        Self::derive_with_scheme(
-            SignatureScheme::HybridSchnorr25519MlDsa65,
-            guardian_seed,
-            owner,
+        let kp = stateless_guardian_keypair(guardian_seed, owner, generation);
+        Self {
             generation,
-        )
-        .expect("HybridSchnorr25519MlDsa65 is a supported stateless guardian scheme")
+            root: kp.public_key().merkle_root,
+            scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+        }
     }
 
     /// Derives a NIST Level-5 pure hash-based **`SLH-DSA-256s` (`0x07`)** stateless guardian key
     /// immune to both Shor's algorithm and lattice/Module-LWE breaks (`[S5-C4]`, `[S1-E04]`).
     pub fn derive_slh_dsa_256s(guardian_seed: &[u8; 32], owner: &Address, generation: u32) -> Self {
-        Self::derive_with_scheme(
-            SignatureScheme::SlhDsa256s,
-            guardian_seed,
-            owner,
+        let kp = stateless_guardian_slh_dsa_256s_keypair(guardian_seed, owner, generation);
+        Self {
             generation,
-        )
-        .expect("SlhDsa256s is a supported stateless guardian scheme")
+            root: kp.public_key().merkle_root,
+            scheme: SignatureScheme::SlhDsa256s,
+        }
     }
 
     /// Derives a stateless guardian key under an explicit stateless PQ [`SignatureScheme`]

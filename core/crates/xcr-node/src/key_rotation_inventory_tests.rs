@@ -115,6 +115,11 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "revival checks a never-rotated leaf; a rotated one is checked against its key record",
     ),
     (
+        "xcr-state/src/archival.rs",
+        "if leaf.public_key.to_address() != leaf.address {",
+        "revival replay checks the archived leaf's genesis address binding before resolving rotated active_pubkey from key_records",
+    ),
+    (
         "xcr-state-transition/src/key_rotation.rs",
         "if !new_pubkey.verify(id.as_bytes(), new_key_pop_sig) {",
         "verifies proof-of-possession on the replacement key itself, not current-account authorization",

@@ -1953,6 +1953,14 @@ mod tests {
                     continue;
                 };
                 let resp = match req {
+                    NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
+                        epoch: xcr_primitives::EpochId(0),
+                        circulating_supply: Amount::from_credits(1_000).unwrap(),
+                        total_burned: Amount::ZERO,
+                        finalized_tx_count: 0,
+                        state_root: Hash32::ZERO,
+                        validator_address: xcr_primitives::Address::ZERO,
+                    },
                     NodeRpcRequest::GetAccount { .. } => NodeRpcResponse::AccountInfo {
                         found: true,
                         balance: Amount::from_credits(100).unwrap(),

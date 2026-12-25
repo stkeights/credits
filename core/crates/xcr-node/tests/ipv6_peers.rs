@@ -41,6 +41,7 @@
 //! Hosts without IPv6 loopback skip the test, unless `XCR_REQUIRE_IPV6=1` (set in CI), where it
 //! fails instead.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;

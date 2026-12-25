@@ -596,8 +596,10 @@ pub fn cli_node_release_seed(
                 format!("unknown --target '{}'", target_override.trim()),
             )
         })?
-    } else if manifest.artifacts.len() == 1 {
-        *manifest.artifacts.keys().next().unwrap()
+    } else if manifest.artifacts.len() == 1
+        && let Some(&only_target) = manifest.artifacts.keys().next()
+    {
+        only_target
     } else {
         PlatformTarget::current().ok_or_else(|| {
             io::Error::new(

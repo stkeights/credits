@@ -797,12 +797,8 @@ impl KademliaQueryDriver {
         query.absorb_peers(returned_peers, self.local_address, self.require_public_ips);
         let outbound = query.dispatch_next(now);
         if outbound.is_empty() && query.is_converged() {
-            let done = self
-                .active
-                .remove(&query_id)
-                .expect("query exists")
-                .build_result(None);
-            return (Vec::new(), Some(done));
+            let done = self.active.remove(&query_id).map(|q| q.build_result(None));
+            return (Vec::new(), done);
         }
         (outbound, None)
     }
@@ -844,19 +840,14 @@ impl KademliaQueryDriver {
             let done = self
                 .active
                 .remove(&query_id)
-                .expect("query exists")
-                .build_result(Some(rec));
-            return (Vec::new(), Some(done));
+                .map(|q| q.build_result(Some(rec)));
+            return (Vec::new(), done);
         }
         query.absorb_peers(closer_peers, self.local_address, self.require_public_ips);
         let outbound = query.dispatch_next(now);
         if outbound.is_empty() && query.is_converged() {
-            let done = self
-                .active
-                .remove(&query_id)
-                .expect("query exists")
-                .build_result(None);
-            return (Vec::new(), Some(done));
+            let done = self.active.remove(&query_id).map(|q| q.build_result(None));
+            return (Vec::new(), done);
         }
         (outbound, None)
     }

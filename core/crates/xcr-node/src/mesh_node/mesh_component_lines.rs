@@ -43,7 +43,7 @@ pub(crate) fn mesh_component_lines() -> Result<Vec<String>, String> {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| format!("mesh probe folder: {e}"))?;
 
-    lines.push(alt_transports_line(&dir));
+    lines.push(alt_transports_line(&dir)?);
     lines.push(anchors_line());
     lines.push(bft_dag_ordering::release_probe_line());
     lines.push(client_rpc_line());
@@ -88,16 +88,16 @@ pub(crate) fn mesh_component_lines() -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
-fn alt_transports_line(dir: &Path) -> String {
+fn alt_transports_line(dir: &Path) -> Result<String, String> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 9_730));
     let mgr = AltTransportManager::load_for_node(dir, Address::from_bytes([0x11; 32]), addr)
-        .expect("empty dir alt transports");
-    format!(
+        .map_err(|e| format!("mesh.alt_transports: {e}"))?;
+    Ok(format!(
         "mesh.alt_transports has_alt={} pending={} delivered={}",
         mgr.has_alt_drivers(),
         mgr.pending_outbox_count(),
         mgr.delivered_bridge_count()
-    )
+    ))
 }
 
 fn anchors_line() -> String {
@@ -117,16 +117,21 @@ fn client_rpc_line() -> String {
 }
 
 fn commits_line(dir: &Path) -> Result<String, String> {
-    let mut tracker = CommitTracker::open(dir).unwrap();
+    let mut tracker = CommitTracker::open(dir).map_err(|e| format!("mesh.commits: {e}"))?;
     let missing = tracker.payment_day(EpochId(4));
     tracker.note_epoch_opened(EpochId(4), 1_700_000_000);
     let day = tracker.payment_day(EpochId(4));
-    if missing.is_some() || day != Some(1_700_000_000 / 86_400) {
+    let Some(day) = day else {
+        return Err(
+            "mesh.commits dated a payment before its seal, or dated it on the wrong day".to_owned(),
+        );
+    };
+    if missing.is_some() || day != 1_700_000_000 / 86_400 {
         return Err(
             "mesh.commits dated a payment before its seal, or dated it on the wrong day".to_owned(),
         );
     }
-    Ok(format!("mesh.commits missing=none day={}", day.unwrap()))
+    Ok(format!("mesh.commits missing=none day={day}"))
 }
 
 fn contract_ops_line() -> String {
@@ -428,18 +433,21 @@ fn seal_snapshot_line() -> String {
 fn side_log_line(dir: &Path) -> Result<String, String> {
     let path = dir.join("probe.side");
     fs::write(&path, b"BADMAGIC more").map_err(|e| e.to_string())?;
-    let (_log, bodies) = side_log::SideLog::open(path, *b"GOODMAG1", "XCR.RELEASE.SUITE").unwrap();
+    let (_log, bodies) = side_log::SideLog::open(path, *b"GOODMAG1", "XCR.RELEASE.SUITE")
+        .map_err(|e| format!("mesh.side_log: {e}"))?;
     if !bodies.is_empty() {
         return Err("mesh.side_log read records from a file with the wrong magic".to_owned());
     }
     let fresh = dir.join("probe-fresh.side");
     let (mut log, bodies) =
-        side_log::SideLog::open(fresh.clone(), *b"GOODMAG1", "XCR.RELEASE.SUITE").unwrap();
+        side_log::SideLog::open(fresh.clone(), *b"GOODMAG1", "XCR.RELEASE.SUITE")
+            .map_err(|e| format!("mesh.side_log: {e}"))?;
     if !bodies.is_empty() {
         return Err("mesh.side_log invented records".to_owned());
     }
     log.append(b"one");
-    let (_log, bodies) = side_log::SideLog::open(fresh, *b"GOODMAG1", "XCR.RELEASE.SUITE").unwrap();
+    let (_log, bodies) = side_log::SideLog::open(fresh, *b"GOODMAG1", "XCR.RELEASE.SUITE")
+        .map_err(|e| format!("mesh.side_log: {e}"))?;
     if bodies != vec![b"one".to_vec()] {
         return Err("mesh.side_log did not read back the record it wrote".to_owned());
     }

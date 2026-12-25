@@ -377,10 +377,14 @@ impl NodeState {
             .as_ref()
             .is_none_or(|d| d.epoch != epoch || d.canonical_commitment != canonical_commitment);
         if is_new {
-            eprintln!(
-                "[seal] state divergence detected at epoch {} ({}-bit canonical commitment differs from local state); halting seal votes and syncing canonical state",
-                epoch.0,
-                canonical_commitment.bit_width(),
+            crate::logging::log_event(
+                crate::logging::LogLevel::Warn,
+                "seal",
+                &format!(
+                    "state divergence detected at epoch {} ({}-bit canonical commitment differs from local state); halting seal votes and syncing canonical state",
+                    epoch.0,
+                    canonical_commitment.bit_width(),
+                ),
             );
             self.consensus.seal.state_diverged = Some(StateDivergence {
                 epoch,
@@ -445,9 +449,13 @@ impl NodeState {
             }
         }
         if div_elapsed_secs >= 10 {
-            eprintln!(
-                "[seal] still waiting for an eligible peer to heal epoch {} state divergence ({div_elapsed_secs}s elapsed)",
-                div_epoch.0
+            crate::logging::log_event(
+                crate::logging::LogLevel::Warn,
+                "seal",
+                &format!(
+                    "still waiting for an eligible peer to heal epoch {} state divergence ({div_elapsed_secs}s elapsed)",
+                    div_epoch.0
+                ),
             );
         }
     }

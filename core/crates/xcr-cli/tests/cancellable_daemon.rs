@@ -37,6 +37,7 @@
 //! send settling to the recipient, cancels racing settlement across the deadline, and a daemon
 //! restart with sends pending. Money is conserved in every case.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

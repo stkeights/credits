@@ -78,7 +78,11 @@ impl NodeState {
                     .pool_book
                     .begin_seal(self.consensus.active_epoch)
             {
-                eprintln!("[pool] could not save that the seal vote began ({e})");
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "pool",
+                    &format!("could not save that the seal vote began ({e})"),
+                );
                 return Err(e);
             }
             // H-5: Fail closed if `seal_votes.bin` exists but is corrupt/unreadable so this
@@ -482,7 +486,11 @@ impl<'a> SealCommitTx<'a> {
                 vt,
                 &kem_ct,
             ) {
-                eprintln!("[stealth] failed to append sealed stealth announcement: {err}");
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "stealth",
+                    &format!("failed to append sealed stealth announcement: {err}"),
+                );
             } else {
                 self.node.durability.stealth_disk_dirty = true;
                 appended_contract_stealth = true;
@@ -848,7 +856,11 @@ impl NodeState {
             &self.consensus.validator_bundles,
         );
         if let Err(e) = self.durability.save_epoch_state_sync(epoch_snap) {
-            eprintln!("[seal] could not durably flush epoch_state.bin: {e}");
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "seal",
+                &format!("could not durably flush epoch_state.bin: {e}"),
+            );
         }
         // Now safely run zero-reload streaming WAL compaction if due (`[CRIT-4]`, `[S2-CRIT-1]`,
         // `[C-26b]`): NEVER silently drop compaction errors! Defer while a `--shadow-replay`
@@ -860,9 +872,13 @@ impl NodeState {
         }
         if self.durability.pending_wal_compaction && !self.updater.swarm_updater.shadow_running() {
             if let Err(e) = self.durability.ledger.compact_checkpoint_streaming() {
-                eprintln!(
-                    "[seal] streaming WAL compaction failed after epoch {}: {e}",
-                    epoch.0
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "seal",
+                    &format!(
+                        "streaming WAL compaction failed after epoch {}: {e}",
+                        epoch.0
+                    ),
                 );
                 return Err(e);
             }
@@ -1041,9 +1057,13 @@ impl NodeState {
                         && let Some(member) =
                             evidence.verify(&self.config.chain, state.engine.committee())
                     {
-                        eprintln!(
-                            "[seal] committee member {member:?} signed two conflicting messages in epoch {}",
-                            self.consensus.active_epoch.0
+                        crate::logging::log_event(
+                            crate::logging::LogLevel::Error,
+                            "seal",
+                            &format!(
+                                "committee member {member:?} signed two conflicting messages in epoch {}",
+                                self.consensus.active_epoch.0
+                            ),
                         );
                     }
                 }

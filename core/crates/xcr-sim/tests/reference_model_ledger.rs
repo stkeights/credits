@@ -50,6 +50,7 @@
 //! - Periodic WAL flush, `compact_checkpoint()`, and drop/reopen crash-recovery parity, and
 //! - Periodic epoch seals (`RecordEpochSettlement` + `OpenSeal`) settling fees and advancing time.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
@@ -773,7 +774,7 @@ fn stateful_reference_model_matches_persistent_ledger_across_600_randomized_step
                     .expect("execute held create");
                 assert!(
                     exec.mutated,
-                    "step {step}: free transfer refused: {:?}",
+                    "step {step}: held payment refused: {:?}",
                     exec.response
                 );
                 assert!(matches!(

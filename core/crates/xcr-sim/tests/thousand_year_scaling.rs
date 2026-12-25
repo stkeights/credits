@@ -54,6 +54,7 @@
 //!    without `ChainFull`), `CompactSealedComputeWindow` reaching 85% across 1B virtual miners in
 //!    `< 2 MiB`, and defeating 0.16% slot-flood censorship.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 

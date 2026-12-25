@@ -315,7 +315,11 @@ fn crypto() -> Result<(), String> {
         return fail("xcr-bench-fuzz.crypto a replayed packet was accepted");
     }
     let mut torn = packet.clone();
-    *torn.last_mut().unwrap() ^= 1;
+    if let Some(last) = torn.last_mut() {
+        *last ^= 1;
+    } else {
+        return fail("xcr-bench-fuzz.crypto sealed packet was empty");
+    }
     if SessionCipher::new(session, [2; 32], [1; 32])
         .open(&torn)
         .is_some()

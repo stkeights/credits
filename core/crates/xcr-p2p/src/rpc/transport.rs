@@ -422,11 +422,10 @@ impl RpcTransport {
                 }
             }
 
-            let result = self.endpoints[ep_idx]
-                .channel
-                .as_mut()
-                .expect("channel initialized above")
-                .call_with_policy_and_observer(request, policy, observer);
+            let Some(channel) = self.endpoints[ep_idx].channel.as_mut() else {
+                continue;
+            };
+            let result = channel.call_with_policy_and_observer(request, policy, observer);
 
             match result {
                 Ok(resp) => {

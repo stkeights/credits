@@ -110,7 +110,9 @@ impl NodeState {
         let base_verdict = if let Some(v) = pre_verdict {
             v
         } else {
-            let (body_reserves, body_time_unix) = pre_judge_args.expect("body checked above");
+            let Some((body_reserves, body_time_unix)) = pre_judge_args else {
+                return Ok(());
+            };
             let runnable_certified = self.runnable_certified_ops_for_seal(
                 self.consensus.active_epoch,
                 &body_reserves,
@@ -163,6 +165,11 @@ impl NodeState {
                 .as_ref()
                 .filter(|c| c.epoch == self.consensus.active_epoch);
             let eligible_relays = self.eligible_edge_relays_for_epoch(self.consensus.active_epoch);
+            // `C-04`: never prevote a seal that omits a BFT DAG wave this validator signed.
+            let voted_waves = self
+                .consensus
+                .bft_dag
+                .voted_wave_ids(self.consensus.active_epoch);
             let outcome = judge_proposed_seal(
                 &self.config.rules,
                 self.consensus.active_epoch,
@@ -187,10 +194,12 @@ impl NodeState {
                 &locked_payment_stealth,
                 &zk_proofs,
                 expected_prev_root,
-                None,
+                self.expected_zk_tx_batch_root(),
                 None,
                 current_committee,
                 eligible_relays.as_ref(),
+                voted_waves.as_ref(),
+                Some(self.consensus.relay_book.epoch_confirm_ms()).filter(|&ms| ms > 0),
             );
             let judged = outcome.verdict;
             let relay_commitments = body.verified.dag.edge_relay_commitments();
@@ -234,7 +243,11 @@ impl NodeState {
                         .pool_book
                         .begin_seal(self.consensus.active_epoch)
                 {
-                    eprintln!("[pool] not accepting seal: could not save seal_began ({e})");
+                    crate::logging::log_event(
+                        crate::logging::LogLevel::Error,
+                        "pool",
+                        &format!("not accepting seal: could not save seal_began ({e})"),
+                    );
                     Verdict::Invalid
                 } else if !locked_elsewhere
                     && let Err(e) = self.freeze_reserved_inputs(
@@ -242,10 +255,14 @@ impl NodeState {
                         outcome.required_frozen_stealth,
                     )
                 {
-                    eprintln!(
-                        "[seal] not accepting a seal in epoch {}: the Pockets it reserves could \
+                    crate::logging::log_event(
+                        crate::logging::LogLevel::Warn,
+                        "seal",
+                        &format!(
+                            "not accepting a seal in epoch {}: the Pockets it reserves could \
                          not be saved ({e})",
-                        self.consensus.active_epoch.0
+                            self.consensus.active_epoch.0
+                        ),
                     );
                     Verdict::Invalid
                 } else {

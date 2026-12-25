@@ -47,6 +47,7 @@
 //! The other-chain addresses for the same phrase (Bitcoin, Litecoin, Ethereum, Base, Arbitrum,
 //! Solana, XRP Ledger) are frozen in `xcr-ui` (`crates/xcr-multichain/tests/frozen_seed_derivation.rs`).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::{format_payable_address, sha256};
 use xcr_primitives::{Amount, hex_encode};

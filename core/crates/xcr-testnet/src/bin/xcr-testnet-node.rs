@@ -156,7 +156,7 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("peer") {
         let mut network = NetworkProfile::LocalDevnet;
-        let mut bind_addr: SocketAddr = "127.0.0.1:9500".parse().unwrap();
+        let mut bind_addr = SocketAddr::from(([127, 0, 0, 1], 9500));
         let mut data_dir = PathBuf::from("./peer-data");
         let mut seed_peers: Vec<SocketAddr> = Vec::new();
         let mut min_quorum_peers: usize = 3;
@@ -330,7 +330,7 @@ fn main() {
         return;
     }
     if args.first().map(String::as_str) == Some("daemon") {
-        let mut bind_addr: SocketAddr = "127.0.0.1:9400".parse().unwrap();
+        let mut bind_addr = SocketAddr::from(([127, 0, 0, 1], 9400));
         let mut data_dir = PathBuf::from("./credit-data");
         let mut i = 1usize;
         while i < args.len() {

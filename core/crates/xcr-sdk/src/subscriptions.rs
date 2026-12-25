@@ -51,7 +51,7 @@
 use std::io;
 use std::path::Path;
 
-use xcr_crypto::custody_codecs::{open_subscriptions_envelope, seal_subscriptions_v2};
+use xcr_crypto::custody_codecs::{open_subscriptions_envelope, seal_subscriptions_v3};
 use xcr_primitives::Amount;
 
 /// Maximum number of recurring mandates stored in one subscription book (`L-01`).
@@ -200,7 +200,7 @@ impl SubscriptionBook {
 
     fn encrypt_bytes(&self, master_seed: &[u8; 32]) -> Vec<u8> {
         let mut pt = self.encode_plain();
-        let sealed = seal_subscriptions_v2(master_seed, &pt);
+        let sealed = seal_subscriptions_v3(master_seed, &pt);
         xcr_secrets::wipe_vec(&mut pt);
         sealed
     }
@@ -289,7 +289,7 @@ fn take_str(bytes: &[u8], pos: &mut usize) -> Option<String> {
 mod tests {
     use super::*;
     use xcr_crypto::custody_codecs::{
-        SUBS_KEY_DOMAIN_V1, SUBS_KS_DOMAIN_V1, SUBS_MAC_DOMAIN_V1, SUBS_MAGIC_V1, SUBS_MAGIC_V2,
+        SUBS_KEY_DOMAIN_V1, SUBS_KS_DOMAIN_V1, SUBS_MAC_DOMAIN_V1, SUBS_MAGIC_V1,
     };
     use xcr_crypto::domain_hash;
 
@@ -311,10 +311,10 @@ mod tests {
         assert_eq!(book.due_mandates(1_010).len(), 0);
         assert_eq!(book.mandates()[0].completed_cycles, 1);
 
-        // Encrypt & decrypt roundtrip under XCRSUBS2 AEAD with distinct CSPRNG nonces (H-11):
+        // Encrypt & decrypt roundtrip under XCRSUBS3 XChaCha20-Poly1305 AEAD with distinct CSPRNG nonces (AUD-04):
         let ct1 = book.encrypt_bytes(&seed);
         let ct2 = book.encrypt_bytes(&seed);
-        assert_eq!(&ct1[..8], &SUBS_MAGIC_V2);
+        assert_eq!(&ct1[..8], &xcr_crypto::custody_codecs::SUBS_MAGIC_V3);
         assert_ne!(ct1, ct2, "every save must use a fresh random CSPRNG nonce");
         let mut restored = SubscriptionBook::decrypt_bytes(&ct1, &seed).unwrap();
         assert_eq!(restored.mandates(), book.mandates());
@@ -368,7 +368,7 @@ mod tests {
         let mut over_count_pt = Vec::new();
         over_count_pt.extend_from_slice(&1u64.to_le_bytes());
         over_count_pt.extend_from_slice(&((MAX_SUBSCRIPTION_MANDATES as u32) + 1).to_le_bytes());
-        let sealed_over = seal_subscriptions_v2(&seed, &over_count_pt);
+        let sealed_over = seal_subscriptions_v3(&seed, &over_count_pt);
         assert!(SubscriptionBook::decrypt_bytes(&sealed_over, &seed).is_none());
 
         // `load_checked` fails closed on wrong key / tampered file, returns empty on NotFound.

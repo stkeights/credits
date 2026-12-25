@@ -36,6 +36,7 @@
 //! phone once mined with: it hands out no mining job and takes no earn-only share, so a wallet
 //! without a node has no way to earn from mining.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

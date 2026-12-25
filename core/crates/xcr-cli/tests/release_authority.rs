@@ -36,6 +36,7 @@
 //! a quantum-safe signature under the release authority, for a single signer and for a `k`-of-`n`
 //! policy, and for both the desktop and the node manifest.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::fs;
 use std::path::{Path, PathBuf};
 

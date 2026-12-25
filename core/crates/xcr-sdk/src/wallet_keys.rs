@@ -43,7 +43,7 @@
 use xcr_consensus::NetworkProfile;
 use xcr_contracts::key_rotation::KeyRecord;
 use xcr_crypto::{Keypair, PublicKey, SignatureScheme, domain_hash};
-use xcr_primitives::{Address, ChainDomain, Hash32, TransactionKind};
+use xcr_primitives::{Address, ChainDomain, EpochId, Hash32, Transaction, TransactionKind};
 
 pub use xcr_contracts::keys::*;
 pub use xcr_crypto::wallet_derivation::{
@@ -126,26 +126,50 @@ impl UnlockedSeed {
     }
 }
 
-/// Computes a transaction's id on the network `chain` and signs it. A hybrid account publishes its key bundle with its
-/// first spend (nonce 0, `docs/QUANTUM_READINESS.md` D4); later spends carry only the two signatures
-/// and are checked against the bundle in chain state.
-pub fn sign_fast_transfer(
+/// Builds the unsigned fast-path [`Transaction`] for `kind`, attaching the canonical signed `XCRE`
+/// expiry header to a `FastTransfer` when `expires_epoch` is `Some` (`Z-10` / `IFR-12`), and
+/// returns it together with its id ([`xcr_consensus::tx_signing_digest_for_tx`]).
+fn unsigned_fast_transaction(
     chain: &ChainDomain,
-    kp: &mut Keypair,
-    kind: &TransactionKind,
-) -> (Hash32, Vec<u8>) {
-    let tx_id = xcr_consensus::tx_signing_digest(chain, kind);
-    let first_spend = matches!(
+    kind: TransactionKind,
+    expires_epoch: Option<EpochId>,
+) -> Transaction {
+    let is_fast_transfer = matches!(kind, TransactionKind::FastTransfer { .. });
+    let mut tx = Transaction::new(Hash32::ZERO, kind, Vec::new());
+    if is_fast_transfer && let Some(exp) = expires_epoch {
+        tx = tx.with_expires_epoch(exp);
+    }
+    tx.id = xcr_consensus::tx_signing_digest_for_tx(chain, &tx);
+    tx
+}
+
+#[inline]
+fn is_first_spend(kind: &TransactionKind) -> bool {
+    matches!(
         kind,
         TransactionKind::FastTransfer { nonce: 0, .. }
             | TransactionKind::BatchFastTransfer { nonce: 0, .. }
-    );
-    let sig = if first_spend {
-        sign_self_contained(kp, tx_id.as_bytes())
+    )
+}
+
+/// Builds and signs a complete fast-path [`Transaction`] on the network `chain`. A `FastTransfer`
+/// carries a signed `XCRE` expiry (`expires_epoch`, mandatory on Mainnet, `Z-10`); a
+/// `BatchFastTransfer` already carries its expiry inside `kind`. A hybrid account publishes its
+/// key bundle with its first spend (nonce 0, `docs/QUANTUM_READINESS.md` D4); later spends carry
+/// only the two signatures and are checked against the bundle in chain state.
+pub fn sign_fast_transaction(
+    chain: &ChainDomain,
+    kp: &mut Keypair,
+    kind: TransactionKind,
+    expires_epoch: Option<EpochId>,
+) -> Transaction {
+    let mut tx = unsigned_fast_transaction(chain, kind, expires_epoch);
+    tx.signature_bytes = if is_first_spend(&tx.kind) {
+        sign_self_contained(kp, tx.id.as_bytes())
     } else {
-        kp.sign(tx_id.as_bytes()).to_bytes()
+        kp.sign(tx.id.as_bytes()).to_bytes()
     };
-    (tx_id, sig)
+    tx
 }
 
 /// Sixteen fresh random bytes for a transaction salt, domain-separated by `tag`. Salts only
@@ -179,22 +203,20 @@ pub fn verify_agile_account_message(
     verify_agile_signature_bytes(pubkey, message, sig_bytes, None, None)
 }
 
-/// Signs a `FastTransfer` or `BatchFastTransfer` using any stateless post-quantum account
-/// [`Keypair`] (including accounts rotated to `SLH-DSA-256s` `0x07` or `HybridMlDsa87`, `[S5-E5]`).
-pub fn sign_fast_transfer_agile(
+/// Builds and signs a complete fast-path [`Transaction`] (`FastTransfer` with signed `XCRE` expiry,
+/// or `BatchFastTransfer`) using any stateless post-quantum account [`Keypair`] (including
+/// accounts rotated to `SLH-DSA-256s` `0x07` or `HybridMlDsa87`, `[S5-E5]`, `Z-10`).
+pub fn sign_fast_transaction_agile(
     chain: &ChainDomain,
     kp: &mut Keypair,
-    kind: &TransactionKind,
-) -> Result<(Hash32, Vec<u8>), AgileSigError> {
-    let tx_id = xcr_consensus::tx_signing_digest(chain, kind);
+    kind: TransactionKind,
+    expires_epoch: Option<EpochId>,
+) -> Result<Transaction, AgileSigError> {
+    let mut tx = unsigned_fast_transaction(chain, kind, expires_epoch);
+    let tx_id = tx.id;
     let sig = match kp.public_key().scheme {
         SignatureScheme::HybridSchnorr25519MlDsa65 | SignatureScheme::HybridMlDsa87 => {
-            let first_spend = matches!(
-                kind,
-                TransactionKind::FastTransfer { nonce: 0, .. }
-                    | TransactionKind::BatchFastTransfer { nonce: 0, .. }
-            );
-            if first_spend {
+            if is_first_spend(&tx.kind) {
                 sign_agile_envelope(kp, tx_id.as_bytes())?
             } else {
                 kp.sign(tx_id.as_bytes()).to_bytes()
@@ -205,7 +227,8 @@ pub fn sign_fast_transfer_agile(
         }
         _ => return Err(AgileSigError::UnsupportedScheme),
     };
-    Ok((tx_id, sig))
+    tx.signature_bytes = sig;
+    Ok(tx)
 }
 
 /// Binds a wallet's persistent on-chain `account_address` to its current active signature scheme
@@ -374,7 +397,8 @@ mod tests {
             nonce: 0,
             expires_epoch: EpochId(25),
         };
-        let (id0, sig0_bytes) = sign_fast_transfer(&crate::TEST_CHAIN, &mut kp, &batch_n0);
+        let tx0 = sign_fast_transaction(&crate::TEST_CHAIN, &mut kp, batch_n0, None);
+        let (id0, sig0_bytes) = (tx0.id, tx0.signature_bytes);
         let sig0 = Signature::from_bytes(&sig0_bytes).expect("valid hybrid signature");
         assert!(sig0.hybrid_key_bundle().is_some());
         assert!(kp.public_key().verify(id0.as_bytes(), &sig0));
@@ -386,7 +410,8 @@ mod tests {
             nonce: 1,
             expires_epoch: EpochId(25),
         };
-        let (id1, sig1_bytes) = sign_fast_transfer(&crate::TEST_CHAIN, &mut kp, &batch_n1);
+        let tx1 = sign_fast_transaction(&crate::TEST_CHAIN, &mut kp, batch_n1, None);
+        let (id1, sig1_bytes) = (tx1.id, tx1.signature_bytes);
         let sig1 = Signature::from_bytes(&sig1_bytes).expect("valid compact hybrid signature");
         assert!(sig1.hybrid_key_bundle().is_none());
         assert!(kp.public_key().verify_with_key_bundle(
@@ -399,7 +424,7 @@ mod tests {
     #[test]
     fn slh_dsa_256s_account_and_stealth_v4_helpers_roundtrip_and_verify() {
         use xcr_crypto::verify_stealth_claim;
-        use xcr_primitives::{Amount, TransactionKind};
+        use xcr_primitives::{Amount, EpochId, TransactionKind};
 
         let seed = [0x88; 32];
         let mut slh_kp = slh_dsa_256s_account_keypair(&seed);
@@ -432,8 +457,19 @@ mod tests {
             commitment: Hash32::from_bytes([0xcc; 32]),
             innocence_nullifier: None,
         };
-        let (tx_id, tx_sig) =
-            sign_fast_transfer_agile(&crate::TEST_CHAIN, &mut slh_kp, &kind).unwrap();
+        let signed =
+            sign_fast_transaction_agile(&crate::TEST_CHAIN, &mut slh_kp, kind, Some(EpochId(120)))
+                .unwrap();
+        assert_eq!(signed.expires_epoch(), Some(EpochId(120)));
+        assert_eq!(
+            signed.id,
+            xcr_consensus::tx_signing_digest_for_tx(&crate::TEST_CHAIN, &signed)
+        );
+        assert_ne!(
+            signed.id,
+            xcr_consensus::tx_signing_digest(&crate::TEST_CHAIN, &signed.kind)
+        );
+        let (tx_id, tx_sig) = (signed.id, signed.signature_bytes);
         assert_eq!(tx_sig.len(), SLH_DSA_256S_WIRE_SIG_BYTES);
         verify_agile_account_message(&slh_kp.public_key(), tx_id.as_bytes(), &tx_sig).unwrap();
 

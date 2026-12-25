@@ -36,6 +36,7 @@
 //! devnet): the wallet builds and signs the requests, and the node refuses each with a message
 //! that says key rotation is not switched on yet, charging nothing and changing no key.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

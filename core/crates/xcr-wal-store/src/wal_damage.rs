@@ -254,8 +254,10 @@ pub(crate) fn walk_wal_with_scan_cap(
 }
 
 fn parse_header(hdr: &[u8]) -> (u64, usize, u8) {
-    let seq = u64::from_le_bytes(hdr[0..8].try_into().expect("8 bytes"));
-    let payload_len = u32::from_le_bytes(hdr[8..12].try_into().expect("4 bytes")) as usize;
+    let seq = u64::from_le_bytes([
+        hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7],
+    ]);
+    let payload_len = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
     (seq, payload_len, hdr[12])
 }
 

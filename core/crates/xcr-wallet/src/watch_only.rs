@@ -972,7 +972,7 @@ mod tests {
     use crate::wallet_file::save_wallet_seed;
     use std::fs;
     use std::time::Duration;
-    use xcr_crypto::{derive_stealth_output_with_memo_key, seal_stealth_memo};
+    use xcr_crypto::{derive_stealth_output_with_memo_key, seal_stealth_memo_v2};
     use xcr_p2p::{ChannelTag, DatagramEndpoint};
     use xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT;
 
@@ -1042,7 +1042,7 @@ mod tests {
         let (stealth_out, _tweak, memo_key) =
             derive_stealth_output_with_memo_key(&imported.stealth_meta_address(), &[0x61; 32])
                 .unwrap();
-        let enc_memo = seal_stealth_memo(&memo_key, "Ecosystem Grant #7");
+        let enc_memo = seal_stealth_memo_v2(&memo_key, "Ecosystem Grant #7");
 
         let expected_addr = imported.account_address;
         let mut ep = DatagramEndpoint::bind(

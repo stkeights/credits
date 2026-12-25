@@ -37,6 +37,7 @@
 //! exactly what the tab says on chain, that it can't be paid twice (neither by asking again nor
 //! after losing the local record), and that a payment the node refuses leaves nothing behind.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

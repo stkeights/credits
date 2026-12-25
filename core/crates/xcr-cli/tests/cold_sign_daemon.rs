@@ -38,6 +38,7 @@
 //! Schnorr-only accounts, so these tests also show that the cold-signing commands refuse such
 //! accounts and signatures by themselves, whatever the network allows.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

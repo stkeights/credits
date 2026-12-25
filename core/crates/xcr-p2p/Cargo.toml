@@ -9,16 +9,16 @@ repository.workspace = true
 description = "The link a node opens and keeps: the UDP session, peer discovery, Bitcoin genesis header fetch, and the wallet's request caller."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
-xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "8f9edb7f1e0e1044dcabaddbd5257e479fca8311" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "8f9edb7f1e0e1044dcabaddbd5257e479fca8311" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "8f9edb7f1e0e1044dcabaddbd5257e479fca8311" }
+xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "8f9edb7f1e0e1044dcabaddbd5257e479fca8311" }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
 xcr-net-socket = { path = "../xcr-net-socket" }
 xcr-secrets = { path = "../xcr-secrets" }
 
 [dev-dependencies]
-xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c", features = ["release-suite"] }
+xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "8f9edb7f1e0e1044dcabaddbd5257e479fca8311", features = ["release-suite"] }
 
 [lints]
 workspace = true

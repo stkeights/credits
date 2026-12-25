@@ -882,8 +882,10 @@ fn pool_spend_handlers_populates_real_pq_view_tag_on_v3_notes() {
     )
     .expect("create V3 PQ note");
     assert!(v3_enc.pq_view_tag, "V3 note must carry pq_view_tag = true");
-    let (_, v2_enc) =
-        create_note(&alice.address(), 25_000, b"v2-x25519", &[0x63; 32]).expect("create V2 note");
+    let (_, mut v2_enc) = create_note(&alice.tagged_address(), 25_000, b"v2-x25519", &[0x63; 32])
+        .expect("create V2 note");
+    // Exercise legacy V2 X25519 note wire decoding alongside V3 PQ-only notes (`B-01`).
+    v2_enc.pq_view_tag = false;
     assert!(!v2_enc.pq_view_tag);
 
     let notes = vec![note_bytes(&v3_enc), note_bytes(&v2_enc)];

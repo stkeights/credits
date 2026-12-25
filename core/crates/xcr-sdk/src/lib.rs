@@ -176,8 +176,8 @@ pub use cold_sign::{
 };
 pub use credscript::{
     CredEvalContext, CredOp, CredScript, CredWitnessItem, decode_witness_stack,
-    encode_witness_stack, script_vault_lock_digest, script_vault_spend_digest,
-    sign_script_vault_lock,
+    script_vault_lock_digest, script_vault_spend_digest, sign_script_vault_lock,
+    try_encode_witness_stack,
 };
 pub use deeds::{
     DEED_ISSUED, DEED_RECEIVED, DEED_SENT, deed_content_hash, deed_issue_digest,
@@ -427,8 +427,8 @@ pub use shamir::{
 pub use silent_sos::{
     AlertState, CancelTicket, DEFAULT_SOS_TICKETS, GuardianBook, GuardianPack, KitOpenError,
     MAX_SOS_GUARDIANS, MAX_SOS_TICKETS, SOS_KIT_FILE_LEN, SOS_MEMO_CHARS, SOS_PACK_PREFIX,
-    SosAlert, SosError, SosGuardian, SosKit, SosMessage, SosReason, SosVerdict, Ward as SosWard,
-    looks_like_sos_memo, sos_courier_seed, sos_cover_bytes, sos_vault_tag,
+    SOS_PACK_PREFIX_V2, SosAlert, SosError, SosGuardian, SosKit, SosMessage, SosReason, SosVerdict,
+    Ward as SosWard, looks_like_sos_memo, sos_courier_seed, sos_cover_bytes, sos_vault_tag,
 };
 pub use smart_order_router::{
     BestPriceQuote, BookLevel, SwapVenue, best_price_swap_digest, quote_best_price_swap,
@@ -463,11 +463,11 @@ pub use wallet_keys::{
     VersionedKemEnvelope, account_keypair, account_keypair_for_scheme, account_secret,
     derive_stealth_output_v4, derive_stealth_payment_v4, hybrid87_account_keypair,
     hybrid87_account_secret, legacy_account_keypair, network_seed, random_salt16,
-    sign_agile_account_message, sign_agile_envelope, sign_fast_transfer, sign_fast_transfer_agile,
-    sign_self_contained, slh_dsa_256s_account_keypair, slh_dsa_256s_account_secret,
-    slh_dsa_account_keypair, slh_dsa_account_secret, stealth_keypair, stealth_keypair_v4,
-    stealth_keypair_v4_with_kem, stealth_v4_seed, stealth_view_key, stealth_view_key_v4,
-    verify_address_sig, verify_agile_account_message, verify_agile_signature,
+    sign_agile_account_message, sign_agile_envelope, sign_fast_transaction,
+    sign_fast_transaction_agile, sign_self_contained, slh_dsa_256s_account_keypair,
+    slh_dsa_256s_account_secret, slh_dsa_account_keypair, slh_dsa_account_secret, stealth_keypair,
+    stealth_keypair_v4, stealth_keypair_v4_with_kem, stealth_v4_seed, stealth_view_key,
+    stealth_view_key_v4, verify_address_sig, verify_agile_account_message, verify_agile_signature,
     verify_agile_signature_bytes,
 };
 pub use wallet_notebook::{
@@ -507,8 +507,8 @@ use xcr_crypto::{
     StealthOutput, derive_stealth_output_with_memo_key, domain_hash,
 };
 use xcr_primitives::{
-    AccountError, AccountState, Address, Amount, ChainDomain, CredchipStatus, Hash32, Transaction,
-    TransactionKind, VaultState,
+    AccountError, AccountState, Address, Amount, ChainDomain, CredchipStatus, EpochId, Hash32,
+    Transaction, TransactionKind, VaultState,
 };
 
 /// Bundle returned when building a private or regulated-commerce 1-RTT payment.
@@ -635,10 +635,12 @@ impl CreditWallet {
         leaf_store: &mut S,
     ) -> Result<Signature, OneTimeSignError> {
         let _ = self.pq_signer();
-        self.pq_guardian_signer
-            .get_mut()
-            .expect("initialized above")
-            .sign_one_time(message, leaf_store)
+        let Some(signer) = self.pq_guardian_signer.get_mut() else {
+            return Err(OneTimeSignError::StoreFailed(String::from(
+                "WOTS+ guardian signer not initialized",
+            )));
+        };
+        signer.sign_one_time(message, leaf_store)
     }
 
     #[inline]
@@ -657,8 +659,10 @@ impl CreditWallet {
         }
     }
 
-    /// Builds a 1-RTT `FastTransfer` to `recipient`, signed for the network `chain`, optionally
-    /// attaching an end-to-end encrypted `Iso20022Memo` for regulated commerce.
+    /// Builds a 1-RTT `FastTransfer` to `recipient`, signed for the network `chain` with a signed
+    /// `XCRE` `expires_epoch` (`Z-10`), optionally attaching an end-to-end encrypted `Iso20022Memo`.
+    ///
+    /// Fails closed (`P-03`) when `recipient` carries an invalid ML-KEM / X25519 key.
     pub fn build_fast_payment(
         &mut self,
         chain: &ChainDomain,
@@ -666,7 +670,8 @@ impl CreditWallet {
         amount: Amount,
         fee: Amount,
         commercial_memo: Option<Iso20022Memo>,
-    ) -> PreparedPayment {
+        expires_epoch: EpochId,
+    ) -> Result<PreparedPayment, &'static str> {
         let seq = self.tx_counter;
         self.tx_counter = self.tx_counter.saturating_add(1);
 
@@ -685,9 +690,12 @@ impl CreditWallet {
         xcr_secrets::wipe_bytes(&mut os_entropy);
         // Recipients come from `StealthMetaAddress::from_uri`/`from_bytes`, which check the
         // ML-KEM key.
-        let (stealth_output, mut stealth_tweak, mut memo_key) =
+        let Some((stealth_output, mut stealth_tweak, mut memo_key)) =
             derive_stealth_output_with_memo_key(recipient, &eph_seed)
-                .expect("recipient meta-address has a validated ML-KEM key");
+        else {
+            xcr_secrets::wipe_bytes(&mut eph_seed);
+            return Err("recipient stealth address has an invalid ML-KEM or X25519 key");
+        };
         xcr_secrets::wipe_bytes(&mut stealth_tweak);
 
         // Every per-output secret comes from the memo key, never from `stealth_tweak`, which the recipient
@@ -708,7 +716,13 @@ impl CreditWallet {
             commitment: commitment.0,
             innocence_nullifier: None,
         };
-        let (id, sig) = wallet_keys::sign_fast_transfer(chain, &mut self.account_signer, &kind);
+        let transaction = wallet_keys::sign_fast_transaction(
+            chain,
+            &mut self.account_signer,
+            kind,
+            Some(expires_epoch),
+        );
+        let id = transaction.id;
         self.account.nonce = self.account.nonce.saturating_add(1);
 
         let encrypted_receipt = commercial_memo.and_then(|memo| {
@@ -727,12 +741,12 @@ impl CreditWallet {
         xcr_secrets::wipe_bytes(&mut memo_key);
         xcr_secrets::wipe_bytes(&mut eph_seed);
 
-        PreparedPayment {
-            transaction: Transaction::new(id, kind, sig),
+        Ok(PreparedPayment {
+            transaction,
             stealth_output,
             commitment,
             encrypted_receipt,
-        }
+        })
     }
 
     /// Scans an on-chain `StealthOutput` using the 1-byte `view_tag` fast filter.
@@ -845,13 +859,16 @@ mod tests {
         let status = alice.credchip_status(true, true);
         assert_eq!(status.active_dots(), 4);
 
-        let prepared = alice.build_fast_payment(
-            &TEST_CHAIN,
-            &bob.stealth_meta_address(),
-            Amount::from_credits(15).unwrap(),
-            Amount::from_bits(200),
-            None,
-        );
+        let prepared = alice
+            .build_fast_payment(
+                &TEST_CHAIN,
+                &bob.stealth_meta_address(),
+                Amount::from_credits(15).unwrap(),
+                Amount::from_bits(200),
+                None,
+                EpochId(100),
+            )
+            .expect("valid recipient");
         assert!(prepared.transaction.is_single_owner_fast_path());
         assert_eq!(alice.account.nonce, 1);
         assert!(bob.scan_stealth_output(&prepared.stealth_output).is_some());
@@ -888,33 +905,42 @@ mod tests {
             86_400_000,
         );
 
-        let p1 = w1.build_fast_payment(
-            &TEST_CHAIN,
-            &bob.stealth_meta_address(),
-            Amount::from_credits(5).unwrap(),
-            Amount::from_bits(200),
-            None,
-        );
-        let p2 = w2.build_fast_payment(
-            &TEST_CHAIN,
-            &bob.stealth_meta_address(),
-            Amount::from_credits(5).unwrap(),
-            Amount::from_bits(200),
-            None,
-        );
+        let p1 = w1
+            .build_fast_payment(
+                &TEST_CHAIN,
+                &bob.stealth_meta_address(),
+                Amount::from_credits(5).unwrap(),
+                Amount::from_bits(200),
+                None,
+                EpochId(100),
+            )
+            .expect("valid recipient");
+        let p2 = w2
+            .build_fast_payment(
+                &TEST_CHAIN,
+                &bob.stealth_meta_address(),
+                Amount::from_credits(5).unwrap(),
+                Amount::from_bits(200),
+                None,
+                EpochId(100),
+            )
+            .expect("valid recipient");
         assert_ne!(
             p1.stealth_output.one_time_address, p2.stealth_output.one_time_address,
             "fresh wallets with identical seed must produce distinct unpredictable stealth outputs"
         );
         assert_ne!(p1.commitment, p2.commitment);
         assert_eq!(w1.account.nonce, 1);
-        let p1_second = w1.build_fast_payment(
-            &TEST_CHAIN,
-            &bob.stealth_meta_address(),
-            Amount::from_credits(5).unwrap(),
-            Amount::from_bits(200),
-            None,
-        );
+        let p1_second = w1
+            .build_fast_payment(
+                &TEST_CHAIN,
+                &bob.stealth_meta_address(),
+                Amount::from_credits(5).unwrap(),
+                Amount::from_bits(200),
+                None,
+                EpochId(100),
+            )
+            .expect("valid recipient");
         assert_eq!(w1.account.nonce, 2);
         match p1_second.transaction.kind {
             TransactionKind::FastTransfer { nonce, .. } => assert_eq!(nonce, 1),

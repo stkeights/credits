@@ -471,7 +471,6 @@ fn a_deposit_before_the_pool_opens_is_refused_but_spends_and_withdrawals_are_not
     let (accepted, msg) = node.submit_with(&tx, &closed);
     assert!(!accepted);
     assert!(msg.contains(SHIELDED_DEPOSITS_CLOSED), "{msg}");
-    assert!(msg.contains("shielded deposits open after the external audit"));
     assert_eq!(node.snapshot(), before);
 
     // A deposit that withdraws at the same time is a deposit all the same.

@@ -809,7 +809,11 @@ impl NodeDurabilityEngine {
             .seg_dir()
             .join(super::seal_chain_store::TRUSTED_RPO_ROOTS_FILE);
         if let Err(err) = xcr_durable_fs::replace_file_durably(&path, &encoded) {
-            eprintln!("[checkpoint] failed to persist trusted_rpo_roots.bin: {err}");
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "checkpoint",
+                &format!("failed to persist trusted_rpo_roots.bin: {err}"),
+            );
         }
     }
 
@@ -1026,8 +1030,10 @@ impl NodeDurabilityEngine {
                 .seal_chain
                 .compact_behind_recursive_anchor(anchor_to, true)
         {
-            eprintln!(
-                "[checkpoint] failed to compact seal chain behind recursive anchor {anchor_to}: {err}"
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "checkpoint",
+                &format!("failed to compact seal chain behind recursive anchor {anchor_to}: {err}"),
             );
         }
     }
@@ -1049,7 +1055,11 @@ impl NodeDurabilityEngine {
             let anchor_to = anchor.to_epoch;
             let Some(cp) = RecursiveLightClientCheckpoint::from_bytes(&anchor.checkpoint_bytes)
             else {
-                eprintln!("[checkpoint] dropping malformed Suite-0x04 recursive anchor");
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Warn,
+                    "checkpoint",
+                    "dropping malformed Suite-0x04 recursive anchor",
+                );
                 continue;
             };
             // RB1-E1: NEVER pass `cp.prev_committee_root` tautologically as
@@ -1061,9 +1071,13 @@ impl NodeDurabilityEngine {
                 .copied()
                 .filter(|r| *r != Hash32::ZERO)
             else {
-                eprintln!(
-                    "[checkpoint] refusing Suite-0x04 recursive anchor ({} -> {}): no trusted RPO-256 committee root",
-                    cp.prev_epoch.0, cp.next_epoch.0
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "checkpoint",
+                    &format!(
+                        "refusing Suite-0x04 recursive anchor ({} -> {}): no trusted RPO-256 committee root",
+                        cp.prev_epoch.0, cp.next_epoch.0
+                    ),
                 );
                 continue;
             };
@@ -1094,7 +1108,11 @@ impl NodeDurabilityEngine {
                     )
             };
             if !verified_anchor {
-                eprintln!("[checkpoint] refusing unverified Suite-0x04 recursive anchor");
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "checkpoint",
+                    "refusing unverified Suite-0x04 recursive anchor",
+                );
                 continue;
             }
             match self.seal_chain.store_recursive_checkpoint_anchor(anchor) {
@@ -1103,7 +1121,11 @@ impl NodeDurabilityEngine {
                         Some(latest_compaction_epoch.map_or(anchor_to, |prev| prev.max(anchor_to)));
                 }
                 Err(err) => {
-                    eprintln!("[checkpoint] failed to persist Suite-0x04 recursive anchor: {err}");
+                    crate::logging::log_event(
+                        crate::logging::LogLevel::Error,
+                        "checkpoint",
+                        &format!("failed to persist Suite-0x04 recursive anchor: {err}"),
+                    );
                 }
             }
         }
@@ -1136,8 +1158,10 @@ impl NodeDurabilityEngine {
                         Some(latest_compaction_epoch.map_or(anchor_to, |prev| prev.max(anchor_to)));
                 }
                 Err(err) => {
-                    eprintln!(
-                        "[checkpoint] failed to persist remote Suite-0x04 recursive anchor: {err}"
+                    crate::logging::log_event(
+                        crate::logging::LogLevel::Error,
+                        "checkpoint",
+                        &format!("failed to persist remote Suite-0x04 recursive anchor: {err}"),
                     );
                 }
             }

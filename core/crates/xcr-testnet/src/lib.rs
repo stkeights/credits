@@ -33,6 +33,9 @@
 // ============================================================================================== //
 
 #![forbid(unsafe_code)]
+// Local multi-node integration-test harness only (zero runtime dependents). Test harness helpers
+// intentionally panic/expect when simulated nodes fail to start or violate test assertions.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Network tests (`docs/TESTING.md` §3): a small private network of real node processes on
 //! one machine, driven through the same interfaces a wallet and a peer use.

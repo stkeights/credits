@@ -72,7 +72,7 @@ impl NodeState {
         kem_ciphertext: &[u8],
     ) -> bool {
         if !xcr_ledger_executor::is_valid_stealth_announcement(&ephemeral_pub, kem_ciphertext)
-            || encrypted_memo.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
+            || encrypted_memo.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_V2_BYTES
         {
             return false;
         }
@@ -236,7 +236,11 @@ impl NodeState {
             pq_view_tag,
             epoch_hint,
         ) {
-            eprintln!("[stealth] failed to append stealth announcement: {err}");
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "stealth",
+                &format!("failed to append stealth announcement: {err}"),
+            );
         } else {
             self.durability.stealth_disk_dirty = true;
         }
@@ -627,7 +631,7 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         if !xcr_ledger_executor::is_valid_stealth_announcement(&ephemeral_pub, &kem_ciphertext)
-            || encrypted_memo.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
+            || encrypted_memo.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_V2_BYTES
         {
             return Ok(Flow::Continue);
         }
@@ -698,7 +702,7 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         if !xcr_ledger_executor::is_valid_stealth_announcement(&ephemeral_x25519, &kem_ciphertext)
-            || memo_encrypted.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES
+            || memo_encrypted.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_V2_BYTES
             || out_ciphertext.len() > xcr_crypto::MAX_STEALTH_OUT_CIPHERTEXT_BYTES
         {
             return Ok(Flow::Continue);
@@ -930,7 +934,7 @@ impl NodeState {
             );
             return Ok(Flow::Continue);
         };
-        if encrypted_memo.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_BYTES {
+        if encrypted_memo.len() > xcr_crypto::MAX_SEALED_STEALTH_MEMO_V2_BYTES {
             let _ = self.send_rpc_reply_budgeted(
                 src,
                 &NodeRpcResponse::error_clamped("stealth memo exceeds V3 limit"),

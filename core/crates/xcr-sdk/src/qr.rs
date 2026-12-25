@@ -396,7 +396,9 @@ fn rs_compute_remainder(data: &[u8], divisor: &[u8]) -> Vec<u8> {
     for &byte in data {
         let factor = byte ^ rem[0];
         rem.rotate_left(1);
-        *rem.last_mut().unwrap() = 0;
+        if let Some(last) = rem.last_mut() {
+            *last = 0;
+        }
         for (r, &d) in rem.iter_mut().zip(divisor.iter()) {
             *r ^= gf256_mul(d, factor);
         }

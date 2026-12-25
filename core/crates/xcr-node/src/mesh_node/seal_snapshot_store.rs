@@ -268,9 +268,13 @@ impl SealSnapshotWriter {
                     if let Some(snapshot) = &job.write
                         && let Err(e) = write_snapshot(&dir, snapshot)
                     {
-                        eprintln!(
-                            "[node] could not save the snapshot of epoch {}: {e}",
-                            snapshot.epoch.0
+                        crate::logging::log_event(
+                            crate::logging::LogLevel::Error,
+                            "node",
+                            &format!(
+                                "could not save the snapshot of epoch {}: {e}",
+                                snapshot.epoch.0
+                            ),
                         );
                     }
                     drop_snapshots_except(&dir, &job.keep);

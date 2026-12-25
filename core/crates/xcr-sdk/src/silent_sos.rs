@@ -92,7 +92,7 @@ use xcr_crypto::{
 };
 use xcr_primitives::{Address, Amount, Hash32};
 
-pub use xcr_crypto::custody_codecs::{SOS_KIT_FILE_LEN, SOS_PACK_PREFIX};
+pub use xcr_crypto::custody_codecs::{SOS_KIT_FILE_LEN, SOS_PACK_PREFIX, SOS_PACK_PREFIX_V2};
 
 use crate::multipart_qr::{b64url_decode, b64url_encode};
 use crate::vault::{sign_vault_owner, vault_emergency_cancel_digest, verify_owner_sig};

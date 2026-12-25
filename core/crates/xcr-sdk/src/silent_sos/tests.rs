@@ -148,7 +148,7 @@ fn pack_opens_only_for_its_guardian_and_only_if_the_owner_signed_it() {
         [1, 2, 3]
     );
     let code = pack.seal(&guardian.meta_address(), [9; 32]).unwrap();
-    assert!(code.starts_with(SOS_PACK_PREFIX));
+    assert!(code.starts_with(SOS_PACK_PREFIX_V2));
     assert_eq!(
         GuardianPack::open(&crate::TEST_CHAIN, &code, &guardian).unwrap(),
         pack
@@ -234,7 +234,7 @@ fn guardian(label: &str, seed: u8) -> SosGuardian {
 fn kit_try_open_classes_wrong_length_wrong_key_and_open() {
     let seed = [1u8; 32];
     let kit = SosKit::default();
-    let file = kit.seal(&seed, [5; 32]);
+    let file = kit.seal(&seed, [5; 32]).unwrap();
     assert_eq!(SosKit::try_open(&file, &seed), Ok(kit));
     assert_eq!(
         SosKit::try_open(&file[..16], &seed),
@@ -270,7 +270,7 @@ fn kit_file_is_one_size_and_opens_only_with_its_seed() {
     );
     let seed = [1u8; 32];
     for kit in [&empty, &full] {
-        let file = kit.seal(&seed, [5; 32]);
+        let file = kit.seal(&seed, [5; 32]).unwrap();
         assert_eq!(file.len(), SOS_KIT_FILE_LEN);
         assert_eq!(SosKit::open(&file, &seed).as_ref(), Some(kit));
         assert_eq!(SosKit::open(&file, &[2u8; 32]), None);
@@ -283,8 +283,8 @@ fn kit_file_is_one_size_and_opens_only_with_its_seed() {
     assert_eq!(cover.len(), SOS_KIT_FILE_LEN);
     assert_eq!(SosKit::open(&cover, &seed), None);
     // Fresh entropy gives a file that shares nothing with the last one.
-    let a = full.seal(&seed, [5; 32]);
-    let b = full.seal(&seed, [6; 32]);
+    let a = full.seal(&seed, [5; 32]).unwrap();
+    let b = full.seal(&seed, [6; 32]).unwrap();
     assert!(a.iter().zip(&b).filter(|(x, y)| x == y).count() < SOS_KIT_FILE_LEN / 16);
 }
 

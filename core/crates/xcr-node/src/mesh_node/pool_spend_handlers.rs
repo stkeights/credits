@@ -535,7 +535,11 @@ impl NodeState {
                 }) {
                 Ok(v) => v,
                 Err(PoolSpendVoteError::Sink(e)) => {
-                    eprintln!("[pool] not voting: the vote could not be saved ({e})");
+                    crate::logging::log_event(
+                        crate::logging::LogLevel::Error,
+                        "pool",
+                        &format!("not voting: the vote could not be saved ({e})"),
+                    );
                     return Ok(Flow::Continue);
                 }
                 Err(_) => return Ok(Flow::Continue),
@@ -1095,7 +1099,11 @@ impl NodeState {
                 Some(SealVerdict::AwaitingOps)
             }
             xcr_state_transition::pool_spends::SealPoolSpendVerdict::Refused(why) => {
-                eprintln!("[pool] refusing a seal for epoch {}: {why}", epoch.0);
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "pool",
+                    &format!("refusing a seal for epoch {}: {why}", epoch.0),
+                );
                 // Pass on the spends this member voted for, so the next proposer lists them.
                 let mine: Vec<Vec<u8>> = self
                     .settlement

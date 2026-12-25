@@ -47,7 +47,7 @@ use crate::wallet_file::{WalletFile, cli_sidecar_path, load_wallet_seed_with_rol
 use xcr_consensus::{plain_wire_value_commitment, tx_signing_digest};
 use xcr_crypto::{
     StealthClaim, StealthKeypair, StealthMetaAddress, derive_stealth_output_with_memo_key,
-    domain_hash, os_random_32, seal_stealth_memo, verify_stealth_claim, zeroize_bytes,
+    domain_hash, os_random_32, seal_stealth_memo_v2, verify_stealth_claim, zeroize_bytes,
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{
@@ -89,6 +89,19 @@ fn clamp_expiry_epoch(current_epoch: EpochId, expiry_horizon_epochs: Option<u64>
         .unwrap_or(DEFAULT_TX_EXPIRY_EPOCHS)
         .clamp(1, MAX_TX_EXPIRY_HORIZON_EPOCHS);
     EpochId(current_epoch.0.saturating_add(horizon))
+}
+
+/// The signed `XCRE` `expires_epoch` every wallet `FastTransfer` carries (`Z-10` / `IFR-12`):
+/// the target node's current epoch plus [`DEFAULT_TX_EXPIRY_EPOCHS`] (clamped to the consensus
+/// maximum horizon), so an unsettled payment can never be replayed or held back indefinitely.
+pub fn cli_fast_transfer_expiry(node_addr: SocketAddr) -> io::Result<EpochId> {
+    Ok(fast_transfer_expiry_from(cli_node_epoch(node_addr)?))
+}
+
+/// Pure helper: the canonical wallet `FastTransfer` expiry for a known `current_epoch`.
+#[must_use]
+pub fn fast_transfer_expiry_from(current_epoch: EpochId) -> EpochId {
+    clamp_expiry_epoch(current_epoch, Some(DEFAULT_TX_EXPIRY_EPOCHS))
 }
 
 fn publish_stealth_announcements(
@@ -209,7 +222,7 @@ pub fn build_signed_batch_fast_transfer_for_account(
                     "recipient stealth address has an invalid ML-KEM or X25519 key",
                 )
             })?;
-        let encrypted_memo = seal_stealth_memo(&memo_key, memo);
+        let encrypted_memo = seal_stealth_memo_v2(&memo_key, memo);
         outputs.push(StealthTransferOutput {
             to_stealth: stealth_out.one_time_address,
             stealth_view_tag: stealth_out.view_tag,
@@ -731,9 +744,12 @@ pub fn build_signed_direct_stealth_transfer(
                 // bits absorbed into the 1-output fee when a 2nd output would require 1.5x fee.
                 (rem_after_pay, Amount::ZERO)
             } else {
-                let change = rem_after_pay
-                    .checked_sub(two_out_min_fee)
-                    .expect("rem_after_pay > two_out_min_fee");
+                let change = rem_after_pay.checked_sub(two_out_min_fee).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "input stealth output cannot cover payment amount plus two-output fee",
+                    )
+                })?;
                 (two_out_min_fee, change)
             }
         }
@@ -758,7 +774,7 @@ pub fn build_signed_direct_stealth_transfer(
                 "recipient stealth address has an invalid ML-KEM or X25519 key",
             )
         })?;
-    let pay_enc_memo = seal_stealth_memo(&pay_memo_key, memo);
+    let pay_enc_memo = seal_stealth_memo_v2(&pay_memo_key, memo);
     outputs.push(StealthTransferOutput {
         to_stealth: pay_out.one_time_address,
         stealth_view_tag: pay_out.view_tag,
@@ -791,7 +807,7 @@ pub fn build_signed_direct_stealth_transfer(
                     "sender stealth address has an invalid ML-KEM or X25519 key",
                 )
             })?;
-        let chg_enc_memo = seal_stealth_memo(&chg_memo_key, "");
+        let chg_enc_memo = seal_stealth_memo_v2(&chg_memo_key, "");
         outputs.push(StealthTransferOutput {
             to_stealth: chg_out.one_time_address,
             stealth_view_tag: chg_out.view_tag,

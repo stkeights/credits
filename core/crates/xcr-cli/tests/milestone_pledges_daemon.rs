@@ -46,6 +46,7 @@
 //! Creating, joining and vetoing are contract operations, so each is confirmed at the next
 //! seal; the releases and refunds are paid by the seal itself.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

@@ -183,7 +183,7 @@ impl Estate {
             one_time_address: dest,
             claimant_account: claimant.address(),
             claimant_pubkey: claimant.public_key(),
-            spend_pub: heir.meta_address().spend_pub,
+            spend_pub: [0u8; 32],
             stealth_tweak,
             claim_signature: heir
                 .sign_claim(

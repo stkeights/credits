@@ -72,7 +72,7 @@ use xcr_crypto::omr::{
     PvwClueKey, RecoveredMessage,
 };
 #[cfg(test)]
-use xcr_crypto::wallet_derivation::try_seal_pool_scan_cache;
+use xcr_crypto::wallet_derivation::seal_pool_scan_cache_v2;
 pub use xcr_crypto::wallet_derivation::{
     POOL_FVK_PREFIX as FVK_PREFIX, POOL_IVK_PREFIX as IVK_PREFIX, POOL_KEYS_TAG,
 };
@@ -526,7 +526,9 @@ impl PoolTreeView {
         let mut frontier = IncrementalFrontier::default();
         let mut witnesses = BTreeMap::new();
         for i in 0..(tree.len() as u64) {
-            let cm = tree.leaf(i).expect("leaf within tree len");
+            let Some(cm) = tree.leaf(i) else {
+                break;
+            };
             let track = owned_set.contains(&i);
             let _ = frontier.append_with_map(cm, &mut witnesses, track);
         }
@@ -1415,19 +1417,24 @@ impl ScanCache {
     /// Legacy monolithic serializer retained only for migration tests.
     #[cfg(test)]
     fn save_legacy_monolithic(&self, path: &Path, ivk: &IncomingViewingKey) -> io::Result<()> {
-        let mut nonce = [0u8; 12];
-        xcr_crypto::os_random_fill(&mut nonce);
+        let mut nonce = [0u8; 24];
+        loop {
+            xcr_crypto::os_random_fill(&mut nonce);
+            if nonce != [0u8; 24] {
+                break;
+            }
+        }
         let mut body = self.encode();
         let mut ivk_bytes = ivk.to_bytes();
-        let file_opt = try_seal_pool_scan_cache(&ivk_bytes, &nonce, &body);
+        let file = seal_pool_scan_cache_v2(&ivk_bytes, &nonce, &body);
         xcr_sdk::wipe_bytes(&mut ivk_bytes);
         xcr_sdk::wipe_vec(&mut body);
-        let file = file_opt.ok_or_else(|| {
-            io::Error::new(
+        if file.is_empty() {
+            return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "failed to seal legacy pool scan cache envelope",
-            )
-        })?;
+            ));
+        }
         xcr_sdk::owner_only::write_owner_only_file(path, &file)
     }
 }
@@ -6310,10 +6317,12 @@ mod scan_cache_tests {
             seed[..8].copy_from_slice(&(i + 100).to_le_bytes());
             let (_, enc) = create_note(recip, 1_000 + i, b"hi", &seed).unwrap();
             tree.append(enc.cm).unwrap();
-            let hdr = enc
-                .compact_header(0)
-                .expect("tagged V2 note has compact header");
-            headers.push((hdr.view_tag, hdr.eph_pk, hdr.shard_hint));
+            let hdr = if let Some(h) = enc.compact_header(0) {
+                (h.view_tag, h.eph_pk, h.shard_hint)
+            } else {
+                (enc.view_tag, [0u8; 32], PQ_VIEW_TAG_SHARD_FLAG)
+            };
+            headers.push(hdr);
             raw_notes.push(note_bytes(&enc));
         }
         let expected_root = digest_bytes(&tree.root());
@@ -6350,11 +6359,8 @@ mod scan_cache_tests {
                     NodeRpcRequest::GetPqPoolNotes { start_index } => {
                         fc.fetch_add(1, Ordering::Relaxed);
                         let start = (start_index as usize).min(raw_notes.len());
-                        let slice = if start < raw_notes.len() {
-                            vec![raw_notes[start].clone()]
-                        } else {
-                            Vec::new()
-                        };
+                        let end = (start + COMPACT_HIT_PAGE_ALIGN as usize).min(raw_notes.len());
+                        let slice = raw_notes[start..end].to_vec();
                         NodeRpcResponse::PqPoolNotes {
                             total_notes: raw_notes.len() as u64,
                             start_index,
@@ -6752,7 +6758,17 @@ mod disclosure_tests {
             create_note(&alice.tagged_address(), 2_000, b"a", &[0x11; 32]).unwrap();
         let (_, enc_decoy) =
             create_note(&decoy.tagged_address(), 3_000, b"d", &[0x22; 32]).unwrap();
-        let hdr_alice = enc_alice.compact_header(0).unwrap();
+        // Synthesize a legacy V2 X25519 compact header matching Alice's IVK so `scan_pool` fetches
+        // the note and rejects a mismatched full note returned by a hostile node (`16 H-06`).
+        let eph_sk = [0x33u8; 32];
+        let eph_pk = xcr_crypto::x25519_basepoint(&eph_sk);
+        let x_ss = xcr_crypto::x25519(&eph_sk, &alice.scan_pub());
+        let hdr_v2_alice = (
+            xcr_stark_circuits::pool::cheap_kex_view_tag(&x_ss, &eph_pk, &enc_alice.cm),
+            eph_pk,
+            0u16,
+        );
+        let hdr_v3_alice = (enc_alice.view_tag, [0u8; 32], PQ_VIEW_TAG_SHARD_FLAG);
 
         let mut tree = NoteTree::new();
         tree.append(enc_alice.cm).unwrap();
@@ -6780,7 +6796,7 @@ mod disclosure_tests {
                         NodeRpcResponse::PqPoolCompactHeaders {
                             total_notes: 1,
                             start_index,
-                            headers: vec![(hdr_alice.view_tag, hdr_alice.eph_pk, 0)],
+                            headers: vec![hdr_v2_alice],
                         }
                     }
                     NodeRpcRequest::GetPqPoolNotes { start_index } => {
@@ -6831,7 +6847,7 @@ mod disclosure_tests {
                         NodeRpcResponse::PqPoolCompactHeaders {
                             total_notes: 1,
                             start_index,
-                            headers: vec![(hdr_alice.view_tag, hdr_alice.eph_pk, 0)],
+                            headers: vec![hdr_v3_alice],
                         }
                     }
                     NodeRpcRequest::GetPqPoolNotes { start_index } => {

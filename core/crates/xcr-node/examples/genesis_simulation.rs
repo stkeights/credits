@@ -32,6 +32,8 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 //! An end-to-end demonstration of Credits on one machine: mining shares, a live four-socket
 //! payment, private proofs, the three-round BFT DAG, the reserve vault and a light client.
 //!
@@ -339,13 +341,16 @@ pub fn run_genesis_simulation() -> GenesisSimulationSummary {
     };
 
     let alice_before_payment = alice.account.clone();
-    let payment = alice.build_fast_payment(
-        &chain,
-        &merchant.stealth_meta_address(),
-        spend_amount,
-        fee_amount,
-        Some(invoice_memo),
-    );
+    let payment = alice
+        .build_fast_payment(
+            &chain,
+            &merchant.stealth_meta_address(),
+            spend_amount,
+            fee_amount,
+            Some(invoice_memo),
+            EpochId(xcr_primitives::DEFAULT_TX_EXPIRY_EPOCHS),
+        )
+        .expect("merchant meta-address is valid");
 
     // 7. Live Multi-Thread OS UDP Socket 1-RTT Quorum Fanout + State Finality!
     let udp_validators = vec![

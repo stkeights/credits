@@ -100,9 +100,15 @@ fn parse_proxy_pubkey(proxy_pubkey_hex66: &str) -> io::Result<PublicKey> {
     })?;
     let scheme = SignatureScheme::from_u8(raw[0])
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid pubkey scheme"))?;
+    let root: [u8; 32] = raw[1..33].try_into().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pass 66-hex delegate pubkey from `pocket-id`",
+        )
+    })?;
     Ok(PublicKey {
         scheme,
-        merkle_root: Hash32::from_bytes(raw[1..33].try_into().unwrap()),
+        merkle_root: Hash32::from_bytes(root),
     })
 }
 

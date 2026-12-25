@@ -91,7 +91,7 @@ impl NodeState {
                     // `(src, tx.id)`, and NEVER issue EdgeRelay receipts for already-finalized txs.
                     const VOTE_REISSUE_COOLDOWN: Duration = Duration::from_millis(500);
                     const MAX_VOTE_REISSUE_ENTRIES: usize = 4_096;
-                    if tx.id == tx_signing_digest(&self.config.chain, &tx.kind)
+                    if tx.id == xcr_consensus::tx_signing_digest_for_tx(&self.config.chain, &tx)
                         && tx.check_expiry_at(self.consensus.active_epoch).is_ok()
                     {
                         let now = Instant::now();
@@ -336,7 +336,7 @@ impl NodeState {
         if tx.signature_bytes.is_empty()
             || tx.signature_bytes.len() > max_sig_bytes
             || bulletproof_672.len() != 672
-            || tx.id != tx_signing_digest(&self.config.chain, &tx.kind)
+            || tx.id != xcr_consensus::tx_signing_digest_for_tx(&self.config.chain, tx)
             || tx.check_expiry_at(self.consensus.active_epoch).is_err()
             || fast_path_slot(tx).is_none()
             || tx.fee().bits() < self.fast_pay_min_fee_bits()

@@ -39,6 +39,7 @@
 //! not count the stranger as a peer until it has proven a hybrid identity over the whole
 //! handshake, and must itself prove the identity it announced when it started (`peer_id`).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;

@@ -207,7 +207,7 @@ impl GuardianPack {
     /// ([`SOS_PACK_PREFIX`] and url-safe base64). `entropy` must be fresh random bytes.
     pub fn seal(&self, to: &StealthMetaAddress, entropy: [u8; 32]) -> Result<String, SosError> {
         let mut body = self.encode();
-        let res = proto::seal_sos_pack_text(to, &body, entropy).ok_or(SosError::BadAddress);
+        let res = proto::seal_sos_pack_text_v2(to, &body, entropy).ok_or(SosError::BadAddress);
         xcr_secrets::wipe_vec(&mut body);
         res
     }

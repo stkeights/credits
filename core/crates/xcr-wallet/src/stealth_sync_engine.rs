@@ -57,7 +57,7 @@ pub use xcr_crypto::custody_codecs::sidecars::{
     STEALTH_OUTBOX_PURPOSE, StealthOutboxRecord as PendingStealthAnnouncement,
     decode_stealth_outbox_records, encode_stealth_outbox_records,
 };
-use xcr_crypto::custody_codecs::sidecars::{open_wallet_file, try_seal_wallet_file};
+use xcr_crypto::custody_codecs::sidecars::{open_wallet_file, try_seal_wallet_file_v2};
 use xcr_crypto::{StealthMetaAddress, StealthOutput};
 use xcr_p2p::rpc::{NodeRpcRequest, NodeRpcResponse};
 use xcr_p2p::{ContractWaitPolicy, FnRpcObserver, RpcEvent, RpcTransport};
@@ -142,14 +142,14 @@ fn save_pending_stealth_announcements(
             format!("invalid XCRSOUT1 pending stealth announcement journal: {e}"),
         )
     })?;
-    let mut nonce = [0u8; 12];
+    let mut nonce = [0u8; 24];
     loop {
         xcr_crypto::os_random_fill(&mut nonce);
-        if nonce != [0u8; 12] {
+        if nonce != [0u8; 24] {
             break;
         }
     }
-    let sealed = try_seal_wallet_file(seed, STEALTH_OUTBOX_PURPOSE, &plain, nonce);
+    let sealed = try_seal_wallet_file_v2(seed, STEALTH_OUTBOX_PURPOSE, &plain, nonce);
     xcr_secrets::wipe_bytes(&mut nonce);
     xcr_secrets::wipe_vec(&mut plain);
     let bytes = sealed.ok_or_else(|| {
@@ -555,12 +555,10 @@ impl<'a> StealthSyncEngine<'a> {
                 claim_bytes,
             };
             xcr_secrets::wipe_bytes(&mut stealth_tweak);
-            let claim_resp = stealth_transport_call(
-                claim_transport
-                    .as_mut()
-                    .expect("initialized when claim_matches is true"),
-                &req,
-            )?;
+            let Some(transport) = claim_transport.as_mut() else {
+                return Err(io::Error::other("claim transport not initialized"));
+            };
+            let claim_resp = stealth_transport_call(transport, &req)?;
             match claim_resp {
                 NodeRpcResponse::StealthClaimReceipt {
                     accepted: true,
@@ -687,7 +685,8 @@ mod tests {
         let mut legacy_plain = plain;
         legacy_plain[..8].copy_from_slice(&STEALTH_PENDING_MAGIC);
         let bad_sealed =
-            try_seal_wallet_file(&seed, STEALTH_OUTBOX_PURPOSE, &legacy_plain, [0x22; 12]).unwrap();
+            try_seal_wallet_file_v2(&seed, STEALTH_OUTBOX_PURPOSE, &legacy_plain, [0x22; 24])
+                .unwrap();
         write_owner_only_file(&outbox_path, &bad_sealed).unwrap();
         let err = load_pending_stealth_announcements(&outbox_path, &seed).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
@@ -869,7 +868,7 @@ mod tests {
         assert_eq!(&encoded[..8], &STEALTH_OUTBOX_MAGIC);
         assert_ne!(&encoded[..8], &STEALTH_PENDING_MAGIC);
         let sealed =
-            try_seal_wallet_file(&seed, STEALTH_OUTBOX_PURPOSE, &encoded, [0x19; 12]).unwrap();
+            try_seal_wallet_file_v2(&seed, STEALTH_OUTBOX_PURPOSE, &encoded, [0x19; 24]).unwrap();
         let opened = open_wallet_file(&seed, STEALTH_OUTBOX_PURPOSE, &sealed).unwrap();
         assert_eq!(decode_stealth_outbox_records(&opened).unwrap(), vec![entry]);
 

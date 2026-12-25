@@ -40,6 +40,7 @@
 //! minority sealing an Epoch 0 of its own, from the network harness. All are fixed on `main`,
 //! so their claims are active (`docs/CLAIMS.md`, `CLAIM-ATK-01` to `CLAIM-ATK-04`).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 

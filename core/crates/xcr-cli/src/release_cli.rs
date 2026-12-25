@@ -157,9 +157,10 @@ fn parse_member_key(hex66: &str) -> Option<PublicKey> {
         x if x == SignatureScheme::SlhDsa256s as u8 => SignatureScheme::SlhDsa256s,
         _ => return None,
     };
+    let root: [u8; 32] = raw[1..].try_into().ok()?;
     Some(PublicKey {
         scheme,
-        merkle_root: Hash32(raw[1..].try_into().expect("33 - 1 bytes")),
+        merkle_root: Hash32(root),
     })
 }
 

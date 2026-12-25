@@ -820,7 +820,9 @@ fn a_validator_only_settles_fees_it_has_seen_paid() {
     assert_eq!(verdict(&b, &known, &body, true, 499), Verdict::AwaitingFees);
     assert_eq!(verdict(&b, &known, &body, true, -3), Verdict::AwaitingFees);
     assert_eq!(verdict(&b, &known, &body, true, 500), Verdict::Valid);
-    assert_eq!(verdict(&b, &known, &body, true, 9_000), Verdict::Valid);
+    assert_eq!(verdict(&b, &known, &body, true, 550), Verdict::Valid);
+    // `B-09`: settling < 90% of known fees (`500 < 90% of 9,000`) is rejected as `Invalid`.
+    assert_eq!(verdict(&b, &known, &body, true, 9_000), Verdict::Invalid);
 }
 
 /// Whoever builds a seal can't credit an author (itself, say) with more shares than every

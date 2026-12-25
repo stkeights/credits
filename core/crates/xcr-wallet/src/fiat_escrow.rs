@@ -62,8 +62,8 @@ use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Address, Amount, Hash32};
 use xcr_sdk::{
     AtomicSwapOffer, CredScript, CredWitnessItem, compute_claim_commitment, decode_hex_32,
-    encode_witness_stack, endorsement_issue_digest, hex_decode_array, hex_encode, random_salt16,
-    script_vault_lock_digest, script_vault_spend_digest,
+    endorsement_issue_digest, hex_decode_array, hex_encode, random_salt16,
+    script_vault_lock_digest, script_vault_spend_digest, try_encode_witness_stack,
 };
 
 /// Endorsement schema recorded for a buyer after each completed fiat trade.
@@ -610,12 +610,17 @@ pub fn seller_release_fiat_escrow(
         (0, buyer_sig),
         (1, seller_sig),
     ])];
+    let script_bytes = script
+        .try_to_bytes()
+        .map_err(|_| io::Error::other("CredScript exceeds encoding limit"))?;
+    let witness_bytes = try_encode_witness_stack(&witness)
+        .map_err(|_| io::Error::other("witness stack exceeds encoding limit"))?;
     let spend = rpc_call(
         node,
         &NodeRpcRequest::SpendScriptVault {
             vault_id: escrow.vault_id,
-            script_bytes: script.to_bytes(),
-            witness_bytes: encode_witness_stack(&witness),
+            script_bytes,
+            witness_bytes,
             payouts,
         },
         Duration::from_secs(3),

@@ -181,7 +181,7 @@ pub fn set_decoy(
     if xcr_crypto::ct_eq_slice(opened.seed.as_bytes(), decoy_seed) {
         return Err(DuressError::SameWallet);
     }
-    let mine = opened.slot.expect("two-slot file");
+    let mine = opened.slot.ok_or(DuressError::WrongPassword)?;
     let header = new_header();
     let mut out = [0u8; PAIRED_WALLET_LEN];
     out[..KEYSTORE_HEADER_LEN].copy_from_slice(&header);
@@ -212,7 +212,7 @@ pub fn clear_decoy(raw: &[u8], password: &str) -> Result<[u8; PAIRED_WALLET_LEN]
         // matched a decoy slot (`16 H-04`).
         return Err(DuressError::WrongPassword);
     }
-    let mine = opened.slot.expect("two-slot file");
+    let mine = opened.slot.ok_or(DuressError::WrongPassword)?;
     Ok(seal_alone_in_slot(opened.seed.as_bytes(), password, mine)?)
 }
 

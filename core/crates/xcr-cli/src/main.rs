@@ -831,7 +831,7 @@ fn run_cli_main() {
         exit_cli(run_release_verify_cli(cmd, &args[1..]));
     }
 
-    let mut node_addr: SocketAddr = "127.0.0.1:9400".parse().unwrap();
+    let mut node_addr = SocketAddr::from(([127, 0, 0, 1], 9400));
     let mut node_list: Vec<SocketAddr> = Vec::new();
     let mut node_given = false;
     let mut wallet_path = PathBuf::from("./credit.wallet");

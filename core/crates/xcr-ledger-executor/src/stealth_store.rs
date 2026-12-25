@@ -120,11 +120,7 @@ impl Default for StealthAnnouncementLog {
 impl StealthAnnouncementLog {
     /// Creates an empty sequence log.
     pub fn new() -> Self {
-        let by_view_tag: Vec<Vec<u64>> = (0..256).map(|_| Vec::new()).collect();
-        let by_view_tag: Box<[Vec<u64>; 256]> = by_view_tag
-            .into_boxed_slice()
-            .try_into()
-            .expect("256 view_tag buckets");
+        let by_view_tag: Box<[Vec<u64>; 256]> = Box::new(std::array::from_fn(|_| Vec::new()));
         Self {
             entries: Vec::new(),
             by_view_tag,

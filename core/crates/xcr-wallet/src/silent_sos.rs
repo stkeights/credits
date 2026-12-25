@@ -203,8 +203,10 @@ fn open_kit(kit_path: &Path, seed: &[u8; 32]) -> Option<SosKit> {
 }
 
 fn save_kit(kit_path: &Path, decoy_seed: &[u8; 32], kit: &SosKit) -> Result<(), String> {
-    write_atomically(kit_path, &kit.seal(decoy_seed, os_random_32()))
-        .map_err(|e| format!("Couldn't save: {e}"))
+    let sealed = kit
+        .seal(decoy_seed, os_random_32())
+        .map_err(|e| format!("Couldn't seal kit: {e:?}"))?;
+    write_atomically(kit_path, &sealed).map_err(|e| format!("Couldn't save: {e}"))
 }
 
 /// The decoy's seed on this run's network, for setting up SOS from the real wallet. `password`
@@ -396,7 +398,8 @@ fn raise_unwatched(
     kit.guardians
         .iter()
         .map(|g| {
-            let nonce: [u8; 8] = os_random_32()[..8].try_into().expect("8 bytes");
+            let r = os_random_32();
+            let nonce: [u8; 8] = [r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]];
             let memo = SosMessage::new(reason, vault_owner, withdrawal_id, now_unix, nonce)
                 .to_memo(&g.key);
             let to = g.meta.to_uri();
@@ -2133,12 +2136,12 @@ mod tests {
         );
 
         let alert = "SOS test alert";
-        let sealed = xcr_crypto::seal_stealth_memo(&memo_key, alert);
+        let sealed = xcr_crypto::seal_stealth_memo_v2(&memo_key, alert);
         assert_eq!(
             open_sos_memo(&scan_memo_key, &sealed).as_deref(),
             Some(alert)
         );
-        let under_stealth_tweak = xcr_crypto::seal_stealth_memo(&stealth_tweak, alert);
+        let under_stealth_tweak = xcr_crypto::seal_stealth_memo_v2(&stealth_tweak, alert);
         assert_eq!(open_sos_memo(&scan_memo_key, &under_stealth_tweak), None);
 
         // The retired SHA-256 keystream format (`XCR.STEALTH.MEMO_ENC.V1`), as old wallets sealed it.

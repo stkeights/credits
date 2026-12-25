@@ -1090,7 +1090,7 @@ impl NodeState {
         }
         if batch_id == Hash32::ZERO
             || merkle_proof.len() > xcr_p2p::p2p::MAX_COMPACT_FINALITY_PROOF_DEPTH
-            || tx.id != tx_signing_digest(&self.config.chain, &tx.kind)
+            || tx.id != xcr_consensus::tx_signing_digest_for_tx(&self.config.chain, &tx)
         {
             self.record_peer_misbehavior(src, 1);
             return Ok(Flow::Continue);

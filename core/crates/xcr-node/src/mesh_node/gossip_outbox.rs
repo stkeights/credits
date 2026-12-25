@@ -276,7 +276,9 @@ pub(super) fn broadcast_encrypted(
         return;
     }
     let hash = domain_hash("XCR.GOSSIP.EPIDEMIC_SEED.V1", &[&encoded]);
-    let mut cursor = u64::from_le_bytes(hash.0[..8].try_into().unwrap()) as usize;
+    let hb = &hash.0;
+    let mut cursor =
+        u64::from_le_bytes([hb[0], hb[1], hb[2], hb[3], hb[4], hb[5], hb[6], hb[7]]) as usize;
     let targets = select_epidemic_targets(sessions, exclude, EPIDEMIC_GOSSIP_FANOUT, &mut cursor);
     for addr in targets {
         if let Some(peer) = sessions.get_mut(&addr)

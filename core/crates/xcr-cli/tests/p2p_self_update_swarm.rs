@@ -42,6 +42,7 @@
 //!    to `Peer A` and no HTTPS URL), pre-flight `--self-check` execution (and broken-binary
 //!    quarantine), plus live atomic `.prev` binary swap & restart on `Peer C`!
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

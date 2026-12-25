@@ -429,17 +429,19 @@ fn dry_run_never_mutates_live_state_or_disk() {
     )
     .unwrap();
     let mut anns = BTreeMap::new();
-    let (res, emitted) = ledger.dry_run_operation(|staged| {
-        crate::inheritance::distribute_amount_to_legacy_allocations(
-            Hash32([0xD1; 32]),
-            alice.address(),
-            std::slice::from_ref(&alloc),
-            vec![(alloc.destination, Amount::from_credits(10).unwrap())],
-            staged,
-            &mut anns,
-            Some(&dir),
-        )
-    });
+    let (res, emitted) = ledger
+        .try_dry_run_operation(|staged| {
+            crate::inheritance::distribute_amount_to_legacy_allocations(
+                Hash32([0xD1; 32]),
+                alice.address(),
+                std::slice::from_ref(&alloc),
+                vec![(alloc.destination, Amount::from_credits(10).unwrap())],
+                staged,
+                &mut anns,
+                Some(&dir),
+            )
+        })
+        .unwrap();
     assert!(res.is_ok());
     assert!(emitted > 0);
     // Live ledger state and disk files are completely untouched:
@@ -1087,7 +1089,7 @@ fn h10_forged_stealth_claim_cannot_grief_reserved_stealth() {
         one_time_address: ota,
         claimant_account: victim_acct.address(),
         claimant_pubkey: victim_acct.public_key(),
-        spend_pub: victim_stealth.meta_address().spend_pub,
+        spend_pub: [0u8; 32],
         stealth_tweak,
         claim_signature: victim_stealth
             .sign_claim(&chain, &ota, &victim_acct.address(), &stealth_tweak)
@@ -1142,17 +1144,19 @@ fn m01_dry_run_and_open_group_estate_cascade_do_not_leak_stealth_announcements()
     let root_before = ledger.state_merkle_root();
 
     // 1. Dry-run must leave `anns`, `ledger`, and disk untouched.
-    let (dry_res, count) = ledger.dry_run_operation(|l| {
-        crate::inheritance::pay_estate(
-            Hash32([0xa5; 32]),
-            owner,
-            &policy,
-            Amount::from_credits(3).unwrap(),
-            l,
-            &mut anns,
-            Some(&dir),
-        )
-    });
+    let (dry_res, count) = ledger
+        .try_dry_run_operation(|l| {
+            crate::inheritance::pay_estate(
+                Hash32([0xa5; 32]),
+                owner,
+                &policy,
+                Amount::from_credits(3).unwrap(),
+                l,
+                &mut anns,
+                Some(&dir),
+            )
+        })
+        .unwrap();
     assert!(dry_res.is_ok());
     assert!(count > 0);
     assert!(

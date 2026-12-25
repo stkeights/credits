@@ -1068,7 +1068,8 @@ pub fn cli_init_wallet(
     let seed = ZeroizingSeed::new(seed_entropy);
     xcr_sdk::wipe_bytes(&mut seed_entropy);
     save_wallet_seed(wallet_path, seed.as_bytes())?;
-    let grant_from_miner = Amount::from_credits(20).unwrap();
+    let grant_from_miner =
+        Amount::from_credits(20).ok_or_else(|| io::Error::other("grant amount overflow"))?;
     let daily_limit = xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT;
     let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(seed.as_bytes(), cli_network());
     let (address, public_key, signature) = xcr_sdk::sign_account_registration(

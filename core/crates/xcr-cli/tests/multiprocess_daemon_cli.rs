@@ -38,6 +38,7 @@
 //! the daemon process, spawns a SECOND OS daemon process over the same disk WAL directory, and
 //! verifies bit-identical crash-safe state persistence across OS process restarts.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

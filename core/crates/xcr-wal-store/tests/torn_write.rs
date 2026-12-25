@@ -40,6 +40,7 @@
 //! become a record with some other root. A file of only `0x00` bytes is refused.
 //! A pre-zeroed sector (a `SCRUB_SECTOR_BYTES` run of `0x00`) is not a record.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::fs;
 use std::io;
 use std::path::PathBuf;

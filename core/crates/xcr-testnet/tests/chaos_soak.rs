@@ -32,6 +32,7 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 
 //! End-to-end multi-process adversarial launch and recovery chaos soak (`IFR-16`).

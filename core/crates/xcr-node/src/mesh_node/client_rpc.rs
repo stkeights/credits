@@ -1097,12 +1097,16 @@ impl NodeState {
                 }
             }
             Some(anchor) => {
-                eprintln!(
-                    "[checkpoint] persisted Suite-0x04 anchor ({}..={}) is {} B, exceeding RPC wire cap {} B",
-                    anchor.from_epoch,
-                    anchor.to_epoch,
-                    anchor.checkpoint_bytes.len(),
-                    xcr_p2p::rpc::MAX_RECURSIVE_CHECKPOINT_BYTES,
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "checkpoint",
+                    &format!(
+                        "persisted Suite-0x04 anchor ({}..={}) is {} B, exceeding RPC wire cap {} B",
+                        anchor.from_epoch,
+                        anchor.to_epoch,
+                        anchor.checkpoint_bytes.len(),
+                        xcr_p2p::rpc::MAX_RECURSIVE_CHECKPOINT_BYTES,
+                    ),
                 );
                 NodeRpcResponse::RecursiveCheckpoint {
                     found: false,

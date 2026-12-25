@@ -95,11 +95,12 @@ fn decision(name: &str, holds: bool) -> Result<(), String> {
 }
 
 fn ip(text: &str) -> IpAddr {
-    text.parse().expect("probe address")
+    text.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
 }
 
 fn sock(text: &str) -> SocketAddr {
-    text.parse().expect("probe socket")
+    text.parse()
+        .unwrap_or_else(|_| SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
 }
 
 fn v4(octets: [u8; 4], port: u16) -> SocketAddr {
@@ -560,8 +561,13 @@ fn krpc() -> Result<(), String> {
         empty.peers.is_empty() && empty.nodes.is_empty() && empty.token.is_none(),
     )?;
 
-    let v6 = SocketAddrV6::new("2001:4860:4860::8888".parse().unwrap(), 1, 0, 0);
-    let multi = SocketAddrV6::new("ff02::1".parse().unwrap(), 1, 0, 0);
+    let v6 = SocketAddrV6::new(
+        Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888),
+        1,
+        0,
+        0,
+    );
+    let multi = SocketAddrV6::new(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1), 1, 0, 0);
     let none = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 1, 0, 0);
     let node6 = MainlineDhtNode6 {
         node_id: [0x44; 20],

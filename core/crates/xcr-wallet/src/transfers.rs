@@ -44,10 +44,10 @@ use crate::node_rpc::rpc_call;
 use xcr_bulletproofs::BulletproofRange64;
 use xcr_crypto::{
     Scalar, StealthMetaAddress, StealthOutput, derive_stealth_output_with_memo_key, domain_hash,
-    os_random_32, seal_stealth_memo, zeroize_bytes,
+    os_random_32, seal_stealth_memo_v2, zeroize_bytes,
 };
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, ChainDomain, Hash32, Transaction, TransactionKind};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, Transaction, TransactionKind};
 use xcr_sdk::{
     EncryptedActivityLog, HandleLookup, LocalHandleBook, RotatedAccountBinding,
     resolve_stealth_target_for_network,
@@ -594,16 +594,29 @@ pub(crate) fn send_bulletproof_payment_for_binding_inner(
         commitment: commitment_hash,
         innocence_nullifier: None,
     };
-    let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer_agile(&crate::cli_chain(), &mut kp, &kind)
-        .map_err(|e| {
+    let expires_epoch = match crate::cli_fast_transfer_expiry(node_addr) {
+        Ok(e) => e,
+        Err(e) => {
             zeroize_bytes(&mut memo_key);
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("agile FastTransfer signing failed: {e:?}"),
-            )
-        })?;
+            return Err(e);
+        }
+    };
+    let signed_tx = xcr_sdk::sign_fast_transaction_agile(
+        &crate::cli_chain(),
+        &mut kp,
+        kind,
+        Some(expires_epoch),
+    )
+    .map_err(|e| {
+        zeroize_bytes(&mut memo_key);
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("agile FastTransfer signing failed: {e:?}"),
+        )
+    })?;
+    let tx_id = signed_tx.id;
 
-    let encrypted_memo = seal_stealth_memo(&memo_key, &final_memo);
+    let encrypted_memo = seal_stealth_memo_v2(&memo_key, &final_memo);
     zeroize_bytes(&mut memo_key);
     let output_bytes = stealth_out.to_bytes();
 
@@ -625,7 +638,7 @@ pub(crate) fn send_bulletproof_payment_for_binding_inner(
     }
 
     let req = NodeRpcRequest::SubmitBulletproofFastPay {
-        tx: Transaction::new(tx_id, kind, sig_bytes),
+        tx: signed_tx,
         value_commitment: v_commit.to_bytes(),
         bulletproof_672: bp_bytes,
     };
@@ -695,6 +708,7 @@ pub fn build_signed_compact_fast_transfer_agile(
     amount: Amount,
     fee: Amount,
     memo: &str,
+    expires_epoch: EpochId,
 ) -> io::Result<(Transaction, [u8; 32], StealthOutput, Vec<u8>)> {
     let mut kp = binding.signing_keypair(master_seed).ok_or_else(|| {
         io::Error::new(
@@ -729,22 +743,17 @@ pub fn build_signed_compact_fast_transfer_agile(
         commitment: commitment_hash,
         innocence_nullifier: None,
     };
-    let (tx_id, sig_bytes) =
-        xcr_sdk::sign_fast_transfer_agile(chain, &mut kp, &kind).map_err(|e| {
+    let signed_tx = xcr_sdk::sign_fast_transaction_agile(chain, &mut kp, kind, Some(expires_epoch))
+        .map_err(|e| {
             zeroize_bytes(&mut memo_key);
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("agile FastTransfer signing failed: {e:?}"),
             )
         })?;
-    let encrypted_memo = seal_stealth_memo(&memo_key, memo);
+    let encrypted_memo = seal_stealth_memo_v2(&memo_key, memo);
     zeroize_bytes(&mut memo_key);
-    Ok((
-        Transaction::new(tx_id, kind, sig_bytes),
-        v_commit_bytes,
-        stealth_out,
-        encrypted_memo,
-    ))
+    Ok((signed_tx, v_commit_bytes, stealth_out, encrypted_memo))
 }
 
 /// Builds an offline-verifiable signed 1-RTT plaintext `FastTransfer` using the deterministic
@@ -762,6 +771,7 @@ pub fn build_signed_compact_fast_transfer(
     amount: Amount,
     fee: Amount,
     memo: &str,
+    expires_epoch: EpochId,
 ) -> io::Result<(Transaction, [u8; 32], StealthOutput, Vec<u8>)> {
     let from = xcr_sdk::account_keypair(master_seed).address();
     let binding = RotatedAccountBinding::from_key_record(from, None);
@@ -775,6 +785,7 @@ pub fn build_signed_compact_fast_transfer(
         amount,
         fee,
         memo,
+        expires_epoch,
     )
 }
 
@@ -1000,6 +1011,7 @@ pub(crate) fn send_compact_fast_payment_for_binding_inner(
         uri_memo.unwrap_or_default()
     };
 
+    let expires_epoch = crate::cli_fast_transfer_expiry(node_addr)?;
     let (tx, v_commit_bytes, stealth_out, encrypted_memo) =
         build_signed_compact_fast_transfer_agile(
             &crate::cli_chain(),
@@ -1011,6 +1023,7 @@ pub(crate) fn send_compact_fast_payment_for_binding_inner(
             final_amount,
             fee,
             &final_memo,
+            expires_epoch,
         )?;
 
     let output_bytes = stealth_out.to_bytes();
@@ -1220,6 +1233,7 @@ mod tests {
             amount,
             fee,
             "coffee order #42",
+            EpochId(100),
         )
         .expect("compact fast transfer builds cleanly");
 
@@ -1267,6 +1281,7 @@ mod tests {
             amount,
             fee,
             "",
+            EpochId(100),
         )
         .expect("nonce 1 compact fast transfer");
         let sig1 = Signature::from_bytes(&tx1.signature_bytes).expect("valid signature");
@@ -1320,6 +1335,7 @@ mod tests {
             amount,
             fee,
             "coffee order #42",
+            EpochId(100),
         )
         .expect("second payment at the same nonce");
         assert_ne!(stealth_out0.ephemeral_pub, stealth_again.ephemeral_pub);
@@ -1351,7 +1367,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let mut saw_zero_proof = false;
             let mut announced_memo = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..4 {
                 let (src, pkt) = ep.recv_packet().expect("receive RPC packet");
                 let req = NodeRpcRequest::decode(&pkt.frame.payload).expect("decode RPC request");
                 let resp = match req {
@@ -1395,6 +1411,14 @@ mod tests {
                             message: "accepted compact fast transfer".to_owned(),
                         }
                     }
+                    NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
+                        epoch: xcr_primitives::EpochId(0),
+                        circulating_supply: Amount::from_credits(1_000).unwrap(),
+                        total_burned: Amount::ZERO,
+                        finalized_tx_count: 0,
+                        state_root: Hash32::ZERO,
+                        validator_address: Address::ZERO,
+                    },
                     NodeRpcRequest::AnnounceStealthOutputV3 { encrypted_memo, .. } => {
                         announced_memo = encrypted_memo;
                         NodeRpcResponse::AckStealthAnnounce
@@ -1495,6 +1519,14 @@ mod tests {
                     continue;
                 };
                 let resp = match req {
+                    NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
+                        epoch: xcr_primitives::EpochId(0),
+                        circulating_supply: Amount::from_credits(1_000).unwrap(),
+                        total_burned: Amount::ZERO,
+                        finalized_tx_count: 0,
+                        state_root: Hash32::ZERO,
+                        validator_address: Address::ZERO,
+                    },
                     NodeRpcRequest::GetAccount { .. } => NodeRpcResponse::AccountInfo {
                         found: true,
                         balance: Amount::from_credits(50).unwrap(),
@@ -1573,6 +1605,7 @@ mod tests {
             huge_amount,
             Amount::from_bits(MIN_BASE_FEE_BITS),
             "treasury settlement",
+            EpochId(100),
         )
         .expect("SLH-DSA-256s u128 fast transfer must build");
         let slh_pub = xcr_sdk::slh_dsa_256s_account_keypair(&sender_seed).public_key();

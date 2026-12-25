@@ -136,7 +136,7 @@ struct Opts {
 impl Opts {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut o = Self {
-            node: "127.0.0.1:9400".parse().unwrap(),
+            node: SocketAddr::from(([127, 0, 0, 1], 9400)),
             node_given: false,
             wallet: PathBuf::from("./credit.wallet"),
             wallet_file: None,

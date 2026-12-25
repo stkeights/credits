@@ -44,7 +44,7 @@ use std::time::Duration;
 
 use xcr_consensus::NetworkProfile;
 use xcr_crypto::custody_codecs::{
-    ROOT_PIN_MAGIC, open_root_pin_envelope, try_seal_root_pin_envelope,
+    ROOT_PIN_MAGIC, ROOT_PIN_MAGIC_V2, open_root_pin_envelope, try_seal_root_pin_envelope_v2,
 };
 use xcr_crypto::os_random_fill;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
@@ -551,7 +551,8 @@ fn load_root_pins(pin_path: &Path, seed: &[u8; 32]) -> io::Result<Vec<RootPinEnt
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    if raw.len() < 8 + 12 + 4 + 16 || raw[..8] != ROOT_PIN_MAGIC {
+    if raw.len() < 8 + 12 + 4 + 16 || (raw[..8] != ROOT_PIN_MAGIC_V2 && raw[..8] != ROOT_PIN_MAGIC)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "SECURITY ALERT: malformed <wallet>.rootpin header",
@@ -643,14 +644,14 @@ fn save_root_pins(pin_path: &Path, seed: &[u8; 32], entries: &[RootPinEntry]) ->
         pt.extend_from_slice(&e.highest_epoch.to_le_bytes());
         pt.extend_from_slice(e.state_root.as_bytes());
     }
-    let mut nonce = [0u8; 12];
+    let mut nonce = [0u8; 24];
     loop {
         os_random_fill(&mut nonce);
-        if nonce != [0u8; 12] {
+        if nonce != [0u8; 24] {
             break;
         }
     }
-    let out = try_seal_root_pin_envelope(seed, &pt, nonce)
+    let out = try_seal_root_pin_envelope_v2(seed, &pt, nonce)
         .ok_or_else(|| io::Error::other("failed to seal <wallet>.rootpin envelope"))?;
     xcr_sdk::owner_only::write_owner_only_file(pin_path, &out)
 }

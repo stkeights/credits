@@ -40,6 +40,7 @@
 //! - **Bundles:** a sell, payments and a buy settle together with the limit the wallet worked
 //!   out; a bundle with one impossible step, or a tighter XCR limit, changes nothing.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

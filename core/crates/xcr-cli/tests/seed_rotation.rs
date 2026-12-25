@@ -35,6 +35,7 @@
 //! Finding and replacing keys made by earlier builds, whose seeds came from the clock
 //! (`docs/QUANTUM_READINESS.md` §3.4). Everything here works offline.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::net::SocketAddr;
 use std::path::PathBuf;
 

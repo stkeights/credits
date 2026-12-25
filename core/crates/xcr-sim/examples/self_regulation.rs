@@ -32,6 +32,8 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 //! End-to-end deterministic simulations from Launch (Epoch 0) to Year 1,000 (Epoch 525,600,000),
 //! testing each proposed self-regulation, consensus, launch-stability, and state-hygiene rule
 //! individually and together across Wave 1 (`SR-01`..`SR-13`) and Wave 2 (`SR-14`..`SR-21`).

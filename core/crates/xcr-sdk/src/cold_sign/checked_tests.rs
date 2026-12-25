@@ -120,7 +120,7 @@ fn a_checked_request_round_trips_and_signs_the_same_digest_as_today() {
         .scan_and_open_with_memo_key(&output.stealth_output)
         .unwrap();
     assert_eq!(stealth_tweak, output.stealth_tweak);
-    let sealed = xcr_crypto::seal_stealth_memo(&output.memo_key, &request.memo);
+    let sealed = xcr_crypto::seal_stealth_memo_v2(&output.memo_key, &request.memo);
     assert_eq!(
         open_stealth_memo(&memo_key, &sealed).as_deref(),
         Some("table 4")

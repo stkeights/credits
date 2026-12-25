@@ -196,6 +196,8 @@ pub(super) fn judge_proposed_seal(
     excluded_validators: Option<&BTreeSet<Address>>,
     current_committee: Option<&QuorumCommittee>,
     eligible_edge_relays: Option<&BTreeSet<Address>>,
+    voted_wave_ids: Option<&BTreeSet<u64>>,
+    local_observed_confirm_ms: Option<u64>,
 ) -> SealJudgeOutcome {
     let settled = known.settled();
     let view = ValidatorView {
@@ -233,6 +235,8 @@ pub(super) fn judge_proposed_seal(
         excluded_validators,
         current_committee,
         eligible_edge_relays,
+        voted_wave_ids,
+        local_observed_confirm_ms,
     };
     judge_proposed_seal_step(&input)
 }

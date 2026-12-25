@@ -36,6 +36,7 @@
 //! a wallet that was never registered and swept into it; a wrong PIN and a copied claim move
 //! nothing; and a link nobody claims is taken back by its sender, but only after it expires.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

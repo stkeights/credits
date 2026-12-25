@@ -36,6 +36,7 @@
 //! wallet functions Credits Desktop and Credits Mobile call. Restarts the daemon to check the
 //! state survives a replay of its log.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

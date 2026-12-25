@@ -99,8 +99,8 @@ fn canonical_century_reimplementation_vectors_are_bit_exact() {
     let k0 = Hash32::from_bytes([0x00; 32]);
     let k1 = Hash32::from_bytes([0x80; 32]);
     let mut smt = RadixMerkleSet::new();
-    smt.insert(k1);
-    smt.insert(k0);
+    smt.try_insert(k1).unwrap();
+    smt.try_insert(k0).unwrap();
     assert_eq!(
         smt.root(),
         smt_branch_hash(0, &smt_leaf_hash(&k0), &smt_leaf_hash(&k1))

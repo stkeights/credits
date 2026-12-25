@@ -35,6 +35,7 @@
 //! Trade-only keys end to end on a real daemon: a key without limits is refused,
 //! orders stay inside the band its owner set, and a revoke removes the key.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

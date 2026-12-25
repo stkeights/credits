@@ -64,8 +64,10 @@ const PENDING_LEN: usize = 8 + 16 + 8;
 /// The sealed ledger's plain body: always this long, padded with zeros.
 pub const VAULT_LEDGER_PLAIN_LEN: usize =
     1 + 16 + 8 + 1 + MAX_PENDING_VAULT_WITHDRAWALS * PENDING_LEN;
-/// A sealed ledger file: nonce, sealed body, tag.
-pub const VAULT_LEDGER_SEALED_LEN: usize = 12 + VAULT_LEDGER_PLAIN_LEN + 16;
+/// Legacy V1 sealed ledger file length (12-byte ChaCha20-Poly1305 nonce + body + 16-byte tag).
+pub const VAULT_LEDGER_SEALED_LEN_V1: usize = 12 + VAULT_LEDGER_PLAIN_LEN + 16;
+/// Current V2 sealed ledger file length (`XCRWAL02` 8B magic + 24B XChaCha20-Poly1305 nonce + body + 16B tag).
+pub const VAULT_LEDGER_SEALED_LEN: usize = 8 + 24 + VAULT_LEDGER_PLAIN_LEN + 16;
 /// The AEAD purpose (and associated data) of the sealed ledger.
 const SEAL_PURPOSE: &str = "XCR.VAULT_LEDGER.V1";
 
@@ -114,7 +116,7 @@ pub fn seal_vault_ledger(seed: &[u8; 32], vault: &VaultState) -> Vec<u8> {
 /// `seed`, or a clear-text ledger an earlier build wrote (which must then be sealed over at once:
 /// see [`VaultLedgerRead`]).
 pub fn open_vault_ledger(seed: &[u8; 32], raw: &[u8], vault: &mut VaultState) -> VaultLedgerRead {
-    if raw.len() == VAULT_LEDGER_SEALED_LEN {
+    if raw.len() == VAULT_LEDGER_SEALED_LEN || raw.len() == VAULT_LEDGER_SEALED_LEN_V1 {
         if let Some(plain) = crate::payment_receipts::open_for_wallet(seed, SEAL_PURPOSE, raw)
             && apply_sealed_body(vault, &plain)
         {
@@ -141,8 +143,38 @@ fn apply_sealed_body(vault: &mut VaultState, plain: &[u8]) -> bool {
     if plain.len() != VAULT_LEDGER_PLAIN_LEN || plain[0] != SEALED_VERSION {
         return false;
     }
-    let u64_at = |at: usize| u64::from_le_bytes(plain[at..at + 8].try_into().expect("8 bytes"));
-    let u128_at = |at: usize| u128::from_le_bytes(plain[at..at + 16].try_into().expect("16 bytes"));
+    let u64_at = |at: usize| {
+        u64::from_le_bytes([
+            plain[at],
+            plain[at + 1],
+            plain[at + 2],
+            plain[at + 3],
+            plain[at + 4],
+            plain[at + 5],
+            plain[at + 6],
+            plain[at + 7],
+        ])
+    };
+    let u128_at = |at: usize| {
+        u128::from_le_bytes([
+            plain[at],
+            plain[at + 1],
+            plain[at + 2],
+            plain[at + 3],
+            plain[at + 4],
+            plain[at + 5],
+            plain[at + 6],
+            plain[at + 7],
+            plain[at + 8],
+            plain[at + 9],
+            plain[at + 10],
+            plain[at + 11],
+            plain[at + 12],
+            plain[at + 13],
+            plain[at + 14],
+            plain[at + 15],
+        ])
+    };
     let count = usize::from(plain[25]);
     if count > MAX_PENDING_VAULT_WITHDRAWALS {
         return false;

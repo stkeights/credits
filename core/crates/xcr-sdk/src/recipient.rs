@@ -355,7 +355,8 @@ pub fn resolve_stealth_target_for_network(
         Some(Recipient::StealthId(code)) => {
             // The lookup callback fetches published addresses by short code. Whatever comes
             // back must hash to the code, so a node can't redirect the payment.
-            let id = parse_stealth_short_code(&code).expect("classified as a short code");
+            let id = parse_stealth_short_code(&code)
+                .ok_or_else(|| ResolveError::ShortCodeNotFound(code.clone()))?;
             match lookup_handle(&code) {
                 Ok(HandleLookup::Found { stealth_uri }) => {
                     StealthMetaAddress::from_uri(&stealth_uri)

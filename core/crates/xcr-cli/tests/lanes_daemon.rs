@@ -35,6 +35,7 @@
 //! Payment lanes end to end on a real daemon: a pre-signed payment waits for its time,
 //! and a lane advance cancels the rest of a pre-signed schedule.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

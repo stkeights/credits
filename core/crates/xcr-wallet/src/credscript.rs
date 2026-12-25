@@ -42,8 +42,8 @@ use crate::node_rpc::rpc_call;
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
 use xcr_primitives::{Amount, Hash32};
 use xcr_sdk::{
-    CredScript, CredWitnessItem, encode_witness_stack, script_vault_lock_digest,
-    script_vault_spend_digest,
+    CredScript, CredWitnessItem, script_vault_lock_digest, script_vault_spend_digest,
+    try_encode_witness_stack,
 };
 
 use crate::cold_signing::parse_watch_pubkey_hex;
@@ -154,12 +154,24 @@ pub fn cli_spend_inheritance_vault(
             CredWitnessItem::SignatureBytes(vec![0u8; 65]),
         ]
     };
+    let script_bytes = script.try_to_bytes().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CredScript exceeds encoding limit",
+        )
+    })?;
+    let witness_bytes = try_encode_witness_stack(&witness).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "witness stack exceeds encoding limit",
+        )
+    })?;
     rpc_call(
         node_addr,
         &NodeRpcRequest::SpendScriptVault {
             vault_id,
-            script_bytes: script.to_bytes(),
-            witness_bytes: encode_witness_stack(&witness),
+            script_bytes,
+            witness_bytes,
             payouts,
         },
         DEFAULT_RPC_TIMEOUT,

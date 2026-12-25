@@ -224,10 +224,9 @@ fn insert_ring_bounded<'a, K: Ord + Copy>(
             };
             map.remove(&victim);
         }
-        map.insert(key, make());
         order.push_back(key);
     }
-    map.get_mut(&key).expect("key inserted above")
+    map.entry(key).or_insert_with(make)
 }
 
 /// Per-IP and per-subnet (`/24` IPv4 / `/56` IPv6 via [`xcr_p2p::SubnetBucket`], ending CGNAT /

@@ -38,6 +38,7 @@
 //! enrolled guardians on SOS-covered Stage-2 requests, while unlocking the primary passphrase
 //! disarms `silent_sos`.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -147,6 +148,14 @@ fn rc_core_3_02_wallet_vault_unlock_arms_silent_sos_and_fires_alert_on_stage2_re
                         daily_limit: Amount::from_credits(1_000).unwrap(),
                     }
                 }
+                NodeRpcRequest::GetStatus => NodeRpcResponse::Status {
+                    epoch: xcr_primitives::EpochId(0),
+                    circulating_supply: Amount::from_credits(1_000).unwrap(),
+                    total_burned: Amount::ZERO,
+                    finalized_tx_count: 0,
+                    state_root: Hash32::ZERO,
+                    validator_address: xcr_primitives::Address::ZERO,
+                },
                 NodeRpcRequest::SubmitBulletproofFastPay { tx, .. } => {
                     sos_fastpays_bg.fetch_add(1, Ordering::SeqCst);
                     NodeRpcResponse::FastPayReceipt {

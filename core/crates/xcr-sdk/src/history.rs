@@ -46,12 +46,10 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
-use xcr_crypto::custody_codecs::try_seal_history_v2;
+use xcr_crypto::custody_codecs::seal_history_v3;
 use xcr_crypto::custody_codecs::{
-    HISTORY_MAGIC_V1 as HISTORY_MAGIC, HISTORY_MAGIC_V2, open_history_envelope,
+    HISTORY_MAGIC_V1 as HISTORY_MAGIC, HISTORY_MAGIC_V2, HISTORY_MAGIC_V3, open_history_envelope,
 };
-#[cfg(test)]
-use xcr_crypto::os_random_fill;
 use xcr_primitives::Amount;
 use xcr_secrets::EncryptedSegmentedLog;
 
@@ -360,19 +358,16 @@ impl EncryptedActivityLog {
             push_str(&mut pt, &e.memo);
         }
 
-        let mut nonce = [0u8; 12];
-        let out = loop {
-            os_random_fill(&mut nonce);
-            if let Some(sealed) = try_seal_history_v2(master_seed, &pt, nonce) {
-                break sealed;
-            }
-        };
+        let out = seal_history_v3(master_seed, &pt);
         xcr_secrets::wipe_vec(&mut pt);
         out
     }
 
     fn decrypt_bytes(raw: &[u8], master_seed: &[u8; 32]) -> Option<Self> {
-        if !(raw.starts_with(&HISTORY_MAGIC_V2) || raw.starts_with(&HISTORY_MAGIC)) {
+        if !(raw.starts_with(&HISTORY_MAGIC_V3)
+            || raw.starts_with(&HISTORY_MAGIC_V2)
+            || raw.starts_with(&HISTORY_MAGIC))
+        {
             return None;
         }
         let mut pt = open_history_envelope(master_seed, raw)?;
@@ -905,10 +900,10 @@ mod tests {
         assert_eq!(dec.entries().len(), 1_000);
         assert_eq!(dec.entries()[0].reference, "tx_0");
 
-        // V2 ChaCha20-Poly1305 uses fresh 96-bit OS-random nonces even when callers pass the same u64.
+        // V3 XChaCha20-Poly1305 uses fresh 192-bit OS-random nonces even when callers pass the same u64.
         let c1 = log.encrypt_bytes(&seed, 1);
         let c2 = log.encrypt_bytes(&seed, 1);
-        assert_eq!(&c1[..8], &HISTORY_MAGIC_V2);
+        assert_eq!(&c1[..8], &HISTORY_MAGIC_V3);
         assert_ne!(c1, c2);
         let mut tampered = c1.clone();
         let mid = tampered.len() / 2;

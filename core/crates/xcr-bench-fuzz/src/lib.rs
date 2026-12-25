@@ -33,6 +33,9 @@
 // ============================================================================================== //
 
 #![forbid(unsafe_code)]
+// Offline adversarial fuzzing, Byzantine simulation, and benchmarking harness (never deployed on
+// Mainnet; zero runtime dependents). Fixture assertions intentionally panic on invariant failure.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Stage-3 **Adversarial Decoder Fuzzing**, **Byzantine `< 1/3` Attacker Simulations**,
 //! and **Sharded Throughput Benchmarking** (`xcr-bench-fuzz`).

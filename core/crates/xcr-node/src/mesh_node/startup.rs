@@ -292,17 +292,25 @@ pub(super) fn build_mesh_node_state_with_options(
     #[cfg(not(all(test, debug_assertions)))]
     match xcr_crypto_simd::install_simd_backend() {
         Ok(backend) => {
-            eprintln!(
-                "[crypto] SIMD backend parity-verified and installed ({:?})",
-                backend.capabilities()
+            crate::logging::log_event(
+                crate::logging::LogLevel::Info,
+                "crypto",
+                &format!(
+                    "SIMD backend parity-verified and installed ({:?})",
+                    backend.capabilities()
+                ),
             );
         }
         Err(xcr_crypto::BackendParityError::AlreadyRegistered) => {
             // Normal when multiple nodes initialize in one process (e.g. testnet/integration tests).
         }
         Err(err) => {
-            eprintln!(
-                "[crypto] SIMD backend failed parity verification ({err:?}); continuing on scalar fallback"
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "crypto",
+                &format!(
+                    "SIMD backend failed parity verification ({err:?}); continuing on scalar fallback"
+                ),
             );
         }
     }
@@ -310,8 +318,12 @@ pub(super) fn build_mesh_node_state_with_options(
     {
         let backend = xcr_crypto_simd::SimdBackend::detect();
         if let Err(err) = backend.verify_bit_exact() {
-            eprintln!(
-                "[crypto] SIMD backend failed parity verification ({err:?}); continuing on scalar fallback"
+            crate::logging::log_event(
+                crate::logging::LogLevel::Error,
+                "crypto",
+                &format!(
+                    "SIMD backend failed parity verification ({err:?}); continuing on scalar fallback"
+                ),
             );
         }
     }
@@ -454,7 +466,11 @@ pub(super) fn build_mesh_node_state_with_options(
             &cfg.data_dir.join(ADMIN_PORT_FILE),
             bound.port().to_string().as_bytes(),
         )?;
-        eprintln!("[admin] dedicated loopback admin RPC socket bound at {bound}");
+        crate::logging::log_event(
+            crate::logging::LogLevel::Info,
+            "admin",
+            &format!("dedicated loopback admin RPC socket bound at {bound}"),
+        );
         (Some(ep), bound)
     };
     let alt_transports =
@@ -464,9 +480,13 @@ pub(super) fn build_mesh_node_state_with_options(
     let (admin_cookie_guard, reg_res) =
         xcr_secrets::AdminCookieGuard::launch(cfg.data_dir.clone(), admin_bind.port())?;
     if let Err(e) = reg_res {
-        eprintln!(
-            "note: no per-user copy of the admin cookie ({e}); local commands need --admin-cookie {}",
-            cfg.data_dir.join(xcr_secrets::ADMIN_COOKIE_FILE).display()
+        crate::logging::log_event(
+            crate::logging::LogLevel::Warn,
+            "admin",
+            &format!(
+                "note: no per-user copy of the admin cookie ({e}); local commands need --admin-cookie {}",
+                cfg.data_dir.join(xcr_secrets::ADMIN_COOKIE_FILE).display()
+            ),
         );
     }
 
@@ -804,10 +824,14 @@ pub(super) fn build_mesh_node_state_with_options(
                 }
             }
             _ => {
-                eprintln!(
-                    "[seal] no certified record of the seal that opened epoch {}: syncing the \
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Warn,
+                    "seal",
+                    &format!(
+                        "no certified record of the seal that opened epoch {}: syncing the \
                      network's state",
-                    active_epoch.0
+                        active_epoch.0
+                    ),
                 );
                 committee = None;
             }
@@ -916,10 +940,12 @@ pub(super) fn build_mesh_node_state_with_options(
             authority,
         ),
         None => {
-            eprintln!(
-                "[self-update] WARNING: this Mainnet build has no pinned release authority. \
+            crate::logging::log_event(
+                crate::logging::LogLevel::Warn,
+                "self-update",
+                "WARNING: this Mainnet build has no pinned release authority. \
                  Automatic updates are OFF and every release is refused. Pin the launch key \
-                 and ship a build that contains it (docs/KEY_CEREMONY.md)."
+                 and ship a build that contains it (docs/KEY_CEREMONY.md).",
             );
             crate::self_update::NodeSwarmUpdater::open_refusing(cfg.data_dir.clone(), local_address)
                 .with_network(cfg.network)
@@ -934,19 +960,23 @@ pub(super) fn build_mesh_node_state_with_options(
         ledger.state_merkle_root()
     );
     io::stdout().flush()?;
-    eprintln!(
-        "[upgrade] protocol version {} at epoch {} (this release knows up to {}); scheduled: {}",
-        rules.rules_at(active_epoch).version,
-        active_epoch.0,
-        rules.max_known_version(),
-        match rules.upcoming(active_epoch).as_slice() {
-            [] => "none".to_owned(),
-            ups => ups
-                .iter()
-                .map(|(v, e)| format!("v{v} at epoch {}", e.0))
-                .collect::<Vec<_>>()
-                .join(", "),
-        }
+    crate::logging::log_event(
+        crate::logging::LogLevel::Info,
+        "upgrade",
+        &format!(
+            "protocol version {} at epoch {} (this release knows up to {}); scheduled: {}",
+            rules.rules_at(active_epoch).version,
+            active_epoch.0,
+            rules.max_known_version(),
+            match rules.upcoming(active_epoch).as_slice() {
+                [] => "none".to_owned(),
+                ups => ups
+                    .iter()
+                    .map(|(v, e)| format!("v{v} at epoch {}", e.0))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            }
+        ),
     );
 
     // Anchors first, so they are the first handshakes in flight; then everyone else.

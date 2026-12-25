@@ -107,8 +107,12 @@ impl NodeState {
         ) {
             return Ok(false);
         }
-        eprintln!(
-            "[CUTOVER] Mainnet genesis reached ({MAINNET_GENESIS_ISO8601}); cleanly flushing TestnetBeta state for Mainnet cutover."
+        crate::logging::log_event(
+            crate::logging::LogLevel::Info,
+            "CUTOVER",
+            &format!(
+                "Mainnet genesis reached ({MAINNET_GENESIS_ISO8601}); cleanly flushing TestnetBeta state for Mainnet cutover."
+            ),
         );
         self.consensus.btc_poll_stop.store(true, Ordering::Relaxed);
         let _ = self.durability.ledger.flush_pending_group_commit()?;
@@ -442,7 +446,7 @@ impl NodeState {
                         // [11 HIGH-07]: Verify canonical tx digest & expiry before re-issuing a
                         // quorum vote for an already-finalized transaction, and NEVER issue new
                         // EdgeRelay receipts for already-finalized txs.
-                        (tx.id == tx_signing_digest(&self.config.chain, &tx.kind)
+                        (tx.id == xcr_consensus::tx_signing_digest_for_tx(&self.config.chain, &tx)
                             && tx.check_expiry_at(self.consensus.active_epoch).is_ok())
                         .then_some(tx.id)
                     } else {
@@ -653,7 +657,11 @@ impl NodeState {
             match self.updater.swarm_updater.roll_back_to_previous(&why) {
                 Ok(previous) => return Ok(Some(previous)),
                 Err(e) => {
-                    eprintln!("[self-update] health rollback failed (will retry in 30s): {e}");
+                    crate::logging::log_event(
+                        crate::logging::LogLevel::Error,
+                        "self-update",
+                        &format!("health rollback failed (will retry in 30s): {e}"),
+                    );
                     self.updater.last_self_update_error = Some(Instant::now());
                     return Ok(None);
                 }
@@ -665,9 +673,13 @@ impl NodeState {
             .drive_safeguards(self.consensus.active_epoch.0, &wal_path);
         if self.durability.pending_wal_compaction && !self.updater.swarm_updater.shadow_running() {
             if let Err(e) = self.durability.ledger.compact_checkpoint_streaming() {
-                eprintln!(
-                    "[seal] deferred streaming WAL compaction failed at epoch {}: {e}",
-                    self.consensus.active_epoch.0
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "seal",
+                    &format!(
+                        "deferred streaming WAL compaction failed at epoch {}: {e}",
+                        self.consensus.active_epoch.0
+                    ),
                 );
                 return Err(e);
             }
@@ -694,9 +706,13 @@ impl NodeState {
             ) {
                 return Ok(None);
             }
-            eprintln!(
-                "[self-update] Applying verified release {} (build {}) via sealed 5-gate P2P swarm...",
-                manifest.version, manifest.build_number
+            crate::logging::log_event(
+                crate::logging::LogLevel::Info,
+                "self-update",
+                &format!(
+                    "Applying verified release {} (build {}) via sealed 5-gate P2P swarm...",
+                    manifest.version, manifest.build_number
+                ),
             );
             let _ = self.durability.ledger.flush_pending_group_commit()?;
             self.durability.ledger.flush_wal()?;
@@ -709,8 +725,12 @@ impl NodeState {
                 &self.consensus.validator_bundles,
             );
             if let Err(e) = self.durability.save_epoch_state_sync(snap) {
-                eprintln!(
-                    "[upgrade] could not flush epoch_state.bin before swap (will retry in 30s): {e}"
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "upgrade",
+                    &format!(
+                        "could not flush epoch_state.bin before swap (will retry in 30s): {e}"
+                    ),
                 );
                 self.updater.last_self_update_error = Some(Instant::now());
                 return Ok(None);
@@ -724,8 +744,12 @@ impl NodeState {
                 self.consensus.active_epoch.0,
                 first_new_rule,
             ) {
-                eprintln!(
-                    "[upgrade] could not write the health watch for the switch (will retry in 30s): {e}"
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "upgrade",
+                    &format!(
+                        "could not write the health watch for the switch (will retry in 30s): {e}"
+                    ),
                 );
                 self.updater.last_self_update_error = Some(Instant::now());
                 return Ok(None);
@@ -738,9 +762,13 @@ impl NodeState {
             ) {
                 Ok(path) => path,
                 Err(e) => {
-                    eprintln!(
-                        "[self-update] authorized binary swap failed for build {} (will retry in 30s): {e}",
-                        manifest.build_number
+                    crate::logging::log_event(
+                        crate::logging::LogLevel::Error,
+                        "self-update",
+                        &format!(
+                            "authorized binary swap failed for build {} (will retry in 30s): {e}",
+                            manifest.build_number
+                        ),
                     );
                     self.updater.last_self_update_error = Some(Instant::now());
                     return Ok(None);
@@ -750,13 +778,21 @@ impl NodeState {
             // All 5 `xcr-protocol` pre-swap gates are verified by `MaySwapBinary`. Mainnet waits
             // for operator restart after staging.
             if !crate::self_update::exec_replaces_after_staged_release(self.config.cfg.network) {
-                eprintln!(
-                    "[self-update] Verified release {} (build {}) is staged at {}.",
-                    manifest.version,
-                    manifest.build_number,
-                    new_exe.display()
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Info,
+                    "self-update",
+                    &format!(
+                        "Verified release {} (build {}) is staged at {}.",
+                        manifest.version,
+                        manifest.build_number,
+                        new_exe.display()
+                    ),
                 );
-                eprintln!("[self-update] The operator must restart the node to run it.");
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Info,
+                    "self-update",
+                    "The operator must restart the node to run it.",
+                );
                 return Ok(None);
             }
             return Ok(Some(new_exe));
@@ -813,9 +849,13 @@ impl NodeState {
                 .swarm_updater
                 .compact_and_anchor_authority_chain(seal_hash)
             {
-                eprintln!(
-                    "[self-update] failed to compact release authority chain at epoch {}: {err}",
-                    sealed_epoch.0
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "self-update",
+                    &format!(
+                        "failed to compact release authority chain at epoch {}: {err}",
+                        sealed_epoch.0
+                    ),
                 );
             }
         }

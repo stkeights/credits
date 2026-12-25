@@ -410,8 +410,12 @@ impl TempReleaseSandbox {
     fn create() -> Result<Self, String> {
         let mut nonce = [0u8; 16];
         xcr_crypto::os_random_fill(&mut nonce);
-        let hi = u64::from_le_bytes(nonce[..8].try_into().expect("8 bytes"));
-        let lo = u64::from_le_bytes(nonce[8..].try_into().expect("8 bytes"));
+        let hi = u64::from_le_bytes([
+            nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7],
+        ]);
+        let lo = u64::from_le_bytes([
+            nonce[8], nonce[9], nonce[10], nonce[11], nonce[12], nonce[13], nonce[14], nonce[15],
+        ]);
         let root = std::env::temp_dir().join(format!(
             "xcr-release-suite-{}-{hi:016x}{lo:016x}",
             std::process::id()

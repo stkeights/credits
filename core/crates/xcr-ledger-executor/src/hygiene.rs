@@ -656,13 +656,14 @@ fn run_post_seal_hygiene_inner(
 ) -> io::Result<PostSealHygieneReport> {
     let root_before = ledger.state_merkle_root();
 
-    // 1. Drain `epoch_mutated_keys`, evict zero `miner_balances`, prune aged non-nullifier
-    //    `finalized_txs` (strictly root-preserving).
-    let cutoff = cfg
-        .finalized_tx_retention_epochs
-        .map(|ret| EpochId(epoch.0.saturating_sub(ret)));
+    // 1. Drain `epoch_mutated_keys` and evict zero `miner_balances` (strictly root-preserving).
+    //    `finalized_tx_order` is consensus-committed in `state_tree` (`S-01`) and pruned
+    //    deterministically during daily settlement (`DA-P3-3`), so local post-seal hygiene MUST
+    //    pass `None` to preserve `state_merkle_root()` (`EX-05`).
+    let _ = cfg.finalized_tx_retention_epochs;
+    let _ = epoch;
     let (epoch_state_diff_root, zero_miners_evicted, finalized_txs_pruned) =
-        ledger.run_post_seal_hygiene(cutoff);
+        ledger.run_post_seal_hygiene(None);
 
     // 2. Strictly root-preserving RAM-only eviction of closed non-consensus contract metadata
     //    whose state bonds were already refunded pre-commit via

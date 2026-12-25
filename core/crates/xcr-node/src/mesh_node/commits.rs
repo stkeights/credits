@@ -460,10 +460,9 @@ impl CommitTracker {
                     }
                     continue;
                 }
-                let applied = self
-                    .deferred_stealth
-                    .remove(&input_addr)
-                    .expect("looked up above");
+                let Some(applied) = self.deferred_stealth.remove(&input_addr) else {
+                    continue;
+                };
                 crate::add_unsettled_fee(
                     unsettled_fee_bits,
                     &crate::charge_split(legacy_supply_floor_bps, applied.tx.fee()),
@@ -515,7 +514,9 @@ impl CommitTracker {
                 // Not yet: it stays, and is tried again after the next seal.
                 break;
             }
-            let applied = self.deferred.remove(&key).expect("looked up above");
+            let Some(applied) = self.deferred.remove(&key) else {
+                break;
+            };
             // The payment's record burned the fee's burned share; the seal settles the rest.
             crate::add_unsettled_fee(
                 unsettled_fee_bits,

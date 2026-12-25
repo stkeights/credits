@@ -332,7 +332,7 @@ pub(crate) fn cmd_sponsor_voucher(opts: &CliOpts) {
     };
     let max_fee = opts
         .amount_override
-        .unwrap_or_else(|| xcr_primitives::Amount::from_credits(1).expect("1 XCR"));
+        .unwrap_or_else(|| xcr_primitives::Amount::from_bits(xcr_primitives::BITS_PER_CREDIT));
     let expires_unix = opts.now_unix.saturating_add(opts.timelock_secs.max(60));
     match cli_issue_fee_sponsorship(&opts.wallet_path, beneficiary, max_fee, expires_unix) {
         Ok(voucher) => {

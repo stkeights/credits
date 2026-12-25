@@ -577,7 +577,11 @@ impl NodeState {
             // A vote binds this validator's later seal votes, so the record of it is on disk
             // before the vote is signed (`payment_guards`).
             if let Err(e) = self.save_payment_guards() {
-                eprintln!("[guards] not voting: the payment votes could not be saved ({e})");
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "guards",
+                    &format!("not voting: the payment votes could not be saved ({e})"),
+                );
                 self.settlement.vote_queue.clear();
             }
             if let Some(comm) = &self.consensus.committee {

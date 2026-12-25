@@ -38,6 +38,7 @@
 //! the one it was given. Because operations only run in the order the epoch's seal lists them,
 //! exactly one succeeds, and it is the same one on every node.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};

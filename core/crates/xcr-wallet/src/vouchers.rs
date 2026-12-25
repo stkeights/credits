@@ -40,9 +40,9 @@ use std::net::SocketAddr;
 
 use crate::node_rpc::rpc_call;
 use xcr_bulletproofs::BulletproofRange64;
-use xcr_crypto::{Scalar, domain_hash, seal_stealth_memo, zeroize_bytes};
+use xcr_crypto::{Scalar, domain_hash, seal_stealth_memo_v2, zeroize_bytes};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse};
-use xcr_primitives::{Address, Amount, Transaction, TransactionKind};
+use xcr_primitives::{Address, Amount, TransactionKind};
 use xcr_sdk::{BearerVoucher, EncryptedActivityLog, ZeroizingSeed};
 
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
@@ -150,19 +150,31 @@ pub fn cli_create_bearer_voucher(
         commitment: commitment_hash,
         innocence_nullifier: None,
     };
-    let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer_agile(&crate::cli_chain(), &mut kp, &kind)
-        .map_err(|e| {
+    let expires_epoch = match crate::cli_fast_transfer_expiry(node_addr) {
+        Ok(e) => e,
+        Err(e) => {
             zeroize_bytes(&mut memo_key);
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("agile FastTransfer voucher signing failed: {e:?}"),
-            )
-        })?;
+            return Err(e);
+        }
+    };
+    let signed_tx = xcr_sdk::sign_fast_transaction_agile(
+        &crate::cli_chain(),
+        &mut kp,
+        kind,
+        Some(expires_epoch),
+    )
+    .map_err(|e| {
+        zeroize_bytes(&mut memo_key);
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("agile FastTransfer voucher signing failed: {e:?}"),
+        )
+    })?;
 
     let resp = match rpc_call(
         node_addr,
         &NodeRpcRequest::SubmitBulletproofFastPay {
-            tx: Transaction::new(tx_id, kind, sig_bytes),
+            tx: signed_tx,
             value_commitment: v_commit.to_bytes(),
             bulletproof_672: bp_bytes,
         },
@@ -181,7 +193,7 @@ pub fn cli_create_bearer_voucher(
         ..
     } = &resp
     {
-        let encrypted_memo = seal_stealth_memo(&memo_key, memo);
+        let encrypted_memo = seal_stealth_memo_v2(&memo_key, memo);
         let announce_res = crate::transfers::announce_stealth_output_with_retry(
             node_addr,
             stealth_out.to_bytes(),

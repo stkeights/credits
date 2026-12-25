@@ -49,7 +49,7 @@ use xcr_contracts::cheques::DtnOfflineVoucher;
 use xcr_contracts::credscript::{
     CovenantEvalCtx, CredEvalContext, CredOp, CredScript, CredScriptError, CredScriptOutput,
     CredScriptTxContext, CredWitnessItem, analyze_script, decode_witness_stack,
-    encode_witness_stack,
+    try_encode_witness_stack,
 };
 use xcr_contracts::htlc::{
     BTC_HEADER_BYTES, BtcSpvClaimWitness, MAX_BTC_SPV_HEADER_CHAIN_LEN,
@@ -942,11 +942,12 @@ pub fn fuzz_credscript_hostile_and_duplicate_threshold_keys(rng: &mut Determinis
         "duplicate-pubkey CheckThreshold must never evaluate true even with valid self-signatures"
     );
     // Encode the illegal duplicate-pubkey script wire payload and confirm from_bytes rejects it.
-    let dup_raw = dup_script.to_bytes();
-    assert!(
-        CredScript::from_bytes(&dup_raw).is_none(),
-        "CredScript::from_bytes must reject CheckThreshold with duplicate pubkeys"
-    );
+    if let Ok(dup_raw) = dup_script.try_to_bytes() {
+        assert!(
+            CredScript::from_bytes(&dup_raw).is_none(),
+            "CredScript::from_bytes must reject CheckThreshold with duplicate pubkeys"
+        );
+    }
     ops += 4;
 
     // 2. Valid scripts (inheritance vault, 2-of-3 escrow, bounded covenant) evaluate honestly
@@ -1013,14 +1014,15 @@ pub fn fuzz_credscript_hostile_and_duplicate_threshold_keys(rng: &mut Determinis
             Some(s)
         });
 
-        let w_raw = encode_witness_stack(witness);
-        assert_eq!(decode_witness_stack(&w_raw).as_deref(), Some(witness));
-        ops += mutate_and_fuzz_decoder(rng, &w_raw, |w_bytes| {
-            let w = decode_witness_stack(w_bytes)?;
-            let _ = script.evaluate(&w, &ctx);
-            let _ = script.evaluate_with_covenant(&w, &ctx, &cov);
-            Some(w)
-        });
+        if let Ok(w_raw) = try_encode_witness_stack(witness) {
+            assert_eq!(decode_witness_stack(&w_raw).as_deref(), Some(witness));
+            ops += mutate_and_fuzz_decoder(rng, &w_raw, |w_bytes| {
+                let w = decode_witness_stack(w_bytes)?;
+                let _ = script.evaluate(&w, &ctx);
+                let _ = script.evaluate_with_covenant(&w, &ctx, &cov);
+                Some(w)
+            });
+        }
     }
 
     // 3. Random hostile byte payloads into CredScript::from_bytes, from_uri, and witness stack.

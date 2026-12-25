@@ -35,6 +35,7 @@
 //! The ledger check catches each kind of mismatch `docs/TESTING.md` §1 lists. Each test builds a
 //! small repository in a temporary folder and checks one case.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::fs;
 use std::path::PathBuf;
 

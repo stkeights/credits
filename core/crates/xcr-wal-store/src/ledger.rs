@@ -1111,6 +1111,10 @@ fn map_engine_error(
             io::Error::new(io::ErrorKind::InvalidData, msg)
         }
         WalEngineError::SpendGuardBlocked(addr) => io::Error::other(UndeclaredDebit(addr)),
+        WalEngineError::ApplyRefused => io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WAL record refused during in-memory state application",
+        ),
         WalEngineError::DailyLimitExceeded(message) => {
             let resolved = hints
                 .and_then(|h| h.resolve_daily_limit_address(state, &message))
@@ -1947,11 +1951,8 @@ impl PersistentLedger {
         Ok(staged_count)
     }
 
-    /// Evaluates `operation` across **all** WAL records it emits using an `O(k)`
-    /// [`xcr_state::LedgerUndoLog`], restoring `self.engine.state()` bit-for-bit afterwards
-    /// without cloning [`LedgerState`] or touching disk (`NODE-01`, `WAL Audit C-1`). Unlike
-    /// [`Self::preflight`], multi-record operations run to completion so every intermediate
-    /// spender and every subsequent record's guards are checked.
+    /// Test-only panicking convenience wrapper over [`Self::try_dry_run_operation`].
+    #[cfg(test)]
     pub fn dry_run_operation<T>(&mut self, operation: impl FnOnce(&mut Self) -> T) -> (T, usize) {
         self.nested_stage_tainted = false;
         self.engine
@@ -3065,9 +3066,16 @@ impl PersistentLedger {
     /// Computes the genuine 384-bit (`SHAKE256-384`) Merkle state commitment over all live state
     /// INCLUDING any cold-evicted accounts stored in [`DiskStateStore`] (`C-C01`), matching a
     /// full-RAM node's `LedgerState::state_commitment_true_384()` bit-for-bit.
-    pub fn state_commitment_true_384_hot_and_cold(&self) -> io::Result<[u8; 48]> {
+    /// Builds the native 384-bit [`xcr_state::RadixMerkleSet384`] spanning BOTH hot RAM and cold
+    /// `DiskStateStore` accounts (`C-C01`).
+    fn build_state_tree_384_hot_and_cold(&self) -> io::Result<xcr_state::RadixMerkleSet384> {
         let state = self.engine.state();
-        let mut tree_384 = state.build_state_tree_384();
+        let mut tree_384 = state.try_build_state_tree_384().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("state_tree_384 build failed: {e:?}"),
+            )
+        })?;
         if self.has_cold_evicted_accounts
             && let Some(store) = self.disk_state.as_ref()
         {
@@ -3077,17 +3085,50 @@ impl PersistentLedger {
                 |_k, val| {
                     let (addr, stored) = decode_cold_account(val)?;
                     if !state.accounts.contains_key(&addr) {
-                        tree_384.insert(xcr_state::state_leaves::account_leaf_hash_384(
-                            &addr,
-                            &stored.public_key,
-                            &stored.state,
-                        ));
+                        tree_384
+                            .try_insert(xcr_state::state_leaves::account_leaf_hash_384(
+                                &addr,
+                                &stored.public_key,
+                                &stored.state,
+                            ))
+                            .map_err(|e| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("state_tree_384 insert failed: {e:?}"),
+                                )
+                            })?;
                     }
                     Ok(true)
                 },
             )?;
         }
-        Ok(state.compute_true_wide_state_commitment_384(&tree_384))
+        Ok(tree_384)
+    }
+
+    pub fn state_commitment_true_384_hot_and_cold(&self) -> io::Result<[u8; 48]> {
+        let tree_384 = self.build_state_tree_384_hot_and_cold()?;
+        Ok(self
+            .engine
+            .state()
+            .compute_true_wide_state_commitment_384(&tree_384))
+    }
+
+    /// Computes a [`StateCommitment`] at `width` spanning BOTH hot RAM and cold `DiskStateStore`
+    /// accounts, matching a full-RAM node bit-for-bit across 256/384/512-bit widths (`C-C01`).
+    pub fn state_commitment(&self, width: DigestWidth) -> StateCommitment {
+        let state = self.engine.state();
+        match width {
+            DigestWidth::Bits256 => StateCommitment::V1_256(self.state_merkle_root()),
+            DigestWidth::Bits384 => StateCommitment::V2_384(
+                self.state_commitment_true_384_hot_and_cold()
+                    .unwrap_or_else(|_| state.state_commitment_true_384()),
+            ),
+            DigestWidth::Bits512 => StateCommitment::V3_512(
+                self.build_state_tree_384_hot_and_cold()
+                    .map(|tree| state.compute_true_wide_state_commitment_512_from_tree(&tree))
+                    .unwrap_or_else(|_| state.compute_true_wide_state_commitment_512()),
+            ),
+        }
     }
 
     /// Computes a deterministic [`StateCommitment`] over every live account (hot RAM merged with

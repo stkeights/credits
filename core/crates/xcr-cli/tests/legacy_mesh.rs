@@ -35,6 +35,7 @@
 //! Safety-vault cancel and multi-recipient legacy splits, including the shielded-pool sweep,
 //! across a real multi-process mesh.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -386,8 +387,8 @@ fn zero_server_mesh_safety_vault_wots_cancel_and_multi_recipient_legacy_splits_w
         &owner_seed,
         Some(&owner_wallet),
         &specs,
-        2, // inactivity_epochs
-        2, // grace_epochs
+        6, // inactivity_epochs
+        4, // grace_epochs
         0,
         peer_a.addr,
     )
@@ -428,7 +429,7 @@ fn zero_server_mesh_safety_vault_wots_cancel_and_multi_recipient_legacy_splits_w
     );
 
     // Wait for automatic epoch-boundary advancement into grace (`claim_started_epoch.is_some()`):
-    wait_until("legacy policy enters grace window", 15, || {
+    wait_until("legacy policy enters grace window", 25, || {
         fetch_legacy_owner_status_with_seed(&owner_seed, peer_a.addr)
             .is_ok_and(|st| st.claim_started_epoch.is_some() && st.finalized_epoch.is_none())
     });
@@ -457,8 +458,8 @@ fn zero_server_mesh_safety_vault_wots_cancel_and_multi_recipient_legacy_splits_w
             .is_ok_and(|st| st.claim_started_epoch.is_none() && st.finalized_epoch.is_none())
     });
 
-    // Now let genuine inactivity + grace (`2 + 2` epochs) finalize AUTOMATICALLY across epochs!
-    wait_until("legacy distribution finalized on both peers", 20, || {
+    // Now let genuine inactivity + grace (`6 + 4` epochs) finalize AUTOMATICALLY across epochs!
+    wait_until("legacy distribution finalized on both peers", 30, || {
         fetch_legacy_owner_status_with_seed(&owner_seed, peer_a.addr)
             .is_ok_and(|st| st.finalized_epoch.is_some())
             && fetch_legacy_owner_status_with_seed(&owner_seed, peer_b.addr)

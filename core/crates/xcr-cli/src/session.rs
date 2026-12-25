@@ -59,9 +59,6 @@ use crate::passphrase_input::ZeroizingBytes;
 /// `ML-KEM-1024` never overflow Windows's `1 MiB` default main-thread stack (`[S5-H5]`).
 pub(crate) const CLI_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 
-/// Default local devnet node socket address.
-pub(crate) const LOCAL_DEVNET_NODE_STR: &str = "127.0.0.1:9400";
-
 /// Short LAN discovery probe duration for interactive CLI failover.
 const CLI_LAN_DISCOVERY_WAIT: Duration = Duration::from_millis(250);
 
@@ -243,7 +240,7 @@ pub(crate) fn resolve_node_addr_for_network(
         return first;
     }
     if !is_public_network(network) {
-        return LOCAL_DEVNET_NODE_STR.parse().expect("valid loopback addr");
+        return SocketAddr::from(([127, 0, 0, 1], 9400));
     }
     let file = xcr_cli::cli_wallet_peer_book_path(wallet_path);
     let book = xcr_p2p::PeerBook::open(Some(file), &[]);
@@ -274,7 +271,7 @@ pub(crate) fn discover_network_peers(
         return out;
     }
     if !is_public_network(network) {
-        out.push(LOCAL_DEVNET_NODE_STR.parse().expect("valid loopback addr"));
+        out.push(SocketAddr::from(([127, 0, 0, 1], 9400)));
         return out;
     }
     for addr in seed_peer_book_with_nearby(network, wallet_path) {
@@ -296,7 +293,7 @@ pub(crate) fn discover_network_peers(
         }
     }
     if out.is_empty() {
-        out.push(LOCAL_DEVNET_NODE_STR.parse().expect("valid loopback addr"));
+        out.push(SocketAddr::from(([127, 0, 0, 1], 9400)));
     }
     out
 }
@@ -336,7 +333,7 @@ where
         return call(addr).map(|val| (addr, val));
     }
     if !is_public_network(network) {
-        let addr: SocketAddr = LOCAL_DEVNET_NODE_STR.parse().expect("valid loopback addr");
+        let addr = SocketAddr::from(([127, 0, 0, 1], 9400));
         return call(addr).map(|val| (addr, val));
     }
 

@@ -32,6 +32,8 @@
 //                            :::::::::::                                                         //
 // ============================================================================================== //
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 //! Statistical constant-time tests in the style of dudect ("Dude, is my code constant time?",
 //! Reparaz, Balasch and Verbauwhede, 2017), with no dependencies.
 //!

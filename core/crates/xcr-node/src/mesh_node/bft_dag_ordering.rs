@@ -236,6 +236,13 @@ impl BftDagCoordinator {
     }
 
     /// Resets epoch-scoped DAG state when advancing to `new_epoch`.
+    /// BFT DAG wave IDs this validator has durably signed order votes for in `epoch` (`C-04`),
+    /// or `None` when the persisted guard belongs to a different epoch.
+    pub(super) fn voted_wave_ids(&self, epoch: EpochId) -> Option<BTreeSet<u64>> {
+        let state = self.safety.safety_state();
+        (state.epoch == epoch).then(|| state.order_votes.keys().copied().collect())
+    }
+
     pub(super) fn reset_for_epoch(&mut self, new_epoch: EpochId) {
         if self.epoch == new_epoch {
             return;
@@ -308,15 +315,18 @@ impl BftDagCoordinator {
                     comm.attach_key_bundle(b);
                 }
             }
-            self.engine = Some(BftDagEngine::new(comm, chain));
-        } else if let Some(e) = &mut self.engine {
+            self.engine.insert(BftDagEngine::new(comm, chain))
+        } else {
+            let e = self
+                .engine
+                .get_or_insert_with(|| BftDagEngine::new(committee.clone(), chain));
             for member in e.committee().members_missing_key_bundles() {
                 if let Some(b) = bundles.get(&member) {
                     e.attach_key_bundle(b);
                 }
             }
+            e
         }
-        self.engine.as_mut().expect("engine initialized")
     }
 
     /// Records a verified `(cert, ordered_ops)` wave commit. Returns `true` if newly added.
@@ -616,9 +626,13 @@ impl BftDagCoordinator {
         ) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!(
-                    "[bft-dag] refusing to author vertex at epoch {} round {}: {e}",
-                    self.epoch.0, round
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "bft-dag",
+                    &format!(
+                        "refusing to author vertex at epoch {} round {}: {e}",
+                        self.epoch.0, round
+                    ),
                 );
                 return None;
             }
@@ -674,9 +688,13 @@ impl BftDagCoordinator {
                 }) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!(
-                        "[bft-dag] refusing to sign order vote at epoch {} wave {}: {e}",
-                        self.epoch.0, wave.wave
+                    crate::logging::log_event(
+                        crate::logging::LogLevel::Error,
+                        "bft-dag",
+                        &format!(
+                            "refusing to sign order vote at epoch {} wave {}: {e}",
+                            self.epoch.0, wave.wave
+                        ),
                     );
                     return None;
                 }

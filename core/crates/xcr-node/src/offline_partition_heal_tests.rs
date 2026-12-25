@@ -68,7 +68,7 @@ fn allowance(pubkey: PublicKey, claims: Vec<StoredOfflineClaim>) -> StoredOfflin
 }
 
 fn apply(ledger: &mut LedgerState, tag: u8, allowance: StoredOfflineAllowance) {
-    ledger.apply_offline_allowance(
+    let _ = ledger.apply_offline_allowance(
         Hash32::from_bytes([tag; 32]),
         allowance,
         None,

@@ -540,7 +540,9 @@ fn run_fast_pay_batch(
     let sig_verdicts: Vec<Verdict> = batch.iter().map(|t| task_signature(chain, t)).collect();
 
     if batch.len() == 1 {
-        let task = batch.pop().expect("len == 1");
+        let Some(task) = batch.pop() else {
+            return true;
+        };
         let verdict = sig_verdicts
             .into_iter()
             .next()

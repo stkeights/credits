@@ -209,7 +209,7 @@ pub fn check_words(my_address: &str, their_address: &str) -> String {
         &[lo.as_bytes(), hi.as_bytes()],
     )
     .0;
-    let bits = u64::from_le_bytes(h[..8].try_into().expect("8 bytes"));
+    let bits = u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
     (0..CHECK_WORDS)
         .map(|i| word_at(((bits >> (11 * i)) & 0x7ff) as u16))
         .collect::<Vec<_>>()

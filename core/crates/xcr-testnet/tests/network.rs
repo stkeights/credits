@@ -37,6 +37,7 @@
 //! network. Each test proves how the network behaves as a whole (`docs/CLAIMS.md`, proof
 //! `network`).
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::time::Duration;
 
 use xcr_p2p::NodeRpcResponse;

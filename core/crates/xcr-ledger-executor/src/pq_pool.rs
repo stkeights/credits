@@ -1161,7 +1161,7 @@ mod tests {
         let alice_v1 = create_note(&w.alice.address(), 900, b"v1-legacy", &[0x14; 32]).unwrap();
         let bob_v2 = create_note(&bob.tagged_address(), 1_100, b"bob-v2", &[0x15; 32]).unwrap();
         assert!(alice_v1.1.ephemeral_x25519.is_none());
-        assert_eq!(alice_v1.1.view_tag, 0);
+        assert!(alice_v1.1.pq_view_tag);
         assert!(bob_v2.1.ephemeral_x25519.is_some());
         let mixed_tx = sign_deposit(&mut w, &[alice_v1.clone(), bob_v2], 2_000 + FEE, 0x16);
         let (accepted, msg) = submit(&mut w, &chain, &mixed_tx);
@@ -1268,38 +1268,39 @@ mod tests {
         assert_eq!(digest_bytes(&scanned_tree.root()), node_root);
         assert_eq!(scanned_tree.root(), w.tree.root());
 
-        // 6. Scan with Alice's IVK via `decrypt_with_stats`: assert 100% recall (3 V2 + 1 V1),
-        //    0 false positives, and >= 95% ML-KEM-768 bypass on unrelated V2 notes (`<= 12 / 258`).
+        // 6. Scan with Alice's IVK via `decrypt_with_stats`: assert 100% recall (3 hybrid V3 +
+        //    1 untagged V3) and 0 false positives on the V3 PQ-hardened stream (`B-02` runs
+        //    ML-KEM-768 before `pq_view_tag_v3` so a quantum X25519 break cannot cluster notes).
         let ivk = w.alice.incoming_viewing_key();
         let mut own_found = Vec::new();
-        let mut unrelated_v2_total = 0usize;
-        let mut unrelated_v2_ml_kem = 0usize;
-        let mut legacy_v1_found = false;
+        let mut unrelated_v3_total = 0usize;
+        let mut legacy_untagged_found = false;
         for enc in &fetched {
             let (maybe_note, ran_ml_kem) = ivk.decrypt_with_stats(enc);
             match maybe_note {
                 Some(note) => {
                     assert!(ran_ml_kem, "decryption of own note must run ML-KEM-768");
                     if enc.ephemeral_x25519.is_none() {
-                        legacy_v1_found = true;
+                        legacy_untagged_found = true;
                     }
                     own_found.push((note.value, note.memo.clone()));
                 }
                 None => {
                     assert!(
-                        enc.ephemeral_x25519.is_some(),
-                        "every unrelated note in this stream is V2 tagged"
+                        enc.ephemeral_x25519.is_some() && enc.pq_view_tag,
+                        "every unrelated note in this stream is V3 PQ-tagged"
                     );
-                    unrelated_v2_total += 1;
-                    if ran_ml_kem {
-                        unrelated_v2_ml_kem += 1;
-                    }
+                    assert!(
+                        ran_ml_kem,
+                        "V3 PQ-view-tag notes must run ML-KEM-768 before tag rejection"
+                    );
+                    unrelated_v3_total += 1;
                 }
             }
         }
         assert!(
-            legacy_v1_found,
-            "legacy V1 untagged note must remain readable"
+            legacy_untagged_found,
+            "untagged note without X25519 key must remain readable"
         );
         assert_eq!(
             own_found,
@@ -1310,20 +1311,43 @@ mod tests {
                 (700, b"v2-change".to_vec()),
             ]
         );
-        assert_eq!(unrelated_v2_total, 2 + DECOY_COUNT);
+        assert_eq!(unrelated_v3_total, 2 + DECOY_COUNT);
+
+        // 6b. Legacy V2 notes (`pq_view_tag = false`) still bypass ML-KEM-768 via the 1-byte
+        //     X25519 `cheap_kex_view_tag` on >= 95% of unrelated notes (`<= 12 / 258`).
+        let mut legacy_v2_ml_kem = 0usize;
+        for enc in &fetched {
+            if enc.ephemeral_x25519.is_some() && ivk.decrypt(enc).is_none() {
+                let mut v2_decoy = enc.clone();
+                v2_decoy.pq_view_tag = false;
+                let (maybe_note, ran_ml_kem) = ivk.decrypt_with_stats(&v2_decoy);
+                assert!(maybe_note.is_none());
+                if ran_ml_kem {
+                    legacy_v2_ml_kem += 1;
+                }
+            }
+        }
         assert!(
-            unrelated_v2_ml_kem <= 12,
-            "expected <= 12 ML-KEM decapsulations out of {unrelated_v2_total} unrelated V2 notes, got {unrelated_v2_ml_kem}"
+            legacy_v2_ml_kem <= 12,
+            "expected <= 12 ML-KEM decapsulations out of {unrelated_v3_total} unrelated legacy V2 notes, got {legacy_v2_ml_kem}"
         );
 
         // 7. Tampering `view_tag` or `ephemeral_x25519` fails both `ivk.decrypt` and `verify_proof`.
         let mut bad_tag_tx = tagged_tx.clone();
         bad_tag_tx.outputs[0].view_tag ^= 0x01;
-        assert_eq!(
-            ivk.decrypt_with_stats(&bad_tag_tx.outputs[0]),
-            (None, false)
-        );
+        // V3 PQ-hardened notes run ML-KEM-768 before verifying `pq_view_tag_v3`.
+        assert_eq!(ivk.decrypt_with_stats(&bad_tag_tx.outputs[0]), (None, true));
         assert!(bad_tag_tx.verify_proof(&chain).is_err());
+
+        // Legacy V2 notes reject a flipped `view_tag` before invoking ML-KEM-768.
+        let v2_eph_sk = [0x41u8; 32];
+        let v2_eph_pub = xcr_crypto::x25519_basepoint(&v2_eph_sk);
+        let v2_x_ss = xcr_crypto::x25519(&v2_eph_sk, &w.alice.scan_pub());
+        let mut bad_v2_tag = tagged_tx.outputs[0].clone();
+        bad_v2_tag.pq_view_tag = false;
+        bad_v2_tag.ephemeral_x25519 = Some(v2_eph_pub);
+        bad_v2_tag.view_tag = cheap_kex_view_tag(&v2_x_ss, &v2_eph_pub, &bad_v2_tag.cm) ^ 0x01;
+        assert_eq!(ivk.decrypt_with_stats(&bad_v2_tag), (None, false));
 
         let mut bad_eph_tx = tagged_tx.clone();
         let mut forged_eph = bad_eph_tx.outputs[0].ephemeral_x25519.unwrap();

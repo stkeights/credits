@@ -34,9 +34,10 @@
 
 //! Liquidity pools and best-price swaps.
 
-use crate::wallet_file::WalletFile;
+use crate::wallet_file::{WalletFile, load_wallet_seed_with_role_zeroizing};
 use std::io;
 use std::net::SocketAddr;
+use std::path::Path;
 
 use crate::node_rpc::rpc_call;
 use xcr_p2p::{LiquidityPoolWireRecord, NodeRpcRequest, NodeRpcResponse, PriceFeedWireRecord};
@@ -45,12 +46,8 @@ use xcr_sdk::{
     POOL_FEE_TIER_STANDARD_BPS, best_price_swap_digest, pool_key_for_tier, pool_liquidity_digest,
 };
 
-use crate::helpers::{
-    HYBRID_CONTRACT_OP_FEE_BITS, active_account_for_seed, build_weight_fee_request,
-    decode_hex32_cli,
-};
+use crate::helpers::{HYBRID_CONTRACT_OP_FEE_BITS, build_weight_fee_request, decode_hex32_cli};
 use crate::node_rpc::DEFAULT_RPC_TIMEOUT;
-use crate::wallet_file::load_wallet_seed_zeroizing;
 
 /// Weight-scaled fee (`12 * MIN_BASE_FEE_BITS`) covering `~5.5 KB` hybrid-signed
 /// contract requests (`11` 512-byte weight units at Epoch 0).
@@ -71,6 +68,7 @@ fn resolve_tiered_pool_key(asset_id_hex: &str, fee_tier_bps: u16) -> io::Result<
 #[allow(clippy::too_many_arguments)]
 fn build_pool_liquidity_tiered_request(
     chain: &ChainDomain,
+    wallet_path: Option<&Path>,
     seed: &[u8; 32],
     is_remove: bool,
     asset_id_hex: &str,
@@ -86,7 +84,7 @@ fn build_pool_liquidity_tiered_request(
             "pool liquidity requires non-zero amounts",
         ));
     }
-    let (provider, mut kp) = active_account_for_seed(seed);
+    let (provider, mut kp, _) = crate::key_change::active_account_for_wallet(wallet_path, seed);
     let provider_pubkey = kp.public_key();
     let (req, _) = build_weight_fee_request(
         MIN_BASE_FEE_BITS,
@@ -134,8 +132,11 @@ pub fn cli_pool_liquidity_tiered(
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
     let _ = resolve_tiered_pool_key(asset_id_hex, fee_tier_bps)?;
-    let seed = load_wallet_seed_zeroizing(wallet_path)?;
-    cli_pool_liquidity_tiered_with_seed(
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let binding_path = (!role.is_decoy()).then_some(wallet_path.path());
+    let req = build_pool_liquidity_tiered_request(
+        &crate::cli_chain(),
+        binding_path,
         seed.as_bytes(),
         is_remove,
         asset_id_hex,
@@ -143,8 +144,8 @@ pub fn cli_pool_liquidity_tiered(
         xcr_amount,
         units_or_lp_shares,
         salt,
-        node_addr,
-    )
+    )?;
+    rpc_call(node_addr, &req, DEFAULT_RPC_TIMEOUT)
 }
 
 /// Seed-direct variant of [`cli_pool_liquidity_tiered`].
@@ -161,6 +162,7 @@ pub fn cli_pool_liquidity_tiered_with_seed(
 ) -> io::Result<NodeRpcResponse> {
     let req = build_pool_liquidity_tiered_request(
         &crate::cli_chain(),
+        None,
         seed,
         is_remove,
         asset_id_hex,
@@ -225,8 +227,10 @@ pub fn cli_best_price_swap(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
-    let seed = load_wallet_seed_zeroizing(wallet_path)?;
-    cli_best_price_swap_with_seed(
+    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let binding_path = (!role.is_decoy()).then_some(wallet_path.path());
+    cli_best_price_swap_inner(
+        binding_path,
         seed.as_bytes(),
         asset_id_hex,
         is_buy_asset,
@@ -246,6 +250,29 @@ pub fn cli_best_price_swap_with_seed(
     salt: [u8; 16],
     node_addr: SocketAddr,
 ) -> io::Result<NodeRpcResponse> {
+    cli_best_price_swap_inner(
+        None,
+        seed,
+        asset_id_hex,
+        is_buy_asset,
+        amount_in_bits_or_units,
+        min_out_units_or_bits,
+        salt,
+        node_addr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cli_best_price_swap_inner(
+    wallet_path: Option<&Path>,
+    seed: &[u8; 32],
+    asset_id_hex: &str,
+    is_buy_asset: bool,
+    amount_in_bits_or_units: u128,
+    min_out_units_or_bits: u128,
+    salt: [u8; 16],
+    node_addr: SocketAddr,
+) -> io::Result<NodeRpcResponse> {
     if amount_in_bits_or_units == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -255,7 +282,7 @@ pub fn cli_best_price_swap_with_seed(
     let asset_id = Hash32::from_bytes(decode_hex32_cli(asset_id_hex).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "asset-id must be 64 hex chars")
     })?);
-    let (trader, mut kp) = active_account_for_seed(seed);
+    let (trader, mut kp, _) = crate::key_change::active_account_for_wallet(wallet_path, seed);
     let trader_pubkey = kp.public_key();
     let chain = crate::cli_chain();
     let (req, _) = build_weight_fee_request(
@@ -325,6 +352,7 @@ mod tests {
 
         let req_5 = build_pool_liquidity_tiered_request(
             &chain,
+            None,
             &seed,
             false,
             &base_hex,
@@ -336,6 +364,7 @@ mod tests {
         .unwrap();
         let req_30 = build_pool_liquidity_tiered_request(
             &chain,
+            None,
             &seed,
             false,
             &base_hex,
@@ -347,6 +376,7 @@ mod tests {
         .unwrap();
         let req_100 = build_pool_liquidity_tiered_request(
             &chain,
+            None,
             &seed,
             false,
             &base_hex,
@@ -436,7 +466,7 @@ mod tests {
 
         for bad_bps in [0u16, 1, 10, 25, 50, 300, 10_000] {
             let err = build_pool_liquidity_tiered_request(
-                &chain, &seed, false, &base_hex, bad_bps, amt, 5_000, [1; 16],
+                &chain, None, &seed, false, &base_hex, bad_bps, amt, 5_000, [1; 16],
             )
             .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -460,6 +490,7 @@ mod tests {
 
         let hex_err = build_pool_liquidity_tiered_request(
             &chain,
+            None,
             &seed,
             false,
             "not-64-hex",

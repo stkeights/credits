@@ -39,6 +39,7 @@
 //! for the send to be undone; the owner's wallet shows the request and undoes it; an undo code
 //! undoes one send without any key. The co-pilot never gains anything it could spend.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader};

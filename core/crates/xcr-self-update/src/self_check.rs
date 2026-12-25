@@ -74,7 +74,8 @@ pub fn execute_local_self_check() -> Result<String, String> {
     }
 
     // 3. 672-byte Logarithmic Bulletproof range-proof + torsion-free check:
-    let amt = Amount::from_credits(10).unwrap();
+    let amt = Amount::from_credits(10)
+        .ok_or_else(|| "Bulletproof64 self-check amount out of range".to_owned())?;
     let gamma = Scalar::hash_from_parts("XCR.SELF_CHECK.GAMMA", &[b"ok"]);
     let (comm, proof) = BulletproofRange64::prove(amt, gamma, 64, &[0x24; 32])
         .ok_or_else(|| "Bulletproof64 prove self-check failed".to_owned())?;
