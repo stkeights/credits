@@ -253,14 +253,15 @@ impl LedgerState {
         }
     }
 
-    /// Fallibly computes a genuine 512-bit (`SHA3-512`) state commitment derived from this
-    /// ledger's native 384-bit [`RadixMerkleSet384`] root (`H-02`/`H-03`, `AUD-05`).
-    pub fn try_compute_true_wide_state_commitment_512(
+    /// Computes a genuine 512-bit (`SHA3-512`) state commitment using an externally maintained
+    /// native [`RadixMerkleSet384`] alongside this ledger's epoch and supply counters.
+    #[inline]
+    pub fn compute_true_wide_state_commitment_512_from_tree(
         &self,
-    ) -> Result<[u8; 64], StateTree384Error> {
-        let tree_384 = self.try_build_state_tree_384()?;
-        let root_384 = tree_384.root();
-        Ok(domain_hash_512(
+        state_tree_384: &RadixMerkleSet384,
+    ) -> [u8; 64] {
+        let root_384 = state_tree_384.root();
+        domain_hash_512(
             WIDE_STATE_ROOT_DOMAIN,
             &[
                 &self.latest_epoch.0.to_le_bytes(),
@@ -268,7 +269,16 @@ impl LedgerState {
                 &self.total_burned.bits().to_le_bytes(),
                 &root_384[..],
             ],
-        ))
+        )
+    }
+
+    /// Fallibly computes a genuine 512-bit (`SHA3-512`) state commitment derived from this
+    /// ledger's native 384-bit [`RadixMerkleSet384`] root (`H-02`/`H-03`, `AUD-05`).
+    pub fn try_compute_true_wide_state_commitment_512(
+        &self,
+    ) -> Result<[u8; 64], StateTree384Error> {
+        let tree_384 = self.try_build_state_tree_384()?;
+        Ok(self.compute_true_wide_state_commitment_512_from_tree(&tree_384))
     }
 
     /// Computes a genuine 512-bit (`SHA3-512`) state commitment derived from this ledger's native

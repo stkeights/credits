@@ -206,7 +206,7 @@ impl FastPathEngine {
             });
         }
 
-        let expected_digest = tx_signing_digest(&self.chain, &tx.kind);
+        let expected_digest = tx_signing_digest_for_tx(&self.chain, tx);
         if tx.id != expected_digest {
             return Err(ConsensusError::InvalidClientSignature);
         }
