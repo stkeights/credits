@@ -1,0 +1,39 @@
+[package]
+name = "xcr-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native egui Desktop Wallet & 1-Click Automatic Background Node for Credits (XCR)"
+# An application, distributed as signed release binaries; never a crates.io package.
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
+xcr-state-transition = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
+xcr-ponc = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
+xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
+xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
+xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
+xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
+xcr-ui = { git = "https://github.com/xcr-org/xcr-ui.git", rev = "ded06c33facba562c4eb9d6c9d5b6c8e4de05af6" }
+xcr-multichain = { git = "https://github.com/xcr-org/xcr-ui.git", rev = "ded06c33facba562c4eb9d6c9d5b6c8e4de05af6" }
+eframe = "0.31"
+wgpu = "24"
+pollster = "0.4"
+
+[dev-dependencies]
+egui_kittest = { version = "0.31", features = ["wgpu", "snapshot"] }
+
+# Windows: the local socket through which a second start of the app hands a payment link to the
+# open window (`src/links/instance.rs`). The version Cargo.lock already had.
+[target.'cfg(windows)'.dependencies]
+uds_windows = "1.2"
