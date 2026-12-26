@@ -278,14 +278,15 @@ if ($ReleaseTag -ne "") {
     if (-not $PSScriptRoot) {
         throw "No updated version named. Run the installer published with an updated version (https://github.com/$Repo/releases), or set `$env:XCR_DESKTOP_TAG = 'desktop-X.Y.N' first."
     }
-    $RepoRoot = Split-Path -Parent $PSScriptRoot
-    if (-not (Test-Path (Join-Path $RepoRoot "Cargo.toml"))) {
-        throw "No release named and $RepoRoot isn't a checkout of xcr-desktop. Pass -ReleaseTag desktop-X.Y.N."
+    $DesktopRoot = Split-Path -Parent $PSScriptRoot
+    $WorkspaceRoot = Split-Path -Parent (Split-Path -Parent $DesktopRoot)
+    if (-not (Test-Path (Join-Path $WorkspaceRoot "Cargo.toml"))) {
+        throw "No release named and $WorkspaceRoot isn't a checkout of xcr-apps. Pass -ReleaseTag desktop-X.Y.N."
     }
-    $BuiltExe = Join-Path $RepoRoot "target\release\xcr-desktop.exe"
+    $BuiltExe = Join-Path $WorkspaceRoot "target\release\xcr-desktop.exe"
     if (-not (Test-Path $BuiltExe)) {
         Write-Host "Building Credits Desktop native application..." -ForegroundColor Cyan
-        Push-Location $RepoRoot
+        Push-Location $WorkspaceRoot
         try {
             & cargo build --release --locked -p xcr-desktop
             if ($LASTEXITCODE -ne 0) { throw "cargo build -p xcr-desktop failed" }

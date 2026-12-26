@@ -856,7 +856,7 @@ mod tests {
     #[test]
     fn the_swap_contract_documents_the_same_order_of_deadlines() {
         let sol_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../xcr-evm-swaps/CreditAtomicSwap.sol");
+            .join("../../../../../xcr-services/contracts/evm-swaps/CreditAtomicSwap.sol");
         let Ok(sol) = std::fs::read_to_string(&sol_path) else {
             return;
         };

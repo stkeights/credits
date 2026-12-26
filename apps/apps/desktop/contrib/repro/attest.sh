@@ -36,16 +36,16 @@
 # Signs the SHA256SUMS of your reproducible build of a release, as one of its independent
 # builders (docs/REPRODUCIBLE_BUILDS.md):
 #
-#   contrib/repro/attest.sh <dist/SHA256SUMS> --tag <tag> --key <ssh private key> --name <name>
+#   apps/desktop/contrib/repro/attest.sh <dist/SHA256SUMS> --tag <tag> --key <ssh private key> --name <name>
 #
 # It signs with ssh-keygen (OpenSSH 8.1 or later, on every Linux, macOS and Windows 10+), in the
 # namespace "xcr-build", so the signature can't be passed off as anything else. Then it prints
-# what to add to the `build-attestations` branch of xcr-org/xcr-core:
+# what to add to the `build-attestations` branch of xcr-org/xcr-apps:
 #
 #   <tag>/<name>/SHA256SUMS
 #   <tag>/<name>/SHA256SUMS.sig
 #
-# and, the first time, the line that lists your key in contrib/repro/builders/allowed_signers.
+# and, the first time, the line that lists your key in apps/desktop/contrib/repro/builders/allowed_signers.
 # Any SSH key works (ed25519 is a good choice); keep it for every release you build.
 set -eu
 
@@ -66,7 +66,7 @@ case "$NAME" in *[!A-Za-z0-9._-]*|.*) echo "error: --name may use letters, digit
 [ -s "$SUMS" ] || { echo "error: $SUMS is missing or empty" >&2; exit 1; }
 # Only lines of the form "<64 hex>  <path>".
 if grep -qvE '^[0-9a-f]{64}  [A-Za-z0-9._/-]+$' "$SUMS"; then
-    echo "error: $SUMS is not a SHA256SUMS made by contrib/repro/build-inside.sh" >&2
+    echo "error: $SUMS is not a SHA256SUMS made by apps/desktop/contrib/repro/build-inside.sh" >&2
     exit 1
 fi
 
@@ -84,7 +84,7 @@ cat <<MSG
 
 Signed $SUMS ($(wc -l < "$SUMS" | tr -d ' ') files).
 
-Publish it: open a pull request to the build-attestations branch of xcr-org/xcr-core that adds
+Publish it: open a pull request to the build-attestations branch of xcr-org/xcr-apps that adds
     $TAG/$NAME/SHA256SUMS
     $TAG/$NAME/SHA256SUMS.sig
 for example:
@@ -92,6 +92,6 @@ for example:
     mkdir -p $TAG/$NAME && cp $SUMS $SUMS.sig $TAG/$NAME/
     git add $TAG/$NAME && git commit -m "$TAG: build by $NAME"
 
-The first time, ask for this line to be added to contrib/repro/builders/allowed_signers:
+The first time, ask for this line to be added to apps/desktop/contrib/repro/builders/allowed_signers:
     $(cat "$signers")
 MSG

@@ -124,12 +124,13 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RepoRoot = Split-Path -Parent $PSScriptRoot
-Set-Location $RepoRoot
+$DesktopRoot = Split-Path -Parent $PSScriptRoot
+$WorkspaceRoot = Split-Path -Parent (Split-Path -Parent $DesktopRoot)
+Set-Location $WorkspaceRoot
 $Repo = "xcr-org/xcr-apps"
 $ReleaseWorkflow = "$Repo/.github/workflows/release.yml"
 
-$BuildNumFile = Join-Path $RepoRoot "BUILD_NUMBER"
+$BuildNumFile = Join-Path $DesktopRoot "BUILD_NUMBER"
 if (-not (Test-Path $BuildNumFile)) {
     throw "Missing workspace BUILD_NUMBER file at $BuildNumFile"
 }
@@ -137,7 +138,7 @@ if (-not (Test-Path $BuildNumFile)) {
 if ($BumpBuild) {
     $Next = [uint64]([System.IO.File]::ReadAllText($BuildNumFile).Trim()) + 1
     [System.IO.File]::WriteAllText($BuildNumFile, "$Next`n")
-    $RawCargo = [System.IO.File]::ReadAllText((Join-Path $RepoRoot "Cargo.toml"))
+    $RawCargo = [System.IO.File]::ReadAllText((Join-Path $WorkspaceRoot "Cargo.toml"))
     $VerMatch = [regex]::Match($RawCargo, 'version\s*=\s*"(\d+\.\d+)(?:\.\d+)?"')
     if (-not $VerMatch.Success) { throw "Couldn't read the version from Cargo.toml" }
     $NextTag = "desktop-$($VerMatch.Groups[1].Value).$Next"
@@ -146,7 +147,7 @@ if ($BumpBuild) {
     Write-Host "  git push origin main"
     Write-Host "  git tag $NextTag; git push origin $NextTag"
     Write-Host "  (wait for the Release Credits Desktop workflow to stage the draft)"
-    Write-Host "  scripts\publish-desktop-release.ps1 -ReleaseTag $NextTag"
+    Write-Host "  apps\desktop\scripts\publish-desktop-release.ps1 -ReleaseTag $NextTag"
     return
 }
 
@@ -168,14 +169,14 @@ if ($LASTEXITCODE -ne 0 -or $TagCommit -notmatch '^[0-9a-f]{40}$') { throw "Tag 
 $TagParts = $ReleaseTag.Substring("desktop-".Length) -split '\.'
 $SemVerSeries = "$($TagParts[0]).$($TagParts[1])"
 $BuildNum = [uint64]$TagParts[2]
-$TaggedBuild = ((& git show "${TagCommit}:BUILD_NUMBER") -join "").Trim()
+$TaggedBuild = ((& git show "${TagCommit}:apps/desktop/BUILD_NUMBER") -join "").Trim()
 if ($LASTEXITCODE -ne 0 -or $TaggedBuild -ne "$BuildNum") {
     throw "Tag $ReleaseTag names build $BuildNum but BUILD_NUMBER at that commit is '$TaggedBuild'"
 }
 # The same string build.rs compiles into the app: <major>.<minor>.<build>.<first 7 of the commit>.
 $FullVersion = "$SemVerSeries.$BuildNum.$($TagCommit.Substring(0, 7))"
 
-if ($SecretsDir -eq "") { $SecretsDir = Join-Path $RepoRoot ".local-secrets" }
+if ($SecretsDir -eq "") { $SecretsDir = Join-Path $WorkspaceRoot ".local-secrets" }
 $CurrentKeyWallet = if ($ClassicalWallet -ne "") { $ClassicalWallet } else { Join-Path $SecretsDir "release-signing-v2.wallet" }
 $OldKeyWallet = Join-Path $SecretsDir "release-signing.wallet"
 $SigningWallet = if ($HandoverFromOldKey) { $OldKeyWallet } else { $CurrentKeyWallet }
@@ -197,7 +198,7 @@ function Read-ReleaseKeys([string[]]$Lines) {
 }
 
 # ---- a. Fetch what CI built, and check it is what CI built.
-$StageDir = Join-Path $RepoRoot "target\release\desktop-publish\$ReleaseTag"
+$StageDir = Join-Path $WorkspaceRoot "target\release\desktop-publish\$ReleaseTag"
 if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
@@ -247,7 +248,7 @@ foreach ($Name in ($Binaries + @("install-desktop.sh", "install-desktop.ps1"))) 
 Write-Host "All files in the updated version match SHA256SUMS.txt and their build-provenance attestations." -ForegroundColor Green
 
 # Listed builders reproduced the apps (docs/REPRODUCIBLE_BUILDS.md); nothing is signed otherwise.
-. (Join-Path $RepoRoot "contrib\repro\Check-Builds.ps1")
+. (Join-Path $DesktopRoot "contrib\repro\Check-Builds.ps1")
 $QuorumInfo = Get-XcrBuilderQuorum
 $EffectiveMin = if ($MinBuilders -gt 0) { $MinBuilders } elseif ($EmergencySingleBuilder) { 1 } else { $QuorumInfo.Quorum }
 if ($EffectiveMin -lt $QuorumInfo.Quorum) {
@@ -271,10 +272,10 @@ foreach ($P in $Platforms) {
 }
 
 # ---- b. Sign the manifest.
-$SiblingCore = if (Test-Path (Join-Path (Split-Path -Parent $RepoRoot) "xcr-core\Cargo.toml")) {
-    Join-Path (Split-Path -Parent $RepoRoot) "xcr-core"
+$SiblingCore = if (Test-Path (Join-Path (Split-Path -Parent $WorkspaceRoot) "xcr-core\Cargo.toml")) {
+    Join-Path (Split-Path -Parent $WorkspaceRoot) "xcr-core"
 } else {
-    Join-Path (Split-Path -Parent $RepoRoot) "credit"
+    Join-Path (Split-Path -Parent $WorkspaceRoot) "credit"
 }
 $CliExe = if (Test-Path (Join-Path $SiblingCore "Cargo.toml")) {
     & cargo build --release --locked --manifest-path (Join-Path $SiblingCore "Cargo.toml") -p xcr-cli
@@ -282,15 +283,15 @@ $CliExe = if (Test-Path (Join-Path $SiblingCore "Cargo.toml")) {
     Join-Path $SiblingCore "target\release\xcr-cli.exe"
 } else {
     $PinnedCoreRev = $CoreRev
-    if ($PinnedCoreRev -eq "" -and (Test-Path (Join-Path $RepoRoot "Cargo.lock"))) {
-        $LockRaw = [System.IO.File]::ReadAllText((Join-Path $RepoRoot "Cargo.lock"))
+    if ($PinnedCoreRev -eq "" -and (Test-Path (Join-Path $WorkspaceRoot "Cargo.lock"))) {
+        $LockRaw = [System.IO.File]::ReadAllText((Join-Path $WorkspaceRoot "Cargo.lock"))
         $CoreMatch = [regex]::Match($LockRaw, 'git\+https://github\.com/xcr-org/xcr-core\.git[^#"]*#([0-9a-f]{40})')
         if ($CoreMatch.Success) { $PinnedCoreRev = $CoreMatch.Groups[1].Value }
     }
     if ($PinnedCoreRev -notmatch '^[0-9a-f]{40}$') {
         throw "No local sibling xcr-core checkout found and no pinned 40-hex xcr-core rev in Cargo.lock; check out sibling ../xcr-core or pass -CoreRev <40-hex-sha> (unpinned branch installs are forbidden)."
     }
-    $ToolsDir = Join-Path $RepoRoot "target\release\core-cli"
+    $ToolsDir = Join-Path $WorkspaceRoot "target\release\core-cli"
     & cargo install --locked --root $ToolsDir --git https://github.com/xcr-org/xcr-core.git --rev $PinnedCoreRev xcr-cli
     if ($LASTEXITCODE -ne 0) { throw "cargo install xcr-cli at pinned rev $PinnedCoreRev failed" }
     Join-Path $ToolsDir "bin\xcr-cli.exe"
@@ -336,7 +337,7 @@ if ($RequiredByEpoch -ne "") { $ProtocolArgs += @("--required-by-epoch", $Requir
 # Every platform other than Windows: `--artifact <target> <url> <file>`.
 $ArtifactArgs = @()
 foreach ($P in ($Platforms | Select-Object -Skip 1)) { $ArtifactArgs += @("--artifact", $P.Target, $P.Url, $P.Path) }
-$ToCosign = Join-Path $RepoRoot "desktop-update-$ReleaseTag.manifest"
+$ToCosign = Join-Path $WorkspaceRoot "desktop-update-$ReleaseTag.manifest"
 if ($AuthorisationKeys -ne "") {
     if (-not (Test-Path -LiteralPath $ToCosign)) {
         throw "No $ToCosign. Approve it first with -Policy, then come back with the three authorisation keys."
@@ -356,7 +357,7 @@ if ($AuthorisationKeys -ne "") {
     Write-Host "     xcr-cli release-cosign --wallet <their wallet> --policy $Policy --pubkey $($PinnedKeys.Classical) --manifest desktop-update-$ReleaseTag.manifest"
     Write-Host "  3. Each sends you the line starting Authorisation key."
     Write-Host "  4. Publish with those three lines:"
-    Write-Host "     scripts\publish-desktop-release.ps1 -ReleaseTag $ReleaseTag -Policy $Policy -AuthorisationKeys <line,line,line>"
+    Write-Host "     apps\desktop\scripts\publish-desktop-release.ps1 -ReleaseTag $ReleaseTag -Policy $Policy -AuthorisationKeys <line,line,line>"
     return
 } else {
     $ManifestText = [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $Signed))

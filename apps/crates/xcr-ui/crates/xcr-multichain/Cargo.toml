@@ -39,11 +39,11 @@ serde_json = "1"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 # ChaCha20-Poly1305 and domain-separated hashing for the encrypted history file.
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "958c97e264682a64c7f2a6cc29adf26eea09dbb8" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
 # Crash-safe, owner-only atomic file persistence for sealed multichain state and history.
-xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ceb8ba0fe1ceb4d2b8d875fb66df0304d094984c" }
+xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
 
 [dev-dependencies]
 # Only to read the frozen test recovery phrase in Credits' word list
 # (`tests/frozen_seed_derivation.rs`); the same revision `xcr-ui` already uses.
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ceb8ba0fe1ceb4d2b8d875fb66df0304d094984c" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }

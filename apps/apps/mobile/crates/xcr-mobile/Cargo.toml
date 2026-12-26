@@ -17,15 +17,15 @@ default = []
 desktop-preview = ["dep:arboard", "winit/default"]
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "958c97e264682a64c7f2a6cc29adf26eea09dbb8" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "958c97e264682a64c7f2a6cc29adf26eea09dbb8" }
-xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "958c97e264682a64c7f2a6cc29adf26eea09dbb8" }
-xcr-state-transition = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "958c97e264682a64c7f2a6cc29adf26eea09dbb8" }
-xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ceb8ba0fe1ceb4d2b8d875fb66df0304d094984c" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "958c97e264682a64c7f2a6cc29adf26eea09dbb8" }
-xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ceb8ba0fe1ceb4d2b8d875fb66df0304d094984c" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ceb8ba0fe1ceb4d2b8d875fb66df0304d094984c" }
-xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ceb8ba0fe1ceb4d2b8d875fb66df0304d094984c" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-state-transition = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
+xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
 # Design system and Other-assets library live in this monorepo under crates/xcr-ui/.
 xcr-ui = { path = "../../../../crates/xcr-ui/crates/xcr-ui" }
 xcr-multichain = { path = "../../../../crates/xcr-ui/crates/xcr-multichain" }
