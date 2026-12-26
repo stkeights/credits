@@ -487,12 +487,16 @@ mod tests {
 
     #[test]
     fn unsafe_code_stays_isolated_to_signal_module_only() {
-        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let gateway_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .parent()
             .unwrap();
-        let crates_dir = workspace_root.join("crates");
+        let workspace_root = gateway_root
+            .ancestors()
+            .find(|dir| dir.join("Cargo.toml").is_file())
+            .expect("workspace Cargo.toml must exist");
+        let crates_dir = gateway_root.join("crates");
         let mut allowed_files = Vec::new();
         for crate_entry in fs::read_dir(&crates_dir).unwrap().flatten() {
             let src_dir = crate_entry.path().join("src");
