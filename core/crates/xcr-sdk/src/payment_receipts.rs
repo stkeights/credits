@@ -58,7 +58,7 @@ use xcr_crypto::{
     StealthKeypair, StealthMetaAddress, StealthOutput, derive_stealth_output,
     derive_stealth_output_with_memo_key, domain_hash, seal_stealth_memo_v2,
 };
-use xcr_primitives::{Address, Amount, ChainDomain, Hash32, TransactionKind};
+use xcr_primitives::{Address, Amount, ChainDomain, EpochId, Hash32, Transaction, TransactionKind};
 
 use crate::hex::{hex_decode, hex_encode};
 use crate::merchant_checkout::link_param;
@@ -553,6 +553,10 @@ pub enum PaymentEvidence {
         nonce: u64,
         commitment: Hash32,
         output: StealthOutput,
+        /// Optional `XCRE` expiry epoch carried by the signed `FastTransfer` (mandatory on
+        /// Mainnet and on post-AUD-02 `submit_private` payments so `tx_id()` reproduces
+        /// `tx_signing_digest_for_tx`).
+        expires_epoch: Option<EpochId>,
     },
     /// A transfer to a public account (an exchange's deposit account). The exchange matches it
     /// against the deposit it saw.
@@ -575,6 +579,7 @@ impl PaymentEvidence {
                 nonce,
                 commitment,
                 output,
+                ..
             } => Some(TransactionKind::FastTransfer {
                 from: *from,
                 to_stealth: output.one_time_address,
@@ -593,8 +598,12 @@ impl PaymentEvidence {
     pub fn tx_id(&self, chain: &ChainDomain) -> Hash32 {
         match self {
             Self::Public { tx_id, .. } => *tx_id,
-            Self::Private { .. } => self.private_kind().map_or(Hash32::ZERO, |k| {
-                xcr_consensus::tx_signing_digest(chain, &k)
+            Self::Private { expires_epoch, .. } => self.private_kind().map_or(Hash32::ZERO, |k| {
+                let mut tx = Transaction::new(Hash32::ZERO, k, Vec::new());
+                if let Some(exp) = expires_epoch {
+                    tx = tx.with_expires_epoch(*exp);
+                }
+                xcr_consensus::tx_signing_digest_for_tx(chain, &tx)
             }),
         }
     }
@@ -624,14 +633,18 @@ impl PaymentEvidence {
                 nonce,
                 commitment,
                 output,
+                expires_epoch,
             } => {
-                out.push(1);
+                out.push(if expires_epoch.is_some() { 3 } else { 1 });
                 out.extend_from_slice(from.as_bytes());
                 out.extend_from_slice(&amount.bits().to_le_bytes());
                 out.extend_from_slice(&fee.bits().to_le_bytes());
                 out.extend_from_slice(&nonce.to_le_bytes());
                 out.extend_from_slice(commitment.as_bytes());
                 write_output(out, output);
+                if let Some(exp) = expires_epoch {
+                    out.extend_from_slice(&exp.0.to_le_bytes());
+                }
             }
             Self::Public {
                 tx_id,
@@ -657,12 +670,22 @@ impl PaymentEvidence {
                 nonce: r.u64()?,
                 commitment: Hash32(r.array::<32>()?),
                 output: read_output(r)?,
+                expires_epoch: None,
             }),
             2 => Ok(Self::Public {
                 tx_id: Hash32(r.array::<32>()?),
                 from: Address(r.array::<32>()?),
                 to: Address(r.array::<32>()?),
                 amount: Amount::from_bits(r.u128()?),
+            }),
+            3 => Ok(Self::Private {
+                from: Address(r.array::<32>()?),
+                amount: Amount::from_bits(r.u128()?),
+                fee: Amount::from_bits(r.u128()?),
+                nonce: r.u64()?,
+                commitment: Hash32(r.array::<32>()?),
+                output: read_output(r)?,
+                expires_epoch: Some(EpochId(r.u64()?)),
             }),
             _ => Err(ReceiptError::Malformed),
         }
@@ -1032,6 +1055,7 @@ mod tests {
                 nonce: 4,
                 commitment: Hash32([2; 32]),
                 output,
+                expires_epoch: None,
             },
             iso20022: Some(Iso20022Memo {
                 message_id: "MSG-1".into(),
@@ -1174,5 +1198,37 @@ mod tests {
         );
         assert!(open_for_wallet(&[8; 32], "test", &sealed).is_none());
         assert!(open_for_wallet(&[7; 32], "other", &sealed).is_none());
+    }
+
+    #[test]
+    fn expiring_private_receipt_round_trips_and_matches_signed_fast_tx_id() {
+        let shop = StealthKeypair::from_seed(&[0x61; 32]);
+        let customer = StealthKeypair::from_seed(&[0x62; 32]);
+        let mut r = receipt(&shop.meta_address(), &customer.meta_address());
+        let exp = EpochId(42);
+        let base_id = r.id(&crate::TEST_CHAIN);
+        if let PaymentEvidence::Private {
+            ref mut expires_epoch,
+            ..
+        } = r.payment
+        {
+            *expires_epoch = Some(exp);
+        }
+        let exp_id = r.id(&crate::TEST_CHAIN);
+        assert_ne!(exp_id, base_id, "expiring tx_id must commit to XCRE epoch");
+
+        let mut expected_tx =
+            Transaction::new(Hash32::ZERO, r.payment.private_kind().unwrap(), Vec::new())
+                .with_expires_epoch(exp);
+        expected_tx.id = xcr_consensus::tx_signing_digest_for_tx(&crate::TEST_CHAIN, &expected_tx);
+        assert_eq!(exp_id, expected_tx.id);
+
+        let code = r.seal(&shop.meta_address(), [5; 32]).unwrap();
+        let opened = PaymentReceipt::open(&code, &shop).unwrap();
+        assert_eq!(opened, r);
+        assert_eq!(
+            opened.check_paid_to(&crate::TEST_CHAIN, &shop).unwrap(),
+            expected_tx.id
+        );
     }
 }

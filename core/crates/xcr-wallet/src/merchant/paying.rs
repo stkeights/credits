@@ -445,6 +445,7 @@ pub(super) fn submit_private(
         nonce,
         commitment,
         output: output.clone(),
+        expires_epoch: Some(expires_epoch),
     })
 }
 
