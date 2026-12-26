@@ -105,7 +105,7 @@ param(
     [string]$ManifestBranch = "",
     # Repositories that carry that branch. xcr-core's copy is the one 0.4.x apps read; keep it
     # until no 0.4.x installs remain.
-    [string[]]$ManifestRepos = @("xcr-org/xcr-desktop", "xcr-org/xcr-core"),
+    [string[]]$ManifestRepos = @("xcr-org/xcr-apps", "xcr-org/xcr-core"),
     # Where the release keys live; defaults to this checkout's .local-secrets.
     [string]$SecretsDir = "",
     # How many agreeing builders are required. 0 (default) computes the fault-tolerant quorum
@@ -126,7 +126,7 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $RepoRoot
-$Repo = "xcr-org/xcr-desktop"
+$Repo = "xcr-org/xcr-apps"
 $ReleaseWorkflow = "$Repo/.github/workflows/release.yml"
 
 $BuildNumFile = Join-Path $RepoRoot "BUILD_NUMBER"

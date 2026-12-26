@@ -51,7 +51,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 TAG="desktop-0.6.42"
-BASE="https://github.com/xcr-org/xcr-desktop/releases/download/$TAG"
+BASE="https://github.com/xcr-org/xcr-apps/releases/download/$TAG"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "ok: $*"; }

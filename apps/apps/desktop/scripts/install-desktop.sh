@@ -44,7 +44,7 @@
 #
 # Installs one named updated version, never "the latest": the download and the updated version's signed
 # manifest (desktop-update.manifest) come from
-# https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/, over HTTPS (TLS 1.2+). It is
+# https://github.com/xcr-org/xcr-apps/releases/download/<tag>/, over HTTPS (TLS 1.2+). It is
 # installed only if that manifest is signed with the authentication key and the release key this script pins, a k-of-n
 # release policy (Credits Desktop is one build for every network, so it takes the Mainnet rule),
 # is for this tag, and signs the download's SHA-256. The check is made by xcr-release-verify, a
@@ -67,7 +67,7 @@
 # The copy of this script published with each updated version carries that updated version's tag:
 #
 #   curl --proto '=https' --tlsv1.2 -fsSL \
-#     https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/install-desktop.sh | bash
+#     https://github.com/xcr-org/xcr-apps/releases/download/<tag>/install-desktop.sh | bash
 #
 # The copy in the repository carries none and needs XCR_DESKTOP_TAG=<tag>.
 #
@@ -96,7 +96,7 @@ RELEASE_AUTHORITY_KEY=""
 VERIFIER_TAG=""
 VERIFIER_SHA256=""
 
-REPO="xcr-org/xcr-desktop"
+REPO="xcr-org/xcr-apps"
 INSTALL_DIR="${XCR_INSTALL_DIR:-$HOME/.local/bin}"
 APP_DIR="${XCR_APP_DIR:-$HOME/Applications}"
 TAG="${XCR_DESKTOP_TAG:-$PINNED_TAG}"

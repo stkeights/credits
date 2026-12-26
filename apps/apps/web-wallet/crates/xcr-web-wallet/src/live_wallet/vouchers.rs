@@ -48,9 +48,7 @@ use xcr_contracts::sealed_blobs::{
 };
 use xcr_crypto::{StealthOutput, domain_hash, os_random_fill, seal_stealth_memo, zeroize_bytes};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
-use xcr_primitives::{
-    Address, Amount, ChainDomain, MIN_BASE_FEE_BITS, TransactionKind,
-};
+use xcr_primitives::{Address, Amount, ChainDomain, MIN_BASE_FEE_BITS, TransactionKind};
 use xcr_sdk::owner_only::write_owner_only_file;
 use xcr_sdk::{BearerVoucher, EncryptedActivityLog};
 

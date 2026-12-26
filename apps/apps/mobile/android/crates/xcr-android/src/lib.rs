@@ -95,7 +95,7 @@ pub(crate) mod security_helpers {
 }
 
 /// Canonical GitHub repository for Credits for Android.
-pub const SOURCE_URL: &str = "https://github.com/xcr-org/xcr-mobile";
+pub const SOURCE_URL: &str = "https://github.com/xcr-org/xcr-apps";
 
 /// Open-source licence notices for the exact third-party crates compiled into the Android APK.
 pub const ANDROID_LICENCES_TXT: &str = include_str!("../assets/licences.txt");

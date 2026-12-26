@@ -58,7 +58,7 @@ mod ios_keychain;
 mod luma;
 
 /// Canonical GitHub repository for Credits for iOS (lives in the mobile monorepo).
-pub const SOURCE_URL: &str = "https://github.com/xcr-org/xcr-mobile";
+pub const SOURCE_URL: &str = "https://github.com/xcr-org/xcr-apps";
 
 /// Open-source licence notices for the exact third-party crates compiled into the iOS build.
 pub const IOS_LICENCES_TXT: &str = include_str!("../assets/licences.txt");

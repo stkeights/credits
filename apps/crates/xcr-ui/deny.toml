@@ -1,6 +1,6 @@
 # Supply-chain policy for `cargo deny check advisories bans licenses sources` (run by CI).
 #
-# Licences for the phone apps are also audited in xcr-org/xcr-mobile (`tests/licence_notices.rs`).
+# Licences for the phone apps are also audited in apps/mobile (`tests/licence_notices.rs`).
 
 [graph]
 # Every target the crates build for (desktop + mobile) and every feature.

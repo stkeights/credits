@@ -74,8 +74,8 @@ pub const APP_GIT_SHA: &str = env!("XCR_DESKTOP_COMPUTED_GIT_SHA");
 pub const APP_FULL_VERSION: &str = env!("XCR_DESKTOP_FULL_VERSION");
 
 pub const UPDATE_MANIFEST_URLS: &[&str] = &[
-    "https://raw.githubusercontent.com/xcr-org/xcr-desktop/desktop-binaries/desktop-update.manifest",
-    "https://github.com/xcr-org/xcr-desktop/releases/latest/download/desktop-update.manifest",
+    "https://raw.githubusercontent.com/xcr-org/xcr-apps/desktop-binaries/desktop-update.manifest",
+    "https://github.com/xcr-org/xcr-apps/releases/latest/download/desktop-update.manifest",
     "https://raw.githubusercontent.com/xcr-org/xcr-core/desktop-binaries/desktop-update.manifest",
     "https://github.com/xcr-org/xcr-core/releases/latest/download/desktop-update.manifest",
 ];
@@ -192,7 +192,7 @@ pub fn release_authority_is_ready(authority: &ReleaseAuthority) -> bool {
 
 /// What the updater says when this build has no such authority: it checks nothing and installs
 /// nothing, with no fallback to an unsigned checksum.
-pub const NO_RELEASE_AUTHORITY: &str = "This version of Credits has no pinned authentication key and release key, so it can't check an updated version and installs none. Download the newest updated version from https://github.com/xcr-org/xcr-desktop/releases.";
+pub const NO_RELEASE_AUTHORITY: &str = "This version of Credits has no pinned authentication key and release key, so it can't check an updated version and installs none. Download the newest updated version from https://github.com/xcr-org/xcr-apps/releases.";
 
 /// The authority every update is checked under, or [`NO_RELEASE_AUTHORITY`] when
 /// [`release_authority_is_ready`] refuses the pinned one.
@@ -648,7 +648,7 @@ mod tests {
     use xcr_sdk::desktop_update::ReleaseProtocol;
 
     const SEED: [u8; 32] = [0x44; 32];
-    const BASE: &str = "https://github.com/xcr-org/xcr-desktop/releases/download/desktop-0.5.300/";
+    const BASE: &str = "https://github.com/xcr-org/xcr-apps/releases/download/desktop-0.5.300/";
 
     /// A release-sized payload that starts like `os`'s package.
     fn package(os: &str, fill: u8) -> Vec<u8> {

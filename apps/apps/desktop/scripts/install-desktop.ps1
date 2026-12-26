@@ -49,7 +49,7 @@
 #
 # - A named updated version (`-ReleaseTag desktop-X.Y.N`, `$env:XCR_DESKTOP_TAG`, or the tag written into
 #   the copy of this script published with each updated version). Downloaded over HTTPS from
-#   https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/ and installed only if the
+#   https://github.com/xcr-org/xcr-apps/releases/download/<tag>/ and installed only if the
 #   updated version's `desktop-update.manifest` is signed with the authentication key and the release key this script pins (a
 #   k-of-n release policy: Credits Desktop is one build for every network, so it takes the
 #   Mainnet rule), is for this tag, and signs the download's SHA-256. `xcr-release-verify.exe`, a
@@ -59,7 +59,7 @@
 #   GitHub CLI is signed in, the binary's build-provenance attestation is checked too. Never
 #   "the latest": the tag is always named.
 #
-#       irm https://github.com/xcr-org/xcr-desktop/releases/download/<tag>/install-desktop.ps1 | iex
+#       irm https://github.com/xcr-org/xcr-apps/releases/download/<tag>/install-desktop.ps1 | iex
 #
 # - Or, with no tag and run from a checkout of this repository, your own build of the sources
 #   (`cargo build --release --locked -p xcr-desktop`).
@@ -100,7 +100,7 @@ $ReleaseAuthorityKey = ""
 $VerifierTag = ""
 $VerifierSha256 = ""
 
-$Repo = "xcr-org/xcr-desktop"
+$Repo = "xcr-org/xcr-apps"
 $ExeAsset = "xcr-desktop-windows-x86_64.exe"
 
 if ($ReleaseTag -eq "" -and $env:XCR_DESKTOP_TAG) { $ReleaseTag = $env:XCR_DESKTOP_TAG }
