@@ -682,8 +682,16 @@ impl LedgerState {
             ));
         }
         let circulating_after = gross - burn;
-        let issued_after = circulating + burned_before + minted;
-        let floor = issued_after * u128::from(self.legacy_supply_floor_bps) / 10_000;
+        let Some(issued_after) = gross.checked_add(burned_before) else {
+            return Err(EpochSettlementRefused(
+                "epoch settlement does not conserve supply",
+            ));
+        };
+        let floor = xcr_primitives::U256::mul_div_floor_saturating(
+            issued_after,
+            u128::from(self.legacy_supply_floor_bps),
+            10_000,
+        );
         if burn > 0 && circulating_after < floor {
             return Err(EpochSettlementRefused(
                 "epoch settlement would push circulating supply through the floor",
@@ -811,6 +819,63 @@ mod supply_floor_tests {
         );
         assert_eq!(ledger.circulating_supply, Amount::from_bits(60));
         assert_eq!(ledger.total_burned, Amount::from_bits(40));
+    }
+
+    #[test]
+    fn floor_guard_handles_u128_extremes_without_panicking() {
+        // Case 1: `issued_after * legacy_supply_floor_bps` would overflow `u128` (`1 << 116 * 5000 > u128::MAX`).
+        let mut ledger = LedgerState::new();
+        ledger.legacy_supply_floor_bps = 5_000;
+        let huge = 1u128 << 116;
+        assert_eq!(
+            ledger.refuse_epoch_settlement(&settlement(huge, huge - 1)),
+            Err(super::EpochSettlementRefused(
+                "epoch settlement would push circulating supply through the floor",
+            ))
+        );
+        assert!(
+            ledger
+                .refuse_epoch_settlement(&settlement(huge, huge / 2))
+                .is_ok()
+        );
+
+        // Case 2: `gross + burned_before > u128::MAX` while `circulating + minted` and `burned + burn` fit.
+        let mut overflow_issued = LedgerState::new();
+        overflow_issued.legacy_supply_floor_bps = 5_000;
+        overflow_issued.circulating_supply = Amount::from_bits(u128::MAX - 10);
+        overflow_issued.total_burned = Amount::from_bits(100);
+        assert_eq!(
+            overflow_issued.refuse_epoch_settlement(&settlement(5, 1)),
+            Err(super::EpochSettlementRefused(
+                "epoch settlement does not conserve supply",
+            ))
+        );
+
+        // Case 3: `bps > 10_000` at `u128::MAX` saturates floor cleanly without overflow.
+        let mut over_bps = LedgerState::new();
+        over_bps.legacy_supply_floor_bps = u16::MAX;
+        over_bps.circulating_supply = Amount::from_bits(u128::MAX);
+        assert_eq!(
+            over_bps.refuse_epoch_settlement(&settlement(0, 1)),
+            Err(super::EpochSettlementRefused(
+                "epoch settlement would push circulating supply through the floor",
+            ))
+        );
+
+        // Case 4: Hostile WAL bytes replayed via `from_replayed_wal_bytes_with_supply_floor` fail closed.
+        let mut wal_bytes = crate::WAL_MAGIC.to_vec();
+        crate::disk_formats::encode_wal_record_frame_into(
+            &settlement(huge, huge - 1),
+            1,
+            &mut wal_bytes,
+        )
+        .expect("encode settlement record");
+        let replay =
+            crate::WalEngine::from_replayed_wal_bytes_with_supply_floor(&wal_bytes, None, 5_000, 0);
+        assert!(matches!(
+            replay,
+            Err(crate::WalReplayError::EpochSettlementRefused { .. })
+        ));
     }
 
     #[test]
