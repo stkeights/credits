@@ -18,11 +18,24 @@ pub const NETWORK_MODE_TESTNET_PINNED: &str = "testnet-pinned";
 /// Alias for [`NETWORK_MODE_TESTNET_PINNED`] accepted in `network.txt` and `set_network_name`.
 pub const NETWORK_MODE_TESTNET_ONLY: &str = "testnet-only";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NodeDirOverride {
+    /// Explicit `CREDITS_NODE_DIR` environment override: applies to all networks.
+    Explicit(PathBuf),
+    /// Auto-attached live cloud seed server directory (`/root/testnet-peer`, `/root/mainnet-peer`,
+    /// `/var/lib/credits/node`), scoped strictly to the canonical network it was detected for so
+    /// switching networks or crossing `MAINNET_GENESIS_UNIX` automatically invalidates it.
+    AutoAttached {
+        path: PathBuf,
+        network: &'static str,
+    },
+}
+
 /// Root directory for this computer's wallet and node.
 #[derive(Clone, Debug)]
 pub struct Layout {
     pub root: PathBuf,
-    node_dir_override: Option<PathBuf>,
+    node_dir_override: Option<NodeDirOverride>,
     network_override: Option<&'static str>,
 }
 
@@ -75,7 +88,8 @@ impl Layout {
             Some(home) => PathBuf::from(home),
             None => try_default_root_with(&env_get, temp_dir, cwd)?,
         };
-        let node_dir_override = env_get("CREDITS_NODE_DIR").map(PathBuf::from);
+        let node_dir_override =
+            env_get("CREDITS_NODE_DIR").map(|p| NodeDirOverride::Explicit(PathBuf::from(p)));
         let network_override = parse_credits_network_env(env_get("CREDITS_NETWORK"));
         Ok(Self {
             root,
@@ -112,7 +126,8 @@ impl Layout {
                 );
                 Self {
                     root: fallback,
-                    node_dir_override: env_get("CREDITS_NODE_DIR").map(PathBuf::from),
+                    node_dir_override: env_get("CREDITS_NODE_DIR")
+                        .map(|p| NodeDirOverride::Explicit(PathBuf::from(p))),
                     network_override: parse_credits_network_env(env_get("CREDITS_NETWORK")),
                 }
             }
@@ -123,24 +138,69 @@ impl Layout {
     /// `/root/testnet-peer`, `/var/lib/credits/node`) for a live RPC node when `CREDITS_HOME`
     /// and `CREDITS_NODE_DIR` are unset and no local node has written a `bound_port` file.
     pub fn detect_live_server_node_dir(&self) -> Option<PathBuf> {
-        if self.node_dir_override.is_some() {
-            return self.node_dir_override.clone();
+        let active_net = Self::canonical_network_name(&self.network_name());
+        match &self.node_dir_override {
+            Some(NodeDirOverride::Explicit(dir)) => return Some(dir.clone()),
+            Some(NodeDirOverride::AutoAttached { path, network }) if *network == active_net => {
+                return Some(path.clone());
+            }
+            _ => {}
         }
         detect_server_node_dir(&self.root, Self::current_unix_secs(), self.network_override)
+    }
+
+    /// Re-probes live cloud seed server directories for the currently active network, updating or
+    /// clearing any prior auto-attached directory while preserving an explicit `CREDITS_NODE_DIR`.
+    pub fn refresh_live_server_node_dir(&mut self) {
+        if matches!(self.node_dir_override, Some(NodeDirOverride::Explicit(_))) {
+            return;
+        }
+        let active_net = Self::canonical_network_name(&self.network_name());
+        self.node_dir_override =
+            detect_server_node_dir(&self.root, Self::current_unix_secs(), self.network_override)
+                .map(|path| NodeDirOverride::AutoAttached {
+                    path,
+                    network: active_net,
+                });
+    }
+
+    /// Clears any auto-attached cloud seed server directory while preserving an explicit
+    /// `CREDITS_NODE_DIR` environment override.
+    pub fn clear_auto_attached_node_dir(&mut self) {
+        if matches!(
+            self.node_dir_override,
+            Some(NodeDirOverride::AutoAttached { .. })
+        ) {
+            self.node_dir_override = None;
+        }
     }
 
     /// Returns `self` attached to a live cloud seed server data directory when detected by
     /// [`Self::detect_live_server_node_dir`].
     pub fn with_live_server_node_dir(mut self) -> Self {
-        if self.node_dir_override.is_none() {
-            self.node_dir_override = self.detect_live_server_node_dir();
-        }
+        self.refresh_live_server_node_dir();
         self
     }
 
-    /// Explicit `CREDITS_NODE_DIR` or attached server override, if any.
+    /// Explicit `CREDITS_NODE_DIR` or active-network auto-attached server override, if any.
     pub fn node_dir_override(&self) -> Option<&Path> {
-        self.node_dir_override.as_deref()
+        match &self.node_dir_override {
+            Some(NodeDirOverride::Explicit(dir)) => Some(dir.as_path()),
+            Some(NodeDirOverride::AutoAttached { path, network }) => {
+                let active_net = Self::canonical_network_name(&self.network_name());
+                (*network == active_net).then_some(path.as_path())
+            }
+            None => None,
+        }
+    }
+
+    #[inline]
+    fn canonical_network_name(network_name: &str) -> &'static str {
+        match network_name.trim() {
+            "mainnet" => "mainnet",
+            "devnet" => "devnet",
+            _ => "testnet",
+        }
     }
 
     /// Explicit validated `CREDITS_NETWORK` override (`"mainnet"`, `"testnet"`, or `"devnet"`),
@@ -223,14 +283,14 @@ impl Layout {
     ///   `root/node/network.txt` explicitly matches `network_name` and the scoped directory does
     ///   not yet exist.
     pub fn node_dir_for_network(&self, network_name: &str) -> PathBuf {
-        if let Some(ref override_dir) = self.node_dir_override {
-            return override_dir.clone();
+        let canonical_net = Self::canonical_network_name(network_name);
+        match &self.node_dir_override {
+            Some(NodeDirOverride::Explicit(override_dir)) => return override_dir.clone(),
+            Some(NodeDirOverride::AutoAttached { path, network }) if *network == canonical_net => {
+                return path.clone();
+            }
+            _ => {}
         }
-        let canonical_net = match network_name.trim() {
-            "mainnet" => "mainnet",
-            "devnet" => "devnet",
-            _ => "testnet",
-        };
         let scoped = self.root.join(format!("node-{canonical_net}"));
         if !scoped.exists() {
             let legacy = self.root.join("node");
@@ -1466,5 +1526,55 @@ mod tests {
             .set_network_name_at("devnet", pre_genesis)
             .unwrap();
         assert!(tmp.layout.root.join("node-devnet").is_dir());
+    }
+
+    #[test]
+    fn auto_attached_server_node_dir_invalidates_on_network_switch_and_cutover() {
+        let tmp = TempLayout::new("auto-attach-network-scope");
+        let pre_genesis = xcr_consensus::MAINNET_GENESIS_UNIX - 60;
+        let at_genesis = xcr_consensus::MAINNET_GENESIS_UNIX;
+
+        let mut layout = tmp.layout.clone();
+        layout.set_network_name_at("auto", pre_genesis).unwrap();
+        let attached_testnet = tmp.layout.root.join("server-testnet-peer");
+        layout.node_dir_override = Some(NodeDirOverride::AutoAttached {
+            path: attached_testnet.clone(),
+            network: "testnet",
+        });
+
+        // On Testnet (pre-genesis), AutoAttached testnet dir is honored:
+        assert_eq!(layout.node_dir_at(pre_genesis), attached_testnet);
+        assert_eq!(layout.node_dir_for_network("testnet"), attached_testnet);
+        // On Mainnet (either via cutover timestamp or explicit network switch), the stale
+        // testnet AutoAttached dir MUST NOT be returned:
+        assert_eq!(
+            layout.node_dir_at(at_genesis),
+            tmp.layout.root.join("node-mainnet")
+        );
+        assert_eq!(
+            layout.node_dir_for_network("mainnet"),
+            tmp.layout.root.join("node-mainnet")
+        );
+
+        layout.set_network_name_at("mainnet", pre_genesis).unwrap();
+        assert_eq!(
+            layout.node_dir_override(),
+            None,
+            "stale testnet auto-attach must not masquerade as a mainnet override"
+        );
+        assert_eq!(layout.node_dir(), tmp.layout.root.join("node-mainnet"));
+
+        layout.clear_auto_attached_node_dir();
+        assert_eq!(layout.node_dir_override, None);
+
+        // Explicit CREDITS_NODE_DIR override remains honored across all networks and survives
+        // `clear_auto_attached_node_dir` / `refresh_live_server_node_dir`:
+        let explicit_dir = tmp.layout.root.join("custom-explicit");
+        layout.node_dir_override = Some(NodeDirOverride::Explicit(explicit_dir.clone()));
+        layout.clear_auto_attached_node_dir();
+        layout.refresh_live_server_node_dir();
+        assert_eq!(layout.node_dir_override(), Some(explicit_dir.as_path()));
+        assert_eq!(layout.node_dir_for_network("mainnet"), explicit_dir);
+        assert_eq!(layout.node_dir_for_network("testnet"), explicit_dir);
     }
 }

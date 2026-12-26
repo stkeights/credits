@@ -2,9 +2,7 @@
 //! Pure-safe VT/CSI escape sequence and UTF-8 byte stream decoder for Unix raw TTY input,
 //! with a small carry buffer so split escape or multi-byte UTF-8 reads decode losslessly.
 
-use std::collections::VecDeque;
-
-use crate::{Event, Key};
+use crate::{Event, EventRing, Key};
 
 const CARRY_CAP: usize = 32;
 
@@ -33,7 +31,7 @@ impl UnixInputDecoder {
 
     /// Feeds newly read TTY bytes into the decoder, emitting complete events and retaining any
     /// incomplete trailing UTF-8 or escape sequence in the carry buffer.
-    pub(crate) fn push_bytes(&mut self, incoming: &[u8], out: &mut VecDeque<Event>) {
+    pub(crate) fn push_bytes(&mut self, incoming: &[u8], out: &mut EventRing) {
         let mut combined = Vec::with_capacity(self.len + incoming.len());
         combined.extend_from_slice(&self.carry[..self.len]);
         combined.extend_from_slice(incoming);
@@ -56,7 +54,7 @@ impl UnixInputDecoder {
 
     /// Flushes any buffered incomplete escape sequence (e.g., a standalone `Esc` keypress) after
     /// a poll timeout with no further bytes.
-    pub(crate) fn flush_pending(&mut self, out: &mut VecDeque<Event>) {
+    pub(crate) fn flush_pending(&mut self, out: &mut EventRing) {
         if self.len == 0 {
             return;
         }
@@ -85,17 +83,12 @@ impl Drop for UnixInputDecoder {
 
 /// Parses a complete byte slice (flushing any trailing partial sequence immediately).
 #[cfg(test)]
-pub(crate) fn parse_unix_input_bytes(bytes: &[u8], out: &mut VecDeque<Event>) {
+pub(crate) fn parse_unix_input_bytes(bytes: &[u8], out: &mut EventRing) {
     let mut in_paste = false;
     let _ = parse_stream(bytes, true, &mut in_paste, out);
 }
 
-fn parse_stream(
-    bytes: &[u8],
-    flush: bool,
-    in_paste: &mut bool,
-    out: &mut VecDeque<Event>,
-) -> usize {
+fn parse_stream(bytes: &[u8], flush: bool, in_paste: &mut bool, out: &mut EventRing) -> usize {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
@@ -346,12 +339,12 @@ mod tests {
 
     #[test]
     fn unix_byte_parser_decodes_keys_and_utf8() {
-        let mut q = VecDeque::new();
+        let mut q = EventRing::new();
         parse_unix_input_bytes(
             b"\x03\r\n\t\x7f\x1b[A\x1b[B\x1b[C\x1b[D\x1b[Z\x1b\xe2\x88\x80A",
             &mut q,
         );
-        let got: Vec<Event> = q.into_iter().collect();
+        let got: Vec<Event> = q.drain_all();
         assert_eq!(
             got,
             vec![
@@ -374,16 +367,16 @@ mod tests {
     #[test]
     fn unix_input_decoder_handles_split_utf8_and_escape_reads() {
         let mut dec = UnixInputDecoder::new();
-        let mut q = VecDeque::new();
+        let mut q = EventRing::new();
 
         // Split `∀` (`0xe2 0x88 0x80`) across two reads:
         dec.push_bytes(b"a\xe2\x88", &mut q);
-        assert_eq!(q.pop_front(), Some(Event::Key(Key::Char('a'))));
+        assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::Char('a'))));
         assert!(q.is_empty());
         assert!(dec.has_pending());
 
         dec.push_bytes(b"\x80\x1b", &mut q);
-        assert_eq!(q.pop_front(), Some(Event::Key(Key::Char('∀'))));
+        assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::Char('∀'))));
         assert!(q.is_empty());
         assert!(dec.has_pending());
 
@@ -391,7 +384,7 @@ mod tests {
         dec.push_bytes(b"[", &mut q);
         assert!(q.is_empty());
         dec.push_bytes(b"A", &mut q);
-        assert_eq!(q.pop_front(), Some(Event::Key(Key::Up)));
+        assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::Up)));
         assert!(!dec.has_pending());
 
         // Bare Esc flushed after timeout:
@@ -399,7 +392,7 @@ mod tests {
         assert!(q.is_empty());
         assert!(dec.has_pending());
         dec.flush_pending(&mut q);
-        assert_eq!(q.pop_front(), Some(Event::Key(Key::Esc)));
+        assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::Esc)));
         assert!(!dec.has_pending());
         assert_eq!(dec.carry, [0u8; CARRY_CAP]);
     }
@@ -407,7 +400,7 @@ mod tests {
     #[test]
     fn unix_input_decoder_wipes_carry_buffer_on_consume_and_drop() {
         let mut dec = UnixInputDecoder::new();
-        let mut q = VecDeque::new();
+        let mut q = EventRing::new();
 
         // Partial 3-byte UTF-8 sequence populates carry buffer:
         dec.push_bytes(b"\xe2\x88", &mut q);
@@ -416,7 +409,7 @@ mod tests {
 
         // Completing the sequence wipes the carry buffer back to zero:
         dec.push_bytes(b"\x80", &mut q);
-        assert_eq!(q.pop_front(), Some(Event::Key(Key::Char('∀'))));
+        assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::Char('∀'))));
         assert_eq!(dec.len, 0);
         assert_eq!(dec.carry, [0u8; CARRY_CAP]);
 
@@ -436,23 +429,23 @@ mod tests {
     #[test]
     fn split_utf8_trailing_bytes_do_not_swallow_preceding_controls_or_ansi_escapes() {
         let mut dec = UnixInputDecoder::new();
-        let mut q = VecDeque::new();
+        let mut q = EventRing::new();
 
         // Printable 'a', followed by Up-arrow escape, followed by incomplete UTF-8 lead bytes:
         dec.push_bytes(b"a\x1b[A\xe2\x88", &mut q);
-        assert_eq!(q.pop_front(), Some(Event::Key(Key::Char('a'))));
-        assert_eq!(q.pop_front(), Some(Event::Key(Key::Up)));
+        assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::Char('a'))));
+        assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::Up)));
         assert!(q.is_empty());
         assert!(dec.has_pending());
 
         // Complete the trailing UTF-8 char `∀`:
         dec.push_bytes(b"\x80", &mut q);
-        assert_eq!(q.pop_front(), Some(Event::Key(Key::Char('∀'))));
+        assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::Char('∀'))));
         assert!(q.is_empty());
 
         // Printable chars + Backspace + Enter + Ctrl-C + incomplete UTF-8 sequence:
         dec.push_bytes(b"hi\x7f\r\x03\xe2\x88", &mut q);
-        let got: Vec<Event> = q.drain(..).collect();
+        let got: Vec<Event> = q.drain_all();
         assert_eq!(
             got,
             vec![
@@ -469,14 +462,14 @@ mod tests {
     #[test]
     fn bracketed_paste_and_extended_editing_keys_decode_across_split_reads() {
         let mut dec = UnixInputDecoder::new();
-        let mut q = VecDeque::new();
+        let mut q = EventRing::new();
 
         // Editing & scrolling keys:
         dec.push_bytes(
             b"\x1b[3~\x1b[H\x1b[F\x1b[5~\x1b[6~\x1bOH\x1bOF\x15\x17\x12\x11",
             &mut q,
         );
-        let got: Vec<Event> = q.drain(..).collect();
+        let got: Vec<Event> = q.drain_all();
         assert_eq!(
             got,
             vec![
@@ -498,7 +491,7 @@ mod tests {
         dec.push_bytes(b"\x1b[20", &mut q);
         assert!(q.is_empty());
         dec.push_bytes(b"0~word1\nword2\r\nword3\x1b[201~", &mut q);
-        let pasted: Vec<Event> = q.drain(..).collect();
+        let pasted: Vec<Event> = q.drain_all();
         assert_eq!(pasted.first(), Some(&Event::Key(Key::PasteStart)));
         assert_eq!(pasted.last(), Some(&Event::Key(Key::PasteEnd)));
         let text: String = pasted

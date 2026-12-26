@@ -552,6 +552,7 @@ pub(crate) fn spawn_telemetry_worker(
 
 struct TelemetryLoopState {
     worker_layout: Layout,
+    last_network: String,
     tracked_wallet: Option<TrackedWallet>,
     wallet_session_epoch: u64,
     passive_scheduler: PassivePollScheduler,
@@ -567,10 +568,18 @@ struct TelemetryLoopState {
 fn run_telemetry_tick(
     state: &mut TelemetryLoopState,
     shared: &Arc<Mutex<SharedDashboardState>>,
+    shared_layout: &Arc<Mutex<Layout>>,
     stop: &StopSignal,
 ) {
     if stop.is_stopped() {
         return;
+    }
+    let current_net = state.worker_layout.network_name();
+    if current_net != state.last_network {
+        state.worker_layout.refresh_live_server_node_dir();
+        state.last_network = current_net;
+        let mut guard = shared_layout.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = state.worker_layout.clone();
     }
     let now = Instant::now();
 
@@ -693,8 +702,10 @@ fn run_telemetry_loop(
         *guard = worker_layout.clone();
     }
 
+    let initial_network = worker_layout.network_name();
     let mut state = TelemetryLoopState {
         worker_layout,
+        last_network: initial_network,
         tracked_wallet: initial_watch_addr.map(|address| TrackedWallet::WatchOnly { address }),
         wallet_session_epoch: 0,
         passive_scheduler: PassivePollScheduler::new(Instant::now()),
@@ -714,7 +725,7 @@ fn run_telemetry_loop(
 
         // Catch any panic inside one telemetry tick so the worker stays alive without wedging TUI!
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            run_telemetry_tick(&mut state, &shared, &stop);
+            run_telemetry_tick(&mut state, &shared, &shared_layout, &stop);
         }));
 
         // 4. Sleep on Condvar; wakes in < 1ms on Refresh / ResetWallet / Stop / request_stop().

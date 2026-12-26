@@ -4,16 +4,17 @@
 set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-cd "$script_dir"
+workspace_root=$(CDPATH= cd -- "$script_dir/../.." && pwd)
+cd "$workspace_root"
 
 prefix="${PREFIX:-$HOME/.local/bin}"
-target_dir="${CARGO_TARGET_DIR:-$script_dir/target}"
+target_dir="${CARGO_TARGET_DIR:-$workspace_root/target}"
 src="$target_dir/release/xcr-console"
 
 if [ "${CREDITS_SKIP_BUILD:-}" = "1" ] && [ -f "$src" ]; then
     :
 else
-    cargo build --release --locked --bin xcr-console
+    cargo build --release --locked -p xcr-console --bin xcr-console
 fi
 
 if [ ! -f "$src" ]; then

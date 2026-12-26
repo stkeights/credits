@@ -562,7 +562,6 @@ fn balance_line_with_seed_at(
     let wallet_path = svc.wallet_path().to_path_buf();
     let network = svc.network();
     let session = svc.session_from_master_seed(master_seed, role);
-    let keys = *session.network_seed();
     let account_addr = session.account_address();
 
     let mut response = xcr_p2p::rpc_call(
@@ -574,14 +573,21 @@ fn balance_line_with_seed_at(
     )
     .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
 
-    let scan = scan_and_claim_stealth_for_wallet(&wallet_path, network, &keys, role, addr, None)
-        .unwrap_or(PassiveStealthScan {
-            scanned: 0,
-            next_seq: 0,
-            pending_bits: 0,
-            settled_bits: 0,
-            updated_balance: None,
-        });
+    let scan = scan_and_claim_stealth_for_wallet(
+        &wallet_path,
+        network,
+        session.network_seed(),
+        role,
+        addr,
+        None,
+    )
+    .unwrap_or(PassiveStealthScan {
+        scanned: 0,
+        next_seq: 0,
+        pending_bits: 0,
+        settled_bits: 0,
+        updated_balance: None,
+    });
 
     if let Some(new_bal) = scan.updated_balance
         && let NodeRpcResponse::AccountInfo {
@@ -603,7 +609,7 @@ fn balance_line_with_seed_at(
         maybe_auto_claim_pending_handle(
             &wallet_path,
             network,
-            &keys,
+            session.network_seed(),
             role,
             account_addr,
             balance,
@@ -612,8 +618,7 @@ fn balance_line_with_seed_at(
         );
     }
 
-    let mut keys_wipe = keys;
-    xcr_secrets::zeroize_bytes(&mut keys_wipe);
+    drop(session);
 
     // Best-effort scan the shielded pool (`pq_pool`, `20 HIGH-02`) so auto-shielded funds on
     // Mainnet are ALWAYS visible alongside the public Account and Stealth V3 balances.

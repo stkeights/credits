@@ -93,13 +93,13 @@ xcr-console-wallet = { path = "crates/xcr-console/crates/xcr-console-wallet" }
 xcr-console-ui = { path = "crates/xcr-console/crates/xcr-console-ui" }
 
 # Pinned xcr-protocol rules-layer crates.
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "8f9edb7f1e0e1044dcabaddbd5257e479fca8311" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "8f9edb7f1e0e1044dcabaddbd5257e479fca8311" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "8f9edb7f1e0e1044dcabaddbd5257e479fca8311" }
-xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "8f9edb7f1e0e1044dcabaddbd5257e479fca8311" }
-xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "8f9edb7f1e0e1044dcabaddbd5257e479fca8311" }
-xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "8f9edb7f1e0e1044dcabaddbd5257e479fca8311" }
-xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "8f9edb7f1e0e1044dcabaddbd5257e479fca8311" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "958c97e264682a64c7f2a6cc29adf26eea09dbb8" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "958c97e264682a64c7f2a6cc29adf26eea09dbb8" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "958c97e264682a64c7f2a6cc29adf26eea09dbb8" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "958c97e264682a64c7f2a6cc29adf26eea09dbb8" }
+xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "958c97e264682a64c7f2a6cc29adf26eea09dbb8" }
+xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "958c97e264682a64c7f2a6cc29adf26eea09dbb8" }
+xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "958c97e264682a64c7f2a6cc29adf26eea09dbb8" }
 
 # Optimize finite-field, Curve25519, and Bulletproof IPA math in dev/test builds.
 [profile.dev.package.xcr-crypto]

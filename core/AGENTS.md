@@ -1,6 +1,6 @@
-# `xcr-core` — Agent Instructions (Thin Runtime, Node, P2P, WAL, Wallet & CLI)
+# `xcr-core` — Agent Instructions (Thin Runtime, Node, P2P, WAL, Wallet, CLI, TUI Console & Ceremony Keys)
 
-`xcr-core` contains the **18 runtime, networking, storage, self-update, wallet, CLI, and verification crates** forming the thin OS/async/hardware shell around read-only `xcr-protocol`.
+`xcr-core` contains the **25 runtime, networking, storage, self-update, wallet, CLI, TUI console (`crates/xcr-console/`), operator-key ceremony (`crates/xcr-keys/`), and verification crates** forming the thin OS/async/hardware shell around read-only `xcr-protocol`.
 
 **Required reading:**
 - [CONTRIBUTING.md](CONTRIBUTING.md)
@@ -54,7 +54,7 @@ Every single one of the **11** `xcr-protocol` §3.4 Sans-I/O drivers MUST be wir
 ## 4. Workspace Invariants & Verification Commands
 
 - **Zero external deps:** Only `xcr-org/xcr-protocol` is permitted in `Cargo.lock` (plus `cargo deny check`). Never enable `xcr-protocol`'s `release-suite` feature unconditionally in production `xcr-node` builds.
-- **`unsafe_code` allowlist (14 of 18 crates forbid):** `xcr-gpu-sys` (`allow`); scoped `#[allow(unsafe_code)]` items ONLY in `xcr-crypto-simd` (2), `xcr-secrets` (1: `owner_only::windows_acl`), `xcr-net-socket` (3).
+- **`unsafe_code` allowlist (20 of 25 crates forbid):** `xcr-gpu-sys` (`allow`), `xcr-console-sys` (`allow` — native Win32/POSIX terminal & process FFI); scoped `#[allow(unsafe_code)]` items ONLY in `xcr-crypto-simd` (2), `xcr-secrets` (1: `owner_only::windows_acl`), `xcr-net-socket` (3).
 - **Naming & claims gates (`xcr-claims`):** No `mod.rs`, no `xcr-sdk` re-export stubs, no retired filenames, no duplicate package names, no hardcoded public IPv4 literals, no `CLAIM-*` in production `pub fn` doc comments, no manual `min_base_fee_bits = 1` overrides in `xcr-node/src/`.
 - **Local multi-repo dev:** `.\scripts\enable-local-patch.ps1` (or `sh scripts/enable-local-patch.sh`) during iteration; `.\scripts\pin-revs.ps1` / `sh scripts/pin-revs.sh` before PR/release.
 

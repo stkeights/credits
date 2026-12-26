@@ -1,11 +1,11 @@
 # `xcr-console` — Agent Instructions (TUI, Wallet & Headless Server)
 
-`xcr-console` is the unified Day-1 40-FPS terminal wallet, compute/node runner, and headless server (`xcr-console peer`), structured as **6 crates** (`xcr-console-sys`, `xcr-console-render`, `xcr-console-node`, `xcr-console-wallet`, `xcr-console-ui`, `xcr-console`) with zero third-party Rust dependencies.
+`xcr-console` is the unified Day-1 40-FPS terminal wallet, compute/node runner, and headless server (`xcr-console peer`), structured as **6 crates** (`xcr-console-sys`, `xcr-console-render`, `xcr-console-node`, `xcr-console-wallet`, `xcr-console-ui`, `xcr-console`) inside the consolidated `xcr-core` Cargo workspace with zero third-party Rust dependencies.
 
 **Required reading:**
 - [CONTRIBUTING.md](CONTRIBUTING.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/testing.md](docs/testing.md)
-- [Coding Standards & Hardening](https://github.com/xcr-org/.github/blob/main/docs/CODING_STANDARDS_AND_HARDENING.md) *(local workspace: `../.github/docs/CODING_STANDARDS_AND_HARDENING.md`)*
-- [Post-Launch Change Boundaries](https://github.com/xcr-org/.github/blob/main/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md) *(local workspace: `../.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`)*
+- [Coding Standards & Hardening](https://github.com/xcr-org/.github/blob/main/docs/CODING_STANDARDS_AND_HARDENING.md) *(local workspace: `../../../.github/docs/CODING_STANDARDS_AND_HARDENING.md`)*
+- [Post-Launch Change Boundaries](https://github.com/xcr-org/.github/blob/main/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md) *(local workspace: `../../../.github/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`)*
 
 ---
 
@@ -55,22 +55,22 @@
 
 ## 4. Dependencies, Pinning & Verification Commands
 
-- **Zero external crates:** `Cargo.lock` may reference ONLY `xcr-org/xcr-protocol` and `xcr-org/xcr-core` (zero `registry+` crates) and must pass `cargo deny check` (`deny.toml`).
-- **Commit pinning & local dev:** Release manifests in `Cargo.toml` and `contrib/repro/*.rev` MUST pin explicit 40-hex commit SHAs (never `HEAD` on tags). Use `.cargo/local-patch.toml` for local offline multi-repo iteration. Verify every GitHub Actions SHA in `.github/workflows/*.yml`.
+- **Zero external crates:** `xcr-core/Cargo.lock` may reference ONLY `xcr-org/xcr-protocol` (zero `registry+` crates) and must pass `cargo deny check` (`deny.toml`).
+- **Commit pinning & local dev:** Release manifests in `xcr-core/Cargo.toml` and `xcr-core/contrib/repro/*.rev` MUST pin explicit 40-hex commit SHAs (never `HEAD` on tags). Use `.cargo/local-patch.toml` for local offline multi-repo iteration.
 
 ```sh
-# Linux / macOS
+# Linux / macOS (run from xcr-core workspace root)
 ! grep '^source =' Cargo.lock | grep -v 'github.com/xcr-org/'
 cargo deny check
 cargo fmt --all -- --check
 cargo clippy --offline --workspace --all-targets -- -D warnings
-cargo test --offline --workspace
+cargo test --offline -p xcr-console-sys -p xcr-console-render -p xcr-console-node -p xcr-console-wallet -p xcr-console-ui -p xcr-console
 ```
 
 ```powershell
-# Windows PowerShell 5.1 (VS 2022 MSVC vcvars64.bat)
+# Windows PowerShell 5.1 (run from xcr-core workspace root via VS 2022 MSVC vcvars64.bat)
 Select-String -Path .\Cargo.lock -Pattern '^source =' | Where-Object { $_.Line -notmatch 'github\.com/xcr-org/' }
-cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" && cargo fmt --all -- --check && cargo clippy --offline --workspace --all-targets -- -D warnings && cargo test --offline --workspace'
+cmd /c '"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" && cargo fmt --all -- --check && cargo clippy --offline --workspace --all-targets -- -D warnings && cargo test --offline -p xcr-console-sys -p xcr-console-render -p xcr-console-node -p xcr-console-wallet -p xcr-console-ui -p xcr-console'
 ```
 
 Never run `git commit` or `git push` unless explicitly instructed.

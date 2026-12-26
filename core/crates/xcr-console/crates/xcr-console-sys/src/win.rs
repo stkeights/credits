@@ -2,13 +2,12 @@
 //! Native Win32 `kernel32` Console & Process FFI (zero `powershell.exe` / `tasklist.exe` / `taskkill.exe`),
 //! with pre-init code-page/mode snapshots, `SetConsoleCtrlHandler` restoration, and unbuffered secret reads.
 
-use std::collections::VecDeque;
 use std::io;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::{Event, Key, ShutdownSignal, push_coalesced_resize, size, wipe_option_u16};
+use crate::{Event, EventRing, Key, ShutdownSignal, push_coalesced_resize, size, wipe_option_u16};
 
 const STD_INPUT_HANDLE: u32 = -10i32 as u32;
 const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
@@ -504,7 +503,7 @@ pub(crate) fn poll_console_events(
     stdin_handle: isize,
     timeout: Duration,
     high_surrogate: &mut Option<u16>,
-    queue: &mut VecDeque<Event>,
+    queue: &mut EventRing,
 ) {
     if stdin_handle == 0 || stdin_handle == -1 {
         return;
@@ -562,7 +561,14 @@ pub(crate) fn poll_console_events(
         first_pass = false;
 
         while avail > 0 {
-            let to_read = avail.min(buf.0.len() as u32);
+            // Each KEY_EVENT expands to at most 64 repeated events; cap the Win32 read batch so
+            // large pastes stay in the OS console input buffer across polls with zero drops and
+            // zero heap reallocation of `EventRing`.
+            let max_recs = (queue.remaining() / 64).min(buf.0.len());
+            if max_recs == 0 {
+                break;
+            }
+            let to_read = avail.min(max_recs as u32);
             let mut read_count: u32 = 0;
             // SAFETY: `buf.0` has capacity `buf.0.len() >= to_read` and `InputRecord` matches Win32 ABI.
             let ok_read = unsafe {
@@ -590,7 +596,7 @@ pub(crate) fn poll_console_events(
     }
 }
 
-fn decode_record(rec: &InputRecord, high_surrogate: &mut Option<u16>, queue: &mut VecDeque<Event>) {
+fn decode_record(rec: &InputRecord, high_surrogate: &mut Option<u16>, queue: &mut EventRing) {
     match rec.event_type {
         WINDOW_BUFFER_SIZE_EVENT => {
             let (c, r) = size();
@@ -1051,7 +1057,7 @@ mod tests {
     #[test]
     fn poll_console_events_ignores_invalid_handles_safely() {
         let mut hi = None;
-        let mut q = VecDeque::new();
+        let mut q = EventRing::new();
         poll_console_events(0, Duration::from_millis(1), &mut hi, &mut q);
         poll_console_events(-1, Duration::from_millis(1), &mut hi, &mut q);
         assert!(q.is_empty());
@@ -1061,7 +1067,7 @@ mod tests {
     #[test]
     fn decode_record_handles_ctrl_c_arrows_and_utf16_surrogate_pairs() {
         let mut hi = None;
-        let mut q = VecDeque::new();
+        let mut q = EventRing::new();
 
         // Ctrl-C via control state + 'C' virtual key:
         let ctrl_c = InputRecord {
@@ -1077,7 +1083,7 @@ mod tests {
             },
         };
         decode_record(&ctrl_c, &mut hi, &mut q);
-        assert_eq!(q.pop_front(), Some(Event::Key(Key::CtrlC)));
+        assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::CtrlC)));
 
         // Surrogate pair for `🚀` (U+1F680 = 0xD83D 0xDE80):
         let hi_rec = InputRecord {
@@ -1108,7 +1114,7 @@ mod tests {
         assert!(q.is_empty());
         assert_eq!(hi, Some(0xD83D));
         decode_record(&lo_rec, &mut hi, &mut q);
-        assert_eq!(q.pop_front(), Some(Event::Key(Key::Char('🚀'))));
+        assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::Char('🚀'))));
         assert_eq!(hi, None);
     }
 }

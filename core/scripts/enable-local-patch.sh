@@ -29,9 +29,9 @@ discover_entries() {
     src_dir="$PARENT_ROOT/$src_repo"
     [ -d "$src_dir" ] || return 1
     found=0
-    for sub in "$src_dir/Cargo.toml" "$src_dir/crates"; do
+    for sub in "$src_dir/Cargo.toml" "$src_dir/crates" "$src_dir/services"; do
         [ -e "$sub" ] || continue
-        find "$sub" -maxdepth 3 -name Cargo.toml 2>/dev/null
+        find "$sub" -maxdepth 4 -name Cargo.toml 2>/dev/null
     done | sort -u | while IFS= read -r manifest; do
         pkg="$(awk '
             /^\[/ { in_pkg = ($0 == "[package]"); next }
@@ -111,12 +111,16 @@ EOF
     fi
 }
 
+write_services_entries() {
+    discover_entries "xcr-services" || true
+}
+
 repo_uses_url() {
     repo_dir="$1"
     url="$2"
-    for sub in "$repo_dir/Cargo.toml" "$repo_dir/crates" "$repo_dir/tools" "$repo_dir/src-tauri" "$repo_dir/rust" "$repo_dir/android" "$repo_dir/ios"; do
+    for sub in "$repo_dir/Cargo.toml" "$repo_dir/crates" "$repo_dir/apps" "$repo_dir/services" "$repo_dir/tools" "$repo_dir/src-tauri" "$repo_dir/rust"; do
         [ -e "$sub" ] || continue
-        if find "$sub" -maxdepth 3 -name Cargo.toml -exec grep -Fq "$url" {} + 2>/dev/null; then
+        if find "$sub" -maxdepth 5 -name Cargo.toml -exec grep -Fq "$url" {} + 2>/dev/null; then
             return 0
         fi
     done
@@ -148,10 +152,10 @@ apply_repo() {
     [ -d "$repo_dir" ] || return 0
 
     patch_targets="$repo_dir/.cargo/local-patch.toml|../"
-    if [ "$repo" = "xcr-mobile" ]; then
+    if [ "$repo" = "xcr-apps" ]; then
         patch_targets="$patch_targets
-$repo_dir/android/.cargo/local-patch.toml|../../
-$repo_dir/ios/.cargo/local-patch.toml|../../"
+$repo_dir/apps/mobile/android/.cargo/local-patch.toml|../../../../
+$repo_dir/apps/mobile/ios/.cargo/local-patch.toml|../../../../"
     fi
 
     if [ "$DISABLE" -eq 1 ]; then
@@ -186,6 +190,16 @@ $repo_dir/ios/.cargo/local-patch.toml|../../"
                     echo "" >> "$tmp_body"
                 fi
                 ;;
+            services)
+                url="https://github.com/xcr-org/xcr-services.git"
+                if repo_uses_url "$repo_dir" "$url"; then
+                    svc_entries="$(write_services_entries)"
+                    if [ -n "$svc_entries" ]; then
+                        printf '[patch."%s"]\n' "$url" >> "$tmp_body"
+                        printf '%s\n\n' "$svc_entries" >> "$tmp_body"
+                    fi
+                fi
+                ;;
             shared)
                 for url in "https://github.com/xcr-org/xcr-client-shared.git" "https://github.com/xcr-org/xcr-ui.git"; do
                     if repo_uses_url "$repo_dir" "$url"; then
@@ -211,14 +225,5 @@ $repo_dir/ios/.cargo/local-patch.toml|../../"
 }
 
 apply_repo xcr-core "proto"
-apply_repo xcr-gateway "proto core"
-apply_repo xcr-operator-keys "proto core"
-apply_repo xcr-keys "proto core"
-apply_repo xcr-console "proto core"
-apply_repo xcr-client-shared "proto core"
-apply_repo xcr-ui "proto core"
-apply_repo xcr-desktop "proto core shared"
-apply_repo xcr-mobile "proto core shared"
-apply_repo xcr-web-wallet "proto core shared"
-apply_repo xcr-explorer "proto core shared"
-apply_repo xcr-chain-review "proto core"
+apply_repo xcr-services "proto core"
+apply_repo xcr-apps "proto core services"

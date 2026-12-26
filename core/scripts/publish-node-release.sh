@@ -177,7 +177,7 @@ case "$PRODUCT" in
         [ -n "$REPO" ] || REPO="xcr-org/xcr-core"
         ;;
     console)
-        [ -n "$REPO" ] || REPO="xcr-org/xcr-console"
+        [ -n "$REPO" ] || REPO="xcr-org/xcr-core"
         ;;
     *)
         echo "error: --product must be core or console, not '$PRODUCT'" >&2

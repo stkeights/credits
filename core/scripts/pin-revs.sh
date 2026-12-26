@@ -26,6 +26,7 @@ preferred_head() {
 
 PROTO_SHA="$(preferred_head xcr-protocol xcr-immutable)"
 CORE_SHA="$(repo_head xcr-core)"
+SERVICES_SHA="$(repo_head xcr-services)"
 SHARED_SHA="$(preferred_head xcr-ui xcr-client-shared)"
 KEYS_SHA="$(preferred_head xcr-keys xcr-operator-keys)"
 CONSOLE_SHA="$(repo_head xcr-console)"
@@ -59,15 +60,16 @@ pin_manifest_url() { # manifest url_re sha
     rm -f "$manifest.bak"
 }
 
-for repo in xcr-core xcr-gateway xcr-operator-keys xcr-keys xcr-console xcr-client-shared xcr-ui xcr-desktop xcr-mobile xcr-web-wallet xcr-explorer xcr-tui xcr-tui-windows xcr-tui-linux; do
+for repo in xcr-core xcr-apps xcr-services; do
     repo_dir="$PARENT_ROOT/$repo"
     [ -d "$repo_dir" ] || continue
-    for sub in "$repo_dir/Cargo.toml" "$repo_dir/crates" "$repo_dir/tools" "$repo_dir/src-tauri" "$repo_dir/rust" "$repo_dir/android" "$repo_dir/ios" "$repo_dir/android/crates" "$repo_dir/ios/crates"; do
+    for sub in "$repo_dir/Cargo.toml" "$repo_dir/crates" "$repo_dir/apps" "$repo_dir/services" "$repo_dir/tools" "$repo_dir/src-tauri" "$repo_dir/rust"; do
         [ -e "$sub" ] || continue
-        find "$sub" -maxdepth 3 -name Cargo.toml 2>/dev/null
+        find "$sub" -maxdepth 5 -name Cargo.toml 2>/dev/null
     done | sort -u | while IFS= read -r manifest; do
         pin_manifest_url "$manifest" "xcr-(protocol|immutable)" "$PROTO_SHA"
         pin_manifest_url "$manifest" "xcr-core" "$CORE_SHA"
+        pin_manifest_url "$manifest" "xcr-services" "$SERVICES_SHA"
         pin_manifest_url "$manifest" "xcr-(client-shared|ui)" "$SHARED_SHA"
         pin_manifest_url "$manifest" "xcr-(operator-keys|keys)" "$KEYS_SHA"
         pin_manifest_url "$manifest" "xcr-console" "$CONSOLE_SHA"

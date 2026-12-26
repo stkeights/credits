@@ -11,7 +11,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$RepoRoot = $PSScriptRoot
+$RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $CreditsHome = Join-Path $env:LOCALAPPDATA 'Credits'
 $ResolvedPrefix = [System.IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($Prefix)).TrimEnd('\', '/')
 $TargetExe = Join-Path $ResolvedPrefix 'xcr-console.exe'
@@ -125,9 +125,9 @@ $BuiltExe = Join-Path $TargetDir 'release\xcr-console.exe'
 if (-not $SkipBuild) {
     Push-Location -LiteralPath $RepoRoot
     try {
-        & cargo build --release --locked --bin xcr-console
+        & cargo build --release --locked -p xcr-console --bin xcr-console
         if ($LASTEXITCODE -ne 0) {
-            throw "cargo build --release --locked --bin xcr-console failed with exit code $LASTEXITCODE."
+            throw "cargo build --release --locked -p xcr-console --bin xcr-console failed with exit code $LASTEXITCODE."
         }
     } finally {
         Pop-Location

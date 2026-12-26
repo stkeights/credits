@@ -190,7 +190,6 @@ impl Drop for SecretLineBuf {
     }
 }
 
-use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Once};
@@ -582,10 +581,113 @@ pub fn is_interactive_tty() -> bool {
     io::stdout().is_terminal() && io::stdin().is_terminal()
 }
 
+/// Fixed capacity for [`RawSession`]'s non-reallocating [`EventRing`] so keystroke events
+/// (including typed passphrases or pasted recovery phrases) can never trigger a heap reallocation
+/// that orphans unwiped secret `Key::Char(_)` slots.
+pub(crate) const EVENT_RING_CAP: usize = 512;
+
+/// Fixed-capacity, non-reallocating ring buffer of [`Event`] slots that volatile-wipes every slot
+/// on pop, explicit wipe, and `Drop`.
+pub(crate) struct EventRing {
+    slots: Box<[Event]>,
+    head: usize,
+    len: usize,
+}
+
+impl EventRing {
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: vec![Event::Resize(0, 0); EVENT_RING_CAP].into_boxed_slice(),
+            head: 0,
+            len: 0,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn as_ptr(&self) -> *const Event {
+        self.slots.as_ptr()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(crate) fn remaining(&self) -> usize {
+        self.slots.len().saturating_sub(self.len)
+    }
+
+    #[inline]
+    pub(crate) fn push_back(&mut self, ev: Event) -> bool {
+        if self.len >= self.slots.len() {
+            return false;
+        }
+        let tail = (self.head + self.len) % self.slots.len();
+        self.slots[tail] = ev;
+        self.len += 1;
+        true
+    }
+
+    #[inline]
+    pub(crate) fn back_mut(&mut self) -> Option<&mut Event> {
+        if self.len == 0 {
+            return None;
+        }
+        let idx = (self.head + self.len - 1) % self.slots.len();
+        Some(&mut self.slots[idx])
+    }
+
+    /// Pops the front event and immediately overwrites its vacated ring-buffer slot in place.
+    #[inline]
+    pub(crate) fn pop_front_wiping(&mut self) -> Option<Event> {
+        if self.len == 0 {
+            return None;
+        }
+        let slot = &mut self.slots[self.head];
+        let ev = *slot;
+        wipe_event_slot(slot);
+        self.head = (self.head + 1) % self.slots.len();
+        self.len -= 1;
+        Some(ev)
+    }
+
+    /// Wipes every slot in the fixed ring allocation without reallocating, then resets cursors.
+    pub(crate) fn wipe(&mut self) {
+        for slot in &mut self.slots {
+            wipe_event_slot(slot);
+        }
+        self.head = 0;
+        self.len = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_all(&mut self) -> Vec<Event> {
+        let mut out = Vec::with_capacity(self.len);
+        while let Some(ev) = self.pop_front_wiping() {
+            out.push(ev);
+        }
+        out
+    }
+}
+
+impl Drop for EventRing {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 /// RAII guard for the alternate screen buffer, hidden cursor, and non-blocking raw input mode.
 pub struct RawSession {
     active: bool,
-    queue: VecDeque<Event>,
+    queue: EventRing,
     #[cfg(windows)]
     win_state: Option<win::SavedConsole>,
     #[cfg(windows)]
@@ -608,7 +710,7 @@ impl RawSession {
         if !want_active {
             return Self {
                 active: false,
-                queue: VecDeque::new(),
+                queue: EventRing::new(),
                 #[cfg(windows)]
                 win_state: None,
                 #[cfg(windows)]
@@ -646,7 +748,7 @@ impl RawSession {
 
         Self {
             active: entered,
-            queue: VecDeque::with_capacity(32),
+            queue: EventRing::new(),
             #[cfg(windows)]
             win_state,
             #[cfg(windows)]
@@ -664,7 +766,7 @@ impl RawSession {
     /// using volatile overwrites so typed passphrases or recovery words cannot linger after
     /// closing a sensitive prompt.
     pub fn wipe_input_buffers(&mut self) {
-        wipe_event_queue(&mut self.queue);
+        self.queue.wipe();
         #[cfg(windows)]
         wipe_option_u16(&mut self.high_surrogate);
         #[cfg(unix)]
@@ -673,7 +775,7 @@ impl RawSession {
 
     /// Polls for the next keyboard or window-resize event up to `timeout`.
     pub fn poll_event(&mut self, timeout: Duration) -> Option<Event> {
-        if let Some(ev) = pop_event_wiping(&mut self.queue) {
+        if let Some(ev) = self.queue.pop_front_wiping() {
             return Some(ev);
         }
         if !self.active {
@@ -695,7 +797,7 @@ impl RawSession {
             } else if !timeout.is_zero() {
                 std::thread::sleep(timeout.min(Duration::from_millis(50)));
             }
-            pop_event_wiping(&mut self.queue)
+            self.queue.pop_front_wiping()
         }
 
         #[cfg(unix)]
@@ -705,7 +807,7 @@ impl RawSession {
             if winch_before || cur_size != self.last_size {
                 self.last_size = cur_size;
                 push_coalesced_resize(&mut self.queue, cur_size.0, cur_size.1);
-                if let Some(ev) = pop_event_wiping(&mut self.queue) {
+                if let Some(ev) = self.queue.pop_front_wiping() {
                     return Some(ev);
                 }
             }
@@ -720,7 +822,7 @@ impl RawSession {
                 self.last_size = after_size;
                 push_coalesced_resize(&mut self.queue, after_size.0, after_size.1);
             }
-            pop_event_wiping(&mut self.queue)
+            self.queue.pop_front_wiping()
         }
 
         #[cfg(not(any(windows, unix)))]
@@ -755,7 +857,7 @@ impl Drop for RawSession {
 
 /// Overwrites every byte of an `Event` slot (including enum padding bytes, `18 M-01`) with
 /// volatile zeros before installing a neutral `Event::Resize(0, 0)` sentinel plus a `SeqCst`
-/// compiler fence so `Key::Char(_)` characters cannot linger in `VecDeque` rings.
+/// compiler fence so `Key::Char(_)` characters cannot linger in [`EventRing`] slots.
 #[inline]
 pub(crate) fn wipe_event_slot(slot: &mut Event) {
     // SAFETY: `slot` is an exclusively borrowed `&mut Event` (`Copy`, no destructor).
@@ -772,30 +874,6 @@ pub(crate) fn wipe_event_slot(slot: &mut Event) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-/// Pops the front event and immediately overwrites its vacated ring-buffer slot in place.
-pub(crate) fn pop_event_wiping(queue: &mut VecDeque<Event>) -> Option<Event> {
-    let front = queue.front_mut()?;
-    let ev = *front;
-    wipe_event_slot(front);
-    let _ = queue.pop_front();
-    Some(ev)
-}
-
-/// Wipes every live AND spare slot in `queue`'s ring allocation without reallocating, then clears it.
-pub(crate) fn wipe_event_queue(queue: &mut VecDeque<Event>) {
-    for slot in queue.iter_mut() {
-        wipe_event_slot(slot);
-    }
-    let cap = queue.capacity();
-    while queue.len() < cap {
-        queue.push_back(Event::Resize(0, 0));
-    }
-    for slot in queue.iter_mut() {
-        wipe_event_slot(slot);
-    }
-    queue.clear();
-}
-
 #[cfg(any(windows, test))]
 pub(crate) fn wipe_option_u16(slot: &mut Option<u16>) {
     if let Some(v) = slot.as_mut() {
@@ -808,13 +886,13 @@ pub(crate) fn wipe_option_u16(slot: &mut Option<u16>) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-pub(crate) fn push_coalesced_resize(queue: &mut VecDeque<Event>, cols: usize, rows: usize) {
+pub(crate) fn push_coalesced_resize(queue: &mut EventRing, cols: usize, rows: usize) {
     let (cols, rows) = clamp_canvas_size(cols, rows);
     if let Some(Event::Resize(c, r)) = queue.back_mut() {
         *c = cols;
         *r = rows;
     } else {
-        queue.push_back(Event::Resize(cols, rows));
+        let _ = queue.push_back(Event::Resize(cols, rows));
     }
 }
 
@@ -1185,24 +1263,38 @@ mod tests {
             (MIN_COLS, MIN_ROWS)
         );
 
-        let mut q = VecDeque::new();
+        let mut q = EventRing::new();
         push_coalesced_resize(&mut q, 65535, 65535);
-        assert_eq!(pop_event_wiping(&mut q), Some(Event::Resize(512, 256)));
+        assert_eq!(q.pop_front_wiping(), Some(Event::Resize(512, 256)));
     }
 
     #[test]
     fn input_event_queue_and_raw_session_wipe_sensitive_chars_on_consume_and_drop() {
-        let mut q = VecDeque::with_capacity(16);
-        for ch in "secret-seed".chars() {
-            q.push_back(Event::Key(Key::Char(ch)));
-        }
-        assert_eq!(pop_event_wiping(&mut q), Some(Event::Key(Key::Char('s'))));
-        assert_eq!(pop_event_wiping(&mut q), Some(Event::Key(Key::Char('e'))));
-
+        let mut q = EventRing::new();
+        let initial_ptr = q.as_ptr();
         let cap = q.capacity();
-        wipe_event_queue(&mut q);
+        assert_eq!(cap, EVENT_RING_CAP);
+        for ch in "secret-seed".chars() {
+            assert!(q.push_back(Event::Key(Key::Char(ch))));
+        }
+        assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::Char('s'))));
+        assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::Char('e'))));
+
+        q.wipe();
         assert!(q.is_empty());
         assert_eq!(q.capacity(), cap);
+        assert_eq!(q.as_ptr(), initial_ptr, "EventRing must never reallocate");
+
+        // Fill past initial capacity (simulating a large paste burst): ring must never reallocate
+        // and must reject overflow cleanly once full.
+        for _ in 0..EVENT_RING_CAP {
+            assert!(q.push_back(Event::Key(Key::Char('X'))));
+        }
+        assert_eq!(q.remaining(), 0);
+        assert!(!q.push_back(Event::Key(Key::Char('Y'))));
+        assert_eq!(q.as_ptr(), initial_ptr, "EventRing must never reallocate");
+        q.wipe();
+        assert_eq!(q.remaining(), EVENT_RING_CAP);
 
         let mut hi = Some(0xD83Du16);
         wipe_option_u16(&mut hi);
@@ -1210,8 +1302,8 @@ mod tests {
 
         // Verify RawSession wipes queued events both explicitly and via Drop.
         let mut session = RawSession::enter(false);
-        session.queue.push_back(Event::Key(Key::Char('p')));
-        session.queue.push_back(Event::Key(Key::Char('w')));
+        assert!(session.queue.push_back(Event::Key(Key::Char('p'))));
+        assert!(session.queue.push_back(Event::Key(Key::Char('w'))));
         #[cfg(windows)]
         {
             session.high_surrogate = Some(0xD83D);
@@ -1221,7 +1313,7 @@ mod tests {
         #[cfg(windows)]
         assert_eq!(session.high_surrogate, None);
 
-        session.queue.push_back(Event::Key(Key::Char('z')));
+        assert!(session.queue.push_back(Event::Key(Key::Char('z'))));
         drop(session);
     }
 

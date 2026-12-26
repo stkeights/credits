@@ -5,7 +5,6 @@
 //! BSDs).
 
 use std::cell::UnsafeCell;
-use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_ulong, c_void};
 use std::fs;
 use std::io::{self, Read as _};
@@ -15,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use crate::ansi_input::UnixInputDecoder;
-use crate::{Event, ShutdownSignal};
+use crate::{EventRing, ShutdownSignal};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -904,9 +903,12 @@ pub(crate) fn poll_tty_events(
     fd: c_int,
     timeout: Duration,
     decoder: &mut UnixInputDecoder,
-    queue: &mut VecDeque<Event>,
+    queue: &mut EventRing,
 ) {
-    if crate::shutdown_requested() || SIGWINCH_RECEIVED.load(Ordering::Acquire) {
+    if crate::shutdown_requested()
+        || SIGWINCH_RECEIVED.load(Ordering::Acquire)
+        || queue.remaining() < 96
+    {
         return;
     }
     let effective_timeout = if decoder.has_pending() {

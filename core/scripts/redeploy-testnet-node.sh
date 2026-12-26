@@ -103,9 +103,9 @@
 # unsigned archive pass: the verifier is checked against its pinned SHA-256 either way.
 set -eu
 
-GITHUB="xcr-org/xcr-console"
+GITHUB="xcr-org/xcr-core"
 CORE_GITHUB="xcr-org/xcr-core"
-SRC="${XCR_SRC:-$HOME/xcr-console}"
+SRC="${XCR_SRC:-$HOME/xcr-core}"
 REPO="${XCR_REPO:-https://github.com/$GITHUB.git}"
 BRANCH="${XCR_BRANCH:-main}"
 INSTALL="${XCR_INSTALL:-release}"

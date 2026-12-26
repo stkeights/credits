@@ -22,7 +22,7 @@ function Get-RepoManifests([string]$RepoDir) {
     $out = @()
     $rootToml = Join-Path $RepoDir "Cargo.toml"
     if (Test-Path $rootToml) { $out += (Get-Item -LiteralPath $rootToml) }
-    foreach ($sub in @("crates", "tools", "src-tauri", "rust", "android", "ios", "android\crates", "ios\crates")) {
+    foreach ($sub in @("crates", "apps", "services", "tools", "src-tauri", "rust", "android", "ios", "android\crates", "ios\crates")) {
         $subDir = Join-Path $RepoDir $sub
         if (-not (Test-Path $subDir)) { continue }
         $stack = New-Object System.Collections.Generic.Stack[string]
@@ -43,6 +43,7 @@ function Get-RepoManifests([string]$RepoDir) {
 
 $ProtoSha = Get-PreferredHead "xcr-protocol" "xcr-immutable"
 $CoreSha = Get-RepoHead "xcr-core"
+$ServicesSha = Get-RepoHead "xcr-services"
 $SharedSha = Get-PreferredHead "xcr-ui" "xcr-client-shared"
 $KeysSha = Get-PreferredHead "xcr-keys" "xcr-operator-keys"
 $ConsoleSha = Get-RepoHead "xcr-console"
@@ -51,6 +52,7 @@ $Revs = [ordered]@{
     "https://github.com/xcr-org/xcr-protocol.git"      = $ProtoSha
     "https://github.com/xcr-org/xcr-immutable.git"     = $ProtoSha
     "https://github.com/xcr-org/xcr-core.git"          = $CoreSha
+    "https://github.com/xcr-org/xcr-services.git"      = $ServicesSha
     "https://github.com/xcr-org/xcr-client-shared.git" = $SharedSha
     "https://github.com/xcr-org/xcr-ui.git"            = $SharedSha
     "https://github.com/xcr-org/xcr-operator-keys.git" = $KeysSha
@@ -59,9 +61,7 @@ $Revs = [ordered]@{
 }
 
 $Repos = @(
-    "xcr-core", "xcr-gateway", "xcr-operator-keys", "xcr-keys", "xcr-console",
-    "xcr-client-shared", "xcr-ui", "xcr-desktop", "xcr-mobile",
-    "xcr-web-wallet", "xcr-explorer", "xcr-tui", "xcr-tui-windows", "xcr-tui-linux"
+    "xcr-core", "xcr-apps", "xcr-services"
 )
 
 if ($ProtoSha) {

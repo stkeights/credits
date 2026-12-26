@@ -19,7 +19,7 @@ function Get-RepoManifests([string]$RepoDir) {
     $out = @()
     $rootToml = Join-Path $RepoDir "Cargo.toml"
     if (Test-Path $rootToml) { $out += (Get-Item -LiteralPath $rootToml) }
-    foreach ($sub in @("crates", "tools", "src-tauri", "rust", "android", "ios")) {
+    foreach ($sub in @("crates", "apps", "services", "tools", "src-tauri", "rust", "android", "ios")) {
         $subDir = Join-Path $RepoDir $sub
         if (-not (Test-Path $subDir)) { continue }
         $stack = New-Object System.Collections.Generic.Stack[string]
@@ -121,29 +121,22 @@ if ($SharedEntries.Count -eq 0) {
     )
 }
 
+$ServicesEntries = Get-PackageEntries "xcr-services"
+
 $RepoKinds = [ordered]@{
-    "xcr-core"          = @("proto")
-    "xcr-gateway"       = @("proto", "core")
-    "xcr-operator-keys" = @("proto", "core")
-    "xcr-keys"          = @("proto", "core")
-    "xcr-console"       = @("proto", "core")
-    "xcr-client-shared" = @("proto", "core")
-    "xcr-ui"            = @("proto", "core")
-    "xcr-desktop"       = @("proto", "core", "shared")
-    "xcr-mobile"        = @("proto", "core", "shared")
-    "xcr-web-wallet"    = @("proto", "core", "shared")
-    "xcr-explorer"      = @("proto", "core", "shared")
-    "xcr-chain-review"  = @("proto", "core")
+    "xcr-core"     = @("proto")
+    "xcr-services" = @("proto", "core")
+    "xcr-apps"     = @("proto", "core", "services")
 }
 
 foreach ($entry in $RepoKinds.GetEnumerator()) {
     $repoDir = Join-Path $ParentRoot $entry.Key
     if (-not (Test-Path $repoDir)) { continue }
     $patchTargets = @(@{ Rel = ".cargo"; PathPrefix = "../" })
-    if ($entry.Key -eq "xcr-mobile") {
+    if ($entry.Key -eq "xcr-apps") {
         $patchTargets += @(
-            @{ Rel = "android/.cargo"; PathPrefix = "../../" },
-            @{ Rel = "ios/.cargo"; PathPrefix = "../../" }
+            @{ Rel = "apps/mobile/android/.cargo"; PathPrefix = "../../../../" },
+            @{ Rel = "apps/mobile/ios/.cargo"; PathPrefix = "../../../../" }
         )
     }
 
@@ -177,6 +170,12 @@ foreach ($entry in $RepoKinds.GetEnumerator()) {
                 $url = "https://github.com/xcr-org/xcr-core.git"
                 if ($combinedText.Contains($url)) {
                     $sections += (Build-PatchSection $url $CoreEntries)
+                }
+            }
+            "services" {
+                $url = "https://github.com/xcr-org/xcr-services.git"
+                if ($combinedText.Contains($url) -and $ServicesEntries.Count -gt 0) {
+                    $sections += (Build-PatchSection $url $ServicesEntries)
                 }
             }
             "shared" {
