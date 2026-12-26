@@ -1,0 +1,21 @@
+[package]
+name = "xcr-explorer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Keyless read-only public network explorer and validator state snapshotter for Credits (XCR)."
+
+[dependencies]
+# Security invariant: xcr-explorer MUST NOT depend on xcr-wallet.
+xcr-http-kit = { git = "https://github.com/xcr-org/xcr-gateway.git", rev = "b31fe2aa8433d9de9f42aec74423d012808e62be" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
+xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
+xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
+
+[lints]
+workspace = true
