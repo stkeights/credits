@@ -36,3 +36,4 @@ Thumbs.db
 __pycache__/
 
 .agents/handoff.md
+.agents/.receipt.json
