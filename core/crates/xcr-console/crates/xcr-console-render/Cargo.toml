@@ -1,0 +1,17 @@
+[package]
+name = "xcr-console-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "60-FPS double-buffered differential terminal renderer, website theme palette, and ∀ rain backdrop for Credits Console."
+
+[lints]
+workspace = true
+
+[dependencies]
+xcr-console-sys.workspace = true
+xcr-secrets.workspace = true
+xcr-primitives.workspace = true

@@ -1,0 +1,26 @@
+# Code owners for xcr-console. See xcr-org/.github/docs/GOVERNANCE.md §4 and §10.
+#
+# GitHub requests a review from the owners of every path a pull request touches once
+# "Require review from Code Owners" is enabled in the branch ruleset (not active yet).
+#
+# When organisation teams are created, replace @OctoKeights with @xcr-org/maintainers on the
+# catch-all line and @xcr-org/consensus-reviewers on FFI, node lifecycle, and installer paths.
+
+*                                   @OctoKeights
+
+# Sole crate allowed to use `unsafe` OS terminal & process FFI.
+/crates/xcr-console-sys/            @OctoKeights
+
+# Wallet sealing/recovery, node lifecycle/self-update hooks, and binary entrypoint.
+/crates/xcr-console-wallet/         @OctoKeights
+/crates/xcr-console-node/           @OctoKeights
+/crates/xcr-console/                @OctoKeights
+/crates/xcr-console-ui/             @OctoKeights
+/crates/xcr-console-render/         @OctoKeights
+
+# Source install scripts, workspace manifests, and CI workflows.
+/install.sh                         @OctoKeights
+/install.ps1                        @OctoKeights
+/Cargo.toml                         @OctoKeights
+/Cargo.lock                         @OctoKeights
+/.github/                           @OctoKeights
