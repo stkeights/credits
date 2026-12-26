@@ -163,7 +163,7 @@ impl WebhookTarget<'_> {
         let refuse = |why: String| io::Error::new(io::ErrorKind::PermissionDenied, why);
         if let Ok(ip) = self.host.parse::<IpAddr>() {
             let ip = ip.to_canonical();
-            return if is_link_local(ip) || ip.is_unspecified() || ip.is_multicast() {
+            return if is_forbidden_literal_address(ip) {
                 Err(refuse(format!(
                     "the webhook address {ip} is not one a webhook may be sent to"
                 )))
@@ -207,6 +207,39 @@ fn is_link_local(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_link_local(),
         IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+fn is_cloud_metadata_literal(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        // Alibaba Cloud metadata endpoint (100.100.100.200)
+        IpAddr::V4(v4) => v4.octets() == [100, 100, 100, 200],
+        // AWS EC2 IPv6 IMDS (fd00:ec2::254)
+        IpAddr::V6(v6) => v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254],
+    }
+}
+
+fn is_forbidden_literal_address(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    is_link_local(ip) || ip.is_unspecified() || ip.is_multicast() || is_cloud_metadata_literal(ip)
+}
+
+fn resolve_curl_program() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let sys32 = std::path::PathBuf::from(root)
+                .join("System32")
+                .join("curl.exe");
+            if sys32.is_file() {
+                return sys32;
+            }
+        }
+        std::path::PathBuf::from(r"C:\Windows\System32\curl.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::PathBuf::from("curl")
     }
 }
 
@@ -333,9 +366,9 @@ pub fn check_webhook_url(url: &str) -> Result<(), String> {
     let target = parse_webhook_url(url.trim())?;
     if let Ok(ip) = target.host.parse::<IpAddr>() {
         let ip = ip.to_canonical();
-        if is_link_local(ip) || ip.is_unspecified() || ip.is_multicast() {
+        if is_forbidden_literal_address(ip) {
             return Err(format!(
-                "the webhook address {ip} is not one a webhook may be sent to (link-local addresses such as 169.254.169.254 belong to cloud metadata services)"
+                "the webhook address {ip} is not one a webhook may be sent to (link-local and cloud metadata addresses such as 169.254.169.254, 100.100.100.200, and fd00:ec2::254 are refused)"
             ));
         }
     }
@@ -347,7 +380,7 @@ pub fn check_webhook_url(url: &str) -> Result<(), String> {
             "the webhook URL must start with https://; http:// is accepted only for this computer (localhost, 127.0.0.1 or [::1]), where the notification never crosses a network",
         ));
     }
-    match Command::new("curl")
+    match Command::new(resolve_curl_program())
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -558,7 +591,7 @@ fn curl_https_args() -> [&'static str; 24] {
 fn deliver_https(url: &str, target: &WebhookTarget<'_>, sig: &str, body: &str) -> io::Result<u16> {
     let pinned = Some(target.pinned_address()?);
     let config = curl_https_config(url, target, pinned, sig, body);
-    let mut child = Command::new("curl")
+    let mut child = Command::new(resolve_curl_program())
         .args(curl_https_args())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -897,6 +930,8 @@ mod tests {
             "https://example.com/caf\u{e9}",
             "https://ex[ample.com/",
             "https://169.254.169.254/latest",
+            "https://100.100.100.200/latest",
+            "https://[fd00:ec2::254]/latest",
             "https://[fe80::1]/hook",
             "https://0.0.0.0/hook",
             "https://[::ffff:169.254.169.254]/hook",

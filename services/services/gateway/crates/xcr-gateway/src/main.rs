@@ -367,14 +367,14 @@ fn main() {
             }
             "--explorer" | "--seeds" | "--snapshot" => {
                 eprintln!(
-                    "{} moved to the keyless standalone `xcr-explorer` binary (`xcr-org/xcr-explorer`).",
+                    "{} moved to the keyless standalone `xcr-explorer` binary (`xcr-org/xcr-services`, under `services/explorer`).",
                     args[i]
                 );
                 process::exit(2);
             }
             "--open" => {
                 eprintln!(
-                    "`xcr-gateway` is headless (no browser wallet HTML). Use `xcr-web-wallet --open` (`xcr-org/xcr-web-wallet`) for the loopback browser wallet UI."
+                    "`xcr-gateway` is headless (no browser wallet HTML). Use `xcr-web-wallet --open` (`xcr-org/xcr-apps`, under `apps/web-wallet`) for the loopback browser wallet UI."
                 );
                 process::exit(2);
             }
