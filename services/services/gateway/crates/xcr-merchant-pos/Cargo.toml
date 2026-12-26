@@ -1,0 +1,21 @@
+[package]
+name = "xcr-merchant-pos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "HMAC-SHA256 merchant webhooks, durable 3-day retry outbox, signed checkout intents, embeddable pay widget, receipts, refunds, and proof-of-reserves for Credits (XCR)."
+
+[dependencies]
+xcr-http-kit = { path = "../xcr-http-kit" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
+xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
+xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
+
+[lints]
+workspace = true

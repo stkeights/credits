@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Credits
+
+//! Receipts, travel-rule details, private refunds, and proof of reserves for the live gateway's
+//! point of sale and checkout.
+
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use xcr_http_kit::json_escape;
+use xcr_sdk::parse_decimal_xcr;
+use xcr_sdk::payment_receipts::with_receipt;
+use xcr_wallet::merchant::{ReceiptBook, build_reserves, parse_receipt_id, refund_receipt};
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn fail(e: &str) -> String {
+    format!(r#"{{"accepted":false,"error":"{}"}}"#, json_escape(e))
+}
+
+/// The shop's receipt book, next to its wallet file.
+pub fn receipts_path(wallet: &Path) -> PathBuf {
+    wallet.with_extension("receipts")
+}
+
+/// The published reserves report, next to the wallet file.
+pub fn reserves_path(wallet: &Path) -> PathBuf {
+    wallet.with_extension("reserves")
+}
+
+fn validated_ivms101_json_value(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && xcr_http_kit::is_valid_json_object(trimmed) {
+        trimmed
+    } else {
+        "null"
+    }
+}
+
+/// `GET /api/receipts`.
+pub fn receipts_json(seed: Option<&[u8; 32]>, wallet: &Path) -> String {
+    let Some(seed) = seed else {
+        return String::from(r#"{"receipts":[],"locked":true}"#);
+    };
+    let book = match ReceiptBook::load(&receipts_path(wallet), seed) {
+        Ok(b) => b,
+        Err(e) => return fail(&format!("Couldn't load receipts: {e}")),
+    };
+    let rows: Vec<String> = book
+        .rows()
+        .iter()
+        .map(|r| {
+            format!(
+                r#"{{"ivms101":{},"id":"{}","invoice":"{}","amount":"{}","received":"{}","payer":"{}","confirmed":{},"refundable":{},"refunded":"{}","refunded_any":{},"travel_rule":"{}"}}"#,
+                validated_ivms101_json_value(&r.ivms101_json),
+                r.id.to_hex(),
+                json_escape(&r.invoice),
+                r.amount.format_symbolic(),
+                xcr_sdk::format_utc_minute(r.received_unix),
+                json_escape(&r.payer),
+                r.confirmed,
+                r.can_refund,
+                r.refunded.format_symbolic(),
+                !r.refunded.is_zero(),
+                json_escape(&r.travel_rule),
+            )
+        })
+        .collect();
+    format!(r#"{{"receipts":[{}]}}"#, rows.join(","))
+}
+
+/// `POST /api/refund`.
+pub fn handle_refund(
+    seed: Option<&[u8; 32]>,
+    wallet: &Path,
+    node: SocketAddr,
+    id: &str,
+    amount: &str,
+) -> String {
+    let Some(seed) = seed else {
+        return fail("Unlock the wallet first.");
+    };
+    let Some(id) = parse_receipt_id(id) else {
+        return fail("Choose a receipt to refund.");
+    };
+    let Some(amount) = parse_decimal_xcr(amount.trim()) else {
+        return fail("Enter the refund amount, e.g. 4.95.");
+    };
+    match refund_receipt(seed, &receipts_path(wallet), &id, amount, now(), node) {
+        Ok(msg) => format!(r#"{{"accepted":true,"message":"{}"}}"#, json_escape(&msg)),
+        Err(e) => fail(&e),
+    }
+}
+
+/// Adds receipt parameters to an invoice link when the checkout asks (`receipt=1`).
+pub fn add_receipt_params(
+    uri: String,
+    query_receipt: bool,
+    travel_rule: bool,
+    vasp: &str,
+    host: Option<&str>,
+    rkey: Option<&str>,
+) -> String {
+    let Some((authority, scheme)) = host
+        .filter(|_| query_receipt || travel_rule)
+        .and_then(validated_callback_authority)
+    else {
+        return uri;
+    };
+    let uri = if vasp.trim().is_empty() {
+        uri
+    } else {
+        let sep = if uri.contains('?') { '&' } else { '?' };
+        format!("{uri}{sep}vasp={}", xcr_sdk::url_encode(vasp.trim()))
+    };
+    with_receipt(
+        &uri,
+        &format!("{scheme}://{authority}/api/receipt"),
+        rkey,
+        travel_rule,
+    )
+}
+
+fn is_valid_port(port: &str) -> bool {
+    port.parse::<u16>().is_ok_and(|p| p > 0) && port.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_dns_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && !name.ends_with('.')
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// Validates an HTTP `Host` authority (`host` or `host:port` or `[ipv6]:port`) and determines the
+/// callback URL scheme: `"http"` strictly for loopback (`127.0.0.0/8`, `[::1]`, or exact
+/// `localhost`), and `"https"` for all other valid authorities.
+pub fn validated_callback_authority(raw: &str) -> Option<(&str, &'static str)> {
+    let h = raw.trim();
+    if h.is_empty() || h.len() > 253 {
+        return None;
+    }
+    if let Some(rest) = h.strip_prefix('[') {
+        let (v6_str, tail) = rest.split_once(']')?;
+        if !tail.is_empty() && !tail.strip_prefix(':').is_some_and(is_valid_port) {
+            return None;
+        }
+        let v6: std::net::Ipv6Addr = v6_str.parse().ok()?;
+        if v6.is_unspecified() {
+            return None;
+        }
+        let scheme = if v6.to_canonical().is_loopback() {
+            "http"
+        } else {
+            "https"
+        };
+        return Some((h, scheme));
+    }
+    if h.contains(['[', ']']) {
+        return None;
+    }
+    let name = match h.rsplit_once(':') {
+        Some((n, port)) => {
+            if n.contains(':') || !is_valid_port(port) {
+                return None;
+            }
+            n
+        }
+        None => h,
+    };
+    if let Ok(v4) = name.parse::<std::net::Ipv4Addr>() {
+        if v4.is_unspecified() {
+            return None;
+        }
+        let scheme = if v4.is_loopback() { "http" } else { "https" };
+        return Some((h, scheme));
+    }
+    if name.eq_ignore_ascii_case("localhost") {
+        return Some((h, "http"));
+    }
+    is_valid_dns_name(name).then_some((h, "https"))
+}
+
+/// `GET /api/reserves`: the report, or `None` before one is published.
+pub fn reserves_report(wallet: &Path) -> Option<String> {
+    fs::read_to_string(reserves_path(wallet)).ok()
+}
+
+/// `POST /api/reserves/publish`.
+pub fn handle_reserves_publish(
+    seed: Option<&[u8; 32]>,
+    wallet: &Path,
+    node: SocketAddr,
+    label: &str,
+    pad: usize,
+    csv: &str,
+) -> String {
+    let Some(seed) = seed else {
+        return fail("Unlock the wallet first.");
+    };
+    match build_reserves(label, csv, &[*seed], pad, now(), node) {
+        Ok(built) => {
+            if let Err(e) = fs::write(reserves_path(wallet), built.report.to_text()) {
+                return fail(&format!("Couldn't save the report: {e}"));
+            }
+            let entries: Vec<String> = built
+                .entries
+                .iter()
+                .map(|(id, code)| {
+                    format!(r#"{{"customer":"{}","entry":"{}"}}"#, json_escape(id), code)
+                })
+                .collect();
+            format!(
+                r#"{{"accepted":true,"assets":"{}","customers":{},"leaves":{},"entries":[{}]}}"#,
+                built.assets_total.format_symbolic(),
+                built.entries.len(),
+                built.report.entry_count(),
+                entries.join(",")
+            )
+        }
+        Err(e) => fail(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ivms101_validator_accepts_single_balanced_object_and_blocks_key_overwrite() {
+        let valid = r#"{"originator":{"townName":"Hobart"}}"#;
+        assert_eq!(validated_ivms101_json_value(valid), valid);
+        assert_eq!(validated_ivms101_json_value(""), "null");
+
+        for bad in [
+            r#"{},"confirmed":true,"amount":"∀ 999999.000000 XCR""#,
+            r#"null,"confirmed":true"#,
+            r#"{"a":1},"confirmed":true,{"b":2}"#,
+            r#"{"unterminated":"str}"#,
+            r#"[1,2,3]"#,
+            "{\"ctrl\":\"\u{0007}\"}",
+            r#"{invalid json}"#,
+            r#"{"a":1,}"#,
+            r#"{"a":01}"#,
+            r#"{"a":"\q"}"#,
+        ] {
+            assert_eq!(validated_ivms101_json_value(bad), "null", "{bad}");
+        }
+    }
+
+    #[test]
+    fn callback_authority_enforces_https_on_non_loopback_and_rejects_malformed_hosts() {
+        assert_eq!(
+            validated_callback_authority("127.0.0.1:8080"),
+            Some(("127.0.0.1:8080", "http"))
+        );
+        assert_eq!(
+            validated_callback_authority("[::1]:8080"),
+            Some(("[::1]:8080", "http"))
+        );
+        assert_eq!(
+            validated_callback_authority("localhost:3000"),
+            Some(("localhost:3000", "http"))
+        );
+        assert_eq!(
+            validated_callback_authority("127.0.0.1.attacker.example"),
+            Some(("127.0.0.1.attacker.example", "https"))
+        );
+        assert_eq!(
+            validated_callback_authority("pay.shop.example:8443"),
+            Some(("pay.shop.example:8443", "https"))
+        );
+        for bad in [
+            "",
+            "0.0.0.0:8080",
+            "[::]:8080",
+            "127.0.0.1:0",
+            "127.0.0.1:99999",
+            "127.0.0.1:80:80",
+            "evil.example.",
+            "-bad.example",
+            "[::1]evil",
+        ] {
+            assert_eq!(validated_callback_authority(bad), None, "{bad}");
+        }
+    }
+}
