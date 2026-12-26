@@ -8,7 +8,7 @@
 
 ## Overview
 
-Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rust. The **18 crates in this core repository** and the 14 rules crates in [`xcr-protocol`](https://github.com/xcr-org/xcr-protocol) (protocol primitives, post-quantum cryptography, zero-knowledge proofs, storage, peer-to-peer mesh, node, wallet library and CLI) compile with **zero external Rust dependencies**.
+Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rust. The **25 crates in this core repository** and the 14 rules crates in [`xcr-protocol`](https://github.com/xcr-org/xcr-protocol) (protocol primitives, post-quantum cryptography, zero-knowledge proofs, storage, peer-to-peer mesh, node, wallet library, TUI console, operator key ceremony CLI and `xcr-cli`) compile with **zero external Rust dependencies**.
 
 | | |
 | :--- | :--- |
@@ -19,14 +19,14 @@ Credits (`XCR`, symbol `∀`) is an open-source currency protocol written in Rus
 | **Settlement** | About 150–250 ms for ordinary payments, and for private payments through the shielded pool once the wallet has made its proof (**private by default from Mainnet genesis**, `shielded_pool_deposits: true`, `fast_pool_spends: true`). Contract operations, new accounts and claims confirm when the 60-second epoch is sealed. |
 | **Fees** | A fraction of a cent, after 3 free transfers a day. 70% goes to network workers, 15% to a long-term security pool and 15% is burned. |
 | **Quantum security** | Accounts, validator votes, multisig, network encryption and stealth addresses all combine classical and post-quantum cryptography (ML-DSA-65, ML-KEM-768). |
-| **Safety and licence** | `unsafe` code is forbidden in 14 of the 18 crates · Zero external dependencies · Rust 2024 edition · Apache-2.0 |
+| **Safety and licence** | `unsafe` code is forbidden in 20 of the 25 crates · Zero external dependencies · Rust 2024 edition · Apache-2.0 |
 
 ### Ecosystem repositories
 
 | Repository | Contents |
 | :--- | :--- |
 | **[`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol)** | Zero-dependency deterministic protocol rules layer (14 crates: primitives, codecs, OS CSPRNG, post-quantum cryptography, `PoNC`, Bulletproofs, STARK engine & circuits, consensus, epoch sealing kernel, ledger state, wire protocol, contracts and state transitions; zero network sockets) |
-| **[`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)** *(this repository)* | Zero-dependency core runtime (18 crates): dual-stack UDP sockets (`xcr-net-socket`), P2P mesh (`xcr-p2p`), crash-safe WAL (`xcr-wal-store`), pure node library (`xcr-node`), ledger executor (`xcr-ledger-executor`), P2P self-updater (`xcr-self-update`), wallet libraries (`xcr-sdk`, `xcr-wallet`), `xcr-cli`, verification suites and specifications (`docs/`) |
+| **[`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)** *(this repository)* | Zero-dependency core runtime, TUI console & operator key tooling (25 crates): dual-stack UDP sockets (`xcr-net-socket`), P2P mesh (`xcr-p2p`), crash-safe WAL (`xcr-wal-store`), pure node library (`xcr-node`), ledger executor (`xcr-ledger-executor`), P2P self-updater (`xcr-self-update`), wallet libraries (`xcr-sdk`, `xcr-wallet`), `xcr-cli`, unified TUI/headless `xcr-console` (6 crates), air-gapped `xcr-operator-keys`, and verification suites |
 | **[`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console)** | Unified zero-third-party-dependency 40-FPS terminal application (`xcr-console`, 6 crates): Wallet + Compute / Node (`Miner & Node`) tabs, background daemon, and headless server (`peer`, `daemon`, `genesis-status`, `compact-wal`, `repair-wal`, `self-check`), plus Linux (`install.sh`) and Windows (`install.ps1`) source installers |
 | **[`xcr-org/xcr-keys`](https://github.com/xcr-org/xcr-keys)** | Air-gapped custodian key-ceremony utility (`crates/xcr-operator-keys`) |
 | **[`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway)** | Zero-dependency headless HTTP/JSON-RPC gateway workspace (5 crates: `xcr-http-kit`, `xcr-tx-broadcaster`, `xcr-merchant-pos`, `xcr-http402`, `xcr-gateway`) |

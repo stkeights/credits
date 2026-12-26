@@ -49,14 +49,22 @@ fn read_text(path: impl AsRef<Path>) -> String {
     fs::read_to_string(path).unwrap().replace("\r\n", "\n")
 }
 
-fn members() -> Vec<String> {
+fn member_paths() -> Vec<String> {
     let manifest = read_text(root().join("Cargo.toml"));
     let start = manifest.find("members = [").expect("workspace members");
     let end = start + manifest[start..].find(']').unwrap();
     manifest[start..end]
         .lines()
-        .filter_map(|l| l.trim().strip_prefix("\"crates/"))
+        .filter_map(|l| l.trim().strip_prefix('"'))
         .map(|l| l.trim_end_matches("\",").trim_end_matches('"').to_owned())
+        .filter(|l| l.starts_with("crates/"))
+        .collect()
+}
+
+fn members() -> Vec<String> {
+    member_paths()
+        .into_iter()
+        .map(|p| p.rsplit('/').next().unwrap_or(&p).to_owned())
         .collect()
 }
 
@@ -165,8 +173,9 @@ fn only_the_two_operating_system_crates_may_use_unsafe_code() {
     assert!(manifest.contains("unsafe_code = \"forbid\""));
     let mut allowed = Vec::new();
     let mut denied = Vec::new();
-    for name in members() {
-        let toml = read_text(root().join("crates").join(&name).join("Cargo.toml"));
+    for path in member_paths() {
+        let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+        let toml = read_text(root().join(&path).join("Cargo.toml"));
         if toml.contains("unsafe_code = \"allow\"") {
             allowed.push(name);
         } else if toml.contains("unsafe_code = \"deny\"") {
@@ -180,7 +189,7 @@ fn only_the_two_operating_system_crates_may_use_unsafe_code() {
     }
     allowed.sort();
     denied.sort();
-    assert_eq!(allowed, ["xcr-gpu-sys"]);
+    assert_eq!(allowed, ["xcr-console-sys", "xcr-gpu-sys"]);
     assert_eq!(denied, ["xcr-crypto-simd", "xcr-net-socket", "xcr-secrets"]);
     // In `xcr-secrets` exactly one item allows it (`owner_only::windows_acl`), in `xcr-net-socket`
     // only the Windows, Unix, and test dual-stack UDP FFI modules allow it (3 items), and in
@@ -407,10 +416,17 @@ fn naming_conventions_hold_across_the_workspace() {
         "xcr-tui-windows",
         "xcr-chain-review",
     ];
-    const RENAMED: [(&str, &str); 3] = [
+    const RENAMED: [(&str, &str); 10] = [
         ("xcr-immutable", "xcr-protocol"),
-        ("xcr-ui", "xcr-client-shared"),
-        ("xcr-keys", "xcr-operator-keys"),
+        ("xcr-console", "xcr-core"),
+        ("xcr-keys", "xcr-core"),
+        ("xcr-ui", "xcr-apps"),
+        ("xcr-desktop", "xcr-apps"),
+        ("xcr-mobile", "xcr-apps"),
+        ("xcr-web-wallet", "xcr-apps"),
+        ("xcr-explorer", "xcr-services"),
+        ("xcr-gateway", "xcr-services"),
+        ("xcr-evm-swaps", "xcr-services"),
     ];
     let parent = root().join("..");
     let mut siblings: Vec<PathBuf> = fs::read_dir(&parent)
