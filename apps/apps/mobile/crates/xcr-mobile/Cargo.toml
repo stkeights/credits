@@ -26,9 +26,9 @@ xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2e
 xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
 xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
 xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
-# Design system and Other-assets library stay in xcr-ui; this monorepo path-depends them by pin.
-xcr-ui = { git = "https://github.com/xcr-org/xcr-ui.git", rev = "ded06c33facba562c4eb9d6c9d5b6c8e4de05af6" }
-xcr-multichain = { git = "https://github.com/xcr-org/xcr-ui.git", rev = "ded06c33facba562c4eb9d6c9d5b6c8e4de05af6" }
+# Design system and Other-assets library live in this monorepo under crates/xcr-ui/.
+xcr-ui = { path = "../../../../crates/xcr-ui/crates/xcr-ui" }
+xcr-multichain = { path = "../../../../crates/xcr-ui/crates/xcr-multichain" }
 
 egui = { version = "0.31", features = ["accesskit"] }
 egui-winit = { version = "0.31", default-features = false, features = ["links", "accesskit"] }

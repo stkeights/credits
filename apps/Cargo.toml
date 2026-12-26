@@ -1,26 +1,30 @@
 [workspace]
 resolver = "2"
-members = [
-    "crates/xcr-desktop",
+exclude = [
+    "apps/mobile/android",
+    "apps/mobile/ios",
 ]
-default-members = [
-    "crates/xcr-desktop",
+members = [
+    "crates/xcr-ui/crates/xcr-ui",
+    "crates/xcr-ui/crates/xcr-multichain",
+    "apps/desktop/crates/xcr-desktop",
+    "apps/mobile/crates/xcr-mobile",
+    "apps/web-wallet/crates/xcr-web-wallet",
 ]
 
 [workspace.package]
-version = "0.5.3"
+version = "0.5.7"
 edition = "2024"
 rust-version = "1.100.0"
 license = "Apache-2.0"
-repository = "https://github.com/xcr-org/xcr-desktop"
+repository = "https://github.com/xcr-org/xcr-apps"
+publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 unused_must_use = "deny"
 unreachable_patterns = "deny"
 
-# Optimize finite-field, Curve25519, ML-DSA/ML-KEM, and Bulletproof math in dev/test builds
-# so cryptographic stack frames stay compact inside 1 MiB Windows test threads.
 [profile.dev.package.xcr-crypto]
 opt-level = 2
 
@@ -37,8 +41,6 @@ opt-level = 2
 opt-level = 2
 
 [profile.release]
-# Arithmetic overflow stops the program instead of wrapping silently, as in debug builds:
-# a wrapped amount or fee is worse than a crash.
 overflow-checks = true
 opt-level = 3
 lto = "thin"

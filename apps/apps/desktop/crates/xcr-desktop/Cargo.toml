@@ -24,8 +24,8 @@ xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3
 xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
 xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
 xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
-xcr-ui = { git = "https://github.com/xcr-org/xcr-ui.git", rev = "ded06c33facba562c4eb9d6c9d5b6c8e4de05af6" }
-xcr-multichain = { git = "https://github.com/xcr-org/xcr-ui.git", rev = "ded06c33facba562c4eb9d6c9d5b6c8e4de05af6" }
+xcr-ui = { path = "../../../../crates/xcr-ui/crates/xcr-ui" }
+xcr-multichain = { path = "../../../../crates/xcr-ui/crates/xcr-multichain" }
 eframe = "0.31"
 wgpu = "24"
 pollster = "0.4"
