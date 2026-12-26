@@ -35,3 +35,4 @@ Thumbs.db
 /.cargo/local-patch.toml
 __pycache__/
 
+.agents/handoff.md
