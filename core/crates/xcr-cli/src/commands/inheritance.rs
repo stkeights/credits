@@ -101,21 +101,30 @@ pub(crate) fn resolve_legacy_specs_for_role(
             continue;
         }
         if trimmed.starts_with('@') || trimmed.to_ascii_lowercase().ends_with(".xcr") {
-            // Enforce & persist TOFU pinning strictly at `pin_anchor` (decoy-isolated).
-            let _owner = xcr_cli::cli_resolve_account_address_for_seed(
-                seed,
+            // Single-RPC TOFU-pinned resolution strictly at `pin_anchor` (decoy-isolated,
+            // zero TOCTOU double-fetch window).
+            match xcr_cli::lookup_onchain_handle_with_pins(
                 Some(pin_anchor.as_path()),
                 trimmed,
                 peer,
-            )?;
-            if let NodeRpcResponse::HandleResolution {
-                found: true,
-                stealth_uri,
-                ..
-            } = xcr_cli::cli_resolve_onchain_handle(trimmed, peer)?
-                && let Some(meta) = xcr_crypto::StealthMetaAddress::from_uri(&stealth_uri)
-            {
-                next.recipient = meta.to_uri();
+            )? {
+                xcr_sdk::HandleLookup::Found { stealth_uri } => {
+                    let meta = xcr_crypto::StealthMetaAddress::from_uri(&stealth_uri).ok_or_else(
+                        || {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("RPC returned invalid stealth URI for handle `{trimmed}`"),
+                            )
+                        },
+                    )?;
+                    next.recipient = meta.to_uri();
+                }
+                xcr_sdk::HandleLookup::NotFound => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("handle `{trimmed}` is not registered"),
+                    ));
+                }
             }
         }
         resolved.push(next);
@@ -804,6 +813,135 @@ mod tests {
         if let Some(p) = decoy_aliases.parent() {
             let _ = std::fs::remove_dir_all(p);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_set_handle_resolution_uses_single_tofu_pinned_rpc_without_toctou() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "xcr_cli_legacy_toctou_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        xcr_secrets::create_owner_only_dir(&dir).unwrap();
+        let wallet = dir.join("owner.wallet");
+        let seed = [0x61u8; 32];
+
+        let honest_owner = xcr_primitives::Address::from_bytes([0x21; 32]);
+        let honest_uri = xcr_sdk::stealth_keypair(&[0x22; 32])
+            .meta_address()
+            .to_uri();
+        let attacker_uri = xcr_sdk::stealth_keypair(&[0x99; 32])
+            .meta_address()
+            .to_uri();
+        assert_ne!(honest_uri, attacker_uri);
+
+        let mut ep =
+            xcr_p2p::DatagramEndpoint::bind_loopback(0xa577, Duration::from_millis(100)).unwrap();
+        let peer = ep.local_addr();
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let resolve_calls_bg = Arc::clone(&resolve_calls);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let honest_uri_bg = honest_uri.clone();
+        let attacker_uri_bg = attacker_uri.clone();
+
+        // Malicious RPC responder: serves honest key on call #1 (to pass any first TOFU check),
+        // then swaps in an attacker stealth URI on call #2+ for `@alice.xcr`, and returns
+        // `found: false` for `@missing.xcr`.
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((src, pkt)) = ep.recv_packet() else {
+                    continue;
+                };
+                let Some(xcr_p2p::NodeRpcRequest::ResolveHandle { name }) =
+                    xcr_p2p::NodeRpcRequest::decode(&pkt.frame.payload)
+                else {
+                    continue;
+                };
+                let resp = if name.to_ascii_lowercase().contains("missing") {
+                    xcr_p2p::NodeRpcResponse::HandleResolution {
+                        found: false,
+                        normalized_name: "missing".to_owned(),
+                        owner: xcr_primitives::Address::from_bytes([0u8; 32]),
+                        stealth_uri: String::new(),
+                        owner_since_epoch: 0,
+                    }
+                } else {
+                    let call_idx = resolve_calls_bg.fetch_add(1, Ordering::SeqCst);
+                    xcr_p2p::NodeRpcResponse::HandleResolution {
+                        found: true,
+                        normalized_name: "alice".to_owned(),
+                        owner: honest_owner,
+                        stealth_uri: if call_idx == 0 {
+                            honest_uri_bg.clone()
+                        } else {
+                            attacker_uri_bg.clone()
+                        },
+                        owner_since_epoch: 10,
+                    }
+                };
+                let _ =
+                    ep.send_1rtt_raw(src, xcr_p2p::ChannelTag::ClientRpcResponse, &resp.encode());
+            }
+        });
+
+        let alice_specs = vec![xcr_cli::inheritance::LegacyRecipientSpec {
+            recipient: "@alice.xcr".to_owned(),
+            share_bps: 10_000,
+            personal_note: String::new(),
+        }];
+
+        // 1. Single-RPC TOFU resolution must issue exactly 1 RPC and return the honest URI.
+        let resolved = resolve_legacy_specs_for_role(
+            &wallet,
+            &seed,
+            xcr_sdk::SlotRole::Guarded,
+            &alice_specs,
+            peer,
+        )
+        .unwrap();
+        assert_eq!(resolved[0].recipient, honest_uri);
+        assert_eq!(
+            resolve_calls.load(Ordering::SeqCst),
+            1,
+            "legacy-set must perform strictly 1 ResolveHandle RPC (no TOCTOU double-fetch)"
+        );
+
+        // 2. Subsequent call receiving attacker's swapped stealth URI must fail closed on TOFU pin.
+        let err = resolve_legacy_specs_for_role(
+            &wallet,
+            &seed,
+            xcr_sdk::SlotRole::Guarded,
+            &alice_specs,
+            peer,
+        )
+        .expect_err("TOFU pin must reject swapped stealth URI on subsequent resolution");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // 3. Unregistered handle must fail closed with NotFound (no Decoy fallthrough).
+        let missing_specs = vec![xcr_cli::inheritance::LegacyRecipientSpec {
+            recipient: "@missing.xcr".to_owned(),
+            share_bps: 10_000,
+            personal_note: String::new(),
+        }];
+        let missing_err = resolve_legacy_specs_for_role(
+            &wallet,
+            &seed,
+            xcr_sdk::SlotRole::Decoy,
+            &missing_specs,
+            peer,
+        )
+        .expect_err("missing handle must return NotFound");
+        assert_eq!(missing_err.kind(), std::io::ErrorKind::NotFound);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
