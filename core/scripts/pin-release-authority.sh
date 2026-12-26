@@ -203,16 +203,13 @@ fi
 RELEASE_WIRE_RS="$PROTOCOL/crates/messages/xcr-wire-protocol/src/release_wire/authority.rs"
 [ -f "$RELEASE_WIRE_RS" ] || fail "$RELEASE_WIRE_RS does not exist (pass --protocol <xcr-protocol checkout>)"
 
-# Auto-detect sibling xcr-console checkout if not explicitly supplied.
-if [ -z "$CONSOLE" ] && [ -f "$PARENT_ROOT/xcr-console/Cargo.toml" ]; then
-    CONSOLE="$PARENT_ROOT/xcr-console"
+# Auto-detect consolidated desktop directory under xcr-apps if --desktop was not explicitly supplied.
+if [ -z "$DESKTOP" ] && [ -f "$PARENT_ROOT/xcr-apps/apps/desktop/scripts/install-desktop.sh" ]; then
+    DESKTOP="$PARENT_ROOT/xcr-apps/apps/desktop"
 fi
-if [ -n "$CONSOLE" ] && [ ! -f "$CONSOLE/Cargo.toml" ]; then
-    fail "$CONSOLE is not a checkout of xcr-console"
-fi
-
 if [ -n "$DESKTOP" ] && [ ! -f "$DESKTOP/scripts/install-desktop.sh" ]; then
-    fail "$DESKTOP is not a checkout of xcr-desktop"
+    fail "$DESKTOP is not a checkout of xcr-desktop (expected $DESKTOP/scripts/install-desktop.sh)"
+fi
 fi
 
 # Validates a 64-hex SHA-256 string.

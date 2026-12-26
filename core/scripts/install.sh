@@ -41,7 +41,7 @@
 # Installs xcr-cli from the updated version named in XCR_VERSION. That tag is immutable: it must
 # match ^v[0-9].* and must not be a branch name (main, master, or HEAD). This script does not follow
 # the release-channels branch and does not ask GitHub which updated version is "latest".
-# For the live 60-FPS terminal wallet, miner, and server node (`xcr-console`), see https://github.com/xcr-org/xcr-console.
+# For the live 40-FPS terminal wallet, miner, and server node (`xcr-console`), see https://github.com/xcr-org/xcr-core/tree/main/crates/xcr-console.
 #
 # What it checks. Each updated version has a signed archive manifest (XCR_ARCHIVES_V1): every archive's
 # name and SHA-256, the tag and the channel, approved with the authentication key and the release key.
@@ -382,7 +382,7 @@ echo "  1. Ensure ${INSTALL_DIR} is on your PATH:"
 echo "     export PATH=\"${INSTALL_DIR}:\$PATH\""
 echo ""
 echo "  2. Install Credits Console (TUI wallet, miner & server node):"
-echo "     git clone https://github.com/xcr-org/xcr-console && cd xcr-console && sh install.sh"
+echo "     git clone https://github.com/xcr-org/xcr-core && cd xcr-core && sh crates/xcr-console/install.sh"
 echo ""
 echo "  3. Join the Live Global Public Testnet with xcr-console:"
 echo "     xcr-console peer --testnet --bind 0.0.0.0:9501 --data-dir ./my-testnet-node"

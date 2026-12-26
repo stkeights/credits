@@ -318,7 +318,7 @@ try {
     Write-Host "     xcr-cli release-verify --manifest credits-archives.manifest"
     Write-Host ""
     Write-Host "  2. Install Credits Console (TUI wallet, miner & server node):"
-    Write-Host "     git clone https://github.com/xcr-org/xcr-console; cd xcr-console; .\install.ps1"
+    Write-Host "     git clone https://github.com/xcr-org/xcr-core; cd xcr-core; .\crates\xcr-console\install.ps1"
     Write-Host ""
     Write-Host "  3. Join the Live Global Public Testnet with xcr-console:"
     Write-Host "     xcr-console peer --testnet --bind 0.0.0.0:9501 --data-dir .\my-testnet-node"

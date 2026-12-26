@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Updates pinned 40-char `rev = "<sha>"` dependencies across sibling Credits (`XCR`) repositories
-# to match the current `HEAD` commit SHA of `xcr-protocol` (fallback `xcr-immutable`), `xcr-core`,
-# `xcr-ui` (legacy `xcr-client-shared`), `xcr-keys` (crate `xcr-operator-keys`; legacy repo name), and `xcr-console`.
+# to match the current `HEAD` commit SHA of `xcr-protocol`, `xcr-core`, and `xcr-services`
+# (consolidated 5-repository layout).
 
 set -eu
 
@@ -27,9 +27,6 @@ preferred_head() {
 PROTO_SHA="$(preferred_head xcr-protocol xcr-immutable)"
 CORE_SHA="$(repo_head xcr-core)"
 SERVICES_SHA="$(repo_head xcr-services)"
-SHARED_SHA="$(preferred_head xcr-ui xcr-client-shared)"
-KEYS_SHA="$(preferred_head xcr-keys xcr-operator-keys)"
-CONSOLE_SHA="$(repo_head xcr-console)"
 
 if [ -n "$PROTO_SHA" ]; then
     for rev_name in xcr-immutable xcr-protocol; do
@@ -65,13 +62,10 @@ for repo in xcr-core xcr-apps xcr-services; do
     [ -d "$repo_dir" ] || continue
     for sub in "$repo_dir/Cargo.toml" "$repo_dir/crates" "$repo_dir/apps" "$repo_dir/services" "$repo_dir/tools" "$repo_dir/src-tauri" "$repo_dir/rust"; do
         [ -e "$sub" ] || continue
-        find "$sub" -maxdepth 5 -name Cargo.toml 2>/dev/null
+        find "$sub" -maxdepth 5 -path '*/target/*' -prune -o -name Cargo.toml -print 2>/dev/null
     done | sort -u | while IFS= read -r manifest; do
         pin_manifest_url "$manifest" "xcr-(protocol|immutable)" "$PROTO_SHA"
         pin_manifest_url "$manifest" "xcr-core" "$CORE_SHA"
         pin_manifest_url "$manifest" "xcr-services" "$SERVICES_SHA"
-        pin_manifest_url "$manifest" "xcr-(client-shared|ui)" "$SHARED_SHA"
-        pin_manifest_url "$manifest" "xcr-(operator-keys|keys)" "$KEYS_SHA"
-        pin_manifest_url "$manifest" "xcr-console" "$CONSOLE_SHA"
     done
 done

@@ -122,17 +122,17 @@ pub fn parse_keystore_header_with_slot_and_work_cap(
     let header: [u8; KEYSTORE_HEADER_LEN] = raw[..KEYSTORE_HEADER_LEN]
         .try_into()
         .map_err(|_| KeystoreError::MalformedHeader)?;
-    let word = |i: usize| {
-        u32::from_le_bytes(
-            header[i..i + 4]
-                .try_into()
-                .expect("4-byte header word slice"),
-        )
+    let word = |i: usize| -> Result<u32, KeystoreError> {
+        let slice = header.get(i..i + 4).ok_or(KeystoreError::MalformedHeader)?;
+        let bytes: [u8; 4] = slice
+            .try_into()
+            .map_err(|_| KeystoreError::MalformedHeader)?;
+        Ok(u32::from_le_bytes(bytes))
     };
     let params = Argon2Params {
-        m_kib: word(8),
-        t: word(12),
-        p: word(16),
+        m_kib: word(8)?,
+        t: word(12)?,
+        p: word(16)?,
     };
     validate_kdf_params_for_slots(
         params,

@@ -377,8 +377,8 @@ else
         grep -Fxq "channel=$CHANNEL" "$WORK/credits-archives.manifest.unsigned" ||
             { echo "error: credits-archives.manifest.unsigned is not for channel $CHANNEL" >&2; exit 1; }
     fi
-    if [ -z "$ATTESTATIONS_DIR" ] && [ -z "$CONSOLE_REPO_DIR" ] && [ -d "$SCRIPT_DIR/../../xcr-console/.git" ]; then
-        CONSOLE_REPO_DIR="$SCRIPT_DIR/../../xcr-console"
+    if [ -z "$ATTESTATIONS_DIR" ] && [ -z "$CONSOLE_REPO_DIR" ] && [ -f "$SCRIPT_DIR/../crates/xcr-console/Cargo.toml" ]; then
+        CONSOLE_REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
     fi
     if [ -n "$ATTESTATIONS_DIR" ]; then
         say "Checking builder attestations for $REPO $TAG (quorum $MIN_BUILDERS of $LISTED_BUILDERS)"
@@ -397,7 +397,13 @@ else
 fi
 
 # 2. Approve with the authentication key, or put keyholders' authorisation keys on and publish.
-MANIFEST="$WORK/credits-archives.manifest"
+MANIFEST_BASENAME="credits-archives.manifest"
+CHANNEL_MANIFEST_BASENAME="$CHANNEL.manifest"
+if [ "$PRODUCT" = console ]; then
+    MANIFEST_BASENAME="console-archives.manifest"
+    CHANNEL_MANIFEST_BASENAME="$CHANNEL-console.manifest"
+fi
+MANIFEST="$WORK/$MANIFEST_BASENAME"
 authentication_key() {
     "$XCR_CLI" release-authority | sed -n 's/^Authentication key *: //p'
 }
@@ -455,17 +461,17 @@ for archive_name in "${ARCHIVE_FILES[@]}"; do
     UPLOAD_ARGS+=("$sig_file")
 done
 
-say "Attaching credits-archives.manifest and .hybrid-sig files to $REPO release $TAG"
+say "Attaching $MANIFEST_BASENAME and .hybrid-sig files to $REPO release $TAG"
 gh release upload "$TAG" --repo "$REPO" "${UPLOAD_ARGS[@]}" --clobber
 
 if git ls-remote --exit-code --heads "https://github.com/$REPO.git" release-channels >/dev/null 2>&1; then
-    say "Publishing it as $CHANNEL.manifest on $REPO's release-channels branch"
+    say "Publishing it as $CHANNEL_MANIFEST_BASENAME on $REPO's release-channels branch"
     git clone --quiet --depth 1 --branch release-channels "https://github.com/$REPO.git" "$WORK/channels"
-    cp -- "$MANIFEST" "$WORK/channels/$CHANNEL.manifest"
-    git -C "$WORK/channels" add -- "$CHANNEL.manifest"
-    git -C "$WORK/channels" commit --quiet -m "$CHANNEL: $TAG"
+    cp -- "$MANIFEST" "$WORK/channels/$CHANNEL_MANIFEST_BASENAME"
+    git -C "$WORK/channels" add -- "$CHANNEL_MANIFEST_BASENAME"
+    git -C "$WORK/channels" commit --quiet -m "$CHANNEL ($PRODUCT): $TAG"
     git -C "$WORK/channels" push --quiet origin release-channels
 else
-    say "Note: $REPO has no release-channels branch; immutable release $TAG holds credits-archives.manifest."
+    say "Note: $REPO has no release-channels branch; immutable release $TAG holds $MANIFEST_BASENAME."
 fi
 say "Done: $TAG ($PRODUCT) is signed and published on $REPO ($CHANNEL)."

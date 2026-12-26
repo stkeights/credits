@@ -1,6 +1,6 @@
 # Updates pinned 40-char `rev = "<sha>"` dependencies across sibling Credits (`XCR`) repositories
-# to match the current `HEAD` commit SHA of `xcr-protocol` (fallback `xcr-immutable`), `xcr-core`,
-# `xcr-ui` (legacy `xcr-client-shared`), `xcr-keys` (crate `xcr-operator-keys`; legacy repo name), and `xcr-console`.
+# to match the current `HEAD` commit SHA of `xcr-protocol`, `xcr-core`, and `xcr-services`
+# (consolidated 5-repository layout).
 
 $ErrorActionPreference = "Stop"
 $CoreRoot = Split-Path -Parent $PSScriptRoot
@@ -44,20 +44,12 @@ function Get-RepoManifests([string]$RepoDir) {
 $ProtoSha = Get-PreferredHead "xcr-protocol" "xcr-immutable"
 $CoreSha = Get-RepoHead "xcr-core"
 $ServicesSha = Get-RepoHead "xcr-services"
-$SharedSha = Get-PreferredHead "xcr-ui" "xcr-client-shared"
-$KeysSha = Get-PreferredHead "xcr-keys" "xcr-operator-keys"
-$ConsoleSha = Get-RepoHead "xcr-console"
 
 $Revs = [ordered]@{
     "https://github.com/xcr-org/xcr-protocol.git"      = $ProtoSha
     "https://github.com/xcr-org/xcr-immutable.git"     = $ProtoSha
     "https://github.com/xcr-org/xcr-core.git"          = $CoreSha
     "https://github.com/xcr-org/xcr-services.git"      = $ServicesSha
-    "https://github.com/xcr-org/xcr-client-shared.git" = $SharedSha
-    "https://github.com/xcr-org/xcr-ui.git"            = $SharedSha
-    "https://github.com/xcr-org/xcr-operator-keys.git" = $KeysSha
-    "https://github.com/xcr-org/xcr-keys.git"          = $KeysSha
-    "https://github.com/xcr-org/xcr-console.git"       = $ConsoleSha
 }
 
 $Repos = @(

@@ -233,10 +233,16 @@ impl WorkerMessage {
             }
             TAG_SEARCH => {
                 let body: &[u8; 48] = body.try_into().map_err(|_| invalid("bad search"))?;
-                let (hash, rest) = body.split_first_chunk::<32>().expect("48 > 32");
-                let (nonce, rest) = rest.split_first_chunk::<8>().expect("16 > 8");
-                let (threads, bits) = rest.split_first_chunk::<4>().expect("8 > 4");
-                let bits: [u8; 4] = bits.try_into().expect("4 bytes left");
+                let (hash, rest) = body
+                    .split_first_chunk::<32>()
+                    .ok_or_else(|| invalid("bad search hash"))?;
+                let (nonce, rest) = rest
+                    .split_first_chunk::<8>()
+                    .ok_or_else(|| invalid("bad search nonce"))?;
+                let (threads, bits) = rest
+                    .split_first_chunk::<4>()
+                    .ok_or_else(|| invalid("bad search threads"))?;
+                let bits: [u8; 4] = bits.try_into().map_err(|_| invalid("bad search bits"))?;
                 Ok(Self::Search(SearchRequest {
                     context_hash: *hash,
                     base_nonce: u64::from_le_bytes(*nonce),
@@ -246,9 +252,13 @@ impl WorkerMessage {
             }
             TAG_FOUND => {
                 let body: &[u8; 13] = body.try_into().map_err(|_| invalid("bad found"))?;
-                let (&flag, rest) = body.split_first().expect("13 bytes");
-                let (nonce, zeros) = rest.split_first_chunk::<8>().expect("12 > 8");
-                let zeros: [u8; 4] = zeros.try_into().expect("4 bytes left");
+                let (&flag, rest) = body
+                    .split_first()
+                    .ok_or_else(|| invalid("bad found flag"))?;
+                let (nonce, zeros) = rest
+                    .split_first_chunk::<8>()
+                    .ok_or_else(|| invalid("bad found nonce"))?;
+                let zeros: [u8; 4] = zeros.try_into().map_err(|_| invalid("bad found zeros"))?;
                 let (nonce, zeros) = (u64::from_le_bytes(*nonce), u32::from_le_bytes(zeros));
                 match flag {
                     0 if nonce == 0 && zeros == 0 => Ok(Self::Found(None)),

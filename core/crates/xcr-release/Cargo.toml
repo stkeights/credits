@@ -9,10 +9,10 @@ repository.workspace = true
 description = "Release manifests for Credits (XCR) nodes and apps: who may sign a release, and how a download is checked."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "af549bbb9a10920681dc4b3e7b5a27ae9da3d78e" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "af549bbb9a10920681dc4b3e7b5a27ae9da3d78e" }
-xcr-codec = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "af549bbb9a10920681dc4b3e7b5a27ae9da3d78e" }
-xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "af549bbb9a10920681dc4b3e7b5a27ae9da3d78e" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-codec = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
 
 [lints]
 workspace = true

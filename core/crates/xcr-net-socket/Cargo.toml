@@ -13,4 +13,9 @@ unsafe_code = "deny"
 unused_must_use = "deny"
 unreachable_patterns = "deny"
 
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
 [dependencies]
