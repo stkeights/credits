@@ -1,0 +1,19 @@
+# Node.js / Solidity / Foundry tooling
+node_modules/
+artifacts/
+cache/
+cache_forge/
+out/
+broadcast/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+.claude/
+.idea/
+.vs/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json

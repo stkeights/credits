@@ -1,0 +1,78 @@
+name: Credits EVM Atomic Swaps CI
+
+on:
+  push:
+    branches: [main, "release/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: evm-swaps-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  swap-contract:
+    name: Swap contract (solc + EVM tests + deterministic bytecode)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20.19.0"
+      - name: Install solc and the test EVM
+        run: npm ci --ignore-scripts --no-fund
+      - name: Audit npm dependency tree (high/critical)
+        run: npm audit --audit-level=high
+      - name: Syntax-check test and verification scripts
+        run: |
+          node --version
+          node --check test/swap.test.js
+          node --check scripts/verify-bytecode.mjs
+      - name: Compile and test CreditAtomicSwap.sol
+        run: npm test
+      - name: Verify deterministic compiled bytecode hash
+        run: npm run verify:bytecode
+
+  foundry-fuzz-invariant:
+    name: Foundry fuzz & stateful invariant suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: foundry-rs/foundry-toolchain@de808b1eea699e761c404bda44ba8f21aba30b2c # v1
+      - name: Build with pinned solc 0.8.38 (cancun, optimizer=200)
+        run: |
+          forge --version
+          forge build --sizes
+      - name: Run Foundry fuzz and stateful invariant tests
+        run: forge test -vv
+
+  slither-static-analysis:
+    name: Slither static analysis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12.10"
+      - name: Install Slither and solc 0.8.38
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install slither-analyzer solc-select
+          solc-select install 0.8.38
+          solc-select use 0.8.38
+      - name: Run Slither on CreditAtomicSwap.sol
+        run: |
+          slither CreditAtomicSwap.sol \
+            --solc-args "--optimize --optimize-runs 200 --evm-version cancun" \
+            --exclude-informational \
+            --exclude-optimization \
+            --fail-medium
