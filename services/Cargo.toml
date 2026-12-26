@@ -1,20 +1,20 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/xcr-http-kit",
-    "crates/xcr-tx-broadcaster",
-    "crates/xcr-merchant-pos",
-    "crates/xcr-http402",
-    "crates/xcr-gateway",
+    "services/explorer/crates/xcr-explorer",
+    "services/gateway/crates/xcr-http-kit",
+    "services/gateway/crates/xcr-tx-broadcaster",
+    "services/gateway/crates/xcr-merchant-pos",
+    "services/gateway/crates/xcr-http402",
+    "services/gateway/crates/xcr-gateway",
 ]
 
 [workspace.package]
-version = "0.5.3"
+version = "0.5.7"
 edition = "2024"
 rust-version = "1.100.0"
 license = "Apache-2.0"
-repository = "https://github.com/xcr-org/xcr-gateway"
-# Never published to crates.io; deny.toml relies on it for xcr-core's Git dependencies.
+repository = "https://github.com/xcr-org/xcr-services"
 publish = false
 
 [workspace.lints.rust]
@@ -27,8 +27,6 @@ unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
 
-# Optimize post-quantum ML-DSA/ML-KEM, Curve25519, Bulletproof, PoNC, and STARK math in dev/test builds
-# (also keeps temporary stack frames compact on Windows 1 MiB test threads).
 [profile.dev.package.xcr-crypto]
 opt-level = 2
 
@@ -45,8 +43,6 @@ opt-level = 2
 opt-level = 2
 
 [profile.release]
-# Arithmetic overflow stops the program instead of wrapping silently, as in debug builds:
-# a wrapped amount or fee is worse than a crash.
 overflow-checks = true
 opt-level = 3
 lto = "thin"

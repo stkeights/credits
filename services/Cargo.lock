@@ -78,8 +78,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "xcr-explorer"
+version = "0.5.7"
+dependencies = [
+ "xcr-consensus",
+ "xcr-http-kit",
+ "xcr-p2p",
+ "xcr-primitives",
+ "xcr-sdk",
+ "xcr-state",
+]
+
+[[package]]
 name = "xcr-gateway"
-version = "0.5.3"
+version = "0.5.7"
 dependencies = [
  "xcr-bulletproofs",
  "xcr-consensus",
@@ -102,7 +114,7 @@ source = "git+https://github.com/xcr-org/xcr-core.git?rev=5865b7c3950a632d52f65d
 
 [[package]]
 name = "xcr-http-kit"
-version = "0.5.3"
+version = "0.5.7"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -114,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-http402"
-version = "0.5.3"
+version = "0.5.7"
 dependencies = [
  "xcr-consensus",
  "xcr-contracts",
@@ -150,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-merchant-pos"
-version = "0.5.3"
+version = "0.5.7"
 dependencies = [
  "xcr-contracts",
  "xcr-crypto",
@@ -338,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-tx-broadcaster"
-version = "0.5.3"
+version = "0.5.7"
 dependencies = [
  "xcr-codec",
  "xcr-consensus",

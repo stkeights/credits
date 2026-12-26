@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-services:
+    name: Rust Services (Explorer & Gateway)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure private xcr-org git access
+        if: env.XCR_ORG_CHECKOUT_TOKEN != ''
+        env:
+          XCR_ORG_CHECKOUT_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
+        run: |
+          git config --global url."https://x-access-token:${XCR_ORG_CHECKOUT_TOKEN}@github.com/xcr-org/".insteadOf "https://github.com/xcr-org/"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.0
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  evm-swaps:
+    name: EVM Swaps (Solidity & JS Tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: contracts/evm-swaps
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - run: npm test
+      - run: npm run verify:bytecode
