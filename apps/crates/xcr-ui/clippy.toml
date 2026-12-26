@@ -1,0 +1,5 @@
+# Production code forbids `.unwrap()`, `.expect()`, and `panic!()` via
+# `[workspace.lints.clippy]` in `Cargo.toml`; tests may use them for assertions.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
