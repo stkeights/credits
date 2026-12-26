@@ -47,9 +47,11 @@ use xcr_state::archival::ArchiveRecord;
 use xcr_state::store::BatchOp;
 
 use crate::disk_snapshot::{DiskSnapshotHandle, StreamingSnapshotWriter};
+#[cfg(windows)]
+use crate::ledger::wal_backup_path;
 use crate::ledger::{
     COLD_ACCOUNT_END, COLD_ACCOUNT_PREFIX, NoopWalSink, PersistentLedger,
-    persist_pool_notes_from_state, wal_backup_path,
+    persist_pool_notes_from_state,
 };
 use crate::ledger_queries::key_bundle_matches;
 use crate::pool_merkle_index;

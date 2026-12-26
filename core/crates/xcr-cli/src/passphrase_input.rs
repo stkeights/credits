@@ -48,11 +48,13 @@ use std::sync::{Arc, Mutex};
 
 use xcr_cli::{PassphrasePrompt, WalletFile};
 use xcr_sdk::ZeroizingPassphrase;
+use xcr_secrets::read_owner_only_file;
+#[cfg(any(windows, test))]
+use xcr_secrets::zeroize_vec;
 #[allow(unused_imports)]
 pub(crate) use xcr_secrets::{
     MAX_SECRET_LINE_BYTES, SecretInputBuf, ZeroizingBytes, ZeroizingString,
 };
-use xcr_secrets::{read_owner_only_file, zeroize_vec};
 
 /// Preallocated secret line buffer capacity (avoids heap reallocations for normal passphrases).
 const SECRET_LINE_INITIAL_CAP: usize = 4_096;

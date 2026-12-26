@@ -280,7 +280,7 @@ mod imp {
     const RTLD_NOW: i32 = 2;
 
     #[cfg(target_os = "linux")]
-    #[link(name = "dl")]
+    #[cfg_attr(not(target_env = "musl"), link(name = "dl"))]
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;

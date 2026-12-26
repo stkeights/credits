@@ -54,6 +54,7 @@ impl SecretLineBuf {
         }
     }
 
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.buf.is_empty()
@@ -615,6 +616,7 @@ impl EventRing {
         self.slots.as_ptr()
     }
 
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.len == 0

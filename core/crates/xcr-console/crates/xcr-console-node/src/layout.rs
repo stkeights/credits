@@ -698,6 +698,7 @@ fn is_windows_reserved_device_name(name: &str) -> bool {
 
 #[cfg(unix)]
 fn current_effective_uid() -> Option<u32> {
+    use std::os::fd::OwnedFd;
     use std::os::unix::fs::MetadataExt;
     use std::sync::OnceLock;
     static CACHED_UID: OnceLock<u32> = OnceLock::new();
@@ -705,7 +706,8 @@ fn current_effective_uid() -> Option<u32> {
         return Some(uid);
     }
     let (reader, _writer) = io::pipe().ok()?;
-    let uid = reader.metadata().ok()?.uid();
+    let file = fs::File::from(OwnedFd::from(reader));
+    let uid = file.metadata().ok()?.uid();
     let _ = CACHED_UID.set(uid);
     Some(uid)
 }
@@ -759,7 +761,7 @@ fn server_candidate_dir_safe_for_network(path: &Path, active_net: &str) -> bool 
     legacy_node_dir_matches_network(path, active_net)
 }
 
-#[cfg(any(unix, test))]
+#[cfg(test)]
 fn detect_server_node_dir_with(
     root: &Path,
     now_unix: u64,
