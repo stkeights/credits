@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xcr-android",
+]
+default-members = [
+    "crates/xcr-android",
+]
+
+[workspace.package]
+version = "0.5.6"
+edition = "2024"
+rust-version = "1.100.0"
+license = "Apache-2.0"
+repository = "https://github.com/xcr-org/xcr-mobile"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+unreachable_patterns = "deny"
+
+# Optimize finite-field, Curve25519, ML-DSA/ML-KEM, and Bulletproof math in dev/test builds.
+[profile.dev.package.xcr-crypto]
+opt-level = 2
+
+[profile.dev.package.xcr-bulletproofs]
+opt-level = 2
+
+[profile.dev.package.xcr-ponc]
+opt-level = 2
+
+[profile.dev.package.xcr-stark]
+opt-level = 2
+
+[profile.dev.package.xcr-stark-circuits]
+opt-level = 2
+
+[profile.release]
+# Arithmetic overflow stops the program instead of wrapping silently, as in debug builds:
+# a wrapped amount or fee is worse than a crash.
+overflow-checks = true
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

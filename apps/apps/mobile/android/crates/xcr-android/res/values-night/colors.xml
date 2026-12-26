@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Smoked Gunmetal dark launch surface matching DESIGN.md -->
+    <color name="launch_bg">#0C0E11</color>
+    <color name="brand_blue">#094D8E</color>
+    <color name="brand_teal">#2DB496</color>
+</resources>

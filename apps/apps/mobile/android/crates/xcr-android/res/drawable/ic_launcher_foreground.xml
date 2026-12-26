@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Credits optical shield mark centered within the 66dp adaptive safe zone -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,26 L76,34 V53 C76,66.5 66.4,77.6 54,82 C41.6,77.6 32,66.5 32,53 V34 Z" />
+    <path
+        android:fillColor="#094D8E"
+        android:pathData="M54,34 L68,39.2 V52.5 C68,61.6 62,69.4 54,72.8 C46,69.4 40,61.6 40,52.5 V39.2 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M48,47 H60 V51 H48 Z M48,55 H60 V59 H48 Z" />
+</vector>
