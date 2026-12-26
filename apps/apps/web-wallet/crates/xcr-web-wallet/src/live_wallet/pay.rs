@@ -286,6 +286,7 @@ pub(super) fn build_compact_fast_pay_request(
         effective_memo,
         amount,
         fee,
+        None,
     )
 }
 
@@ -301,6 +302,7 @@ pub(super) fn build_compact_fast_pay_request_with_keypair(
     effective_memo: &str,
     amount: Amount,
     fee: Amount,
+    expires_epoch: Option<xcr_primitives::EpochId>,
 ) -> Result<(NodeRpcRequest, StealthOutput, [u8; 32]), &'static str> {
     let mut eph_seed = domain_hash(
         "XCR.CLI.EPH.V1",
@@ -335,11 +337,11 @@ pub(super) fn build_compact_fast_pay_request_with_keypair(
         commitment: commitment_hash,
         innocence_nullifier: None,
     };
-    let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer_agile(chain, kp, &kind)
+    let tx = xcr_sdk::sign_fast_transaction_agile(chain, kp, kind, expires_epoch)
         .map_err(|_| "active account keypair failed to sign FastTransfer")?;
 
     let req = NodeRpcRequest::SubmitBulletproofFastPay {
-        tx: Transaction::new(tx_id, kind, sig_bytes),
+        tx,
         value_commitment: v_commit_bytes,
         bulletproof_672: Vec::new(),
     };
@@ -447,6 +449,15 @@ impl LiveWalletGateway {
             uri_memo.unwrap_or_default()
         };
 
+        let expires_epoch = match xcr_wallet::cli_fast_transfer_expiry(self.node_addr) {
+            Ok(exp) => Some(exp),
+            Err(e) => {
+                return format!(
+                    r#"{{"accepted":false,"ok":false,"error":"failed to query node epoch for expiry: {}"}}"#,
+                    json_escape(&e.to_string())
+                );
+            }
+        };
         let mut fee = fast_transfer_weight_fee(active_kp.public_key().scheme, nonce);
         let (req, stealth_out, mut memo_key) = {
             let mut built = None;
@@ -462,6 +473,7 @@ impl LiveWalletGateway {
                     &effective_memo,
                     amount,
                     fee,
+                    expires_epoch,
                 ) {
                     Ok((candidate_req, out, mut mk)) => {
                         let needed = xcr_state_transition::weight_scaled_fee(
@@ -808,6 +820,7 @@ mod tests {
             "slh-test",
             Amount::from_credits(5).unwrap(),
             fee,
+            None,
         )
         .unwrap();
         zeroize_bytes(&mut mk);

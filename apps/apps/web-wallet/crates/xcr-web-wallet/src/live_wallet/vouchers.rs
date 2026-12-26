@@ -49,7 +49,7 @@ use xcr_contracts::sealed_blobs::{
 use xcr_crypto::{StealthOutput, domain_hash, os_random_fill, seal_stealth_memo, zeroize_bytes};
 use xcr_p2p::{NodeRpcRequest, NodeRpcResponse, rpc_call};
 use xcr_primitives::{
-    Address, Amount, ChainDomain, MIN_BASE_FEE_BITS, Transaction, TransactionKind,
+    Address, Amount, ChainDomain, MIN_BASE_FEE_BITS, TransactionKind,
 };
 use xcr_sdk::owner_only::write_owner_only_file;
 use xcr_sdk::{BearerVoucher, EncryptedActivityLog};
@@ -129,9 +129,11 @@ pub(super) fn build_compact_voucher_fast_pay(
         stealth_out,
         amount,
         fee,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_compact_voucher_fast_pay_with_keypair(
     chain: &ChainDomain,
     kp: &mut xcr_crypto::Keypair,
@@ -140,6 +142,7 @@ pub(super) fn build_compact_voucher_fast_pay_with_keypair(
     stealth_out: &StealthOutput,
     amount: Amount,
     fee: Amount,
+    expires_epoch: Option<xcr_primitives::EpochId>,
 ) -> Result<NodeRpcRequest, &'static str> {
     let (v_commit_bytes, commitment_hash) =
         xcr_consensus::plaintext_fast_transfer_commitment(&account_addr, nonce, amount);
@@ -153,10 +156,10 @@ pub(super) fn build_compact_voucher_fast_pay_with_keypair(
         commitment: commitment_hash,
         innocence_nullifier: None,
     };
-    let (tx_id, sig_bytes) = xcr_sdk::sign_fast_transfer_agile(chain, kp, &kind)
+    let tx = xcr_sdk::sign_fast_transaction_agile(chain, kp, kind, expires_epoch)
         .map_err(|_| "active account keypair failed to sign FastTransfer")?;
     Ok(NodeRpcRequest::SubmitBulletproofFastPay {
-        tx: Transaction::new(tx_id, kind, sig_bytes),
+        tx,
         value_commitment: v_commit_bytes,
         bulletproof_672: Vec::new(),
     })
@@ -212,6 +215,17 @@ impl LiveWalletGateway {
         // Not from `stealth_tweak`: the claim publishes it (XCR-07).
         let mut memo_key = voucher.claim_memo_key();
 
+        let expires_epoch = match xcr_wallet::cli_fast_transfer_expiry(self.node_addr) {
+            Ok(exp) => Some(exp),
+            Err(e) => {
+                zeroize_bytes(&mut secret);
+                zeroize_bytes(&mut memo_key);
+                return format!(
+                    r#"{{"accepted":false,"error":"failed to query node epoch for expiry: {}"}}"#,
+                    json_escape(&e.to_string())
+                );
+            }
+        };
         let initial_fee =
             super::pay::fast_transfer_weight_fee(active_kp.public_key().scheme, nonce);
         let req =
@@ -224,6 +238,7 @@ impl LiveWalletGateway {
                     &stealth_out,
                     amount,
                     fee,
+                    expires_epoch,
                 )
             }) {
                 Ok((req, _)) => req,
@@ -522,6 +537,7 @@ mod tests {
             &stealth_out,
             Amount::from_credits(1).unwrap(),
             Amount::from_bits(MIN_BASE_FEE_BITS),
+            None,
         );
         assert!(err.is_err());
 
@@ -539,6 +555,7 @@ mod tests {
                     &stealth_out,
                     Amount::from_credits(1).unwrap(),
                     f,
+                    None,
                 )
             })
             .unwrap();

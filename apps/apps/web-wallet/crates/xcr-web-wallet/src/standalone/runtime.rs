@@ -272,13 +272,25 @@ impl GatewayRuntime {
 
         // Snapshot pre-transfer account state before `build_fast_payment` advances the local nonce.
         let pre_account = self.wallet.account.clone();
-        let prepared = self.wallet.build_fast_payment(
+        let expires_epoch =
+            xcr_primitives::EpochId(self.epoch_state.current_epoch.0.saturating_add(8));
+        let prepared = match self.wallet.build_fast_payment(
             &self.chain,
             &self.merchant.stealth_meta_address(),
             amount,
             fee,
             memo,
-        );
+            expires_epoch,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                self.wallet.account = pre_account;
+                return Ok(format!(
+                    r#"{{"accepted":false,"error":"{}"}}"#,
+                    json_escape(err)
+                ));
+            }
+        };
 
         let Some(committee) = self.epoch_state.active_committee.clone() else {
             self.wallet.account = pre_account;

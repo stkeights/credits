@@ -13,17 +13,17 @@ publish = false
 workspace = true
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
-xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
-xcr-state-transition = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
-xcr-ponc = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2eb28163fde7f29a2d1d25ebc6d5d6bf4852925c" }
-xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
-xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
-xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
-xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "5865b7c3950a632d52f65d26e818420d7429a4b4" }
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "958c97e264682a64c7f2a6cc29adf26eea09dbb8" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "958c97e264682a64c7f2a6cc29adf26eea09dbb8" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "958c97e264682a64c7f2a6cc29adf26eea09dbb8" }
+xcr-state-transition = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "958c97e264682a64c7f2a6cc29adf26eea09dbb8" }
+xcr-ponc = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "958c97e264682a64c7f2a6cc29adf26eea09dbb8" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "958c97e264682a64c7f2a6cc29adf26eea09dbb8" }
+xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ceb8ba0fe1ceb4d2b8d875fb66df0304d094984c" }
+xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ceb8ba0fe1ceb4d2b8d875fb66df0304d094984c" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ceb8ba0fe1ceb4d2b8d875fb66df0304d094984c" }
+xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ceb8ba0fe1ceb4d2b8d875fb66df0304d094984c" }
+xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ceb8ba0fe1ceb4d2b8d875fb66df0304d094984c" }
 xcr-ui = { path = "../../../../crates/xcr-ui/crates/xcr-ui" }
 xcr-multichain = { path = "../../../../crates/xcr-ui/crates/xcr-multichain" }
 eframe = "0.31"

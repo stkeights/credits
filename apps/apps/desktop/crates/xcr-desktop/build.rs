@@ -45,19 +45,17 @@ fn is_valid_hex_prefix(s: &str, min_len: usize) -> bool {
 }
 
 fn resolve_git_dir(repo_root: &Path) -> Option<PathBuf> {
-    let dot_git = repo_root.join(".git");
-    if dot_git.is_dir() {
-        return Some(dot_git);
-    }
-    if dot_git.is_file() {
-        let raw = fs::read_to_string(&dot_git).ok()?;
-        if let Some(rest) = raw.trim().strip_prefix("gitdir:") {
-            let p = PathBuf::from(rest.trim());
-            return Some(if p.is_absolute() {
-                p
-            } else {
-                repo_root.join(p)
-            });
+    for dir in repo_root.ancestors() {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            return Some(dot_git);
+        }
+        if dot_git.is_file() {
+            let raw = fs::read_to_string(&dot_git).ok()?;
+            if let Some(rest) = raw.trim().strip_prefix("gitdir:") {
+                let p = PathBuf::from(rest.trim());
+                return Some(if p.is_absolute() { p } else { dir.join(p) });
+            }
         }
     }
     None

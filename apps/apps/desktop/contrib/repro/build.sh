@@ -53,7 +53,8 @@
 # x86-64 machine (or emulation). Network access is needed to build the image and download crates.
 set -eu
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)"
+REPRO_DIR="$ROOT/apps/desktop/contrib/repro"
 REF=HEAD
 OUT=""
 while [ $# -gt 0 ]; do
@@ -78,8 +79,8 @@ fi
 git -C "$ROOT" rev-parse -q --verify "$REF^{commit}" >/dev/null ||
     { echo "error: $REF is not a commit in $ROOT" >&2; exit 1; }
 # The environment must be the one the release was built in.
-if ! git -C "$ROOT" diff --quiet "$REF" -- contrib/repro; then
-    echo "error: contrib/repro in your working tree differs from $REF's. Run: git checkout $REF" >&2
+if ! git -C "$ROOT" diff --quiet "$REF" -- apps/desktop/contrib/repro; then
+    echo "error: apps/desktop/contrib/repro in your working tree differs from $REF's. Run: git checkout $REF" >&2
     exit 1
 fi
 
@@ -89,14 +90,14 @@ OUT="$(cd "$OUT" && pwd)"
 
 # The image is named after the Dockerfile's hash, so a changed environment is never confused
 # with an old one.
-IMAGE="xcr-desktop-repro:$(sha256sum "$ROOT/contrib/repro/Dockerfile" | cut -c1-16)"
+IMAGE="xcr-desktop-repro:$(sha256sum "$REPRO_DIR/Dockerfile" | cut -c1-16)"
 echo "==> Preparing the build environment ($IMAGE)"
-"$ENGINE" build -t "$IMAGE" -f "$ROOT/contrib/repro/Dockerfile" "$ROOT/contrib/repro"
+"$ENGINE" build -t "$IMAGE" -f "$REPRO_DIR/Dockerfile" "$REPRO_DIR"
 
 echo "==> Building $REF"
 "$ENGINE" run --rm --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e XCR_REF="$REF" -e XCR_TARGETS="${XCR_TARGETS:-}" -e XCR_JOBS="${XCR_JOBS:-}" \
     -v "$ROOT:/xcr:ro" -v "$OUT:/out" \
-    "$IMAGE" sh /xcr/contrib/repro/build-inside.sh
+    "$IMAGE" sh /xcr/apps/desktop/contrib/repro/build-inside.sh
 
 echo "==> $OUT/dist/SHA256SUMS"
