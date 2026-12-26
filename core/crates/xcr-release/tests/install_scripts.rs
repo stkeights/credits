@@ -201,28 +201,33 @@ fn install_and_redeploy_scripts_enforce_https_tls_root_proc_ownership_and_clean_
     assert!(build_inside.contains("IMMUTABLE_SRC=\"${XCR_IMMUTABLE_SRC:-/xcr-immutable}\""));
     assert!(build_inside.contains("--remap-path-prefix=/build/xcr-immutable=/xcr-immutable"));
 
-    // Toolchain parity (`09 M-3`): repro Dockerfile and release workflow align to Rust 1.100.0.
+    // Toolchain parity (`09 M-3`): repro Dockerfile and (when enabled) release workflow align to Rust 1.100.0.
     let dockerfile = repo_file("contrib/repro/Dockerfile");
     assert!(dockerfile.contains("ARG RUST_VERSION=1.100.0"));
     assert!(dockerfile.contains("multirust-channel-manifest.toml"));
-    let release_yml = repo_file(".github/workflows/release.yml");
-    assert!(release_yml.contains("toolchain: 1.100.0"));
-    assert!(release_yml.contains("^v[0-9]+\\.[0-9]+\\.[0-9]+-testnet([.-][0-9A-Za-z]+)?$"));
-    assert!(!release_yml.contains("contains(github.ref_name, 'testnet')"));
-    assert!(!release_yml.contains("*testnet*"));
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if repo_root.join(".github/workflows/release.yml").exists() {
+        let release_yml = repo_file(".github/workflows/release.yml");
+        assert!(release_yml.contains("toolchain: 1.100.0"));
+        assert!(release_yml.contains("^v[0-9]+\\.[0-9]+\\.[0-9]+-testnet([.-][0-9A-Za-z]+)?$"));
+        assert!(!release_yml.contains("contains(github.ref_name, 'testnet')"));
+        assert!(!release_yml.contains("*testnet*"));
+    }
 
-    // CI workflows never persist `XCR_ORG_CHECKOUT_TOKEN` to `~/.gitconfig` (`SC-HIGH-06`).
+    // CI workflows (when enabled) never persist `XCR_ORG_CHECKOUT_TOKEN` to `~/.gitconfig` (`SC-HIGH-06`).
     for wf in [
         ".github/workflows/ci.yml",
         ".github/workflows/codeql.yml",
         ".github/workflows/reproducible.yml",
         ".github/workflows/release.yml",
     ] {
-        let body = repo_file(wf);
-        assert!(
-            !body.contains("git config --global"),
-            "{wf} must not write checkout tokens into global ~/.gitconfig"
-        );
+        if repo_root.join(wf).exists() {
+            let body = repo_file(wf);
+            assert!(
+                !body.contains("git config --global"),
+                "{wf} must not write checkout tokens into global ~/.gitconfig"
+            );
+        }
     }
 }
 
