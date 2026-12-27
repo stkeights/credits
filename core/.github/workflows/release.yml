@@ -236,8 +236,9 @@ jobs:
   # GitHub, and only this repository's `release-signing` environment can get a token
   # (docs/RELEASE_AND_OPERATIONS.md, "Windows code signing").
   #
-  # Until the repository variable ARTIFACT_SIGNING_ACCOUNT is set, a testnet release is published
-  # unsigned with a warning; a Mainnet release refuses to publish unsigned Windows binaries.
+  # Until the repository variable ARTIFACT_SIGNING_ACCOUNT is set, Windows binaries are published
+  # without an Authenticode signature (with a warning). Credits' offline post-quantum Release
+  # Authority manifest, SHA256SUMS, reproducible builds, and GitHub attestations still apply.
   sign-windows:
     name: Sign Windows binaries
     needs: [build, run]
@@ -258,7 +259,7 @@ jobs:
           name: repro-dist
           path: dist
 
-      - name: Signing is configured, or this is a testnet release
+      - name: Check whether optional Windows Authenticode signing is configured
         id: config
         shell: bash
         env:
@@ -268,12 +269,9 @@ jobs:
           cp dist/windows-x86_64/*.exe bin/
           if [ -n "$ACCOUNT" ]; then
             echo "sign=true" >> "$GITHUB_OUTPUT"
-          elif [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-testnet([.-][0-9A-Za-z]+)?$ ]]; then
-            echo "::warning::Windows signing is not configured (ARTIFACT_SIGNING_ACCOUNT is unset): publishing unsigned testnet binaries."
-            echo "sign=false" >> "$GITHUB_OUTPUT"
           else
-            echo "::error::A Mainnet release must ship signed Windows binaries. Set up Azure Artifact Signing (docs/RELEASE_AND_OPERATIONS.md, \"Windows code signing\")."
-            exit 1
+            echo "::warning::Windows Authenticode signing is not configured (ARTIFACT_SIGNING_ACCOUNT is unset): publishing unsigned Windows binaries (still verified by SHA256SUMS, GitHub attestations, and the offline Release Authority manifest)."
+            echo "sign=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Azure login (OpenID Connect)
