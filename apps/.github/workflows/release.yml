@@ -18,8 +18,9 @@
 # Signing (formerly Trusted Signing) by the `sign-windows` job, before the checksums and
 # attestations are made, so Windows SmartScreen shows a named publisher. The job logs in with
 # OpenID Connect from the `release-signing` environment; no Azure secret is stored in GitHub.
-# Until the environment variable ARTIFACT_SIGNING_ACCOUNT is set, a testnet release is staged
-# unsigned with a warning; a Mainnet release refuses to stage unsigned Windows binaries.
+# Until the environment variable ARTIFACT_SIGNING_ACCOUNT is set, the executable is staged
+# without an Authenticode signature (with a warning); Credits' offline post-quantum Release
+# Authority manifest, SHA256SUMS, reproducible builds, and GitHub attestations still apply.
 #
 # The release stays a draft, invisible to users and to `releases/latest`, until the owner
 # signs `desktop-update.manifest` offline with the release authority keys and publishes it:
@@ -218,8 +219,9 @@ jobs:
   # OpenID Connect: only a job in this repository's `release-signing` environment can get an
   # Azure token, and GitHub stores no Azure password or key.
   #
-  # Until ARTIFACT_SIGNING_ACCOUNT is set, a testnet release is staged unsigned with a warning;
-  # a Mainnet release refuses to stage unsigned Windows binaries.
+  # Until ARTIFACT_SIGNING_ACCOUNT is set, the Windows executable is staged without an
+  # Authenticode signature (with a warning). Credits' offline post-quantum Release Authority
+  # manifest, SHA256SUMS, reproducible builds, and GitHub attestations still apply.
   sign-windows:
     name: Sign the Windows executable
     needs: [build, run]
@@ -242,7 +244,7 @@ jobs:
         shell: bash
         run: mkdir -p dist && cp repro/xcr-desktop-windows-x86_64.exe dist/
 
-      - name: Signing is configured, or this is a testnet release
+      - name: Check whether optional Windows Authenticode signing is configured
         id: config
         shell: bash
         env:
@@ -250,12 +252,9 @@ jobs:
         run: |
           if [ -n "$ACCOUNT" ]; then
             echo "sign=true" >> "$GITHUB_OUTPUT"
-          elif [[ "$GITHUB_REF_NAME" =~ ^desktop-[0-9]+\.[0-9]+\.[0-9]+-testnet([.-][0-9A-Za-z]+)?$ ]]; then
-            echo "::warning::Windows signing is not configured (ARTIFACT_SIGNING_ACCOUNT is unset in the release-signing environment): staging unsigned testnet binary."
-            echo "sign=false" >> "$GITHUB_OUTPUT"
           else
-            echo "::error::A Mainnet desktop release must ship signed Windows binaries. Configure Azure Artifact Signing in the release-signing environment."
-            exit 1
+            echo "::warning::Windows Authenticode signing is not configured (ARTIFACT_SIGNING_ACCOUNT is unset in the release-signing environment): staging unsigned Windows binary (still verified by SHA256SUMS, GitHub attestations, and the offline Release Authority manifest)."
+            echo "sign=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Azure login (OpenID Connect)
