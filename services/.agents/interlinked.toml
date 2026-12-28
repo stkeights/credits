@@ -1,0 +1,19 @@
+# Thin interlinked repository manifest (< 5 KB; zero vendored scripts)
+version = "21.1.0"
+packs = ["rust","typescript-node"]
+domains = ["api-design","data-migrations","data-and-storage","observability","devops-release","testing-architecture","architecture-health","crypto-and-protocols"]
+
+[autonomy]
+level = 2
+profile = "standard"
+stop_gate = "advisory"
+allow = []
+deny = []
+
+[sandbox]
+mode = "workspace-rw"
+timeout_secs = 300
+
+[hooks]
+jit = true
+max_agent_lines = 100
