@@ -11,4 +11,4 @@
 #
 # Builder #1 (founder): solo launch passes at K(1) = 1; quorum scales automatically as
 # independent community builders join.
-octokeights namespaces="xcr-build" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH3mWjp3tEx/8bUvEgdIcP7j0P2qbYDrSRWZiFT9hjvM
+stkeigh namespaces="xcr-build" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH3mWjp3tEx/8bUvEgdIcP7j0P2qbYDrSRWZiFT9hjvM

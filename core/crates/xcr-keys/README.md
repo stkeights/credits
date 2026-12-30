@@ -24,13 +24,14 @@ cargo build --release
 xcr-operator-keys launch-key
 ```
 
-It prints one line, both halves of the launch key:
+It prints both public halves of the launch key on separate lines:
 
 ```
-Launch key : <64 hex characters> <66 hex characters starting with 04>
+Classical public key: <64 hex characters>
+Post-quantum public key: <66 hex characters starting with 04>
 ```
 
-The first value is the Curve25519 half. Copy it into `OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX`. The second is the quantum-safe half of the same phrase. Copy it into `OFFICIAL_RELEASE_AUTHORITY_KEY_HEX`. Nothing is written to a file. Typing the phrase again prints the same line.
+The first value is the Curve25519 public half. Copy it into `OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX`. The second is the quantum-safe public half of the same phrase. Copy it into `OFFICIAL_RELEASE_AUTHORITY_KEY_HEX`. Nothing is written to a file. Typing the phrase again prints the same lines.
 
 `--password-stdin` reads the phrase from one line, for a script. The phrase is never a command-line argument.
 

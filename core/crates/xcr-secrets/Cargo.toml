@@ -9,10 +9,10 @@ repository.workspace = true
 description = "Local secrets of a Credits (XCR) node or wallet: the master seed, its per-network seed and the node's admin token."
 
 [dependencies]
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "740e914c83280c9582739b32e8827c1dc1f2a2b4" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "740e914c83280c9582739b32e8827c1dc1f2a2b4" }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
-xcr-csprng = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-csprng = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "740e914c83280c9582739b32e8827c1dc1f2a2b4" }
 
 # The workspace forbids `unsafe` code. Here it is denied instead, so that exactly one module
 # can allow it: `owner_only::windows_acl`, the few Windows calls that give a secret file an

@@ -4,31 +4,31 @@
 # becomes mandatory only once "Require review from Code Owners" is switched on in the branch
 # ruleset (docs/GOVERNANCE.md §10), which is not active yet.
 #
-# When the organisation's teams exist, replace @OctoKeights with @xcr-org/maintainers on the
+# When the organisation's teams exist, replace @stkeigh with @xcr-org/maintainers on the
 # first line and with @xcr-org/consensus-reviewers on the rules-layer lines. The last matching
 # line wins, so the specific paths come after the catch-all.
 
-*                                   @OctoKeights
+*                                   @stkeigh
 
 # Node consensus driver, storage, networking, and durable filesystem.
-/crates/xcr-node/                   @OctoKeights
-/crates/xcr-wal-store/              @OctoKeights
-/crates/xcr-p2p/                    @OctoKeights
-/crates/xcr-durable-fs/             @OctoKeights
-/crates/xcr-ledger-executor/        @OctoKeights
-/crates/xcr-net-socket/             @OctoKeights
+/crates/xcr-node/                   @stkeigh
+/crates/xcr-wal-store/              @stkeigh
+/crates/xcr-p2p/                    @stkeigh
+/crates/xcr-durable-fs/             @stkeigh
+/crates/xcr-ledger-executor/        @stkeigh
+/crates/xcr-net-socket/             @stkeigh
 
 # Wallet, SDK, secrets, and CLI.
-/crates/xcr-wallet/                 @OctoKeights
-/crates/xcr-sdk/                    @OctoKeights
-/crates/xcr-secrets/                @OctoKeights
-/crates/xcr-cli/                    @OctoKeights
+/crates/xcr-wallet/                 @stkeigh
+/crates/xcr-sdk/                    @stkeigh
+/crates/xcr-secrets/                @stkeigh
+/crates/xcr-cli/                    @stkeigh
 
 # Release signing, self-update, and launch claims ledger verification.
-/crates/xcr-release/                @OctoKeights
-/crates/xcr-self-update/            @OctoKeights
-/crates/xcr-claims/                 @OctoKeights
+/crates/xcr-release/                @stkeigh
+/crates/xcr-self-update/            @stkeigh
+/crates/xcr-claims/                 @stkeigh
 
 # CI, release, and security workflows.
-/.github/                           @OctoKeights
-/.github/workflows/                 @OctoKeights
+/.github/                           @stkeigh
+/.github/workflows/                 @stkeigh

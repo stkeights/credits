@@ -1,4 +1,4 @@
-﻿## ============================================================================================== ##
+## ============================================================================================== ##
 ##                          ..::-----::..                                                         ##
 ##                    ..::--=============--::..                     CREDITS (XCR)                 ##
 ##              ..::--=========================--::..               ----------------------------- ##
@@ -74,8 +74,8 @@ $InstallDir = if ($env:XCR_INSTALL_DIR) { $env:XCR_INSTALL_DIR } else { Join-Pat
 $Target     = "windows-x86_64"
 
 # The release authority (crates/xcr-release/src/release_authority.rs; a test keeps these equal).
-$ReleaseClassicalKey = "595bf972fe2a4284ec08efe0715245a8d94ad00857c6e0cb352937ba4508cff9"
-$ReleaseAuthorityKey = ""
+$ReleaseClassicalKey = "e040606c01755a9c7c80ea9ef958cb1a3b7ca4814ef84eba14f2545cf357caf0"
+$ReleaseAuthorityKey = "047607a9f259aea2fb71c55a7bced469bc9e5cb5b6652e9126d7b39fea3c7cbc35"
 # xcr-release-verify.exe: the release it is downloaded from and its SHA-256
 # (docs/RELEASE_AND_OPERATIONS.md, "Signed release archives").
 $VerifierTag    = ""

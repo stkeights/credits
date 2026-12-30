@@ -125,9 +125,9 @@ fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// The launch key from one phrase: the Curve25519 half and the quantum-safe half.
+/// The launch key from one phrase: the Curve25519 public half and the quantum-safe public half.
 fn launch_key_record(classical_hex: &str, quantum_hex: &str) -> String {
-    format!("Launch key : {classical_hex} {quantum_hex}\n")
+    format!("Classical public key: {classical_hex}\nPost-quantum public key: {quantum_hex}\n")
 }
 
 /// A keyholder's authentication key. This is not the launch key.
@@ -251,8 +251,10 @@ Usage:
   xcr-operator-keys enroll-key [--password-stdin]
   xcr-operator-keys authentication-key --public-key HEX [--password-stdin]
 
-launch-key prints the launch key from the phrase: one line with the 64-hex half and the
-66-hex quantum-safe half. Both come from that phrase. Nothing is written to a file.
+launch-key prints both public halves of the launch key from the phrase on separate lines:
+  Classical public key: <64-hex>
+  Post-quantum public key: <66-hex starting with 04>
+Nothing is written to a file.
 enroll-key prints the public key you give someone while they make their key.
 That public key is 66 hex characters and starts with 04.
 authentication-key makes their authentication key from their phrase and that public key.
@@ -308,12 +310,15 @@ mod tests {
     }
 
     #[test]
-    fn the_launch_text_is_one_record_from_the_phrase() {
+    fn the_launch_text_labels_both_public_keys_on_separate_lines() {
         let classical = "ab".repeat(32);
         let quantum = format!("04{}", "cd".repeat(32));
         let text = launch_key_record(&classical, &quantum);
-        assert_eq!(text, format!("Launch key : {classical} {quantum}\n"));
-        assert_eq!(text.lines().count(), 1);
+        assert_eq!(
+            text,
+            format!("Classical public key: {classical}\nPost-quantum public key: {quantum}\n")
+        );
+        assert_eq!(text.lines().count(), 2);
         assert!(!text.contains("wallet"));
     }
 
