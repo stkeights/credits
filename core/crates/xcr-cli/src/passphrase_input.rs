@@ -595,17 +595,16 @@ mod tests {
         for &p in UNIX_STTY_CANDIDATES {
             assert!(p.starts_with('/'), "stty path must be absolute: {p}");
         }
+        let expected = PathBuf::from(r"C:\Windows")
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
         let ps = windows_powershell_path_from_root(Some(OsStr::new(r"C:\Windows")));
-        assert_eq!(
-            ps,
-            PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-        );
+        assert_eq!(ps, expected);
         // Relative SystemRoot is ignored in favor of fixed C:\Windows fallback.
         let fallback = windows_powershell_path_from_root(Some(OsStr::new("relative")));
-        assert_eq!(
-            fallback,
-            PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-        );
+        assert_eq!(fallback, expected);
     }
 
     #[test]
