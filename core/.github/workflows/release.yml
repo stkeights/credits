@@ -99,10 +99,9 @@ jobs:
           btc_genesis::tests::mainnet_bitcoin_genesis_checkpoint_is_pinned
           release_authority::tests::official_release_authority_is_pinned
 
-      # Mainnet ships only when every claim required for launch is active and proven
-      # (docs/TESTING.md, launch readiness).
+      # Always checkout the document library so `xcr-claims` tests (`docs/CLAIMS.md`) pass on both
+      # testnet and Mainnet release tags (docs/TESTING.md, launch readiness).
       - name: Checkout the document library
-        if: steps.channel.outputs.is_testnet != 'true'
         shell: bash
         env:
           ORG_TOKEN: ${{ secrets.XCR_ORG_CHECKOUT_TOKEN }}
