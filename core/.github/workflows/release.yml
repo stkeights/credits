@@ -123,14 +123,14 @@ jobs:
 
       - name: Run the test suite before packaging
         shell: bash
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           set -eu
-          cargo test --locked --offline --manifest-path ../xcr-immutable/Cargo.toml --workspace
-          if [ "$RUNNER_ARCH" = ARM64 ]; then
-            cargo test --locked --offline -p xcr-node
-          else
-            cargo test --locked --offline --workspace
-          fi
+          cargo test --locked --offline --manifest-path ../xcr-immutable/Cargo.toml --workspace -- --test-threads=2
+          rm -rf ../xcr-immutable/target
+          cargo test --locked --offline --workspace -- --test-threads=2
 
   # All release binaries, built once in the locked environment.
   build:
