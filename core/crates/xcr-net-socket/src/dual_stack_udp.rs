@@ -1328,8 +1328,13 @@ mod tests {
 
         let exact = SocketAddrV6::new(Ipv6Addr::LOCALHOST, assigned_port, 0x000a_bcde, 0);
         let Ok(our_sock) = bind_dual_stack_udp(SocketAddr::V6(exact)) else {
-            // Ephemeral port may be raced by another process; compare struct encoding directly.
-            let our_sock = bind_dual_stack_udp(SocketAddr::V6(target)).unwrap();
+            // Ephemeral port may be raced by another process, or the host kernel may refuse
+            // clearing IPV6_V6ONLY on loopback (e.g. restricted CI runners).
+            let our_sock = match bind_dual_stack_udp(SocketAddr::V6(target)) {
+                Ok(s) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return,
+                Err(e) => panic!("bind_dual_stack_udp failed unexpectedly: {e}"),
+            };
             assert_eq!(
                 our_sock.local_addr().unwrap().ip(),
                 IpAddr::V6(Ipv6Addr::LOCALHOST)
@@ -1367,26 +1372,43 @@ mod tests {
         target_os = "freebsd"
     ))]
     fn dual_stack_bind_raises_udp_rcvbuf_and_sndbuf_best_effort() {
+        #[cfg(target_os = "linux")]
+        fn kernel_buf_floor(sysctl_path: &str) -> usize {
+            // Linux clamps unprivileged SO_RCVBUF / SO_SNDBUF to 2 * /proc/sys/net/core/{r,w}mem_max.
+            std::fs::read_to_string(sysctl_path)
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .map(|max| (1024 * 1024).min(max.saturating_mul(2)))
+                .unwrap_or(1024 * 1024)
+        }
+        #[cfg(not(target_os = "linux"))]
+        fn kernel_buf_floor(_sysctl_path: &str) -> usize {
+            1024 * 1024
+        }
+
+        let min_rcv = kernel_buf_floor("/proc/sys/net/core/rmem_max");
+        let min_snd = kernel_buf_floor("/proc/sys/net/core/wmem_max");
+
         let v4 = bind_dual_stack_udp("127.0.0.1:0".parse().unwrap()).unwrap();
         let (rcv4, snd4) = imp::socket_buffer_sizes(&v4).expect("getsockopt v4 buffers");
         assert!(
-            rcv4 >= 1024 * 1024,
-            "expected v4 SO_RCVBUF >= 1 MiB, got {rcv4}"
+            rcv4 >= min_rcv,
+            "expected v4 SO_RCVBUF >= {min_rcv}, got {rcv4}"
         );
         assert!(
-            snd4 >= 1024 * 1024,
-            "expected v4 SO_SNDBUF >= 1 MiB, got {snd4}"
+            snd4 >= min_snd,
+            "expected v4 SO_SNDBUF >= {min_snd}, got {snd4}"
         );
 
         if let Ok(v6) = bind_dual_stack_udp("[::]:0".parse().unwrap()) {
             let (rcv6, snd6) = imp::socket_buffer_sizes(&v6).expect("getsockopt v6 buffers");
             assert!(
-                rcv6 >= 1024 * 1024,
-                "expected v6 SO_RCVBUF >= 1 MiB, got {rcv6}"
+                rcv6 >= min_rcv,
+                "expected v6 SO_RCVBUF >= {min_rcv}, got {rcv6}"
             );
             assert!(
-                snd6 >= 1024 * 1024,
-                "expected v6 SO_SNDBUF >= 1 MiB, got {snd6}"
+                snd6 >= min_snd,
+                "expected v6 SO_SNDBUF >= {min_snd}, got {snd6}"
             );
         }
     }

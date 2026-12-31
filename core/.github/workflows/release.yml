@@ -125,11 +125,11 @@ jobs:
         shell: bash
         run: |
           set -eu
-          cargo test --release --locked --offline --manifest-path ../xcr-immutable/Cargo.toml --workspace
+          cargo test --locked --offline --manifest-path ../xcr-immutable/Cargo.toml --workspace
           if [ "$RUNNER_ARCH" = ARM64 ]; then
-            cargo test --release --locked --offline -p xcr-node
+            cargo test --locked --offline -p xcr-node
           else
-            cargo test --release --locked --offline --workspace
+            cargo test --locked --offline --workspace
           fi
 
   # All release binaries, built once in the locked environment.
