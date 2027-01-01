@@ -69,12 +69,26 @@ pub fn parse_reward_split_spec(spec_csv: &str) -> Result<Vec<RewardTargetSpec>, 
             }
             None => (part, 100u16),
         };
-        let spec = RewardTargetSpec::handle(target_str, weight).ok_or_else(|| {
-            format!(
-                "Invalid @handle.xcr in reward split: '{}'.",
-                sanitize_terminal_text(target_str)
-            )
-        })?;
+        let stripped_pk = target_str.strip_prefix("pubkey:").unwrap_or(target_str);
+        let spec = if stripped_pk.len() == 66
+            && stripped_pk.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Some(bytes) = xcr_sdk::hex_decode(stripped_pk)
+            && let Some(pk) = xcr_contracts::reward_policy::pay_to_pubkey(&bytes)
+        {
+            RewardTargetSpec::pubkey(pk, weight).ok_or_else(|| {
+                format!(
+                    "Invalid 33-byte public key in reward target: '{}'.",
+                    sanitize_terminal_text(target_str)
+                )
+            })?
+        } else {
+            RewardTargetSpec::handle(target_str, weight).ok_or_else(|| {
+                format!(
+                    "Invalid @handle.xcr or 66-hex public key in reward target: '{}'.",
+                    sanitize_terminal_text(target_str)
+                )
+            })?
+        };
         targets.push(spec);
     }
     if targets.is_empty() {
@@ -132,6 +146,11 @@ pub fn set_reward_split_policy(
     }
 
     layout.ensure_dirs().map_err(|e| e.to_string())?;
+    crate::ops::verify_owner_for_reward_policy(
+        layout,
+        &active_profile_name(layout),
+        &genesis_kp.public_key(),
+    )?;
     let node_dir = layout.node_dir();
     let next_rev = match xcr_console_node::load_reward_policy_from_dir(&node_dir) {
         Ok(Some(existing)) => existing.revision.saturating_add(1),

@@ -45,7 +45,7 @@ pub use ops::{
     submit_due_presigned_heartbeat, summarize_guardian_status, sweep_node_wallet,
     sync_account_binding, sync_light_client_checkpoint, sync_light_client_checkpoint_at,
     unlock_active_wallet, verify_fee_sponsorship_voucher, wallet_birthday_epoch,
-    watch_and_mine_handle,
+    watch_and_mine_handle, watch_and_mine_target,
 };
 pub use passphrase::{
     MIN_PASSPHRASE_CHARS, PIN_REFUSED, ct_eq_secret_str, parse_pin, parse_unlock_secret,
@@ -60,7 +60,8 @@ pub use profiles::{
     DEFAULT_PROFILE, active_account_binding, active_account_binding_for_role,
     active_account_scheme, active_account_scheme_badge, active_account_scheme_for_role,
     active_handle_badge, active_handle_badge_for_role, active_profile_name, active_wallet_path,
-    format_signature_scheme, has_active_wallet, list_wallet_profiles, switch_wallet_profile,
+    any_wallet_exists, format_signature_scheme, has_active_wallet, list_wallet_profiles,
+    switch_wallet_profile,
 };
 pub use protocols::{
     HolderTallySummary, accept_swap_offer, build_holder_signal, cancel_swap_offer,

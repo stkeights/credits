@@ -36,9 +36,7 @@
 
 use super::*;
 use xcr_epoch_kernel::seal::seal_body_digest_v3;
-use xcr_epoch_kernel::seal_chain::{
-    ChainRejected, ChainTip, backs_rival_genesis, check_certified_snapshot_commitment,
-};
+use xcr_epoch_kernel::seal_chain::{ChainRejected, ChainTip, backs_rival_genesis};
 use xcr_primitives::StateCommitment;
 
 /// Decodes one staging SSTable KV record back into `finished` / `staged_contract_records` /
@@ -1819,15 +1817,47 @@ impl NodeState {
             let _ = fs::remove_file(&stage_wal);
             return Err(SyncRefused::NotNewer);
         }
-        let checked = check_certified_snapshot_commitment(
+        let checked = xcr_epoch_kernel::seal_chain::check_seal_chain_with_clock(
             &self.config.chain,
             &self.config.rules,
             self.config.cfg.min_quorum_peers,
+            expected_pin,
+            self.consensus.btc_genesis_unlock_unix,
+            now_unix,
             &trusted,
             &finished.links,
             &finished.validator_bundles,
-            &staged_commitment,
         )
+        .and_then(|tips| {
+            let (Some(last), true) = (finished.links.last(), tips.len() >= 2) else {
+                return Err(ChainRejected(
+                    "the chain does not reach past the seals this node has applied",
+                ));
+            };
+            let at = &tips[tips.len() - 2];
+            let SealProof::Certified(certificate) = &last.proof else {
+                return Err(ChainRejected("no certificate attests the snapshot"));
+            };
+            let Some(committee) = at.committee.as_ref() else {
+                return Err(ChainRejected("no committee attests the snapshot"));
+            };
+            let width_at = self
+                .config
+                .rules
+                .rules_at(last.header.epoch)
+                .state_commitment_width;
+            if staged_commitment.digest_width() != width_at {
+                return Err(ChainRejected(
+                    "the snapshot's state commitment width does not match the rules in force",
+                ));
+            }
+            if !certificate.attests_state_commitment(committee, &staged_commitment) {
+                return Err(ChainRejected(
+                    "the snapshot's state root is not the one the committee attests",
+                ));
+            }
+            Ok((at.clone(), tips))
+        })
         .and_then(|(at, _)| {
             let link = finished
                 .links

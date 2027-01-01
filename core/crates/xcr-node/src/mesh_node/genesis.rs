@@ -173,6 +173,8 @@ impl NodeState {
             b.public_headline, self.consensus.active_epoch_seed
         );
         self.consensus.genesis_proof = Some(unlock);
+        self.peers.failed_sync_peers.clear();
+        self.peers.awaiting_initial_sync = true;
     }
 
     /// Hands this node a genesis proof, from a peer (`heard_from`), the operator or the node's

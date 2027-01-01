@@ -207,7 +207,7 @@ pub fn has_active_wallet(layout: &Layout) -> bool {
 
 /// Returns `true` if ANY wallet file (`wallet.xcr`, `wallet.xcr.watch`, `wallets/*.wallet`, or
 /// `wallets/*.wallet.watch`) already exists under `layout`.
-pub(crate) fn any_wallet_exists(layout: &Layout) -> bool {
+pub fn any_wallet_exists(layout: &Layout) -> bool {
     !list_wallet_profiles(layout).is_empty()
 }
 
