@@ -1,16 +1,10 @@
-<p align="center"><img src="../assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
+<p align="center"><img src="../core/assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
 
 # Credits (`XCR`) documentation hub
 
-These are the canonical protocol, economics, governance, and security documents for Credits (`XCR`). They are the authoritative copies other repositories read; `xcr-core` and `xcr-console` keep only the notes that describe those repositories.
+These are the canonical protocol, economics, governance, and security documents for Credits (`XCR`). They are the authoritative copies inside [`stkeights/credits`](https://github.com/stkeights/credits); `core/` keeps only the notes that describe that workspace.
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../assets/diagrams/layered-architecture-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="../assets/diagrams/layered-architecture-light.svg" />
-    <img src="../assets/diagrams/layered-architecture-dark.svg" alt="Credits (XCR) layered architecture from deterministic xcr-protocol rules to xcr-core runtime and client apps" width="100%" />
-  </picture>
-</p>
+<!-- diagram pending: layered-architecture (dark/light SVGs not yet committed in stkeights/credits) -->
 
 > [!TIP]
 > **How to navigate:** This hub is organized by progressive depth. Start in **Track 1** for everyday usage and high-level comparisons, then move to **Track 2** for economics and compliance, **Track 3** for operations and upgrades, or **Track 4** for formal specifications, security verification, and source boundaries.

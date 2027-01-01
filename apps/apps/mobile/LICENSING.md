@@ -1,8 +1,8 @@
-﻿<p align="center"><img src="assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
+<p align="center"><img src="assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
 
 # Licensing
 
-Everything in this repository is free and open-source software, licensed under the
+Everything in this directory is free and open-source software, licensed under the
 [Apache License, Version 2.0](LICENSE) (`Apache-2.0`).
 
 - **Copyright & patent grants (Sections 2 & 3):** Anyone—including individuals, wallets,
@@ -20,13 +20,12 @@ Everything in this repository is free and open-source software, licensed under t
 
 ## Third-party code
 
-Unlike the zero-dependency rules and node repositories (`xcr-protocol` and `xcr-core`), Credits mobile links permissively licensed Rust Android NDK, JNI, UI, GPU, and TLS crates alongside
-[`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol),
-[`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core), and
-[`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui). Complete third-party notices and licence
+Unlike the zero-dependency rules and node crates (`stkeights/credits-protocol` and `core/`), Credits mobile links permissively licensed Rust Android NDK, JNI, UI, GPU, and TLS crates alongside
+[`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol),
+`core/crates/*`, and
+`apps/crates/xcr-ui/`. Complete third-party notices and licence
 texts for the shared engine and both platform targets (`aarch64-linux-android`, `armv7-linux-androideabi`, and
 `x86_64-linux-android`) are bundled in
 [`crates/xcr-mobile/assets/licences.txt`](crates/xcr-mobile/assets/licences.txt) (and platform copies under `android/` and `ios/`) (shown in the
 app under **You › Settings › Open-source licences**) and verified on every `cargo test`
 (`crates/xcr-mobile/tests/licence_notices.rs`) and by `cargo deny` (`deny.toml`).
-

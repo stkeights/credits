@@ -1,47 +1,30 @@
-﻿# Contributing to xcr-mobile
+# Contributing to xcr-mobile
 
-Thank you for your interest in Credits. This repository holds the mobile monorepo (shared engine, Android and iOS). Bug reports, reviews and
-pull requests are welcome.
+Thank you for your interest in Credits. This directory (`apps/apps/mobile/` in [`stkeights/credits`](https://github.com/stkeights/credits)) holds the mobile engine, Android, and iOS workspaces. Bug reports, reviews and pull requests are welcome.
 
-**Security issues:** please don't open a public issue or pull request. Report them privately
-through [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new);
-the process is in [GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md) §9.
+**Security issues:** please don't open a public issue or pull request. Report them privately through [GitHub Security Advisories](https://github.com/stkeights/credits/security/advisories/new); the process is in [GOVERNANCE.md](../../../docs/GOVERNANCE.md) §9.
 
 ## How changes are made
 
-The whole Credits project follows one process, written down in `xcr-core`:
-[docs/GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md). For this repository, in short:
+The whole Credits project follows one process, written down in [docs/GOVERNANCE.md](../../../docs/GOVERNANCE.md). For this directory, in short:
 
-- **Work in a fork and open a pull request against `main`.** Sign every commit
-  (`git config commit.gpgsign true`, with a GPG or SSH signing key added to your GitHub account).
-  Pull requests are rebased or squashed; there are no merge commits.
-- **Review.** A pull request needs green CI and two maintainer approvals
-  ([.github/CODEOWNERS](.github/CODEOWNERS)). These rules are written down but not enforced on
-  GitHub yet.
-- **Run the checks CI runs** before you push. The README's build and develop sections list them.
-- **Branches.** Releases of this repository are cut on `release/X.Y` branches (for example `release/0.5`) and tried against the practice network before they ship. Fixes land on `main` first and are copied to the release branch with `git cherry-pick -x`.
-- **This is a Tier 1 repository** ([UPGRADES.md](https://github.com/xcr-org/.github/blob/main/docs/UPGRADES.md) §10):
-  its changes need no network coordination. A change that needs a new consensus rule or message
-  format belongs in `xcr-protocol` or `xcr-core`, and starts as an improvement proposal in `xcr-core`
-  ([docs/proposals/](https://github.com/xcr-org/.github/tree/main/docs/proposals)).
+- **Work in a fork and open a pull request against `main`.** Sign every commit (`git config commit.gpgsign true`, with a GPG or SSH signing key added to your GitHub account). Pull requests use regular merge commits (`--no-ff`); do not squash merge.
+- **Review.** A pull request needs green checks and two maintainer approvals ([.github/CODEOWNERS](.github/CODEOWNERS)). These rules are written down but not enforced on GitHub yet.
+- **Run the checks** before you push. The README's build and develop sections list them.
+- **Branches.** Releases are cut on `release/X.Y` branches (for example `release/0.5`) and tried against the practice network before they ship. Fixes land on `main` first and are copied to the release branch with `git cherry-pick -x`.
+- **This is a Tier 1 client** ([UPGRADES.md](../../../docs/UPGRADES.md) §10): its changes need no network coordination. A change that needs a new consensus rule or message format belongs in `stkeights/credits-protocol` or `core/`, and starts as an improvement proposal in [docs/proposals/](../../../docs/proposals/).
 
 ## Commits made with an AI agent
 
-Some maintainer work is done with Claude or another AI agent. Those commits name the maintainer
-who asked for the work as the author and credit the agent with a `Co-Authored-By:` trailer, so
-the history shows who is responsible for each change. Set it once in the clone the agent works in:
+Some maintainer work is done with an AI agent. Those commits name the maintainer who asked for the work as the author and credit the agent with a `Co-Authored-By:` trailer, so the history shows who is responsible for each change. Set it once in the clone the agent works in:
 
 ```sh
 git config author.name  "Your Name"
 git config author.email "<id>+<login>@users.noreply.github.com"   # your GitHub noreply address
 ```
 
-The committer stays the agent's own identity, so its signing key still verifies the commit. The
-`Commit authors` CI job fails if a commit is authored by an agent identity.
+The committer stays the agent's own identity, so its signing key still verifies the commit.
 
 ## Licence of your contribution
 
-By opening a pull request or otherwise contributing, you agree that your contribution is licensed
-under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`) in accordance with Section 5 of
-that licence, without additional terms.
-
+By opening a pull request or otherwise contributing, you agree that your contribution is licensed under the [Apache License, Version 2.0](LICENSE) (`Apache-2.0`) in accordance with Section 5 of that licence, without additional terms.
