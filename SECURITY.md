@@ -1,8 +1,8 @@
-<p align="center"><img src="assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
+<p align="center"><img src="core/assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
 
 # Security Policy — Credits (`XCR`)
 
-This is the organisation-wide security policy for all repositories under [`github.com/xcr-org`](https://github.com/xcr-org). For the full technical security model, threat mitigations, `unsafe` code boundaries, and verification commands, read [**`docs/SECURITY.md`**](docs/SECURITY.md) and the concise auditor protocol reference [**`docs/PROTOCOL_SPEC.md`**](docs/PROTOCOL_SPEC.md).
+This is the organisation-wide security policy for [`stkeights/credits`](https://github.com/stkeights/credits) and companion repositories under [`github.com/stkeights`](https://github.com/stkeights). For the full technical security model, threat mitigations, `unsafe` code boundaries, and verification commands, read [**`docs/SECURITY.md`**](docs/SECURITY.md) and the concise auditor protocol reference [**`docs/PROTOCOL_SPEC.md`**](docs/PROTOCOL_SPEC.md).
 
 ## Reporting a Vulnerability
 
@@ -10,7 +10,7 @@ This is the organisation-wide security policy for all repositories under [`githu
 
 Please report potential vulnerabilities in the cryptography, consensus rules, P2P transport, node runtime, release tooling, gateway, or wallets **privately** through:
 
-- **GitHub Security Advisories (preferred):** [**Report a vulnerability (`xcr-org/xcr-core`)**](https://github.com/xcr-org/xcr-core/security/advisories/new) — or the Security Advisories tab of the specific affected `xcr-org` repository. (Org-wide Private Vulnerability Reporting is enforced via GitHub Code Security Configuration and activates automatically on each public repository.)
+- **GitHub Security Advisories (preferred):** [**Report a vulnerability (`stkeights/credits`)**](https://github.com/stkeights/credits/security/advisories/new) — or the Security Advisories tab of the specific affected `stkeights` repository. (Org-wide Private Vulnerability Reporting is enforced via GitHub Code Security Configuration and activates automatically on each public repository.)
 - **Encrypted security email:** `security@xcr-credits.org` — encrypt reports with the Credits Security OpenPGP key ([`https://xcr-credits.org/.well-known/pgp-key.txt`](https://xcr-credits.org/.well-known/pgp-key.txt)):
   - **OpenPGP Fingerprint:** `36A2 0ACB C02C 0A92 9C7E 05B9 1489 52FA 169D DFA4` (Ed25519/Cv25519)
 - **Published security metadata:** Every official Credits web domain publishes the current private disclosure channel at `/.well-known/security.txt` (RFC 9116), for example [`https://xcr-credits.org/.well-known/security.txt`](https://xcr-credits.org/.well-known/security.txt).
