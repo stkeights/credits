@@ -1,6 +1,6 @@
 # Credits for Android (`android/`)
 
-Android Cargo workspace inside [`xcr-org/xcr-mobile`](https://github.com/xcr-org/xcr-mobile).
+Android Cargo workspace inside [`stkeights/credits`](https://github.com/stkeights/credits) (`apps/apps/mobile/android/`).
 
 - Platform crate: `crates/xcr-android` (NativeActivity, Keystore JNI, NDK Camera2)
 - Shared engine: path dependency on `../../../crates/xcr-mobile`
