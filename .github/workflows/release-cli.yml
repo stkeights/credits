@@ -12,6 +12,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 concurrency:
   group: release-cli-${{ github.ref }}
@@ -22,7 +23,7 @@ jobs:
     name: Mainnet Readiness & Claims Gate
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
 
@@ -80,7 +81,7 @@ jobs:
             label: windows-x86_64
             ext: ".exe"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
 
@@ -123,7 +124,12 @@ jobs:
           cp "core/target/release/xcr-console${EXT}" "pack/${stage}/"
           cp "core/target/release/xcr-release-verify${EXT}" "pack/${stage}/"
           cp LICENSE README.md core/BUILD_NUMBER core/TRADEMARK.md "pack/${stage}/"
-          tar -czf "dist/${stage}.tar.gz" -C pack "${stage}"
+          if [ "$LABEL" = "windows-x86_64" ]; then
+            printf '@echo off\r\nset TERM=\r\nset NO_COLOR=\r\nset CREDITS_COLOR=truecolor\r\n"%%~dp0xcr-console.exe" %%*\r\nif errorlevel 1 pause\r\n' > "pack/${stage}/Start-Credits.cmd"
+            (cd pack && 7z a -tzip "../dist/${stage}.zip" "${stage}")
+          else
+            tar -czf "dist/${stage}.tar.gz" -C pack "${stage}"
+          fi
           cp "core/target/release/xcr-release-verify${EXT}" "dist/xcr-release-verify-${LABEL}${EXT}"
           ls -la dist
 
