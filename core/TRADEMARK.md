@@ -2,7 +2,7 @@
 
 # Credits (`XCR` / `∀`) Trademark & Brand Policy
 
-*Copyright © 2026 Sam Keightley and Credits (`XCR`) Contributors.*
+Copyright (c) 2026-2027 Sam Keightley and Credits (`XCR`) Contributors.
 
 The source code in this repository is free and open-source software licensed under the **[Apache License, Version 2.0](LICENSE)** (`Apache-2.0`), granting broad copyright and patent permissions to audit, compile, modify, and redistribute the code.
 
@@ -24,7 +24,7 @@ This policy governs the word marks, currency identifiers, and visual symbols ass
 
 You may use the Credits Marks without prior written approval in any of the following scenarios:
 
-1. **Unmodified Canonical Software:** Compiling unmodified official source releases from [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol), [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core), [`xcr-org/xcr-console`](https://github.com/xcr-org/xcr-console), or [`xcr-org/xcr-keys`](https://github.com/xcr-org/xcr-keys), or redistributing verbatim, cryptographically verified official binaries that connect exclusively to the canonical Credits Mainnet (`xcr-mainnet-2027`, genesis `2027-01-01T00:00:00Z`, zero premine) or official Practice Testnet (`xcr-testnet-beta-2027`).
+1. **Unmodified Canonical Software:** Compiling unmodified official source releases from [`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol) or [`stkeights/credits`](https://github.com/stkeights/credits), or redistributing verbatim, cryptographically verified official binaries that connect exclusively to the canonical Credits Mainnet (`xcr-mainnet-2027`, genesis `2027-01-01T00:00:00Z`, zero premine) or official Practice Testnet (`xcr-testnet-beta-2027`).
 2. **Ecosystem Integrations (Nominative Fair Use):** Truthfully stating that your wallet, merchant POS, payment gateway, hardware signer, exchange, or analytics service supports or integrates with **Credits (`XCR`)**, provided your product uses its own distinct brand identity and does not imply official endorsement or authorship.
 3. **Research, Audits & Commentary:** Referencing the Credits Marks in security audits, benchmarks, documentation, academic papers, news coverage, or community education.
 
