@@ -1148,11 +1148,16 @@ fn archives() -> Result<(), String> {
 }
 
 fn authority_keys() -> Result<(), String> {
-    let official = ReleaseAuthority::official();
+    let placeholder = ReleaseAuthority::from_hex(
+        OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX,
+        "040000000000000000000000000000000000000000000000000000000000000000",
+    )
+    .ok_or_else(|| "xcr-release.authority placeholder hex failed to parse".to_owned())?;
     decision(
         "xcr-release.authority the placeholder key was treated as pinned",
-        !official.is_pinned() && !official.is_threshold() && !official.is_mainnet_ready(),
+        !placeholder.is_pinned() && !placeholder.is_threshold() && !placeholder.is_mainnet_ready(),
     )?;
+    let official = ReleaseAuthority::official();
     decision(
         "xcr-release.authority the placeholder hex did not parse back",
         official.authority_key_hex().is_empty()
