@@ -977,6 +977,8 @@ impl NodeState {
                     Err(SyncRefused::NotNewer) => {
                         let backoff = if self.consensus.seal.state_diverged.is_some() {
                             Duration::from_secs(1)
+                        } else if self.peers.awaiting_initial_sync {
+                            Duration::from_secs(120)
                         } else {
                             Duration::from_secs(3)
                         };
@@ -1050,6 +1052,8 @@ impl NodeState {
                 Err(SyncRefused::NotNewer) => {
                     let backoff = if self.consensus.seal.state_diverged.is_some() {
                         Duration::from_secs(1)
+                    } else if self.peers.awaiting_initial_sync {
+                        Duration::from_secs(120)
                     } else {
                         Duration::from_secs(3)
                     };
