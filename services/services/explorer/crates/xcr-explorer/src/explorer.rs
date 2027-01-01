@@ -912,7 +912,7 @@ pub fn serve_explorer_with_peers(
             ),
             ("GET", "/api/explorer") => {
                 let fresh = if let Some(ref snap) = cached_snapshot
-                    && snap.fetched_at.elapsed() < Duration::from_millis(2_000)
+                    && snap.fetched_at.elapsed() < Duration::from_millis(1_000)
                 {
                     snap.json.clone()
                 } else {
@@ -925,11 +925,13 @@ pub fn serve_explorer_with_peers(
                     });
                     built
                 };
-                (
+                conn.respond(
                     "200 OK",
                     "application/json; charset=utf-8",
-                    Cow::Owned(fresh),
-                )
+                    EXPLORER_API_CACHE_HEADERS,
+                    fresh.as_bytes(),
+                );
+                continue;
             }
             ("GET", "/api/inspect") => {
                 let q = query_param(query, "q")
@@ -937,7 +939,7 @@ pub fn serve_explorer_with_peers(
                     .unwrap_or_default();
                 let cached_quorum = cached_snapshot
                     .as_ref()
-                    .filter(|s| s.fetched_at.elapsed() < Duration::from_millis(2_000))
+                    .filter(|s| s.fetched_at.elapsed() < Duration::from_millis(1_000))
                     .and_then(|s| s.quorum);
                 (
                     "200 OK",
@@ -982,13 +984,18 @@ pub fn serve_explorer_with_peers(
                 };
                 let cached_quorum = cached_snapshot
                     .as_ref()
-                    .filter(|s| s.fetched_at.elapsed() < Duration::from_millis(2_000))
+                    .filter(|s| s.fetched_at.elapsed() < Duration::from_millis(1_000))
                     .and_then(|s| s.quorum);
                 let (st, paid_json) =
                     build_checkout_status_response(&peers, &addr_str, min_amt, cached_quorum);
                 (st, "application/json; charset=utf-8", Cow::Owned(paid_json))
             }
-            ("OPTIONS", "/rpc") => ("200 OK", "application/json", Cow::Borrowed("")),
+            ("OPTIONS", "/rpc")
+            | ("OPTIONS", "/api/explorer")
+            | ("OPTIONS", "/api/inspect")
+            | ("OPTIONS", "/api/checkout-status") => {
+                ("200 OK", "application/json", Cow::Borrowed(""))
+            }
             ("POST", "/rpc") => {
                 let http_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
                 let primary_ep = peers
@@ -1024,6 +1031,8 @@ pub fn serve_explorer_with_peers(
 }
 
 const EXPLORER_SECURITY_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'\r\nReferrer-Policy: no-referrer\r\n";
+
+const EXPLORER_API_CACHE_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: public, max-age=1, s-maxage=1\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n";
 
 const EXPLORER_CSS: &str = include_str!("../web/explorer.css");
 const EXPLORER_JS: &str = include_str!("../web/explorer.js");
