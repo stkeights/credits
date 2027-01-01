@@ -83,6 +83,7 @@ pub struct SafetyUi {
     pub shamir_total: u8,
     pub shamir_combine_input: String,
     // The scam shield and the co-pilot, estate cards and Silent SOS:
+    pub daily_limit: crate::daily_limit_card::DailyLimitForm,
     pub(super) shield: ShieldForm,
     pub estate: EstateForm,
     pub sos: SosForm,
@@ -91,6 +92,7 @@ pub struct SafetyUi {
 impl SafetyUi {
     /// Drops what was typed that must not outlive the session: passwords, PINs, cards.
     pub fn scrub_secrets(&mut self) {
+        self.daily_limit.clear();
         self.sos.scrub();
         self.estate.scrub();
         self.shield.cancel_code.clear();
@@ -125,6 +127,7 @@ impl Default for SafetyUi {
             shamir_threshold: 2,
             shamir_total: 3,
             shamir_combine_input: String::new(),
+            daily_limit: crate::daily_limit_card::DailyLimitForm::default(),
             shield: ShieldForm::default(),
             estate: EstateForm::default(),
             sos: SosForm::default(),
@@ -171,6 +174,7 @@ pub fn render_payments(
         return;
     }
     let th = kit::theme(pal);
+    crate::daily_limit_card::render(ui, snap, &th, &mut st.daily_limit, cmd_tx);
     shield_cards(ui, snap, &th, &mut st.shield, cmd_tx);
     kit::split(
         ui,

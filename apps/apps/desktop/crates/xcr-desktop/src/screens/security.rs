@@ -131,6 +131,13 @@ pub const SAFEGUARDS: [(&str, &[Safeguard]); 4] = [
         "Everyday payments",
         &[
             (
+                crate::daily_limit_card::TITLE,
+                Icon::Wallet,
+                Screen::Security,
+                security::PAYMENTS,
+                "Caps what your everyday Pocket can spend in a day; raising it waits 24 hours",
+            ),
+            (
                 "Scam shield settings",
                 Icon::Security,
                 Screen::Security,

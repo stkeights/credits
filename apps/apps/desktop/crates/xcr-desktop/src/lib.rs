@@ -50,6 +50,7 @@ mod bundles;
 mod cancellable_ui;
 mod cold_sign_tab;
 mod converting_pay;
+mod daily_limit_card;
 mod exchange;
 mod family_tab;
 mod gpu_wgpu;
@@ -220,9 +221,10 @@ pub fn run_desktop_main() -> eframe::Result<()> {
 #[cfg(test)]
 mod glyph_tests {
     /// Every desktop source file the UI text comes from, by name.
-    const SOURCES: [(&str, &str); 203] = [
+    const SOURCES: [(&str, &str); 204] = [
         ("main.rs", include_str!("main.rs")),
         ("lib.rs", include_str!("lib.rs")),
+        ("daily_limit_card.rs", include_str!("daily_limit_card.rs")),
         ("state.rs", include_str!("state.rs")),
         ("backend.rs", include_str!("backend.rs")),
         ("backend/command.rs", include_str!("backend/command.rs")),

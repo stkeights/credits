@@ -164,6 +164,11 @@ pub(super) fn handle_create_or_setup_wallet(cmd: UserCommand, ctx: &CommandCtx<'
                 keys.as_bytes(),
                 xcr_sdk::SlotRole::Alone,
             );
+            st.daily_limit = crate::daily_limit_card::load_policy_for_session(
+                app_dir,
+                false,
+                crate::kit::now_unix(),
+            );
             super::phrase_check::load(&crate::safety_tab::data_dir(app_dir), st);
             set_toast(
                 st,
@@ -231,6 +236,11 @@ pub(super) fn handle_unlock_wallet(cmd: UserCommand, ctx: &CommandCtx<'_>) {
                     apply_derived_identity(st, derived);
                     st.seed_outdated = outdated;
                     crate::safety_tab::begin_session(app_dir, st, keys.as_bytes(), role);
+                    st.daily_limit = crate::daily_limit_card::load_policy_for_session(
+                        app_dir,
+                        role.is_decoy(),
+                        crate::kit::now_unix(),
+                    );
                     let scoped_dir = crate::safety_tab::data_dir(app_dir);
                     super::history::load_activity_history_into_snapshot(
                         &scoped_dir,
@@ -302,7 +312,11 @@ pub(super) fn handle_complete_onboarding(cmd: UserCommand, ctx: &CommandCtx<'_>)
             });
             if let Some(pseed) = practice_seed {
                 let grant_from_miner = Amount::from_credits(25).unwrap();
-                let daily_limit = Amount::from_credits(250).unwrap();
+                let daily_limit = crate::daily_limit_card::effective_limit_for_session(
+                    ctx.real_app_dir,
+                    crate::safety_tab::decoy_open(ctx.real_app_dir),
+                    crate::kit::now_unix(),
+                );
                 let (address, public_key, signature) = xcr_sdk::sign_account_registration(
                     &ActiveNetworkMode::PracticeTestnet.chain_domain(),
                     pseed.as_bytes(),
@@ -405,6 +419,7 @@ pub(super) fn handle_lock_wallet(ctx: &CommandCtx<'_>) {
         st.multisig = Default::default();
         st.cold_sign = Default::default();
         st.subscriptions = Default::default();
+        st.daily_limit = Default::default();
         st.safety = Default::default();
         st.payments.new_limited_key = None;
         st.payments.presigned_signed.clear();
