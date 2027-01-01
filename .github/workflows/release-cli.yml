@@ -59,7 +59,8 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           set -euo pipefail
-          cargo test --manifest-path core/Cargo.toml --locked -p xcr-claims -p xcr-release -- --test-threads=2
+          cargo test --manifest-path core/Cargo.toml --locked -p xcr-claims -p xcr-release --lib -- --test-threads=2
+          cargo test --manifest-path core/Cargo.toml --locked -p xcr-claims --tests -- --test-threads=2
           if [ "${{ steps.channel.outputs.is_testnet }}" != "true" ]; then
             cargo run --manifest-path core/Cargo.toml --locked -q -p xcr-claims -- report --require-launch
           fi
