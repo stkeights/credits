@@ -21,6 +21,6 @@ Everything in this repository is free and open-source software, licensed under t
 
 `xcr-explorer` builds with **zero external crates.io dependencies** and **zero `xcr-wallet`
 dependency** (`Cargo.lock` contains only `xcr-explorer`, `xcr-http-kit` from
-[`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway), and the pinned read-only protocol
-crates of [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) and
-[`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)).
+[`stkeights/credits`](https://github.com/stkeights/credits), and the pinned read-only protocol
+crates of [`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol) and
+[`stkeights/credits`](https://github.com/stkeights/credits)).

@@ -35,10 +35,10 @@
 # Supply-chain rules for xcr-explorer, checked in CI by `cargo deny check`
 # (.github/workflows/ci.yml) against the locked dependency graph in Cargo.lock.
 #
-# Like xcr-core, the explorer uses no third-party crates: its only dependencies are xcr-core's
-# crates, taken from xcr-core's Git repository at a release tag (Cargo.toml). These rules make
+# Like core, the explorer uses no third-party crates: its only dependencies are first-party
+# workspace crates and stkeights/credits-protocol pinned in Cargo.toml. These rules make
 # that a CI check instead of a release-day grep: a crate from any registry, or from a Git
-# repository outside xcr-org, fails it, and so does any crate not under Apache-2.0.
+# repository outside stkeights, fails it, and so does any crate not under Apache-2.0.
 
 [graph]
 # Every platform the explorer is built for, so a platform-only dependency can't slip past.
@@ -69,7 +69,7 @@ wildcards = "deny"
 allow-wildcard-paths = true
 
 [sources]
-# No registry at all, and Git only from xcr-org (xcr-core's release tags).
+# No registry at all, and Git only from stkeights (credits-protocol pinned revisions).
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = []
