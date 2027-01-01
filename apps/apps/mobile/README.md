@@ -11,7 +11,7 @@ xcr-mobile/
   ios/                 iOS Cargo workspace (`crates/xcr-ios`) — UIKit, Keychain, AVFoundation
 ```
 
-`android/` and `ios/` are **sibling Cargo workspaces**. They path-depend on `crates/xcr-mobile`. JNI, Keystore, Keychain and camera FFI stay in the platform crates only. The design system (`xcr-ui`) and Other-assets library (`xcr-multichain`) stay in [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) and are pinned by git `rev`.
+`android/` and `ios/` are **sibling Cargo workspaces**. They path-depend on `crates/xcr-mobile`. JNI, Keystore, Keychain and camera FFI stay in the platform crates only. The design system (`xcr-ui`) and multi-chain assets library (`xcr-multichain`) live in [`apps/crates/xcr-ui/`](../../crates/xcr-ui/) inside `stkeights/credits` and are consumed via local path dependencies.
 
 **Status: after the desktop apps.** Credits launches with the command-line wallet and Credits Console; the windowed desktop follows; Android then iOS. Developed here in the open. Store packaging is still manual (see `android/docs/ANDROID.md` and `ios/docs/IOS.md`).
 
@@ -20,8 +20,8 @@ xcr-mobile/
 You need Rust 1.100.0 or later.
 
 ```sh
-# Shared engine
-cargo test --workspace
+# Shared engine (run from apps/, the workspace root)
+cargo test --workspace -p xcr-mobile
 
 # Android preview (host OS) — from android/
 cd android && cargo run -p xcr-android --bin credits-android
@@ -43,30 +43,29 @@ cargo test --workspace
 cargo deny check advisories bans sources
 ```
 
-`.github/workflows/` (`ci-shared.yml`, `ci-android.yml`, `ci-ios.yml`) runs shared, Android and iOS jobs on `push` (`main`, `release/**`), `pull_request`, and `workflow_dispatch`.
+Note: Android (`android/`) and iOS (`ios/`) are excluded from `apps/Cargo.toml` so desktop/web builds do not require NDK or Xcode toolchains.
 
 ## Documentation
 
 - [`docs/MOBILE.md`](docs/MOBILE.md): shared screens and architecture
 - [`android/docs/ANDROID.md`](android/docs/ANDROID.md): Android integration
 - [`ios/docs/IOS.md`](ios/docs/IOS.md): iOS integration
-- [`docs/DESIGN.md` in xcr-ui](https://github.com/xcr-org/xcr-ui/blob/main/docs/DESIGN.md): design system
+- [`docs/DESIGN.md` in xcr-ui](../../crates/xcr-ui/docs/DESIGN.md): design system
 
 ## Related repositories
 
 | Repository | Contents |
 | :--- | :--- |
-| [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) | Shared design system (`xcr-ui`) and Bitcoin/Litecoin library (`xcr-multichain`) |
-| [`xcr-org/xcr-mobile`](https://github.com/xcr-org/xcr-mobile) (this repository) | Shared phone engine + Android + iOS |
-| [`xcr-org/xcr-desktop`](https://github.com/xcr-org/xcr-desktop) | Credits Desktop |
+| [`stkeights/credits`](https://github.com/stkeights/credits) | Unified Credits monorepo (`core/`, `services/`, `apps/`, and `docs/`) |
+| [`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol) | Sealed consensus, cryptography, zero-knowledge, STARK, PoNC and wire-protocol crates |
 
 ## Security & audit posture
 
-Credits Mobile has **not yet undergone an independent third-party security audit**. All core Credits cryptography (`xcr-crypto`, `xcr-bulletproofs`, `xcr-stark`, `xcr-ponc`) is hand-rolled, zero-third-party-dependency safe Rust verified against RFC/NIST CAVP test vectors and internal verification suites. Do not treat pre-audit builds as audited software, and report security issues privately through [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new).
+Credits Mobile has **not yet undergone an independent third-party security audit**. All core Credits cryptography (`xcr-crypto`, `xcr-bulletproofs`, `xcr-stark`, `xcr-ponc`) is hand-rolled, zero-third-party-dependency safe Rust verified against RFC/NIST CAVP test vectors and internal verification suites. Do not treat pre-audit builds as audited software, and report security issues privately through [GitHub Security Advisories](https://github.com/stkeights/credits/security/advisories/new).
 
 ## Contributing
 
-Pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) and [governance](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md). Report security issues privately through [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new).
+Pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md) and [governance](../../../docs/GOVERNANCE.md). Report security issues privately through [GitHub Security Advisories](https://github.com/stkeights/credits/security/advisories/new).
 
 ## Licence
 
