@@ -580,7 +580,12 @@ fn immutable_root(root: &Path) -> Option<PathBuf> {
         .and_then(|lock| {
             lock.lines().find_map(|l| {
                 let s = l
-                    .strip_prefix("source = \"git+https://github.com/xcr-org/xcr-protocol.git")
+                    .strip_prefix("source = \"git+https://github.com/stkeights/credits-protocol.git")
+                    .or_else(|| {
+                        l.strip_prefix(
+                            "source = \"git+https://github.com/xcr-org/xcr-protocol.git",
+                        )
+                    })
                     .or_else(|| {
                         l.strip_prefix(
                             "source = \"git+https://github.com/xcr-org/xcr-immutable.git",
@@ -604,7 +609,9 @@ fn immutable_root(root: &Path) -> Option<PathBuf> {
             for repo in repos.flatten() {
                 let repo_name = repo.file_name();
                 let repo_str = repo_name.to_string_lossy();
-                if !repo_str.starts_with("xcr-protocol-") && !repo_str.starts_with("xcr-immutable-")
+                if !repo_str.starts_with("credits-protocol-")
+                    && !repo_str.starts_with("xcr-protocol-")
+                    && !repo_str.starts_with("xcr-immutable-")
                 {
                     continue;
                 }
@@ -625,7 +632,7 @@ fn immutable_root(root: &Path) -> Option<PathBuf> {
             }
         }
     }
-    for dir_name in ["../protocol", "../xcr-protocol", "../xcr-immutable"] {
+    for dir_name in ["../credits-protocol", "../protocol", "../xcr-protocol", "../xcr-immutable"] {
         let sibling = root.join(dir_name);
         if sibling.join("crates").is_dir() {
             return Some(sibling);
