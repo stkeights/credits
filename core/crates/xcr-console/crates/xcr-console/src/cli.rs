@@ -56,6 +56,8 @@ Desktop & CLI commands:
   send-compact <to> <amt> [memo]
                       Send compact u128 stealth transfer under active rotated account binding
   history [limit]     Print recent encrypted wallet activity, segmented stats & stealth memos
+  daily-limit [status | set <XCR|unlimited> | cancel]
+                      Inspect, lower (instant), raise/remove (24h cooldown), or cancel daily limit
   verify-backup [-]   Verify 24 recovery words or RS(44,36) plate in RAM (zero disk writes)
   mine-to <@handle>   Configure zero-secret watch-only mining to @handle.xcr
   pay-this-wallet [--force]
@@ -519,6 +521,45 @@ pub(crate) fn parse_reannounce_stealth_args(args: &[&str]) -> Result<ReannounceS
         output_bytes,
         encrypted_memo,
     })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DailyLimitCliAction {
+    Status,
+    Set(String),
+    Cancel,
+}
+
+pub(crate) fn parse_daily_limit_args(args: &[&str]) -> Result<DailyLimitCliAction, ()> {
+    match args {
+        [] | ["status" | "show"] => Ok(DailyLimitCliAction::Status),
+        ["cancel" | "keep"] => Ok(DailyLimitCliAction::Cancel),
+        ["set", "--unlimited" | "--no-limit" | "--none"] => {
+            Ok(DailyLimitCliAction::Set("unlimited".to_owned()))
+        }
+        ["set", "--amount", val] if !val.trim().is_empty() => {
+            Ok(DailyLimitCliAction::Set((*val).to_owned()))
+        }
+        ["set", val] if !val.trim().is_empty() => {
+            if let Some(rest) = val.strip_prefix("--amount=") {
+                if rest.trim().is_empty() {
+                    return Err(());
+                }
+                Ok(DailyLimitCliAction::Set(rest.to_owned()))
+            } else if !val.starts_with('-') {
+                Ok(DailyLimitCliAction::Set((*val).to_owned()))
+            } else {
+                Err(())
+            }
+        }
+        ["--unlimited" | "--no-limit" | "--none"] => {
+            Ok(DailyLimitCliAction::Set("unlimited".to_owned()))
+        }
+        ["--amount", val] if !val.trim().is_empty() => {
+            Ok(DailyLimitCliAction::Set((*val).to_owned()))
+        }
+        _ => Err(()),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1053,6 +1094,13 @@ pub fn console_main() -> ExitCode {
                 return print_usage();
             };
             cli_birthday(action)
+        }
+        Some("daily-limit") => {
+            let rest: Vec<&str> = args.collect();
+            let Ok(action) = parse_daily_limit_args(&rest) else {
+                return print_usage();
+            };
+            cli_daily_limit(action)
         }
         Some("post-swap-offer") => {
             let rest: Vec<&str> = args.collect();
@@ -1831,6 +1879,97 @@ fn cli_reannounce_stealth(args: ReannounceStealthCliArgs) -> ExitCode {
         Err(err) => {
             eprintln!("{}", sanitize_untrusted_text(&err));
             ExitCode::from(1)
+        }
+    }
+}
+
+fn print_console_daily_limit_policy(policy: &wallet_ops::DailyLimitPolicy) {
+    let now = current_unix_secs();
+    println!(
+        "Active Daily Limit : {}",
+        sanitize_untrusted_text(&wallet_ops::format_daily_limit(policy.active_limit))
+    );
+    if let Some(p) = policy.pending {
+        let rem = p.activates_at_unix.saturating_sub(now);
+        println!(
+            "Pending Increase   : {} (in {}, activates at {})",
+            sanitize_untrusted_text(&wallet_ops::format_daily_limit(p.target_limit)),
+            sanitize_untrusted_text(&wallet_ops::format_cooldown_remaining(rem)),
+            sanitize_untrusted_text(&wallet_ops::format_utc_timestamp(p.activates_at_unix)),
+        );
+        println!(
+            "Tip                : run `xcr-console daily-limit cancel` if this increase was not authorized."
+        );
+    } else {
+        println!("Pending Increase   : none");
+    }
+}
+
+fn cli_daily_limit(action: DailyLimitCliAction) -> ExitCode {
+    let layout = Layout::from_env();
+    let secret = match prompt_unlock_active(&layout) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match action {
+        DailyLimitCliAction::Status => {
+            match wallet_ops::wallet_daily_limit_status(&layout, &secret) {
+                Ok(policy) => {
+                    print_console_daily_limit_policy(&policy);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("{}", sanitize_untrusted_text(&err));
+                    ExitCode::from(1)
+                }
+            }
+        }
+        DailyLimitCliAction::Set(raw_spec) => {
+            match wallet_ops::wallet_set_daily_limit(&layout, &secret, &raw_spec) {
+                Ok(policy) => {
+                    if let Some(p) = policy.pending {
+                        println!(
+                            "24-hour cooling-down period started: active daily limit remains {} until {}.",
+                            sanitize_untrusted_text(&wallet_ops::format_daily_limit(
+                                policy.active_limit
+                            )),
+                            sanitize_untrusted_text(&wallet_ops::format_utc_timestamp(
+                                p.activates_at_unix
+                            )),
+                        );
+                    } else {
+                        println!(
+                            "Daily spending limit updated immediately to {}.",
+                            sanitize_untrusted_text(&wallet_ops::format_daily_limit(
+                                policy.active_limit
+                            )),
+                        );
+                    }
+                    print_console_daily_limit_policy(&policy);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("{}", sanitize_untrusted_text(&err));
+                    ExitCode::from(1)
+                }
+            }
+        }
+        DailyLimitCliAction::Cancel => {
+            match wallet_ops::wallet_cancel_daily_limit(&layout, &secret) {
+                Ok((policy, cancelled)) => {
+                    if cancelled {
+                        println!("Cancelled pending daily spending limit increase.");
+                    } else {
+                        println!("No pending daily spending limit increase was active.");
+                    }
+                    print_console_daily_limit_policy(&policy);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("{}", sanitize_untrusted_text(&err));
+                    ExitCode::from(1)
+                }
+            }
         }
     }
 }
@@ -5562,5 +5701,37 @@ mod tests {
         let ready_json = format_readiness_json(&report);
         assert!(ready_json.contains("\"all_ready\":true"));
         assert!(ready_json.contains("\"label\":\"Clock\""));
+    }
+
+    #[test]
+    fn parse_daily_limit_args_covers_status_set_unlimited_and_cancel() {
+        assert_eq!(parse_daily_limit_args(&[]), Ok(DailyLimitCliAction::Status));
+        assert_eq!(
+            parse_daily_limit_args(&["status"]),
+            Ok(DailyLimitCliAction::Status)
+        );
+        assert_eq!(
+            parse_daily_limit_args(&["set", "50"]),
+            Ok(DailyLimitCliAction::Set("50".to_owned()))
+        );
+        assert_eq!(
+            parse_daily_limit_args(&["set", "unlimited"]),
+            Ok(DailyLimitCliAction::Set("unlimited".to_owned()))
+        );
+        assert_eq!(
+            parse_daily_limit_args(&["set", "--unlimited"]),
+            Ok(DailyLimitCliAction::Set("unlimited".to_owned()))
+        );
+        assert_eq!(
+            parse_daily_limit_args(&["set", "--amount", "10000"]),
+            Ok(DailyLimitCliAction::Set("10000".to_owned()))
+        );
+        assert_eq!(
+            parse_daily_limit_args(&["cancel"]),
+            Ok(DailyLimitCliAction::Cancel)
+        );
+        assert!(parse_daily_limit_args(&["set"]).is_err());
+        assert!(parse_daily_limit_args(&["unknown", "extra"]).is_err());
+        assert!(usage_text().contains("daily-limit"));
     }
 }

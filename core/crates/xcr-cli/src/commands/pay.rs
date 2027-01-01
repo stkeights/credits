@@ -288,11 +288,22 @@ pub(crate) fn cmd_pay(opts: &CliOpts) {
                 println!("Accepted : true ({})", clean_term(&message));
                 println!("Tx ID    : {contract_id}");
                 println!("Final in : {} ms", sent.confirmed_in.as_millis());
-                println!("Private  : sender, recipient and amount are hidden");
-                println!("The recipient checks it with `xcr-cli pool-status --to {contract_id}`.");
+                if matches!(sent.route, PayRoute::Private) {
+                    println!("Private  : sender, recipient and amount are hidden");
+                    println!(
+                        "The recipient checks it with `xcr-cli pool-status --to {contract_id}`."
+                    );
+                } else {
+                    println!("Public   : the sender and amount are visible");
+                }
             }
             NodeRpcResponse::ContractReceipt { message, .. } => fail(&format!(
-                "private payment refused: {}",
+                "{} payment refused: {}",
+                if matches!(sent.route, PayRoute::Private) {
+                    "private"
+                } else {
+                    "public"
+                },
                 clean_term(&message)
             )),
             NodeRpcResponse::FastPayReceipt {

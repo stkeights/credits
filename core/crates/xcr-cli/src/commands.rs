@@ -41,6 +41,7 @@ pub mod burn_receipts;
 pub mod cheques;
 pub mod cold_signing;
 pub mod credscript;
+pub mod daily_limit;
 pub mod deeds;
 pub mod deposit_filter;
 pub mod drops;
@@ -86,6 +87,7 @@ pub mod wallet;
 /// `guardian`, and Stage-2 protocol / archival / revival commands).
 pub(crate) fn main_command(args: &[String]) -> Option<i32> {
     wallet::main_command(args)
+        .or_else(|| daily_limit::main_command(args))
         .or_else(|| bolt11_swaps::main_command(args))
         .or_else(|| subscriptions::main_command(args))
         .or_else(|| guardian::main_command(args))
@@ -110,6 +112,7 @@ mod tests {
         // Stage C1 (`IFR-19` watch-only + `IFR-15` swap-maker) and Stage C2 (`IFR-18` mandates)
         // are all intercepted by `commands::main_command` (returning `Some(exit_code)` on bad flag).
         for routed in [
+            "daily-limit",
             "export-watch-key",
             "import-watch-key",
             "watch-balance",

@@ -275,9 +275,19 @@ pub fn cli_auto_shield(
     else {
         return Ok(AutoShield::UpToTarget);
     };
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let default_target = if role.is_decoy() {
+        daily_limit
+    } else {
+        crate::daily_limit::load_effective_daily_limit(wallet_path.path(), now_unix)
+            .unwrap_or(xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT)
+            .max(daily_limit)
+    };
     let private = Amount::from_bits(cli_pool_scan(wallet_path, node_addr)?.unspent_value());
     let Some(amount) = auto_shield_amount(
-        target.unwrap_or(daily_limit),
+        target.unwrap_or(default_target),
         private,
         balance,
         daily_limit,
@@ -351,6 +361,42 @@ fn parse_public_account_target<'a>(
     Ok(Some((addr, rcpt.to_owned(), final_amount, final_memo)))
 }
 
+fn enforce_wallet_lowered_daily_limit(
+    wallet_path: &Path,
+    enforce: bool,
+    amount: Amount,
+    now_unix: u64,
+) -> io::Result<Amount> {
+    if !enforce {
+        return Ok(xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT);
+    }
+    let active_limit = crate::daily_limit::load_effective_daily_limit(wallet_path, now_unix)?;
+    if active_limit < xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT && amount > active_limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "payment of {} exceeds your wallet's active daily spending limit ({}); raise it \
+                 with `xcr-cli daily-limit set <XCR|unlimited>` (24h cooling-down period) or \
+                 route explicitly via `xcr-cli vault-deposit` + `xcr-cli vault-withdraw`",
+                amount.format_symbolic(),
+                crate::daily_limit::format_daily_limit(active_limit),
+            ),
+        ));
+    }
+    Ok(active_limit)
+}
+
+fn min_vault_op_fee_bits(scheme: xcr_crypto::SignatureScheme, requested_fee: Amount) -> u128 {
+    let min_units: u128 = match scheme {
+        xcr_crypto::SignatureScheme::SlhDsa | xcr_crypto::SignatureScheme::SlhDsa256s => 60,
+        xcr_crypto::SignatureScheme::HybridMlDsa87 => 12,
+        _ => 12,
+    };
+    requested_fee
+        .bits()
+        .max(xcr_primitives::MIN_BASE_FEE_BITS.saturating_mul(min_units))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pay_public_account_direct(
     wallet_path: &WalletFile,
@@ -367,9 +413,157 @@ fn pay_public_account_direct(
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let free_ineligible = crate::free_transfers::free_transfer_ineligible_before_signing(
-        seed, amount, now_unix, node_addr,
+    let active_wallet_daily_limit =
+        enforce_wallet_lowered_daily_limit(wallet_path.path(), record_history, amount, now_unix)?;
+
+    let (owner, mut kp, _) = crate::key_change::active_account_for_wallet(
+        record_history.then_some(wallet_path.path()),
+        seed,
+    );
+    let acct_reply = rpc_call(
+        node_addr,
+        &NodeRpcRequest::GetAccount { address: owner },
+        DEFAULT_RPC_TIMEOUT,
     )?;
+    let (acct_found, acct_balance, acct_daily_limit) = match acct_reply {
+        NodeRpcResponse::AccountInfo {
+            found,
+            balance,
+            daily_limit,
+            ..
+        } => (found, balance, daily_limit),
+        NodeRpcResponse::Error(e) => return Err(io::Error::other(e)),
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected GetAccount reply: {other:?}"),
+            ));
+        }
+    };
+
+    // Seamless 24-hour Safety Vault routing for large public Pocket transfers that exceed the
+    // on-chain Pocket's daily instant-tap cap (`amount > acct_daily_limit`) while allowed by the
+    // user's wallet policy (`amount <= active_wallet_daily_limit` or unlowered v1 250 XCR cap).
+    let min_vault_fee = min_vault_op_fee_bits(kp.public_key().scheme, fee);
+    let vault_total_needed = amount
+        .bits()
+        .saturating_add(min_vault_fee.saturating_mul(2));
+    if acct_found
+        && amount > acct_daily_limit
+        && (amount <= active_wallet_daily_limit
+            || active_wallet_daily_limit >= xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT)
+        && acct_balance.bits() >= vault_total_needed
+    {
+        if fee.is_zero() {
+            return Ok(NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                contract_id: Hash32::ZERO,
+                amount,
+                new_state_root: Hash32::ZERO,
+                message: format!(
+                    "transfer of {} exceeds Pocket instant-tap cap ({}) — pass a non-zero fee to queue via the 24-hour Safety Vault",
+                    amount.format_symbolic(),
+                    acct_daily_limit.format_symbolic()
+                ),
+            });
+        }
+        let dep_resp = crate::vault::vault_deposit_with_keypair(
+            owner, &mut kp, amount, 86_400_000, fee, node_addr,
+        )?;
+        let NodeRpcResponse::ContractReceipt {
+            accepted: true,
+            contract_id: dep_id,
+            ..
+        } = &dep_resp
+        else {
+            return Ok(dep_resp);
+        };
+        let dep_tx_hex = dep_id.to_hex();
+        let queue_resp = crate::vault::vault_queue_withdrawal_with_keypair(
+            owner,
+            &mut kp,
+            target_addr,
+            amount,
+            fee,
+            node_addr,
+        )?;
+        return match queue_resp {
+            NodeRpcResponse::ContractReceipt {
+                accepted: true,
+                contract_id,
+                new_state_root,
+                message,
+                ..
+            } => {
+                crate::recipient_shield::remember_paid(seed, shield_to)?;
+                if record_history {
+                    EncryptedActivityLog::append_and_persist(
+                        &cli_sidecar_path(wallet_path, "history"),
+                        seed,
+                        "sent",
+                        amount,
+                        contract_id.to_hex(),
+                        memo,
+                    );
+                }
+                Ok(NodeRpcResponse::ContractReceipt {
+                    accepted: true,
+                    contract_id,
+                    amount,
+                    new_state_root,
+                    message: format!(
+                        "{message} — exceeds Pocket instant-tap cap ({}), queued via 24-hour Safety Vault cooling window and settles automatically in 24 hours (cancellable anytime with `vault-cancel`)",
+                        acct_daily_limit.format_symbolic()
+                    ),
+                })
+            }
+            NodeRpcResponse::ContractReceipt {
+                accepted: false,
+                contract_id,
+                new_state_root,
+                message,
+                ..
+            } => {
+                if record_history {
+                    EncryptedActivityLog::append_and_persist(
+                        &cli_sidecar_path(wallet_path, "history"),
+                        seed,
+                        "moved_out",
+                        amount,
+                        dep_tx_hex,
+                        "24h Safety Vault deposit",
+                    );
+                }
+                Ok(NodeRpcResponse::ContractReceipt {
+                    accepted: false,
+                    contract_id,
+                    amount: Amount::ZERO,
+                    new_state_root,
+                    message: format!(
+                        "deposited {} into your 24-hour Safety Vault, but queuing withdrawal to {} was refused: {message} (funds remain safely in your Safety Vault; inspect with `vault-status`)",
+                        amount.format_symbolic(),
+                        target_addr.short_hex()
+                    ),
+                })
+            }
+            other => Ok(other),
+        };
+    }
+
+    let free_ineligible =
+        if crate::free_transfers::free_transfer_slots_remaining(&owner, now_unix) == 0 {
+            Some("all daily free transfers already used today")
+        } else if !acct_found {
+            Some("sender account is not registered")
+        } else if acct_balance.bits()
+            < amount
+                .bits()
+                .saturating_add(xcr_sdk::FREE_TRANSFER_MIN_BALANCE_BITS)
+        {
+            Some("remaining balance would fall below the 1 XCR free-transfer minimum")
+        } else {
+            None
+        };
     if free_ineligible.is_none() {
         let free_resp =
             cli_free_transfer_with_seed(seed, recipient_text, amount, now_unix, node_addr)?;
@@ -412,10 +606,6 @@ fn pay_public_account_direct(
     // All daily free transfers are used (or the transfer dips into the last 1.000000 XCR):
     // settle directly between Accounts on lane 1 paying the fee (honoring rotated account binding,
     // `C-30b`).
-    let (owner, mut kp, _) = crate::key_change::active_account_for_wallet(
-        record_history.then_some(wallet_path.path()),
-        seed,
-    );
     let NodeRpcResponse::LaneAndDeedSnapshot { next_lane_seq, .. } = rpc_call(
         node_addr,
         &NodeRpcRequest::GetDeedsAndEndorsements {
@@ -490,24 +680,40 @@ pub fn cli_pay(
     node_addr: SocketAddr,
     choice: PayChoice,
 ) -> io::Result<PaySent> {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let direct_target = if matches!(choice, PayChoice::Public) || !is_private_address(to) {
+        parse_public_account_target(to, amount, memo)?
+    } else {
+        None
+    };
+    let effective_amount = direct_target
+        .as_ref()
+        .map_or(amount, |(_, _, final_amt, _)| *final_amt);
+    let (seed_early, role_early) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    enforce_wallet_lowered_daily_limit(
+        wallet_path.path(),
+        !role_early.is_decoy(),
+        effective_amount,
+        now_unix,
+    )?;
+
     let route = route_payment(to, choice, cli_pool_deposits_open(node_addr)?)
         .map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?;
     if let PayRoute::Public { .. } = route {
-        if let Some((target_addr, rcpt_text, final_amount, final_memo)) =
-            parse_public_account_target(to, amount, memo)?
-        {
-            let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+        if let Some((target_addr, rcpt_text, final_amount, final_memo)) = direct_target {
             let shield_to = crate::recipient_shield::ShieldTo {
                 text: Some(to.trim()),
                 private: None,
                 address: Some(target_addr),
             };
-            crate::recipient_shield::gate(seed.as_bytes(), &shield_to, final_amount)?;
+            crate::recipient_shield::gate(seed_early.as_bytes(), &shield_to, final_amount)?;
             let started = Instant::now();
             let answer = pay_public_account_direct(
                 wallet_path,
-                seed.as_bytes(),
-                !role.is_decoy(),
+                seed_early.as_bytes(),
+                !role_early.is_decoy(),
                 &rcpt_text,
                 target_addr,
                 &shield_to,
@@ -541,7 +747,7 @@ pub fn cli_pay(
             confirmed_in: started.elapsed(),
         });
     }
-    let (seed, role) = load_wallet_seed_with_role_zeroizing(wallet_path)?;
+    let (seed, role) = (seed_early, role_early);
     let shield_to = crate::recipient_shield::ShieldTo::text(to);
     crate::recipient_shield::gate(seed.as_bytes(), &shield_to, amount)?;
     let shield = cli_auto_shield(wallet_path, fee, node_addr)?;

@@ -389,7 +389,15 @@ pub fn cli_sponsored_register_account(
     let sponsor_voucher_bytes = voucher
         .try_encode()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let limit = daily_limit.unwrap_or(DEFAULT_ACCOUNT_DAILY_LIMIT);
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let limit = match daily_limit {
+        Some(explicit) => explicit,
+        None if role.is_decoy() => DEFAULT_ACCOUNT_DAILY_LIMIT,
+        None => crate::daily_limit::load_effective_daily_limit(beneficiary_wallet.path(), now_unix)
+            .unwrap_or(DEFAULT_ACCOUNT_DAILY_LIMIT),
+    };
     let grant_from_miner = Amount::ZERO;
     let (_, public_key, signature) =
         sign_account_registration_with_key(&cli_chain(), &mut kp, limit, grant_from_miner);

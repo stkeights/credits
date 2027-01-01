@@ -695,6 +695,7 @@ fn command_needs_network(cmd: &str) -> bool {
             | "tax-export"
             | "pool-keys"
             | "pool-target"
+            | "daily-limit"
             | "set-birthday-epoch"
             | "birthday-epoch"
             | "stealth-address"
@@ -806,10 +807,11 @@ fn handle_windows_no_args_launch() -> ! {
             );
             let _ = io::stderr().flush();
             let mut line = String::new();
-            if io::stdin().read_line(&mut line).is_ok() && line.trim().is_empty() {
-                if let Ok(status) = process::Command::new(&console_exe).status() {
-                    exit_cli(status.code().unwrap_or(0));
-                }
+            if io::stdin().read_line(&mut line).is_ok()
+                && line.trim().is_empty()
+                && let Ok(status) = process::Command::new(&console_exe).status()
+            {
+                exit_cli(status.code().unwrap_or(0));
             }
         } else {
             eprintln!("For the interactive Wallet & Miner app, open xcr-console.exe instead.");
@@ -2181,6 +2183,8 @@ fn run_cli_main() {
                 | "pool-omr-digest"
                 | "omr-fetch-chunked"
                 | "pool-omr-digest-chunked"
+                | "pool-target"
+                | "daily-limit"
                 | "escape-policy-plan"
                 | "bench"
                 | "attack-audit"
@@ -2575,7 +2579,7 @@ fn run_cli_main() {
 
 fn print_usage() {
     eprintln!(
-        "Usage: xcr-cli <status|fee-market|fee-market-4d|work-credit-rate|state-commitment|transport-locators|submit-locality-bridge|locality-bridge-status|revive-account|stableswap-pool|pool-liquidity-curve|stableswap|batch-auction|atomic-bundle|agent-quota|dtn-voucher|htlc-claim-spv|multisig-escape|claim-cross-shard-receipt|legacy-revive|register-extension-rollup|submit-extension-batch-da|release-keygen|release-authority|release-sign|release-archives-sign|release-policy|release-cosign|release-combine|release-verify|node-release-verify|agent-key|node-update-status|node-release-sign|node-release-seed|node-release-signal|init-wallet|encrypt-wallet|decrypt-wallet|sweep-node-wallet|verify-backup|pair-approve|pair-receive|split-backup|combine-backup|export-pubkey|export-view-key|export-watch-key|import-watch-key|watch-balance|watch-tax-export|cold-prepare|cold-sign|cold-broadcast|cold-claim-prepare|cold-claim-broadcast|pay|http402-pay|batch-pay|pay-multi|direct-stealth|cancel-pending-nonce|split-bill|sub-add|sub-list|sub-cancel|sub-run|mandate-create|mandate-pull|mandate-undo|mandate-cancel|mandate-list|liquidity-add|liquidity-remove|liquidity-list|swap|swap-maker|accept-swap-offer|cancel-swap-offer|fiat-escrow-lock|fiat-escrow-inspect|fiat-escrow-buyer-sign|fiat-escrow-release|offline-set-aside|offline-pay|offline-accept|offline-list|offline-refresh|offline-relay-sign|offline-relay-submit|balance|history|tax-export|prove-address|check-seed|move-wallet|verify-address-proof|watch|inspect|stealth-address|reannounce-stealth|invoice|scan|claim-stealth|voucher-create|voucher-claim|backup|recover|alias-set|resolve|handle-pins|approve-handle-pin|sponsor-voucher|sponsor-register-account|sponsor-register-handle|light-verify|light-sync|set-birthday-epoch|consolidate-pool|revive-retired-note|emergency-exit-pool|pool-omr-hint|pool-omr-digest|omr-register-chunked|omr-fetch-chunked|guardian|vault-deposit|vault-withdraw|vault-cancel|vault-status|legacy-set|legacy-clear|legacy-ping|legacy-cancel-claim|legacy-status|heartbeat-schedule|heartbeat-submit|legacy-export-executor-card|legacy-sweep-pool|pool-pay-clean|pool-accept-clean|pool-carry-forward|legacy-scan|estate-seal-split|estate-seal-inspect|estate-seal-combine|estate-seal-claim|build-holder-signal|holder-signal|submit-holder-signal|holder-tally|unlock-genesis-headers|bench|attack-audit|shutdown|reserves-build|reserves-verify|pay-with-receipt|receipt-accept|receipts|refund|send-cancellable|cancel-send|pending-sends|cash-link-create|cash-link-show|cash-link-claim|cash-link-list|cash-link-take-back|group-tab-create|group-tab-join|group-tab-invite|group-tab-list|group-tab-add|group-tab-sign|group-tab-import|group-tab-export|group-tab-balances|group-tab-settle|shield-set|shield-off|shield-keep|shield-status|shield-trust|shield-untrust|copilot-set|copilot-clear|copilot-watch|copilot-check|copilot-ask-undo|copilot-undo-code|copilot-undo|copilot-key|copilot-register|copilot-unregister|copilot-status|copilot-cancel|sos-enrol|sos-fund|sos-sweep|sos-status|sos-threshold|sos-remove|sos-drill|sos-guard-add|sos-guard-list|sos-guard-remove|sos-watch|metered-check-issue|metered-check-reading|metered-check-cash|metered-check-cancel|milestone-pledge-create|milestone-pledge-show|milestone-pledge-list|milestone-pledge-veto|milestone-pledge-unveto|key-change|rotate-key|escape-rotate-key|escape-key-register|register-escape-key|replace-escape-key|escape-policy-plan|key-record> [options]"
+        "Usage: xcr-cli <status|daily-limit|fee-market|fee-market-4d|work-credit-rate|state-commitment|transport-locators|submit-locality-bridge|locality-bridge-status|revive-account|stableswap-pool|pool-liquidity-curve|stableswap|batch-auction|atomic-bundle|agent-quota|dtn-voucher|htlc-claim-spv|multisig-escape|claim-cross-shard-receipt|legacy-revive|register-extension-rollup|submit-extension-batch-da|release-keygen|release-authority|release-sign|release-archives-sign|release-policy|release-cosign|release-combine|release-verify|node-release-verify|agent-key|node-update-status|node-release-sign|node-release-seed|node-release-signal|init-wallet|encrypt-wallet|decrypt-wallet|sweep-node-wallet|verify-backup|pair-approve|pair-receive|split-backup|combine-backup|export-pubkey|export-view-key|export-watch-key|import-watch-key|watch-balance|watch-tax-export|cold-prepare|cold-sign|cold-broadcast|cold-claim-prepare|cold-claim-broadcast|pay|http402-pay|batch-pay|pay-multi|direct-stealth|cancel-pending-nonce|split-bill|sub-add|sub-list|sub-cancel|sub-run|mandate-create|mandate-pull|mandate-undo|mandate-cancel|mandate-list|liquidity-add|liquidity-remove|liquidity-list|swap|swap-maker|accept-swap-offer|cancel-swap-offer|fiat-escrow-lock|fiat-escrow-inspect|fiat-escrow-buyer-sign|fiat-escrow-release|offline-set-aside|offline-pay|offline-accept|offline-list|offline-refresh|offline-relay-sign|offline-relay-submit|balance|history|tax-export|prove-address|check-seed|move-wallet|verify-address-proof|watch|inspect|stealth-address|reannounce-stealth|invoice|scan|claim-stealth|voucher-create|voucher-claim|backup|recover|alias-set|resolve|handle-pins|approve-handle-pin|sponsor-voucher|sponsor-register-account|sponsor-register-handle|light-verify|light-sync|set-birthday-epoch|consolidate-pool|revive-retired-note|emergency-exit-pool|pool-omr-hint|pool-omr-digest|omr-register-chunked|omr-fetch-chunked|guardian|vault-deposit|vault-withdraw|vault-cancel|vault-status|legacy-set|legacy-clear|legacy-ping|legacy-cancel-claim|legacy-status|heartbeat-schedule|heartbeat-submit|legacy-export-executor-card|legacy-sweep-pool|pool-pay-clean|pool-accept-clean|pool-carry-forward|legacy-scan|estate-seal-split|estate-seal-inspect|estate-seal-combine|estate-seal-claim|build-holder-signal|holder-signal|submit-holder-signal|holder-tally|unlock-genesis-headers|bench|attack-audit|shutdown|reserves-build|reserves-verify|pay-with-receipt|receipt-accept|receipts|refund|send-cancellable|cancel-send|pending-sends|cash-link-create|cash-link-show|cash-link-claim|cash-link-list|cash-link-take-back|group-tab-create|group-tab-join|group-tab-invite|group-tab-list|group-tab-add|group-tab-sign|group-tab-import|group-tab-export|group-tab-balances|group-tab-settle|shield-set|shield-off|shield-keep|shield-status|shield-trust|shield-untrust|copilot-set|copilot-clear|copilot-watch|copilot-check|copilot-ask-undo|copilot-undo-code|copilot-undo|copilot-key|copilot-register|copilot-unregister|copilot-status|copilot-cancel|sos-enrol|sos-fund|sos-sweep|sos-status|sos-threshold|sos-remove|sos-drill|sos-guard-add|sos-guard-list|sos-guard-remove|sos-watch|metered-check-issue|metered-check-reading|metered-check-cash|metered-check-cancel|milestone-pledge-create|milestone-pledge-show|milestone-pledge-list|milestone-pledge-veto|milestone-pledge-unveto|key-change|rotate-key|escape-rotate-key|escape-key-register|register-escape-key|replace-escape-key|escape-policy-plan|key-record> [options]"
     );
     eprintln!(
         "Graceful daemon/service options: `swap-maker` accepts `--shutdown-file <PATH>` (clean drain when sentinel file appears) and `--shutdown-on-eof` (clean drain when stdin closes)."
@@ -2699,6 +2703,7 @@ mod tests {
     #[test]
     fn offline_commands_do_not_trigger_network_discovery() {
         for cmd in [
+            "daily-limit",
             "verify-backup",
             "heartbeat-schedule",
             "handle-pins",

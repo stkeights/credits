@@ -1070,7 +1070,11 @@ pub fn cli_init_wallet(
     save_wallet_seed(wallet_path, seed.as_bytes())?;
     let grant_from_miner =
         Amount::from_credits(20).ok_or_else(|| io::Error::other("grant amount overflow"))?;
-    let daily_limit = xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT;
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let daily_limit = crate::daily_limit::load_effective_daily_limit(wallet_path.path(), now_unix)
+        .unwrap_or(xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT);
     let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(seed.as_bytes(), cli_network());
     let (address, public_key, signature) = xcr_sdk::sign_account_registration(
         &cli_chain(),
