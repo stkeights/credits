@@ -1157,11 +1157,10 @@ fn authority_keys() -> Result<(), String> {
         "xcr-release.authority the placeholder key was treated as pinned",
         !placeholder.is_pinned() && !placeholder.is_threshold() && !placeholder.is_mainnet_ready(),
     )?;
-    let official = ReleaseAuthority::official();
     decision(
         "xcr-release.authority the placeholder hex did not parse back",
-        official.authority_key_hex().is_empty()
-            && ReleaseAuthority::from_hex(&official.classical_pubkey_hex(), "").is_none(),
+        placeholder.authority_key_hex().is_empty()
+            && ReleaseAuthority::from_hex(&placeholder.classical_pubkey_hex(), "").is_none(),
     )?;
     decision(
         "xcr-release.authority garbage hex was accepted",
