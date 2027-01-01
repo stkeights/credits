@@ -700,6 +700,10 @@ fn run_telemetry_loop(
     if worker_layout.node_dir_override().is_some() {
         let mut guard = shared_layout.lock().unwrap_or_else(|p| p.into_inner());
         *guard = worker_layout.clone();
+    } else {
+        // Automatically flush & restart an outdated local background node daemon whenever the user
+        // launches a newer `xcr-console` binary (zero manual Stop -> Start required).
+        let _ = xcr_console_node::upgrade_running_daemon_if_outdated(&worker_layout);
     }
 
     let initial_network = worker_layout.network_name();

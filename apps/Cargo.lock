@@ -4570,7 +4570,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-crypto-simd"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "xcr-crypto",
 ]
@@ -4606,7 +4606,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-durable-fs"
-version = "0.5.9"
+version = "0.5.10"
 
 [[package]]
 name = "xcr-epoch-kernel"
@@ -4623,7 +4623,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-gpu-sys"
-version = "0.5.9"
+version = "0.5.10"
 
 [[package]]
 name = "xcr-http-kit"
@@ -4654,7 +4654,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-ledger-executor"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "xcr-consensus",
  "xcr-contracts",
@@ -4733,11 +4733,11 @@ dependencies = [
 
 [[package]]
 name = "xcr-net-socket"
-version = "0.5.9"
+version = "0.5.10"
 
 [[package]]
 name = "xcr-node"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "xcr-bulletproofs",
  "xcr-codec",
@@ -4766,7 +4766,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-p2p"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -4795,7 +4795,7 @@ source = "git+https://github.com/stkeights/credits-protocol.git?rev=4c2076ebaede
 
 [[package]]
 name = "xcr-release"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "xcr-codec",
  "xcr-crypto",
@@ -4805,7 +4805,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-sdk"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "xcr-bulletproofs",
  "xcr-codec",
@@ -4826,7 +4826,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-secrets"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -4836,7 +4836,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-self-update"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "xcr-bulletproofs",
  "xcr-consensus",
@@ -4926,7 +4926,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-wal-store"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "xcr-codec",
  "xcr-contracts",
@@ -4939,7 +4939,7 @@ dependencies = [
 
 [[package]]
 name = "xcr-wallet"
-version = "0.5.9"
+version = "0.5.10"
 dependencies = [
  "xcr-bulletproofs",
  "xcr-consensus",

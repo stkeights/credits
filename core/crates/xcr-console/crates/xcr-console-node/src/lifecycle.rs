@@ -34,6 +34,32 @@ pub const NODE_IDENTITY_FILE: &str = "node_identity.bin";
 /// alongside OS termination signals (`[S5-C5]`).
 pub const STOP_REQUEST_FILE: &str = "shutdown.req";
 
+/// Persisted daemon build/version stamp (`<node_dir>/node_version.txt`) used to detect and
+/// automatically restart an outdated local background node when a newer `xcr-console` launches.
+pub const NODE_VERSION_FILE: &str = "node_version.txt";
+
+/// Canonical version + workspace build-number stamp for this `xcr-console` binary.
+pub fn current_node_version_stamp() -> String {
+    format!(
+        "{}+build.{}",
+        env!("CARGO_PKG_VERSION"),
+        include_str!("../../../../../BUILD_NUMBER").trim()
+    )
+}
+
+pub(crate) fn write_node_version_in_dir(data_dir: &Path) {
+    let stamp = format!("{}\n", current_node_version_stamp());
+    let _ =
+        xcr_secrets::write_owner_only_file(&data_dir.join(NODE_VERSION_FILE), stamp.as_bytes());
+}
+
+/// Returns `true` iff `<data_dir>/node_version.txt` matches [`current_node_version_stamp`].
+pub fn running_daemon_matches_current_version(data_dir: &Path) -> bool {
+    fs::read_to_string(data_dir.join(NODE_VERSION_FILE))
+        .ok()
+        .is_some_and(|raw| raw.trim() == current_node_version_stamp())
+}
+
 /// Environment variable passing the active `node.log` path to a detached child so it runs
 /// continuous runtime log rotation (`[S5-C6]`).
 pub(crate) const NODE_LOG_FILE_ENV: &str = "XCR_NODE_LOG_FILE";
@@ -164,6 +190,7 @@ pub(crate) fn clear_own_pid_in_dir(data_dir: &Path) {
         && text.trim().parse::<u32>().ok() == Some(std::process::id())
     {
         let _ = fs::remove_file(&pid_path);
+        let _ = fs::remove_file(data_dir.join(NODE_VERSION_FILE));
     }
 }
 
@@ -764,6 +791,7 @@ pub fn run_at_with_stop_flag(layout: &Layout, stop: Arc<AtomicBool>) -> Result<(
             }
         };
         let stop_guard = CooperativeStopGuard::start(data_dir.clone(), Arc::clone(&stop));
+        write_node_version_in_dir(&data_dir);
 
         println!("xcr-console is running on {}.", prepared.cfg.network_name);
         println!("{}", prepared.reward_line);
@@ -1052,7 +1080,12 @@ pub fn start_detached_at(layout: &Layout, exe: &Path) -> Result<u32, String> {
     let active_dir = layout.node_dir();
     verify_existing_node_identity(&active_dir)?;
     if let Some(pid) = live_pid(layout) {
-        return Ok(pid);
+        if running_daemon_matches_current_version(&active_dir) {
+            return Ok(pid);
+        }
+        // A background daemon from an older build is still running: flush & stop it cleanly so
+        // the newly launched `xcr-console` binary upgrades it automatically without manual Stop/Start.
+        let _ = stop_node_in_dir(&active_dir)?;
     }
 
     // Across the 2027-01-01 Mainnet cutover, if an older/in-flight Testnet daemon is still running
@@ -1123,7 +1156,39 @@ pub fn start_detached_at(layout: &Layout, exe: &Path) -> Result<u32, String> {
             ));
         }
     }
+    write_node_version_in_dir(&active_dir);
     Ok(pid)
+}
+
+/// Automatically upgrades an already-running local background node daemon (or lingering pre-cutover
+/// Testnet daemon) when a newer `xcr-console` binary launches, flushing `credit.wal` cleanly and
+/// restarting the daemon on [`std::env::current_exe`] without requiring manual Stop -> Start.
+///
+/// Strictly no-ops when:
+/// - `layout.node_dir_override().is_some()` (never touches external `systemd` / cloud seed dirs),
+/// - the current executable is not `xcr-console` (e.g. unit test runners),
+/// - no local daemon is running, or
+/// - the running daemon already matches [`current_node_version_stamp`].
+pub fn upgrade_running_daemon_if_outdated(layout: &Layout) -> Option<Result<u32, String>> {
+    if layout.node_dir_override().is_some() {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let stem = exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)?;
+    if stem != "xcr-console" {
+        return None;
+    }
+    let active_dir = layout.node_dir();
+    let needs_upgrade = (live_pid(layout).is_some()
+        && !running_daemon_matches_current_version(&active_dir))
+        || detect_cutover_testnet_daemon(layout).is_some();
+    if !needs_upgrade {
+        return None;
+    }
+    Some(start_detached_at(layout, &exe))
 }
 
 fn resolve_node_exe(exe: &Path) -> PathBuf {
