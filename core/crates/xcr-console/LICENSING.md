@@ -1,8 +1,8 @@
-<p align="center"><img src="https://raw.githubusercontent.com/xcr-org/.github/main/assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
+<p align="center"><img src="../../assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
 
 # Licensing
 
-Everything in this repository (`xcr-org/xcr-console`) is free and open-source software, licensed under the
+Everything in this directory (`core/crates/xcr-console/` in [`stkeights/credits`](https://github.com/stkeights/credits)) is free and open-source software, licensed under the
 [Apache License, Version 2.0](LICENSE) (`Apache-2.0`).
 
 - **Copyright and patent grants (Sections 2 and 3):** Anyone, including individuals, wallets,
@@ -20,14 +20,13 @@ Everything in this repository (`xcr-org/xcr-console`) is free and open-source so
 
 ## Third-party code
 
-This repository compiles with **zero third-party Rust crates**. `Cargo.lock` contains **33 packages
-total**, all licensed under `Apache-2.0`:
+This workspace compiles with **zero third-party Rust crates**. `Cargo.lock` contains only
+`Apache-2.0` packages:
 
 - **6 console workspace crates:** `xcr-console-sys`, `xcr-console-render`, `xcr-console-node`,
   `xcr-console-wallet`, `xcr-console-ui`, and `xcr-console`.
-- **14 pinned rules crates** from [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol).
-- **13 pinned runtime/wallet crates** from [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core)
-  (out of 18 workspace crates in `xcr-core`).
+- **14 pinned rules crates** from [`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol).
+- **Runtime/wallet crates** from `core/crates/*` inside `stkeights/credits` (25 workspace crates in `core/Cargo.toml`, including the 6 console crates and `xcr-operator-keys`).
 
 `unsafe_code = "forbid"` is enforced in 5 of the 6 console crates and isolated solely to
 `xcr-console-sys` (Win32 `kernel32`/`user32` console/process/clipboard FFI and POSIX

@@ -1,8 +1,8 @@
-<p align="center"><img src="https://raw.githubusercontent.com/xcr-org/.github/main/assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
+<p align="center"><img src="../../assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
 
 # Licensing
 
-Everything in this repository (`xcr-org/xcr-keys`) is free and open-source software, licensed under the
+Everything in this directory (`core/crates/xcr-keys/` in [`stkeights/credits`](https://github.com/stkeights/credits)) is free and open-source software, licensed under the
 [Apache License, Version 2.0](LICENSE) (`Apache-2.0`).
 
 - **Copyright and patent grants (Sections 2 and 3):** Anyone, including individuals, wallets,
@@ -20,8 +20,8 @@ Everything in this repository (`xcr-org/xcr-keys`) is free and open-source softw
 
 ## Third-party code
 
-This repository compiles with **zero third-party Rust crates** (`deny.toml` forbids all crates.io
-registries and all non-`xcr-org` Git sources). `Cargo.lock` contains only the workspace crate
+This workspace compiles with **zero third-party Rust crates** (`deny.toml` forbids all crates.io
+registries and all non-`stkeights` Git sources). `Cargo.lock` contains only the workspace crate
 `xcr-operator-keys` and first-party crates from
-[`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) and
-[`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core), all licensed under `Apache-2.0`.
+[`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol) and
+[`stkeights/credits`](https://github.com/stkeights/credits), all licensed under `Apache-2.0`.
