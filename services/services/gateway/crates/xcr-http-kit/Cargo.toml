@@ -1,0 +1,20 @@
+[package]
+name = "xcr-http-kit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Zero-dependency HTTP/1.1 framing, dual-surface listeners, origin/CSRF guards, operator login, and JSON-RPC 2.0 handler for Credits (XCR)."
+
+[dependencies]
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
+
+[lints]
+workspace = true

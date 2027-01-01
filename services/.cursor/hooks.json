@@ -1,0 +1,25 @@
+{
+  "hooks": {
+    "afterFileEdit": [
+      {
+        "command": "interlinked hook --runtime cursor --event post-tool"
+      }
+    ],
+    "beforeShellExecution": [
+      {
+        "command": "interlinked hook --runtime cursor --event pre-tool"
+      }
+    ],
+    "sessionStart": [
+      {
+        "command": "interlinked hook --runtime cursor --event session-start"
+      }
+    ],
+    "stop": [
+      {
+        "command": "interlinked hook --runtime cursor --event stop"
+      }
+    ]
+  },
+  "version": 1
+}
