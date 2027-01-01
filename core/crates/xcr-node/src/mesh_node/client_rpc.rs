@@ -264,7 +264,7 @@ impl NodeState {
                         epoch: self.consensus.active_epoch,
                         circulating_supply: self.durability.ledger.circulating_supply,
                         total_burned: self.durability.ledger.total_burned,
-                        finalized_tx_count: self.durability.ledger.finalized_txs.len() as u64,
+                        finalized_tx_count: self.total_finalized_tx_count(),
                         state_root: self.durability.ledger.state_merkle_root(),
                         validator_address: self.identity.local_address,
                     };
@@ -694,7 +694,7 @@ impl NodeState {
                 epoch: self.consensus.active_epoch,
                 circulating_supply: self.durability.ledger.circulating_supply,
                 total_burned: self.durability.ledger.total_burned,
-                finalized_tx_count: self.durability.ledger.finalized_txs.len() as u64,
+                finalized_tx_count: self.total_finalized_tx_count(),
                 state_root: self.durability.ledger.state_merkle_root(),
                 validator_address: self.identity.local_address,
                 connected_peers: peers_heard_within(&self.peers.sessions, PEER_ONLINE_WINDOW),
@@ -704,6 +704,14 @@ impl NodeState {
             let _ = self.send_rpc_reply_budgeted(src, &resp);
         }
         Ok(Flow::Continue)
+    }
+
+    /// Total finalized transactions reflected in canonical ledger state: fast-path payments in
+    /// `finalized_txs` plus nullifier-tracked contract/vault/shielded transactions in
+    /// `spent_nullifiers` (`DA-P3-3` keeps the two sets disjoint for standard payments & contracts).
+    pub(super) fn total_finalized_tx_count(&self) -> u64 {
+        (self.durability.ledger.finalized_txs.len() as u64)
+            .saturating_add(self.durability.ledger.spent_nullifiers.len() as u64)
     }
 
     /// Peers on this network and run (they said `Hello`), most recently heard first: the ones in
