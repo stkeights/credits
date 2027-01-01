@@ -54,6 +54,11 @@ pub(crate) const PALETTE_COMMANDS: &[(&str, &str, &str)] = &[
         "b",
         "[b] Toggle Hide-Balance Privacy Mask",
     ),
+    (
+        "Privacy & Vault",
+        "a",
+        "[a] Toggle Ambient Background Animation (On / Off)",
+    ),
     // Custody & Security
     (
         "Custody & Security",
