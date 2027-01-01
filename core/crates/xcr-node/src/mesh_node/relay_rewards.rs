@@ -404,6 +404,10 @@ impl RelayBook {
                         self.latest_root_by_relay.remove(&victim_key.0);
                     }
                 }
+                // Allow explicitly seal-referenced bundles from verified committee proposals to
+                // coexist across rounds even when `MAX_BUNDLES_PER_RELAY` slots are already
+                // occupied by earlier seal-referenced roots (still bounded by `MAX_BUNDLES_PER_EPOCH`).
+                None if is_seal_referenced => {}
                 _ => return Ok(None),
             }
         }
@@ -793,23 +797,31 @@ impl NodeState {
         {
             return Ok(Flow::Continue);
         }
-        // Drop duplicate/already-relayed bundles BEFORE consuming the shared per-peer request
-        // budget so an unpatched peer flooding duplicate bundles cannot starve its own `SealVote`s.
+        // Drop duplicate/already-relayed non-seal bundles BEFORE consuming the shared per-peer
+        // request budget so an unpatched peer flooding duplicate bundles cannot starve its own
+        // `SealVote`s. Always admit missing bundles explicitly referenced by an active seal
+        // proposal even if they were previously seen/evicted or the peer's request budget is busy.
         let fast_root = compute_receipt_root(epoch, relay_node, &receipts);
+        let is_seal_ref = self
+            .consensus
+            .relay_book
+            .seal_referenced_roots
+            .contains(&(relay_node, fast_root));
         if self
             .consensus
             .relay_book
             .bundles_by_root
             .contains_key(&(relay_node, fast_root))
-            || self
-                .consensus
-                .relay_book
-                .relayed_roots
-                .contains(&(relay_node, fast_root))
+            || (!is_seal_ref
+                && self
+                    .consensus
+                    .relay_book
+                    .relayed_roots
+                    .contains(&(relay_node, fast_root)))
         {
             return Ok(Flow::Continue);
         }
-        if !self.peers.p2p_request_budget.allow_request(src, now) {
+        if !is_seal_ref && !self.peers.p2p_request_budget.allow_request(src, now) {
             return Ok(Flow::Continue);
         }
         let bundles = self.receiver_bundles_for_receipts(&receipts);
@@ -899,6 +911,11 @@ impl NodeState {
         if to_send.is_empty() {
             return Ok(Flow::Continue);
         }
+        let is_seal_bundle_reply = self
+            .consensus
+            .relay_book
+            .seal_bundles
+            .contains_key(&(epoch, receipt_bundle_digest));
         let mut sent_receivers = BTreeSet::new();
         for (_, receipts) in &to_send {
             for r in receipts {
@@ -909,7 +926,7 @@ impl NodeState {
                     if !self.peers.p2p_request_budget.allow_response_bytes(
                         src,
                         msg.encoded_size_hint(),
-                        false,
+                        is_seal_bundle_reply,
                         now,
                     ) {
                         return Ok(Flow::Continue);
@@ -932,7 +949,7 @@ impl NodeState {
             if !self.peers.p2p_request_budget.allow_response_bytes(
                 src,
                 msg.encoded_size_hint(),
-                false,
+                is_seal_bundle_reply,
                 now,
             ) {
                 break;

@@ -481,6 +481,12 @@ impl NodeState {
             {
                 let commitments = verified.dag.edge_relay_commitments();
                 if !commitments.is_empty() {
+                    // Mark commitments referenced by this verified committee proposer's seal BEFORE
+                    // checking/requesting missing bundles so incoming `RelayReceiptBundle` replies
+                    // are admitted and protected from `MAX_BUNDLES_PER_RELAY` eviction.
+                    self.consensus
+                        .relay_book
+                        .mark_seal_referenced(&commitments);
                     self.retry_pending_relay_bundles();
                     if self
                         .consensus
@@ -488,10 +494,12 @@ impl NodeState {
                         .collect_receipts_for_commitments(&commitments)
                         .is_none()
                     {
+                        // Broadcast to peers (cooldown-gated) rather than asking only `src`, which
+                        // may be a relayer that does not hold the proposer's `seal_bundles` cache.
                         self.request_missing_relay_receipts(
                             proposal.epoch,
                             relay_ref.receipt_bundle_digest,
-                            Some(src),
+                            None,
                         );
                         if let Some(state) = self.consensus.seal.round.as_mut()
                             && state.deferred_proposals.len()
