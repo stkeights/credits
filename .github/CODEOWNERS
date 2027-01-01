@@ -1,1 +1,7 @@
+# Require repository owner approval for all changes, with explicit coverage on
+# frozen protocol pins, workspace manifests, claim guards, and release workflows.
 * @stkeights
+**/Cargo.toml @stkeights
+**/Cargo.lock @stkeights
+core/crates/xcr-claims/tests/workspace.rs @stkeights
+.github/workflows/** @stkeights

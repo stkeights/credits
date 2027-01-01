@@ -68,6 +68,100 @@ fn members() -> Vec<String> {
         .collect()
 }
 
+/// Proves the Frozen Mainnet Protocol Invariant at the dependency boundary: every `Cargo.toml`
+/// and `Cargo.lock` across `core/`, `services/`, and `apps/` MUST pin `credits-protocol` strictly
+/// to the archived Epoch-0 commit SHA (`4c2076ebaedefb42be81a5787fe04856dcb5307e`), never a
+/// moving branch, tag, fork, or different commit.
+#[test]
+fn frozen_mainnet_protocol_pin_is_immutable_across_all_workspaces() {
+    const FROZEN_REPO: &str = "https://github.com/stkeights/credits-protocol.git";
+    const FROZEN_REV: &str = "4c2076ebaedefb42be81a5787fe04856dcb5307e";
+    let expected_lock_source =
+        format!("source = \"git+{FROZEN_REPO}?rev={FROZEN_REV}#{FROZEN_REV}\"");
+
+    let repo_root = root().join("..");
+    let lock_files = [
+        root().join("Cargo.lock"),
+        repo_root.join("services/Cargo.lock"),
+        repo_root.join("apps/Cargo.lock"),
+    ];
+    let mut lock_matches = 0usize;
+    for lock_path in lock_files {
+        if !lock_path.exists() {
+            continue;
+        }
+        let text = read_text(&lock_path);
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("source = \"git+") && trimmed.contains("protocol") {
+                assert_eq!(
+                    trimmed,
+                    expected_lock_source,
+                    "{}:{} drifted from frozen Mainnet credits-protocol rev {FROZEN_REV}",
+                    lock_path.display(),
+                    idx + 1
+                );
+                lock_matches += 1;
+            }
+        }
+    }
+    assert!(
+        lock_matches >= 14,
+        "expected >= 14 pinned credits-protocol entries across Cargo.lock files, found {lock_matches}"
+    );
+
+    fn scan_manifests(dir: &Path, count: &mut usize) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if path.is_dir() {
+                if matches!(
+                    name.to_str(),
+                    Some("target" | ".git" | "node_modules" | "fuzz")
+                ) {
+                    continue;
+                }
+                scan_manifests(&path, count);
+            } else if name == "Cargo.toml" {
+                let text = read_text(&path);
+                for (idx, line) in text.lines().enumerate() {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with('#') {
+                        continue;
+                    }
+                    if trimmed.contains("credits-protocol") {
+                        assert!(
+                            trimmed.contains(FROZEN_REPO)
+                                && trimmed.contains(&format!("rev = \"{FROZEN_REV}\""))
+                                && !trimmed.contains("branch =")
+                                && !trimmed.contains("tag ="),
+                            "{}:{} must pin {FROZEN_REPO} at exact rev {FROZEN_REV}: {trimmed}",
+                            path.display(),
+                            idx + 1
+                        );
+                        *count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut manifest_matches = 0usize;
+    for sub in ["core", "services", "apps"] {
+        let dir = repo_root.join(sub);
+        if dir.is_dir() {
+            scan_manifests(&dir, &mut manifest_matches);
+        }
+    }
+    assert!(
+        manifest_matches >= 7,
+        "expected >= 7 pinned credits-protocol Cargo.toml entries, found {manifest_matches}"
+    );
+}
+
 /// Proves CLAIM-INV-05: `Cargo.lock` lists no third-party crate, and every document that counts
 /// the workspace's crates gives the true number.
 #[test]
