@@ -1,8 +1,8 @@
-<p align="center"><img src="assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
+<p align="center"><img src="core/assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
 
 # Security Policy — Credits (`XCR`)
 
-This is the organisation-wide security policy for all repositories under [`github.com/xcr-org`](https://github.com/xcr-org). For the full technical security model, threat mitigations, `unsafe` code boundaries, and verification commands, read [**`docs/SECURITY.md`**](docs/SECURITY.md) and the concise auditor protocol reference [**`docs/PROTOCOL_SPEC.md`**](docs/PROTOCOL_SPEC.md).
+This is the security policy for the [`stkeights/credits`](https://github.com/stkeights/credits) monorepo. For the full technical security model, threat mitigations, `unsafe` code boundaries, and verification commands, read [**`docs/SECURITY.md`**](docs/SECURITY.md) and the concise auditor protocol reference [**`docs/PROTOCOL_SPEC.md`**](docs/PROTOCOL_SPEC.md).
 
 ## Reporting a Vulnerability
 

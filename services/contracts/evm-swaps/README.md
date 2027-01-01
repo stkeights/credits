@@ -7,7 +7,7 @@ Standalone Solidity atomic-swap contract ([`CreditAtomicSwap.sol`](CreditAtomicS
 - **Pull-withdrawal griefing defense:** Direct push failures during `claim` or `refund` (e.g., USDC/USDT address blacklisting or reverting ETH receiver contracts) settle cleanly into `claimableTokens[token][beneficiary]` for withdrawal via `withdrawClaimable`.
 - **Token, returndata-bomb, and callback safety:** Single reentrancy lock across all state-changing entrypoints, exact-amount receipt verification (rejecting fee-on-transfer and bonus tokens), bounded 32-byte inline-assembly returndata copies across `_tryPay`, `_safeTransfer`, `_safeTransferFrom`, and `_balanceOf` (preventing return-data and revert-data memory bombs on both `claim`/`refund` and `withdrawClaimable`), and support for non-returning ERC-20 tokens (USDT).
 
-> **Audit status:** `CreditAtomicSwap.sol` is unaudited and undeployed until an independent third-party Solidity audit completes, and the project has deployed it on no chain. Review the expiry gap and finality rules in [`CreditAtomicSwap.sol`](CreditAtomicSwap.sol) and [`BITCOIN_ETHEREUM_XRP.md`](https://github.com/xcr-org/.github/blob/main/docs/BITCOIN_ETHEREUM_XRP.md) (§5) before use.
+> **Audit status:** `CreditAtomicSwap.sol` is unaudited and undeployed until an independent third-party Solidity audit completes, and the project has deployed it on no chain. Review the expiry gap and finality rules in [`CreditAtomicSwap.sol`](CreditAtomicSwap.sol) and [`BITCOIN_ETHEREUM_XRP.md`](../../../docs/BITCOIN_ETHEREUM_XRP.md) (§5) before use.
 
 ## Verification & Tests
 
@@ -51,11 +51,8 @@ slither CreditAtomicSwap.sol \
 
 ## Related repositories
 
-- [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) — Sealed consensus, cryptography, zero-knowledge, STARK, PoNC and wire-protocol crates
-- [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) — Runtime node (`xcr-node`), CLI wallet (`xcr-cli`), and wallet SDK (`xcr-sdk`)
-- [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway) — Headless merchant POS, HTTP 402, MCP, and payment-relay workspace
-- [`xcr-org/xcr-web-wallet`](https://github.com/xcr-org/xcr-web-wallet) — Loopback browser wallet and standalone practice-chain UI
-- [`xcr-org/xcr-explorer`](https://github.com/xcr-org/xcr-explorer) — Keyless public network explorer and snapshotter
+- [`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol) — Sealed consensus, cryptography, zero-knowledge, STARK, PoNC and wire-protocol crates
+- [`stkeights/credits`](https://github.com/stkeights/credits) — Unified Credits monorepo (`core/`, `services/`, `apps/`, and `docs/`)
 
 ## Licence
 

@@ -11,7 +11,7 @@ Loopback-only, zero-CDN HTML/CSS/JS **Browser Wallet UI**, `<xcr-micropass>` vis
 
 ## Security & Audit Posture
 
-- **Zero third-party dependencies & hand-rolled cryptography:** `xcr-web-wallet` and its pinned `xcr-org` dependencies contain **zero** `crates.io` crates (`Cargo.lock` is verified in CI by `cargo deny check`). All cryptographic primitives (Argon2id, ChaCha20-Poly1305, BLAKE2s/SHAKE256, X25519, Ed25519/Schnorr, ML-KEM-768, ML-DSA-65, SLH-DSA-256s, WOTS+/FORS, Bulletproofs, and STARKs) are first-party hand-rolled Rust implementations in `xcr-protocol`.
+- **Zero third-party dependencies & hand-rolled cryptography:** `xcr-web-wallet` and its pinned [`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol) dependencies contain **zero** `crates.io` crates (`Cargo.lock` is verified in CI by `cargo deny check`). All cryptographic primitives (Argon2id, ChaCha20-Poly1305, BLAKE2s/SHAKE256, X25519, Ed25519/Schnorr, ML-KEM-768, ML-DSA-65, SLH-DSA-256s, WOTS+/FORS, Bulletproofs, and STARKs) are first-party hand-rolled Rust implementations in `credits-protocol`.
 - **Pre-mainnet audit status:** Prior to Mainnet genesis (`2027-01-01T00:00:00Z`), the workspace undergoes continuous internal security hardening, differential testing, fuzzing, and cross-origin browser verification, but has **not yet completed an independent third-party cryptographic audit**. Treat pre-audit software accordingly and avoid custodying funds you cannot afford to lose until independent external audit reports are published.
 
 ## Crate layout
@@ -59,11 +59,8 @@ xcr-web-wallet --wallet-http 127.0.0.1:8080 --open
 
 ## Related repositories
 
-- [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) — Consensus, cryptography, zero-knowledge, STARK, PoNC, and wire-protocol crates
-- [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) — Runtime node (`xcr-node`), CLI (`xcr-cli`), and wallet SDK (`xcr-sdk`)
-- [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway) — Headless merchant POS, HTTP 402, MCP, and payment-relay workspace (`xcr-http-kit`, `xcr-tx-broadcaster`, `xcr-merchant-pos`, `xcr-http402`, `xcr-gateway`)
-- [`xcr-org/xcr-explorer`](https://github.com/xcr-org/xcr-explorer) — Keyless public network explorer and snapshotter
-- [`xcr-org/xcr-evm-swaps`](https://github.com/xcr-org/xcr-evm-swaps) — Ownerless Solidity SHA-256 HTLC atomic-swap contract
+- [`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol) — Consensus, cryptography, zero-knowledge, STARK, PoNC, and wire-protocol crates
+- [`stkeights/credits`](https://github.com/stkeights/credits) — Unified Credits monorepo (`core/`, `services/`, `apps/`, and `docs/`)
 
 ## Licence
 

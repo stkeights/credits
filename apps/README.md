@@ -1,6 +1,6 @@
-# Credits (`XCR`) Applications (`xcr-apps`)
+# Credits (`XCR`) Applications (`apps/`)
 
-Tier-3 consolidated repository for Credits (`XCR`) multi-platform end-user wallets and shared UI components.
+Workspace in [`stkeights/credits`](https://github.com/stkeights/credits) containing Credits (`XCR`) multi-platform end-user wallets and shared UI components.
 
 ## Repository Layout
 
@@ -38,4 +38,4 @@ cargo build --release -p xcr-desktop
 
 ## Trust Boundary
 
-All consensus, cryptographic, and wire-protocol rules live exclusively in [`xcr-protocol`](https://github.com/xcr-org/xcr-protocol) and runtime/wallet core in [`xcr-core`](https://github.com/xcr-org/xcr-core). Client applications in this repository consume pinned upstream revisions and share `xcr-ui` locally via path dependencies.
+All consensus, cryptographic, and wire-protocol rules live exclusively in [`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol) (pinned by git `rev`). Runtime and wallet crates (`core/crates/*`) and `xcr-ui` (`crates/xcr-ui/crates/*`) are consumed via local path dependencies inside this monorepo.

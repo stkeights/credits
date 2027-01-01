@@ -1,6 +1,6 @@
 # Credits for iPhone and iPad (`ios/`)
 
-iOS Cargo workspace inside [`xcr-org/xcr-mobile`](https://github.com/xcr-org/xcr-mobile).
+iOS Cargo workspace inside [`stkeights/credits`](https://github.com/stkeights/credits) (`apps/apps/mobile/ios/`).
 
 - Platform crate: `crates/xcr-ios` (UIKit, Keychain, AVFoundation)
 - Shared engine: path dependency on `../../../crates/xcr-mobile`

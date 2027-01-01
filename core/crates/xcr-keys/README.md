@@ -1,6 +1,6 @@
 # xcr-keys (`xcr-operator-keys`)
 
-Official repository [`xcr-org/xcr-keys`](https://github.com/xcr-org/xcr-keys) — turns one phrase you remember into a Credits operator key (`crates/xcr-operator-keys`, providing `xcr-operator-keys` plus a `xcr-keys` compatibility alias, with zero third-party Rust crates and `unsafe_code = "forbid"`).
+Located at `core/crates/xcr-keys/` in [`stkeights/credits`](https://github.com/stkeights/credits) — turns one phrase you remember into a Credits operator key (`crates/xcr-operator-keys`, providing `xcr-operator-keys` plus a `xcr-keys` compatibility alias, with zero third-party Rust crates and `unsafe_code = "forbid"`).
 
 The phrase is the only secret. The tool hashes it with SHA-512 and stretches those 64 bytes with Argon2id. Type the phrase. Typing the hash instead hashes it a second time and builds a different key. The hash does not make a short word harder to guess.
 
@@ -12,10 +12,10 @@ Anyone who knows the phrase can rebuild the key. The tool does not write a walle
 
 ## Build
 
-`crates/xcr-operator-keys/Cargo.toml` builds against `xcr-org/xcr-protocol` and `xcr-org/xcr-core`.
+`crates/xcr-operator-keys/Cargo.toml` builds inside the `core/` workspace against [`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol).
 
-```
-cargo build --release
+```bash
+cargo build --manifest-path core/Cargo.toml --release -p xcr-operator-keys
 ```
 
 ## Launch key
@@ -65,7 +65,7 @@ They send that line back. It is the authentication key that goes into the releas
 
 - **Zero third-party dependencies:** `xcr-keys` has zero `crates.io` dependencies (enforced in CI by `cargo deny check` and a `Cargo.lock` source gate) and enforces `#![forbid(unsafe_code)]` across its library and CLI binaries.
 - **First-party zero-dependency cryptography:** Key derivation and signing primitives (SHA-512, Argon2id, Ed25519, Curve25519, and post-quantum release authority keys) are implemented in Credits' first-party zero-dependency `xcr-protocol` / `xcr-crypto` crates. Formal third-party cryptographic and implementation security audits are scheduled prior to Mainnet Genesis (`2027-01-01T00:00:00Z`).
-- **Reporting vulnerabilities (`SECURITY.md`):** Do not open public issues for security vulnerabilities. Report vulnerabilities privately via [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new) following the Credits `SECURITY.md` disclosure policy in `xcr-org/xcr-core`.
+- **Reporting vulnerabilities (`SECURITY.md`):** Do not open public issues for security vulnerabilities. Report vulnerabilities privately via [GitHub Security Advisories](https://github.com/stkeights/credits/security/advisories/new) following the Credits `SECURITY.md` disclosure policy in [`SECURITY.md`](../../../SECURITY.md).
 
 ## Licence
 
