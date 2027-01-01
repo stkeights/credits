@@ -2,7 +2,7 @@
 
 # Credits brand assets
 
-The Credits logo is the **shield mark**. It is a two-layer shield carrying the Credits symbol, the Double-Bar V, in white, on a transparent background. The outer shield runs from `#1888b8` (top) to `#094d8e` (bottom); the inner shield runs the other way, from `#0b5eaa` (top) to `#2090c1` (bottom). The same artwork is the app icon, the favicon and the ticker icon that exchanges and wallets show next to XCR. The rules are in section 2 of the design guide, [`docs/DESIGN.md` in `xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui/blob/main/docs/DESIGN.md).
+The Credits logo is the **shield mark**. It is a two-layer shield carrying the Credits symbol, the Double-Bar V, in white, on a transparent background. The outer shield runs from `#1888b8` (top) to `#094d8e` (bottom); the inner shield runs the other way, from `#0b5eaa` (top) to `#2090c1` (bottom). The same artwork is the app icon, the favicon and the ticker icon that exchanges and wallets show next to XCR. The rules are in section 2 of the design guide, [`apps/crates/xcr-ui/docs/DESIGN.md`](../../../apps/crates/xcr-ui/docs/DESIGN.md).
 
 | File | What it's for |
 |---|---|
@@ -11,7 +11,7 @@ The Credits logo is the **shield mark**. It is a two-layer shield carrying the C
 | `credit-symbol.svg` | The Double-Bar V on its own, for text and one-colour uses (it is the currency symbol, not the logo). Same geometry as in the mark. |
 | `app-icon-ios.svg` | iPhone app icon: full-bleed and opaque, as the App Store requires. iOS rounds the corners. |
 | `app-icon-android-foreground.svg` | Android adaptive-icon foreground (108 dp at 4×). The shield stays inside the 66 dp safe circle. Background layer: solid `#0d2634` (dark teal). |
-| `github-avatar.svg` | The mark on the dark canvas (`#0b1220`), 1024 × 1024: the avatar of the xcr-org GitHub organisation. |
+| `github-avatar.svg` | The mark on the dark canvas (`#0b1220`), 1024 × 1024: the organisation avatar. |
 | `github-social-preview.svg` | The mark on the dark canvas, 1280 × 640: the repository's social preview, shown when a link to it is shared. |
 | `png/` | PNG exports, made by `render/`. |
 | `render/` | A small Rust tool (its own workspace, using `resvg`) that renders the SVGs above to `png/`. |
@@ -28,18 +28,18 @@ The Credits logo is the **shield mark**. It is a two-layer shield carrying the C
 - `app-icon-ios-1024.png` and `app-icon-android-foreground-432.png` for the store builds.
 - `github-avatar-1024.png` and `github-social-preview-1280.png` for GitHub. Neither can be set through the API: upload them in the organisation's and the repository's settings.
 
-The other repositories keep copies of these files. Credits Desktop's window and taskbar icon is a copy of `png/credits-256.png` in [`xcr-org/xcr-ui`](https://github.com/xcr-org/xcr-ui) (`crates/xcr-ui/assets/credits-256.png`). The websites in [`xcr-org/xcr-websites`](https://github.com/xcr-org/xcr-websites) use `web/shared/logo.svg` (a copy of the small mark) as their header logo and favicon. The xcr-credits.org brand page offers the mark, the small mark, the symbol and a selection of the PNGs as downloads.
+Other components keep copies of these files. Credits Desktop's window and taskbar icon is a copy of `png/credits-256.png` in [`apps/crates/xcr-ui/`](../../../apps/crates/xcr-ui/) (`crates/xcr-ui/assets/credits-256.png`). The websites use `web/shared/logo.svg` (a copy of the small mark) as their header logo and favicon. The xcr-credits.org brand page offers the mark, the small mark, the symbol and a selection of the PNGs as downloads.
 
 ## Regenerating the PNGs
 
 After changing an SVG:
 
 ```sh
-cd assets/brand/render
+cd core/assets/brand/render
 cargo run --release
 ```
 
-Then copy the changed files to the repositories that use them: `crates/xcr-ui/assets/` in `xcr-ui`, and `web/shared/logo.svg` and `logo-full.svg` in `xcr-websites`. Finally, rebuild xcr-credits.org (see `web/org/README.md` in `xcr-websites`), which copies the brand kit downloads.
+Then copy the changed files to the directories that use them (`apps/crates/xcr-ui/crates/xcr-ui/assets/` and the website assets). Finally, rebuild xcr-credits.org, which copies the brand kit downloads.
 
 ## Using the mark
 
