@@ -12,12 +12,12 @@
 | [`crates/xcr-http402`](crates/xcr-http402) | `http402_auth.rs`, `reverse_proxy.rs`, `mcp_jsonrpc.rs`, `agent_allowance.rs`, `stream_server.rs`, `stream_client.rs`, `stream_persistence.rs`, `channel_accounting.rs`, `unit_framer.rs`, `micropass.rs` | `HTTP 402 Payment Required` challenges, paid HTTP-402 reverse proxy, metered payment-channel streaming, prompt-injection-guarded `/mcp` AI-agent spending budgets, and `<xcr-micropass>`. |
 | [`crates/xcr-gateway`](crates/xcr-gateway) | `lib.rs`, `headless_gateway.rs`, `headless_session.rs`, `main.rs` | Headless Merchant POS, `HTTP 402`, metered stream, `MCP`, and `--relay` binary and library facade (serves zero HTML browser wallet UI). |
 
-Companion standalone repositories extracted from the former monolith:
-- [`xcr-org/xcr-web-wallet`](https://github.com/xcr-org/xcr-web-wallet) — Loopback-only HTML/CSS/JS browser wallet UI (`xcr-web-wallet`), `<xcr-micropass>` visitor popup, and standalone practice-chain sandbox.
-- [`xcr-org/xcr-explorer`](https://github.com/xcr-org/xcr-explorer) — Keyless read-only public network explorer and `--snapshot` emitter (`xcr-explorer`, zero `xcr-wallet` dependency).
-- [`xcr-org/xcr-evm-swaps`](https://github.com/xcr-org/xcr-evm-swaps) — Immutable, ownerless Solidity SHA-256 HTLC atomic-swap contract (`CreditAtomicSwap.sol`) and in-process EVM test suite.
+Companion components inside [`stkeights/credits`](https://github.com/stkeights/credits):
+- [`apps/apps/web-wallet/`](../../../apps/apps/web-wallet/) — Loopback-only HTML/CSS/JS browser wallet UI (`xcr-web-wallet`), `<xcr-micropass>` visitor popup, and standalone practice-chain sandbox.
+- [`services/services/explorer/`](../explorer/) — Keyless read-only public network explorer and `--snapshot` emitter (`xcr-explorer`, zero `xcr-wallet` dependency).
+- [`services/contracts/evm-swaps/`](../../contracts/evm-swaps/) — Immutable, ownerless Solidity SHA-256 HTLC atomic-swap contract (`CreditAtomicSwap.sol`) and in-process EVM test suite.
 
-The gateway has zero `crates.io` dependencies; its only external dependencies are the pinned protocol crates of [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) and [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core).
+The gateway has zero `crates.io` dependencies; protocol crates are pinned from [`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol) and runtime crates live in `core/crates/*` inside this monorepo.
 
 ## Build
 
@@ -25,8 +25,8 @@ Requires Rust 1.100.0 or later (see `rust-toolchain.toml`):
 
 ```bash
 cargo build --release -p xcr-gateway
-# Or install onto your PATH:
-cargo install --locked --path crates/xcr-gateway
+# Or install onto your PATH (run from services/):
+cargo install --locked --path services/gateway/crates/xcr-gateway
 ```
 
 ## Use
@@ -131,23 +131,18 @@ cargo test --workspace
 
 | Repository | Contents |
 | :--- | :--- |
-| [`xcr-org/xcr-protocol`](https://github.com/xcr-org/xcr-protocol) | Deterministic consensus, cryptography, zero-knowledge, STARK, PoNC, and wire-protocol crates |
-| [`xcr-org/xcr-core`](https://github.com/xcr-org/xcr-core) | Runtime node (`xcr-node`), CLI (`xcr-cli`), wallet SDK (`xcr-sdk`), and release verifier |
-| [`xcr-org/xcr-gateway`](https://github.com/xcr-org/xcr-gateway) (this repository) | Headless HTTP/1.1 & JSON-RPC 2.0 workspace (`xcr-http-kit`, `xcr-tx-broadcaster`, `xcr-merchant-pos`, `xcr-http402`, `xcr-gateway`) |
-| [`xcr-org/xcr-web-wallet`](https://github.com/xcr-org/xcr-web-wallet) | Loopback browser wallet UI (`xcr-web-wallet`), `<xcr-micropass>` popup, and standalone practice-chain sandbox |
-| [`xcr-org/xcr-explorer`](https://github.com/xcr-org/xcr-explorer) | Keyless public network explorer and `--snapshot` emitter (`xcr-explorer`) |
-| [`xcr-org/xcr-evm-swaps`](https://github.com/xcr-org/xcr-evm-swaps) | Ownerless Solidity SHA-256 HTLC atomic-swap contract (`CreditAtomicSwap.sol`) |
-| [`xcr-org/xcr-websites`](https://github.com/xcr-org/xcr-websites) | Credits websites (`xcr-credits.com`, `.org`, `.dev`, `.net`) and documentation generator |
+| [`stkeights/credits-protocol`](https://github.com/stkeights/credits-protocol) | Deterministic consensus, cryptography, zero-knowledge, STARK, PoNC, and wire-protocol crates |
+| [`stkeights/credits`](https://github.com/stkeights/credits) | Unified Credits monorepo (`core/`, `services/`, `apps/`, and `docs/`) |
 
 ## Security & Audit Posture
 
 - **Zero third-party dependencies:** `xcr-gateway` has zero `crates.io` dependencies (enforced in CI via `cargo deny check`) and compiles cleanly against Rust `1.100.0` with `clippy::unwrap_used`, `clippy::expect_used`, and `clippy::panic` denied in production code.
-- **Hand-rolled zero-dependency cryptography:** All cryptographic primitives (ChaCha20-Poly1305 AEAD, SHA-256/SHA-512, HMAC-SHA256, Argon2id, Curve25519, ML-KEM, ML-DSA, SLH-DSA) come from Credits' first-party zero-dependency `xcr-protocol` / `xcr-crypto` crates and local HMAC wrappers. Formal third-party cryptographic and runtime security audits are scheduled prior to Mainnet Genesis (`2027-01-01T00:00:00Z`).
+- **Hand-rolled zero-dependency cryptography:** All cryptographic primitives (ChaCha20-Poly1305 AEAD, SHA-256/SHA-512, HMAC-SHA256, Argon2id, Curve25519, ML-KEM, ML-DSA, SLH-DSA) come from Credits' first-party zero-dependency `credits-protocol` / `xcr-crypto` crates and local HMAC wrappers. Formal third-party cryptographic and runtime security audits are scheduled prior to Mainnet Genesis (`2027-01-01T00:00:00Z`).
 - **`unsafe` isolation:** All four library crates (`xcr-http-kit`, `xcr-tx-broadcaster`, `xcr-merchant-pos`, `xcr-http402`) and `crates/xcr-gateway/src/lib.rs` enforce `#![forbid(unsafe_code)]`. Only the binary-only module `crates/xcr-gateway/src/signal.rs` is permitted scoped `unsafe` FFI to install async-signal-safe OS termination handlers (`sigaction` on Unix, `SetConsoleCtrlHandler` on Windows).
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Report security vulnerabilities privately via [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new) (see `SECURITY.md` in `xcr-org/xcr-core`).
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report security vulnerabilities privately via [GitHub Security Advisories](https://github.com/stkeights/credits/security/advisories/new) (see [`SECURITY.md`](../../../SECURITY.md)).
 
 ## Licence
 
