@@ -1,0 +1,106 @@
+name: Publish Explorer Snapshot
+
+# Periodically samples the trusted seed quorum with keyless `xcr-explorer --snapshot` and
+# publishes the aggregate-only JSON to the `explorer-data` orphan branch at `explorer.json`,
+# which public explorer frontends read from:
+#   https://raw.githubusercontent.com/stkeights/credits/explorer-data/explorer.json
+#
+# Repository variables (optional overrides):
+#   - `XCR_EXPLORER_NETWORK`: `mainnet` (default) or `testnet`
+#   - `XCR_EXPLORER_SEEDS`: trusted seed endpoints (`Name=IP:PORT,...`)
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      network:
+        description: "Network profile to sample (testnet or mainnet)"
+        required: false
+        default: ""
+        type: choice
+        options:
+          - ""
+          - testnet
+          - mainnet
+
+permissions:
+  contents: write
+
+concurrency:
+  group: explorer-snapshot
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  publish-snapshot:
+    name: Sample seeds and publish explorer-data/explorer.json
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "services -> target"
+
+      - name: Fetch locked Cargo dependencies
+        working-directory: services
+        shell: bash
+        run: cargo fetch --locked
+
+      - name: Build and generate network snapshot
+        working-directory: services
+        shell: bash
+        env:
+          INPUT_NETWORK: ${{ inputs.network }}
+          VAR_NETWORK: ${{ vars.XCR_EXPLORER_NETWORK }}
+          VAR_SEEDS: ${{ vars.XCR_EXPLORER_SEEDS }}
+        run: |
+          set -euo pipefail
+          net="${INPUT_NETWORK:-${VAR_NETWORK:-mainnet}}"
+          case "$net" in
+            testnet) net_flag="--testnet" ;;
+            mainnet) net_flag="--mainnet" ;;
+            *) echo "::error::unsupported network '$net' (expected testnet or mainnet)" >&2; exit 1 ;;
+          esac
+          seeds="${VAR_SEEDS:-NYC1-1=167.172.203.11:9501,SYD1-2=170.64.216.240:9501,NYC3-3=167.172.162.134:9501,AMS3-4=104.248.153.45:9501,SGP1-5=178.128.238.106:9501,NYC1-6=142.93.253.204:9501,SFO2-7=157.245.184.19:9501}"
+          args=("$net_flag" "--snapshot" "/tmp/explorer.json" "--seeds" "$seeds")
+          cargo run --release --locked --offline -p xcr-explorer --bin xcr-explorer -- "${args[@]}" > /dev/null
+          python3 -c '
+          import json
+          data = json.load(open("/tmp/explorer.json", encoding="utf-8"))
+          for k in ("generated_unix", "network", "epoch", "circulating_supply", "canonical_state_root"):
+              assert k in data, f"missing required key: {k}"
+          print("Snapshot verified:", data["network"], "online=", data.get("network_online"), "epoch=", data["epoch"])
+          '
+
+      - name: Publish explorer.json to explorer-data orphan branch
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          git -C "$work" init -b explorer-data
+          git -C "$work" config user.name "github-actions[bot]"
+          git -C "$work" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp /tmp/explorer.json "$work/explorer.json"
+          git -C "$work" add explorer.json
+          git -C "$work" commit -m "chore(explorer): publish network snapshot $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          auth_b64="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\r\n')"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_b64}"
+          git -C "$work" remote add origin "https://github.com/${REPO}.git"
+          git -C "$work" push --force origin explorer-data:explorer-data
