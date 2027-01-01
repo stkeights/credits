@@ -785,11 +785,51 @@ fn install_cli_simd_backend() {
     }
 }
 
+/// On Windows, double-clicking `xcr-cli.exe` in File Explorer passes zero arguments and closes
+/// the console window immediately on exit. When attached to an interactive terminal (outside CI),
+/// pause with a helpful prompt — and offer to launch sibling `xcr-console.exe` on Enter.
+#[cfg(windows)]
+fn handle_windows_no_args_launch() -> ! {
+    use std::io::{self, IsTerminal, Write};
+    if io::stdin().is_terminal() && io::stdout().is_terminal() && env::var_os("CI").is_none() {
+        let sibling_console = env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|dir| dir.join("xcr-console.exe")))
+            .filter(|p| p.is_file());
+
+        eprintln!();
+        eprintln!("----------------------------------------------------------------------");
+        eprintln!("Tip: xcr-cli.exe is the command-line tool (run from PowerShell/Terminal).");
+        if let Some(console_exe) = sibling_console {
+            eprint!(
+                "Press Enter to open Credits Console (xcr-console.exe), or type 'q' + Enter to close: "
+            );
+            let _ = io::stderr().flush();
+            let mut line = String::new();
+            if io::stdin().read_line(&mut line).is_ok() && line.trim().is_empty() {
+                if let Ok(status) = process::Command::new(&console_exe).status() {
+                    exit_cli(status.code().unwrap_or(0));
+                }
+            }
+        } else {
+            eprintln!("For the interactive Wallet & Miner app, open xcr-console.exe instead.");
+            eprint!("Press Enter to close...");
+            let _ = io::stderr().flush();
+            let mut line = String::new();
+            let _ = io::stdin().read_line(&mut line);
+        }
+    }
+    exit_cli(2);
+}
+
 fn run_cli_main() {
     install_cli_simd_backend();
     let mut args: Vec<String> = env::args().skip(1).collect();
     let Some(cmd_owned) = args.first().cloned() else {
         print_usage();
+        #[cfg(windows)]
+        handle_windows_no_args_launch();
+        #[cfg(not(windows))]
         exit_cli(2);
     };
     let cmd = cmd_owned.as_str();

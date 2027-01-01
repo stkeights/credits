@@ -580,11 +580,11 @@ fn immutable_root(root: &Path) -> Option<PathBuf> {
         .and_then(|lock| {
             lock.lines().find_map(|l| {
                 let s = l
-                    .strip_prefix("source = \"git+https://github.com/stkeights/credits-protocol.git")
+                    .strip_prefix(
+                        "source = \"git+https://github.com/stkeights/credits-protocol.git",
+                    )
                     .or_else(|| {
-                        l.strip_prefix(
-                            "source = \"git+https://github.com/xcr-org/xcr-protocol.git",
-                        )
+                        l.strip_prefix("source = \"git+https://github.com/xcr-org/xcr-protocol.git")
                     })
                     .or_else(|| {
                         l.strip_prefix(
@@ -632,7 +632,12 @@ fn immutable_root(root: &Path) -> Option<PathBuf> {
             }
         }
     }
-    for dir_name in ["../credits-protocol", "../protocol", "../xcr-protocol", "../xcr-immutable"] {
+    for dir_name in [
+        "../credits-protocol",
+        "../protocol",
+        "../xcr-protocol",
+        "../xcr-immutable",
+    ] {
         let sibling = root.join(dir_name);
         if sibling.join("crates").is_dir() {
             return Some(sibling);
