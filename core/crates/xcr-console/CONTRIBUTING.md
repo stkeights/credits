@@ -1,31 +1,31 @@
-<p align="center"><img src="https://raw.githubusercontent.com/xcr-org/.github/main/assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
+<p align="center"><img src="../../assets/brand/doc-banner.jpg" alt="Credits (XCR) — shield mark over vertical ∀ cryptographic and mathematical streams" width="100%" /></p>
 
 # Contributing to `xcr-console`
 
 Thank you for your interest in Credits. `xcr-console` is the Day-1 unified 40-FPS terminal wallet, compute/node runner, and headless server (`xcr-console peer`), built with zero third-party Rust crates.
 
-Please report security vulnerabilities **privately** through [GitHub Security Advisories](https://github.com/xcr-org/xcr-core/security/advisories/new), never in a public issue or pull request (see [docs/SECURITY.md](https://github.com/xcr-org/.github/blob/main/docs/SECURITY.md) §5 and [docs/GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md) §9).
+Please report security vulnerabilities **privately** through [GitHub Security Advisories](https://github.com/stkeights/credits/security/advisories/new), never in a public issue or pull request (see [docs/SECURITY.md](../../../docs/SECURITY.md) §5 and [docs/GOVERNANCE.md](../../../docs/GOVERNANCE.md) §9).
 
 ## Required reading before making changes
 
 Before editing any file in `xcr-console` (human contributors and AI coding agents alike), read:
 
 - **[`AGENTS.md`](AGENTS.md)** — `xcr-console` headless ABI delegation, boot-watchdog/rollback safety, terminal sanitization, multi-profile layout rules, and verification commands.
-- **[Coding Standards and Hardening (`docs/CODING_STANDARDS_AND_HARDENING.md`)](https://github.com/xcr-org/.github/blob/main/docs/CODING_STANDARDS_AND_HARDENING.md)** — mandatory defensive-Rust, end-to-end wiring, secret hygiene, and cross-platform OS hardening standards.
-- **[Post-Launch Change Boundaries (`docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`)](https://github.com/xcr-org/.github/blob/main/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md)** — read-only `xcr-protocol` boundary rules, `[UPGRADE-ABI-FROZEN]` / `[CUSTODY-STORAGE-FROZEN]` contracts, and release tiers.
+- **[Coding Standards and Hardening (`docs/CODING_STANDARDS_AND_HARDENING.md`)](../../../docs/CODING_STANDARDS_AND_HARDENING.md)** — mandatory defensive-Rust, end-to-end wiring, secret hygiene, and cross-platform OS hardening standards.
+- **[Post-Launch Change Boundaries (`docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`)](../../../docs/POST_LAUNCH_CHANGE_BOUNDARIES.md)** — read-only `xcr-protocol` boundary rules, `[UPGRADE-ABI-FROZEN]` / `[CUSTODY-STORAGE-FROZEN]` contracts, and release tiers.
 
 ## How changes are made
 
-[docs/GOVERNANCE.md](https://github.com/xcr-org/.github/blob/main/docs/GOVERNANCE.md) is the full process, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how `xcr-console` (`crates/`), `xcr-core`, and `xcr-protocol` fit together.
+[docs/GOVERNANCE.md](../../../docs/GOVERNANCE.md) is the full process, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how `xcr-console` (`crates/`), `core/`, and `credits-protocol` fit together.
 
 - **Tier 1 (TUI screens, rendering, local wallet UX)** requires no improvement proposal and no release keys.
-- **Tier 2 / Tier 3 (node runtime in `xcr-core` or consensus rules in `xcr-protocol`)** follows [docs/UPGRADES.md](https://github.com/xcr-org/.github/blob/main/docs/UPGRADES.md) §10 and requires consensus review for rules-layer changes.
-- **Work in a fork and open a pull request against `main`.** Sign every commit (`git config commit.gpgsign true`). Pull requests are rebased or squashed; there are no merge commits.
-- **Review.** Pull requests require green CI, two maintainer approvals, and code-owner review ([.github/CODEOWNERS](.github/CODEOWNERS)) — especially for `xcr-console-sys` (`unsafe` OS bindings), `xcr-console-wallet`, and the install scripts.
+- **Tier 2 / Tier 3 (node runtime in `core/` or consensus rules in `credits-protocol`)** follows [docs/UPGRADES.md](../../../docs/UPGRADES.md) §10 and requires consensus review for rules-layer changes.
+- **Work in a fork and open a pull request against `main`.** Sign every commit (`git config commit.gpgsign true`). Pull requests use regular merge commits (`--no-ff`); do not squash merge.
+- **Review.** Pull requests require green checks, two maintainer approvals, and code-owner review ([.github/CODEOWNERS](.github/CODEOWNERS)) — especially for `xcr-console-sys` (`unsafe` OS bindings), `xcr-console-wallet`, and the install scripts.
 
 ## Commits made with an AI agent
 
-Commits made with an AI agent name the human maintainer as author and credit the agent with a `Co-Authored-By:` trailer. Human-author-only commits are mandatory contributor policy enforced in `xcr-protocol`/`xcr-core` CI and during `xcr-console` PR review (not a standalone job in `xcr-console`'s `ci.yml`).
+Commits made with an AI agent name the human maintainer as author and credit the agent with a `Co-Authored-By:` trailer.
 
 ## Licence of your contribution
 
@@ -37,11 +37,11 @@ Every Rust source file (`.rs`) starts with `// SPDX-License-Identifier: Apache-2
 
 ## Before you open a pull request
 
-Run the same checks that CI runs ([docs/testing.md](docs/testing.md)), with the pinned stable Rust toolchain (`1.100.0` in `rust-toolchain.toml`, required by `xcr-protocol`'s `rust-version = "1.100.0"`):
+Run the same checks that CI runs ([docs/testing.md](docs/testing.md)), with the pinned stable Rust toolchain (`1.100.0` in `rust-toolchain.toml`, required by `credits-protocol`'s `rust-version = "1.100.0"`):
 
 ```sh
 # 1. Confirm Cargo.lock has zero third-party crates and passes deny.toml
-! grep '^source =' Cargo.lock | grep -v 'github.com/xcr-org/'
+! grep '^source =' Cargo.lock | grep -v 'github.com/stkeights/'
 cargo deny check
 
 # 2. Check formatting, Clippy, and all console tests
