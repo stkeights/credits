@@ -2,7 +2,7 @@
 
 # Credits (`XCR` / `∀`) Trademark & Brand Policy
 
-Copyright (c) 2026 Sam Keightley and Credits (`XCR`) Contributors.
+Copyright (c) 2026-2027 Sam Keightley and Credits (`XCR`) Contributors.
 
 The source code in this repository is free and open-source software, licensed under the [**Apache License, Version 2.0**](LICENSE) (`Apache-2.0`). It grants broad rights under copyright and patent law so anyone can audit, verify, compile, modify, and distribute the software.
 
