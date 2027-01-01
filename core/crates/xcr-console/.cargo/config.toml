@@ -1,0 +1,8 @@
+include = [
+    { path = "local-patch.toml", optional = true },
+]
+
+[env]
+# xcr-primitives/build.rs embeds BUILD_NUMBER and the git commit from this
+# workspace root (resolved via XCR_CORE_ROOT).
+XCR_CORE_ROOT = { value = ".", relative = true }

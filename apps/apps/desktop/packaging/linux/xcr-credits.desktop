@@ -1,0 +1,54 @@
+## ============================================================================================== ##
+##                          ..::-----::..                                                         ##
+##                    ..::--=============--::..                     CREDITS (XCR)                 ##
+##              ..::--=========================--::..               ----------------------------- ##
+##        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  ##
+##  ..::--==================-------------==================--::..                                 ##
+## :==================-------------------------==================:  INTEGRITY                     ##
+## :==============---------------------------------==============:  INNOVATION                    ##
+## :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           ##
+## :=========--------###---------------------###--------=========:                                ##
+## :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      ##
+## :=========--------#####-----------------#####--------=========:  Apache-2.0                    ##
+## :=================#####=================#####=================:  Copyright (c) 2026 Credits    ##
+## :---------======###############################======---------:                                ##
+## :---------======###############################======---------:  ----------------------------- ##
+## :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci ##
+## :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy ##
+##  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe ##
+##  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs ##
+##  :----------=============######+######=============----------:   xgdo xgfu                     ##
+##   :----------=============###########=============----------:    ----------------------------- ##
+##    :----------=============#########=============----------:                                   ##
+##     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  ##
+##      :-----------============#####============-----------:                                     ##
+##        :-----------===========###===========-----------:                                       ##
+##         :------------==========#==========------------:                                        ##
+##           :-------------===============-------------:                                          ##
+##             ::---------------=====---------------::                                            ##
+##                ::-------------------------------::                                             ##
+##                   ::-------------------------::                                                ##
+##                       :::---------------:::                                                    ##
+##                            :::::::::::                                                         ##
+## ============================================================================================== ##
+
+# Credits Desktop's desktop entry for Linux: Credits in the applications menu, and `xcr:`
+# payment links (the website's "Open in Credits", links in emails and chats) opened by it.
+# The system runs `xcr-desktop <link>`; if Credits is already open, the link goes to its window.
+#
+# scripts/install-desktop.sh writes this same entry to
+# ~/.local/share/applications/xcr-credits.desktop with Exec naming the installed file, and
+# makes Credits the handler for x-scheme-handler/xcr (xdg-mime). A package can install this file
+# as it is, with xcr-desktop on PATH. A test in the app checks the two stay the same.
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Credits
+GenericName=Wallet
+Comment=Wallet, exchange and node for Credits (XCR)
+Exec=xcr-desktop %u
+Terminal=false
+Categories=Office;Finance;
+Keywords=XCR;Credits;wallet;pay;
+MimeType=x-scheme-handler/xcr;
+StartupNotify=true

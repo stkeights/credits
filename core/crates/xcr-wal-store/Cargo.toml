@@ -1,0 +1,24 @@
+[package]
+name = "xcr-wal-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Crash-safe append-only Write-Ahead Log (WAL), torn-write recovery, and state Merkle store."
+
+[dependencies]
+xcr-primitives = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-codec = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-contracts = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-durable-fs = { path = "../xcr-durable-fs" }
+xcr-secrets = { path = "../xcr-secrets" }
+xcr-state = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+
+[dev-dependencies]
+xcr-state = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e", features = ["samples"] }
+
+[lints]
+workspace = true

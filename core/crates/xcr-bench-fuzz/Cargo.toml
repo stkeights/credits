@@ -1,0 +1,26 @@
+[package]
+name = "xcr-bench-fuzz"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Stage-3 adversarial wire/crypto fuzzers, 33% Byzantine attacker simulations, and TPS benchmarks."
+
+[dependencies]
+xcr-primitives = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-codec = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e", features = ["release-suite"] }
+xcr-ponc = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-bulletproofs = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-stark = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-stark-circuits = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-contracts = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-state = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-consensus = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-wire-protocol = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e", features = ["release-suite"] }
+xcr-p2p = { path = "../xcr-p2p" }
+
+[lints]
+workspace = true

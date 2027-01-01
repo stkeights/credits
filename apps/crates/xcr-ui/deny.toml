@@ -1,0 +1,95 @@
+# Supply-chain policy for `cargo deny check advisories bans licenses sources` (run by CI).
+#
+# Licences for the phone apps are also audited in apps/mobile (`tests/licence_notices.rs`).
+
+[graph]
+# Every target the crates build for (desktop + mobile) and every feature.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-linux-android",
+    "aarch64-apple-ios",
+]
+all-features = true
+
+[advisories]
+version = 2
+# A crate version withdrawn by its author is treated like an advisory.
+yanked = "deny"
+# Treat unmaintained crates anywhere in the graph as failures so any new unmaintained
+# dependency fails CI; explicit upstream egui/wgpu/accesskit transitive ignores are listed below.
+unmaintained = "all"
+# RustSec advisories that are accepted, each with the reason it does not apply. Keep it short,
+# and remove an entry as soon as an upgrade makes it unnecessary.
+ignore = [
+    # quick-xml 0.30 (fixed in 0.41) is only reached through zbus_xml, used by the Linux
+    # screen-reader bridge (accesskit_unix -> atspi -> zbus-lockstep) that egui-winit's
+    # `accesskit` feature and eframe pull in as dev-dependencies for the tests and the gallery
+    # example. It is in no phone build and in no shipped binary, and it only reads the D-Bus
+    # interface files bundled with atspi, never text from outside. The fix needs the egui 0.31
+    # stack to move to a newer accesskit.
+    { id = "RUSTSEC-2026-0194", reason = "dev-only: parses bundled D-Bus XML for the Linux accessibility bridge; never untrusted input" },
+    { id = "RUSTSEC-2026-0195", reason = "dev-only: parses bundled D-Bus XML for the Linux accessibility bridge; never untrusted input" },
+    # Upstream egui 0.31 / wgpu 24 / accesskit unmaintained transitive dependencies.
+    # Remove each entry as soon as the upstream GUI stack upgrades past it.
+    { id = "RUSTSEC-2024-0436", reason = "dev-only: paste 1.0.15 proc-macro via accesskit_windows & wgpu-hal/metal; blocked on upstream egui/wgpu" },
+    { id = "RUSTSEC-2026-0192", reason = "upstream egui 0.31: ttf-parser 0.25.1 via epaint -> ab_glyph; parses only bundled app fonts, never untrusted input" },
+    { id = "RUSTSEC-2026-0370", reason = "dev-only: zvariant 4.2.0 via Linux accesskit_unix -> atspi -> zbus 4.4; blocked on upstream egui/accesskit" },
+    { id = "RUSTSEC-2026-0371", reason = "dev-only: zbus_names 3.0.0 via Linux accesskit_unix -> atspi -> zbus 4.4; blocked on upstream egui/accesskit" },
+    { id = "RUSTSEC-2026-0372", reason = "dev-only: zvariant_derive 4.2.0 via Linux accesskit_unix -> atspi -> zbus 4.4; blocked on upstream egui/accesskit" },
+]
+
+[licenses]
+version = 2
+# Standard permissive licences present in the GUI and multichain dependency tree.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "Unlicense",
+    "OFL-1.1",
+]
+confidence-threshold = 0.8
+# egui 0.31 pulls epaint_default_fonts which bundles Ubuntu Mono under Ubuntu-font-1.0.
+exceptions = [
+    { allow = ["Ubuntu-font-1.0"], crate = "epaint_default_fonts" },
+]
+
+[bans]
+# The GUI stack (egui, wgpu, winit) pulls several versions of small crates; that is noise,
+# not risk.
+multiple-versions = "allow"
+# A requirement of `*` accepts whatever a registry serves next, so it is refused. The only
+# dependencies without a version are this organisation's own repositories, pinned by git tag
+# (`[sources]` below limits where those may come from); `allow-wildcard-paths` lets them
+# through because the crates here are `publish = false`.
+wildcards = "deny"
+allow-wildcard-paths = true
+# Ban duplicate C/asm TLS stacks, platform TLS wrappers, and legacy/vulnerable crypto crates.
+deny = [
+    { crate = "openssl", reason = "use rustls with the ring crypto provider" },
+    { crate = "openssl-sys", reason = "use rustls with the ring crypto provider" },
+    { crate = "native-tls", reason = "use rustls with the ring crypto provider" },
+    { crate = "aws-lc-rs", reason = "use single ring crypto provider to avoid dual C/asm TLS stack and cmake" },
+    { crate = "aws-lc-sys", reason = "use single ring crypto provider to avoid dual C/asm TLS stack and cmake" },
+    { crate = "rust-crypto", reason = "unmaintained legacy crypto crate" },
+    { crate = "rsa", reason = "vulnerable to timing side channels (Marvin attack); not needed by xcr-ui/xcr-multichain" },
+]
+
+[sources]
+# Code may come from crates.io and from this organisation's own repositories, nowhere else.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[sources.allow-org]
+github = ["stkeights"]

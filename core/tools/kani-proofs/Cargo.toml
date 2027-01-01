@@ -1,0 +1,29 @@
+[package]
+name = "xcr-kani-proofs"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Standalone Kani bounded model checking harnesses and exhaustive bounded unit proofs for pure xcr-protocol consensus, math, field, storage, and constant-time primitives."
+
+# Isolated standalone workspace so this verification crate never joins xcr-core/Cargo.lock.
+[workspace]
+
+[dependencies]
+xcr-primitives = { path = "../../../xcr-protocol/crates/primitives/xcr-primitives" }
+xcr-codec = { path = "../../../xcr-protocol/crates/messages/xcr-codec" }
+xcr-crypto = { path = "../../../xcr-protocol/crates/crypto/xcr-crypto" }
+xcr-stark = { path = "../../../xcr-protocol/crates/proofs/xcr-stark" }
+xcr-ponc = { path = "../../../xcr-protocol/crates/consensus/xcr-ponc" }
+xcr-consensus = { path = "../../../xcr-protocol/crates/consensus/xcr-consensus" }
+xcr-epoch-kernel = { path = "../../../xcr-protocol/crates/consensus/xcr-epoch-kernel" }
+xcr-state = { path = "../../../xcr-protocol/crates/ledger/xcr-state" }
+xcr-contracts = { path = "../../../xcr-protocol/crates/contracts/xcr-contracts" }
+xcr-state-transition = { path = "../../../xcr-protocol/crates/contracts/xcr-state-transition" }
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[profile.dev]
+opt-level = 2

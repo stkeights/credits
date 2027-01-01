@@ -1,0 +1,29 @@
+[package]
+name = "xcr-self-update"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "The node's update daemon: the release swarm, the executable swap, and the rollback."
+
+[dependencies]
+xcr-primitives = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-consensus = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-durable-fs = { path = "../xcr-durable-fs" }
+xcr-p2p = { path = "../xcr-p2p" }
+xcr-epoch-kernel = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-ponc = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-release = { path = "../xcr-release" }
+xcr-secrets = { path = "../xcr-secrets" }
+xcr-wal-store = { path = "../xcr-wal-store" }
+xcr-wire-protocol = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-bulletproofs = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+
+[dev-dependencies]
+xcr-sdk = { path = "../xcr-sdk" }
+
+[lints]
+workspace = true

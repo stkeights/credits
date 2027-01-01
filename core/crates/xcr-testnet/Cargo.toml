@@ -1,0 +1,39 @@
+[package]
+name = "xcr-testnet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Network tests for Credits (XCR): a private network of real node processes on one machine, with a relay that adds latency, loss and partitions (docs/TESTING.md Â§3 and Â§4)."
+
+[[bin]]
+name = "xcr-testnet-node"
+path = "src/bin/xcr-testnet-node.rs"
+
+[dependencies]
+xcr-primitives = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-consensus = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-contracts = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-wire-protocol = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-state = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-gpu-sys = { path = "../xcr-gpu-sys" }
+xcr-net-socket = { path = "../xcr-net-socket" }
+xcr-node = { path = "../xcr-node" }
+xcr-p2p = { path = "../xcr-p2p" }
+xcr-release = { path = "../xcr-release" }
+xcr-sdk = { path = "../xcr-sdk" }
+xcr-secrets = { path = "../xcr-secrets" }
+xcr-wallet = { path = "../xcr-wallet" }
+
+[dev-dependencies]
+xcr-epoch-kernel = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-ponc = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-state-transition = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-wal-store = { path = "../xcr-wal-store" }
+
+
+[lints]
+workspace = true

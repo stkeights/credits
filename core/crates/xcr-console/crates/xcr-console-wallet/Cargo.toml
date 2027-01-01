@@ -1,0 +1,26 @@
+[package]
+name = "xcr-console-wallet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Encrypted wallet.xcr creation, 24-word recovery, stealth & payable addresses, and payment submission for Credits Console."
+
+[lints]
+workspace = true
+
+[dependencies]
+xcr-console-sys.workspace = true
+xcr-console-node.workspace = true
+xcr-primitives.workspace = true
+xcr-crypto.workspace = true
+xcr-consensus.workspace = true
+xcr-contracts.workspace = true
+xcr-stark-circuits.workspace = true
+xcr-wire-protocol.workspace = true
+xcr-p2p.workspace = true
+xcr-secrets.workspace = true
+xcr-sdk.workspace = true
+xcr-wallet.workspace = true

@@ -1,0 +1,138 @@
+// ============================================================================================== //
+//                          ..::-----::..                                                         //
+//                    ..::--=============--::..                     CREDITS (XCR)                 //
+//              ..::--=========================--::..               ----------------------------- //
+//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
+//  ..::--==================-------------==================--::..                                 //
+// :==================-------------------------==================:  INTEGRITY                     //
+// :==============---------------------------------==============:  INNOVATION                    //
+// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
+// :=========--------###---------------------###--------=========:                                //
+// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
+// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
+// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
+// :---------======###############################======---------:                                //
+// :---------======###############################======---------:  ----------------------------- //
+// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
+// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
+//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
+//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
+//  :----------=============######+######=============----------:   xgdo xgfu                     //
+//   :----------=============###########=============----------:    ----------------------------- //
+//    :----------=============#########=============----------:                                   //
+//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
+//      :-----------============#####============-----------:                                     //
+//        :-----------===========###===========-----------:                                       //
+//         :------------==========#==========------------:                                        //
+//           :-------------===============-------------:                                          //
+//             ::---------------=====---------------::                                            //
+//                ::-------------------------------::                                             //
+//                   ::-------------------------::                                                //
+//                       :::---------------:::                                                    //
+//                            :::::::::::                                                         //
+// ============================================================================================== //
+
+//! Multi-claim drop commands (`drop-create`, `drop-claim`, `drop-reclaim`).
+
+use xcr_cli::{cli_drop_claim, cli_drop_create, cli_drop_reclaim};
+use xcr_crypto::domain_hash;
+use xcr_p2p::NodeRpcResponse;
+
+use crate::{CliOpts, clean_term, fail};
+
+/// `xcr-cli drop-create`.
+pub(crate) fn cmd_drop_create(opts: &CliOpts) {
+    let CliOpts {
+        node_addr,
+        wallet_path,
+        split_ways,
+        timelock_secs,
+        now_unix,
+        ..
+    } = opts.clone();
+    {
+        let ways = u16::try_from(split_ways)
+            .ok()
+            .filter(|&w| w >= 1)
+            .unwrap_or_else(|| fail("drop-create failed: --ways must be between 1 and 65535"));
+        let os_ent = xcr_crypto::os_random_32();
+        let sec = domain_hash("XCR.CLI.DROP_SECRET.V1", &[&os_ent]).0;
+        let exp = now_unix.saturating_add(timelock_secs);
+        match cli_drop_create(
+            &wallet_path,
+            opts.require_amount(),
+            ways,
+            sec,
+            exp,
+            node_addr,
+        ) {
+            Ok((
+                uri,
+                NodeRpcResponse::ContractReceipt {
+                    accepted,
+                    contract_id,
+                    new_state_root,
+                    message,
+                    ..
+                },
+            )) => {
+                println!("Drop created  : {accepted} ({})", clean_term(&message));
+                println!("Shareable Link : {uri}");
+                println!("Drop ID        : {contract_id}");
+                println!("WAL State Root : {new_state_root}");
+            }
+            Ok((_, other)) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
+            Err(e) => fail(&format!("drop-create failed: {e}")),
+        }
+    }
+}
+
+/// `xcr-cli drop-claim`.
+pub(crate) fn cmd_drop_claim(opts: &CliOpts) {
+    let CliOpts {
+        node_addr,
+        wallet_path,
+        voucher_uri,
+        ..
+    } = opts.clone();
+    match cli_drop_claim(&wallet_path, &voucher_uri, node_addr) {
+        Ok(NodeRpcResponse::ContractReceipt {
+            accepted,
+            amount,
+            new_state_root,
+            message,
+            ..
+        }) => {
+            println!("Drop claimed  : {accepted} ({})", clean_term(&message));
+            println!("Claimed Share  : {}", amount.format_symbolic());
+            println!("WAL State Root : {new_state_root}");
+        }
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
+        Err(e) => fail(&format!("drop-claim failed: {e}")),
+    };
+}
+
+/// `xcr-cli drop-reclaim`: the creator takes back an expired drop's unclaimed shares.
+pub(crate) fn cmd_drop_reclaim(opts: &CliOpts) {
+    let CliOpts {
+        node_addr,
+        wallet_path,
+        voucher_uri,
+        ..
+    } = opts.clone();
+    match cli_drop_reclaim(&wallet_path, &voucher_uri, node_addr) {
+        Ok(NodeRpcResponse::ContractReceipt {
+            accepted,
+            amount,
+            new_state_root,
+            message,
+            ..
+        }) => {
+            println!("Drop reclaimed : {accepted} ({})", clean_term(&message));
+            println!("Returned       : {}", amount.format_symbolic());
+            println!("WAL State Root : {new_state_root}");
+        }
+        Ok(other) => println!("Unexpected reply: {}", clean_term(&format!("{other:?}"))),
+        Err(e) => fail(&format!("drop-reclaim failed: {e}")),
+    };
+}

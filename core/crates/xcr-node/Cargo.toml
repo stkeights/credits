@@ -1,0 +1,66 @@
+[package]
+name = "xcr-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "The node: peers, the epoch loop, payments, epoch seals, and the node's own wallet. Credits Desktop and Credits Console (xcr-console) embed this library."
+
+[features]
+default = []
+release-suite = [
+    "xcr-primitives/release-suite",
+    "xcr-codec/release-suite",
+    "xcr-csprng/release-suite",
+    "xcr-crypto/release-suite",
+    "xcr-ponc/release-suite",
+    "xcr-bulletproofs/release-suite",
+    "xcr-consensus/release-suite",
+    "xcr-wire-protocol/release-suite",
+    "xcr-state/release-suite",
+    "xcr-contracts/release-suite",
+    "xcr-stark/release-suite",
+    "xcr-stark-circuits/release-suite",
+    "xcr-epoch-kernel/release-suite",
+    "xcr-state-transition/release-suite",
+]
+
+[dependencies]
+xcr-primitives = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-codec = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-csprng = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-crypto-simd = { path = "../xcr-crypto-simd" }
+xcr-ponc = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-bulletproofs = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-consensus = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-p2p = { path = "../xcr-p2p" }
+xcr-wire-protocol = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-state = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-wal-store = { path = "../xcr-wal-store" }
+xcr-contracts = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-release = { path = "../xcr-release" }
+xcr-secrets = { path = "../xcr-secrets" }
+xcr-stark = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-stark-circuits = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-gpu-sys = { path = "../xcr-gpu-sys" }
+xcr-epoch-kernel = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-ledger-executor = { path = "../xcr-ledger-executor" }
+xcr-self-update = { path = "../xcr-self-update" }
+xcr-state-transition = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-durable-fs = { path = "../xcr-durable-fs" }
+
+[dev-dependencies]
+xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e", features = ["release-suite"] }
+xcr-contracts = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e", features = ["release-suite"] }
+xcr-state-transition = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e", features = ["release-suite"] }
+xcr-sdk = { path = "../xcr-sdk" }
+
+[[example]]
+name = "genesis_simulation"
+test = true
+
+[lints]
+workspace = true

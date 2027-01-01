@@ -1,0 +1,23 @@
+[package]
+name = "xcr-gpu-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Zero-dependency headless Linux OpenCL dynamic FFI bridge for Credits RecursiveZkState proving"
+
+# Intentionally isolates OS dynamic-loader (`dlopen`/`dlsym`) GPU driver FFI inside this single
+# zero-dependency platform crate so `xcr-node` (`xcr-console`) and all protocol crates stay `#![forbid(unsafe_code)]`.
+[lints.rust]
+unsafe_code = "allow"
+unused_must_use = "deny"
+unreachable_patterns = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[dependencies]

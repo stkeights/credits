@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "services/explorer/crates/xcr-explorer",
+    "services/gateway/crates/xcr-http-kit",
+    "services/gateway/crates/xcr-tx-broadcaster",
+    "services/gateway/crates/xcr-merchant-pos",
+    "services/gateway/crates/xcr-http402",
+    "services/gateway/crates/xcr-gateway",
+]
+
+[workspace.package]
+version = "0.5.7"
+edition = "2024"
+rust-version = "1.100.0"
+license = "Apache-2.0"
+repository = "https://github.com/stkeights/credits"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+unreachable_patterns = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[profile.dev.package.xcr-crypto]
+opt-level = 2
+
+[profile.dev.package.xcr-bulletproofs]
+opt-level = 2
+
+[profile.dev.package.xcr-ponc]
+opt-level = 2
+
+[profile.dev.package.xcr-stark]
+opt-level = 2
+
+[profile.dev.package.xcr-stark-circuits]
+opt-level = 2
+
+[profile.release]
+overflow-checks = true
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

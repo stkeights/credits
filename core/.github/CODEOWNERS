@@ -1,0 +1,34 @@
+# Code owners for xcr-core. See docs/GOVERNANCE.md §4 and §10.
+#
+# GitHub requests a review from the owners of every path a pull request touches. The approval
+# becomes mandatory only once "Require review from Code Owners" is switched on in the branch
+# ruleset (docs/GOVERNANCE.md §10), which is not active yet.
+#
+# When the organisation's teams exist, replace @stkeights with @xcr-org/maintainers on the
+# first line and with @xcr-org/consensus-reviewers on the rules-layer lines. The last matching
+# line wins, so the specific paths come after the catch-all.
+
+*                                   @stkeights
+
+# Node consensus driver, storage, networking, and durable filesystem.
+/crates/xcr-node/                   @stkeights
+/crates/xcr-wal-store/              @stkeights
+/crates/xcr-p2p/                    @stkeights
+/crates/xcr-durable-fs/             @stkeights
+/crates/xcr-ledger-executor/        @stkeights
+/crates/xcr-net-socket/             @stkeights
+
+# Wallet, SDK, secrets, and CLI.
+/crates/xcr-wallet/                 @stkeights
+/crates/xcr-sdk/                    @stkeights
+/crates/xcr-secrets/                @stkeights
+/crates/xcr-cli/                    @stkeights
+
+# Release signing, self-update, and launch claims ledger verification.
+/crates/xcr-release/                @stkeights
+/crates/xcr-self-update/            @stkeights
+/crates/xcr-claims/                 @stkeights
+
+# CI, release, and security workflows.
+/.github/                           @stkeights
+/.github/workflows/                 @stkeights

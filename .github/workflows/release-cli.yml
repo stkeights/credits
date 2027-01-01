@@ -1,0 +1,173 @@
+name: Release Credits CLI & Console
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+concurrency:
+  group: release-cli-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Mainnet Readiness & Claims Gate
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Classify release channel
+        id: channel
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_NAME:-}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-testnet([.-][0-9A-Za-z]+)?$ ]]; then
+            echo "is_testnet=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_testnet=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "core -> target"
+
+      - name: Mainnet readiness gate
+        if: steps.channel.outputs.is_testnet != 'true'
+        run: >-
+          cargo test --manifest-path core/Cargo.toml --locked
+          -p xcr-node -p xcr-release --lib -- --ignored --exact
+          btc_genesis::tests::mainnet_bitcoin_genesis_checkpoint_is_pinned
+          release_authority::tests::official_release_authority_is_pinned
+
+      - name: Claims ledger & release tests
+        env:
+          XCR_ORG_DOCS: ${{ github.workspace }}
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path core/Cargo.toml --locked -p xcr-claims -p xcr-release -- --test-threads=2
+          if [ "${{ steps.channel.outputs.is_testnet }}" != "true" ]; then
+            cargo run --manifest-path core/Cargo.toml --locked -q -p xcr-claims -- report --require-launch
+          fi
+
+  build:
+    name: Build (${{ matrix.label }})
+    needs: gate
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            label: linux-x86_64
+            ext: ""
+          - os: windows-latest
+            label: windows-x86_64
+            ext: ".exe"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "core -> target"
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path core/Cargo.toml --release --locked \
+            -p xcr-cli --bin xcr-cli \
+            -p xcr-console --bin xcr-console \
+            -p xcr-release --bin xcr-release-verify
+
+      - name: Smoke test binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin_dir="core/target/release"
+          "$bin_dir/xcr-cli${{ matrix.ext }}" --version
+          "$bin_dir/xcr-release-verify${{ matrix.ext }}" --print-authority
+
+      - name: Package release archive
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          LABEL: ${{ matrix.label }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          stage="credits-${TAG}-${LABEL}"
+          mkdir -p "dist" "pack/${stage}"
+          cp "core/target/release/xcr-cli${EXT}" "pack/${stage}/"
+          cp "core/target/release/xcr-console${EXT}" "pack/${stage}/"
+          cp "core/target/release/xcr-release-verify${EXT}" "pack/${stage}/"
+          cp LICENSE README.md core/BUILD_NUMBER core/TRADEMARK.md "pack/${stage}/"
+          tar -czf "dist/${stage}.tar.gz" -C pack "${stage}"
+          cp "core/target/release/xcr-release-verify${EXT}" "dist/xcr-release-verify-${LABEL}${EXT}"
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.label }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          flags=()
+          if [[ "$TAG" =~ -testnet ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "Credits (XCR) ${TAG}" \
+            --generate-notes \
+            "${flags[@]}"

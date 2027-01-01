@@ -1,0 +1,71 @@
+#!/usr/bin/env sh
+# Updates pinned 40-char `rev = "<sha>"` dependencies across sibling Credits (`XCR`) repositories
+# to match the current `HEAD` commit SHA of `xcr-protocol`, `xcr-core`, and `xcr-services`
+# (consolidated 5-repository layout).
+
+set -eu
+
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+CORE_ROOT="$(dirname -- "$SCRIPT_DIR")"
+PARENT_ROOT="$(dirname -- "$CORE_ROOT")"
+
+repo_head() {
+    dir="$PARENT_ROOT/$1"
+    [ -d "$dir/.git" ] || [ -f "$dir/.git" ] || return 0
+    git -C "$dir" rev-parse HEAD
+}
+
+preferred_head() {
+    sha="$(repo_head "$1")"
+    if [ -n "$sha" ]; then
+        printf '%s\n' "$sha"
+    else
+        repo_head "$2"
+    fi
+}
+
+PROTO_SHA="$(preferred_head xcr-protocol xcr-immutable)"
+CORE_SHA="$(repo_head xcr-core)"
+SERVICES_SHA="$(repo_head xcr-services)"
+
+if [ -n "$PROTO_SHA" ]; then
+    for rev_name in xcr-immutable xcr-protocol; do
+        rev_file="$CORE_ROOT/contrib/repro/$rev_name.rev"
+        if [ -f "$rev_file" ]; then
+            cat > "$rev_file" <<EOF
+# Pinned $rev_name Git revision for reproducible builds and CI (ARCH-01 / ARCH-02).
+# Must be a lowercase 40-hex commit SHA for every release tag (v*); HEAD is allowed only during
+# local uncommitted development and is refused on release tags.
+$PROTO_SHA
+EOF
+        fi
+    done
+fi
+
+# Updates an existing `rev`/`tag`/`branch` attribute inside any inline table matching `url_re`,
+# OR inserts `, rev = "<sha>"` when the inline table carries `git = "<url>"` without a `rev =`.
+pin_manifest_url() { # manifest url_re sha
+    manifest="$1"
+    url_re="$2"
+    sha="$3"
+    [ -n "$sha" ] || return 0
+    sed -i.bak -E \
+        -e "s|(\{[^{}]*git = \"https://github\.com/xcr-org/${url_re}\.git\"[^{}]*)(rev|tag|branch) = \"[^\"]+\"|\1rev = \"${sha}\"|g" \
+        -e "s|(\{[^{}]*)(rev|tag|branch) = \"[^\"]+\"([^{}]*git = \"https://github\.com/xcr-org/${url_re}\.git\"[^{}]*\})|\1rev = \"${sha}\"\3|g" \
+        -e "/git = \"https:\/\/github\.com\/xcr-org\/${url_re}\.git\"/{ /rev = \"/! s|(git = \"https://github\.com/xcr-org/${url_re}\.git\")|\1, rev = \"${sha}\"|g; }" \
+        "$manifest"
+    rm -f "$manifest.bak"
+}
+
+for repo in xcr-core xcr-apps xcr-services; do
+    repo_dir="$PARENT_ROOT/$repo"
+    [ -d "$repo_dir" ] || continue
+    for sub in "$repo_dir/Cargo.toml" "$repo_dir/crates" "$repo_dir/apps" "$repo_dir/services" "$repo_dir/tools" "$repo_dir/src-tauri" "$repo_dir/rust"; do
+        [ -e "$sub" ] || continue
+        find "$sub" -maxdepth 5 -path '*/target/*' -prune -o -name Cargo.toml -print 2>/dev/null
+    done | sort -u | while IFS= read -r manifest; do
+        pin_manifest_url "$manifest" "xcr-(protocol|immutable)" "$PROTO_SHA"
+        pin_manifest_url "$manifest" "xcr-core" "$CORE_SHA"
+        pin_manifest_url "$manifest" "xcr-services" "$SERVICES_SHA"
+    done
+done

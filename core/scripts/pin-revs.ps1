@@ -1,0 +1,101 @@
+# Updates pinned 40-char `rev = "<sha>"` dependencies across sibling Credits (`XCR`) repositories
+# to match the current `HEAD` commit SHA of `xcr-protocol`, `xcr-core`, and `xcr-services`
+# (consolidated 5-repository layout).
+
+$ErrorActionPreference = "Stop"
+$CoreRoot = Split-Path -Parent $PSScriptRoot
+$ParentRoot = Split-Path -Parent $CoreRoot
+
+function Get-RepoHead([string]$Name) {
+    $dir = Join-Path $ParentRoot $Name
+    if (-not (Test-Path (Join-Path $dir ".git"))) { return $null }
+    return (git -C $dir rev-parse HEAD).Trim()
+}
+
+function Get-PreferredHead([string]$Preferred, [string]$Fallback) {
+    $sha = Get-RepoHead $Preferred
+    if ($sha) { return $sha }
+    return Get-RepoHead $Fallback
+}
+
+function Get-RepoManifests([string]$RepoDir) {
+    $out = @()
+    $rootToml = Join-Path $RepoDir "Cargo.toml"
+    if (Test-Path $rootToml) { $out += (Get-Item -LiteralPath $rootToml) }
+    foreach ($sub in @("crates", "apps", "services", "tools", "src-tauri", "rust", "android", "ios", "android\crates", "ios\crates")) {
+        $subDir = Join-Path $RepoDir $sub
+        if (-not (Test-Path $subDir)) { continue }
+        $stack = New-Object System.Collections.Generic.Stack[string]
+        $stack.Push($subDir)
+        while ($stack.Count -gt 0) {
+            $cur = $stack.Pop()
+            $toml = Join-Path $cur "Cargo.toml"
+            if (Test-Path $toml) { $out += (Get-Item -LiteralPath $toml) }
+            foreach ($child in [System.IO.Directory]::GetDirectories($cur)) {
+                $leaf = [System.IO.Path]::GetFileName($child)
+                if ($leaf -in @("target", ".git", ".agent-targets", "node_modules", "dist", "pkg")) { continue }
+                $stack.Push($child)
+            }
+        }
+    }
+    return $out
+}
+
+$ProtoSha = Get-PreferredHead "xcr-protocol" "xcr-immutable"
+$CoreSha = Get-RepoHead "xcr-core"
+$ServicesSha = Get-RepoHead "xcr-services"
+
+$Revs = [ordered]@{
+    "https://github.com/xcr-org/xcr-protocol.git"      = $ProtoSha
+    "https://github.com/xcr-org/xcr-immutable.git"     = $ProtoSha
+    "https://github.com/xcr-org/xcr-core.git"          = $CoreSha
+    "https://github.com/xcr-org/xcr-services.git"      = $ServicesSha
+}
+
+$Repos = @(
+    "xcr-core", "xcr-apps", "xcr-services"
+)
+
+if ($ProtoSha) {
+    foreach ($revFileName in @("xcr-protocol.rev", "xcr-immutable.rev")) {
+        $revFile = Join-Path $CoreRoot "contrib\repro\$revFileName"
+        if (Test-Path $revFile) {
+            $repoLabel = $revFileName.Replace(".rev", "")
+            $revText = "# Pinned $repoLabel Git revision for reproducible builds and CI (ARCH-01 / ARCH-02).`n" +
+                "# Must be a lowercase 40-hex commit SHA for every release tag (v*); HEAD is allowed only during`n" +
+                "# local uncommitted development and is refused on release tags.`n" +
+                "$ProtoSha`n"
+            [System.IO.File]::WriteAllText($revFile, $revText)
+        }
+    }
+}
+
+foreach ($repo in $Repos) {
+    $repoDir = Join-Path $ParentRoot $repo
+    if (-not (Test-Path $repoDir)) { continue }
+    $manifests = Get-RepoManifests $repoDir
+    foreach ($m in $manifests) {
+        $text = [System.IO.File]::ReadAllText($m.FullName)
+        $orig = $text
+        foreach ($kv in $Revs.GetEnumerator()) {
+            if (-not $kv.Value) { continue }
+            $escapedUrl = [regex]::Escape($kv.Key)
+            $sha = $kv.Value
+            # Match every inline dependency table `{ ... git = "<url>" ... }` and either update an
+            # existing `rev`/`tag`/`branch` attribute or insert `, rev = "<sha>"` when absent.
+            $tablePattern = '\{[^{}\r\n]*git\s*=\s*"' + $escapedUrl + '"[^{}\r\n]*\}'
+            $text = [regex]::Replace($text, $tablePattern, {
+                param($match)
+                $table = $match.Value
+                if ($table -match '\b(?:rev|tag|branch)\s*=\s*"[^"]*"') {
+                    return [regex]::Replace($table, '\b(?:rev|tag|branch)\s*=\s*"[^"]*"', ('rev = "' + $sha + '"'))
+                }
+                return [regex]::Replace($table, '(git\s*=\s*"' + $escapedUrl + '")', ('${1}, rev = "' + $sha + '"'))
+            })
+        }
+        if ($text -ne $orig) {
+            [System.IO.File]::WriteAllText($m.FullName, $text)
+            Write-Output "Pinned $($m.FullName)"
+        }
+    }
+}

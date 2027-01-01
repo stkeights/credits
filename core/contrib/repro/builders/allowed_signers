@@ -1,0 +1,14 @@
+# The independent builders of Credits releases (docs/REPRODUCIBLE_BUILDS.md), in the format of
+# ssh-keygen's allowed_signers file. One line per builder:
+#
+#   <name> namespaces="xcr-build" <ssh public key>
+#
+# <name> is the folder the builder uses on the build-attestations branch. contrib/repro/attest.sh
+# prints the line for a new builder. A builder is added or removed only by a reviewed commit to
+# main; contrib/repro/check-builds.sh counts only the builders listed here, using the
+# fault-tolerant quorum K(N) = min(3, (N + 1) / 2) across N listed builders (1->1, 2->1,
+# 3->2, 4->2, 5+->3; docs/GOVERNANCE.md §7).
+#
+# Builder #1 (founder): solo launch passes at K(1) = 1; quorum scales automatically as
+# independent community builders join.
+stkeights namespaces="xcr-build" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIH3mWjp3tEx/8bUvEgdIcP7j0P2qbYDrSRWZiFT9hjvM

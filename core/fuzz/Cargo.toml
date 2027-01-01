@@ -1,0 +1,189 @@
+[package]
+name = "xcr-core-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Standalone cargo-fuzz / libFuzzer coverage-guided fuzzing suite for Credits (XCR) wire, transport, storage, crypto, CredScript, and STARK verifiers (excluded from xcr-core workspace so xcr-core/Cargo.lock maintains zero third-party crates)."
+
+[package.metadata]
+cargo-fuzz = true
+
+# Isolated standalone workspace so `libfuzzer-sys` never enters `xcr-core/Cargo.lock`.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+xcr-primitives = { path = "../../xcr-protocol/crates/primitives/xcr-primitives" }
+xcr-codec = { path = "../../xcr-protocol/crates/messages/xcr-codec" }
+xcr-crypto = { path = "../../xcr-protocol/crates/crypto/xcr-crypto" }
+xcr-bulletproofs = { path = "../../xcr-protocol/crates/proofs/xcr-bulletproofs" }
+xcr-stark = { path = "../../xcr-protocol/crates/proofs/xcr-stark" }
+xcr-stark-circuits = { path = "../../xcr-protocol/crates/proofs/xcr-stark-circuits" }
+xcr-ponc = { path = "../../xcr-protocol/crates/consensus/xcr-ponc" }
+xcr-consensus = { path = "../../xcr-protocol/crates/consensus/xcr-consensus" }
+xcr-epoch-kernel = { path = "../../xcr-protocol/crates/consensus/xcr-epoch-kernel" }
+xcr-state = { path = "../../xcr-protocol/crates/ledger/xcr-state" }
+xcr-contracts = { path = "../../xcr-protocol/crates/contracts/xcr-contracts" }
+xcr-state-transition = { path = "../../xcr-protocol/crates/contracts/xcr-state-transition" }
+xcr-wire-protocol = { path = "../../xcr-protocol/crates/messages/xcr-wire-protocol" }
+xcr-p2p = { path = "../crates/xcr-p2p" }
+
+[patch."https://github.com/stkeights/credits-protocol.git"]
+xcr-bulletproofs = { path = "../../xcr-protocol/crates/proofs/xcr-bulletproofs" }
+xcr-codec = { path = "../../xcr-protocol/crates/messages/xcr-codec" }
+xcr-consensus = { path = "../../xcr-protocol/crates/consensus/xcr-consensus" }
+xcr-contracts = { path = "../../xcr-protocol/crates/contracts/xcr-contracts" }
+xcr-crypto = { path = "../../xcr-protocol/crates/crypto/xcr-crypto" }
+xcr-csprng = { path = "../../xcr-protocol/crates/sys/xcr-csprng" }
+xcr-epoch-kernel = { path = "../../xcr-protocol/crates/consensus/xcr-epoch-kernel" }
+xcr-ponc = { path = "../../xcr-protocol/crates/consensus/xcr-ponc" }
+xcr-primitives = { path = "../../xcr-protocol/crates/primitives/xcr-primitives" }
+xcr-stark = { path = "../../xcr-protocol/crates/proofs/xcr-stark" }
+xcr-stark-circuits = { path = "../../xcr-protocol/crates/proofs/xcr-stark-circuits" }
+xcr-state = { path = "../../xcr-protocol/crates/ledger/xcr-state" }
+xcr-state-transition = { path = "../../xcr-protocol/crates/contracts/xcr-state-transition" }
+xcr-wire-protocol = { path = "../../xcr-protocol/crates/messages/xcr-wire-protocol" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[[bin]]
+name = "fuzz_rpc"
+path = "fuzz_targets/fuzz_rpc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_p2p"
+path = "fuzz_targets/fuzz_p2p.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_xq02_reassembly"
+path = "fuzz_targets/fuzz_xq02_reassembly.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_lz77"
+path = "fuzz_targets/fuzz_lz77.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_btc_genesis"
+path = "fuzz_targets/fuzz_btc_genesis.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_wal_raid6"
+path = "fuzz_targets/fuzz_wal_raid6.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_bulletproof"
+path = "fuzz_targets/fuzz_bulletproof.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_stark_circuits"
+path = "fuzz_targets/fuzz_stark_circuits.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_credscript"
+path = "fuzz_targets/fuzz_credscript.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_stealth_keystore"
+path = "fuzz_targets/fuzz_stealth_keystore.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_p256_webauthn"
+path = "fuzz_targets/fuzz_p256_webauthn.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pe_release_wire"
+path = "fuzz_targets/fuzz_pe_release_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_m31_stark"
+path = "fuzz_targets/fuzz_m31_stark.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pool_exit_migration"
+path = "fuzz_targets/fuzz_pool_exit_migration.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_kv_store_envelopes"
+path = "fuzz_targets/fuzz_kv_store_envelopes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_discovery_alt_wire"
+path = "fuzz_targets/fuzz_discovery_alt_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_bft_seal"
+path = "fuzz_targets/fuzz_bft_seal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_contracts_all"
+path = "fuzz_targets/fuzz_contracts_all.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_state_transition_payloads"
+path = "fuzz_targets/fuzz_state_transition_payloads.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_custody_omr_codecs"
+path = "fuzz_targets/fuzz_custody_omr_codecs.rs"
+test = false
+doc = false
+bench = false

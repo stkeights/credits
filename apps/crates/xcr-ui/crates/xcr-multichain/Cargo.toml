@@ -1,0 +1,49 @@
+[package]
+name = "xcr-multichain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Self-custody keys, addresses and transaction signing for Bitcoin and Litecoin, derived from a Credits wallet seed"
+
+[lints]
+workspace = true
+
+[features]
+default = ["utxo"]
+utxo = []
+evm = ["dep:sha3"]
+solana = ["dep:ed25519-dalek"]
+xrpl = ["dep:ed25519-dalek"]
+staging-chains = ["evm", "solana", "xrpl"]
+
+[dependencies]
+# secp256k1 (Bitcoin, Litecoin, Ethereum): pure Rust, Apache-2.0 OR MIT.
+k256 = { version = "0.14", default-features = false, features = ["ecdsa", "arithmetic", "std"] }
+# RFC 8032 Ed25519 (Solana, XRP Ledger): pure Rust, BSD-3-Clause. Only linked with staging features.
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"], optional = true }
+# `zeroize`: the SHA-256/SHA-512 and HMAC states wipe themselves when dropped (BIP-32 and
+# SLIP-0010 run HMAC-SHA512 over private keys and chain codes).
+sha2 = { version = "0.11", features = ["zeroize"] }
+sha3 = { version = "0.10", optional = true }
+ripemd = "0.1"
+hmac = { version = "0.13", features = ["zeroize"] }
+zeroize = { version = "1", features = ["derive"] }
+serde_json = "1"
+# HTTPS to public chain APIs and the user's own nodes. rustls with the ring provider and the
+# Mozilla root list: this is the transport only and never sees a wallet key.
+# Explicitly use `rustls-no-provider` + `rustls` (`ring`) so `aws-lc-rs`/`aws-lc-sys`/`cmake`
+# are never pulled into the build graph.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+# ChaCha20-Poly1305 and domain-separated hashing for the encrypted history file.
+xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+# Crash-safe, owner-only atomic file persistence for sealed multichain state and history.
+xcr-secrets = { path = "../../../../../core/crates/xcr-secrets" }
+
+[dev-dependencies]
+# Only to read the frozen test recovery phrase in Credits' word list
+# (`tests/frozen_seed_derivation.rs`); the same revision `xcr-ui` already uses.
+xcr-sdk = { path = "../../../../../core/crates/xcr-sdk" }

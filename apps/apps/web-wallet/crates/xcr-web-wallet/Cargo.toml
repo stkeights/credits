@@ -1,0 +1,34 @@
+[package]
+name = "xcr-web-wallet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Loopback-only browser wallet UI, <xcr-micropass> visitor wallet, and standalone practice-chain sandbox for Credits (XCR)."
+
+[dependencies]
+xcr-http-kit = { path = "../../../../../services/services/gateway/crates/xcr-http-kit" }
+xcr-tx-broadcaster = { path = "../../../../../services/services/gateway/crates/xcr-tx-broadcaster" }
+xcr-merchant-pos = { path = "../../../../../services/services/gateway/crates/xcr-merchant-pos" }
+xcr-http402 = { path = "../../../../../services/services/gateway/crates/xcr-http402" }
+xcr-primitives = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-ponc = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-bulletproofs = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-state = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-contracts = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-state-transition = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-consensus = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-wire-protocol = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-wal-store = { path = "../../../../../core/crates/xcr-wal-store" }
+xcr-p2p = { path = "../../../../../core/crates/xcr-p2p" }
+xcr-sdk = { path = "../../../../../core/crates/xcr-sdk" }
+xcr-wallet = { path = "../../../../../core/crates/xcr-wallet" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+xcr-node = { path = "../../../../../core/crates/xcr-node" }

@@ -1,0 +1,42 @@
+[package]
+name = "xcr-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "Headless zero-dependency HTTP/JSON-RPC Merchant POS, HTTP 402, MCP AI-agent allowance, and offline payment relay gateway for Credits (XCR)."
+
+[dependencies]
+xcr-http-kit = { path = "../xcr-http-kit" }
+xcr-tx-broadcaster = { path = "../xcr-tx-broadcaster" }
+xcr-merchant-pos = { path = "../xcr-merchant-pos" }
+xcr-http402 = { path = "../xcr-http402" }
+xcr-primitives = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-bulletproofs = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-consensus = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-p2p = { path = "../../../../../core/crates/xcr-p2p" }
+xcr-sdk = { path = "../../../../../core/crates/xcr-sdk" }
+xcr-wallet = { path = "../../../../../core/crates/xcr-wallet" }
+
+# The workspace forbids `unsafe` code across all four library crates. Here it is denied instead
+# (while `src/lib.rs` keeps `#![forbid(unsafe_code)]`) so that exactly one binary-only module
+# (`src/signal.rs`) can install async-signal-safe OS termination handlers (`sigaction` on Unix and
+# `SetConsoleCtrlHandler` on Windows). A unit test asserts nothing else in the workspace allows
+# `unsafe_code`.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+unreachable_patterns = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[dev-dependencies]
+xcr-node = { path = "../../../../../core/crates/xcr-node" }
