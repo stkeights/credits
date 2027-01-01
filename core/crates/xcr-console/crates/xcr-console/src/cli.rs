@@ -805,13 +805,13 @@ pub fn console_main() -> ExitCode {
             cli_verify_backup(&rest)
         }
         Some("mine-to") => {
-            let Some(handle) = args.next() else {
+            let Some(target) = args.next() else {
                 return print_usage();
             };
             if args.next().is_some() {
                 return print_usage();
             }
-            cli_mine_to(handle)
+            cli_mine_to(target)
         }
         Some("reward-split") => {
             let Some(spec) = args.next() else {
@@ -1931,9 +1931,18 @@ fn cli_verify_backup(trailing_args: &[&str]) -> ExitCode {
     }
 }
 
-fn cli_mine_to(handle: &str) -> ExitCode {
+fn cli_mine_to(target: &str) -> ExitCode {
     let layout = Layout::from_env().with_live_server_node_dir();
-    match wallet_ops::watch_and_mine_handle(&layout, handle) {
+    let result = if wallet_ops::any_wallet_exists(&layout) {
+        let secret = match prompt_unlock_active(&layout) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        wallet_ops::set_reward_split_policy(&layout, &secret, target)
+    } else {
+        wallet_ops::watch_and_mine_target(&layout, target)
+    };
+    match result {
         Ok(msg) => {
             println!("{}", sanitize_untrusted_text(&msg));
             ExitCode::SUCCESS

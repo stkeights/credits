@@ -175,11 +175,44 @@ pub struct ReceiveInfo {
     pub handle: Option<String>,
 }
 
-/// Saves a new wallet in the active profile path sealed with `pin`.
+fn link_initial_wallet_pay_to_if_unclaimed(
+    layout: &Layout,
+    slug: &str,
+    master_seed: &[u8; 32],
+) -> Result<(), String> {
+    if !reward_target_unclaimed(layout) {
+        return Ok(());
+    }
+    let network = layout.network_profile();
+    let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(master_seed, network);
+    let pk = xcr_sdk::account_keypair(keys.as_bytes()).public_key();
+    write_pay_to_with_owner(layout, slug, &pk)?;
+    if network == NetworkProfile::TestnetBeta && layout.auto_cutover_to_mainnet() {
+        let mainnet_keys =
+            xcr_sdk::wallet_keys::network_seed_zeroizing(master_seed, NetworkProfile::Mainnet);
+        let mainnet_pk = xcr_sdk::account_keypair(mainnet_keys.as_bytes()).public_key();
+        let mainnet_owner = format!(
+            "{slug}\t{}\n",
+            xcr_crypto::format_payable_address(&mainnet_pk.to_address())
+        );
+        xcr_console_node::stage_mainnet_pay_to(
+            &layout.node_dir(),
+            &pay_to_bytes(&mainnet_pk),
+            Some(&mainnet_owner),
+        )
+        .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Saves a new wallet in the active profile path sealed with `pin`, automatically linking
+/// `node/pay_to.pub` when creating the initial wallet on this machine.
 /// `replace` must be set to overwrite a file that is already there.
 pub fn create_wallet(layout: &Layout, pin: &str, replace: bool) -> Result<NewWallet, String> {
     parse_pin(pin)?;
     layout.ensure_dirs().map_err(|e| e.to_string())?;
+    let had_any_wallet = any_wallet_exists(layout);
+    let slug = active_profile_name(layout);
     let path = active_wallet_path(layout);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -200,13 +233,15 @@ pub fn create_wallet(layout: &Layout, pin: &str, replace: bool) -> Result<NewWal
     let replacing_existing = wallet_present(&path) || wallet_present(&watch_path);
     save_wallet_seed_atomic(&path, &passphrase, seed.as_bytes(), replace)?;
     if replacing_existing {
-        let slug = active_profile_name(layout);
         WalletSessionService::new(&path, layout.network_profile())
             .wipe_all_sidecars_and_profile_state(layout, &slug)
             .map_err(|e| e.to_string())?;
     }
     crate::watch_only::remove_watch_sidecars(&path)?;
     record_new_wallet_birthday_epoch(layout, &path, &passphrase)?;
+    if !had_any_wallet {
+        link_initial_wallet_pay_to_if_unclaimed(layout, &slug, seed.as_bytes())?;
+    }
     let words = xcr_sdk::encode_mnemonic_24(seed.as_bytes());
     let card = xcr_sdk::format_backup_card_24(seed.as_bytes());
     let note = register_note_with_seed(layout, &seed);
@@ -285,29 +320,9 @@ pub fn create_profile_wallet(
 
     if let Some(ref norm) = normalized_handle {
         save_pending_handle(&path, norm)?;
-        if !had_any_wallet && reward_target_unclaimed(layout) {
-            let network = layout.network_profile();
-            let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(seed.as_bytes(), network);
-            let pk = xcr_sdk::account_keypair(keys.as_bytes()).public_key();
-            write_pay_to_with_owner(layout, &slug, &pk)?;
-            if network == NetworkProfile::TestnetBeta && layout.auto_cutover_to_mainnet() {
-                let mainnet_keys = xcr_sdk::wallet_keys::network_seed_zeroizing(
-                    seed.as_bytes(),
-                    NetworkProfile::Mainnet,
-                );
-                let mainnet_pk = xcr_sdk::account_keypair(mainnet_keys.as_bytes()).public_key();
-                let mainnet_owner = format!(
-                    "{slug}\t{}\n",
-                    xcr_crypto::format_payable_address(&mainnet_pk.to_address())
-                );
-                xcr_console_node::stage_mainnet_pay_to(
-                    &layout.node_dir(),
-                    &pay_to_bytes(&mainnet_pk),
-                    Some(&mainnet_owner),
-                )
-                .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
-            }
-        }
+    }
+    if !had_any_wallet {
+        link_initial_wallet_pay_to_if_unclaimed(layout, &slug, seed.as_bytes())?;
     }
 
     let note = register_note_with_seed(layout, &seed);
@@ -336,6 +351,8 @@ pub fn restore_wallet(
     let seed = ZeroizingSeed::new(raw_seed);
     xcr_secrets::zeroize_bytes(&mut raw_seed);
     layout.ensure_dirs().map_err(|e| e.to_string())?;
+    let had_any_wallet = any_wallet_exists(layout);
+    let slug = active_profile_name(layout);
     let path = active_wallet_path(layout);
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -350,12 +367,14 @@ pub fn restore_wallet(
     let passphrase = ZeroizingPassphrase::new(pin.to_owned());
     save_wallet_seed_atomic(&path, &passphrase, seed.as_bytes(), replace)?;
     if replacing_existing {
-        let slug = active_profile_name(layout);
         WalletSessionService::new(&path, layout.network_profile())
             .wipe_all_sidecars_and_profile_state(layout, &slug)
             .map_err(|e| e.to_string())?;
     }
     crate::watch_only::remove_watch_sidecars(&path)?;
+    if !had_any_wallet {
+        link_initial_wallet_pay_to_if_unclaimed(layout, &slug, seed.as_bytes())?;
+    }
     receive_address_with_seed(layout, &seed, SlotRole::Alone)
 }
 
@@ -363,6 +382,11 @@ pub fn restore_wallet(
 /// ([`WalletSessionService::unlock`]), returning
 /// `(master_seed, role, formatted_payable_address, account_address)` so interactive TUI sessions
 /// can cache the unlocked seed in memory without re-running Argon2id on background ticks (`C3`).
+///
+/// If this is the sole primary `default` wallet on the machine and `node/pay_to.pub` is still
+/// unclaimed (e.g. a wallet created before default auto-linking or across a fresh Mainnet
+/// cutover), links `node/pay_to.pub` to it automatically without touching decoy sessions (`HI-30`)
+/// or multi-profile setups.
 pub fn unlock_active_wallet(
     layout: &Layout,
     pin: &ZeroizingPassphrase,
@@ -370,6 +394,19 @@ pub fn unlock_active_wallet(
     let session = WalletSessionService::for_layout(layout).unlock(pin)?;
     let address = session.account_address();
     let master = ZeroizingSeed::new(*session.master_seed());
+    if !session.is_decoy()
+        && reward_target_unclaimed(layout)
+        && active_profile_name(layout) == DEFAULT_PROFILE
+        && crate::profiles::list_wallet_profiles(layout)
+            .iter()
+            .all(|p| p == DEFAULT_PROFILE)
+        && xcr_sdk::account_keypair(session.network_seed())
+            .public_key()
+            .to_address()
+            == address
+    {
+        let _ = link_initial_wallet_pay_to_if_unclaimed(layout, DEFAULT_PROFILE, master.as_bytes());
+    }
     Ok((
         master,
         session.role(),
@@ -2206,6 +2243,89 @@ pub fn pay_this_wallet_with_override(
     }
 }
 
+/// Zero-secret "Mine-to-Target" for walletless headless nodes: routes node rewards to either a
+/// 33-byte public key (`66` hex characters, e.g. from `xcr-cli export-pubkey` or `pay_to.pub`)
+/// or a `@handle.xcr` with **zero private keys stored on the server**.
+///
+/// Refuses if a local wallet exists on this machine (callers must authenticate via
+/// [`crate::policy_and_pairing::set_reward_split_policy`] instead) or if `pay_to.policy` /
+/// `pay_to.owner` already locks rewards to another owner.
+pub fn watch_and_mine_target(layout: &Layout, raw_target: &str) -> Result<String, String> {
+    if any_wallet_exists(layout) {
+        return Err(
+            "A wallet exists on this computer: unlock your wallet to change where this node sends mining rewards."
+                .to_owned(),
+        );
+    }
+    let trimmed = raw_target
+        .trim()
+        .strip_prefix("pubkey:")
+        .unwrap_or_else(|| raw_target.trim());
+    if trimmed.len() == 66
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Some(bytes) = xcr_sdk::hex_decode(trimmed)
+        && let Some(pk) = pay_to_pubkey(&bytes)
+    {
+        layout.ensure_dirs().map_err(|e| e.to_string())?;
+        let node_dir = layout.node_dir();
+        match xcr_console_node::load_reward_policy_from_dir(&node_dir) {
+            Ok(Some(_)) => {
+                return Err(
+                    "Refused to change miner reward target: node/pay_to.policy is locked by owner signature."
+                        .to_owned(),
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(format!(
+                    "Refused to change miner reward target: node/pay_to.policy is corrupt or failed signature verification ({}).",
+                    sanitize_terminal_text(&err.to_string())
+                ));
+            }
+        }
+        if let Ok(policy) = fs::read_to_string(node_dir.join(PAY_TO_POLICY_FILE))
+            && matches!(policy.trim(), "locked" | "deny" | "immutable")
+        {
+            return Err(
+                "Refused to change miner reward target: node/pay_to.policy is locked.".to_owned(),
+            );
+        }
+        let payable = xcr_crypto::format_payable_address(&pk.to_address());
+        if let Some((owner_profile, owner_addr)) = read_pay_to_owner(layout)
+            && owner_profile != "watch:pubkey"
+            && owner_addr != payable
+        {
+            return Err(format!(
+                "Refused to overwrite miner reward target: rewards are already locked to profile '{}' ({}).",
+                sanitize_terminal_text(&owner_profile),
+                sanitize_terminal_text(&owner_addr)
+            ));
+        }
+        let _ = fs::remove_file(node_dir.join(PAY_TO_HANDLE_FILE));
+        xcr_secrets::write_owner_only_file(&node_dir.join(PAY_TO_FILE), &pay_to_bytes(&pk))
+            .map_err(|e| e.to_string())?;
+        xcr_secrets::write_owner_only_file(
+            &node_dir.join(PAY_TO_OWNER_FILE),
+            format!("watch:pubkey\t{payable}\n").as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
+        if layout.network_profile() == NetworkProfile::TestnetBeta
+            && layout.auto_cutover_to_mainnet()
+        {
+            xcr_console_node::stage_mainnet_pay_to(
+                &node_dir,
+                &pay_to_bytes(&pk),
+                Some(&format!("watch:pubkey\t{payable}\n")),
+            )
+            .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+        }
+        return Ok(format!(
+            "Mining rewards are now routed to wallet {payable} (hot-reloaded next epoch; zero private keys stored on this node)."
+        ));
+    }
+    watch_and_mine_handle(layout, raw_target)
+}
+
 /// Zero-secret "Mine-to-Handle": validates `@handle.xcr`, writes the normalized handle into
 /// `node/pay_to` with **zero private keys on disk**, and queries live watch-only balance for
 /// `@handle.xcr` when local or seed RPC is reachable.
@@ -2478,6 +2598,14 @@ fn read_pay_to_owner(layout: &Layout) -> Option<(String, String)> {
     } else {
         Some((line.to_owned(), String::new()))
     }
+}
+
+pub(crate) fn verify_owner_for_reward_policy(
+    layout: &Layout,
+    current_profile: &str,
+    my_pk: &PublicKey,
+) -> Result<(), String> {
+    check_reward_hijack_guard(layout, current_profile, my_pk)
 }
 
 fn check_reward_hijack_guard(
@@ -3562,10 +3690,9 @@ mod tests {
         let sealed = xcr_secrets::read_owner_only_file(&layout.wallet_file()).unwrap();
         assert!(xcr_sdk::is_encrypted_wallet_bytes(&sealed));
         assert!(!sealed.windows(32).any(|w| w == created.words.as_bytes()));
-        assert!(!layout.node_dir().join(PAY_TO_FILE).exists());
-        let untouched = status_at(layout);
-        assert!(untouched.reward_line.contains("node's own wallet"));
-        assert!(!untouched.reward_line.contains(&created.address));
+        assert!(layout.node_dir().join(PAY_TO_FILE).is_file());
+        let linked = status_at(layout);
+        assert!(linked.reward_line.contains(&created.address));
 
         let pin = ZeroizingPassphrase::new("correct- battery9".to_owned());
         let again = receive_address(layout, &pin).unwrap();

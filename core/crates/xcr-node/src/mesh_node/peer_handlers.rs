@@ -1332,7 +1332,10 @@ impl NodeState {
                 );
             }
         }
-        if self.peers.awaiting_initial_sync && self.peers.wan_sync.peer.is_none() {
+        if self.peers.awaiting_initial_sync
+            && self.peers.wan_sync.peer.is_none()
+            && (!self.consensus.standby_locked || self.can_transitively_unlock_now())
+        {
             self.peers.wan_sync.begin(src);
             let _ = send_encrypted(
                 &mut self.peers.endpoint,

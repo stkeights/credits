@@ -1278,7 +1278,9 @@ impl NodeState {
                 );
             }
         }
-        if self.peers.awaiting_initial_sync {
+        if self.peers.awaiting_initial_sync
+            && (!self.consensus.standby_locked || self.can_transitively_unlock_now())
+        {
             if self.peers.wan_sync.peer.is_none()
                 && let Some(&first_peer) = self.peers.sessions.iter().find_map(|(addr, p)| {
                     (p.hello.is_some()
