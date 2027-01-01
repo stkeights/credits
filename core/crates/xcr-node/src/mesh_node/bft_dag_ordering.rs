@@ -1511,12 +1511,21 @@ impl NodeState {
 
     /// Computes the locally runnable subset of certified BFT DAG ops for
     /// [`xcr_epoch_kernel::consensus_driver::judge_proposed_seal_step`], returning `None` if any
-    /// certified op body is missing locally.
+    /// certified op body is missing locally during initial rounds (`!allow_missing_bodies`).
+    ///
+    /// In fallback rounds (`proposal.round >= 2`, `allow_missing_bodies = true`), certified op IDs
+    /// whose bodies vanished from every node's in-memory `ContractOps` (e.g. across a network-wide
+    /// restart or past `HELD_OP_LIFETIME`) are treated as non-runnable so consensus matches the
+    /// proposer's `choose_seal_ops_at` instead of deadlocking forever in `Verdict::AwaitingOps`.
+    /// Any op actually listed in `body.ops` is still unconditionally required locally before
+    /// judging (`messages.rs`), and any certified op whose body IS held locally is still verified
+    /// for exact DAG ordering and non-omission.
     pub(super) fn runnable_certified_ops_for_seal(
         &mut self,
         epoch: EpochId,
         reserves: &SealReserves,
         seal_time_unix: u64,
+        allow_missing_bodies: bool,
     ) -> Option<BTreeSet<Hash32>> {
         let DagOrderRefCheck::CheckOps { certified_ops } = check_seal_dag_order_ref(
             self.config.rules.rules_at(epoch).certified_bft_dag_ordering,
@@ -1526,11 +1535,13 @@ impl NodeState {
         ) else {
             return Some(BTreeSet::new());
         };
-        // Ensure every certified op body is present locally before judging (`body_with_kind` covers
-        // both plain `NodeRpcRequest` and wrapped `ConsensusTx` ops).
-        for &op_id in &certified_ops {
-            let (enc, is_ctx) = self.settlement.contract_ops.body_with_kind(&op_id)?;
-            contract_ops::ContractOps::decode_held_request(enc, is_ctx)?;
+        if !allow_missing_bodies {
+            // Ensure every certified op body is present locally before judging (`body_with_kind`
+            // covers both plain `NodeRpcRequest` and wrapped `ConsensusTx` ops).
+            for &op_id in &certified_ops {
+                let (enc, is_ctx) = self.settlement.contract_ops.body_with_kind(&op_id)?;
+                contract_ops::ContractOps::decode_held_request(enc, is_ctx)?;
+            }
         }
         // C-05: Compute the exact same conflict-deduplicated runnable subset via the canonical
         // proposer selector (`select_runnable_seal_ops_canonical`, `prune_ineligible = false`) so
@@ -1584,20 +1595,25 @@ impl NodeState {
         };
 
         // Ensure every certified op body is present locally before judging (`body_with_kind` covers
-        // both plain `NodeRpcRequest` and wrapped `ConsensusTx` ops).
-        for &op_id in &certified_ops {
-            let has_valid_body = self
-                .settlement
-                .contract_ops
-                .body_with_kind(&op_id)
-                .is_some_and(|(enc, is_ctx)| {
-                    contract_ops::ContractOps::decode_held_request(enc, is_ctx).is_some()
-                });
-            if !has_valid_body {
-                // Ask for missing certified op body before judging.
-                self.request_missing_ops(&[op_id], from);
-                return Some(Verdict::AwaitingOps);
-            }
+        // both plain `NodeRpcRequest` and wrapped `ConsensusTx` ops). Request ALL missing op IDs
+        // across all peers in one batch so a relayer lacking an op cannot stall fetch behind
+        // `OP_REQUEST_EVERY`.
+        let missing_certified: Vec<Hash32> = certified_ops
+            .iter()
+            .copied()
+            .filter(|op_id| {
+                !self
+                    .settlement
+                    .contract_ops
+                    .body_with_kind(op_id)
+                    .is_some_and(|(enc, is_ctx)| {
+                        contract_ops::ContractOps::decode_held_request(enc, is_ctx).is_some()
+                    })
+            })
+            .collect();
+        if !missing_certified.is_empty() {
+            self.request_missing_ops(&missing_certified, None);
+            return Some(Verdict::AwaitingOps);
         }
 
         // C-05: Use the exact canonical conflict-deduplicating proposer selector
