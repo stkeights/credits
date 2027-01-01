@@ -1,4 +1,4 @@
-﻿## ============================================================================================== ##
+## ============================================================================================== ##
 ##                          ..::-----::..                                                         ##
 ##                    ..::--=============--::..                     CREDITS (XCR)                 ##
 ##              ..::--=========================--::..               ----------------------------- ##
@@ -436,7 +436,7 @@ function Publish-ManifestToBranch([string]$TargetRepo) {
         Write-Host "  $TargetRepo $ManifestBranch already has this manifest"
     } else {
         Invoke-Checked "Commit in $TargetRepo" {
-            & git -C $Work -c user.name="Sam Keightley" -c user.email="288668458+OctoKeights@users.noreply.github.com" commit --quiet -m "release(desktop): signed manifest for Credits Desktop $FullVersion"
+            & git -C $Work -c user.name="Sam Keightley" -c user.email="288668458+stkeights@users.noreply.github.com" commit --quiet -m "release(desktop): signed manifest for Credits Desktop $FullVersion"
         }
         Invoke-Checked "Push to $TargetRepo $ManifestBranch" { & git @Cred -C $Work push --quiet origin "HEAD:refs/heads/$ManifestBranch" }
         Write-Host "  $TargetRepo $ManifestBranch now serves $FullVersion"

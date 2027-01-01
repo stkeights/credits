@@ -29,7 +29,7 @@ xcr-state-transition = { path = "../../xcr-protocol/crates/contracts/xcr-state-t
 xcr-wire-protocol = { path = "../../xcr-protocol/crates/messages/xcr-wire-protocol" }
 xcr-p2p = { path = "../crates/xcr-p2p" }
 
-[patch."https://github.com/xcr-org/xcr-protocol.git"]
+[patch."https://github.com/stkeights/credits-protocol.git"]
 xcr-bulletproofs = { path = "../../xcr-protocol/crates/proofs/xcr-bulletproofs" }
 xcr-codec = { path = "../../xcr-protocol/crates/messages/xcr-codec" }
 xcr-consensus = { path = "../../xcr-protocol/crates/consensus/xcr-consensus" }

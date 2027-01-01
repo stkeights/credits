@@ -9,26 +9,26 @@ repository.workspace = true
 description = "Loopback-only browser wallet UI, <xcr-micropass> visitor wallet, and standalone practice-chain sandbox for Credits (XCR)."
 
 [dependencies]
-xcr-http-kit = { git = "https://github.com/xcr-org/xcr-services.git", rev = "82c2cccf0bcb8159b5d0e073edaf5b0d84ac8cd8" }
-xcr-tx-broadcaster = { git = "https://github.com/xcr-org/xcr-services.git", rev = "82c2cccf0bcb8159b5d0e073edaf5b0d84ac8cd8" }
-xcr-merchant-pos = { git = "https://github.com/xcr-org/xcr-services.git", rev = "82c2cccf0bcb8159b5d0e073edaf5b0d84ac8cd8" }
-xcr-http402 = { git = "https://github.com/xcr-org/xcr-services.git", rev = "82c2cccf0bcb8159b5d0e073edaf5b0d84ac8cd8" }
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
-xcr-ponc = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
-xcr-bulletproofs = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
-xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
-xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
-xcr-state-transition = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
-xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
-xcr-wal-store = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
-xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
-xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
-xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
+xcr-http-kit = { path = "../../../../../services/services/gateway/crates/xcr-http-kit" }
+xcr-tx-broadcaster = { path = "../../../../../services/services/gateway/crates/xcr-tx-broadcaster" }
+xcr-merchant-pos = { path = "../../../../../services/services/gateway/crates/xcr-merchant-pos" }
+xcr-http402 = { path = "../../../../../services/services/gateway/crates/xcr-http402" }
+xcr-primitives = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-ponc = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-bulletproofs = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-state = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-contracts = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-state-transition = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-consensus = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-wire-protocol = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-wal-store = { path = "../../../../../core/crates/xcr-wal-store" }
+xcr-p2p = { path = "../../../../../core/crates/xcr-p2p" }
+xcr-sdk = { path = "../../../../../core/crates/xcr-sdk" }
+xcr-wallet = { path = "../../../../../core/crates/xcr-wallet" }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
+xcr-node = { path = "../../../../../core/crates/xcr-node" }

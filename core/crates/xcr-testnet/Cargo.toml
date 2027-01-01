@@ -6,19 +6,19 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 repository.workspace = true
-description = "Network tests for Credits (XCR): a private network of real node processes on one machine, with a relay that adds latency, loss and partitions (docs/TESTING.md §3 and §4)."
+description = "Network tests for Credits (XCR): a private network of real node processes on one machine, with a relay that adds latency, loss and partitions (docs/TESTING.md Â§3 and Â§4)."
 
 [[bin]]
 name = "xcr-testnet-node"
 path = "src/bin/xcr-testnet-node.rs"
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83" }
-xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83" }
-xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83" }
-xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83" }
+xcr-primitives = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-consensus = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-contracts = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-wire-protocol = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-state = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
 xcr-gpu-sys = { path = "../xcr-gpu-sys" }
 xcr-net-socket = { path = "../xcr-net-socket" }
 xcr-node = { path = "../xcr-node" }
@@ -29,9 +29,9 @@ xcr-secrets = { path = "../xcr-secrets" }
 xcr-wallet = { path = "../xcr-wallet" }
 
 [dev-dependencies]
-xcr-epoch-kernel = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83" }
-xcr-ponc = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83" }
-xcr-state-transition = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83" }
+xcr-epoch-kernel = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-ponc = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-state-transition = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
 xcr-wal-store = { path = "../xcr-wal-store" }
 
 

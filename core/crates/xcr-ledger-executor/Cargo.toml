@@ -9,24 +9,24 @@ repository.workspace = true
 description = "The node's ledger: accounts, contracts, pools, vaults, and the other requests a seal applies."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83" }
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83" }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83" }
-xcr-epoch-kernel = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83" }
+xcr-primitives = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-consensus = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-epoch-kernel = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
 xcr-p2p = { path = "../xcr-p2p" }
 xcr-secrets = { path = "../xcr-secrets" }
 xcr-wal-store = { path = "../xcr-wal-store" }
-xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83" }
-xcr-state = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83" }
-xcr-state-transition = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83" }
-xcr-stark = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83" }
-xcr-stark-circuits = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83" }
-xcr-wire-protocol = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83" }
+xcr-contracts = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-state = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-state-transition = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-stark = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-stark-circuits = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-wire-protocol = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
 
 [dev-dependencies]
-xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83", features = ["release-suite"] }
-xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "1cac531918fe97b09aabf703aff2ceb6e6022e83", features = ["release-suite"] }
+xcr-consensus = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e", features = ["release-suite"] }
+xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e", features = ["release-suite"] }
 xcr-sdk = { path = "../xcr-sdk" }
 
 [lints]

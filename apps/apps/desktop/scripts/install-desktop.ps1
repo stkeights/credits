@@ -94,8 +94,8 @@ $PinnedTag = ""
 # The release authority: the keys every Credits Desktop build pins (xcr-core,
 # crates/xcr-release/src/release_authority.rs, set by the key ceremony in its
 # docs/KEY_CEREMONY.md). A test keeps these equal to the keys the app is built with.
-$ReleaseClassicalKey = "595bf972fe2a4284ec08efe0715245a8d94ad00857c6e0cb352937ba4508cff9"
-$ReleaseAuthorityKey = ""
+$ReleaseClassicalKey = "e040606c01755a9c7c80ea9ef958cb1a3b7ca4814ef84eba14f2545cf357caf0"
+$ReleaseAuthorityKey = "047607a9f259aea2fb71c55a7bced469bc9e5cb5b6652e9126d7b39fea3c7cbc35"
 # xcr-release-verify.exe: the xcr-core release it is downloaded from and its SHA-256.
 $VerifierTag = ""
 $VerifierSha256 = ""

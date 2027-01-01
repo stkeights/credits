@@ -85,4 +85,4 @@ allow-registry = []
 allow-git = []
 
 [sources.allow-org]
-github = ["xcr-org"]
+github = ["stkeights"]

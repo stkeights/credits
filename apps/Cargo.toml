@@ -17,7 +17,7 @@ version = "0.5.7"
 edition = "2024"
 rust-version = "1.100.0"
 license = "Apache-2.0"
-repository = "https://github.com/xcr-org/xcr-apps"
+repository = "https://github.com/stkeights/credits"
 publish = false
 
 [workspace.lints.rust]

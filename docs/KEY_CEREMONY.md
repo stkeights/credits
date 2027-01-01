@@ -16,7 +16,7 @@
 | Ceremony artifact | Format & threshold | Storage & pinning |
 | :--- | :--- | :--- |
 | **Custodian authentication keys** (`KEY-1`–`KEY-5`) | `HybridSchnorr25519MlDsa65` (`04…`, 66 hex) | Encrypted with each custodian's passphrase on individual USB sticks; no person or place holds 3 keys |
-| **Founder's launch key** (`KEY-C`) | Curve25519 Schnorr (`595bf972…cff9`, 64 hex) | Already pinned in `OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX`; cannot publish alone |
+| **Founder's launch key** (`KEY-C`) | Curve25519 Schnorr (`e040606c…caf0`, 64 hex) | Already pinned in `OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX`; cannot publish alone |
 | **Release authority key** | `HybridMultisig` (`05…`, 66 hex; majority `k = floor(n/2) + 1`, e.g. 3-of-5) | Pinned in `OFFICIAL_RELEASE_AUTHORITY_KEY_HEX` (`release_wire/authority.rs`) |
 | **Succession shares** | 2-of-3 Shamir URIs (`xcrshare1_2of3_…`) per wallet | Handwritten on paper cards in tamper-evident envelopes; each holder holds shares for one custodian only |
 | **Public record** (`PUBLIC`) | `public-1..5.txt`, `public-C.txt`, `policy.txt`, `SHA256SUMS` | Separate USB stick verified secret-free before leaving the room |
@@ -37,7 +37,7 @@ The governing rule is in [UPGRADES.md](UPGRADES.md) §11 (*Making the keys*), an
   stored on its own USB stick, `KEY-1` to `KEY-5`. Each key custodian keeps their stick in a
   different place. No person or place ever holds three keys.
 - **One pinned authentication key.** The launch key the founder already made, on stick `KEY-C`.
-  It is `595bf972fe2a4284ec08efe0715245a8d94ad00857c6e0cb352937ba4508cff9`, already pinned in
+  It is `e040606c01755a9c7c80ea9ef958cb1a3b7ca4814ef84eba14f2545cf357caf0`, already pinned in
   `OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX`. The ceremony does not make another one. Its
   signature authenticates every updated version, and so do the key custodians' authentication keys.
   An updated version is accepted only when this signature and 3 of the 5 key custodian signatures
@@ -230,7 +230,7 @@ in §5.3.1 and is not generated here.
       ./xcr-cli release-keygen --wallet /mnt/key/release-C.wallet | tee public-C.txt
       ```
       The line `Authentication key` must be
-      `595bf972fe2a4284ec08efe0715245a8d94ad00857c6e0cb352937ba4508cff9`.
+      `e040606c01755a9c7c80ea9ef958cb1a3b7ca4814ef84eba14f2545cf357caf0`.
       If it is anything else, stop.
 - [ ] Encrypt it, check the passphrase, make the three succession shares, test two of them, and
       seal the stick and the cards, using the same steps as §5.3 with `N=C`.

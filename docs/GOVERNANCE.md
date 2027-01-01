@@ -352,7 +352,7 @@ project starts taking outside pull requests, for each versioned repository (for
 
 **Organisation (`github.com/xcr-org` → Settings).**
 1. Authentication security: require two-factor authentication for everyone.
-2. Teams: create `maintainers` and `consensus-reviewers`, then replace `@OctoKeights` in each
+2. Teams: create `maintainers` and `consensus-reviewers`, then replace `@stkeights` in each
    repository's `.github/CODEOWNERS` with `@xcr-org/maintainers`, and in the rules-layer lines of
    `xcr-core` with `@xcr-org/consensus-reviewers`.
 

@@ -1,0 +1,25 @@
+# Rust / Cargo
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Node / Web
+node_modules/
+dist/
+pkg/
+.next/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Local data / logs / secrets
+*.log
+*.env
+.env.*
+!.env.example

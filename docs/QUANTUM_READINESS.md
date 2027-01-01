@@ -213,7 +213,7 @@ only replaced, so the software now recognises them and moves people off them:
 
 1. **Release-signing key: replaced 2026-11-30 (and rotated again in December 2026).** The original key (`7c597663533b…`) predated the
    OS-CSPRNG fix and was replaced on 2026-11-30 (`5209f3b37291…`), then superseded by the current
-   version-marked classical authentication key (`595bf972fe2a…`), stored strictly offline
+   version-marked classical authentication key (`e040606c0175…`), stored strictly offline
    with an air-gapped 24-word paper backup, and `OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX` pins it. The
    handover release, build 117 (`0.4.117.696abc1`), rotated installed apps off the pre-CSPRNG key.
 2. **Validators: replaced 2026-11-30 (historical testnet note).** During the 2026-11-30 pre-launch testnet transition, the three early testnet validators rotated to build 119
