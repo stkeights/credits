@@ -3,16 +3,16 @@
 # GitHub requests a review from the owners of every path a pull request touches once
 # "Require review from Code Owners" is enabled in the branch ruleset (not active yet).
 #
-# When organisation teams are created, replace @stkeigh with @xcr-org/maintainers on the
+# When organisation teams are created, replace @stkeights with @xcr-org/maintainers on the
 # catch-all line and @xcr-org/consensus-reviewers on key-derivation and supply-chain paths.
 
-*                               @stkeigh
+*                               @stkeights
 
 # Operator key derivation, passphrase handling, and CLI entrypoint.
-/crates/xcr-operator-keys/      @stkeigh
+/crates/xcr-operator-keys/      @stkeights
 
 # Supply-chain policy, lockfile, and CI workflows.
-/Cargo.toml                     @stkeigh
-/Cargo.lock                     @stkeigh
-/deny.toml                      @stkeigh
-/.github/                       @stkeigh
+/Cargo.toml                     @stkeights
+/Cargo.lock                     @stkeights
+/deny.toml                      @stkeights
+/.github/                       @stkeights

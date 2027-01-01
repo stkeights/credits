@@ -3,24 +3,24 @@
 # GitHub requests a review from the owners of every path a pull request touches once
 # "Require review from Code Owners" is enabled in the branch ruleset (not active yet).
 #
-# When organisation teams are created, replace @stkeigh with @xcr-org/maintainers on the
+# When organisation teams are created, replace @stkeights with @xcr-org/maintainers on the
 # catch-all line and @xcr-org/consensus-reviewers on FFI, node lifecycle, and installer paths.
 
-*                                   @stkeigh
+*                                   @stkeights
 
 # Sole crate allowed to use `unsafe` OS terminal & process FFI.
-/crates/xcr-console-sys/            @stkeigh
+/crates/xcr-console-sys/            @stkeights
 
 # Wallet sealing/recovery, node lifecycle/self-update hooks, and binary entrypoint.
-/crates/xcr-console-wallet/         @stkeigh
-/crates/xcr-console-node/           @stkeigh
-/crates/xcr-console/                @stkeigh
-/crates/xcr-console-ui/             @stkeigh
-/crates/xcr-console-render/         @stkeigh
+/crates/xcr-console-wallet/         @stkeights
+/crates/xcr-console-node/           @stkeights
+/crates/xcr-console/                @stkeights
+/crates/xcr-console-ui/             @stkeights
+/crates/xcr-console-render/         @stkeights
 
 # Source install scripts, workspace manifests, and CI workflows.
-/install.sh                         @stkeigh
-/install.ps1                        @stkeigh
-/Cargo.toml                         @stkeigh
-/Cargo.lock                         @stkeigh
-/.github/                           @stkeigh
+/install.sh                         @stkeights
+/install.ps1                        @stkeights
+/Cargo.toml                         @stkeights
+/Cargo.lock                         @stkeights
+/.github/                           @stkeights

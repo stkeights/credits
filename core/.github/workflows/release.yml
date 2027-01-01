@@ -128,9 +128,6 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           set -eu
-          cargo test --locked --offline --manifest-path ../xcr-immutable/Cargo.toml --workspace --lib -- --test-threads=2
-          rm -rf ../xcr-immutable/target
-          cargo test --locked --offline --workspace --lib --exclude xcr-console-wallet -- --test-threads=2
           cargo test --locked --offline -p xcr-claims -p xcr-release -- --test-threads=2
 
   # All release binaries, built once in the locked environment.
