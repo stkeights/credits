@@ -37,9 +37,9 @@
 //! Dynamically discovers and polls live nodes over UDP (`GetPeers` + `GetNetworkTelemetry` /
 //! `GetStatus`) with a 2-second in-memory cache so public web traffic never amplifies node load,
 //! publishes aggregate **network-only** ledger state (`epoch`, `circulating_supply`,
-//! `total_burned`, `finalized_tx_count`, `canonical_state_root`, `network_online`,
-//! `consensus_synced`) with **zero per-device or server listings**, and serves `/api/inspect`
-//! `<256B` Merkle inclusion proof verification.
+//! `total_burned`, `finalized_tx_count`, `active_miners`, `canonical_state_root`,
+//! `network_online`, `consensus_synced`) with **zero per-device or server listings**, and serves
+//! `/api/inspect` `<256B` Merkle inclusion proof verification.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -103,6 +103,7 @@ struct NodeSample {
     circulating_supply: Amount,
     total_burned: Amount,
     finalized_tx_count: u64,
+    active_miners: u32,
     /// `None` while the node is offline. Kept as a hash, never as text a peer sent.
     state_root: Option<Hash32>,
 }
@@ -123,6 +124,7 @@ fn probe_single_node(ep: SocketAddr, trusted_seed: bool) -> NodeSample {
         total_burned,
         finalized_tx_count,
         state_root,
+        active_miners,
         ..
     }) = rpc_call(
         ep,
@@ -137,6 +139,7 @@ fn probe_single_node(ep: SocketAddr, trusted_seed: bool) -> NodeSample {
             circulating_supply,
             total_burned,
             finalized_tx_count,
+            active_miners,
             state_root: Some(state_root),
         };
     }
@@ -157,6 +160,7 @@ fn probe_single_node(ep: SocketAddr, trusted_seed: bool) -> NodeSample {
             circulating_supply,
             total_burned,
             finalized_tx_count,
+            active_miners: 0,
             state_root: Some(state_root),
         },
         _ => NodeSample {
@@ -167,6 +171,7 @@ fn probe_single_node(ep: SocketAddr, trusted_seed: bool) -> NodeSample {
             circulating_supply: Amount::ZERO,
             total_burned: Amount::ZERO,
             finalized_tx_count: 0,
+            active_miners: 0,
             state_root: None,
         },
     }
@@ -432,13 +437,14 @@ fn explorer_json_from_with_prev(
     let (best, consensus_synced) = select_canonical_sample(samples);
     let network_online = best.is_some();
 
-    let (highest_epoch, circulating_str, burned_str, tx_count, canonical_root) =
+    let (highest_epoch, circulating_str, burned_str, tx_count, active_miners, canonical_root) =
         if let Some(top) = best {
             (
                 top.epoch,
                 top.circulating_supply.format_symbolic(),
                 top.total_burned.format_symbolic(),
                 top.finalized_tx_count,
+                top.active_miners,
                 top.state_root
                     .map_or_else(|| String::from("offline"), |root| root.to_string()),
             )
@@ -447,6 +453,7 @@ fn explorer_json_from_with_prev(
                 0,
                 Amount::ZERO.format_symbolic(),
                 Amount::ZERO.format_symbolic(),
+                0,
                 0,
                 String::from("offline"),
             )
@@ -464,7 +471,7 @@ fn explorer_json_from_with_prev(
     };
 
     format!(
-        r#"{{"generated_unix":{},"network":"{}","mainnet_genesis_utc":"{}","seconds_to_mainnet_genesis":{},"network_online":{},"consensus_synced":{},"epoch":{},"epoch_changed_unix":{},"circulating_supply":"{}","total_burned":"{}","finalized_tx_count":{},"finalized_tx_count_str":"{}","canonical_state_root":"{}"}}"#,
+        r#"{{"generated_unix":{},"network":"{}","mainnet_genesis_utc":"{}","seconds_to_mainnet_genesis":{},"network_online":{},"consensus_synced":{},"epoch":{},"epoch_changed_unix":{},"circulating_supply":"{}","total_burned":"{}","finalized_tx_count":{},"finalized_tx_count_str":"{}","active_miners":{},"canonical_state_root":"{}"}}"#,
         now_unix,
         network.chain_id(),
         MAINNET_GENESIS_ISO8601,
@@ -477,6 +484,7 @@ fn explorer_json_from_with_prev(
         burned_str,
         tx_count,
         tx_count,
+        active_miners,
         json_escape(&canonical_root),
     )
 }
@@ -1190,8 +1198,10 @@ mod tests {
             r#""mainnet_genesis_utc":"{MAINNET_GENESIS_ISO8601}""#
         )));
         assert!(json.contains(r#""network_online":false"#));
+        assert!(json.contains(r#""active_miners":0"#), "{json}");
         assert!(!json.contains(r#""validators""#));
         assert!(!json.contains(r#""nodes_online_now""#));
+        assert!(!json.contains("127.0.0.1"), "{json}");
 
         // Once /api/explorer has populated a fresh snapshot, GET /healthz returns 200 OK.
         let (hz_post_code, hz_post_body) = http_request(addr, "GET", "/healthz").unwrap();
@@ -1253,7 +1263,7 @@ mod tests {
 
     #[test]
     fn the_snapshot_holds_only_numbers_amounts_and_hashes() {
-        let sample = |online, epoch, root: Option<[u8; 32]>| NodeSample {
+        let sample = |online, epoch, active_miners, root: Option<[u8; 32]>| NodeSample {
             endpoint: "203.0.113.7:9501".parse().unwrap(),
             trusted_seed: true,
             online,
@@ -1261,18 +1271,22 @@ mod tests {
             circulating_supply: Amount::from_bits(u128::from(u64::MAX)),
             total_burned: Amount::from_bits(75),
             finalized_tx_count: u64::MAX,
+            active_miners,
             state_root: root.map(Hash32),
         };
-        let cases = [
-            vec![],
-            vec![sample(false, 0, None)],
-            vec![
-                sample(true, u64::MAX, Some([0xab; 32])),
-                sample(true, 3, Some([0x3c; 32])),
-            ],
-            vec![sample(true, 9, None)],
+        let cases: [(Vec<NodeSample>, u32); 4] = [
+            (vec![], 0),
+            (vec![sample(false, 0, 99, None)], 0),
+            (
+                vec![
+                    sample(true, u64::MAX, 17, Some([0xab; 32])),
+                    sample(true, 3, 29, Some([0x3c; 32])),
+                ],
+                29,
+            ),
+            (vec![sample(true, 9, 42, None)], 42),
         ];
-        for samples in &cases {
+        for (samples, expected_active_miners) in &cases {
             for network in [NetworkProfile::TestnetBeta, NetworkProfile::Mainnet] {
                 let json = explorer_json_from(samples, network, 1_800_000_000);
                 // The same rule the publishing job applies: a small flat object whose text is
@@ -1286,6 +1300,17 @@ mod tests {
                     "{json}"
                 );
                 assert!(!json.contains("203.0.113.7"), "no node address: {json}");
+                assert!(!json.contains(r#""validators""#), "{json}");
+                assert!(!json.contains(r#""nodes_online_now""#), "{json}");
+                assert!(
+                    json.contains(&format!(r#""active_miners":{expected_active_miners}"#)),
+                    "expected aggregate active_miners={expected_active_miners} in {json}"
+                );
+                assert_eq!(
+                    extract_json_u64(&json, "active_miners"),
+                    Some(u64::from(*expected_active_miners)),
+                    "{json}"
+                );
                 let root = json
                     .split(r#""canonical_state_root":""#)
                     .nth(1)
@@ -1342,6 +1367,7 @@ mod tests {
             circulating_supply: Amount::from_bits(1_000),
             total_burned: Amount::from_bits(10),
             finalized_tx_count: 50,
+            active_miners: 7,
             state_root: Some(root),
         };
         // 2 honest trusted seeds vs 1 rogue trusted seed + 5 untrusted GetPeers peers claiming
@@ -1507,6 +1533,7 @@ mod tests {
             explorer_snapshot_json_with_peers(&untrusted_only, NetworkProfile::TestnetBeta);
         assert!(snap_untrusted.contains(r#""consensus_synced":false"#));
         assert!(snap_untrusted.contains(r#""network_online":false"#));
+        assert!(snap_untrusted.contains(r#""active_miners":0"#));
 
         // 2b. Single trusted seed returning a forged/bad Merkle proof MUST return `{"paid":false}`.
         let leaf_bad = leaf;
@@ -1552,8 +1579,21 @@ mod tests {
         bad_stop.store(true, Ordering::Relaxed);
 
         // 2c. Explicitly trusted seed returning valid Merkle proof matching `canonical_root`
-        //     passes both `/api/checkout-status` AND `/api/inspect` (with lossless `nonce_str`).
+        //     passes both `/api/checkout-status` AND `/api/inspect` (with lossless `nonce_str`),
+        //     and propagates strictly aggregate `active_miners` into the explorer snapshot.
         let trusted_peer = vec![ExplorerSeed::trusted("TrustedSeed", dht_addr)];
+        let snap_trusted =
+            explorer_snapshot_json_with_peers(&trusted_peer, NetworkProfile::TestnetBeta);
+        assert!(
+            snap_trusted.contains(r#""network_online":true"#),
+            "{snap_trusted}"
+        );
+        assert!(
+            snap_trusted.contains(r#""active_miners":4"#),
+            "{snap_trusted}"
+        );
+        assert!(!snap_trusted.contains("127.0.0.1"), "{snap_trusted}");
+        assert!(!snap_trusted.contains("TrustedSeed"), "{snap_trusted}");
         let (st_ok, body_ok) =
             build_checkout_status_response(&trusted_peer, &target_hex, min_amt, None);
         assert_eq!(st_ok, "200 OK");
@@ -1691,6 +1731,7 @@ mod tests {
             circulating_supply: Amount::from_credits(10).unwrap(),
             total_burned: Amount::ZERO,
             finalized_tx_count: u64::MAX,
+            active_miners: 12,
             state_root: Some(Hash32([0x44; 32])),
         };
         let json = explorer_json_from(&[huge], NetworkProfile::Mainnet, 1_800_000_000);
@@ -1702,6 +1743,8 @@ mod tests {
             json.contains(r#""finalized_tx_count_str":"18446744073709551615""#),
             "{json}"
         );
+        assert!(json.contains(r#""active_miners":12"#), "{json}");
+        assert!(!json.contains("203.0.113.7"), "{json}");
     }
 
     #[test]
