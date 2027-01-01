@@ -118,9 +118,16 @@ impl NodeState {
             .iter()
             .find(|seal| seal.epoch == epoch && (any || seal.seal_id == seal_id))
         {
-            // The decision first, so the peer knows which contents to keep.
-            replies.extend(seal.commit.clone());
-            replies.push(seal.body.clone());
+            if any {
+                // The decision first, so the peer knows which contents to keep.
+                replies.extend(seal.commit.clone());
+                replies.push(seal.body.clone());
+            } else {
+                // The peer already verified the certificate and specifically asked for this
+                // seal's body: send only the body so we don't starve it behind redundant
+                // certificate/key-bundle bytes.
+                replies.push(seal.body.clone());
+            }
             // A node still in Epoch 0 takes a peer's Epoch 0 seal only if it was made while the
             // node itself was in Epoch 0 and credits the work it knows of. One that started
             // after the seal was made, or that the seal leaves out, syncs instead, through the
@@ -167,10 +174,31 @@ impl NodeState {
             replies.push(body.message());
         }
         if !replies.is_empty() {
-            // Also include up to 2 signer key bundles (rotating across replies) so a lagging peer
-            // on a partial mesh that missed a committee member's `ValidatorKeyBundle` can still
-            // verify the returned `SealCommit` / `SealLinkProof` without overflowing per-peer
-            // fragment reassembly slots (`MAX_PENDING_PER_PEER = 8`).
+            self.consensus.seal.last_reply.insert(src, now);
+        }
+        // Emit the requested seal replies FIRST so optional signer `ValidatorKeyBundle`s never
+        // exhaust `allow_response_bytes` before `SealCommit` / `SealBody` are sent.
+        for reply in &replies {
+            if !self.peers.p2p_request_budget.allow_response_bytes(
+                src,
+                reply.encoded_size_hint(),
+                false,
+                now,
+            ) {
+                break;
+            }
+            let _ = send_encrypted(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                src,
+                reply,
+            );
+        }
+        if any && !replies.is_empty() {
+            // Also include up to 2 signer key bundles (rotating monotonically across replies) so a
+            // lagging peer on a partial mesh that missed a committee member's `ValidatorKeyBundle`
+            // can still verify the returned `SealCommit` / `SealLinkProof` without overflowing
+            // per-peer fragment reassembly slots (`MAX_PENDING_PER_PEER = 8`).
             let mut signer_addrs = Vec::new();
             for reply in &replies {
                 match reply {
@@ -190,10 +218,9 @@ impl NodeState {
                 }
             }
             if !signer_addrs.is_empty() {
-                let start = (self.consensus.active_epoch.0 as usize)
-                    .wrapping_add(src.port() as usize)
-                    .wrapping_add(self.consensus.seal.last_reply.len())
-                    % signer_addrs.len();
+                let start = self.consensus.seal.bundle_reply_cursor % signer_addrs.len();
+                self.consensus.seal.bundle_reply_cursor =
+                    self.consensus.seal.bundle_reply_cursor.wrapping_add(2);
                 let mut sent_bundles = 0usize;
                 for offset in 0..signer_addrs.len() {
                     if sent_bundles >= 2 {
@@ -226,30 +253,18 @@ impl NodeState {
                     }
                 }
             }
-            self.consensus.seal.last_reply.insert(src, now);
-        }
-        for reply in &replies {
-            if !self.peers.p2p_request_budget.allow_response_bytes(
-                src,
-                reply.encoded_size_hint(),
-                false,
-                now,
-            ) {
-                break;
-            }
-            let _ = send_encrypted(
-                &mut self.peers.endpoint,
-                &mut self.peers.sessions,
-                src,
-                reply,
-            );
         }
         Ok(Flow::Continue)
     }
 
-    /// Asks `peer` for the seal of this node's active epoch, which the peer has moved past, at
+    /// Asks `peer` for a specific seal (`seal_id == ZERO` means any decided seal for `epoch`), at
     /// most every [`CATCH_UP_REQUEST_EVERY`] per peer.
-    pub(super) fn request_missed_seal(&mut self, peer: SocketAddr) {
+    pub(super) fn request_missed_seal_by_id(
+        &mut self,
+        peer: SocketAddr,
+        epoch: EpochId,
+        seal_id: Hash32,
+    ) {
         let now = Instant::now();
         let asked = &mut self.consensus.seal.catch_up_asked;
         asked.retain(|_, at| now.saturating_duration_since(*at) < CATCH_UP_REQUEST_EVERY);
@@ -261,10 +276,17 @@ impl NodeState {
             &mut self.peers.endpoint,
             &mut self.peers.sessions,
             peer,
-            &P2pMessage::RequestSeal {
-                epoch: self.consensus.active_epoch,
-                seal_id: Hash32::from_bytes([0u8; 32]),
-            },
+            &P2pMessage::RequestSeal { epoch, seal_id },
+        );
+    }
+
+    /// Asks `peer` for the seal of this node's active epoch, which the peer has moved past, at
+    /// most every [`CATCH_UP_REQUEST_EVERY`] per peer.
+    pub(super) fn request_missed_seal(&mut self, peer: SocketAddr) {
+        self.request_missed_seal_by_id(
+            peer,
+            self.consensus.active_epoch,
+            Hash32::from_bytes([0u8; 32]),
         );
     }
 
@@ -347,7 +369,86 @@ impl NodeState {
                 .is_none_or(|(known, _)| known < self.consensus.active_epoch || epoch > known)
         {
             self.consensus.seal.proven_behind = Some((epoch, peer));
+            self.consensus
+                .seal
+                .behind_since
+                .get_or_insert_with(Instant::now);
         }
+    }
+
+    /// Periodically retries missing decided `SealBody` requests while `proven_behind` is within
+    /// [`CATCH_UP_PATIENCE`], and falls back to full certified state sync once patience expires so
+    /// a lagging node never stalls indefinitely on a dropped or unverified single-epoch seal.
+    pub(super) fn drive_proven_behind_catch_up(&mut self) {
+        if self.consensus.standby_locked || self.peers.wan_sync.peer.is_some() {
+            return;
+        }
+        let Some((proven_epoch, prover)) = self
+            .consensus
+            .seal
+            .proven_behind
+            .filter(|(epoch, _)| *epoch >= self.consensus.active_epoch)
+        else {
+            return;
+        };
+        let elapsed = self
+            .consensus
+            .seal
+            .behind_since
+            .get_or_insert_with(Instant::now)
+            .elapsed();
+        if elapsed < CATCH_UP_PATIENCE {
+            if let Some((cert_epoch, seal_id)) = self
+                .consensus
+                .seal
+                .round
+                .as_ref()
+                .and_then(|round| round.certificate.as_ref())
+                .filter(|cert| {
+                    self.consensus
+                        .seal
+                        .round
+                        .as_ref()
+                        .is_none_or(|round| !round.bodies.contains_key(&cert.seal_id))
+                })
+                .map(|cert| (cert.epoch, cert.seal_id))
+            {
+                self.request_missed_seal_by_id(prover, cert_epoch, seal_id);
+            }
+            return;
+        }
+        let cooldown = self
+            .config
+            .cfg
+            .epoch_interval
+            .clamp(DIVERGENCE_SYNC_COOLDOWN, Duration::from_secs(3));
+        if self
+            .consensus
+            .seal
+            .last_catch_up_sync_try
+            .is_some_and(|t| t.elapsed() < cooldown)
+        {
+            return;
+        }
+        self.consensus.seal.last_catch_up_sync_try = Some(Instant::now());
+        if self
+            .peers
+            .sessions
+            .get(&prover)
+            .is_some_and(|p| p.hello.is_some())
+            && self.start_catch_up_sync(prover)
+        {
+            return;
+        }
+        for peer in self.eligible_sync_peers() {
+            if peer == prover {
+                continue;
+            }
+            if self.start_catch_up_sync(peer) {
+                return;
+            }
+        }
+        let _ = proven_epoch;
     }
 
     /// Clears a provisional Epoch 0 `proven_behind` mark from `peer` when `peer` reports it has
@@ -357,6 +458,8 @@ impl NodeState {
             && self.consensus.seal.proven_behind == Some((EpochId(0), peer))
         {
             self.consensus.seal.proven_behind = None;
+            self.consensus.seal.behind_since = None;
+            self.consensus.seal.last_catch_up_sync_try = None;
         }
     }
 

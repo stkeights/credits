@@ -376,7 +376,7 @@ impl NodeState {
             return Ok(Flow::Continue);
         }
         if proposal.epoch > self.consensus.active_epoch {
-            self.request_missed_seal(src);
+            self.catch_up_with(src, proposal.epoch);
             return Ok(Flow::Continue);
         }
         if proposal.epoch < self.consensus.active_epoch {
@@ -388,15 +388,16 @@ impl NodeState {
         let Some(state) = self.consensus.seal.round.as_mut() else {
             return Ok(Flow::Continue);
         };
-        // Peers send a round's proposal again at intervals; one this node has already checked
-        // needs nothing more.
-        if state.relayed.contains(&(proposal.round, proposal.seal_id)) {
-            return Ok(Flow::Continue);
-        }
         let decided_on_it = state
             .certificate
             .as_ref()
             .is_some_and(|certificate| certificate.seal_id == proposal.seal_id);
+        // Peers send a round's proposal again at intervals; one this node has already checked
+        // needs nothing more — unless the committee decided on this seal and we still need its
+        // body to apply it.
+        if !decided_on_it && state.relayed.contains(&(proposal.round, proposal.seal_id)) {
+            return Ok(Flow::Continue);
+        }
         // A proposal for a round far ahead of this node's waits until the node gets there
         // (peers send it again), unless the committee has already decided on that very seal.
         let near = proposal.round
@@ -682,7 +683,7 @@ impl NodeState {
             return Ok(Flow::Continue);
         }
         if vote.epoch > self.consensus.active_epoch {
-            self.request_missed_seal(src);
+            self.catch_up_with(src, vote.epoch);
             return Ok(Flow::Continue);
         }
         if vote.epoch < self.consensus.active_epoch {
@@ -758,7 +759,7 @@ impl NodeState {
             return Ok(Flow::Continue);
         }
         if certificate.epoch > self.consensus.active_epoch {
-            self.request_missed_seal(src);
+            self.catch_up_with(src, certificate.epoch);
             return Ok(Flow::Continue);
         }
         if certificate.epoch < self.consensus.active_epoch {

@@ -286,6 +286,10 @@ pub(crate) struct SealAgreement {
     pub(super) state_diverged: Option<StateDivergence>,
     /// Cooldown timestamp for periodic catch-up sync retries while `state_diverged` is active.
     last_divergence_sync_try: Option<Instant>,
+    /// Cooldown timestamp for periodic fallback state-sync retries while `proven_behind` is active.
+    last_catch_up_sync_try: Option<Instant>,
+    /// Monotonic rotation cursor for `ValidatorKeyBundle` attachments in `on_request_seal`.
+    bundle_reply_cursor: usize,
     last_reply: BTreeMap<SocketAddr, Instant>,
     /// Monotonic instant when Epoch 0 first reached `min_quorum_peers` settled authors so
     /// `rank > 0` founders always observe the full `genesis_turn_delay_secs(rank)` spacing even
@@ -318,6 +322,8 @@ impl SealAgreement {
             proven_behind: None,
             state_diverged: None,
             last_divergence_sync_try: None,
+            last_catch_up_sync_try: None,
+            bundle_reply_cursor: 0,
             last_reply: BTreeMap::new(),
             genesis_quorum_ready_at: None,
         }
@@ -333,6 +339,7 @@ impl SealAgreement {
         self.proven_behind = None;
         self.state_diverged = None;
         self.last_divergence_sync_try = None;
+        self.last_catch_up_sync_try = None;
         self.genesis_quorum_ready_at = None;
     }
 

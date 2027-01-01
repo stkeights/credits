@@ -1416,3 +1416,127 @@ fn not_ready_sync_clears_provisional_epoch0_proven_behind_deadlock() {
     drop(node);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn future_epoch_seal_vote_arms_behind_timer_and_falls_back_to_sync() {
+    let dir = std::env::temp_dir().join(format!(
+        "xcr_future_vote_catchup_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut node = build_mesh_node_state(
+        MeshPeerConfig {
+            network: NetworkProfile::LocalDevnet,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir.clone(),
+            seed_peers: Vec::new(),
+            min_quorum_peers: 3,
+            epoch_interval: Duration::from_secs(60),
+            rules: None,
+        },
+        None,
+    )
+    .unwrap();
+    let peer: SocketAddr = "198.51.100.22:9501".parse().unwrap();
+    let vote = xcr_consensus::SealVote {
+        epoch: EpochId(1),
+        round: 0,
+        kind: SealVoteKind::Prevote,
+        seal_id: None,
+        state_root: Hash32::ZERO,
+        validator: Address::from_bytes([7u8; 32]),
+        signature: Vec::new(),
+        reported_unix: None,
+        wide_state_commitment: None,
+    };
+
+    assert!(node.consensus.seal.behind_since.is_none());
+    let flow = node
+        .on_seal_vote(peer, P2pMessage::SealVote { vote: vote.clone() })
+        .unwrap();
+    assert_eq!(flow, Flow::Continue);
+    assert!(
+        node.consensus.seal.behind_since.is_some(),
+        "future-epoch SealVote must record behind_since via catch_up_with"
+    );
+
+    // Once proven behind and CATCH_UP_PATIENCE has elapsed, a future-epoch SealVote must trigger
+    // fallback whole-state sync even when no GossipShare messages arrive.
+    node.note_proven_behind(EpochId(0), peer);
+    node.consensus.seal.behind_since =
+        Some(Instant::now() - CATCH_UP_PATIENCE - Duration::from_secs(1));
+    node.on_seal_vote(peer, P2pMessage::SealVote { vote })
+        .unwrap();
+    assert_eq!(node.peers.wan_sync.peer, Some(peer));
+
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn drive_proven_behind_catch_up_falls_back_to_sync_after_patience() {
+    let dir = std::env::temp_dir().join(format!(
+        "xcr_drive_proven_behind_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut node = build_mesh_node_state(
+        MeshPeerConfig {
+            network: NetworkProfile::LocalDevnet,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir.clone(),
+            seed_peers: Vec::new(),
+            min_quorum_peers: 3,
+            epoch_interval: Duration::from_secs(60),
+            rules: None,
+        },
+        None,
+    )
+    .unwrap();
+    let peer: SocketAddr = "198.51.100.33:9501".parse().unwrap();
+    let peer_id = Address::from_bytes([9u8; 32]);
+    let now = Instant::now();
+    node.peers.sessions.insert(
+        peer,
+        EstablishedPeer {
+            address: peer_id,
+            static_x25519: [9u8; 32],
+            session: xcr_p2p::Session::with_default_policy(
+                SessionCipher::new(Hash32::from_bytes([9u8; 32]), [0x11; 32], [0x22; 32]),
+                now,
+            ),
+            last_heard: now,
+            hello: Some((1, 1, 1)),
+            hello_sent: true,
+            hello_sent_at: now,
+            last_hello_sent: Some(now),
+            since: now,
+            outbound: true,
+            v4_inbound_flight4_pending: false,
+        },
+    );
+
+    node.note_proven_behind(EpochId(0), peer);
+    assert!(
+        node.consensus.seal.behind_since.is_some(),
+        "note_proven_behind must start the behind_since patience clock"
+    );
+
+    // Within CATCH_UP_PATIENCE, fast SealBody delivery gets first shot (no immediate full sync).
+    node.drive_proven_behind_catch_up();
+    assert!(node.peers.wan_sync.peer.is_none());
+
+    // Once CATCH_UP_PATIENCE elapses without advancing, drive_proven_behind_catch_up must start
+    // full state sync even if no new peer messages arrive.
+    node.consensus.seal.behind_since =
+        Some(Instant::now() - CATCH_UP_PATIENCE - Duration::from_secs(1));
+    node.drive_proven_behind_catch_up();
+    assert_eq!(node.peers.wan_sync.peer, Some(peer));
+
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}

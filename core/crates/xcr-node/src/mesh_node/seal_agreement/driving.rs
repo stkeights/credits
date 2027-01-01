@@ -211,6 +211,7 @@ impl NodeState {
                     return Ok(());
                 }
             }
+            self.drive_proven_behind_catch_up();
         }
 
         // Send this round's messages again at intervals: the vote only stays live if what one
@@ -939,6 +940,7 @@ impl NodeState {
         self.consensus.seal.proven_behind = None;
         self.consensus.seal.state_diverged = None;
         self.consensus.seal.last_divergence_sync_try = None;
+        self.consensus.seal.last_catch_up_sync_try = None;
         self.peers.awaiting_initial_sync = false;
         Ok(())
     }
