@@ -283,6 +283,7 @@ fn canonical_quorum_from_samples(samples: &[NodeSample]) -> Option<(Hash32, usiz
 ///
 /// Returns `(selected_sample, consensus_synced)`.
 fn select_canonical_sample(samples: &[NodeSample]) -> (Option<&NodeSample>, bool) {
+    let trusted_total = samples.iter().filter(|p| p.trusted_seed).count();
     let trusted_online: Vec<&NodeSample> = samples
         .iter()
         .filter(|p| p.online && p.trusted_seed)
@@ -290,7 +291,7 @@ fn select_canonical_sample(samples: &[NodeSample]) -> (Option<&NodeSample>, bool
     if trusted_online.is_empty() {
         return (None, false);
     }
-    let quorum = (trusted_online.len() / 2) + 1;
+    let quorum = (trusted_total / 2) + 1;
     let mut groups: BTreeMap<(u64, Option<[u8; 32]>), Vec<&NodeSample>> = BTreeMap::new();
     for s in &trusted_online {
         groups
@@ -352,12 +353,43 @@ pub fn explorer_snapshot_json_with_peers(
     peers: &[ExplorerSeed],
     network: NetworkProfile,
 ) -> String {
-    build_explorer_json(peers, network).0
+    build_explorer_json(peers, network, None).0
+}
+
+/// Like [`explorer_snapshot_json_with_peers`], preserving `epoch_changed_unix` across runs
+/// whenever `prev_snapshot_json` reports the same canonical epoch so frontends accurately detect
+/// stalled epoch progression instead of falsely displaying "Healthy".
+pub fn explorer_snapshot_json_with_peers_and_prev(
+    peers: &[ExplorerSeed],
+    network: NetworkProfile,
+    prev_snapshot_json: Option<&str>,
+) -> String {
+    build_explorer_json(peers, network, prev_snapshot_json).0
+}
+
+fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
+    let needle = format!(r#""{key}":"#);
+    let idx = json.find(&needle)?;
+    let rest = json[idx + needle.len()..].trim_start();
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn parse_prev_epoch_state(prev_json: &str) -> Option<(u64, u64)> {
+    let prev_epoch = extract_json_u64(prev_json, "epoch")?;
+    let prev_changed = extract_json_u64(prev_json, "epoch_changed_unix")
+        .filter(|&ts| ts > 0)
+        .or_else(|| extract_json_u64(prev_json, "generated_unix").filter(|&ts| ts > 0))?;
+    Some((prev_epoch, prev_changed))
 }
 
 fn build_explorer_json(
     peers: &[ExplorerSeed],
     network: NetworkProfile,
+    prev_snapshot_json: Option<&str>,
 ) -> (String, Option<(Hash32, usize)>) {
     let samples = sample_live_mesh(peers);
     let now_unix = SystemTime::now()
@@ -365,7 +397,11 @@ fn build_explorer_json(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let quorum = canonical_quorum_from_samples(&samples);
-    (explorer_json_from(&samples, network, now_unix), quorum)
+    let prev_epoch_state = prev_snapshot_json.and_then(parse_prev_epoch_state);
+    (
+        explorer_json_from_with_prev(&samples, network, now_unix, prev_epoch_state),
+        quorum,
+    )
 }
 
 /// The snapshot for what the probed nodes answered.
@@ -374,7 +410,17 @@ fn build_explorer_json(
 /// its own type and written out again by this function: no text a peer sent is copied into the
 /// snapshot. The scheduled job that publishes it (`.github/workflows/explorer-snapshot.yml`) checks the
 /// file once more before it goes anywhere.
+#[cfg(test)]
 fn explorer_json_from(samples: &[NodeSample], network: NetworkProfile, now_unix: u64) -> String {
+    explorer_json_from_with_prev(samples, network, now_unix, None)
+}
+
+fn explorer_json_from_with_prev(
+    samples: &[NodeSample],
+    network: NetworkProfile,
+    now_unix: u64,
+    prev_epoch_state: Option<(u64, u64)>,
+) -> String {
     let countdown_secs =
         match VerifiableGenesisBeacon::evaluate_genesis_standby(now_unix, None, None) {
             GenesisStandbyStatus::StandbyCountdown {
@@ -406,8 +452,19 @@ fn explorer_json_from(samples: &[NodeSample], network: NetworkProfile, now_unix:
             )
         };
 
+    let epoch_changed_unix = if !network_online {
+        0
+    } else if let Some((prev_epoch, prev_changed)) = prev_epoch_state
+        && prev_epoch == highest_epoch
+        && prev_changed <= now_unix
+    {
+        prev_changed
+    } else {
+        now_unix
+    };
+
     format!(
-        r#"{{"generated_unix":{},"network":"{}","mainnet_genesis_utc":"{}","seconds_to_mainnet_genesis":{},"network_online":{},"consensus_synced":{},"epoch":{},"circulating_supply":"{}","total_burned":"{}","finalized_tx_count":{},"finalized_tx_count_str":"{}","canonical_state_root":"{}"}}"#,
+        r#"{{"generated_unix":{},"network":"{}","mainnet_genesis_utc":"{}","seconds_to_mainnet_genesis":{},"network_online":{},"consensus_synced":{},"epoch":{},"epoch_changed_unix":{},"circulating_supply":"{}","total_burned":"{}","finalized_tx_count":{},"finalized_tx_count_str":"{}","canonical_state_root":"{}"}}"#,
         now_unix,
         network.chain_id(),
         MAINNET_GENESIS_ISO8601,
@@ -415,6 +472,7 @@ fn explorer_json_from(samples: &[NodeSample], network: NetworkProfile, now_unix:
         network_online,
         consensus_synced,
         highest_epoch,
+        epoch_changed_unix,
         circulating_str,
         burned_str,
         tx_count,
@@ -858,7 +916,8 @@ pub fn serve_explorer_with_peers(
                 {
                     snap.json.clone()
                 } else {
-                    let (built, quorum) = build_explorer_json(&peers, network);
+                    let prev_json = cached_snapshot.as_ref().map(|s| s.json.as_str());
+                    let (built, quorum) = build_explorer_json(&peers, network, prev_json);
                     cached_snapshot = Some(CachedExplorerSnapshot {
                         fetched_at: Instant::now(),
                         json: built.clone(),

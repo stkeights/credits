@@ -12,6 +12,6 @@ pub mod explorer;
 pub use explorer::{
     ExplorerSeed, default_explorer_seeds, explorer_discovered_peers_for_network,
     explorer_seeds_for_network, explorer_snapshot_json, explorer_snapshot_json_for_network,
-    explorer_snapshot_json_with_peers, serve_explorer, serve_explorer_for_network,
-    serve_explorer_with_peers,
+    explorer_snapshot_json_with_peers, explorer_snapshot_json_with_peers_and_prev, serve_explorer,
+    serve_explorer_for_network, serve_explorer_with_peers,
 };

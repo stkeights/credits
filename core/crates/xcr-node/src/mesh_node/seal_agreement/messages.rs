@@ -165,11 +165,19 @@ impl NodeState {
                 .as_ref()
                 .filter(|c| c.epoch == self.consensus.active_epoch);
             let eligible_relays = self.eligible_edge_relays_for_epoch(self.consensus.active_epoch);
-            // `C-04`: never prevote a seal that omits a BFT DAG wave this validator signed.
-            let voted_waves = self
-                .consensus
-                .bft_dag
-                .voted_wave_ids(self.consensus.active_epoch);
+            // `C-04`: never prevote a seal that omits a BFT DAG wave this validator signed
+            // during initial rounds (`proposal.round < 2`, giving restarted validators time to
+            // sync certified waves from peers). If a wave in `dag_votes.bin` still has no
+            // `DagOrderCertificate` by round 2+ (e.g. an empty wave or a wave that never reached
+            // 2/3 before `seal_voting_started` froze voting), fall back to enforcing
+            // `certified_waves` so an uncertifiable wave cannot permanently deadlock finality.
+            let voted_waves = (proposal.round < 2)
+                .then(|| {
+                    self.consensus
+                        .bft_dag
+                        .voted_wave_ids(self.consensus.active_epoch)
+                })
+                .flatten();
             let outcome = judge_proposed_seal(
                 &self.config.rules,
                 self.consensus.active_epoch,

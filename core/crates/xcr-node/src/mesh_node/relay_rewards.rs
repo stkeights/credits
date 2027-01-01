@@ -114,6 +114,9 @@ pub(super) struct RelayBook {
     /// `(relay_node, receipt_root)` pairs referenced by a pending/active seal proposal that MUST
     /// NEVER be evicted under bundle flood (`11 HIGH-02`).
     seal_referenced_roots: BTreeSet<(Address, Hash32)>,
+    /// `(relay_node, receipt_root)` pairs already relayed to peers in `epoch`, preventing
+    /// eviction-induced ping-pong amplification storms across the mesh.
+    relayed_roots: BTreeSet<(Address, Hash32)>,
     /// Latest verified bundle root heard per `relay_node` in `epoch`.
     latest_root_by_relay: BTreeMap<Address, Hash32>,
     /// Unverified bundles waiting for a missing receiver `ValidatorKeyBundle`.
@@ -153,6 +156,7 @@ impl RelayBook {
             earned_keys: BTreeSet::new(),
             bundles_by_root: BTreeMap::new(),
             seal_referenced_roots: BTreeSet::new(),
+            relayed_roots: BTreeSet::new(),
             latest_root_by_relay: BTreeMap::new(),
             pending_bundles: VecDeque::new(),
             seen_inbound_packets: BTreeSet::new(),
@@ -178,6 +182,7 @@ impl RelayBook {
         self.earned_keys.clear();
         self.bundles_by_root.clear();
         self.seal_referenced_roots.clear();
+        self.relayed_roots.clear();
         self.latest_root_by_relay.clear();
         self.pending_bundles.clear();
         self.seen_inbound_packets.clear();
@@ -334,12 +339,26 @@ impl RelayBook {
         }
     }
 
+    /// Returns `true` the first time `(relay_node, root)` is relayed in `self.epoch` (bounded to
+    /// `MAX_SEEN_INBOUND_PACKETS`), preventing any eviction/re-ingress loop from re-broadcasting
+    /// the same bundle more than once per epoch.
+    pub(super) fn mark_relayed(&mut self, relay_node: Address, root: Hash32) -> bool {
+        let key = (relay_node, root);
+        if self.relayed_roots.contains(&key) {
+            return false;
+        }
+        if self.relayed_roots.len() >= MAX_SEEN_INBOUND_PACKETS {
+            return false;
+        }
+        self.relayed_roots.insert(key)
+    }
+
     /// Verifies and stores a `RelayReceiptBundle` for `(epoch, relay_node)` using `bundles` to
     /// authenticate every `receiver_node`.
     ///
     /// Returns:
     /// - `Ok(Some(root))` if newly stored (new `(relay_node, root)`),
-    /// - `Ok(None)` if valid and already stored,
+    /// - `Ok(None)` if valid and already stored or skipped at cache capacity,
     /// - `Err(true)` if at least one receipt's `receiver_node` bundle is missing (caller may queue
     ///   for retry once `ValidatorKeyBundle` arrives),
     /// - `Err(false)` if invalid (forged, self-signed, wrong epoch/chain/relay, or empty/over cap).
@@ -359,8 +378,11 @@ impl RelayBook {
         if self.bundles_by_root.contains_key(&(relay_node, root)) {
             return Ok(None);
         }
+        let is_seal_referenced = self.seal_referenced_roots.contains(&(relay_node, root));
         // Per-relay author cap (`11 HIGH-02`): keep at most `MAX_BUNDLES_PER_RELAY` (`2`) cached
-        // bundles per relay author, NEVER evicting seal-referenced roots!
+        // bundles per relay author, NEVER evicting seal-referenced roots, and only displacing an
+        // existing unprotected bundle when the incoming bundle is strictly stronger (or explicitly
+        // referenced by a live seal) so equal-size bundles never thrash and amplify across peers.
         let author_keys: Vec<(Address, Hash32)> = self
             .bundles_by_root
             .keys()
@@ -371,19 +393,24 @@ impl RelayBook {
             let victim = author_keys
                 .iter()
                 .filter(|k| !self.seal_referenced_roots.contains(*k))
-                .min_by_key(|k| self.bundles_by_root.get(*k).map_or(0, Vec::len))
-                .copied();
-            let Some(victim_key) = victim else {
-                return Err(false);
-            };
-            self.bundles_by_root.remove(&victim_key);
-            if self.latest_root_by_relay.get(&victim_key.0) == Some(&victim_key.1) {
-                self.latest_root_by_relay.remove(&victim_key.0);
+                .map(|&k| (k, self.bundles_by_root.get(&k).map_or(0, Vec::len)))
+                .min_by_key(|&(_, len)| len);
+            match victim {
+                Some((victim_key, victim_len))
+                    if is_seal_referenced || receipts.len() > victim_len =>
+                {
+                    self.bundles_by_root.remove(&victim_key);
+                    if self.latest_root_by_relay.get(&victim_key.0) == Some(&victim_key.1) {
+                        self.latest_root_by_relay.remove(&victim_key.0);
+                    }
+                }
+                _ => return Ok(None),
             }
         }
         if self.bundles_by_root.len() >= MAX_BUNDLES_PER_EPOCH {
             // Evict the weakest UNPROTECTED bundle if this verified bundle carries strictly more
-            // receipts, preventing permanent low-volume saturation (`[S3-11]`, `11 HIGH-02`).
+            // receipts (or is seal-referenced), preventing permanent low-volume saturation
+            // (`[S3-11]`, `11 HIGH-02`) without falsely penalizing honest peers at capacity.
             let weakest = self
                 .bundles_by_root
                 .iter()
@@ -391,13 +418,15 @@ impl RelayBook {
                 .min_by_key(|(_, recs)| recs.len())
                 .map(|(&(addr, r), recs)| ((addr, r), recs.len()));
             match weakest {
-                Some((victim_key, victim_len)) if receipts.len() > victim_len => {
+                Some((victim_key, victim_len))
+                    if is_seal_referenced || receipts.len() > victim_len =>
+                {
                     self.bundles_by_root.remove(&victim_key);
                     if self.latest_root_by_relay.get(&victim_key.0) == Some(&victim_key.1) {
                         self.latest_root_by_relay.remove(&victim_key.0);
                     }
                 }
-                _ => return Err(false),
+                _ => return Ok(None),
             }
         }
         self.bundles_by_root.insert((relay_node, root), receipts);
@@ -759,8 +788,28 @@ impl NodeState {
         if self.consensus.standby_locked
             || !self.config.rules.rules_at(epoch).edge_relay_rewards
             || epoch != self.consensus.active_epoch
-            || !self.peers.p2p_request_budget.allow_request(src, now)
+            || receipts.is_empty()
+            || receipts.len() > MAX_RELAY_RECEIPTS_PER_BUNDLE
         {
+            return Ok(Flow::Continue);
+        }
+        // Drop duplicate/already-relayed bundles BEFORE consuming the shared per-peer request
+        // budget so an unpatched peer flooding duplicate bundles cannot starve its own `SealVote`s.
+        let fast_root = compute_receipt_root(epoch, relay_node, &receipts);
+        if self
+            .consensus
+            .relay_book
+            .bundles_by_root
+            .contains_key(&(relay_node, fast_root))
+            || self
+                .consensus
+                .relay_book
+                .relayed_roots
+                .contains(&(relay_node, fast_root))
+        {
+            return Ok(Flow::Continue);
+        }
+        if !self.peers.p2p_request_budget.allow_request(src, now) {
             return Ok(Flow::Continue);
         }
         let bundles = self.receiver_bundles_for_receipts(&receipts);
@@ -777,16 +826,18 @@ impl NodeState {
                     root,
                     receipts.len() as u32,
                 );
-                broadcast_encrypted(
-                    &mut self.peers.endpoint,
-                    &mut self.peers.sessions,
-                    Some(src),
-                    &P2pMessage::RelayReceiptBundle {
-                        epoch,
-                        relay_node,
-                        receipts,
-                    },
-                );
+                if self.consensus.relay_book.mark_relayed(relay_node, root) {
+                    broadcast_encrypted(
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
+                        Some(src),
+                        &P2pMessage::RelayReceiptBundle {
+                            epoch,
+                            relay_node,
+                            receipts,
+                        },
+                    );
+                }
             }
             Ok(None) => {}
             Err(true) => {
@@ -922,16 +973,18 @@ impl NodeState {
                         root,
                         receipts.len() as u32,
                     );
-                    broadcast_encrypted(
-                        &mut self.peers.endpoint,
-                        &mut self.peers.sessions,
-                        None,
-                        &P2pMessage::RelayReceiptBundle {
-                            epoch,
-                            relay_node,
-                            receipts,
-                        },
-                    );
+                    if self.consensus.relay_book.mark_relayed(relay_node, root) {
+                        broadcast_encrypted(
+                            &mut self.peers.endpoint,
+                            &mut self.peers.sessions,
+                            None,
+                            &P2pMessage::RelayReceiptBundle {
+                                epoch,
+                                relay_node,
+                                receipts,
+                            },
+                        );
+                    }
                 }
                 Ok(None) | Err(false) => {}
                 Err(true) => still_pending.push_back((epoch, relay_node, receipts)),
@@ -1030,6 +1083,9 @@ impl NodeState {
             .relay_book
             .latest_root_by_relay
             .insert(local_relay_addr, receipt_root);
+        self.consensus
+            .relay_book
+            .mark_relayed(local_relay_addr, receipt_root);
         self.consensus.relay_book.last_published_root = Some(receipt_root);
         self.consensus.relay_book.last_published_at = Some(now);
 

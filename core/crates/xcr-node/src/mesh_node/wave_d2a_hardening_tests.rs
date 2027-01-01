@@ -608,6 +608,28 @@ fn relay_book_caps_per_relay_bundles_and_protects_seal_referenced_roots() {
         retained <= 2,
         "single relay author must hold at most 2 cached bundles, held {retained}"
     );
+
+    // Equal-length bundles beyond `MAX_BUNDLES_PER_RELAY` MUST NOT thrash or trigger re-relays
+    // (Mainnet Epoch 196 UDP amplification storm regression test).
+    for &r in &roots {
+        assert!(book.mark_relayed(relay, r));
+        assert!(!book.mark_relayed(relay, r), "same root must never relay twice");
+    }
+    let pkt_extra = relay_rewards::relay_packet_digest(99, &Hash32([99; 32]));
+    let rec_extra = xcr_ponc::SignedRelayReceipt::sign_with_hybrid(
+        chain,
+        epoch,
+        relay,
+        xcr_ponc::RelayTrafficKind::FastPayment,
+        pkt_extra,
+        r1.validator_keypair_mut(),
+    )
+    .unwrap();
+    assert_eq!(
+        book.ingest_verified_bundle(&chain, epoch, relay, vec![rec_extra], &bundles),
+        Ok(None),
+        "equal-length bundle at per-relay cap must return Ok(None) without thrashing"
+    );
 }
 
 /// Proves `06 HIGH-04` & `11 HIGH-05`: corrupt `payment_guards.bin` fails closed with `InvalidData`

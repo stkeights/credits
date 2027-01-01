@@ -183,6 +183,8 @@ pub(super) struct BftDagCoordinator {
     seal_dag_order: VecDeque<(EpochId, Hash32)>,
     /// Cooldown for `RequestBftDagBatch` per `(epoch, wave, digest)`.
     last_requested: BTreeMap<(EpochId, u64, Hash32), Instant>,
+    /// Cooldown for `broadcast_certified_dag_waves` to prevent amplification on mismatch storms.
+    last_certified_broadcast: Option<Instant>,
 }
 
 /// Outcome of ingesting a candidate [`DagVertex`] into [`BftDagCoordinator`], distinguishing
@@ -232,6 +234,7 @@ impl BftDagCoordinator {
             seal_dag_batches: BTreeMap::new(),
             seal_dag_order: VecDeque::new(),
             last_requested: BTreeMap::new(),
+            last_certified_broadcast: None,
         })
     }
 
@@ -275,6 +278,7 @@ impl BftDagCoordinator {
         self.own_votes.clear();
         self.wave_r2_quorum_since.clear();
         self.last_requested.clear();
+        self.last_certified_broadcast = None;
     }
 
     /// Freezes new DAG vertex & vote authoring once seal voting opens for `self.epoch`.
@@ -1412,8 +1416,18 @@ impl NodeState {
         Ok(Flow::Continue)
     }
 
-    /// Broadcasts all non-empty certified waves held for `self.consensus.active_epoch`.
+    /// Broadcasts all non-empty certified waves held for `self.consensus.active_epoch` (rate-limited
+    /// to at most once per second so repeated seal mismatches cannot amplify across the committee).
     pub(super) fn broadcast_certified_dag_waves(&mut self) {
+        let now = Instant::now();
+        if self
+            .consensus
+            .bft_dag
+            .last_certified_broadcast
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1))
+        {
+            return;
+        }
         let commits: Vec<(DagOrderCertificate, Vec<Hash32>)> = self
             .consensus
             .bft_dag
@@ -1422,6 +1436,10 @@ impl NodeState {
             .filter(|(_, ops)| !ops.is_empty())
             .cloned()
             .collect();
+        if commits.is_empty() {
+            return;
+        }
+        self.consensus.bft_dag.last_certified_broadcast = Some(now);
         for (cert, ordered_ops) in commits {
             self.broadcast_to_committee(None, &P2pMessage::BftDagOrderCommit { cert, ordered_ops });
         }
