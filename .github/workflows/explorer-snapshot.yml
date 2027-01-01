@@ -74,6 +74,8 @@ jobs:
             *) echo "::error::unsupported network '$net' (expected testnet or mainnet)" >&2; exit 1 ;;
           esac
           seeds="${VAR_SEEDS:-NYC1-1=167.172.203.11:9501,SYD1-2=170.64.216.240:9501,NYC3-3=167.172.162.134:9501,AMS3-4=104.248.153.45:9501,SGP1-5=178.128.238.106:9501,NYC1-6=142.93.253.204:9501,SFO2-7=157.245.184.19:9501}"
+          # Preserve previous snapshot so `epoch_changed_unix` accurately detects stalled epochs.
+          curl -fsSL --max-time 10 "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/explorer-data/explorer.json" -o /tmp/explorer.json || rm -f /tmp/explorer.json
           args=("$net_flag" "--snapshot" "/tmp/explorer.json" "--seeds" "$seeds")
           cargo run --release --locked --offline -p xcr-explorer --bin xcr-explorer -- "${args[@]}" > /dev/null
           python3 -c '

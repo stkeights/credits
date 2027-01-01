@@ -13,8 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use xcr_consensus::{MAINNET_GENESIS_UNIX, NetworkProfile};
 use xcr_explorer::{
-    ExplorerSeed, explorer_discovered_peers_for_network, explorer_snapshot_json_with_peers,
-    serve_explorer_with_peers,
+    ExplorerSeed, explorer_discovered_peers_for_network,
+    explorer_snapshot_json_with_peers_and_prev, serve_explorer_with_peers,
 };
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8080";
@@ -157,8 +157,13 @@ fn main() {
     };
 
     if let Some(path) = snapshot_path {
-        let json = explorer_snapshot_json_with_peers(&peers, network);
-        if let Err(e) = std::fs::write(&path, json.as_bytes()) {
+        let prev = std::fs::read_to_string(&path).ok();
+        let json = explorer_snapshot_json_with_peers_and_prev(&peers, network, prev.as_deref());
+        let tmp_path = path.with_extension("json.tmp");
+        if let Err(e) = std::fs::write(&tmp_path, json.as_bytes())
+            .and_then(|()| std::fs::rename(&tmp_path, &path))
+        {
+            let _ = std::fs::remove_file(&tmp_path);
             eprintln!("failed to write {}: {e}", path.display());
             process::exit(1);
         }
