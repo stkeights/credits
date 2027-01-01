@@ -1,0 +1,39 @@
+[package]
+name = "xcr-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native egui Desktop Wallet & 1-Click Automatic Background Node for Credits (XCR)"
+# An application, distributed as signed release binaries; never a crates.io package.
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-state-transition = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-ponc = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
+xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
+xcr-node = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
+xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
+xcr-ui = { path = "../../../../crates/xcr-ui/crates/xcr-ui" }
+xcr-multichain = { path = "../../../../crates/xcr-ui/crates/xcr-multichain" }
+eframe = "0.31"
+wgpu = "24"
+pollster = "0.4"
+
+[dev-dependencies]
+egui_kittest = { version = "0.31", features = ["wgpu", "snapshot"] }
+
+# Windows: the local socket through which a second start of the app hands a payment link to the
+# open window (`src/links/instance.rs`). The version Cargo.lock already had.
+[target.'cfg(windows)'.dependencies]
+uds_windows = "1.2"

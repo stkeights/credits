@@ -1,0 +1,84 @@
+[package]
+name = "xcr-android"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Credits for Android — NativeActivity entry point, Hardware Keystore JNI, NDK Camera2 QR scanner, and Android preview"
+
+# Scoped `#[allow(unsafe_code)]` is permitted only at the Android OS boundary (exported
+# `android_main`, JNI clipboard/Keystore/permissions, and NDK Camera2 `AImageReader`);
+# everything else denies it.
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+unreachable_patterns = "deny"
+
+[lib]
+name = "xcr_android"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "credits-android"
+path = "src/main.rs"
+
+[dependencies]
+xcr-mobile = { path = "../../../crates/xcr-mobile" }
+xcr-ui = { path = "../../../../../crates/xcr-ui/crates/xcr-ui" }
+log = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "android-native-activity"] }
+jni = "0.21"
+ndk = { version = "0.9", default-features = false, features = ["media", "api-level-26"] }
+ndk-sys = "0.6"
+android_logger = { version = "0.14", default-features = false }
+
+[target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
+xcr-mobile = { path = "../../../crates/xcr-mobile", features = ["desktop-preview"] }
+
+# Android packaging metadata read by `cargo apk`. See docs/ANDROID.md for builds.
+[package.metadata.android]
+package = "org.credits.mobile"
+apk_name = "credits-android"
+resources = "res"
+build_targets = ["aarch64-linux-android", "armv7-linux-androideabi", "x86_64-linux-android"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 35
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
+
+[[package.metadata.android.uses_permission]]
+name = "android.permission.CAMERA"
+
+[[package.metadata.android.uses_feature]]
+name = "android.hardware.camera"
+required = false
+
+[package.metadata.android.application]
+label = "Credits"
+icon = "@mipmap/ic_launcher"
+round_icon = "@mipmap/ic_launcher_round"
+theme = "@style/Theme.Credits.Launch"
+allow_backup = false
+
+[package.metadata.android.application.activity]
+config_changes = "orientation|screenSize|screenLayout|keyboardHidden|keyboard|uiMode"
+launch_mode = "singleTask"
+orientation = "portrait"
+
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.VIEW"]
+categories = ["android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"]
+data = [{ scheme = "xcr" }]
+
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.VIEW"]
+categories = ["android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"]
+auto_verify = true
+data = [{ scheme = "https", host = "xcr-credits.com", path_prefix = "/pay" }]

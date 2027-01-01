@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Supply-chain rules for Credits Desktop, checked in CI by
+# `cargo deny check advisories bans licenses sources` (.github/workflows/ci.yml) against the
+# locked dependency graph in Cargo.lock.
+#
+# Run it yourself with:
+#   cargo install cargo-deny --locked
+#   cargo deny check advisories bans licenses sources
+
+[graph]
+# Check what every supported desktop target builds, not only the host's.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+all-features = true
+
+[advisories]
+version = 2
+# A yanked crate is one its author withdrew; treat it like an advisory.
+yanked = "deny"
+# Treat unmaintained dependency advisories as errors across the full dependency graph.
+unmaintained = "all"
+# Each entry needs the advisory id and why it doesn't reach this app. An ignored advisory is a
+# decision someone has to revisit: remove the entry as soon as the fixed version can be used.
+# Neither can be fixed from this repository; both are held back by a dependency of eframe 0.31.
+ignore = [
+    { id = "RUSTSEC-2026-0194", reason = "quick-xml 0.30 is used only by zbus-lockstep's macros, which parse the D-Bus interface files shipped inside the atspi crates while compiling (Linux accessibility, via eframe 0.31); the app never parses XML from anyone. Goes away with an eframe/accesskit release whose atspi uses quick-xml >= 0.41." },
+    { id = "RUSTSEC-2026-0195", reason = "Same quick-xml 0.30, same compile-time-only use as RUSTSEC-2026-0194." },
+    { id = "RUSTSEC-2024-0436", reason = "unmaintained: paste 1.0.15 is a compile-time macro dependency pulled by wgpu 24 / naga 24 / metal 0.31 (zero runtime code); goes away on wgpu upgrade." },
+    { id = "RUSTSEC-2026-0192", reason = "unmaintained: ttf-parser 0.25.1 is pulled by epaint / ab_glyph via egui 0.31 and parses only bundled static UI fonts; goes away on egui upgrade." },
+    { id = "RUSTSEC-2026-0370", reason = "unmaintained: zvariant 4.2.0 is pulled by zbus 4.4.0 via accesskit_unix / atspi (eframe 0.31 Linux accessibility bridge); goes away on eframe/accesskit upgrade." },
+    { id = "RUSTSEC-2026-0371", reason = "unmaintained: zbus_names 3.0.0 is pulled by zbus 4.4.0 via accesskit_unix / atspi (eframe 0.31 Linux accessibility bridge); goes away on eframe/accesskit upgrade." },
+    { id = "RUSTSEC-2026-0372", reason = "unmaintained: zvariant_derive 4.2.0 is a compile-time proc-macro pulled by zbus 4.4.0 via accesskit_unix / atspi (eframe 0.31); goes away on eframe/accesskit upgrade." },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+# Permissive open-source licences audited in the Credits Desktop dependency graph.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+# The GUI stack (eframe, wgpu, winit) pulls two versions of some small crates; that is noise,
+# not a risk, so it is reported without failing the build.
+multiple-versions = "warn"
+# A crates.io dependency must state a version. The xcr-org git dependencies are pinned by tag
+# or commit instead (Cargo.lock records the commit), which is allowed because xcr-desktop is
+# never published to crates.io (`publish = false`).
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # HTTPS goes through rustls (ring provider, via xcr-multichain) or the operating system's
+    # `curl` (updater). OpenSSL or aws-lc linked into the wallet would pull a second TLS/C
+    # crypto stack (and cmake/nasm build tooling); a dependency must not bring them along
+    # unnoticed.
+    { crate = "openssl", use-instead = "rustls" },
+    { crate = "openssl-sys", use-instead = "rustls" },
+    { crate = "native-tls", use-instead = "rustls" },
+    { crate = "aws-lc-rs", use-instead = "ring" },
+    { crate = "aws-lc-sys", use-instead = "ring" },
+    # Unmaintained / vulnerable legacy crypto crates must never enter the dependency graph.
+    { crate = "rust-crypto", use-instead = "xcr-crypto" },
+    { crate = "rsa", use-instead = "xcr-crypto" },
+]
+
+[sources]
+# Code may come from crates.io and from the project's own repositories, nowhere else.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[sources.allow-org]
+github = ["xcr-org"]

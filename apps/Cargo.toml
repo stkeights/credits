@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+exclude = [
+    "apps/mobile/android",
+    "apps/mobile/ios",
+]
+members = [
+    "crates/xcr-ui/crates/xcr-ui",
+    "crates/xcr-ui/crates/xcr-multichain",
+    "apps/desktop/crates/xcr-desktop",
+    "apps/mobile/crates/xcr-mobile",
+    "apps/web-wallet/crates/xcr-web-wallet",
+]
+
+[workspace.package]
+version = "0.5.7"
+edition = "2024"
+rust-version = "1.100.0"
+license = "Apache-2.0"
+repository = "https://github.com/xcr-org/xcr-apps"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+unreachable_patterns = "deny"
+
+[profile.dev.package.xcr-crypto]
+opt-level = 2
+
+[profile.dev.package.xcr-bulletproofs]
+opt-level = 2
+
+[profile.dev.package.xcr-ponc]
+opt-level = 2
+
+[profile.dev.package.xcr-stark]
+opt-level = 2
+
+[profile.dev.package.xcr-stark-circuits]
+opt-level = 2
+
+[profile.release]
+overflow-checks = true
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

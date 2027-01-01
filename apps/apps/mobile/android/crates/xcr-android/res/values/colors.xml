@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Mist Pewter light launch surface matching DESIGN.md -->
+    <color name="launch_bg">#E6E9EF</color>
+    <color name="brand_blue">#094D8E</color>
+    <color name="brand_teal">#2DB496</color>
+</resources>

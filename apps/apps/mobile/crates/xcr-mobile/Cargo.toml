@@ -1,0 +1,48 @@
+[package]
+name = "xcr-mobile"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Shared platform-independent wallet core, egui touch screens, and winit + wgpu runner for Credits on iOS and Android"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Enables the shared phone-sized desktop preview window used by `xcr-ios` and `xcr-android` on host OSes.
+desktop-preview = ["dep:arboard", "winit/default"]
+
+[dependencies]
+xcr-primitives = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-crypto = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-contracts = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-state-transition = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-p2p = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
+xcr-consensus = { git = "https://github.com/xcr-org/xcr-protocol.git", rev = "2831a99e108ed466ae639587328b934c4a8a1484" }
+xcr-secrets = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
+xcr-sdk = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
+xcr-wallet = { git = "https://github.com/xcr-org/xcr-core.git", rev = "ab3184d8056b814654bc8e69c4bcb81b32c44af9" }
+# Design system and Other-assets library live in this monorepo under crates/xcr-ui/.
+xcr-ui = { path = "../../../../crates/xcr-ui/crates/xcr-ui" }
+xcr-multichain = { path = "../../../../crates/xcr-ui/crates/xcr-multichain" }
+
+egui = { version = "0.31", features = ["accesskit"] }
+egui-winit = { version = "0.31", default-features = false, features = ["links", "accesskit"] }
+egui-wgpu = "0.31"
+wgpu = "24"
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+pollster = "0.4"
+rqrr = "0.11"
+log = "0.4"
+arboard = { version = "3", default-features = false, optional = true }
+
+[dev-dependencies]
+egui_kittest = { version = "0.31", features = ["wgpu", "snapshot"] }
+egui-winit = { version = "0.31", default-features = false, features = ["accesskit"] }
+
+[target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dev-dependencies]
+winit = { version = "0.30" }
