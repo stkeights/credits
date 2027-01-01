@@ -1149,7 +1149,7 @@ fn archives() -> Result<(), String> {
 
 fn authority_keys() -> Result<(), String> {
     let placeholder = ReleaseAuthority::from_hex(
-        OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX,
+        crate::OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX,
         "040000000000000000000000000000000000000000000000000000000000000000",
     )
     .ok_or_else(|| "xcr-release.authority placeholder hex failed to parse".to_owned())?;
