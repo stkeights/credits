@@ -502,6 +502,11 @@ fn bootstrap_wallet(
                     keys.as_bytes(),
                     xcr_sdk::SlotRole::Alone,
                 );
+                init_st.daily_limit = crate::daily_limit_card::load_policy_for_session(
+                    app_dir,
+                    false,
+                    crate::kit::now_unix(),
+                );
                 // Load swap secrets and fiat escrows only after the wallet is unlocked.
                 init_st.atomic_swaps.local_secrets =
                     super::swap_ops::load_scoped_swap_state(&data_dir, acct_addr, mode);

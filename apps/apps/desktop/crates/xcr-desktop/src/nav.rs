@@ -348,6 +348,8 @@ pub fn from_link(name: &str) -> Option<Target> {
         "mining" => Target::segment(Screen::Node, node::MINING),
         "node" => Target::segment(Screen::Node, node::NODE),
         "recovery" | "checkup" => Target::segment(Screen::Security, security::CHECKUP),
+        "daily-limit" => Target::segment(Screen::Security, security::PAYMENTS)
+            .card(crate::daily_limit_card::TITLE),
         "safeguards" | "shield" => Target::segment(Screen::Security, security::PAYMENTS),
         "heirs" | "estate" | "legacy" => Target::segment(Screen::Security, security::SAVINGS),
         "keys" | "key-rotation" | "pq-keys" => {
@@ -763,6 +765,12 @@ pub const COMMANDS: &[Command] = &[
         "air-gapped offline cold sign watch-only xcrwatch1 xcrunsigned2 xcrsigned2",
         Icon::Security,
         Target::segment(Screen::Security, security::KEYS).card(crate::cold_sign_tab::TITLE),
+    ),
+    go(
+        "Daily spending limit",
+        "daily limit spending cap pocket 250 cooldown 24h",
+        Icon::Wallet,
+        Target::segment(Screen::Security, security::PAYMENTS).card(crate::daily_limit_card::TITLE),
     ),
     go(
         "Scam shield",

@@ -312,4 +312,6 @@ pub enum UserCommand {
     ColdSign(cold_sign::ColdSignCommand),
     /// Local pull-free subscriptions (`XCRSUBS1`) and recurring pull mandates.
     Subscriptions(subscriptions::SubscriptionsCommand),
+    /// Everyday Pocket daily spending limit (`<wallet>.dailylimit`) with 24-hour raise cooldown.
+    DailyLimit(crate::daily_limit_card::DailyLimitCommand),
 }

@@ -119,3 +119,55 @@ fn a_decoys_checkup_looks_like_a_wallet_with_nothing_set_up() {
     assert!(app.snap().phrase_checked, "the real wallet's check is kept");
     app.run(UserCommand::LockWallet);
 }
+
+#[test]
+fn decoy_unlock_never_reveals_or_writes_real_dailylimit_sidecar() {
+    use crate::daily_limit_card::{
+        DailyLimitCommand, PRESET_250_BITS, UNLIMITED_DAILY_LIMIT_BITS, daily_limit_sidecar_path,
+    };
+    use xcr_primitives::BITS_PER_CREDIT;
+
+    let _guards = guards_test_lock();
+    let decoy = xcr_sdk::new_master_seed();
+    let app = App::with_duress_pin("dailylimit-decoy", &decoy);
+    let sidecar = daily_limit_sidecar_path(&app.wallet());
+
+    // Real wallet lowers its daily limit to 75 XCR (saved immediately to wallet.dat.dailylimit).
+    app.run(UserCommand::UnlockWallet {
+        password: PASSWORD.into(),
+    });
+    assert!(!in_decoy(&app));
+    app.run(UserCommand::DailyLimit(DailyLimitCommand::SetBits(
+        75 * BITS_PER_CREDIT,
+    )));
+    assert_eq!(app.snap().daily_limit.active_bits, 75 * BITS_PER_CREDIT);
+    let real_file_bytes = xcr_sdk::owner_only::read_owner_only_file(&sidecar).unwrap();
+    app.run(UserCommand::LockWallet);
+
+    // Unlocking with the duress PIN shows the default 250 XCR limit and never writes to the real sidecar.
+    app.run(UserCommand::UnlockWallet {
+        password: PIN.into(),
+    });
+    assert!(in_decoy(&app));
+    assert_eq!(app.snap().daily_limit.active_bits, PRESET_250_BITS);
+    app.run(UserCommand::DailyLimit(DailyLimitCommand::SetBits(
+        UNLIMITED_DAILY_LIMIT_BITS,
+    )));
+    assert!(app.snap().daily_limit.pending.is_some());
+    app.run(UserCommand::DailyLimit(DailyLimitCommand::SetBits(
+        50 * BITS_PER_CREDIT,
+    )));
+    assert_eq!(app.snap().daily_limit.active_bits, 50 * BITS_PER_CREDIT);
+    assert_eq!(
+        xcr_sdk::owner_only::read_owner_only_file(&sidecar).unwrap(),
+        real_file_bytes
+    );
+    app.run(UserCommand::LockWallet);
+
+    // Real wallet still has its 75 XCR limit intact.
+    app.run(UserCommand::UnlockWallet {
+        password: PASSWORD.into(),
+    });
+    assert_eq!(app.snap().daily_limit.active_bits, 75 * BITS_PER_CREDIT);
+    app.run(UserCommand::LockWallet);
+}

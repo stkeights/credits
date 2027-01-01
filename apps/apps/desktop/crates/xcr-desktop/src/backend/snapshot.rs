@@ -339,6 +339,8 @@ pub struct UiSnapshot {
     pub cold_sign: cold_sign::ColdSignView,
     /// Subscriptions (`XCRSUBS1`) and recurring pull mandates.
     pub subscriptions: subscriptions::SubscriptionsView,
+    /// Everyday Pocket daily spending limit (`<wallet>.dailylimit`).
+    pub daily_limit: crate::daily_limit_card::DailyLimitPolicy,
 }
 
 impl Default for UiSnapshot {
@@ -435,6 +437,7 @@ impl Default for UiSnapshot {
             multisig: Default::default(),
             cold_sign: Default::default(),
             subscriptions: Default::default(),
+            daily_limit: Default::default(),
         }
     }
 }

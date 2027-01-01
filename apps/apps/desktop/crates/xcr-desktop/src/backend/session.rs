@@ -347,6 +347,7 @@ pub(super) fn clear_wallet_view(st: &mut UiSnapshot) {
     st.multisig = fresh.multisig;
     st.cold_sign = fresh.cold_sign;
     st.subscriptions = fresh.subscriptions;
+    st.daily_limit = fresh.daily_limit;
 }
 
 /// After a decoy session: the real wallet's view as it was when the decoy opened (its network

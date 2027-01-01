@@ -231,6 +231,12 @@ fn route(cmd: UserCommand, ctx: &CommandCtx<'_>) {
         C::Multisig(cmd) => Worker::new(ctx).handle_multisig(cmd),
         C::ColdSign(cmd) => Worker::new(ctx).handle_cold_sign(cmd),
         C::Subscriptions(cmd) => Worker::new(ctx).handle_subscriptions(cmd),
+        C::DailyLimit(cmd) => crate::daily_limit_card::handle_backend_command(
+            cmd,
+            ctx.real_app_dir,
+            ctx.state,
+            ctx.unlocked_seed,
+        ),
         C::Cancellable(cmd) => cancellable::handle(cmd, ctx),
         C::Shield(cmd) => Worker::new(ctx).handle_shield(cmd),
         C::Estate(cmd) => Worker::new(ctx).handle_estate(cmd),
