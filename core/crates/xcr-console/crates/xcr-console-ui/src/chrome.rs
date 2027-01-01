@@ -103,7 +103,7 @@ pub(crate) fn draw_bottom_status_bar(
     let left = [
         Span::chip(Tone::Success, "LIVE"),
         Span::plain(
-            " ∀ · [Tab] Wallet/Node · [?] Commands · [b] Hide · [q] Quit",
+            " ∀ · [Tab] Wallet/Node · [?] Commands · [a] Bg · [b] Hide · [q] Quit",
             TEXT,
         ),
     ];

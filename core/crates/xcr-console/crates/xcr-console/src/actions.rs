@@ -135,6 +135,9 @@ pub(crate) fn handle_dashboard_key(
         Key::Char('b' | 'B' | '*') => {
             app.hide_balance = !app.hide_balance;
         }
+        Key::Char('a' | 'A') => {
+            app.toggle_rain(layout);
+        }
         Key::Char('w' | 'W') => app.set_tab(AppTab::Wallet),
         Key::Char('m' | 'M' | 'n' | 'N') => app.set_tab(AppTab::Node),
         Key::Char('R') => {
@@ -194,6 +197,9 @@ pub(crate) fn trigger_action_code(
         }
         (_, "b") => {
             app.hide_balance = !app.hide_balance;
+        }
+        (_, "a" | "toggle-rain") => {
+            app.toggle_rain(layout);
         }
         (AppTab::Wallet, "1" | "r") | (_, "receive") => {
             require_unlocked_or_prompt(

@@ -37,8 +37,8 @@ use crate::worker::{
 pub(crate) const ACTIVE_FRAME_BUDGET: Duration = Duration::from_millis(25);
 /// Inactivity threshold after which local ambient animation drops to low-power idle cadence (`M2`).
 pub(crate) const IDLE_ANIMATION_THRESHOLD: Duration = Duration::from_secs(15);
-/// Low-power idle poll cadence once local keyboard input has been quiet for `> 15s` (`M2`).
-pub(crate) const IDLE_FRAME_BUDGET: Duration = Duration::from_millis(350);
+/// Smooth 20-FPS continuous ambient animation cadence once keyboard input is quiet for `> 15s`.
+pub(crate) const IDLE_FRAME_BUDGET: Duration = Duration::from_millis(50);
 /// Low-power poll cadence when ambient rain is paused (SSH sessions or `--no-rain`, `M2`).
 pub(crate) const STATIC_POLL_BUDGET: Duration = Duration::from_millis(250);
 
@@ -667,11 +667,18 @@ pub(crate) struct FramePacing {
     pub(crate) frame_budget: Duration,
 }
 
+/// Persistent user preference file disabling ambient background rain (`[a]` toggle).
+const RAIN_OFF_PREF_FILE: &str = "ui_rain_off.txt";
+
+fn load_rain_disabled_pref(layout: &Layout) -> bool {
+    layout.root.join(RAIN_OFF_PREF_FILE).is_file()
+}
+
 /// Computes adaptive frame pacing (`M2`):
-/// - Over SSH or with `--no-rain`: pauses rain completely (`paint_rain = false`) and sleeps up to
-///   `STATIC_POLL_BUDGET` (`250ms`) while waking immediately on keypress.
-/// - Local interactive idle (`idle_for >= 15s`): pauses rain stepping and drops wake cadence from
-///   40 FPS (`25ms`) to `IDLE_FRAME_BUDGET` (`350ms`).
+/// - Over SSH, with `--no-rain`, or when toggled off via `[a]`: disables rain completely
+///   (`paint_rain = false`) and sleeps up to `STATIC_POLL_BUDGET` (`250ms`).
+/// - Local interactive idle (`idle_for >= 15s`): keeps rain animating smoothly at 20 FPS (`50ms`)
+///   so the background never freezes mid-fall.
 /// - Local interactive active (`idle_for < 15s`): full smooth 40-FPS (`25ms`) animation.
 pub(crate) fn compute_frame_pacing(opts: TuiOptions, idle_for: Duration) -> FramePacing {
     if opts.rain_disabled() {
@@ -684,7 +691,7 @@ pub(crate) fn compute_frame_pacing(opts: TuiOptions, idle_for: Duration) -> Fram
     if idle_for >= IDLE_ANIMATION_THRESHOLD {
         return FramePacing {
             paint_rain: true,
-            animate_rain: false,
+            animate_rain: true,
             frame_budget: IDLE_FRAME_BUDGET,
         };
     }
@@ -1251,6 +1258,7 @@ pub(crate) struct AppState {
     pub(crate) input_reveal: bool,
     pub(crate) in_paste: bool,
     pub(crate) hide_balance: bool,
+    pub(crate) rain_off: bool,
     pub(crate) last_known_balance_bits: Option<u128>,
     pub(crate) last_activity: Instant,
     pub(crate) needs_sensitive_wipe: bool,
@@ -1287,6 +1295,7 @@ impl AppState {
                     input_reveal: false,
                     in_paste: false,
                     hide_balance: false,
+                    rain_off: load_rain_disabled_pref(layout),
                     last_known_balance_bits: None,
                     last_activity: now,
                     needs_sensitive_wipe: false,
@@ -1326,6 +1335,7 @@ impl AppState {
             input_reveal: false,
             in_paste: false,
             hide_balance: false,
+            rain_off: load_rain_disabled_pref(layout),
             last_known_balance_bits: None,
             last_activity: now,
             needs_sensitive_wipe: false,
@@ -1369,6 +1379,18 @@ impl AppState {
             return xcr_sdk::format_payable_address(&addr);
         }
         String::new()
+    }
+
+    /// Toggles ambient background animation (`[a]`) and persists the preference in `layout.root`.
+    pub(crate) fn toggle_rain(&mut self, layout: &Layout) {
+        self.rain_off = !self.rain_off;
+        let pref_path = layout.root.join(RAIN_OFF_PREF_FILE);
+        if self.rain_off {
+            let _ = std::fs::create_dir_all(&layout.root);
+            let _ = std::fs::write(&pref_path, b"1\n");
+        } else {
+            let _ = std::fs::remove_file(&pref_path);
+        }
     }
 
     pub(crate) fn set_tab(&mut self, next: AppTab) {
@@ -2060,7 +2082,11 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
         }
 
         let idle_for = now.saturating_duration_since(app.last_activity);
-        let pacing = compute_frame_pacing(opts, idle_for);
+        let effective_opts = TuiOptions {
+            disable_rain: opts.disable_rain || app.rain_off,
+            ..opts
+        };
+        let pacing = compute_frame_pacing(effective_opts, idle_for);
         if pacing.animate_rain {
             rain.step(dt);
             dirty = true;
@@ -2593,9 +2619,8 @@ mod tests {
 
         let idle = compute_frame_pacing(local_opts, IDLE_ANIMATION_THRESHOLD);
         assert!(idle.paint_rain);
-        assert!(!idle.animate_rain);
+        assert!(idle.animate_rain);
         assert_eq!(idle.frame_budget, IDLE_FRAME_BUDGET);
-        assert!(idle.frame_budget >= Duration::from_millis(250));
 
         // SSH detection across all three canonical environment variables:
         assert!(!is_ssh_session_from_env(None, None, None));
