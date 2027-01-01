@@ -1468,8 +1468,19 @@ pub(crate) fn build_modal_view(
                         "None registered ([g] Guardian)".to_owned()
                     },
                 ),
+                DialogLine::KeyVal(
+                    "Daily Cap".to_owned(),
+                    sanitize_untrusted_text(&overview.daily_limit_line),
+                ),
                 DialogLine::Blank,
             ];
+            if let Some(ref pending_dl) = overview.pending_daily_limit_line {
+                lines.push(DialogLine::Chip(
+                    Tone::Warning,
+                    sanitize_untrusted_text(pending_dl),
+                ));
+                lines.push(DialogLine::Blank);
+            }
             if overview.pending.is_empty() {
                 lines.push(DialogLine::Muted("No pending vault withdrawals.".to_owned()));
             } else {

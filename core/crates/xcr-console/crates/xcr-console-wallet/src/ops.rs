@@ -3034,7 +3034,9 @@ fn register_account_with_seed(
     }
     let keys = xcr_sdk::wallet_keys::network_seed_zeroizing(master_seed.as_bytes(), network);
     let grant = Amount::from_bits(20u128 * BITS_PER_CREDIT);
-    let daily = xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT;
+    let wallet_path = active_wallet_path(layout);
+    let daily = xcr_wallet::daily_limit::load_effective_daily_limit(&wallet_path, now_unix())
+        .unwrap_or(xcr_primitives::DEFAULT_ACCOUNT_DAILY_LIMIT);
     let (address, public_key, signature) =
         xcr_sdk::sign_account_registration(&network.chain_domain(), keys.as_bytes(), daily, grant);
     let request = NodeRpcRequest::RegisterAccount {
@@ -3588,9 +3590,95 @@ pub fn submit_due_presigned_heartbeat(
     }
 }
 
+/// Loads the active and pending daily spending limit policy for the active wallet profile.
+/// Under `SlotRole::Decoy`, returns the default `250 XCR` policy without reading `.dailylimit`.
+pub fn wallet_daily_limit_status(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+) -> Result<xcr_wallet::daily_limit::DailyLimitPolicy, String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
+    let svc = WalletSessionService::for_layout(layout);
+    let wallet_path = svc.wallet_path().to_path_buf();
+    let session = svc.unlock(pin)?;
+    xcr_wallet::daily_limit::load_daily_limit_policy_for_role(
+        &wallet_path,
+        session.role(),
+        now_unix(),
+    )
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))
+}
+
+/// Updates the daily spending limit for the active wallet profile (`raw_limit` may be a decimal
+/// XCR amount such as `"50"` or `"10000"`, or `"unlimited"` / `"none"`).
+/// Decreases take effect immediately; increases enter a 24-hour cooling-down period.
+pub fn wallet_set_daily_limit(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+    raw_limit: &str,
+) -> Result<xcr_wallet::daily_limit::DailyLimitPolicy, String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
+    let requested = xcr_wallet::daily_limit::parse_daily_limit_spec(raw_limit)
+        .map_err(|e| sanitize_terminal_text(&e.to_string()))?;
+    let svc = WalletSessionService::for_layout(layout);
+    let wallet_path = svc.wallet_path().to_path_buf();
+    let session = svc.unlock(pin)?;
+    xcr_wallet::daily_limit::set_daily_limit_for_role(
+        &wallet_path,
+        session.role(),
+        requested,
+        now_unix(),
+    )
+    .map_err(|e| sanitize_terminal_text(&e.to_string()))
+}
+
+/// Cancels any unmatured pending daily spending limit increase on the active wallet profile.
+pub fn wallet_cancel_daily_limit(
+    layout: &Layout,
+    pin: &ZeroizingPassphrase,
+) -> Result<(xcr_wallet::daily_limit::DailyLimitPolicy, bool), String> {
+    if crate::watch_only::is_active_profile_watch_only(layout) {
+        return Err(
+            "Active profile is watch-only (cold treasury mode) and holds zero spending keys."
+                .to_owned(),
+        );
+    }
+    let svc = WalletSessionService::for_layout(layout);
+    let wallet_path = svc.wallet_path().to_path_buf();
+    let session = svc.unlock(pin)?;
+    xcr_wallet::daily_limit::cancel_daily_limit_for_role(&wallet_path, session.role(), now_unix())
+        .map_err(|e| sanitize_terminal_text(&e.to_string()))
+}
+
 fn describe_sent(sent: &PaySent) -> String {
     let mut line = match &sent.answer {
-        NodeRpcResponse::ContractReceipt { accepted: true, .. } => "Sent privately.".to_owned(),
+        NodeRpcResponse::ContractReceipt {
+            accepted: true,
+            message,
+            ..
+        } => {
+            if matches!(sent.route, PayRoute::Public { .. }) {
+                if message.contains("Safety Vault") {
+                    format!(
+                        "Queued via 24h Safety Vault: {}",
+                        sanitize_terminal_text(message)
+                    )
+                } else {
+                    "Sent publicly.".to_owned()
+                }
+            } else {
+                "Sent privately.".to_owned()
+            }
+        }
         NodeRpcResponse::FastPayReceipt { accepted: true, .. } => {
             let mut line = "Sent publicly.".to_owned();
             if let PayRoute::Public { why: Some(why) } = sent.route {

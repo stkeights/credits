@@ -312,6 +312,8 @@ pub struct VaultOverview {
     pub timelock_ms: u64,
     pub now_ms: u64,
     pub has_active_guardian: bool,
+    pub daily_limit_line: String,
+    pub pending_daily_limit_line: Option<String>,
     pub pending: Vec<VaultPendingEntry>,
     pub online: bool,
     pub status_note: String,
@@ -324,8 +326,23 @@ pub fn vault_overview_with_seed(
     role: SlotRole,
 ) -> VaultOverview {
     let svc = WalletSessionService::for_layout(layout);
+    let wallet_path = svc.wallet_path().to_path_buf();
     let session = svc.session_from_master_seed(master_seed, role);
     let owner = session.account_address();
+
+    let now_secs = now_unix_secs();
+    let dl_policy =
+        xcr_wallet::daily_limit::load_daily_limit_policy_for_role(&wallet_path, role, now_secs)
+            .unwrap_or_default();
+    let daily_limit_line = xcr_wallet::daily_limit::format_daily_limit(dl_policy.active_limit);
+    let pending_daily_limit_line = dl_policy.pending.map(|p| {
+        let rem = p.activates_at_unix.saturating_sub(now_secs);
+        format!(
+            "Pending daily cap: {} in {} (cancel: `xcr-console daily-limit cancel`)",
+            xcr_wallet::daily_limit::format_daily_limit(p.target_limit),
+            xcr_wallet::daily_limit::format_cooldown_remaining(rem),
+        )
+    });
 
     match xcr_console_node::local_rpc(layout) {
         Ok(node_addr) => match vault::fetch_vault_state(node_addr, &owner) {
@@ -345,6 +362,8 @@ pub fn vault_overview_with_seed(
                     timelock_ms: info.timelock_ms,
                     now_ms: info.now_ms,
                     has_active_guardian: info.has_active_guardian,
+                    daily_limit_line,
+                    pending_daily_limit_line,
                     pending,
                     online: true,
                     status_note: "Live on-chain Safety Vault state synced.".to_owned(),
@@ -355,6 +374,8 @@ pub fn vault_overview_with_seed(
                 timelock_ms: xcr_sdk::DEFAULT_SAFETY_VAULT_TIMELOCK_MS,
                 now_ms: 0,
                 has_active_guardian: false,
+                daily_limit_line,
+                pending_daily_limit_line,
                 pending: Vec::new(),
                 online: false,
                 status_note: sanitize_terminal_text(&err.to_string()),
@@ -365,6 +386,8 @@ pub fn vault_overview_with_seed(
             timelock_ms: xcr_sdk::DEFAULT_SAFETY_VAULT_TIMELOCK_MS,
             now_ms: 0,
             has_active_guardian: false,
+            daily_limit_line,
+            pending_daily_limit_line,
             pending: Vec::new(),
             online: false,
             status_note: sanitize_terminal_text(&err),

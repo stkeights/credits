@@ -153,6 +153,8 @@ pub enum SidecarKind {
     PoolBirthday,
     /// Private-default pool target balance (`<wallet>.pooltarget`).
     PoolTarget,
+    /// User-configurable daily spending limit (`<wallet>.dailylimit`).
+    DailyLimit,
     /// Rolling 4 MiB AEAD encrypted activity history (`XCRHIST2` / `.seg.*`, `<wallet>.history`).
     History,
     /// Monotonic non-loopback node root pin (`XCRRPIN1`, `<wallet>.rootpin`).
@@ -221,6 +223,7 @@ impl SidecarKind {
         Self::PoolScanCache,
         Self::PoolBirthday,
         Self::PoolTarget,
+        Self::DailyLimit,
         Self::History,
         Self::RootPin,
         Self::Subscriptions,
@@ -261,6 +264,7 @@ impl SidecarKind {
             Self::PoolScanCache => "poolcache",
             Self::PoolBirthday => "poolbirthday",
             Self::PoolTarget => "pooltarget",
+            Self::DailyLimit => "dailylimit",
             Self::History => "history",
             Self::RootPin => "rootpin",
             Self::Subscriptions => "subs",
@@ -338,6 +342,7 @@ impl SidecarKind {
             // `HI-32`: Matches `private_default::pool_target_path` (`<wallet>.pooltarget`
             // appended directly to `wallet_path`, e.g., `credit.wallet.pooltarget`).
             Self::PoolTarget => crate::private_default::pool_target_path(wallet_path),
+            Self::DailyLimit => crate::daily_limit::daily_limit_path(wallet_path),
             // `RB2-M01`: Matches `node_rpc::root_pin_path` (`<wallet>.rootpin` across ALL networks).
             Self::RootPin => {
                 let mut name = wallet_path.as_os_str().to_owned();

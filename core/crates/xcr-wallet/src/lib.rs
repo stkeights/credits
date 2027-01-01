@@ -55,6 +55,7 @@ pub mod community;
 pub mod community_book;
 pub mod cosigner_cancel;
 pub mod credscript;
+pub mod daily_limit;
 pub mod deeds;
 pub mod deposit_filter;
 pub mod drops;
@@ -163,6 +164,7 @@ pub use burn_receipts::*;
 pub use cheques::*;
 pub use cold_signing::*;
 pub use credscript::*;
+pub use daily_limit::*;
 pub use deeds::*;
 pub use deposit_filter::cli_set_deposit_filter;
 pub use drops::{

@@ -45,6 +45,7 @@ pub use ops::{
     submit_due_presigned_heartbeat, summarize_guardian_status, sweep_node_wallet,
     sync_account_binding, sync_light_client_checkpoint, sync_light_client_checkpoint_at,
     unlock_active_wallet, verify_fee_sponsorship_voucher, wallet_birthday_epoch,
+    wallet_cancel_daily_limit, wallet_daily_limit_status, wallet_set_daily_limit,
     watch_and_mine_handle, watch_and_mine_target,
 };
 pub use passphrase::{
@@ -97,6 +98,10 @@ pub use xcr_crypto::SignatureScheme;
 pub use xcr_sdk::{
     MobileLightClient, RotatedAccountBinding, SlotRole, StealthMetaAddressV4, StealthViewKeyV4,
     ZeroizingSeed,
+};
+pub use xcr_wallet::daily_limit::{
+    DAILY_LIMIT_COOLDOWN_SECS, DailyLimitPolicy, PendingDailyLimit, format_cooldown_remaining,
+    format_daily_limit, format_utc_timestamp, is_unlimited_daily_limit, parse_daily_limit_spec,
 };
 pub use xcr_wallet::guardian::{
     GUARDIAN_LOW_SIGNATURES_WARNING, GuardianStatus, STATELESS_GUARDIAN_UNLIMITED_SIGNATURES,
