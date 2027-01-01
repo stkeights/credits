@@ -1550,14 +1550,28 @@ impl NodeState {
     /// Forgets operations that waited too long, and sends the others to peers again now and
     /// then: a peer that was away, or whose ledger was a step behind when it first saw one,
     /// gets another chance to hold it.
+    ///
+    /// Operations already referenced by an active-epoch certified BFT DAG wave are exempt from
+    /// `HELD_OP_LIFETIME` eviction until the epoch seals so stalled seal rounds cannot drop
+    /// certified op bodies out from under `runnable_certified_ops_for_seal`.
     pub(super) fn tend_contract_ops(&mut self) {
         let now = Instant::now();
+        let certified_dag_ops: BTreeSet<Hash32> = if self.bft_dag_active() {
+            bft_dag_ordering::flatten_certified_ops(&self.consensus.bft_dag.certified_waves)
+                .into_iter()
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         let expired: Vec<Hash32> = self
             .settlement
             .contract_ops
             .held
             .iter()
-            .filter(|(_, op)| now.saturating_duration_since(op.since) >= HELD_OP_LIFETIME)
+            .filter(|(id, op)| {
+                !certified_dag_ops.contains(id)
+                    && now.saturating_duration_since(op.since) >= HELD_OP_LIFETIME
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in expired {

@@ -117,6 +117,7 @@ impl NodeState {
                 self.consensus.active_epoch,
                 &body_reserves,
                 body_time_unix,
+                proposal.round >= 2,
             );
             let Some(state) = self.consensus.seal.round.as_ref() else {
                 return Ok(());
