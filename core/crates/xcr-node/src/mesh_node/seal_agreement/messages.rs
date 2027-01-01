@@ -310,6 +310,10 @@ impl NodeState {
                     seal_time_unix,
                     from,
                 );
+                // On `covers_known_work` mismatch/omission, push our higher-weight shares for any
+                // under-credited settled author to the committee so the next round converges in
+                // 1 RTT instead of deadlocking on diverged in-memory `share_dag`s.
+                self.reconcile_missing_known_work(proposal.seal_id);
                 Verdict::Invalid
             }
             (other, _) => other,
@@ -486,9 +490,7 @@ impl NodeState {
                     // Mark commitments referenced by this verified committee proposer's seal BEFORE
                     // checking/requesting missing bundles so incoming `RelayReceiptBundle` replies
                     // are admitted and protected from `MAX_BUNDLES_PER_RELAY` eviction.
-                    self.consensus
-                        .relay_book
-                        .mark_seal_referenced(&commitments);
+                    self.consensus.relay_book.mark_seal_referenced(&commitments);
                     self.retry_pending_relay_bundles();
                     if self
                         .consensus
@@ -810,5 +812,69 @@ impl NodeState {
         let actions = state.engine.on_certificate(certificate);
         self.run_seal_actions(actions, Some(src))?;
         Ok(Flow::Continue)
+    }
+
+    /// Pushes this validator's higher-weight `ComputeShare`s for any settled author that a
+    /// rejected `SealProposal` under-credited (`credited < settled`), breaking `covers_known_work`
+    /// mutual-rejection livelocks across rounds in a single committee broadcast.
+    pub(in crate::mesh_node) fn reconcile_missing_known_work(&mut self, seal_id: Hash32) -> usize {
+        const MAX_RECONCILE_SHARES_PER_PROPOSAL: usize = 16;
+        let settled = self.consensus.seal.known_work.settled();
+        if settled.is_empty() {
+            return 0;
+        }
+        let missing: Vec<(ComputeShare, PublicKey, PublicKey)> = {
+            let Some(state) = self.consensus.seal.round.as_ref() else {
+                return 0;
+            };
+            let Some(body) = state.bodies.get(&seal_id) else {
+                return 0;
+            };
+            let under_credited: BTreeSet<Address> = settled
+                .into_iter()
+                .filter(|&(author, req)| req > 0 && body.verified.author_weight(&author) < req)
+                .map(|(author, _)| author)
+                .collect();
+            if under_credited.is_empty() {
+                return 0;
+            }
+            let proposed_ids: BTreeSet<Hash32> =
+                body.shares.iter().map(|(sh, _, _)| sh.id).collect();
+            let mut out = Vec::new();
+            for sh in self.consensus.share_dag.shares() {
+                if out.len() >= MAX_RECONCILE_SHARES_PER_PROPOSAL {
+                    break;
+                }
+                if sh.epoch != self.consensus.active_epoch
+                    || !under_credited.contains(&sh.author)
+                    || proposed_ids.contains(&sh.id)
+                {
+                    continue;
+                }
+                let Some(&(author_pubkey, reward_pubkey)) =
+                    self.consensus.share_meta.get(&sh.author)
+                else {
+                    continue;
+                };
+                out.push((sh.clone(), author_pubkey, reward_pubkey));
+            }
+            out
+        };
+        if missing.is_empty() {
+            return 0;
+        }
+        self.peers.sketch_tracker.mark_shares_dirty();
+        let count = missing.len();
+        for (share, author_pubkey, reward_pubkey) in missing {
+            self.broadcast_to_committee(
+                None,
+                &P2pMessage::GossipShare {
+                    share,
+                    author_pubkey,
+                    reward_pubkey,
+                },
+            );
+        }
+        count
     }
 }

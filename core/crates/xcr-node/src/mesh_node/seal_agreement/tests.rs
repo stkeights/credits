@@ -1419,10 +1419,7 @@ fn not_ready_sync_clears_provisional_epoch0_proven_behind_deadlock() {
 
 #[test]
 fn future_epoch_seal_vote_arms_behind_timer_and_falls_back_to_sync() {
-    let dir = std::env::temp_dir().join(format!(
-        "xcr_future_vote_catchup_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("xcr_future_vote_catchup_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
@@ -1477,10 +1474,7 @@ fn future_epoch_seal_vote_arms_behind_timer_and_falls_back_to_sync() {
 
 #[test]
 fn drive_proven_behind_catch_up_falls_back_to_sync_after_patience() {
-    let dir = std::env::temp_dir().join(format!(
-        "xcr_drive_proven_behind_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("xcr_drive_proven_behind_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
@@ -1536,6 +1530,184 @@ fn drive_proven_behind_catch_up_falls_back_to_sync_after_patience() {
         Some(Instant::now() - CATCH_UP_PATIENCE - Duration::from_secs(1));
     node.drive_proven_behind_catch_up();
     assert_eq!(node.peers.wan_sync.peer, Some(peer));
+
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn seal_voting_freezes_local_share_upgrades_when_dag_non_empty() {
+    let dir = std::env::temp_dir().join(format!(
+        "xcr_freeze_local_mining_during_seal_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut node = build_mesh_node_state(
+        MeshPeerConfig {
+            network: NetworkProfile::LocalDevnet,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir.clone(),
+            seed_peers: Vec::new(),
+            min_quorum_peers: 1,
+            epoch_interval: Duration::from_secs(60),
+            rules: None,
+        },
+        None,
+    )
+    .unwrap();
+    node.consensus.standby_locked = false;
+    node.peers.awaiting_initial_sync = false;
+
+    // Give the node a valid single-member committee and an active started seal round.
+    let committee = QuorumCommittee::new(
+        node.consensus.active_epoch,
+        vec![xcr_consensus::QuorumMember {
+            address: node.identity.local_address,
+            public_key: node.identity.local_val_pk,
+            weight: 100,
+            wan_rtt_ms: 0,
+        }],
+    );
+    node.consensus.committee = Some(committee);
+    node.ensure_seal_round();
+    node.consensus.seal.round.as_mut().unwrap().started = true;
+
+    // With an empty Share-DAG, local mining stays enabled so a restarted node can produce an
+    // initial share rather than stalling with zero work.
+    node.consensus.share_dag = new_share_dag(
+        &node.config.rules,
+        node.consensus.active_epoch,
+        node.consensus.active_epoch_seed,
+    );
+    assert!(node.consensus.share_dag.shares().is_empty());
+    node.mine_and_seal().unwrap();
+    assert!(
+        lock_or_recover(&node.consensus.bg_ponc_pool.target).enabled,
+        "mining must stay enabled while share_dag is empty"
+    );
+
+    // Once at least one share is present in `share_dag` and `round.started == true`, local
+    // background mining must pause so validators stop shifting `known_work` mid-vote.
+    let rules = *node.config.rules.rules_at(node.consensus.active_epoch);
+    let share = ComputeShare::mine_cpu_share(
+        node.consensus.active_epoch,
+        &node.consensus.active_epoch_seed,
+        node.identity.local_address,
+        None,
+        Vec::new(),
+        0,
+        rules.min_cpu_zero_bits,
+        &rules.ponc_vm,
+    );
+    assert_eq!(
+        node.consensus.share_dag.upsert_best_cpu_share(share),
+        Ok(true)
+    );
+    node.mine_and_seal().unwrap();
+    assert!(
+        !lock_or_recover(&node.consensus.bg_ponc_pool.target).enabled,
+        "local PoNC mining must freeze once seal voting has started with non-empty share_dag"
+    );
+
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reconcile_missing_known_work_pushes_under_credited_shares_to_committee() {
+    let dir = std::env::temp_dir().join(format!(
+        "xcr_reconcile_missing_known_work_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let b = bench(2);
+    let mut node = build_mesh_node_state(
+        MeshPeerConfig {
+            network: NetworkProfile::LocalDevnet,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir.clone(),
+            seed_peers: Vec::new(),
+            min_quorum_peers: 1,
+            epoch_interval: Duration::from_secs(60),
+            rules: None,
+        },
+        None,
+    )
+    .unwrap();
+    node.consensus.active_epoch = EpochId(0);
+    node.consensus.active_epoch_seed = b.seed;
+    node.consensus.share_dag = b.dag.clone();
+    node.consensus.share_meta = b.meta.clone();
+
+    let committee = QuorumCommittee::new(
+        EpochId(0),
+        vec![xcr_consensus::QuorumMember {
+            address: node.identity.local_address,
+            public_key: node.identity.local_val_pk,
+            weight: 100,
+            wan_rtt_ms: 0,
+        }],
+    );
+    node.consensus.committee = Some(committee);
+    node.ensure_seal_round();
+
+    // Settle both authors' work in `known_work` past the grace window.
+    let t0 = Instant::now();
+    node.consensus.seal.known_work.refresh(
+        EpochId(0),
+        &node.consensus.share_dag,
+        &node.consensus.share_meta,
+        t0,
+        Duration::from_secs(1),
+    );
+    node.consensus.seal.known_work.refresh(
+        EpochId(0),
+        &node.consensus.share_dag,
+        &node.consensus.share_meta,
+        t0 + Duration::from_secs(2),
+        Duration::from_secs(1),
+    );
+
+    // 1. A proposal containing only author 0 omits author 1 (`credited == 0 < settled`):
+    //    `reconcile_missing_known_work` must push author 1's missing share (count == 1).
+    let partial_shares: SealShares = select_seal_shares(&b.dag, &b.meta)
+        .into_iter()
+        .filter(|(sh, _, _)| sh.author == b.keys[0].address())
+        .collect();
+    let partial_body = body_of(&b, partial_shares, 10_000, 0);
+    let partial_id = partial_body.proposal.seal_id;
+    node.consensus
+        .seal
+        .round
+        .as_mut()
+        .unwrap()
+        .bodies
+        .insert(partial_id, partial_body);
+    assert_eq!(
+        node.reconcile_missing_known_work(partial_id),
+        1,
+        "must push the 1 under-credited settled author's share to the committee"
+    );
+
+    // 2. A proposal covering all settled authors must push zero redundant shares.
+    let full_body = body_of(&b, select_seal_shares(&b.dag, &b.meta), 10_000, 0);
+    let full_id = full_body.proposal.seal_id;
+    node.consensus
+        .seal
+        .round
+        .as_mut()
+        .unwrap()
+        .bodies
+        .insert(full_id, full_body);
+    assert_eq!(
+        node.reconcile_missing_known_work(full_id),
+        0,
+        "proposal covering all settled work must emit zero reconciliation shares"
+    );
 
     drop(node);
     let _ = fs::remove_dir_all(&dir);
