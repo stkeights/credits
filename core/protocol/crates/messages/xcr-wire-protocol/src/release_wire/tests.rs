@@ -833,13 +833,17 @@ fn frozen_mainnet_protocol_invariant_and_installability_phases() {
     let empty_window = SealedComputeWindow::new(10);
     let empty_signals = ReleaseSignalTally::default();
 
-    // 1. Unpinned official placeholder authority refused on Mainnet.
+    // 1. Unpinned placeholder authority refused on Mainnet.
     let m_v1 = sign_k_of_n(mk_manifest(1), 2);
-    let official = ReleaseAuthority::official();
+    let unpinned_placeholder = ReleaseAuthority::from_hex(
+        OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX,
+        "040000000000000000000000000000000000000000000000000000000000000000",
+    )
+    .expect("placeholder authority parses");
     let unpinned_ctx = ReleaseInstallContext {
         network: NetworkProfile::Mainnet,
         current_epoch: EpochId(100),
-        authority: &official,
+        authority: &unpinned_placeholder,
         phase: ReleaseAuthorityPhase::Keyholders,
         handover_rules: ReleaseHandoverRules::PHASE2,
         compute_window: &empty_window,

@@ -8,9 +8,8 @@ Please report security vulnerabilities **privately** through [GitHub Security Ad
 
 ## Required reading before making changes
 
-Before editing any file in `xcr-protocol` (human contributors and AI coding agents alike), read:
+Before editing any file in `xcr-protocol`, read:
 
-- **[`AGENTS.md`](AGENTS.md)** — `xcr-protocol` `#![no_std]` purity rules, 9-tier layer DAG, read-only freeze boundaries, and verification commands.
 - **[Coding Standards and Hardening (`docs/CODING_STANDARDS_AND_HARDENING.md`)](https://github.com/xcr-org/.github/blob/main/docs/CODING_STANDARDS_AND_HARDENING.md)** — mandatory defensive-Rust, consensus, cryptographic, wiring, and cross-platform hardening standards.
 - **[Post-Launch Change Boundaries (`docs/POST_LAUNCH_CHANGE_BOUNDARIES.md`)](https://github.com/xcr-org/.github/blob/main/docs/POST_LAUNCH_CHANGE_BOUNDARIES.md)** — standardized `Post-Launch Change Impact` tags, consolidated frozen rules/codecs, evicted mutable operational surfaces, §3.4 Sans-I/O wiring rules, and consensus traps.
 

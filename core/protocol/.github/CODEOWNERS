@@ -4,26 +4,26 @@
 # GitHub requests a review from the owners of every path a pull request touches once
 # "Require review from Code Owners" is enabled in the branch ruleset (not active yet).
 #
-# When organisation teams are created, replace @OctoKeights with @xcr-org/consensus-reviewers
+# When organisation teams are created, replace @stkeights with @xcr-org/consensus-reviewers
 # on rules-layer and vector paths, and @xcr-org/maintainers on repo infrastructure.
 
-*                                   @OctoKeights
+*                                   @stkeights
 
 # Rules-layer crates: what every node must compute identically (UPGRADES.md §10).
-/crates/primitives/                 @OctoKeights
-/crates/messages/                   @OctoKeights
-/crates/sys/                        @OctoKeights
-/crates/crypto/                     @OctoKeights
-/crates/proofs/                     @OctoKeights
-/crates/consensus/                  @OctoKeights
-/crates/ledger/                     @OctoKeights
-/crates/contracts/                  @OctoKeights
+/crates/primitives/                 @stkeights
+/crates/messages/                   @stkeights
+/crates/sys/                        @stkeights
+/crates/crypto/                     @stkeights
+/crates/proofs/                     @stkeights
+/crates/consensus/                  @stkeights
+/crates/ledger/                     @stkeights
+/crates/contracts/                  @stkeights
 
 # Pinned wire, WAL, and cryptographic test vectors.
-/crates/*/*/tests/vectors/          @OctoKeights
+/crates/*/*/tests/vectors/          @stkeights
 
 # Workspace manifests, supply-chain policy, and CI workflows.
-/Cargo.toml                         @OctoKeights
-/Cargo.lock                         @OctoKeights
-/deny.toml                          @OctoKeights
-/.github/                           @OctoKeights
+/Cargo.toml                         @stkeights
+/Cargo.lock                         @stkeights
+/deny.toml                          @stkeights
+/.github/                           @stkeights

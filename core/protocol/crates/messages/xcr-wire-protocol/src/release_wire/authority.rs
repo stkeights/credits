@@ -93,12 +93,13 @@ pub fn decode_hex_exact(hex: &str, exact_bytes: usize) -> Option<Vec<u8>> {
 
 /// The Curve25519 half of the launch key from `xcr-operator-keys launch-key` (64 hex).
 pub const OFFICIAL_RELEASE_CLASSICAL_PUBKEY_HEX: &str =
-    "595bf972fe2a4284ec08efe0715245a8d94ad00857c6e0cb352937ba4508cff9";
+    "e040606c01755a9c7c80ea9ef958cb1a3b7ca4814ef84eba14f2545cf357caf0";
 
 /// The quantum-safe release authority commitment (`66` hex chars = scheme byte + 32-byte root).
 /// Empty until the Mainnet 3-of-5 `HybridMultisig` (`05…`) key ceremony (`docs/KEY_CEREMONY.md`)
 /// is completed and pasted here before the Mainnet launch tag.
-pub const OFFICIAL_RELEASE_AUTHORITY_KEY_HEX: &str = "";
+pub const OFFICIAL_RELEASE_AUTHORITY_KEY_HEX: &str =
+    "047607a9f259aea2fb71c55a7bced469bc9e5cb5b6652e9126d7b39fea3c7cbc35";
 
 /// Most signatures a `k`-of-`n` release policy may require.
 pub const MAX_RELEASE_POLICY_THRESHOLD: usize = 6;

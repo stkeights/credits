@@ -138,7 +138,13 @@ pub const BITCOIN_MAINNET_HEADER_RULES: BitcoinHeaderRules = BitcoinHeaderRules 
 ///     PERIOD_START_TIME,   // "time" of the block at height HEIGHT - HEIGHT % 2016
 /// ))
 /// ```
-pub const MAINNET_BTC_GENESIS_CHECKPOINT: Option<BitcoinCheckpoint> = None;
+pub const MAINNET_BTC_GENESIS_CHECKPOINT: Option<BitcoinCheckpoint> = Some(
+    BitcoinCheckpoint::from_header_hex(
+        982_232,
+        "002052237653b45f243d2d6526d43cf5ae5f1033be38a934c48f00000000000000000000b435f681c23b31f8d1a8a347035b4b46060ed4f08e1f4b16f11bf1a371105d495359346bda38021734b07083",
+        1_798_348_127,
+    ),
+);
 
 /// Optional compiled-in crossing block pin for legacy callers. Post-launch nodes MUST NOT mutate
 /// read-only `xcr-protocol`; instead pass the observed crossing hash via
