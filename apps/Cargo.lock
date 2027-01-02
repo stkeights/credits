@@ -4549,6 +4549,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "xcr-console-node"
+version = "0.5.13"
+dependencies = [
+ "xcr-consensus",
+ "xcr-console-sys",
+ "xcr-crypto",
+ "xcr-gpu-sys",
+ "xcr-node",
+ "xcr-p2p",
+ "xcr-primitives",
+ "xcr-secrets",
+ "xcr-state",
+ "xcr-wal-store",
+ "xcr-wire-protocol",
+]
+
+[[package]]
+name = "xcr-console-sys"
+version = "0.5.13"
+dependencies = [
+ "xcr-secrets",
+]
+
+[[package]]
+name = "xcr-console-wallet"
+version = "0.5.13"
+dependencies = [
+ "xcr-consensus",
+ "xcr-console-node",
+ "xcr-console-sys",
+ "xcr-contracts",
+ "xcr-crypto",
+ "xcr-p2p",
+ "xcr-primitives",
+ "xcr-sdk",
+ "xcr-secrets",
+ "xcr-stark-circuits",
+ "xcr-wallet",
+ "xcr-wire-protocol",
+]
+
+[[package]]
 name = "xcr-contracts"
 version = "0.5.7"
 source = "git+https://github.com/stkeights/credits-protocol.git?rev=4c2076ebaedefb42be81a5787fe04856dcb5307e#4c2076ebaedefb42be81a5787fe04856dcb5307e"
@@ -4584,23 +4626,18 @@ source = "git+https://github.com/stkeights/credits-protocol.git?rev=4c2076ebaede
 name = "xcr-desktop"
 version = "0.5.7"
 dependencies = [
- "eframe",
- "egui_kittest",
- "pollster",
- "uds_windows",
- "wgpu",
  "xcr-consensus",
- "xcr-contracts",
+ "xcr-console-node",
+ "xcr-console-sys",
+ "xcr-console-wallet",
  "xcr-crypto",
- "xcr-multichain",
+ "xcr-mia-gpu",
+ "xcr-mia-ui",
  "xcr-node",
  "xcr-p2p",
- "xcr-ponc",
  "xcr-primitives",
  "xcr-sdk",
  "xcr-secrets",
- "xcr-state-transition",
- "xcr-ui",
  "xcr-wallet",
 ]
 
@@ -4683,6 +4720,17 @@ dependencies = [
  "xcr-primitives",
  "xcr-sdk",
  "xcr-wallet",
+]
+
+[[package]]
+name = "xcr-mia-gpu"
+version = "0.5.7"
+
+[[package]]
+name = "xcr-mia-ui"
+version = "0.5.7"
+dependencies = [
+ "xcr-mia-gpu",
 ]
 
 [[package]]

@@ -5,8 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Native egui Desktop Wallet & 1-Click Automatic Background Node for Credits (XCR)"
-# An application, distributed as signed release binaries; never a crates.io package.
+description = "Zero-dependency Interlinked-architecture Native Desktop Wallet, Miner, Local Mesh Inspector & Live Network Status Application for Credits (XCR)"
 publish = false
 
 [lints]
@@ -15,25 +14,14 @@ workspace = true
 [dependencies]
 xcr-primitives = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
 xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-contracts = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-state-transition = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-ponc = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
 xcr-consensus = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-mia-gpu = { path = "../../../../crates/xcr-mia-gpu" }
+xcr-mia-ui = { path = "../../../../crates/xcr-mia-ui" }
+xcr-console-wallet = { path = "../../../../../core/crates/xcr-console/crates/xcr-console-wallet" }
+xcr-console-node = { path = "../../../../../core/crates/xcr-console/crates/xcr-console-node" }
+xcr-console-sys = { path = "../../../../../core/crates/xcr-console/crates/xcr-console-sys" }
 xcr-p2p = { path = "../../../../../core/crates/xcr-p2p" }
 xcr-secrets = { path = "../../../../../core/crates/xcr-secrets" }
 xcr-sdk = { path = "../../../../../core/crates/xcr-sdk" }
 xcr-node = { path = "../../../../../core/crates/xcr-node" }
 xcr-wallet = { path = "../../../../../core/crates/xcr-wallet" }
-xcr-ui = { path = "../../../../crates/xcr-ui/crates/xcr-ui" }
-xcr-multichain = { path = "../../../../crates/xcr-ui/crates/xcr-multichain" }
-eframe = "0.31"
-wgpu = "24"
-pollster = "0.4"
-
-[dev-dependencies]
-egui_kittest = { version = "0.31", features = ["wgpu", "snapshot"] }
-
-# Windows: the local socket through which a second start of the app hands a payment link to the
-# open window (`src/links/instance.rs`). The version Cargo.lock already had.
-[target.'cfg(windows)'.dependencies]
-uds_windows = "1.2"

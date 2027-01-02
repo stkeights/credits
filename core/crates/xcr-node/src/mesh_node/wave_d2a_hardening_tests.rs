@@ -871,6 +871,7 @@ fn fc1_synthetic_peer(address: Address, seed: u8, now: Instant) -> EstablishedPe
         since: now,
         outbound: true,
         v4_inbound_flight4_pending: false,
+        telemetry: PeerTelemetryState::default(),
     }
 }
 
@@ -1522,6 +1523,7 @@ fn fc1_hole_punch_request_and_relay_end_to_end() {
             since: now,
             outbound: true,
             v4_inbound_flight4_pending: false,
+            telemetry: PeerTelemetryState::default(),
         };
         let r_peer = EstablishedPeer {
             address: left.identity.local_address,
@@ -1535,6 +1537,7 @@ fn fc1_hole_punch_request_and_relay_end_to_end() {
             since: now,
             outbound: false,
             v4_inbound_flight4_pending: false,
+            telemetry: PeerTelemetryState::default(),
         };
         left.peers.sessions.insert(r_addr, l_peer);
         right.peers.sessions.insert(l_addr, r_peer);

@@ -66,22 +66,23 @@ pub use self_update::{
 };
 
 pub use mesh_node::{
-    DEFAULT_MAX_HOT_ACCOUNTS, GpuWorkerLimits, GpuWorkerProver, GpuZkBatchProver,
-    MAX_PEER_SESSIONS_PER_SUBNET, MAX_REWARD_POLICY_TARGETS, MeshPeerConfig, MiningSchedule,
-    NETWORK_FILE, NodeRunOptions, NodeShutdownReason, PAY_TO_FILE, PAY_TO_POLICY_FILE,
-    PEER_DISCOVERY_REFRESH_INTERVAL, PEERS_FILE, REWARD_POLICY_DOMAIN, RewardTarget,
-    RewardTargetSpec, SignedRewardPolicy, auto_cutover_to_mainnet_enabled,
+    DEFAULT_MAX_HOT_ACCOUNTS, FlowCountersSnapshot, GpuWorkerLimits, GpuWorkerProver,
+    GpuZkBatchProver, LocalNodeTelemetrySnapshot, MAX_PEER_SESSIONS_PER_SUBNET,
+    MAX_REWARD_POLICY_TARGETS, MeshPeerConfig, MiningSchedule, NETWORK_FILE, NatSummary,
+    NodeRunOptions, NodeShutdownReason, PAY_TO_FILE, PAY_TO_POLICY_FILE,
+    PEER_DISCOVERY_REFRESH_INTERVAL, PEERS_FILE, PeerTelemetryEntry, REWARD_POLICY_DOMAIN,
+    RewardTarget, RewardTargetSpec, SignedRewardPolicy, auto_cutover_to_mainnet_enabled,
     check_data_folder_network, current_local_mining_schedule, current_local_minute_of_day,
-    current_ponc_miner_threads, format_utc_offset, gpu_zk_device_name, is_gpu_zk_boost_enabled,
-    is_local_mining_active_now, is_local_mining_enabled, load_node_wallet_seed,
-    load_reward_policy_from_dir, local_gpu_zk_evals_per_sec, local_ponc_epoch_weight,
-    local_ponc_hashrate_hps, local_utc_offset_minutes, pay_to_bytes, pay_to_handle_bytes,
-    pay_to_pubkey, pay_to_target, read_pay_to_target, register_gpu_zk_prover,
-    resolve_epoch_reward_pubkey, reward_policy_digest, run_mesh_peer, run_mesh_peer_with_options,
-    run_mesh_peer_with_reward_pubkey, save_reward_policy_to_dir, set_aside_refused_data_folder,
-    set_auto_cutover_to_mainnet, set_devnet_genesis_standby_rehearsal, set_gpu_zk_boost_enabled,
-    set_local_mining_enabled, set_local_mining_schedule, set_ponc_miner_threads,
-    should_cutover_to_mainnet, start_gpu_worker,
+    current_local_node_telemetry, current_ponc_miner_threads, format_utc_offset,
+    gpu_zk_device_name, is_gpu_zk_boost_enabled, is_local_mining_active_now,
+    is_local_mining_enabled, load_node_wallet_seed, load_reward_policy_from_dir,
+    local_gpu_zk_evals_per_sec, local_ponc_epoch_weight, local_ponc_hashrate_hps,
+    local_utc_offset_minutes, pay_to_bytes, pay_to_handle_bytes, pay_to_pubkey, pay_to_target,
+    read_pay_to_target, register_gpu_zk_prover, resolve_epoch_reward_pubkey, reward_policy_digest,
+    run_mesh_peer, run_mesh_peer_with_options, run_mesh_peer_with_reward_pubkey,
+    save_reward_policy_to_dir, set_aside_refused_data_folder, set_auto_cutover_to_mainnet,
+    set_devnet_genesis_standby_rehearsal, set_gpu_zk_boost_enabled, set_local_mining_enabled,
+    set_local_mining_schedule, set_ponc_miner_threads, should_cutover_to_mainnet, start_gpu_worker,
 };
 pub use xcr_consensus::{NetworkProfile, ProtocolRules, RuleSchedule};
 pub use xcr_crypto::format_payable_address as format_node_payable_address;

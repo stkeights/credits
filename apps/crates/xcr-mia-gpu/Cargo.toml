@@ -1,0 +1,16 @@
+[package]
+name = "xcr-mia-gpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Zero-dependency Apache-2.0 native framebuffer RHI, OS windowing, system tray, and clipboard HAL for Credits Desktop (clean-room port of Interlinked mia-gpu)."
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "allow"
+unused_must_use = "deny"
+unreachable_patterns = "deny"

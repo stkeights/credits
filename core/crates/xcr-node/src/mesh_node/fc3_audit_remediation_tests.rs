@@ -338,6 +338,7 @@ fn synthetic_established_peer_fc3(address: Address, seed_byte: u8) -> Establishe
         since: now,
         outbound: false,
         v4_inbound_flight4_pending: false,
+        telemetry: PeerTelemetryState::default(),
     }
 }
 
@@ -1487,6 +1488,7 @@ fn da_c3_f08_and_f09_share_cache_binding_and_verified_body_relay() {
             since: now_s,
             outbound: true,
             v4_inbound_flight4_pending: false,
+            telemetry: PeerTelemetryState::default(),
         },
     ));
     assert!(rx_node.admit_established_session(
@@ -1506,6 +1508,7 @@ fn da_c3_f08_and_f09_share_cache_binding_and_verified_body_relay() {
             since: now_s,
             outbound: false,
             v4_inbound_flight4_pending: false,
+            telemetry: PeerTelemetryState::default(),
         },
     ));
     node.peers.endpoint.mark_peer_authenticated(rx_addr);

@@ -190,6 +190,7 @@ impl NodeState {
     pub(super) fn remove_peer_session(&mut self, sock: SocketAddr) {
         let canon = xcr_p2p::canonical_peer_addr(sock);
         if let Some(removed) = self.peers.sessions.remove(&sock) {
+            self.peers.telemetry_flow.retire_peer(&removed.telemetry);
             self.peers
                 .hole_punch_relay
                 .unregister_peer(&removed.address);
@@ -456,7 +457,9 @@ impl NodeState {
         }
 
         for victim in &planned_evictions {
-            self.peers.sessions.remove(victim);
+            if let Some(removed) = self.peers.sessions.remove(victim) {
+                self.peers.telemetry_flow.retire_peer(&removed.telemetry);
+            }
             self.peers
                 .v4_validator_addrs
                 .remove(&xcr_p2p::canonical_peer_addr(*victim));
@@ -504,7 +507,9 @@ impl NodeState {
             .map(|(&s_addr, _)| s_addr)
             .collect();
         for old_sock in stale_same_id {
-            self.peers.sessions.remove(&old_sock);
+            if let Some(removed) = self.peers.sessions.remove(&old_sock) {
+                self.peers.telemetry_flow.retire_peer(&removed.telemetry);
+            }
             self.peers
                 .v4_validator_addrs
                 .remove(&xcr_p2p::canonical_peer_addr(old_sock));
@@ -744,6 +749,7 @@ impl NodeState {
                                 since: now,
                                 outbound: false,
                                 v4_inbound_flight4_pending: false,
+                                telemetry: PeerTelemetryState::default(),
                             };
                             let was_rekey = self
                                 .peers
@@ -811,6 +817,7 @@ impl NodeState {
                             since: now,
                             outbound: true,
                             v4_inbound_flight4_pending: false,
+                            telemetry: PeerTelemetryState::default(),
                         };
                         if self.admit_established_session(src, peer) {
                             self.record_peer_seen(remote_addr, Instant::now());
@@ -969,6 +976,7 @@ impl NodeState {
                             since: session_now,
                             outbound: false,
                             v4_inbound_flight4_pending: true,
+                            telemetry: PeerTelemetryState::default(),
                         };
                         let was_rekey = self
                             .peers
@@ -1091,6 +1099,7 @@ impl NodeState {
                                 since: session_now,
                                 outbound: true,
                                 v4_inbound_flight4_pending: false,
+                                telemetry: PeerTelemetryState::default(),
                             };
                             if self.admit_established_session(src, peer) {
                                 self.record_peer_seen(remote_addr, session_now);
@@ -1436,6 +1445,17 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         {
+            let now = Instant::now();
+            if let Some(peer) = self.peers.sessions.get_mut(&src)
+                && let Some(sent_at) = peer.telemetry.last_ping_sent_at.take()
+            {
+                let sample_ms = u32::try_from(now.saturating_duration_since(sent_at).as_millis())
+                    .unwrap_or(u32::MAX);
+                peer.telemetry.rtt_ewma_ms = Some(local_telemetry::update_ewma_rtt(
+                    peer.telemetry.rtt_ewma_ms,
+                    sample_ms,
+                ));
+            }
             let ext_before = match self.peers.nat_detector.classify() {
                 xcr_p2p::NatTopology::PublicDirect(a) => Some(xcr_p2p::canonical_peer_addr(a)),
                 xcr_p2p::NatTopology::EndpointIndependentCone {
@@ -2752,6 +2772,7 @@ mod session_reservation_tests {
             since: last_heard,
             outbound,
             v4_inbound_flight4_pending: false,
+            telemetry: PeerTelemetryState::default(),
         }
     }
 

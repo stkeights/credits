@@ -129,6 +129,7 @@ fn make_established_peer(
         since: now,
         outbound,
         v4_inbound_flight4_pending: false,
+        telemetry: PeerTelemetryState::default(),
     }
 }
 

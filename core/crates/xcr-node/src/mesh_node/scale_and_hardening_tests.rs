@@ -94,6 +94,7 @@ fn synthetic_established_peer(
         since: now,
         outbound,
         v4_inbound_flight4_pending: false,
+        telemetry: PeerTelemetryState::default(),
     }
 }
 
@@ -1700,6 +1701,7 @@ fn wave_s2b_cgnat_ban_rekey_omr_checkpoint_stealth_and_kademlia_hardening() {
         since: now,
         outbound,
         v4_inbound_flight4_pending: false,
+        telemetry: PeerTelemetryState::default(),
     };
     assert!(node.admit_established_session(bad_cgnat, make_peer(bad_id, 0x11, false)));
     assert!(node.admit_established_session(good_cgnat, make_peer(good_id, 0x12, false)));

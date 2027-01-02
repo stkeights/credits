@@ -144,7 +144,6 @@ impl GossipOutbox {
             .collect()
     }
 
-    #[cfg(test)]
     pub(super) fn pending_len(&self) -> usize {
         self.queue.pending_len()
     }
@@ -236,12 +235,20 @@ pub(super) fn broadcast_encrypted_to_targets(
         return;
     }
     let encoded = msg.encode();
+    let category = local_telemetry::classify_p2p_message(msg);
+    let is_ping = matches!(msg, P2pMessage::DiscoverPing { .. });
     let now = Instant::now();
     for &addr in targets {
         if let Some(peer) = sessions.get_mut(&addr)
             && let Ok(sealed) = peer.session.seal(&encoded, now)
+            && endpoint
+                .send_1rtt_raw(addr, ChannelTag::P2pEncryptedMesh, &sealed)
+                .is_ok()
         {
-            let _ = endpoint.send_1rtt_raw(addr, ChannelTag::P2pEncryptedMesh, &sealed);
+            peer.telemetry.record_tx(sealed.len() as u64, category);
+            if is_ping {
+                peer.telemetry.last_ping_sent_at = Some(now);
+            }
         }
     }
 }
@@ -263,14 +270,23 @@ pub(super) fn broadcast_encrypted(
         return;
     }
     let encoded = msg.encode();
+    let category = local_telemetry::classify_p2p_message(msg);
+    let is_ping = matches!(msg, P2pMessage::DiscoverPing { .. });
     let now = Instant::now();
     if eligible_count <= EPIDEMIC_GOSSIP_FANOUT {
         for (&addr, peer) in sessions.iter_mut() {
             if Some(addr) == exclude {
                 continue;
             }
-            if let Ok(sealed) = peer.session.seal(&encoded, now) {
-                let _ = endpoint.send_1rtt_raw(addr, ChannelTag::P2pEncryptedMesh, &sealed);
+            if let Ok(sealed) = peer.session.seal(&encoded, now)
+                && endpoint
+                    .send_1rtt_raw(addr, ChannelTag::P2pEncryptedMesh, &sealed)
+                    .is_ok()
+            {
+                peer.telemetry.record_tx(sealed.len() as u64, category);
+                if is_ping {
+                    peer.telemetry.last_ping_sent_at = Some(now);
+                }
             }
         }
         return;
@@ -283,8 +299,14 @@ pub(super) fn broadcast_encrypted(
     for addr in targets {
         if let Some(peer) = sessions.get_mut(&addr)
             && let Ok(sealed) = peer.session.seal(&encoded, now)
+            && endpoint
+                .send_1rtt_raw(addr, ChannelTag::P2pEncryptedMesh, &sealed)
+                .is_ok()
         {
-            let _ = endpoint.send_1rtt_raw(addr, ChannelTag::P2pEncryptedMesh, &sealed);
+            peer.telemetry.record_tx(sealed.len() as u64, category);
+            if is_ping {
+                peer.telemetry.last_ping_sent_at = Some(now);
+            }
         }
     }
 }

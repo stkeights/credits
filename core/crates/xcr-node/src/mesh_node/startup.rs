@@ -187,6 +187,7 @@ pub fn run_mesh_peer_with_options(
                     "graceful shutdown requested; flushing WAL and exiting",
                 );
                 let _ = node.durability.ledger.flush_wal();
+                local_telemetry::clear_local_node_telemetry(node.config.cfg.network);
                 drop(node);
                 return Ok(NodeShutdownReason::Stopped);
             }
@@ -197,6 +198,7 @@ pub fn run_mesh_peer_with_options(
                     "Mainnet genesis cutover reached; flushing WAL and exiting",
                 );
                 let _ = node.durability.ledger.flush_wal();
+                local_telemetry::clear_local_node_telemetry(node.config.cfg.network);
                 drop(node);
                 return Ok(NodeShutdownReason::MainnetCutoverReached);
             }
@@ -207,6 +209,7 @@ pub fn run_mesh_peer_with_options(
                     "authorized self-update staged; flushing WAL for restart",
                 );
                 let _ = node.durability.ledger.flush_wal();
+                local_telemetry::clear_local_node_telemetry(node.config.cfg.network);
                 // Drop `node` first so `endpoint` closes `bind_addr` and worker pools stop cleanly,
                 // then return `UpgradeRestart(new_exe)` so supervisors (such as `xcr-console-node`)
                 // drop outer locks (`node.lock`) BEFORE spawning the replacement binary (`20 HIGH-09`).
@@ -1203,6 +1206,9 @@ pub(super) fn build_mesh_node_state_with_options(
             genesis_proof_asked: (Instant::now(), 0),
             pending_recursive_checkpoint_reqs: BTreeMap::new(),
             recursive_checkpoint_peer_cursor: 0,
+            telemetry_flow: local_telemetry::LocalFlowTracker::default(),
+            last_telemetry_publish: None,
+            telemetry_published: false,
         },
         consensus: ConsensusCoordinator {
             active_epoch,

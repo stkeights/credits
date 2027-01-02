@@ -1,37 +1,4 @@
-// ============================================================================================== //
-//                          ..::-----::..                                                         //
-//                    ..::--=============--::..                     CREDITS (XCR)                 //
-//              ..::--=========================--::..               ----------------------------- //
-//        ..::--=====================================--::..         PEOPLE * PROGRESS * SECURITY  //
-//  ..::--==================-------------==================--::..                                 //
-// :==================-------------------------==================:  INTEGRITY                     //
-// :==============---------------------------------==============:  INNOVATION                    //
-// :==========-----------------------------------------==========:  OPPORTUNITY FOR ALL           //
-// :=========--------###---------------------###--------=========:                                //
-// :=========-------#####-------------------#####-------=========:  SPDX-License-Identifier:      //
-// :=========--------#####-----------------#####--------=========:  Apache-2.0                    //
-// :=================#####=================#####=================:  Copyright (c) 2026 Credits    //
-// :---------======###############################======---------:                                //
-// :---------======###############################======---------:  ----------------------------- //
-// :---------=======+++++#####+++++++++#####+++++=======---------:  nllv jpap lqxn dwdn uhlr xbci //
-// :---------=============#####=======#####=============---------:  rbcv sxal cupc inxn zczz wjjy //
-//  :---------========#########################========---------:   zlpn jdzq tmkj ggpe rxjt bwoe //
-//  :---------=========#######################=========---------:   lnlk qsyw sbyw jrpd verh sjhs //
-//  :----------=============######+######=============----------:   xgdo xgfu                     //
-//   :----------=============###########=============----------:    ----------------------------- //
-//    :----------=============#########=============----------:                                   //
-//     :-----------============#######============-----------:       VALORES * CONNEXIO * AUCTIO  //
-//      :-----------============#####============-----------:                                     //
-//        :-----------===========###===========-----------:                                       //
-//         :------------==========#==========------------:                                        //
-//           :-------------===============-------------:                                          //
-//             ::---------------=====---------------::                                            //
-//                ::-------------------------------::                                             //
-//                   ::-------------------------::                                                //
-//                       :::---------------:::                                                    //
-//                            :::::::::::                                                         //
-// ============================================================================================== //
-
+// SPDX-License-Identifier: Apache-2.0
 //! The recovery phrase is shown to be written down and never put on the clipboard: any program
 //! on the computer can read the clipboard, and clipboard managers and sync services may keep it.
 
@@ -56,43 +23,62 @@ fn recovery_words_are_never_put_on_the_clipboard() {
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
         &mut files,
     );
-    assert!(files.len() > 50, "found only {} source files", files.len());
-    let mut copies = 0;
+    assert!(
+        files.len() >= 12,
+        "expected full desktop src tree, found only {} source files",
+        files.len()
+    );
+    let mut copies = 0usize;
     for file in files {
         let text = fs::read_to_string(&file).expect("read source");
         let lines: Vec<&str> = text.lines().collect();
         for (i, line) in lines.iter().enumerate() {
-            if !line.contains("copy_text(") {
+            if !line.contains("clipboard_set_text(") {
                 continue;
             }
             copies += 1;
-            // The call's argument only, which rustfmt may wrap onto the next lines.
             let joined = lines[i..lines.len().min(i + 4)].join(" ");
-            let from = joined.find("copy_text(").expect("checked above");
+            let from = joined.find("clipboard_set_text(").expect("checked above");
             let call = joined[from..]
-                .split(");")
+                .split(';')
                 .next()
                 .expect("split yields at least one piece")
                 .to_lowercase();
-            for secret in ["words", "mnemonic", "phrase", "seed", "plate", "century"] {
+            for secret in [
+                "words", "mnemonic", "phrase", "seed", "plate", "century", "secret", "pass",
+            ] {
                 assert!(
                     !call.contains(secret),
-                    "{}: the recovery phrase must not be copyable, found: {line}",
+                    "{}: recovery/secret material must NEVER be passed to clipboard_set_text, found: {line}",
                     file.display()
                 );
             }
         }
     }
-    assert!(copies > 10, "found only {copies} clipboard copies");
+    assert!(
+        copies >= 1,
+        "expected at least one public address clipboard_set_text call, found {copies}"
+    );
 }
 
 #[test]
-fn the_word_grid_cannot_be_selected_and_copied() {
-    let onboarding =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/screens/onboarding.rs"))
-            .unwrap()
-            .replace("\r\n", "\n");
-    let grid = &onboarding[onboarding.find("pub fn word_grid").expect("word_grid")..];
-    let grid = &grid[..grid.find("\n}\n").expect("end of word_grid")];
-    assert!(grid.contains("interaction.selectable_labels = false"));
+fn backup_word_grid_has_no_clipboard_calls() {
+    let wallet_view = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui/wallet_view.rs"),
+    )
+    .expect("read wallet_view.rs")
+    .replace("\r\n", "\n");
+    let grid_start = wallet_view
+        .find("pub fn draw_non_copyable_word_grid")
+        .expect("draw_non_copyable_word_grid");
+    let grid_fn = &wallet_view[grid_start..];
+    let grid_body = &grid_fn[..grid_fn.find("\n}\n").expect("end of word grid fn")];
+    assert!(
+        !grid_body.contains("clipboard"),
+        "RAM-only word grid must never touch the clipboard"
+    );
+    assert!(
+        !grid_body.contains("button("),
+        "RAM-only word grid must not expose any copy buttons"
+    );
 }
