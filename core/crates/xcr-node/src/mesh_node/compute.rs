@@ -101,6 +101,21 @@ impl NodeState {
         loaded
     }
 
+    /// Whether active-epoch seal voting has started (or for non-committee miners, the epoch
+    /// interval elapsed or valid active-epoch voting messages have been observed).
+    pub(super) fn is_seal_voting_frozen(&self) -> bool {
+        let epoch_expired =
+            self.consensus.epoch_started_at.elapsed() >= self.config.cfg.epoch_interval;
+        let observed_voting =
+            self.consensus.observed_active_epoch_voting == Some(self.consensus.active_epoch);
+        self.consensus
+            .seal
+            .round
+            .as_ref()
+            .is_some_and(|r| r.started)
+            || (self.consensus.committee.is_some() && (epoch_expired || observed_voting))
+    }
+
     /// Mine this epoch's shares and seal the epoch when it is due.
     pub(super) fn mine_and_seal(&mut self) -> io::Result<()> {
         // 3. Continuous multi-epoch PoNC mining and epoch sealing:
@@ -137,18 +152,8 @@ impl NodeState {
         // or a valid active-epoch `SealProposal`/`SealVote` has been observed (provided at least
         // one share exists for this epoch). Continuing to mine stronger shares mid-vote shifts
         // `KnownWork` across validators and triggers `covers_known_work` mutual rejections.
-        let epoch_expired =
-            self.consensus.epoch_started_at.elapsed() >= self.config.cfg.epoch_interval;
-        let observed_voting =
-            self.consensus.observed_active_epoch_voting == Some(self.consensus.active_epoch);
-        let seal_voting_frozen = (self
-            .consensus
-            .seal
-            .round
-            .as_ref()
-            .is_some_and(|r| r.started)
-            || (self.consensus.committee.is_some() && (epoch_expired || observed_voting)))
-            && !self.consensus.share_dag.shares().is_empty();
+        let seal_voting_frozen =
+            self.is_seal_voting_frozen() && !self.consensus.share_dag.shares().is_empty();
         let local_mining_active =
             can_mine_and_seal && !seal_voting_frozen && is_local_mining_active_now();
         if !self
@@ -181,13 +186,27 @@ impl NodeState {
         // `verify_seal_shares_with_bounded_decay`; once the epoch's first share enters
         // `share_dag`, its floor stays fixed for the rest of the epoch so every share in the seal
         // uses one uniform weight scale.
+        // On post-genesis WAN epochs (`epoch_interval >= 5s`), do NOT immediately apply dead-man
+        // silence decay to an empty DAG right after boot/upgrade while peers are connected or
+        // active epoch voting is already observed: give connected peers 15 s to gossip/sketch
+        // their full `bounded_epoch_q8` shares first so an upgraded/restarted node never poisons
+        // its DAG and `epoch_admission.bin` with 3-bit shares that running peers reject!
+        let decay_boot_grace = if self.config.cfg.epoch_interval >= Duration::from_secs(5) {
+            Duration::from_secs(15)
+        } else {
+            Duration::ZERO
+        };
+        let defer_blackout_decay = self.consensus.committee.is_some()
+            && (self.consensus.observed_active_epoch_voting == Some(self.consensus.active_epoch)
+                || (self.config.boot_instant.elapsed() < decay_boot_grace
+                    && self.peers.sessions.values().any(|p| p.hello.is_some())));
         let active_min_q8 = if let Some((saved_min, _)) =
             self.load_epoch_admission_floor(self.consensus.active_epoch)
         {
             // A restart must keep the floor this epoch already froze. Decaying again from an
             // empty DAG lets the restarted node mine a heavier share than its peers will credit.
             saved_min.min(bounded_epoch_q8)
-        } else if self.consensus.share_dag.shares().is_empty() {
+        } else if self.consensus.share_dag.shares().is_empty() && !defer_blackout_decay {
             let prop_time = self.next_proposed_seal_time();
             let round = self
                 .consensus
@@ -207,6 +226,8 @@ impl NodeState {
                 &self.consensus.last_seal_shares,
                 silence,
             )
+        } else if self.consensus.share_dag.shares().is_empty() {
+            bounded_epoch_q8
         } else {
             self.consensus
                 .share_dag

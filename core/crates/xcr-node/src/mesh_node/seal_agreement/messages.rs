@@ -297,7 +297,9 @@ impl NodeState {
                 current_committee,
                 eligible_relays.as_ref(),
                 voted_waves.as_ref(),
-                Some(self.consensus.relay_book.epoch_confirm_ms()).filter(|&ms| ms > 0),
+                (proposal.round < 2)
+                    .then(|| self.consensus.relay_book.observed_confirm_ms())
+                    .flatten(),
             );
             let judged = outcome.verdict;
             if judged != Verdict::Valid {
@@ -336,11 +338,6 @@ impl NodeState {
                 );
             }
             let relay_commitments = body.verified.dag.edge_relay_commitments();
-            if judged == Verdict::Valid && !relay_commitments.is_empty() {
-                self.consensus
-                    .relay_book
-                    .mark_seal_referenced(&relay_commitments);
-            }
             candidate_body = Some((
                 body.ops.clone(),
                 body.reserves.clone(),
@@ -350,6 +347,15 @@ impl NodeState {
             ));
             judged
         };
+        if base_verdict == Verdict::Valid
+            && let Some((_, _, _, ref relay_commitments, _)) = candidate_body
+            && !relay_commitments.is_empty()
+        {
+            self.prune_stale_seal_referenced_relay_roots();
+            self.consensus
+                .relay_book
+                .mark_seal_referenced_for_round(proposal.round, relay_commitments);
+        }
 
         // `NODE-02` + `MED-06`: Execute `judge_proposed_seal_step` AND canonical `SealReserves`
         // verification BEFORE touching `pool_book.begin_seal` or freezing reserved inputs, and
@@ -357,7 +363,7 @@ impl NodeState {
         // unlock for this proposal.
         let locked_elsewhere = self.consensus.seal.round.as_ref().is_some_and(|state| {
             state.engine.locked().is_some_and(|(lr, locked_id)| {
-                locked_id != proposal.seal_id && !proposal.valid_round.is_some_and(|vr| vr > lr)
+                locked_id != proposal.seal_id && !proposal.valid_round.is_some_and(|vr| vr >= lr)
             })
         });
         let verdict = match (base_verdict, candidate_body) {
@@ -453,7 +459,12 @@ impl NodeState {
                 // On `covers_known_work` mismatch/omission, push up to 2 higher-weight shares for
                 // under-credited settled authors (unicast-first to `from` + next-round proposer,
                 // rotating cursor + cooldown) so the next round converges without fragment storms.
-                self.reconcile_missing_known_work_to(proposal.seal_id, from, Instant::now());
+                self.reconcile_missing_known_work_to(
+                    proposal.seal_id,
+                    proposal.round,
+                    from,
+                    Instant::now(),
+                );
                 Verdict::Invalid
             }
             (other, _) => other,
@@ -682,10 +693,13 @@ impl NodeState {
             {
                 let commitments = verified.dag.edge_relay_commitments();
                 if !commitments.is_empty() {
-                    // Mark commitments referenced by this verified committee proposer's seal BEFORE
-                    // checking/requesting missing bundles so incoming `RelayReceiptBundle` replies
-                    // are admitted and protected from `MAX_BUNDLES_PER_RELAY` eviction.
-                    self.consensus.relay_book.mark_seal_referenced(&commitments);
+                    // Prune stale abandoned-round pins before marking this verified committee
+                    // proposer's commitments so `MAX_BUNDLES_PER_EPOCH = 256` can never fill
+                    // permanently with stale rounds while protecting active-round bundles.
+                    self.prune_stale_seal_referenced_relay_roots();
+                    self.consensus
+                        .relay_book
+                        .mark_seal_referenced_for_round(proposal.round, &commitments);
                     self.retry_pending_relay_bundles();
                     if self
                         .consensus
@@ -1185,25 +1199,19 @@ impl NodeState {
     /// delivery so multi-fragment share bursts never evict `SealVote` / `SealProposal` fragments.
     #[cfg(test)]
     pub(in crate::mesh_node) fn reconcile_missing_known_work(&mut self, seal_id: Hash32) -> usize {
-        self.reconcile_missing_known_work_to(seal_id, None, Instant::now())
+        self.reconcile_missing_known_work_to(seal_id, 0, None, Instant::now())
     }
 
-    /// Parameterized core of [`Self::reconcile_missing_known_work`] with explicit proposal sender
-    /// (`from`) and monotonic timestamp (`now`) for deterministic cooldown & cursor testing.
+    /// Parameterized core of [`Self::reconcile_missing_known_work`] with explicit proposal round,
+    /// proposal sender (`from`), and monotonic timestamp (`now`) for deterministic cooldown &
+    /// cursor testing.
     pub(in crate::mesh_node) fn reconcile_missing_known_work_to(
         &mut self,
         seal_id: Hash32,
+        proposal_round: u32,
         from: Option<SocketAddr>,
         now: Instant,
     ) -> usize {
-        let settled = self
-            .consensus
-            .seal
-            .known_work
-            .settled_for_dag(&self.consensus.share_dag);
-        if settled.is_empty() {
-            return 0;
-        }
         let active_epoch = self.consensus.active_epoch;
         self.consensus
             .seal
@@ -1218,6 +1226,14 @@ impl NodeState {
             let Some(body) = state.bodies.get(&seal_id) else {
                 return 0;
             };
+            let settled = self.consensus.seal.known_work.settled_for_proposal(
+                &self.consensus.share_dag,
+                proposal_round,
+                &body.verified,
+            );
+            if settled.is_empty() {
+                return 0;
+            }
             let under_credited: BTreeSet<Address> = settled
                 .into_iter()
                 .filter(|&(author, req)| req > 0 && body.verified.author_weight(&author) < req)

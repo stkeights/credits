@@ -121,6 +121,7 @@ impl NodeState {
                 }
             };
             self.run_seal_actions(actions, None)?;
+            self.prune_stale_seal_referenced_relay_roots();
             self.broadcast_settled_shares();
         }
 
@@ -179,6 +180,7 @@ impl NodeState {
                 };
                 let actions = round.engine.on_timeout(timer_round, step);
                 self.run_seal_actions(actions, None)?;
+                self.prune_stale_seal_referenced_relay_roots();
             }
         }
 
@@ -255,13 +257,15 @@ impl NodeState {
             let messages = if let Some(round) = self.consensus.seal.round.as_mut() {
                 round.last_gossip = now;
                 let (proposal, votes) = round.engine.gossip_messages();
-                // Strictly bound per-pass multi-fragment vote bursts below `xcr-p2p`'s
-                // `MAX_PENDING_PER_PEER = 8` reassembler cap alongside `SealProposal`,
-                // `SealPoolSpends`, and `RequestSeal`; `vote_gossip_cursor` rotates across all
-                // committee votes over consecutive gossip passes.
-                let max_gossip_votes_per_pass = members.clamp(1, 4);
-                let mut messages = Vec::with_capacity(max_gossip_votes_per_pass + 3);
-                if let Some(body) = proposal.and_then(|p| round.bodies.get(&p.seal_id)) {
+                // Strictly bound TOTAL fragmented messages per repair pass to <= 4 so concurrent
+                // `SealProposal`, `SealPoolSpends`, `SealVote`, `GossipShare`, and
+                // `RelayReceiptBundle` frames stay safely under `MAX_PENDING_PER_PEER = 8`.
+                const MAX_FRAGMENTED_REPAIR_MSGS_PER_PASS: usize = 4;
+                let mut messages = Vec::with_capacity(MAX_FRAGMENTED_REPAIR_MSGS_PER_PASS + 1);
+                let mut fragmented_sent = 0usize;
+                if let Some(p) = proposal
+                    && let Some(body) = round.bodies.get(&p.seal_id)
+                {
                     if let Some(list) = body
                         .reserves
                         .pool
@@ -271,16 +275,32 @@ impl NodeState {
                             spends: list.spends.clone(),
                             releases: list.releases.clone(),
                         });
+                        fragmented_sent += 1;
                     }
-                    messages.push(body.message());
+                    // Overwrite cached `body.proposal` (which stores the first round that built
+                    // `seal_id`) with THIS round's signed `SealProposal` `p` so re-proposals
+                    // carry the live `round`, `valid_round`, `proposer`, and `signature`.
+                    let mut prop_msg = body.message();
+                    if let P2pMessage::SealProposal {
+                        proposal: ref mut sent,
+                        ..
+                    } = prop_msg
+                    {
+                        *sent = p;
+                    }
+                    messages.push(prop_msg);
+                    fragmented_sent += 1;
                 }
-                if votes.len() <= max_gossip_votes_per_pass {
+                let vote_budget = MAX_FRAGMENTED_REPAIR_MSGS_PER_PASS
+                    .saturating_sub(fragmented_sent)
+                    .min(members.max(1));
+                if votes.len() <= vote_budget {
                     messages.extend(votes.into_iter().map(P2pMessage::seal_vote));
-                } else {
+                } else if vote_budget > 0 {
                     let n = votes.len();
                     let start = round.vote_gossip_cursor % n;
-                    round.vote_gossip_cursor = start.wrapping_add(max_gossip_votes_per_pass);
-                    for i in 0..max_gossip_votes_per_pass {
+                    round.vote_gossip_cursor = start.wrapping_add(vote_budget);
+                    for i in 0..vote_budget {
                         messages.push(P2pMessage::seal_vote(votes[(start + i) % n].clone()));
                     }
                 }

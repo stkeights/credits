@@ -236,7 +236,6 @@ impl NodeState {
             || self.peers.wan_sync.peer.is_some()
             || self.consensus.active_epoch != EpochId(0)
             || self.consensus.committee.is_some()
-            || !self.peers.p2p_request_budget.allow_request(src, now)
             || time_unix > current_unix_secs().saturating_add(SEAL_TIME_MAX_AHEAD_SECS)
             || xcr_epoch_kernel::seal_chain::validate_genesis_open_window(
                 self.config.cfg.network,
@@ -244,6 +243,10 @@ impl NodeState {
                 self.consensus.btc_genesis_unlock_unix,
             )
             .is_err()
+            || !self
+                .peers
+                .p2p_request_budget
+                .allow_consensus_request(src, now)
         {
             return Ok(Flow::Continue);
         }

@@ -707,13 +707,16 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         let now = Instant::now();
-        if self.consensus.standby_locked || !self.peers.p2p_request_budget.allow_request(src, now) {
+        if self.consensus.standby_locked {
             return Ok(Flow::Continue);
         }
         let digest = proof.transcript_digest();
         if self.consensus.zk_batch_proofs.contains_key(&digest)
             || self.consensus.in_flight_zk_fold_proofs.contains(&digest)
         {
+            return Ok(Flow::Continue);
+        }
+        if !self.peers.p2p_request_budget.allow_gossip_request(src, now) {
             return Ok(Flow::Continue);
         }
         if proof.epoch != self.consensus.active_epoch
@@ -724,6 +727,9 @@ impl NodeState {
             || self
                 .expected_zk_prev_state_root()
                 .is_some_and(|expected| proof.prev_state_root != expected)
+            || self
+                .expected_zk_tx_batch_root()
+                .is_some_and(|expected| proof.tx_batch_root != expected)
         {
             self.record_peer_misbehavior(src, 1);
             return Ok(Flow::Continue);

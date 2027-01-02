@@ -327,9 +327,11 @@ impl NodeState {
                         Ok(())
                     });
                     if state_ok.is_ok()
-                        && let Ok((handle, manifest)) = writer.finish_with_manifest()
+                        && let Ok((handle, manifest)) = writer.finish_with_manifest_checked()
                     {
-                        return SyncPages::from_disk_handle_with_manifest(handle, true, manifest);
+                        return SyncPages::from_disk_handle_with_manifest(
+                            handle, true, manifest,
+                        );
                     }
                     let _ = fs::remove_file(&path);
                 }
@@ -776,6 +778,8 @@ impl NodeState {
             // seal-link chain. `drive_sync` then drops a peer that never sends one.
             let state_page = sync_page_carries_state(&items);
             let stall_before = self.peers.wan_sync.last_progress_at;
+            let snapshot_before = self.peers.wan_sync.snapshot_id;
+            let next_apply_before = self.peers.wan_sync.next_apply;
             let verified_links_before = self.peers.wan_sync.verified_links;
             let progress = self.peers.wan_sync.accept_bounded(
                 effective_snapshot_id,
@@ -847,7 +851,7 @@ impl NodeState {
                                 .get(&primary)
                                 .is_some_and(|p| p.hello.is_some())
                         {
-                            self.peers.wan_sync.begin_with_mirror_mode(primary, true);
+                            self.begin_wan_sync(primary, true);
                             let _ = send_encrypted(
                                 &mut self.peers.endpoint,
                                 &mut self.peers.sessions,
@@ -1001,24 +1005,23 @@ impl NodeState {
                     }
                 }
             }
-            let local_next_epoch = self
-                .durability
-                .seal_chain
-                .tip(&self.config.chain, self.consensus.epoch0_seed)
-                .next_epoch;
-            let verified_new_link = self.peers.wan_sync.verified_links > verified_links_before
-                && self.peers.wan_sync.verified_matches_trusted
-                && self
-                    .peers
-                    .wan_sync
-                    .verified_tip
-                    .as_ref()
-                    .is_some_and(|tip| tip.next_epoch > local_next_epoch);
-            if !verified_new_link
-                && !sync_page_advances_stall(state_page, self.peers.wan_sync.chain_verified)
-            {
+            let replaced_snapshot =
+                snapshot_before != 0 && self.peers.wan_sync.snapshot_id != snapshot_before;
+            // Advance stall tracking whenever a non-replacement page either:
+            // 1. Verified at least one new sequential `SealLink` (including prefix links
+            //    `<= local_next_epoch` while streaming Epoch 0..tip so a node at Epoch 284 syncing
+            //    to Epoch 285 never stalls out over 284 prefix link pages!), OR
+            // 2. Carried state items after the seal-link chain verified (`sync_page_advances_stall`).
+            let verified_new_link = !replaced_snapshot
+                && self.peers.wan_sync.verified_links > verified_links_before
+                && self.peers.wan_sync.verified_matches_trusted;
+            let verified_state_progress = !replaced_snapshot
+                && self.peers.wan_sync.next_apply > next_apply_before
+                && sync_page_advances_stall(state_page, self.peers.wan_sync.chain_verified);
+            if !verified_new_link && !verified_state_progress {
                 self.peers.wan_sync.last_progress_at = stall_before;
             } else {
+                self.peers.wan_sync.last_progress_at = Some(now_page);
                 self.peers
                     .wan_sync
                     .note_verified_large_page_progress(now_page);
@@ -1084,7 +1087,7 @@ impl NodeState {
                                 .get(&primary)
                                 .is_some_and(|p| p.hello.is_some())
                         {
-                            self.peers.wan_sync.begin_with_mirror_mode(primary, true);
+                            self.begin_wan_sync(primary, true);
                             let _ = send_encrypted(
                                 &mut self.peers.endpoint,
                                 &mut self.peers.sessions,
@@ -1104,6 +1107,24 @@ impl NodeState {
             }
         }
         Ok(Flow::Continue)
+    }
+
+    /// Stall timeout for WAN state sync: 10 s on WAN (`epoch_interval >= 5 s`, absorbing
+    /// trans-oceanic RTT + multi-fragment reassembly), 2 s (`SYNC_STALL_TIMEOUT`) on fast devnet/tests.
+    pub(super) fn wan_sync_stall_timeout(&self) -> Duration {
+        if self.config.cfg.epoch_interval >= Duration::from_secs(5) {
+            Duration::from_secs(10)
+        } else {
+            SYNC_STALL_TIMEOUT
+        }
+    }
+
+    /// Starts WAN state sync from `peer` with the appropriate WAN or devnet stall timeout.
+    pub(super) fn begin_wan_sync(&mut self, peer: SocketAddr, disable_mirrors: bool) {
+        let timeout = self.wan_sync_stall_timeout();
+        self.peers
+            .wan_sync
+            .begin_with_options(peer, disable_mirrors, timeout);
     }
 
     /// Records that `peer` reported `active_epoch <= self.consensus.active_epoch` (e.g., via

@@ -1235,11 +1235,9 @@ impl NodeState {
                 Some(xcr_wire_protocol::sync_machine::SyncAction::Complete { .. }) | None => {}
             }
         }
-        let stall_timed_out = self
-            .peers
-            .wan_sync
-            .last_progress_at
-            .is_some_and(|last_prog| last_prog.elapsed() >= SYNC_STALL_TIMEOUT);
+        let stall_timed_out = self.peers.wan_sync.last_progress_at.is_some_and(|last_prog| {
+            last_prog.elapsed() >= self.peers.wan_sync.effective_stall_timeout()
+        });
         if let Some(stalled_peer) = self.peers.wan_sync.peer
             && (machine_aborted || stall_timed_out)
         {
@@ -1298,7 +1296,7 @@ impl NodeState {
                     .then_some(addr)
                 })
             {
-                self.peers.wan_sync.begin(first_peer);
+                self.begin_wan_sync(first_peer, false);
                 let _ = send_encrypted(
                     &mut self.peers.endpoint,
                     &mut self.peers.sessions,
