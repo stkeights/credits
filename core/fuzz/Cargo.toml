@@ -14,36 +14,20 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-xcr-primitives = { path = "../../xcr-protocol/crates/primitives/xcr-primitives" }
-xcr-codec = { path = "../../xcr-protocol/crates/messages/xcr-codec" }
-xcr-crypto = { path = "../../xcr-protocol/crates/crypto/xcr-crypto" }
-xcr-bulletproofs = { path = "../../xcr-protocol/crates/proofs/xcr-bulletproofs" }
-xcr-stark = { path = "../../xcr-protocol/crates/proofs/xcr-stark" }
-xcr-stark-circuits = { path = "../../xcr-protocol/crates/proofs/xcr-stark-circuits" }
-xcr-ponc = { path = "../../xcr-protocol/crates/consensus/xcr-ponc" }
-xcr-consensus = { path = "../../xcr-protocol/crates/consensus/xcr-consensus" }
-xcr-epoch-kernel = { path = "../../xcr-protocol/crates/consensus/xcr-epoch-kernel" }
-xcr-state = { path = "../../xcr-protocol/crates/ledger/xcr-state" }
-xcr-contracts = { path = "../../xcr-protocol/crates/contracts/xcr-contracts" }
-xcr-state-transition = { path = "../../xcr-protocol/crates/contracts/xcr-state-transition" }
-xcr-wire-protocol = { path = "../../xcr-protocol/crates/messages/xcr-wire-protocol" }
+xcr-primitives = { path = "../protocol/crates/primitives/xcr-primitives" }
+xcr-codec = { path = "../protocol/crates/messages/xcr-codec" }
+xcr-crypto = { path = "../protocol/crates/crypto/xcr-crypto" }
+xcr-bulletproofs = { path = "../protocol/crates/proofs/xcr-bulletproofs" }
+xcr-stark = { path = "../protocol/crates/proofs/xcr-stark" }
+xcr-stark-circuits = { path = "../protocol/crates/proofs/xcr-stark-circuits" }
+xcr-ponc = { path = "../protocol/crates/consensus/xcr-ponc" }
+xcr-consensus = { path = "../protocol/crates/consensus/xcr-consensus" }
+xcr-epoch-kernel = { path = "../protocol/crates/consensus/xcr-epoch-kernel" }
+xcr-state = { path = "../protocol/crates/ledger/xcr-state" }
+xcr-contracts = { path = "../protocol/crates/contracts/xcr-contracts" }
+xcr-state-transition = { path = "../protocol/crates/contracts/xcr-state-transition" }
+xcr-wire-protocol = { path = "../protocol/crates/messages/xcr-wire-protocol" }
 xcr-p2p = { path = "../crates/xcr-p2p" }
-
-[patch."https://github.com/stkeights/credits-protocol.git"]
-xcr-bulletproofs = { path = "../../xcr-protocol/crates/proofs/xcr-bulletproofs" }
-xcr-codec = { path = "../../xcr-protocol/crates/messages/xcr-codec" }
-xcr-consensus = { path = "../../xcr-protocol/crates/consensus/xcr-consensus" }
-xcr-contracts = { path = "../../xcr-protocol/crates/contracts/xcr-contracts" }
-xcr-crypto = { path = "../../xcr-protocol/crates/crypto/xcr-crypto" }
-xcr-csprng = { path = "../../xcr-protocol/crates/sys/xcr-csprng" }
-xcr-epoch-kernel = { path = "../../xcr-protocol/crates/consensus/xcr-epoch-kernel" }
-xcr-ponc = { path = "../../xcr-protocol/crates/consensus/xcr-ponc" }
-xcr-primitives = { path = "../../xcr-protocol/crates/primitives/xcr-primitives" }
-xcr-stark = { path = "../../xcr-protocol/crates/proofs/xcr-stark" }
-xcr-stark-circuits = { path = "../../xcr-protocol/crates/proofs/xcr-stark-circuits" }
-xcr-state = { path = "../../xcr-protocol/crates/ledger/xcr-state" }
-xcr-state-transition = { path = "../../xcr-protocol/crates/contracts/xcr-state-transition" }
-xcr-wire-protocol = { path = "../../xcr-protocol/crates/messages/xcr-wire-protocol" }
 
 [lints.rust]
 unsafe_code = "forbid"

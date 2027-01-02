@@ -9,20 +9,20 @@ repository.workspace = true
 description = "Cross-platform Pocket & Vault self-custody wallet SDK with stealth scanning and ZK Proofs of Innocence."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-codec = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-contracts = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-wire-protocol = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-primitives = { workspace = true }
+xcr-crypto = { workspace = true }
+xcr-codec = { workspace = true }
+xcr-contracts = { workspace = true }
+xcr-wire-protocol = { workspace = true }
 xcr-release = { path = "../xcr-release" }
 xcr-secrets = { path = "../xcr-secrets" }
-xcr-bulletproofs = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-stark = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-stark-circuits = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-state = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-consensus = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-epoch-kernel = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-state-transition = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-bulletproofs = { workspace = true }
+xcr-stark = { workspace = true }
+xcr-stark-circuits = { workspace = true }
+xcr-state = { workspace = true }
+xcr-consensus = { workspace = true }
+xcr-epoch-kernel = { workspace = true }
+xcr-state-transition = { workspace = true }
 xcr-durable-fs = { path = "../xcr-durable-fs" }
 
 [lints]

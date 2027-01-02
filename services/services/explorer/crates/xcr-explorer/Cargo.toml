@@ -11,9 +11,9 @@ description = "Keyless read-only public network explorer and validator state sna
 [dependencies]
 # Security invariant: xcr-explorer MUST NOT depend on xcr-wallet.
 xcr-http-kit = { path = "../../../gateway/crates/xcr-http-kit" }
-xcr-primitives = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-state = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-consensus = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-primitives = { path = "../../../../../core/protocol/crates/primitives/xcr-primitives" }
+xcr-state = { path = "../../../../../core/protocol/crates/ledger/xcr-state" }
+xcr-consensus = { path = "../../../../../core/protocol/crates/consensus/xcr-consensus" }
 xcr-p2p = { path = "../../../../../core/crates/xcr-p2p" }
 xcr-sdk = { path = "../../../../../core/crates/xcr-sdk" }
 

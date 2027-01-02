@@ -4527,7 +4527,6 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 [[package]]
 name = "xcr-bulletproofs"
 version = "0.5.7"
-source = "git+https://github.com/stkeights/credits-protocol.git?rev=4c2076ebaedefb42be81a5787fe04856dcb5307e#4c2076ebaedefb42be81a5787fe04856dcb5307e"
 dependencies = [
  "xcr-crypto",
  "xcr-primitives",
@@ -4536,12 +4535,10 @@ dependencies = [
 [[package]]
 name = "xcr-codec"
 version = "0.5.7"
-source = "git+https://github.com/stkeights/credits-protocol.git?rev=4c2076ebaedefb42be81a5787fe04856dcb5307e#4c2076ebaedefb42be81a5787fe04856dcb5307e"
 
 [[package]]
 name = "xcr-consensus"
 version = "0.5.7"
-source = "git+https://github.com/stkeights/credits-protocol.git?rev=4c2076ebaedefb42be81a5787fe04856dcb5307e#4c2076ebaedefb42be81a5787fe04856dcb5307e"
 dependencies = [
  "xcr-crypto",
  "xcr-ponc",
@@ -4551,7 +4548,6 @@ dependencies = [
 [[package]]
 name = "xcr-contracts"
 version = "0.5.7"
-source = "git+https://github.com/stkeights/credits-protocol.git?rev=4c2076ebaedefb42be81a5787fe04856dcb5307e#4c2076ebaedefb42be81a5787fe04856dcb5307e"
 dependencies = [
  "xcr-codec",
  "xcr-crypto",
@@ -4561,7 +4557,6 @@ dependencies = [
 [[package]]
 name = "xcr-crypto"
 version = "0.5.7"
-source = "git+https://github.com/stkeights/credits-protocol.git?rev=4c2076ebaedefb42be81a5787fe04856dcb5307e#4c2076ebaedefb42be81a5787fe04856dcb5307e"
 dependencies = [
  "xcr-codec",
  "xcr-csprng",
@@ -4578,7 +4573,6 @@ dependencies = [
 [[package]]
 name = "xcr-csprng"
 version = "0.5.7"
-source = "git+https://github.com/stkeights/credits-protocol.git?rev=4c2076ebaedefb42be81a5787fe04856dcb5307e#4c2076ebaedefb42be81a5787fe04856dcb5307e"
 
 [[package]]
 name = "xcr-desktop"
@@ -4611,7 +4605,6 @@ version = "0.5.13"
 [[package]]
 name = "xcr-epoch-kernel"
 version = "0.5.7"
-source = "git+https://github.com/stkeights/credits-protocol.git?rev=4c2076ebaedefb42be81a5787fe04856dcb5307e#4c2076ebaedefb42be81a5787fe04856dcb5307e"
 dependencies = [
  "xcr-consensus",
  "xcr-crypto",
@@ -4780,7 +4773,6 @@ dependencies = [
 [[package]]
 name = "xcr-ponc"
 version = "0.5.7"
-source = "git+https://github.com/stkeights/credits-protocol.git?rev=4c2076ebaedefb42be81a5787fe04856dcb5307e#4c2076ebaedefb42be81a5787fe04856dcb5307e"
 dependencies = [
  "xcr-crypto",
  "xcr-primitives",
@@ -4791,7 +4783,6 @@ dependencies = [
 [[package]]
 name = "xcr-primitives"
 version = "0.5.7"
-source = "git+https://github.com/stkeights/credits-protocol.git?rev=4c2076ebaedefb42be81a5787fe04856dcb5307e#4c2076ebaedefb42be81a5787fe04856dcb5307e"
 
 [[package]]
 name = "xcr-release"
@@ -4855,7 +4846,6 @@ dependencies = [
 [[package]]
 name = "xcr-stark"
 version = "0.5.7"
-source = "git+https://github.com/stkeights/credits-protocol.git?rev=4c2076ebaedefb42be81a5787fe04856dcb5307e#4c2076ebaedefb42be81a5787fe04856dcb5307e"
 dependencies = [
  "xcr-crypto",
  "xcr-primitives",
@@ -4864,7 +4854,6 @@ dependencies = [
 [[package]]
 name = "xcr-stark-circuits"
 version = "0.5.7"
-source = "git+https://github.com/stkeights/credits-protocol.git?rev=4c2076ebaedefb42be81a5787fe04856dcb5307e#4c2076ebaedefb42be81a5787fe04856dcb5307e"
 dependencies = [
  "xcr-crypto",
  "xcr-primitives",
@@ -4874,7 +4863,6 @@ dependencies = [
 [[package]]
 name = "xcr-state"
 version = "0.5.7"
-source = "git+https://github.com/stkeights/credits-protocol.git?rev=4c2076ebaedefb42be81a5787fe04856dcb5307e#4c2076ebaedefb42be81a5787fe04856dcb5307e"
 dependencies = [
  "xcr-bulletproofs",
  "xcr-codec",
@@ -4887,7 +4875,6 @@ dependencies = [
 [[package]]
 name = "xcr-state-transition"
 version = "0.5.7"
-source = "git+https://github.com/stkeights/credits-protocol.git?rev=4c2076ebaedefb42be81a5787fe04856dcb5307e#4c2076ebaedefb42be81a5787fe04856dcb5307e"
 dependencies = [
  "xcr-consensus",
  "xcr-contracts",
@@ -4984,7 +4971,6 @@ dependencies = [
 [[package]]
 name = "xcr-wire-protocol"
 version = "0.5.7"
-source = "git+https://github.com/stkeights/credits-protocol.git?rev=4c2076ebaedefb42be81a5787fe04856dcb5307e#4c2076ebaedefb42be81a5787fe04856dcb5307e"
 dependencies = [
  "xcr-codec",
  "xcr-consensus",

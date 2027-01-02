@@ -14,13 +14,13 @@ description = "Zero-dependency non-custodial Rust-to-WASM wallet core for wallet
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e", default-features = false }
-xcr-codec = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e", default-features = false }
-xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e", default-features = false }
-xcr-bulletproofs = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e", default-features = false }
-xcr-consensus = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e", default-features = false }
-xcr-wire-protocol = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e", default-features = false }
-xcr-state-transition = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e", default-features = false }
+xcr-primitives = { path = "../../../core/protocol/crates/primitives/xcr-primitives", default-features = false }
+xcr-codec = { path = "../../../core/protocol/crates/messages/xcr-codec", default-features = false }
+xcr-crypto = { path = "../../../core/protocol/crates/crypto/xcr-crypto", default-features = false }
+xcr-bulletproofs = { path = "../../../core/protocol/crates/proofs/xcr-bulletproofs", default-features = false }
+xcr-consensus = { path = "../../../core/protocol/crates/consensus/xcr-consensus", default-features = false }
+xcr-wire-protocol = { path = "../../../core/protocol/crates/messages/xcr-wire-protocol", default-features = false }
+xcr-state-transition = { path = "../../../core/protocol/crates/contracts/xcr-state-transition", default-features = false }
 
 [profile.release]
 overflow-checks = true

@@ -9,23 +9,23 @@ repository.workspace = true
 description = "Command-line Pocket & Vault wallet client for Credits (XCR) over UDP/QUIC."
 
 [dependencies]
-xcr-primitives = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-crypto = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-primitives = { workspace = true }
+xcr-crypto = { workspace = true }
 xcr-crypto-simd = { path = "../xcr-crypto-simd" }
-xcr-bulletproofs = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-consensus = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
-xcr-contracts = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-bulletproofs = { workspace = true }
+xcr-consensus = { workspace = true }
+xcr-contracts = { workspace = true }
 xcr-p2p = { path = "../xcr-p2p" }
-xcr-ponc = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-ponc = { workspace = true }
 xcr-release = { path = "../xcr-release" }
 xcr-sdk = { path = "../xcr-sdk" }
 xcr-secrets = { path = "../xcr-secrets" }
-xcr-state = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-state = { workspace = true }
 xcr-wallet = { path = "../xcr-wallet" }
-xcr-stark-circuits = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e" }
+xcr-stark-circuits = { workspace = true }
 
 [dev-dependencies]
-xcr-consensus = { git = "https://github.com/stkeights/credits-protocol.git", rev = "4c2076ebaedefb42be81a5787fe04856dcb5307e", features = ["release-suite"] }
+xcr-consensus = { workspace = true, features = ["release-suite"] }
 xcr-node = { path = "../xcr-node" }
 xcr-wal-store = { path = "../xcr-wal-store" }
 

@@ -84,5 +84,3 @@ unknown-git = "deny"
 allow-registry = []
 allow-git = []
 
-[sources.allow-org]
-github = ["stkeights"]
