@@ -13,6 +13,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  # Ensure xcr-primitives/build.rs embeds core/BUILD_NUMBER & git commit even when cargo
+  # is invoked from repo root with --manifest-path core/Cargo.toml.
+  XCR_CORE_ROOT: ${{ github.workspace }}/core
 
 concurrency:
   group: release-cli-${{ github.ref }}
@@ -107,7 +110,18 @@ jobs:
         run: |
           set -euo pipefail
           bin_dir="core/target/release"
-          "$bin_dir/xcr-cli${{ matrix.ext }}" --version
+          expected_build="$(tr -d '[:space:]' < core/BUILD_NUMBER)"
+          cli_ver="$("$bin_dir/xcr-cli${{ matrix.ext }}" --version)"
+          console_ver="$("$bin_dir/xcr-console${{ matrix.ext }}" --version)"
+          echo "xcr-cli:     $cli_ver"
+          echo "xcr-console: $console_ver"
+          case "$console_ver" in
+            *".${expected_build}."*) ;;
+            *)
+              echo "ERROR: xcr-console version '$console_ver' does not match core/BUILD_NUMBER=$expected_build" >&2
+              exit 1
+              ;;
+          esac
           "$bin_dir/xcr-release-verify${{ matrix.ext }}" --print-authority
 
       - name: Package release archive

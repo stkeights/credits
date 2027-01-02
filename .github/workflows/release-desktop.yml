@@ -13,6 +13,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  XCR_CORE_ROOT: ${{ github.workspace }}/core
 
 concurrency:
   group: release-desktop-${{ github.ref }}
