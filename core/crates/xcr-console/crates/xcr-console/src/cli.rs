@@ -22,7 +22,7 @@ use xcr_console_wallet::{
 use xcr_primitives::{Amount, Hash32};
 
 use crate::state::{
-    TuiOptions, current_unix_secs, run_tui_with_options, sanitize_untrusted_multiline,
+    LaunchMode, TuiOptions, current_unix_secs, run_tui_with_options, sanitize_untrusted_multiline,
     sanitize_untrusted_text,
 };
 
@@ -38,9 +38,11 @@ fn usage_text() -> String {
         "\
 Usage: xcr-console [command | flag]
 
-Interactive TUI (always-live, [Tab] switches Wallet <-> Miner & Node):
-  (none), --wallet    Open on the Wallet tab
+Interactive Desktop Container & TUI (always-live, [Tab] switches Wallet <-> Miner & Node):
+  (none), --wallet    Open on the Wallet tab (native desktop window + tray on desktop, TUI over SSH)
   --miner, --node     Open on the Miner & Node tab
+  --app, --window     Force native desktop application container + system tray (\"Hidden Icons\")
+  --tui, --terminal   Force classic in-terminal TUI (no desktop window)
   --no-rain           Disable ambient rain animation (also auto-enabled over SSH)
 
 Desktop & CLI commands:
@@ -174,12 +176,16 @@ Headless server, P2P Canary self-update & maintenance commands:
     )
 }
 
-/// Parses interactive TUI launch flags (`--wallet`, `--miner` / `--node`, `--no-rain`, `--snapshot`),
-/// returning `Some((tab, no_rain, snapshot))` or `None` if arguments belong to another command or conflict.
-pub(crate) fn parse_tui_launch_args_full(args: &[&str]) -> Option<(AppTab, bool, bool)> {
+/// Parses interactive launch flags (`--wallet`, `--miner`/`--node`, `--no-rain`, `--snapshot`,
+/// `--app`/`--window`/`--desktop`, `--tui`/`--terminal`), returning
+/// `Some((tab, no_rain, snapshot, launch_mode))` or `None` on unknown/conflicting flags.
+pub(crate) fn parse_tui_launch_args_with_mode(
+    args: &[&str],
+) -> Option<(AppTab, bool, bool, LaunchMode)> {
     let mut tab: Option<AppTab> = None;
     let mut no_rain = false;
     let mut snapshot = false;
+    let mut mode: Option<LaunchMode> = None;
     for &arg in args {
         match arg {
             "--wallet" => {
@@ -194,6 +200,18 @@ pub(crate) fn parse_tui_launch_args_full(args: &[&str]) -> Option<(AppTab, bool,
                 }
                 tab = Some(AppTab::Node);
             }
+            "--app" | "--window" | "--desktop" => {
+                if mode.is_some_and(|m| m != LaunchMode::DesktopApp) {
+                    return None;
+                }
+                mode = Some(LaunchMode::DesktopApp);
+            }
+            "--tui" | "--terminal" => {
+                if mode.is_some_and(|m| m != LaunchMode::TerminalTui) {
+                    return None;
+                }
+                mode = Some(LaunchMode::TerminalTui);
+            }
             "--no-rain" => {
                 no_rain = true;
             }
@@ -203,7 +221,18 @@ pub(crate) fn parse_tui_launch_args_full(args: &[&str]) -> Option<(AppTab, bool,
             _ => return None,
         }
     }
-    Some((tab.unwrap_or(AppTab::Wallet), no_rain, snapshot))
+    Some((
+        tab.unwrap_or(AppTab::Wallet),
+        no_rain,
+        snapshot,
+        mode.unwrap_or(LaunchMode::Auto),
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn parse_tui_launch_args_full(args: &[&str]) -> Option<(AppTab, bool, bool)> {
+    let (tab, no_rain, snapshot, _) = parse_tui_launch_args_with_mode(args)?;
+    Some((tab, no_rain, snapshot))
 }
 
 #[cfg(test)]
@@ -598,9 +627,12 @@ pub fn console_main() -> ExitCode {
     }
 
     let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
-    if let Some((tab, no_rain, snapshot)) = parse_tui_launch_args_full(&arg_refs) {
+    if let Some((tab, no_rain, snapshot, launch_mode)) = parse_tui_launch_args_with_mode(&arg_refs) {
         let mut opts = TuiOptions::from_env(no_rain);
         opts.snapshot = snapshot;
+        if launch_mode != LaunchMode::Auto {
+            opts.launch_mode = launch_mode;
+        }
         return run_tui_with_options(tab, opts);
     }
 
@@ -5057,6 +5089,25 @@ mod tests {
         assert_eq!(parse_tui_launch_args(&["--wallet", "--miner"]), None);
         assert_eq!(parse_tui_launch_args(&["balance"]), None);
         assert_eq!(parse_tui_launch_args(&["--unknown"]), None);
+
+        // Desktop container vs terminal TUI launch modes:
+        assert_eq!(
+            parse_tui_launch_args_with_mode(&["--app"]),
+            Some((AppTab::Wallet, false, false, LaunchMode::DesktopApp))
+        );
+        assert_eq!(
+            parse_tui_launch_args_with_mode(&["--window", "--miner"]),
+            Some((AppTab::Node, false, false, LaunchMode::DesktopApp))
+        );
+        assert_eq!(
+            parse_tui_launch_args_with_mode(&["--tui", "--no-rain"]),
+            Some((AppTab::Wallet, true, false, LaunchMode::TerminalTui))
+        );
+        assert_eq!(parse_tui_launch_args_with_mode(&["--app", "--tui"]), None);
+        assert_eq!(
+            parse_tui_launch_args_with_mode(&["--desktop", "--terminal"]),
+            None
+        );
     }
 
     #[test]

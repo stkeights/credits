@@ -4,7 +4,8 @@ Unified 40-FPS, zero-dependency Rust terminal user interface (TUI) for Credits (
 
 ## Highlights
 
-- **Single Unified App (`xcr-console`):** Combines **Wallet** and **Compute / Node** (`Miner & Node` tab) into one executable with instant `[Tab]` (or `[` / `]`) tab switching — mirroring Credits Desktop. Closing the window leaves your background compute node running and earning XCR.
+- **Native Desktop Application Container & System Tray (`--app` / `--tui`):** Launches as a native Windows or Linux desktop window with a live system-tray ("Hidden Icons" / `StatusNotifierItem`) indicator and zero third-party dependencies. Closing the window (`X` or `[q]`) hides it to the system tray while your background compute node keeps running and earning XCR — click the tray icon (or relaunch) to reopen anytime, or right-click **Quit (Stop Miner & Exit)** (`Shift+Q`) to cleanly stop mining and exit. Automatically falls back to the classic in-terminal TUI over SSH, pipes, or `--tui`.
+- **Single Unified App (`xcr-console`):** Combines **Wallet** and **Compute / Node** (`Miner & Node` tab) into one executable with instant `[Tab]` (or `[` / `]` or mouse click) tab switching — mirroring Credits Desktop. Powered by a zero-dependency, `#![forbid(unsafe_code)]` Ratatui-inspired immediate-mode layout and widget engine (`xcr_console_render::tui`).
 - **Always-Live by Default:** Continuous 40-FPS real-time interface (`25 ms` frame budget) with live network telemetry, wallet balance & sparkline history, node log tailing, and the Credits websites' vertical `∀` + mathematical glyph rain backdrop.
 - **Native OS Event Engine:** Direct Win32 Console & Process APIs (`ReadConsoleInputW`, `GetConsoleScreenBufferInfo`, `OpenProcess`) on Windows and POSIX `termios` / `poll` / `ioctl` / `sigaction` / `kill` on Linux and macOS — zero-subprocess PID inspection on Windows and Linux (`/proc`), with a `/bin/ps` fallback on macOS/BSD, no `powershell.exe`, `tasklist.exe`, or `stty` calls, and no third-party crates.
 - **Double-Buffered Cell Diffing:** Emits ANSI TrueColor updates only for cells that changed since the previous frame inside synchronized-output blocks (`?2026h` / `?2026l`).
@@ -13,9 +14,11 @@ Unified 40-FPS, zero-dependency Rust terminal user interface (TUI) for Credits (
 ## Usage
 
 ```text
-# Interactive live TUI ([Tab] switches Wallet <-> Compute / Node ("Miner & Node" tab))
-xcr-console                        Open on the Wallet tab
+# Interactive Desktop App & live TUI ([Tab] switches Wallet <-> Compute / Node ("Miner & Node" tab))
+xcr-console                        Open on the Wallet tab (native desktop window + tray on desktop; TUI over SSH)
 xcr-console --node                 Open directly on the Compute / Node tab (--miner alias kept)
+xcr-console --app                  Force native desktop application container + system tray ("Hidden Icons")
+xcr-console --tui                  Force classic in-terminal TUI without opening a desktop window
 
 # Desktop & CLI shortcuts
 xcr-console start                  Start the background compute node and return

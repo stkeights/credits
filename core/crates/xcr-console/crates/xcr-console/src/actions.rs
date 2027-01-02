@@ -133,8 +133,17 @@ pub(crate) fn handle_dashboard_key(
             app.clear_sensitive_state();
             app.should_quit = true;
         }
-        Key::CtrlQ | Key::Char('q' | 'Q') => {
+        Key::CtrlQ | Key::Char('q') => {
             request_dashboard_quit(app);
+        }
+        Key::Char('Q') => {
+            if app.desktop_container {
+                app.clear_sensitive_state();
+                app.stop_miner_on_exit = true;
+                app.should_quit = true;
+            } else {
+                request_dashboard_quit(app);
+            }
         }
         Key::Char('?') => {
             app.reset_modal_ui();
@@ -187,6 +196,10 @@ pub(crate) fn handle_dashboard_key(
 }
 
 fn request_dashboard_quit(app: &mut AppState) {
+    if app.desktop_container {
+        app.pending_hide_to_tray = true;
+        return;
+    }
     if app.is_unlocked() || app.is_working() {
         app.reset_modal_ui();
         app.modal = Some(ActiveModal::ConfirmQuit {
@@ -213,6 +226,11 @@ pub(crate) fn trigger_action_code(
         }
         (_, "q") => {
             request_dashboard_quit(app);
+        }
+        (_, "quit-stop-miner") => {
+            app.clear_sensitive_state();
+            app.stop_miner_on_exit = true;
+            app.should_quit = true;
         }
         (_, "?") => {
             app.reset_modal_ui();

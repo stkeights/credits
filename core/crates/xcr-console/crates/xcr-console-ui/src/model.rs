@@ -647,6 +647,8 @@ pub struct DashboardExtras {
     pub cutover: CutoverStatus,
     /// Privacy toggle (`b` / `*`) masking all wallet XCR balances with `•••••• XCR`.
     pub hide_balance: bool,
+    /// `true` when rendered inside the native desktop application container (system-tray mode).
+    pub desktop_container: bool,
 }
 
 /// Owned, pre-sanitized modal specification convertible to [`ModalView`] via [`ModalSpec::as_view`].

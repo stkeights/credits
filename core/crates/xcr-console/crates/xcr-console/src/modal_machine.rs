@@ -139,6 +139,11 @@ pub(crate) const PALETTE_COMMANDS: &[(&str, &str, &str)] = &[
         "[i] Launch-Night Pre-Flight Readiness Check",
     ),
     ("Miner & Node", "refresh", "[R] Refresh Live Telemetry Now"),
+    (
+        "Miner & Node",
+        "quit-stop-miner",
+        "[Q] Quit Credits Console & Stop Local Miner",
+    ),
 ];
 
 /// Read-only snapshot of external facts needed by [`ModalMachine::step`] without performing I/O.

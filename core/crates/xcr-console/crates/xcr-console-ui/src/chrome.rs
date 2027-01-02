@@ -10,7 +10,8 @@ use xcr_console_render::{
 };
 
 use crate::model::{
-    AppTab, ConnectionVia, NetworkMetricsView, START_NODE_HINT, action_cols_per_row,
+    AppTab, ConnectionVia, Identity, NetworkMetricsView, START_NODE_HINT, action_cols_per_row,
+    action_rows_needed, actions_for_tab, actions_for_wallet, container_bounds,
 };
 
 pub(crate) fn count(v: Option<u64>) -> String {
@@ -82,6 +83,7 @@ pub(crate) fn draw_bottom_status_bar(
     canvas: &mut Canvas,
     readings: usize,
     network_name: &str,
+    desktop_container: bool,
     cx: usize,
     cw: usize,
 ) {
@@ -100,14 +102,113 @@ pub(crate) fn draw_bottom_status_bar(
     let right_w = str_display_width(&right_text);
     canvas.put_spans_right(cx + cw, y, &[Span::plain(right_text, MUTED)]);
 
-    let left = [
-        Span::chip(Tone::Success, "LIVE"),
-        Span::plain(
-            " ∀ · [Tab] Wallet/Node · [?] Commands · [a] Bg · [b] Hide · [q] Quit",
-            TEXT,
-        ),
-    ];
+    let hint = if desktop_container {
+        " ∀ · [Tab] Switch · [?] Cmds · [X]/[q] Tray · [Q] Quit+Stop"
+    } else {
+        " ∀ · [Tab] Wallet/Node · [?] Commands · [a] Bg · [b] Hide · [q] Quit"
+    };
+    let left = [Span::chip(Tone::Success, "LIVE"), Span::plain(hint, TEXT)];
     canvas.put_spans(cx, y, cw.saturating_sub(right_w + 1), &left);
+}
+
+/// Hit-tests a desktop mouse click `(col, row)` against the top navigation bar's segmented
+/// `Wallet` / `Miner & Node` pills.
+pub fn hit_test_top_bar_tab(
+    col: usize,
+    row: usize,
+    cols: usize,
+    active_tab: AppTab,
+) -> Option<AppTab> {
+    if row != 0 || cols == 0 {
+        return None;
+    }
+    let (cx, _) = container_bounds(cols);
+    // Prefix: " [∀] " (5) + " CREDITS  " (10) = 15 columns.
+    let seg_start = cx.saturating_add(15);
+    let (wallet_w, node_w) = match active_tab {
+        AppTab::Wallet => (str_display_width(" ● Wallet "), str_display_width(" Miner & Node ")),
+        AppTab::Node => (str_display_width(" Wallet "), str_display_width(" ● Miner & Node ")),
+    };
+    let wallet_end = seg_start.saturating_add(wallet_w);
+    let node_end = wallet_end.saturating_add(node_w);
+    if col >= seg_start && col < wallet_end {
+        Some(AppTab::Wallet)
+    } else if col >= wallet_end && col < node_end {
+        Some(AppTab::Node)
+    } else {
+        None
+    }
+}
+
+/// Hit-tests a desktop mouse click `(col, row)` against the bottom contextual action bar,
+/// returning `(action_index, action_code)` when a button pill was clicked.
+pub fn hit_test_action_bar(
+    col: usize,
+    row: usize,
+    cols: usize,
+    rows: usize,
+    tab: AppTab,
+    who: &Identity,
+    selected_action: usize,
+) -> Option<(usize, &'static str)> {
+    let (cx, cw) = container_bounds(cols);
+    if cw < 16 || rows < 3 {
+        return None;
+    }
+    let items = match tab {
+        AppTab::Wallet => actions_for_wallet(who),
+        _ => actions_for_tab(tab),
+    };
+    if items.is_empty() {
+        return None;
+    }
+    let inner_w = cw.saturating_sub(2);
+    if inner_w == 0 {
+        return None;
+    }
+    let actions_h = action_rows_needed(inner_w, items.len());
+    let ay = rows.saturating_sub(1 + actions_h);
+    if row < ay || row >= ay + actions_h {
+        return None;
+    }
+    let row_start = cx + 1;
+    let row_end = cx + cw.saturating_sub(1);
+    if col < row_start || col >= row_end {
+        return None;
+    }
+    let cols_per_row = action_cols_per_row(inner_w, items.len());
+    let cell_w = (inner_w / cols_per_row).max(1);
+    let row_idx = row - ay;
+    let active_idx = selected_action.min(items.len() - 1);
+
+    if actions_h == 1 {
+        let mut cur_x = row_start;
+        for (idx, &(key, label)) in items.iter().take(cols_per_row).enumerate() {
+            // Match `draw_actions_bar` rendered span width: selected pill has 1 space on each side.
+            let base_w = str_display_width(&format!("[{key}] {label}"));
+            let w = if idx == active_idx {
+                base_w.saturating_add(2)
+            } else {
+                base_w
+            };
+            let next_x = cur_x.saturating_add(w);
+            if col >= cur_x && col < next_x {
+                return Some((idx, key));
+            }
+            cur_x = next_x.saturating_add(1);
+            if cur_x >= row_end {
+                break;
+            }
+        }
+        None
+    } else {
+        let col_idx = (col - row_start) / cell_w;
+        if col_idx >= cols_per_row {
+            return None;
+        }
+        let idx = row_idx * cols_per_row + col_idx;
+        items.get(idx).map(|&(key, _)| (idx, key))
+    }
 }
 
 pub(crate) fn network_tiles(net: Option<NetworkMetricsView>, tile_inner_w: usize) -> [Tile; 6] {

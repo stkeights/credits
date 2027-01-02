@@ -13,6 +13,7 @@ mod model;
 mod node_tab;
 mod wallet_tab;
 
+pub use chrome::{hit_test_action_bar, hit_test_top_bar_tab};
 pub use modal::{
     build_approve_handle_pin_modal, build_escape_key_recovery_modal,
     build_pair_approve_result_modal, build_pair_device_choose_modal, build_pq_key_rotation_modal,
@@ -106,7 +107,14 @@ pub fn build_dashboard_canvas_with_extras(
         ),
     }
 
-    chrome::draw_bottom_status_bar(&mut canvas, snap.readings, network_name, cx, cw);
+    chrome::draw_bottom_status_bar(
+        &mut canvas,
+        snap.readings,
+        network_name,
+        extras.desktop_container,
+        cx,
+        cw,
+    );
     canvas
 }
 
@@ -709,6 +717,7 @@ mod tests {
                 true,
             ),
             hide_balance: false,
+            desktop_container: false,
         };
         assert!(
             low_wots_extras
@@ -796,6 +805,7 @@ mod tests {
                 auto_cutover_armed: true,
             },
             hide_balance: false,
+            desktop_container: false,
         };
         assert!(
             !stateless_extras
@@ -855,6 +865,7 @@ mod tests {
                 target_label: Some("\x1b[31m2027-01-01\u{202e}\x1b]0;pwn\x07".to_owned()),
             },
             hide_balance: false,
+            desktop_container: false,
         };
 
         for tab in [AppTab::Wallet, AppTab::Node] {
@@ -1176,6 +1187,7 @@ mod tests {
             },
             cutover,
             hide_balance: false,
+            desktop_container: false,
         };
         let mut cache = BackdropCache::new();
         for (cols, rows) in [(64, 22), (72, 22), (80, 24), (84, 25), (104, 32), (144, 42)] {
@@ -1250,6 +1262,7 @@ mod tests {
             },
             cutover: CutoverStatus::Inactive,
             hide_balance: false,
+            desktop_container: false,
         };
         let mut cache = BackdropCache::new();
         let plain = build_dashboard_canvas_with_extras(
@@ -1397,5 +1410,61 @@ mod tests {
             "missing upward scroll indicator:\n{p_mid}"
         );
         assert!(cur.is_some());
+    }
+
+    #[test]
+    fn desktop_container_footer_and_mouse_hit_testing_resolve_tabs_and_actions() {
+        let snap = DashboardSnapshotView::empty("mainnet");
+        let extras = DashboardExtras {
+            desktop_container: true,
+            ..DashboardExtras::default()
+        };
+        let mut cache = BackdropCache::new();
+        let canvas = build_dashboard_canvas_with_extras(
+            AppTab::Wallet,
+            "mainnet",
+            &Identity::Locked,
+            &snap,
+            &extras,
+            0,
+            104,
+            32,
+            &mut cache,
+            None,
+        );
+        let plain = canvas.render_full(Mode::Plain, None);
+        assert!(plain.contains("[X]/[q] Tray"), "{plain}");
+        assert!(plain.contains("[Q] Quit+Stop"), "{plain}");
+
+        // Top bar tab hit-testing at 104 cols (cx = 2, prefix = 15 -> seg_start = 17):
+        assert_eq!(hit_test_top_bar_tab(18, 0, 104, AppTab::Wallet), Some(AppTab::Wallet));
+        assert_eq!(hit_test_top_bar_tab(30, 0, 104, AppTab::Wallet), Some(AppTab::Node));
+        assert_eq!(hit_test_top_bar_tab(18, 1, 104, AppTab::Wallet), None);
+        assert_eq!(hit_test_top_bar_tab(5, 0, 104, AppTab::Wallet), None);
+
+        // Action bar hit-testing at 104×32:
+        // - Wallet (Locked) has 6 actions -> 1-row bar on row 30 (`[u] Unlock`, `[p] Profiles`, ...):
+        assert_eq!(
+            hit_test_action_bar(5, 30, 104, 32, AppTab::Wallet, &Identity::Locked, 0),
+            Some((0, "u"))
+        );
+        // After " [u] Unlock " (width 12) + 1 gap -> "[p] Profiles" begins at col 16:
+        assert_eq!(
+            hit_test_action_bar(18, 30, 104, 32, AppTab::Wallet, &Identity::Locked, 0),
+            Some((1, "p"))
+        );
+        // - Node has 8 actions -> 2-row bar on rows 29..=30 (`[1]` on row 29, `[i]` on row 30):
+        assert_eq!(
+            hit_test_action_bar(5, 29, 104, 32, AppTab::Node, &Identity::Locked, 0),
+            Some((0, "1"))
+        );
+        assert_eq!(
+            hit_test_action_bar(5, 30, 104, 32, AppTab::Node, &Identity::Locked, 0),
+            Some((4, "i"))
+        );
+        assert_eq!(
+            hit_test_action_bar(5, 10, 104, 32, AppTab::Node, &Identity::Locked, 0),
+            None
+        );
     }
 }

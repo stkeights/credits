@@ -9,12 +9,14 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 mod ansi_input;
+pub mod desktop;
 pub mod sanitize;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod win;
 
+pub use desktop::{DesktopHost, FrameCell, MouseButton, TrayCommand, TrayStatus};
 pub use sanitize::{
     is_unsafe_terminal_char, sanitize_terminal_multiline, sanitize_terminal_preserve_spaces,
     sanitize_terminal_text,
@@ -513,12 +515,23 @@ pub enum Key {
     PasteEnd,
 }
 
-/// Terminal input or viewport resize event.
+/// Terminal or desktop-container input, resize, mouse, or tray event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Event {
     Key(Key),
     Resize(usize, usize),
+    MouseClick {
+        col: usize,
+        row: usize,
+        button: MouseButton,
+    },
+    MouseScroll {
+        delta: i16,
+    },
+    TrayCommand(TrayCommand),
+    WindowHidden,
+    WindowShown,
 }
 
 /// Current terminal `(cols, rows)`.
@@ -1247,10 +1260,11 @@ fn unix_get_clipboard(max_bytes: usize) -> Option<String> {
             let mut buf = Vec::with_capacity(max_bytes.min(4096));
             let _ = stdout.take(max_bytes as u64).read_to_end(&mut buf);
             let ok = child.wait().is_ok_and(|s| s.success());
-            if ok && !buf.is_empty() {
-                if let Ok(s) = String::from_utf8(buf) {
-                    return Some(s);
-                }
+            if ok
+                && !buf.is_empty()
+                && let Ok(s) = String::from_utf8(buf)
+            {
+                return Some(s);
             }
         } else {
             let _ = child.kill();

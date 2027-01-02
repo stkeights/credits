@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
+﻿# SPDX-License-Identifier: Apache-2.0
 # Install unified xcr-console.exe (Wallet + Miner/Node tabs in one app) for the current user.
 # Uses %LOCALAPPDATA%\Credits\bin (same user PATH & CREDITS_HOME). No elevation needed.
 
@@ -15,6 +15,31 @@ $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $CreditsHome = Join-Path $env:LOCALAPPDATA 'Credits'
 $ResolvedPrefix = [System.IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($Prefix)).TrimEnd('\', '/')
 $TargetExe = Join-Path $ResolvedPrefix 'xcr-console.exe'
+$StartMenuPrograms = [Environment]::GetFolderPath('Programs')
+$StartMenuShortcut = if (-not [string]::IsNullOrWhiteSpace($StartMenuPrograms)) {
+    Join-Path $StartMenuPrograms 'Credits Console.lnk'
+} else {
+    ''
+}
+
+function Set-StartMenuShortcut {
+    param([string]$ExePath, [string]$ShortcutPath)
+    if ([string]::IsNullOrWhiteSpace($ShortcutPath)) {
+        return
+    }
+    $parent = Split-Path -Parent $ShortcutPath
+    if (-not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
+    $shell = New-Object -ComObject WScript.Shell
+    $lnk = $shell.CreateShortcut($ShortcutPath)
+    $lnk.TargetPath = $ExePath
+    $lnk.Arguments = '--app'
+    $lnk.WorkingDirectory = Split-Path -Parent $ExePath
+    $lnk.WindowStyle = 7
+    $lnk.Description = 'Credits (XCR) Console — Wallet & Miner'
+    $lnk.Save()
+}
 
 function Broadcast-EnvironmentChange {
     if (-not ('XcrWin32.NativeMethods' -as [type])) {
@@ -104,6 +129,10 @@ function Remove-PrefixFromUserPath {
 
 if ($Uninstall) {
     Stop-InstalledNode -ExePath $TargetExe
+    if (-not [string]::IsNullOrWhiteSpace($StartMenuShortcut) -and (Test-Path -LiteralPath $StartMenuShortcut)) {
+        Remove-Item -LiteralPath $StartMenuShortcut -Force -ErrorAction SilentlyContinue
+        Write-Host "Removed Start Menu shortcut $StartMenuShortcut."
+    }
     if (Test-Path -LiteralPath $TargetExe) {
         Remove-Item -LiteralPath $TargetExe -Force
         Write-Host "Removed $TargetExe."
@@ -183,6 +212,15 @@ if ([string]::IsNullOrWhiteSpace([string]$envKey.GetValue('CREDITS_HOME', '', $o
 }
 if ($envChanged) {
     Broadcast-EnvironmentChange
+}
+
+try {
+    Set-StartMenuShortcut -ExePath $TargetExe -ShortcutPath $StartMenuShortcut
+    if (-not [string]::IsNullOrWhiteSpace($StartMenuShortcut)) {
+        Write-Host "Created Start Menu shortcut: $StartMenuShortcut"
+    }
+} catch {
+    Write-Warning "Could not create Start Menu shortcut: $_"
 }
 
 Write-Host "Installed unified xcr-console.exe (Wallet + Miner/Node) to $ResolvedPrefix."

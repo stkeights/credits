@@ -12,6 +12,7 @@ mod canvas;
 mod format;
 mod painter;
 mod palette;
+pub mod tui;
 
 pub use xcr_console_sys::{
     is_unsafe_terminal_char, sanitize, sanitize_terminal_multiline,
@@ -32,4 +33,9 @@ pub use palette::{
     BLUE, BORDER, BORDER_STRONG, DANGER, DANGER_SOFT, HERO_MUTED, HERO_TEAL, MUTED, Mode, PRIMARY,
     PRIMARY_SOFT, Rgb, SKY_BOT, SKY_MID, SKY_TOP, SUCCESS, SUCCESS_SOFT, SURFACE, SURFACE_RAISED,
     SURFACE_SUNKEN, TEAL, TEXT, Tone, WARNING, WARNING_SOFT, WHITE, backdrop_bg, lerp, mode,
+};
+pub use tui::{
+    Alignment, Block, BorderType, Borders, Clear, Constraint, Direction, Gauge, Layout, List,
+    ListState, Margin, Modifier, Paragraph, Sparkline, StatefulWidget, Style, Table, TableState,
+    Tabs, Widget,
 };

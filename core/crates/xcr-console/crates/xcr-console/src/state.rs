@@ -11,12 +11,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use xcr_console_node::{Layout, LiveSnapshot, MAINNET_GENESIS_UNIX, Via, fetch_snapshot};
 use xcr_console_render::{BackdropCache, Canvas, Mode, RainField, ScreenPainter, Tone};
-use xcr_console_sys::{Event, Key, RawSession, is_unsafe_terminal_char};
+use xcr_console_sys::{
+    DesktopHost, Event, FrameCell, Key, MouseButton, RawSession, TrayCommand, TrayStatus,
+    is_unsafe_terminal_char,
+};
 use xcr_console_ui::{
     AccountBalanceView, AppTab, ConnectionVia, CutoverStatus, DashboardExtras,
     DashboardSnapshotView, DialogLine, GuardianDisplayStatus, Identity, ModalInput, ModalView,
     NetworkMetricsView, NodeStatusView, WalletSecurityStatus, build_dashboard_canvas_with_extras,
-    overlay_modal,
+    hit_test_action_bar, hit_test_top_bar_tab, overlay_modal,
 };
 use xcr_console_wallet::{
     self as wallet_ops, DevicePairingReceiver, NewWallet, PassiveStealthScan, SignatureScheme,
@@ -25,7 +28,9 @@ use xcr_console_wallet::{
 use xcr_primitives::Address;
 use xcr_sdk::ZeroizingPassphrase;
 
-use crate::actions::{execute_wallet_action, handle_dashboard_key, receive_lines};
+use crate::actions::{
+    execute_wallet_action, handle_dashboard_key, receive_lines, trigger_action_code,
+};
 use crate::modals::{build_modal_view, handle_modal_key};
 use crate::worker::{
     ActionResult, ActionResultKind, ActionTx, ActionWorker, BOUNDED_SHUTDOWN_WAIT, RenderTelemetry,
@@ -146,6 +151,7 @@ pub(crate) fn build_dashboard_extras(
             auto_cutover_armed,
         ),
         hide_balance,
+        desktop_container: false,
     }
 }
 
@@ -667,12 +673,24 @@ pub(crate) fn is_ssh_session() -> bool {
     is_ssh_session_from_env(conn.as_deref(), tty.as_deref(), client.as_deref())
 }
 
-/// Launch options controlling ambient rain, static snapshot dump, and SSH/low-power frame pacing (`M2`).
+/// Controls whether interactive runs launch inside the native desktop application container
+/// (with system tray / "Hidden Icons") or in the classic in-terminal TUI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LaunchMode {
+    #[default]
+    Auto,
+    DesktopApp,
+    TerminalTui,
+}
+
+/// Launch options controlling ambient rain, static snapshot dump, desktop container mode, and
+/// SSH/low-power frame pacing (`M2`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TuiOptions {
     pub(crate) disable_rain: bool,
     pub(crate) ssh_session: bool,
     pub(crate) snapshot: bool,
+    pub(crate) launch_mode: LaunchMode,
 }
 
 impl TuiOptions {
@@ -683,15 +701,52 @@ impl TuiOptions {
                 "1" | "true" | "yes" | "on"
             )
         });
+        let launch_mode = match std::env::var("CREDITS_UI_MODE")
+            .ok()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("app" | "desktop" | "window") => LaunchMode::DesktopApp,
+            Some("tui" | "terminal") => LaunchMode::TerminalTui,
+            _ => LaunchMode::Auto,
+        };
         Self {
             disable_rain: no_rain_flag || env_no_rain,
             ssh_session: is_ssh_session(),
             snapshot: false,
+            launch_mode,
         }
     }
 
     pub(crate) const fn rain_disabled(self) -> bool {
         self.disable_rain || self.ssh_session
+    }
+}
+
+/// Pure launch-mode decision choosing between the native Desktop Application Container (with
+/// system tray) and the in-terminal TUI / plain snapshot.
+pub(crate) const fn should_launch_desktop_container(
+    opts: TuiOptions,
+    display_available: bool,
+    mode: Mode,
+    interactive_tty: bool,
+    launched_without_parent_terminal: bool,
+    ci_env: bool,
+) -> bool {
+    if opts.snapshot {
+        return false;
+    }
+    match opts.launch_mode {
+        LaunchMode::TerminalTui => false,
+        LaunchMode::DesktopApp => display_available,
+        LaunchMode::Auto => {
+            display_available
+                && !opts.ssh_session
+                && !ci_env
+                && !matches!(mode, Mode::Plain)
+                && (interactive_tty || launched_without_parent_terminal)
+        }
     }
 }
 
@@ -1401,6 +1456,11 @@ pub(crate) struct AppState {
     pub(crate) last_known_balance_bits: Option<u128>,
     pub(crate) last_activity: Instant,
     pub(crate) needs_sensitive_wipe: bool,
+    pub(crate) desktop_container: bool,
+    pub(crate) pending_hide_to_tray: bool,
+    pub(crate) hidden_to_tray: bool,
+    pub(crate) hide_balloon_shown: bool,
+    pub(crate) stop_miner_on_exit: bool,
     pub(crate) should_quit: bool,
 }
 
@@ -1438,6 +1498,11 @@ impl AppState {
                     last_known_balance_bits: None,
                     last_activity: now,
                     needs_sensitive_wipe: false,
+                    desktop_container: false,
+                    pending_hide_to_tray: false,
+                    hidden_to_tray: false,
+                    hide_balloon_shown: false,
+                    stop_miner_on_exit: false,
                     should_quit: false,
                 };
             }
@@ -1478,6 +1543,11 @@ impl AppState {
             last_known_balance_bits: None,
             last_activity: now,
             needs_sensitive_wipe: false,
+            desktop_container: false,
+            pending_hide_to_tray: false,
+            hidden_to_tray: false,
+            hide_balloon_shown: false,
+            stop_miner_on_exit: false,
             should_quit: false,
         }
     }
@@ -2092,6 +2162,7 @@ impl AppState {
 
 /// Flushes a pending sensitive wipe across `Canvas` (when provided), `ScreenPainter`, and
 /// `RawSession` input buffers (`H5`), returning `true` if a wipe was performed.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn flush_sensitive_wipe(
     app: &mut AppState,
     canvas: Option<&mut Canvas>,
@@ -2109,8 +2180,166 @@ pub(crate) fn flush_sensitive_wipe(
     true
 }
 
-/// Runs the interactive TUI with adaptive SSH/idle frame pacing, non-blocking 16 MiB background
-/// workers, and OS graceful shutdown signal handling (or emits a plain snapshot when piped).
+/// Unified presentation & event surface driving either the classic terminal raw session or the
+/// native Windows/Linux Desktop Application Container + System Tray host.
+enum UiSurface {
+    Terminal {
+        raw: Box<RawSession>,
+        painter: ScreenPainter,
+    },
+    Desktop {
+        host: Box<DesktopHost>,
+        frame_buf: Vec<FrameCell>,
+    },
+}
+
+impl UiSurface {
+    #[inline]
+    const fn is_desktop(&self) -> bool {
+        matches!(self, Self::Desktop { .. })
+    }
+
+    fn size(&self) -> (usize, usize) {
+        match self {
+            Self::Terminal { .. } => xcr_console_sys::size(),
+            Self::Desktop { host, .. } => host.size(),
+        }
+    }
+
+    fn invalidate(&mut self) {
+        match self {
+            Self::Terminal { painter, .. } => painter.invalidate(),
+            Self::Desktop { .. } => {}
+        }
+    }
+
+    fn wipe_sensitive(&mut self) {
+        match self {
+            Self::Terminal { raw, painter } => {
+                painter.wipe_sensitive();
+                raw.wipe_input_buffers();
+            }
+            Self::Desktop { host, frame_buf } => {
+                xcr_secrets::zeroize_slice(frame_buf);
+                frame_buf.clear();
+                host.wipe_framebuffer();
+            }
+        }
+    }
+
+    fn present(
+        &mut self,
+        canvas: &Canvas,
+        mode: Mode,
+        cursor: Option<(usize, usize)>,
+        sensitive: bool,
+    ) {
+        match self {
+            Self::Terminal { painter, .. } => {
+                painter.present(canvas, mode, cursor);
+            }
+            Self::Desktop { host, frame_buf } => {
+                if !host.is_visible() {
+                    return;
+                }
+                let needed = canvas.cols.saturating_mul(canvas.rows);
+                if frame_buf.len() != needed {
+                    frame_buf.resize(needed, FrameCell::default());
+                }
+                for (dst, src) in frame_buf.iter_mut().zip(canvas.cells.iter()) {
+                    *dst = FrameCell {
+                        ch: src.ch,
+                        fg: [src.fg.0, src.fg.1, src.fg.2],
+                        bg: [src.bg.0, src.bg.1, src.bg.2],
+                        bold: src.bold,
+                    };
+                }
+                host.present_cells(canvas.cols, canvas.rows, frame_buf, cursor);
+                if sensitive {
+                    xcr_secrets::zeroize_slice(frame_buf);
+                }
+            }
+        }
+    }
+
+    fn poll_event(&mut self, timeout: Duration) -> Option<Event> {
+        match self {
+            Self::Terminal { raw, .. } => raw.poll_event(timeout),
+            Self::Desktop { host, .. } => host.poll_event(timeout),
+        }
+    }
+
+    fn hide_to_tray(&mut self) {
+        if let Self::Desktop { host, .. } = self {
+            host.hide_to_tray();
+        }
+    }
+
+    fn show_window(&mut self) {
+        if let Self::Desktop { host, .. } = self {
+            host.show_window();
+        }
+    }
+
+    fn update_tray_status(&mut self, status: &TrayStatus) {
+        if let Self::Desktop { host, .. } = self {
+            host.update_tray_status(status);
+        }
+    }
+
+    fn show_tray_balloon(&mut self, title: &str, body: &str) {
+        if let Self::Desktop { host, .. } = self {
+            host.show_tray_balloon(title, body);
+        }
+    }
+}
+
+fn flush_sensitive_wipe_surface(
+    app: &mut AppState,
+    canvas: Option<&mut Canvas>,
+    surface: &mut UiSurface,
+) -> bool {
+    if !app.take_sensitive_wipe() {
+        return false;
+    }
+    if let Some(c) = canvas {
+        c.wipe_sensitive();
+    }
+    surface.wipe_sensitive();
+    true
+}
+
+fn tray_status_from_snapshot(snap: &LiveSnapshot) -> TrayStatus {
+    TrayStatus {
+        network: snap.network_name.clone(),
+        miner_running: snap.node_status.running,
+        miner_pid: snap.node_status.pid,
+        epoch: snap.net.map(|n| n.epoch),
+        peers: snap.net.map(|n| n.peers),
+    }
+}
+
+fn on_hidden_to_tray(app: &mut AppState, surface: &mut UiSurface, miner_running: bool) {
+    app.hidden_to_tray = true;
+    if app.modal.as_ref().is_some_and(ActiveModal::is_sensitive) {
+        app.modal = None;
+        app.mark_sensitive_wipe();
+    }
+    surface.wipe_sensitive();
+    if !app.hide_balloon_shown {
+        app.hide_balloon_shown = true;
+        let body = if miner_running {
+            "Your miner stays active in the background. Click the Credits icon in Hidden Icons to reopen, or right-click → Quit to stop mining."
+        } else {
+            "Credits Console is minimized to Hidden Icons. Click the Credits icon to reopen, or right-click → Quit to exit."
+        };
+        surface.show_tray_balloon("Credits Console is still running", body);
+    }
+}
+
+/// Runs the interactive Desktop Application Container or Terminal TUI with adaptive SSH/idle frame
+/// pacing, non-blocking 16 MiB background workers, and OS graceful shutdown signal handling (or
+/// emits a plain snapshot when piped).
 pub fn run_tui(initial_tab: AppTab) -> ExitCode {
     run_tui_with_options(initial_tab, TuiOptions::from_env(false))
 }
@@ -2121,19 +2350,67 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
     // M2: Strictly non-blocking startup (zero UDP probes on the UI thread).
     let layout = Layout::from_env();
     let mode = xcr_console_render::mode();
+    let interactive_tty = xcr_console_sys::is_interactive_tty();
+    let display_available = DesktopHost::desktop_display_available();
+    let launched_standalone = DesktopHost::launched_without_parent_terminal();
+    let ci_env = std::env::var_os("CI").is_some();
 
-    if !xcr_console_sys::is_interactive_tty() || mode == Mode::Plain || opts.snapshot {
-        return run_plain_snapshot(&layout, initial_tab);
-    }
+    let want_desktop = should_launch_desktop_container(
+        opts,
+        display_available,
+        mode,
+        interactive_tty,
+        launched_standalone,
+        ci_env,
+    );
+
+    let mut surface = if want_desktop {
+        if DesktopHost::try_activate_existing() {
+            return ExitCode::SUCCESS;
+        }
+        let initial_tray = TrayStatus {
+            network: layout.network_name(),
+            ..TrayStatus::default()
+        };
+        match DesktopHost::open("Credits Console (∀)", 112, 34, &initial_tray) {
+            Ok(host) => UiSurface::Desktop {
+                host: Box::new(host),
+                frame_buf: Vec::new(),
+            },
+            Err(_) => {
+                if !interactive_tty || mode == Mode::Plain || opts.snapshot {
+                    return run_plain_snapshot(&layout, initial_tab);
+                }
+                UiSurface::Terminal {
+                    raw: Box::new(RawSession::enter(true)),
+                    painter: ScreenPainter::new(),
+                }
+            }
+        }
+    } else {
+        if !interactive_tty || mode == Mode::Plain || opts.snapshot {
+            return run_plain_snapshot(&layout, initial_tab);
+        }
+        UiSurface::Terminal {
+            raw: Box::new(RawSession::enter(true)),
+            painter: ScreenPainter::new(),
+        }
+    };
+
+    let was_desktop = surface.is_desktop();
 
     let stop_signal = StopSignal::new();
     let mut action_worker = match ActionWorker::spawn(stop_signal.clone()) {
         Ok(worker) => worker,
         Err(err) => {
-            eprintln!(
-                "Could not spawn 16 MiB background action worker: {}",
-                sanitize_untrusted_text(&err.to_string())
-            );
+            drop(surface);
+            if !was_desktop {
+                let _ = writeln!(
+                    io::stderr(),
+                    "Could not spawn 16 MiB background action worker: {}",
+                    sanitize_untrusted_text(&err.to_string())
+                );
+            }
             return ExitCode::from(1);
         }
     };
@@ -2144,12 +2421,11 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
     )));
     let shared_layout = Arc::new(Mutex::new(layout.clone()));
 
-    let mut raw = RawSession::enter(true);
-    let mut painter = ScreenPainter::new();
     let mut backdrop_cache = BackdropCache::new();
-    let (mut cols, mut rows) = xcr_console_sys::size();
+    let (mut cols, mut rows) = surface.size();
     let mut rain = RainField::new(cols, rows);
     let mut app = AppState::new(&layout, initial_tab);
+    app.desktop_container = was_desktop;
     let initial_watch_addr = app.watch_address;
 
     let mut telemetry_worker = match TelemetryWorker::spawn(
@@ -2163,13 +2439,16 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
         Ok(worker) => worker,
         Err(err) => {
             app.clear_sensitive_state();
-            let _ = flush_sensitive_wipe(&mut app, None, &mut painter, &mut raw);
-            drop(raw);
+            let _ = flush_sensitive_wipe_surface(&mut app, None, &mut surface);
+            drop(surface);
             let _ = action_worker.shutdown_bounded(BOUNDED_SHUTDOWN_WAIT);
-            eprintln!(
-                "Could not spawn 16 MiB telemetry worker: {}",
-                sanitize_untrusted_text(&err.to_string())
-            );
+            if !was_desktop {
+                let _ = writeln!(
+                    io::stderr(),
+                    "Could not spawn 16 MiB telemetry worker: {}",
+                    sanitize_untrusted_text(&err.to_string())
+                );
+            }
             return ExitCode::from(1);
         }
     };
@@ -2180,6 +2459,8 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
     let mut dirty = true;
     let mut last_rendered_readings = usize::MAX;
     let mut last_cutover_minute = u64::MAX;
+    let mut last_tray_status = TrayStatus::default();
+    let render_mode = if was_desktop { Mode::True } else { mode };
 
     while !app.should_quit {
         if xcr_console_sys::shutdown_requested() {
@@ -2207,27 +2488,16 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
             dirty = true;
         }
 
-        if flush_sensitive_wipe(&mut app, None, &mut painter, &mut raw) {
+        if flush_sensitive_wipe_surface(&mut app, None, &mut surface) {
             dirty = true;
         }
 
-        let (cur_c, cur_r) = xcr_console_sys::size();
+        let (cur_c, cur_r) = surface.size();
         if (cur_c, cur_r) != (cols, rows) {
             cols = cur_c;
             rows = cur_r;
             rain.resize(cols, rows);
-            painter.invalidate();
-            dirty = true;
-        }
-
-        let idle_for = now.saturating_duration_since(app.last_activity);
-        let effective_opts = TuiOptions {
-            disable_rain: opts.disable_rain || app.rain_off,
-            ..opts
-        };
-        let pacing = compute_frame_pacing(effective_opts, idle_for);
-        if pacing.animate_rain {
-            rain.step(dt);
+            surface.invalidate();
             dirty = true;
         }
 
@@ -2248,6 +2518,33 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
             dirty = true;
         }
 
+        if was_desktop {
+            let next_tray = tray_status_from_snapshot(&telemetry.snap);
+            if next_tray != last_tray_status {
+                surface.update_tray_status(&next_tray);
+                last_tray_status = next_tray;
+            }
+        }
+
+        let idle_for = now.saturating_duration_since(app.last_activity);
+        let effective_opts = TuiOptions {
+            disable_rain: opts.disable_rain || app.rain_off,
+            ..opts
+        };
+        let pacing = if app.hidden_to_tray {
+            FramePacing {
+                paint_rain: false,
+                animate_rain: false,
+                frame_budget: STATIC_POLL_BUDGET,
+            }
+        } else {
+            compute_frame_pacing(effective_opts, idle_for)
+        };
+        if pacing.animate_rain {
+            rain.step(dt);
+            dirty = true;
+        }
+
         let now_unix = current_unix_secs();
         let cutover_minute = now_unix / 60;
         if app.tab == AppTab::Node && cutover_minute != last_cutover_minute {
@@ -2255,20 +2552,21 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
             dirty = true;
         }
 
-        let rain_ref = if mode == Mode::Monochrome {
+        let rain_ref = if render_mode == Mode::Monochrome {
             None
         } else {
             pacing.paint_rain.then_some(&rain)
         };
 
-        if dirty {
-            let extras = build_dashboard_extras(
+        if dirty && !app.hidden_to_tray {
+            let mut extras = build_dashboard_extras(
                 &app.wallet_security,
                 now_unix,
                 &telemetry.snap.network_name,
                 telemetry.auto_cutover_armed,
                 app.hide_balance,
             );
+            extras.desktop_container = app.desktop_container;
             let snap_view = live_snapshot_to_view(&telemetry.snap);
             let mut canvas = build_dashboard_canvas_with_extras(
                 app.tab,
@@ -2305,7 +2603,7 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
                 None
             };
 
-            painter.present(&canvas, mode, cursor);
+            surface.present(&canvas, render_mode, cursor, is_sensitive_frame);
             if is_sensitive_frame {
                 canvas.wipe_sensitive();
             }
@@ -2314,7 +2612,7 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
         }
 
         // Wait up to `frame_budget` in <= 50ms slices so OS signals & completed async jobs wake
-        // immediately while keeping idle redraws at 0 FPS (zero CPU/SSH spin).
+        // immediately while keeping idle/hidden redraws at 0 FPS (zero CPU/SSH spin).
         let budget_deadline = last_tick + pacing.frame_budget;
         let max_slice = if app.is_working() {
             Duration::from_millis(25)
@@ -2338,7 +2636,7 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
                 break;
             }
             let slice = remaining.min(max_slice);
-            if let Some(ev) = raw.poll_event(slice) {
+            if let Some(ev) = surface.poll_event(slice) {
                 polled_first = Some(ev);
                 break;
             }
@@ -2352,7 +2650,8 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
                 &telemetry.snap,
                 telemetry.auto_cutover_armed,
                 cols,
-                &mut painter,
+                rows,
+                &mut surface,
                 &cmd_tx,
                 &action_tx,
             );
@@ -2360,7 +2659,7 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
                 if app.should_quit || xcr_console_sys::shutdown_requested() {
                     break;
                 }
-                let Some(ev) = raw.poll_event(Duration::ZERO) else {
+                let Some(ev) = surface.poll_event(Duration::ZERO) else {
                     break;
                 };
                 handle_event(
@@ -2370,19 +2669,31 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
                     &telemetry.snap,
                     telemetry.auto_cutover_armed,
                     cols,
-                    &mut painter,
+                    rows,
+                    &mut surface,
                     &cmd_tx,
                     &action_tx,
                 );
+            }
+            if app.pending_hide_to_tray {
+                app.pending_hide_to_tray = false;
+                surface.hide_to_tray();
+                on_hidden_to_tray(&mut app, &mut surface, telemetry.snap.node_status.running);
             }
             dirty = true;
         }
     }
 
-    // Immediate sensitive memory/framebuffer wipe + raw terminal restore BEFORE bounded worker join
+    // Immediate sensitive memory/framebuffer wipe + surface teardown BEFORE bounded worker join
     // so quit / SIGTERM / SIGINT / CTRL_CLOSE_EVENT exits cleanly in < 250ms!
+    let final_layout = shared_layout
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let stop_miner_on_exit = app.stop_miner_on_exit;
+
     app.clear_sensitive_state();
-    let _ = flush_sensitive_wipe(&mut app, None, &mut painter, &mut raw);
+    let _ = flush_sensitive_wipe_surface(&mut app, None, &mut surface);
     stop_signal.request_stop();
     cmd_tx.send(WorkerCmd::ResetWallet {
         session_epoch: app.session_epoch,
@@ -2390,18 +2701,40 @@ pub(crate) fn run_tui_with_options(initial_tab: AppTab, opts: TuiOptions) -> Exi
     });
     cmd_tx.request_stop();
     action_tx.request_stop();
-    drop(raw);
+    drop(surface);
 
     let _ = telemetry_worker.shutdown_bounded(BOUNDED_SHUTDOWN_WAIT);
     let _ = action_worker.shutdown_bounded(BOUNDED_SHUTDOWN_WAIT);
 
-    if xcr_console_sys::shutdown_requested() {
-        println!(
-            "Credits console closed cleanly (signal={}). The background miner/node keeps running if started.",
-            xcr_console_sys::shutdown_signal()
-        );
-    } else {
-        println!("Credits console closed. The background miner/node keeps running if started.");
+    if stop_miner_on_exit {
+        let live_layout = final_layout.clone().with_live_server_node_dir();
+        let _ = xcr_console_node::stop_at(&live_layout);
+        if live_layout.root != final_layout.root
+            || live_layout.node_dir() != final_layout.node_dir()
+        {
+            let _ = xcr_console_node::stop_at(&final_layout);
+        }
+    }
+
+    if !was_desktop {
+        let mut out = io::stdout();
+        if stop_miner_on_exit {
+            let _ = writeln!(
+                out,
+                "Credits console closed and stopped the local miner/node."
+            );
+        } else if xcr_console_sys::shutdown_requested() {
+            let _ = writeln!(
+                out,
+                "Credits console closed cleanly (signal={}). The background miner/node keeps running if started.",
+                xcr_console_sys::shutdown_signal()
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "Credits console closed. The background miner/node keeps running if started."
+            );
+        }
     }
     ExitCode::SUCCESS
 }
@@ -2461,13 +2794,98 @@ fn handle_event(
     snap: &LiveSnapshot,
     auto_cutover_armed: bool,
     cols: usize,
-    painter: &mut ScreenPainter,
+    rows: usize,
+    surface: &mut UiSurface,
     cmd_tx: &TelemetrySender,
     action_tx: &ActionTx,
 ) {
     match ev {
         Event::Resize(_, _) => {
-            painter.invalidate();
+            surface.invalidate();
+        }
+        Event::WindowHidden => {
+            on_hidden_to_tray(app, surface, snap.node_status.running);
+        }
+        Event::WindowShown | Event::TrayCommand(TrayCommand::ShowWindow) => {
+            surface.show_window();
+            app.hidden_to_tray = false;
+            app.touch_activity();
+            surface.invalidate();
+            cmd_tx.send(WorkerCmd::Refresh);
+        }
+        Event::TrayCommand(TrayCommand::ToggleMiner) => {
+            app.touch_activity();
+            let code = if snap.node_status.running {
+                "node-stop"
+            } else {
+                "node-start"
+            };
+            trigger_action_code(
+                code,
+                app,
+                layout,
+                snap,
+                auto_cutover_armed,
+                cmd_tx,
+                action_tx,
+            );
+        }
+        Event::TrayCommand(TrayCommand::QuitAndStopMiner) => {
+            app.clear_sensitive_state();
+            app.stop_miner_on_exit = true;
+            app.should_quit = true;
+        }
+        Event::MouseClick {
+            col,
+            row,
+            button: MouseButton::Left,
+        } => {
+            app.touch_activity();
+            if app.modal.is_none() {
+                if let Some(tab) = hit_test_top_bar_tab(col, row, cols, app.tab) {
+                    app.set_tab(tab);
+                } else if let Some((idx, code)) = hit_test_action_bar(
+                    col,
+                    row,
+                    cols,
+                    rows,
+                    app.tab,
+                    &app.who,
+                    app.selected_action,
+                ) {
+                    app.selected_action = idx;
+                    trigger_action_code(
+                        code,
+                        app,
+                        layout,
+                        snap,
+                        auto_cutover_armed,
+                        cmd_tx,
+                        action_tx,
+                    );
+                }
+            }
+        }
+        Event::MouseScroll { delta } => {
+            app.touch_activity();
+            if app.modal.is_some() {
+                if matches!(app.modal, Some(ActiveModal::CommandPalette { .. })) {
+                    let key = if delta > 0 { Key::Up } else { Key::Down };
+                    handle_modal_key(
+                        key,
+                        app,
+                        layout,
+                        snap,
+                        auto_cutover_armed,
+                        cmd_tx,
+                        action_tx,
+                    );
+                } else if delta > 0 {
+                    app.modal_scroll = app.modal_scroll.saturating_sub(3);
+                } else if delta < 0 {
+                    app.modal_scroll = app.modal_scroll.saturating_add(3);
+                }
+            }
         }
         Event::Key(Key::CtrlC) => {
             app.clear_sensitive_state();
@@ -2743,6 +3161,7 @@ mod tests {
             disable_rain: false,
             ssh_session: false,
             snapshot: false,
+            launch_mode: LaunchMode::Auto,
         };
         let active = compute_frame_pacing(local_opts, Duration::from_secs(0));
         assert!(active.paint_rain);
@@ -2776,6 +3195,7 @@ mod tests {
             disable_rain: false,
             ssh_session: true,
             snapshot: false,
+            launch_mode: LaunchMode::Auto,
         };
         let ssh_pacing = compute_frame_pacing(ssh_opts, Duration::ZERO);
         assert!(!ssh_pacing.paint_rain);
@@ -2786,11 +3206,108 @@ mod tests {
             disable_rain: true,
             ssh_session: false,
             snapshot: false,
+            launch_mode: LaunchMode::Auto,
         };
         let no_rain_pacing = compute_frame_pacing(no_rain_opts, Duration::ZERO);
         assert!(!no_rain_pacing.paint_rain);
         assert!(!no_rain_pacing.animate_rain);
         assert_eq!(no_rain_pacing.frame_budget, STATIC_POLL_BUDGET);
+
+        // Desktop container launch policy:
+        assert!(should_launch_desktop_container(
+            local_opts,
+            true,
+            Mode::True,
+            true,
+            false,
+            false
+        ));
+        // Double-click / Start Menu shortcut (no parent terminal):
+        assert!(should_launch_desktop_container(
+            local_opts,
+            true,
+            Mode::True,
+            false,
+            true,
+            false
+        ));
+        // SSH, CI, Plain, piped tests, --snapshot, and --tui must stay out of desktop mode:
+        assert!(!should_launch_desktop_container(
+            ssh_opts,
+            true,
+            Mode::True,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_launch_desktop_container(
+            local_opts,
+            true,
+            Mode::True,
+            true,
+            false,
+            true
+        ));
+        assert!(!should_launch_desktop_container(
+            local_opts,
+            true,
+            Mode::Plain,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_launch_desktop_container(
+            local_opts,
+            true,
+            Mode::True,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_launch_desktop_container(
+            TuiOptions {
+                snapshot: true,
+                ..local_opts
+            },
+            true,
+            Mode::True,
+            true,
+            false,
+            false
+        ));
+        assert!(!should_launch_desktop_container(
+            TuiOptions {
+                launch_mode: LaunchMode::TerminalTui,
+                ..local_opts
+            },
+            true,
+            Mode::True,
+            true,
+            false,
+            false
+        ));
+        assert!(should_launch_desktop_container(
+            TuiOptions {
+                launch_mode: LaunchMode::DesktopApp,
+                ..ssh_opts
+            },
+            true,
+            Mode::True,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_launch_desktop_container(
+            TuiOptions {
+                launch_mode: LaunchMode::DesktopApp,
+                ..local_opts
+            },
+            false,
+            Mode::True,
+            true,
+            false,
+            false
+        ));
     }
 
     #[test]
