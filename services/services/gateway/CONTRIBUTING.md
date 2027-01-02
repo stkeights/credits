@@ -26,19 +26,16 @@ The whole Credits project follows one process, written down in `stkeights/credit
   `xcr-core` and TUI/daemon presentation in `xcr-console`), and starts as an improvement proposal
   in `stkeights/credits` ([docs/proposals/](https://github.com/stkeights/credits/tree/main/docs/proposals)).
 
-## Commits made with an AI agent
+## Commit authorship
 
-Some maintainer work is done with Claude or another AI agent. Those commits name the maintainer
-who asked for the work as the author and credit the agent with a `Co-Authored-By:` trailer, so
-the history shows who is responsible for each change. Set it once in the clone the agent works in:
+All commits must be authored and committed under a human maintainer's identity using Conventional Commits. Do not append AI `Co-Authored-By:` trailers or tool-attribution footers.
 
 ```sh
-git config author.name  "Your Name"
-git config author.email "<id>+<login>@users.noreply.github.com"   # your GitHub noreply address
+git config user.name  "Your Name"
+git config user.email "<id>+<login>@users.noreply.github.com"   # your GitHub noreply address
 ```
 
-The committer stays the agent's own identity, so its signing key still verifies the commit. The
-`No commit is authored by an AI agent identity` step in `.github/workflows/ci.yml` fails if a commit is authored by an agent identity.
+CI rejects commits authored by bot/tool identities or carrying AI attribution trailers.
 
 ## Licence of your contribution
 

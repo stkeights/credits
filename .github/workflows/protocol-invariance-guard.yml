@@ -1,0 +1,156 @@
+name: Protocol Invariance Guard
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  XCR_CORE_ROOT: ${{ github.workspace }}/core
+  XCR_ORG_DOCS: ${{ github.workspace }}
+
+jobs:
+  protocol-invariance:
+    name: 6-Gate Protocol Invariance & Purity Guard
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Gate 1 — Local fold, zero external deps, and 14 protocol crates present
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail=0
+
+          for crate in \
+            primitives/xcr-primitives \
+            messages/xcr-codec \
+            sys/xcr-csprng \
+            crypto/xcr-crypto \
+            proofs/xcr-bulletproofs \
+            proofs/xcr-stark \
+            proofs/xcr-stark-circuits \
+            consensus/xcr-ponc \
+            consensus/xcr-consensus \
+            consensus/xcr-epoch-kernel \
+            ledger/xcr-state \
+            messages/xcr-wire-protocol \
+            contracts/xcr-contracts \
+            contracts/xcr-state-transition
+          do
+            if [ ! -f "core/protocol/crates/${crate}/Cargo.toml" ]; then
+              echo "::error::Missing folded protocol crate: core/protocol/crates/${crate}"
+              fail=1
+            fi
+          done
+
+          for lock in core/protocol/Cargo.lock core/Cargo.lock services/Cargo.lock; do
+            if grep -nE '^source =' "$lock"; then
+              echo "::error file=$lock::Zero-dependency lockfile must contain zero external source entries"
+              fail=1
+            fi
+          done
+
+          while IFS= read -r -d '' f; do
+            if grep -nE 'credits-protocol\.git|xcr-protocol\.git' "$f"; then
+              echo "::error file=$f::External git protocol dependency is forbidden; use local core/protocol/crates/"
+              fail=1
+            fi
+          done < <(find core services apps \( -name target -o -name .git -o -name node_modules \) -prune -o \( -name Cargo.toml -o -name Cargo.lock \) -print0)
+
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
+          echo "Gate 1 OK: 14 local protocol crates, 0 external deps in core/protocol, core, services"
+
+      - name: Gate 4 — Protocol crate changes require RFC proposal reference
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          changed="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" -- core/protocol/crates/ || true)"
+          if [ -z "$changed" ]; then
+            echo "Gate 4 OK: no changes under core/protocol/crates/"
+            exit 0
+          fi
+          rfc_files="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}" -- docs/proposals/ || true)"
+          if [ -n "$rfc_files" ]; then
+            echo "Gate 4 OK: PR includes docs/proposals/ RFC update"
+            exit 0
+          fi
+          if printf '%s' "$PR_BODY" | grep -qE 'docs/proposals/|\[protocol-fold\]'; then
+            echo "Gate 4 OK: PR references docs/proposals/ RFC or [protocol-fold]"
+            exit 0
+          fi
+          echo "::error::Changes to core/protocol/crates/ require an accompanying docs/proposals/ RFC or explicit RFC reference in the PR description."
+          exit 1
+
+      - name: Gate 6 — Zero AI attribution trailers or bot identities
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ]; then
+            range="${BASE_SHA}..${HEAD_SHA}"
+          else
+            range="HEAD~1..HEAD"
+          fi
+          if git log --first-parent --format='%an <%ae> | %cn <%ce>' "$range" | grep -iE 'anthropic\.com|cursoragent@cursor\.com|copilot-swe-agent|Copilot@users\.noreply\.github\.com|noreply@google\.com|Claude|Antigravity|Grok Build'; then
+            echo "::error::AI/bot author or committer identity detected in commit range $range"
+            exit 1
+          fi
+          if git log --first-parent --format='%B' "$range" | grep -iE '^\s*Co-Authored-By:.*(claude|anthropic|antigravity|noreply@google\.com|cursor|cursoragent|copilot app|copilot-swe-agent|copilot@users\.noreply\.github\.com|grok|gemini|openai|codex|chatgpt)|^\s*Claude-Session:|Generated with (Claude|Cursor|Copilot|Antigravity)'; then
+            echo "::error::AI attribution trailer or session footer detected in commit range $range"
+            exit 1
+          fi
+          echo "Gate 6 OK: zero AI committers or trailers in $range"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            core/protocol -> target
+            core -> target
+
+      - name: Gate 2 — Protocol workspace tests & no_std purity
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --manifest-path core/protocol/Cargo.toml --offline --locked \
+            -p xcr-primitives -p xcr-codec -p xcr-csprng -p xcr-crypto --no-default-features
+          cargo test --manifest-path core/protocol/Cargo.toml --offline --locked --workspace
+
+      - name: Gate 5 — Protocol Clippy zero warnings
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --manifest-path core/protocol/Cargo.toml --offline --locked --workspace --all-targets -- -D warnings
+
+      - name: Gate 3 — Claims tests & launch readiness report
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path core/Cargo.toml --offline --locked -p xcr-claims --tests -- --test-threads=2
+          cargo run --manifest-path core/Cargo.toml --offline --locked -q -p xcr-claims -- report --require-launch

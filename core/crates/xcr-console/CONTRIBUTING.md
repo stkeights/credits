@@ -23,9 +23,9 @@ Before editing any file in `xcr-console` (human contributors and AI coding agent
 - **Work in a fork and open a pull request against `main`.** Sign every commit (`git config commit.gpgsign true`). Pull requests use regular merge commits (`--no-ff`); do not squash merge.
 - **Review.** Pull requests require green checks, two maintainer approvals, and code-owner review ([.github/CODEOWNERS](.github/CODEOWNERS)) — especially for `xcr-console-sys` (`unsafe` OS bindings), `xcr-console-wallet`, and the install scripts.
 
-## Commits made with an AI agent
+## Commit authorship
 
-Commits made with an AI agent name the human maintainer as author and credit the agent with a `Co-Authored-By:` trailer.
+All commits must be authored and committed under a human maintainer's identity using Conventional Commits. Do not append AI `Co-Authored-By:` trailers or tool-attribution footers.
 
 ## Licence of your contribution
 

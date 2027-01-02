@@ -566,15 +566,19 @@ fn header_above(lines: &[&str], at: usize) -> String {
     lines[start..at].join("\n")
 }
 
-/// Finds the `xcr-protocol` (or legacy `xcr-immutable`) checkout pinned in `Cargo.lock` (under
-/// `$CARGO_HOME/git/checkouts`), or a sibling `../xcr-protocol` / `../xcr-immutable` directory.
+/// Finds the folded `core/protocol` directory first, falling back to a `Cargo.lock` git checkout
+/// (under `$CARGO_HOME/git/checkouts`) or a sibling `../credits-protocol` / `../xcr-protocol` directory.
 pub fn pinned_protocol_root(root: &Path) -> Option<PathBuf> {
     immutable_root(root)
 }
 
-/// Finds the `xcr-protocol` (or legacy `xcr-immutable`) checkout pinned in `Cargo.lock` (under
-/// `$CARGO_HOME/git/checkouts`), or a sibling `../xcr-protocol` / `../xcr-immutable` directory.
+/// Finds the folded `core/protocol` directory first, falling back to a `Cargo.lock` git checkout
+/// (under `$CARGO_HOME/git/checkouts`) or a sibling `../credits-protocol` / `../xcr-protocol` directory.
 fn immutable_root(root: &Path) -> Option<PathBuf> {
+    let folded = root.join("protocol");
+    if folded.join("crates").is_dir() {
+        return Some(folded);
+    }
     let lock_sha = fs::read_to_string(root.join("Cargo.lock"))
         .ok()
         .and_then(|lock| {

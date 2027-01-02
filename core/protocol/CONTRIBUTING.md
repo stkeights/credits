@@ -23,9 +23,9 @@ Before editing any file in `xcr-protocol`, read:
 - **Review.** Rules-layer changes require green CI, two maintainer approvals, a consensus reviewer ([.github/CODEOWNERS](.github/CODEOWNERS)), and an outside review before shipping. Pure refactors must leave every pinned test vector file unchanged.
 - **Releases** are tagged `protocol-X.Y.Z` first, then pinned in `xcr-core` (`core-X.Y.Z`) and downstream repositories ([docs/RELEASE_AND_OPERATIONS.md](https://github.com/xcr-org/.github/blob/main/docs/RELEASE_AND_OPERATIONS.md)).
 
-## Commits made with an AI agent
+## Commit authorship
 
-Commits made with an AI agent name the human maintainer as author and credit the agent with a `Co-Authored-By:` trailer. CI fails if any commit is authored by an agent identity.
+All commits must be authored and committed under a human maintainer's identity using Conventional Commits. Do not append AI `Co-Authored-By:` trailers or tool-attribution footers. CI rejects bot/tool identities and AI attribution trailers.
 
 ## Licence of your contribution
 

@@ -14,16 +14,14 @@ The whole Credits project follows one process, written down in [docs/GOVERNANCE.
 - **Branches.** Releases are cut on `release/X.Y` branches (for example `release/0.5`) and tried against the practice network before they ship. Fixes land on `main` first and are copied to the release branch with `git cherry-pick -x`.
 - **This is a Tier 1 client** ([UPGRADES.md](../../../docs/UPGRADES.md) §10): its changes need no network coordination. A change that needs a new consensus rule or message format belongs in `stkeights/credits-protocol` or `core/`, and starts as an improvement proposal in [docs/proposals/](../../../docs/proposals/).
 
-## Commits made with an AI agent
+## Commit authorship
 
-Some maintainer work is done with an AI agent. Those commits name the maintainer who asked for the work as the author and credit the agent with a `Co-Authored-By:` trailer, so the history shows who is responsible for each change. Set it once in the clone the agent works in:
+All commits must be authored and committed under a human maintainer's identity using Conventional Commits. Do not append AI `Co-Authored-By:` trailers or tool-attribution footers.
 
 ```sh
-git config author.name  "Your Name"
-git config author.email "<id>+<login>@users.noreply.github.com"   # your GitHub noreply address
+git config user.name  "Your Name"
+git config user.email "<id>+<login>@users.noreply.github.com"   # your GitHub noreply address
 ```
-
-The committer stays the agent's own identity, so its signing key still verifies the commit.
 
 ## Licence of your contribution
 
