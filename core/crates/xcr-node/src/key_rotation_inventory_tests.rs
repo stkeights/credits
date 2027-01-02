@@ -221,7 +221,7 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "xcr-node/src/mesh_node/seal_agreement/messages.rs",
-        "|| !proposal.verify_signature(&chain, state.engine.committee())",
+        "proposal.verify_signature(&chain, state.engine.committee())",
         "a seal proposal's committee signature, not an account's",
     ),
     (
@@ -276,7 +276,7 @@ pub(crate) fn locate_immutable_crates(core_root: &Path) -> PathBuf {
         .and_then(|lock| {
             lock.lines().find_map(|l| {
                 let s = l
-                    .strip_prefix("source = \"git+https://github.com/xcr-org/xcr-protocol.git")
+                    .strip_prefix("source = \"git+https://github.com/stkeights/credits-protocol.git")
                     .or_else(|| {
                         l.strip_prefix("source = \"git+https://github.com/xcr-org/xcr-protocol.git")
                     })?;
@@ -298,7 +298,9 @@ pub(crate) fn locate_immutable_crates(core_root: &Path) -> PathBuf {
             for repo in repos.flatten() {
                 let repo_name = repo.file_name();
                 let repo_str = repo_name.to_string_lossy();
-                if !repo_str.starts_with("xcr-protocol-") && !repo_str.starts_with("xcr-immutable-")
+                if !repo_str.starts_with("credits-protocol-")
+                    && !repo_str.starts_with("xcr-protocol-")
+                    && !repo_str.starts_with("xcr-immutable-")
                 {
                     continue;
                 }
@@ -319,6 +321,8 @@ pub(crate) fn locate_immutable_crates(core_root: &Path) -> PathBuf {
         }
     }
     for dir_name in [
+        "../credits-protocol/crates",
+        "../../credits-protocol/crates",
         "../protocol/crates",
         "../xcr-protocol/crates",
         "../xcr-immutable/crates",

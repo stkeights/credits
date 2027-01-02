@@ -36,7 +36,71 @@
 
 use super::*;
 
+/// Reads `epoch_admission.bin` when it belongs to `epoch`.
+pub(super) fn load_epoch_admission_floor_from(
+    data_dir: &std::path::Path,
+    epoch: EpochId,
+) -> Option<(u32, u32)> {
+    let bytes = std::fs::read(data_dir.join(EPOCH_ADMISSION_FILE)).ok()?;
+    if bytes.len() != 24 || &bytes[..8] != EPOCH_ADMISSION_MAGIC {
+        return None;
+    }
+    let saved_epoch = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+    if saved_epoch != epoch.0 {
+        return None;
+    }
+    let min_q8 = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+    let base_q8 = u32::from_le_bytes(bytes[20..24].try_into().ok()?);
+    Some((min_q8, base_q8))
+}
+
+const EPOCH_ADMISSION_FILE: &str = "epoch_admission.bin";
+const EPOCH_ADMISSION_MAGIC: &[u8; 8] = b"XCRADM01";
+
 impl NodeState {
+    /// Saves the admission floor once this epoch has admitted a share (and only when the epoch or
+    /// floor values actually changed), so a restart cannot decay difficulty again without causing
+    /// per-tick `fsync` hammering on the main consensus loop.
+    pub(super) fn persist_epoch_admission_floor(&mut self) {
+        if self.consensus.share_dag.shares().is_empty() {
+            return;
+        }
+        let key = (
+            self.consensus.active_epoch,
+            self.consensus.share_dag.min_difficulty_q8,
+            self.consensus.share_dag.weight_base_q8,
+        );
+        if self.consensus.epoch_admission_persisted == Some(key) {
+            return;
+        }
+        let mut bytes = Vec::with_capacity(24);
+        bytes.extend_from_slice(EPOCH_ADMISSION_MAGIC);
+        bytes.extend_from_slice(&key.0.0.to_le_bytes());
+        bytes.extend_from_slice(&key.1.to_le_bytes());
+        bytes.extend_from_slice(&key.2.to_le_bytes());
+        let path = self.config.cfg.data_dir.join(EPOCH_ADMISSION_FILE);
+        if xcr_durable_fs::replace_file_durably(&path, &bytes).is_ok() {
+            self.consensus.epoch_admission_persisted = Some(key);
+            self.consensus.epoch_admission_loaded = Some((key.0, Some((key.1, key.2))));
+        }
+    }
+
+    /// `(min_difficulty_q8, weight_base_q8)` saved for `epoch`, cached in memory per epoch so the
+    /// 75 ms maintenance loop avoids repeated filesystem reads.
+    pub(super) fn load_epoch_admission_floor(&mut self, epoch: EpochId) -> Option<(u32, u32)> {
+        if let Some((cached_epoch, cached_val)) = self.consensus.epoch_admission_loaded
+            && cached_epoch == epoch
+        {
+            return cached_val;
+        }
+        let loaded = load_epoch_admission_floor_from(&self.config.cfg.data_dir, epoch);
+        self.consensus.epoch_admission_loaded = Some((epoch, loaded));
+        if let Some((min_q8, base_q8)) = loaded {
+            self.consensus.epoch_admission_persisted = Some((epoch, min_q8, base_q8));
+        }
+        loaded
+    }
+
     /// Mine this epoch's shares and seal the epoch when it is due.
     pub(super) fn mine_and_seal(&mut self) -> io::Result<()> {
         // 3. Continuous multi-epoch PoNC mining and epoch sealing:
@@ -68,19 +132,25 @@ impl NodeState {
         let can_mine_and_seal = !self.consensus.standby_locked
             && !self.peers.awaiting_initial_sync
             && self.peers.wan_sync.peer.is_none();
-        // Freeze local PoNC share upgrades once active-epoch seal voting has started (provided the
-        // node already holds at least one share for this epoch). Continuing to mine stronger shares
-        // mid-vote shifts `KnownWork::settled()` per validator and can trigger a
-        // `covers_known_work` mutual-rejection livelock across rounds. Inbound peer `GossipShare`s
-        // remain enabled so `reconcile_missing_known_work` converges every validator in 1 RTT.
-        let seal_voting_frozen = self
+        // Freeze local PoNC share upgrades once active-epoch seal voting has started, OR (for
+        // non-committee miners that do not run a seal round) once the epoch interval has expired
+        // or a valid active-epoch `SealProposal`/`SealVote` has been observed (provided at least
+        // one share exists for this epoch). Continuing to mine stronger shares mid-vote shifts
+        // `KnownWork` across validators and triggers `covers_known_work` mutual rejections.
+        let epoch_expired =
+            self.consensus.epoch_started_at.elapsed() >= self.config.cfg.epoch_interval;
+        let observed_voting =
+            self.consensus.observed_active_epoch_voting == Some(self.consensus.active_epoch);
+        let seal_voting_frozen = (self
             .consensus
             .seal
             .round
             .as_ref()
             .is_some_and(|r| r.started)
+            || (self.consensus.committee.is_some() && (epoch_expired || observed_voting)))
             && !self.consensus.share_dag.shares().is_empty();
-        let local_mining_active = can_mine_and_seal && !seal_voting_frozen;
+        let local_mining_active =
+            can_mine_and_seal && !seal_voting_frozen && is_local_mining_active_now();
         if !self
             .config
             .rules
@@ -111,7 +181,13 @@ impl NodeState {
         // `verify_seal_shares_with_bounded_decay`; once the epoch's first share enters
         // `share_dag`, its floor stays fixed for the rest of the epoch so every share in the seal
         // uses one uniform weight scale.
-        let active_min_q8 = if self.consensus.share_dag.shares().is_empty() {
+        let active_min_q8 = if let Some((saved_min, _)) =
+            self.load_epoch_admission_floor(self.consensus.active_epoch)
+        {
+            // A restart must keep the floor this epoch already froze. Decaying again from an
+            // empty DAG lets the restarted node mine a heavier share than its peers will credit.
+            saved_min.min(bounded_epoch_q8)
+        } else if self.consensus.share_dag.shares().is_empty() {
             let prop_time = self.next_proposed_seal_time();
             let round = self
                 .consensus
@@ -148,6 +224,9 @@ impl NodeState {
             self.consensus
                 .share_dag
                 .set_min_difficulty_q8(active_min_q8);
+        }
+        if !self.consensus.share_dag.shares().is_empty() {
+            self.persist_epoch_admission_floor();
         }
         let weight_base_q8 = self.consensus.share_dag.weight_base_q8;
         self.consensus.bg_ponc_pool.sync_epoch(

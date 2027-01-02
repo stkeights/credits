@@ -265,9 +265,30 @@ fn committee_or_mesh_targets_keeps_fallback_below_supermajority_and_routes_direc
         "valid signed PeerEndpointRecord must be stored in Kademlia endpoint store"
     );
 
-    // Now connect 6 more committee members (total 7/10 == ceil(2/3 * 10)).
+    // Connect 6 more committee members (total 7/10 == 70% < 85% weight threshold):
+    // must STILL retain epidemic relay fallback until >= 85% active committee weight is direct.
     let mut comm_socks = vec![comm0_sock];
     for (i, comm_id) in comm_identities.iter().enumerate().take(7).skip(1) {
+        let sock = distinct_ula_sock(1 + i as u32);
+        comm_socks.push(sock);
+        node.peers.sessions.insert(
+            sock,
+            synthetic_established_peer(comm_id.address(), 1 + i as u32, true, now),
+        );
+    }
+    node.sync_committee_transport_priority();
+    assert!(
+        !node.has_direct_committee_supermajority(),
+        "7/10 equal-weight committee sessions (70%) must stay below the 85% direct weight cutoff"
+    );
+    let targets_70 = node.committee_or_mesh_targets(None);
+    assert!(
+        targets_70.iter().any(|s| relay_socks.contains(s)),
+        "must retain epidemic relay fallback while direct committee weight < 85%"
+    );
+
+    // Connect 2 more committee members (total 9/10 == 90% >= 85% direct committee weight).
+    for (i, comm_id) in comm_identities.iter().enumerate().take(9).skip(7) {
         let sock = distinct_ula_sock(1 + i as u32);
         comm_socks.push(sock);
         node.peers.sessions.insert(
@@ -279,13 +300,13 @@ fn committee_or_mesh_targets_keeps_fallback_below_supermajority_and_routes_direc
 
     assert!(
         node.has_direct_committee_supermajority(),
-        "7/10 committee sessions satisfies ceil(2/3 * 10) direct supermajority"
+        "9/10 equal-weight committee sessions (90%) satisfies >= 85% direct committee weight cutoff"
     );
     let targets_super = node.committee_or_mesh_targets(None);
-    assert_eq!(targets_super.len(), 7);
+    assert_eq!(targets_super.len(), 9);
     assert!(
         targets_super.iter().all(|s| comm_socks.contains(s)),
-        "once >= 2/3 committee direct mesh is connected, route strictly to committee peers"
+        "once >= 85% committee direct weight is connected, route strictly to committee peers"
     );
     assert!(
         !targets_super.iter().any(|s| relay_socks.contains(s)),

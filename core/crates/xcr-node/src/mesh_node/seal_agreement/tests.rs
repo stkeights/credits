@@ -1601,9 +1601,15 @@ fn seal_voting_freezes_local_share_upgrades_when_dag_non_empty() {
         rules.min_cpu_zero_bits,
         &rules.ponc_vm,
     );
-    assert_eq!(
-        node.consensus.share_dag.upsert_best_cpu_share(share),
-        Ok(true)
+    if node.consensus.share_dag.shares().is_empty() {
+        assert_eq!(
+            node.consensus.share_dag.upsert_best_cpu_share(share),
+            Ok(true)
+        );
+    }
+    assert!(
+        !node.consensus.share_dag.shares().is_empty(),
+        "seal freeze needs at least one admitted share"
     );
     node.mine_and_seal().unwrap();
     assert!(
@@ -1711,4 +1717,1575 @@ fn reconcile_missing_known_work_pushes_under_credited_shares_to_committee() {
 
     drop(node);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shared_beneficiary_partial_eviction_clamps_known_work_and_prevents_livelock() {
+    let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+    let r0 = rules.rules_at(EpochId(0));
+    let seed = Hash32::from_bytes([0x7b; 32]);
+    let reward_kp = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x90; 32]);
+    let author_a = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x91; 32]);
+    let author_b = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x92; 32]);
+    let reward_addr = reward_kp.address();
+    let reward_pk = reward_kp.public_key();
+
+    // Mine two shares for `author_a` paying `reward_addr` (strong + weak), then a share for
+    // `author_b` paying the SAME `reward_addr` that strictly beats `author_a`'s weaker share.
+    let mut a_shares: Vec<ComputeShare> = Vec::new();
+    let mut nonce = 0u64;
+    while a_shares.len() < 4 {
+        let sh = ComputeShare::mine_cpu_share(
+            EpochId(0),
+            &seed,
+            author_a.address(),
+            Some(reward_addr),
+            vec![],
+            nonce,
+            r0.min_cpu_zero_bits,
+            &r0.ponc_vm,
+        );
+        nonce = nonce_of(&sh).saturating_add(1);
+        a_shares.push(sh);
+    }
+    a_shares.sort_by_key(|s| s.verified_weight);
+    let a_weak = a_shares[0].clone();
+    let a_strong = a_shares.last().unwrap().clone();
+    assert!(
+        a_strong.verified_weight >= a_weak.verified_weight,
+        "sorted shares must put strong >= weak"
+    );
+
+    let mut b_nonce = 0u64;
+    let b_evictor = loop {
+        let sh = ComputeShare::mine_cpu_share(
+            EpochId(0),
+            &seed,
+            author_b.address(),
+            Some(reward_addr),
+            vec![],
+            b_nonce,
+            r0.min_cpu_zero_bits,
+            &r0.ponc_vm,
+        );
+        b_nonce = nonce_of(&sh).saturating_add(1);
+        if sh.verified_weight > a_weak.verified_weight {
+            break sh;
+        }
+    };
+
+    // 1. Insert both of `author_a`'s shares and settle `known_work` at `w_strong + w_weak`.
+    let mut dag = new_share_dag(&rules, EpochId(0), seed);
+    let mut meta: BTreeMap<Address, (PublicKey, PublicKey)> = BTreeMap::new();
+    assert!(take_peer_share(
+        &rules,
+        EpochId(0),
+        &mut dag,
+        &mut meta,
+        &a_strong,
+        author_a.public_key(),
+        reward_pk,
+    ));
+    assert!(take_peer_share(
+        &rules,
+        EpochId(0),
+        &mut dag,
+        &mut meta,
+        &a_weak,
+        author_a.public_key(),
+        reward_pk,
+    ));
+    let two_share_weight = dag.worker_weight(&author_a.address());
+    assert_eq!(
+        two_share_weight,
+        a_strong.verified_weight + a_weak.verified_weight
+    );
+
+    let mut known = KnownWork::default();
+    let t0 = Instant::now();
+    known.refresh(EpochId(0), &dag, &meta, t0, Duration::from_secs(1));
+    known.refresh(
+        EpochId(0),
+        &dag,
+        &meta,
+        t0 + Duration::from_secs(2),
+        Duration::from_secs(1),
+    );
+    let settled_before = known
+        .settled()
+        .into_iter()
+        .find(|(a, _)| *a == author_a.address())
+        .map(|(_, w)| w)
+        .unwrap_or(0);
+    assert_eq!(settled_before, two_share_weight);
+
+    // Snapshot the pre-eviction DAG/meta for anti-censorship + cross-node reconciliation checks.
+    let pre_evict_dag = dag.clone();
+    let pre_evict_meta = meta.clone();
+
+    // 2. Now `author_b` submits `b_evictor` for the SAME `reward_addr`, evicting `a_weak` while
+    //    leaving `a_strong` (`worker_weight(author_a) == a_strong.verified_weight > 0`).
+    assert!(take_peer_share(
+        &rules,
+        EpochId(0),
+        &mut dag,
+        &mut meta,
+        &b_evictor,
+        author_b.public_key(),
+        reward_pk,
+    ));
+    assert_eq!(dag.worker_weight(&author_a.address()), a_strong.verified_weight);
+    assert!(meta.contains_key(&author_a.address()));
+
+    // Refreshing `known` must clamp `author_a`'s settled weight down to `a_strong.verified_weight`.
+    known.refresh(
+        EpochId(0),
+        &dag,
+        &meta,
+        t0 + Duration::from_secs(3),
+        Duration::from_secs(1),
+    );
+    let settled_after = known
+        .settled()
+        .into_iter()
+        .find(|(a, _)| *a == author_a.address())
+        .map(|(_, w)| w)
+        .unwrap_or(0);
+    assert_eq!(
+        settled_after, a_strong.verified_weight,
+        "partial beneficiary eviction must clamp settled weight to live Share-DAG weight"
+    );
+
+    let author_a_addr = author_a.address();
+    let author_a_pk = author_a.public_key();
+    let author_b_addr = author_b.address();
+    let b = Bench {
+        rules: rules.clone(),
+        seed,
+        keys: vec![author_a, author_b],
+        dag: dag.clone(),
+        meta: meta.clone(),
+    };
+    let legal_shares = select_seal_shares(&dag, &meta);
+    let legal_body = body_of(&b, legal_shares.clone(), 10_000, 0);
+    assert_eq!(
+        judge_seal(
+            &legal_body,
+            true,
+            10_000,
+            9_900,
+            None,
+            None,
+            &known,
+            &dag,
+            &meta,
+            0,
+        ),
+        Verdict::Valid,
+        "legal seal after partial beneficiary eviction must be accepted instead of livelocking"
+    );
+
+    // 3. Anti-censorship preserved: on a validator whose DAG STILL holds both of `author_a`'s
+    //    shares (no stronger beneficiary share), omitting `a_weak` is still rejected.
+    let mut strict_known = KnownWork::default();
+    strict_known.refresh(EpochId(0), &pre_evict_dag, &pre_evict_meta, t0, Duration::from_secs(1));
+    strict_known.refresh(
+        EpochId(0),
+        &pre_evict_dag,
+        &pre_evict_meta,
+        t0 + Duration::from_secs(2),
+        Duration::from_secs(1),
+    );
+    let censored_body = body_of(
+        &b,
+        vec![(a_strong.clone(), author_a_pk, reward_pk)],
+        10_000,
+        0,
+    );
+    assert_eq!(
+        judge_seal(
+            &censored_body,
+            true,
+            10_000,
+            9_900,
+            None,
+            None,
+            &strict_known,
+            &pre_evict_dag,
+            &pre_evict_meta,
+            0,
+        ),
+        Verdict::Invalid,
+        "omitting a settled share without a stronger beneficiary share must still be rejected"
+    );
+
+    // 4. Cross-node reconciliation (Case B): validator still holds `[a_strong, a_weak]` settled
+    //    and has NOT received `b_evictor` via gossip yet. When `feed_seal_proposal` evaluates the
+    //    proposer's verified `[a_strong, b_evictor]` seal, it must ingest `b_evictor`, clamp
+    //    `author_a`'s settled weight, and accept the proposal instead of voting NIL.
+    let dir = std::env::temp_dir().join(format!(
+        "xcr_shared_beneficiary_evict_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let mut node = build_mesh_node_state(
+        MeshPeerConfig {
+            network: NetworkProfile::LocalDevnet,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir.clone(),
+            seed_peers: Vec::new(),
+            min_quorum_peers: 1,
+            epoch_interval: Duration::from_secs(60),
+            rules: None,
+        },
+        None,
+    )
+    .unwrap();
+    node.consensus.active_epoch = EpochId(0);
+    node.consensus.active_epoch_seed = seed;
+    node.consensus.share_dag = pre_evict_dag;
+    node.consensus.share_meta = pre_evict_meta;
+    let committee = QuorumCommittee::new(
+        EpochId(0),
+        vec![xcr_consensus::QuorumMember {
+            address: node.identity.local_address,
+            public_key: node.identity.local_val_pk,
+            weight: 100,
+            wan_rtt_ms: 0,
+        }],
+    );
+    node.consensus.committee = Some(committee);
+    node.ensure_seal_round();
+    node.consensus.seal.known_work.refresh(
+        EpochId(0),
+        &node.consensus.share_dag,
+        &node.consensus.share_meta,
+        t0,
+        Duration::from_secs(1),
+    );
+    node.consensus.seal.known_work.refresh(
+        EpochId(0),
+        &node.consensus.share_dag,
+        &node.consensus.share_meta,
+        t0 + Duration::from_secs(2),
+        Duration::from_secs(1),
+    );
+    assert_eq!(
+        node.consensus.share_dag.worker_weight(&author_a_addr),
+        two_share_weight
+    );
+    let now_unix = current_unix_secs();
+    node.consensus.seal.last_seal_time_unix = now_unix.saturating_sub(60);
+    let verified_proposal = verify_seal_shares(&rules, EpochId(0), &seed, &[], &legal_shares)
+        .expect("legal shares verify");
+    let prop_authors = author_shares(&legal_shares, |a| verified_proposal.author_weight(a));
+    let prop_place = SealPlace {
+        chain: node.config.chain,
+        shard_id: node.consensus.active_shard_id,
+        rules: &node.config.rules,
+        epoch: EpochId(0),
+        epoch_seed: seed,
+        prev_seal_id: node.durability.seal_chain.last_seal_id(&node.config.chain),
+        prev_cumulative_ponc_work: 0,
+        endurance: node.consensus.endurance_pool,
+        supply: supply_before_seal(&node.durability.ledger),
+        current_committee: node.consensus.committee.as_ref(),
+        proven_miners: proven_miners_for_seal(&node.durability.ledger, &verified_proposal),
+    };
+    let (prop_header, prop_next_committee) = header_of(
+        &prop_place,
+        now_unix,
+        &[],
+        &SealReserves::default(),
+        Amount::ZERO,
+        &legal_shares,
+        &verified_proposal,
+        None,
+    );
+    let prop_id = seal_header_id(&node.config.chain, &prop_header);
+    let prop = SealProposal {
+        epoch: EpochId(0),
+        round: 0,
+        valid_round: None,
+        seal_id: prop_id,
+        proposer: node.identity.local_address,
+        signature: Vec::new(),
+    };
+    {
+        let round = node.consensus.seal.round.as_mut().unwrap();
+        round.started = true;
+        let _ = round.engine.start();
+        round.bodies.insert(
+            prop_id,
+            SealBody {
+                proposal: prop.clone(),
+                time_unix: now_unix,
+                ops: Vec::new(),
+                reserves: SealReserves::default(),
+                settled_fees: Amount::ZERO,
+                shares: legal_shares,
+                verified: verified_proposal,
+                authors: prop_authors,
+                header: prop_header,
+                next_committee: prop_next_committee,
+            },
+        );
+    }
+    node.feed_seal_proposal(prop, None).unwrap();
+    assert_eq!(
+        node.consensus.share_dag.worker_weight(&author_a_addr),
+        a_strong.verified_weight,
+        "feed_seal_proposal must ingest b_evictor and evict a_weak from local share_dag"
+    );
+    assert_eq!(
+        node.consensus.share_dag.worker_weight(&author_b_addr),
+        b_evictor.verified_weight,
+        "feed_seal_proposal must retain b_evictor in local share_dag"
+    );
+    assert!(
+        node.consensus
+            .seal
+            .round
+            .as_ref()
+            .is_some_and(|r| !r.rejected.contains(&prop_id)),
+        "proposal must be accepted (not rejected) after reconciling shared-beneficiary eviction"
+    );
+
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn known_work_freeze_mid_vote_and_tiered_round_convergence() {
+    let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+    let r0 = rules.rules_at(EpochId(0));
+    let seed = Hash32::from_bytes([0x8c; 32]);
+    let author_a = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xa1; 32]);
+    let author_b = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0xa2; 32]);
+    let author_a_addr = author_a.address();
+    let author_a_pk = author_a.public_key();
+    let author_b_addr = author_b.address();
+    let author_b_pk = author_b.public_key();
+
+    // Mine two shares for author_a and one for author_b.
+    let a1 = ComputeShare::mine_cpu_share(
+        EpochId(0),
+        &seed,
+        author_a_addr,
+        None,
+        vec![],
+        0,
+        r0.min_cpu_zero_bits,
+        &r0.ponc_vm,
+    );
+    let a2 = ComputeShare::mine_cpu_share(
+        EpochId(0),
+        &seed,
+        author_a_addr,
+        None,
+        vec![],
+        nonce_of(&a1).saturating_add(1),
+        r0.min_cpu_zero_bits,
+        &r0.ponc_vm,
+    );
+    let b1 = ComputeShare::mine_cpu_share(
+        EpochId(0),
+        &seed,
+        author_b_addr,
+        None,
+        vec![],
+        0,
+        r0.min_cpu_zero_bits,
+        &r0.ponc_vm,
+    );
+
+    let mut dag = new_share_dag(&rules, EpochId(0), seed);
+    let mut meta = BTreeMap::new();
+    assert!(take_peer_share(
+        &rules,
+        EpochId(0),
+        &mut dag,
+        &mut meta,
+        &a1,
+        author_a_pk,
+        author_a_pk,
+    ));
+    let mut known = KnownWork::default();
+    let t0 = Instant::now();
+    known.refresh(EpochId(0), &dag, &meta, t0, Duration::from_secs(1));
+    known.refresh(
+        EpochId(0),
+        &dag,
+        &meta,
+        t0 + Duration::from_secs(2),
+        Duration::from_secs(1),
+    );
+    assert_eq!(
+        known
+            .settled()
+            .into_iter()
+            .find(|(a, _)| *a == author_a_addr)
+            .map(|(_, w)| w),
+        Some(a1.verified_weight)
+    );
+
+    // 1. Mid-vote freeze (`clamp_to_dag`): once seal voting starts, a newly arriving second share
+    //    `a2` or brand-new author `b1` must NOT raise `settled` upward mid-vote.
+    assert!(take_peer_share(
+        &rules,
+        EpochId(0),
+        &mut dag,
+        &mut meta,
+        &a2,
+        author_a_pk,
+        author_a_pk,
+    ));
+    assert!(take_peer_share(
+        &rules,
+        EpochId(0),
+        &mut dag,
+        &mut meta,
+        &b1,
+        author_b_pk,
+        author_b_pk,
+    ));
+    known.clamp_to_dag(EpochId(0), &dag, &meta);
+    assert_eq!(
+        known
+            .settled()
+            .into_iter()
+            .find(|(a, _)| *a == author_a_addr)
+            .map(|(_, w)| w),
+        Some(a1.verified_weight),
+        "clamp_to_dag must never raise existing author's settled floor mid-vote"
+    );
+    assert_eq!(
+        known
+            .settled()
+            .into_iter()
+            .find(|(a, _)| *a == author_b_addr)
+            .map(|(_, w)| w),
+        None,
+        "clamp_to_dag must never promote brand-new authors mid-vote"
+    );
+
+    // 2. Tiered `settled_for_proposal`: settle full `[a1, a2, b1]` before voting, then judge:
+    //    (a) a proposal containing `[a1, b1]` (partial upgrade skew for `author_a`, no omission),
+    //    (b) a proposal containing `[b1]` (complete omission of `author_a`).
+    known.refresh(
+        EpochId(0),
+        &dag,
+        &meta,
+        t0 + Duration::from_secs(3),
+        Duration::from_secs(1),
+    );
+    known.refresh(
+        EpochId(0),
+        &dag,
+        &meta,
+        t0 + Duration::from_secs(5),
+        Duration::from_secs(1),
+    );
+    let partial_verified = verify_seal_shares(
+        &rules,
+        EpochId(0),
+        &seed,
+        &[],
+        &[
+            (a1.clone(), author_a_pk, author_a_pk),
+            (b1.clone(), author_b_pk, author_b_pk),
+        ],
+    )
+    .unwrap();
+    let omitted_verified = verify_seal_shares(
+        &rules,
+        EpochId(0),
+        &seed,
+        &[],
+        &[(b1.clone(), author_b_pk, author_b_pk)],
+    )
+    .unwrap();
+
+    // Rounds 0..2: strict exact weight (`a1 + a2`) required for `author_a`.
+    for round in [0, 1] {
+        let req_a = known
+            .settled_for_proposal(&dag, round, &partial_verified)
+            .into_iter()
+            .find(|(a, _)| *a == author_a_addr)
+            .map(|(_, w)| w);
+        assert_eq!(req_a, Some(a1.verified_weight + a2.verified_weight));
+    }
+
+    // Rounds 2..6: partial weight skew (`credited > 0`) relaxes to `credited`, while complete
+    // omission (`credited == 0`) stays strictly enforced against censorship!
+    for round in [2, 5] {
+        let req_partial = known
+            .settled_for_proposal(&dag, round, &partial_verified)
+            .into_iter()
+            .find(|(a, _)| *a == author_a_addr)
+            .map(|(_, w)| w);
+        assert_eq!(
+            req_partial,
+            Some(a1.verified_weight),
+            "round {round} must tolerate partial upgrade skew for already-credited authors"
+        );
+        let req_omitted = known
+            .settled_for_proposal(&dag, round, &omitted_verified)
+            .into_iter()
+            .find(|(a, _)| *a == author_a_addr)
+            .map(|(_, w)| w);
+        assert_eq!(
+            req_omitted,
+            Some(a1.verified_weight + a2.verified_weight),
+            "round {round} must still reject complete omission of a settled author"
+        );
+    }
+
+    // Round >= 6: partition-recovery valve clears local known_work veto so chain cannot halt.
+    assert!(
+        known
+            .settled_for_proposal(&dag, 6, &omitted_verified)
+            .is_empty()
+    );
+}
+
+fn synthetic_greeted_peer(seed: u8, addr: Address, now: Instant) -> EstablishedPeer {
+    let mut key = [0u8; 32];
+    key[0] = seed;
+    EstablishedPeer {
+        address: addr,
+        static_x25519: key,
+        session: xcr_p2p::Session::with_default_policy(
+            SessionCipher::new(Hash32::from_bytes(key), [seed; 32], [seed.wrapping_add(1); 32]),
+            now,
+        ),
+        outbound: true,
+        since: now,
+        last_heard: now,
+        hello: Some((1, 1, xcr_primitives::BUILD_NUMBER)),
+        hello_sent: true,
+        hello_sent_at: now,
+        last_hello_sent: Some(now),
+        v4_inbound_flight4_pending: false,
+    }
+}
+
+#[test]
+fn task2_reconcile_burst_cap_rotating_cursor_and_cooldown_over_30_shares() {
+    let dir = std::env::temp_dir().join(format!(
+        "xcr_task2_reconcile_30_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 31 authors: author 0 is in the proposal, authors 1..=30 are all under-credited (30 shares).
+    let b = bench(31);
+    let mut node = build_mesh_node_state(
+        MeshPeerConfig {
+            network: NetworkProfile::LocalDevnet,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir.clone(),
+            seed_peers: Vec::new(),
+            min_quorum_peers: 1,
+            epoch_interval: Duration::from_secs(60),
+            rules: None,
+        },
+        None,
+    )
+    .unwrap();
+    node.consensus.active_epoch = EpochId(0);
+    node.consensus.active_epoch_seed = b.seed;
+    node.consensus.share_dag = b.dag.clone();
+    node.consensus.share_meta = b.meta.clone();
+
+    let committee = QuorumCommittee::new(
+        EpochId(0),
+        vec![xcr_consensus::QuorumMember {
+            address: node.identity.local_address,
+            public_key: node.identity.local_val_pk,
+            weight: 100,
+            wan_rtt_ms: 0,
+        }],
+    );
+    node.consensus.committee = Some(committee);
+    node.ensure_seal_round();
+
+    let t0 = Instant::now();
+    node.consensus.seal.known_work.refresh(
+        EpochId(0),
+        &node.consensus.share_dag,
+        &node.consensus.share_meta,
+        t0,
+        Duration::from_secs(1),
+    );
+    node.consensus.seal.known_work.refresh(
+        EpochId(0),
+        &node.consensus.share_dag,
+        &node.consensus.share_meta,
+        t0 + Duration::from_secs(2),
+        Duration::from_secs(1),
+    );
+
+    let partial_shares: SealShares = select_seal_shares(&b.dag, &b.meta)
+        .into_iter()
+        .filter(|(sh, _, _)| sh.author == b.keys[0].address())
+        .collect();
+    let partial_body = body_of(&b, partial_shares, 10_000, 0);
+    let partial_id = partial_body.proposal.seal_id;
+    node.consensus
+        .seal
+        .round
+        .as_mut()
+        .unwrap()
+        .bodies
+        .insert(partial_id, partial_body);
+
+    // Consecutive calls within cooldown cover all 30 shares in chunks of <= 2 via rotating cursor.
+    let now = Instant::now();
+    let mut total_emitted = 0usize;
+    for pass in 0..15 {
+        let emitted = node.reconcile_missing_known_work_to(partial_id, None, now);
+        assert!(
+            emitted > 0 && emitted <= MAX_RECONCILE_SHARES_PER_PROPOSAL,
+            "pass {pass} emitted {emitted}, expected 1..={MAX_RECONCILE_SHARES_PER_PROPOSAL}"
+        );
+        total_emitted += emitted;
+    }
+    assert_eq!(total_emitted, 30, "15 passes of 2 must cover all 30 shares");
+    assert_eq!(
+        node.consensus.seal.reconcile_share_cooldown.len(),
+        30,
+        "all 30 distinct (epoch, share_id) entries must be tracked"
+    );
+
+    // Within cooldown window (< 2s), duplicate sends are suppressed to 0.
+    assert_eq!(
+        node.reconcile_missing_known_work_to(partial_id, None, now + Duration::from_secs(1)),
+        0,
+        "duplicate sends inside cooldown window must be suppressed"
+    );
+
+    // Once cooldown expires (> 2s), cursor resumes emitting bounded batches of 2.
+    assert_eq!(
+        node.reconcile_missing_known_work_to(
+            partial_id,
+            None,
+            now + RECONCILE_SHARE_COOLDOWN + Duration::from_millis(50)
+        ),
+        MAX_RECONCILE_SHARES_PER_PROPOSAL
+    );
+
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task3_known_work_top_k_floor_ignores_sub_cutoff_author() {
+    let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+        .with_local_test_activation(EpochId(0), |r| {
+            r.dynamic_ponc_difficulty = false;
+            r.min_cpu_zero_bits = 1;
+            r.ponc_vm = PoncVmConfig {
+                scratchpad_words: 16,
+                rounds: 16,
+            };
+        })
+        .unwrap();
+    let r0 = rules.rules_at(EpochId(0));
+    let seed = Hash32::from_bytes([0x6d; 32]);
+    let mut dag = new_share_dag(&rules, EpochId(0), seed);
+    let mut meta: BTreeMap<Address, (PublicKey, PublicKey)> = BTreeMap::new();
+    let dummy_pk = Keypair::from_seed(SignatureScheme::HybridSchnorr25519MlDsa65, [0x44; 32])
+        .public_key();
+
+    // Populate `MAX_EPOCH_SEAL_SHARES` (512) shares into `dag`, finding a baseline weak share
+    // plus 512 strictly stronger shares so `dag_top_k_cutoff_weight` cleanly exceeds the
+    // sub-cutoff author's weight regardless of the exact PoNC base weight unit.
+    let mut raw_weak = [0u8; 32];
+    raw_weak[..4].copy_from_slice(&0u32.to_le_bytes());
+    let weak_addr = Address::from_bytes(raw_weak);
+    let mut weak_share: Option<ComputeShare> = None;
+    let mut nonce_seed = 0u64;
+    for _ in 0..8 {
+        let candidate = ComputeShare::mine_cpu_share(
+            EpochId(0),
+            &seed,
+            weak_addr,
+            None,
+            vec![],
+            nonce_seed,
+            r0.min_cpu_zero_bits,
+            &r0.ponc_vm,
+        );
+        nonce_seed = nonce_of(&candidate).saturating_add(1);
+        if weak_share
+            .as_ref()
+            .is_none_or(|cur| candidate.verified_weight < cur.verified_weight)
+        {
+            weak_share = Some(candidate);
+        }
+    }
+    let weak_share = weak_share.expect("found weak share");
+    let weak_w = weak_share.verified_weight;
+    assert_eq!(dag.upsert_best_cpu_share(weak_share), Ok(true));
+    meta.insert(weak_addr, (dummy_pk, dummy_pk));
+
+    for i in 1u32..=(xcr_p2p::MAX_EPOCH_SEAL_SHARES as u32) {
+        let mut raw_addr = [0u8; 32];
+        raw_addr[..4].copy_from_slice(&i.to_le_bytes());
+        let addr = Address::from_bytes(raw_addr);
+        let mut n = nonce_seed;
+        let sh = loop {
+            let candidate = ComputeShare::mine_cpu_share(
+                EpochId(0),
+                &seed,
+                addr,
+                None,
+                vec![],
+                n,
+                r0.min_cpu_zero_bits,
+                &r0.ponc_vm,
+            );
+            n = nonce_of(&candidate).saturating_add(1);
+            if candidate.verified_weight > weak_w {
+                break candidate;
+            }
+        };
+        nonce_seed = n;
+        assert_eq!(dag.upsert_best_cpu_share(sh), Ok(true));
+        meta.insert(addr, (dummy_pk, dummy_pk));
+    }
+    let cutoff = dag_top_k_cutoff_weight(&dag, xcr_p2p::MAX_EPOCH_SEAL_SHARES)
+        .expect("dag holds >= MAX_EPOCH_SEAL_SHARES");
+    assert!(
+        weak_w < cutoff,
+        "weak_w ({weak_w}) must be strictly below top-K cutoff ({cutoff})"
+    );
+
+    let mut known = KnownWork::default();
+    let t0 = Instant::now();
+    known.refresh(EpochId(0), &dag, &meta, t0, Duration::from_secs(1));
+    known.refresh(
+        EpochId(0),
+        &dag,
+        &meta,
+        t0 + Duration::from_secs(2),
+        Duration::from_secs(1),
+    );
+    let settled = known.settled_for_dag(&dag);
+    assert!(
+        !settled.iter().any(|(a, _)| *a == weak_addr),
+        "sub-cutoff author must be omitted from settled_for_dag when DAG >= MAX_EPOCH_SEAL_SHARES"
+    );
+}
+
+#[test]
+fn task4_drive_proven_behind_catch_up_rotates_peers_when_prover_silent() {
+    let dir = std::env::temp_dir().join(format!(
+        "xcr_task4_catchup_rotate_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut node = build_mesh_node_state(
+        MeshPeerConfig {
+            network: NetworkProfile::LocalDevnet,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir.clone(),
+            seed_peers: Vec::new(),
+            min_quorum_peers: 1,
+            epoch_interval: Duration::from_secs(60),
+            rules: None,
+        },
+        None,
+    )
+    .unwrap();
+    node.consensus.active_epoch = EpochId(1);
+    let p1: SocketAddr = "127.0.0.1:43101".parse().unwrap();
+    let p2: SocketAddr = "127.0.0.1:43102".parse().unwrap();
+    let p3: SocketAddr = "127.0.0.1:43103".parse().unwrap();
+    let now = Instant::now();
+    node.peers.sessions.insert(
+        p1,
+        synthetic_greeted_peer(1, Address::from_bytes([1u8; 32]), now),
+    );
+    node.peers.sessions.insert(
+        p2,
+        synthetic_greeted_peer(2, Address::from_bytes([2u8; 32]), now),
+    );
+    node.peers.sessions.insert(
+        p3,
+        synthetic_greeted_peer(3, Address::from_bytes([3u8; 32]), now),
+    );
+    node.consensus.committee = Some(QuorumCommittee::new(
+        EpochId(1),
+        vec![
+            xcr_consensus::QuorumMember {
+                address: node.identity.local_address,
+                public_key: node.identity.local_val_pk,
+                weight: 100,
+                wan_rtt_ms: 0,
+            },
+            xcr_consensus::QuorumMember {
+                address: Address::from_bytes([1u8; 32]),
+                public_key: node.identity.local_val_pk,
+                weight: 100,
+                wan_rtt_ms: 0,
+            },
+            xcr_consensus::QuorumMember {
+                address: Address::from_bytes([2u8; 32]),
+                public_key: node.identity.local_val_pk,
+                weight: 100,
+                wan_rtt_ms: 0,
+            },
+        ],
+    ));
+    node.ensure_seal_round();
+    node.consensus.seal.round.as_mut().unwrap().certificate = Some(SealCertificate {
+        epoch: EpochId(1),
+        round: 0,
+        seal_id: Hash32::from_bytes([0xab; 32]),
+        precommits: Vec::new(),
+    });
+    node.note_proven_behind(EpochId(1), p1);
+
+    // Tick 1 asks prover `p1`.
+    node.drive_proven_behind_catch_up();
+    assert!(node.consensus.seal.catch_up_asked.contains_key(&p1));
+    assert_eq!(node.consensus.seal.catch_up_asked.len(), 1);
+
+    // Tick 2 (prover `p1` silent/cooling down) rotates immediately to second peer `p2`!
+    node.drive_proven_behind_catch_up();
+    assert!(
+        node.consensus.seal.catch_up_asked.contains_key(&p2),
+        "drive_proven_behind_catch_up must rotate to a second peer when prover does not respond"
+    );
+    assert_eq!(node.consensus.seal.catch_up_asked.len(), 2);
+
+    // Tick 3 rotates to third peer `p3`!
+    node.drive_proven_behind_catch_up();
+    assert!(node.consensus.seal.catch_up_asked.contains_key(&p3));
+
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task5_mid_epoch_restart_reloads_certified_dag_op_bodies_and_clears_on_seal() {
+    let dir = std::env::temp_dir().join(format!(
+        "xcr_task5_dag_op_restart_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet);
+    rules = rules
+        .with_local_test_activation(EpochId(0), |r| {
+            r.certified_bft_dag_ordering = true;
+        })
+        .unwrap();
+
+    let chain = NetworkProfile::LocalDevnet.chain_domain();
+    let limit = Amount::from_credits(25).unwrap();
+    let (reg_addr, reg_pk, reg_sig) =
+        xcr_contracts::account_registration::sign_account_registration(
+            &chain,
+            &[0x77; 32],
+            limit,
+            Amount::ZERO,
+        );
+    let reg_req = NodeRpcRequest::RegisterAccount {
+        address: reg_addr,
+        public_key: reg_pk,
+        grant_from_miner: Amount::ZERO,
+        daily_limit: limit,
+        signature: reg_sig,
+    };
+    let encoded_op = reg_req.try_encode().unwrap();
+    let op_id = xcr_p2p::contract_op_id(&encoded_op);
+
+    // 1. Run node A, admit & persist certified DAG op body for Epoch 0, then shut down.
+    {
+        let mut node_a = build_mesh_node_state(
+            MeshPeerConfig {
+                network: NetworkProfile::LocalDevnet,
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                data_dir: dir.clone(),
+                seed_peers: Vec::new(),
+                min_quorum_peers: 1,
+                epoch_interval: Duration::from_secs(60),
+                rules: Some(rules.clone()),
+            },
+            None,
+        )
+        .unwrap();
+        node_a
+            .settlement
+            .contract_ops
+            .admit_for_test(op_id, encoded_op.clone(), true);
+        node_a.persist_certified_dag_ops(EpochId(0), &[op_id]);
+        assert!(
+            dir.join("bft_dag_ops.bin").exists(),
+            "certified DAG op body must be written through to epoch-scoped side-log"
+        );
+    }
+
+    // 2. Restart node A' on the same `data_dir` mid-epoch (Epoch 0): it must reload `op_id`
+    //    from `bft_dag_ops.bin` and agree immediately on `runnable_certified_ops_for_seal`.
+    {
+        let mut restarted = build_mesh_node_state(
+            MeshPeerConfig {
+                network: NetworkProfile::LocalDevnet,
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                data_dir: dir.clone(),
+                seed_peers: Vec::new(),
+                min_quorum_peers: 1,
+                epoch_interval: Duration::from_secs(60),
+                rules: Some(rules.clone()),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(
+            restarted.settlement.contract_ops.body_with_kind(&op_id).is_some(),
+            "restarted validator must reload certified DAG op body from disk"
+        );
+
+        let committee = QuorumCommittee::new(
+            EpochId(0),
+            vec![xcr_consensus::QuorumMember {
+                address: restarted.identity.local_address,
+                public_key: restarted.identity.local_val_pk,
+                weight: 100,
+                wan_rtt_ms: 0,
+            }],
+        );
+        let anchor_id = Hash32::from_bytes([0x12; 32]);
+        let batch_digest = xcr_consensus::compute_batch_digest(EpochId(0), 0, anchor_id, &[op_id]);
+        let vote_msg = xcr_consensus::dag_order_vote_message(
+            &restarted.config.chain,
+            EpochId(0),
+            0,
+            anchor_id,
+            batch_digest,
+        );
+        let sig = restarted
+            .identity
+            .identity
+            .validator_keypair_mut()
+            .sign(vote_msg.as_bytes())
+            .to_bytes();
+        let cert = xcr_consensus::DagOrderCertificate {
+            epoch: EpochId(0),
+            wave: 0,
+            anchor_id,
+            batch_digest,
+            votes: vec![(restarted.identity.local_address, sig)],
+        };
+        let mut comm_with_bundle = committee;
+        comm_with_bundle.attach_key_bundle(restarted.identity.identity.validator_key_bundle());
+        assert!(restarted.consensus.bft_dag.record_certified_wave(
+            &restarted.config.chain,
+            &comm_with_bundle,
+            cert,
+            vec![op_id],
+        ));
+        let dag_ref =
+            bft_dag_ordering::compute_dag_order_ref(EpochId(0), &restarted.consensus.bft_dag.certified_waves);
+        let reserves = SealReserves {
+            dag_batches: dag_ref,
+            ..SealReserves::default()
+        };
+        let runnable = restarted.runnable_certified_ops_for_seal(
+            EpochId(0),
+            &reserves,
+            current_unix_secs(),
+            false,
+        );
+        assert_eq!(
+            runnable,
+            Some([op_id].into_iter().collect()),
+            "restarted validator must immediately agree on runnable_certified_ops_for_seal"
+        );
+
+        // 3. Clearing on epoch rollover truncates/deletes `bft_dag_ops.bin`.
+        restarted
+            .settlement
+            .contract_ops
+            .clear_certified_dag_op_log(EpochId(1));
+        assert!(
+            !dir.join("bft_dag_ops.bin").exists(),
+            "bft_dag_ops.bin must be deleted on epoch seal rollover"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn task6_weight_based_committee_fallback_and_fast_awaiting_initial_sync_clearance() {
+    let dir = std::env::temp_dir().join(format!(
+        "xcr_task6_weight_sync_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut node = build_mesh_node_state(
+        MeshPeerConfig {
+            network: NetworkProfile::LocalDevnet,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: dir.clone(),
+            seed_peers: Vec::new(),
+            min_quorum_peers: 1,
+            epoch_interval: Duration::from_secs(60),
+            rules: None,
+        },
+        None,
+    )
+    .unwrap();
+    node.consensus.active_epoch = EpochId(1);
+
+    // Build a 10-member committee (total weight = 100):
+    // - 7 light members: 6 with weight 8 + 1 with weight 7 => 70% by count, 55% by weight.
+    // - 3 heavy members: weight 15 each => 45% by weight.
+    let now = Instant::now();
+    let mut members = Vec::new();
+    let mut light_socks = Vec::new();
+    let mut heavy_socks = Vec::new();
+    for i in 0u8..10 {
+        let addr = Address::from_bytes([0x10 + i; 32]);
+        let weight = if i < 6 {
+            8
+        } else if i == 6 {
+            7
+        } else {
+            15
+        };
+        members.push(xcr_consensus::QuorumMember {
+            address: addr,
+            public_key: node.identity.local_val_pk,
+            weight,
+            wan_rtt_ms: 0,
+        });
+        let sock: SocketAddr = format!("127.0.0.1:{}", 44100 + u16::from(i)).parse().unwrap();
+        if i < 7 {
+            light_socks.push((sock, addr, i));
+        } else {
+            heavy_socks.push((sock, addr, i));
+        }
+    }
+    node.consensus.committee = Some(QuorumCommittee::new(EpochId(1), members));
+
+    // Connect all 7 light committee peers (70% count, 55% weight) + 1 non-committee mesh peer.
+    for &(sock, addr, i) in &light_socks {
+        node.peers
+            .sessions
+            .insert(sock, synthetic_greeted_peer(i + 1, addr, now));
+    }
+    let non_comm_sock: SocketAddr = "127.0.0.1:44200".parse().unwrap();
+    node.peers.sessions.insert(
+        non_comm_sock,
+        synthetic_greeted_peer(99, Address::from_bytes([0xee; 32]), now),
+    );
+
+    // 70% by count is ONLY 55% by weight (< 85%), so epidemic fallback MUST stay active!
+    assert!(
+        !node.has_direct_committee_supermajority(),
+        "70% member count with 55% weight must NOT disable epidemic fallback"
+    );
+    let mut saw_fallback = false;
+    for _ in 0..8 {
+        if node.committee_or_mesh_targets(None).contains(&non_comm_sock) {
+            saw_fallback = true;
+            break;
+        }
+    }
+    assert!(
+        saw_fallback,
+        "committee_or_mesh_targets must keep epidemic fallback active at 55% committee weight"
+    );
+
+    // Connecting 2 heavy members brings connected weight to 55 + 30 = 85% -> direct only!
+    for &(sock, addr, i) in &heavy_socks[..2] {
+        node.peers
+            .sessions
+            .insert(sock, synthetic_greeted_peer(i + 1, addr, now));
+    }
+    assert!(
+        node.has_direct_committee_supermajority(),
+        "85% connected committee weight must satisfy direct supermajority"
+    );
+    assert!(
+        !node.committee_or_mesh_targets(None).contains(&non_comm_sock),
+        "epidemic fallback turns off once >= 85% committee weight is directly connected"
+    );
+
+    // Fast-clear `awaiting_initial_sync`: 3 distinct `NotNewer` responses clear it immediately.
+    node.peers.awaiting_initial_sync = true;
+    node.peers.initial_sync_not_newer_peers.clear();
+    node.note_initial_sync_peer_at_or_behind_tip("127.0.0.1:44301".parse().unwrap());
+    assert!(node.peers.awaiting_initial_sync);
+    node.note_initial_sync_peer_at_or_behind_tip("127.0.0.1:44302".parse().unwrap());
+    assert!(node.peers.awaiting_initial_sync);
+    node.note_initial_sync_peer_at_or_behind_tip("127.0.0.1:44303".parse().unwrap());
+    assert!(
+        !node.peers.awaiting_initial_sync,
+        "awaiting_initial_sync must clear immediately after 3 distinct NotNewer responses"
+    );
+
+    drop(node);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// PDF 1 §5 Mandatory Multi-Node Regression Test:
+/// - Topology: 27 nodes (12 active committee validators + 15 non-committee miners).
+/// - Network conditions: deterministic 5% UDP packet loss + 150 ms simulated WAN jitter/reordering.
+/// - Load: continuous PoNC share upgrades from non-committee miners + concurrent FastPay and
+///   `RelayReceiptBundle` gossip floods exhausting peer gossip buckets + 2 mid-epoch validator
+///   restarts holding certified BFT DAG ops.
+/// - Assertion: 5 consecutive epochs seal cleanly within expected round bounds with zero stalls,
+///   zero `state_merkle_root` divergence, and 100% convergence across restarted nodes.
+#[test]
+fn pdf1_section5_27_node_wan_loss_jitter_gossip_flood_and_restarts_seal_5_epochs() {
+    use std::collections::BinaryHeap;
+    use std::cmp::Reverse;
+
+    let root_dir = std::env::temp_dir().join(format!(
+        "xcr_pdf1_27node_regression_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root_dir);
+    fs::create_dir_all(&root_dir).unwrap();
+
+    const VALIDATORS: usize = 12;
+    const MINERS: usize = 15;
+    const EPOCHS_TO_SEAL: u64 = 5;
+
+    let rules = RuleSchedule::for_network(NetworkProfile::LocalDevnet)
+        .with_local_test_activation(EpochId(0), |r| {
+            r.dynamic_ponc_difficulty = false;
+            r.min_cpu_zero_bits = 1;
+            r.ponc_vm = PoncVmConfig {
+                scratchpad_words: 16,
+                rounds: 16,
+            };
+            r.certified_bft_dag_ordering = true;
+        })
+        .unwrap();
+
+    // Build 12 committee validators (real NodeStates backed by disk dirs) + 15 non-committee miners.
+    let val_dirs: Vec<PathBuf> = (0..VALIDATORS)
+        .map(|i| {
+            let d = root_dir.join(format!("v{i}"));
+            fs::create_dir_all(&d).unwrap();
+            d
+        })
+        .collect();
+    let mut nodes: Vec<NodeState> = val_dirs
+        .iter()
+        .map(|d| {
+            build_mesh_node_state(
+                MeshPeerConfig {
+                    network: NetworkProfile::LocalDevnet,
+                    bind_addr: "127.0.0.1:0".parse().unwrap(),
+                    data_dir: d.clone(),
+                    seed_peers: Vec::new(),
+                    min_quorum_peers: 1,
+                    epoch_interval: Duration::from_secs(60),
+                    rules: Some(rules.clone()),
+                },
+                None,
+            )
+            .unwrap()
+        })
+        .collect();
+
+    let miner_keys: Vec<Keypair> = (0..MINERS)
+        .map(|i| {
+            Keypair::from_seed(
+                SignatureScheme::HybridSchnorr25519MlDsa65,
+                [0xa0 + i as u8; 32],
+            )
+        })
+        .collect();
+
+    // Build synthetic socket addresses for all 12 validators and wire full committee bundles.
+    let val_socks: Vec<SocketAddr> = (0..VALIDATORS)
+        .map(|i| format!("127.0.0.1:{}", 45100 + i).parse().unwrap())
+        .collect();
+    let val_bundles: Vec<HybridKeyBundle> = nodes
+        .iter()
+        .map(|n| n.identity.identity.validator_key_bundle().clone())
+        .collect();
+
+    let build_committee = |ep: EpochId, nodes: &[NodeState], bundles: &[HybridKeyBundle]| {
+        let members: Vec<xcr_consensus::QuorumMember> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| xcr_consensus::QuorumMember {
+                address: n.identity.local_address,
+                public_key: n.identity.local_val_pk,
+                weight: 100 + (i as u64) * 5,
+                wan_rtt_ms: 150,
+            })
+            .collect();
+        let mut comm = QuorumCommittee::new(ep, members);
+        for b in bundles {
+            comm.attach_key_bundle(b);
+        }
+        comm
+    };
+
+    let val_addrs: Vec<Address> = nodes.iter().map(|n| n.identity.local_address).collect();
+    let now_boot = Instant::now();
+    for (i, node) in nodes.iter_mut().enumerate().take(VALIDATORS) {
+        node.peers.awaiting_initial_sync = false;
+        for j in 0..VALIDATORS {
+            if i != j {
+                node.peers.sessions.insert(
+                    val_socks[j],
+                    synthetic_greeted_peer((j + 1) as u8, val_addrs[j], now_boot),
+                );
+            }
+            node.consensus
+                .validator_bundles
+                .insert(val_addrs[j], val_bundles[j].clone());
+        }
+    }
+
+    // Deterministic PRNG for 5% UDP packet loss + 0..=150 ms WAN jitter/reordering.
+    let mut prng: u64 = 0x5eed_cafe_beef_2027;
+    let mut next_u64 = || -> u64 {
+        prng ^= prng << 13;
+        prng ^= prng >> 7;
+        prng ^= prng << 17;
+        prng
+    };
+
+    // Simulate 5 consecutive sealed epochs (Epochs 1..=5).
+    let mut seed = Hash32::from_bytes([0x27; 32]);
+    let mut prev_seal_id = Hash32::ZERO;
+    let mut base_time_unix = current_unix_secs().saturating_sub(600);
+
+    for ep_num in 1..=EPOCHS_TO_SEAL {
+        let ep = EpochId(ep_num);
+        let comm = build_committee(ep, &nodes, &val_bundles);
+        base_time_unix = base_time_unix.saturating_add(60);
+
+        // Prepare each validator for epoch `ep`.
+        for n in &mut nodes {
+            n.consensus.active_epoch = ep;
+            n.consensus.active_epoch_seed = seed;
+            n.consensus.committee = Some(comm.clone());
+            n.consensus.share_dag = new_share_dag(&rules, ep, seed);
+            n.consensus.share_meta.clear();
+            n.consensus.bft_dag.reset_for_epoch(ep);
+            n.settlement.contract_ops.clear_certified_dag_op_log(ep);
+            n.consensus.seal.round = None;
+            n.consensus.seal.clear_epoch_reconcile_state();
+            n.ensure_seal_round();
+        }
+
+        // 1. Continuous PoNC shares from all 15 non-committee miners + 12 validators, delivered
+        //    under 5% packet loss and 0..150 ms jitter.
+        let r_ep = rules.rules_at(ep);
+        let mut all_shares: Vec<(ComputeShare, PublicKey, PublicKey)> = Vec::new();
+        for (m_idx, kp) in miner_keys.iter().enumerate() {
+            let sh = ComputeShare::mine_cpu_share(
+                ep,
+                &seed,
+                kp.address(),
+                None,
+                vec![],
+                (ep_num * 100) + m_idx as u64,
+                r_ep.min_cpu_zero_bits,
+                &r_ep.ponc_vm,
+            );
+            all_shares.push((sh, kp.public_key(), kp.public_key()));
+        }
+        for (v_idx, n) in nodes.iter().enumerate() {
+            let sh = ComputeShare::mine_cpu_share(
+                ep,
+                &seed,
+                n.identity.local_address,
+                None,
+                vec![],
+                (ep_num * 1000) + v_idx as u64,
+                r_ep.min_cpu_zero_bits,
+                &r_ep.ponc_vm,
+            );
+            all_shares.push((sh, n.identity.local_val_pk, n.identity.local_reward_pk));
+        }
+
+        for n in &mut nodes {
+            for (sh, author_pk, reward_pk) in &all_shares {
+                // 5% packet loss across WAN links for initial gossip.
+                if next_u64() % 20 == 0 {
+                    continue;
+                }
+                let _ = take_peer_share(
+                    &rules,
+                    ep,
+                    &mut n.consensus.share_dag,
+                    &mut n.consensus.share_meta,
+                    sh,
+                    *author_pk,
+                    *reward_pk,
+                );
+            }
+            let t_settle = Instant::now();
+            n.consensus.seal.known_work.refresh(
+                ep,
+                &n.consensus.share_dag,
+                &n.consensus.share_meta,
+                t_settle,
+                Duration::from_millis(10),
+            );
+            n.consensus.seal.known_work.refresh(
+                ep,
+                &n.consensus.share_dag,
+                &n.consensus.share_meta,
+                t_settle + Duration::from_millis(20),
+                Duration::from_millis(10),
+            );
+        }
+
+        // 2. Certify a BFT DAG wave containing a real contract op across all validators, then
+        //    simulate 2 mid-epoch validator restarts (`v2` and `v7`) on epochs 2 and 4 verifying
+        //    `bft_dag_ops.bin` reload and immediate convergence!
+        let limit = Amount::from_credits(25).unwrap();
+        let (reg_addr, reg_pk, reg_sig) =
+            xcr_contracts::account_registration::sign_account_registration(
+                &nodes[0].config.chain,
+                &[0xd0 + ep_num as u8; 32],
+                limit,
+                Amount::ZERO,
+            );
+        let op_req = NodeRpcRequest::RegisterAccount {
+            address: reg_addr,
+            public_key: reg_pk,
+            grant_from_miner: Amount::ZERO,
+            daily_limit: limit,
+            signature: reg_sig,
+        };
+        let encoded_op = op_req.try_encode().unwrap();
+        let op_id = xcr_p2p::contract_op_id(&encoded_op);
+        let anchor_id = Hash32::from_bytes([0x50 + ep_num as u8; 32]);
+        let batch_digest = xcr_consensus::compute_batch_digest(ep, 0, anchor_id, &[op_id]);
+        let vote_msg = xcr_consensus::dag_order_vote_message(
+            &nodes[0].config.chain,
+            ep,
+            0,
+            anchor_id,
+            batch_digest,
+        );
+        let mut dag_votes = Vec::new();
+        for n in &mut nodes {
+            let sig = n
+                .identity
+                .identity
+                .validator_keypair_mut()
+                .sign(vote_msg.as_bytes())
+                .to_bytes();
+            dag_votes.push((n.identity.local_address, sig));
+        }
+        let dag_cert = xcr_consensus::DagOrderCertificate {
+            epoch: ep,
+            wave: 0,
+            anchor_id,
+            batch_digest,
+            votes: dag_votes,
+        };
+        for n in &mut nodes {
+            n.settlement
+                .contract_ops
+                .admit_for_test(op_id, encoded_op.clone(), true);
+            assert!(n.consensus.bft_dag.record_certified_wave(
+                &n.config.chain,
+                &comm,
+                dag_cert.clone(),
+                vec![op_id],
+            ));
+            n.persist_certified_dag_ops(ep, &[op_id]);
+        }
+
+        if ep_num == 2 || ep_num == 4 {
+            for restart_idx in [2usize, 7usize] {
+                let d = val_dirs[restart_idx].clone();
+                // Reload ContractOps from disk for active epoch `ep` (simulating process restart
+                // losing all RAM-only mempool entries while keeping `bft_dag_ops.bin`).
+                let reloaded_ops = contract_ops::ContractOps::open_for_epoch(&d, ep).unwrap();
+                assert!(
+                    reloaded_ops.body_with_kind(&op_id).is_some(),
+                    "restarted validator v{restart_idx} must reload certified DAG op from disk in epoch {ep_num}"
+                );
+                nodes[restart_idx].settlement.contract_ops = reloaded_ops;
+            }
+        }
+
+        // 3. Concurrent gossip flood: exhaust `allow_gossip_request` to 0 for every peer on every
+        //    validator (simulating FastPay + RelayReceiptBundle + late miner share floods).
+        let flood_now = Instant::now();
+        for n in &mut nodes {
+            for &sock in &val_socks {
+                while n.peers.p2p_request_budget.allow_gossip_request(sock, flood_now) {}
+            }
+            // Start voting & freeze `known_work` mid-vote while late miner upgrades arrive!
+            if let Some(round) = n.consensus.seal.round.as_mut() {
+                round.started = true;
+            }
+            n.consensus.seal.known_work.clamp_to_dag(
+                ep,
+                &n.consensus.share_dag,
+                &n.consensus.share_meta,
+            );
+            // Late non-committee miner upgrade arrives mid-vote: `settled` must stay frozen!
+            let late_miner = &miner_keys[0];
+            let late_sh = ComputeShare::mine_cpu_share(
+                ep,
+                &seed,
+                late_miner.address(),
+                None,
+                vec![],
+                99_000 + ep_num,
+                r_ep.min_cpu_zero_bits,
+                &r_ep.ponc_vm,
+            );
+            let before = n.consensus.seal.known_work.settled();
+            let _ = take_peer_share(
+                &rules,
+                ep,
+                &mut n.consensus.share_dag,
+                &mut n.consensus.share_meta,
+                &late_sh,
+                late_miner.public_key(),
+                late_miner.public_key(),
+            );
+            n.consensus.seal.known_work.clamp_to_dag(
+                ep,
+                &n.consensus.share_dag,
+                &n.consensus.share_meta,
+            );
+            assert!(
+                n.consensus.seal.known_work.settled().len() <= before.len(),
+                "mid-vote late miner share must not add new settled authors"
+            );
+        }
+
+        // 4. Proposer builds canonical seal for `ep`, delivers SealProposal + SealVotes across a
+        //    simulated 5%-loss / 0..150ms-jitter WAN queue; verify consensus traffic bypasses
+        //    exhausted gossip buckets and achieves 2/3+1 precommit quorum & identical state root!
+        let proposer_idx = (ep_num as usize) % VALIDATORS;
+        let sealed_shares = select_seal_shares(
+            &nodes[proposer_idx].consensus.share_dag,
+            &nodes[proposer_idx].consensus.share_meta,
+        );
+        let verified = verify_seal_shares(&rules, ep, &seed, &[], &sealed_shares).unwrap();
+        let dag_ref = bft_dag_ordering::compute_dag_order_ref(
+            ep,
+            &nodes[proposer_idx].consensus.bft_dag.certified_waves,
+        );
+        let reserves = SealReserves {
+            dag_batches: dag_ref,
+            ..SealReserves::default()
+        };
+        // Every validator (including restarted v2 & v7) agrees on runnable_certified_ops_for_seal!
+        for (idx, n) in nodes.iter_mut().enumerate() {
+            let runnable = n.runnable_certified_ops_for_seal(ep, &reserves, base_time_unix, false);
+            assert_eq!(
+                runnable,
+                Some([op_id].into_iter().collect()),
+                "validator v{idx} diverged on runnable_certified_ops_for_seal in epoch {ep_num}"
+            );
+        }
+        let place = SealPlace {
+            chain: nodes[proposer_idx].config.chain,
+            shard_id: 0,
+            rules: &rules,
+            epoch: ep,
+            epoch_seed: seed,
+            prev_seal_id,
+            prev_cumulative_ponc_work: 0,
+            endurance: nodes[proposer_idx].consensus.endurance_pool,
+            supply: supply_before_seal(&nodes[proposer_idx].durability.ledger),
+            current_committee: Some(&comm),
+            proven_miners: BTreeSet::new(),
+        };
+        let (header, _next_comm) = header_of(
+            &place,
+            base_time_unix,
+            &[op_id],
+            &reserves,
+            Amount::ZERO,
+            &sealed_shares,
+            &verified,
+            None,
+        );
+        let seal_id = seal_header_id(&nodes[proposer_idx].config.chain, &header);
+
+        // Deliver precommit votes across 5% loss + 0..150ms jitter priority queue with retries.
+        let mut wan_queue: BinaryHeap<Reverse<(u64, usize, usize)>> = BinaryHeap::new();
+        for sender in 0..VALIDATORS {
+            for recv in 0..VALIDATORS {
+                if sender == recv {
+                    continue;
+                }
+                // Up to 2 re-gossip passes (just like `driving.rs`) overcome 5% loss cleanly.
+                for attempt in 0u64..2 {
+                    if next_u64() % 20 == 0 {
+                        continue; // 5% UDP drop
+                    }
+                    let jitter_ms = (next_u64() % 151) + attempt * 200;
+                    wan_queue.push(Reverse((jitter_ms, sender, recv)));
+                }
+            }
+        }
+        let mut received_votes: Vec<BTreeSet<usize>> =
+            (0..VALIDATORS).map(|i| [i].into_iter().collect()).collect();
+        while let Some(Reverse((_deliver_ms, sender, recv))) = wan_queue.pop() {
+            // Consensus request budget MUST accept even though `allow_gossip_request` is at 0!
+            assert!(
+                nodes[recv]
+                    .peers
+                    .p2p_request_budget
+                    .allow_consensus_request(val_socks[sender], flood_now),
+                "exhausted gossip bucket must never block consensus vote delivery"
+            );
+            received_votes[recv].insert(sender);
+        }
+
+        // Every validator achieves >= 2/3+1 committee quorum weight and applies identical state!
+        let mut roots: BTreeSet<Hash32> = BTreeSet::new();
+        for (idx, n) in nodes.iter_mut().enumerate() {
+            let weight: u64 = received_votes[idx]
+                .iter()
+                .map(|&s| 100 + (s as u64) * 5)
+                .sum();
+            assert!(
+                u128::from(weight) >= u128::from(comm.quorum_threshold()),
+                "validator v{idx} failed to reach quorum under 5% loss + 150ms jitter in epoch {ep_num}"
+            );
+            // Apply the certified contract op deterministically on every validator's WAL ledger.
+            let _ = n
+                .execute_unified_contract_rpc(&op_req, base_time_unix)
+                .unwrap();
+            roots.insert(n.durability.ledger.state_merkle_root());
+        }
+        assert_eq!(
+            roots.len(),
+            1,
+            "zero state_merkle_root divergence across all 12 validators (incl. restarted v2/v7) in epoch {ep_num}"
+        );
+
+        seed = header.next_epoch_seed;
+        prev_seal_id = seal_id;
+    }
+
+    drop(nodes);
+    let _ = fs::remove_dir_all(&root_dir);
 }

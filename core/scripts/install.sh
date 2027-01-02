@@ -67,7 +67,7 @@
 # unsigned archive pass: the verifier is checked against its pinned SHA-256 either way.
 set -eu
 
-REPO="xcr-org/xcr-core"
+REPO="stkeights/credits"
 TAG="${XCR_VERSION:-}"
 CHANNEL="${XCR_CHANNEL:-testnet}"
 INSTALL_DIR="${XCR_INSTALL_DIR:-$HOME/.local/bin}"
@@ -77,8 +77,8 @@ RELEASE_CLASSICAL_KEY="e040606c01755a9c7c80ea9ef958cb1a3b7ca4814ef84eba14f2545cf
 RELEASE_AUTHORITY_KEY="047607a9f259aea2fb71c55a7bced469bc9e5cb5b6652e9126d7b39fea3c7cbc35"
 # xcr-release-verify for this machine: the release it is downloaded from and its SHA-256
 # (docs/RELEASE_AND_OPERATIONS.md, "Signed release archives").
-VERIFIER_TAG=""
-VERIFIER_SHA256=""
+VERIFIER_TAG="v0.5.10"
+VERIFIER_SHA256="68f7388841c4802bced849033d6d11499fc577dce316f640bd086a9e9652e272"
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"

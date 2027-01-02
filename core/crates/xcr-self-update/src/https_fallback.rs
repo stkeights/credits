@@ -423,6 +423,50 @@ pub(super) const CURL_SAFE_HTTPS_FLAGS: [&str; 14] = [
     HTTPS_FETCH_MAX_SECS,
 ];
 
+/// Maximum explicit SSRF-validated HTTPS redirect hops followed in Rust while keeping curl
+/// itself pinned at `--max-redirs 0` (supports GitHub Release `302` -> `objects.githubusercontent.com`
+/// without ever letting curl follow unvalidated or private-IP redirects).
+const MAX_HTTPS_REDIRECT_HOPS: usize = 3;
+
+/// Parses a `301`/`302`/`303`/`307`/`308` redirect target from curl `--dump-header` output,
+/// strictly requiring an absolute `https://` URL (rejecting scheme downgrades and relative paths).
+pub(super) fn parse_https_redirect_location(headers: &str) -> Result<Option<String>, String> {
+    let mut status_code: Option<u16> = None;
+    let mut location: Option<String> = None;
+    for raw_line in headers.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("HTTP/") {
+            status_code = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok());
+            location = None;
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("location")
+        {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                location = Some(trimmed.to_owned());
+            }
+        }
+    }
+    let Some(code) = status_code else {
+        return Ok(None);
+    };
+    if !matches!(code, 301 | 302 | 303 | 307 | 308) {
+        return Ok(None);
+    }
+    let loc = location.ok_or_else(|| format!("HTTPS redirect {code} missing Location header"))?;
+    if !loc.starts_with("https://") {
+        return Err(format!(
+            "refusing non-HTTPS or relative redirect Location from HTTP {code}"
+        ));
+    }
+    Ok(Some(loc))
+}
+
 fn fetch(
     curl: &OsString,
     url: &str,
@@ -432,77 +476,135 @@ fn fetch(
     if !Path::new(curl).is_absolute() {
         return Err("refusing non-absolute curl binary path".to_owned());
     }
-    let (host, port, pinned_ip) = match pinned_ip_override {
-        Some(ip) => resolve_and_pin_public_ip_with(url, |_, p| Ok(vec![SocketAddr::new(ip, p)]))?,
-        None => resolve_and_pin_public_ip_with(url, system_dns_resolve)?,
-    };
-    let resolve_arg = format_curl_resolve_arg(&host, port, pinned_ip);
-
-    let mut command = Command::new(curl);
-    crate::trial::isolate(&mut command);
-    command
-        .args(CURL_SAFE_HTTPS_FLAGS)
-        .arg("--max-filesize")
-        .arg(max_bytes.to_string())
-        .arg("--resolve")
-        .arg(&resolve_arg)
-        .arg("--")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("could not run curl: {e}"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "curl had no stdout".to_owned())?;
-
-    // Hard streaming byte limit: stops chunked transfer-encoding responses from exhausting disk
-    // or RAM even when no `Content-Length` header is sent (`WAL Audit H-4`).
-    let hard_cap = max_bytes.saturating_add(1);
-    let mut bytes = Vec::with_capacity((max_bytes as usize).min(1024 * 1024));
-    let mut chunk = [0u8; 16 * 1024];
+    let mut current_url = url.to_owned();
     let started = Instant::now();
-    loop {
-        if started.elapsed() >= HTTPS_FETCH_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("HTTPS fallback download timed out".to_owned());
-        }
-        match stdout.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                let remaining = hard_cap.saturating_sub(bytes.len() as u64) as usize;
-                let take = n.min(remaining);
-                bytes.extend_from_slice(&chunk[..take]);
-                if bytes.len() as u64 > max_bytes {
+    for hop in 0..=MAX_HTTPS_REDIRECT_HOPS {
+        let (host, port, pinned_ip) = match pinned_ip_override {
+            Some(ip) if hop == 0 => {
+                resolve_and_pin_public_ip_with(&current_url, |_, p| {
+                    Ok(vec![SocketAddr::new(ip, p)])
+                })?
+            }
+            _ => resolve_and_pin_public_ip_with(&current_url, system_dns_resolve)?,
+        };
+        let resolve_arg = format_curl_resolve_arg(&host, port, pinned_ip);
+        let hdr_path = env::temp_dir().join(format!(
+            "xcr_https_hdr_{}_{}_{}.tmp",
+            std::process::id(),
+            hop,
+            xcr_primitives::hex_encode(&xcr_crypto::os_random_32()[..8]),
+        ));
+
+        let mut command = Command::new(curl);
+        crate::trial::isolate(&mut command);
+        command
+            .args(CURL_SAFE_HTTPS_FLAGS)
+            .arg("--dump-header")
+            .arg(&hdr_path)
+            .arg("--max-filesize")
+            .arg(max_bytes.to_string())
+            .arg("--resolve")
+            .arg(&resolve_arg)
+            .arg("--")
+            .arg(&current_url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("could not run curl: {e}"))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "curl had no stdout".to_owned())?;
+
+        // Hard streaming byte limit: stops chunked transfer-encoding responses from exhausting disk
+        // or RAM even when no `Content-Length` header is sent (`WAL Audit H-4`).
+        let hard_cap = max_bytes.saturating_add(1);
+        let mut bytes = Vec::with_capacity((max_bytes as usize).min(1024 * 1024));
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            if started.elapsed() >= HTTPS_FETCH_TIMEOUT {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_file(&hdr_path);
+                return Err("HTTPS fallback download timed out".to_owned());
+            }
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = hard_cap.saturating_sub(bytes.len() as u64) as usize;
+                    let take = n.min(remaining);
+                    bytes.extend_from_slice(&chunk[..take]);
+                    if bytes.len() as u64 > max_bytes {
+                        drop(stdout);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = fs::remove_file(&hdr_path);
+                        return Err("the download is larger than the signed binary".to_owned());
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
                     drop(stdout);
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err("the download is larger than the signed binary".to_owned());
+                    let _ = fs::remove_file(&hdr_path);
+                    return Err(format!("read HTTPS stream: {e}"));
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                drop(stdout);
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("read HTTPS stream: {e}"));
-            }
         }
+        drop(stdout);
+        let status = child
+            .wait()
+            .map_err(|e| format!("failed waiting for curl: {e}"))?;
+        let headers = fs::read_to_string(&hdr_path).unwrap_or_default();
+        let _ = fs::remove_file(&hdr_path);
+        if !status.success() {
+            return Err(format!("curl failed: {status}"));
+        }
+        if let Some(next_url) = parse_https_redirect_location(&headers)? {
+            if hop >= MAX_HTTPS_REDIRECT_HOPS {
+                return Err("HTTPS fallback exceeded maximum redirect hops".to_owned());
+            }
+            current_url = next_url;
+            continue;
+        }
+        if bytes.len() as u64 > max_bytes {
+            return Err("the download is larger than the signed binary".to_owned());
+        }
+        return Ok(bytes);
     }
-    drop(stdout);
-    let status = child
-        .wait()
-        .map_err(|e| format!("failed waiting for curl: {e}"))?;
-    if !status.success() {
-        return Err(format!("curl failed: {status}"));
+    Err("HTTPS fallback exceeded maximum redirect hops".to_owned())
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+
+    #[test]
+    fn parse_https_redirect_location_accepts_https_302_and_rejects_downgrade() {
+        let gh_302 = "HTTP/2 302 \r\nlocation: https://objects.githubusercontent.com/github-production-release-asset/foo.bin\r\ncontent-length: 0\r\n\r\n";
+        assert_eq!(
+            parse_https_redirect_location(gh_302).unwrap(),
+            Some(
+                "https://objects.githubusercontent.com/github-production-release-asset/foo.bin"
+                    .to_owned()
+            )
+        );
+        let ok_200 = "HTTP/2 200\r\ncontent-type: application/octet-stream\r\n\r\n";
+        assert_eq!(parse_https_redirect_location(ok_200).unwrap(), None);
+
+        let http_downgrade = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest\r\n\r\n";
+        assert!(
+            parse_https_redirect_location(http_downgrade).is_err(),
+            "must strictly reject http:// redirect downgrade"
+        );
+        let rel_redirect = "HTTP/1.1 302 Found\r\nLocation: /relative/path\r\n\r\n";
+        assert!(
+            parse_https_redirect_location(rel_redirect).is_err(),
+            "must strictly reject relative redirect"
+        );
     }
-    if bytes.len() as u64 > max_bytes {
-        return Err("the download is larger than the signed binary".to_owned());
-    }
-    Ok(bytes)
 }

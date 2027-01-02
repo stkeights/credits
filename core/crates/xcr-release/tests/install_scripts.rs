@@ -112,7 +112,9 @@ fn the_install_scripts_pin_the_official_release_authority() {
                     "{path}: {name} must be 64 lower-case hex"
                 );
             }
-            if official_is_pinned {
+            // `VERIFIER_SHA256_AARCH64` stays empty until a linux-aarch64 verifier asset is
+            // published (the script fails closed on ARM64 when unset).
+            if official_is_pinned && *name != "VERIFIER_SHA256_AARCH64" {
                 assert!(
                     !value.is_empty(),
                     "{path}: the release authority is pinned, so {name} must be too (docs/RELEASE_AND_OPERATIONS.md, \"Signed release archives\")"

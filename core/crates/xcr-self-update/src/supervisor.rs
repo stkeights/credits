@@ -824,14 +824,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             out1,
-            SwapOutcome::StagedForOperatorRestart {
+            SwapOutcome::RestartIntoUpdatedBinary {
                 build_number: build,
                 executable: main_exe.clone(),
             }
         );
         assert!(
-            main_sup.holds_lock(),
-            "Mainnet stays running and keeps lock until operator restart"
+            !main_sup.holds_lock(),
+            "Mainnet releases lock before exec-replace handoff when authorized swap restarts"
         );
         assert_eq!(fs::read(&main_exe).unwrap(), new_payload);
         assert_eq!(
@@ -843,14 +843,15 @@ mod tests {
             .unwrap();
         assert_eq!(
             out2,
-            SwapOutcome::AlreadyStagedOnMainnet {
-                build_number: build
+            SwapOutcome::RestartIntoUpdatedBinary {
+                build_number: build,
+                executable: main_exe.clone(),
             }
         );
         assert_eq!(
             fs::read(main_dir.join("xcr-console.exe.prev")).unwrap(),
             old_payload,
-            "duplicate Mainnet swap must never overwrite .prev"
+            "duplicate Mainnet swap before boot must never overwrite .prev"
         );
         main_sup.release_lock();
 

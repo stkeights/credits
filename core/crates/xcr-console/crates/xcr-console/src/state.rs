@@ -111,6 +111,7 @@ impl From<DashboardSnapshotAdapter<'_>> for DashboardSnapshotView {
                 pending_stealth_bits: a.pending_stealth_bits,
             }),
             log_lines: snap.log_lines.clone(),
+            outdated_notice: snap.outdated_notice.clone(),
             balance_history: snap.balance_history.clone(),
             peer_history: snap.peer_history.clone(),
             readings: snap.readings,
@@ -336,6 +337,44 @@ impl SecretInputBuf {
                     let end = self.cursor_byte;
                     let chars = self.as_str()[word_start..end].chars().count();
                     self.remove_byte_range(word_start, end, chars);
+                }
+                true
+            }
+            Key::CtrlV => {
+                let avail_bytes = self.bytes.capacity().saturating_sub(self.bytes.len());
+                if avail_bytes > 0
+                    && let Some(mut pasted) = xcr_console_sys::read_clipboard_text(avail_bytes)
+                {
+                    let mut prev_space = false;
+                    for raw_ch in pasted.chars() {
+                        let ch = match raw_ch {
+                            '\r' | '\n' | '\t' => ' ',
+                            c => c,
+                        };
+                        if ch == ' ' && prev_space {
+                            continue;
+                        }
+                        prev_space = ch == ' ';
+                        if is_unsafe_terminal_char(ch) || self.char_len >= self.max_chars {
+                            continue;
+                        }
+                        let need = ch.len_utf8();
+                        if self.bytes.len().saturating_add(need) > self.bytes.capacity() {
+                            break;
+                        }
+                        let mut tmp = [0u8; 4];
+                        let encoded = ch.encode_utf8(&mut tmp);
+                        let old_len = self.bytes.len();
+                        let pos = self.cursor_byte.min(old_len);
+                        self.bytes.resize(old_len + need, 0);
+                        self.bytes.copy_within(pos..old_len, pos + need);
+                        self.bytes[pos..pos + need].copy_from_slice(encoded.as_bytes());
+                        xcr_secrets::zeroize_bytes(&mut tmp);
+                        self.cursor_byte = pos + need;
+                        self.cursor_char += 1;
+                        self.char_len += 1;
+                    }
+                    wipe_string(&mut pasted);
                 }
                 true
             }
@@ -735,6 +774,65 @@ pub(crate) enum SecurityConfirmOp {
     SetupSilentSos,
 }
 
+pub(crate) enum ShieldVaultConfirmOp {
+    ShieldDeposit {
+        amount: String,
+    },
+    ShieldUnshield {
+        dest: String,
+        amount: String,
+    },
+    ShieldPrivateSpend {
+        to: String,
+        amount: String,
+        memo: String,
+    },
+    ShieldInnocentPayment {
+        to: String,
+        amount: String,
+        clean_set_hex: String,
+    },
+    VaultDeposit {
+        amount: String,
+        delay_hours: u64,
+    },
+    VaultWithdraw {
+        amount: String,
+        dest: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LogFilter {
+    All,
+    WarnErr,
+    Errors,
+}
+
+impl LogFilter {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::WarnErr => "Warn+Err",
+            Self::Errors => "Errors",
+        }
+    }
+
+    pub(crate) fn matches(self, line: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::WarnErr => {
+                let up = line.to_ascii_uppercase();
+                up.contains("WARN") || up.contains("ERROR") || up.contains("FAIL")
+            }
+            Self::Errors => {
+                let up = line.to_ascii_uppercase();
+                up.contains("ERROR") || up.contains("FAIL") || up.contains("PANIC")
+            }
+        }
+    }
+}
+
 pub(crate) enum ActiveModal {
     Message {
         title: String,
@@ -746,6 +844,7 @@ pub(crate) enum ActiveModal {
     },
     CommandPalette {
         selected: usize,
+        filter: String,
     },
     ReceiveModal {
         info: wallet_ops::ReceiveInfo,
@@ -753,6 +852,7 @@ pub(crate) enum ActiveModal {
     },
     NodeLogs {
         lines: Vec<String>,
+        filter: LogFilter,
     },
     NodeReadiness {
         report: xcr_console_node::ReadinessReport,
@@ -774,6 +874,10 @@ pub(crate) enum ActiveModal {
         buf: String,
         desired_handle: Option<String>,
         for_restore_words: Option<SecretInputBuf>,
+        active_profile: String,
+        active_handle: Option<String>,
+        balance_bits: Option<u128>,
+        error: Option<String>,
     },
     NewPinFirst {
         buf: SecretInputBuf,
@@ -842,6 +946,7 @@ pub(crate) enum ActiveModal {
         memo: String,
         cancel_window_secs: Option<u64>,
         available_bits: Option<u128>,
+        network: String,
         self_send_warning: bool,
         lookalike_warning: Option<String>,
         buf: String,
@@ -1003,6 +1108,13 @@ pub(crate) enum ActiveModal {
         buf: String,
         error: Option<String>,
     },
+    ShieldVaultConfirm {
+        op: ShieldVaultConfirmOp,
+        available_bits: Option<u128>,
+        network: String,
+        buf: String,
+        error: Option<String>,
+    },
     // Wave 5: Century Metal Plate (`RS(44,36)`) & Duress PIN / Silent SOS
     CenturyPlateView {
         uri: String,
@@ -1012,6 +1124,20 @@ pub(crate) enum ActiveModal {
     DuressSetPin {
         real_pin: ZeroizingPassphrase,
         buf: SecretInputBuf,
+        error: Option<String>,
+    },
+    DuressConfirmPin {
+        real_pin: ZeroizingPassphrase,
+        first_duress_pin: ZeroizingPassphrase,
+        buf: SecretInputBuf,
+        error: Option<String>,
+    },
+    ConfirmPayThisWallet {
+        current_target: Option<String>,
+        new_profile: String,
+        new_address: String,
+        pin: ZeroizingPassphrase,
+        buf: String,
         error: Option<String>,
     },
     SilentSosPin {
@@ -1066,8 +1192,11 @@ impl ActiveModal {
                 | Self::PairReceivePin { .. }
                 | Self::ShieldedViewingKeys { .. }
                 | Self::ShieldedSendMemo { .. }
+                | Self::ShieldVaultConfirm { .. }
                 | Self::CenturyPlateView { .. }
                 | Self::DuressSetPin { .. }
+                | Self::DuressConfirmPin { .. }
+                | Self::ConfirmPayThisWallet { .. }
                 | Self::SilentSosPin { .. }
                 | Self::SilentSosGuardianUri { .. }
                 | Self::SilentSosLabel { .. }
@@ -1085,6 +1214,7 @@ impl ActiveModal {
             | Self::SecurityConfirm { buf, .. }
             | Self::PairApproveWords { buf, .. }
             | Self::DuressSetPin { buf, .. }
+            | Self::DuressConfirmPin { buf, .. }
             | Self::SilentSosPin { buf, .. } => buf.clear(),
             Self::CenturyPlateView { uri, plate } => {
                 wipe_string(uri);
@@ -1150,6 +1280,15 @@ impl ActiveModal {
             | Self::SilentSosLabel { buf, .. } => wipe_string(buf),
             Self::SendCancelWindow { memo, buf, .. } | Self::SendConfirm { memo, buf, .. } => {
                 wipe_string(memo);
+                wipe_string(buf);
+            }
+            Self::ShieldVaultConfirm { op, buf, .. } => {
+                wipe_string(buf);
+                if let ShieldVaultConfirmOp::ShieldPrivateSpend { memo, .. } = op {
+                    wipe_string(memo);
+                }
+            }
+            Self::ConfirmPayThisWallet { buf, .. } => {
                 wipe_string(buf);
             }
             _ => {}

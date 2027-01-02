@@ -107,6 +107,10 @@ const DAG_REGOSSIP_INTERVAL: Duration = Duration::from_millis(200);
 const WAVE_ADVANCE_GRACE: Duration = Duration::from_millis(500);
 /// Maximum relay fanout per hop on partial/wide meshes.
 const DAG_RELAY_FANOUT: usize = 3;
+/// Maximum omitted certified DAG op bodies pushed proactively per proposal rejection pass.
+const MAX_PUSH_OMITTED_DAG_OPS_PER_PASS: usize = 2;
+/// Cooldown between proactive pushes of the same omitted certified DAG op `(epoch, op_id)`.
+const PUSH_OMITTED_DAG_OP_COOLDOWN: Duration = Duration::from_secs(2);
 
 /// Thin local [`DurableVoteJournal`] writing & `fsync`ing `<data_dir>/dag_votes.bin` BEFORE
 /// [`DagVoteSafetyGuard`] signs any DAG vertex or wave order vote.
@@ -185,6 +189,8 @@ pub(super) struct BftDagCoordinator {
     last_requested: BTreeMap<(EpochId, u64, Hash32), Instant>,
     /// Cooldown for `broadcast_certified_dag_waves` to prevent amplification on mismatch storms.
     last_certified_broadcast: Option<Instant>,
+    /// Cooldown for proactive unicast pushes of omitted certified DAG op bodies per `(epoch, op_id)`.
+    pushed_omitted_ops_cooldown: BTreeMap<(EpochId, Hash32), Instant>,
 }
 
 /// Outcome of ingesting a candidate [`DagVertex`] into [`BftDagCoordinator`], distinguishing
@@ -235,7 +241,13 @@ impl BftDagCoordinator {
             seal_dag_order: VecDeque::new(),
             last_requested: BTreeMap::new(),
             last_certified_broadcast: None,
+            pushed_omitted_ops_cooldown: BTreeMap::new(),
         })
+    }
+
+    /// Whether `op_id` is included in any certified wave for the active epoch.
+    pub(super) fn is_certified_op(&self, op_id: &Hash32) -> bool {
+        self.certified_op_set.contains(op_id)
     }
 
     /// Resets epoch-scoped DAG state when advancing to `new_epoch`.
@@ -279,6 +291,7 @@ impl BftDagCoordinator {
         self.wave_r2_quorum_since.clear();
         self.last_requested.clear();
         self.last_certified_broadcast = None;
+        self.pushed_omitted_ops_cooldown.clear();
     }
 
     /// Freezes new DAG vertex & vote authoring once seal voting opens for `self.epoch`.
@@ -1022,16 +1035,91 @@ impl NodeState {
         (0..max_fanout).map(|i| peers[(start + i) % n]).collect()
     }
 
-    /// Handles locally assembled [`DagOrderCertificate`]s: fetches any missing op bodies, and
-    /// broadcasts `BftDagOrderCommit` from the wave leader (avoiding `N` simultaneous `~17 KiB`
-    /// full-mesh broadcasts while still allowing peers to fetch on demand via `RequestBftDagBatch`
-    /// and the seal proposer to broadcast via `prepare_seal_dag_order_ref`).
+    /// Write-through persists every locally held op body referenced by `ordered_ops` into
+    /// `bft_dag_ops.bin` so a mid-epoch validator restart immediately agrees on
+    /// `runnable_certified_ops_for_seal`.
+    pub(super) fn persist_certified_dag_ops(&mut self, epoch: EpochId, ordered_ops: &[Hash32]) {
+        for &op_id in ordered_ops {
+            self.settlement
+                .contract_ops
+                .persist_certified_dag_op(epoch, op_id);
+        }
+    }
+
+    /// Proactively pushes up to [`MAX_PUSH_OMITTED_DAG_OPS_PER_PASS`] locally held bodies for
+    /// certified runnable ops that a rejected proposal omitted, unicast to `from` with cooldown.
+    pub(super) fn push_omitted_certified_dag_ops(
+        &mut self,
+        epoch: EpochId,
+        proposed_ops: &[Hash32],
+        runnable_certified: &BTreeSet<Hash32>,
+        from: Option<SocketAddr>,
+    ) -> usize {
+        let Some(peer) = from else {
+            return 0;
+        };
+        let now = Instant::now();
+        self.consensus
+            .bft_dag
+            .pushed_omitted_ops_cooldown
+            .retain(|&(ep, _), at| {
+                ep == epoch && now.saturating_duration_since(*at) < PUSH_OMITTED_DAG_OP_COOLDOWN
+            });
+        let proposed_set: BTreeSet<Hash32> = proposed_ops.iter().copied().collect();
+        let mut to_push: Vec<(Hash32, P2pMessage)> =
+            Vec::with_capacity(MAX_PUSH_OMITTED_DAG_OPS_PER_PASS);
+        for &op_id in runnable_certified {
+            if to_push.len() >= MAX_PUSH_OMITTED_DAG_OPS_PER_PASS {
+                break;
+            }
+            if proposed_set.contains(&op_id)
+                || self
+                    .consensus
+                    .bft_dag
+                    .pushed_omitted_ops_cooldown
+                    .contains_key(&(epoch, op_id))
+            {
+                continue;
+            }
+            if let Some((encoded, is_ctx)) = self.settlement.contract_ops.body_with_kind(&op_id) {
+                let msg = if is_ctx {
+                    P2pMessage::ConsensusTxOp {
+                        tx: encoded.to_vec(),
+                    }
+                } else {
+                    P2pMessage::ContractOp {
+                        encoded_rpc: encoded.to_vec(),
+                    }
+                };
+                to_push.push((op_id, msg));
+            }
+        }
+        let pushed = to_push.len();
+        for (op_id, msg) in to_push {
+            self.consensus
+                .bft_dag
+                .pushed_omitted_ops_cooldown
+                .insert((epoch, op_id), now);
+            let _ = send_encrypted(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                peer,
+                &msg,
+            );
+        }
+        pushed
+    }
+
+    /// Handles locally assembled [`DagOrderCertificate`]s: persists locally held op bodies,
+    /// fetches any missing op bodies, and broadcasts `BftDagOrderCommit` from the wave leader.
     fn handle_assembled_dag_certs(
         &mut self,
         committee: &QuorumCommittee,
         certs: Vec<CertifiedDagBatch>,
     ) {
+        let epoch = self.consensus.active_epoch;
         for (cert, ordered_ops) in certs {
+            self.persist_certified_dag_ops(epoch, &ordered_ops);
             self.request_missing_ops(&ordered_ops, None);
             let is_wave_leader =
                 xcr_consensus::wave_leader(committee, self.consensus.active_epoch_seed, cert.wave)
@@ -1091,10 +1179,10 @@ impl NodeState {
             || self.peers.wan_sync.peer.is_some()
             || !self.bft_dag_active()
             || vertex.epoch != self.consensus.active_epoch
-            || !self.peers.p2p_request_budget.allow_request(src, now)
         {
             return Ok(Flow::Continue);
         }
+        // Check committee membership and deduplication BEFORE charging the consensus bucket.
         let Some(committee) = self
             .consensus
             .committee
@@ -1104,9 +1192,19 @@ impl NodeState {
         else {
             return Ok(Flow::Continue);
         };
-        // [DA-C3 F-11]: Check committee membership BEFORE heavy PQ signature verification.
         if committee.get_member(&vertex.author).is_none() {
             self.record_peer_misbehavior(src, 2);
+            return Ok(Flow::Continue);
+        }
+        if self
+            .consensus
+            .bft_dag
+            .certified_waves
+            .contains_key(&(vertex.round / 3))
+        {
+            return Ok(Flow::Continue);
+        }
+        if !self.peers.p2p_request_budget.allow_consensus_request(src, now) {
             return Ok(Flow::Continue);
         }
         let bundles = self.receiver_bundles_for_committee_missing(&committee);
@@ -1178,7 +1276,6 @@ impl NodeState {
             || self.peers.wan_sync.peer.is_some()
             || !self.bft_dag_active()
             || vote.epoch != self.consensus.active_epoch
-            || !self.peers.p2p_request_budget.allow_request(src, now)
         {
             return Ok(Flow::Continue);
         }
@@ -1191,9 +1288,27 @@ impl NodeState {
         else {
             return Ok(Flow::Continue);
         };
-        // [DA-C3 F-11]: Check committee membership BEFORE heavy PQ signature verification.
+        // [DA-C3 F-11]: Check committee membership and dedup BEFORE charging budget or PQ verify.
         if committee.get_member(&vote.validator).is_none() {
             self.record_peer_misbehavior(src, 2);
+            return Ok(Flow::Continue);
+        }
+        let vote_key = (vote.wave, vote.anchor_id, vote.batch_digest);
+        if self
+            .consensus
+            .bft_dag
+            .certified_waves
+            .contains_key(&vote.wave)
+            || self
+                .consensus
+                .bft_dag
+                .pending_order_votes
+                .get(&vote_key)
+                .is_some_and(|v| v.contains_key(&vote.validator))
+        {
+            return Ok(Flow::Continue);
+        }
+        if !self.peers.p2p_request_budget.allow_consensus_request(src, now) {
             return Ok(Flow::Continue);
         }
         for member in committee.members_missing_key_bundles() {
@@ -1209,7 +1324,6 @@ impl NodeState {
         {
             return Ok(Flow::Continue);
         }
-        let vote_key = (vote.wave, vote.anchor_id, vote.batch_digest);
         let bucket_full = !self
             .consensus
             .bft_dag
@@ -1269,16 +1383,19 @@ impl NodeState {
                 .rules_at(cert.epoch)
                 .certified_bft_dag_ordering
             || cert.epoch != self.consensus.active_epoch
-            || !self.peers.p2p_request_budget.allow_request(src, now)
         {
             return Ok(Flow::Continue);
         }
+        // Dedup certified waves BEFORE deducting from the consensus request bucket.
         if self
             .consensus
             .bft_dag
             .certified_waves
             .contains_key(&cert.wave)
         {
+            return Ok(Flow::Continue);
+        }
+        if !self.peers.p2p_request_budget.allow_consensus_request(src, now) {
             return Ok(Flow::Continue);
         }
         let Some(mut committee) = self
@@ -1329,6 +1446,7 @@ impl NodeState {
             cert.clone(),
             ordered_ops.clone(),
         ) {
+            self.persist_certified_dag_ops(cert.epoch, &ordered_ops);
             self.request_missing_ops(&ordered_ops, Some(src));
             let targets = self.dag_relay_targets(&committee, src, None, 2);
             if !targets.is_empty() {
@@ -1366,7 +1484,7 @@ impl NodeState {
         let now = Instant::now();
         if self.consensus.standby_locked
             || !self.config.rules.rules_at(epoch).certified_bft_dag_ordering
-            || !self.peers.p2p_request_budget.allow_request(src, now)
+            || !self.peers.p2p_request_budget.allow_consensus_request(src, now)
         {
             return Ok(Flow::Continue);
         }
@@ -1401,7 +1519,7 @@ impl NodeState {
             if !self.peers.p2p_request_budget.allow_response_bytes(
                 src,
                 reply.encoded_size_hint(),
-                false,
+                true,
                 now,
             ) {
                 break;
@@ -1626,6 +1744,7 @@ impl NodeState {
             .collect();
 
         if !verify_certified_op_order(proposed_ops, &certified_ops, &runnable_certified) {
+            self.push_omitted_certified_dag_ops(epoch, proposed_ops, &runnable_certified, from);
             self.broadcast_certified_dag_waves();
             return Some(Verdict::Invalid);
         }

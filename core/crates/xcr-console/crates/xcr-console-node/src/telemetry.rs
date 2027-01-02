@@ -138,6 +138,7 @@ pub struct LiveData {
     pub via: Option<Via>,
     pub account: Option<Account>,
     pub log_lines: Vec<String>,
+    pub outdated_notice: Option<String>,
 }
 
 impl LiveData {
@@ -174,6 +175,7 @@ pub struct LiveSnapshot {
     pub via: Option<Via>,
     pub account: Option<Account>,
     pub log_lines: Vec<String>,
+    pub outdated_notice: Option<String>,
     pub balance_history: Vec<f64>,
     pub peer_history: Vec<f64>,
     pub readings: usize,
@@ -201,6 +203,7 @@ impl LiveSnapshot {
             via: None,
             account: None,
             log_lines: Vec::new(),
+            outdated_notice: None,
             balance_history: Vec::new(),
             peer_history: Vec::new(),
             readings: 0,
@@ -222,6 +225,7 @@ impl LiveSnapshot {
             via: self.via,
             account: self.account,
             log_lines: self.log_lines.clone(),
+            outdated_notice: self.outdated_notice.clone(),
             balance_history: self.balance_history.clone(),
             peer_history: self.peer_history.clone(),
             readings: self.readings,
@@ -243,6 +247,7 @@ impl LiveSnapshot {
         self.via = data.via;
         self.account = data.account;
         self.log_lines = data.log_lines;
+        self.outdated_notice = data.outdated_notice;
 
         let peer_sample = match data.net {
             Some(n) => n.peers as f64,
@@ -808,6 +813,7 @@ pub fn fetch_snapshot(layout: &Layout, address: Option<&Address>) -> LiveData {
     }
 
     let log_lines = tail_log_lines(layout, 8);
+    let outdated_notice = local_addr.and_then(outdated_notice_from_node);
 
     LiveData {
         network_name,
@@ -816,6 +822,35 @@ pub fn fetch_snapshot(layout: &Layout, address: Option<&Address>) -> LiveData {
         via,
         account,
         log_lines,
+        outdated_notice,
+    }
+}
+
+/// Asks the local node whether this build is behind a signed release or a connected peer.
+fn outdated_notice_from_node(addr: SocketAddr) -> Option<String> {
+    let Ok(NodeRpcResponse::NodeUpdateStatus(status)) = rpc_call(
+        addr,
+        &NodeRpcRequest::GetNodeUpdateStatus,
+        Duration::from_millis(800),
+    ) else {
+        return None;
+    };
+    if status.latest_seen_build <= status.current_build && status.peers_ahead_count == 0 {
+        return None;
+    }
+    if status.latest_seen_build > status.current_build {
+        Some(format!(
+            "OUT OF DATE: this build is {}; newest release is build {} ({} of {} peers ahead). Press [U] to update.",
+            status.current_build,
+            status.latest_seen_build,
+            status.peers_ahead_count,
+            status.total_peers
+        ))
+    } else {
+        Some(format!(
+            "OUT OF DATE: this build is {} ({} of {} peers on a newer build). Press [U] to update.",
+            status.current_build, status.peers_ahead_count, status.total_peers
+        ))
     }
 }
 
@@ -974,6 +1009,7 @@ mod tests {
             via: Some(Via::Local),
             account: Some(acc),
             log_lines: Vec::new(),
+            outdated_notice: None,
         };
         snap.apply(data1);
         assert_eq!(snap.session_start_bits, Some(big_bits));
@@ -997,6 +1033,7 @@ mod tests {
             via: Some(Via::Local),
             account: Some(Account::public_only(false, 0)),
             log_lines: Vec::new(),
+            outdated_notice: None,
         };
         private_data.apply_private_balances(42 * BITS_PER_CREDIT, 3 * BITS_PER_CREDIT);
         let merged = private_data.account.expect("combined private account");

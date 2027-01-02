@@ -880,6 +880,281 @@ fn build_healthz_response(
     }
 }
 
+/// Extracts a quoted JSON string field `"key":"value"` from a small flat JSON body without
+/// third-party dependencies (strictly bounded for stateless wallet gateway requests).
+fn extract_json_hex_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!(r#""{key}""#);
+    let idx = body.find(&needle)?;
+    let rest = body[idx + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+/// Decodes lowercase/uppercase hex with a hard byte ceiling.
+fn decode_hex_capped(hex: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let clean = hex.trim();
+    if clean.is_empty() || !clean.len().is_multiple_of(2) || clean.len() / 2 > max_bytes {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    let bytes = clean.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = match bytes[i] {
+            b'0'..=b'9' => bytes[i] - b'0',
+            b'a'..=b'f' => bytes[i] - b'a' + 10,
+            b'A'..=b'F' => bytes[i] - b'A' + 10,
+            _ => return None,
+        };
+        let lo = match bytes[i + 1] {
+            b'0'..=b'9' => bytes[i + 1] - b'0',
+            b'a'..=b'f' => bytes[i + 1] - b'a' + 10,
+            b'A'..=b'F' => bytes[i + 1] - b'A' + 10,
+            _ => return None,
+        };
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Some(out)
+}
+
+/// Stateless non-custodial wallet account lookup (`GET /api/wallet/account?address=...`).
+/// Verifies Merkle inclusion against the trusted-seed canonical root when available.
+fn build_wallet_account_response(
+    peers: &[ExplorerSeed],
+    raw_addr: &str,
+    cached_quorum: Option<(Hash32, usize)>,
+) -> (&'static str, String) {
+    let q = raw_addr.trim();
+    if q.len() < 6 || q.len() > 140 || !is_plain_id(q) {
+        return (
+            "400 Bad Request",
+            r#"{"found":false,"error":"invalid address parameter"}"#.to_owned(),
+        );
+    }
+    let canonical_root = cached_quorum
+        .or_else(|| {
+            let samples = sample_trusted_seeds(peers);
+            canonical_quorum_from_samples(&samples)
+        })
+        .map(|(root, _)| root);
+
+    let replies = query_peers_inspect(peers, q, Duration::from_millis(800));
+    for (_, _, resp) in replies {
+        let NodeRpcResponse::InspectResult {
+            kind: 1,
+            target_hex,
+            address,
+            balance,
+            nonce,
+            daily_limit,
+            daily_spent,
+            current_day,
+            key_record_commitment,
+            public_key,
+            last_touched_epoch,
+            epoch,
+            authenticated_root,
+            inclusion_proof_bytes,
+        } = resp
+        else {
+            continue;
+        };
+        if !is_plain_id(&target_hex) {
+            continue;
+        }
+        let merkle_verified = verify_inspect_reply_against_canonical(
+            &StateLeaf {
+                address,
+                balance,
+                nonce,
+                daily_limit,
+                daily_spent,
+                current_day,
+                key_record_commitment,
+                public_key,
+                last_touched_epoch,
+            },
+            authenticated_root,
+            &inclusion_proof_bytes,
+            canonical_root,
+        );
+        return (
+            "200 OK",
+            format!(
+                r#"{{"found":true,"address":"{}","balance_bits":"{}","balance":"{}","nonce":{},"daily_limit_bits":"{}","epoch":{},"merkle_verified":{},"state_root":"{}"}}"#,
+                json_escape(&target_hex),
+                balance.bits(),
+                balance.format_symbolic(),
+                nonce,
+                daily_limit.bits(),
+                epoch.0,
+                merkle_verified,
+                authenticated_root,
+            ),
+        );
+    }
+    let state_root_hex = canonical_root.map_or_else(String::new, |r| r.to_string());
+    (
+        "200 OK",
+        format!(
+            r#"{{"found":false,"address":"{}","balance_bits":"0","balance":"0.000000000000 XCR","nonce":0,"epoch":0,"merkle_verified":false,"state_root":"{}"}}"#,
+            json_escape(q),
+            state_root_hex,
+        ),
+    )
+}
+
+/// Stateless `@handle.xcr` resolution (`GET /api/wallet/handle?name=@alice.xcr`).
+fn build_wallet_handle_response(peers: &[ExplorerSeed], raw_name: &str) -> (&'static str, String) {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || !is_plain_id(trimmed) {
+        return (
+            "400 Bad Request",
+            r#"{"found":false,"error":"invalid handle parameter"}"#.to_owned(),
+        );
+    }
+    let req = NodeRpcRequest::ResolveHandle {
+        name: trimmed.to_owned(),
+    };
+    for peer in peers.iter().take(4) {
+        if let Ok(NodeRpcResponse::HandleResolution {
+            found,
+            normalized_name,
+            owner,
+            stealth_uri,
+            owner_since_epoch,
+        }) = rpc_call(peer.addr, &req, Duration::from_millis(800))
+        {
+            if found {
+                let payable = format!("address:{}", owner);
+                return (
+                    "200 OK",
+                    format!(
+                        r#"{{"found":true,"handle":"{}","address":"{}","stealth_uri":"{}","owner_since_epoch":{}}}"#,
+                        json_escape(&normalized_name),
+                        json_escape(&payable),
+                        json_escape(&stealth_uri),
+                        owner_since_epoch,
+                    ),
+                );
+            }
+            return (
+                "200 OK",
+                format!(
+                    r#"{{"found":false,"handle":"{}"}}"#,
+                    json_escape(trimmed)
+                ),
+            );
+        }
+    }
+    (
+        "503 Service Unavailable",
+        r#"{"found":false,"error":"no reachable peers for handle resolution"}"#.to_owned(),
+    )
+}
+
+/// Stateless submission relay for pre-signed browser WASM wallet transactions
+/// (`POST /api/wallet/submit`). Strictly allowlists ONLY client-signed transaction variants
+/// (`SubmitBulletproofFastPay`, `AnnounceStealthOutputV2`, `ClaimStealthUtxo`, `PqPoolTransact`)
+/// and NEVER holds or sees any private key.
+fn build_wallet_submit_response(peers: &[ExplorerSeed], http_body: &str) -> (&'static str, String) {
+    const MAX_WALLET_SUBMIT_BYTES: usize = 32_768;
+    let Some(hex) = extract_json_hex_field(http_body, "rpc_request_hex") else {
+        return (
+            "400 Bad Request",
+            r#"{"accepted":false,"error":"missing rpc_request_hex field"}"#.to_owned(),
+        );
+    };
+    let Some(wire) = decode_hex_capped(hex, MAX_WALLET_SUBMIT_BYTES) else {
+        return (
+            "400 Bad Request",
+            r#"{"accepted":false,"error":"invalid or oversized rpc_request_hex"}"#.to_owned(),
+        );
+    };
+    let Some(req) = NodeRpcRequest::decode(&wire) else {
+        return (
+            "400 Bad Request",
+            r#"{"accepted":false,"error":"malformed NodeRpcRequest wire payload"}"#.to_owned(),
+        );
+    };
+    let allowed = matches!(
+        req,
+        NodeRpcRequest::SubmitBulletproofFastPay { .. }
+            | NodeRpcRequest::AnnounceStealthOutputV2 { .. }
+            | NodeRpcRequest::ClaimStealthUtxo { .. }
+            | NodeRpcRequest::PqPoolTransact { .. }
+    );
+    if !allowed {
+        return (
+            "403 Forbidden",
+            r#"{"accepted":false,"error":"RPC request variant not permitted on public wallet submit gateway"}"#
+                .to_owned(),
+        );
+    }
+
+    let mut last_err: Option<String> = None;
+    for peer in peers.iter().take(4) {
+        match rpc_call(peer.addr, &req, Duration::from_millis(2_000)) {
+            Ok(NodeRpcResponse::FastPayReceipt {
+                accepted,
+                tx_id,
+                finality_latency_ms,
+                new_state_root,
+                message,
+                ..
+            }) => {
+                return (
+                    "200 OK",
+                    format!(
+                        r#"{{"accepted":{accepted},"tx_id":"{tx_id}","latency_ms":{finality_latency_ms},"state_root":"{new_state_root}","message":"{}"}}"#,
+                        json_escape(&message),
+                    ),
+                );
+            }
+            Ok(NodeRpcResponse::AckStealthAnnounce) => {
+                return (
+                    "200 OK",
+                    r#"{"accepted":true,"message":"stealth output announced"}"#.to_owned(),
+                );
+            }
+            Ok(NodeRpcResponse::StealthClaimReceipt {
+                accepted,
+                new_state_root,
+                message,
+                ..
+            }) => {
+                return (
+                    "200 OK",
+                    format!(
+                        r#"{{"accepted":{accepted},"state_root":"{new_state_root}","message":"{}"}}"#,
+                        json_escape(&message),
+                    ),
+                );
+            }
+            Ok(NodeRpcResponse::Error(msg)) => {
+                last_err = Some(msg);
+            }
+            Ok(_) => {
+                return (
+                    "200 OK",
+                    r#"{"accepted":true,"message":"submitted to peer"}"#.to_owned(),
+                );
+            }
+            Err(e) => {
+                last_err = Some(e.to_string());
+            }
+        }
+    }
+    let msg = last_err.unwrap_or_else(|| "no reachable peers".to_owned());
+    (
+        "502 Bad Gateway",
+        format!(r#"{{"accepted":false,"error":"{}"}}"#, json_escape(&msg)),
+    )
+}
+
 /// Runs the public read-only HTTP Explorer on `listener` for `network` with explicit per-peer
 /// `trusted_seed` flags (only `--seeds` endpoints are trusted for quorum verification).
 pub fn serve_explorer_with_peers(
@@ -998,10 +1273,36 @@ pub fn serve_explorer_with_peers(
                     build_checkout_status_response(&peers, &addr_str, min_amt, cached_quorum);
                 (st, "application/json; charset=utf-8", Cow::Owned(paid_json))
             }
+            ("GET", "/api/wallet/account") => {
+                let addr_q = query_param(query, "address")
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                let cached_quorum = cached_snapshot
+                    .as_ref()
+                    .filter(|s| s.fetched_at.elapsed() < Duration::from_millis(1_000))
+                    .and_then(|s| s.quorum);
+                let (st, json) = build_wallet_account_response(&peers, &addr_q, cached_quorum);
+                (st, "application/json; charset=utf-8", Cow::Owned(json))
+            }
+            ("GET", "/api/wallet/handle") => {
+                let name_q = query_param(query, "name")
+                    .map(percent_decode)
+                    .unwrap_or_default();
+                let (st, json) = build_wallet_handle_response(&peers, &name_q);
+                (st, "application/json; charset=utf-8", Cow::Owned(json))
+            }
+            ("POST", "/api/wallet/submit") => {
+                let http_body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                let (st, json) = build_wallet_submit_response(&peers, http_body);
+                (st, "application/json; charset=utf-8", Cow::Owned(json))
+            }
             ("OPTIONS", "/rpc")
             | ("OPTIONS", "/api/explorer")
             | ("OPTIONS", "/api/inspect")
-            | ("OPTIONS", "/api/checkout-status") => {
+            | ("OPTIONS", "/api/checkout-status")
+            | ("OPTIONS", "/api/wallet/account")
+            | ("OPTIONS", "/api/wallet/handle")
+            | ("OPTIONS", "/api/wallet/submit") => {
                 ("200 OK", "application/json", Cow::Borrowed(""))
             }
             ("POST", "/rpc") => {
@@ -1116,6 +1417,27 @@ const EXPLORER_HTML: &str = r#"<!DOCTYPE html>
 mod tests {
     use super::*;
     use xcr_http_kit::http_request;
+
+    #[test]
+    fn wallet_submit_gateway_enforces_strict_allowlist_and_input_validation() {
+        let shutdown_hex: String = NodeRpcRequest::ShutdownDaemon
+            .encode()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let (st_forbid, body_forbid) = build_wallet_submit_response(
+            &[],
+            &format!(r#"{{"rpc_request_hex":"{shutdown_hex}"}}"#),
+        );
+        assert_eq!(st_forbid, "403 Forbidden");
+        assert!(body_forbid.contains("not permitted"));
+
+        let (st_bad_addr, _) = build_wallet_account_response(&[], "bad", None);
+        assert_eq!(st_bad_addr, "400 Bad Request");
+
+        let (st_bad_handle, _) = build_wallet_handle_response(&[], "bad handle with spaces");
+        assert_eq!(st_bad_handle, "400 Bad Request");
+    }
 
     #[test]
     fn explorer_serves_network_only_dashboard_and_omits_device_lists() {

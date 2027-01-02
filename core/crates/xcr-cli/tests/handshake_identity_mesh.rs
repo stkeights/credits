@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 use xcr_crypto::{
     HandshakeAuth, InitiatorHandshake, PeerIdentity, handshake_network_id, os_random_32,
 };
-use xcr_node::{MeshPeerConfig, NetworkProfile, run_mesh_peer};
+use xcr_node::{MeshPeerConfig, NetworkProfile, NodeRunOptions, run_mesh_peer_with_options};
 use xcr_p2p::{
     ChannelTag, DatagramEndpoint, NodeRpcRequest, NodeRpcResponse, P2pHandshakePacket, P2pMessage,
     hello_chain_id_hash, rpc_call,
@@ -159,15 +159,21 @@ fn next_handshake_packet(
 fn a_node_gives_a_session_only_to_a_proven_hybrid_identity() {
     // Child process: run one node.
     if let Ok(dir) = env::var(ENV_NODE_DATADIR) {
-        run_mesh_peer(MeshPeerConfig {
-            network: NETWORK,
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            data_dir: PathBuf::from(dir),
-            seed_peers: Vec::new(),
-            min_quorum_peers: NETWORK.min_genesis_quorum_peers(),
-            epoch_interval: Duration::from_millis(NETWORK.epoch_interval_ms()),
-            rules: None,
-        })
+        run_mesh_peer_with_options(
+            MeshPeerConfig {
+                network: NETWORK,
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                data_dir: PathBuf::from(dir),
+                seed_peers: Vec::new(),
+                min_quorum_peers: NETWORK.min_genesis_quorum_peers(),
+                epoch_interval: Duration::from_millis(NETWORK.epoch_interval_ms()),
+                rules: None,
+            },
+            NodeRunOptions {
+                auto_cutover_to_mainnet: false,
+                ..NodeRunOptions::default()
+            },
+        )
         .expect("run node");
         return;
     }

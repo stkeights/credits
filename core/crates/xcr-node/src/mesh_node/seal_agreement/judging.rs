@@ -175,6 +175,7 @@ pub(super) fn judge_proposed_seal(
     prev_difficulty_q8: Option<u32>,
     last_seal_shares: &[(ComputeShare, PublicKey, PublicKey)],
     max_silent_intervals: u64,
+    proposal_round: u32,
     body: &SealBody,
     first_proposal: bool,
     now_unix: u64,
@@ -199,7 +200,7 @@ pub(super) fn judge_proposed_seal(
     voted_wave_ids: Option<&BTreeSet<u64>>,
     local_observed_confirm_ms: Option<u64>,
 ) -> SealJudgeOutcome {
-    let settled = known.settled();
+    let settled = known.settled_for_proposal(dag, proposal_round, &body.verified);
     let view = ValidatorView {
         now_unix,
         last_seal_time_unix,
@@ -262,12 +263,13 @@ pub(super) fn judge_seal(
         verified: &body.verified,
         authors: &body.authors,
     };
+    let settled = known.settled_for_dag(dag);
     let view = ValidatorView {
         now_unix,
         last_seal_time_unix,
         seal_time_cap_epoch_ms: seal_time_cap_epoch.map(epoch_interval_ms),
         prev_cert_mtp_unix,
-        settled_work: &known.settled(),
+        settled_work: &settled,
         dag,
         share_meta,
         unsettled_fee_bits,
@@ -302,7 +304,7 @@ pub(super) fn judge_genesis_seal(
     dag: &EpochShareDag,
     share_meta: &BTreeMap<Address, (PublicKey, PublicKey)>,
 ) -> Verdict {
-    let settled = known.settled();
+    let settled = known.settled_for_dag(dag);
     xcr_epoch_kernel::node_consensus_rules::judge_genesis_seal_pure_with_window(
         network,
         btc_genesis_unlock_unix,

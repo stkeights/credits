@@ -507,6 +507,7 @@ pub enum Key {
     CtrlQ,
     CtrlR,
     CtrlU,
+    CtrlV,
     CtrlW,
     PasteStart,
     PasteEnd,
@@ -1169,9 +1170,119 @@ pub fn format_osc52_clipboard(text: &str) -> String {
     format!("\x1b]52;c;{b64}\x07")
 }
 
+/// Returns `true` when Virtual Terminal ANSI output sequences are supported on stdout.
+/// Always `true` on Unix; on Windows reflects whether `ENABLE_VIRTUAL_TERMINAL_PROCESSING`
+/// succeeded on the active console output handle (false on legacy pre-VT `conhost.exe`).
+pub fn vt_output_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        win::vt_output_enabled()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+#[cfg(unix)]
+fn unix_set_clipboard(text: &str) -> bool {
+    use std::process::{Command, Stdio};
+    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else {
+        &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ]
+    };
+    for (bin, args) in candidates {
+        let Ok(mut child) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take()
+            && stdin.write_all(text.as_bytes()).is_ok()
+        {
+            drop(stdin);
+            if child.wait().is_ok_and(|s| s.success()) {
+                return true;
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    false
+}
+
+#[cfg(unix)]
+fn unix_get_clipboard(max_bytes: usize) -> Option<String> {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbpaste", &[])]
+    } else {
+        &[
+            ("wl-paste", &["-n"]),
+            ("xclip", &["-selection", "clipboard", "-o"]),
+            ("xsel", &["--clipboard", "--output"]),
+        ]
+    };
+    for (bin, args) in candidates {
+        let Ok(mut child) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(stdout) = child.stdout.take() {
+            let mut buf = Vec::with_capacity(max_bytes.min(4096));
+            let _ = stdout.take(max_bytes as u64).read_to_end(&mut buf);
+            let ok = child.wait().is_ok_and(|s| s.success());
+            if ok && !buf.is_empty() {
+                if let Ok(s) = String::from_utf8(buf) {
+                    return Some(s);
+                }
+            }
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    None
+}
+
+/// Reads plain text from the OS clipboard, strictly capped at `max_bytes`.
+pub fn read_clipboard_text(max_bytes: usize) -> Option<String> {
+    if max_bytes == 0 {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        win::get_clipboard_text(max_bytes)
+    }
+    #[cfg(unix)]
+    {
+        unix_get_clipboard(max_bytes)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        None
+    }
+}
+
 /// Copies a non-secret public string (such as a receive address, short code, or viewing key) to
-/// the clipboard using native OS clipboard (Win32 on Windows) and/or OSC-52 terminal escape.
-/// Never panics and always sanitizes control/escape characters before copying.
+/// the clipboard using native OS clipboard (Win32 on Windows; `pbcopy`/`wl-copy`/`xclip`/`xsel`
+/// on Unix) and/or OSC-52 terminal escape. Never panics and always sanitizes control/escape
+/// characters before copying.
 pub fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
     let clean = sanitize_terminal_text(text);
     if clean.is_empty() {
@@ -1179,7 +1290,9 @@ pub fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
     }
     #[cfg(windows)]
     let os_ok = win::set_clipboard_text(&clean);
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    let os_ok = unix_set_clipboard(&clean);
+    #[cfg(not(any(windows, unix)))]
     let os_ok = false;
     let mut osc_ok = false;
     if io::stdout().is_terminal() {
@@ -1193,7 +1306,7 @@ pub fn copy_to_clipboard(text: &str) -> Result<&'static str, String> {
     match (os_ok, osc_ok) {
         (true, true) => Ok("Copied to system clipboard & terminal (OSC-52)"),
         (true, false) => Ok("Copied to system clipboard"),
-        (false, true) => Ok("Sent to terminal clipboard (OSC-52)"),
+        (false, true) => Ok("Sent via terminal OSC-52 only (install wl-copy/xclip/pbcopy for OS clipboard)"),
         (false, false) => Err("Clipboard unavailable in non-interactive session.".to_owned()),
     }
 }

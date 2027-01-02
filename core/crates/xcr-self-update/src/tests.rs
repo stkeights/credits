@@ -715,7 +715,9 @@ fn staged_executable_rolls_back_to_the_previous_bytes_after_two_failed_boots() {
 
 #[test]
 fn mainnet_self_update_stages_without_exec_replace() {
-    assert!(!exec_replaces_after_staged_release(NetworkProfile::Mainnet));
+    // Verified Tier 2 releases that pass all 5 `MaySwapBinary` gates auto-restart cleanly across
+    // all networks (operators wanting stage-only use `--auto-update=stage` or `off`).
+    assert!(exec_replaces_after_staged_release(NetworkProfile::Mainnet));
     assert!(exec_replaces_after_staged_release(
         NetworkProfile::LocalDevnet
     ));
@@ -732,21 +734,11 @@ fn mainnet_self_update_stages_without_exec_replace() {
     let dir = env::temp_dir().join(format!("xcr_mainnet_stage_policy_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    assert!(!mainnet_build_already_staged(
-        NetworkProfile::Mainnet,
-        &dir,
-        9
-    ));
     fs::write(dir.join(super::BOOT_GUARD_FILE), staged).unwrap();
-    assert!(mainnet_build_already_staged(
-        NetworkProfile::Mainnet,
-        &dir,
-        9
-    ));
     assert!(!mainnet_build_already_staged(
         NetworkProfile::Mainnet,
         &dir,
-        8
+        9
     ));
     assert!(!mainnet_build_already_staged(
         NetworkProfile::LocalDevnet,
@@ -760,6 +752,39 @@ fn mainnet_self_update_stages_without_exec_replace() {
     ));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn staging_second_unbooted_build_preserves_original_prev_rollback_image() {
+    let dir = env::temp_dir().join(format!(
+        "xcr_preserve_prev_unbooted_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("node.exe");
+    let build_10 = b"BUILD-10-KNOWN-GOOD";
+    let build_11 = b"BUILD-11-UNBOOTED";
+    let build_12 = b"BUILD-12-NEWER";
+    fs::write(&exe, build_10).unwrap();
+
+    // First swap stages build 11 (`attempts=0`), backing up known-good build 10 to `.prev`.
+    super::binary_swap::install_staged_executable_for_test(&exe, build_11, &dir, 11).unwrap();
+    let prev_path = super::binary_swap::prev_exe_for(&super::binary_swap::canonical_node_exe(&exe));
+    assert_eq!(fs::read(&prev_path).unwrap(), build_10);
+    assert_eq!(fs::read(&exe).unwrap(), build_11);
+
+    // Second swap before build 11 ever booted (`attempts=0` still in guard) stages build 12
+    // while PRESERVING known-good build 10 in `.prev` and `update_boot_prev.sha256`!
+    super::binary_swap::install_staged_executable_for_test(&exe, build_12, &dir, 12).unwrap();
+    assert_eq!(
+        fs::read(&prev_path).unwrap(),
+        build_10,
+        "staging build 12 before build 11 booted must never overwrite known-good build 10 .prev"
+    );
+    assert_eq!(fs::read(&exe).unwrap(), build_12);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = xcr_crypto::sha256(bytes);
     let mut out = String::with_capacity(64);

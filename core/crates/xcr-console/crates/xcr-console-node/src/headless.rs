@@ -23,10 +23,13 @@ use xcr_consensus::{
     VerifiableGenesisBeacon,
 };
 use xcr_node::{
-    AutoUpdateMode, DEFAULT_MAX_HOT_ACCOUNTS, MeshPeerConfig, NodeRunOptions, NodeShutdownReason,
-    auto_cutover_to_mainnet_enabled, current_ponc_miner_threads, execute_local_self_check,
-    is_gpu_zk_boost_enabled, run_mesh_peer_with_options, run_node_daemon, set_gpu_zk_boost_enabled,
-    set_node_auto_update_mode, set_ponc_miner_threads, should_cutover_to_mainnet,
+    AutoUpdateMode, DEFAULT_MAX_HOT_ACCOUNTS, MeshPeerConfig, MiningSchedule, NodeRunOptions,
+    NodeShutdownReason, auto_cutover_to_mainnet_enabled, current_local_mining_schedule,
+    current_ponc_miner_threads, execute_local_self_check, format_utc_offset,
+    is_gpu_zk_boost_enabled, is_local_mining_enabled, local_utc_offset_minutes,
+    run_mesh_peer_with_options, run_node_daemon, set_gpu_zk_boost_enabled,
+    set_local_mining_enabled, set_local_mining_schedule, set_node_auto_update_mode,
+    set_ponc_miner_threads, should_cutover_to_mainnet,
 };
 use xcr_primitives::Amount;
 use xcr_wire_protocol::update_abi::{
@@ -353,6 +356,20 @@ fn configure_runtime_inner(
         }
     }
 
+    if let Ok(env_val_only) = env::var("XCR_VALIDATE_ONLY")
+        && matches!(
+            env_val_only.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    {
+        set_local_mining_enabled(false);
+    }
+    if let Ok(env_sched) = env::var("XCR_MINE_SCHEDULE")
+        && !env_sched.trim().is_empty()
+        && let Ok(sched) = MiningSchedule::parse(&env_sched)
+    {
+        set_local_mining_schedule(Some(sched));
+    }
     if let Ok(env_threads) = env::var("XCR_MINER_THREADS")
         && let Ok(parsed_t) = env_threads.trim().parse::<usize>()
     {
@@ -360,15 +377,36 @@ fn configure_runtime_inner(
     }
     let threads = current_ponc_miner_threads();
     let threads_str = threads.to_string();
-    emit_headless_stderr(
-        "info",
-        "PoNC",
-        &format!(
-            "Active CPU compute threads: {threads} (proportional difficulty-weighted Share-DAG)"
-        ),
-        &[("threads", &threads_str)],
-    );
-    if is_gpu_zk_boost_enabled()
+    if !is_local_mining_enabled() {
+        emit_headless_stderr(
+            "info",
+            "PoNC",
+            "Mode: validate-only (0% mining CPU, 0W GPU; full P2P validation, relay, and RPC active)",
+            &[("mode", "validate-only")],
+        );
+    } else if let Some(sched) = current_local_mining_schedule() {
+        let range = sched.format_range();
+        let tz = format_utc_offset(local_utc_offset_minutes());
+        emit_headless_stderr(
+            "info",
+            "PoNC",
+            &format!(
+                "Scheduled mining active: {range} ({tz}; {threads} CPU threads in window, validate-only outside window)"
+            ),
+            &[("threads", &threads_str), ("schedule", &range), ("tz", &tz)],
+        );
+    } else {
+        emit_headless_stderr(
+            "info",
+            "PoNC",
+            &format!(
+                "Active CPU compute threads: {threads} (proportional difficulty-weighted Share-DAG)"
+            ),
+            &[("threads", &threads_str)],
+        );
+    }
+    if is_local_mining_enabled()
+        && is_gpu_zk_boost_enabled()
         && let Some(gpu_name) = start_opencl_gpu_worker()
     {
         emit_headless_stderr(
@@ -589,6 +627,8 @@ struct ParsedPeerArgs {
     epoch_ms: u64,
     threads: Option<usize>,
     disable_gpu: bool,
+    validate_only: bool,
+    mine_schedule: Option<MiningSchedule>,
     stay_on_testnet: bool,
     auto_update_mode: Option<AutoUpdateMode>,
 }
@@ -612,6 +652,8 @@ fn parse_peer_args(args: &[String]) -> Result<ParsedPeerArgs, String> {
     let mut explicit_epoch_ms: Option<u64> = None;
     let mut threads: Option<usize> = None;
     let mut disable_gpu = false;
+    let mut validate_only = false;
+    let mut mine_schedule: Option<MiningSchedule> = None;
     let mut stay_on_testnet = false;
     let mut auto_update_mode: Option<AutoUpdateMode> = None;
 
@@ -713,6 +755,19 @@ fn parse_peer_args(args: &[String]) -> Result<ParsedPeerArgs, String> {
                 disable_gpu = true;
                 i += 1;
             }
+            "--validate-only" | "--no-mine" => {
+                validate_only = true;
+                i += 1;
+            }
+            "--mine-schedule" if i + 1 < args.len() => {
+                mine_schedule = Some(MiningSchedule::parse(&args[i + 1])?);
+                i += 2;
+            }
+            arg if arg.starts_with("--mine-schedule=") => {
+                let val = arg.trim_start_matches("--mine-schedule=");
+                mine_schedule = Some(MiningSchedule::parse(val)?);
+                i += 1;
+            }
             "--auto-update" if i + 1 < args.len() => {
                 auto_update_mode = Some(AutoUpdateMode::parse(&args[i + 1]).ok_or_else(|| {
                     format!(
@@ -780,6 +835,8 @@ fn parse_peer_args(args: &[String]) -> Result<ParsedPeerArgs, String> {
         epoch_ms,
         threads,
         disable_gpu,
+        validate_only,
+        mine_schedule,
         stay_on_testnet,
         auto_update_mode,
     })
@@ -817,6 +874,8 @@ Options:
   --seed <host:port>             Additional bootstrap seed peer (repeatable)
   --threads <N>                  CPU PoNC compute worker threads
   --no-gpu                       Disable OpenCL GPU ZK boost worker
+  --validate-only, --no-mine     Run as a low-CPU validator/relay node (0% mining CPU, 0W GPU)
+  --mine-schedule <HH:MM-HH:MM>  Daily local-time mining window (validate-only outside window)
   --auto-update <mode>           Self-update mode: canary | eager | locked-in | stage | off
   --min-quorum-peers <N>         (devnet only) Minimum quorum peer count
   --epoch-ms <ms>                (devnet only) Consensus epoch interval in ms
@@ -941,6 +1000,13 @@ pub fn run_peer_with_stop_flag(args: &[String], stop: Arc<AtomicBool>) -> ExitCo
     }
     if parsed.disable_gpu {
         set_gpu_zk_boost_enabled(false);
+    }
+    if parsed.validate_only {
+        set_local_mining_enabled(false);
+        set_local_mining_schedule(None);
+    } else if let Some(sched) = parsed.mine_schedule {
+        set_local_mining_enabled(true);
+        set_local_mining_schedule(Some(sched));
     }
 
     let _log_rotator = start_log_rotation_monitor_from_env_or_path(None);
@@ -1279,7 +1345,37 @@ mod tests {
         );
         assert_eq!(parsed.threads, Some(2));
         assert!(parsed.disable_gpu);
+        assert!(!parsed.validate_only);
+        assert_eq!(parsed.mine_schedule, None);
         assert_eq!(parsed.auto_update_mode, Some(AutoUpdateMode::Canary));
+    }
+
+    #[test]
+    fn peer_flags_parse_validate_only_and_mine_schedule() {
+        let to_vec = |slice: &[&str]| slice.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        let val_only = parse_peer_args(&to_vec(&["--mainnet", "--validate-only"]))
+            .expect("parse --validate-only");
+        assert!(val_only.validate_only);
+
+        let no_mine =
+            parse_peer_args(&to_vec(&["--mainnet", "--no-mine"])).expect("parse --no-mine");
+        assert!(no_mine.validate_only);
+
+        let scheduled = parse_peer_args(&to_vec(&["--mainnet", "--mine-schedule", "22:00-07:00"]))
+            .expect("parse --mine-schedule");
+        assert_eq!(scheduled.mine_schedule, Some(MiningSchedule::OVERNIGHT));
+
+        let scheduled_eq =
+            parse_peer_args(&to_vec(&["--mainnet", "--mine-schedule=09:00-17:30"]))
+                .expect("parse --mine-schedule=");
+        assert_eq!(
+            scheduled_eq.mine_schedule,
+            Some(MiningSchedule::new(9 * 60, 17 * 60 + 30).unwrap())
+        );
+
+        assert!(parse_peer_args(&to_vec(&["--mainnet", "--mine-schedule=25:00-07:00"])).is_err());
+        assert!(parse_peer_args(&to_vec(&["--mainnet", "--mine-schedule=09:00-09:00"])).is_err());
     }
 
     #[test]

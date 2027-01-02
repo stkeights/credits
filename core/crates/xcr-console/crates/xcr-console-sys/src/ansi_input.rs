@@ -109,6 +109,10 @@ fn parse_stream(bytes: &[u8], flush: bool, in_paste: &mut bool, out: &mut EventR
                 out.push_back(Event::Key(Key::CtrlU));
                 i += 1;
             }
+            0x16 if !*in_paste => {
+                out.push_back(Event::Key(Key::CtrlV));
+                i += 1;
+            }
             0x17 if !*in_paste => {
                 out.push_back(Event::Key(Key::CtrlW));
                 i += 1;

@@ -47,13 +47,27 @@ impl NodeState {
     /// node's part in the committee's vote on the active epoch's seal.
     pub(in crate::mesh_node) fn drive_seal(&mut self) -> io::Result<()> {
         let now = Instant::now();
-        self.consensus.seal.known_work.refresh(
-            self.consensus.active_epoch,
-            &self.consensus.share_dag,
-            &self.consensus.share_meta,
-            now,
-            known_work_grace(self.config.cfg.epoch_interval),
-        );
+        let voting_started = self
+            .consensus
+            .seal
+            .round
+            .as_ref()
+            .is_some_and(|r| r.started);
+        if voting_started {
+            self.consensus.seal.known_work.clamp_to_dag(
+                self.consensus.active_epoch,
+                &self.consensus.share_dag,
+                &self.consensus.share_meta,
+            );
+        } else {
+            self.consensus.seal.known_work.refresh(
+                self.consensus.active_epoch,
+                &self.consensus.share_dag,
+                &self.consensus.share_meta,
+                now,
+                known_work_grace(self.config.cfg.epoch_interval),
+            );
+        }
         if self.consensus.active_epoch == EpochId(0) && self.consensus.committee.is_none() {
             return self.try_genesis_seal();
         }
@@ -107,6 +121,7 @@ impl NodeState {
                 }
             };
             self.run_seal_actions(actions, None)?;
+            self.broadcast_settled_shares();
         }
 
         // Replay any signed leader proposal that arrived before this validator's seal window
@@ -240,7 +255,11 @@ impl NodeState {
             let messages = if let Some(round) = self.consensus.seal.round.as_mut() {
                 round.last_gossip = now;
                 let (proposal, votes) = round.engine.gossip_messages();
-                let max_gossip_votes_per_pass = members.clamp(8, 64);
+                // Strictly bound per-pass multi-fragment vote bursts below `xcr-p2p`'s
+                // `MAX_PENDING_PER_PEER = 8` reassembler cap alongside `SealProposal`,
+                // `SealPoolSpends`, and `RequestSeal`; `vote_gossip_cursor` rotates across all
+                // committee votes over consecutive gossip passes.
+                let max_gossip_votes_per_pass = members.clamp(1, 4);
                 let mut messages = Vec::with_capacity(max_gossip_votes_per_pass + 3);
                 if let Some(body) = proposal.and_then(|p| round.bodies.get(&p.seal_id)) {
                     if let Some(list) = body
@@ -784,6 +803,9 @@ impl NodeState {
         self.consensus
             .bft_dag
             .reset_for_epoch(self.consensus.active_epoch);
+        self.settlement
+            .contract_ops
+            .clear_certified_dag_op_log(self.consensus.active_epoch);
         debug_assert!(
             self.consensus
                 .committee
@@ -912,6 +934,7 @@ impl NodeState {
         // bound `validator_bundles` memory (`[S3-02]`, `[S2-HIGH-2]`).
         self.clear_epoch_verify_caches();
         self.sync_committee_transport_priority();
+        self.proactively_dial_missing_committee_members(Instant::now(), usize::MAX);
         self.prune_validator_bundles();
         clear_proposed_seal(&self.config.cfg.data_dir);
         self.consensus.seal.round = None;
@@ -942,6 +965,7 @@ impl NodeState {
         self.consensus.seal.last_divergence_sync_try = None;
         self.consensus.seal.last_catch_up_sync_try = None;
         self.peers.awaiting_initial_sync = false;
+        self.peers.initial_sync_not_newer_peers.clear();
         Ok(())
     }
 

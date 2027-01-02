@@ -977,13 +977,14 @@ impl NodeState {
                     Err(SyncRefused::NotNewer) => {
                         let backoff = if self.consensus.seal.state_diverged.is_some() {
                             Duration::from_secs(1)
-                        } else if self.peers.awaiting_initial_sync {
-                            Duration::from_secs(120)
                         } else {
                             Duration::from_secs(3)
                         };
                         self.back_off_sync_peer(src, backoff);
                         self.peers.wan_sync = InFlightWanSync::default();
+                        if self.peers.awaiting_initial_sync {
+                            self.note_initial_sync_peer_at_or_behind_tip(src);
+                        }
                         return Ok(Flow::Continue);
                     }
                     Err(SyncRefused::Invalid(reason)) => {
@@ -1048,16 +1049,18 @@ impl NodeState {
                     // `NODE-06`: Clear `awaiting_initial_sync` ONLY after certified snapshot check
                     // AND `import_synced_state` / `adopt_staged_wal` succeed!
                     self.peers.awaiting_initial_sync = false;
+                    self.peers.initial_sync_not_newer_peers.clear();
                 }
                 Err(SyncRefused::NotNewer) => {
                     let backoff = if self.consensus.seal.state_diverged.is_some() {
                         Duration::from_secs(1)
-                    } else if self.peers.awaiting_initial_sync {
-                        Duration::from_secs(120)
                     } else {
                         Duration::from_secs(3)
                     };
                     self.back_off_sync_peer(src, backoff);
+                    if self.peers.awaiting_initial_sync {
+                        self.note_initial_sync_peer_at_or_behind_tip(src);
+                    }
                 }
                 Err(SyncRefused::Invalid(reason)) => {
                     crate::logging::log_event(
@@ -1101,6 +1104,64 @@ impl NodeState {
             }
         }
         Ok(Flow::Continue)
+    }
+
+    /// Records that `peer` reported `active_epoch <= self.consensus.active_epoch` (e.g., via
+    /// `SyncRefused::NotNewer`) during startup. Immediately clears `awaiting_initial_sync` once
+    /// `>= 3` distinct peers or `>= 2/3` of connected committee weight confirm we are at tip,
+    /// without sidelining the validator from mining or voting for 2 minutes.
+    pub(super) fn note_initial_sync_peer_at_or_behind_tip(&mut self, peer: SocketAddr) {
+        if !self.peers.awaiting_initial_sync {
+            return;
+        }
+        let canon = xcr_p2p::canonical_peer_addr(peer);
+        self.peers.initial_sync_not_newer_peers.insert(canon);
+
+        let three_distinct = self.peers.initial_sync_not_newer_peers.len() >= 3;
+        let two_thirds_connected_committee = if let Some(comm) = &self.consensus.committee {
+            let mut connected_members: BTreeSet<Address> = BTreeSet::new();
+            let mut confirmed_members: BTreeSet<Address> = BTreeSet::new();
+            for (&sock, p) in &self.peers.sessions {
+                if p.hello.is_none() {
+                    continue;
+                }
+                let sock_canon = xcr_p2p::canonical_peer_addr(sock);
+                let val_addr = if comm.get_member(&p.address).is_some() {
+                    Some(p.address)
+                } else {
+                    self.peers
+                        .v4_validator_addrs
+                        .get(&sock_canon)
+                        .copied()
+                        .filter(|a| comm.get_member(a).is_some())
+                };
+                if let Some(addr) = val_addr {
+                    connected_members.insert(addr);
+                    if self.peers.initial_sync_not_newer_peers.contains(&sock_canon) {
+                        confirmed_members.insert(addr);
+                    }
+                }
+            }
+            let total_conn_w: u128 = connected_members
+                .iter()
+                .filter_map(|a| comm.get_member(a))
+                .map(|m| u128::from(m.weight))
+                .sum();
+            let confirmed_w: u128 = confirmed_members
+                .iter()
+                .filter_map(|a| comm.get_member(a))
+                .map(|m| u128::from(m.weight))
+                .sum();
+            total_conn_w > 0 && confirmed_w.saturating_mul(3) >= total_conn_w.saturating_mul(2)
+        } else {
+            false
+        };
+
+        if three_distinct || two_thirds_connected_committee {
+            self.peers.awaiting_initial_sync = false;
+            self.peers.initial_sync_not_newer_peers.clear();
+            self.peers.failed_sync_peers.clear();
+        }
     }
 
     /// Ready peer sockets not currently quarantined from sync (`C-3`).
@@ -2190,6 +2251,7 @@ impl NodeState {
         self.consensus.share_meta.clear();
         self.clear_epoch_verify_caches();
         self.sync_committee_transport_priority();
+        self.proactively_dial_missing_committee_members(Instant::now(), usize::MAX);
         self.prune_validator_bundles();
         self.consensus.has_mined_current_epoch = false;
         self.refresh_reward_pubkey();
@@ -2202,6 +2264,9 @@ impl NodeState {
         self.consensus
             .bft_dag
             .reset_for_epoch(self.consensus.active_epoch);
+        self.settlement
+            .contract_ops
+            .clear_certified_dag_op_log(self.consensus.active_epoch);
         self.reconcile_held_contract_ops_after_sync();
         self.consensus.epoch_started_at = Instant::now();
         Ok(())

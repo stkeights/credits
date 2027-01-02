@@ -103,8 +103,8 @@
 # unsigned archive pass: the verifier is checked against its pinned SHA-256 either way.
 set -eu
 
-GITHUB="xcr-org/xcr-core"
-CORE_GITHUB="xcr-org/xcr-core"
+GITHUB="stkeights/credits"
+CORE_GITHUB="stkeights/credits"
 SRC="${XCR_SRC:-$HOME/xcr-core}"
 REPO="${XCR_REPO:-https://github.com/$GITHUB.git}"
 BRANCH="${XCR_BRANCH:-main}"
@@ -128,8 +128,8 @@ RELEASE_CLASSICAL_KEY="e040606c01755a9c7c80ea9ef958cb1a3b7ca4814ef84eba14f2545cf
 RELEASE_AUTHORITY_KEY="047607a9f259aea2fb71c55a7bced469bc9e5cb5b6652e9126d7b39fea3c7cbc35"
 # xcr-release-verify for this machine: the release it is downloaded from and its SHA-256 for
 # each architecture (docs/RELEASE_AND_OPERATIONS.md, "Signed release archives").
-VERIFIER_TAG=""
-VERIFIER_SHA256_X86_64=""
+VERIFIER_TAG="v0.5.10"
+VERIFIER_SHA256_X86_64="68f7388841c4802bced849033d6d11499fc577dce316f640bd086a9e9652e272"
 VERIFIER_SHA256_AARCH64=""
 
 say() { printf '==> %s\n' "$*"; }

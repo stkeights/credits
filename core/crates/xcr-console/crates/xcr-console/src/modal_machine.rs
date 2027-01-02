@@ -14,8 +14,8 @@ use xcr_console_wallet::{
 use xcr_sdk::ZeroizingPassphrase;
 
 use crate::state::{
-    ActiveModal, PendingWalletAction, SecretInputBuf, SecurityConfirmOp, sanitize_untrusted_text,
-    wipe_string,
+    ActiveModal, PendingWalletAction, SecretInputBuf, SecurityConfirmOp, ShieldVaultConfirmOp,
+    sanitize_untrusted_text, wipe_string,
 };
 
 /// Categorized entries in the `[?]` Command Palette modal: `(category, action_code, display_label)`.
@@ -146,12 +146,64 @@ pub(crate) struct ModalContext<'a> {
     pub(crate) has_active_wallet: bool,
     pub(crate) is_watch_only: bool,
     pub(crate) existing_profiles: &'a [String],
+    pub(crate) active_profile: &'a str,
+    pub(crate) active_handle: Option<&'a str>,
+    pub(crate) network: &'a str,
     pub(crate) session_pin: Option<&'a ZeroizingPassphrase>,
     pub(crate) session_seed: Option<&'a ZeroizingSeed>,
     pub(crate) session_role: SlotRole,
     pub(crate) available_bits: Option<u128>,
     pub(crate) own_addresses: &'a [String],
     pub(crate) known_contacts: &'a [String],
+}
+
+/// Returns `true` when `amount` represents `>= 25%` of a positive `available_bits` balance.
+pub(crate) fn is_large_send(amount: &str, available_bits: Option<u128>) -> bool {
+    let Some(avail) = available_bits.filter(|&a| a > 0) else {
+        return false;
+    };
+    let Some(amt) = xcr_sdk::parse_decimal_xcr(amount.trim()) else {
+        return false;
+    };
+    amt.bits().saturating_mul(4) >= avail
+}
+
+/// Computes `amount / available_bits` in tenths of a percent (`431` = `43.1%`), capped at `9999`.
+pub(crate) fn send_balance_pct_tenths(amount: &str, available_bits: Option<u128>) -> Option<u64> {
+    let avail = available_bits.filter(|&a| a > 0)?;
+    let amt_bits = xcr_sdk::parse_decimal_xcr(amount.trim())?.bits();
+    let tenths = amt_bits.saturating_mul(1000) / avail;
+    Some(u64::try_from(tenths.min(9999)).unwrap_or(9999))
+}
+
+/// Formats a balance percentage in tenths (e.g. `431` -> `"43.1%"`, `1000` -> `"100.0%"`).
+pub(crate) fn format_pct_tenths(tenths: u64) -> String {
+    format!("{}.{}%", tenths / 10, tenths % 10)
+}
+
+/// Formats a Safety Vault lock duration in hours into human-readable days + hours.
+pub(crate) fn format_lock_duration_hours(hours: u64) -> String {
+    let h_word = |n: u64| if n == 1 { "hour" } else { "hours" };
+    let d_word = |n: u64| if n == 1 { "day" } else { "days" };
+    if hours < 24 {
+        return format!("{hours} {}", h_word(hours));
+    }
+    let days = hours / 24;
+    let rem = hours % 24;
+    if rem == 0 {
+        format!("{hours} hours ({days} {})", d_word(days))
+    } else {
+        format!(
+            "{hours} hours ({days} {} {rem} {})",
+            d_word(days),
+            h_word(rem)
+        )
+    }
+}
+
+/// Returns `true` when `network` is Mainnet (real XCR).
+pub(crate) fn is_mainnet_network(network: &str) -> bool {
+    network.trim().eq_ignore_ascii_case("mainnet")
 }
 
 /// Picks two distinct 1-indexed word positions (`1..=24`) for the new-wallet backup spot-check.
@@ -379,6 +431,9 @@ pub(crate) enum ModalJobSpec {
     RemoveDuressPin {
         real_pin: ZeroizingPassphrase,
     },
+    PayThisWallet {
+        pin: ZeroizingPassphrase,
+    },
     EnrolSilentSos {
         real_pin: ZeroizingPassphrase,
         duress_pin: ZeroizingPassphrase,
@@ -500,6 +555,37 @@ pub(crate) fn edit_text_buffer_at(
             }
             true
         }
+        Key::CtrlV => {
+            let remaining = max_chars.saturating_sub(total);
+            if remaining > 0
+                && let Some(mut pasted) =
+                    xcr_console_sys::read_clipboard_text(remaining.saturating_mul(4))
+            {
+                let mut cur_pos = cur;
+                let mut count_now = total;
+                let mut prev_space = false;
+                for raw_ch in pasted.chars() {
+                    let ch = match raw_ch {
+                        '\r' | '\n' | '\t' => ' ',
+                        c => c,
+                    };
+                    if ch == ' ' && prev_space {
+                        continue;
+                    }
+                    prev_space = ch == ' ';
+                    if is_unsafe_terminal_char(ch) || count_now >= max_chars {
+                        continue;
+                    }
+                    let pos = char_to_byte_index(buf, cur_pos);
+                    buf.insert(pos, ch);
+                    cur_pos += 1;
+                    count_now += 1;
+                }
+                *cursor = Some(cur_pos);
+                wipe_string(&mut pasted);
+            }
+            true
+        }
         Key::Char(ch) if !is_unsafe_terminal_char(ch) && total < max_chars => {
             let pos = char_to_byte_index(buf, cur);
             buf.insert(pos, ch);
@@ -560,6 +646,50 @@ impl ModalMachine {
     }
 }
 
+/// Returns the subset of [`PALETTE_COMMANDS`] matching `filter` case-insensitively on category,
+/// shortcut code, or label.
+pub(crate) fn filtered_palette_commands(
+    filter: &str,
+) -> Vec<(&'static str, &'static str, &'static str)> {
+    let q = filter.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return PALETTE_COMMANDS.to_vec();
+    }
+    PALETTE_COMMANDS
+        .iter()
+        .copied()
+        .filter(|(cat, code, label)| {
+            cat.to_ascii_lowercase().contains(&q)
+                || code.to_ascii_lowercase().contains(&q)
+                || label.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+/// Computes the exact rendered line index of `selected` inside `ActiveModal::CommandPalette`
+/// (accounting for filter header, category chips, and blank separators) so scroll tracking never
+/// drifts on large palettes.
+pub(crate) fn palette_selected_line_index(filter: &str, selected: usize) -> usize {
+    let items = filtered_palette_commands(filter);
+    // 2 header lines: filter chip + blank separator
+    let mut row = 2usize;
+    let mut last_cat: Option<&str> = None;
+    for (idx, (cat, _, _)) in items.iter().enumerate() {
+        if last_cat != Some(*cat) {
+            if last_cat.is_some() {
+                row += 1; // blank separator between categories
+            }
+            row += 1; // category chip
+            last_cat = Some(*cat);
+        }
+        if idx == selected {
+            return row;
+        }
+        row += 1;
+    }
+    0
+}
+
 fn step_inner(
     mut modal: ActiveModal,
     key: Key,
@@ -580,20 +710,30 @@ fn step_inner(
             Key::Esc | Key::Char('n' | 'N') => (None, ModalEffect::None),
             _ => (Some(modal), ModalEffect::None),
         },
-        ActiveModal::CommandPalette { selected, .. } => {
-            let count = PALETTE_COMMANDS.len();
+        ActiveModal::CommandPalette { selected, filter } => {
+            let items = filtered_palette_commands(filter);
+            let count = items.len();
             match key {
-                Key::Esc | Key::Char('?' | 'q') => (None, ModalEffect::None),
-                Key::Up => {
-                    *selected = if *selected == 0 {
-                        count.saturating_sub(1)
+                Key::Esc => {
+                    if !filter.is_empty() {
+                        filter.clear();
+                        *selected = 0;
+                        (Some(modal), ModalEffect::None)
                     } else {
-                        *selected - 1
-                    };
+                        (None, ModalEffect::None)
+                    }
+                }
+                Key::Char('?') if filter.is_empty() => (None, ModalEffect::None),
+                Key::Up => {
+                    if count > 0 {
+                        *selected = if *selected == 0 { count - 1 } else { *selected - 1 };
+                    }
                     (Some(modal), ModalEffect::None)
                 }
                 Key::Down => {
-                    *selected = (*selected + 1) % count;
+                    if count > 0 {
+                        *selected = (*selected + 1) % count;
+                    }
                     (Some(modal), ModalEffect::None)
                 }
                 Key::PageUp => {
@@ -601,7 +741,9 @@ fn step_inner(
                     (Some(modal), ModalEffect::None)
                 }
                 Key::PageDown => {
-                    *selected = (*selected + 6).min(count.saturating_sub(1));
+                    if count > 0 {
+                        *selected = (*selected + 6).min(count - 1);
+                    }
                     (Some(modal), ModalEffect::None)
                 }
                 Key::Home => {
@@ -612,17 +754,80 @@ fn step_inner(
                     *selected = count.saturating_sub(1);
                     (Some(modal), ModalEffect::None)
                 }
+                Key::Backspace => {
+                    filter.pop();
+                    let new_count = filtered_palette_commands(filter).len();
+                    if new_count == 0 {
+                        *selected = 0;
+                    } else if *selected >= new_count {
+                        *selected = new_count - 1;
+                    }
+                    (Some(modal), ModalEffect::None)
+                }
+                Key::CtrlU => {
+                    filter.clear();
+                    *selected = 0;
+                    (Some(modal), ModalEffect::None)
+                }
+                Key::Char(ch)
+                    if !is_unsafe_terminal_char(ch)
+                        && !ch.is_control()
+                        && filter.chars().count() < 48 =>
+                {
+                    filter.push(ch);
+                    *selected = 0;
+                    (Some(modal), ModalEffect::None)
+                }
                 Key::Enter => {
-                    let code = PALETTE_COMMANDS
-                        .get(*selected)
-                        .map_or("refresh", |(_, code, _)| *code);
-                    (None, ModalEffect::TriggerPaletteAction(code))
+                    if let Some((_, code, _)) = items.get(*selected) {
+                        (None, ModalEffect::TriggerPaletteAction(code))
+                    } else {
+                        (Some(modal), ModalEffect::None)
+                    }
                 }
                 _ => (Some(modal), ModalEffect::None),
             }
         }
         ActiveModal::ReceiveModal { info, copied_msg } => match key {
             Key::Enter | Key::Esc | Key::Char('q' | ' ') => (None, ModalEffect::None),
+            Key::Char('1') => {
+                *copied_msg = Some(match info.handle.as_deref() {
+                    Some(h) => match xcr_console_sys::copy_to_clipboard(h) {
+                        Ok(ok) => format!("@handle: {ok}"),
+                        Err(err) => err,
+                    },
+                    None => "No @handle registered on this profile yet.".to_owned(),
+                });
+                (Some(modal), ModalEffect::None)
+            }
+            Key::Char('2') => {
+                *copied_msg = Some(match info.short_code.as_deref() {
+                    Some(s) => match xcr_console_sys::copy_to_clipboard(s) {
+                        Ok(ok) => format!("Short code: {ok}"),
+                        Err(err) => err,
+                    },
+                    None => "No short code available.".to_owned(),
+                });
+                (Some(modal), ModalEffect::None)
+            }
+            Key::Char('3') => {
+                *copied_msg = Some(match xcr_console_sys::copy_to_clipboard(&info.address) {
+                    Ok(ok) => format!("Address: {ok}"),
+                    Err(err) => err,
+                });
+                (Some(modal), ModalEffect::None)
+            }
+            Key::Char('4') => {
+                let uri = info.shielded.as_deref().or(info.stealth.as_deref());
+                *copied_msg = Some(match uri {
+                    Some(u) => match xcr_console_sys::copy_to_clipboard(u) {
+                        Ok(ok) => format!("Private URI: {ok}"),
+                        Err(err) => err,
+                    },
+                    None => "No private stealth/shielded URI available.".to_owned(),
+                });
+                (Some(modal), ModalEffect::None)
+            }
             Key::Char('c' | 'C') => {
                 let target = info
                     .short_code
@@ -637,8 +842,20 @@ fn step_inner(
             }
             _ => (Some(modal), ModalEffect::None),
         },
-        ActiveModal::NodeLogs { .. } => match key {
+        ActiveModal::NodeLogs { filter, .. } => match key {
             Key::Esc | Key::Enter | Key::Char('q' | ' ') => (None, ModalEffect::None),
+            Key::Char('a' | 'A') => {
+                *filter = crate::state::LogFilter::All;
+                (Some(modal), ModalEffect::None)
+            }
+            Key::Char('w' | 'W') => {
+                *filter = crate::state::LogFilter::WarnErr;
+                (Some(modal), ModalEffect::None)
+            }
+            Key::Char('e' | 'E') => {
+                *filter = crate::state::LogFilter::Errors;
+                (Some(modal), ModalEffect::None)
+            }
             Key::Char('r' | 'R') => (None, ModalEffect::RefreshNodeLogs),
             _ => (Some(modal), ModalEffect::None),
         },
@@ -819,6 +1036,10 @@ fn step_inner(
                             buf: String::new(),
                             desired_handle: None,
                             for_restore_words: None,
+                            active_profile: ctx.active_profile.to_owned(),
+                            active_handle: ctx.active_handle.map(str::to_owned),
+                            balance_bits: ctx.available_bits,
+                            error: None,
                         }
                     } else {
                         ActiveModal::NewPinFirst {
@@ -843,6 +1064,10 @@ fn step_inner(
                         buf: String::new(),
                         desired_handle: Some(norm),
                         for_restore_words: None,
+                        active_profile: ctx.active_profile.to_owned(),
+                        active_handle: ctx.active_handle.map(str::to_owned),
+                        balance_bits: ctx.available_bits,
+                        error: None,
                     }
                 } else {
                     ActiveModal::NewPinFirst {
@@ -947,6 +1172,8 @@ fn step_inner(
             buf,
             desired_handle,
             for_restore_words,
+            error,
+            ..
         } => {
             if key == Key::Esc {
                 if let Some(words) = for_restore_words.as_mut() {
@@ -955,10 +1182,11 @@ fn step_inner(
                 return (None, ModalEffect::None);
             }
             if edit_text_buffer_at(buf, cursor, key, 16) {
+                *error = None;
                 return (Some(modal), ModalEffect::None);
             }
             if key == Key::Enter {
-                if buf.trim().eq_ignore_ascii_case("yes") {
+                if buf.trim().eq_ignore_ascii_case("replace") {
                     let words = for_restore_words.take();
                     let handle = desired_handle.take();
                     return (
@@ -972,19 +1200,13 @@ fn step_inner(
                         ModalEffect::None,
                     );
                 }
-                if let Some(words) = for_restore_words.as_mut() {
-                    words.clear();
-                }
-                return (
-                    Some(ActiveModal::Message {
-                        title: "Wallet Unchanged".to_owned(),
-                        tone: Tone::Neutral,
-                        lines: vec![DialogLine::Text(
-                            "Existing wallet was left untouched.".to_owned(),
-                        )],
-                    }),
-                    ModalEffect::None,
+                *error = Some(
+                    "Type 'REPLACE' to permanently overwrite this wallet, or press [Esc] to keep it safe."
+                        .to_owned(),
                 );
+                buf.clear();
+                *cursor = None;
+                return (Some(modal), ModalEffect::None);
             }
             (Some(modal), ModalEffect::None)
         }
@@ -1131,6 +1353,10 @@ fn step_inner(
                         buf: String::new(),
                         desired_handle: None,
                         for_restore_words: Some(words),
+                        active_profile: ctx.active_profile.to_owned(),
+                        active_handle: ctx.active_handle.map(str::to_owned),
+                        balance_bits: ctx.available_bits,
+                        error: None,
                     }
                 } else {
                     ActiveModal::NewPinFirst {
@@ -1272,6 +1498,7 @@ fn step_inner(
                         memo: memo_owned,
                         cancel_window_secs,
                         available_bits: ctx.available_bits,
+                        network: ctx.network.to_owned(),
                         self_send_warning,
                         lookalike_warning,
                         buf: String::new(),
@@ -1287,6 +1514,7 @@ fn step_inner(
             amount,
             memo,
             cancel_window_secs,
+            available_bits,
             buf,
             error,
             ..
@@ -1296,20 +1524,34 @@ fn step_inner(
                 wipe_string(buf);
                 return (None, ModalEffect::None);
             }
-            if edit_text_buffer_at(buf, cursor, key, 16) {
+            if edit_text_buffer_at(buf, cursor, key, 40) {
                 *error = None;
                 return (Some(modal), ModalEffect::None);
             }
             if key == Key::Enter {
                 let confirm = buf.trim();
                 let trimmed_to = to.trim();
+                let expected_amt = amount.trim();
+                let large_send = is_large_send(expected_amt, *available_bits);
                 let is_public_addr = trimmed_to.starts_with("address:")
                     && !trimmed_to.starts_with("address/shielded:")
                     && !trimmed_to.starts_with("address/private:");
 
                 if let Some(window_secs) = *cancel_window_secs {
-                    if !confirm.eq_ignore_ascii_case("yes") {
-                        *error = Some("Type 'yes' to confirm this cancellable send, or press [Esc] to cancel.".to_owned());
+                    let ok = if large_send {
+                        confirm == expected_amt
+                    } else {
+                        confirm.eq_ignore_ascii_case("yes")
+                    };
+                    if !ok {
+                        *error = Some(if large_send {
+                            format!(
+                                "Large send (>=25% of balance): type '{expected_amt}' to confirm this cancellable send, or press [Esc] to cancel."
+                            )
+                        } else {
+                            "Type 'yes' to confirm this cancellable send, or press [Esc] to cancel."
+                                .to_owned()
+                        });
                         wipe_string(buf);
                         *cursor = None;
                         return (Some(modal), ModalEffect::None);
@@ -1337,12 +1579,35 @@ fn step_inner(
                     );
                 }
 
-                // Consistent & unambiguous public-address confirmation: never accept `"yes"` when
-                // the destination is an unshielded public `address:...` (avoids prompt/handler mismatch).
+                // Consistent & unambiguous confirmation:
+                // - Public `address:...` requires explicit 'public' or 'stealth' (plus exact amount for large sends >=25%).
+                // - Large sends (>=25% of balance) require typing the exact amount (or 'stealth <amount>') to prevent extra-zero typos.
+                let mut direct_stealth_choice = false;
+                let mut allow_public_choice = false;
                 if is_public_addr {
-                    if !confirm.eq_ignore_ascii_case("public")
-                        && !confirm.eq_ignore_ascii_case("stealth")
-                    {
+                    if large_send {
+                        let lower = confirm.to_ascii_lowercase();
+                        if let Some(rest) = lower.strip_prefix("public")
+                            && rest.trim() == expected_amt.to_ascii_lowercase()
+                        {
+                            allow_public_choice = true;
+                        } else if let Some(rest) = lower.strip_prefix("stealth")
+                            && rest.trim() == expected_amt.to_ascii_lowercase()
+                        {
+                            direct_stealth_choice = true;
+                        } else {
+                            *error = Some(format!(
+                                "Large public send (>=25% of balance): type 'public {expected_amt}' or 'stealth {expected_amt}' — press [Esc] to cancel."
+                            ));
+                            wipe_string(buf);
+                            *cursor = None;
+                            return (Some(modal), ModalEffect::None);
+                        }
+                    } else if confirm.eq_ignore_ascii_case("public") {
+                        allow_public_choice = true;
+                    } else if confirm.eq_ignore_ascii_case("stealth") {
+                        direct_stealth_choice = true;
+                    } else {
                         *error = Some(
                             "Public address requires typing 'public' (transparent) or 'stealth' (private) — press [Esc] to cancel."
                                 .to_owned(),
@@ -1351,9 +1616,25 @@ fn step_inner(
                         *cursor = None;
                         return (Some(modal), ModalEffect::None);
                     }
-                } else if !confirm.eq_ignore_ascii_case("yes")
-                    && !confirm.eq_ignore_ascii_case("stealth")
-                {
+                } else if large_send {
+                    let lower = confirm.to_ascii_lowercase();
+                    if confirm == expected_amt {
+                        // private default route
+                    } else if let Some(rest) = lower.strip_prefix("stealth")
+                        && rest.trim() == expected_amt.to_ascii_lowercase()
+                    {
+                        direct_stealth_choice = true;
+                    } else {
+                        *error = Some(format!(
+                            "Large send (>=25% of balance): type '{expected_amt}' (or 'stealth {expected_amt}') to confirm — press [Esc] to cancel."
+                        ));
+                        wipe_string(buf);
+                        *cursor = None;
+                        return (Some(modal), ModalEffect::None);
+                    }
+                } else if confirm.eq_ignore_ascii_case("stealth") {
+                    direct_stealth_choice = true;
+                } else if !confirm.eq_ignore_ascii_case("yes") {
                     wipe_string(memo);
                     wipe_string(buf);
                     return (
@@ -1366,10 +1647,9 @@ fn step_inner(
                     );
                 }
 
-                let direct_stealth =
-                    confirm.eq_ignore_ascii_case("stealth") || trimmed_to.starts_with("stealth:");
-                let allow_public = !direct_stealth
-                    && (confirm.eq_ignore_ascii_case("public") || trimmed_to.starts_with("public:"));
+                let direct_stealth = direct_stealth_choice || trimmed_to.starts_with("stealth:");
+                let allow_public =
+                    !direct_stealth && (allow_public_choice || trimmed_to.starts_with("public:"));
                 let recipient = trimmed_to
                     .strip_prefix("stealth:")
                     .map(|r| r.trim().to_owned())
@@ -1509,7 +1789,7 @@ fn step_inner(
                     )),
                     "register-escape-only" | "register --escape-only" | "escape-only" => Some((
                         "Authorize Escape-Only FORS-SHAKE256 Registration",
-                        "Register FORS-SHAKE256 escape key with --escape-only (only escape key may rotate account).",
+                        "IRREVERSIBLE ON-CHAIN POLICY: locks out standard [k] key rotation — ONLY your hash-based FORS escape key will be able to rotate this account.",
                         SecurityConfirmOp::RegisterEscapeKey {
                             escape_signed_only: true,
                         },
@@ -2051,20 +2331,15 @@ fn step_inner(
                     *error = Some("Enter a positive decimal XCR amount to shield.".to_owned());
                     return (Some(modal), ModalEffect::None);
                 }
-                let Some(seed) = ctx.session_seed else {
-                    return (None, ModalEffect::None);
-                };
                 return (
-                    None,
-                    ModalEffect::DispatchJob {
-                        title: "Shielding Credits into PQ ZK Pool",
-                        detail: "Generating note commitment & submitting Shield Deposit on 16 MiB worker…",
-                        spec: ModalJobSpec::ShieldDeposit {
-                            seed: seed.clone(),
-                            role: ctx.session_role,
-                            amount: amt,
-                        },
-                    },
+                    Some(ActiveModal::ShieldVaultConfirm {
+                        op: ShieldVaultConfirmOp::ShieldDeposit { amount: amt },
+                        available_bits: ctx.available_bits,
+                        network: ctx.network.to_owned(),
+                        buf: String::new(),
+                        error: None,
+                    }),
+                    ModalEffect::None,
                 );
             }
             (Some(modal), ModalEffect::None)
@@ -2111,22 +2386,19 @@ fn step_inner(
                     *error = Some("Enter a positive decimal XCR amount to unshield.".to_owned());
                     return (Some(modal), ModalEffect::None);
                 }
-                let Some(seed) = ctx.session_seed else {
-                    return (None, ModalEffect::None);
-                };
                 let dest_owned = dest.clone();
                 return (
-                    None,
-                    ModalEffect::DispatchJob {
-                        title: "Unshielding from PQ ZK Pool",
-                        detail: "Proving STARK spend & withdrawing to transparent Account on 16 MiB worker…",
-                        spec: ModalJobSpec::ShieldUnshield {
-                            seed: seed.clone(),
-                            role: ctx.session_role,
+                    Some(ActiveModal::ShieldVaultConfirm {
+                        op: ShieldVaultConfirmOp::ShieldUnshield {
                             dest: dest_owned,
                             amount: amt,
                         },
-                    },
+                        available_bits: ctx.available_bits,
+                        network: ctx.network.to_owned(),
+                        buf: String::new(),
+                        error: None,
+                    }),
+                    ModalEffect::None,
                 );
             }
             (Some(modal), ModalEffect::None)
@@ -2190,25 +2462,21 @@ fn step_inner(
                 return (Some(modal), ModalEffect::None);
             }
             if key == Key::Enter {
-                let Some(seed) = ctx.session_seed else {
-                    wipe_string(buf);
-                    return (None, ModalEffect::None);
-                };
-                let memo = ZeroizingPassphrase::new(buf.trim().to_owned());
+                let memo = buf.trim().to_owned();
                 wipe_string(buf);
                 return (
-                    None,
-                    ModalEffect::DispatchJob {
-                        title: "Sending Private Shielded Transfer",
-                        detail: "Proving PQ ZK shielded spend on 16 MiB worker…",
-                        spec: ModalJobSpec::ShieldPrivateSpend {
-                            seed: seed.clone(),
-                            role: ctx.session_role,
+                    Some(ActiveModal::ShieldVaultConfirm {
+                        op: ShieldVaultConfirmOp::ShieldPrivateSpend {
                             to: to.clone(),
                             amount: amount.clone(),
                             memo,
                         },
-                    },
+                        available_bits: ctx.available_bits,
+                        network: ctx.network.to_owned(),
+                        buf: String::new(),
+                        error: None,
+                    }),
+                    ModalEffect::None,
                 );
             }
             (Some(modal), ModalEffect::None)
@@ -2283,22 +2551,19 @@ fn step_inner(
                     *error = Some("Paste valid hex-encoded CleanSet bytes.".to_owned());
                     return (Some(modal), ModalEffect::None);
                 }
-                let Some(seed) = ctx.session_seed else {
-                    return (None, ModalEffect::None);
-                };
                 return (
-                    None,
-                    ModalEffect::DispatchJob {
-                        title: "Building Proof of Innocence",
-                        detail: "Proving clean-set membership (InnocentPayment) on 16 MiB worker…",
-                        spec: ModalJobSpec::ShieldInnocentPayment {
-                            seed: seed.clone(),
-                            role: ctx.session_role,
+                    Some(ActiveModal::ShieldVaultConfirm {
+                        op: ShieldVaultConfirmOp::ShieldInnocentPayment {
                             to: to.clone(),
                             amount: amount.clone(),
                             clean_set_hex: clean_hex,
                         },
-                    },
+                        available_bits: ctx.available_bits,
+                        network: ctx.network.to_owned(),
+                        buf: String::new(),
+                        error: None,
+                    }),
+                    ModalEffect::None,
                 );
             }
             (Some(modal), ModalEffect::None)
@@ -2377,21 +2642,18 @@ fn step_inner(
                         }
                     }
                 };
-                let Some(seed) = ctx.session_seed else {
-                    return (None, ModalEffect::None);
-                };
                 return (
-                    None,
-                    ModalEffect::DispatchJob {
-                        title: "Depositing to Safety Vault",
-                        detail: "Signing on-chain Safety Vault deposit on 16 MiB worker…",
-                        spec: ModalJobSpec::VaultDeposit {
-                            seed: seed.clone(),
-                            role: ctx.session_role,
+                    Some(ActiveModal::ShieldVaultConfirm {
+                        op: ShieldVaultConfirmOp::VaultDeposit {
                             amount: amount.clone(),
                             delay_hours: hours,
                         },
-                    },
+                        available_bits: ctx.available_bits,
+                        network: ctx.network.to_owned(),
+                        buf: String::new(),
+                        error: None,
+                    }),
+                    ModalEffect::None,
                 );
             }
             (Some(modal), ModalEffect::None)
@@ -2438,21 +2700,18 @@ fn step_inner(
                     );
                     return (Some(modal), ModalEffect::None);
                 }
-                let Some(seed) = ctx.session_seed else {
-                    return (None, ModalEffect::None);
-                };
                 return (
-                    None,
-                    ModalEffect::DispatchJob {
-                        title: "Requesting Safety Vault Withdrawal",
-                        detail: "Queuing time-locked Safety Vault withdrawal on 16 MiB worker…",
-                        spec: ModalJobSpec::VaultWithdraw {
-                            seed: seed.clone(),
-                            role: ctx.session_role,
-                            dest,
+                    Some(ActiveModal::ShieldVaultConfirm {
+                        op: ShieldVaultConfirmOp::VaultWithdraw {
                             amount: amount.clone(),
+                            dest,
                         },
-                    },
+                        available_bits: ctx.available_bits,
+                        network: ctx.network.to_owned(),
+                        buf: String::new(),
+                        error: None,
+                    }),
+                    ModalEffect::None,
                 );
             }
             (Some(modal), ModalEffect::None)
@@ -2487,6 +2746,140 @@ fn step_inner(
                             role: ctx.session_role,
                             withdrawal_id: id,
                         },
+                    },
+                );
+            }
+            (Some(modal), ModalEffect::None)
+        }
+        ActiveModal::ShieldVaultConfirm {
+            op,
+            available_bits,
+            buf,
+            error,
+            ..
+        } => {
+            if key == Key::Esc {
+                wipe_string(buf);
+                if let ShieldVaultConfirmOp::ShieldPrivateSpend { memo, .. } = op {
+                    wipe_string(memo);
+                }
+                return (None, ModalEffect::None);
+            }
+            if edit_text_buffer_at(buf, cursor, key, 40) {
+                *error = None;
+                return (Some(modal), ModalEffect::None);
+            }
+            if key == Key::Enter {
+                let confirm = buf.trim();
+                let required_phrase: String = match op {
+                    ShieldVaultConfirmOp::VaultDeposit { delay_hours, .. }
+                        if *delay_hours > 48 =>
+                    {
+                        "LOCK".to_owned()
+                    }
+                    ShieldVaultConfirmOp::ShieldDeposit { amount }
+                    | ShieldVaultConfirmOp::ShieldPrivateSpend { amount, .. }
+                    | ShieldVaultConfirmOp::ShieldInnocentPayment { amount, .. }
+                        if is_large_send(amount, *available_bits) =>
+                    {
+                        amount.trim().to_owned()
+                    }
+                    _ => "yes".to_owned(),
+                };
+                let matches = if required_phrase == "yes" || required_phrase == "LOCK" {
+                    confirm.eq_ignore_ascii_case(&required_phrase)
+                } else {
+                    confirm == required_phrase
+                };
+                if !matches {
+                    *error = Some(format!(
+                        "Type '{required_phrase}' to confirm, or press [Esc] to cancel."
+                    ));
+                    wipe_string(buf);
+                    *cursor = None;
+                    return (Some(modal), ModalEffect::None);
+                }
+                let Some(seed) = ctx.session_seed else {
+                    wipe_string(buf);
+                    return (None, ModalEffect::None);
+                };
+                wipe_string(buf);
+                let (title, detail, spec) = match op {
+                    ShieldVaultConfirmOp::ShieldDeposit { amount } => (
+                        "Shielding Credits into PQ ZK Pool",
+                        "Generating note commitment & submitting Shield Deposit on 16 MiB worker…",
+                        ModalJobSpec::ShieldDeposit {
+                            seed: seed.clone(),
+                            role: ctx.session_role,
+                            amount: amount.clone(),
+                        },
+                    ),
+                    ShieldVaultConfirmOp::ShieldUnshield { dest, amount } => (
+                        "Unshielding from PQ ZK Pool",
+                        "Proving STARK spend & withdrawing to transparent Account on 16 MiB worker…",
+                        ModalJobSpec::ShieldUnshield {
+                            seed: seed.clone(),
+                            role: ctx.session_role,
+                            dest: dest.clone(),
+                            amount: amount.clone(),
+                        },
+                    ),
+                    ShieldVaultConfirmOp::ShieldPrivateSpend { to, amount, memo } => (
+                        "Sending Private Shielded Transfer",
+                        "Proving PQ ZK shielded spend on 16 MiB worker…",
+                        ModalJobSpec::ShieldPrivateSpend {
+                            seed: seed.clone(),
+                            role: ctx.session_role,
+                            to: to.clone(),
+                            amount: amount.clone(),
+                            memo: ZeroizingPassphrase::new(std::mem::take(memo)),
+                        },
+                    ),
+                    ShieldVaultConfirmOp::ShieldInnocentPayment {
+                        to,
+                        amount,
+                        clean_set_hex,
+                    } => (
+                        "Building Proof of Innocence",
+                        "Proving clean-set membership (InnocentPayment) on 16 MiB worker…",
+                        ModalJobSpec::ShieldInnocentPayment {
+                            seed: seed.clone(),
+                            role: ctx.session_role,
+                            to: to.clone(),
+                            amount: amount.clone(),
+                            clean_set_hex: clean_set_hex.clone(),
+                        },
+                    ),
+                    ShieldVaultConfirmOp::VaultDeposit {
+                        amount,
+                        delay_hours,
+                    } => (
+                        "Depositing to Safety Vault",
+                        "Signing on-chain Safety Vault deposit on 16 MiB worker…",
+                        ModalJobSpec::VaultDeposit {
+                            seed: seed.clone(),
+                            role: ctx.session_role,
+                            amount: amount.clone(),
+                            delay_hours: *delay_hours,
+                        },
+                    ),
+                    ShieldVaultConfirmOp::VaultWithdraw { amount, dest } => (
+                        "Requesting Safety Vault Withdrawal",
+                        "Queuing time-locked Safety Vault withdrawal on 16 MiB worker…",
+                        ModalJobSpec::VaultWithdraw {
+                            seed: seed.clone(),
+                            role: ctx.session_role,
+                            dest: dest.clone(),
+                            amount: amount.clone(),
+                        },
+                    ),
+                };
+                return (
+                    None,
+                    ModalEffect::DispatchJob {
+                        title,
+                        detail,
+                        spec,
                     },
                 );
             }
@@ -2567,6 +2960,47 @@ fn step_inner(
                 }
                 let duress_pin = buf.take_passphrase();
                 return (
+                    Some(ActiveModal::DuressConfirmPin {
+                        real_pin: real_pin.clone(),
+                        first_duress_pin: duress_pin,
+                        buf: SecretInputBuf::passphrase(),
+                        error: None,
+                    }),
+                    ModalEffect::None,
+                );
+            }
+            (Some(modal), ModalEffect::None)
+        }
+        ActiveModal::DuressConfirmPin {
+            real_pin,
+            first_duress_pin,
+            buf,
+            error,
+        } => {
+            if key == Key::Esc {
+                buf.clear();
+                return (None, ModalEffect::None);
+            }
+            if buf.edit(key) {
+                *error = None;
+                return (Some(modal), ModalEffect::None);
+            }
+            if key == Key::Enter {
+                let confirm = buf.as_str().trim_end_matches(&['\r', '\n'][..]);
+                if !wallet_ops::ct_eq_secret_str(confirm, first_duress_pin.as_str()) {
+                    buf.clear();
+                    return (
+                        Some(ActiveModal::DuressSetPin {
+                            real_pin: real_pin.clone(),
+                            buf: SecretInputBuf::passphrase(),
+                            error: Some("Duress PINs did not match — please enter it again.".to_owned()),
+                        }),
+                        ModalEffect::None,
+                    );
+                }
+                let duress_pin = first_duress_pin.clone();
+                buf.clear();
+                return (
                     None,
                     ModalEffect::DispatchJob {
                         title: "Configuring Duress PIN (XCRENC06)",
@@ -2575,6 +3009,40 @@ fn step_inner(
                             real_pin: real_pin.clone(),
                             duress_pin,
                         },
+                    },
+                );
+            }
+            (Some(modal), ModalEffect::None)
+        }
+        ActiveModal::ConfirmPayThisWallet {
+            pin, buf, error, ..
+        } => {
+            if key == Key::Esc {
+                wipe_string(buf);
+                return (None, ModalEffect::None);
+            }
+            if edit_text_buffer_at(buf, cursor, key, 16) {
+                *error = None;
+                return (Some(modal), ModalEffect::None);
+            }
+            if key == Key::Enter {
+                if !buf.trim().eq_ignore_ascii_case("yes") {
+                    *error = Some(
+                        "Type 'yes' to update the miner reward destination, or press [Esc] to keep it unchanged."
+                            .to_owned(),
+                    );
+                    wipe_string(buf);
+                    *cursor = None;
+                    return (Some(modal), ModalEffect::None);
+                }
+                let pin_owned = pin.clone();
+                wipe_string(buf);
+                return (
+                    None,
+                    ModalEffect::DispatchJob {
+                        title: "Miner Rewards Target",
+                        detail: "Saving reward public key for your local miner/node…",
+                        spec: ModalJobSpec::PayThisWallet { pin: pin_owned },
                     },
                 );
             }
@@ -2693,6 +3161,9 @@ mod tests {
             has_active_wallet: false,
             is_watch_only: false,
             existing_profiles: &[],
+            active_profile: "default",
+            active_handle: None,
+            network: "testnet",
             session_pin: None,
             session_seed: None,
             session_role: SlotRole::Alone,
@@ -2800,8 +3271,15 @@ mod tests {
             } if h == "alice"
         ));
 
-        // Typing "yes" transitions to NewPinFirst(replace = true):
+        // Casual "yes" is rejected on ConfirmReplace — must explicitly type "REPLACE":
         let m = type_str(m, "yes", &ctx);
+        let rejected = step(m, Key::Enter, &ctx);
+        assert!(matches!(rejected.effect, ModalEffect::None));
+        let m = rejected.next_modal.expect("ConfirmReplace stays open on 'yes'");
+        assert!(matches!(m, ActiveModal::ConfirmReplace { error: Some(_), .. }));
+
+        // Typing "REPLACE" transitions to NewPinFirst(replace = true):
+        let m = type_str(m, "REPLACE", &ctx);
         let tr = step(m, Key::Enter, &ctx);
         assert!(tr.left_sensitive);
         let m = tr.next_modal.expect("NewPinFirst");
@@ -2883,7 +3361,8 @@ mod tests {
         assert!(matches!(cancel_step, ActiveModal::SendCancelWindow { .. }));
         let confirm = step(cancel_step, Key::Enter, &ctx).next_modal.unwrap();
 
-        let confirm = type_str(confirm, "stealth", &ctx);
+        // 12.50 out of 50 XCR is 25% (large send guardrail): requires "stealth 12.50":
+        let confirm = type_str(confirm, "stealth 12.50", &ctx);
         let sent = step(confirm, Key::Enter, &ctx);
         assert!(sent.left_sensitive);
         match sent.effect {
@@ -2916,6 +3395,7 @@ mod tests {
                 memo: String::new(),
                 cancel_window_secs: None,
                 available_bits: Some(50 * 1_000_000_000_000),
+                network: "testnet".to_owned(),
                 self_send_warning: false,
                 lookalike_warning: detect_lookalike_address(
                     "address:abcd000000000000000000000000ef90",
@@ -3188,6 +3668,171 @@ mod tests {
                 desired_handle: Some(ref h),
                 ..
             }) if h == "newname"
+        ));
+    }
+
+    #[test]
+    fn usability_guardrails_shield_vault_large_send_duress_and_pay_this_wallet() {
+        let pin = ZeroizingPassphrase::new("real-passphrase-1".to_owned());
+        let seed = ZeroizingSeed::new([7u8; 32]);
+        let ctx = ModalContext {
+            session_pin: Some(&pin),
+            session_seed: Some(&seed),
+            available_bits: Some(100 * 1_000_000_000_000), // 100 XCR
+            network: "mainnet",
+            ..default_ctx()
+        };
+
+        // 1. Human-readable Vault lock duration helper:
+        assert_eq!(format_lock_duration_hours(1), "1 hour");
+        assert_eq!(format_lock_duration_hours(24), "24 hours (1 day)");
+        assert_eq!(format_lock_duration_hours(36), "36 hours (1 day 12 hours)");
+        assert_eq!(format_lock_duration_hours(240), "240 hours (10 days)");
+        assert_eq!(format_lock_duration_hours(8760), "8760 hours (365 days)");
+
+        // 2. Safety Vault long lock (>48h) routes to ShieldVaultConfirm and requires "LOCK":
+        let v = type_str(
+            ActiveModal::VaultDepositHours {
+                amount: "25".to_owned(),
+                buf: String::new(),
+                error: None,
+            },
+            "240",
+            &ctx,
+        );
+        let tr = step(v, Key::Enter, &ctx);
+        assert!(matches!(tr.effect, ModalEffect::None));
+        let confirm = tr.next_modal.expect("ShieldVaultConfirm for VaultDeposit");
+        // Casual "yes" is rejected for >48h lock:
+        let confirm = type_str(confirm, "yes", &ctx);
+        let bad = step(confirm, Key::Enter, &ctx);
+        assert!(matches!(bad.effect, ModalEffect::None));
+        let confirm = bad.next_modal.expect("remains on ShieldVaultConfirm");
+        assert!(matches!(
+            confirm,
+            ActiveModal::ShieldVaultConfirm { error: Some(_), .. }
+        ));
+        // Explicit "LOCK" dispatches VaultDeposit:
+        let confirm = type_str(confirm, "LOCK", &ctx);
+        let ok = step(confirm, Key::Enter, &ctx);
+        assert!(matches!(
+            ok.effect,
+            ModalEffect::DispatchJob {
+                spec: ModalJobSpec::VaultDeposit {
+                    delay_hours: 240,
+                    ..
+                },
+                ..
+            }
+        ));
+
+        // 3. Shielded Private Spend memo routes to ShieldVaultConfirm instead of immediate broadcast:
+        let sm = step(
+            ActiveModal::ShieldedSendMemo {
+                to: "address/shielded:test".to_owned(),
+                amount: "5".to_owned(),
+                buf: String::new(),
+            },
+            Key::Enter,
+            &ctx,
+        );
+        assert!(matches!(sm.effect, ModalEffect::None));
+        let sm_confirm = sm.next_modal.expect("ShieldVaultConfirm for ShieldPrivateSpend");
+        let sm_confirm = type_str(sm_confirm, "yes", &ctx);
+        let sm_ok = step(sm_confirm, Key::Enter, &ctx);
+        assert!(matches!(
+            sm_ok.effect,
+            ModalEffect::DispatchJob {
+                spec: ModalJobSpec::ShieldPrivateSpend { .. },
+                ..
+            }
+        ));
+
+        // 4. Large send (>=25% of 100 XCR) rejects "yes" and requires typing exact amount "50":
+        let large = ActiveModal::SendConfirm {
+            to: "@bob.xcr".to_owned(),
+            amount: "50".to_owned(),
+            memo: String::new(),
+            cancel_window_secs: None,
+            available_bits: ctx.available_bits,
+            network: "mainnet".to_owned(),
+            self_send_warning: false,
+            lookalike_warning: None,
+            buf: String::new(),
+            error: None,
+        };
+        let large = type_str(large, "yes", &ctx);
+        let rejected = step(large, Key::Enter, &ctx);
+        assert!(matches!(rejected.effect, ModalEffect::None));
+        let large = rejected.next_modal.expect("large send stays open on 'yes'");
+        assert!(matches!(
+            large,
+            ActiveModal::SendConfirm { error: Some(_), .. }
+        ));
+        let large = type_str(large, "50", &ctx);
+        let sent = step(large, Key::Enter, &ctx);
+        assert!(matches!(
+            sent.effect,
+            ModalEffect::DispatchJob {
+                spec: ModalJobSpec::SendPayment { .. },
+                ..
+            }
+        ));
+
+        // 5. Duress PIN requires 2-step confirmation (mismatch returns to DuressSetPin):
+        let dp = type_str(
+            ActiveModal::DuressSetPin {
+                real_pin: pin.clone(),
+                buf: SecretInputBuf::passphrase(),
+                error: None,
+            },
+            "decoy-secret-99",
+            &ctx,
+        );
+        let tr = step(dp, Key::Enter, &ctx);
+        assert!(matches!(tr.effect, ModalEffect::None));
+        let dp2 = tr.next_modal.expect("DuressConfirmPin");
+        let dp2 = type_str(dp2, "decoy-typo-99", &ctx);
+        let mismatch = step(dp2, Key::Enter, &ctx);
+        assert!(matches!(mismatch.effect, ModalEffect::None));
+        let retry = mismatch.next_modal.expect("back to DuressSetPin");
+        assert!(matches!(
+            retry,
+            ActiveModal::DuressSetPin { error: Some(_), .. }
+        ));
+        let retry = type_str(retry, "decoy-secret-99", &ctx);
+        let dp2 = step(retry, Key::Enter, &ctx).next_modal.expect("DuressConfirmPin");
+        let dp2 = type_str(dp2, "decoy-secret-99", &ctx);
+        let dp_ok = step(dp2, Key::Enter, &ctx);
+        assert!(matches!(
+            dp_ok.effect,
+            ModalEffect::DispatchJob {
+                spec: ModalJobSpec::SetDuressPin { .. },
+                ..
+            }
+        ));
+
+        // 6. ConfirmPayThisWallet requires "yes" before dispatching PayThisWallet:
+        let pay = ActiveModal::ConfirmPayThisWallet {
+            current_target: Some("profile 'treasury' (address:abcd)".to_owned()),
+            new_profile: "default".to_owned(),
+            new_address: "address:1234".to_owned(),
+            pin: pin.clone(),
+            buf: String::new(),
+            error: None,
+        };
+        let pay = type_str(pay, "no", &ctx);
+        let pay_bad = step(pay, Key::Enter, &ctx);
+        assert!(matches!(pay_bad.effect, ModalEffect::None));
+        let pay = pay_bad.next_modal.expect("ConfirmPayThisWallet stays open");
+        let pay = type_str(pay, "yes", &ctx);
+        let pay_ok = step(pay, Key::Enter, &ctx);
+        assert!(matches!(
+            pay_ok.effect,
+            ModalEffect::DispatchJob {
+                spec: ModalJobSpec::PayThisWallet { .. },
+                ..
+            }
         ));
     }
 }

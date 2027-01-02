@@ -2121,6 +2121,7 @@ fn regression_guard_iron_protocol_boundary_in_xcr_core() {
     // - `XCRSSR01`: local rebuildable sealed-state-root index (`seal_chain_store.rs`)
     // - `XCRTRR01`: local rebuildable trusted RPO-256 committee roots cache (`durability_engine.rs`)
     // - `XCRPGSL1`: local anti-equivocation slot-hash sidecar (`payment_guards.rs`)
+    // - `XCRADM01`: local non-interop epoch admission floor sidecar (`compute.rs`)
     // - `XCRSST01` / `XCRSST02`: local LSM SSTable format (`disk_state_store.rs`, imported from
     //   `xcr_state::disk_formats`)
     const ALLOWED_LOCAL_CACHE_MAGICS: &[(&str, &str)] = &[
@@ -2138,6 +2139,7 @@ fn regression_guard_iron_protocol_boundary_in_xcr_core() {
             "XCRPGSL1",
             "crates/xcr-node/src/mesh_node/payment_guards.rs",
         ),
+        ("XCRADM01", "crates/xcr-node/src/mesh_node/compute.rs"),
         ("XCRSST01", "crates/xcr-wal-store/src/disk_state_store.rs"),
         ("XCRSST02", "crates/xcr-wal-store/src/disk_state_store.rs"),
     ];

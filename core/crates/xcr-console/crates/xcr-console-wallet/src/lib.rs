@@ -29,7 +29,7 @@ pub use ops::{
     account_identity, account_identity_with_role, approve_handle_pin, authorize_stateless_guardian,
     balance_line, balance_line_passive, balance_line_passive_with_seed, balance_line_with_seed,
     consolidate_shielded_notes_batched, corroborate_handle_peers, create_profile_wallet,
-    create_wallet, emergency_exit_pool_note, export_presigned_heartbeats,
+    create_wallet, current_pay_to_summary, emergency_exit_pool_note, export_presigned_heartbeats,
     fetch_light_client_checkpoint, format_exact_xcr, guardian_status_summary,
     guardian_status_summary_with_seed, issue_fee_sponsorship_voucher, list_handle_pins,
     pay_this_wallet, pay_this_wallet_with_override, reannounce_stealth_output,

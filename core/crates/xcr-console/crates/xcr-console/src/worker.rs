@@ -911,6 +911,10 @@ pub(crate) enum ActionJobKind {
     NodeReadiness {
         layout: Layout,
     },
+    TriggerNodeUpdate {
+        layout: Layout,
+        exe: Result<PathBuf, String>,
+    },
     SendCancellablePayment {
         layout: Layout,
         seed: ZeroizingSeed,
@@ -1887,7 +1891,10 @@ fn execute_action_job_kind(job: ActionJobKind) -> ActionResultKind {
         ActionJobKind::NodeLogs { layout } => {
             let lines = xcr_console_node::tail_log_lines(&layout, 200);
             ActionResultKind::ModalReady {
-                modal: ActiveModal::NodeLogs { lines },
+                modal: ActiveModal::NodeLogs {
+                    lines,
+                    filter: crate::state::LogFilter::All,
+                },
                 refresh_telemetry: false,
                 refresh_security: false,
             }
@@ -1897,6 +1904,31 @@ fn execute_action_job_kind(job: ActionJobKind) -> ActionResultKind {
             ActionResultKind::ModalReady {
                 modal: ActiveModal::NodeReadiness { report },
                 refresh_telemetry: false,
+                refresh_security: false,
+            }
+        }
+        ActionJobKind::TriggerNodeUpdate { layout, exe } => {
+            let report = xcr_console_node::trigger_node_update_at(&layout, exe.as_deref().ok());
+            let tone = if report.ok {
+                Tone::Success
+            } else {
+                Tone::Danger
+            };
+            let mut lines = Vec::with_capacity(report.lines.len());
+            for (idx, line) in report.lines.iter().enumerate() {
+                if idx == 0 {
+                    lines.push(DialogLine::Chip(tone, sanitize_untrusted_text(line)));
+                } else {
+                    lines.push(DialogLine::Text(sanitize_untrusted_text(line)));
+                }
+            }
+            ActionResultKind::ModalReady {
+                modal: ActiveModal::Message {
+                    title: sanitize_untrusted_text(&report.title),
+                    tone,
+                    lines,
+                },
+                refresh_telemetry: true,
                 refresh_security: false,
             }
         }

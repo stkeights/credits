@@ -346,6 +346,25 @@ impl NodeState {
                         .ingest_release_document(&manifest_text, self.consensus.active_epoch.0)
                     {
                         Ok(true) => {
+                            let newest = self
+                                .updater
+                                .swarm_updater
+                                .status_snapshot(
+                                    self.consensus.active_epoch,
+                                    &self.config.rules,
+                                    &[],
+                                )
+                                .latest_seen_build;
+                            if newest > xcr_primitives::BUILD_NUMBER {
+                                crate::logging::log_event(
+                                    crate::logging::LogLevel::Error,
+                                    "upgrade",
+                                    &format!(
+                                        "OUT OF DATE: this miner is build {}; a signed release for build {newest} is on the network. Update this miner and wallet. See docs/UPGRADES.md.",
+                                        xcr_primitives::BUILD_NUMBER,
+                                    ),
+                                );
+                            }
                             broadcast_reliable(
                                 &mut self.peers.endpoint,
                                 &mut self.peers.sessions,
@@ -855,17 +874,26 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         let now = Instant::now();
-        if self.consensus.standby_locked || !self.peers.p2p_request_budget.allow_request(src, now) {
+        if self.consensus.standby_locked {
             return Ok(Flow::Continue);
         }
         let Some(op_id) = xcr_p2p::rpc::consensus_tx_op_id(&self.config.chain, &tx) else {
             self.record_peer_misbehavior(src, 1);
             return Ok(Flow::Continue);
         };
+        // Check deduplication BEFORE deducting from either request bucket.
         if self.settlement.contract_ops.contains_held(&op_id) {
             if self.peers.private_relay.cancel(&op_id) {
                 self.drive_bft_dag();
             }
+            return Ok(Flow::Continue);
+        }
+        let allowed = if self.is_seal_or_dag_referenced_op(&op_id) {
+            self.peers.p2p_request_budget.allow_consensus_request(src, now)
+        } else {
+            self.peers.p2p_request_budget.allow_gossip_request(src, now)
+        };
+        if !allowed {
             return Ok(Flow::Continue);
         }
         let Some(ctx) = xcr_contracts::consensus_tx::ConsensusTx::decode(&tx) else {
@@ -929,21 +957,30 @@ impl NodeState {
         let wrapped_req = NodeRpcRequest::SubmitConsensusTx {
             tx_bytes: tx.clone(),
         };
-        let eligible = matches!(
-            self.check_contract_op(&wrapped_req, tx.len()),
-            Ok(contract_ops::OpCheck::WouldRun { .. })
-        );
+        // Lane 1 ingress policy: keep body if referenced by a certified seal, but mark
+        // `eligible = false` so upgraded validators neither propose nor re-gossip blocked txs.
+        let eligible = self.lane1_ingress_block_reason_for_consensus_tx(&ctx).is_none()
+            && matches!(
+                self.check_contract_op(&wrapped_req, tx.len()),
+                Ok(contract_ops::OpCheck::WouldRun { .. })
+            );
         if eligible {
             self.settlement.contract_ops.drop_receipt(&op_id);
             self.maybe_issue_relay_ack(src, xcr_ponc::RelayTrafficKind::ContractOp, 5, &op_id);
         }
-        if self.settlement.contract_ops.admit_consensus_tx(
+        let admitted = self.settlement.contract_ops.admit_consensus_tx(
             op_id,
             tx.clone(),
             &ctx.payload,
             eligible,
             now,
-        ) && eligible
+        );
+        if self.consensus.bft_dag.is_certified_op(&op_id) {
+            self.settlement
+                .contract_ops
+                .persist_certified_dag_op(self.consensus.active_epoch, op_id);
+        }
+        if admitted && eligible
         {
             self.broadcast_contract_op_gossip(Some(src), &P2pMessage::ConsensusTxOp { tx });
             self.drive_bft_dag();

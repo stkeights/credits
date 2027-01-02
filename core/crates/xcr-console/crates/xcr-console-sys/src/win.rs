@@ -154,6 +154,7 @@ unsafe extern "system" {
     fn GlobalLock(hMem: isize) -> *mut core::ffi::c_void;
     fn GlobalUnlock(hMem: isize) -> i32;
     fn GlobalFree(hMem: isize) -> isize;
+    fn GlobalSize(hMem: isize) -> usize;
 }
 
 #[link(name = "user32")]
@@ -161,7 +162,14 @@ unsafe extern "system" {
     fn OpenClipboard(hWndNewOwner: isize) -> i32;
     fn EmptyClipboard() -> i32;
     fn SetClipboardData(uFormat: u32, hMem: isize) -> isize;
+    fn GetClipboardData(uFormat: u32) -> isize;
     fn CloseClipboard() -> i32;
+}
+
+static VT_OUTPUT_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn vt_output_enabled() -> bool {
+    VT_OUTPUT_ENABLED.load(Ordering::Relaxed)
 }
 
 const GMEM_MOVEABLE: u32 = 0x0002;
@@ -380,13 +388,16 @@ pub(crate) fn enable_vt_and_utf8() {
         let handle = GetStdHandle(STD_OUTPUT_HANDLE);
         if handle != 0 && handle != -1 {
             let mut mode: u32 = 0;
-            if GetConsoleMode(handle, &raw mut mode) != 0
-                && SetConsoleMode(
+            if GetConsoleMode(handle, &raw mut mode) != 0 {
+                if SetConsoleMode(
                     handle,
                     mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-                ) == 0
-            {
-                let _ = SetConsoleMode(handle, mode | ENABLE_PROCESSED_OUTPUT);
+                ) != 0
+                {
+                    VT_OUTPUT_ENABLED.store(true, Ordering::Relaxed);
+                } else {
+                    let _ = SetConsoleMode(handle, mode | ENABLE_PROCESSED_OUTPUT);
+                }
             }
         }
     }
@@ -458,8 +469,10 @@ pub(crate) fn enter_raw_mode() -> Option<SavedConsole> {
         if SetConsoleMode(
             stdout_handle,
             out_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-        ) == 0
+        ) != 0
         {
+            VT_OUTPUT_ENABLED.store(true, Ordering::Relaxed);
+        } else {
             let _ = SetConsoleMode(stdout_handle, out_mode | ENABLE_PROCESSED_OUTPUT);
         }
         Some(SavedConsole {
@@ -584,15 +597,43 @@ pub(crate) fn poll_console_events(
             }
             avail = avail.saturating_sub(read_count);
             let count = (read_count as usize).min(buf.0.len());
-            for rec in &buf.0[..count] {
-                decode_record(rec, high_surrogate, queue);
-            }
+            decode_record_batch(&buf.0[..count], high_surrogate, queue);
             xcr_secrets::zeroize_slice(&mut buf.0[..count]);
         }
 
         if !queue.is_empty() || capped.is_zero() || Instant::now() >= deadline {
             return;
         }
+    }
+}
+
+/// Decodes a batch of Win32 `InputRecord`s, bracketing multi-event clipboard paste bursts
+/// (`>= 4` key-down events arriving in one `ReadConsoleInputW` call alongside a newline or
+/// multiple characters) with `Key::PasteStart` / `Key::PasteEnd` so multi-line pastes (such as
+/// 24-word recovery phrases) collapse cleanly instead of prematurely submitting on line 1.
+fn decode_record_batch(
+    records: &[InputRecord],
+    high_surrogate: &mut Option<u16>,
+    queue: &mut EventRing,
+) {
+    let key_downs = records
+        .iter()
+        .filter(|r| r.event_type == KEY_EVENT && r.event.b_key_down != 0)
+        .count();
+    let has_newline = records.iter().any(|r| {
+        r.event_type == KEY_EVENT
+            && r.event.b_key_down != 0
+            && (r.event.w_virtual_key_code == 0x0D || r.event.u_char == 0x0D || r.event.u_char == 0x0A)
+    });
+    let is_burst_paste = key_downs >= 4 && has_newline;
+    if is_burst_paste {
+        queue.push_back(Event::Key(Key::PasteStart));
+    }
+    for rec in records {
+        decode_record(rec, high_surrogate, queue);
+    }
+    if is_burst_paste {
+        queue.push_back(Event::Key(Key::PasteEnd));
     }
 }
 
@@ -632,6 +673,11 @@ fn decode_record(rec: &InputRecord, high_surrogate: &mut Option<u16>, queue: &mu
                         queue.push_back(Event::Key(Key::CtrlU));
                         return;
                     }
+                    0x56 => {
+                        wipe_option_u16(high_surrogate);
+                        queue.push_back(Event::Key(Key::CtrlV));
+                        return;
+                    }
                     0x57 => {
                         wipe_option_u16(high_surrogate);
                         queue.push_back(Event::Key(Key::CtrlW));
@@ -643,6 +689,11 @@ fn decode_record(rec: &InputRecord, high_surrogate: &mut Option<u16>, queue: &mu
 
             match vk {
                 0x0D => {
+                    wipe_option_u16(high_surrogate);
+                    queue.push_back(Event::Key(Key::Enter));
+                    return;
+                }
+                _ if u_char == 0x0A || u_char == 0x0D => {
                     wipe_option_u16(high_surrogate);
                     queue.push_back(Event::Key(Key::Enter));
                     return;
@@ -1049,6 +1100,52 @@ pub(crate) fn set_clipboard_text(text: &str) -> bool {
     }
 }
 
+/// Reads UTF-8 text from the Windows clipboard (`CF_UNICODETEXT`), bounded strictly to
+/// `max_bytes` UTF-8 output bytes without spawning any subprocess.
+pub(crate) fn get_clipboard_text(max_bytes: usize) -> Option<String> {
+    if max_bytes == 0 {
+        return None;
+    }
+    // SAFETY: Standard Win32 `OpenClipboard` -> `GetClipboardData(CF_UNICODETEXT)` ->
+    // `GlobalLock`/`GlobalSize` read within allocated bounds -> `GlobalUnlock` -> `CloseClipboard`.
+    unsafe {
+        if OpenClipboard(0) == 0 {
+            return None;
+        }
+        let hmem = GetClipboardData(CF_UNICODETEXT);
+        if hmem == 0 {
+            let _ = CloseClipboard();
+            return None;
+        }
+        let byte_size = GlobalSize(hmem);
+        let max_u16 = (byte_size / core::mem::size_of::<u16>()).min(max_bytes.saturating_mul(2));
+        if max_u16 == 0 {
+            let _ = CloseClipboard();
+            return None;
+        }
+        let ptr = GlobalLock(hmem).cast::<u16>();
+        if ptr.is_null() {
+            let _ = CloseClipboard();
+            return None;
+        }
+        let slice = core::slice::from_raw_parts(ptr, max_u16);
+        let nul_pos = slice.iter().position(|&u| u == 0).unwrap_or(slice.len());
+        let mut out = String::new();
+        for ch_res in char::decode_utf16(slice[..nul_pos].iter().copied()) {
+            let Ok(ch) = ch_res else {
+                continue;
+            };
+            if out.len().saturating_add(ch.len_utf8()) > max_bytes {
+                break;
+            }
+            out.push(ch);
+        }
+        let _ = GlobalUnlock(hmem);
+        let _ = CloseClipboard();
+        (!out.is_empty()).then_some(out)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -1116,5 +1213,80 @@ mod tests {
         decode_record(&lo_rec, &mut hi, &mut q);
         assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::Char('🚀'))));
         assert_eq!(hi, None);
+
+        // Ctrl-V decodes to Key::CtrlV:
+        let ctrl_v = InputRecord {
+            event_type: KEY_EVENT,
+            _pad: 0,
+            event: KeyEventRecord {
+                b_key_down: 1,
+                w_repeat_count: 1,
+                w_virtual_key_code: 0x56,
+                w_virtual_scan_code: 0,
+                u_char: 0,
+                dw_control_key_state: LEFT_CTRL_PRESSED,
+            },
+        };
+        decode_record(&ctrl_v, &mut hi, &mut q);
+        assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::CtrlV)));
+
+        // Multi-line paste burst wraps records in PasteStart / PasteEnd:
+        let burst = [
+            InputRecord {
+                event_type: KEY_EVENT,
+                _pad: 0,
+                event: KeyEventRecord {
+                    b_key_down: 1,
+                    w_repeat_count: 1,
+                    w_virtual_key_code: 0x41,
+                    w_virtual_scan_code: 0,
+                    u_char: u16::from(b'a'),
+                    dw_control_key_state: 0,
+                },
+            },
+            InputRecord {
+                event_type: KEY_EVENT,
+                _pad: 0,
+                event: KeyEventRecord {
+                    b_key_down: 1,
+                    w_repeat_count: 1,
+                    w_virtual_key_code: 0x0D,
+                    w_virtual_scan_code: 0,
+                    u_char: 0x0D,
+                    dw_control_key_state: 0,
+                },
+            },
+            InputRecord {
+                event_type: KEY_EVENT,
+                _pad: 0,
+                event: KeyEventRecord {
+                    b_key_down: 1,
+                    w_repeat_count: 1,
+                    w_virtual_key_code: 0x42,
+                    w_virtual_scan_code: 0,
+                    u_char: u16::from(b'b'),
+                    dw_control_key_state: 0,
+                },
+            },
+            InputRecord {
+                event_type: KEY_EVENT,
+                _pad: 0,
+                event: KeyEventRecord {
+                    b_key_down: 1,
+                    w_repeat_count: 1,
+                    w_virtual_key_code: 0x43,
+                    w_virtual_scan_code: 0,
+                    u_char: u16::from(b'c'),
+                    dw_control_key_state: 0,
+                },
+            },
+        ];
+        decode_record_batch(&burst, &mut hi, &mut q);
+        assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::PasteStart)));
+        assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::Char('a'))));
+        assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::Enter)));
+        assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::Char('b'))));
+        assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::Char('c'))));
+        assert_eq!(q.pop_front_wiping(), Some(Event::Key(Key::PasteEnd)));
     }
 }

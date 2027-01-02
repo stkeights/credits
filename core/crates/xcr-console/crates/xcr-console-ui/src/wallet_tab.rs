@@ -4,7 +4,7 @@
 
 use xcr_console_render::{
     BLUE, BORDER, Canvas, HERO_MUTED, HERO_TEAL, MUTED, PRIMARY, PRIMARY_SOFT, Rect, SURFACE,
-    SURFACE_SUNKEN, Span, TEAL, Tile, Tone, WHITE, address_span_rows, amount, amount_compact,
+    SURFACE_SUNKEN, Span, TEAL, TEXT, Tile, Tone, WHITE, address_span_rows, amount, amount_compact,
     amount_xcr_compact, draw_tile_row, group,
     sanitize_terminal_multiline as sanitize_display_multiline,
     sanitize_terminal_text as sanitize_display_text, sparkline, str_display_width,
@@ -13,8 +13,8 @@ use xcr_console_render::{
 
 use crate::chrome::{draw_actions_bar, draw_network_card, network_tiles};
 use crate::model::{
-    DashboardSnapshotView, GuardianDisplayStatus, Identity, WALLET_ACTIONS, WalletSecurityStatus,
-    action_rows_needed,
+    DashboardSnapshotView, GuardianDisplayStatus, Identity, WalletSecurityStatus,
+    action_rows_needed, actions_for_wallet,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -205,6 +205,24 @@ pub(crate) fn draw_wallet_body(
     }
     y += hero_h + usize::from(rows >= 36);
 
+    if let Some(notice) = snap.outdated_notice.as_deref()
+        && y + 5 < rows
+    {
+        let clean = sanitize_display_text(notice);
+        canvas.fill_surface(Rect::new(cx, y, cw, 1), Tone::Danger.pill_bg(), 0.94);
+        canvas.put_spans(
+            cx + 1,
+            y,
+            cw.saturating_sub(2),
+            &[
+                Span::chip(Tone::Danger, "Out of date [U]"),
+                Span::plain(" ", TEXT),
+                Span::bold(clean, WHITE),
+            ],
+        );
+        y += 1;
+    }
+
     let [epoch, peers, miners, supply, burned, payments] = network_tiles(snap.net, tile_inner);
     let tile_h = if rows >= 38 { 5 } else { 4 };
     if cw >= 72 && rows >= 30 {
@@ -235,7 +253,8 @@ pub(crate) fn draw_wallet_body(
         y += 1;
     }
 
-    let actions_h = action_rows_needed(cw.saturating_sub(2), WALLET_ACTIONS.len());
+    let wallet_actions = actions_for_wallet(who);
+    let actions_h = action_rows_needed(cw.saturating_sub(2), wallet_actions.len());
     let bottom_gap = usize::from(rows >= 38);
     let body_end = rows.saturating_sub(1 + actions_h + bottom_gap);
 
@@ -314,8 +333,8 @@ pub(crate) fn draw_wallet_body(
     draw_actions_bar(
         canvas,
         Rect::new(cx, ay, cw, actions_h),
-        WALLET_ACTIONS,
-        selected_action,
+        wallet_actions,
+        selected_action.min(wallet_actions.len().saturating_sub(1)),
     );
 }
 

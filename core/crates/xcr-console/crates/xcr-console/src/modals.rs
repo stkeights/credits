@@ -18,12 +18,14 @@ use crate::actions::{
     enqueue_working_job, execute_wallet_action, receive_lines, trigger_action_code,
 };
 use crate::modal_machine::{
-    ModalContext, ModalEffect, ModalJobSpec, ModalMachine, NetworkChoice, PALETTE_COMMANDS,
+    ModalContext, ModalEffect, ModalJobSpec, ModalMachine, NetworkChoice,
+    filtered_palette_commands, format_lock_duration_hours, format_pct_tenths, is_large_send,
+    is_mainnet_network, palette_selected_line_index, send_balance_pct_tenths,
 };
 use crate::state::{
-    ActiveModal, AppState, PendingWalletAction, SecretInputBuf, TrackedWallet,
-    derive_identity_from_seed, open_identity_label, sanitize_untrusted_multiline,
-    sanitize_untrusted_text, wipe_string,
+    ActiveModal, AppState, PendingWalletAction, SecretInputBuf, SecurityConfirmOp,
+    ShieldVaultConfirmOp, TrackedWallet, derive_identity_from_seed, open_identity_label,
+    sanitize_untrusted_multiline, sanitize_untrusted_text, wipe_string,
 };
 use crate::worker::{
     ActionJobKind, ActionTx, TelemetrySender, WorkerCmd, map_signature_scheme,
@@ -198,29 +200,57 @@ pub(crate) fn build_modal_view(
             input: None,
             footer_hint: "[y / Enter] Lock & Quit  ·  [n / Esc] Stay".to_owned(),
         },
-        ActiveModal::CommandPalette { selected, .. } => {
+        ActiveModal::CommandPalette { selected, filter } => {
+            let items = filtered_palette_commands(filter);
             let mut lines = Vec::new();
-            let mut last_cat: Option<&str> = None;
-            for (idx, (cat, _code, label)) in PALETTE_COMMANDS.iter().enumerate() {
-                if last_cat != Some(*cat) {
-                    if last_cat.is_some() {
-                        lines.push(DialogLine::Blank);
-                    }
-                    lines.push(DialogLine::Chip(Tone::Primary, (*cat).to_owned()));
-                    last_cat = Some(*cat);
-                }
-                if idx == *selected {
-                    lines.push(DialogLine::Code(format!("▸ {label}")));
+            let filter_chip = if filter.is_empty() {
+                "Filter: type to search commands (e.g. send, backup, logs, guardian)".to_owned()
+            } else {
+                format!(
+                    "Filter: \"{}\" ({} match{}) — [Backspace] edit · [Esc] clear",
+                    sanitize_untrusted_text(filter),
+                    items.len(),
+                    if items.len() == 1 { "" } else { "es" }
+                )
+            };
+            lines.push(DialogLine::Chip(
+                if filter.is_empty() {
+                    Tone::Neutral
                 } else {
-                    lines.push(DialogLine::Text(format!("  {label}")));
+                    Tone::Primary
+                },
+                filter_chip,
+            ));
+            lines.push(DialogLine::Blank);
+            if items.is_empty() {
+                lines.push(DialogLine::Muted(
+                    "No commands match this filter. Press [Backspace] or [Esc] to clear."
+                        .to_owned(),
+                ));
+            } else {
+                let mut last_cat: Option<&str> = None;
+                for (idx, (cat, _code, label)) in items.iter().enumerate() {
+                    if last_cat != Some(*cat) {
+                        if last_cat.is_some() {
+                            lines.push(DialogLine::Blank);
+                        }
+                        lines.push(DialogLine::Chip(Tone::Primary, (*cat).to_owned()));
+                        last_cat = Some(*cat);
+                    }
+                    if idx == *selected {
+                        lines.push(DialogLine::Code(format!("▸ {label}")));
+                    } else {
+                        lines.push(DialogLine::Text(format!("  {label}")));
+                    }
                 }
             }
             OwnedModal {
-                title: "Command Palette (All Wallet, Privacy, Custody & Node Actions)".to_owned(),
+                title: "Command Palette (Type to Search · All Wallet, Privacy & Node Actions)"
+                    .to_owned(),
                 tone: Tone::Primary,
                 lines,
                 input: None,
-                footer_hint: "[↑/↓ PgUp/PgDn] Select  ·  [Enter] Run  ·  [Esc / ?] Close"
+                footer_hint: "[Type] Filter  ·  [↑/↓] Select  ·  [Enter] Run  ·  [Esc] Clear/Close"
                     .to_owned(),
             }
         }
@@ -238,27 +268,45 @@ pub(crate) fn build_modal_view(
                 tone: Tone::Primary,
                 lines,
                 input: None,
-                footer_hint: "[c] Copy primary address  ·  [↑/↓] Scroll  ·  [Esc] Close"
+                footer_hint: "[c] Primary · [1] @Handle · [2] Short · [3] Addr · [4] Stealth · [Esc] Close"
                     .to_owned(),
             }
         }
-        ActiveModal::NodeLogs { lines } => {
-            let body = if lines.is_empty() {
-                vec![DialogLine::Muted(
-                    "No node.log lines recorded yet. Start the node with [1] Start.".to_owned(),
-                )]
+        ActiveModal::NodeLogs { lines, filter } => {
+            let filtered: Vec<&String> = lines.iter().filter(|l| filter.matches(l)).collect();
+            let mut body = vec![
+                DialogLine::Chip(
+                    Tone::Primary,
+                    format!(
+                        "Filter: {} ({} of {} lines) — [a] All · [w] Warn+Err · [e] Errors",
+                        filter.label(),
+                        filtered.len(),
+                        lines.len()
+                    ),
+                ),
+                DialogLine::Blank,
+            ];
+            if filtered.is_empty() {
+                body.push(DialogLine::Muted(if lines.is_empty() {
+                    "No node.log lines recorded yet. Start the node with [1] Start.".to_owned()
+                } else {
+                    "No log lines match the active filter. Press [a] to show all lines.".to_owned()
+                }));
             } else {
-                lines
-                    .iter()
-                    .map(|l| DialogLine::Code(sanitize_untrusted_text(l)))
-                    .collect()
-            };
+                for l in &filtered {
+                    body.push(DialogLine::Code(sanitize_untrusted_text(l)));
+                }
+            }
             OwnedModal {
-                title: format!("Node Log Viewer ({} lines)", lines.len()),
+                title: format!(
+                    "Node Log Viewer ({} · {} lines)",
+                    filter.label(),
+                    filtered.len()
+                ),
                 tone: Tone::Primary,
                 lines: body,
                 input: None,
-                footer_hint: "[↑/↓ PgUp/PgDn Home/End] Scroll  ·  [r] Refresh  ·  [Esc] Close"
+                footer_hint: "[a] All · [w] Warn/Err · [e] Errors · [r] Refresh · [↑/↓] Scroll · [Esc] Close"
                     .to_owned(),
             }
         }
@@ -370,37 +418,71 @@ pub(crate) fn build_modal_view(
             buf,
             desired_handle,
             for_restore_words,
+            active_profile,
+            active_handle,
+            balance_bits,
+            error,
         } => {
             let title = if for_restore_words.is_some() {
-                "Replace Existing Wallet with Restore?"
+                "⚠ Overwrite Existing Wallet with Restore?"
             } else {
-                "Replace Existing Wallet?"
+                "⚠ Overwrite Existing Wallet?"
             };
             let target_desc = match desired_handle {
                 Some(h) => format!("profile '@{}.xcr'", sanitize_untrusted_text(h)),
-                None => "the active profile".to_owned(),
+                None => format!(
+                    "profile '{}'",
+                    sanitize_untrusted_text(if active_profile.is_empty() {
+                        "default"
+                    } else {
+                        active_profile
+                    })
+                ),
             };
+            let handle_suffix = active_handle
+                .as_deref()
+                .filter(|h| !h.is_empty())
+                .map(|h| format!(" ({})", sanitize_untrusted_text(h)))
+                .unwrap_or_default();
+            let risk_banner = match *balance_bits {
+                Some(bits) if bits > 0 => format!(
+                    "AT RISK: {target_desc}{handle_suffix} currently holds {}!",
+                    wallet_ops::format_bits_exact(bits)
+                ),
+                _ => format!("A sealed wallet file already exists for {target_desc}{handle_suffix}."),
+            };
+            let mut lines = vec![
+                DialogLine::Chip(Tone::Danger, risk_banner),
+                DialogLine::Blank,
+                DialogLine::Text(
+                    "Replacing this wallet overwrites its active keystore file. Without its 24 recovery words, any funds in it will be inaccessible."
+                        .to_owned(),
+                ),
+                DialogLine::Muted(
+                    "Tip: Want a second wallet WITHOUT replacing this one? Press [Esc], then press [p] Profiles."
+                        .to_owned(),
+                ),
+                DialogLine::Muted(
+                    "Safety net: a timestamped `.bak` copy of the old encrypted file is automatically saved on disk."
+                        .to_owned(),
+                ),
+            ];
+            if let Some(err) = error {
+                lines.push(DialogLine::Blank);
+                lines.push(DialogLine::Chip(Tone::Danger, sanitize_untrusted_text(err)));
+            }
             OwnedModal {
                 title: title.to_owned(),
-                tone: Tone::Warning,
-                lines: vec![
-                    DialogLine::Chip(
-                        Tone::Warning,
-                        format!("A sealed wallet file already exists for {target_desc}."),
-                    ),
-                    DialogLine::Blank,
-                    DialogLine::Text(
-                        "Replacing it overwrites that wallet file permanently. Make sure you have its 24 recovery words backed up."
-                            .to_owned(),
-                    ),
-                ],
+                tone: Tone::Danger,
+                lines,
                 input: Some(text_input(
-                    "Type yes",
+                    "Type REPLACE",
                     buf,
-                    "type yes to replace, or press Esc to cancel",
+                    "type REPLACE to overwrite, or press Esc to cancel",
                     text_cursor,
                 )),
-                footer_hint: "[Enter] Confirm  ·  [Esc] Cancel".to_owned(),
+                footer_hint: "Type 'REPLACE' + [Enter] to overwrite  ·  [Esc] Keep existing wallet"
+                    .to_owned(),
             }
         }
         ActiveModal::NewPinFirst {
@@ -714,8 +796,13 @@ pub(crate) fn build_modal_view(
                 ),
                 DialogLine::Address(sanitize_untrusted_text(to)),
                 DialogLine::Blank,
+                DialogLine::Chip(
+                    Tone::Primary,
+                    "Recommended for new recipients or large sends: enter `10m` so you have 10 minutes to cancel a mistake."
+                        .to_owned(),
+                ),
                 DialogLine::Muted(
-                    "Optional Cancel Window (10m, 1h, 24h) lets you undo the send before it settles (requires public address or @handle). Leave blank for instant (~1s) finality."
+                    "Cancel Window (`10m`, `1h`, `24h`) makes the send reversible before settlement (public address or @handle). Leave blank for instant (~1s, irreversible) finality."
                         .to_owned(),
                 ),
             ];
@@ -742,6 +829,7 @@ pub(crate) fn build_modal_view(
             memo,
             cancel_window_secs,
             available_bits,
+            network,
             self_send_warning,
             lookalike_warning,
             buf,
@@ -758,16 +846,46 @@ pub(crate) fn build_modal_view(
             let exact_display = parsed_amt
                 .map(wallet_ops::format_exact_xcr)
                 .unwrap_or_else(|| format!("{} XCR", sanitize_untrusted_text(amount)));
+            let pct_tenths = send_balance_pct_tenths(amount, *available_bits);
+            let send_display = match pct_tenths {
+                Some(pct) => format!("{exact_display} ({} of your balance)", format_pct_tenths(pct)),
+                None => exact_display,
+            };
+            let large_send = is_large_send(amount, *available_bits);
+            let expected_amt = sanitize_untrusted_text(amount.trim());
             let fee_display = wallet_ops::format_bits_exact(fee_bits);
             let total_display = wallet_ops::format_bits_exact(total_debit_bits);
 
             let mut lines = Vec::new();
+            let net_clean = sanitize_untrusted_text(network);
+            if is_mainnet_network(network) {
+                lines.push(DialogLine::Chip(
+                    Tone::Danger,
+                    "MAINNET — REAL XCR (permanent value)".to_owned(),
+                ));
+            } else if !net_clean.is_empty() {
+                lines.push(DialogLine::Chip(
+                    Tone::Primary,
+                    format!("PRACTICE NETWORK ({net_clean}) — test coins only"),
+                ));
+            }
             if let Some(similar) = lookalike_warning {
                 lines.push(DialogLine::Chip(
                     Tone::Danger,
                     format!(
                         "⚠ LOOK-ALIKE ADDRESS WARNING: closely resembles {} — check EVERY character!",
                         sanitize_untrusted_text(similar)
+                    ),
+                ));
+            }
+            if large_send {
+                let pct_note = pct_tenths
+                    .map(format_pct_tenths)
+                    .unwrap_or_else(|| ">=25%".to_owned());
+                lines.push(DialogLine::Chip(
+                    Tone::Danger,
+                    format!(
+                        "⚠ LARGE SEND ({pct_note} of your balance) — verify recipient & decimal point!"
                     ),
                 ));
             }
@@ -791,9 +909,15 @@ pub(crate) fn build_modal_view(
                     "Payments are final in ~1 second and cannot be reversed. Check the address:"
                         .to_owned(),
                 ));
+                if large_send {
+                    lines.push(DialogLine::Muted(
+                        "Tip: Press [Esc] and set a 10m cancel window if you want an undo safety net."
+                            .to_owned(),
+                    ));
+                }
             }
             lines.push(DialogLine::Blank);
-            lines.push(DialogLine::KeyVal("Send".to_owned(), exact_display));
+            lines.push(DialogLine::KeyVal("Send".to_owned(), send_display));
             lines.push(DialogLine::KeyVal("Est. fee".to_owned(), fee_display));
             lines.push(DialogLine::KeyVal("Total debit".to_owned(), total_display));
             if let Some(avail) = *available_bits {
@@ -820,15 +944,32 @@ pub(crate) fn build_modal_view(
                 && !trimmed_to.starts_with("address/shielded:")
                 && !trimmed_to.starts_with("address/private:");
             let route_desc = if let Some(window_secs) = cancel_window_secs {
-                format!(
-                    "Cancellable ({} cancel window; type 'yes' to submit)",
-                    wallet_ops::format_cancel_window(*window_secs)
-                )
+                if large_send {
+                    format!(
+                        "Cancellable ({} cancel window; type '{expected_amt}' to submit)",
+                        wallet_ops::format_cancel_window(*window_secs)
+                    )
+                } else {
+                    format!(
+                        "Cancellable ({} cancel window; type 'yes' to submit)",
+                        wallet_ops::format_cancel_window(*window_secs)
+                    )
+                }
             } else if is_direct_stealth_prefixed {
                 "Direct Stealth 1-RTT (IFR-10 · StealthUtxo -> StealthUtxo)".to_owned()
             } else if is_public_addr {
-                "Public Account — type 'public' (transparent) or 'stealth' (1-RTT private)"
-                    .to_owned()
+                if large_send {
+                    format!(
+                        "Public Account — type 'public {expected_amt}' (transparent) or 'stealth {expected_amt}' (private)"
+                    )
+                } else {
+                    "Public Account — type 'public' (transparent) or 'stealth' (1-RTT private)"
+                        .to_owned()
+                }
+            } else if large_send {
+                format!(
+                    "Private default — type '{expected_amt}' (private default) or 'stealth {expected_amt}' (1-RTT stealth)"
+                )
             } else {
                 "Private default — type 'yes' (private default) or 'stealth' (1-RTT direct stealth)"
                     .to_owned()
@@ -845,35 +986,65 @@ pub(crate) fn build_modal_view(
                 lines.push(DialogLine::Chip(Tone::Danger, sanitize_untrusted_text(err)));
             }
             let (label, placeholder, footer) = if cancel_window_secs.is_some() {
-                (
-                    "Type yes",
-                    "yes (submit cancellable send)",
-                    "Type 'yes' + [Enter] to send  ·  [Esc] Cancel",
-                )
+                if large_send {
+                    (
+                        format!("Type {expected_amt}"),
+                        format!("{expected_amt} (confirm large cancellable send)"),
+                        format!("Type '{expected_amt}' + [Enter] to send  ·  [Esc] Cancel"),
+                    )
+                } else {
+                    (
+                        "Type yes".to_owned(),
+                        "yes (submit cancellable send)".to_owned(),
+                        "Type 'yes' + [Enter] to send  ·  [Esc] Cancel".to_owned(),
+                    )
+                }
             } else if is_public_addr {
+                if large_send {
+                    (
+                        format!("Type public/stealth {expected_amt}"),
+                        format!("public {expected_amt} or stealth {expected_amt}"),
+                        format!(
+                            "Type 'public {expected_amt}' or 'stealth {expected_amt}' + [Enter]  ·  [Esc] Cancel"
+                        ),
+                    )
+                } else {
+                    (
+                        "Type public or stealth".to_owned(),
+                        "public (transparent) or stealth (1-RTT private)".to_owned(),
+                        "Type 'public' or 'stealth' + [Enter] to send  ·  [Esc] Cancel".to_owned(),
+                    )
+                }
+            } else if large_send {
                 (
-                    "Type public or stealth",
-                    "public (transparent) or stealth (1-RTT private)",
-                    "Type 'public' or 'stealth' + [Enter] to send  ·  [Esc] Cancel",
+                    format!("Type {expected_amt}"),
+                    format!("{expected_amt} or stealth {expected_amt}"),
+                    format!(
+                        "Type '{expected_amt}' (or 'stealth {expected_amt}') + [Enter]  ·  [Esc] Cancel"
+                    ),
                 )
             } else {
                 (
-                    "Type yes or stealth",
-                    "yes (private default) or stealth (1-RTT direct stealth)",
-                    "Type 'yes' or 'stealth' + [Enter] to send  ·  [Esc] Cancel",
+                    "Type yes or stealth".to_owned(),
+                    "yes (private default) or stealth (1-RTT direct stealth)".to_owned(),
+                    "Type 'yes' or 'stealth' + [Enter] to send  ·  [Esc] Cancel".to_owned(),
                 )
             };
-            let tone = if error.is_some() || lookalike_warning.is_some() {
+            let tone = if error.is_some() || lookalike_warning.is_some() || large_send {
                 Tone::Danger
             } else {
                 Tone::Warning
             };
             OwnedModal {
-                title: "Review & Confirm Payment".to_owned(),
+                title: if large_send {
+                    "⚠ Review & Confirm Large Payment".to_owned()
+                } else {
+                    "Review & Confirm Payment".to_owned()
+                },
                 tone,
                 lines,
-                input: Some(text_input(label, buf, placeholder, text_cursor)),
-                footer_hint: footer.to_owned(),
+                input: Some(text_input(&label, buf, &placeholder, text_cursor)),
+                footer_hint: footer,
             }
         }
         ActiveModal::SelectNetwork {
@@ -893,15 +1064,21 @@ pub(crate) fn build_modal_view(
                 title: "Switch Network".to_owned(),
                 tone: Tone::Primary,
                 lines: vec![
+                    DialogLine::Chip(
+                        Tone::Warning,
+                        "Mainnet uses REAL XCR with real value. Testnet / Devnet coins are for practice only and have zero value."
+                            .to_owned(),
+                    ),
+                    DialogLine::Blank,
                     DialogLine::KeyVal("Current".to_owned(), sanitize_untrusted_text(current)),
                     DialogLine::KeyVal("Mode".to_owned(), mode_note.to_owned()),
                     DialogLine::Blank,
                     DialogLine::Text(
-                        "[1] testnet        — Practice network (auto-cutover pre-launch)"
+                        "[1] testnet        — Practice network (zero-value test coins)"
                             .to_owned(),
                     ),
                     DialogLine::Text(format!(
-                        "[2] mainnet        — Credits Mainnet (genesis {MAINNET_GENESIS_ISO8601})"
+                        "[2] mainnet        — Credits Mainnet (REAL XCR · genesis {MAINNET_GENESIS_ISO8601})"
                     )),
                     DialogLine::Text(
                         "[3] devnet         — Single-machine local devnet (1s epochs)".to_owned(),
@@ -974,10 +1151,23 @@ pub(crate) fn build_modal_view(
             summary,
             buf,
             error,
-            ..
+            op,
         } => {
+            let is_high_risk = matches!(
+                op,
+                SecurityConfirmOp::RegisterEscapeKey {
+                    escape_signed_only: true
+                } | SecurityConfirmOp::RemoveDuressPin
+            );
             let mut lines = vec![
-                DialogLine::Chip(Tone::Warning, sanitize_untrusted_text(summary)),
+                DialogLine::Chip(
+                    if is_high_risk {
+                        Tone::Danger
+                    } else {
+                        Tone::Warning
+                    },
+                    sanitize_untrusted_text(summary),
+                ),
                 DialogLine::Blank,
                 DialogLine::Muted(
                     "Re-enter your wallet passphrase to authorize this post-quantum security change (runs on 16 MiB background worker)."
@@ -990,7 +1180,7 @@ pub(crate) fn build_modal_view(
             }
             OwnedModal {
                 title: sanitize_untrusted_text(title),
-                tone: if error.is_some() {
+                tone: if error.is_some() || is_high_risk {
                     Tone::Danger
                 } else {
                     Tone::Warning
@@ -1290,7 +1480,7 @@ pub(crate) fn build_modal_view(
                 tone: Tone::Primary,
                 lines,
                 input: Some(text_input("Amount (XCR)", buf, "e.g. 10.00", text_cursor)),
-                footer_hint: "[Enter] Shield into PQ ZK Pool  ·  [Esc] Cancel".to_owned(),
+                footer_hint: "[Enter] Review & confirm  ·  [Esc] Cancel".to_owned(),
             }
         }
         ActiveModal::ShieldedUnshieldDest { buf, error } => {
@@ -1336,7 +1526,7 @@ pub(crate) fn build_modal_view(
                 tone: Tone::Primary,
                 lines,
                 input: Some(text_input("Amount (XCR)", buf, "e.g. 5.00", text_cursor)),
-                footer_hint: "[Enter] Prove STARK & Unshield  ·  [Esc] Cancel".to_owned(),
+                footer_hint: "[Enter] Review & confirm  ·  [Esc] Cancel".to_owned(),
             }
         }
         ActiveModal::ShieldedSendTo { buf, error } => {
@@ -1383,7 +1573,7 @@ pub(crate) fn build_modal_view(
                 DialogLine::Muted("Optional encrypted note memo (blank for none).".to_owned()),
             ],
             input: Some(text_input("Memo", buf, "optional note", text_cursor)),
-            footer_hint: "[Enter] Prove STARK & Send Privately  ·  [Esc] Cancel".to_owned(),
+            footer_hint: "[Enter] Review & confirm  ·  [Esc] Cancel".to_owned(),
         },
         ActiveModal::ShieldedInnocentTo { buf, error } => {
             let mut lines = vec![DialogLine::Muted(
@@ -1439,7 +1629,7 @@ pub(crate) fn build_modal_view(
                 tone: Tone::Primary,
                 lines,
                 input: Some(text_input("CleanSet hex", buf, "hex bytes...", text_cursor)),
-                footer_hint: "[Enter] Build InnocentPayment Proof  ·  [Esc] Cancel".to_owned(),
+                footer_hint: "[Enter] Review & confirm  ·  [Esc] Cancel".to_owned(),
             }
         }
         // ====================================================================
@@ -1546,7 +1736,7 @@ pub(crate) fn build_modal_view(
                 tone: Tone::Primary,
                 lines,
                 input: Some(text_input("Delay (hours)", buf, "24 (default)", text_cursor)),
-                footer_hint: "[Enter] Lock in Safety Vault  ·  [Esc] Cancel".to_owned(),
+                footer_hint: "[Enter] Review & confirm lock  ·  [Esc] Cancel".to_owned(),
             }
         }
         ActiveModal::VaultWithdrawAmount { buf, error } => {
@@ -1588,7 +1778,7 @@ pub(crate) fn build_modal_view(
                     "blank = own Account, or address:...",
                     text_cursor,
                 )),
-                footer_hint: "[Enter] Queue Withdrawal  ·  [Esc] Cancel".to_owned(),
+                footer_hint: "[Enter] Review & confirm withdrawal  ·  [Esc] Cancel".to_owned(),
             }
         }
         ActiveModal::VaultCancelId { buf, error } => {
@@ -1606,6 +1796,234 @@ pub(crate) fn build_modal_view(
                 lines,
                 input: Some(text_input("Withdrawal ID", buf, "e.g. 1", text_cursor)),
                 footer_hint: "[Enter] Cancel Withdrawal Immediately  ·  [Esc] Back".to_owned(),
+            }
+        }
+        ActiveModal::ShieldVaultConfirm {
+            op,
+            available_bits,
+            network,
+            buf,
+            error,
+        } => {
+            let mut lines = Vec::new();
+            let net_clean = sanitize_untrusted_text(network);
+            if is_mainnet_network(network) {
+                lines.push(DialogLine::Chip(
+                    Tone::Danger,
+                    "MAINNET — REAL XCR (permanent value)".to_owned(),
+                ));
+            } else if !net_clean.is_empty() {
+                lines.push(DialogLine::Chip(
+                    Tone::Primary,
+                    format!("PRACTICE NETWORK ({net_clean}) — test coins only"),
+                ));
+            }
+            let (title, tone, required_phrase, summary_chip, chip_tone) = match op {
+                ShieldVaultConfirmOp::ShieldDeposit { amount } => {
+                    let large = is_large_send(amount, *available_bits);
+                    let pct_suffix = send_balance_pct_tenths(amount, *available_bits)
+                        .map(|p| format!(" ({} of your balance)", format_pct_tenths(p)))
+                        .unwrap_or_default();
+                    let exact = xcr_sdk::parse_decimal_xcr(amount)
+                        .map(wallet_ops::format_exact_xcr)
+                        .unwrap_or_else(|| format!("{} XCR", sanitize_untrusted_text(amount)));
+                    lines.push(DialogLine::KeyVal(
+                        "Action".to_owned(),
+                        "Shield public XCR into PQ ZK Pool".to_owned(),
+                    ));
+                    lines.push(DialogLine::KeyVal(
+                        "Amount".to_owned(),
+                        format!("{exact}{pct_suffix}"),
+                    ));
+                    let req = if large {
+                        amount.trim().to_owned()
+                    } else {
+                        "yes".to_owned()
+                    };
+                    (
+                        "Review & Confirm Shield Deposit",
+                        if large { Tone::Danger } else { Tone::Warning },
+                        req,
+                        "Moves public balance into your private PQ ZK Shielded Pool.",
+                        if large { Tone::Danger } else { Tone::Warning },
+                    )
+                }
+                ShieldVaultConfirmOp::ShieldUnshield { dest, amount } => {
+                    let exact = xcr_sdk::parse_decimal_xcr(amount)
+                        .map(wallet_ops::format_exact_xcr)
+                        .unwrap_or_else(|| format!("{} XCR", sanitize_untrusted_text(amount)));
+                    lines.push(DialogLine::KeyVal(
+                        "Action".to_owned(),
+                        "Unshield from PQ ZK Pool to transparent Account".to_owned(),
+                    ));
+                    lines.push(DialogLine::KeyVal("Amount".to_owned(), exact));
+                    lines.push(DialogLine::KeyVal(
+                        "Destination".to_owned(),
+                        if dest.is_empty() {
+                            "Your own public Account".to_owned()
+                        } else {
+                            sanitize_untrusted_text(dest)
+                        },
+                    ));
+                    (
+                        "Review & Confirm Unshield",
+                        Tone::Warning,
+                        "yes".to_owned(),
+                        "Unshielded credits become publicly visible on-chain and cannot be reversed.",
+                        Tone::Warning,
+                    )
+                }
+                ShieldVaultConfirmOp::ShieldPrivateSpend { to, amount, memo } => {
+                    let large = is_large_send(amount, *available_bits);
+                    let exact = xcr_sdk::parse_decimal_xcr(amount)
+                        .map(wallet_ops::format_exact_xcr)
+                        .unwrap_or_else(|| format!("{} XCR", sanitize_untrusted_text(amount)));
+                    lines.push(DialogLine::KeyVal(
+                        "Action".to_owned(),
+                        "Private PQ ZK Pool-to-Pool Transfer".to_owned(),
+                    ));
+                    lines.push(DialogLine::KeyVal("Amount".to_owned(), exact));
+                    lines.push(DialogLine::Muted("Recipient:".to_owned()));
+                    lines.push(DialogLine::Address(sanitize_untrusted_text(to)));
+                    if !memo.is_empty() {
+                        lines.push(DialogLine::KeyVal(
+                            "Memo".to_owned(),
+                            sanitize_untrusted_text(memo),
+                        ));
+                    }
+                    let req = if large {
+                        amount.trim().to_owned()
+                    } else {
+                        "yes".to_owned()
+                    };
+                    (
+                        "Review & Confirm Private Transfer",
+                        if large { Tone::Danger } else { Tone::Warning },
+                        req,
+                        "Private ZK transfers are final and CANNOT be reversed. Verify the address!",
+                        if large { Tone::Danger } else { Tone::Warning },
+                    )
+                }
+                ShieldVaultConfirmOp::ShieldInnocentPayment { to, amount, .. } => {
+                    let large = is_large_send(amount, *available_bits);
+                    let exact = xcr_sdk::parse_decimal_xcr(amount)
+                        .map(wallet_ops::format_exact_xcr)
+                        .unwrap_or_else(|| format!("{} XCR", sanitize_untrusted_text(amount)));
+                    lines.push(DialogLine::KeyVal(
+                        "Action".to_owned(),
+                        "Proof of Innocence (InnocentPayment)".to_owned(),
+                    ));
+                    lines.push(DialogLine::KeyVal("Amount".to_owned(), exact));
+                    lines.push(DialogLine::Muted("Recipient:".to_owned()));
+                    lines.push(DialogLine::Address(sanitize_untrusted_text(to)));
+                    let req = if large {
+                        amount.trim().to_owned()
+                    } else {
+                        "yes".to_owned()
+                    };
+                    (
+                        "Review & Confirm InnocentPayment",
+                        if large { Tone::Danger } else { Tone::Warning },
+                        req,
+                        "Irreversible private ZK payment with clean-set membership proof.",
+                        if large { Tone::Danger } else { Tone::Warning },
+                    )
+                }
+                ShieldVaultConfirmOp::VaultDeposit {
+                    amount,
+                    delay_hours,
+                } => {
+                    let long_lock = *delay_hours > 48;
+                    let human_dur = format_lock_duration_hours(*delay_hours);
+                    let pct_suffix = send_balance_pct_tenths(amount, *available_bits)
+                        .map(|p| format!(" ({} of your balance)", format_pct_tenths(p)))
+                        .unwrap_or_default();
+                    let exact = xcr_sdk::parse_decimal_xcr(amount)
+                        .map(wallet_ops::format_exact_xcr)
+                        .unwrap_or_else(|| format!("{} XCR", sanitize_untrusted_text(amount)));
+                    lines.push(DialogLine::KeyVal(
+                        "Action".to_owned(),
+                        "Lock XCR in On-Chain Safety Vault".to_owned(),
+                    ));
+                    lines.push(DialogLine::KeyVal(
+                        "Lock amount".to_owned(),
+                        format!("{exact}{pct_suffix}"),
+                    ));
+                    lines.push(DialogLine::KeyVal("Cooling delay".to_owned(), human_dur.clone()));
+                    let req = if long_lock {
+                        "LOCK".to_owned()
+                    } else {
+                        "yes".to_owned()
+                    };
+                    let msg = if long_lock {
+                        "⚠ LONG LOCK (>48h): these credits CANNOT be spent early until the cooling delay elapses!"
+                    } else {
+                        "Vaulted credits require waiting out the cooling delay before any withdrawal settles."
+                    };
+                    (
+                        if long_lock {
+                            "⚠ Review & Confirm Long Safety Vault Lock"
+                        } else {
+                            "Review & Confirm Safety Vault Deposit"
+                        },
+                        if long_lock {
+                            Tone::Danger
+                        } else {
+                            Tone::Warning
+                        },
+                        req,
+                        msg,
+                        if long_lock {
+                            Tone::Danger
+                        } else {
+                            Tone::Warning
+                        },
+                    )
+                }
+                ShieldVaultConfirmOp::VaultWithdraw { amount, dest } => {
+                    let exact = xcr_sdk::parse_decimal_xcr(amount)
+                        .map(wallet_ops::format_exact_xcr)
+                        .unwrap_or_else(|| format!("{} XCR", sanitize_untrusted_text(amount)));
+                    lines.push(DialogLine::KeyVal(
+                        "Action".to_owned(),
+                        "Queue Time-Locked Safety Vault Withdrawal".to_owned(),
+                    ));
+                    lines.push(DialogLine::KeyVal("Amount".to_owned(), exact));
+                    lines.push(DialogLine::KeyVal(
+                        "Destination".to_owned(),
+                        if dest.is_empty() {
+                            "Your own public Account".to_owned()
+                        } else {
+                            sanitize_untrusted_text(dest)
+                        },
+                    ));
+                    (
+                        "Review & Confirm Vault Withdrawal",
+                        Tone::Warning,
+                        "yes".to_owned(),
+                        "Starts the vault cooling countdown. You can emergency-cancel before it matures.",
+                        Tone::Warning,
+                    )
+                }
+            };
+            lines.insert(1, DialogLine::Chip(chip_tone, summary_chip.to_owned()));
+            lines.insert(2, DialogLine::Blank);
+            if let Some(err) = error {
+                lines.push(DialogLine::Blank);
+                lines.push(DialogLine::Chip(Tone::Danger, sanitize_untrusted_text(err)));
+            }
+            let req_clean = sanitize_untrusted_text(&required_phrase);
+            OwnedModal {
+                title: title.to_owned(),
+                tone: if error.is_some() { Tone::Danger } else { tone },
+                lines,
+                input: Some(text_input(
+                    &format!("Type {req_clean}"),
+                    buf,
+                    &format!("{req_clean} to confirm, or press Esc to cancel"),
+                    text_cursor,
+                )),
+                footer_hint: format!("Type '{req_clean}' + [Enter] to submit  ·  [Esc] Cancel"),
             }
         }
         // ====================================================================
@@ -1673,7 +2091,7 @@ pub(crate) fn build_modal_view(
                 lines.push(DialogLine::Chip(Tone::Danger, sanitize_untrusted_text(err)));
             }
             OwnedModal {
-                title: "Set Duress PIN (XCRENC06 Decoy)".to_owned(),
+                title: "Set Duress PIN · Step 1 of 2 (XCRENC06 Decoy)".to_owned(),
                 tone: Tone::Warning,
                 lines,
                 input: Some(secret_input(
@@ -1682,7 +2100,92 @@ pub(crate) fn build_modal_view(
                     "8+ characters (must differ from real passphrase)",
                     reveal_secret,
                 )),
+                footer_hint: format!(
+                    "[Enter] Next (confirm Duress PIN)  ·  {reveal_hint}  ·  [Esc] Cancel"
+                ),
+            }
+        }
+        ActiveModal::DuressConfirmPin { buf, error, .. } => {
+            let mut lines = vec![DialogLine::Muted(
+                "Type the exact same Duress PIN again to prevent a typo from locking out your decoy wallet or Silent SOS."
+                    .to_owned(),
+            )];
+            if let Some(err) = error {
+                lines.push(DialogLine::Blank);
+                lines.push(DialogLine::Chip(Tone::Danger, sanitize_untrusted_text(err)));
+            }
+            OwnedModal {
+                title: "Confirm Duress PIN · Step 2 of 2 (XCRENC06 Decoy)".to_owned(),
+                tone: Tone::Warning,
+                lines,
+                input: Some(secret_input(
+                    "Confirm Duress PIN",
+                    buf,
+                    "re-enter Duress PIN",
+                    reveal_secret,
+                )),
                 footer_hint: format!("[Enter] Seal Decoy Slot  ·  {reveal_hint}  ·  [Esc] Cancel"),
+            }
+        }
+        ActiveModal::ConfirmPayThisWallet {
+            current_target,
+            new_profile,
+            new_address,
+            buf,
+            error,
+            ..
+        } => {
+            let replacing_existing = current_target.is_some();
+            let current_desc = current_target
+                .as_deref()
+                .map(sanitize_untrusted_text)
+                .unwrap_or_else(|| "Unclaimed (none)".to_owned());
+            let mut lines = vec![
+                DialogLine::Chip(
+                    if replacing_existing {
+                        Tone::Warning
+                    } else {
+                        Tone::Primary
+                    },
+                    if replacing_existing {
+                        "This changes where your local node sends future mining & block rewards."
+                            .to_owned()
+                    } else {
+                        "Links this wallet as the reward destination for your local node/miner."
+                            .to_owned()
+                    },
+                ),
+                DialogLine::Blank,
+                DialogLine::KeyVal("Current target".to_owned(), current_desc),
+                DialogLine::KeyVal(
+                    "New profile".to_owned(),
+                    sanitize_untrusted_text(new_profile),
+                ),
+                DialogLine::Muted("New reward address:".to_owned()),
+                DialogLine::Address(sanitize_untrusted_text(new_address)),
+            ];
+            if let Some(err) = error {
+                lines.push(DialogLine::Blank);
+                lines.push(DialogLine::Chip(Tone::Danger, sanitize_untrusted_text(err)));
+            }
+            OwnedModal {
+                title: "Confirm Miner Reward Target".to_owned(),
+                tone: if error.is_some() {
+                    Tone::Danger
+                } else if replacing_existing {
+                    Tone::Warning
+                } else {
+                    Tone::Primary
+                },
+                lines,
+                input: Some(text_input(
+                    "Type yes",
+                    buf,
+                    "type yes to save reward target, or press Esc to cancel",
+                    text_cursor,
+                )),
+                footer_hint: "Type 'yes' + [Enter] to update rewards  ·  [Esc] Keep unchanged"
+                    .to_owned(),
             }
         }
         ActiveModal::SilentSosPin { buf, error, .. } => {
@@ -1790,6 +2293,7 @@ fn modal_supports_reveal(modal: &ActiveModal) -> bool {
             | ActiveModal::PairReceiveConfirm { .. }
             | ActiveModal::PairReceivePin { .. }
             | ActiveModal::DuressSetPin { .. }
+            | ActiveModal::DuressConfirmPin { .. }
             | ActiveModal::SilentSosPin { .. }
     )
 }
@@ -1908,10 +2412,19 @@ pub(crate) fn handle_modal_key(
         .session
         .as_ref()
         .map_or(wallet_ops::SlotRole::Alone, |s| s.role);
+    let active_profile = wallet_ops::active_profile_name(layout);
+    let active_handle = app
+        .session
+        .as_ref()
+        .and_then(|s| wallet_ops::active_handle_badge_for_role(layout, s.role));
+    let network_name = layout.network_name().to_owned();
     let ctx = ModalContext {
         has_active_wallet,
         is_watch_only,
         existing_profiles: &existing_profiles,
+        active_profile: &active_profile,
+        active_handle: active_handle.as_deref(),
+        network: &network_name,
         session_pin: session_pin_owned.as_ref(),
         session_seed: session_seed_owned.as_ref(),
         session_role,
@@ -1927,10 +2440,10 @@ pub(crate) fn handle_modal_key(
         .is_none_or(|next| std::mem::discriminant(next) != prev_disc);
     if switched {
         app.reset_modal_ui();
-    } else if let Some(ActiveModal::CommandPalette { selected, .. }) = &transition.next_modal {
-        // Keep selected command centered/visible inside CommandPalette viewport:
-        let approx_row = selected.saturating_add(4);
-        app.modal_scroll = approx_row.saturating_sub(8);
+    } else if let Some(ActiveModal::CommandPalette { selected, filter }) = &transition.next_modal {
+        // Keep the exact rendered line of `selected` centered inside CommandPalette viewport:
+        let exact_row = palette_selected_line_index(filter, *selected);
+        app.modal_scroll = exact_row.saturating_sub(6);
     }
     app.modal = transition.next_modal;
     if transition.left_sensitive {
@@ -2354,6 +2867,10 @@ pub(crate) fn handle_modal_key(
                     layout: layout.clone(),
                     real_pin,
                 },
+                ModalJobSpec::PayThisWallet { pin } => ActionJobKind::PayThisWallet {
+                    layout: layout.clone(),
+                    pin,
+                },
                 ModalJobSpec::EnrolSilentSos {
                     real_pin,
                     duress_pin,
@@ -2658,6 +3175,7 @@ mod tests {
                 memo: "private payroll".to_owned(),
                 cancel_window_secs: None,
                 available_bits: Some(10 * 1_000_000_000_000),
+                network: "testnet".to_owned(),
                 self_send_warning: false,
                 lookalike_warning: None,
                 buf: String::new(),
@@ -2860,6 +3378,7 @@ mod tests {
             memo: "private coffee".to_owned(),
             cancel_window_secs: None,
             available_bits: Some(10 * 1_000_000_000_000),
+            network: "testnet".to_owned(),
             self_send_warning: false,
             lookalike_warning: None,
             buf: String::new(),
@@ -3229,6 +3748,9 @@ mod tests {
             own_addresses: &[],
             known_contacts: &[],
             existing_profiles: &[],
+            active_profile: "default",
+            active_handle: None,
+            network: "testnet",
         };
         let mut cursor = None;
         let tr = ModalMachine::step(modal, Key::Enter, &ctx, &mut cursor);

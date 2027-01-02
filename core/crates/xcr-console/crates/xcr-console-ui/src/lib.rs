@@ -22,9 +22,9 @@ pub use model::{
     AccountBalanceView, AccountSignatureScheme, AppTab, ConnectionVia, CutoverStatus,
     DashboardExtras, DashboardSampleView, DashboardSnapshotView, DialogLine, GuardianDisplayStatus,
     Identity, MAX_DASHBOARD_HISTORY_SAMPLES, ModalInput, ModalSpec, ModalView, NODE_ACTIONS,
-    NetworkMetricsView, NodeStatusView, START_NODE_HINT, WALLET_ACTIONS,
-    WOTS_LOW_LEAVES_WARNING_THRESHOLD, WalletSecurityStatus, action_cols_per_row, actions_for_tab,
-    container_bounds,
+    NetworkMetricsView, NodeStatusView, START_NODE_HINT, WALLET_ACTIONS, WALLET_ACTIONS_LOCKED,
+    WALLET_ACTIONS_MISSING, WOTS_LOW_LEAVES_WARNING_THRESHOLD, WalletSecurityStatus,
+    action_cols_per_row, actions_for_tab, actions_for_wallet, container_bounds,
 };
 pub use xcr_console_render::{
     is_unsafe_terminal_char, sanitize, sanitize_terminal_multiline,
@@ -150,6 +150,7 @@ mod tests {
                 "epoch 1233 finalised in 840ms".to_owned(),
                 "epoch 1234 quorum=12 active_miners=7".to_owned(),
             ],
+            outdated_notice: None,
         });
         snap
     }
@@ -438,6 +439,7 @@ mod tests {
             via: Some(ConnectionVia::Local),
             account: Some(AccountBalanceView::public_only(true, bits)),
             log_lines: Vec::new(),
+            outdated_notice: None,
         };
         snap.apply_sample(mk_data(start_bits));
         snap.apply_sample(mk_data(current_bits));
@@ -959,6 +961,7 @@ mod tests {
             via: Some(ConnectionVia::Local),
             account: Some(AccountBalanceView::public_only(true, treasury_bits)),
             log_lines: Vec::new(),
+            outdated_notice: None,
         });
         let id = Identity::Open {
             text: format!("address:{}", "ab12".repeat(16)),
@@ -1019,6 +1022,7 @@ mod tests {
                     (100u128 + i as u128) * BITS_PER_CREDIT,
                 )),
                 log_lines: Vec::new(),
+                outdated_notice: None,
             });
         }
         assert_eq!(snap.peer_history.len(), MAX_DASHBOARD_HISTORY_SAMPLES);
@@ -1061,6 +1065,7 @@ mod tests {
                 3 * BITS_PER_CREDIT,
             )),
             log_lines: Vec::new(),
+            outdated_notice: None,
         });
 
         let id = Identity::Open {
@@ -1152,6 +1157,7 @@ mod tests {
                 0,
             )),
             log_lines: vec!["epoch 525600000 finalised in 720ms (Year 3027)".to_owned()],
+            outdated_notice: None,
         });
 
         let id = Identity::Open {

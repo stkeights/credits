@@ -105,7 +105,7 @@ impl NodeState {
             .retain(|_, at| now.saturating_duration_since(*at) < SEAL_REPLY_EVERY);
         if self.consensus.standby_locked
             || self.consensus.seal.last_reply.contains_key(&src)
-            || !self.peers.p2p_request_budget.allow_request(src, now)
+            || !self.peers.p2p_request_budget.allow_consensus_request(src, now)
         {
             return Ok(Flow::Continue);
         }
@@ -176,13 +176,13 @@ impl NodeState {
         if !replies.is_empty() {
             self.consensus.seal.last_reply.insert(src, now);
         }
-        // Emit the requested seal replies FIRST so optional signer `ValidatorKeyBundle`s never
-        // exhaust `allow_response_bytes` before `SealCommit` / `SealBody` are sent.
+        // Emit the requested seal replies FIRST using the priority response-byte ceiling so
+        // large `SealBody` / `SealCommit` replies are never dropped by the non-priority burst cap.
         for reply in &replies {
             if !self.peers.p2p_request_budget.allow_response_bytes(
                 src,
                 reply.encoded_size_hint(),
-                false,
+                true,
                 now,
             ) {
                 break;
@@ -413,7 +413,52 @@ impl NodeState {
                 })
                 .map(|cert| (cert.epoch, cert.seal_id))
             {
-                self.request_missed_seal_by_id(prover, cert_epoch, seal_id);
+                // Rotate across connected committee/ready peers on each retry tick rather than
+                // pinning exclusively to `prover` (which may have disconnected or throttled).
+                let mut candidates: Vec<SocketAddr> = Vec::new();
+                if self
+                    .peers
+                    .sessions
+                    .get(&prover)
+                    .is_some_and(|p| p.hello.is_some())
+                {
+                    candidates.push(prover);
+                }
+                if let Some(comm) = &self.consensus.committee {
+                    for (&sock, peer) in &self.peers.sessions {
+                        if peer.hello.is_some()
+                            && self.session_matches_committee(&sock, &peer.address, comm)
+                            && !candidates.contains(&sock)
+                        {
+                            candidates.push(sock);
+                        }
+                    }
+                }
+                for peer in self.eligible_sync_peers() {
+                    if !candidates.contains(&peer) {
+                        candidates.push(peer);
+                    }
+                }
+                if candidates.is_empty() {
+                    self.request_missed_seal_by_id(prover, cert_epoch, seal_id);
+                } else {
+                    let now = Instant::now();
+                    self.consensus
+                        .seal
+                        .catch_up_asked
+                        .retain(|_, at| now.saturating_duration_since(*at) < CATCH_UP_REQUEST_EVERY);
+                    let n = candidates.len();
+                    let start = self.consensus.seal.catch_up_peer_cursor % n;
+                    for offset in 0..n {
+                        let idx = (start + offset) % n;
+                        let target = candidates[idx];
+                        if !self.consensus.seal.catch_up_asked.contains_key(&target) {
+                            self.consensus.seal.catch_up_peer_cursor = (idx + 1) % n;
+                            self.request_missed_seal_by_id(target, cert_epoch, seal_id);
+                            break;
+                        }
+                    }
+                }
             }
             return;
         }

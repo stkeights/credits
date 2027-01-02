@@ -393,64 +393,69 @@ impl NodeState {
             .or(self.consensus.last_epoch_difficulty_q8)
     }
 
-    /// Returns whether this node holds direct authenticated sessions with at least a supermajority
-    /// (`>= ceil(2/3 * committee_size)`, counting self if on committee) of the active committee.
-    pub(super) fn has_direct_committee_supermajority(&self) -> bool {
+    /// Computes `(connected_weight, total_weight)` for authenticated active committee members
+    /// (deduplicated by committee validator `Address`, including self if on the active committee).
+    pub(super) fn active_committee_connected_weight(&self) -> (u128, u128) {
         let Some(comm) = &self.consensus.committee else {
-            return false;
+            return (0, 0);
         };
-        let comm_len = comm.members().len();
-        if comm_len == 0 {
-            return false;
+        let total_weight: u128 = comm.members().iter().map(|m| u128::from(m.weight)).sum();
+        if total_weight == 0 {
+            return (0, 0);
         }
-        let self_in = usize::from(comm.get_member(&self.identity.local_address).is_some());
-        if comm_len == 1 {
-            return self_in == 1;
+        let mut connected_members: BTreeSet<Address> = BTreeSet::new();
+        if comm.get_member(&self.identity.local_address).is_some() {
+            connected_members.insert(self.identity.local_address);
         }
-        let needed_total = (comm_len * 2).div_ceil(3);
-        let needed_remote = needed_total.saturating_sub(self_in);
-        let direct_remote = self
-            .peers
-            .sessions
+        for (&sock, peer) in &self.peers.sessions {
+            if peer.hello.is_none() {
+                continue;
+            }
+            if comm.get_member(&peer.address).is_some() {
+                connected_members.insert(peer.address);
+            } else {
+                let canon = xcr_p2p::canonical_peer_addr(sock);
+                if let Some(&val_addr) = self.peers.v4_validator_addrs.get(&canon)
+                    && comm.get_member(&val_addr).is_some()
+                {
+                    connected_members.insert(val_addr);
+                }
+            }
+        }
+        let connected_weight: u128 = connected_members
             .iter()
-            .filter(|(sock, peer)| {
-                peer.hello.is_some() && self.session_matches_committee(sock, &peer.address, comm)
-            })
-            .count();
-        direct_remote >= needed_remote
+            .filter_map(|addr| comm.get_member(addr))
+            .map(|m| u128::from(m.weight))
+            .sum();
+        (connected_weight, total_weight)
     }
 
-    /// Returns active committee member sessions (excluding `exclude`), skipping epidemic fallback
-    /// **ONLY** once direct authenticated committee sessions reach supermajority (`>= ceil(2/3 *
-    /// committee_size)`, `[S3-02]`).
+    /// Returns whether this node holds direct authenticated sessions covering at least `85%` of
+    /// total active committee voting **weight** (counting self if on committee).
+    pub(super) fn has_direct_committee_supermajority(&self) -> bool {
+        let (connected_weight, total_weight) = self.active_committee_connected_weight();
+        total_weight > 0 && connected_weight.saturating_mul(100) >= total_weight.saturating_mul(85)
+    }
+
+    /// Returns active committee member sessions (excluding `exclude`), keeping epidemic fallback
+    /// active until connected authenticated committee **weight** reaches `>= 85%` of total active
+    /// committee weight (not `2/3` by member count, preventing high-weight member starvation).
     pub(super) fn committee_or_mesh_targets(
         &mut self,
         exclude: Option<SocketAddr>,
     ) -> Vec<SocketAddr> {
         let mut targets: Vec<SocketAddr> = Vec::new();
-        let mut have_supermajority = false;
         if let Some(comm) = &self.consensus.committee {
-            let comm_len = comm.members().len();
-            let self_in = usize::from(comm.get_member(&self.identity.local_address).is_some());
-            let needed_remote = if comm_len <= 1 {
-                usize::from(self_in == 0)
-            } else {
-                (comm_len * 2).div_ceil(3).saturating_sub(self_in)
-            };
-            let mut total_direct_comm = 0usize;
             for (&sock, peer) in &self.peers.sessions {
                 if peer.hello.is_some()
                     && self.session_matches_committee(&sock, &peer.address, comm)
+                    && Some(sock) != exclude
                 {
-                    total_direct_comm += 1;
-                    if Some(sock) != exclude {
-                        targets.push(sock);
-                    }
+                    targets.push(sock);
                 }
             }
-            have_supermajority = comm_len > 0 && total_direct_comm >= needed_remote;
         }
-        if have_supermajority {
+        if self.has_direct_committee_supermajority() {
             return targets;
         }
         let fallback = select_epidemic_targets(

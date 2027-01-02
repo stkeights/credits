@@ -149,6 +149,11 @@ pub(super) const RPC_SUBNET_BYTES_PER_SEC: u64 = 1024 * 1024;
 
 /// Bounded per-peer budget map for P2P `Request*` handlers (`H-5`).
 pub(super) const MAX_P2P_BUDGET_PEERS: usize = 2_048;
+/// Dedicated consensus-plane per-peer request bucket (`SealProposal`, `SealVote`, `SealCommit`,
+/// `RequestSeal`, `BftDag*`, and seal-referenced missing bundles/ops). Isolated from gossip so
+/// bursts of `GossipShare` / `FastPay` / `RelayReceiptBundle` / sync can never starve consensus.
+pub(super) const P2P_CONSENSUS_REQ_BURST: u64 = 128;
+pub(super) const P2P_CONSENSUS_REQ_PER_SEC: u64 = 64;
 pub(super) const P2P_REQ_BURST: u64 = 64;
 pub(super) const P2P_REQ_PER_SEC: u64 = 32;
 pub(super) const P2P_BYTES_BURST: u64 = 1024 * 1024;
@@ -361,20 +366,60 @@ impl RpcRateLimiter {
     }
 }
 
-/// Per-peer request-rate and response-bandwidth budget for P2P `Request*` amplification handlers (`H-5`).
+/// Per-peer request-rate and response-bandwidth budget for P2P handlers (`H-5`).
+///
+/// Split into two independent request token buckets:
+/// - `consensus_peers` (`allow_consensus_request`): reserved exclusively for authenticated
+///   committee `SealProposal`, `SealVote`, `SealCommit`, `RequestSeal`, `BftDag*`, and
+///   seal-referenced missing bundles/ops.
+/// - `gossip_peers` (`allow_gossip_request`): used for best-effort traffic (`GossipShare`,
+///   `RelayReceiptBundle`, `FastPay`, `Stealth`, `ContractOp`, `Sketch`, discovery, general sync).
 #[derive(Default)]
 pub(super) struct P2pRequestBudget {
-    peers: BTreeMap<SocketAddr, DualBucket>,
+    consensus_peers: BTreeMap<SocketAddr, DualBucket>,
+    gossip_peers: BTreeMap<SocketAddr, DualBucket>,
     sync_peers: BTreeMap<SocketAddr, DualBucket>,
 }
 
 impl P2pRequestBudget {
-    pub(super) fn allow_request(&mut self, peer: SocketAddr, now: Instant) -> bool {
+    /// Dedicated consensus-plane per-peer request token bucket. Never shares tokens with
+    /// [`Self::allow_gossip_request`].
+    pub(super) fn allow_consensus_request(&mut self, peer: SocketAddr, now: Instant) -> bool {
         let canon = xcr_p2p::canonical_peer_addr(peer);
-        if !self.peers.contains_key(&canon) && self.peers.len() >= MAX_P2P_BUDGET_PEERS {
-            evict_oldest_bucket(&mut self.peers, MAX_P2P_BUDGET_PEERS);
+        if !self.consensus_peers.contains_key(&canon)
+            && self.consensus_peers.len() >= MAX_P2P_BUDGET_PEERS
+        {
+            evict_oldest_bucket(&mut self.consensus_peers, MAX_P2P_BUDGET_PEERS);
         }
-        let b = self.peers.entry(canon).or_insert_with(|| DualBucket {
+        let b = self
+            .consensus_peers
+            .entry(canon)
+            .or_insert_with(|| DualBucket {
+                reqs: TokenBucket::full(P2P_CONSENSUS_REQ_BURST, now),
+                bytes: TokenBucket::full(P2P_SYNC_BYTES_BURST, now),
+                touched: now,
+            });
+        b.touched = now;
+        if !b
+            .reqs
+            .can_take(1, P2P_CONSENSUS_REQ_BURST, P2P_CONSENSUS_REQ_PER_SEC, now)
+        {
+            return false;
+        }
+        b.reqs.take(1);
+        true
+    }
+
+    /// Best-effort gossip/sync per-peer request token bucket. Exhausting this bucket cannot
+    /// block [`Self::allow_consensus_request`].
+    pub(super) fn allow_gossip_request(&mut self, peer: SocketAddr, now: Instant) -> bool {
+        let canon = xcr_p2p::canonical_peer_addr(peer);
+        if !self.gossip_peers.contains_key(&canon)
+            && self.gossip_peers.len() >= MAX_P2P_BUDGET_PEERS
+        {
+            evict_oldest_bucket(&mut self.gossip_peers, MAX_P2P_BUDGET_PEERS);
+        }
+        let b = self.gossip_peers.entry(canon).or_insert_with(|| DualBucket {
             reqs: TokenBucket::full(P2P_REQ_BURST, now),
             bytes: TokenBucket::full(P2P_BYTES_BURST, now),
             touched: now,
@@ -387,11 +432,16 @@ impl P2pRequestBudget {
         true
     }
 
+    /// Alias for [`Self::allow_gossip_request`] retained for best-effort handlers and tests.
+    pub(super) fn allow_request(&mut self, peer: SocketAddr, now: Instant) -> bool {
+        self.allow_gossip_request(peer, now)
+    }
+
     pub(super) fn allow_response_bytes(
         &mut self,
         peer: SocketAddr,
         response_bytes: usize,
-        is_sync: bool,
+        is_priority: bool,
         now: Instant,
     ) -> bool {
         if response_bytes == 0 {
@@ -399,14 +449,14 @@ impl P2pRequestBudget {
         }
         let cost = u64::try_from(response_bytes).unwrap_or(u64::MAX);
         let canon = xcr_p2p::canonical_peer_addr(peer);
-        let (map, burst, rate) = if is_sync {
+        let (map, burst, rate) = if is_priority {
             (
                 &mut self.sync_peers,
                 P2P_SYNC_BYTES_BURST,
                 P2P_SYNC_BYTES_PER_SEC,
             )
         } else {
-            (&mut self.peers, P2P_BYTES_BURST, P2P_BYTES_PER_SEC)
+            (&mut self.gossip_peers, P2P_BYTES_BURST, P2P_BYTES_PER_SEC)
         };
         if !map.contains_key(&canon) && map.len() >= MAX_P2P_BUDGET_PEERS {
             evict_oldest_bucket(map, MAX_P2P_BUDGET_PEERS);
@@ -472,5 +522,49 @@ mod tests {
             assert_eq!(senders.borrow().len(), 1);
             senders.borrow_mut().clear();
         });
+    }
+
+    #[test]
+    fn consensus_request_budget_isolated_from_exhausted_gossip_bucket() {
+        let mut budget = P2pRequestBudget::default();
+        let peer_a: SocketAddr = "127.0.0.1:41001".parse().expect("valid addr");
+        let now = Instant::now();
+
+        // Exhaust peer A's gossip bucket completely to 0.
+        let mut admitted_gossip = 0u64;
+        while budget.allow_gossip_request(peer_a, now) {
+            admitted_gossip += 1;
+        }
+        assert_eq!(admitted_gossip, P2P_REQ_BURST);
+        assert!(
+            !budget.allow_gossip_request(peer_a, now),
+            "gossip bucket must be exhausted"
+        );
+
+        // Even with gossip exhausted, SealProposal / SealVote / SealCommit / BftDagOrderVote
+        // from peer A must still pass `allow_consensus_request`!
+        for frame in ["SealProposal", "SealVote", "SealCommit", "BftDagOrderVote"] {
+            assert!(
+                budget.allow_consensus_request(peer_a, now),
+                "{frame} must pass allow_consensus_request despite exhausted gossip bucket"
+            );
+        }
+    }
+
+    #[test]
+    fn priority_response_bytes_accommodates_large_seal_body() {
+        let mut budget = P2pRequestBudget::default();
+        let peer: SocketAddr = "127.0.0.1:41002".parse().expect("valid addr");
+        let now = Instant::now();
+        // Larger than the 1 MiB non-priority burst, well within the 4 MiB priority ceiling.
+        let large_seal_body = (P2P_BYTES_BURST as usize) + 512 * 1024;
+        assert!(
+            !budget.allow_response_bytes(peer, large_seal_body, false, now),
+            "non-priority bucket rejects oversized SealBody"
+        );
+        assert!(
+            budget.allow_response_bytes(peer, large_seal_body, true, now),
+            "priority bucket must admit large SealBody replies for 1-epoch catch-up"
+        );
     }
 }

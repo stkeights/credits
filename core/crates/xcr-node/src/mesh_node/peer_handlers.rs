@@ -383,8 +383,9 @@ impl NodeState {
         }
 
         // 2c. Reserve `OUTBOUND_SESSION_RESERVE` (25% of `MAX_ESTABLISHED_SESSIONS`) strictly for
-        // outbound sessions so inbound connection floods can never consume 100% of slots (`H-4`):
-        if !peer.outbound && !already_in_sessions {
+        // outbound sessions so inbound connection floods can never consume 100% of slots (`H-4`).
+        // Active committee peers are always exempt so 100% of active committee members can connect.
+        if !peer.outbound && !already_in_sessions && !is_committee_member {
             let inbound_count = self
                 .peers
                 .sessions
@@ -412,15 +413,28 @@ impl NodeState {
             }
         }
 
-        // 3. Enforce global `MAX_ESTABLISHED_SESSIONS = 2_048`, never evicting protected committee
-        // peers and evicting unprotected inbound peers before outbound peers:
+        // 3. Reserve dedicated session slots for 100% of active committee members: non-committee
+        // peers are capped at `MAX_ESTABLISHED_SESSIONS - active_committee_size` (evicting only
+        // unprotected non-committee peers), while active committee members can always claim a
+        // slot by evicting any unprotected non-committee peer. Never evict an active committee
+        // peer to admit a non-committee peer.
+        let active_committee_reserved = self
+            .consensus
+            .committee
+            .as_ref()
+            .map_or(0, |c| c.members().len());
+        let effective_session_limit = if is_committee_member {
+            MAX_ESTABLISHED_SESSIONS
+        } else {
+            MAX_ESTABLISHED_SESSIONS.saturating_sub(active_committee_reserved)
+        };
         while !already_in_sessions
             && self
                 .peers
                 .sessions
                 .len()
                 .saturating_sub(planned_evictions.len())
-                >= MAX_ESTABLISHED_SESSIONS
+                >= effective_session_limit
         {
             let evict = self
                 .peers
@@ -430,7 +444,7 @@ impl NodeState {
                     !planned_evictions.contains(s)
                         && p.address != peer_address
                         && !self.is_protected_session_peer(s, &p.address)
-                        && (peer.outbound || !p.outbound)
+                        && (is_committee_member || peer.outbound || !p.outbound)
                 })
                 .min_by_key(|(_, p)| (p.outbound, p.hello.is_some(), p.last_heard))
                 .map(|(&s, _)| s);
@@ -1370,21 +1384,42 @@ impl NodeState {
             .collect();
         let newer: Vec<&(u16, u16, u64)> =
             announced.iter().filter(|(_, max, _)| *max > ours).collect();
-        if newer.is_empty() || newer.len() * 3 < announced.len() {
+        let newest_peer_build = announced.iter().map(|(_, _, b)| *b).max().unwrap_or(0);
+        let peers_ahead = announced
+            .iter()
+            .filter(|(_, _, b)| *b > xcr_primitives::BUILD_NUMBER)
+            .count();
+        let newest_release = self
+            .updater
+            .swarm_updater
+            .status_snapshot(
+                self.consensus.active_epoch,
+                &self.config.rules,
+                &announced,
+            )
+            .latest_seen_build;
+        let release_ahead = newest_release > xcr_primitives::BUILD_NUMBER;
+        let protocol_behind = !newer.is_empty() && newer.len() * 3 >= announced.len();
+        if !protocol_behind && peers_ahead == 0 && !release_ahead {
             return;
         }
         let highest = newer.iter().map(|(_, max, _)| *max).max().unwrap_or(ours);
-        let newest_build = newer.iter().map(|(_, _, b)| *b).max().unwrap_or(0);
-        crate::logging::log_event(
-            crate::logging::LogLevel::Error,
-            "upgrade",
-            &format!(
+        let newest_build = newest_peer_build.max(newest_release);
+        let message = if protocol_behind {
+            format!(
                 "UPGRADE REQUIRED: {} of {} peers run protocol version {highest} (build {newest_build}); this node knows up to version {ours} (build {}). Update before the upgrade activates or this node will stop following the network. See docs/UPGRADES.md.",
                 newer.len(),
                 announced.len(),
                 xcr_primitives::BUILD_NUMBER,
-            ),
-        );
+            )
+        } else {
+            format!(
+                "OUT OF DATE: this miner is build {}; newest build seen is {newest_build} ({peers_ahead} of {} connected peers). Update this miner and wallet. See docs/UPGRADES.md.",
+                xcr_primitives::BUILD_NUMBER,
+                announced.len(),
+            )
+        };
+        crate::logging::log_event(crate::logging::LogLevel::Error, "upgrade", &message);
         self.peers.last_upgrade_warning = Some(Instant::now());
     }
 
@@ -2579,53 +2614,7 @@ impl NodeState {
         if now.saturating_duration_since(self.peers.last_committee_lookup) >= Duration::from_secs(2)
         {
             self.peers.last_committee_lookup = now;
-            self.sync_committee_transport_priority();
-            let missing_members: Vec<Address> = self
-                .consensus
-                .committee
-                .as_ref()
-                .map(|c| {
-                    c.members()
-                        .iter()
-                        .map(|m| m.address)
-                        .filter(|addr| {
-                            *addr != self.identity.local_address
-                                && !self.peers.sessions.iter().any(|(sock, p)| {
-                                    p.hello.is_some()
-                                        && (p.address == *addr
-                                            || self
-                                                .peers
-                                                .v4_validator_addrs
-                                                .get(&xcr_p2p::canonical_peer_addr(*sock))
-                                                == Some(addr))
-                                })
-                        })
-                        .take(4)
-                        .collect()
-                })
-                .unwrap_or_default();
-            for member in missing_members {
-                if let Some(rec) = self.peers.endpoint_store.get(&member, now).cloned() {
-                    self.dial_committee_endpoint_record(&rec);
-                    continue;
-                }
-                let mut seeds = self.peers.dht.closest_peers(&member, xcr_p2p::KADEMLIA_K);
-                if seeds.is_empty() {
-                    seeds = self
-                        .peers
-                        .sessions
-                        .iter()
-                        .filter(|(_, p)| p.hello.is_some())
-                        .map(|(&sock, p)| PeerDescriptor::new(p.address, p.static_x25519, sock))
-                        .take(xcr_p2p::KADEMLIA_ALPHA)
-                        .collect();
-                }
-                let (_qid, rpcs) = self
-                    .peers
-                    .kademlia_driver
-                    .start_lookup_endpoint(member, seeds, now);
-                self.dispatch_kademlia_rpcs(rpcs);
-            }
+            self.proactively_dial_missing_committee_members(now, 4);
 
             // Refresh at most 1 stale Kademlia routing bucket per maintenance cycle (`[S3-09]`,
             // `S4-13`), using canonical `KademliaRoutingTable::random_target_in_bucket` so bucket
@@ -2681,6 +2670,62 @@ impl NodeState {
                     }
                 }
             }
+        }
+    }
+
+    /// Synchronizes priority queue protection and proactively dials missing active committee
+    /// members (up to `max_dials`, or all missing members on epoch rollover).
+    pub(in crate::mesh_node) fn proactively_dial_missing_committee_members(
+        &mut self,
+        now: Instant,
+        max_dials: usize,
+    ) {
+        self.sync_committee_transport_priority();
+        let missing_members: Vec<Address> = self
+            .consensus
+            .committee
+            .as_ref()
+            .map(|c| {
+                c.members()
+                    .iter()
+                    .map(|m| m.address)
+                    .filter(|addr| {
+                        *addr != self.identity.local_address
+                            && !self.peers.sessions.iter().any(|(sock, p)| {
+                                p.hello.is_some()
+                                    && (p.address == *addr
+                                        || self
+                                            .peers
+                                            .v4_validator_addrs
+                                            .get(&xcr_p2p::canonical_peer_addr(*sock))
+                                            == Some(addr))
+                            })
+                    })
+                    .take(max_dials)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for member in missing_members {
+            if let Some(rec) = self.peers.endpoint_store.get(&member, now).cloned() {
+                self.dial_committee_endpoint_record(&rec);
+                continue;
+            }
+            let mut seeds = self.peers.dht.closest_peers(&member, xcr_p2p::KADEMLIA_K);
+            if seeds.is_empty() {
+                seeds = self
+                    .peers
+                    .sessions
+                    .iter()
+                    .filter(|(_, p)| p.hello.is_some())
+                    .map(|(&sock, p)| PeerDescriptor::new(p.address, p.static_x25519, sock))
+                    .take(xcr_p2p::KADEMLIA_ALPHA)
+                    .collect();
+            }
+            let (_qid, rpcs) = self
+                .peers
+                .kademlia_driver
+                .start_lookup_endpoint(member, seeds, now);
+            self.dispatch_kademlia_rpcs(rpcs);
         }
     }
 }

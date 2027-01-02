@@ -822,6 +822,12 @@ pub(super) fn build_mesh_node_state_with_options(
                     );
                     share_dag.set_baseline_difficulty_q8(bounded);
                 }
+                if let Some((saved_min, saved_base)) =
+                    super::compute::load_epoch_admission_floor_from(&cfg.data_dir, active_epoch)
+                {
+                    share_dag.set_baseline_difficulty_q8(saved_base);
+                    share_dag.set_min_difficulty_q8(saved_min);
+                }
             }
             _ => {
                 crate::logging::log_event(
@@ -836,6 +842,12 @@ pub(super) fn build_mesh_node_state_with_options(
                 committee = None;
             }
         }
+    }
+    if let Some((saved_min, saved_base)) =
+        super::compute::load_epoch_admission_floor_from(&cfg.data_dir, active_epoch)
+    {
+        share_dag.set_baseline_difficulty_q8(saved_base);
+        share_dag.set_min_difficulty_q8(saved_min);
     }
     let saved_epoch_state: Option<EpochStateSnapshot> = None;
     let epoch_state_writer = EpochStateWriter::spawn(cfg.data_dir.clone())?;
@@ -916,7 +928,7 @@ pub(super) fn build_mesh_node_state_with_options(
         }
     }
     commit_tracker.note_epoch_opened(active_epoch, last_seal_time_unix);
-    let contract_ops = contract_ops::ContractOps::open(&cfg.data_dir)?;
+    let contract_ops = contract_ops::ContractOps::open_for_epoch(&cfg.data_dir, active_epoch)?;
     let mut handshake_counter = 1u64;
     let last_maintenance = Instant::now() - Duration::from_secs(1);
     let last_wal_flush = Instant::now();
@@ -1182,6 +1194,7 @@ pub(super) fn build_mesh_node_state_with_options(
             da_sample_limits: BTreeMap::new(),
             wan_sync,
             awaiting_initial_sync,
+            initial_sync_not_newer_peers: BTreeSet::new(),
             failed_sync_peers,
             reconcile_peer_cursor: 0,
             forwarded_vote_requests: BTreeMap::new(),
@@ -1209,6 +1222,9 @@ pub(super) fn build_mesh_node_state_with_options(
             share_meta,
             last_seal_shares,
             last_epoch_difficulty_q8,
+            epoch_admission_persisted: None,
+            epoch_admission_loaded: None,
+            observed_active_epoch_voting: None,
             has_mined_current_epoch,
             main_loop_mine_epoch: active_epoch,
             main_loop_mine_nonce: active_epoch.0.wrapping_mul(131).wrapping_add(1),

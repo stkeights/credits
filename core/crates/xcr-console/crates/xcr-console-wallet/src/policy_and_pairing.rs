@@ -825,10 +825,9 @@ mod tests {
     #[test]
     fn reward_split_policy_pre_stages_mainnet_domain_signed_policy_for_launch_night_cutover() {
         let tmp = xcr_console_node::TempLayout::new("pol-c-c08-cutover");
-        let layout = &tmp.layout;
-        layout
-            .set_network_name_at("auto", xcr_console_node::MAINNET_GENESIS_UNIX - 3_600)
-            .unwrap();
+        let pre_launch = xcr_console_node::MAINNET_GENESIS_UNIX - 3_600;
+        let layout = &tmp.layout.clone().with_clock_unix(pre_launch);
+        layout.set_network_name_at("auto", pre_launch).unwrap();
 
         let _alice =
             create_profile_wallet(layout, Some("@alice.xcr"), "alice-cutover-99", false).unwrap();
@@ -890,10 +889,9 @@ mod tests {
     #[test]
     fn reward_split_policy_preserves_genesis_owner_key_after_in_place_slh_dsa_256s_rotation() {
         let tmp = xcr_console_node::TempLayout::new("pol-high1-slh-rotation");
-        let layout = &tmp.layout;
-        layout
-            .set_network_name_at("auto", xcr_console_node::MAINNET_GENESIS_UNIX - 3_600)
-            .unwrap();
+        let pre_launch = xcr_console_node::MAINNET_GENESIS_UNIX - 3_600;
+        let layout = &tmp.layout.clone().with_clock_unix(pre_launch);
+        layout.set_network_name_at("auto", pre_launch).unwrap();
 
         let _alice =
             create_profile_wallet(layout, Some("@alice.xcr"), "alice-rot-pol-99", false).unwrap();

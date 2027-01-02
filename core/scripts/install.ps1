@@ -1,4 +1,4 @@
-## ============================================================================================== ##
+﻿## ============================================================================================== ##
 ##                          ..::-----::..                                                         ##
 ##                    ..::--=============--::..                     CREDITS (XCR)                 ##
 ##              ..::--=========================--::..               ----------------------------- ##
@@ -67,7 +67,7 @@
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$Repo       = "xcr-org/xcr-core"
+$Repo       = "stkeights/credits"
 $Tag        = if ($env:XCR_VERSION) { $env:XCR_VERSION } else { "" }
 $Channel    = if ($env:XCR_CHANNEL) { $env:XCR_CHANNEL } else { "testnet" }
 $InstallDir = if ($env:XCR_INSTALL_DIR) { $env:XCR_INSTALL_DIR } else { Join-Path $HOME ".credits\bin" }
@@ -78,8 +78,8 @@ $ReleaseClassicalKey = "e040606c01755a9c7c80ea9ef958cb1a3b7ca4814ef84eba14f2545c
 $ReleaseAuthorityKey = "047607a9f259aea2fb71c55a7bced469bc9e5cb5b6652e9126d7b39fea3c7cbc35"
 # xcr-release-verify.exe: the release it is downloaded from and its SHA-256
 # (docs/RELEASE_AND_OPERATIONS.md, "Signed release archives").
-$VerifierTag    = ""
-$VerifierSha256 = ""
+$VerifierTag    = "v0.5.10"
+$VerifierSha256 = "fb7bf1ed47675f103a688d3b11a69760197ed18a05710ccd7487940cf27b08c8"
 
 # A tag, channel or file name is letters, digits, '.', '_' and '-' only.
 function Test-Plain([string]$Name) { return $Name -cmatch '^[A-Za-z0-9_][A-Za-z0-9._-]*$' }

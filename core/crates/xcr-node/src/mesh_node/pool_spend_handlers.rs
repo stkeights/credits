@@ -359,6 +359,34 @@ impl NodeState {
             reply(self, Hash32::ZERO, false, "malformed pool spend");
             return Ok(Flow::Continue);
         };
+        // Lane 1 guard (`P3-CRIT-03`): avoid crossing the one-time 4,096 hot-note sliding-window
+        // boundary in a multi-record `UpsertPqPool` batch until Protocol v2 patches `undo.rs`.
+        // Applied strictly at client RPC submission; certified seals always execute untouched.
+        let hot_notes = self.durability.ledger.pq_pool_notes.len();
+        if hot_notes < xcr_state::MAX_HOT_POOL_NOTE_CIPHERTEXTS {
+            let held_notes: usize = self
+                .settlement
+                .pool_book
+                .held
+                .values()
+                .map(|(s, _)| s.tx.outputs.len())
+                .sum();
+            let incoming_notes = spend.tx.outputs.len();
+            if held_notes > 0
+                && hot_notes
+                    .saturating_add(held_notes)
+                    .saturating_add(incoming_notes)
+                    > xcr_state::MAX_HOT_POOL_NOTE_CIPHERTEXTS
+            {
+                reply(
+                    self,
+                    spend.id,
+                    false,
+                    "shielded pool window boundary busy: retry next epoch",
+                );
+                return Ok(Flow::Continue);
+            }
+        }
         if self.durability.ledger.spent_nullifiers.contains(&spend.id) {
             reply(self, spend.id, true, "pool spend already settled");
             return Ok(Flow::Continue);
@@ -872,10 +900,7 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         let now = Instant::now();
-        if self.consensus.standby_locked
-            || !self.fast_pool_spends()
-            || !self.peers.p2p_request_budget.allow_request(src, now)
-        {
+        if self.consensus.standby_locked || !self.fast_pool_spends() {
             return Ok(Flow::Continue);
         }
         let list = SealPoolSpendList { spends, releases };
@@ -883,6 +908,10 @@ impl NodeState {
             return Ok(Flow::Continue);
         }
         let digest = list.digest();
+        // Check deduplication BEFORE deducting from either request bucket.
+        if self.settlement.pool_book.lists.contains_key(&digest) {
+            return Ok(Flow::Continue);
+        }
         let protected = self.active_seal_pool_list_digests();
         let referenced_by_seal = protected.contains(&digest);
         let from_committee = self
@@ -897,6 +926,14 @@ impl NodeState {
                     .is_some_and(|p| self.session_matches_committee(&src, &p.address, c))
             });
         if !from_committee && !referenced_by_seal {
+            return Ok(Flow::Continue);
+        }
+        let allowed = if referenced_by_seal || from_committee {
+            self.peers.p2p_request_budget.allow_consensus_request(src, now)
+        } else {
+            self.peers.p2p_request_budget.allow_gossip_request(src, now)
+        };
+        if !allowed {
             return Ok(Flow::Continue);
         }
         if self
@@ -920,7 +957,13 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         let now = Instant::now();
-        if !self.peers.p2p_request_budget.allow_request(src, now) {
+        let is_seal_ref = self.active_seal_pool_list_digests().contains(&digest);
+        let allowed = if is_seal_ref {
+            self.peers.p2p_request_budget.allow_consensus_request(src, now)
+        } else {
+            self.peers.p2p_request_budget.allow_gossip_request(src, now)
+        };
+        if !allowed {
             return Ok(Flow::Continue);
         }
         if let Some(list) = self.settlement.pool_book.lists.get(&digest) {
@@ -931,7 +974,7 @@ impl NodeState {
             if self.peers.p2p_request_budget.allow_response_bytes(
                 src,
                 reply.encoded_size_hint(),
-                false,
+                is_seal_ref,
                 now,
             ) {
                 let _ = send_encrypted(

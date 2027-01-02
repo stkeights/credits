@@ -1232,18 +1232,208 @@ fn resolve_node_exe(exe: &Path) -> PathBuf {
 }
 
 fn spawn_detached(exe: &Path, layout: &Layout) -> Result<Child, String> {
+    spawn_detached_with_auto_update(exe, layout, None)
+}
+
+fn spawn_detached_with_auto_update(
+    exe: &Path,
+    layout: &Layout,
+    auto_update_override: Option<&str>,
+) -> Result<Child, String> {
     #[cfg(windows)]
     {
-        match spawn_child(exe, layout, true) {
+        match spawn_child(exe, layout, true, auto_update_override) {
             Ok(child) => Ok(child),
-            Err(_) => {
-                spawn_child(exe, layout, false).map_err(|e| format!("could not start node: {e}"))
-            }
+            Err(_) => spawn_child(exe, layout, false, auto_update_override)
+                .map_err(|e| format!("could not start node: {e}")),
         }
     }
     #[cfg(not(windows))]
     {
-        spawn_child(exe, layout, false).map_err(|e| format!("could not start node: {e}"))
+        spawn_child(exe, layout, false, auto_update_override)
+            .map_err(|e| format!("could not start node: {e}"))
+    }
+}
+
+/// Summary returned to the interactive TUI when the operator presses `[u]` on the red
+/// `Out of date` warning banner.
+#[derive(Clone, Debug)]
+pub struct NodeUpdateTriggerReport {
+    pub title: String,
+    pub ok: bool,
+    pub lines: Vec<String>,
+}
+
+/// Checks local node update state and triggers an immediate update when possible:
+/// 1. If the running local daemon is behind `exe` on disk, restarts it onto `exe` immediately.
+/// 2. If a newer signed P2P release is announced on the mesh and the managed local daemon is not
+///    already running in `eager` auto-update mode, restarts it with `XCR_AUTO_UPDATE=eager` so the
+///    5-gate self-updater pulls, verifies, and applies the release without waiting for canary waves.
+/// 3. Otherwise reports the exact swarm status (staged build, safeguard stage, or peers ahead).
+pub fn trigger_node_update_at(layout: &Layout, exe: Option<&Path>) -> NodeUpdateTriggerReport {
+    if let Some(res) = upgrade_running_daemon_if_outdated(layout) {
+        return match res {
+            Ok(pid) => NodeUpdateTriggerReport {
+                title: "Node Updated & Restarted".to_owned(),
+                ok: true,
+                lines: vec![format!(
+                    "Background node restarted onto the newer xcr-console binary (pid {pid})."
+                )],
+            },
+            Err(err) => NodeUpdateTriggerReport {
+                title: "Node Update Failed".to_owned(),
+                ok: false,
+                lines: vec![err],
+            },
+        };
+    }
+
+    let rpc_addr = match local_rpc(layout) {
+        Ok(addr) => addr,
+        Err(err) => {
+            return NodeUpdateTriggerReport {
+                title: "Local Node Not Reachable".to_owned(),
+                ok: false,
+                lines: vec![
+                    format!("No running local node answered RPC ({err})."),
+                    "Start the node with [1] or replace xcr-console with the newer build."
+                        .to_owned(),
+                ],
+            };
+        }
+    };
+
+    let status = match xcr_p2p::rpc_call(
+        rpc_addr,
+        &xcr_p2p::NodeRpcRequest::GetNodeUpdateStatus,
+        Duration::from_secs(2),
+    ) {
+        Ok(xcr_p2p::NodeRpcResponse::NodeUpdateStatus(st)) => st,
+        Ok(other) => {
+            return NodeUpdateTriggerReport {
+                title: "Update Check Failed".to_owned(),
+                ok: false,
+                lines: vec![format!("Unexpected RPC response from local node: {other:?}")],
+            };
+        }
+        Err(err) => {
+            return NodeUpdateTriggerReport {
+                title: "Update Check Failed".to_owned(),
+                ok: false,
+                lines: vec![format!("Could not query local node update status: {err}")],
+            };
+        }
+    };
+
+    if status.latest_seen_build <= status.current_build && status.peers_ahead_count == 0 {
+        return NodeUpdateTriggerReport {
+            title: "Node Up to Date".to_owned(),
+            ok: true,
+            lines: vec![format!(
+                "Running build {} ({}). No newer release or peers ahead detected.",
+                status.current_build, status.current_version
+            )],
+        };
+    }
+
+    let mut lines = vec![format!(
+        "Running: {} (build {}, auto-update mode: {})",
+        status.current_version, status.current_build, status.auto_update_mode
+    )];
+
+    if status.latest_seen_build > status.current_build {
+        lines.push(format!(
+            "Signed P2P release available: build {} ({} of {} peers ahead)",
+            status.latest_seen_build, status.peers_ahead_count, status.total_peers
+        ));
+        if status.staged_ready_build > status.current_build {
+            lines.push(format!(
+                "Staged & pre-flight passed: build {} (stage: {}, unlock epoch {})",
+                status.staged_ready_build, status.canary_wave, status.rollout_unlock_epoch
+            ));
+        } else {
+            lines.push(format!(
+                "Swarm stage: {} (unlock epoch {})",
+                status.canary_wave, status.rollout_unlock_epoch
+            ));
+        }
+
+        // Avoid killing a daemon already running `canary`/`eager`/`locked-in` while a shadow
+        // replay is in flight (which would reset its 24h shadow progress back to 0). Only restart
+        // into `eager` when auto-update is currently disabled/stage-only, or when the new build is
+        // already staged and ready to boot.
+        let needs_restart_to_enable = status.auto_update_mode.eq_ignore_ascii_case("off")
+            || status.auto_update_mode.eq_ignore_ascii_case("stage")
+            || status.staged_ready_build > status.current_build;
+        if layout.node_dir_override().is_none()
+            && needs_restart_to_enable
+            && let Some(exe_path) = exe
+        {
+            let active_dir = layout.node_dir();
+            if let Err(err) = stop_node_in_dir(&active_dir) {
+                lines.push(format!(
+                    "Could not restart local node into eager auto-update mode: {err}"
+                ));
+                return NodeUpdateTriggerReport {
+                    title: "Update Trigger Incomplete".to_owned(),
+                    ok: false,
+                    lines,
+                };
+            }
+            let resolved = resolve_node_exe(exe_path);
+            match spawn_detached_with_auto_update(&resolved, layout, Some("eager")) {
+                Ok(child) => {
+                    let pid = child.id();
+                    std::thread::spawn(move || {
+                        let mut child = child;
+                        let _ = child.wait();
+                    });
+                    let _ = layout.write_pid(pid);
+                    write_node_version_in_dir(&active_dir);
+                    lines.push(format!(
+                        "Restarted local node (pid {pid}) with auto-update=eager to pull, verify, and apply build {} automatically.",
+                        status.latest_seen_build
+                    ));
+                    return NodeUpdateTriggerReport {
+                        title: "Update Triggered (Eager Swarm)".to_owned(),
+                        ok: true,
+                        lines,
+                    };
+                }
+                Err(err) => {
+                    lines.push(format!("Failed restarting local node in eager mode: {err}"));
+                    return NodeUpdateTriggerReport {
+                        title: "Update Trigger Failed".to_owned(),
+                        ok: false,
+                        lines,
+                    };
+                }
+            }
+        }
+
+        lines.push(
+            "Self-update is already active and will swap automatically once the 5 safety gates (constitution check, shadow replay, and notice period) complete."
+                .to_owned(),
+        );
+        return NodeUpdateTriggerReport {
+            title: "Verified Update In Progress".to_owned(),
+            ok: true,
+            lines,
+        };
+    }
+
+    lines.push(format!(
+        "Peers ahead: {} of {} connected peers are running a newer build.",
+        status.peers_ahead_count, status.total_peers
+    ));
+    lines.push(
+        "No signed P2P swarm release manifest is announced on the mesh yet. Once a signed release is seeded, pressing [u] (or auto-update) will pull and install it automatically; for local/unseeded builds, replace xcr-console with the newer binary and restart."
+            .to_owned(),
+    );
+    NodeUpdateTriggerReport {
+        title: "Newer Peers Detected (No Signed Manifest Yet)".to_owned(),
+        ok: true,
+        lines,
     }
 }
 
@@ -2231,7 +2421,12 @@ fn spawn_cutover_mainnet_detached(
     }
 }
 
-fn spawn_child(exe: &Path, layout: &Layout, breakaway: bool) -> io::Result<Child> {
+fn spawn_child(
+    exe: &Path,
+    layout: &Layout,
+    breakaway: bool,
+    auto_update_override: Option<&str>,
+) -> io::Result<Child> {
     let log_path = layout.log_file();
     let log = open_owner_only_log(&log_path)?;
     let log_err = log.try_clone()?;
@@ -2243,6 +2438,9 @@ fn spawn_child(exe: &Path, layout: &Layout, breakaway: bool) -> io::Result<Child
         .current_dir(&layout.root)
         .env("CREDITS_HOME", &layout.root)
         .env(NODE_LOG_FILE_ENV, &log_path);
+    if let Some(mode) = auto_update_override {
+        cmd.env(xcr_node::self_update::AUTO_UPDATE_ENV, mode);
+    }
     if let Some(override_dir) = layout.node_dir_override() {
         cmd.env("CREDITS_NODE_DIR", override_dir);
     } else {
@@ -2812,6 +3010,9 @@ fn is_known_peer_or_daemon_flag_prefix(s: &str) -> bool {
         "--epoch-ms",
         "--threads",
         "--no-gpu",
+        "--validate-only",
+        "--no-mine",
+        "--mine-schedule",
         "--auto-update",
         "--help",
         "-h",

@@ -70,6 +70,9 @@ pub(super) fn send_rpc_reply_limited(
 /// recursive checkpoint queries, OMR registration/digests, contract dry-runs).
 pub(super) fn extra_rpc_request_cost(req: &NodeRpcRequest) -> u64 {
     match req {
+        // Lane 1 DoS guard (`P3-HIGH-02`): `BestPriceSwap` multi-tier StableSwap routing and
+        // arbitrary `SubmitConsensusTx` atomic bundles carry high CPU cost on untrusted inputs.
+        NodeRpcRequest::BestPriceSwap { .. } | NodeRpcRequest::SubmitConsensusTx { .. } => 24,
         NodeRpcRequest::GetRecursiveCheckpoint { .. }
         | NodeRpcRequest::FetchOmrDigest { .. }
         | NodeRpcRequest::FetchOmrDigestChunk { .. }

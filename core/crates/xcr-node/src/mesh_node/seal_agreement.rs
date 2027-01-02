@@ -108,10 +108,20 @@ const CATCH_UP_REQUEST_EVERY: Duration = Duration::from_millis(500);
 const CATCH_UP_ASKED_KEPT: usize = 64;
 /// The shortest gap between two answers to one peer's requests for a seal.
 const SEAL_REPLY_EVERY: Duration = Duration::from_millis(200);
+/// Maximum `GossipShare`s pushed per `reconcile_missing_known_work` / `broadcast_settled_shares`
+/// pass so multi-fragment share bursts stay strictly below `xcr-p2p`'s `MAX_PENDING_PER_PEER = 8`
+/// reassembly queue alongside `SealProposal`, `SealVote`, `SealBody`, and `BftDag` frames.
+pub(super) const MAX_RECONCILE_SHARES_PER_PROPOSAL: usize = 2;
+/// Per-`(epoch, share_id)` cooldown preventing back-to-back share re-sends across rejecting
+/// validators.
+pub(super) const RECONCILE_SHARE_COOLDOWN: Duration = Duration::from_secs(2);
+/// Hard cap on tracked per-share reconcile cooldown entries.
+const MAX_RECONCILE_COOLDOWN_ENTRIES: usize = 1_024;
 
 /// Committees no bigger than this keep the short timeouts of a small epoch, and a mesh no bigger
-/// than this still hands every seal vote straight to every peer.
-const SEAL_DIRECT_MESH: usize = 8;
+/// than this still hands every seal vote straight to every peer. Mainnet committees are capped
+/// at 21, so every live committee stays on direct delivery.
+const SEAL_DIRECT_MESH: usize = 21;
 /// Peers one relay reaches on a wider mesh before the window moves on.
 const SEAL_RELAY_FANOUT: usize = 6;
 /// Extra round time per committee member past [`SEAL_TIMEOUT_FREE_MEMBERS`].
@@ -290,6 +300,14 @@ pub(crate) struct SealAgreement {
     last_catch_up_sync_try: Option<Instant>,
     /// Monotonic rotation cursor for `ValidatorKeyBundle` attachments in `on_request_seal`.
     bundle_reply_cursor: usize,
+    /// Persistent rotating cursor into `share_dag.shares()` so repeated
+    /// `reconcile_missing_known_work` passes cover every under-credited author fairly without
+    /// starving miners past index 16.
+    pub(super) reconcile_share_cursor: usize,
+    /// Per-`(epoch, share_id)` send cooldown preventing back-to-back reconcile floods.
+    pub(super) reconcile_share_cooldown: BTreeMap<(EpochId, Hash32), Instant>,
+    /// Persistent peer rotation cursor for `drive_proven_behind_catch_up`.
+    pub(super) catch_up_peer_cursor: usize,
     last_reply: BTreeMap<SocketAddr, Instant>,
     /// Monotonic instant when Epoch 0 first reached `min_quorum_peers` settled authors so
     /// `rank > 0` founders always observe the full `genesis_turn_delay_secs(rank)` spacing even
@@ -324,9 +342,19 @@ impl SealAgreement {
             last_divergence_sync_try: None,
             last_catch_up_sync_try: None,
             bundle_reply_cursor: 0,
+            reconcile_share_cursor: 0,
+            reconcile_share_cooldown: BTreeMap::new(),
+            catch_up_peer_cursor: 0,
             last_reply: BTreeMap::new(),
             genesis_quorum_ready_at: None,
         }
+    }
+
+    /// Resets per-epoch reconciliation cursors and cooldown maps on epoch rollover or sync.
+    pub(in crate::mesh_node) fn clear_epoch_reconcile_state(&mut self) {
+        self.reconcile_share_cursor = 0;
+        self.reconcile_share_cooldown.clear();
+        self.catch_up_peer_cursor = 0;
     }
 
     /// Forgets the vote in progress after the node adopted a peer's state by sync.
@@ -341,6 +369,7 @@ impl SealAgreement {
         self.last_divergence_sync_try = None;
         self.last_catch_up_sync_try = None;
         self.genesis_quorum_ready_at = None;
+        self.clear_epoch_reconcile_state();
     }
 
     fn remember(&mut self, seal: DecidedSeal) {

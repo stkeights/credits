@@ -132,6 +132,7 @@ pub struct DashboardSampleView {
     pub via: Option<ConnectionVia>,
     pub account: Option<AccountBalanceView>,
     pub log_lines: Vec<String>,
+    pub outdated_notice: Option<String>,
 }
 
 /// Pure zero-I/O accumulated dashboard telemetry snapshot consumed by
@@ -144,6 +145,7 @@ pub struct DashboardSnapshotView {
     pub via: Option<ConnectionVia>,
     pub account: Option<AccountBalanceView>,
     pub log_lines: Vec<String>,
+    pub outdated_notice: Option<String>,
     pub balance_history: Vec<f64>,
     pub peer_history: Vec<f64>,
     pub readings: usize,
@@ -167,6 +169,7 @@ impl DashboardSnapshotView {
             via: None,
             account: None,
             log_lines: Vec::new(),
+            outdated_notice: None,
             balance_history: Vec::new(),
             peer_history: Vec::new(),
             readings: 0,
@@ -183,6 +186,7 @@ impl DashboardSnapshotView {
         self.via = data.via;
         self.account = data.account;
         self.log_lines = data.log_lines;
+        self.outdated_notice = data.outdated_notice;
 
         let peer_sample = match data.net {
             Some(n) => n.peers as f64,
@@ -233,13 +237,32 @@ impl AppTab {
     }
 }
 
-/// Compact contextual footer actions for the Wallet tab (full action catalog lives in `[?] Commands`).
+/// Compact contextual footer actions for the unlocked Wallet tab (`Identity::Open`).
 pub const WALLET_ACTIONS: &[(&str, &str)] = &[
     ("s", "Send"),
     ("r", "Receive"),
     ("h", "History"),
     ("z", "Shielded"),
     ("v", "Vault"),
+    ("b", "Hide"),
+    ("?", "Commands"),
+    ("q", "Quit"),
+];
+
+/// State-aware Wallet footer actions when no wallet exists yet (`Identity::Missing`).
+pub const WALLET_ACTIONS_MISSING: &[(&str, &str)] = &[
+    ("c", "Create"),
+    ("p", "Profiles"),
+    ("i", "Readiness"),
+    ("?", "Commands"),
+    ("q", "Quit"),
+];
+
+/// State-aware Wallet footer actions while the wallet is locked (`Identity::Locked`).
+pub const WALLET_ACTIONS_LOCKED: &[(&str, &str)] = &[
+    ("u", "Unlock"),
+    ("p", "Profiles"),
+    ("v", "Verify"),
     ("b", "Hide"),
     ("?", "Commands"),
     ("q", "Quit"),
@@ -261,6 +284,15 @@ pub const fn actions_for_tab(tab: AppTab) -> &'static [(&'static str, &'static s
     match tab {
         AppTab::Wallet => WALLET_ACTIONS,
         AppTab::Node => NODE_ACTIONS,
+    }
+}
+
+/// Returns state-aware footer actions for the Wallet tab matching [`Identity`].
+pub const fn actions_for_wallet(who: &Identity) -> &'static [(&'static str, &'static str)] {
+    match who {
+        Identity::Missing => WALLET_ACTIONS_MISSING,
+        Identity::Locked => WALLET_ACTIONS_LOCKED,
+        Identity::Open { .. } => WALLET_ACTIONS,
     }
 }
 

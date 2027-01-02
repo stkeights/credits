@@ -781,13 +781,16 @@ pub(super) fn decode_pool_note_omr_item(bytes: &[u8]) -> Option<(OmrParams, OmrI
     }
 }
 
-/// Strictly production-hardened [`DetectionKey`] parser (`S4-09`): rejects any key whose
-/// parameters fail [`OmrParams::validate_production_security`] (blocking toy 0-bit parameters).
+/// Strictly production-hardened [`DetectionKey`] parser (`S4-09`, `P4-CRIT-01`): pins accepted
+/// wire keys to canonical `{PRODUCTION, PRODUCTION_LOW_FP}` parameters so untrusted `(bfv_t, r_max)`
+/// payloads cannot trigger `O(d^2 * r_max)` CPU hangs in `xcr_crypto::omr`.
 pub(super) fn parse_omr_detection_key_production(bytes: &[u8]) -> Option<DetectionKey> {
     if bytes.is_empty() || bytes.len() > xcr_p2p::rpc::MAX_OMR_CLUE_KEY_BYTES {
         return None;
     }
-    let dk = DetectionKey::from_bytes(bytes).ok()?;
+    let dk = DetectionKey::from_bytes_for_params(bytes, &OmrParams::PRODUCTION)
+        .or_else(|_| DetectionKey::from_bytes_for_params(bytes, &OmrParams::PRODUCTION_LOW_FP))
+        .ok()?;
     dk.params.validate_production_security().ok()?;
     Some(dk)
 }

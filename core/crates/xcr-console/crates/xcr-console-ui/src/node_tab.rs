@@ -109,6 +109,24 @@ pub(crate) fn draw_node_body(
     }
     y += hero_h + usize::from(rows >= 36);
 
+    if let Some(notice) = snap.outdated_notice.as_deref()
+        && y + 5 < rows
+    {
+        let clean = sanitize_display_text(notice);
+        canvas.fill_surface(Rect::new(cx, y, cw, 1), Tone::Danger.pill_bg(), 0.94);
+        canvas.put_spans(
+            cx + 1,
+            y,
+            cw.saturating_sub(2),
+            &[
+                Span::chip(Tone::Danger, "Out of date [U]"),
+                Span::plain(" ", TEXT),
+                Span::bold(clean, WHITE),
+            ],
+        );
+        y += 1;
+    }
+
     if let Some((tone, chip_label, detail)) = cutover.banner_parts(cw < 72)
         && y + 5 < rows
     {
@@ -182,7 +200,7 @@ pub(crate) fn draw_node_body(
     if cw >= 92 && main_h >= 4 {
         let left_w = (cw - 2) * 58 / 100;
         let right_w = cw - 2 - left_w;
-        draw_computer_card(canvas, Rect::new(cx, y, left_w, main_h), status);
+        draw_computer_card(canvas, Rect::new(cx, y, left_w, main_h), status, snap);
         draw_network_card(
             canvas,
             Rect::new(cx + left_w + 2, y, right_w, main_h),
@@ -197,7 +215,7 @@ pub(crate) fn draw_node_body(
         let bot_h = avail_h
             .saturating_sub(top_h)
             .min(main_h.saturating_sub(top_h));
-        draw_computer_card(canvas, Rect::new(cx, y, cw, top_h), status);
+        draw_computer_card(canvas, Rect::new(cx, y, cw, top_h), status, snap);
         y += top_h;
         if bot_h >= 3 {
             draw_network_card(
@@ -211,7 +229,7 @@ pub(crate) fn draw_node_body(
             y += bot_h;
         }
     } else if main_h >= 3 {
-        draw_computer_card(canvas, Rect::new(cx, y, cw, main_h), status);
+        draw_computer_card(canvas, Rect::new(cx, y, cw, main_h), status, snap);
         y += main_h;
     }
 
@@ -295,7 +313,12 @@ fn draw_node_sparkline(canvas: &mut Canvas, rect: Rect, snap: &DashboardSnapshot
     }
 }
 
-fn draw_computer_card(canvas: &mut Canvas, rect: Rect, status: &NodeStatusView) {
+fn draw_computer_card(
+    canvas: &mut Canvas,
+    rect: Rect,
+    status: &NodeStatusView,
+    snap: &DashboardSnapshotView,
+) {
     let badge = if status.running {
         Span::chip(Tone::Success, "Earning")
     } else {
@@ -311,7 +334,16 @@ fn draw_computer_card(canvas: &mut Canvas, rect: Rect, status: &NodeStatusView) 
     let mut cy = rect.y + 1;
     let y_limit = rect.y + 1 + max_rows;
     let headline = if status.running {
-        (Tone::Success, "Earning epoch rewards for this computer")
+        match snap.net {
+            Some(n) if n.peers > 0 => (
+                Tone::Success,
+                "Earning epoch rewards · synced with live peer mesh",
+            ),
+            _ => (
+                Tone::Primary,
+                "Running · bootstrapping peers & waiting for initial sync",
+            ),
+        }
     } else {
         (Tone::Warning, "Stopped · press [1] Start to earn")
     };
@@ -346,17 +378,37 @@ fn draw_computer_card(canvas: &mut Canvas, rect: Rect, status: &NodeStatusView) 
             Some(r) => (r, PRIMARY),
             None => ("inactive".to_owned(), MUTED),
         };
-        canvas.put_spans(rect.x + 2, cy, inner_w, &kv_spans("RPC", &rpc_str, rpc_fg));
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let summary = format!("{rpc_str} · {threads} CPU threads");
+        canvas.put_spans(rect.x + 2, cy, inner_w, &kv_spans("Node", &summary, rpc_fg));
         cy += 1;
     }
     if cy < y_limit {
-        canvas.put_str(
-            rect.x + 2,
-            cy,
-            inner_w,
-            "Closing this console leaves the background node running.",
-            MUTED,
-            false,
-        );
+        let last_err = snap.log_lines.iter().rev().find(|l| {
+            let up = l.to_ascii_uppercase();
+            up.contains("ERROR") || up.contains("WARN") || up.contains("FAILED")
+        });
+        if let Some(err_line) = last_err
+            && (!status.running || snap.net.is_none())
+        {
+            let clean_err = sanitize_display_text(err_line);
+            canvas.put_spans(
+                rect.x + 2,
+                cy,
+                inner_w,
+                &kv_spans("Last issue", &clean_err, Tone::Warning.fg()),
+            );
+        } else {
+            canvas.put_str(
+                rect.x + 2,
+                cy,
+                inner_w,
+                "Closing this console leaves the background node running · [l] filterable logs.",
+                MUTED,
+                false,
+            );
+        }
     }
 }

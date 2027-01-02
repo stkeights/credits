@@ -93,6 +93,11 @@ const MAX_RECEIPTS: usize = 8_192;
 const SEALED_OPS_EPOCHS: u64 = 8;
 /// The least time between two requests for operations this node lacks.
 const OP_REQUEST_EVERY: Duration = Duration::from_millis(200);
+/// Epoch-scoped write-through side-log storing certified BFT DAG op bodies across mid-epoch
+/// restarts, deleted/truncated automatically on epoch seal or state sync.
+const CERTIFIED_DAG_OPS_FILE: &str = "bft_dag_ops.bin";
+const CERTIFIED_DAG_OPS_MAGIC: [u8; 8] = *b"DAGOPS01";
+const CERTIFIED_DAG_OPS_DOMAIN: &str = "NODE.BFT_DAG.CERT_OPS.V1";
 
 struct HeldOp {
     encoded: Vec<u8>,
@@ -124,6 +129,12 @@ pub(crate) struct ContractOps {
     receipt_order: VecDeque<Hash32>,
     /// Where the receipts are kept across a restart; none in tests that run no node.
     receipt_log: Option<side_log::SideLog>,
+    /// Epoch-scoped write-through side-log for certified BFT DAG op bodies so mid-epoch validator
+    /// restarts preserve bodies alongside `dag_votes.bin`.
+    dag_op_log_path: Option<PathBuf>,
+    dag_op_log: Option<side_log::SideLog>,
+    dag_op_log_epoch: EpochId,
+    persisted_dag_ops: BTreeSet<Hash32>,
     /// The operations recent seals ran, for peers catching up (`(epoch, id, encoded, is_consensus_tx)`).
     sealed: VecDeque<(EpochId, Hash32, Vec<u8>, bool)>,
     last_request: Option<Instant>,
@@ -138,13 +149,23 @@ impl ContractOps {
     /// The operations of a node whose data directory is `data_dir`, with the receipts it kept
     /// before it last stopped: a client that sent an operation before a restart still gets
     /// its result.
+    #[cfg(test)]
     pub(crate) fn open(data_dir: &Path) -> io::Result<Self> {
+        Self::open_for_epoch(data_dir, EpochId(0))
+    }
+
+    /// Opens `contract_receipts.bin` AND reloads any epoch-scoped certified BFT DAG op bodies
+    /// persisted in `bft_dag_ops.bin` for `active_epoch` (truncating/deleting stale epochs).
+    pub(crate) fn open_for_epoch(data_dir: &Path, active_epoch: EpochId) -> io::Result<Self> {
         let (log, bodies) = side_log::SideLog::open(
             data_dir.join(RECEIPTS_FILE),
             RECEIPTS_MAGIC,
             RECEIPTS_DOMAIN,
         )?;
-        let mut ops = Self::default();
+        let mut ops = Self {
+            dag_op_log_epoch: active_epoch,
+            ..Self::default()
+        };
         for body in &bodies {
             let (Some(&kind), Some(id)) = (
                 body.first(),
@@ -165,7 +186,102 @@ impl ContractOps {
         }
         ops.receipt_log = Some(log);
         ops.compact_receipts();
+
+        let dag_path = data_dir.join(CERTIFIED_DAG_OPS_FILE);
+        let (mut dag_log, dag_bodies) = side_log::SideLog::open(
+            dag_path.clone(),
+            CERTIFIED_DAG_OPS_MAGIC,
+            CERTIFIED_DAG_OPS_DOMAIN,
+        )?;
+        let now = Instant::now();
+        let mut saw_stale = false;
+        let mut live_records: Vec<Vec<u8>> = Vec::new();
+        for rec in dag_bodies {
+            // Layout: [epoch_u64_le (8B) | id (32B) | is_ctx (1B) | encoded...]
+            if rec.len() <= 41 {
+                saw_stale = true;
+                continue;
+            }
+            let Some(ep_bytes) = rec.get(0..8).and_then(|b| <[u8; 8]>::try_from(b).ok()) else {
+                saw_stale = true;
+                continue;
+            };
+            let rec_epoch = EpochId(u64::from_le_bytes(ep_bytes));
+            if rec_epoch != active_epoch {
+                saw_stale = true;
+                continue;
+            }
+            let Some(id_bytes) = rec.get(8..40).and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
+                saw_stale = true;
+                continue;
+            };
+            let id = Hash32::from_bytes(id_bytes);
+            let is_ctx = rec[40] != 0;
+            let encoded = rec[41..].to_vec();
+            if Self::decode_held_request(&encoded, is_ctx).is_none() {
+                saw_stale = true;
+                continue;
+            }
+            if is_ctx {
+                if let Some(ctx) = xcr_contracts::consensus_tx::ConsensusTx::decode(&encoded) {
+                    ops.admit_consensus_tx(id, encoded, &ctx.payload, true, now);
+                } else {
+                    saw_stale = true;
+                    continue;
+                }
+            } else {
+                ops.admit(id, encoded, true, now);
+            }
+            if ops.persisted_dag_ops.insert(id) {
+                live_records.push(rec);
+            }
+        }
+        if saw_stale {
+            if live_records.is_empty() {
+                let _ = fs::remove_file(&dag_path);
+                dag_log.records = 0;
+            } else {
+                dag_log.rewrite(live_records.iter().map(Vec::as_slice));
+            }
+        }
+        ops.dag_op_log_path = Some(dag_path);
+        ops.dag_op_log = Some(dag_log);
         Ok(ops)
+    }
+
+    /// Write-through persists a certified BFT DAG op body held in memory into the epoch-scoped
+    /// side-log `bft_dag_ops.bin` so a mid-epoch validator restart reloads it immediately.
+    pub(super) fn persist_certified_dag_op(&mut self, epoch: EpochId, id: Hash32) {
+        if self.dag_op_log_epoch != epoch {
+            self.clear_certified_dag_op_log(epoch);
+        }
+        if self.persisted_dag_ops.contains(&id) {
+            return;
+        }
+        let Some((encoded, is_ctx)) = self.body_with_kind(&id) else {
+            return;
+        };
+        let mut rec = Vec::with_capacity(41 + encoded.len());
+        rec.extend_from_slice(&epoch.0.to_le_bytes());
+        rec.extend_from_slice(id.as_bytes());
+        rec.push(u8::from(is_ctx));
+        rec.extend_from_slice(encoded);
+        if let Some(log) = &mut self.dag_op_log {
+            log.append(&rec);
+            self.persisted_dag_ops.insert(id);
+        }
+    }
+
+    /// Truncates/deletes `bft_dag_ops.bin` when advancing to `new_epoch` after seal or sync.
+    pub(super) fn clear_certified_dag_op_log(&mut self, new_epoch: EpochId) {
+        self.dag_op_log_epoch = new_epoch;
+        self.persisted_dag_ops.clear();
+        if let Some(path) = &self.dag_op_log_path {
+            let _ = fs::remove_file(path);
+        }
+        if let Some(log) = &mut self.dag_op_log {
+            log.records = 0;
+        }
     }
 
     fn keep_receipt(&mut self, id: Hash32, receipt: NodeRpcResponse) {
@@ -853,6 +969,65 @@ impl NodeState {
         )
     }
 
+    /// Lane 1 (runtime ingress only; NEVER applied during certified seal execution) guard for
+    /// plain contract operations:
+    /// - Blocks `ParallelLanePay`/`V2` on Mainnet until Protocol v2 preserves `lane_nonces`
+    ///   across dormant account archival (`P3-CRIT-01`).
+    pub(super) fn lane1_ingress_block_reason_for_req(
+        &self,
+        req: &NodeRpcRequest,
+    ) -> Option<&'static str> {
+        if self.config.cfg.network == NetworkProfile::Mainnet
+            && matches!(
+                req,
+                NodeRpcRequest::ParallelLanePay { .. } | NodeRpcRequest::ParallelLanePayV2 { .. }
+            )
+        {
+            return Some(
+                "ParallelLanePay is paused at Mainnet ingress pending Protocol v2 archival-nonce protection",
+            );
+        }
+        None
+    }
+
+    /// Lane 1 (runtime ingress only; NEVER applied during certified seal execution) guard for
+    /// `ConsensusTx` envelopes:
+    /// - Blocks sponsored `ConsensusTx` whose `pm.payer` is absent from pre-execution
+    ///   `ledger.accounts` (`P3-HIGH-01` supply-destruction edge case).
+    /// - Blocks wrapped `ParallelLanePay`/`V2` on Mainnet (`P3-CRIT-01`).
+    pub(super) fn lane1_ingress_block_reason_for_consensus_tx(
+        &self,
+        ctx: &xcr_contracts::consensus_tx::ConsensusTx,
+    ) -> Option<&'static str> {
+        if let Some(pm) = &ctx.paymaster_voucher
+            && !self.durability.ledger.accounts.contains_key(&pm.payer)
+        {
+            return Some(
+                "sponsored ConsensusTx requires an existing pre-execution payer account (Lane 1 guard)",
+            );
+        }
+        if self.config.cfg.network == NetworkProfile::Mainnet {
+            if let Some(inner) = decode_contract_op_with_stage2(&ctx.payload)
+                && let Some(reason) = self.lane1_ingress_block_reason_for_req(&inner)
+            {
+                return Some(reason);
+            }
+            if ctx.opcode == xcr_contracts::bundles::OP_ATOMIC_BUNDLE
+                && let Some((bundle, _, _)) =
+                    xcr_state_transition::bundles::decode_atomic_bundle_payload(&ctx.payload)
+            {
+                for op in &bundle.ops {
+                    if let Some(inner) = decode_contract_op_with_stage2(&op.payload)
+                        && let Some(reason) = self.lane1_ingress_block_reason_for_req(&inner)
+                    {
+                        return Some(reason);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Submits a canonical [`xcr_contracts::consensus_tx::ConsensusTx`] from a client RPC
     /// (`NodeRpcRequest::SubmitConsensusTx`), dry-running the full envelope via
     /// `execute_consensus_tx_on_shard`, admitting the full envelope into `self.contract_ops` keyed
@@ -901,6 +1076,10 @@ impl NodeState {
             );
             return Ok(Flow::Continue);
         };
+        if let Some(reason) = self.lane1_ingress_block_reason_for_consensus_tx(&ctx) {
+            let _ = self.send_rpc_reply_budgeted(src, &NodeRpcResponse::error_clamped(reason));
+            return Ok(Flow::Continue);
+        }
         if !self.admin_received_on_loopback(src)
             && matches!(
                 inner_opt,
@@ -966,6 +1145,10 @@ impl NodeState {
         src: SocketAddr,
         req: &NodeRpcRequest,
     ) -> io::Result<Flow> {
+        if let Some(reason) = self.lane1_ingress_block_reason_for_req(req) {
+            let _ = self.send_rpc_reply_budgeted(src, &NodeRpcResponse::error_clamped(reason));
+            return Ok(Flow::Continue);
+        }
         let Ok(encoded) = req.try_encode() else {
             let _ = self.send_rpc_reply_budgeted(
                 src,
@@ -1044,6 +1227,25 @@ impl NodeState {
         }
     }
 
+    /// Returns whether `id` is explicitly referenced by an active seal body, deferred seal
+    /// proposal, or certified BFT DAG wave for the active epoch, routing its ingress/response
+    /// through the isolated consensus budget so gossip floods cannot starve seal convergence.
+    pub(super) fn is_seal_or_dag_referenced_op(&self, id: &Hash32) -> bool {
+        if self.consensus.seal.round.as_ref().is_some_and(|state| {
+            state.bodies.values().any(|body| body.ops.contains(id))
+                || state.deferred_proposals.values().any(|(_, msg)| {
+                    matches!(msg, P2pMessage::SealProposal { ops, .. } if ops.contains(id))
+                })
+        }) {
+            return true;
+        }
+        self.consensus
+            .bft_dag
+            .certified_waves
+            .values()
+            .any(|(_, ops)| ops.contains(id))
+    }
+
     /// A contract operation from a peer. It is kept, and passed on if it is new here and would
     /// change something as this node's ledger stands. It is not run.
     pub(super) fn on_contract_op(&mut self, src: SocketAddr, msg: P2pMessage) -> io::Result<Flow> {
@@ -1051,14 +1253,23 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         let now = Instant::now();
-        if self.consensus.standby_locked || !self.peers.p2p_request_budget.allow_request(src, now) {
+        if self.consensus.standby_locked {
             return Ok(Flow::Continue);
         }
         let id = xcr_p2p::contract_op_id(&encoded_rpc);
+        // Check deduplication BEFORE deducting from either request bucket.
         if let Some(existing) = self.settlement.contract_ops.held.get(&id) {
             if existing.eligible {
                 self.maybe_issue_relay_ack(src, xcr_ponc::RelayTrafficKind::ContractOp, 5, &id);
             }
+            return Ok(Flow::Continue);
+        }
+        let allowed = if self.is_seal_or_dag_referenced_op(&id) {
+            self.peers.p2p_request_budget.allow_consensus_request(src, now)
+        } else {
+            self.peers.p2p_request_budget.allow_gossip_request(src, now)
+        };
+        if !allowed {
             return Ok(Flow::Continue);
         }
         let Some(req) = decode_contract_op_with_stage2(&encoded_rpc) else {
@@ -1075,21 +1286,28 @@ impl NodeState {
         {
             return Ok(Flow::Continue);
         }
-        let eligible = matches!(
-            self.check_contract_op(&req, encoded_rpc.len()),
-            Ok(OpCheck::WouldRun { .. })
-        );
+        // Lane 1 ingress policy: refuse to propose/gossip blocked ops (`eligible = false`), while
+        // STILL retaining the body in `held` so any certified seal naming it executes cleanly.
+        let eligible = self.lane1_ingress_block_reason_for_req(&req).is_none()
+            && matches!(
+                self.check_contract_op(&req, encoded_rpc.len()),
+                Ok(OpCheck::WouldRun { .. })
+            );
         if eligible {
             // If it ran before, it would run again: its old result is out of date.
             self.settlement.contract_ops.drop_receipt(&id);
             self.maybe_issue_relay_ack(src, xcr_ponc::RelayTrafficKind::ContractOp, 5, &id);
         }
-        if self
+        let admitted = self
             .settlement
             .contract_ops
-            .admit(id, encoded_rpc.clone(), eligible, now)
-            && eligible
-        {
+            .admit(id, encoded_rpc.clone(), eligible, now);
+        if self.consensus.bft_dag.is_certified_op(&id) {
+            self.settlement
+                .contract_ops
+                .persist_certified_dag_op(self.consensus.active_epoch, id);
+        }
+        if admitted && eligible {
             self.broadcast_contract_op_gossip(Some(src), &P2pMessage::ContractOp { encoded_rpc });
             self.drive_bft_dag();
         }
@@ -1145,7 +1363,19 @@ impl NodeState {
             unreachable!("dispatched by message type")
         };
         let now = Instant::now();
-        if self.consensus.standby_locked || !self.peers.p2p_request_budget.allow_request(src, now) {
+        if self.consensus.standby_locked {
+            return Ok(Flow::Continue);
+        }
+        let is_consensus_ref = ids
+            .iter()
+            .take(64)
+            .any(|id| self.is_seal_or_dag_referenced_op(id));
+        let allowed = if is_consensus_ref {
+            self.peers.p2p_request_budget.allow_consensus_request(src, now)
+        } else {
+            self.peers.p2p_request_budget.allow_gossip_request(src, now)
+        };
+        if !allowed {
             return Ok(Flow::Continue);
         }
         for id in ids.into_iter().take(64) {
@@ -1162,7 +1392,7 @@ impl NodeState {
                 if !self.peers.p2p_request_budget.allow_response_bytes(
                     src,
                     reply.encoded_size_hint(),
-                    false,
+                    is_consensus_ref,
                     now,
                 ) {
                     break;

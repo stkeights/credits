@@ -821,7 +821,12 @@ impl NodeState {
         {
             return Ok(Flow::Continue);
         }
-        if !is_seal_ref && !self.peers.p2p_request_budget.allow_request(src, now) {
+        let allowed = if is_seal_ref {
+            self.peers.p2p_request_budget.allow_consensus_request(src, now)
+        } else {
+            self.peers.p2p_request_budget.allow_gossip_request(src, now)
+        };
+        if !allowed {
             return Ok(Flow::Continue);
         }
         let bundles = self.receiver_bundles_for_receipts(&receipts);
@@ -881,8 +886,20 @@ impl NodeState {
         let now = Instant::now();
         if self.consensus.standby_locked
             || !self.config.rules.rules_at(epoch).edge_relay_rewards
-            || !self.peers.p2p_request_budget.allow_request(src, now)
         {
+            return Ok(Flow::Continue);
+        }
+        let is_seal_bundle_reply = self
+            .consensus
+            .relay_book
+            .seal_bundles
+            .contains_key(&(epoch, receipt_bundle_digest));
+        let allowed = if is_seal_bundle_reply {
+            self.peers.p2p_request_budget.allow_consensus_request(src, now)
+        } else {
+            self.peers.p2p_request_budget.allow_gossip_request(src, now)
+        };
+        if !allowed {
             return Ok(Flow::Continue);
         }
         let to_send: Vec<(Address, Vec<SignedRelayReceipt>)> = if let Some(saved) = self
@@ -911,11 +928,6 @@ impl NodeState {
         if to_send.is_empty() {
             return Ok(Flow::Continue);
         }
-        let is_seal_bundle_reply = self
-            .consensus
-            .relay_book
-            .seal_bundles
-            .contains_key(&(epoch, receipt_bundle_digest));
         let mut sent_receivers = BTreeSet::new();
         for (_, receipts) in &to_send {
             for r in receipts {

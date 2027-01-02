@@ -362,6 +362,10 @@ pub struct ShadowRun {
     agreed: u64,
     required: u64,
     last_heard: Instant,
+    /// Monotonic instant of the previous `SHADOW_ALIVE` heartbeat so legitimate 30-second
+    /// heartbeats during a live chain stall never trigger the rapid-flood rejection limit and
+    /// blacklist an emergency fix build.
+    last_alive_at: Option<Instant>,
     from_epoch: u64,
     alive_since_checkpoint: u32,
     ignored_checkpoints: u32,
@@ -461,6 +465,7 @@ impl ShadowRun {
             agreed: 0,
             required: required.max(1),
             last_heard: Instant::now(),
+            last_alive_at: None,
             from_epoch,
             alive_since_checkpoint: 0,
             ignored_checkpoints: 0,
@@ -586,13 +591,21 @@ impl ShadowRun {
             return Some(self.reject(line.to_owned()));
         }
         if parse_shadow_alive(line).is_some() {
-            self.alive_since_checkpoint = self.alive_since_checkpoint.saturating_add(1);
-            if self.alive_since_checkpoint > MAX_ALIVE_BETWEEN_CHECKPOINTS {
-                self.conduct
-                    .record_conduct_breach(ConductBreachKind::UnexpectedStdout);
-                return Some(self.reject(
-                    "the shadow run flooded heartbeat lines without checkpoint progress".to_owned(),
-                ));
+            let now = Instant::now();
+            let is_fast_flood = self
+                .last_alive_at
+                .is_none_or(|prev| now.saturating_duration_since(prev) < ALIVE_EVERY / 2);
+            self.last_alive_at = Some(now);
+            if is_fast_flood {
+                self.alive_since_checkpoint = self.alive_since_checkpoint.saturating_add(1);
+                if self.alive_since_checkpoint > MAX_ALIVE_BETWEEN_CHECKPOINTS {
+                    self.conduct
+                        .record_conduct_breach(ConductBreachKind::UnexpectedStdout);
+                    return Some(self.reject(
+                        "the shadow run flooded heartbeat lines without checkpoint progress"
+                            .to_owned(),
+                    ));
+                }
             }
             return None;
         }
@@ -865,5 +878,24 @@ mod tests {
             flooded.poll(),
             ShadowVerdict::Rejected(why) if why.contains("heartbeat")
         ));
+
+        // 3. Legitimate slow heartbeats (>= ALIVE_EVERY / 2 apart, e.g. during a live chain stall)
+        //    must NEVER accumulate toward the rapid-flood rejection cap or blacklist the build.
+        let (mut stalled, tx_stall) = run(1);
+        for seq in 0..(MAX_ALIVE_BETWEEN_CHECKPOINTS + 10) as u64 {
+            stalled.last_alive_at = Some(Instant::now() - ALIVE_EVERY);
+            tx_stall.send(format_shadow_alive(seq)).unwrap();
+            assert_eq!(
+                stalled.poll(),
+                ShadowVerdict::Running {
+                    agreed: 0,
+                    required: 1
+                }
+            );
+        }
+        assert_eq!(
+            stalled.alive_since_checkpoint, 0,
+            "legitimate 30s stall heartbeats must not increment rapid-flood counter"
+        );
     }
 }

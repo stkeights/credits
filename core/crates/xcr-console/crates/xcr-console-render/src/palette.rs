@@ -35,20 +35,22 @@ fn detect() -> Mode {
     let is_tty = io::stdout().is_terminal();
     let term = env("TERM");
     let colorterm = env("COLORTERM");
-    #[cfg(windows)]
-    let modern_term = true;
-    #[cfg(not(windows))]
+    // On Windows, only treat known modern VT hosts (Windows Terminal, VS Code, ConEmu, etc.) as
+    // 24-bit TrueColor; legacy `conhost.exe` drops cleanly to Ansi256 (or Ansi16 if VT output
+    // cannot be enabled) so borders and glyphs stay crisp without broken 24-bit escapes.
     let modern_term = [
         "TERM_PROGRAM",
         "VTE_VERSION",
         "KITTY_WINDOW_ID",
         "KONSOLE_VERSION",
         "WT_SESSION",
+        "ConEmuANSI",
+        "ANSICON",
     ]
     .iter()
     .any(|k| env(k).is_some());
 
-    let detected = detect_mode_from_env(
+    let mut detected = detect_mode_from_env(
         credits_color.as_deref(),
         no_color.as_deref(),
         is_tty,
@@ -58,6 +60,12 @@ fn detect() -> Mode {
     );
     if detected != Mode::Plain {
         xcr_console_sys::init_console();
+        if credits_color.is_none()
+            && !xcr_console_sys::vt_output_enabled()
+            && matches!(detected, Mode::True | Mode::Ansi256)
+        {
+            detected = Mode::Ansi16;
+        }
     }
     detected
 }

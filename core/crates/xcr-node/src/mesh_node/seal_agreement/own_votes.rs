@@ -244,11 +244,11 @@ impl NodeState {
                             round: cert.round,
                             kind: SealVoteKind::Prevote,
                             seal_id: Some(cert.seal_id),
-                            state_root: Hash32::ZERO,
+                            state_root: pv.state_root,
                             validator: pv.validator,
                             signature: pv.signature,
-                            reported_unix: None,
-                            wide_state_commitment: None,
+                            reported_unix: pv.reported_unix,
+                            wide_state_commitment: pv.wide_state_commitment,
                         })
                         .collect()
                 })
@@ -304,10 +304,13 @@ impl NodeState {
         }
         state.relayed.insert((round, id));
         let actions = state.engine.on_proposal(proposal, true);
-        for pv in polka_prevotes {
+        // Send the proposal FIRST, then at most 4 polka prevotes immediately so multi-fragment
+        // bursts stay strictly under `xcr-p2p`'s `MAX_PENDING_PER_PEER = 8` reassembler cap
+        // (periodic gossip cycles any remaining votes cleanly).
+        self.broadcast_to_committee(None, &message);
+        for pv in polka_prevotes.into_iter().take(4) {
             self.broadcast_to_committee(None, &P2pMessage::seal_vote(pv));
         }
-        self.broadcast_to_committee(None, &message);
         actions
     }
 

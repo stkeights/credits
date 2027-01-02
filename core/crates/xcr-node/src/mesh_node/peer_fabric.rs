@@ -165,6 +165,10 @@ pub(super) struct PeerFabric {
     pub(super) da_sample_limits: BTreeMap<SocketAddr, (Instant, u32)>,
     pub(super) wan_sync: InFlightWanSync,
     pub(super) awaiting_initial_sync: bool,
+    /// Distinct peers that have reported `active_epoch <= self.consensus.active_epoch` (e.g., via
+    /// `SyncRefused::NotNewer`) during startup so `awaiting_initial_sync` clears immediately once
+    /// `>= 3` distinct peers (or `>= 2/3` of connected committee weight) confirm we are at tip.
+    pub(super) initial_sync_not_newer_peers: BTreeSet<SocketAddr>,
     pub(super) failed_sync_peers: BTreeMap<SocketAddr, Instant>,
     /// Rotating peer selection cursor for dead-peer rotation in `reconcile_and_retry` (`Item 12`).
     pub(super) reconcile_peer_cursor: usize,

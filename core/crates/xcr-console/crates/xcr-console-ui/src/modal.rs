@@ -34,6 +34,10 @@ pub fn build_pq_key_rotation_modal(
             "Rotate this account's signing key to FIPS 205 SLH-DSA-256s (hash-based Post-Lattice, tag 0x07) while preserving your persistent on-chain account address."
                 .to_owned(),
         ),
+        DialogLine::Muted(
+            "Advanced: most newcomers do not need this — your default wallet is already post-quantum protected (ML-DSA-65). Press [Esc] if unsure."
+                .to_owned(),
+        ),
     ];
     if !clean_addr.is_empty() {
         lines.push(DialogLine::Address(clean_addr));
@@ -115,6 +119,10 @@ pub fn build_escape_key_recovery_modal(
             "Use Escape-key recovery to rotate directly to Post-Lattice SLH-DSA-256s even if ML-DSA-65 is weakened or --escape-only is enabled."
                 .to_owned(),
         ),
+        DialogLine::Muted(
+            "Advanced emergency tool: most users never need this. WARNING: 'escape-only' permanently locks out standard [k] rotation on-chain."
+                .to_owned(),
+        ),
     ];
     if !clean_addr.is_empty() {
         lines.push(DialogLine::Address(clean_addr));
@@ -180,6 +188,10 @@ pub fn build_stateless_guardian_modal(
             lines.push(DialogLine::Blank);
             lines.push(DialogLine::Text(
                 "Register a Stateless SLH-DSA-256s Guardian key for unlimited vault veto/approval and inheritance protection without WOTS+ leaf exhaustion."
+                    .to_owned(),
+            ));
+            lines.push(DialogLine::Muted(
+                "Advanced & optional: you can safely skip this until you use a Safety Vault or inheritance setup."
                     .to_owned(),
             ));
         }
@@ -428,11 +440,26 @@ pub fn overlay_modal(canvas: &mut Canvas, modal: &ModalView<'_>) -> Option<(usiz
             }
             DialogLine::Code(raw) => {
                 let clean = sanitize_display_multiline(raw);
+                let code_w = inner_w.saturating_sub(2).max(4);
                 for line in clean.lines() {
-                    rendered.push(RenderedRow::Code(ellipsize(
-                        line,
-                        inner_w.saturating_sub(2),
-                    )));
+                    if line.is_empty() {
+                        rendered.push(RenderedRow::Code(String::new()));
+                        continue;
+                    }
+                    let mut chunk = String::new();
+                    let mut chunk_w = 0usize;
+                    for ch in line.chars() {
+                        let cw = char_display_width(ch);
+                        if chunk_w > 0 && chunk_w.saturating_add(cw) > code_w {
+                            rendered.push(RenderedRow::Code(core::mem::take(&mut chunk)));
+                            chunk_w = 0;
+                        }
+                        chunk.push(ch);
+                        chunk_w = chunk_w.saturating_add(cw);
+                    }
+                    if !chunk.is_empty() {
+                        rendered.push(RenderedRow::Code(chunk));
+                    }
                 }
             }
         }

@@ -446,7 +446,7 @@ impl Drop for CryptoVerifyPool {
     }
 }
 
-fn verify_ponc_share_off_loop(job: &PoncShareVerifyJob) -> bool {
+pub(super) fn verify_ponc_share_off_loop(job: &PoncShareVerifyJob) -> bool {
     if job.share.epoch != job.epoch || job.author_pubkey.to_address() != job.share.author {
         return false;
     }

@@ -65,7 +65,14 @@ impl NodeState {
                 || self.consensus.in_flight_ponc_shares.contains(&share.id)
             {
                 // Already verified (or queued for verification) in this epoch: skip redundant
-                // 2-MiB PoNC VM execution (`[S3-02]`).
+                // 2-MiB PoNC VM execution and avoid consuming gossip request budget (`[S3-02]`).
+                return Ok(Flow::Continue);
+            }
+            if !self
+                .peers
+                .p2p_request_budget
+                .allow_gossip_request(src, Instant::now())
+            {
                 return Ok(Flow::Continue);
             }
             let tx_claim_plausible = match &share.work {
@@ -118,13 +125,16 @@ impl NodeState {
                     min_difficulty_q8: self.consensus.share_dag.min_difficulty_q8,
                     weight_base_q8: self.consensus.share_dag.weight_base_q8,
                     rules: *self.config.rules.rules_at(self.consensus.active_epoch),
-                    share,
+                    share: share.clone(),
                     author_pubkey,
                     reward_pubkey,
                 };
                 if self.settlement.bp_pool.try_send_ponc_share(job) {
                     self.consensus.in_flight_ponc_shares.insert(share_id);
                 }
+                // Never fall back to synchronous 2-MiB PoNC VM verification on the main consensus
+                // event loop when the worker queue is saturated (`[S3-05]`): peers will reconcile
+                // needed shares via sketch/reconcile once queue pressure eases.
                 return Ok(Flow::Continue);
             }
             self.admit_peer_share_sync(src, share, author_pubkey, reward_pubkey);
@@ -199,14 +209,14 @@ impl NodeState {
                     },
                 );
             }
+            self.persist_epoch_admission_floor();
         }
     }
 
     /// Finishes an inbound PoNC share verified off-loop by `CryptoVerifyPool` (`[S3-05]`).
     pub(super) fn on_verified_ponc_share(&mut self, res: VerifiedPoncShareResult) {
         self.consensus.in_flight_ponc_shares.remove(&res.share.id);
-        if !res.valid
-            || res.epoch != self.consensus.active_epoch
+        if res.epoch != self.consensus.active_epoch
             || res.epoch_seed != self.consensus.active_epoch_seed
             || self
                 .consensus
@@ -215,7 +225,44 @@ impl NodeState {
         {
             return;
         }
+        if !res.valid {
+            // Only re-enqueue off-loop if the epoch's admission floor actually changed while this
+            // share sat in the verify queue. Never run the 2-MiB PoNC VM synchronously on the main
+            // consensus event loop or re-verify forged shares (`[S3-05]`).
+            let floor_changed = self.consensus.share_dag.min_difficulty_q8 < res.difficulty_q8
+                || self.consensus.share_dag.weight_base_q8 != res.weight_base_q8;
+            if floor_changed && !self.consensus.in_flight_ponc_shares.contains(&res.share.id) {
+                let share_id = res.share.id;
+                let job = PoncShareVerifyJob {
+                    src: res.src,
+                    epoch: res.epoch,
+                    epoch_seed: res.epoch_seed,
+                    min_difficulty_q8: self.consensus.share_dag.min_difficulty_q8,
+                    weight_base_q8: self.consensus.share_dag.weight_base_q8,
+                    rules: *self.config.rules.rules_at(self.consensus.active_epoch),
+                    share: res.share,
+                    author_pubkey: res.author_pubkey,
+                    reward_pubkey: res.reward_pubkey,
+                };
+                if self.settlement.bp_pool.try_send_ponc_share(job) {
+                    self.consensus.in_flight_ponc_shares.insert(share_id);
+                }
+            }
+            return;
+        }
         self.admit_peer_share_sync(res.src, res.share, res.author_pubkey, res.reward_pubkey);
+    }
+
+    /// Author and reward keys for a share already in the DAG, from `share_meta` or the verified
+    /// share cache.
+    pub(super) fn share_gossip_keys(&self, share: &ComputeShare) -> Option<(PublicKey, PublicKey)> {
+        if let Some(&keys) = self.consensus.share_meta.get(&share.author) {
+            return Some(keys);
+        }
+        self.consensus
+            .verified_shares_cache
+            .get(&share.id)
+            .map(|entry| (entry.author_pubkey, entry.reward_pubkey))
     }
 
     /// Relays a PoNC compute share across all peers on small meshes (`<= 4` sessions), or pushes
@@ -277,7 +324,7 @@ impl NodeState {
             .share_dag
             .shares()
             .iter()
-            .filter(|sh| self.consensus.share_meta.contains_key(&sh.author))
+            .filter(|sh| self.share_gossip_keys(sh).is_some())
             .map(|sh| sh.id)
             .collect();
         let op_ids: Vec<Hash32> = self.settlement.contract_ops.eligible_ids();
@@ -435,7 +482,7 @@ impl NodeState {
                     .share_dag
                     .shares()
                     .iter()
-                    .filter(|sh| self.consensus.share_meta.contains_key(&sh.author))
+                    .filter(|sh| self.share_gossip_keys(sh).is_some())
                     .map(|sh| sh.id)
                     .collect();
                 let matched: BTreeSet<Hash32> = xcr_p2p::resolve_requested_short_ids(
@@ -458,13 +505,13 @@ impl NodeState {
                     .iter()
                     .filter(|sh| matched.contains(&sh.id))
                     .filter_map(|sh| {
-                        self.consensus.share_meta.get(&sh.author).map(
-                            |&(author_pubkey, reward_pubkey)| P2pMessage::GossipShare {
+                        self.share_gossip_keys(sh).map(|(author_pubkey, reward_pubkey)| {
+                            P2pMessage::GossipShare {
                                 share: sh.clone(),
                                 author_pubkey,
                                 reward_pubkey,
-                            },
-                        )
+                            }
+                        })
                     })
                     .collect();
                 for reply in replies {

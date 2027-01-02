@@ -104,13 +104,15 @@ const BOOT_GUARD_FILE: &str = "update_boot_guard.txt";
 /// SHA-256 of the bytes moved to `<exe>.prev`, written beside [`BOOT_GUARD_FILE`] at swap time.
 const PREV_IMAGE_HASH_FILE: &str = "update_boot_prev.sha256";
 
-/// Whether a verified release that is already installed over the executable should replace this
-/// process. Mainnet stages that image and keeps running until the operator restarts. Devnet and
-/// testnet replace the process (`exec_or_spawn_updated_node`).
+/// Whether a verified release that passed all 5 `MaySwapBinary` gates (`--self-check`,
+/// `--constitution-report`, `--shadow-replay`, notice/rollout, and `.prev` watchdog) and is
+/// installed over the executable should immediately exec-replace this process.
+///
+/// Operators who want download/verify/stage without automatic restart configure
+/// `--auto-update=stage` or `--auto-update=off` (checked before `ready_to_apply_authorized`).
 pub fn exec_replaces_after_staged_release(network: NetworkProfile) -> bool {
     match network {
-        NetworkProfile::Mainnet => false,
-        NetworkProfile::TestnetBeta | NetworkProfile::LocalDevnet => true,
+        NetworkProfile::Mainnet | NetworkProfile::TestnetBeta | NetworkProfile::LocalDevnet => true,
     }
 }
 

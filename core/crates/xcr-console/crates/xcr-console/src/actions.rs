@@ -5,7 +5,9 @@
 use xcr_console_node::{Layout, LiveSnapshot};
 use xcr_console_render::Tone;
 use xcr_console_sys::Key;
-use xcr_console_ui::{AppTab, DialogLine, action_cols_per_row, actions_for_tab, container_bounds};
+use xcr_console_ui::{
+    AppTab, DialogLine, action_cols_per_row, actions_for_tab, actions_for_wallet, container_bounds,
+};
 use xcr_console_wallet::{self as wallet_ops, ReceiveInfo, SlotRole};
 use xcr_sdk::ZeroizingPassphrase;
 
@@ -74,8 +76,14 @@ pub(crate) fn handle_dashboard_key(
     cmd_tx: &TelemetrySender,
     action_tx: &ActionTx,
 ) {
-    let actions = actions_for_tab(app.tab);
+    let actions = match app.tab {
+        AppTab::Wallet => actions_for_wallet(&app.who),
+        _ => actions_for_tab(app.tab),
+    };
     let count = actions.len();
+    if count > 0 && app.selected_action >= count {
+        app.selected_action = count - 1;
+    }
     let (_, cw) = container_bounds(cols);
     let cols_per_row = action_cols_per_row(cw.saturating_sub(4), count);
 
@@ -130,7 +138,10 @@ pub(crate) fn handle_dashboard_key(
         }
         Key::Char('?') => {
             app.reset_modal_ui();
-            app.modal = Some(ActiveModal::CommandPalette { selected: 0 });
+            app.modal = Some(ActiveModal::CommandPalette {
+                selected: 0,
+                filter: String::new(),
+            });
         }
         Key::Char('b' | 'B' | '*') => {
             app.hide_balance = !app.hide_balance;
@@ -142,6 +153,17 @@ pub(crate) fn handle_dashboard_key(
         Key::Char('m' | 'M' | 'n' | 'N') => app.set_tab(AppTab::Node),
         Key::Char('R') => {
             cmd_tx.send(WorkerCmd::Refresh);
+        }
+        Key::Char('U') if snap.outdated_notice.is_some() => {
+            trigger_action_code(
+                "node-update",
+                app,
+                layout,
+                snap,
+                auto_cutover_armed,
+                cmd_tx,
+                action_tx,
+            );
         }
         Key::Char(ch) => {
             let mut buf = [0u8; 4];
@@ -156,6 +178,7 @@ pub(crate) fn handle_dashboard_key(
         | Key::PageDown
         | Key::CtrlR
         | Key::CtrlU
+        | Key::CtrlV
         | Key::CtrlW
         | Key::PasteStart
         | Key::PasteEnd => {}
@@ -193,7 +216,10 @@ pub(crate) fn trigger_action_code(
         }
         (_, "?") => {
             app.reset_modal_ui();
-            app.modal = Some(ActiveModal::CommandPalette { selected: 0 });
+            app.modal = Some(ActiveModal::CommandPalette {
+                selected: 0,
+                filter: String::new(),
+            });
         }
         (_, "b") => {
             app.hide_balance = !app.hide_balance;
@@ -398,6 +424,20 @@ pub(crate) fn trigger_action_code(
                     && !wallet_ops::is_active_profile_watch_only(layout),
             });
         }
+        (_, "U") | (_, "node-update") if snap.outdated_notice.is_some() => {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Could not locate xcr-console executable: {e}"));
+            enqueue_working_job(
+                app,
+                action_tx,
+                "Checking & Triggering Update",
+                "Querying local node release status and triggering verified self-update…",
+                ActionJobKind::TriggerNodeUpdate {
+                    layout: layout.clone(),
+                    exe,
+                },
+            );
+        }
         (AppTab::Wallet, "u") | (_, "unlock-lock") => {
             if wallet_ops::is_active_profile_watch_only(layout) {
                 app.modal = Some(ActiveModal::Message {
@@ -563,24 +603,28 @@ pub(crate) fn execute_wallet_action(
             });
         }
         PendingWalletAction::PayThisWallet => {
-            let pin = if is_watch_only {
-                ZeroizingPassphrase::new(String::new())
+            let (pin, new_address) = if is_watch_only {
+                (
+                    ZeroizingPassphrase::new(String::new()),
+                    app.active_account_address_display(),
+                )
             } else {
                 let Some(session) = app.session.as_ref() else {
                     return;
                 };
-                session.pin.clone()
+                let addr = xcr_sdk::format_payable_address(&session.address);
+                (session.pin.clone(), addr)
             };
-            enqueue_working_job(
-                app,
-                action_tx,
-                "Miner Rewards Target",
-                "Saving reward public key for your local miner/node…",
-                ActionJobKind::PayThisWallet {
-                    layout: layout.clone(),
-                    pin,
-                },
-            );
+            let current_target = wallet_ops::current_pay_to_summary(layout);
+            let new_profile = wallet_ops::active_profile_name(layout);
+            app.modal = Some(ActiveModal::ConfirmPayThisWallet {
+                current_target,
+                new_profile,
+                new_address,
+                pin,
+                buf: String::new(),
+                error: None,
+            });
         }
         PendingWalletAction::History => {
             let (seed, role, title, detail) = if is_watch_only {
@@ -891,6 +935,58 @@ mod tests {
 
         action_tx.request_stop();
         assert!(action_guard.wait_and_join_bounded(Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn key_shift_u_triggers_update_without_shadowing_wallet_unlock_key() {
+        let tmp = TempLayout::new("actions-outdated-update-key");
+        for tab in [AppTab::Wallet, AppTab::Node] {
+            let mut app = AppState::new(&tmp.layout, tab);
+            let stop = StopSignal::new();
+            let (tx, _rx) = telemetry_channel(stop.clone());
+            let (action_tx, _action_rx, mut action_guard) = spawn_action_worker(stop).unwrap();
+
+            let mut snap = LiveSnapshot::empty("mainnet".to_owned());
+            snap.outdated_notice = Some(
+                "OUT OF DATE: this build is 210 (8 of 13 peers on a newer build). Press [U] to update."
+                    .to_owned(),
+            );
+            // Lowercase 'u' must NOT hijack the Wallet Unlock/Lock key even when outdated.
+            handle_dashboard_key(
+                Key::Char('u'),
+                &mut app,
+                &tmp.layout,
+                &snap,
+                true,
+                100,
+                &tx,
+                &action_tx,
+            );
+            assert!(
+                !app.is_working(),
+                "lowercase 'u' must not dispatch TriggerNodeUpdate on {tab:?}"
+            );
+
+            // Uppercase 'U' dispatches TriggerNodeUpdate off-thread on both tabs.
+            app.modal = None;
+            handle_dashboard_key(
+                Key::Char('U'),
+                &mut app,
+                &tmp.layout,
+                &snap,
+                true,
+                100,
+                &tx,
+                &action_tx,
+            );
+            assert!(
+                app.is_working(),
+                "pressing 'U' while outdated_notice is active on {tab:?} must dispatch TriggerNodeUpdate off-thread"
+            );
+
+            action_tx.request_stop();
+            assert!(action_guard.wait_and_join_bounded(Duration::from_millis(500)));
+        }
     }
 
     #[test]

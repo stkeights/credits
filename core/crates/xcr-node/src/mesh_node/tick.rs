@@ -622,8 +622,11 @@ impl NodeState {
                 .filter_map(|(&addr, p)| p.hello.map(|(_, _, b)| (addr, b)))
                 .collect()
         };
+        // Always poll `poll_swarm_requests` even when `connected.is_empty()` so an in-flight
+        // HTTPS fallback download keeps progressing if P2P peers drop temporarily.
+        let swarm_requests = self.updater.swarm_updater.poll_swarm_requests(&connected);
         if !connected.is_empty() {
-            for (peer_addr, req_msg) in self.updater.swarm_updater.poll_swarm_requests(&connected) {
+            for (peer_addr, req_msg) in swarm_requests {
                 let _ = send_encrypted(
                     &mut self.peers.endpoint,
                     &mut self.peers.sessions,
@@ -633,7 +636,14 @@ impl NodeState {
             }
         }
 
-        if self.peers.awaiting_initial_sync || self.peers.wan_sync.peer.is_some() {
+        // Always drive background preflight/shadow safeguards even during `awaiting_initial_sync`
+        // so nodes wedged on a sync bug can still verify updates; only defer active binary swap
+        // while a `wan_sync` SST import stream is actively mid-flight.
+        let wal_path = self.config.cfg.data_dir.join("credit.wal");
+        self.updater
+            .swarm_updater
+            .drive_safeguards(self.consensus.active_epoch.0, &wal_path);
+        if self.peers.wan_sync.peer.is_some() {
             return Ok(None);
         }
         // [NODE-H4]: Back off 30s after a transient self-update I/O error rather than crashing
@@ -667,10 +677,6 @@ impl NodeState {
                 }
             }
         }
-        let wal_path = self.config.cfg.data_dir.join("credit.wal");
-        self.updater
-            .swarm_updater
-            .drive_safeguards(self.consensus.active_epoch.0, &wal_path);
         if self.durability.pending_wal_compaction && !self.updater.swarm_updater.shadow_running() {
             if let Err(e) = self.durability.ledger.compact_checkpoint_streaming() {
                 crate::logging::log_event(
@@ -1309,6 +1315,11 @@ impl NodeState {
                     && !self.peers.sessions.values().any(|p| p.hello.is_some())
                 {
                     xcr_p2p::INBOUND_HANDSHAKE_TTL_SLH_DSA
+                } else if self.config.cfg.epoch_interval >= Duration::from_secs(5)
+                    && !self.config.cfg.seed_peers.is_empty()
+                    && !self.peers.sessions.values().any(|p| p.hello.is_some())
+                {
+                    Duration::from_secs(5)
                 } else {
                     Duration::from_millis(1_500)
                 };
@@ -1320,6 +1331,7 @@ impl NodeState {
                     // aside, none of them could bring this node back for two minutes if it then
                     // found itself behind them, or on another Epoch 0 seal than theirs.
                     self.peers.awaiting_initial_sync = false;
+                    self.peers.initial_sync_not_newer_peers.clear();
                     self.peers.failed_sync_peers.clear();
                 }
             }

@@ -37,6 +37,7 @@ pub struct Layout {
     pub root: PathBuf,
     node_dir_override: Option<NodeDirOverride>,
     network_override: Option<&'static str>,
+    clock_override: Option<u64>,
 }
 
 fn parse_credits_network_env(val: Option<OsString>) -> Option<&'static str> {
@@ -95,6 +96,7 @@ impl Layout {
             root,
             node_dir_override,
             network_override,
+            clock_override: None,
         })
     }
 
@@ -129,6 +131,7 @@ impl Layout {
                     node_dir_override: env_get("CREDITS_NODE_DIR")
                         .map(|p| NodeDirOverride::Explicit(PathBuf::from(p))),
                     network_override: parse_credits_network_env(env_get("CREDITS_NETWORK")),
+                    clock_override: None,
                 }
             }
         }
@@ -215,7 +218,15 @@ impl Layout {
             root: root.into(),
             node_dir_override: None,
             network_override: None,
+            clock_override: None,
         }
+    }
+
+    /// Pins this layout's clock for deterministic pre-/post-launch tests.
+    #[must_use]
+    pub fn with_clock_unix(mut self, unix: u64) -> Self {
+        self.clock_override = Some(unix);
+        self
     }
 
     pub fn wallet_file(&self) -> PathBuf {
@@ -433,10 +444,14 @@ impl Layout {
         resolve_active_network_in_root(&self.root, now_unix).to_owned()
     }
 
+    fn effective_unix_secs(&self) -> u64 {
+        self.clock_override.unwrap_or_else(Self::current_unix_secs)
+    }
+
     /// `testnet`, `mainnet`, or `devnet`. A missing or unrecognised file defaults to `testnet`
     /// before `2027-01-01T00:00:00Z` and automatically flips to `mainnet` at Mainnet genesis.
     pub fn network_name(&self) -> String {
-        self.network_name_at(Self::current_unix_secs())
+        self.network_name_at(self.effective_unix_secs())
     }
 
     pub fn network_profile(&self) -> NetworkProfile {
@@ -453,7 +468,7 @@ impl Layout {
     /// - `"testnet-pinned"` / `"testnet-only"`: Explicit opt-out staying on Testnet past launch.
     /// - `"mainnet"` / `"devnet"`: Direct network selection.
     pub fn set_network_name(&self, name: &str) -> Result<(), String> {
-        self.set_network_name_at(name, Self::current_unix_secs())
+        self.set_network_name_at(name, self.effective_unix_secs())
     }
 
     /// Timestamp-parameterized variant of [`Self::set_network_name`] for deterministic tests.

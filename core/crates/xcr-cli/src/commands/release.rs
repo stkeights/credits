@@ -866,6 +866,13 @@ pub(crate) fn cmd_node_update_status(opts: &CliOpts) {
                 "Peers On Newer Build    : {}/{} connected peers",
                 st.peers_ahead_count, st.total_peers
             );
+            if st.latest_seen_build > st.current_build || st.peers_ahead_count > 0 {
+                let newest = st.latest_seen_build.max(st.current_build);
+                println!(
+                    "OUT OF DATE             : this build is {}; newest seen is build {newest}. Update this miner and wallet.",
+                    st.current_build
+                );
+            }
             if !st.signalled_summary.is_empty() {
                 println!(
                     "Phase B Compute Signals : {}",

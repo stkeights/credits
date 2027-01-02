@@ -108,6 +108,18 @@ impl NodeState {
             }
         };
         let base_verdict = if let Some(v) = pre_verdict {
+            if v != Verdict::Valid {
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Warn,
+                    "seal.diag",
+                    &format!(
+                        "ep={} r={} pre_verdict={v:?} seal={}",
+                        proposal.epoch.0,
+                        proposal.round,
+                        proposal.seal_id
+                    ),
+                );
+            }
             v
         } else {
             let Some((body_reserves, body_time_unix)) = pre_judge_args else {
@@ -119,6 +131,82 @@ impl NodeState {
                 body_time_unix,
                 proposal.round >= 2,
             );
+            // Reconcile verified proposal shares into our local Share-DAG before judging:
+            // if the proposer already observed a stronger share for a shared reward beneficiary
+            // (`pay_to`) that evicted another author's weaker share, admitting it here aligns our
+            // Share-DAG and clamps `known_work` instead of rejecting a valid higher-weight seal.
+            let existing_share_ids: BTreeSet<Hash32> = self
+                .consensus
+                .share_dag
+                .shares()
+                .iter()
+                .map(|sh| sh.id)
+                .collect();
+            let proposal_shares: Vec<(ComputeShare, PublicKey, PublicKey)> = self
+                .consensus
+                .seal
+                .round
+                .as_ref()
+                .and_then(|state| state.bodies.get(&proposal.seal_id))
+                .map(|body| {
+                    body.shares
+                        .iter()
+                        .filter(|(sh, _, _)| {
+                            sh.epoch == self.consensus.active_epoch
+                                && !existing_share_ids.contains(&sh.id)
+                                && !self.consensus.share_dag.is_retired(&sh.id)
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut ingested_any = false;
+            for (sh, author_pk, reward_pk) in proposal_shares {
+                if take_peer_share(
+                    &self.config.rules,
+                    self.consensus.active_epoch,
+                    &mut self.consensus.share_dag,
+                    &mut self.consensus.share_meta,
+                    &sh,
+                    author_pk,
+                    reward_pk,
+                ) {
+                    ingested_any = true;
+                    self.record_verified_share(
+                        self.consensus.active_epoch,
+                        self.consensus.active_epoch_seed,
+                        &sh,
+                        author_pk,
+                        reward_pk,
+                        self.consensus.share_dag.min_difficulty_q8,
+                        self.consensus.share_dag.weight_base_q8,
+                    );
+                    let is_relay = matches!(sh.work, WorkProof::EdgeRelay { .. });
+                    if is_relay {
+                        self.consensus
+                            .relay_book
+                            .note_relay_share_key(sh.author, author_pk);
+                    } else {
+                        self.consensus
+                            .relay_book
+                            .note_peer_reward_addr(sh.author, reward_pk);
+                        if let Some(rew_addr) = sh.reward {
+                            self.consensus.share_dag.add_eligible_edge_relay(rew_addr);
+                        }
+                    }
+                    self.consensus.relay_book.restore_relay_share_meta(
+                        &self.consensus.share_dag,
+                        &mut self.consensus.share_meta,
+                    );
+                }
+            }
+            if ingested_any {
+                self.consensus.seal.known_work.clamp_to_dag(
+                    self.consensus.active_epoch,
+                    &self.consensus.share_dag,
+                    &self.consensus.share_meta,
+                );
+            }
             let Some(state) = self.consensus.seal.round.as_ref() else {
                 return Ok(());
             };
@@ -186,6 +274,7 @@ impl NodeState {
                 prev_q8,
                 &self.consensus.last_seal_shares,
                 max_silence,
+                proposal.round,
                 body,
                 proposal.valid_round.is_none(),
                 now_unix,
@@ -211,6 +300,41 @@ impl NodeState {
                 Some(self.consensus.relay_book.epoch_confirm_ms()).filter(|&ms| ms > 0),
             );
             let judged = outcome.verdict;
+            if judged != Verdict::Valid {
+                let under: Vec<String> = self
+                    .consensus
+                    .seal
+                    .known_work
+                    .settled_for_proposal(
+                        &self.consensus.share_dag,
+                        proposal.round,
+                        &body.verified,
+                    )
+                    .into_iter()
+                    .filter(|&(a, s)| s > 0 && body.verified.author_weight(&a) < s)
+                    .take(4)
+                    .map(|(a, s)| format!("{}:{}<{}", &a.to_string()[..8], body.verified.author_weight(&a), s))
+                    .collect();
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Warn,
+                    "seal.diag",
+                    &format!(
+                        "ep={} r={} judge={judged:?} time={} now={} last={} mtp={:?} shares={} ops={} fees={} seen_fees={} prop_confirm_ms={:?} local_confirm_ms={} under_credited={under:?}",
+                        proposal.epoch.0,
+                        proposal.round,
+                        body.time_unix,
+                        now_unix,
+                        self.consensus.seal.last_seal_time_unix,
+                        prev_cert_mtp,
+                        body.shares.len(),
+                        body.ops.len(),
+                        body.settled_fees.bits(),
+                        self.settlement.unsettled_fee_bits,
+                        body.reserves.relay.map(|r| r.confirm_ms),
+                        self.consensus.relay_book.epoch_confirm_ms(),
+                    ),
+                );
+            }
             let relay_commitments = body.verified.dag.edge_relay_commitments();
             if judged == Verdict::Valid && !relay_commitments.is_empty() {
                 self.consensus
@@ -239,8 +363,24 @@ impl NodeState {
         let verdict = match (base_verdict, candidate_body) {
             (Verdict::Valid, Some((ops, reserves, seal_time_unix, _, outcome))) => {
                 if !self.verify_canonical_seal_reserves(&ops, &reserves, seal_time_unix) {
+                    crate::logging::log_event(
+                        crate::logging::LogLevel::Warn,
+                        "seal.diag",
+                        &format!(
+                            "ep={} r={} canonical_seal_reserves=Invalid",
+                            proposal.epoch.0, proposal.round
+                        ),
+                    );
                     Verdict::Invalid
                 } else if let Some(pool_verdict) = self.judge_seal_pool_spends(&reserves, from) {
+                    crate::logging::log_event(
+                        crate::logging::LogLevel::Warn,
+                        "seal.diag",
+                        &format!(
+                            "ep={} r={} pool_spends={pool_verdict:?}",
+                            proposal.epoch.0, proposal.round
+                        ),
+                    );
                     pool_verdict
                 } else if self
                     .config
@@ -310,10 +450,10 @@ impl NodeState {
                     seal_time_unix,
                     from,
                 );
-                // On `covers_known_work` mismatch/omission, push our higher-weight shares for any
-                // under-credited settled author to the committee so the next round converges in
-                // 1 RTT instead of deadlocking on diverged in-memory `share_dag`s.
-                self.reconcile_missing_known_work(proposal.seal_id);
+                // On `covers_known_work` mismatch/omission, push up to 2 higher-weight shares for
+                // under-credited settled authors (unicast-first to `from` + next-round proposer,
+                // rotating cursor + cooldown) so the next round converges without fragment storms.
+                self.reconcile_missing_known_work_to(proposal.seal_id, from, Instant::now());
                 Verdict::Invalid
             }
             (other, _) => other,
@@ -376,7 +516,7 @@ impl NodeState {
         else {
             unreachable!("dispatched by message type")
         };
-        if self.consensus.standby_locked || self.peers.wan_sync.peer.is_some() {
+        if self.consensus.standby_locked || self.peers.awaiting_initial_sync {
             return Ok(Flow::Continue);
         }
         if proposal.epoch > self.consensus.active_epoch {
@@ -412,18 +552,60 @@ impl NodeState {
         if !near && !decided_on_it {
             return Ok(Flow::Continue);
         }
-        // Cheap checks first: the proposer's turn, signature, and structural wire bounds.
-        if proposal.proposer != state.engine.proposer(proposal.round)
-            || !proposal.verify_signature(&chain, state.engine.committee())
-            || shares.is_empty()
+        // Cheap checks first (no budget charged on duplicates or wrong-proposer noise):
+        let wrong_proposer = proposal.proposer != state.engine.proposer(proposal.round);
+        let bounds_bad = shares.is_empty()
             || shares.len() > xcr_p2p::MAX_EPOCH_SEAL_SHARES
             || ops.len() > xcr_p2p::p2p::MAX_SEAL_OPS
             || reserves.account_nonce_pins.len() > xcr_p2p::p2p::MAX_SEAL_RESERVED_ACCOUNTS
             || reserves.stealth.len() > xcr_p2p::p2p::MAX_SEAL_RESERVED_STEALTH
-            || time_unix > current_unix_secs().saturating_add(SEAL_TIME_MAX_AHEAD_SECS)
-        {
+            || time_unix > current_unix_secs().saturating_add(SEAL_TIME_MAX_AHEAD_SECS);
+        if wrong_proposer || bounds_bad {
+            crate::logging::log_event(
+                crate::logging::LogLevel::Warn,
+                "seal.diag",
+                &format!(
+                    "ep={} r={} drop=cheap_check wrong_prop={wrong_proposer} shares={} time={} now={}",
+                    proposal.epoch.0,
+                    proposal.round,
+                    shares.len(),
+                    time_unix,
+                    current_unix_secs(),
+                ),
+            );
+            if wrong_proposer {
+                self.record_peer_misbehavior(src, 1);
+            }
             return Ok(Flow::Continue);
         }
+        let now = Instant::now();
+        if !self.peers.p2p_request_budget.allow_consensus_request(src, now) {
+            return Ok(Flow::Continue);
+        }
+        let sig_ok = self.consensus.seal.round.as_ref().is_some_and(|state| {
+            proposal.verify_signature(&chain, state.engine.committee())
+        });
+        if !sig_ok {
+            crate::logging::log_event(
+                crate::logging::LogLevel::Warn,
+                "seal.diag",
+                &format!(
+                    "ep={} r={} drop=bad_signature shares={} time={} now={}",
+                    proposal.epoch.0,
+                    proposal.round,
+                    shares.len(),
+                    time_unix,
+                    current_unix_secs(),
+                ),
+            );
+            self.record_peer_misbehavior(src, 2);
+            return Ok(Flow::Continue);
+        }
+        // Valid signed active-epoch proposal observed: non-committee miners freeze local upgrades.
+        self.consensus.observed_active_epoch_voting = Some(self.consensus.active_epoch);
+        let Some(state) = self.consensus.seal.round.as_mut() else {
+            return Ok(Flow::Continue);
+        };
         let defer_for_round =
             (!state.started || proposal.round > state.engine.round()) && !decided_on_it;
         let id = proposal.seal_id;
@@ -469,10 +651,23 @@ impl NodeState {
                 self.config.cfg.epoch_interval.as_secs().max(1),
                 proposal.round,
             );
-            let Ok(verified) =
-                self.verify_seal_shares_cached(proposal.epoch, id, &shares, max_silence)
-            else {
-                return Ok(Flow::Continue);
+            let verified = match self
+                .verify_seal_shares_cached(proposal.epoch, id, &shares, max_silence)
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::logging::log_event(
+                        crate::logging::LogLevel::Warn,
+                        "seal.diag",
+                        &format!(
+                            "ep={} r={} drop=verify_shares err={e:?} shares={} max_silence={max_silence}",
+                            proposal.epoch.0,
+                            proposal.round,
+                            shares.len(),
+                        ),
+                    );
+                    return Ok(Flow::Continue);
+                }
             };
             // Boundary Audit P0.3: When `edge_relay_rewards` is active and this proposal carries
             // verified `EdgeRelay` shares, wait for all referenced `RelayReceiptBundle`s before
@@ -498,6 +693,17 @@ impl NodeState {
                         .collect_receipts_for_commitments(&commitments)
                         .is_none()
                     {
+                        crate::logging::log_event(
+                            crate::logging::LogLevel::Warn,
+                            "seal.diag",
+                            &format!(
+                                "ep={} r={} defer=missing_relay_bundle commitments={} digest={}",
+                                proposal.epoch.0,
+                                proposal.round,
+                                commitments.len(),
+                                relay_ref.receipt_bundle_digest,
+                            ),
+                        );
                         // Broadcast to peers (cooldown-gated) rather than asking only `src`, which
                         // may be a relayer that does not hold the proposer's `seal_bundles` cache.
                         self.request_missing_relay_receipts(
@@ -561,6 +767,19 @@ impl NodeState {
                 || header.next_committee_root != next_committee_root
                 || header.endurance_after != endurance_after
             {
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Warn,
+                    "seal.diag",
+                    &format!(
+                        "ep={} r={} drop=header_mismatch id_ok={} seed_ok={} comm_ok={} end_ok={}",
+                        proposal.epoch.0,
+                        proposal.round,
+                        seal_header_id(&chain, &header) == id,
+                        header.next_epoch_seed == next_epoch_seed,
+                        header.next_committee_root == next_committee_root,
+                        header.endurance_after == endurance_after,
+                    ),
+                );
                 // Body does not match `proposal.seal_id` (or claimed outcome). Drop without
                 // poisoning `state.rejected` or pinning `deferred_proposals`.
                 return Ok(Flow::Continue);
@@ -680,8 +899,7 @@ impl NodeState {
         let (P2pMessage::SealVote { vote } | P2pMessage::SealVoteV2 { vote }) = msg else {
             unreachable!("dispatched by message type")
         };
-        let now = Instant::now();
-        if self.consensus.standby_locked || self.peers.wan_sync.peer.is_some() {
+        if self.consensus.standby_locked || self.peers.awaiting_initial_sync {
             return Ok(Flow::Continue);
         }
         if vote.epoch > self.consensus.active_epoch {
@@ -693,43 +911,60 @@ impl NodeState {
         }
         self.ensure_seal_round();
         // A vote this node already holds was checked once. Gossip sends it again; checking the
-        // post-quantum signature again is what stops a large committee finishing the round.
-        if self
-            .consensus
-            .seal
-            .round
-            .as_ref()
-            .is_some_and(|state| state.engine.holds_vote(&vote))
-        {
+        // post-quantum signature again (or deducting request budget) is what stops a large
+        // committee finishing the round.
+        let (already_held, known_member) = match self.consensus.seal.round.as_ref() {
+            Some(state) => (
+                state.engine.holds_vote(&vote),
+                state.engine.committee().get_member(&vote.validator).is_some(),
+            ),
+            None => return Ok(Flow::Continue),
+        };
+        if already_held {
             return Ok(Flow::Continue);
         }
-        if !self.peers.p2p_request_budget.allow_request(src, now) {
+        if !known_member {
+            self.record_peer_misbehavior(src, 1);
+            return Ok(Flow::Continue);
+        }
+        let now = Instant::now();
+        if !self.peers.p2p_request_budget.allow_consensus_request(src, now) {
             return Ok(Flow::Continue);
         }
         let (actions, stored, invalid_sig) = {
             let Some(state) = self.consensus.seal.round.as_mut() else {
                 return Ok(Flow::Continue);
             };
-            let known_member = state
+            let was_undecided = state.engine.decided().is_none();
+            let cur_round = state.engine.round();
+            let has_bundle = !state
                 .engine
                 .committee()
-                .get_member(&vote.validator)
-                .is_some();
+                .members_missing_key_bundles()
+                .contains(&vote.validator);
             let actions = state.engine.on_vote(vote.clone());
             let stored = state.engine.holds_vote(&vote);
             let has_equivocation = actions
                 .iter()
                 .any(|a| matches!(a, SealAction::Equivocation(_)));
+            // If the committee member's key bundle is held and the vote targets a live
+            // non-pruned round while undecided, `!stored && !has_equivocation` indicates a
+            // forged signature or policy violation (closing the known-member zero-penalty DoS).
+            let forged_known_member = was_undecided
+                && has_bundle
+                && vote.round.saturating_add(2) >= cur_round
+                && vote.round <= cur_round;
             (
                 actions,
                 stored,
-                !stored && !has_equivocation && !known_member,
+                !stored && !has_equivocation && forged_known_member,
             )
         };
         if invalid_sig {
-            self.record_peer_misbehavior(src, 1);
+            self.record_peer_misbehavior(src, 2);
         }
         if stored {
+            self.consensus.observed_active_epoch_voting = Some(self.consensus.active_epoch);
             let vote_digest = xcr_epoch_kernel::relay_bundle::seal_vote_relay_digest(&vote);
             self.maybe_issue_relay_ack(
                 src,
@@ -753,11 +988,7 @@ impl NodeState {
         let P2pMessage::SealCommit { certificate } = msg else {
             unreachable!("dispatched by message type")
         };
-        let now = Instant::now();
-        if self.consensus.standby_locked
-            || self.peers.wan_sync.peer.is_some()
-            || !self.peers.p2p_request_budget.allow_request(src, now)
-        {
+        if self.consensus.standby_locked || self.peers.awaiting_initial_sync {
             return Ok(Flow::Continue);
         }
         if certificate.epoch > self.consensus.active_epoch {
@@ -768,6 +999,23 @@ impl NodeState {
             return Ok(Flow::Continue);
         }
         self.ensure_seal_round();
+        // Check deduplication BEFORE deducting from the consensus request bucket.
+        if self.consensus.seal.round.as_ref().is_some_and(|round| {
+            round
+                .certificate
+                .as_ref()
+                .is_some_and(|held| held.seal_id == certificate.seal_id)
+                || round
+                    .engine
+                    .decided()
+                    .is_some_and(|held| held.seal_id == certificate.seal_id)
+        }) {
+            return Ok(Flow::Continue);
+        }
+        let now = Instant::now();
+        if !self.peers.p2p_request_budget.allow_consensus_request(src, now) {
+            return Ok(Flow::Continue);
+        }
         if self.consensus.seal.round.as_ref().is_some_and(|round| {
             certificate.verify_with_policy(
                 &self.config.chain,
@@ -814,16 +1062,156 @@ impl NodeState {
         Ok(Flow::Continue)
     }
 
+    /// Looks up a connected, greeted session socket matching validator `target`.
+    pub(in crate::mesh_node) fn connected_validator_socket(
+        &self,
+        target: &Address,
+    ) -> Option<SocketAddr> {
+        self.peers.sessions.iter().find_map(|(&sock, peer)| {
+            peer.hello.as_ref()?;
+            if &peer.address == target {
+                return Some(sock);
+            }
+            let canon = xcr_p2p::canonical_peer_addr(sock);
+            (self.peers.v4_validator_addrs.get(&canon) == Some(target)).then_some(sock)
+        })
+    }
+
+    /// Sends at most [`MAX_RECONCILE_SHARES_PER_PROPOSAL`] settled shares unicast to the round-0
+    /// proposer before the first vote (respecting per-share cooldowns so multi-fragment bursts
+    /// never exceed `xcr-p2p`'s `MAX_PENDING_PER_PEER = 8` queue).
+    pub(in crate::mesh_node) fn broadcast_settled_shares(&mut self) {
+        let Some(proposer_addr) = self
+            .consensus
+            .seal
+            .round
+            .as_ref()
+            .map(|r| r.engine.proposer(r.engine.round()))
+        else {
+            return;
+        };
+        if proposer_addr == self.identity.local_address {
+            return;
+        }
+        let Some(target_sock) = self.connected_validator_socket(&proposer_addr) else {
+            return;
+        };
+        let settled: BTreeSet<Address> = self
+            .consensus
+            .seal
+            .known_work
+            .settled_for_dag(&self.consensus.share_dag)
+            .into_iter()
+            .filter(|&(_, weight)| weight > 0)
+            .map(|(author, _)| author)
+            .collect();
+        if settled.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let active_epoch = self.consensus.active_epoch;
+        self.consensus
+            .seal
+            .reconcile_share_cooldown
+            .retain(|&(ep, _), at| {
+                ep == active_epoch && now.saturating_duration_since(*at) < RECONCILE_SHARE_COOLDOWN
+            });
+        let total = self.consensus.share_dag.shares().len();
+        if total == 0 {
+            return;
+        }
+        let start = self.consensus.seal.reconcile_share_cursor % total;
+        let mut to_send = Vec::with_capacity(MAX_RECONCILE_SHARES_PER_PROPOSAL);
+        let mut last_idx = start;
+        for offset in 0..total {
+            if to_send.len() >= MAX_RECONCILE_SHARES_PER_PROPOSAL {
+                break;
+            }
+            let idx = (start + offset) % total;
+            let share = &self.consensus.share_dag.shares()[idx];
+            if share.epoch != active_epoch || !settled.contains(&share.author) {
+                continue;
+            }
+            if self
+                .consensus
+                .seal
+                .reconcile_share_cooldown
+                .contains_key(&(active_epoch, share.id))
+            {
+                continue;
+            }
+            let Some((author_pubkey, reward_pubkey)) = self.share_gossip_keys(share) else {
+                continue;
+            };
+            last_idx = idx;
+            to_send.push((share.clone(), author_pubkey, reward_pubkey));
+        }
+        if to_send.is_empty() {
+            return;
+        }
+        self.consensus.seal.reconcile_share_cursor = (last_idx + 1) % total;
+        for (share, author_pubkey, reward_pubkey) in to_send {
+            if self.consensus.seal.reconcile_share_cooldown.len() >= MAX_RECONCILE_COOLDOWN_ENTRIES
+                && let Some(oldest) = self
+                    .consensus
+                    .seal
+                    .reconcile_share_cooldown
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(&k, _)| k)
+            {
+                self.consensus.seal.reconcile_share_cooldown.remove(&oldest);
+            }
+            self.consensus
+                .seal
+                .reconcile_share_cooldown
+                .insert((active_epoch, share.id), now);
+            let _ = send_encrypted(
+                &mut self.peers.endpoint,
+                &mut self.peers.sessions,
+                target_sock,
+                &P2pMessage::GossipShare {
+                    share,
+                    author_pubkey,
+                    reward_pubkey,
+                },
+            );
+        }
+    }
+
     /// Pushes this validator's higher-weight `ComputeShare`s for any settled author that a
-    /// rejected `SealProposal` under-credited (`credited < settled`), breaking `covers_known_work`
-    /// mutual-rejection livelocks across rounds in a single committee broadcast.
+    /// rejected `SealProposal` under-credited (`credited < settled`), using a bounded burst cap
+    /// (`<= 2`), persistent rotating cursor, per-`(epoch, share_id)` cooldown, and unicast-first
+    /// delivery so multi-fragment share bursts never evict `SealVote` / `SealProposal` fragments.
+    #[cfg(test)]
     pub(in crate::mesh_node) fn reconcile_missing_known_work(&mut self, seal_id: Hash32) -> usize {
-        const MAX_RECONCILE_SHARES_PER_PROPOSAL: usize = 16;
-        let settled = self.consensus.seal.known_work.settled();
+        self.reconcile_missing_known_work_to(seal_id, None, Instant::now())
+    }
+
+    /// Parameterized core of [`Self::reconcile_missing_known_work`] with explicit proposal sender
+    /// (`from`) and monotonic timestamp (`now`) for deterministic cooldown & cursor testing.
+    pub(in crate::mesh_node) fn reconcile_missing_known_work_to(
+        &mut self,
+        seal_id: Hash32,
+        from: Option<SocketAddr>,
+        now: Instant,
+    ) -> usize {
+        let settled = self
+            .consensus
+            .seal
+            .known_work
+            .settled_for_dag(&self.consensus.share_dag);
         if settled.is_empty() {
             return 0;
         }
-        let missing: Vec<(ComputeShare, PublicKey, PublicKey)> = {
+        let active_epoch = self.consensus.active_epoch;
+        self.consensus
+            .seal
+            .reconcile_share_cooldown
+            .retain(|&(ep, _), at| {
+                ep == active_epoch && now.saturating_duration_since(*at) < RECONCILE_SHARE_COOLDOWN
+            });
+        let (missing, next_cursor, next_proposer_addr) = {
             let Some(state) = self.consensus.seal.round.as_ref() else {
                 return 0;
             };
@@ -840,40 +1228,101 @@ impl NodeState {
             }
             let proposed_ids: BTreeSet<Hash32> =
                 body.shares.iter().map(|(sh, _, _)| sh.id).collect();
-            let mut out = Vec::new();
-            for sh in self.consensus.share_dag.shares() {
+            let dag_shares = self.consensus.share_dag.shares();
+            let total = dag_shares.len();
+            if total == 0 {
+                return 0;
+            }
+            let start = self.consensus.seal.reconcile_share_cursor % total;
+            let mut out = Vec::with_capacity(MAX_RECONCILE_SHARES_PER_PROPOSAL);
+            let mut last_idx = start;
+            for offset in 0..total {
                 if out.len() >= MAX_RECONCILE_SHARES_PER_PROPOSAL {
                     break;
                 }
-                if sh.epoch != self.consensus.active_epoch
+                let idx = (start + offset) % total;
+                let sh = &dag_shares[idx];
+                if sh.epoch != active_epoch
                     || !under_credited.contains(&sh.author)
                     || proposed_ids.contains(&sh.id)
+                    || self
+                        .consensus
+                        .seal
+                        .reconcile_share_cooldown
+                        .contains_key(&(active_epoch, sh.id))
                 {
                     continue;
                 }
-                let Some(&(author_pubkey, reward_pubkey)) =
-                    self.consensus.share_meta.get(&sh.author)
-                else {
+                let Some((author_pubkey, reward_pubkey)) = self.share_gossip_keys(sh) else {
                     continue;
                 };
+                last_idx = idx;
                 out.push((sh.clone(), author_pubkey, reward_pubkey));
             }
-            out
+            let next_round = body.proposal.round.saturating_add(1);
+            let next_proposer = state.engine.proposer(next_round);
+            (out, (last_idx + 1) % total, next_proposer)
         };
         if missing.is_empty() {
             return 0;
         }
+        self.consensus.seal.reconcile_share_cursor = next_cursor;
         self.peers.sketch_tracker.mark_shares_dirty();
+
+        // Build unicast targets first: proposal sender (`from`), plus the next-round proposer if
+        // connected and distinct. Fall back to committee broadcast only when no unicast target is
+        // connected.
+        let mut unicast_targets: Vec<SocketAddr> = Vec::with_capacity(2);
+        if let Some(peer) = from
+            && self
+                .peers
+                .sessions
+                .get(&peer)
+                .is_some_and(|p| p.hello.is_some())
+        {
+            unicast_targets.push(peer);
+        }
+        if next_proposer_addr != self.identity.local_address
+            && let Some(next_sock) = self.connected_validator_socket(&next_proposer_addr)
+            && !unicast_targets.contains(&next_sock)
+        {
+            unicast_targets.push(next_sock);
+        }
+
         let count = missing.len();
         for (share, author_pubkey, reward_pubkey) in missing {
-            self.broadcast_to_committee(
-                None,
-                &P2pMessage::GossipShare {
-                    share,
-                    author_pubkey,
-                    reward_pubkey,
-                },
-            );
+            if self.consensus.seal.reconcile_share_cooldown.len() >= MAX_RECONCILE_COOLDOWN_ENTRIES
+                && let Some(oldest) = self
+                    .consensus
+                    .seal
+                    .reconcile_share_cooldown
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(&k, _)| k)
+            {
+                self.consensus.seal.reconcile_share_cooldown.remove(&oldest);
+            }
+            self.consensus
+                .seal
+                .reconcile_share_cooldown
+                .insert((active_epoch, share.id), now);
+            let msg = P2pMessage::GossipShare {
+                share,
+                author_pubkey,
+                reward_pubkey,
+            };
+            if unicast_targets.is_empty() {
+                self.broadcast_to_committee(None, &msg);
+            } else {
+                for &target in &unicast_targets {
+                    let _ = send_encrypted(
+                        &mut self.peers.endpoint,
+                        &mut self.peers.sessions,
+                        target,
+                        &msg,
+                    );
+                }
+            }
         }
         count
     }

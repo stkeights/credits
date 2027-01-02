@@ -260,6 +260,15 @@ pub(super) struct ConsensusCoordinator {
     pub(super) share_meta: BTreeMap<Address, (PublicKey, PublicKey)>,
     pub(super) last_seal_shares: Vec<(ComputeShare, PublicKey, PublicKey)>,
     pub(super) last_epoch_difficulty_q8: Option<u32>,
+    /// Cached `(epoch, min_difficulty_q8, weight_base_q8)` already persisted to `epoch_admission.bin`
+    /// so `mine_and_seal` writes at most once per floor change instead of every 75 ms tick.
+    pub(super) epoch_admission_persisted: Option<(EpochId, u32, u32)>,
+    /// Cached disk read of `epoch_admission.bin` per epoch so `mine_and_seal` does not re-read
+    /// disk on every 75 ms maintenance tick.
+    pub(super) epoch_admission_loaded: Option<(EpochId, Option<(u32, u32)>)>,
+    /// Set to `Some(active_epoch)` when any valid active-epoch `SealProposal` or `SealVote` is
+    /// observed, allowing non-committee miners to freeze local share upgrades during seal voting.
+    pub(super) observed_active_epoch_voting: Option<EpochId>,
     pub(super) has_mined_current_epoch: bool,
     pub(super) main_loop_mine_epoch: EpochId,
     pub(super) main_loop_mine_nonce: u64,
@@ -356,6 +365,10 @@ impl ConsensusCoordinator {
         self.zk_batch_proofs.clear();
         self.in_flight_zk_fold_proofs.clear();
         self.da_cell_samples.clear();
+        self.epoch_admission_persisted = None;
+        self.epoch_admission_loaded = None;
+        self.observed_active_epoch_voting = None;
+        self.seal.clear_epoch_reconcile_state();
     }
 
     /// Returns verified [`ZkFoldBatchProof`]s cached for `(epoch, epoch_seed)`.

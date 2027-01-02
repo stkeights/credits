@@ -872,19 +872,34 @@ fn install_staged_executable(
     sweep_stale_aside_files(&cur_exe);
 
     // 1. Read and hash the live binary, persist `update_boot_prev.sha256`, and atomically stage
-    //    `<cur_exe>.prev` BEFORE touching `cur_exe` (so `cur_exe` is never removed to create `.prev`
-    //    and a still-running old `.prev` on Windows is safely moved aside instead of failing EACCES).
+    //    `<cur_exe>.prev` BEFORE touching `cur_exe` — UNLESS `update_boot_guard.txt` already
+    //    records an unbooted staged build (`attempts=0`) with a verified `<cur_exe>.prev` on disk
+    //    (in which case preserving `.prev` prevents a newer staged build from overwriting the last
+    //    known-good running binary before it ever boots!).
     fs::create_dir_all(data_dir)?;
-    let prev_bytes = read_regular_bytes(&cur_exe)?;
-    let prev_hash = xcr_crypto::sha256(&prev_bytes);
-    store_prev_image_hash(data_dir, &prev_bytes)?;
-    let prev_tmp = create_unique_temp_sibling(&prev_exe, true, &prev_bytes)?;
-    if let Err(e) = verify_regular_file_sha256(&prev_tmp, &prev_hash) {
-        let _ = fs::remove_file(&prev_tmp);
-        return Err(e);
+    let preserve_existing_prev = fs::read_to_string(&guard_path)
+        .ok()
+        .is_some_and(|txt| {
+            txt.lines().any(|l| {
+                l.split_once('=')
+                    .is_some_and(|(k, v)| k.trim() == "attempts" && v.trim() == "0")
+            })
+        })
+        && read_regular_bytes(&prev_exe)
+            .ok()
+            .is_some_and(|existing_prev| verify_stored_prev_image_hash(data_dir, &existing_prev).is_ok());
+    if !preserve_existing_prev {
+        let prev_bytes = read_regular_bytes(&cur_exe)?;
+        let prev_hash = xcr_crypto::sha256(&prev_bytes);
+        store_prev_image_hash(data_dir, &prev_bytes)?;
+        let prev_tmp = create_unique_temp_sibling(&prev_exe, true, &prev_bytes)?;
+        if let Err(e) = verify_regular_file_sha256(&prev_tmp, &prev_hash) {
+            let _ = fs::remove_file(&prev_tmp);
+            return Err(e);
+        }
+        place_temp_over_executable(&prev_exe, &prev_tmp)?;
+        verify_regular_file_sha256(&prev_exe, &prev_hash)?;
     }
-    place_temp_over_executable(&prev_exe, &prev_tmp)?;
-    verify_regular_file_sha256(&prev_exe, &prev_hash)?;
 
     // 2. Stage the verified new binary in the same directory with `sync_all()` and check exact SHA-256.
     let expected_staged_hash = xcr_crypto::sha256(staged_bytes);

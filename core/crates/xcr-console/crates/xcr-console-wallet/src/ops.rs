@@ -159,6 +159,26 @@ pub(crate) fn save_wallet_seed_atomic(
             return Err(e.to_string());
         }
     };
+    // Safety guardrail: archive the replaced encrypted wallet file to an owner-only
+    // timestamped `.bak.<unix>` copy before overwriting, so an accidental replace never
+    // destroys the prior sealed keystore irrecoverably.
+    if let Ok(mut existing_sealed) = xcr_secrets::read_owner_only_file(path) {
+        let unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u64, |d| d.as_secs());
+        let mut bak_name = std::ffi::OsString::from(file_name);
+        bak_name.push(format!(".bak.{unix_secs}"));
+        let mut bak_path: PathBuf = parent.join(&bak_name);
+        if bak_path.exists() {
+            let mut bak_nonce = [0u8; 4];
+            xcr_crypto::os_random_fill(&mut bak_nonce);
+            bak_name.push(format!(".{:08x}", u32::from_le_bytes(bak_nonce)));
+            bak_path = parent.join(&bak_name);
+        }
+        let _ = xcr_secrets::write_owner_only_file(&bak_path, &existing_sealed);
+        xcr_secrets::zeroize_vec(&mut existing_sealed);
+    }
+
     let write_res = xcr_secrets::write_owner_only_file(path, &sealed);
     xcr_secrets::zeroize_vec(&mut sealed);
     write_res.map_err(|e| e.to_string())
@@ -2587,6 +2607,23 @@ fn reward_target_unclaimed(layout: &Layout) -> bool {
         && !node_dir.join(PAY_TO_OWNER_FILE).exists()
 }
 
+/// Returns a human-readable summary of the node's current miner reward target (`pay_to.owner` /
+/// `pay_to.pub` / `pay_to.handle`), or `None` if rewards are currently unclaimed.
+pub fn current_pay_to_summary(layout: &Layout) -> Option<String> {
+    if let Some((owner_profile, owner_addr)) = read_pay_to_owner(layout) {
+        if owner_addr.is_empty() {
+            return Some(format!("profile '{owner_profile}'"));
+        }
+        return Some(format!("profile '{owner_profile}' ({owner_addr})"));
+    }
+    xcr_console_node::read_pay_to_target(&layout.node_dir()).map(|target| match target {
+        xcr_contracts::reward_policy::RewardTarget::Handle(h) => format!("@{h}.xcr"),
+        xcr_contracts::reward_policy::RewardTarget::Pubkey(pk) => {
+            xcr_crypto::format_payable_address(&pk.to_address())
+        }
+    })
+}
+
 fn read_pay_to_owner(layout: &Layout) -> Option<(String, String)> {
     let raw = fs::read_to_string(layout.node_dir().join(PAY_TO_OWNER_FILE)).ok()?;
     let line = raw.lines().next()?.trim();
@@ -3773,7 +3810,12 @@ mod tests {
                 .is_some_and(|code| code.starts_with("xcrsid1_"))
         );
         assert_eq!(created.handle, None);
-        assert_eq!(created.note, ACCOUNT_LATER);
+        let expected_note = if layout.network_profile() == NetworkProfile::Mainnet {
+            MAINNET_ACCOUNT_NOTE
+        } else {
+            ACCOUNT_LATER
+        };
+        assert_eq!(created.note, expected_note);
         assert!(layout.wallet_file().is_file());
         let sealed = xcr_secrets::read_owner_only_file(&layout.wallet_file()).unwrap();
         assert!(xcr_sdk::is_encrypted_wallet_bytes(&sealed));
@@ -5636,10 +5678,9 @@ mod tests {
     #[test]
     fn pay_this_wallet_pre_stages_mainnet_key_and_policy_for_launch_night_cutover_c_c08() {
         let tmp = TempLayout::new("ops-c-c08-cutover");
-        let layout = &tmp.layout;
-        layout
-            .set_network_name_at("auto", xcr_console_node::MAINNET_GENESIS_UNIX - 3_600)
-            .unwrap();
+        let pre_launch = xcr_console_node::MAINNET_GENESIS_UNIX - 3_600;
+        let layout = &tmp.layout.clone().with_clock_unix(pre_launch);
+        layout.set_network_name_at("auto", pre_launch).unwrap();
         let pass = "cutover-mainnet-key-99";
         let _w = create_wallet(layout, pass, false).expect("create wallet");
         let pin = ZeroizingPassphrase::new(pass.to_owned());
@@ -5730,10 +5771,9 @@ mod tests {
     #[test]
     fn mine_to_handle_pre_stages_and_auto_cuts_over_to_mainnet_pay_to_pub() {
         let tmp = TempLayout::new("ops-hi33-mine-to-cutover");
-        let layout = &tmp.layout;
-        layout
-            .set_network_name_at("auto", xcr_console_node::MAINNET_GENESIS_UNIX - 3_600)
-            .unwrap();
+        let pre_launch = xcr_console_node::MAINNET_GENESIS_UNIX - 3_600;
+        let layout = &tmp.layout.clone().with_clock_unix(pre_launch);
+        layout.set_network_name_at("auto", pre_launch).unwrap();
 
         let msg = watch_and_mine_handle(layout, "@Alice.XCR")
             .expect("zero-secret mine-to on TestnetBeta/auto");
@@ -5859,11 +5899,15 @@ mod tests {
             xcr_crypto::derive_stealth_output_with_memo_key(&meta, &[0x61; 32]).unwrap();
         let memo0 = xcr_crypto::seal_stealth_memo(&mk0, "never-skip-me");
 
+        let birthday_epoch = wallet_birthday_epoch(layout, &pin)
+            .ok()
+            .flatten()
+            .map_or(0, |(e, _)| e);
         let header0 = xcr_p2p::rpc::CompactStealthHeaderWire {
             seq: 0,
             view_tag: out0.view_tag,
             pq_view_tag: out0.view_tag,
-            epoch_hint: 1,
+            epoch_hint: u32::try_from(birthday_epoch.saturating_add(1)).unwrap_or(u32::MAX),
             short_digest: [out0.one_time_address.0[0], out0.one_time_address.0[1]],
         };
         let record0: xcr_p2p::rpc::StealthOutputRecordV3 = (
@@ -5979,10 +6023,9 @@ mod tests {
     fn pay_this_wallet_preserves_genesis_pubkey_for_in_place_slh_dsa_256s_and_refuses_cross_wallet_rotation()
      {
         let tmp = TempLayout::new("ops-high1-slh-payto");
-        let layout = &tmp.layout;
-        layout
-            .set_network_name_at("auto", xcr_console_node::MAINNET_GENESIS_UNIX - 3_600)
-            .unwrap();
+        let pre_launch = xcr_console_node::MAINNET_GENESIS_UNIX - 3_600;
+        let layout = &tmp.layout.clone().with_clock_unix(pre_launch);
+        layout.set_network_name_at("auto", pre_launch).unwrap();
         let pass = "high1-slh-payto-99";
         let _w = create_profile_wallet(layout, Some("@miner.xcr"), pass, false).unwrap();
         let pin = ZeroizingPassphrase::new(pass.to_owned());
