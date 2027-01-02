@@ -71,6 +71,7 @@ fn main() -> ExitCode {
     }
 
     let layout = Layout::from_env();
+    xcr_desktop::updater::cleanup_leftovers_on_startup(&layout.root);
     if let Some(ref net) = opts.network {
         let _ = layout.set_network_name(net);
     }

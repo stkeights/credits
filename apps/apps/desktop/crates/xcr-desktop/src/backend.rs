@@ -5,3 +5,4 @@
 pub mod controller;
 pub mod node_manager;
 pub mod status_client;
+pub mod wallet_rpc;

@@ -10,7 +10,7 @@ use xcr_mia_gpu::Color;
 use xcr_mia_ui::{Align, Edges, FontFamily, SizeSpec, Style, Ui};
 
 use crate::{APP_BUILD_NUMBER, APP_FULL_VERSION, APP_GIT_SHA};
-use crate::domain::state::{DesktopCommand, DesktopSnapshot};
+use crate::domain::state::{AppUpdateUiStatus, DesktopCommand, DesktopSnapshot};
 use crate::domain::status_feed::{DailyUptimePoint, LoadState, NetworkStatusFeed};
 use crate::domain::transparency::{AuditItem, AuditSeverity};
 use crate::ui::theme::{Palette, card_style, kv_row, metric_card, primary_button, secondary_button};
@@ -636,6 +636,156 @@ fn draw_updates_protocol(
     snap: &DesktopSnapshot,
     actions: &mut Vec<UiAction>,
 ) {
+    // 1. Prominent Credits Desktop Self-Updater Card ABOVE the local node P2P update card
+    ui.card(card_style(p), |ui| {
+        let (status_label, status_col, status_desc) = match &snap.app_update_status {
+            AppUpdateUiStatus::UpToDate => (
+                "✓ Up to Date".to_owned(),
+                p.success,
+                format!(
+                    "Running verified Credits Desktop {APP_FULL_VERSION} (build {APP_BUILD_NUMBER}). Background checks run every 30 minutes and never install without your click."
+                ),
+            ),
+            AppUpdateUiStatus::Checking => (
+                "● Checking...".to_owned(),
+                p.primary,
+                "Fetching signed desktop-update.manifest and verifying dual classical + post-quantum release signatures...".to_owned(),
+            ),
+            AppUpdateUiStatus::Available {
+                version,
+                build,
+                required_notice,
+            } => {
+                let extra = required_notice
+                    .as_deref()
+                    .map_or(String::new(), |n| format!(" ({n})"));
+                (
+                    format!("Update v{version} Available"),
+                    p.primary,
+                    format!(
+                        "Signed build {build} is verified for this platform{extra}. Download & verify it or update and restart now."
+                    ),
+                )
+            }
+            AppUpdateUiStatus::Downloading { version } => (
+                format!("● Downloading v{version}..."),
+                p.primary,
+                "Downloading release binary into owner-only staging directory and verifying SHA-256 against the signed manifest...".to_owned(),
+            ),
+            AppUpdateUiStatus::StagedReady {
+                version,
+                build,
+                required_notice,
+            } => {
+                let extra = required_notice
+                    .as_deref()
+                    .map_or(String::new(), |n| format!(" ({n})"));
+                (
+                    format!("✓ v{version} Verified & Ready"),
+                    p.success,
+                    format!(
+                        "Signed build {build} is downloaded and SHA-256 verified on disk{extra}. Click 'Update & Restart Now' to stop the local node cleanly and apply."
+                    ),
+                )
+            }
+            AppUpdateUiStatus::Installing { version } => (
+                format!("● Installing v{version}..."),
+                p.warning,
+                "Stopping local node cleanly, swapping verified binary, and relaunching Credits Desktop...".to_owned(),
+            ),
+            AppUpdateUiStatus::Error(err) => (
+                "▲ Check Attention Needed".to_owned(),
+                p.warning,
+                err.clone(),
+            ),
+        };
+
+        ui.row(
+            Style::row()
+                .with_width(SizeSpec::Fill)
+                .with_gap(10.0)
+                .with_align(Align::Center),
+            |ui| {
+                ui.heading("Credits Desktop Self-Updater", 15.5, p.text);
+                ui.badge(&status_label, status_col, p.pill_bg(status_col));
+                ui.spacer(1.0);
+                if secondary_button(ui, p, "desktop_check_updates_btn", "Check for Updates").clicked
+                {
+                    actions.push(UiAction::Command(DesktopCommand::CheckForAppUpdate));
+                }
+                if matches!(snap.app_update_status, AppUpdateUiStatus::Available { .. })
+                    && secondary_button(ui, p, "desktop_download_update_btn", "Download & Verify")
+                        .clicked
+                {
+                    actions.push(UiAction::Command(DesktopCommand::DownloadAndStageAppUpdate));
+                }
+                if matches!(
+                    snap.app_update_status,
+                    AppUpdateUiStatus::Available { .. } | AppUpdateUiStatus::StagedReady { .. }
+                ) && primary_button(
+                    ui,
+                    p,
+                    "desktop_install_update_btn",
+                    "Update & Restart Now",
+                )
+                .clicked
+                {
+                    actions.push(UiAction::Command(DesktopCommand::ApplyAppUpdateAndRestart));
+                }
+            },
+        );
+
+        ui.wrapped_label(&status_desc, FontFamily::UiRegular, 12.5, p.text_muted);
+
+        ui.divider(p.border);
+
+        kv_row(
+            ui,
+            p,
+            "Current Desktop Version",
+            &format!("{APP_FULL_VERSION} (build {APP_BUILD_NUMBER})"),
+            true,
+        );
+        kv_row(
+            ui,
+            p,
+            "Pinned Release Authority",
+            "ReleaseAuthority::official() · Classical + Post-Quantum Dual Signature + SHA-256",
+            false,
+        );
+
+        ui.row(
+            Style::row()
+                .with_width(SizeSpec::Fill)
+                .with_gap(10.0)
+                .with_align(Align::Center),
+            |ui| {
+                let mut auto_stage = snap.auto_stage_updates;
+                if ui
+                    .toggle_switch(
+                        "desktop_auto_stage_updates_toggle",
+                        &mut auto_stage,
+                        p.primary,
+                        p.surface_sunken,
+                        Color::WHITE,
+                    )
+                    .clicked
+                {
+                    actions.push(UiAction::Command(DesktopCommand::SetAutoStageUpdates(
+                        auto_stage,
+                    )));
+                }
+                ui.styled_label(
+                    "Auto-stage signed updates in background (installs only when you click Update & Restart Now)",
+                    FontFamily::UiMedium,
+                    12.5,
+                    p.text,
+                    true,
+                );
+            },
+        );
+    });
+
     ui.row(
         Style::row()
             .with_width(SizeSpec::Fill)

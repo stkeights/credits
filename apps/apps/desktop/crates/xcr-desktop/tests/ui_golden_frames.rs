@@ -91,14 +91,29 @@ fn all_six_views_render_cleanly_at_1440x900_and_1024x680() {
             TransparencyTab::WhatNetworkSees,
         );
         assert!(count_non_bg_pixels(&privacy_fb, bg_dark) > 80_000);
+
+        let updates_fb = render_headless_view(
+            w,
+            h,
+            NavPage::StatusPrivacy,
+            ThemeMode::Dark,
+            TransparencyTab::UpdatesProtocol,
+        );
+        assert!(count_non_bg_pixels(&updates_fb, bg_dark) > 80_000);
     }
 }
 
 #[test]
-fn preview_png_exporter_writes_all_eight_valid_pngs() {
+fn preview_png_exporter_writes_all_nine_valid_pngs() {
     let dir = unique_temp_dir("previews");
     let paths = render_preview_pngs(&dir).expect("export preview pngs");
-    assert_eq!(paths.len(), 8);
+    assert_eq!(paths.len(), 9);
+    assert!(
+        paths
+            .iter()
+            .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("08_updates.png")),
+        "expected 08_updates.png in exported previews"
+    );
 
     let png_sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
     for p in &paths {

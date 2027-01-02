@@ -6,9 +6,11 @@ use xcr_mia_gpu::Color;
 use xcr_mia_ui::{Align, Edges, FontFamily, Justify, SizeSpec, Style, Ui};
 
 use crate::APP_FULL_VERSION;
-use crate::domain::state::{BannerLevel, DesktopCommand, DesktopSnapshot, NodeRunMode, ThemeMode};
-use crate::ui::theme::{Palette, secondary_button};
-use crate::ui::{NavPage, UiAction, UiLocalState};
+use crate::domain::state::{
+    AppUpdateUiStatus, BannerLevel, DesktopCommand, DesktopSnapshot, NodeRunMode, ThemeMode,
+};
+use crate::ui::theme::{Palette, primary_button, secondary_button};
+use crate::ui::{NavPage, TransparencyTab, UiAction, UiLocalState};
 
 /// Draws the fixed `236px` left navigation rail.
 pub fn draw_sidebar(
@@ -286,11 +288,56 @@ pub fn draw_header(
 
             ui.spacer(1.0);
 
-            // Right: Network badge
+            // Right: Optional Desktop Self-Update Ready pill
+            match &snap.app_update_status {
+                AppUpdateUiStatus::StagedReady { version, .. } => {
+                    let lbl = format!("Update v{version} Ready →");
+                    let resp = ui.button(
+                        "header_update_ready_pill",
+                        &lbl,
+                        p.pill_bg(p.success),
+                        p.success.with_alpha(52),
+                        p.success,
+                        Style::row()
+                            .with_border(p.success.with_alpha(140), 1.0)
+                            .with_radius(999.0)
+                            .with_padding(Edges::xy(12.0, 5.0))
+                            .with_min_size(0.0, 28.0),
+                    );
+                    if resp.clicked {
+                        actions.push(UiAction::NavigateStatusTab(
+                            TransparencyTab::UpdatesProtocol,
+                        ));
+                    }
+                }
+                AppUpdateUiStatus::Available { version, .. } => {
+                    let lbl = format!("Update v{version} Ready →");
+                    let resp = ui.button(
+                        "header_update_avail_pill",
+                        &lbl,
+                        p.pill_bg(p.primary),
+                        p.primary.with_alpha(52),
+                        p.primary,
+                        Style::row()
+                            .with_border(p.primary.with_alpha(140), 1.0)
+                            .with_radius(999.0)
+                            .with_padding(Edges::xy(12.0, 5.0))
+                            .with_min_size(0.0, 28.0),
+                    );
+                    if resp.clicked {
+                        actions.push(UiAction::NavigateStatusTab(
+                            TransparencyTab::UpdatesProtocol,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+
+            // Network badge
             let net_label = capitalize_network(&snap.network_name);
             ui.badge(&net_label, p.primary, p.pill_bg(p.primary));
 
-            // Operational status dot + Epoch + Peer count pill
+            // Operational status dot + Epoch + Peer count / Mainnet Peer pill
             let peers = snap
                 .local_telemetry
                 .as_ref()
@@ -303,8 +350,16 @@ pub fn draw_header(
                 .map(|r| r.epoch)
                 .or_else(|| snap.explorer_summary.data().and_then(|e| e.epoch))
                 .unwrap_or(0);
-            let (status_col, pill_text) = if snap.node_running {
+            let via_local = snap
+                .rpc_summary
+                .as_ref()
+                .is_none_or(|r| r.via_label == "Local Node");
+            let (status_col, pill_text) = if snap.node_running && via_local {
                 (p.success, format!("●  Ep {epoch} · {peers} peers"))
+            } else if let Some(ref rpc) = snap.rpc_summary
+                && rpc.epoch > 0
+            {
+                (p.primary, format!("●  Ep {} · {}", rpc.epoch, rpc.via_label))
             } else {
                 (p.text_dim, format!("○  Ep {epoch} · Offline"))
             };
@@ -327,6 +382,73 @@ pub fn draw_header(
     );
 
     ui.divider(p.border);
+
+    // Optional calm signed-update prompt bar (never auto-installs; 24h snooze via "Later")
+    if !snap.update_prompt_dismissed_today {
+        let prompt_info = match &snap.app_update_status {
+            AppUpdateUiStatus::StagedReady {
+                version,
+                required_notice,
+                ..
+            } => Some((version.as_str(), required_notice.as_deref(), true)),
+            AppUpdateUiStatus::Available {
+                version,
+                required_notice,
+                ..
+            } => Some((version.as_str(), required_notice.as_deref(), false)),
+            _ => None,
+        };
+        if let Some((version, req_notice, is_staged)) = prompt_info {
+            let accent = if is_staged { p.success } else { p.primary };
+            let detail = if is_staged {
+                format!(
+                    "Signed Credits Desktop v{version} is verified and ready to install."
+                )
+            } else {
+                format!(
+                    "Signed Credits Desktop v{version} is available (dual-signed + SHA-256 verified)."
+                )
+            };
+            ui.row(
+                Style::row()
+                    .with_width(SizeSpec::Fill)
+                    .with_bg(p.pill_bg(accent))
+                    .with_border(accent.with_alpha(130), 1.0)
+                    .with_padding(Edges::xy(20.0, 8.0))
+                    .with_gap(10.0)
+                    .with_align(Align::Center),
+                |ui| {
+                    ui.styled_label("●", FontFamily::UiMedium, 11.0, accent, false);
+                    ui.styled_label(
+                        "Desktop Update Available",
+                        FontFamily::UiSemiBold,
+                        12.5,
+                        p.text,
+                        false,
+                    );
+                    if let Some(notice) = req_notice {
+                        ui.badge(notice, p.warning, p.pill_bg(p.warning));
+                    }
+                    ui.styled_label(&detail, FontFamily::UiRegular, 12.0, p.text_muted, true);
+                    if primary_button(
+                        ui,
+                        p,
+                        "update_banner_install_btn",
+                        "Update & Restart Now",
+                    )
+                    .clicked
+                    {
+                        actions.push(UiAction::Command(
+                            DesktopCommand::ApplyAppUpdateAndRestart,
+                        ));
+                    }
+                    if secondary_button(ui, p, "update_banner_later_btn", "Later").clicked {
+                        actions.push(UiAction::Command(DesktopCommand::SnoozeAppUpdateLater));
+                    }
+                },
+            );
+        }
+    }
 
     // Optional dismissible BannerNotice toast strip
     if let Some(ref banner) = snap.banner {
