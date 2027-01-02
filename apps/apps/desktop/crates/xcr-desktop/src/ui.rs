@@ -243,6 +243,7 @@ pub enum ActiveModal {
 #[derive(Debug)]
 pub enum UiAction {
     Navigate(NavPage),
+    NavigateStatusTab(TransparencyTab),
     OpenModal(ActiveModal),
     CloseModal,
     Command(DesktopCommand),
@@ -484,6 +485,13 @@ impl DesktopApp {
                             .send(DesktopCommand::SetWalletTab(WalletTab::Wallets));
                     }
                 }
+                UiAction::NavigateStatusTab(tab) => {
+                    self.state.page = NavPage::StatusPrivacy;
+                    self.state.transparency_tab = tab;
+                    let _ = self
+                        .controller
+                        .send(DesktopCommand::SetSection(NavPage::StatusPrivacy.to_domain_section()));
+                }
                 UiAction::OpenModal(modal) => {
                     self.state.reset_modal_buffers();
                     self.state.modal = Some(modal);
@@ -690,6 +698,12 @@ pub fn render_preview_pngs(output_dir: &Path) -> Result<Vec<PathBuf>, String> {
             NavPage::StatusPrivacy,
             ThemeMode::Dark,
             TransparencyTab::WhatNetworkSees,
+        ),
+        (
+            "08_updates.png",
+            NavPage::StatusPrivacy,
+            ThemeMode::Dark,
+            TransparencyTab::UpdatesProtocol,
         ),
     ];
 

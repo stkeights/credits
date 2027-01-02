@@ -10,6 +10,7 @@
 pub mod backend;
 pub mod domain;
 pub mod ui;
+pub mod updater;
 
 pub use xcr_mia_gpu;
 pub use xcr_mia_ui;

@@ -7,7 +7,8 @@ use xcr_mia_ui::{Align, Edges, FontFamily, SizeSpec, Style, Ui};
 use crate::domain::state::{DesktopCommand, DesktopSnapshot, format_bytes};
 use crate::domain::wallet_catalog::{DiscoveredWallet, WalletKind};
 use crate::ui::theme::{
-    Palette, card_style, danger_button, input_style, kv_row, primary_button, secondary_button,
+    Palette, abbreviate_middle, card_style, danger_button, input_style, kv_row, primary_button,
+    secondary_button,
 };
 use crate::ui::{ActiveModal, NavPage, UiAction, UiLocalState, take_secret_passphrase};
 
@@ -218,8 +219,13 @@ fn draw_wallet_row(
                         WalletKind::Encrypted => (p.primary, p.pill_bg(p.primary)),
                         WalletKind::WatchOnly => (p.success, p.pill_bg(p.success)),
                         WalletKind::LegacyDat => (p.warning, p.pill_bg(p.warning)),
+                        WalletKind::NodeSeed => (p.text_muted, p.surface_sunken),
                     };
                     ui.badge(wallet.kind.label(), kind_fg, kind_bg);
+
+                    if !wallet.location_label.is_empty() {
+                        ui.badge(&wallet.location_label, p.text_muted, p.surface_sunken);
+                    }
 
                     if wallet.is_active {
                         ui.badge("● Active", p.success, p.pill_bg(p.success));
@@ -254,6 +260,9 @@ fn draw_wallet_row(
                     ui.mono_label(&size_txt, 11.0, p.text_dim);
                 },
             );
+
+            let path_sub = abbreviate_middle(&wallet.path.display().to_string(), 22, 26);
+            ui.styled_label(&path_sub, FontFamily::Mono, 10.5, p.text_dim, true);
         },
     );
 }
@@ -283,7 +292,12 @@ fn draw_selected_wallet_panel(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("wallet.xcr");
+    if !wallet.location_label.is_empty() {
+        kv_row(ui, p, "Location", &wallet.location_label, false);
+    }
     kv_row(ui, p, "Vault File", file_display, true);
+    let path_abbrev = abbreviate_middle(&wallet.path.display().to_string(), 18, 22);
+    kv_row(ui, p, "Path", &path_abbrev, true);
     kv_row(ui, p, "File Size", &format_bytes(wallet.file_size_bytes), true);
     if let Some(ref handle) = wallet.handle_preview {
         kv_row(ui, p, "Handle", handle, true);
@@ -297,7 +311,15 @@ fn draw_selected_wallet_panel(
     let is_currently_open = wallet.is_active && snap.wallet_unlocked;
 
     match wallet.kind {
-        WalletKind::Encrypted => {
+        WalletKind::Encrypted | WalletKind::LegacyDat => {
+            if wallet.kind == WalletKind::LegacyDat {
+                ui.wrapped_label(
+                    "Credits Desktop keystore (XCRENC06) — unlocks directly with your passphrase.",
+                    FontFamily::UiMedium,
+                    12.0,
+                    p.primary,
+                );
+            }
             if is_currently_open {
                 let badge_text = if snap.duress_active {
                     "● Duress Decoy Session Active"
@@ -391,18 +413,36 @@ fn draw_selected_wallet_panel(
                 actions.push(UiAction::Navigate(NavPage::Wallet));
             }
         }
-        WalletKind::LegacyDat => {
-            ui.badge("Upgrade Recommended", p.warning, p.pill_bg(p.warning));
+        WalletKind::NodeSeed => {
+            ui.badge("Node / Miner Seed", p.warning, p.pill_bg(p.warning));
             ui.wrapped_label(
-                "Detected a legacy pre-v6 wallet.dat file. Credits Desktop uses XCRENC06 (Argon2id + XChaCha20-Poly1305) vaults with post-quantum Hybrid65 keys. Click 'Recover Phrase / Plate' below to restore your 24-word phrase into a modern encrypted vault without risking any funds.",
+                "Unencrypted local node/miner seed (XCRSEED1) — inspect balance & rewards.",
                 FontFamily::UiRegular,
                 12.5,
                 p.text_muted,
             );
-            if secondary_button(ui, p, "vault_legacy_recover_btn", "Recover Phrase / Plate")
-                .clicked
+            if is_currently_open {
+                ui.row(
+                    Style::row()
+                        .with_width(SizeSpec::Fill)
+                        .with_gap(10.0)
+                        .with_align(Align::Center),
+                    |ui| {
+                        if primary_button(ui, p, "vault_open_node_active", "Open Wallet →").clicked
+                        {
+                            actions.push(UiAction::Navigate(NavPage::Wallet));
+                        }
+                        if danger_button(ui, p, "vault_node_lock_btn", "Close Session").clicked {
+                            actions.push(UiAction::Command(DesktopCommand::LockWallet));
+                        }
+                    },
+                );
+            } else if primary_button(ui, p, "vault_open_node_seed_btn", "Open Node Wallet").clicked
             {
-                actions.push(UiAction::OpenModal(ActiveModal::RecoverWallet));
+                actions.push(UiAction::Command(DesktopCommand::OpenNodeSeedWallet {
+                    path: wallet.path.clone(),
+                }));
+                actions.push(UiAction::Navigate(NavPage::Wallet));
             }
         }
     }

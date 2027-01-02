@@ -8,7 +8,7 @@ use xcr_mia_ui::{Align, Edges, FontFamily, Justify, SizeSpec, Style, Ui};
 
 use crate::domain::address_book::{AddressBookEntry, check_words_for_address};
 use crate::domain::state::{
-    DesktopCommand, DesktopSnapshot, WalletTab, format_xcr_bits_u128,
+    BalanceSyncState, DesktopCommand, DesktopSnapshot, WalletTab, format_xcr_bits_u128,
 };
 use crate::ui::theme::{
     Palette, abbreviate_middle, card_style, chip_button, input_style, kv_row, primary_button,
@@ -94,6 +94,23 @@ fn draw_hero_balance_card(
                         ui.badge(handle, Color::WHITE, hero_pill_bg);
                     }
                     ui.spacer(1.0);
+                    match &snap.balance_sync {
+                        BalanceSyncState::Syncing => {
+                            ui.badge("● Syncing balance...", Color::WHITE, hero_pill_bg);
+                        }
+                        BalanceSyncState::Synced {
+                            source_label,
+                            epoch,
+                            ..
+                        } => {
+                            let sync_lbl = format!("● Synced · Ep {epoch} ({source_label})");
+                            ui.badge(&sync_lbl, Color::WHITE, hero_pill_bg);
+                        }
+                        BalanceSyncState::Offline { .. } => {
+                            ui.badge("○ Offline", on_hero_muted, hero_pill_bg);
+                        }
+                        BalanceSyncState::Idle => {}
+                    }
                     let status_badge = if snap.duress_active {
                         "● Duress Mode"
                     } else if snap.wallet_watch_only && snap.wallet_unlocked {
@@ -189,17 +206,11 @@ fn draw_hero_balance_card(
             // Subtle divider on hero
             ui.divider(Color::rgba(255, 255, 255, 38));
 
-            // Breakdown row: Shielded / Pending Stealth / Public / Mining Rewards
-            let reward_summary = snap
-                .activity
-                .iter()
-                .find(|a| a.direction.eq_ignore_ascii_case("reward"))
-                .map_or("Active PoNC", |a| a.amount_display.as_str());
-
+            // Breakdown row: Shielded Pool / Pending Stealth / Public Account / Safety Vault
             ui.row(
                 Style::row()
                     .with_width(SizeSpec::Fill)
-                    .with_gap(18.0)
+                    .with_gap(14.0)
                     .with_align(Align::Center),
                 |ui| {
                     hero_breakdown_col(
@@ -220,7 +231,12 @@ fn draw_hero_balance_card(
                         &format_xcr_bits_u128(snap.public_balance_bits),
                         on_hero_muted,
                     );
-                    hero_breakdown_col(ui, "Latest Mining Reward", reward_summary, on_hero_muted);
+                    hero_breakdown_col(
+                        ui,
+                        "Safety Vault",
+                        &format_xcr_bits_u128(snap.vault_balance_bits),
+                        on_hero_muted,
+                    );
                 },
             );
         },

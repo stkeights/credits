@@ -23,7 +23,10 @@ use crate::domain::status_feed::{
 use crate::domain::transparency::{
     TransparencyAudit, TransparencyAuditInput, build_transparency_audit,
 };
-use crate::domain::wallet_catalog::{DiscoveredWallet, WalletKind};
+use crate::domain::wallet_catalog::{
+    DiscoveredWallet, LOCATION_CREDITS_LOCAL, LOCATION_DESKTOP_ROAMING, LOCATION_NODE_MINER,
+    WalletKind,
+};
 
 /// Maximum number of 1-second rolling telemetry samples kept for sparklines.
 pub const SPARKLINE_HISTORY_CAP: usize = 48;
@@ -302,6 +305,47 @@ pub enum BannerLevel {
     Error,
 }
 
+/// Live balance & stealth synchronization state for the active wallet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum BalanceSyncState {
+    #[default]
+    Idle,
+    Syncing,
+    Synced {
+        source_label: String,
+        via_local_node: bool,
+        epoch: u64,
+    },
+    Offline {
+        reason: String,
+    },
+}
+
+/// Live UI-facing state of the Credits Desktop signed self-updater.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum AppUpdateUiStatus {
+    #[default]
+    UpToDate,
+    Checking,
+    Available {
+        version: String,
+        build: u64,
+        required_notice: Option<String>,
+    },
+    Downloading {
+        version: String,
+    },
+    StagedReady {
+        version: String,
+        build: u64,
+        required_notice: Option<String>,
+    },
+    Installing {
+        version: String,
+    },
+    Error(String),
+}
+
 /// Transient in-app status banner shown at the top of the workspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BannerNotice {
@@ -334,6 +378,8 @@ pub struct DesktopSnapshot {
     pub public_balance_bits: u128,
     pub shielded_balance_bits: u128,
     pub pending_stealth_bits: u128,
+    pub vault_balance_bits: u128,
+    pub balance_sync: BalanceSyncState,
     pub receive_address: Option<String>,
     pub shielded_address: Option<String>,
     pub stealth_short_code: Option<String>,
@@ -367,6 +413,9 @@ pub struct DesktopSnapshot {
     pub rpc_summary: Option<LocalNodeRpcSummary>,
     pub fee_market: Option<FeeMarketSummary>,
     pub update_status: Option<NodeUpdateSummary>,
+    pub app_update_status: AppUpdateUiStatus,
+    pub auto_stage_updates: bool,
+    pub update_prompt_dismissed_today: bool,
     pub readiness_checks: Vec<ReadinessCheckRow>,
     pub all_ready: bool,
     pub logs: Vec<LogRow>,
@@ -403,6 +452,8 @@ impl Default for DesktopSnapshot {
             public_balance_bits: 0,
             shielded_balance_bits: 0,
             pending_stealth_bits: 0,
+            vault_balance_bits: 0,
+            balance_sync: BalanceSyncState::Idle,
             receive_address: None,
             shielded_address: None,
             stealth_short_code: None,
@@ -431,6 +482,9 @@ impl Default for DesktopSnapshot {
             rpc_summary: None,
             fee_market: None,
             update_status: None,
+            app_update_status: AppUpdateUiStatus::UpToDate,
+            auto_stage_updates: true,
+            update_prompt_dismissed_today: false,
             readiness_checks: Vec::new(),
             all_ready: false,
             logs: Vec::new(),
@@ -465,6 +519,7 @@ impl DesktopSnapshot {
             address_book_count: self.contacts.len(),
             telemetry: self.local_telemetry.as_ref(),
             status_feed_enabled: !self.preview_mode,
+            balance_sync: &self.balance_sync,
         });
     }
 
@@ -487,6 +542,7 @@ impl DesktopSnapshot {
             DiscoveredWallet {
                 id: "default".to_owned(),
                 label: "Primary Wallet".to_owned(),
+                location_label: LOCATION_CREDITS_LOCAL.to_owned(),
                 path: primary_path.clone(),
                 kind: WalletKind::Encrypted,
                 address_preview: Some("address:9f2c41…a0b7e4".to_owned()),
@@ -500,6 +556,7 @@ impl DesktopSnapshot {
             DiscoveredWallet {
                 id: "savings".to_owned(),
                 label: "Savings".to_owned(),
+                location_label: LOCATION_DESKTOP_ROAMING.to_owned(),
                 path: savings_path,
                 kind: WalletKind::Encrypted,
                 address_preview: Some("address:4c8e12…f93d10".to_owned()),
@@ -513,6 +570,7 @@ impl DesktopSnapshot {
             DiscoveredWallet {
                 id: "cold-treasury-watch".to_owned(),
                 label: "Cold Treasury".to_owned(),
+                location_label: LOCATION_NODE_MINER.to_owned(),
                 path: cold_path,
                 kind: WalletKind::WatchOnly,
                 address_preview: Some("address:7a1b90…e22c88".to_owned()),
@@ -535,10 +593,20 @@ impl DesktopSnapshot {
         snap.public_balance_bits = 1_240 * BITS_PER_CREDIT + 250_000_000_000;
         snap.shielded_balance_bits = 41_579 * BITS_PER_CREDIT + 250_000_000_000;
         snap.pending_stealth_bits = 12 * BITS_PER_CREDIT;
+        snap.vault_balance_bits = 5_000 * BITS_PER_CREDIT;
         snap.total_balance_bits = snap
             .public_balance_bits
             .saturating_add(snap.shielded_balance_bits)
-            .saturating_add(snap.pending_stealth_bits);
+            .saturating_add(snap.pending_stealth_bits)
+            .saturating_add(snap.vault_balance_bits);
+        snap.balance_sync = BalanceSyncState::Synced {
+            source_label: "Local Node".to_owned(),
+            via_local_node: true,
+            epoch: 4820,
+        };
+        snap.app_update_status = AppUpdateUiStatus::UpToDate;
+        snap.auto_stage_updates = true;
+        snap.update_prompt_dismissed_today = false;
 
         snap.receive_address =
             Some("address:9f2c41aa0b7e4491d8c3027e5511aa90bb88cc77dd66ee55ff44001122a0b7e4".to_owned());
@@ -1056,6 +1124,9 @@ pub enum DesktopCommand {
     OpenWatchOnly {
         path: PathBuf,
     },
+    OpenNodeSeedWallet {
+        path: PathBuf,
+    },
     LockWallet,
     CreateWallet {
         name: String,
@@ -1109,6 +1180,13 @@ pub enum DesktopCommand {
 
     // Live public status & explorer feeds
     RefreshStatusFeed,
+
+    // Signed Credits Desktop self-updater
+    CheckForAppUpdate,
+    DownloadAndStageAppUpdate,
+    ApplyAppUpdateAndRestart,
+    SnoozeAppUpdateLater,
+    SetAutoStageUpdates(bool),
 
     // Clean application shutdown
     Shutdown,

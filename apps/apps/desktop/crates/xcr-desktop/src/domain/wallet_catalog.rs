@@ -1,27 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Multi-wallet discovery across `wallet.xcr`, `wallet.xcr.watch`, `*.watch`,
-//! `wallets/*.wallet`, `wallets/*.wallet.watch`, and legacy `wallet.dat`.
+//! Multi-location wallet discovery across `Credits Local` (`wallet.xcr`, `wallet.xcr.watch`,
+//! `*.watch`, `wallets/*.wallet`, `wallets/*.wallet.watch`, `wallet.dat`), legacy Desktop
+//! Roaming (`%APPDATA%/Credits`), Home (`~/.credits`), and local node/miner wallets
+//! (`node-mainnet/node.wallet`, `node-testnet/node.wallet`, `node/node.wallet`,
+//! `droplet-node-wallets/*.wallet`).
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use xcr_consensus::NetworkProfile;
 use xcr_console_sys::sanitize_terminal_text;
+use xcr_crypto::{PublicKey, SignatureScheme};
+use xcr_primitives::Hash32;
 use xcr_sdk::watch_only::WatchOnlyDescriptor;
 
 use crate::domain::address_book::address_book_path_for_wallet;
 
-/// Classification of a wallet file discovered in the local Credits data directory.
+/// Location label for the primary Credits data directory.
+pub const LOCATION_CREDITS_LOCAL: &str = "Credits Local";
+/// Location label for the legacy Credits Desktop roaming directory.
+pub const LOCATION_DESKTOP_ROAMING: &str = "Credits Desktop (Roaming)";
+/// Location label for `~/.credits`.
+pub const LOCATION_HOME_DOT_CREDITS: &str = "Home (~/.credits)";
+/// Location label for local node and miner seed wallets.
+pub const LOCATION_NODE_MINER: &str = "Node / Miner Wallets";
+
+const PLAIN_NODE_SEED_LEN: usize = 40;
+const PLAIN_NODE_SEED_MAGIC: &[u8; 8] = b"XCRSEED1";
+const MAX_PUBLIC_IDENTITY_BYTES: u64 = 4096;
+
+/// Classification of a wallet file discovered on the local machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WalletKind {
     /// Full encrypted spending wallet (`wallet.xcr` or `wallets/<slug>.wallet`).
     Encrypted,
     /// Cold-treasury watch-only descriptor (`*.watch`) holding zero spending keys.
     WatchOnly,
-    /// Legacy pre-v6 `wallet.dat` file detected in the data directory.
+    /// Legacy pre-v6 `wallet.dat` file detected in the data directory or roaming folder.
     LegacyDat,
+    /// Plaintext 40-byte `XCRSEED1` local node / miner / droplet wallet.
+    NodeSeed,
 }
 
 impl WalletKind {
@@ -31,6 +52,7 @@ impl WalletKind {
             Self::Encrypted => "Encrypted",
             Self::WatchOnly => "Watch-Only",
             Self::LegacyDat => "Legacy (.dat)",
+            Self::NodeSeed => "Node Wallet",
         }
     }
 }
@@ -40,6 +62,7 @@ impl WalletKind {
 pub struct DiscoveredWallet {
     pub id: String,
     pub label: String,
+    pub location_label: String,
     pub path: PathBuf,
     pub kind: WalletKind,
     pub address_preview: Option<String>,
@@ -55,6 +78,59 @@ const WINDOWS_RESERVED_NAMES: [&str; 24] = [
     "con", "prn", "aux", "nul", "com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
     "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
+
+/// Returns the legacy Credits Desktop roaming configuration directory for the current OS:
+/// - Windows: `%APPDATA%\Credits`
+/// - macOS: `~/Library/Application Support/Credits`
+/// - Linux / Unix: `$XDG_CONFIG_HOME/Credits` or `~/.config/Credits`
+pub fn legacy_desktop_roaming_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|dir| PathBuf::from(dir).join("Credits"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| {
+                PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Credits")
+            })
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|cfg| PathBuf::from(cfg).join("Credits"))
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|home| PathBuf::from(home).join(".config").join("Credits"))
+            })
+    }
+}
+
+/// Returns the user's `~/.credits` directory (`%USERPROFILE%\.credits` on Windows,
+/// `$HOME/.credits` on Unix/macOS).
+pub fn home_dot_credits_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+            .map(|home| PathBuf::from(home).join(".credits"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| PathBuf::from(home).join(".credits"))
+    }
+}
 
 /// Converts an arbitrary wallet label or `@handle.xcr` into a safe lowercase filesystem slug
 /// (`[a-z0-9][a-z0-9_-]*`, capped at 24 characters, never a Windows reserved device name).
@@ -172,42 +248,202 @@ pub fn next_wallet_path(base_dir: &Path, name: &str, watch_only: bool) -> PathBu
 /// - `*.watch` in `base_dir`
 /// - `wallets/*.wallet`
 /// - `wallets/*.wallet.watch`
-/// - legacy `wallet.dat`
+/// - legacy `wallet.dat` (reading sibling `public_identity.hex` for non-secret address preview)
 ///
-/// Never unlocks Argon2id keystores or reads secret material; returns entries sorted with the
-/// active wallet first, then default wallets, then alphabetically by label.
+/// Never unlocks Argon2id keystores or reads secret material; returns entries sorted cleanly.
 pub fn discover_wallets(
     base_dir: &Path,
     network: NetworkProfile,
     active_path: Option<&Path>,
 ) -> Vec<DiscoveredWallet> {
     let mut seen_paths = BTreeSet::new();
+    let mut seen_ids = BTreeSet::new();
     let mut out = Vec::new();
 
+    scan_standard_wallet_dir(
+        base_dir,
+        LOCATION_CREDITS_LOCAL,
+        true,
+        network,
+        active_path,
+        &mut seen_paths,
+        &mut seen_ids,
+        &mut out,
+    );
+
+    sort_discovered_wallets(&mut out);
+    out
+}
+
+/// Discovers wallets across all standard Credits locations on the local machine:
+/// - `primary_dir` (`"Credits Local"`)
+/// - Legacy Desktop Roaming directory (`"Credits Desktop (Roaming)"`), when distinct & existing
+/// - Home `~/.credits` (`"Home (~/.credits)"`), when distinct & existing
+/// - Local node & miner wallets inside `primary_dir` (`"Node / Miner Wallets"`):
+///   `node-mainnet/node.wallet`, `node-testnet/node.wallet`, `node/node.wallet`, and
+///   `droplet-node-wallets/*.wallet`.
+pub fn discover_all_wallets_on_machine(
+    primary_dir: &Path,
+    network: NetworkProfile,
+    active_path: Option<&Path>,
+) -> Vec<DiscoveredWallet> {
+    let roaming = legacy_desktop_roaming_dir();
+    let home = home_dot_credits_dir();
+
+    let mut extra: Vec<(&Path, &str)> = Vec::new();
+    if let Some(ref dir) = roaming
+        && dir.is_dir()
+    {
+        extra.push((dir.as_path(), LOCATION_DESKTOP_ROAMING));
+    }
+    if let Some(ref dir) = home
+        && dir.is_dir()
+    {
+        extra.push((dir.as_path(), LOCATION_HOME_DOT_CREDITS));
+    }
+
+    discover_wallets_across_dirs(primary_dir, &extra, network, active_path)
+}
+
+/// Testable multi-directory wallet scanner across `primary_dir`, `extra_dirs`, and local
+/// node/miner seed locations inside `primary_dir`.
+///
+/// Deduplicates by canonical path, never unlocks Argon2id keystores, immediately zeroizes any
+/// read 40-byte `XCRSEED1` bytes after deriving the non-secret public address preview, and
+/// sorts cleanly: active first, then `Primary Wallet` (`wallet.xcr`), then Desktop `wallet.dat`,
+/// then named encrypted wallets, then watch-only, then `NodeSeed`.
+pub fn discover_wallets_across_dirs(
+    primary_dir: &Path,
+    extra_dirs: &[(&Path, &str)],
+    network: NetworkProfile,
+    active_path: Option<&Path>,
+) -> Vec<DiscoveredWallet> {
+    let mut seen_dirs = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut out = Vec::new();
+
+    if primary_dir.is_dir() {
+        seen_dirs.insert(canonical_key(primary_dir));
+        scan_standard_wallet_dir(
+            primary_dir,
+            LOCATION_CREDITS_LOCAL,
+            true,
+            network,
+            active_path,
+            &mut seen_paths,
+            &mut seen_ids,
+            &mut out,
+        );
+    }
+
+    for &(extra_dir, location_label) in extra_dirs {
+        if !extra_dir.is_dir() {
+            continue;
+        }
+        if !seen_dirs.insert(canonical_key(extra_dir)) {
+            continue;
+        }
+        scan_standard_wallet_dir(
+            extra_dir,
+            location_label,
+            false,
+            network,
+            active_path,
+            &mut seen_paths,
+            &mut seen_ids,
+            &mut out,
+        );
+    }
+
+    if primary_dir.is_dir() {
+        scan_node_and_miner_wallets(
+            primary_dir,
+            network,
+            active_path,
+            &mut seen_paths,
+            &mut seen_ids,
+            &mut out,
+        );
+    }
+
+    sort_discovered_wallets(&mut out);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_standard_wallet_dir(
+    dir: &Path,
+    location_label: &str,
+    is_primary_dir: bool,
+    network: NetworkProfile,
+    active_path: Option<&Path>,
+    seen_paths: &mut BTreeSet<PathBuf>,
+    seen_ids: &mut BTreeSet<String>,
+    out: &mut Vec<DiscoveredWallet>,
+) {
+    let loc_prefix = if is_primary_dir {
+        None
+    } else {
+        Some(slugify_wallet_name(location_label))
+    };
+
+    let make_id = |base: &str, ids: &mut BTreeSet<String>| -> String {
+        let candidate = match &loc_prefix {
+            Some(prefix) => format!("{prefix}-{base}"),
+            None => base.to_owned(),
+        };
+        unique_id(candidate, ids)
+    };
+
     // 1. Canonical root files: `wallet.xcr`, `wallet.xcr.watch`, legacy `wallet.dat`.
+    let primary_label = if is_primary_dir {
+        "Primary Wallet".to_owned()
+    } else {
+        format!("Primary Wallet ({location_label})")
+    };
+    let watch_label = if is_primary_dir {
+        "Primary Watch-Only".to_owned()
+    } else {
+        format!("Primary Watch-Only ({location_label})")
+    };
+    let dat_label = if location_label == LOCATION_DESKTOP_ROAMING {
+        "Desktop Wallet (wallet.dat)".to_owned()
+    } else {
+        "Legacy wallet.dat".to_owned()
+    };
+
     let root_candidates = [
-        (base_dir.join("wallet.xcr"), WalletKind::Encrypted, "default", "Primary Wallet"),
         (
-            base_dir.join("wallet.xcr.watch"),
-            WalletKind::WatchOnly,
-            "default-watch",
-            "Primary Watch-Only",
+            dir.join("wallet.xcr"),
+            WalletKind::Encrypted,
+            "default",
+            primary_label,
         ),
         (
-            base_dir.join("wallet.dat"),
+            dir.join("wallet.xcr.watch"),
+            WalletKind::WatchOnly,
+            "default-watch",
+            watch_label,
+        ),
+        (
+            dir.join("wallet.dat"),
             WalletKind::LegacyDat,
             "legacy-dat",
-            "Legacy wallet.dat",
+            dat_label,
         ),
     ];
 
-    for (path, kind, id, label) in root_candidates {
+    for (path, kind, id_stem, label) in root_candidates {
         if is_regular_file(&path) && seen_paths.insert(canonical_key(&path)) {
+            let id = make_id(id_stem, seen_ids);
             out.push(build_discovered(
-                id.to_owned(),
-                label.to_owned(),
+                id,
+                label,
+                location_label.to_owned(),
                 path,
                 kind,
+                None,
                 network,
                 active_path,
             ));
@@ -215,7 +451,7 @@ pub fn discover_wallets(
     }
 
     // 2. Additional root `*.watch` descriptors (excluding already-scanned `wallet.xcr.watch`).
-    if let Ok(entries) = fs::read_dir(base_dir) {
+    if let Ok(entries) = fs::read_dir(dir) {
         let mut extra_watches: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
@@ -240,13 +476,15 @@ pub fn discover_wallets(
                 .or_else(|| file_name.strip_suffix(".xcr.watch"))
                 .or_else(|| file_name.strip_suffix(".watch"))
                 .unwrap_or(file_name);
-            let id = format!("watch-{}", slugify_wallet_name(stem));
+            let id = make_id(&format!("watch-{}", slugify_wallet_name(stem)), seen_ids);
             let label = humanize_slug(stem);
             out.push(build_discovered(
                 id,
                 label,
+                location_label.to_owned(),
                 path,
                 WalletKind::WatchOnly,
+                None,
                 network,
                 active_path,
             ));
@@ -254,7 +492,7 @@ pub fn discover_wallets(
     }
 
     // 3. Multi-profile `wallets/*.wallet` and `wallets/*.wallet.watch`.
-    let wallets_dir = base_dir.join("wallets");
+    let wallets_dir = dir.join("wallets");
     if let Ok(entries) = fs::read_dir(&wallets_dir) {
         let mut profile_files: Vec<PathBuf> = entries
             .flatten()
@@ -277,27 +515,172 @@ pub fn discover_wallets(
                 continue;
             }
             let slug = slugify_wallet_name(stem);
-            let id = match kind {
-                WalletKind::Encrypted => slug.clone(),
+            let id_base = match kind {
+                WalletKind::Encrypted => slug,
                 WalletKind::WatchOnly => format!("{slug}-watch"),
                 WalletKind::LegacyDat => format!("{slug}-legacy"),
+                WalletKind::NodeSeed => format!("{slug}-node"),
             };
+            let id = make_id(&id_base, seen_ids);
             let label = humanize_slug(stem);
             out.push(build_discovered(
                 id,
                 label,
+                location_label.to_owned(),
                 path,
                 kind,
+                None,
                 network,
                 active_path,
             ));
         }
     }
+}
 
-    out.sort_by(|a, b| {
+fn scan_node_and_miner_wallets(
+    primary_dir: &Path,
+    network: NetworkProfile,
+    active_path: Option<&Path>,
+    seen_paths: &mut BTreeSet<PathBuf>,
+    seen_ids: &mut BTreeSet<String>,
+    out: &mut Vec<DiscoveredWallet>,
+) {
+    let fixed_node_wallets = [
+        (
+            primary_dir.join("node-mainnet").join("node.wallet"),
+            "node-mainnet",
+            "Mainnet Node Wallet",
+            NetworkProfile::Mainnet,
+        ),
+        (
+            primary_dir.join("node-testnet").join("node.wallet"),
+            "node-testnet",
+            "Testnet Node Wallet",
+            NetworkProfile::TestnetBeta,
+        ),
+        (
+            primary_dir.join("node").join("node.wallet"),
+            "node-local",
+            "Local Node Wallet",
+            network,
+        ),
+    ];
+
+    for (path, id_base, label, effective_network) in fixed_node_wallets {
+        if !is_regular_file(&path) || !seen_paths.insert(canonical_key(&path)) {
+            continue;
+        }
+        let (kind, preview) = classify_node_wallet_file(&path, effective_network);
+        let id = unique_id(id_base.to_owned(), seen_ids);
+        out.push(build_discovered(
+            id,
+            label.to_owned(),
+            LOCATION_NODE_MINER.to_owned(),
+            path,
+            kind,
+            preview,
+            effective_network,
+            active_path,
+        ));
+    }
+
+    let droplet_dir = primary_dir.join("droplet-node-wallets");
+    if let Ok(entries) = fs::read_dir(&droplet_dir) {
+        let mut droplet_files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                is_regular_file(p)
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(".wallet"))
+            })
+            .collect();
+        droplet_files.sort();
+
+        for path in droplet_files {
+            if !seen_paths.insert(canonical_key(&path)) {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(stem) = file_name.strip_suffix(".wallet") else {
+                continue;
+            };
+            if stem.is_empty() {
+                continue;
+            }
+            let (kind, preview) = classify_node_wallet_file(&path, network);
+            let id = unique_id(format!("droplet-{}", slugify_wallet_name(stem)), seen_ids);
+            let human = humanize_slug(stem);
+            let label = if human.to_ascii_lowercase().starts_with("droplet") {
+                human
+            } else {
+                format!("Droplet {human}")
+            };
+            out.push(build_discovered(
+                id,
+                label,
+                LOCATION_NODE_MINER.to_owned(),
+                path,
+                kind,
+                preview,
+                network,
+                active_path,
+            ));
+        }
+    }
+}
+
+/// Classifies a node/miner wallet file without ever invoking Argon2id:
+/// - A 40-byte `XCRSEED1` file is classified as [`WalletKind::NodeSeed`], its non-secret public
+///   address preview is derived for `network`, and raw seed bytes are immediately zeroized.
+/// - Any other wallet file (e.g. an encrypted keystore) is classified as [`WalletKind::Encrypted`]
+///   with `None` address preview.
+fn classify_node_wallet_file(path: &Path, network: NetworkProfile) -> (WalletKind, Option<String>) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return (WalletKind::Encrypted, None);
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != PLAIN_NODE_SEED_LEN as u64
+    {
+        return (WalletKind::Encrypted, None);
+    }
+
+    let Ok(file) = fs::File::open(path) else {
+        return (WalletKind::Encrypted, None);
+    };
+    let mut raw = Vec::with_capacity(PLAIN_NODE_SEED_LEN);
+    if file
+        .take((PLAIN_NODE_SEED_LEN + 1) as u64)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        xcr_secrets::zeroize_vec(&mut raw);
+        return (WalletKind::Encrypted, None);
+    }
+    if raw.len() != PLAIN_NODE_SEED_LEN || &raw[..8] != PLAIN_NODE_SEED_MAGIC {
+        xcr_secrets::zeroize_vec(&mut raw);
+        return (WalletKind::Encrypted, None);
+    }
+
+    let opened = xcr_sdk::keystore_v6::open_wallet_bytes(&raw, None);
+    xcr_secrets::zeroize_vec(&mut raw);
+
+    let Ok(master_seed) = opened else {
+        return (WalletKind::Encrypted, None);
+    };
+    let net_seed = xcr_sdk::wallet_keys::network_seed_zeroizing(master_seed.as_bytes(), network);
+    let addr = xcr_sdk::account_keypair(net_seed.as_bytes()).address();
+    let full_addr = xcr_crypto::format_payable_address(&addr);
+    (WalletKind::NodeSeed, Some(abbreviate_address(&full_addr)))
+}
+
+fn sort_discovered_wallets(wallets: &mut [DiscoveredWallet]) {
+    wallets.sort_by(|a, b| {
         b.is_active
             .cmp(&a.is_active)
-            .then_with(|| (a.id != "default").cmp(&(b.id != "default")))
+            .then_with(|| sort_tier(a).cmp(&sort_tier(b)))
             .then_with(|| {
                 a.label
                     .to_ascii_lowercase()
@@ -305,15 +688,39 @@ pub fn discover_wallets(
             })
             .then_with(|| a.path.cmp(&b.path))
     });
-
-    out
 }
 
+fn sort_tier(w: &DiscoveredWallet) -> u8 {
+    match w.kind {
+        WalletKind::Encrypted if w.id == "default" => 0,
+        WalletKind::LegacyDat => 1,
+        WalletKind::Encrypted => 2,
+        WalletKind::WatchOnly => 3,
+        WalletKind::NodeSeed => 4,
+    }
+}
+
+fn unique_id(base: String, seen_ids: &mut BTreeSet<String>) -> String {
+    if seen_ids.insert(base.clone()) {
+        return base;
+    }
+    for idx in 2u32..10_000 {
+        let candidate = format!("{base}-{idx}");
+        if seen_ids.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    base
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_discovered(
     id: String,
     label: String,
+    location_label: String,
     path: PathBuf,
     kind: WalletKind,
+    precomputed_address_preview: Option<String>,
     network: NetworkProfile,
     active_path: Option<&Path>,
 ) -> DiscoveredWallet {
@@ -331,12 +738,22 @@ fn build_discovered(
 
     let (address_preview, handle_preview) = match kind {
         WalletKind::WatchOnly => inspect_watch_preview(&path),
-        WalletKind::Encrypted | WalletKind::LegacyDat => (None, read_handle_sidecar_preview(&path)),
+        WalletKind::LegacyDat => (
+            precomputed_address_preview
+                .or_else(|| inspect_public_identity_preview(&path, network)),
+            read_handle_sidecar_preview(&path),
+        ),
+        WalletKind::Encrypted => (
+            precomputed_address_preview,
+            read_handle_sidecar_preview(&path),
+        ),
+        WalletKind::NodeSeed => (precomputed_address_preview, None),
     };
 
     DiscoveredWallet {
         id,
         label,
+        location_label,
         path,
         kind,
         address_preview,
@@ -346,6 +763,74 @@ fn build_discovered(
         is_active,
         has_address_book,
         network,
+    }
+}
+
+/// Reads a sibling `public_identity.hex` file alongside `wallet.dat` (`mainnet=<66 hex>` /
+/// `practice=<66 hex>`) to populate a non-secret address preview without unlocking the keystore.
+fn inspect_public_identity_preview(wallet_path: &Path, network: NetworkProfile) -> Option<String> {
+    let id_path = wallet_path.parent()?.join("public_identity.hex");
+    if !is_regular_file(&id_path) {
+        return None;
+    }
+    let file = fs::File::open(&id_path).ok()?;
+    let mut raw = Vec::new();
+    file.take(MAX_PUBLIC_IDENTITY_BYTES + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_PUBLIC_IDENTITY_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(raw).ok()?;
+    let key_prefix = match network {
+        NetworkProfile::Mainnet => "mainnet=",
+        NetworkProfile::TestnetBeta | NetworkProfile::LocalDevnet => "practice=",
+    };
+    let hex_val = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(key_prefix))?
+        .trim();
+    let pk = parse_pubkey_hex66(hex_val)?;
+    let addr = pk.to_address();
+    let full = xcr_crypto::format_payable_address(&addr);
+    Some(abbreviate_address(&full))
+}
+
+fn parse_pubkey_hex66(hex_str: &str) -> Option<PublicKey> {
+    let bytes = decode_hex_33(hex_str)?;
+    let scheme = SignatureScheme::from_u8(bytes[0])?;
+    let mut root = [0u8; 32];
+    root.copy_from_slice(&bytes[1..33]);
+    Some(PublicKey {
+        scheme,
+        merkle_root: Hash32::from_bytes(root),
+    })
+}
+
+fn decode_hex_33(s: &str) -> Option<[u8; 33]> {
+    let raw = s.as_bytes();
+    if raw.len() != 66 {
+        return None;
+    }
+    let mut out = [0u8; 33];
+    let (pairs, rem) = raw.as_chunks::<2>();
+    if !rem.is_empty() {
+        return None;
+    }
+    for (idx, chunk) in pairs.iter().enumerate() {
+        let hi = decode_hex_nibble(chunk[0])?;
+        let lo = decode_hex_nibble(chunk[1])?;
+        out[idx] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+const fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -460,6 +945,17 @@ mod tests {
         dir
     }
 
+    fn make_plain_node_seed(byte: u8) -> [u8; 40] {
+        let mut raw = [0u8; 40];
+        raw[..8].copy_from_slice(b"XCRSEED1");
+        raw[8..].fill(byte);
+        raw
+    }
+
+    fn pubkey_hex66(pk: &PublicKey) -> String {
+        format!("{:02x}{}", pk.scheme as u8, pk.merkle_root)
+    }
+
     #[test]
     fn discovers_all_supported_wallet_formats_and_marks_active() {
         let root = unique_temp_dir("all_formats");
@@ -495,6 +991,7 @@ mod tests {
         assert_eq!(discovered[0].path, savings_enc);
         assert!(discovered[0].is_active);
         assert_eq!(discovered[0].kind, WalletKind::Encrypted);
+        assert_eq!(discovered[0].location_label, LOCATION_CREDITS_LOCAL);
         assert!(discovered[0].has_address_book);
 
         let by_path = |p: &Path| {
@@ -512,6 +1009,129 @@ mod tests {
         assert!(!by_path(&default_enc).has_address_book);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovers_wallets_across_dirs_including_roaming_identity_and_node_seeds() {
+        let primary = unique_temp_dir("multi_primary");
+        let roaming = unique_temp_dir("multi_roaming");
+        let home_dir = unique_temp_dir("multi_home");
+
+        fs::create_dir_all(primary.join("wallets")).expect("primary wallets");
+        fs::create_dir_all(primary.join("node-mainnet")).expect("node-mainnet");
+        fs::create_dir_all(primary.join("node-testnet")).expect("node-testnet");
+        fs::create_dir_all(primary.join("droplet-node-wallets")).expect("droplet dir");
+
+        let primary_wallet = primary.join("wallet.xcr");
+        let named_wallet = primary.join("wallets").join("vault-savings.wallet");
+        let watch_wallet = primary.join("cold.watch");
+        fs::write(&primary_wallet, b"XCRENC06-placeholder-primary").expect("write primary");
+        fs::write(&named_wallet, b"XCRENC06-placeholder-savings").expect("write named");
+        fs::write(&watch_wallet, b"XCRWCH01-placeholder").expect("write watch");
+
+        // Legacy Roaming wallet.dat + sibling public_identity.hex
+        let roaming_dat = roaming.join("wallet.dat");
+        fs::write(&roaming_dat, b"XCRENC04-legacy-roaming").expect("write roaming dat");
+        let main_pk = PublicKey {
+            scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+            merkle_root: Hash32::from_bytes([0xAB; 32]),
+        };
+        let prac_pk = PublicKey {
+            scheme: SignatureScheme::HybridSchnorr25519MlDsa65,
+            merkle_root: Hash32::from_bytes([0xCD; 32]),
+        };
+        let id_hex = format!(
+            "practice={}\nmainnet={}\n",
+            pubkey_hex66(&prac_pk),
+            pubkey_hex66(&main_pk)
+        );
+        fs::write(roaming.join("public_identity.hex"), id_hex).expect("write public_identity");
+
+        // Home (~/.credits) wallet
+        let home_wallet = home_dir.join("wallet.xcr");
+        fs::write(&home_wallet, b"XCRENC06-home-wallet").expect("write home wallet");
+
+        // Local node & droplet XCRSEED1 wallets
+        let node_main = primary.join("node-mainnet").join("node.wallet");
+        let node_test = primary.join("node-testnet").join("node.wallet");
+        let droplet_1 = primary.join("droplet-node-wallets").join("nyc3-node-1.wallet");
+        fs::write(&node_main, make_plain_node_seed(0x11)).expect("write node-mainnet");
+        fs::write(&node_test, make_plain_node_seed(0x22)).expect("write node-testnet");
+        fs::write(&droplet_1, make_plain_node_seed(0x33)).expect("write droplet");
+
+        // Pass `primary` again inside `extra_dirs` and duplicate `roaming` to verify deduplication.
+        let extra = [
+            (roaming.as_path(), LOCATION_DESKTOP_ROAMING),
+            (roaming.as_path(), LOCATION_DESKTOP_ROAMING),
+            (primary.as_path(), LOCATION_CREDITS_LOCAL),
+            (home_dir.as_path(), LOCATION_HOME_DOT_CREDITS),
+        ];
+
+        let discovered = discover_wallets_across_dirs(
+            &primary,
+            &extra,
+            NetworkProfile::Mainnet,
+            Some(&primary_wallet),
+        );
+
+        assert_eq!(discovered.len(), 8, "discovered: {discovered:?}");
+
+        // Unique IDs across every discovered wallet.
+        let ids: BTreeSet<&str> = discovered.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(ids.len(), discovered.len(), "IDs must be unique: {ids:?}");
+
+        // Ordering: active primary -> Desktop wallet.dat -> named encrypted -> watch-only -> NodeSeed
+        assert_eq!(discovered[0].path, primary_wallet);
+        assert!(discovered[0].is_active);
+        assert_eq!(discovered[1].path, roaming_dat);
+        assert_eq!(discovered[1].kind, WalletKind::LegacyDat);
+        assert_eq!(discovered[1].location_label, LOCATION_DESKTOP_ROAMING);
+        let expected_roaming_preview =
+            abbreviate_address(&xcr_crypto::format_payable_address(&main_pk.to_address()));
+        assert_eq!(
+            discovered[1].address_preview.as_deref(),
+            Some(expected_roaming_preview.as_str())
+        );
+
+        // Next come named/extra encrypted wallets (`home_wallet`, `named_wallet`), then watch-only, then NodeSeed.
+        let first_watch_idx = discovered
+            .iter()
+            .position(|w| w.kind == WalletKind::WatchOnly)
+            .expect("watch wallet present");
+        let first_node_idx = discovered
+            .iter()
+            .position(|w| w.kind == WalletKind::NodeSeed)
+            .expect("node wallet present");
+        assert!(first_watch_idx > 1);
+        assert!(first_node_idx > first_watch_idx);
+
+        // Verify NodeSeed classification and derived non-secret address previews.
+        for (path, seed_byte, expected_net) in [
+            (&node_main, 0x11u8, NetworkProfile::Mainnet),
+            (&node_test, 0x22u8, NetworkProfile::TestnetBeta),
+            (&droplet_1, 0x33u8, NetworkProfile::Mainnet),
+        ] {
+            let entry = discovered
+                .iter()
+                .find(|w| w.path == *path)
+                .expect("expected node seed wallet");
+            assert_eq!(entry.kind, WalletKind::NodeSeed);
+            assert_eq!(entry.kind.label(), "Node Wallet");
+            assert_eq!(entry.location_label, LOCATION_NODE_MINER);
+            let master = [seed_byte; 32];
+            let net_seed = xcr_sdk::wallet_keys::network_seed_zeroizing(&master, expected_net);
+            let expected_addr = xcr_sdk::account_keypair(net_seed.as_bytes()).address();
+            let expected_preview =
+                abbreviate_address(&xcr_crypto::format_payable_address(&expected_addr));
+            assert_eq!(
+                entry.address_preview.as_deref(),
+                Some(expected_preview.as_str())
+            );
+        }
+
+        let _ = fs::remove_dir_all(&primary);
+        let _ = fs::remove_dir_all(&roaming);
+        let _ = fs::remove_dir_all(&home_dir);
     }
 
     #[test]

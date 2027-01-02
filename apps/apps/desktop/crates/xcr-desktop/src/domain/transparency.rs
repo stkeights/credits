@@ -4,7 +4,7 @@
 
 use xcr_node::LocalNodeTelemetrySnapshot;
 
-use crate::domain::state::NodeRunMode;
+use crate::domain::state::{BalanceSyncState, NodeRunMode};
 
 /// Whether a fact is observable by remote peers/gateways or remains strictly local.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +52,7 @@ pub struct TransparencyAuditInput<'a> {
     pub address_book_count: usize,
     pub telemetry: Option<&'a LocalNodeTelemetrySnapshot>,
     pub status_feed_enabled: bool,
+    pub balance_sync: &'a BalanceSyncState,
 }
 
 /// Computes a truthful, zero-spin [`TransparencyAudit`] from live application state.
@@ -155,6 +156,37 @@ pub fn build_transparency_audit(input: &TransparencyAuditInput<'_>) -> Transpare
         visibility: AuditVisibility::VisibleToNetwork,
         severity: AuditSeverity::Info,
     });
+
+    // 4b. Balance & Stealth Query Routing (Local Node vs Rotating Mainnet Peer)
+    match input.balance_sync {
+        BalanceSyncState::Synced {
+            source_label,
+            via_local_node: false,
+            epoch,
+        } => {
+            visible.push(AuditItem {
+                title: "Balance & Stealth Sync via Mainnet Peer".to_owned(),
+                value: format!("{source_label} · Epoch {epoch}"),
+                detail: "Because your local node is off or still catching up, balance queries are routed through a rotating Mainnet peer. Starting and syncing your Local Node makes queries 100% local.".to_owned(),
+                visibility: AuditVisibility::VisibleToNetwork,
+                severity: AuditSeverity::Notice,
+            });
+        }
+        BalanceSyncState::Synced {
+            source_label,
+            via_local_node: true,
+            epoch,
+        } => {
+            local.push(AuditItem {
+                title: "100% Local Node Balance Queries".to_owned(),
+                value: format!("{source_label} · Epoch {epoch}"),
+                detail: "100% Local Node Balance Queries — your wallet address never leaves this machine.".to_owned(),
+                visibility: AuditVisibility::StrictlyLocalPrivate,
+                severity: AuditSeverity::Protected,
+            });
+        }
+        BalanceSyncState::Idle | BalanceSyncState::Syncing | BalanceSyncState::Offline { .. } => {}
+    }
 
     // 5. Strictly Local: Wallet Keystore & Custody
     let custody_value = if input.duress_active {
@@ -309,6 +341,11 @@ mod tests {
 
     #[test]
     fn transparency_audit_accurately_reflects_node_mode_and_address_book_count() {
+        let peer_sync = BalanceSyncState::Synced {
+            source_label: "Mainnet Peer".to_owned(),
+            via_local_node: false,
+            epoch: 4820,
+        };
         let offline = build_transparency_audit(&TransparencyAuditInput {
             node_run_mode: NodeRunMode::Off,
             mining_active_now: false,
@@ -319,11 +356,17 @@ mod tests {
             address_book_count: 3,
             telemetry: None,
             status_feed_enabled: true,
+            balance_sync: &peer_sync,
         });
         assert!(offline
             .visible_to_network
             .iter()
             .any(|i| i.title == "Local P2P Mesh Presence" && i.value.contains("Offline")));
+        assert!(offline
+            .visible_to_network
+            .iter()
+            .any(|i| i.title == "Balance & Stealth Sync via Mainnet Peer"
+                && i.value.contains("Mainnet Peer")));
         assert!(offline
             .strictly_local_private
             .iter()
@@ -331,6 +374,11 @@ mod tests {
         assert!(offline.summary_line.contains("3 private local contacts"));
 
         let tel = sample_telemetry();
+        let local_sync = BalanceSyncState::Synced {
+            source_label: "Local Node".to_owned(),
+            via_local_node: true,
+            epoch: 4820,
+        };
         let online = build_transparency_audit(&TransparencyAuditInput {
             node_run_mode: NodeRunMode::MineAndValidate,
             mining_active_now: true,
@@ -341,6 +389,7 @@ mod tests {
             address_book_count: 7,
             telemetry: Some(&tel),
             status_feed_enabled: true,
+            balance_sync: &local_sync,
         });
         assert!(online
             .visible_to_network
@@ -352,6 +401,11 @@ mod tests {
             .visible_to_network
             .iter()
             .any(|i| i.title == "Observed External Endpoint" && i.value.contains("198.51.100.42:9400")));
+        assert!(online
+            .strictly_local_private
+            .iter()
+            .any(|i| i.title == "100% Local Node Balance Queries"
+                && i.detail.contains("never leaves this machine")));
         assert!(online
             .strictly_local_private
             .iter()
